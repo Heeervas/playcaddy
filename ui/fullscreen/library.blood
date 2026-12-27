@@ -1,0 +1,421 @@
+/// Pure Fullscreen library model: Home Hub shelves, hero selection, duplicate copies,
+/// recent achievements, and live filtering/sorting for the adaptive `2x9` Library Strip.
+namespace playcaddy.fullscreen
+
+/// Another store/source copy of the same game (for "Switch Duplicate Copy" in Game Detail).
+@derive(Eq)
+pub struct DuplicateCopy {
+    pub game_id: i64,
+    pub source: str,
+    pub store_label: str,
+    pub is_installed: bool,
+}
+
+/// Recent or game-level achievement badge displayed in Home Hub and Game Detail.
+@derive(Eq)
+pub struct AchievementBadge {
+    pub id: str,
+    pub name: str,
+    pub game_id: i64,
+    pub game_name: str,
+    /// Global unlock percentage (`0.0..=100.0`); determines procedural rarity SFX tier.
+    pub rarity_pct: f32,
+    pub unlocked_at: str,
+}
+
+/// Complete pure game entry supplied to `FullscreenShell`.
+@derive(Eq)
+pub struct FullscreenGame {
+    pub summary: playcaddy.model.GameSummary,
+    pub background_path: str = "",
+    pub logo_path: str = "",
+    pub microtrailer_path: str = "",
+    pub release_date: str = "",
+    pub added: str = "",
+    pub critic_score: Option<i64> = .None,
+    pub duplicate_copies: Vec<DuplicateCopy> = [],
+    pub achievements: Vec<AchievementBadge> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum HomeShelfKind {
+    ContinuePlaying,
+    Installed,
+    Favorites,
+    AllGames,
+}
+
+@derive(Eq)
+pub struct HomeShelf {
+    pub kind: HomeShelfKind,
+    pub title: str,
+    pub game_ids: Vec<i64>,
+}
+
+/// Filter and sort parameters for the Fullscreen Library Strip and Filter Drawer.
+@derive(Eq)
+pub struct FullscreenFilter {
+    pub query: str = "",
+    pub installed_only: bool = false,
+    pub favorites_only: bool = false,
+    pub source_plugin: str = "",
+    pub sort_by: playcaddy.model.SortField = .LastActivity,
+    pub sort_dir: playcaddy.model.SortDir = .Desc,
+}
+
+pub fn FullscreenFilter.default() -> FullscreenFilter {
+    FullscreenFilter {}
+}
+
+pub fn next_sort_field(field: playcaddy.model.SortField) -> playcaddy.model.SortField {
+    match field {
+        .LastActivity => .Name,
+        .Name => .Playtime,
+        .Playtime => .HltbMain,
+        .HltbMain => .CriticScore,
+        .CriticScore => .ReleaseDate,
+        .ReleaseDate => .Added,
+        .Added => .LastActivity,
+    }
+}
+
+pub fn sort_field_label(field: playcaddy.model.SortField) -> str {
+    match field {
+        .Name => "Name",
+        .Playtime => "Playtime",
+        .LastActivity => "Last Played",
+        .Added => "Date Added",
+        .ReleaseDate => "Release Date",
+        .CriticScore => "Critic Score",
+        .HltbMain => "HLTB Main Story",
+    }
+}
+
+/// Pure in-memory Fullscreen library snapshot.
+@derive(Eq)
+pub struct FullscreenLibrary {
+    pub games: Vec<FullscreenGame>,
+}
+
+pub fn FullscreenLibrary.new(move games: Vec<FullscreenGame>) -> FullscreenLibrary {
+    FullscreenLibrary { games: move games }
+}
+
+pub fn FullscreenLibrary.find(lib: FullscreenLibrary, game_id: i64) -> Option<FullscreenGame> {
+    for g in lib.games {
+        if g.summary.id == game_id {
+            return .Some(g.clone())
+        }
+    }
+    .None
+}
+
+pub fn FullscreenLibrary.upsert(mut lib: FullscreenLibrary, move game: FullscreenGame) {
+    for i in 0..lib.games.len() {
+        if lib.games[i].summary.id == game.summary.id {
+            lib.games[i] = move game
+            return
+        }
+    }
+    lib.games.push(move game)
+}
+
+pub fn FullscreenLibrary.toggle_favorite_local(mut lib: FullscreenLibrary, game_id: i64) -> bool {
+    for i in 0..lib.games.len() {
+        if lib.games[i].summary.id == game_id {
+            lib.games[i].summary.is_favorite = !lib.games[i].summary.is_favorite
+            return true
+        }
+    }
+    false
+}
+
+/// Distinct non-empty store/source identifiers present in the library, sorted alphabetically.
+pub fn FullscreenLibrary.available_sources(lib: FullscreenLibrary) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in lib.games {
+        if g.summary.is_hidden {
+            continue
+        }
+        let s = g.summary.primary_source.trim()
+        if !s.is_empty() && !out.contains(s) {
+            out.push(move s)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Queries visible (non-hidden) games matching `filter`, ordered by `(sort_by, sort_dir)`.
+pub fn FullscreenLibrary.query(lib: FullscreenLibrary, filter: FullscreenFilter) -> Vec<i64> {
+    let q = ascii_lower(filter.query.trim())
+    let src_wanted = ascii_lower(filter.source_plugin.trim())
+    let matched: Vec<FullscreenGame> = []
+
+    for g in lib.games {
+        let s = g.summary
+        if s.is_hidden {
+            continue
+        }
+        if filter.installed_only && !s.is_installed {
+            continue
+        }
+        if filter.favorites_only && !s.is_favorite {
+            continue
+        }
+        if !src_wanted.is_empty() && ascii_lower(s.primary_source.trim()) != src_wanted {
+            continue
+        }
+        if !q.is_empty() {
+            let name_l = ascii_lower(s.name)
+            let sort_l = ascii_lower(s.sorting_name)
+            let src_l = ascii_lower(s.primary_source)
+            if !name_l.contains(q) && !sort_l.contains(q) && !src_l.contains(q) {
+                continue
+            }
+        }
+        matched.push(g.clone())
+    }
+
+    sort_fullscreen_games(mut matched, filter.sort_by, filter.sort_dir)
+    let ids: Vec<i64> = []
+    for g in matched {
+        ids.push(g.summary.id)
+    }
+    ids
+}
+
+/// Selects the featured hero game for Home Hub: most recently played non-hidden game,
+/// falling back to the first favorite, then installed, then alphabetically first game.
+pub fn FullscreenLibrary.featured_hero_id(lib: FullscreenLibrary) -> Option<i64> {
+    let continue_ids = lib.continue_playing_ids()
+    if !continue_ids.is_empty() {
+        return .Some(continue_ids[0])
+    }
+    let fav_ids = lib.query(FullscreenFilter {
+        favorites_only: true,
+        sort_by: .Name,
+        sort_dir: .Asc,
+    })
+    if !fav_ids.is_empty() {
+        return .Some(fav_ids[0])
+    }
+    let inst_ids = lib.query(FullscreenFilter {
+        installed_only: true,
+        sort_by: .Name,
+        sort_dir: .Asc,
+    })
+    if !inst_ids.is_empty() {
+        return .Some(inst_ids[0])
+    }
+    let all_ids = lib.query(FullscreenFilter {
+        sort_by: .Name,
+        sort_dir: .Asc,
+    })
+    if !all_ids.is_empty() {
+        .Some(all_ids[0])
+    } else {
+        .None
+    }
+}
+
+/// Recent games with `last_activity` or positive playtime, newest activity first.
+pub fn FullscreenLibrary.continue_playing_ids(lib: FullscreenLibrary) -> Vec<i64> {
+    let recent: Vec<FullscreenGame> = []
+    for g in lib.games {
+        let s = g.summary
+        if s.is_hidden {
+            continue
+        }
+        if !s.last_activity.trim().is_empty() || s.effective_playtime_s > 0i64 {
+            recent.push(g.clone())
+        }
+    }
+    sort_fullscreen_games(mut recent, .LastActivity, .Desc)
+    let ids: Vec<i64> = []
+    for g in recent {
+        ids.push(g.summary.id)
+    }
+    ids
+}
+
+/// Builds the 4 Home Hub shelves (`Continue Playing`, `Installed`, `Favorites`, `All Games`),
+/// omitting any empty shelf so controller focus never lands on an empty row.
+pub fn FullscreenLibrary.build_home_shelves(
+    lib: FullscreenLibrary,
+    labels: FullscreenLabels,
+) -> Vec<HomeShelf> {
+    let shelves: Vec<HomeShelf> = []
+
+    let cont = lib.continue_playing_ids()
+    if !cont.is_empty() {
+        shelves.push(HomeShelf {
+            kind: .ContinuePlaying,
+            title: labels.continue_playing.clone(),
+            game_ids: move cont,
+        })
+    }
+
+    let inst = lib.query(FullscreenFilter {
+        installed_only: true,
+        sort_by: .LastActivity,
+        sort_dir: .Desc,
+    })
+    if !inst.is_empty() {
+        shelves.push(HomeShelf {
+            kind: .Installed,
+            title: labels.installed.clone(),
+            game_ids: move inst,
+        })
+    }
+
+    let fav = lib.query(FullscreenFilter {
+        favorites_only: true,
+        sort_by: .Name,
+        sort_dir: .Asc,
+    })
+    if !fav.is_empty() {
+        shelves.push(HomeShelf {
+            kind: .Favorites,
+            title: labels.favorites.clone(),
+            game_ids: move fav,
+        })
+    }
+
+    let all = lib.query(FullscreenFilter {
+        sort_by: .Name,
+        sort_dir: .Asc,
+    })
+    if !all.is_empty() {
+        shelves.push(HomeShelf {
+            kind: .AllGames,
+            title: labels.all_games.clone(),
+            game_ids: move all,
+        })
+    }
+
+    shelves
+}
+
+/// Collects the most recent achievements across all visible games (newest `unlocked_at` first).
+pub fn FullscreenLibrary.recent_achievements(lib: FullscreenLibrary, max_items: u64) -> Vec<AchievementBadge> {
+    let all: Vec<AchievementBadge> = []
+    for g in lib.games {
+        if g.summary.is_hidden {
+            continue
+        }
+        for a in g.achievements {
+            all.push(a.clone())
+        }
+    }
+    // Insertion sort descending by unlocked_at, tie-break by id.
+    let i: u64 = 1u64
+    while i < all.len() {
+        let key = all[i].clone()
+        let j = i
+        while j > 0u64 && achievement_before(key, all[j - 1u64]) {
+            all[j] = all[j - 1u64].clone()
+            j -= 1u64
+        }
+        all[j] = move key
+        i += 1u64
+    }
+    if all.len() <= max_items {
+        all
+    } else {
+        all.slice(0u64, max_items)
+    }
+}
+
+priv fn achievement_before(a: AchievementBadge, b: AchievementBadge) -> bool {
+    if a.unlocked_at != b.unlocked_at {
+        return a.unlocked_at > b.unlocked_at
+    }
+    a.id < b.id
+}
+
+priv fn sort_fullscreen_games(
+    mut xs: Vec<FullscreenGame>,
+    field: playcaddy.model.SortField,
+    dir: playcaddy.model.SortDir,
+) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && game_greater(xs[j - 1u64], key, field, dir) {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = move key
+        i += 1u64
+    }
+}
+
+priv fn game_greater(
+    a: FullscreenGame,
+    b: FullscreenGame,
+    field: playcaddy.model.SortField,
+    dir: playcaddy.model.SortDir,
+) -> bool {
+    let cmp = compare_games(a, b, field)
+    let ordered = match dir {
+        .Asc => cmp,
+        .Desc => -cmp,
+    }
+    if ordered != 0i64 {
+        return ordered > 0i64
+    }
+    // Deterministic tie-breaker: sort key ascending, then id ascending.
+    let ka = sort_key(a.summary)
+    let kb = sort_key(b.summary)
+    if ka != kb {
+        return ka > kb
+    }
+    a.summary.id > b.summary.id
+}
+
+priv fn compare_games(a: FullscreenGame, b: FullscreenGame, field: playcaddy.model.SortField) -> i64 {
+    match field {
+        .Name => compare_str(sort_key(a.summary), sort_key(b.summary)),
+        .Playtime => compare_i64(a.summary.effective_playtime_s, b.summary.effective_playtime_s),
+        .LastActivity => compare_str(a.summary.last_activity, b.summary.last_activity),
+        .Added => compare_str(a.added, b.added),
+        .ReleaseDate => compare_str(a.release_date, b.release_date),
+        .CriticScore => compare_opt_i64(a.critic_score, b.critic_score),
+        .HltbMain => compare_opt_i64(a.summary.hltb_main_s, b.summary.hltb_main_s),
+    }
+}
+
+priv fn sort_key(g: playcaddy.model.GameSummary) -> str {
+    let raw = if g.sorting_name.trim().is_empty() { g.name } else { g.sorting_name }
+    ascii_lower(raw.trim())
+}
+
+priv fn compare_str(a: str, b: str) -> i64 {
+    if a < b { -1i64 } else if a > b { 1i64 } else { 0i64 }
+}
+
+priv fn compare_i64(a: i64, b: i64) -> i64 {
+    if a < b { -1i64 } else if a > b { 1i64 } else { 0i64 }
+}
+
+priv fn compare_opt_i64(a: Option<i64>, b: Option<i64>) -> i64 {
+    let va = a ?? -1i64
+    let vb = b ?? -1i64
+    compare_i64(va, vb)
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
