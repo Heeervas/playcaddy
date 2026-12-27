@@ -1,0 +1,168 @@
+namespace playcaddy.winshim
+
+pub const CONTROLLER_COUNT: u32 = 4
+/// `PC_CONTROLLER_MAX_EVENTS`: 21 buttons and one connection change per controller.
+pub const CONTROLLER_MAX_EVENTS: u64 = 88
+/// Every `PC_BUTTON_*` bit. 0x0800 is not a button.
+pub const CONTROLLER_BUTTON_MASK: u32 = 4_192_255
+
+/// Same layout as `pc_controller_event`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct AbiControllerEvent { pub controller: u32, pub kind: u32, pub button: u32 }
+
+/// Same layout as `pc_controller_state`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct AbiControllerState { pub connected: bool, pub held: u32, pub left_x: f32, pub left_y: f32 }
+
+/// Opaque `pc_controllers *` owned by the host layer. 0 is never valid.
+@derive(Copy, Eq)
+pub struct ControllersHandle { pub id: u64 }
+
+/// The triggers and the left stick are analog inputs that the shim turns into buttons.
+@derive(Copy, Eq, Show)
+pub enum GamepadButton {
+    DpadUp, DpadDown, DpadLeft, DpadRight,
+    Start, Back,
+    LeftThumb, RightThumb, LeftShoulder, RightShoulder,
+    Guide,
+    A, B, X, Y,
+    LeftTrigger, RightTrigger,
+    StickUp, StickDown, StickLeft, StickRight,
+}
+
+pub fn GamepadButton.to_bit(b: GamepadButton) -> u32 {
+    match b {
+        .DpadUp => 1,
+        .DpadDown => 2,
+        .DpadLeft => 4,
+        .DpadRight => 8,
+        .Start => 16,
+        .Back => 32,
+        .LeftThumb => 64,
+        .RightThumb => 128,
+        .LeftShoulder => 256,
+        .RightShoulder => 512,
+        .Guide => 1024,
+        .A => 4096,
+        .B => 8192,
+        .X => 16_384,
+        .Y => 32_768,
+        .LeftTrigger => 65_536,
+        .RightTrigger => 131_072,
+        .StickUp => 262_144,
+        .StickDown => 524_288,
+        .StickLeft => 1_048_576,
+        .StickRight => 2_097_152,
+    }
+}
+
+/// `None` unless exactly one known button bit is set.
+pub fn GamepadButton.from_bit(bit: u32) -> Option<GamepadButton> {
+    match bit {
+        1 => .Some(.DpadUp),
+        2 => .Some(.DpadDown),
+        4 => .Some(.DpadLeft),
+        8 => .Some(.DpadRight),
+        16 => .Some(.Start),
+        32 => .Some(.Back),
+        64 => .Some(.LeftThumb),
+        128 => .Some(.RightThumb),
+        256 => .Some(.LeftShoulder),
+        512 => .Some(.RightShoulder),
+        1024 => .Some(.Guide),
+        4096 => .Some(.A),
+        8192 => .Some(.B),
+        16_384 => .Some(.X),
+        32_768 => .Some(.Y),
+        65_536 => .Some(.LeftTrigger),
+        131_072 => .Some(.RightTrigger),
+        262_144 => .Some(.StickUp),
+        524_288 => .Some(.StickDown),
+        1_048_576 => .Some(.StickLeft),
+        2_097_152 => .Some(.StickRight),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum GamepadChange { Connected, Disconnected, Pressed(GamepadButton), Released(GamepadButton) }
+
+@derive(Copy, Eq)
+pub struct GamepadEvent { pub controller: u32, pub change: GamepadChange }
+
+pub fn GamepadEvent.from_abi(e: AbiControllerEvent) -> GamepadEvent fails { Breach } {
+    if e.controller >= CONTROLLER_COUNT { fail .InvalidControllerEvent }
+    let button = GamepadButton.from_bit(e.button)
+    let change: GamepadChange = match e.kind {
+        1 if e.button == 0 => .Connected,
+        2 if e.button == 0 => .Disconnected,
+        3 | 4 => {
+            let .Some(b) = button else { fail .InvalidControllerEvent }
+            if e.kind == 3 { .Pressed(b) } else { .Released(b) }
+        },
+        _ => fail .InvalidControllerEvent,
+    }
+    GamepadEvent { controller: e.controller, change }
+}
+
+/// Left stick axes go from -1 to 1 after the deadzone; right and up are positive.
+@derive(Copy, Eq)
+pub struct GamepadState { pub connected: bool, pub held: u32, pub left_x: f32, pub left_y: f32 }
+
+/// Also refuses NaN. The shim's rescaling can round just past 1, which is clamped.
+priv fn axis(value: f32) -> f32 fails { Breach } {
+    if !(value >= -1.001 && value <= 1.001) { fail .InvalidControllerState }
+    if value > 1.0 { 1.0 } else if value < -1.0 { -1.0 } else { value }
+}
+
+pub fn GamepadState.from_abi(s: AbiControllerState) -> GamepadState fails { Breach } {
+    if s.held & CONTROLLER_BUTTON_MASK != s.held { fail .InvalidControllerState }
+    let state = GamepadState { connected: s.connected, held: s.held, left_x: axis(s.left_x)?, left_y: axis(s.left_y)? }
+    if !s.connected && (s.held != 0 || state.left_x != 0.0 || state.left_y != 0.0) { fail .InvalidControllerState }
+    state
+}
+
+pub fn GamepadState.is_held(s: GamepadState, button: GamepadButton) -> bool { s.held & button.to_bit() != 0 }
+
+/// Works without XInput and without controllers; both simply report nothing.
+pub fn open_controllers() -> ControllersHandle needs { PlatformHost } fails { Error } {
+    let handle = PlatformHost.controllers_open() catch { e => fail Error.Host(e) }
+    if handle.id == 0 { fail Error.Contract(.InvalidControllerState) }
+    handle
+}
+
+priv fn validate_controllers(c: ControllersHandle) fails { Error } {
+    if c.id == 0 { fail Error.Rejected(.InvalidHandle) }
+}
+
+/// Use one thread per handle. One invalid event discards the whole batch.
+pub fn poll_controllers(c: ControllersHandle) -> Vec<GamepadEvent> needs { PlatformHost } fails { Error } {
+    validate_controllers(c)?
+    let events = PlatformHost.controllers_poll(c) catch { e => fail Error.Host(e) }
+    if events.len() > CONTROLLER_MAX_EVENTS { fail Error.Contract(.InvalidControllerEvent) }
+    let out: Vec<GamepadEvent> = []
+    for event in events {
+        out.push(GamepadEvent.from_abi(event) catch { b => fail Error.Contract(b) })
+    }
+    out
+}
+
+/// State as of the last poll.
+pub fn controller_state(c: ControllersHandle, controller: u32) -> GamepadState needs { PlatformHost } fails { Error } {
+    validate_controllers(c)?
+    if controller >= CONTROLLER_COUNT { fail Error.Rejected(.ControllerOutOfRange) }
+    let state = PlatformHost.controllers_state(c, controller) catch { e => fail Error.Host(e) }
+    GamepadState.from_abi(state) catch { b => fail Error.Contract(b) }
+}
+
+pub fn controllers_have_guide(c: ControllersHandle) -> bool needs { PlatformHost } fails { Error } {
+    validate_controllers(c)?
+    PlatformHost.controllers_have_guide(c)
+}
+
+pub fn close_controllers(c: ControllersHandle) needs { PlatformHost } fails { Error } {
+    validate_controllers(c)?
+    PlatformHost.controllers_close(c)
+}

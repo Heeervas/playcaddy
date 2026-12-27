@@ -1,0 +1,138 @@
+namespace playcaddy.winshim
+
+/// Hidden desktop that `pc_worker_spawn` creates (`WORKER_DESKTOP_NAME` in `win_platform.c`).
+pub const WORKER_DESKTOP: str = "PlayCaddyWorkers"
+pub const WORKER_MIN_MEMORY: u64 = 16_777_216
+pub const WORKER_MAX_MEMORY: u64 = 17_179_869_184
+pub const WORKER_MAX_IO: u32 = 1_048_576
+/// Longest single wait. `INFINITE` would block a job thread for ever.
+pub const WORKER_MAX_WAIT_MS: u32 = 60_000
+priv const MAX_ARGUMENTS: u64 = 256
+/// CreateProcess limit in UTF-16 units, counting the final NUL.
+priv const MAX_COMMAND_LINE: u64 = 32_767
+
+/// Mirrors `pc_worker_options`.
+pub struct WorkerSpawnSpec {
+    pub exe_path: str,
+    /// Unquoted, without the program name.
+    pub arguments: Vec<str> = [],
+    /// `None` inherits the current directory.
+    pub working_directory: Option<str> = .None,
+    /// Limit of the whole Job Object. The shim reads 0 as unlimited, so 0 is refused here.
+    pub memory_limit_bytes: u64 = 536_870_912,
+    /// Exists only to mirror the shim: `true` gives up the focus protection and is refused.
+    pub share_user_desktop: bool = false,
+    /// Windows refuses the UI limits when PlayCaddy itself runs inside a job, for example under
+    /// a debugger. With `true` the host then fails with `Denied` before the worker runs any code.
+    /// See `PlatformHost.worker_spawn`.
+    pub require_ui_limits: bool = true,
+}
+
+/// Opaque `pc_worker *` owned by the host layer. 0 is never valid.
+@derive(Copy, Eq)
+pub struct WorkerHandle { pub id: u64 }
+
+/// Mirrors `pc_worker_info`. The pipe handles stay inside the host layer.
+@derive(Copy, Eq)
+pub struct WorkerInfo { pub handle: WorkerHandle, pub process_id: u32, pub ui_limits_applied: bool }
+
+/// Values of `pc_worker_stream`.
+@derive(Copy, Eq)
+pub enum WorkerStream { Stdout, Stderr }
+
+pub fn WorkerStream.to_u32(s: WorkerStream) -> u32 {
+    match s { .Stdout => 1, .Stderr => 2 }
+}
+
+@derive(Copy, Eq)
+pub enum WorkerState { Running, Exited { code: u32 } }
+
+@derive(Eq)
+pub enum WorkerOutput { Data(Vec<u8>), NothingYet, EndOfStream }
+
+pub fn WorkerSpawnSpec.validate(s: WorkerSpawnSpec) fails { Violation } {
+    validate_executable(s.exe_path)?
+    if s.working_directory is .Some(dir) { validate_path(dir)? }
+    if s.arguments.len() > MAX_ARGUMENTS { fail .InvalidArgument }
+    // Worst case of the shim's quoting: every character escaped, two quotes and a separator.
+    let command_line = s.exe_path.len() * 2 + 4
+    for argument in s.arguments {
+        for i in 0..argument.len() {
+            if argument.byte(i) == 0 { fail .InvalidArgument }
+        }
+        command_line += argument.len() * 2 + 3
+    }
+    if command_line > MAX_COMMAND_LINE { fail .CommandLineTooLong }
+    if s.memory_limit_bytes < WORKER_MIN_MEMORY || s.memory_limit_bytes > WORKER_MAX_MEMORY {
+        fail .MemoryLimitOutOfRange
+    }
+    if s.share_user_desktop { fail .VisibleDesktop }
+}
+
+/// Starts a worker in a kill-on-close Job Object on the hidden desktop. The host must not resume a
+/// worker with less containment than requested. If it reports one anyway, that worker is killed
+/// and closed before this fails.
+pub fn spawn_contained_worker(spec: WorkerSpawnSpec) -> WorkerInfo needs { PlatformHost } fails { Error } {
+    spec.validate() catch { v => fail Error.Rejected(v) }
+    let info = PlatformHost.worker_spawn(spec) catch { e => fail Error.Host(e) }
+    if info.handle.id == 0 { fail Error.Contract(.InvalidWorker) }
+    if info.process_id == 0 {
+        PlatformHost.worker_close(info.handle)
+        fail Error.Contract(.InvalidWorker)
+    }
+    if spec.require_ui_limits && !info.ui_limits_applied {
+        // Second barrier only: by now the worker has already run.
+        // Closing also kills the job, so it must happen even if the explicit kill fails.
+        let killed = try PlatformHost.worker_kill(info.handle, 1)
+        PlatformHost.worker_close(info.handle)
+        if killed is .Err(e) { fail Error.Host(e) }
+        fail Error.Contract(.UiLimitsMissing)
+    }
+    info
+}
+
+priv fn validate_worker(w: WorkerHandle) fails { Error } {
+    if w.id == 0 { fail Error.Rejected(.InvalidHandle) }
+}
+
+pub fn poll_worker(w: WorkerHandle, wait_ms: u32) -> WorkerState needs { PlatformHost } fails { Error } {
+    validate_worker(w)?
+    if wait_ms > WORKER_MAX_WAIT_MS { fail Error.Rejected(.TimeoutOutOfRange) }
+    PlatformHost.worker_poll(w, wait_ms) catch { e => fail Error.Host(e) }
+}
+
+/// Never blocks. Drain both streams, or the worker can stall on a full pipe.
+pub fn read_worker(w: WorkerHandle, stream: WorkerStream, capacity: u32) -> WorkerOutput
+    needs { PlatformHost } fails { Error }
+{
+    validate_worker(w)?
+    if capacity == 0 || capacity > WORKER_MAX_IO { fail Error.Rejected(.BufferSizeOutOfRange) }
+    let output = PlatformHost.worker_read(w, stream, capacity) catch { e => fail Error.Host(e) }
+    if output is .Data(bytes) && (bytes.is_empty() || bytes.len() > capacity.to_u64()) {
+        fail Error.Contract(.ReadOverflow)
+    }
+    output
+}
+
+/// Blocks while the pipe is full. `kill_worker` from another thread unblocks it.
+pub fn write_worker(w: WorkerHandle, data: Vec<u8>) needs { PlatformHost } fails { Error } {
+    validate_worker(w)?
+    if data.is_empty() || data.len() > WORKER_MAX_IO.to_u64() { fail Error.Rejected(.BufferSizeOutOfRange) }
+    PlatformHost.worker_write(w, data) catch { e => fail Error.Host(e) }
+}
+
+pub fn close_worker_stdin(w: WorkerHandle) needs { PlatformHost } fails { Error } {
+    validate_worker(w)?
+    PlatformHost.worker_close_stdin(w)
+}
+
+pub fn kill_worker(w: WorkerHandle, exit_code: u32) needs { PlatformHost } fails { Error } {
+    validate_worker(w)?
+    PlatformHost.worker_kill(w, exit_code) catch { e => fail Error.Host(e) }
+}
+
+/// Kills whatever still runs in the job and releases the worker. The handle is invalid afterwards.
+pub fn close_worker(w: WorkerHandle) needs { PlatformHost } fails { Error } {
+    validate_worker(w)?
+    PlatformHost.worker_close(w)
+}
