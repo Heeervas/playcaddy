@@ -49,7 +49,9 @@ test('exact CSV quoting, CRLF, embedded lines and formula neutralization in all 
 end)
 
 test('Markdown cannot add columns, lines, raw elements or links', function()
-    assert(decode(job_run([[{"format":"markdown","games":[{"id":1,"name":"a|b\n<c>[x]"}]}]])).ok)
+    assert(decode(job_run([[{"format":"markdown","filename":"library.md","games":[
+        {"id":1,"name":"a|b\n<c>[x]","source":"A\u0000\t\u000b\u001f\u007fB"}]}]])).ok)
+    assert(writes[1].content:find('A     B', 1, true))
     assert(writes[1].path == 'library.md' and writes[1].content:find('a\\|b &lt;c&gt;\\[x\\]', 1, true))
 end)
 
@@ -106,6 +108,12 @@ test('a later page cannot repeat a selected ID or change the snapshot', function
     pages[0] = '{"games":[{"id":2,"name":"Two"}],"revision":10}'
     assert(decode(job_run(encode(queued))).error == 'revision_changed')
     assert(#writes == 1 and not writes[1].final and not summary)
+end)
+
+test('decoded arrays are independent and retain their JSON type', function()
+    local a = decode('[]')
+    a[1] = 7
+    assert(encode(decode('[]')) == '[]' and encode(a) == '[7]' and encode(decode('{}')) == '{}')
 end)
 
 return passed

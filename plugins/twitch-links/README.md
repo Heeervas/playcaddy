@@ -18,13 +18,17 @@ sync and metadata events are inert.
 
 ## Optional category check
 
-`verify:true` requires a title and an existing `auth:twitch` session. A passive
+`verify:true` accepts nonblank titles up to 256 UTF-8 bytes without control
+characters, including titles with no ASCII letters or digits. An existing
+`auth:twitch` session is required. A passive
 `auth.request` must return `{authenticated:true,handle}`. The parent attaches
 credentials for that handle to a single `GET https://api.twitch.tv/helix/games?name=...`;
 no tokens are stored by the plugin. Only a 200 response with one exact game name
 (case insensitive) qualifies. `category_verified` refers to the Helix category,
 not a live check of the public directory page. If Helix supplies no slug, the
-plugin derives one from its name. No silent downgrade on errors or mismatch.
+plugin derives one from its name or returns `invalid_slug` if that is impossible.
+HTTP 401 returns `not_authenticated`, 429 returns `rate_limited`, and 5xx returns
+`provider_error`. Verification never silently downgrades to offline mode.
 
 `games.propose` receives `{game_id,mode:"merge",links:[{name:"Twitch",url}]}`.
 The broker must merge without replacing unrelated links. `{ok:true}` acknowledges

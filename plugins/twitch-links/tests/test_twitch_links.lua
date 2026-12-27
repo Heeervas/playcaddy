@@ -58,14 +58,31 @@ test('Helix uses passive broker handle, encoded query and exact match', function
     assert(http.auth_handle == 'fixture' and http.url == 'https://api.twitch.tv/helix/games?name=One%20%26%20Two')
 end)
 
+test('Helix accepts a non-ASCII title and uses the returned safe slug', function()
+    response = '{"status":200,"body":{"data":[{"name":"原神","slug":"genshin-impact"}]}}'
+    local result = decode(job_run('{"game_id":3,"title":"原神","verify":true}'))
+    assert(result.category_verified and result.url == root .. 'genshin-impact')
+    assert(calls['http.request'].url == 'https://api.twitch.tv/helix/games?name=%E5%8E%9F%E7%A5%9E')
+end)
+
+test('invalid verification titles fail before authentication', function()
+    for _, title in ipairs({false, 42, '  ', 'a\nb', string.rep('x', 257)}) do
+        assert(decode(job_run(encode({game_id = 3, title = title, verify = true}))).error == 'invalid_title')
+    end
+    assert(not next(calls))
+end)
+
 test('unauthenticated verification never sends a title or silently downgrades', function()
     auth = '{"authenticated":false}'
     assert(decode(job_run(verify)).error == 'not_authenticated' and not calls['http.request'] and not calls['games.propose'])
 end)
 
 test('provider errors and mismatched or unsafe data never propose', function()
-    response = '{"status_code":429}'
-    assert(decode(job_run(verify)).error == 'lookup_failed')
+    for code, reason in pairs({[429] = 'rate_limited', [500] = 'provider_error', [503] = 'provider_error',
+        [401] = 'not_authenticated', [404] = 'lookup_failed'}) do
+        response = encode({status_code = code})
+        assert(decode(job_run(verify)).error == reason, reason)
+    end
     response = '{"status_code":200,"body":{"data":[{"name":"Another"}]}}'
     assert(decode(job_run(verify)).error == 'no_match')
     response = '{"status_code":200,"body":{"data":[{"name":"One & Two","slug":"../bad"}]}}'
@@ -77,6 +94,12 @@ test('unknown action and unusable titles fail; broker refusal propagates', funct
     assert(not decode(job_run('{"game_id":3,"title":"---"}')).ok and not next(calls))
     denied = 'games.propose'
     assert(decode(job_run('{"game_id":3,"title":"Quest"}')).error == 'proposal_failed')
+end)
+
+test('decoded arrays are independent and retain their JSON type', function()
+    local a = decode('[]')
+    a[1] = 7
+    assert(encode(decode('[]')) == '[]' and encode(a) == '[7]' and encode(decode('{}')) == '{}')
 end)
 
 return passed

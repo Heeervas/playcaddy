@@ -46,7 +46,7 @@ end)
 test('drop schemes, credentials, malformed hosts, backslashes and controls without clearing all links', function()
     local result = decode(job_run([[{"game_id":1,"links":["javascript:foo","file:///x","data:x","http://example.org",
         "https://gog.com@evil.org/a","https://a..org/","https://gog.com\\@evil.org/","https://gog.com/x\u000a",
-        "https://gog.com/%0Dx","https://gog.com/x\u0000"]}]]))
+        "https://gog.com/%0Dx","https://gog.com/%5c","https://gog.com/x\u0000"]}]]))
     assert(result.error == 'no_safe_links' and not proposal)
 end)
 
@@ -70,6 +70,12 @@ test('wrong action or conflicting identity never proposes; denied proposal is vi
     assert(not decode(job_run('{"game_id":1,"game":{"id":2}}')).ok and not proposal and queries == 0)
     denied = true
     assert(decode(job_run('{"game_id":1}')).error == 'proposal_failed')
+end)
+
+test('decoded arrays are independent and retain their JSON type', function()
+    local a = decode('[]')
+    a[1] = 7
+    assert(encode(decode('[]')) == '[]' and encode(a) == '[7]' and encode(decode('{}')) == '{}')
 end)
 
 return passed

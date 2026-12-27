@@ -1,5 +1,6 @@
 -- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local null, empty_array = {}, {}
+local null = {}
+local ARRAY = {}
 local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
 
 local function utf8(n)
@@ -57,7 +58,8 @@ local function decode(s)
         local c = peek()
         if c == '"' then return quoted() end
         if c == '{' or c == '[' then
-            local result, close = {}, c == '{' and '}' or ']'
+            local result = c == '[' and setmetatable({}, ARRAY) or {}
+            local close = c == '{' and '}' or ']'
             pos = pos + 1
             if peek() ~= close then
                 local seen = c == '{' and {}
@@ -81,7 +83,6 @@ local function decode(s)
                 end
             end
             pos = pos + 1
-            if c == '[' and #result == 0 then return empty_array end
             return result
         end
         local token = assert(s:match('^[%w%.%+%-]+', pos))
@@ -114,7 +115,7 @@ end
 ESC_MAP[string.char(127)] = '\\u007f'
 
 local function is_list(v)
-    return type(v) == 'table' and (#v > 0 or v == empty_array)
+    return type(v) == 'table' and (#v > 0 or getmetatable(v) == ARRAY)
 end
 
 -- Object keys are fixed schema fields. Stable order also makes retries deterministic.
@@ -193,6 +194,7 @@ end
 local ACTION = 'company-companion.refresh'
 
 local PAGE = 6
+local MAX_GAMES = 24
 local SAMPLE = 5
 
 local function companies(game)
@@ -234,13 +236,34 @@ local function add(d, game)
     return true
 end
 
+-- Only reuse a complete, matching dossier from the broker, never unchecked KV fields.
+local function valid_dossier(d, company, generation)
+    if type(d) ~= 'table' or d.generation ~= generation or d.role ~= company.role
+        or type(d.name) ~= 'string' or #d.name > 128 or d.name:lower() ~= company.name:lower()
+        or not is_list(d.games) or #d.games > SAMPLE then return false end
+    for _, key in ipairs({'last_offset', 'owned', 'installed', 'seconds', 'completed', 'rated'}) do
+        if d[key] ~= 0 and not valid_id(d[key]) then return false end
+    end
+    if type(d.score) ~= 'number' or type(d.total_hours) ~= 'number'
+        or (d.average_rating ~= nil and type(d.average_rating) ~= 'number') then return false end
+    for _, game in ipairs(d.games) do
+        if type(game) ~= 'table' or not valid_id(game.id) or type(game.name) ~= 'string'
+            or #game.name > 256 then return false end
+    end
+    return true
+end
+
 -- Key by role as well as company: publishing a title is not a development credit.
 local function dossier(company, generation, paged)
     if paged then
         local reply = rpc('kv.get', {key = company.key})
         if not reply then return nil end
         local old = reply.value
-        if type(old) == 'table' and old.generation == generation then return old end
+        if old ~= nil and (type(old) ~= 'table' or type(old.generation) ~= 'string') then return nil end
+        if old and old.generation == generation then
+            if not valid_dossier(old, company, generation) then return nil end
+            return old
+        end
     end
     return {name = company.name, role = company.role, generation = generation, last_offset = -1,
         owned = 0, installed = 0, seconds = 0, completed = 0, score = 0, rated = 0, games = {}}
@@ -278,7 +301,7 @@ local function refresh(p, offset)
         page = rpc('games.query', {include_hidden = true, hide_secondary_duplicates = false,
             include_companies = true, offset = offset, limit = PAGE, revision = p.revision})
     end
-    if not page or not is_list(page.games) or page.truncated or #page.games > 24 then
+    if not page or not is_list(page.games) or page.truncated or #page.games > MAX_GAMES then
         return failure('invalid_page')
     end
     if p.revision ~= nil and page.revision ~= p.revision then return failure('revision_changed') end
@@ -328,11 +351,22 @@ function job_run(raw)
     return refresh(p, p.offset)
 end
 
+local function label(text)
+    text = text:gsub('[%c<>]', ' ')
+    if text:find(':', 1, true) then
+        text = text:gsub('[Jj][Aa][Vv][Aa][Ss][Cc][Rr][Ii][Pp][Tt]:', ' ')
+            :gsub('[Vv][Bb][Ss][Cc][Rr][Ii][Pp][Tt]:', ' ')
+            :gsub('[Dd][Aa][Tt][Aa]:[Tt][Ee][Xx][Tt]/[Hh][Tt][Mm][Ll]', ' ')
+    end
+    return (text:gsub(' +', ' '):gsub('^ ', ''):gsub(' $', ''))
+end
+
 local function details(p)
     local id = game_id(p)
     if not id then return nil end
     local game, groups, current = p.game
-    if is_list(p.games) then
+    if p.games ~= nil then
+        if not is_list(p.games) or #p.games > MAX_GAMES then return nil end
         game = nil
         groups = aggregate(p.games, '', 0)
         if not groups then return nil end
@@ -354,17 +388,18 @@ local function details(p)
             d = groups[company.key]
         else
             local reply = rpc('kv.get', {key = company.key})
-            if reply and type(reply.value) == 'table' and reply.value.generation == current.value then d = reply.value end
+            if reply and valid_dossier(reply.value, company, current.value) then d = reply.value end
         end
-        if d and is_list(d.games) then
+        if d then
+            local subtitle = label(d.name) .. ' · ' .. d.role
             local meta = string.format('%d owned · %d installed · %.1f h · %d completed',
                 d.owned, d.installed, d.total_hours, d.completed)
             if d.average_rating then meta = meta .. string.format(' · %.1f/100', d.average_rating) end
             for _, other in ipairs(d.games) do
-                if not seen[other.id] then
+                local title = not seen[other.id] and label(other.name)
+                if title and title ~= '' then
                     seen[other.id] = true
-                    items[#items + 1] = {game_id = other.id, title = other.name,
-                        subtitle = d.name .. ' · ' .. d.role, meta = meta}
+                    items[#items + 1] = {game_id = other.id, title = title, subtitle = subtitle, meta = meta}
                 end
             end
         end
@@ -387,7 +422,7 @@ function ui_resolve(raw)
     elseif p.slot == 'settings.company-companion' then
         component = 'metadata-rows'
         payload = {rows = {{label = 'Company Companion', value = 'Developers and publishers · offline'}}}
-    elseif p.slot == 'details.company-companion' then
+    elseif p.slot == 'details.game-relations' then
         component, payload = 'list', details(p)
     end
     if not payload then return 'null' end

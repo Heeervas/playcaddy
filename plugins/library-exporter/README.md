@@ -16,8 +16,14 @@ The settings slot lists `csv` (default), `markdown` / `md`, and `json`. The
 catalog contains only ID, name, source, installed flag and effective seconds,
 not paths or notes. Name plus source is limited to 256 UTF-8 bytes per row.
 CSV uses CRLF records, doubled quotes and quoted text; an apostrophe guards
-formula prefixes `=`, `+`, `-`, `@` even after leading whitespace. Markdown
-escapes cell delimiters and markup. JSON is one array, including `[]` when empty.
+formula prefixes `=`, `+`, `-`, `@` and carriage returns even after leading
+whitespace. Leading UTF-8 BOMs are removed. Markdown replaces control bytes
+with spaces and escapes delimiters and markup. JSON is one array, including `[]`
+when empty.
+
+Omit `path` and `filename` or set each to the exact fixed filename for the
+format: `library.csv`, `library.md` or `library.json`. Other values return
+`invalid_path` before the plugin queries games or writes anything.
 
 ## Broker expectations
 
@@ -37,6 +43,7 @@ escapes cell delimiters and markup. JSON is one array, including `[]` when empty
 
 ## Tests
 
-Evaluate `src/main.lua` followed by `tests/test_library_exporter.lua` as one Blood
-`pkg/lua` chunk (500,000 steps, 16 MiB). The fixture returns the passed case count
-and checks the broker requests, not a physical filesystem implementation.
+Run `tests/test_library_exporter.lua` and `tests/test_export_boundaries.lua`
+separately. Prepend `src/main.lua` to each fixture and evaluate it as one Blood
+`pkg/lua` chunk (500,000 steps, 16 MiB). Each fixture returns the passed case
+count and checks broker requests, not a physical filesystem implementation.

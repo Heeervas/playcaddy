@@ -1,5 +1,6 @@
 -- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local null, empty_array = {}, {}
+local null = {}
+local ARRAY = {}
 local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
 
 local function utf8(n)
@@ -57,7 +58,8 @@ local function decode(s)
         local c = peek()
         if c == '"' then return quoted() end
         if c == '{' or c == '[' then
-            local result, close = {}, c == '{' and '}' or ']'
+            local result = c == '[' and setmetatable({}, ARRAY) or {}
+            local close = c == '{' and '}' or ']'
             pos = pos + 1
             if peek() ~= close then
                 local seen = c == '{' and {}
@@ -81,7 +83,6 @@ local function decode(s)
                 end
             end
             pos = pos + 1
-            if c == '[' and #result == 0 then return empty_array end
             return result
         end
         local token = assert(s:match('^[%w%.%+%-]+', pos))
@@ -114,7 +115,7 @@ end
 ESC_MAP[string.char(127)] = '\\u007f'
 
 local function is_list(v)
-    return type(v) == 'table' and (#v > 0 or v == empty_array)
+    return type(v) == 'table' and (#v > 0 or getmetatable(v) == ARRAY)
 end
 
 -- Object keys are fixed schema fields. Stable order also makes retries deterministic.
@@ -198,8 +199,12 @@ local function valid_slug(s)
         and not s:find('%-%-') and not s:match('^%-') and not s:match('%-$')
 end
 
+local function valid_title(title)
+    return type(title) == 'string' and #title <= 256 and not title:find('%c') and title:find('%S')
+end
+
 local function slugify(title)
-    if type(title) ~= 'string' or #title > 256 or title:find('%c') then return nil end
+    if not valid_title(title) then return nil end
     local slug = title:lower():gsub("'", ''):gsub('’', ''):gsub('[^a-z0-9]+', '-')
     slug = slug:gsub('^%-', ''):gsub('%-$', '')
     if valid_slug(slug) then return slug end
@@ -223,16 +228,21 @@ local function categories(body)
     if type(body) == 'table' and is_list(body.data) then return body.data end
 end
 
-local function percent(c) return string.format('%%%02X', c:byte()) end
+local PERCENT_MAP = {}
+for i = 0, 255 do PERCENT_MAP[string.char(i)] = string.format('%%%02X', i) end
 
 local function helix(title)
     local auth = rpc('auth.request', {provider = 'twitch', interactive = false})
     if not auth or auth.authenticated ~= true or type(auth.handle) ~= 'string' or #auth.handle > 256
         or not auth.handle:find('%S') then return nil, 'not_authenticated' end
-    local query = title:gsub('[^a-zA-Z0-9_.~%-]', percent)
+    local query = title:gsub('[^a-zA-Z0-9_.~%-]', PERCENT_MAP)
     local reply = rpc('http.request', {url = 'https://api.twitch.tv/helix/games?name=' .. query,
         auth_handle = auth.handle, method = 'GET'})
-    if not reply or (reply.status_code or reply.status) ~= 200 then return nil, 'lookup_failed' end
+    local status = reply and (reply.status_code or reply.status)
+    if status == 401 then return nil, 'not_authenticated' end
+    if status == 429 then return nil, 'rate_limited' end
+    if type(status) == 'number' and status >= 500 then return nil, 'provider_error' end
+    if status ~= 200 then return nil, 'lookup_failed' end
     local data = categories(reply.body)
     if not data or #data ~= 1 or type(data[1]) ~= 'table' or type(data[1].name) ~= 'string'
         or data[1].name:lower() ~= title:lower() then return nil, 'no_match' end
@@ -254,13 +264,14 @@ local function run(p)
         slug = candidate
     end
     if slug ~= nil and not valid_slug(slug) then return failure('invalid_slug') end
-    local title = p.title or p.name or (p.game and p.game.name)
-    if not title and (not slug or p.verify == true) then
+    local title = p.title
+    if title == nil then title = p.name or (p.game and p.game.name) end
+    if title == nil and (not slug or p.verify == true) then
         local game = lookup(id)
         title = game and game.name
     end
     if p.verify == true then
-        if not slugify(title) then return failure('invalid_title') end
+        if not valid_title(title) then return failure('invalid_title') end
         local verified, reason = helix(title)
         if not verified then return failure(reason) end
         if slug and verified ~= slug then return failure('category_mismatch') end

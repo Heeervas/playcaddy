@@ -1,5 +1,6 @@
 -- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local null, empty_array = {}, {}
+local null = {}
+local ARRAY = {}
 local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
 
 local function utf8(n)
@@ -57,7 +58,8 @@ local function decode(s)
         local c = peek()
         if c == '"' then return quoted() end
         if c == '{' or c == '[' then
-            local result, close = {}, c == '{' and '}' or ']'
+            local result = c == '[' and setmetatable({}, ARRAY) or {}
+            local close = c == '{' and '}' or ']'
             pos = pos + 1
             if peek() ~= close then
                 local seen = c == '{' and {}
@@ -81,7 +83,6 @@ local function decode(s)
                 end
             end
             pos = pos + 1
-            if c == '[' and #result == 0 then return empty_array end
             return result
         end
         local token = assert(s:match('^[%w%.%+%-]+', pos))
@@ -114,7 +115,7 @@ end
 ESC_MAP[string.char(127)] = '\\u007f'
 
 local function is_list(v)
-    return type(v) == 'table' and (#v > 0 or v == empty_array)
+    return type(v) == 'table' and (#v > 0 or getmetatable(v) == ARRAY)
 end
 
 -- Object keys are fixed schema fields. Stable order also makes retries deterministic.
@@ -214,7 +215,15 @@ local function provider(host)
     return host
 end
 
-local function unescape(hex) return string.char(tonumber(hex, 16)) end
+-- Accept mixed-case hex escapes without a Lua callback per byte.
+local PERCENT_MAP = {}
+local HEX = '0123456789abcdefABCDEF'
+for i = 1, #HEX do
+    for j = 1, #HEX do
+        local pair = HEX:sub(i, i) .. HEX:sub(j, j)
+        PERCENT_MAP[pair] = string.char(tonumber(pair, 16))
+    end
+end
 
 local function clean(url)
     if type(url) ~= 'string' or #url > 2048 or url:find('[%s%c\\<>"`]') then return nil end
@@ -224,13 +233,13 @@ local function clean(url)
     local host, name = provider(authority:lower():gsub(':443$', ''))
     if not host then return nil end
     -- Keep path escapes, meaningful arguments and fragments byte-for-byte.
-    if tail:gsub('%%(%x%x)', unescape):find('[%c\\]') then return nil end
+    if tail:gsub('%%(%x%x)', PERCENT_MAP):find('[%c\\]') then return nil end
     local path, fragment = tail:match('^([^#]*)(.*)$')
     local start = path:find('?', 1, true)
     local keep = {}
     if start then
         for pair in path:sub(start + 1):gmatch('[^&]+') do
-            local key = pair:match('^[^=]*'):gsub('%%(%x%x)', unescape):lower()
+            local key = pair:match('^[^=]*'):gsub('%%(%x%x)', PERCENT_MAP):lower()
             if key ~= 'fbclid' and key ~= 'gclid' and key:sub(1, 4) ~= 'utm_' then
                 keep[#keep + 1] = pair
             end

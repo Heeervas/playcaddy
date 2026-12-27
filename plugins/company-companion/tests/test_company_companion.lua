@@ -30,7 +30,7 @@ local snapshot = [[{"games":[
     {"id":2,"name":"Two","developer":"Acme","publisher":"House","rating":75,"playtime_s":1800},
     {"id":3,"name":"Three","publisher":"Acme","rating":null}
 ]}]]
-local slot = '{"slot":"details.company-companion","game":{"id":1,"developer":"Acme","publisher":"House"}}'
+local slot = '{"slot":"details.game-relations","game":{"id":1,"developer":"Acme","publisher":"House"}}'
 
 test('lifecycle, manual refresh and settings', function()
     assert(decode(initialize()).protocol == 1 and decode(shutdown()).ok)
@@ -50,7 +50,7 @@ test('separate roles, count each game once and average rated games; collapse and
 
     local ui = decode(ui_resolve(slot))
     assert(ui.component == 'list' and #ui.payload.items == 1 and ui.payload.items[1].title == 'Two')
-    assert(ui_resolve('{"slot":"details.company-companion","game":{"id":3,"publisher":"Acme"}}') == 'null')
+    assert(ui_resolve('{"slot":"details.game-relations","game":{"id":3,"publisher":"Acme"}}') == 'null')
     assert(decode(library_sync('{"games":[]}')).ok and ui_resolve(slot) == 'null')
 end)
 
@@ -75,6 +75,12 @@ end)
 test('failed cache write never claims success', function()
     denied = 'kv.set'
     assert(decode(metadata_resolve('{"games":[{"id":1,"name":"A","developer":"Dev"}]}')).error == 'cache_failed' and not next(cache))
+end)
+
+test('decoded arrays are independent and retain their JSON type', function()
+    local a = decode('[]')
+    a[1] = 7
+    assert(encode(decode('[]')) == '[]' and encode(a) == '[7]' and encode(decode('{}')) == '{}')
 end)
 
 return passed

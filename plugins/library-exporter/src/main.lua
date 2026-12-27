@@ -1,5 +1,6 @@
 -- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local null, empty_array = {}, {}
+local null = {}
+local ARRAY = {}
 local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
 
 local function utf8(n)
@@ -57,7 +58,8 @@ local function decode(s)
         local c = peek()
         if c == '"' then return quoted() end
         if c == '{' or c == '[' then
-            local result, close = {}, c == '{' and '}' or ']'
+            local result = c == '[' and setmetatable({}, ARRAY) or {}
+            local close = c == '{' and '}' or ']'
             pos = pos + 1
             if peek() ~= close then
                 local seen = c == '{' and {}
@@ -69,7 +71,10 @@ local function decode(s)
                         seen[key] = true
                         pos = pos + 1
                         local v = value(depth + 1)
-                        if v ~= null then result[key] = v end
+                        -- An explicit null destination is not an omitted filename.
+                        if v ~= null or (depth == 0 and (key == 'path' or key == 'filename')) then
+                            result[key] = v
+                        end
                     else
                         -- Keep null array slots so ipairs reaches later elements.
                         result[#result + 1] = value(depth + 1)
@@ -81,7 +86,6 @@ local function decode(s)
                 end
             end
             pos = pos + 1
-            if c == '[' and #result == 0 then return empty_array end
             return result
         end
         local token = assert(s:match('^[%w%.%+%-]+', pos))
@@ -114,7 +118,7 @@ end
 ESC_MAP[string.char(127)] = '\\u007f'
 
 local function is_list(v)
-    return type(v) == 'table' and (#v > 0 or v == empty_array)
+    return type(v) == 'table' and (#v > 0 or getmetatable(v) == ARRAY)
 end
 
 -- Object keys are fixed schema fields. Stable order also makes retries deterministic.
@@ -181,15 +185,18 @@ local headers = {
     json = '['
 }
 
+local CONTROLS = '[%z\1-\9\11\12\14-\31\127]'
+
 local function csv(text)
     -- Quoting alone does not stop spreadsheets from executing formulas.
-    text = text:gsub('^\239\187\191', ''):gsub('[%z\1-\9\11\12\14-\31\127]', ' ')
-    if text:find('^[%s%c]*[=+@%-]') then text = "'" .. text end
+    while text:sub(1, 3) == '\239\187\191' do text = text:sub(4) end
+    text = text:gsub(CONTROLS, ' ')
+    if text:find('^[%s%c]*[=+@%-\r]') then text = "'" .. text end
     return '"' .. text:gsub('"', '""') .. '"'
 end
 
 local function markdown(text)
-    text = text:gsub('&', '&amp;'):gsub('<', '&lt;'):gsub('>', '&gt;')
+    text = text:gsub(CONTROLS, ' '):gsub('&', '&amp;'):gsub('<', '&lt;'):gsub('>', '&gt;')
     return (text:gsub('([\\|%[%]_*`~])', '\\%1'):gsub('[\r\n]+', ' '))
 end
 
@@ -260,6 +267,11 @@ local function export_page(p, offset, handle)
     local format = p.format or 'csv'
     if format == 'markdown' then format = 'md' end
     if not headers[format] then return failure('invalid_format') end
+    -- Allow only the fixed basename for this format, including on continuations.
+    local path = 'library.' .. format
+    if (p.path ~= nil and p.path ~= path) or (p.filename ~= nil and p.filename ~= path) then
+        return failure('invalid_path')
+    end
     if p.full ~= nil and type(p.full) ~= 'boolean' then return failure('invalid_selection') end
     local ids = p.game_ids
     if ids == nil then ids = p.selected_ids end
@@ -280,7 +292,6 @@ local function export_page(p, offset, handle)
         parts[#parts + 1] = line
     end
     if not more and format == 'json' then parts[#parts + 1] = ']' end
-    local path = 'library.' .. format
     local write = rpc('fs.write', {scope = 'exports', path = path, atomic = true, content = table.concat(parts),
         handle = handle, row_offset = offset, final = not more, request_id = p.request_id, revision = page.revision}, true)
     if not write then return failure('write_failed') end

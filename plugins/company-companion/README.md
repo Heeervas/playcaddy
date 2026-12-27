@@ -2,12 +2,14 @@
 
 Offline Protocol v1 Lua package. **Refresh company dossiers** invokes
 `company-companion.refresh`; `library.sync` and `metadata.resolve` also refresh.
-The settings slot describes the source. The details list **More from this developer / publisher**
+The `details.game-relations` list **More from this developer / publisher**
 excludes the selected game, combines shared credits, and collapses without matches.
+It neutralizes markup, script schemes and controls in game and company labels,
+skips empty titles and ignores malformed cached dossiers.
 
 ## Data and broker expectations
 
-- Pass a complete small `games` array or omit it to use `games.query` with
+- Pass a complete `games` array (up to 24 games) or omit it to use `games.query` with
   `include_companies`, hidden and secondary games included. Supply unique positive
   `id`, `name`, and `developers` / `publishers` (strings or `{name}` entries;
   singular `developer` / `publisher` strings also work). Names are whitespace
@@ -27,6 +29,7 @@ excludes the selected game, combines shared credits, and collapses without match
 
 ## Tests
 
-Evaluate `src/main.lua` followed by `tests/test_company_companion.lua` in one
-Blood `pkg/lua` chunk (500,000 steps, 16 MiB). The fixture supplies `host_call`
-and returns the passed case count. No library or network access is needed.
+Run `tests/test_company_companion.lua` and `tests/test_company_boundaries.lua`
+separately. Prepend `src/main.lua` to each fixture and evaluate it as one Blood
+`pkg/lua` chunk (500,000 steps, 16 MiB). Each fixture supplies `host_call` and
+returns the passed case count. No library or network access is needed.
