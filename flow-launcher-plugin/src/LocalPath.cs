@@ -71,7 +71,7 @@ internal static class LocalPath
         if (trimmed.IsEmpty) return false;
         var dot = trimmed.IndexOf('.');
         var stem = (dot >= 0 ? trimmed[..dot] : trimmed).TrimEnd(' ');
-        if (stem.Length is < 3 or > 6) return false;
+        if (stem.Length is < 3 or > 7) return false;
 
         if (stem.Length == 4)
         {

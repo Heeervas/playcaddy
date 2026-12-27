@@ -158,6 +158,9 @@ public class ProjectionStoreTests
     [InlineData(@"C:\PlayCaddy\flow.json:ads", false)]
     [InlineData(@"C:\PlayCaddy:ads\flow.json", false)]
     [InlineData(@"C:\PlayCaddy\CON.json", false)]
+    [InlineData(@"C:\PlayCaddy\CONIN$.json", false)]
+    [InlineData(@"C:\PlayCaddy\CONOUT$.json", false)]
+    [InlineData(@"C:\CONOUT$\flow.json", false)]
     [InlineData(@"C:\PlayCaddy\NUL.json", false)]
     [InlineData(@"C:\PlayCaddy\PRN.json", false)]
     [InlineData(@"C:\PlayCaddy\AUX.json", false)]
@@ -176,14 +179,56 @@ public class ProjectionStoreTests
     public void Windows_projection_path_rules_reject_unc_devices_ads_and_non_json(string path, bool expected) =>
         Assert.Equal(expected, LocalPath.IsLocalProjection(path, windowsRules: true));
 
+    [Theory]
+    [InlineData(@"C:\PlayCaddy\CONOUT$", false)]
+    [InlineData(@"C:\PlayCaddy\CONIN$", false)]
+    [InlineData(@"C:\PlayCaddy\cover.jpg", true)]
+    public void Windows_local_path_rules_reject_seven_char_conout_device(string path, bool expected) =>
+        Assert.Equal(expected, LocalPath.IsLocal(path, windowsRules: true));
+
+    [Theory]
+    [InlineData(@"\\?\C:\Users\me\PlayCaddy\flow.json", ProjectionStore.DriveFixed, true)]
+    [InlineData(@"\\?\D:\PlayCaddy\flow.json", ProjectionStore.DriveRemovable, true)]
+    [InlineData(@"\\?\R:\PlayCaddy\flow.json", ProjectionStore.DriveRamdisk, true)]
+    [InlineData(@"\\?\Z:\PlayCaddy\flow.json", ProjectionStore.DriveRemote, false)]
+    [InlineData(@"\\?\Z:\PlayCaddy\flow.json", ProjectionStore.DriveUnknown, false)]
+    [InlineData(@"\\?\Z:\PlayCaddy\flow.json", ProjectionStore.DriveNoRootDir, false)]
+    [InlineData(@"\\?\UNC\server\share\flow.json", ProjectionStore.DriveFixed, false)]
+    [InlineData(@"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\flow.json", ProjectionStore.DriveFixed, false)]
+    [InlineData(@"\\?\C:\PlayCaddy\library.sqlite", ProjectionStore.DriveFixed, false)]
+    [InlineData("", ProjectionStore.DriveFixed, false)]
+    public void Resolved_windows_final_path_requires_local_drive_json_file(string finalPath, uint driveType, bool expected) =>
+        Assert.Equal(expected, ProjectionStore.IsAllowedWindowsFinalPath(finalPath, _ => driveType));
+
     [Fact]
-    public void Refuses_to_load_symlinks_and_non_json_paths()
+    public void Refuses_to_load_symlinks_intermediate_directory_junctions_remote_drives_and_non_json_paths()
     {
         using var temp = new TempFolder();
-        var real = temp.Write("real.json", Fixtures.Document(Fixtures.Row()));
+        var realDir = Directory.CreateDirectory(temp.File("realdir")).FullName;
+        var real = Path.Combine(realDir, "real.json");
+        File.WriteAllText(real, Fixtures.Document(Fixtures.Row()));
+
         var link = temp.File("flow.json");
         File.CreateSymbolicLink(link, real);
         Assert.Empty(new ProjectionStore(link).Load().Games);
+
+        // Intermediate directory symlink/junction must be rejected even if the leaf file is regular.
+        var linkedDir = temp.File("linkeddir");
+        Directory.CreateSymbolicLink(linkedDir, realDir);
+        Assert.Empty(new ProjectionStore(Path.Combine(linkedDir, "real.json")).Load().Games);
+
+        // Simulated Windows intermediate directory junction check.
+        Assert.Throws<InvalidDataException>(() => ProjectionStore.ValidateParentDirectories(
+            "/a/junction/sub/flow.json",
+            dir => dir == "/a/junction" ? FileAttributes.Directory | FileAttributes.ReparsePoint : FileAttributes.Directory));
+
+        // Simulated mapped network drive rejection on opened handle keeps snapshot empty.
+        var remoteStore = new ProjectionStore(real, _ =>
+        {
+            if (!ProjectionStore.IsAllowedWindowsFinalPath(@"\\?\Z:\PlayCaddy\flow.json", _ => ProjectionStore.DriveRemote))
+                throw new InvalidDataException("remote drive");
+        });
+        Assert.Empty(remoteStore.Load().Games);
 
         var sqlite = temp.Write("library.sqlite", Fixtures.Document(Fixtures.Row()));
         Assert.Empty(new ProjectionStore(sqlite).Load().Games);

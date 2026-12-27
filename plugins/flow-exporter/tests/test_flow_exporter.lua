@@ -76,6 +76,13 @@ local function event(name, id)
     return decode(job_run('{"event":"' .. name .. '","game_id":' .. id .. ',"generated_at":"' .. STAMP .. '"}'))
 end
 
+local function find_part(pattern)
+    for path, content in pairs(files) do
+        if path:find(pattern) then return path, content end
+    end
+    return nil, nil
+end
+
 -- The published file must list exactly the visible library, once each.
 local function projection()
     local doc, expected = decode(files['flow.json']), 0
@@ -98,6 +105,7 @@ end
 
 local function test(name, fn)
     library, kv, files, jobs, keys, calls, denied, crash, has_more = {}, {}, {}, {}, {}, {}, nil, nil, true
+    INVALIDATED_GEN = 0
     fn()
     passed = passed + 1
     print('ok - ' .. name)
@@ -150,6 +158,7 @@ test('a large library is staged by page and published once, at the end', functio
         for _, n in ipairs({PAGE_SIZE - 1, PAGE_SIZE, PAGE_SIZE + 1, PAGE_SIZE * 3, PAGE_SIZE * 3 + 5}) do
             fill(n)
             files, jobs, kv, keys = {['flow.json'] = 'previous'}, {}, {}, {}
+            INVALIDATED_GEN = 0
             local first = rebuild_index()
             assert(first.ok and first.published == (n <= PAGE_SIZE))
             if n > PAGE_SIZE then assert(files['flow.json'] == 'previous') end
@@ -159,19 +168,20 @@ test('a large library is staged by page and published once, at the end', functio
     end
 end)
 
-test('one changed game writes a new generation-specific partition without overwriting committed ones', function()
+test('one changed game writes a new content-addressed generation partition without overwriting committed ones', function()
     fill(PAGE_SIZE * 3)
     rebuild_index()
     drain()
-    local old_part2 = files['flow.json.part-g1-2.json']
-    assert(type(old_part2) == 'string' and #old_part2 > 0)
+    local old_path, old_part2 = find_part('^flow%.json%.part%-g1%-p2%-%x+%.json$')
+    assert(old_path and type(old_part2) == 'string' and #old_part2 > 0)
     local id = PAGE_SIZE + 3
     library[id].is_favorite, calls = true, {}
     assert(event('game.favorite_changed', id).published)
     assert(table.concat(calls, ' ') == 'kv.get games.query kv.set fs.write fs.write kv.set')
-    -- Committed partition from gen 1 must stay untouched; gen 2 wrote its own path.
-    assert(files['flow.json.part-g1-2.json'] == old_part2)
-    assert(files['flow.json.part-g2-2.json'] ~= nil and files['flow.json.part-g2-2.json'] ~= old_part2)
+    -- Committed partition from gen 1 must stay untouched; gen 2 wrote its own content-addressed path.
+    assert(files[old_path] == old_part2)
+    local new_path, new_part2 = find_part('^flow%.json%.part%-g2%-p2%-%x+%.json$')
+    assert(new_path and new_path ~= old_path and new_part2 ~= old_part2)
     assert(projection().games[id].is_favorite)
     library[id].is_hidden = true
     assert(event('game.metadata_changed', id).games == PAGE_SIZE * 3 - 1)
@@ -200,7 +210,6 @@ test('changes during an export coalesce and never publish the stale snapshot', f
     end
     assert(drain() >= 1)
     broker['fs.write'] = orig_write
-    -- Only the fresh clean generation may ever write flow.json (never the stale one with hidden game 1).
     assert(#writes_to_target == 1)
     local doc = projection()
     assert(#doc.games == 80 and doc.games[1].id == 2 and #jobs == 0)
@@ -211,25 +220,57 @@ test('dirty rebuild discarded without replacing last good projection even if cor
     rebuild_index()
     drain()
     local last_good = files['flow.json']
-    -- Start a new rebuild, then hide game 1 after page 1.
     rebuild_index()
     library[1].is_hidden = true
     assert(event('game.metadata_changed', 1).coalesced)
-    -- Fail fs.write during the restarted corrective pass: last_good must remain untouched.
     denied = 'fs.write'
     local res = run(table.remove(jobs, 1))
     denied = nil
     assert(not res.ok and files['flow.json'] == last_good)
 end)
 
+test('failed dirty-state persistence still blocks stale publication via in-memory invalidation', function()
+    fill(81)
+    rebuild_index()
+    drain()
+    local last_good = files['flow.json']
+
+    -- Start gen 2 rebuild (page 1 staged, continuation queued).
+    assert(rebuild_index().ok)
+    assert(#jobs == 1)
+
+    -- Hide game 1, send change event while kv.set FAILS: must report dirty_persist_failed!
+    library[1].is_hidden = true
+    denied = 'kv.set'
+    local evt = event('game.metadata_changed', 1)
+    assert(not evt.ok and evt.error == 'dirty_persist_failed')
+    -- Even if the continuation runs while kv.set is still broken, it must NEVER publish gen 2.
+    local blocked = run(jobs[1])
+    assert(not blocked.ok and files['flow.json'] == last_good)
+    denied = nil
+
+    -- Once kv.set recovers, running the continuation sees gen 2 <= INVALIDATED_GEN,
+    -- discards gen 2 without publishing stale rows, and rebuilds cleanly under gen 3.
+    local writes_to_target = 0
+    local orig_write = broker['fs.write']
+    broker['fs.write'] = function(p)
+        orig_write(p)
+        if p.path == 'flow.json' then writes_to_target = writes_to_target + 1 end
+    end
+    assert(drain() >= 1)
+    broker['fs.write'] = orig_write
+    assert(writes_to_target == 1)
+    local doc = projection()
+    assert(#doc.games == 80 and doc.games[1].id == 2)
+end)
+
 test('failed rebuild cannot corrupt next published projection or reuse idempotency keys', function()
     fill(81)
     rebuild_index()
     drain()
-    local g1_part1 = files['flow.json.part-g1-1.json']
-    assert(g1_part1 ~= nil)
+    local g1_path, g1_part1 = find_part('^flow%.json%.part%-g1%-p1%-%x+%.json$')
+    assert(g1_path and g1_part1 ~= nil)
 
-    -- Hide game 1 and rebuild; allow begin kv.set and first partition write, then fail next kv.set.
     library[1].is_hidden = true
     local orig_kv_set = broker['kv.set']
     local kv_writes = 0
@@ -241,10 +282,8 @@ test('failed rebuild cannot corrupt next published projection or reuse idempoten
     local failed = rebuild_index()
     broker['kv.set'] = orig_kv_set
     assert(not failed.ok and failed.error == 'state_failed')
-    -- Gen 1 partition must never have been overwritten.
-    assert(files['flow.json.part-g1-1.json'] == g1_part1)
+    assert(files[g1_path] == g1_part1)
 
-    -- Now update game 81 (Astra Finding 1 repro): must publish 80 unique visible games, never duplicate IDs.
     library[81].is_favorite = true
     local res = event('game.favorite_changed', 81)
     assert(res.ok)
@@ -253,48 +292,101 @@ test('failed rebuild cannot corrupt next published projection or reuse idempoten
     assert(#doc.games == 80 and doc.games[1].id == 2 and doc.games[80].id == 81 and doc.games[80].is_favorite)
 end)
 
-test('retrying after failed state save never reuses fs.write idempotency keys with different content', function()
-    fill(81)
-    rebuild_index()
-    drain()
-
+test('61-game continuation retry after failed kv.set uses distinct content-addressed partition paths and keys', function()
+    fill(61)
     local orig_write, orig_kv_set = broker['fs.write'], broker['kv.set']
-    local seen_write_keys = {}
+    local write_keys = {}
     broker['fs.write'] = function(p)
-        if seen_write_keys[p.idempotency_key] then
-            -- Deduplicating broker ignores duplicate key writes and keeps first content.
-            return '{"ok":true}'
-        end
-        seen_write_keys[p.idempotency_key] = true
+        if write_keys[p.idempotency_key] then return '{"ok":true}' end
+        write_keys[p.idempotency_key] = p.path
         return orig_write(p)
     end
-    local kv_writes = 0
-    broker['kv.set'] = function(p)
-        kv_writes = kv_writes + 1
-        if kv_writes >= 2 then error('kv.set down after page 1 stage') end
-        return orig_kv_set(p)
-    end
-    local first_fail = rebuild_index()
-    broker['kv.set'] = orig_kv_set
-    assert(not first_fail.ok and first_fail.error == 'state_failed')
 
-    -- Hide game 1 and retry rebuild: must use a new generation and new keys so game 1 is absent.
-    library[1].is_hidden = true
-    jobs = {}
+    -- Start rebuild: page 1 succeeds, page 2 fails ALL kv.set calls (both page save and abandon)
+    -- so KV still holds active = { gen = 1, after = 20, count = 1 }!
     assert(rebuild_index().ok)
+    local page2_job = table.remove(jobs, 1)
+    broker['kv.set'] = function() error('kv.set unavailable during page 2 save and abandon') end
+    local res = run(page2_job)
+    broker['kv.set'] = orig_kv_set
+    assert(not res.ok and res.error == 'state_failed')
+
+    local first_p2_path, first_p2_content = find_part('^flow%.json%.part%-g1%-p2%-%x+%.json$')
+    assert(first_p2_path ~= nil)
+
+    -- Mutate game 25 (in page 2) without changing generation, then retry the SAME continuation job!
+    library[25].is_favorite = true
+    assert(run(page2_job).ok)
     drain()
     broker['fs.write'] = orig_write
+
+    -- Original staged file is untouched AND a second content-addressed file exists for the mutated page 2.
+    assert(files[first_p2_path] == first_p2_content)
+    local p2_count = 0
+    for path in pairs(files) do
+        if path:find('^flow%.json%.part%-g1%-p2%-%x+%.json$') then p2_count = p2_count + 1 end
+    end
+    assert(p2_count == 2)
     local doc = projection()
-    assert(#doc.games == 80 and doc.games[1].id == 2)
+    assert(#doc.games == 61 and doc.games[25].is_favorite)
 end)
 
-test('oversized projection exceeding 33554432 bytes is rejected without replacing flow.json', function()
+test('failed final commit retry under deduplicating broker republishes with new manifest key and matching counts', function()
+    fill(61)
+    local orig_write, orig_kv_set = broker['fs.write'], broker['kv.set']
+    local write_keys = {}
+    broker['fs.write'] = function(p)
+        if write_keys[p.idempotency_key] then return '{"ok":true}' end
+        write_keys[p.idempotency_key] = true
+        return orig_write(p)
+    end
+
+    -- Run pages 1..3 so only the final page (game 61) remains queued.
+    assert(rebuild_index().ok)
+    assert(run(table.remove(jobs, 1)).ok)
+    assert(run(table.remove(jobs, 1)).ok)
+    assert(#jobs == 1)
+    local final_job = table.remove(jobs, 1)
+
+    -- Allow final stage + publish (61 games), then fail final commit kv.set!
+    broker['kv.set'] = function() error('kv.set failed on final commit') end
+    local failed_commit = run(final_job)
+    broker['kv.set'] = orig_kv_set
+    assert(not failed_commit.ok and failed_commit.error == 'state_failed')
+    assert(#decode(files['flow.json']).games == 61)
+
+    -- Now hide game 61 and retry the SAME final continuation job:
+    -- Content-addressed publish key must differ so deduplicating broker publishes 60 games matching manifest!
+    library[61].is_hidden = true
+    local retried = run(final_job)
+    broker['fs.write'] = orig_write
+    assert(retried.ok and retried.published and retried.games == 60)
+    local doc = projection()
+    assert(#doc.games == 60)
+    local ui = decode(ui_resolve('{"slot":"settings.flow-exporter"}'))
+    assert(ui.payload.rows[3].value == '60')
+end)
+
+test('oversized single row exceeding MAX_PARTITION_BYTES is rejected cleanly with row_too_large', function()
     files['flow.json'] = 'previous'
-    local big_name = string.rep('X', 60000)
+    local huge = string.rep('Z', 60000)
+    library = {game(1, {name = huge}), game(2, {name = huge})}
+    local res = rebuild_index()
+    assert(not res.ok and res.error == 'row_too_large')
+    assert(files['flow.json'] == 'previous')
+    for path, content in pairs(files) do
+        if path ~= 'flow.json' then assert(#content <= MAX_PARTITION_BYTES) end
+    end
+end)
+
+test('oversized projection exceeding 33554432 bytes with valid rows is rejected without replacing flow.json', function()
+    files['flow.json'] = 'previous'
+    -- Each row is ~40,200 bytes (<= MAX_PARTITION_BYTES = 49,152), 850 rows = ~34.17 MB > 33,554,432 bytes.
+    local big_name = string.rep('X', 40000)
     local orig_query = broker['games.query']
     broker['games.query'] = function(p)
         local page, more = {}, false
-        local total = 600 -- 600 * ~60,200 bytes > 36,000,000 bytes > 33,554,432
+        local total = 850
         for id = p.after_id + 1, total do
             if #page == p.limit then more = true break end
             page[#page + 1] = encode(game(id, {name = big_name}))
@@ -310,11 +402,14 @@ test('oversized projection exceeding 33554432 bytes is rejected without replacin
     assert(files['flow.json'] == 'previous')
 end)
 
-test('large-title rows are bounded per page by byte budget and adapt query limit', function()
-    local big = string.rep('T', 6000)
+test('large CJK and emoji rows shrink query batch before decode and keep every partition within MAX_PARTITION_BYTES', function()
+    -- 6,000 CJK chars (18,000 UTF-8 bytes) and 6,000 emoji (24,000 UTF-8 bytes): 20 rows exceed MAX_PAGE_INPUT_BYTES!
+    local cjk = string.rep('\228\184\173', 6000)
+    local emoji = string.rep('\240\159\142\174', 6000)
     library = {}
     for id = 1, 40 do
-        library[id] = game(id, {name = (id % 3 == 0 and '   ' or '') .. big .. id})
+        local prefix = (id % 3 == 0) and '   ' or ''
+        library[id] = game(id, {name = prefix .. ((id % 2 == 0) and emoji or cjk) .. id})
     end
     local observed_limits = {}
     local orig_query = broker['games.query']
@@ -325,10 +420,10 @@ test('large-title rows are bounded per page by byte budget and adapt query limit
     assert(rebuild_index().ok)
     drain()
     broker['games.query'] = orig_query
-    -- After page 1 hits MAX_PAGE_BYTES, subsequent queries must use a smaller limit.
+    -- Page 1 had to shrink limit below PAGE_SIZE before decoding the oversized raw response.
     assert(#observed_limits > 2 and observed_limits[2] < PAGE_SIZE)
     for path, content in pairs(files) do
-        if path ~= 'flow.json' then assert(#content <= MAX_PAGE_BYTES) end
+        if path ~= 'flow.json' then assert(#content <= MAX_PARTITION_BYTES) end
     end
     projection()
 end)
@@ -384,6 +479,7 @@ test('a crash at any host call recovers by running the job again', function()
     local real, total = pcall, #calls
     for at = 1, total do
         files, jobs, kv, keys, calls = {['flow.json'] = 'previous'}, {}, {}, {}, {}
+        INVALIDATED_GEN = 0
         -- Instruction and memory limits cannot be caught in the host, so pcall must not catch this either.
         pcall = function(fn, ...)
             local r = {real(fn, ...)}
@@ -412,6 +508,7 @@ test('broker failures report, keep the last projection and allow a fresh start',
     for method, reason in pairs({['games.query'] = 'query_failed', ['fs.write'] = 'write_failed',
         ['jobs.enqueue'] = 'enqueue_failed', ['kv.get'] = 'state_unavailable', ['kv.set'] = 'state_failed'}) do
         files, jobs, kv, keys = {['flow.json'] = 'previous'}, {}, {}, {}
+        INVALIDATED_GEN = 0
         denied = method
         local result = rebuild_index()
         assert(not result.ok and result.error == reason and files['flow.json'] == 'previous')
