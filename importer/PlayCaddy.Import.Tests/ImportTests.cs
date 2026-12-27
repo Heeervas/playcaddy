@@ -395,6 +395,59 @@ public sealed class ImportTests : IDisposable
     }
 
     [Fact]
+    public void Failed_rollback_preserves_staging_backups_and_surfaces_error()
+    {
+        playnite.Import(TransferMode.Copy);
+
+        string sourceCover = Path.Combine(
+            playnite.Source, "library", "files", SyntheticPlaynite.Portal.ToString("D"), "cover.jpg");
+        string publishedCover = Path.Combine(
+            playnite.Destination,
+            ImportPipeline.MediaFolder,
+            MediaCatalogBuilder.LibraryFolder,
+            SyntheticPlaynite.Portal.ToString("D"),
+            "cover.jpg");
+        string originalCoverBytes = File.ReadAllText(publishedCover);
+
+        File.WriteAllText(sourceCover, "replacement-cover-bytes");
+        File.SetLastWriteTimeUtc(sourceCover, DateTime.UtcNow.AddMinutes(2));
+
+        // After media publish moves replacement cover into place, lock that cover without FileShare.Delete
+        // and simulate a DB swap failure so rollback cannot restore the backup.
+        FileStream? coverLock = null;
+        try
+        {
+            var options = new ImportOptions(playnite.Source, playnite.Destination, TransferMode.Copy);
+            ImportException error = Assert.Throws<ImportException>(() => ImportPipeline.RunCore(
+                options,
+                log: null,
+                onAfterMediaPublish: () =>
+                {
+                    coverLock = new FileStream(
+                        publishedCover, System.IO.FileMode.Open, FileAccess.Read, FileShare.Read);
+                    throw new IOException("simulated database swap failure");
+                }));
+
+            Assert.Contains("backups were preserved", error.Message);
+            Assert.Contains(publishedCover, error.Message);
+            string backupRoot = Path.Combine(
+                playnite.Destination, ImportPipeline.StagingFolder, ImportPipeline.PublishBackupFolder);
+            Assert.True(Directory.Exists(backupRoot));
+            string[] backups = Directory.GetFiles(backupRoot);
+            Assert.Single(backups);
+            Assert.Equal(originalCoverBytes, File.ReadAllText(backups[0]));
+
+            // A subsequent run must refuse to silently delete preserved recovery backups.
+            ImportException second = Assert.Throws<ImportException>(() => playnite.Import(TransferMode.Copy));
+            Assert.Contains("recovery backups", second.Message);
+        }
+        finally
+        {
+            coverLock?.Dispose();
+        }
+    }
+
+    [Fact]
     public void Arguments_are_parsed_and_mistakes_rejected()
     {
         ImportOptions options = Program.ParseArguments(["--source", "a", "--dest", "b", "--mode", "copy", "--dry-run"]);

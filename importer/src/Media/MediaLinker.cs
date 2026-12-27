@@ -127,9 +127,13 @@ public sealed class MediaLinker
         }
     }
 
-    /// <summary>Best-effort reverse restore of files moved by <see cref="Publish"/>.</summary>
-    public static void Rollback(List<PublishedBackup> journal)
+    /// <summary>
+    /// Restores files moved by <see cref="Publish"/> in reverse order. Never silently drops errors:
+    /// returns one diagnostic per file that could not be restored, leaving its backup intact.
+    /// </summary>
+    public static List<string> Rollback(List<PublishedBackup> journal)
     {
+        List<string> errors = [];
         for (int index = journal.Count - 1; index >= 0; index--)
         {
             PublishedBackup entry = journal[index];
@@ -144,13 +148,13 @@ public sealed class MediaLinker
                     File.Delete(entry.PublishedPath);
                 }
             }
-            catch (IOException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-            }
-            catch (UnauthorizedAccessException)
-            {
+                errors.Add($"{entry.PublishedPath}: {exception.Message}");
             }
         }
+
+        return errors;
     }
 
     /// <summary>Returns the size of the file that will be at the destination once published.</summary>

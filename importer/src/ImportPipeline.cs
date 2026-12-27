@@ -17,6 +17,7 @@ public static class ImportPipeline
 
     /// <summary>Inside the destination, so that publishing is a rename on the same volume.</summary>
     public const string StagingFolder = "import.staging";
+    public const string PublishBackupFolder = "publish-backup";
     private const string SnapshotFolder = "snapshot";
 
     /// <summary>Everything the importer writes to or replaces in the destination.</summary>
@@ -28,6 +29,14 @@ public static class ImportPipeline
 
     /// <summary>Returns null for a snapshot-only run, which has nothing to reconcile.</summary>
     public static ReconciliationReport? Run(ImportOptions requested, Action<string>? log = null)
+    {
+        return RunCore(requested, log, onAfterMediaPublish: null);
+    }
+
+    internal static ReconciliationReport? RunCore(
+        ImportOptions requested,
+        Action<string>? log,
+        Action? onAfterMediaPublish)
     {
         log ??= _ => { };
         ImportOptions options = requested with
@@ -42,6 +51,15 @@ public static class ImportPipeline
             return DryRun(options, log);
         }
 
+        string staging = Path.Combine(options.DestinationDirectory, StagingFolder);
+        string backupRoot = Path.Combine(staging, PublishBackupFolder);
+        if (Directory.Exists(backupRoot) && Directory.EnumerateFileSystemEntries(backupRoot).Any())
+        {
+            throw new ImportException(
+                $"Previous interrupted rollback left recovery backups in '{backupRoot}'. "
+                + "Restore or remove those backups before running another import.");
+        }
+
         string snapshot = Path.Combine(options.DestinationDirectory, SnapshotFolder, "library");
         TakeSnapshot(options, snapshot, log);
         if (options.SnapshotOnly)
@@ -49,15 +67,18 @@ public static class ImportPipeline
             return null;
         }
 
-        string staging = Path.Combine(options.DestinationDirectory, StagingFolder);
         DeleteFolder(staging);
+        bool preserveStaging = false;
         try
         {
-            return StageAndPublish(options, snapshot, staging, log);
+            return StageAndPublish(options, snapshot, staging, log, onAfterMediaPublish, out preserveStaging);
         }
         finally
         {
-            DeleteFolder(staging);
+            if (!preserveStaging)
+            {
+                DeleteFolder(staging);
+            }
         }
     }
 
@@ -97,8 +118,11 @@ public static class ImportPipeline
         ImportOptions options,
         string snapshot,
         string staging,
-        Action<string> log)
+        Action<string> log,
+        Action? onAfterMediaPublish,
+        out bool preserveStaging)
     {
+        preserveStaging = false;
         string database = Path.Combine(options.DestinationDirectory, DatabaseFile);
         string stagedDatabase = Path.Combine(staging, DatabaseFile);
         Directory.CreateDirectory(staging);
@@ -142,7 +166,7 @@ public static class ImportPipeline
         }
 
         log("Publishing");
-        string backupRoot = Path.Combine(staging, "publish-backup");
+        string backupRoot = Path.Combine(staging, PublishBackupFolder);
         List<PublishedBackup> journal = [];
         try
         {
@@ -150,6 +174,8 @@ public static class ImportPipeline
             {
                 MediaLinker.Publish(transfer, backupRoot, journal);
             }
+
+            onAfterMediaPublish?.Invoke();
 
             if (File.Exists(database + "-wal") || DescribeVersion(database) != copiedVersion)
             {
@@ -159,9 +185,19 @@ public static class ImportPipeline
 
             File.Move(stagedDatabase, database, overwrite: true);
         }
-        catch
+        catch (Exception publishError)
         {
-            MediaLinker.Rollback(journal);
+            List<string> rollbackErrors = MediaLinker.Rollback(journal);
+            if (rollbackErrors.Count > 0)
+            {
+                preserveStaging = true;
+                throw new ImportException(
+                    $"Publish failed ({publishError.Message}) and rollback could not restore "
+                    + $"{rollbackErrors.Count} file(s); backups were preserved in '{backupRoot}': "
+                    + string.Join("; ", rollbackErrors),
+                    publishError);
+            }
+
             throw;
         }
 
