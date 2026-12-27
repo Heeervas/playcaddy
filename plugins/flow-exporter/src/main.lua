@@ -4,17 +4,17 @@
 -- exports one bounded page per job into content-addressed, generation-specific
 -- immutable partitions and publishes only after the last clean page is staged.
 local PAGE_SIZE = 20                  -- caps initial row count per page
-local MAX_PARTITION_BYTES = 49152     -- 48 KiB hard ceiling per staged partition and single row
+local MAX_PARTITION_BYTES = 40960     -- 40 KiB hard ceiling per staged partition and single row (fits 500k VM steps)
 local MAX_PAGE_BYTES = 32768          -- 32 KiB multi-row packing target keeps every job well under 500k steps
 local MAX_PAGE_INPUT_BYTES = 65536    -- raw query reply cap checked BEFORE decode
 local MAX_REQUEST = 1000000           -- host lines stop at 1 MiB, envelope included
 local MAX_PROJECTION_BYTES = 33554432 -- 32 MiB; matches MAX_BYTES in core/ipc/projection.blood
 local MAX_ID = 9007199254740991
 local MAX_WAITING = 25                -- events without a page of progress before starting over
-local SCOPE, TARGET, STATE_KEY = 'flow', 'flow.json', 'projection'
+local SCOPE, TARGET, STATE_KEY, DIRTY_KEY = 'flow', 'flow.json', 'projection', 'dirty_gen'
 
--- Monotonic high-water mark of generations invalidated in this worker, blocking
--- stale publication even if persisting active.dirty to KV failed.
+-- Monotonic high-water mark of generations invalidated in this worker, backing
+-- up the redundant durable KV markers (DIRTY_KEY and STATE_KEY).
 local INVALIDATED_GEN = 0
 
 local null = {}
@@ -61,33 +61,32 @@ local function unescape(chunk)
     end
 end
 
--- Fast deterministic 64-bit hex digest in pure Lua 5.1 (no bitwise ops).
--- Unrolled 32-byte blocks inspect every byte (~100k VM steps per 48 KiB) while
--- staying strictly inside IEEE-754 double's 53-bit exact integer mantissa.
+-- Strictly byte-order-sensitive 64-bit hex digest in pure Lua 5.1 (no bitwise ops).
+-- Packs 6 bytes losslessly into each 48-bit word (bijective: every byte position
+-- has a unique base-256 weight) and rolls two independent prime-modulus hashes
+-- over 24-byte blocks (4 words), staying strictly inside IEEE-754 double's 53-bit mantissa.
 local function digest16(s)
     local len, byte = #s, string.byte
     local h1 = (2166136261 + len) % 4294967291
     local h2 = (2654435761 + len) % 4294967279
-    local rem = len % 32
+    local rem = len % 24
     local stop = len - rem
-    for i = 1, stop, 32 do
-        local a1, a2, a3, a4, a5, a6, a7, a8,
-              b1, b2, b3, b4, b5, b6, b7, b8,
-              c1, c2, c3, c4, c5, c6, c7, c8,
-              d1, d2, d3, d4, d5, d6, d7, d8 = byte(s, i, i + 31)
-        local x = a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8
-            + (b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8) * 3
-            + a2 * 256 + b4 * 65536 + c6 * 16777216
-        local y = c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8
-            + (d1 + d2 + d3 + d4 + d5 + d6 + d7 + d8) * 5
-            + d2 * 256 + c4 * 65536 + a6 * 16777216
-        h1 = (h1 * 65521 + x + y * 7) % 4294967291
-        h2 = (h2 * 65519 + y + x * 11 + a1 + b3 * 13 + d8 * 17) % 4294967279
+    for i = 1, stop, 24 do
+        local a1, a2, a3, a4, a5, a6,
+              b1, b2, b3, b4, b5, b6,
+              c1, c2, c3, c4, c5, c6,
+              d1, d2, d3, d4, d5, d6 = byte(s, i, i + 23)
+        local w1 = a1 + a2 * 256 + a3 * 65536 + a4 * 16777216 + a5 * 4294967296 + a6 * 1099511627776
+        local w2 = b1 + b2 * 256 + b3 * 65536 + b4 * 16777216 + b5 * 4294967296 + b6 * 1099511627776
+        local w3 = c1 + c2 * 256 + c3 * 65536 + c4 * 16777216 + c5 * 4294967296 + c6 * 1099511627776
+        local w4 = d1 + d2 * 256 + d3 * 65536 + d4 * 16777216 + d5 * 4294967296 + d6 * 1099511627776
+        h1 = (h1 * 65521 + w1 + w2 * 3 + w3 * 5 + w4 * 7 + i) % 4294967291
+        h2 = (h2 * 65519 + w4 + w3 * 3 + w2 * 5 + w1 * 7 + i) % 4294967279
     end
     for i = stop + 1, len do
         local b = byte(s, i)
-        h1 = (h1 * 257 + b + 1) % 4294967291
-        h2 = (h2 * 263 + b + 7) % 4294967279
+        h1 = (h1 * 131 + b + 1) % 4294967291
+        h2 = (h2 * 65599 + b * 17 + i) % 4294967279
     end
     return string.format('%04x%04x%04x%04x',
         math.floor(h1 / 65536), h1 % 65536,
@@ -397,27 +396,36 @@ local function stage(gen, index, page)
     return hash
 end
 
--- Each shard is "after:part_gen:part_idx:hash:games:skipped:bytes ".
+-- Each shard is strictly 7 fields: "after:part_gen:part_idx:hash16:games:skipped:bytes ".
 local function shard_entry(after, part_gen, part_idx, hash, games, skipped, bytes)
     return string.format('%.0f:%.0f:%.0f:%s:%.0f:%.0f:%.0f ', after, part_gen, part_idx, hash, games, skipped, bytes)
 end
 
+-- Fail closed on ANY incompatible, malformed, or legacy shard entry (e.g. 6-field entries)
+-- or count mismatch so a partial manifest can never silently drop games.
 local function shard_list(manifest)
+    if type(manifest) ~= 'table' or is_array(manifest) or type(manifest.shards) ~= 'string' then return nil end
     local list = {}
-    for after, gen, idx, hash, games, skipped, bytes in
-        manifest.shards:gmatch('(%d+):(%d+):(%d+):(%x+):(%d+):(%d+):(%d+)') do
-        list[#list + 1] = {
-            after = tonumber(after), gen = tonumber(gen), idx = tonumber(idx), hash = hash,
-            games = tonumber(games), skipped = tonumber(skipped), bytes = tonumber(bytes),
-        }
+    for token in manifest.shards:gmatch('%S+') do
+        local after, gen, idx, hash, games, skipped, bytes =
+            token:match('^(%d+):(%d+):(%d+):(%x+):(%d+):(%d+):(%d+)$')
+        if not after or #hash ~= 16 then return nil end
+        local a, g, i, gm, sk, by = tonumber(after), tonumber(gen), tonumber(idx),
+            tonumber(games), tonumber(skipped), tonumber(bytes)
+        if not (integer(a, 0) and integer(g, 1) and integer(i, 1)
+            and integer(gm, 0) and integer(sk, 0) and integer(by, 0)) then
+            return nil
+        end
+        list[#list + 1] = {after = a, gen = g, idx = i, hash = hash, games = gm, skipped = sk, bytes = by}
     end
+    if manifest.count ~= nil and #list ~= manifest.count then return nil end
     return list
 end
 
 -- A broker that does not know `parts` finds no `content` and must refuse, so a
--- fragment can never replace the last complete projection. Publish keys are
--- content-addressed by the exact ordered partition paths and counts.
-local function publish(gen, stamp, shards, total_games)
+-- fragment can never replace the last complete projection. Publish keys include
+-- BOTH the persisted monotonic pub_seq AND the content-addressed manifest digest.
+local function publish(gen, pub_seq, stamp, shards, total_games)
     local parts, sig = {}, {stamp, string.format('%.0f', total_games)}
     for _, shard in ipairs(shards) do
         if shard.games > 0 then
@@ -428,7 +436,7 @@ local function publish(gen, stamp, shards, total_games)
     end
     local mhash = digest16(table.concat(sig, '|'))
     local options = encode({scope = SCOPE, path = TARGET, atomic = true,
-        idempotency_key = op_key('pub', gen, mhash)})
+        idempotency_key = op_key('pub', gen, string.format('%.0f:%s', pub_seq, mhash))})
     local ok = call('fs.write', table.concat({options:sub(1, -2), ',"parts":[', encode({text = header(stamp)}), ',',
         table.concat(parts, ',{"text":","},'), #parts > 0 and ',' or '', '{"text":"]}"}]}'}))
     if not ok then return nil end
@@ -440,26 +448,58 @@ local function load_state()
     if not is_object(reply) then return nil end
     local state = reply.value
     if not is_object(state) or not integer(state.seq, 0) then
-        return {seq = 0, status = 'new'}
+        return {seq = 0, pub_seq = 0, status = 'new'}
     end
+    if not integer(state.pub_seq, 0) then state.pub_seq = 0 end
     return state
+end
+
+-- Dedicated durable dirty marker: survives even if kv.set(STATE_KEY) fails on a
+-- mutation event and the worker restarts before the continuation runs.
+local function load_dirty_marker()
+    local reply = rpc('kv.get', {key = DIRTY_KEY})
+    if not is_object(reply) then return nil end
+    local v = reply.value
+    if v == nil or v == null then return 0, '' end
+    if is_object(v) and integer(v.gen, 0) then
+        if v.gen > INVALIDATED_GEN then INVALIDATED_GEN = v.gen end
+        return v.gen, text(v.stamp)
+    end
+    return nil
 end
 
 local function save_state(state, gen, step)
     return rpc('kv.set', {key = STATE_KEY, value = state, idempotency_key = op_key('state', gen, step)})
 end
 
-local function failure(reason) return encode({ok = false, error = reason}) end
-
-local function is_invalidated(active)
-    return active.dirty == true or active.gen <= INVALIDATED_GEN
+-- Persist a strictly monotonic pub_seq BEFORE every publication attempt so even
+-- repeated A -> B -> A failed final commits never reuse a publish idempotency key.
+local function reserve_pub_seq(state, gen)
+    local next_pub = (integer(state.pub_seq, 0) and state.pub_seq or 0) + 1
+    state.pub_seq = next_pub
+    if not save_state(state, gen, string.format('pubseq:%.0f', next_pub)) then return nil end
+    return next_pub
 end
 
--- Give up the active generation while keeping seq and last committed manifest intact.
+local function failure(reason) return encode({ok = false, error = reason}) end
+
+local function check_invalidated(active)
+    local dgen, dstamp = load_dirty_marker()
+    if dgen == nil then return nil, 'state_unavailable' end
+    if active.dirty == true or active.gen <= dgen or active.gen <= INVALIDATED_GEN then
+        local ts = (dstamp ~= '' and dstamp)
+            or (text(active.dirty_stamp) ~= '' and active.dirty_stamp)
+            or text(active.stamp)
+        return true, ts
+    end
+    return false, ''
+end
+
+-- Give up the active generation while keeping seq, pub_seq, and last committed manifest intact.
 local function abandon(state, reason)
     local active = state.active
-    local gen = is_object(active) and integer(active.gen, 1) and active.gen or state.seq
-    local step = is_object(active) and string.format('abandon:%.0f', active.count or 0) or 'abandon'
+    local gen = type(active) == 'table' and integer(active.gen, 1) and active.gen or state.seq
+    local step = type(active) == 'table' and string.format('abandon:%.0f', active.count or 0) or 'abandon'
     state.status = 'failed'
     state.active = nil
     save_state(state, gen, step)
@@ -480,7 +520,11 @@ end
 -- Reserve and persist a monotonic generation strictly above any invalidated generation
 -- BEFORE any staging or enqueue.
 local function start_generation(state, stamp)
-    local base = state.seq > INVALIDATED_GEN and state.seq or INVALIDATED_GEN
+    local dgen = load_dirty_marker()
+    if dgen == nil then return false, 'state_unavailable' end
+    local base = state.seq
+    if INVALIDATED_GEN > base then base = INVALIDATED_GEN end
+    if dgen > base then base = dgen end
     state.seq = base + 1
     local gen = state.seq
     state.status = 'running'
@@ -489,7 +533,8 @@ local function start_generation(state, stamp)
         after = 0, waiting = 0, limit = PAGE_SIZE,
         shards = '', count = 0, games = 0, skipped = 0, bytes = 0, nonempty = 0,
     }
-    return save_state(state, gen, 'begin')
+    if not save_state(state, gen, 'begin') then return false, 'state_failed' end
+    return true
 end
 
 local function enqueue(active)
@@ -498,16 +543,15 @@ local function enqueue(active)
         idempotency_key = op_key('flow-exporter', active.gen, string.format('%.0f', active.after))})
 end
 
-local function restart_dirty(state, p)
-    local active = state.active
-    local stamp = (text(active.dirty_stamp) ~= '' and active.dirty_stamp) or text(active.stamp)
-    if not start_generation(state, stamp) then return failure('state_failed') end
+local function restart_dirty(state, p, stamp)
+    local ok, err = start_generation(state, stamp)
+    if not ok then return failure(err) end
     if not enqueue(state.active) then return abandon(state, 'enqueue_failed') end
     progress(p, 0, 'exporting')
     return encode({ok = true, published = false, restarted = true})
 end
 
-local function commit_active(state, p, pub_hash)
+local function commit_active(state, p, pub_seq, pub_hash)
     local active = state.active
     local games, skipped, stamp, gen = active.games, active.skipped, active.stamp, active.gen
     state.status = 'ready'
@@ -518,13 +562,22 @@ local function commit_active(state, p, pub_hash)
     state.active = nil
     state.last = {games = games, skipped = skipped, generated_at = stamp}
     progress(p, games, 'published')
-    if not save_state(state, gen, 'commit:' .. pub_hash) then return failure('state_failed') end
+    if not save_state(state, gen, string.format('commit:%.0f:%s', pub_seq, pub_hash)) then
+        return failure('state_failed')
+    end
     return encode({ok = true, published = true, games = games, skipped = skipped})
 end
 
+local rebuild -- forward declaration for fail-closed legacy shard recovery
+
 local function export_page(state, p)
     local active = state.active
-    if is_invalidated(active) then return restart_dirty(state, p) end
+    local invalidated, dirty_ts = check_invalidated(active)
+    if invalidated == nil then return failure(dirty_ts) end
+    if invalidated then return restart_dirty(state, p, dirty_ts) end
+    if not shard_list(active) then
+        return rebuild(state, {generated_at = text(active.stamp), job_id = p.job_id})
+    end
     local page, reason = read_page(active.after, MAX_ID, active.limit)
     if not page then return abandon(state, reason) end
     local idx = active.count + 1
@@ -535,10 +588,14 @@ local function export_page(state, p)
     end
     local part_hash = '0000000000000000'
     if idx == 1 and not page.more then
-        if is_invalidated(active) then return restart_dirty(state, p) end
+        local inv2, ts2 = check_invalidated(active)
+        if inv2 == nil then return failure(ts2) end
+        if inv2 then return restart_dirty(state, p, ts2) end
+        local pub_seq = reserve_pub_seq(state, active.gen)
+        if not pub_seq then return failure('state_failed') end
         local payload = header(active.stamp) .. page.content .. ']}'
         local phash = digest16(payload)
-        if not write_file(TARGET, payload, op_key('pub', active.gen, 'whole:' .. phash)) then
+        if not write_file(TARGET, payload, op_key('pub', active.gen, string.format('%.0f:whole:%s', pub_seq, phash))) then
             return abandon(state, 'write_failed')
         end
         active.count = idx
@@ -548,11 +605,34 @@ local function export_page(state, p)
         active.bytes = new_bytes
         active.nonempty = new_nonempty
         active.limit = page.next_limit
-        return commit_active(state, p, phash)
+        return commit_active(state, p, pub_seq, phash)
     end
     if page.games > 0 then
         part_hash = stage(active.gen, idx, page)
         if not part_hash then return abandon(state, 'write_failed') end
+    end
+    if not page.more then
+        local inv2, ts2 = check_invalidated(active)
+        if inv2 == nil then return failure(ts2) end
+        if inv2 then return restart_dirty(state, p, ts2) end
+        -- Persist monotonic pub_seq BEFORE mutating active or publishing so a failed
+        -- commit keeps active at the previous cursor while advancing pub_seq on retry.
+        local pub_seq = reserve_pub_seq(state, active.gen)
+        if not pub_seq then return failure('state_failed') end
+        active.count = idx
+        active.shards = active.shards .. shard_entry(active.after, active.gen, idx, part_hash, page.games, page.skipped, page.bytes)
+        active.games = active.games + page.games
+        active.skipped = active.skipped + page.skipped
+        active.bytes = new_bytes
+        active.nonempty = new_nonempty
+        active.limit = page.next_limit
+        local shards = shard_list(active)
+        if not shards then
+            return rebuild(state, {generated_at = text(active.stamp), job_id = p.job_id})
+        end
+        local mhash = publish(active.gen, pub_seq, active.stamp, shards, active.games)
+        if not mhash then return abandon(state, 'write_failed') end
+        return commit_active(state, p, pub_seq, mhash)
     end
     active.count = idx
     active.shards = active.shards .. shard_entry(active.after, active.gen, idx, part_hash, page.games, page.skipped, page.bytes)
@@ -561,12 +641,6 @@ local function export_page(state, p)
     active.bytes = new_bytes
     active.nonempty = new_nonempty
     active.limit = page.next_limit
-    if not page.more then
-        if is_invalidated(active) then return restart_dirty(state, p) end
-        local mhash = publish(active.gen, active.stamp, shard_list(active), active.games)
-        if not mhash then return abandon(state, 'write_failed') end
-        return commit_active(state, p, mhash)
-    end
     active.after, active.waiting = page.last, 0
     if not save_state(state, active.gen, string.format('page:%.0f:%s', idx, part_hash)) then
         return abandon(state, 'state_failed')
@@ -576,8 +650,9 @@ local function export_page(state, p)
     return encode({ok = true, published = false, games = active.games})
 end
 
-local function rebuild(state, p)
-    if not start_generation(state, timestamp(p)) then return failure('state_failed') end
+rebuild = function(state, p)
+    local ok, err = start_generation(state, timestamp(p))
+    if not ok then return failure(err) end
     return export_page(state, p)
 end
 
@@ -586,6 +661,7 @@ end
 local function refresh_game(state, p)
     local committed = state.committed
     local shards = shard_list(committed)
+    if not shards or #shards == 0 then return rebuild(state, p) end
     local index = #shards
     while index >= 1 and shards[index].after >= p.game_id do index = index - 1 end
     if index < 1 then return rebuild(state, p) end
@@ -599,10 +675,11 @@ local function refresh_game(state, p)
     if projected_bytes(stamp, new_bytes, new_nonempty) > MAX_PROJECTION_BYTES then
         return failure('projection_too_large')
     end
-    -- Persist monotonic generation BEFORE staging any new partition.
+    -- Persist monotonic generation and pub_seq BEFORE staging any new partition.
     local base = state.seq > INVALIDATED_GEN and state.seq or INVALIDATED_GEN
     state.seq = base + 1
-    local gen = state.seq
+    state.pub_seq = (integer(state.pub_seq, 0) and state.pub_seq or 0) + 1
+    local gen, pub_seq = state.seq, state.pub_seq
     state.status = 'refreshing'
     if not save_state(state, gen, 'reserve') then return failure('state_failed') end
     local part_hash = '0000000000000000'
@@ -621,7 +698,7 @@ local function refresh_game(state, p)
     end
     local new_games = committed.games + page.games - shard.games
     local new_skipped = committed.skipped + page.skipped - shard.skipped
-    local mhash = publish(gen, stamp, updated, new_games)
+    local mhash = publish(gen, pub_seq, stamp, updated, new_games)
     if not mhash then return abandon(state, 'write_failed') end
     local entries = {}
     for i, item in ipairs(updated) do
@@ -634,7 +711,9 @@ local function refresh_game(state, p)
     }
     state.last = {games = new_games, skipped = new_skipped, generated_at = stamp}
     progress(p, new_games, 'published')
-    if not save_state(state, gen, 'commit:' .. mhash) then return failure('state_failed') end
+    if not save_state(state, gen, string.format('commit:%.0f:%s', pub_seq, mhash)) then
+        return failure('state_failed')
+    end
     return encode({ok = true, published = true, games = new_games, skipped = new_skipped})
 end
 
@@ -650,14 +729,27 @@ local function changed(p)
     if not state then return failure('state_unavailable') end
     if state.status == 'running' and is_object(state.active) then
         local active = state.active
-        -- Record in-memory invalidation before persisting so a kv.set failure still blocks publication.
+        -- Record in-memory invalidation AND redundantly persist to both DIRTY_KEY and STATE_KEY
+        -- so a single kv.set failure still survives across worker restarts.
         if integer(active.gen, 1) and active.gen > INVALIDATED_GEN then INVALIDATED_GEN = active.gen end
         active.dirty = true
         active.waiting = (active.waiting or 0) + 1
         local ts = timestamp(p)
         if ts ~= '' then active.dirty_stamp = ts end
         if active.waiting > MAX_WAITING then return rebuild(state, p) end
-        if not save_state(state, active.gen, string.format('wait:%.0f', active.waiting)) then
+        local dirty_ok = rpc('kv.set', {
+            key = DIRTY_KEY,
+            value = {gen = active.gen, stamp = active.dirty_stamp},
+            idempotency_key = op_key('dirty', active.gen, string.format('%.0f', active.waiting)),
+        })
+        local state_ok = save_state(state, active.gen, string.format('wait:%.0f', active.waiting))
+        if not dirty_ok and not state_ok then
+            -- Both KV writes failed: schedule a clean rebuild job as fallback and report failure.
+            rpc('jobs.enqueue', {
+                kind = 'flow.rebuild_index',
+                payload = {rebuild = true, generated_at = active.dirty_stamp ~= '' and active.dirty_stamp or text(active.stamp)},
+                idempotency_key = op_key('dirty-rebuild', active.gen, string.format('%.0f', active.waiting)),
+            })
             return failure('dirty_persist_failed')
         end
         return keep_running(active)
@@ -677,9 +769,13 @@ local function resume(p)
         return encode({ok = true, published = false, superseded = true})
     end
     local active = state.active
-    if is_invalidated(active) then
-        local ts = (text(active.dirty_stamp) ~= '' and active.dirty_stamp) or text(active.stamp)
-        return rebuild(state, {generated_at = ts, job_id = p.job_id})
+    local invalidated, dirty_ts = check_invalidated(active)
+    if invalidated == nil then return failure(dirty_ts) end
+    if invalidated then
+        return rebuild(state, {generated_at = dirty_ts, job_id = p.job_id})
+    end
+    if not shard_list(active) then
+        return rebuild(state, {generated_at = text(active.stamp), job_id = p.job_id})
     end
     if p.generation ~= active.gen or p.after ~= active.after then return keep_running(active) end
     return export_page(state, p)
@@ -716,6 +812,11 @@ function job_run(raw)
         payload.job_id = p.job_id
         payload.generated_at = payload.generated_at or p.generated_at
         p = payload
+    end
+    if p.rebuild == true then
+        local state = load_state()
+        if not state then return failure('state_unavailable') end
+        return rebuild(state, p)
     end
     if p.generation ~= nil then return resume(p) end
     return changed(p)

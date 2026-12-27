@@ -229,7 +229,7 @@ test('dirty rebuild discarded without replacing last good projection even if cor
     assert(not res.ok and files['flow.json'] == last_good)
 end)
 
-test('failed dirty-state persistence still blocks stale publication via in-memory invalidation', function()
+test('failed dirty-state persistence still blocks stale publication via in-memory invalidation and schedules rebuild', function()
     fill(81)
     rebuild_index()
     drain()
@@ -239,18 +239,19 @@ test('failed dirty-state persistence still blocks stale publication via in-memor
     assert(rebuild_index().ok)
     assert(#jobs == 1)
 
-    -- Hide game 1, send change event while kv.set FAILS: must report dirty_persist_failed!
+    -- Hide game 1, send change event while ALL kv.set calls FAIL:
+    -- must report dirty_persist_failed AND enqueue a fallback clean rebuild job!
     library[1].is_hidden = true
     denied = 'kv.set'
     local evt = event('game.metadata_changed', 1)
     assert(not evt.ok and evt.error == 'dirty_persist_failed')
+    assert(#jobs == 2 and jobs[2].kind == 'flow.rebuild_index')
     -- Even if the continuation runs while kv.set is still broken, it must NEVER publish gen 2.
     local blocked = run(jobs[1])
     assert(not blocked.ok and files['flow.json'] == last_good)
     denied = nil
 
-    -- Once kv.set recovers, running the continuation sees gen 2 <= INVALIDATED_GEN,
-    -- discards gen 2 without publishing stale rows, and rebuilds cleanly under gen 3.
+    -- Once kv.set recovers, running queued jobs discards gen 2 without publishing stale rows.
     local writes_to_target = 0
     local orig_write = broker['fs.write']
     broker['fs.write'] = function(p)
@@ -259,9 +260,143 @@ test('failed dirty-state persistence still blocks stale publication via in-memor
     end
     assert(drain() >= 1)
     broker['fs.write'] = orig_write
-    assert(writes_to_target == 1)
+    assert(writes_to_target >= 1)
     local doc = projection()
     assert(#doc.games == 80 and doc.games[1].id == 2)
+end)
+
+test('single kv.set failure during changed survives a fresh worker restart via redundant dirty_gen marker', function()
+    fill(81)
+    rebuild_index()
+    drain()
+    local last_good = files['flow.json']
+
+    -- Start gen 2 rebuild (page 1 staged).
+    assert(rebuild_index().ok)
+    assert(#jobs == 1)
+
+    -- Hide game 1 and fail kv.set ONLY on STATE_KEY ('projection') while DIRTY_KEY ('dirty_gen') succeeds!
+    library[1].is_hidden = true
+    local orig_kv_set = broker['kv.set']
+    broker['kv.set'] = function(p)
+        if p.key == STATE_KEY then error('simulated projection state kv.set failure') end
+        return orig_kv_set(p)
+    end
+    local evt = event('game.metadata_changed', 1)
+    broker['kv.set'] = orig_kv_set
+    assert(evt.ok and evt.coalesced)
+
+    -- Simulate a FRESH restarted worker instance: wipe in-memory INVALIDATED_GEN!
+    INVALIDATED_GEN = 0
+
+    local stale_published = false
+    local orig_write = broker['fs.write']
+    broker['fs.write'] = function(p)
+        orig_write(p)
+        if p.path == 'flow.json' then
+            local d = decode(files['flow.json'])
+            if #d.games == 81 then stale_published = true end
+        end
+    end
+    assert(drain() >= 1)
+    broker['fs.write'] = orig_write
+    assert(not stale_published)
+    assert(files['flow.json'] ~= last_good)
+    local doc = projection()
+    assert(#doc.games == 80 and doc.games[1].id == 2)
+end)
+
+test('digest16 is strictly byte-order-sensitive and Game 16 vs Game 61 never collide on retry', function()
+    assert(digest16('Game 16') ~= digest16('Game 61'))
+    assert(digest16('ab') ~= digest16('ba'))
+    assert(digest16('0123456789ab') ~= digest16('0123456789ba'))
+    assert(digest16('0123456789abGame 16') ~= digest16('0123456789abGame 61'))
+
+    -- Final-commit retry changing 'Game 16' -> 'Game 61' under a deduplicating broker must update flow.json!
+    fill(61)
+    library[61].name = 'Game 16'
+    local orig_write, orig_kv_set = broker['fs.write'], broker['kv.set']
+    local write_keys = {}
+    broker['fs.write'] = function(p)
+        if write_keys[p.idempotency_key] then return '{"ok":true}' end
+        write_keys[p.idempotency_key] = true
+        return orig_write(p)
+    end
+    assert(rebuild_index().ok)
+    assert(run(table.remove(jobs, 1)).ok)
+    assert(run(table.remove(jobs, 1)).ok)
+    local final_job = table.remove(jobs, 1)
+
+    -- Allow pub_seq reserve, fail only the final commit kv.set.
+    broker['kv.set'] = function(p)
+        if p.idempotency_key:find(':commit:') then error('commit kv.set failure') end
+        return orig_kv_set(p)
+    end
+    assert(not run(final_job).ok)
+    broker['kv.set'] = orig_kv_set
+    assert(decode(files['flow.json']).games[61].name == 'Game 16')
+
+    library[61].name = 'Game 61'
+    local retried = run(final_job)
+    broker['fs.write'] = orig_write
+    assert(retried.ok and retried.published)
+    assert(decode(files['flow.json']).games[61].name == 'Game 61')
+end)
+
+test('monotonic pub_seq prevents key reuse across 61 -> 60 -> 61 repeated failed final commits', function()
+    fill(61)
+    local orig_write, orig_kv_set = broker['fs.write'], broker['kv.set']
+    local write_keys = {}
+    broker['fs.write'] = function(p)
+        if write_keys[p.idempotency_key] then return '{"ok":true}' end
+        write_keys[p.idempotency_key] = true
+        return orig_write(p)
+    end
+    assert(rebuild_index().ok)
+    assert(run(table.remove(jobs, 1)).ok)
+    assert(run(table.remove(jobs, 1)).ok)
+    local final_job = table.remove(jobs, 1)
+
+    local fail_commit = function(p)
+        if p.idempotency_key:find(':commit:') then error('commit kv.set failure') end
+        return orig_kv_set(p)
+    end
+
+    -- Attempt 1 (61 games): publishes 61, fails final commit.
+    broker['kv.set'] = fail_commit
+    assert(not run(final_job).ok)
+    assert(#decode(files['flow.json']).games == 61)
+
+    -- Attempt 2 (60 games): hides game 61, publishes 60, fails final commit.
+    library[61].is_hidden = true
+    assert(not run(final_job).ok)
+    assert(#decode(files['flow.json']).games == 60)
+
+    -- Attempt 3 (61 games again!): unhides game 61, commit succeeds -> MUST publish 61 (not stay at 60)!
+    library[61].is_hidden = false
+    broker['kv.set'] = orig_kv_set
+    local ok3 = run(final_job)
+    broker['fs.write'] = orig_write
+    assert(ok3.ok and ok3.published and ok3.games == 61)
+    assert(#decode(files['flow.json']).games == 61)
+end)
+
+test('legacy 6-field shard manifest fails closed and triggers clean full rebuild without dropping games', function()
+    fill(41)
+    rebuild_index()
+    drain()
+    local state = decode(kv[STATE_KEY])
+    -- Inject a legacy 6-field shard (missing digest16) into the committed manifest!
+    state.committed.shards = '0:1:1:20:0:4000 ' .. state.committed.shards:match('^%S+%s+(.*)$')
+    kv[STATE_KEY] = encode(state)
+
+    -- Mutating game 41 must NOT silently drop the first 20 games; it must trigger a clean full rebuild!
+    library[41].is_favorite = true
+    local res = event('game.favorite_changed', 41)
+    assert(res.ok and not res.published)
+    drain()
+    local doc = projection()
+    assert(#doc.games == 41 and doc.games[1].id == 1 and doc.games[41].is_favorite)
 end)
 
 test('failed rebuild cannot corrupt next published projection or reuse idempotency keys', function()
@@ -348,8 +483,11 @@ test('failed final commit retry under deduplicating broker republishes with new 
     assert(#jobs == 1)
     local final_job = table.remove(jobs, 1)
 
-    -- Allow final stage + publish (61 games), then fail final commit kv.set!
-    broker['kv.set'] = function() error('kv.set failed on final commit') end
+    -- Allow pub_seq reserve + final stage + publish (61 games), then fail final commit kv.set!
+    broker['kv.set'] = function(p)
+        if p.idempotency_key:find(':commit:') then error('kv.set failed on final commit') end
+        return orig_kv_set(p)
+    end
     local failed_commit = run(final_job)
     broker['kv.set'] = orig_kv_set
     assert(not failed_commit.ok and failed_commit.error == 'state_failed')

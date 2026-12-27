@@ -217,10 +217,14 @@ public class ProjectionStoreTests
         Directory.CreateSymbolicLink(linkedDir, realDir);
         Assert.Empty(new ProjectionStore(Path.Combine(linkedDir, "real.json")).Load().Games);
 
-        // Simulated Windows intermediate directory junction check.
+        // Simulated intermediate directory junction check (platform-native separators on Linux & Windows).
+        var junctionDir = Path.GetFullPath(Path.Combine(temp.File("a"), "junction"));
+        var nestedPath = Path.Combine(junctionDir, "sub", "flow.json");
         Assert.Throws<InvalidDataException>(() => ProjectionStore.ValidateParentDirectories(
-            "/a/junction/sub/flow.json",
-            dir => dir == "/a/junction" ? FileAttributes.Directory | FileAttributes.ReparsePoint : FileAttributes.Directory));
+            nestedPath,
+            dir => string.Equals(dir, junctionDir, StringComparison.OrdinalIgnoreCase)
+                ? FileAttributes.Directory | FileAttributes.ReparsePoint
+                : FileAttributes.Directory));
 
         // Simulated mapped network drive rejection on opened handle keeps snapshot empty.
         var remoteStore = new ProjectionStore(real, _ =>
