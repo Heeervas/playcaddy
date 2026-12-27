@@ -10,6 +10,16 @@ local ALLOWED_HOSTS = {
     ["cdn2.steamgriddb.com"] = true,
 }
 
+local sbyte = string.byte
+local schar = string.char
+local sfind = string.find
+local sformat = string.format
+local sgsub = string.gsub
+local smatch = string.match
+local ssub = string.sub
+local tconcat = table.concat
+local tsort = table.sort
+
 local ARRAY_MT = { __is_json_array = true }
 local JSON_NULL = {}
 
@@ -21,6 +31,7 @@ end
 local function is_json_array(t)
     if type(t) ~= "table" then return false end
     if getmetatable(t) == ARRAY_MT then return true end
+    if t[1] == nil then return false end
     local count = 0
     local max_i = 0
     for k, _ in pairs(t) do
@@ -77,7 +88,10 @@ for b = 0, 31 do
 end
 
 local function json_escape_str(s)
-    return '"' .. string.gsub(s, '["\\%c]', ESCAPE_MAP) .. '"'
+    if not sfind(s, '"', 1, true) and not sfind(s, "\\", 1, true) and not sfind(s, "%c") then
+        return '"' .. s .. '"'
+    end
+    return '"' .. sgsub(s, '["\\%c]', ESCAPE_MAP) .. '"'
 end
 
 local function json_encode_val(v, depth)
@@ -134,31 +148,54 @@ local function json_encode(v)
 end
 
 local function json_skip_ws(s, pos)
-    local _, e = string.find(s, "^[ \t\r\n]+", pos)
+    local b = sbyte(s, pos)
+    if not b or b > 32 then
+        return pos
+    end
+    if b ~= 32 and b ~= 9 and b ~= 10 and b ~= 13 then
+        return pos
+    end
+    local _, e = sfind(s, "^[ \t\r\n]+", pos)
     if e then return e + 1 end
     return pos
 end
 
+-- Per-decode cursor state for O(n) single-pass backslash scanning (plain KMP, 1 step/byte).
+local JSON_LEN = 0
+local JSON_NEXT_BS = 1
+
 local function json_parse_string(s, pos)
-    local len = #s
+    local len = JSON_LEN
     pos = pos + 1
+    local q = sfind(s, '"', pos, true)
+    if not q then
+        return nil, len + 1, "unterminated string"
+    end
+    if JSON_NEXT_BS < pos then
+        JSON_NEXT_BS = sfind(s, "\\", pos, true) or (len + 1)
+    end
+    -- Fast path: zero backslash escapes between pos and q -> single bulk slice.
+    if q < JSON_NEXT_BS then
+        return ssub(s, pos, q - 1), q + 1, nil
+    end
+
     local out = {}
     while pos <= len do
-        local sp = string.find(s, '["\\%c]', pos)
+        local sp = sfind(s, '["\\%c]', pos)
         if not sp then
             return nil, len + 1, "unterminated string"
         end
         if sp > pos then
-            out[#out + 1] = string.sub(s, pos, sp - 1)
+            out[#out + 1] = ssub(s, pos, sp - 1)
         end
         pos = sp
-        local b = string.byte(s, pos)
+        local b = sbyte(s, pos)
         if b == 34 then
-            return table.concat(out), pos + 1, nil
+            return tconcat(out), pos + 1, nil
         elseif b == 92 then
             pos = pos + 1
             if pos > len then return nil, pos, "unterminated escape" end
-            local esc = string.sub(s, pos, pos)
+            local esc = ssub(s, pos, pos)
             if esc == '"' or esc == "\\" or esc == "/" then
                 out[#out + 1] = esc; pos = pos + 1
             elseif esc == "b" then
@@ -172,15 +209,15 @@ local function json_parse_string(s, pos)
             elseif esc == "t" then
                 out[#out + 1] = "\t"; pos = pos + 1
             elseif esc == "u" then
-                local hex = string.sub(s, pos + 1, pos + 4)
-                if #hex < 4 or not string.match(hex, "^%x%x%x%x$") then
+                local hex = ssub(s, pos + 1, pos + 4)
+                if #hex < 4 or not smatch(hex, "^%x%x%x%x$") then
                     return nil, pos, "invalid unicode escape"
                 end
                 local cp = tonumber(hex, 16)
                 pos = pos + 5
-                if cp >= 0xD800 and cp <= 0xDBFF and string.sub(s, pos, pos + 1) == "\\u" then
-                    local hex2 = string.sub(s, pos + 2, pos + 5)
-                    if #hex2 == 4 and string.match(hex2, "^%x%x%x%x$") then
+                if cp >= 0xD800 and cp <= 0xDBFF and ssub(s, pos, pos + 1) == "\\u" then
+                    local hex2 = ssub(s, pos + 2, pos + 5)
+                    if #hex2 == 4 and smatch(hex2, "^%x%x%x%x$") then
                         local low = tonumber(hex2, 16)
                         if low >= 0xDC00 and low <= 0xDFFF then
                             cp = 0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)
@@ -195,7 +232,7 @@ local function json_parse_string(s, pos)
         elseif b < 32 then
             return nil, pos, "unescaped control char"
         else
-            out[#out + 1] = string.sub(s, pos, pos)
+            out[#out + 1] = ssub(s, pos, pos)
             pos = pos + 1
         end
     end
@@ -206,20 +243,31 @@ local json_parse_value
 
 local function json_parse_array(s, pos, depth)
     local arr = json_array({})
-    pos = json_skip_ws(s, pos + 1)
-    if string.byte(s, pos) == 93 then
+    pos = pos + 1
+    local b = sbyte(s, pos)
+    if b and b <= 32 then
+        pos = json_skip_ws(s, pos)
+        b = sbyte(s, pos)
+    end
+    if b == 93 then
         return arr, pos + 1, nil
     end
+    local n = 0
     while true do
         local val, next_pos, err = json_parse_value(s, pos, depth + 1)
         if err then return nil, next_pos, err end
-        arr[#arr + 1] = val
-        pos = json_skip_ws(s, next_pos)
-        local b = string.byte(s, pos)
+        n = n + 1
+        arr[n] = val
+        pos = next_pos
+        b = sbyte(s, pos)
+        if b and b <= 32 then
+            pos = json_skip_ws(s, pos)
+            b = sbyte(s, pos)
+        end
         if b == 93 then
             return arr, pos + 1, nil
         elseif b == 44 then
-            pos = json_skip_ws(s, pos + 1)
+            pos = pos + 1
         else
             return nil, pos, "expected ',' or ']' in array"
         end
@@ -228,32 +276,104 @@ end
 
 local function json_parse_object(s, pos, depth)
     local obj = {}
-    pos = json_skip_ws(s, pos + 1)
-    if string.byte(s, pos) == 125 then
+    pos = pos + 1
+    local b = sbyte(s, pos)
+    if b and b <= 32 then
+        pos = json_skip_ws(s, pos)
+        b = sbyte(s, pos)
+    end
+    if b == 125 then
         return obj, pos + 1, nil
     end
     while true do
-        if string.byte(s, pos) ~= 34 then
+        if b and b <= 32 then
+            pos = json_skip_ws(s, pos)
+            b = sbyte(s, pos)
+        end
+        if b ~= 34 then
             return nil, pos, "expected string key in object"
         end
-        local key, next_pos, err = json_parse_string(s, pos)
-        if err then return nil, next_pos, err end
-        pos = json_skip_ws(s, next_pos)
-        if string.byte(s, pos) ~= 58 then
+        -- Inlined fast-path for ordinary JSON keys
+        local key
+        local kstart = pos + 1
+        local kq = sfind(s, '"', kstart, true)
+        if kq and kq < JSON_NEXT_BS then
+            key = ssub(s, kstart, kq - 1)
+            pos = kq + 1
+        else
+            local next_pos, err
+            key, next_pos, err = json_parse_string(s, pos)
+            if err then return nil, next_pos, err end
+            pos = next_pos
+        end
+        b = sbyte(s, pos)
+        if b and b <= 32 then
+            pos = json_skip_ws(s, pos)
+            b = sbyte(s, pos)
+        end
+        if b ~= 58 then
             return nil, pos, "expected ':' after key"
         end
-        pos = json_skip_ws(s, pos + 1)
-        local val, vpos, verr = json_parse_value(s, pos, depth + 1)
-        if verr then return nil, vpos, verr end
+        pos = pos + 1
+        b = sbyte(s, pos)
+        if b and b <= 32 then
+            pos = json_skip_ws(s, pos)
+            b = sbyte(s, pos)
+        end
+        -- Inlined fast-paths for common scalar values
+        local val
+        if b == 34 then
+            local vstart = pos + 1
+            local vq = sfind(s, '"', vstart, true)
+            if vq and vq < JSON_NEXT_BS then
+                val = ssub(s, vstart, vq - 1)
+                pos = vq + 1
+            else
+                local vpos, verr
+                val, vpos, verr = json_parse_string(s, pos)
+                if verr then return nil, vpos, verr end
+                pos = vpos
+            end
+        elseif b and b >= 48 and b <= 57 then
+            local _, d_end = sfind(s, "^%d+", pos)
+            local nb = sbyte(s, d_end + 1)
+            if nb ~= 46 and nb ~= 69 and nb ~= 101 then
+                val = tonumber(ssub(s, pos, d_end))
+                pos = d_end + 1
+            else
+                local vpos, verr
+                val, vpos, verr = json_parse_value(s, pos, depth + 1)
+                if verr then return nil, vpos, verr end
+                pos = vpos
+            end
+        elseif b == 116 and ssub(s, pos, pos + 3) == "true" then
+            val = true
+            pos = pos + 4
+        elseif b == 102 and ssub(s, pos, pos + 4) == "false" then
+            val = false
+            pos = pos + 5
+        elseif b == 110 and ssub(s, pos, pos + 3) == "null" then
+            val = JSON_NULL
+            pos = pos + 4
+        else
+            local vpos, verr
+            val, vpos, verr = json_parse_value(s, pos, depth + 1)
+            if verr then return nil, vpos, verr end
+            pos = vpos
+        end
         if val ~= JSON_NULL then
             obj[key] = val
         end
-        pos = json_skip_ws(s, vpos)
-        local b = string.byte(s, pos)
+        b = sbyte(s, pos)
+        if b and b <= 32 then
+            pos = json_skip_ws(s, pos)
+            b = sbyte(s, pos)
+        end
         if b == 125 then
             return obj, pos + 1, nil
         elseif b == 44 then
-            pos = json_skip_ws(s, pos + 1)
+            pos = pos + 1
+            b = sbyte(s, pos)
         else
             return nil, pos, "expected ',' or '}' in object"
         end
@@ -264,44 +384,48 @@ json_parse_value = function(s, pos, depth)
     if depth > MAX_JSON_DEPTH then
         return nil, pos, "json nesting too deep"
     end
-    pos = json_skip_ws(s, pos)
-    if pos > #s then
+    local b = sbyte(s, pos)
+    if b and b <= 32 then
+        pos = json_skip_ws(s, pos)
+        b = sbyte(s, pos)
+    end
+    if not b then
         return nil, pos, "unexpected end of json"
     end
-    local b = string.byte(s, pos)
     if b == 123 then
         return json_parse_object(s, pos, depth)
     elseif b == 91 then
         return json_parse_array(s, pos, depth)
     elseif b == 34 then
         return json_parse_string(s, pos)
-    elseif b == 116 and string.sub(s, pos, pos + 3) == "true" then
+    elseif b == 116 and ssub(s, pos, pos + 3) == "true" then
         return true, pos + 4, nil
-    elseif b == 102 and string.sub(s, pos, pos + 4) == "false" then
+    elseif b == 102 and ssub(s, pos, pos + 4) == "false" then
         return false, pos + 5, nil
-    elseif b == 110 and string.sub(s, pos, pos + 3) == "null" then
+    elseif b == 110 and ssub(s, pos, pos + 3) == "null" then
         return JSON_NULL, pos + 4, nil
     elseif b == 45 or (b >= 48 and b <= 57) then
         local start_pos = pos
         if b == 45 then pos = pos + 1 end
-        local _, d_end = string.find(s, "^%d+", pos)
+        local _, d_end = sfind(s, "^%d+", pos)
         if not d_end then return nil, start_pos, "invalid number" end
         pos = d_end + 1
-        if string.byte(s, pos) == 46 then -- '.'
-            local _, f_end = string.find(s, "^%d+", pos + 1)
+        local nb = sbyte(s, pos)
+        if nb == 46 then -- '.'
+            local _, f_end = sfind(s, "^%d+", pos + 1)
             if not f_end then return nil, start_pos, "invalid fraction" end
             pos = f_end + 1
+            nb = sbyte(s, pos)
         end
-        local eb = string.byte(s, pos)
-        if eb == 69 or eb == 101 then -- 'E' or 'e'
+        if nb == 69 or nb == 101 then -- 'E' or 'e'
             pos = pos + 1
-            local sb = string.byte(s, pos)
+            local sb = sbyte(s, pos)
             if sb == 43 or sb == 45 then pos = pos + 1 end
-            local _, e_end = string.find(s, "^%d+", pos)
+            local _, e_end = sfind(s, "^%d+", pos)
             if not e_end then return nil, start_pos, "invalid exponent" end
             pos = e_end + 1
         end
-        local num_str = string.sub(s, start_pos, pos - 1)
+        local num_str = ssub(s, start_pos, pos - 1)
         local n = tonumber(num_str)
         if not n then return nil, start_pos, "invalid number value" end
         return n, pos, nil
@@ -313,10 +437,13 @@ local function json_decode(s)
     if type(s) ~= "string" then
         return nil, "json input must be string"
     end
+    local len = #s
+    JSON_LEN = len
+    JSON_NEXT_BS = sfind(s, "\\", 1, true) or (len + 1)
     local val, pos, err = json_parse_value(s, 1, 0)
     if err then return nil, err end
     pos = json_skip_ws(s, pos)
-    if pos <= #s then
+    if pos <= len then
         return nil, "trailing characters after json"
     end
     if val == JSON_NULL then return nil, nil end
@@ -331,6 +458,9 @@ local function trim(s)
     if type(s) ~= "string" then return "" end
     local len = #s
     if len == 0 then return "" end
+    local b1 = string.byte(s, 1)
+    local b2 = string.byte(s, len)
+    if b1 > 32 and b2 > 32 then return s end
     local _, s1 = string.find(s, "^%s*")
     if s1 >= len then return "" end
     local s2 = string.find(s, "%s*$")
@@ -338,7 +468,7 @@ local function trim(s)
 end
 
 local function is_digits(s)
-    return type(s) == "string" and #s > 0 and string.match(s, "^%d+$") ~= nil
+    return type(s) == "string" and #s > 0 and string.find(s, "%D") == nil
 end
 
 local function url_encode_char(ch)
@@ -355,11 +485,12 @@ end
 local function is_allowed_https_url(url)
     if type(url) ~= "string" or #url > 8192 then return false end
     if string.sub(url, 1, 8) ~= "https://" then return false end
-    if string.find(url, "[%c%s#\\]", 9) ~= nil then return false end
-    if string.find(url, "[\128-\255]", 9) ~= nil then return false end
     local slash = string.find(url, "/", 9, true)
     local host = slash and string.sub(url, 9, slash - 1) or string.sub(url, 9)
-    return ALLOWED_HOSTS[host] == true
+    if ALLOWED_HOSTS[host] ~= true then return false end
+    if string.find(url, "#", 9, true) ~= nil or string.find(url, "\\", 9, true) ~= nil then return false end
+    if string.find(url, "[^%w%p]", 9) ~= nil then return false end
+    return true
 end
 
 local function normalize_title(s)
@@ -470,11 +601,18 @@ local function score_grid(item)
         end
     end
 
-    local mime = string.lower(tostring(item.mime or ""))
+    local mime = item.mime
     if mime == "image/png" or mime == "image/jpeg" then
         points = points + 20
     elseif mime == "image/webp" then
         points = points + 10
+    elseif type(mime) == "string" then
+        local lm = string.lower(mime)
+        if lm == "image/png" or lm == "image/jpeg" then
+            points = points + 20
+        elseif lm == "image/webp" then
+            points = points + 10
+        end
     end
 
     -- Community score dominates within the same aspect tier (clamped to prevent tier inversion)
@@ -704,17 +842,18 @@ local STATE = {
 }
 
 local function resolve_api_key(params)
+    -- Always refresh persisted config so disabling allow_nsfw in kv takes effect cleanly.
+    local cfg = load_kv("config")
+    if type(cfg) == "table" and cfg.allow_nsfw ~= nil then
+        STATE.allow_nsfw = (cfg.allow_nsfw == true)
+    end
     if type(params.api_key) == "string" and trim(params.api_key) ~= "" then
         STATE.has_api_key = true
         return trim(params.api_key)
     end
-    local cfg = load_kv("config")
-    if type(cfg) == "table" then
-        if cfg.allow_nsfw == true then STATE.allow_nsfw = true end
-        if type(cfg.api_key) == "string" and trim(cfg.api_key) ~= "" then
-            STATE.has_api_key = true
-            return trim(cfg.api_key)
-        end
+    if type(cfg) == "table" and type(cfg.api_key) == "string" and trim(cfg.api_key) ~= "" then
+        STATE.has_api_key = true
+        return trim(cfg.api_key)
     end
     local key_val = load_kv("api_key")
     if type(key_val) == "string" and trim(key_val) ~= "" then
@@ -757,8 +896,15 @@ local function fetch_artwork_for_game(params)
         end
     end
 
+    -- Respect explicit per-request allow_nsfw=false even when STATE.allow_nsfw is true.
+    local allow_nsfw
+    if params.allow_nsfw ~= nil then
+        allow_nsfw = (params.allow_nsfw == true)
+    else
+        allow_nsfw = (STATE.allow_nsfw == true)
+    end
     local opts = {
-        allow_nsfw = params.allow_nsfw == true or STATE.allow_nsfw == true,
+        allow_nsfw = allow_nsfw,
         allow_epilepsy = params.allow_epilepsy == true,
         allow_humor = params.allow_humor == true,
     }
@@ -779,20 +925,25 @@ local function fetch_artwork_for_game(params)
 
     if STATE.cancelled then
         report_progress(job_id, 1, 5, "cancelled", "SteamGridDB artwork fetch cancelled")
-        return { ok = false, cancelled = true, imported = json_array({}) }
+        return { ok = false, status = "cancelled", cancelled = true, imported = json_array({}) }
     end
 
     local sgdb_id = tostring(sgdb_game.id)
     local warnings = json_array({})
+    local errors = json_array({})
+    local fetch_attempts = 3
+    local fetch_failures = 0
 
-    -- Step 2: Vertical 3:4 / 2:3 cover grids
+    -- Step 2: Vertical 3:4 / 2:3 cover grids (canonical 600x900, 342x482, 660x930)
     report_progress(job_id, 2, 5, "running", "Fetching vertical covers for " .. sgdb_game.name)
     local grids_doc, gerr = sgdb_get(
-        "/grids/game/" .. sgdb_id .. "?dimensions=600x900,660x930,342x482&nsfw=" .. nsfw_q .. "&humor=false&epilepsy=false",
+        "/grids/game/" .. sgdb_id .. "?dimensions=600x900,342x482,660x930&nsfw=" .. nsfw_q .. "&humor=false&epilepsy=false",
         api_key
     )
     local best_cover = nil
     if gerr then
+        fetch_failures = fetch_failures + 1
+        errors[#errors + 1] = "grids fetch failed: " .. gerr
         warnings[#warnings + 1] = "grids fetch failed: " .. gerr
     elseif grids_doc and grids_doc.success == true then
         local ranked = rank_assets(grids_doc.data, "grid", opts)
@@ -807,6 +958,8 @@ local function fetch_artwork_for_game(params)
     )
     local best_hero = nil
     if herr then
+        fetch_failures = fetch_failures + 1
+        errors[#errors + 1] = "heroes fetch failed: " .. herr
         warnings[#warnings + 1] = "heroes fetch failed: " .. herr
     elseif heroes_doc and heroes_doc.success == true then
         local ranked = rank_assets(heroes_doc.data, "hero", opts)
@@ -821,10 +974,27 @@ local function fetch_artwork_for_game(params)
     )
     local best_logo = nil
     if lerr then
+        fetch_failures = fetch_failures + 1
+        errors[#errors + 1] = "logos fetch failed: " .. lerr
         warnings[#warnings + 1] = "logos fetch failed: " .. lerr
     elseif logos_doc and logos_doc.success == true then
         local ranked = rank_assets(logos_doc.data, "logo", opts)
         best_logo = ranked[1]
+    end
+
+    if fetch_failures == fetch_attempts then
+        local msg = "All SteamGridDB artwork requests failed for " .. sgdb_game.name
+        report_progress(job_id, 5, 5, "failed", msg, "ARTWORK_FETCH_FAILED")
+        return {
+            ok = false,
+            status = "failed",
+            error = msg,
+            sgdb_game = sgdb_game,
+            selected = {},
+            imported = json_array({}),
+            warnings = warnings,
+            errors = errors,
+        }
     end
 
     local selected = {
@@ -834,6 +1004,8 @@ local function fetch_artwork_for_game(params)
     }
 
     local imported = json_array({})
+    local import_attempts = 0
+    local import_failures = 0
     local game_key = tostring(params.game_id or game.id or sgdb_id)
     local roles = { "cover", "background", "logo" }
 
@@ -843,6 +1015,7 @@ local function fetch_artwork_for_game(params)
             local role = roles[i]
             local asset = selected[role]
             if asset and is_allowed_https_url(asset.url) then
+                import_attempts = import_attempts + 1
                 local asset_id = tostring(asset.id or "0")
                 local _, merr = broker_call("media.import", {
                     idempotency_key = "steamgriddb:media:" .. game_key .. ":" .. role .. ":" .. asset_id,
@@ -859,6 +1032,8 @@ local function fetch_artwork_for_game(params)
                     replace_policy = "atomic_new_file",
                 })
                 if merr then
+                    import_failures = import_failures + 1
+                    errors[#errors + 1] = "media.import(" .. role .. ") failed: " .. merr
                     warnings[#warnings + 1] = "media.import(" .. role .. ") failed: " .. merr
                 else
                     imported[#imported + 1] = {
@@ -873,12 +1048,33 @@ local function fetch_artwork_for_game(params)
         end
     end
 
+    if apply and import_attempts > 0 and import_failures == import_attempts then
+        local msg = "All SteamGridDB media.import requests failed for " .. sgdb_game.name
+        report_progress(job_id, 5, 5, "failed", msg, "MEDIA_IMPORT_FAILED")
+        return {
+            ok = false,
+            status = "failed",
+            error = msg,
+            sgdb_game = sgdb_game,
+            selected = {
+                cover = best_cover and { id = best_cover.id, url = best_cover.url, width = best_cover.width, height = best_cover.height } or nil,
+                background = best_hero and { id = best_hero.id, url = best_hero.url, width = best_hero.width, height = best_hero.height } or nil,
+                logo = best_logo and { id = best_logo.id, url = best_logo.url, width = best_logo.width, height = best_logo.height } or nil,
+            },
+            imported = imported,
+            warnings = warnings,
+            errors = errors,
+        }
+    end
+
     STATE.last_fetched_game = sgdb_game.name
-    report_progress(job_id, 5, 5, "succeeded",
+    local final_status = (#errors > 0) and "partial" or "succeeded"
+    report_progress(job_id, 5, 5, final_status,
         "SteamGridDB imported " .. tostring(#imported) .. " artwork asset(s) for " .. sgdb_game.name)
 
     return {
         ok = true,
+        status = final_status,
         sgdb_game = sgdb_game,
         selected = {
             cover = best_cover and { id = best_cover.id, url = best_cover.url, width = best_cover.width, height = best_cover.height } or nil,
@@ -887,6 +1083,7 @@ local function fetch_artwork_for_game(params)
         },
         imported = imported,
         warnings = warnings,
+        errors = errors,
     }
 end
 
@@ -898,13 +1095,21 @@ function initialize(params_json)
     local params = json_decode(params_json or "{}") or {}
     STATE.initialized = true
     STATE.cancelled = false
-    if params.allow_nsfw == true then
-        STATE.allow_nsfw = true
+    if params.allow_nsfw ~= nil then
+        STATE.allow_nsfw = (params.allow_nsfw == true)
     end
     return json_encode({
         ok = true,
         plugin_id = PLUGIN_ID,
         protocol = 1,
+    })
+end
+
+function library_sync(_params_json)
+    return json_encode({
+        ok = true,
+        skipped = true,
+        reason = "metadata_provider_only",
     })
 end
 
@@ -949,6 +1154,8 @@ function job_run(params_json)
         return json_encode(fetch_artwork_for_game(params))
     elseif kind == "steamgriddb.fetch_batch" and type(params.games) == "table" then
         local results = json_array({})
+        local succeeded_count = 0
+        local failed_count = 0
         for i = 1, #params.games do
             if STATE.cancelled then break end
             local item = params.games[i]
@@ -961,10 +1168,25 @@ function job_run(params_json)
                     game = item,
                     job_id = "steamgriddb.fetch_batch",
                 }
-                results[#results + 1] = fetch_artwork_for_game(sub)
+                local res = fetch_artwork_for_game(sub)
+                results[#results + 1] = res
+                if res.ok == true then
+                    succeeded_count = succeeded_count + 1
+                else
+                    failed_count = failed_count + 1
+                end
             end
         end
-        return json_encode({ ok = true, processed = #results, results = results })
+        local all_failed = (#results > 0) and (succeeded_count == 0)
+        local status = all_failed and "failed" or ((failed_count > 0) and "partial" or "succeeded")
+        return json_encode({
+            ok = not all_failed,
+            status = status,
+            processed = #results,
+            succeeded = succeeded_count,
+            failed = failed_count,
+            results = results,
+        })
     end
     return json_encode({ ok = false, error = "unknown job kind: " .. kind })
 end

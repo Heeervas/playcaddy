@@ -272,4 +272,143 @@ run_test("ui_resolve_and_shutdown", function()
     check(stop_res.ok == true, "shutdown ok")
 end)
 
+-- ============================================================================
+-- Test 7: ~60 KiB SteamGridDB JSON Payload Inside 500k Step Budget
+-- ============================================================================
+
+run_test("large_60kb_grids_json_step_budget", function()
+    local note = string.rep("Clean borderless vertical cover artwork for high-DPI 2560x1440 grid display. ", 4)
+    local mid = '{"id":5010,"url":"https://cdn2.steamgriddb.com/grid/asset_standard_600x900_cover_artwork.png","thumb":"https://cdn2.steamgriddb.com/thumb/asset_standard_200x300_cover_preview.jpg","style":"alternate","notes":"' .. note .. '","author":{"name":"community_artist_profile","steam64":"76561198000000001","avatar":"https://cdn2.steamgriddb.com/avatar/artist_avatar_sample.png"},"width":600,"height":900,"score":5,"nsfw":false,"epilepsy":false,"humor":false,"mime":"image/png"},'
+    local best = '{"id":5999,"url":"https://cdn2.steamgriddb.com/grid/asset_winner_600x900_cover_artwork.png","thumb":"https://cdn2.steamgriddb.com/thumb/asset_winner_200x300_cover_preview.jpg","style":"alternate","notes":"' .. note .. '","author":{"name":"top_community_artist","steam64":"76561198000000002","avatar":"https://cdn2.steamgriddb.com/avatar/top_artist_avatar.png"},"width":600,"height":900,"score":42,"nsfw":false,"epilepsy":false,"humor":false,"mime":"image/png"}'
+    local big_json = '{"success":true,"data":[' .. string.rep(mid, 84) .. best .. ']}'
+    check(#big_json >= 60000, "expected >=60 KiB SteamGridDB JSON fixture, got " .. tostring(#big_json))
+    local doc, err = M.json_decode(big_json)
+    check(err == nil and doc.success == true and #doc.data == 85, "60 KiB grids JSON decoded cleanly")
+    local ranked = M.rank_assets(doc.data, "grid", { allow_nsfw = false })
+    check(#ranked == 85 and ranked[1].id == 5999 and ranked[1].score == 42, "top-scoring grid ranked first")
+end)
+
+-- ============================================================================
+-- Test 8: Respect Explicit allow_nsfw = false & Config Reload Reset
+-- ============================================================================
+
+run_test("explicit_allow_nsfw_false_and_config_reset", function()
+    local seen_urls = {}
+    local _, kv = make_mock_broker({
+        ["http.request"] = function(p)
+            seen_urls[#seen_urls + 1] = p.url
+            if string.find(p.url, "/games/steam/620", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
+            elseif string.find(p.url, "/grids/game/5242", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":[{"id":901,"url":"https://cdn2.steamgriddb.com/grid/nsfw_only.png","width":600,"height":900,"score":50,"nsfw":true,"mime":"image/png"}]}' }
+            end
+            return { status_code = 200, body = '{"success":true,"data":[]}' }
+        end,
+    })
+
+    -- 1. Enable allow_nsfw in kv config & initialize
+    kv.config = { api_key = "sgdb_key", allow_nsfw = true }
+    initialize(M.json_encode({ protocol = 1, allow_nsfw = true }))
+    local r1 = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
+    check(r1.ok == true and r1.selected.cover ~= nil and r1.selected.cover.id == 901, "NSFW allowed when enabled")
+
+    -- 2. Explicit per-request allow_nsfw = false MUST override STATE.allow_nsfw = true
+    seen_urls = {}
+    local r2 = M.json_decode(metadata_resolve(M.json_encode({
+        game_id = 1,
+        steam_appid = "620",
+        allow_nsfw = false,
+        apply = false,
+    })))
+    check(r2.ok == true and r2.selected.cover == nil, "explicit allow_nsfw=false MUST filter NSFW assets")
+    check(string.find(seen_urls[2], "nsfw=false", 1, true) ~= nil, "grids URL must request nsfw=false")
+
+    -- 3. Disabling allow_nsfw in persisted kv config MUST reset STATE.allow_nsfw to false
+    kv.config = { api_key = "sgdb_key", allow_nsfw = false }
+    seen_urls = {}
+    local r3 = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
+    check(r3.ok == true and r3.selected.cover == nil, "kv config allow_nsfw=false must restore NSFW filtering")
+    check(string.find(seen_urls[2], "nsfw=false", 1, true) ~= nil, "grids URL must request nsfw=false after config reset")
+end)
+
+-- ============================================================================
+-- Test 9: Mandatory library_sync Entrypoint (Protocol v1 Host Parity)
+-- ============================================================================
+
+run_test("mandatory_library_sync_entrypoint", function()
+    make_mock_broker({})
+    check(type(library_sync) == "function", "library_sync global must be defined")
+    local res = M.json_decode(library_sync("{}"))
+    check(res.ok == true and res.skipped == true and res.reason == "metadata_provider_only",
+        "library_sync returns valid skipped metadata_provider_only response")
+end)
+
+-- ============================================================================
+-- Test 10: Honest Failure Reporting (HTTP 429, All Imports Failed, Batch Fail)
+-- ============================================================================
+
+run_test("honest_failure_reporting_429_import_and_batch", function()
+    -- Case A: HTTP 429 rate-limit on all artwork endpoints
+    local progress_a = {}
+    make_mock_broker({
+        ["http.request"] = function(p)
+            if string.find(p.url, "/games/steam/620", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
+            end
+            return { status_code = 429, body = '{"success":false}' }
+        end,
+        ["jobs.progress"] = function(p)
+            progress_a[#progress_a + 1] = p
+            return { ok = true }
+        end,
+    })
+    local r429 = M.json_decode(metadata_resolve(M.json_encode({
+        api_key = "sgdb_key",
+        game_id = 10,
+        steam_appid = "620",
+    })))
+    check(r429.ok == false and r429.status == "failed", "HTTP 429 across all artwork calls must return ok=false status=failed")
+    check(#r429.errors == 3, "all 3 artwork errors reported")
+    check(progress_a[#progress_a].status == "failed", "final jobs.progress must report failed on HTTP 429")
+
+    -- Case B: Every media.import call fails
+    local progress_b = {}
+    make_mock_broker({
+        ["http.request"] = function(p)
+            if string.find(p.url, "/games/steam/620", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
+            elseif string.find(p.url, "/grids/game/5242", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":[{"id":101,"url":"https://cdn2.steamgriddb.com/grid/p2.png","width":600,"height":900,"score":10,"nsfw":false,"mime":"image/png"}]}' }
+            end
+            return { status_code = 200, body = '{"success":true,"data":[]}' }
+        end,
+        ["media.import"] = function()
+            error("disk full")
+        end,
+        ["jobs.progress"] = function(p)
+            progress_b[#progress_b + 1] = p
+            return { ok = true }
+        end,
+    })
+    local rimp = M.json_decode(metadata_resolve(M.json_encode({
+        api_key = "sgdb_key",
+        game_id = 10,
+        steam_appid = "620",
+    })))
+    check(rimp.ok == false and rimp.status == "failed", "all media.import failures must return ok=false status=failed")
+    check(progress_b[#progress_b].status == "failed", "final jobs.progress must report failed when all imports fail")
+
+    -- Case C: Batch job where every item fails must return ok=false status=failed
+    local rbatch = M.json_decode(job_run(M.json_encode({
+        kind = "steamgriddb.fetch_batch",
+        api_key = "sgdb_key",
+        games = {
+            { id = 1, steam_appid = "620", name = "Portal 2" },
+            { id = 2, steam_appid = "620", name = "Portal 2 B" },
+        },
+    })))
+    check(rbatch.ok == false and rbatch.status == "failed", "batch with all failed items must return ok=false status=failed")
+    check(rbatch.succeeded == 0 and rbatch.failed == 2, "batch counts reflect 0 succeeded, 2 failed")
+end)
+
 print("steamgriddb tests passed: " .. tostring(passed) .. "/" .. tostring(passed))

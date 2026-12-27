@@ -375,4 +375,210 @@ run_test("metadata_actions_ui_and_errors", function()
     check(stop_res.ok == true, "shutdown ok")
 end)
 
+-- ============================================================================
+-- Test 6: ~60 KiB GetOwnedGames JSON Payload Inside 500k Step Budget
+-- ============================================================================
+
+run_test("large_60kb_json_step_budget", function()
+    local desc = "Extended Steam catalog metadata payload for deterministic sandbox step-budget verification across desktop and fullscreen launcher views with zero per-byte scanning overhead and full UTF-8 fidelity."
+    local first = '{"appid":10001,"name":"Steam Benchmark Adventure Chronicles Remastered First Edition","playtime_forever":15,"img_icon_url":"abcdef0123456789abcdef0123456789abcdef01","rtime_last_played":1701000000,"description":"' .. desc .. '"},'
+    local mid = '{"appid":10100,"name":"Steam Benchmark Adventure Chronicles Remastered Middle Edition","playtime_forever":45,"img_icon_url":"abcdef0123456789abcdef0123456789abcdef01","rtime_last_played":1701000000,"description":"' .. desc .. '"},'
+    local last = '{"appid":10150,"name":"Steam Benchmark Adventure Chronicles Remastered Final Edition","playtime_forever":90,"img_icon_url":"abcdef0123456789abcdef0123456789abcdef01","rtime_last_played":1701000000,"description":"' .. desc .. '"}'
+    local big_json = '{"response":{"game_count":150,"games":[' .. first .. string.rep(mid, 148) .. last .. ']}}'
+    check(#big_json >= 60000, "expected >=60 KiB JSON fixture, got " .. tostring(#big_json))
+    local parsed, err = M.parse_owned_games_json(big_json)
+    check(err == nil, "60 KiB JSON parse failed: " .. tostring(err))
+    check(#parsed == 150, "expected 150 parsed games")
+    check(parsed[1].appid == "10001" and parsed[150].appid == "10150", "boundary appids")
+end)
+
+-- ============================================================================
+-- Test 6b: Large Unquoted VDF O(n) Scanning Regression
+-- ============================================================================
+
+run_test("large_unquoted_vdf_step_budget", function()
+    local vdf_lines = { "AppState", "{" }
+    for i = 1, 250 do
+        vdf_lines[#vdf_lines + 1] = "key_" .. tostring(i) .. " val_" .. tostring(i)
+    end
+    vdf_lines[#vdf_lines + 1] = "}"
+    local vparsed, verr = M.parse_vdf(table.concat(vdf_lines, "\n"))
+    check(verr == nil and vparsed.AppState.key_250 == "val_250", "large unquoted VDF parsed cleanly")
+end)
+
+-- ============================================================================
+-- Test 7: Strict Steam Media URL Allowlist
+-- ============================================================================
+
+run_test("strict_media_url_allowlist", function()
+    local imports = {}
+    make_mock_broker({
+        ["media.import"] = function(p)
+            imports[#imports + 1] = p
+            return { ok = true }
+        end,
+    })
+
+    -- Arbitrary undeclared HTTPS host MUST be rejected
+    local evil_res = M.json_decode(metadata_resolve(M.json_encode({
+        appid = "620",
+        game_id = 42,
+        import_media = true,
+        appdetails_json = '{"620":{"success":true,"data":{"name":"Portal 2","background":"https://evil.example.com/bg.jpg"}}}',
+    })))
+    check(evil_res.ok == true, "metadata still resolves safely")
+    check(#imports == 0, "undeclared HTTPS media host MUST NOT trigger media.import")
+    check(#evil_res.warnings == 1, "rejection warning recorded")
+
+    -- Declared Steam static CDN host MUST be accepted
+    local good_res = M.json_decode(metadata_resolve(M.json_encode({
+        appid = "620",
+        game_id = 42,
+        import_media = true,
+        appdetails_json = '{"620":{"success":true,"data":{"name":"Portal 2","background":"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/620/page_bg_raw.jpg"}}}',
+    })))
+    check(good_res.ok == true and #imports == 1, "declared Steam CDN host accepted")
+    check(imports[1].url == "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/620/page_bg_raw.jpg", "CDN url preserved")
+end)
+
+-- ============================================================================
+-- Test 8: Never Clobber Installed State Without Clean Local Scan
+-- ============================================================================
+
+run_test("preserve_install_state_without_clean_local_scan", function()
+    local proposals = {}
+    make_mock_broker({
+        ["fs.read"] = function()
+            error("disk offline")
+        end,
+        ["games.propose"] = function(p)
+            proposals[#proposals + 1] = p
+            return { ok = true }
+        end,
+    })
+
+    -- Case A: Web-only sync (scan_local = false)
+    local res_web = M.json_decode(library_sync(M.json_encode({
+        scan_local = false,
+        owned_games_json = '{"response":{"games":[{"appid":620,"name":"Portal 2","playtime_forever":100}]}}',
+    })))
+    check(res_web.ok == true and res_web.local_scan_clean == false, "web-only sync marks local_scan_clean=false")
+    check(#proposals == 1, "one web-only proposal")
+    check(proposals[1].preserve_local_install_state == true, "web-only must preserve local install state")
+    check(proposals[1].is_installed == nil, "web-only must NOT emit is_installed=false")
+    check(proposals[1].install_directory == nil, "web-only must NOT emit empty install_directory")
+
+    -- Case B: Combined sync where local libraryfolders.vdf read fails
+    proposals = {}
+    local res_fail = M.json_decode(library_sync(M.json_encode({
+        force = true,
+        steam_root = "C:\\Steam",
+        owned_games_json = '{"response":{"games":[{"appid":620,"name":"Portal 2","playtime_forever":100}]}}',
+    })))
+    check(res_fail.ok == true and res_fail.local_scan_clean == false, "failed local read marks local_scan_clean=false")
+    check(#proposals == 1, "one proposal emitted")
+    check(proposals[1].preserve_local_install_state == true, "failed local scan must preserve installed state")
+    check(proposals[1].is_installed == nil, "failed local scan must NOT clobber is_installed")
+    check(proposals[1].install_directory == nil, "failed local scan must NOT clobber install_directory")
+end)
+
+-- ============================================================================
+-- Test 9: Collision-Free Idempotency Keys (kv.set, media.import, launch.request)
+-- ============================================================================
+
+run_test("collision_free_idempotency_keys", function()
+    local kv_keys = {}
+    local media_keys = {}
+    local launch_keys = {}
+    make_mock_broker({
+        ["kv.set"] = function(p)
+            kv_keys[#kv_keys + 1] = p.idempotency_key
+            return { ok = true }
+        end,
+        ["media.import"] = function(p)
+            media_keys[#media_keys + 1] = p.idempotency_key
+            return { ok = true }
+        end,
+        ["launch.request"] = function(p)
+            launch_keys[#launch_keys + 1] = p.idempotency_key
+            return { ok = true }
+        end,
+    })
+
+    -- Two different 1-game snapshots (same proposed=1, total=1) MUST get distinct kv.set keys
+    library_sync(M.json_encode({
+        scan_local = false,
+        owned_games_json = '{"response":{"games":[{"appid":620,"name":"Portal 2","playtime_forever":10}]}}',
+    }))
+    library_sync(M.json_encode({
+        scan_local = false,
+        owned_games_json = '{"response":{"games":[{"appid":620,"name":"Portal 2","playtime_forever":25}]}}',
+    }))
+    check(#kv_keys == 2 and kv_keys[1] ~= kv_keys[2], "distinct sync snapshots must produce distinct kv.set idempotency keys")
+
+    -- Two different background URLs for the same appid MUST get distinct media.import keys
+    metadata_resolve(M.json_encode({
+        appid = "620",
+        game_id = 42,
+        import_media = true,
+        appdetails_json = '{"620":{"success":true,"data":{"name":"Portal 2","background":"https://cdn.akamai.steamstatic.com/a.jpg"}}}',
+    }))
+    metadata_resolve(M.json_encode({
+        appid = "620",
+        game_id = 42,
+        import_media = true,
+        appdetails_json = '{"620":{"success":true,"data":{"name":"Portal 2","background":"https://cdn.akamai.steamstatic.com/b.jpg"}}}',
+    }))
+    check(#media_keys == 2 and media_keys[1] ~= media_keys[2], "updated media URLs must produce distinct idempotency keys")
+
+    -- Repeated intentional launches get distinct keys; explicit request_id retries stay deterministic
+    action_invoke(M.json_encode({ action = "steam.open_store", appid = "620" }))
+    action_invoke(M.json_encode({ action = "steam.open_store", appid = "620" }))
+    action_invoke(M.json_encode({ action = "steam.open_store", appid = "620", request_id = "req-abc" }))
+    action_invoke(M.json_encode({ action = "steam.open_store", appid = "620", request_id = "req-abc" }))
+    check(launch_keys[1] ~= launch_keys[2], "repeated intentional launches must not collide")
+    check(launch_keys[3] == launch_keys[4], "same request_id retry must stay idempotent")
+end)
+
+-- ============================================================================
+-- Test 10: Strict Steam Store Provenance for UI Contributions
+-- ============================================================================
+
+run_test("strict_steam_store_provenance", function()
+    make_mock_broker({})
+
+    -- Non-Steam (GOG) game with a numeric store_game_id MUST NOT get Steam badges or actions
+    local gog_badges = M.json_decode(ui_resolve(M.json_encode({
+        slot = "game.badges",
+        game = { primary_source = "gog", store_game_id = "1207658924", is_installed = true },
+    })))
+    check(#gog_badges.items == 0, "GOG game with numeric store_game_id must get 0 Steam badges")
+
+    local gog_actions = M.json_decode(ui_resolve(M.json_encode({
+        slot = "game.context_actions",
+        game = { primary_source = "gog", store_game_id = "1207658924", is_installed = true },
+    })))
+    check(#gog_actions.items == 0, "GOG game with numeric store_game_id must get 0 Steam context actions")
+
+    -- Unsourced numeric store_game_id alone must NOT be assumed Steam
+    local unknown_badges = M.json_decode(ui_resolve(M.json_encode({
+        slot = "game.badges",
+        game = { store_game_id = "620", is_installed = true },
+    })))
+    check(#unknown_badges.items == 0, "unsourced numeric store_game_id must not be assumed Steam")
+
+    -- Explicit Steam source entry in sources[] MUST resolve Steam badges & actions
+    local multi_actions = M.json_decode(ui_resolve(M.json_encode({
+        slot = "game.context_actions",
+        game = {
+            primary_source = "gog",
+            store_game_id = "1207658924",
+            sources = { { plugin_id = "steam-library", store_game_id = "620" } },
+            is_installed = true,
+        },
+    })))
+    check(#multi_actions.items == 2 and multi_actions.items[1].params.appid == "620",
+        "explicit Steam source entry resolves Steam context actions")
+end)
+
 print("steam-library tests passed: " .. tostring(passed) .. "/" .. tostring(passed))
