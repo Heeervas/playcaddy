@@ -26,6 +26,8 @@ priv enum Update {
     Playing(Option<i64>),
     Navigate { mode: playcaddy.model.ThemeMode, id: Option<i64>, details: bool },
     Row(playcaddy.model.GameSummary),
+    /// The whole library, when games were removed or changed places.
+    Library(Vec<playcaddy.model.GameSummary>),
     Metadata { id: i64, data: Option<playcaddy.renderer.Details> },
     Activity { drawer: playcaddy.activity_drawer.ActivityDrawerState, items: Vec<playcaddy.model.UiContribution> },
     Overrides { mode: playcaddy.model.ThemeMode, tokens: playcaddy.theme_engine.TokenSet },
@@ -83,7 +85,7 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
         .Invoke { plugin, action, game } => app.invoke(plugin, action, game)?,
         .Cover { id, path } => {
             let (w, h) = playcaddy.renderer.texture_size(id)
-            let pixels = decode_sized(path, w, h) ?? []
+            let pixels = if playcaddy.renderer.is_logo_key(id) { decode_padded(path, w, h) ?? [] } else { decode_sized(path, w, h) ?? [] }
             let _ = updates.send(.Cover { id, pixels })
         },
         .Backdrop { id, path, blur } => {
@@ -100,7 +102,7 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
         .Posters(ask) => { let _ = updates.send(.Posters(posters_work(app, ask)?)) },
         .Facets(ask) => { let _ = updates.send(.Facets(facets_work(app, ask)?)) },
         .Aura(ask) => { let _ = updates.send(.Aura(aura_work(app, ask)?)) },
-        .Drawer(ask) => { let _ = updates.send(.Drawer(drawer_work(app, ask)?)) },
+        .Drawer(ask) => { let _ = updates.send(.Drawer(drawer_work(mut app, ask)?)) },
         .Logo { id, path } => {
             let picture = decode_logo(path) ?? playcaddy.renderer.Picture { w: 0, h: 0, rgba: [] }
             let _ = updates.send(.Logo { id, picture })
@@ -116,6 +118,20 @@ priv fn decode_art(path: str) -> image.Image needs { std.sys.Fs } fails { std.sy
 priv fn decode_sized(path: str, w: u32, h: u32) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
     let picture = playcaddy.renderer.cover_fit(decode_art(path)?, w, h)?
     picture.rgba
+}
+
+// A logo keeps its shape, centred on nothing.
+priv fn decode_padded(path: str, w: u32, h: u32) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let logo = playcaddy.renderer.clean_logo(decode_art(path)?)
+    if logo.pixels.is_empty() { return [] }
+    let fit = playcaddy.renderer.contain_fit(logo, w - 40, h - 40)?
+    let out = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0u8)
+    let left = ((w - fit.w) / 2).to_u64()
+    let top = ((h - fit.h) / 2).to_u64()
+    for y in 0..fit.h.to_u64() {
+        for i in 0..fit.w.to_u64() * 4 { out[((top + y) * w.to_u64() + left) * 4 + i] = fit.rgba[y * fit.w.to_u64() * 4 + i] }
+    }
+    out
 }
 
 // A game without wide art gets its cover, blurred small: soft colour instead of a stretched poster.
@@ -176,7 +192,12 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
             playing = app.tracker.active_game_id
             let _ = updates.send(.Playing(playing))
         }
-        // Runtime revisions edit existing rows (favorite/session), never order.
+        // A favourite or a session edits a row; a removal or a new name changes the list itself.
+        if revision != app.revision && !same_games(rows, app.games) {
+            revision = app.revision
+            rows = app.games.clone()
+            let _ = updates.send(.Library(rows.clone()))
+        }
         if revision != app.revision || reconcile_favorite.is_some() {
             revision = app.revision
             for i in 0..app.games.len() {
@@ -200,6 +221,12 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
             next_check = now + 500_000_000
         }
     }
+}
+
+priv fn same_games(a: [playcaddy.model.GameSummary], b: [playcaddy.model.GameSummary]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].id != b[i].id { return false } }
+    true
 }
 
 priv fn read_overrides(app: playcaddy.app.AppRuntime, mut stamp: Option<i64>, updates: std.sync.Channel<Update>) needs { std.sys.Fs } fails { playcaddy.app.AppError } {

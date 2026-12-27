@@ -1,25 +1,280 @@
 namespace playcaddy.gui
 
-/// What this screen asks the background service for, and what comes back.
-priv enum DrawerAsk { Open }
+/// The drawer's own memory: what it has read, what is waiting to be saved, and small errands for the window.
+priv struct DrawerState {
+    was: Option<playcaddy.desktop.DesktopOverlay> = .None,
+    /// Names already in his library, by kind, for the type-ahead.
+    terms: Vec<playcaddy.model.TermList> = [],
+    /// Changes left behind in other games.
+    drafts: Map<i64, playcaddy.renderer.DraftView> = [],
+    manifests: Vec<playcaddy.model.PluginManifest> = [],
+    start_view: u64 = 1,
+    /// Settings, plugins and themes have been read.
+    ready: bool = false,
+    opened: Option<str> = .None,
+    themes: Vec<playcaddy.theme_engine.ThemeDocument> = [],
+    /// What he had changed in PlayCaddy's own theme, kept while another is in use.
+    own_tokens: playcaddy.theme_engine.TokenSet = playcaddy.theme_engine.TokenSet.new(),
+    theme_at: Option<u64> = .None,
+    /// Written by this window; reading them back from disk must not undo what he did since.
+    echoes: Vec<playcaddy.theme_engine.TokenSet> = [],
+    menu: MenuState = MenuState {},
+    /// The editor's errands: a read on its way, one to repeat, and a box to open when it arrives.
+    loading: Option<i64> = .None,
+    reload: Option<i64> = .None,
+    seek: Option<u64> = .None,
+    focus: Option<ui.Id> = .None,
+    tries: u64 = 0,
+    copy: Option<str> = .None,
+    paste: Option<playcaddy.renderer.DraftField> = .None,
+    /// Textures whose file has changed.
+    stale: Vec<i64> = [],
+    stamp: i64 = 0,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+}
 
-priv struct DrawerData {}
+/// What the drawer asks the background service for.
+priv enum DrawerAsk {
+    Start,
+    Load(i64),
+    Facts(i64),
+    Save { before: playcaddy.model.GameForm, after: playcaddy.model.GameForm, pictures: Vec<(str, str)>, quiet: bool },
+    Hide(i64, bool),
+    Remove(i64),
+    Folder(i64),
+    Web(i64, str),
+    Settings { entries: Vec<(str, str)>, before: Vec<(str, str)> },
+    Theme(ThemeFiles),
+    Export { name: str, text: str },
+    Import(str),
+    Job(i64, bool),
+}
 
-priv fn drawer_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u64) {
-    match msg {
-        .Tab(i) => live.state.chrome.drawer.tab = i,
+priv enum DrawerData {
+    Started { manifests: Vec<playcaddy.model.PluginManifest>, themes: Vec<playcaddy.theme_engine.ThemeDocument>, own: playcaddy.theme_engine.TokenSet },
+    Loaded { id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList> },
+    Facts { id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList>, folder: bool, install: bool },
+    Saved { sent: playcaddy.model.GameForm, now: playcaddy.model.GameForm, placed: Vec<(str, str)>, terms: Vec<playcaddy.model.TermList>, quiet: bool },
+    SaveFailed { id: i64, text: str, quiet: bool },
+    SettingsFailed(Vec<(str, str)>),
+    Imported(playcaddy.theme_engine.ThemeDocument),
+    /// A line to tell him, good or bad.
+    Told(str, bool),
+    Done,
+}
+
+priv fn drawer_ask(mut live: Live, move ask: DrawerAsk) { live.pending.push(.Drawer(move ask)) }
+
+priv fn drawer_note(mut live: Live, text: str, bad: bool) {
+    // With the drawer shut the same line goes to the passive notice.
+    if live.state.chrome.drawer.open { live.state.chrome.drawer.note = playcaddy.renderer.DrawerNote { text: text.clone(), bad } }
+    else { live.message = text.clone() }
+    live.state.frame.mark_dirty()
+}
+
+priv fn drawer_tab(live: Live) -> Option<u64> {
+    if fullscreen(live) { return .None }
+    match live.desktop.overlay {
+        .Some(.Settings) => .Some(0),
+        .Some(.GameEditor) => .Some(1),
+        .Some(.ThemeEditor) => .Some(2),
+        _ => .None,
     }
 }
 
-/// True when the screen used the key.
-priv fn drawer_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool { false }
+/// While one of these is open the keyboard belongs to its controls.
+priv fn drawer_takes_keys(live: Live) -> bool { drawer_tab(live).is_some() || (!fullscreen(live) && live.desktop.nav.activity_open) }
 
-priv fn drawer_work(app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> DrawerData
-    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
-    match ask { .Open => DrawerData {} }
+/// The few keys that keep their meaning while a panel has the keyboard.
+priv fn drawer_shortcut(live: Live, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if key is .Escape | .F(_) { return true }
+    if !(mods.cmd || mods.ctrl) || mods.opt { return false }
+    match key {
+        .Char(',') | .Char('t') | .Char('T') | .Char('q') | .Char('Q') | .Char('j') | .Char('J') | .Char('s') | .Char('S') => true,
+        .Char('z') | .Char('Z') | .Char('y') | .Char('Y') => live.desktop.overlay == .Some(.ThemeEditor),
+        _ => false,
+    }
 }
 
-priv fn drawer_update(mut live: Live, data: DrawerData) { live.state.frame.mark_dirty() }
+priv fn open_panel(mut live: Live, tab: u64) {
+    if tab == 1 { go(mut live, .Library) }
+    live.desktop.toolbar.search_focused = false
+    live.desktop.overlay = .Some(match tab { 1 => .GameEditor, 2 => .ThemeEditor, _ => .Settings })
+}
+
+/// Follows the shell: which panel is open decides what the drawer shows.
+priv fn drawer_sync(mut live: Live) {
+    let tab = drawer_tab(live)
+    let now = if fullscreen(live) { Option<playcaddy.desktop.DesktopOverlay>.None } else { live.desktop.overlay }
+    let was = live.drawer.was
+    live.drawer.was = now
+    live.state.chrome.drawer.open = tab.is_some()
+    if tab is .Some(i) { live.state.chrome.drawer.tab = i }
+    if now != was {
+        live.state.chrome.drawer.note = playcaddy.renderer.DrawerNote {}
+        live.state.chrome.drawer.draft.seek = playcaddy.renderer.SeekView {}
+        if now is .Some(.Settings) { want_focus(mut live, playcaddy.renderer.settings_search_id()) }
+        if now == .Some(.GameEditor) { live.drawer.reload = live.desktop.focused_game() }
+        if now is .Some(.ContextActions(id)) { menu_open(mut live, id) }
+        if tab.is_none() && was is .Some(.GameEditor) && live.state.chrome.drawer.draft.changed() {
+            live.message = "Los cambios de ${live.state.chrome.drawer.draft.form.name} siguen sin guardar. Pulsa F3 para volver."
+        }
+    }
+    if tab == .Some(1) { draft_follow(mut live) }
+    live.state.chrome.drawer.waiting = draft_waiting(live)
+    if tab == .Some(0) { settings_view(mut live) }
+    if tab == .Some(2) { studio_view(mut live) }
+    menu_view(mut live)
+    if live.state.nav.activity_open { live.state.chrome.drawer.jobs = job_rows(live) }
+}
+
+priv fn want_focus(mut live: Live, id: ui.Id) {
+    live.drawer.focus = .Some(id)
+    live.drawer.tries = 0
+}
+
+priv fn drawer_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u64) {
+    if !(msg is .Token(_, _) | .Area(_, _) | .MenuOver(_)) { live.state.chrome.drawer.note = playcaddy.renderer.DrawerNote {} }
+    match msg {
+        .Tab(i) => open_panel(mut live, i),
+        .Close => { live.desktop.overlay = .None },
+        .Query(text) => { live.state.chrome.drawer.settings.query = text.clone() },
+        .Put(_, _) | .PutBack(_) | .PutBackGroup(_) | .Plugin(_) | .PluginMore(_) | .Trust(_, _) => settings_message(mut live, msg),
+        .Token(_, _) | .Ink(_, _) | .Preset(_) | .Face(_) | .Fix(_) | .Undo | .Redo | .ThemeBack | .ThemeUse(_) | .ThemeName(_) | .ThemeCopy
+            | .ThemeRename | .ThemeExport | .ThemePath(_) | .ThemeImport => studio_message(mut live, msg, now),
+        .Menu(i) => menu_pick(mut live, i, now),
+        .MenuOver(i) => { live.drawer.menu.cursor = i },
+        .MenuBack => menu_back(mut live),
+        .Job(id, retry) => drawer_ask(mut live, .Job(id, retry)),
+        _ => draft_message(mut live, msg),
+    }
+}
+
+/// One thing per press: a submenu, a menu, the type-ahead, a question, a search, then the drawer itself.
+priv fn drawer_escape(mut live: Live) -> bool {
+    if fullscreen(live) || live.desktop.nav.activity_open { return false }
+    if live.desktop.overlay is .Some(.ContextActions(_)) {
+        if live.drawer.menu.level == .Root { live.desktop.overlay = .None } else { menu_back(mut live) }
+        return true
+    }
+    if live.desktop.overlay == .Some(.GameEditor) && live.state.chrome.drawer.draft.seek.role.is_some() {
+        live.state.chrome.drawer.draft.seek = playcaddy.renderer.SeekView {}
+        return true
+    }
+    if live.desktop.overlay == .Some(.Settings) {
+        if settings_stop_asking(mut live) { return true }
+        if !live.state.chrome.drawer.settings.query.is_empty() {
+            live.state.chrome.drawer.settings.query = ""
+            return true
+        }
+    }
+    false
+}
+
+/// Keys the window hands over by name: the menu's, and the drawer's own shortcuts.
+priv fn drawer_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool {
+    if live.desktop.overlay is .Some(.ContextActions(_)) { return menu_key(mut live, key, now) }
+    if live.desktop.overlay == .Some(.GameEditor) && key is .Char('s') | .Char('S') {
+        draft_message(mut live, .Save)
+        return true
+    }
+    if live.desktop.overlay == .Some(.ThemeEditor) && key is .Char('z') | .Char('Z') | .Char('y') | .Char('Y') {
+        studio_message(mut live, if key is .Char('z') | .Char('Z') { .Undo } else { .Redo }, now)
+        return true
+    }
+    false
+}
+
+priv fn drawer_update(mut live: Live, data: DrawerData) {
+    match data {
+        .Started { manifests, themes, own } => {
+            live.drawer.manifests = manifests.clone()
+            live.drawer.themes = themes.clone()
+            live.drawer.own_tokens = own.clone()
+            live.drawer.ready = true
+            live.settings = playcaddy.settings.SettingsState.new(live.settings.saved(), manifests, .None)
+        },
+        .Loaded { id, form, terms } => draft_loaded(mut live, id, form, terms),
+        .Facts { id, form, terms, folder, install } => {
+            if live.drawer.menu.game == id {
+                live.drawer.terms = terms.clone()
+                if form is .Some(read) { live.drawer.menu.form = read.clone() }
+                live.drawer.menu.folder = folder
+                live.drawer.menu.install = install
+                live.drawer.menu.ready = true
+            }
+        },
+        .Saved { sent, now, placed, terms, quiet } => draft_saved(mut live, sent, now, placed, terms, quiet),
+        .SaveFailed { id, text, quiet } => {
+            let d = live.state.chrome.drawer.draft
+            if !quiet && d.form.game_id == id {
+                live.state.chrome.drawer.draft.saving = false
+                live.state.chrome.drawer.draft.failed = true
+            }
+            if quiet && live.drawer.menu.game == id { drawer_ask(mut live, .Facts(id)) }
+            drawer_note(mut live, text, true)
+        },
+        .SettingsFailed(before) => {
+            settings_load(mut live, before)
+            drawer_note(mut live, "No se pudo guardar el ajuste. Todo sigue como estaba.", true)
+        },
+        .Imported(doc) => theme_arrived(mut live, doc),
+        .Told(text, bad) => drawer_note(mut live, text, bad),
+        .Done => {},
+    }
+    project(mut live)
+}
 
 /// The pictures this screen is about to draw, most important first.
-priv fn drawer_art(live: Live, mut wants: Vec<ArtWant>) {}
+priv fn drawer_art(live: Live, mut wants: Vec<ArtWant>) {
+    if drawer_tab(live).is_none() { return }
+    let .Some(id) = live.desktop.focused_game() else { return }
+    let .Some(row) = live.rows.get_view(id) else { return }
+    let d = live.state.chrome.drawer.draft
+    let wide = live.state.game_backdrops.lookup(id) ?? ""
+    if live.state.chrome.drawer.tab == 1 && d.form.game_id == id {
+        for slot in 0u64..3 {
+            let fresh = d.pictures[slot]
+            if fresh.path.is_empty() { continue }
+            let size: playcaddy.renderer.ArtSize = if slot == 0 { .Poster } else { .Wide }
+            wants.push(ArtWant { key: playcaddy.renderer.art_key(size, playcaddy.renderer.picture_id(id, slot, fresh.stamp)), path: fresh.path.clone() })
+            // The card beside the drawer shows a new cover too when the game has no wide art.
+            if slot == 0 { wants.push(ArtWant { key: playcaddy.renderer.art_key(.Wide, playcaddy.renderer.picture_id(id, 0, fresh.stamp)), path: fresh.path.clone() }) }
+        }
+        if d.page == 2 {
+            wants.push(ArtWant { key: playcaddy.renderer.art_key(.Poster, id), path: row.cover_path.clone() })
+            wants.push(ArtWant { key: playcaddy.renderer.art_key(.Wide, playcaddy.renderer.picture_id(id, 1, 0)), path: wide.clone() })
+            wants.push(ArtWant { key: playcaddy.renderer.art_key(.Wide, playcaddy.renderer.picture_id(id, 2, 0)), path: live.state.game_logos.lookup(id) ?? "" })
+        }
+    }
+    wants.push(ArtWant { key: playcaddy.renderer.art_key(.Wide, id), path: if wide.is_empty() { row.cover_path.clone() } else { wide } })
+}
+
+/// Errands that need the window: old textures, the keyboard focus, the clipboard, and a theme to save.
+priv fn drawer_host(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>, mut sh: ui.Window, now: u64) needs { ui.WindowHost } {
+    for key in std.mem.take(mut live.drawer.stale) {
+        let _ = live.art.missing.remove(key)
+        let _ = live.art.last_used.remove(key)
+        if live.state.cover_textures.remove(key) is .Some(old) { sh.release_image(old) }
+        live.state.frame.mark_dirty()
+    }
+    if std.mem.take(mut live.drawer.copy) is .Some(text) { let _ = sh.clipboard_write(text) }
+    if std.mem.take(mut live.drawer.paste) is .Some(field) {
+        if sh.clipboard_read() is .Some(text) {
+            draft_message(mut live, .Area(field, .Put(text)))
+            project(mut live)
+        }
+    }
+    if live.drawer.focus is .Some(id) {
+        live.drawer.tries += 1
+        if scene.rect_of(id).is_some() {
+            live.drawer.focus = .None
+            scene.input_with(mut live, .Focus { id }, draw_live, live_message)
+            live.state.frame.mark_dirty()
+        } else if live.drawer.tries > 90 { live.drawer.focus = .None }
+        else { live.state.frame.mark_dirty() }
+    }
+    draft_check_pictures(mut live)
+    if live.drawer.theme_at is .Some(at) && (live.quit || now / 1_000_000 >= at + 400) { theme_save(mut live) }
+}

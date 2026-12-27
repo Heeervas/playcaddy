@@ -1,0 +1,432 @@
+/// The game editor. Everything he changes stays in the draft until he saves it; the card on the left
+/// shows the result meanwhile.
+namespace playcaddy.renderer
+
+/// A new picture he has pointed at but not saved. `stamp` tells two attempts apart; `bad` when it is no picture.
+pub struct NewPictureView { pub path: str = "", pub stamp: i64 = 0, pub bad: bool = false }
+
+/// The box where he types a genre, a studio... and what it offers.
+pub struct SeekView {
+    pub role: Option<u64> = .None,
+    pub query: str = "",
+    pub hits: Vec<str> = [],
+    /// The typed name is new.
+    pub create: bool = false,
+    pub cursor: u64 = 0,
+}
+
+pub struct DraftView {
+    pub form: playcaddy.model.GameForm = playcaddy.model.GameForm {},
+    pub saved: playcaddy.model.GameForm = playcaddy.model.GameForm {},
+    pub pictures: Vec<NewPictureView> = [NewPictureView {}, NewPictureView {}, NewPictureView {}],
+    pub page: u64 = 0,
+    pub seek: SeekView = SeekView {},
+    pub area: AreaState = AreaState {},
+    pub saving: bool = false,
+    pub failed: bool = false,
+}
+
+pub const PICTURE_ROLES: [str; 3] = ["cover", "background", "logo"]
+priv const PAGES: [str; 7] = ["General", "Avanzado", "Multimedia", "Enlaces", "Instalación", "Acciones", "Scripts"]
+
+pub fn DraftView.changed(d: DraftView) -> bool { d.form != d.saved || d.pictures.find_index({ p => !p.path.is_empty() }).is_some() }
+
+pub fn DraftView.new_picture(d: DraftView, slot: u64) -> bool { !d.pictures[slot].path.is_empty() && !d.pictures[slot].bad }
+
+/// Art numbers for pictures that are not one game's current cover: which slot, and which attempt.
+pub fn picture_id(id: i64, slot: u64, stamp: i64) -> i64 { id + (slot.to_i64() + 1) * 4_294_967_296 + stamp * 68_719_476_736 }
+
+/// Logos keep their shape on a transparent ground; every other picture fills its frame.
+pub fn is_logo_key(key: i64) -> bool { key % ART_KIND / 4_294_967_296 % 16 == 3 }
+
+pub fn role_label(role: str) -> str {
+    match role {
+        "platform" => "Plataformas", "genre" => "Géneros", "developer" => "Desarrolladores", "publisher" => "Editoras",
+        "category" => "Categorías", "feature" => "Características", "tag" => "Etiquetas", "series" => "Sagas",
+        "age_rating" => "Clasificación por edad", "region" => "Regiones", "source" => "Origen", _ => "Estado",
+    }
+}
+
+pub fn problem_text(problem: playcaddy.model.FormProblem) -> str {
+    match problem {
+        .Name => "El juego necesita un nombre.",
+        .ReleaseDate => "Escribe la fecha de lanzamiento como 2024, 2024-05 o 2024-05-31.",
+        .Added => "Escribe el día en que lo añadiste como 2024-05-31.",
+        .Score => "Las puntuaciones van de 0 a 100, sin decimales.",
+        .Playtime => "Revisa el tiempo jugado: horas enteras y minutos de 0 a 59.",
+        .InstallSize => "Escribe el tamaño en GB, por ejemplo 12,5.",
+        .Link => "A un enlace le falta la dirección.",
+        .Rom => "A una ROM le falta la ruta.",
+        .Action => "A una acción le falta la ruta o la dirección.",
+    }
+}
+
+/// Which page holds what has to be corrected.
+pub fn problem_page(problem: playcaddy.model.FormProblem) -> u64 {
+    match problem { .Added | .Playtime => 1, .Link => 3, .InstallSize | .Rom => 4, .Action => 5, _ => 0 }
+}
+
+// His own status first; the long lists come last.
+priv const TERM_ORDER: [u64; 12] = [11, 10, 0, 1, 2, 3, 7, 4, 8, 9, 5, 6]
+
+/// The type-ahead box of one role, so that opening it puts the cursor there.
+pub fn seek_id(game: i64, role: u64, window: f32) -> ui.Id {
+    let place: u64 = 0
+    for i in 0..TERM_ORDER.len() { if TERM_ORDER[i] == role { place = i } }
+    let (two, _) = halves(drawer_width(window) - 1.0 - 2.0 * DRAWER_PAD)
+    drawer_column().child("page-$game-0").child("body").child("terms-${if two { place / 2 * 2 } else { place }}").child("role-$role").child("seek")
+}
+
+priv fn draw_editor(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: f32, mut v: ui.View<RendererMsg>) {
+    let d = s.chrome.drawer.draft
+    let inner = w - 2.0 * DRAWER_PAD
+    if d.form.game_id == 0 {
+        v.col("none", ui.Box { pad: ui.Insets.all(DRAWER_PAD) }) { v =>
+            v.text_box("empty", if s.nav.selected_id.is_some() { "Leyendo los datos del juego…" } else { "Elige un juego de la biblioteca para editarlo." }, .Fill, .Hug, look.muted)
+        }
+        return
+    }
+    v.col("name", ui.Box { gap: 4.0, pad: ui.Insets { left: DRAWER_PAD, top: 20.0, right: DRAWER_PAD, bottom: 6.0 } }) { v =>
+        let serif = type_font(t, 1.6, FACE_SERIF)
+        let title = if d.form.name.trim().is_empty() { "Sin nombre" } else { d.form.name.clone() }
+        let lines = wrap_lines(mut v, title, serif, inner)
+        for i in 0..std.num.min(2u64, lines.len()) { v.text_box("line-$i", one_line(mut v, lines[i], serif, inner), .Fill, .Hug, look.serif) }
+    }
+    page_tabs(mut v, t, look, d.page, inner)
+    v.scroll("page-${d.form.game_id}-${d.page}", ui.Box { h: .Fill }) { v =>
+        v.col("body", ui.Box { gap: 18.0, pad: ui.Insets { left: DRAWER_PAD, top: 20.0, right: DRAWER_PAD, bottom: 32.0 } }) { v =>
+            match d.page {
+                0 => page_general(t, look, d, inner, mut v),
+                1 => page_advanced(t, look, d, inner, mut v),
+                2 => page_media(s, t, look, d, inner, mut v),
+                3 => page_links(t, look, d, inner, mut v),
+                4 => page_install(t, look, d, inner, mut v),
+                5 => page_actions(t, look, d, inner, mut v),
+                _ => page_scripts(t, look, d, inner, mut v),
+            }
+        }
+    }
+    if d.changed() { save_bar(t, look, d, inner, mut v) }
+}
+
+// Seven pages in one line: the space between them gives way before a word is cut.
+priv fn page_tabs(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, current: u64, inner: f32) {
+    let bold = type_font(t, 1.0, FACE_STRONG)
+    let sum: f32 = 0.0
+    for name in PAGES { sum += std.f32.ceil(v.measure_text(name, bold)) + 1.0 }
+    let air = std.f32.max(4.0, std.f32.min(14.0, (inner - sum) / (2.0 * PAGES.len().to_f32() - 2.0)))
+    let line = v.style(ui.Style { bg: .Some(ink_to_ui_color(t.palette.accent)), radius: 1.0 })
+    v.col("pages", ui.Box { pad: ui.Insets.xy(DRAWER_PAD, 0.0) }) { v =>
+        v.row("row", ui.Box { h: .Fixed(42.0) }) { v =>
+            for i in 0..PAGES.len() {
+                let on = i == current
+                let over = v.hover_within(v.scope_id().child("page-$i"))
+                let word = std.f32.ceil(v.measure_text(PAGES[i], bold)) + 1.0
+                let left = if i > 0 { air } else { 0.0 }
+                v.row("page-$i", ui.Box { w: .Fixed(left + word + air), h: .Fill, pad: ui.Insets { left, top: 0.0, right: air, bottom: 0.0 } }) { v =>
+                    v.on_click(.Drawer(.Page(i)))
+                    v.col("cell", ui.Box { w: .Fixed(word), h: .Fill }) { v =>
+                        v.row("label", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+                            v.text("name", PAGES[i], if on { look.accent } else if over { look.body } else { look.muted })
+                        }
+                        if on { v.rect("line", ui.Box { h: .Fixed(2.0), style: line }) } else { v.spacer("line", .Fill, .Fixed(2.0)) }
+                    }
+                }
+            }
+        }
+        hair_line(mut v, "rule", look)
+    }
+}
+
+priv fn save_bar(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: DraftView, inner: f32, mut v: ui.View<RendererMsg>) {
+    let ground = v.style(ui.Style { bg: .Some(ink_to_ui_color(t.palette.surface_raised.opaque())) })
+    let wrong = ink_text(mut v, ink_to_ui_color(t.palette.danger), type_font(t, 1.0, ui.FACE_USER))
+    let problem = d.form.problem()
+    let text = if problem is .Some(p) { problem_text(p) } else if d.failed { "No se ha guardado nada. Tus cambios siguen aquí." } else if d.saving { "Guardando…" } else { "Cambios sin guardar" }
+    hair_line(mut v, "save-rule", look)
+    v.row("save", ui.Box { h: .Fixed(68.0), align: .Center, gap: 10.0, style: ground, pad: ui.Insets.xy(DRAWER_PAD, 0.0) }) { v =>
+        v.text_box("state", text, .Fixed(inner - 230.0), .Hug, if problem.is_some() || d.failed { wrong } else { look.muted })
+        v.spacer("push", .Fill, .Fixed(1.0))
+        ghost_button(mut v, t, look, "discard", "", "Descartar", Spot {}, .Drawer(.Discard))
+        primary_button(mut v, t, "keep", "", "Guardar", 34.0, t.radii.control, .Drawer(.Save))
+    }
+}
+
+priv fn field_label(mut v: ui.View<RendererMsg>, look: Look, label: str) { v.text_box("label", label, .Fill, .Hug, look.note) }
+
+/// A named one-line box. `hint` is what an empty one shows.
+priv fn draft_field(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, key: str, label: str, hint: str, value: str, w: f32, field: DraftField) {
+    v.col(key, ui.Box { w: .Fixed(w), gap: 6.0 }) { v =>
+        field_label(mut v, look, label)
+        let spec = field_spec(mut v, t, .Fixed(w), 36.0)
+        v.field("box", hint, value, spec) { move text => RendererMsg.Drawer(.Text(field, move text)) }
+    }
+}
+
+priv fn halves(inner: f32) -> (bool, f32) {
+    let two = inner >= 700.0
+    (two, if two { std.f32.floor((inner - 20.0) * 0.5) } else { inner })
+}
+
+priv fn page_general(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: DraftView, inner: f32, mut v: ui.View<RendererMsg>) {
+    let f = d.form
+    let half = std.f32.floor((inner - 20.0) * 0.5)
+    let quarter = std.f32.floor((inner - 60.0) * 0.25)
+    v.row("names", ui.Box { gap: 20.0 }) { v =>
+        draft_field(mut v, t, look, "name", "Nombre", "Escribe un nombre", f.name, half, .Name)
+        draft_field(mut v, t, look, "sorting", "Nombre para ordenar", "El mismo nombre", f.sorting_name, half, .Sorting)
+    }
+    v.row("figures", ui.Box { gap: 20.0 }) { v =>
+        draft_field(mut v, t, look, "release", "Lanzamiento", "aaaa-mm-dd", f.release_date, quarter, .Release)
+        draft_field(mut v, t, look, "user", "Tu nota", "0 a 100", f.user_score, quarter, .User)
+        draft_field(mut v, t, look, "critic", "Crítica", "0 a 100", f.critic_score, quarter, .Critic)
+        draft_field(mut v, t, look, "community", "Comunidad", "0 a 100", f.community_score, quarter, .Community)
+    }
+    // The lists share the width when there is room.
+    let (two, w) = halves(inner)
+    let roles = playcaddy.model.form_roles()
+    let at: u64 = 0
+    while at < TERM_ORDER.len() {
+        let pair = if two && at + 1 < TERM_ORDER.len() { 2u64 } else { 1 }
+        v.row("terms-$at", ui.Box { gap: 20.0 }) { v =>
+            for i in at..at + pair { term_box(t, look, d, TERM_ORDER[i], roles[TERM_ORDER[i]], w, mut v) }
+        }
+        at += pair
+    }
+    v.col("prose", ui.Box { gap: 6.0 }) { v =>
+        field_label(mut v, look, "Descripción")
+        text_area(mut v, t, look, "text", .Description, "Descripción", f.description, d.area, inner, 9, false)
+    }
+}
+
+/// The names of one role as chips, and the box that adds another.
+priv fn term_box(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: DraftView, index: u64, role: str, w: f32, mut v: ui.View<RendererMsg>) {
+    let names = d.form.names(role)
+    let seeking = d.seek.role == .Some(index)
+    let font = type_font(t, 0.93, ui.FACE_USER)
+    let chip = v.style(ui.Style { radius: t.radii.control, bg: .Some(look.fill), hover_bg: .Some(look.pick), pressed_bg: .Some(look.pick_hover) })
+    let bold = type_font(t, 0.88, ui.FACE_USER)
+    let add = if playcaddy.model.single_term(role) && !names.is_empty() { "Cambiar" } else { "Añadir" }
+    // Widths first: lines are broken before anything is drawn.
+    let widths: Vec<f32> = [std.f32.min(w, std.f32.ceil(v.measure_text(n, font)) + 38.0) for n in names]
+    widths.push(std.f32.ceil(v.measure_text(add, bold)) + 18.0)
+    let lines: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let used: f32 = 0.0
+    for i in 0..widths.len() {
+        if i > from && used + widths[i] > w {
+            lines.push((from, i))
+            from = i
+            used = 0.0
+        }
+        used += widths[i] + 6.0
+    }
+    lines.push((from, widths.len()))
+    v.col("role-$index", ui.Box { w: .Fixed(w), gap: 6.0 }) { v =>
+        field_label(mut v, look, role_label(role))
+        v.col("chips", ui.Box { gap: 6.0 }) { v =>
+            for (a, b) in lines {
+                v.row("line-$a", ui.Box { h: .Fixed(30.0), gap: 6.0, align: .Center }) { v =>
+                    for i in a..b {
+                        if i == names.len() {
+                            if !seeking { word_button(mut v, t, look, "add", add, .Drawer(.TermOpen(index))) }
+                            continue
+                        }
+                        let over = v.hover_within(v.scope_id().child("chip-$i"))
+                        v.row("chip-$i", ui.Box { w: .Fixed(widths[i]), h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: chip }) { v =>
+                            v.on_click(.Drawer(.TermDrop(index, i)))
+                            v.describe_label("Quitar ${names[i]}")
+                            v.text_box("name", one_line(mut v, names[i], font, widths[i] - 36.0), .Fill, .Hug, look.body)
+                            // The cross shows only where he is about to use it.
+                            v.row("cross", ui.Box { w: .Fixed(14.0), h: .Fill, align: .Center, justify: .Center }) { v =>
+                                if over { v.text("glyph", ICON_CLOSE, look.icon_muted) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if seeking { seek_box(t, look, d.seek, index, w, mut v) }
+    }
+}
+
+priv fn seek_box(t: playcaddy.theme_engine.ResolvedTheme, look: Look, seek: SeekView, index: u64, w: f32, mut v: ui.View<RendererMsg>) {
+    let p = t.palette
+    let list = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.surface_raised.opaque())), radius: t.radii.control, border_w: 1.0, border: .Some(ink_to_ui_color(p.border)), clip_children: true })
+    let on = v.style(ui.Style { bg: .Some(look.pick), hover_bg: .Some(look.pick_hover) })
+    let off = v.style(ui.Style { hover_bg: .Some(look.hover) })
+    let spec = field_spec(mut v, t, .Fixed(w), 36.0)
+    v.field("seek", "Escribe un nombre", seek.query, spec) { move text => RendererMsg.Drawer(.TermSeek(move text)) }
+    v.on_key(.Down, ui.Mods {}, .Drawer(.TermStep(true)))
+    v.on_key(.Up, ui.Mods {}, .Drawer(.TermStep(false)))
+    v.on_key(.Enter, ui.Mods {}, .Drawer(.TermPick(seek.cursor)))
+    let count = seek.hits.len() + if seek.create { 1u64 } else { 0 }
+    if count == 0 { return }
+    v.col("offers", ui.Box { w: .Fixed(w), style: list }) { v =>
+        for i in 0..count {
+            v.row("offer-$i", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: if i == seek.cursor { on } else { off } }) { v =>
+                v.on_click(.Drawer(.TermPick(i)))
+                let text = if i < seek.hits.len() { seek.hits[i].clone() } else { "Crear «${seek.query.trim()}»" }
+                v.text_box("name", one_line(mut v, text, type_font(t, 1.0, ui.FACE_USER), w - 26.0), .Fill, .Hug, if i < seek.hits.len() { look.body } else { look.accent })
+            }
+        }
+    }
+}
+
+priv fn flag_line(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, key: str, label: str, on: bool, field: DraftField) {
+    v.row(key, ui.Box { h: .Fixed(44.0), align: .Center }) { v =>
+        v.text_box("name", label, .Fill, .Hug, look.body)
+        switch_button(mut v, t, "switch", label, on, .Drawer(.Flag(field)))
+    }
+}
+
+priv fn page_advanced(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: DraftView, inner: f32, mut v: ui.View<RendererMsg>) {
+    let f = d.form
+    let half = std.f32.floor((inner - 20.0) * 0.5)
+    let small = std.f32.floor((half - 20.0) * 0.5)
+    v.col("flags", ui.Box {}) { v =>
+        flag_line(mut v, t, look, "favorite", "Favorito", f.is_favorite, .Favorite)
+        hair_line(mut v, "rule", look)
+        flag_line(mut v, t, look, "hidden", "Oculto en la biblioteca", f.is_hidden, .Hidden)
+        hair_line(mut v, "rule-end", look)
+    }
+    v.row("time", ui.Box { gap: 20.0 }) { v =>
+        draft_field(mut v, t, look, "hours", "Horas jugadas", "0", f.hours, small, .Hours)
+        draft_field(mut v, t, look, "minutes", "Minutos", "0", f.minutes, small, .Minutes)
+        draft_field(mut v, t, look, "added", "Añadido el", "aaaa-mm-dd", f.added, small, .Added)
+        draft_field(mut v, t, look, "version", "Versión", "Sin indicar", f.version, small, .Version)
+    }
+    v.col("notes", ui.Box { gap: 6.0 }) { v =>
+        field_label(mut v, look, "Tus notas")
+        text_area(mut v, t, look, "text", .Notes, "Tus notas", f.notes, d.area, inner, 12, false)
+    }
+}
+
+priv fn page_media(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: DraftView, inner: f32, mut v: ui.View<RendererMsg>) {
+    let p = t.palette
+    let frame = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.background.opaque())), radius: t.radii.control, clip_children: true })
+    let id = d.form.game_id
+    let names: [str; 3] = ["Portada", "Fondo", "Logotipo"]
+    for slot in 0u64..3 {
+        let fresh = d.pictures[slot]
+        let (w, h): (f32, f32) = if slot == 0 { (135.0, 180.0) } else { (240.0, 135.0) }
+        let now = match slot {
+            0 => s.picture(.Poster, id),
+            1 => s.picture(.Wide, picture_id(id, 1, 0)),
+            _ => s.picture(.Wide, picture_id(id, 2, 0)),
+        }
+        let size: ArtSize = if slot == 0 { .Poster } else { .Wide }
+        let shown = if fresh.path.is_empty() { now } else { s.picture(size, picture_id(id, slot, fresh.stamp)) }
+        if slot > 0 { hair_line(mut v, "rule-$slot", look) }
+        v.row("slot-$slot", ui.Box { gap: 20.0 }) { v =>
+            v.row("place", ui.Box { w: .Fixed(240.0) }) { v =>
+                v.stack("frame", ui.Box { w: .Fixed(w), h: .Fixed(h), style: frame }) { v =>
+                    if shown is .Some(art) { v.image("art", ui.Size { w, h }, art) }
+                    else { v.row("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v => v.text_box("text", "Sin imagen", .Fixed(80.0), .Hug, look.note) } }
+                }
+            }
+            v.col("side", ui.Box { gap: 10.0 }) { v =>
+                v.text_box("title", names[slot], .Fill, .Hug, look.strong)
+                draft_field(mut v, t, look, "path", "Imagen nueva", "Pega aquí la ruta del archivo", fresh.path, inner - 260.0, .Picture(slot))
+                let note = if fresh.path.is_empty() { "JPG, PNG o WebP. Se guarda una copia y la imagen anterior no se toca." }
+                    else if fresh.bad { "No se puede leer una imagen en esa ruta." } else { "Así quedará al guardar." }
+                v.text_box("note", note, .Fill, .Hug, look.note)
+                if !fresh.path.is_empty() { ghost_button(mut v, t, look, "back", "", "Volver a la imagen actual", Spot {}, .Drawer(.PictureBack(slot))) }
+            }
+        }
+    }
+}
+
+/// Rows of a name and where it leads, with a way to take one out.
+priv fn target_rows(t: playcaddy.theme_engine.ResolvedTheme, look: Look, rows: Vec<playcaddy.model.NamedTarget>, list: DraftList, target: str, hint: str, inner: f32, mut v: ui.View<RendererMsg>) {
+    let name_w = std.f32.floor((inner - 56.0) * 0.36)
+    let rest = inner - name_w - 56.0
+    let links = list == .Links
+    for i in 0..rows.len() {
+        v.row("row-$i", ui.Box { gap: 10.0, align: .End }) { v =>
+            draft_field(mut v, t, look, "name", "Nombre", "Sin nombre", rows[i].name, name_w, if links { .LinkName(i) } else { .RomName(i) })
+            draft_field(mut v, t, look, "target", target, hint, rows[i].target, rest, if links { .LinkTarget(i) } else { .RomTarget(i) })
+            icon_button(mut v, t, look, "remove", ICON_CLOSE, "Quitar", 36.0, Spot {}, .Drawer(.Remove(list, i)))
+        }
+    }
+}
+
+priv fn page_links(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: DraftView, inner: f32, mut v: ui.View<RendererMsg>) {
+    if d.form.links.is_empty() { v.text_box("none", "Este juego no tiene enlaces.", .Fill, .Hug, look.muted) }
+    target_rows(t, look, d.form.links, .Links, "Dirección", "https://", inner, mut v)
+    ghost_button(mut v, t, look, "add", "", "Añadir enlace", Spot {}, .Drawer(.Add(.Links)))
+}
+
+priv fn page_install(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: DraftView, inner: f32, mut v: ui.View<RendererMsg>) {
+    let f = d.form
+    v.col("flags", ui.Box {}) { v =>
+        flag_line(mut v, t, look, "installed", "Instalado en este PC", f.is_installed, .Installed)
+        hair_line(mut v, "rule", look)
+    }
+    v.row("place", ui.Box { gap: 20.0 }) { v =>
+        draft_field(mut v, t, look, "folder", "Carpeta", "Sin indicar", f.install_directory, inner - 160.0, .Directory)
+        draft_field(mut v, t, look, "size", "Tamaño en GB", "Sin indicar", f.install_size, 140.0, .Size)
+    }
+    v.text_box("roms", "ROM", .Fill, .Hug, look.strong)
+    if f.roms.is_empty() { v.text_box("none", "Solo hace falta en juegos de emulador.", .Fill, .Hug, look.muted) }
+    target_rows(t, look, f.roms, .Roms, "Archivo", "Ruta de la ROM", inner, mut v)
+    ghost_button(mut v, t, look, "add", "", "Añadir ROM", Spot {}, .Drawer(.Add(.Roms)))
+}
+
+pub const ACTION_KINDS: [str; 3] = ["File", "URL", "Emulator"]
+
+priv fn page_actions(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: DraftView, inner: f32, mut v: ui.View<RendererMsg>) {
+    let actions = d.form.actions
+    if actions.is_empty() { v.text_box("none", "Sin acciones propias, el juego se inicia desde su tienda.", .Fill, .Hug, look.muted) }
+    let half = std.f32.floor((inner - 20.0) * 0.5)
+    for i in 0..actions.len() {
+        let a = actions[i]
+        if i > 0 { hair_line(mut v, "rule-$i", look) }
+        v.col("action-$i", ui.Box { gap: 14.0 }) { v =>
+            v.row("head", ui.Box { gap: 10.0, align: .End }) { v =>
+                draft_field(mut v, t, look, "name", "Nombre", "Sin nombre", a.name, inner - 336.0, .ActionName(i))
+                let current = ACTION_KINDS.find_index({ k => k == a.kind }) ?? 0
+                segments(mut v, t, look, "kind", ["Archivo", "Enlace", "Emulador"], current, 280.0, { k => RendererMsg.Drawer(.Kind(i, k)) })
+                icon_button(mut v, t, look, "remove", ICON_CLOSE, "Quitar acción", 36.0, Spot {}, .Drawer(.Remove(.Actions, i)))
+            }
+            if a.kind == "Emulator" {
+                v.text_box("emulator", "Usa el emulador que trajo de Playnite.", .Fill, .Hug, look.note)
+            } else {
+                draft_field(mut v, t, look, "path", if a.kind == "URL" { "Dirección" } else { "Archivo" }, if a.kind == "URL" { "steam://run/…" } else { "Ruta del programa" }, a.path, inner, .ActionPath(i))
+            }
+            if a.kind != "URL" {
+                v.row("more", ui.Box { gap: 20.0 }) { v =>
+                    draft_field(mut v, t, look, "arguments", "Argumentos", "Ninguno", a.arguments, half, .ActionArguments(i))
+                    draft_field(mut v, t, look, "folder", "Carpeta de trabajo", "La del archivo", a.working_dir, half, .ActionFolder(i))
+                }
+            }
+            flag_line(mut v, t, look, "play", "Se usa al pulsar Jugar", a.is_play, .ActionPlay(i))
+        }
+    }
+    ghost_button(mut v, t, look, "add", "", "Añadir acción", Spot {}, .Drawer(.Add(.Actions)))
+}
+
+priv fn page_scripts(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: DraftView, inner: f32, mut v: ui.View<RendererMsg>) {
+    let s = d.form.scripts
+    v.text_box("about", "PlayCaddy guarda estos scripts, pero no los ejecuta.", .Fill, .Hug, look.muted)
+    let rows: [(str, str, DraftField, str); 3] = [("before", "Antes de empezar", .ScriptBefore, s.before.clone()),
+        ("started", "Con el juego abierto", .ScriptStarted, s.started.clone()), ("after", "Al terminar", .ScriptAfter, s.after.clone())]
+    for (key, label, field, text) in rows {
+        v.col(key, ui.Box { gap: 6.0 }) { v =>
+            field_label(mut v, look, label)
+            text_area(mut v, t, look, "text", field, label, text, d.area, inner, 7, true)
+        }
+    }
+}
+
+test "picture numbers tell slots and attempts apart, and only logos keep their shape" {
+    let seen: Vec<i64> = []
+    for slot in 0u64..3 {
+        for stamp in 0i64..16 {
+            let key = art_key(.Wide, picture_id(2919, slot, stamp))
+            assert !seen.contains(key) && texture_size(key) == texture_size(art_key(.Wide, 1)) && is_logo_key(key) == (slot == 2)
+            seen.push(key)
+        }
+    }
+    assert !is_logo_key(art_key(.Wide, 2919)) && !is_logo_key(2919)
+}
