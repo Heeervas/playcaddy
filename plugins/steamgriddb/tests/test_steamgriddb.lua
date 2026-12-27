@@ -16,9 +16,12 @@ local function check(cond, msg)
     end
 end
 
+-- Set only_case to a test name to run it alone, inside one step budget.
 local function run_test(name, fn)
-    fn()
-    passed = passed + 1
+    if only_case == nil or only_case == name then
+        fn()
+        passed = passed + 1
+    end
 end
 
 -- ============================================================================
@@ -92,34 +95,39 @@ run_test("artwork_ranking_and_nsfw_filter", function()
         { id = 13, url = "https://cdn2.steamgriddb.com/grid/best.png", width = 600, height = 900, score = 12, nsfw = false, mime = "image/png" },
         { id = 14, url = "https://evil.org/grid/spoof.png", width = 600, height = 800, score = 999, nsfw = false, mime = "image/png" },
     }
-    local ranked_grids = M.rank_assets(grids, "grid", { allow_nsfw = false })
-    check(#ranked_grids == 3, "NSFW and foreign host must be excluded (got " .. tostring(#ranked_grids) .. ")")
-    check(ranked_grids[1].id == 13, "highest-score 600x900 non-NSFW must rank first")
-    check(ranked_grids[2].id == 12, "second vertical cover must beat horizontal wide grid")
-    check(ranked_grids[3].id == 11, "horizontal grid ranked last")
+    -- Take the winner away each time to see the whole order.
+    local function order(items, kind)
+        local ids = {}
+        while true do
+            local best = M.pick_best_asset(items, kind, { allow_nsfw = false })
+            if not best then
+                return table.concat(ids, ",")
+            end
+            ids[#ids + 1] = tostring(best.id)
+            best.url = nil
+        end
+    end
+    check(order(grids, "grid") == "13,12,11", "vertical covers by score, then the banner; NSFW and foreign hosts never")
 
     -- 3:4 vertical cover (600x800) preferred on equal score
     local ratio_test = {
         { id = 20, url = "https://cdn2.steamgriddb.com/grid/2x3.png", width = 600, height = 900, score = 5, nsfw = false, mime = "image/png" },
         { id = 21, url = "https://cdn2.steamgriddb.com/grid/3x4.png", width = 600, height = 800, score = 5, nsfw = false, mime = "image/png" },
     }
-    local r2 = M.rank_assets(ratio_test, "grid", { allow_nsfw = false })
-    check(r2[1].id == 21, "exact 3:4 vertical cover wins tie over 2:3")
+    check(order(ratio_test, "grid") == "21,20", "exact 3:4 vertical cover wins tie over 2:3")
 
     local heroes = {
         { id = 30, url = "https://cdn2.steamgriddb.com/hero/h1.png", width = 1920, height = 620, score = 4, nsfw = false, mime = "image/png" },
         { id = 31, url = "https://cdn2.steamgriddb.com/hero/h2.png", width = 3840, height = 1240, score = 10, nsfw = false, mime = "image/png" },
         { id = 32, url = "https://cdn2.steamgriddb.com/hero/epi.png", width = 3840, height = 1240, score = 50, epilepsy = true, mime = "image/png" },
     }
-    local ranked_heroes = M.rank_assets(heroes, "hero", { allow_nsfw = false })
-    check(#ranked_heroes == 2 and ranked_heroes[1].id == 31, "best non-epilepsy hero selected")
+    check(order(heroes, "hero") == "31,30", "best non-epilepsy hero selected")
 
     local logos = {
         { id = 40, url = "https://cdn2.steamgriddb.com/logo/l1.webp", width = 800, height = 300, score = 3, nsfw = false, mime = "image/webp" },
         { id = 41, url = "https://cdn2.steamgriddb.com/logo/l2.png", width = 800, height = 300, score = 3, nsfw = false, mime = "image/png" },
     }
-    local ranked_logos = M.rank_assets(logos, "logo", { allow_nsfw = false })
-    check(#ranked_logos == 2 and ranked_logos[1].id == 41, "transparent PNG logo preferred over webp on equal score")
+    check(order(logos, "logo") == "41,40", "transparent PNG logo preferred over webp on equal score")
 end)
 
 -- ============================================================================
@@ -273,22 +281,6 @@ run_test("ui_resolve_and_shutdown", function()
 end)
 
 -- ============================================================================
--- Test 7: ~60 KiB SteamGridDB JSON Payload Inside 500k Step Budget
--- ============================================================================
-
-run_test("large_60kb_grids_json_step_budget", function()
-    local note = string.rep("Clean borderless vertical cover artwork for high-DPI 2560x1440 grid display. ", 4)
-    local mid = '{"id":5010,"url":"https://cdn2.steamgriddb.com/grid/asset_standard_600x900_cover_artwork.png","thumb":"https://cdn2.steamgriddb.com/thumb/asset_standard_200x300_cover_preview.jpg","style":"alternate","notes":"' .. note .. '","author":{"name":"community_artist_profile","steam64":"76561198000000001","avatar":"https://cdn2.steamgriddb.com/avatar/artist_avatar_sample.png"},"width":600,"height":900,"score":5,"nsfw":false,"epilepsy":false,"humor":false,"mime":"image/png"},'
-    local best = '{"id":5999,"url":"https://cdn2.steamgriddb.com/grid/asset_winner_600x900_cover_artwork.png","thumb":"https://cdn2.steamgriddb.com/thumb/asset_winner_200x300_cover_preview.jpg","style":"alternate","notes":"' .. note .. '","author":{"name":"top_community_artist","steam64":"76561198000000002","avatar":"https://cdn2.steamgriddb.com/avatar/top_artist_avatar.png"},"width":600,"height":900,"score":42,"nsfw":false,"epilepsy":false,"humor":false,"mime":"image/png"}'
-    local big_json = '{"success":true,"data":[' .. string.rep(mid, 84) .. best .. ']}'
-    check(#big_json >= 60000, "expected >=60 KiB SteamGridDB JSON fixture, got " .. tostring(#big_json))
-    local doc, err = M.json_decode(big_json)
-    check(err == nil and doc.success == true and #doc.data == 85, "60 KiB grids JSON decoded cleanly")
-    local ranked = M.rank_assets(doc.data, "grid", { allow_nsfw = false })
-    check(#ranked == 85 and ranked[1].id == 5999 and ranked[1].score == 42, "top-scoring grid ranked first")
-end)
-
--- ============================================================================
 -- Test 8: Respect Explicit allow_nsfw = false & Config Reload Reset
 -- ============================================================================
 
@@ -329,6 +321,21 @@ run_test("explicit_allow_nsfw_false_and_config_reset", function()
     local r3 = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
     check(r3.ok == true and r3.selected.cover == nil, "kv config allow_nsfw=false must restore NSFW filtering")
     check(string.find(seen_urls[2], "nsfw=false", 1, true) ~= nil, "grids URL must request nsfw=false after config reset")
+end)
+
+run_test("omitted_allow_nsfw_resets_to_false", function()
+    local seen_urls = {}
+    local _, kv = make_mock_broker({
+        ["http.request"] = function(p)
+            seen_urls[#seen_urls + 1] = p.url
+            if string.find(p.url, "/games/steam/620", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
+            elseif string.find(p.url, "/grids/game/5242", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":[{"id":901,"url":"https://cdn2.steamgriddb.com/grid/nsfw_only.png","width":600,"height":900,"score":50,"nsfw":true,"mime":"image/png"}]}' }
+            end
+            return { status_code = 200, body = '{"success":true,"data":[]}' }
+        end,
+    })
 
     -- 4. Persisted kv config OMITTING allow_nsfw MUST also reset STATE.allow_nsfw to safe default (false)
     kv.config = { api_key = "sgdb_key", allow_nsfw = true }
@@ -485,22 +492,6 @@ run_test("structured_import_rejection_partial_batch_and_429_lookup", function()
     })))
     check(r_429_lookup.ok == false and r_429_lookup.status == "failed",
         "initial lookup HTTP 429 must report status='failed', NOT 'not_found'")
-end)
-
--- ============================================================================
--- Test 12: Broker-Wrapped ~65 KiB Escaped HTTP Envelope Step-Budget Regression
--- ============================================================================
-
-run_test("broker_wrapped_65kb_http_envelope_step_budget", function()
-    local notes = string.rep("High-DPI 2560x1440 vertical cover artwork notes with escaped \\\\\\\"quotes\\\\\\\" and clean layout metadata. ", 5)
-    local escaped_item = '{\\"id\\":5010,\\"url\\":\\"https://cdn2.steamgriddb.com/grid/asset_600x900.png\\",\\"notes\\":\\"' .. notes .. '\\",\\"width\\":600,\\"height\\":900,\\"score\\":12,\\"nsfw\\":false,\\"mime\\":\\"image/png\\"},'
-    local escaped_last = '{\\"id\\":5999,\\"url\\":\\"https://cdn2.steamgriddb.com/grid/winner_600x900.png\\",\\"width\\":600,\\"height\\":900,\\"score\\":42,\\"nsfw\\":false,\\"mime\\":\\"image/png\\"}'
-    local envelope = '{"status_code":200,"body":"{\\"success\\":true,\\"data\\":[' .. string.rep(escaped_item, 100) .. escaped_last .. ']}"}'
-    check(#envelope >= 65536, "expected >=65 KiB SteamGridDB broker envelope, got " .. tostring(#envelope))
-    local decoded, err = M.json_decode(envelope)
-    check(err == nil and decoded.status_code == 200 and type(decoded.body) == "string", "broker envelope decoded cleanly")
-    check(string.sub(decoded.body, 1, 25) == '{"success":true,"data":[{', "unescaped SteamGridDB body JSON intact")
-    check(string.find(decoded.body, 'escaped \\"quotes\\"', 1, true) ~= nil, "nested escaped quotes preserved")
 end)
 
 -- ============================================================================
@@ -754,6 +745,88 @@ run_test("spaced_nsfw_epilepsy_humor_flags_and_absent_humor", function()
     check(res.selected.cover ~= nil and res.selected.cover.id == 9016,
         "must filter out spaced nsfw/epilepsy/humor=true and select clean cover 9016, got "
             .. tostring(res.selected.cover and res.selected.cover.id))
+end)
+
+-- ============================================================================
+-- Test 18: One JSON Scan for Every Legal Layout
+-- ============================================================================
+
+-- @ stands for the whitespace under test between every pair of tokens.
+local LAYOUT = '{@"success"@:@true@,@"data"@:@[@'
+    .. '{@"id"@:@1@,@"score"@:@99@,@"width"@:@600@,@"height"@:@900@,@"url"@:@"https://cdn2.steamgriddb.com/a.png"@,@"nsfw"@:@true@}@,@'
+    .. '{@"id"@:@2@,@"score"@:@98@,@"width"@:@600@,@"height"@:@900@,@"url"@:@"https://cdn2.steamgriddb.com/b.png"@,@"epilepsy"@:@true@}@,@'
+    .. '{@"notes"@:@"\\",\\"nsfw\\":true},{\\"id\\":5,\\"score\\":999"@,@"author"@:@{@"id"@:@7@,@"nsfw"@:@true@}@,@"id"@:@4@,'
+    .. '@"score"@:@50@,@"width"@:@600@,@"height"@:@900@,@"url"@:@"https:\\/\\/cdn2.steamgriddb.com\\/d.png"@,@"tags"@:@[@"}"@,@[@]@]@}@,@'
+    .. '{@"id"@:@6@,@"score"@:@3@,@"width"@:@600@,@"height"@:@900@,@"url"@:@"https://cdn2.steamgriddb.com/e.png"@}@]@}@'
+
+local function check_layout(body)
+    local grids = body:gsub("^{", '{"pad":"' .. string.rep("x", 4500) .. '",')
+    make_mock_broker({
+        ["http.request"] = function(p)
+            if string.find(p.url, "/games/steam/", 1, true) then
+                return { status = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
+            end
+            return { status = 200, body = string.find(p.url, "/grids/", 1, true) and grids or '{"success":true,"data":[]}' }
+        end,
+    })
+    local res = M.json_decode(metadata_resolve('{"api_key":"k","game_id":1,"steam_appid":"620"}'))
+    local cover = res.ok and res.selected.cover or {}
+    check(cover.id == 4 and cover.url == "https://cdn2.steamgriddb.com/d.png",
+        "flagged assets lose, notes and author are not members: " .. tostring(cover.id))
+end
+
+run_test("json_compact", function()
+    check_layout((LAYOUT:gsub("@", "")))
+end)
+for name, gap in pairs({ space = " ", newline = "\n", tab = "\t", mixed = "\r\n\t  " }) do
+    run_test("json_" .. name .. "_after", function()
+        check_layout((LAYOUT:gsub("([:,])@", "%1" .. gap):gsub("@", "")))
+    end)
+    run_test("json_" .. name .. "_before", function()
+        check_layout((LAYOUT:gsub("@([:,])", gap .. "%1"):gsub("@", "")))
+    end)
+    run_test("json_" .. name .. "_around", function()
+        check_layout((LAYOUT:gsub("@", gap)))
+    end)
+end
+
+-- ============================================================================
+-- Test 19: Large Artwork Lists Continue in a Job, Without Credentials
+-- ============================================================================
+
+run_test("large_lists_continue_in_a_job", function()
+    -- A constant reply: only the plugin's own work counts towards the budget.
+    local item = '{\\"id\\":9,\\"url\\":\\"https://cdn2.steamgriddb.com/a.png\\",\\"width\\":600,\\"height\\":900,\\"notes\\":\\"'
+        .. string.rep("n", 2000) .. '\\"}'
+    local list = '{"status":200,"body":"{\\"success\\":true,\\"data\\":[' .. string.rep(item .. ",", 10) .. item .. ']}"}'
+    local game = '{"status":200,"body":"{\\"success\\":true,\\"data\\":{\\"id\\":5242,\\"name\\":\\"Portal 2\\"}}"}'
+    local roles, jobs = {}, {}
+    host_call = function(method, raw)
+        if method == "http.request" then
+            return string.find(raw, "/games/", 1, true) and game or list
+        elseif method == "kv.get" then
+            return '{"found":true,"value":{"api_key":"stored_secret"}}'
+        elseif method == "media.import" then
+            roles[#roles + 1] = string.match(raw, '"role":"(%a+)"')
+        elseif method == "jobs.enqueue" then
+            check(not string.find(raw, "stored_secret", 1, true), "the API key must stay out of the job table")
+            jobs[#jobs + 1] = M.json_decode(raw)
+        end
+        return '{"ok":true}'
+    end
+    local res = M.json_decode(metadata_resolve('{"game_id":1,"steam_appid":"620"}'))
+    check(res.ok == true and res.deferred == 2 and #jobs == 1, "the first call queues the other two lists")
+    while jobs[1] do
+        local job = table.remove(jobs, 1)
+        check(type(job.idempotency_key) == "string", "enqueue needs an idempotency key")
+        job_run(M.json_encode({ job_id = 5, kind = job.kind, payload = job.payload }))
+    end
+    check(table.concat(roles, ",") == "cover,background,logo", "every role imported once: " .. table.concat(roles, ","))
+
+    roles = {}
+    job_run('{"kind":"steamgriddb.fetch_batch","games":[{"id":1,"steam_appid":"620"},{"id":2,"steam_appid":"400"}]}')
+    check(#jobs == 2 and jobs[2].kind == "steamgriddb.fetch_batch" and #jobs[2].payload.games == 1,
+        "a batch queues the games it has no budget for")
 end)
 
 print("steamgriddb tests passed: " .. tostring(passed) .. "/" .. tostring(passed))
