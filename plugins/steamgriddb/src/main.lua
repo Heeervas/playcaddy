@@ -40,12 +40,16 @@ local function utf8(code)
 end
 
 local UNESCAPE = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+setmetatable(UNESCAPE, { __index = function() error('bad escape') end })
 
 -- Undo one level of JSON string escaping.
 local function unescape(raw)
     local slash = find(raw, '\\', 1, true)
     if not slash then
         return raw
+    end
+    if not find(raw, '\\u', slash, true) then
+        return (raw:gsub('\\(.)', UNESCAPE))
     end
     local parts, from = {}, 1
     while slash do
@@ -66,7 +70,7 @@ local function unescape(raw)
             end
             parts[#parts + 1] = utf8(code)
         else
-            parts[#parts + 1] = assert(UNESCAPE[kind], 'bad escape')
+            parts[#parts + 1] = UNESCAPE[kind]
         end
         slash = find(raw, '\\', from, true)
     end
@@ -528,12 +532,6 @@ local ASSET_KEEP = {
     score = true, upvotes = true, downvotes = true, nsfw = true, epilepsy = true, humor = true,
 }
 
--- Reading an artwork list costs up to 8 of the host's 500,000 steps per byte,
--- and a popular game has three lists of about 28 KB. Past this many bytes, the
--- rest of the work goes to a job of its own.
-local BUSY_BYTES = 20000
-local bytes_read = 0
-
 local function sgdb_get(path, api_key, keep)
     local url = API_BASE .. path
     if not is_allowed_https_url(url) then
@@ -548,7 +546,6 @@ local function sgdb_get(path, api_key, keep)
     if not ok then
         return nil, tostring(raw)
     end
-    bytes_read = bytes_read + #tostring(raw)
     local reply, err = decode_http(raw, keep)
     if not reply then
         return nil, err
@@ -650,6 +647,10 @@ end
 -- Plugin State & Core Artwork Workflow
 -- ============================================================================
 
+-- A game with three full artwork lists costs about 630,000 of the 10 million Lua
+-- steps the host allows per call.
+local MAX_BATCH = 12
+
 local STATE = {
     initialized = false,
     cancelled = false,
@@ -681,20 +682,6 @@ local function resolve_api_key(params)
     end
     STATE.has_api_key = false
     return ""
-end
-
--- Queue the rest of the work. A key passed as a parameter must never reach the
--- job table, so such a request does everything in one call.
-local function can_defer(params)
-    return bytes_read > BUSY_BYTES and params.api_key == nil
-end
-
-local function defer(kind, payload)
-    return rejected(call("jobs.enqueue", {
-        kind = kind,
-        payload = payload,
-        idempotency_key = kind .. ":" .. json_encode(payload),
-    }))
 end
 
 local ARTWORK = {
@@ -774,28 +761,10 @@ local function fetch_artwork_for_game(params)
     end
 
     local errors, selected, fetch_failures = json_array(), {}, 0
-    local first, deferred = tonumber(params.first_artwork) or 1, nil
-    for i = first, #ARTWORK do
-        local art = ARTWORK[i]
+    for i, art in ipairs(ARTWORK) do
         if STATE.cancelled then
             report_progress(job_id, i, 5, "cancelled", "SteamGridDB artwork fetch cancelled")
             return { ok = false, status = "cancelled", cancelled = true, imported = json_array() }
-        end
-        if i > first and can_defer(params) then
-            local err = defer("steamgriddb.fetch_artwork", {
-                first_artwork = i,
-                game_id = params.game_id,
-                game = game,
-                apply = params.apply,
-                allow_nsfw = params.allow_nsfw,
-                allow_epilepsy = params.allow_epilepsy,
-                allow_humor = params.allow_humor,
-            })
-            if not err then
-                deferred = #ARTWORK - i + 1
-                break
-            end
-            errors[#errors + 1] = "remaining artwork was not queued: " .. err
         end
         report_progress(job_id, i + 1, 5, "running", "Fetching " .. art.label .. " for " .. sgdb_game.name)
         local doc, err = sgdb_get("/" .. art.list .. "/game/" .. sgdb_game.id .. "?" .. art.dimensions
@@ -830,12 +799,11 @@ local function fetch_artwork_for_game(params)
             logo = describe(selected.logo),
         },
         imported = imported,
-        deferred = deferred,
         warnings = errors,
         errors = errors,
     }
     local failure, code
-    if fetch_failures > 0 and fetch_failures == #ARTWORK - first + 1 - (deferred or 0) then
+    if fetch_failures == #ARTWORK then
         failure, code = "All SteamGridDB artwork requests failed for ", "ARTWORK_FETCH_FAILED"
     elseif attempts > 0 and #imported == 0 then
         failure, code = "All SteamGridDB media.import requests failed for ", "MEDIA_IMPORT_FAILED"
@@ -893,7 +861,6 @@ function metadata_resolve(params_json)
     if err or type(params) ~= "table" then
         return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
     end
-    bytes_read = 0
     return json_encode(fetch_artwork_for_game(params))
 end
 
@@ -904,7 +871,6 @@ function action_invoke(params_json)
     end
     local action = tostring(params.action or "")
     if action == "steamgriddb.fetch_artwork" then
-        bytes_read = 0
         return json_encode(fetch_artwork_for_game(params))
     end
     return json_encode({ ok = false, error = "unknown action: " .. action })
@@ -915,7 +881,6 @@ function job_run(params_json)
     if err or type(params) ~= "table" then
         return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
     end
-    bytes_read = 0
     local kind = tostring(params.kind or params.job or "steamgriddb.fetch_artwork")
     if type(params.payload) == "table" then
         params = params.payload
@@ -923,24 +888,16 @@ function job_run(params_json)
     if kind == "steamgriddb.fetch_artwork" then
         return json_encode(fetch_artwork_for_game(params))
     elseif kind == "steamgriddb.fetch_batch" and type(params.games) == "table" then
+        if #params.games > MAX_BATCH then
+            return json_encode({ ok = false, error = "too many games in one batch (limit " .. MAX_BATCH .. ")" })
+        end
         local results = json_array()
         local succeeded_count = 0
         local partial_count = 0
         local failed_count = 0
-        local deferred
         for i = 1, #params.games do
             if STATE.cancelled then
                 break
-            end
-            if i > 1 and can_defer(params) then
-                local rest = json_array()
-                for j = i, #params.games do
-                    rest[#rest + 1] = params.games[j]
-                end
-                if not defer("steamgriddb.fetch_batch", { games = rest, allow_nsfw = params.allow_nsfw, apply = params.apply }) then
-                    deferred = #rest
-                    break
-                end
             end
             local item = params.games[i]
             if type(item) == "table" then
@@ -979,7 +936,6 @@ function job_run(params_json)
             succeeded = succeeded_count,
             partial = partial_count,
             failed = failed_count,
-            deferred = deferred,
             results = results,
         })
     end

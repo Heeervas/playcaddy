@@ -3,10 +3,12 @@
 
 local PLUGIN_ID = "steam-library"
 local MAX_VDF_DEPTH = 32
--- Reading a GetOwnedGames reply costs up to 5 of the host's 500,000 steps per
--- byte. A larger one (about 210 titles) would abort the call mid-sync, so it is
--- refused with an error the user can see.
-local MAX_OWNED_BYTES = 84000
+-- One sync is one call of 10 million Lua steps, enough for 1,700 owned games.
+-- An installed game costs as much as seven, because its manifest is read too.
+-- A larger library is refused with an error instead of aborting halfway.
+local MAX_TITLES = 1700
+local TITLES_PER_MANIFEST = 7
+local MAX_TITLE_BYTES = 470 -- One game in the reply, with a long name.
 
 local ALLOWED_MEDIA_HOSTS = {
     ["store.steampowered.com"] = true,
@@ -46,12 +48,16 @@ local function utf8(code)
 end
 
 local UNESCAPE = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+setmetatable(UNESCAPE, { __index = function() error('bad escape') end })
 
 -- Undo one level of JSON string escaping.
 local function unescape(raw)
     local slash = find(raw, '\\', 1, true)
     if not slash then
         return raw
+    end
+    if not find(raw, '\\u', slash, true) then
+        return (raw:gsub('\\(.)', UNESCAPE))
     end
     local parts, from = {}, 1
     while slash do
@@ -72,7 +78,7 @@ local function unescape(raw)
             end
             parts[#parts + 1] = utf8(code)
         else
-            parts[#parts + 1] = assert(UNESCAPE[kind], 'bad escape')
+            parts[#parts + 1] = UNESCAPE[kind]
         end
         slash = find(raw, '\\', from, true)
     end
@@ -596,6 +602,12 @@ local function parse_vdf(text)
     local pos = 1
 
     while true do
+        -- Most of a manifest is plain pairs; one pattern reads each of them.
+        local key, value, after = match(text, '^%s*"([^"\\]*)"%s*"([^"\\]*)"()', pos)
+        while key do
+            stack[#stack][key], pos = value, after
+            key, value, after = match(text, '^%s*"([^"\\]*)"%s*"([^"\\]*)"()', pos)
+        end
         local kind, val, next_pos, err = vdf_next_token(text, pos)
         if err then return nil, err end
         pos = next_pos
@@ -752,41 +764,23 @@ local function valid_appid(item)
     return id and id >= 0 and id == floor(id) and id or nil
 end
 
--- The games of a decoded GetOwnedGames document in appid order, one per appid.
+-- The games of a decoded GetOwnedGames document, one record per appid.
 local function owned_games(doc)
     if type(doc) ~= 'table' or type(doc.response) ~= 'table' then
         return nil, 'invalid GetOwnedGames response envelope'
     end
     local list = doc.response.games
-    if list == nil then
-        return {}
-    elseif not is_json_array(list) then
+    if list ~= nil and not is_json_array(list) then
         return nil, 'response.games is not an array'
     end
-    local last, clean = -1, true
-    for i = 1, #list do
+    local games, seen = {}, {}
+    for i = 1, list and #list or 0 do
         local id = valid_appid(list[i])
-        if not id or id <= last then
-            clean = false
-            break
+        if id and not seen[id] then
+            seen[id] = true
+            list[i].appid = id
+            games[#games + 1] = list[i]
         end
-        list[i].appid, last = id, id
-    end
-    if clean then
-        return list
-    end
-    local by_id, ids, games = {}, {}, {}
-    for i = 1, #list do
-        local id = valid_appid(list[i])
-        if id and not by_id[id] then
-            ids[#ids + 1] = id
-            by_id[id] = list[i]
-        end
-    end
-    table.sort(ids)
-    for i = 1, #ids do
-        games[i] = by_id[ids[i]]
-        games[i].appid = ids[i]
     end
     return games
 end
@@ -899,6 +893,7 @@ local function collect_local_games(params, cfg, warnings)
     local folders = {}
     local had_local_source = false
     local had_local_error = false
+    local installed = 0
 
     -- Allow direct VDF payload in params (useful for snapshots/tests) or read via fs.read:steam
     local vdf_text = params.libraryfolders_vdf
@@ -1010,10 +1005,11 @@ local function collect_local_games(params, cfg, warnings)
         end
 
         for j = 1, #appids_to_read do
-            if STATE.cancelled then
+            if STATE.cancelled or installed * TITLES_PER_MANIFEST > MAX_TITLES then
                 had_local_error = true
                 break
             end
+            installed = installed + 1
             local appid = appids_to_read[j]
             if by_appid[appid] == nil then
                 local acf_path = join_path(steamapps_dir, "appmanifest_" .. appid .. ".acf")
@@ -1039,10 +1035,11 @@ local function collect_local_games(params, cfg, warnings)
     end
 
     local local_scan_clean = had_local_source and (not had_local_error) and (not STATE.cancelled)
-    return by_appid, local_scan_clean
+    return by_appid, local_scan_clean, MAX_TITLES - installed * TITLES_PER_MANIFEST
 end
 
-local function collect_web_games(params, cfg, warnings, errors)
+-- `room`: how many owned games this sync still has steps for.
+local function collect_web_games(params, cfg, room, warnings, errors)
     local doc, err
     if type(params.owned_games_json) == 'string' then
         doc, err = json_decode(params.owned_games_json, OWNED_KEEP)
@@ -1050,7 +1047,7 @@ local function collect_web_games(params, cfg, warnings, errors)
         local reply
         reply, err = http_get('https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key=' .. cfg.api_key
             .. '&steamid=' .. cfg.steam_id .. '&include_appinfo=1&include_played_free_games='
-            .. (cfg.include_free_games and '1' or '0') .. '&format=json', OWNED_KEEP, MAX_OWNED_BYTES)
+            .. (cfg.include_free_games and '1' or '0') .. '&format=json', OWNED_KEEP, room * MAX_TITLE_BYTES)
         if not reply then
             errors[#errors + 1] = 'Steam Web API request failed: ' .. err
             return {}
@@ -1068,40 +1065,31 @@ local function collect_web_games(params, cfg, warnings, errors)
     end
     if err then
         warnings[#warnings + 1] = 'GetOwnedGames parse failed: ' .. err
+    elseif #games > room then
+        errors[#errors + 1] = 'the library is too large to sync (' .. #games .. ' owned games, limit ' .. room .. ')'
+        return {}
     end
     return games or {}
 end
 
--- Merge installed games into the sorted web list; one record per appid.
-local function merge_games(web, by_appid)
-    local ids = {}
+-- Add the installed games the web list lacks; the result is in appid order.
+local function merge_games(games, by_appid)
+    local owned = {}
+    for i = 1, #games do
+        owned[games[i].appid] = true
+    end
     for appid in pairs(by_appid) do
-        ids[#ids + 1] = tonumber(appid)
-    end
-    if #ids == 0 then
-        return web
-    end
-    table.sort(ids)
-    local games, at = {}, 1
-    for i = 1, #web do
-        local game = web[i]
-        while ids[at] and ids[at] < game.appid do
-            games[#games + 1] = { appid = ids[at], local_only = true }
-            at = at + 1
+        local id = tonumber(appid)
+        if not owned[id] then
+            games[#games + 1] = { appid = id, local_only = true }
         end
-        if ids[at] == game.appid then
-            at = at + 1
-        end
-        games[#games + 1] = game
     end
-    for i = at, #ids do
-        games[#games + 1] = { appid = ids[i], local_only = true }
-    end
+    table.sort(games, function(a, b) return a.appid < b.appid end)
     return games
 end
 
--- One games.propose request. Written out by hand because a page of 60 through
--- json_encode costs a quarter of the step budget.
+-- One games.propose request. Written out by hand: a thousand of them through
+-- json_encode would need 20 MB, and the host allows 16.
 local function proposal_json(appid, name, fields, preserve_local, fingerprint)
     local parts = {
         '{"plugin_id":"steam-library","source":"steam","store_game_id":"', appid,
@@ -1164,65 +1152,32 @@ local function sync_game(appid, game, loc, scan_clean, known, force)
     return fingerprint, true
 end
 
--- Core runs one page per job, so a page that leaves titles behind queues the
--- next. Only a stored key can be read again by that job: a key passed as a
--- parameter must never reach the job table.
-local function enqueue_next_page(params, next_offset, page_size)
-    if params.api_key ~= nil or params.owned_games_json ~= nil or params.appmanifests ~= nil then
-        return nil
-    end
-    local payload = {
-        offset = next_offset,
-        max_proposals = page_size,
-        steam_root = params.steam_root,
-        steam_id = params.steam_id,
-        scan_local = params.scan_local,
-        sync_web_api = params.sync_web_api,
-        include_free_games = params.include_free_games,
-        force = params.force,
-    }
-    return rejected(call('jobs.enqueue', {
-        kind = 'steam.sync',
-        payload = payload,
-        idempotency_key = 'steam-library:job:' .. stable_hash_hex(json_encode(payload)),
-    }))
-end
-
 local function run_sync(params)
     STATE.cancelled = false
     local cfg = resolve_config(params)
     local warnings, errors = json_array(), json_array()
     report_progress(0, 100, 'running', 'Starting Steam library sync')
 
-    local by_appid, scan_clean = {}, false
+    local by_appid, scan_clean, room = {}, false, MAX_TITLES
     if cfg.scan_local then
-        by_appid, scan_clean = collect_local_games(params, cfg, warnings)
+        by_appid, scan_clean, room = collect_local_games(params, cfg, warnings)
+        if room < 0 then
+            errors[#errors + 1] = 'too many installed games to sync (limit ' .. floor(MAX_TITLES / TITLES_PER_MANIFEST) .. ')'
+            by_appid = {}
+        end
     end
     local web = {}
-    if cfg.sync_web_api and not STATE.cancelled then
+    if cfg.sync_web_api and room >= 0 and not STATE.cancelled then
         report_progress(30, 100, 'running', 'Fetching Steam Web API owned games')
-        web = collect_web_games(params, cfg, warnings, errors)
+        web = collect_web_games(params, cfg, room, warnings, errors)
     end
     local games = merge_games(web, by_appid)
 
-    -- Page large libraries so each call stays inside the host's 500k steps.
-    local total = #games
-    local page_size = floor(tonumber(params.max_proposals) or 0)
-    if page_size < 1 then
-        page_size = total > 100 and 40 or 60
+    -- One entry per title; titles this sync did not see keep theirs.
+    local fingerprints = load_kv('sync_fingerprints')
+    if type(fingerprints) ~= 'table' then
+        fingerprints = {}
     end
-    local offset = math.max(floor(tonumber(params.offset) or 0), 0)
-    local last = math.min(offset + page_size, total)
-
-    -- Each page owns one fingerprint bucket, so a page never touches the rest.
-    -- A library that fits one page keeps the entries of titles it did not see.
-    local paged = offset > 0 or total > page_size
-    local bucket = 'sync_fingerprints' .. (paged and '_p' .. string.format('%.0f', floor(offset / page_size)) or '')
-    local known = load_kv(bucket)
-    if type(known) ~= 'table' then
-        known = {}
-    end
-    local fingerprints = paged and {} or known
 
     local summary = {
         cancelled = false,
@@ -1231,14 +1186,11 @@ local function run_sync(params)
         local_installed = 0,
         web_owned = 0,
         local_scan_clean = scan_clean,
-        total_discovered = total,
-        has_more = last < total,
-        next_offset = last < total and last or nil,
-        deferred = math.max(total - last, 0),
+        total_discovered = #games,
         warnings = warnings,
         errors = errors,
     }
-    for i = offset + 1, last do
+    for i = 1, #games do
         if STATE.cancelled then
             break
         end
@@ -1251,7 +1203,7 @@ local function run_sync(params)
         if not game.local_only then
             summary.web_owned = summary.web_owned + 1
         end
-        local fingerprint, proposed, err = sync_game(appid, game, loc, scan_clean, known[appid], cfg.force)
+        local fingerprint, proposed, err = sync_game(appid, game, loc, scan_clean, fingerprints[appid], cfg.force)
         fingerprints[appid] = fingerprint
         if err then
             errors[#errors + 1] = err
@@ -1266,25 +1218,18 @@ local function run_sync(params)
         for _, fingerprint in pairs(fingerprints) do
             all[#all + 1] = fingerprint
         end
-        save_kv(bucket, fingerprints, stable_hash_hex(concat(all)))
+        save_kv('sync_fingerprints', fingerprints, stable_hash_hex(concat(all)))
     end
     if STATE.cancelled then
         summary.cancelled, summary.ok = true, false
-        report_progress(offset, total, 'cancelled', 'Steam sync cancelled')
+        report_progress(0, 100, 'cancelled', 'Steam sync cancelled')
         return summary
     end
 
-    if summary.has_more then
-        local err = enqueue_next_page(params, last, page_size)
-        if err then
-            errors[#errors + 1] = 'next page was not queued: ' .. err
-        end
-    end
     summary.ok = #errors == 0
     STATE.last_sync_summary = summary
-    report_progress(last, total, summary.ok and (summary.has_more and 'running' or 'succeeded') or 'failed',
-        'Steam sync: ' .. summary.proposed .. ' updated, ' .. summary.skipped_unchanged .. ' unchanged, '
-            .. summary.deferred .. ' deferred')
+    report_progress(100, 100, summary.ok and 'succeeded' or 'failed',
+        'Steam sync: ' .. summary.proposed .. ' updated, ' .. summary.skipped_unchanged .. ' unchanged')
     return summary
 end
 

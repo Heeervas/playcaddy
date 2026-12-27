@@ -18,31 +18,25 @@ First-party PlayCaddy pilot plugin implementing local Steam library discovery an
 - `ui.resolve` — Contributes declarative UI to `game.badges`, `game.context_actions`, and `settings.steam-library`.
 
 ## Limits
-The host allows 500,000 Lua steps per call. Each page syncs 60 titles, or 40 when
-the library has more than 100, and owns one fingerprint bucket in `kv`. A page
-that leaves titles behind queues the next as a `steam.sync` job, unless the API
-key came in the request: a key never goes into the job table. The summary also
-carries `has_more` and `next_offset`.
+A sync is one call: it scans the manifests once, reads the owned games once and
+proposes every changed title. The host allows 10,000,000 Lua steps and 16 MiB per call.
 
-| Measured with `tests/stress_pages.lua` | Steps, worst page |
-| --- | --- |
-| 60 titles, 73 KB reply with long escaped notes | 431,092 |
-| 200 titles, 78 KB reply, first sync | 443,337 |
-| 200 titles, 78 KB reply, every fingerprint stale | 467,068 |
+| Installed + owned | Reply | Steps | Memory |
+| --- | --- | --- | --- |
+| 20 + 68 | 28 KB | 1.12 million | 1.0 MB |
+| 100 + 1,000 | 416 KB | 9.23 million | 8.1 MB |
+| 0 + 1,700 | 709 KB | 9.57 million | 10.2 MB |
+| 242 + 0 | - | 8.49 million | 4.9 MB |
 
-- A `GetOwnedGames` reply over 84,000 bytes (about 210 titles) is refused with an
-  error, because reading it would exhaust the budget and abort the call.
-- Reading one `appmanifest_*.acf` costs about 12,700 steps, on every page. A local
-  scan alone holds about 35 installed games; next to a 200-title web reply only
-  two or three fit.
+- The limit is 1,700 titles, and each installed game counts as seven more because
+  its manifest is read too. That leaves room for 1,000 owned games beside 100
+  installed ones. A larger library is refused with an error and nothing is synced
+  from the web reply. Steps set this limit; one message (1 MiB) would hold about
+  2,500 games, and memory about 2,700.
+- `games.propose` requests are written out by hand because of memory: through
+  `json_encode` they need about 20 KB per title.
 
 ## Tests
-Run `src/main.lua` and then `tests/test_steam_library.lua` in one Lua 5.1 state. In
-Blood's `pkg/lua` with the host's limits (500,000 steps, 16 MiB, depth 64), use one
-VM per case and set the global `only_case` to its `run_test` name.
-
-For the step budget, load `src/main.lua` and `tests/stress_pages.lua` in one VM with
-the same limits. Use `Vm.call` for `stress_prepare(60)`, `stress_prepare(200)` or
-`stress_prepare(200, true)`, then `stress_page(offset, spare)`. It burns `spare` steps
-first, so a pass proves the page costs less than 500,000 - `spare`. Every page
-passes with 30,000 to spare.
+`tests/test_steam_library.lua` holds the unit tests and `tests/stress.lua` the largest
+cases. From the repository root, `python3 tasks/wave-7/plugin_lua_tests.py` runs both
+under the host's limits, and `--measure` prints the numbers above.

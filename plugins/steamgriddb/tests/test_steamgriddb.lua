@@ -16,12 +16,12 @@ local function check(cond, msg)
     end
 end
 
--- Set only_case to a test name to run it alone, inside one step budget.
 local function run_test(name, fn)
-    if only_case == nil or only_case == name then
-        fn()
-        passed = passed + 1
+    local ok, err = pcall(fn)
+    if not ok then
+        error(name .. ": " .. tostring(err))
     end
+    passed = passed + 1
 end
 
 -- ============================================================================
@@ -426,6 +426,9 @@ run_test("honest_failure_reporting_429_import_and_batch", function()
     })))
     check(rbatch.ok == false and rbatch.status == "failed", "batch with all failed items must return ok=false status=failed")
     check(rbatch.succeeded == 0 and rbatch.failed == 2, "batch counts reflect 0 succeeded, 2 failed")
+
+    local rbig = M.json_decode(job_run('{"kind":"steamgriddb.fetch_batch","games":[' .. string.rep("{},", 12) .. '{}]}'))
+    check(rbig.ok == false and string.find(rbig.error, "too many games", 1, true), "a batch beyond the limit is a visible error")
 end)
 
 -- ============================================================================
@@ -789,44 +792,5 @@ for name, gap in pairs({ space = " ", newline = "\n", tab = "\t", mixed = "\r\n\
         check_layout((LAYOUT:gsub("@", gap)))
     end)
 end
-
--- ============================================================================
--- Test 19: Large Artwork Lists Continue in a Job, Without Credentials
--- ============================================================================
-
-run_test("large_lists_continue_in_a_job", function()
-    -- A constant reply: only the plugin's own work counts towards the budget.
-    local item = '{\\"id\\":9,\\"url\\":\\"https://cdn2.steamgriddb.com/a.png\\",\\"width\\":600,\\"height\\":900,\\"notes\\":\\"'
-        .. string.rep("n", 2000) .. '\\"}'
-    local list = '{"status":200,"body":"{\\"success\\":true,\\"data\\":[' .. string.rep(item .. ",", 10) .. item .. ']}"}'
-    local game = '{"status":200,"body":"{\\"success\\":true,\\"data\\":{\\"id\\":5242,\\"name\\":\\"Portal 2\\"}}"}'
-    local roles, jobs = {}, {}
-    host_call = function(method, raw)
-        if method == "http.request" then
-            return string.find(raw, "/games/", 1, true) and game or list
-        elseif method == "kv.get" then
-            return '{"found":true,"value":{"api_key":"stored_secret"}}'
-        elseif method == "media.import" then
-            roles[#roles + 1] = string.match(raw, '"role":"(%a+)"')
-        elseif method == "jobs.enqueue" then
-            check(not string.find(raw, "stored_secret", 1, true), "the API key must stay out of the job table")
-            jobs[#jobs + 1] = M.json_decode(raw)
-        end
-        return '{"ok":true}'
-    end
-    local res = M.json_decode(metadata_resolve('{"game_id":1,"steam_appid":"620"}'))
-    check(res.ok == true and res.deferred == 2 and #jobs == 1, "the first call queues the other two lists")
-    while jobs[1] do
-        local job = table.remove(jobs, 1)
-        check(type(job.idempotency_key) == "string", "enqueue needs an idempotency key")
-        job_run(M.json_encode({ job_id = 5, kind = job.kind, payload = job.payload }))
-    end
-    check(table.concat(roles, ",") == "cover,background,logo", "every role imported once: " .. table.concat(roles, ","))
-
-    roles = {}
-    job_run('{"kind":"steamgriddb.fetch_batch","games":[{"id":1,"steam_appid":"620"},{"id":2,"steam_appid":"400"}]}')
-    check(#jobs == 2 and jobs[2].kind == "steamgriddb.fetch_batch" and #jobs[2].payload.games == 1,
-        "a batch queues the games it has no budget for")
-end)
 
 print("steamgriddb tests passed: " .. tostring(passed) .. "/" .. tostring(passed))

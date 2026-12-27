@@ -22,15 +22,11 @@ First-party PlayCaddy pilot plugin for fetching high-resolution vertical covers,
 - `ui.resolve` — Contributes declarative UI to `game.context_actions` and `settings.steamgriddb`.
 
 ## Limits
-The host allows 500,000 Lua steps per call, and a popular game has three artwork
-lists of 50 entries. After 20,000 bytes of replies, the remaining lists (or the
-remaining games of a batch) go to a job, and the result says how many in `deferred`.
-A request that carries its own `api_key` cannot be queued, because a key never goes
-into the job table: it does everything in one call, and three full lists exceed the
-budget. Store the key in `kv` instead. One list of 120 entries (78 KB) costs 472,696
-steps.
+The host allows 10,000,000 Lua steps per call. A game with three full lists of 50
+artworks costs about 634,000, with the API key in the request or in `kv`. A
+`steamgriddb.fetch_batch` job holds at most 12 games (7.5 million steps) and refuses more.
 
 ## Tests
-Run `src/main.lua` and then `tests/test_steamgriddb.lua` in one Lua 5.1 state. In
-Blood's `pkg/lua` with the host's limits (500,000 steps, 16 MiB, depth 64), use one
-VM per case and set the global `only_case` to its `run_test` name.
+`tests/test_steamgriddb.lua` holds the unit tests and `tests/stress.lua` the largest
+cases. From the repository root, `python3 tasks/wave-7/plugin_lua_tests.py` runs both
+under the host's limits, and `--measure` prints the numbers above.

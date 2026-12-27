@@ -16,12 +16,12 @@ local function check(cond, msg)
     end
 end
 
--- Set only_case to a test name to run it alone, inside one step budget.
 local function run_test(name, fn)
-    if only_case == nil or only_case == name then
-        fn()
-        passed = passed + 1
+    local ok, err = pcall(fn)
+    if not ok then
+        error(name .. ": " .. tostring(err))
     end
+    passed = passed + 1
 end
 
 -- ============================================================================
@@ -173,7 +173,7 @@ end)
 -- Test 3: Steam Web API GetOwnedGames JSON Parser + Playtime Baseline
 -- ============================================================================
 
-run_test("owned_games_order_and_validation", function()
+run_test("owned_games_validation", function()
     local function ids(raw)
         local games, err = M.owned_games(M.json_decode(raw))
         check(err == nil, "owned games failed: " .. tostring(err))
@@ -184,7 +184,7 @@ run_test("owned_games_order_and_validation", function()
         return table.concat(out, ",")
     end
     check(ids('{"response":{"games":[{"appid":620},{"appid":"570"},{"appid":620},{"appid":-1},{"appid":1.5},{"name":"x"},7]}}')
-        == "570,620", "sorted by appid, one record each, invalid entries dropped")
+        == "620,570", "one record per appid, invalid entries dropped")
     check(ids('{"response":{}}') == "", "a private profile has no games")
     local _, err = M.owned_games(M.json_decode('{"response":{"games":{"appid":620}}}'))
     check(err ~= nil, "games must be an array")
@@ -239,15 +239,32 @@ do
         end)
     end
     run_test("malformed_and_oversized_replies", function()
-        for _, body in ipairs({ '{"response":{"games":[{"appid":1}', '{"response":{"games":[{"appid" 1}]}}', "<html>busy</html>", "" }) do
+        for _, body in ipairs({ '{"response":{"games":[{"appid":1}', '{"response":{"games":[{"appid" 1}]}}', '{"response":{"games":[{"appid":1,"name":"\\q"}]}}', "<html>busy</html>", "" }) do
             local res = sync(body)
             check(#proposals == 0 and #res.warnings == 1, "a malformed reply proposes nothing: " .. body)
         end
-        local big = string.rep("x", 84001)
-        host_call = function(method) return method == "http.request" and big or "null" end
-        local res = M.json_decode(library_sync(
-            '{"scan_local":false,"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef"}'))
-        check(res.ok == false and string.find(res.errors[1], "too large", 1, true), "an oversized reply is a visible error")
+        local many = {}
+        for i = 1, 1701 do
+            many[i] = '{\\"appid\\":' .. i .. '}'
+        end
+        many = '{"status":200,"body":"{\\"response\\":{\\"games\\":[' .. table.concat(many, ",") .. ']}}"}'
+        for _, reply in ipairs({ many, string.rep("x", 800000) }) do
+            host_call = function(method)
+                check(method ~= "games.propose", "a library beyond the limit proposes nothing")
+                return method == "http.request" and reply or "null"
+            end
+            local res = M.json_decode(library_sync(
+                '{"scan_local":false,"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef"}'))
+            check(res.ok == false and string.find(res.errors[1], "too large", 1, true), "and says so")
+        end
+        local apps = {}
+        for i = 1, 243 do
+            apps[i] = '"' .. i .. '" "1"'
+        end
+        local res = M.json_decode(library_sync(M.json_encode({
+            libraryfolders_vdf = '"libraryfolders" { "0" { "path" "C:\\\\Steam" "apps" { ' .. table.concat(apps, " ") .. " } } }",
+        })))
+        check(res.ok == false and string.find(res.errors[1], "too many installed", 1, true), "too many manifests is one too")
     end)
 end
 
@@ -428,7 +445,7 @@ end)
 -- Test 6b: Large Unquoted VDF O(n) Scanning Regression
 -- ============================================================================
 
-run_test("large_unquoted_vdf_step_budget", function()
+run_test("large_unquoted_vdf", function()
     local vdf_lines = { "AppState", "{" }
     for i = 1, 250 do
         vdf_lines[#vdf_lines + 1] = "key_" .. tostring(i) .. " val_" .. tostring(i)
@@ -781,34 +798,6 @@ run_test("strict_steam_store_provenance", function()
 end)
 
 -- ============================================================================
--- Test 13: 60-Title library_sync Batch Within 500k Step Budget
--- ============================================================================
-
-run_test("sixty_title_library_sync_step_budget", function()
-    local entries = {}
-    for i = 1, 60 do
-        entries[i] = '{"appid":' .. tostring(20000 + i) .. ',"name":"Steam Title ' .. tostring(i) .. '","playtime_forever":' .. tostring(i * 10) .. '}'
-    end
-    local owned_json = '{"response":{"game_count":60,"games":[' .. table.concat(entries, ",") .. ']}}'
-    local proposed_count = 0
-    -- Lightweight mock broker (host JSON decoding happens natively in Blood outside Lua step budget)
-    host_call = function(method, _params_json)
-        if method == "kv.get" then return '{"found":false}' end
-        if method == "games.propose" then
-            proposed_count = proposed_count + 1
-            return '{"ok":true}'
-        end
-        return '{"ok":true}'
-    end
-    local res = M.json_decode(library_sync(M.json_encode({
-        scan_local = false,
-        owned_games_json = owned_json,
-    })))
-    check(res.ok == true and res.proposed == 60 and proposed_count == 60,
-        "60-title library_sync must propose all 60 games within 500k steps")
-end)
-
--- ============================================================================
 -- Test 14: Retained Fingerprints With Windows Backslashes Serialize as Valid JSON
 -- ============================================================================
 
@@ -841,10 +830,10 @@ run_test("kv_fingerprints_json_escapes_backslashes", function()
 end)
 
 -- ============================================================================
--- Test 15: Paginated High-Density Sync & Escaped Quotes in Broker HTTP Envelope
+-- Test 15: Escaped Quotes in Broker HTTP Envelope & Unchanged Re-Sync
 -- ============================================================================
 
-run_test("paginated_sync_and_escaped_quotes_envelope", function()
+run_test("escaped_quotes_envelope_and_unchanged_resync", function()
     -- Build a >=4 KiB broker HTTP envelope with escaped quotes & backslashes in "name" and "description"
     local items = {}
     for i = 1, 15 do
@@ -876,44 +865,13 @@ run_test("paginated_sync_and_escaped_quotes_envelope", function()
         return '{"ok":true}'
     end
 
-    -- Page 1 with max_proposals = 10 -> proposes 10, sets has_more=true, next_offset=10, deferred=5
-    local p1 = M.json_decode(library_sync(M.json_encode({
-        scan_local = false,
-        sync_web_api = true,
-        steam_id = "76561198000000001",
-        api_key = "0123456789abcdef0123456789abcdef",
-        max_proposals = 10,
-    })))
-    check(p1.ok == true and p1.proposed == 10 and p1.has_more == true and p1.next_offset == 10 and p1.deferred == 5,
-        "page 1 must propose 10 and defer 5")
+    local request = '{"scan_local":false,"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef"}'
+    local first = M.json_decode(library_sync(request))
+    check(first.ok == true and first.proposed == 15, "one sync proposes every game")
     check(proposed_names[1] == 'Tom Clancy\'s "Splinter" Edition 1',
         "escaped quotes inside name must decode verbatim: " .. tostring(proposed_names[1]))
-
-    -- Page 2 resuming at next_offset = 10 -> proposes remaining 5, sets has_more=false
-    local p2 = M.json_decode(library_sync(M.json_encode({
-        scan_local = false,
-        sync_web_api = true,
-        steam_id = "76561198000000001",
-        api_key = "0123456789abcdef0123456789abcdef",
-        max_proposals = 10,
-        offset = p1.next_offset,
-    })))
-    check(p2.ok == true and p2.proposed == 5 and p2.has_more == false and p2.deferred == 0,
-        "page 2 must propose remaining 5 and finish")
-
-    -- Verify O(1) bucketed KV keys (sync_fingerprints_p0 / sync_fingerprints_p1) and idempotent re-sync
-    check(type(kv_store.sync_fingerprints_p0) == "table" and type(kv_store.sync_fingerprints_p1) == "table",
-        "paginated sync must shard fingerprints into bounded page buckets")
-    local p1_again = M.json_decode(library_sync(M.json_encode({
-        scan_local = false,
-        sync_web_api = true,
-        steam_id = "76561198000000001",
-        api_key = "0123456789abcdef0123456789abcdef",
-        max_proposals = 10,
-    })))
-    check(p1_again.ok == true and p1_again.proposed == 0 and p1_again.skipped_unchanged == 10
-        and p1_again.has_more == true and p1_again.next_offset == 10,
-        "re-syncing page 1 must skip 10 unchanged and advance cleanly to next_offset=10")
+    local again = M.json_decode(library_sync(request))
+    check(again.ok == true and again.proposed == 0 and again.skipped_unchanged == 15, "an unchanged library proposes nothing")
 end)
 
 -- ============================================================================
@@ -956,42 +914,6 @@ run_test("spaced_playtime_float_fallback_and_absent_last_played", function()
     check(proposed_by_id["40001"].name == 'Spaced "Game" 1', "escaped name preserved with spaced JSON")
     check(proposed_by_id["40002"] ~= nil and proposed_by_id["40002"].playtime_baseline_s == 750,
         "float playtime_forever: 12.5 must fall back accurately to 750s instead of coercing to 0, got " .. tostring(proposed_by_id["40002"] and proposed_by_id["40002"].playtime_baseline_s))
-end)
-
--- ============================================================================
--- Test 17: The Next Page Queues Itself, Without Credentials
--- ============================================================================
-
-run_test("next_page_job", function()
-    local items = {}
-    for i = 1, 5 do
-        items[i] = { appid = i, name = "T" .. i, playtime_forever = i }
-    end
-    local jobs, reply_ok, seen = {}, true, 0
-    local _, kv = make_mock_broker({
-        ["http.request"] = function() return { status = 200, body = M.json_encode({ response = { games = items } }) } end,
-        ["games.propose"] = function() seen = seen + 1 end,
-        ["jobs.enqueue"] = function(p)
-            check(type(p.idempotency_key) == "string", "enqueue needs an idempotency key")
-            jobs[#jobs + 1] = p
-            return { ok = reply_ok }
-        end,
-    })
-    kv.config = { steam_id = "76561198000000001", api_key = "0123456789abcdef0123456789abcdef" }
-    job_run('{"job_id":1,"kind":"steam.sync","payload":{"max_proposals":2,"scan_local":false}}')
-    while jobs[1] and seen < 5 do
-        local job = table.remove(jobs, 1)
-        check(not string.find(M.json_encode(job), "0123456789abcdef0", 1, true), "the API key must stay out of the job table")
-        job_run(M.json_encode({ job_id = 2, kind = job.kind, payload = job.payload }))
-    end
-    check(seen == 5 and #jobs == 0, "every page ran once, and the last one queued nothing")
-
-    reply_ok = false
-    local res = M.json_decode(library_sync('{"max_proposals":2,"scan_local":false,"force":true}'))
-    check(res.ok == false and #res.errors == 1, "a page that cannot be queued is an error")
-    jobs = {}
-    library_sync('{"max_proposals":2,"scan_local":false,"api_key":"0123456789abcdef0123456789abcdef"}')
-    check(#jobs == 0, "a key passed as a parameter is never queued")
 end)
 
 print("steam-library tests passed: " .. tostring(passed) .. "/" .. tostring(passed))
