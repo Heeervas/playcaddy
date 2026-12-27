@@ -1,13 +1,249 @@
-/// The poster wall and the list, with an inspector that can be switched off.
+/// Grid and list, "Pósters Limpios": a bar with stores and cover size, the games, and an
+/// inspector that can be switched off. `posters_layout` is the only place that decides sizes;
+/// navigator, scroll, art requests and drawing all read its answer.
 namespace playcaddy.renderer
 
 @derive(Copy, Eq)
-pub enum PostersMsg { Inspector }
+pub enum PostersMsg { Inspector, More, Size(u64), Sort(playcaddy.model.SortField), Play(i64), Star(i64) }
 
-pub struct PostersView { pub inspector: bool = true }
+/// What the table shows that a game's summary does not carry.
+pub struct TableCells { pub critic: Option<i64> = .None, pub genre: str = "", pub completion: str = "" }
 
-priv fn draw_posters(s: RendererState, theme: playcaddy.theme_engine.ResolvedTheme, look: Look, sol: playcaddy.theme_engine.LayoutSolution,
-    muted: ui.StyleId, mut v: ui.View<RendererMsg>) {
-    if sol.details != .Dedicated { draw_collection(s, theme, sol, muted, mut v) }
-    if sol.details != .Hidden { draw_details(s, theme, sol, mut v) }
+pub struct PostersView {
+    pub inspector: bool = true,
+    /// Cover width he asked for; the drawn one fills whole columns.
+    pub size: u64 = 132,
+    /// Width beside the rail and the filter panel.
+    pub room: f32 = 1224.0,
+    pub sort_by: playcaddy.model.SortField = .Name,
+    pub sort_dir: playcaddy.model.SortDir = .Asc,
+    pub asked: bool = false,
+    pub today: str = "",
+    pub cells: Map<i64, TableCells> = [],
+    /// Which inspector button holds keyboard focus.
+    pub spot: u64 = 0,
+}
+
+pub const SIZE_MIN: u64 = 78
+pub const SIZE_MAX: u64 = 190
+priv const POSTER_GAP: f32 = 12.0
+priv const BAR: f32 = 56.0
+priv const TABLE_HEAD: f32 = 38.0
+priv const INSPECTOR: f32 = 326.0
+// Below this the inspector would leave fewer than four covers, so it closes by itself.
+priv const INSPECTOR_FROM: f32 = 900.0
+// The GPU holds 256 pictures. More covers than this on one screen would stay blank.
+priv const POSTER_BUDGET: u64 = 208
+priv const ICON_INSPECTOR: str = "\u{E90D}"
+
+/// Room for the library between the rail and the filter panel.
+pub fn posters_room(width: f32, filters_open: bool) -> f32 {
+    std.f32.max(1.0, width - RAIL - (if filters_open { FILTERS } else { 0.0 }))
+}
+
+priv fn inspector_width(p: PostersView, room: f32) -> f32 { if p.inspector && room >= INSPECTOR_FROM { INSPECTOR } else { 0.0 } }
+
+/// Rows a window of `area` can touch at once, wherever it is scrolled.
+priv fn lines_in(area: f32, pitch: f32) -> u64 { std.f32.ceil(area / pitch).to_u64() + 1 }
+
+/// Columns and cover width nearest to `size` that fill `width` and stay within the picture budget.
+pub fn poster_fit(width: f32, area: f32, size: f32) -> (u64, f32) {
+    let room = std.f32.max(1.0, width - 2.0 * EDGE + POSTER_GAP)
+    let cols = std.num.max(1, std.f32.round(room / (size + POSTER_GAP)).to_u64())
+    loop {
+        let card = std.f32.max(1.0, std.f32.floor(room / cols.to_f32() - POSTER_GAP))
+        let pitch = std.f32.round(card * 4.0 / 3.0) + POSTER_GAP
+        if cols == 1 || cols * lines_in(area, pitch) <= POSTER_BUDGET { return (cols, card) }
+        cols -= 1
+    }
+}
+
+/// The list keeps the same slider: it sets the thumbnail, and the row follows.
+priv fn row_thumb(size: u64) -> f32 { std.f32.round(24.0 + (size - SIZE_MIN).to_f32() * 0.2) }
+
+pub fn posters_layout(mut sol: playcaddy.theme_engine.LayoutSolution, vp: playcaddy.theme_engine.Viewport, c: Chrome) {
+    let room = posters_room(vp.width, c.filters_open)
+    sol.details_width = inspector_width(c.posters, room)
+    sol.details = if sol.details_width > 0.0 { .Pane } else { .Hidden }
+    sol.grid_width = room - sol.details_width
+    let area = std.f32.max(1.0, vp.height - sol.toolbar_height - BAR)
+    if c.view == .List {
+        sol.cols = 1
+        sol.grid_padding = 0.0
+        sol.grid_height = std.f32.max(1.0, area - TABLE_HEAD)
+        sol.row_pitch = std.f32.round(row_thumb(c.posters.size) * 4.0 / 3.0) + 12.0
+        sol.gap = sol.row_pitch - playcaddy.navigation.LIST_ROW_BASE_HEIGHT
+    } else {
+        let (cols, card) = poster_fit(sol.grid_width, area, c.posters.size.to_f32())
+        sol.cols = cols
+        sol.gap = POSTER_GAP
+        // Half a gap belongs to each cover, so the edge lines up with the bar above.
+        sol.grid_padding = EDGE - POSTER_GAP * 0.5
+        sol.grid_height = area
+        sol.card_width = card
+        sol.card_height = std.f32.round(card * 4.0 / 3.0)
+        sol.row_pitch = sol.card_height + POSTER_GAP
+    }
+    sol.rows = std.num.max(1, (sol.grid_height / sol.row_pitch).to_u64())
+}
+
+/// First and last-plus-one row that can be seen at a scroll offset.
+pub fn posters_window(sol: playcaddy.theme_engine.LayoutSolution, count: u64, offset: f32) -> (u64, u64) {
+    let cols = std.num.max(1, sol.cols)
+    let total = (count + cols - 1) / cols
+    let first = (std.f32.max(0.0, offset - sol.grid_padding) / sol.row_pitch).to_u64()
+    let end = (std.f32.max(0.0, offset + sol.grid_height - sol.grid_padding) / sol.row_pitch).to_u64() + 1
+    (std.num.min(first, total.saturating_sub(1)), std.num.min(end, total))
+}
+
+/// The decode size that is sharp at the drawn width and fits the texture memory.
+pub fn poster_art(sol: playcaddy.theme_engine.LayoutSolution) -> ArtSize {
+    if sol.card_width > 140.0 && sol.cols * lines_in(sol.grid_height, sol.row_pitch) <= 150 { .Poster } else { .Cover }
+}
+
+/// Below 1080 points the top bar drops its search box, so this bar offers it.
+priv fn bar_search(c: Chrome) -> f32 {
+    let window = c.posters.room + RAIL + (if c.filters_open { FILTERS } else { 0.0 })
+    if window >= 1080.0 { 0.0 } else { std.f32.round(std.f32.max(132.0, c.posters.room * 0.27)) }
+}
+
+priv fn bar_slider(room: f32) -> f32 { if room < 640.0 { 88.0 } else { 128.0 } }
+
+// Upper bound of a pill's width: which stores fit has to be known without a text measurer.
+priv fn pill_room(label: str) -> f32 { label.len().to_f32() * 8.0 + 36.0 }
+
+/// Every control of the bar and the table heading, in keyboard order.
+pub fn posters_stops(c: Chrome) -> Vec<RendererMsg> {
+    let stops: Vec<RendererMsg> = []
+    if c.page != .Library || c.view == .Details { return stops }
+    let room = c.posters.room
+    let wide = room >= INSPECTOR_FROM
+    let search = bar_search(c)
+    let left = room - 2.0 * EDGE - bar_slider(room) - (if room < 640.0 { 16.0 } else { 88.0 }) - (if wide { 44.0 } else { 0.0 }) - (if search > 0.0 { search + 16.0 } else { 0.0 })
+    let stores: Vec<u64> = []
+    let whole: f32 = 0.0
+    for i in 0..c.presets.len() {
+        if i > 0 && (i < RAIL_SCOPES || c.presets[i].label == "Ocultos") { continue }
+        stores.push(i)
+        whole += pill_room(c.presets[i].label)
+    }
+    let shown = stores.len()
+    if whole > left {
+        let used = pill_room("10 más")
+        shown = 0
+        while shown < stores.len() && used + pill_room(c.presets[stores[shown]].label) <= left {
+            used += pill_room(c.presets[stores[shown]].label)
+            shown += 1
+        }
+        shown = std.num.max(1, shown)
+        // The chosen store always keeps its pill.
+        if stores.find_index({ i => i == c.active }) is .Some(at) && at >= shown && shown > 1 { stores[shown - 1] = c.active }
+    }
+    for i in 0..shown { stops.push(.Filter(stores[i])) }
+    if shown < stores.len() { stops.push(.Posters(.More)) }
+    stops.push(.Posters(.Size(c.posters.size)))
+    if wide { stops.push(.Posters(.Inspector)) }
+    if c.view == .List {
+        for (column, _) in table_columns(room - inspector_width(c.posters, room)) {
+            if column_sort(column) is .Some(by) { stops.push(.Posters(.Sort(by))) }
+        }
+    }
+    stops
+}
+
+/// Stores behind "3 más": the filter panel lists them all.
+priv fn hidden_stores(c: Chrome, stops: Vec<RendererMsg>) -> u64 {
+    let hidden: u64 = 0
+    for i in RAIL_SCOPES..c.presets.len() {
+        if c.presets[i].label != "Ocultos" && !stops.contains(RendererMsg.Filter(i)) { hidden += 1 }
+    }
+    hidden
+}
+
+/// Whether keyboard focus rests on this control of the bar or the table heading.
+priv fn stop_focused(s: RendererState, stop: RendererMsg) -> bool {
+    s.nav.zone == .Toolbar && !s.chrome.searching && toolbar_actions(s.chrome).get_view(s.nav.toolbar_index) is .Some(at) && at == stop
+}
+
+priv fn draw_posters(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, sol: playcaddy.theme_engine.LayoutSolution, mut v: ui.View<RendererMsg>) {
+    v.col("posters", ui.Box { w: .Fixed(sol.grid_width + sol.details_width), h: .Fill }) { v =>
+        draw_bar(s, t, look, sol, mut v)
+        if s.games.is_empty() { return nothing_found(s, t, look, mut v) }
+        v.row("body", ui.Box { h: .Fill }) { v =>
+            if s.chrome.view == .List { draw_table(s, t, look, sol, mut v) } else { draw_grid(s, t, look, sol, mut v) }
+            if sol.details_width > 0.0 { draw_inspector(s, t, look, sol, mut v) }
+        }
+    }
+}
+
+priv fn draw_bar(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, sol: playcaddy.theme_engine.LayoutSolution, mut v: ui.View<RendererMsg>) {
+    let c = s.chrome
+    let room = c.posters.room
+    let search = bar_search(c)
+    v.col("bar", ui.Box { h: .Fixed(BAR) }) { v =>
+        v.row("controls", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(EDGE, 0.0) }) { v =>
+            if search > 0.0 {
+                v.row("find", ui.Box { w: .Fixed(search) }) { v => draw_search(s, t, look, mut v) }
+                v.spacer("after-find", .Fixed(0.0), .Fixed(1.0))
+            }
+            let stops = posters_stops(c)
+            for stop in stops {
+                let focus = stop_focused(s, stop)
+                match stop {
+                    .Filter(i) => pill(mut v, t, look, "store-$i", if i == 0 { "Todas" } else { c.presets[i].label.clone() }, Spot { on: c.active == i, focus }, stop.clone()),
+                    .Posters(.More) => {
+                        pill(mut v, t, look, "more", "${hidden_stores(c, stops)} más", Spot { on: c.filters_open, focus }, stop.clone())
+                    },
+                    .Posters(.Size(size)) => {
+                        if room >= 1200.0 { v.text("count", if s.games.len() == 1 { "1 juego" } else { "${grouped(s.games.len())} juegos" }, look.note) }
+                        v.spacer("push", .Fill, .Fixed(1.0))
+                        size_slider(t, look, sol, c, size, focus, mut v)
+                    },
+                    .Posters(.Inspector) => icon_button(mut v, t, look, "inspector", ICON_INSPECTOR, if c.posters.inspector { "Ocultar la ficha" } else { "Mostrar la ficha" }, 36.0, Spot { on: c.posters.inspector, focus }, stop.clone()),
+                    _ => {},
+                }
+            }
+        }
+        hair_line(mut v, "rule", look)
+    }
+}
+
+priv fn size_slider(t: playcaddy.theme_engine.ResolvedTheme, look: Look, sol: playcaddy.theme_engine.LayoutSolution, c: Chrome, size: u64, focus: bool, mut v: ui.View<RendererMsg>) {
+    let room = c.posters.room
+    let grid = c.view == .Grid
+    // A large window cannot hold covers this small, so the slider starts at the smallest it can.
+    let lo = if grid { std.f32.min(SIZE_MAX.to_f32() - 8.0, std.f32.max(SIZE_MIN.to_f32(), poster_fit(sol.grid_width, sol.grid_height, SIZE_MIN.to_f32()).1)) } else { SIZE_MIN.to_f32() }
+    let value = std.f32.max(lo, size.to_f32())
+    slide_bar(mut v, t, look, "size", if grid { "Tamaño de las portadas" } else { "Altura de las filas" }, value, (lo, SIZE_MAX.to_f32(), 4.0), bar_slider(room), focus,
+        { x => .Posters(.Size(std.f32.round(x).to_u64())) })
+    if room >= 640.0 {
+        v.row("px", ui.Box { w: .Fixed(48.0), justify: .End }) { v => v.text("value", "${(if grid { sol.card_width } else { sol.row_pitch }).to_u64()} px", look.note) }
+    }
+}
+
+priv fn pill(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, key: str, label: str, spot: Spot, move msg: RendererMsg) {
+    let p = t.palette
+    let edge = ink_to_ui_color(if spot.focus { p.focus } else if spot.on { p.accent } else { p.border })
+    let style = v.style(ui.Style { radius: 16.0, border_w: if spot.focus { 2.0 } else { 1.0 }, border: .Some(edge), bg: if spot.on { .Some(look.pick) } else { .None },
+        hover_bg: .Some(if spot.on { look.pick_hover } else { look.hover }), pressed_bg: .Some(look.pick_hover) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0), style }) { v =>
+        v.on_click(move msg)
+        v.text("label", label, if spot.on { look.accent } else { look.body })
+    }
+}
+
+/// Says what hides the games and undoes exactly that.
+priv fn nothing_found(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
+    let c = s.chrome
+    let scope = if c.active == 0 { "" } else if c.presets.get_view(c.active) is .Some(row) { row.label.clone() } else { "" }
+    let title = if !c.query.is_empty() { "Ningún juego se llama «${c.query}»" } else if !scope.is_empty() { "No hay juegos en $scope" } else { "Tu biblioteca está vacía" }
+    let note = if !c.query.is_empty() && !scope.is_empty() { "La búsqueda solo mira en $scope." } else if c.query.is_empty() && scope.is_empty() { "Importa tus juegos para verlos aquí." } else { "" }
+    v.col("nothing", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0, pad: ui.Insets.all(EDGE) }) { v =>
+        v.text("title", one_line(mut v, title, type_font(t, 1.45, FACE_STRONG), v.width() - RAIL - 2.0 * EDGE), look.title)
+        if !note.is_empty() { v.text("note", note, look.muted) }
+        v.row("ways-out", ui.Box { w: .Hug, gap: 10.0 }) { v =>
+            if !c.query.is_empty() { primary_button(mut v, t, "clear-query", "", "Borrar la búsqueda", 40.0, t.radii.control, .ClearSearch) }
+            if c.active != 0 { ghost_button(mut v, t, look, "clear-filter", "", "Ver todas las tiendas", Spot {}, .Filter(0)) }
+        }
+    }
 }
