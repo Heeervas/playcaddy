@@ -1,0 +1,157 @@
+/// Sharp art for the selected game: one hero and one logo, decoded off the render path at
+/// the exact size the current screen shows, because the GPU sampler has no mip levels.
+namespace playcaddy.renderer
+
+/// Covers and thumbnails share one bounded texture map; thumbnails use the negated id.
+pub fn thumb_key(id: i64) -> i64 { -id }
+
+pub const THUMB_TEX_W: u32 = 66u32
+pub const THUMB_TEX_H: u32 = 88u32
+pub const LOGO_MAX_W: u32 = 640u32
+pub const LOGO_MAX_H: u32 = 320u32
+
+/// Decode size for a texture-map key.
+pub fn texture_size(key: i64) -> (u32, u32) { if key < 0 { (THUMB_TEX_W, THUMB_TEX_H) } else { (COVER_TEX_W, COVER_TEX_H) } }
+
+/// The detail and list views show thumbnails; the grid and the fullscreen strip show covers.
+pub fn RendererState.shows_thumbs(s: RendererState) -> bool {
+    s.editor.current().meta.mode == .Desktop && s.chrome.view != .Grid
+}
+
+pub fn RendererState.texture_key(s: RendererState, id: i64) -> i64 { if s.shows_thumbs() { thumb_key(id) } else { id } }
+
+pub struct Picture { pub w: u32, pub h: u32, pub rgba: Vec<u8> }
+
+pub struct SceneArt {
+    pub hero: ui.ImageId = ui.ImageId.none(),
+    pub hero_game: i64 = 0,
+    /// Frame the hero was decoded for; a new window size asks for a new decode.
+    pub frame_w: u32 = 0,
+    pub frame_h: u32 = 0,
+    pub logo: ui.ImageId = ui.ImageId.none(),
+    pub logo_game: i64 = 0,
+    pub logo_size: ui.Size = ui.Size { w: 1.0, h: 1.0 },
+}
+
+pub fn SceneArt.hero_for(a: SceneArt, id: i64) -> Option<ui.ImageId> {
+    if a.hero_game == id && !a.hero.is_none() { .Some(a.hero) } else { .None }
+}
+
+pub fn SceneArt.logo_for(a: SceneArt, id: i64) -> Option<(ui.ImageId, ui.Size)> {
+    if a.logo_game == id && !a.logo.is_none() { .Some((a.logo, a.logo_size)) } else { .None }
+}
+
+/// Replaces the texture in place; an empty picture records that this game has none.
+pub fn SceneArt.show_hero(mut a: SceneArt, id: i64, frame: (u32, u32), picture: Picture, mut sh: ui.Window) needs { ui.WindowHost } {
+    a.hero_game = id
+    a.frame_w = frame.0
+    a.frame_h = frame.1
+    sh.release_image(a.hero)
+    a.hero = if picture.rgba.is_empty() { ui.ImageId.none() } else { sh.upload_image(picture.rgba, picture.w.to_u64(), picture.h.to_u64()) }
+}
+
+pub fn SceneArt.show_logo(mut a: SceneArt, id: i64, picture: Picture, mut sh: ui.Window) needs { ui.WindowHost } {
+    a.logo_game = id
+    sh.release_image(a.logo)
+    a.logo = if picture.rgba.is_empty() { ui.ImageId.none() } else { sh.upload_image(picture.rgba, picture.w.to_u64(), picture.h.to_u64()) }
+    a.logo_size = ui.Size { w: std.f32.max(1.0, picture.w.to_f32()), h: std.f32.max(1.0, picture.h.to_f32()) }
+}
+
+pub fn SceneArt.release(mut a: SceneArt, mut sh: ui.Window) needs { ui.WindowHost } {
+    sh.release_image(a.hero)
+    sh.release_image(a.logo)
+    a = SceneArt {}
+}
+
+/// Pixels the current screen wants for its hero, or none when it shows no sharp art.
+pub fn RendererState.hero_frame(s: RendererState) -> Option<(u32, u32)> {
+    let vp = s.last_viewport
+    if s.editor.current().meta.mode == .Fullscreen || s.chrome.view != .Details { return .None }
+    .Some((std.f32.max(1.0, vp.width).to_u32(), hero_height(vp).to_u32()))
+}
+
+/// Centre-crops to the frame's shape (slightly above the middle, where faces usually are)
+/// before the Lanczos resize, so art fills the frame without distortion.
+pub fn cover_fit(src: image.Image, w: u32, h: u32) -> Picture fails { image.Error } {
+    let sw = src.w.to_u64()
+    let sh = src.h.to_u64()
+    let tw = w.to_u64()
+    let th = h.to_u64()
+    let cw = std.num.max(1, std.num.min(sw, sh * tw / th))
+    let ch = std.num.max(1, std.num.min(sh, sw * th / tw))
+    let x = (sw - cw) / 2
+    let y = (sh - ch) * 2 / 5
+    let out = Vec.filled<u8>(cw * ch * 4, 0)
+    for row in 0..ch { out.copy_from_slice(row * cw * 4, src.pixels, ((y + row) * sw + x) * 4, cw * 4) }
+    let cut = image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move out }
+    let scaled = image.resize(cut, w, h)?
+    Picture { w, h, rgba: move scaled.pixels }
+}
+
+/// Logos arrive with transparent margins and, sometimes, in black for light pages. Trim the
+/// margins so they align with the text, and turn a dark one white so it reads over the art.
+pub fn clean_logo(src: image.Image) -> image.Image {
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let x0 = w
+    let x1: u64 = 0
+    let y0 = h
+    let y1: u64 = 0
+    let light: u64 = 0
+    let solid: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            let a = src.pixels[i + 3].to_u64()
+            if a < 12 { continue }
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x)
+            y0 = std.num.min(y0, y)
+            y1 = std.num.max(y1, y)
+            light += (src.pixels[i].to_u64() * 3 + src.pixels[i + 1].to_u64() * 6 + src.pixels[i + 2].to_u64()) / 10 * a / 255
+            solid += a
+        }
+    }
+    if solid == 0 { return image.Image { w: 0, h: 0, pixels: [] } }
+    let dark = light * 255 / solid < 60
+    let cw = x1 - x0 + 1
+    let ch = y1 - y0 + 1
+    let out = Vec.filled<u8>(cw * ch * 4, 0)
+    for row in 0..ch { out.copy_from_slice(row * cw * 4, src.pixels, ((y0 + row) * w + x0) * 4, cw * 4) }
+    if dark {
+        for i in 0..cw * ch {
+            for c in 0..3u64 { out[i * 4 + c] = 244 }
+        }
+    }
+    image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move out }
+}
+
+/// Fits inside the bounds, keeping shape and never enlarging.
+pub fn contain_fit(src: image.Image, max_w: u32, max_h: u32) -> Picture fails { image.Error } {
+    let scale = std.f32.min(1.0, std.f32.min(max_w.to_f32() / src.w.to_f32(), max_h.to_f32() / src.h.to_f32()))
+    let w = std.num.max(1u32, (src.w.to_f32() * scale + 0.5).to_u32())
+    let h = std.num.max(1u32, (src.h.to_f32() * scale + 0.5).to_u32())
+    let scaled = image.resize(src, w, h)?
+    Picture { w, h, rgba: move scaled.pixels }
+}
+
+test "logos lose their margins, and black ones turn white" {
+    let pixels = Vec.filled<u8>(4 * 4 * 4, 0)
+    pixels[(1 * 4 + 2) * 4 + 3] = 255
+    pixels[(2 * 4 + 2) * 4 + 3] = 255
+    let logo = clean_logo(image.Image { w: 4, h: 4, pixels: move pixels })
+    assert logo.w == 1 && logo.h == 2 && logo.pixels[0] == 244 && logo.pixels[3] == 255
+    assert clean_logo(image.Image { w: 1, h: 1, pixels: [9, 9, 9, 0] }).pixels.is_empty()
+}
+
+test "cover_fit crops to the frame's shape without stretching" {
+    // Four columns; the outer two are red, the middle two are green.
+    let pixels: Vec<u8> = []
+    for _ in 0..2u64 {
+        for x in 0..4u64 {
+            for c in if x == 0 || x == 3 { [255u8, 0, 0, 255] } else { [0u8, 255, 0, 255] } { pixels.push(c) }
+        }
+    }
+    let fit = cover_fit(image.Image { w: 4, h: 2, pixels: move pixels }, 2, 2)?
+    assert fit.rgba.len() == 16 && fit.rgba[0] == 0 && fit.rgba[1] == 255 && fit.rgba[13] == 255
+}

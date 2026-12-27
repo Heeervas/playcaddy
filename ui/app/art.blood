@@ -1,6 +1,7 @@
 namespace playcaddy.gui
 
 priv fn release_art(mut sh: ui.Window, mut state: playcaddy.renderer.RendererState) needs { ui.WindowHost } {
+    state.art.release(mut sh)
     for id in state.cover_textures.values_view() { sh.release_image(id) }
     state.microtrailer.release_gpu(mut sh)
     let _ = state.backdrop.clear_if_mismatched(.None, "", 0.0, mut sh)
@@ -30,7 +31,7 @@ priv fn next_cover(state: playcaddy.renderer.RendererState, mut art: ArtState, n
     let visible: Option<u64> = .None
     let prefetch: Option<u64> = .None
     for i in range.overscan_start..range.overscan_end {
-        let id = state.games[i].id
+        let id = state.texture_key(state.games[i].id)
         if state.cover_textures.contains(id) {
             art.last_used.insert(id, now)
         } else if !state.games[i].cover_path.is_empty() && !art.missing.contains(id) {
@@ -59,9 +60,10 @@ priv fn oldest_cover(art: ArtState, now: u64) -> Option<i64> {
 priv fn load_cover(mut state: playcaddy.renderer.RendererState, mut sh: ui.Window, mut art: ArtState, i: u64, now: u64)
     needs { ui.WindowHost, std.sys.Fs } {
     let row = state.games[i]
-    if row.cover_path.is_empty() || state.cover_textures.contains(row.id) || art.missing.contains(row.id) { return }
-    let pixels = decode_cover(row.cover_path) ?? []
-    let id = row.id
+    let id = state.texture_key(row.id)
+    if row.cover_path.is_empty() || state.cover_textures.contains(id) || art.missing.contains(id) { return }
+    let (w, h) = playcaddy.renderer.texture_size(id)
+    let pixels = decode_sized(row.cover_path, w, h) ?? []
     upload_cover(mut state, mut art, id, pixels, mut sh, now)
 }
 
@@ -106,17 +108,21 @@ priv fn request_art(mut live: Live, work: std.sync.Channel<Work>, now: u64) {
         live.art.selection = live.state.nav.selected_id
         live.art.selected_at = now
     }
-    // The pinned hero must stay resident when the user scrolls past its row.
+    let settled = now - live.art.selected_at >= SETTLE_NS
     if live.state.games.get_view(live.state.nav.selected_index) is .Some(selected) {
-        if live.state.cover_textures.contains(selected.id) {
-            live.art.last_used.insert(selected.id, now)
-        } else if !selected.cover_path.is_empty() && !live.art.missing.contains(selected.id) {
-            live.loading = work.try_send(.Cover { id: selected.id, path: selected.cover_path.clone() }).is_ok()
+        // Art for the open game comes before the list's thumbnails, once the cursor rests.
+        if settled && request_hero(mut live, selected.id, selected.cover_path, work) { return }
+        // The selected cover must stay resident when the user scrolls past its row.
+        let key = live.state.texture_key(selected.id)
+        if live.state.cover_textures.contains(key) {
+            live.art.last_used.insert(key, now)
+        } else if !selected.cover_path.is_empty() && !live.art.missing.contains(key) {
+            live.loading = work.try_send(.Cover { id: key, path: selected.cover_path.clone() }).is_ok()
             return
         }
     }
-    if live.art.selection is .Some(id) && live.state.game_backdrops.get_view(id) is .Some(path)
-        && now - live.art.selected_at >= SETTLE_NS {
+    let ambient = fullscreen(live) || live.state.chrome.view != .Details
+    if ambient && settled && live.art.selection is .Some(id) && live.state.game_backdrops.get_view(id) is .Some(path) {
         let blur = live.state.editor.current().surfaces.backdrop_blur
         if live.state.backdrop.needs_prepare(.Some(id), path, blur) {
             live.loading = work.try_send(.Backdrop { id, path: path.to_owned(), blur }).is_ok()
@@ -125,8 +131,24 @@ priv fn request_art(mut live: Live, work: std.sync.Channel<Work>, now: u64) {
     }
     if next_cover(live.state, mut live.art, now) is .Some(i) {
         let row = live.state.games[i]
-        live.loading = work.try_send(.Cover { id: row.id, path: row.cover_path.clone() }).is_ok()
+        live.loading = work.try_send(.Cover { id: live.state.texture_key(row.id), path: row.cover_path.clone() }).is_ok()
     }
+}
+
+// True when a request was made. Records games without a logo so they are asked once.
+priv fn request_hero(mut live: Live, id: i64, cover: str, work: std.sync.Channel<Work>) -> bool {
+    let .Some((w, h)) = live.state.hero_frame() else { return false }
+    let art = live.state.art
+    if art.logo_game != id {
+        let path = live.state.game_logos.lookup(id) ?? ""
+        live.loading = work.try_send(.Logo { id, path }).is_ok()
+        return true
+    }
+    if art.hero_game == id && art.frame_w == w && art.frame_h == h { return false }
+    let wide = live.state.game_backdrops.lookup(id) ?? ""
+    let soft = wide.is_empty()
+    live.loading = work.try_send(.Hero { id, path: if soft { cover.clone() } else { wide }, soft, w, h }).is_ok()
+    true
 }
 
 priv fn upload_cover(mut state: playcaddy.renderer.RendererState, mut art: ArtState, id: i64, pixels: Vec<u8>,
@@ -141,7 +163,8 @@ priv fn upload_cover(mut state: playcaddy.renderer.RendererState, mut art: ArtSt
         let _ = art.last_used.remove(victim)
         if state.cover_textures.remove(victim) is .Some(old) { sh.release_image(old) }
     }
-    let texture = sh.upload_image(pixels, playcaddy.renderer.COVER_TEX_W.to_u64(), playcaddy.renderer.COVER_TEX_H.to_u64())
+    let (w, h) = playcaddy.renderer.texture_size(id)
+    let texture = sh.upload_image(pixels, w.to_u64(), h.to_u64())
     if texture.is_none() {
         let _ = art.missing.insert(id)
         return

@@ -1,0 +1,566 @@
+/// The cinema dossier: stat ribbon, tabs and editorial content for the selected game.
+/// Names are set in the serif; every figure stays in the interface face, whose digits line up.
+namespace playcaddy.renderer
+
+priv const GUTTER: f32 = 28.0
+priv const FILTERS: f32 = 300.0
+
+priv fn draw_dossier(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, sol: playcaddy.theme_engine.LayoutSolution, look: Look, mut v: ui.View<RendererMsg>) {
+    let p = t.palette
+    let open = s.chrome.filters_open
+    let width = if open && sol.details_width > FILTERS + 360.0 { sol.details_width - FILTERS } else { sol.details_width }
+    let bg = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.surface)), clip_children: true })
+    v.col("dossier", ui.Box { w: .Fixed(width), h: .Fill, style: bg }) { v =>
+        let .Some(g) = s.games.get_view(s.nav.selected_index) else {
+            v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v => v.text("empty", "Elige un juego de la lista", look.muted) }
+            return
+        }
+        // Never show one game's facts under another game's art.
+        if s.metadata.game_id == g.id { dossier_body(s, t, look, g, s.metadata, width, mut v) }
+        else { dossier_body(s, t, look, g, Details {}, width, mut v) }
+    }
+    if open { draw_filters(s, t, look, mut v) }
+}
+
+priv fn dossier_body(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
+    ribbon(t, look, g, d, mut v)
+    v.col("tabs", ui.Box { pad: ui.Insets.xy(GUTTER, 0.0) }) { v =>
+        underline_tabs(mut v, t, look, "tabs", ["Detalles", "Descripción", "Logros", "Actividad"], s.chrome.tab, s.nav.zone == .Details, { i => RendererMsg.Tab(i) })
+    }
+    let page = v.style(ui.Style { scroll_fade_top: 18u8 })
+    v.scroll("content-${g.id}-${s.chrome.tab}", ui.Box { h: .Fill, style: page }) { v =>
+        // Nothing has loaded yet: an empty page for a few frames, never a false "no data".
+        if d.game_id == 0 { return }
+        let inner = width - 2.0 * GUTTER
+        v.col("page", ui.Box { pad: ui.Insets { left: GUTTER, top: 26.0, right: GUTTER, bottom: 40.0 } }) { v =>
+            match s.chrome.tab {
+                0 => facts_page(t, look, g, d, inner, mut v),
+                1 => prose_page(t, look, d, inner, mut v),
+                2 => awards_page(t, look, d, inner, mut v),
+                _ => activity_page(t, look, g, d, inner, mut v),
+            }
+        }
+    }
+}
+
+priv fn ribbon(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, mut v: ui.View<RendererMsg>) {
+    let bg = v.style(ui.Style { bg: .Some(ink_to_ui_color(t.palette.surface_raised)) })
+    let score = if d.critic is .Some(n) { "$n/100" } else if d.community is .Some(n) { "$n/100" } else { "" }
+    let cells: [(str, str); 4] = [("Tiempo", duration(g.effective_playtime_s)),
+        ("Logros", if d.awards.is_empty() { "" } else { "${d.awards_unlocked}/${d.awards.len()}" }),
+        (if d.critic.is_none() && d.community.is_some() { "Comunidad" } else { "Crítica" }, score), ("HLTB", hltb_range(g, d))]
+    v.row("ribbon", ui.Box { h: .Fixed(76.0), align: .Center, pad: ui.Insets.xy(GUTTER, 0.0), style: bg }) { v =>
+        for i in 0..cells.len() {
+            if i > 0 { v.rect("rule-$i", ui.Box { w: .Fixed(1.0), h: .Fixed(44.0), style: look.hair }) }
+            v.col("cell-$i", ui.Box { gap: 3.0, pad: ui.Insets { left: if i > 0 { 18.0 } else { 0.0 }, top: 0.0, right: 12.0, bottom: 0.0 } }) { v =>
+                v.text("label", cells[i].0, look.note)
+                v.row("figure", ui.Box { h: .Fixed(27.0), align: .Center }) { v =>
+                    if cells[i].1.is_empty() { v.text("value", if d.game_id == 0 { "" } else { "Sin datos" }, look.muted) } else { v.text("value", cells[i].1, look.value) }
+                }
+            }
+        }
+    }
+}
+
+priv fn hltb_range(g: playcaddy.model.GameSummary, d: Details) -> str {
+    let main = d.main_s ?? g.hltb_main_s ?? 0
+    let extra = d.extra_s ?? g.hltb_extra_s ?? 0
+    let low = (main + 1800) / 3600
+    let high = (extra + 1800) / 3600
+    if low > 0 && high > low { return "$low a $high h" }
+    if main > 0 || extra > 0 { short_duration(std.num.max(main, extra)) } else { "" }
+}
+
+/// One editorial entry: rule, label, value and note. Entries without a value take no space.
+struct Fact { label: str, value: str, note: str = "", figure: bool = false }
+
+// The first entry of a column sits right under the tabs, whose own rule already separates it.
+priv fn rule_between(mut v: ui.View<RendererMsg>, look: Look, mut first: bool) {
+    if !first {
+        hair_line(mut v, "rule", look)
+        v.spacer("over", .Fill, .Fixed(15.0))
+    }
+    first = false
+}
+
+priv fn fact(mut v: ui.View<RendererMsg>, look: Look, mut first: bool, key: str, f: Fact) {
+    if f.value.is_empty() { return }
+    v.col(key, ui.Box {}) { v =>
+        rule_between(mut v, look, mut first)
+        v.text("label", f.label, look.note)
+        v.spacer("mid", .Fill, .Fixed(5.0))
+        v.text_box("value", f.value, .Fill, .Hug, if f.figure { look.value } else { look.serif })
+        if !f.note.is_empty() {
+            v.spacer("low", .Fill, .Fixed(5.0))
+            v.text_box("note", f.note, .Fill, .Hug, look.note)
+        }
+        v.spacer("under", .Fill, .Fixed(22.0))
+    }
+}
+
+priv fn section(mut v: ui.View<RendererMsg>, look: Look, mut first: bool, key: str, label: str, body: |mut ui.View<RendererMsg>| -> ()) {
+    v.col(key, ui.Box {}) { v =>
+        rule_between(mut v, look, mut first)
+        v.text("label", label, look.note)
+        v.spacer("mid", .Fill, .Fixed(12.0))
+        body(mut v)
+        v.spacer("end", .Fill, .Fixed(26.0))
+    }
+}
+
+priv fn facts_page(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
+    // Without lengths, scores, history or a description there is nothing for a middle column.
+    let middle = d.main_s.is_some() || d.extra_s.is_some() || d.complete_s.is_some() || d.activity.len() > 2 || d.critic.is_some() || d.score.is_some() || !d.prose.is_empty()
+    let cols: u64 = if width >= 1240.0 && middle { 3 } else if width >= 720.0 { 2 } else { 1 }
+    let gap: f32 = if cols == 3 { 56.0 } else { 40.0 }
+    let room = width - gap * (cols - 1).to_f32()
+    let side = if cols == 3 { std.f32.round(room * 0.29) } else { std.f32.round(room / cols.to_f32()) }
+    let mid = if cols == 3 { room - 2.0 * side } else { side }
+    v.row("columns", ui.Box { gap }) { v =>
+        v.col("editorial", ui.Box { w: .Fixed(side) }) { v =>
+            let first = true
+            let own = d.publishers == d.developers || d.publishers.is_empty()
+            let out = if d.released.is_empty() { "" } else { "Publicado el ${d.released}" }
+            fact(mut v, look, mut first, "studio", Fact { label: if own && !d.publishers.is_empty() { "Estudio y editora" } else { "Estudio" }, value: d.developers.clone(), note: if own { out.clone() } else { "" } })
+            fact(mut v, look, mut first, "publisher", Fact { label: "Editora", value: if own { "" } else { d.publishers.clone() }, note: out })
+            fact(mut v, look, mut first, "genre", Fact { label: "Género", value: d.genres.clone(), note: "" })
+            fact(mut v, look, mut first, "series", Fact { label: "Saga", value: d.series.clone() })
+            fact(mut v, look, mut first, "platform", Fact { label: "Plataforma", value: d.platform.clone(), note: if d.platforms.is_empty() { "" } else { "También en ${d.platforms}" } })
+            if cols == 1 { measures(t, look, g, d, mid, mut first, mut v) }
+            if cols < 3 { shelf(t, look, g, d, side, mut first, mut v) }
+        }
+        if cols > 1 {
+            v.col("measures", ui.Box { w: .Fixed(mid) }) { v =>
+                let first = true
+                measures(t, look, g, d, mid, mut first, mut v)
+            }
+        }
+        if cols > 2 {
+            v.col("shelf", ui.Box { w: .Fixed(side) }) { v =>
+                let first = true
+                shelf(t, look, g, d, side, mut first, mut v)
+            }
+        }
+    }
+}
+
+priv fn measures(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut first: bool, mut v: ui.View<RendererMsg>) {
+    if d.main_s.is_some() || d.extra_s.is_some() || d.complete_s.is_some() {
+        section(mut v, look, mut first, "hltb", "Cuánto dura") { v => length_track(t, look, g.effective_playtime_s, d, width, mut v) }
+    }
+    if d.activity.len() <= 2 {
+        // Nothing played yet: what the game is about matters more than numbers about it.
+        let blocks = synopsis(d.prose)
+        if !blocks.is_empty() {
+            section(mut v, look, mut first, "about", "De qué va") { v =>
+                v.col("prose", ui.Box { gap: 14.0 }) { v => prose_blocks(t, look, blocks, std.f32.min(width, t.layout.reading_width), false, mut v) }
+            }
+        }
+    }
+    if d.activity.len() > 2 {
+        section(mut v, look, mut first, "recent", "Cuándo has jugado") { v => activity_chart(mut v, t, look, d, width, 104.0) }
+    }
+    let scores: Vec<(str, i64)> = []
+    for (name, score) in [("Crítica", d.critic), ("Comunidad", d.community), ("Tu nota", d.score)] {
+        if score is .Some(n) { scores.push((name.clone(), n)) }
+    }
+    if scores.len() > 1 || d.score.is_some() {
+        section(mut v, look, mut first, "scores", "Puntuaciones") { v =>
+            v.row("row", ui.Box { gap: 44.0 }) { v =>
+                for i in 0..scores.len() {
+                    v.col("score-$i", ui.Box { w: .Hug, gap: 3.0 }) { v =>
+                        v.text("value", "${scores[i].1}", look.title)
+                        v.text("name", scores[i].0, look.note)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Your time against the three usual lengths on one track, each named under its own notch.
+priv fn length_track(t: playcaddy.theme_engine.ResolvedTheme, look: Look, played: i64, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
+    let p = t.palette
+    let marks: Vec<(str, i64)> = []
+    for (name, seconds) in [("Historia", d.main_s), ("Con extras", d.extra_s), ("Al 100 %", d.complete_s)] {
+        if seconds is .Some(n) { marks.push((name.clone(), n)) }
+    }
+    marks.sort_by_key({ m => m.1 })
+    let most: i64 = std.num.max(played, 1)
+    for m in marks { most = std.num.max(most, m.1) }
+    v.text("so-far", length_note(played, marks), look.body)
+    v.spacer("lead", .Fill, .Fixed(14.0))
+    let cut = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.surface)) })
+    let small = type_font(t, 0.88, ui.FACE_USER)
+    let gap: f32 = 20.0
+    let place: Vec<(f32, f32)> = []
+    for m in marks {
+        let w = std.f32.ceil(std.f32.max(v.measure_text(m.0, small) + (if played >= m.1 { 18.0 } else { 0.0 }), v.measure_text(short_duration(m.1), type_font(t, 1.0, FACE_STRONG))))
+        place.push((std.f32.max(0.0, m.1.to_f32() / most.to_f32() * width - w), w))
+    }
+    // Close lengths would print over each other: push left from the end, then right from the start.
+    for k in 1..place.len() {
+        let i = place.len() - 1 - k
+        place[i].0 = std.f32.min(place[i].0, place[i + 1].0 - gap - place[i].1)
+    }
+    let free: f32 = 0.0
+    for i in 0..place.len() {
+        place[i].0 = std.f32.max(place[i].0, free)
+        free = place[i].0 + place[i].1 + gap
+    }
+    v.stack("track", ui.Box { w: .Fixed(width), h: .Fixed(8.0) }) { v =>
+        meter(mut v, look, "bar", played.to_f32() / most.to_f32(), width, 8.0, ink_to_ui_color(p.accent))
+        for i in 0..marks.len() {
+            let x = marks[i].1.to_f32() / most.to_f32() * width
+            // A notch in the surface colour marks each length without adding ink.
+            if x < width - 4.0 {
+                v.row("notch-$i", ui.Box { h: .Fill, pad: ui.Insets { left: x - 1.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
+                    v.rect("cut", ui.Box { w: .Fixed(2.0), h: .Fill, style: cut })
+                }
+            }
+        }
+    }
+    v.spacer("air", .Fill, .Fixed(10.0))
+    v.row("legend", ui.Box { w: .Fixed(width) }) { v =>
+        let used: f32 = 0.0
+        for i in 0..marks.len() {
+            let done = played >= marks[i].1
+            v.spacer("to-$i", .Fixed(std.f32.max(0.0, place[i].0 - used)), .Fixed(1.0))
+            used = place[i].0 + place[i].1
+            v.col("mark-$i", ui.Box { w: .Fixed(place[i].1), gap: 2.0, align: .End }) { v =>
+                v.row("name", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { v =>
+                    if done {
+                        let tick = v.style(ui.Style { color: .Some(ink_to_ui_color(p.accent)), font: type_font(t, 0.76, FACE_ICONS) })
+                        v.text("done", ICON_CHECK, tick)
+                    }
+                    v.text("label", marks[i].0, look.note)
+                }
+                v.text("value", short_duration(marks[i].1), if done { look.strong } else { look.body })
+            }
+        }
+    }
+}
+
+/// "Llevas 119 h. Te quedan unas 21 h para el 100 %."
+priv fn length_note(played: i64, marks: Vec<(str, i64)>) -> str {
+    if played <= 0 { return "Todavía no lo has empezado." }
+    for m in marks {
+        // Within half an hour of a mark, "you have 0 h left" says nothing.
+        if m.1 > played + 1800 {
+            let goal = match m.0 { "Historia" => "acabar la historia", "Con extras" => "verlo con extras", _ => "el 100 %" }
+            return "Llevas ${short_duration(played)}. Te quedan unas ${short_duration(m.1 - played)} para $goal."
+        }
+    }
+    "Llevas ${short_duration(played)}, más de lo que suele durar al completo."
+}
+
+priv fn shelf(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut first: bool, mut v: ui.View<RendererMsg>) {
+    fact(mut v, look, mut first, "completion", Fact { label: "Tu progreso", value: if d.completion == "Not Played" { "" } else { d.completion.clone() }, note: if d.play_count > 1 { "${d.play_count} partidas" } else { "" } })
+    let since = if d.added.is_empty() { "" } else { "En tu biblioteca desde el ${d.added}" }
+    if g.is_installed { fact(mut v, look, mut first, "size", Fact { label: "Instalado en este PC", value: if d.size.is_empty() { "Listo para jugar" } else { d.size.clone() }, note: d.directory.clone(), figure: true }) }
+    if !d.features.is_empty() { section(mut v, look, mut first, "features", "Características") { v => tag_flow(mut v, t, look, "flow", d.features, width, 14) } }
+    if !d.links.is_empty() {
+        section(mut v, look, mut first, "links", "Enlaces") { v =>
+            tag_flow(mut v, t, look, "flow", [if l.name.is_empty() { host_name(l.url) } else { l.name.clone() } for l in d.links], width, 14)
+        }
+    }
+    if !d.notes.is_empty() { section(mut v, look, mut first, "notes", "Tus notas") { v => v.text_box("text", d.notes, .Fill, .Hug, look.body) } }
+    if !since.is_empty() { v.text("since", since, look.note) }
+}
+
+/// "https://www.igdb.com/games/x" reads as "igdb.com".
+pub fn host_name(url: str) -> str {
+    let rest = (url.split_once("://") ?? std.text.Pair { before: "", after: url.clone() }).after
+    let host = (rest.split_once("/") ?? std.text.Pair { before: rest.clone(), after: "" }).before
+    host.strip_prefix("www.") ?? host.clone()
+}
+
+priv fn prose_page(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
+    let split = width >= 980.0 && !d.tags.is_empty()
+    let measure = std.f32.min(if split { width * 0.58 } else { width }, t.layout.reading_width)
+    let aside = std.f32.min(width - measure - 72.0, 640.0)
+    v.row("spread", ui.Box { gap: 72.0 }) { v =>
+        v.col("prose", ui.Box { w: .Fixed(measure), gap: 16.0 }) { v =>
+            if d.prose.is_empty() { v.text("empty", "Este juego todavía no tiene descripción.", look.muted) }
+            prose_blocks(t, look, d.prose, measure, true, mut v)
+            let first = false
+            if !split && !d.tags.is_empty() { section(mut v, look, mut first, "tags", "Etiquetas") { v => tag_flow(mut v, t, look, "flow", d.tags, measure, 20) } }
+        }
+        if split {
+            v.col("aside", ui.Box { w: .Fixed(aside) }) { v =>
+                let first = true
+                section(mut v, look, mut first, "tags", "Etiquetas") { v => tag_flow(mut v, t, look, "flow", d.tags, aside, 28) }
+            }
+        }
+    }
+}
+
+priv fn prose_blocks(t: playcaddy.theme_engine.ResolvedTheme, look: Look, blocks: Vec<Prose>, width: f32, opening: bool, mut v: ui.View<RendererMsg>) {
+    let p = t.palette
+    let ink = ink_to_ui_color(p.text)
+    let body = type_font(t, 1.04, ui.FACE_USER)
+    let lead = type_font(t, 1.24, ui.FACE_USER)
+    let text = v.style(ui.Style { color: .Some(tone(p.surface, ink, 0.86)), font: body })
+    let open = v.style(ui.Style { color: .Some(ink), font: lead })
+    let head = v.style(ui.Style { color: .Some(ink), font: type_font(t, 1.4, FACE_SERIF) })
+    let pitch = std.f32.round(t.fonts.size * 1.66)
+    for i in 0..blocks.len() {
+        let block = blocks[i]
+        match block.kind {
+            .Heading => v.col("block-$i", ui.Box { pad: ui.Insets { left: 0.0, top: if i > 0 { 10.0 } else { 0.0 }, right: 0.0, bottom: 0.0 } }) { v => v.text_box("text", block.text, .Fill, .Hug, head) },
+            .Body => if opening && i == 0 && block.text.len() < 320 { flow_text(mut v, "block-$i", block.text, open, lead, width, std.f32.round(t.fonts.size * 1.86)) }
+                else { flow_text(mut v, "block-$i", block.text, text, body, width, pitch) },
+            .Bullet => v.row("block-$i", ui.Box { gap: 12.0 }) { v =>
+                v.row("mark", ui.Box { w: .Fixed(10.0), h: .Fixed(pitch), align: .Center }) { v => v.text("dot", "•", look.accent) }
+                flow_text(mut v, "text", block.text, text, body, width - 22.0, pitch)
+            },
+        }
+    }
+}
+
+/// Cuts long text after the last sentence that fits, so an excerpt never stops mid-thought.
+priv fn whole_sentences(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let head = text[..text.floor_char_boundary(limit)]
+    let end = std.num.max(head.rfind(". ") ?? 0, std.num.max(head.rfind("! ") ?? 0, head.rfind("? ") ?? 0))
+    if end > 0 { return "${text[..end + 1]}" }
+    "${text[..head.rfind(" ") ?? head.len()]}…"
+}
+
+/// The opening of the description, for the details page: whole paragraphs up to about 700 letters.
+priv fn synopsis(blocks: Vec<Prose>) -> Vec<Prose> {
+    let out: Vec<Prose> = []
+    let size: u64 = 0
+    for block in blocks {
+        if block.kind != .Body || block.text.len() < 40 { continue }
+        if !out.is_empty() && size + block.text.len() > 700 { break }
+        size += block.text.len()
+        out.push(Prose { kind: .Body, text: whole_sentences(block.text, 700) })
+    }
+    out
+}
+
+priv fn percent(n: f32) -> str {
+    let tenths = (n * 10.0 + 0.5).to_u64()
+    if tenths % 10 == 0 { "${tenths / 10} %" } else { "${tenths / 10},${tenths % 10} %" }
+}
+
+/// Rarity reads as metal: the rarer, the warmer.
+pub fn rarity_ink(t: playcaddy.theme_engine.ResolvedTheme, rarity: f32) -> ui.Color {
+    if rarity <= 0.0 { return ink_to_ui_color(t.palette.accent) }
+    if rarity < 5.0 { return ui.Color.srgb(255, 201, 92, 1.0) }
+    if rarity < 20.0 { return ui.Color.srgb(196, 212, 232, 1.0) }
+    if rarity < 50.0 { ui.Color.srgb(214, 154, 108, 1.0) } else { ink_to_ui_color(t.palette.accent) }
+}
+
+priv const AWARD_LIMIT: u64 = 180
+
+priv fn awards_page(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
+    if d.awards.is_empty() { return v.text("empty", "Este juego no tiene logros registrados.", look.muted) }
+    let ratio = d.awards_unlocked.to_f32() / d.awards.len().to_f32()
+    v.row("summary", ui.Box { gap: 18.0, align: .Center, h: .Fixed(34.0) }) { v =>
+        v.text("done", "${d.awards_unlocked} de ${d.awards.len()}", look.title)
+        meter(mut v, look, "bar", ratio, std.f32.min(width * 0.4, 420.0), 6.0, ink_to_ui_color(t.palette.accent))
+        v.text("share", percent(ratio * 100.0), look.muted)
+    }
+    v.spacer("after", .Fill, .Fixed(14.0))
+    let cols: u64 = if width >= 1500.0 { 3 } else if width >= 900.0 { 2 } else { 1 }
+    let shown = std.num.min(AWARD_LIMIT, d.awards.len())
+    let gap: f32 = 48.0
+    let cw = (width - gap * (cols - 1).to_f32()) / cols.to_f32()
+    for r in 0..(shown + cols - 1) / cols {
+        v.row("row-$r", ui.Box { gap }) { v =>
+            for c in 0..cols {
+                if d.awards.get_view(r * cols + c) is .Some(a) { award_row(t, look, a, "award-$c", cw, mut v) }
+            }
+        }
+    }
+    if d.awards.len() > shown { v.text("rest", "y ${d.awards.len() - shown} más", look.muted) }
+}
+
+priv fn award_row(t: playcaddy.theme_engine.ResolvedTheme, look: Look, a: Award, key: str, width: f32, mut v: ui.View<RendererMsg>) {
+    let p = t.palette
+    let metal = rarity_ink(t, a.rarity)
+    let disc = v.style(ui.Style { radius: 99.0, bg: .Some(if a.unlocked { tone(p.surface, metal, 0.17) } else { look.fill }) })
+    let glyph = v.style(ui.Style { color: .Some(if a.unlocked { metal } else { ink_to_ui_color(p.text_muted) }), font: type_font(t, 1.1, if a.unlocked { FACE_SYMBOL } else { FACE_ICONS }) })
+    let room = width - 42.0 - 14.0 - 14.0 - 96.0
+    v.col(key, ui.Box { w: .Fixed(width), h: .Fixed(70.0) }) { v =>
+        v.row("line", ui.Box { h: .Fill, align: .Center, gap: 14.0 }) { v =>
+            v.row("disc", ui.Box { w: .Fixed(42.0), h: .Fixed(42.0), align: .Center, justify: .Center, style: disc }) { v =>
+                v.text("glyph", if a.unlocked { SYMBOL_CUP } else { ICON_LOCK }, glyph)
+            }
+            v.col("copy", ui.Box { w: .Fixed(room), gap: 3.0 }) { v =>
+                let name = one_line(mut v, a.name, type_font(t, 1.0, FACE_STRONG), room)
+                v.text("name", name, if a.unlocked { look.strong } else { look.muted })
+                let note = one_line(mut v, a.note, type_font(t, 0.88, ui.FACE_USER), room)
+                v.text("note", note, look.note)
+            }
+            v.col("when", ui.Box { w: .Fixed(96.0), align: .End, gap: 3.0 }) { v =>
+                if a.rarity > 0.0 { v.text("rarity", percent(a.rarity), look.body) }
+                if !a.date.is_empty() { v.text("date", a.date, look.note) }
+            }
+        }
+        hair_line(mut v, "rule", look)
+    }
+}
+
+/// Played time over a gap-free calendar. Hovering a column names its period.
+priv fn activity_chart(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, width: f32, height: f32) {
+    let axis: f32 = 56.0
+    let n = d.activity.len()
+    let slot = std.f32.min(64.0, (width - axis) / n.to_f32())
+    let bar = std.f32.max(2.0, std.f32.min(24.0, slot - 2.0))
+    let plot = slot * n.to_f32()
+    let most: i64 = 1
+    let total: i64 = 0
+    for span in d.activity {
+        most = std.num.max(most, span.seconds)
+        total += span.seconds
+    }
+    let accent = t.palette.accent
+    let round = std.f32.min(4.0, bar * 0.4)
+    let radii: Option<ui.CornerRadii> = .Some(ui.CornerRadii { tl: round, tr: round, br: 0.0, bl: 0.0 })
+    let solid = v.style(ui.Style { radii, bg: .Some(tone(t.palette.surface, ink_to_ui_color(accent), 0.82)) })
+    let lit = v.style(ui.Style { radii, bg: .Some(ink_to_ui_color(accent)) })
+    let band = v.style(ui.Style { hover_bg: .Some(look.hover) })
+    let at = v.scope_id().child("plot").child("bars")
+    let caption = "${duration(total)} en ${d.days.len()} ${if d.days.len() == 1 { "día" } else { "días" }}"
+    for i in 0..n {
+        if v.hover_within(at.child("span-$i")) { caption = "${d.activity[i].label}:  ${duration(d.activity[i].seconds)}" }
+    }
+    v.text("caption", caption, look.body)
+    v.spacer("air", .Fill, .Fixed(12.0))
+    v.row("plot", ui.Box { h: .Fixed(height), gap: 10.0 }) { v =>
+        v.row("bars", ui.Box { w: .Fixed(plot), h: .Fill }) { v =>
+            for i in 0..n {
+                let over = v.hover_within(at.child("span-$i"))
+                let seconds = d.activity[i].seconds
+                v.col("span-$i", ui.Box { w: .Fixed(slot), h: .Fill, justify: .End, align: .Center, style: band }) { v =>
+                    if seconds > 0 { v.rect("bar", ui.Box { w: .Fixed(bar), h: .Fixed(std.f32.max(3.0, seconds.to_f32() / most.to_f32() * height)), style: if over { lit } else { solid } }) }
+                }
+            }
+        }
+        v.col("axis", ui.Box { w: .Fixed(axis - 10.0), h: .Fill, justify: .SpaceBetween }) { v =>
+            v.text("most", short_duration(most), look.note)
+            v.text("zero", "0 h", look.note)
+        }
+    }
+    v.rect("base", ui.Box { w: .Fixed(plot), h: .Fixed(1.0), style: look.hair })
+    v.spacer("under", .Fill, .Fixed(6.0))
+    v.row("ticks", ui.Box { w: .Fixed(plot), h: .Fixed(18.0) }) { v =>
+        let font = type_font(t, 0.88, ui.FACE_USER)
+        let used: f32 = 0.0
+        for i in 0..n {
+            if d.activity[i].tick.is_empty() { continue }
+            let w = std.f32.ceil(v.measure_text(d.activity[i].tick, font))
+            let x = std.f32.min(i.to_f32() * slot, plot - w)
+            if i > 0 && x < used + 16.0 { continue }
+            v.spacer("to-$i", .Fixed(std.f32.max(0.0, x - used)), .Fixed(1.0))
+            v.text("tick-$i", d.activity[i].tick, look.note)
+            used = x + w
+        }
+    }
+}
+
+priv fn activity_page(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
+    if d.days.is_empty() {
+        let text = if g.effective_playtime_s > 0 { "Llevas ${duration(g.effective_playtime_s)}, pero no hay sesiones con fecha." } else { "Aún no has jugado. Tus sesiones aparecerán aquí." }
+        return v.text("empty", text, look.muted)
+    }
+    let top: u64 = 0
+    let total: i64 = 0
+    for i in 0..d.days.len() {
+        total += d.days[i].seconds
+        if d.days[i].seconds > d.days[top].seconds { top = i }
+    }
+    let best = d.days[top]
+    let split = width >= 1000.0
+    let log = if split { std.f32.min(420.0, width * 0.3) } else { width }
+    let main = if split { width - log - 72.0 } else { width }
+    v.row("spread", ui.Box { gap: 72.0 }) { v =>
+        v.col("main", ui.Box { w: .Fixed(main) }) { v =>
+            let stats = [("Sesiones", "${d.sessions}"), ("Media por día jugado", duration(total / d.days.len().to_i64())), ("Tu mejor día, ${short_date(best.date)}", duration(best.seconds))]
+            v.row("stats", ui.Box { gap: 48.0 }) { v =>
+                for i in 0..stats.len() {
+                    v.col("stat-$i", ui.Box { w: .Hug, gap: 3.0 }) { v =>
+                        v.text("label", stats[i].0, look.note)
+                        v.text("value", stats[i].1, look.value)
+                    }
+                }
+            }
+            v.spacer("air", .Fill, .Fixed(26.0))
+            let first = false
+            if d.activity.len() > 2 { section(mut v, look, mut first, "chart", "Cuándo has jugado") { v => activity_chart(mut v, t, look, d, main, 220.0) } }
+            if !split { day_log(t, look, d, main, best.seconds, mut first, mut v) }
+        }
+        if split {
+            v.col("log", ui.Box { w: .Fixed(log) }) { v =>
+                let first = true
+                day_log(t, look, d, log, best.seconds, mut first, mut v)
+            }
+        }
+    }
+}
+
+/// The latest played days, newest first, each with a bar against the best day.
+priv fn day_log(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, width: f32, most: i64, mut first: bool, mut v: ui.View<RendererMsg>) {
+    section(mut v, look, mut first, "days", "Últimos días jugados") { v =>
+        let count = std.num.min(12, d.days.len())
+        for i in 0..count {
+            let day = d.days[d.days.len() - 1 - i]
+            v.row("day-$i", ui.Box { h: .Fixed(32.0), align: .Center, gap: 14.0 }) { v =>
+                v.text_box("date", short_date(day.date), .Fixed(96.0), .Hug, look.body)
+                meter(mut v, look, "bar", day.seconds.to_f32() / std.num.max(1, most).to_f32(), std.f32.max(40.0, width - 96.0 - 28.0 - 84.0), 4.0, ink_to_ui_color(t.palette.accent))
+                v.row("time", ui.Box { justify: .End }) { v => v.text("value", duration(day.seconds), look.note) }
+            }
+        }
+    }
+}
+
+priv fn draw_filters(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
+    let p = t.palette
+    let bg = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.background)), clip_children: true })
+    v.row("filters", ui.Box { w: .Fixed(FILTERS), h: .Fill, style: bg }) { v =>
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: look.hair })
+        v.col("panel", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 14.0) }) { v =>
+            v.row("head", ui.Box { align: .Center }) { v =>
+                v.text_box("title", "Filtros", .Fill, .Hug, look.strong)
+                icon_button(mut v, t, look, "close", ICON_CLOSE, "Cerrar filtros", 32.0, Spot {}, .Filters)
+            }
+            v.scroll("presets", ui.Box { h: .Fill, gap: 2.0 }) { v =>
+                for i in 0..s.chrome.presets.len() {
+                    if i == 0 { v.text("state", "Estado", look.note) }
+                    if i == RAIL_FACETS { v.spacer("air", .Fill, .Fixed(12.0)); v.text("store", "Tienda y otros", look.note) }
+                    let on = s.chrome.active == i
+                    let row = v.style(ui.Style { radius: t.radii.control, hover_bg: .Some(if on { look.pick_hover } else { look.hover }), bg: if on { .Some(look.pick) } else { .None } })
+                    v.row("preset-$i", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: row }) { v =>
+                        v.on_click(.Filter(i))
+                        v.text_box("name", s.chrome.presets[i].label, .Fill, .Hug, if on { look.accent } else { look.body })
+                        v.text("count", grouped(s.chrome.presets[i].count), look.note)
+                    }
+                }
+            }
+            ghost_button(mut v, t, look, "reset", "", "Restablecer", Spot {}, .Filter(0))
+        }
+    }
+}
+
+test "time left names the next length, never zero hours" {
+    let marks: Vec<(str, i64)> = [("Historia", 198000), ("Con extras", 363600), ("Al 100 %", 504000)]
+    assert length_note(428760, marks) == "Llevas 119 h. Te quedan unas 21 h para el 100 %."
+    assert length_note(0, marks) == "Todavía no lo has empezado." && length_note(197000, marks).ends_with("verlo con extras.")
+    assert length_note(900000, marks) == "Llevas 250 h, más de lo que suele durar al completo."
+}
+
+test "the synopsis keeps whole paragraphs and skips headings" {
+    let long = "x".repeat(400)
+    let blocks: Vec<Prose> = [Prose { kind: .Heading, text: "Acerca de" }, Prose { kind: .Body, text: long.clone() }, Prose { kind: .Body, text: long.clone() }]
+    assert synopsis(blocks).len() == 1 && synopsis(blocks)[0].text == long && synopsis([]).is_empty()
+    assert whole_sentences("One two. Three four five.", 14) == "One two." && whole_sentences("Short.", 14) == "Short."
+    assert whole_sentences("One two three", 9) == "One two…"
+}
+
+test "links without a name read as their site" {
+    assert host_name("https://www.igdb.com/games/elden-ring") == "igdb.com" && host_name("https://steamdb.info") == "steamdb.info"
+    assert percent(3.24) == "3,2 %" && percent(50.0) == "50 %"
+}

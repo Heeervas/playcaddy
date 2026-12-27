@@ -55,11 +55,17 @@ pub struct RendererState {
     pub metadata: Details = Details {},
     pub editor: playcaddy.theme_engine.ThemeEditorState,
     pub last_resolved_theme: playcaddy.theme_engine.ResolvedTheme,
+    /// Natural line height of the loaded body font per point; see `type_font`.
+    pub font_line: f32 = 1.34,
     pub nav: playcaddy.navigation.NavigatorState,
     pub panes: playcaddy.theme_engine.PaneState,
     pub games: Vec<playcaddy.model.GameSummary>,
     pub game_backdrops: Map<i64, str>,
     pub game_microtrailers: Map<i64, str>,
+    pub game_logos: Map<i64, str> = [],
+    pub art: SceneArt = SceneArt {},
+    /// Drawn scroll position of the title list; it glides to `nav.scroll_offset_px`.
+    pub list_offset: f32 = 0.0,
     pub playing_game_id: Option<i64>,
     pub hovered_game_id: Option<i64>,
     pub contributions: Vec<playcaddy.model.UiContribution>,
@@ -183,6 +189,7 @@ pub fn RendererState.tick_animations(mut s: RendererState, now_ns: u64, dt_s: f3
             }
         }
     }
+    if s.glide_list(theme.effects.motion, dt_s) { any_moving = true }
     if s.microtrailer.tick(now_ns, theme) {
         s.frame.mark_dirty()
     }
@@ -194,15 +201,32 @@ pub fn RendererState.tick_animations(mut s: RendererState, now_ns: u64, dt_s: f3
     any_moving
 }
 
+// A long jump shows only its last stretch, so distance never costs time.
+priv fn RendererState.glide_list(mut s: RendererState, motion: bool, dt_s: f32) -> bool {
+    // Rest on whole rows: the top one is never cut, and the last keeps some air below it.
+    let target = std.f32.ceil(s.nav.scroll_offset_px / CINEMA_ROW - 0.01) * CINEMA_ROW
+    let gap = target - s.list_offset
+    if gap == 0.0 { return false }
+    s.frame.mark_dirty()
+    if !motion || std.f32.abs(gap) < 0.5 || s.editor.current().meta.mode == .Fullscreen {
+        s.list_offset = target
+        return false
+    }
+    let reach = std.f32.max(1.0, s.nav.layout.grid_height)
+    gap = std.f32.max(-reach, std.f32.min(reach, gap))
+    s.list_offset = target - gap * std.f32.exp(-18.0 * dt_s)
+    true
+}
+
 /// Builds a `ui.Font` honoring the resolved `theme.fonts.size` (including accessibility `min_font_scale`).
 priv fn theme_font(theme: playcaddy.theme_engine.ResolvedTheme, multiplier: f32) -> ui.Font {
-    let pt = std.f32.max(8.0, theme.fonts.size * multiplier)
-    ui.Font { size_pt: pt, face: ui.FACE_USER }
+    type_font(theme, multiplier, FACE_STRONG)
 }
 
 /// Draws the entire responsive PlayCaddy scene from LIVE logical viewport dimensions (`v.width()`, `v.height()`).
 pub fn draw_scene(s: RendererState, mut v: ui.View<RendererMsg>) {
-    let theme = s.editor.current().clone()
+    let theme: playcaddy.theme_engine.ResolvedTheme = s.editor.current().to_owned()
+    theme.fonts.line = s.font_line
     let vp_w = v.width()
     let vp_h = v.height()
     let sol = workspace_layout(theme, playcaddy.theme_engine.Viewport { width: vp_w, height: vp_h }, s.panes, s.chrome.view)
@@ -213,23 +237,28 @@ pub fn draw_scene(s: RendererState, mut v: ui.View<RendererMsg>) {
     let muted = v.style(ui.Style { color: .Some(ink_to_ui_color(pal.text_muted)), font: theme_font(theme, 0.9) })
     v.stack("root", ui.Box { h: .Fill, style: background }) { v =>
         bind_scene_keys(mut v)
-        if !s.backdrop.image_id.is_none() {
+        let cinema = theme.meta.mode == .Desktop && s.chrome.view == .Details
+        if !cinema && !s.backdrop.image_id.is_none() {
             v.image("backdrop", ui.Size { w: vp_w, h: vp_h }, s.backdrop.image_id)
             v.rect("veil", ui.Box { h: .Fill, style: veil })
         }
         v.col("shell", ui.Box { h: .Fill }) { v =>
-            draw_toolbar(s, theme, sol, mut v)
             if theme.meta.mode == .Fullscreen {
+                draw_strip_bar(s, theme, sol, mut v)
                 draw_showcase(s, theme, sol, mut v)
                 draw_collection(s, theme, sol, muted, mut v)
                 v.text_box("prompts", "(A) Jugar   ·   (X) Detalles   ·   (Y) Filtros   ·   (Start) Menú   ·   (LB/RB) Categoría   ·   (F11) Escritorio",
                     .Fill, .Fixed(42.0), v.style(ui.Style { bg: .Some(ink_to_ui_color(pal.surface)), color: .Some(ink_to_ui_color(pal.text)),
                     text_align: .Some(.Center), font: theme_font(theme, 0.85) }))
             } else {
+                let look = make_look(theme, mut v)
+                draw_topbar(s, theme, look, sol, mut v)
+                if cinema { return draw_cinema(s, theme, sol, look, mut v) }
                 v.row("workspace", ui.Box { h: .Fill }) { v =>
-                    if sol.sidebar_width > 0.0 { draw_sidebar(s, theme, sol, mut v) }
+                    draw_rail(s, theme, look, mut v)
                     if sol.details != .Dedicated { draw_collection(s, theme, sol, muted, mut v) }
                     if sol.details != .Hidden { draw_details(s, theme, sol, mut v) }
+                    if s.chrome.filters_open { draw_filters(s, theme, look, mut v) }
                 }
             }
         }
@@ -523,7 +552,6 @@ pub fn step_renderer_frame(
     mut s: RendererState,
     mut scene: ui.Scene<RendererMsg>,
     mut sh: ui.Window,
-    text: ui.OutlineText,
     now_ns: u64,
     dt_s: f32,
 ) -> bool needs { ui.WindowHost } {
@@ -536,6 +564,7 @@ pub fn step_renderer_frame(
     // 2. Apply window font & DComp Acrylic when theme changes
     if s.window_theme_dirty {
         apply_window_theme(mut sh, theme)
+        if sh.font_metrics(100.0, ui.FACE_USER) is .Some(m) { s.font_line = (m.ascent + m.descent + m.leading) / 100.0 }
         s.window_theme_dirty = false
         s.frame.mark_dirty()
     }
@@ -591,7 +620,7 @@ pub fn step_renderer_frame(
 
     // Propagate renderer dirtiness so `ui.Scene` always redraws on external state/theme/data updates.
     scene.invalidate()
-    let kind = scene.step_with(s, mut sh, text, draw_scene)
+    let kind = scene.step_host_with(s, mut sh, draw_scene)
     if !(kind is ui.engine.FrameKind.Idle) {
         let _ = sh.present(mut scene, kind, s.frame.wants_timer_wake() || scene.wants_frame())
         let dt_us = (std.perf.now_ns() - t0) / 1_000u64

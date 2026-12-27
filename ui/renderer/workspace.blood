@@ -13,7 +13,20 @@ pub struct Chrome {
     pub active: u64 = 0,
     pub tab: u64 = 0,
     pub badge: u64 = 0,
+    pub filters_open: bool = false,
     pub debug: bool = false,
+}
+
+// The theme's solver sizes its columns for a full sidebar; the rail gives that width back.
+priv fn refit_beside_rail(mut sol: playcaddy.theme_engine.LayoutSolution, vp: playcaddy.theme_engine.Viewport) {
+    if sol.details == .Dedicated {
+        sol.details_width = vp.width - sol.sidebar_width
+        return
+    }
+    sol.grid_width = std.f32.max(1.0, vp.width - sol.sidebar_width - sol.details_width)
+    sol.grid_height = std.f32.max(1.0, vp.height - sol.toolbar_height)
+    let inner = std.f32.max(1.0, sol.grid_width - 2.0 * sol.grid_padding)
+    sol.cols = std.num.max(1, ((inner + sol.gap) / (sol.card_width + sol.gap)).to_u64())
 }
 
 /// The same pitches feed navigator, GPU working set, wheel and visible cells.
@@ -36,18 +49,15 @@ pub fn workspace_layout(theme: playcaddy.theme_engine.ResolvedTheme, vp: playcad
         sol.grid_padding = std.f32.max(0.0, (vp.width - cols.to_f32() * (sol.card_width + sol.gap)) * 0.5)
         return sol
     }
-    if mode != .Grid {
-        if mode == .Details {
-            sol.sidebar_width = std.f32.min(sol.sidebar_width, 200.0)
-            if vp.width >= 900.0 {
-                sol.grid_width = 270.0
-                sol.details = .Pane
-                sol.details_width = vp.width - sol.sidebar_width - sol.grid_width
-            } else {
-                sol.details = .Dedicated
-                sol.details_width = vp.width - sol.sidebar_width
-            }
-        }
+    sol.sidebar_width = RAIL
+    sol.sidebar = .Rail
+    sol.toolbar_height = 56.0
+    if mode == .Details {
+        cinema_layout(mut sol, vp)
+        return sol
+    }
+    refit_beside_rail(mut sol, vp)
+    if mode == .List {
         sol.gap = 2.0
         sol.grid_padding = 8.0
         sol.row_pitch = 50.0
@@ -64,122 +74,92 @@ priv fn chip(theme: playcaddy.theme_engine.ResolvedTheme, active: bool) -> ui.St
         hover_bg: .Some(ink_to_ui_color(if active { p.accent } else { p.border })) }
 }
 
-priv fn game_count(n: u64) -> str {
-    if n < 1000 { return "$n juegos" }
-    let digits = "$n"
-    let split = digits.len() - 3
-    "${digits[..split]}.${digits[split..]} juegos"
-}
-
 /// Keep the keyboard cursor on the same visible controls as the mouse.
-pub fn toolbar_actions(c: Chrome, width: f32) -> Vec<RendererMsg> {
+pub fn toolbar_actions(c: Chrome) -> Vec<RendererMsg> {
     let buttons: Vec<RendererMsg> = [.Search]
     if !c.query.is_empty() { buttons.push(.ClearSearch) }
-    if width >= 1050.0 {
-        for mode in [LibraryView.Details, LibraryView.Grid, LibraryView.List] { buttons.push(.View(mode)) }
-    } else {
-        let next: LibraryView = match c.view { .Grid => .Details, .Details => .List, .List => .Grid }
-        buttons.push(.View(next))
-    }
-    if width >= 1440.0 {
-        for i in 0..std.num.min(c.presets.len(), 3) { buttons.push(.Filter(i)) }
-    }
-    buttons.push(.Theme)
-    buttons.push(.Settings)
-    buttons.push(.ToggleActivityDrawer)
-    buttons.push(.ToggleFullscreen)
+    for mode in [LibraryView.Details, LibraryView.Grid, LibraryView.List] { buttons.push(.View(mode)) }
+    buttons.push(.Filters)
     buttons
 }
 
-priv fn draw_toolbar(s: RendererState, theme: playcaddy.theme_engine.ResolvedTheme, sol: playcaddy.theme_engine.LayoutSolution, mut v: ui.View<RendererMsg>) {
+priv fn mark_at(x: f32, y: f32, k: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * k, y * k) }
+
+/// PlayCaddy's mark: a P whose bowl holds a play triangle.
+pub fn brand_mark(mut v: ui.View<RendererMsg>, ink: ui.Color, side: f32) {
+    let k = side / 24.0
+    v.canvas_static("mark", ui.Size { w: side, h: side }) { c =>
+        let st = ui.canvas.StrokeStyle { ink, width: 2.4 * k }
+        c.line(mark_at(4.0, 20.0, k), mark_at(4.0, 4.0, k), st)
+        c.line(mark_at(4.0, 4.0, k), mark_at(14.0, 4.0, k), st)
+        c.arc(mark_at(14.0, 10.0, k), 6.0 * k, -1.5708, 1.5708, st)
+        c.line(mark_at(14.0, 16.0, k), mark_at(9.0, 16.0, k), st)
+        c.tri_solid(mark_at(9.0, 7.6, k), mark_at(14.4, 10.0, k), mark_at(9.0, 12.4, k), ink, 0)
+    }
+}
+
+priv fn draw_topbar(s: RendererState, theme: playcaddy.theme_engine.ResolvedTheme, look: Look, sol: playcaddy.theme_engine.LayoutSolution, mut v: ui.View<RendererMsg>) {
     let p = theme.palette
-    let fs = theme.meta.mode == .Fullscreen
-    let width = v.width()
-    let pad = ui.Insets.xy(14.0, 0.0)
-    if std.os.windows() && !fs { pad.right += 138.0 }
+    let c = s.chrome
+    let details = c.view == .Details
+    let pad = ui.Insets.xy(18.0, 0.0)
+    if std.os.windows() { pad.right += 138.0 }
+    let bar = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.background)) })
+    let name = v.style(ui.Style { color: .Some(ink_to_ui_color(p.text)), font: type_font(theme, 1.2, FACE_STRONG) })
+    v.col("topbar", ui.Box { h: .Fixed(sol.toolbar_height), style: bar }) { v =>
+        v.stack("layers", ui.Box { h: .Fill }) { v =>
+            v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+                // The path is a nicety; on a narrow window it would run under the view buttons.
+                if v.width() < 1080.0 { return }
+                if details { v.text("crumb", "Escritorio  /  ${if c.active == 0 { "Biblioteca" } else if c.presets.get_view(c.active) is .Some(row) { row.label.clone() } else { "Biblioteca" }}", look.note) }
+                else { v.row("find", ui.Box { w: .Fixed(std.f32.min(460.0, v.width() * 0.34)) }) { v => draw_search(s, theme, look, mut v) } }
+            }
+            v.row("ends", ui.Box { h: .Fill, align: .Center, gap: 4.0, pad }) { v =>
+                brand_mark(mut v, ink_to_ui_color(p.accent), 24.0)
+                v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
+                v.text("brand", "PlayCaddy", name)
+                v.spacer("push", .Fill, .Fixed(1.0))
+                let buttons = toolbar_actions(c)
+                for i in 0..buttons.len() {
+                    let focus = s.nav.zone == .Toolbar && !c.searching && s.nav.toolbar_index == i
+                    match buttons[i] {
+                        .View(mode) => {
+                            let (key, glyph, name) = match mode {
+                                .Details => ("view-details", ICON_DETAILS, "Vista de detalles"),
+                                .Grid => ("view-grid", ICON_GRID, "Cuadrícula"),
+                                .List => ("view-list", ICON_LIST, "Lista"),
+                            }
+                            icon_button(mut v, theme, look, key, glyph, name, 36.0, Spot { on: c.view == mode, focus }, .View(mode))
+                        },
+                        .Filters => {
+                            v.spacer("before-filters", .Fixed(8.0), .Fixed(1.0))
+                            ghost_button(mut v, theme, look, "filters", ICON_FILTER, "Filtros", Spot { on: c.filters_open, focus }, .Filters)
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        hair_line(mut v, "rule", look)
+    }
+}
+
+// The fullscreen strip keeps its bar until the Adaptive Aura screen replaces it.
+priv fn draw_strip_bar(s: RendererState, theme: playcaddy.theme_engine.ResolvedTheme, sol: playcaddy.theme_engine.LayoutSolution, mut v: ui.View<RendererMsg>) {
+    let p = theme.palette
     let surface = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.surface)), clip_children: true })
     let normal = v.style(chip(theme, false))
     let active = v.style(chip(theme, true))
     let title = v.style(ui.Style { font: ui.Font { size_pt: 17.0, face: ui.FACE_BOLD }, color: .Some(ink_to_ui_color(p.text)) })
     let c = s.chrome
-    v.row("toolbar", ui.Box { h: .Fixed(sol.toolbar_height), gap: 6.0, align: .Center, pad, style: surface }) { v =>
-        if fs {
-            for i in 0..std.num.min(c.presets.len(), 3) {
-                v.button_styled("quick-$i", c.presets[i].label, if c.active == i { active } else { normal }, .Filter(i))
-            }
-            v.text_box("count", game_count(s.games.len()), .Fill, .Hug, title)
-            v.button_styled("filters", "Filtros", normal, .Filters)
-            v.button_styled("menu", "Menú", normal, .ToggleDetails)
-            v.button_styled("activity", "Actividad (${c.badge})", normal, .ToggleActivityDrawer)
-            v.button_styled("mode", "Escritorio (F11)", normal, .ToggleFullscreen)
-            return
+    v.row("toolbar", ui.Box { h: .Fixed(sol.toolbar_height), gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: surface }) { v =>
+        for i in 0..std.num.min(c.presets.len(), 3) {
+            v.button_styled("quick-$i", c.presets[i].label, if c.active == i { active } else { normal }, .Filter(i))
         }
-        v.text_box("brand", "PlayCaddy", .Fixed(104.0), .Hug, title)
-        let buttons = toolbar_actions(c, width)
-        for i in 0..buttons.len() {
-            let msg = buttons[i]
-            if width >= 1760.0 && msg == .Theme { v.spacer("after-filters", .Fill, .Fixed(1.0)) }
-            let focus = s.nav.zone == .Toolbar && !c.searching && s.nav.toolbar_index == i
-            let chosen = match msg { .View(mode) => c.view == mode, .Filter(idx) => c.active == idx, _ => false }
-            let style = if focus { v.style(ui.Style { border: .Some(ink_to_ui_color(p.focus)), border_w: 2.0, ..chip(theme, chosen) }) }
-                else if chosen { active } else { normal }
-            match msg {
-                .Search => {
-                    let search = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.background)), radius: 8.0, border_w: 1.0,
-                        border: .Some(ink_to_ui_color(if c.searching || focus { p.accent } else { p.border })), hover_border: .Some(ink_to_ui_color(p.accent)),
-                        color: .Some(ink_to_ui_color(if c.query.is_empty() { p.text_muted } else { p.text })), text_align: .Some(.Left),
-                        font: theme_font(theme, 0.95), pad: ui.Insets.xy(12.0, 4.0) })
-                    let query = if c.query.is_empty() && !c.searching { "Buscar en tu biblioteca…" } else if c.searching { "${c.query}│" } else { c.query.clone() }
-                    v.button_box("search", query, if width >= 1760.0 { .Fixed(360.0) } else { .Fill }, .Fixed(32.0), search, .Search)
-                    if width >= 1760.0 && c.query.is_empty() { v.spacer("after-search", .Fill, .Fixed(1.0)) }
-                },
-                .ClearSearch => {
-                    v.button_box("clear", "×", .Fixed(32.0), .Fixed(32.0), style, .ClearSearch)
-                    if width >= 1760.0 { v.spacer("after-search", .Fill, .Fixed(1.0)) }
-                },
-                .View(mode) => {
-                    let name = match mode { .Details => "Detalles", .Grid => "Cuadrícula", .List => "Lista" }
-                    v.button_styled(name, if width < 1050.0 { "Vista" } else { name.clone() }, style, .View(mode))
-                },
-                .Filter(idx) => {
-                    let row = c.presets[idx]
-                    v.button_styled("quick-$idx", "${row.label}  ${row.count}", style, .Filter(idx))
-                },
-                .Theme => v.button_styled("theme", "Tema", style, .Theme),
-                .Settings => v.button_styled("settings", "Ajustes", style, .Settings),
-                .ToggleActivityDrawer => v.button_styled("activity", "Actividad (${c.badge})", style, .ToggleActivityDrawer),
-                .ToggleFullscreen => v.button_styled("mode", if width < 1220.0 { "F11" } else { "Pantalla completa" }, style, .ToggleFullscreen),
-                _ => {},
-            }
-        }
-    }
-}
-
-priv fn draw_sidebar(s: RendererState, theme: playcaddy.theme_engine.ResolvedTheme, sol: playcaddy.theme_engine.LayoutSolution, mut v: ui.View<RendererMsg>) {
-    let p = theme.palette
-    let rail = sol.sidebar == .Rail
-    let bg = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.surface)), clip_children: true })
-    let text = v.style(ui.Style { color: .Some(ink_to_ui_color(p.text)), font: theme_font(theme, 0.94) })
-    let meta = v.style(ui.Style { color: .Some(ink_to_ui_color(p.text_muted)), font: theme_font(theme, 0.84) })
-    v.col("sidebar", ui.Box { w: .Fixed(sol.sidebar_width), h: .Fill, pad: ui.Insets.xy(8.0, 16.0), gap: 14.0, style: bg }) { v =>
-        if !rail { v.text("heading", "Filtros preestablecidos", meta) }
-        v.scroll("presets", ui.Box { h: .Fill, gap: 4.0 }) { v =>
-            for i in 0..s.chrome.presets.len() {
-                let row = s.chrome.presets[i]
-                let selected = i == s.chrome.active
-                let focus = s.nav.zone == .Sidebar && s.nav.sidebar_index == i
-                let style = v.style(ui.Style { radius: 8.0, hover_bg: .Some(ink_to_ui_color(p.surface_raised)),
-                    bg: .Some(ink_with_alpha(p.accent, if selected { 0.2 } else { 0.0 })), border_w: if focus { 1.0 } else { 0.0 },
-                    border: .Some(ink_to_ui_color(p.accent)) })
-                v.row("preset-$i", ui.Box { h: .Fixed(40.0), pad: ui.Insets.xy(6.0, 0.0), style, align: .Center }) { v =>
-                    v.on_click(.Filter(i))
-                    if rail { v.text("short", row.label[..std.num.min(2u64, row.label.len())], text) }
-                    else {
-                        v.text_box("name", row.label, .Fill, .Fixed(36.0), text)
-                        v.text("count", "${row.count}", meta)
-                    }
-                }
-            }
-        }
+        v.text_box("count", "${grouped(s.games.len())} juegos", .Fill, .Hug, title)
+        v.button_styled("filters", "Filtros", normal, .Filters)
+        v.button_styled("menu", "Menú", normal, .ToggleDetails)
+        v.button_styled("activity", "Actividad (${c.badge})", normal, .ToggleActivityDrawer)
+        v.button_styled("mode", "Escritorio (F11)", normal, .ToggleFullscreen)
     }
 }

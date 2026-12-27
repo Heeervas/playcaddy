@@ -28,7 +28,7 @@ pub fn unescape_html_text(s: str) -> str {
     }
     plain.push(s[start..])
     let decoded = plain.replace("&gt;", ">").replace("&lt;", "<").replace("&quot;", "\"")
-        .replace("&#39;", "'").replace("&apos;", "'").replace("&nbsp;", " ").replace("&amp;", "&")
+        .replace("&#39;", "'").replace("&apos;", "'").replace("&nbsp;", " ").replace("\u{A0}", " ").replace("&amp;", "&")
     let words: Vec<str> = []
     for word in decoded.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
         if !word.is_empty() { words.push(word.clone()) }
@@ -43,20 +43,271 @@ pub fn duration(seconds: i64) -> str {
     if mins < 60 { "$mins min" } else { "${mins / 60} h ${mins % 60} min" }
 }
 
+/// One achievement. A secret one that is still locked never exposes its name.
+pub struct Award { pub name: str, pub note: str = "", pub date: str = "", pub rarity: f32 = 0.0, pub unlocked: bool = false }
+
+pub struct DayTime { pub date: str, pub seconds: i64 }
+
+/// One bar of the activity chart. `tick` is its axis label, empty for most bars.
+pub struct Span { pub label: str, pub tick: str = "", pub seconds: i64 = 0 }
+
+@derive(Copy, Eq)
+pub enum ProseKind { Body, Heading, Bullet }
+
+pub struct Prose { pub kind: ProseKind, pub text: str }
+
+pub struct WebLink { pub name: str, pub url: str }
+
+/// Everything the details screens show about the selected game, already formatted
+/// off the render path. `game_id` 0 means nothing has loaded yet.
 pub struct Details {
+    pub game_id: i64 = 0,
     pub main_s: Option<i64> = .None,
     pub extra_s: Option<i64> = .None,
+    pub complete_s: Option<i64> = .None,
+    pub year: str = "",
+    pub released: str = "",
+    pub added: str = "",
+    pub last_played: str = "",
+    pub play_count: i64 = 0,
+    pub critic: Option<i64> = .None,
+    pub community: Option<i64> = .None,
+    pub score: Option<i64> = .None,
     pub description: str = "",
+    pub prose: Vec<Prose> = [],
+    pub notes: str = "",
+    pub platform: str = "",
+    /// The other platforms, for "También en …".
     pub platforms: str = "",
     pub genres: str = "",
     pub developers: str = "",
     pub publishers: str = "",
-    pub tags: str = "",
+    pub series: str = "",
+    pub completion: str = "",
+    pub tags: Vec<str> = [],
+    pub features: Vec<str> = [],
+    pub categories: Vec<str> = [],
     pub directory: str = "",
     pub size: str = "",
-    pub links: str = "",
-    pub achievements: Vec<str> = [],
-    pub sessions: Vec<str> = [],
+    pub links: Vec<WebLink> = [],
+    pub awards: Vec<Award> = [],
+    pub awards_unlocked: u64 = 0,
+    pub days: Vec<DayTime> = [],
+    pub activity: Vec<Span> = [],
+    pub sessions: u64 = 0,
+    pub copies: i64 = 0,
+}
+
+priv const MONTHS: [str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+
+priv fn date_parts(iso: str) -> Option<(i32, u8, u8)> {
+    if iso.len() < 10 || iso.byte(4) != '-' || iso.byte(7) != '-' { return .None }
+    let year = (try std.num.parse_i64(iso[..4])).ok() ?? 0
+    let month = (try std.num.parse_i64(iso[5..7])).ok() ?? 0
+    let day = (try std.num.parse_i64(iso[8..10])).ok() ?? 0
+    if year < 1 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    .Some((year.to_i32(), month.to_u8(), day.to_u8()))
+}
+
+/// "2025-10-08T…" becomes "8 oct 2025"; a bare year or an unknown form stays as it is.
+pub fn short_date(iso: str) -> str {
+    let .Some((year, month, day)) = date_parts(iso) else { return iso.clone() }
+    "$day ${MONTHS[month.to_u64() - 1]} $year"
+}
+
+/// Days since 1970 for an ISO date, for relative labels and gap-free charts.
+pub fn day_number(iso: str) -> Option<i64> {
+    let .Some((year, month, day)) = date_parts(iso) else { return .None }
+    let .Some(m) = std.time.Month.check(month) else { return .None }
+    let .Some(d) = std.time.Day.check(day) else { return .None }
+    let .Ok(date) = try std.time.date(year, m, d) else { return .None }
+    .Some(std.time.days_from_civil(date))
+}
+
+/// "Hoy", "Ayer", "Hace 5 días", then the short date.
+pub fn relative_date(iso: str, today: str) -> str {
+    if iso.is_empty() { return "" }
+    if day_number(iso) is .Some(then) && day_number(today) is .Some(now) {
+        let gap = now - then
+        if gap == 0 { return "Hoy" }
+        if gap == 1 { return "Ayer" }
+        if gap > 1 && gap < 7 { return "Hace $gap días" }
+    }
+    short_date(iso)
+}
+
+/// Groups played days on a calendar without gaps: days, then weeks, months or years as the
+/// history grows. Bars per played day would hide the months nobody played.
+pub fn activity_spans(days: Vec<DayTime>) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let first: i64 = 0
+    let last: i64 = -1
+    for day in days {
+        let .Some(n) = day_number(day.date) else { continue }
+        if last < first { first = n }
+        first = std.num.min(first, n)
+        last = std.num.max(last, n)
+    }
+    if last < first { return spans }
+    let start = std.time.civil_from_days(first)
+    let months = month_index(last) - month_index(first) + 1
+    let step: i64 = if last - first < 31 { 1 } else { 7 }
+    let by_day = last - first < 217
+    let by_month = months <= 48
+    let count = if by_day { (last - first) / step + 1 } else if by_month { months } else { (month_index(last) / 12) - (month_index(first) / 12) + 1 }
+    for i in 0..count {
+        if by_day {
+            let label = civil_label(first + i * step)
+            spans.push(Span { label: if step == 7 { "Semana del $label" } else { label.clone() }, tick: if i == 0 || i == count - 1 { label } else { "" } })
+        } else if by_month {
+            let m = month_index(first) + i
+            let name = MONTHS[(m % 12).to_u64()]
+            spans.push(Span { label: "$name ${m / 12}", tick: if i == 0 { "$name ${m / 12}" } else if m % 12 == 0 { "${m / 12}" } else { "" } })
+        } else {
+            let year = start.year.to_i64() + i
+            spans.push(Span { label: "$year", tick: "$year" })
+        }
+    }
+    for day in days {
+        let .Some(n) = day_number(day.date) else { continue }
+        let at = if by_day { (n - first) / step } else if by_month { month_index(n) - month_index(first) } else { month_index(n) / 12 - month_index(first) / 12 }
+        spans[at.to_u64()].seconds += day.seconds
+    }
+    spans
+}
+
+priv fn month_index(day: i64) -> i64 {
+    let date = std.time.civil_from_days(day)
+    date.year.to_i64() * 12 + date.month.to_i64() - 1
+}
+
+priv fn civil_label(day: i64) -> str {
+    let date = std.time.civil_from_days(day)
+    "${date.day.to_i64()} ${MONTHS[(date.month.to_i64() - 1).to_u64()]} ${date.year}"
+}
+
+/// Imported tags carry their source's filing prefix ("Fantasy Creatures: Dragons"). People read the
+/// value. Tags other tools leave for themselves ("[Ludusavi] …") are not shown.
+pub fn tag_label(raw: str) -> str {
+    if raw.starts_with("[") { return "" }
+    (raw.split_once(": ") ?? std.text.Pair { before: "", after: raw.clone() }).after
+}
+
+/// Genres are often filed with an emoji in front. Set large in the serif they read as noise, so the
+/// details page shows the word alone; filters keep the name exactly as filed.
+pub fn word_label(raw: str) -> str {
+    let out = ""
+    for ch in raw.chars() {
+        if out.is_empty() && !std.text.is_alphanumeric(ch) { continue }
+        out.push_char(ch)
+    }
+    if out.is_empty() { raw.clone() } else { out }
+}
+
+/// Playnite users number platforms to order them ("1. PC (Windows)"); the number is not the name.
+pub fn platform_label(raw: str) -> str {
+    let pair = raw.split_once(". ") ?? std.text.Pair { before: "", after: raw.clone() }
+    if pair.before.len() == 1 { pair.after } else { raw.clone() }
+}
+
+pub fn file_size(bytes: i64) -> str {
+    if bytes <= 0 { return "" }
+    let gib = bytes.to_f64() / 1073741824.0
+    if gib >= 100.0 { return "${(gib + 0.5).to_u64()} GB" }
+    if gib < 1.0 { return "${bytes / 1048576} MB" }
+    let tenths = (gib * 10.0 + 0.5).to_u64()
+    "${tenths / 10},${tenths % 10} GB"
+}
+
+/// "119 h", "45 min": the compact form for lists, cards and chart axes.
+pub fn short_duration(seconds: i64) -> str {
+    if seconds <= 0 { return "Sin jugar" }
+    if seconds < 3600 { return "${std.num.max(1, seconds / 60)} min" }
+    "${(seconds + 1800) / 3600} h"
+}
+
+/// Store descriptions arrive as HTML. Keep their paragraphs, headings and bullets;
+/// drop images, styles and scripts. Bounded, so a hostile page cannot flood layout.
+pub fn html_prose(html: str) -> Vec<Prose> {
+    let blocks: Vec<Prose> = []
+    let kind: ProseKind = .Body
+    let text = ""
+    let start: u64 = 0
+    // Some descriptions are plain text in one tag. Without <br>, their line breaks are the layout.
+    let plain = !html.contains("<br") && !html.contains("<BR")
+    while blocks.len() < 160 {
+        let open = html.find_from("<", start) ?? html.len()
+        text.push(html[start..open])
+        if open == html.len() { break }
+        let close = html.find_from(">", open) ?? html.len()
+        if close == html.len() { break }
+        let tag = html[open + 1..close].clone().ascii_lower_str()
+        start = close + 1
+        let name = (tag.strip_prefix("/") ?? tag.clone())
+        let heading = name.len() == 2 && name.starts_with("h") && name.byte(1) >= '1' && name.byte(1) <= '6'
+        if !heading && !(name == "p" || name.starts_with("p ") || name.starts_with("br") || name.starts_with("li") || name == "ul" || name == "ol" || name == "div") { continue }
+        push_prose(mut blocks, kind, text, plain)
+        text = ""
+        kind = if tag.starts_with("/") { .Body } else if heading { .Heading } else if name.starts_with("li") { .Bullet } else if name.starts_with("br") { kind } else { .Body }
+    }
+    push_prose(mut blocks, kind, text, plain)
+    blocks
+}
+
+priv fn push_prose(mut blocks: Vec<Prose>, kind: ProseKind, raw: str, plain: bool) {
+    if plain && kind == .Body {
+        for line in raw.replace("\r", "").split("\n") { push_line(mut blocks, kind, line) }
+    } else { push_line(mut blocks, kind, raw) }
+}
+
+priv fn push_line(mut blocks: Vec<Prose>, kind: ProseKind, raw: str) {
+    let text = unescape_html_text(raw)
+    if text.is_empty() { return }
+    if kind != .Body { return blocks.push(Prose { kind, text }) }
+    for mark in ["• ", "- ", "* "] {
+        if text.starts_with(mark) { return blocks.push(Prose { kind: .Bullet, text: (text.strip_prefix(mark) ?? text.clone()).trim() }) }
+    }
+    // A short line in capitals is how plain text writes a heading.
+    let caps = text.len() > 5 && text.len() < 64 && std.text.upper(text) == text && std.text.lower(text) != text
+    blocks.push(Prose { kind: if caps { .Heading } else { .Body }, text })
+}
+
+test "store descriptions keep paragraphs, headings and bullets" {
+    let prose = html_prose("<h1>Baldur&#39;s Gate</h1><p>One <b>two</b><br/>three<img src='x'></p><ul><li>First</li><li>Second</li></ul>")
+    assert prose.len() == 5
+    assert prose[0].kind == .Heading && prose[0].text == "Baldur's Gate"
+    assert prose[1].text == "One two" && prose[2].text == "three" && prose[2].kind == .Body
+    assert prose[3].kind == .Bullet && prose[4].text == "Second"
+    assert html_prose("plain").len() == 1 && html_prose("").is_empty() && html_prose("a < b").len() == 1
+    let typed = html_prose("<p>\r\nOne line.\n\nHOIST THE COLORS\nTwo.\n• First\n• Second</p>")
+    assert typed.len() == 5 && typed[1].kind == .Heading && typed[2].text == "Two." && typed[3].kind == .Bullet && typed[4].text == "Second"
+    assert html_prose("Wrapped\nsource<br>next")[0].text == "Wrapped source"
+}
+
+test "dates, sizes and durations read naturally" {
+    assert short_date("2025-10-08T12:17:37Z") == "8 oct 2025" && short_date("2023") == "2023" && short_date("2023-13-01") == "2023-13-01"
+    assert relative_date("2026-12-27T01:00:00Z", "2026-12-27") == "Hoy" && relative_date("2026-12-26", "2026-12-27") == "Ayer"
+    assert relative_date("2026-12-22", "2026-12-27") == "Hace 5 días" && relative_date("2026-12-01", "2026-12-27") == "1 dic 2026"
+    assert file_size(72117911552) == "67,2 GB" && file_size(0) == "" && file_size(5242880) == "5 MB"
+    assert short_duration(428760) == "119 h" && short_duration(59) == "1 min" && short_duration(0) == "Sin jugar"
+}
+
+test "activity keeps empty calendar periods and picks a readable step" {
+    let near = activity_spans([DayTime { date: "2025-10-01", seconds: 60 }, DayTime { date: "2025-10-04", seconds: 30 }])
+    assert near.len() == 4 && near[0].label == "1 oct 2025" && near[1].seconds == 0 && near[3].seconds == 30 && near[3].tick == "4 oct 2025"
+    let weeks = activity_spans([DayTime { date: "2025-01-01", seconds: 1 }, DayTime { date: "2025-01-07", seconds: 2 }, DayTime { date: "2025-03-01", seconds: 4 }])
+    assert weeks.len() == 9 && weeks[0].seconds == 3 && weeks[8].seconds == 4 && weeks[1].label == "Semana del 8 ene 2025"
+    let months = activity_spans([DayTime { date: "2023-09-05", seconds: 5 }, DayTime { date: "bad", seconds: 9 }, DayTime { date: "2025-10-08", seconds: 7 }])
+    assert months.len() == 26 && months[0].label == "sep 2023" && months[4].tick == "2024" && months[25].seconds == 7
+    let years = activity_spans([DayTime { date: "2012-05-01", seconds: 5 }, DayTime { date: "2024-01-01", seconds: 6 }])
+    assert years.len() == 13 && years[12].label == "2024" && years[12].seconds == 6
+    assert activity_spans([]).is_empty() && activity_spans([DayTime { date: "x", seconds: 1 }]).is_empty()
+}
+
+test "tags and platforms lose their filing prefixes" {
+    assert tag_label("Fantasy Creatures: Dragons") == "Dragons" && tag_label("Co-op") == "Co-op" && tag_label("[Ludusavi] Backed up") == ""
+    assert platform_label("1. PC (Windows)") == "PC (Windows)" && platform_label("Nintendo Wii") == "Nintendo Wii" && platform_label("z. 3DO") == "3DO"
+    assert word_label("🕹️ Arcade") == "Arcade" && word_label("RPG") == "RPG" && word_label("★") == "★"
 }
 
 test "normalize imported store identifiers and markup without exposing unknown UUIDs" {

@@ -12,6 +12,7 @@ base='C:\Users\Alberto\playcaddy-build'
 fbase='C:/Users/Alberto/playcaddy-build'
 data=${PLAYCADDY_WIN_DATA:-'C:\Users\Alberto\playcaddy-spike0\real-import-test'}
 mode=${1:?build|shot|again}
+profile=${PLAYCADDY_UI_PROFILE:-release}   # dev builds faster; judge speed and memory on release only
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/playcaddy-win-ui.lock"
 flock -w 1800 9 || { echo "Windows build slot busy for 30 min" >&2; exit 75; }
 
@@ -33,7 +34,7 @@ Set-Location '$base\repo'
 \$ErrorActionPreference = 'Continue'
 \$t = Get-Date
 Remove-Item '$base\playcaddy-ui.exe' -Force -ErrorAction SilentlyContinue
-& \$blood --db '$base\blood-store' build --frozen --release playcaddy.gui.main -o '$base\playcaddy-ui.exe' 2>&1 | Out-String -Width 220 | Write-Output
+& \$blood --db '$base\blood-store' build --frozen --$profile playcaddy.gui.main -o '$base\playcaddy-ui.exe' 2>&1 | Out-String -Width 220 | Write-Output
 if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
 Write-Output ("BUILD_OK {0:N1}s" -f ((Get-Date) - \$t).TotalSeconds)
 PS
@@ -50,9 +51,15 @@ Get-ChildItem \$out -Filter *.png -ErrorAction SilentlyContinue | Remove-Item -F
 Set-Location '$base\repo'
 \$p = Start-Process '$base\playcaddy-ui.exe' -ArgumentList '--data-dir "$data" --capture "$base\ui-shots" ${PLAYCADDY_UI_ARGS:-}' -NoNewWindow -PassThru -RedirectStandardOutput "\$out\out.txt" -RedirectStandardError "\$out\err.txt"
 \$null = \$p.Handle
-if (-not \$p.WaitForExit(240000)) { \$p.Kill(); Write-Output 'CAPTURE_TIMEOUT' }
+\$peak = 0; \$last = 0; \$end = (Get-Date).AddSeconds(240)
+while (-not \$p.WaitForExit(250)) {
+  \$c = Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess=\$(\$p.Id)" -ErrorAction SilentlyContinue
+  if (\$c -and \$c.WorkingSetPrivate -gt \$peak) { \$peak = \$c.WorkingSetPrivate }
+  if (\$c) { \$last = \$c.WorkingSetPrivate }
+  if ((Get-Date) -gt \$end) { \$p.Kill(); Write-Output 'CAPTURE_TIMEOUT'; break }
+}
 Get-Content "\$out\out.txt", "\$out\err.txt"
-Write-Output "CAPTURE_EXIT \$(\$p.ExitCode) peak_mb=\$([math]::Round(\$p.PeakWorkingSet64/1MB))"
+Write-Output "CAPTURE_EXIT \$(\$p.ExitCode) private_mb peak=\$([math]::Round(\$peak/1MB)) last=\$([math]::Round(\$last/1MB))"
 Remove-Item "\$out\shots.tar" -ErrorAction SilentlyContinue
 if (Get-ChildItem \$out -Filter *.png) { tar -cf "\$out\shots.tar" -C \$out --exclude=*.tar --exclude=*.txt . }
 PS
