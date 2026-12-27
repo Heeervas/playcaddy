@@ -1,0 +1,137 @@
+namespace playcaddy.integration
+
+/// Replace only the OS launch. The planner, session clock, SQL and queue are real.
+priv layer Game: playcaddy.app.GameHost {
+    fn start(plan: playcaddy.launch.LaunchPlan) fails { playcaddy.app.AppError } {
+        if plan.target != (.Executable { program: "D:/Games/Nova/Game.exe", args: ["--play"], working_dir: "D:/Games/Nova" }) {
+            fail playcaddy.app.AppError.Launch
+        }
+    }
+    fn exited() -> bool { true }
+}
+
+priv fn seed() needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("profile")?
+    let db = playcaddy.db.Database.open_file("profile/playcaddy.sqlite")?
+    defer playcaddy.db.Database.close(move db)
+    let id = playcaddy.db.insert_game(mut db, sample())?
+    playcaddy.db.upsert_game_action(mut db, playcaddy.db.GameActionRecord {
+        game_id: id, origin: "playnite", ordinal: 0, name: "Play", action_type: "file",
+        path: "{InstallDir}/Game.exe", arguments: "--play", working_dir: "{InstallDir}", is_play_action: true, raw_json: "{}",
+    })?
+    let _ = playcaddy.db.upsert_media(mut db, playcaddy.db.MediaRecord {
+        id: 0, owner_guid: "legacy-nova", game_id: .Some(id), role: "cover", storage: "file",
+        location: "library/nova.png", byte_size: .None, origin: "playnite",
+    })?
+    let _ = playcaddy.db.insert_session(mut db, playcaddy.model.SessionRecord {
+        id: 0, game_id: id, origin: "gameactivity", external_key: "imported", duration_s: 3600,
+        started_at: "1969-12-30T00:00:00Z",
+    })?
+}
+
+@tag("db_native")
+test "crashed background claim recovers, pauses for a validated launch and resumes without double-counting history" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Null, Game } {
+        seed()?
+        {
+            let raw = bsqlite.Database.open_rw("profile/playcaddy.sqlite")?
+            defer bsqlite.Database.close(move raw)
+            let id = playcaddy.jobs.enqueue(mut raw, playcaddy.jobs.Request { plugin_id: "art", kind: "covers", priority: .Background }, 0)?
+            let q = playcaddy.jobs.Queue.new(1, 1)?
+            let .Some(claim) = q.claim(mut raw, 0, 0)? else { fail NotFound {} }
+            assert claim.job.id == id && claim.job.status == .Running
+        }
+        let app = playcaddy.app.AppRuntime.open("profile", playcaddy.app.Startup {}, "locales")?
+        assert app.drawer.header().queued == 1 && !app.drawer.is_open()
+        playcaddy.app.handle_deep_link(mut app, playcaddy.app.parse_deep_link("playcaddy://launch/legacy-nova"))?
+        assert app.tracker.state == .Running && !app.tracker.can_request_focus()
+        assert (try playcaddy.app.handle_deep_link(mut app, .LaunchGame("7"))).err() == .Some(.Busy)
+        {
+            let raw = bsqlite.Database.open_rw("profile/playcaddy.sqlite")?
+            defer bsqlite.Database.close(move raw)
+            assert app.queue.snapshot(mut raw)?[0].status == .Paused
+            assert app.queue.claim(mut raw, 0, 0)?.is_none()
+        }
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 67_000_000_000 })
+        app.pump()?
+        app.pump()?
+        assert app.tracker.state == .Idle && app.games[0].effective_playtime_s == 7267
+        {
+            let raw = bsqlite.Database.open_rw("profile/playcaddy.sqlite")?
+            defer bsqlite.Database.close(move raw)
+            let .Some(next) = app.queue.claim(mut raw, std.time.wall_ns(), std.sys.Clock.now())? else { fail NotFound {} }
+            assert next.job.attempts == 2
+        }
+        let db = playcaddy.db.Database.open_file("profile/playcaddy.sqlite")?
+        defer playcaddy.db.Database.close(move db)
+        let stats = playcaddy.sessions.game_playtime_breakdown(mut db, 7)?
+        assert stats.imported_session_history_s == 3600 && stats.native_session_count == 1
+        assert stats.effective_playtime_s == 7267 && stats.native_playtime_s == 67
+        let published = playcaddy.ipc.load_projection("profile/flow.json")?
+        assert published[0].effective_playtime_s == stats.effective_playtime_s
+    }
+}
+
+@tag("db_native")
+test "Flow favorite republishes a resolved cover, survives restart and routes details and fullscreen by ID" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Game } {
+        seed()?
+        let app = playcaddy.app.AppRuntime.open("profile", playcaddy.app.Startup {}, "locales")?
+        let query = playcaddy.ipc.parse_flow_query("pc !installed !fav sky")
+        assert playcaddy.ipc.search(app.games, query, 10).is_empty()
+        let link = playcaddy.ipc.Action.ToggleFavorite.link(7)
+        playcaddy.app.handle_deep_link(mut app, playcaddy.app.parse_deep_link(link))?
+        let published = playcaddy.ipc.load_projection("profile/flow.json")?
+        let hits = playcaddy.ipc.search(published, query, 10)
+        assert hits.len() == 1 && hits[0].game_id == 7 && hits[0].icon == playcaddy.media.resolve_media("profile", "library/nova.png")?
+        let restarted = playcaddy.app.AppRuntime.open("profile", playcaddy.app.Startup {}, "locales")?
+        assert restarted.games == published
+        playcaddy.app.handle_deep_link(mut restarted, .OpenFullscreen("7"))?
+        assert restarted.selection == .Some(7) && restarted.theme.meta.id == "aniki-remake"
+        playcaddy.app.handle_deep_link(mut restarted, .OpenDetails("legacy-nova"))?
+        assert restarted.details && restarted.theme.meta.id == "customnovax"
+        assert (try playcaddy.app.handle_deep_link(mut restarted, .ToggleFavorite("missing"))).err() == .Some(.InvalidAction)
+        assert playcaddy.ipc.load_projection("profile/flow.json")? == published
+    }
+}
+
+priv layer RejectGame: playcaddy.app.GameHost {
+    fn start(_plan: playcaddy.launch.LaunchPlan) fails { playcaddy.app.AppError } { fail playcaddy.app.AppError.Launch }
+    fn exited() -> bool { true }
+}
+
+@tag("db_native")
+test "failed launch rolls back gameplay; background progress stays passive and auth goes only to the active broker" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Null, RejectGame } {
+        seed()?
+        let app = playcaddy.app.AppRuntime.open("profile", playcaddy.app.Startup {}, "locales")?
+        std.sys.Fs.make_dir_all("plugins/art")?
+        std.sys.write_text("plugins/art/plugin.toml", PACKAGE)?
+        assert (try app.invoke("art", "undeclared", .Some(7))).err() == .Some(.Plugin)
+        app.invoke("art", "art.refresh", .Some(7))?
+        assert (try playcaddy.app.handle_deep_link(mut app, .LaunchGame("7"))).err() == .Some(.Launch)
+        assert app.tracker.state == .Idle && app.drawer.header().queued == 1
+        {
+            let raw = bsqlite.Database.open_rw("profile/playcaddy.sqlite")?
+            defer bsqlite.Database.close(move raw)
+            let .Some(action) = app.queue.claim(mut raw, 0, 0)? else { fail NotFound {} }
+            assert action.plugin_id == "art" && action.job.kind == "action.invoke"
+            playcaddy.jobs.report_progress(mut raw, action.job, 1, 4, "Artwork", 0)?
+            let _ = playcaddy.jobs.enqueue(mut raw, playcaddy.jobs.Request { plugin_id: "art", kind: "covers", priority: .Background }, 0)?
+            assert app.queue.claim(mut raw, 0, 0)?.is_some()
+        }
+        app.pump()?
+        assert !app.drawer.is_open() && app.drawer.header().active == 2
+        let slot = playcaddy.components.compose_slot("activity.entries", app.activity())
+        assert slot.items.len() == 2 && slot.rejected.is_empty()
+        let provider = "store"
+        let nonce = "0123456789abcdefghijklm"
+        app.broker.begin(playcaddy.auth.Login { provider: provider.clone(), state: nonce.clone(), expires_at_s: 200,
+            challenge: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+            verifier: std.Redacted.new("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq") }, 0)?
+        let link = playcaddy.app.parse_deep_link("playcaddy://auth/$provider?state=$nonce&code=x%2By")
+        playcaddy.app.handle_deep_link(mut app, link)?
+        assert app.exchange is .Some(grant) && grant.provider == provider && grant.code.expose() == "x+y"
+        assert (try playcaddy.app.handle_deep_link(mut app, link)).err() == .Some(.Auth)
+    }
+}

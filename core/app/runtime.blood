@@ -1,0 +1,188 @@
+namespace playcaddy.app
+
+/// Categories only: no credential, argv or callback payload in diagnostics.
+@derive(Copy, Eq, Show)
+pub enum AppError { Database, Projection, Locale, Theme, Jobs, InvalidAction, Busy, Launch, Session, Auth, Plugin, Inbox }
+
+/// One owner under dispatch's profile lock. The repository seals its bsqlite
+/// handle, so jobs and repository operations use disjoint connection lifetimes.
+pub struct AppRuntime {
+    pub root: str,
+    pub plugins_dir: str = "plugins",
+    pub locale: playcaddy.model.LocaleCode,
+    pub catalog: playcaddy.locales.LocaleCatalog,
+    pub theme: playcaddy.theme_engine.ThemeDocument,
+    pub games: Vec<playcaddy.model.GameSummary>,
+    pub backdrops: Map<i64, str> = [],
+    pub trailers: Map<i64, str> = [],
+    pub selection: Option<i64> = .None,
+    pub details: bool = false,
+    pub revision: u64 = 0,
+    pub drawer: playcaddy.activity_drawer.ActivityDrawerState,
+    pub broker: playcaddy.auth.Broker,
+    pub exchange: Option<playcaddy.auth.Exchange> = .None,
+    pub tracker: playcaddy.launch.LaunchTracker,
+    pub queue: playcaddy.jobs.Queue,
+    priv active: Option<playcaddy.sessions.ActiveSession> = .None,
+    priv projection_dirty: bool = true,
+    priv next_progress: u64 = 0,
+    priv stopped_s: Option<i64> = .None,
+}
+
+priv fn repository(root: str) -> playcaddy.db.Database needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    playcaddy.db.Database.open_file(std.path.join(root, "playcaddy.sqlite")) catch { _ => fail AppError.Database }
+}
+
+priv fn raw_connection(root: str) -> bsqlite.Database needs { std.sys.Fs } fails { AppError } {
+    bsqlite.Database.open_rw(std.path.join(root, "playcaddy.sqlite")) catch { _ => fail AppError.Database }
+}
+
+priv fn library(root: str) -> Vec<playcaddy.model.GameSummary> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = repository(root)?
+    defer playcaddy.db.Database.close(move db)
+    let filter = playcaddy.model.GameFilter.default()
+    filter.limit = std.u64.MAX
+    let rows = playcaddy.library.query_games(mut db, filter) catch { _ => fail AppError.Database }
+    for row in mut rows {
+        row.cover_path = playcaddy.media.resolve_media(root, row.cover_path) ?? ""
+    }
+    rows
+}
+
+/// Batch supplemental media instead of fetching a full record per grid cell.
+priv fn recover(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let _ = playcaddy.jobs.recover_stale_running_jobs(mut db, std.time.wall_ns()) catch { _ => fail AppError.Jobs }
+    read_jobs(mut app, mut db)?
+    let media = db.query("SELECT game_id,role,location FROM media WHERE game_id IS NOT NULL AND storage='file' AND role IN ('background','microtrailer') ORDER BY id") catch { _ => fail AppError.Database }
+    for row in media.rows {
+        let .Some(id) = row.vals[0].as_i64() else { continue }
+        let .Some(location) = row.vals[2].as_str() else { continue }
+        let path = playcaddy.media.resolve_media(app.root, location) catch { playcaddy.media.UnsafePath {} => continue }
+        if row.vals[1].as_str() == .Some("background") {
+            if !app.backdrops.contains(id) { app.backdrops.insert(id, move path) }
+        } else if !app.trailers.contains(id) {
+            app.trailers.insert(id, move path)
+        }
+    }
+}
+
+pub fn AppRuntime.open(root: str, request: Startup, locale_dir: str) -> AppRuntime needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let app = AppRuntime {
+        root: root.clone(), locale: request.locale,
+        catalog: playcaddy.locales.LocaleCatalog.load(locale_dir) catch { _ => fail AppError.Locale },
+        theme: playcaddy.theme_engine.builtin_theme(request.mode) catch { _ => fail AppError.Theme },
+        games: library(root)?, drawer: playcaddy.activity_drawer.ActivityDrawerState.new(),
+        broker: playcaddy.auth.Broker.new(), tracker: playcaddy.launch.LaunchTracker.new(),
+        queue: playcaddy.jobs.Queue.new(4, 4) catch { _ => fail AppError.Jobs },
+    }
+    recover(mut app)?
+    app.publish()?
+    app
+}
+
+/// Never replay a committed toggle or session just to repair derived data.
+pub fn AppRuntime.publish(mut app: AppRuntime) needs { std.sys.Fs } fails { AppError } {
+    if !app.projection_dirty { return }
+    playcaddy.ipc.publish_projection(std.path.join(app.root, "flow.json"), app.games) catch { _ => fail AppError.Projection }
+    app.projection_dirty = false
+}
+
+pub fn AppRuntime.set_mode(mut app: AppRuntime, mode: playcaddy.model.ThemeMode) fails { AppError } {
+    if app.theme.meta.mode != mode {
+        app.theme = playcaddy.theme_engine.builtin_theme(mode) catch { _ => fail AppError.Theme }
+    }
+}
+
+priv fn game_index(app: AppRuntime, target: str) -> u64 fails { AppError } {
+    if !valid_id(target, false) { fail AppError.InvalidAction }
+    let id = std.num.parse_i64(target) ?? 0
+    for i in 0..app.games.len() {
+        let row = app.games[i]
+        if (id > 0 && row.id == id) || (id == 0 && row.legacy_guid == target) { return i }
+    }
+    fail AppError.InvalidAction
+}
+
+pub fn handle_deep_link(mut app: AppRuntime, action: playcaddy.model.DeepLinkAction)
+    needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
+    match action {
+        .Invalid(_) => fail AppError.InvalidAction,
+        .AuthCallback { provider, query } => {
+            let url = "playcaddy://auth/$provider?$query"
+            let grant = app.broker.consume(url, std.time.wall_ns() / 1_000_000_000) catch { _ => fail AppError.Auth }
+            app.exchange = .Some(move grant)
+        },
+        .OpenDetails(target) | .OpenFullscreen(target) => {
+            let i = game_index(app, target)?
+            let details = action is .OpenDetails(_)
+            app.set_mode(if details { .Desktop } else { .Fullscreen })?
+            app.selection = .Some(app.games[i].id)
+            app.details = details
+        },
+        .ToggleFavorite(target) => {
+            let i = game_index(app, target)?
+            let db = repository(app.root)?
+            defer playcaddy.db.Database.close(move db)
+            let favorite = playcaddy.library.toggle_favorite(mut db, app.games[i].id) catch { _ => fail AppError.Database }
+            app.games[i].is_favorite = favorite
+            app.revision += 1
+            app.projection_dirty = true
+            app.publish()?
+        },
+        .LaunchGame(target) => {
+            let i = game_index(app, target)?
+            let id = app.games[i].id
+            begin_game(mut app, id)?
+        },
+    }
+}
+
+priv fn begin_game(mut app: AppRuntime, id: i64) needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
+    if app.active.is_some() { fail AppError.Busy }
+    let db = repository(app.root)?
+    defer playcaddy.db.Database.close(move db)
+    let plan = playcaddy.launch.plan_launch(mut db, id, .None) catch { _ => fail AppError.Launch }
+    let session = playcaddy.sessions.start_session(mut db, id) catch { _ => fail AppError.Session }
+    app.tracker.begin_launch(plan, session.started_mono_ns.to_i64()) catch { _ => fail AppError.Launch }
+    app.queue.pause_background_for_game()
+    app.next_progress = 0
+    errdefer {
+        app.tracker.abort_launch()
+        app.queue.resume_background_after_game()
+    }
+    GameHost.start(plan)?
+    app.tracker.mark_running() catch { _ => fail AppError.Launch }
+    app.active = .Some(move session)
+}
+
+/// Freeze elapsed time on the first exit observation even if persistence fails.
+pub fn AppRuntime.finish_game(mut app: AppRuntime) needs { std.sys.Clock, std.sys.Fs } fails { AppError } {
+    let .Some(session) = app.active.clone() else { return }
+    if app.stopped_s.is_none() {
+        app.stopped_s = .Some(playcaddy.sessions.compute_elapsed_seconds(session.started_mono_ns, std.sys.Clock.now()))
+        app.queue.resume_background_after_game()
+        app.next_progress = 0
+        app.tracker.mark_exiting() catch { _ => fail AppError.Launch }
+    }
+    let db = repository(app.root)?
+    defer playcaddy.db.Database.close(move db)
+    let now = playcaddy.db.now_rfc3339()
+    let duration = app.stopped_s ?? 0
+    let _ = playcaddy.sessions.finish_session_with_duration(mut db, session, duration, now) catch { _ => fail AppError.Session }
+    app.active = .None
+    app.stopped_s = .None
+    let _ = app.tracker.complete_exit(true) catch { _ => fail AppError.Launch }
+    let game = playcaddy.db.get_game(mut db, session.game_id) catch { _ => fail AppError.Database }
+    for row in mut app.games {
+        if row.id == game.id {
+            row.last_activity = now.clone()
+            row.effective_playtime_s = game.effective_playtime_s()
+            break
+        }
+    }
+    app.revision += 1
+    app.projection_dirty = true
+    app.publish()?
+}
