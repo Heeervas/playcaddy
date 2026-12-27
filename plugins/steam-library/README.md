@@ -26,9 +26,9 @@ carries `has_more` and `next_offset`.
 
 | Measured with `tests/stress_pages.lua` | Steps, worst page |
 | --- | --- |
-| 60 titles, 72 KB reply with long escaped notes | 428,916 |
-| 200 titles, 78 KB reply, first sync | 443,149 |
-| 200 titles, 78 KB reply, every fingerprint stale | 466,623 |
+| 60 titles, 73 KB reply with long escaped notes | 431,092 |
+| 200 titles, 78 KB reply, first sync | 443,337 |
+| 200 titles, 78 KB reply, every fingerprint stale | 467,068 |
 
 - A `GetOwnedGames` reply over 84,000 bytes (about 210 titles) is refused with an
   error, because reading it would exhaust the budget and abort the call.

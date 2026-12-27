@@ -27,7 +27,7 @@ lists of 50 entries. After 20,000 bytes of replies, the remaining lists (or the
 remaining games of a batch) go to a job, and the result says how many in `deferred`.
 A request that carries its own `api_key` cannot be queued, because a key never goes
 into the job table: it does everything in one call, and three full lists exceed the
-budget. Store the key in `kv` instead. One list of 120 entries (78 KB) costs 470,289
+budget. Store the key in `kv` instead. One list of 120 entries (78 KB) costs 472,696
 steps.
 
 ## Tests
