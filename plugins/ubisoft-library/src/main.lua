@@ -1,6 +1,14 @@
 -- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local null = {}
+local null, empty_array = {}, {}
 local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+
+-- Build the substitution table once, not once per escaped byte.
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
+    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do
+    local c = string.char(i)
+    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
+end
 
 local function utf8(n)
     local function tail(x) return 128 + math.floor(x) % 64 end
@@ -78,6 +86,8 @@ local function decode(s)
                 end
             end
             pos = pos + 1
+            -- Preserve [] versus {} for both JSON text and embedded records.
+            if c == '[' and #result == 0 then return empty_array end
             return result
         end
         local token = assert(s:match('^[%w%.%+%-]+', pos))
@@ -104,9 +114,7 @@ local function encode(v)
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
         if not v:find('["\\%c]') then return '"' .. v .. '"' end
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
     if #v > 0 then
@@ -205,7 +213,7 @@ local function store_id(v)
     if valid_id(v) then return encode(v) end
     if type(v) ~= 'string' or #v > 64 then return nil end
     if v:match('^[1-9]%d*$') then return v end
-    if v:match('^[A-Za-z0-9][A-Za-z0-9_%-]*$') and v:find('[A-Za-z]') then return v:lower() end
+    if v:match('^[A-Za-z0-9][A-Za-z0-9_%-]*$') and not v:match('^%d+$') then return v:lower() end
 end
 
 -- A configuration can link an account space to a numeric Connect launch ID.
@@ -244,7 +252,7 @@ local function add_records(doc, groups, items, aliases)
         end
         return true
     end
-    if #doc > 0 then return list(doc) end
+    if doc == empty_array or #doc > 0 then return list(doc) end
     local found = false
     for _, key in ipairs(groups) do
         if doc[key] ~= nil then
@@ -373,7 +381,8 @@ local function invoke_context(p, id)
     local request = valid_id(p.request_id) and p.request_id or text(p.request_id) or text(p.idempotency_key)
     if not request then return failure('missing_request_id') end
     local uri = play_uri(id)
-    local key = plugin .. ':play:' .. encode({request, uri})
+    local token = type(request) == 'number' and string.format('%.0f', request) or request
+    local key = table.concat({plugin, 'play', type(request), #token, token, uri}, ':')
     if not rpc('launch.request', {plugin_id = plugin, action_type = 'url', path = uri,
         idempotency_key = key}) then return failure('launch_failed') end
     return '{"ok":true}'

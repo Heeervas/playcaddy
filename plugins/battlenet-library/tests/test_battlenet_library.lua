@@ -72,6 +72,13 @@ test('web-only proposals never overwrite local state, even with misleading field
     assert(row.actions[1].path == 'battlenet://Pro' and row.actions[1].is_play_action)
 end)
 
+test('empty record arrays succeed but empty objects fail for both sources', function()
+    assert(#scan({files = {{content = ' [ ] '}}}) == 0)
+    assert(#web_page({web_json = '[]'}) == 0)
+    assert(scan({files = {{content = '{}'}}}) == nil)
+    assert(web_page({web_json = '{}'}) == nil)
+end)
+
 test('broken file discards partial install data but still reports successful account writes', function()
     replies['fs.read'] = encode({files = {{content = {productCode = 'Pro', installPath = 'D:/Test'}},
         {content = '{broken'}}})
@@ -117,7 +124,7 @@ test('launch uses only a safe canonical identifier, exact store and per-click ke
     local ui = decode(ui_resolve('{"slot":"game.context_actions","source":"battlenet","store_game_id":"Pro"}'))
     local action = ui.payload.actions[1]
     local p = action.params
-    p.action, p.request_id, p.path = action.id, 'click:1', 'file:///other'
+    p.action, p.request_id, p.path = action.id, 'click:"1"', 'file:///other'
     assert(decode(action_invoke(encode(p))).ok)
     p.request_id = 'click:2'
     assert(decode(action_invoke(encode(p))).ok)
@@ -127,6 +134,7 @@ test('launch uses only a safe canonical identifier, exact store and per-click ke
     assert(not decode(action_invoke(encode(p))).ok)
     local launches = calls['launch.request']
     assert(#launches == 2 and launches[1].path == 'battlenet://Pro')
+    assert(launches[1].idempotency_key:find('click:"1"', 1, true))
     assert(launches[1].idempotency_key ~= launches[2].idempotency_key)
 end)
 

@@ -2,6 +2,14 @@
 local null = {}
 local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
 
+-- Build the substitution table once, not once per escaped byte.
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
+    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do
+    local c = string.char(i)
+    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
+end
+
 local function utf8(n)
     local function tail(x) return 128 + math.floor(x) % 64 end
     if n < 128 then return string.char(n) end
@@ -104,9 +112,7 @@ local function encode(v)
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
         if not v:find('["\\%c]') then return '"' .. v .. '"' end
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
     if #v > 0 then
@@ -207,12 +213,22 @@ end
 
 -- Accept complete, ordered time components only. A missing duration is not zero.
 local function duration(s)
-    if type(s) ~= 'string' or #s > 32 or #s <= 2 or s:sub(1, 2) ~= 'PT' then return nil end
-    local pos, total = 3, 0
-    for _, unit in ipairs({'H', 'M', 'S'}) do
-        local digits = s:match('^(%d+)' .. unit, pos)
-        if digits then pos = pos + #digits + 1 end
-        total = total * 60 + (tonumber(digits) or 0)
+    if type(s) ~= 'string' or #s > 32 or s:sub(1, 1) ~= 'P' then return nil end
+    local days = s:match('^P(%d+)D')
+    local pos = days and #days + 3 or 2
+    local total = (tonumber(days) or 0) * 86400.0
+    if s:sub(pos, pos) == 'T' then
+        if pos == #s then return nil end
+        pos = pos + 1
+        local time = 0.0
+        for _, unit in ipairs({'H', 'M', 'S'}) do
+            local digits = s:match('^(%d+)' .. unit, pos)
+            if digits then pos = pos + #digits + 1 end
+            time = time * 60 + (tonumber(digits) or 0)
+        end
+        total = total + time
+    elseif not days then
+        return nil
     end
     if pos == #s + 1 and total <= 9007199254740991 then return total end
 end
@@ -255,7 +271,9 @@ local function page(data, url, field, offset, online)
         return {}
     end
     if not record(response) then return nil end
-    local list = response[field] or response
+    local list = response[field]
+    if list == nil and response.totalItemCount == 0 then return {} end
+    if list == nil and (#response > 0 or next(response) == nil) then list = response end
     if not record(list) or (#list == 0 and next(list)) then return nil end
     local more = response.nextOffset
     if not valid_id(more) or more <= offset then more = nil end
@@ -337,10 +355,16 @@ function metadata_resolve(raw)
     return 'null'
 end
 
+-- Frame free text by byte length; IDs and platform tokens cannot contain ':'.
+local function frame(value)
+    local s = value or ''
+    return #s .. ':' .. s
+end
+
 local function propose(row, result)
-    row.idempotency_key = plugin .. ':game:v1:' .. encode({row.store_game_id, row.name or null,
-        row.platforms or null, row.playtime_baseline_s or null, row.last_activity or null,
-        row.cover_url or null, row.np_communication_id or null})
+    row.idempotency_key = table.concat({plugin, 'game', 'v1', row.store_game_id, frame(row.name),
+        row.platforms and table.concat(row.platforms, ',') or '', encode(row.playtime_baseline_s),
+        frame(row.last_activity), frame(row.cover_url), row.np_communication_id or ''}, ':')
     local reply = rpc('games.propose', row)
     if not reply then
         result.rejected = result.rejected + 1
@@ -348,7 +372,7 @@ local function propose(row, result)
     end
     result.proposed = result.proposed + 1
     if not row.cover_url or not record(reply) or not valid_id(reply.game_id) then return end
-    local key = plugin .. ':cover:' .. encode({reply.game_id, row.store_game_id, row.cover_url})
+    local key = table.concat({plugin, 'cover', encode(reply.game_id), row.store_game_id, frame(row.cover_url)}, ':')
     if not rpc('media.import', {game_id = reply.game_id, role = 'cover', url = row.cover_url,
         replace_policy = 'atomic_new_file', idempotency_key = key}) then
         result.media_failed = result.media_failed + 1

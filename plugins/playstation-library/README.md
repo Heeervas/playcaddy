@@ -33,10 +33,11 @@ offline. Example:
 - `games.propose` patches by plugin and store ID. Join only by `titleId` or an
   explicit `npCommunicationId` link on this page. Trophy-only records without
   a link use the communication ID. Never match by name or infer installation.
-- `platforms` maps PS3/PS4/PS5/Vita. `playDuration` accepts ordered whole hours,
-  minutes and seconds. `playtime_baseline_s` is a baseline, never added to or
-  substituted for native sessions. Missing/invalid times are omitted. Only
-  actual played timestamps populate `last_activity`, not trophy updates.
+- `platforms` maps PS3/PS4/PS5/Vita. `playDuration` accepts ordered whole days,
+  hours, minutes and seconds (e.g. `P1D`, `P1DT2H` or `PT30M`).
+  `playtime_baseline_s` is a baseline, never added to or substituted for native
+  sessions. Missing/invalid times are omitted. Only actual played timestamps
+  populate `last_activity`, not trophy updates.
 - Only HTTPS `image.api.playstation.com` images become `cover_url`. When
   `games.propose` returns a positive `game_id`, request `media.import` with
   role `cover` and atomic replacement. No inline image data.
@@ -56,7 +57,8 @@ require exact `playstation` or `playstation-library` provenance via `source`,
 
 ```sh
 cat src/main.lua tests/test_playstation_library.lua | lua5.1 -
+cat src/main.lua tests/test_playstation_page.lua | lua5.1 -
 ```
 
-The same chunk runs in Blood `pkg/lua` with synthetic responses. Live service
+Run each chunk separately in Blood `pkg/lua` with synthetic responses. Live service
 routes, account access and cover downloads are not verified. MIT; see [LICENSE](LICENSE).

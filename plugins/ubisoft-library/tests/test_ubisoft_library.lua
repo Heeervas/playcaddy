@@ -72,6 +72,13 @@ test('web-only proposals never overwrite local state, even with misleading field
     assert(row.actions[1].path == 'uplay://launch/42/0' and row.actions[1].is_play_action)
 end)
 
+test('empty record arrays succeed but empty objects fail for both sources', function()
+    assert(#scan({files = {{content = ' [ ] '}}}) == 0)
+    assert(#web_page({web_json = '[]'}, {}) == 0)
+    assert(scan({files = {{content = '{}'}}}) == nil)
+    assert(web_page({web_json = '{}'}, {}) == nil)
+end)
+
 test('broken file discards partial install data but still reports successful account writes', function()
     replies['fs.read'] = encode({files = {{content = {launchId = '42', installPath = 'D:/Test'}},
         {content = '{broken'}}})
@@ -117,7 +124,7 @@ test('launch uses only a safe canonical identifier, exact store and per-click ke
     local ui = decode(ui_resolve('{"slot":"game.context_actions","source":"ubisoft","store_game_id":"42"}'))
     local action = ui.payload.actions[1]
     local p = action.params
-    p.action, p.request_id, p.path = action.id, 'click:1', 'file:///other'
+    p.action, p.request_id, p.path = action.id, 'click:"1"', 'file:///other'
     assert(decode(action_invoke(encode(p))).ok)
     p.request_id = 'click:2'
     assert(decode(action_invoke(encode(p))).ok)
@@ -127,7 +134,17 @@ test('launch uses only a safe canonical identifier, exact store and per-click ke
     assert(not decode(action_invoke(encode(p))).ok)
     local launches = calls['launch.request']
     assert(#launches == 2 and launches[1].path == 'uplay://launch/42/0')
+    assert(launches[1].idempotency_key:find('click:"1"', 1, true))
     assert(launches[1].idempotency_key ~= launches[2].idempotency_key)
+end)
+
+test('numeric UUID spaces are valid but zero and padded decimal IDs are not', function()
+    local uuid = '12345678-1234-4234-8234-123456789012'
+    local function lookup(id)
+        return metadata_resolve('{"store_game_id":"' .. id .. '","web_json":[{"spaceId":"' .. id .. '"}]}')
+    end
+    assert(decode(lookup(uuid)).actions[1].path == 'uplay://launch/' .. uuid .. '/0')
+    for _, id in ipairs({'0', '00', '042'}) do assert(lookup(id) == 'null') end
 end)
 
 test('configurations link account spaces and separate numeric install manifests', function()

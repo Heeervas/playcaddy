@@ -95,7 +95,21 @@ test('ISO durations keep zero distinct from missing, malformed or out-of-order v
     end
     assert(read('PT0S') == 0 and read('PT123H') == 442800 and read('PT9M2S') == 542)
     assert(read('PT') == nil and read('PT1S2H') == nil and read('PT1Mfoo') == nil)
+    assert(read('P1DT2H') == 93600 and read('P1D') == 86400)
+    assert(duration('PT9007199254740991S') == 9007199254740991)
+    for _, bad in ipairs({'P', 'P1DT', 'pt1h', 'P1dT2H',
+        'P-1D', 'PT1.5S', 'PT9007199254740992S'}) do
+        assert(duration(bad) == nil, bad)
+    end
     assert(not next(calls))
+end)
+
+test('null title lists are empty only when the feed reports zero items', function()
+    local result = decode(library_sync([[{"played_json":{"titles":null,"totalItemCount":0},
+        "trophy_json":{"trophyTitles":null,"totalItemCount":0}}]]))
+    assert(result.ok and result.proposed == 0 and not calls['games.propose'])
+    local invalid = decode(library_sync('{"played_json":{"titles":null,"totalItemCount":1}}'))
+    assert(not invalid.ok and invalid.played_failed)
 end)
 
 test('one failed service leaves usable records; reject lookalike cover hosts', function()
