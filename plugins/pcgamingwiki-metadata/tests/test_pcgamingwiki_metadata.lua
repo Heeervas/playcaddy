@@ -74,7 +74,9 @@ test('same write replays the same key; changed metadata produces a different key
     replies = {cargo, small, cargo, small, cargo, (small:gsub('true', 'false'))}
     for i = 1, 3 do assert(decode(metadata_resolve(request)).ok) end
     local first = call('games.propose').idempotency_key
-    assert(#first > 0 and first == call('games.propose', 2).idempotency_key)
+    local hex = first:match('^pcgamingwiki%-metadata:games%.propose:%d+:(%x+)$')
+    assert(hex and #hex == 16)
+    assert(first == call('games.propose', 2).idempotency_key)
     assert(first ~= call('games.propose', 3).idempotency_key and first ~= call('kv.set').idempotency_key)
 end)
 
@@ -107,6 +109,27 @@ test('multiple pages and secondary request failures do not replace cache', funct
     replies = {[[{"status":200,"body":{"cargoquery":[{"title":{"Page":"One"}},{"title":{"Page":"Two"}}]}}]], cargo, '{"status":429}'}
     rejected('no_match')
     rejected('rate_limited')
+end)
+
+local function wiki(source)
+    replies = {cargo, encode({status = 200, body = {parse = {title = 'Portal 2', wikitext = source}}})}
+    assert(decode(metadata_resolve(request)).ok)
+    return call('games.propose').metadata
+end
+
+test('empty wiki markup cannot create technical features or tags', function()
+    local data = wiki('|direct3d versions = [[]]\n|vulkan versions = {}\n|engine = [[ ]]\n|drm = {}')
+    assert(not data.features and not data.tags and not data.engine and not data.drm)
+end)
+
+test('inline Steam cloud parameter and closing braces on value lines', function()
+    local data = wiki('{{Save game cloud syncing |steam = true}}\n{{Video\n|HDR = yes }}  ')
+    assert(table.concat(data.features, ',') == 'HDR,Cloud Saves')
+end)
+
+test('closing a cloud template ends provider remapping', function()
+    local data = wiki('{{Save game cloud syncing\n|steam = false}}\n|gog galaxy = true')
+    assert(not data.features)
 end)
 
 if not sandbox_runner then

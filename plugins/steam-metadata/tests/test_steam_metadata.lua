@@ -107,6 +107,30 @@ test('ambiguous store search, missing app and mismatched ID cannot write', funct
     rejected('invalid_response')
 end)
 
+test('16 KiB HTML with JSON escapes fits one sandbox call and keeps the full description', function()
+    -- Each paragraph is 128 bytes after JSON decoding, including the HTML tags.
+    local prose = string.rep('Story ', 19) .. 'End!'
+    local paragraph = '<p>' .. prose .. [[\"\\\n</p>]]
+    replies = {'{"status":200,"body":{"42":{"success":true,"data":{"steam_appid":42,"name":"Game",'
+        .. '"detailed_description":"' .. string.rep(paragraph, 128) .. '"}}}}'}
+    assert(decode(metadata_resolve(request)).cached)
+    local raw = calls['games.propose'][1]
+    local size, digest = raw:match('^{"idempotency_key":"steam%-metadata:games%.propose:(%d+):(%x+)",')
+    assert(size and #digest == 16 and tonumber(size) == #raw - raw:find(',', 1, true) + 1)
+    local expected = string.rep(prose .. [[\"\\\n]], 128)
+    local _, start = raw:find('"description":"', 1, true)
+    assert(raw:sub(start + 1, start + #expected + 1) == expected .. '"')
+end)
+
+test('empty HTML falls through to about or short text', function()
+    local details = [[{"status":200,"body":{"42":{"success":true,"data":{"steam_appid":42,"name":"Game","detailed_description":"<br> ","about_the_game":"<p>About</p>","short_description":"Short"}}}}]]
+    replies = {details, (details:gsub('About', ''))}
+    for i, expected in ipairs({'About', 'Short'}) do
+        assert(decode(metadata_resolve(request)).ok)
+        assert(call('games.propose', i).metadata.description == expected)
+    end
+end)
+
 if not sandbox_runner then
     for i = 1, #cases do run_case(i) end
     print('steam-metadata: ' .. #cases .. ' passed')

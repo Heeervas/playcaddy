@@ -75,7 +75,9 @@ test('same write replays the same key; changed metadata produces a different key
     replies = {small, small, (small:gsub('Portal 2', 'Portal 3'))}
     for i = 1, 3 do assert(decode(metadata_resolve(request)).ok) end
     local first = call('games.propose').idempotency_key
-    assert(#first > 0 and first == call('games.propose', 2).idempotency_key)
+    local hex = first:match('^igdb%-metadata:games%.propose:%d+:(%x+)$')
+    assert(hex and #hex == 16)
+    assert(first == call('games.propose', 2).idempotency_key)
     assert(first ~= call('games.propose', 3).idempotency_key and first ~= call('kv.set').idempotency_key)
 end)
 

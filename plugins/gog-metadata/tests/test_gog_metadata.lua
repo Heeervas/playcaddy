@@ -74,7 +74,9 @@ test('same write replays the same key; changed metadata produces a different key
     replies = {small, small, (small:gsub('Portal 2', 'Portal 3'))}
     for i = 1, 3 do assert(decode(metadata_resolve(request)).ok) end
     local first = call('games.propose').idempotency_key
-    assert(#first > 0 and first == call('games.propose', 2).idempotency_key)
+    local hex = first:match('^gog%-metadata:games%.propose:%d+:(%x+)$')
+    assert(hex and #hex == 16)
+    assert(first == call('games.propose', 2).idempotency_key)
     assert(first ~= call('games.propose', 3).idempotency_key and first ~= call('kv.set').idempotency_key)
 end)
 
@@ -114,6 +116,15 @@ test('broker byte vectors decode as JSON and null object fields are absent', fun
     assert(decode(metadata_resolve(request)).ok)
     local data = call('games.propose').metadata
     assert(data.name == 'Game' and data.release_date == nil)
+end)
+
+test('empty HTML falls back to the lead and empty lists trigger ID-locked enrichment', function()
+    replies = {[[{"status":200,"body":{"id":42,"title":"Game","genres":[],"features":[],"description":{"full":"<br> ","lead":"<p>Intro</p>"}}}]],
+        [[{"status":200,"body":{"products":[{"id":1,"title":"Game","genres":["Other"]},{"id":42,"genres":["Puzzle"],"features":["Cloud saves"]}]}}]]}
+    assert(decode(metadata_resolve(request)).ok)
+    local data = call('games.propose').metadata
+    assert(data.description == 'Intro' and data.short_description == 'Intro')
+    assert(data.genres[1] == 'Puzzle' and data.features[1] == 'Cloud saves')
 end)
 
 if not sandbox_runner then

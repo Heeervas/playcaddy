@@ -104,18 +104,31 @@ local function decode(s)
     return result
 end
 
+local ESC_MAP = {[string.char(127)] = '\\u007f'}
+for byte = 0, 31 do
+    ESC_MAP[string.char(byte)] = string.format('\\u%04x', byte)
+end
+for code, char in pairs(escapes) do
+    if code ~= '/' then ESC_MAP[char] = '\\' .. code end
+end
+
+local function quote(v)
+    if #v <= 256 then return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"' end
+    -- In Blood, retrying a pattern at every byte costs more than skipping plain runs.
+    local parts = {}
+    for run, escaped in v:gmatch('([^"\\%c]*)(["\\%c]*)') do
+        parts[#parts + 1] = run
+        parts[#parts + 1] = escaped:gsub('["\\%c]', ESC_MAP)
+    end
+    return '"' .. table.concat(parts) .. '"'
+end
+
 -- Only encode locally built objects, nonempty lists, strings, booleans and finite numbers.
 local function encode(v)
     if v == null or v == nil then return 'null' end
     if type(v) == 'number' then return string.format('%.17g', v) end
     if type(v) == 'boolean' then return tostring(v) end
-    if type(v) == 'string' then
-        local _, last = v:find('^[^"\\%c]*')
-        if last == #v then return '"' .. v .. '"' end
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
-    end
+    if type(v) == 'string' then return quote(v) end
     local out = {}
     if #v > 0 then
         for i, item in ipairs(v) do out[i] = encode(item) end
@@ -203,11 +216,28 @@ local function http(args)
     return body
 end
 
--- Only canonical, locally constructed payloads are keyed. JSON framing keeps
--- embedded separators distinct; retrying the same write reuses the whole key.
+-- Two rolling checksums over 48-bit words. Distinct prime moduli, with
+-- products below 2^53 for exact Lua numbers. Length disambiguates padding.
+local function digest(body)
+    -- Read two big-endian words per call to amortize string.byte in the VM.
+    local padded = body .. string.rep('\0', 11)
+    local byte = string.byte
+    local x, y = 5381, 2166136261
+    for pos = 1, #body, 12 do
+        local a, b, c, d, e, f, g, h, i, j, k, l = byte(padded, pos, pos + 11)
+        local first = ((((a * 256 + b) * 256 + c) * 256 + d) * 256 + e) * 256 + f
+        local second = ((((g * 256 + h) * 256 + i) * 256 + j) * 256 + k) * 256 + l
+        x = (x * 65599 + first) % 4294967291
+        y = (y * 1000003 + first) % 4294967279
+        x = (x * 65599 + second) % 4294967291
+        y = (y * 1000003 + second) % 4294967279
+    end
+    return string.format('%08x%08x', x, y)
+end
+
 local function write(method, args)
     local body = encode(args)
-    local key = plugin .. ':' .. method .. ':' .. body
+    local key = plugin .. ':' .. method .. ':' .. #body .. ':' .. digest(body)
     return exchange(method, '{"idempotency_key":' .. encode(key) .. ',' .. body:sub(2))
 end
 
@@ -317,6 +347,10 @@ local function images(game)
     return media
 end
 
+local function plain(html)
+    if type(html) == 'string' then return text((html:gsub('<[^<>]*>', ''))) end
+end
+
 local function resolve(id, title)
     local reason
     if not id then
@@ -333,9 +367,10 @@ local function resolve(id, title)
     local score = object(game.metacritic) and game.metacritic.score
     if type(score) ~= 'number' or score < 0 or score > 100 or score % 1 ~= 0 then score = nil end
     local categories = names(game.categories, 'description')
-    local description = text(game.detailed_description) or text(game.about_the_game) or text(game.short_description)
-    local metadata = {name = game.name, description = description and description:gsub('<[^<>]*>', ''),
-        short_description = text(game.short_description), developers = names(game.developers),
+    local short = plain(game.short_description)
+    local description = plain(game.detailed_description) or plain(game.about_the_game) or short
+    local metadata = {name = game.name, description = description,
+        short_description = short, developers = names(game.developers),
         publishers = names(game.publishers), genres = names(game.genres, 'description'), categories = categories,
         features = features(game, categories), critic_score = score,
         release_date = object(game.release_date) and text(game.release_date.date)}
