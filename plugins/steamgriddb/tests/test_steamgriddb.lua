@@ -1,0 +1,275 @@
+-- Unit tests for plugins/steamgriddb (pure Lua 5.1, compatible with Blood pkg/lua & standard Lua 5.1)
+
+if type(_STEAMGRIDDB) ~= "table" and type(dofile) == "function" then
+    local ok = pcall(dofile, "plugins/steamgriddb/src/main.lua")
+    if not ok then
+        dofile("src/main.lua")
+    end
+end
+
+local M = assert(_STEAMGRIDDB, "steamgriddb module must be loaded")
+local passed = 0
+
+local function check(cond, msg)
+    if not cond then
+        error("TEST FAILED: " .. tostring(msg))
+    end
+end
+
+local function run_test(name, fn)
+    fn()
+    passed = passed + 1
+end
+
+-- ============================================================================
+-- Mock Broker Harness
+-- ============================================================================
+
+local function make_mock_broker(handlers)
+    local calls = {}
+    local kv_store = {}
+    host_call = function(method, params_json)
+        check(not string.find(params_json, "\n", 1, true), "broker params must be single-line (no LF): " .. method)
+        check(not string.find(params_json, "\r", 1, true), "broker params must be single-line (no CR): " .. method)
+        local params, err = M.json_decode(params_json)
+        check(err == nil and type(params) == "table", "broker params must decode to JSON object: " .. tostring(err))
+        calls[#calls + 1] = { method = method, params = params, raw = params_json }
+
+        if method == "media.import" or method == "kv.set" then
+            check(type(params.idempotency_key) == "string" and #params.idempotency_key > 0,
+                "missing idempotency_key on " .. method)
+        end
+        if method == "http.request" then
+            check(M.is_allowed_https_url(params.url), "disallowed URL passed to http.request: " .. tostring(params.url))
+        end
+
+        if handlers and handlers[method] then
+            local res = handlers[method](params, kv_store)
+            if type(res) == "string" then return res end
+            return M.json_encode(res or {})
+        end
+        if method == "kv.get" then
+            local val = kv_store[params.key]
+            if val == nil then return M.json_encode({ found = false }) end
+            return M.json_encode({ found = true, value = val })
+        elseif method == "kv.set" then
+            kv_store[params.key] = params.value
+            return M.json_encode({ ok = true })
+        elseif method == "jobs.progress" then
+            return M.json_encode({ ok = true })
+        end
+        return M.json_encode({ ok = true })
+    end
+    return calls, kv_store
+end
+
+-- ============================================================================
+-- Test 1: Strict RFC 3986 URL Encoding & Allowlist Validation
+-- ============================================================================
+
+run_test("url_encoding_and_allowlist", function()
+    check(M.url_encode("Hollow Knight: Silksong") == "Hollow%20Knight%3A%20Silksong", "spaces & colon")
+    check(M.url_encode("C++ #1 & 100% Fun/Test\\Bad") == "C%2B%2B%20%231%20%26%20100%25%20Fun%2FTest%5CBad", "special chars")
+    check(M.url_encode("Pokémon_2026-v1.0~beta") == "Pok%C3%A9mon_2026-v1.0~beta", "UTF-8 & unreserved chars")
+
+    check(M.is_allowed_https_url("https://www.steamgriddb.com/api/v2/games/steam/620"), "api host allowed")
+    check(M.is_allowed_https_url("https://cdn2.steamgriddb.com/grid/abc.png"), "cdn2 host allowed")
+    check(not M.is_allowed_https_url("http://cdn2.steamgriddb.com/grid/abc.png"), "http rejected")
+    check(not M.is_allowed_https_url("https://evil.example.com/grid/abc.png"), "foreign host rejected")
+    check(not M.is_allowed_https_url("https://cdn2.steamgriddb.com/grid/a#b"), "fragment rejected")
+    check(not M.is_allowed_https_url("https://cdn2.steamgriddb.com/grid/a b"), "space rejected")
+end)
+
+-- ============================================================================
+-- Test 2: 3:4 / 600x900 Grid, Hero & Logo Ranking + NSFW Filtering
+-- ============================================================================
+
+run_test("artwork_ranking_and_nsfw_filter", function()
+    local grids = {
+        { id = 10, url = "https://cdn2.steamgriddb.com/grid/nsfw.png", width = 600, height = 900, score = 99, nsfw = true, mime = "image/png" },
+        { id = 11, url = "https://cdn2.steamgriddb.com/grid/wide.png", width = 920, height = 430, score = 50, nsfw = false, mime = "image/png" },
+        { id = 12, url = "https://cdn2.steamgriddb.com/grid/low.png", width = 600, height = 900, score = 3, nsfw = false, mime = "image/png" },
+        { id = 13, url = "https://cdn2.steamgriddb.com/grid/best.png", width = 600, height = 900, score = 12, nsfw = false, mime = "image/png" },
+        { id = 14, url = "https://evil.org/grid/spoof.png", width = 600, height = 800, score = 999, nsfw = false, mime = "image/png" },
+    }
+    local ranked_grids = M.rank_assets(grids, "grid", { allow_nsfw = false })
+    check(#ranked_grids == 3, "NSFW and foreign host must be excluded (got " .. tostring(#ranked_grids) .. ")")
+    check(ranked_grids[1].id == 13, "highest-score 600x900 non-NSFW must rank first")
+    check(ranked_grids[2].id == 12, "second vertical cover must beat horizontal wide grid")
+    check(ranked_grids[3].id == 11, "horizontal grid ranked last")
+
+    -- 3:4 vertical cover (600x800) preferred on equal score
+    local ratio_test = {
+        { id = 20, url = "https://cdn2.steamgriddb.com/grid/2x3.png", width = 600, height = 900, score = 5, nsfw = false, mime = "image/png" },
+        { id = 21, url = "https://cdn2.steamgriddb.com/grid/3x4.png", width = 600, height = 800, score = 5, nsfw = false, mime = "image/png" },
+    }
+    local r2 = M.rank_assets(ratio_test, "grid", { allow_nsfw = false })
+    check(r2[1].id == 21, "exact 3:4 vertical cover wins tie over 2:3")
+
+    local heroes = {
+        { id = 30, url = "https://cdn2.steamgriddb.com/hero/h1.png", width = 1920, height = 620, score = 4, nsfw = false, mime = "image/png" },
+        { id = 31, url = "https://cdn2.steamgriddb.com/hero/h2.png", width = 3840, height = 1240, score = 10, nsfw = false, mime = "image/png" },
+        { id = 32, url = "https://cdn2.steamgriddb.com/hero/epi.png", width = 3840, height = 1240, score = 50, epilepsy = true, mime = "image/png" },
+    }
+    local ranked_heroes = M.rank_assets(heroes, "hero", { allow_nsfw = false })
+    check(#ranked_heroes == 2 and ranked_heroes[1].id == 31, "best non-epilepsy hero selected")
+
+    local logos = {
+        { id = 40, url = "https://cdn2.steamgriddb.com/logo/l1.webp", width = 800, height = 300, score = 3, nsfw = false, mime = "image/webp" },
+        { id = 41, url = "https://cdn2.steamgriddb.com/logo/l2.png", width = 800, height = 300, score = 3, nsfw = false, mime = "image/png" },
+    }
+    local ranked_logos = M.rank_assets(logos, "logo", { allow_nsfw = false })
+    check(#ranked_logos == 2 and ranked_logos[1].id == 41, "transparent PNG logo preferred over webp on equal score")
+end)
+
+-- ============================================================================
+-- Test 3: Steam AppID Lookup + URL-Handle media.import + Passive Progress
+-- ============================================================================
+
+run_test("steam_appid_lookup_and_media_import", function()
+    local imported_calls = {}
+    local progress_calls = {}
+    local http_urls = {}
+
+    make_mock_broker({
+        ["http.request"] = function(p)
+            http_urls[#http_urls + 1] = p.url
+            check(p.headers and p.headers.Authorization == "Bearer sgdb_secret_key", "Bearer token header required")
+            if string.find(p.url, "/games/steam/620", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
+            elseif string.find(p.url, "/grids/game/5242", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":[{"id":101,"url":"https://cdn2.steamgriddb.com/grid/p2_cover.png","width":600,"height":900,"score":15,"nsfw":false,"mime":"image/png"}]}' }
+            elseif string.find(p.url, "/heroes/game/5242", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":[{"id":202,"url":"https://cdn2.steamgriddb.com/hero/p2_hero.jpg","width":1920,"height":620,"score":9,"nsfw":false,"mime":"image/jpeg"}]}' }
+            elseif string.find(p.url, "/logos/game/5242", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":[{"id":303,"url":"https://cdn2.steamgriddb.com/logo/p2_logo.png","width":900,"height":320,"score":8,"nsfw":false,"mime":"image/png"}]}' }
+            end
+            error("unexpected URL: " .. tostring(p.url))
+        end,
+        ["media.import"] = function(p)
+            imported_calls[#imported_calls + 1] = p
+            return { ok = true }
+        end,
+        ["jobs.progress"] = function(p)
+            progress_calls[#progress_calls + 1] = p
+            return { ok = true }
+        end,
+    })
+
+    local init_res = M.json_decode(initialize(M.json_encode({ protocol = 1 })))
+    check(init_res.ok == true, "initialize ok")
+
+    local res = M.json_decode(metadata_resolve(M.json_encode({
+        api_key = "sgdb_secret_key",
+        game_id = 77,
+        steam_appid = "620",
+        name = "Portal 2",
+    })))
+    check(res.ok == true, "metadata_resolve ok")
+    check(res.sgdb_game.id == 5242 and res.sgdb_game.matched_by == "steam_appid", "matched by Steam AppID")
+    check(#imported_calls == 3, "3 media.import calls (cover, background, logo)")
+
+    -- Verify URL handles only (NO base64 data) and atomic replace policy
+    for i = 1, #imported_calls do
+        local imp = imported_calls[i]
+        check(type(imp.url) == "string" and string.sub(imp.url, 1, 8) == "https://", "must pass HTTPS URL handle")
+        check(imp.data_base64 == nil and imp.blob == nil, "must NEVER pass base64 blobs")
+        check(imp.replace_policy == "atomic_new_file", "must request atomic_new_file replacement")
+        check(imp.game_id == 77, "game_id preserved")
+    end
+    check(imported_calls[1].role == "cover" and imported_calls[1].source_asset_id == "101", "cover imported")
+    check(imported_calls[2].role == "background" and imported_calls[2].source_asset_id == "202", "hero imported")
+    check(imported_calls[3].role == "logo" and imported_calls[3].source_asset_id == "303", "logo imported")
+    check(#progress_calls >= 4, "passive progress reported via jobs.progress")
+end)
+
+-- ============================================================================
+-- Test 4: Title Search Fallback when Steam AppID Missing or 404
+-- ============================================================================
+
+run_test("title_search_fallback_encoded", function()
+    local saw_autocomplete = false
+    make_mock_broker({
+        ["http.request"] = function(p)
+            if string.find(p.url, "/games/steam/999999", 1, true) then
+                return { status_code = 404, body = '{"success":false}' }
+            elseif string.find(p.url, "/search/autocomplete/Hollow%20Knight%3A%20Silksong", 1, true) then
+                saw_autocomplete = true
+                return {
+                    status_code = 200,
+                    body = '{"success":true,"data":[{"id":8888,"name":"Hollow Knight: Silksong (Fan)","verified":false},{"id":7777,"name":"Hollow Knight: Silksong","verified":true}]}',
+                }
+            elseif string.find(p.url, "/grids/game/7777", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":[{"id":501,"url":"https://cdn2.steamgriddb.com/grid/hk.png","width":600,"height":800,"score":20,"nsfw":false,"mime":"image/png"}]}' }
+            elseif string.find(p.url, "/heroes/game/7777", 1, true) or string.find(p.url, "/logos/game/7777", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":[]}' }
+            end
+            error("unexpected URL: " .. tostring(p.url))
+        end,
+    })
+
+    local res = M.json_decode(action_invoke(M.json_encode({
+        action = "steamgriddb.fetch_artwork",
+        api_key = "sgdb_secret_key",
+        game_id = 91,
+        steam_appid = "999999",
+        name = "Hollow Knight: Silksong",
+    })))
+    check(saw_autocomplete == true, "must fall back to URL-encoded autocomplete search")
+    check(res.ok == true, "fallback fetch succeeded")
+    check(res.sgdb_game.id == 7777 and res.sgdb_game.matched_by == "title_search", "exact verified title match selected")
+    check(#res.imported == 1 and res.imported[1].role == "cover", "cover imported from fallback match")
+end)
+
+-- ============================================================================
+-- Test 5: Missing API Key Passive Error Reporting (Zero Modal Dialogs!)
+-- ============================================================================
+
+run_test("missing_api_key_passive_error", function()
+    local progress_events = {}
+    local http_count = 0
+    make_mock_broker({
+        ["http.request"] = function()
+            http_count = http_count + 1
+            return { status_code = 200, body = "{}" }
+        end,
+        ["jobs.progress"] = function(p)
+            progress_events[#progress_events + 1] = p
+            return { ok = true }
+        end,
+    })
+
+    local res = M.json_decode(job_run(M.json_encode({
+        kind = "steamgriddb.fetch_artwork",
+        game_id = 12,
+        name = "Portal 2",
+    })))
+    check(res.ok == false and res.status == "missing_api_key", "missing API key returns passive status")
+    check(http_count == 0, "must NOT issue HTTP requests without API key")
+    check(#progress_events == 1, "must report passive error via jobs.progress")
+    check(progress_events[1].status == "blocked" and progress_events[1].error_code == "MISSING_API_KEY",
+        "jobs.progress marks blocked with MISSING_API_KEY")
+end)
+
+-- ============================================================================
+-- Test 6: ui.resolve & shutdown
+-- ============================================================================
+
+run_test("ui_resolve_and_shutdown", function()
+    make_mock_broker({})
+    local ui_actions = M.json_decode(ui_resolve(M.json_encode({
+        slot = "game.context_actions",
+        game = { id = 42, name = "Portal 2", primary_source = "steam", store_game_id = "620" },
+    })))
+    check(ui_actions.component == "actions" and #ui_actions.items == 1, "context action present")
+    check(ui_actions.items[1].action == "steamgriddb.fetch_artwork", "action id")
+    check(ui_actions.items[1].params.steam_appid == "620", "steam_appid passed through")
+
+    local ui_settings = M.json_decode(ui_resolve(M.json_encode({ slot = "settings.steamgriddb" })))
+    check(ui_settings.component == "metadata-rows" and #ui_settings.rows == 4, "settings rows present")
+
+    local stop_res = M.json_decode(shutdown("{}"))
+    check(stop_res.ok == true, "shutdown ok")
+end)
+
+print("steamgriddb tests passed: " .. tostring(passed) .. "/" .. tostring(passed))

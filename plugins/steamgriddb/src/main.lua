@@ -1,0 +1,1033 @@
+-- PlayCaddy First-Party Pilot Plugin: SteamGridDB (Protocol v1, Lua 5.1 sandbox)
+-- Self-contained package: zero external libs, zero Core imports, zero modal dialogs.
+
+local PLUGIN_ID = "steamgriddb"
+local API_BASE = "https://www.steamgriddb.com/api/v2"
+local MAX_JSON_DEPTH = 32
+
+local ALLOWED_HOSTS = {
+    ["www.steamgriddb.com"] = true,
+    ["cdn2.steamgriddb.com"] = true,
+}
+
+local ARRAY_MT = { __is_json_array = true }
+local JSON_NULL = {}
+
+local function json_array(t)
+    t = t or {}
+    return setmetatable(t, ARRAY_MT)
+end
+
+local function is_json_array(t)
+    if type(t) ~= "table" then return false end
+    if getmetatable(t) == ARRAY_MT then return true end
+    local count = 0
+    local max_i = 0
+    for k, _ in pairs(t) do
+        if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
+            return false
+        end
+        count = count + 1
+        if k > max_i then max_i = k end
+    end
+    return count > 0 and max_i == count
+end
+
+-- ============================================================================
+-- Pure Lua 5.1 UTF-8 & JSON Codec (single-line output, bounded recursion)
+-- ============================================================================
+
+local function codepoint_to_utf8(cp)
+    if cp < 0 or cp > 0x10FFFF then
+        return "\239\191\189"
+    elseif cp <= 0x7F then
+        return string.char(cp)
+    elseif cp <= 0x7FF then
+        return string.char(0xC0 + math.floor(cp / 64), 0x80 + (cp % 64))
+    elseif cp <= 0xFFFF then
+        return string.char(
+            0xE0 + math.floor(cp / 4096),
+            0x80 + (math.floor(cp / 64) % 64),
+            0x80 + (cp % 64)
+        )
+    else
+        return string.char(
+            0xF0 + math.floor(cp / 262144),
+            0x80 + (math.floor(cp / 4096) % 64),
+            0x80 + (math.floor(cp / 64) % 64),
+            0x80 + (cp % 64)
+        )
+    end
+end
+
+local ESCAPE_MAP = {
+    ['"'] = '\\"',
+    ['\\'] = '\\\\',
+    ['\b'] = '\\b',
+    ['\f'] = '\\f',
+    ['\n'] = '\\n',
+    ['\r'] = '\\r',
+    ['\t'] = '\\t',
+}
+for b = 0, 31 do
+    local ch = string.char(b)
+    if not ESCAPE_MAP[ch] then
+        ESCAPE_MAP[ch] = string.format("\\u%04x", b)
+    end
+end
+
+local function json_escape_str(s)
+    return '"' .. string.gsub(s, '["\\%c]', ESCAPE_MAP) .. '"'
+end
+
+local function json_encode_val(v, depth)
+    if depth > MAX_JSON_DEPTH then
+        error("json encode depth exceeded")
+    end
+    if v == nil or v == JSON_NULL then
+        return "null"
+    end
+    local tv = type(v)
+    if tv == "boolean" then
+        return v and "true" or "false"
+    elseif tv == "number" then
+        if v ~= v or v == math.huge or v == -math.huge then
+            return "null"
+        end
+        if math.floor(v) == v and v >= -9007199254740992 and v <= 9007199254740992 then
+            return string.format("%.0f", v)
+        end
+        return tostring(v)
+    elseif tv == "string" then
+        return json_escape_str(v)
+    elseif tv == "table" then
+        if is_json_array(v) then
+            local parts = {}
+            for i = 1, #v do
+                parts[i] = json_encode_val(v[i], depth + 1)
+            end
+            return "[" .. table.concat(parts, ",") .. "]"
+        else
+            local keys = {}
+            for k, _ in pairs(v) do
+                if type(k) == "string" then
+                    keys[#keys + 1] = k
+                end
+            end
+            table.sort(keys)
+            local parts = {}
+            for i = 1, #keys do
+                local k = keys[i]
+                local val = v[k]
+                if val ~= nil then
+                    parts[#parts + 1] = json_escape_str(k) .. ":" .. json_encode_val(val, depth + 1)
+                end
+            end
+            return "{" .. table.concat(parts, ",") .. "}"
+        end
+    end
+    return "null"
+end
+
+local function json_encode(v)
+    return json_encode_val(v, 0)
+end
+
+local function json_skip_ws(s, pos)
+    local _, e = string.find(s, "^[ \t\r\n]+", pos)
+    if e then return e + 1 end
+    return pos
+end
+
+local function json_parse_string(s, pos)
+    local len = #s
+    pos = pos + 1
+    local out = {}
+    while pos <= len do
+        local sp = string.find(s, '["\\%c]', pos)
+        if not sp then
+            return nil, len + 1, "unterminated string"
+        end
+        if sp > pos then
+            out[#out + 1] = string.sub(s, pos, sp - 1)
+        end
+        pos = sp
+        local b = string.byte(s, pos)
+        if b == 34 then
+            return table.concat(out), pos + 1, nil
+        elseif b == 92 then
+            pos = pos + 1
+            if pos > len then return nil, pos, "unterminated escape" end
+            local esc = string.sub(s, pos, pos)
+            if esc == '"' or esc == "\\" or esc == "/" then
+                out[#out + 1] = esc; pos = pos + 1
+            elseif esc == "b" then
+                out[#out + 1] = "\b"; pos = pos + 1
+            elseif esc == "f" then
+                out[#out + 1] = "\f"; pos = pos + 1
+            elseif esc == "n" then
+                out[#out + 1] = "\n"; pos = pos + 1
+            elseif esc == "r" then
+                out[#out + 1] = "\r"; pos = pos + 1
+            elseif esc == "t" then
+                out[#out + 1] = "\t"; pos = pos + 1
+            elseif esc == "u" then
+                local hex = string.sub(s, pos + 1, pos + 4)
+                if #hex < 4 or not string.match(hex, "^%x%x%x%x$") then
+                    return nil, pos, "invalid unicode escape"
+                end
+                local cp = tonumber(hex, 16)
+                pos = pos + 5
+                if cp >= 0xD800 and cp <= 0xDBFF and string.sub(s, pos, pos + 1) == "\\u" then
+                    local hex2 = string.sub(s, pos + 2, pos + 5)
+                    if #hex2 == 4 and string.match(hex2, "^%x%x%x%x$") then
+                        local low = tonumber(hex2, 16)
+                        if low >= 0xDC00 and low <= 0xDFFF then
+                            cp = 0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)
+                            pos = pos + 6
+                        end
+                    end
+                end
+                out[#out + 1] = codepoint_to_utf8(cp)
+            else
+                return nil, pos, "invalid escape char"
+            end
+        elseif b < 32 then
+            return nil, pos, "unescaped control char"
+        else
+            out[#out + 1] = string.sub(s, pos, pos)
+            pos = pos + 1
+        end
+    end
+    return nil, pos, "unterminated string"
+end
+
+local json_parse_value
+
+local function json_parse_array(s, pos, depth)
+    local arr = json_array({})
+    pos = json_skip_ws(s, pos + 1)
+    if string.byte(s, pos) == 93 then
+        return arr, pos + 1, nil
+    end
+    while true do
+        local val, next_pos, err = json_parse_value(s, pos, depth + 1)
+        if err then return nil, next_pos, err end
+        arr[#arr + 1] = val
+        pos = json_skip_ws(s, next_pos)
+        local b = string.byte(s, pos)
+        if b == 93 then
+            return arr, pos + 1, nil
+        elseif b == 44 then
+            pos = json_skip_ws(s, pos + 1)
+        else
+            return nil, pos, "expected ',' or ']' in array"
+        end
+    end
+end
+
+local function json_parse_object(s, pos, depth)
+    local obj = {}
+    pos = json_skip_ws(s, pos + 1)
+    if string.byte(s, pos) == 125 then
+        return obj, pos + 1, nil
+    end
+    while true do
+        if string.byte(s, pos) ~= 34 then
+            return nil, pos, "expected string key in object"
+        end
+        local key, next_pos, err = json_parse_string(s, pos)
+        if err then return nil, next_pos, err end
+        pos = json_skip_ws(s, next_pos)
+        if string.byte(s, pos) ~= 58 then
+            return nil, pos, "expected ':' after key"
+        end
+        pos = json_skip_ws(s, pos + 1)
+        local val, vpos, verr = json_parse_value(s, pos, depth + 1)
+        if verr then return nil, vpos, verr end
+        if val ~= JSON_NULL then
+            obj[key] = val
+        end
+        pos = json_skip_ws(s, vpos)
+        local b = string.byte(s, pos)
+        if b == 125 then
+            return obj, pos + 1, nil
+        elseif b == 44 then
+            pos = json_skip_ws(s, pos + 1)
+        else
+            return nil, pos, "expected ',' or '}' in object"
+        end
+    end
+end
+
+json_parse_value = function(s, pos, depth)
+    if depth > MAX_JSON_DEPTH then
+        return nil, pos, "json nesting too deep"
+    end
+    pos = json_skip_ws(s, pos)
+    if pos > #s then
+        return nil, pos, "unexpected end of json"
+    end
+    local b = string.byte(s, pos)
+    if b == 123 then
+        return json_parse_object(s, pos, depth)
+    elseif b == 91 then
+        return json_parse_array(s, pos, depth)
+    elseif b == 34 then
+        return json_parse_string(s, pos)
+    elseif b == 116 and string.sub(s, pos, pos + 3) == "true" then
+        return true, pos + 4, nil
+    elseif b == 102 and string.sub(s, pos, pos + 4) == "false" then
+        return false, pos + 5, nil
+    elseif b == 110 and string.sub(s, pos, pos + 3) == "null" then
+        return JSON_NULL, pos + 4, nil
+    elseif b == 45 or (b >= 48 and b <= 57) then
+        local start_pos = pos
+        if b == 45 then pos = pos + 1 end
+        local _, d_end = string.find(s, "^%d+", pos)
+        if not d_end then return nil, start_pos, "invalid number" end
+        pos = d_end + 1
+        if string.byte(s, pos) == 46 then -- '.'
+            local _, f_end = string.find(s, "^%d+", pos + 1)
+            if not f_end then return nil, start_pos, "invalid fraction" end
+            pos = f_end + 1
+        end
+        local eb = string.byte(s, pos)
+        if eb == 69 or eb == 101 then -- 'E' or 'e'
+            pos = pos + 1
+            local sb = string.byte(s, pos)
+            if sb == 43 or sb == 45 then pos = pos + 1 end
+            local _, e_end = string.find(s, "^%d+", pos)
+            if not e_end then return nil, start_pos, "invalid exponent" end
+            pos = e_end + 1
+        end
+        local num_str = string.sub(s, start_pos, pos - 1)
+        local n = tonumber(num_str)
+        if not n then return nil, start_pos, "invalid number value" end
+        return n, pos, nil
+    end
+    return nil, pos, "unexpected json token"
+end
+
+local function json_decode(s)
+    if type(s) ~= "string" then
+        return nil, "json input must be string"
+    end
+    local val, pos, err = json_parse_value(s, 1, 0)
+    if err then return nil, err end
+    pos = json_skip_ws(s, pos)
+    if pos <= #s then
+        return nil, "trailing characters after json"
+    end
+    if val == JSON_NULL then return nil, nil end
+    return val, nil
+end
+
+-- ============================================================================
+-- String, Strict RFC 3986 URL Encoding & Allowlist Validation
+-- ============================================================================
+
+local function trim(s)
+    if type(s) ~= "string" then return "" end
+    local len = #s
+    if len == 0 then return "" end
+    local _, s1 = string.find(s, "^%s*")
+    if s1 >= len then return "" end
+    local s2 = string.find(s, "%s*$")
+    return string.sub(s, s1 + 1, s2 - 1)
+end
+
+local function is_digits(s)
+    return type(s) == "string" and #s > 0 and string.match(s, "^%d+$") ~= nil
+end
+
+local function url_encode_char(ch)
+    return string.format("%%%02X", string.byte(ch))
+end
+
+--- Strict RFC 3986 percent-encoding: unreserved [A-Za-z0-9._~-] pass verbatim;
+--- all other bytes (spaces, #, \, /, %, UTF-8) encode to uppercase %XX.
+local function url_encode(str)
+    if type(str) ~= "string" then return "" end
+    return (string.gsub(str, "[^A-Za-z0-9%-%._~]", url_encode_char))
+end
+
+local function is_allowed_https_url(url)
+    if type(url) ~= "string" or #url > 8192 then return false end
+    if string.sub(url, 1, 8) ~= "https://" then return false end
+    if string.find(url, "[%c%s#\\]", 9) ~= nil then return false end
+    if string.find(url, "[\128-\255]", 9) ~= nil then return false end
+    local slash = string.find(url, "/", 9, true)
+    local host = slash and string.sub(url, 9, slash - 1) or string.sub(url, 9)
+    return ALLOWED_HOSTS[host] == true
+end
+
+local function normalize_title(s)
+    s = string.lower(trim(tostring(s or "")))
+    s = string.gsub(s, "[^%w%s]", " ")
+    s = string.gsub(s, "%s+", " ")
+    return trim(s)
+end
+
+-- ============================================================================
+-- Broker Helpers & Passive Progress
+-- ============================================================================
+
+local function broker_call(method, params_tbl)
+    if type(host_call) ~= "function" then
+        return nil, "HOST_CALL_UNAVAILABLE"
+    end
+    local encoded = json_encode(params_tbl or {})
+    local ok, raw = pcall(host_call, method, encoded)
+    if not ok then
+        return nil, tostring(raw)
+    end
+    if raw == nil or raw == "" or raw == "null" then
+        return {}, nil
+    end
+    local decoded, err = json_decode(raw)
+    if err then
+        return nil, "invalid broker response: " .. err
+    end
+    return decoded or {}, nil
+end
+
+local function report_progress(job_id, current, total, status, message, error_code)
+    local payload = {
+        plugin_id = PLUGIN_ID,
+        job_id = job_id or "steamgriddb.fetch_artwork",
+        current = current or 0,
+        total = total or 0,
+        status = status or "running",
+        message = message or "",
+    }
+    if error_code then
+        payload.error_code = error_code
+    end
+    pcall(broker_call, "jobs.progress", payload)
+end
+
+local function load_kv(key)
+    local res, err = broker_call("kv.get", { plugin_id = PLUGIN_ID, key = key })
+    if err or type(res) ~= "table" or res.found == false then return nil end
+    if res.value ~= nil then return res.value end
+    if type(res.value_json) == "string" then
+        return json_decode(res.value_json)
+    end
+    return nil
+end
+
+-- ============================================================================
+-- SteamGridDB v2 Artwork Filtering & Ranking
+-- ============================================================================
+
+local function item_score_value(item)
+    if type(item.score) == "number" then
+        return item.score
+    end
+    local up = tonumber(item.upvotes) or 0
+    local down = tonumber(item.downvotes) or 0
+    return up - down
+end
+
+local function asset_allowed(item, opts)
+    if type(item) ~= "table" then return false end
+    if not is_allowed_https_url(item.url) then return false end
+    local allow_nsfw = opts and opts.allow_nsfw == true
+    local allow_epilepsy = opts and opts.allow_epilepsy == true
+    local allow_humor = opts and opts.allow_humor == true
+    if item.nsfw == true and not allow_nsfw then return false end
+    if item.epilepsy == true and not allow_epilepsy then return false end
+    if item.humor == true and not allow_humor then return false end
+    return true
+end
+
+local function score_grid(item)
+    local w = tonumber(item.width) or 0
+    local h = tonumber(item.height) or 0
+    local points = 0
+
+    -- Strict aspect tiering so vertical covers ALWAYS outrank horizontal banners.
+    if w > 0 and h > 0 then
+        local ratio = w / h
+        if w < h and math.abs(ratio - 0.75) <= 0.03 then
+            -- Exact 3:4 vertical cover (e.g., 600x800, 900x1200)
+            points = points + 1000030
+        elseif w == 600 and h == 900 then
+            -- Canonical 2:3 vertical cover (universal SteamGridDB standard)
+            points = points + 1000020
+        elseif w < h and ratio >= 0.62 and ratio <= 0.78 then
+            -- Vertical cover in 2:3..3:4 range (e.g., 660x930, 342x482)
+            points = points + 1000000
+        elseif w < h then
+            points = points + 500000
+        end
+
+        if w >= 600 then
+            points = points + 40
+        elseif w >= 342 then
+            points = points + 15
+        end
+    end
+
+    local mime = string.lower(tostring(item.mime or ""))
+    if mime == "image/png" or mime == "image/jpeg" then
+        points = points + 20
+    elseif mime == "image/webp" then
+        points = points + 10
+    end
+
+    -- Community score dominates within the same aspect tier (clamped to prevent tier inversion)
+    local sc = item_score_value(item)
+    if sc > 4000 then sc = 4000 elseif sc < -4000 then sc = -4000 end
+    points = points + (sc * 100)
+    return points
+end
+
+local function score_hero(item)
+    local w = tonumber(item.width) or 0
+    local h = tonumber(item.height) or 0
+    local points = 0
+
+    if w > 0 and h > 0 then
+        if w > h then
+            points = points + 1000000
+        end
+        if w >= 1920 then
+            points = points + 80
+        elseif w >= 1280 then
+            points = points + 40
+        end
+    end
+
+    local mime = string.lower(tostring(item.mime or ""))
+    if mime == "image/png" or mime == "image/jpeg" then
+        points = points + 15
+    elseif mime == "image/webp" then
+        points = points + 10
+    end
+
+    local sc = item_score_value(item)
+    if sc > 4000 then sc = 4000 elseif sc < -4000 then sc = -4000 end
+    points = points + (sc * 100)
+    return points
+end
+
+local function score_logo(item)
+    local w = tonumber(item.width) or 0
+    local h = tonumber(item.height) or 0
+    local points = 0
+
+    local mime = string.lower(tostring(item.mime or ""))
+    if mime == "image/png" then
+        points = points + 100
+    elseif mime == "image/webp" then
+        points = points + 60
+    else
+        points = points - 100
+    end
+
+    if w >= 400 then
+        points = points + 30
+    end
+
+    points = points + (item_score_value(item) * 50)
+    return points
+end
+
+local function rank_assets(items, kind, opts)
+    if type(items) ~= "table" then return {} end
+    local scorer = score_grid
+    if kind == "hero" then
+        scorer = score_hero
+    elseif kind == "logo" then
+        scorer = score_logo
+    end
+
+    local ranked = {}
+    for i = 1, #items do
+        local item = items[i]
+        if asset_allowed(item, opts) then
+            ranked[#ranked + 1] = {
+                item = item,
+                rank_score = scorer(item),
+                id = tonumber(item.id) or 0,
+            }
+        end
+    end
+
+    table.sort(ranked, function(a, b)
+        if a.rank_score ~= b.rank_score then
+            return a.rank_score > b.rank_score
+        end
+        return a.id < b.id
+    end)
+
+    local out = {}
+    for i = 1, #ranked do
+        out[i] = ranked[i].item
+    end
+    return out
+end
+
+local function pick_autocomplete_match(candidates, query_title)
+    if type(candidates) ~= "table" or #candidates == 0 then return nil end
+    local exact_target = string.lower(trim(query_title))
+    local norm_target = normalize_title(query_title)
+
+    local best = nil
+    local best_score = -1
+
+    for i = 1, #candidates do
+        local c = candidates[i]
+        if type(c) == "table" and tonumber(c.id) ~= nil then
+            local cname = trim(tostring(c.name or ""))
+            local score = 0
+            if string.lower(cname) == exact_target then
+                score = score + 1000
+            elseif normalize_title(cname) == norm_target and norm_target ~= "" then
+                score = score + 700
+            elseif norm_target ~= "" and string.find(normalize_title(cname), norm_target, 1, true) then
+                score = score + 300
+            end
+            if c.verified == true then
+                score = score + 50
+            end
+            -- Prefer earlier API match on ties
+            score = score - i
+            if score > best_score then
+                best_score = score
+                best = c
+            end
+        end
+    end
+    return best
+end
+
+-- ============================================================================
+-- SteamGridDB v2 HTTP Calls
+-- ============================================================================
+
+local function sgdb_get(path, api_key)
+    local url = API_BASE .. path
+    if not is_allowed_https_url(url) then
+        return nil, "disallowed URL: " .. url
+    end
+    local res, err = broker_call("http.request", {
+        plugin_id = PLUGIN_ID,
+        method = "GET",
+        url = url,
+        headers = {
+            Authorization = "Bearer " .. api_key,
+            Accept = "application/json",
+        },
+    })
+    if err then
+        return nil, err
+    end
+    local code = tonumber(res.status_code) or 200
+    if code == 401 or code == 403 then
+        return nil, "HTTP_" .. tostring(code) .. "_UNAUTHORIZED"
+    end
+    if code == 404 then
+        return { success = false, status_code = 404, data = nil }, nil
+    end
+    if code < 200 or code >= 300 then
+        return nil, "HTTP_" .. tostring(code)
+    end
+    local body = res.body
+    if type(body) ~= "string" or body == "" then
+        return nil, "empty SteamGridDB response"
+    end
+    local doc, derr = json_decode(body)
+    if derr or type(doc) ~= "table" then
+        return nil, "invalid SteamGridDB JSON: " .. tostring(derr)
+    end
+    return doc, nil
+end
+
+local function resolve_sgdb_game(game, api_key)
+    local steam_appid = trim(tostring(game.steam_appid or ""))
+    if steam_appid == "" and (game.source == "steam" or game.primary_source == "steam") then
+        steam_appid = trim(tostring(game.store_game_id or ""))
+    end
+
+    -- 1. Direct lookup via Steam AppID
+    if is_digits(steam_appid) then
+        local doc, err = sgdb_get("/games/steam/" .. steam_appid, api_key)
+        if err then
+            return nil, "steam_lookup", err
+        end
+        if doc and doc.success == true and type(doc.data) == "table" and tonumber(doc.data.id) ~= nil then
+            return {
+                id = math.floor(tonumber(doc.data.id)),
+                name = tostring(doc.data.name or game.name or ""),
+                matched_by = "steam_appid",
+            }, "steam_appid", nil
+        end
+    end
+
+    -- 2. Fallback to title autocomplete search with strict RFC 3986 URL encoding
+    local title = trim(tostring(game.name or game.title or ""))
+    if title == "" then
+        return nil, "none", "missing steam_appid and game name"
+    end
+    local encoded_query = url_encode(title)
+    local doc, err = sgdb_get("/search/autocomplete/" .. encoded_query, api_key)
+    if err then
+        return nil, "title_search", err
+    end
+    if doc and doc.success == true and type(doc.data) == "table" then
+        local matched = pick_autocomplete_match(doc.data, title)
+        if matched then
+            return {
+                id = math.floor(tonumber(matched.id)),
+                name = tostring(matched.name or title),
+                matched_by = "title_search",
+            }, "title_search", nil
+        end
+    end
+
+    return nil, "title_search", "game not found on SteamGridDB"
+end
+
+-- ============================================================================
+-- Plugin State & Core Artwork Workflow
+-- ============================================================================
+
+local STATE = {
+    initialized = false,
+    cancelled = false,
+    has_api_key = false,
+    allow_nsfw = false,
+    last_fetched_game = "",
+}
+
+local function resolve_api_key(params)
+    if type(params.api_key) == "string" and trim(params.api_key) ~= "" then
+        STATE.has_api_key = true
+        return trim(params.api_key)
+    end
+    local cfg = load_kv("config")
+    if type(cfg) == "table" then
+        if cfg.allow_nsfw == true then STATE.allow_nsfw = true end
+        if type(cfg.api_key) == "string" and trim(cfg.api_key) ~= "" then
+            STATE.has_api_key = true
+            return trim(cfg.api_key)
+        end
+    end
+    local key_val = load_kv("api_key")
+    if type(key_val) == "string" and trim(key_val) ~= "" then
+        STATE.has_api_key = true
+        return trim(key_val)
+    end
+    STATE.has_api_key = false
+    return ""
+end
+
+local function fetch_artwork_for_game(params)
+    STATE.cancelled = false
+    local job_id = tostring(params.job_id or "steamgriddb.fetch_artwork")
+    local api_key = resolve_api_key(params)
+
+    -- Passive error reporting when API key is missing (ZERO modal dialogs!)
+    if api_key == "" then
+        local msg = "SteamGridDB API key is not configured; add it under Settings > SteamGridDB."
+        report_progress(job_id, 0, 1, "blocked", msg, "MISSING_API_KEY")
+        return {
+            ok = false,
+            status = "missing_api_key",
+            error = msg,
+            imported = json_array({}),
+        }
+    end
+
+    local game = type(params.game) == "table" and params.game or params
+    if (game.name == nil or trim(tostring(game.name)) == "") and game.steam_appid == nil and params.game_id ~= nil then
+        local qres, qerr = broker_call("games.query", {
+            plugin_id = PLUGIN_ID,
+            game_id = params.game_id,
+        })
+        if not qerr and type(qres) == "table" then
+            if type(qres.game) == "table" then
+                game = qres.game
+            elseif type(qres.games) == "table" and type(qres.games[1]) == "table" then
+                game = qres.games[1]
+            end
+        end
+    end
+
+    local opts = {
+        allow_nsfw = params.allow_nsfw == true or STATE.allow_nsfw == true,
+        allow_epilepsy = params.allow_epilepsy == true,
+        allow_humor = params.allow_humor == true,
+    }
+    local nsfw_q = opts.allow_nsfw and "any" or "false"
+    local apply = params.apply ~= false
+
+    report_progress(job_id, 1, 5, "running", "Resolving game on SteamGridDB")
+    local sgdb_game, _, rerr = resolve_sgdb_game(game, api_key)
+    if not sgdb_game then
+        report_progress(job_id, 5, 5, "failed", "SteamGridDB lookup failed: " .. tostring(rerr), "LOOKUP_FAILED")
+        return {
+            ok = false,
+            status = "not_found",
+            error = tostring(rerr),
+            imported = json_array({}),
+        }
+    end
+
+    if STATE.cancelled then
+        report_progress(job_id, 1, 5, "cancelled", "SteamGridDB artwork fetch cancelled")
+        return { ok = false, cancelled = true, imported = json_array({}) }
+    end
+
+    local sgdb_id = tostring(sgdb_game.id)
+    local warnings = json_array({})
+
+    -- Step 2: Vertical 3:4 / 2:3 cover grids
+    report_progress(job_id, 2, 5, "running", "Fetching vertical covers for " .. sgdb_game.name)
+    local grids_doc, gerr = sgdb_get(
+        "/grids/game/" .. sgdb_id .. "?dimensions=600x900,660x930,342x482&nsfw=" .. nsfw_q .. "&humor=false&epilepsy=false",
+        api_key
+    )
+    local best_cover = nil
+    if gerr then
+        warnings[#warnings + 1] = "grids fetch failed: " .. gerr
+    elseif grids_doc and grids_doc.success == true then
+        local ranked = rank_assets(grids_doc.data, "grid", opts)
+        best_cover = ranked[1]
+    end
+
+    -- Step 3: Hero backdrops
+    report_progress(job_id, 3, 5, "running", "Fetching hero backdrops for " .. sgdb_game.name)
+    local heroes_doc, herr = sgdb_get(
+        "/heroes/game/" .. sgdb_id .. "?nsfw=" .. nsfw_q .. "&humor=false&epilepsy=false",
+        api_key
+    )
+    local best_hero = nil
+    if herr then
+        warnings[#warnings + 1] = "heroes fetch failed: " .. herr
+    elseif heroes_doc and heroes_doc.success == true then
+        local ranked = rank_assets(heroes_doc.data, "hero", opts)
+        best_hero = ranked[1]
+    end
+
+    -- Step 4: Transparent logos
+    report_progress(job_id, 4, 5, "running", "Fetching logos for " .. sgdb_game.name)
+    local logos_doc, lerr = sgdb_get(
+        "/logos/game/" .. sgdb_id .. "?nsfw=" .. nsfw_q .. "&humor=false&epilepsy=false",
+        api_key
+    )
+    local best_logo = nil
+    if lerr then
+        warnings[#warnings + 1] = "logos fetch failed: " .. lerr
+    elseif logos_doc and logos_doc.success == true then
+        local ranked = rank_assets(logos_doc.data, "logo", opts)
+        best_logo = ranked[1]
+    end
+
+    local selected = {
+        cover = best_cover,
+        background = best_hero,
+        logo = best_logo,
+    }
+
+    local imported = json_array({})
+    local game_key = tostring(params.game_id or game.id or sgdb_id)
+    local roles = { "cover", "background", "logo" }
+
+    if apply then
+        for i = 1, #roles do
+            if STATE.cancelled then break end
+            local role = roles[i]
+            local asset = selected[role]
+            if asset and is_allowed_https_url(asset.url) then
+                local asset_id = tostring(asset.id or "0")
+                local _, merr = broker_call("media.import", {
+                    idempotency_key = "steamgriddb:media:" .. game_key .. ":" .. role .. ":" .. asset_id,
+                    plugin_id = PLUGIN_ID,
+                    game_id = params.game_id or game.id,
+                    role = role,
+                    source = "steamgriddb",
+                    source_asset_id = asset_id,
+                    -- Broker URL handle only: NEVER base64 blobs, NEVER direct file mutation.
+                    url = asset.url,
+                    mime = tostring(asset.mime or ""),
+                    width = tonumber(asset.width),
+                    height = tonumber(asset.height),
+                    replace_policy = "atomic_new_file",
+                })
+                if merr then
+                    warnings[#warnings + 1] = "media.import(" .. role .. ") failed: " .. merr
+                else
+                    imported[#imported + 1] = {
+                        role = role,
+                        asset_id = asset_id,
+                        url = asset.url,
+                        width = tonumber(asset.width),
+                        height = tonumber(asset.height),
+                    }
+                end
+            end
+        end
+    end
+
+    STATE.last_fetched_game = sgdb_game.name
+    report_progress(job_id, 5, 5, "succeeded",
+        "SteamGridDB imported " .. tostring(#imported) .. " artwork asset(s) for " .. sgdb_game.name)
+
+    return {
+        ok = true,
+        sgdb_game = sgdb_game,
+        selected = {
+            cover = best_cover and { id = best_cover.id, url = best_cover.url, width = best_cover.width, height = best_cover.height } or nil,
+            background = best_hero and { id = best_hero.id, url = best_hero.url, width = best_hero.width, height = best_hero.height } or nil,
+            logo = best_logo and { id = best_logo.id, url = best_logo.url, width = best_logo.width, height = best_logo.height } or nil,
+        },
+        imported = imported,
+        warnings = warnings,
+    }
+end
+
+-- ============================================================================
+-- Global Protocol v1 Entrypoints (called by core/plugins/host.blood)
+-- ============================================================================
+
+function initialize(params_json)
+    local params = json_decode(params_json or "{}") or {}
+    STATE.initialized = true
+    STATE.cancelled = false
+    if params.allow_nsfw == true then
+        STATE.allow_nsfw = true
+    end
+    return json_encode({
+        ok = true,
+        plugin_id = PLUGIN_ID,
+        protocol = 1,
+    })
+end
+
+function cancel(_params_json)
+    STATE.cancelled = true
+    return json_encode({ ok = true, cancelled = true })
+end
+
+function shutdown(_params_json)
+    STATE.cancelled = true
+    STATE.initialized = false
+    return json_encode({ ok = true })
+end
+
+function metadata_resolve(params_json)
+    local params, err = json_decode(params_json or "{}")
+    if err or type(params) ~= "table" then
+        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+    end
+    return json_encode(fetch_artwork_for_game(params))
+end
+
+function action_invoke(params_json)
+    local params, err = json_decode(params_json or "{}")
+    if err or type(params) ~= "table" then
+        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+    end
+    local action = tostring(params.action or "")
+    if action == "steamgriddb.fetch_artwork" then
+        return json_encode(fetch_artwork_for_game(params))
+    end
+    return json_encode({ ok = false, error = "unknown action: " .. action })
+end
+
+function job_run(params_json)
+    local params, err = json_decode(params_json or "{}")
+    if err or type(params) ~= "table" then
+        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+    end
+    local kind = tostring(params.kind or params.job or "steamgriddb.fetch_artwork")
+    if kind == "steamgriddb.fetch_artwork" then
+        return json_encode(fetch_artwork_for_game(params))
+    elseif kind == "steamgriddb.fetch_batch" and type(params.games) == "table" then
+        local results = json_array({})
+        for i = 1, #params.games do
+            if STATE.cancelled then break end
+            local item = params.games[i]
+            if type(item) == "table" then
+                local sub = {
+                    api_key = params.api_key,
+                    allow_nsfw = params.allow_nsfw,
+                    apply = params.apply,
+                    game_id = item.game_id or item.id,
+                    game = item,
+                    job_id = "steamgriddb.fetch_batch",
+                }
+                results[#results + 1] = fetch_artwork_for_game(sub)
+            end
+        end
+        return json_encode({ ok = true, processed = #results, results = results })
+    end
+    return json_encode({ ok = false, error = "unknown job kind: " .. kind })
+end
+
+function ui_resolve(params_json)
+    local params, err = json_decode(params_json or "{}")
+    if err or type(params) ~= "table" then
+        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+    end
+    local slot = tostring(params.slot or "")
+    local game = type(params.game) == "table" and params.game or params
+
+    if slot == "game.context_actions" then
+        local actions = json_array({})
+        local title = trim(tostring(game.name or game.title or ""))
+        local steam_appid = trim(tostring(game.steam_appid or ""))
+        if steam_appid == "" and (game.primary_source == "steam" or game.source == "steam") then
+            steam_appid = trim(tostring(game.store_game_id or ""))
+        end
+        if title ~= "" or is_digits(steam_appid) or game.id ~= nil then
+            actions[#actions + 1] = {
+                id = "steamgriddb.fetch_artwork",
+                label = "Fetch Artwork (SteamGridDB)",
+                action = "steamgriddb.fetch_artwork",
+                params = {
+                    game_id = game.id or game.game_id,
+                    name = title,
+                    steam_appid = is_digits(steam_appid) and steam_appid or nil,
+                },
+                enabled = true,
+            }
+        end
+        return json_encode({
+            slot = "game.context_actions",
+            component = "actions",
+            items = actions,
+        })
+    elseif slot == "settings.steamgriddb" then
+        local rows = json_array({
+            { label = "API Key", value = STATE.has_api_key and "Configured (DPAPI)" or "Not configured" },
+            { label = "Cover Aspect Preference", value = "3:4 / 2:3 vertical (600x900)" },
+            { label = "NSFW Filter", value = STATE.allow_nsfw and "Allowed" or "Filtered (Safe)" },
+            { label = "Last Fetched", value = STATE.last_fetched_game ~= "" and STATE.last_fetched_game or "None" },
+        })
+        return json_encode({
+            slot = "settings.steamgriddb",
+            component = "metadata-rows",
+            rows = rows,
+        })
+    end
+
+    return json_encode({
+        slot = slot,
+        items = json_array({}),
+    })
+end
+
+-- Export pure helpers for unit tests without polluting Protocol v1 globals.
+_STEAMGRIDDB = {
+    json_encode = json_encode,
+    json_decode = json_decode,
+    url_encode = url_encode,
+    is_allowed_https_url = is_allowed_https_url,
+    rank_assets = rank_assets,
+    pick_autocomplete_match = pick_autocomplete_match,
+}
