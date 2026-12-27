@@ -59,7 +59,7 @@ end)
 
 test('query uses only the matching library row and exact Steam source', function()
     games = [[{"games":[{"id":2,"steam_appid":9},{"id":7,"sources":[{"plugin_id":"steam-library","store_game_id":"220"}]}]}]]
-    assert(decode(metadata_resolve('{"game_id":7,"game":null,"steam_app_id":null}')).ok)
+    assert(decode(metadata_resolve('{"game_id":7,"game":null,"steam_app_id":null,"plugin_id":"steam-reviews"}')).ok)
     assert(urls[1] == 'https://store.steampowered.com/appreviews/220?json=1&num_per_page=5')
     assert(not decode(job_run('{"game_id":7,"game":{"id":2,"steam_appid":220}}')).ok and #urls == 1)
 end)
@@ -79,7 +79,7 @@ end)
 test('TTL hits, exact expiry and manual refresh without changed-score key collisions', function()
     assert(view('details.review-viewer') == 'null')
     metadata_resolve(request)
-    assert(writes[1].ttl_seconds == 86400)
+    assert(writes[1].ttl_seconds == 86400 and #writes[1].idempotency_key <= 64)
     assert(decode(job_run('{"game_id":7,"steam_app_id":"220","now_s":86499}')).cached and #urls == 1)
     action_invoke(action)
     assert(#urls == 2 and writes[1].idempotency_key == writes[2].idempotency_key)
@@ -122,11 +122,26 @@ test('compact broker bytes and escaped markup round trip without HTML', function
     assert(decode(job_run(request)).ok and cache.reviews[1].review == 'Nice')
     http = '{"status_code":200,"body":[256]}'
     assert(not decode(action_invoke(action)).ok and #writes == 1)
+    http = '{"status_code":200,"body":[]}'
+    assert(decode(action_invoke(action)).error == 'invalid_response' and #writes == 1)
 end)
 
 test('bounded scanning of a long review with malformed markup', function()
     http = response('{"review":"good' .. string.rep('<', 16000) .. '"}')
     assert(decode(job_run(request)).ok and cache.reviews[1].review == 'good')
+end)
+
+test('review text and score labels cannot trip the slot script guard', function()
+    http = response([[{"review":"Great JaVaScRiPt:VBSCRIPT: Data:Text/HTML \"game\""}]]):gsub('Overwhelmingly', 'JavaScript:')
+    assert(decode(job_run(request)).cached and cache.reviews[1].review == 'Great "game"')
+    local items = decode(view('game.section')).payload.items
+    assert(items[1].title == 'Positive · 96%' and items[2].title == 'Great "game"')
+end)
+
+test('positive summary without usable excerpts omits reviews', function()
+    http = response('{"review":"<br>"}')
+    assert(decode(job_run(request)).cached and cache.reviews == nil)
+    assert(#decode(view('game.section')).payload.items == 1)
 end)
 
 print('steam-reviews: ' .. passed .. ' passed')

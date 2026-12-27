@@ -97,15 +97,16 @@ local function decode(s)
     return result
 end
 
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do ESC_MAP[string.char(i)] = string.format('\\u%04x', i) end
+
 -- Only encode locally built objects, nonempty lists, strings, booleans and integers.
 local function encode(v)
     if v == null or v == nil then return 'null' end
     if type(v) == 'number' then return string.format('%.0f', v) end
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
     if #v > 0 then
@@ -115,6 +116,19 @@ local function encode(v)
     for k, item in pairs(v) do out[#out + 1] = encode(k) .. ':' .. encode(item) end
     table.sort(out) -- Canonical order for bounded local records used as write identities.
     return '{' .. table.concat(out, ',') .. '}'
+end
+
+-- Non-cryptographic fingerprint of the complete canonical value. Both
+-- rolling products stay below Lua's exact integer limit (2^53).
+local function digest(data)
+    local text = encode(data)
+    local a, b = 0, 0
+    for i = 1, #text do
+        local byte = text:byte(i)
+        a = (a * 257 + byte) % 2147483647
+        b = (b * 65599 + byte) % 2147483629
+    end
+    return string.format('%08x%08x', a, b)
 end
 
 local function object(value)
@@ -131,7 +145,7 @@ for i = 0, 255 do byte_chars[tostring(i)] = string.char(i) end
 -- inside strings in this conservative bound, never save a partial batch.
 local function dense(raw)
     local pos = 0
-    for i = 1, 301 do
+    for i = 1, 769 do
         pos = raw:find(',', pos + 1, true)
         if not pos then return false end
     end
@@ -144,6 +158,7 @@ local function http_reply(raw)
     local start = raw:match('^{"status_code":200,"body":%[()')
     if start and raw:sub(-2) == ']}' then
         if #raw > 32768 then return {too_large = true} end
+        if start == #raw - 1 then return {status_code = 200, body = ''} end
         local bytes = raw:sub(start, -3) .. ','
         local text, count = bytes:gsub('(%d%d?%d?),', byte_chars)
         -- Unmatched separators, noncanonical numbers and out-of-range bytes
@@ -204,6 +219,14 @@ local function decimal(id)
     if type(id) == 'string' and #id <= 20 and id:match('^[1-9]%d*$') then return id end
 end
 
+-- The host may name the destination plugin on the event envelope. Only
+-- nested source records always use plugin_id as store provenance.
+local function params(raw)
+    local p = decode(raw)
+    if p.plugin_id == 'steam-reviews' then p.plugin_id = nil end
+    return p
+end
+
 local function game_id(p)
     if p.game ~= nil and not object(p.game) then return nil end
     local nested = p.game and p.game.id
@@ -228,6 +251,14 @@ local function prefix(text, limit)
         limit = limit - 1
     end
     return text:sub(1, limit)
+end
+
+-- Match the slot guard even when a scheme occurs inside otherwise plain text.
+local function strip_schemes(text)
+    if not text:find(':', 1, true) then return text end
+    return text:gsub('[Jj][Aa][Vv][Aa][Ss][Cc][Rr][Ii][Pp][Tt]:', ' ')
+        :gsub('[Vv][Bb][Ss][Cc][Rr][Ii][Pp][Tt]:', ' ')
+        :gsub('[Dd][Aa][Tt][Aa]:[Tt][Ee][Xx][Tt]/[Hh][Tt][Mm][Ll]', ' ')
 end
 
 local function finish(p, id, reason)
@@ -307,7 +338,7 @@ local function plain(text, limit)
         parts[#parts + 1] = ' '
         pos = stop + 1
     end
-    text = table.concat(parts):gsub('[>%c]', ' '):gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '')
+    text = strip_schemes(table.concat(parts)):gsub('[>%c]', ' '):gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '')
     return prefix(text, limit)
 end
 
@@ -375,17 +406,20 @@ local function refresh(p, force)
     local data = score(body.query_summary)
     if not data or (body.success ~= 1 and body.success ~= true) then return finish(p, id, 'invalid_response') end
     data.appid, data.fetched_at = app, time
-    if data.total_positive + data.total_negative > 0 then data.reviews = excerpts(body.reviews) end
+    if data.total_positive + data.total_negative > 0 then
+        local top = excerpts(body.reviews)
+        if #top > 0 then data.reviews = top end
+    end
     local saved = rpc('kv.set', {key = key, value = data, ttl_seconds = TTL_SECONDS,
-        idempotency_key = key .. ':' .. encode(data)})
+        idempotency_key = key .. ':' .. digest(data)})
     if not saved then return finish(p, id, 'cache_failed') end
     return finish(p, id)
 end
 
-function metadata_resolve(raw) return refresh(decode(raw), false) end
-function job_run(raw) return refresh(decode(raw), false) end
+function metadata_resolve(raw) return refresh(params(raw), false) end
+function job_run(raw) return refresh(params(raw), false) end
 function action_invoke(raw)
-    local p = decode(raw)
+    local p = params(raw)
     if (p.action or p.action_id or p.id) ~= 'steam-reviews.refresh' then
         return '{"ok":false,"error":"unknown_action"}'
     end
@@ -393,7 +427,7 @@ function action_invoke(raw)
 end
 
 function ui_resolve(raw)
-    local p = decode(raw)
+    local p = params(raw)
     local slot = p.slot
     if slot == 'settings.steam-reviews' then
         return ui(slot, 'metadata-rows', {rows = {{label = 'Source', value = 'Steam AppID only'},

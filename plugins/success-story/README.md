@@ -14,7 +14,9 @@ metadata changes, `job.run` and **Refresh achievements** share a refresh path.
 `id` works too. With only a local ID, `games.query` must return the matching
 row in `games`. A game may have `sources` containing `plugin_id` and
 `store_game_id`. Use `provider` to select a source; otherwise the first
-supported source wins. One snapshot per game, not a sum across stores.
+supported source wins. Provider matching ignores case and a `-library` suffix.
+An invalid explicit ID does not trigger a library lookup. One snapshot per
+game, not a sum across stores.
 
 | Provider | Required game identifier | Expected complete response |
 | --- | --- | --- |
@@ -37,7 +39,7 @@ floored percentage, platinum (all unlocked, nonempty), unlocked tier counts
 and up to three recent and three rarest unlocks. Rarity is a global percentage:
 ≤3 ultra-rare, ≤10 rare, otherwise common. Missing rates are unknown, not zero.
 Highlights retain timestamps and available rates in basis points. Write keys
-include the entire canonical summary, not just counts. A successful empty set
+use a compact digest of the entire canonical summary. A successful empty set
 clears old progress. Failures report through `jobs.progress` and the result;
 429 is `rate_limited`, 5xx is `http_error`. No automatic retry.
 
@@ -59,7 +61,7 @@ checks do not establish live service availability or credential injection.
 Supply compact complete responses (`status_code` and `body` as JSON text,
 object, or Blood's compact byte vector). JSON is limited to 64 KiB and 16
 levels; compact byte-vector envelopes to 32 KiB. A conservative density guard
-rejects more than 300 commas per envelope (after byte expansion, including
+rejects more than 768 commas per envelope (after byte expansion, including
 commas in text) with `response_too_large`. VM limits also apply. Never truncate
 an achievement set to fit; a partial set could produce a false 100% badge.
 

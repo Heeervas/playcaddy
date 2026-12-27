@@ -50,6 +50,34 @@ local function decode(s)
             end
         end
     end
+    -- The player and global lists share one VM budget. Match only complete
+    -- compact rows; other field orders, escapes and extra fields fall back to
+    -- the normal JSON parser without advancing pos.
+    local function steam_row()
+        local api, flag, time, after = s:match('^{"apiname":"([^"\\%c]+)","achieved":([01]),"unlocktime":(%d+)()', pos)
+        local row
+        if api and #time <= 15 and not time:match('^0%d') then
+            row = {apiname = api, achieved = tonumber(flag), unlocktime = tonumber(time)}
+            if s:sub(after, after) == '}' then
+                pos = after + 1
+                return row
+            end
+            local name, desc, stop = s:match('^,"name":"([^"\\%c]*)","description":"([^"\\%c]*)"}()', after)
+            if name then
+                row.name, row.description, pos = name, desc, stop
+                return row
+            end
+        else
+            local name, next_pos = s:match('^{"name":"([^"\\%c]+)"()', pos)
+            if not name then return nil end
+            row, after = {name = name}, next_pos
+        end
+        local pct, stop = s:match('^,"percent":([%d%.]+)}()', after)
+        if pct and #pct <= 24 and not pct:match('^0%d') and (pct:match('^%d+$') or pct:match('^%d+%.%d+$')) then
+            row.percent, pos = tonumber(pct), stop
+            return row
+        end
+    end
     local function value(depth)
         assert(depth <= 16)
         local c = peek()
@@ -70,10 +98,13 @@ local function decode(s)
                         if v ~= null then result[key] = v end
                     else
                         -- Keep null array slots so ipairs reaches later elements.
-                        result[#result + 1] = value(depth + 1)
+                        local row = depth <= 14 and steam_row()
+                        result[#result + 1] = row or value(depth + 1)
                     end
-                    if peek() == close then break end
-                    assert(peek() == ',')
+                    local delimiter = s:sub(pos, pos)
+                    if delimiter <= ' ' then delimiter = peek() end
+                    if delimiter == close then break end
+                    assert(delimiter == ',')
                     pos = pos + 1
                 end
             end
@@ -97,15 +128,16 @@ local function decode(s)
     return result
 end
 
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do ESC_MAP[string.char(i)] = string.format('\\u%04x', i) end
+
 -- Only encode locally built objects, nonempty lists, strings, booleans and integers.
 local function encode(v)
     if v == null or v == nil then return 'null' end
     if type(v) == 'number' then return string.format('%.0f', v) end
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
     if #v > 0 then
@@ -117,6 +149,19 @@ local function encode(v)
     return '{' .. table.concat(out, ',') .. '}'
 end
 
+-- Non-cryptographic fingerprint of the complete canonical value. Both
+-- rolling products stay below Lua's exact integer limit (2^53).
+local function digest(data)
+    local text = encode(data)
+    local a, b = 0, 0
+    for i = 1, #text do
+        local byte = text:byte(i)
+        a = (a * 257 + byte) % 2147483647
+        b = (b * 65599 + byte) % 2147483629
+    end
+    return string.format('%08x%08x', a, b)
+end
+
 local function object(value)
     return type(value) == 'table' and value ~= null
 end
@@ -125,13 +170,13 @@ end
 -- full JSON number per byte exhausts the VM budget even on ordinary replies.
 -- Only fast-path that exact envelope; use the audited decoder for the JSON.
 local byte_chars = {}
-for i = 0, 255 do byte_chars[tostring(i)] = string.char(i) end
+for i = 0, 255 do byte_chars[tostring(i) .. ','] = string.char(i) end
 
 -- Dense batches can exhaust the VM before the byte ceiling. Include commas
 -- inside strings in this conservative bound, never save a partial batch.
 local function dense(raw)
     local pos = 0
-    for i = 1, 301 do
+    for i = 1, 769 do
         pos = raw:find(',', pos + 1, true)
         if not pos then return false end
     end
@@ -144,8 +189,9 @@ local function http_reply(raw)
     local start = raw:match('^{"status_code":200,"body":%[()')
     if start and raw:sub(-2) == ']}' then
         if #raw > 32768 then return {too_large = true} end
+        if start == #raw - 1 then return {status_code = 200, body = ''} end
         local bytes = raw:sub(start, -3) .. ','
-        local text, count = bytes:gsub('(%d%d?%d?),', byte_chars)
+        local text, count = bytes:gsub('%d%d?%d?,', byte_chars)
         -- Unmatched separators, noncanonical numbers and out-of-range bytes
         -- leave extra characters instead of producing one byte per token.
         assert(#text == count)
@@ -204,6 +250,14 @@ local function decimal(id)
     if type(id) == 'string' and #id <= 20 and id:match('^[1-9]%d*$') then return id end
 end
 
+-- The host may name the destination plugin on the event envelope. Only
+-- nested source records always use plugin_id as store provenance.
+local function params(raw)
+    local p = decode(raw)
+    if p.plugin_id == 'success-story' then p.plugin_id = nil end
+    return p
+end
+
 local function game_id(p)
     if p.game ~= nil and not object(p.game) then return nil end
     local nested = p.game and p.game.id
@@ -228,6 +282,14 @@ local function prefix(text, limit)
         limit = limit - 1
     end
     return text:sub(1, limit)
+end
+
+-- Match the slot guard even when a scheme occurs inside otherwise plain text.
+local function strip_schemes(text)
+    if not text:find(':', 1, true) then return text end
+    return text:gsub('[Jj][Aa][Vv][Aa][Ss][Cc][Rr][Ii][Pp][Tt]:', ' ')
+        :gsub('[Vv][Bb][Ss][Cc][Rr][Ii][Pp][Tt]:', ' ')
+        :gsub('[Dd][Aa][Tt][Aa]:[Tt][Ee][Xx][Tt]/[Hh][Tt][Mm][Ll]', ' ')
 end
 
 local function finish(p, id, reason)
@@ -266,6 +328,7 @@ local function segment(value)
 end
 
 local function source(row, wanted)
+    if type(wanted) == 'string' then wanted = wanted:lower():gsub('%-library$', '') end
     local name = row.provider or row.plugin_id or row.source_plugin or row.store or row.source or row.primary_source
     if type(name) == 'string' then name = name:lower():gsub('%-library$', '') end
     if not name and (row.steam_appid or row.steam_app_id) then name = 'steam' end
@@ -284,8 +347,13 @@ end
 local function target(p, id)
     local provider, game = source(p)
     if provider then return provider, game end
+    -- An explicit claim that failed validation must not select another game.
+    if p.store_game_id ~= nil or p.external_id ~= nil or p.steam_appid ~= nil or p.steam_app_id ~= nil
+        or p.client_id ~= nil or p.deployment_id ~= nil or p.ra_game_id ~= nil or p.appid ~= nil then
+        return nil
+    end
     local row = p.game or p
-    if row == p and not p.sources and not (p.store_game_id or p.external_id or p.steam_appid or p.steam_app_id) then
+    if row == p and not p.sources then
         row = lookup(id)
     end
     if not row then return nil end
@@ -303,11 +371,17 @@ end
 
 local function title(value)
     if type(value) ~= 'string' then return nil end
-    local text = prefix(value, 96):gsub('[<>%c]', ' '):gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '')
+    local text = prefix(value, 96)
+    if text == '' then return nil end
+    if text:match('^[%w_]+$') then return text end
+    if not text:find('[<>%c:]') and not text:find('  ', 1, true)
+        and text:sub(1, 1) ~= ' ' and text:sub(-1) ~= ' ' then return text end
+    text = strip_schemes(text):gsub('[<>%c]', ' '):gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '')
     if text ~= '' then return text end
 end
 
 local function timestamp(value)
+    if value == nil then return nil end
     if type(value) == 'string' and value:match('^%d+$') then value = tonumber(value) end
     if integer(value) and value > 0 then return value end
     if type(value) == 'string' and #value <= 35 and value:match('^%d%d%d%d%-%d%d%-%d%d[ T]%d%d:%d%d:%d%d[%d%.Z:+%-]*$') then
@@ -316,12 +390,17 @@ local function timestamp(value)
 end
 
 local function rate(n)
+    if n == nil then return nil end
     if type(n) == 'string' then n = tonumber(n) end
     if type(n) == 'number' and n >= 0 and n <= 100 then return n end
 end
 
+local function local_rate(row)
+    return rate(row.percent) or rate(row.rarity) or rate(row.unlockPercentage) or rate(row.rarity_percent)
+end
+
 local function rarity(row, players, global)
-    local pct = rate(row.percent or row.rarity or row.unlockPercentage or row.rarity_percent or global[row.apiname])
+    local pct = local_rate(row) or rate(global[row.apiname])
     if not pct and players and players > 0 and integer(row.NumAwarded) then
         pct = rate(100 * row.NumAwarded / players)
     end
@@ -332,8 +411,9 @@ local function rarity(row, players, global)
 end
 
 local function unlock(provider, row)
-    local when = timestamp(row.unlocktime or row.date_unlocked or row.unlockTime or row.unlockTimestamp
-        or row.DateEarned or row.DateEarnedHardcore or row.unlocked_at or row.unlockedAt)
+    local when = timestamp(row.unlocktime) or timestamp(row.date_unlocked) or timestamp(row.unlockTime)
+        or timestamp(row.unlockTimestamp) or timestamp(row.DateEarned) or timestamp(row.DateEarnedHardcore)
+        or timestamp(row.unlocked_at) or timestamp(row.unlockedAt)
     local flag = row.achieved
     if flag == nil then flag = row.unlocked end
     if flag == nil then flag = row.isUnlocked end
@@ -349,7 +429,7 @@ local function rank(list, entry, field, ascending)
     local pos = 1
     while list[pos] do
         local a, b = entry[field], list[pos][field]
-        if type(a) == type(b) and a ~= b then
+        if a ~= b and type(a) == type(b) then
             if (a < b) == ascending then break end
         elseif entry.title < list[pos].title then
             break
@@ -403,7 +483,7 @@ end
 local function steam_rates(game, rows)
     local rates = {}
     for _, row in ipairs(rows) do
-        if object(row) and (row.achieved == 1 or row.achieved == true) and not rate(row.percent or row.rarity) then
+        if object(row) and (row.achieved == 1 or row.achieved == true) and not local_rate(row) then
             local body, reason = get('https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid=' .. game)
             if not body then return nil, reason end
             local stats = body.achievementpercentages
@@ -452,15 +532,15 @@ local function refresh(p)
     if not data then return finish(p, id, reason) end
     data.game_id, data.provider, data.store_game_id = id, provider, game
     local key = 'success-story:' .. encode(id)
-    local saved = rpc('kv.set', {key = key, value = data, idempotency_key = key .. ':' .. encode(data)})
+    local saved = rpc('kv.set', {key = key, value = data, idempotency_key = key .. ':' .. digest(data)})
     if not saved then return finish(p, id, 'cache_failed') end
     return finish(p, id)
 end
 
-function metadata_resolve(raw) return refresh(decode(raw)) end
-function job_run(raw) return refresh(decode(raw)) end
+function metadata_resolve(raw) return refresh(params(raw)) end
+function job_run(raw) return refresh(params(raw)) end
 function action_invoke(raw)
-    local p = decode(raw)
+    local p = params(raw)
     if (p.action or p.action_id or p.id) ~= 'success-story.refresh' then
         return '{"ok":false,"error":"unknown_action"}'
     end
@@ -486,7 +566,7 @@ local function highlights(data)
 end
 
 function ui_resolve(raw)
-    local p = decode(raw)
+    local p = params(raw)
     local slot = p.slot
     if slot == 'game.context_actions' then
         return ui(slot, 'actions', {actions = {{id = 'success-story.refresh', label = 'Refresh achievements'}}})
