@@ -28,23 +28,30 @@ local ssub = string.sub
 local tconcat = table.concat
 local tsort = table.sort
 
--- Explicit array marker for deterministic JSON encoding of empty lists.
+local lgetmetatable = getmetatable
+local lsetmetatable = setmetatable
+
+-- Explicit array marker for deterministic JSON encoding AND strict array validation on decode.
 local ARRAY_MT = { __is_json_array = true }
 local JSON_NULL = {}
 
 local function json_array(t)
     t = t or {}
-    return setmetatable(t, ARRAY_MT)
+    return lsetmetatable(t, ARRAY_MT)
+end
+
+local function is_decoded_json_array(t)
+    return ltype(t) == "table" and lgetmetatable(t) == ARRAY_MT
 end
 
 local function is_json_array(t)
-    if type(t) ~= "table" then return false end
-    if getmetatable(t) == ARRAY_MT then return true end
+    if ltype(t) ~= "table" then return false end
+    if lgetmetatable(t) == ARRAY_MT then return true end
     if t[1] == nil then return false end
     local count = 0
     local max_i = 0
-    for k, _ in pairs(t) do
-        if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
+    for k, _ in lpairs(t) do
+        if ltype(k) ~= "number" or k < 1 or mfloor(k) ~= k then
             return false
         end
         count = count + 1
@@ -266,8 +273,12 @@ local function json_parse_string(s, pos)
 end
 
 local json_parse_value
+local json_parse_object
 
 local function json_parse_array(s, pos, depth)
+    if depth > MAX_JSON_DEPTH then
+        return nil, pos, "json nesting too deep"
+    end
     local arr = json_array({})
     pos = pos + 1
     local b = sbyte(s, pos)
@@ -280,7 +291,21 @@ local function json_parse_array(s, pos, depth)
     end
     local n = 0
     while true do
-        local val, next_pos, err = json_parse_value(s, pos, depth + 1)
+        local val, next_pos, err
+        if b == 123 then -- '{' fast-path for object arrays (e.g. GetOwnedGames)
+            val, next_pos, err = json_parse_object(s, pos, depth + 1)
+        elseif b == 34 then -- '"' fast-path for string arrays
+            local vstart = pos + 1
+            local vq = sfind(s, '"', vstart, true)
+            if vq and vq < JSON_NEXT_BS then
+                val = ssub(s, vstart, vq - 1)
+                next_pos = vq + 1
+            else
+                val, next_pos, err = json_parse_string(s, pos)
+            end
+        else
+            val, next_pos, err = json_parse_value(s, pos, depth + 1)
+        end
         if err then return nil, next_pos, err end
         n = n + 1
         arr[n] = val
@@ -294,13 +319,21 @@ local function json_parse_array(s, pos, depth)
             return arr, pos + 1, nil
         elseif b == 44 then -- ','
             pos = pos + 1
+            b = sbyte(s, pos)
+            if b and b <= 32 then
+                pos = json_skip_ws(s, pos)
+                b = sbyte(s, pos)
+            end
         else
             return nil, pos, "expected ',' or ']' in array"
         end
     end
 end
 
-local function json_parse_object(s, pos, depth)
+json_parse_object = function(s, pos, depth)
+    if depth > MAX_JSON_DEPTH then
+        return nil, pos, "json nesting too deep"
+    end
     local obj = {}
     pos = pos + 1
     local b = sbyte(s, pos)
@@ -332,19 +365,26 @@ local function json_parse_object(s, pos, depth)
             if err then return nil, next_pos, err end
             pos = next_pos
         end
-        b = sbyte(s, pos)
-        if b and b <= 32 then
-            pos = json_skip_ws(s, pos)
+        -- Compact-JSON fast path: ':' followed immediately by non-whitespace value byte
+        local col, vb = sbyte(s, pos, pos + 1)
+        if col == 58 and vb and vb > 32 then
+            pos = pos + 1
+            b = vb
+        else
+            b = col
+            if b and b <= 32 then
+                pos = json_skip_ws(s, pos)
+                b = sbyte(s, pos)
+            end
+            if b ~= 58 then -- ':'
+                return nil, pos, "expected ':' after key"
+            end
+            pos = pos + 1
             b = sbyte(s, pos)
-        end
-        if b ~= 58 then -- ':'
-            return nil, pos, "expected ':' after key"
-        end
-        pos = pos + 1
-        b = sbyte(s, pos)
-        if b and b <= 32 then
-            pos = json_skip_ws(s, pos)
-            b = sbyte(s, pos)
+            if b and b <= 32 then
+                pos = json_skip_ws(s, pos)
+                b = sbyte(s, pos)
+            end
         end
         -- Inlined fast-paths for common scalar values (string, integer, bool)
         local val
@@ -364,7 +404,7 @@ local function json_parse_object(s, pos, depth)
             local _, d_end = sfind(s, "^%d+", pos)
             local nb = sbyte(s, d_end + 1)
             if nb ~= 46 and nb ~= 69 and nb ~= 101 then
-                val = tonumber(ssub(s, pos, d_end))
+                val = ltonumber(ssub(s, pos, d_end))
                 pos = d_end + 1
             else
                 local vpos, verr
@@ -390,18 +430,27 @@ local function json_parse_object(s, pos, depth)
         if val ~= JSON_NULL then
             obj[key] = val
         end
-        b = sbyte(s, pos)
-        if b and b <= 32 then
-            pos = json_skip_ws(s, pos)
-            b = sbyte(s, pos)
-        end
-        if b == 125 then -- '}'
-            return obj, pos + 1, nil
-        elseif b == 44 then -- ','
+        -- Compact-JSON fast path: ',' followed by '"' or immediate '}'
+        local sep, nb = sbyte(s, pos, pos + 1)
+        if sep == 44 and nb == 34 then
             pos = pos + 1
-            b = sbyte(s, pos)
+            b = 34
+        elseif sep == 125 then
+            return obj, pos + 1, nil
         else
-            return nil, pos, "expected ',' or '}' in object"
+            b = sep
+            if b and b <= 32 then
+                pos = json_skip_ws(s, pos)
+                b = sbyte(s, pos)
+            end
+            if b == 125 then -- '}'
+                return obj, pos + 1, nil
+            elseif b == 44 then -- ','
+                pos = pos + 1
+                b = sbyte(s, pos)
+            else
+                return nil, pos, "expected ',' or '}' in object"
+            end
         end
     end
 end
@@ -594,6 +643,167 @@ local function join_path(base, rel)
     return base .. sep .. clean_rel
 end
 
+local HTTP_UNESC_MAP = {
+    ['"'] = '"',
+    ['\\'] = '\\',
+    ['/'] = '/',
+    b = '\b',
+    f = '\f',
+    n = '\n',
+    r = '\r',
+    t = '\t',
+}
+
+--- Extract outer HTTP envelope metadata and raw (still JSON-escaped) body slice in O(1) steps.
+--- Validates all non-body envelope fields with full `json_decode` on the tiny shell.
+local function split_http_envelope_raw(raw)
+    if ltype(raw) ~= "string" then return nil, nil end
+    local len = #raw
+    if len < 128 then return nil, nil end
+
+    local first = json_skip_ws(raw, 1)
+    if sbyte(raw, first) ~= 123 then return nil, nil end
+    local last = len
+    while last > first do
+        local lb = sbyte(raw, last)
+        if lb == 32 or lb == 9 or lb == 10 or lb == 13 then
+            last = last - 1
+        else
+            break
+        end
+    end
+    if sbyte(raw, last) ~= 125 then return nil, nil end
+
+    local b_key_s, b_key_e = sfind(raw, '"body"', first + 1, true)
+    if not b_key_s then return nil, nil end
+    local prev_i = b_key_s - 1
+    while prev_i > first do
+        local pb = sbyte(raw, prev_i)
+        if pb == 32 or pb == 9 or pb == 10 or pb == 13 then
+            prev_i = prev_i - 1
+        else
+            break
+        end
+    end
+    local prev_b = sbyte(raw, prev_i)
+    if prev_b ~= 123 and prev_b ~= 44 then return nil, nil end
+
+    local p = json_skip_ws(raw, b_key_e + 1)
+    if sbyte(raw, p) ~= 58 then return nil, nil end
+    p = json_skip_ws(raw, p + 1)
+    if sbyte(raw, p) ~= 34 then return nil, nil end
+    local body_start = p + 1
+
+    -- Check tail (last 1024 bytes) for trailing fields after "body" (`",` with unescaped quote)
+    -- before accepting Case 1 (body as the last key ending with `"}`).
+    local body_end_q = nil
+    local scan_from = last - 1024
+    if scan_from < body_start then scan_from = body_start end
+    local comma_q = sfind(raw, '",', scan_from, true)
+    while comma_q do
+        local bsc = 0
+        local bi = comma_q - 1
+        while bi >= body_start and sbyte(raw, bi) == 92 do
+            bsc = bsc + 1
+            bi = bi - 1
+        end
+        if bsc % 2 == 0 then
+            body_end_q = comma_q
+            break
+        end
+        comma_q = sfind(raw, '",', comma_q + 2, true)
+    end
+
+    if not body_end_q then
+        local q_cand = last - 1
+        while q_cand >= body_start do
+            local qb = sbyte(raw, q_cand)
+            if qb == 32 or qb == 9 or qb == 10 or qb == 13 then
+                q_cand = q_cand - 1
+            else
+                break
+            end
+        end
+        if sbyte(raw, q_cand) == 34 then
+            local bsc = 0
+            local bi = q_cand - 1
+            while bi >= body_start and sbyte(raw, bi) == 92 do
+                bsc = bsc + 1
+                bi = bi - 1
+            end
+            if bsc % 2 == 0 then
+                body_end_q = q_cand
+            end
+        end
+    end
+
+    if not body_end_q then return nil, nil end
+
+    -- Validate all envelope fields except body string via full json_decode on the tiny shell
+    local shell = ssub(raw, first, body_start - 1) .. ssub(raw, body_end_q, last)
+    local env, serr = json_decode(shell)
+    if serr or ltype(env) ~= "table" then
+        return nil, nil
+    end
+
+    return env, ssub(raw, body_start, body_end_q - 1)
+end
+
+--- Fast-path decoder for large broker `http.request` JSON envelopes (`{"status":200,"body":"..."}`).
+--- Uses a single native table-driven `gsub` to unescape `"body"` and validates the outer shell via
+--- `json_decode`, falling back to full `json_decode` on any edge case (e.g. `\uXXXX`, non-string body).
+local function decode_http_envelope(raw)
+    local env, body_raw = split_http_envelope_raw(raw)
+    if not env then return nil end
+    local body = sgsub(body_raw, "\\(.)", HTTP_UNESC_MAP)
+    if sfind(body, "\\", 1, true) == nil then
+        -- Proves body_raw had zero \uXXXX, zero invalid escapes, and zero literal backslashes.
+        env.body = body
+        env._body_no_bs = true
+        return env
+    end
+    -- Rare path: body contains a backslash (literal \\, \uXXXX, or invalid escape).
+    -- Fall back to full json_decode if \uXXXX or any non-standard escape is present.
+    if sfind(body_raw, "\\u", 1, true) or sfind(body_raw, '\\[^"\\/bfnrt]') then
+        return nil
+    end
+    env.body = body
+    env._body_no_bs = false
+    return env
+end
+
+local function broker_http_get_raw_envelope(url)
+    if ltype(host_call) ~= "function" then
+        return nil, "HOST_CALL_UNAVAILABLE"
+    end
+    local encoded = '{"method":"GET","plugin_id":"steam-library","url":' .. json_escape_str(url) .. "}"
+    local ok, raw = pcall(host_call, "http.request", encoded)
+    if not ok then
+        return nil, ltostring(raw)
+    end
+    if raw == nil or raw == "" or raw == "null" or raw == "{}" then
+        return { ok = true }, nil
+    end
+    -- Zero-unescape fast split for large HTTP envelopes (lets streaming parsers skip 300k-step gsub)
+    if #raw >= 4096 then
+        local env, body_raw = split_http_envelope_raw(raw)
+        if env and body_raw then
+            env._body_raw = body_raw
+            env._raw_envelope = raw
+            return env, nil
+        end
+    end
+    local fast = decode_http_envelope(raw)
+    if fast ~= nil then
+        return fast, nil
+    end
+    local decoded, err = json_decode(raw)
+    if err then
+        return nil, "invalid broker response: " .. err
+    end
+    return decoded or {}, nil
+end
+
 local function broker_call_raw(method, encoded_json)
     if ltype(host_call) ~= "function" then
         return nil, "HOST_CALL_UNAVAILABLE"
@@ -602,8 +812,14 @@ local function broker_call_raw(method, encoded_json)
     if not ok then
         return nil, ltostring(raw)
     end
-    if raw == nil or raw == "" or raw == "null" or raw == '{"ok":true}' then
+    if raw == nil or raw == "" or raw == "null" or raw == '{"ok":true}' or raw == "{}" then
         return { ok = true }, nil
+    end
+    if method == "http.request" then
+        local fast = decode_http_envelope(raw)
+        if fast ~= nil then
+            return fast, nil
+        end
     end
     local decoded, err = json_decode(raw)
     if err then
@@ -893,7 +1109,310 @@ local function parse_appmanifest_acf(acf_text, library_path)
     }, nil
 end
 
-local function parse_owned_games_json(raw_json)
+local OWNED_KEEP = {
+    appid = 1,
+    name = 2,
+    playtime_forever = 3,
+    rtime_last_played = 4,
+    img_icon_url = 5,
+}
+
+--- True single-pass monotone cursor parser for large compact GetOwnedGames JSON payloads (>= 4 KiB).
+--- Touches every byte at most once and skips unused fields without allocating strings or tables.
+--- Falls back to full json_decode on any escaping, whitespace, or structural anomaly.
+local function try_fast_parse_owned_games(raw_json, body_no_bs)
+    local len = #raw_json
+    if len < 4096 then return nil end
+    if not body_no_bs and sfind(raw_json, "\\", 1, true) then return nil end
+
+    local gs, ge = sfind(raw_json, '"games":[', 1, true)
+    if not gs then return nil end
+    local pos = ge + 1
+    local b = sbyte(raw_json, pos)
+    if b == 93 then return {} end
+    if b ~= 123 then return nil end
+
+    local out = {}
+    local n = 0
+    while true do
+        if sbyte(raw_json, pos) ~= 123 then return nil end
+        pos = pos + 1
+        b = sbyte(raw_json, pos)
+        local appid_num, name, mins, last_played, icon = nil, nil, 0, nil, nil
+
+        if b == 125 then
+            pos = pos + 1
+        else
+            while true do
+                if b ~= 34 then return nil end
+                local kq = sfind(raw_json, '"', pos + 1, true)
+                if not kq or sbyte(raw_json, kq + 1) ~= 58 then return nil end
+                local key = ssub(raw_json, pos + 1, kq - 1)
+                pos = kq + 2
+                b = sbyte(raw_json, pos)
+                local kind = OWNED_KEEP[key]
+
+                if kind == 2 or kind == 5 then -- name / img_icon_url
+                    if b == 34 then
+                        local vq = sfind(raw_json, '"', pos + 1, true)
+                        if not vq then return nil end
+                        local sval = ssub(raw_json, pos + 1, vq - 1)
+                        if kind == 2 then name = sval else icon = sval end
+                        pos = vq + 1
+                    elseif b == 110 and ssub(raw_json, pos, pos + 3) == "null" then
+                        pos = pos + 4
+                    else
+                        return nil
+                    end
+                elseif kind then -- appid / playtime_forever / rtime_last_played
+                    if b and b >= 48 and b <= 57 then
+                        local num = b - 48
+                        pos = pos + 1
+                        b = sbyte(raw_json, pos)
+                        while b and b >= 48 and b <= 57 do
+                            num = num * 10 + (b - 48)
+                            pos = pos + 1
+                            b = sbyte(raw_json, pos)
+                        end
+                        if b == 46 or b == 69 or b == 101 then return nil end
+                        if kind == 1 then
+                            appid_num = num
+                        elseif kind == 3 then
+                            mins = num
+                        else
+                            if num > 0 then last_played = num end
+                        end
+                    elseif b == 110 and ssub(raw_json, pos, pos + 3) == "null" then
+                        pos = pos + 4
+                    else
+                        return nil
+                    end
+                else
+                    -- Skip unused field without slicing or allocating
+                    if b == 34 then
+                        local vq = sfind(raw_json, '"', pos + 1, true)
+                        if not vq then return nil end
+                        pos = vq + 1
+                    elseif b == 91 then
+                        local ae = sfind(raw_json, "]", pos + 1, true)
+                        if not ae then return nil end
+                        local nested_arr = sfind(raw_json, "[", pos + 1, true)
+                        if nested_arr and nested_arr < ae then return nil end
+                        pos = ae + 1
+                    elseif b == 123 then
+                        return nil
+                    elseif b == 116 then -- true
+                        pos = pos + 4
+                    elseif b == 102 then -- false
+                        pos = pos + 5
+                    elseif b == 110 then -- null
+                        pos = pos + 4
+                    else
+                        -- Number scalar
+                        pos = pos + 1
+                        b = sbyte(raw_json, pos)
+                        while b and b ~= 44 and b ~= 125 do
+                            pos = pos + 1
+                            b = sbyte(raw_json, pos)
+                        end
+                    end
+                end
+
+                b = sbyte(raw_json, pos)
+                if b == 44 then
+                    pos = pos + 1
+                    b = sbyte(raw_json, pos)
+                elseif b == 125 then
+                    pos = pos + 1
+                    break
+                else
+                    return nil
+                end
+            end
+        end
+
+        if appid_num ~= nil then
+            local appid = ltostring(appid_num)
+            local clean_name = name and trim(name) or ""
+            n = n + 1
+            out[n] = {
+                appid = appid,
+                name = clean_name ~= "" and clean_name or ("Steam App " .. appid),
+                playtime_baseline_s = mfloor(mins * 60),
+                last_activity_unix = last_played,
+                img_icon_url = icon,
+            }
+        end
+
+        b = sbyte(raw_json, pos)
+        if b == 44 then
+            pos = pos + 1
+        elseif b == 93 then
+            local tail = trim(ssub(raw_json, pos + 1, len))
+            if tail == "}}" or tail == "} }" then
+                return out
+            end
+            return nil
+        else
+            return nil
+        end
+    end
+end
+
+--- Direct single-pass parser over a JSON-escaped GetOwnedGames `body_raw` slice
+--- (avoids 300k-step gsub unescape; batches string.byte reads to stay well under 500k steps).
+local function try_fast_parse_owned_games_escaped(body_raw)
+    local len = #body_raw
+    if len < 4096 then return nil end
+
+    local gs, ge = sfind(body_raw, '\\"games\\":[', 1, true)
+    if not gs then return nil end
+    local pos = ge + 1
+    local b = sbyte(body_raw, pos)
+    if b == 93 then return {} end
+    if b ~= 123 then return nil end
+
+    local out = {}
+    local n = 0
+    while true do
+        -- Expect '{' followed by `\"` (or '}' for empty object)
+        local ob, b1, b2 = sbyte(body_raw, pos, pos + 2)
+        if ob ~= 123 then return nil end
+        local appid_num, name, mins, last_played = nil, nil, 0, nil
+
+        if b1 == 125 then
+            pos = pos + 2
+        else
+            pos = pos + 1
+            while true do
+                -- b1, b2 must be `\"`
+                if b1 ~= 92 or b2 ~= 34 then return nil end
+                local kbs = sfind(body_raw, "\\", pos + 2, true)
+                if not kbs then return nil end
+                local q1, col, vb1, vb2 = sbyte(body_raw, kbs + 1, kbs + 4)
+                if q1 ~= 34 or col ~= 58 then return nil end
+                local klen = kbs - pos - 2
+                local kind = nil
+                if klen == 4 or klen == 5 or klen == 16 or klen == 17 then
+                    kind = OWNED_KEEP[ssub(body_raw, pos + 2, kbs - 1)]
+                end
+                pos = kbs + 3
+
+                if kind == 2 then -- name
+                    if vb1 == 92 and vb2 == 34 then
+                        local vbs = sfind(body_raw, "\\", pos + 2, true)
+                        if not vbs or sbyte(body_raw, vbs + 1) ~= 34 then return nil end
+                        name = ssub(body_raw, pos + 2, vbs - 1)
+                        pos = vbs + 2
+                    elseif vb1 == 110 then
+                        pos = pos + 4
+                    else
+                        return nil
+                    end
+                elseif kind then -- appid (1) / playtime_forever (3) / rtime_last_played (4)
+                    if vb1 and vb1 >= 48 and vb1 <= 57 then
+                        local num = vb1 - 48
+                        if vb2 and vb2 >= 48 and vb2 <= 57 then
+                            num = num * 10 + (vb2 - 48)
+                            pos = pos + 2
+                            local nb = sbyte(body_raw, pos)
+                            while nb and nb >= 48 and nb <= 57 do
+                                num = num * 10 + (nb - 48)
+                                pos = pos + 1
+                                nb = sbyte(body_raw, pos)
+                            end
+                            if nb == 46 or nb == 69 or nb == 101 then return nil end
+                        else
+                            if vb2 == 46 or vb2 == 69 or vb2 == 101 then return nil end
+                            pos = pos + 1
+                        end
+                        if kind == 1 then appid_num = num
+                        elseif kind == 3 then mins = num
+                        else if num > 0 then last_played = num end end
+                    elseif vb1 == 110 then
+                        pos = pos + 4
+                    else
+                        return nil
+                    end
+                else
+                    -- Skip unused field without slicing or allocating
+                    if vb1 == 92 and vb2 == 34 then
+                        local vbs = sfind(body_raw, "\\", pos + 2, true)
+                        if not vbs or sbyte(body_raw, vbs + 1) ~= 34 then return nil end
+                        pos = vbs + 2
+                    elseif vb1 == 91 then
+                        local ae = sfind(body_raw, "]", pos + 1, true)
+                        if not ae then return nil end
+                        pos = ae + 1
+                    elseif vb1 == 123 then
+                        return nil
+                    elseif vb1 == 116 then
+                        pos = pos + 4
+                    elseif vb1 == 102 then
+                        pos = pos + 5
+                    elseif vb1 == 110 then
+                        pos = pos + 4
+                    else
+                        -- Short number scalar: advance linearly past digits without scanning to '}'
+                        if vb2 == 44 or vb2 == 125 then
+                            pos = pos + 1
+                        else
+                            pos = pos + 2
+                            local nb = sbyte(body_raw, pos)
+                            while nb and nb ~= 44 and nb ~= 125 do
+                                pos = pos + 1
+                                nb = sbyte(body_raw, pos)
+                            end
+                        end
+                    end
+                end
+
+                local sep, nb1, nb2 = sbyte(body_raw, pos, pos + 2)
+                if sep == 44 then
+                    pos = pos + 1
+                    b1, b2 = nb1, nb2
+                elseif sep == 125 then
+                    pos = pos + 1
+                    break
+                else
+                    return nil
+                end
+            end
+        end
+
+        if appid_num ~= nil then
+            local appid = ltostring(appid_num)
+            n = n + 1
+            out[n] = {
+                appid = appid,
+                name = (name and name ~= "") and name or ("Steam App " .. appid),
+                playtime_baseline_s = mfloor(mins * 60),
+                last_activity_unix = last_played,
+            }
+        end
+
+        b = sbyte(body_raw, pos)
+        if b == 44 then
+            pos = pos + 1
+        elseif b == 93 then
+            local tail = trim(ssub(body_raw, pos + 1, len))
+            if tail == "}}" or tail == "} }" then
+                return out
+            end
+            return nil
+        else
+            return nil
+        end
+    end
+end
+
+local function parse_owned_games_json(raw_json, body_no_bs)
+    if ltype(raw_json) == "string" then
+        local fast = try_fast_parse_owned_games(raw_json, body_no_bs)
+        if fast ~= nil then
+            return fast, nil
+        end
+    end
     local doc, err = json_decode(raw_json)
     if err then return nil, err end
     if type(doc) ~= "table" or type(doc.response) ~= "table" then
@@ -1199,20 +1718,39 @@ local function collect_local_games(params, cfg, warnings)
                 op = "list_dir",
                 path = steamapps_dir,
             })
-            if derr or type(dir_res) ~= "table" or dir_res.ok == false or dir_res.error ~= nil or type(dir_res.entries) ~= "table" then
+            local entries_valid = (not derr)
+                and ltype(dir_res) == "table"
+                and dir_res.ok ~= false
+                and dir_res.error == nil
+                and is_decoded_json_array(dir_res.entries)
+            if entries_valid then
+                local entries = dir_res.entries
+                local count = 0
+                for k, v in lpairs(entries) do
+                    if ltype(k) ~= "number" or k < 1 or mfloor(k) ~= k or ltype(v) ~= "string" or v == "" then
+                        entries_valid = false
+                        break
+                    end
+                    count = count + 1
+                end
+                if entries_valid and count ~= #entries then
+                    entries_valid = false
+                end
+            end
+            if not entries_valid then
                 had_local_error = true
-                warnings[#warnings + 1] = "steamapps list_dir failed: " .. tostring(derr or (type(dir_res) == "table" and dir_res.error) or "invalid entries")
+                warnings[#warnings + 1] = "steamapps list_dir failed: " .. ltostring(derr or (ltype(dir_res) == "table" and dir_res.error) or "invalid entries")
             else
                 had_local_source = true
                 for j = 1, #dir_res.entries do
-                    local fname = tostring(dir_res.entries[j])
-                    local matched_id = string.match(fname, "^appmanifest_(%d+)%.acf$")
+                    local fname = dir_res.entries[j]
+                    local matched_id = smatch(fname, "^appmanifest_(%d+)%.acf$")
                     if matched_id and not seen[matched_id] then
                         seen[matched_id] = true
                         appids_to_read[#appids_to_read + 1] = matched_id
                     end
                 end
-                table.sort(appids_to_read, function(a, b) return tonumber(a) < tonumber(b) end)
+                tsort(appids_to_read, function(a, b) return ltonumber(a) < ltonumber(b) end)
             end
         end
 
@@ -1253,6 +1791,7 @@ end
 local function collect_web_games(params, cfg, warnings)
     local by_appid = {}
     local raw_body = params.owned_games_json
+    local body_no_bs = false
 
     if type(raw_body) ~= "string" then
         if not is_valid_api_key(cfg.api_key) or not is_digits(cfg.steam_id) then
@@ -1268,25 +1807,45 @@ local function collect_web_games(params, cfg, warnings)
             .. "&include_appinfo=1"
             .. "&include_played_free_games=" .. free_flag
             .. "&format=json"
-        local res, err = broker_call("http.request", {
-            plugin_id = PLUGIN_ID,
-            method = "GET",
-            url = url,
-        })
+        local res, err = broker_http_get_raw_envelope(url)
         if err then
             warnings[#warnings + 1] = "Steam Web API request failed: " .. err
             return by_appid
         end
-        local status_code = tonumber(res.status_code) or 200
+        local status_code = ltonumber(res.status_code or res.status) or 200
         if status_code < 200 or status_code >= 300 then
-            warnings[#warnings + 1] = "Steam Web API returned HTTP " .. tostring(status_code)
+            warnings[#warnings + 1] = "Steam Web API returned HTTP " .. ltostring(status_code)
             return by_appid
         end
-        raw_body = res.body
+        -- Fast path: parse directly from JSON-escaped body_raw without 300k-step gsub unescape!
+        if ltype(res._body_raw) == "string" then
+            local fast_games = try_fast_parse_owned_games_escaped(res._body_raw)
+            if fast_games ~= nil then
+                for i = 1, #fast_games do
+                    by_appid[fast_games[i].appid] = fast_games[i]
+                end
+                return by_appid
+            end
+            -- Fallback: unescape outer envelope and parse normally
+            local full_env = decode_http_envelope(res._raw_envelope)
+            if full_env == nil then
+                local dec, derr = json_decode(res._raw_envelope)
+                if derr or ltype(dec) ~= "table" then
+                    warnings[#warnings + 1] = "Steam Web API invalid envelope: " .. ltostring(derr)
+                    return by_appid
+                end
+                full_env = dec
+            end
+            raw_body = full_env.body
+            body_no_bs = full_env._body_no_bs == true
+        else
+            raw_body = res.body
+            body_no_bs = res._body_no_bs == true
+        end
     end
 
     if type(raw_body) == "string" and raw_body ~= "" then
-        local games, perr = parse_owned_games_json(raw_body)
+        local games, perr = parse_owned_games_json(raw_body, body_no_bs)
         if perr then
             warnings[#warnings + 1] = "GetOwnedGames parse failed: " .. perr
         else
@@ -1364,11 +1923,9 @@ local function encode_kv_fingerprints_json(fp_map, digest)
     for i = 1, kn do
         local k = keys[i]
         if i > 1 then n = n + 1; parts[n] = "," end
-        n = n + 1; parts[n] = '"'
-        n = n + 1; parts[n] = k
-        n = n + 1; parts[n] = '":"'
-        n = n + 1; parts[n] = ltostring(fp_map[k])
-        n = n + 1; parts[n] = '"'
+        n = n + 1; parts[n] = json_escape_str(k)
+        n = n + 1; parts[n] = ":"
+        n = n + 1; parts[n] = json_escape_str(ltostring(fp_map[k]))
     end
     n = n + 1; parts[n] = "}}"
     return tconcat(parts)
@@ -1408,25 +1965,32 @@ local function run_sync(params)
         web_games = collect_web_games(params, cfg, warnings)
     end
 
-    -- Merge local + web records by numeric appid
-    local all_ids = {}
-    local seen = {}
-    for appid, _ in pairs(local_games) do
-        seen[appid] = true
-        all_ids[#all_ids + 1] = appid
-    end
-    for appid, _ in pairs(web_games) do
-        if not seen[appid] then
-            seen[appid] = true
-            all_ids[#all_ids + 1] = appid
+    -- Merge local + web records by numeric appid (native numeric sort avoids closure overhead)
+    local all_id_nums = {}
+    local num_to_id = {}
+    local all_n = 0
+    for appid, _ in lpairs(local_games) do
+        local id_num = ltonumber(appid)
+        if id_num and not num_to_id[id_num] then
+            num_to_id[id_num] = appid
+            all_n = all_n + 1
+            all_id_nums[all_n] = id_num
         end
     end
-    table.sort(all_ids, function(a, b) return tonumber(a) < tonumber(b) end)
+    for appid, _ in lpairs(web_games) do
+        local id_num = ltonumber(appid)
+        if id_num and not num_to_id[id_num] then
+            num_to_id[id_num] = appid
+            all_n = all_n + 1
+            all_id_nums[all_n] = id_num
+        end
+    end
+    if all_n > 1 then tsort(all_id_nums) end
 
     local prev_fp = load_kv_json("sync_fingerprints")
-    if type(prev_fp) ~= "table" then prev_fp = {} end
+    if ltype(prev_fp) ~= "table" then prev_fp = {} end
     local next_fp = {}
-    for k, v in pairs(prev_fp) do
+    for k, v in lpairs(prev_fp) do
         next_fp[k] = v
     end
 
@@ -1434,7 +1998,7 @@ local function run_sync(params)
     local skipped_unchanged = 0
     local local_installed = 0
     local web_owned = 0
-    local total = #all_ids
+    local total = all_n
 
     for i = 1, total do
         if STATE.cancelled then
@@ -1452,7 +2016,7 @@ local function run_sync(params)
             }
         end
 
-        local appid = all_ids[i]
+        local appid = num_to_id[all_id_nums[i]]
         local loc = local_games[appid]
         local web = web_games[appid]
         if loc and loc.is_installed then local_installed = local_installed + 1 end
@@ -1460,22 +2024,35 @@ local function run_sync(params)
 
         -- Never clobber local installed state unless backed by a manifest or a clean full local scan.
         local preserve_local = (loc == nil) and (not local_scan_clean)
-        local merged = {
-            appid = appid,
-            name = (loc and loc.name) or (web and web.name) or ("Steam App " .. appid),
-            preserve_local_install_state = preserve_local,
-            is_installed = (not preserve_local) and ((loc and loc.is_installed) == true) or nil,
-            install_directory = (not preserve_local) and ((loc and loc.install_directory) or "") or nil,
-            install_size = loc and loc.install_size or nil,
-            last_updated = loc and loc.last_updated or nil,
-            playtime_baseline_s = web and web.playtime_baseline_s or nil,
-            last_activity_unix = web and web.last_activity_unix or nil,
-        }
+        local gname = (loc and loc.name) or (web and web.name) or ("Steam App " .. appid)
+        local is_inst = (not preserve_local) and ((loc and loc.is_installed) == true) or nil
+        local inst_dir = (not preserve_local) and ((loc and loc.install_directory) or "") or nil
+        local inst_size = loc and loc.install_size or nil
+        local last_upd = loc and loc.last_updated or nil
+        local playtime = web and web.playtime_baseline_s or nil
+        local last_act = web and web.last_activity_unix or nil
+        local inst_tag = preserve_local and "preserve" or (is_inst and "1" or "0")
 
-        local fp = stable_hash_hex(compute_fingerprint(merged))
+        local fp_raw = appid .. "|" .. gname .. "|" .. inst_tag .. "|" .. (inst_dir or "")
+            .. "|" .. (inst_size and ltostring(inst_size) or "")
+            .. "|" .. (playtime and ltostring(playtime) or "")
+            .. "|" .. (last_upd and ltostring(last_upd) or "")
+            .. "|" .. (last_act and ltostring(last_act) or "")
+        local fp = stable_hash_hex(fp_raw)
         if not cfg.force and prev_fp[appid] == fp then
             skipped_unchanged = skipped_unchanged + 1
         else
+            local merged = {
+                appid = appid,
+                name = gname,
+                preserve_local_install_state = preserve_local,
+                is_installed = is_inst,
+                install_directory = inst_dir,
+                install_size = inst_size,
+                last_updated = last_upd,
+                playtime_baseline_s = playtime,
+                last_activity_unix = last_act,
+            }
             local pres, perr = broker_call_raw("games.propose", encode_game_proposal_json(merged, fp))
             local struct_err = (not perr and ltype(pres) == "table" and (pres.ok == false or pres.error ~= nil))
                 and ltostring(pres.error or "games.propose rejected") or nil
@@ -1576,9 +2153,9 @@ function metadata_resolve(params_json)
         if herr then
             return json_encode({ ok = false, appid = appid, error = "storefront request failed: " .. herr })
         end
-        local code = tonumber(res.status_code) or 200
+        local code = ltonumber(res.status_code or res.status) or 200
         if code < 200 or code >= 300 then
-            return json_encode({ ok = false, appid = appid, error = "storefront HTTP " .. tostring(code) })
+            return json_encode({ ok = false, appid = appid, error = "storefront HTTP " .. ltostring(code) })
         end
         raw_body = res.body
     end
@@ -1633,21 +2210,26 @@ function metadata_resolve(params_json)
 end
 
 local function next_persisted_launch_token(params)
-    local req_id = trim(tostring(params.request_id or params.correlation_id or ""))
+    local req_id = trim(ltostring(params.request_id or params.correlation_id or ""))
     if req_id ~= "" then
-        return req_id
+        return req_id, nil
     end
-    local persisted = tonumber(load_kv_json("launch_seq")) or 0
+    local persisted = ltonumber(load_kv_json("launch_seq")) or 0
     local cur = STATE.launch_seq
     if persisted > cur then cur = persisted end
     local next_seq = mfloor(cur) + 1
-    STATE.launch_seq = next_seq
-    save_kv_json("launch_seq", next_seq, "seq-" .. tostring(next_seq))
-    local ts = trim(tostring(params.timestamp or params.nonce or ""))
-    if ts ~= "" then
-        return "seq-" .. tostring(next_seq) .. ":" .. ts
+    local sres, serr = save_kv_json("launch_seq", next_seq, "seq-" .. ltostring(next_seq))
+    local struct_err = (not serr and ltype(sres) == "table" and (sres.ok == false or sres.error ~= nil))
+        and ltostring(sres.error or "kv.set rejected") or nil
+    if serr or struct_err then
+        return nil, "launch_seq_persist_failed"
     end
-    return "seq-" .. tostring(next_seq)
+    STATE.launch_seq = next_seq
+    local ts = trim(ltostring(params.timestamp or params.nonce or ""))
+    if ts ~= "" then
+        return "seq-" .. ltostring(next_seq) .. ":" .. ts, nil
+    end
+    return "seq-" .. ltostring(next_seq), nil
 end
 
 function action_invoke(params_json)
@@ -1670,15 +2252,20 @@ function action_invoke(params_json)
         local uri = action == "steam.open_store"
             and ("steam://store/" .. appid)
             or ("steam://validate/" .. appid)
-        local req_token = next_persisted_launch_token(params)
-        local _, lerr = broker_call("launch.request", {
+        local req_token, tok_err = next_persisted_launch_token(params)
+        if tok_err or not req_token then
+            return json_encode({ ok = false, action = action, appid = appid, error = tok_err or "launch_seq_persist_failed" })
+        end
+        local lres, lerr = broker_call("launch.request", {
             idempotency_key = "steam-library:action:" .. action .. ":" .. appid .. ":" .. stable_hash_hex(req_token),
             plugin_id = PLUGIN_ID,
             action_type = "url",
             path = uri,
         })
-        if lerr then
-            return json_encode({ ok = false, action = action, appid = appid, error = lerr })
+        local struct_err = (not lerr and ltype(lres) == "table" and (lres.ok == false or lres.error ~= nil))
+            and ltostring(lres.error or "launch.request rejected") or nil
+        if lerr or struct_err then
+            return json_encode({ ok = false, action = action, appid = appid, error = lerr or struct_err })
         end
         return json_encode({ ok = true, action = action, appid = appid, uri = uri })
     end
@@ -1834,6 +2421,7 @@ end
 _STEAM_LIBRARY = {
     json_encode = json_encode,
     json_decode = json_decode,
+    decode_http_envelope = decode_http_envelope,
     parse_vdf = parse_vdf,
     parse_libraryfolders_vdf = parse_libraryfolders_vdf,
     parse_appmanifest_acf = parse_appmanifest_acf,

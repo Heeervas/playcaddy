@@ -14,6 +14,7 @@ local ltype = type
 local lpairs = pairs
 local ltostring = tostring
 local ltonumber = tonumber
+local mabs = math.abs
 local mfloor = math.floor
 local mhuge = math.huge
 local sbyte = string.byte
@@ -262,8 +263,12 @@ local function json_parse_string(s, pos)
 end
 
 local json_parse_value
+local json_parse_object
 
 local function json_parse_array(s, pos, depth)
+    if depth > MAX_JSON_DEPTH then
+        return nil, pos, "json nesting too deep"
+    end
     local arr = json_array({})
     pos = pos + 1
     local b = sbyte(s, pos)
@@ -276,7 +281,21 @@ local function json_parse_array(s, pos, depth)
     end
     local n = 0
     while true do
-        local val, next_pos, err = json_parse_value(s, pos, depth + 1)
+        local val, next_pos, err
+        if b == 123 then -- '{' fast-path for object arrays (e.g. SteamGridDB assets)
+            val, next_pos, err = json_parse_object(s, pos, depth + 1)
+        elseif b == 34 then
+            local vstart = pos + 1
+            local vq = sfind(s, '"', vstart, true)
+            if vq and vq < JSON_NEXT_BS then
+                val = ssub(s, vstart, vq - 1)
+                next_pos = vq + 1
+            else
+                val, next_pos, err = json_parse_string(s, pos)
+            end
+        else
+            val, next_pos, err = json_parse_value(s, pos, depth + 1)
+        end
         if err then return nil, next_pos, err end
         n = n + 1
         arr[n] = val
@@ -290,13 +309,21 @@ local function json_parse_array(s, pos, depth)
             return arr, pos + 1, nil
         elseif b == 44 then
             pos = pos + 1
+            b = sbyte(s, pos)
+            if b and b <= 32 then
+                pos = json_skip_ws(s, pos)
+                b = sbyte(s, pos)
+            end
         else
             return nil, pos, "expected ',' or ']' in array"
         end
     end
 end
 
-local function json_parse_object(s, pos, depth)
+json_parse_object = function(s, pos, depth)
+    if depth > MAX_JSON_DEPTH then
+        return nil, pos, "json nesting too deep"
+    end
     local obj = {}
     pos = pos + 1
     local b = sbyte(s, pos)
@@ -328,19 +355,26 @@ local function json_parse_object(s, pos, depth)
             if err then return nil, next_pos, err end
             pos = next_pos
         end
-        b = sbyte(s, pos)
-        if b and b <= 32 then
-            pos = json_skip_ws(s, pos)
+        -- Compact-JSON fast path: ':' followed immediately by non-whitespace value byte
+        local col, vb = sbyte(s, pos, pos + 1)
+        if col == 58 and vb and vb > 32 then
+            pos = pos + 1
+            b = vb
+        else
+            b = col
+            if b and b <= 32 then
+                pos = json_skip_ws(s, pos)
+                b = sbyte(s, pos)
+            end
+            if b ~= 58 then
+                return nil, pos, "expected ':' after key"
+            end
+            pos = pos + 1
             b = sbyte(s, pos)
-        end
-        if b ~= 58 then
-            return nil, pos, "expected ':' after key"
-        end
-        pos = pos + 1
-        b = sbyte(s, pos)
-        if b and b <= 32 then
-            pos = json_skip_ws(s, pos)
-            b = sbyte(s, pos)
+            if b and b <= 32 then
+                pos = json_skip_ws(s, pos)
+                b = sbyte(s, pos)
+            end
         end
         -- Inlined fast-paths for common scalar values
         local val
@@ -360,7 +394,7 @@ local function json_parse_object(s, pos, depth)
             local _, d_end = sfind(s, "^%d+", pos)
             local nb = sbyte(s, d_end + 1)
             if nb ~= 46 and nb ~= 69 and nb ~= 101 then
-                val = tonumber(ssub(s, pos, d_end))
+                val = ltonumber(ssub(s, pos, d_end))
                 pos = d_end + 1
             else
                 local vpos, verr
@@ -386,18 +420,27 @@ local function json_parse_object(s, pos, depth)
         if val ~= JSON_NULL then
             obj[key] = val
         end
-        b = sbyte(s, pos)
-        if b and b <= 32 then
-            pos = json_skip_ws(s, pos)
-            b = sbyte(s, pos)
-        end
-        if b == 125 then
-            return obj, pos + 1, nil
-        elseif b == 44 then
+        -- Compact-JSON fast path: ',' followed by '"' or immediate '}'
+        local sep, nb = sbyte(s, pos, pos + 1)
+        if sep == 44 and nb == 34 then
             pos = pos + 1
-            b = sbyte(s, pos)
+            b = 34
+        elseif sep == 125 then
+            return obj, pos + 1, nil
         else
-            return nil, pos, "expected ',' or '}' in object"
+            b = sep
+            if b and b <= 32 then
+                pos = json_skip_ws(s, pos)
+                b = sbyte(s, pos)
+            end
+            if b == 125 then
+                return obj, pos + 1, nil
+            elseif b == 44 then
+                pos = pos + 1
+                b = sbyte(s, pos)
+            else
+                return nil, pos, "expected ',' or '}' in object"
+            end
         end
     end
 end
@@ -505,13 +548,13 @@ local function url_encode(str)
 end
 
 local function is_allowed_https_url(url)
-    if type(url) ~= "string" or #url > 8192 then return false end
-    if string.sub(url, 1, 8) ~= "https://" then return false end
-    local slash = string.find(url, "/", 9, true)
-    local host = slash and string.sub(url, 9, slash - 1) or string.sub(url, 9)
+    if ltype(url) ~= "string" or #url > 8192 then return false end
+    if ssub(url, 1, 8) ~= "https://" then return false end
+    local slash = sfind(url, "/", 9, true)
+    local host = slash and ssub(url, 9, slash - 1) or ssub(url, 9)
     if ALLOWED_HOSTS[host] ~= true then return false end
-    if string.find(url, "#", 9, true) ~= nil or string.find(url, "\\", 9, true) ~= nil then return false end
-    if string.find(url, "[^%w%p]", 9) ~= nil then return false end
+    if sfind(url, "#", 9, true) ~= nil or sfind(url, "\\", 9, true) ~= nil then return false end
+    if sfind(url, "[^%w%p]", 9) ~= nil then return false end
     return true
 end
 
@@ -526,17 +569,176 @@ end
 -- Broker Helpers & Passive Progress
 -- ============================================================================
 
+local HTTP_UNESC_MAP = {
+    ['"'] = '"',
+    ['\\'] = '\\',
+    ['/'] = '/',
+    b = '\b',
+    f = '\f',
+    n = '\n',
+    r = '\r',
+    t = '\t',
+}
+
+local function split_http_envelope_raw(raw)
+    if ltype(raw) ~= "string" then return nil, nil end
+    local len = #raw
+    if len < 128 then return nil, nil end
+
+    local first = json_skip_ws(raw, 1)
+    if sbyte(raw, first) ~= 123 then return nil, nil end
+    local last = len
+    while last > first do
+        local lb = sbyte(raw, last)
+        if lb == 32 or lb == 9 or lb == 10 or lb == 13 then
+            last = last - 1
+        else
+            break
+        end
+    end
+    if sbyte(raw, last) ~= 125 then return nil, nil end
+
+    local b_key_s, b_key_e = sfind(raw, '"body"', first + 1, true)
+    if not b_key_s then return nil, nil end
+    local prev_i = b_key_s - 1
+    while prev_i > first do
+        local pb = sbyte(raw, prev_i)
+        if pb == 32 or pb == 9 or pb == 10 or pb == 13 then
+            prev_i = prev_i - 1
+        else
+            break
+        end
+    end
+    local prev_b = sbyte(raw, prev_i)
+    if prev_b ~= 123 and prev_b ~= 44 then return nil, nil end
+
+    local p = json_skip_ws(raw, b_key_e + 1)
+    if sbyte(raw, p) ~= 58 then return nil, nil end
+    p = json_skip_ws(raw, p + 1)
+    if sbyte(raw, p) ~= 34 then return nil, nil end
+    local body_start = p + 1
+
+    local body_end_q = nil
+    local scan_from = last - 1024
+    if scan_from < body_start then scan_from = body_start end
+    local comma_q = sfind(raw, '",', scan_from, true)
+    while comma_q do
+        local bsc = 0
+        local bi = comma_q - 1
+        while bi >= body_start and sbyte(raw, bi) == 92 do
+            bsc = bsc + 1
+            bi = bi - 1
+        end
+        if bsc % 2 == 0 then
+            body_end_q = comma_q
+            break
+        end
+        comma_q = sfind(raw, '",', comma_q + 2, true)
+    end
+
+    if not body_end_q then
+        local q_cand = last - 1
+        while q_cand >= body_start do
+            local qb = sbyte(raw, q_cand)
+            if qb == 32 or qb == 9 or qb == 10 or qb == 13 then
+                q_cand = q_cand - 1
+            else
+                break
+            end
+        end
+        if sbyte(raw, q_cand) == 34 then
+            local bsc = 0
+            local bi = q_cand - 1
+            while bi >= body_start and sbyte(raw, bi) == 92 do
+                bsc = bsc + 1
+                bi = bi - 1
+            end
+            if bsc % 2 == 0 then
+                body_end_q = q_cand
+            end
+        end
+    end
+
+    if not body_end_q then return nil, nil end
+
+    local shell = ssub(raw, first, body_start - 1) .. ssub(raw, body_end_q, last)
+    local env, serr = json_decode(shell)
+    if serr or ltype(env) ~= "table" then
+        return nil, nil
+    end
+
+    return env, ssub(raw, body_start, body_end_q - 1)
+end
+
+--- Fast-path decoder for large broker `http.request` JSON envelopes (`{"status":200,"body":"..."}`).
+local function decode_http_envelope(raw)
+    local env, body_raw = split_http_envelope_raw(raw)
+    if not env then return nil end
+    local body = sgsub(body_raw, "\\(.)", HTTP_UNESC_MAP)
+    if sfind(body, "\\", 1, true) == nil then
+        env.body = body
+        env._body_no_bs = true
+        return env
+    end
+    if sfind(body_raw, "\\u", 1, true) or sfind(body_raw, '\\[^"\\/bfnrt]') then
+        return nil
+    end
+    env.body = body
+    env._body_no_bs = false
+    return env
+end
+
+local function broker_http_get_raw_envelope(url, api_key)
+    if ltype(host_call) ~= "function" then
+        return nil, "HOST_CALL_UNAVAILABLE"
+    end
+    local encoded = '{"headers":{"Accept":"application/json","Authorization":'
+        .. json_escape_str("Bearer " .. api_key)
+        .. '},"method":"GET","plugin_id":"steamgriddb","url":'
+        .. json_escape_str(url) .. "}"
+    local ok, raw = pcall(host_call, "http.request", encoded)
+    if not ok then
+        return nil, ltostring(raw)
+    end
+    if raw == nil or raw == "" or raw == "null" or raw == "{}" then
+        return { ok = true }, nil
+    end
+    if #raw >= 4096 then
+        local env, body_raw = split_http_envelope_raw(raw)
+        if env and body_raw then
+            env._body_raw = body_raw
+            env._raw_envelope = raw
+            return env, nil
+        end
+    end
+    local fast = decode_http_envelope(raw)
+    if fast ~= nil then
+        return fast, nil
+    end
+    local decoded, err = json_decode(raw)
+    if err then
+        return nil, "invalid broker response: " .. err
+    end
+    return decoded or {}, nil
+end
+
 local function broker_call(method, params_tbl)
-    if type(host_call) ~= "function" then
+    if ltype(host_call) ~= "function" then
         return nil, "HOST_CALL_UNAVAILABLE"
     end
     local encoded = json_encode(params_tbl or {})
     local ok, raw = pcall(host_call, method, encoded)
     if not ok then
-        return nil, tostring(raw)
+        return nil, ltostring(raw)
     end
-    if raw == nil or raw == "" or raw == "null" then
-        return {}, nil
+    if raw == nil or raw == "" or raw == "null" or raw == '{"ok":true}' or raw == "{}" then
+        return { ok = true }, nil
+    end
+    if method == "http.request" then
+        local fast = decode_http_envelope(raw)
+        if fast ~= nil then
+            return fast, nil
+        end
     end
     local decoded, err = json_decode(raw)
     if err then
@@ -596,14 +798,14 @@ local function asset_allowed(item, opts)
 end
 
 local function score_grid(item)
-    local w = tonumber(item.width) or 0
-    local h = tonumber(item.height) or 0
+    local w = ltonumber(item.width) or 0
+    local h = ltonumber(item.height) or 0
     local points = 0
 
     -- Strict aspect tiering so vertical covers ALWAYS outrank horizontal banners.
     if w > 0 and h > 0 then
         local ratio = w / h
-        if w < h and math.abs(ratio - 0.75) <= 0.03 then
+        if w < h and mabs(ratio - 0.75) <= 0.03 then
             -- Exact 3:4 vertical cover (e.g., 600x800, 900x1200)
             points = points + 1000030
         elseif w == 600 and h == 900 then
@@ -628,7 +830,7 @@ local function score_grid(item)
         points = points + 20
     elseif mime == "image/webp" then
         points = points + 10
-    elseif type(mime) == "string" then
+    elseif ltype(mime) == "string" then
         local lm = string.lower(mime)
         if lm == "image/png" or lm == "image/jpeg" then
             points = points + 20
@@ -638,7 +840,7 @@ local function score_grid(item)
     end
 
     -- Community score dominates within the same aspect tier (clamped to prevent tier inversion)
-    local sc = item_score_value(item)
+    local sc = ltype(item.score) == "number" and item.score or ((ltonumber(item.upvotes) or 0) - (ltonumber(item.downvotes) or 0))
     if sc > 4000 then sc = 4000 elseif sc < -4000 then sc = -4000 end
     points = points + (sc * 100)
     return points
@@ -695,8 +897,8 @@ local function score_logo(item)
     return points
 end
 
-local function rank_assets(items, kind, opts)
-    if type(items) ~= "table" then return {} end
+local function pick_best_asset(items, kind, opts)
+    if ltype(items) ~= "table" then return nil end
     local scorer = score_grid
     if kind == "hero" then
         scorer = score_hero
@@ -704,19 +906,76 @@ local function rank_assets(items, kind, opts)
         scorer = score_logo
     end
 
-    local ranked = {}
+    local allow_nsfw = opts and opts.allow_nsfw == true
+    local allow_epilepsy = opts and opts.allow_epilepsy == true
+    local allow_humor = opts and opts.allow_humor == true
+
+    local best_item = nil
+    local best_score = nil
+    local best_id = nil
     for i = 1, #items do
         local item = items[i]
-        if asset_allowed(item, opts) then
-            ranked[#ranked + 1] = {
-                item = item,
-                rank_score = scorer(item),
-                id = tonumber(item.id) or 0,
-            }
+        if ltype(item) == "table"
+            and (not (item.nsfw == true and not allow_nsfw))
+            and (not (item.epilepsy == true and not allow_epilepsy))
+            and (not (item.humor == true and not allow_humor))
+        then
+            local sc = scorer(item)
+            local id = ltonumber(item.id) or 0
+            if best_item == nil or sc > best_score or (sc == best_score and id < best_id) then
+                -- Defer URL allowlist validation to items that can actually beat the current best
+                if is_allowed_https_url(item.url) then
+                    best_item = item
+                    best_score = sc
+                    best_id = id
+                end
+            end
+        end
+    end
+    return best_item
+end
+
+local function rank_assets(items, kind, opts)
+    if ltype(items) ~= "table" then return {} end
+    local scorer = score_grid
+    if kind == "hero" then
+        scorer = score_hero
+    elseif kind == "logo" then
+        scorer = score_logo
+    end
+
+    local allow_nsfw = opts and opts.allow_nsfw == true
+    local allow_epilepsy = opts and opts.allow_epilepsy == true
+    local allow_humor = opts and opts.allow_humor == true
+
+    local ranked = {}
+    local rn = 0
+    local url_cache = {}
+    for i = 1, #items do
+        local item = items[i]
+        if ltype(item) == "table"
+            and (not (item.nsfw == true and not allow_nsfw))
+            and (not (item.epilepsy == true and not allow_epilepsy))
+            and (not (item.humor == true and not allow_humor))
+        then
+            local u = item.url
+            local uok = url_cache[u]
+            if uok == nil then
+                uok = is_allowed_https_url(u)
+                if ltype(u) == "string" then url_cache[u] = uok end
+            end
+            if uok then
+                rn = rn + 1
+                ranked[rn] = {
+                    item = item,
+                    rank_score = scorer(item),
+                    id = ltonumber(item.id) or 0,
+                }
+            end
         end
     end
 
-    table.sort(ranked, function(a, b)
+    tsort(ranked, function(a, b)
         if a.rank_score ~= b.rank_score then
             return a.rank_score > b.rank_score
         end
@@ -724,7 +983,7 @@ local function rank_assets(items, kind, opts)
     end)
 
     local out = {}
-    for i = 1, #ranked do
+    for i = 1, rn do
         out[i] = ranked[i].item
     end
     return out
@@ -768,49 +1027,480 @@ end
 -- SteamGridDB v2 HTTP Calls
 -- ============================================================================
 
-local function sgdb_get(path, api_key)
+local SGDB_KEEP = {
+    id = 1,
+    url = 2,
+    width = 3,
+    height = 4,
+    score = 5,
+    upvotes = 6,
+    downvotes = 7,
+    mime = 8,
+    nsfw = 9,
+    epilepsy = 10,
+    humor = 11,
+}
+
+--- True single-pass monotone cursor parser for large compact SteamGridDB asset array responses (>= 4 KiB).
+--- Touches every byte at most once and skips unused fields (notes, thumb, author, etc.) without allocations.
+local function try_fast_parse_sgdb_assets(body, body_no_bs)
+    local len = #body
+    if len < 4096 then return nil end
+    if not body_no_bs and sfind(body, "\\", 1, true) then return nil end
+    if not sfind(body, '"success":true', 1, true) then return nil end
+
+    local ds, de = sfind(body, '"data":[', 1, true)
+    if not ds then return nil end
+    local pos = de + 1
+    local b = sbyte(body, pos)
+    if b == 93 then return { success = true, data = {} } end
+    if b ~= 123 then return nil end
+
+    local items = {}
+    local n = 0
+    while true do
+        if sbyte(body, pos) ~= 123 then return nil end
+        pos = pos + 1
+        b = sbyte(body, pos)
+        local id, url, width, height, score, upvotes, downvotes, mime = nil, nil, nil, nil, nil, nil, nil, nil
+        local nsfw, epilepsy, humor = false, false, false
+
+        if b == 125 then
+            pos = pos + 1
+        else
+            while true do
+                if b ~= 34 then return nil end
+                local kq = sfind(body, '"', pos + 1, true)
+                if not kq or sbyte(body, kq + 1) ~= 58 then return nil end
+                local key = ssub(body, pos + 1, kq - 1)
+                pos = kq + 2
+                b = sbyte(body, pos)
+                local kind = SGDB_KEEP[key]
+
+                if kind == 2 or kind == 8 then -- url / mime
+                    if b == 34 then
+                        local vq = sfind(body, '"', pos + 1, true)
+                        if not vq then return nil end
+                        local sval = ssub(body, pos + 1, vq - 1)
+                        if kind == 2 then url = sval else mime = sval end
+                        pos = vq + 1
+                    elseif b == 110 and ssub(body, pos, pos + 3) == "null" then
+                        pos = pos + 4
+                    else
+                        return nil
+                    end
+                elseif kind == 9 or kind == 10 or kind == 11 then -- nsfw / epilepsy / humor
+                    local bval
+                    if b == 116 then
+                        bval = true; pos = pos + 4
+                    elseif b == 102 then
+                        bval = false; pos = pos + 5
+                    elseif b == 110 then
+                        bval = false; pos = pos + 4
+                    else
+                        return nil
+                    end
+                    if kind == 9 then nsfw = bval elseif kind == 10 then epilepsy = bval else humor = bval end
+                elseif kind then -- integer: id / width / height / score / upvotes / downvotes
+                    local neg = false
+                    if b == 45 then
+                        neg = true
+                        pos = pos + 1
+                        b = sbyte(body, pos)
+                    end
+                    if b and b >= 48 and b <= 57 then
+                        local num = b - 48
+                        pos = pos + 1
+                        b = sbyte(body, pos)
+                        while b and b >= 48 and b <= 57 do
+                            num = num * 10 + (b - 48)
+                            pos = pos + 1
+                            b = sbyte(body, pos)
+                        end
+                        if b == 46 or b == 69 or b == 101 then return nil end
+                        if neg then num = -num end
+                        if kind == 1 then id = num
+                        elseif kind == 3 then width = num
+                        elseif kind == 4 then height = num
+                        elseif kind == 5 then score = num
+                        elseif kind == 6 then upvotes = num
+                        else downvotes = num end
+                    elseif not neg and b == 110 and ssub(body, pos, pos + 3) == "null" then
+                        pos = pos + 4
+                    else
+                        return nil
+                    end
+                else
+                    -- Skip unused field without slicing or allocating
+                    if b == 34 then
+                        local vq = sfind(body, '"', pos + 1, true)
+                        if not vq then return nil end
+                        pos = vq + 1
+                    elseif b == 123 then
+                        local oe = sfind(body, "}", pos + 1, true)
+                        if not oe then return nil end
+                        local nested_obj = sfind(body, "{", pos + 1, true)
+                        if nested_obj and nested_obj < oe then return nil end
+                        pos = oe + 1
+                    elseif b == 91 then
+                        local ae = sfind(body, "]", pos + 1, true)
+                        if not ae then return nil end
+                        local nested_arr = sfind(body, "[", pos + 1, true)
+                        if nested_arr and nested_arr < ae then return nil end
+                        pos = ae + 1
+                    elseif b == 116 then
+                        pos = pos + 4
+                    elseif b == 102 then
+                        pos = pos + 5
+                    elseif b == 110 then
+                        pos = pos + 4
+                    else
+                        pos = pos + 1
+                        b = sbyte(body, pos)
+                        while b and b ~= 44 and b ~= 125 do
+                            pos = pos + 1
+                            b = sbyte(body, pos)
+                        end
+                    end
+                end
+
+                b = sbyte(body, pos)
+                if b == 44 then
+                    pos = pos + 1
+                    b = sbyte(body, pos)
+                elseif b == 125 then
+                    pos = pos + 1
+                    break
+                else
+                    return nil
+                end
+            end
+        end
+
+        n = n + 1
+        items[n] = {
+            id = id,
+            url = url,
+            width = width,
+            height = height,
+            score = score,
+            upvotes = upvotes,
+            downvotes = downvotes,
+            mime = mime,
+            nsfw = nsfw,
+            epilepsy = epilepsy,
+            humor = humor,
+        }
+
+        b = sbyte(body, pos)
+        if b == 44 then
+            pos = pos + 1
+        elseif b == 93 then
+            local tail = trim(ssub(body, pos + 1, len))
+            if tail == "}" then
+                return { success = true, data = items }
+            end
+            return nil
+        else
+            return nil
+        end
+    end
+end
+
+--- Direct single-pass parser + inline best-asset selector over a JSON-escaped SteamGridDB `body_raw`.
+--- Batches string.byte reads and skips unused fields & intermediate table allocations.
+local function try_fast_parse_sgdb_assets_escaped(body_raw, asset_kind, opts)
+    local len = #body_raw
+    if len < 4096 then return nil end
+    if not sfind(body_raw, '\\"success\\":true', 1, true) then return nil end
+
+    local ds, de = sfind(body_raw, '\\"data\\":[', 1, true)
+    if not ds then return nil end
+    local pos = de + 1
+    local b = sbyte(body_raw, pos)
+    if b == 93 then return { success = true, data = {} } end
+    if b ~= 123 then return nil end
+
+    local scorer = score_grid
+    if asset_kind == "hero" then scorer = score_hero
+    elseif asset_kind == "logo" then scorer = score_logo end
+    local allow_nsfw = opts and opts.allow_nsfw == true
+    local allow_epilepsy = opts and opts.allow_epilepsy == true
+    local allow_humor = opts and opts.allow_humor == true
+
+    local best_item = nil
+    local best_score = nil
+    local best_id = nil
+    local scratch = {}
+
+    while true do
+        local ob, b1, b2 = sbyte(body_raw, pos, pos + 2)
+        if ob ~= 123 then return nil end
+        local id, url, width, height, score, upvotes, downvotes, mime = nil, nil, nil, nil, nil, nil, nil, nil
+        local nsfw, epilepsy, humor = false, false, false
+
+        if b1 == 125 then
+            pos = pos + 2
+        else
+            pos = pos + 1
+            while true do
+                if b1 ~= 92 or b2 ~= 34 then return nil end
+                local kbs = sfind(body_raw, "\\", pos + 2, true)
+                if not kbs then return nil end
+                local q1, col, vb1, vb2 = sbyte(body_raw, kbs + 1, kbs + 4)
+                if q1 ~= 34 or col ~= 58 then return nil end
+                local kind = SGDB_KEEP[ssub(body_raw, pos + 2, kbs - 1)]
+                pos = kbs + 3
+
+                if kind == 2 or kind == 8 then -- url / mime
+                    if vb1 == 92 and vb2 == 34 then
+                        local vbs = sfind(body_raw, "\\", pos + 2, true)
+                        if not vbs or sbyte(body_raw, vbs + 1) ~= 34 then return nil end
+                        local sval = ssub(body_raw, pos + 2, vbs - 1)
+                        if kind == 2 then url = sval else mime = sval end
+                        pos = vbs + 2
+                    elseif vb1 == 110 then
+                        pos = pos + 4
+                    else
+                        return nil
+                    end
+                elseif kind == 9 or kind == 10 or kind == 11 then -- nsfw / epilepsy / humor
+                    local bval
+                    if vb1 == 116 then bval = true; pos = pos + 4
+                    elseif vb1 == 102 then bval = false; pos = pos + 5
+                    elseif vb1 == 110 then bval = false; pos = pos + 4
+                    else return nil end
+                    if kind == 9 then nsfw = bval elseif kind == 10 then epilepsy = bval else humor = bval end
+                elseif kind then -- integer: id / width / height / score / upvotes / downvotes
+                    local neg = false
+                    local d1, d2 = vb1, vb2
+                    if d1 == 45 then
+                        neg = true
+                        pos = pos + 1
+                        d1, d2 = d2, sbyte(body_raw, pos + 1)
+                    end
+                    if d1 and d1 >= 48 and d1 <= 57 then
+                        local num = d1 - 48
+                        if d2 and d2 >= 48 and d2 <= 57 then
+                            num = num * 10 + (d2 - 48)
+                            pos = pos + 2
+                            local nb = sbyte(body_raw, pos)
+                            while nb and nb >= 48 and nb <= 57 do
+                                num = num * 10 + (nb - 48)
+                                pos = pos + 1
+                                nb = sbyte(body_raw, pos)
+                            end
+                            if nb == 46 or nb == 69 or nb == 101 then return nil end
+                        else
+                            if d2 == 46 or d2 == 69 or d2 == 101 then return nil end
+                            pos = pos + 1
+                        end
+                        if neg then num = -num end
+                        if kind == 1 then id = num
+                        elseif kind == 3 then width = num
+                        elseif kind == 4 then height = num
+                        elseif kind == 5 then score = num
+                        elseif kind == 6 then upvotes = num
+                        else downvotes = num end
+                    elseif not neg and d1 == 110 then
+                        pos = pos + 4
+                    else
+                        return nil
+                    end
+                else
+                    -- Skip unused field without slicing or allocating
+                    if vb1 == 92 and vb2 == 34 then
+                        local vbs = sfind(body_raw, "\\", pos + 2, true)
+                        if not vbs or sbyte(body_raw, vbs + 1) ~= 34 then return nil end
+                        pos = vbs + 2
+                    elseif vb1 == 123 then
+                        local oe = sfind(body_raw, "}", pos + 1, true)
+                        if not oe then return nil end
+                        pos = oe + 1
+                    elseif vb1 == 91 then
+                        local ae = sfind(body_raw, "]", pos + 1, true)
+                        if not ae then return nil end
+                        pos = ae + 1
+                    elseif vb1 == 116 then
+                        pos = pos + 4
+                    elseif vb1 == 102 then
+                        pos = pos + 5
+                    elseif vb1 == 110 then
+                        pos = pos + 4
+                    else
+                        if vb2 == 44 or vb2 == 125 then
+                            pos = pos + 1
+                        else
+                            pos = pos + 2
+                            local nb = sbyte(body_raw, pos)
+                            while nb and nb ~= 44 and nb ~= 125 do
+                                pos = pos + 1
+                                nb = sbyte(body_raw, pos)
+                            end
+                        end
+                    end
+                end
+
+                local sep, nb1, nb2 = sbyte(body_raw, pos, pos + 2)
+                if sep == 44 then
+                    pos = pos + 1
+                    b1, b2 = nb1, nb2
+                elseif sep == 125 then
+                    pos = pos + 1
+                    break
+                else
+                    return nil
+                end
+            end
+        end
+
+        if (not (nsfw and not allow_nsfw))
+            and (not (epilepsy and not allow_epilepsy))
+            and (not (humor and not allow_humor))
+        then
+            scratch.id = id
+            scratch.url = url
+            scratch.width = width
+            scratch.height = height
+            scratch.score = score
+            scratch.upvotes = upvotes
+            scratch.downvotes = downvotes
+            scratch.mime = mime
+            local sc = scorer(scratch)
+            local nid = id or 0
+            if best_item == nil or sc > best_score or (sc == best_score and nid < best_id) then
+                if is_allowed_https_url(url) then
+                    best_item = {
+                        id = id,
+                        url = url,
+                        width = width,
+                        height = height,
+                        score = score,
+                        upvotes = upvotes,
+                        downvotes = downvotes,
+                        mime = mime,
+                        nsfw = nsfw,
+                        epilepsy = epilepsy,
+                        humor = humor,
+                    }
+                    best_score = sc
+                    best_id = nid
+                end
+            end
+        end
+
+        b = sbyte(body_raw, pos)
+        if b == 44 then
+            pos = pos + 1
+        elseif b == 93 then
+            local tail = trim(ssub(body_raw, pos + 1, len))
+            if tail == "}" then
+                return { success = true, data = best_item and { best_item } or {} }
+            end
+            return nil
+        else
+            return nil
+        end
+    end
+end
+
+local function sgdb_get(path, api_key, asset_kind, opts)
     local url = API_BASE .. path
     if not is_allowed_https_url(url) then
         return nil, "disallowed URL: " .. url
     end
-    local res, err = broker_call("http.request", {
-        plugin_id = PLUGIN_ID,
-        method = "GET",
-        url = url,
-        headers = {
-            Authorization = "Bearer " .. api_key,
-            Accept = "application/json",
-        },
-    })
+    local res, err = broker_http_get_raw_envelope(url, api_key)
     if err then
         return nil, err
     end
-    local code = tonumber(res.status_code) or 200
+    local code = ltonumber(res.status_code or res.status) or 200
     if code == 401 or code == 403 then
-        return nil, "HTTP_" .. tostring(code) .. "_UNAUTHORIZED"
+        return nil, "HTTP_" .. ltostring(code) .. "_UNAUTHORIZED"
     end
     if code == 404 then
         return { success = false, status_code = 404, data = nil }, nil
     end
     if code < 200 or code >= 300 then
-        return nil, "HTTP_" .. tostring(code)
+        return nil, "HTTP_" .. ltostring(code)
+    end
+    -- Fast path: parse directly from JSON-escaped body_raw without 300k-step gsub unescape!
+    if asset_kind ~= nil and ltype(res._body_raw) == "string" then
+        local fast_esc = try_fast_parse_sgdb_assets_escaped(res._body_raw, asset_kind, opts)
+        if fast_esc ~= nil then
+            return fast_esc, nil
+        end
     end
     local body = res.body
-    if type(body) ~= "string" or body == "" then
+    local body_no_bs = res._body_no_bs == true
+    if body == nil and ltype(res._raw_envelope) == "string" then
+        local full_env = decode_http_envelope(res._raw_envelope)
+        if full_env == nil then
+            local dec, derr = json_decode(res._raw_envelope)
+            if derr or ltype(dec) ~= "table" then
+                return nil, "invalid SteamGridDB envelope: " .. ltostring(derr)
+            end
+            full_env = dec
+        end
+        body = full_env.body
+        body_no_bs = full_env._body_no_bs == true
+    end
+    if ltype(body) ~= "string" or body == "" then
         return nil, "empty SteamGridDB response"
     end
+    if asset_kind ~= nil then
+        local fast = try_fast_parse_sgdb_assets(body, body_no_bs)
+        if fast ~= nil then
+            return fast, nil
+        end
+    end
     local doc, derr = json_decode(body)
-    if derr or type(doc) ~= "table" then
-        return nil, "invalid SteamGridDB JSON: " .. tostring(derr)
+    if derr or ltype(doc) ~= "table" then
+        return nil, "invalid SteamGridDB JSON: " .. ltostring(derr)
     end
     return doc, nil
 end
 
-local function resolve_sgdb_game(game, api_key)
-    local steam_appid = trim(tostring(game.steam_appid or ""))
-    if steam_appid == "" and (game.source == "steam" or game.primary_source == "steam" or game.primary_source == "steam-library") then
-        steam_appid = trim(tostring(game.store_game_id or ""))
+local function is_steam_source_id(val)
+    return val == "steam" or val == "steam-library"
+end
+
+--- Consistent Steam store provenance: accept "steam" or "steam-library", and reject
+--- stray steam_appid whenever game.sources is non-empty with only non-Steam sources.
+local function resolve_steam_appid(game)
+    if ltype(game) ~= "table" then return "" end
+    local src = string.lower(trim(ltostring(game.primary_source or game.source or "")))
+    local pid = string.lower(trim(ltostring(game.plugin_id or "")))
+
+    if ltype(game.sources) == "table" and #game.sources > 0 then
+        for i = 1, #game.sources do
+            local entry = game.sources[i]
+            if ltype(entry) == "table" then
+                local esrc = string.lower(trim(ltostring(entry.source or entry.provider or "")))
+                local epid = string.lower(trim(ltostring(entry.plugin_id or "")))
+                if is_steam_source_id(esrc) or is_steam_source_id(epid) then
+                    local candidate = trim(ltostring(entry.store_game_id or entry.appid or ""))
+                    return is_digits(candidate) and candidate or ""
+                end
+            end
+        end
+        return ""
     end
+
+    if is_steam_source_id(src) or is_steam_source_id(pid) then
+        local candidate = trim(ltostring(game.steam_appid or game.store_game_id or game.appid or ""))
+        return is_digits(candidate) and candidate or ""
+    end
+
+    local explicit_steam_id = trim(ltostring(game.steam_appid or ""))
+    if src == "" and pid == "" and is_digits(explicit_steam_id) then
+        return explicit_steam_id
+    end
+
+    return ""
+end
+
+local function resolve_sgdb_game(game, api_key)
+    local steam_appid = resolve_steam_appid(game)
 
     -- 1. Direct lookup via Steam AppID
     if is_digits(steam_appid) then
@@ -864,9 +1554,11 @@ local STATE = {
 }
 
 local function resolve_api_key(params)
-    -- Always refresh persisted config; omitting allow_nsfw restores the safe default (false).
+    -- Always reset to safe default before reading persisted config so missing/deleted/invalid
+    -- config can never leave stale allow_nsfw=true active from a prior call.
+    STATE.allow_nsfw = false
     local cfg = load_kv("config")
-    if type(cfg) == "table" then
+    if ltype(cfg) == "table" then
         STATE.allow_nsfw = (cfg.allow_nsfw == true)
     end
     if type(params.api_key) == "string" and trim(params.api_key) ~= "" then
@@ -962,7 +1654,9 @@ local function fetch_artwork_for_game(params)
     report_progress(job_id, 2, 5, "running", "Fetching vertical covers for " .. sgdb_game.name)
     local grids_doc, gerr = sgdb_get(
         "/grids/game/" .. sgdb_id .. "?dimensions=600x900,342x482,660x930&nsfw=" .. nsfw_q .. "&humor=false&epilepsy=false",
-        api_key
+        api_key,
+        "grid",
+        opts
     )
     local best_cover = nil
     if gerr then
@@ -970,15 +1664,16 @@ local function fetch_artwork_for_game(params)
         errors[#errors + 1] = "grids fetch failed: " .. gerr
         warnings[#warnings + 1] = "grids fetch failed: " .. gerr
     elseif grids_doc and grids_doc.success == true then
-        local ranked = rank_assets(grids_doc.data, "grid", opts)
-        best_cover = ranked[1]
+        best_cover = pick_best_asset(grids_doc.data, "grid", opts)
     end
 
     -- Step 3: Hero backdrops
     report_progress(job_id, 3, 5, "running", "Fetching hero backdrops for " .. sgdb_game.name)
     local heroes_doc, herr = sgdb_get(
         "/heroes/game/" .. sgdb_id .. "?nsfw=" .. nsfw_q .. "&humor=false&epilepsy=false",
-        api_key
+        api_key,
+        "hero",
+        opts
     )
     local best_hero = nil
     if herr then
@@ -986,15 +1681,16 @@ local function fetch_artwork_for_game(params)
         errors[#errors + 1] = "heroes fetch failed: " .. herr
         warnings[#warnings + 1] = "heroes fetch failed: " .. herr
     elseif heroes_doc and heroes_doc.success == true then
-        local ranked = rank_assets(heroes_doc.data, "hero", opts)
-        best_hero = ranked[1]
+        best_hero = pick_best_asset(heroes_doc.data, "hero", opts)
     end
 
     -- Step 4: Transparent logos
     report_progress(job_id, 4, 5, "running", "Fetching logos for " .. sgdb_game.name)
     local logos_doc, lerr = sgdb_get(
         "/logos/game/" .. sgdb_id .. "?nsfw=" .. nsfw_q .. "&humor=false&epilepsy=false",
-        api_key
+        api_key,
+        "logo",
+        opts
     )
     local best_logo = nil
     if lerr then
@@ -1002,8 +1698,7 @@ local function fetch_artwork_for_game(params)
         errors[#errors + 1] = "logos fetch failed: " .. lerr
         warnings[#warnings + 1] = "logos fetch failed: " .. lerr
     elseif logos_doc and logos_doc.success == true then
-        local ranked = rank_assets(logos_doc.data, "logo", opts)
-        best_logo = ranked[1]
+        best_logo = pick_best_asset(logos_doc.data, "logo", opts)
     end
 
     if fetch_failures == fetch_attempts then
@@ -1240,10 +1935,7 @@ function ui_resolve(params_json)
     if slot == "game.context_actions" then
         local actions = json_array({})
         local title = trim(tostring(game.name or game.title or ""))
-        local steam_appid = trim(tostring(game.steam_appid or ""))
-        if steam_appid == "" and (game.primary_source == "steam" or game.primary_source == "steam-library" or game.source == "steam") then
-            steam_appid = trim(tostring(game.store_game_id or ""))
-        end
+        local steam_appid = resolve_steam_appid(game)
         if title ~= "" or is_digits(steam_appid) or game.id ~= nil then
             actions[#actions + 1] = {
                 id = "steamgriddb.fetch_artwork",
@@ -1286,8 +1978,11 @@ end
 _STEAMGRIDDB = {
     json_encode = json_encode,
     json_decode = json_decode,
+    decode_http_envelope = decode_http_envelope,
     url_encode = url_encode,
     is_allowed_https_url = is_allowed_https_url,
     rank_assets = rank_assets,
+    pick_best_asset = pick_best_asset,
     pick_autocomplete_match = pick_autocomplete_match,
+    resolve_steam_appid = resolve_steam_appid,
 }

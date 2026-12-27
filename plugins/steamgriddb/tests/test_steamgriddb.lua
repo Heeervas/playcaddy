@@ -503,4 +503,114 @@ run_test("broker_wrapped_65kb_http_envelope_step_budget", function()
     check(string.find(decoded.body, 'escaped \\"quotes\\"', 1, true) ~= nil, "nested escaped quotes preserved")
 end)
 
+-- ============================================================================
+-- Test 13: Consistent Steam Provenance (steam / steam-library & Stray steam_appid Rejection)
+-- ============================================================================
+
+run_test("consistent_steam_provenance", function()
+    local requested_urls = {}
+    make_mock_broker({
+        ["http.request"] = function(p)
+            requested_urls[#requested_urls + 1] = p.url
+            if string.find(p.url, "/games/steam/620", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
+            elseif string.find(p.url, "/search/autocomplete/", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":[{"id":7777,"name":"The Witcher 3","verified":true}]}' }
+            end
+            return { status_code = 200, body = '{"success":true,"data":[]}' }
+        end,
+    })
+
+    -- 1. primary_source = "steam-library" and source = "steam-library" MUST resolve Steam AppID
+    local r_sl = M.json_decode(metadata_resolve(M.json_encode({
+        api_key = "sgdb_key",
+        apply = false,
+        game = { id = 1, primary_source = "steam-library", store_game_id = "620", name = "Portal 2" },
+    })))
+    check(r_sl.ok == true and r_sl.sgdb_game.matched_by == "steam_appid", "primary_source='steam-library' resolves via /games/steam/620")
+
+    local ui_sl = M.json_decode(ui_resolve(M.json_encode({
+        slot = "game.context_actions",
+        game = { id = 1, source = "steam-library", store_game_id = "620", name = "Portal 2" },
+    })))
+    check(#ui_sl.items == 1 and ui_sl.items[1].params.steam_appid == "620", "ui_resolve passes steam_appid for source='steam-library'")
+
+    -- 2. Non-empty non-Steam sources[] MUST reject stray steam_appid and fall back to title search
+    requested_urls = {}
+    local r_gog = M.json_decode(metadata_resolve(M.json_encode({
+        api_key = "sgdb_key",
+        apply = false,
+        game = {
+            id = 2,
+            name = "The Witcher 3",
+            steam_appid = "620",
+            sources = { { source = "gog", store_game_id = "1207658924" } },
+        },
+    })))
+    check(r_gog.ok == true and r_gog.sgdb_game.matched_by == "title_search",
+        "non-Steam sources[] with stray steam_appid must fall back to title_search")
+    check(string.find(requested_urls[1], "/search/autocomplete/", 1, true) ~= nil,
+        "must NOT request /games/steam/620 when sources[] contains only non-Steam entries")
+
+    local ui_gog = M.json_decode(ui_resolve(M.json_encode({
+        slot = "game.context_actions",
+        game = {
+            id = 2,
+            name = "The Witcher 3",
+            steam_appid = "620",
+            sources = { { plugin_id = "gog-library", store_game_id = "1207658924" } },
+        },
+    })))
+    check(#ui_gog.items == 1 and ui_gog.items[1].params.steam_appid == nil,
+        "ui_resolve must omit stray steam_appid when sources[] contains only non-Steam entries")
+end)
+
+-- ============================================================================
+-- Test 14: Deleted or Invalid kv.config Unconditionally Resets STATE.allow_nsfw
+-- ============================================================================
+
+run_test("deleted_or_invalid_config_resets_allow_nsfw", function()
+    local seen_urls = {}
+    local _, kv = make_mock_broker({
+        ["http.request"] = function(p)
+            seen_urls[#seen_urls + 1] = p.url
+            if string.find(p.url, "/games/steam/620", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
+            elseif string.find(p.url, "/grids/game/5242", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":[{"id":901,"url":"https://cdn2.steamgriddb.com/grid/nsfw_only.png","width":600,"height":900,"score":50,"nsfw":true,"mime":"image/png"}]}' }
+            end
+            return { status_code = 200, body = '{"success":true,"data":[]}' }
+        end,
+    })
+
+    -- Enable allow_nsfw via persisted config, then delete kv.config (found=false) while supplying api_key directly
+    kv.config = { api_key = "sgdb_key", allow_nsfw = true }
+    local r1 = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
+    check(r1.ok == true and r1.selected.cover ~= nil, "allow_nsfw=true active before config deletion")
+
+    kv.config = nil
+    seen_urls = {}
+    local r2 = M.json_decode(metadata_resolve(M.json_encode({
+        api_key = "direct_param_key",
+        game_id = 1,
+        steam_appid = "620",
+        apply = false,
+    })))
+    check(r2.ok == true and r2.selected.cover == nil, "deleted kv config (found=false) must unconditionally reset allow_nsfw=false")
+    check(string.find(seen_urls[2], "nsfw=false", 1, true) ~= nil, "grids URL must request nsfw=false when kv config is missing")
+
+    -- Re-enable, then replace kv.config with invalid non-table value
+    kv.config = { api_key = "sgdb_key", allow_nsfw = true }
+    M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
+    kv.config = "corrupted-non-table"
+    seen_urls = {}
+    local r3 = M.json_decode(metadata_resolve(M.json_encode({
+        api_key = "direct_param_key",
+        game_id = 1,
+        steam_appid = "620",
+        apply = false,
+    })))
+    check(r3.ok == true and r3.selected.cover == nil, "invalid non-table kv config must unconditionally reset allow_nsfw=false")
+end)
+
 print("steamgriddb tests passed: " .. tostring(passed) .. "/" .. tostring(passed))

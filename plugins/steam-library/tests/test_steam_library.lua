@@ -528,6 +528,43 @@ run_test("preserve_install_state_without_clean_local_scan", function()
     check(res_ld_bad.ok == true and res_ld_bad.local_scan_clean == false, "non-table list_dir entries must invalidate local_scan_clean")
     check(#proposals == 1 and proposals[1].preserve_local_install_state == true and proposals[1].is_installed == nil,
         "non-table list_dir entries must preserve local install state")
+
+    -- Case D: Malformed JSON shapes for fs.list_dir entries ({}, [null], [{}], ["ok", null])
+    -- MUST ALL invalidate local_scan_clean and preserve installed state!
+    local bad_list_dir_raws = {
+        '{"ok":true,"entries":{}}',
+        '{"ok":true,"entries":[null]}',
+        '{"ok":true,"entries":[{}]}',
+        '{"ok":true,"entries":["appmanifest_620.acf",null]}',
+    }
+    for idx = 1, #bad_list_dir_raws do
+        local raw_dir_reply = bad_list_dir_raws[idx]
+        proposals = {}
+        host_call = function(method, params_json)
+            local p = M.json_decode(params_json)
+            if method == "kv.get" then return '{"found":false}' end
+            if method == "fs.read" then
+                if p.op == "read_file" then
+                    return M.json_encode({ content = '"libraryfolders" { "0" { "path" "C:\\\\Steam" "apps" { } } }' })
+                elseif p.op == "list_dir" then
+                    return raw_dir_reply
+                end
+            elseif method == "games.propose" then
+                proposals[#proposals + 1] = p
+                return '{"ok":true}'
+            end
+            return '{"ok":true}'
+        end
+        local res_shape = M.json_decode(library_sync(M.json_encode({
+            force = true,
+            steam_root = "C:\\Steam",
+            owned_games_json = '{"response":{"games":[{"appid":620,"name":"Portal 2","playtime_forever":100}]}}',
+        })))
+        check(res_shape.ok == true and res_shape.local_scan_clean == false,
+            "invalid list_dir shape " .. raw_dir_reply .. " must set local_scan_clean=false")
+        check(#proposals == 1 and proposals[1].preserve_local_install_state == true and proposals[1].is_installed == nil,
+            "invalid list_dir shape " .. raw_dir_reply .. " must preserve local install state")
+    end
 end)
 
 -- ============================================================================
@@ -587,23 +624,50 @@ run_test("collision_free_idempotency_keys", function()
     check(#media_keys == 3 and media_keys[1] ~= media_keys[2], "updated media URLs must produce distinct idempotency keys")
     check(media_keys[1] ~= media_keys[3], "distinct target games importing same URL must produce distinct idempotency keys")
 
-    -- Repeated intentional launches get distinct keys; restart retains persisted kv launch_seq; explicit request_id retries stay idempotent
+    -- Repeated intentional launches get distinct keys; real reload/restart retains persisted kv launch_seq; explicit request_id retries stay idempotent
     local _, kv = make_mock_broker({
         ["launch.request"] = function(p)
             launch_keys[#launch_keys + 1] = p.idempotency_key
             return { ok = true }
         end,
     })
-    action_invoke(M.json_encode({ action = "steam.open_store", appid = "620" }))
-    -- Simulate worker restart (persisted kv retains launch_seq even if in-memory counter resets)
-    kv.launch_seq = kv.launch_seq or 1
-    shutdown("{}")
-    initialize(M.json_encode({ protocol = 1 }))
-    action_invoke(M.json_encode({ action = "steam.open_store", appid = "620" }))
+    local l1 = M.json_decode(action_invoke(M.json_encode({ action = "steam.open_store", appid = "620" })))
+    check(l1.ok == true and kv.launch_seq == 1, "first launch persists launch_seq=1")
+    -- Real worker restart: reload src/main.lua cleanly when source/loader is available so STATE resets to 0
+    local loader = loadstring or load
+    if type(_STEAM_LIBRARY_SOURCE) == "string" and type(loader) == "function" then
+        local chunk, cerr = loader(_STEAM_LIBRARY_SOURCE)
+        check(chunk ~= nil, "reload src/main.lua failed: " .. tostring(cerr))
+        chunk()
+    else
+        shutdown("{}")
+        initialize(M.json_encode({ protocol = 1 }))
+    end
+    local l2 = M.json_decode(action_invoke(M.json_encode({ action = "steam.open_store", appid = "620" })))
+    check(l2.ok == true and kv.launch_seq == 2, "post-restart launch increments persisted launch_seq to 2")
     action_invoke(M.json_encode({ action = "steam.open_store", appid = "620", request_id = "req-abc" }))
     action_invoke(M.json_encode({ action = "steam.open_store", appid = "620", request_id = "req-abc" }))
     check(launch_keys[1] ~= launch_keys[2], "post-restart intentional launch must not collide with pre-restart key")
     check(launch_keys[3] == launch_keys[4], "same request_id retry must stay idempotent")
+
+    -- Fail closed if kv.set("launch_seq") fails: MUST abort with launch_seq_persist_failed and NOT issue launch.request
+    local blocked_launches = 0
+    make_mock_broker({
+        ["kv.set"] = function(p)
+            if p.key == "launch_seq" then
+                return { ok = false, error = "kv store read-only" }
+            end
+            return { ok = true }
+        end,
+        ["launch.request"] = function()
+            blocked_launches = blocked_launches + 1
+            return { ok = true }
+        end,
+    })
+    local lfail = M.json_decode(action_invoke(M.json_encode({ action = "steam.open_store", appid = "620" })))
+    check(lfail.ok == false and lfail.error == "launch_seq_persist_failed",
+        "kv.set(launch_seq) failure must fail closed with launch_seq_persist_failed")
+    check(blocked_launches == 0, "must NOT issue launch.request when launch_seq persistence fails")
 end)
 
 -- ============================================================================
@@ -714,6 +778,38 @@ run_test("sixty_title_library_sync_step_budget", function()
     })))
     check(res.ok == true and res.proposed == 60 and proposed_count == 60,
         "60-title library_sync must propose all 60 games within 500k steps")
+end)
+
+-- ============================================================================
+-- Test 14: Retained Fingerprints With Windows Backslashes Serialize as Valid JSON
+-- ============================================================================
+
+run_test("kv_fingerprints_json_escapes_backslashes", function()
+    local captured_kv_raw = nil
+    local retained_fp = '620|Portal 2|1|C:\\Program Files (x86)\\Steam\\steamapps\\common\\Portal 2 "Special"|12345|600'
+    host_call = function(method, params_json)
+        if method == "kv.get" then
+            return M.json_encode({
+                found = true,
+                value = { ["620"] = retained_fp },
+            })
+        elseif method == "kv.set" then
+            captured_kv_raw = params_json
+            return '{"ok":true}'
+        end
+        return '{"ok":true}'
+    end
+    local res = M.json_decode(library_sync(M.json_encode({
+        scan_local = false,
+        owned_games_json = '{"response":{"games":[{"appid":440,"name":"Team Fortress 2","playtime_forever":120}]}}',
+    })))
+    check(res.ok == true and res.proposed == 1, "sync proposed new game while retaining legacy fingerprint")
+    check(type(captured_kv_raw) == "string", "kv.set payload captured")
+    local decoded_kv, derr = M.json_decode(captured_kv_raw)
+    check(derr == nil and type(decoded_kv) == "table" and type(decoded_kv.value) == "table",
+        "kv.set raw JSON with retained Windows backslashes must decode cleanly: " .. tostring(derr))
+    check(decoded_kv.value["620"] == retained_fp, "retained Windows path fingerprint preserved verbatim")
+    check(type(decoded_kv.value["440"]) == "string" and #decoded_kv.value["440"] == 16, "new game fingerprint saved")
 end)
 
 print("steam-library tests passed: " .. tostring(passed) .. "/" .. tostring(passed))
