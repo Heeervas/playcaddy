@@ -269,6 +269,11 @@ typedef struct tracked_process {
     ULONGLONG created;
 } tracked_process;
 
+typedef struct file_identity {
+    DWORD volume;
+    ULONGLONG index;
+} file_identity;
+
 typedef struct auth_session {
     const pc_webview_auth_options *options;
     pc_webview_auth_result *result;
@@ -279,6 +284,7 @@ typedef struct auth_session {
 
     wchar_t *profile;          /* Plain path, for WebView2. */
     wchar_t *profile_extended; /* The same path with the \\?\ prefix, for file APIs. */
+    file_identity profile_identity;
     HMODULE loader;
     HWND window;
 
@@ -287,6 +293,7 @@ typedef struct auth_session {
     wv_webview *webview;
     auth_handler *handlers[HANDLER_KINDS];
     bool creating; /* WebView2 still owes a creation callback. */
+    bool closing;  /* Teardown started: nothing that arrives from now on is kept. */
 
     ULONGLONG started; /* In FILETIME units, to compare with process creation times. */
     HANDLE jobs[MAX_JOBS];
@@ -316,6 +323,20 @@ static void finish(auth_session *session, pc_status status, uint32_t os_error)
         session->status = status;
         pc_internal_set_error(session->os_error, os_error);
     }
+}
+
+static bool is_cancelled(void)
+{
+    return InterlockedCompareExchange(&flow, FLOW_RUNNING, FLOW_RUNNING) == FLOW_CANCELLED;
+}
+
+/* Asked before every step of a sign-in, so that a cancellation wins over whatever is queued. */
+static bool sign_in_ended(auth_session *session)
+{
+    if (is_cancelled()) {
+        finish(session, PC_ERR_CLOSED, 0);
+    }
+    return session->finished;
 }
 
 static pc_status status_from_hresult(HRESULT hr)
@@ -368,21 +389,39 @@ static bool deep_link_is_valid(const char *url)
     return length > 0 && length <= 63 && provider[length] == '\0';
 }
 
+/* `path` is empty or starts with a slash. */
+static bool has_dot_segment(const char *path)
+{
+    while (*path == '/') {
+        path++;
+        size_t length = strcspn(path, "/");
+        if ((length == 1 && path[0] == '.') || (length == 2 && path[0] == '.' && path[1] == '.')) {
+            return true;
+        }
+        path += length;
+    }
+    return false;
+}
+
 /*
- * Chromium reports normalized URLs, so a prefix that is not normalized could never match and the
- * user would only see a timeout.
+ * Chromium reports normalized URLs, so a prefix that is not normalized could never match: its
+ * page would be requested, with the code in it, and the user would only see a timeout. Chromium
+ * also resolves dot segments that are percent-encoded. Same rules as validate_callback_prefix()
+ * in core/winshim/webview.blood.
  */
 static bool callback_prefix_is_valid(const char *prefix)
 {
     if (strncmp(prefix, DEEP_LINK_PREFIX, strlen(DEEP_LINK_PREFIX)) == 0) {
         return deep_link_is_valid(prefix);
     }
-    if (!https_url_is_valid(prefix) || strchr(prefix, '?') != NULL) {
+    /* https_url_is_valid() already refuses backslashes. */
+    if (!https_url_is_valid(prefix) || strchr(prefix, '?') != NULL ||
+        strstr(prefix, "%2e") != NULL || strstr(prefix, "%2E") != NULL) {
         return false;
     }
     const char *authority = prefix + 8;
     size_t length = strcspn(authority, "/");
-    if (authority[length] != '/') {
+    if (authority[length] != '/' || has_dot_segment(authority + length)) {
         return false;
     }
     for (size_t i = 0; i < length; i++) {
@@ -559,14 +598,20 @@ static bool contain_new_processes(auth_session *session, bool *found)
     bool ok = true;
     PROCESSENTRY32W entry = {0};
     entry.dwSize = sizeof(entry);
-    for (BOOL more = Process32FirstW(snapshot, &entry); more && ok;
-         more = Process32NextW(snapshot, &entry)) {
+    BOOL more = Process32FirstW(snapshot, &entry);
+    while (more && ok) {
         ULONGLONG not_before = 0;
         if (find_parent(session, &entry, &not_before)) {
             ok = contain_process(session, entry.th32ProcessID, not_before, found);
         }
+        if (ok) {
+            more = Process32NextW(snapshot, &entry);
+        }
     }
     DWORD error = GetLastError();
+    if (!more && error != ERROR_NO_MORE_FILES) {
+        ok = false; /* A list that ended early can hide a process of this run. */
+    }
     CloseHandle(snapshot);
     SetLastError(error);
     return ok;
@@ -587,25 +632,27 @@ static bool contain_all_processes(auth_session *session, bool *any)
     return true;
 }
 
-static uint32_t count_processes(const auth_session *session)
+/* Returns false when a job could not be queried: `count` is then only a lower bound. */
+static bool count_processes(const auth_session *session, uint32_t *count)
 {
-    uint32_t count = 0;
+    bool complete = true;
+    *count = 0;
     for (size_t i = 0; i < session->job_count; i++) {
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info = {0};
         if (QueryInformationJobObject(session->jobs[i], JobObjectBasicAccountingInformation, &info,
                                       sizeof(info), NULL)) {
-            count += info.ActiveProcesses;
+            *count += info.ActiveProcesses;
         } else {
-            count++; /* Unknown is never reported as clean. */
+            complete = false;
         }
     }
     for (size_t i = 0; i < session->tracked_count; i++) {
         HANDLE process = session->tracked[i].handle;
         if (!has_exited(process) && !is_contained(session, process)) {
-            count++; /* It could not be assigned to a job. */
+            (*count)++; /* It could not be assigned to a job. */
         }
     }
-    return count;
+    return complete;
 }
 
 /* ---- Events --------------------------------------------------------------------------- */
@@ -668,9 +715,10 @@ static void free_com_string(wchar_t *text)
     }
 }
 
+/* Only after WebView2 confirmed that the URL is not going to be requested. */
 static void capture_callback(auth_session *session, const wchar_t *url)
 {
-    if (session->finished) {
+    if (sign_in_ended(session)) {
         return;
     }
     int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, url, -1, NULL, 0, NULL, NULL);
@@ -692,28 +740,34 @@ static void capture_callback(auth_session *session, const wchar_t *url)
     finish(session, PC_OK, 0);
 }
 
-/* The callback is cancelled too: its code must reach this process and nobody else. */
+static bool is_allowed_page(const wchar_t *uri, bool is_frame)
+{
+    return starts_with(uri, L"https://") || wcscmp(uri, L"about:blank") == 0 ||
+           (is_frame && (starts_with(uri, L"about:") || starts_with(uri, L"data:") ||
+                         starts_with(uri, L"blob:")));
+}
+
+/*
+ * The callback is cancelled in every frame: its code must reach this process and nobody else. It
+ * is only captured from the top-level page, because a frame can be third-party content, which
+ * must not be able to end the sign-in with a code of its own.
+ */
 static void on_navigation_starting(auth_session *session, wv_navigation_args *args, bool is_frame)
 {
     wchar_t *uri = NULL;
     HRESULT hr = args->vtbl->get_Uri(args, &uri);
-    bool allowed = false;
-    if (SUCCEEDED(hr) && uri != NULL) {
-        if (!is_frame && url_is_callback(session->callback_prefix, uri)) {
+    bool known = SUCCEEDED(hr) && uri != NULL;
+    bool is_callback = known && url_is_callback(session->callback_prefix, uri);
+    bool ended = sign_in_ended(session); /* Nothing loads any more after the end. */
+    if (ended || !known || is_callback || !is_allowed_page(uri, is_frame)) {
+        hr = args->vtbl->put_Cancel(args, TRUE);
+        if (FAILED(hr)) {
+            finish_hresult(session, hr); /* The code may have left, so it is not used. */
+        } else if (is_callback && !is_frame) {
             capture_callback(session, uri);
-        } else {
-            allowed = starts_with(uri, L"https://") || wcscmp(uri, L"about:blank") == 0 ||
-                      (is_frame && (starts_with(uri, L"about:") || starts_with(uri, L"data:") ||
-                                    starts_with(uri, L"blob:")));
         }
     }
     free_com_string(uri);
-    if (!allowed) {
-        hr = args->vtbl->put_Cancel(args, TRUE);
-        if (FAILED(hr)) {
-            finish_hresult(session, hr);
-        }
-    }
 }
 
 /* The error page of Edge lets the user continue past a bad certificate, so stop before that. */
@@ -733,6 +787,9 @@ static void on_new_window(auth_session *session, wv_new_window_args *args)
     if (FAILED(hr)) {
         finish_hresult(session, hr);
         return;
+    }
+    if (sign_in_ended(session)) {
+        return; /* During teardown there is no page left to navigate. */
     }
     wchar_t *uri = NULL;
     if (SUCCEEDED(args->vtbl->get_Uri(args, &uri)) && uri != NULL) {
@@ -840,28 +897,55 @@ static void release_handlers(auth_session *session)
 
 /* ---- Browser setup -------------------------------------------------------------------- */
 
-static bool read_directory_id(const wchar_t *path, BY_HANDLE_FILE_INFORMATION *info)
+static bool is_plain_directory(DWORD attributes)
 {
+    return (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
+           FILE_ATTRIBUTE_DIRECTORY;
+}
+
+/* Opens the entry itself: a junction or symbolic link at the end of `path` is not followed. */
+static HANDLE open_entry(const wchar_t *path, DWORD access, DWORD share, file_identity *identity,
+                         DWORD *attributes)
+{
+    HANDLE entry = CreateFileW(path, access, share, NULL, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (entry == INVALID_HANDLE_VALUE) {
+        return entry;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(entry, &info)) {
+        DWORD error = GetLastError();
+        CloseHandle(entry);
+        SetLastError(error);
+        return INVALID_HANDLE_VALUE;
+    }
+    *identity = (file_identity){info.dwVolumeSerialNumber,
+                                ((ULONGLONG)info.nFileIndexHigh << 32) | info.nFileIndexLow};
+    *attributes = info.dwFileAttributes;
+    return entry;
+}
+
+static bool is_same_file(file_identity a, file_identity b)
+{
+    return a.volume == b.volume && a.index == b.index;
+}
+
+/* False for a link, and for anything that cannot be opened. */
+static bool read_directory_identity(const wchar_t *path, file_identity *identity)
+{
+    DWORD attributes = 0;
     HANDLE directory =
-        CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        open_entry(path, FILE_READ_ATTRIBUTES,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, identity, &attributes);
     if (directory == INVALID_HANDLE_VALUE) {
         return false;
     }
-    bool ok = GetFileInformationByHandle(directory, info) != 0;
     CloseHandle(directory);
-    return ok;
-}
-
-/* Compares the directories and not the text, because %TEMP% can be a short 8.3 path. */
-static bool is_same_directory(const wchar_t *a, const wchar_t *b)
-{
-    BY_HANDLE_FILE_INFORMATION first;
-    BY_HANDLE_FILE_INFORMATION second;
-    return read_directory_id(a, &first) && read_directory_id(b, &second) &&
-           first.dwVolumeSerialNumber == second.dwVolumeSerialNumber &&
-           first.nFileIndexHigh == second.nFileIndexHigh &&
-           first.nFileIndexLow == second.nFileIndexLow;
+    if (!is_plain_directory(attributes)) {
+        SetLastError(ERROR_DIRECTORY);
+        return false;
+    }
+    return true;
 }
 
 /*
@@ -883,7 +967,10 @@ static pc_status check_profile(auth_session *session, uint32_t *os_error)
         *os_error = (uint32_t)hr;
         return PC_ERR_UNSUPPORTED; /* The runtime is too old to tell. */
     }
-    bool same = is_same_directory(folder, session->profile_extended);
+    /* Compares the directories and not the text, because %TEMP% can be a short 8.3 path. */
+    file_identity identity;
+    bool same = read_directory_identity(folder, &identity) &&
+                is_same_file(identity, session->profile_identity);
     free_com_string(folder);
     return same ? PC_OK : PC_ERR_DENIED;
 }
@@ -1031,26 +1118,36 @@ static void on_environment_created(auth_session *session, wv_environment *enviro
     }
 }
 
+/* The caller owns `controller`. The extra reference only keeps it alive during Close(). */
+static void close_unwanted_controller(wv_controller *controller)
+{
+    controller->vtbl->AddRef(controller);
+    controller->vtbl->Close(controller);
+    controller->vtbl->Release(controller);
+}
+
 static HRESULT STDMETHODCALLTYPE handler_on_completed(auth_handler *handler, HRESULT error,
                                                       void *created)
 {
     auth_session *session = handler->session;
-    if (session == NULL) {
+    bool succeeded = SUCCEEDED(error) && created != NULL;
+    if (session != NULL) {
+        session->creating = false;
+    }
+    if (session == NULL || session->closing || sign_in_ended(session)) {
+        /* Too late. An environment has no Close(), and WebView2 releases it after this call. */
+        if (succeeded && handler->kind == ON_CONTROLLER_CREATED) {
+            close_unwanted_controller(created);
+        }
         return S_OK;
     }
-    session->creating = false;
-    if (FAILED(error) || created == NULL) {
+    if (!succeeded) {
         finish_hresult(session, FAILED(error) ? error : E_POINTER);
-        return S_OK;
-    }
-    if (handler->kind == ON_CONTROLLER_CREATED) {
-        /* Kept even when the session already ended, so that teardown closes it. */
+    } else if (handler->kind == ON_CONTROLLER_CREATED) {
         session->controller = created;
         session->controller->vtbl->AddRef(session->controller);
-        if (!session->finished) {
-            start_sign_in(session);
-        }
-    } else if (!session->finished) {
+        start_sign_in(session);
+    } else {
         on_environment_created(session, created);
     }
     return S_OK;
@@ -1091,6 +1188,25 @@ bool pc_webview_is_available(void)
     return available;
 }
 
+/*
+ * After an abandoned creation, WebView2 can still call into the loader, so its code must stay
+ * mapped. Pinning does that once per process, however often it happens, and lets every session
+ * release exactly the reference that it took.
+ */
+static void release_loader(auth_session *session)
+{
+    HMODULE pinned = NULL;
+    if (session->loader == NULL) {
+        return;
+    }
+    if (!session->creating ||
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           (LPCWSTR)(const void *)session->loader, &pinned)) {
+        FreeLibrary(session->loader);
+    }
+    session->loader = NULL;
+}
+
 static void create_environment(auth_session *session)
 {
     wv_create_environment_fn create = (wv_create_environment_fn)find_export(
@@ -1110,44 +1226,101 @@ static void create_environment(auth_session *session)
 
 /* ---- Temporary profile ---------------------------------------------------------------- */
 
-static bool delete_tree(const wchar_t *directory);
+/*
+ * Another program can replace a directory with a junction at any moment, so a path that was
+ * checked before says nothing about what the same path opens later. Everything here therefore
+ * works on open handles: a directory is listed through its own handle, each entry has to be the
+ * file that this listing named, and what gets deleted is the handle that passed the check.
+ */
 
-static bool delete_entry(const wchar_t *path, DWORD attributes)
+#define LISTING_BYTES 16384u
+
+static bool delete_contents(HANDLE directory, DWORD volume, const wchar_t *path);
+
+static bool delete_by_handle(HANDLE entry, DWORD attributes)
 {
-    bool is_directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    /* A junction or symbolic link is removed itself. Its target is never entered. */
-    if (is_directory && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-        return delete_tree(path);
-    }
     if ((attributes & FILE_ATTRIBUTE_READONLY) != 0) {
-        SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+        FILE_BASIC_INFO basic = {0}; /* Zero times mean "do not change". */
+        basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        SetFileInformationByHandle(entry, FileBasicInfo, &basic, sizeof(basic));
     }
-    return is_directory ? RemoveDirectoryW(path) : DeleteFileW(path);
+    FILE_DISPOSITION_INFO disposition = {TRUE};
+    return SetFileInformationByHandle(entry, FileDispositionInfo, &disposition,
+                                      sizeof(disposition)) != 0;
 }
 
-/* Continues after a failure, so that a single locked file leaves as little as possible behind. */
-static bool delete_tree(const wchar_t *directory)
+/*
+ * Deletes one entry if it is still `expected`. NULL accepts any directory that is not a link. A
+ * junction or symbolic link is deleted itself: its target is never listed.
+ */
+static bool delete_entry(const wchar_t *path, const file_identity *expected, bool is_directory)
 {
-    size_t capacity = wcslen(directory) + MAX_PATH + 2;
+    DWORD access = DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    if (is_directory) {
+        access |= FILE_LIST_DIRECTORY; /* Not shared for deletion: it stays put. */
+    } else {
+        share |= FILE_SHARE_DELETE;
+    }
+    file_identity identity;
+    DWORD attributes = 0;
+    HANDLE entry = open_entry(path, access, share, &identity, &attributes);
+    if (entry == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    bool plain = is_plain_directory(attributes);
+    bool ok = expected != NULL ? is_same_file(identity, *expected) : plain;
+    if (ok && plain) {
+        ok = delete_contents(entry, identity.volume, path);
+    }
+    ok = ok && delete_by_handle(entry, attributes);
+    CloseHandle(entry);
+    return ok;
+}
+
+static bool delete_listed(const FILE_ID_BOTH_DIR_INFO *listed, DWORD volume,
+                          const wchar_t *directory)
+{
+    size_t length = listed->FileNameLength / sizeof(wchar_t);
+    if ((length == 1 && listed->FileName[0] == L'.') ||
+        (length == 2 && listed->FileName[0] == L'.' && listed->FileName[1] == L'.')) {
+        return true;
+    }
+    size_t capacity = wcslen(directory) + length + 2;
     wchar_t *path = pc_internal_alloc(capacity * sizeof(*path));
     if (path == NULL) {
         return false;
     }
-    bool ok = SUCCEEDED(StringCchPrintfW(path, capacity, L"%ls\\*", directory));
-    WIN32_FIND_DATAW entry;
-    HANDLE find = ok ? FindFirstFileW(path, &entry) : INVALID_HANDLE_VALUE;
-    if (find != INVALID_HANDLE_VALUE) {
-        do {
-            if (wcscmp(entry.cFileName, L".") != 0 && wcscmp(entry.cFileName, L"..") != 0) {
-                ok = SUCCEEDED(StringCchPrintfW(path, capacity, L"%ls\\%ls", directory,
-                                                entry.cFileName)) &&
-                     delete_entry(path, entry.dwFileAttributes) && ok;
-            }
-        } while (FindNextFileW(find, &entry));
-        FindClose(find);
-    }
+    file_identity expected = {volume, (ULONGLONG)listed->FileId.QuadPart};
+    /* The listed name has no final NUL. */
+    bool ok = SUCCEEDED(StringCchPrintfW(path, capacity, L"%ls\\%.*ls", directory, (int)length,
+                                         listed->FileName)) &&
+              delete_entry(path, &expected, is_plain_directory(listed->FileAttributes));
     pc_free(path);
-    return RemoveDirectoryW(directory) && ok;
+    return ok;
+}
+
+/* Continues after a failure, so that a single locked file leaves as little as possible behind. */
+static bool delete_contents(HANDLE directory, DWORD volume, const wchar_t *path)
+{
+    BYTE *listing = pc_internal_alloc(LISTING_BYTES);
+    if (listing == NULL) {
+        return false;
+    }
+    bool ok = true;
+    while (GetFileInformationByHandleEx(directory, FileIdBothDirectoryInfo, listing,
+                                        LISTING_BYTES)) {
+        const BYTE *next = listing;
+        const FILE_ID_BOTH_DIR_INFO *listed;
+        do {
+            listed = (const FILE_ID_BOTH_DIR_INFO *)(const void *)next;
+            ok = delete_listed(listed, volume, path) && ok;
+            next += listed->NextEntryOffset;
+        } while (listed->NextEntryOffset != 0);
+    }
+    ok = GetLastError() == ERROR_NO_MORE_FILES && ok;
+    pc_free(listing);
+    return ok;
 }
 
 static bool process_is_running(DWORD id)
@@ -1196,12 +1369,11 @@ static void delete_stale_profiles(const wchar_t *temp)
     }
     do {
         DWORD owner = 0;
-        DWORD kind =
-            entry.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
-        if (kind == FILE_ATTRIBUTE_DIRECTORY && parse_profile_name(entry.cFileName, &owner) &&
+        if (is_plain_directory(entry.dwFileAttributes) &&
+            parse_profile_name(entry.cFileName, &owner) &&
             (owner == GetCurrentProcessId() || !process_is_running(owner)) &&
             SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%ls%ls", temp, entry.cFileName))) {
-            delete_tree(path);
+            delete_entry(path, NULL, true);
         }
     } while (FindNextFileW(find, &entry));
     FindClose(find);
@@ -1245,7 +1417,11 @@ static pc_status create_profile(auth_session *session)
         pc_status status = set_profile_path(session, path);
         if (status == PC_OK && CreateDirectoryW(session->profile_extended, NULL)) {
             session->result->profile_deleted = false;
-            return PC_OK;
+            if (read_directory_identity(session->profile_extended, &session->profile_identity)) {
+                return PC_OK;
+            }
+            pc_internal_set_error(session->os_error, GetLastError());
+            return PC_ERR_OS; /* Teardown leaves it alone, because it is no longer known. */
         }
         DWORD error = GetLastError();
         pc_free(session->profile);
@@ -1268,7 +1444,8 @@ static void delete_profile(auth_session *session)
 {
     ULONGLONG deadline = GetTickCount64() + PROFILE_DELETE_MS;
     while (!session->result->profile_deleted) {
-        session->result->profile_deleted = delete_tree(session->profile_extended);
+        session->result->profile_deleted =
+            delete_entry(session->profile_extended, &session->profile_identity, true);
         if (session->result->profile_deleted || GetTickCount64() >= deadline) {
             return;
         }
@@ -1387,26 +1564,34 @@ static bool is_launching(const auth_session *session)
     return session->creating && session->environment != NULL;
 }
 
+/* Unlike pump_messages(), leaves the queue alone as soon as the sign-in ended or was cancelled. */
+static void pump_sign_in(auth_session *session, uint32_t wait_ms)
+{
+    MsgWaitForMultipleObjectsEx(0, NULL, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    MSG message;
+    while (!sign_in_ended(session) && PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+}
+
 static void wait_for_sign_in(auth_session *session)
 {
     uint32_t timeout =
         session->options->timeout_ms != 0 ? session->options->timeout_ms : DEFAULT_TIMEOUT_MS;
     ULONGLONG deadline = GetTickCount64() + timeout;
-    while (!session->finished) {
-        pump_messages(is_launching(session) ? LAUNCH_SLICE_MS : WAIT_SLICE_MS);
+    while (!sign_in_ended(session)) {
+        pump_sign_in(session, is_launching(session) ? LAUNCH_SLICE_MS : WAIT_SLICE_MS);
         bool any = false;
         if (is_launching(session) && !contain_all_processes(session, &any)) {
             finish_last_error(session);
-        } else if (InterlockedCompareExchange(&flow, FLOW_RUNNING, FLOW_RUNNING) ==
-                   FLOW_CANCELLED) {
-            finish(session, PC_ERR_CLOSED, 0);
         } else if (GetTickCount64() >= deadline) {
             finish(session, PC_ERR_TIMEOUT, 0);
         }
     }
 }
 
-/* A controller that arrives after the session ended still has to be closed. */
+/* A controller that arrives now is closed by handler_on_completed(). */
 static void wait_for_creation(auth_session *session)
 {
     ULONGLONG deadline = GetTickCount64() + CREATION_DRAIN_MS;
@@ -1437,14 +1622,25 @@ static void close_browser(auth_session *session)
 static void wait_for_exit(const auth_session *session, uint32_t wait_ms)
 {
     ULONGLONG deadline = GetTickCount64() + wait_ms;
-    while (count_processes(session) > 0 && GetTickCount64() < deadline) {
+    uint32_t count = 0;
+    while ((!count_processes(session, &count) || count > 0) && GetTickCount64() < deadline) {
         pump_messages(LAUNCH_SLICE_MS);
     }
 }
 
+static void kill_processes(const auth_session *session)
+{
+    for (size_t i = 0; i < session->job_count; i++) {
+        TerminateJobObject(session->jobs[i], 1);
+    }
+    for (size_t i = 0; i < session->tracked_count; i++) {
+        TerminateProcess(session->tracked[i].handle, 1); /* In case it is not in a job. */
+    }
+}
+
 /*
- * Lets the browser exit on its own, then kills what is left. It ends only after a sweep that
- * finds nothing new and jobs that are empty, and reports whatever it could not end.
+ * Lets the browser exit on its own, then kills what is left. The only way to return 0 is that,
+ * after a kill, a complete sweep finds nothing new and every job answers that it is empty.
  */
 static uint32_t stop_processes(auth_session *session)
 {
@@ -1452,25 +1648,18 @@ static uint32_t stop_processes(auth_session *session)
     contain_all_processes(session, &found);
     wait_for_exit(session, EXIT_GRACE_MS);
 
-    bool verified = false;
     uint32_t remaining = 0;
     for (int attempt = 0; attempt < KILL_ATTEMPTS; attempt++) {
-        found = false;
-        verified = contain_all_processes(session, &found);
-        for (size_t i = 0; i < session->job_count; i++) {
-            TerminateJobObject(session->jobs[i], 1);
-        }
-        for (size_t i = 0; i < session->tracked_count; i++) {
-            TerminateProcess(session->tracked[i].handle, 1); /* In case it is not in a job. */
-        }
+        kill_processes(session);
         wait_for_exit(session, KILL_WAIT_MS);
-        remaining = count_processes(session);
-        if (verified && !found && remaining == 0) {
-            break;
+        found = false;
+        bool swept = contain_all_processes(session, &found);
+        bool counted = count_processes(session, &remaining);
+        if (swept && !found && counted && remaining == 0) {
+            return 0;
         }
     }
-    /* Without a complete sweep, nobody can say that nothing is left. */
-    return verified ? remaining : remaining + 1;
+    return remaining > 0 ? remaining : 1; /* Unknown is never reported as clean. */
 }
 
 static void close_containment(auth_session *session)
@@ -1485,8 +1674,8 @@ static void close_containment(auth_session *session)
 
 static void tear_down(auth_session *session)
 {
+    session->closing = true; /* First, because everything below can dispatch late callbacks. */
     wait_for_creation(session);
-    bool abandoned = session->creating;
     close_browser(session);
     if (session->window != NULL) {
         SetWindowLongPtrW(session->window, GWLP_USERDATA, 0);
@@ -1505,10 +1694,7 @@ static void tear_down(auth_session *session)
     if (session->profile_extended != NULL) {
         delete_profile(session);
     }
-    /* After an abandoned creation, a WebView2 thread can still be running loader code. */
-    if (session->loader != NULL && !abandoned) {
-        FreeLibrary(session->loader);
-    }
+    release_loader(session);
 }
 
 static bool prepare_session(auth_session *session)
@@ -1614,11 +1800,14 @@ pc_status pc_webview_auth_run(const pc_webview_auth_options *options,
         status = session->status;
         pc_free(session);
     }
+    /* Decides a cancellation that arrived during teardown: once accepted, no code is returned. */
+    if (InterlockedExchange(&flow, FLOW_IDLE) == FLOW_CANCELLED && status == PC_OK) {
+        status = PC_ERR_CLOSED;
+    }
     if (status != PC_OK) {
         pc_free(result->callback_url);
         result->callback_url = NULL;
     }
-    InterlockedExchange(&flow, FLOW_IDLE);
     return status;
 }
 

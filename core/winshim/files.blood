@@ -1,6 +1,15 @@
 namespace playcaddy.winshim
 
-pub struct HardlinkRequest { pub existing_path: str, pub new_path: str }
+/// Both paths must be canonical `X:\...` paths, as `GetFinalPathNameByHandleW` reports them without
+/// its `\\?\` prefix.
+pub struct HardlinkRequest {
+    pub existing_path: str,
+    pub new_path: str,
+    /// True only after Windows itself resolved both: the source file, and the directory that gets
+    /// the link. Text cannot show that a junction, an 8.3 name or a `subst` drive leads back into
+    /// the Playnite library, so an unverified request is refused.
+    pub canonical_paths_verified: bool = false,
+}
 
 @derive(Copy, Eq)
 pub enum LinkOutcome {
@@ -18,20 +27,37 @@ priv fn immutable_media_start(segments: Vec<str>) -> Option<u64> {
     .None
 }
 
+/// One is the other, or contains it. Both lists come from `path_segments`.
+priv fn directories_overlap(a: Vec<str>, b: Vec<str>) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..shared {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// A canonical path is on a drive and has backslashes only. `path_segments` refuses the rest:
+/// relative and device paths, dot segments, streams, and empty segments.
+priv fn canonical_segments(path: str) -> Vec<str> fails { Violation } {
+    if path.starts_with("\\\\") || path.contains("/") { fail .InvalidPath }
+    path_segments(path)?
+}
+
 /// Playnite's files are never changed: only its immutable media can be linked, `ExtensionsData`
-/// never, and the link is never created inside the library that it comes from.
+/// never. The link is never created in the library that it comes from, nor in a directory that
+/// contains the source.
 pub fn HardlinkRequest.validate(r: HardlinkRequest) fails { Violation } {
-    let source = path_segments(r.existing_path)?
-    let target = path_segments(r.new_path)?
+    let source = canonical_segments(r.existing_path)?
+    let target = canonical_segments(r.new_path)?
+    if !r.canonical_paths_verified { fail .PathNotVerified }
     if source.contains("extensionsdata") || target.contains("extensionsdata") { fail .NotImmutableMedia }
     let .Some(root) = immutable_media_start(source) else { fail .NotImmutableMedia }
     let below = if source[root] == "library" { root + 2 } else { root + 1 }
     if below >= source.len() { fail .NotImmutableMedia }
-    let same_root = target.len() > root
-    for i in 0..root {
-        if same_root && source[i] != target[i] { same_root = false }
-    }
-    if same_root { fail .WouldModifySource }
+    let target_directory = target.slice(0, target.len() - 1)
+    // The library root is above every source directory, so this also covers the same directory.
+    if directories_overlap(source.slice(0, root), target_directory) { fail .WouldModifySource }
+    if directories_overlap(source.slice(0, source.len() - 1), target_directory) { fail .WouldModifySource }
 }
 
 pub fn link_immutable_media(r: HardlinkRequest) -> LinkOutcome needs { PlatformHost } fails { Error } {

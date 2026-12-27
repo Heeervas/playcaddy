@@ -10,7 +10,10 @@ pub service PlatformHost {
     fn dpapi_protect(secret: std.Redacted<Vec<u8>>, entropy: std.Redacted<Vec<u8>>) -> Vec<u8> fails { HostError };
     fn dpapi_unprotect(sealed: Vec<u8>, entropy: std.Redacted<Vec<u8>>) -> std.Redacted<Vec<u8>> fails { HostError };
 
-    /// `pc_worker_*`.
+    /// `pc_worker_*`. When `spec.require_ui_limits` is set and Windows refuses the UI limits,
+    /// `worker_spawn` must end the process while it is still suspended and fail with `Denied`.
+    /// Resuming it and reporting `ui_limits_applied: false` breaks this contract. An adapter over a
+    /// `pc_worker_options` without that field cannot meet it, so it must refuse such a spec.
     fn worker_spawn(spec: WorkerSpawnSpec) -> WorkerInfo fails { HostError };
     fn worker_poll(worker: WorkerHandle, wait_ms: u32) -> WorkerState fails { HostError };
     fn worker_read(worker: WorkerHandle, stream: WorkerStream, capacity: u32) -> WorkerOutput fails { HostError };
@@ -20,6 +23,12 @@ pub service PlatformHost {
     fn worker_close(worker: WorkerHandle);
 
     /// `pc_hardlink_file`, `pc_get_foreground_pid` and `pc_[un]register_uri_scheme`.
+    ///
+    /// `pc_hardlink_file` does not look at reparse points, so the adapter of `hardlink_file` must:
+    /// just before the call, open the source file and the directory of `new_path` with
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`, and fail with `Denied` when either one is a reparse point or
+    /// when `GetFinalPathNameByHandleW` does not give back the path in the request. It keeps both
+    /// handles open, without sharing deletion, until the link exists.
     fn hardlink_file(request: HardlinkRequest) fails { HostError };
     fn foreground_pid() -> u32;
     fn register_uri_scheme(spec: UriSchemeSpec) fails { HostError };
@@ -63,7 +72,8 @@ pub enum MockPlan {
     FailAll(HostError),
     Http { status: u32, body_bytes: u32 },
     SealReturnsPlaintext,
-    Worker { process_id: u32, ui_limits_applied: bool, kill_error: Option<HostError> },
+    /// `checks_ui_limits: false` is a host that ignores `require_ui_limits`.
+    Worker { process_id: u32, ui_limits_applied: bool, checks_ui_limits: bool, kill_error: Option<HostError> },
     Poll(WorkerState),
     Read(MockOutput),
     Foreground(u32),
@@ -104,9 +114,12 @@ priv fn mock_unseal(sealed: Vec<u8>, entropy: std.Redacted<Vec<u8>>) -> std.Reda
     std.Redacted.new(move out)
 }
 
-priv fn mock_spawn(plan: MockPlan) -> WorkerInfo {
+priv fn mock_spawn(plan: MockPlan, spec: WorkerSpawnSpec) -> WorkerInfo fails { HostError } {
     let handle = WorkerHandle { id: 1 }
-    if plan is .Worker { process_id, ui_limits_applied, .. } { return WorkerInfo { handle, process_id, ui_limits_applied } }
+    if plan is .Worker { process_id, ui_limits_applied, checks_ui_limits, .. } {
+        if checks_ui_limits && spec.require_ui_limits && !ui_limits_applied { fail HostError { status: .Denied } }
+        return WorkerInfo { handle, process_id, ui_limits_applied }
+    }
     WorkerInfo { handle, process_id: 4242, ui_limits_applied: true }
 }
 
@@ -174,9 +187,9 @@ pub layer PlatformHost.Mock(move plan: MockPlan): PlatformHost {
         planned(plan)?
         mock_unseal(sealed, entropy)?
     }
-    fn worker_spawn(_spec: WorkerSpawnSpec) -> WorkerInfo fails { HostError } {
+    fn worker_spawn(spec: WorkerSpawnSpec) -> WorkerInfo fails { HostError } {
         planned(plan)?
-        mock_spawn(plan)
+        mock_spawn(plan, spec)?
     }
     fn worker_poll(_worker: WorkerHandle, _wait_ms: u32) -> WorkerState fails { HostError } {
         planned(plan)?

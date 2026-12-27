@@ -20,8 +20,9 @@ typedef struct pc_webview_auth_options {
     const char *start_url; /* Required, percent-encoded, https:// only, no user info or fragment. */
     /*
      * Required. Either playcaddy://auth/<provider>, or an https:// redirect URI with a path. No
-     * query or fragment, lowercase host, and no :443. It matches a whole URL up to its query or
-     * fragment. The matching page is never requested, so the code in it never leaves this PC.
+     * query or fragment, lowercase host, no :443, no "." or ".." segment and no %2e. It matches a
+     * whole URL up to its query or fragment. No page or frame ever requests a matching URL, so the
+     * code in it never leaves this PC. Only the top-level page or a popup completes the sign-in.
      */
     const char *callback_prefix;
     const char *window_title; /* NULL means "PlayCaddy". */
@@ -34,8 +35,8 @@ typedef struct pc_webview_auth_options {
 typedef struct pc_webview_auth_result {
     char *callback_url; /* Contains the authorization code. NULL unless the run returned PC_OK. */
     /*
-     * Processes of this run that Windows still counts after teardown. When it is not 0, the run
-     * fails and returns no callback.
+     * Processes of this run that Windows still counts after teardown, and at least 1 when Windows
+     * could not list or count them. When it is not 0, the run fails and returns no callback.
      */
     uint32_t residual_processes;
     /* False only when a temporary profile is left on disk. The next run deletes it. */
@@ -61,7 +62,10 @@ bool pc_webview_is_available(void);
 pc_status pc_webview_auth_run(const pc_webview_auth_options *options,
                               pc_webview_auth_result *result, uint32_t *os_error);
 
-/* Ends the running sign-in from another thread. PC_ERR_NOT_FOUND when there is none. */
+/*
+ * Ends the running sign-in from another thread. PC_ERR_NOT_FOUND when there is none. After PC_OK
+ * that run never returns PC_OK or a callback, even if it had already reached the callback.
+ */
 pc_status pc_webview_auth_cancel(void);
 
 /* Wipes and releases the callback URL. NULL is allowed. */
