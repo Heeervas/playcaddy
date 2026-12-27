@@ -1,0 +1,211 @@
+/// Pure keyboard and XInput gamepad input mappers with directional repeat debounce.
+namespace playcaddy.navigation
+
+@derive(Copy, Eq, Show)
+pub enum KeyCode {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Tab,
+    Enter,
+    Space,
+    Escape,
+    F11,
+    Char { ch: u32 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyModifiers {
+    pub ctrl: bool = false,
+    pub shift: bool = false,
+    pub alt: bool = false,
+}
+
+/// Maps a keyboard event to a `NavigationAction`.
+pub fn map_key_to_action(key: KeyCode, mods: KeyModifiers) -> NavigationAction {
+    match key {
+        .Up => .Move { dir: .Up },
+        .Down => .Move { dir: .Down },
+        .Left => .Move { dir: .Left },
+        .Right => .Move { dir: .Right },
+        .PageUp => .PageUp,
+        .PageDown => .PageDown,
+        .Home => .Home,
+        .End => .End,
+        .Tab => if mods.shift { .PrevZone } else { .NextZone },
+        .Enter => .Activate,
+        .Space => .Activate,
+        .Escape => .Back,
+        .F11 => .ToggleFullscreen,
+        .Char { ch } => {
+            if mods.ctrl && (ch == 102u32 || ch == 70u32) {
+                return .ToggleFullscreen
+            }
+            if mods.ctrl && (ch == 98u32 || ch == 66u32) {
+                return .ToggleSidebar
+            }
+            if mods.ctrl && (ch == 100u32 || ch == 68u32) {
+                return .ToggleDetails
+            }
+            if mods.ctrl && (ch == 106u32 || ch == 74u32) {
+                return .ToggleActivityDrawer
+            }
+            if !mods.ctrl && !mods.alt && (ch == 102u32 || ch == 70u32) {
+                return .ToggleFavorite
+            }
+            if !mods.ctrl && !mods.alt && (ch == 109u32 || ch == 77u32) {
+                return .ContextMenu
+            }
+            .None
+        }
+    }
+}
+
+/// Snapshot of an XInput-compatible gamepad state.
+@derive(Copy, Eq, Show)
+pub struct GamepadState {
+    pub dpad_up: bool = false,
+    pub dpad_down: bool = false,
+    pub dpad_left: bool = false,
+    pub dpad_right: bool = false,
+    pub a: bool = false,
+    pub b: bool = false,
+    pub x: bool = false,
+    pub y: bool = false,
+    pub lb: bool = false,
+    pub rb: bool = false,
+    pub start: bool = false,
+    pub back: bool = false,
+    pub guide: bool = false,
+    /// Left thumbstick X in `[-1.0, 1.0]` (positive = right).
+    pub lx: f32 = 0.0,
+    /// Left thumbstick Y in `[-1.0, 1.0]` (positive = up, XInput convention).
+    pub ly: f32 = 0.0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GamepadConfig {
+    /// Stick magnitude required to engage a directional input.
+    pub deadzone: f32 = 0.35,
+    /// Lower release threshold (hysteresis) to prevent jitter around the deadzone edge.
+    pub release_deadzone: f32 = 0.22,
+    /// Minimum ms between distinct directional edges (debounce).
+    pub debounce_ms: u64 = 35u64,
+    /// Delay before held directional input starts repeating.
+    pub initial_delay_ms: u64 = 350u64,
+    /// Interval between repeated directional emissions while held.
+    pub repeat_interval_ms: u64 = 95u64,
+}
+
+/// Stateful XInput mapper handling rising-edge button events, thumbstick deadzone hysteresis,
+/// and directional repeat debounce.
+pub struct GamepadMapper {
+    pub config: GamepadConfig,
+    prev: GamepadState,
+    held_dir: Option<Direction>,
+    held_since_ms: u64,
+    last_dir_emit_ms: u64,
+    repeating: bool,
+    has_polled: bool,
+}
+
+pub fn GamepadMapper.new() -> GamepadMapper {
+    GamepadMapper.with_config(GamepadConfig {})
+}
+
+pub fn GamepadMapper.with_config(config: GamepadConfig) -> GamepadMapper {
+    GamepadMapper {
+        config: config,
+        prev: GamepadState {},
+        held_dir: .None,
+        held_since_ms: 0u64,
+        last_dir_emit_ms: 0u64,
+        repeating: false,
+        has_polled: false,
+    }
+}
+
+/// Processes the current gamepad state at timestamp `now_ms` and returns emitted actions.
+pub fn GamepadMapper.poll(mut m: GamepadMapper, state: GamepadState, now_ms: u64) -> Vec<NavigationAction> {
+    let actions: Vec<NavigationAction> = []
+
+    // 1. Directional input (D-pad takes priority over left thumbstick)
+    let dir = resolve_direction(state, m.held_dir, m.config)
+    match dir {
+        .None => {
+            m.held_dir = .None
+            m.repeating = false
+        }
+        .Some(d) => {
+            if m.held_dir != .Some(d) {
+                let elapsed = if m.has_polled && now_ms >= m.last_dir_emit_ms {
+                    now_ms - m.last_dir_emit_ms
+                } else {
+                    m.config.debounce_ms
+                }
+                if !m.has_polled || elapsed >= m.config.debounce_ms {
+                    actions.push(.Move { dir: d })
+                    m.held_dir = .Some(d)
+                    m.held_since_ms = now_ms
+                    m.last_dir_emit_ms = now_ms
+                    m.repeating = false
+                }
+            } else {
+                let held_ms = if now_ms >= m.held_since_ms { now_ms - m.held_since_ms } else { 0u64 }
+                let since_last = if now_ms >= m.last_dir_emit_ms { now_ms - m.last_dir_emit_ms } else { 0u64 }
+                if !m.repeating {
+                    if held_ms >= m.config.initial_delay_ms {
+                        actions.push(.Move { dir: d })
+                        m.last_dir_emit_ms = now_ms
+                        m.repeating = true
+                    }
+                } else if since_last >= m.config.repeat_interval_ms {
+                    actions.push(.Move { dir: d })
+                    m.last_dir_emit_ms = now_ms
+                }
+            }
+        }
+    }
+
+    // 2. Rising-edge discrete buttons (A, B, X, Y, LB, RB, Start, Back, Guide)
+    if state.a && !m.prev.a { actions.push(.Activate) }
+    if state.b && !m.prev.b { actions.push(.Back) }
+    if state.x && !m.prev.x { actions.push(.ContextMenu) }
+    if state.y && !m.prev.y { actions.push(.ToggleFavorite) }
+    if state.lb && !m.prev.lb { actions.push(.ShoulderPrev) }
+    if state.rb && !m.prev.rb { actions.push(.ShoulderNext) }
+    if state.start && !m.prev.start { actions.push(.ToggleDetails) }
+    if state.back && !m.prev.back { actions.push(.ToggleActivityDrawer) }
+    if state.guide && !m.prev.guide { actions.push(.Guide) }
+
+    m.prev = state
+    m.has_polled = true
+    actions
+}
+
+priv fn resolve_direction(state: GamepadState, held: Option<Direction>, cfg: GamepadConfig) -> Option<Direction> {
+    if state.dpad_up { return .Some(.Up) }
+    if state.dpad_down { return .Some(.Down) }
+    if state.dpad_left { return .Some(.Left) }
+    if state.dpad_right { return .Some(.Right) }
+
+    let lx = if std.f32.is_finite(state.lx) { state.lx } else { 0.0 }
+    let ly = if std.f32.is_finite(state.ly) { state.ly } else { 0.0 }
+    let ax = std.f32.abs(lx)
+    let ay = std.f32.abs(ly)
+    let thresh = if held.is_some() { cfg.release_deadzone } else { cfg.deadzone }
+
+    if ax < thresh && ay < thresh {
+        return .None
+    }
+    if ax >= ay {
+        if lx > 0.0 { .Some(.Right) } else { .Some(.Left) }
+    } else {
+        if ly > 0.0 { .Some(.Up) } else { .Some(.Down) }
+    }
+}

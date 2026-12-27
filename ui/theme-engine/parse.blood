@@ -1,0 +1,278 @@
+/// Purely parses and validates `theme.toml` and exported override files, reporting every problem.
+namespace playcaddy.theme_engine
+
+/// One problem, at the dotted path it was found (or `line N` for a TOML syntax error).
+@derive(Eq, Show)
+pub struct ThemeIssue {
+    pub path: str,
+    pub message: str,
+}
+
+/// A refused document, with every issue found in it.
+@derive(Eq, Show)
+pub struct ThemeError {
+    pub issues: Vec<ThemeIssue>,
+}
+
+@derive(Eq)
+pub struct TokenEntry {
+    pub path: str,
+    pub value: TokenValue,
+}
+
+/// A sparse set of token values: what one precedence layer says, and nothing else.
+@derive(Eq)
+pub struct TokenSet {
+    entries: Vec<TokenEntry>,
+}
+
+pub fn TokenSet.new() -> TokenSet {
+    TokenSet { entries: [] }
+}
+
+pub fn TokenSet.len(set: TokenSet) -> u64 {
+    set.entries.len()
+}
+
+pub fn TokenSet.get(set: TokenSet, path: str) -> Option<TokenValue> {
+    for entry in set.entries {
+        if entry.path == path {
+            return .Some(entry.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn TokenSet.put(mut set: TokenSet, path: str, move value: TokenValue) {
+    for i in 0..set.entries.len() {
+        if set.entries[i].path == path {
+            set.entries[i].value = move value
+            return
+        }
+    }
+    set.entries.push(TokenEntry { path: path.clone(), value: move value })
+}
+
+pub fn TokenSet.without(set: TokenSet, path: str) -> TokenSet {
+    let kept = TokenSet.new()
+    for entry in set.entries {
+        if entry.path != path {
+            kept.entries.push(entry.clone())
+        }
+    }
+    kept
+}
+
+@derive(Eq)
+pub struct ThemeMeta {
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub mode: playcaddy.model.ThemeMode,
+    pub author: str,
+}
+
+/// A validated `theme.toml`: its identity and precedence layer 2.
+@derive(Eq)
+pub struct ThemeDocument {
+    pub meta: ThemeMeta,
+    pub tokens: TokenSet,
+}
+
+/// A validated override export: the theme it was made against and precedence layer 3.
+@derive(Eq)
+pub struct OverrideDocument {
+    pub base: str,
+    pub tokens: TokenSet,
+}
+
+/// Parses `theme.toml` text. Unknown keys, wrong types and out-of-range values are all refused.
+pub fn parse_theme(text: str) -> ThemeDocument fails { ThemeError } {
+    let root = parse_root(text)?
+    let issues: Vec<ThemeIssue> = []
+    let meta = read_meta(root, mut issues)
+    let tokens = read_tokens(root, "theme", mut issues)
+    if !issues.is_empty() {
+        fail ThemeError { issues: move issues }
+    }
+    ThemeDocument { meta: move meta, tokens: move tokens }
+}
+
+/// Parses text written by `ThemeEditorState.export_diff`.
+pub fn parse_overrides(text: str) -> OverrideDocument fails { ThemeError } {
+    let root = parse_root(text)?
+    let issues: Vec<ThemeIssue> = []
+    let base = root.get_str("base") ?? ""
+    if !is_theme_id(base) {
+        issues.push(issue("base", "expected the id of the theme these overrides belong to"))
+    }
+    let tokens = read_tokens(root, "base", mut issues)
+    if !issues.is_empty() {
+        fail ThemeError { issues: move issues }
+    }
+    OverrideDocument { base: move base, tokens: move tokens }
+}
+
+priv fn issue(path: str, message: str) -> ThemeIssue {
+    ThemeIssue { path: path.clone(), message: message.clone() }
+}
+
+priv fn parse_root(text: str) -> toml.Value fails { ThemeError } {
+    toml.parse(text) catch {
+        e => { fail ThemeError { issues: [issue("line ${e.line}", e.msg)] } }
+    }
+}
+
+priv fn read_meta(root: toml.Value, mut issues: Vec<ThemeIssue>) -> ThemeMeta {
+    let table = root.get_table("theme") ?? toml.Value.Table([])
+    let known: Vec<str> = ["id", "name", "version", "mode", "author"]
+    if table is .Table(entries) {
+        for entry in entries {
+            if !known.contains(entry.key) {
+                issues.push(issue("theme.${entry.key}", "unknown key"))
+            }
+        }
+    }
+    let id = required_text(table, "id", mut issues)
+    if !id.is_empty() && !is_theme_id(id) {
+        issues.push(issue("theme.id", "use lowercase letters, digits and dashes"))
+    }
+    let mode_name = required_text(table, "mode", mut issues)
+    let mode: playcaddy.model.ThemeMode = if mode_name == "fullscreen" { .Fullscreen } else { .Desktop }
+    if !mode_name.is_empty() && mode_name != "desktop" && mode_name != "fullscreen" {
+        issues.push(issue("theme.mode", "expected \"desktop\" or \"fullscreen\""))
+    }
+    ThemeMeta {
+        id: move id,
+        name: required_text(table, "name", mut issues),
+        version: required_text(table, "version", mut issues),
+        mode: mode,
+        author: required_text(table, "author", mut issues),
+    }
+}
+
+priv fn required_text(table: toml.Value, key: str, mut issues: Vec<ThemeIssue>) -> str {
+    let text = table.get_str(key) ?? ""
+    if text.trim().is_empty() || text.len() > 128 {
+        issues.push(issue("theme.$key", "expected 1 to 128 bytes of text"))
+        return ""
+    }
+    text
+}
+
+/// Theme ids name a directory under `themes/`, so nothing that could leave it is accepted.
+priv fn is_theme_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c == '-' && i > 0)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads every token in the document. `identity` is the one top-level key that is not a token.
+priv fn read_tokens(root: toml.Value, identity: str, mut issues: Vec<ThemeIssue>) -> TokenSet {
+    let specs = token_specs()
+    let out = TokenSet.new()
+    let .Table(top) = root else { return out }
+    for entry in top {
+        if entry.key != identity {
+            read_entry(entry.key, entry.value, specs, mut out, mut issues)
+        }
+    }
+    out
+}
+
+priv fn read_entry(path: str, value: toml.Value, specs: Vec<TokenSpec>, mut out: TokenSet, mut issues: Vec<ThemeIssue>) {
+    for spec in specs {
+        if spec.path == path {
+            read_token(spec, value, mut out, mut issues)
+            return
+        }
+    }
+    let .Table(children) = value else {
+        issues.push(issue(path, "unknown key"))
+        return
+    }
+    if !is_token_table(path, specs) {
+        issues.push(issue(path, "unknown table"))
+        return
+    }
+    for child in children {
+        read_entry("$path.${child.key}", child.value, specs, mut out, mut issues)
+    }
+}
+
+priv fn is_token_table(path: str, specs: Vec<TokenSpec>) -> bool {
+    let prefix = "$path."
+    for spec in specs {
+        if spec.path.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_token(spec: TokenSpec, raw: toml.Value, mut out: TokenSet, mut issues: Vec<ThemeIssue>) {
+    let value = if spec.kind is .Sections {
+        read_sections(spec.path, raw, mut issues) ?? { return }
+    } else {
+        read_scalar(spec.kind, raw)
+    }
+    if spec.refusal(value) is .Some(why) {
+        issues.push(issue(spec.path, why))
+        return
+    }
+    out.put(spec.path, move value)
+}
+
+/// The scalar as a token; a type the kind does not accept is left for `TokenSpec.refusal` to name.
+priv fn read_scalar(kind: TokenKind, raw: toml.Value) -> TokenValue {
+    match raw {
+        .Int(v) => .Number(v.to_f64()),
+        .Float(v) => .Number(v),
+        .Bool(v) => .Flag(v),
+        .Str(v) => {
+            if kind is .Color && color.parse_hex(v) is .Some(rgba) {
+                .Color(Ink.from_packed(rgba))
+            } else {
+                .Text(v.clone())
+            }
+        }
+        _ => .Text(""),
+    }
+}
+
+/// The written order, with sections it leaves out appended in reference order so that no
+/// contribution can vanish because a theme predates its section.
+priv fn read_sections(path: str, raw: toml.Value, mut issues: Vec<ThemeIssue>) -> Option<TokenValue> {
+    let .Array(items) = raw else {
+        issues.push(issue(path, "expected a list of details sections"))
+        return .None
+    }
+    let order: Vec<DetailsSection> = []
+    let clean = true
+    for item in items {
+        let name = if item is .Str(v) { v.clone() } else { "" }
+        if section_from_name(name) is .Some(section) {
+            order.push(section)
+        } else {
+            issues.push(issue(path, "unknown details section \"$name\""))
+            clean = false
+        }
+    }
+    if !clean {
+        return .None
+    }
+    for section in reference_section_order() {
+        if !order.contains(section) {
+            order.push(section)
+        }
+    }
+    .Some(.Sections(order))
+}

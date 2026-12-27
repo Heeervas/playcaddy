@@ -1,0 +1,258 @@
+/// VM tests for `playcaddy.navigation`:
+/// - Spatial focus graph transitions across Sidebar, Grid, Details, Toolbar, ActivityDrawer
+/// - Live viewport resize, breakpoint changes, and DPI switch preservation (selected game id,
+///   logical scroll anchor, recalculated columns, focus zone reconciliation)
+/// - Virtualized range calculation for 3,412+ games across Grid, List, and HorizontalStrip (Aniki ReMake)
+/// - Keyboard & XInput gamepad mapper with deadzone hysteresis and repeat debounce
+namespace playcaddy.navigation
+
+priv fn sample_ids(n: u64) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for i in 0..n {
+        ids.push((1000u64 + i).to_i64())
+    }
+    ids
+}
+
+priv fn desktop_theme() -> playcaddy.theme_engine.ResolvedTheme {
+    let doc = playcaddy.theme_engine.builtin_theme(.Desktop) catch { _ => { assert false; return fallback_theme() } }
+    playcaddy.theme_engine.resolve_theme(doc, playcaddy.theme_engine.TokenSet.new(), playcaddy.theme_engine.DisplayConstraints {})
+}
+
+priv fn fullscreen_theme() -> playcaddy.theme_engine.ResolvedTheme {
+    let doc = playcaddy.theme_engine.builtin_theme(.Fullscreen) catch { _ => { assert false; return fallback_theme() } }
+    playcaddy.theme_engine.resolve_theme(doc, playcaddy.theme_engine.TokenSet.new(), playcaddy.theme_engine.DisplayConstraints {})
+}
+
+priv fn fallback_theme() -> playcaddy.theme_engine.ResolvedTheme {
+    let empty = playcaddy.theme_engine.ThemeDocument {
+        meta: playcaddy.theme_engine.ThemeMeta { id: "fallback", name: "Fallback", version: "1.0.0", mode: .Desktop, author: "Test" },
+        tokens: playcaddy.theme_engine.TokenSet.new(),
+    }
+    playcaddy.theme_engine.resolve_theme(empty, playcaddy.theme_engine.TokenSet.new(), playcaddy.theme_engine.DisplayConstraints {})
+}
+
+test "spatial focus transitions across all 5 zones in wide desktop layout" {
+    let theme = desktop_theme()
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let panes = playcaddy.theme_engine.PaneState {}
+    let nav = NavigatorState.new(theme, vp, panes, sample_ids(50u64))
+
+    assert nav.zone == .Grid
+    assert nav.selected_id == .Some(1000)
+
+    // Left at column 0 transitions to Sidebar
+    let r1 = nav.dispatch(.Move { dir: .Left })
+    assert r1.changed_zone
+    assert nav.zone == .Sidebar
+
+    // Right from Sidebar returns to Grid
+    let r2 = nav.dispatch(.Move { dir: .Right })
+    assert r2.changed_zone
+    assert nav.zone == .Grid
+
+    // Up at row 0 transitions to Toolbar
+    let r3 = nav.dispatch(.Move { dir: .Up })
+    assert r3.changed_zone
+    assert nav.zone == .Toolbar
+
+    // Down from Toolbar returns to Grid
+    let r4 = nav.dispatch(.Move { dir: .Down })
+    assert r4.changed_zone
+    assert nav.zone == .Grid
+
+    // Move to last column of row 0, then Right transitions to Details pane
+    let cols = nav.cross_count()
+    let _ = nav.select_index(cols - 1u64)
+    let r5 = nav.dispatch(.Move { dir: .Right })
+    assert r5.changed_zone
+    assert nav.zone == .Details
+
+    // Toggle ActivityDrawer focuses it; Back closes and returns to Grid
+    let r6 = nav.dispatch(.ToggleActivityDrawer)
+    assert r6.toggled_activity
+    assert nav.zone == .ActivityDrawer
+    assert nav.activity_open
+
+    let r7 = nav.dispatch(.Back)
+    assert r7.toggled_activity
+    assert !nav.activity_open
+    assert nav.zone == .Grid
+}
+
+test "live resize breakpoint change and DPI switch preserve game id scroll anchor and focus" {
+    let theme = desktop_theme()
+    let vp_ultrawide = playcaddy.theme_engine.Viewport.from_physical(2560u32, 1440u32, 1.0)
+    let panes = playcaddy.theme_engine.PaneState {}
+    let nav = NavigatorState.new(theme, vp_ultrawide, panes, sample_ids(3412u64))
+
+    let uw_cols = nav.layout.cols
+    assert nav.layout.breakpoint == .UltraWide
+    assert uw_cols >= 6u64
+
+    // Select a game deep in the library (game id = 1500)
+    assert nav.select_id(1500)
+    assert nav.selected_id == .Some(1500)
+    assert nav.selected_index == 500u64
+    let anchor_before = nav.scroll_anchor_id
+    assert anchor_before.is_some()
+
+    // Focus Details pane in UltraWide
+    let _ = nav.dispatch(.Focus { zone: .Details })
+    assert nav.zone == .Details
+
+    // 1. Switch DPI from 100% -> 150% (2560x1440 -> 1706x960 Wide)
+    let vp_wide_150 = playcaddy.theme_engine.Viewport.from_physical(2560u32, 1440u32, 1.5)
+    nav.relayout(theme, vp_wide_150, panes)
+    assert nav.layout.breakpoint == .Wide
+    assert nav.layout.cols < uw_cols
+    assert nav.selected_id == .Some(1500)
+    assert nav.selected_index == 500u64
+    assert nav.zone == .Details
+    let vr_wide = nav.visible_range(0u64)
+    assert nav.selected_index >= vr_wide.start_index && nav.selected_index < vr_wide.end_index
+
+    // 2. Shrink to Compact (<900) with details closed -> Details hides, focus reconciles cleanly to Grid!
+    let vp_compact = playcaddy.theme_engine.Viewport { width: 800.0, height: 600.0 }
+    nav.relayout(theme, vp_compact, playcaddy.theme_engine.PaneState { details_open: false })
+    assert nav.layout.breakpoint == .Compact
+    assert nav.layout.details == .Hidden
+    assert nav.zone == .Grid
+    assert nav.selected_id == .Some(1500)
+    assert nav.selected_index == 500u64
+    let vr_compact = nav.visible_range(0u64)
+    assert nav.selected_index >= vr_compact.start_index && nav.selected_index < vr_compact.end_index
+
+    // 3. Open dedicated details in Compact -> focus reconciles to Details
+    nav.relayout(theme, vp_compact, playcaddy.theme_engine.PaneState { details_open: true })
+    assert nav.layout.details == .Dedicated
+    assert nav.zone == .Details
+    assert nav.selected_id == .Some(1500)
+}
+
+test "virtualized visible range bounds draw count for 3412 games and supports horizontal strip" {
+    let fs_theme = fullscreen_theme()
+    let vp_2k = playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 }
+    let nav = NavigatorState.new(fs_theme, vp_2k, playcaddy.theme_engine.PaneState {}, sample_ids(3412u64))
+
+    assert nav.collection_layout == .HorizontalStrip
+    assert nav.cross_count() == 2u64
+    let vr = nav.visible_range(1u64)
+    // Only draws visible columns + 1 overscan column, NOT all 3412 items
+    assert vr.overscan_end < 40u64
+    assert vr.end_index > 0u64
+
+    // In 2-row horizontal strip: Down moves to row 1 (idx 1), Right moves to next column (idx 3)
+    let r1 = nav.dispatch(.Move { dir: .Down })
+    assert r1.moved_selection
+    assert nav.selected_index == 1u64
+    let r2 = nav.dispatch(.Move { dir: .Right })
+    assert r2.moved_selection
+    assert nav.selected_index == 3u64
+    let r3 = nav.dispatch(.Move { dir: .Left })
+    assert r3.moved_selection
+    assert nav.selected_index == 1u64
+    let r4 = nav.dispatch(.Move { dir: .Up })
+    assert r4.moved_selection
+    assert nav.selected_index == 0u64
+
+    // Up from row 0 goes to Toolbar
+    let r5 = nav.dispatch(.Move { dir: .Up })
+    assert r5.changed_zone
+    assert nav.zone == .Toolbar
+}
+
+test "gamepad mapper handles buttons thumbstick deadzone and repeat debounce" {
+    let mapper = GamepadMapper.new()
+
+    // Sub-deadzone stick produces no action
+    let a0 = mapper.poll(GamepadState { lx: 0.20, ly: -0.10 }, 100u64)
+    assert a0.is_empty()
+
+    // Engaging right beyond deadzone (0.35) emits immediate Move Right
+    let a1 = mapper.poll(GamepadState { lx: 0.85 }, 150u64)
+    assert a1.len() == 1u64
+    assert a1[0] == .Move { dir: .Right }
+
+    // Holding before initial_delay_ms (350ms) emits nothing
+    let a2 = mapper.poll(GamepadState { lx: 0.85 }, 400u64)
+    assert a2.is_empty()
+
+    // Reaching initial_delay_ms (150 + 350 = 500ms) emits first repeat
+    let a3 = mapper.poll(GamepadState { lx: 0.85 }, 500u64)
+    assert a3.len() == 1u64
+    assert a3[0] == .Move { dir: .Right }
+
+    // Before repeat_interval_ms (95ms) emits nothing; after 95ms emits again
+    let a4 = mapper.poll(GamepadState { lx: 0.85 }, 550u64)
+    assert a4.is_empty()
+    let a5 = mapper.poll(GamepadState { lx: 0.85 }, 600u64)
+    assert a5.len() == 1u64
+    assert a5[0] == .Move { dir: .Right }
+
+    // Hysteresis: stick at 0.28 (between release_deadzone 0.22 and deadzone 0.35) stays held
+    let a6 = mapper.poll(GamepadState { lx: 0.28 }, 700u64)
+    assert a6.len() == 1u64
+    assert a6[0] == .Move { dir: .Right }
+
+    // Release below 0.22 resets hold
+    let a7 = mapper.poll(GamepadState { lx: 0.0 }, 720u64)
+    assert a7.is_empty()
+
+    // Rising edge on A, B, X, Y, LB, RB, Guide
+    let a8 = mapper.poll(GamepadState { a: true, lb: true, guide: true }, 800u64)
+    assert a8.contains(.Activate)
+    assert a8.contains(.ShoulderPrev)
+    assert a8.contains(.Guide)
+
+    // Holding A on next frame does NOT re-emit Activate
+    let a9 = mapper.poll(GamepadState { a: true, b: true, x: true, y: true, rb: true }, 820u64)
+    assert !a9.contains(.Activate)
+    assert a9.contains(.Back)
+    assert a9.contains(.ContextMenu)
+    assert a9.contains(.ToggleFavorite)
+    assert a9.contains(.ShoulderNext)
+}
+
+test "repeated 6 -> 5 -> 6 column resize preserves original scroll anchor without drift" {
+    let theme = desktop_theme()
+    let panes = playcaddy.theme_engine.PaneState {}
+
+    // Find logical widths producing 6 columns and 5 columns for customnovax
+    let vp_6 = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let sol_6 = playcaddy.theme_engine.solve_layout(theme, vp_6, panes)
+    assert sol_6.cols == 6u64
+
+    let vp_5 = playcaddy.theme_engine.Viewport { width: 1700.0, height: 1080.0 }
+    let sol_5 = playcaddy.theme_engine.solve_layout(theme, vp_5, panes)
+    assert sol_5.cols == 5u64
+
+    let nav = NavigatorState.new(theme, vp_6, panes, sample_ids(500u64))
+    // Scroll explicitly to row 11 at 6 cols -> top-left anchor item index 66 (id = 1066)
+    nav.set_scroll_px(11.0 * nav.line_pitch())
+    assert nav.scroll_anchor_id == .Some(1066)
+    assert nav.visible_range(0u64).start_index == 66u64
+
+    // Resize 6 -> 5 cols: anchor MUST remain 1066 (not overwritten to 1065!)
+    nav.relayout(theme, vp_5, panes)
+    assert nav.layout.cols == 5u64
+    assert nav.scroll_anchor_id == .Some(1066)
+    assert nav.visible_range(0u64).start_index == 65u64
+
+    // Resize 5 -> 6 cols: returns cleanly to index 66 (NOT drifted to 60!)
+    nav.relayout(theme, vp_6, panes)
+    assert nav.layout.cols == 6u64
+    assert nav.scroll_anchor_id == .Some(1066)
+    assert nav.visible_range(0u64).start_index == 66u64
+}
+
+test "keyboard mapper covers navigation and shortcut bindings" {
+    assert map_key_to_action(.Tab, KeyModifiers {}) == .NextZone
+    assert map_key_to_action(.Tab, KeyModifiers { shift: true }) == .PrevZone
+    assert map_key_to_action(.Enter, KeyModifiers {}) == .Activate
+    assert map_key_to_action(.Escape, KeyModifiers {}) == .Back
+    assert map_key_to_action(.F11, KeyModifiers {}) == .ToggleFullscreen
+    assert map_key_to_action(.Char { ch: 102u32 }, KeyModifiers { ctrl: true }) == .ToggleFullscreen
+    assert map_key_to_action(.Char { ch: 102u32 }, KeyModifiers {}) == .ToggleFavorite
+    assert map_key_to_action(.Char { ch: 106u32 }, KeyModifiers { ctrl: true }) == .ToggleActivityDrawer
+}

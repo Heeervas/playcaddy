@@ -1,0 +1,237 @@
+/// VM tests for `playcaddy.components`:
+/// - All 10 Plugin Protocol v1 UI component types
+/// - Ordering by theme section order (`customnovax` vs `aniki-remake`)
+/// - Automatic empty-slot collapse
+/// - Hard anti-modal / anti-window / anti-script / anti-callback rejection
+/// - 3:4 Cover Card model & `motion` spring settling (and reduced-motion instant settle)
+namespace playcaddy.components
+
+priv fn desktop_theme() -> playcaddy.theme_engine.ResolvedTheme {
+    let doc = playcaddy.theme_engine.builtin_theme(.Desktop) catch { _ => { assert false; return fallback_theme() } }
+    playcaddy.theme_engine.resolve_theme(doc, playcaddy.theme_engine.TokenSet.new(), playcaddy.theme_engine.DisplayConstraints {})
+}
+
+priv fn reduced_motion_theme() -> playcaddy.theme_engine.ResolvedTheme {
+    let doc = playcaddy.theme_engine.builtin_theme(.Desktop) catch { _ => { assert false; return fallback_theme() } }
+    playcaddy.theme_engine.resolve_theme(
+        doc,
+        playcaddy.theme_engine.TokenSet.new(),
+        playcaddy.theme_engine.DisplayConstraints { reduced_motion: true },
+    )
+}
+
+priv fn fallback_theme() -> playcaddy.theme_engine.ResolvedTheme {
+    let empty = playcaddy.theme_engine.ThemeDocument {
+        meta: playcaddy.theme_engine.ThemeMeta { id: "fallback", name: "Fallback", version: "1.0.0", mode: .Desktop, author: "Test" },
+        tokens: playcaddy.theme_engine.TokenSet.new(),
+    }
+    playcaddy.theme_engine.resolve_theme(empty, playcaddy.theme_engine.TokenSet.new(), playcaddy.theme_engine.DisplayConstraints {})
+}
+
+priv fn contrib(plugin_id: str, slot: str, title: str, kind: playcaddy.model.UiComponentKind, payload: str, order_hint: i64) -> playcaddy.model.UiContribution {
+    playcaddy.model.UiContribution {
+        plugin_id: plugin_id.clone(),
+        slot: slot.clone(),
+        title: title.clone(),
+        kind: kind,
+        payload_json: payload.clone(),
+        order_hint: order_hint,
+    }
+}
+
+test "all 10 plugin UI component types parse and order by theme details order" {
+    let theme = desktop_theme()
+    // Supply all 10 component kinds out of order across details sections
+    let inputs: Vec<playcaddy.model.UiContribution> = [
+        contrib("web", "details.web", "Links", .Actions, r#"{"actions":[{"id":"web.open","label":"Store Page","style":"primary"}]}"#, 0),
+        contrib("dlc", "details.check_dlc", "DLC Table", .Table, r#"{"columns":["Name","Owned"],"rows":[["Expansion 1","Yes"]]}"#, 0),
+        contrib("hltb", "details.hltb", "HowLongToBeat", .DurationSummary, r#"{"entries":[{"label":"Main Story","seconds":36000},{"label":"Completionist","seconds":91800}]}"#, 0),
+        contrib("success", "details.success-story", "Achievements", .Progress, r#"{"label":"Unlocked","current":15,"total":30,"unit":"achievements"}"#, 0),
+        contrib("shots", "details.screenshots", "Screenshots", .Gallery, r#"{"items":[{"image_handle":"media://s1","thumb_handle":"media://t1","caption":"Boss Fight"}]}"#, 0),
+        contrib("relations", "details.game_relations", "Related Games", .Cards, r#"{"cards":[{"title":"Sequel","subtitle":"2025","image_handle":"media://c2","badge":"Owned"}]}"#, 0),
+        contrib("news", "details.news", "Latest News", .List, r#"{"items":[{"title":"Patch 1.2","subtitle":"Bug fixes","meta":"2026-01-10"}]}"#, 0),
+        contrib("vndb", "details.VNDB", "Tags", .Badges, r#"{"badges":[{"label":"Sci-Fi","tone":"accent"},{"label":"Verified","tone":"success"}]}"#, 0),
+        contrib("core-details", "details.details", "Metadata", .MetadataRows, r#"{"rows":[{"label":"Developer","value":"Valve"},{"label":"Release","value":"2007"}]}"#, 0),
+        contrib("notes", "details.notes", "Personal Notes", .Text, r#"{"heading":"Run #2","text":"Try glitchless route.","tone":"body"}"#, 0),
+    ]
+
+    let model = compose_details_sections(theme, inputs)
+    assert model.rejected.is_empty()
+    // Only the 10 populated sections appear; the 5 unpopulated sections (Video, Description, GameActivity, ReviewViewer, SteamScreenshots) collapse!
+    assert model.sections.len() == 10u64
+
+    // Exact CustomNovaX order: HLTB -> Details -> Notes -> VNDB -> SuccessStory -> Screenshots -> News -> CheckDlc -> GameRelations -> Web
+    assert model.sections[0].section == .Hltb
+    assert model.sections[1].section == .Details
+    assert model.sections[2].section == .Notes
+    assert model.sections[3].section == .Vndb
+    assert model.sections[4].section == .SuccessStory
+    assert model.sections[5].section == .Screenshots
+    assert model.sections[6].section == .News
+    assert model.sections[7].section == .CheckDlc
+    assert model.sections[8].section == .GameRelations
+    assert model.sections[9].section == .Web
+
+    // Spot-check typed lowering
+    if model.sections[0].items[0].component is .DurationSummary { entries } {
+        assert entries.len() == 2u64
+        assert entries[0].formatted == "10h 0m"
+        assert entries[1].formatted == "25h 30m"
+    } else {
+        assert false
+    }
+    if model.sections[4].items[0].component is .Progress { ratio, current, total, .. } {
+        assert current == 15i64
+        assert total == 30i64
+        assert ratio == 0.5
+    } else {
+        assert false
+    }
+}
+
+test "empty slots automatically collapse" {
+    let theme = desktop_theme()
+    let inputs: Vec<playcaddy.model.UiContribution> = [
+        contrib("hltb", "details.hltb", "HLTB", .DurationSummary, r#"{"entries":[]}"#, 0),
+        contrib("notes", "details.notes", "Notes", .Text, r#"{"heading":"   ","text":""}"#, 0),
+        contrib("dlc", "details.check_dlc", "DLC", .Table, r#"{"columns":["Name"],"rows":[]}"#, 0),
+        contrib("web", "details.web", "Web", .Actions, r#"{"actions":[]}"#, 0),
+        contrib("news", "details.news", "News", .List, "", 0),
+    ]
+    let model = compose_details_sections(theme, inputs)
+    assert model.rejected.is_empty()
+    assert model.sections.is_empty()
+}
+
+test "anti-modal and anti-injection invariant rejects modal windows HTML and callbacks" {
+    let theme = desktop_theme()
+    let hostile: Vec<playcaddy.model.UiContribution> = [
+        contrib("bad1", "modal.confirm", "Buy Now", .Actions, r#"{"actions":[{"id":"x","label":"OK"}]}"#, 0),
+        contrib("bad2", "dialog.login", "Login", .Text, r#"{"text":"Enter password"}"#, 0),
+        contrib("bad3", "window.popup", "Popup", .Text, r#"{"text":"Hello"}"#, 0),
+        contrib("bad4", "details.notes", "Sneaky Modal", .Text, r#"{"text":"ok","modal":true}"#, 0),
+        contrib("bad5", "details.notes", "Sneaky Callback", .Actions, r#"{"actions":[{"id":"run","label":"Run","onclick":"evil()"}]}"#, 0),
+        contrib("bad6", "details.description", "XSS", .Text, r#"{"text":"<script>alert(1)</script>"}"#, 0),
+        contrib("bad7", "details.description", "Raw HTML", .Text, r#"{"raw_html":"<b>hi</b>"}"#, 0),
+        contrib("bad8", "details.notes", "Focus Steal", .Text, r#"{"text":"hi","steal_focus":true}"#, 0),
+        contrib("bad9", "details.notes", "Escaped Modal Key", .Text, r#"{"text":"hi","\u006dodal":true}"#, 0),
+        contrib("bad10", "details.description", "HTML Div", .Text, r#"{"text":"<div>Injected</div>"}"#, 0),
+        contrib("bad11", "details.description", "HTML Link", .Text, r#"{"text":"<a href=\"https://evil.example\">click</a>"}"#, 0),
+        contrib("bad12", "details.description", "HTML Img", .Text, r#"{"text":"<img src=x onerror=alert(1)>"}"#, 0),
+        // Legitimate contribution with math/heart `<` characters should still render cleanly!
+        contrib("good", "details.notes", "Safe Note", .Text, r#"{"text":"Speedrun < 10 min <3"}"#, 0),
+    ]
+
+    let model = compose_details_sections(theme, hostile)
+    assert model.rejected.len() == 12u64
+    assert model.sections.len() == 1u64
+    assert model.sections[0].section == .Notes
+    assert model.sections[0].items.len() == 1u64
+    assert model.sections[0].items[0].plugin_id == "good"
+
+    // Direct slot composition also refuses modal slots
+    let bad_slot = compose_slot("modal.alert", [])
+    assert bad_slot.items.is_empty()
+    assert bad_slot.rejected.len() == 1u64
+}
+
+test "html tag scanner handles long unterminated angle bracket sequences in linear time" {
+    let theme = desktop_theme()
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..400u64 {
+        buf.push_str("<x <y <z ")
+    }
+    let long_unterminated = std.text.from_utf8_lossy(buf.view_of())
+    let payload = "{\"text\":\"$long_unterminated\"}"
+    let ok_res = compose_details_sections(theme, [contrib("notes", "details.notes", "Linear", .Text, payload, 0)])
+    assert ok_res.rejected.is_empty()
+    assert ok_res.sections.len() == 1u64
+
+    // Appending a closing '>' turns it into an HTML-like tag and gets rejected in O(n)
+    let bad_payload = "{\"text\":\"$long_unterminated>\"}"
+    let bad_res = compose_details_sections(theme, [contrib("notes", "details.notes", "BadTag", .Text, bad_payload, 0)])
+    assert bad_res.rejected.len() == 1u64
+    assert bad_res.sections.is_empty()
+}
+
+test "duration formatting does not overflow on i64 max" {
+    let huge_fmt = format_duration_s(9223372036854775807i64)
+    assert !huge_fmt.is_empty()
+    assert huge_fmt.ends_with("m")
+
+    let theme = desktop_theme()
+    let inputs: Vec<playcaddy.model.UiContribution> = [
+        contrib("hltb", "details.hltb", "Huge Duration", .DurationSummary, r#"{"entries":[{"label":"Endless","seconds":9223372036854775807}]}"#, 0),
+    ]
+    let model = compose_details_sections(theme, inputs)
+    assert model.rejected.is_empty()
+    assert model.sections.len() == 1u64
+    if model.sections[0].items[0].component is .DurationSummary { entries } {
+        assert entries.len() == 1u64
+        assert entries[0].seconds == 9223372036854775807i64
+        assert entries[0].formatted == huge_fmt
+    } else {
+        assert false
+    }
+}
+
+test "cover card 3:4 model and motion spring settle cleanly" {
+    let theme = desktop_theme()
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let layout = playcaddy.theme_engine.solve_layout(theme, vp, playcaddy.theme_engine.PaneState {})
+
+    let game = playcaddy.model.GameSummary {
+        id: 42,
+        legacy_guid: "guid-42",
+        name: "Hades",
+        sorting_name: "",
+        primary_source: "steam",
+        is_installed: true,
+        is_favorite: true,
+        is_hidden: false,
+        effective_playtime_s: 14400,
+        last_activity: "2026-12-20",
+        cover_path: "covers/42.png",
+        hltb_main_s: .Some(79200),
+        hltb_extra_s: .None,
+        hltb_completionist_s: .None,
+    }
+
+    let active_flags = CoverCardFlags { is_selected: true, is_hovered: true, is_playing: true }
+    let spring = CoverCardSpring.rest()
+    // Activate hover + playing: spring starts moving
+    let moving_initial = spring.advance(theme, active_flags, 0.016)
+    assert moving_initial
+    assert spring.scale.x > 1.0
+
+    // Advance enough frames for springs to settle -> returns false (0% idle GPU!)
+    let settled = false
+    for _ in 0..200u64 {
+        if !spring.advance(theme, active_flags, 0.016) {
+            settled = true
+            break
+        }
+    }
+    assert settled
+    assert !spring.is_moving()
+
+    let card = build_cover_card(game, theme, layout, active_flags, spring)
+    assert card.card_width * 4.0 == card.card_height * 3.0
+    assert card.store_banner == .Some("Steam")
+    assert card.show_subtitle == false
+    assert card.is_playing
+    assert card.is_favorite
+    assert card.is_installed
+    assert card.glow_radius == theme.effects.glow_radius
+    assert card.glow_opacity > 0.0
+    assert card.border_color == theme.palette.playing
+
+    // Reduced motion disables hover scale and shine immediately without animating
+    let rm_theme = reduced_motion_theme()
+    let rm_spring = CoverCardSpring.rest()
+    let rm_moving = rm_spring.advance(rm_theme, active_flags, 0.016)
+    assert !rm_moving
+    let rm_card = build_cover_card(game, rm_theme, layout, active_flags, rm_spring)
+    assert rm_card.scale == 1.0
+    assert rm_card.shine_progress == 0.0
+}

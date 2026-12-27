@@ -1,0 +1,195 @@
+/// Live theme customisation: user overrides with undo, redo, reset and TOML export.
+namespace playcaddy.theme_engine
+
+/// Undo steps kept; the oldest is dropped beyond this.
+pub const EDITOR_HISTORY_LIMIT: u64 = 100
+
+/// Overrides are sparse, so a token the user never touched keeps following its theme.
+pub struct ThemeEditorState {
+    theme: ThemeDocument,
+    limits: DisplayConstraints,
+    overrides: TokenSet,
+    undo_stack: Vec<TokenSet>,
+    redo_stack: Vec<TokenSet>,
+    /// Path of the slider being dragged; its edits share one undo step.
+    dragging: str,
+    /// All layers applied, current after every edit.
+    resolved: ResolvedTheme,
+}
+
+pub fn ThemeEditorState.new(theme: ThemeDocument, overrides: TokenSet, limits: DisplayConstraints) -> ThemeEditorState {
+    ThemeEditorState {
+        theme: theme.clone(),
+        limits: limits,
+        overrides: overrides.clone(),
+        undo_stack: [],
+        redo_stack: [],
+        dragging: "",
+        resolved: resolve_theme(theme, overrides, limits),
+    }
+}
+
+/// The theme to draw with right now.
+pub fn ThemeEditorState.current(editor: ThemeEditorState) -> view ResolvedTheme {
+    editor.resolved
+}
+
+pub fn ThemeEditorState.overrides(editor: ThemeEditorState) -> view TokenSet {
+    editor.overrides
+}
+
+pub fn ThemeEditorState.can_undo(editor: ThemeEditorState) -> bool {
+    !editor.undo_stack.is_empty()
+}
+
+pub fn ThemeEditorState.can_redo(editor: ThemeEditorState) -> bool {
+    !editor.redo_stack.is_empty()
+}
+
+/// Sets one token as one undo step.
+pub fn ThemeEditorState.set(mut editor: ThemeEditorState, path: str, move value: TokenValue) fails { ThemeIssue } {
+    let next = editor.edited(path, move value)?
+    editor.dragging = ""
+    editor.commit(move next)
+}
+
+/// Sets one token while a slider moves: every call until `end_drag` is a single undo step.
+pub fn ThemeEditorState.drag(mut editor: ThemeEditorState, path: str, move value: TokenValue) fails { ThemeIssue } {
+    let next = editor.edited(path, move value)?
+    if editor.dragging == path {
+        editor.show(move next)
+        return
+    }
+    if next != editor.overrides {
+        editor.commit(move next)
+        editor.dragging = path.clone()
+    }
+}
+
+pub fn ThemeEditorState.end_drag(mut editor: ThemeEditorState) {
+    editor.dragging = ""
+}
+
+/// Returns one token to the theme's own value.
+pub fn ThemeEditorState.reset_token(mut editor: ThemeEditorState, path: str) {
+    editor.dragging = ""
+    editor.commit(editor.overrides.without(path))
+}
+
+/// Returns every token to the theme's own values, as one undoable step.
+pub fn ThemeEditorState.reset_to_theme(mut editor: ThemeEditorState) {
+    editor.dragging = ""
+    editor.commit(TokenSet.new())
+}
+
+/// Steps back; false, and nothing changes, when there is no history.
+pub fn ThemeEditorState.undo(mut editor: ThemeEditorState) -> bool {
+    editor.dragging = ""
+    let .Some(previous) = (try editor.undo_stack.pop()).ok() else { return false }
+    editor.redo_stack.push(editor.overrides.clone())
+    editor.show(move previous)
+    true
+}
+
+pub fn ThemeEditorState.redo(mut editor: ThemeEditorState) -> bool {
+    editor.dragging = ""
+    let .Some(next) = (try editor.redo_stack.pop()).ok() else { return false }
+    editor.undo_stack.push(editor.overrides.clone())
+    editor.show(move next)
+    true
+}
+
+/// Applies new accessibility or display limits. This is not an edit, so it is not undoable.
+pub fn ThemeEditorState.set_limits(mut editor: ThemeEditorState, limits: DisplayConstraints) {
+    editor.limits = limits
+    editor.resolved = resolve_theme(editor.theme, editor.overrides, limits)
+}
+
+/// Only what the user changed, as TOML that `parse_overrides` reads back.
+pub fn ThemeEditorState.export_diff(editor: ThemeEditorState) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("base = ")
+    out.push_str(toml.format_toml_string(editor.theme.meta.id))
+    out.push_byte('\n')
+    let table = ""
+    for spec in token_specs() {
+        if editor.overrides.get(spec.path) is .Some(value) {
+            let (head, key) = split_path(spec.path)
+            if head != table {
+                out.push_str("\n[$head]\n")
+                table = move head
+            }
+            out.push_str("$key = ${toml_literal(value)}\n")
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The overrides after setting `path`, dropping it when it only repeats the theme.
+priv fn ThemeEditorState.edited(editor: ThemeEditorState, path: str, move value: TokenValue) -> TokenSet fails { ThemeIssue } {
+    for spec in token_specs() {
+        if spec.path == path {
+            if spec.refusal(value) is .Some(why) {
+                fail ThemeIssue { path: path.clone(), message: why }
+            }
+            if value == (editor.theme.tokens.get(path) ?? spec.default.clone()) {
+                return editor.overrides.without(path)
+            }
+            let next = editor.overrides.clone()
+            next.put(path, move value)
+            return next
+        }
+    }
+    fail ThemeIssue { path: path.clone(), message: "unknown token" }
+}
+
+/// Makes `next` current as a new undo step; an edit that changes nothing adds none.
+priv fn ThemeEditorState.commit(mut editor: ThemeEditorState, move next: TokenSet) {
+    if next == editor.overrides {
+        return
+    }
+    editor.undo_stack.push(editor.overrides.clone())
+    if editor.undo_stack.len() > EDITOR_HISTORY_LIMIT {
+        editor.undo_stack = editor.undo_stack.slice(1, editor.undo_stack.len())
+    }
+    editor.redo_stack.clear()
+    editor.show(move next)
+}
+
+priv fn ThemeEditorState.show(mut editor: ThemeEditorState, move next: TokenSet) {
+    editor.overrides = move next
+    editor.resolved = resolve_theme(editor.theme, editor.overrides, editor.limits)
+}
+
+priv fn split_path(path: str) -> (str, str) {
+    let cut: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '.' {
+            cut = i
+        }
+    }
+    (path[..cut].clone(), path[cut + 1..].clone())
+}
+
+priv fn toml_literal(value: TokenValue) -> str {
+    match value {
+        .Color(ink) => "\"#${hex_byte(ink.r)}${hex_byte(ink.g)}${hex_byte(ink.b)}${hex_byte(ink.a)}\"",
+        .Number(v) => "$v",
+        .Flag(on) => "$on",
+        .Text(s) => toml.format_toml_string(s),
+        .Sections(order) => {
+            let names: Vec<str> = []
+            for section in order {
+                names.push("\"${section.name()}\"")
+            }
+            "[${std.text.join(names, ", ")}]"
+        }
+    }
+}
+
+priv fn hex_byte(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (v / 16u8).to_u64()
+    let lo = (v % 16u8).to_u64()
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}
