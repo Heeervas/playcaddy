@@ -1,0 +1,236 @@
+/// Reading and saving everything the game editor shows. A save is one transaction and writes only
+/// what changed, so an edit left open never undoes what happened to the game in the meantime.
+namespace playcaddy.db
+
+/// What the schema has no column for. It lives under one key of `settings`.
+@derive(std.Json)
+priv struct GameExtra { version: str = "", before: str = "", started: str = "", after: str = "" }
+
+/// A picture already copied into the profile, ready to become the game's own.
+@derive(Eq)
+pub struct MediaChange { pub role: str, pub location: str, pub byte_size: i64 }
+
+priv fn extra_key(game_id: i64) -> str { "game/$game_id/extra" }
+
+priv fn number_text(value: Option<i64>) -> str { if value is .Some(n) { "$n" } else { "" } }
+
+/// Bytes as gigabytes with up to three decimals: 5438406656 is "5,065".
+priv fn gigabytes(bytes: i64) -> str {
+    if bytes <= 0 { return "" }
+    let thousandths = (bytes.to_f64() / 1073741824.0 * 1000.0 + 0.5).to_i64()
+    let rest = "${1000 + thousandths % 1000}"[1..].clone()
+    while rest.ends_with("0") { rest = rest[..rest.len() - 1].clone() }
+    if rest.is_empty() { "${thousandths / 1000}" } else { "${thousandths / 1000},$rest" }
+}
+
+priv fn named_targets(json: str, field: str) -> Vec<playcaddy.model.NamedTarget> fails { std.json.Bad } {
+    let out: Vec<playcaddy.model.NamedTarget> = []
+    if json.is_empty() { return out }
+    let array = std.json.Cursor.new(json)
+    while array.next_elem()? is .Some(item) {
+        out.push(playcaddy.model.NamedTarget { name: item.str_or("Name", "")?, target: item.str_or(field, "")? })
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct LinkJson { Name: str, Url: str }
+
+@derive(std.Json)
+priv struct RomJson { Name: str, Path: str }
+
+priv fn links_text(links: Vec<playcaddy.model.NamedTarget>) -> str {
+    if links.is_empty() { return "" }
+    std.json.encode([LinkJson { Name: l.name.trim(), Url: l.target.trim() } for l in links])
+}
+
+priv fn roms_text(roms: Vec<playcaddy.model.NamedTarget>) -> str {
+    if roms.is_empty() { return "" }
+    std.json.encode([RomJson { Name: r.name.trim(), Path: r.target.trim() } for r in roms])
+}
+
+priv fn imported_extra(raw: str) -> GameExtra fails { std.json.Bad } {
+    let item = std.json.Cursor.new(raw)
+    GameExtra { version: item.str_or("Version", "")?, before: item.str_or("PreScript", "")?,
+        started: item.str_or("GameStartedScript", "")?, after: item.str_or("PostScript", "")? }
+}
+
+priv fn load_extra(mut db: Database, game_id: i64, guid: str) -> GameExtra needs { std.sys.Fs } fails { DbError } {
+    if get_setting(mut db, extra_key(game_id))? is .Some(json) {
+        if (try std.json.decode<GameExtra>(json)).ok() is .Some(extra) { return extra.clone() }
+    }
+    let rows = db_query_params(mut db, "SELECT raw_json FROM import_items WHERE source_db = 'games' AND legacy_id = ?",
+        [val_text(guid)], "imported game")?
+    let .Some(row) = rows.get(0) else { return GameExtra {} }
+    imported_extra(col_str(row, 0)) ?? GameExtra {}
+}
+
+pub fn load_game_form(mut db: Database, game_id: i64) -> playcaddy.model.GameForm needs { std.sys.Fs } fails { DbError } {
+    let g = get_game(mut db, game_id)?
+    let played = g.effective_playtime_s()
+    let form = playcaddy.model.GameForm {
+        game_id, name: g.name.clone(), sorting_name: g.sorting_name.clone(), description: g.description.clone(), notes: g.notes.clone(),
+        release_date: g.release_date.clone(), added: g.added[..std.num.min(10u64, g.added.len())].clone(),
+        user_score: number_text(g.user_score), critic_score: number_text(g.critic_score), community_score: number_text(g.community_score),
+        hours: "${played / 3600}", minutes: "${played % 3600 / 60}",
+        is_installed: g.is_installed, is_favorite: g.is_favorite, is_hidden: g.is_hidden,
+        install_directory: g.install_directory.clone(), install_size: gigabytes(g.install_size ?? 0),
+    }
+    for role in playcaddy.model.form_roles() { form.terms.push(playcaddy.model.TermList { role: role.clone() }) }
+    let terms = db_query_params(mut db, """
+        SELECT gt.role, t.name FROM game_terms gt JOIN terms t ON t.id = gt.term_id WHERE gt.game_id = ? ORDER BY gt.role, gt.ordinal, t.name
+        """, [val_i64(game_id)], "game terms")?
+    for row in terms.rows {
+        let role = col_str(row, 0)
+        let names = form.names(role)
+        names.push(col_str(row, 1))
+        form.set_names(role, names)
+    }
+    let extras = db_query_params(mut db, "SELECT links_json, roms_json FROM games WHERE id = ?", [val_i64(game_id)], "game links")?
+    if extras.get(0) is .Some(row) {
+        form.links = named_targets(col_str(row, 0), "Url") ?? []
+        form.roms = named_targets(col_str(row, 1), "Path") ?? []
+    }
+    for a in list_game_actions(mut db, game_id)? {
+        form.actions.push(playcaddy.model.ActionForm { name: a.name.clone(), kind: a.action_type.clone(), path: a.path.clone(),
+            arguments: a.arguments.clone(), working_dir: a.working_dir.clone(), is_play: a.is_play_action, raw_json: a.raw_json.clone() })
+    }
+    let extra = load_extra(mut db, game_id, g.legacy_guid)?
+    form.version = extra.version.clone()
+    form.scripts = playcaddy.model.ScriptForm { before: extra.before.clone(), started: extra.started.clone(), after: extra.after.clone() }
+    form
+}
+
+/// Every name in use, by kind and in alphabetical order, for the type-ahead.
+pub fn list_term_names(mut db: Database) -> Vec<playcaddy.model.TermList> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(mut db, "SELECT kind, name FROM terms ORDER BY kind, name COLLATE NOCASE, id", "term names")?
+    let out: Vec<playcaddy.model.TermList> = []
+    for row in rows.rows {
+        let kind = col_str(row, 0)
+        if out.is_empty() || out[out.len() - 1].role != kind { out.push(playcaddy.model.TermList { role: kind }) }
+        out[out.len() - 1].names.push(col_str(row, 1))
+    }
+    out
+}
+
+priv fn term_by_name(mut db: Database, kind: str, name: str) -> i64 needs { std.sys.Fs } fails { DbError } {
+    let found = db_query_params(mut db, """
+        SELECT id FROM terms WHERE kind = ? AND (name = ? OR lower(trim(name, char(9,10,11,12,13,32))) = lower(?))
+        ORDER BY name = ? DESC, id LIMIT 1
+        """, [val_text(kind), val_text(name), val_text(name), val_text(name)], "find term")?
+    if found.get(0) is .Some(row) { return col_i64(row, 0) }
+    upsert_term(mut db, TermRecord { id: 0, kind: kind.clone(), legacy_guid: .None, name: name.clone(), raw_json: "" })?
+}
+
+// Links that stay keep their origin; only what he removed or added is touched.
+priv fn save_terms(mut db: Database, game_id: i64, role: str, names: Vec<str>) needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, "SELECT term_id, origin FROM game_terms WHERE game_id = ? AND role = ?",
+        [val_i64(game_id), val_text(role)], "current terms")?
+    let origins: Map<i64, str> = []
+    for row in rows.rows { origins.insert(col_i64(row, 0), col_str(row, 1)) }
+    let _ = db_exec_params(mut db, "DELETE FROM game_terms WHERE game_id = ? AND role = ?", [val_i64(game_id), val_text(role)], "clear terms")?
+    let ordinal: i64 = 0
+    for raw in names {
+        let name = raw.trim()
+        if name.is_empty() { continue }
+        let term_id = term_by_name(mut db, playcaddy.model.term_kind(role), name)?
+        upsert_game_term(mut db, GameTermRecord { game_id, term_id, role: role.clone(), ordinal, origin: origins.lookup(term_id) ?? "playcaddy" })?
+        ordinal += 1
+    }
+}
+
+priv fn save_actions(mut db: Database, game_id: i64, actions: Vec<playcaddy.model.ActionForm>) needs { std.sys.Fs } fails { DbError } {
+    let known = list_game_actions(mut db, game_id)?
+    let _ = db_exec_params(mut db, "DELETE FROM game_actions WHERE game_id = ?", [val_i64(game_id)], "clear actions")?
+    for i in 0..actions.len() {
+        let a = actions[i]
+        // An action keeps its origin while it still carries the data it was imported with.
+        let origin = "playcaddy"
+        for old in known {
+            if !a.raw_json.is_empty() && old.raw_json == a.raw_json && old.name == a.name { origin = old.origin.clone() }
+        }
+        upsert_game_action(mut db, GameActionRecord {
+            game_id, origin, ordinal: i.to_i64(), name: a.name.trim(), action_type: a.kind.clone(), path: a.path.trim(),
+            arguments: a.arguments.trim(), working_dir: a.working_dir.trim(), is_play_action: a.is_play, raw_json: a.raw_json.clone(),
+        })?
+    }
+}
+
+priv fn save_media(mut db: Database, game_id: i64, change: MediaChange) needs { std.sys.Fs } fails { DbError } {
+    let guid = get_game(mut db, game_id)?.legacy_guid
+    let _ = db_exec_params(mut db, "DELETE FROM media WHERE game_id = ? AND role = ? AND storage = 'file'",
+        [val_i64(game_id), val_text(change.role)], "replace media")?
+    let _ = upsert_media(mut db, MediaRecord { id: 0, game_id: .Some(game_id), owner_guid: if guid.is_empty() { "game-$game_id" } else { guid },
+        role: change.role.clone(), storage: "file", location: change.location.clone(), byte_size: .Some(change.byte_size), origin: "playcaddy" })?
+}
+
+priv fn changed<T: Eq + std.Clone>(before: T, after: T, stored: T) -> T { if before == after { stored.clone() } else { after.clone() } }
+
+priv fn score(before: str, after: str, stored: Option<i64>) -> Option<i64> fails { playcaddy.model.FormProblem } {
+    if before == after { stored } else { playcaddy.model.parse_optional(after, 100)? }
+}
+
+/// Saves the difference between `before`, the form as it was loaded, and `after`.
+pub fn save_game_form(mut db: Database, before: playcaddy.model.GameForm, after: playcaddy.model.GameForm, media: Vec<MediaChange>)
+    needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    if after.problem() is .Some(problem) { fail .InvalidArgument { detail: "$problem" } }
+    if before.game_id != after.game_id { fail .InvalidArgument { detail: "draft belongs to another game" } }
+    db.sync_clock()
+    db.in_or_new_transaction({ mut tx: Database => write_form(mut tx, before, after, media)? })?
+}
+
+priv fn write_form(mut db: Database, before: playcaddy.model.GameForm, after: playcaddy.model.GameForm, media: Vec<MediaChange>)
+    needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    let id = after.game_id
+    let g = get_game(mut db, id)?
+    let links = db_query_params(mut db, "SELECT links_json FROM games WHERE id = ?", [val_i64(id)], "stored links")?
+    let links_json = if links.get(0) is .Some(row) { col_str(row, 0) } else { "" }
+    let invalid = DbError.InvalidArgument { detail: "score" }
+    update_game_editor_fields(mut db, GameEditorPatch {
+        game_id: id,
+        name: changed(before.name, after.name, g.name).trim(),
+        sorting_name: changed(before.sorting_name, after.sorting_name, g.sorting_name).trim(),
+        description: changed(before.description, after.description, g.description),
+        notes: changed(before.notes, after.notes, g.notes),
+        install_directory: changed(before.install_directory, after.install_directory, g.install_directory).trim(),
+        release_date: changed(before.release_date, after.release_date, g.release_date).trim(),
+        user_score: score(before.user_score, after.user_score, g.user_score) catch { _ => fail invalid },
+        critic_score: score(before.critic_score, after.critic_score, g.critic_score) catch { _ => fail invalid },
+        community_score: score(before.community_score, after.community_score, g.community_score) catch { _ => fail invalid },
+        is_installed: changed(before.is_installed, after.is_installed, g.is_installed),
+        is_favorite: changed(before.is_favorite, after.is_favorite, g.is_favorite),
+        is_hidden: changed(before.is_hidden, after.is_hidden, g.is_hidden),
+        links_json: if before.links == after.links { links_json } else { links_text(after.links) },
+    })?
+    for role in playcaddy.model.form_roles() {
+        if before.names(role) != after.names(role) { save_terms(mut db, id, role, after.names(role))? }
+    }
+    if before.added != after.added {
+        let _ = db_exec_params(mut db, "UPDATE games SET added = ? WHERE id = ?", [val_opt_text_nonempty(after.added.trim()), val_i64(id)], "save added")?
+    }
+    if before.install_size != after.install_size {
+        let bytes = after.size_bytes() catch { _ => fail invalid }
+        let _ = db_exec_params(mut db, "UPDATE games SET install_size = ? WHERE id = ?", [val_opt_i64(bytes), val_i64(id)], "save size")?
+    }
+    if before.roms != after.roms {
+        let _ = db_exec_params(mut db, "UPDATE games SET roms_json = ? WHERE id = ?", [val_opt_text_nonempty(roms_text(after.roms)), val_i64(id)], "save roms")?
+    }
+    if before.hours != after.hours || before.minutes != after.minutes {
+        let wanted = after.playtime_seconds() catch { _ => fail invalid }
+        let _ = insert_playtime_adjustment(mut db, id, wanted - g.effective_playtime_s(), "Editado a mano")?
+    }
+    if before.actions != after.actions { save_actions(mut db, id, after.actions)? }
+    if before.version != after.version || before.scripts != after.scripts {
+        let extra = GameExtra { version: after.version.trim(), before: after.scripts.before.clone(), started: after.scripts.started.clone(), after: after.scripts.after.clone() }
+        set_setting(mut db, extra_key(id), std.json.encode(extra))?
+    }
+    for change in media { save_media(mut db, id, change)? }
+}
+
+/// Takes a game out of the library with everything stored about it. No file is deleted.
+pub fn remove_game(mut db: Database, game_id: i64) needs { std.sys.Fs } fails { DbError } {
+    db.in_or_new_transaction({ mut tx: Database =>
+        delete_game(mut tx, game_id)?
+        delete_setting(mut tx, extra_key(game_id))?
+    })?
+}
