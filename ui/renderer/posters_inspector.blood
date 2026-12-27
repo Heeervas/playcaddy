@@ -1,0 +1,183 @@
+/// The chosen game at a glance, beside the covers or the table.
+namespace playcaddy.renderer
+
+// The tabs share `chrome.tab` with the details view, which has a page more.
+priv const INSPECTOR_TABS: [u64; 3] = [0, 2, 3]
+
+/// Buttons, then tabs, in keyboard order.
+pub fn inspector_actions(id: i64) -> Vec<RendererMsg> { [.Primary(id), .Favorite(id), .Inspect(id), .Context(id), .Tab(0), .Tab(2), .Tab(3)] }
+
+priv fn draw_inspector(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, sol: playcaddy.theme_engine.LayoutSolution, mut v: ui.View<RendererMsg>) {
+    let .Some(g) = s.games.get_view(s.nav.selected_index) else { return }
+    let p = t.palette
+    let w = sol.details_width - EDGE
+    let inner = w - 40.0
+    let area = v.height() - sol.toolbar_height - BAR
+    // Short windows give up art before facts.
+    let art = std.f32.round(std.f32.max(84.0, std.f32.min(w * 9.0 / 16.0, area - 470.0)))
+    let card = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.surface)), radius: t.radii.panel, border: .Some(ink_to_ui_color(p.border)), border_w: 1.0, clip_children: true })
+    let page = v.style(ui.Style { scroll_fade_top: 14u8 })
+    let tab = INSPECTOR_TABS.find_index({ i => i == s.chrome.tab }) ?? 0
+    v.col("inspector", ui.Box { w: .Fixed(sol.details_width), h: .Fill, pad: ui.Insets { left: 0.0, top: EDGE, right: EDGE, bottom: EDGE } }) { v =>
+        v.col("card", ui.Box { h: .Fill, style: card }) { v =>
+            // No picture on file: the name below opens the card by itself.
+            if !g.cover_path.is_empty() || !(s.game_backdrops.lookup(g.id) ?? "").is_empty() { inspector_art(s, t, g, w - 2.0, art, mut v) }
+            // The main button carries 3 points of focus ring, so everything else steps in by as much.
+            v.col("head", ui.Box { pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 4.0 } }) { v =>
+                v.col("title", ui.Box { pad: ui.Insets.xy(3.0, 0.0) }) { v =>
+                    let year = if s.metadata.game_id == g.id { s.metadata.year.clone() } else { "" }
+                    let place = origin(s.chrome, g)
+                    v.text("from", if year.is_empty() || place.is_empty() { "$place$year" } else { "$place · $year" }, look.note)
+                    v.spacer("a", .Fill, .Fixed(4.0))
+                    inspector_name(t, g.name, inner, mut v)
+                }
+                v.spacer("b", .Fill, .Fixed(12.0))
+                inspector_buttons(s, t, look, g, mut v)
+                v.col("pages", ui.Box { pad: ui.Insets.xy(3.0, 0.0) }) { v => underline_tabs(mut v, t, look, "tabs", ["Ficha", "Logros", "Actividad"], tab, s.nav.zone == .Details && s.chrome.posters.spot >= 4, { i => RendererMsg.Tab(INSPECTOR_TABS[i]) }) }
+            }
+            v.scroll("content-${g.id}-$tab", ui.Box { h: .Fill, style: page }) { v =>
+                v.col("page", ui.Box { pad: ui.Insets { left: 19.0, top: 14.0, right: 19.0, bottom: 24.0 } }) { v =>
+                    // Until this game's data arrives, its page stays empty instead of claiming there is none.
+                    if s.metadata.game_id != g.id { return }
+                    match tab {
+                        0 => inspector_summary(s, t, look, g, s.metadata, inner, mut v),
+                        1 => inspector_awards(t, look, g.id, s.metadata, inner, mut v),
+                        _ => inspector_activity(t, look, g, s.metadata, inner, mut v),
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn inspector_summary(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
+    let font = type_font(t, 1.0, ui.FACE_USER)
+    if !d.developers.is_empty() { v.text("studio", one_line(mut v, d.developers, font, width), look.body) }
+    if !d.genres.is_empty() { v.text("genre", one_line(mut v, d.genres, font, width), look.muted) }
+    v.spacer("a", .Fill, .Fixed(16.0))
+    let awards = if d.awards.is_empty() { "" } else { "${d.awards_unlocked}/${d.awards.len()}" }
+    stat_pairs(look, [("Tiempo", duration(g.effective_playtime_s)), ("Logros", awards), ("Crítica", if d.critic is .Some(n) { "$n/100" } else { "" }), ("HLTB", hltb_range(g, d))], width, mut v)
+    if !d.awards.is_empty() {
+        v.spacer("b", .Fill, .Fixed(16.0))
+        meter(mut v, look, "awards", d.awards_unlocked.to_f32() / d.awards.len().to_f32(), width, 6.0, ink_to_ui_color(t.palette.accent))
+    }
+    v.spacer("c", .Fill, .Fixed(22.0))
+    let first = false
+    if !d.platforms.is_empty() { section(mut v, look, mut first, "platforms", "Plataformas") { v => v.text_box("text", d.platforms, .Fill, .Hug, look.body) } }
+    let about = synopsis(d.prose)
+    if !about.is_empty() { section(mut v, look, mut first, "about", "De qué va") { v => prose_blocks(t, look, about, width, false, mut v) } }
+    shelf(t, look, g, d, width, mut first, mut v)
+    let plugins = playcaddy.components.compose_details_sections(t, s.contributions)
+    for part in plugins.sections {
+        for i in 0..part.items.len() { draw_rendered_component("${part.name}-$i", part.items[i], t, mut v) }
+    }
+}
+
+// A scroll builds all its rows, seen or not, so the rest of a long list waits in the details.
+priv const GLANCE: u64 = 20
+
+/// The details page needs twice this width, so here each achievement keeps its date under its name.
+priv fn inspector_awards(t: playcaddy.theme_engine.ResolvedTheme, look: Look, id: i64, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
+    if d.awards.is_empty() { return v.text_box("empty", "Este juego no tiene logros registrados.", .Fill, .Hug, look.muted) }
+    let ratio = d.awards_unlocked.to_f32() / d.awards.len().to_f32()
+    v.row("summary", ui.Box { align: .Baseline, justify: .SpaceBetween }) { v =>
+        v.text("done", "${d.awards_unlocked} de ${d.awards.len()}", look.value)
+        v.text("share", if ratio >= 1.0 { "Completado" } else { percent(ratio * 100.0) }, look.muted)
+    }
+    v.spacer("a", .Fill, .Fixed(10.0))
+    meter(mut v, look, "bar", ratio, width, 6.0, ink_to_ui_color(t.palette.accent))
+    v.spacer("b", .Fill, .Fixed(10.0))
+    let room = width - 50.0
+    for i in 0..std.num.min(GLANCE, d.awards.len()) {
+        let a = d.awards[i]
+        let metal = rarity_ink(t, a.rarity)
+        let disc = v.style(ui.Style { radius: 18.0, bg: .Some(if a.unlocked { tone(t.palette.surface, metal, 0.17) } else { look.fill }) })
+        let glyph = v.style(ui.Style { color: .Some(if a.unlocked { metal } else { ink_to_ui_color(t.palette.text_muted) }), font: type_font(t, 1.0, if a.unlocked { FACE_SYMBOL } else { FACE_ICONS }) })
+        let rare = if a.rarity > 0.0 { "Lo tiene el ${percent(a.rarity)}" } else { "" }
+        let when = if a.date.is_empty() || rare.is_empty() { "${a.date}$rare" } else { "${a.date} · $rare" }
+        v.row("award-$i", ui.Box { h: .Fixed(68.0), align: .Center, gap: 14.0 }) { v =>
+            v.row("disc", ui.Box { w: .Fixed(36.0), h: .Fixed(36.0), align: .Center, justify: .Center, style: disc }) { v => v.text("glyph", if a.unlocked { SYMBOL_CUP } else { ICON_LOCK }, glyph) }
+            v.col("copy", ui.Box { w: .Fixed(room), gap: 1.0 }) { v =>
+                v.text("name", one_line(mut v, a.name, type_font(t, 1.0, FACE_STRONG), room), if a.unlocked { look.strong } else { look.muted })
+                if !a.note.is_empty() { v.text("note", one_line(mut v, a.note, type_font(t, 0.88, ui.FACE_USER), room), look.note) }
+                if !when.is_empty() { v.text("when", when, look.note) }
+            }
+        }
+    }
+    if d.awards.len() > GLANCE {
+        v.spacer("c", .Fill, .Fixed(12.0))
+        ghost_button(mut v, t, look, "rest", "", "Ver los ${d.awards.len()} logros", Spot {}, .Inspect(id))
+    }
+}
+
+priv fn inspector_activity(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
+    if d.days.is_empty() {
+        let text = if g.effective_playtime_s > 0 { "Llevas ${duration(g.effective_playtime_s)}, pero no hay sesiones con fecha." } else { "Aún no has jugado. Tus sesiones aparecerán aquí." }
+        return v.text_box("empty", text, .Fill, .Hug, look.muted)
+    }
+    let total: i64 = 0
+    let most: i64 = 0
+    for day in d.days {
+        total += day.seconds
+        most = std.num.max(most, day.seconds)
+    }
+    stat_pairs(look, [("Sesiones", "${d.sessions}"), ("Última vez", d.last_played.clone()), ("Media por día jugado", duration(total / d.days.len().to_i64())), ("Tu mejor día", duration(most))], width, mut v)
+    v.spacer("a", .Fill, .Fixed(22.0))
+    let first = false
+    if d.activity.len() > 2 { section(mut v, look, mut first, "chart", "Cuándo has jugado") { v => activity_chart(mut v, t, look, d, width, 120.0) } }
+    day_log(t, look, d, width, most, mut first, mut v)
+}
+
+/// Four figures, two by two.
+priv fn stat_pairs(look: Look, facts: [(str, str); 4], width: f32, mut v: ui.View<RendererMsg>) {
+    v.col("facts", ui.Box { gap: 14.0 }) { v =>
+        for line in 0..2u64 {
+            v.row("pair-$line", ui.Box {}) { v =>
+                for i in line * 2..line * 2 + 2 {
+                    v.col("fact-$i", ui.Box { w: .Fixed(width * 0.5), gap: 2.0 }) { v =>
+                        v.text("label", facts[i].0, look.note)
+                        v.text("value", if facts[i].1.is_empty() { "Sin datos" } else { facts[i].1.clone() }, if facts[i].1.is_empty() { look.muted } else { look.strong })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn inspector_art(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, g: playcaddy.model.GameSummary, w: f32, h: f32, mut v: ui.View<RendererMsg>) {
+    let ground = v.style(ui.Style { gradient: .Some(cloth(t, g.id)), clip_children: true })
+    v.stack("art", ui.Box { w: .Fixed(w), h: .Fixed(h), style: ground }) { v =>
+        if s.picture(.Wide, g.id) is .Some(art) { v.image_styled("wide-${g.id}", ui.Size { w, h: std.f32.round(w * 9.0 / 16.0) }, art, v.style(ui.Style { fade_enter: true })) }
+    }
+}
+
+/// Up to three lines in the serif, the last one shortened if the name is longer still.
+priv fn inspector_name(t: playcaddy.theme_engine.ResolvedTheme, name: str, width: f32, mut v: ui.View<RendererMsg>) {
+    let font = type_font(t, 1.6, FACE_SERIF)
+    let style = v.style(ui.Style { color: .Some(ink_to_ui_color(t.palette.text)), font })
+    let lines = wrap_lines(mut v, name, font, width)
+    v.col("name", ui.Box {}) { v =>
+        for i in 0..std.num.min(3, lines.len()) {
+            let text = if i == 2 && lines.len() > 3 { "${lines[i]} ${lines[i + 1]}" } else { lines[i].clone() }
+            v.text("line-$i", one_line(mut v, text, font, width), style)
+        }
+    }
+}
+
+priv fn inspector_buttons(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, mut v: ui.View<RendererMsg>) {
+    let running = s.playing_game_id == .Some(g.id)
+    let label = if running { "EN JUEGO" } else if g.is_installed { "INICIAR" } else { "INSTALAR" }
+    let at = if s.nav.zone == .Details { s.chrome.posters.spot } else { 9 }
+    let ring = v.style(ui.Style { radius: t.radii.control + 3.0, border_w: 2.0, border: .Some(if at == 0 { ink_to_ui_color(t.palette.focus) } else { ui.Color.clear() }) })
+    let gold = v.style(ui.Style { color: .Some(ink_to_ui_color(t.palette.favorite)), font: type_font(t, 1.15, FACE_ICONS) })
+    let starred = Look { icon: if g.is_favorite { gold } else { look.icon }, icon_muted: if g.is_favorite { gold } else { look.icon_muted }, ..look }
+    v.row("actions", ui.Box { h: .Fixed(46.0), align: .Center, gap: 2.0 }) { v =>
+        v.row("main", ui.Box { w: .Hug, pad: ui.Insets.all(3.0), style: ring }) { v =>
+            primary_button(mut v, t, "play", if g.is_installed || running { ICON_PLAY } else { ICON_INSTALLED }, tracked(label), 40.0, t.radii.control, .Primary(g.id))
+        }
+        v.spacer("push", .Fill, .Fixed(1.0))
+        icon_button(mut v, t, starred, "star", if g.is_favorite { ICON_STAR_FILLED } else { ICON_STAR }, if g.is_favorite { "Quitar de favoritos" } else { "Añadir a favoritos" }, 40.0, Spot { focus: at == 1, flip: true }, .Favorite(g.id))
+        icon_button(mut v, t, look, "open", ICON_DETAILS, "Ver todos los detalles", 40.0, Spot { focus: at == 2, flip: true }, .Inspect(g.id))
+        icon_button(mut v, t, look, "more", ICON_MORE, "Más opciones", 40.0, Spot { focus: at == 3, flip: true }, .Context(g.id))
+    }
+}
