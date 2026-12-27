@@ -840,6 +840,30 @@ static void release_handlers(auth_session *session)
 
 /* ---- Browser setup -------------------------------------------------------------------- */
 
+static bool read_directory_id(const wchar_t *path, BY_HANDLE_FILE_INFORMATION *info)
+{
+    HANDLE directory =
+        CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (directory == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    bool ok = GetFileInformationByHandle(directory, info) != 0;
+    CloseHandle(directory);
+    return ok;
+}
+
+/* Compares the directories and not the text, because %TEMP% can be a short 8.3 path. */
+static bool is_same_directory(const wchar_t *a, const wchar_t *b)
+{
+    BY_HANDLE_FILE_INFORMATION first;
+    BY_HANDLE_FILE_INFORMATION second;
+    return read_directory_id(a, &first) && read_directory_id(b, &second) &&
+           first.dwVolumeSerialNumber == second.dwVolumeSerialNumber &&
+           first.nFileIndexHigh == second.nFileIndexHigh &&
+           first.nFileIndexLow == second.nFileIndexLow;
+}
+
 /*
  * WEBVIEW2_USER_DATA_FOLDER and a group policy can both replace the folder that was asked for.
  * That profile would neither be private to this run nor be deleted, so refuse it.
@@ -859,7 +883,7 @@ static pc_status check_profile(auth_session *session, uint32_t *os_error)
         *os_error = (uint32_t)hr;
         return PC_ERR_UNSUPPORTED; /* The runtime is too old to tell. */
     }
-    bool same = _wcsicmp(folder, session->profile) == 0;
+    bool same = is_same_directory(folder, session->profile_extended);
     free_com_string(folder);
     return same ? PC_OK : PC_ERR_DENIED;
 }

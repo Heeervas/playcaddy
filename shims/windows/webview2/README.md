@@ -62,4 +62,5 @@ Nothing in this folder has run on Windows yet. Check these before relying on it:
   child, no `PlayCaddyWebView2-*` folder, and `residual_processes == 0`.
 - Killing `playcaddy.exe` during a sign-in ends the browser, and the next sign-in deletes the folder.
 - A run with `WEBVIEW2_USER_DATA_FOLDER` set returns `PC_ERR_DENIED`.
+- A run with `%TEMP%` set to a short 8.3 path still works.
 - Without `WebView2Loader.dll`, the run returns `PC_ERR_NOT_FOUND`.

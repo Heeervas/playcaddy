@@ -46,9 +46,9 @@ typedef struct pc_webview_auth_result {
 bool pc_webview_is_available(void);
 
 /*
- * Shows the window and blocks until the sign-in ends and everything is torn down, normally
- * within a few seconds of timeout_ms and at worst about 30 seconds after it. The window has its own thread, so any thread can call this,
- * but calling it from a UI thread freezes that UI.
+ * Shows the window and blocks until the sign-in ends and everything is torn down. That normally
+ * takes a few seconds more than timeout_ms, and at worst about 30 seconds more. The window has its
+ * own thread, so any thread can call this, but calling it from a UI thread freezes that UI.
  *
  *  PC_OK             The callback was reached.
  *  PC_ERR_CLOSED     The user closed the window, or pc_webview_auth_cancel() was called.
