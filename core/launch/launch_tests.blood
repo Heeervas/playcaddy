@@ -330,3 +330,153 @@ test "launch pure action selection, InstallDir expansion, and EmulatorRom planni
     }, "")
     assert emu_no_rom.is_err()
 }
+
+test "launch rejects shell and script interpreters as executable or emulator" {
+    assert is_disallowed_interpreter("cmd")
+    assert is_disallowed_interpreter("C:\\Windows\\System32\\cmd.exe")
+    assert is_disallowed_interpreter("POWERSHELL.EXE")
+    assert is_disallowed_interpreter("pwsh")
+    assert is_disallowed_interpreter("wscript.exe")
+    assert is_disallowed_interpreter("cscript.exe")
+    assert is_disallowed_interpreter("mshta.exe")
+    assert is_disallowed_interpreter("/bin/bash")
+    assert is_disallowed_interpreter("/bin/sh")
+    assert !is_disallowed_interpreter("C:\\Games\\Portal\\portal.exe")
+
+    let cmd_res = try plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Evil CMD",
+        action_type: "file",
+        path: "C:\\Windows\\System32\\cmd.exe",
+        arguments: "/c calc.exe",
+        working_dir: "",
+        is_play_action: true,
+    }, "")
+    match cmd_res {
+        .Err(.DisallowedInterpreter { .. }) => {}
+        _ => assert false,
+    }
+
+    let ps_res = try plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Evil PS",
+        action_type: "file",
+        path: "powershell.exe",
+        arguments: "-Command Get-Process",
+        working_dir: "",
+        is_play_action: true,
+    }, "")
+    match ps_res {
+        .Err(.DisallowedInterpreter { .. }) => {}
+        _ => assert false,
+    }
+
+    let emu_shell = try plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Evil Emu",
+        action_type: "emulator",
+        path: "cmd.exe",
+        arguments: "/c game.rom",
+        working_dir: "",
+        is_play_action: true,
+    }, "")
+    match emu_shell {
+        .Err(.DisallowedInterpreter { .. }) => {}
+        _ => assert false,
+    }
+}
+
+test "launch safe InstallDir expansion rejects empty dir and never splits spaced paths into extra args" {
+    // Empty or whitespace install_directory fails MissingInstallDir whenever {InstallDir} is referenced
+    let empty_path = try plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Play",
+        action_type: "file",
+        path: "{InstallDir}\\game.exe",
+        arguments: "",
+        working_dir: "",
+        is_play_action: true,
+    }, "   ")
+    match empty_path {
+        .Err(.MissingInstallDir) => {}
+        _ => assert false,
+    }
+
+    let empty_arg = try plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Play",
+        action_type: "file",
+        path: "C:\\Games\\game.exe",
+        arguments: "--cfg={InstallDir}\\cfg.ini",
+        working_dir: "",
+        is_play_action: true,
+    }, "")
+    match empty_arg {
+        .Err(.MissingInstallDir) => {}
+        _ => assert false,
+    }
+
+    // Spaces inside install_directory MUST NOT split a single parsed token into multiple args
+    let spaced_dir = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Portal 2"
+    let plan = plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Play",
+        action_type: "file",
+        path: "{InstallDir}\\portal2.exe",
+        arguments: "--dir={InstallDir} {InstallDir}\\mod.cfg",
+        working_dir: "{InstallDir}",
+        is_play_action: true,
+    }, spaced_dir)?
+    match plan.target {
+        .Executable { program, args, working_dir } => {
+            assert program == "$spaced_dir\\portal2.exe"
+            assert working_dir == spaced_dir
+            assert args.len() == 2u64
+            assert args[0] == "--dir=$spaced_dir"
+            assert args[1] == "$spaced_dir\\mod.cfg"
+        }
+        _ => assert false,
+    }
+}
+
+test "launch disambiguates actions by (origin, ordinal) with deterministic native precedence" {
+    let actions: Vec<playcaddy.db.GameActionRecord> = [
+        playcaddy.db.GameActionRecord {
+            game_id: 9i64,
+            origin: "playnite",
+            ordinal: 0i64,
+            name: "Imported Play",
+            action_type: "url",
+            path: "steam://run/400",
+            arguments: "",
+            working_dir: "",
+            is_play_action: true,
+            raw_json: "{}",
+        },
+        playcaddy.db.GameActionRecord {
+            game_id: 9i64,
+            origin: "playcaddy",
+            ordinal: 0i64,
+            name: "Native Play",
+            action_type: "url",
+            path: "steam://run/620",
+            arguments: "",
+            working_dir: "",
+            is_play_action: true,
+            raw_json: "{}",
+        },
+    ]
+
+    // Without explicit origin, native "playcaddy" takes precedence over imported "playnite" on shared ordinal 0
+    let default_pick = select_stored_play_action(9i64, actions.view_of(), .None, .None)?
+    assert default_pick.origin == "playcaddy"
+    assert default_pick.path == "steam://run/620"
+
+    let ord0_pick = select_stored_play_action(9i64, actions.view_of(), .None, .Some(0i64))?
+    assert ord0_pick.origin == "playcaddy"
+
+    // Explicit origin selects the imported action unambiguously
+    let imported_pick = select_stored_play_action(9i64, actions.view_of(), .Some("playnite"), .Some(0i64))?
+    assert imported_pick.origin == "playnite"
+    assert imported_pick.path == "steam://run/400"
+}

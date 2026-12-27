@@ -12,6 +12,8 @@ pub enum LaunchError {
     ActionNotFound { game_id: i64, ordinal: i64 },
     EmptyTarget,
     DisallowedUriScheme { scheme: str },
+    DisallowedInterpreter { program: str },
+    MissingInstallDir,
     UnsafeInput { field: str, reason: str },
     InvalidArguments { reason: str },
     InvalidStateTransition { from: str, action: str },
@@ -28,6 +30,7 @@ pub enum LaunchTarget {
 @derive(Eq)
 pub struct LaunchPlan {
     pub game_id: i64,
+    pub action_origin: str,
     pub action_name: str,
     pub action_ordinal: i64,
     pub target: LaunchTarget,
@@ -259,6 +262,51 @@ pub fn parse_safe_arguments(raw_args: str) -> Vec<str> fails { LaunchError } {
     args
 }
 
+priv fn extract_basename_lower(path: str) -> str {
+    let trimmed = path.trim()
+    let end = trimmed.len()
+    while end > 0u64 && (trimmed.byte(end - 1u64) == 47u8 || trimmed.byte(end - 1u64) == 92u8) {
+        end -= 1u64
+    }
+    let start: u64 = 0u64
+    for i in 0u64..end {
+        let b = trimmed.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1u64
+        }
+    }
+    let base: view str = trimmed[start..end]
+    to_ascii_lower(base)
+}
+
+/// Returns `true` if `program` resolves to a shell or script interpreter that must never be
+/// launched directly as a game executable or emulator.
+pub fn is_disallowed_interpreter(program: str) -> bool {
+    let base = extract_basename_lower(program)
+    base == "cmd"
+        || base == "cmd.exe"
+        || base == "powershell"
+        || base == "powershell.exe"
+        || base == "pwsh"
+        || base == "pwsh.exe"
+        || base == "wscript"
+        || base == "wscript.exe"
+        || base == "cscript"
+        || base == "cscript.exe"
+        || base == "mshta"
+        || base == "mshta.exe"
+        || base == "bash"
+        || base == "bash.exe"
+        || base == "sh"
+        || base == "sh.exe"
+}
+
+priv fn reject_disallowed_interpreter(program: str) fails { LaunchError } {
+    if is_disallowed_interpreter(program) {
+        fail .DisallowedInterpreter { program: program.clone() }
+    }
+}
+
 priv fn validate_path_field(field: str, path: str, allow_empty: bool) -> str fails { LaunchError } {
     if has_control_char(path) {
         fail .UnsafeInput { field: field.clone(), reason: "$field contains control characters" }
@@ -280,13 +328,103 @@ priv fn expand_install_dir(template: str, install_dir: str) -> str fails { Launc
     if !template.contains("{InstallDir}") {
         return template.clone()
     }
-    let clean_dir = validate_path_field("install_directory", install_dir, true)?
+    if install_dir.trim().is_empty() {
+        fail .MissingInstallDir
+    }
+    let clean_dir = validate_path_field("install_directory", install_dir, false)?
     template.replace("{InstallDir}", clean_dir)
+}
+
+priv fn expand_install_dir_argv(raw_args: [str], install_dir: str) -> Vec<str> fails { LaunchError } {
+    let out: Vec<str> = Vec.with_capacity(raw_args.len)
+    for tok in raw_args {
+        out.push(expand_install_dir(tok, install_dir)?)
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
 // Action resolution & launch plan construction
 // ---------------------------------------------------------------------------
+
+priv fn origin_precedence(origin: str) -> u8 {
+    if origin == "playcaddy" { 0u8 } else { 1u8 }
+}
+
+priv fn stored_action_better(a: playcaddy.db.GameActionRecord, b: playcaddy.db.GameActionRecord) -> bool {
+    let ra = origin_precedence(a.origin)
+    let rb = origin_precedence(b.origin)
+    if ra != rb {
+        return ra < rb
+    }
+    if a.ordinal != b.ordinal {
+        return a.ordinal < b.ordinal
+    }
+    std.text.cmp(a.origin, b.origin) == .Less
+}
+
+/// Disambiguates stored actions by `(origin, ordinal)`.
+/// When `explicit_origin` is `.None`, native `"playcaddy"` actions deterministically take
+/// precedence over imported actions sharing the same ordinal.
+pub fn select_stored_play_action(
+    game_id: i64,
+    actions: [playcaddy.db.GameActionRecord],
+    explicit_origin: Option<str>,
+    explicit_ordinal: Option<i64>,
+) -> playcaddy.db.GameActionRecord fails { LaunchError } {
+    match explicit_ordinal {
+        .Some(ord) => {
+            let best: Option<playcaddy.db.GameActionRecord> = .None
+            for a in actions {
+                let origin_matches = match explicit_origin {
+                    .Some(want_origin) => a.origin == want_origin,
+                    .None => true,
+                }
+                if origin_matches && a.ordinal == ord {
+                    match best {
+                        .Some(cur) => {
+                            if stored_action_better(a, cur) {
+                                best = .Some(a.clone())
+                            }
+                        }
+                        .None => {
+                            best = .Some(a.clone())
+                        }
+                    }
+                }
+            }
+            match best {
+                .Some(chosen) => chosen,
+                .None => fail .ActionNotFound { game_id: game_id, ordinal: ord },
+            }
+        }
+        .None => {
+            let best: Option<playcaddy.db.GameActionRecord> = .None
+            for a in actions {
+                let origin_matches = match explicit_origin {
+                    .Some(want_origin) => a.origin == want_origin,
+                    .None => true,
+                }
+                if origin_matches && a.is_play_action {
+                    match best {
+                        .Some(cur) => {
+                            if stored_action_better(a, cur) {
+                                best = .Some(a.clone())
+                            }
+                        }
+                        .None => {
+                            best = .Some(a.clone())
+                        }
+                    }
+                }
+            }
+            match best {
+                .Some(chosen) => chosen,
+                .None => fail .NoPlayAction { game_id: game_id },
+            }
+        }
+    }
+}
 
 /// Selects the preferred play action (`is_play_action = true` with lowest ordinal) or an explicit ordinal.
 pub fn select_play_action(
@@ -327,42 +465,58 @@ pub fn select_play_action(
     }
 }
 
-/// Resolves the preferred play action for `game_id` directly from `playcaddy.db`.
+/// Resolves a stored action for `game_id` by optional `(origin, ordinal)` directly from `playcaddy.db`.
+pub fn resolve_stored_play_action(
+    mut db: playcaddy.db.Database,
+    game_id: i64,
+    explicit_origin: Option<str>,
+    explicit_ordinal: Option<i64>,
+) -> playcaddy.db.GameActionRecord needs { std.sys.Fs } fails { LaunchError } {
+    let actions = playcaddy.db.list_game_actions(mut db, game_id) catch {
+        _ => fail .Db { detail: "failed to list actions for game $game_id" }
+    }
+    select_stored_play_action(game_id, actions.view_of(), explicit_origin, explicit_ordinal)?
+}
+
+/// Resolves the preferred play action for `game_id` directly from `playcaddy.db`
+/// (preferring native `"playcaddy"` actions when multiple origins share an ordinal).
 pub fn resolve_play_action(
     mut db: playcaddy.db.Database,
     game_id: i64,
     explicit_ordinal: Option<i64>,
 ) -> playcaddy.model.LaunchAction needs { std.sys.Fs } fails { LaunchError } {
-    let actions = playcaddy.db.list_launch_actions(mut db, game_id) catch {
-        e => fail .Db { detail: "failed to list actions for game $game_id" }
-    }
-    select_play_action(game_id, actions.view_of(), explicit_ordinal)?
+    let rec = resolve_stored_play_action(mut db, game_id, .None, explicit_ordinal)?
+    playcaddy.db.GameActionRecord.to_launch_action(rec)
 }
 
-/// Classifies and validates a single `LaunchAction` into a safe `LaunchPlan`.
-pub fn plan_action(
+/// Classifies and validates a single `LaunchAction` with explicit `origin` into a safe `LaunchPlan`.
+pub fn plan_action_with_origin(
     game_id: i64,
+    origin: str,
     action: playcaddy.model.LaunchAction,
     install_directory: str,
 ) -> LaunchPlan fails { LaunchError } {
     let kind = to_ascii_lower(action.action_type.trim())
     let raw_path = expand_install_dir(action.path, install_directory)?
-    let raw_args = expand_install_dir(action.arguments, install_directory)?
     let raw_cwd = expand_install_dir(action.working_dir, install_directory)?
+    // Parse arguments BEFORE expanding {InstallDir} so spaces/quotes inside install_directory
+    // can never split or inject extra arguments.
+    let parsed_args = parse_safe_arguments(action.arguments)?
+    let expanded_args = expand_install_dir_argv(parsed_args.view_of(), install_directory)?
     let action_name = if action.name.trim().is_empty() { "Play" } else { action.name.trim() }
 
     let target = if kind == "emulator" || kind == "emulator_rom" {
         let emu = validate_path_field("emulator", raw_path, false)?
+        reject_disallowed_interpreter(emu)?
         let cwd = validate_path_field("working_dir", raw_cwd, true)?
-        let argv = parse_safe_arguments(raw_args)?
-        if argv.is_empty() {
+        if expanded_args.is_empty() {
             fail .InvalidArguments { reason: "emulator action requires a ROM path argument" }
         }
-        let rom = validate_path_field("rom_path", argv[argv.len() - 1u64], false)?
+        let rom = validate_path_field("rom_path", expanded_args[expanded_args.len() - 1u64], false)?
         LaunchTarget.EmulatorRom {
             emulator: emu,
             rom_path: rom,
-            args: argv,
+            args: expanded_args,
             working_dir: cwd,
         }
     } else if kind == "url" || kind == "uri" || extract_uri_scheme(raw_path).is_some() {
@@ -373,22 +527,48 @@ pub fn plan_action(
         }
     } else {
         let program = validate_path_field("program", raw_path, false)?
+        reject_disallowed_interpreter(program)?
         let cwd = validate_path_field("working_dir", raw_cwd, true)?
-        let argv = parse_safe_arguments(raw_args)?
         LaunchTarget.Executable {
             program: program,
-            args: argv,
+            args: expanded_args,
             working_dir: cwd,
         }
     }
 
     LaunchPlan {
         game_id: game_id,
+        action_origin: origin.clone(),
         action_name: action_name,
         action_ordinal: action.ordinal,
         target: target,
         suppress_focus_steal: true,
     }
+}
+
+/// Classifies and validates a single `LaunchAction` into a safe `LaunchPlan`.
+pub fn plan_action(
+    game_id: i64,
+    action: playcaddy.model.LaunchAction,
+    install_directory: str,
+) -> LaunchPlan fails { LaunchError } {
+    plan_action_with_origin(game_id, "playcaddy", action, install_directory)?
+}
+
+/// Resolves and validates a complete `LaunchPlan` for `game_id` by optional `(origin, ordinal)`.
+pub fn plan_launch_with_origin(
+    mut db: playcaddy.db.Database,
+    game_id: i64,
+    explicit_origin: Option<str>,
+    explicit_ordinal: Option<i64>,
+) -> LaunchPlan needs { std.sys.Fs } fails { LaunchError } {
+    let game = playcaddy.db.get_game(mut db, game_id) catch {
+        _ => fail .Db { detail: "game id=$game_id not found" }
+    }
+    let rec = resolve_stored_play_action(mut db, game_id, explicit_origin, explicit_ordinal)?
+    let origin = rec.origin.clone()
+    let action = playcaddy.db.GameActionRecord.to_launch_action(rec)
+    plan_action_with_origin(game_id, origin, action, game.install_directory)?
 }
 
 /// Resolves and validates a complete `LaunchPlan` for `game_id` from `playcaddy.db`.
@@ -397,11 +577,7 @@ pub fn plan_launch(
     game_id: i64,
     explicit_ordinal: Option<i64>,
 ) -> LaunchPlan needs { std.sys.Fs } fails { LaunchError } {
-    let game = playcaddy.db.get_game(mut db, game_id) catch {
-        _ => fail .Db { detail: "game id=$game_id not found" }
-    }
-    let action = resolve_play_action(mut db, game_id, explicit_ordinal)?
-    plan_action(game_id, action, game.install_directory)?
+    plan_launch_with_origin(mut db, game_id, .None, explicit_ordinal)?
 }
 
 // ---------------------------------------------------------------------------

@@ -73,6 +73,39 @@ pub fn CandidateQuery.all() -> CandidateQuery {
     }
 }
 
+/// Repair action for a duplicate group after one of its member games is deleted.
+@derive(Copy, Eq)
+pub enum DuplicateRepairAction {
+    DeleteGroup,
+    PromotePrimary { game_id: i64 },
+    KeepAsIs,
+}
+
+/// Pure planner determining how to repair a duplicate group's remaining members after deleting a game.
+/// Ensures surviving games are never stranded as hidden secondaries when a primary is deleted.
+pub fn plan_duplicate_group_after_delete(
+    remaining_members: [DuplicateMemberRecord],
+) -> DuplicateRepairAction {
+    if remaining_members.len <= 1u64 {
+        return .DeleteGroup
+    }
+    let has_primary = false
+    let lowest_gid = remaining_members[0].game_id
+    for m in remaining_members {
+        if m.is_primary {
+            has_primary = true
+        }
+        if m.game_id < lowest_gid {
+            lowest_gid = m.game_id
+        }
+    }
+    if has_primary {
+        .KeepAsIs
+    } else {
+        .PromotePrimary { game_id: lowest_gid }
+    }
+}
+
 /// Computes effective playtime strictly from imported baseline + native PlayCaddy sessions + adjustments,
 /// clamped at 0. Historical imported sessions (`origin != 'playcaddy'`) are never added.
 pub fn compute_effective_playtime_s(imported_s: i64, native_s: i64, adjustment_s: i64) -> i64 {
@@ -387,10 +420,42 @@ pub fn list_games(mut db: Database) -> Vec<playcaddy.model.GameRecord> needs { s
 pub fn delete_game(mut db: Database, game_id: i64) needs { std.sys.Fs } fails { DbError } {
     db.in_or_new_transaction({ mut tx: Database =>
         let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+        // Record duplicate groups containing this game before CASCADE deletes its membership rows.
+        let grp_rows = db_query_params(
+            mut tx,
+            "SELECT group_id FROM duplicate_members WHERE game_id = ? ORDER BY group_id",
+            params.view_of(),
+            "find duplicate groups for deleted game",
+        )?
+        let affected_groups: Vec<i64> = []
+        for gr in grp_rows.rows {
+            affected_groups.push(col_i64(gr, 0u64))
+        }
+
         let _ = db_exec_params(mut tx, "DELETE FROM game_fts WHERE rowid = ?", params.view_of(), "delete game_fts")?
         let affected = db_exec_params(mut tx, "DELETE FROM games WHERE id = ?", params.view_of(), "delete game")?
         if affected == 0i64 {
             fail .NotFound { entity: "game id=$game_id" }
+        }
+
+        // Repair any affected duplicate groups so surviving games never vanish as orphaned secondaries.
+        for group_id in affected_groups {
+            let remaining = list_duplicate_members(mut tx, group_id)?
+            match plan_duplicate_group_after_delete(remaining.view_of()) {
+                .DeleteGroup => {
+                    let del_g: Vec<bsqlite.OwnedVal> = [val_i64(group_id)]
+                    let _ = db_exec_params(
+                        mut tx,
+                        "DELETE FROM duplicate_groups WHERE id = ?",
+                        del_g.view_of(),
+                        "delete degenerate duplicate group",
+                    )?
+                }
+                .PromotePrimary { game_id: next_primary } => {
+                    set_primary_duplicate_member(mut tx, group_id, next_primary)?
+                }
+                .KeepAsIs => (),
+            }
         }
     })?
 }

@@ -335,7 +335,135 @@ test "db schema_v1 DDL matches contract invariants" {
     assert ddl.contains("CREATE TABLE IF NOT EXISTS import_runs")
     assert ddl.contains("CREATE TABLE IF NOT EXISTS import_items")
     assert ddl.contains("CREATE TABLE IF NOT EXISTS settings")
-    assert ddl.contains("PRAGMA user_version = 1;")
+    assert !ddl.contains("PRAGMA user_version")
+}
+
+test "db pure regression checks: schema versions, session origin guard, playlist preservation, duplicate repair" {
+    // 1. Schema version gate refuses newer/negative versions instead of downgrading
+    assert check_schema_version(0i64)? == .InitializeV1
+    assert check_schema_version(1i64)? == .EnsureFtsOnly
+    match (try check_schema_version(2i64)) {
+        .Err(.UnsupportedSchemaVersion { found, supported }) => {
+            assert found == 2i64 && supported == 1i64
+        }
+        _ => assert false,
+    }
+    match (try check_schema_version(-1i64)) {
+        .Err(.UnsupportedSchemaVersion { found, supported }) => {
+            assert found == -1i64 && supported == 1i64
+        }
+        _ => assert false,
+    }
+
+    // 2. Session origin guard rejects empty origin and prevents historical -> playcaddy reclassification
+    assert (try validate_session_origin_transition(.None, "")).is_err()
+    assert (try validate_session_origin_transition(.None, "   ")).is_err()
+    assert validate_session_origin_transition(.None, "playcaddy")? == "playcaddy"
+    assert validate_session_origin_transition(.Some("playnite_gameactivity"), "playnite_gameactivity")? == "playnite_gameactivity"
+    assert (try validate_session_origin_transition(.Some("playnite_gameactivity"), "playcaddy")).is_err()
+
+    // 3. Playlist removal preserves unresolved (game_id = None) items and retained legacy_guid values
+    let items: Vec<CollectionItemRecord> = [
+        CollectionItemRecord { collection_id: 5i64, ordinal: 0i64, game_id: .Some(10i64), legacy_guid: "guid-10" },
+        CollectionItemRecord { collection_id: 5i64, ordinal: 1i64, game_id: .None, legacy_guid: "guid-unresolved" },
+        CollectionItemRecord { collection_id: 5i64, ordinal: 2i64, game_id: .Some(20i64), legacy_guid: "guid-20" },
+    ]
+    let kept = filter_collection_items_removing_game(items.view_of(), 10i64)
+    assert kept.len() == 2u64
+    assert kept[0].ordinal == 0i64 && kept[0].game_id == .None && kept[0].legacy_guid == "guid-unresolved"
+    assert kept[1].ordinal == 1i64 && kept[1].game_id == .Some(20i64) && kept[1].legacy_guid == "guid-20"
+
+    // 4. Duplicate group repair after deleting a member
+    let one_left: Vec<DuplicateMemberRecord> = [
+        DuplicateMemberRecord { group_id: 1i64, game_id: 42i64, is_primary: false },
+    ]
+    assert plan_duplicate_group_after_delete(one_left.view_of()) == .DeleteGroup
+
+    let two_secondaries: Vec<DuplicateMemberRecord> = [
+        DuplicateMemberRecord { group_id: 1i64, game_id: 30i64, is_primary: false },
+        DuplicateMemberRecord { group_id: 1i64, game_id: 12i64, is_primary: false },
+    ]
+    assert plan_duplicate_group_after_delete(two_secondaries.view_of()) == .PromotePrimary { game_id: 12i64 }
+
+    let still_has_primary: Vec<DuplicateMemberRecord> = [
+        DuplicateMemberRecord { group_id: 1i64, game_id: 12i64, is_primary: false },
+        DuplicateMemberRecord { group_id: 1i64, game_id: 30i64, is_primary: true },
+    ]
+    assert plan_duplicate_group_after_delete(still_has_primary.view_of()) == .KeepAsIs
+}
+
+@tag("db_native")
+test "db regression: primary duplicate auto-promotion on delete, session origin guard, and playlist legacy_guid" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+
+        let g1 = insert_game(mut db, sample_game("Game A", "g-a"))?
+        let g2 = insert_game(mut db, sample_game("Game B", "g-b"))?
+        let g3 = insert_game(mut db, sample_game("Game C", "g-c"))?
+
+        // 3-member duplicate group: deleting primary g1 promotes lowest surviving game_id (g2)
+        let dg = insert_duplicate_group(mut db, "grp-abc")?
+        upsert_duplicate_member(mut db, DuplicateMemberRecord { group_id: dg.id, game_id: g1, is_primary: true })?
+        upsert_duplicate_member(mut db, DuplicateMemberRecord { group_id: dg.id, game_id: g2, is_primary: false })?
+        upsert_duplicate_member(mut db, DuplicateMemberRecord { group_id: dg.id, game_id: g3, is_primary: false })?
+        delete_game(mut db, g1)?
+        let rem = list_duplicate_members(mut db, dg.id)?
+        assert rem.len() == 2u64
+        assert rem[0].game_id == g2 && rem[0].is_primary
+
+        // Deleting g2 leaves 1 member -> group is cleanly deleted so g3 stays visible
+        delete_game(mut db, g2)?
+        assert (try get_duplicate_group(mut db, dg.id)).is_err()
+        let visible = list_game_candidates(mut db, CandidateQuery {
+            installed_only: false,
+            favorites_only: false,
+            include_hidden: true,
+            source_plugin: "",
+            term_kind: "",
+            term_name: "",
+            collection_id: .None,
+            hide_secondary_duplicates: true,
+        })?
+        assert visible.len() == 1u64 && visible[0].summary.id == g3
+
+        // Session origin guard: historical imported session cannot be reclassified to 'playcaddy'
+        let _ = upsert_session(mut db, playcaddy.model.SessionRecord {
+            id: 0i64,
+            game_id: g3,
+            external_key: "hist-1",
+            started_at: "2025-01-01T00:00:00Z",
+            duration_s: 900i64,
+            origin: "playnite_gameactivity",
+        })?
+        assert (try upsert_session(mut db, playcaddy.model.SessionRecord {
+            id: 0i64,
+            game_id: g3,
+            external_key: "hist-1",
+            started_at: "2025-01-01T00:00:00Z",
+            duration_s: 900i64,
+            origin: "playcaddy",
+        })).is_err()
+
+        // remove_collection_game preserves unresolved game_id=NULL and retained legacy_guid
+        let cid = upsert_collection(mut db, CollectionRecord {
+            id: 0i64,
+            kind: "playlist",
+            external_key: .Some("pl-keep"),
+            name: "Keep",
+            rules_json: "",
+            origin: "playnite",
+        })?
+        let g4 = insert_game(mut db, sample_game("Game D", "g-d"))?
+        upsert_collection_item(mut db, CollectionItemRecord { collection_id: cid, ordinal: 0i64, game_id: .Some(g3), legacy_guid: "g-c" })?
+        upsert_collection_item(mut db, CollectionItemRecord { collection_id: cid, ordinal: 1i64, game_id: .None, legacy_guid: "g-missing" })?
+        upsert_collection_item(mut db, CollectionItemRecord { collection_id: cid, ordinal: 2i64, game_id: .Some(g4), legacy_guid: "g-d" })?
+        remove_collection_game(mut db, cid, g3)?
+        let items = list_collection_items(mut db, cid)?
+        assert items.len() == 2u64
+        assert items[0].game_id == .None && items[0].legacy_guid == "g-missing"
+        assert items[1].game_id == .Some(g4) && items[1].legacy_guid == "g-d"
+    }
 }
 
 test "db pure helpers: effective playtime floor, last_activity monotonicity, and action mapping" {

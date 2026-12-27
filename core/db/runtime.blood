@@ -48,6 +48,29 @@ pub struct SessionWithGame {
 // sessions
 // ---------------------------------------------------------------------------
 
+/// Validates a session's `origin` and prevents reclassifying an existing imported session
+/// (`origin != 'playcaddy'`) into `origin = 'playcaddy'` (protecting the non-double-counting invariant).
+pub fn validate_session_origin_transition(
+    existing_origin: Option<str>,
+    incoming_origin: str,
+) -> str fails { DbError } {
+    let trimmed = incoming_origin.trim()
+    if trimmed.is_empty() {
+        fail .InvalidArgument { detail: "session origin must not be empty" }
+    }
+    match existing_origin {
+        .Some(prev) => {
+            if prev != "playcaddy" && trimmed == "playcaddy" {
+                fail .InvalidArgument {
+                    detail: "cannot reclassify historical session origin '$prev' to 'playcaddy'",
+                }
+            }
+            prev.clone()
+        }
+        .None => trimmed,
+    }
+}
+
 pub fn insert_session(
     mut db: Database,
     session: playcaddy.model.SessionRecord,
@@ -58,7 +81,7 @@ pub fn insert_session(
     if session.duration_s < 0i64 {
         fail .InvalidArgument { detail: "session duration_s must be non-negative" }
     }
-    let origin = if session.origin.is_empty() { "playcaddy" } else { session.origin.clone() }
+    let origin = validate_session_origin_transition(.None, session.origin)?
     let params: Vec<bsqlite.OwnedVal> = [
         val_i64(session.game_id),
         val_opt_text_nonempty(session.external_key),
@@ -96,34 +119,47 @@ pub fn upsert_session(
     if session.duration_s < 0i64 {
         fail .InvalidArgument { detail: "session duration_s must be non-negative" }
     }
-    let origin = if session.origin.is_empty() { "playcaddy" } else { session.origin.clone() }
-    let params: Vec<bsqlite.OwnedVal> = [
-        val_i64(session.game_id),
-        val_text(session.external_key),
-        val_text(session.started_at),
-        val_i64(session.duration_s),
-        val_text(origin),
-    ]
-    let _ = db_exec_params(
-        mut db,
-        "INSERT INTO sessions(game_id, external_key, started_at, duration_s, origin) VALUES (?, ?, ?, ?, ?) ON CONFLICT(external_key) DO UPDATE SET game_id = excluded.game_id, started_at = excluded.started_at, duration_s = excluded.duration_s, origin = excluded.origin",
-        params.view_of(),
-        "upsert_session",
-    )?
-    let lp: Vec<bsqlite.OwnedVal> = [val_text(session.external_key)]
-    let r = db_query_params(mut db, "SELECT id FROM sessions WHERE external_key = ?", lp.view_of(), "lookup session")?
-    let id = match r.get(0u64) {
-        .Some(row) => col_i64(row, 0u64),
-        .None => db_last_insert_rowid(db),
-    }
-    playcaddy.model.SessionRecord {
-        id: id,
-        game_id: session.game_id,
-        external_key: session.external_key.clone(),
-        started_at: session.started_at.clone(),
-        duration_s: session.duration_s,
-        origin: origin,
-    }
+    db.in_or_new_transaction({ mut tx: Database =>
+        let lp: Vec<bsqlite.OwnedVal> = [val_text(session.external_key)]
+        let existing_rows = db_query_params(
+            mut tx,
+            "SELECT id, origin FROM sessions WHERE external_key = ?",
+            lp.view_of(),
+            "lookup existing session by external_key",
+        )?
+        let existing_origin: Option<str> = match existing_rows.get(0u64) {
+            .Some(row) => .Some(col_str(row, 1u64)),
+            .None => .None,
+        }
+        let effective_origin = validate_session_origin_transition(existing_origin, session.origin)?
+        let params: Vec<bsqlite.OwnedVal> = [
+            val_i64(session.game_id),
+            val_text(session.external_key),
+            val_text(session.started_at),
+            val_i64(session.duration_s),
+            val_text(effective_origin),
+        ]
+        // Never overwrite an existing row's origin on conflict (preserves historical vs native separation).
+        let _ = db_exec_params(
+            mut tx,
+            "INSERT INTO sessions(game_id, external_key, started_at, duration_s, origin) VALUES (?, ?, ?, ?, ?) ON CONFLICT(external_key) DO UPDATE SET game_id = excluded.game_id, started_at = excluded.started_at, duration_s = excluded.duration_s",
+            params.view_of(),
+            "upsert_session",
+        )?
+        let r = db_query_params(mut tx, "SELECT id FROM sessions WHERE external_key = ?", lp.view_of(), "lookup session")?
+        let id = match r.get(0u64) {
+            .Some(row) => col_i64(row, 0u64),
+            .None => db_last_insert_rowid(tx),
+        }
+        playcaddy.model.SessionRecord {
+            id: id,
+            game_id: session.game_id,
+            external_key: session.external_key.clone(),
+            started_at: session.started_at.clone(),
+            duration_s: session.duration_s,
+            origin: effective_origin,
+        }
+    })?
 }
 
 pub fn list_game_sessions(
