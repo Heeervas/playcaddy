@@ -52,6 +52,9 @@ pub struct HomeHubModel {
     pub shelves: Vec<HomeShelf>,
     pub active_shelf_index: u64,
     pub active_item_index: u64,
+    pub shelf_scroll_offset_px: f32,
+    /// True whenever the focused shelf card sits wholly inside the horizontal viewport.
+    pub focused_shelf_card_unclipped: bool,
     pub focused_game_id: Option<i64>,
     pub plugin_home_slot: playcaddy.components.SlotRenderModel,
 }
@@ -85,10 +88,11 @@ pub struct LibraryStripModel {
     pub focused_logo_path: str,
 }
 
-/// Typed actions offered inside the translucent `GameDetail` overlay.
+/// Typed semantic identity for every action offered inside the translucent `GameDetail` overlay.
 @derive(Eq, Show)
 pub enum DetailActionKind {
     Play,
+    ResumeRunning,
     Install,
     ToggleFavorite,
     SwitchDuplicateCopy,
@@ -101,6 +105,15 @@ pub enum DetailActionKind {
 pub struct DetailActionItem {
     pub kind: DetailActionKind,
     pub label: str,
+}
+
+/// Interactive presentation state for `build_game_detail`.
+@derive(Eq, Show)
+pub struct GameDetailViewState {
+    pub is_playing: bool = false,
+    pub active_copy_index: u64 = 0u64,
+    pub achievements_expanded: bool = false,
+    pub focused_action: Option<DetailActionKind> = .None,
 }
 
 /// Complete view model for the translucent glass `GameDetail` overlay (`fullscreen.game` slot).
@@ -132,6 +145,7 @@ pub struct GameDetailModel {
     pub achievements_expanded: bool,
     pub actions: Vec<DetailActionItem>,
     pub focused_action_index: u64,
+    pub focused_action_kind: DetailActionKind,
     pub microtrailer_phase: MicrotrailerPhase,
     /// `fullscreen.game` plugin slot (empty collapsed, anti-modal/anti-HTML enforced).
     pub plugin_game_slot: playcaddy.components.SlotRenderModel,
@@ -161,6 +175,7 @@ pub struct QuickMenuEntry {
 pub struct QuickMenuModel {
     pub entries: Vec<QuickMenuEntry>,
     pub selected_index: u64,
+    pub selected_item: QuickMenuItem,
     pub glass_radius: f32,
     pub glass_opacity: f32,
     pub activity_badge: u64,
@@ -202,9 +217,26 @@ pub struct ActivityOverlayModel {
     pub header: playcaddy.activity_drawer.Header,
     pub badge_count: u64,
     pub lines: Vec<playcaddy.activity_drawer.JobLine>,
-    pub selected_line_index: u64,
+    pub selected_job_id: Option<i64>,
+    pub selected_line_index: Option<u64>,
     pub glass_radius: f32,
     pub glass_opacity: f32,
+}
+
+/// Resolves the duplicate-copy index matching `game_id`, or `fallback` if absent.
+pub fn resolve_duplicate_copy_index(copies: Vec<DuplicateCopy>, game_id: i64, fallback: u64) -> u64 {
+    for i in 0..copies.len() {
+        if copies[i].game_id == game_id {
+            return i
+        }
+    }
+    if copies.is_empty() {
+        0u64
+    } else if fallback < copies.len() {
+        fallback
+    } else {
+        0u64
+    }
 }
 
 /// Determines primary button semantics for a game in Fullscreen mode.
@@ -281,17 +313,9 @@ pub fn build_hero_showcase(
     }
 }
 
-/// Interactive presentation state for `build_game_detail`.
-@derive(Copy, Eq, Show)
-pub struct GameDetailViewState {
-    pub is_playing: bool = false,
-    pub active_copy_index: u64 = 0u64,
-    pub achievements_expanded: bool = false,
-    pub focused_action_index: u64 = 0u64,
-}
-
 /// Builds the translucent glass `GameDetailModel`, integrating `fullscreen.game` plugin slot
-/// contributions with empty-slot collapse and hard anti-modal rejection.
+/// contributions with empty-slot collapse, hard anti-modal rejection, and semantic action identity
+/// reconciliation (so plugin updates can never hijack controller focus).
 pub fn build_game_detail(
     game: FullscreenGame,
     view_state: GameDetailViewState,
@@ -302,9 +326,6 @@ pub fn build_game_detail(
 ) -> GameDetailModel {
     let s = game.summary
     let is_playing = view_state.is_playing
-    let active_copy_index = view_state.active_copy_index
-    let achievements_expanded = view_state.achievements_expanded
-    let focused_action_index = view_state.focused_action_index
     let slot = playcaddy.components.compose_slot("fullscreen.game", raw_contributions)
     let badge: Option<str> = if !s.primary_source.trim().is_empty() {
         .Some(playcaddy.components.store_banner_label(s.primary_source))
@@ -313,9 +334,10 @@ pub fn build_game_detail(
     }
 
     let actions: Vec<DetailActionItem> = []
-    if s.is_installed {
-        let lbl = if is_playing { labels.resume_running.clone() } else { labels.play.clone() }
-        actions.push(DetailActionItem { kind: .Play, label: move lbl })
+    if is_playing {
+        actions.push(DetailActionItem { kind: .ResumeRunning, label: labels.resume_running.clone() })
+    } else if s.is_installed {
+        actions.push(DetailActionItem { kind: .Play, label: labels.play.clone() })
     } else {
         actions.push(DetailActionItem { kind: .Install, label: labels.install.clone() })
     }
@@ -348,20 +370,29 @@ pub fn build_game_detail(
 
     actions.push(DetailActionItem { kind: .Back, label: labels.back.clone() })
 
-    let clamped_focus = if actions.is_empty() {
-        0u64
-    } else if focused_action_index < actions.len() {
-        focused_action_index
-    } else {
-        actions.len() - 1u64
+    // Reconcile focus strictly by semantic `DetailActionKind` identity (never raw index!).
+    let resolved_idx: u64 = 0u64
+    let matched = false
+    if view_state.focused_action is .Some(wanted) {
+        for i in 0..actions.len() {
+            if actions[i].kind == wanted {
+                resolved_idx = i
+                matched = true
+                break
+            }
+        }
+        // If a primary action transitioned (Play <-> ResumeRunning <-> Install), stay on primary slot 0.
+        if !matched && is_primary_detail_action(wanted) {
+            resolved_idx = 0u64
+            matched = true
+        }
+        // If a previously focused plugin action vanished, fall back safely to Back (non-destructive).
+        if !matched {
+            resolved_idx = actions.len() - 1u64
+        }
     }
-    let clamped_copy = if game.duplicate_copies.is_empty() {
-        0u64
-    } else if active_copy_index < game.duplicate_copies.len() {
-        active_copy_index
-    } else {
-        0u64
-    }
+    let resolved_kind = actions[resolved_idx].kind.clone()
+    let resolved_copy = resolve_duplicate_copy_index(game.duplicate_copies, s.id, view_state.active_copy_index)
 
     GameDetailModel {
         game_id: s.id,
@@ -384,13 +415,21 @@ pub fn build_game_detail(
         is_favorite: s.is_favorite,
         is_playing: is_playing,
         duplicate_copies: game.duplicate_copies.clone(),
-        active_copy_index: clamped_copy,
+        active_copy_index: resolved_copy,
         achievements: game.achievements.clone(),
-        achievements_expanded: achievements_expanded,
+        achievements_expanded: view_state.achievements_expanded,
         actions: move actions,
-        focused_action_index: clamped_focus,
+        focused_action_index: resolved_idx,
+        focused_action_kind: move resolved_kind,
         microtrailer_phase: microtrailer_phase.clone(),
         plugin_game_slot: move slot,
+    }
+}
+
+priv fn is_primary_detail_action(kind: DetailActionKind) -> bool {
+    match kind {
+        .Play | .ResumeRunning | .Install => true,
+        .ToggleFavorite | .SwitchDuplicateCopy | .Achievements | .PluginAction { .. } | .Back => false,
     }
 }
 

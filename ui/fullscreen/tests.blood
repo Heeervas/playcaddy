@@ -865,3 +865,509 @@ test "keyboard navigation, filter search query, reduced-motion microtrailer disa
     assert empty_shell.library_strip_model().visible_cards.is_empty()
     assert empty_shell.library_strip_model().focused_card_unclipped
 }
+
+// ---------------------------------------------------------------------------
+// 10. Adversarial Review Regression Tests (#1 - #14)
+// ---------------------------------------------------------------------------
+
+test "regression #1: queued SFX purged on blur, SetOstGain coalesced, SilenceActiveSfx emitted, and background mute is unconditional" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    let _ = shell.drain_intents()
+
+    // Emit an event SFX, change OST volume, then blur BEFORE draining!
+    shell.notify_system_event()
+    shell.set_ost_volume(0.7)
+    shell.set_window_focused(false, 100u64)
+
+    let intents = shell.drain_intents()
+    let ost_count: u64 = 0u64
+    let has_silence = false
+    for it in intents {
+        assert !(it is .PlaySfx { .. })
+        if it == .SilenceActiveSfx {
+            has_silence = true
+        }
+        if it is .SetOstGain { gain } {
+            assert gain == 0.0
+            ost_count += 1u64
+        }
+    }
+    assert has_silence
+    assert ost_count == 1u64
+
+    // Live theme override attempting to disable mute_in_background MUST NOT bypass background mute!
+    let ov = playcaddy.theme_engine.TokenSet.new()
+    ov.put("media.sfx.mute_in_background", .Flag(false))
+    ov.put("media.ost.mute_in_background", .Flag(false))
+    let override_theme = aniki_theme_with(ov, playcaddy.theme_engine.DisplayConstraints {})
+    shell.set_theme(override_theme)
+    assert shell.audio.effective_sfx_gain() == 0.0
+    assert shell.audio.effective_ost_gain() == 0.0
+    shell.notify_system_event()
+    for it in shell.drain_intents() {
+        assert !(it is .PlaySfx { .. })
+    }
+}
+
+test "regression #2: nested Back navigation Library -> GameDetail -> QuickMenu -> Back -> Back preserves detail destination" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    shell.open_library_strip(0u64)
+    let _ = shell.drain_intents()
+
+    // Library -> GameDetail (via A) -> QuickMenu (via Guide)
+    tap_button(mut shell, playcaddy.navigation.GamepadState { a: true }, 100u64)
+    assert shell.screen == .GameDetail
+    assert shell.game_detail_model().is_some()
+
+    tap_button(mut shell, playcaddy.navigation.GamepadState { guide: true }, 200u64)
+    assert shell.screen == .QuickMenu
+
+    // First Back -> returns to GameDetail with valid detail model!
+    tap_button(mut shell, playcaddy.navigation.GamepadState { b: true }, 300u64)
+    assert shell.screen == .GameDetail
+    assert shell.game_detail_model().is_some()
+
+    // Second Back -> returns cleanly to LibraryStrip with detail cleared!
+    tap_button(mut shell, playcaddy.navigation.GamepadState { b: true }, 400u64)
+    assert shell.screen == .LibraryStrip
+    assert shell.game_detail_model().is_none()
+}
+
+test "regression #3: Quick Menu preserves item identity without bounds trap when HomeHub is disabled live" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    shell.open_quick_menu()
+
+    // Move Up from index 0 wraps directly to Quit (index 7 of 8 entries).
+    tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_up: true }, 100u64)
+    assert shell.quick_menu_model().selected_item == .Quit
+    assert shell.quick_menu_model().entries.len() == 8u64
+
+    // Disable HomeHub via live theme override -> menu shrinks to 7 entries!
+    let ov = playcaddy.theme_engine.TokenSet.new()
+    ov.put("layout.home.home_hub", .Flag(false))
+    shell.set_theme(aniki_theme_with(ov, playcaddy.theme_engine.DisplayConstraints {}))
+    assert shell.quick_menu_model().entries.len() == 7u64
+    assert shell.quick_menu_model().selected_item == .Quit
+    assert shell.quick_menu_model().selected_index == 6u64
+    // Pressing Left must NOT trap out of bounds!
+    tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_left: true }, 200u64)
+    assert shell.quick_menu_model().selected_item == .Quit
+
+    // Re-enable HomeHub, select GoLibraryStrip, disable HomeHub -> MUST stay GoLibraryStrip (never shift to Quit!)
+    shell.set_theme(theme)
+    shell.open_quick_menu()
+    tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_up: true }, 300u64) // Quit
+    tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_up: true }, 400u64) // GoLibraryStrip
+    assert shell.quick_menu_model().selected_item == .GoLibraryStrip
+    shell.set_theme(aniki_theme_with(ov, playcaddy.theme_engine.DisplayConstraints {}))
+    assert shell.quick_menu_model().selected_item == .GoLibraryStrip
+}
+
+test "regression #4: stale microtrailer target cancelled on search filter, empty search, and Switch Copy" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    shell.open_library_strip(1000u64)
+    let _ = shell.drain_intents()
+    assert shell.focused_game_id() == .Some(101i64)
+
+    // Advance time to 1500ms (still armed for 101), then search "Balatro" (focus shifts to 102)!
+    shell.tick(1500u64)
+    shell.set_search_query("Balatro")
+    assert shell.focused_game_id() == .Some(102i64)
+
+    // At 2200ms (1200ms after original 101 arm, only 700ms after 102 focus): NEITHER 101 NOR 102 may start!
+    shell.tick(2200u64)
+    assert !shell.microtrailer.is_playing()
+    assert shell.drain_intents().is_empty()
+
+    // At 2700ms (full 1200ms after 1500ms focus on 102): trailer 102 starts!
+    shell.tick(2700u64)
+    assert shell.microtrailer.active_game_id() == .Some(102i64)
+    assert shell.drain_intents().contains(.StartMicrotrailer { game_id: 102i64, path: "/media/102/trailer.mp4" })
+
+    // Empty search must immediately stop active playback!
+    shell.set_search_query("no-such-game-xyz")
+    assert !shell.microtrailer.is_playing()
+    assert shell.drain_intents().contains(.StopMicrotrailer)
+
+    // Switch Copy in GameDetail stops 101's active trailer when switching to 105 (empty trailer)!
+    shell.set_search_query("")
+    shell.open_game_detail(101i64, 3000u64)
+    let _ = shell.drain_intents()
+    shell.tick(4200u64)
+    assert shell.microtrailer.active_game_id() == .Some(101i64)
+    assert shell.drain_intents().contains(.StartMicrotrailer { game_id: 101i64, path: "/media/101/trailer.mp4" })
+
+    tap_button(mut shell, playcaddy.navigation.GamepadState { rb: true }, 4300u64)
+    assert shell.focused_game_id() == .Some(105i64)
+    assert !shell.microtrailer.is_playing()
+    assert shell.drain_intents().contains(.StopMicrotrailer)
+}
+
+test "regression #5: cancelled pending StartMicrotrailer never reaches host and F11 stops active trailer" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    shell.open_library_strip(1000u64)
+    let _ = shell.drain_intents()
+
+    // Tick through activation WITHOUT draining, then enable reduced_motion before draining!
+    shell.tick(2200u64)
+    let reduced = aniki_theme(playcaddy.theme_engine.DisplayConstraints { reduced_motion: true })
+    shell.set_theme(reduced)
+    for it in shell.drain_intents() {
+        assert !(it is .StartMicrotrailer { .. })
+        assert it != .StopMicrotrailer
+    }
+
+    // Re-enable normal motion, start trailer AND drain to host, then press F11 -> MUST stop trailer!
+    shell.set_theme(theme)
+    shell.open_library_strip(5000u64)
+    let _ = shell.drain_intents()
+    shell.tick(6200u64)
+    assert shell.drain_intents().contains(.StartMicrotrailer { game_id: 101i64, path: "/media/101/trailer.mp4" })
+
+    shell.dispatch_key(.F11, playcaddy.navigation.KeyModifiers {}, 6300u64)
+    let f11_intents = shell.drain_intents()
+    assert f11_intents.contains(.StopMicrotrailer)
+    assert f11_intents.contains(.SwitchToDesktop)
+    assert !shell.microtrailer.is_playing()
+}
+
+test "regression #6: background controller and keyboard input gated off and held buttons cannot fire on resume" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    let _ = shell.drain_intents()
+
+    // Blur window on HomeHub, then press A and keyboard Enter -> ZERO launches!
+    shell.set_window_focused(false, 100u64)
+    let _ = shell.drain_intents()
+
+    shell.poll_gamepad(playcaddy.navigation.GamepadState { a: true, dpad_down: true }, 200u64)
+    shell.dispatch_key(.Enter, playcaddy.navigation.KeyModifiers {}, 220u64)
+    for it in shell.drain_intents() {
+        assert !(it is .LaunchGame { .. })
+    }
+    assert shell.home_hub_model().focus_on_hero
+
+    // Regain focus while A and D-pad Down are STILL held -> MUST NOT fire rising edge or held repeat!
+    shell.set_window_focused(true, 600u64)
+    let _ = shell.drain_intents()
+    shell.poll_gamepad(playcaddy.navigation.GamepadState { a: true, dpad_down: true }, 650u64)
+    for it in shell.drain_intents() {
+        assert !(it is .LaunchGame { .. })
+    }
+    assert shell.home_hub_model().focus_on_hero
+
+    // Once released to neutral, fresh press works normally!
+    shell.poll_gamepad(playcaddy.navigation.GamepadState {}, 700u64)
+    tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_down: true }, 760u64)
+    assert !shell.home_hub_model().focus_on_hero
+}
+
+test "regression #7: Activity Drawer preserves selected job ID across completions and rejects stale activation" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    let _ = shell.drain_intents()
+
+    for jid in [77i64, 78i64, 79i64] {
+        shell.update_job(playcaddy.model.JobRecord {
+            id: jid,
+            kind: "sync",
+            idempotency_key: "k-$jid",
+            payload_json: "",
+            status: .Running,
+            priority: .Normal,
+            attempts: 1i64,
+            progress_current: 1i64,
+            progress_total: 10i64,
+            message: "Job $jid",
+            last_error: "",
+            created_at: "",
+            updated_at: "",
+        })
+    }
+
+    shell.toggle_activity_drawer_at(100u64)
+    // Move down once to select job 78.
+    tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_down: true }, 200u64)
+    assert shell.activity_overlay_model().selected_job_id == .Some(78i64)
+
+    // Job 77 completes -> list is now [78, 79]. Selection MUST remain 78 (NOT shift to 79)!
+    shell.update_job(playcaddy.model.JobRecord {
+        id: 77i64,
+        kind: "sync",
+        idempotency_key: "k-77",
+        payload_json: "",
+        status: .Succeeded,
+        priority: .Normal,
+        attempts: 1i64,
+        progress_current: 10i64,
+        progress_total: 10i64,
+        message: "Done",
+        last_error: "",
+        created_at: "",
+        updated_at: "",
+    })
+    assert shell.activity_overlay_model().selected_job_id == .Some(78i64)
+    let _ = shell.drain_intents()
+    tap_button(mut shell, playcaddy.navigation.GamepadState { a: true }, 300u64)
+    let act1 = shell.drain_intents()
+    assert act1.contains(.CancelJob { job_id: 78i64 })
+    assert !act1.contains(.CancelJob { job_id: 79i64 })
+
+    // Now job 78 completes -> vanishes from Active tab while 79 remains; pressing A MUST NOT cancel 79!
+    shell.update_job(playcaddy.model.JobRecord {
+        id: 78i64,
+        kind: "sync",
+        idempotency_key: "k-78",
+        payload_json: "",
+        status: .Succeeded,
+        priority: .Normal,
+        attempts: 1i64,
+        progress_current: 10i64,
+        progress_total: 10i64,
+        message: "Done",
+        last_error: "",
+        created_at: "",
+        updated_at: "",
+    })
+    let _ = shell.drain_intents()
+    tap_button(mut shell, playcaddy.navigation.GamepadState { a: true }, 400u64)
+    for it in shell.drain_intents() {
+        assert !(it is .CancelJob { .. })
+    }
+}
+
+test "regression #8: GameDetail semantic action identity prevents plugin updates from hijacking focus" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    shell.open_game_detail(102i64, 0u64)
+    let _ = shell.drain_intents()
+
+    // Navigate all the way right to focus `Back` (Play, ToggleFavorite, Achievements, Back -> 3 moves).
+    for step in 0..3u64 {
+        tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_right: true }, 100u64 + step * 100u64)
+    }
+    let .Some(before) = shell.game_detail_model() else {
+        assert false
+        return
+    }
+    assert before.focused_action_kind == .Back
+
+    // Now a plugin asynchronously publishes a `fullscreen.game` action right before `Back`!
+    shell.set_game_contributions(102i64, [
+        playcaddy.model.UiContribution {
+            plugin_id: "ludusavi",
+            slot: "fullscreen.game",
+            title: "Saves",
+            kind: .Actions,
+            payload_json: r#"{"actions":[{"id":"backup.now","label":"Back Up","style":"secondary"}]}"#,
+            order_hint: 10i64,
+        },
+    ])
+    let .Some(after) = shell.game_detail_model() else {
+        assert false
+        return
+    }
+    assert after.focused_action_kind == .Back
+
+    // Pressing A MUST execute Back (dismiss GameDetail), NOT invoke the newly inserted plugin action!
+    let _ = shell.drain_intents()
+    tap_button(mut shell, playcaddy.navigation.GamepadState { a: true }, 500u64)
+    assert shell.screen == .HomeHub
+    for it in shell.drain_intents() {
+        assert !(it is .InvokePluginAction { .. })
+    }
+}
+
+test "regression #9: duplicate copy index resolves by game_id on entry and validates target existence" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let lib = sample_library()
+    // Add a dangling duplicate copy pointing to non-existent game 9999 on game 105.
+    let .Some(g105) = lib.find(105i64) else {
+        assert false
+        return
+    }
+    g105.duplicate_copies.push(DuplicateCopy {
+        game_id: 9999i64,
+        source: "epic",
+        store_label: "Epic",
+        is_installed: false,
+    })
+    lib.upsert(move g105)
+
+    let shell = FullscreenShell.new(theme, vp, move lib, FullscreenLabels {})
+    shell.open_game_detail(105i64, 0u64)
+    let .Some(det) = shell.game_detail_model() else {
+        assert false
+        return
+    }
+    // Opening 105 directly MUST resolve active_copy_index == 1 (GOG), not 0 (Steam)!
+    assert det.active_copy_index == 1u64
+
+    // Cycling RB skips dangling 9999 and lands cleanly on valid copy 101 (index 0)!
+    tap_button(mut shell, playcaddy.navigation.GamepadState { rb: true }, 100u64)
+    let .Some(det2) = shell.game_detail_model() else {
+        assert false
+        return
+    }
+    assert det2.game_id == 101i64
+    assert det2.active_copy_index == 0u64
+}
+
+test "regression #10: keyboard reaches Library and QuickMenu from HomeHub and obeys overlay guards" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    let _ = shell.drain_intents()
+    assert shell.screen == .HomeHub
+
+    // Tab switches HomeHub -> LibraryStrip; Shift+Tab returns to HomeHub.
+    shell.dispatch_key(.Tab, playcaddy.navigation.KeyModifiers {}, 100u64)
+    assert shell.screen == .LibraryStrip
+    shell.dispatch_key(.Tab, playcaddy.navigation.KeyModifiers { shift: true }, 200u64)
+    assert shell.screen == .HomeHub
+
+    // Ctrl+D opens QuickMenu; pressing F inside QuickMenu MUST NOT leak ToggleFavorite!
+    shell.dispatch_key(.Char { ch: 100u32 }, playcaddy.navigation.KeyModifiers { ctrl: true }, 300u64)
+    assert shell.screen == .QuickMenu
+    let _ = shell.drain_intents()
+    shell.dispatch_key(.Char { ch: 102u32 }, playcaddy.navigation.KeyModifiers {}, 400u64)
+    for it in shell.drain_intents() {
+        assert !(it is .ToggleFavorite { .. })
+    }
+
+    // Dismiss QuickMenu, open ActivityDrawer via Ctrl+J; pressing F MUST NOT leak ToggleFavorite!
+    shell.dispatch_key(.Escape, playcaddy.navigation.KeyModifiers {}, 500u64)
+    shell.dispatch_key(.Char { ch: 106u32 }, playcaddy.navigation.KeyModifiers { ctrl: true }, 600u64)
+    assert shell.activity.is_open()
+    let _ = shell.drain_intents()
+    shell.dispatch_key(.Char { ch: 102u32 }, playcaddy.navigation.KeyModifiers {}, 700u64)
+    for it in shell.drain_intents() {
+        assert !(it is .ToggleFavorite { .. })
+    }
+}
+
+test "regression #11: HomeHub preserves (shelf_kind, game_id) across inserts and scrolls focus inside viewport" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, large_library(25u64), FullscreenLabels {})
+    let _ = shell.drain_intents()
+
+    // Enter shelves and jump to All Games shelf (index 3), then move 14 cards right.
+    tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_down: true }, 100u64)
+    tap_button(mut shell, playcaddy.navigation.GamepadState { rb: true }, 200u64)
+    tap_button(mut shell, playcaddy.navigation.GamepadState { rb: true }, 300u64)
+    tap_button(mut shell, playcaddy.navigation.GamepadState { rb: true }, 400u64)
+    assert shell.home_hub_model().shelves[shell.home_hub_model().active_shelf_index].kind == .AllGames
+
+    for step in 0..14u64 {
+        tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_right: true }, 500u64 + step * 100u64)
+    }
+    let focused_before = shell.focused_game_id()
+    assert focused_before.is_some()
+    let hub = shell.home_hub_model()
+    assert hub.shelf_scroll_offset_px > 0.0
+    assert hub.focused_shelf_card_unclipped
+
+    // Focus spring target X must lie strictly inside [0.0, 1920.0]!
+    let _ = shell.advance_springs(0.016)
+    assert shell.focus_spring.focus_x.to >= 0.0
+    assert shell.focus_spring.focus_x.to <= 1920.0
+
+    // Insert a brand-new game sorting FIRST ("AAA Ahead") -> focused_game_id MUST NOT drift!
+    shell.upsert_game(make_game(9001i64, "AAA Ahead", "steam", true, true, 0i64, "", .None, ""))
+    assert shell.focused_game_id() == focused_before
+    assert shell.home_hub_model().focused_shelf_card_unclipped
+}
+
+test "regression #12: Activity Drawer dismissal via Back and toggle button consistently re-arms microtrailer" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    shell.open_library_strip(0u64)
+    let _ = shell.drain_intents()
+
+    // Toggle open at 1000, toggle closed at 1500 -> microtrailer re-arms and plays at 2700!
+    shell.toggle_activity_drawer_at(1000u64)
+    shell.toggle_activity_drawer_at(1500u64)
+    let _ = shell.drain_intents()
+    shell.tick(2700u64)
+    assert shell.microtrailer.active_game_id() == .Some(101i64)
+    assert shell.drain_intents().contains(.StartMicrotrailer { game_id: 101i64, path: "/media/101/trailer.mp4" })
+
+    // Toggle open at 3000 (stops trailer), dismiss via Back at 3500 -> re-arms and plays at 4700!
+    shell.toggle_activity_drawer_at(3000u64)
+    assert shell.drain_intents().contains(.StopMicrotrailer)
+    tap_button(mut shell, playcaddy.navigation.GamepadState { b: true }, 3500u64)
+    let _ = shell.drain_intents()
+    shell.tick(4700u64)
+    assert shell.microtrailer.active_game_id() == .Some(101i64)
+}
+
+test "regression #13: activating an already-running game emits ResumeRunningGame instead of LaunchGame" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    shell.set_playing_game(.Some(101i64), 100u64)
+    let _ = shell.drain_intents()
+
+    let .Some(hero) = shell.home_hub_model().hero else {
+        assert false
+        return
+    }
+    assert hero.primary_action == .ResumeRunning
+
+    shell.open_game_detail(101i64, 200u64)
+    let .Some(det) = shell.game_detail_model() else {
+        assert false
+        return
+    }
+    assert det.focused_action_kind == .ResumeRunning
+
+    let _ = shell.drain_intents()
+    shell.activate_game_primary(101i64)
+    let intents = shell.drain_intents()
+    assert intents.contains(.ResumeRunningGame { game_id: 101i64 })
+    assert !intents.contains(.LaunchGame { game_id: 101i64 })
+}
+
+test "regression #14: Filter Drawer and LibraryStrip tab stay synchronized" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    shell.open_library_strip(0u64)
+    let _ = shell.drain_intents()
+
+    // RB twice -> Favorites tab (`favorites_only == true`).
+    tap_button(mut shell, playcaddy.navigation.GamepadState { rb: true }, 100u64)
+    tap_button(mut shell, playcaddy.navigation.GamepadState { rb: true }, 200u64)
+    assert shell.strip_tab == .Favorites
+    assert shell.filter.favorites_only
+
+    // Open FilterDrawer (X), navigate to FavoritesOnly (row 2), press A to turn it OFF -> tab syncs to AllGames!
+    tap_button(mut shell, playcaddy.navigation.GamepadState { x: true }, 300u64)
+    tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_down: true }, 400u64)
+    tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_down: true }, 500u64)
+    tap_button(mut shell, playcaddy.navigation.GamepadState { a: true }, 600u64)
+    assert !shell.filter.favorites_only
+    assert shell.strip_tab == .AllGames
+
+    // Navigate Up to InstalledOnly (row 1), press A to turn it ON -> tab syncs to Installed!
+    tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_up: true }, 700u64)
+    tap_button(mut shell, playcaddy.navigation.GamepadState { a: true }, 800u64)
+    assert shell.filter.installed_only
+    assert shell.strip_tab == .Installed
+}

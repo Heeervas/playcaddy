@@ -1,5 +1,5 @@
-/// Procedural UI SFX synthesizer (`pkg/audio` + `pkg/audio.sfx`) and strict background-mute
-/// audio mixer wired from `themes/aniki-remake/theme.toml` `[media]` tokens.
+/// Procedural UI SFX synthesizer (`pkg/audio` + `pkg/audio.sfx`) and strict unconditional
+/// background-mute audio mixer wired from `themes/aniki-remake/theme.toml` `[media]` tokens.
 namespace playcaddy.fullscreen
 
 pub const DEFAULT_SFX_SAMPLE_RATE: u32 = 48_000u32
@@ -40,12 +40,14 @@ pub fn clamp_gain(v: f32) -> f32 {
 pub struct AudioGainUpdate {
     pub ost_gain_changed: bool = false,
     pub effective_ost_gain: f32 = 0.0,
+    pub sfx_silenced: bool = false,
     pub suppressed_queued_sfx: u64 = 0u64,
 }
 
-/// Pure mixer state enforcing independent SFX/OST volumes and the strict background-mute invariant:
-/// whenever `(!window_focused || game_running)` and `mute_in_background == true`, both SFX and OST
-/// drop immediately to `0.0` and any queued SFX are suppressed.
+/// Pure mixer state enforcing independent SFX/OST volumes and the STRICT UNCONDITIONAL
+/// background-mute invariant: whenever `!window_focused || game_running`, BOTH SFX and OST
+/// drop immediately to `0.0`, queued SFX are suppressed, and live theme overrides can NEVER
+/// bypass background mute.
 @derive(Eq)
 pub struct AudioMixerState {
     pub sfx_enabled: bool,
@@ -54,9 +56,11 @@ pub struct AudioMixerState {
     pub sfx_activation: bool,
     pub sfx_achievements: bool,
     pub sfx_events: bool,
+    /// Always enforced as `true` (hard non-bypassable invariant).
     pub sfx_mute_in_background: bool,
     pub ost_enabled: bool,
     pub ost_volume: f32,
+    /// Always enforced as `true` (hard non-bypassable invariant).
     pub ost_mute_in_background: bool,
     pub muted: bool,
     pub window_focused: bool,
@@ -73,10 +77,10 @@ pub fn AudioMixerState.from_media(media: playcaddy.theme_engine.MediaTokens) -> 
         sfx_activation: media.sfx_activation,
         sfx_achievements: media.sfx_achievements,
         sfx_events: media.sfx_events,
-        sfx_mute_in_background: media.sfx_mute_in_background,
+        sfx_mute_in_background: true,
         ost_enabled: media.ost,
         ost_volume: clamp_gain(media.ost_volume),
-        ost_mute_in_background: media.ost_mute_in_background,
+        ost_mute_in_background: true,
         muted: false,
         window_focused: true,
         game_running: false,
@@ -84,23 +88,26 @@ pub fn AudioMixerState.from_media(media: playcaddy.theme_engine.MediaTokens) -> 
     }
 }
 
-/// Applies updated theme media tokens while preserving live focus, game-running, and master mute state.
+/// Applies updated theme media tokens while preserving live focus, game-running, master mute,
+/// and the unconditional background-mute invariant.
 pub fn AudioMixerState.apply_media(
     mut m: AudioMixerState,
     media: playcaddy.theme_engine.MediaTokens,
 ) -> AudioGainUpdate {
     let prev_ost = m.effective_ost_gain()
+    let prev_sfx = m.effective_sfx_gain()
     m.sfx_enabled = media.sfx
     m.sfx_volume = clamp_gain(media.sfx_volume)
     m.sfx_navigation = media.sfx_navigation
     m.sfx_activation = media.sfx_activation
     m.sfx_achievements = media.sfx_achievements
     m.sfx_events = media.sfx_events
-    m.sfx_mute_in_background = media.sfx_mute_in_background
+    // Strict background-mute invariant cannot be disabled by theme overrides.
+    m.sfx_mute_in_background = true
     m.ost_enabled = media.ost
     m.ost_volume = clamp_gain(media.ost_volume)
-    m.ost_mute_in_background = media.ost_mute_in_background
-    m.reconcile_after_change(prev_ost)
+    m.ost_mute_in_background = true
+    m.reconcile_after_change(prev_ost, prev_sfx)
 }
 
 /// Whether the app is currently in background state (window unfocused OR a game is running).
@@ -108,25 +115,27 @@ pub fn AudioMixerState.in_background(m: AudioMixerState) -> bool {
     !m.window_focused || m.game_running
 }
 
+/// Unconditional background mute check for SFX.
 pub fn AudioMixerState.is_sfx_background_muted(m: AudioMixerState) -> bool {
-    m.in_background() && m.sfx_mute_in_background
+    m.in_background()
 }
 
+/// Unconditional background mute check for background OST.
 pub fn AudioMixerState.is_ost_background_muted(m: AudioMixerState) -> bool {
-    m.in_background() && m.ost_mute_in_background
+    m.in_background()
 }
 
-/// Effective SFX output gain (`0.0..=1.0`). Strictly `0.0` when muted, disabled, or background-muted.
+/// Effective SFX output gain (`0.0..=1.0`). Strictly `0.0` when muted, disabled, or in background.
 pub fn AudioMixerState.effective_sfx_gain(m: AudioMixerState) -> f32 {
-    if m.muted || !m.sfx_enabled || m.is_sfx_background_muted() {
+    if m.muted || !m.sfx_enabled || m.in_background() {
         return 0.0
     }
     clamp_gain(m.sfx_volume)
 }
 
-/// Effective background OST output gain (`0.0..=1.0`). Strictly `0.0` when muted, disabled, or background-muted.
+/// Effective background OST output gain (`0.0..=1.0`). Strictly `0.0` when muted, disabled, or in background.
 pub fn AudioMixerState.effective_ost_gain(m: AudioMixerState) -> f32 {
-    if m.muted || !m.ost_enabled || m.is_ost_background_muted() {
+    if m.muted || !m.ost_enabled || m.in_background() {
         return 0.0
     }
     clamp_gain(m.ost_volume)
@@ -178,70 +187,72 @@ pub fn AudioMixerState.drain_playable_sfx(mut m: AudioMixerState) -> Vec<(SfxKin
     out
 }
 
-pub fn AudioMixerState.set_sfx_volume(mut m: AudioMixerState, volume: f32) -> f32 {
+pub fn AudioMixerState.set_sfx_volume(mut m: AudioMixerState, volume: f32) -> AudioGainUpdate {
+    let prev_ost = m.effective_ost_gain()
+    let prev_sfx = m.effective_sfx_gain()
     m.sfx_volume = clamp_gain(volume)
-    if m.effective_sfx_gain() <= 0.0 {
-        m.queued_sfx.clear()
-    }
-    m.effective_sfx_gain()
+    m.reconcile_after_change(prev_ost, prev_sfx)
 }
 
 pub fn AudioMixerState.set_ost_volume(mut m: AudioMixerState, volume: f32) -> AudioGainUpdate {
-    let prev = m.effective_ost_gain()
+    let prev_ost = m.effective_ost_gain()
+    let prev_sfx = m.effective_sfx_gain()
     m.ost_volume = clamp_gain(volume)
-    m.reconcile_after_change(prev)
+    m.reconcile_after_change(prev_ost, prev_sfx)
 }
 
 pub fn AudioMixerState.set_muted(mut m: AudioMixerState, muted: bool) -> AudioGainUpdate {
-    let prev = m.effective_ost_gain()
+    let prev_ost = m.effective_ost_gain()
+    let prev_sfx = m.effective_sfx_gain()
     m.muted = muted
-    m.reconcile_after_change(prev)
+    m.reconcile_after_change(prev_ost, prev_sfx)
 }
 
 pub fn AudioMixerState.toggle_muted(mut m: AudioMixerState) -> AudioGainUpdate {
     m.set_muted(!m.muted)
 }
 
-pub fn AudioMixerState.set_sfx_enabled(mut m: AudioMixerState, enabled: bool) {
+pub fn AudioMixerState.set_sfx_enabled(mut m: AudioMixerState, enabled: bool) -> AudioGainUpdate {
+    let prev_ost = m.effective_ost_gain()
+    let prev_sfx = m.effective_sfx_gain()
     m.sfx_enabled = enabled
-    if !enabled {
-        m.queued_sfx.clear()
-    }
+    m.reconcile_after_change(prev_ost, prev_sfx)
 }
 
 pub fn AudioMixerState.set_ost_enabled(mut m: AudioMixerState, enabled: bool) -> AudioGainUpdate {
-    let prev = m.effective_ost_gain()
+    let prev_ost = m.effective_ost_gain()
+    let prev_sfx = m.effective_sfx_gain()
     m.ost_enabled = enabled
-    m.reconcile_after_change(prev)
+    m.reconcile_after_change(prev_ost, prev_sfx)
 }
 
-pub fn AudioMixerState.set_mute_in_background(mut m: AudioMixerState, enabled: bool) -> AudioGainUpdate {
-    let prev = m.effective_ost_gain()
-    m.sfx_mute_in_background = enabled
-    m.ost_mute_in_background = enabled
-    m.reconcile_after_change(prev)
-}
-
-/// Updates window focus state. Losing focus with `mute_in_background` immediately mutes both
-/// SFX and OST (`0.0`) and flushes any queued SFX.
+/// Updates window focus state. Losing focus unconditionally mutes both SFX and OST (`0.0`)
+/// and flushes any queued SFX.
 pub fn AudioMixerState.set_window_focused(mut m: AudioMixerState, focused: bool) -> AudioGainUpdate {
-    let prev = m.effective_ost_gain()
+    let prev_ost = m.effective_ost_gain()
+    let prev_sfx = m.effective_sfx_gain()
     m.window_focused = focused
-    m.reconcile_after_change(prev)
+    m.reconcile_after_change(prev_ost, prev_sfx)
 }
 
-/// Updates launched-game running state. Launching a game with `mute_in_background` immediately
-/// mutes both SFX and OST (`0.0`) and flushes any queued SFX; exiting restores configured gain
-/// once the window is focused.
+/// Updates launched-game running state. Launching a game unconditionally mutes both SFX and OST
+/// (`0.0`) and flushes any queued SFX; exiting restores configured gain once the window is focused.
 pub fn AudioMixerState.set_game_running(mut m: AudioMixerState, running: bool) -> AudioGainUpdate {
-    let prev = m.effective_ost_gain()
+    let prev_ost = m.effective_ost_gain()
+    let prev_sfx = m.effective_sfx_gain()
     m.game_running = running
-    m.reconcile_after_change(prev)
+    m.reconcile_after_change(prev_ost, prev_sfx)
 }
 
-priv fn AudioMixerState.reconcile_after_change(mut m: AudioMixerState, prev_ost: f32) -> AudioGainUpdate {
+priv fn AudioMixerState.reconcile_after_change(
+    mut m: AudioMixerState,
+    prev_ost: f32,
+    prev_sfx: f32,
+) -> AudioGainUpdate {
     let suppressed: u64 = 0u64
-    if m.effective_sfx_gain() <= 0.0 {
+    let next_sfx = m.effective_sfx_gain()
+    let silenced = next_sfx <= 0.0 && (prev_sfx > 0.0 || !m.queued_sfx.is_empty() || m.in_background())
+    if next_sfx <= 0.0 {
         suppressed = m.queued_sfx.len()
         m.queued_sfx.clear()
     }
@@ -249,6 +260,7 @@ priv fn AudioMixerState.reconcile_after_change(mut m: AudioMixerState, prev_ost:
     AudioGainUpdate {
         ost_gain_changed: next_ost != prev_ost,
         effective_ost_gain: next_ost,
+        sfx_silenced: silenced,
         suppressed_queued_sfx: suppressed,
     }
 }
