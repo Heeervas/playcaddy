@@ -1,6 +1,7 @@
 // Window-thread effects only. No plugin can request focus or supply audio bytes.
 #include <windows.h>
 #include <mmsystem.h>
+#include <psapi.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -93,4 +94,13 @@ uint64_t pc_gui_pad(void)
     }
     retry = now + 1000;
     return 0;
+}
+
+// Memory only this process holds, for the photo tool's log.
+uint64_t pc_gui_private_kb(void)
+{
+    PROCESS_MEMORY_COUNTERS_EX counters = {0};
+    counters.cb = sizeof(counters);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters))) return 0;
+    return counters.PrivateUsage / 1024;
 }
