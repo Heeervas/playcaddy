@@ -28,10 +28,19 @@ sys.exit(f"ui/theme-engine/builtin.blood is out of date for: {', '.join(map(str,
 PY
 "$blood" check --frozen && "$blood" lint --frozen && git diff --check || exit 1
 logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
+# A group peaks near 2 GB. Worktrees share the machine, so one suite runs at a time and only
+# as many groups side by side as fit in free memory; the others wait their turn.
+mkdir -p "$stores"
+exec 9> "$(dirname "$stores")/suite.lock"
+flock --nonblock 9 || { echo "waiting for another worktree's suite"; flock 9; }
+SECONDS=0
+free_mb=$(awk '/^MemAvailable/ { print int($2 / 1024) }' /proc/meminfo)
+slots=$(( free_mb / 2500 )); (( slots > 0 )) || slots=1
 for i in "${!groups[@]}"; do
+  while (( $(jobs -rp | wc -l) >= slots )); do wait -n; done
   mkdir -p "$stores/$i"
   # shellcheck disable=SC2086
-  { "$blood" --db "$stores/$i" test ${groups[$i]} --frozen --engine vm "${skip[@]}" > "$logs/$i" 2>&1 || echo "exit $?" >> "$logs/$i"; echo "$SECONDS" > "$logs/$i.s"; } &
+  { "$blood" --db "$stores/$i" test ${groups[$i]} --frozen --engine vm "${skip[@]}" > "$logs/$i" 2>&1 ; echo "$?" > "$logs/$i.rc"; echo "$SECONDS" > "$logs/$i.s"; } 9>&- &
 done
 wait
 status=0
@@ -39,6 +48,7 @@ for i in "${!groups[@]}"; do
   # An empty log is a failure too; say how the group ended.
   line=$(grep -o 'picked=.*' "$logs/$i" | tail -1)
   echo "group $i: ${line:-no summary, $(tail -1 "$logs/$i" | cut -c1-200)} (done at $(cat "$logs/$i.s") s)"
-  [[ "$line" == *"failed=0 skipped=0 refused=0"* ]] || { status=1; grep -v '^ok' "$logs/$i" | tail -50; }
+  # Both must hold: a clean summary and a clean exit.
+  [[ "$(cat "$logs/$i.rc")" == 0 && "$line" == *"failed=0 skipped=0 refused=0"* ]] || { status=1; grep -v '^ok' "$logs/$i" | tail -50; }
 done
 exit $status
