@@ -14,10 +14,12 @@ end
 
 local function decode(s)
     assert(type(s) == 'string' and #s <= 65536)
-    local pos = 1
+    local pos, sub, find = 1, string.sub, string.find
     local function peek()
-        pos = s:find('[^ \r\n\t]', pos) or #s + 1
-        return s:sub(pos, pos)
+        local c = sub(s, pos, pos)
+        if c > ' ' then return c end
+        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
+        return sub(s, pos, pos)
     end
     local function hex()
         local h = s:match('^%x%x%x%x', pos)
@@ -25,13 +27,15 @@ local function decode(s)
         return tonumber(assert(h), 16)
     end
     local function quoted()
-        local parts = {}
+        local parts
         pos = pos + 1
         while true do
-            local stop = assert(s:find('["\\%c]', pos))
-            parts[#parts + 1] = s:sub(pos, stop - 1)
+            local stop = assert(find(s, '["\\%c]', pos))
+            local text, c = sub(s, pos, stop - 1), sub(s, stop, stop)
             pos = stop + 1
-            local c = s:sub(stop, stop)
+            if not parts and c == '"' then return text end
+            parts = parts or {}
+            parts[#parts + 1] = text
             if c == '"' then return table.concat(parts) end
             assert(c == '\\')
             local esc = s:sub(pos, pos)
@@ -74,8 +78,9 @@ local function decode(s)
                         -- Keep null array slots so ipairs reaches later elements.
                         result[#result + 1] = value(depth + 1)
                     end
-                    if peek() == close then break end
-                    assert(peek() == ',')
+                    local delimiter = peek()
+                    if delimiter == close then break end
+                    assert(delimiter == ',')
                     pos = pos + 1
                 end
             end
@@ -88,6 +93,7 @@ local function decode(s)
         if token == 'null' then return null end
         if token == 'true' then return true end
         if token == 'false' then return false end
+        if #token <= 16 and token:match('^[1-9]%d*$') then return tonumber(token) end
         local mantissa = token:gsub('[eE][+-]?%d+$', '')
         assert(not mantissa:match('^%-?0%d'))
         assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
@@ -100,28 +106,55 @@ local function decode(s)
     return result
 end
 
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
+    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do
+    local c = string.char(i)
+    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
+end
+
 -- Only encode locally built objects, lists, strings, booleans and integers.
+local encoded_fields = {}
 local function encode(v)
     if v == null or v == nil then return 'null' end
     if type(v) == 'number' then return string.format('%.0f', v) end
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
     if #v > 0 or is_list(v) then
         for i, item in ipairs(v) do out[i] = encode(item) end
         return '[' .. table.concat(out, ',') .. ']'
     end
-    for k, item in pairs(v) do out[#out + 1] = encode(k) .. ':' .. encode(item) end
+    for k, item in pairs(v) do
+        -- Object keys are the plugin's fixed vocabulary, not user data.
+        encoded_fields[k] = encoded_fields[k] or encode(k) .. ':'
+        out[#out + 1] = encoded_fields[k] .. encode(item)
+    end
     table.sort(out) -- Stable field order for write identities (fixed-size objects).
     return '{' .. table.concat(out, ',') .. '}'
 end
 
-local function rpc(method, args)
-    local ok, raw = pcall(host_call, method, encode(args))
+-- Retry fingerprint, not authentication. Both products stay exact in Lua doubles.
+local function write_key(op, payload)
+    local a, b, byte_at = 0, 0, string.byte
+    for i = 1, #payload, 2 do
+        local hi, lo = byte_at(payload, i, i + 1)
+        local word = hi * 256 + (lo or 0)
+        a = (a * 65537 + word) % 4294967291
+        b = (b * 65539 + word) % 4294967279
+    end
+    return string.format('game-relations:%s:%d:%08x%08x', op, #payload, a, b)
+end
+
+local function rpc(method, args, op)
+    local payload = encode(args)
+    if op then
+        -- Writes always have nonempty named params. Reuse the exact bytes hashed.
+        payload = '{"idempotency_key":"' .. write_key(op, payload) .. '",' .. payload:sub(2)
+    end
+    local ok, raw = pcall(host_call, method, payload)
     if not ok then return nil end
     local parsed, result = pcall(decode, raw)
     if not parsed or result == false or result == null then return nil end
@@ -141,8 +174,7 @@ function initialize() return '{"protocol":1}' end
 function shutdown() return '{"ok":true}' end
 
 local function save(key, value)
-    return rpc('kv.set', {key = key, value = value,
-        idempotency_key = 'game-relations:kv:' .. encode({key, value})})
+    return rpc('kv.set', {key = key, value = value}, 'kv')
 end
 
 local function ui(slot, component, payload)
@@ -170,36 +202,35 @@ local function snapshot(p)
 end
 
 -- Keep term spaces separate except series/franchise. One vote per term per game.
-local fields = {'series', 'franchise', 'developers', 'publishers', 'genres', 'tags'}
 local weights = {series = 16, developers = 8, publishers = 4, genres = 2, tags = 1}
 local function index_games(games)
-    local index, profiles, titles, terms = {}, {}, {}, 0
+    local index, profiles, titles = {}, {}, {}
     for i, game in ipairs(games) do
         local profile, seen = {}, {}
         profiles[i] = profile
         local name = game.name or game.title
         if type(name) == 'string' and #name <= 256 and name:find('%S') then titles[game.id] = name end
-        for _, field in ipairs(fields) do
-            local values = game[field]
+        for field, values in pairs(game) do
             local kind = field == 'franchise' and 'series' or field
-            if type(values) == 'string' then values = {values}
-            elseif values ~= nil and not is_list(values) then return nil end
-            for _, value in ipairs(values or {}) do
-                if type(value) ~= 'string' then return nil end
-                local name = value:lower():gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '')
-                local key = kind .. ':' .. name
-                if name ~= '' and not seen[key] then
-                    seen[key] = true
-                    local posting = index[key] or {weight = weights[kind]}
-                    index[key] = posting
-                    posting[#posting + 1] = game.id
-                    profile[#profile + 1] = posting
-                    terms = terms + 1
+            if weights[kind] then
+                if type(values) == 'string' then values = {values}
+                elseif not is_list(values) then return nil end
+                for _, value in ipairs(values) do
+                    if type(value) ~= 'string' then return nil end
+                    local term = value:lower():gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '')
+                    local key = kind .. ':' .. term
+                    if term ~= '' and not seen[key] then
+                        seen[key] = true
+                        local posting = index[key] or {weight = weights[kind]}
+                        index[key] = posting
+                        posting[#posting + 1] = game.id
+                        profile[#profile + 1] = posting
+                    end
                 end
             end
         end
     end
-    return profiles, terms, titles
+    return profiles, titles
 end
 
 local function related(profile, self, limit)
@@ -232,16 +263,16 @@ local function rebuild(p)
     local games, err = snapshot(p)
     if not games then return failure(err) end
     if offset ~= 0 and (not valid_id(offset) or offset >= #games) then return failure('invalid_offset') end
-    local profiles, terms, titles = index_games(games)
+    local profiles, titles = index_games(games)
     if not profiles then return failure('invalid_taxonomy') end
     -- A popular genre can induce a clique. Page *targets*, never candidates:
-    -- each call visits at most a constant multiple of the input's term count.
-    local budget, saved = 12 * terms, 0
+    -- charge even unmatched games for ranking and KV writes. Always advance.
+    local budget, saved = 1152, 0
     for i = offset + 1, #games do
         local game = games[i]
-        local cost = 0
+        local cost = 64
         for _, posting in ipairs(profiles[i]) do cost = cost + #posting end
-        if cost > budget then
+        if saved > 0 and cost > budget then
             return encode({ok = true, saved = saved, next_offset = i - 1})
         end
         budget = budget - cost

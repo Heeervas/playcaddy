@@ -1,10 +1,13 @@
-local passed, proposals, preview, reject = 0, {}
+local passed, proposals, preview, reject, query = 0, {}
 local fixture = [[{"games":[{"id":11,"genres":["RPG","role-playing"],"tags":["Steam Cloud"],
     "developers":["A Ltd.","A"],"publishers":["Pub"," PUB "],"series":null},
     {"id":12,"genres":["Adventure"],"tags":["Indie"]}]}]]
 function host_call(method, raw)
     local p = decode(raw)
-    if method == 'games.query' then return fixture end
+    if method == 'games.query' then
+        query = p
+        return fixture
+    end
     if method == 'kv.get' then
         if p.key == 'rules' then return '{"value":{"developers":{"aliases":{"A Ltd.":"A"}}}}' end
         return encode({value = preview})
@@ -17,7 +20,7 @@ function host_call(method, raw)
     return '{"ok":true}'
 end
 local function test(name, fn)
-    proposals, reject = {}, nil
+    proposals, reject, query = {}, nil, nil
     fn()
     passed = passed + 1
     print('ok - ' .. name)
@@ -25,6 +28,7 @@ end
 
 test('sync only previews, even with an apply flag', function()
     local r = decode(library_sync('{"dry_run":false}'))
+    assert(query.game_id == nil)
     assert(r.ok and r.dry_run and preview.changed == 1 and preview.fields == 4 and #proposals == 0)
     local settings = decode(ui_resolve('{"slot":"settings.metadata-utilities"}'))
     assert(settings.payload.rows[2].value == '1 / 2')
@@ -62,4 +66,14 @@ test('rejected second batch reports only submitted games', function()
     reject = 1
     local r = decode(job_run(encode({games = games, dry_run = false})))
     assert(not r.ok and r.proposed == 8 and #proposals[1].games == 8)
+end)
+
+test('single-game actions scope the query and filter an overbroad reply', function()
+    local raw = '{"action":"metadata-utilities.preview","game_id":11}'
+    local r = decode(action_invoke(raw))
+    assert(r.ok and r.scanned == 1 and preview.game_id == 11 and #proposals == 0)
+    assert(query.game_id == 11 and query.include_hidden and query.hide_secondary_duplicates == false)
+    query = nil
+    r = decode(action_invoke('{"action":"metadata-utilities.apply","game_id":11}'))
+    assert(query.game_id == 11 and r.proposed == 1 and proposals[1].games[1].id == 11)
 end)

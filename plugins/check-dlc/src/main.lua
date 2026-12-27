@@ -13,10 +13,12 @@ end
 
 local function decode(s)
     assert(type(s) == 'string' and #s <= 65536)
-    local pos = 1
+    local pos, sub, find = 1, string.sub, string.find
     local function peek()
-        pos = s:find('[^ \r\n\t]', pos) or #s + 1
-        return s:sub(pos, pos)
+        local c = sub(s, pos, pos)
+        if c > ' ' then return c end
+        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
+        return sub(s, pos, pos)
     end
     local function hex()
         local h = s:match('^%x%x%x%x', pos)
@@ -24,13 +26,15 @@ local function decode(s)
         return tonumber(assert(h), 16)
     end
     local function quoted()
-        local parts = {}
+        local parts
         pos = pos + 1
         while true do
-            local stop = assert(s:find('["\\%c]', pos))
-            parts[#parts + 1] = s:sub(pos, stop - 1)
+            local stop = assert(find(s, '["\\%c]', pos))
+            local text, c = sub(s, pos, stop - 1), sub(s, stop, stop)
             pos = stop + 1
-            local c = s:sub(stop, stop)
+            if not parts and c == '"' then return text end
+            parts = parts or {}
+            parts[#parts + 1] = text
             if c == '"' then return table.concat(parts) end
             assert(c == '\\')
             local esc = s:sub(pos, pos)
@@ -51,7 +55,7 @@ local function decode(s)
             end
         end
     end
-    local function value(depth)
+    local function value(depth, keep_nulls)
         assert(depth <= 16)
         local c = peek()
         if c == '"' then return quoted() end
@@ -67,14 +71,16 @@ local function decode(s)
                         assert(not seen[key] and peek() == ':')
                         seen[key] = true
                         pos = pos + 1
-                        local v = value(depth + 1)
-                        if v ~= null then result[key] = v end
+                        -- Steam data with an explicit null field is not an empty catalog.
+                        local v = value(depth + 1, key == 'data')
+                        if keep_nulls or v ~= null then result[key] = v end
                     else
                         -- Keep null array slots so ipairs reaches later elements.
                         result[#result + 1] = value(depth + 1)
                     end
-                    if peek() == close then break end
-                    assert(peek() == ',')
+                    local delimiter = peek()
+                    if delimiter == close then break end
+                    assert(delimiter == ',')
                     pos = pos + 1
                 end
             end
@@ -87,6 +93,7 @@ local function decode(s)
         if token == 'null' then return null end
         if token == 'true' then return true end
         if token == 'false' then return false end
+        if #token <= 16 and token:match('^[1-9]%d*$') then return tonumber(token) end
         local mantissa = token:gsub('[eE][+-]?%d+$', '')
         assert(not mantissa:match('^%-?0%d'))
         assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
@@ -99,28 +106,55 @@ local function decode(s)
     return result
 end
 
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
+    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do
+    local c = string.char(i)
+    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
+end
+
 -- Only encode locally built objects, lists, strings, booleans and integers.
+local encoded_fields = {}
 local function encode(v)
     if v == null or v == nil then return 'null' end
     if type(v) == 'number' then return string.format('%.0f', v) end
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
     if #v > 0 or is_list(v) then
         for i, item in ipairs(v) do out[i] = encode(item) end
         return '[' .. table.concat(out, ',') .. ']'
     end
-    for k, item in pairs(v) do out[#out + 1] = encode(k) .. ':' .. encode(item) end
+    for k, item in pairs(v) do
+        -- Object keys are the plugin's fixed vocabulary, not user data.
+        encoded_fields[k] = encoded_fields[k] or encode(k) .. ':'
+        out[#out + 1] = encoded_fields[k] .. encode(item)
+    end
     table.sort(out) -- Stable field order for write identities (fixed-size objects).
     return '{' .. table.concat(out, ',') .. '}'
 end
 
-local function rpc(method, args)
-    local ok, raw = pcall(host_call, method, encode(args))
+-- Retry fingerprint, not authentication. Both products stay exact in Lua doubles.
+local function write_key(op, payload)
+    local a, b, byte_at = 0, 0, string.byte
+    for i = 1, #payload, 2 do
+        local hi, lo = byte_at(payload, i, i + 1)
+        local word = hi * 256 + (lo or 0)
+        a = (a * 65537 + word) % 4294967291
+        b = (b * 65539 + word) % 4294967279
+    end
+    return string.format('check-dlc:%s:%d:%08x%08x', op, #payload, a, b)
+end
+
+local function rpc(method, args, op)
+    local payload = encode(args)
+    if op then
+        -- Writes always have nonempty named params. Reuse the exact bytes hashed.
+        payload = '{"idempotency_key":"' .. write_key(op, payload) .. '",' .. payload:sub(2)
+    end
+    local ok, raw = pcall(host_call, method, payload)
     if not ok then return nil end
     local parsed, result = pcall(decode, raw)
     if not parsed or result == false or result == null then return nil end
@@ -144,8 +178,7 @@ function initialize() return '{"protocol":1}' end
 function shutdown() return '{"ok":true}' end
 
 local function save(key, value)
-    return rpc('kv.set', {key = key, value = value,
-        idempotency_key = 'check-dlc:kv:' .. encode({key, value})})
+    return rpc('kv.set', {key = key, value = value}, 'kv')
 end
 
 local function ui(slot, component, payload)
@@ -155,7 +188,9 @@ end
 function library_sync() return 'null' end
 
 local stores = {steam = true, gog = true, epic = true}
-local sources = {'primary_source', 'store', 'source', 'plugin_id'}
+-- The RPC envelope's plugin_id names us, not the game's provider.
+local dispatch_sources = {'primary_source', 'store', 'source'}
+local game_sources = {'primary_source', 'store', 'source', 'plugin_id'}
 local product_fields = {steam_app_id = 'steam', steam_appid = 'steam', appid = 'steam',
     gog_product_id = 'gog', gog_id = 'gog', epic_id = 'epic', store_game_id = true, external_id = true}
 
@@ -174,9 +209,20 @@ local function identify(p)
     local game = p.game or {}
     local id = p.game_id or game.id
     if not valid_id(id) or (game.id ~= nil and game.id ~= id) then return nil end
+    local records = {p, game}
+    for _, owner in ipairs({p, game}) do
+        if owner.sources ~= nil then
+            if not is_list(owner.sources) then return nil end
+            for _, source in ipairs(owner.sources) do
+                if type(source) ~= 'table' or source == null or is_list(source) then return nil end
+                if source.game_id ~= nil and source.game_id ~= id then return nil end
+                records[#records + 1] = source
+            end
+        end
+    end
     local store, product
-    for _, record in ipairs({p, game}) do
-        for _, key in ipairs(sources) do
+    for _, record in ipairs(records) do
+        for _, key in ipairs(record == p and dispatch_sources or game_sources) do
             if record[key] ~= nil then
                 if type(record[key]) ~= 'string' then return nil end
                 local name = record[key]:lower():gsub('%-library$', '')
@@ -186,7 +232,7 @@ local function identify(p)
         end
     end
     if not store then return nil end
-    for _, record in ipairs({p, game}) do
+    for _, record in ipairs(records) do
         for key, value in pairs(record) do
             local provider = product_fields[key]
             if provider then
@@ -205,8 +251,8 @@ end
 local function resolve(p)
     -- An ID-only dispatch needs a broker record. Never fill in missing or
     -- contradictory supplied provenance by silently switching stores.
-    if p.game ~= nil or not valid_id(p.game_id) then return identify(p) end
-    for _, key in ipairs(sources) do
+    if p.game ~= nil or p.sources ~= nil or not valid_id(p.game_id) then return identify(p) end
+    for _, key in ipairs(dispatch_sources) do
         if p[key] ~= nil then return identify(p) end
     end
     for key in pairs(product_fields) do
@@ -261,6 +307,7 @@ local function catalog(ref)
         end
         local app = entry.data.steam_appid
         if app ~= nil and product_id('steam', app) ~= ref.product then return nil, 'wrong_product' end
+        if next(entry.data) == nil then return setmetatable({}, array) end
         return entry.data.dlc, 'missing_catalog'
     end
     if product_id('gog', body.id) ~= ref.product then return nil, 'wrong_product' end

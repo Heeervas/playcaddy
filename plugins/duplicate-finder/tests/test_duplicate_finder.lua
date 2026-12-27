@@ -56,3 +56,10 @@ test('report rejection is not success', function()
     denied = true
     assert(decode(job_run('{"games":[]}')).error == 'cache_failed')
 end)
+
+test('JSON escapes quotes, backslashes, controls and DEL without altering UTF-8', function()
+    local text = '"\\é' .. string.char(127)
+    for i = 0, 31 do text = text .. string.char(i) end
+    local json = encode(text)
+    assert(not json:find('%c') and decode(json) == text)
+end)

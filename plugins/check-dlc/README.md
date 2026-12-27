@@ -8,13 +8,16 @@ broker lookup. Example:
 {"game":{"id":3,"primary_source":"steam-library","store_game_id":"42","installed_dlc":[11],"owned_dlc":[12,13]}}
 ```
 
-A supported, explicit source (`primary_source` or `store`, Steam/GOG/Epic with
-optional `-library`) and matching product ID are required. The numeric library
-ID is **not** a product ID. Conflicting claims fail before the HTTP request or
-cache read. Steam and GOG IDs are positive decimal; Epic also permits ASCII
-letters, `_` and `-`. No credentials, account lookup or purchase actions.
+A supported, explicit source (`primary_source`, `store` or `source`, Steam/GOG/Epic
+with optional `-library`) and matching product ID are required. `plugin_id`
+identifies a store only on a nested game or `sources[]` record, never on the
+RPC envelope. The numeric library ID is **not** a product ID. Conflicting
+claims fail before the HTTP request or cache read. Steam and GOG IDs are
+positive decimal; Epic also permits ASCII letters, `_` and `-`. No credentials,
+account lookup or purchase actions.
 
 - Steam Store `appdetails` requests only `dlc`, keyed by the requested app ID.
+  A successful response with `data: []` or `data: {}` means no DLC.
 - GOG `products/<id>?expand=downloads,related_products` checks the returned ID
   and reads `expanded_dlcs`, `dlcs` or DLC records from `related_products`.
 - Epic has no allowed catalog endpoint. Supply `available_dlc` locally on the

@@ -27,6 +27,7 @@ end)
 
 test('limit truncates results and invalidates write identity', function()
     local old = keys['related:9']
+    assert(#old:match('^game%-relations:kv:%d+:(%x+)$') == 16)
     assert(decode(job_run('{"top_n":2}')).ok and old ~= keys['related:9'])
     local section = decode(ui_resolve('{"slot":"details.game-relations","game_id":9}')).payload
     assert(section.title == 'Related Games' and #section.rows == 2)

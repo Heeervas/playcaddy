@@ -35,4 +35,8 @@ limits. Run offline from this directory as one Lua 5.1 chunk:
 cat src/main.lua tests/test_duplicate_finder.lua | lua5.1 -
 ```
 
+To test 80 duplicate pairs, evaluate `src/main.lua` plus
+`tests/stress_pairs.lua` as a separate chunk in Blood's `pkg/lua` VM
+with the limits above.
+
 MIT; see [LICENSE](LICENSE).

@@ -38,4 +38,8 @@ limits. Run offline from this directory as one Lua 5.1 chunk:
 cat src/main.lua tests/test_metadata_utilities.lua | lua5.1 -
 ```
 
+For the 80-game apply regression, evaluate `src/main.lua` plus
+`tests/stress_apply.lua` as a separate chunk in Blood's `pkg/lua` VM
+with the limits above.
+
 MIT; see [LICENSE](LICENSE).

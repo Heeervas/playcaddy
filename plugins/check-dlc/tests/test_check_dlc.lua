@@ -38,17 +38,18 @@ test('Steam intersects unique available IDs with installed and cached ownership'
         assert(ui_resolve('{"slot":"game.badges","game_id":3,' .. claims .. '}') == 'null')
     end
     local old = key
+    assert(#key:match('^check%-dlc:kv:%d+:(%x+)$') == 16)
     ownership = '{"value":null}'
     assert(decode(job_run(steam)).owned == 1 and key ~= old)
 end)
 
 test('GOG action rehydrates game by ID and filters non-DLC products', function()
-    query = '{"games":[{"id":2,"store":"steam"},{"id":3,"store":"gog","store_game_id":42,"owned_dlc":[8]}]}'
+    query = '{"games":[{"id":2,"store":"steam"},{"id":3,"sources":[{"plugin_id":"gog-library","store_game_id":42}],"owned_dlc":[8]}]}'
     response = [[{"status_code":200,"body":{"id":42,"related_products":[{"id":8,"type":"dlc"},{"id":7,"is_dlc":false}]}}]]
-    local r = decode(action_invoke('{"action":"check-dlc.check","game_id":3}'))
+    local r = decode(action_invoke('{"action":"check-dlc.check","plugin_id":"check-dlc","game_id":3}'))
     assert(r.ok and r.total == 1 and r.owned == 1)
     assert(url == 'https://api.gog.com/products/42?expand=downloads,related_products')
-    assert(decode(ui_resolve('{"slot":"details.check-dlc","game_id":3}')).payload.title == 'DLC Status')
+    assert(decode(ui_resolve('{"slot":"details.check-dlc","plugin_id":"check-dlc","game_id":3}')).payload.title == 'DLC Status')
 end)
 
 test('Epic never sends IDs to a different store', function()
@@ -92,4 +93,28 @@ test('GOG refuses unrelated product data or unclassified recommendations', funct
     assert(decode(job_run(game)).error == 'wrong_product')
     response = '{"status":200,"body":{"id":42,"related_products":[{"id":1}]}}'
     assert(decode(job_run(game)).error == 'invalid_catalog' and not status)
+end)
+
+test('dispatch plugin_id is not a source; nested plugin IDs must agree', function()
+    local p = {plugin_id = 'check-dlc', action = 'check-dlc.check', slot = 'game.badges',
+        game = {id = 3, plugin_id = 'steam-library', store_game_id = 42}}
+    assert(decode(action_invoke(encode(p))).ok)
+    assert(decode(ui_resolve(encode(p))).payload.badges[1].label == 'DLC 0/5')
+    local before = calls
+    p.game.sources = {{plugin_id = 'gog-library'}}
+    assert(decode(action_invoke(encode(p))).error == 'invalid_provenance' and calls == before)
+end)
+
+test('Steam empty filtered data caches a zero count only for successful responses', function()
+    for _, data in ipairs({'[]', '{}'}) do
+        response = '{"status":200,"body":{"42":{"success":true,"data":' .. data .. '}}}'
+        local r = decode(job_run(steam))
+        assert(r.ok and r.total == 0 and r.owned == 0 and r.unowned == 0 and status.total == 0)
+    end
+    local old = status
+    for _, entry in ipairs({'"success":false,"data":[]', '"success":true,"data":{"steam_appid":43}',
+        '"success":true,"data":{"dlc":null}', '"success":true,"data":{"dlc":false}'}) do
+        response = '{"status":200,"body":{"42":{' .. entry .. '}}}'
+        assert(not decode(job_run(steam)).ok and status == old)
+    end
 end)

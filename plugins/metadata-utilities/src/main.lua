@@ -14,10 +14,12 @@ end
 
 local function decode(s)
     assert(type(s) == 'string' and #s <= 65536)
-    local pos = 1
+    local pos, sub, find = 1, string.sub, string.find
     local function peek()
-        pos = s:find('[^ \r\n\t]', pos) or #s + 1
-        return s:sub(pos, pos)
+        local c = sub(s, pos, pos)
+        if c > ' ' then return c end
+        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
+        return sub(s, pos, pos)
     end
     local function hex()
         local h = s:match('^%x%x%x%x', pos)
@@ -25,13 +27,15 @@ local function decode(s)
         return tonumber(assert(h), 16)
     end
     local function quoted()
-        local parts = {}
+        local parts
         pos = pos + 1
         while true do
-            local stop = assert(s:find('["\\%c]', pos))
-            parts[#parts + 1] = s:sub(pos, stop - 1)
+            local stop = assert(find(s, '["\\%c]', pos))
+            local text, c = sub(s, pos, stop - 1), sub(s, stop, stop)
             pos = stop + 1
-            local c = s:sub(stop, stop)
+            if not parts and c == '"' then return text end
+            parts = parts or {}
+            parts[#parts + 1] = text
             if c == '"' then return table.concat(parts) end
             assert(c == '\\')
             local esc = s:sub(pos, pos)
@@ -74,8 +78,9 @@ local function decode(s)
                         -- Keep null array slots so ipairs reaches later elements.
                         result[#result + 1] = value(depth + 1)
                     end
-                    if peek() == close then break end
-                    assert(peek() == ',')
+                    local delimiter = peek()
+                    if delimiter == close then break end
+                    assert(delimiter == ',')
                     pos = pos + 1
                 end
             end
@@ -88,6 +93,7 @@ local function decode(s)
         if token == 'null' then return null end
         if token == 'true' then return true end
         if token == 'false' then return false end
+        if #token <= 16 and token:match('^[1-9]%d*$') then return tonumber(token) end
         local mantissa = token:gsub('[eE][+-]?%d+$', '')
         assert(not mantissa:match('^%-?0%d'))
         assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
@@ -100,28 +106,55 @@ local function decode(s)
     return result
 end
 
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
+    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do
+    local c = string.char(i)
+    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
+end
+
 -- Only encode locally built objects, lists, strings, booleans and integers.
+local encoded_fields = {}
 local function encode(v)
     if v == null or v == nil then return 'null' end
     if type(v) == 'number' then return string.format('%.0f', v) end
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
     if #v > 0 or is_list(v) then
         for i, item in ipairs(v) do out[i] = encode(item) end
         return '[' .. table.concat(out, ',') .. ']'
     end
-    for k, item in pairs(v) do out[#out + 1] = encode(k) .. ':' .. encode(item) end
+    for k, item in pairs(v) do
+        -- Object keys are the plugin's fixed vocabulary, not user data.
+        encoded_fields[k] = encoded_fields[k] or encode(k) .. ':'
+        out[#out + 1] = encoded_fields[k] .. encode(item)
+    end
     table.sort(out) -- Stable field order for write identities (fixed-size objects).
     return '{' .. table.concat(out, ',') .. '}'
 end
 
-local function rpc(method, args)
-    local ok, raw = pcall(host_call, method, encode(args))
+-- Retry fingerprint, not authentication. Both products stay exact in Lua doubles.
+local function write_key(op, payload)
+    local a, b, byte_at = 0, 0, string.byte
+    for i = 1, #payload, 2 do
+        local hi, lo = byte_at(payload, i, i + 1)
+        local word = hi * 256 + (lo or 0)
+        a = (a * 65537 + word) % 4294967291
+        b = (b * 65539 + word) % 4294967279
+    end
+    return string.format('metadata-utilities:%s:%d:%08x%08x', op, #payload, a, b)
+end
+
+local function rpc(method, args, op)
+    local payload = encode(args)
+    if op then
+        -- Writes always have nonempty named params. Reuse the exact bytes hashed.
+        payload = '{"idempotency_key":"' .. write_key(op, payload) .. '",' .. payload:sub(2)
+    end
+    local ok, raw = pcall(host_call, method, payload)
     if not ok then return nil end
     local parsed, result = pcall(decode, raw)
     if not parsed or result == false or result == null then return nil end
@@ -141,8 +174,7 @@ function initialize() return '{"protocol":1}' end
 function shutdown() return '{"ok":true}' end
 
 local function save(key, value)
-    return rpc('kv.set', {key = key, value = value,
-        idempotency_key = 'metadata-utilities:kv:' .. encode({key, value})})
+    return rpc('kv.set', {key = key, value = value}, 'kv')
 end
 
 local function ui(slot, component, payload)
@@ -155,7 +187,7 @@ local function snapshot(p)
     if p.has_more or p.truncated then return nil, 'partial_snapshot' end
     local result = p
     if p.games == nil then
-        result = rpc('games.query', {include_hidden = true, hide_secondary_duplicates = false})
+        result = rpc('games.query', {game_id = p.game_id, include_hidden = true, hide_secondary_duplicates = false})
     end
     if type(result) ~= 'table' or not is_list(result.games) then return nil, 'invalid_snapshot' end
     if result.has_more or result.truncated then return nil, 'partial_snapshot' end
@@ -292,8 +324,7 @@ local function run(p, apply)
         for first = 1, #patches, 8 do
             local batch = {}
             for i = first, math.min(first + 7, #patches) do batch[#batch + 1] = patches[i] end
-            local result = rpc('games.propose', {games = batch,
-                idempotency_key = 'metadata-utilities:propose:' .. encode(batch)})
+            local result = rpc('games.propose', {games = batch}, 'propose')
             if not result then
                 return encode({ok = false, error = 'proposal_failed', proposed = first - 1})
             end
