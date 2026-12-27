@@ -1,0 +1,208 @@
+namespace playcaddy.gui
+
+priv fn primary(mut live: Live, id: i64) {
+    if live.state.nav.selected_id != .Some(id) { return }
+    if fullscreen(live) { live.full.activate_game_primary(id) }
+    else if live.state.playing_game_id == .Some(id) { live.resume = true }
+    else if live.state.playing_game_id.is_none() { live.desktop.press_primary() }
+}
+
+priv fn pick(mut live: Live, id: i64, context: bool, now: u64) {
+    let double = !context && live.state.nav.selected_id == .Some(id) && live.last_click is .Some(pair)
+        && pair.0 == id && now >= pair.1 && now - pair.1 <= 420
+    if fullscreen(live) {
+        if !live.full.nav.select_id(id) { return }
+        if context { live.full.open_game_detail(id, now) }
+        else { live.full.tick(now) }
+    } else {
+        if !live.desktop.select_game(id) { return }
+        if context {
+            live.cursor = 0
+            live.desktop.open_context_actions()
+        }
+    }
+    project(mut live)
+    live.last_click = if double || context { .None } else { .Some((id, now)) }
+    if double { primary(mut live, id) }
+}
+
+priv fn panel_click(mut live: Live, msg: playcaddy.renderer.RendererMsg, now: u64) {
+    let .Some(panel) = active_panel(live) else { return }
+    if msg is .Nav(.PageUp) | .Nav(.PageDown) {
+        let key: ui.KeyIn = if msg == .Nav(.PageUp) { .Up } else { .Down }
+        key_press(mut live, key, ui.Mods {}, now)
+        return
+    }
+    if fullscreen(live) {
+        let .PanelRow(index) = msg else { return }
+        if index >= panel.rows.len() { return }
+        let dir: playcaddy.navigation.Direction = if index > panel.cursor { .Down } else { .Up }
+        for i in std.num.min(index, panel.cursor)..std.num.max(index, panel.cursor) {
+            live.full.dispatch_action(.Move(dir), now)
+        }
+        if live.full.screen != .FilterDrawer || index != 0 { live.full.dispatch_action(.Activate, now) }
+        project(mut live)
+        return
+    }
+    let editor = live.desktop.overlay == .Some(.ThemeEditor)
+    let settings = live.desktop.overlay == .Some(.Settings)
+    let key: ui.KeyIn = match msg {
+        .PanelRow(i) if i < panel.rows.len() => {
+            live.cursor = i
+            .Enter
+        },
+        .Adjust(i, plus) if i < panel.rows.len() => {
+            live.cursor = i
+            if plus { .Right } else { .Left }
+        },
+        .EditorTab(i) if editor => {
+            let tabs = playcaddy.theme_editor.all_editor_tabs()
+            if i < tabs.len() {
+                live.editor.select_tab(tabs[i])
+                live.cursor = 0
+                live.state.frame.mark_dirty()
+            }
+            return
+        },
+        .Undo if editor || settings => .Char('z'),
+        .Redo if editor || settings => .Char('y'),
+        .Reset if editor => {
+            live.editor.reset_all_to_theme()
+            set_profile(mut live, .Desktop)
+            project(mut live)
+            return
+        },
+        .Reset if live.desktop.overlay == .Some(.Settings) => .Delete,
+        _ => return,
+    }
+    key_press(mut live, key, ui.Mods {}, now)
+}
+
+priv fn dispatch_click(mut live: Live, msg: playcaddy.renderer.RendererMsg, now: u64) {
+    if !live.focused { return }
+    if !(msg is .SelectGame(_)) { live.last_click = .None }
+    if msg == .Dismiss {
+        live.message = ""
+        live.state.frame.mark_dirty()
+        return
+    }
+    if msg is .Nav(.Back) {
+        if fullscreen(live) && live.full.screen == .HomeHub {
+            live.full.open_library_strip(now)
+            project(mut live)
+        } else { key_press(mut live, .Escape, ui.Mods {}, now) }
+        return
+    }
+    if live.state.nav.activity_open {
+        if msg == .ToggleActivityDrawer { key_press(mut live, .Escape, ui.Mods {}, now) }
+        return
+    }
+    let fs = fullscreen(live)
+    if live.desktop.overlay.is_some() || (fs && live.full.screen != .LibraryStrip) {
+        panel_click(mut live, msg, now)
+        return
+    }
+    if fs && !live.full.accepts_input() && !(msg is .Primary(_) | .ToggleFullscreen) { return }
+    match msg {
+        .SelectGame(id) => return pick(mut live, id, false, now),
+        .Context(id) => return pick(mut live, id, true, now),
+        .Primary(id) => primary(mut live, id),
+        .Favorite(id) if live.state.nav.selected_id == .Some(id) => {
+            if fs { live.full.dispatch_action(.ToggleFavorite, now) } else { live.desktop.toggle_favorite() }
+        },
+        .Inspect(id) if live.state.nav.selected_id == .Some(id) => {
+            if fs { live.full.open_game_detail(id, now) } else { choose_view(mut live, .Details) }
+        },
+        .View(mode) if !fs => choose_view(mut live, mode),
+        .Tab(index) if !fs && index < 4 => {
+            live.state.chrome.tab = index
+            live.desktop.toolbar.search_focused = false
+            let _ = live.desktop.nav.dispatch(.Focus(.Details))
+        },
+        .Search if !fs => live.desktop.focus_search(),
+        .ClearSearch if !fs => {
+            live.desktop.set_query("")
+            live.desktop.focus_search()
+        },
+        .Filter(index) => choose_filter(mut live, index),
+        .Filters if fs => live.full.open_filter_drawer(),
+        .Theme if !fs => return key_press(mut live, .Char('t'), ui.Mods { ctrl: true }, now),
+        .Settings if !fs => return key_press(mut live, .Char(','), ui.Mods { ctrl: true }, now),
+        .ToggleFullscreen => return key_press(mut live, .F(11), ui.Mods {}, now),
+        .ToggleActivityDrawer => return key_press(mut live, .Char('j'), ui.Mods { ctrl: true }, now),
+        .ToggleDetails => return key_press(mut live, .Char('d'), ui.Mods { ctrl: true }, now),
+        .InvokePluginAction { plugin_id, action_id } if !fs => {
+            live.pending.push(.Invoke { plugin: plugin_id.clone(), action: action_id.clone(), game: live.state.nav.selected_id })
+        },
+        _ => return,
+    }
+    project(mut live)
+}
+
+// False delegates to the native v.scroll under the pointer. Virtualized
+// collections instead move in whole pitches, never through partial columns.
+priv fn wheel(mut live: Live, forward: bool, now: u64) -> bool {
+    live.last_click = .None
+    let fs = fullscreen(live)
+    if live.state.nav.activity_open { return true }
+    if fs && live.full.screen == .GameDetail { return false }
+    if live.desktop.overlay.is_some() || (fs && live.full.screen != .LibraryStrip) {
+        key_press(mut live, if forward { .Down } else { .Up }, ui.Mods {}, now)
+        return true
+    }
+    let sol = live.state.nav.layout
+    if fs {
+        if !live.full.accepts_input() { return true }
+        let pitch = live.full.nav.line_pitch()
+        let offset = live.full.nav.scroll_offset_px
+        live.full.dispatch_action(.Move(if forward { .Right } else { .Left }), now)
+        live.full.nav.set_scroll_px(if forward { offset + pitch } else { offset - pitch })
+    } else {
+        if live.pointer_x < sol.sidebar_width || live.pointer_x >= sol.sidebar_width + sol.grid_width || sol.details == .Dedicated { return false }
+        let shift = if live.desktop.nav.collection_layout == .List { 3.0f32 } else { 1.0 }
+        let next = live.desktop.nav.scroll_offset_px + live.desktop.nav.line_pitch() * (if forward { shift } else { -shift })
+        live.desktop.nav.set_scroll_px(next)
+    }
+    project(mut live)
+    true
+}
+
+priv fn gamepad_input(mut live: Live, bits: u64, now: u64) {
+    let pad = playcaddy.navigation.GamepadState {
+        dpad_up: bits & 1 != 0, dpad_down: bits & 2 != 0, dpad_left: bits & 4 != 0, dpad_right: bits & 8 != 0,
+        start: bits & 16 != 0, back: bits & 32 != 0, lb: bits & 256 != 0, rb: bits & 512 != 0,
+        a: bits & 4096 != 0, b: bits & 8192 != 0, x: bits & 16384 != 0, y: bits & 32768 != 0,
+        lx: (bits >> 16).to_i16().to_f32() / 32768.0, ly: (bits >> 32).to_i16().to_f32() / 32768.0,
+    }
+    let actions = live.pad.poll(pad, now)
+    if live.wait_neutral {
+        if bits & 65535 == 0 && std.f32.abs(pad.lx) < 0.3 && std.f32.abs(pad.ly) < 0.3 { live.wait_neutral = false }
+        return
+    }
+    for action in actions {
+        if action == .Back { dispatch_click(mut live, .Nav(.Back), now) }
+        else if fullscreen(live) {
+            if live.full.screen == .LibraryStrip && !live.full.activity.is_open() && action == .Activate {
+                if live.full.nav.selected_id is .Some(id) { primary(mut live, id) }
+            } else if live.full.screen == .LibraryStrip && !live.full.activity.is_open() && action == .ContextMenu {
+                if live.full.nav.selected_id is .Some(id) { dispatch_click(mut live, .Inspect(id), now) }
+            } else if live.full.screen == .LibraryStrip && action == .ToggleFavorite {
+                dispatch_click(mut live, .Filters, now)
+            } else {
+                live.full.dispatch_action(action, now)
+                project(mut live)
+            }
+        } else {
+            match action {
+                .Move(dir) => key_press(mut live, match dir { .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down }, ui.Mods {}, now),
+                .Activate => key_press(mut live, .Enter, ui.Mods {}, now),
+                .ShoulderNext | .ShoulderPrev => key_press(mut live, .Tab, ui.Mods { shift: action == .ShoulderPrev }, now),
+                .ToggleDetails => key_press(mut live, .F(11), ui.Mods {}, now),
+                _ => {
+                    live.desktop.handle_action(action)
+                    project(mut live)
+                },
+            }
+        }
+    }
+}
