@@ -29,4 +29,5 @@ artworks costs about 634,000, with the API key in the request or in `kv`. A
 ## Tests
 `tests/test_steamgriddb.lua` holds the unit tests and `tests/stress.lua` the largest
 cases. From the repository root, `python3 tasks/wave-7/plugin_lua_tests.py` runs both
-under the host's limits, and `--measure` prints the numbers above.
+natively under the host's limits (set `BLOOD_CC` to a clang), and `--measure` prints
+the numbers above.

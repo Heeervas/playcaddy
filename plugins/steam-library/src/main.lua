@@ -3,12 +3,12 @@
 
 local PLUGIN_ID = "steam-library"
 local MAX_VDF_DEPTH = 32
--- One sync is one call of 10 million Lua steps, enough for 1,700 owned games.
--- An installed game costs as much as seven, because its manifest is read too.
--- A larger library is refused with an error instead of aborting halfway.
-local MAX_TITLES = 1700
-local TITLES_PER_MANIFEST = 7
-local MAX_TITLE_BYTES = 470 -- One game in the reply, with a long name.
+-- One sync is one call, and the host allows it 10 million Lua steps. A library that
+-- needs more is refused with an error instead of aborting halfway. The rates are
+-- measured (README, Limits): steps per byte read, for everything done with a title.
+local SYNC_STEPS = 9800000
+local MANIFEST_STEPS = 35
+local OWNED_STEPS = 14
 
 local ALLOWED_MEDIA_HOSTS = {
     ["store.steampowered.com"] = true,
@@ -299,12 +299,11 @@ local function decode_http(raw, keep)
 end
 
 local ESCAPE = { ['"'] = '\\"', ['\\'] = '\\\\', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
+setmetatable(ESCAPE, { __index = function(_, c) return string.format('\\u%04x', byte(c)) end })
 
 local function json_string(text)
-    if find(text, '"', 1, true) or find(text, '\\', 1, true) or not find(text, '^%C*$') then
-        text = text:gsub('["\\%c]', function(c)
-            return ESCAPE[c] or string.format('\\u%04x', byte(c))
-        end)
+    if not find(text, '^[^"\\%c]*$') then
+        text = text:gsub('["\\%c]', ESCAPE)
     end
     return '"' .. text .. '"'
 end
@@ -893,7 +892,7 @@ local function collect_local_games(params, cfg, warnings)
     local folders = {}
     local had_local_source = false
     local had_local_error = false
-    local installed = 0
+    local steps_left = SYNC_STEPS
 
     -- Allow direct VDF payload in params (useful for snapshots/tests) or read via fs.read:steam
     local vdf_text = params.libraryfolders_vdf
@@ -1005,11 +1004,10 @@ local function collect_local_games(params, cfg, warnings)
         end
 
         for j = 1, #appids_to_read do
-            if STATE.cancelled or installed * TITLES_PER_MANIFEST > MAX_TITLES then
+            if STATE.cancelled or steps_left < 0 then
                 had_local_error = true
                 break
             end
-            installed = installed + 1
             local appid = appids_to_read[j]
             if by_appid[appid] == nil then
                 local acf_path = join_path(steamapps_dir, "appmanifest_" .. appid .. ".acf")
@@ -1022,6 +1020,7 @@ local function collect_local_games(params, cfg, warnings)
                     had_local_error = true
                     warnings[#warnings + 1] = "appmanifest_" .. appid .. ".acf read failed: " .. tostring(rerr or (type(res) == "table" and res.error) or "empty content")
                 else
+                    steps_left = steps_left - #res.content * MANIFEST_STEPS
                     local parsed, perr = parse_appmanifest_acf(res.content, folder.path)
                     if perr then
                         had_local_error = true
@@ -1035,11 +1034,10 @@ local function collect_local_games(params, cfg, warnings)
     end
 
     local local_scan_clean = had_local_source and (not had_local_error) and (not STATE.cancelled)
-    return by_appid, local_scan_clean, MAX_TITLES - installed * TITLES_PER_MANIFEST
+    return by_appid, local_scan_clean, steps_left
 end
 
--- `room`: how many owned games this sync still has steps for.
-local function collect_web_games(params, cfg, room, warnings, errors)
+local function collect_web_games(params, cfg, steps_left, warnings, errors)
     local doc, err
     if type(params.owned_games_json) == 'string' then
         doc, err = json_decode(params.owned_games_json, OWNED_KEEP)
@@ -1047,7 +1045,7 @@ local function collect_web_games(params, cfg, room, warnings, errors)
         local reply
         reply, err = http_get('https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key=' .. cfg.api_key
             .. '&steamid=' .. cfg.steam_id .. '&include_appinfo=1&include_played_free_games='
-            .. (cfg.include_free_games and '1' or '0') .. '&format=json', OWNED_KEEP, room * MAX_TITLE_BYTES)
+            .. (cfg.include_free_games and '1' or '0') .. '&format=json', OWNED_KEEP, floor(steps_left / OWNED_STEPS))
         if not reply then
             errors[#errors + 1] = 'Steam Web API request failed: ' .. err
             return {}
@@ -1065,9 +1063,6 @@ local function collect_web_games(params, cfg, room, warnings, errors)
     end
     if err then
         warnings[#warnings + 1] = 'GetOwnedGames parse failed: ' .. err
-    elseif #games > room then
-        errors[#errors + 1] = 'the library is too large to sync (' .. #games .. ' owned games, limit ' .. room .. ')'
-        return {}
     end
     return games or {}
 end
@@ -1158,18 +1153,18 @@ local function run_sync(params)
     local warnings, errors = json_array(), json_array()
     report_progress(0, 100, 'running', 'Starting Steam library sync')
 
-    local by_appid, scan_clean, room = {}, false, MAX_TITLES
+    local by_appid, scan_clean, steps_left = {}, false, SYNC_STEPS
     if cfg.scan_local then
-        by_appid, scan_clean, room = collect_local_games(params, cfg, warnings)
-        if room < 0 then
-            errors[#errors + 1] = 'too many installed games to sync (limit ' .. floor(MAX_TITLES / TITLES_PER_MANIFEST) .. ')'
+        by_appid, scan_clean, steps_left = collect_local_games(params, cfg, warnings)
+        if steps_left < 0 then
+            errors[#errors + 1] = 'too many installed games to sync'
             by_appid = {}
         end
     end
     local web = {}
-    if cfg.sync_web_api and room >= 0 and not STATE.cancelled then
+    if cfg.sync_web_api and steps_left >= 0 and not STATE.cancelled then
         report_progress(30, 100, 'running', 'Fetching Steam Web API owned games')
-        web = collect_web_games(params, cfg, room, warnings, errors)
+        web = collect_web_games(params, cfg, steps_left, warnings, errors)
     end
     local games = merge_games(web, by_appid)
 

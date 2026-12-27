@@ -291,12 +291,11 @@ local function decode_http(raw, keep)
 end
 
 local ESCAPE = { ['"'] = '\\"', ['\\'] = '\\\\', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
+setmetatable(ESCAPE, { __index = function(_, c) return string.format('\\u%04x', byte(c)) end })
 
 local function json_string(text)
-    if find(text, '"', 1, true) or find(text, '\\', 1, true) or not find(text, '^%C*$') then
-        text = text:gsub('["\\%c]', function(c)
-            return ESCAPE[c] or string.format('\\u%04x', byte(c))
-        end)
+    if not find(text, '^[^"\\%c]*$') then
+        text = text:gsub('["\\%c]', ESCAPE)
     end
     return '"' .. text .. '"'
 end

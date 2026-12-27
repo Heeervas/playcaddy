@@ -1,9 +1,10 @@
 """Run the Steam plugins' Lua tests in Blood's pkg/lua under the real host limits.
 
+    export BLOOD_CC=/path/to/clang
     python3 tasks/wave-7/plugin_lua_tests.py            unit tests and largest cases
-    python3 tasks/wave-7/plugin_lua_tests.py --measure  what each case needs
+    python3 tasks/wave-7/plugin_lua_tests.py --measure  what each case needs, as failed asserts
 
-Set BLOOD_CC to a clang to run natively, which is much faster. Works on a temporary
+Runs natively: these cases are too large for Blood's own VM engine. Works on a temporary
 copy, because pkg/lua is only reachable from core/plugins, and takes the
 shared suite lock, so only one `blood` runs at a time.
 """
@@ -22,11 +23,14 @@ UNIT = {"steam-library": "test_steam_library.lua", "steamgriddb": "test_steamgri
 CASES = {
     "20 installed and 68 owned": ("steam-library", "20, 68"),
     "100 installed and 1000 owned": ("steam-library", "100, 1000"),
-    "1700 owned": ("steam-library", "0, 1700"),
-    "242 installed": ("steam-library", "242, 0"),
+    "1670 owned": ("steam-library", "0, 1670"),
+    "270 installed": ("steam-library", "270, 0"),
     "three full artwork lists": ("steamgriddb", "1"),
     "batch of 12 games": ("steamgriddb", "12"),
 }
+# Fixtures and unit tests may spend more than one plugin call; the cases may not.
+WIDE = "    h.vm.set_limits(lua.Limits { max_steps: 262_144_000, max_mem_bytes: 262_144_000, max_depth: 64 })\n"
+HOST = "    h.vm.set_limits(lua.Limits { max_steps: MAX_CALL_STEPS, max_mem_bytes: 16_777_216, max_depth: 64 })\n"
 HELPERS = """namespace playcaddy.plugins
 priv fn failure(result: Result<lua.Value, lua.Error>) -> str {
     match result { .Ok(_) => "", .Err(e) => e.message.clone() }
@@ -63,7 +67,7 @@ def test(name, plugin, script, body):
     return f'''test "steam {name}" {{
     let manifest = parse_manifest({lua((path / "plugin.toml").read_text())})?
     let h = open_host(manifest, {lua((path / "src/main.lua").read_text())}, MAX_CALL_STEPS)?
-    let loaded = failure(try h.vm.eval({lua((path / "tests" / script).read_text())}))
+{WIDE}    let loaded = failure(try h.vm.eval({lua((path / "tests" / script).read_text())}))
     assert loaded == ""
 {body}}}
 '''
@@ -72,7 +76,6 @@ def test(name, plugin, script, body):
 def case(name, measure):
     plugin, arguments = CASES[name]
     body = f'''    let _ = h.vm.eval("function prepare() SIZE = tostring(stress_prepare({arguments})) end")?
-    h.vm.set_limits(lua.Limits {{ max_steps: 262_144_000, max_mem_bytes: 262_144_000, max_depth: 64 }})
     assert outcome(mut h, "prepare") == ""
 '''
     if measure:
@@ -82,9 +85,7 @@ def case(name, measure):
     assert "reply $size bytes, $steps thousand steps, $memory KB" == ""
 '''
     else:
-        body += '''    h.vm.set_limits(lua.Limits { max_steps: MAX_CALL_STEPS, max_mem_bytes: 16_777_216, max_depth: 64 })
-    assert outcome(mut h, "stress_run") == ""
-'''
+        body += HOST + '    assert outcome(mut h, "stress_run") == ""\n'
     return test("limits " + name, plugin, "stress.lua", body)
 
 
@@ -94,8 +95,9 @@ def main():
     if not measure:
         tests += [test("unit " + plugin, plugin, script, "") for plugin, script in UNIT.items()]
         tests.append(test("endless script stops", "steam-library", "stress.lua",
-                          '    assert outcome(mut h, "stress_endless") == "script exceeded maximum execution steps"\n'))
-    engine = "native" if os.environ.get("BLOOD_CC") else "vm"
+                          HOST + '    assert outcome(mut h, "stress_endless") == "script exceeded maximum execution steps"\n'))
+    if not os.environ.get("BLOOD_CC"):
+        sys.exit("set BLOOD_CC to a clang")
     with tempfile.TemporaryDirectory(prefix="playcaddy-lua-") as copy, open(STORES / "suite.lock", "w") as lock:
         for name in ("core", "ui", "tests"):
             shutil.copytree(ROOT / name, pathlib.Path(copy, name))
@@ -104,8 +106,8 @@ def main():
         pathlib.Path(copy, "core/plugins/steam_lua_tests.blood").write_text(HELPERS + "".join(tests))
         fcntl.flock(lock, fcntl.LOCK_EX)
         return subprocess.run(
-            [os.path.expanduser("~/.local/blood/blood"), "--db", str(STORES / f"steam-lua-{engine}"), "test",
-             "core/plugins", "-k", "steam ", "--engine", engine, "--timeout", "280"],
+            [os.path.expanduser("~/.local/blood/blood"), "--db", str(STORES / "steam-lua-native"), "test",
+             "core/plugins", "-k", "steam ", "--engine", "native", "--timeout", "280"],
             cwd=copy).returncode
 
 

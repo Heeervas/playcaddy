@@ -243,28 +243,15 @@ do
             local res = sync(body)
             check(#proposals == 0 and #res.warnings == 1, "a malformed reply proposes nothing: " .. body)
         end
-        local many = {}
-        for i = 1, 1701 do
-            many[i] = '{\\"appid\\":' .. i .. '}'
-        end
-        many = '{"status":200,"body":"{\\"response\\":{\\"games\\":[' .. table.concat(many, ",") .. ']}}"}'
-        for _, reply in ipairs({ many, string.rep("x", 800000) }) do
-            host_call = function(method)
-                check(method ~= "games.propose", "a library beyond the limit proposes nothing")
-                return method == "http.request" and reply or "null"
+        for method, message in pairs({ ["http.request"] = "too large to sync", ["fs.read"] = "too many installed" }) do
+            host_call = function(called)
+                check(called ~= "games.propose", "a library beyond the limit proposes nothing")
+                return called == method and '{"content":"' .. string.rep("x", 700001) .. '"}' or "null"
             end
-            local res = M.json_decode(library_sync(
-                '{"scan_local":false,"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef"}'))
-            check(res.ok == false and string.find(res.errors[1], "too large", 1, true), "and says so")
+            local res = M.json_decode(library_sync('{"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef",'
+                .. '"libraryfolders_vdf":"\\"libraryfolders\\" { \\"0\\" { \\"path\\" \\"C:\\" \\"apps\\" { \\"1\\" \\"1\\" } } }"}'))
+            check(res.ok == false and string.find(res.errors[1], message, 1, true), "a library beyond the limit is a visible error")
         end
-        local apps = {}
-        for i = 1, 243 do
-            apps[i] = '"' .. i .. '" "1"'
-        end
-        local res = M.json_decode(library_sync(M.json_encode({
-            libraryfolders_vdf = '"libraryfolders" { "0" { "path" "C:\\\\Steam" "apps" { ' .. table.concat(apps, " ") .. " } } }",
-        })))
-        check(res.ok == false and string.find(res.errors[1], "too many installed", 1, true), "too many manifests is one too")
     end)
 end
 

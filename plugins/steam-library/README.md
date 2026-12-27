@@ -24,19 +24,20 @@ proposes every changed title. The host allows 10,000,000 Lua steps and 16 MiB pe
 | Installed + owned | Reply | Steps | Memory |
 | --- | --- | --- | --- |
 | 20 + 68 | 28 KB | 1.12 million | 1.0 MB |
-| 100 + 1,000 | 416 KB | 9.23 million | 8.1 MB |
-| 0 + 1,700 | 709 KB | 9.57 million | 10.2 MB |
-| 242 + 0 | - | 8.49 million | 4.9 MB |
+| 100 + 1,000 | 416 KB | 9.34 million | 8.1 MB |
+| 0 + 1,670 | 697 KB | 9.57 million | 9.7 MB |
+| 270 + 0 | - | 9.39 million | 5.4 MB |
 
-- The limit is 1,700 titles, and each installed game counts as seven more because
-  its manifest is read too. That leaves room for 1,000 owned games beside 100
-  installed ones. A larger library is refused with an error and nothing is synced
-  from the web reply. Steps set this limit; one message (1 MiB) would hold about
-  2,500 games, and memory about 2,700.
+- Steps set the limit, not the 1 MiB message or the memory: a sync may read 9.8
+  million steps' worth, at 35 steps per manifest byte and 14 per byte of the owned
+  games. That is 700,000 bytes of owned games (about 1,670) with nothing installed,
+  or about 1,070 beside 100 installed ones. A larger library is refused with an
+  error. Titles in the table are long and quoted; ordinary ones cost a quarter less.
 - `games.propose` requests are written out by hand because of memory: through
   `json_encode` they need about 20 KB per title.
 
 ## Tests
 `tests/test_steam_library.lua` holds the unit tests and `tests/stress.lua` the largest
 cases. From the repository root, `python3 tasks/wave-7/plugin_lua_tests.py` runs both
-under the host's limits, and `--measure` prints the numbers above.
+natively under the host's limits (set `BLOOD_CC` to a clang), and `--measure` prints
+the numbers above.
