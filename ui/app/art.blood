@@ -108,15 +108,40 @@ priv fn prepare_backdrop(mut state: playcaddy.renderer.RendererState, mut sh: ui
     let _ = state.backdrop.mark_prepare_failed(id, path, blur, .Some(id), path, blur, "Unavailable backdrop", mut sh)
 }
 
+priv fn texture_bytes(key: i64) -> u64 {
+    let (w, h) = playcaddy.renderer.texture_size(key)
+    w.to_u64() * h.to_u64() * 4
+}
+
+// Whether one more picture fits, evicting only what is no longer on screen.
+priv fn has_room(state: playcaddy.renderer.RendererState, art: ArtState, key: i64) -> bool {
+    if oldest_cover(art, art.turn).is_some() { return true }
+    let bytes = texture_bytes(key)
+    for held in state.cover_textures.keys() { bytes += texture_bytes(held) }
+    state.cover_textures.len() < COVER_LIMIT && bytes <= ART_BYTES
+}
+
+priv fn hero_wanted(live: Live, id: i64) -> bool {
+    if live.state.hero_subject() is .Some((wanted, _)) { wanted == id } else { false }
+}
+
 // One outstanding image per window; no filesystem capability on the live path.
 priv fn request_art(mut live: Live, work: std.sync.Channel<Work>, now: u64) {
+    let wants: Vec<ArtWant> = []
+    let lounge = !fullscreen(live) && live.state.chrome.page == .Hub
+    if fullscreen(live) { aura_art(live, mut wants) }
+    else if lounge { hub_art(live, mut wants) }
+    else if live.state.chrome.view == .Details { library_art(live.state, mut wants) }
+    else { posters_art(live, mut wants) }
+    if live.desktop.overlay.is_some() { drawer_art(live, mut wants) }
+    // Even while a picture is on its way: what is on screen now is what must not be evicted.
+    let next = next_want(live.state, mut live.art, wants, now)
     if live.loading { return }
     if live.art.selection != live.state.nav.selected_id {
         live.art.selection = live.state.nav.selected_id
         live.art.selected_at = now
     }
     let settled = now - live.art.selected_at >= SETTLE_NS
-    let lounge = !fullscreen(live) && live.state.chrome.page == .Hub
     // Art for the open game comes before the list's thumbnails, once the cursor rests.
     if settled && live.state.hero_subject() is .Some((id, cover)) && request_hero(mut live, id, cover, work) { return }
     let ambient = !lounge && (fullscreen(live) || live.state.chrome.view != .Details)
@@ -127,13 +152,7 @@ priv fn request_art(mut live: Live, work: std.sync.Channel<Work>, now: u64) {
             return
         }
     }
-    let wants: Vec<ArtWant> = []
-    if fullscreen(live) { aura_art(live, mut wants) }
-    else if lounge { hub_art(live, mut wants) }
-    else if live.state.chrome.view == .Details { library_art(live.state, mut wants) }
-    else { posters_art(live, mut wants) }
-    if live.desktop.overlay.is_some() { drawer_art(live, mut wants) }
-    if next_want(live.state, mut live.art, wants, now) is .Some(i) {
+    if next is .Some(i) && has_room(live.state, live.art, wants[i].key) {
         live.loading = work.try_send(.Cover { id: wants[i].key, path: wants[i].path.clone() }).is_ok()
     }
 }
@@ -161,17 +180,13 @@ priv fn upload_cover(mut state: playcaddy.renderer.RendererState, mut art: ArtSt
         return
     }
     let bytes: u64 = pixels.len()
-    for key in state.cover_textures.keys() {
-        let (w, h) = playcaddy.renderer.texture_size(key)
-        bytes += w.to_u64() * h.to_u64() * 4
-    }
+    for key in state.cover_textures.keys() { bytes += texture_bytes(key) }
     while state.cover_textures.len() >= COVER_LIMIT || bytes > ART_BYTES {
         // Never evict what is on screen: a view larger than the budget leaves the rest without art.
         let .Some(victim) = oldest_cover(art, art.turn) else { return }
         let _ = art.last_used.remove(victim)
         if state.cover_textures.remove(victim) is .Some(old) { sh.release_image(old) }
-        let (w, h) = playcaddy.renderer.texture_size(victim)
-        bytes = bytes.saturating_sub(w.to_u64() * h.to_u64() * 4)
+        bytes = bytes.saturating_sub(texture_bytes(victim))
     }
     let (w, h) = playcaddy.renderer.texture_size(id)
     let texture = sh.upload_image(pixels, w.to_u64(), h.to_u64())
