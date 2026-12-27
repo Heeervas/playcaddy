@@ -1,0 +1,407 @@
+using System.Text.Json.Nodes;
+using Microsoft.Data.Sqlite;
+
+namespace PlayCaddy.Import;
+
+/// <summary>Creates the PlayCaddy database when needed and upserts one import in a single transaction.</summary>
+public sealed class PlayCaddyWriter
+{
+    public const string Origin = "playnite";
+    private const long SchemaVersion = 1;
+
+    private readonly SqliteConnection connection;
+    private readonly SqliteTransaction transaction;
+    private readonly ImportData data;
+    private readonly long runId;
+
+    private PlayCaddyWriter(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        ImportData data,
+        ImportOptions options)
+    {
+        this.connection = connection;
+        this.transaction = transaction;
+        this.data = data;
+
+        using Statement insertRun = Prepare(
+            "INSERT INTO import_runs (started_at, source_path, mode, status) "
+            + "VALUES ($1, $2, $3, 'written') RETURNING id");
+        runId = insertRun.RunForId(
+            JsonFields.ToIso(DateTime.UtcNow),
+            options.SourceDirectory,
+            options.Mode.ToString().ToLowerInvariant());
+    }
+
+    public static SqliteConnection Open(string databasePath)
+    {
+        var settings = new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            ForeignKeys = true,
+            Pooling = false,
+        };
+        var connection = new SqliteConnection(settings.ToString());
+
+        try
+        {
+            connection.Open();
+            Execute(connection, "PRAGMA journal_mode = WAL");
+            EnsureSchema(connection);
+            return connection;
+        }
+        catch
+        {
+            connection.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Returns the id of the new import run.</summary>
+    public static long Write(SqliteConnection connection, ImportData data, ImportOptions options)
+    {
+        using SqliteTransaction transaction = connection.BeginTransaction();
+        var writer = new PlayCaddyWriter(connection, transaction, data, options);
+        writer.WriteAll();
+        transaction.Commit();
+        return writer.runId;
+    }
+
+    public static void FinishRun(SqliteConnection connection, long runId, bool isReconciled)
+    {
+        using var finish = new Statement(
+            connection,
+            null,
+            "UPDATE import_runs SET finished_at = $1, status = $2 WHERE id = $3");
+        finish.Run(JsonFields.ToIso(DateTime.UtcNow), isReconciled ? "reconciled" : "failed", runId);
+        Execute(connection, "PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+
+    public static string SettingsPrefix(string database)
+    {
+        return $"{Origin}/{database}/items/";
+    }
+
+    private static void EnsureSchema(SqliteConnection connection)
+    {
+        long version = (long)Execute(connection, "PRAGMA user_version")!;
+        if (version == SchemaVersion)
+        {
+            return;
+        }
+
+        if (version != 0)
+        {
+            throw new ImportException(
+                $"The destination database uses schema version {version}; this importer supports {SchemaVersion}.");
+        }
+
+        using Stream resource = typeof(PlayCaddyWriter).Assembly.GetManifestResourceStream("schema_v1.sql")!;
+        using var reader = new StreamReader(resource);
+        Execute(connection, $"BEGIN; {reader.ReadToEnd()} PRAGMA user_version = {SchemaVersion}; COMMIT;");
+    }
+
+    private static object? Execute(SqliteConnection connection, string sql)
+    {
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = sql;
+        return command.ExecuteScalar();
+    }
+
+    private void WriteAll()
+    {
+        WriteSourceItems();
+        Dictionary<(string Database, string Guid), long> termIds = WriteTerms();
+        Dictionary<string, long> gameIds = WriteGames(termIds);
+        WriteCollections(gameIds);
+        WriteHistory(gameIds);
+        WriteMedia(gameIds);
+    }
+
+    private void WriteSourceItems()
+    {
+        using Statement upsertItem = PrepareUpsert(
+            "import_items", ["source_db", "legacy_id"], ["name", "raw_json", "last_run_id"]);
+        using Statement upsertSetting = PrepareUpsert("settings", ["key"], ["value_json"]);
+
+        foreach ((string database, SourceDatabase content) in data.Library.Databases)
+        {
+            foreach (SourceItem item in content.Items)
+            {
+                string json = ToJson(item.Raw);
+                upsertItem.Run(database, item.Id, item.Name, json, runId);
+                if (PlayniteDatabases.KeptAsSettings.Contains(database))
+                {
+                    upsertSetting.Run(SettingsPrefix(database) + item.Id, json);
+                }
+            }
+
+            foreach (SourceItem setting in content.Settings)
+            {
+                string key = $"{Origin}/{database}/settings/{setting.Collection}/{setting.Id}";
+                upsertSetting.Run(key, ToJson(setting.Raw));
+            }
+        }
+    }
+
+    private Dictionary<(string Database, string Guid), long> WriteTerms()
+    {
+        var ids = new Dictionary<(string, string), long>();
+        using Statement upsert = PrepareUpsert(
+            "terms", ["kind", "legacy_guid"], ["name", "raw_json"], returnId: true);
+
+        foreach ((string database, string kind) in PlayniteDatabases.TermKinds)
+        {
+            foreach (SourceItem item in data.Library.Databases[database].Items)
+            {
+                ids[(database, item.Id)] = upsert.RunForId(kind, item.Id, item.Name, ToJson(item.Raw));
+            }
+        }
+
+        return ids;
+    }
+
+    private Dictionary<string, long> WriteGames(Dictionary<(string Database, string Guid), long> termIds)
+    {
+        var ids = new Dictionary<string, long>();
+        using Statement upsert = PrepareUpsert(
+            "games",
+            ["legacy_guid"],
+            [
+                "name", "sorting_name", "description", "notes", "install_directory",
+                "is_installed", "is_hidden", "is_favorite", "imported_playtime_s", "imported_play_count",
+                "last_activity", "added", "modified", "release_date",
+                "user_score", "critic_score", "community_score", "install_size", "roms_json", "links_json",
+            ],
+            returnId: true);
+
+        foreach (PlayniteGame game in data.Library.Games)
+        {
+            ids[game.LegacyGuid] = upsert.RunForId(
+                game.LegacyGuid,
+                game.Name, game.SortingName, game.Description, game.Notes, game.InstallDirectory,
+                game.IsInstalled, game.IsHidden, game.IsFavorite, game.PlaytimeSeconds, game.PlayCount,
+                game.LastActivity, game.Added, game.Modified, game.ReleaseDate,
+                game.UserScore, game.CriticScore, game.CommunityScore, game.InstallSize, game.RomsJson, game.LinksJson);
+        }
+
+        WriteGameSources(ids);
+        WriteGameActions(ids);
+        WriteGameTerms(ids, termIds);
+        return ids;
+    }
+
+    private void WriteGameSources(Dictionary<string, long> gameIds)
+    {
+        using Statement clear = Prepare("DELETE FROM game_sources WHERE game_id = $1 AND origin = $2");
+        using Statement insert = Prepare(
+            "INSERT INTO game_sources (game_id, plugin_id, store_game_id, origin) VALUES ($1, $2, $3, $4) "
+            + "ON CONFLICT DO NOTHING");
+
+        foreach (PlayniteGame game in data.Library.Games)
+        {
+            long gameId = gameIds[game.LegacyGuid];
+            clear.Run(gameId, Origin);
+            insert.Run(gameId, game.PluginId, game.GameId, Origin);
+        }
+    }
+
+    private void WriteGameActions(Dictionary<string, long> gameIds)
+    {
+        using Statement clear = Prepare("DELETE FROM game_actions WHERE game_id = $1 AND origin = $2");
+        using Statement insert = Prepare(
+            "INSERT INTO game_actions (game_id, origin, ordinal, name, type, path, arguments, working_dir, "
+            + "is_play_action, raw_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)");
+
+        foreach (PlayniteGame game in data.Library.Games)
+        {
+            long gameId = gameIds[game.LegacyGuid];
+            clear.Run(gameId, Origin);
+            for (int ordinal = 0; ordinal < game.Actions.Count; ordinal++)
+            {
+                JsonObject action = game.Actions[ordinal];
+                insert.Run(
+                    gameId,
+                    Origin,
+                    ordinal,
+                    JsonFields.String(action, "Name"),
+                    JsonFields.String(action, "Type"),
+                    JsonFields.String(action, "Path"),
+                    JsonFields.String(action, "Arguments"),
+                    JsonFields.String(action, "WorkingDir"),
+                    JsonFields.Boolean(action, "IsPlayAction"),
+                    ToJson(action));
+            }
+        }
+    }
+
+    private void WriteGameTerms(
+        Dictionary<string, long> gameIds,
+        Dictionary<(string Database, string Guid), long> termIds)
+    {
+        using Statement clear = Prepare("DELETE FROM game_terms WHERE game_id = $1 AND origin = $2");
+        using Statement insert = Prepare(
+            "INSERT INTO game_terms (game_id, term_id, role, ordinal, origin) VALUES ($1, $2, $3, $4, $5) "
+            + "ON CONFLICT DO NOTHING");
+
+        foreach (PlayniteGame game in data.Library.Games)
+        {
+            long gameId = gameIds[game.LegacyGuid];
+            clear.Run(gameId, Origin);
+            for (int ordinal = 0; ordinal < game.Terms.Count; ordinal++)
+            {
+                TermReference term = game.Terms[ordinal];
+                // References to deleted terms are listed by the reconciler.
+                if (termIds.TryGetValue((term.Database, term.TermGuid), out long termId))
+                {
+                    insert.Run(gameId, termId, term.Role, ordinal, Origin);
+                }
+            }
+        }
+    }
+
+    private void WriteCollections(Dictionary<string, long> gameIds)
+    {
+        using Statement upsert = PrepareUpsert(
+            "collections", ["kind", "external_key"], ["name", "rules_json", "origin"], returnId: true);
+        using Statement clear = Prepare("DELETE FROM collection_items WHERE collection_id = $1");
+        using Statement insert = Prepare(
+            "INSERT INTO collection_items (collection_id, ordinal, game_id, legacy_guid) VALUES ($1, $2, $3, $4)");
+
+        foreach (SourceItem preset in data.Library.Databases[PlayniteDatabases.FilterPresets].Items)
+        {
+            upsert.RunForId("filter_preset", preset.Id, preset.Name, ToJson(preset.Raw), Origin);
+        }
+
+        foreach (GameList list in data.History.Lists)
+        {
+            long collectionId = upsert.RunForId(list.Kind, list.Key, list.Name, null, Origin);
+            clear.Run(collectionId);
+            for (int ordinal = 0; ordinal < list.GameGuids.Count; ordinal++)
+            {
+                string guid = list.GameGuids[ordinal];
+                insert.Run(collectionId, ordinal, FindGame(gameIds, guid), guid);
+            }
+        }
+    }
+
+    private void WriteHistory(Dictionary<string, long> gameIds)
+    {
+        using Statement upsertSession = PrepareUpsert(
+            "sessions", ["external_key"], ["game_id", "started_at", "duration_s", "origin"]);
+        foreach (PlaySession session in data.History.Sessions)
+        {
+            upsertSession.Run(
+                session.Key, gameIds[session.GameGuid], session.StartedAt, session.DurationSeconds, "gameactivity");
+        }
+
+        using Statement upsertAchievement = PrepareUpsert(
+            "achievements",
+            ["game_id", "provider", "achievement_key"],
+            [
+                "name", "description", "unlocked_icon", "locked_icon",
+                "is_unlocked", "unlocked_at", "is_hidden", "rarity_percent",
+            ]);
+        foreach (Achievement item in data.History.Achievements)
+        {
+            upsertAchievement.Run(
+                gameIds[item.GameGuid], "successstory", item.Key,
+                item.Name, item.Description, item.UnlockedIcon, item.LockedIcon,
+                item.IsUnlocked, item.UnlockedAt, item.IsHidden, item.RarityPercent);
+        }
+
+        using Statement upsertHltb = PrepareUpsert(
+            "hltb", ["game_id"], ["hltb_id", "url", "main_story_s", "main_extra_s", "completionist_s"]);
+        foreach (HltbEntry item in data.History.Hltb)
+        {
+            upsertHltb.Run(
+                gameIds[item.GameGuid], item.HltbId, item.Url,
+                item.MainStorySeconds, item.MainExtraSeconds, item.CompletionistSeconds);
+        }
+    }
+
+    private void WriteMedia(Dictionary<string, long> gameIds)
+    {
+        using Statement clear = Prepare("DELETE FROM media WHERE owner_guid = $1 AND origin = $2");
+        using Statement insert = Prepare(
+            "INSERT INTO media (game_id, owner_guid, role, storage, location, byte_size, origin) "
+            + "VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING");
+
+        // Clearing each owner first keeps a changed cover from leaving its predecessor behind.
+        foreach (string owner in data.Media.Records.Select(record => record.OwnerGuid).Union(gameIds.Keys))
+        {
+            clear.Run(owner, Origin);
+        }
+
+        foreach (MediaRecord record in data.Media.Records)
+        {
+            insert.Run(
+                FindGame(gameIds, record.OwnerGuid), record.OwnerGuid, record.Role,
+                record.Storage, record.Location, record.ByteSize, Origin);
+        }
+    }
+
+    private static object? FindGame(Dictionary<string, long> gameIds, string guid)
+    {
+        return gameIds.TryGetValue(guid, out long id) ? id : null;
+    }
+
+    private static string ToJson(JsonNode node)
+    {
+        return node.ToJsonString(JsonFields.Compact);
+    }
+
+    private Statement Prepare(string sql)
+    {
+        return new Statement(connection, transaction, sql);
+    }
+
+    private Statement PrepareUpsert(string table, string[] keys, string[] columns, bool returnId = false)
+    {
+        string[] all = [.. keys, .. columns];
+        string parameters = string.Join(", ", Enumerable.Range(1, all.Length).Select(index => "$" + index));
+        string updates = string.Join(", ", columns.Select(column => $"{column} = excluded.{column}"));
+        string sql = $"INSERT INTO {table} ({string.Join(", ", all)}) VALUES ({parameters}) "
+            + $"ON CONFLICT ({string.Join(", ", keys)}) DO UPDATE SET {updates}";
+        return Prepare(returnId ? sql + " RETURNING id" : sql);
+    }
+
+    /// <summary>A reusable command whose parameters are $1, $2, … in call order.</summary>
+    private sealed class Statement : IDisposable
+    {
+        private readonly SqliteCommand command;
+
+        public Statement(SqliteConnection connection, SqliteTransaction? transaction, string sql)
+        {
+            command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = sql;
+        }
+
+        public void Run(params object?[] values)
+        {
+            Bind(values);
+            command.ExecuteNonQuery();
+        }
+
+        public long RunForId(params object?[] values)
+        {
+            Bind(values);
+            return (long)command.ExecuteScalar()!;
+        }
+
+        public void Dispose()
+        {
+            command.Dispose();
+        }
+
+        private void Bind(object?[] values)
+        {
+            command.Parameters.Clear();
+            for (int index = 0; index < values.Length; index++)
+            {
+                command.Parameters.AddWithValue("$" + (index + 1), values[index] ?? DBNull.Value);
+            }
+        }
+    }
+}

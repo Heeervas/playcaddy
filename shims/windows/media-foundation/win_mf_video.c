@@ -1,0 +1,554 @@
+#define COBJMACROS
+
+#include "win_mf_video.h"
+
+#include "../pc_internal.h"
+#include "../platform/win_platform.h"
+
+#include <string.h>
+
+#include <objbase.h>
+
+#include <d3d11.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+
+#define VIDEO_STREAM ((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM)
+#define BYTES_PER_PIXEL 4u
+#define MAX_DIMENSION 16384u
+
+struct pc_video_context {
+    CO_MTA_USAGE_COOKIE mta_cookie;
+    ID3D11Device *device;
+    ID3D11DeviceContext *immediate;
+    IMFDXGIDeviceManager *device_manager; /* NULL means software decoding only. */
+    volatile LONG open_videos;
+};
+
+struct pc_video {
+    pc_video_context *context;
+    IMFSourceReader *reader;
+    bool loop;
+    bool uses_d3d11;
+    bool has_frame_since_start; /* Stops an empty stream from looping forever. */
+    uint32_t loop_index;
+
+    /* Decoder surface layout, and the visible rectangle inside it. */
+    uint32_t coded_width;
+    uint32_t coded_height;
+    LONG coded_stride; /* Negative for bottom-up images. */
+    uint32_t crop_x;
+    uint32_t crop_y;
+    uint32_t width;
+    uint32_t height;
+
+    uint8_t *pixels;
+    size_t pixels_size;
+};
+
+static pc_status video_fail(uint32_t *os_error, HRESULT hr)
+{
+    pc_internal_set_error(os_error, (uint32_t)hr);
+    if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+        hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) {
+        return PC_ERR_NOT_FOUND;
+    }
+    switch (hr) {
+    case E_OUTOFMEMORY:
+        return PC_ERR_OUT_OF_MEMORY;
+    case DXGI_ERROR_DEVICE_REMOVED:
+    case DXGI_ERROR_DEVICE_RESET:
+        return PC_ERR_DEVICE_LOST;
+    case MF_E_TOPO_CODEC_NOT_FOUND:
+        return PC_ERR_CODEC_MISSING;
+    case MF_E_UNSUPPORTED_BYTESTREAM_TYPE:
+    case MF_E_INVALIDSTREAMNUMBER: /* The file has no video stream. */
+    case MF_E_INVALIDMEDIATYPE:
+        return PC_ERR_UNSUPPORTED;
+    default:
+        return PC_ERR_OS;
+    }
+}
+
+/* ---- Context -------------------------------------------------------------------------- */
+
+static void release_device(pc_video_context *context)
+{
+    if (context->device_manager != NULL) {
+        IMFDXGIDeviceManager_Release(context->device_manager);
+        context->device_manager = NULL;
+    }
+    if (context->immediate != NULL) {
+        ID3D11DeviceContext_Release(context->immediate);
+        context->immediate = NULL;
+    }
+    if (context->device != NULL) {
+        ID3D11Device_Release(context->device);
+        context->device = NULL;
+    }
+}
+
+static HRESULT create_device(pc_video_context *context)
+{
+    HRESULT hr = D3D11CreateDevice(
+        NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
+        D3D11_SDK_VERSION, &context->device, NULL, &context->immediate);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    /* Media Foundation uses the device from its own threads. */
+    ID3D10Multithread *multithread = NULL;
+    hr = ID3D11Device_QueryInterface(context->device, &IID_ID3D10Multithread,
+                                     (void **)&multithread);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    ID3D10Multithread_SetMultithreadProtected(multithread, TRUE);
+    ID3D10Multithread_Release(multithread);
+
+    UINT reset_token = 0;
+    hr = MFCreateDXGIDeviceManager(&reset_token, &context->device_manager);
+    if (SUCCEEDED(hr)) {
+        hr = IMFDXGIDeviceManager_ResetDevice(context->device_manager,
+                                              (IUnknown *)context->device, reset_token);
+    }
+    return hr;
+}
+
+pc_status pc_video_context_create(bool allow_hardware, pc_video_context **out_context,
+                                  uint32_t *os_error)
+{
+    pc_internal_set_error(os_error, 0);
+    if (out_context == NULL) {
+        return PC_ERR_INVALID_ARG;
+    }
+    *out_context = NULL;
+    pc_video_context *context = pc_internal_alloc(sizeof(*context));
+    if (context == NULL) {
+        return PC_ERR_OUT_OF_MEMORY;
+    }
+
+    /* Keeps COM usable from every thread without per-thread CoInitialize bookkeeping. */
+    HRESULT hr = CoIncrementMTAUsage(&context->mta_cookie);
+    if (FAILED(hr)) {
+        pc_free(context);
+        return video_fail(os_error, hr);
+    }
+    hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    if (FAILED(hr)) {
+        CoDecrementMTAUsage(context->mta_cookie);
+        pc_free(context);
+        return video_fail(os_error, hr);
+    }
+    if (allow_hardware && FAILED(create_device(context))) {
+        release_device(context);
+    }
+    *out_context = context;
+    return PC_OK;
+}
+
+pc_status pc_video_context_destroy(pc_video_context *context)
+{
+    if (context == NULL) {
+        return PC_OK;
+    }
+    if (InterlockedCompareExchange(&context->open_videos, 0, 0) != 0) {
+        return PC_ERR_BUSY;
+    }
+    release_device(context);
+    MFShutdown();
+    CoDecrementMTAUsage(context->mta_cookie);
+    pc_free(context);
+    return PC_OK;
+}
+
+/* ---- Opening -------------------------------------------------------------------------- */
+
+/* The software converter and the D3D manager are mutually exclusive reader attributes. */
+static HRESULT create_reader_attributes(IMFDXGIDeviceManager *manager, IMFAttributes **out)
+{
+    HRESULT hr = MFCreateAttributes(out, 2);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    if (manager == NULL) {
+        return IMFAttributes_SetUINT32(*out, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    }
+    hr = IMFAttributes_SetUnknown(*out, &MF_SOURCE_READER_D3D_MANAGER, (IUnknown *)manager);
+    if (SUCCEEDED(hr)) {
+        hr = IMFAttributes_SetUINT32(*out, &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+                                     TRUE);
+    }
+    return hr;
+}
+
+static HRESULT select_rgb32_output(IMFSourceReader *reader)
+{
+    HRESULT hr = IMFSourceReader_SetStreamSelection(
+        reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    if (SUCCEEDED(hr)) {
+        hr = IMFSourceReader_SetStreamSelection(reader, VIDEO_STREAM, TRUE);
+    }
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    IMFMediaType *type = NULL;
+    hr = MFCreateMediaType(&type);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    hr = IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    if (SUCCEEDED(hr)) {
+        hr = IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = IMFSourceReader_SetCurrentMediaType(reader, VIDEO_STREAM, NULL, type);
+    }
+    IMFMediaType_Release(type);
+    return hr;
+}
+
+static HRESULT open_reader(const wchar_t *path, IMFDXGIDeviceManager *manager,
+                           IMFSourceReader **out_reader)
+{
+    IMFAttributes *attributes = NULL;
+    IMFSourceReader *reader = NULL;
+    HRESULT hr = create_reader_attributes(manager, &attributes);
+    if (SUCCEEDED(hr)) {
+        hr = MFCreateSourceReaderFromURL(path, attributes, &reader);
+    }
+    if (attributes != NULL) {
+        IMFAttributes_Release(attributes);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = select_rgb32_output(reader);
+    }
+    if (FAILED(hr) && reader != NULL) {
+        IMFSourceReader_Release(reader);
+        reader = NULL;
+    }
+    *out_reader = reader;
+    return hr;
+}
+
+/* Decoders pad frames (1080p is often 1920x1088); the aperture gives the visible part. */
+static void read_visible_area(pc_video *video, IMFMediaType *type)
+{
+    MFVideoArea area = {0};
+    video->crop_x = 0;
+    video->crop_y = 0;
+    video->width = video->coded_width;
+    video->height = video->coded_height;
+    if (FAILED(IMFMediaType_GetBlob(type, &MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8 *)&area,
+                                    sizeof(area), NULL))) {
+        return;
+    }
+    if (area.OffsetX.value < 0 || area.OffsetY.value < 0 || area.Area.cx <= 0 ||
+        area.Area.cy <= 0) {
+        return;
+    }
+    uint32_t x = (uint32_t)area.OffsetX.value;
+    uint32_t y = (uint32_t)area.OffsetY.value;
+    uint32_t width = (uint32_t)area.Area.cx;
+    uint32_t height = (uint32_t)area.Area.cy;
+    if (width <= video->coded_width && x <= video->coded_width - width &&
+        height <= video->coded_height && y <= video->coded_height - height) {
+        video->crop_x = x;
+        video->crop_y = y;
+        video->width = width;
+        video->height = height;
+    }
+}
+
+/* Reads the current output format and resizes the frame buffer to match. */
+static HRESULT update_format(pc_video *video, pc_video_info *info)
+{
+    IMFMediaType *type = NULL;
+    HRESULT hr = IMFSourceReader_GetCurrentMediaType(video->reader, VIDEO_STREAM, &type);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    UINT64 frame_size = 0;
+    hr = IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &frame_size);
+    if (FAILED(hr)) {
+        goto cleanup;
+    }
+    video->coded_width = (uint32_t)(frame_size >> 32);
+    video->coded_height = (uint32_t)frame_size;
+    if (video->coded_width == 0 || video->coded_width > MAX_DIMENSION ||
+        video->coded_height == 0 || video->coded_height > MAX_DIMENSION) {
+        hr = MF_E_INVALIDMEDIATYPE;
+        goto cleanup;
+    }
+
+    UINT32 stride = 0;
+    if (SUCCEEDED(IMFMediaType_GetUINT32(type, &MF_MT_DEFAULT_STRIDE, &stride))) {
+        video->coded_stride = (LONG)stride;
+    } else {
+        video->coded_stride = (LONG)(video->coded_width * BYTES_PER_PIXEL);
+    }
+    read_visible_area(video, type);
+
+    if (info != NULL) {
+        UINT64 rate = 0;
+        if (SUCCEEDED(IMFMediaType_GetUINT64(type, &MF_MT_FRAME_RATE, &rate))) {
+            info->fps_numerator = (uint32_t)(rate >> 32);
+            info->fps_denominator = (uint32_t)rate;
+        }
+        info->width = video->width;
+        info->height = video->height;
+    }
+
+    size_t needed = (size_t)video->width * video->height * BYTES_PER_PIXEL;
+    if (needed != video->pixels_size) {
+        pc_free(video->pixels);
+        video->pixels_size = 0;
+        video->pixels = pc_internal_alloc(needed);
+        if (video->pixels == NULL) {
+            hr = E_OUTOFMEMORY;
+            goto cleanup;
+        }
+        video->pixels_size = needed;
+    }
+
+cleanup:
+    IMFMediaType_Release(type);
+    return hr;
+}
+
+static int64_t read_duration(IMFSourceReader *reader)
+{
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    int64_t duration = 0;
+    if (SUCCEEDED(IMFSourceReader_GetPresentationAttribute(
+            reader, (DWORD)MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &value)) &&
+        value.vt == VT_UI8) {
+        duration = (int64_t)value.uhVal.QuadPart;
+    }
+    PropVariantClear(&value);
+    return duration;
+}
+
+pc_status pc_video_open(pc_video_context *context, const char *path, bool loop,
+                        pc_video **out_video, pc_video_info *info, uint32_t *os_error)
+{
+    pc_internal_set_error(os_error, 0);
+    if (out_video == NULL || info == NULL) {
+        return PC_ERR_INVALID_ARG;
+    }
+    *out_video = NULL;
+    *info = (pc_video_info){0};
+    if (context == NULL) {
+        return PC_ERR_INVALID_ARG;
+    }
+
+    wchar_t *wide_path = NULL;
+    pc_status status = pc_internal_full_path(path, false, &wide_path, os_error);
+    if (status != PC_OK) {
+        return status;
+    }
+    /* The reader also accepts network URLs; requiring an existing file keeps it local. */
+    if (GetFileAttributesW(wide_path) == INVALID_FILE_ATTRIBUTES) {
+        HRESULT missing = HRESULT_FROM_WIN32(GetLastError());
+        pc_free(wide_path);
+        return video_fail(os_error, missing);
+    }
+    pc_video *video = pc_internal_alloc(sizeof(*video));
+    if (video == NULL) {
+        pc_free(wide_path);
+        return PC_ERR_OUT_OF_MEMORY;
+    }
+    video->context = context;
+    video->loop = loop;
+    InterlockedIncrement(&context->open_videos);
+
+    HRESULT hr = E_FAIL;
+    if (context->device_manager != NULL) {
+        hr = open_reader(wide_path, context->device_manager, &video->reader);
+        video->uses_d3d11 = SUCCEEDED(hr);
+    }
+    if (FAILED(hr)) {
+        hr = open_reader(wide_path, NULL, &video->reader);
+    }
+    pc_free(wide_path);
+    if (SUCCEEDED(hr)) {
+        hr = update_format(video, info);
+    }
+    if (FAILED(hr)) {
+        pc_video_close(video);
+        *info = (pc_video_info){0};
+        return video_fail(os_error, hr);
+    }
+    info->duration = read_duration(video->reader);
+    info->uses_d3d11 = video->uses_d3d11;
+    *out_video = video;
+    return PC_OK;
+}
+
+/* ---- Decoding ------------------------------------------------------------------------- */
+
+/* Copies the visible rows, top row first. RGB32 leaves alpha undefined, so it is set here. */
+static void copy_visible_rows(pc_video *video, const BYTE *top_row, LONG stride)
+{
+    size_t row_size = (size_t)video->width * BYTES_PER_PIXEL;
+    for (uint32_t y = 0; y < video->height; y++) {
+        const BYTE *source = top_row + (ptrdiff_t)stride * (ptrdiff_t)(y + video->crop_y) +
+                             (size_t)video->crop_x * BYTES_PER_PIXEL;
+        uint32_t *target = (uint32_t *)(void *)(video->pixels + y * row_size);
+        memcpy(target, source, row_size);
+        for (uint32_t x = 0; x < video->width; x++) {
+            target[x] |= 0xFF000000u;
+        }
+    }
+}
+
+static HRESULT copy_linear_buffer(pc_video *video, IMFMediaBuffer *buffer)
+{
+    BYTE *data = NULL;
+    DWORD length = 0;
+    HRESULT hr = IMFMediaBuffer_Lock(buffer, &data, NULL, &length);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    LONG stride = video->coded_stride;
+    size_t pitch = stride < 0 ? (size_t)(-(int64_t)stride) : (size_t)stride;
+    if (pitch < (size_t)video->coded_width * BYTES_PER_PIXEL ||
+        pitch * video->coded_height > length) {
+        hr = MF_E_BUFFERTOOSMALL;
+    } else {
+        const BYTE *top_row = stride < 0 ? data + pitch * (video->coded_height - 1u) : data;
+        copy_visible_rows(video, top_row, stride);
+    }
+    IMFMediaBuffer_Unlock(buffer);
+    return hr;
+}
+
+static HRESULT copy_sample(pc_video *video, IMFSample *sample)
+{
+    IMFMediaBuffer *buffer = NULL;
+    HRESULT hr = IMFSample_ConvertToContiguousBuffer(sample, &buffer);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    /* GPU surfaces expose IMF2DBuffer, which reports the real pitch and avoids a copy. */
+    IMF2DBuffer *surface = NULL;
+    if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buffer, &IID_IMF2DBuffer, (void **)&surface))) {
+        BYTE *top_row = NULL;
+        LONG stride = 0;
+        hr = IMF2DBuffer_Lock2D(surface, &top_row, &stride);
+        if (SUCCEEDED(hr)) {
+            copy_visible_rows(video, top_row, stride);
+            IMF2DBuffer_Unlock2D(surface);
+        }
+        IMF2DBuffer_Release(surface);
+    } else {
+        hr = copy_linear_buffer(video, buffer);
+    }
+    IMFMediaBuffer_Release(buffer);
+    return hr;
+}
+
+static HRESULT seek_reader(pc_video *video, int64_t position)
+{
+    static const GUID time_in_100ns = {0}; /* GUID_NULL selects 100 ns units. */
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    value.vt = VT_I8;
+    value.hVal.QuadPart = position;
+    HRESULT hr = IMFSourceReader_SetCurrentPosition(video->reader, &time_in_100ns, &value);
+    if (SUCCEEDED(hr)) {
+        video->has_frame_since_start = false;
+    }
+    return hr;
+}
+
+pc_status pc_video_seek(pc_video *video, int64_t position, uint32_t *os_error)
+{
+    pc_internal_set_error(os_error, 0);
+    if (video == NULL || position < 0) {
+        return PC_ERR_INVALID_ARG;
+    }
+    HRESULT hr = seek_reader(video, position);
+    return SUCCEEDED(hr) ? PC_OK : video_fail(os_error, hr);
+}
+
+pc_status pc_video_next_frame(pc_video *video, pc_video_frame *frame, uint32_t *os_error)
+{
+    pc_internal_set_error(os_error, 0);
+    if (frame == NULL) {
+        return PC_ERR_INVALID_ARG;
+    }
+    *frame = (pc_video_frame){0};
+    if (video == NULL) {
+        return PC_ERR_INVALID_ARG;
+    }
+
+    /* A successful read without a sample is normal: a format change, a gap or the end. */
+    for (;;) {
+        DWORD flags = 0;
+        LONGLONG timestamp = 0;
+        IMFSample *sample = NULL;
+        HRESULT hr = IMFSourceReader_ReadSample(video->reader, VIDEO_STREAM, 0, NULL, &flags,
+                                                &timestamp, &sample);
+        if (SUCCEEDED(hr) && (flags & MF_SOURCE_READERF_ERROR) != 0) {
+            hr = E_FAIL;
+        }
+        if (SUCCEEDED(hr) && (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0) {
+            hr = update_format(video, NULL);
+        }
+        if (SUCCEEDED(hr) && sample != NULL) {
+            hr = copy_sample(video, sample);
+        }
+        bool got_frame = sample != NULL;
+        if (sample != NULL) {
+            IMFSample_Release(sample);
+        }
+        if (FAILED(hr)) {
+            return video_fail(os_error, hr);
+        }
+
+        if (got_frame) {
+            video->has_frame_since_start = true;
+            frame->pixels = video->pixels;
+            frame->width = video->width;
+            frame->height = video->height;
+            frame->stride = video->width * BYTES_PER_PIXEL;
+            frame->timestamp = timestamp;
+            frame->loop_index = video->loop_index;
+            return PC_OK;
+        }
+        if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
+            if (!video->loop || !video->has_frame_since_start) {
+                return PC_END_OF_STREAM;
+            }
+            hr = seek_reader(video, 0);
+            if (FAILED(hr)) {
+                return video_fail(os_error, hr);
+            }
+            video->loop_index++;
+        }
+    }
+}
+
+void pc_video_close(pc_video *video)
+{
+    if (video == NULL) {
+        return;
+    }
+    if (video->reader != NULL) {
+        IMFSourceReader_Release(video->reader);
+    }
+    if (video->uses_d3d11) {
+        /* D3D11 defers destruction; without a flush, closed videos keep their surfaces. */
+        ID3D11DeviceContext_Flush(video->context->immediate);
+    }
+    InterlockedDecrement(&video->context->open_videos);
+    pc_free(video->pixels);
+    pc_free(video);
+}
