@@ -1,0 +1,389 @@
+/// VM tests for `playcaddy.settings`:
+/// - `AppSettings` round-trip through SQLite `settings(key, value_json)` entries and TOML
+/// - Validation errors on malformed JSON / out-of-range values
+/// - Dirty tracking, section reset, Apply delta, and Revert
+/// - Multi-term settings search across labels, keys, descriptions, and sections
+/// - Plugins & Permissions: Sandboxed Lua vs Full Access / TrustedWorker badges, explicit inline consent gating, and revocation (zero modal dialogs)
+/// - Migration panel: `reconciliation.json` parsing, read-only Playnite source path validation, and non-blocking Activity Drawer intent
+/// - Flow Launcher panel: default `pc` keyword, validation, live IPC, atomic fallback projection, `!fav`/`!installed`/HLTB preview toggles
+namespace playcaddy.settings
+
+priv fn sample_lua_manifest() -> playcaddy.model.PluginManifest {
+    playcaddy.model.PluginManifest {
+        id: "hltb",
+        name: "HowLongToBeat",
+        version: "1.0.0",
+        protocol: 1u64,
+        runtime: .Lua,
+        entry: "src/main.lua",
+        capabilities: ["games.read", "hltb.write", "kv.own", "jobs.schedule", "ui.contribute"],
+        network_hosts: ["howlongtobeat.com"],
+        activation_events: ["game.imported"],
+        activation_actions: ["hltb.refresh"],
+        ui_bindings: [playcaddy.model.PluginUiBinding { slot: "details.hltb", component: "duration-summary" }],
+    }
+}
+
+priv fn sample_trusted_worker_manifest() -> playcaddy.model.PluginManifest {
+    playcaddy.model.PluginManifest {
+        id: "ludusavi",
+        name: "Ludusavi Backup Worker",
+        version: "1.0.0",
+        protocol: 1u64,
+        runtime: .TrustedWorker,
+        entry: "bin/ludusavi-worker.exe",
+        capabilities: ["games.read", "fs.read", "fs.write", "jobs.schedule", "ui.contribute"],
+        network_hosts: [],
+        activation_events: ["game.exited"],
+        activation_actions: ["ludusavi.backup"],
+        ui_bindings: [playcaddy.model.PluginUiBinding { slot: "settings.ludusavi", component: "actions" }],
+    }
+}
+
+test "AppSettings round-trips through SQLite settings entries and TOML" {
+    let custom = AppSettings {
+        locale: .EnUs,
+        startup_mode: .Fullscreen,
+        minimize_to_tray: false,
+        check_updates_on_start: true,
+        data_directory: "D:/PlayCaddyData",
+
+        desktop_theme_id: "neon-dusk",
+        fullscreen_theme_id: "aniki-remake",
+        reduced_motion: true,
+        high_contrast: true,
+        font_scale: 1.5,
+        use_acrylic_backdrop: false,
+
+        hide_secondary_duplicates: false,
+        auto_group_duplicates: false,
+        show_hidden_games: true,
+        default_sort_field: .HltbMain,
+        default_sort_dir: .Desc,
+        confirm_uninstall: false,
+
+        auto_scan_on_startup: true,
+        scan_max_depth: 7u64,
+        scan_folders: ["D:/Games", "E:/ROMs"],
+        scan_exclusions: ["_redist", "temp"],
+        emulator_profiles_enabled: false,
+
+        enabled_plugins: ["hltb", "ludusavi"],
+        trusted_worker_consents: ["ludusavi"],
+        plugin_idle_timeout_s: 120u64,
+
+        migration_playnite_path: "C:/Backups/PlayniteSnapshot",
+        migration_media_mode: .Copy,
+        migration_copy_extensions_data: false,
+
+        flow_keyword: "play",
+        flow_live_ipc_enabled: false,
+        flow_projection_path: "D:/PlayCaddyData/flow_index.json",
+        flow_filter_fav_enabled: false,
+        flow_filter_installed_enabled: true,
+        flow_hltb_preview_enabled: false,
+
+        target_refresh_hz: 240u64,
+        idle_render_sleep: false,
+        telemetry_log_level: .Debug,
+        diagnostics_bundle_include_plugin_logs: false,
+    }
+
+    // 1. SQLite settings(key, value_json) round-trip
+    let entries = custom.to_settings_entries()
+    assert entries.len() == setting_descriptors().len()
+    let from_db = AppSettings.from_settings_entries(entries) catch {
+        _ => { assert false; return }
+    }
+    assert from_db == custom
+
+    // 2. TOML round-trip
+    let toml_text = custom.to_toml()
+    let from_toml = AppSettings.from_toml(toml_text) catch {
+        _ => { assert false; return }
+    }
+    assert from_toml == custom
+
+    // 3. Layer 4 DisplayConstraints bridge
+    let constraints = custom.display_constraints()
+    assert constraints.reduced_motion
+    assert constraints.high_contrast
+    assert constraints.min_font_scale == 1.5
+}
+
+test "AppSettings rejects malformed JSON and out-of-range values cleanly" {
+    assert (try AppSettings.from_settings_entries([("appearance.font_scale", "not-json")])).is_err()
+    assert (try AppSettings.from_settings_entries([("appearance.font_scale", "9.5")])).is_err()
+    assert (try AppSettings.from_settings_entries([("scanners.scan_max_depth", "0")])).is_err()
+    assert (try AppSettings.from_settings_entries([("flow.keyword", "\"!bad\"")])).is_err()
+    assert (try AppSettings.from_settings_entries([("diagnostics.target_refresh_hz", "999")])).is_err()
+    assert (try AppSettings.from_settings_entries([("migration.media_mode", "\"symlink\"")])).is_err()
+
+    // Forward-compatible unknown keys are ignored safely
+    let ok = AppSettings.from_settings_entries([("future.experimental_flag", "true")]) catch {
+        _ => { assert false; return }
+    }
+    assert ok == AppSettings.default()
+}
+
+test "SettingsState dirty tracking apply delta revert and section reset" {
+    let st = SettingsState.new(AppSettings.default(), [], .None)
+    assert !st.is_dirty()
+    assert st.dirty_keys().is_empty()
+    assert all_settings_sections().len() == 8u64
+
+    let next = st.draft().to_owned()
+    next.locale = .EnUs
+    next.reduced_motion = true
+    next.target_refresh_hz = 165u64
+    st.update_draft(move next)
+
+    assert st.is_dirty()
+    let dirty = st.dirty_keys()
+    assert dirty.len() == 3u64
+    assert dirty.contains("general.locale")
+    assert dirty.contains("appearance.reduced_motion")
+    assert dirty.contains("diagnostics.target_refresh_hz")
+
+    // Revert clears all uncommitted edits
+    st.revert()
+    assert !st.is_dirty()
+    assert st.draft().locale == .EsEs
+
+    // Edit again and apply -> returns exact changed (key, value_json) pairs
+    let next2 = st.draft().to_owned()
+    next2.high_contrast = true
+    st.update_draft(move next2)
+    let delta = st.apply()
+    assert delta.len() == 1u64
+    assert delta[0].0 == "appearance.high_contrast"
+    assert delta[0].1 == "true"
+    assert !st.is_dirty()
+    assert st.saved().high_contrast
+
+    // Reset Appearance section marks draft dirty until applied
+    st.reset_section_defaults(.Appearance)
+    assert st.is_dirty()
+    assert !st.draft().high_contrast
+    assert st.saved().high_contrast
+}
+
+test "settings search matches across labels keys descriptions and sections" {
+    let hltb_hits = search_settings("HLTB")
+    assert hltb_hits.len() >= 2u64
+    let found_flow_hltb = false
+    for h in hltb_hits {
+        if h.key == "flow.hltb_preview_enabled" {
+            found_flow_hltb = true
+        }
+    }
+    assert found_flow_hltb
+
+    // Multi-term search narrows accurately
+    let hardlink_hits = search_settings("migration hardlink")
+    assert hardlink_hits.len() == 1u64
+    assert hardlink_hits[0].key == "migration.media_mode"
+
+    // Search via SettingsState view switches visible_settings across all sections
+    let st = SettingsState.new(AppSettings.default(), [], .None)
+    st.select_section(.General)
+    st.set_search("144hz")
+    let view = st.view()
+    assert view.is_searching
+    assert view.visible_settings.len() == 1u64
+    assert view.visible_settings[0].key == "diagnostics.target_refresh_hz"
+}
+
+test "plugins and permissions distinguish Lua vs TrustedWorker and enforce inline consent" {
+    let manifests: Vec<playcaddy.model.PluginManifest> = [sample_lua_manifest(), sample_trusted_worker_manifest()]
+    // Even if saved state maliciously lists ludusavi enabled WITHOUT consent, it is forced disabled
+    let saved = AppSettings.default()
+    saved.enabled_plugins = ["ludusavi"]
+    let st = SettingsState.new(saved, manifests, .None)
+
+    let view0 = st.view()
+    assert !view0.plugins.allows_plugin_modal_dialogs
+    assert view0.plugins.sandboxed_count() == 1u64
+    assert view0.plugins.trusted_worker_count() == 1u64
+
+    let .Some(lua_row) = view0.plugins.find_row("hltb") else { assert false; return }
+    assert lua_row.trust_badge == .SandboxedLua
+    assert lua_row.trust_badge.is_sandboxed()
+    assert lua_row.trust_warning.is_none()
+    assert lua_row.network_hosts == ["howlongtobeat.com"]
+    assert lua_row.ui_bindings.len() == 1u64
+
+    let .Some(tw_row) = view0.plugins.find_row("ludusavi") else { assert false; return }
+    assert tw_row.trust_badge == .FullAccessTrusted
+    assert !tw_row.trust_badge.is_sandboxed()
+    assert tw_row.trust_warning.is_some()
+    assert !tw_row.enabled
+    assert !tw_row.consent_granted
+
+    // Sandboxed Lua toggles directly without consent gate
+    assert st.toggle_plugin("hltb") == .Enabled
+    assert st.draft().enabled_plugins.contains("hltb")
+    assert st.toggle_plugin("hltb") == .Disabled
+
+    // Unconsented TrustedWorker MUST require inline consent (never enables silently, zero modal dialogs)
+    assert st.toggle_plugin("ludusavi") == .RequiresInlineConsent { plugin_id: "ludusavi" }
+    let .Some(pending_row) = st.view().plugins.find_row("ludusavi") else { assert false; return }
+    assert pending_row.pending_consent_confirmation
+    assert !pending_row.enabled
+
+    // Cancel clears pending without enabling
+    st.cancel_trusted_worker_consent("ludusavi")
+    let .Some(cancelled_row) = st.view().plugins.find_row("ludusavi") else { assert false; return }
+    assert !cancelled_row.pending_consent_confirmation
+    assert !cancelled_row.enabled
+
+    // Explicit confirm grants consent and enables TrustedWorker
+    assert st.toggle_plugin("ludusavi") == .RequiresInlineConsent { plugin_id: "ludusavi" }
+    assert st.confirm_trusted_worker_consent("ludusavi")
+    let .Some(active_tw) = st.view().plugins.find_row("ludusavi") else { assert false; return }
+    assert active_tw.enabled
+    assert active_tw.consent_granted
+    assert !active_tw.pending_consent_confirmation
+    assert st.draft().trusted_worker_consents.contains("ludusavi")
+    assert st.draft().enabled_plugins.contains("ludusavi")
+
+    // Revoking consent disables TrustedWorker immediately
+    assert st.revoke_trusted_worker_consent("ludusavi")
+    let .Some(revoked_tw) = st.view().plugins.find_row("ludusavi") else { assert false; return }
+    assert !revoked_tw.enabled
+    assert !revoked_tw.consent_granted
+    assert !st.draft().trusted_worker_consents.contains("ludusavi")
+    assert !st.draft().enabled_plugins.contains("ludusavi")
+}
+
+test "migration panel parses reconciliation.json validates read-only path and builds non-blocking intent" {
+    let rec_json = """
+{
+  "source_path": "C:/PlayniteSnapshot",
+  "mode": "hardlink",
+  "source_game_count": 2880,
+  "imported_game_count": 2880,
+  "guid_matched_count": 2880,
+  "installed_count": 142,
+  "playtime_delta_s": 0,
+  "media_resolved_count": 11420,
+  "media_missing_count": 0,
+  "orphan_folder_count": 3,
+  "db_tables_reconciled": 17,
+  "completed_at": "2026-12-27T12:00:00Z"
+}
+"""
+    let rec = parse_reconciliation_json(rec_json) catch { _ => { assert false; return } }
+    assert rec.mode == .Hardlink
+    assert rec.source_game_count == 2880u64
+    assert rec.imported_game_count == 2880u64
+    assert rec.guid_match_rate == 100.0
+    assert rec.is_clean()
+
+    let saved = AppSettings.default()
+    saved.data_directory = "C:/PlayCaddyData"
+    let st = SettingsState.new(saved, [], .Some(rec))
+
+    // Empty or traversal or overlapping destination paths are rejected
+    assert (try st.build_migration_trigger_intent()).is_err()
+
+    st.set_migration_source_path("C:/Playnite/../Bad")
+    assert (try st.build_migration_trigger_intent()).is_err()
+
+    st.set_migration_source_path("C:/PlayCaddyData/sub")
+    assert (try st.build_migration_trigger_intent()).is_err()
+
+    // Live AppData Playnite path is valid read-only with close-Playnite warning
+    st.set_migration_source_path("C:\\Users\\Alberto\\AppData\\Roaming\\Playnite")
+    let v_live = st.view().migration.source_validation
+    assert v_live is .Valid { read_only_guaranteed: true, warning: .Some(_), .. }
+
+    // Clean snapshot path produces non-blocking Activity Drawer intent with read_only_source == true
+    st.set_migration_source_path("C:\\Backups\\PlayniteSnapshot\\")
+    st.set_migration_media_mode(.Hardlink)
+    let intent = st.build_migration_trigger_intent() catch { _ => { assert false; return } }
+    assert intent.job_kind == "migration.playnite_import"
+    assert intent.source_path == "C:/Backups/PlayniteSnapshot"
+    assert intent.media_mode == .Hardlink
+    assert intent.read_only_source
+    assert intent.copy_extensions_data
+    assert st.view().migration.non_blocking_activity_drawer
+}
+
+test "flow launcher panel defaults validation and query examples" {
+    let st = SettingsState.new(AppSettings.default(), [], .None)
+    let flow0 = st.view().flow
+    assert flow0.keyword == "pc"
+    assert flow0.live_ipc_enabled
+    assert flow0.filter_fav_enabled
+    assert flow0.filter_installed_enabled
+    assert flow0.hltb_preview_enabled
+    assert flow0.read_only_db_invariant
+    assert flow0.effective_projection_path == DEFAULT_FLOW_PROJECTION_PATH
+    assert flow0.example_queries.len() == 4u64
+    assert flow0.example_queries[3] == "pc !fav !installed hades"
+
+    // Invalid keywords and non-JSON/traversal projection paths rejected
+    assert (try st.set_flow_keyword("")).is_err()
+    assert (try st.set_flow_keyword("!pc")).is_err()
+    assert (try st.set_flow_keyword("my pc")).is_err()
+    assert (try st.set_flow_projection_path("../escape.json")).is_err()
+    assert (try st.set_flow_projection_path("C:/flow/index.txt")).is_err()
+
+    // Valid custom config updates declarative FlowLauncherPanelModel immediately
+    st.set_flow_keyword("gm") catch { _ => { assert false } }
+    st.set_flow_projection_path("D:\\PlayCaddy\\flow_projection.json") catch { _ => { assert false } }
+    st.set_flow_flags(FlowLauncherFlags {
+        live_ipc: false,
+        filter_fav: true,
+        filter_installed: false,
+        hltb_preview: false,
+    })
+
+    let flow1 = st.view().flow
+    assert flow1.keyword == "gm"
+    assert !flow1.live_ipc_enabled
+    assert flow1.effective_projection_path == "D:/PlayCaddy/flow_projection.json"
+    assert flow1.filter_fav_enabled
+    assert !flow1.filter_installed_enabled
+    assert !flow1.hltb_preview_enabled
+    assert flow1.example_queries == ["gm hades", "gm !fav hades"]
+}
+
+test "reconciliation partial match rate TOML errors and revert resyncs plugin consent" {
+    let partial_json = """
+{
+  "source_path": "J:/PlayniteBackup",
+  "mode": "copy",
+  "source_game_count": 200,
+  "imported_game_count": 198,
+  "guid_matched_count": 190,
+  "media_missing_count": 4,
+  "playtime_delta_s": 0
+}
+"""
+    let rec = parse_reconciliation_json(partial_json) catch { _ => { assert false; return } }
+    assert rec.mode == .Copy
+    assert rec.guid_match_rate == 95.0
+    assert !rec.is_clean()
+
+    // Invalid reconciliation mode and malformed TOML fail cleanly
+    assert (try parse_reconciliation_json("{\"mode\": \"rsync\"}")).is_err()
+    assert (try AppSettings.from_toml("[general\nbroken")).is_err()
+    assert (try AppSettings.from_toml("[appearance]\nfont_scale = 99.0\n")).is_err()
+
+    // Revert resynchronizes plugin toggles and migration source path back to saved state
+    let manifests: Vec<playcaddy.model.PluginManifest> = [sample_lua_manifest(), sample_trusted_worker_manifest()]
+    let st = SettingsState.new(AppSettings.default(), manifests, .None)
+    assert st.toggle_plugin("hltb") == .Enabled
+    assert st.toggle_plugin("ludusavi") == .RequiresInlineConsent { plugin_id: "ludusavi" }
+    assert st.confirm_trusted_worker_consent("ludusavi")
+    st.set_migration_source_path("C:/Backups/PlayniteSnapshot")
+    assert st.is_dirty()
+
+    st.revert()
+    assert !st.is_dirty()
+    assert st.view().plugins.enabled_ids().is_empty()
+    assert st.view().plugins.consented_trusted_ids().is_empty()
+    assert st.view().migration.source_path == ""
+}

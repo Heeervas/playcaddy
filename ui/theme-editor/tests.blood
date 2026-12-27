@@ -1,0 +1,302 @@
+/// VM tests for `playcaddy.theme_editor`:
+/// - Full coverage of all Theme Spec v1 tokens across 7 category tabs
+/// - Slider clamping, step quantization, NaN rejection, and drag-coalesced undo
+/// - Strict hex color validation via `color` (accepting valid hex, rejecting malformed hex cleanly)
+/// - WCAG 2.1 contrast ratio math (opaque & alpha-composited) + live Accessibility panel
+/// - 15-section details-order drag/move-up/move-down/toggle-collapse + undo/redo/reset
+/// - Diff export and full standalone `theme.toml` export round-trip parseable by `playcaddy.theme_engine`
+namespace playcaddy.theme_editor
+
+test "every theme_engine token spec is mapped in visual editor catalog" {
+    let specs = playcaddy.theme_engine.token_specs()
+    for spec in specs {
+        let meta = find_control_meta(spec.path)
+        assert meta.is_some()
+    }
+    assert all_editor_tabs().len() == 7u64
+}
+
+test "slider clamping step quantization and drag-coalesced undo" {
+    let ed = VisualThemeEditor.for_builtin(.Desktop, playcaddy.theme_engine.DisplayConstraints {}) catch {
+        _ => { assert false; return }
+    }
+    assert !ed.can_undo()
+    assert !ed.is_dirty()
+
+    // Out-of-range finite values clamp cleanly into [min, max]
+    ed.set_slider("tokens.radii.cover", 500.0) catch { _ => { assert false } }
+    assert ed.current().radii.cover == 64.0
+    ed.set_slider("tokens.radii.cover", -15.0) catch { _ => { assert false } }
+    assert ed.current().radii.cover == 0.0
+
+    // Step quantization on fractional slider (hover_scale: 1.0..1.3, step 0.01)
+    ed.set_slider("tokens.effects.hover_scale", 1.124) catch { _ => { assert false } }
+    assert ed.current().effects.hover_scale == 1.12
+
+    // Whole slider snaps cleanly (fullscreen rows: 1..6, step 1)
+    ed.set_slider("layout.fullscreen.rows", 3.6) catch { _ => { assert false } }
+    assert ed.current().layout.fullscreen_rows == 4u64
+
+    // Non-finite value is rejected without mutating state
+    let nan_val = 0.0 / 0.0
+    let bad = try ed.set_slider("tokens.radii.cover", nan_val)
+    assert bad.is_err()
+    assert ed.current().radii.cover == 0.0
+
+    // Wrong control kind rejected cleanly
+    let wrong_kind = try ed.set_slider("tokens.colors.accent", 10.0)
+    assert wrong_kind.is_err()
+
+    // Drag coalescing: 4 drags between start and end_slider_drag collapse into 1 undo step
+    assert ed.current().surfaces.backdrop_blur == 60.0
+    ed.drag_slider("tokens.backdrop.blur", 45.0) catch { _ => { assert false } }
+    ed.drag_slider("tokens.backdrop.blur", 30.0) catch { _ => { assert false } }
+    ed.drag_slider("tokens.backdrop.blur", 18.0) catch { _ => { assert false } }
+    ed.drag_slider("tokens.backdrop.blur", 999.0) catch { _ => { assert false } }
+    ed.end_slider_drag()
+    assert ed.current().surfaces.backdrop_blur == 200.0
+
+    // Single undo restores 60.0 directly
+    assert ed.undo()
+    assert ed.current().surfaces.backdrop_blur == 60.0
+    assert ed.can_redo()
+    assert ed.redo()
+    assert ed.current().surfaces.backdrop_blur == 200.0
+}
+
+test "color hex editor validates strictly and rejects malformed hex cleanly" {
+    let ed = VisualThemeEditor.for_builtin(.Desktop, playcaddy.theme_engine.DisplayConstraints {}) catch {
+        _ => { assert false; return }
+    }
+    let original_accent = ed.current().palette.accent
+
+    // Valid 6-digit and 8-digit hex accepted
+    ed.set_color_hex("tokens.colors.accent", " #ff5500 ") catch { _ => { assert false } }
+    assert ed.current().palette.accent == playcaddy.theme_engine.Ink.from_packed(0xff5500ffu32)
+    assert format_hex(ed.current().palette.accent) == "#ff5500"
+
+    ed.set_color_hex("tokens.colors.surface", "#112233cc") catch { _ => { assert false } }
+    assert ed.current().palette.surface == playcaddy.theme_engine.Ink.from_packed(0x112233ccu32)
+    assert format_hex(ed.current().palette.surface) == "#112233cc"
+
+    // Shorthand 3-digit hex accepted via color.parse_hex
+    ed.set_color_hex("tokens.colors.focus", "#0f8") catch { _ => { assert false } }
+    assert ed.current().palette.focus == playcaddy.theme_engine.Ink.from_packed(0x00ff88ffu32)
+
+    // Malformed hex inputs rejected cleanly without corrupting state
+    let before = ed.current().palette.accent
+    assert (try ed.set_color_hex("tokens.colors.accent", "ff5500")).is_err()
+    assert (try ed.set_color_hex("tokens.colors.accent", "#gggggg")).is_err()
+    assert (try ed.set_color_hex("tokens.colors.accent", "#12345")).is_err()
+    assert (try ed.set_color_hex("tokens.colors.accent", "")).is_err()
+    assert (try ed.set_color_hex("tokens.colors.accent", "rgb(1,2,3)")).is_err()
+    assert (try ed.set_color_hex("tokens.radii.cover", "#ffffff")).is_err()
+    assert ed.current().palette.accent == before
+
+    // Reset single field restores only accent
+    ed.reset_field("tokens.colors.accent")
+    assert ed.current().palette.accent == original_accent
+    assert ed.current().palette.surface == playcaddy.theme_engine.Ink.from_packed(0x112233ccu32)
+}
+
+test "wcag contrast ratio math and live accessibility panel" {
+    let white = playcaddy.theme_engine.Ink.from_packed(0xffffffffu32)
+    let black = playcaddy.theme_engine.Ink.from_packed(0x000000ffu32)
+    let mid_gray = playcaddy.theme_engine.Ink.from_packed(0x777777ffu32)
+
+    let bw = check_wcag_contrast("White on Black", white, black)
+    assert bw.ratio > 20.9 && bw.ratio <= 21.01
+    assert bw.level == .Aaa
+    assert bw.passes_aaa
+    assert bw.passes_aa
+    assert bw.passes_aa_large
+
+    let same = check_wcag_contrast("Same", mid_gray, mid_gray)
+    assert same.ratio >= 0.99 && same.ratio <= 1.01
+    assert same.level == .Fail
+    assert !same.passes_aa_large
+
+    // Translucent surface composites accurately over dark background
+    let semi_white = playcaddy.theme_engine.Ink { r: 255u8, g: 255u8, b: 255u8, a: 128u8 }
+    let comp = composite_over(semi_white, black)
+    assert comp.a == 255u8
+    assert comp.r >= 127u8 && comp.r <= 129u8
+
+    // Live accessibility panel updates Layer 4 constraints immediately
+    let ed = VisualThemeEditor.for_builtin(.Desktop, playcaddy.theme_engine.DisplayConstraints {}) catch {
+        _ => { assert false; return }
+    }
+    // Deliberately make text low contrast
+    ed.set_color_hex("tokens.colors.text", "#1a1e28") catch { _ => { assert false } }
+    let bad_view = ed.accessibility_view()
+    assert !bad_view.all_text_aa_pass
+
+    // Enabling high_contrast + reduced_motion + font_scale enforces readable WCAG compliance immediately
+    ed.set_accessibility(AccessibilityInput {
+        font_scale: 1.5,
+        reduced_motion: true,
+        high_contrast: true,
+    })
+    let good_view = ed.accessibility_view()
+    assert good_view.high_contrast
+    assert good_view.reduced_motion
+    assert good_view.all_text_aa_pass
+    assert good_view.effective_font_size_pt >= 21.0
+    assert !ed.current().effects.motion
+    assert !ed.current().media.microtrailers
+    assert !ed.current().surfaces.acrylic
+
+    // Individual accessibility setters update cleanly
+    ed.set_high_contrast(false)
+    ed.set_reduced_motion(false)
+    ed.set_accessibility_font_scale(2.0)
+    assert !ed.limits().high_contrast
+    assert !ed.limits().reduced_motion
+    assert ed.current().fonts.size >= 28.0
+}
+
+test "15-section details order move-up move-down drag-reorder collapse undo redo reset" {
+    let ed = VisualThemeEditor.for_builtin(.Desktop, playcaddy.theme_engine.DisplayConstraints {}) catch {
+        _ => { assert false; return }
+    }
+    let initial = ed.details_order()
+    assert initial.len() == 15u64
+    assert initial[0] == .Hltb
+    assert initial[1] == .Details
+    assert initial[14] == .Web
+
+    // Cannot move first item up or last item down
+    assert !ed.move_section_up(.Hltb)
+    assert !ed.move_section_down(.Web)
+
+    // Move Details up to index 0
+    assert ed.move_section_up(.Details)
+    assert ed.details_order()[0] == .Details
+    assert ed.details_order()[1] == .Hltb
+
+    // Move Details down back to index 1
+    assert ed.move_section_down(.Details)
+    assert ed.details_order()[0] == .Hltb
+    assert ed.details_order()[1] == .Details
+
+    // Drag Web (index 14) to top (index 0)
+    assert ed.move_section_to(14u64, 0u64)
+    let reordered = ed.details_order()
+    assert reordered.len() == 15u64
+    assert reordered[0] == .Web
+    assert reordered[1] == .Hltb
+    assert reordered[14] == .SteamScreenshots
+
+    // Out of bounds drag rejected cleanly
+    assert !ed.move_section_to(0u64, 99u64)
+    assert !ed.move_section_to(3u64, 3u64)
+
+    // Toggle collapse preview state
+    assert !ed.is_section_collapsed(.Notes)
+    assert ed.toggle_section_collapsed(.Notes)
+    assert ed.is_section_collapsed(.Notes)
+    let view = ed.view()
+    assert view.details_sections.len() == 15u64
+    assert view.details_sections[0].section == .Web
+    assert !view.details_sections[0].can_move_up
+    assert view.details_sections[0].can_move_down
+
+    // Undo reverses drag reorder cleanly
+    assert ed.undo()
+    assert ed.details_order()[0] == .Hltb
+    assert ed.redo()
+    assert ed.details_order()[0] == .Web
+
+    // Reset all restores theme defaults and clears collapsed state
+    ed.reset_all_to_theme()
+    assert ed.details_order() == initial
+    assert !ed.is_section_collapsed(.Notes)
+    assert !ed.is_dirty()
+}
+
+test "export overrides and full shareable theme.toml round-trip parse cleanly" {
+    let ed = VisualThemeEditor.for_builtin(.Desktop, playcaddy.theme_engine.DisplayConstraints {}) catch {
+        _ => { assert false; return }
+    }
+    ed.set_color_hex("tokens.colors.accent", "#ff77aa") catch { _ => { assert false } }
+    ed.set_slider("tokens.radii.cover", 18.0) catch { _ => { assert false } }
+    ed.set_toggle("layout.show_cover_subtitles", true) catch { _ => { assert false } }
+    ed.set_text("tokens.fonts.body", "Inter \"UI\" \\ Regular") catch { _ => { assert false } }
+    assert ed.move_section_to(14u64, 0u64)
+
+    // 1. User overrides diff round-trip
+    let diff_toml = ed.export_overrides_toml()
+    let parsed_ov = playcaddy.theme_engine.parse_overrides(diff_toml) catch {
+        _ => { assert false; return }
+    }
+    assert parsed_ov.base == "customnovax"
+    assert parsed_ov.tokens.len() == 5u64
+
+    // 2. Full standalone shareable theme.toml validation & round-trip
+    assert (try ed.export_full_theme_toml("../bad", "Name", "Author")).is_err()
+    assert (try ed.export_full_theme_toml("good-id", "   ", "Author")).is_err()
+
+    let full_toml = ed.export_full_theme_toml("neon-dusk", "Neon Dusk", "Alberto") catch {
+        _ => { assert false; return }
+    }
+    let parsed_doc = playcaddy.theme_engine.parse_theme(full_toml) catch {
+        _ => { assert false; return }
+    }
+    assert parsed_doc.meta.id == "neon-dusk"
+    assert parsed_doc.meta.name == "Neon Dusk"
+    assert parsed_doc.meta.author == "Alberto"
+    assert parsed_doc.meta.mode == .Desktop
+
+    let resolved_original = ed.current().to_owned()
+    let resolved_roundtrip = playcaddy.theme_engine.resolve_theme(
+        parsed_doc,
+        playcaddy.theme_engine.TokenSet.new(),
+        playcaddy.theme_engine.DisplayConstraints {},
+    )
+    assert resolved_roundtrip.palette == resolved_original.palette
+    assert resolved_roundtrip.fonts == resolved_original.fonts
+    assert resolved_roundtrip.radii == resolved_original.radii
+    assert resolved_roundtrip.spacing == resolved_original.spacing
+    assert resolved_roundtrip.surfaces == resolved_original.surfaces
+    assert resolved_roundtrip.cover == resolved_original.cover
+    assert resolved_roundtrip.effects == resolved_original.effects
+    assert resolved_roundtrip.layout == resolved_original.layout
+    assert resolved_roundtrip.media == resolved_original.media
+}
+
+test "declarative ThemeEditorView tracks tabs modified counts and toggles" {
+    let ed = VisualThemeEditor.for_builtin(.Fullscreen, playcaddy.theme_engine.DisplayConstraints {}) catch {
+        _ => { assert false; return }
+    }
+    ed.select_tab(.CoversGrid)
+    assert ed.active_tab() == .CoversGrid
+    let flipped = ed.toggle_flag("layout.show_store_banners") catch { _ => { assert false; return } }
+    assert flipped == true
+
+    let view = ed.view()
+    assert view.theme_id == "aniki-remake"
+    assert view.mode == .Fullscreen
+    assert view.active_tab == .CoversGrid
+    assert view.override_count == 1u64
+    assert view.is_dirty
+    assert view.tabs.len() == 7u64
+    let found_covers_badge = false
+    for tab in view.tabs {
+        if tab.tab == .CoversGrid {
+            assert tab.active
+            assert tab.modified_count == 1u64
+            found_covers_badge = true
+        }
+    }
+    assert found_covers_badge
+    assert !view.controls.is_empty()
+
+    // Fullscreen custom theme export preserves mode = "fullscreen" and escapes quotes cleanly
+    let fs_toml = ed.export_full_theme_toml("aniki-custom", "Aniki \"Pro\"", "Studio \\ Dev") catch {
+        _ => { assert false; return }
+    }
+    let fs_doc = playcaddy.theme_engine.parse_theme(fs_toml) catch { _ => { assert false; return } }
+    assert fs_doc.meta.mode == .Fullscreen
+    assert fs_doc.meta.name == "Aniki \"Pro\""
+    assert fs_doc.meta.author == "Studio \\ Dev"
+}

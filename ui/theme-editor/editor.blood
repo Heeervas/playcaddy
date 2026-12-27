@@ -1,0 +1,701 @@
+/// Stateful live visual theme editor wrapping `playcaddy.theme_engine.ThemeEditorState`.
+namespace playcaddy.theme_editor
+
+/// High-level live visual theme editor state.
+/// Maintains category navigation, interactive 15-section collapse previews,
+/// live accessibility constraints, undo/redo, and full/diff TOML export.
+pub struct VisualThemeEditor {
+    priv base_theme: playcaddy.theme_engine.ThemeDocument,
+    priv state: playcaddy.theme_engine.ThemeEditorState,
+    priv limits: playcaddy.theme_engine.DisplayConstraints,
+    priv active_tab: EditorTab,
+    priv collapsed_sections: Vec<playcaddy.theme_engine.DetailsSection>,
+}
+
+pub fn VisualThemeEditor.new(
+    theme: playcaddy.theme_engine.ThemeDocument,
+    overrides: playcaddy.theme_engine.TokenSet,
+    limits: playcaddy.theme_engine.DisplayConstraints,
+) -> VisualThemeEditor {
+    VisualThemeEditor {
+        base_theme: theme.clone(),
+        state: playcaddy.theme_engine.ThemeEditorState.new(theme, overrides, limits),
+        limits: limits,
+        active_tab: .Palette,
+        collapsed_sections: [],
+    }
+}
+
+pub fn VisualThemeEditor.for_builtin(
+    mode: playcaddy.model.ThemeMode,
+    limits: playcaddy.theme_engine.DisplayConstraints,
+) -> VisualThemeEditor fails { playcaddy.theme_engine.ThemeError } {
+    let doc = playcaddy.theme_engine.builtin_theme(mode)?
+    VisualThemeEditor.new(doc, playcaddy.theme_engine.TokenSet.new(), limits)
+}
+
+pub fn VisualThemeEditor.active_tab(ed: VisualThemeEditor) -> EditorTab {
+    ed.active_tab
+}
+
+pub fn VisualThemeEditor.select_tab(mut ed: VisualThemeEditor, tab: EditorTab) {
+    ed.state.end_drag()
+    ed.active_tab = tab
+}
+
+pub fn VisualThemeEditor.current(ed: VisualThemeEditor) -> view playcaddy.theme_engine.ResolvedTheme {
+    ed.state.current()
+}
+
+pub fn VisualThemeEditor.overrides(ed: VisualThemeEditor) -> view playcaddy.theme_engine.TokenSet {
+    ed.state.overrides()
+}
+
+pub fn VisualThemeEditor.limits(ed: VisualThemeEditor) -> playcaddy.theme_engine.DisplayConstraints {
+    ed.limits
+}
+
+pub fn VisualThemeEditor.can_undo(ed: VisualThemeEditor) -> bool {
+    ed.state.can_undo()
+}
+
+pub fn VisualThemeEditor.can_redo(ed: VisualThemeEditor) -> bool {
+    ed.state.can_redo()
+}
+
+pub fn VisualThemeEditor.is_dirty(ed: VisualThemeEditor) -> bool {
+    ed.state.overrides().len() > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Typed control mutations
+// ---------------------------------------------------------------------------
+
+/// Sets a numeric slider token with min/max clamping and step quantization (single undo step).
+pub fn VisualThemeEditor.set_slider(mut ed: VisualThemeEditor, path: str, raw_value: f64) fails { EditorError } {
+    let val = prepare_slider_value(path, raw_value)?
+    ed.state.set(path, .Number(val)) catch {
+        issue => { fail EditorError.EngineRejected { path: issue.path, message: issue.message } }
+    }
+}
+
+/// Drags a numeric slider token: repeated calls for the same `path` before `end_slider_drag`
+/// coalesce into a single undo step.
+pub fn VisualThemeEditor.drag_slider(mut ed: VisualThemeEditor, path: str, raw_value: f64) fails { EditorError } {
+    let val = prepare_slider_value(path, raw_value)?
+    ed.state.drag(path, .Number(val)) catch {
+        issue => { fail EditorError.EngineRejected { path: issue.path, message: issue.message } }
+    }
+}
+
+pub fn VisualThemeEditor.end_slider_drag(mut ed: VisualThemeEditor) {
+    ed.state.end_drag()
+}
+
+/// Sets a color token from a hex string (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`), rejecting malformed input.
+pub fn VisualThemeEditor.set_color_hex(mut ed: VisualThemeEditor, path: str, hex_input: str) fails { EditorError } {
+    let spec = require_token_spec(path)?
+    if !(spec.kind is .Color) {
+        fail EditorError.WrongControlKind { path: path.clone(), expected: "color" }
+    }
+    let ink = parse_hex_ink(path, hex_input)?
+    ed.state.set(path, .Color(ink)) catch {
+        issue => { fail EditorError.EngineRejected { path: issue.path, message: issue.message } }
+    }
+}
+
+/// Sets a color token directly from a typed `Ink`.
+pub fn VisualThemeEditor.set_color_ink(
+    mut ed: VisualThemeEditor,
+    path: str,
+    ink: playcaddy.theme_engine.Ink,
+) fails { EditorError } {
+    let spec = require_token_spec(path)?
+    if !(spec.kind is .Color) {
+        fail EditorError.WrongControlKind { path: path.clone(), expected: "color" }
+    }
+    ed.state.set(path, .Color(ink)) catch {
+        issue => { fail EditorError.EngineRejected { path: issue.path, message: issue.message } }
+    }
+}
+
+/// Sets a boolean flag token.
+pub fn VisualThemeEditor.set_toggle(mut ed: VisualThemeEditor, path: str, enabled: bool) fails { EditorError } {
+    let spec = require_token_spec(path)?
+    if !(spec.kind is .Flag) {
+        fail EditorError.WrongControlKind { path: path.clone(), expected: "toggle" }
+    }
+    ed.state.set(path, .Flag(enabled)) catch {
+        issue => { fail EditorError.EngineRejected { path: issue.path, message: issue.message } }
+    }
+}
+
+/// Flips a boolean flag token and returns its new state.
+pub fn VisualThemeEditor.toggle_flag(mut ed: VisualThemeEditor, path: str) -> bool fails { EditorError } {
+    let spec = require_token_spec(path)?
+    if !(spec.kind is .Flag) {
+        fail EditorError.WrongControlKind { path: path.clone(), expected: "toggle" }
+    }
+    let current_val = match ed.effective_token_value(spec) {
+        .Flag(on) => on,
+        _ => false,
+    }
+    let next = !current_val
+    ed.set_toggle(path, next)?
+    next
+}
+
+/// Sets a text or choice token (e.g., font family or cover aspect).
+pub fn VisualThemeEditor.set_text(mut ed: VisualThemeEditor, path: str, value: str) fails { EditorError } {
+    let spec = require_token_spec(path)?
+    match spec.kind {
+        .Text | .Choice(_) => {}
+        _ => { fail EditorError.WrongControlKind { path: path.clone(), expected: "text" } }
+    }
+    let trimmed = value.trim()
+    if trimmed.is_empty() || trimmed.len() > 128u64 {
+        fail EditorError.InvalidText { path: path.clone(), reason: "expected 1 to 128 bytes of text" }
+    }
+    ed.state.set(path, .Text(trimmed)) catch {
+        issue => { fail EditorError.EngineRejected { path: issue.path, message: issue.message } }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interactive 15-section details-order re-orderer & collapse preview
+// ---------------------------------------------------------------------------
+
+pub fn VisualThemeEditor.details_order(ed: VisualThemeEditor) -> Vec<playcaddy.theme_engine.DetailsSection> {
+    ed.state.current().layout.details_order.clone()
+}
+
+pub fn VisualThemeEditor.move_section_up(
+    mut ed: VisualThemeEditor,
+    section: playcaddy.theme_engine.DetailsSection,
+) -> bool {
+    let order = ed.state.current().layout.details_order.clone()
+    let .Some(idx) = find_section_index(order, section) else { return false }
+    if idx == 0u64 {
+        return false
+    }
+    ed.move_section_to(idx, idx - 1u64)
+}
+
+pub fn VisualThemeEditor.move_section_down(
+    mut ed: VisualThemeEditor,
+    section: playcaddy.theme_engine.DetailsSection,
+) -> bool {
+    let order = ed.state.current().layout.details_order.clone()
+    let .Some(idx) = find_section_index(order, section) else { return false }
+    if idx + 1u64 >= order.len() {
+        return false
+    }
+    ed.move_section_to(idx, idx + 1u64)
+}
+
+/// Drag-and-drop reorder: moves section at `from_index` to `to_index` as a single undoable step.
+pub fn VisualThemeEditor.move_section_to(mut ed: VisualThemeEditor, from_index: u64, to_index: u64) -> bool {
+    let order = ed.state.current().layout.details_order.clone()
+    let n = order.len()
+    if from_index >= n || to_index >= n || from_index == to_index {
+        return false
+    }
+    let moved = order[from_index]
+    let next: Vec<playcaddy.theme_engine.DetailsSection> = []
+    for i in 0..n {
+        if i != from_index {
+            next.push(order[i])
+        }
+    }
+    let final_order: Vec<playcaddy.theme_engine.DetailsSection> = []
+    for i in 0..next.len() {
+        if i == to_index {
+            final_order.push(moved)
+        }
+        final_order.push(next[i])
+    }
+    if to_index >= next.len() {
+        final_order.push(moved)
+    }
+    let res = try ed.state.set("layout.details.order", .Sections(move final_order))
+    res.is_ok()
+}
+
+pub fn VisualThemeEditor.is_section_collapsed(
+    ed: VisualThemeEditor,
+    section: playcaddy.theme_engine.DetailsSection,
+) -> bool {
+    ed.collapsed_sections.contains(section)
+}
+
+pub fn VisualThemeEditor.toggle_section_collapsed(
+    mut ed: VisualThemeEditor,
+    section: playcaddy.theme_engine.DetailsSection,
+) -> bool {
+    let next_collapsed = !ed.collapsed_sections.contains(section)
+    ed.set_section_collapsed(section, next_collapsed)
+    next_collapsed
+}
+
+pub fn VisualThemeEditor.set_section_collapsed(
+    mut ed: VisualThemeEditor,
+    section: playcaddy.theme_engine.DetailsSection,
+    collapsed: bool,
+) {
+    if collapsed {
+        if !ed.collapsed_sections.contains(section) {
+            ed.collapsed_sections.push(section)
+        }
+    } else {
+        let kept: Vec<playcaddy.theme_engine.DetailsSection> = []
+        for s in ed.collapsed_sections {
+            if s != section {
+                kept.push(s)
+            }
+        }
+        ed.collapsed_sections = move kept
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Accessibility Panel (Layer 4 DisplayConstraints + WCAG Contrast)
+// ---------------------------------------------------------------------------
+
+pub fn VisualThemeEditor.set_accessibility(mut ed: VisualThemeEditor, input: AccessibilityInput) {
+    let clamped_scale = if !std.f64.is_finite(input.font_scale) || input.font_scale <= 0.0 {
+        0.0
+    } else {
+        std.f64.min(std.f64.max(input.font_scale, 0.75), 3.0)
+    }
+    ed.limits = playcaddy.theme_engine.DisplayConstraints {
+        reduced_motion: input.reduced_motion,
+        high_contrast: input.high_contrast,
+        min_font_scale: clamped_scale.to_f32(),
+    }
+    ed.state.set_limits(ed.limits)
+}
+
+pub fn VisualThemeEditor.set_accessibility_font_scale(mut ed: VisualThemeEditor, font_scale: f64) {
+    ed.set_accessibility(AccessibilityInput {
+        font_scale: font_scale,
+        reduced_motion: ed.limits.reduced_motion,
+        high_contrast: ed.limits.high_contrast,
+    })
+}
+
+pub fn VisualThemeEditor.set_reduced_motion(mut ed: VisualThemeEditor, reduced_motion: bool) {
+    ed.set_accessibility(AccessibilityInput {
+        font_scale: ed.limits.min_font_scale.to_f64(),
+        reduced_motion: reduced_motion,
+        high_contrast: ed.limits.high_contrast,
+    })
+}
+
+pub fn VisualThemeEditor.set_high_contrast(mut ed: VisualThemeEditor, high_contrast: bool) {
+    ed.set_accessibility(AccessibilityInput {
+        font_scale: ed.limits.min_font_scale.to_f64(),
+        reduced_motion: ed.limits.reduced_motion,
+        high_contrast: high_contrast,
+    })
+}
+
+pub fn VisualThemeEditor.accessibility_view(ed: VisualThemeEditor) -> AccessibilityView {
+    let resolved = ed.state.current()
+    let checks = evaluate_palette_contrast(resolved.palette)
+    let all_text_aa = true
+    for chk in checks {
+        if chk.label.starts_with("Text") || chk.label.starts_with("Muted Text") {
+            if !chk.passes_aa {
+                all_text_aa = false
+            }
+        }
+    }
+    let scale = if ed.limits.min_font_scale > 0.0 {
+        ed.limits.min_font_scale.to_f64()
+    } else {
+        (resolved.fonts.size / playcaddy.theme_engine.READABLE_BODY_SIZE).to_f64()
+    }
+    AccessibilityView {
+        font_scale: scale,
+        effective_font_size_pt: resolved.fonts.size,
+        reduced_motion: ed.limits.reduced_motion,
+        high_contrast: ed.limits.high_contrast,
+        contrast_checks: move checks,
+        all_text_aa_pass: all_text_aa,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// History, Reset, and Export Actions
+// ---------------------------------------------------------------------------
+
+pub fn VisualThemeEditor.undo(mut ed: VisualThemeEditor) -> bool {
+    ed.state.undo()
+}
+
+pub fn VisualThemeEditor.redo(mut ed: VisualThemeEditor) -> bool {
+    ed.state.redo()
+}
+
+pub fn VisualThemeEditor.reset_field(mut ed: VisualThemeEditor, path: str) {
+    ed.state.reset_token(path)
+}
+
+pub fn VisualThemeEditor.reset_all_to_theme(mut ed: VisualThemeEditor) {
+    ed.state.reset_to_theme()
+    ed.collapsed_sections.clear()
+}
+
+/// Exports only the user's diff overrides as TOML parseable by `playcaddy.theme_engine.parse_overrides`.
+pub fn VisualThemeEditor.export_overrides_toml(ed: VisualThemeEditor) -> str {
+    ed.state.export_diff()
+}
+
+/// Exports a complete, standalone, shareable `theme.toml` package parseable by
+/// `playcaddy.theme_engine.parse_theme`.
+pub fn VisualThemeEditor.export_full_theme_toml(
+    ed: VisualThemeEditor,
+    new_id: str,
+    new_name: str,
+    author: str,
+) -> str fails { EditorError } {
+    let clean_id = new_id.trim()
+    if !is_valid_theme_id(clean_id) {
+        fail EditorError.InvalidThemeMetadata {
+            field: "theme.id",
+            reason: "use 1..64 lowercase letters, digits, and internal dashes",
+        }
+    }
+    let clean_name = new_name.trim()
+    if clean_name.is_empty() || clean_name.len() > 128u64 {
+        fail EditorError.InvalidThemeMetadata {
+            field: "theme.name",
+            reason: "expected 1 to 128 bytes of text",
+        }
+    }
+    let clean_author = author.trim()
+    if clean_author.is_empty() || clean_author.len() > 128u64 {
+        fail EditorError.InvalidThemeMetadata {
+            field: "theme.author",
+            reason: "expected 1 to 128 bytes of text",
+        }
+    }
+
+    let mode_str = match ed.base_theme.meta.mode {
+        .Desktop => "desktop",
+        .Fullscreen => "fullscreen",
+    }
+    let merged = playcaddy.theme_engine.merge_layers(ed.base_theme.tokens, ed.state.overrides())
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("# Exported custom PlayCaddy Theme Spec v1 package\n\n")
+    out.push_str("[theme]\n")
+    out.push_str("id = ${toml_quote(clean_id)}\n")
+    out.push_str("name = ${toml_quote(clean_name)}\n")
+    out.push_str("version = \"1.0.0\"\n")
+    out.push_str("mode = \"$mode_str\"\n")
+    out.push_str("author = ${toml_quote(clean_author)}\n")
+
+    let current_table = ""
+    for spec in playcaddy.theme_engine.token_specs() {
+        let val = merged.get(spec.path) ?? spec.default.clone()
+        let (head, key) = split_dotted_path(spec.path)
+        if head != current_table {
+            out.push_str("\n[$head]\n")
+            current_table = move head
+        }
+        out.push_str("$key = ${format_toml_value(val, spec.kind)}\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Declarative View Model Construction
+// ---------------------------------------------------------------------------
+
+/// Builds controls for a specific editor category tab.
+pub fn VisualThemeEditor.controls_for_tab(ed: VisualThemeEditor, tab: EditorTab) -> Vec<EditorControl> {
+    let out: Vec<EditorControl> = []
+    for meta in control_catalog() {
+        if meta.tab != tab {
+            continue
+        }
+        let .Some(spec) = find_token_spec(meta.path) else { continue }
+        if spec.kind is .Sections {
+            continue
+        }
+        let base_val = ed.base_theme.tokens.get(spec.path) ?? spec.default.clone()
+        let cur_val = ed.state.overrides().get(spec.path) ?? base_val.clone()
+        let modified = ed.state.overrides().get(spec.path).is_some()
+
+        match spec.kind {
+            .Color => {
+                let ink = if cur_val is .Color(v) { v } else { playcaddy.theme_engine.Ink.from_packed(0u32) }
+                let def_ink = if base_val is .Color(v) { v } else { playcaddy.theme_engine.Ink.from_packed(0u32) }
+                out.push(.Color(ColorControl {
+                    path: spec.path.clone(),
+                    label: meta.label.clone(),
+                    tab: tab,
+                    value: ink,
+                    hex: format_hex(ink),
+                    default_value: def_ink,
+                    default_hex: format_hex(def_ink),
+                    allows_alpha: meta.allows_alpha,
+                    is_modified: modified,
+                }))
+            }
+            .Number { lo, hi } => {
+                let v = if cur_val is .Number(n) { n } else { lo }
+                let dv = if base_val is .Number(n) { n } else { lo }
+                out.push(.Slider(SliderControl {
+                    path: spec.path.clone(),
+                    label: meta.label.clone(),
+                    tab: tab,
+                    value: v,
+                    default_value: dv,
+                    min: lo,
+                    max: hi,
+                    step: meta.step,
+                    unit: meta.unit.clone(),
+                    is_whole: false,
+                    is_modified: modified,
+                }))
+            }
+            .Whole { lo, hi } => {
+                let v = if cur_val is .Number(n) { n } else { lo }
+                let dv = if base_val is .Number(n) { n } else { lo }
+                out.push(.Slider(SliderControl {
+                    path: spec.path.clone(),
+                    label: meta.label.clone(),
+                    tab: tab,
+                    value: v,
+                    default_value: dv,
+                    min: lo,
+                    max: hi,
+                    step: if meta.step > 0.0 { meta.step } else { 1.0 },
+                    unit: meta.unit.clone(),
+                    is_whole: true,
+                    is_modified: modified,
+                }))
+            }
+            .Flag => {
+                let on = if cur_val is .Flag(b) { b } else { false }
+                let def_on = if base_val is .Flag(b) { b } else { false }
+                out.push(.Toggle(ToggleControl {
+                    path: spec.path.clone(),
+                    label: meta.label.clone(),
+                    tab: tab,
+                    value: on,
+                    default_value: def_on,
+                    is_modified: modified,
+                }))
+            }
+            .Text => {
+                let s = if cur_val is .Text(t) { t } else { "" }
+                let ds = if base_val is .Text(t) { t } else { "" }
+                out.push(.Text(TextControl {
+                    path: spec.path.clone(),
+                    label: meta.label.clone(),
+                    tab: tab,
+                    value: s,
+                    default_value: ds,
+                    choices: [],
+                    is_modified: modified,
+                }))
+            }
+            .Choice(of) => {
+                let s = if cur_val is .Text(t) { t } else { "" }
+                let ds = if base_val is .Text(t) { t } else { "" }
+                out.push(.Text(TextControl {
+                    path: spec.path.clone(),
+                    label: meta.label.clone(),
+                    tab: tab,
+                    value: s,
+                    default_value: ds,
+                    choices: of.clone(),
+                    is_modified: modified,
+                }))
+            }
+            .Sections => {}
+        }
+    }
+    out
+}
+
+/// Produces the complete declarative `ThemeEditorView` for rendering.
+pub fn VisualThemeEditor.view(ed: VisualThemeEditor) -> ThemeEditorView {
+    let tabs: Vec<EditorTabItem> = []
+    for tab in all_editor_tabs() {
+        tabs.push(EditorTabItem {
+            tab: tab,
+            label: tab.label(),
+            active: tab == ed.active_tab,
+            modified_count: ed.modified_count_for_tab(tab),
+        })
+    }
+
+    let order = ed.state.current().layout.details_order.clone()
+    let n = order.len()
+    let rows: Vec<DetailsSectionRow> = []
+    for i in 0..n {
+        let sec = order[i]
+        rows.push(DetailsSectionRow {
+            section: sec,
+            name: sec.name(),
+            index: i,
+            can_move_up: i > 0u64,
+            can_move_down: i + 1u64 < n,
+            collapsed: ed.collapsed_sections.contains(sec),
+        })
+    }
+
+    ThemeEditorView {
+        theme_id: ed.base_theme.meta.id.clone(),
+        theme_name: ed.base_theme.meta.name.clone(),
+        theme_author: ed.base_theme.meta.author.clone(),
+        mode: ed.base_theme.meta.mode,
+        active_tab: ed.active_tab,
+        tabs: move tabs,
+        can_undo: ed.state.can_undo(),
+        can_redo: ed.state.can_redo(),
+        override_count: ed.state.overrides().len(),
+        is_dirty: ed.state.overrides().len() > 0u64,
+        controls: ed.controls_for_tab(ed.active_tab),
+        details_sections: move rows,
+        accessibility: ed.accessibility_view(),
+        preview_theme: ed.state.current().to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn VisualThemeEditor.modified_count_for_tab(ed: VisualThemeEditor, tab: EditorTab) -> u64 {
+    let count: u64 = 0
+    for meta in control_catalog() {
+        if meta.tab == tab && ed.state.overrides().get(meta.path).is_some() {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn VisualThemeEditor.effective_token_value(
+    ed: VisualThemeEditor,
+    spec: playcaddy.theme_engine.TokenSpec,
+) -> playcaddy.theme_engine.TokenValue {
+    ed.state.overrides().get(spec.path) ?? ed.base_theme.tokens.get(spec.path) ?? spec.default.clone()
+}
+
+priv fn require_token_spec(path: str) -> playcaddy.theme_engine.TokenSpec fails { EditorError } {
+    let .Some(spec) = find_token_spec(path) else {
+        fail EditorError.UnknownControl { path: path.clone() }
+    }
+    spec
+}
+
+priv fn prepare_slider_value(path: str, raw_value: f64) -> f64 fails { EditorError } {
+    let spec = require_token_spec(path)?
+    let step = match find_control_meta(path) {
+        .Some(meta) => meta.step,
+        .None => 0.0,
+    }
+    match spec.kind {
+        .Number { lo, hi } => clamp_and_step(raw_value, lo, hi, step, false, path)?,
+        .Whole { lo, hi } => clamp_and_step(raw_value, lo, hi, if step > 0.0 { step } else { 1.0 }, true, path)?,
+        _ => { fail EditorError.WrongControlKind { path: path.clone(), expected: "slider" } }
+    }
+}
+
+priv fn find_section_index(
+    order: Vec<playcaddy.theme_engine.DetailsSection>,
+    target: playcaddy.theme_engine.DetailsSection,
+) -> Option<u64> {
+    for i in 0..order.len() {
+        if order[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_valid_theme_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c == '-' && i > 0u64)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_dotted_path(path: str) -> (str, str) {
+    let cut: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '.' {
+            cut = i
+        }
+    }
+    (path[..cut].clone(), path[cut + 1..].clone())
+}
+
+priv fn format_toml_value(
+    value: playcaddy.theme_engine.TokenValue,
+    kind: playcaddy.theme_engine.TokenKind,
+) -> str {
+    match value {
+        .Color(ink) => "\"${format_hex_rgba(ink)}\"",
+        .Number(v) => {
+            if kind is .Whole { .. } {
+                "${std.f64.floor(v + 0.5).to_i64()}"
+            } else {
+                "$v"
+            }
+        }
+        .Flag(on) => "$on",
+        .Text(s) => toml_quote(s),
+        .Sections(order) => {
+            let items: Vec<str> = []
+            for sec in order {
+                items.push("\"${sec.name()}\"")
+            }
+            "[${std.text.join(items, ", ")}]"
+        }
+    }
+}
+
+priv fn toml_quote(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            out.push_str("\\u00${hex_u8(c)}")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_u8(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (v / 16u8).to_u64()
+    let lo = (v % 16u8).to_u64()
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}

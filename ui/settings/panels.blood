@@ -1,0 +1,579 @@
+/// Domain-specific Settings panel models:
+/// 1. Plugins & Permissions (Lua sandboxed vs Trusted Worker full-access trust badges & inline consent)
+/// 2. Migration & Import (reconciliation.json summary, read-only Playnite validator, passive Activity Drawer intent)
+/// 3. Flow Launcher (keyword, live IPC, atomic fallback projection, !fav / !installed / HLTB toggles)
+namespace playcaddy.settings
+
+// ===========================================================================
+// 1. Plugins & Permissions View (Zero Modal Plugin Dialogs)
+// ===========================================================================
+
+/// Explicit execution & trust classification per Plugin Protocol v1.
+@derive(Copy, Eq, Show)
+pub enum TrustBadge {
+    SandboxedLua,
+    FullAccessTrusted,
+}
+
+pub fn TrustBadge.label(badge: TrustBadge) -> str {
+    match badge {
+        .SandboxedLua => "Sandboxed Lua (lua)",
+        .FullAccessTrusted => "Full Access / Trusted (trusted-worker)",
+    }
+}
+
+pub fn TrustBadge.is_sandboxed(badge: TrustBadge) -> bool {
+    badge == .SandboxedLua
+}
+
+/// One row in the Plugins & Permissions view.
+@derive(Eq)
+pub struct PluginPermissionRow {
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub runtime: playcaddy.model.PluginRuntime,
+    pub trust_badge: TrustBadge,
+    /// Non-empty explicit warning for `trusted-worker` plugins; `.None` for sandboxed Lua.
+    pub trust_warning: Option<str>,
+    pub capabilities: Vec<str>,
+    pub network_hosts: Vec<str>,
+    pub ui_bindings: Vec<playcaddy.model.PluginUiBinding>,
+    pub enabled: bool,
+    pub consent_granted: bool,
+    /// Inline non-modal confirmation panel state (never spawns a modal dialog).
+    pub pending_consent_confirmation: bool,
+}
+
+/// Result of attempting to toggle a plugin in the Settings UI.
+@derive(Eq, Show)
+pub enum PluginToggleOutcome {
+    Enabled,
+    Disabled,
+    /// Trusted worker requires explicit inline user confirmation before enabling.
+    RequiresInlineConsent { plugin_id: str },
+    NotFound { plugin_id: str },
+}
+
+/// Pure view model for the Plugins & Permissions section.
+@derive(Eq)
+pub struct PluginsPermissionsModel {
+    pub rows: Vec<PluginPermissionRow>,
+    pub allows_plugin_modal_dialogs: bool,
+}
+
+pub fn PluginsPermissionsModel.from_manifests(
+    manifests: Vec<playcaddy.model.PluginManifest>,
+    enabled_ids: Vec<str>,
+    consented_trusted_ids: Vec<str>,
+) -> PluginsPermissionsModel {
+    let rows: Vec<PluginPermissionRow> = []
+    for m in manifests {
+        let badge: TrustBadge = match m.runtime {
+            .Lua => .SandboxedLua,
+            .TrustedWorker => .FullAccessTrusted,
+        }
+        let warning: Option<str> = match m.runtime {
+            .Lua => .None,
+            .TrustedWorker => .Some(
+                "Full system access (not sandboxed). Windows Job Object bounds cleanup/resources only; enable only if you trust this binary."
+            ),
+        }
+        let has_consent = match m.runtime {
+            .Lua => true,
+            .TrustedWorker => consented_trusted_ids.contains(m.id),
+        }
+        // Hard invariant: an unconsented TrustedWorker can NEVER start enabled.
+        let is_enabled = enabled_ids.contains(m.id) && has_consent
+        rows.push(PluginPermissionRow {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            version: m.version.clone(),
+            runtime: m.runtime,
+            trust_badge: badge,
+            trust_warning: move warning,
+            capabilities: m.capabilities.clone(),
+            network_hosts: m.network_hosts.clone(),
+            ui_bindings: m.ui_bindings.clone(),
+            enabled: is_enabled,
+            consent_granted: has_consent,
+            pending_consent_confirmation: false,
+        })
+    }
+    PluginsPermissionsModel {
+        rows: move rows,
+        allows_plugin_modal_dialogs: false,
+    }
+}
+
+pub fn PluginsPermissionsModel.sandboxed_count(model: PluginsPermissionsModel) -> u64 {
+    let n: u64 = 0
+    for row in model.rows {
+        if row.trust_badge == .SandboxedLua {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn PluginsPermissionsModel.trusted_worker_count(model: PluginsPermissionsModel) -> u64 {
+    let n: u64 = 0
+    for row in model.rows {
+        if row.trust_badge == .FullAccessTrusted {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn PluginsPermissionsModel.find_row(model: PluginsPermissionsModel, plugin_id: str) -> Option<PluginPermissionRow> {
+    for row in model.rows {
+        if row.id == plugin_id {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+/// Toggles a plugin. Sandboxed Lua plugins toggle directly; unconsented `trusted-worker` plugins
+/// enter inline confirmation state and refuse activation until explicitly confirmed.
+pub fn PluginsPermissionsModel.request_toggle(
+    mut model: PluginsPermissionsModel,
+    plugin_id: str,
+) -> PluginToggleOutcome {
+    for i in 0..model.rows.len() {
+        if model.rows[i].id == plugin_id {
+            if model.rows[i].enabled {
+                model.rows[i].enabled = false
+                model.rows[i].pending_consent_confirmation = false
+                return .Disabled
+            }
+            if model.rows[i].runtime == .TrustedWorker && !model.rows[i].consent_granted {
+                model.rows[i].pending_consent_confirmation = true
+                return .RequiresInlineConsent { plugin_id: plugin_id.clone() }
+            }
+            model.rows[i].enabled = true
+            model.rows[i].pending_consent_confirmation = false
+            return .Enabled
+        }
+    }
+    .NotFound { plugin_id: plugin_id.clone() }
+}
+
+/// Confirms explicit inline user consent for a `trusted-worker` plugin and enables it.
+pub fn PluginsPermissionsModel.confirm_trusted_consent(
+    mut model: PluginsPermissionsModel,
+    plugin_id: str,
+) -> bool {
+    for i in 0..model.rows.len() {
+        if model.rows[i].id == plugin_id && model.rows[i].runtime == .TrustedWorker {
+            model.rows[i].consent_granted = true
+            model.rows[i].pending_consent_confirmation = false
+            model.rows[i].enabled = true
+            return true
+        }
+    }
+    false
+}
+
+/// Cancels a pending inline consent prompt without enabling the trusted worker.
+pub fn PluginsPermissionsModel.cancel_trusted_consent(
+    mut model: PluginsPermissionsModel,
+    plugin_id: str,
+) {
+    for i in 0..model.rows.len() {
+        if model.rows[i].id == plugin_id {
+            model.rows[i].pending_consent_confirmation = false
+            return
+        }
+    }
+}
+
+/// Revokes a previously granted `trusted-worker` consent and immediately disables the worker.
+pub fn PluginsPermissionsModel.revoke_trusted_consent(
+    mut model: PluginsPermissionsModel,
+    plugin_id: str,
+) -> bool {
+    for i in 0..model.rows.len() {
+        if model.rows[i].id == plugin_id && model.rows[i].runtime == .TrustedWorker {
+            model.rows[i].consent_granted = false
+            model.rows[i].pending_consent_confirmation = false
+            model.rows[i].enabled = false
+            return true
+        }
+    }
+    false
+}
+
+pub fn PluginsPermissionsModel.enabled_ids(model: PluginsPermissionsModel) -> Vec<str> {
+    let ids: Vec<str> = []
+    for row in model.rows {
+        if row.enabled {
+            ids.push(row.id.clone())
+        }
+    }
+    ids
+}
+
+pub fn PluginsPermissionsModel.consented_trusted_ids(model: PluginsPermissionsModel) -> Vec<str> {
+    let ids: Vec<str> = []
+    for row in model.rows {
+        if row.runtime == .TrustedWorker && row.consent_granted {
+            ids.push(row.id.clone())
+        }
+    }
+    ids
+}
+
+// ===========================================================================
+// 2. Migration & Import Panel Model (One-Way Read-Only Playnite Source)
+// ===========================================================================
+
+/// Parsed summary of the last Playnite `reconciliation.json` report.
+@derive(Eq)
+pub struct ReconciliationSummary {
+    pub source_path: str,
+    pub mode: MigrationMediaMode,
+    pub source_game_count: u64,
+    pub imported_game_count: u64,
+    pub guid_matched_count: u64,
+    pub guid_match_rate: f64,
+    pub installed_count: u64,
+    pub playtime_delta_s: i64,
+    pub media_resolved_count: u64,
+    pub media_missing_count: u64,
+    pub orphan_folder_count: u64,
+    pub db_tables_reconciled: u64,
+    pub completed_at: str,
+}
+
+pub fn ReconciliationSummary.is_clean(rec: ReconciliationSummary) -> bool {
+    rec.source_game_count == rec.imported_game_count
+        && rec.guid_matched_count == rec.source_game_count
+        && rec.media_missing_count == 0u64
+        && rec.playtime_delta_s == 0i64
+}
+
+/// Parses a `reconciliation.json` document into a typed `ReconciliationSummary`.
+pub fn parse_reconciliation_json(json_text: str) -> ReconciliationSummary fails { SettingsError } {
+    let cur = std.json.Cursor.new(json_text)
+    let source_path = cur.str_or("source_path", "") catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.source_path", reason: e.format() } }
+    }
+    let mode_raw = cur.str_or("mode", "hardlink") catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.mode", reason: e.format() } }
+    }
+    let .Some(mode) = MigrationMediaMode.parse(mode_raw) else {
+        fail SettingsError.InvalidValue { key: "reconciliation.mode", reason: "expected \"hardlink\" or \"copy\"" }
+    }
+    let source_games = cur.u64_or("source_game_count", 0u64) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.source_game_count", reason: e.format() } }
+    }
+    let imported_games = cur.u64_or("imported_game_count", 0u64) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.imported_game_count", reason: e.format() } }
+    }
+    let guid_matched = cur.u64_or("guid_matched_count", imported_games) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.guid_matched_count", reason: e.format() } }
+    }
+    let computed_rate = if source_games == 0u64 {
+        100.0
+    } else {
+        let clamped_matched = if guid_matched > source_games { source_games } else { guid_matched }
+        (clamped_matched.to_f64() / source_games.to_f64()) * 100.0
+    }
+    let guid_match_rate = cur.f64_or("guid_match_rate", computed_rate) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.guid_match_rate", reason: e.format() } }
+    }
+    let installed = cur.u64_or("installed_count", 0u64) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.installed_count", reason: e.format() } }
+    }
+    let playtime_delta = cur.i64_or("playtime_delta_s", 0i64) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.playtime_delta_s", reason: e.format() } }
+    }
+    let media_resolved = cur.u64_or("media_resolved_count", 0u64) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.media_resolved_count", reason: e.format() } }
+    }
+    let media_missing = cur.u64_or("media_missing_count", 0u64) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.media_missing_count", reason: e.format() } }
+    }
+    let orphan_folders = cur.u64_or("orphan_folder_count", 0u64) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.orphan_folder_count", reason: e.format() } }
+    }
+    let db_tables = cur.u64_or("db_tables_reconciled", 17u64) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.db_tables_reconciled", reason: e.format() } }
+    }
+    let completed_at = cur.str_or("completed_at", "") catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.completed_at", reason: e.format() } }
+    }
+
+    ReconciliationSummary {
+        source_path: move source_path,
+        mode: mode,
+        source_game_count: source_games,
+        imported_game_count: imported_games,
+        guid_matched_count: guid_matched,
+        guid_match_rate: std.f64.min(std.f64.max(guid_match_rate, 0.0), 100.0),
+        installed_count: installed,
+        playtime_delta_s: playtime_delta,
+        media_resolved_count: media_resolved,
+        media_missing_count: media_missing,
+        orphan_folder_count: orphan_folders,
+        db_tables_reconciled: db_tables,
+        completed_at: move completed_at,
+    }
+}
+
+/// Pure read-only validation result for a Playnite source directory path.
+@derive(Eq, Show)
+pub enum SourcePathValidation {
+    Valid {
+        normalized_path: str,
+        read_only_guaranteed: bool,
+        warning: Option<str>,
+    },
+    Invalid {
+        reason: str,
+    },
+}
+
+/// Validates a Playnite source path purely (zero filesystem mutation).
+/// Rejects empty paths, control characters, path traversal (`..`), and overlapping destination paths.
+pub fn validate_playnite_source_path(source_path: str, destination_path: str) -> SourcePathValidation {
+    let trimmed = source_path.trim()
+    if trimmed.is_empty() {
+        return .Invalid { reason: "Playnite source path must not be empty" }
+    }
+    if trimmed.len() > 512u64 {
+        return .Invalid { reason: "Playnite source path exceeds 512 bytes" }
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
+            return .Invalid { reason: "Playnite source path contains illegal characters" }
+        }
+    }
+    let normalized = trim_trailing_slashes(trimmed.replace("\\", "/"))
+    if normalized.is_empty() {
+        return .Invalid { reason: "Playnite source path must point to a folder" }
+    }
+    for part in normalized.split("/") {
+        if part == ".." {
+            return .Invalid { reason: "Playnite source path must not contain '..' traversal segments" }
+        }
+    }
+    let dest_norm = trim_trailing_slashes(destination_path.trim().replace("\\", "/"))
+    if !dest_norm.is_empty() {
+        let low_src = ascii_lower(normalized)
+        let low_dst = ascii_lower(dest_norm)
+        if low_src == low_dst || low_src.starts_with("$low_dst/") || low_dst.starts_with("$low_src/") {
+            return .Invalid {
+                reason: "Playnite source path must be completely separate from PlayCaddy's data directory",
+            }
+        }
+    }
+    let low = ascii_lower(normalized)
+    let warning: Option<str> = if low.contains("appdata/roaming/playnite") && !low.contains("snapshot") && !low.contains("backup") {
+        .Some("Live Playnite directory detected: close Playnite before migrating. PlayCaddy opens this folder read-only and never modifies it.")
+    } else {
+        .None
+    }
+    .Valid {
+        normalized_path: move normalized,
+        read_only_guaranteed: true,
+        warning: move warning,
+    }
+}
+
+/// Non-blocking job intent dispatched to the passive Activity Drawer (never a modal dialog).
+@derive(Eq)
+pub struct MigrationTriggerIntent {
+    pub job_kind: str,
+    pub source_path: str,
+    pub destination_path: str,
+    pub media_mode: MigrationMediaMode,
+    pub copy_extensions_data: bool,
+    pub read_only_source: bool,
+    pub idempotency_key: str,
+}
+
+/// Declarative state for the Migration & Import Settings panel.
+@derive(Eq)
+pub struct MigrationPanelModel {
+    pub source_path: str,
+    pub destination_path: str,
+    pub source_validation: SourcePathValidation,
+    pub media_mode: MigrationMediaMode,
+    pub copy_extensions_data: bool,
+    pub read_only_source_guarantee: bool,
+    pub non_blocking_activity_drawer: bool,
+    pub last_reconciliation: Option<ReconciliationSummary>,
+}
+
+pub fn MigrationPanelModel.new(
+    source_path: str,
+    destination_path: str,
+    media_mode: MigrationMediaMode,
+    copy_extensions_data: bool,
+    move last_reconciliation: Option<ReconciliationSummary>,
+) -> MigrationPanelModel {
+    let validation = validate_playnite_source_path(source_path, destination_path)
+    MigrationPanelModel {
+        source_path: source_path.clone(),
+        destination_path: destination_path.clone(),
+        source_validation: move validation,
+        media_mode: media_mode,
+        copy_extensions_data: copy_extensions_data,
+        read_only_source_guarantee: true,
+        non_blocking_activity_drawer: true,
+        last_reconciliation: move last_reconciliation,
+    }
+}
+
+pub fn MigrationPanelModel.set_source_path(mut m: MigrationPanelModel, path: str, destination_path: str) {
+    m.source_path = path.clone()
+    m.destination_path = destination_path.clone()
+    m.source_validation = validate_playnite_source_path(path, destination_path)
+}
+
+pub fn MigrationPanelModel.set_media_mode(mut m: MigrationPanelModel, mode: MigrationMediaMode) {
+    m.media_mode = mode
+}
+
+pub fn MigrationPanelModel.set_copy_extensions_data(mut m: MigrationPanelModel, enabled: bool) {
+    m.copy_extensions_data = enabled
+}
+
+pub fn MigrationPanelModel.set_last_reconciliation(mut m: MigrationPanelModel, summary: ReconciliationSummary) {
+    m.last_reconciliation = .Some(summary.clone())
+}
+
+/// Builds a passive Activity Drawer job intent for Playnite migration, refusing invalid source paths.
+pub fn MigrationPanelModel.build_trigger_intent(
+    m: MigrationPanelModel,
+) -> MigrationTriggerIntent fails { SettingsError } {
+    let .Valid { normalized_path, read_only_guaranteed, .. } = m.source_validation else {
+        let reason = match m.source_validation {
+            .Invalid { reason } => reason.clone(),
+            _ => "invalid Playnite source path",
+        }
+        fail SettingsError.InvalidSourcePath { reason: reason }
+    }
+    MigrationTriggerIntent {
+        job_kind: "migration.playnite_import",
+        source_path: normalized_path.clone(),
+        destination_path: m.destination_path.clone(),
+        media_mode: m.media_mode,
+        copy_extensions_data: m.copy_extensions_data,
+        read_only_source: read_only_guaranteed,
+        idempotency_key: "migration:${m.media_mode.as_str()}:$normalized_path",
+    }
+}
+
+// ===========================================================================
+// 3. Flow Launcher Panel Model
+// ===========================================================================
+
+pub const DEFAULT_FLOW_KEYWORD: str = "pc"
+pub const DEFAULT_FLOW_PROJECTION_PATH: str = "ipc/flow_projection.json"
+
+/// Validates a Flow Launcher action keyword (1..16 visible non-space chars, never starting with `!`).
+pub fn validate_flow_keyword(keyword: str) -> str fails { SettingsError } {
+    let trimmed = keyword.trim()
+    if trimmed.is_empty() || trimmed.len() > 16u64 {
+        fail SettingsError.InvalidKeyword { reason: "Flow Launcher keyword must be 1 to 16 characters" }
+    }
+    if trimmed.starts_with("!") {
+        fail SettingsError.InvalidKeyword { reason: "Flow Launcher keyword cannot start with '!'" }
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            fail SettingsError.InvalidKeyword { reason: "Flow Launcher keyword must contain printable ASCII without spaces" }
+        }
+    }
+    trimmed
+}
+
+/// Validates an optional custom atomic fallback projection path (empty means default managed path).
+pub fn validate_projection_path(path: str) -> str fails { SettingsError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.len() > 512u64 {
+        fail SettingsError.InvalidProjectionPath { reason: "projection path exceeds 512 bytes" }
+    }
+    let normalized = trimmed.replace("\\", "/")
+    for i in 0..normalized.len() {
+        let b = normalized.byte(i)
+        if b < 32u8 || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
+            fail SettingsError.InvalidProjectionPath { reason: "projection path contains illegal characters" }
+        }
+    }
+    for part in normalized.split("/") {
+        if part == ".." {
+            fail SettingsError.InvalidProjectionPath { reason: "projection path must not contain '..'" }
+        }
+    }
+    if !ascii_lower(normalized).ends_with(".json") {
+        fail SettingsError.InvalidProjectionPath { reason: "atomic fallback projection path must end with .json" }
+    }
+    normalized
+}
+
+/// Declarative state for the Flow Launcher Settings panel.
+@derive(Eq)
+pub struct FlowLauncherPanelModel {
+    pub keyword: str,
+    pub live_ipc_enabled: bool,
+    pub projection_path: str,
+    pub effective_projection_path: str,
+    pub filter_fav_enabled: bool,
+    pub filter_installed_enabled: bool,
+    pub hltb_preview_enabled: bool,
+    /// Hard contract invariant: Flow Launcher never writes to PlayCaddy's SQLite DB.
+    pub read_only_db_invariant: bool,
+    pub example_queries: Vec<str>,
+}
+
+pub fn FlowLauncherPanelModel.from_settings(s: AppSettings) -> FlowLauncherPanelModel {
+    let kw = if s.flow_keyword.trim().is_empty() { DEFAULT_FLOW_KEYWORD } else { s.flow_keyword.clone() }
+    let eff_proj = if s.flow_projection_path.trim().is_empty() {
+        if s.data_directory.trim().is_empty() {
+            DEFAULT_FLOW_PROJECTION_PATH
+        } else {
+            "${trim_trailing_slashes(s.data_directory.trim().replace("\\", "/"))}/$DEFAULT_FLOW_PROJECTION_PATH"
+        }
+    } else {
+        s.flow_projection_path.clone()
+    }
+    let examples: Vec<str> = ["$kw hades"]
+    if s.flow_filter_installed_enabled {
+        examples.push("$kw !installed hades")
+    }
+    if s.flow_filter_fav_enabled {
+        examples.push("$kw !fav hades")
+    }
+    if s.flow_filter_fav_enabled && s.flow_filter_installed_enabled {
+        examples.push("$kw !fav !installed hades")
+    }
+    FlowLauncherPanelModel {
+        keyword: move kw,
+        live_ipc_enabled: s.flow_live_ipc_enabled,
+        projection_path: s.flow_projection_path.clone(),
+        effective_projection_path: move eff_proj,
+        filter_fav_enabled: s.flow_filter_fav_enabled,
+        filter_installed_enabled: s.flow_filter_installed_enabled,
+        hltb_preview_enabled: s.flow_hltb_preview_enabled,
+        read_only_db_invariant: true,
+        example_queries: move examples,
+    }
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1
+    }
+    path[..end].clone()
+}
