@@ -1,12 +1,16 @@
 -- Run after src/main.lua in the same chunk (no file access in the sandbox).
 -- run_test(n) runs one test, so each gets a full step budget like a real call.
-local tests, passed, calls, store, media, denied, made = {}, 0
+local tests, passed, calls, store, media, denied, custom_reply, made = {}, 0
 
 function host_call(method, raw)
     local p = decode(raw)
     calls[method] = calls[method] or {}
     table.insert(calls[method], p)
     if denied and denied(method, p) then error('rejected') end
+    if custom_reply then
+        local override = custom_reply(method, p)
+        if override ~= nil then return override end
+    end
     if method == 'kv.get' then return encode({value = store[p.key]}) end
     if method == 'kv.set' then store[p.key] = p.value end
     if method == 'games.query' then return '{"games":[{"id":7,"media":' .. media .. '}]}' end
@@ -18,7 +22,7 @@ local function test(name, fn) tests[#tests + 1] = {name, fn} end
 
 function run_test(n)
     if not tests[n] then return nil end
-    calls, store, denied, made = {}, {}, nil, nil
+    calls, store, denied, custom_reply, made = {}, {}, nil, nil, nil
     media = [=[[{"id":1,"role":"cover","width":660,"height":930,"mime":"image/jpeg"},
         {"id":2,"role":"background","width":1920,"height":1080,"mime":"image/png"},{"id":3,"role":"icon"},
         {"id":4,"role":"logo"},{"id":5,"role":"background","width":2560,"height":1440},
@@ -80,7 +84,7 @@ test('an exact match is left alone', function()
     assert(run_last().status == 'already_optimal' and not calls['media.transform'])
 end)
 
-test('unconfirmed or failed conversions never replace artwork', function()
+test('unconfirmed, 404, null or failed conversions/writes never succeed', function()
     act('optimize_cover')
     made = '{"handle":"h1","width":600,"height":899}'
     assert(run_last().error == 'unverified_result')
@@ -88,6 +92,19 @@ test('unconfirmed or failed conversions never replace artwork', function()
     assert(run_last().error == 'transform_failed' and not calls['media.import'])
     made, denied = nil, function(method) return method == 'media.import' end
     assert(run_last().error == 'import_failed')
+    denied = nil
+    custom_reply = function(method)
+        if method == 'media.import' then return '{"status_code":404}' end
+    end
+    assert(run_last().error == 'import_failed')
+    custom_reply = function(method)
+        if method == 'media.import' then return 'null' end
+    end
+    assert(run_last().error == 'import_failed')
+    custom_reply = function(method)
+        if method == 'kv.set' then return 'null' end
+    end
+    assert(act('configure', {format = 'png'}).error == 'state_failed')
 end)
 
 test('format settings are validated and every change is a new write', function()
@@ -120,7 +137,7 @@ test('a repeated rotation job does not skip an image', function()
     assert(run_last().status == 'superseded' and #calls['media.import'] == 1)
 end)
 
-test('rotation passes over a deleted image and fails when all are gone', function()
+test('rotation passes over a deleted or refused image and fails when all are gone', function()
     act('set_rotation', {media_ids = {2, 5}})
     act('rotate')
     denied = function(method, p) return method == 'media.import' and p.media_id == 2 end
@@ -128,6 +145,30 @@ test('rotation passes over a deleted image and fails when all are gone', functio
     denied = function(method) return method == 'media.import' end
     act('rotate')
     assert(run_last().error == 'import_failed')
+end)
+
+test('playlists enforce artwork-only entries and re-verify eligibility on rotate', function()
+    media = [=[[{"id":2,"role":"background","width":1920,"height":1080,"mime":"image/png"},
+        {"id":5,"role":"screenshot","width":1920,"height":1080,"mime":"image/webp"},
+        {"id":6,"mime":"image/jpeg","width":1920,"height":1080},
+        {"id":9,"role":"trailer"},
+        {"id":10,"role":"soundtrack"},
+        {"id":11,"role":"background","mime":"application/octet-stream"},
+        {"id":12,"role":"other"}]]=]
+    -- Reject trailer, soundtrack, unknown MIME, and unknown role without image MIME!
+    for _, bad_id in ipairs({9, 10, 11, 12}) do
+        assert(act('set_rotation', {media_ids = {2, bad_id}}).error == 'invalid_playlist', 'bad id ' .. bad_id)
+    end
+    -- Accept eligible artwork role and positively verified image MIME!
+    assert(act('set_rotation', {media_ids = {2, 5, 6}}).images == 3)
+    -- Now mutate Core media so id=2 becomes a trailer before rotate executes!
+    media = [=[[{"id":2,"role":"trailer","mime":"video/mp4"},
+        {"id":5,"role":"screenshot","width":1920,"height":1080,"mime":"image/webp"},
+        {"id":6,"mime":"image/jpeg","width":1920,"height":1080}]]=]
+    assert(act('rotate').queued)
+    local res = run_last()
+    assert(res.ok and res.media_id == 5 and res.skipped == 1)
+    assert(#calls['media.import'] == 1 and calls['media.import'][1].media_id == 5)
 end)
 
 test('playlists only accept distinct usable images of the game', function()

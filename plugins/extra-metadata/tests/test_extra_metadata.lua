@@ -1,7 +1,8 @@
 -- Run after src/main.lua in the same chunk (no file access in the sandbox).
 -- run_test(n) runs one test, so each gets a full step budget like a real call.
-local tests, passed, calls, store, folders, denied, library = {}, 0
+local tests, passed, calls, store, folders, denied, custom_reply, library = {}, 0
 local GAME = '3f2504e0-4f89-11d3-9a0c-0305e82c3301'
+local GAME2 = '4f2504e0-4f89-11d3-9a0c-0305e82c3302'
 local ROOT = 'games/' .. GAME
 
 function host_call(method, raw)
@@ -9,6 +10,10 @@ function host_call(method, raw)
     calls[method] = calls[method] or {}
     table.insert(calls[method], p)
     if method == denied then error('rejected') end
+    if custom_reply then
+        local override = custom_reply(method, p)
+        if override ~= nil then return override end
+    end
     if method == 'kv.get' then return encode({value = store[p.key]}) end
     if method == 'kv.set' then store[p.key] = p.value end
     if method == 'games.query' then return library(p) end
@@ -23,7 +28,7 @@ local function test(name, fn) tests[#tests + 1] = {name, fn} end
 
 function run_test(n)
     if not tests[n] then return nil end
-    calls, store, denied = {}, {}, nil
+    calls, store, denied, custom_reply = {}, {}, nil, nil
     folders = {[ROOT] = [=[{"entries":[
         {"name":"logo.png","size":900,"modified":1},{"name":"VideoTrailer.mp4","size":5000,"modified":1},
         {"name":"VideoMicrotrailer.mp4","size":400,"modified":1},{"name":"Music Files","is_dir":true},
@@ -78,11 +83,23 @@ test('badges show what the last scan found and drop deleted files', function()
     assert(scan().found == 0 and ui_resolve(request) == 'null')
 end)
 
-test('a refused import is reported and retried by the next scan', function()
+test('refused, 404 or null media.import replies are never marked imported', function()
     denied = 'media.import'
     local result = scan()
     assert(not result.ok and result.error == 'import_failed' and result.failed == 5)
     denied = nil
+    custom_reply = function(method)
+        if method == 'media.import' then return '{"status_code":404}' end
+    end
+    result = scan()
+    assert(not result.ok and result.error == 'import_failed' and result.failed == 5 and result.imported == 0)
+    for _, f in ipairs(store['index:7'].files) do assert(f.imported == false) end
+    custom_reply = function(method)
+        if method == 'media.import' then return 'null' end
+    end
+    result = scan()
+    assert(not result.ok and result.error == 'import_failed' and result.failed == 5 and result.imported == 0)
+    custom_reply = nil
     assert(scan().imported == 5)
 end)
 
@@ -94,34 +111,77 @@ test('an unreadable or partial folder never erases the index', function()
     assert(scan().error == 'read_failed' and #store['index:7'].files == 5)
 end)
 
-test('links, empty, oversized and misnamed files are not imported', function()
-    folders[ROOT] = [=[{"entries":[{"name":"Logo.png","size":0},{"name":"VideoTrailer.mp4","size":9,"is_reparse":true},
+test('reparse/symlink Music Files, non-dir Music Files, shell chars and reserved names are rejected', function()
+    folders[ROOT] = [=[{"entries":[
+        {"name":"Logo.png","size":0},{"name":"VideoTrailer.mp4","size":9,"is_reparse":true},
         {"name":"VideoMicrotrailer.mp4","size":999999999999},{"name":"../Logo.png","size":5},
-        {"name":"theme.mp3:x","size":5},null,"theme.exe"]}]=]
+        {"name":"theme.mp3:x","size":5},null,"theme.exe",
+        {"name":"Music Files","is_dir":true,"is_reparse":true}]}]=]
     local result = scan()
-    assert(result.found == 0 and result.rejected == 3 and not calls['media.import'])
+    assert(result.found == 0 and result.rejected == 4 and not calls['media.import'])
+    -- Must NEVER descend into reparse/symlink Music Files!
+    assert(#calls['fs.read'] == 1)
+    -- Also reject is_symlink=true and is_dir=false for Music Files.
+    calls['fs.read'] = nil
+    folders[ROOT] = '{"entries":[{"name":"Music Files","is_dir":true,"is_symlink":true}]}'
+    result = scan()
+    assert(result.rejected == 1 and #calls['fs.read'] == 1)
+    calls['fs.read'] = nil
+    folders[ROOT] = '{"entries":[{"name":"Music Files","is_dir":false}]}'
+    result = scan()
+    assert(result.found == 0 and #calls['fs.read'] == 1)
+    -- Reject reserved Windows device names, shell metacharacters, .., and control chars inside Music Files.
+    folders[ROOT] = '{"entries":[{"name":"Music Files","is_dir":true}]}'
+    folders[ROOT .. '/Music Files'] = [=[{"entries":[
+        {"name":"aux.mp3","size":8,"modified":1},{"name":"nul.png","size":8,"modified":1},
+        {"name":"CON.mp3","size":8,"modified":1},{"name":"COM1.ogg","size":8,"modified":1},
+        {"name":"LPT9.flac","size":8,"modified":1},{"name":"conin$.mp3","size":8,"modified":1},
+        {"name":"track&calc.mp3","size":8,"modified":1},{"name":"bad;name.mp3","size":8,"modified":1},
+        {"name":"a`b.mp3","size":8,"modified":1},{"name":"a^b.wav","size":8,"modified":1},
+        {"name":"a..b.mp3","size":8,"modified":1},{"name":"good.mp3","size":8,"modified":1}]}]=]
+    result = scan()
+    assert(result.ok and result.found == 1 and #imports() == 1 and imports()[1].path == ROOT .. '/Music Files/good.mp3')
     assert(decode(action_invoke('{"action":"extra-metadata.scan","game_id":7,"legacy_guid":"../../x"}')).error == 'missing_guid')
 end)
 
-test('a library scan pages forward in background jobs', function()
+test('a library scan pages forward, records failed enqueue, and distinguishes failed reads from skipped games', function()
+    -- Initial enqueue failure must persist terminal failed state (never stuck on Running).
+    denied = 'jobs.enqueue'
+    assert(decode(library_sync('{}')).error == 'enqueue_failed')
+    local status_text = decode(ui_resolve('{"slot":"settings.extra-metadata"}')).payload.rows[3].value
+    assert(status_text ~= 'Running' and status_text:find('Failed', 1, true))
+    denied = nil
+    -- Normal paginated scan.
     library = function(p)
         if p.after_id == 0 then return '{"games":[{"id":3,"legacy_guid":null},{"id":7,"legacy_guid":"' .. GAME .. '"}],"has_more":true}' end
         return '{"games":[],"has_more":false}'
     end
     assert(decode(library_sync('{}')).queued and not calls['fs.read'])
     local queue = calls['jobs.enqueue']
-    assert(decode(job_run(encode(queue[1]))).after == 7 and #queue == 2)
-    local result = decode(job_run(encode(queue[2])))
-    assert(result.ok and result.games == 1 and result.skipped == 1 and result.found == 5 and #queue == 2)
-    assert(queue[1].idempotency_key ~= queue[2].idempotency_key and queue[1].priority == 'background')
+    assert(decode(job_run(encode(queue[2]))).after == 7 and #queue == 3)
+    local result = decode(job_run(encode(queue[3])))
+    assert(result.ok and result.games == 1 and result.skipped == 1 and result.failed == 0 and result.found == 5)
+    assert(queue[2].idempotency_key ~= queue[3].idempotency_key and queue[2].priority == 'background')
+    -- Failed directory read must count as failed (NOT skipped!).
+    library = function()
+        return '{"games":[{"id":3,"legacy_guid":null},{"id":8,"legacy_guid":"' .. GAME2 .. '"}],"has_more":false}'
+    end
+    custom_reply = function(method, p)
+        if method == 'fs.read' and p.path == 'games/' .. GAME2 then return '{"error":"io_error"}' end
+    end
     library_sync('{}')
-    assert(queue[3].idempotency_key ~= queue[1].idempotency_key)
+    local fail_res = decode(job_run(encode(queue[#queue])))
+    assert(not fail_res.ok and fail_res.skipped == 1 and fail_res.failed == 1 and fail_res.games == 0)
+    custom_reply = nil
+    -- Split large page and unordered page check.
     library = function() return '{"games":[{"id":1,"legacy_guid":"' .. GAME .. '"},{"id":2,"legacy_guid":"' .. GAME .. '"}],"has_more":false}' end
+    library_sync('{}')
+    local split_job = queue[#queue]
     PAGE_FILES = 5
-    assert(decode(job_run(encode(queue[3]))).after == 1 and queue[4].payload.found == 5)
+    assert(decode(job_run(encode(split_job))).after == 1 and queue[#queue].payload.found == 5)
     PAGE_FILES = 20
     library = function() return '{"games":[{"id":9},{"id":9}]}' end
-    assert(decode(job_run(encode(queue[3]))).error == 'unordered_page')
+    assert(decode(job_run(encode(split_job))).error == 'unordered_page')
 end)
 
 test('settings and context action are declarative', function()

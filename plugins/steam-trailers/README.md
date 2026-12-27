@@ -14,12 +14,20 @@ and import and reports through `jobs.progress`. The plugin has no `run:*` or
 `game.imported` and `metadata.resolve` do nothing until `auto_fetch` is on, since a
 full trailer can exceed 100 MB. `library.sync` never downloads.
 
-## Lookup
+## Provenance & Lookup
 
-1. Use `steam_appid`, or `store_game_id` when the game's source is Steam.
-   Otherwise search `storesearch` and accept one exact normalized title. Ties fail.
-2. Read `appdetails?appids=<id>&filters=movies` and take the first highlighted movie.
-3. Offer Core these URLs in order until it accepts one:
+1. **Strict Steam provenance:** Requires verified `primary_source` / `source` of
+   `steam` or `steam-library` before any network request. Non-Steam games (even with
+   a stray `steam_appid`) and conflicting Steam IDs are rejected locally with zero
+   HTTP calls. Provenance fields are preserved across queued job payloads.
+2. For a verified Steam game, use `steam_appid` / `store_game_id`, or if absent,
+   search `storesearch` and accept one exact normalized title (ties fail).
+3. Read `appdetails?appids=<id>&filters=movies` on `store.steampowered.com` and take
+   the first highlighted movie. A response must have an explicit boolean `success`
+   field before `not_found` is cached; malformed shapes like `{"620":{}}` are never
+   cached.
+4. Offer Core these URLs in order until it returns a positive write confirmation
+   (`ok: true` or 2xx `status_code`; `null`, 404, or error replies are rejected):
 
 | Role | Candidates |
 |---|---|
@@ -32,10 +40,13 @@ why HLS is the last candidate. It is declared as `format: "hls"` with
 `application/vnd.apple.mpegurl`, never as MP4. **Core must be able to save an HLS
 stream for those trailers.** If it refuses, the job reports `partial` or `import_failed`.
 
-Every URL must be HTTPS on one of the six Steam hosts in `plugin.toml`, with no
-credentials, port, fragment, percent escape or `..`, and end in `.mp4` or `.m3u8`.
-The broker does not check `media.import` URLs today; Core should repeat this check
-and not follow redirects to other hosts.
+**Host separation:** `store.steampowered.com` is allowed for API `http.request` ONLY.
+Every `media.import` URL must be HTTPS on one of the five Steam video CDN hosts
+(`video.akamai.steamstatic.com`, `video.fastly.steamstatic.com`,
+`cdn.akamai.steamstatic.com`, `shared.akamai.steamstatic.com`,
+`shared.fastly.steamstatic.com`), with no credentials, port, fragment, percent escape
+or `..`, and end in `.mp4` or `.m3u8`. All write idempotency keys use compact
+deterministic 64-bit hex digests (`digest16`).
 
 ## Settings
 
@@ -47,11 +58,14 @@ and not follow redirects to other hosts.
 
 ## Failures and backoff
 
-HTTP 429 and 5xx return `rate_limited` or `server_error` with `retryable` and
-`retry_after_s` (60 s, doubling to 1 hour), stop the remaining requests of that job and
-are never cached as "no trailer". The wait is shared by all games. The sandbox has no
-clock: send `now_s` (Unix seconds) in job parameters to have early jobs refused as
-`backing_off`. Without it, the host must honour `retry_after_s`.
+HTTP 429 and 5xx (at either API or download stage) return `rate_limited` or
+`server_error` with `retryable: true`, `reason`, and `retry_after_s` (60 s, doubling to
+1 hour across consecutive failures, including consecutive download-stage 429s), stop
+the remaining requests of that job and are never cached as "no trailer". Partial
+results with a download-stage 429/5xx also propagate `retryable: true`, `reason`, and
+`retry_after_s`. Backoff clears only when all requested downloads succeed. The sandbox
+has no clock: send `now_s` (Unix seconds) on the outer job envelope or payload to have
+early jobs refused as `backing_off`.
 
 Only definite results are cached under `game:<id>`. A click always looks again.
 

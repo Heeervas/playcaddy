@@ -158,13 +158,37 @@ local function encode(v)
     return '{' .. table.concat(out, ',') .. '}'
 end
 
+local function write_ok(reply)
+    if type(reply) ~= 'table' or reply == null or #reply > 0 then return false end
+    if reply.error ~= nil or reply.ok == false then return false end
+    local code = reply.status_code ~= nil and reply.status_code or (type(reply.status) == 'number' and reply.status or nil)
+    if code ~= nil then
+        return type(code) == 'number' and code >= 200 and code < 300
+    end
+    if reply.ok == true then return true end
+    return reply.id ~= nil or reply.media_id ~= nil or reply.handle ~= nil
+        or reply.imported == true or reply.saved == true or reply.stored == true or reply.queued == true
+end
+
 local function rpc(method, args)
     local ok, raw = pcall(host_call, method, encode(args))
-    if not ok then return nil end
+    if not ok or type(raw) ~= 'string' then return nil end
     local parsed, result = pcall(decode, raw)
-    if not parsed or result == false then return nil end
-    if type(result) == 'table' and (result.error or result.ok == false) then return nil end
+    if not parsed or type(result) ~= 'table' or result == null or #result > 0 then return nil end
+    if result.error ~= nil or result.ok == false then return nil end
+    if result.status_code ~= nil and (type(result.status_code) ~= 'number' or result.status_code < 200 or result.status_code >= 300) then
+        return nil
+    end
+    if type(result.status) == 'number' and (result.status < 200 or result.status >= 300) then
+        return nil
+    end
     return result
+end
+
+local function rpc_write(method, args)
+    local reply = rpc(method, args)
+    if not write_ok(reply) then return nil end
+    return reply
 end
 
 local function valid_id(id)
@@ -196,7 +220,7 @@ end
 -- operation, so changing a setting from A to B and back to A is never dropped.
 local function save(key, value, previous)
     value.rev = (previous.rev or 0) + 1
-    return rpc('kv.set', {key = key, value = value, idempotency_key = operation('kv', key, value.rev)})
+    return rpc_write('kv.set', {key = key, value = value, idempotency_key = operation('kv', key, value.rev)})
 end
 
 local function game_id(p)
@@ -234,6 +258,9 @@ local presets = {
 local order = {'cover', 'hero', 'icon', 'splash'}
 local mimes = {webp = 'image/webp', png = 'image/png'}
 local readable = {['image/webp'] = true, ['image/png'] = true, ['image/jpeg'] = true, ['image/bmp'] = true}
+local artwork_roles = {background = true, cover = true, hero = true, screenshot = true, logo = true, icon = true}
+local non_artwork_roles = {trailer = true, microtrailer = true, soundtrack = true, video = true, audio = true}
+local rotation_mimes = {['image/png'] = true, ['image/jpeg'] = true, ['image/webp'] = true}
 local MAX_ROTATION = 50
 
 local function dimension(n) return valid_id(n) and n <= 16384 end
@@ -247,6 +274,16 @@ local function check_source(media, preset)
     local across, down = media.width * preset.height, media.height * preset.width
     if math.min(across, down) * 2 < math.max(across, down) then return 'aspect_mismatch' end
     if media.width * 2 < preset.width or media.height * 2 < preset.height then return 'too_small' end
+end
+
+-- Rotation entries must be artwork (known artwork role OR positively verified
+-- image MIME), never videos/audio/unknown MIME, and suitable for 1920x1080.
+local function rotation_eligible(media)
+    if type(media) ~= 'table' or not valid_id(media.id) then return false end
+    if media.role ~= nil and non_artwork_roles[media.role] then return false end
+    if media.mime ~= nil and not rotation_mimes[media.mime] then return false end
+    if not artwork_roles[media.role] and not rotation_mimes[media.mime] then return false end
+    return check_source(media, presets.splash) == nil
 end
 
 -- The game's stored media, always read back from Core: a click or a queued job
@@ -281,7 +318,7 @@ local function settings()
 end
 
 local function enqueue(kind, payload, ...)
-    if not rpc('jobs.enqueue', {kind = kind, priority = 'background', payload = payload,
+    if not rpc_write('jobs.enqueue', {kind = kind, priority = 'background', payload = payload,
         idempotency_key = operation(kind, payload.game_id, ...)}) then return failure('enqueue_failed') end
     return encode({ok = true, queued = true})
 end
@@ -303,7 +340,7 @@ local function import(id, role, fields, ...)
     fields.game_id, fields.role, fields.source = id, role, PLUGIN
     fields.replace_policy = 'atomic_new_file'
     fields.idempotency_key = operation('import', id, role, ...)
-    return rpc('media.import', fields)
+    return rpc_write('media.import', fields)
 end
 
 local function optimize(p, job)
@@ -378,7 +415,7 @@ local function set_rotation(p)
     local list, usable, seen = library_media(id), {}, {}
     if not list then return failure('query_failed') end
     for _, media in ipairs(list) do
-        if not check_source(media, presets.splash) then usable[media.id] = true end
+        if rotation_eligible(media) then usable[media.id] = true end
     end
     for _, item in ipairs(rule.media_ids) do
         if not usable[item] or seen[item] then return failure('invalid_playlist') end
@@ -406,11 +443,20 @@ local function rotate(p, job)
     if not rule then return failure('state_failed') end
     -- A retry or a job queued before an edit must not advance the new playlist.
     if not rule.media_ids or rule.rev ~= p.revision then return '{"ok":true,"status":"superseded"}' end
+    local list = library_media(id)
+    if not list then
+        progress(job, id, 100, 'query_failed')
+        return failure('query_failed')
+    end
+    local usable = {}
+    for _, media in ipairs(list) do
+        if rotation_eligible(media) then usable[media.id] = true end
+    end
     local count, step = #rule.media_ids, stride(rule)
     for skipped = 0, count - 1 do
         local cursor = (rule.cursor + step * skipped) % count
         local media = rule.media_ids[cursor + 1]
-        if import(id, 'background', {media_id = media}, rule.rev, media) then
+        if usable[media] and import(id, 'background', {media_id = media}, rule.rev, media) then
             local saved = save(rotation_key(id), {media_ids = rule.media_ids, order = rule.order, trigger = rule.trigger,
                 cursor = (cursor + step) % count}, rule)
             progress(job, id, 100, saved and 'rotated' or 'state_failed')

@@ -158,13 +158,37 @@ local function encode(v)
     return '{' .. table.concat(out, ',') .. '}'
 end
 
+local function write_ok(reply)
+    if type(reply) ~= 'table' or reply == null or #reply > 0 then return false end
+    if reply.error ~= nil or reply.ok == false then return false end
+    local code = reply.status_code ~= nil and reply.status_code or (type(reply.status) == 'number' and reply.status or nil)
+    if code ~= nil then
+        return type(code) == 'number' and code >= 200 and code < 300
+    end
+    if reply.ok == true then return true end
+    return reply.id ~= nil or reply.media_id ~= nil or reply.handle ~= nil
+        or reply.imported == true or reply.saved == true or reply.stored == true or reply.queued == true
+end
+
 local function rpc(method, args)
     local ok, raw = pcall(host_call, method, encode(args))
-    if not ok then return nil end
+    if not ok or type(raw) ~= 'string' then return nil end
     local parsed, result = pcall(decode, raw)
-    if not parsed or result == false then return nil end
-    if type(result) == 'table' and (result.error or result.ok == false) then return nil end
+    if not parsed or type(result) ~= 'table' or result == null or #result > 0 then return nil end
+    if result.error ~= nil or result.ok == false then return nil end
+    if result.status_code ~= nil and (type(result.status_code) ~= 'number' or result.status_code < 200 or result.status_code >= 300) then
+        return nil
+    end
+    if type(result.status) == 'number' and (result.status < 200 or result.status >= 300) then
+        return nil
+    end
     return result
+end
+
+local function rpc_write(method, args)
+    local reply = rpc(method, args)
+    if not write_ok(reply) then return nil end
+    return reply
 end
 
 local function valid_id(id)
@@ -175,7 +199,37 @@ local function failure(reason)
     return encode({ok = false, error = reason})
 end
 
--- Length prefixes keep ("a:b", "c") and ("a", "b:c") from sharing a key.
+local function hex8(n)
+    local hi = math.floor(n / 65536)
+    return string.format('%04x%04x', hi, n - hi * 65536)
+end
+
+-- Deterministic byte-order-sensitive 64-bit hex digest (exact 53-bit f64 math).
+local function digest16(s)
+    local byte, len = string.byte, #s
+    local h1 = (2166136261 + len * 2654435761) % 4294967291
+    local h2 = (3735928559 + len * 2246822519) % 4294967279
+    local i, limit = 1, len - 7
+    while i <= limit do
+        local a, b, c, d, e, f, g, h = byte(s, i, i + 7)
+        h1 = (h1 * 131071 + a + b * 257 + c * 65537 + d * 16777213) % 4294967291
+        h1 = (h1 * 131071 + e + f * 257 + g * 65537 + h * 16777213) % 4294967291
+        h2 = (h2 * 131063 + h + g * 251 + f * 65521 + e * 16777199) % 4294967279
+        h2 = (h2 * 131063 + d + c * 251 + b * 65521 + a * 16777199) % 4294967279
+        i = i + 8
+    end
+    while i <= len do
+        local x = byte(s, i)
+        h1 = (h1 * 131 + x + 1) % 4294967291
+        h2 = (h2 * 137 + x + 3) % 4294967279
+        i = i + 1
+    end
+    h1 = (h1 * 131071 + h2 + len) % 4294967291
+    h2 = (h2 * 131063 + h1 + len * 17) % 4294967279
+    return hex8(h1) .. hex8(h2)
+end
+
+-- Length prefixes keep ("a:b", "c") and ("a", "b:c") from sharing a digest.
 local function operation(...)
     local parts = {...}
     for i, part in ipairs(parts) do
@@ -183,6 +237,10 @@ local function operation(...)
         parts[i] = #text .. ':' .. text
     end
     return PLUGIN .. '/' .. table.concat(parts, '/')
+end
+
+local function compact_key(kind, ...)
+    return PLUGIN .. '/' .. kind .. '/' .. digest16(operation(kind, ...))
 end
 
 -- Returns {} for an unset key and nil when the store cannot be read.
@@ -196,7 +254,7 @@ end
 -- operation, so changing a setting from A to B and back to A is never dropped.
 local function save(key, value, previous)
     value.rev = (previous.rev or 0) + 1
-    return rpc('kv.set', {key = key, value = value, idempotency_key = operation('kv', key, value.rev)})
+    return rpc_write('kv.set', {key = key, value = value, idempotency_key = compact_key('kv', key, value.rev)})
 end
 
 local function game_id(p)
@@ -207,12 +265,14 @@ local function game_id(p)
     if valid_id(id) then return id end
 end
 
--- A queued job may arrive with its body nested under `payload`.
+-- A queued job may arrive with its body nested under `payload`, with host `now_s`
+-- supplied on the outer envelope.
 local function job_body(raw)
     local p = decode(raw)
     local body = p.payload or p
     assert(type(body) == 'table')
-    return body, p.job_id, p.kind
+    local now_s = p.now_s ~= nil and p.now_s or body.now_s
+    return body, p.job_id, p.kind, now_s
 end
 
 local function progress(job, id, percent, status)
@@ -224,21 +284,27 @@ function initialize() return '{"protocol":1}' end
 function shutdown() return '{"ok":true}' end
 function library_sync() return 'null' end
 
+-- Strict separation: store.steampowered.com is for API http.request ONLY.
+-- Only approved Steam video CDN hosts may ever reach media.import.
 local STORE = 'https://store.steampowered.com/api/'
 local CDN = 'https://video.akamai.steamstatic.com/store_trailers/'
-local hosts = {['video.akamai.steamstatic.com'] = true, ['video.fastly.steamstatic.com'] = true,
-    ['cdn.akamai.steamstatic.com'] = true, ['shared.akamai.steamstatic.com'] = true,
-    ['shared.fastly.steamstatic.com'] = true, ['store.steampowered.com'] = true}
+local video_hosts = {
+    ['video.akamai.steamstatic.com'] = true,
+    ['video.fastly.steamstatic.com'] = true,
+    ['cdn.akamai.steamstatic.com'] = true,
+    ['shared.akamai.steamstatic.com'] = true,
+    ['shared.fastly.steamstatic.com'] = true,
+}
 local formats = {mp4 = 'video/mp4', m3u8 = 'application/vnd.apple.mpegurl'}
 local qualities = {['480p'] = {file = 'movie480.mp4', field = '480', height = 480},
     max = {file = 'movie_max.mp4', field = 'max'}, ['microtrailer-only'] = {}}
 
--- Exact host, no credentials, port, fragment, escapes or parent segments.
+-- Exact video CDN host, no credentials, port, fragment, escapes or parent segments.
 -- Returns the format, which decides whether Core downloads a file or a stream.
 local function media_format(url)
     if type(url) ~= 'string' or #url > 2048 or url:find('[^%w%-%._~/%?=&:]') then return nil end
     local host, rest = url:match('^https://([%l%d%.%-]+)(/[^:]*)$')
-    if not host or not hosts[host] or rest:find('..', 1, true) then return nil end
+    if not host or not video_hosts[host] or rest:find('..', 1, true) then return nil end
     local extension = rest:match('^[^%?]*'):match('%.(%w+)$')
     return formats[extension] and extension
 end
@@ -246,6 +312,10 @@ end
 local function app_id(value)
     local id = type(value) == 'number' and valid_id(value) and encode(value) or value
     if type(id) == 'string' and #id <= 10 and id:match('^[1-9]%d*$') then return id end
+end
+
+local function is_steam_source(source)
+    return source == 'steam' or source == 'steam-library'
 end
 
 local function normalize(title)
@@ -257,12 +327,12 @@ end
 
 -- Steam limits the client, not one game, so every lookup shares this record.
 -- The sandbox has no clock: only a host that sends now_s gets an enforced wait.
-local function record_backoff(p, reason)
+local function record_backoff(now_s, reason)
     local previous = load('backoff') or {}
     local attempts = math.min((previous.attempts or 0) + 1, 10)
     local wait = math.min(60 * 2 ^ (attempts - 1), 3600)
     save('backoff', {attempts = attempts, reason = reason, retry_after_s = wait,
-        retry_at_s = valid_id(p.now_s) and p.now_s + wait or nil}, previous)
+        retry_at_s = valid_id(now_s) and now_s + wait or nil}, previous)
     return reason, wait
 end
 
@@ -291,15 +361,15 @@ local function reply_parts(raw)
     return reply
 end
 
-local function http_json(p, url)
+local function http_json(now_s, url)
     local ok, raw = pcall(host_call, 'http.request', encode({url = url}))
     if not ok then return nil, 'request_failed' end
     if type(raw) ~= 'string' or #raw > MAX_JSON then return nil, 'response_too_large' end
     local parsed, reply = pcall(reply_parts, raw)
-    if not parsed or type(reply) ~= 'table' then return nil, 'invalid_response' end
-    local status = reply.status_code or reply.status
+    if not parsed or type(reply) ~= 'table' or reply == null then return nil, 'invalid_response' end
+    local status = reply.status_code ~= nil and reply.status_code or reply.status
     local reason = transient(status)
-    if reason then return nil, record_backoff(p, reason) end
+    if reason then return nil, record_backoff(now_s, reason) end
     if not status then return nil, 'request_failed' end
     if status ~= 200 then return nil, 'http_error' end
     local body = reply.body
@@ -311,27 +381,55 @@ local function http_json(p, url)
     return body
 end
 
-local function linked_app(game)
-    local id = app_id(game.steam_appid)
-    if id then return id end
-    local source = game.primary_source or game.source
-    if source == 'steam' or source == 'steam-library' then return app_id(game.store_game_id) end
-end
-
 local function library_game(id)
     local reply = rpc('games.query', {game_id = id, include_hidden = true, hide_secondary_duplicates = false})
-    if type(reply) ~= 'table' or type(reply.games) ~= 'table' then return nil end
+    if type(reply) ~= 'table' or type(reply.games) ~= 'table' then return nil, false end
     for _, game in ipairs(reply.games) do
-        if type(game) == 'table' and game.id == id then return game end
+        if type(game) == 'table' and game.id == id then return game, true end
     end
+    return nil, true
 end
 
--- Only an unambiguous normalized title may stand in for a missing AppID.
-local function search_app(p, title)
+-- Require verified steam / steam-library provenance and reject conflicting
+-- identities before any network call.
+local function verify_steam_game(p, id)
+    local pg = type(p.game) == 'table' and p.game or p
+    local p_source = pg.primary_source or pg.source or p.primary_source or p.source
+    if p_source ~= nil and not is_steam_source(p_source) then return nil, 'not_steam' end
+    local p_steam = app_id(pg.steam_appid or p.steam_appid)
+    local p_store = app_id(pg.store_game_id or p.store_game_id)
+    if p_steam and p_store and p_steam ~= p_store then return nil, 'conflicting_identity' end
+    local p_app = p_steam or p_store
+
+    local game, query_ok = library_game(id)
+    if not query_ok then
+        if is_steam_source(p_source) then
+            return p_app, nil, pg.name or pg.title or p.title or p.name
+        end
+        return nil, 'query_failed'
+    end
+    if game then
+        local g_source = game.primary_source or game.source
+        if not is_steam_source(g_source) then return nil, 'not_steam' end
+        local g_steam = app_id(game.steam_appid)
+        local g_store = app_id(game.store_game_id)
+        if g_steam and g_store and g_steam ~= g_store then return nil, 'conflicting_identity' end
+        local g_app = g_steam or g_store
+        if p_app and g_app and p_app ~= g_app then return nil, 'conflicting_identity' end
+        return g_app or p_app, nil, game.name or pg.name or pg.title or p.title or p.name
+    end
+    if is_steam_source(p_source) then
+        return p_app, nil, pg.name or pg.title or p.title or p.name
+    end
+    return nil, 'not_steam'
+end
+
+-- Only used for verified Steam games missing a store_game_id/steam_appid.
+local function search_app(now_s, title)
     local name = normalize(title)
     if name == '' then return nil, 'missing_title' end
     local term = title:gsub('[^%w]', function(c) return string.format('%%%02X', c:byte()) end)
-    local reply, reason, wait = http_json(p, STORE .. 'storesearch/?term=' .. term .. '&l=english&cc=US')
+    local reply, reason, wait = http_json(now_s, STORE .. 'storesearch/?term=' .. term .. '&l=english&cc=US')
     if not reply then return nil, reason, wait end
     if type(reply.items) ~= 'table' then return nil, 'invalid_response' end
     local match
@@ -346,27 +444,25 @@ local function search_app(p, title)
     return match
 end
 
-local function resolve_app(p, id, cached)
-    local app = linked_app(p.game or p)
-    if app then return app end
-    local game = library_game(id)
-    app = game and linked_app(game)
-    if app then return app end
-    local title = game and game.name or p.title or p.name or (p.game and p.game.name)
+local function resolve_app(p, id, cached, now_s)
+    local app, bad, title = verify_steam_game(p, id)
+    if bad then return nil, bad end
+    if app then return app, nil, nil, title end
     if title and cached.title == title and app_id(cached.app_id) then return cached.app_id, nil, nil, title end
     local reason, wait
-    app, reason, wait = search_app(p, title)
+    app, reason, wait = search_app(now_s, title)
     return app, reason, wait, title
 end
 
-local function find_movie(p, app)
-    local reply, reason, wait = http_json(p, STORE .. 'appdetails?appids=' .. app .. '&filters=movies')
+local function find_movie(now_s, app)
+    local reply, reason, wait = http_json(now_s, STORE .. 'appdetails?appids=' .. app .. '&filters=movies')
     if not reply then return nil, reason, wait end
     local entry = reply[app]
-    if type(entry) ~= 'table' then return nil, 'invalid_response' end
-    if entry.success ~= true then return nil, 'not_found' end
+    if type(entry) ~= 'table' or type(entry.success) ~= 'boolean' then return nil, 'invalid_response' end
+    if entry.success == false then return nil, 'not_found' end
+    if type(entry.data) ~= 'table' then return nil, 'invalid_response' end
     local first
-    for _, movie in ipairs(type(entry.data) == 'table' and entry.data.movies or {}) do
+    for _, movie in ipairs(type(entry.data.movies) == 'table' and entry.data.movies or {}) do
         if type(movie) == 'table' and valid_id(movie.id) then
             if movie.highlight == true then return movie end
             first = first or movie
@@ -390,6 +486,7 @@ end
 
 -- Core downloads in the background. A refused candidate falls through to the
 -- next one, but a rate limit ends the attempt instead of hitting more URLs.
+-- Requires positive confirmation on media.import before accepting a download.
 local function import(id, role, movie, urls, height)
     for _, url in ipairs(urls) do
         local format = media_format(url)
@@ -397,14 +494,18 @@ local function import(id, role, movie, urls, height)
             local ok, raw = pcall(host_call, 'media.import', encode({game_id = id, role = role, url = url,
                 mime = formats[format], format = format == 'm3u8' and 'hls' or 'mp4', max_height = height,
                 source = 'steam', source_asset_id = encode(movie.id), replace_policy = 'atomic_new_file',
-                idempotency_key = operation('media', id, role, url, height or 'max')}))
-            local parsed, reply = pcall(decode, ok and raw)
-            if parsed and type(reply) == 'table' then
-                local reason = transient(reply.status_code or reply.status)
-                if reason then return nil, reason end
+                idempotency_key = compact_key('media', id, role, url, height or 'max')}))
+            local parsed, reply
+            if ok and type(raw) == 'string' then
+                parsed, reply = pcall(decode, raw)
             end
-            if parsed and reply and not (type(reply) == 'table' and (reply.error or reply.ok == false)) then
-                return format == 'm3u8' and 'hls' or 'mp4'
+            if parsed and type(reply) == 'table' and reply ~= null then
+                local status = reply.status_code ~= nil and reply.status_code or reply.status
+                local reason = transient(status)
+                if reason then return nil, reason end
+                if write_ok(reply) then
+                    return format == 'm3u8' and 'hls' or 'mp4'
+                end
             end
         end
     end
@@ -417,7 +518,7 @@ end
 
 local final = {imported = true, no_trailers = true, not_found = true, no_match = true, ambiguous_match = true}
 
-local function fetch(p, job)
+local function fetch(p, job, now_s)
     local id = game_id(p)
     if not id then return failure('invalid_game') end
     local function finish(reason, wait)
@@ -432,13 +533,13 @@ local function fetch(p, job)
         progress(job, id, 100, 'up_to_date')
         return encode({ok = true, status = cached.status, cached = true})
     end
-    if valid_id(p.now_s) and valid_id(backoff.retry_at_s) and p.now_s < backoff.retry_at_s then
-        return finish('backing_off', backoff.retry_at_s - p.now_s)
+    if valid_id(now_s) and valid_id(backoff.retry_at_s) and now_s < backoff.retry_at_s then
+        return finish('backing_off', backoff.retry_at_s - now_s)
     end
     progress(job, id, 0, 'searching')
-    local app, reason, wait, title = resolve_app(p, id, cached)
+    local app, reason, wait, title = resolve_app(p, id, cached, now_s)
     local movie
-    if app then movie, reason, wait = find_movie(p, app) end
+    if app then movie, reason, wait = find_movie(now_s, app) end
     if not movie then
         -- Remember definite answers only. A failed request says nothing about the game.
         if final[reason] then
@@ -446,7 +547,6 @@ local function fetch(p, job)
         end
         return finish(reason, wait)
     end
-    if backoff.attempts then save('backoff', {}, backoff) end
     progress(job, id, 30, 'downloading')
     local quality = qualities[name]
     local trailer, micro, trailer_error, micro_error
@@ -458,20 +558,24 @@ local function fetch(p, job)
         micro, micro_error = import(id, 'microtrailer', movie, microtrailer_urls(movie))
     end
     reason = transient_reason(trailer_error) or transient_reason(micro_error)
-    if reason then wait = select(2, record_backoff(p, reason)) end
+    if reason then wait = select(2, record_backoff(now_s, reason)) end
     if not trailer and not micro then return finish(reason or 'import_failed', wait) end
     local status = micro and (trailer or not quality.file) and 'imported' or 'partial'
+    -- Clear backoff ONLY when all requested downloads succeed without transient errors.
+    if status == 'imported' and not reason and backoff.attempts then
+        save('backoff', {}, backoff)
+    end
     local saved = save(key, {status = status, app_id = app, title = title, quality = name, movie_id = movie.id,
         trailer = trailer, microtrailer = micro}, cached)
     progress(job, id, 100, status)
     return encode({ok = true, status = status, trailer = trailer, microtrailer = micro, cached = saved ~= nil,
-        warning = reason, retry_after_s = wait})
+        retryable = reason ~= nil or nil, reason = reason, warning = reason, retry_after_s = wait})
 end
 
 function job_run(raw)
-    local p, job, kind = job_body(raw)
+    local p, job, kind, now_s = job_body(raw)
     if kind and kind ~= 'steam-trailers.fetch' then return failure('unknown_job') end
-    return fetch(p, job)
+    return fetch(p, job, now_s)
 end
 
 -- Clicks and imports only queue background work. Core picks when it runs, so
@@ -479,12 +583,17 @@ end
 local function schedule(p, force)
     local id = game_id(p)
     if not id then return failure('invalid_game') end
-    local game = p.game or p
-    local title = game.name or game.title
-    local job = {game_id = id, force = force, steam_appid = linked_app(game),
+    local game = type(p.game) == 'table' and p.game or p
+    local source = game.primary_source or game.source or p.primary_source or p.source
+    if source ~= nil and not is_steam_source(source) then return failure('not_steam') end
+    local s_app = app_id(game.steam_appid or p.steam_appid)
+    local st_id = app_id(game.store_game_id or p.store_game_id)
+    if s_app and st_id and s_app ~= st_id then return failure('conflicting_identity') end
+    local title = game.name or game.title or p.title or p.name
+    local job = {game_id = id, force = force, primary_source = source, steam_appid = s_app, store_game_id = st_id,
         title = type(title) == 'string' and title or nil}
-    local queued = rpc('jobs.enqueue', {kind = 'steam-trailers.fetch', priority = 'background', payload = job,
-        idempotency_key = operation('fetch', id, force, job.steam_appid or '', job.title or '')})
+    local queued = rpc_write('jobs.enqueue', {kind = 'steam-trailers.fetch', priority = 'background', payload = job,
+        idempotency_key = compact_key('fetch', id, force, source or '', s_app or '', st_id or '', job.title or '')})
     if not queued then return failure('enqueue_failed') end
     return encode({ok = true, queued = true})
 end

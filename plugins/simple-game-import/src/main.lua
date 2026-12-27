@@ -1,4 +1,4 @@
-local PLUGIN = 'simple-import'
+local PLUGIN = 'simple-game-import'
 
 -- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
 local MAX_JSON = 131072
@@ -45,13 +45,14 @@ local function decode_at(s, pos, mark)
         return utf8(n)
     end
     -- A quote ends the string unless an odd run of backslashes precedes it.
-    local function closing_quote(from)
-        local quote = from - 1
+    local function closing_quote(from, first_quote)
+        local quote = first_quote
         while true do
-            quote = assert(find(s, '"', quote + 1, true))
+            if not quote then quote = assert(find(s, '"', from, true)) end
             local first = quote
             while first > from and sub(s, first - 1, first - 1) == '\\' do first = first - 1 end
             if (quote - first) % 2 == 0 then return quote end
+            quote = assert(find(s, '"', quote + 1, true))
         end
     end
     local function quoted()
@@ -62,24 +63,27 @@ local function decode_at(s, pos, mark)
             pos = stop + 1
             return sub(s, start, stop - 1)
         end
-        stop = closing_quote(start)
-        local text = sub(s, start, stop - 1)
-        if not find(text, '\\u', 1, true) then
-            pos = stop + 1
-            return (text:gsub('\\(.)', simple_escape))
-        end
-        local parts = {}
+        stop = closing_quote(start, stop)
+        local parts, n = {}, 0
         pos = start
-        while true do
-            local slash = find(s, '\\', pos, true)
-            if not slash or slash > stop then break end
-            parts[#parts + 1] = sub(s, pos, slash - 1)
+        local slash = mark.slash
+        while slash and slash < stop do
+            if slash > pos then
+                n = n + 1
+                parts[n] = sub(s, pos, slash - 1)
+            end
             local escape = sub(s, slash + 1, slash + 1)
             pos = slash + 2
-            parts[#parts + 1] = escapes[escape] or (assert(escape == 'u') and unicode())
+            n = n + 1
+            parts[n] = escapes[escape] or (assert(escape == 'u') and unicode())
+            slash = find(s, '\\', pos, true)
         end
-        parts[#parts + 1] = sub(s, pos, stop - 1)
+        if pos < stop then
+            n = n + 1
+            parts[n] = sub(s, pos, stop - 1)
+        end
         pos = stop + 1
+        mark.slash = slash or math.huge
         return table.concat(parts)
     end
     local function value(depth)
@@ -135,6 +139,12 @@ local function decode(s)
     return result
 end
 
+local json_escape = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t'}
+for b = 0, 31 do
+    local c = string.char(b)
+    if not json_escape[c] then json_escape[c] = string.format('\\u%04x', b) end
+end
+
 -- Only encode locally built objects with literal keys, nonempty lists, strings,
 -- booleans and integers.
 local function encode(v)
@@ -142,9 +152,7 @@ local function encode(v)
     if kind == 'string' then
         -- Without control characters %q escapes exactly what JSON needs, almost for free.
         if not v:find('%c') then return string.format('%q', v) end
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', json_escape) .. '"'
     end
     if kind == 'number' then return string.format('%.0f', v) end
     if kind == 'boolean' then return tostring(v) end
@@ -158,24 +166,84 @@ local function encode(v)
     return '{' .. table.concat(out, ',') .. '}'
 end
 
+local function write_ok(reply)
+    if type(reply) ~= 'table' or reply == null or #reply > 0 then return false end
+    if reply.error ~= nil or reply.ok == false then return false end
+    local code = reply.status_code ~= nil and reply.status_code or (type(reply.status) == 'number' and reply.status or nil)
+    if code ~= nil then
+        return type(code) == 'number' and code >= 200 and code < 300
+    end
+    if reply.ok == true then return true end
+    return reply.id ~= nil or reply.game_id ~= nil or reply.accepted == true
+        or reply.saved == true or reply.stored == true or reply.queued == true
+end
+
 local function rpc(method, args)
     local ok, raw = pcall(host_call, method, encode(args))
-    if not ok then return nil end
+    if not ok or type(raw) ~= 'string' then return nil end
     local parsed, result = pcall(decode, raw)
-    if not parsed or result == false then return nil end
-    if type(result) == 'table' and (result.error or result.ok == false) then return nil end
+    if not parsed or type(result) ~= 'table' or result == null or #result > 0 then return nil end
+    if result.error ~= nil or result.ok == false then return nil end
+    if result.status_code ~= nil and (type(result.status_code) ~= 'number' or result.status_code < 200 or result.status_code >= 300) then
+        return nil
+    end
+    if type(result.status) == 'number' and (result.status < 200 or result.status >= 300) then
+        return nil
+    end
     return result
+end
+
+local function rpc_write(method, args)
+    local reply = rpc(method, args)
+    if not write_ok(reply) then return nil end
+    return reply
 end
 
 local function valid_id(id)
     return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
 end
 
+local function nonneg_int(n, limit)
+    return type(n) == 'number' and n >= 0 and n <= limit and n % 1 == 0
+end
+
 local function failure(reason)
     return encode({ok = false, error = reason})
 end
 
--- Length prefixes keep ("a:b", "c") and ("a", "b:c") from sharing a key.
+local function hex8(n)
+    local hi = math.floor(n / 65536)
+    return string.format('%04x%04x', hi, n - hi * 65536)
+end
+
+-- Deterministic byte-order-sensitive 64-bit hex digest (exact 53-bit f64 math,
+-- 12-byte unrolled with one modulo per accumulator per block).
+local function digest16(s)
+    local byte, len = string.byte, #s
+    local h1 = (2166136261 + len * 2654435761) % 2147483647
+    local h2 = (1735928559 + len * 2246822519) % 2147483629
+    local i, limit = 1, len - 11
+    while i <= limit do
+        local a, b, c, d, e, f, g, h, j, k, l, m = byte(s, i, i + 11)
+        local w1 = a + b * 256 + c * 65536 + d * 16777216
+        local w2 = e + f * 256 + g * 65536 + h * 16777216
+        local w3 = j + k * 256 + l * 65536 + m * 16777216
+        h1 = (((h1 * 131 + w1) * 131 + w2) * 131 + w3) % 2147483647
+        h2 = (((h2 * 137 + w3) * 137 + w2) * 137 + w1) % 2147483629
+        i = i + 12
+    end
+    while i <= len do
+        local x = byte(s, i)
+        h1 = (h1 * 131 + x + 1) % 2147483647
+        h2 = (h2 * 137 + x + 3) % 2147483629
+        i = i + 1
+    end
+    h1 = (h1 * 65521 + h2 + len) % 2147483647
+    h2 = (h2 * 65519 + h1 + len * 17) % 2147483629
+    return hex8(h1) .. hex8(h2)
+end
+
+-- Length prefixes keep ("a:b", "c") and ("a", "b:c") from sharing a digest.
 local function operation(...)
     local parts = {...}
     for i, part in ipairs(parts) do
@@ -183,6 +251,10 @@ local function operation(...)
         parts[i] = #text .. ':' .. text
     end
     return PLUGIN .. '/' .. table.concat(parts, '/')
+end
+
+local function compact_key(kind, ...)
+    return PLUGIN .. '/' .. kind .. '/' .. digest16(operation(kind, ...))
 end
 
 -- Returns {} for an unset key and nil when the store cannot be read.
@@ -196,7 +268,7 @@ end
 -- operation, so changing a setting from A to B and back to A is never dropped.
 local function save(key, value, previous)
     value.rev = (previous.rev or 0) + 1
-    return rpc('kv.set', {key = key, value = value, idempotency_key = operation('kv', key, value.rev)})
+    return rpc_write('kv.set', {key = key, value = value, idempotency_key = compact_key('kv', key, value.rev)})
 end
 
 -- A queued job may arrive with its body nested under `payload`.
@@ -218,7 +290,7 @@ function library_sync() return 'null' end
 function metadata_resolve() return 'null' end
 
 -- Sized so that a full page of the largest list stays inside the step budget.
-local PAGE, MAX_INLINE, MAX_FILE, MAX_ROWS, MAX_NOTES = 10, 8192, 24576, 500, 10
+local PAGE, MAX_SCAN, MAX_INLINE, MAX_FILE, MAX_ROWS, MAX_NOTES = 6, 200, 8192, 12288, 500, 10
 local extensions = {csv = 'csv', tsv = 'csv', txt = 'lines', ndjson = 'lines', jsonl = 'lines', json = 'json'}
 local columns = {title = 'title', name = 'title', platform = 'platform', source = 'source',
     install_dir = 'install_dir', install_directory = 'install_dir', executable = 'executable', exe = 'executable',
@@ -237,8 +309,41 @@ local interpreters = set('cmd command powershell powershell_ise pwsh wscript csc
     .. 'conhost wt rundll32 regsvr32 msiexec msbuild installutil certutil bitsadmin forfiles schtasks reg wmic '
     .. 'python pythonw py perl ruby node deno java javaw')
 local schemes = set('steam com.epicgames.launcher uplay origin origin2 ea battlenet goggalaxy xbox ms-windows-store')
+local reserved_devices = set('con prn aux nul conin$ conout$ clock$')
 
-local function trim(s) return s:match('^%s*(.*%S)') or '' end
+-- Linear O(n) front+back trim without backtracking (safe on 1,024+ space runs).
+local function trim(s)
+    local first = s:find('%S')
+    if not first then return '' end
+    local last = #s
+    while last > first do
+        local b = s:byte(last)
+        if b > 32 then break end
+        if b ~= 32 and b ~= 9 and b ~= 10 and b ~= 13 and b ~= 11 and b ~= 12 then break end
+        last = last - 1
+    end
+    return s:sub(first, last)
+end
+
+local function skip_ws(s, pos)
+    return s:find('[^ \r\n\t]', pos) or #s + 1
+end
+
+local function is_reserved_device(part)
+    local base = part:lower()
+    local tail = #base
+    while tail > 0 do
+        local b = base:byte(tail)
+        if b ~= 46 and b ~= 32 then break end
+        tail = tail - 1
+    end
+    base = base:sub(1, tail)
+    local dot = base:find('.', 1, true)
+    local stem = dot and base:sub(1, dot - 1) or base
+    stem = trim(stem)
+    if reserved_devices[stem] then return true end
+    return stem:match('^com[0-9]$') ~= nil or stem:match('^lpt[0-9]$') ~= nil
+end
 
 -- Absent and blank fields are both nil. Anything but clean text is refused.
 local function text(value, limit)
@@ -251,14 +356,22 @@ end
 
 -- A plain Windows path without streams, devices, parent folders or shell syntax.
 local function clean_path(value)
-    if type(value) ~= 'string' or #value > 1024 or value:find('[%c|&;`$<>^"%*%?{}]') then return nil end
+    if type(value) ~= 'string' or #value == 0 or #value > 1024 or value:find('[%c|&;`$<>^"%*%?{}]') then return nil end
     local path = trim(value):gsub('/', '\\')
-    if path:sub(1, 1) == '\\' or path:find(':', 3, true) or path:find('^[^%a]:') or path:find('^%a:[^\\]') then return nil end
-    if path:find(':', 1, true) == 1 or #path == 2 and path:sub(2) == ':' then return nil end
-    for part in path:gmatch('[^\\]+') do
-        if part:find('[%. ]$') then return nil end
+    if path == '' or path:sub(1, 1) == '\\' or path:find('\\\\', 1, true) then return nil end
+    local absolute = path:find('^%a:\\') ~= nil
+    if absolute then
+        if path:find(':', 3, true) then return nil end
+    else
+        if path:find(':', 1, true) then return nil end
     end
-    return path, path:find('^%a:\\') ~= nil
+    local body = absolute and path:sub(4) or path
+    if body == '' then return nil end
+    for part in body:gmatch('[^\\]+') do
+        local last = part:byte(#part)
+        if part == '.' or part == '..' or last == 46 or last == 32 or is_reserved_device(part) then return nil end
+    end
+    return path, absolute
 end
 
 local function play_action(row)
@@ -339,9 +452,10 @@ local function normalize(row)
     if reason then return nil, reason end
     local uri = row.play_uri ~= '' and row.play_uri or nil
     if uri and not valid_uri(uri) then return nil, 'unsafe_uri' end
+    local id_hash = digest16(operation('id', fold(title), fold(platform or ''), fold(source or '')))
     return {title = title, platform = platform, source = source, tags = tags, minutes = played,
         directory = directory, program = program, uri = uri,
-        identity = operation(fold(title), fold(platform or ''), fold(source or ''))}
+        id_hash = id_hash, identity = 'sgi:' .. id_hash}
 end
 
 local function propose(game)
@@ -352,18 +466,17 @@ local function propose(game)
     end
     if game.uri then add('Play', 'url', game.uri, '') end
     if game.program then add('Play', 'file', game.program, game.directory and '{InstallDir}' or '') end
-    -- The key covers every field: an edited row is a new write, a retry is not.
-    return rpc('games.propose', {source = PLUGIN, store_game_id = game.identity, name = game.title,
+    -- Compact digest covers every field: an edited row is a new write, a retry is not.
+    return rpc_write('games.propose', {source = PLUGIN, store_game_id = game.identity, name = game.title,
         platform = game.platform, source_name = game.source, tags = game.tags[1] and game.tags or nil,
         install_directory = game.directory, is_installed = game.directory and true or nil,
         preserve_local_install_state = game.directory == nil, playtime_baseline_s = game.minutes * 60,
         playtime_merge_policy = 'baseline_only_preserve_native', actions = actions[1] and actions or nil,
-        idempotency_key = operation('game', game.identity, game.title, game.platform or '', game.source or '',
+        idempotency_key = compact_key('game', game.identity, game.title, game.platform or '', game.source or '',
             game.directory or '', game.program or '', game.uri or '', game.minutes, unpack(game.tags))}) ~= nil
 end
 
--- One RFC 4180 record. Each step jumps to the next delimiter or quote, so a
--- record is read once however long its fields are.
+-- One RFC 4180 record. Rejects unescaped quotes inside unquoted fields.
 local function csv_record(s, pos, delimiter)
     local fields = {}
     while true do
@@ -383,6 +496,7 @@ local function csv_record(s, pos, delimiter)
         else
             local stop = s:find('[' .. delimiter .. '\r\n]', pos) or #s + 1
             field, pos = s:sub(pos, stop - 1), stop
+            if field:find('"', 1, true) then return nil end
         end
         fields[#fields + 1] = field
         local c = s:sub(pos, pos)
@@ -434,42 +548,126 @@ local function open_csv(s, start)
 end
 
 local function open_lines(s, start)
+    local find, sub, byte = string.find, string.sub, string.byte
+    local has_cr = find(s, '\r', start, true) ~= nil
     return function(pos)
-        local stop = s:find('[\r\n]', pos) or #s + 1
-        local line = trim(s:sub(pos, stop - 1))
-        if line == '' then return false, stop + 1 end
-        if line:sub(1, 1) ~= '{' then return {title = line}, stop + 1 end
+        local b = byte(s, pos)
+        if b == 10 then return false, pos + 1 end
+        if b == 13 then return false, pos + (byte(s, pos + 1) == 10 and 2 or 1) end
+        local stop = find(s, '\n', pos, true)
+        local line_end, next_pos
+        if stop then
+            next_pos = stop + 1
+            line_end = (has_cr and stop > pos and byte(s, stop - 1) == 13) and (stop - 2) or (stop - 1)
+        else
+            line_end = #s
+            next_pos = #s + 1
+        end
+        if has_cr then
+            local cr = find(s, '\r', pos, true)
+            if cr and cr <= line_end then
+                line_end = cr - 1
+                next_pos = cr + (byte(s, cr + 1) == 10 and 2 or 1)
+            end
+        end
+        local line = trim(sub(s, pos, line_end))
+        if line == '' then return false, next_pos end
+        if sub(line, 1, 1) ~= '{' then return {title = line}, next_pos end
         local ok, row = pcall(decode, line)
-        if not ok then return nil, stop + 1, 'malformed_json' end
-        return row, stop + 1
+        if not ok then return nil, next_pos, 'malformed_json' end
+        return row, next_pos
     end, start
 end
 
 local function open_json(s, start)
-    local first = s:match('^%s*%[%s*()', start)
-    if not first then return nil, 'expected_json_array' end
+    local open = skip_ws(s, start)
+    if s:sub(open, open) ~= '[' then return nil, 'expected_json_array' end
+    local first = skip_ws(s, open + 1)
+    if first > #s then return nil, 'malformed_json' end
     local mark = {slash = 0}
     return function(pos)
+        pos = skip_ws(s, pos)
+        if pos > #s then return nil, nil, 'malformed_json' end
         if s:sub(pos, pos) == ']' then
-            if s:find('%S', pos + 1) then return nil, nil, 'malformed_json' end
+            if skip_ws(s, pos + 1) <= #s then return nil, nil, 'malformed_json' end
             return false, #s + 1
         end
         local ok, row, after = pcall(decode_at, s, pos, mark)
         if not ok then return nil, nil, 'malformed_json' end
-        local comma = s:match('^%s*,%s*()', after)
-        after = comma or s:match('^%s*()%]', after)
-        if not after or comma and s:sub(comma, comma) == ']' then return nil, nil, 'malformed_json' end
-        return row == false and null or row, after
+        after = skip_ws(s, after)
+        local sep = s:sub(after, after)
+        if sep == ',' then
+            local next_pos = skip_ws(s, after + 1)
+            if next_pos > #s or s:sub(next_pos, next_pos) == ']' then return nil, nil, 'malformed_json' end
+            return row == false and null or row, next_pos
+        elseif sep == ']' then
+            return row == false and null or row, after
+        else
+            return nil, nil, 'malformed_json'
+        end
     end, first
 end
 
 local openers = {csv = open_csv, lines = open_lines, json = open_json}
+local counters = {'rows', 'proposed', 'duplicates', 'rejected', 'failed'}
 
 -- Only list files inside the folder the host maps to this plugin's scope.
 local function list_path(path)
+    if type(path) ~= 'string' or path:find('[/\\]$') then return nil end
     local clean, absolute = clean_path(path)
     if not clean or absolute then return nil end
     return clean:gsub('\\', '/') .. '', extensions[clean:lower():match('%.(%w+)$')]
+end
+
+local function is_hex16(v)
+    return type(v) == 'string' and #v == 16 and v:find('^%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x$') ~= nil
+end
+
+-- Shared strict validator used by both action_invoke and job_run before any read.
+local function validate_request(p, is_job)
+    if type(p) ~= 'table' or p == null then return nil, 'invalid_job' end
+    local request = is_job and p.request or (p.request_id or p.idempotency_key)
+    if type(request) ~= 'string' or #request > 256 or request:find('%c') or trim(request) == '' then
+        return nil, is_job and 'invalid_job' or 'missing_request_id'
+    end
+    local out = {request = request}
+    local format = p.format
+    if p.path ~= nil and p.content == nil then
+        local path, guessed = list_path(p.path)
+        if not path then return nil, 'invalid_path' end
+        out.path = path
+        if not is_job then format = format or guessed end
+    elseif type(p.content) == 'string' and p.path == nil then
+        if #p.content > MAX_INLINE then return nil, 'content_too_large' end
+        out.content = p.content
+    else
+        return nil, 'missing_list'
+    end
+    if type(format) ~= 'string' or not openers[format] then return nil, 'unknown_format' end
+    out.format = format
+    if is_job then
+        local has_cont = p.offset ~= nil or p.size ~= nil or p.digest ~= nil
+        if has_cont then
+            if not valid_id(p.offset) or not nonneg_int(p.size, MAX_FILE) or not is_hex16(p.digest) then
+                return nil, 'invalid_job'
+            end
+            out.offset, out.size, out.digest = p.offset, p.size, p.digest
+        end
+        for _, name in ipairs(counters) do
+            local v = p[name]
+            if v ~= nil and not nonneg_int(v, MAX_ROWS) then return nil, 'invalid_job' end
+            out[name] = v or 0
+        end
+        out.notes = {}
+        if p.notes ~= nil then
+            if type(p.notes) ~= 'table' or p.notes == null or #p.notes > MAX_NOTES then return nil, 'invalid_job' end
+            for i, note in ipairs(p.notes) do
+                if type(note) ~= 'string' or #note > 256 or note:find('%c') then return nil, 'invalid_job' end
+                out.notes[i] = note
+            end
+        end
+    end
+    return out
 end
 
 local function load_text(p)
@@ -482,40 +680,28 @@ local function load_text(p)
 end
 
 local function enqueue(p)
-    return rpc('jobs.enqueue', {kind = 'simple-import.import', priority = 'background', payload = p,
-        idempotency_key = operation('import', p.request, p.offset or 0)})
+    return rpc_write('jobs.enqueue', {kind = 'simple-game-import.import', priority = 'background', payload = p,
+        idempotency_key = compact_key('import', p.request, p.offset or 0)})
 end
 
 function action_invoke(raw)
     local p = decode(raw)
-    if (p.action or p.action_id or p.id) ~= 'simple-import.import' then return failure('unknown_action') end
-    -- One id per click separates a retry from a deliberate second import.
-    local request = p.request_id or p.idempotency_key
-    if type(request) ~= 'string' or not request:find('%S') or #request > 256 then return failure('missing_request_id') end
-    local job, format = {request = request}, p.format
-    if type(p.path) == 'string' and p.content == nil then
-        local path, guessed = list_path(p.path)
-        if not path then return failure('invalid_path') end
-        job.path, format = path, format or guessed
-    elseif type(p.content) == 'string' and p.path == nil then
-        if #p.content > MAX_INLINE then return failure('content_too_large') end
-        job.content = p.content
-    else
-        return failure('missing_list')
-    end
-    if not openers[format] then return failure('unknown_format') end
-    job.format = format
+    if (p.action or p.action_id or p.id) ~= 'simple-game-import.import' then return failure('unknown_action') end
+    local job, reason = validate_request(p, false)
+    if not job then return failure(reason) end
     if not enqueue(job) then return failure('enqueue_failed') end
     return encode({ok = true, queued = true})
 end
 
-local counters = {'rows', 'proposed', 'duplicates', 'rejected', 'failed'}
-
-local function finish(state, job, reason)
+local function finish(state, job, reason, seen_key, seen_rec)
+    if seen_key and seen_rec and seen_rec.hashes ~= nil then
+        save(seen_key, {}, seen_rec)
+    end
     local previous = load('last_import')
     local summary = {status = reason or 'done'}
     for _, name in ipairs(counters) do summary[name] = state[name] end
-    if previous then save('last_import', summary, previous) end
+    local saved = previous ~= nil and save('last_import', summary, previous) ~= nil
+    if not saved and not reason then reason = 'state_failed' end
     progress(job, nil, 100, reason or (state.failed > 0 and 'partial') or 'imported')
     summary.ok = reason == nil and state.failed == 0
     summary.error = reason or (state.failed > 0 and 'proposal_failed') or nil
@@ -524,40 +710,51 @@ local function finish(state, job, reason)
 end
 
 local function import_page(p, job)
-    if type(p.request) ~= 'string' or not openers[p.format] then return failure('invalid_job') end
-    local state = {request = p.request, path = p.path, content = p.content, format = p.format,
-        notes = p.notes or {}, seen = p.seen or {}}
-    for _, name in ipairs(counters) do state[name] = p[name] or 0 end
-    local source, problem = load_text(p)
+    local state, bad = validate_request(p, true)
+    if not state then return failure(bad) end
+    local source, problem = load_text(state)
     if not source then return finish(state, job, problem) end
-    if p.size and p.size ~= #source then return finish(state, job, 'file_changed') end
-    local read, first = openers[p.format](source, source:sub(1, 3) == '\239\187\191' and 4 or 1)
-    if not read then return finish(state, job, first) end
-    local seen, pos, handled, accepted, failed = {}, p.offset or first, 0, 0, 0
-    for _, identity in ipairs(state.seen) do seen[identity] = true end
+    local digest = digest16(source)
+    if state.offset ~= nil and (state.size ~= #source or state.digest ~= digest) then
+        return finish(state, job, 'file_changed')
+    end
+    local seen_key = 'seen:' .. digest16(state.request)
+    local seen_rec = load(seen_key)
+    if not seen_rec then return failure('state_failed') end
+    local seen_blob = '|'
+    if state.offset ~= nil then
+        if type(seen_rec.hashes) == 'string' then
+            seen_blob = seen_rec.hashes
+        elseif state.proposed > 0 then
+            return finish(state, job, 'state_failed', seen_key, seen_rec)
+        end
+    end
+    local read, first = openers[state.format](source, source:sub(1, 3) == '\239\187\191' and 4 or 1)
+    if not read then return finish(state, job, first, seen_key, seen_rec) end
+    local pos, handled, scanned, accepted, failed = state.offset or first, 0, 0, 0, 0
     local function reject(reason)
         state.rejected = state.rejected + 1
         if #state.notes < MAX_NOTES then state.notes[#state.notes + 1] = 'row ' .. encode(state.rows) .. ': ' .. reason end
     end
-    while pos <= #source and handled < PAGE do
+    while pos <= #source and handled < PAGE and scanned < MAX_SCAN do
         local row, after, broken = read(pos)
+        scanned = scanned + 1
         if row ~= false then
             handled, state.rows = handled + 1, state.rows + 1
-            if state.rows > MAX_ROWS then return finish(state, job, 'too_many_rows') end
+            if state.rows > MAX_ROWS then return finish(state, job, 'too_many_rows', seen_key, seen_rec) end
             local game, reason
             if not broken then game, reason = normalize(row) end
             if not game then
                 reject(broken or reason)
-            elseif seen[game.identity] then
+            elseif seen_blob:find('|' .. game.id_hash .. '|', 1, true) then
                 state.duplicates = state.duplicates + 1
             elseif propose(game) then
                 accepted, state.proposed = accepted + 1, state.proposed + 1
-                seen[game.identity] = true
-                state.seen[#state.seen + 1] = game.identity
+                seen_blob = seen_blob .. game.id_hash .. '|'
             else
                 failed, state.failed = failed + 1, state.failed + 1
             end
-            if not after then return finish(state, job, broken) end
+            if not after then return finish(state, job, broken, seen_key, seen_rec) end
         end
         pos = after
     end
@@ -567,10 +764,14 @@ local function import_page(p, job)
         progress(job, nil, 100, 'proposal_failed')
         return failure('proposal_failed')
     end
-    if pos > #source then return finish(state, job) end
-    state.offset, state.size = pos, #source
+    if pos > #source then return finish(state, job, nil, seen_key, seen_rec) end
+    if accepted > 0 or (state.offset == nil and seen_rec.hashes ~= nil) then
+        if not save(seen_key, {hashes = seen_blob}, seen_rec) then
+            return failure('state_failed')
+        end
+    end
+    state.offset, state.size, state.digest = pos, #source, digest
     if not state.notes[1] then state.notes = nil end
-    if not state.seen[1] then state.seen = nil end
     progress(job, nil, math.floor(pos * 100 / #source), 'importing')
     if not enqueue(state) then return failure('enqueue_failed') end
     return encode({ok = true, continued = true, rows = state.rows, next_offset = pos})
@@ -578,13 +779,13 @@ end
 
 function job_run(raw)
     local p, job, kind = job_body(raw)
-    if kind and kind ~= 'simple-import.import' then return failure('unknown_job') end
+    if kind and kind ~= 'simple-game-import.import' then return failure('unknown_job') end
     return import_page(p, job)
 end
 
 function ui_resolve(raw)
     local p = decode(raw)
-    if p.slot ~= 'settings.simple-import' then return 'null' end
+    if p.slot ~= 'settings.simple-game-import' then return 'null' end
     local last = load('last_import') or {}
     local summary = 'Never'
     if last.status then

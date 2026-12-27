@@ -158,13 +158,37 @@ local function encode(v)
     return '{' .. table.concat(out, ',') .. '}'
 end
 
+local function write_ok(reply)
+    if type(reply) ~= 'table' or reply == null or #reply > 0 then return false end
+    if reply.error ~= nil or reply.ok == false then return false end
+    local code = reply.status_code ~= nil and reply.status_code or (type(reply.status) == 'number' and reply.status or nil)
+    if code ~= nil then
+        return type(code) == 'number' and code >= 200 and code < 300
+    end
+    if reply.ok == true then return true end
+    return reply.id ~= nil or reply.media_id ~= nil or reply.handle ~= nil
+        or reply.imported == true or reply.saved == true or reply.stored == true or reply.queued == true
+end
+
 local function rpc(method, args)
     local ok, raw = pcall(host_call, method, encode(args))
-    if not ok then return nil end
+    if not ok or type(raw) ~= 'string' then return nil end
     local parsed, result = pcall(decode, raw)
-    if not parsed or result == false then return nil end
-    if type(result) == 'table' and (result.error or result.ok == false) then return nil end
+    if not parsed or type(result) ~= 'table' or result == null or #result > 0 then return nil end
+    if result.error ~= nil or result.ok == false then return nil end
+    if result.status_code ~= nil and (type(result.status_code) ~= 'number' or result.status_code < 200 or result.status_code >= 300) then
+        return nil
+    end
+    if type(result.status) == 'number' and (result.status < 200 or result.status >= 300) then
+        return nil
+    end
     return result
+end
+
+local function rpc_write(method, args)
+    local reply = rpc(method, args)
+    if not write_ok(reply) then return nil end
+    return reply
 end
 
 local function valid_id(id)
@@ -196,7 +220,7 @@ end
 -- operation, so changing a setting from A to B and back to A is never dropped.
 local function save(key, value, previous)
     value.rev = (previous.rev or 0) + 1
-    return rpc('kv.set', {key = key, value = value, idempotency_key = operation('kv', key, value.rev)})
+    return rpc_write('kv.set', {key = key, value = value, idempotency_key = operation('kv', key, value.rev)})
 end
 
 local function game_id(p)
@@ -233,10 +257,35 @@ local audio = {mp3 = 'audio/mpeg', ogg = 'audio/ogg', flac = 'audio/flac', wav =
 local track_names = {soundtrack = true, music = true, theme = true}
 local badges = {{'logo', 'Logo'}, {'trailer', 'Trailer'}, {'microtrailer', 'Microtrailer'}, {'soundtrack', 'Soundtrack'}}
 local GUID = '^' .. ('%x'):rep(8) .. ('%-' .. ('%x'):rep(4)):rep(3) .. '%-' .. ('%x'):rep(12) .. '$'
+local reserved_devices = {con = true, prn = true, aux = true, nul = true, ['conin$'] = true, ['conout$'] = true, ['clock$'] = true}
 
--- One plain file name: no separator, stream, wildcard or name Windows rewrites.
+local function is_reserved_device(name)
+    local base = name:lower()
+    local tail = #base
+    while tail > 0 do
+        local b = base:byte(tail)
+        if b ~= 46 and b ~= 32 then break end
+        tail = tail - 1
+    end
+    base = base:sub(1, tail)
+    local dot = base:find('.', 1, true)
+    local stem = dot and base:sub(1, dot - 1) or base
+    local s_end = #stem
+    while s_end > 0 and stem:byte(s_end) == 32 do s_end = s_end - 1 end
+    stem = stem:sub(1, s_end)
+    if reserved_devices[stem] then return true end
+    return stem:match('^com[0-9]$') ~= nil or stem:match('^lpt[0-9]$') ~= nil
+end
+
+-- One plain Windows-safe file name: no separators, traversal, streams, wildcards,
+-- control chars, shell metacharacters, reserved device names or trailing dot/space.
 local function safe_name(name)
-    return type(name) == 'string' and #name <= 255 and not name:find('[%c/\\:<>"|%?%*]') and not name:find('[%. ]$')
+    if type(name) ~= 'string' or #name == 0 or #name > 255 then return false end
+    if name:find('[%c/\\:<>"|%?%*&;`$^]') then return false end
+    if name:find('..', 1, true) then return false end
+    local last = name:byte(#name)
+    if last == 46 or last == 32 then return false end
+    return not is_reserved_device(name)
 end
 
 -- List one folder of the extra-metadata scope. Never read media bytes here.
@@ -283,7 +332,11 @@ local function discover(guid)
         if entry and safe_name(entry.name) then
             local lower = entry.name:lower()
             if lower == 'music files' then
-                music = folder .. '/' .. entry.name
+                if entry.is_reparse == true or entry.is_symlink == true then
+                    rejected = rejected + 1
+                elseif entry.is_dir == true then
+                    music = folder .. '/' .. entry.name
+                end
             elseif entry.is_dir ~= true and known[lower] then
                 if not accept(files, entry, folder .. '/' .. entry.name, known[lower]) then rejected = rejected + 1 end
             elseif entry.is_dir ~= true and track_names[lower:match('^(.*)%.%w+$')] then
@@ -310,7 +363,7 @@ local function discover(guid)
 end
 
 local function import(id, file)
-    return rpc('media.import', {game_id = id, role = file.role, scope = 'extra-metadata', path = file.path,
+    return rpc_write('media.import', {game_id = id, role = file.role, scope = 'extra-metadata', path = file.path,
         mime = file.mime, size_bytes = file.size, source = PLUGIN, replace_policy = 'atomic_new_file',
         idempotency_key = operation('media', id, file.role, file.path, file.stamp or file.size or '')}) ~= nil
 end
@@ -378,41 +431,63 @@ end
 local totals = {'games', 'found', 'imported', 'failed', 'rejected', 'skipped'}
 
 local function enqueue_page(page)
-    return rpc('jobs.enqueue', {kind = 'extra-metadata.scan_page', priority = 'background', payload = page,
+    return rpc_write('jobs.enqueue', {kind = 'extra-metadata.scan_page', priority = 'background', payload = page,
         idempotency_key = operation('scan', page.run, page.after)})
+end
+
+local function fail_scan(run, reason, page)
+    local last = load('last_scan')
+    if last and last.rev == run then
+        save('last_scan', {status = 'failed', error = reason, games = page and page.games or 0,
+            found = page and page.found or 0, failed = page and page.failed or 0,
+            skipped = page and page.skipped or 0}, last)
+    end
+    return failure(reason)
 end
 
 -- A library scan is a chain of small jobs, so each stays inside the step budget
 -- and Core can pause or cancel between pages.
 local function start_scan()
     local last = load('last_scan')
-    if not last or not save('last_scan', {status = 'running'}, last) then return failure('state_failed') end
-    if not enqueue_page({run = (last.rev or 0) + 1, after = 0}) then return failure('enqueue_failed') end
+    if not last then return failure('state_failed') end
+    local running = {status = 'running'}
+    if not save('last_scan', running, last) then return failure('state_failed') end
+    if not enqueue_page({run = running.rev, after = 0}) then
+        save('last_scan', {status = 'failed', error = 'enqueue_failed'}, running)
+        return failure('enqueue_failed')
+    end
     return encode({ok = true, queued = true})
 end
 
 local function scan_page(p, job)
     if not valid_id(p.run) or not (p.after == 0 or valid_id(p.after)) then return failure('invalid_page') end
-    local reply = rpc('games.query', {after_id = p.after, limit = PAGE, include_hidden = true,
-        hide_secondary_duplicates = false})
-    if type(reply) ~= 'table' or type(reply.games) ~= 'table' then return failure('query_failed') end
     local page = {run = p.run, after = p.after}
     for _, name in ipairs(totals) do page[name] = p[name] or 0 end
+    local reply = rpc('games.query', {after_id = p.after, limit = PAGE, include_hidden = true,
+        hide_secondary_duplicates = false})
+    if type(reply) ~= 'table' or type(reply.games) ~= 'table' then return fail_scan(p.run, 'query_failed', page) end
     local more = reply.has_more == true or (reply.has_more == nil and #reply.games == PAGE)
     local handled = 0
     for i, game in ipairs(reply.games) do
         -- Ascending ids prove the chain moves forward and never visits a game twice.
         if i > PAGE or type(game) ~= 'table' or not valid_id(game.id) or game.id <= page.after then
-            return failure('unordered_page')
+            return fail_scan(p.run, 'unordered_page', page)
         end
         page.after = game.id
         local guid = type(game.legacy_guid) == 'string' and game.legacy_guid:match(GUID)
-        local result = guid and scan_game(game.id, guid:lower())
-        if result then
-            page.games = page.games + 1
-            for _, name in ipairs({'found', 'imported', 'failed', 'rejected'}) do page[name] = page[name] + result[name] end
-        else
+        local result
+        if not guid then
             page.skipped = page.skipped + 1
+        else
+            result = scan_game(game.id, guid:lower())
+            if result then
+                page.games = page.games + 1
+                for _, name in ipairs({'found', 'imported', 'failed', 'rejected'}) do
+                    page[name] = page[name] + result[name]
+                end
+            else
+                page.failed = page.failed + 1
+            end
         end
         -- Folders full of music would exhaust the step budget: leave the rest to the next job.
         handled = handled + (result and result.found or 0)
@@ -422,9 +497,9 @@ local function scan_page(p, job)
         end
     end
     if more then
-        if page.after == p.after then return failure('unordered_page') end
+        if page.after == p.after then return fail_scan(p.run, 'unordered_page', page) end
         progress(job, nil, 50, 'scanning')
-        if not enqueue_page(page) then return failure('enqueue_failed') end
+        if not enqueue_page(page) then return fail_scan(p.run, 'enqueue_failed', page) end
         return encode({ok = true, continued = true, after = page.after})
     end
     local last = load('last_scan')
@@ -434,7 +509,8 @@ local function scan_page(p, job)
             skipped = page.skipped}, last)
     end
     progress(job, nil, 100, page.failed > 0 and 'import_failed' or 'indexed')
-    page.ok, page.run, page.after = true, nil, nil
+    page.ok, page.run, page.after = page.failed == 0, nil, nil
+    if not page.ok then page.error = 'scan_failed' end
     return encode(page)
 end
 
@@ -479,6 +555,9 @@ function ui_resolve(raw)
         local summary = last.status == 'running' and 'Running' or 'Never'
         if last.status == 'done' then
             summary = string.format('%.0f games, %.0f files, %.0f failed', last.games, last.found, last.failed)
+        elseif last.status == 'failed' then
+            local detail = type(last.error) == 'string' and (' (' .. last.error:gsub('_', ' ') .. ')') or ''
+            summary = 'Failed' .. detail
         end
         component = 'metadata-rows'
         payload = {rows = {{label = 'Folder', value = 'games/(game GUID) in the extra-metadata folder'},
