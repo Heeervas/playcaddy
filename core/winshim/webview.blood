@@ -1,0 +1,118 @@
+/// Sign-in in a temporary WebView2 window, only for stores that cannot use the system browser
+/// with a `playcaddy://auth/<provider>` deep link.
+namespace playcaddy.winshim
+
+pub const AUTH_DEFAULT_TIMEOUT_MS: u32 = 300_000
+pub const AUTH_MAX_TIMEOUT_MS: u32 = 900_000
+priv const DEEP_LINK_AUTH: str = "playcaddy://auth/"
+
+/// Mirrors `pc_webview_auth_options`, plus the provider that the callback must belong to.
+pub struct WebViewAuthRequest {
+    pub provider: str,
+    pub start_url: str,
+    /// `playcaddy://auth/<provider>` or the https redirect URI declared by the store, without
+    /// query or fragment. The page is never loaded: reaching it ends the flow.
+    pub callback_prefix: str,
+    pub window_title: str = "PlayCaddy",
+    /// Logical pixels.
+    pub width: u32 = 520,
+    pub height: u32 = 720,
+    pub timeout_ms: u32 = 300_000,
+}
+
+/// Reply of `pc_webview_auth_run`. It is a value and not a failure because the teardown fields
+/// matter most when the sign-in did not succeed.
+pub struct WebViewAuthResult {
+    pub status: PcStatus,
+    pub os_error: u32 = 0,
+    /// Contains the authorization code. Only set when `status` is `Ok`.
+    pub callback_url: Option<std.Redacted<str>> = .None,
+    /// WebView2 processes still alive after teardown, as counted by Windows.
+    pub residual_processes: u32,
+    pub profile_deleted: bool,
+}
+
+@derive(Eq)
+pub enum AuthOutcome {
+    Callback(str),
+    /// The user closed the window, or `cancel_auth_webview` was called.
+    Cancelled,
+    TimedOut,
+    /// WebView2 is not installed. Continue in the system browser with a deep link.
+    UseSystemBrowser,
+}
+
+/// `profile_deleted` is false when another program kept a file of the temporary profile open.
+/// The next sign-in retries it. Report it to the Activity Drawer: it can hold store cookies.
+pub struct AuthCompletion { pub outcome: std.Redacted<AuthOutcome>, pub profile_deleted: bool }
+
+priv fn is_provider(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '-' && c != '_' { return false }
+    }
+    !s.is_empty() && s.len() <= 63
+}
+
+/// The browser reports normalized URLs, so a prefix with an uppercase host or an explicit
+/// default port could never match and the flow would only end by timeout.
+priv fn validate_callback_prefix(prefix: str, provider: str) fails { Violation } {
+    if prefix.starts_with(DEEP_LINK_AUTH) {
+        if prefix != "$DEEP_LINK_AUTH$provider" { fail .InvalidCallback }
+        return
+    }
+    // The page is never requested, so a local address such as https://localhost/ is safe here.
+    validate_https_url(prefix, false) catch { _ => fail .InvalidCallback }
+    let end = authority_end(prefix)
+    if end == prefix.len() || prefix.contains("?") { fail .InvalidCallback }
+    let authority = prefix[..end].clone()
+    if authority.ends_with(":443") || std.text.ascii_lower_str(authority) != authority { fail .InvalidCallback }
+}
+
+/// A plain prefix test would also accept `playcaddy://auth/steam-evil` for `playcaddy://auth/steam`.
+pub fn callback_matches(prefix: str, url: str) -> bool {
+    if prefix.is_empty() || !url.starts_with(prefix) { return false }
+    url.len() == prefix.len() || (url.byte(prefix.len()) is '?' | '#')
+}
+
+pub fn WebViewAuthRequest.validate(r: WebViewAuthRequest) fails { Violation } {
+    if !is_provider(r.provider) { fail .InvalidProvider }
+    validate_https_url(r.start_url, true)?
+    validate_callback_prefix(r.callback_prefix, r.provider)?
+    // Starting on the callback would end the flow before the user could sign in.
+    if callback_matches(r.callback_prefix, r.start_url) { fail .InvalidCallback }
+    if r.window_title.is_empty() || r.window_title.len() > 128 || !is_plain_text(r.window_title) { fail .InvalidWindow }
+    if r.width < 320 || r.width > 4096 || r.height < 320 || r.height > 4096 { fail .InvalidWindow }
+    if r.timeout_ms == 0 || r.timeout_ms > AUTH_MAX_TIMEOUT_MS { fail .TimeoutOutOfRange }
+}
+
+/// Runs one sign-in and blocks until the window, its processes and its profile are gone.
+/// Whatever the outcome, a surviving browser process is an error and the callback is discarded.
+pub fn run_ondemand_auth_webview(r: WebViewAuthRequest) -> AuthCompletion needs { PlatformHost } fails { Error } {
+    r.validate() catch { v => fail Error.Rejected(v) }
+    if !PlatformHost.webview_is_available() {
+        return AuthCompletion { outcome: std.Redacted.new(.UseSystemBrowser), profile_deleted: true }
+    }
+    let result = PlatformHost.webview_auth_run(r)
+    if result.residual_processes != 0 {
+        fail Error.Contract(.ResidualProcesses { count: result.residual_processes })
+    }
+    let outcome: AuthOutcome = match result.status {
+        .Ok => {
+            let .Some(url) = result.callback_url else { fail Error.Contract(.InvalidAuthCallback) }
+            let text: view str = url.expose()
+            if text.len() > 8192 || !is_plain_text(text) || !callback_matches(r.callback_prefix, text) {
+                fail Error.Contract(.InvalidAuthCallback)
+            }
+            .Callback(text.to_owned())
+        },
+        .Closed => .Cancelled,
+        .Timeout => .TimedOut,
+        .NotFound => .UseSystemBrowser,
+        _ => fail Error.Host(HostError { status: result.status, os_error: result.os_error }),
+    }
+    AuthCompletion { outcome: std.Redacted.new(move outcome), profile_deleted: result.profile_deleted }
+}
+
+/// Ends the running sign-in from another thread. False when none is running.
+pub fn cancel_auth_webview() -> bool needs { PlatformHost } { PlatformHost.webview_auth_cancel() }

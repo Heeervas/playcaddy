@@ -1,0 +1,120 @@
+namespace playcaddy.winshim
+
+priv const DEEP_LINK: str = "playcaddy://auth/epic"
+
+priv fn sign_in() -> WebViewAuthRequest {
+    WebViewAuthRequest { provider: "epic", start_url: "https://www.epicgames.com/id/login", callback_prefix: DEEP_LINK }
+}
+
+/// Any validation gap would continue to the host, where this plan reports a surviving process.
+priv fn auth_refusal(r: WebViewAuthRequest) -> Option<Error> {
+    provide { PlatformHost.Mock(.SignIn { status: .Ok, callback: .Expected, residual_processes: 9, profile_deleted: true }) } { (try run_ondemand_auth_webview(r)).err() }
+}
+
+priv const AUTH_REACHED_HOST: Option<Error> = .Some(.Contract(.ResidualProcesses { count: 9 }))
+
+priv fn callback_refusal(prefix: str) -> Option<Error> {
+    auth_refusal(WebViewAuthRequest { callback_prefix: prefix.clone(), ..sign_in() })
+}
+
+test "a completed sign-in returns the callback" {
+    provide { PlatformHost.Mock(.Healthy) } {
+        let done = run_ondemand_auth_webview(sign_in())?
+        assert done.profile_deleted
+        assert done.outcome.expose() == .Callback("$DEEP_LINK?code=mock-code&state=mock-state")
+    }
+}
+
+test "a surviving browser process fails every outcome" {
+    for status in [PcStatus.Ok, .Timeout, .Closed, .NotFound, .Os] {
+        provide { PlatformHost.Mock(.SignIn { status, callback: .Expected, residual_processes: 1, profile_deleted: true }) } {
+            assert (try run_ondemand_auth_webview(sign_in())).err() == .Some(.Contract(.ResidualProcesses { count: 1 }))
+        }
+    }
+}
+
+priv fn outcome_of(status: PcStatus) -> std.Redacted<AuthOutcome> fails { Error } {
+    provide { PlatformHost.Mock(.SignIn { status, callback: .Expected, residual_processes: 0, profile_deleted: true }) } { run_ondemand_auth_webview(sign_in())?.outcome }
+}
+
+test "ending without a callback is an outcome and not an error" {
+    assert outcome_of(.Closed)?.expose() == .Cancelled
+    assert outcome_of(.Timeout)?.expose() == .TimedOut
+    assert outcome_of(.NotFound)?.expose() == .UseSystemBrowser
+    assert (try outcome_of(.Tls)).err() == .Some(.Host(HostError { status: .Tls }))
+    assert (try outcome_of(.Unknown(-40))).err() == .Some(.Host(HostError { status: .Unknown(-40) }))
+}
+
+test "without the runtime the sign-in moves to the system browser" {
+    provide { PlatformHost.Mock(.WebViewMissing) } {
+        assert run_ondemand_auth_webview(sign_in())?.outcome.expose() == .UseSystemBrowser
+    }
+}
+
+test "a profile that could not be deleted is reported" {
+    provide { PlatformHost.Mock(.SignIn { status: .Closed, callback: .Missing, residual_processes: 0, profile_deleted: false }) } {
+        assert !run_ondemand_auth_webview(sign_in())?.profile_deleted
+    }
+}
+
+test "a callback outside the declared prefix is refused" {
+    for callback in [MockCallback.Lookalike, .Missing] {
+        provide { PlatformHost.Mock(.SignIn { status: .Ok, callback, residual_processes: 0, profile_deleted: true }) } {
+            assert (try run_ondemand_auth_webview(sign_in())).err() == .Some(.Contract(.InvalidAuthCallback))
+        }
+    }
+}
+
+test "callback matching stops at the query or fragment" {
+    for url in ["$DEEP_LINK", "$DEEP_LINK?code=1", "$DEEP_LINK#token=1"] { assert callback_matches(DEEP_LINK, url) }
+    for url in ["", "playcaddy://auth/epi", "$DEEP_LINK-evil?code=1", "$DEEP_LINK/x?code=1", "https://evil.example/?u=$DEEP_LINK?code=1"] {
+        assert !callback_matches(DEEP_LINK, url)
+    }
+    assert !callback_matches("", "https://example.com/")
+}
+
+test "the start page must be public https" {
+    for (url, reason) in [("http://www.epicgames.com/id/login", Violation.NotHttps), ("https://127.0.0.1/", .PrivateAddress),
+        ("https://u@www.epicgames.com/", .UserInfoInUrl), ("https://www.epicgames.com/\r\n", .InvalidUrl)] {
+        assert auth_refusal(WebViewAuthRequest { start_url: url.clone(), ..sign_in() }) == .Some(.Rejected(reason))
+    }
+    assert auth_refusal(sign_in()) == AUTH_REACHED_HOST
+}
+
+test "deep link callbacks belong to their own provider" {
+    for prefix in ["playcaddy://auth/", "playcaddy://auth/steam", "playcaddy://auth/epic?", "playcaddy://auth/epic/x", "playcaddy://launch/epic",
+        "PLAYCADDY://auth/epic", "steam://auth/epic", ""] {
+        assert callback_refusal(prefix) == .Some(.Rejected(.InvalidCallback))
+    }
+}
+
+test "https callbacks must be exact enough to match a normalized URL" {
+    for prefix in ["https://localhost/launcher/authorized", "https://embed.gog.com/on_login_success", "https://example.com:8443/cb", "https://example.com/"] {
+        assert callback_refusal(prefix) == AUTH_REACHED_HOST
+    }
+    for prefix in ["https://example.com", "https://Example.com/cb", "https://example.com:443/cb", "https://example.com/cb?x=1", "https://example.com/cb#x",
+        "https://u@example.com/cb", "http://localhost/cb"] {
+        assert callback_refusal(prefix) == .Some(.Rejected(.InvalidCallback))
+    }
+    // The start page itself must not count as the callback.
+    assert callback_refusal("https://www.epicgames.com/id/login") == .Some(.Rejected(.InvalidCallback))
+}
+
+test "provider, window and timeout are bounded" {
+    for provider in ["", "Epic", "ep/ic", "ep\\ic", "e".repeat(64)] {
+        let r = WebViewAuthRequest { provider: provider.clone(), callback_prefix: "playcaddy://auth/$provider", ..sign_in() }
+        assert auth_refusal(r) == .Some(.Rejected(.InvalidProvider))
+    }
+    for timeout_ms in [0u32, AUTH_MAX_TIMEOUT_MS + 1, std.u32.MAX] {
+        assert auth_refusal(WebViewAuthRequest { timeout_ms, ..sign_in() }) == .Some(.Rejected(.TimeoutOutOfRange))
+    }
+    assert auth_refusal(WebViewAuthRequest { window_title: "a\0b", ..sign_in() }) == .Some(.Rejected(.InvalidWindow))
+    assert auth_refusal(WebViewAuthRequest { width: 0, ..sign_in() }) == .Some(.Rejected(.InvalidWindow))
+    assert auth_refusal(WebViewAuthRequest { height: 5000, ..sign_in() }) == .Some(.Rejected(.InvalidWindow))
+}
+
+test "cancelling when nothing runs is harmless" {
+    provide { PlatformHost.Mock(.Healthy) } {
+        assert !cancel_auth_webview()
+    }
+}

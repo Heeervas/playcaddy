@@ -1,0 +1,74 @@
+/*
+ * Store sign-in in a temporary WebView2 window, for stores that cannot use the system browser
+ * with a playcaddy://auth/<provider> deep link. Every run has its own browser processes and
+ * profile, and both are gone when it returns. See ../pc_status.h for the conventions that apply
+ * to every function, and README.md for the build and the limits of the containment.
+ */
+#ifndef PC_WIN_WEBVIEW2_H
+#define PC_WIN_WEBVIEW2_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "../pc_status.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct pc_webview_auth_options {
+    const char *start_url; /* Required, percent-encoded, https:// only, no user info or fragment. */
+    /*
+     * Required. Either playcaddy://auth/<provider>, or an https:// redirect URI with a path. No
+     * query or fragment, lowercase host, and no :443. It matches a whole URL up to its query or
+     * fragment. The matching page is never requested, so the code in it never leaves this PC.
+     */
+    const char *callback_prefix;
+    const char *window_title; /* NULL means "PlayCaddy". */
+    uint32_t width;           /* Logical pixels. 0 means 520. */
+    uint32_t height;          /* Logical pixels. 0 means 720. */
+    uint32_t timeout_ms;      /* 0 means 300000. At most 900000. */
+} pc_webview_auth_options;
+
+/* The last two fields are also valid after a failure. */
+typedef struct pc_webview_auth_result {
+    char *callback_url; /* Contains the authorization code. NULL unless the run returned PC_OK. */
+    /*
+     * Processes of this run that Windows still counts after teardown. When it is not 0, the run
+     * fails and returns no callback.
+     */
+    uint32_t residual_processes;
+    /* False only when a temporary profile is left on disk. The next run deletes it. */
+    bool profile_deleted;
+} pc_webview_auth_result;
+
+/* True when both WebView2Loader.dll and a WebView2 Runtime are present. Starts no process. */
+bool pc_webview_is_available(void);
+
+/*
+ * Shows the window and blocks until the sign-in ends and everything is torn down, normally
+ * within a few seconds of timeout_ms and at worst about 30 seconds after it. The window has its own thread, so any thread can call this,
+ * but calling it from a UI thread freezes that UI.
+ *
+ *  PC_OK             The callback was reached.
+ *  PC_ERR_CLOSED     The user closed the window, or pc_webview_auth_cancel() was called.
+ *  PC_ERR_TIMEOUT    Nothing happened within timeout_ms.
+ *  PC_ERR_NOT_FOUND  WebView2 is not installed. Use the system browser and a deep link instead.
+ *  PC_ERR_BUSY       Another sign-in is running in this process.
+ *  PC_ERR_TLS        A page had an invalid certificate. There is no way to continue past it.
+ *  PC_ERR_DENIED     A policy or environment variable replaced the temporary profile.
+ */
+pc_status pc_webview_auth_run(const pc_webview_auth_options *options,
+                              pc_webview_auth_result *result, uint32_t *os_error);
+
+/* Ends the running sign-in from another thread. PC_ERR_NOT_FOUND when there is none. */
+pc_status pc_webview_auth_cancel(void);
+
+/* Wipes and releases the callback URL. NULL is allowed. */
+void pc_webview_auth_result_free(pc_webview_auth_result *result);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

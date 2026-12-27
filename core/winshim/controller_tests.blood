@@ -1,0 +1,79 @@
+namespace playcaddy.winshim
+
+priv const PADS: ControllersHandle = ControllersHandle { id: 1 }
+priv const CONNECTED: AbiControllerEvent = AbiControllerEvent { controller: 0, kind: 1, button: 0 }
+
+test "button bits match win_xinput.h and cover the whole mask" {
+    let mask: u32 = 0
+    let count: u64 = 0
+    for shift in 0u32..32 {
+        let bit: u32 = 1u32 << shift
+        if GamepadButton.from_bit(bit) is .Some(button) {
+            assert button.to_bit() == bit
+            mask |= bit
+            count += 1
+        }
+    }
+    assert count == 21 && mask == CONTROLLER_BUTTON_MASK
+    assert GamepadButton.from_bit(2048).is_none() && GamepadButton.from_bit(0).is_none() && GamepadButton.from_bit(3).is_none()
+    assert GamepadButton.Guide.to_bit() == 1024 && GamepadButton.A.to_bit() == 4096 && GamepadButton.StickRight.to_bit() == 2_097_152
+}
+
+test "controller events convert only when they are well formed" {
+    let pressed = GamepadEvent.from_abi(AbiControllerEvent { controller: 3, kind: 3, button: 4096 })?
+    assert pressed == GamepadEvent { controller: 3, change: .Pressed(.A) }
+    let released = GamepadEvent.from_abi(AbiControllerEvent { controller: 0, kind: 4, button: 262_144 })?
+    assert released == GamepadEvent { controller: 0, change: .Released(.StickUp) }
+    assert GamepadEvent.from_abi(AbiControllerEvent { controller: 1, kind: 2, button: 0 })?.change == .Disconnected
+    for bad in [
+        AbiControllerEvent { controller: 4, kind: 1, button: 0 },
+        AbiControllerEvent { controller: 0, kind: 0, button: 0 },
+        AbiControllerEvent { controller: 0, kind: 5, button: 1 },
+        AbiControllerEvent { controller: 0, kind: 1, button: 1 },
+        AbiControllerEvent { controller: 0, kind: 3, button: 0 },
+        AbiControllerEvent { controller: 0, kind: 3, button: 3 },
+        AbiControllerEvent { controller: 0, kind: 4, button: 2048 },
+    ] {
+        assert (try GamepadEvent.from_abi(bad)).err() == .Some(.InvalidControllerEvent)
+    }
+}
+
+priv fn state_error(s: AbiControllerState) -> Option<Breach> { (try GamepadState.from_abi(s)).err() }
+
+test "controller state is bounded" {
+    let ok = AbiControllerState { connected: true, held: 4097, left_x: 1.0000001, left_y: -1.0 }
+    let state = GamepadState.from_abi(ok)?
+    assert state.left_x == 1.0 && state.left_y == -1.0
+    assert state.is_held(.A) && state.is_held(.DpadUp) && !state.is_held(.B)
+    let zero: f32 = 0.0
+    assert state_error(AbiControllerState { left_x: 1.1, ..ok }) == .Some(.InvalidControllerState)
+    assert state_error(AbiControllerState { left_y: zero / zero, ..ok }) == .Some(.InvalidControllerState)
+    assert state_error(AbiControllerState { held: 2048, ..ok }) == .Some(.InvalidControllerState)
+    assert state_error(AbiControllerState { connected: false, held: 1, left_x: 0.0, left_y: 0.0 }) == .Some(.InvalidControllerState)
+    assert state_error(AbiControllerState { connected: false, held: 0, left_x: 0.0, left_y: 0.0 }).is_none()
+}
+
+test "polling respects the event capacity of the shim" {
+    provide { PlatformHost.Mock(.ControllerEvents { event: CONNECTED, count: CONTROLLER_MAX_EVENTS }) } {
+        let pads = open_controllers()?
+        assert poll_controllers(pads)?.len() == 88
+        assert controllers_have_guide(pads)?
+        close_controllers(pads)?
+    }
+    provide { PlatformHost.Mock(.ControllerEvents { event: CONNECTED, count: CONTROLLER_MAX_EVENTS + 1 }) } {
+        assert (try poll_controllers(PADS)).err() == .Some(.Contract(.InvalidControllerEvent))
+    }
+    provide { PlatformHost.Mock(.ControllerEvents { event: AbiControllerEvent { controller: 9, kind: 1, button: 0 }, count: 1 }) } {
+        assert (try poll_controllers(PADS)).err() == .Some(.Contract(.InvalidControllerEvent))
+    }
+}
+
+test "controller index and handle are checked before the host" {
+    provide { PlatformHost.Mock(.FailAll(HostError { status: .OutOfMemory })) } {
+        assert (try controller_state(PADS, 4)).err() == .Some(.Rejected(.ControllerOutOfRange))
+        assert (try controller_state(ControllersHandle { id: 0 }, 0)).err() == .Some(.Rejected(.InvalidHandle))
+        assert (try poll_controllers(ControllersHandle { id: 0 })).err() == .Some(.Rejected(.InvalidHandle))
+        assert (try controller_state(PADS, 3)).err() == .Some(.Host(HostError { status: .OutOfMemory }))
+        assert (try open_controllers()).err() == .Some(.Host(HostError { status: .OutOfMemory }))
+    }
+}

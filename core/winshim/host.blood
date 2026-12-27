@@ -1,0 +1,235 @@
+namespace playcaddy.winshim
+
+/// One operation per function of `shims/windows/`. Call the validating helpers of this package,
+/// not these operations: a layer may assume that its input is already valid.
+pub service PlatformHost {
+    /// `pc_http_request`. Any complete reply is a value, whatever its HTTP status.
+    fn http_request(request: HttpRequest) -> HttpResponse fails { HostError };
+
+    /// `pc_dpapi_protect` and `pc_dpapi_unprotect`.
+    fn dpapi_protect(secret: std.Redacted<Vec<u8>>, entropy: std.Redacted<Vec<u8>>) -> Vec<u8> fails { HostError };
+    fn dpapi_unprotect(sealed: Vec<u8>, entropy: std.Redacted<Vec<u8>>) -> std.Redacted<Vec<u8>> fails { HostError };
+
+    /// `pc_worker_*`.
+    fn worker_spawn(spec: WorkerSpawnSpec) -> WorkerInfo fails { HostError };
+    fn worker_poll(worker: WorkerHandle, wait_ms: u32) -> WorkerState fails { HostError };
+    fn worker_read(worker: WorkerHandle, stream: WorkerStream, capacity: u32) -> WorkerOutput fails { HostError };
+    fn worker_write(worker: WorkerHandle, data: Vec<u8>) fails { HostError };
+    fn worker_close_stdin(worker: WorkerHandle);
+    fn worker_kill(worker: WorkerHandle, exit_code: u32) fails { HostError };
+    fn worker_close(worker: WorkerHandle);
+
+    /// `pc_hardlink_file`, `pc_get_foreground_pid` and `pc_[un]register_uri_scheme`.
+    fn hardlink_file(request: HardlinkRequest) fails { HostError };
+    fn foreground_pid() -> u32;
+    fn register_uri_scheme(spec: UriSchemeSpec) fails { HostError };
+    fn unregister_uri_scheme(scheme: str) fails { HostError };
+
+    /// `pc_controllers_*`.
+    fn controllers_open() -> ControllersHandle fails { HostError };
+    fn controllers_poll(controllers: ControllersHandle) -> Vec<AbiControllerEvent> fails { HostError };
+    fn controllers_state(controllers: ControllersHandle, controller: u32) -> AbiControllerState fails { HostError };
+    fn controllers_have_guide(controllers: ControllersHandle) -> bool;
+    fn controllers_close(controllers: ControllersHandle);
+
+    /// `pc_video_*`. `video_next_frame` appends `stride * height` bytes to `pixels`, copied while
+    /// the shim still owns them, and returns `None` for `PC_END_OF_STREAM`.
+    fn video_context_create(allow_hardware: bool) -> VideoContextHandle fails { HostError };
+    fn video_context_destroy(context: VideoContextHandle) fails { HostError };
+    fn video_open(context: VideoContextHandle, spec: VideoOpenSpec) -> OpenVideo fails { HostError };
+    fn video_next_frame(video: VideoHandle, mut pixels: std.bytes.Bytes) -> Option<VideoFrameMeta> fails { HostError };
+    fn video_seek(video: VideoHandle, position: i64) fails { HostError };
+    fn video_close(video: VideoHandle);
+
+    /// `pc_webview_*`. `webview_auth_run` fills the teardown fields on every path.
+    fn webview_is_available() -> bool;
+    fn webview_auth_run(request: WebViewAuthRequest) -> WebViewAuthResult;
+    fn webview_auth_cancel() -> bool;
+}
+
+@derive(Copy, Eq)
+pub enum MockOutput { Bytes(u32), NothingYet, EndOfStream }
+
+@derive(Copy, Eq)
+pub enum MockCallback { Expected, Lookalike, Missing }
+
+/// How `PlatformHost.Mock` differs from a healthy Windows host. It is one small plain value
+/// because the Blood VM cannot run a layer that owns heap or shared state.
+@derive(Copy)
+pub enum MockPlan {
+    Healthy,
+    /// Every operation that can fail does so with this error. A helper that reports `Rejected`
+    /// under this plan therefore never called the host.
+    FailAll(HostError),
+    Http { status: u32, body_bytes: u32 },
+    SealReturnsPlaintext,
+    Worker { process_id: u32, ui_limits_applied: bool, kill_error: Option<HostError> },
+    Poll(WorkerState),
+    Read(MockOutput),
+    Foreground(u32),
+    ControllerEvents { event: AbiControllerEvent, count: u64 },
+    Controller(AbiControllerState),
+    Opens(VideoInfo),
+    Decodes { frame: Option<VideoFrameMeta>, pixel_bytes: u64 },
+    WebViewMissing,
+    SignIn { status: PcStatus, callback: MockCallback, residual_processes: u32, profile_deleted: bool },
+}
+
+priv fn planned(plan: MockPlan) fails { HostError } {
+    if plan is .FailAll(e) { fail e }
+}
+
+/// `CryptUnprotectData` reports wrong entropy and damaged data as ERROR_INVALID_DATA.
+priv const BAD_ENVELOPE: HostError = HostError { status: .Os, os_error: 13 }
+
+/// Not encryption. A two-byte tag from the entropy, then the bytes shifted by that tag.
+priv fn mock_tag(entropy: std.Redacted<Vec<u8>>) -> u32 {
+    let tag: u32 = 7
+    for b in entropy.expose() { tag = (tag * 31 + b.to_u32()) % 65_521 }
+    tag
+}
+
+priv fn mock_seal(secret: std.Redacted<Vec<u8>>, entropy: std.Redacted<Vec<u8>>) -> Vec<u8> {
+    let tag = mock_tag(entropy)
+    let out: Vec<u8> = [(tag / 256).to_u8(), (tag % 256).to_u8()]
+    for b in secret.expose() { out.push(((b.to_u32() + tag) % 256).to_u8()) }
+    out
+}
+
+priv fn mock_unseal(sealed: Vec<u8>, entropy: std.Redacted<Vec<u8>>) -> std.Redacted<Vec<u8>> fails { HostError } {
+    let tag = mock_tag(entropy)
+    if sealed.len() < 3 || sealed[0].to_u32() * 256 + sealed[1].to_u32() != tag { fail BAD_ENVELOPE }
+    let out: Vec<u8> = []
+    for i in 2..sealed.len() { out.push(((sealed[i].to_u32() + 65_536 - tag) % 256).to_u8()) }
+    std.Redacted.new(move out)
+}
+
+priv fn mock_spawn(plan: MockPlan) -> WorkerInfo {
+    let handle = WorkerHandle { id: 1 }
+    if plan is .Worker { process_id, ui_limits_applied, .. } { return WorkerInfo { handle, process_id, ui_limits_applied } }
+    WorkerInfo { handle, process_id: 4242, ui_limits_applied: true }
+}
+
+priv fn mock_read(plan: MockPlan) -> WorkerOutput {
+    let output: MockOutput = if plan is .Read(o) { o } else { .Bytes(4) }
+    match output {
+        .Bytes(n) => .Data(Vec.filled(n.to_u64(), 'o')),
+        .NothingYet => .NothingYet,
+        .EndOfStream => .EndOfStream,
+    }
+}
+
+priv fn mock_http(plan: MockPlan) -> HttpResponse {
+    let status: u32 = 200
+    let size: u32 = 2
+    if plan is .Http { status: s, body_bytes } {
+        status = s
+        size = body_bytes
+    }
+    HttpResponse {
+        status_code: status,
+        headers: "HTTP/1.1 $status Mock\r\nContent-Type: text/plain\r\nLocation: https://example.org/next\r\n\r\n",
+        body: Vec.filled(size.to_u64(), 'x'),
+    }
+}
+
+priv fn mock_frame(plan: MockPlan, mut pixels: std.bytes.Bytes) -> Option<VideoFrameMeta> {
+    let next: Option<VideoFrameMeta> = .Some(VideoFrameMeta { width: 4, height: 2, stride: 16, timestamp: 0, loop_index: 0 })
+    let size: u64 = 32
+    if plan is .Decodes { frame, pixel_bytes } {
+        next = frame
+        size = pixel_bytes
+    }
+    for _ in 0..size { pixels.push_byte(255) }
+    next
+}
+
+priv fn mock_auth(plan: MockPlan, request: WebViewAuthRequest) -> WebViewAuthResult {
+    let prefix: view str = request.callback_prefix
+    let expected: str = "$prefix?code=mock-code&state=mock-state"
+    if plan is .SignIn { status, callback, residual_processes, profile_deleted } {
+        let url: Option<std.Redacted<str>> = match callback {
+            .Expected => .Some(std.Redacted.new(expected)),
+            .Lookalike => .Some(std.Redacted.new("$prefix-evil?code=mock-code")),
+            .Missing => .None,
+        }
+        return WebViewAuthResult { status, callback_url: move url, residual_processes, profile_deleted }
+    }
+    WebViewAuthResult {
+        status: .Ok, callback_url: .Some(std.Redacted.new(expected)), residual_processes: 0, profile_deleted: true,
+    }
+}
+
+/// Deterministic host for tests. The same plan and request always give the same reply.
+pub layer PlatformHost.Mock(move plan: MockPlan): PlatformHost {
+    fn http_request(_request: HttpRequest) -> HttpResponse fails { HostError } {
+        planned(plan)?
+        mock_http(plan)
+    }
+    fn dpapi_protect(secret: std.Redacted<Vec<u8>>, entropy: std.Redacted<Vec<u8>>) -> Vec<u8> fails { HostError } {
+        planned(plan)?
+        if plan is .SealReturnsPlaintext { secret.expose().to_owned() } else { mock_seal(secret, entropy) }
+    }
+    fn dpapi_unprotect(sealed: Vec<u8>, entropy: std.Redacted<Vec<u8>>) -> std.Redacted<Vec<u8>> fails { HostError } {
+        planned(plan)?
+        mock_unseal(sealed, entropy)?
+    }
+    fn worker_spawn(_spec: WorkerSpawnSpec) -> WorkerInfo fails { HostError } {
+        planned(plan)?
+        mock_spawn(plan)
+    }
+    fn worker_poll(_worker: WorkerHandle, _wait_ms: u32) -> WorkerState fails { HostError } {
+        planned(plan)?
+        if plan is .Poll(state) { state } else { .Running }
+    }
+    fn worker_read(_worker: WorkerHandle, _stream: WorkerStream, _capacity: u32) -> WorkerOutput fails { HostError } {
+        planned(plan)?
+        mock_read(plan)
+    }
+    fn worker_write(_worker: WorkerHandle, _data: Vec<u8>) fails { HostError } { planned(plan)? }
+    fn worker_close_stdin(_worker: WorkerHandle) {}
+    fn worker_kill(_worker: WorkerHandle, _exit_code: u32) fails { HostError } {
+        planned(plan)?
+        if plan is .Worker { kill_error, .. } && kill_error is .Some(e) { fail e }
+    }
+    fn worker_close(_worker: WorkerHandle) {}
+    fn hardlink_file(_request: HardlinkRequest) fails { HostError } { planned(plan)? }
+    fn foreground_pid() -> u32 { if plan is .Foreground(pid) { pid } else { 0 } }
+    fn register_uri_scheme(_spec: UriSchemeSpec) fails { HostError } { planned(plan)? }
+    fn unregister_uri_scheme(_scheme: str) fails { HostError } { planned(plan)? }
+    fn controllers_open() -> ControllersHandle fails { HostError } {
+        planned(plan)?
+        ControllersHandle { id: 1 }
+    }
+    fn controllers_poll(_controllers: ControllersHandle) -> Vec<AbiControllerEvent> fails { HostError } {
+        planned(plan)?
+        if plan is .ControllerEvents { event, count } { Vec.filled(count, event) } else { [] }
+    }
+    fn controllers_state(_controllers: ControllersHandle, _controller: u32) -> AbiControllerState fails { HostError } {
+        planned(plan)?
+        if plan is .Controller(state) { state } else { AbiControllerState { connected: false, held: 0, left_x: 0.0, left_y: 0.0 } }
+    }
+    fn controllers_have_guide(_controllers: ControllersHandle) -> bool { true }
+    fn controllers_close(_controllers: ControllersHandle) {}
+    fn video_context_create(_allow_hardware: bool) -> VideoContextHandle fails { HostError } {
+        planned(plan)?
+        VideoContextHandle { id: 1 }
+    }
+    fn video_context_destroy(_context: VideoContextHandle) fails { HostError } { planned(plan)? }
+    fn video_open(_context: VideoContextHandle, _spec: VideoOpenSpec) -> OpenVideo fails { HostError } {
+        planned(plan)?
+        let info = if plan is .Opens(i) { i } else {
+            VideoInfo { width: 4, height: 2, fps_numerator: 30, fps_denominator: 1, duration: 10_000_000, uses_d3d11: true }
+        }
+        OpenVideo { handle: VideoHandle { id: 1 }, info }
+    }
+    fn video_next_frame(_video: VideoHandle, mut pixels: std.bytes.Bytes) -> Option<VideoFrameMeta> fails { HostError } {
+        planned(plan)?
+        mock_frame(plan, mut pixels)
+    }
+    fn video_seek(_video: VideoHandle, _position: i64) fails { HostError } { planned(plan)? }
+    fn video_close(_video: VideoHandle) {}
+    fn webview_is_available() -> bool { !(plan is .WebViewMissing) }
+    fn webview_auth_run(request: WebViewAuthRequest) -> WebViewAuthResult { mock_auth(plan, request) }
+    fn webview_auth_cancel() -> bool { false }
+}

@@ -1,0 +1,88 @@
+namespace playcaddy.winshim
+
+priv const CLIP: str = "C:\\PlayCaddy\\media\\VideoMicrotrailer.mp4"
+priv const VIDEO: VideoHandle = VideoHandle { id: 1 }
+priv const INFO: VideoInfo = VideoInfo {
+    width: 1280, height: 720, fps_numerator: 30_000, fps_denominator: 1001, duration: 60_000_000, uses_d3d11: true,
+}
+priv const FRAME: VideoFrameMeta = VideoFrameMeta { width: 4, height: 2, stride: 16, timestamp: 0, loop_index: 0 }
+
+priv fn info_error(i: VideoInfo) -> Option<Breach> { (try i.validate()).err() }
+priv fn frame_error(f: VideoFrameMeta) -> Option<Breach> { (try f.validate()).err() }
+
+test "video metadata bounds" {
+    assert info_error(INFO).is_none()
+    assert info_error(VideoInfo { fps_numerator: 0, fps_denominator: 0, duration: 0, ..INFO }).is_none()
+    assert info_error(VideoInfo { width: VIDEO_MAX_DIMENSION, height: VIDEO_MAX_DIMENSION, ..INFO }).is_none()
+    for bad in [VideoInfo { width: 0, ..INFO }, VideoInfo { height: VIDEO_MAX_DIMENSION + 1, ..INFO }, VideoInfo { width: std.u32.MAX, ..INFO },
+        VideoInfo { fps_denominator: 0, ..INFO }, VideoInfo { fps_numerator: 0, ..INFO }, VideoInfo { duration: -1, ..INFO }] {
+        assert info_error(bad) == .Some(.InvalidVideo)
+    }
+}
+
+test "frame descriptors cannot describe rows shorter than their pixels" {
+    assert frame_error(FRAME).is_none()
+    assert frame_error(VideoFrameMeta { stride: 64, ..FRAME }).is_none()
+    for bad in [VideoFrameMeta { stride: 15, ..FRAME }, VideoFrameMeta { stride: std.u32.MAX, ..FRAME }, VideoFrameMeta { width: 0, ..FRAME },
+        VideoFrameMeta { height: 0, ..FRAME }, VideoFrameMeta { width: std.u32.MAX, ..FRAME }, VideoFrameMeta { timestamp: -1, ..FRAME }] {
+        assert frame_error(bad) == .Some(.InvalidFrame)
+    }
+}
+
+test "frame size does not overflow" {
+    let largest = VideoFrameMeta { width: 16_384, height: 16_384, stride: 65_536, timestamp: 0, loop_index: 0 }
+    assert largest.byte_len() == 1_073_741_824
+    assert VideoFrameMeta { width: 1, height: std.u32.MAX, stride: std.u32.MAX, timestamp: 0, loop_index: 0 }.byte_len() > 0
+}
+
+test "a clip opens, decodes and closes" {
+    provide { PlatformHost.Mock(.Healthy) } {
+        let context = create_video_context(true)?
+        let video = open_video(context, VideoOpenSpec { path: CLIP, loop_playback: true })?
+        assert video.info.width == 4 && video.info.uses_d3d11
+        let pixels = std.bytes.Bytes.new()
+        assert next_video_frame(video.handle, mut pixels)? == .Some(FRAME) && pixels.len() == 32
+        assert next_video_frame(video.handle, mut pixels)?.is_some() && pixels.len() == 32
+        seek_video(video.handle, VIDEO_TICKS_PER_SECOND)?
+        close_video(video.handle)?
+        destroy_video_context(context)?
+    }
+}
+
+test "the end of a clip leaves no stale pixels" {
+    provide { PlatformHost.Mock(.Decodes { frame: .None, pixel_bytes: 0 }) } {
+        let pixels = std.bytes.Bytes.new()
+        pixels.push_str("old")
+        assert next_video_frame(VIDEO, mut pixels)?.is_none() && pixels.is_empty()
+    }
+}
+
+test "a pixel buffer that does not match its descriptor is refused" {
+    for pixel_bytes in [31u64, 33] {
+        provide { PlatformHost.Mock(.Decodes { frame: .Some(FRAME), pixel_bytes }) } {
+            let pixels = std.bytes.Bytes.new()
+            assert (try next_video_frame(VIDEO, mut pixels)).err() == .Some(.Contract(.InvalidFrame))
+        }
+    }
+}
+
+test "invalid metadata from the decoder is refused" {
+    provide { PlatformHost.Mock(.Opens(VideoInfo { width: 0, ..INFO })) } {
+        assert (try open_video(VideoContextHandle { id: 1 }, VideoOpenSpec { path: CLIP })).err() == .Some(.Contract(.InvalidVideo))
+    }
+}
+
+test "video arguments are checked before the host" {
+    let missing = HostError { status: .CodecMissing }
+    provide { PlatformHost.Mock(.FailAll(missing)) } {
+        let context = VideoContextHandle { id: 1 }
+        for path in ["", "clip.mp4", "https://example.com/clip.mp4", "C:\\a\0.mp4", "C:\\a\\..\\b.mp4"] {
+            assert (try open_video(context, VideoOpenSpec { path: path.clone() })).err() == .Some(.Rejected(.InvalidPath))
+        }
+        assert (try open_video(context, VideoOpenSpec { path: CLIP })).err() == .Some(.Host(missing))
+        assert (try open_video(VideoContextHandle { id: 0 }, VideoOpenSpec { path: CLIP })).err() == .Some(.Rejected(.InvalidHandle))
+        assert (try seek_video(VIDEO, -1)).err() == .Some(.Rejected(.NegativePosition))
+        assert (try seek_video(VideoHandle { id: 0 }, 0)).err() == .Some(.Rejected(.InvalidHandle))
+        assert (try close_video(VideoHandle { id: 0 })).err() == .Some(.Rejected(.InvalidHandle))
+    }
+}

@@ -1,0 +1,90 @@
+namespace playcaddy.winshim
+
+pub struct HardlinkRequest { pub existing_path: str, pub new_path: str }
+
+@derive(Copy, Eq)
+pub enum LinkOutcome {
+    Linked,
+    /// Another volume, or a file system without hardlinks. The importer copies instead.
+    CopyInstead,
+}
+
+/// Index of the first segment below `library\files` or `ExtraMetadata`, or `None`.
+priv fn immutable_media_start(segments: Vec<str>) -> Option<u64> {
+    for i in 1..segments.len() {
+        if segments[i] == "extrametadata" { return .Some(i) }
+        if segments[i] == "files" && segments[i - 1] == "library" { return .Some(i - 1) }
+    }
+    .None
+}
+
+/// Playnite's files are never changed: only its immutable media can be linked, `ExtensionsData`
+/// never, and the link is never created inside the library that it comes from.
+pub fn HardlinkRequest.validate(r: HardlinkRequest) fails { Violation } {
+    let source = path_segments(r.existing_path)?
+    let target = path_segments(r.new_path)?
+    if source.contains("extensionsdata") || target.contains("extensionsdata") { fail .NotImmutableMedia }
+    let .Some(root) = immutable_media_start(source) else { fail .NotImmutableMedia }
+    let below = if source[root] == "library" { root + 2 } else { root + 1 }
+    if below >= source.len() { fail .NotImmutableMedia }
+    let same_root = target.len() > root
+    for i in 0..root {
+        if same_root && source[i] != target[i] { same_root = false }
+    }
+    if same_root { fail .WouldModifySource }
+}
+
+pub fn link_immutable_media(r: HardlinkRequest) -> LinkOutcome needs { PlatformHost } fails { Error } {
+    r.validate() catch { v => fail Error.Rejected(v) }
+    PlatformHost.hardlink_file(r) catch {
+        e => {
+            if e.status is .CrossVolume | .Unsupported { return .CopyInstead }
+            fail Error.Host(e)
+        }
+    }
+    .Linked
+}
+
+/// The registered command is `"exe_path" "%1"` under `HKCU\Software\Classes\<scheme>`.
+pub struct UriSchemeSpec { pub scheme: str = "playcaddy", pub exe_path: str }
+
+/// The shim accepts any lowercase RFC 3986 scheme. PlayCaddy only owns `playcaddy` and
+/// `playcaddy-<channel>`, so it can never take over `https` or `steam`.
+priv fn validate_scheme(scheme: str) fails { Violation } {
+    if scheme != "playcaddy" && !(scheme.starts_with("playcaddy-") && scheme.len() > 10) { fail .InvalidUriScheme }
+    if scheme.len() > 64 { fail .InvalidUriScheme }
+    for i in 0..scheme.len() {
+        let c = scheme.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '-' { fail .InvalidUriScheme }
+    }
+}
+
+pub fn UriSchemeSpec.validate(s: UriSchemeSpec) fails { Violation } {
+    validate_scheme(s.scheme)?
+    validate_executable(s.exe_path)?
+    // Quotes are already refused in paths. The shell would expand a percent sign like `%1`.
+    if s.exe_path.contains("%") { fail .InvalidPath }
+}
+
+pub fn register_deep_link(spec: UriSchemeSpec) needs { PlatformHost } fails { Error } {
+    spec.validate() catch { v => fail Error.Rejected(v) }
+    PlatformHost.register_uri_scheme(spec) catch { e => fail Error.Host(e) }
+}
+
+/// False when there was no registration to remove.
+pub fn unregister_deep_link(scheme: str) -> bool needs { PlatformHost } fails { Error } {
+    validate_scheme(scheme) catch { v => fail Error.Rejected(v) }
+    PlatformHost.unregister_uri_scheme(scheme) catch {
+        e => {
+            if e.status == .NotFound { return false }
+            fail Error.Host(e)
+        }
+    }
+    true
+}
+
+/// Process that owns the foreground window. `None` is a normal state.
+pub fn foreground_process() -> Option<u32> needs { PlatformHost } {
+    let pid = PlatformHost.foreground_pid()
+    if pid == 0 { .None } else { .Some(pid) }
+}

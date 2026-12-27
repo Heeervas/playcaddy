@@ -1,0 +1,196 @@
+namespace playcaddy.winshim
+
+priv const URL: str = "https://api.example.com/v1/games?id=7"
+
+/// The error of a request that must not reach the host: the plan fails every call with `Os`.
+priv fn http_refusal(r: HttpRequest) -> Option<Error> {
+    provide { PlatformHost.Mock(.FailAll(HostError { status: .Os })) } {
+        (try https_request(r)).err()
+    }
+}
+
+priv fn url_refusal(url: str) -> Option<Error> { http_refusal(HttpRequest { url: url.clone() }) }
+
+priv fn header_refusal(name: str, value: str) -> Option<Error> {
+    http_refusal(HttpRequest {
+        url: URL, headers: [HttpHeader { name: name.clone(), value: std.Redacted.new(value.clone()) }],
+    })
+}
+
+priv const HTTP_REACHED_HOST: Option<Error> = .Some(.Host(HostError { status: .Os }))
+
+test "a valid request reaches the host" {
+    assert http_refusal(HttpRequest { url: URL }) == HTTP_REACHED_HOST
+}
+
+test "only https URLs are accepted" {
+    for url in ["http://api.example.com/", "HTTP://api.example.com/", "file:///C:/x", "ftp://example.com/",
+        "javascript:alert(1)", "//example.com/", "", "https:/example.com/"] {
+        assert url_refusal(url) == .Some(.Rejected(.NotHttps))
+    }
+}
+
+test "URLs that parsers read differently are rejected" {
+    for url in ["https://a.example\\@b.example/", "https://a.example/\r\nHost: b", "https://a.example/ x", "https://a.example/\0",
+        "https://a.example/#x", "https://a.example/ñ", "https://", "https:///path", "https://?q", "https://a..example/",
+        "https://a.example./", "https://-a.example/", "https://a.example:/", "https://a.example:0/", "https://a.example:65536/",
+        "https://a.example:80x/", "https://a%2eexample/", "https://[::1/", "https://[2606:4700::1]x/"] {
+        assert url_refusal(url) == .Some(.Rejected(.InvalidUrl))
+    }
+    assert url_refusal("https://a.example/${"x".repeat(8192)}") == .Some(.Rejected(.InvalidUrl))
+}
+
+test "credentials in the URL are rejected" {
+    for url in ["https://user@example.com/", "https://user:pw@example.com/", "https://example.com@127.0.0.1/"] {
+        assert url_refusal(url) == .Some(.Rejected(.UserInfoInUrl))
+    }
+    assert url_refusal("https://example.com/@user?x=a@b") == HTTP_REACHED_HOST
+}
+
+test "private IPv4 ranges are rejected at their edges" {
+    for host in ["0.0.0.0", "10.0.0.1", "10.255.255.255", "127.0.0.1", "127.1.2.3", "100.64.0.0", "100.127.255.255",
+        "169.254.169.254", "172.16.0.1", "172.31.255.255", "192.168.0.1", "224.0.0.1", "255.255.255.255"] {
+        assert url_refusal("https://$host/") == .Some(.Rejected(.PrivateAddress))
+        assert url_refusal("https://$host:8443/") == .Some(.Rejected(.PrivateAddress))
+    }
+    for host in ["1.1.1.1", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "169.253.0.1", "172.15.0.1",
+        "172.32.0.1", "192.167.0.1", "192.169.0.1", "223.255.255.255"] {
+        assert url_refusal("https://$host/") == HTTP_REACHED_HOST
+    }
+}
+
+test "alternative spellings of an IPv4 address are rejected" {
+    for host in ["2130706433", "127.1", "0177.0.0.1", "0x7f.0.0.1", "0x7f000001", "127.0.0.0x1", "1.2.3.4.5", "256.1.1.1",
+        "01.1.1.1", "example.0xA"] {
+        assert url_refusal("https://$host/") == .Some(.Rejected(.AmbiguousHost))
+    }
+}
+
+test "private IPv6 addresses are rejected in every spelling" {
+    for host in ["::", "::1", "0:0:0:0:0:0:0:1", "::7f00:1", "::ffff:127.0.0.1", "::FFFF:c0a8:0101", "64:ff9b::10.0.0.1",
+        "2002:7f00:1::", "2002:c0a8:101::1", "fc00::1", "fdff::1", "fe80::1", "febf::1", "fec0::1", "ff02::1"] {
+        assert url_refusal("https://[$host]/") == .Some(.Rejected(.PrivateAddress))
+    }
+    for host in ["2606:4700:4700::1111", "::ffff:1.1.1.1", "64:ff9b::1.1.1.1", "2002:101:101::1", "2a00:1450:4003:80f::200e"] {
+        assert url_refusal("https://[$host]/") == HTTP_REACHED_HOST
+    }
+}
+
+test "malformed IPv6 literals are rejected" {
+    for host in ["", ":", ":::", "1::2::3", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7::8", "12345::", "g::1",
+        "1.2.3.4::1", "::1.2.3", "::1.2.3.4:5", "fe80::1%25eth0"] {
+        assert url_refusal("https://[$host]/") == .Some(.Rejected(.AmbiguousHost))
+    }
+}
+
+test "local host names are rejected" {
+    for host in ["localhost", "LOCALHOST", "router", "app.localhost", "nas.local", "metadata.google.internal", "pc.home.arpa"] {
+        assert url_refusal("https://$host/") == .Some(.Rejected(.PrivateAddress))
+    }
+}
+
+test "private addresses need the explicit user setting, which keeps every other rule" {
+    let r = HttpRequest { url: "https://192.168.1.20:47990/api", allow_private_addresses: true }
+    assert http_refusal(r) == HTTP_REACHED_HOST
+    r.url = "http://192.168.1.20/"
+    assert http_refusal(r) == .Some(.Rejected(.NotHttps))
+    r.url = "https://0x7f.1/"
+    assert http_refusal(r) == .Some(.Rejected(.AmbiguousHost))
+}
+
+test "header values cannot smuggle lines" {
+    for value in ["a\r\nX-Evil: 1", "a\nb", "a\rb", "a\0b", "a\x7f", "ñ"] {
+        assert header_refusal("X-Test", value) == .Some(.Rejected(.InvalidHeaderValue))
+    }
+    assert header_refusal("X-Test", "a\tb; c=\"d\"") == HTTP_REACHED_HOST
+    assert header_refusal("X-Test", "x".repeat(16_385)) == .Some(.Rejected(.InvalidHeaderValue))
+}
+
+test "header names must be tokens" {
+    for name in ["", " X", "X ", "X:Y", "X\r\nY", "X\nY", "Ñ", "X(Y)"] {
+        assert header_refusal(name, "v") == .Some(.Rejected(.InvalidHeaderName))
+    }
+}
+
+test "connection headers are reserved" {
+    for name in ["Host", "content-length", "TRANSFER-ENCODING", "Connection", "Upgrade", "Proxy-Authorization"] {
+        assert header_refusal(name, "v") == .Some(.Rejected(.ForbiddenHeader))
+    }
+    assert header_refusal("Authorization", "Bearer x") == HTTP_REACHED_HOST
+}
+
+test "duplicate and excessive headers are rejected" {
+    let r = HttpRequest { url: URL }
+    r.headers = [HttpHeader { name: "Cookie", value: std.Redacted.new("a") }, HttpHeader { name: "cookie", value: std.Redacted.new("b") }]
+    assert http_refusal(r) == .Some(.Rejected(.DuplicateHeader))
+    r.headers = []
+    for i in 0..65 { r.headers.push(HttpHeader { name: "X-$i", value: std.Redacted.new("v") }) }
+    assert http_refusal(r) == .Some(.Rejected(.TooManyHeaders))
+}
+
+test "a header line has the form the shim expects" {
+    let h = HttpHeader { name: "Accept", value: std.Redacted.new("text/html") }
+    assert h.to_line().expose() == "Accept: text/html"
+    assert "${h.value}" == "<REDACTED>"
+}
+
+test "only the listed methods are accepted" {
+    for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+        assert http_refusal(HttpRequest { url: URL, method: method.clone() }) == HTTP_REACHED_HOST
+    }
+    for method in ["", "get", "TRACE", "CONNECT", "GET ", "GET\r\n", "G3T"] {
+        assert http_refusal(HttpRequest { url: URL, method: method.clone() }) == .Some(.Rejected(.InvalidMethod))
+    }
+}
+
+test "timeouts and response caps have no unlimited value" {
+    for timeout_ms in [0u32, HTTP_MAX_TIMEOUT_MS + 1, std.u32.MAX] {
+        assert http_refusal(HttpRequest { url: URL, timeout_ms }) == .Some(.Rejected(.TimeoutOutOfRange))
+    }
+    for max_response_bytes in [0u32, HTTP_MAX_RESPONSE_BYTES + 1, std.u32.MAX] {
+        assert http_refusal(HttpRequest { url: URL, max_response_bytes }) == .Some(.Rejected(.ResponseCapOutOfRange))
+    }
+    assert http_refusal(HttpRequest { url: URL, timeout_ms: HTTP_MAX_TIMEOUT_MS, max_response_bytes: HTTP_MAX_RESPONSE_BYTES }) == HTTP_REACHED_HOST
+}
+
+test "user agent cannot smuggle lines" {
+    for user_agent in ["", "a\r\nb", "ñ"] {
+        assert http_refusal(HttpRequest { url: URL, user_agent: user_agent.clone() }) == .Some(.Rejected(.InvalidUserAgent))
+    }
+}
+
+test "a reply over the cap is discarded" {
+    provide { PlatformHost.Mock(.Http { status: 200, body_bytes: 10 }) } {
+        assert brokered_https_get(URL, 10)?.body.len() == 10
+        assert (try brokered_https_get(URL, 9)).err() == .Some(.Contract(.ResponseTooLarge))
+    }
+}
+
+test "redirects are returned and not followed" {
+    provide { PlatformHost.Mock(.Http { status: 302, body_bytes: 0 }) } {
+        let reply = brokered_https_get(URL, 100)?
+        assert reply.status_code == 302 && reply.is_redirect()
+        assert reply.header("location") == .Some("https://example.org/next")
+        assert reply.header("X-Missing").is_none()
+    }
+}
+
+test "an HTTP error status is a normal reply but an impossible one is not" {
+    provide { PlatformHost.Mock(.Http { status: 503, body_bytes: 0 }) } {
+        let reply = brokered_https_get(URL, 100)?
+        assert reply.status_code == 503 && !reply.is_redirect()
+    }
+    for status in [0u32, 99, 600] {
+        provide { PlatformHost.Mock(.Http { status, body_bytes: 0 }) } {
+            assert (try brokered_https_get(URL, 100)).err() == .Some(.Contract(.InvalidHttpStatus))
+        }
+    }
+}
+
+test "a private address found by the shim's DNS check is reported as denied" {
+    let denied = HostError { status: PcStatus.from_i32(-16) }
+    provide { PlatformHost.Mock(.FailAll(denied)) } {
+        assert (try brokered_https_get("https://rebind.example.com/", 100)).err() == .Some(.Host(denied))
+        assert (try brokered_https_get("https://127.0.0.1/", 100)).err() == .Some(.Rejected(.PrivateAddress))
+    }
+}
