@@ -1,0 +1,102 @@
+namespace playcaddy.media
+
+@derive(Copy, Eq)
+pub enum Lod { Thumb, Card, Full }
+
+pub const DEFAULT_BYTES: u64 = 64 * 1024 * 1024
+
+pub struct ImageCache {
+    priv entries: cache.Cache<str, image.Image>,
+}
+
+/// The budget covers retained RGBA buffers, not GPU textures or decoder scratch.
+pub fn ImageCache.new(budget: u64 = DEFAULT_BYTES) -> ImageCache fails { cache.Error } {
+    if budget == 0 || budget > DEFAULT_BYTES { fail cache.Error.InvalidConfig }
+    let config = cache.Config { max_entries: 4096, max_weight: budget, policy: .Lru }
+    ImageCache { entries: cache.Cache.new(config)? }
+}
+
+pub fn ImageCache.bytes(c: ImageCache) -> u64 { c.entries.weight() }
+
+priv fn key(asset: str, tier: Lod) -> str {
+    match tier {
+        .Thumb => "t:$asset",
+        .Card => "c:$asset",
+        .Full => "f:$asset",
+    }
+}
+
+/// Read in place and promote without copying a full image on every LRU hit.
+pub fn ImageCache.with_image<R>(mut c: ImageCache, asset: str, tier: Lod, consume: image.Image -> R) -> Option<R> {
+    c.entries.with_get_mut_at(key(asset, tier), 0) { img => consume(img) }
+}
+
+/// Worker path: tag assets by media revision. Fit to cover width without
+/// upscaling. Reject oversized rasters before allocating their cache copy.
+pub fn ImageCache.store(mut c: ImageCache, asset: str, tier: Lod, src: image.Image) -> bool fails { image.Error } {
+    if src.w == 0 || src.h == 0 || src.pixels.len() % 4 != 0 || src.w.to_u64() * src.h.to_u64() != src.pixels.len() / 4 {
+        fail image.Error.Malformed
+    }
+    let limit: u32 = match tier { .Thumb => 128, .Card => 340, .Full => src.w }
+    let w = std.num.min(limit, src.w)
+    let h = std.num.max(1u64, src.h.to_u64() * w.to_u64() / src.w.to_u64()).to_u32()
+    let max_pixels = c.entries.config().max_weight / 4
+    if w.to_u64() * h.to_u64() > max_pixels { return false }
+    let img = image.resize_with_cap(src, w, h, max_pixels)?
+    admit(mut c, key(asset, tier), move img)
+}
+
+/// The selected backdrop shares the LRU budget with cover art. Unlike Full,
+/// this entry is prefiltered, keyed by revision, and computed only on a miss.
+pub fn ImageCache.prepare_backdrop(mut c: ImageCache, asset: str, src: image.Image) -> bool fails { image.Error } {
+    let id = "b:$asset"
+    if c.entries.contains(id) { return true }
+    if c.entries.config().max_weight < 160 * 90 * 4 { return false }
+    let blurred = preblur_backdrop(src)?
+    admit(mut c, move id, move blurred)
+}
+
+pub fn ImageCache.with_backdrop<R>(mut c: ImageCache, asset: str, consume: image.Image -> R) -> Option<R> {
+    c.entries.with_get_mut_at("b:$asset", 0) { img => consume(img) }
+}
+
+priv fn admit(mut c: ImageCache, move id: str, move img: image.Image) -> bool {
+    let weight = img.pixels.cap()
+    if weight > c.entries.config().max_weight { return false }
+    let _ = c.entries.put_weighted(move id, move img, weight)
+    true
+}
+
+// A sliding radius-4 window, clipped at both edges. Each byte enters and
+// leaves the sum once per pass regardless of radius.
+priv fn blur_axis(src: [u8], mut dst: [u8], lines: u64, length: u64, step: u64, stride: u64) {
+    for line in 0..lines {
+        for channel in 0u64..4 {
+            let start = line * stride + channel
+            let total: u32 = 0
+            let lo: u64 = 0
+            let hi: u64 = 0
+            for i in 0..length {
+                while hi < length && hi <= i + 4 {
+                    total += src[start + hi * step].to_u32()
+                    hi += 1
+                }
+                if i > 4 {
+                    total -= src[start + lo * step].to_u32()
+                    lo += 1
+                }
+                dst[start + i * step] = (total / (hi - lo).to_u32()).to_u8()
+            }
+        }
+    }
+}
+
+/// Run once when the selected backdrop changes; upload the result, not a
+/// per-frame filter. Both passes together need just one 57,600-byte scratch.
+pub fn preblur_backdrop(src: image.Image) -> image.Image fails { image.Error } {
+    let small = image.resize(src, 160, 90)?
+    let scratch = Vec.filled<u8>(160 * 90 * 4, 0)
+    blur_axis(small.pixels, mut scratch[..], 90, 160, 4, 640)
+    blur_axis(scratch, mut small.pixels[..], 160, 90, 640, 4)
+    small
+}

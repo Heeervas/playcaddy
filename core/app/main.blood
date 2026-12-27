@@ -1,15 +1,136 @@
-/// PlayCaddy application bootstrap entry point (Wave 1 scaffold).
 namespace playcaddy.app
 
-pub fn parse_deep_link(uri: str) -> playcaddy.model.DeepLinkAction {
-    if uri.starts_with("playcaddy://launch/") {
-        return .LaunchGame { game_ref: uri[19..uri.len()].clone() }
-    }
-    .Invalid { reason: "unrecognized uri" }
+/// PlayCaddy local game launcher
+@derive(cli.Command)
+priv struct Flags {
+    /// Open the desktop library (default).
+    desktop: bool,
+    /// Open the controller interface.
+    fullscreen: bool,
+    /// Run a headless plugin worker, outside the UI instance lock.
+    plugin_host: bool,
+    /// Dispatch a playcaddy:// action.
+    uri: Option<str>,
+    /// Select a local profile directory.
+    data_dir: Option<str>,
+    /// es_ES (default) or en_US.
+    locale: Option<str>,
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let _ = std.os.args()
-    let _ = std.sys.Stdio.write_out("playcaddy 0.1.0\n") catch { _ => () }
-    0u8
+pub struct Startup {
+    pub mode: playcaddy.model.ThemeMode = .Desktop,
+    pub locale: playcaddy.model.LocaleCode = .EsEs,
+    pub data_dir: Option<str> = .None,
+    pub action: Option<playcaddy.model.DeepLinkAction> = .None,
+}
+
+pub enum Command {
+    Show(str),
+    PluginHost,
+    Open(Startup),
+    Invalid,
+}
+
+pub fn parse_cli(args: Vec<str>) -> Command {
+    // The Windows protocol registration passes "%1" as the sole positional.
+    if args.len() == 1 && args[0].starts_with("playcaddy://") {
+        return parse_cli(["--uri", args[0].clone()])
+    }
+    let flags = cli.parse_versioned<Flags>("playcaddy", "0.1.0", args) catch {
+        cli.Usage { code: 0, message, .. } => return .Show(message),
+        cli.Usage { .. } => return .Invalid,
+    }
+    if flags.plugin_host {
+        if flags.fullscreen || flags.desktop || flags.uri.is_some() || flags.locale.is_some() || flags.data_dir.is_some() {
+            return .Invalid
+        }
+        return .PluginHost
+    }
+    if flags.fullscreen && flags.desktop {
+        return .Invalid
+    }
+    if flags.data_dir is .Some(path) && (path.trim().is_empty() || has_control(path)) {
+        return .Invalid
+    }
+    let request = Startup { data_dir: flags.data_dir }
+    if flags.fullscreen {
+        request.mode = .Fullscreen
+    }
+    if flags.locale is .Some(locale) && locale != "es_ES" {
+        if locale != "en_US" {
+            return .Invalid
+        }
+        request.locale = .EnUs
+    }
+    if flags.uri is .Some(uri) {
+        let action = parse_deep_link(uri)
+        if action is .Invalid(_) {
+            return .Invalid
+        }
+        if action is .OpenFullscreen(_) {
+            request.mode = .Fullscreen
+        } else if action is .OpenDetails(_) {
+            request.mode = .Desktop
+        }
+        request.action = .Some(action)
+    }
+    .Open(request)
+}
+
+// The lock lives for the entire primary callback. Only contention enters the
+// handoff path; errors never authorize starting a second writer.
+pub service InstanceHost {
+    fn serve(root: str, request: Startup) -> u8;
+    fn handoff(root: str, request: Startup) -> bool;
+    fn plugin_host() -> u8;
+}
+
+pub fn dispatch(command: Command) -> u8 needs { InstanceHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Open(request) = command else {
+        if command is .Show(text) {
+            std.sys.Stdio.write_out(text)?
+            return 0
+        }
+        if command is .PluginHost {
+            return InstanceHost.plugin_host()
+        }
+        std.sys.Stdio.eprintln("Invalid arguments. Try playcaddy --help.")
+        return 2
+    }
+    let root = request.data_dir ?? {
+        let .Some(local) = std.sys.Env.var("LOCALAPPDATA") else { return 1 }
+        if local.is_empty() { return 1 }
+        std.path.join(local, "PlayCaddy")
+    }
+    std.sys.Fs.make_dir_all(root)?
+    let path = std.path.join(root, "playcaddy")
+    let .Some(lock) = std.sys.Fs.try_lock_path(path)? else {
+        if InstanceHost.handoff(root, request) { return 0 }
+        return 1
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    InstanceHost.serve(root, request)
+}
+
+// Coordinator replaces this layer with the Windows UI, IPC and worker hosts.
+// Never acknowledge an undelivered URI or write non-RPC data on worker stdout.
+priv layer InstanceHost.Unwired: InstanceHost {
+    fn serve(_root: str, _request: Startup) -> u8 { 1 }
+    fn handoff(_root: str, _request: Startup) -> bool { false }
+    fn plugin_host() -> u8 { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    provide { InstanceHost.Unwired } {
+        let status = dispatch(parse_cli(std.os.args())) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("PlayCaddy startup I/O failure.")
+                return 1
+            }
+        }
+        if status == 1 {
+            std.sys.Stdio.eprintln("PlayCaddy host unavailable.")
+        }
+        status
+    }
 }

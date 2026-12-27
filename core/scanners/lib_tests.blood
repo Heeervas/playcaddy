@@ -1,0 +1,64 @@
+namespace playcaddy.scanners
+
+test "scanner profiles distinguish ROMs and PC executables" {
+    for profile in ["Ryujinx", "Eden", "Yuzu"] {
+        let config = defaults(profile, r"D:\ROMs\Switch")?
+        assert config.root == "D:/ROMs/Switch" && config.platform == "Nintendo Switch"
+        assert config.extensions.contains(".nsp") && config.extensions.contains(".xci")
+    }
+    assert defaults("RetroArch", "games")?.extensions.contains(".sfc")
+    assert defaults("Dolphin", "games")?.extensions.contains(".rvz")
+    assert defaults("PCSX2", "games")?.extensions.contains(".chd")
+    let ps3 = defaults("RPCS3", "games")?
+    assert proposal(ps3, "games/Title/PS3_GAME/USRDIR", "EBOOT.BIN", "eboot.bin") is .Some(game) && game.name == "Title"
+    assert proposal(ps3, "games", "data.bin", "data.bin").is_none()
+}
+
+test "TOML scanner rejects malformed, mistyped or dangerous defaults" {
+    let valid = "[[scanner]]\nprofile = 'pc'\nroot = 'games'\n"
+    assert parse_config(valid)?.len() == 1
+    for invalid in ["[", "max_depth = -1", "max_depth = 65", "exclude = [5]", "exlude = []", "extensions = ['*']"] {
+        assert (try parse_config("$valid$invalid")).is_err()
+    }
+    assert (try defaults("unknown", "games")).is_err()
+    assert (try defaults("pc", " ")).is_err()
+    assert (try defaults("pc", "C:games")).is_err()
+    assert defaults("pc", "C:/../games")?.root == "C:/games"
+}
+
+test "read-only traversal prunes globs, symlinks and depth and sorts proposals" {
+    let configs = parse_config("""
+        [[scanner]]
+        root = 'games/./'
+        profile = 'yuzu'
+        emulator = 'D:\\Emulators\\Yuzu.exe'
+        max_depth = 1
+        exclude = ['updates', '**/demo-?.*', 'folder/skip*']
+        [[scanner]]
+        root = 'games'
+        profile = 'PC'
+        max_depth = 0
+        extensions = ['.EXE']
+        """)?
+    let fs = std.r#test.MemFs.new()
+    fs.make_dir_all("games/Folder/deep")?
+    fs.make_dir_all("games/Updates")?
+    for path in ["zeta.NSP", "Folder/Ángel.XCI", "Updates/bad.nsp", "Folder/deep/no.nsp", "Folder/Skip Me.xci", "demo-ñ.nsp", "Folder/other.exe", "Setup.EXE", "Title.exe", "title.exe"] {
+        fs.write("games/$path", [1])?
+    }
+    fs.symlink("games/link", "Folder")?
+    let roms = walk(configs[0]) { dir => fs.list(dir)? }?
+    assert roms.len() == 2 && roms[0].name == "Ángel" && roms[1].name == "zeta"
+    assert roms[0].source_key == "yuzu:games/folder/ángel.xci"
+    assert roms[0].emulator == r"D:\Emulators\Yuzu.exe"
+    let pc = walk(configs[1]) { dir => fs.list(dir)? }?
+    assert pc.len() == 1 && pc[0].path == "games/Title.exe" && pc[0].emulator.is_empty()
+    assert fs.read("games/Title.exe")? == [1]
+}
+
+test "a listing error cannot be mistaken for a complete empty scan" {
+    let fs = std.r#test.MemFs.new()
+    let config = defaults("pc", "missing")?
+    let result = try walk(config) { dir => fs.list(dir)? }
+    assert result is .Err(err) && err.kind == .NotFound
+}

@@ -1,0 +1,93 @@
+namespace playcaddy.media
+
+@derive(Eq)
+pub enum PreviewIntent {
+    None,
+    Start { ticket: u64, path: str },
+    Stop(u64),
+}
+
+/// Keep a decoder slot reserved from Start until release, even when cancellation
+/// races an asynchronous open. Tickets prevent stale callbacks freeing a new slot.
+pub struct VideoPreviewCoordinator {
+    priv delay_ms: u64,
+    priv enabled: bool = true,
+    priv selected: str = "",
+    priv since_ms: u64 = 0,
+    priv ticket: u64 = 0,
+    priv slot: Option<u64> = .None,
+    priv stopping: bool = false,
+}
+
+pub fn VideoPreviewCoordinator.new(delay_ms: u64) -> VideoPreviewCoordinator {
+    VideoPreviewCoordinator { delay_ms }
+}
+
+pub fn VideoPreviewCoordinator.select(mut v: VideoPreviewCoordinator, path: str, now_ms: u64) -> PreviewIntent {
+    if !v.enabled || v.selected == path { return .None }
+    v.selected = path.clone()
+    v.since_ms = now_ms
+    if v.slot is .Some(ticket) && !v.stopping {
+        v.stopping = true
+        return .Stop(ticket)
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum Visibility { Focused, Blurred, BackgroundMuted }
+
+/// Resume only after fresh hover, not merely when the window regains focus.
+pub fn VideoPreviewCoordinator.visibility(mut v: VideoPreviewCoordinator, state: Visibility) -> PreviewIntent {
+    let enabled = state is .Focused
+    let intent = if enabled { PreviewIntent.None } else { v.select("", 0) }
+    v.enabled = enabled
+    intent
+}
+
+pub fn VideoPreviewCoordinator.tick(mut v: VideoPreviewCoordinator, now_ms: u64) -> PreviewIntent {
+    if !v.enabled || v.slot.is_some() || v.selected.is_empty() || now_ms < v.since_ms || now_ms - v.since_ms < v.delay_ms {
+        return .None
+    }
+    v.ticket += 1
+    v.slot = .Some(v.ticket)
+    .Start { ticket: v.ticket, path: v.selected.clone() }
+}
+
+/// Call on failed start, natural completion or acknowledged stop.
+pub fn VideoPreviewCoordinator.released(mut v: VideoPreviewCoordinator, ticket: u64) {
+    if v.slot == .Some(ticket) {
+        v.slot = .None
+        if !v.stopping { v.selected = "" }
+        v.stopping = false
+    }
+}
+
+test "preview waits for hover and for the previous decoder to close" {
+    let v = VideoPreviewCoordinator.new(300)
+    assert v.select("micro", 10) == .None
+    assert v.select("micro", 200) == .None
+    assert v.tick(309) == .None
+    assert v.tick(310) == .Start { ticket: 1, path: "micro" }
+    assert v.tick(311) == .None
+    assert v.select("trailer", 312) == .Stop(1)
+    assert v.tick(700) == .None
+    v.released(1)
+    assert v.tick(701) == .Start { ticket: 2, path: "trailer" }
+    v.released(1)
+    assert v.visibility(.Blurred) == .Stop(2)
+    v.released(2)
+    assert v.select("micro", 800) == .None && v.tick(1300) == .None
+    assert v.visibility(.Focused) == .None && v.tick(1400) == .None
+}
+
+test "background mute cancels pending and running previews" {
+    let v = VideoPreviewCoordinator.new(5)
+    let _ = v.select("a", 0)
+    assert v.visibility(.BackgroundMuted) == .None
+    let _ = v.visibility(.Focused)
+    assert v.tick(10) == .None
+    let _ = v.select("b", 10)
+    assert v.tick(15) is .Start { .. }
+    assert v.visibility(.BackgroundMuted) == .Stop(1)
+}

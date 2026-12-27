@@ -1,0 +1,111 @@
+namespace playcaddy.scanners
+
+/// Keep a ROM path separate from its emulator: the launch track builds argv,
+/// never a shell command. The source key is stable across rescan and renames
+/// of the display title, including case-only path changes on Windows.
+@derive(Eq)
+pub struct ScannedGameProposal {
+    pub source_key: str,
+    pub name: str,
+    pub platform: str,
+    pub emulator: str,
+    pub path: str,
+    pub install_directory: str,
+}
+
+// Case-folded basename or relative-path glob. '*' spans separators and '?'
+// consumes one Unicode scalar. Backtrack to the latest star, not recursively.
+priv fn glob(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let at: u64 = 0
+    let after_star: u64 = 0
+    let retry: u64 = 0
+    while at < text.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            p += 1
+            after_star = p
+            retry = at
+            continue
+        }
+        if p < pattern.len() {
+            let token = std.text.decode_char(pattern, p)
+            let value = std.text.decode_char(text, at)
+            if token.c == '?' || token.c == value.c {
+                p += token.len
+                at += value.len
+                continue
+            }
+        }
+        if after_star == 0 { return false }
+        retry += std.text.decode_char(text, retry).len
+        at = retry
+        p = after_star
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+priv fn excluded(config: ScannerConfig, relative: str, name: str) -> bool {
+    let path = relative.lower()
+    for rule in config.exclude {
+        if glob(rule, name) || glob(rule, path) || (rule.starts_with("**/") && glob(rule[3..], path)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proposal(config: ScannerConfig, dir: str, name: str, folded: str) -> Option<ScannedGameProposal> {
+    let extension = std.path.extension(name) catch { NotFound => return .None }
+    if !config.extensions.contains(".${extension.ascii_lower_str()}") { return .None }
+    let title = name[..name.len() - extension.len() - 1].trim()
+    if config.profile == "rpcs3" && folded.ends_with(".bin") {
+        if folded != "eboot.bin" { return .None }
+        let parent = std.path.parent(dir) ?? dir.clone()
+        let game = std.path.parent(parent) ?? parent.clone()
+        title = std.path.file_name(game) ?? title
+    }
+    if title.is_empty() { return .None }
+    let path = std.path.join(dir, name)
+    .Some(ScannedGameProposal {
+        source_key: "${config.profile}:${path.lower()}", name: title,
+        platform: config.platform.clone(), emulator: config.emulator.clone(),
+        path, install_directory: dir.clone(),
+    })
+}
+
+// One read-only listing capability keeps traversal identical for host and VM.
+priv fn walk(config: ScannerConfig, list: str -> Vec<std.sys.DirEntry> fails E) -> Vec<ScannedGameProposal> fails E {
+    let pending: Vec<(str, u64)> = [("", 0)]
+    let found: Vec<ScannedGameProposal> = []
+    while (try pending.pop()).ok() is .Some(item) {
+        let dir = std.path.join(config.root, item.0)
+        for entry in list(dir)? {
+            let name = entry.name.lower()
+            if name is "." | ".." || name.contains("/") || name.contains("\\") || name.contains(":") { continue }
+            let relative = std.path.join(item.0, entry.name)
+            if excluded(config, relative, name) { continue }
+            if entry.kind == .Dir && item.1 < config.max_depth {
+                pending.push((relative, item.1 + 1))
+            } else if entry.kind == .File {
+                if proposal(config, dir, entry.name, name) is .Some(game) {
+                    found.push(game)
+                }
+            }
+        }
+    }
+    found.sort_by { a, b =>
+        if a.source_key == b.source_key { a.path.cmp(b.path) } else { a.source_key.cmp(b.source_key) }
+    }
+    found.dedup_by { a, b => a.source_key == b.source_key }
+    found
+}
+
+/// Depth zero includes files at root only. Do not follow symlink entries or
+/// return a partial snapshot on listing failure (it could trigger removals).
+pub fn scan(config: ScannerConfig) -> Vec<ScannedGameProposal> needs { std.sys.Fs } fails { std.sys.IoError } {
+    walk(config) { dir =>
+        if std.sys.Fs.lstat(dir)?.kind != .Dir { fail std.sys.io(.NotDir, dir) }
+        std.sys.Fs.list(dir)?
+    }?
+}
