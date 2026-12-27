@@ -25,9 +25,10 @@ subject also to the host's per-call step budget.
 
 Titles compare after ASCII case folding, trademark and punctuation cleanup,
 whitespace normalization and Roman numeral conversion (I–XVI after the first
-word). Blank titles and singletons produce no proposal. Editions and subtitles
-are retained. Equal titles are a heuristic, not evidence that two releases are
-identical. Core owns accepting or rejecting proposals.
+word, except X so Mega Man X stays distinct from Mega Man 10). Blank titles and
+singletons produce no proposal. Editions and subtitles are retained.
+Equal titles are a heuristic, not evidence that two releases are identical.
+Core owns accepting or rejecting proposals.
 
 Ranking, in order:
 

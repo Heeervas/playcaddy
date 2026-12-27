@@ -15,7 +15,7 @@ function host_call(method, raw)
     if method == 'games.query' then return '{"games":[{"id":7,"name":"Portal 2"}]}' end
     if method == 'kv.set' then cache = p.value end
     if method == 'kv.get' then return encode({value = cache}) end
-    return '{"ok":true}'
+    return '{"ok":true,"error":null}'
 end
 
 local function test(name, fn)
@@ -116,6 +116,13 @@ test('cached summary includes renderer entries without a second HTTP call', func
     assert(ui_resolve('{"slot":"details.hltb","game_id":8}') == 'null')
 end)
 
+test('null title and summary fall back to the library and cache', function()
+    assert(decode(metadata_resolve('{"game_id":7,"title":null}')).cached)
+    assert(calls['games.query'][1].game_id == 7)
+    local ui = decode(ui_resolve('{"slot":"details.hltb","game_id":7,"hltb":null}'))
+    assert(calls['kv.get'][1].key == 'hltb:7' and ui.payload.main_story_s == 3600)
+end)
+
 test('partial summary from Core only renders available times', function()
     local ui = decode(ui_resolve('{"slot":"details.hltb","hltb":{"hltb_id":"42","main_extra_s":300}}'))
     assert(#ui.payload.entries == 1 and ui.payload.entries[1].seconds == 300 and not next(calls))
@@ -136,6 +143,11 @@ end)
 
 test('malformed provider JSON is not a successful lookup', function()
     response = [[{"status_code":200,"body":"{\"data\":[] trailing}"}]]
+    rejected('invalid_response')
+end)
+
+test('a null field still counts as a duplicate key', function()
+    response = [[{"status_code":200,"body":"{\"data\":null,\"data\":[]}"}]]
     rejected('invalid_response')
 end)
 

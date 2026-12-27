@@ -58,15 +58,20 @@ local function decode(s)
             local result, close = {}, c == '{' and '}' or ']'
             pos = pos + 1
             if peek() ~= close then
+                local seen = c == '{' and {}
                 while true do
-                    local key = #result + 1
-                    if c == '{' then
+                    if seen then
                         assert(peek() == '"')
-                        key = quoted()
-                        assert(result[key] == nil and peek() == ':')
+                        local key = quoted()
+                        assert(not seen[key] and peek() == ':')
+                        seen[key] = true
                         pos = pos + 1
+                        local v = value(depth + 1)
+                        if v ~= null then result[key] = v end
+                    else
+                        -- Keep null array slots so ipairs reaches later elements.
+                        result[#result + 1] = value(depth + 1)
                     end
-                    result[key] = value(depth + 1)
                     if peek() == close then break end
                     assert(peek() == ',')
                     pos = pos + 1
@@ -133,7 +138,7 @@ function shutdown() return '{"ok":true}' end
 function metadata_resolve() return 'null' end
 
 local romans = {i = '1', ii = '2', iii = '3', iv = '4', v = '5', vi = '6', vii = '7',
-    viii = '8', ix = '9', x = '10', xi = '11', xii = '12', xiii = '13', xiv = '14', xv = '15', xvi = '16'}
+    viii = '8', ix = '9', xi = '11', xii = '12', xiii = '13', xiv = '14', xv = '15', xvi = '16'}
 
 local function normalize(title)
     if type(title) ~= 'string' or #title > 256 then return '' end
@@ -152,10 +157,9 @@ local labels = {steam = 'Steam', gog = 'GOG', epic = 'Epic', ea = 'EA', ubisoft 
     battlenet = 'Battle.net', xbox = 'Xbox', playstation = 'PlayStation', other = 'Other'}
 
 local function store_name(source)
-    if type(source) ~= 'string' then return 'other' end
+    if type(source) ~= 'string' then return nil end
     local store = source:lower():gsub('%-library$', ''):gsub('[%p%s]', '')
     if labels[store] then return store end
-    return 'other'
 end
 
 local function priorities()
@@ -165,7 +169,7 @@ local function priorities()
     local function append(list)
         for _, name in ipairs(list) do
             local store = store_name(name)
-            if not rank[store] and (store ~= 'other' or name == 'other') then
+            if store and not rank[store] then
                 index = index + 1
                 rank[store] = index
             end
@@ -185,7 +189,7 @@ local function flag(value)
 end
 
 local function copy(game, rank)
-    local store = store_name(game.primary_source or game.store)
+    local store = store_name(game.primary_source or game.store) or 'other'
     local time = game.effective_playtime_s or game.playtime_s or 0
     return {id = game.id, store = store, rank = rank[store],
         installed = flag(game.is_installed) or flag(game.installed),
@@ -204,7 +208,8 @@ end
 local function groups(games, rank)
     local by_name, by_id, duplicates = {}, {}, {}
     for _, game in ipairs(games) do
-        if type(game) ~= 'table' or not valid_id(game.id) or by_id[game.id] then return nil end
+        if type(game) ~= 'table' or not valid_id(game.id) or by_id[game.id] ~= nil then return nil end
+        by_id[game.id] = false -- Present, but ungrouped unless the title has a usable key.
         local key = normalize(game.name or game.title)
         if key ~= '' then
             local group = by_name[key] or {key = key, members = {}}
@@ -254,8 +259,8 @@ local function recompute(p)
     if not list then return failure('invalid_snapshot') end
     if p.game_id then
         local group = lookup[p.game_id]
-        if not group then return failure('missing_game') end
-        list = #group.members > 1 and {group} or {}
+        if group == nil then return failure('missing_game') end
+        list = group and #group.members > 1 and {group} or {}
     end
     for i, group in ipairs(list) do
         if not propose(group, group.primary.id) then

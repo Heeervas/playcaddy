@@ -58,15 +58,20 @@ local function decode(s)
             local result, close = {}, c == '{' and '}' or ']'
             pos = pos + 1
             if peek() ~= close then
+                local seen = c == '{' and {}
                 while true do
-                    local key = #result + 1
-                    if c == '{' then
+                    if seen then
                         assert(peek() == '"')
-                        key = quoted()
-                        assert(result[key] == nil and peek() == ':')
+                        local key = quoted()
+                        assert(not seen[key] and peek() == ':')
+                        seen[key] = true
                         pos = pos + 1
+                        local v = value(depth + 1)
+                        if v ~= null then result[key] = v end
+                    else
+                        -- Keep null array slots so ipairs reaches later elements.
+                        result[#result + 1] = value(depth + 1)
                     end
-                    result[key] = value(depth + 1)
                     if peek() == close then break end
                     assert(peek() == ',')
                     pos = pos + 1
