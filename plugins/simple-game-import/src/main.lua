@@ -54,11 +54,11 @@ local function decode_at(s, pos, mark)
         return utf8(n)
     end
     -- A quote ends the string unless an odd run of backslashes precedes it.
-    local function closing_quote(from, first_quote)
-        local quote = first_quote
+    local function closing_quote(from, quote)
         while true do
             if not quote then quote = assert(find(s, '"', from, true)) end
-            local first = quote
+            if quote == from or byte(s, quote - 1) ~= 92 then return quote end
+            local first = quote - 1
             while first > from and byte(s, first - 1) == 92 do first = first - 1 end
             if (quote - first) % 2 == 0 then return quote end
             quote = assert(find(s, '"', quote + 1, true))
@@ -809,11 +809,14 @@ local function import_page(p, job)
         seen_set[seen_blob:sub(i, i + 15)] = true
     end
     local handled, scanned, accepted, failed = 0, 0, 0, 0
+    -- Page 1 of a large inline import also encodes+saves `src:` to KV; cap page 1
+    -- at 4 rows so even 8 KiB escaped-quote multiline inline JSON keeps huge step headroom.
+    local page_limit = (state.content ~= nil and #source > 2048 and not ckpt.has_src) and 4 or PAGE
     local function reject(reason)
         state.rejected = state.rejected + 1
         if #state.notes < MAX_NOTES then state.notes[#state.notes + 1] = 'row ' .. encode(state.rows) .. ': ' .. reason end
     end
-    while pos <= #source and handled < PAGE and scanned < MAX_SCAN do
+    while pos <= #source and handled < page_limit and scanned < MAX_SCAN do
         local row, after, broken = read(pos)
         scanned = scanned + 1
         if row ~= false then

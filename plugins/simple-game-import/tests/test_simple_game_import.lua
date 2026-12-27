@@ -289,6 +289,32 @@ test('mixed CRLF, LF and bare CR line endings import every line without tail res
     assert(res.ok and res.proposed == 30 and #list == 30 and jobs == 3)
 end)
 
+test('8 KiB inline JSON with escaped quotes and newlines stays well under step bounds', function()
+    local rows = {}
+    for i = 1, 160 do
+        rows[i] = string.format('{\\"title\\":\\"Game \\\\\\"%03d\\\\\\" Edition\\",\\"platform\\":\\"PC\\"}', i)
+    end
+    local content_json = '[\\n' .. table.concat(rows, ',\\n') .. '\\n]'
+    local job_json = '{"kind":"simple-game-import.import","payload":{"request":"inline-esc-1","format":"json","content":"'
+        .. content_json .. '"}}'
+    -- Use raw kv.set mock for src: to mirror native Core (zero fake mock re-decode steps).
+    local prev_host = host_call
+    host_call = function(method, raw)
+        if method == 'kv.set' and raw:find('"key":"src:', 1, true) then
+            calls['kv.set'] = calls['kv.set'] or {}
+            calls['kv.set'][#calls['kv.set'] + 1] = raw
+            return '{"stored":true}'
+        end
+        return prev_host(method, raw)
+    end
+    local p1 = decode(job_run(job_json))
+    host_call = prev_host
+    assert(p1.ok and p1.continued and p1.rows == 4 and #calls['games.propose'] == 4)
+    assert(calls['games.propose'][1].name == 'Game "001" Edition')
+    local cont = calls['jobs.enqueue'][1].payload
+    assert(cont.inline == true and cont.content == nil and cont.seen == nil and #cont.digest == 16)
+end)
+
 -- Plain Lua has io and no step budget, so it can run the whole suite at once.
 if io then
     for n in ipairs(tests) do run_test(n) end

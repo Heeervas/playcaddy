@@ -180,6 +180,8 @@ local function write_ok(method, res)
     if res.ok == true or res.success == true then return true end
     if method == 'media.import' then
         return res.imported == true or res.accepted == true or positive_id(res.media_id) or positive_id(res.id) or positive_id(res.handle)
+    elseif method == 'media.transform' then
+        return positive_id(res.handle)
     elseif method == 'jobs.enqueue' then
         return res.queued == true or res.accepted == true or positive_id(res.job_id) or positive_id(res.id)
     elseif method == 'kv.set' then
@@ -387,7 +389,7 @@ local function optimize(p, job)
     end
     progress(job, id, 0, 'converting')
     local quality = format == 'webp' and config.quality or nil
-    local made = rpc('media.transform', {game_id = id, media_id = media.id, fit = 'cover', width = preset.width,
+    local made = rpc_write('media.transform', {game_id = id, media_id = media.id, fit = 'cover', width = preset.width,
         height = preset.height, format = format, quality = quality, overlay_media_id = overlay and overlay.id,
         idempotency_key = operation('transform', id, p.preset, media.id, media.size_bytes or '', format,
             quality or '', overlay and overlay.id or '')})

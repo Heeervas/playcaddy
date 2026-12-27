@@ -90,6 +90,10 @@ test('unconfirmed, 404, null or failed conversions/writes never succeed', functi
     assert(run_last().error == 'unverified_result')
     made = '{"handle":""}'
     assert(run_last().error == 'transform_failed' and not calls['media.import'])
+    made = '{"handle":"h1","width":600,"height":900,"success":false}'
+    assert(run_last().error == 'transform_failed' and not calls['media.import'])
+    made = '{"handle":"h1","width":600,"height":900,"stored":false}'
+    assert(run_last().error == 'transform_failed' and not calls['media.import'])
     made, denied = nil, function(method) return method == 'media.import' end
     assert(run_last().error == 'import_failed')
     denied = nil
