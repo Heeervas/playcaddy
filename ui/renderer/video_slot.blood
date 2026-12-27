@@ -14,6 +14,8 @@ pub const MAX_VIDEO_STARVE_NS: u64 = 1_500_000_000u64
 pub struct MicrotrailerSlot {
     pub armed_game_id: Option<i64>,
     pub active_game_id: Option<i64>,
+    /// Terminal starved game id: suppresses auto-rearm and timer wakes until target changes.
+    pub suppressed_game_id: Option<i64>,
     pub hover_since_ns: u64,
     pub activated_at_ns: u64,
     pub last_frame_ns: u64,
@@ -29,6 +31,7 @@ pub fn MicrotrailerSlot.new() -> MicrotrailerSlot {
     MicrotrailerSlot {
         armed_game_id: .None,
         active_game_id: .None,
+        suppressed_game_id: .None,
         hover_since_ns: 0u64,
         activated_at_ns: 0u64,
         last_frame_ns: 0u64,
@@ -42,7 +45,7 @@ pub fn MicrotrailerSlot.new() -> MicrotrailerSlot {
 }
 
 /// Immediately cancels any running or armed microtrailer, invalidates any previous frame texture,
-/// and optionally arms the newly focused game.
+/// and optionally arms the newly focused/hovered game unless it is currently starvation-suppressed.
 pub fn MicrotrailerSlot.on_selection_changed(
     mut slot: MicrotrailerSlot,
     game_id: Option<i64>,
@@ -50,15 +53,21 @@ pub fn MicrotrailerSlot.on_selection_changed(
     now_ns: u64,
     theme: playcaddy.theme_engine.ResolvedTheme,
 ) {
+    if game_id != slot.suppressed_game_id {
+        slot.suppressed_game_id = .None
+    }
     slot.cancel()
+    if game_id.is_some() && game_id == slot.suppressed_game_id {
+        return
+    }
     if theme.media.microtrailers && theme.effects.motion && has_microtrailer && game_id.is_some() {
         slot.armed_game_id = game_id
         slot.hover_since_ns = now_ns
     }
 }
 
-/// Advances the hover delay timer and enforces the bounded idle fallback when no frames arrive.
-/// Returns `true` on the tick the single video decoder should start (or on starvation cancel).
+/// Advances the hover delay timer and enforces terminal starvation stop for both first-frame
+/// and post-frame stalls so idle timer wakes drop to zero and never re-arm in a loop.
 pub fn MicrotrailerSlot.tick(
     mut slot: MicrotrailerSlot,
     now_ns: u64,
@@ -71,17 +80,19 @@ pub fn MicrotrailerSlot.tick(
         }
         return false
     }
-    if slot.active_game_id.is_some() {
+    if slot.active_game_id is .Some(active_gid) {
         if !slot.has_frame {
             let waited = if now_ns >= slot.activated_at_ns { now_ns - slot.activated_at_ns } else { 0u64 }
             if waited >= MAX_VIDEO_STARVE_NS {
+                slot.suppressed_game_id = .Some(active_gid)
                 slot.cancel()
                 return true
             }
-        } else if slot.decoder_attached {
+        } else {
             let idle_since = if now_ns >= slot.last_frame_ns { now_ns - slot.last_frame_ns } else { 0u64 }
             if idle_since >= MAX_VIDEO_STARVE_NS {
-                slot.decoder_attached = false
+                slot.suppressed_game_id = .Some(active_gid)
+                slot.cancel()
                 return true
             }
         }
@@ -185,7 +196,20 @@ pub fn MicrotrailerSlot.has_active_video(slot: MicrotrailerSlot) -> bool {
     slot.active_game_id.is_some() && slot.decoder_attached && slot.has_frame
 }
 
-/// True while waiting for an armed timer or awaiting the first frame from an activated decoder.
+pub fn MicrotrailerSlot.reset_target(mut slot: MicrotrailerSlot) {
+    slot.suppressed_game_id = .None
+    slot.cancel()
+}
+
+/// True when `game_id` is neither armed, active, nor terminally suppressed for starvation.
+pub fn MicrotrailerSlot.should_arm_for(slot: MicrotrailerSlot, game_id: i64) -> bool {
+    slot.armed_game_id != .Some(game_id)
+        && slot.active_game_id != .Some(game_id)
+        && slot.suppressed_game_id != .Some(game_id)
+}
+
+/// True while waiting for an armed timer or awaiting frames from an active decoder.
+/// Returns `false` once terminally starved/cancelled so idle timer wakes drop to 0%.
 pub fn MicrotrailerSlot.wants_timer_wake(slot: MicrotrailerSlot) -> bool {
     slot.armed_game_id.is_some() || slot.active_game_id.is_some()
 }

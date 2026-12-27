@@ -352,21 +352,27 @@ priv fn draw_collection(
     let clip_style = v.style(ui.Style { clip_children: true })
 
     if s.nav.collection_layout == .HorizontalStrip {
-        // Fractional horizontal scroll offset + `sol.cols + 1` columns (bounded by total lines)
-        // so partially scrolled and selected columns are always rendered inside the viewport.
-        let start_col = vr.start_line
+        // Compute visible columns from available strip width with strictly non-negative padding
+        // and guarantee the selected column is strictly within `[first_col, first_col + cols_visible)`.
+        let strip_w = std.f32.max(1.0, sol.grid_width - sol.grid_padding * 2.0)
         let pitch = s.nav.line_pitch()
-        let frac_x = std.f32.max(0.0, s.nav.scroll_offset_px - start_col.to_f32() * pitch)
-        let remaining_cols = if vr.total_lines > start_col { vr.total_lines - start_col } else { 0u64 }
-        let wanted_cols = sol.cols + 1u64
-        let render_cols = if wanted_cols < remaining_cols { wanted_cols } else { remaining_cols }
-        let strip_pad = ui.Insets {
-            left: sol.grid_padding - frac_x,
-            top: sol.grid_padding,
-            right: sol.grid_padding,
-            bottom: sol.grid_padding,
-            specified: true,
+        let fit_cols = ((strip_w + pitch - 0.001) / pitch).to_u64()
+        let raw_visible = if fit_cols > sol.cols { fit_cols } else { sol.cols }
+        let cols_visible = if raw_visible > 0u64 { raw_visible } else { 1u64 }
+
+        let first_col = vr.start_line
+        if !s.games.is_empty() && s.nav.selected_index < s.games.len() {
+            let sel_col = s.nav.selected_index / cross
+            if sel_col < first_col {
+                first_col = sel_col
+            } else if sel_col >= first_col + cols_visible {
+                first_col = sel_col + 1u64 - cols_visible
+            }
         }
+        let remaining_cols = if vr.total_lines > first_col { vr.total_lines - first_col } else { 0u64 }
+        let render_cols = if cols_visible < remaining_cols { cols_visible } else { remaining_cols }
+        let strip_pad = ui.Insets.all(sol.grid_padding)
+
         v.col("collection", ui.Box {
             w: .Fixed { pt: sol.grid_width },
             h: .Fill,
@@ -381,7 +387,7 @@ priv fn draw_collection(
             for r in 0..cross {
                 v.row("strip_row_${r}", ui.Box { w: .Hug, h: .Hug, gap: sol.gap }) { v =>
                     for c in 0..render_cols {
-                        let idx = (start_col + c) * cross + r
+                        let idx = (first_col + c) * cross + r
                         if idx < s.games.len() {
                             draw_cover_card(s, theme, sol, s.games[idx], "fs_${r}_${c}", meta_style, mut v)
                         }
@@ -729,20 +735,20 @@ pub fn handle_msg(
                 }
             }
             if s.nav.selected_id != prev_sel || s.nav.selected_id.is_none() {
-                s.microtrailer.cancel()
+                s.microtrailer.reset_target()
             }
             s.frame.mark_dirty()
         }
         .SelectGame { game_id } => {
             if s.nav.select_id(game_id) {
-                s.microtrailer.cancel()
+                s.microtrailer.reset_target()
                 s.frame.mark_dirty()
             }
         }
         .HoverGame { game_id } => {
             if s.hovered_game_id != game_id {
                 s.hovered_game_id = game_id
-                s.microtrailer.cancel()
+                s.microtrailer.reset_target()
                 s.frame.mark_dirty()
             }
         }
@@ -822,14 +828,25 @@ pub fn step_renderer_frame(
         s.frame.mark_dirty()
     }
 
-    // 5. Microtrailer slot sync: cancel on empty selection, release cancelled GPU texture, arm focused game
-    if s.nav.selected_id is .Some(gid) {
+    // 5. Microtrailer slot sync: consistent `hovered_game_id ?? selected_id` target;
+    //    never rearms a starvation-suppressed game until the target game changes.
+    let preview_target: Option<i64> = match s.hovered_game_id {
+        .Some(hid) => .Some(hid),
+        .None => s.nav.selected_id,
+    }
+    if preview_target is .Some(gid) {
         let has_mt = s.game_microtrailers.contains(gid)
-        if s.microtrailer.armed_game_id != .Some(gid) && s.microtrailer.active_game_id != .Some(gid) {
-            s.microtrailer.on_selection_changed(.Some(gid), has_mt, now_ns, theme)
+        if s.microtrailer.should_arm_for(gid) {
+            if has_mt || s.microtrailer.armed_game_id.is_some() || s.microtrailer.active_game_id.is_some() {
+                s.microtrailer.on_selection_changed(.Some(gid), has_mt, now_ns, theme)
+            }
         }
-    } else if s.microtrailer.armed_game_id.is_some() || s.microtrailer.active_game_id.is_some() || s.microtrailer.has_frame {
-        s.microtrailer.cancel()
+    } else if s.microtrailer.armed_game_id.is_some()
+        || s.microtrailer.active_game_id.is_some()
+        || s.microtrailer.suppressed_game_id.is_some()
+        || s.microtrailer.has_frame
+    {
+        s.microtrailer.reset_target()
         s.frame.mark_dirty()
     }
     if s.microtrailer.sync_gpu(mut sh) {
