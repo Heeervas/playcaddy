@@ -56,8 +56,22 @@ priv fn real_reconciliation_v1_json() -> str {
   ],
   "databases": {
     "games": { "source": 3423, "destination": 3423, "missing": [], "stale": [] },
+    "filterpresets": { "source": 13, "destination": 13, "missing": [], "stale": [] },
     "platforms": { "source": 62, "destination": 62, "missing": [], "stale": [] },
-    "genres": { "source": 95, "destination": 95, "missing": [], "stale": [] }
+    "genres": { "source": 95, "destination": 95, "missing": [], "stale": [] },
+    "tags": { "source": 2052, "destination": 2052, "missing": [], "stale": [] },
+    "categories": { "source": 18, "destination": 18, "missing": [], "stale": [] },
+    "companies": { "source": 2250, "destination": 2250, "missing": [], "stale": [] },
+    "series": { "source": 722, "destination": 722, "missing": [], "stale": [] },
+    "sources": { "source": 15, "destination": 15, "missing": [], "stale": [] },
+    "features": { "source": 76, "destination": 76, "missing": [], "stale": [] },
+    "regions": { "source": 1, "destination": 1, "missing": [], "stale": [] },
+    "ageratings": { "source": 20, "destination": 20, "missing": [], "stale": [] },
+    "completionstatuses": { "source": 12, "destination": 12, "missing": [], "stale": [] },
+    "emulators": { "source": 2, "destination": 2, "missing": [], "stale": [] },
+    "importexclusions": { "source": 3, "destination": 3, "missing": [], "stale": [] },
+    "scanners": { "source": 2, "destination": 2, "missing": [], "stale": [] },
+    "tools": { "source": 0, "destination": 0, "missing": [], "stale": [] }
   },
   "guid_match_rate": 1.0,
   "source_totals": { "games": 3423, "installed": 142, "playtime_seconds": 4190884 },
@@ -206,6 +220,25 @@ test "SettingsState validates update_draft and apply and tracks dirty delta and 
     bad_tw.enabled_plugins = ["ludusavi"]
     assert (try st.update_draft(move bad_tw)).is_err()
 
+    // Self-granting trusted_worker_consents via bulk update_draft MUST be rejected (consent requires explicit inline flow!)
+    let self_grant = st.draft().to_owned()
+    self_grant.trusted_worker_consents = ["ludusavi"]
+    self_grant.enabled_plugins = ["ludusavi"]
+    assert (try st.update_draft(move self_grant)).err() == .Some(.UnconsentedTrustedWorker { plugin_id: "ludusavi" })
+
+    // Overlapping migration_playnite_path and data_directory MUST fail update_draft() and apply()!
+    let overlap_draft = st.draft().to_owned()
+    overlap_draft.data_directory = "C:/Playnite/data"
+    overlap_draft.migration_playnite_path = "C:/./Playnite"
+    assert (try st.update_draft(move overlap_draft)).is_err()
+
+    let st_overlap_apply = SettingsState.new(AppSettings.default(), manifests, .None)
+    let base_dir = st_overlap_apply.draft().to_owned()
+    base_dir.data_directory = "C:/PlayCaddyData"
+    st_overlap_apply.update_draft(move base_dir) catch { _ => { assert false } }
+    st_overlap_apply.set_migration_source_path("C:/PlayCaddyData/sub")
+    assert (try st_overlap_apply.apply()).is_err()
+
     // Valid draft update marks dirty keys cleanly
     let next = st.draft().to_owned()
     next.locale = .EnUs
@@ -352,7 +385,9 @@ test "migration panel parses real Reconciler.cs reconciliation.json and rejects 
     assert rec.mode == .Hardlink
     assert rec.errors.is_empty()
     assert rec.warnings.len() == 1u64
-    assert rec.databases.len() == 3u64
+    assert rec.databases.len() == 17u64
+    assert rec.databases_total() == 17u64
+    assert rec.databases_reconciled() == 17u64
     assert rec.source_totals.games == 3423u64
     assert rec.destination_totals == .Some(GameTotalsSummary { games: 3423u64, installed: 142u64, playtime_seconds: 4190884i64 })
     assert rec.guid_match_rate == .Some(1.0)
@@ -361,6 +396,38 @@ test "migration panel parses real Reconciler.cs reconciliation.json and rejects 
     assert rec.media.missing_count == 0u64
     assert rec.media.orphan_folder_count == 1u64
     assert rec.is_clean()
+
+    // Empty `"databases": {}` MUST NOT report is_clean() == true (requires all 17 expected DBs!)
+    let empty_dbs_json = """
+{
+  "schema": "playcaddy.reconciliation/1",
+  "generated_at": "2026-12-27T12:00:00Z",
+  "source_directory": "C:\\\\Playnite",
+  "destination_directory": "C:\\\\PlayCaddyData",
+  "mode": "hardlink",
+  "dry_run": false,
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "databases": {},
+  "guid_match_rate": 1.0,
+  "source_totals": { "games": 10, "installed": 2, "playtime_seconds": 100 },
+  "destination_totals": { "games": 10, "installed": 2, "playtime_seconds": 100 },
+  "playtime_delta_seconds": 0,
+  "media": {
+    "references": 0,
+    "resolved": 0,
+    "remote": 0,
+    "external": 0,
+    "missing": [],
+    "orphan_folders": []
+  }
+}
+"""
+    let empty_dbs = parse_reconciliation_json(empty_dbs_json) catch { _ => { assert false; return } }
+    assert empty_dbs.databases_total() == 17u64
+    assert empty_dbs.databases_reconciled() == 0u64
+    assert !empty_dbs.is_clean()
 
     // Out-of-range guid_match_rate (e.g. 100.0 instead of 0.0..=1.0) MUST be rejected
     let bad_rate = real_reconciliation_v1_json().replace("\"guid_match_rate\": 1.0", "\"guid_match_rate\": 100.0")
@@ -411,11 +478,14 @@ test "migration Windows path normalization overlap detection and unconditional E
     assert validate_playnite_source_path("C:/", "C:/PlayCaddyData") is .Invalid { .. }
     assert validate_playnite_source_path("C:/Playnite", "C:/") is .Invalid { .. }
 
-    // Drive-relative paths, traversal, reserved device names, and ADS are rejected
+    // Drive-relative paths, UNC network paths, traversal, reserved device names (including superscript COM¹/²/³ & LPT¹/²/³), and ADS are rejected
     assert validate_playnite_source_path("C:Playnite", "D:/Data") is .Invalid { .. }
+    assert validate_playnite_source_path("\\\\server\\share\\Playnite", "D:/Data") is .Invalid { .. }
+    assert validate_playnite_source_path("//server/share/Playnite", "D:/Data") is .Invalid { .. }
     assert validate_playnite_source_path("C:/Playnite/../Other", "D:/Data") is .Invalid { .. }
     assert validate_playnite_source_path("C:/Playnite:stream", "D:/Data") is .Invalid { .. }
     assert validate_playnite_source_path("C:/CON/Playnite", "D:/Data") is .Invalid { .. }
+    assert validate_playnite_source_path("C:/LPT²/Playnite", "D:/Data") is .Invalid { .. }
 
     // Trigger intent always enforces read_only_source == true, copy_extensions_data == true, and destination-scoped idempotency key
     let s1 = AppSettings.default()
@@ -460,6 +530,11 @@ test "flow launcher panel defaults hardened projection path validation and query
     assert (try st.set_flow_projection_path("C:/flow/AUX.json")).is_err()
     assert (try st.set_flow_projection_path("C:/flow/COM1.json")).is_err()
     assert (try st.set_flow_projection_path("C:/flow/lpt9.json")).is_err()
+    assert (try st.set_flow_projection_path("C:/flow/COM¹.json")).is_err()
+    assert (try st.set_flow_projection_path("C:/flow/COM².json")).is_err()
+    assert (try st.set_flow_projection_path("C:/flow/LPT³.json")).is_err()
+    assert (try st.set_flow_projection_path("\\\\server\\share\\flow.json")).is_err()
+    assert (try st.set_flow_projection_path("//server/share/flow.json")).is_err()
     assert (try st.set_flow_projection_path("C:/flow/index.json:hidden")).is_err()
     assert (try st.set_flow_projection_path("C:relative.json")).is_err()
 
