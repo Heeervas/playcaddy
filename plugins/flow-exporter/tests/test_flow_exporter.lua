@@ -172,7 +172,7 @@ test('one changed game writes a new content-addressed generation partition witho
     fill(PAGE_SIZE * 3)
     rebuild_index()
     drain()
-    local old_path, old_part2 = find_part('^flow%.json%.part%-g1%-p2%-%x+%.json$')
+    local old_path, old_part2 = find_part('^flow%.json%.part%-g1%-p2%-s%d+%-%x+%.json$')
     assert(old_path and type(old_part2) == 'string' and #old_part2 > 0)
     local id = PAGE_SIZE + 3
     library[id].is_favorite, calls = true, {}
@@ -180,7 +180,7 @@ test('one changed game writes a new content-addressed generation partition witho
     assert(table.concat(calls, ' ') == 'kv.get games.query kv.set fs.write fs.write kv.set')
     -- Committed partition from gen 1 must stay untouched; gen 2 wrote its own content-addressed path.
     assert(files[old_path] == old_part2)
-    local new_path, new_part2 = find_part('^flow%.json%.part%-g2%-p2%-%x+%.json$')
+    local new_path, new_part2 = find_part('^flow%.json%.part%-g2%-p2%-s%d+%-%x+%.json$')
     assert(new_path and new_path ~= old_path and new_part2 ~= old_part2)
     assert(projection().games[id].is_favorite)
     library[id].is_hidden = true
@@ -306,15 +306,16 @@ test('single kv.set failure during changed survives a fresh worker restart via r
     assert(#doc.games == 80 and doc.games[1].id == 2)
 end)
 
-test('digest16 is strictly byte-order-sensitive and Game 16 vs Game 61 never collide on retry', function()
+test('digest16 is strictly non-commutative and Game 1/2 palindrome or Game 16/61 never collide on retry', function()
     assert(digest16('Game 16') ~= digest16('Game 61'))
     assert(digest16('ab') ~= digest16('ba'))
     assert(digest16('0123456789ab') ~= digest16('0123456789ba'))
     assert(digest16('0123456789abGame 16') ~= digest16('0123456789abGame 61'))
+    assert(digest16('Game 1Game 2Game 2Game 1') ~= digest16('Game 2Game 1Game 1Game 2'))
 
-    -- Final-commit retry changing 'Game 16' -> 'Game 61' under a deduplicating broker must update flow.json!
+    -- Final-commit retry changing 'Game 1Game 2Game 2Game 1' -> 'Game 2Game 1Game 1Game 2' under a deduplicating broker!
     fill(61)
-    library[61].name = 'Game 16'
+    library[61].name = 'Game 1Game 2Game 2Game 1'
     local orig_write, orig_kv_set = broker['fs.write'], broker['kv.set']
     local write_keys = {}
     broker['fs.write'] = function(p)
@@ -327,20 +328,20 @@ test('digest16 is strictly byte-order-sensitive and Game 16 vs Game 61 never col
     assert(run(table.remove(jobs, 1)).ok)
     local final_job = table.remove(jobs, 1)
 
-    -- Allow pub_seq reserve, fail only the final commit kv.set.
+    -- Allow part_seq/pub_seq reserves, fail only the final commit kv.set.
     broker['kv.set'] = function(p)
         if p.idempotency_key:find(':commit:') then error('commit kv.set failure') end
         return orig_kv_set(p)
     end
     assert(not run(final_job).ok)
     broker['kv.set'] = orig_kv_set
-    assert(decode(files['flow.json']).games[61].name == 'Game 16')
+    assert(decode(files['flow.json']).games[61].name == 'Game 1Game 2Game 2Game 1')
 
-    library[61].name = 'Game 61'
+    library[61].name = 'Game 2Game 1Game 1Game 2'
     local retried = run(final_job)
     broker['fs.write'] = orig_write
     assert(retried.ok and retried.published)
-    assert(decode(files['flow.json']).games[61].name == 'Game 61')
+    assert(decode(files['flow.json']).games[61].name == 'Game 2Game 1Game 1Game 2')
 end)
 
 test('monotonic pub_seq prevents key reuse across 61 -> 60 -> 61 repeated failed final commits', function()
@@ -399,19 +400,32 @@ test('legacy 6-field shard manifest fails closed and triggers clean full rebuild
     assert(#doc.games == 41 and doc.games[1].id == 1 and doc.games[41].is_favorite)
 end)
 
+test('missing active.count fails closed in shard_list and triggers a clean rebuild without Lua error', function()
+    fill(41)
+    assert(rebuild_index().ok)
+    assert(#jobs == 1)
+    local state = decode(kv[STATE_KEY])
+    state.active.count = nil
+    kv[STATE_KEY] = encode(state)
+
+    local res = run(table.remove(jobs, 1))
+    assert(res.ok)
+    drain()
+    local doc = projection()
+    assert(#doc.games == 41 and doc.games[1].id == 1 and doc.games[41].id == 41)
+end)
+
 test('failed rebuild cannot corrupt next published projection or reuse idempotency keys', function()
     fill(81)
     rebuild_index()
     drain()
-    local g1_path, g1_part1 = find_part('^flow%.json%.part%-g1%-p1%-%x+%.json$')
+    local g1_path, g1_part1 = find_part('^flow%.json%.part%-g1%-p1%-s%d+%-%x+%.json$')
     assert(g1_path and g1_part1 ~= nil)
 
     library[1].is_hidden = true
     local orig_kv_set = broker['kv.set']
-    local kv_writes = 0
     broker['kv.set'] = function(p)
-        kv_writes = kv_writes + 1
-        if kv_writes == 2 then error('simulated kv.set failure after staging page 1') end
+        if p.idempotency_key:find(':page:') then error('simulated kv.set failure after staging page 1') end
         return orig_kv_set(p)
     end
     local failed = rebuild_index()
@@ -427,7 +441,7 @@ test('failed rebuild cannot corrupt next published projection or reuse idempoten
     assert(#doc.games == 80 and doc.games[1].id == 2 and doc.games[80].id == 81 and doc.games[80].is_favorite)
 end)
 
-test('61-game continuation retry after failed kv.set uses distinct content-addressed partition paths and keys', function()
+test('61-game continuation retry after failed kv.set uses distinct monotonic part_seq paths and keys', function()
     fill(61)
     local orig_write, orig_kv_set = broker['fs.write'], broker['kv.set']
     local write_keys = {}
@@ -437,16 +451,21 @@ test('61-game continuation retry after failed kv.set uses distinct content-addre
         return orig_write(p)
     end
 
-    -- Start rebuild: page 1 succeeds, page 2 fails ALL kv.set calls (both page save and abandon)
-    -- so KV still holds active = { gen = 1, after = 20, count = 1 }!
+    -- Start rebuild: page 1 succeeds, page 2 allows part_seq reserve + stage, then fails page save & abandon
+    -- so KV still holds active = { gen = 1, after = 20, count = 1 } while part_seq advanced!
     assert(rebuild_index().ok)
     local page2_job = table.remove(jobs, 1)
-    broker['kv.set'] = function() error('kv.set unavailable during page 2 save and abandon') end
+    broker['kv.set'] = function(p)
+        if p.idempotency_key:find(':page:') or p.idempotency_key:find(':abandon:') then
+            error('kv.set unavailable during page 2 save and abandon')
+        end
+        return orig_kv_set(p)
+    end
     local res = run(page2_job)
     broker['kv.set'] = orig_kv_set
     assert(not res.ok and res.error == 'state_failed')
 
-    local first_p2_path, first_p2_content = find_part('^flow%.json%.part%-g1%-p2%-%x+%.json$')
+    local first_p2_path, first_p2_content = find_part('^flow%.json%.part%-g1%-p2%-s%d+%-%x+%.json$')
     assert(first_p2_path ~= nil)
 
     -- Mutate game 25 (in page 2) without changing generation, then retry the SAME continuation job!
@@ -455,11 +474,11 @@ test('61-game continuation retry after failed kv.set uses distinct content-addre
     drain()
     broker['fs.write'] = orig_write
 
-    -- Original staged file is untouched AND a second content-addressed file exists for the mutated page 2.
+    -- Original staged file is untouched AND a second monotonic part_seq file exists for the mutated page 2.
     assert(files[first_p2_path] == first_p2_content)
     local p2_count = 0
     for path in pairs(files) do
-        if path:find('^flow%.json%.part%-g1%-p2%-%x+%.json$') then p2_count = p2_count + 1 end
+        if path:find('^flow%.json%.part%-g1%-p2%-s%d+%-%x+%.json$') then p2_count = p2_count + 1 end
     end
     assert(p2_count == 2)
     local doc = projection()
@@ -519,12 +538,12 @@ end)
 
 test('oversized projection exceeding 33554432 bytes with valid rows is rejected without replacing flow.json', function()
     files['flow.json'] = 'previous'
-    -- Each row is ~40,200 bytes (<= MAX_PARTITION_BYTES = 49,152), 850 rows = ~34.17 MB > 33,554,432 bytes.
-    local big_name = string.rep('X', 40000)
+    -- Each row is ~31,200 bytes (<= MAX_PARTITION_BYTES = 32,768), 1100 rows = ~34.32 MB > 33,554,432 bytes.
+    local big_name = string.rep('X', 31000)
     local orig_query = broker['games.query']
     broker['games.query'] = function(p)
         local page, more = {}, false
-        local total = 850
+        local total = 1100
         for id = p.after_id + 1, total do
             if #page == p.limit then more = true break end
             page[#page + 1] = encode(game(id, {name = big_name}))

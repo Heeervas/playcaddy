@@ -29,8 +29,8 @@ The host allows 1 MiB per message and 500,000 VM instructions per call; a
 - **Rebuild** (`flow.rebuild_index`, or the first event): reserves and persists
   a monotonic generation before staging; each job bounds raw query input before
   decoding and exports up to 20 games (and 32 KiB) into a content-addressed,
-  immutable `flow.json.part-gG-pN-HASH.json`, rejecting any single row above
-  40 KiB or any projection above Core's 33,554,432-byte cap. The last clean job
+  immutable `flow.json.part-gG-pN-sS-HASH.json`, rejecting any single row above
+  32 KiB or any projection above Core's 33,554,432-byte cap. The last clean job
   publishes all parts as `flow.json` in one atomic write. Up to 20 small games
   need one job and no parts.
 - **One changed game**: reserves a new generation, writes a fresh

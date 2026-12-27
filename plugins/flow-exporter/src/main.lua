@@ -4,7 +4,7 @@
 -- exports one bounded page per job into content-addressed, generation-specific
 -- immutable partitions and publishes only after the last clean page is staged.
 local PAGE_SIZE = 20                  -- caps initial row count per page
-local MAX_PARTITION_BYTES = 40960     -- 40 KiB hard ceiling per staged partition and single row (fits 500k VM steps)
+local MAX_PARTITION_BYTES = 32768     -- 32 KiB hard ceiling per staged partition and single row (fits 500k VM steps)
 local MAX_PAGE_BYTES = 32768          -- 32 KiB multi-row packing target keeps every job well under 500k steps
 local MAX_PAGE_INPUT_BYTES = 65536    -- raw query reply cap checked BEFORE decode
 local MAX_REQUEST = 1000000           -- host lines stop at 1 MiB, envelope included
@@ -62,26 +62,28 @@ local function unescape(chunk)
 end
 
 -- Strictly byte-order-sensitive 64-bit hex digest in pure Lua 5.1 (no bitwise ops).
--- Packs 6 bytes losslessly into each 48-bit word (bijective: every byte position
--- has a unique base-256 weight) and rolls two independent prime-modulus hashes
--- over 24-byte blocks (4 words), staying strictly inside IEEE-754 double's 53-bit mantissa.
+-- Rolls two independent prime-modulus hashes sequentially over every 4-byte
+-- big-endian word (non-commutative, exact inside IEEE-754 double's 53-bit mantissa).
 local function digest16(s)
     local len, byte = #s, string.byte
     local h1 = (2166136261 + len) % 4294967291
     local h2 = (2654435761 + len) % 4294967279
-    local rem = len % 24
+    local rem = len % 16
     local stop = len - rem
-    for i = 1, stop, 24 do
-        local a1, a2, a3, a4, a5, a6,
-              b1, b2, b3, b4, b5, b6,
-              c1, c2, c3, c4, c5, c6,
-              d1, d2, d3, d4, d5, d6 = byte(s, i, i + 23)
-        local w1 = a1 + a2 * 256 + a3 * 65536 + a4 * 16777216 + a5 * 4294967296 + a6 * 1099511627776
-        local w2 = b1 + b2 * 256 + b3 * 65536 + b4 * 16777216 + b5 * 4294967296 + b6 * 1099511627776
-        local w3 = c1 + c2 * 256 + c3 * 65536 + c4 * 16777216 + c5 * 4294967296 + c6 * 1099511627776
-        local w4 = d1 + d2 * 256 + d3 * 65536 + d4 * 16777216 + d5 * 4294967296 + d6 * 1099511627776
-        h1 = (h1 * 65521 + w1 + w2 * 3 + w3 * 5 + w4 * 7 + i) % 4294967291
-        h2 = (h2 * 65519 + w4 + w3 * 3 + w2 * 5 + w1 * 7 + i) % 4294967279
+    for i = 1, stop, 16 do
+        local a1, a2, a3, a4, b1, b2, b3, b4, c1, c2, c3, c4, d1, d2, d3, d4 = byte(s, i, i + 15)
+        local w1 = a1 * 16777216 + a2 * 65536 + a3 * 256 + a4
+        h1 = (h1 * 65521 + w1 + 1) % 4294967291
+        h2 = (h2 * 131071 + w1 + i) % 4294967279
+        local w2 = b1 * 16777216 + b2 * 65536 + b3 * 256 + b4
+        h1 = (h1 * 65521 + w2 + 1) % 4294967291
+        h2 = (h2 * 131071 + w2 + i + 4) % 4294967279
+        local w3 = c1 * 16777216 + c2 * 65536 + c3 * 256 + c4
+        h1 = (h1 * 65521 + w3 + 1) % 4294967291
+        h2 = (h2 * 131071 + w3 + i + 8) % 4294967279
+        local w4 = d1 * 16777216 + d2 * 65536 + d3 * 256 + d4
+        h1 = (h1 * 65521 + w4 + 1) % 4294967291
+        h2 = (h2 * 131071 + w4 + i + 12) % 4294967279
     end
     for i = stop + 1, len do
         local b = byte(s, i)
@@ -371,8 +373,8 @@ local function projected_bytes(stamp, content_bytes, nonempty_shards)
     return #header(stamp) + content_bytes + commas + 2
 end
 
-local function part_path(gen, index, hash)
-    return string.format('%s.part-g%.0f-p%.0f-%s.json', TARGET, gen, index, hash)
+local function part_path(gen, index, part_seq, hash)
+    return string.format('%s.part-g%.0f-p%.0f-s%.0f-%s.json', TARGET, gen, index, part_seq, hash)
 end
 
 local function op_key(kind, gen, detail)
@@ -386,39 +388,42 @@ local function write_file(path, content, key)
     return call('fs.write', options:sub(1, -2) .. ',"content":' .. string.format('%q', content) .. '}')
 end
 
--- Content-addressed staging: two distinct payloads can never collide in path or idempotency_key.
-local function stage(gen, index, page)
+-- Monotonic + content-addressed staging: persisted part_seq + digest16 make
+-- partition path or idempotency_key collisions impossible even under retries.
+local function stage(gen, index, part_seq, page)
     local hash = digest16(page.content)
-    if not write_file(part_path(gen, index, hash), page.content,
-        op_key('part', gen, string.format('%.0f:%s', index, hash))) then
+    if not write_file(part_path(gen, index, part_seq, hash), page.content,
+        op_key('part', gen, string.format('%.0f:%.0f:%s', index, part_seq, hash))) then
         return nil
     end
     return hash
 end
 
--- Each shard is strictly 7 fields: "after:part_gen:part_idx:hash16:games:skipped:bytes ".
-local function shard_entry(after, part_gen, part_idx, hash, games, skipped, bytes)
-    return string.format('%.0f:%.0f:%.0f:%s:%.0f:%.0f:%.0f ', after, part_gen, part_idx, hash, games, skipped, bytes)
+-- Each shard is strictly 8 fields: "after:part_gen:part_idx:part_seq:hash16:games:skipped:bytes ".
+local function shard_entry(after, part_gen, part_idx, part_seq, hash, games, skipped, bytes)
+    return string.format('%.0f:%.0f:%.0f:%.0f:%s:%.0f:%.0f:%.0f ',
+        after, part_gen, part_idx, part_seq, hash, games, skipped, bytes)
 end
 
--- Fail closed on ANY incompatible, malformed, or legacy shard entry (e.g. 6-field entries)
--- or count mismatch so a partial manifest can never silently drop games.
+-- Fail closed on ANY incompatible, malformed, or legacy shard entry or missing/mismatched
+-- manifest.count so a partial or corrupted manifest cleanly triggers a full rebuild.
 local function shard_list(manifest)
     if type(manifest) ~= 'table' or is_array(manifest) or type(manifest.shards) ~= 'string' then return nil end
+    if not integer(manifest.count, 0) then return nil end
     local list = {}
     for token in manifest.shards:gmatch('%S+') do
-        local after, gen, idx, hash, games, skipped, bytes =
-            token:match('^(%d+):(%d+):(%d+):(%x+):(%d+):(%d+):(%d+)$')
+        local after, gen, idx, seq, hash, games, skipped, bytes =
+            token:match('^(%d+):(%d+):(%d+):(%d+):(%x+):(%d+):(%d+):(%d+)$')
         if not after or #hash ~= 16 then return nil end
-        local a, g, i, gm, sk, by = tonumber(after), tonumber(gen), tonumber(idx),
-            tonumber(games), tonumber(skipped), tonumber(bytes)
-        if not (integer(a, 0) and integer(g, 1) and integer(i, 1)
+        local a, g, i, s, gm, sk, by = tonumber(after), tonumber(gen), tonumber(idx),
+            tonumber(seq), tonumber(games), tonumber(skipped), tonumber(bytes)
+        if not (integer(a, 0) and integer(g, 1) and integer(i, 1) and integer(s, 0)
             and integer(gm, 0) and integer(sk, 0) and integer(by, 0)) then
             return nil
         end
-        list[#list + 1] = {after = a, gen = g, idx = i, hash = hash, games = gm, skipped = sk, bytes = by}
+        list[#list + 1] = {after = a, gen = g, idx = i, seq = s, hash = hash, games = gm, skipped = sk, bytes = by}
     end
-    if manifest.count ~= nil and #list ~= manifest.count then return nil end
+    if #list ~= manifest.count then return nil end
     return list
 end
 
@@ -429,7 +434,7 @@ local function publish(gen, pub_seq, stamp, shards, total_games)
     local parts, sig = {}, {stamp, string.format('%.0f', total_games)}
     for _, shard in ipairs(shards) do
         if shard.games > 0 then
-            local path = part_path(shard.gen, shard.idx, shard.hash)
+            local path = part_path(shard.gen, shard.idx, shard.seq, shard.hash)
             parts[#parts + 1] = '{"path":"' .. path .. '"}'
             sig[#sig + 1] = string.format('%s:%.0f:%.0f', path, shard.games, shard.bytes)
         end
@@ -448,9 +453,10 @@ local function load_state()
     if not is_object(reply) then return nil end
     local state = reply.value
     if not is_object(state) or not integer(state.seq, 0) then
-        return {seq = 0, pub_seq = 0, status = 'new'}
+        return {seq = 0, pub_seq = 0, part_seq = 0, status = 'new'}
     end
     if not integer(state.pub_seq, 0) then state.pub_seq = 0 end
+    if not integer(state.part_seq, 0) then state.part_seq = 0 end
     return state
 end
 
@@ -470,6 +476,15 @@ end
 
 local function save_state(state, gen, step)
     return rpc('kv.set', {key = STATE_KEY, value = state, idempotency_key = op_key('state', gen, step)})
+end
+
+-- Persist a strictly monotonic part_seq BEFORE every partition write so even
+-- repeated continuation retries can never collide on a partition path or key.
+local function reserve_part_seq(state, gen)
+    local next_part = (integer(state.part_seq, 0) and state.part_seq or 0) + 1
+    state.part_seq = next_part
+    if not save_state(state, gen, string.format('partseq:%.0f', next_part)) then return nil end
+    return next_part
 end
 
 -- Persist a strictly monotonic pub_seq BEFORE every publication attempt so even
@@ -586,7 +601,7 @@ local function export_page(state, p)
     if projected_bytes(active.stamp, new_bytes, new_nonempty) > MAX_PROJECTION_BYTES then
         return abandon(state, 'projection_too_large')
     end
-    local part_hash = '0000000000000000'
+    local part_seq, part_hash = 0, '0000000000000000'
     if idx == 1 and not page.more then
         local inv2, ts2 = check_invalidated(active)
         if inv2 == nil then return failure(ts2) end
@@ -599,7 +614,7 @@ local function export_page(state, p)
             return abandon(state, 'write_failed')
         end
         active.count = idx
-        active.shards = active.shards .. shard_entry(active.after, active.gen, idx, phash, page.games, page.skipped, page.bytes)
+        active.shards = active.shards .. shard_entry(active.after, active.gen, idx, 0, phash, page.games, page.skipped, page.bytes)
         active.games = active.games + page.games
         active.skipped = active.skipped + page.skipped
         active.bytes = new_bytes
@@ -608,7 +623,9 @@ local function export_page(state, p)
         return commit_active(state, p, pub_seq, phash)
     end
     if page.games > 0 then
-        part_hash = stage(active.gen, idx, page)
+        part_seq = reserve_part_seq(state, active.gen)
+        if not part_seq then return failure('state_failed') end
+        part_hash = stage(active.gen, idx, part_seq, page)
         if not part_hash then return abandon(state, 'write_failed') end
     end
     if not page.more then
@@ -620,7 +637,7 @@ local function export_page(state, p)
         local pub_seq = reserve_pub_seq(state, active.gen)
         if not pub_seq then return failure('state_failed') end
         active.count = idx
-        active.shards = active.shards .. shard_entry(active.after, active.gen, idx, part_hash, page.games, page.skipped, page.bytes)
+        active.shards = active.shards .. shard_entry(active.after, active.gen, idx, part_seq, part_hash, page.games, page.skipped, page.bytes)
         active.games = active.games + page.games
         active.skipped = active.skipped + page.skipped
         active.bytes = new_bytes
@@ -635,14 +652,14 @@ local function export_page(state, p)
         return commit_active(state, p, pub_seq, mhash)
     end
     active.count = idx
-    active.shards = active.shards .. shard_entry(active.after, active.gen, idx, part_hash, page.games, page.skipped, page.bytes)
+    active.shards = active.shards .. shard_entry(active.after, active.gen, idx, part_seq, part_hash, page.games, page.skipped, page.bytes)
     active.games = active.games + page.games
     active.skipped = active.skipped + page.skipped
     active.bytes = new_bytes
     active.nonempty = new_nonempty
     active.limit = page.next_limit
     active.after, active.waiting = page.last, 0
-    if not save_state(state, active.gen, string.format('page:%.0f:%s', idx, part_hash)) then
+    if not save_state(state, active.gen, string.format('page:%.0f:%.0f:%s', idx, part_seq, part_hash)) then
         return abandon(state, 'state_failed')
     end
     if not enqueue(active) then return abandon(state, 'enqueue_failed') end
@@ -675,22 +692,23 @@ local function refresh_game(state, p)
     if projected_bytes(stamp, new_bytes, new_nonempty) > MAX_PROJECTION_BYTES then
         return failure('projection_too_large')
     end
-    -- Persist monotonic generation and pub_seq BEFORE staging any new partition.
+    -- Persist monotonic generation, part_seq, and pub_seq BEFORE staging any new partition.
     local base = state.seq > INVALIDATED_GEN and state.seq or INVALIDATED_GEN
     state.seq = base + 1
+    state.part_seq = (integer(state.part_seq, 0) and state.part_seq or 0) + 1
     state.pub_seq = (integer(state.pub_seq, 0) and state.pub_seq or 0) + 1
-    local gen, pub_seq = state.seq, state.pub_seq
+    local gen, part_seq, pub_seq = state.seq, state.part_seq, state.pub_seq
     state.status = 'refreshing'
     if not save_state(state, gen, 'reserve') then return failure('state_failed') end
     local part_hash = '0000000000000000'
     if page.games > 0 then
-        part_hash = stage(gen, index, page)
+        part_hash = stage(gen, index, part_seq, page)
         if not part_hash then return abandon(state, 'write_failed') end
     end
     local updated = {}
     for i, item in ipairs(shards) do
         if i == index then
-            updated[i] = {after = shard.after, gen = gen, idx = index, hash = part_hash,
+            updated[i] = {after = shard.after, gen = gen, idx = index, seq = part_seq, hash = part_hash,
                 games = page.games, skipped = page.skipped, bytes = page.bytes}
         else
             updated[i] = item
@@ -702,7 +720,7 @@ local function refresh_game(state, p)
     if not mhash then return abandon(state, 'write_failed') end
     local entries = {}
     for i, item in ipairs(updated) do
-        entries[i] = shard_entry(item.after, item.gen, item.idx, item.hash, item.games, item.skipped, item.bytes)
+        entries[i] = shard_entry(item.after, item.gen, item.idx, item.seq, item.hash, item.games, item.skipped, item.bytes)
     end
     state.status = 'ready'
     state.committed = {
