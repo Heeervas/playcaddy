@@ -163,11 +163,11 @@ local function positive_id(v)
         or (type(v) == 'string' and #v > 0)
 end
 
-local function write_ok(res)
+local function write_ok(method, res)
     if res == true then return true end
     if type(res) ~= 'table' or res == null or #res > 0 then return false end
-    if res.error ~= nil or res.ok == false or res.accepted == false or res.imported == false
-        or res.saved == false or res.queued == false then
+    if res.error ~= nil or res.ok == false or res.success == false or res.accepted == false
+        or res.imported == false or res.saved == false or res.stored == false or res.queued == false then
         return false
     end
     if res.status_code ~= nil and (type(res.status_code) ~= 'number' or res.status_code < 200 or res.status_code >= 300) then
@@ -177,9 +177,15 @@ local function write_ok(res)
         return false
     end
     if res.status_code ~= nil or type(res.status) == 'number' then return true end
-    return res.ok == true or res.accepted == true or res.imported == true or res.saved == true or res.queued == true
-        or positive_id(res.id) or positive_id(res.job_id) or positive_id(res.media_id)
-        or positive_id(res.game_id) or positive_id(res.handle)
+    if res.ok == true or res.success == true then return true end
+    if method == 'media.import' then
+        return res.imported == true or res.accepted == true or positive_id(res.media_id) or positive_id(res.id) or positive_id(res.handle)
+    elseif method == 'jobs.enqueue' then
+        return res.queued == true or res.accepted == true or positive_id(res.job_id) or positive_id(res.id)
+    elseif method == 'kv.set' then
+        return res.stored == true or res.saved == true
+    end
+    return false
 end
 
 local function rpc(method, args)
@@ -201,7 +207,7 @@ local function rpc_write(method, args)
     local ok, raw = pcall(host_call, method, encode(args))
     if not ok or type(raw) ~= 'string' then return nil end
     local parsed, result = pcall(decode, raw)
-    if not parsed or not write_ok(result) then return nil end
+    if not parsed or not write_ok(method, result) then return nil end
     return result
 end
 

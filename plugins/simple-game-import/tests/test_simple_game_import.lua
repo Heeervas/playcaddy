@@ -143,9 +143,10 @@ test('truncated and malformed JSON arrays fail without accepting trailing EOF', 
     assert(import('{}', 'json').error == 'expected_json_array')
 end)
 
-test('unescaped raw control bytes inside any JSON string (incl. ignored fields) fail', function()
+test('unescaped raw control bytes and non-RFC JSON whitespace (\\f, \\v) fail', function()
     for _, text in ipairs({'[{"title":"A","extra":"bad\nline"}]', '[{"title":"A","extra":"bad\rline"}]',
-        '[{"title":"A\0B"}]', '[{"title":"A","extra":"tab\there"}]'}) do
+        '[{"title":"A\0B"}]', '[{"title":"A","extra":"tab\there"}]',
+        '[\12{"title":"A"}]', '[{"title":"A"}\11]', '[{"title":"A"},\12{"title":"B"}]'}) do
         assert(import(text, 'json').error == 'malformed_json', text)
     end
 end)
@@ -153,10 +154,10 @@ end)
 test('long lists continue via coherent KV checkpoint and detect same-length file edits', function()
     local titles = {}
     for i = 1, 24 do titles[i] = 'Game ' .. i end
-    titles[22] = 'Game K'
+    titles[15] = 'Game K'
     file = table.concat(titles, '\n') .. '\nGAME 1'
     local result, list, jobs = import(nil, nil, 'games.txt')
-    assert(jobs == 2 and #list == 24 and result.duplicates == 1 and result.rows == 25)
+    assert(jobs == 3 and #list == 24 and result.duplicates == 1 and result.rows == 25)
     assert(calls['jobs.enqueue'][1].idempotency_key ~= calls['jobs.enqueue'][2].idempotency_key)
     -- Continuation payload must NOT carry seen list; must carry 16-hex content digest.
     local cont = calls['jobs.enqueue'][2].payload
@@ -176,7 +177,7 @@ test('retry after failed continuation enqueue resumes from checkpoint without do
     local initial = decode(action_invoke('{"action":"simple-game-import.import","path":"list.txt","request_id":"retry-21"}'))
     assert(initial.ok and #calls['jobs.enqueue'] == 1)
     local job1 = calls['jobs.enqueue'][1]
-    -- Fail the continuation enqueue on page 1 after 20 games are proposed + checkpointed.
+    -- Fail the continuation enqueue on page 1 after 10 games are proposed + checkpointed.
     local fail_once = true
     custom_reply = function(method)
         if method == 'jobs.enqueue' and fail_once then
@@ -185,35 +186,53 @@ test('retry after failed continuation enqueue resumes from checkpoint without do
         end
     end
     local r1 = decode(job_run(encode(job1)))
-    assert(not r1.ok and r1.error == 'enqueue_failed' and #calls['games.propose'] == 20)
-    -- Retry the exact same job1: must resume from checkpoint at title 21 with exact proposed=21, duplicates=0!
+    assert(not r1.ok and r1.error == 'enqueue_failed' and #calls['games.propose'] == 10)
+    -- Retry exact same job1, then drain remaining queued continuations: exact proposed=21, duplicates=0!
     custom_reply = nil
-    local r2 = decode(job_run(encode(job1)))
-    assert(r2.ok and r2.proposed == 21 and r2.duplicates == 0 and #calls['games.propose'] == 21)
+    local next_idx = #calls['jobs.enqueue'] + 1
+    local res = decode(job_run(encode(job1)))
+    while calls['jobs.enqueue'][next_idx] do
+        res = decode(job_run(encode(calls['jobs.enqueue'][next_idx])))
+        next_idx = next_idx + 1
+    end
+    assert(res.ok and res.proposed == 21 and res.duplicates == 0 and #calls['games.propose'] == 21)
     assert(store.last_import.proposed == 21 and store.last_import.duplicates == 0)
 end)
 
-test('Core refusing or returning null/404/contradictory writes is never counted as imported', function()
+test('Core refusing or returning null/404/partial failures on games.propose is reported', function()
     denied = function(method) return method == 'games.propose' end
     assert(import('A\nB', 'lines').error == 'proposal_failed' and store.last_import == nil)
     denied = nil
-    for _, bad_reply in ipairs({'{"status_code":404}', 'null', '{"id":false}',
-        '{"id":0,"accepted":false,"imported":false}', '{"ok":true,"accepted":false}'}) do
+    for _, bad_reply in ipairs({'{"status_code":404}', 'null', '{"id":false}', '{"id":0,"accepted":false,"imported":false}'}) do
         custom_reply = function(method)
             if method == 'games.propose' then return bad_reply end
         end
         assert(import('A\nB', 'lines').error == 'proposal_failed' and store.last_import == nil, bad_reply)
     end
-    custom_reply = function(method)
-        if method == 'kv.set' then return '{"id":false}' end
-    end
-    assert(import('A', 'lines').error == 'state_failed')
     custom_reply = nil
     denied = function(method, p) return method == 'games.propose' and p.name == 'A' end
     local result = import('A\nB', 'lines')
     assert(not result.ok and result.proposed == 1 and result.failed == 1)
     denied = function(method) return method == 'fs.read' end
     assert(import(nil, nil, 'games.csv').error == 'read_failed')
+end)
+
+test('contradictory and wrong-method write replies are rejected; stored=true works on kv.set', function()
+    for _, bad_reply in ipairs({'{"ok":true,"accepted":false}', '{"game_id":7,"success":false}',
+        '{"ok":true,"stored":false}', '{"media_id":7}'}) do
+        custom_reply = function(method)
+            if method == 'games.propose' then return bad_reply end
+        end
+        assert(import('A', 'lines').error == 'proposal_failed' and store.last_import == nil, bad_reply)
+    end
+    custom_reply = function(method)
+        if method == 'kv.set' then return '{"ok":true,"stored":false}' end
+    end
+    assert(import('A', 'lines').error == 'state_failed')
+    custom_reply = function(method, p)
+        if method == 'kv.set' then store[p.key] = p.value return '{"stored":true}' end
+    end
+    assert(import('A', 'lines').ok)
 end)
 
 test('action_invoke and job_run both validate paths, reserved names and continuations before fs.read', function()
@@ -267,7 +286,7 @@ test('mixed CRLF, LF and bare CR line endings import every line without tail res
         lines[i] = 'Mix ' .. i .. sep
     end
     local res, list, jobs = import(table.concat(lines), 'lines')
-    assert(res.ok and res.proposed == 30 and #list == 30 and jobs == 2)
+    assert(res.ok and res.proposed == 30 and #list == 30 and jobs == 3)
 end)
 
 -- Plain Lua has io and no step budget, so it can run the whole suite at once.

@@ -94,16 +94,21 @@ test('unconfirmed, 404, null or failed conversions/writes never succeed', functi
     assert(run_last().error == 'import_failed')
     denied = nil
     for _, bad_reply in ipairs({'{"status_code":404}', 'null', '{"id":false}',
-        '{"id":0,"accepted":false,"imported":false}', '{"ok":true,"imported":false}'}) do
+        '{"id":0,"accepted":false,"imported":false}', '{"ok":true,"imported":false}',
+        '{"game_id":7}', '{"game_id":7,"success":false}', '{"ok":true,"stored":false}'}) do
         custom_reply = function(method)
             if method == 'media.import' then return bad_reply end
         end
         assert(run_last().error == 'import_failed', bad_reply)
     end
     custom_reply = function(method)
-        if method == 'kv.set' then return '{"id":false}' end
+        if method == 'kv.set' then return '{"ok":true,"stored":false}' end
     end
     assert(act('configure', {format = 'png'}).error == 'state_failed')
+    custom_reply = function(method, p)
+        if method == 'kv.set' then store[p.key] = p.value return '{"stored":true}' end
+    end
+    assert(act('configure', {format = 'png'}).ok)
 end)
 
 test('format settings are validated and every change is a new write', function()

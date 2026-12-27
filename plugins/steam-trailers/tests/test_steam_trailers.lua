@@ -160,17 +160,26 @@ test('failed, 404 and null media.import replies are never cached', function()
     end
 end)
 
-test('contradictory media.import and kv.set write replies are rejected and never cached', function()
+test('contradictory media.import replies are rejected and never cached', function()
     for _, bad_reply in ipairs({'{"id":false}', '{"id":0,"accepted":false,"imported":false}', '{"ok":true,"imported":false}'}) do
         refuse = function() return bad_reply end
         assert(run().error == 'import_failed' and store['game:7'] == nil, bad_reply)
     end
-    refuse = nil
-    kv_reply = function() return '{"id":false}' end
-    assert(decode(action_invoke('{"action":"steam-trailers.configure","quality":"max"}')).error == 'state_failed')
 end)
 
-test('malformed Steam replies and non-array data.movies are never cached as answers', function()
+test('wrong-method media.import and stored=false/true on kv.set are enforced', function()
+    for _, bad_reply in ipairs({'{"game_id":7}', '{"game_id":7,"success":false}', '{"ok":true,"stored":false}'}) do
+        refuse = function() return bad_reply end
+        assert(run().error == 'import_failed' and store['game:7'] == nil, bad_reply)
+    end
+    refuse = nil
+    kv_reply = function() return '{"ok":true,"stored":false}' end
+    assert(decode(action_invoke('{"action":"steam-trailers.configure","quality":"max"}')).error == 'state_failed')
+    kv_reply = function(p) store[p.key] = p.value return '{"stored":true}' end
+    assert(decode(action_invoke('{"action":"steam-trailers.configure","quality":"max"}')).ok)
+end)
+
+test('malformed Steam replies, empty object or null data.movies are never cached as answers', function()
     for _, reply in ipairs({
         '{"status_code":200,"body":"null"}',
         '{"status_code":200,"body":"<html>"}',
@@ -178,6 +187,8 @@ test('malformed Steam replies and non-array data.movies are never cached as answ
         respond('{"620":{}}'),
         respond('{"620":{"success":true}}'),
         respond('{"620":{"success":true,"data":{"movies":"bad"}}}'),
+        respond('{"620":{"success":true,"data":{"movies":{}}}}'),
+        respond('{"620":{"success":true,"data":{"movies":null}}}'),
         respond('{"620":{"success":true,"data":{"movies":{"id":77}}}}'),
     }) do
         http = function() return reply end

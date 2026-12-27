@@ -3,6 +3,7 @@ local PLUGIN = 'steam-trailers'
 -- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
 local MAX_JSON = 65536
 local null = {}
+local ARRAY_MT = {}
 local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
 
 local function utf8(n)
@@ -88,6 +89,7 @@ local function decode_at(s, pos, mark)
         if c == '"' then return quoted() end
         if c == '{' or c == '[' then
             local result, close = {}, c == '{' and '}' or ']'
+            if c == '[' then setmetatable(result, ARRAY_MT) end
             pos = pos + 1
             if peek() ~= close then
                 local seen = c == '{' and {}
@@ -99,7 +101,11 @@ local function decode_at(s, pos, mark)
                         seen[key] = true
                         pos = pos + 1
                         local v = value(depth + 1)
-                        if v ~= null then result[key] = v end
+                        if v ~= null then
+                            result[key] = v
+                        elseif key == 'movies' then
+                            result[key] = null
+                        end
                     else
                         -- Keep null array slots so ipairs reaches later elements.
                         result[#result + 1] = value(depth + 1)
@@ -163,11 +169,11 @@ local function positive_id(v)
         or (type(v) == 'string' and #v > 0)
 end
 
-local function write_ok(res)
+local function write_ok(method, res)
     if res == true then return true end
     if type(res) ~= 'table' or res == null or #res > 0 then return false end
-    if res.error ~= nil or res.ok == false or res.accepted == false or res.imported == false
-        or res.saved == false or res.queued == false then
+    if res.error ~= nil or res.ok == false or res.success == false or res.accepted == false
+        or res.imported == false or res.saved == false or res.stored == false or res.queued == false then
         return false
     end
     if res.status_code ~= nil and (type(res.status_code) ~= 'number' or res.status_code < 200 or res.status_code >= 300) then
@@ -177,9 +183,15 @@ local function write_ok(res)
         return false
     end
     if res.status_code ~= nil or type(res.status) == 'number' then return true end
-    return res.ok == true or res.accepted == true or res.imported == true or res.saved == true or res.queued == true
-        or positive_id(res.id) or positive_id(res.job_id) or positive_id(res.media_id)
-        or positive_id(res.game_id) or positive_id(res.handle)
+    if res.ok == true or res.success == true then return true end
+    if method == 'media.import' then
+        return res.imported == true or res.accepted == true or positive_id(res.media_id) or positive_id(res.id) or positive_id(res.handle)
+    elseif method == 'jobs.enqueue' then
+        return res.queued == true or res.accepted == true or positive_id(res.job_id) or positive_id(res.id)
+    elseif method == 'kv.set' then
+        return res.stored == true or res.saved == true
+    end
+    return false
 end
 
 local function rpc(method, args)
@@ -201,7 +213,7 @@ local function rpc_write(method, args)
     local ok, raw = pcall(host_call, method, encode(args))
     if not ok or type(raw) ~= 'string' then return nil end
     local parsed, result = pcall(decode, raw)
-    if not parsed or not write_ok(result) then return nil end
+    if not parsed or not write_ok(method, result) then return nil end
     return result
 end
 
@@ -483,16 +495,6 @@ local function resolve_app(p, id, cached, now_s)
     return app, reason, wait, title
 end
 
-local function is_json_array(t)
-    if type(t) ~= 'table' or t == null then return false end
-    local count = 0
-    for k in pairs(t) do
-        if type(k) ~= 'number' or k < 1 or k % 1 ~= 0 then return false end
-        count = count + 1
-    end
-    return count == #t
-end
-
 local function find_movie(now_s, app)
     local reply, reason, wait = http_json(now_s, STORE .. 'appdetails?appids=' .. app .. '&filters=movies')
     if not reply then return nil, reason, wait end
@@ -500,9 +502,15 @@ local function find_movie(now_s, app)
     if type(entry) ~= 'table' or type(entry.success) ~= 'boolean' then return nil, 'invalid_response' end
     if entry.success == false then return nil, 'not_found' end
     if type(entry.data) ~= 'table' or entry.data == null then return nil, 'invalid_response' end
+    if getmetatable(entry.data) == ARRAY_MT then
+        if #entry.data == 0 then return nil, 'no_trailers' end
+        return nil, 'invalid_response'
+    end
     local list = entry.data.movies
     if list == nil then return nil, 'no_trailers' end
-    if not is_json_array(list) then return nil, 'invalid_response' end
+    if list == null or type(list) ~= 'table' or getmetatable(list) ~= ARRAY_MT then
+        return nil, 'invalid_response'
+    end
     local first
     for _, movie in ipairs(list) do
         if type(movie) == 'table' and valid_id(movie.id) then
@@ -546,7 +554,7 @@ local function import(id, role, movie, urls, height)
                 local reason = transient(status)
                 if reason then return nil, reason end
             end
-            if parsed and write_ok(reply) then
+            if parsed and write_ok('media.import', reply) then
                 return format == 'm3u8' and 'hls' or 'mp4'
             end
         end

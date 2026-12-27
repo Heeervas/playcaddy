@@ -53,7 +53,7 @@ counts, so "C" and "C++" stay separate. The first row wins within a list. That i
 hashes to a compact deterministic `store_game_id`, so importing an edited list updates the
 same games.
 
-Jobs handle up to 20 rows (or 200 scanned records) each, persist a coherent resumable
+Jobs handle up to 10 rows (or 200 scanned records) each, persist a coherent resumable
 checkpoint (`offset`, counters, and compact `seen` digest set) in plugin KV before
 queueing the next page, and bind continuations to a byte-order-sensitive 64-bit content
 digest (`digest16`) of the source file. If a continuation enqueue fails, retrying the job

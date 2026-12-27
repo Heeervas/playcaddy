@@ -100,14 +100,33 @@ test('refused, 404 or null media.import replies are never marked imported', func
     assert(scan().imported == 5)
 end)
 
-test('contradictory write replies (id=false, accepted=false, imported=false) are rejected', function()
-    for _, bad_reply in ipairs({'{"id":false}', '{"id":0,"accepted":false,"imported":false}', '{"ok":true,"imported":false}'}) do
+test('contradictory media.import replies are rejected', function()
+    for _, bad_reply in ipairs({'{"id":false}', '{"id":0,"accepted":false,"imported":false}',
+        '{"ok":true,"imported":false}'}) do
         custom_reply = function(method)
             if method == 'media.import' then return bad_reply end
         end
         local result = scan()
         assert(not result.ok and result.error == 'import_failed' and result.failed == 5 and result.imported == 0, bad_reply)
     end
+end)
+
+test('wrong-method media.import and stored=false/true on kv.set are enforced', function()
+    for _, bad_reply in ipairs({'{"game_id":7}', '{"game_id":7,"success":false}'}) do
+        custom_reply = function(method)
+            if method == 'media.import' then return bad_reply end
+        end
+        local result = scan()
+        assert(not result.ok and result.error == 'import_failed' and result.failed == 5 and result.imported == 0, bad_reply)
+    end
+    custom_reply = function(method)
+        if method == 'kv.set' then return '{"ok":true,"stored":false}' end
+    end
+    assert(scan().error == 'index_failed')
+    custom_reply = function(method, p)
+        if method == 'kv.set' then store[p.key] = p.value return '{"stored":true}' end
+    end
+    assert(scan().ok)
 end)
 
 test('an unreadable or partial folder never erases the index', function()
