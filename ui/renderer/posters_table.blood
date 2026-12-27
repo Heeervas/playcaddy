@@ -1,0 +1,160 @@
+/// The same games as a sortable table.
+namespace playcaddy.renderer
+
+@derive(Copy, Eq)
+priv enum Column { Name, Store, Time, Last, Critic, Completion, Genre }
+
+/// The order the shell can sort by; store, genre and completion have none.
+priv fn column_sort(c: Column) -> Option<playcaddy.model.SortField> {
+    match c {
+        .Name => .Some(.Name),
+        .Time => .Some(.Playtime),
+        .Last => .Some(.LastActivity),
+        .Critic => .Some(.CriticScore),
+        .Store | .Genre | .Completion => .None,
+    }
+}
+
+priv fn column_label(c: Column) -> str {
+    match c {
+        .Name => "Nombre",
+        .Store => "Tienda o consola",
+        .Time => "Tiempo",
+        .Last => "Última vez",
+        .Critic => "Crítica",
+        .Genre => "Género",
+        .Completion => "Estado",
+    }
+}
+
+priv const NAME_MIN: f32 = 240.0
+// Most of his names fit in this; further columns wait until there is room for it.
+priv const NAME_GOOD: f32 = 400.0
+priv const NAME_MAX: f32 = 480.0
+
+/// Columns in reading order with their widths. The least useful leave first as the table narrows,
+/// and the last one takes what is left, so a wide table has no hole in the middle of its rows.
+priv fn table_columns(width: f32) -> Vec<(Column, f32)> {
+    let inner = std.f32.max(NAME_MIN, width - 2.0 * EDGE)
+    let kept: Vec<Column> = []
+    let used: f32 = 0.0
+    for (column, need) in COLUMN_NEEDS {
+        if used + need + (if kept.len() < 2 { NAME_MIN } else { NAME_GOOD }) > inner { break }
+        used += need
+        kept.push(column)
+    }
+    if kept.is_empty() { return [(.Name, inner)] }
+    let spare = inner - used
+    let name = std.f32.floor(std.f32.min(NAME_MAX, if spare < NAME_GOOD { spare } else { NAME_GOOD + (spare - NAME_GOOD) * 0.5 }))
+    let grow = std.f32.min(1.5, (inner - name) / used)
+    let out: Vec<(Column, f32)> = [(.Name, name)]
+    let left = inner - name
+    for column in [Column.Store, Column.Time, Column.Last, Column.Critic, Column.Completion, Column.Genre] {
+        if !kept.contains(column) { continue }
+        for (other, need) in COLUMN_NEEDS {
+            if other == column { out.push((column, std.f32.floor(need * grow))) }
+        }
+        left -= out[out.len() - 1].1
+    }
+    out[out.len() - 1].1 += left
+    out
+}
+
+// Most useful first.
+priv const COLUMN_NEEDS: [(Column, f32); 6] = [(.Time, 96.0), (.Last, 124.0), (.Critic, 84.0), (.Store, 136.0), (.Completion, 128.0), (.Genre, 176.0)]
+
+priv fn draw_table(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, sol: playcaddy.theme_engine.LayoutSolution, mut v: ui.View<RendererMsg>) {
+    let columns = table_columns(sol.grid_width)
+    let (first, end) = posters_window(sol, s.games.len(), s.list_offset)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col("table", ui.Box { w: .Fixed(sol.grid_width), h: .Fill, style: clip }) { v =>
+        table_head(s, t, look, columns, mut v)
+        v.stack("window", ui.Box { h: .Fixed(sol.grid_height) }) { v =>
+            v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * sol.row_pitch - s.list_offset, sticky: .None, count: s.games.len() }) { v =>
+                for i in first..end { table_row(s, t, look, s.games[i], columns, sol.row_pitch, mut v) }
+            }
+            position_mark(s, sol, look, mut v)
+        }
+    }
+}
+
+priv fn table_head(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, columns: Vec<(Column, f32)>, mut v: ui.View<RendererMsg>) {
+    let p = t.palette
+    let c = s.chrome.posters
+    let arrow = v.style(ui.Style { color: .Some(ink_to_ui_color(p.accent)), font: type_font(t, 0.7, FACE_ICONS) })
+    v.col("head", ui.Box { h: .Fixed(TABLE_HEAD) }) { v =>
+        v.row("labels", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(EDGE, 0.0) }) { v =>
+            for (column, width) in columns {
+                let by = column_sort(column)
+                let on = by == .Some(c.sort_by)
+                let key = "head-${column_label(column)}"
+                let over = by.is_some() && v.hover_within(v.scope_id().child(key))
+                let focus = by is .Some(f) && stop_focused(s, .Posters(.Sort(f)))
+                let style = v.style(ui.Style { radius: t.radii.control, border: .Some(ink_to_ui_color(p.focus)), border_w: if focus { 2.0 } else { 0.0 } })
+                v.row(key, ui.Box { w: .Fixed(width), h: .Fixed(TABLE_HEAD - 6.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(CELL, 0.0), style }) { v =>
+                    if by is .Some(f) { v.on_click(.Posters(.Sort(f))) }
+                    v.text("label", column_label(column), if on { look.accent } else if over { look.body } else { look.muted })
+                    if on { v.text("arrow", if c.sort_dir == .Asc { "\u{E70E}" } else { "\u{E70D}" }, arrow) }
+                }
+            }
+        }
+        hair_line(mut v, "rule", look)
+    }
+}
+
+// Text starts this far inside its column.
+priv const CELL: f32 = 8.0
+
+priv fn table_row(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, columns: Vec<(Column, f32)>, pitch: f32, mut v: ui.View<RendererMsg>) {
+    let on = s.nav.selected_id == .Some(g.id)
+    let style = v.style(ui.Style { radius: t.radii.control, bg: if on { .Some(look.pick) } else { .None }, hover_bg: .Some(if on { look.pick_hover } else { look.hover }), pressed_bg: .Some(look.pick_hover) })
+    v.col("game-${g.id}", ui.Box { h: .Fixed(pitch), pad: ui.Insets.xy(EDGE, 1.0) }) { v =>
+        let over = v.hover_within(v.scope_id().child("row"))
+        v.row("row", ui.Box { h: .Fill, align: .Center, style }) { v =>
+            v.on_click(.SelectGame(g.id))
+            v.on_right_click(.Context(g.id))
+            for (column, width) in columns {
+                v.row(column_label(column), ui.Box { w: .Fixed(width), h: .Fill, align: .Center, pad: ui.Insets.xy(CELL, 0.0) }) { v =>
+                    if column == .Name { name_cell(s, t, look, g, width - 2.0 * CELL, over, on, mut v) }
+                    else {
+                        let strong = column == .Critic
+                        let text = one_line(mut v, cell_text(s, g, column), type_font(t, 1.0, if strong { FACE_STRONG } else { ui.FACE_USER }), width - 2.0 * CELL)
+                        v.text("text", text, if strong { look.strong } else if column == .Time && g.effective_playtime_s > 0 { look.body } else { look.muted })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn cell_text(s: RendererState, g: playcaddy.model.GameSummary, column: Column) -> str {
+    let c = s.chrome.posters
+    match column {
+        .Name => g.name.clone(),
+        .Store => origin(s.chrome, g),
+        .Time => if g.effective_playtime_s > 0 { short_duration(g.effective_playtime_s) } else { "" },
+        .Last => relative_date(g.last_activity, c.today),
+        .Critic => if c.cells.get_view(g.id) is .Some(row) && row.critic is .Some(n) { "$n" } else { "" },
+        .Genre => if c.cells.get_view(g.id) is .Some(row) { row.genre.clone() } else { "" },
+        .Completion => if c.cells.get_view(g.id) is .Some(row) { row.completion.clone() } else { "" },
+    }
+}
+
+priv fn name_cell(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, width: f32, over: bool, on: bool, mut v: ui.View<RendererMsg>) {
+    let w = row_thumb(s.chrome.posters.size)
+    let gold = v.style(ui.Style { color: .Some(ink_to_ui_color(t.palette.favorite)), font: type_font(t, 0.95, FACE_ICONS) })
+    thumb(s, t, g, w, std.f32.round(w * 4.0 / 3.0), mut v)
+    v.spacer("gap", .Fixed(12.0), .Fixed(1.0))
+    let action = s.main_action(g)
+    let tail: f32 = if over && action.is_some() { 72.0 } else if over || g.is_favorite { 34.0 } else { 0.0 }
+    let name = one_line(mut v, g.name, type_font(t, 1.0, if on { FACE_STRONG } else { ui.FACE_USER }), width - w - 12.0 - tail)
+    v.text("name", name, if on { look.accent } else { look.body })
+    v.spacer("push", .Fill, .Fixed(1.0))
+    if over {
+        let lit = Look { icon: if g.is_favorite { gold } else { look.icon }, icon_muted: if g.is_favorite { gold } else { look.icon_muted }, ..look }
+        if action is .Some((label, glyph)) { icon_button(mut v, t, look, "play", glyph, label, 34.0, Spot {}, .Posters(.Play(g.id))) }
+        icon_button(mut v, t, lit, "star", if g.is_favorite { ICON_STAR_FILLED } else { ICON_STAR }, if g.is_favorite { "Quitar de favoritos" } else { "Añadir a favoritos" }, 34.0, Spot {}, .Posters(.Star(g.id)))
+    } else if g.is_favorite {
+        v.row("favorite", ui.Box { w: .Fixed(34.0), justify: .Center }) { v => v.text("star", ICON_STAR_FILLED, gold) }
+    }
+}
