@@ -65,7 +65,8 @@ class LiveWorker(unittest.TestCase):
         doc = json.loads(after)
         self.assertEqual(doc["apps"][0], USER_APP)
         self.assertEqual(doc["apps"][1]["detached"], [r'"$(SystemRoot)\explorer.exe" playcaddy://launch/7'])
-        self.assertFalse(self.call("action.invoke", action="sunshine.export", game=GAME)["changed"])
+        result = self.call("action.invoke", action="sunshine.export", game_id=7, name="Arcade", game=None)
+        self.assertFalse(result["changed"])
         self.assertEqual(self.bak.read_bytes(), self.original)
         self.assertEqual(self.action()["label"], "Remove from Sunshine")
         badge = self.call("ui.resolve", slot="game.badges", game=GAME)
@@ -91,9 +92,18 @@ class LiveWorker(unittest.TestCase):
 
     def test_local_path_only(self):
         for path in ["apps.json", "//host/share/apps.json", r"\\server\share\apps.json",
+                     r"\/host/share/apps.json", r"/\host/share/apps.json",
                      str(self.path) + ":stream", str(self.path.parent / "../apps.json"),
                      str(self.path.with_suffix(".txt"))]:
-            self.assertIn("error", self.rpc("initialize", settings={"apps_path": path}))
+            self.assertEqual(self.rpc("initialize", settings={"apps_path": path})["error"]["code"], -32602)
+        for name in ("CONOUT$", "CONIN$", "NUL", "COM1", "AUX.txt", "prn", "lpt²"):
+            with self.subTest(name=name):
+                folder = self.path.parent / name
+                folder.mkdir()
+                candidate = folder / "apps.json"
+                candidate.write_bytes(self.original)
+                reply = self.rpc("initialize", settings={"apps_path": str(candidate)})
+                self.assertEqual(reply["error"]["code"], -32602)
         self.initialize()
         self.assertFalse(self.bak.exists())
 

@@ -7,6 +7,9 @@ The worker creates no UI. Its child receives an argv array, closed stdin and
 no console on Windows. The CLI must support `--no-interactive`, `--api`,
 `--no-manifest-update` and `--no-cloud-sync`. Install/update its manifest
 separately. No command, executable or CLI flags are accepted from a game.
+Use an absolute local path to `ludusavi.exe` in a trusted directory. The worker
+checks the path at initialization and again before each launch, rejecting links,
+reparse points and DOS device names. This does not lock the file against swaps.
 
 ## Build and test
 

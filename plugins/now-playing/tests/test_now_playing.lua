@@ -36,6 +36,27 @@ function test_protocol()
     return true
 end
 
+function test_invalid_input()
+    reset()
+    local raw = '{"event":"game.started","game_id":7,"game":{"id":false,"name":"Game"}}'
+    assert(decode(job_run(raw)).error == 'invalid_game' and not cache and not next(files))
+    for _, value in ipairs({'false', '"bad"', '42'}) do
+        assert(not pcall(initialize, '{"privacy_mode":false,"settings":' .. value .. '}'))
+    end
+    assert(decode(ui_resolve('{"slot":"settings.now-playing"}')).payload.rows[1].value == 'On')
+    return true
+end
+
+function test_plain_title()
+    reset()
+    local title = '> <b>Play</b> JaVaScRiPt: One VbScRiPt: Two DaTa:TeXt/HtMl Three <'
+    assert(decode(job_run(encode({event = 'game.started', game_id = 7, title = title}))).playing)
+    local expected = 'Play One Two Three'
+    assert(files['status.txt'] == expected and decode(files['status.json']).title == expected)
+    assert(cache.recent[1].title == expected)
+    return true
+end
+
 function test_projection()
     reset()
     assert(decode(library_sync(start)).playing)
@@ -62,9 +83,22 @@ function test_privacy()
         assert(files['status.txt'] == '' and not decode(files['status.json']).game_id)
         assert(not encode(cache):find('Secret') and not encode(keys):find('Secret'))
     end
+    return true
+end
+
+function test_private_session()
+    reset()
     initialize('{"settings":{"privacy_mode":false}}')
-    assert(decode(job_run('{"event":"game.started","game_id":8,"hidden":true,"title":"Opt in"}')).playing)
+    local raw = '{"event":"game.started","game_id":8,"session_id":11,"hidden":true,"title":"Opt in"}'
+    assert(decode(job_run(raw)).playing)
     assert(files['status.txt'] == 'Opt in' and #cache.recent == 0)
+    assert(not cache.active and not encode(cache):find('Opt in'))
+    assert(job_run(stop) == 'null')
+    assert(job_run('{"event":"game.session_ended","game_id":8,"session_id":9}') == 'null')
+    assert(files['status.txt'] == 'Opt in' and cache.revision == 1)
+    local ended = decode(job_run('{"event":"game.session_ended","game_id":8,"session_id":11}'))
+    assert(ended.ok and not ended.playing and files['status.txt'] == '')
+    assert(not cache.active_hash and not cache.session and #cache.recent == 0)
     return true
 end
 
@@ -90,8 +124,8 @@ function test_denial()
 end
 
 function run_tests()
-    for _, check in ipairs({test_protocol, test_projection, test_privacy, test_limit, test_denial}) do
-        assert(check())
-    end
-    print('5 now-playing tests passed')
+    local tests = {test_protocol, test_invalid_input, test_plain_title, test_projection,
+        test_privacy, test_private_session, test_limit, test_denial}
+    for _, check in ipairs(tests) do assert(check()) end
+    print(#tests .. ' now-playing tests passed')
 end

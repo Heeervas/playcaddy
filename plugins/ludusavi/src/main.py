@@ -3,18 +3,53 @@
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import threading
 from pathlib import Path
 
 from protocol import RpcError, host_call, parse, remaining, require, serve
 
+DOS_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {
+    prefix + digit for prefix in ("com", "lpt") for digit in "0123456789¹²³"
+}
 MAX_REPORT = 4 * 1024 * 1024
 ACTIONS = {
     "ludusavi.backup": "Backup saves with Ludusavi",
     "ludusavi.preview": "Preview save files",
     "ludusavi.restore": "Restore saves with Ludusavi",
 }
+
+
+def check_cli_path(raw):
+    require(isinstance(raw, str) and raw.isprintable() and not raw.startswith(("//", "\\\\", "/\\", "\\/")),
+            "Invalid CLI path")
+    path = Path(raw)
+    expected = "ludusavi.exe" if os.name == "nt" else "ludusavi"
+    require(path.is_absolute() and path.name.lower() == expected and len(path.drive) <= 2, "Invalid CLI path")
+    require(os.name == "nt" or "\\" not in raw)
+    for part in path.parts[1:]:
+        stem = part.split(".", 1)[0].rstrip(" ").lower()
+        require(stem not in DOS_DEVICES and not part.endswith((".", " ")) and ":" not in part,
+                "Unsafe path component")
+
+    if os.name == "nt":
+        import ctypes
+
+        require(ctypes.windll.kernel32.GetDriveTypeW(path.anchor) in (2, 3), "Local drive required")
+    for component in [*reversed(path.parents), path]:
+        # Windows lstat can follow non-name-surrogate reparse points.
+        if os.name == "nt":
+            attrs = ctypes.windll.kernel32.GetFileAttributesW(str(component))
+            require(attrs != -1 and not attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                    "Missing path or reparse point")
+        try:
+            info = component.lstat()
+        except OSError:
+            raise RpcError(-32602, "Invalid CLI path") from None
+        require(not stat.S_ISLNK(info.st_mode), "Links forbidden")
+        if component == path:
+            require(stat.S_ISREG(info.st_mode), "Expected a regular file")
 
 
 def run_cli(argv, timeout):
@@ -69,18 +104,26 @@ def summarize(report, title):
     return {"bytes": total, "count": len(files)}, files
 
 
-def game_id(p):
-    game = p.get("game", {})
+def game_data(p):
+    game = p.get("game")
+    if game is None:
+        return {}
     require(isinstance(game, dict))
+    return game
+
+
+def game_id(p):
+    game = game_data(p)
     gid = p.get("game_id", game.get("id"))
     require(type(gid) is int and 0 < gid < 2**63 and game.get("id", gid) == gid, "Invalid game")
     return gid
 
 
 def game_title(p, gid):
-    title = p.get("title", p.get("game", {}).get("name", p.get("name")))
-    if "name" in p.get("game", {}):
-        require(title == p["game"]["name"], "Conflicting game titles")
+    game = game_data(p)
+    title = p.get("title", game.get("name", p.get("name")))
+    if "name" in game:
+        require(title == game["name"], "Conflicting game titles")
     if title is None:
         reply = host_call("games.query", game_id=gid, include_hidden=True, hide_secondary_duplicates=False)
         require(isinstance(reply, dict) and isinstance(reply.get("games"), list))
@@ -109,10 +152,7 @@ class Ludusavi:
         auto = settings.get("auto_backup", True)
         require(type(auto) is bool)
         if path is not None:
-            require(isinstance(path, str) and Path(path).is_absolute()
-                    and not path.startswith(("//", "\\\\")) and ".." not in Path(path).parts
-                    and Path(path).name.lower() == ("ludusavi.exe" if os.name == "nt" else "ludusavi")
-                    and Path(path).is_file() and not Path(path).is_symlink(), "Invalid CLI path")
+            check_cli_path(path)
         self.cli, self.auto = path, auto
 
     def library_sync(self, p):
@@ -151,6 +191,7 @@ class Ludusavi:
                 "--no-cloud-sync", flag, "--", title]
         progress(p, gid, 0, action)
         try:
+            check_cli_path(self.cli)
             report = run_cli(argv, remaining(p.get("deadline_ms")))
             summary, files = summarize(report, title)
         except RpcError:

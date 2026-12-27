@@ -165,7 +165,13 @@ end
 
 local function title_for(name)
     if type(name) ~= 'string' or #name > 256 then return nil end
-    local clean = name:gsub('%c', ' '):gsub(' +', ' '):gsub('^ ', ''):gsub(' $', '')
+    local clean = name:gsub('<[^<>]*>', ''):gsub('[<>%c]', ' ')
+    if clean:find(':', 1, true) then
+        clean = clean:gsub('[Jj][Aa][Vv][Aa][Ss][Cc][Rr][Ii][Pp][Tt]:', ' ')
+        clean = clean:gsub('[Vv][Bb][Ss][Cc][Rr][Ii][Pp][Tt]:', ' ')
+        clean = clean:gsub('[Dd][Aa][Tt][Aa]:[Tt][Ee][Xx][Tt]/[Hh][Tt][Mm][Ll]', ' ')
+    end
+    clean = clean:gsub(' +', ' '):gsub('^ ', ''):gsub(' $', '')
     if clean ~= '' then return clean end
 end
 
@@ -196,7 +202,7 @@ local function update(raw)
     local game = p.game or {}
     if type(game) ~= 'table' then return failure('invalid_game') end
     local id = p.game_id or game.id
-    if not valid_id(id) or (game.id and game.id ~= id) then return failure('invalid_game') end
+    if not valid_id(id) or (game.id ~= nil and game.id ~= id) then return failure('invalid_game') end
     local session = p.session_id
     if session ~= nil and not valid_id(session) and
         (type(session) ~= 'string' or #session > 128) then return failure('invalid_session') end
@@ -212,16 +218,22 @@ local function update(raw)
     if type(reply) ~= 'table' then return failure('read_failed') end
     local before = reply.value or {}
     if type(before) ~= 'table' or type(before.recent or {}) ~= 'table' then return failure('invalid_cache') end
-    if not start and before.active and (before.active ~= id or
-        (before.session and token and before.session ~= token)) then return 'null' end
+    local active_hash = digest(encode(id))
+    if not start then
+        -- Older public projections have only the raw active ID.
+        if before.active and before.active ~= id then return 'null' end
+        if before.active_hash and before.active_hash ~= active_hash then return 'null' end
+        if before.session and token and before.session ~= token then return 'null' end
+    end
 
     local rev = before.revision or 0
     if rev ~= 0 and not valid_id(rev) then return failure('invalid_cache') end
     local status = {playing = false}
     if title then status = {playing = true, game_id = id, title = title} end
     local state = {revision = rev + 1}
-    if title and not private then
-        state.active = id
+    if title then
+        if not private then state.active = id end
+        state.active_hash = active_hash
         state.session = token
     end
     state.recent = recent(before.recent or {}, id, not private and title, start or private)
@@ -237,7 +249,9 @@ end
 
 function initialize(raw)
     local p = decode(raw or '{}')
-    privacy = (p.settings or p).privacy_mode ~= false
+    local settings = p.settings == nil and p or p.settings
+    assert(type(settings) == 'table')
+    privacy = settings.privacy_mode ~= false
     return '{"protocol":1}'
 end
 function shutdown() return '{"ok":true}' end

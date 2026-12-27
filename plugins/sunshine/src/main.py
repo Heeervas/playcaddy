@@ -9,6 +9,9 @@ from pathlib import Path
 
 from protocol import RpcError, parse, remaining, require, serve
 
+DOS_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {
+    prefix + digit for prefix in ("com", "lpt") for digit in "0123456789¹²³"
+}
 MAX_BYTES = 8 * 1024 * 1024
 OWNER = "playcaddy-game-id"
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -32,13 +35,15 @@ def check_local(path):
 
 
 def configured_path(raw):
-    require(isinstance(raw, str) and raw.isprintable() and not raw.startswith(("//", "\\\\")),
+    require(isinstance(raw, str) and raw.isprintable() and not raw.startswith(("//", "\\\\", "/\\", "\\/")),
             "Expected absolute local apps.json path")
     path = Path(raw)
     require(path.is_absolute() and path.name.lower() == "apps.json" and len(path.drive) <= 2)
     require(os.name == "nt" or "\\" not in raw)
     for part in path.parts[1:]:
-        require(not part.endswith((".", " ")) and ":" not in part, "Unsafe path component")
+        stem = part.split(".", 1)[0].rstrip(" ").lower()
+        require(stem not in DOS_DEVICES and not part.endswith((".", " ")) and ":" not in part,
+                "Unsafe path component")
     check_local(path)
     return path
 
@@ -98,9 +103,16 @@ def identifier(value):
     return value
 
 
-def game_id(p):
-    game = p.get("game", p)
+def game_data(p):
+    game = p.get("game")
+    if game is None:
+        return p
     require(isinstance(game, dict))
+    return game
+
+
+def game_id(p):
+    game = game_data(p)
     gid = identifier(p.get("game_id", game.get("id")))
     require(identifier(game.get("id", gid)) == gid, "Conflicting game IDs")
     return gid
@@ -108,7 +120,7 @@ def game_id(p):
 
 def app_for(p):
     gid = game_id(p)
-    title = p.get("game", p).get("name") or p.get("title")
+    title = game_data(p).get("name") or p.get("title")
     require(isinstance(title, str) and title.isprintable() and 0 < len(title.strip()) <= 256,
             "Invalid game name")
     # Sunshine expands $(ENV) even in display names. $$ represents a literal dollar.
