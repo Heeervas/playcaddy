@@ -96,11 +96,29 @@ uint64_t pc_gui_pad(void)
     return 0;
 }
 
-// Memory only this process holds, for the photo tool's log.
-uint64_t pc_gui_private_kb(void)
+// Kilobytes for the photo tool's log: 0 private working set (the figure the project promises),
+// 1 private commit, 2 what the heap keeps from Windows, 3 what the app really has in it.
+uint64_t pc_gui_memory_kb(uint32_t what)
 {
-    PROCESS_MEMORY_COUNTERS_EX counters = {0};
-    counters.cb = sizeof(counters);
-    if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters))) return 0;
-    return counters.PrivateUsage / 1024;
+    if (what >= 2) {
+        HEAP_SUMMARY heap = {0};
+        heap.cb = sizeof(heap);
+        if (!HeapSummary(GetProcessHeap(), 0, &heap)) return 0;
+        return (what == 2 ? heap.cbCommitted : heap.cbAllocated) / 1024;
+    }
+    // PROCESS_MEMORY_COUNTERS_EX2, spelled out because older SDKs lack it.
+    struct { PROCESS_MEMORY_COUNTERS_EX base; SIZE_T private_set; ULONG64 shared_commit; } counters = {0};
+    counters.base.cb = sizeof(counters);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters)))
+        return (what == 0 ? counters.private_set : counters.base.PrivateUsage) / 1024;
+    counters.base.cb = sizeof(counters.base);
+    if (what == 0 || !GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters.base))) return 0;
+    return counters.base.PrivateUsage / 1024;
+}
+
+// Hands the free pages of every heap back to Windows.
+int32_t pc_gui_give_back(void)
+{
+    HEAP_OPTIMIZE_RESOURCES_INFORMATION info = { HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0 };
+    return HeapSetInformation(NULL, HeapOptimizeResources, &info, sizeof(info));
 }
