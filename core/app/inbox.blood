@@ -67,6 +67,10 @@ priv fn deliver(mut app: AppRuntime, path: str, wire: str) needs { std.sys.Fs, s
     }
     let prefix_len: u64 = if wire.starts_with("on:") { 3 } else if wire.starts_with("off:") { 4 } else { 0 }
     let action = parse_deep_link(wire[prefix_len..])
+    if action is .Invalid(_) || (prefix_len != 0 && !(action is .ToggleFavorite(_))) {
+        quarantine(path)?
+        return
+    }
     if prefix_len == 0 && action is .LaunchGame(_) | .AuthCallback { .. } {
         let stamp = std.sys.Fs.lstat(path)?.modified.ns
         // At-most-once: consume before dispatch, including on Busy or failure.
@@ -109,12 +113,24 @@ priv fn deliver_persistent(mut app: AppRuntime, path: str, wire: str, action: pl
     handle_deep_link(mut app, action)?
 }
 
+// Keep the last bad delivery for each reusable queue position. Never log
+// callback contents or quarantine a valid operation after a transient DB error.
+priv fn quarantine(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    std.sys.Fs.rename(path, "$path.corrupt") catch { _ => fail AppError.Inbox }
+    std.sys.Stdio.eprintln("Quarantined unreadable or malformed PlayCaddy handoff.")
+}
+
 priv fn drain(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, GameHost } fails { AppError } {
     let dir = inbox(app.root) catch { _ => fail AppError.Inbox }
     let ids = pending(dir) catch { _ => fail AppError.Inbox }
     for i in 0..std.num.min(ids.len(), 32u64) {
         let path = std.path.join(dir, "${ids[i]}.uri")
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 8196) catch { _ => fail AppError.Inbox }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 8196) catch {
+            std.sys.IoError { .. } => {
+                quarantine(path)?
+                continue
+            }
+        }
         let wire = bytes.to_str() ?? ""
         deliver(mut app, path, wire) catch { std.sys.IoError { .. } => fail AppError.Inbox, _ => ? }
     }

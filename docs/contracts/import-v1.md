@@ -1,4 +1,6 @@
-# Migration & Media Import Contract v1
+# Migration & Media Import Contract — Frozen v1
+
+**Frozen v1** following Wave 1–6 implementation verification. The read-only migration, media ownership and reconciliation rules below remain binding.
 
 ## 1. Pipeline (One-Way, Read-Only on Playnite Source)
 `Snapshot (closed Playnite or verified copy) → Extract (17 LiteDB DBs + ExtensionsData) → Normalize (Import v1 JSONL) → Stage (fresh SQLite + owned media root) → Reconcile → Atomic Publish`

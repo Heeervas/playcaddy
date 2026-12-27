@@ -1,0 +1,145 @@
+namespace playcaddy.gui
+
+priv fn shell_fixture() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let state = art_fixture()?
+    state.games.truncate(4)
+    state.games[1].name = "Alpha"
+    state.game_microtrailers.insert(3, "preview.mp4")
+    let live = bootstrap(move state, .EnUs, playcaddy.locales.LocaleCatalog.parse("", "")?)?
+    navigate(mut live, .Desktop, .Some(3), false, 0)
+    live
+}
+
+test "live F11, deep link and Quick Menu preserve identity and cancel the single preview" {
+    let live = shell_fixture()?
+    assert live.desktop.theme.meta.id == "customnovax" && live.full.theme.meta.id == "aniki-remake"
+    assert live.state.games[live.state.nav.selected_index].id == 3
+    window_key(mut live, .F(11), ui.Mods {}, false, 0)
+    window_key(mut live, .F(11), ui.Mods {}, true, 1)
+    collect_intents(mut live, 0)
+    assert live.pending.len() == 1 && live.pending[0] is .Link(.OpenFullscreen("3"))
+    navigate(mut live, .Fullscreen, .Some(3), false, 10)
+    assert live.full.focused_game_id() == .Some(3) && live.state.nav.selected_id == .Some(3)
+    live.full.tick(10_000)
+    collect_intents(mut live, 10_000_000_000)
+    assert live.state.microtrailer.active_game_id == .Some(3)
+    key_press(mut live, .Char('d'), ui.Mods { cmd: true }, 10_001)
+    assert live.full.screen == .QuickMenu && active_panel(live).is_some()
+    key_press(mut live, .Enter, ui.Mods {}, 10_002)
+    collect_intents(mut live, 10_002_000_000)
+    assert live.pending[1] is .Mode(.Desktop)
+    assert live.state.microtrailer.active_game_id.is_none()
+    navigate(mut live, .Desktop, .None, false, 10_003)
+    assert live.desktop.focused_game() == .Some(3) && !live.full.mode_active
+    navigate(mut live, .Desktop, .Some(2), true, 10_004)
+    assert live.state.nav.zone == .Details && live.desktop.focused_game() == .Some(2)
+}
+
+test "live editor and settings change the resolved desktop without launching behind the panel" {
+    let live = shell_fixture()?
+    let ctrl = ui.Mods { cmd: true }
+    key_press(mut live, .Char('t'), ctrl, 1)
+    let original = live.state.editor.current().palette.background
+    key_press(mut live, .Right, ui.Mods {}, 2)
+    assert live.state.editor.current().palette.background != original
+    key_press(mut live, .Char('z'), ctrl, 3)
+    assert live.state.editor.current().palette.background == original
+    key_press(mut live, .Char(','), ctrl, 4)
+    key_press(mut live, .Enter, ui.Mods {}, 5)
+    assert live.settings.saved().reduced_motion && !live.desktop.theme.effects.motion
+    key_press(mut live, .Escape, ui.Mods {}, 6)
+    collect_intents(mut live, 6_000_000)
+    assert live.desktop.overlay.is_none() && live.pending.is_empty()
+    assert live.state.nav.selected_id == .Some(3)
+    key_press(mut live, .Enter, ui.Mods {}, 7)
+    key_press(mut live, .Char('f'), ui.Mods {}, 8)
+    collect_intents(mut live, 8_000_000)
+    assert live.pending[0] is .Link(.LaunchGame("3")) && live.pending[1] is .Link(.ToggleFavorite("3"))
+}
+
+test "live filtered rows follow shell order and fullscreen can reopen an excluded game" {
+    let live = shell_fixture()?
+    key_press(mut live, .Char('f'), ui.Mods { cmd: true }, 1)
+    key_press(mut live, .Char('a'), ui.Mods {}, 2)
+    key_press(mut live, .Char('l'), ui.Mods {}, 3)
+    key_press(mut live, .Enter, ui.Mods {}, 4)
+    assert live.state.games.len() == 1 && live.state.games[0].id == 2
+    navigate(mut live, .Fullscreen, .Some(4), false, 5)
+    assert live.full.focused_game_id() == .Some(4)
+    key_press(mut live, .Char('j'), ui.Mods { ctrl: true }, 6)
+    assert live.state.nav.activity_open
+    key_press(mut live, .Escape, ui.Mods {}, 7)
+    playing_changed(mut live, .Some(4), 8)
+    key_press(mut live, .Enter, ui.Mods {}, 9)
+    collect_intents(mut live, 9_000_000)
+    assert live.resume && live.pending.is_empty() && live.audio.cue.is_none() && live.audio.ost_gain == 0.0
+    navigate(mut live, .Desktop, .None, false, 10)
+    assert live.desktop.focused_game() == .Some(4) && live.state.games.len() == 4
+}
+
+@tag("gui_native")
+test "composed headless scene presents both live panels and fullscreen quick menu" {
+    provide { ui.WindowHost } {
+        let live = shell_fixture()?
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let text = ui.OutlineText { advance: 8.5 }
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(2048, 820.0, 620.0)
+        scene.input_with(mut live, .Tick(0), draw_live, live_message)
+        for key in [ui.KeyIn.Char('t'), ui.KeyIn.Char(',')] {
+            key_press(mut live, key, ui.Mods { cmd: true }, 0)
+            present_live(mut live, mut scene, mut sh, text, 1, 0.01)
+        }
+        navigate(mut live, .Fullscreen, .Some(3), false, 1)
+        key_press(mut live, .Char('d'), ui.Mods { cmd: true }, 2)
+        present_live(mut live, mut scene, mut sh, text, 3, 0.01)
+        assert live.state.frame.frames_presented == 3
+    }
+}
+
+@tag("gui_native")
+test "window service round trips a runtime, deep link selection and passive activity" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-service")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup {}, "ui/locales")?
+        app.games = shell_fixture()?.state.games
+        let work = std.sync.Channel.new<Work>(4)
+        let updates = std.sync.Channel.new<Update>(10)
+        let bridge = Shared.new_mutex(Bridge {})
+        defer std.sync.Channel.release(move work)
+        defer Shared.release_mutex(move bridge)
+        let _ = work.send(.Begin(Box.new(move app)))
+        let _ = work.send(.Link(.OpenFullscreen("2")))
+        let _ = work.send(.Finish)
+        work.close()
+        scope {
+            let task = fork {
+                provide { ProcessBridge(bridge.share()) } { serve_windows(work, updates) }
+            }
+            std.tasks.Task.join_ok(move task)
+        }
+        assert updates.try_recv() is .Ok(.Activity { .. })
+        assert updates.try_recv() is .Ok(.Navigate { mode: .Fullscreen, id: .Some(2), details: false })
+        let events = std.sync.Channel.into_vec(move updates)
+        let .Some(.Finished(session)) = events.get_view(events.len() - 1) else { fail NotFound {} }
+        assert session.view().theme.meta.mode == .Fullscreen && session.view().selection.is_none()
+    }
+}
+
+test "Quick Menu queues a navigation cue, silences on blur and quits only on explicit confirm" {
+    let live = shell_fixture()?
+    navigate(mut live, .Fullscreen, .Some(1), false, 1)
+    key_press(mut live, .Char('d'), ui.Mods { cmd: true }, 2)
+    key_press(mut live, .Up, ui.Mods {}, 3)
+    collect_intents(mut live, 3_000_000)
+    assert live.audio.cue.is_some() && live.full.quick_menu_model().selected_item == .Quit
+    live.audio.silence = false
+    live.full.set_window_focused(false, 4)
+    collect_intents(mut live, 4_000_000)
+    assert live.audio.silence && live.audio.cue.is_none() && live.audio.ost_gain == 0.0 && !live.quit
+    live.full.set_window_focused(true, 5)
+    key_press(mut live, .Enter, ui.Mods {}, 6)
+    collect_intents(mut live, 6_000_000)
+    assert live.quit
+}

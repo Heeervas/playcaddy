@@ -1,0 +1,213 @@
+namespace playcaddy.gui
+
+// Never repeat launch, favorite, quit or mode toggles on a held key.
+priv fn window_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, repeated: bool, now: u64) {
+    if repeated && !(key is .Up | .Down | .Left | .Right | .PageUp | .PageDown | .Backspace) { return }
+    key_press(mut live, key, mods, now)
+}
+
+priv fn run_window(mut live: Live, mut sh: ui.Window, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>,
+    bridge: Shared<Mutex<Bridge>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
+    defer silence()
+    let vp = live.state.last_viewport
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(2048, vp.width, vp.height)
+    let text = ui.OutlineText { advance: 8.5 }
+    let events = Vec.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let previous = std.perf.now_ns()
+    scene.input_with(mut live, .Tick(previous), draw_live, live_message)
+    while !live.quit {
+        let wait: u64 = if live.state.frame.should_present() { 0 }
+            else if live.loading || live.state.frame.wants_timer_wake() || live.full.microtrailer.phase is .Armed { .. } { 7 }
+            else { 40 }
+        let n = sh.poll_window(wait, mut events[..], mut scene, text)
+        let now = std.perf.now_ns()
+        let ms = now / 1_000_000
+        answer_process(bridge)
+        while updates.try_recv() is .Ok(update) { receive(mut live, update, mut sh, ms) }
+        for i in 0..n {
+            let event = events[i]
+            if event.kind == ui.engine.EV_BLUR || event.kind == ui.engine.EV_FOCUS {
+                live.focused = event.kind == ui.engine.EV_FOCUS
+                live.full.set_window_focused(live.focused && fullscreen(live), ms)
+            }
+            if (event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT)
+                && event.input(0.0, 0.0) is .Some(.Key { key, mods }) {
+                if live.pending.len() < 64 {
+                    window_key(mut live, key, mods, (event.mods & ui.engine.MOD_REPEAT) != 0, ms)
+                    collect_intents(mut live, now)
+                }
+                continue
+            }
+            if !sh.route_event_with(event, mut scene, mut live, draw_live, live_message) { live.quit = true }
+        }
+        if fullscreen(live) { live.full.tick(ms) }
+        collect_intents(mut live, now)
+        flush_commands(mut live, work)
+        if live.quit { break }
+        flush_media(mut live)
+        let size = scene.vp()
+        let viewport = playcaddy.theme_engine.Viewport { width: size.w, height: size.h }
+        if viewport != live.state.last_viewport {
+            live.state.sync_viewport(viewport)
+            live.desktop.resize(viewport)
+            live.full.resize(viewport)
+            project(mut live)
+        }
+        request_art(mut live, work, now)
+        let dt = std.f32.min(0.1, (now - previous).to_f32() / 1_000_000_000.0)
+        previous = now
+        present_live(mut live, mut scene, mut sh, text, now, dt)
+    }
+}
+
+// Preserve FIFO on backpressure, including an optimistic favorite or a
+// Quick Menu exit that already deactivated the fullscreen shell.
+priv fn flush_commands(mut live: Live, work: std.sync.Channel<Work>) {
+    live.pending.reverse()
+    while (try live.pending.pop()).ok() is .Some(command) {
+        if work.try_send(move command) is .Err(.Full(item)) {
+            live.pending.push(move item)
+            break
+        }
+    }
+    live.pending.reverse()
+}
+
+priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) needs { ui.WindowHost } {
+    match update {
+        .Playing(id) => playing_changed(mut live, id, now),
+        .Navigate { mode, id, details } => {
+            if mode != live.state.editor.current().meta.mode { sh.core.toggle_fullscreen() }
+            navigate(mut live, mode, id, details, now)
+        },
+        .Row(row) => update_row(mut live, row),
+        .Activity { drawer, items } => {
+            let badge = live.desktop.activity.header().badge()
+            let opened = live.full.activity.is_open()
+            let tab = live.full.activity_overlay_model().selected_tab
+            live.full.activity = drawer.clone()
+            live.full.activity.user_select(tab)
+            if opened { live.full.activity.user_toggle() }
+            live.desktop.activity = drawer.clone()
+            if badge != live.desktop.activity.header().badge() { live.state.frame.mark_dirty() }
+            if live.desktop.nav.activity_open { live.desktop.activity.user_toggle() }
+            if items != live.activity {
+                live.activity = items.clone()
+                if live.state.nav.activity_open { project(mut live) }
+            }
+        },
+        .Overrides { mode, tokens } => {
+            if mode == .Desktop {
+                live.editor = playcaddy.theme_editor.VisualThemeEditor.new(live.base, tokens, live.settings.saved().display_constraints())
+            } else { live.console_tokens = tokens.clone() }
+            if mode == live.state.editor.current().meta.mode {
+                set_profile(mut live, mode)
+                project(mut live)
+            }
+        },
+        .Cover { id, pixels } => {
+            live.loading = false
+            upload_cover(mut live.state, mut live.art, id, pixels, mut sh, now * 1_000_000)
+        },
+        .Backdrop { id, image } => {
+            live.loading = false
+            if image is .Some(prepared) { live.state.backdrop.stage_preblurred_rgba(prepared.clone()) }
+            else { let _ = live.state.game_backdrops.remove(id) }
+        },
+        .Problem(e) => {
+            live.message = "PlayCaddy: $e"
+            live.state.frame.mark_dirty()
+        },
+        .Finished(_) => {},
+    }
+}
+
+priv fn live_message(mut live: Live, move msg: playcaddy.renderer.RendererMsg,
+    move cmds: ui.Cmds<playcaddy.renderer.RendererMsg>) -> ui.Cmds<playcaddy.renderer.RendererMsg> {
+    if !live.focused { return cmds }
+    if msg is .ToggleFullscreen {
+        key_press(mut live, .F(11), ui.Mods {}, std.perf.now_ns() / 1_000_000)
+    } else if msg is .ToggleActivityDrawer {
+        key_press(mut live, .Char('j'), ui.Mods { ctrl: true }, std.perf.now_ns() / 1_000_000)
+    } else if msg is .ToggleDetails {
+        key_press(mut live, .Char('d'), ui.Mods { ctrl: true }, std.perf.now_ns() / 1_000_000)
+    } else if msg is .Nav(.Back) {
+        key_press(mut live, .Escape, ui.Mods {}, std.perf.now_ns() / 1_000_000)
+    } else if msg is .SelectGame(id) {
+        if fullscreen(live) {
+            if live.full.screen == .LibraryStrip && live.full.accepts_input() && !live.full.activity.is_open() {
+                let _ = live.full.nav.select_id(id)
+            }
+        } else if live.desktop.overlay.is_none() {
+            let _ = live.desktop.select_game(id)
+        }
+        project(mut live)
+    } else if msg is .InvokePluginAction { plugin_id, action_id } {
+        if live.desktop.overlay.is_none() && !fullscreen(live) {
+            live.pending.push(.Invoke { plugin: plugin_id.clone(), action: action_id.clone(), game: live.state.nav.selected_id })
+        }
+    } else if msg is .HoverGame(_) {
+        return playcaddy.renderer.handle_msg(mut live.state, move msg, move cmds)
+    }
+    cmds
+}
+
+// Same native scene, texture cache, timing and idle contract as the benchmark.
+// Live uses a composed draw callback and the shell's single preview timer.
+priv fn present_live(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>, mut sh: ui.Window,
+    text: ui.OutlineText, now: u64, dt: f32) needs { ui.WindowHost } {
+    let start = std.perf.now_ns()
+    if live.state.window_theme_dirty {
+        playcaddy.renderer.apply_window_theme(mut sh, live.state.editor.current())
+        live.state.window_theme_dirty = false
+    }
+    let selected = live.state.nav.selected_id
+    let path = if selected is .Some(id) { live.state.game_backdrops.lookup(id) ?? "" } else { "" }
+    let blur = live.state.editor.current().surfaces.backdrop_blur
+    if live.state.backdrop.commit_staged(selected, path, blur, mut sh) { live.state.frame.mark_dirty() }
+    if live.state.backdrop.clear_if_mismatched(selected, path, blur, mut sh) { live.state.frame.mark_dirty() }
+    if live.state.microtrailer.sync_gpu(mut sh) { live.state.frame.mark_dirty() }
+    let _ = live.state.tick_animations(now, dt)
+    if !live.state.frame.should_present() && !scene.wants_frame() {
+        live.state.frame.record_idle_skip()
+        return
+    }
+    scene.invalidate()
+    let kind = scene.step_with(live, mut sh, text, draw_live)
+    if kind is .Idle {
+        live.state.frame.dirty = false
+        live.state.frame.record_idle_skip()
+    } else {
+        let _ = sh.present(mut scene, kind, live.state.frame.wants_timer_wake() || scene.wants_frame())
+        live.state.frame.record_presented((std.perf.now_ns() - start) / 1000)
+    }
+}
+
+priv extern service Feedback {
+    fn route_f11(host: u64) -> u32 = "pc_gui_route_f11";
+    fn cue(bytes: [u8]) -> i32 = "pc_gui_cue";
+    fn yield_window() -> i32 = "pc_gui_yield";
+}
+
+priv fn silence() needs { Feedback } {
+    if std.os.target() is .Windows { let _ = Feedback.cue(b"") }
+}
+
+priv fn flush_media(mut live: Live) needs { Feedback } {
+    if live.resume {
+        live.resume = false
+        if std.os.target() is .Windows {
+            if Feedback.yield_window() == 0 { live.message = "Unable to yield window" }
+        }
+    }
+    if live.audio.silence {
+        silence()
+        live.audio.silence = false
+    }
+    let .Some((kind, gain)) = std.mem.take(mut live.audio.cue) else { return }
+    if std.os.target() is .Windows && fullscreen(live) && live.full.accepts_input() {
+        let cue = playcaddy.fullscreen.synthesize_sfx_default(kind, gain)
+        let wav = audio.encode_wav_i16(cue) ?? []
+        if wav.is_empty() || Feedback.cue(wav) == 0 { live.message = "Sound unavailable" }
+    }
+}
