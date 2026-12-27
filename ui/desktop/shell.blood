@@ -61,6 +61,8 @@ pub struct DesktopShell {
     /// The game the user last chose. A search may filter it out; clearing the search brings it back.
     priv chosen_id: Option<i64>,
     priv details: Option<GameDetails>,
+    /// The library changed after `details` were loaded. They stay on screen until fresh ones arrive.
+    priv details_stale: bool,
     priv last_filter: DesktopFilter,
     priv intents: Vec<DesktopIntent>,
 }
@@ -120,6 +122,7 @@ pub fn DesktopShell.new(
         at_home: true,
         chosen_id: .None,
         details: .None,
+        details_stale: false,
         last_filter: move filter,
         intents: [],
     }
@@ -183,10 +186,20 @@ pub fn DesktopShell.details_model(s: DesktopShell) -> Option<DetailsPaneModel> {
     .Some(build_details(game, badge, s.details, s.playing_game_id == .Some(id), s.theme, s.labels))
 }
 
-/// The focused game when its details are not loaded yet; the host loads them and calls `set_details`.
+/// The focused game when its details are not loaded yet or are out of date; the host loads them and
+/// calls `set_details`. Ask again after every selection or library change.
 pub fn DesktopShell.wanted_details(s: DesktopShell) -> Option<i64> {
     let focused = s.focused_game()
-    if s.details is .Some(loaded) && focused == .Some(loaded.record.id) { .None } else { focused }
+    if focused is .Some(id) && s.current_record(id).is_some() { .None } else { focused }
+}
+
+/// The game's loaded record, unless the library changed since.
+priv fn DesktopShell.current_record(s: DesktopShell, game_id: i64) -> Option<view playcaddy.model.GameRecord> {
+    if s.details is .Some(loaded) && !s.details_stale && loaded.record.id == game_id {
+        .Some(loaded.record)
+    } else {
+        .None
+    }
 }
 
 /// A grid or shelf cover. The renderer owns hover and the springs.
@@ -250,13 +263,18 @@ pub fn DesktopShell.effective_filter(s: DesktopShell) -> DesktopFilter {
 /// Replaces the whole snapshot, for example after a sync. Selection, scroll and zone stay.
 pub fn DesktopShell.set_library(mut s: DesktopShell, move library: DesktopLibrary) {
     s.library = move library
+    s.details_stale = true
     s.after_library_change()
 }
 
 /// Applies one changed game. Returns false when the snapshot does not have it.
 pub fn DesktopShell.update_game(mut s: DesktopShell, move game: DesktopGame) -> bool {
+    let id = game.summary.id
     let known = s.library.update(move game)
     if known {
+        if s.details is .Some(loaded) && loaded.record.id == id {
+            s.details_stale = true
+        }
         s.after_library_change()
     }
     known
@@ -268,17 +286,34 @@ priv fn DesktopShell.after_library_change(mut s: DesktopShell) {
     s.sidebar.reindex(s.library, s.labels)
     s.restore_row(row)
     s.start_page = build_start_page(s.library, s.start_config, s.labels)
-    let kept: Option<ShelfCursor> = if focused is .Some(id) { s.start_page.locate(id, s.start_cursor) } else { .None }
+    // Behind the library view or a search, the StartPage waits on the chosen game.
+    let shelved = if s.on_start_page() { focused } else { s.chosen_id }
+    let kept: Option<ShelfCursor> = if shelved is .Some(id) { s.start_page.locate(id, s.start_cursor) } else { .None }
     s.start_cursor = kept ?? s.start_page.clamp(s.start_cursor)
     s.refresh_results()
     // A game that left the view for good must not pull the selection back later.
-    s.chosen_id = s.focused_game()
+    if !s.search_hides_choice() {
+        s.chosen_id = s.focused_game()
+    }
+    if s.focused_game() != focused {
+        // The user opened the details of the game that is gone, not of the one that took its place.
+        let _ = s.close_dedicated()
+    }
 }
 
-/// Details for a game that is no longer focused are dropped.
+/// Whether only the search box can be keeping the chosen game out of the results.
+priv fn DesktopShell.search_hides_choice(s: DesktopShell) -> bool {
+    let .Some(id) = s.chosen_id else { return false }
+    !s.toolbar.query.trim().is_empty()
+        && s.library.query(target_filter(s.library, s.sidebar.active)).contains(id)
+}
+
+/// Details for a game that is no longer focused are dropped. Load them after the library change that
+/// made them wanted, or the pane keeps showing the older ones.
 pub fn DesktopShell.set_details(mut s: DesktopShell, move details: GameDetails) {
     if s.focused_game() == .Some(details.record.id) {
         s.details = .Some(move details)
+        s.details_stale = false
     }
 }
 
@@ -299,6 +334,19 @@ pub fn DesktopShell.set_theme(mut s: DesktopShell, theme: playcaddy.theme_engine
 
 priv fn DesktopShell.relayout(mut s: DesktopShell) {
     s.nav.relayout(s.theme, s.viewport, s.panes)
+    s.after_focus_change()
+}
+
+/// Closes what cannot outlive its game: a dedicated details view with nothing to show, and the
+/// context menu of a game that lost focus.
+priv fn DesktopShell.after_focus_change(mut s: DesktopShell) {
+    let focused = s.focused_game()
+    if focused.is_none() {
+        let _ = s.close_dedicated()
+    }
+    if s.overlay is .Some(.ContextActions(id)) && focused != .Some(id) {
+        s.overlay = .None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -312,6 +360,7 @@ priv fn DesktopShell.refresh_results(mut s: DesktopShell) {
     if s.chosen_id is .Some(id) && s.nav.selected_id != .Some(id) {
         let _ = s.nav.select_id(id)
     }
+    s.after_focus_change()
     if filter != s.last_filter {
         s.last_filter = filter.clone()
         s.intents.push(.FilterChanged(move filter))
@@ -462,6 +511,7 @@ pub fn DesktopShell.select_game(mut s: DesktopShell, game_id: i64) -> bool {
     }
     s.toolbar.search_focused = false
     s.chosen_id = .Some(game_id)
+    s.after_focus_change()
     let _ = s.nav.dispatch(.Focus(.Grid))
     true
 }
@@ -482,7 +532,7 @@ priv fn DesktopShell.close_dedicated(mut s: DesktopShell) -> bool {
         return false
     }
     s.panes.details_open = false
-    s.relayout()
+    s.nav.relayout(s.theme, s.viewport, s.panes)
     true
 }
 
@@ -528,31 +578,49 @@ pub fn DesktopShell.edit_playtime(mut s: DesktopShell) {
     })
 }
 
-/// Saves the playtime editor: the new total becomes a difference to the current one. Returns false,
-/// leaving the editor open, for minutes or seconds above 59 or more hours than anyone can play.
+/// Saves the playtime editor: the new total becomes a difference to the current balance. Returns
+/// false, leaving the editor open, for minutes or seconds above 59, more hours than anyone can play,
+/// or a balance that is not known until the game's details arrive.
 pub fn DesktopShell.save_playtime(mut s: DesktopShell, hours: u64, minutes: u64, seconds: u64) -> bool {
     let .Some(.EditPlaytime { game_id, .. }) = s.overlay else { return false }
     if hours > MAX_PLAYTIME_HOURS || minutes > 59 || seconds > 59 {
         return false
     }
+    if s.library.find(game_id).is_none() {
+        s.overlay = .None
+        return false
+    }
+    let .Some(balance) = s.playtime_balance(game_id) else { return false }
     s.overlay = .None
-    let .Some(game) = s.library.find(game_id) else { return false }
     let total = (hours * 3600 + minutes * 60 + seconds).to_i64()
-    let delta = std.i64.saturating_sub(total, game.summary.effective_playtime_s)
+    let delta = std.i64.saturating_sub(total, balance)
     if delta != 0 {
         s.intents.push(.AdjustPlaytime { game_id: game_id, delta_s: delta })
     }
     true
 }
 
+/// The playtime `core/sessions` adjusts: like the effective one, but adjustments can take it below
+/// zero. The summary holds it only while it is above zero; otherwise the record is needed.
+priv fn DesktopShell.playtime_balance(s: DesktopShell, game_id: i64) -> Option<i64> {
+    if s.current_record(game_id) is .Some(r) {
+        let played = std.i64.saturating_add(r.imported_playtime_s, r.native_playtime_s)
+        return .Some(std.i64.saturating_add(played, r.adjustment_playtime_s))
+    }
+    let .Some(game) = s.library.find(game_id) else { return .None }
+    let effective = game.summary.effective_playtime_s
+    if effective > 0 { .Some(effective) } else { .None }
+}
+
 /// More than a century.
 priv const MAX_PLAYTIME_HOURS: u64 = 1_000_000
 
-/// A plugin button in the details pane or context menu. Refused when the focused game no longer
-/// offers it, so a late click cannot reach another game.
-pub fn DesktopShell.invoke_plugin_action(mut s: DesktopShell, plugin_id: str, action_id: str) -> bool {
+/// A plugin button in the details pane or context menu. `game_id` is the game it was drawn for:
+/// `DetailsPaneModel.game_id`, or the one in `ContextActions`. Refused when that game lost focus or no
+/// longer offers the action, so a late click cannot reach another game that offers the same one.
+pub fn DesktopShell.invoke_plugin_action(mut s: DesktopShell, game_id: i64, plugin_id: str, action_id: str) -> bool {
     let .Some(pane) = s.details_model() else { return false }
-    if !pane.offers(plugin_id, action_id) {
+    if pane.game_id != game_id || !pane.offers(plugin_id, action_id) {
         return false
     }
     if s.overlay is .Some(.ContextActions(_)) {
@@ -561,7 +629,7 @@ pub fn DesktopShell.invoke_plugin_action(mut s: DesktopShell, plugin_id: str, ac
     s.intents.push(.InvokePluginAction {
         plugin_id: plugin_id.clone(),
         action_id: action_id.clone(),
-        game_id: pane.game_id,
+        game_id: game_id,
     })
     true
 }
@@ -731,7 +799,6 @@ pub fn DesktopShell.handle_action(mut s: DesktopShell, action: playcaddy.navigat
     if s.overlay.is_some() {
         return
     }
-    s.toolbar.search_focused = false
     if action == .ToggleActivityDrawer {
         s.toggle_activity()
         return
@@ -748,6 +815,11 @@ pub fn DesktopShell.handle_action(mut s: DesktopShell, action: playcaddy.navigat
         return
     }
     let out = s.nav.dispatch(action)
+    // Only leaving the search box ends typing. Any other shortcut (Ctrl+C, Ctrl+B) must not turn the
+    // next letter into a command.
+    if s.nav.zone != .Toolbar || toolbar_items().get_cloned(s.nav.toolbar_index) != .Some(.Search) {
+        s.toolbar.search_focused = false
+    }
     if out.moved_selection {
         s.chosen_id = s.nav.selected_id
     }

@@ -8,6 +8,17 @@ priv fn job(id: i64, status: playcaddy.model.JobStatus) -> playcaddy.model.JobRe
     }
 }
 
+/// Details whose Web section offers the plugin action `demo`/`open`.
+priv fn details_with_action(id: i64) -> GameDetails {
+    let details = sample_details(id)
+    details.contributions = [contribution("details.web", .Actions, r#"{"actions":[{"id":"open","label":"Open"}]}"#)]
+    details
+}
+
+priv fn library_without(id: i64) -> DesktopLibrary {
+    DesktopLibrary.new(sample_games().filter({ g => g.summary.id != id }), [], [])
+}
+
 test "views switch between StartPage, grid and list and keep the chosen game" {
     let s = home_shell(1706.0)
     assert s.view_mode() == .StartPage && s.focused_game() == .Some(2)
@@ -299,15 +310,14 @@ test "editing playtime sends the difference to the current total" {
 test "plugin actions reach only the game that offers them" {
     let s = grid_shell(1706.0)
     let _ = s.select_game(2)
-    let details = sample_details(2)
-    details.contributions = [contribution("details.web", .Actions, r#"{"actions":[{"id":"open","label":"Open"}]}"#)]
+    let details = details_with_action(2)
     assert s.wanted_details() == .Some(2)
     s.set_details(details.clone())
     assert s.wanted_details().is_none()
-    assert s.invoke_plugin_action("demo", "open") && !s.invoke_plugin_action("demo", "other")
+    assert s.invoke_plugin_action(2, "demo", "open") && !s.invoke_plugin_action(2, "demo", "other")
     assert s.drain_intents() == [.InvokePluginAction { plugin_id: "demo", action_id: "open", game_id: 2 }]
     let _ = s.select_game(1)
-    assert !s.invoke_plugin_action("demo", "open")
+    assert !s.invoke_plugin_action(1, "demo", "open")
     // Details that arrive after the selection moved on are dropped.
     s.set_details(move details)
     assert s.wanted_details() == .Some(1)
@@ -335,4 +345,113 @@ test "libraries larger than the default page are not cut off" {
     }
     let s = DesktopShell.new(novax(), sized(1706.0), DesktopLibrary.new(move games, [], []), StartPageConfig {}, DesktopLabels {})
     assert s.toolbar_model().result_count == 5200 && s.effective_filter().game.limit == 5200
+}
+
+test "shortcuts that do not leave the search box keep it focused" {
+    let s = grid_shell(1000.0)
+    s.focus_search()
+    let keys: Vec<u32> = ['a', 'c', 'v', 'x', 'b', 'd']
+    for ch in keys {
+        press_ctrl(mut s, ch)
+        press_char(mut s, 'f')
+        assert s.toolbar.search_focused
+    }
+    press(mut s, .PageDown)
+    press_char(mut s, 'm')
+    assert s.toolbar.search_focused && s.overlay.is_none() && s.drain_intents().is_empty()
+    press(mut s, .Tab)
+    assert !s.toolbar.search_focused && s.nav.zone == .Sidebar
+}
+
+test "a stale plugin action never reaches the game that took focus" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_game(2)
+    s.set_details(details_with_action(2))
+    s.open_context_actions()
+    s.set_library(library_without(2))
+    assert s.focused_game() == .Some(3) && s.overlay.is_none()
+    // The new game offers the very same action.
+    s.set_details(details_with_action(3))
+    assert !s.invoke_plugin_action(2, "demo", "open") && s.drain_intents().is_empty()
+    assert s.invoke_plugin_action(3, "demo", "open")
+    assert s.drain_intents() == [.InvokePluginAction { plugin_id: "demo", action_id: "open", game_id: 3 }]
+}
+
+test "a library change asks for the focused game's details again" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_game(2)
+    s.set_details(sample_details(2))
+    assert s.update_game(sample_games()[0].clone()) && s.wanted_details().is_none()
+    assert s.update_game(doom()) && s.wanted_details() == .Some(2)
+    // The old details stay on screen until the new ones arrive.
+    assert s.details_model() is .Some(pane) && !pane.is_loading
+    s.set_details(sample_details(2))
+    assert s.wanted_details().is_none()
+    s.set_library(sample_library())
+    assert s.wanted_details() == .Some(2)
+}
+
+test "editing playtime makes up for a balance below zero" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_game(3)
+    s.edit_playtime()
+    // Zero may hide a negative balance, so saving waits for the record.
+    assert !s.save_playtime(0, 1, 0) && s.overlay.is_some() && s.drain_intents().is_empty()
+    let details = sample_details(3)
+    details.record.imported_playtime_s = 100
+    details.record.native_playtime_s = 40
+    details.record.adjustment_playtime_s = -200
+    s.set_details(move details)
+    assert s.save_playtime(0, 1, 0) && s.overlay.is_none()
+    assert s.drain_intents() == [.AdjustPlaytime { game_id: 3, delta_s: 120 }]
+}
+
+test "library updates during a search keep the game chosen before it" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_game(3)
+    s.set_query("do")
+    assert s.update_game(sample_games()[0].clone()) && s.focused_game() == .Some(2)
+    s.set_query("")
+    assert s.focused_game() == .Some(3)
+    // Unless that game itself left the view: then it does not come back later.
+    s.set_query("do")
+    let hidden = sample_games()[2].clone()
+    hidden.summary.is_hidden = true
+    let _ = s.update_game(move hidden)
+    let _ = s.update_game(sample_games()[2].clone())
+    s.set_query("")
+    assert s.focused_game() == .Some(2)
+    // The StartPage goes back to the same shelf too, although Portal is on all three.
+    let home = home_shell(1706.0)
+    home.start_cursor = ShelfCursor { shelf: 1, item: 1 }
+    let _ = home.select_game(1)
+    home.set_query("do")
+    let _ = home.update_game(sample_games()[6].clone())
+    home.set_query("")
+    assert home.focused_game() == .Some(1) && home.start_cursor.shelf == 1
+}
+
+test "dedicated details close when their game goes away and never open without one" {
+    let s = grid_shell(800.0)
+    assert s.open_details(3)
+    let _ = s.update_game(doom())
+    assert s.view_mode() == .DedicatedDetails
+    s.set_library(library_without(3))
+    // Another game took the selection; its details were not asked for.
+    assert s.focused_game() == .Some(4) && s.view_mode() == .LibraryGrid && s.nav.zone == .Grid
+    assert s.open_details(4)
+    s.set_library(DesktopLibrary.new([], [], []))
+    assert s.view_mode() == .LibraryGrid && s.nav.zone == .Grid
+    press_ctrl(mut s, 'd')
+    s.set_view(.DedicatedDetails)
+    assert s.view_mode() == .LibraryGrid && s.nav.zone == .Grid
+    // Nor by shrinking a window whose pane is open and empty, or by showing an empty playlist.
+    s.resize(sized(1000.0))
+    press_ctrl(mut s, 'd')
+    assert s.nav.layout.details == .Pane
+    s.resize(sized(800.0))
+    assert s.view_mode() == .LibraryGrid
+    s.set_library(sample_library())
+    assert s.open_details(1) && s.select_sidebar(.Playlist(11))
+    assert s.focused_game().is_none() && s.view_mode() == .LibraryGrid
 }
