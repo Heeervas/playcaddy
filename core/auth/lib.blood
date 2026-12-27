@@ -1,6 +1,121 @@
-/// PlayCaddy workspace module `playcaddy.auth` (Wave 1 scaffold).
+/// Single interactive login at a time. Entropy and the corresponding S256 PKCE
+/// pair come from the trusted platform, never from a plugin or callback.
 namespace playcaddy.auth
 
-pub fn module_version() -> str {
-    "0.1.0"
+@derive(Copy, Eq)
+pub enum Flow { SystemBrowserDeepLink, WebView2Fallback }
+
+@derive(Copy, Eq)
+pub enum Error { Busy, InvalidRequest, NoSession, Expired, InvalidCallback, StateMismatch, ProviderError }
+
+pub struct Login {
+    pub provider: str,
+    pub state: str,
+    pub challenge: str,
+    pub verifier: std.Redacted<str>,
+    pub expires_at_s: i64,
+    pub flow: Flow = .SystemBrowserDeepLink,
+}
+
+pub struct Exchange {
+    pub provider: str,
+    pub code: std.Redacted<str>,
+    pub verifier: std.Redacted<str>,
+}
+
+/// The platform adapter owns pc_dpapi_protect/unprotect and pc_free. Only
+/// opaque current-user ciphertext and identifying metadata may leave it.
+pub struct CredentialEnvelope {
+    pub provider: str,
+    pub account_ref: str,
+    pub sealed_bytes: Vec<u8>,
+    pub protected_at_s: i64,
+}
+
+pub enum DpapiRequest {
+    Protect { provider: str, account_ref: str, secret: std.Redacted<Vec<u8>> },
+    Unprotect(CredentialEnvelope),
+}
+pub enum DpapiResponse { Protected(CredentialEnvelope), Unprotected(std.Redacted<Vec<u8>>), PlatformError(u32) }
+
+pub struct Broker { priv active: Option<Login> = .None }
+
+pub fn Broker.new() -> Broker { Broker {} }
+
+priv fn token(s: str, extra: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) { continue }
+        if b >= 128 || !extra.contains(s[i..i+1]) { return false }
+    }
+    !s.is_empty()
+}
+
+pub fn Broker.begin(mut b: Broker, move login: Login, now_s: i64) fails { Error } {
+    if b.active.is_some() { fail Error.Busy }
+    if login.expires_at_s <= now_s { fail Error.Expired }
+    let verifier: view str = login.verifier.expose()
+    if login.provider.len() > 63 || !token(login.provider, "-_") ||
+        login.state.len() < 22 || login.state.len() > 256 || !token(login.state, "-_") ||
+        login.challenge.len() != 43 || !token(login.challenge, "-_") ||
+        verifier.len() < 43 || verifier.len() > 128 || !token(verifier, "-_.~") || verifier == login.challenge {
+        fail Error.InvalidRequest
+    }
+    b.active = .Some(move login)
+}
+
+pub fn Broker.active_webview_sessions(b: Broker) -> u64 {
+    if b.active is .Some(login) && login.flow == .WebView2Fallback { return 1 }
+    0
+}
+
+/// Also used on WebView navigation or platform failure. The platform owner
+/// must close its controller on this transition, not wait for token exchange.
+pub fn Broker.cancel(mut b: Broker) { b.active = .None }
+
+pub fn Broker.expire(mut b: Broker, now_s: i64) -> bool {
+    if b.active is .Some(login) && now_s >= login.expires_at_s {
+        b.cancel()
+        return true
+    }
+    false
+}
+
+priv fn decode(s: str) -> str fails { Error } {
+    let result = ""
+    std.enc.push_percent_decode_form(mut result, s) catch { _ => fail Error.InvalidCallback }
+    for i in 0..result.len() {
+        if result.byte(i) < 32 || result.byte(i) == 127 { fail Error.InvalidCallback }
+    }
+    result
+}
+
+/// Consume before parsing: all exits, including malformed callbacks, invalidate
+/// the session and release the fallback slot. Never include a URL in an error.
+pub fn Broker.consume(mut b: Broker, url: str, now_s: i64) -> Exchange fails { Error } {
+    let .Some(login) = std.mem.take(mut b.active) else { fail Error.NoSession }
+    if now_s >= login.expires_at_s { fail Error.Expired }
+    let prefix = "playcaddy://auth/${login.provider}?"
+    if url.len() > 8192 || !url.starts_with(prefix) || url.contains("#") { fail Error.InvalidCallback }
+    let state: Option<str> = .None
+    let code: Option<str> = .None
+    let denied = false
+    let query = url[prefix.len()..].clone()
+    for part in query.split("&") {
+        let pos = part.find("=") catch { _ => fail Error.InvalidCallback }
+        let key = decode(part[..pos])?
+        let value = decode(part[pos+1..])?
+        match key {
+            "state" if state.is_none() => { state = .Some(move value) },
+            "code" if code.is_none() => { code = .Some(move value) },
+            "state" | "code" => fail Error.InvalidCallback,
+            "error" => { denied = true },
+            _ => (),
+        }
+    }
+    if state != .Some(login.state) { fail Error.StateMismatch }
+    if denied { fail Error.ProviderError }
+    let .Some(auth_code) = code else { fail Error.InvalidCallback }
+    if auth_code.is_empty() { fail Error.InvalidCallback }
+    Exchange { provider: login.provider, verifier: login.verifier, code: std.Redacted.new(move auth_code) }
 }

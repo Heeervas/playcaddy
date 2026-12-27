@@ -1,0 +1,116 @@
+/// Native integration checks: bsqlite is host-effectful even under MemFs.
+/// Run: blood run playcaddy.jobs.sqlite_smoke
+namespace playcaddy.jobs
+
+priv fn prepare(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        CREATE TABLE jobs (
+            id INTEGER PRIMARY KEY, kind TEXT NOT NULL, idempotency_key TEXT UNIQUE,
+            payload_json TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+            run_after TEXT, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ); CREATE INDEX jobs_by_status ON jobs(status, run_after);
+        """)?
+}
+
+/// active keys deduplicate and terminal jobs release them
+priv fn verify_deduplication() fails { bsqlite.Error, Error, ratelimit.Error, std.Overflow, NotFound } {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db)?
+        let q = Queue.new(2, 2)?
+        let req = Request { plugin_id: "steam", kind: "sync", idempotency_key: "steam's:sync" }
+        let id = enqueue(mut db, req, 0)?
+        assert id > 0 && enqueue(mut db, req, 1)? == id
+        let .Some(claim) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+        assert enqueue(mut db, req, 2)? == id && q.snapshot(mut db)?.len() == 1
+        assert cancel_job(mut db, id, 3)?
+        assert !cancel_job(mut db, id, 4)?
+        assert q.checkpoint(mut db, claim.job)? == .Cancelled
+        let stale = try {
+            finish(mut db, claim.job, .Success, 5)?
+            false
+        } catch { Error.StaleAttempt => true, _ => ? }
+        assert stale
+        assert enqueue(mut db, req, 6)? != id
+    }
+}
+
+/// priority, per-plugin quota and gameplay pause apply before dispatch
+priv fn verify_dispatch_policy() fails { bsqlite.Error, Error, ratelimit.Error, NotFound } {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db)?
+        let q = Queue.new(1, 1)?
+        let bg = enqueue(mut db, Request { plugin_id: "two", kind: "art", priority: .Background }, 0)?
+        let normal = enqueue(mut db, Request { plugin_id: "one", kind: "sync" }, 0)?
+        let fast = enqueue(mut db, Request { plugin_id: "one", kind: "user", priority: .Interactive }, 0)?
+        let .Some(first) = q.claim(mut db, 0, 0)? else { fail NotFound {} }
+        assert first.job.id == fast && first.plugin_id == "one"
+        q.pause_background_for_game()
+        assert q.claim(mut db, 0, 0)?.is_none()
+        q.resume_background_after_game()
+        let .Some(second) = q.claim(mut db, 0, 0)? else { fail NotFound {} }
+        assert second.job.id == bg && second.plugin_id == "two"
+        q.pause_background_for_game()
+        assert q.checkpoint(mut db, second.job)? == .Paused
+        assert q.snapshot(mut db)?[2].status == .Paused
+        let .Some(third) = q.claim(mut db, 0, 1_000_000_000)? else { fail NotFound {} }
+        assert third.job.id == normal
+        q.resume_background_after_game()
+        assert q.checkpoint(mut db, second.job)? == .Running
+    }
+}
+
+/// startup recovers running work without accepting stale results or losing progress
+priv fn verify_recovery() fails { bsqlite.Error, Error, ratelimit.Error, std.Overflow, NotFound } {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db)?
+        let q = Queue.new(1, 1)?
+        let _ = enqueue(mut db, Request { plugin_id: "one", kind: "sync", payload_json: "[42]" }, 0)?
+        let .Some(claim) = q.claim(mut db, 0, 0)? else { fail NotFound {} }
+        report_progress(mut db, claim.job, 3, 5, "covers", 10)?
+        let next = Queue.new(1, 1)?
+        assert recover_stale_running_jobs(mut db, 20)? == 1
+        assert recover_stale_running_jobs(mut db, 21)? == 0
+        let .Some(reclaimed) = next.claim(mut db, 30, 0)? else { fail NotFound {} }
+        assert reclaimed.job.payload_json == "[42]" && reclaimed.job.progress_current == 3 && reclaimed.job.message == "covers"
+        assert reclaimed.job.attempts == 2 && reclaimed.job.id == claim.job.id
+        let stale = try {
+            report_progress(mut db, claim.job, 4, 5, "old", 40)?
+            false
+        } catch { Error.StaleAttempt => true, _ => ? }
+        assert stale
+        finish(mut db, reclaimed.job, .Success, 50)?
+        assert next.snapshot(mut db)?[0].status == .Succeeded
+    }
+}
+
+/// backoff survives queue recreation and exhausts at four attempts
+priv fn verify_backoff() fails { bsqlite.Error, Error, ratelimit.Error, std.Overflow, NotFound } {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db)?
+        let _ = enqueue(mut db, Request { plugin_id: "two", kind: "download" }, 0)?
+        let times: Vec<i64> = [0, 1_000_000_000, 3_000_000_000, 7_000_000_000]
+        for now in times {
+            let q = Queue.new(10, 10)?
+            if now > 0 { assert q.claim(mut db, now - 1, 0)?.is_none() }
+            let .Some(claim) = q.claim(mut db, now, 0)? else { fail NotFound {} }
+            finish(mut db, claim.job, .Retry("busy"), now)?
+        }
+        let q = Queue.new(10, 10)?
+        assert q.snapshot(mut db)?[0].status == .Failed
+    }
+}
+
+pub fn sqlite_smoke() fails { bsqlite.Error, Error, ratelimit.Error, std.Overflow, NotFound } {
+    verify_deduplication()?
+    verify_dispatch_policy()?
+    verify_recovery()?
+    verify_backoff()?
+}

@@ -1,0 +1,128 @@
+/// Child-only Lua runtime. Entry defines library_sync, metadata_resolve,
+/// action_invoke, job_run and ui_resolve, plus optional initialize, cancel
+/// and shutdown. Arguments and results are JSON strings, never Lua source.
+namespace playcaddy.plugins
+
+priv const MAX_LINE: u64 = 1_048_576
+
+priv service Peer {
+    fn exchange(method: str, params: str) -> str fails { lua.Error }
+}
+
+priv layer Broker: lua.Host needs { Peer } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name != "host_call" || args.len() != 2 { fail lua.Error.host("invalid host call") }
+        let .Some(method) = args[0].to_str() else { fail lua.Error.host("invalid method") }
+        let .Some(params) = args[1].to_str() else { fail lua.Error.host("invalid params") }
+        let reply = Peer.exchange(method, params)?
+        return [lua.Value.from_str(reply)]
+    }
+    fn print(_line: str) {}
+}
+
+priv struct Host {
+    vm: lua.Vm,
+    initialized: bool = false,
+    stopped: bool = false,
+}
+
+priv fn open_host(manifest: playcaddy.model.PluginManifest, source: str, max_steps: u64) -> Host fails { lua.Error } {
+    if manifest.runtime != .Lua || manifest.protocol != 1 || max_steps == 0 || source.len() > MAX_LINE {
+        fail lua.Error.host("invalid Lua host configuration")
+    }
+    let vm = lua.Vm.with_limits(lua.Limits { max_steps, max_mem_bytes: 16_777_216, max_depth: 64 })?
+    vm.register_fn("host_call")?
+    let _ = vm.eval(source)?
+    Host { vm }
+}
+
+priv fn invoke(mut h: Host, name: str, params: str) -> str needs { Peer } fails { jsonrpc.RpcError } {
+    let value = try {
+        provide { Broker } {
+            h.vm.call_with_host(name, [lua.Value.from_str(params)])?
+        }
+    } catch { _ => fail jsonrpc.RpcError.new(-32001, "Lua execution failed") }
+    if value is .Nil { return "null" }
+    let .Some(raw) = value.to_str() else { fail jsonrpc.RpcError.internal_error("expected JSON result") }
+    if raw.len() > MAX_LINE { fail jsonrpc.RpcError.internal_error("result too large") }
+    let result = std.json.decode<std.json.Value>(raw) catch { _ => fail jsonrpc.RpcError.internal_error("invalid JSON result") }
+    std.json.encode(result)
+}
+
+priv fn lifecycle(mut h: Host, name: str, params: str) needs { Peer } fails { jsonrpc.RpcError } {
+    let handler = h.vm.get_global(name) catch { _ => fail jsonrpc.RpcError.internal_error("Lua lookup failed") }
+    if handler is .Function { let _ = invoke(mut h, name, params)? }
+}
+
+priv fn dispatch(mut h: Host, method: str, params: str, now_ms: i64) -> str needs { Peer } fails { jsonrpc.RpcError } {
+    if h.stopped { fail jsonrpc.RpcError.invalid_request() }
+    if method == "shutdown" {
+        h.stopped = true
+        lifecycle(mut h, method, params)?
+        return r#"{"ok":true}"#
+    }
+    let obj = std.json.decode<std.json.Value>(params) catch { _ => fail jsonrpc.RpcError.invalid_params("bad params") }
+    if !valid_params(obj) { fail jsonrpc.RpcError.invalid_params("expected unique named parameters") }
+    if obj.get_view("deadline_ms") is .Some(deadline) {
+        let .Some(due) = deadline.as_i64() else { fail jsonrpc.RpcError.invalid_params("bad deadline") }
+        if due <= now_ms { fail jsonrpc.RpcError.new(-32002, "Deadline exceeded") }
+    }
+    if method == "initialize" {
+        if h.initialized { fail jsonrpc.RpcError.invalid_request() }
+        if obj.get_view("protocol") is .Some(v) && v.as_u64() != .Some(1) {
+            fail jsonrpc.RpcError.invalid_params("expected protocol 1")
+        }
+        lifecycle(mut h, method, params)?
+        h.initialized = true
+        return r#"{"protocol":1,"runtime":"lua","sandboxed":true}"#
+    }
+    if !h.initialized { fail jsonrpc.RpcError.new(-32000, "Initialize first") }
+    if method == "cancel" {
+        lifecycle(mut h, method, params)?
+        return "null"
+    }
+    let name = match method {
+        "library.sync" => "library_sync",
+        "metadata.resolve" => "metadata_resolve",
+        "action.invoke" => "action_invoke",
+        "job.run" => "job_run",
+        "ui.resolve" => "ui_resolve",
+        _ => fail jsonrpc.RpcError.method_not_found(),
+    }
+    invoke(mut h, name, params)?
+}
+
+priv fn error_line(id: jsonrpc.Id, move error: jsonrpc.RpcError) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, error, mut out)
+    out.to_str() ?? r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}"#
+}
+
+priv fn handle(mut h: Host, line: str, now_ms: i64) -> str needs { Peer } {
+    let message = jsonrpc.parse_message_bytes_with(line, jsonrpc.Options { max_payload_bytes: MAX_LINE }) catch {
+        e => {
+            let err = if e.kind == .ParseError { jsonrpc.RpcError.parse_error() } else { jsonrpc.RpcError.invalid_request() }
+            return error_line(.Null, err)
+        }
+    }
+    match message {
+        .Notification(note) => {
+            let params = note.params.clone() ?? "{}"
+            // JSON-RPC forbids a response even on notification failure.
+            let _ = dispatch(mut h, note.method, params, now_ms) catch { jsonrpc.RpcError { .. } => { return "" } }
+            ""
+        },
+        .Response(_) => error_line(.Null, jsonrpc.RpcError.invalid_request()),
+        .Request(req) => {
+            if req.id is .Str(id) && id.len() > 256 { return error_line(.Null, jsonrpc.RpcError.invalid_request()) }
+            let params = req.params.clone() ?? "{}"
+            let raw = dispatch(mut h, req.method, params, now_ms) catch { e => { return error_line(req.id, move e) } }
+            let result = std.bytes.Bytes.new()
+            jsonrpc.encode_result_raw_into(req.id, raw, mut result) catch {
+                jsonrpc.Error { .. } => { return error_line(req.id, jsonrpc.RpcError.internal_error("invalid result")) }
+            }
+            if result.len() > MAX_LINE { return error_line(req.id, jsonrpc.RpcError.internal_error("response too large")) }
+            result.to_str() ?? error_line(req.id, jsonrpc.RpcError.internal_error("invalid encoding"))
+        },
+    }
+}

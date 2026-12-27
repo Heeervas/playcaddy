@@ -1,0 +1,79 @@
+namespace playcaddy.plugins
+
+/// One outstanding request per direction. The same reader serves nested
+/// host_call replies so a read spanning several frames never loses bytes.
+priv struct Reader {
+    chunk: std.bytes.Bytes,
+    offset: u64 = 0,
+    sequence: i64 = 0,
+}
+
+priv enum Frame { Line(str), Invalid, End }
+
+priv fn read_frame(mut reader: Reader) -> Frame needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    let overflow = false
+    loop {
+        if reader.offset == reader.chunk.len() {
+            reader.chunk.clear()
+            reader.offset = 0
+            if std.sys.Stdio.read_in(mut reader.chunk)? == 0 {
+                if overflow || !pending.is_empty() { return .Invalid }
+                return .End
+            }
+        }
+        let byte = reader.chunk.view_of()[reader.offset]
+        reader.offset += 1
+        if byte == '\n' {
+            if overflow { return .Invalid }
+            let line = pending.to_str() catch { std.Malformed {} => { return .Invalid } }
+            return .Line(move line)
+        }
+        if pending.len() == MAX_LINE { overflow = true } else { pending.push_byte(byte) }
+    }
+}
+
+priv layer Peer.Stdio(reader: view Mutex<Reader>, manifest: view playcaddy.model.PluginManifest): Peer needs { std.sys.Stdio } {
+    fn exchange(method: str, params: str) -> str fails { lua.Error } {
+        if params.contains("\n") || params.contains("\r") { fail lua.Error.host("expected single-line params") }
+        if !authorize_call(manifest, method, params) { fail lua.Error.host("CAPABILITY_DENIED") }
+        let seq = reader.with { r =>
+            r.sequence += 1
+            r.sequence
+        }
+        let id = jsonrpc.Id.Str("plugin:$seq")
+        let bytes = std.bytes.Bytes.new()
+        jsonrpc.encode_request_raw_into(id, method, .Some(params.clone()), mut bytes) catch {
+            _ => fail lua.Error.host("invalid request")
+        }
+        if bytes.len() > MAX_LINE { fail lua.Error.host("request too large") }
+        bytes.push_byte('\n')
+        std.sys.Stdio.write_out(bytes) catch { _ => fail lua.Error.host("write failed") }
+        let frame = reader.with({ r => try read_frame(mut r) }) catch { _ => fail lua.Error.host("read failed") }
+        let .Line(line) = frame else { fail lua.Error.host("missing response") }
+        let reply = jsonrpc.parse_response(line) catch { _ => fail lua.Error.host("invalid response") }
+        if reply.id != id { fail lua.Error.host("response id mismatch") }
+        let .Result(result) = reply.outcome else { fail lua.Error.host("broker rejected request") }
+        result
+    }
+}
+
+/// Entry for playcaddy.exe --plugin-host after trusted package resolution.
+/// The parent Job Object owns hard wall deadlines, in-flight kill and idle exit;
+/// Lua itself has an uncatchable per-invocation instruction limit.
+pub fn run_plugin_host(manifest: playcaddy.model.PluginManifest, source: str) needs { std.sys.Stdio, std.sys.Clock } fails { lua.Error, std.sys.IoError } {
+    let host = open_host(manifest, source, 500_000)?
+    let reader = Mutex.new(Reader { chunk: std.bytes.Bytes.with_capacity(4096) })
+    defer { let _ = Mutex.into_inner(move reader) }
+    provide { Peer.Stdio(reader, manifest) } {
+        while !host.stopped {
+            let frame = reader.with { r => try read_frame(mut r) }?
+            let output = match frame {
+                .End => break,
+                .Invalid => error_line(.Null, jsonrpc.RpcError.parse_error()),
+                .Line(line) => handle(mut host, line, std.sys.Clock.wall().ns / 1_000_000),
+            }
+            if !output.is_empty() { std.sys.Stdio.write_out("$output\n")? }
+        }
+    }
+}

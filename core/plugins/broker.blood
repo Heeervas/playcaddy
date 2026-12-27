@@ -1,0 +1,121 @@
+namespace playcaddy.plugins
+
+/// Worker eligibility is not consent. The launcher must still obtain explicit
+/// full-access approval, and never run a worker in the Lua host.
+pub fn can_start(m: playcaddy.model.PluginManifest, trusted: bool) -> bool {
+    m.runtime == .Lua || (trusted && (m.id is "play-state" | "xbox-library" | "ludusavi" | "sunshine"))
+}
+
+priv fn required(method: str) -> str {
+    match method {
+        "games.query" => "games.read",
+        "games.propose" => "games.propose",
+        "collections.update" => "collections.write",
+        "sessions.query" => "sessions.read",
+        "achievements.upsert" => "achievements.write",
+        "hltb.upsert" => "hltb.write",
+        "duplicates.propose" => "duplicates.propose",
+        "media.import" => "media.import",
+        "media.transform" => "media.transform",
+        "kv.get" | "kv.set" => "kv.own",
+        "jobs.enqueue" | "jobs.progress" => "jobs.schedule",
+        "ui.publish" => "ui.contribute",
+        "launch.request" => "launch.request",
+        "http.request" => "net:https",
+        "auth.request" => "auth",
+        "tool.run" => "run",
+        "fs.read" | "fs.write" => method.clone(),
+        _ => "",
+    }
+}
+
+priv fn known_capability(cap: str, hosts: Vec<str>) -> bool {
+    if cap.starts_with("net:https:") { return hosts.contains(cap[10..]) }
+    let parts = cap.split(":")
+    if parts.len() == 2 && (parts[0] is "auth" | "run" | "fs.read" | "fs.write") { return slug(parts[1]) }
+    cap is "games.read" | "games.propose" | "collections.write" | "sessions.read" | "achievements.write" |
+        "hltb.write" | "duplicates.propose" | "media.import" | "media.transform" | "kv.own" |
+        "jobs.schedule" | "ui.contribute" | "launch.request" | "net:https"
+}
+
+/// Scope is the validated owner/provider/tool, or exact DNS host (not a URL).
+pub fn allows(m: playcaddy.model.PluginManifest, method: str, scope: str) -> bool {
+    let cap = required(method)
+    if cap.is_empty() { return false }
+    if method == "http.request" {
+        return dns_name(scope) && m.network_hosts.contains(scope) &&
+            (m.capabilities.contains(cap) || m.capabilities.contains("net:https:$scope"))
+    }
+    if cap is "auth" | "run" | "fs.read" | "fs.write" {
+        return slug(scope) && m.capabilities.contains("$cap:$scope")
+    }
+    if cap == "kv.own" && scope != m.id { return false }
+    m.capabilities.contains(cap)
+}
+
+/// Approved GET envelope for pc_http_request. The Windows adapter must keep
+/// allow_private_addresses=false, never auto-follow redirects and free responses.
+pub struct HttpsRequest {
+    pub url: str,
+    pub timeout_ms: u32 = 30_000,
+    pub max_response_bytes: u32 = 16_777_216,
+}
+
+pub struct HttpsResponse { pub status_code: u32, pub body: Vec<u8> }
+
+pub fn authorize_https(m: playcaddy.model.PluginManifest, url: str) -> Option<HttpsRequest> {
+    if !url.starts_with("https://") || url.len() > 8192 { return .None }
+    for i in 8..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b >= 127 || b == '\\' || b == '#' { return .None }
+    }
+    let end = url.find_from("/", 8) ?? url.len()
+    if !allows(m, "http.request", url[8..end]) { return .None }
+    .Some(HttpsRequest { url: url.clone() })
+}
+
+priv fn param(obj: std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+/// Recheck at the parent boundary too (including for trusted workers). Never
+/// read plugin identity from the request: the connection supplies the manifest.
+pub fn authorize_call(m: playcaddy.model.PluginManifest, method: str, params: str) -> bool {
+    if params.len() > MAX_LINE { return false }
+    let obj = std.json.decode<std.json.Value>(params) catch { std.json.Bad { .. } => { return false } }
+    if !valid_params(obj) { return false }
+    if obj.get_view("plugin_id").is_some() && param(obj, "plugin_id") != m.id { return false }
+    if method is "games.propose" | "collections.update" | "achievements.upsert" | "hltb.upsert" |
+        "duplicates.propose" | "media.import" | "media.transform" | "fs.write" | "tool.run" |
+        "kv.set" | "jobs.enqueue" | "launch.request" {
+        if param(obj, "idempotency_key").trim().is_empty() { return false }
+    }
+    if method == "http.request" { return authorize_https(m, param(obj, "url")).is_some() }
+    let scope = match method {
+        "auth.request" => param(obj, "provider"),
+        "tool.run" => param(obj, "tool"),
+        "fs.read" | "fs.write" => param(obj, "scope"),
+        _ => m.id.clone(),
+    }
+    if !allows(m, method, scope) { return false }
+    if method == "ui.publish" {
+        let binding = playcaddy.model.PluginUiBinding { slot: param(obj, "slot"), component: param(obj, "component") }
+        return m.ui_bindings.contains(binding)
+    }
+    true
+}
+
+/// Protocol v1 uses named parameters. Reject ambiguous fields before a
+/// different parser at the other end of the pipe can interpret them differently.
+priv fn valid_params(obj: std.json.Value) -> bool {
+    let .Object { keys, .. } = obj else { return false }
+    let names = keys.view_of()
+    if names.len() > 64 { return false }
+    for i in 0..names.len() {
+        for j in 0..i {
+            if names[i] == names[j] { return false }
+        }
+    }
+    true
+}
