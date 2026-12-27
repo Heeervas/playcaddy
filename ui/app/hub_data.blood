@@ -103,7 +103,12 @@ priv fn load_home(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData nee
     let now = playcaddy.renderer.day_number(shelf.today) ?? 0
     let days = playcaddy.db.load_daily_playtime(mut db, hub_day(now - 400), hub_day(now + 1), false)?
     let home = playcaddy.renderer.HubHome { today: playcaddy.renderer.short_date(shelf.today), story: hub_story(days, now) }
+    let tools: Set<i64> = []
+    for row in playcaddy.db.load_pick_rows(mut db)? { if only_a_tool(row.genres) { let _ = tools.insert(row.game_id) } }
+    // Tools are left out of what to go back to, unless he has used nothing else.
+    if raw.recently_played.find_index({ g => !tools.contains(g.game_id) }).is_none() { tools.clear() }
     for g in raw.recently_played {
+        if tools.contains(g.game_id) { continue }
         if shelf.tile(g.game_id, hub_date(g.last_activity, shelf.today)) is .Some(tile) && home.recent.len() < 11 { home.recent.push(tile) }
     }
     for g in raw.plan_to_play {
@@ -117,12 +122,16 @@ priv fn load_home(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData nee
     }
     for a in raw.recent_achievements {
         if home.unlocks.len() == playcaddy.renderer.HUB_UNLOCKS { break }
-        let rarity = playcaddy.renderer.known_rarity(a.rarity_percent)
-        let game = playcaddy.renderer.unescape_html_text(a.game_name)
-        home.unlocks.push(playcaddy.renderer.HubUnlock { game: a.game_id, name: playcaddy.renderer.unescape_html_text(a.achievement_name),
-            from: if rarity > 0.0 { "$game · lo tiene el ${playcaddy.renderer.percent(rarity)}" } else { game }, date: hub_date(a.unlocked_at, shelf.today) })
+        home.unlocks.push(unlock_line(a, shelf.today))
     }
     .Home(home)
+}
+
+priv fn unlock_line(a: playcaddy.db.RecentAchievementItem, today: str) -> playcaddy.renderer.HubUnlock {
+    let rarity = playcaddy.renderer.known_rarity(a.rarity_percent)
+    let game = playcaddy.renderer.unescape_html_text(a.game_name)
+    playcaddy.renderer.HubUnlock { game: a.game_id, name: playcaddy.renderer.unescape_html_text(a.achievement_name),
+        from: if rarity > 0.0 { "$game · lo tiene el ${playcaddy.renderer.percent(rarity)}" } else { game }, date: hub_date(a.unlocked_at, today) }
 }
 
 /// Seconds per calendar month, the last `count` months up to and including the one of `day`.
@@ -201,12 +210,12 @@ priv fn load_stats(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData ne
     let stats = playcaddy.renderer.HubStats {
         figures: [("${hub_count((raw.total_playtime_s + 1800) / 3600)} h", "de juego"), (hub_count(raw.total_games), "juegos"), (hub_count(raw.installed_count), "instalados"),
             (hub_count(done), "terminados"), (hub_count(raw.total_unlocked_achievements), "logros de ${hub_count(raw.total_achievements)}")],
-        statuses: hub_shares(statuses, 8), stores: hub_shares(stores, 8),
+        statuses: hub_shares(statuses, 8), stores: hub_shares(stores, 8), genres: genre_hours(playcaddy.db.load_pick_rows(mut db)?, shelf),
         status_note: if unmarked > 0 { "${hub_count(unmarked)} sin marcar" } else { "" },
     }
     let most: i64 = 1
     for row in raw.top_played {
-        if stats.top.len() == 12 { break }
+        if stats.top.len() == 15 { break }
         if shelf.tile(row.game_id, playcaddy.renderer.short_duration(row.playtime_s)) is .Some(tile) {
             most = std.num.max(most, row.playtime_s)
             stats.shares.push(row.playtime_s.to_f32() / most.to_f32())
@@ -225,6 +234,21 @@ priv fn load_stats(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData ne
         playcaddy.renderer.HubRank { label: "Tu media", value: hub_time(average), share: average.to_f32() / longest.to_f32() }]
     stats.month_note = hub_pace(current, average)
     .Stats(stats)
+}
+
+/// Hours by the kinds of game "Qué jugar" asks about, because his genres mix languages and camera angles.
+priv fn genre_hours(rows: Vec<playcaddy.db.PickRow>, shelf: HubShelf) -> Vec<playcaddy.renderer.HubRank> {
+    let hours: Vec<(str, i64)> = [(playcaddy.renderer.HUB_MOODS[i].clone(), 0) for i in 1..playcaddy.renderer.HUB_MOODS.len()]
+    for row in rows {
+        let .Some(g) = shelf.games.get_view(row.game_id) else { continue }
+        let bits = mood_bits(row.genres)
+        for i in 0..hours.len() { if bits & (2u64 << i) != 0 { hours[i].1 += g.effective_playtime_s } }
+    }
+    for i in 0..hours.len() { hours[i].1 = (hours[i].1 + 1800) / 3600 }
+    hours.retain { h => h.1 > 0 }
+    let ranks = hub_shares(hours, 8)
+    for i in 0..ranks.len() { ranks[i].value = "${ranks[i].value} h" }
+    ranks
 }
 
 priv fn hub_pace(current: i64, average: i64) -> str {
@@ -266,6 +290,9 @@ priv fn load_year(mut db: playcaddy.db.Database, shelf: HubShelf, wanted: i64) -
     if day is .Some(d) { year.moments.push(("Tu día más largo, el ${hub_date(d.date, "${raw.year}")}", playcaddy.renderer.duration(d.duration_s))) }
     year.moments.push(("Días con partida", "${days.len()}"))
     year.moments.push(("Tu mejor racha", if streak == 1 { "1 día" } else { "$streak días seguidos" }))
+    let (unlocked, rare) = playcaddy.db.load_year_unlocks(mut db, raw.year, 6)?
+    if unlocked > 0 { year.moments.push(("Logros desbloqueados", hub_count(unlocked))) }
+    for a in rare { year.rare.push(unlock_line(a, "${raw.year}")) }
     if before.total_playtime_s > 0 { year.moments.push(("El año anterior", "${(before.total_playtime_s + 1800) / 3600} h")) }
     .Year(year)
 }
@@ -296,7 +323,7 @@ priv fn load_picks(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData ne
         let .Some(g) = shelf.games.get_view(row.game_id) else { continue }
         let main = g.hltb_main_s ?? 0
         // Without a length nothing true can be said about time; past it, the story is over.
-        if main <= 0 || g.effective_playtime_s >= main || settled_status(row.status) { continue }
+        if main <= 0 || g.effective_playtime_s >= main || settled_status(row.status) || only_a_tool(row.genres) { continue }
         let days_here = if playcaddy.renderer.day_number(row.added) is .Some(day) { now - day } else { 0 }
         candidates.push(HubCandidate { id: g.id, moods: mood_bits(row.genres), installed: g.is_installed, planned: row.status.ascii_lower_str() == "plan to play",
             played_s: g.effective_playtime_s, main_s: main, critic: row.critic, days_here, store: g.primary_source.clone() })
@@ -307,14 +334,36 @@ priv fn load_picks(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData ne
 priv fn load_list(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     let list = playcaddy.renderer.HubList {}
     let ahead: i64 = 0
+    let facts: Map<i64, str> = []
+    for row in playcaddy.db.load_pick_rows(mut db)? {
+        if shelf.games.get_view(row.game_id) is .Some(g) { facts.insert(row.game_id, hub_about(g.primary_source, row.platforms, row.genres)) }
+    }
+    let statuses: Vec<(str, i64)> = []
     for row in playcaddy.db.load_playlist_rows(mut db)? {
         let .Some(tile) = shelf.tile(row.game_id, "") else { continue }
         let left = std.num.max(0, (tile.game.hltb_main_s ?? 0) - row.playtime_s)
         ahead += left
-        list.entries.push(playcaddy.renderer.HubEntry { tile, status: if row.completion_status.is_empty() { "Sin marcar" } else { row.completion_status.clone() },
+        if statuses.find_index({ x => x.0 == row.completion_status }) is .Some(i) { statuses[i].1 += 1 } else { statuses.push((row.completion_status.clone(), 1)) }
+        list.entries.push(playcaddy.renderer.HubEntry { tile, about: facts.lookup(row.game_id) ?? "",
             played: if row.playtime_s > 0 { playcaddy.renderer.short_duration(row.playtime_s) } else { "" }, left: if left > 0 { playcaddy.renderer.short_duration(left) } else { "" } })
     }
     let count = list.entries.len()
-    if count > 0 { list.summary = "${if count == 1 { "1 juego" } else { "$count juegos" }}, ${hub_count((ahead + 1800) / 3600)} h por delante" }
+    // A status they all share is said once, here.
+    let shared = if statuses.len() == 1 && !statuses[0].0.is_empty() { " en ${statuses[0].0}" } else { "" }
+    if count > 0 { list.summary = "${if count == 1 { "1 juego" } else { "$count juegos" }}$shared, ${hub_count((ahead + 1800) / 3600)} h por delante" }
     .List(list)
+}
+
+/// Store, or console when it belongs to none, and up to two genres. A PC game says only its genres.
+priv fn hub_about(store: str, platforms: [str], genres: [str]) -> str {
+    let place = store.clone()
+    if place.is_empty() && !platforms.is_empty() {
+        let names = [playcaddy.renderer.platform_label(p) for p in platforms]
+        let main = names[main_platform(names, "")].clone()
+        if !main.starts_with("PC") { place = main }
+    }
+    let kinds: Vec<str> = []
+    for genre in genres { if kinds.len() < 2 { kinds.push(playcaddy.renderer.word_label(genre)) } }
+    let kind = std.text.join(kinds, ", ")
+    if place.is_empty() { kind } else if kind.is_empty() { place } else { "$place · $kind" }
 }
