@@ -45,9 +45,12 @@ in params. No background tasks persist between calls. Hard limits are host-owned
 - Only local evidence yields `installed:true` and a launch descriptor.
   `explorer.exe` has one `shell:AppsFolder\<family>!<app>` argument. The host
   must resolve the system executable, not search PATH. Title-only registry
-  entries produce a numeric `ms-xbl-<titleId>://` descriptor. Core's current
-  URI allowlist does not admit that scheme; leave it inactive rather than
-  bypass launch policy. Registry commands and remote launch strings are ignored.
+  entries use `ms-xbl-<titleId>://` with eight lowercase hexadecimal digits
+  (decimal 255 → `ms-xbl-000000ff://`) and retain valid Store IDs as `product_id`.
+  A matching WinRT title takes precedence, with registry name and product ID
+  as fallbacks. Core's URI allowlist does not admit the title-only scheme;
+  leave it inactive rather than bypass launch policy. Registry commands and
+  remote launch strings are ignored.
 - `games.query` by `store:"xbox-library"` must return `games` with `store`,
   `store_id`, `installed`, and known `title_id`, `family`, `product_id` aliases.
   `games.propose` supplies `mode:"upsert"`, `store`, `games` and a content-based
@@ -65,6 +68,10 @@ in params. No background tasks persist between calls. Hard limits are host-owned
   credential forwarding or fallback between providers. No credentials in RPC
   results. `metadata.resolve` uses a 12-character Store `product_id` and checks
   the returned Display Catalog product ID before returning a name.
+  History reports `off`, `ok`, `auth_required` (401/403), `rate_limited` (429),
+  `server_error` (5xx), `http_error` (other non-200 responses) or `unavailable`
+  (bad response or broker rejection). Failed history marks progress partial
+  without discarding local results. Catalog faults carry the same reasons.
 - `ui.resolve` takes a manifest `slot` and `store:"xbox-library"` for game slots.
   Returns declarative badges or actions, never callbacks.
 
@@ -72,6 +79,5 @@ in params. No background tasks persist between calls. Hard limits are host-owned
 that alone does not provide the response schemas, authenticated GET adapter,
 live Windows inventory or service compatibility. Tests use synthetic data.
 The requested `xbl.io` URL is a legacy endpoint; [current OpenXBL docs](https://api.xbl.io/)
-list `api.xbl.io`, a different host not granted here. If unavailable, history
-reports `unavailable` and local sync continues. Verify on Windows and with
+list `api.xbl.io`, a different host not granted here. Verify on Windows and with
 approved service accounts before release.

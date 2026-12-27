@@ -24,7 +24,7 @@ def title_id(value):
 
 def label(value):
     if (isinstance(value, str) and value.isprintable() and 0 < len(value) <= 256
-            and not value.lower().startswith('ms-resource:')):
+            and not value.strip().lower().startswith('ms-resource:')):
         return value.strip()
     return ''
 
@@ -48,18 +48,22 @@ def registry_game(row):
     aumid = row.get('ApplicationUserModelId', row.get('AppUserModelId', ''))
     if not isinstance(aumid, str):
         raise ValueError('Invalid application identity')
-    family, _, app = aumid.partition('!')
-    family = row.get('PackageFamilyName', family)
-    app = row.get('ApplicationId', row.get('AppId', app))
-    if aumid and aumid != f'{family}!{app}':
+    pfn, separator, app_id = aumid.partition('!')
+    family = row.get('PackageFamilyName', pfn)
+    app = row.get('ApplicationId', row.get('AppId', app_id))
+    if aumid and (not separator or not isinstance(family, str)
+                  or family.lower() != pfn.lower() or app != app_id):
         raise ValueError('Conflicting application identity')
     title = title_id(row.get('TitleId'))
     if family or app:
         return local_game(row.get('DisplayName'), family, app, title, row.get('StoreId'))
     name = label(row.get('DisplayName'))
     if title and name:
-        return {'store': 'xbox-library', 'store_id': f'title:{title}', 'title_id': title,
-                'name': name, 'installed': True, 'launch': {'uri': f'ms-xbl-{title}://'}}
+        game = {'store': 'xbox-library', 'store_id': f'title:{title}', 'title_id': title,
+                'name': name, 'installed': True, 'launch': {'uri': f'ms-xbl-{int(title):08x}://'}}
+        if valid(PRODUCT, row.get('StoreId')):
+            game['product_id'] = row['StoreId'].upper()
+        return game
     raise ValueError('Incomplete installation')
 
 

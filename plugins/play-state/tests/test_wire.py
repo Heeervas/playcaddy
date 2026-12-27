@@ -27,6 +27,18 @@ def run(*messages, command=(ENTRY,)):
 
 INIT = request('initialize', 'init', protocol=1)
 STOP = request('shutdown', 99)
+KEY = {'game_id': 9, 'pid': 23456789, 'session_id': 7}
+ACTIVE = {'active': dict(KEY, origin='playcaddy', launcher_pid=os.getpid(),
+                         created_100ns='1234', image_path='Game.exe')}
+PAUSE = (INIT, request('job.run', 2, event='game.started', **KEY), reply('plugin:1', ACTIVE),
+         request('action.invoke', 3, action='play-state.pause', **KEY))
+HARNESS = '''
+from unittest.mock import Mock
+from worker import Connection, PlayState
+process = Mock()
+Connection(PlayState(lambda row: process)).run()
+process.close.assert_called_once()
+'''
 
 
 class Protocol(unittest.TestCase):
@@ -65,25 +77,27 @@ class Protocol(unittest.TestCase):
         self.assertEqual(rows[7], reply(99, {'ok': True}))
 
     def test_registered_session_on_live_pipes_with_fake_process(self):
-        harness = '''
-from unittest.mock import Mock
-from worker import Connection, PlayState
-process = Mock()
-Connection(PlayState(lambda row: process)).run()
+        rows = run(*PAUSE, reply('plugin:2', ACTIVE),
+                   request('action.invoke', 4, action='play-state.resume', **KEY),
+                   request('job.run', 5, event='game.stopped', job_id=33, **KEY),
+                   {'jsonrpc': '2.0', 'method': 'cancel', 'params': {'id': 5}},
+                   reply('plugin:3', {}), STOP, command=('-c', HARNESS + '''
 process.suspend.assert_called_once()
 process.resume.assert_called_once()
-process.close.assert_called_once()
-'''
-        key = {'game_id': 9, 'pid': 23456789, 'session_id': 7}
-        active = {'active': dict(key, origin='playcaddy', launcher_pid=os.getpid(),
-                                 created_100ns='1234', image_path='Game.exe')}
-        rows = run(INIT, request('job.run', 2, event='game.started', **key), reply('plugin:1', active),
-                   request('action.invoke', 3, action='play-state.pause', **key), reply('plugin:2', active),
-                   request('action.invoke', 4, action='play-state.resume', **key),
-                   request('job.run', 5, event='game.stopped', **key), STOP, command=('-c', harness))
+'''))
         self.assertEqual(rows[4]['result']['status'], 'Paused')
         self.assertEqual(rows[5]['result']['status'], 'Active')
-        self.assertEqual(rows[6]['result']['status'], 'Stopped')
+        self.assertEqual(rows[6]['method'], 'jobs.progress')
+        self.assertEqual(rows[7]['result']['status'], 'Stopped')
+        self.assertIs(rows[7]['result']['progress_delivered'], False)
+        self.assertEqual(rows[8], reply(99, {'ok': True}))
+
+    def test_session_cancel_during_recheck_drains_reply_without_suspending(self):
+        rows = run(*PAUSE, {'jsonrpc': '2.0', 'method': 'cancel', 'params': {'session_id': 7}},
+                   reply('plugin:2', ACTIVE), request('metadata.resolve', 4, game_id=9), STOP,
+                   command=('-c', HARNESS + 'process.suspend.assert_not_called()'))
+        self.assertEqual(rows[4]['error']['code'], -32800)
+        self.assertEqual(rows[5:], [reply(4, None), reply(99, {'ok': True})])
 
     def test_wrong_broker_id_and_invalid_pid(self):
         key = {'event': 'game.started', 'game_id': 9, 'session_id': 7}

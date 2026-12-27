@@ -3,7 +3,7 @@
 import os
 import time
 
-from rpc import Connection, Fault, Rejected
+from rpc import Connection, Fault
 from windows import GameProcess
 
 
@@ -33,7 +33,8 @@ def registration(key, call):
     require(row.get('origin') == 'playcaddy' and positive(row.get('launcher_pid'))
             and row['launcher_pid'] == os.getppid())
     require(isinstance(row.get('image_path'), str) and row['image_path'])
-    require(isinstance(row.get('created_100ns'), str) and row['created_100ns'].isdigit())
+    created = row.get('created_100ns')
+    require(isinstance(created, str) and created.isascii() and created.isdigit())
     return row
 
 
@@ -122,6 +123,12 @@ class PlayState:
         if (self.session and positive(params.get('session_id'))
                 and params['session_id'] == self.session.key['session_id']):
             self.close()
+            return True
+        return False
+
+    def matches_game(self, params):
+        game = params.get('game_id')
+        return positive(game) and self.session is not None and game == self.session.key['game_id']
 
     def ui(self, params):
         slot = params.get('slot')
@@ -129,7 +136,7 @@ class PlayState:
             component = 'metadata-rows'
             payload = {'rows': [{'label': 'Global pause shortcut', 'value': 'PlayCaddy hotkeys'},
                                 {'label': 'AFK time', 'value': 'Excluded from playtime'}]}
-        elif not self.session or params.get('game_id') != self.session.key['game_id']:
+        elif not self.matches_game(params):
             return None
         elif slot == 'game.badges':
             component = 'badges'
@@ -148,7 +155,7 @@ class PlayState:
         if method == 'library.sync':
             return {'games': []}
         if method == 'metadata.resolve':
-            if self.session and params.get('game_id') == self.session.key['game_id']:
+            if self.matches_game(params):
                 return self.session.snapshot()
             return None
         key = identity(params)
@@ -177,7 +184,10 @@ class PlayState:
         if 'job_id' in params:
             try:
                 call('jobs.progress', {**result, 'job_id': params['job_id'], 'percent': 100})
-            except Rejected:
+            except Fault as exc:
+                # The transition is committed. Only a synchronized failure is passive.
+                if exc.code not in (-32001, -32002, -32800):
+                    raise
                 result['progress_delivered'] = False
         return result
 

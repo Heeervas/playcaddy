@@ -13,7 +13,12 @@ def allowed_image(path, expected, windows_dir):
     path = ntpath.normcase(path)
     return (path == ntpath.normcase(expected) and path.endswith('.exe')
             and ntpath.basename(path) != 'playcaddy.exe'
-            and not path.startswith(ntpath.normcase(windows_dir) + '\\'))
+            and not path.startswith(ntpath.normcase(windows_dir).rstrip('\\') + '\\'))
+
+
+def bind(function, result, *args):
+    function.argtypes = args
+    function.restype = result
 
 
 def checked(ok):
@@ -30,6 +35,9 @@ def image(kernel, handle):
 
 def user_sid(kernel, handle):
     security = c.WinDLL('advapi32')
+    bind(security.OpenProcessToken, w.BOOL, w.HANDLE, w.DWORD, w.PHANDLE)
+    bind(security.GetTokenInformation, w.BOOL, w.HANDLE, c.c_int, w.LPVOID, w.DWORD, w.LPDWORD)
+    bind(security.GetLengthSid, w.DWORD, w.LPVOID)
     token = w.HANDLE()
     checked(security.OpenProcessToken(handle, 8, c.byref(token)))  # TOKEN_QUERY
     try:
@@ -43,7 +51,7 @@ def user_sid(kernel, handle):
 
 
 def verify(kernel, game, registration):
-    parent = w.HANDLE(kernel.OpenProcess(QUERY, False, os.getppid()))
+    parent = w.HANDLE(kernel.OpenProcess(QUERY, False, w.DWORD(os.getppid())))
     checked(parent)
     try:
         checked(ntpath.basename(image(kernel, parent)).lower() == 'playcaddy.exe')
@@ -56,9 +64,11 @@ def verify(kernel, game, registration):
     windows_dir = c.create_unicode_buffer(32768)
     checked(0 < kernel.GetWindowsDirectoryW(windows_dir, len(windows_dir)) < len(windows_dir))
     checked(allowed_image(image(kernel, game), registration['image_path'], windows_dir.value))
-    times = (c.c_uint64 * 4)()
-    checked(kernel.GetProcessTimes(game, *(c.byref(times, i * 8) for i in range(4))))
-    checked(str(times[0]) == registration['created_100ns'])
+    created = w.FILETIME()
+    checked(kernel.GetProcessTimes(game, c.byref(created), c.byref(w.FILETIME()),
+                                   c.byref(w.FILETIME()), c.byref(w.FILETIME())))
+    ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+    checked(str(ticks) == registration['created_100ns'])
 
 
 class GameProcess:
@@ -66,8 +76,16 @@ class GameProcess:
         if os.name != 'nt':
             raise OSError('Windows required')
         self.kernel = c.WinDLL('kernel32')
-        self.kernel.OpenProcess.restype = w.HANDLE
+        bind(self.kernel.OpenProcess, w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+        bind(self.kernel.CloseHandle, w.BOOL, w.HANDLE)
+        bind(self.kernel.QueryFullProcessImageNameW, w.BOOL, w.HANDLE, w.DWORD, w.LPWSTR, w.LPDWORD)
+        bind(self.kernel.IsProcessCritical, w.BOOL, w.HANDLE, w.PBOOL)
+        bind(self.kernel.GetWindowsDirectoryW, w.UINT, w.LPWSTR, w.UINT)
+        bind(self.kernel.GetProcessTimes, w.BOOL, w.HANDLE, *([w.LPFILETIME] * 4))
+        bind(self.kernel.WaitForSingleObject, w.DWORD, w.HANDLE, w.DWORD)
         self.nt = c.WinDLL('ntdll')
+        bind(self.nt.NtSuspendProcess, w.LONG, w.HANDLE)
+        bind(self.nt.NtResumeProcess, w.LONG, w.HANDLE)
         self.handle = w.HANDLE(self.kernel.OpenProcess(CONTROL, False, w.DWORD(registration['pid'])))
         checked(self.handle)
         try:

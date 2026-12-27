@@ -79,19 +79,29 @@ class Connection:
         send({'id': key, 'method': method, 'params': params})
         reply = read_frame()
         cancelled = False
+        close_error = None
         # A cancellation notification can overtake a pending broker result.
         # Drain that result before returning so it cannot become a new request.
         while (isinstance(reply, dict) and reply.get('jsonrpc') == '2.0'
                and reply.get('method') == 'cancel' and 'id' not in reply):
             target = reply.get('params')
-            if isinstance(target, dict) and 'id' in target:
-                if type(target['id']) is type(self.request_id) and target['id'] == self.request_id:
+            if isinstance(target, dict):
+                if ('id' in target and type(target['id']) is type(self.request_id)
+                        and target['id'] == self.request_id):
                     cancelled = True
+                if 'session_id' in target:
+                    try:
+                        if self.worker.cancel(target):
+                            cancelled = True  # Never suspend a handle we just closed.
+                    except OSError as exc:
+                        close_error = exc
             reply = read_frame()
         if (not isinstance(reply, dict) or reply.get('jsonrpc') != '2.0'
                 or reply.get('id') != key or 'method' in reply
                 or ('result' in reply) == ('error' in reply)):
             raise Fault(-32603, 'Invalid broker response')
+        if close_error is not None:
+            raise close_error
         if cancelled:
             raise Fault(-32800, 'Cancelled')
         if 'error' in reply:

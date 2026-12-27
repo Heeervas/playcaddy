@@ -55,11 +55,15 @@ with `id` in params can interrupt a broker exchange; still return the broker rep
 - `game.stopped` via `job.run` returns the final `active_s` and `paused_s`.
   Monotonic nanoseconds accumulate separately, counting overlapping reasons
   once; only whole seconds are reported. Include a positive `job_id` for
-  passive `jobs.progress`. `metadata.resolve` by `game_id` returns a snapshot
+  passive `jobs.progress`. Rejection, deadline expiry or cancellation of that
+  progress call sets `progress_delivered:false` without losing final totals.
+  `metadata.resolve` by `game_id` returns a snapshot
   or null. `library.sync` is empty. `ui.resolve` returns declarative badges,
   context actions or settings rows for the manifest slots.
 - `cancel` with `session_id`, `shutdown` and EOF release a manual or automatic
-  suspension before closing. A failed resume is not reported as success.
+  suspension before closing. Session cancellation during a registration recheck
+  aborts the pending pause; still send the matching broker reply. A failed
+  resume is not reported as success.
 
 **Integration boundary:** Core must deliver the events, retain the worker
 through the session and use `active_s` with `finish_session_with_duration`,

@@ -10,7 +10,7 @@ from windows import GameProcess, allowed_image
 from worker import PlayState
 
 KEY = {'pid': 12345678, 'game_id': 12, 'session_id': 22}
-ROW = {**KEY, 'origin': 'playcaddy', 'launcher_pid': os.getppid(), 'created_100ns': '12345',
+ROW = {**KEY, 'origin': 'playcaddy', 'launcher_pid': os.getppid(), 'created_100ns': '4294979641',
        'image_path': r'D:\Games\Example.exe'}
 
 
@@ -38,7 +38,8 @@ class Play(unittest.TestCase):
 
     def test_registration_is_broker_owned(self):
         for patch in ({'pid': 99}, {'game_id': 1}, {'session_id': 1}, {'origin': 'other'},
-                      {'launcher_pid': -1}, {'created_100ns': ''}, {'image_path': None}):
+                      {'launcher_pid': -1}, {'created_100ns': ''}, {'image_path': None},
+                      {'created_100ns': '１２３４５'}):
             self.call.return_value = {'active': ROW | patch}
             with self.subTest(patch=patch), self.assertRaises(Fault):
                 self.job(active=ROW)
@@ -47,6 +48,8 @@ class Play(unittest.TestCase):
     def test_rejects_system_launcher_and_wrong_image(self):
         path = ROW['image_path']
         self.assertTrue(allowed_image(path, path.upper(), r'C:\Windows'))
+        system = r'C:\Windows\System32\service.exe'
+        self.assertFalse(allowed_image(system, system, 'C:/Windows/'))
         for image, expected in [(path, 'wrong.exe'), (r'C:\Windows\System32\service.exe', None),
                                 (r'D:\PlayCaddy.EXE', None)]:
             self.assertFalse(allowed_image(image, expected or image, r'C:\Windows'))
@@ -84,6 +87,34 @@ class Play(unittest.TestCase):
         self.assertEqual((final['active_s'], final['paused_s']), (2, 11))
         self.call.assert_called_with('jobs.progress', {**final, 'job_id': 33, 'percent': 100})
         self.process.close.assert_called_once()
+
+    def test_stopped_totals_survive_passive_progress_failure(self):
+        for code in (-32001, -32002, -32800):
+            with self.subTest(code=code):
+                self.call.side_effect = None
+                self.job()
+                self.now += 2_000_000_000
+                self.job('game.afk_changed', afk=True)
+                self.now += 3_000_000_000
+                self.call.side_effect = Fault(code, 'Progress failed')
+                result = self.job('game.stopped', job_id=33)
+                self.assertEqual((result['status'], result['active_s'], result['paused_s']), ('Stopped', 2, 3))
+                self.assertIs(result['progress_delivered'], False)
+                self.assertIsNone(self.worker.session)
+
+    def test_progress_protocol_error_is_not_silenced(self):
+        self.job()
+        self.call.side_effect = Fault(-32603, 'Invalid broker response')
+        with self.assertRaisesRegex(Fault, 'Invalid broker response'):
+            self.job('game.stopped', job_id=33)
+
+    def test_boolean_cannot_select_game_one(self):
+        self.call.return_value = {'active': ROW | {'game_id': 1}}
+        self.job(game_id=1)
+        for method in ('metadata.resolve', 'ui.resolve'):
+            params = {'game_id': 1, 'slot': 'game.badges'}
+            self.assertIsNotNone(self.worker.handle(method, params, self.call))
+            self.assertIsNone(self.worker.handle(method, params | {'game_id': True}, self.call))
 
     def test_focus_and_manual_pause_are_independent(self):
         self.job(pause_on_blur=True)
@@ -158,6 +189,7 @@ class WindowsAdapter(unittest.TestCase):
         self.enterContext(patch('windows.c.WinDLL', side_effect=[self.kernel, self.nt], create=True))
         platform = self.enterContext(patch('windows.os'))
         platform.name = 'nt'
+        platform.getppid.return_value = ROW['launcher_pid']
         self.enterContext(patch('windows.image', side_effect=['PlayCaddy.exe', ROW['image_path']]))
         self.sid = self.enterContext(patch('windows.user_sid', return_value=b'user'))
 
@@ -168,7 +200,8 @@ class WindowsAdapter(unittest.TestCase):
 
     @staticmethod
     def times(handle, created, *_):
-        created._obj[0] = 12345
+        created._obj.dwHighDateTime = 1
+        created._obj.dwLowDateTime = 12345
         return True
 
     def test_pins_handle_and_does_not_resume_a_reused_pid(self):

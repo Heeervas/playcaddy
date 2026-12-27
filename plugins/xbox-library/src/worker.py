@@ -15,10 +15,26 @@ HISTORY = {
 CATALOG = 'https://displaycatalog.mp.microsoft.com/v7.0/products?market=US&languages=en-US&bigIds='
 
 
+class HttpError(Exception):
+    def __init__(self, status_code, reason):
+        super().__init__(reason)
+        self.status_code = status_code
+        self.reason = reason
+
+
 def get(call, url, **options):
     response = call('http.request', {'url': url, 'method': 'GET', **options})
-    if not isinstance(response, dict) or response.get('status_code') != 200:
-        raise ValueError('HTTP failure')
+    status = response.get('status_code') if isinstance(response, dict) else None
+    if type(status) is not int or not 100 <= status <= 599:
+        raise HttpError(None, 'unavailable')
+    if status in (401, 403):
+        raise HttpError(status, 'auth_required')
+    if status == 429:
+        raise HttpError(status, 'rate_limited')
+    if status >= 500:
+        raise HttpError(status, 'server_error')
+    if status != 200:
+        raise HttpError(status, 'http_error')
     body = response.get('body')
     if isinstance(body, list):
         if any(type(n) is not int or not 0 <= n <= 255 for n in body):
@@ -71,7 +87,7 @@ class XboxLibrary:
         local = params.get('local', True)
         if type(local) is not bool or source not in ('off', *HISTORY):
             raise Fault(-32602, 'Invalid sync options')
-        if 'job_id' in params and (type(params['job_id']) is not int or params['job_id'] <= 0):
+        if 'job_id' in params and (type(params['job_id']) is not int or not 0 < params['job_id'] < 2**63):
             raise Fault(-32602, 'Invalid job')
         installed, failures = self.scan() if local else ([], 0)
         check_deadline(params)
@@ -87,6 +103,8 @@ class XboxLibrary:
                     body = get(call, HISTORY[source], api_key_ref='xbl.io')
                 remote = history(body)
                 web = 'ok'
+            except HttpError as exc:
+                web = exc.reason
             except (Rejected, ValueError, RecursionError):
                 web = 'unavailable'
         games = []
@@ -98,7 +116,7 @@ class XboxLibrary:
             propose(call, games)
         report = {'proposed': len(games), 'local': local, 'local_errors': failures, 'history': web}
         if 'job_id' in params:
-            status = 'partial' if failures or web == 'unavailable' else 'complete'
+            status = 'partial' if failures or web not in ('off', 'ok') else 'complete'
             try:
                 call('jobs.progress', {'job_id': params['job_id'], 'percent': 100, 'status': status})
             except Rejected:
@@ -115,6 +133,8 @@ class XboxLibrary:
             product = product.upper()
             try:
                 return metadata(get(call, CATALOG + product), product)
+            except HttpError as exc:
+                raise Fault(-32001, f'Catalog {exc.reason}') from None
             except (Rejected, ValueError, RecursionError):
                 raise Fault(-32001, 'Catalog unavailable') from None
         if method == 'action.invoke':
