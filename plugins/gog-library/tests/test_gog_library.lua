@@ -65,9 +65,9 @@ test('retry keys are stable but a changed payload has a different key', function
     library_sync(raw)
     library_sync((raw:gsub('Online', 'Updated')))
     local writes = calls['games.propose']
-    local key = decode(writes[1]).idempotency_key
-    assert(key and key == decode(writes[2]).idempotency_key)
-    assert(key ~= decode(writes[3]).idempotency_key)
+    local function key(i) return assert(writes[i]:match('"idempotency_key":"([^"]+)"')) end
+    local first = key(1)
+    assert(#first <= 64 and first == key(2) and first ~= key(3))
 end)
 
 test('null object fields fall back; duplicate after null rejects the page', function()
@@ -133,6 +133,31 @@ end)
 test('oversized account page is rejected before proposals', function()
     local raw = [[{"scan_local":false,"web_json":{"owned":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]}}]]
     assert(decode(library_sync(raw)).error == 'page_too_large' and not calls['games.propose'])
+end)
+
+test('unsafe launch and installation paths stay out of proposals', function()
+    local unsafe = {[[..\..\Windows\System32\cmd.exe]], 'powershell.exe', [[\\server\share\Game.exe]],
+        'bin/Game&Other.exe', 'bin/../Game.exe', [[bin\PwSh.CmD. ]], 'C:Game.exe', '/Game.exe', 'G\tame.exe'}
+    local task = {primary = true, path = 'bin/Game.exe', workingDir = 'a&b'}
+    local first = {primary = true}
+    local info = {gameId = 42, workingDir = [[..\outside]], playTasks = setmetatable({first, task}, array)}
+    local files = {{path = [[\\server\Games\goggame-42.info]], content = info}}
+    for _, path in ipairs(unsafe) do
+        first.path = path
+        local rows = {}
+        assert(scan(files, rows))
+        local row = rows['42']
+        assert(row.launch_executable == 'bin/Game.exe', path)
+        assert(row.working_dir == nil and row.install_directory == nil)
+    end
+end)
+
+test('invalid product IDs and titles yield to valid alternatives', function()
+    for _, invalid in ipairs({0, '', '   '}) do
+        local item = {id = invalid, gameId = 42, title = invalid, name = 'Fallback'}
+        local rows = web_games(setmetatable({item}, array))
+        assert(rows['42'].name == 'Fallback')
+    end
 end)
 
 print('gog-library: ' .. passed .. ' passed')

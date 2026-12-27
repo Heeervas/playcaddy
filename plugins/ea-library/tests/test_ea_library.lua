@@ -64,9 +64,9 @@ test('retry keys are stable but a changed payload has a different key', function
     library_sync(raw)
     library_sync((raw:gsub('Online', 'Updated')))
     local writes = calls['games.propose']
-    local key = decode(writes[1]).idempotency_key
-    assert(key and key == decode(writes[2]).idempotency_key)
-    assert(key ~= decode(writes[3]).idempotency_key)
+    local function key(i) return assert(writes[i]:match('"idempotency_key":"([^"]+)"')) end
+    local first = key(1)
+    assert(#first <= 64 and first == key(2) and first ~= key(3))
 end)
 
 test('null object fields fall back; duplicate after null rejects the page', function()
@@ -124,6 +124,14 @@ test('unbalanced XML, DTD and duplicate identities are not installations', funct
     assert(not calls['games.propose'])
 end)
 
+test('garbage, nested tags and malformed declarations fail closed', function()
+    for _, xml in ipairs({'junk<a><offerId>A</offerId></a>', '<a x=<bad><offerId>A</offerId></a>',
+        '<?xml version="1.0"><a><offerId>A</offerId></a>', '<a><?xml version="1.0"?><offerId>A</offerId></a>',
+        '<?xmlbad?><a><offerId>A</offerId></a>'}) do
+        assert(not installer(xml), xml)
+    end
+end)
+
 test('install metadata, inactive entitlements, null offers and URI injection', function()
     local result = decode(library_sync([[{"files":[{"path":"D:/More/install.json","content":{"offerId":"OFFER:42","gameTitle":"More"}}],"web_json":{"entitlements":[{"offerId":null,"productId":"OFFER:42"},{"offerId":"BAD&x=3"},{"offerId":"B","status":"DISABLED"}]}}]]))
     assert(result.ok and result.proposed == 1 and decode(calls['games.propose'][1]).install_directory == 'D:/More')
@@ -133,6 +141,44 @@ test('EA App scheme is explicit and never a caller-provided URI', function()
     local raw = [[{"action":"ea.play","source":"ea-library","store_game_id":"OFFER:42","request_id":"a","launch_scheme":"ea"}]]
     assert(decode(action_invoke(raw)).ok)
     assert(decode(calls['launch.request'][1]).path == 'ea://launchgame/OFFER:42')
+end)
+
+test('unsafe launch and installation paths stay out of proposals', function()
+    local unsafe = {[[..\..\Windows\System32\cmd.exe]], 'powershell.exe', [[\\server\share\Game.exe]],
+        'bin/Game&Other.exe', 'bin/../Game.exe', [[bin\PwSh.CmD. ]], 'C:Game.exe', '/Game.exe', 'G\tame.exe'}
+    local info = {offerId = 'A', installLocation = [[\\server\Games]], installDir = 'bad|dir'}
+    local files = {{path = 'C:/Demo/install.json', content = info}}
+    for _, path in ipairs(unsafe) do
+        info.executable = path
+        local rows = {}
+        assert(scan(files, rows) and rows.A.launch_executable == nil, path)
+        assert(rows.A.install_directory == 'C:/Demo')
+    end
+end)
+
+test('invalid offer, directory and title fields fall through independently', function()
+    local info = {offerId = '', offerID = 'A', installLocation = 0, installDir = 'D:/Demo',
+        displayName = '   ', gameTitle = 'Local'}
+    local rows = {}
+    assert(scan({{path = 'install.json', content = info}}, rows))
+    local row = rows.A
+    assert(row.store_game_id == 'A' and row.name == 'Local' and row.install_directory == 'D:/Demo')
+    local item = {offerId = 0, offerID = '', productId = 'B', displayName = '', title = ' ', name = 'Web'}
+    assert(web_games(setmetatable({item}, array)).B.name == 'Web')
+end)
+
+test('BOM and empty translations preserve the previous title', function()
+    local xml = '\239\187\191' .. [[<?xml version="1.0"?><game><offerId>A</offerId>
+        <gameTitle>First</gameTitle><gameTitle locale="es"> </gameTitle></game>]]
+    local rows = {}
+    assert(scan({{path = file.path, content = xml}}, rows) and rows.A.name == 'First')
+end)
+
+test('oversized XML fails locally without scanning or proposing', function()
+    local xml = '<game><offerId>A</offerId></game>' .. string.rep(string.rep(' ', 256), 256)
+    assert(not installer(xml))
+    local raw = '{"files":[{"path":"installerdata.xml","content":"' .. xml .. '"}]}'
+    assert(decode(library_sync(raw)).local_failed and not calls['games.propose'])
 end)
 
 print('ea-library: ' .. passed .. ' passed')

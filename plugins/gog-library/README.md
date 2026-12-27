@@ -16,8 +16,10 @@ with `action: "gog.sync"`. Example offline input:
 Each local `goggame-<id>.info` must agree with the positive decimal `gameId`.
 The parent directory is the install location. A `primary` or `isPrimary` file
 task in `playTasks` supplies `launch_executable` and `working_dir` (task or
-file `workingDir`). These are metadata only. Play opens the Galaxy game view
-via `goggalaxy://openGameView/<id>`; it never executes a manifest command.
+file `workingDir`). Only safe relative paths are accepted. Unsafe primary
+tasks are skipped; an unsafe manifest parent is omitted. Play opens the
+Galaxy game view via `goggalaxy://openGameView/<id>`; it never executes a
+manifest command.
 
 Accepts `getFilteredProducts` pages with `products`, account `owned` or `games`
 lists, or a bare array. IDs can be strings or safe positive JSON integers.
@@ -38,7 +40,8 @@ An ID-only patch omits the title rather than renaming an existing game.
   the host must preserve omitted fields. No scan infers uninstall. On failed
   reads the other source may still contribute. Check `local_failed`,
   `web_failed`, `proposed` and `rejected`; `jobs.progress` is best effort.
-  Retry the page after failure: each proposal has a length-framed content key.
+  Retry the page after failure: each proposal has a compact key derived
+  from its length-framed fields.
 
 ## Auth, UI and play
 

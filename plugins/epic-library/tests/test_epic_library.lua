@@ -65,9 +65,9 @@ test('retry keys are stable but a changed payload has a different key', function
     library_sync(raw)
     library_sync((raw:gsub('Online', 'Updated')))
     local writes = calls['games.propose']
-    local key = decode(writes[1]).idempotency_key
-    assert(key and key == decode(writes[2]).idempotency_key)
-    assert(key ~= decode(writes[3]).idempotency_key)
+    local function key(i) return assert(writes[i]:match('"idempotency_key":"([^"]+)"')) end
+    local first = key(1)
+    assert(#first <= 64 and first == key(2) and first ~= key(3))
 end)
 
 test('null object fields fall back; duplicate after null rejects the page', function()
@@ -140,6 +140,31 @@ end)
 test('a conflicting primary source cannot acquire Epic actions', function()
     local raw = [[{"slot":"game.context_actions","source":"epic","primary_source":"gog-library","store_game_id":"A1","app_name":"Example"}]]
     assert(ui_resolve(raw) == 'null')
+end)
+
+test('unsafe launch and installation paths stay out of proposals', function()
+    local unsafe = {[[..\..\Windows\System32\cmd.exe]], 'powershell.exe', [[\\server\share\Game.exe]],
+        'bin/Game&Other.exe', 'bin/../Game.exe', [[bin\PwSh.CmD. ]], 'C:Game.exe', '/Game.exe', 'G\tame.exe'}
+    local item, rows = decode(file.content), {}
+    local files = {{path = file.path, content = item}}
+    for _, path in ipairs(unsafe) do
+        item.LaunchExecutable = path
+        assert(scan(files, rows) and rows.A1.launch_executable == nil, path)
+    end
+    item.InstallLocation = [[\\server\Games]]
+    assert(not scan(files, {}))
+end)
+
+test('invalid catalog, app and installation fields fall through independently', function()
+    local dat = {path = 'LauncherInstalled.dat', content = {InstallationList = setmetatable({
+        {AppName = '', ArtifactId = 'Example', ItemId = 0, CatalogItemId = 'A1', InstallLocation = 'D:/Demo'}}, array)}}
+    local rows = {}
+    assert(scan({dat}, rows) and rows.A1.app_name == 'Example')
+    local item = {catalogItemId = '', id = 'A1', title = 0, displayName = ' ', metadata = {title = 'Meta'},
+        appName = 0, artifactId = ''}
+    local catalog = {A1 = {title = '   ', appName = 'Example'}}
+    local row = web_games(setmetatable({item}, array), {catalog_json = catalog}).A1
+    assert(row.name == 'Meta' and row.app_name == 'Example')
 end)
 
 print('epic-library: ' .. passed .. ' passed')

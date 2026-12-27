@@ -98,15 +98,16 @@ local function decode(s)
     return result
 end
 
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do ESC_MAP[string.char(i)] = string.format('\\u%04x', i) end
+
 -- Only encode locally built objects, nonempty lists, strings, booleans and integers.
 local function encode(v)
     if v == null or v == nil then return 'null' end
     if type(v) == 'number' then return string.format('%.0f', v) end
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
     if #v > 0 or getmetatable(v) == array then
@@ -160,15 +161,41 @@ local function game(id, name)
 end
 
 local function installed(row, directory, size)
-    row.install_directory = text(directory)
+    row.install_directory = directory
     row.is_installed = true
     if valid_id(size) then row.install_size = size end
     return row
 end
 
 local function filename(path)
-    local name = path:reverse():match('^[^/\\]+')
-    return name and name:reverse():lower() or ''
+    local name = path:match('^.*[/\\](.*)$') or path
+    return name:lower()
+end
+
+-- Allow local install roots, but never UNC/device paths or parent segments.
+local function safe_install_dir(v)
+    if not text(v) or v:find('[|&;`$<>^"]') or v:find('^ ') or v:find('^[/\\][/\\]') then return nil end
+    -- A colon is valid only in a rooted drive prefix.
+    local start = v:match('^[a-zA-Z]:[/\\]') and 3 or 1
+    if v:find(':', start, true) or ('/' .. v .. '/'):find('[/\\]%.%. *[/\\]') then return nil end
+    return v
+end
+
+local function safe_working_dir(v)
+    if safe_install_dir(v) and not v:find('^[/\\]') and not v:find('^[a-zA-Z]:') then return v end
+end
+
+local interpreters = {cmd = true, powershell = true, pwsh = true, wscript = true,
+    cscript = true, mshta = true, bash = true, sh = true}
+local extensions = {exe = true, bat = true, cmd = true, ps1 = true, vbs = true, com = true}
+
+local function safe_executable(v)
+    if not safe_working_dir(v) then return nil end
+    -- Win32 ignores trailing dots and spaces. Strip from the reverse to avoid backtracking.
+    local base = filename(v):reverse():gsub('^[. ]+', ''):reverse()
+    local stem, ext = base:match('^(%a+)%.(%w+)$')
+    if base == '' or interpreters[base] or (extensions[ext] and interpreters[stem]) then return nil end
+    return v
 end
 
 local function parent(path)
@@ -221,10 +248,13 @@ end
 -- Restricted installer XML: consume each tag once. No DTD, external entities,
 -- or searches for a closing tag across an unbounded suffix.
 local function installer(xml)
-    local stack, data, pos, root = {}, {}, 1, false
+    if #xml > 65536 then return nil end
+    local pos = xml:sub(1, 3) == '\239\187\191' and 4 or 1
+    local stack, data, root, declared = {}, {}, false, false
     while true do
         local open = xml:find('<', pos, true)
         if not open then break end
+        if #stack == 0 and xml:sub(pos, open - 1):find('%S') then return nil end
         local close = xml:find('>', open + 1, true)
         if not close then return nil end
         local tag = xml:sub(open + 1, close - 1)
@@ -234,17 +264,27 @@ local function installer(xml)
             local stop = xml:find('-->', open + 4, true)
             if not stop then return nil end
             close = stop + 2
+        elseif tag:find('<', 1, true) then
+            return nil
+        elseif tag:sub(1, 1) == '?' then
+            if declared or root or #stack ~= 0 or not tag:match('^%?xml%s+version%s*=')
+                or tag:sub(-1) ~= '?' then return nil end
+            declared = true
         elseif tag:sub(1, 1) == '/' then
             local name = tag:sub(2)
             if not top or name ~= top.name then return nil end
             stack[#stack] = nil
             local key = top.key
             if key then
-                if key == 'offerId' and data[key] then return nil end
-                data[key] = xml_text(xml:sub(pos, open - 1))
-                if key == 'offerId' and not data[key] then return nil end
+                local val = xml_text(xml:sub(pos, open - 1))
+                if val then
+                    if key == 'offerId' and data[key] then return nil end
+                    data[key] = val
+                elseif key == 'offerId' and not data[key] then
+                    return nil
+                end
             end
-        elseif tag:sub(1, 4) ~= '?xml' then
+        else
             local stop = tag:find('[%s/]') or #tag + 1
             local name = tag:sub(1, stop - 1)
             if name == '' or name:find('[^%w_.:%-]') or #stack >= 32 or (#stack == 0 and root) then return nil end
@@ -270,11 +310,13 @@ local function scan(files, rows)
             info = document(file.content)
         end
         if not record(info) then return false end
-        local id = store_id(info.offerId or info.offerID)
+        local id = store_id(info.offerId) or store_id(info.offerID)
         if not id then return false end
-        local directory = info.installLocation or info.installDir or parent(file.path)
-        local row = installed(game(id, info.displayName or info.gameTitle), directory, info.installSize)
-        row.launch_executable = text(info.executable)
+        local directory = safe_install_dir(info.installLocation) or safe_install_dir(info.installDir)
+            or safe_install_dir(parent(file.path))
+        local title = text(info.displayName) or text(info.gameTitle)
+        local row = installed(game(id, title), directory, info.installSize)
+        row.launch_executable = safe_executable(info.executable)
         rows[id] = row
     end
     return true
@@ -287,8 +329,8 @@ local function web_games(page)
     local rows = {}
     for _, item in ipairs(items) do
         if record(item) and (not item.status or item.status == 'ACTIVE') then
-            local id = store_id(item.offerId or item.offerID or item.productId)
-            if id then rows[id] = game(id, item.displayName or item.title or item.name) end
+            local id = store_id(item.offerId) or store_id(item.offerID) or store_id(item.productId)
+            if id then rows[id] = game(id, text(item.displayName) or text(item.title) or text(item.name)) end
         end
     end
     return rows
@@ -303,10 +345,22 @@ local function proposal(row)
     return row
 end
 
+-- Two rolling checksums over framed bytes, for retry identity only. Products
+-- stay below 2^53 so Lua numbers represent each intermediate exactly.
+local function digest(s)
+    local a, b = 1, 1
+    for i = 1, #s do
+        local byte = s:byte(i)
+        a = (a * 65599 + byte) % 2147483647
+        b = (b * 257 + byte) % 2147483629
+    end
+    return string.format('%08x%08x', a, b)
+end
+
 -- Frame each variable field by its byte count: colons, quotes and path
 -- separators are data, not delimiters. Empty strings are never valid fields.
 local function game_key(row)
-    local parts = {plugin, ':game:v1:'}
+    local parts = {}
     for _, field in ipairs({'store_game_id', 'name', 'is_installed', 'install_directory',
         'install_size', 'launch_executable'}) do
         local value = row[field]
@@ -314,7 +368,7 @@ local function game_key(row)
         value = tostring(value or '')
         parts[#parts + 1] = #value .. ':' .. value
     end
-    return table.concat(parts)
+    return plugin .. ':game:v2:' .. digest(table.concat(parts))
 end
 
 -- A page is additive. Absence, partial reads and HTTP ownership are never
@@ -376,7 +430,13 @@ end
 
 function initialize() return '{"protocol":1}' end
 function shutdown() return '{"ok":true}' end
-function library_sync(raw) return sync(decode(raw)) end
+function library_sync(raw)
+    -- An oversized inline installer also exceeds the enclosing JSON budget.
+    if #raw > 65536 then
+        return encode({ok = false, error = 'page_too_large', local_failed = true, proposed = 0, rejected = 0})
+    end
+    return sync(decode(raw))
+end
 
 function job_run(raw)
     local p = decode(raw)
@@ -429,7 +489,7 @@ function action_invoke(raw)
     local request = text(p.request_id) or text(p.idempotency_key)
     if valid_id(p.request_id) then request = p.request_id end
     if not uri or not request then return failure('invalid_launch') end
-    local key = plugin .. ':play:' .. encode({request, g.store_game_id, uri})
+    local key = plugin .. ':play:v2:' .. digest(encode({request, g.store_game_id, uri}))
     if not rpc('launch.request', {plugin_id = plugin, action_type = 'url', path = uri,
         idempotency_key = key}) then return failure('launch_failed') end
     return '{"ok":true}'

@@ -18,6 +18,8 @@ The local page contains `.item` files and optionally `LauncherInstalled.dat`.
 `.item` wins over the installation list. `DisplayName`, `InstallLocation`,
 `InstallSize` and `LaunchExecutable` are local metadata. An app name alone is
 not a catalog ID. Incomplete `.item` records are not installation evidence.
+A complete `.item` requires a safe local install directory. Unsafe or
+absolute launch executables are omitted.
 
 For library data use `records` (`items`, `elements` or a bare array also work).
 Optional `catalog_json` maps IDs to `{title,appName}`. The app name, not the
@@ -39,7 +41,8 @@ Play requires `app_name` as well as `store_game_id`.
   the host must preserve omitted fields. No scan infers uninstall. On failed
   reads the other source may still contribute. Check `local_failed`,
   `web_failed`, `proposed` and `rejected`; `jobs.progress` is best effort.
-  Retry the page after failure: each proposal has a length-framed content key.
+  Retry the page after failure: each proposal has a compact key derived
+  from its length-framed fields.
 
 ## Auth, UI and play
 

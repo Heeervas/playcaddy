@@ -98,15 +98,16 @@ local function decode(s)
     return result
 end
 
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do ESC_MAP[string.char(i)] = string.format('\\u%04x', i) end
+
 -- Only encode locally built objects, nonempty lists, strings, booleans and integers.
 local function encode(v)
     if v == null or v == nil then return 'null' end
     if type(v) == 'number' then return string.format('%.0f', v) end
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
     if #v > 0 or getmetatable(v) == array then
@@ -160,15 +161,41 @@ local function game(id, name)
 end
 
 local function installed(row, directory, size)
-    row.install_directory = text(directory)
+    row.install_directory = directory
     row.is_installed = true
     if valid_id(size) then row.install_size = size end
     return row
 end
 
 local function filename(path)
-    local name = path:reverse():match('^[^/\\]+')
-    return name and name:reverse():lower() or ''
+    local name = path:match('^.*[/\\](.*)$') or path
+    return name:lower()
+end
+
+-- Allow local install roots, but never UNC/device paths or parent segments.
+local function safe_install_dir(v)
+    if not text(v) or v:find('[|&;`$<>^"]') or v:find('^ ') or v:find('^[/\\][/\\]') then return nil end
+    -- A colon is valid only in a rooted drive prefix.
+    local start = v:match('^[a-zA-Z]:[/\\]') and 3 or 1
+    if v:find(':', start, true) or ('/' .. v .. '/'):find('[/\\]%.%. *[/\\]') then return nil end
+    return v
+end
+
+local function safe_working_dir(v)
+    if safe_install_dir(v) and not v:find('^[/\\]') and not v:find('^[a-zA-Z]:') then return v end
+end
+
+local interpreters = {cmd = true, powershell = true, pwsh = true, wscript = true,
+    cscript = true, mshta = true, bash = true, sh = true}
+local extensions = {exe = true, bat = true, cmd = true, ps1 = true, vbs = true, com = true}
+
+local function safe_executable(v)
+    if not safe_working_dir(v) then return nil end
+    -- Win32 ignores trailing dots and spaces. Strip from the reverse to avoid backtracking.
+    local base = filename(v):reverse():gsub('^[. ]+', ''):reverse()
+    local stem, ext = base:match('^(%a+)%.(%w+)$')
+    if base == '' or interpreters[base] or (extensions[ext] and interpreters[stem]) then return nil end
+    return v
 end
 
 local function parent(path)
@@ -208,7 +235,7 @@ local function primary_task(tasks)
     if getmetatable(tasks) ~= array then return nil end
     for _, task in ipairs(tasks) do
         if record(task) and (task.primary == true or task.isPrimary == true)
-            and (not task.type or task.type == 'FileTask') and text(task.path) then
+            and (not task.type or task.type == 'FileTask') and safe_executable(task.path) then
             return task
         end
     end
@@ -220,11 +247,11 @@ local function scan(files, rows)
         local id = filename(file.path):match('^goggame%-(%d+)%.info$')
         local info = document(file.content)
         if not id or not record(info) or store_id(info.gameId) ~= id then return false end
-        local row = installed(game(id, info.name), parent(file.path), info.installSize)
+        local row = installed(game(id, info.name), safe_install_dir(parent(file.path)), info.installSize)
         local task = primary_task(info.playTasks)
         if task then
             row.launch_executable = task.path
-            row.working_dir = text(task.workingDir) or text(info.workingDir)
+            row.working_dir = safe_working_dir(task.workingDir) or safe_working_dir(info.workingDir)
         end
         rows[id] = row
     end
@@ -239,8 +266,8 @@ local function web_games(page)
     for _, item in ipairs(items) do
         local id, name
         if record(item) then
-            id = store_id(item.id or item.gameId)
-            name = item.title or item.name
+            id = store_id(item.id) or store_id(item.gameId)
+            name = text(item.title) or text(item.name)
         else
             id = store_id(item)
         end
@@ -258,10 +285,22 @@ local function proposal(row)
     return row
 end
 
+-- Two rolling checksums over framed bytes, for retry identity only. Products
+-- stay below 2^53 so Lua numbers represent each intermediate exactly.
+local function digest(s)
+    local a, b = 1, 1
+    for i = 1, #s do
+        local byte = s:byte(i)
+        a = (a * 65599 + byte) % 2147483647
+        b = (b * 257 + byte) % 2147483629
+    end
+    return string.format('%08x%08x', a, b)
+end
+
 -- Frame each variable field by its byte count: colons, quotes and path
 -- separators are data, not delimiters. Empty strings are never valid fields.
 local function game_key(row)
-    local parts = {plugin, ':game:v1:'}
+    local parts = {}
     for _, field in ipairs({'store_game_id', 'name', 'is_installed', 'install_directory',
         'install_size', 'launch_executable', 'working_dir'}) do
         local value = row[field]
@@ -269,7 +308,7 @@ local function game_key(row)
         value = tostring(value or '')
         parts[#parts + 1] = #value .. ':' .. value
     end
-    return table.concat(parts)
+    return plugin .. ':game:v2:' .. digest(table.concat(parts))
 end
 
 -- A page is additive. Absence, partial reads and HTTP ownership are never
@@ -384,7 +423,7 @@ function action_invoke(raw)
     local request = text(p.request_id) or text(p.idempotency_key)
     if valid_id(p.request_id) then request = p.request_id end
     if not uri or not request then return failure('invalid_launch') end
-    local key = plugin .. ':play:' .. encode({request, g.store_game_id, uri})
+    local key = plugin .. ':play:v2:' .. digest(encode({request, g.store_game_id, uri}))
     if not rpc('launch.request', {plugin_id = plugin, action_type = 'url', path = uri,
         idempotency_key = key}) then return failure('launch_failed') end
     return '{"ok":true}'

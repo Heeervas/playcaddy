@@ -16,9 +16,11 @@ with `action: "ea.sync"`. Example offline input:
 Local files are `installerdata.xml` or `install.json`. The restricted XML
 reader recognizes nested containers with simple text fields (`offerId`,
 `displayName` or `gameTitle`, `installLocation` or `installDir`, `executable`).
-It handles the five predefined entities and skips comments. It is not a full
+It accepts a UTF-8 BOM, handles the five predefined entities and skips
+comments. XML over 64 KiB fails the local scan. It is not a full
 XML parser: no DTD, external entities, CDATA or mixed content in fields.
-The executable is metadata, never a command.
+Only safe relative executables are retained as metadata. Unsafe install
+locations fall back to `installDir`, then to the manifest parent if safe.
 
 Web pages carry `entitlements`, `entitlement` or a bare array. Entries with
 an explicit status must be `ACTIVE`; identity comes from `offerId`, `offerID`
@@ -40,7 +42,8 @@ A game with `launch_scheme: "ea"` requests `ea://launchgame/<offerId>` instead.
   the host must preserve omitted fields. No scan infers uninstall. On failed
   reads the other source may still contribute. Check `local_failed`,
   `web_failed`, `proposed` and `rejected`; `jobs.progress` is best effort.
-  Retry the page after failure: each proposal has a length-framed content key.
+  Retry the page after failure: each proposal has a compact key derived
+  from its length-framed fields.
 
 ## Auth, UI and play
 
