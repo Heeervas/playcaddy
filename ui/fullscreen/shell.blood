@@ -117,6 +117,8 @@ pub struct FullscreenShell {
     pub strip_tab: StripTab,
     pub playing_game_id: Option<i64>,
     pub window_focused: bool,
+    /// False after exiting Fullscreen (`F11` / `SwitchToDesktop` / `Quit`) until re-entered.
+    pub mode_active: bool,
     priv library: FullscreenLibrary,
     priv labels: FullscreenLabels,
     /// Base screen (`HomeHub` or `LibraryStrip`) returned to when dismissing `GameDetail`.
@@ -135,6 +137,7 @@ pub struct FullscreenShell {
     priv home_focused_shelf_kind: Option<HomeShelfKind>,
     priv home_focused_game_id: Option<i64>,
     priv home_shelf_scroll_px: f32,
+    priv home_vertical_scroll_px: f32,
     priv detail_game_id: Option<i64>,
     /// Semantic identity of the focused `GameDetail` action (never hijacked by plugin inserts).
     priv detail_focused_action: DetailActionKind,
@@ -150,7 +153,8 @@ pub struct FullscreenShell {
     priv game_contributions: Map<i64, Vec<playcaddy.model.UiContribution>>,
     priv last_now_ms: u64,
     priv host_microtrailer_active: bool,
-    priv suppress_held_dirs_until_neutral: bool,
+    priv suppress_gamepad_until_neutral: bool,
+    priv suppress_repeat_keys_after_blur: bool,
     priv intents: Vec<FullscreenIntent>,
 }
 
@@ -189,6 +193,7 @@ pub fn FullscreenShell.new(
         strip_tab: .AllGames,
         playing_game_id: .None,
         window_focused: true,
+        mode_active: true,
         library: move library,
         labels: labels.clone(),
         detail_return_screen: start_screen,
@@ -203,6 +208,7 @@ pub fn FullscreenShell.new(
         home_focused_shelf_kind: .None,
         home_focused_game_id: .None,
         home_shelf_scroll_px: 0.0,
+        home_vertical_scroll_px: 0.0,
         detail_game_id: .None,
         detail_focused_action: .Play,
         detail_copy_index: 0u64,
@@ -215,7 +221,8 @@ pub fn FullscreenShell.new(
         game_contributions: Map.new(),
         last_now_ms: 0u64,
         host_microtrailer_active: false,
-        suppress_held_dirs_until_neutral: false,
+        suppress_gamepad_until_neutral: false,
+        suppress_repeat_keys_after_blur: false,
         intents: [],
     }
     if initial_ost > 0.0 {
@@ -241,9 +248,16 @@ pub fn FullscreenShell.drain_intents(mut s: FullscreenShell) -> Vec<FullscreenIn
     drained
 }
 
-/// Whether controller and keyboard input may currently act on the shell (foreground-only guard).
+/// Whether controller and keyboard input may currently act on the shell (active foreground guard).
 pub fn FullscreenShell.accepts_input(s: FullscreenShell) -> bool {
-    s.window_focused && s.playing_game_id.is_none()
+    s.mode_active && s.window_focused && s.playing_game_id.is_none()
+}
+
+/// Re-activates Fullscreen mode after a prior `SwitchToDesktop` / `F11` exit.
+pub fn FullscreenShell.enter_fullscreen(mut s: FullscreenShell, now_ms: u64) {
+    s.last_now_ms = now_ms
+    s.mode_active = true
+    s.reconcile_microtrailer_at(.Some(now_ms))
 }
 
 /// Currently focused game ID on the active surface (`HomeHub`, `LibraryStrip`, or `GameDetail`).
@@ -270,7 +284,13 @@ pub fn FullscreenShell.focused_game_id(s: FullscreenShell) -> Option<i64> {
 
 /// Whether microtrailers are currently permitted to arm/play.
 pub fn FullscreenShell.can_play_microtrailer(s: FullscreenShell) -> bool {
-    if !s.theme.media.microtrailers || !s.window_focused || s.playing_game_id.is_some() || s.activity.is_open() {
+    if !s.mode_active
+        || s.theme.meta.mode != .Fullscreen
+        || !s.theme.media.microtrailers
+        || !s.window_focused
+        || s.playing_game_id.is_some()
+        || s.activity.is_open()
+    {
         return false
     }
     match s.screen {
@@ -324,7 +344,11 @@ pub fn FullscreenShell.set_theme(mut s: FullscreenShell, theme: playcaddy.theme_
 
     let mt_tr = s.microtrailer.apply_media(s.theme.media)
     s.apply_microtrailer_transition(move mt_tr)
-    s.reconcile_microtrailer(s.last_now_ms)
+    if s.theme.meta.mode != .Fullscreen {
+        s.cancel_microtrailer()
+    } else {
+        s.reconcile_microtrailer_at(.None)
+    }
 
     let audio_upd = s.audio.apply_media(s.theme.media)
     s.apply_audio_update(audio_upd)
@@ -340,33 +364,37 @@ pub fn FullscreenShell.set_window_focused(mut s: FullscreenShell, focused: bool,
     s.last_now_ms = now_ms
     s.window_focused = focused
     if !focused {
-        s.suppress_held_dirs_until_neutral = true
+        s.suppress_gamepad_until_neutral = true
+        s.suppress_repeat_keys_after_blur = true
     }
     let upd = s.audio.set_window_focused(focused)
     s.apply_audio_update(upd)
     if !focused {
         s.cancel_microtrailer()
     } else {
-        s.reconcile_microtrailer(now_ms)
+        s.reconcile_microtrailer_at(.Some(now_ms))
     }
 }
 
 /// Updates whether a launched game is currently running. While a game runs, microtrailers are
-/// immediately stopped, pending SFX are purged, active host SFX are silenced, controller/keyboard
-/// dispatch is gated off, and strict unconditional background-mute holds both SFX and OST at `0.0`.
+/// immediately stopped, pending `LaunchGame` and `PlaySfx` intents are purged, active host SFX
+/// are silenced, controller/keyboard dispatch is gated off, and strict unconditional
+/// background-mute holds both SFX and OST at `0.0`.
 pub fn FullscreenShell.set_playing_game(mut s: FullscreenShell, game_id: Option<i64>, now_ms: u64) {
     s.last_now_ms = now_ms
     s.playing_game_id = game_id
     let running = game_id.is_some()
     if running {
-        s.suppress_held_dirs_until_neutral = true
+        s.suppress_gamepad_until_neutral = true
+        s.suppress_repeat_keys_after_blur = true
+        s.purge_pending_launch_intents()
     }
     let upd = s.audio.set_game_running(running)
     s.apply_audio_update(upd)
     if running {
         s.cancel_microtrailer()
     } else {
-        s.reconcile_microtrailer(now_ms)
+        s.reconcile_microtrailer_at(.Some(now_ms))
     }
 }
 
@@ -386,28 +414,33 @@ pub fn FullscreenShell.set_home_contributions(
 }
 
 /// Replaces `fullscreen.game` plugin slot contributions for `game_id`.
-/// Semantic `detail_focused_action` identity ensures new/removed plugin actions never hijack focus.
+/// Immediately commits reconciled fallback focus if the focused plugin action was removed,
+/// so later republishing of that action can never silently re-hijack focus.
 pub fn FullscreenShell.set_game_contributions(
     mut s: FullscreenShell,
     game_id: i64,
     move contributions: Vec<playcaddy.model.UiContribution>,
 ) {
     s.game_contributions.insert(game_id, move contributions)
+    if s.detail_game_id == .Some(game_id) {
+        s.reconcile_detail_focus()
+    }
 }
 
 /// Updates or inserts a game snapshot from the database and refreshes cached shelves, strip query,
-/// focus identity, and microtrailer target.
+/// focus identity, and pending microtrailer target (delay anchored on next `tick`).
 pub fn FullscreenShell.upsert_game(mut s: FullscreenShell, move game: FullscreenGame) {
     s.library.upsert(move game)
     s.refresh_library_views()
-    s.reconcile_microtrailer(s.last_now_ms)
+    s.reconcile_detail_focus()
+    s.reconcile_microtrailer_at(.None)
 }
 
 /// Advances delayed microtrailer timer at `now_ms`, reconciling target `(game_id, path)` first so
-/// a stale or filtered-out game's trailer can never start.
+/// a stale, filtered-out, or exited-mode trailer can never start.
 pub fn FullscreenShell.tick(mut s: FullscreenShell, now_ms: u64) {
     s.last_now_ms = now_ms
-    s.reconcile_microtrailer(now_ms)
+    s.reconcile_microtrailer_at(.Some(now_ms))
     let tr = s.microtrailer.tick(now_ms, s.can_play_microtrailer())
     s.apply_microtrailer_transition(move tr)
 }
@@ -441,8 +474,16 @@ pub fn FullscreenShell.notify_system_event(mut s: FullscreenShell) {
 }
 
 /// Direct host/UI activation of a game's primary action (`ResumeRunningGame` if already running,
-/// `LaunchGame` if installed, `InstallGame` otherwise). Never relaunches an already-running game!
+/// `LaunchGame` if installed, `InstallGame` otherwise).
+/// Guarded on foreground ownership (`mode_active && window_focused`) and never launches another
+/// game while a game is already running.
 pub fn FullscreenShell.activate_game_primary(mut s: FullscreenShell, game_id: i64) {
+    if !s.mode_active || !s.window_focused {
+        return
+    }
+    if s.playing_game_id is .Some(running_id) && running_id != game_id {
+        return
+    }
     s.launch_or_install(game_id)
 }
 
@@ -455,40 +496,44 @@ pub fn FullscreenShell.open_home_hub(mut s: FullscreenShell, now_ms: u64) {
     if !s.theme.layout.home_hub {
         return
     }
+    s.mode_active = true
     s.cancel_microtrailer()
     s.screen = .HomeHub
     s.detail_return_screen = .HomeHub
     s.overlay_return_screen = .HomeHub
     s.detail_game_id = .None
     s.ensure_home_focused_visible()
-    s.reconcile_microtrailer(now_ms)
+    s.reconcile_microtrailer_at(.Some(now_ms))
 }
 
 pub fn FullscreenShell.open_library_strip(mut s: FullscreenShell, now_ms: u64) {
     s.last_now_ms = now_ms
+    s.mode_active = true
     s.cancel_microtrailer()
     s.screen = .LibraryStrip
     s.detail_return_screen = .LibraryStrip
     s.overlay_return_screen = .LibraryStrip
     s.detail_game_id = .None
     s.relayout_for_screen()
-    s.reconcile_microtrailer(now_ms)
+    s.reconcile_microtrailer_at(.Some(now_ms))
 }
 
 pub fn FullscreenShell.open_game_detail(mut s: FullscreenShell, game_id: i64, now_ms: u64) {
     s.last_now_ms = now_ms
     let .Some(game) = s.library.find(game_id) else { return }
+    s.mode_active = true
     s.cancel_microtrailer()
     if s.screen == .HomeHub || s.screen == .LibraryStrip {
         s.detail_return_screen = s.screen
     }
+    let copies = normalized_duplicate_copies(game)
     s.detail_game_id = .Some(game_id)
     s.detail_focused_action = primary_action_kind_for(game.summary, s.playing_game_id == .Some(game_id))
-    s.detail_copy_index = resolve_duplicate_copy_index(game.duplicate_copies, game_id, 0u64)
+    s.detail_copy_index = resolve_duplicate_copy_index(copies, game_id, 0u64)
     s.detail_achievements_expanded = false
     s.screen = .GameDetail
     s.relayout_for_screen()
-    s.reconcile_microtrailer(now_ms)
+    s.reconcile_microtrailer_at(.Some(now_ms))
 }
 
 pub fn FullscreenShell.open_quick_menu(mut s: FullscreenShell) {
@@ -510,20 +555,21 @@ pub fn FullscreenShell.open_filter_drawer(mut s: FullscreenShell) {
     s.screen = .FilterDrawer
 }
 
-/// User-initiated toggle of the passive Activity Drawer overlay using the shell's latest timestamp.
+/// User-initiated toggle of the passive Activity Drawer overlay (untimestamped: microtrailer
+/// delay anchors cleanly on the next `tick(now_ms)`).
 pub fn FullscreenShell.toggle_activity_drawer(mut s: FullscreenShell) {
-    s.set_activity_drawer_open(!s.activity.is_open(), s.last_now_ms)
+    s.set_activity_drawer_open_at(!s.activity.is_open(), .None)
 }
 
 /// User-initiated toggle of the passive Activity Drawer overlay at explicit timestamp `now_ms`.
 pub fn FullscreenShell.toggle_activity_drawer_at(mut s: FullscreenShell, now_ms: u64) {
-    s.set_activity_drawer_open(!s.activity.is_open(), now_ms)
+    s.set_activity_drawer_open_at(!s.activity.is_open(), .Some(now_ms))
 }
 
 pub fn FullscreenShell.set_search_query(mut s: FullscreenShell, query: str) {
     s.filter.query = query.clone()
     s.refresh_strip_query()
-    s.reconcile_microtrailer(s.last_now_ms)
+    s.reconcile_microtrailer_at(.None)
 }
 
 pub fn FullscreenShell.set_sfx_volume(mut s: FullscreenShell, volume: f32) -> f32 {
@@ -563,9 +609,9 @@ pub fn FullscreenShell.trigger_activity_action(
 // Controller-First & Keyboard Input Dispatch
 // ---------------------------------------------------------------------------
 
-/// Polls an XInput `GamepadState` at `now_ms`, strictly gated on foreground focus
-/// (`window_focused && playing_game_id.is_none()`). Always updates `GamepadMapper` edge state so
-/// buttons held during blur/gameplay can never fire spurious edges upon returning to foreground.
+/// Polls an XInput `GamepadState` at `now_ms`, strictly gated on active foreground focus.
+/// Requires a fully-neutral gamepad sample (ALL buttons + D-pad + sticks released) after blur or
+/// gameplay before any button or directional action can fire.
 pub fn FullscreenShell.poll_gamepad(
     mut s: FullscreenShell,
     state: playcaddy.navigation.GamepadState,
@@ -575,20 +621,18 @@ pub fn FullscreenShell.poll_gamepad(
     // Always advance edge/repeat tracker so held physical inputs stay synced with hardware state.
     let actions = s.gamepad.poll(state, now_ms)
     if !s.accepts_input() {
+        s.suppress_gamepad_until_neutral = true
         return
     }
-    if s.suppress_held_dirs_until_neutral {
-        if is_gamepad_direction_neutral(state, s.gamepad.config) {
-            s.suppress_held_dirs_until_neutral = false
+    if s.suppress_gamepad_until_neutral {
+        if is_gamepad_fully_neutral(state, s.gamepad.config) {
+            s.suppress_gamepad_until_neutral = false
         }
+        return
     }
     for act in actions {
         match act {
-            .Move { dir } => {
-                if !s.suppress_held_dirs_until_neutral {
-                    s.handle_move(dir, now_ms)
-                }
-            }
+            .Move { dir } => { s.handle_move(dir, now_ms) }
             .Activate => { s.handle_confirm(now_ms) }
             .Back => { s.handle_back(now_ms) }
             .ContextMenu => { s.handle_x_button(now_ms) }
@@ -596,25 +640,45 @@ pub fn FullscreenShell.poll_gamepad(
             .ShoulderPrev => { s.handle_shoulder(-1i64, now_ms) }
             .ShoulderNext => { s.handle_shoulder(1i64, now_ms) }
             .ToggleDetails | .Guide => { s.handle_quick_menu_toggle(now_ms) }
-            .ToggleActivityDrawer => { s.set_activity_drawer_open(!s.activity.is_open(), now_ms) }
+            .ToggleActivityDrawer => { s.set_activity_drawer_open_at(!s.activity.is_open(), .Some(now_ms)) }
             .PageUp | .PageDown | .Home | .End | .NextZone | .PrevZone
             | .Focus { .. } | .ToggleSidebar | .ToggleFullscreen | .None => {}
         }
     }
 }
 
-/// Dispatches a keyboard event mapped via `playcaddy.navigation.map_key_to_action` (plus console
-/// Fullscreen shortcuts `Tab`/`Shift+Tab` HomeHub<->Library, `Ctrl+D` QuickMenu, `S` Search/Sort).
-/// Strictly gated on foreground focus and overlay guards.
+/// Dispatches a fresh (non-repeat) keyboard event.
 pub fn FullscreenShell.dispatch_key(
     mut s: FullscreenShell,
     key: playcaddy.navigation.KeyCode,
     mods: playcaddy.navigation.KeyModifiers,
     now_ms: u64,
 ) {
+    s.dispatch_key_event(key, mods, false, now_ms)
+}
+
+/// Dispatches a keyboard event with explicit `is_repeat` flag:
+/// - Discrete confirm/dismiss/toggle keys (`Enter`, `Space`, `Escape`, `F11`, `Tab`, `Char`)
+///   ALWAYS ignore OS auto-repeat (`is_repeat == true`).
+/// - After blur or gameplay, ALL auto-repeat key events are suppressed until key-up or a clean
+///   fresh key press.
+pub fn FullscreenShell.dispatch_key_event(
+    mut s: FullscreenShell,
+    key: playcaddy.navigation.KeyCode,
+    mods: playcaddy.navigation.KeyModifiers,
+    is_repeat: bool,
+    now_ms: u64,
+) {
     s.last_now_ms = now_ms
     if !s.accepts_input() {
         return
+    }
+    if is_repeat {
+        if s.suppress_repeat_keys_after_blur || is_discrete_key(key) {
+            return
+        }
+    } else {
+        s.suppress_repeat_keys_after_blur = false
     }
     // Console Fullscreen shortcut: bare `S` invokes Y-button semantics (Search/Sort / Achievements).
     if key is .Char { ch } && !mods.ctrl && !mods.alt && (ch == 115u32 || ch == 83u32) {
@@ -623,6 +687,11 @@ pub fn FullscreenShell.dispatch_key(
     }
     let action = playcaddy.navigation.map_key_to_action(key, mods)
     s.dispatch_action(action, now_ms)
+}
+
+/// Notifies the shell that a key was released, clearing post-blur auto-repeat suppression.
+pub fn FullscreenShell.notify_key_up(mut s: FullscreenShell, _key: playcaddy.navigation.KeyCode) {
+    s.suppress_repeat_keys_after_blur = false
 }
 
 /// Dispatches a `NavigationAction` directly, strictly gated on foreground focus and overlay guards.
@@ -651,8 +720,9 @@ pub fn FullscreenShell.dispatch_action(
         .ShoulderPrev => { s.handle_shoulder(-1i64, now_ms) }
         .ShoulderNext => { s.handle_shoulder(1i64, now_ms) }
         .ToggleDetails | .Guide => { s.handle_quick_menu_toggle(now_ms) }
-        .ToggleActivityDrawer => { s.set_activity_drawer_open(!s.activity.is_open(), now_ms) }
+        .ToggleActivityDrawer => { s.set_activity_drawer_open_at(!s.activity.is_open(), .Some(now_ms)) }
         .ToggleFullscreen => {
+            s.mode_active = false
             s.cancel_microtrailer()
             s.emit_sfx(.Back)
             s.intents.push(.SwitchToDesktop)
@@ -676,7 +746,7 @@ pub fn FullscreenShell.dispatch_action(
                 if out.moved_selection {
                     s.ensure_strip_focused_unclipped()
                     s.emit_sfx(.NavMove)
-                    s.reconcile_microtrailer(now_ms)
+                    s.reconcile_microtrailer_at(.Some(now_ms))
                 }
             }
         }
@@ -793,7 +863,7 @@ priv fn FullscreenShell.move_in_home_hub(
         s.capture_home_focus_identity()
         s.ensure_home_focused_visible()
         s.emit_sfx(.NavMove)
-        s.reconcile_microtrailer(now_ms)
+        s.reconcile_microtrailer_at(.Some(now_ms))
     }
 }
 
@@ -843,7 +913,7 @@ priv fn FullscreenShell.move_in_library_strip(
     if moved {
         s.ensure_strip_focused_unclipped()
         s.emit_sfx(.NavMove)
-        s.reconcile_microtrailer(now_ms)
+        s.reconcile_microtrailer_at(.Some(now_ms))
     }
 }
 
@@ -874,7 +944,7 @@ priv fn FullscreenShell.move_in_game_detail(
     if next != cur {
         s.detail_focused_action = model.actions[next].kind.clone()
         s.emit_sfx(.NavMove)
-        s.reconcile_microtrailer(now_ms)
+        s.reconcile_microtrailer_at(.Some(now_ms))
     }
 }
 
@@ -981,7 +1051,7 @@ priv fn FullscreenShell.handle_confirm(mut s: FullscreenShell, now_ms: u64) {
 
 priv fn FullscreenShell.handle_back(mut s: FullscreenShell, now_ms: u64) {
     if s.activity.is_open() {
-        s.set_activity_drawer_open(false, now_ms)
+        s.set_activity_drawer_open_at(false, .Some(now_ms))
         return
     }
     match s.screen {
@@ -996,7 +1066,7 @@ priv fn FullscreenShell.handle_back(mut s: FullscreenShell, now_ms: u64) {
             }
             s.relayout_for_screen()
             s.emit_sfx(.Back)
-            s.reconcile_microtrailer(now_ms)
+            s.reconcile_microtrailer_at(.Some(now_ms))
         }
         .GameDetail => {
             s.cancel_microtrailer()
@@ -1009,7 +1079,7 @@ priv fn FullscreenShell.handle_back(mut s: FullscreenShell, now_ms: u64) {
             s.screen = dest
             s.relayout_for_screen()
             s.emit_sfx(.Back)
-            s.reconcile_microtrailer(now_ms)
+            s.reconcile_microtrailer_at(.Some(now_ms))
         }
         .LibraryStrip => {
             if s.theme.layout.home_hub {
@@ -1022,10 +1092,11 @@ priv fn FullscreenShell.handle_back(mut s: FullscreenShell, now_ms: u64) {
                 s.cancel_microtrailer()
                 s.home_focus_on_hero = true
                 s.home_shelf_scroll_px = 0.0
+                s.home_vertical_scroll_px = 0.0
                 s.home_focused_shelf_kind = .None
                 s.home_focused_game_id = .None
                 s.emit_sfx(.Back)
-                s.reconcile_microtrailer(now_ms)
+                s.reconcile_microtrailer_at(.Some(now_ms))
             }
         }
     }
@@ -1047,7 +1118,7 @@ priv fn FullscreenShell.handle_x_button(mut s: FullscreenShell, now_ms: u64) {
         .FilterDrawer => {
             s.filter = FullscreenFilter.default()
             s.refresh_strip_query()
-            s.reconcile_microtrailer(now_ms)
+            s.reconcile_microtrailer_at(.Some(now_ms))
             s.emit_sfx(.Back)
         }
         .QuickMenu => {
@@ -1068,7 +1139,7 @@ priv fn FullscreenShell.handle_y_button(mut s: FullscreenShell, now_ms: u64) {
             s.filter.sort_by = next_sort_field(s.filter.sort_by)
             s.refresh_strip_query()
             s.emit_sfx(.NavMove)
-            s.reconcile_microtrailer(now_ms)
+            s.reconcile_microtrailer_at(.Some(now_ms))
         }
         .HomeHub => {
             s.emit_sfx(.Activate)
@@ -1115,13 +1186,13 @@ priv fn FullscreenShell.handle_shoulder(mut s: FullscreenShell, delta: i64, now_
             s.capture_home_focus_identity()
             s.ensure_home_focused_visible()
             s.emit_sfx(.NavMove)
-            s.reconcile_microtrailer(now_ms)
+            s.reconcile_microtrailer_at(.Some(now_ms))
         }
         .LibraryStrip => {
             s.strip_tab = cycle_strip_tab(s.strip_tab, delta)
             s.apply_strip_tab_filter()
             s.emit_sfx(.NavMove)
-            s.reconcile_microtrailer(now_ms)
+            s.reconcile_microtrailer_at(.Some(now_ms))
         }
         .GameDetail => {
             s.cycle_duplicate_copy(delta, now_ms)
@@ -1133,7 +1204,7 @@ priv fn FullscreenShell.handle_shoulder(mut s: FullscreenShell, delta: i64, now_
 /// `Start` / `Guide` / `Ctrl+D`: opens or toggles `QuickMenu`.
 priv fn FullscreenShell.handle_quick_menu_toggle(mut s: FullscreenShell, now_ms: u64) {
     if s.activity.is_open() {
-        s.set_activity_drawer_open(false, now_ms)
+        s.set_activity_drawer_open_at(false, .Some(now_ms))
     }
     if s.screen == .QuickMenu {
         s.handle_back(now_ms)
@@ -1183,6 +1254,7 @@ priv fn FullscreenShell.activate_quick_menu_item(mut s: FullscreenShell, now_ms:
     let chosen = s.quick_menu_selected
     match chosen {
         .SwitchToDesktop => {
+            s.mode_active = false
             s.cancel_microtrailer()
             s.emit_sfx(.Activate)
             s.intents.push(.SwitchToDesktop)
@@ -1197,7 +1269,7 @@ priv fn FullscreenShell.activate_quick_menu_item(mut s: FullscreenShell, now_ms:
                 s.screen = dest
             }
             s.relayout_for_screen()
-            s.set_activity_drawer_open(!s.activity.is_open(), now_ms)
+            s.set_activity_drawer_open_at(!s.activity.is_open(), .Some(now_ms))
         }
         .ToggleAudioMute => {
             s.toggle_audio_mute()
@@ -1226,6 +1298,7 @@ priv fn FullscreenShell.activate_quick_menu_item(mut s: FullscreenShell, now_ms:
             s.open_library_strip(now_ms)
         }
         .Quit => {
+            s.mode_active = false
             s.cancel_microtrailer()
             s.emit_sfx(.Back)
             s.intents.push(.Quit)
@@ -1286,7 +1359,7 @@ priv fn FullscreenShell.activate_filter_row(mut s: FullscreenShell) {
             s.refresh_strip_query()
         }
     }
-    s.reconcile_microtrailer(s.last_now_ms)
+    s.reconcile_microtrailer_at(.None)
     s.emit_sfx(.Activate)
 }
 
@@ -1307,7 +1380,7 @@ priv fn FullscreenShell.toggle_focused_favorite(mut s: FullscreenShell) {
     let .Some(gid) = s.focused_game_id() else { return }
     if s.library.toggle_favorite_local(gid) {
         s.refresh_library_views()
-        s.reconcile_microtrailer(s.last_now_ms)
+        s.reconcile_microtrailer_at(.None)
         s.emit_sfx(.Activate)
         s.intents.push(.ToggleFavorite { game_id: gid })
     }
@@ -1316,11 +1389,12 @@ priv fn FullscreenShell.toggle_focused_favorite(mut s: FullscreenShell) {
 priv fn FullscreenShell.cycle_duplicate_copy(mut s: FullscreenShell, delta: i64, now_ms: u64) {
     let .Some(gid) = s.detail_game_id else { return }
     let .Some(game) = s.library.find(gid) else { return }
-    let n = game.duplicate_copies.len()
+    let copies = normalized_duplicate_copies(game)
+    let n = copies.len()
     if n <= 1u64 {
         return
     }
-    let cur_idx = resolve_duplicate_copy_index(game.duplicate_copies, gid, s.detail_copy_index)
+    let cur_idx = resolve_duplicate_copy_index(copies, gid, s.detail_copy_index)
     let step: u64 = 1u64
     while step < n {
         let cand_idx = if delta > 0i64 {
@@ -1328,20 +1402,22 @@ priv fn FullscreenShell.cycle_duplicate_copy(mut s: FullscreenShell, delta: i64,
         } else {
             (cur_idx + n - (step % n)) % n
         }
-        let cand_id = game.duplicate_copies[cand_idx].game_id
+        let cand_id = copies[cand_idx].game_id
         if cand_id != gid && s.library.find(cand_id) is .Some(dest_game) {
             // Commit copy switch ONLY after validating destination exists in library!
+            let dest_copies = normalized_duplicate_copies(dest_game)
             s.detail_game_id = .Some(cand_id)
-            s.detail_copy_index = resolve_duplicate_copy_index(dest_game.duplicate_copies, cand_id, cand_idx)
+            s.detail_copy_index = resolve_duplicate_copy_index(dest_copies, cand_id, cand_idx)
             if is_primary_action_kind(s.detail_focused_action) {
                 s.detail_focused_action = primary_action_kind_for(
                     dest_game.summary,
                     s.playing_game_id == .Some(cand_id),
                 )
             }
+            s.reconcile_detail_focus()
             s.cancel_microtrailer()
             s.emit_sfx(.NavMove)
-            s.reconcile_microtrailer(now_ms)
+            s.reconcile_microtrailer_at(.Some(now_ms))
             return
         }
         step += 1u64
@@ -1369,8 +1445,10 @@ priv fn FullscreenShell.cycle_activity_tab(mut s: FullscreenShell, delta: i64) {
     s.emit_sfx(.NavMove)
 }
 
-priv fn FullscreenShell.set_activity_drawer_open(mut s: FullscreenShell, open: bool, now_ms: u64) {
-    s.last_now_ms = now_ms
+priv fn FullscreenShell.set_activity_drawer_open_at(mut s: FullscreenShell, open: bool, now_ms: Option<u64>) {
+    if now_ms is .Some(t) {
+        s.last_now_ms = t
+    }
     if open == s.activity.is_open() {
         return
     }
@@ -1384,7 +1462,7 @@ priv fn FullscreenShell.set_activity_drawer_open(mut s: FullscreenShell, open: b
         s.emit_sfx(.Activate)
     } else {
         s.emit_sfx(.Back)
-        s.reconcile_microtrailer(now_ms)
+        s.reconcile_microtrailer_at(now_ms)
     }
 }
 
@@ -1419,6 +1497,7 @@ pub fn FullscreenShell.home_hub_model(s: FullscreenShell) -> HomeHubModel {
         active_shelf_index: s.home_shelf_index,
         active_item_index: s.home_item_index,
         shelf_scroll_offset_px: s.home_shelf_scroll_px,
+        vertical_scroll_offset_px: s.home_vertical_scroll_px,
         focused_shelf_card_unclipped: s.is_home_focused_unclipped(),
         focused_game_id: s.focused_game_id(),
         plugin_home_slot: move home_slot,
@@ -1650,16 +1729,60 @@ priv fn is_primary_action_kind(kind: DetailActionKind) -> bool {
     }
 }
 
-priv fn is_gamepad_direction_neutral(
+priv fn is_gamepad_fully_neutral(
     state: playcaddy.navigation.GamepadState,
     cfg: playcaddy.navigation.GamepadConfig,
 ) -> bool {
-    if state.dpad_up || state.dpad_down || state.dpad_left || state.dpad_right {
+    if state.a || state.b || state.x || state.y || state.lb || state.rb
+        || state.start || state.back || state.guide
+        || state.dpad_up || state.dpad_down || state.dpad_left || state.dpad_right
+    {
         return false
     }
     let lx = if std.f32.is_finite(state.lx) { std.f32.abs(state.lx) } else { 0.0 }
     let ly = if std.f32.is_finite(state.ly) { std.f32.abs(state.ly) } else { 0.0 }
     lx < cfg.release_deadzone && ly < cfg.release_deadzone
+}
+
+priv fn is_discrete_key(key: playcaddy.navigation.KeyCode) -> bool {
+    match key {
+        .Enter | .Space | .Escape | .F11 | .Tab | .Char { .. } => true,
+        .Up | .Down | .Left | .Right | .PageUp | .PageDown | .Home | .End => false,
+    }
+}
+
+priv fn FullscreenShell.reconcile_detail_focus(mut s: FullscreenShell) {
+    let .Some(model) = s.game_detail_model() else { return }
+    if model.focused_action_kind != s.detail_focused_action {
+        s.detail_focused_action = model.focused_action_kind.clone()
+    }
+}
+
+priv fn FullscreenShell.purge_pending_launch_intents(mut s: FullscreenShell) {
+    let kept: Vec<FullscreenIntent> = []
+    let old = std.mem.replace(mut s.intents, [])
+    for intent in old {
+        if !(intent is .LaunchGame { .. }) {
+            kept.push(intent.clone())
+        }
+    }
+    s.intents = move kept
+}
+
+priv fn FullscreenShell.purge_disabled_sfx_intents(mut s: FullscreenShell) {
+    let kept: Vec<FullscreenIntent> = []
+    let old = std.mem.replace(mut s.intents, [])
+    for intent in old {
+        let drop = if intent is .PlaySfx { kind, .. } {
+            s.audio.gain_for_sfx(kind) <= 0.0
+        } else {
+            false
+        }
+        if !drop {
+            kept.push(intent.clone())
+        }
+    }
+    s.intents = move kept
 }
 
 priv fn FullscreenShell.resolve_activity_selected_index(
@@ -1676,26 +1799,14 @@ priv fn FullscreenShell.resolve_activity_selected_index(
 }
 
 priv fn FullscreenShell.apply_audio_update(mut s: FullscreenShell, upd: AudioGainUpdate) {
-    if upd.sfx_silenced || s.audio.effective_sfx_gain() <= 0.0 {
-        s.purge_pending_sfx_intents()
-        if upd.sfx_silenced {
-            s.push_silence_active_sfx()
-        }
+    // Purge both globally muted and per-category disabled queued SFX intents.
+    s.purge_disabled_sfx_intents()
+    if upd.sfx_silenced {
+        s.push_silence_active_sfx()
     }
     if upd.ost_gain_changed {
         s.push_ost_gain(upd.effective_ost_gain)
     }
-}
-
-priv fn FullscreenShell.purge_pending_sfx_intents(mut s: FullscreenShell) {
-    let kept: Vec<FullscreenIntent> = []
-    let old = std.mem.replace(mut s.intents, [])
-    for intent in old {
-        if !(intent is .PlaySfx { .. }) {
-            kept.push(intent.clone())
-        }
-    }
-    s.intents = move kept
 }
 
 priv fn FullscreenShell.push_silence_active_sfx(mut s: FullscreenShell) {
@@ -1774,9 +1885,10 @@ priv fn FullscreenShell.apply_microtrailer_transition(mut s: FullscreenShell, mo
 }
 
 /// Centralized single-slot microtrailer reconciler around the current focused `(game_id, path)`.
-/// Cancels immediately if focus changed, became empty, or playback is disallowed, and restarts
-/// a full delay for any new eligible target.
-priv fn FullscreenShell.reconcile_microtrailer(mut s: FullscreenShell, now_ms: u64) {
+/// Cancels immediately if focus changed, became empty, or playback is disallowed.
+/// When `now_ms` is `.None` (untimestamped mutation), arms with pending timestamp so the next
+/// `tick(t)` always starts a full `delay_ms` countdown.
+priv fn FullscreenShell.reconcile_microtrailer_at(mut s: FullscreenShell, now_ms: Option<u64>) {
     if !s.can_play_microtrailer() {
         s.cancel_microtrailer()
         return
@@ -1789,7 +1901,7 @@ priv fn FullscreenShell.reconcile_microtrailer(mut s: FullscreenShell, now_ms: u
         s.cancel_microtrailer()
         return
     }
-    let tr = s.microtrailer.focus_game(gid, game.microtrailer_path, now_ms, true)
+    let tr = s.microtrailer.focus_game_at(gid, game.microtrailer_path, now_ms, true)
     s.apply_microtrailer_transition(move tr)
 }
 
@@ -1856,7 +1968,8 @@ priv fn FullscreenShell.refresh_library_views(mut s: FullscreenShell) {
 
     if s.detail_game_id is .Some(did) {
         if s.library.find(did) is .Some(dg) {
-            s.detail_copy_index = resolve_duplicate_copy_index(dg.duplicate_copies, did, s.detail_copy_index)
+            let copies = normalized_duplicate_copies(dg)
+            s.detail_copy_index = resolve_duplicate_copy_index(copies, did, s.detail_copy_index)
         }
     }
 
@@ -1871,9 +1984,11 @@ priv fn FullscreenShell.refresh_strip_query(mut s: FullscreenShell) {
 }
 
 priv fn FullscreenShell.sync_strip_tab_from_filter(mut s: FullscreenShell) {
-    if s.filter.favorites_only && !s.filter.installed_only {
+    if s.filter.installed_only && s.filter.favorites_only {
+        s.strip_tab = .Filtered
+    } else if s.filter.favorites_only {
         s.strip_tab = .Favorites
-    } else if s.filter.installed_only && !s.filter.favorites_only {
+    } else if s.filter.installed_only {
         s.strip_tab = .Installed
     } else {
         s.strip_tab = .AllGames
@@ -1922,52 +2037,85 @@ priv fn FullscreenShell.apply_strip_tab_filter(mut s: FullscreenShell) {
             s.filter.installed_only = false
             s.filter.favorites_only = true
         }
+        .Filtered => {
+            s.filter.installed_only = true
+            s.filter.favorites_only = true
+        }
     }
     s.refresh_strip_query()
 }
 
 priv fn cycle_strip_tab(tab: StripTab, delta: i64) -> StripTab {
     let tabs: Vec<StripTab> = [.AllGames, .Installed, .Favorites]
-    let idx: u64 = match tab {
-        .AllGames => 0u64,
-        .Installed => 1u64,
-        .Favorites => 2u64,
+    match tab {
+        .Filtered => if delta > 0i64 { .AllGames } else { .Favorites },
+        .AllGames => tabs[if delta > 0i64 { 1u64 } else { 2u64 }],
+        .Installed => tabs[if delta > 0i64 { 2u64 } else { 0u64 }],
+        .Favorites => tabs[if delta > 0i64 { 0u64 } else { 1u64 }],
     }
-    let next = if delta > 0i64 {
-        (idx + 1u64) % 3u64
-    } else {
-        (idx + 2u64) % 3u64
-    }
-    tabs[next]
 }
 
-/// Keeps the focused card on the active Home Hub shelf wholly inside the horizontal viewport.
+const HOME_HERO_HEIGHT: f32 = 240.0
+
+/// Keeps the focused card on the active Home Hub shelf wholly inside BOTH horizontal and vertical
+/// viewport bounds across all shelves and breakpoints.
 priv fn FullscreenShell.ensure_home_focused_visible(mut s: FullscreenShell) {
     if s.home_focus_on_hero || s.home_shelf_index >= s.home_shelves.len() {
         s.home_shelf_scroll_px = 0.0
+        s.home_vertical_scroll_px = 0.0
         return
     }
     let len = s.home_shelves[s.home_shelf_index].game_ids.len()
     if len == 0u64 {
         s.home_shelf_scroll_px = 0.0
+        s.home_vertical_scroll_px = 0.0
         return
     }
+    // 1. Horizontal scroll within active shelf
     let pad = s.nav.layout.grid_padding
     let extent = std.f32.max(1.0, s.viewport.width - pad * 2.0)
     let card_w = s.nav.layout.card_width
-    let stride = card_w + s.nav.layout.gap
-    let content_w = if len > 0u64 { (len - 1u64).to_f32() * stride + card_w } else { 0.0 }
-    let max_scroll = std.f32.max(0.0, content_w - extent)
+    let stride_x = card_w + s.nav.layout.gap
+    let content_w = if len > 0u64 { (len - 1u64).to_f32() * stride_x + card_w } else { 0.0 }
+    let max_scroll_x = std.f32.max(0.0, content_w - extent)
 
-    let card_left = s.home_item_index.to_f32() * stride
+    let card_left = s.home_item_index.to_f32() * stride_x
     let card_right = card_left + card_w
-    let scroll = std.f32.max(0.0, std.f32.min(s.home_shelf_scroll_px, max_scroll))
-    if card_left < scroll {
-        scroll = card_left
-    } else if card_right > scroll + extent {
-        scroll = std.f32.max(0.0, card_right - extent)
+    let scroll_x = std.f32.max(0.0, std.f32.min(s.home_shelf_scroll_px, max_scroll_x))
+    if card_left < scroll_x {
+        scroll_x = card_left
+    } else if card_right > scroll_x + extent {
+        scroll_x = std.f32.max(0.0, card_right - extent)
     }
-    s.home_shelf_scroll_px = std.f32.max(0.0, std.f32.min(scroll, max_scroll))
+    s.home_shelf_scroll_px = std.f32.max(0.0, std.f32.min(scroll_x, max_scroll_x))
+
+    // 2. Vertical scroll across shelves so focused shelf stays inside [0, viewport.height - card_h]
+    let card_h = s.nav.layout.card_height
+    let stride_y = card_h + s.theme.spacing.lg
+    let base_top = s.theme.layout.toolbar_height + HOME_HERO_HEIGHT
+    let total_shelves = s.home_shelves.len()
+    let total_content_h = base_top + (total_shelves - 1u64).to_f32() * stride_y + card_h + s.theme.spacing.md
+    let max_scroll_y = std.f32.max(0.0, total_content_h - s.viewport.height)
+
+    let shelf_top = base_top + s.home_shelf_index.to_f32() * stride_y
+    let shelf_bottom = shelf_top + card_h
+    let visible_top = std.f32.min(s.theme.layout.toolbar_height, std.f32.max(0.0, s.viewport.height - card_h))
+    let visible_bottom = std.f32.max(visible_top + card_h, s.viewport.height - s.theme.spacing.md)
+    let scroll_y = std.f32.max(0.0, std.f32.min(s.home_vertical_scroll_px, max_scroll_y))
+    if shelf_top - scroll_y < visible_top {
+        scroll_y = std.f32.max(0.0, shelf_top - visible_top)
+    } else if shelf_bottom - scroll_y > visible_bottom {
+        scroll_y = std.f32.max(0.0, shelf_bottom - visible_bottom)
+    }
+    // Guarantee screen_y = shelf_top - scroll_y is strictly in [0, max(0, viewport.height - card_h)]
+    let max_y_top = std.f32.max(0.0, s.viewport.height - card_h)
+    if shelf_top - scroll_y > max_y_top {
+        scroll_y = shelf_top - max_y_top
+    }
+    if shelf_top - scroll_y < 0.0 {
+        scroll_y = shelf_top
+    }
+    s.home_vertical_scroll_px = std.f32.max(0.0, scroll_y)
 }
 
 priv fn FullscreenShell.is_home_focused_unclipped(s: FullscreenShell) -> bool {
@@ -1981,11 +2129,17 @@ priv fn FullscreenShell.is_home_focused_unclipped(s: FullscreenShell) -> bool {
     let pad = s.nav.layout.grid_padding
     let extent = std.f32.max(1.0, s.viewport.width - pad * 2.0)
     let card_w = s.nav.layout.card_width
-    let stride = card_w + s.nav.layout.gap
-    let card_left = s.home_item_index.to_f32() * stride
+    let stride_x = card_w + s.nav.layout.gap
+    let card_left = s.home_item_index.to_f32() * stride_x
     let card_right = card_left + card_w
-    let scroll = s.home_shelf_scroll_px
-    card_left + 0.5 >= scroll && card_right <= scroll + extent + 0.5
+    let x_ok = card_left + 0.5 >= s.home_shelf_scroll_px && card_right <= s.home_shelf_scroll_px + extent + 0.5
+
+    let card_h = s.nav.layout.card_height
+    let stride_y = card_h + s.theme.spacing.lg
+    let shelf_top = s.theme.layout.toolbar_height + HOME_HERO_HEIGHT + s.home_shelf_index.to_f32() * stride_y
+    let screen_y = shelf_top - s.home_vertical_scroll_px
+    let y_ok = screen_y >= -0.5 && screen_y + card_h <= s.viewport.height + 0.5
+    x_ok && y_ok
 }
 
 /// Ensures the focused card in `HorizontalStrip` is wholly inside the horizontal viewport
@@ -2028,9 +2182,10 @@ priv fn FullscreenShell.focus_target_coords(s: FullscreenShell) -> (f32, f32) {
             if s.home_focus_on_hero {
                 (s.nav.layout.grid_padding, s.theme.layout.toolbar_height)
             } else {
-                let stride = s.nav.layout.card_width + s.nav.layout.gap
-                let x = s.nav.layout.grid_padding + s.home_item_index.to_f32() * stride - s.home_shelf_scroll_px
-                let y = s.theme.layout.toolbar_height + 240.0 + s.home_shelf_index.to_f32() * (s.nav.layout.card_height + s.theme.spacing.lg)
+                let stride_x = s.nav.layout.card_width + s.nav.layout.gap
+                let stride_y = s.nav.layout.card_height + s.theme.spacing.lg
+                let x = s.nav.layout.grid_padding + s.home_item_index.to_f32() * stride_x - s.home_shelf_scroll_px
+                let y = s.theme.layout.toolbar_height + HOME_HERO_HEIGHT + s.home_shelf_index.to_f32() * stride_y - s.home_vertical_scroll_px
                 (x, y)
             }
         }
