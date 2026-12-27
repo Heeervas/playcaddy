@@ -1,4 +1,6 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace PlayCaddy.FlowPlugin;
 
@@ -31,6 +33,16 @@ public sealed class ProjectionStore(string path)
     /// <summary>MAX_BYTES in core/ipc/projection.blood.</summary>
     public const int MaxBytes = 33_554_432;
 
+    private const uint GenericRead = 0x8000_0000;
+    private const uint FileShareAll = 0x0000_0007; // Read | Write | Delete
+    private const uint OpenExisting = 3;
+    private const uint FileFlagOpenReparsePoint = 0x0020_0000;
+    private const uint FileFlagSequentialScan = 0x0800_0000;
+    private const uint FileTypeDisk = 1;
+    private const int LinuxOCloexec = 0x80000;
+    private const int LinuxONonblock = 0x800;
+    private const int LinuxEloop = 40;
+
     private static readonly JsonSerializerOptions Options = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -50,17 +62,18 @@ public sealed class ProjectionStore(string path)
     {
         lock (_gate)
         {
+            if (!LocalPath.IsLocalProjection(FilePath)) return _snapshot;
             try
             {
                 var file = new FileInfo(FilePath);
-                if (!file.Exists || _seen == (file.LastWriteTimeUtc, file.Length)) return _snapshot;
-                // Core opens this file without following links; do the same.
+                if (!file.Exists) return _snapshot;
                 if (file.Attributes.HasFlag(FileAttributes.ReparsePoint)) return _snapshot;
+                if (_seen == (file.LastWriteTimeUtc, file.Length)) return _snapshot;
                 Refresh();
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
             {
-                // Locked, vanished or malformed: keep answering from the last good snapshot.
+                // Locked, vanished, linked or malformed: keep answering from the last good snapshot.
             }
             return _snapshot;
         }
@@ -68,12 +81,15 @@ public sealed class ProjectionStore(string path)
 
     private void Refresh()
     {
-        // FileShare.Delete lets PlayCaddy rename a new file over this one while it is being read.
-        using var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        // Open without following reparse points / symlinks and validate the opened handle itself
+        // to eliminate TOCTOU races between attribute inspection and reading.
+        using var handle = OpenNoFollow(FilePath);
+        ValidateOpenedHandle(handle);
+        using var stream = new FileStream(handle, FileAccess.Read);
         var length = stream.Length;
-        // Stamp the opened file, not the path, which may already name a newer one. Recording it before
-        // parsing means a malformed file is rejected once, not on every keystroke.
-        var stamp = (File.GetLastWriteTimeUtc(stream.SafeFileHandle), length);
+        // Stamp the opened handle, not the path, which may already name a newer file. Recording it
+        // before parsing means a malformed file is rejected once, not on every keystroke.
+        var stamp = (File.GetLastWriteTimeUtc(handle), length);
         if (length > MaxBytes)
         {
             _seen = stamp;
@@ -84,6 +100,72 @@ public sealed class ProjectionStore(string path)
         _seen = stamp;
         _snapshot = Parse(bytes);
     }
+
+    private static SafeFileHandle OpenNoFollow(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // FileShareAll (Read|Write|Delete) lets PlayCaddy atomically rename a new file over this one
+            // while it is being read. FILE_FLAG_OPEN_REPARSE_POINT opens a link itself rather than following it.
+            var handle = CreateFileW(
+                path,
+                GenericRead,
+                FileShareAll,
+                0,
+                OpenExisting,
+                FileFlagOpenReparsePoint | FileFlagSequentialScan,
+                0);
+            if (handle.IsInvalid)
+            {
+                var error = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                throw new IOException($"Could not open projection (Win32 error {error})");
+            }
+            return handle;
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            var oNoFollow = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x10000 : 0x20000;
+            var fd = LinuxOpen(path, oNoFollow | LinuxOCloexec | LinuxONonblock, 0);
+            if (fd < 0)
+            {
+                var errno = Marshal.GetLastPInvokeError();
+                throw errno == LinuxEloop
+                    ? new InvalidDataException("Refusing to follow symlink for flow.json")
+                    : new IOException($"Could not open projection (errno {errno})");
+            }
+            return new SafeFileHandle(fd, ownsHandle: true);
+        }
+
+        return File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+    }
+
+    private static void ValidateOpenedHandle(SafeFileHandle handle)
+    {
+        if (OperatingSystem.IsWindows() && GetFileType(handle) != FileTypeDisk)
+            throw new InvalidDataException("flow.json is not a regular disk file");
+
+        var attrs = File.GetAttributes(handle);
+        if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) != 0)
+            throw new InvalidDataException("flow.json is a reparse point or non-regular file");
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        nint lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        nint hTemplateFile);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetFileType(SafeFileHandle hFile);
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int LinuxOpen([MarshalAs(UnmanagedType.LPUTF8Str)] string pathname, int flags, int mode);
 
     /// <summary>Accepts what decode_projection accepts: version 1 and every row valid.</summary>
     /// <exception cref="InvalidDataException">The document is not a valid projection.</exception>

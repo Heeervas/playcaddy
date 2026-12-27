@@ -14,10 +14,10 @@ public sealed class PluginSettings
     /// <summary>"es", "en" or "" to follow the interface language.</summary>
     public string Language { get; set; } = "";
 
-    /// <summary>The same rule as PlayCaddy's own setting: a network path is refused.</summary>
+    /// <summary>Only a local .json projection path may replace the default.</summary>
     public string ResolveProjectionPath()
     {
         var path = Environment.ExpandEnvironmentVariables((ProjectionPath ?? "").Trim());
-        return LocalPath.IsLocal(path) ? path : ProjectionStore.DefaultPath;
+        return LocalPath.IsLocalProjection(path) ? path : ProjectionStore.DefaultPath;
     }
 }

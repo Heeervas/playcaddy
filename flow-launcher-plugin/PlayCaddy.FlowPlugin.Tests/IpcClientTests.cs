@@ -83,17 +83,80 @@ public class IpcClientTests
     public static TheoryData<string> BadReplies => new()
     {
         "", "not json\n", "[]\n", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[]}",
+        "{\"id\":1,\"result\":[]}\n",
+        "{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":[]}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":[]}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"no\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-1,\"message\":\"bad\"},\"result\":[]}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"game_id\":0,\"title\":\"\",\"subtitle\":\"\",\"icon\":\"\"}]}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"game_id\":1,\"title\":null,\"subtitle\":\"\",\"icon\":\"\"}]}\n",
         new string(' ', 1_048_600),
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"game_id\":1,\"title\":\"" + new string('a', 1_048_576) + "\",\"subtitle\":\"\",\"icon\":\"\"}]}\n",
     };
 
     [Theory]
     [MemberData(nameof(BadReplies))]
     public async Task An_unusable_reply_means_no_answer(string reply) =>
         Assert.Null(await new IpcClient(new FakeCore(_ => reply), TimeSpan.FromSeconds(10)).SearchAsync(Portal, 20, default));
+
+    private sealed class FullChunkCore(byte[] replyBytes) : IIpcTransport
+    {
+        public int TotalBytesRead { get; private set; }
+        public int MaxBufferRequested { get; private set; }
+
+        public Task<Stream> ConnectAsync(CancellationToken cancellation) =>
+            Task.FromResult<Stream>(new FullChunkStream(this, replyBytes));
+
+        private sealed class FullChunkStream(FullChunkCore core, byte[] data) : MemoryStream
+        {
+            private int _offset;
+
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default) =>
+                ValueTask.CompletedTask;
+
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellation = default)
+            {
+                core.MaxBufferRequested = Math.Max(core.MaxBufferRequested, buffer.Length);
+                var n = Math.Min(buffer.Length, data.Length - _offset);
+                data.AsSpan(_offset, n).CopyTo(buffer.Span);
+                _offset += n;
+                core.TotalBytesRead += n;
+                return ValueTask.FromResult(n);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Rejects_oversized_newline_terminated_reply_without_reading_past_cap()
+    {
+        var payload = Encoding.UTF8.GetBytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"game_id\":1,\"title\":\""
+            + new string('x', IpcClient.MaxReplyBytes + 128)
+            + "\",\"subtitle\":\"\",\"icon\":\"\"}]}\n");
+        var core = new FullChunkCore(payload);
+        Assert.Null(await new IpcClient(core, TimeSpan.FromSeconds(10)).SearchAsync(Portal, 20, default));
+        Assert.Equal(IpcClient.MaxReplyBytes, core.TotalBytesRead);
+    }
+
+    [Fact]
+    public async Task Rejects_reply_exceeding_requested_limit_and_falls_back_to_projection()
+    {
+        using var temp = new TempFolder();
+        var path = temp.Write("flow.json", Fixtures.Document(Fixtures.Row(7, "Portal"), Fixtures.Row(8, "Portal 2")));
+        var threeRows = string.Join(",", Enumerable.Range(1, 3)
+            .Select(id => $$"""{"game_id":{{id}},"title":"G{{id}}","subtitle":"Steam","icon":""}"""));
+        var client = new IpcClient(new FakeCore(request => Result(request, threeRows)), TimeSpan.FromSeconds(10));
+        Assert.Null(await client.SearchAsync(Portal, 2, default));
+
+        var service = new SearchService(
+            new IpcClient(new FakeCore(request => Result(request, threeRows)), TimeSpan.FromSeconds(10)),
+            new ProjectionStore(path),
+            new ResultFormatter(Texts.English, "icon"),
+            maxResults: 2);
+        var fallback = await service.SearchAsync("portal", default);
+        Assert.Equal(["Portal", "Portal 2"], fallback.Select(row => row.Title));
+    }
 
     [Fact]
     public async Task A_silent_core_is_abandoned_at_the_deadline()
@@ -186,5 +249,19 @@ public class IpcClientTests
         Assert.Equal("Epic · Not installed", rows[0].Subtitle);
         Assert.Contains("HLTB 2h / —", rows[1].Subtitle);
         Assert.Empty(await Service(new FakeCore(request => Result(request, "")), path).SearchAsync("portal", default));
+    }
+
+    [Fact]
+    public async Task Stale_projection_does_not_clobber_live_favorite_state_or_title()
+    {
+        using var temp = new TempFolder();
+        var staleUnfav = Fixtures.Row(7, "Portal Old").Replace("\"is_favorite\":true", "\"is_favorite\":false");
+        var path = temp.Write("flow.json", Fixtures.Document(staleUnfav));
+        var rows = await Service(new FakeCore(request => Result(request, PortalRow)), path).SearchAsync("!fav portal", default);
+        var row = Assert.Single(rows);
+        Assert.Equal("Portal", row.Title);
+        Assert.StartsWith("★ ", row.Subtitle);
+        Assert.Contains("HLTB 2h / —", row.Subtitle);
+        Assert.Equal("Remove from favorites", row.Actions[3].Title);
     }
 }

@@ -24,9 +24,31 @@ public sealed class ResultFormatter(Texts texts, string defaultIcon)
             Actions(game.Id, game.IsFavorite ? texts.RemoveFavorite : texts.AddFavorite));
     }
 
-    /// <summary>A live result that is not in the projection yet, shown as PlayCaddy describes it.</summary>
-    public ResultRow Format(LiveItem item) => new(item.Title, item.Subtitle, Icon(item.Icon),
-        Actions(item.GameId, item.Subtitle.StartsWith('★') ? texts.RemoveFavorite : texts.AddFavorite));
+    /// <summary>
+    /// Formats an authoritative live result from PlayCaddy. Optional missing metadata
+    /// (such as HLTB or a missing icon) may be enriched from a matching projection row
+    /// without clobbering live title, subtitle, icon or favorite state.
+    /// </summary>
+    public ResultRow Format(LiveItem item, GameEntry? projection = null)
+    {
+        var isFavorite = item.Subtitle.TrimStart().StartsWith('★');
+        var subtitle = item.Subtitle;
+        if (projection is not null && projection.Id == item.GameId
+            && !subtitle.Contains("HLTB", StringComparison.OrdinalIgnoreCase)
+            && Hltb(projection) is { } hltb)
+        {
+            subtitle = string.IsNullOrWhiteSpace(subtitle) ? hltb : $"{subtitle}{Separator}{hltb}";
+        }
+
+        var icon = !string.IsNullOrWhiteSpace(item.Icon)
+            ? Icon(item.Icon)
+            : projection is not null && projection.Id == item.GameId
+                ? Icon(projection.CoverPath)
+                : defaultIcon;
+
+        return new(item.Title, subtitle, icon,
+            Actions(item.GameId, isFavorite ? texts.RemoveFavorite : texts.AddFavorite));
+    }
 
     /// <summary>Minutes below an hour, otherwise hours with at most one decimal: 35m, 12h, 42.5h.</summary>
     public static string Duration(long seconds) => seconds < 3600
@@ -48,7 +70,20 @@ public sealed class ResultFormatter(Texts texts, string defaultIcon)
         new(GameAction.ToggleFavorite, favorite, DeepLinkLauncher.Build(GameAction.ToggleFavorite, id)),
     ];
 
-    /// <summary>Local covers only: a network path could stall every keystroke or leak credentials.</summary>
-    private string Icon(string cover) =>
-        LocalPath.IsLocal(cover) && File.Exists(cover) ? cover : defaultIcon;
+    /// <summary>Local regular covers only: a network path or link could stall keystrokes or leak credentials.</summary>
+    private string Icon(string cover)
+    {
+        if (!LocalPath.IsLocal(cover)) return defaultIcon;
+        try
+        {
+            var info = new FileInfo(cover);
+            return info.Exists && (info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) == 0
+                ? cover
+                : defaultIcon;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return defaultIcon;
+        }
+    }
 }

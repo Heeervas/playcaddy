@@ -23,8 +23,8 @@ public sealed class SearchService(IIpcClient? live, ProjectionStore projection, 
         cancellation.ThrowIfCancellationRequested();
         var snapshot = projection.Load();
         if (items is null) return FuzzyMatcher.Search(snapshot.Games, query, _limit).Select(formatter.Format).ToList();
-        // PlayCaddy decides which games match and in what order. Its reply has no separate playtime,
-        // store or HLTB fields, so those come from the projection it publishes with every change.
-        return items.Select(item => snapshot.Find(item.GameId) is { } game ? formatter.Format(game) : formatter.Format(item)).ToList();
+        // Live IPC fields are authoritative; projection entries only enrich missing optional metadata
+        // (e.g. HLTB or an empty icon) without clobbering live title, subtitle, icon or favorite state.
+        return items.Select(item => formatter.Format(item, snapshot.Find(item.GameId))).ToList();
     }
 }

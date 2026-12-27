@@ -26,14 +26,19 @@ a negative or fractional number is skipped and counted instead.
 The host allows 1 MiB per message and 500,000 VM instructions per call; a
 3,400-game projection is about 1.6 MB. So:
 
-- **Rebuild** (`flow.rebuild_index`, or the first event): each job exports 40
-  games into `flow.json.part-N` and queues the next job. The last one publishes
-  all parts as `flow.json` in one atomic write. Up to 40 games need one job and
-  no parts.
-- **One changed game**: only the page covering its `id` is queried and rewritten,
-  and `flow.json` is published again.
-- **Changes during a rebuild** coalesce into one more pass. After 25 of them without
-  a page of progress the export starts over, in case its job failed for good.
+- **Rebuild** (`flow.rebuild_index`, or the first event): reserves and persists
+  a monotonic generation before staging; each job exports up to 20 games (and
+  48 KiB) into an immutable `flow.json.part-gG-N.json` and queues the next job.
+  The last clean job publishes all parts as `flow.json` in one atomic write,
+  refusing any projection above Core's 33,554,432-byte cap. Up to 20 small games
+  need one job and no parts.
+- **One changed game**: reserves a new generation, writes a fresh
+  generation-specific partition for its shard without overwriting committed
+  partitions, and publishes `flow.json` again.
+- **Changes during a rebuild** mark the active generation dirty so it is
+  discarded without publishing stale rows and restarted under a fresh
+  generation. After 25 events without a page of progress the export starts over,
+  in case its job failed for good.
 - **Failures** leave the last complete `flow.json` alone. Progress is in
   `kv` key `projection`, so running an interrupted job again continues it.
 

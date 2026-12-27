@@ -57,7 +57,8 @@ public sealed class IpcClient(IIpcTransport transport, TimeSpan? timeout = null,
     /// <summary>After a failure, typing stays instant instead of paying the timeout on every key.</summary>
     public static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(3);
 
-    private const int MaxReplyBytes = 1_048_576, MaxQueryBytes = 512, MaxLimit = 100;
+    internal const int MaxReplyBytes = 1_048_576;
+    private const int MaxQueryBytes = 512, MaxLimit = 100;
 
     private readonly TimeSpan _timeout = timeout ?? DefaultTimeout;
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
@@ -107,15 +108,18 @@ public sealed class IpcClient(IIpcTransport transport, TimeSpan? timeout = null,
         await using var stream = await transport.ConnectAsync(cancellation).ConfigureAwait(false);
         await stream.WriteAsync((byte[])[.. request, (byte)'\n'], cancellation).ConfigureAwait(false);
         await stream.FlushAsync(cancellation).ConfigureAwait(false);
-        return ParseReply(await ReadLineAsync(stream, cancellation).ConfigureAwait(false), id);
+        return ParseReply(await ReadLineAsync(stream, cancellation).ConfigureAwait(false), id, limit);
     }
 
     private static async Task<ReadOnlyMemory<byte>> ReadLineAsync(Stream stream, CancellationToken cancellation)
     {
         var line = new ArrayBufferWriter<byte>();
-        while (line.WrittenCount <= MaxReplyBytes)
+        while (line.WrittenCount < MaxReplyBytes)
         {
-            var read = await stream.ReadAsync(line.GetMemory(4096), cancellation).ConfigureAwait(false);
+            var remaining = MaxReplyBytes - line.WrittenCount;
+            var chunkSize = Math.Min(4096, remaining);
+            var buffer = line.GetMemory(chunkSize)[..chunkSize];
+            var read = await stream.ReadAsync(buffer, cancellation).ConfigureAwait(false);
             if (read == 0) throw new InvalidDataException("PlayCaddy closed the connection");
             var start = line.WrittenCount;
             line.Advance(read);
@@ -125,18 +129,49 @@ public sealed class IpcClient(IIpcTransport transport, TimeSpan? timeout = null,
         throw new InvalidDataException("PlayCaddy's reply is too large");
     }
 
-    internal static IReadOnlyList<LiveItem> ParseReply(ReadOnlyMemory<byte> json, long id)
+    internal static IReadOnlyList<LiveItem> ParseReply(ReadOnlyMemory<byte> json, long id, int limit)
     {
-        using var document = JsonDocument.Parse(json);
+        using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 16 });
         var root = document.RootElement;
-        if (root.ValueKind != JsonValueKind.Object
-            || !root.TryGetProperty("id", out var replyId) || replyId.ValueKind != JsonValueKind.Number
-            || !replyId.TryGetInt64(out var actual) || actual != id
-            || !root.TryGetProperty("result", out var rows) || rows.ValueKind != JsonValueKind.Array)
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("Not a JSON-RPC response object");
+
+        bool hasVersion = false, hasId = false, hasResult = false, hasError = false;
+        JsonElement rows = default;
+        foreach (var prop in root.EnumerateObject())
         {
-            throw new InvalidDataException("Not a flow.search result");
+            switch (prop.Name)
+            {
+                case "jsonrpc":
+                    if (hasVersion || prop.Value.ValueKind != JsonValueKind.String || prop.Value.GetString() != "2.0")
+                        throw new InvalidDataException("Invalid jsonrpc version");
+                    hasVersion = true;
+                    break;
+                case "id":
+                    if (hasId || prop.Value.ValueKind != JsonValueKind.Number || !prop.Value.TryGetInt64(out var actual) || actual != id)
+                        throw new InvalidDataException("Mismatched jsonrpc id");
+                    hasId = true;
+                    break;
+                case "result":
+                    if (hasResult || prop.Value.ValueKind != JsonValueKind.Array)
+                        throw new InvalidDataException("Invalid flow.search result");
+                    hasResult = true;
+                    rows = prop.Value;
+                    break;
+                case "error":
+                    hasError = true;
+                    break;
+            }
         }
-        var items = new List<LiveItem>(rows.GetArrayLength());
+
+        if (!hasVersion || !hasId || hasError || !hasResult)
+            throw new InvalidDataException("Not a valid flow.search result");
+
+        var count = rows.GetArrayLength();
+        if (count > limit)
+            throw new InvalidDataException("flow.search returned more rows than requested");
+
+        var items = new List<LiveItem>(count);
         foreach (var row in rows.EnumerateArray())
         {
             if (row.ValueKind != JsonValueKind.Object || !row.TryGetProperty("game_id", out var game)

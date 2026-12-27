@@ -66,11 +66,47 @@ public class ResultFormatterTests
     {
         using var temp = new TempFolder();
         var cover = temp.Write("cover.jpg", "");
+        var symlinkCover = temp.File("link.jpg");
+        File.CreateSymbolicLink(symlinkCover, cover);
         Assert.Equal(cover, Spanish.Format(Portal with { CoverPath = cover }).IconPath);
-        foreach (var path in new[] { "", @"a\cover.jpg", temp.File("missing.jpg"), @"\\server\share\cover.jpg", "https://example.org/a.jpg" })
+        foreach (var path in new[]
+        {
+            "", @"a\cover.jpg", temp.File("missing.jpg"), symlinkCover,
+            @"\\server\share\cover.jpg", @"\/server/share/cover.jpg", @"/\server\share\cover.jpg",
+            @"\\.\NUL", "https://example.org/a.jpg",
+        })
         {
             Assert.Equal("default.svg", Spanish.Format(Portal with { CoverPath = path }).IconPath);
         }
+    }
+
+    [Fact]
+    public void Live_item_fields_and_favorite_state_are_never_overridden_by_stale_projection()
+    {
+        using var temp = new TempFolder();
+        var oldCover = temp.Write("old.jpg", "");
+        var newCover = temp.Write("new.jpg", "");
+        var staleUnfav = Portal with { Name = "Portal Old", IsFavorite = false, CoverPath = oldCover };
+
+        // Live item newly favorited with full Core subtitle (including HLTB) and updated cover:
+        var liveFav = new LiveItem(7, "Portal", "★ Steam · Installed · Played 2h 0m · HLTB main 12h 0m / extra 24h 0m", newCover);
+        var favRow = Spanish.Format(liveFav, staleUnfav);
+        Assert.Equal("Portal", favRow.Title);
+        Assert.Equal(liveFav.Subtitle, favRow.Subtitle);
+        Assert.Equal(newCover, favRow.IconPath);
+        Assert.Equal("Quitar de favoritos", favRow.Actions[3].Title);
+
+        // Live item newly unfavorited without HLTB or icon: enriches HLTB & icon without inverting favorite!
+        var staleFav = Portal with { IsFavorite = true, CoverPath = oldCover };
+        var liveUnfav = new LiveItem(7, "Portal", "Steam · Installed", "");
+        var unfavRow = Spanish.Format(liveUnfav, staleFav);
+        Assert.Equal("Steam · Installed · HLTB 12h / 24h", unfavRow.Subtitle);
+        Assert.Equal(oldCover, unfavRow.IconPath);
+        Assert.Equal("Añadir a favoritos", unfavRow.Actions[3].Title);
+
+        // Live item with unsafe UNC icon falls back to default icon (does not expose stale cover):
+        var liveUnsafe = new LiveItem(7, "Portal", "★ Steam", @"\/server/share/evil.jpg");
+        Assert.Equal("default.svg", Spanish.Format(liveUnsafe, staleFav).IconPath);
     }
 
     [Theory]

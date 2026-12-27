@@ -27,9 +27,9 @@ interface and English otherwise.
   message) over a named pipe owned by the same user, for at most 150 ms. If there is
   no usable answer it searches `%LOCALAPPDATA%\PlayCaddy\flow.json` instead, and does
   not try the pipe again for 3 seconds.
-- Live results decide which games match and their order. The reply has no separate
-  playtime, store or HLTB fields, so those come from `flow.json`, which PlayCaddy
-  publishes with every change.
+- Live results are authoritative for title, subtitle, icon and favorite state.
+  `flow.json` only enriches missing optional metadata (such as HLTB when not
+  already present in the live subtitle, or an empty live icon).
 - **Actions** always use deep links. PlayCaddy hands them to the running instance or
   starts, and delivers each one once. `flow.action` is not used: it has no
   acknowledgement, so a retry could launch or toggle twice.
@@ -47,7 +47,7 @@ Flow Launcher after editing. The keyword is changed in Flow Launcher itself.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `ProjectionPath` | `""` | Another local `flow.json`; network paths are ignored |
+| `ProjectionPath` | `""` | Another local `.json` projection; network paths, devices, streams and other extensions are ignored |
 | `LiveSearch` | `true` | Ask a running PlayCaddy first |
 | `PipeName` | `""` | `PlayCaddy.Flow.v1` |
 | `TimeoutMs` | `150` | 10–1000 |

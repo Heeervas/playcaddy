@@ -124,14 +124,68 @@ public class ProjectionStoreTests
     }
 
     [Fact]
-    public void Only_a_local_path_can_replace_the_default()
+    public void Only_a_local_json_path_can_replace_the_default()
     {
         using var temp = new TempFolder();
         Assert.EndsWith(Path.Combine("PlayCaddy", "flow.json"), ProjectionStore.DefaultPath);
         Assert.Equal(temp.File("flow.json"), new PluginSettings { ProjectionPath = temp.File("flow.json") }.ResolveProjectionPath());
-        foreach (var path in new[] { "", "flow.json", @"\\server\share\flow.json", "//server/share/flow.json" })
+        foreach (var path in new[]
+        {
+            "", "flow.json", temp.File("library.sqlite"), temp.File("flow.txt"), temp.File("flow.json:stream"),
+            @"\\server\share\flow.json", "//server/share/flow.json", @"\/server/share/flow.json", @"/\server\share\flow.json",
+            @"\\.\pipe\PlayCaddy", @"\\?\C:\PlayCaddy\flow.json",
+        })
         {
             Assert.Equal(ProjectionStore.DefaultPath, new PluginSettings { ProjectionPath = path }.ResolveProjectionPath());
         }
+    }
+
+    [Theory]
+    [InlineData(@"C:\Users\me\PlayCaddy\flow.json", true)]
+    [InlineData(@"D:/Games/PlayCaddy/flow.JSON", true)]
+    [InlineData(@"C:\PlayCaddy\console.json", true)]
+    [InlineData(@"C:\PlayCaddy\COM10.json", true)]
+    [InlineData(@"\/server/share/flow.json", false)]
+    [InlineData(@"/\server\share\flow.json", false)]
+    [InlineData(@"\\server\share\flow.json", false)]
+    [InlineData(@"//server/share/flow.json", false)]
+    [InlineData(@"\\.\PhysicalDrive0", false)]
+    [InlineData(@"\\?\C:\PlayCaddy\flow.json", false)]
+    [InlineData(@"//./NUL", false)]
+    [InlineData(@"C:relative\flow.json", false)]
+    [InlineData(@"\rooted\flow.json", false)]
+    [InlineData(@"C:\PlayCaddy\library.sqlite", false)]
+    [InlineData(@"C:\PlayCaddy\flow.json:ads", false)]
+    [InlineData(@"C:\PlayCaddy:ads\flow.json", false)]
+    [InlineData(@"C:\PlayCaddy\CON.json", false)]
+    [InlineData(@"C:\PlayCaddy\NUL.json", false)]
+    [InlineData(@"C:\PlayCaddy\PRN.json", false)]
+    [InlineData(@"C:\PlayCaddy\AUX.json", false)]
+    [InlineData(@"C:\PlayCaddy\COM1.json", false)]
+    [InlineData(@"C:\PlayCaddy\COM9.json", false)]
+    [InlineData(@"C:\PlayCaddy\LPT1.json", false)]
+    [InlineData(@"C:\PlayCaddy\LPT9.json", false)]
+    [InlineData("C:\\PlayCaddy\\COM\u00B9.json", false)]
+    [InlineData("C:\\PlayCaddy\\COM\u00B2.json", false)]
+    [InlineData("C:\\PlayCaddy\\LPT\u00B3.json", false)]
+    [InlineData(@"C:\PlayCaddy\nul .json", false)]
+    [InlineData(@"C:\CON\flow.json", false)]
+    [InlineData(@"C:\PlayCaddy\..\flow.json", false)]
+    [InlineData(@"C:\PlayCaddy\flow.json.", false)]
+    [InlineData(@"C:\PlayCaddy\flow.json ", false)]
+    public void Windows_projection_path_rules_reject_unc_devices_ads_and_non_json(string path, bool expected) =>
+        Assert.Equal(expected, LocalPath.IsLocalProjection(path, windowsRules: true));
+
+    [Fact]
+    public void Refuses_to_load_symlinks_and_non_json_paths()
+    {
+        using var temp = new TempFolder();
+        var real = temp.Write("real.json", Fixtures.Document(Fixtures.Row()));
+        var link = temp.File("flow.json");
+        File.CreateSymbolicLink(link, real);
+        Assert.Empty(new ProjectionStore(link).Load().Games);
+
+        var sqlite = temp.Write("library.sqlite", Fixtures.Document(Fixtures.Row()));
+        Assert.Empty(new ProjectionStore(sqlite).Load().Games);
     }
 }
