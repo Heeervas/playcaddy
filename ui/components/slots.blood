@@ -292,11 +292,18 @@ pub fn compose_slot(
 }
 
 /// Formats a duration in seconds as a concise human-readable string (e.g. `"12h 30m"`, `"45m"`).
+/// Overflow-safe across the entire `i64` range (including `i64.MAX`).
 pub fn format_duration_s(seconds: i64) -> str {
     if seconds <= 0i64 {
         return "0m"
     }
-    let total_mins = (seconds + 30i64) / 60i64
+    let mins_floor = seconds / 60i64
+    let rem = seconds % 60i64
+    let total_mins = if rem >= 30i64 && mins_floor < std.i64.MAX {
+        mins_floor + 1i64
+    } else {
+        mins_floor
+    }
     let hours = total_mins / 60i64
     let mins = total_mins % 60i64
     if hours > 0i64 {
@@ -385,9 +392,62 @@ priv fn is_forbidden_key(key_lower: str) -> bool {
     banned.contains(key_lower)
 }
 
-priv fn has_forbidden_script_text(text: str) -> bool {
+priv fn has_forbidden_html_or_script(text: str) -> bool {
     let low = ascii_lower(text)
-    low.contains("<script") || low.contains("</script") || low.contains("javascript:")
+    if low.contains("javascript:")
+        || low.contains("vbscript:")
+        || low.contains("data:text/html")
+        || low.contains("<script")
+        || low.contains("</script")
+        || low.contains("<iframe")
+        || low.contains("<object")
+        || low.contains("<embed")
+        || low.contains("<svg")
+        || low.contains("<style")
+        || low.contains("<div")
+        || low.contains("<img")
+        || low.contains("<a ")
+    {
+        return true
+    }
+    // Reject ordinary HTML tags (`<tag>`, `</tag>`, `<tag attr="...">`), while allowing math (`x < 10`) and `<3`.
+    let n = low.len()
+    let i: u64 = 0u64
+    while i < n {
+        if low.byte(i) == '<' && i + 1u64 < n {
+            let j = i + 1u64
+            if low.byte(j) == '/' {
+                j += 1u64
+            }
+            if j < n && is_ascii_alpha(low.byte(j)) {
+                while j < n && is_tag_name_byte(low.byte(j)) {
+                    j += 1u64
+                }
+                if j < n {
+                    let delim = low.byte(j)
+                    if delim == '>' || delim == '/' || delim == ' ' || delim == '\t' || delim == '\n' || delim == '\r' {
+                        let k = j
+                        while k < n {
+                            if low.byte(k) == '>' {
+                                return true
+                            }
+                            k += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_tag_name_byte(c: u8) -> bool {
+    is_ascii_alpha(c) || (c >= '0' && c <= '9') || c == '-'
 }
 
 priv fn audit_json_safety(cur: std.json.Cursor, depth: u64) -> Option<str> fails { std.json.Bad } {
@@ -399,7 +459,8 @@ priv fn audit_json_safety(cur: std.json.Cursor, depth: u64) -> Option<str> fails
             let iter = cur
             loop {
                 let .Some(field) = iter.next_field()? else { break }
-                let key_str = std.text.from_utf8_lossy(field.key_raw)
+                // Decode escaped JSON key names (e.g. `\u006dodal` -> `modal`) before checking policy!
+                let key_str = field.key_str()?
                 let key_low = ascii_lower(key_str)
                 if is_forbidden_key(key_low) {
                     return .Some("forbidden imperative/modal/HTML key \"$key_str\" rejected")
@@ -422,7 +483,7 @@ priv fn audit_json_safety(cur: std.json.Cursor, depth: u64) -> Option<str> fails
         }
         .Str => {
             let s = cur.as_str()?
-            if has_forbidden_script_text(s) {
+            if has_forbidden_html_or_script(s) {
                 return .Some("script/HTML injection rejected")
             }
             .None

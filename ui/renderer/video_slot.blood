@@ -1,14 +1,26 @@
 /// Single active video preview / microtrailer frame slot.
-/// Enforces Theme Spec v1: at most ONE active decoder at a time, delayed by `media.microtrailer.delay_ms`,
-/// disabled under `reduced_motion`, and cancelled immediately whenever selection moves.
+/// Enforces Theme Spec v1:
+/// - At most ONE active decoder at a time, delayed by `media.microtrailer.delay_ms`
+/// - Disabled under `reduced_motion`
+/// - Cancelled immediately on selection move, hover move, or empty selection, invalidating the
+///   displayed frame handle so a cancelled game's frame can NEVER flash on another card
+/// - Bounded idle fallback so a starved/unattached decoder never keeps continuous rendering alive
 namespace playcaddy.renderer
 
-@derive(Copy, Eq, Show)
+/// Bounded starvation timeout (1.5s): if an activated preview receives no frames, drop back to idle.
+pub const MAX_VIDEO_STARVE_NS: u64 = 1_500_000_000u64
+
+@derive(Eq, Show)
 pub struct MicrotrailerSlot {
     pub armed_game_id: Option<i64>,
     pub active_game_id: Option<i64>,
     pub hover_since_ns: u64,
+    pub activated_at_ns: u64,
+    pub last_frame_ns: u64,
     pub frame_image: ui.ImageId,
+    pub has_frame: bool,
+    pub decoder_attached: bool,
+    pub needs_texture_clear: bool,
     pub frame_seq: u64,
     pub cancelled_count: u64,
 }
@@ -18,13 +30,19 @@ pub fn MicrotrailerSlot.new() -> MicrotrailerSlot {
         armed_game_id: .None,
         active_game_id: .None,
         hover_since_ns: 0u64,
+        activated_at_ns: 0u64,
+        last_frame_ns: 0u64,
         frame_image: ui.ImageId.none(),
+        has_frame: false,
+        decoder_attached: false,
+        needs_texture_clear: false,
         frame_seq: 0u64,
         cancelled_count: 0u64,
     }
 }
 
-/// Immediately cancels any running or armed microtrailer and optionally arms the newly focused game.
+/// Immediately cancels any running or armed microtrailer, invalidates any previous frame texture,
+/// and optionally arms the newly focused game.
 pub fn MicrotrailerSlot.on_selection_changed(
     mut slot: MicrotrailerSlot,
     game_id: Option<i64>,
@@ -32,28 +50,40 @@ pub fn MicrotrailerSlot.on_selection_changed(
     now_ns: u64,
     theme: playcaddy.theme_engine.ResolvedTheme,
 ) {
-    if slot.active_game_id.is_some() || slot.armed_game_id.is_some() {
-        slot.cancelled_count += 1u64
-    }
-    slot.active_game_id = .None
-    slot.armed_game_id = .None
-    slot.frame_seq = 0u64
-
+    slot.cancel()
     if theme.media.microtrailers && theme.effects.motion && has_microtrailer && game_id.is_some() {
         slot.armed_game_id = game_id
         slot.hover_since_ns = now_ns
     }
 }
 
-/// Advances the hover delay timer. Returns `true` on the tick the single video decoder should start.
+/// Advances the hover delay timer and enforces the bounded idle fallback when no frames arrive.
+/// Returns `true` on the tick the single video decoder should start (or on starvation cancel).
 pub fn MicrotrailerSlot.tick(
     mut slot: MicrotrailerSlot,
     now_ns: u64,
     theme: playcaddy.theme_engine.ResolvedTheme,
 ) -> bool {
     if !theme.media.microtrailers || !theme.effects.motion {
-        if slot.active_game_id.is_some() || slot.armed_game_id.is_some() {
+        if slot.active_game_id.is_some() || slot.armed_game_id.is_some() || slot.has_frame {
             slot.cancel()
+            return true
+        }
+        return false
+    }
+    if slot.active_game_id.is_some() {
+        if !slot.has_frame {
+            let waited = if now_ns >= slot.activated_at_ns { now_ns - slot.activated_at_ns } else { 0u64 }
+            if waited >= MAX_VIDEO_STARVE_NS {
+                slot.cancel()
+                return true
+            }
+        } else if slot.decoder_attached {
+            let idle_since = if now_ns >= slot.last_frame_ns { now_ns - slot.last_frame_ns } else { 0u64 }
+            if idle_since >= MAX_VIDEO_STARVE_NS {
+                slot.decoder_attached = false
+                return true
+            }
         }
         return false
     }
@@ -63,58 +93,99 @@ pub fn MicrotrailerSlot.tick(
     if elapsed_ns >= delay_ns {
         slot.armed_game_id = .None
         slot.active_game_id = .Some(gid)
+        slot.activated_at_ns = now_ns
+        slot.has_frame = false
+        slot.decoder_attached = false
         return true
     }
     false
 }
 
+/// Releases a previously cancelled GPU video frame texture so stale frames can never flash.
+pub fn MicrotrailerSlot.sync_gpu(mut slot: MicrotrailerSlot, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if !slot.needs_texture_clear {
+        return false
+    }
+    if !slot.frame_image.is_none() {
+        sh.release_image(slot.frame_image)
+        slot.frame_image = ui.ImageId.none()
+    }
+    slot.needs_texture_clear = false
+    true
+}
+
 /// Uploads a decoded RGBA video frame into the single reusable GPU slot.
-/// Stale frames belonging to previously cancelled games are silently dropped.
+/// Stale frames belonging to previously cancelled games or malformed buffers are dropped.
 pub fn MicrotrailerSlot.push_frame(
     mut slot: MicrotrailerSlot,
     game_id: i64,
     rgba: [u8],
     w: u64,
     h: u64,
+    now_ns: u64,
     mut sh: ui.Window,
 ) -> bool needs { ui.WindowHost } {
-    if slot.active_game_id != .Some(game_id) || w == 0u64 || h == 0u64 {
+    if slot.active_game_id != .Some(game_id) || !rgba_buffer_valid(rgba.len(), w, h) {
         return false
     }
-    if slot.frame_image.is_none() {
-        slot.frame_image = sh.upload_image(rgba, w, h)
-    } else {
-        slot.frame_image = sh.replace_image(slot.frame_image, rgba, w, h)
+    if slot.needs_texture_clear && !slot.frame_image.is_none() {
+        sh.release_image(slot.frame_image)
+        slot.frame_image = ui.ImageId.none()
+        slot.needs_texture_clear = false
     }
+    let uploaded = if slot.frame_image.is_none() {
+        sh.upload_image(rgba, w, h)
+    } else {
+        sh.replace_image(slot.frame_image, rgba, w, h)
+    }
+    if uploaded.is_none() {
+        return false
+    }
+    slot.frame_image = uploaded
+    slot.has_frame = true
+    slot.decoder_attached = true
+    slot.needs_texture_clear = false
+    slot.last_frame_ns = now_ns
     slot.frame_seq += 1u64
     true
 }
 
+/// Immediately cancels active/armed preview and invalidates the displayed frame state.
 pub fn MicrotrailerSlot.cancel(mut slot: MicrotrailerSlot) {
-    if slot.active_game_id.is_some() || slot.armed_game_id.is_some() {
+    if slot.active_game_id.is_some() || slot.armed_game_id.is_some() || slot.has_frame {
         slot.cancelled_count += 1u64
     }
     slot.armed_game_id = .None
     slot.active_game_id = .None
+    slot.has_frame = false
+    slot.decoder_attached = false
     slot.frame_seq = 0u64
+    if !slot.frame_image.is_none() {
+        slot.needs_texture_clear = true
+    }
 }
 
 pub fn MicrotrailerSlot.release_gpu(mut slot: MicrotrailerSlot, mut sh: ui.Window) needs { ui.WindowHost } {
     slot.cancel()
-    if !slot.frame_image.is_none() {
-        sh.release_image(slot.frame_image)
-        slot.frame_image = ui.ImageId.none()
-    }
+    let _ = slot.sync_gpu(mut sh)
 }
 
+/// True ONLY when `game_id` is the active preview AND a valid non-stale frame has been uploaded.
 pub fn MicrotrailerSlot.is_active_for(slot: MicrotrailerSlot, game_id: i64) -> bool {
-    slot.active_game_id == .Some(game_id) && !slot.frame_image.is_none()
+    slot.active_game_id == .Some(game_id) && slot.has_frame && !slot.frame_image.is_none()
 }
 
 pub fn MicrotrailerSlot.is_armed(slot: MicrotrailerSlot) -> bool {
     slot.armed_game_id.is_some()
 }
 
+/// True ONLY while an active decoder is attached and actively delivering frames (never indefinitely
+/// while waiting on an unattached/starved decoder).
 pub fn MicrotrailerSlot.has_active_video(slot: MicrotrailerSlot) -> bool {
-    slot.active_game_id.is_some()
+    slot.active_game_id.is_some() && slot.decoder_attached && slot.has_frame
+}
+
+/// True while waiting for an armed timer or awaiting the first frame from an activated decoder.
+pub fn MicrotrailerSlot.wants_timer_wake(slot: MicrotrailerSlot) -> bool {
+    slot.armed_game_id.is_some() || slot.active_game_id.is_some()
 }

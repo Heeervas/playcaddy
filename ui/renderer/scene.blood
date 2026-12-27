@@ -1,8 +1,9 @@
 /// PlayCaddy D3D12 scene graph (`pkg/ui`) connecting:
-/// - `playcaddy.theme_engine` (live 4-layer theme + responsive layout solver from LIVE viewport width)
+/// - `playcaddy.theme_engine` (live 4-layer theme + responsive layout solver from exact logical viewport)
 /// - `playcaddy.navigation` (unified focus zones, virtualized range, resize/DPI preservation)
 /// - `playcaddy.components` (all 10 declarative plugin UI components + 3:4 cover card springs)
-/// - `BackdropCache` (pre-blurred once per selection), `MicrotrailerSlot` (single active video slot),
+/// - `BackdropCache` (off-render pre-blur, zero sync disk I/O in render loop),
+///   `MicrotrailerSlot` (single active video slot, cancelled on move/hover),
 ///   and `FrameCoordinator` (static-frame idle stop -> 0% idle GPU).
 namespace playcaddy.renderer
 
@@ -19,8 +20,20 @@ pub enum RendererMsg {
     Quit,
 }
 
+/// Declarative host commands emitted by navigation / UI actions for the application controller.
+@derive(Eq)
+pub enum HostCommand {
+    LaunchGame { game_id: i64 },
+    OpenContextMenu { game_id: i64 },
+    ToggleFavorite { game_id: i64 },
+    OpenHomeHub,
+    InvokePluginAction { plugin_id: str, action_id: str },
+    NavigateBack,
+}
+
 pub struct RendererState {
     pub editor: playcaddy.theme_engine.ThemeEditorState,
+    pub last_resolved_theme: playcaddy.theme_engine.ResolvedTheme,
     pub nav: playcaddy.navigation.NavigatorState,
     pub panes: playcaddy.theme_engine.PaneState,
     pub games: Vec<playcaddy.model.GameSummary>,
@@ -36,6 +49,7 @@ pub struct RendererState {
     pub frame: FrameCoordinator,
     pub last_viewport: playcaddy.theme_engine.Viewport,
     pub last_plugin_action: Option<str>,
+    pub pending_commands: Vec<HostCommand>,
     pub window_theme_dirty: bool,
 }
 
@@ -47,7 +61,7 @@ pub fn RendererState.new(
     move games: Vec<playcaddy.model.GameSummary>,
 ) -> RendererState {
     let editor = playcaddy.theme_engine.ThemeEditorState.new(theme_doc, overrides, limits)
-    let resolved = editor.current().clone()
+    let resolved: playcaddy.theme_engine.ResolvedTheme = editor.current().to_owned()
     let panes = playcaddy.theme_engine.PaneState {}
     let ids: Vec<i64> = []
     for g in games {
@@ -56,6 +70,7 @@ pub fn RendererState.new(
     let nav = playcaddy.navigation.NavigatorState.new(resolved, viewport, panes, move ids)
     RendererState {
         editor: move editor,
+        last_resolved_theme: move resolved,
         nav: move nav,
         panes: panes,
         games: move games,
@@ -71,11 +86,35 @@ pub fn RendererState.new(
         frame: FrameCoordinator.new(),
         last_viewport: viewport,
         last_plugin_action: .None,
+        pending_commands: [],
         window_theme_dirty: true,
     }
 }
 
-/// Syncs layout whenever the live window viewport or DPI scale changes.
+/// Drains queued host commands (`LaunchGame`, `OpenContextMenu`, `ToggleFavorite`, etc.).
+pub fn RendererState.drain_commands(mut s: RendererState) -> Vec<HostCommand> {
+    std.mem.replace(mut s.pending_commands, [])
+}
+
+/// Detects live `ThemeEditorState` edits (token tweaks, undo/redo, reset, accessibility limits)
+/// and invalidates navigation layout, window chrome, and frame state even when viewport is unchanged.
+pub fn RendererState.sync_theme_changes(mut s: RendererState) -> bool {
+    let resolved: playcaddy.theme_engine.ResolvedTheme = s.editor.current().to_owned()
+    if resolved == s.last_resolved_theme {
+        return false
+    }
+    let mode_changed = resolved.meta.mode != s.last_resolved_theme.meta.mode
+    s.last_resolved_theme = resolved.clone()
+    if mode_changed {
+        s.nav.set_collection_layout(playcaddy.navigation.default_collection_layout(resolved.meta.mode))
+    }
+    s.nav.relayout(resolved, s.last_viewport, s.panes)
+    s.window_theme_dirty = true
+    s.frame.mark_dirty()
+    true
+}
+
+/// Syncs layout whenever the exact logical scene viewport changes.
 pub fn RendererState.sync_viewport(mut s: RendererState, viewport: playcaddy.theme_engine.Viewport) {
     if viewport == s.last_viewport {
         return
@@ -95,11 +134,7 @@ pub fn RendererState.set_theme(
     limits: playcaddy.theme_engine.DisplayConstraints,
 ) {
     s.editor = playcaddy.theme_engine.ThemeEditorState.new(theme_doc, overrides, limits)
-    let resolved = s.editor.current().clone()
-    s.nav.set_collection_layout(playcaddy.navigation.default_collection_layout(resolved.meta.mode))
-    s.nav.relayout(resolved, s.last_viewport, s.panes)
-    s.window_theme_dirty = true
-    s.frame.mark_dirty()
+    let _ = s.sync_theme_changes()
 }
 
 /// Advances cover card springs for visible/active items and returns true while any spring moves.
@@ -132,12 +167,18 @@ pub fn RendererState.tick_animations(mut s: RendererState, now_ns: u64, dt_s: f3
     s.frame.set_activity(FrameActivity {
         animating: any_moving,
         video_active: s.microtrailer.has_active_video(),
-        microtrailer_armed: s.microtrailer.is_armed(),
+        microtrailer_armed: s.microtrailer.wants_timer_wake(),
     })
     any_moving
 }
 
-/// Draws the entire responsive PlayCaddy scene from LIVE viewport dimensions (`v.width()`, `v.height()`).
+/// Builds a `ui.Font` honoring the resolved `theme.fonts.size` (including accessibility `min_font_scale`).
+priv fn theme_font(theme: playcaddy.theme_engine.ResolvedTheme, multiplier: f32) -> ui.Font {
+    let pt = std.f32.max(8.0, theme.fonts.size * multiplier)
+    ui.Font { size_pt: pt, face: ui.FACE_USER }
+}
+
+/// Draws the entire responsive PlayCaddy scene from LIVE logical viewport dimensions (`v.width()`, `v.height()`).
 pub fn draw_scene(s: RendererState, mut v: ui.View<RendererMsg>) {
     let theme = s.editor.current().clone()
     let vp_w = v.width()
@@ -171,17 +212,17 @@ pub fn draw_scene(s: RendererState, mut v: ui.View<RendererMsg>) {
     })
     let title_style = v.style(ui.Style {
         color: .Some(ink_to_ui_color(pal.text)),
-        font: ui.Font { scale: 1.15, face: ui.FACE_USER },
+        font: theme_font(theme, 1.15),
     })
     let meta_style = v.style(ui.Style {
         color: .Some(ink_to_ui_color(pal.text_muted)),
-        font: ui.Font { scale: 0.85, face: ui.FACE_USER },
+        font: theme_font(theme, 0.85),
     })
 
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_style }) { v =>
         bind_scene_keys(mut v)
 
-        // 1. Pre-blurred backdrop (computed ONCE on selection change) + theme darken veil
+        // 1. Pre-blurred backdrop (prepared off-render, never per frame) + theme darken veil
         if !s.backdrop.image_id.is_none() {
             v.image("backdrop", ui.Size { w: vp_w, h: vp_h }, s.backdrop.image_id)
         }
@@ -308,25 +349,38 @@ priv fn draw_collection(
 ) {
     let vr = s.nav.visible_range(1u64)
     let cross = s.nav.cross_count()
-    let pad = ui.Insets.all(sol.grid_padding)
+    let clip_style = v.style(ui.Style { clip_children: true })
 
-    v.col("collection", ui.Box {
-        w: .Fixed { pt: sol.grid_width },
-        h: .Fill,
-        pad: pad,
-        gap: sol.gap,
-    }) { v =>
-        if s.games.is_empty() {
-            v.text("empty_lib", "No games match the current filter.", meta_style)
-            return
+    if s.nav.collection_layout == .HorizontalStrip {
+        // Fractional horizontal scroll offset + `sol.cols + 1` columns (bounded by total lines)
+        // so partially scrolled and selected columns are always rendered inside the viewport.
+        let start_col = vr.start_line
+        let pitch = s.nav.line_pitch()
+        let frac_x = std.f32.max(0.0, s.nav.scroll_offset_px - start_col.to_f32() * pitch)
+        let remaining_cols = if vr.total_lines > start_col { vr.total_lines - start_col } else { 0u64 }
+        let wanted_cols = sol.cols + 1u64
+        let render_cols = if wanted_cols < remaining_cols { wanted_cols } else { remaining_cols }
+        let strip_pad = ui.Insets {
+            left: sol.grid_padding - frac_x,
+            top: sol.grid_padding,
+            right: sol.grid_padding,
+            bottom: sol.grid_padding,
+            specified: true,
         }
-        if s.nav.collection_layout == .HorizontalStrip {
-            // Nominal 2x9 (or adaptive) horizontal strip for Aniki ReMake Fullscreen
-            let visible_cols = sol.cols
-            let start_col = vr.start_line
+        v.col("collection", ui.Box {
+            w: .Fixed { pt: sol.grid_width },
+            h: .Fill,
+            pad: strip_pad,
+            gap: sol.gap,
+            style: clip_style,
+        }) { v =>
+            if s.games.is_empty() {
+                v.text("empty_lib", "No games match the current filter.", meta_style)
+                return
+            }
             for r in 0..cross {
-                v.row("strip_row_${r}", ui.Box { w: .Fill, h: .Hug, gap: sol.gap }) { v =>
-                    for c in 0..visible_cols {
+                v.row("strip_row_${r}", ui.Box { w: .Hug, h: .Hug, gap: sol.gap }) { v =>
+                    for c in 0..render_cols {
                         let idx = (start_col + c) * cross + r
                         if idx < s.games.len() {
                             draw_cover_card(s, theme, sol, s.games[idx], "fs_${r}_${c}", meta_style, mut v)
@@ -334,18 +388,32 @@ priv fn draw_collection(
                     }
                 }
             }
-        } else {
-            // Virtualized vertical grid or list using live `sol.cols`
-            let cols = if s.nav.collection_layout == .List { 1u64 } else { sol.cols }
-            let end_line = if vr.end_line > vr.start_line { vr.end_line } else { vr.start_line + 1u64 }
-            for line in vr.start_line..end_line {
-                let rel_r = line - vr.start_line
-                v.row("grid_row_${rel_r}", ui.Box { w: .Fill, h: .Hug, gap: sol.gap }) { v =>
-                    for c in 0..cols {
-                        let idx = line * cols + c
-                        if idx < s.games.len() {
-                            draw_cover_card(s, theme, sol, s.games[idx], "card_${rel_r}_${c}", meta_style, mut v)
-                        }
+        }
+        return
+    }
+
+    let pad = ui.Insets.all(sol.grid_padding)
+    v.col("collection", ui.Box {
+        w: .Fixed { pt: sol.grid_width },
+        h: .Fill,
+        pad: pad,
+        gap: sol.gap,
+        style: clip_style,
+    }) { v =>
+        if s.games.is_empty() {
+            v.text("empty_lib", "No games match the current filter.", meta_style)
+            return
+        }
+        // Virtualized vertical grid or list using live `sol.cols`
+        let cols = if s.nav.collection_layout == .List { 1u64 } else { sol.cols }
+        let end_line = if vr.end_line > vr.start_line { vr.end_line } else { vr.start_line + 1u64 }
+        for line in vr.start_line..end_line {
+            let rel_r = line - vr.start_line
+            v.row("grid_row_${rel_r}", ui.Box { w: .Fill, h: .Hug, gap: sol.gap }) { v =>
+                for c in 0..cols {
+                    let idx = line * cols + c
+                    if idx < s.games.len() {
+                        draw_cover_card(s, theme, sol, s.games[idx], "card_${rel_r}_${c}", meta_style, mut v)
                     }
                 }
             }
@@ -384,7 +452,7 @@ priv fn draw_cover_card(
         color: .Some(ink_to_ui_color(theme.palette.text)),
         radius: theme.radii.control,
         pad: ui.Insets.xy(6.0, 2.0),
-        font: ui.Font { scale: 0.72, face: ui.FACE_USER },
+        font: theme_font(theme, 0.72),
     })
 
     let inner_w = std.f32.max(16.0, model.card_width - 8.0)
@@ -477,18 +545,18 @@ priv fn draw_rendered_component(
     let pal = theme.palette
     let body_style = v.style(ui.Style {
         color: .Some(ink_to_ui_color(pal.text)),
-        font: ui.Font { scale: 0.92, face: ui.FACE_USER },
+        font: theme_font(theme, 0.95),
     })
     let muted_style = v.style(ui.Style {
         color: .Some(ink_to_ui_color(pal.text_muted)),
-        font: ui.Font { scale: 0.84, face: ui.FACE_USER },
+        font: theme_font(theme, 0.85),
     })
 
     match item.component {
         .Text { heading, text, tone } => {
             let t_style = v.style(ui.Style {
                 color: .Some(tone_to_ui_color(tone, pal)),
-                font: ui.Font { scale: 0.92, face: ui.FACE_USER },
+                font: theme_font(theme, 0.95),
             })
             if !heading.trim().is_empty() {
                 v.text("${prefix}_h", heading, body_style)
@@ -513,7 +581,7 @@ priv fn draw_rendered_component(
                         color: .Some(tone_to_ui_color(badges[i].tone, pal)),
                         radius: theme.radii.control,
                         pad: ui.Insets.xy(8.0, 3.0),
-                        font: ui.Font { scale: 0.80, face: ui.FACE_USER },
+                        font: theme_font(theme, 0.82),
                     })
                     v.text("${prefix}_b_${i}", badges[i].label, bst)
                 }
@@ -592,6 +660,7 @@ priv fn draw_rendered_component(
                         color: .Some(fg),
                         radius: theme.radii.control,
                         pad: ui.Insets.xy(10.0, 5.0),
+                        font: theme_font(theme, 0.9),
                     })
                     v.button_styled(
                         "${prefix}_act_${i}",
@@ -637,7 +706,29 @@ pub fn handle_msg(
             if outcome.toggled_fullscreen {
                 cmds.fullscreen()
             }
-            if s.nav.selected_id != prev_sel {
+            if outcome.activated_game_id is .Some(gid) {
+                s.pending_commands.push(.LaunchGame { game_id: gid })
+            }
+            if outcome.context_game_id is .Some(gid) {
+                s.pending_commands.push(.OpenContextMenu { game_id: gid })
+            }
+            if outcome.toggled_favorite_id is .Some(gid) {
+                s.pending_commands.push(.ToggleFavorite { game_id: gid })
+            }
+            if outcome.requested_guide {
+                s.pending_commands.push(.OpenHomeHub)
+            }
+            if outcome.requested_back {
+                if s.panes.details_open {
+                    s.panes.details_open = false
+                    s.nav.relayout(resolved, s.last_viewport, s.panes)
+                } else if s.nav.activity_open {
+                    let _ = s.nav.dispatch(.ToggleActivityDrawer)
+                } else {
+                    s.pending_commands.push(.NavigateBack)
+                }
+            }
+            if s.nav.selected_id != prev_sel || s.nav.selected_id.is_none() {
                 s.microtrailer.cancel()
             }
             s.frame.mark_dirty()
@@ -651,12 +742,14 @@ pub fn handle_msg(
         .HoverGame { game_id } => {
             if s.hovered_game_id != game_id {
                 s.hovered_game_id = game_id
+                s.microtrailer.cancel()
                 s.frame.mark_dirty()
             }
         }
         .InvokePluginAction { plugin_id, action_id } => {
             // Declarative dispatch ONLY: records opaque `(plugin_id, action_id)` for host RPC broker.
             s.last_plugin_action = .Some("$plugin_id:$action_id")
+            s.pending_commands.push(.InvokePluginAction { plugin_id: move plugin_id, action_id: move action_id })
             s.frame.mark_dirty()
         }
         .ToggleFullscreen => {
@@ -682,11 +775,14 @@ pub fn handle_msg(
     cmds
 }
 
-/// Steps one frame of the native renderer loop with:
-/// - live viewport/DPI synchronization
-/// - one-shot pre-blurred backdrop sync
-/// - single-slot microtrailer arming/ticking
-/// - static-frame idle stop (`0%` idle GPU usage when static)
+/// Steps one frame of the native renderer loop with ZERO synchronous filesystem I/O:
+/// - starts frame timing before all frame work
+/// - detects live `ThemeEditorState` changes even when viewport is unchanged
+/// - uses the exact same logical viewport (`scene.vp()`) as `draw_scene`
+/// - commits off-render pre-blurred backdrops and clears stale art on mismatch
+/// - flushes cancelled video frame handles before drawing
+/// - propagates dirtiness via `scene.invalidate()` so external updates always redraw
+/// - enforces static-frame idle stop (`0%` idle GPU usage when static)
 pub fn step_renderer_frame(
     mut s: RendererState,
     mut scene: ui.Scene<RendererMsg>,
@@ -694,50 +790,63 @@ pub fn step_renderer_frame(
     text: ui.OutlineText,
     now_ns: u64,
     dt_s: f32,
-) -> bool needs { ui.WindowHost, std.sys.Fs } {
+) -> bool needs { ui.WindowHost } {
+    let t0 = std.perf.now_ns()
+
+    // 1. Detect live theme-editor changes (even when viewport dimensions did not change)
+    let _ = s.sync_theme_changes()
     let theme = s.editor.current().clone()
 
-    // 1. Apply window font & DComp Acrylic when theme changes
+    // 2. Apply window font & DComp Acrylic when theme changes
     if s.window_theme_dirty {
         apply_window_theme(mut sh, theme)
         s.window_theme_dirty = false
         s.frame.mark_dirty()
     }
 
-    // 2. Sync live viewport & DPI scale -> updates responsive grid cols & preserves selection
-    let px = sh.pixel_size()
-    let scale = sh.ui_scale()
-    let live_vp = playcaddy.theme_engine.Viewport.from_physical(px.w, px.h, scale)
+    // 3. Sync exact logical viewport from `scene.vp()` (100% parity with `draw_scene`)
+    let sz = scene.vp()
+    let live_vp = playcaddy.theme_engine.Viewport { width: sz.w, height: sz.h }
     s.sync_viewport(live_vp)
 
-    // 3. One-shot pre-blurred backdrop sync (zero work when selection unchanged)
+    // 4. Backdrop GPU sync (ZERO disk I/O: clear mismatched stale art + commit off-render staged buffer)
     let bg_path = if s.nav.selected_id is .Some(gid) {
         s.game_backdrops.lookup(gid) ?? ""
     } else {
         ""
     }
-    if s.backdrop.sync(s.nav.selected_id, bg_path, theme.surfaces.backdrop_blur, mut sh) {
+    if s.backdrop.commit_staged(s.nav.selected_id, bg_path, theme.surfaces.backdrop_blur, mut sh) {
+        s.frame.mark_dirty()
+    }
+    if s.backdrop.clear_if_mismatched(s.nav.selected_id, bg_path, theme.surfaces.backdrop_blur, mut sh) {
         s.frame.mark_dirty()
     }
 
-    // 4. Arm microtrailer when selection settles on a game with a preview
+    // 5. Microtrailer slot sync: cancel on empty selection, release cancelled GPU texture, arm focused game
     if s.nav.selected_id is .Some(gid) {
         let has_mt = s.game_microtrailers.contains(gid)
         if s.microtrailer.armed_game_id != .Some(gid) && s.microtrailer.active_game_id != .Some(gid) {
             s.microtrailer.on_selection_changed(.Some(gid), has_mt, now_ns, theme)
         }
+    } else if s.microtrailer.armed_game_id.is_some() || s.microtrailer.active_game_id.is_some() || s.microtrailer.has_frame {
+        s.microtrailer.cancel()
+        s.frame.mark_dirty()
+    }
+    if s.microtrailer.sync_gpu(mut sh) {
+        s.frame.mark_dirty()
     }
 
-    // 5. Advance springs & microtrailer timer
+    // 6. Advance springs & microtrailer timer
     let _ = s.tick_animations(now_ns, dt_s)
 
-    // 6. Static-frame idle stop: skip GPU encode/present entirely when static!
+    // 7. Static-frame idle stop: skip GPU encode/present entirely when static!
     if !s.frame.should_present() {
         s.frame.record_idle_skip()
         return false
     }
 
-    let t0 = std.perf.now_ns()
+    // Propagate renderer dirtiness so `ui.Scene` always redraws on external state/theme/data updates.
+    scene.invalidate()
     let kind = scene.step_with(s, mut sh, text, draw_scene)
     if !(kind is ui.engine.FrameKind.Idle) {
         let _ = sh.present(mut scene, kind, s.frame.wants_timer_wake() || scene.wants_frame())
