@@ -57,8 +57,10 @@ For a screen `X` (`hub`, `posters`, `aura`, `drawer`, `facets`):
 - A `rarity_percent` of exactly 100 means unknown: `known_rarity`.
 - Completion statuses are his own English names; keep them.
 - A capture session is read-only: SQLite refuses writes, and nothing is launched, published or taken from the inbox. A screen's `*_work` gets its connection from `app.database()`, never by opening the file itself.
+- On Windows a letter wider or taller than 256 pixels is silently not drawn. Keep type at 176 points or below.
+- Of his 2567 visible games 33 have no art at all, 630 no background, 38 no cover and 1142 no logo. Design those states.
 - Hugging children are fitted inside their parent, so a tooltip needs a measured fixed width.
-- `scripts/test.sh` runs one suite at a time on this machine and as many groups as fit in free memory (a group peaks near 2 GB). Use it instead of starting several `blood test` by hand.
+- `scripts/test.sh` runs one suite at a time on this machine and as many groups as fit in free memory (a group peaks near 2.5 GB). Use it instead of starting several `blood test` by hand.
 - One Blood store runs one command at a time; the Windows PC has one build slot, guarded by `scripts/win-ui.sh`.
 
 ## Checks
@@ -66,4 +68,5 @@ For a screen `X` (`hub`, `posters`, `aura`, `drawer`, `facets`):
 
 ## Checkpoint
 - 2026-12-27: base, capture tool and Editorial Cinema built on real data; seams above compile.
-- 2026-12-27: Astra XHigh review of `f02f7ca..e400fe2`: FAIL, 12 findings, all valid. Fixed here: read-only capture, safe photo names, filter panel width, keys on the lounge, rail position, honest suite exit, picture budget, late art, prose limit, native journey test, inspector tabs and platforms. Suite 639/639, native 15 database and 6 window tests. Delta review pending.
+- 2026-12-27: Astra XHigh review of `f02f7ca..e400fe2`: FAIL, 12 findings, all valid. Fixed here: read-only capture, safe photo names, filter panel width, keys on the lounge, rail position, honest suite exit, picture budget, late art, prose limit, native journey test, inspector tabs and platforms. Suite 639/639, native 15 database and 6 window tests. Second round on `5adbe0a`: FAIL, 8 fixed, 4 partly.
+- 2026-12-27: the rest fixed with tests: one gate for keyboard and controller behind the lounge (the test fails without it), photographs replaced only when complete, scroll place kept when the filter panel opens, link names, code bodies. Two rounds is the limit, so nothing lands yet: the first screen's review must cover this commit too. Suite 642/642, native 15 database and 7 window tests.

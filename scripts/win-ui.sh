@@ -52,7 +52,7 @@ Set-Location '$base\repo'
 \$p = Start-Process '$base\playcaddy-ui.exe' -ArgumentList '--data-dir "$data" --capture "$base\ui-shots" ${PLAYCADDY_UI_ARGS:-}' -NoNewWindow -PassThru -RedirectStandardOutput "\$out\out.txt" -RedirectStandardError "\$out\err.txt"
 \$null = \$p.Handle
 \$peak = 0; \$last = 0; \$end = (Get-Date).AddSeconds(240)
-while (-not \$p.WaitForExit(250)) {
+while (-not \$p.WaitForExit(1000)) {
   \$c = Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess=\$(\$p.Id)" -ErrorAction SilentlyContinue
   if (\$c -and \$c.WorkingSetPrivate -gt \$peak) { \$peak = \$c.WorkingSetPrivate }
   if (\$c) { \$last = \$c.WorkingSetPrivate }
@@ -67,3 +67,7 @@ ssh -n -T -S "$sock" -o BatchMode=yes "$host" "cmd /c if not exist $base\\ui-sho
 put "$scenes" "$fbase/ui-shots/scenes.txt"; put "$tmp/shot.ps1" "$fbase/ui-shot.ps1"
 run "$base\\ui-shot.ps1"
 scp -q -o ControlPath="$sock" -o BatchMode=yes "$host:$fbase/ui-shots/shots.tar" "$tmp/" && tar -xf "$tmp/shots.tar" -C "$out" && ls "$out"/*.png
+# A run that stopped halfway is a failure, however good the photographs it left.
+missing=$(tr -d '\r' < "$scenes" | awk '$1 == "shot" { print $2 }' | while read -r name; do
+  tar -tf "$tmp/shots.tar" 2>/dev/null | grep -qxE "(\./)?$name\.png" || printf '%s ' "$name"; done)
+[ -z "$missing" ] || { echo "NOT PHOTOGRAPHED: $missing" >&2; exit 1; }
