@@ -65,6 +65,9 @@ For a screen `X` (`hub`, `posters`, `aura`, `drawer`, `facets`):
 - Text cut although there is room is the most frequent mistake: a label hugging its own width inside a parent that hugs too. Give it a measured width or Fill.
 - Hugging children are fitted inside their parent, so a tooltip needs a measured fixed width.
 - `scripts/test.sh` runs one suite at a time on this machine and as many groups as fit in free memory (a group peaks near 2.5 GB). Use it instead of starting several `blood test` by hand.
+- The host dithers gradients, not plain fills or pictures. A small blurred picture multiplied down on the CPU shows squares: keep it at full strength and dim it with a gradient rect.
+- Pass `decode_art` the size a picture is drawn at; it unpacks a large JPEG no further than that.
+- In the photo log `build_us` is our own work; `frame_us` adds the graphics card and any wait for it, so a busy PC inflates it.
 - One Blood store runs one command at a time; the Windows PC has one build slot, guarded by `scripts/win-ui.sh`.
 
 ## Checks
@@ -75,3 +78,4 @@ For a screen `X` (`hub`, `posters`, `aura`, `drawer`, `facets`):
 - 2026-12-27: Astra XHigh review of `f02f7ca..e400fe2`: FAIL, 12 findings, all valid. Fixed here: read-only capture, safe photo names, filter panel width, keys on the lounge, rail position, honest suite exit, picture budget, late art, prose limit, native journey test, inspector tabs and platforms. Suite 639/639, native 15 database and 6 window tests. Second round on `5adbe0a`: FAIL, 8 fixed, 4 partly.
 - 2026-12-27: the rest fixed with tests: one gate for keyboard and controller behind the lounge (the test fails without it), photographs replaced only when complete, scroll place kept when the filter panel opens, link names, code bodies. Two rounds is the limit, so nothing lands yet: the first screen's review must cover this commit too. Suite 642/642, native 15 database and 7 window tests.
 - 2026-12-27: store ids corrected from the real library (Xbox, EA; Amazon, Xbox Cloud and Oculus added), stores ordered by games held, main platform is his Windows PC, titles file under their first letter. Suite 647/647, native 15 and 7. Photographed: a game with no art at three widths, links by site name.
+- 2026-12-27: pictures unpacked at drawn size and cropped in place. Details, five scenes at three widths: private memory peak 117 MB (140 before, on slightly different scenes), 108 at the end; median frame 0.3 to 1.2 ms, worst 5.2 ms, offscreen on a quiet PC. Logos lighten only their dark pieces; `only_a_tool` is shared. Suite 649/649. Still over 120 MB in their last runs, before this change: posters 154, fullscreen 192.
