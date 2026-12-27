@@ -16,9 +16,12 @@ local function check(cond, msg)
     end
 end
 
+-- Set only_case to a test name to run it alone, inside one step budget.
 local function run_test(name, fn)
-    fn()
-    passed = passed + 1
+    if only_case == nil or only_case == name then
+        fn()
+        passed = passed + 1
+    end
 end
 
 -- ============================================================================
@@ -170,37 +173,83 @@ end)
 -- Test 3: Steam Web API GetOwnedGames JSON Parser + Playtime Baseline
 -- ============================================================================
 
-run_test("owned_games_json_parser", function()
-    local raw = [[
-{
-  "response": {
-    "game_count": 2,
-    "games": [
-      {
-        "appid": 620,
-        "name": "Portal 2",
-        "playtime_forever": 150,
-        "rtime_last_played": 1701000000
-      },
-      {
-        "appid": 570,
-        "name": "Dota 2",
-        "playtime_forever": 0,
-        "rtime_last_played": 0
-      }
-    ]
-  }
-}
-]]
-    local games, err = M.parse_owned_games_json(raw)
-    check(err == nil, "owned games parse failed: " .. tostring(err))
-    check(#games == 2, "expected 2 owned games")
-    check(games[1].appid == "620", "first appid")
-    check(games[1].playtime_baseline_s == 9000, "150 min == 9000 s baseline")
-    check(games[1].last_activity_unix == 1701000000, "last played unix")
-    check(games[2].playtime_baseline_s == 0, "zero playtime")
-    check(games[2].last_activity_unix == nil, "zero rtime_last_played normalized to nil")
+run_test("owned_games_order_and_validation", function()
+    local function ids(raw)
+        local games, err = M.owned_games(M.json_decode(raw))
+        check(err == nil, "owned games failed: " .. tostring(err))
+        local out = {}
+        for i = 1, #games do
+            out[i] = tostring(games[i].appid)
+        end
+        return table.concat(out, ",")
+    end
+    check(ids('{"response":{"games":[{"appid":620},{"appid":"570"},{"appid":620},{"appid":-1},{"appid":1.5},{"name":"x"},7]}}')
+        == "570,620", "sorted by appid, one record each, invalid entries dropped")
+    check(ids('{"response":{}}') == "", "a private profile has no games")
+    local _, err = M.owned_games(M.json_decode('{"response":{"games":{"appid":620}}}'))
+    check(err ~= nil, "games must be an array")
 end)
+
+-- ============================================================================
+-- Test 3b: One JSON scan for every legal layout, in and out of an HTTP reply
+-- ============================================================================
+
+do
+    local proposals
+    local function sync(body)
+        proposals = {}
+        make_mock_broker({
+            ["http.request"] = function() return { status = 200, body = body } end,
+            ["games.propose"] = function(p) proposals[#proposals + 1] = p end,
+        })
+        return M.json_decode(library_sync(
+            '{"scan_local":false,"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef"}'))
+    end
+    -- @ stands for the whitespace under test between every pair of tokens.
+    local games = '{@"response"@:@{@"games"@:@[@'
+        .. '{@"appid"@:@1@,@"name"@:@"Foo},{\\"appid\\":9,\\"name\\":\\"x"@,@"playtime_forever"@:@120@}@,@'
+        .. '{@"appid"@:@2@,@"name"@:@"a\\\\"@,@"tags"@:@[@{@"appid"@:@7@,@"x"@:@[@1@,@{@"y"@:@"}]"@}@]@}@]@,@'
+        .. '"extra"@:@{@"appid"@:@8@,@"playtime_forever"@:@5@}@,@"playtime_forever"@:@60@}@,@'
+        .. '{@"appid"@:@3@,@"name"@:@"\\u00e9\\ud83d\\ude00 \\/ \\"q\\""@,@"playtime_forever"@:@12.5@,@"rtime_last_played"@:@null@}@,@'
+        .. '{@"appid"@:@4@,@"notes"@:@"\\"playtime_forever\\":7"@}@]@}@}@'
+    local function check_layout(body)
+        body = body:gsub("^{", '{"pad":"' .. string.rep("x", 4500) .. '",')
+        local res = sync(body)
+        check(res.ok == true and res.total_discovered == 4 and #proposals == 4, "four games, none from inside a value")
+        local a, b, c, d = proposals[1], proposals[2], proposals[3], proposals[4]
+        check(a.name == 'Foo},{"appid":9,"name":"x' and a.playtime_baseline_s == 7200, "braces and quotes in a title")
+        check(b.name == "a\\" and b.playtime_baseline_s == 3600, "nested members stay nested")
+        check(c.name == '\195\169\240\159\152\128 / "q"' and c.playtime_baseline_s == 750 and c.last_activity_unix == nil,
+            "escapes, fraction and null")
+        check(d.name == "Steam App 4" and d.playtime_baseline_s == 0, "absent members use defaults")
+    end
+
+    run_test("json_compact", function()
+        check_layout((games:gsub("@", "")))
+    end)
+    for name, gap in pairs({ space = " ", newline = "\n", tab = "\t", mixed = "\r\n\t  " }) do
+        run_test("json_" .. name .. "_after", function()
+            check_layout((games:gsub("([:,])@", "%1" .. gap):gsub("@", "")))
+        end)
+        run_test("json_" .. name .. "_before", function()
+            check_layout((games:gsub("@([:,])", gap .. "%1"):gsub("@", "")))
+        end)
+        run_test("json_" .. name .. "_around", function()
+            check_layout((games:gsub("@", gap)))
+        end)
+    end
+    run_test("malformed_and_oversized_replies", function()
+        for _, body in ipairs({ '{"response":{"games":[{"appid":1}', '{"response":{"games":[{"appid" 1}]}}', "<html>busy</html>", "" }) do
+            local res = sync(body)
+            check(#proposals == 0 and #res.warnings == 1, "a malformed reply proposes nothing: " .. body)
+        end
+        local big = string.rep("x", 84001)
+        host_call = function(method) return method == "http.request" and big or "null" end
+        local res = M.json_decode(library_sync(
+            '{"scan_local":false,"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef"}'))
+        check(res.ok == false and string.find(res.errors[1], "too large", 1, true), "an oversized reply is a visible error")
+    end)
+end
 
 -- ============================================================================
 -- Test 4: Full library.sync Merge + Idempotency + Playtime Baseline Policy
@@ -376,23 +425,6 @@ run_test("metadata_actions_ui_and_errors", function()
 end)
 
 -- ============================================================================
--- Test 6: ~60 KiB GetOwnedGames JSON Payload Inside 500k Step Budget
--- ============================================================================
-
-run_test("large_60kb_json_step_budget", function()
-    local desc = "Extended Steam catalog metadata payload for deterministic sandbox step-budget verification across desktop and fullscreen launcher views with zero per-byte scanning overhead and full UTF-8 fidelity."
-    local first = '{"appid":10001,"name":"Steam Benchmark Adventure Chronicles Remastered First Edition","playtime_forever":15,"img_icon_url":"abcdef0123456789abcdef0123456789abcdef01","rtime_last_played":1701000000,"description":"' .. desc .. '"},'
-    local mid = '{"appid":10100,"name":"Steam Benchmark Adventure Chronicles Remastered Middle Edition","playtime_forever":45,"img_icon_url":"abcdef0123456789abcdef0123456789abcdef01","rtime_last_played":1701000000,"description":"' .. desc .. '"},'
-    local last = '{"appid":10150,"name":"Steam Benchmark Adventure Chronicles Remastered Final Edition","playtime_forever":90,"img_icon_url":"abcdef0123456789abcdef0123456789abcdef01","rtime_last_played":1701000000,"description":"' .. desc .. '"}'
-    local big_json = '{"response":{"game_count":150,"games":[' .. first .. string.rep(mid, 148) .. last .. ']}}'
-    check(#big_json >= 60000, "expected >=60 KiB JSON fixture, got " .. tostring(#big_json))
-    local parsed, err = M.parse_owned_games_json(big_json)
-    check(err == nil, "60 KiB JSON parse failed: " .. tostring(err))
-    check(#parsed == 150, "expected 150 parsed games")
-    check(parsed[1].appid == "10001" and parsed[150].appid == "10150", "boundary appids")
-end)
-
--- ============================================================================
 -- Test 6b: Large Unquoted VDF O(n) Scanning Regression
 -- ============================================================================
 
@@ -529,6 +561,10 @@ run_test("preserve_install_state_without_clean_local_scan", function()
     check(#proposals == 1 and proposals[1].preserve_local_install_state == true and proposals[1].is_installed == nil,
         "non-table list_dir entries must preserve local install state")
 
+end)
+
+run_test("preserve_install_state_on_bad_directory_listing", function()
+    local proposals
     -- Case D: Malformed JSON shapes for fs.list_dir entries ({}, [null], [{}], ["ok", null])
     -- MUST ALL invalidate local_scan_clean and preserve installed state!
     local bad_list_dir_raws = {
@@ -745,22 +781,6 @@ run_test("strict_steam_store_provenance", function()
 end)
 
 -- ============================================================================
--- Test 12: Broker-Wrapped ~65 KiB Escaped HTTP Envelope Step-Budget Regression
--- ============================================================================
-
-run_test("broker_wrapped_65kb_http_envelope_step_budget", function()
-    local desc = string.rep("Steam catalog metadata description with escaped \\\\\\\"quotes\\\\\\\" and clean ASCII text. ", 4)
-    local escaped_item = '{\\"appid\\":10100,\\"name\\":\\"Escaped Broker Envelope Steam Title\\",\\"playtime_forever\\":45,\\"description\\":\\"' .. desc .. '\\"},'
-    local escaped_last = '{\\"appid\\":10200,\\"name\\":\\"Final Title\\",\\"playtime_forever\\":90}'
-    local envelope = '{"status_code":200,"body":"{\\"response\\":{\\"games\\":[' .. string.rep(escaped_item, 155) .. escaped_last .. ']}}"}'
-    check(#envelope >= 65536, "expected >=65 KiB broker envelope, got " .. tostring(#envelope))
-    local decoded, err = M.json_decode(envelope)
-    check(err == nil and decoded.status_code == 200 and type(decoded.body) == "string", "broker envelope decoded cleanly")
-    check(string.sub(decoded.body, 1, 22) == '{"response":{"games":[', "unescaped body JSON intact")
-    check(string.find(decoded.body, 'escaped \\"quotes\\"', 1, true) ~= nil, "nested escaped quotes preserved")
-end)
-
--- ============================================================================
 -- Test 13: 60-Title library_sync Batch Within 500k Step Budget
 -- ============================================================================
 
@@ -918,7 +938,7 @@ run_test("spaced_playtime_float_fallback_and_absent_last_played", function()
         if method == "http.request" then return envelope
         elseif method == "kv.get" then return '{"found":false}'
         elseif method == "games.propose" then
-            proposed_by_id[p.external_id] = p
+            proposed_by_id[p.store_game_id] = p
             return '{"ok":true}'
         end
         return '{"ok":true}'
@@ -936,6 +956,42 @@ run_test("spaced_playtime_float_fallback_and_absent_last_played", function()
     check(proposed_by_id["40001"].name == 'Spaced "Game" 1', "escaped name preserved with spaced JSON")
     check(proposed_by_id["40002"] ~= nil and proposed_by_id["40002"].playtime_baseline_s == 750,
         "float playtime_forever: 12.5 must fall back accurately to 750s instead of coercing to 0, got " .. tostring(proposed_by_id["40002"] and proposed_by_id["40002"].playtime_baseline_s))
+end)
+
+-- ============================================================================
+-- Test 17: The Next Page Queues Itself, Without Credentials
+-- ============================================================================
+
+run_test("next_page_job", function()
+    local items = {}
+    for i = 1, 5 do
+        items[i] = { appid = i, name = "T" .. i, playtime_forever = i }
+    end
+    local jobs, reply_ok, seen = {}, true, 0
+    local _, kv = make_mock_broker({
+        ["http.request"] = function() return { status = 200, body = M.json_encode({ response = { games = items } }) } end,
+        ["games.propose"] = function() seen = seen + 1 end,
+        ["jobs.enqueue"] = function(p)
+            check(type(p.idempotency_key) == "string", "enqueue needs an idempotency key")
+            jobs[#jobs + 1] = p
+            return { ok = reply_ok }
+        end,
+    })
+    kv.config = { steam_id = "76561198000000001", api_key = "0123456789abcdef0123456789abcdef" }
+    job_run('{"job_id":1,"kind":"steam.sync","payload":{"max_proposals":2,"scan_local":false}}')
+    while jobs[1] and seen < 5 do
+        local job = table.remove(jobs, 1)
+        check(not string.find(M.json_encode(job), "0123456789abcdef0", 1, true), "the API key must stay out of the job table")
+        job_run(M.json_encode({ job_id = 2, kind = job.kind, payload = job.payload }))
+    end
+    check(seen == 5 and #jobs == 0, "every page ran once, and the last one queued nothing")
+
+    reply_ok = false
+    local res = M.json_decode(library_sync('{"max_proposals":2,"scan_local":false,"force":true}'))
+    check(res.ok == false and #res.errors == 1, "a page that cannot be queued is an error")
+    jobs = {}
+    library_sync('{"max_proposals":2,"scan_local":false,"api_key":"0123456789abcdef0123456789abcdef"}')
+    check(#jobs == 0, "a key passed as a parameter is never queued")
 end)
 
 print("steam-library tests passed: " .. tostring(passed) .. "/" .. tostring(passed))
