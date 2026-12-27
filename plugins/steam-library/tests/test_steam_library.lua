@@ -880,6 +880,62 @@ run_test("paginated_sync_and_escaped_quotes_envelope", function()
     })))
     check(p2.ok == true and p2.proposed == 5 and p2.has_more == false and p2.deferred == 0,
         "page 2 must propose remaining 5 and finish")
+
+    -- Verify O(1) bucketed KV keys (sync_fingerprints_p0 / sync_fingerprints_p1) and idempotent re-sync
+    check(type(kv_store.sync_fingerprints_p0) == "table" and type(kv_store.sync_fingerprints_p1) == "table",
+        "paginated sync must shard fingerprints into bounded page buckets")
+    local p1_again = M.json_decode(library_sync(M.json_encode({
+        scan_local = false,
+        sync_web_api = true,
+        steam_id = "76561198000000001",
+        api_key = "0123456789abcdef0123456789abcdef",
+        max_proposals = 10,
+    })))
+    check(p1_again.ok == true and p1_again.proposed == 0 and p1_again.skipped_unchanged == 10
+        and p1_again.has_more == true and p1_again.next_offset == 10,
+        "re-syncing page 1 must skip 10 unchanged and advance cleanly to next_offset=10")
+end)
+
+-- ============================================================================
+-- Test 16: Spaced Playtime, Float Fallback & Absent rtime_last_played
+-- ============================================================================
+
+run_test("spaced_playtime_float_fallback_and_absent_last_played", function()
+    local items = {}
+    for i = 1, 14 do
+        local pt = (i == 1) and " 120" or ((i == 2) and " 12.5" or (" " .. tostring(i * 10)))
+        items[i] = '{\\"appid\\": ' .. tostring(40000 + i)
+            .. ', \\"name\\": \\"Spaced \\\\\\"Game\\\\\\" ' .. tostring(i) .. '\\"'
+            .. ', \\"playtime_forever\\":' .. pt
+            .. ', \\"description\\": \\"No last played field ' .. string.rep("pad", 90) .. '\\"}'
+    end
+    local envelope = '{"status":200,"body":"{\\"response\\": {\\"games\\": [' .. table.concat(items, ", ") .. ']}}"}'
+    check(#envelope >= 4096, "expected >=4 KiB spaced GetOwnedGames envelope")
+
+    local proposed_by_id = {}
+    host_call = function(method, params_json)
+        local p = M.json_decode(params_json)
+        if method == "http.request" then return envelope
+        elseif method == "kv.get" then return '{"found":false}'
+        elseif method == "games.propose" then
+            proposed_by_id[p.external_id] = p
+            return '{"ok":true}'
+        end
+        return '{"ok":true}'
+    end
+
+    local res = M.json_decode(library_sync(M.json_encode({
+        scan_local = false,
+        sync_web_api = true,
+        steam_id = "76561198000000001",
+        api_key = "0123456789abcdef0123456789abcdef",
+    })))
+    check(res.ok == true and res.proposed == 14, "all 14 spaced games proposed")
+    check(proposed_by_id["40001"] ~= nil and proposed_by_id["40001"].playtime_baseline_s == 7200,
+        "spaced playtime_forever: 120 must yield 7200s, got " .. tostring(proposed_by_id["40001"] and proposed_by_id["40001"].playtime_baseline_s))
+    check(proposed_by_id["40001"].name == 'Spaced "Game" 1', "escaped name preserved with spaced JSON")
+    check(proposed_by_id["40002"] ~= nil and proposed_by_id["40002"].playtime_baseline_s == 750,
+        "float playtime_forever: 12.5 must fall back accurately to 750s instead of coercing to 0, got " .. tostring(proposed_by_id["40002"] and proposed_by_id["40002"].playtime_baseline_s))
 end)
 
 print("steam-library tests passed: " .. tostring(passed) .. "/" .. tostring(passed))

@@ -548,13 +548,46 @@ local function url_encode(str)
 end
 
 local function is_allowed_https_url(url)
-    if ltype(url) ~= "string" or #url > 8192 then return false end
-    if ssub(url, 1, 8) ~= "https://" then return false end
-    local slash = sfind(url, "/", 9, true)
-    local host = slash and ssub(url, 9, slash - 1) or ssub(url, 9)
-    if ALLOWED_HOSTS[host] ~= true then return false end
-    if sfind(url, "#", 9, true) ~= nil or sfind(url, "\\", 9, true) ~= nil then return false end
-    if sfind(url, "[^%w%p]", 9) ~= nil then return false end
+    if ltype(url) ~= "string" then return false end
+    local len = #url
+    if len > 8192 then return false end
+    local check_start
+    if ssub(url, 1, 29) == "https://cdn2.steamgriddb.com/" then
+        check_start = 30
+    else
+        if ssub(url, 1, 8) ~= "https://" then return false end
+        local slash = sfind(url, "/", 9, true)
+        local host = slash and ssub(url, 9, slash - 1) or ssub(url, 9)
+        if ALLOWED_HOSTS[host] ~= true then return false end
+        check_start = slash and (slash + 1) or (len + 1)
+    end
+    -- ASCII %w%p check (printable non-space 33..126, excluding `#` (35) and `\` (92)) in 16-byte batches
+    local i = check_start
+    while i <= len do
+        local j = i + 15
+        if j > len then j = len end
+        local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16 = sbyte(url, i, j)
+        if b1 < 33 or b1 > 126 or b1 == 35 or b1 == 92
+            or (b2 and (b2 < 33 or b2 > 126 or b2 == 35 or b2 == 92))
+            or (b3 and (b3 < 33 or b3 > 126 or b3 == 35 or b3 == 92))
+            or (b4 and (b4 < 33 or b4 > 126 or b4 == 35 or b4 == 92))
+            or (b5 and (b5 < 33 or b5 > 126 or b5 == 35 or b5 == 92))
+            or (b6 and (b6 < 33 or b6 > 126 or b6 == 35 or b6 == 92))
+            or (b7 and (b7 < 33 or b7 > 126 or b7 == 35 or b7 == 92))
+            or (b8 and (b8 < 33 or b8 > 126 or b8 == 35 or b8 == 92))
+            or (b9 and (b9 < 33 or b9 > 126 or b9 == 35 or b9 == 92))
+            or (b10 and (b10 < 33 or b10 > 126 or b10 == 35 or b10 == 92))
+            or (b11 and (b11 < 33 or b11 > 126 or b11 == 35 or b11 == 92))
+            or (b12 and (b12 < 33 or b12 > 126 or b12 == 35 or b12 == 92))
+            or (b13 and (b13 < 33 or b13 > 126 or b13 == 35 or b13 == 92))
+            or (b14 and (b14 < 33 or b14 > 126 or b14 == 35 or b14 == 92))
+            or (b15 and (b15 < 33 or b15 > 126 or b15 == 35 or b15 == 92))
+            or (b16 and (b16 < 33 or b16 > 126 or b16 == 35 or b16 == 92))
+        then
+            return false
+        end
+        i = j + 1
+    end
     return true
 end
 
@@ -1272,72 +1305,272 @@ local function read_escaped_json_str(s, start)
     return nil, nil
 end
 
-local function fast_esc_int(obj, pat, init_pos)
-    local s, e = sfind(obj, pat, init_pos or 1, true)
-    if not s and init_pos and init_pos > 1 then
-        s, e = sfind(obj, pat, 1, true)
+--- Skip ASCII and JSON-escaped whitespace (` `, `\t`, `\n`, `\r`, `\n`, `\r`, `\t`) in `body_raw`.
+local function skip_esc_ws(s, p)
+    local b = sbyte(s, p)
+    while b == 32 or b == 9 or b == 10 or b == 13
+        or (b == 92 and (sbyte(s, p + 1) == 110 or sbyte(s, p + 1) == 114 or sbyte(s, p + 1) == 116))
+    do
+        p = p + (b == 92 and 2 or 1)
+        b = sbyte(s, p)
     end
-    if not s then return nil, nil end
-    local p = e + 1
+    return p, b
+end
+
+--- Skip an ignored double-escaped JSON string starting right after opening `\"`.
+--- Returns next_pos right after closing `\"`, or nil if malformed.
+local function skip_esc_str(s, start)
+    local q = sfind(s, '\\"', start, true)
+    while q do
+        if sbyte(s, q - 1) ~= 92 then
+            return q + 2
+        end
+        local bs_count = 0
+        local k = q - 1
+        while k >= start and sbyte(s, k) == 92 do
+            bs_count = bs_count + 1
+            k = k - 1
+        end
+        if bs_count % 4 == 0 then
+            return q + 2
+        elseif bs_count % 2 ~= 0 then
+            return nil
+        end
+        q = sfind(s, '\\"', q + 2, true)
+    end
+    return nil
+end
+
+--- Skip backwards over ASCII and escaped whitespace in `body_raw`.
+local function rskip_esc_ws(s, p, min_p)
+    while p >= min_p do
+        local b = sbyte(s, p)
+        if b == 32 or b == 9 or b == 10 or b == 13 then
+            p = p - 1
+        elseif p > min_p and sbyte(s, p - 1) == 92 and (b == 110 or b == 114 or b == 116) then
+            p = p - 2
+        else
+            return p, b
+        end
+    end
+    return min_p - 1, nil
+end
+
+--- True single-pass ignored property-string skipper directly on `body_raw` (no Pass-1 `}` scan!).
+--- Searches `":` (not `\\":`) to avoid KMP backtracking on thousands of `\\` backslashes inside paths,
+--- with a zero-call compact byte check for `\"},{\"key\":` and `\",\"key\":` before whitespace fallback.
+local function skip_esc_prop_str_stream(s, start)
+    local nc = sfind(s, '":', start, true)
+    if nc and nc > start and sbyte(s, nc - 1) == 92 then
+        -- Walk backwards from `nc - 2` (at most 40 bytes) to locate opening `\"` of the next key
+        local k = nc - 2
+        local kmin = nc - 40
+        if kmin < start then kmin = start end
+        local kstart = nil
+        while k >= kmin do
+            if sbyte(s, k) == 34 and k > kmin and sbyte(s, k - 1) == 92 then
+                kstart = k - 1
+                break
+            end
+            k = k - 1
+        end
+        if kstart then
+            -- Zero-call compact fast path: `[^\]\"},{\"key\":` or `[^\]\",\"key\":`
+            local c1, c2, c3, c4, c5, c6 = sbyte(s, kstart - 6, kstart - 1)
+            if c6 == 123 and c5 == 44 and c4 == 125 and c3 == 34 and c2 == 92 and c1 ~= 92 then
+                return kstart - 3
+            elseif c6 == 44 and c5 == 34 and c4 == 92 and c3 ~= 92 then
+                return kstart - 1
+            end
+            local dp, db = rskip_esc_ws(s, kstart - 1, start)
+            local end_tok_pos = nil
+            if db == 44 then
+                end_tok_pos = dp
+            elseif db == 123 then
+                local cp, cb = rskip_esc_ws(s, dp - 1, start)
+                if cb == 44 then
+                    local bp, bb = rskip_esc_ws(s, cp - 1, start)
+                    if bb == 125 then
+                        end_tok_pos = bp
+                    end
+                end
+            end
+            if end_tok_pos then
+                local qp, qb = rskip_esc_ws(s, end_tok_pos - 1, start)
+                if qb == 34 and qp >= start + 1 and sbyte(s, qp - 1) == 92 then
+                    local bs_count = 0
+                    local bk = qp - 2
+                    while bk >= start and sbyte(s, bk) == 92 do
+                        bs_count = bs_count + 1
+                        bk = bk - 1
+                    end
+                    if bs_count % 4 == 0 then
+                        return end_tok_pos
+                    end
+                end
+            end
+        end
+    elseif not nc then
+        local bp = sfind(s, "}", start, true)
+        if bp then
+            local c1, c2, c3 = sbyte(s, bp - 3, bp - 1)
+            if c3 == 34 and c2 == 92 and c1 ~= 92 then
+                return bp
+            end
+            local qp, qb = rskip_esc_ws(s, bp - 1, start)
+            if qb == 34 and qp >= start + 1 and sbyte(s, qp - 1) == 92 then
+                local bs_count = 0
+                local bk = qp - 2
+                while bk >= start and sbyte(s, bk) == 92 do
+                    bs_count = bs_count + 1
+                    bk = bk - 1
+                end
+                if bs_count % 4 == 0 then
+                    return bp
+                end
+            end
+        end
+    end
+    return skip_esc_str(s, start)
+end
+
+--- Skip any ignored JSON value inside `body_raw` or a single-object slice `obj` starting at `p`.
+local function skip_esc_value(s, p)
+    local b = sbyte(s, p)
+    if b == 92 and sbyte(s, p + 1) == 34 then
+        return skip_esc_prop_str_stream(s, p + 2)
+    elseif b == 123 or b == 91 then
+        local depth = 1
+        local cur = p + 1
+        local slen = #s
+        while cur <= slen and depth > 0 do
+            local cb = sbyte(s, cur)
+            if cb == 92 and sbyte(s, cur + 1) == 34 then
+                cur = skip_esc_str(s, cur + 2)
+                if not cur then return nil end
+            elseif cb == 123 or cb == 91 then
+                depth = depth + 1
+                if depth > 16 then return nil end
+                cur = cur + 1
+            elseif cb == 125 or cb == 93 then
+                depth = depth - 1
+                cur = cur + 1
+            else
+                cur = cur + 1
+            end
+        end
+        return depth == 0 and cur or nil
+    elseif b == 116 then
+        return ssub(s, p, p + 3) == "true" and (p + 4) or nil
+    elseif b == 102 then
+        return ssub(s, p, p + 4) == "false" and (p + 5) or nil
+    elseif b == 110 then
+        return ssub(s, p, p + 3) == "null" and (p + 4) or nil
+    elseif b and ((b >= 48 and b <= 57) or b == 45) then
+        local cur = p + 1
+        local nb = sbyte(s, cur)
+        while nb and ((nb >= 48 and nb <= 57) or nb == 46 or nb == 43 or nb == 45 or nb == 69 or nb == 101) do
+            cur = cur + 1
+            nb = sbyte(s, cur)
+        end
+        return cur
+    end
+    return nil
+end
+
+--- Parse a signed integer (or `null` -> `false` sentinel) at `p` inside `body_raw`.
+--- Returns (nil, nil) on unsupported representations so caller falls back to full json_decode.
+local function parse_esc_int(s, p)
+    local d1, d2, d3, d4 = sbyte(s, p, p + 3)
+    if d1 == 110 and ssub(s, p, p + 3) == "null" then
+        local tb = sbyte(s, p + 4)
+        if not tb or tb == 44 or tb == 125 or tb == 93 or tb == 32 or tb == 9 or tb == 10 or tb == 13 or tb == 92 then
+            return false, p + 4
+        end
+        return nil, nil
+    end
     local neg = false
-    local d1, d2, d3, d4 = sbyte(obj, p, p + 3)
     if d1 == 45 then
         neg = true
         p = p + 1
-        d1, d2, d3, d4 = d2, d3, d4, sbyte(obj, p + 3)
+        d1, d2, d3, d4 = d2, d3, d4, sbyte(s, p + 3)
     end
     if not d1 or d1 < 48 or d1 > 57 then return nil, nil end
     local num = d1 - 48
     local end_p = p + 1
+    local tb = d2
     if d2 and d2 >= 48 and d2 <= 57 then
-        num = num * 10 + (d2 - 48); end_p = p + 2
+        num = num * 10 + (d2 - 48); end_p = p + 2; tb = d3
         if d3 and d3 >= 48 and d3 <= 57 then
-            num = num * 10 + (d3 - 48); end_p = p + 3
+            num = num * 10 + (d3 - 48); end_p = p + 3; tb = d4
             if d4 and d4 >= 48 and d4 <= 57 then
                 num = num * 10 + (d4 - 48); end_p = p + 4
-                local nb = sbyte(obj, end_p)
-                while nb and nb >= 48 and nb <= 57 do
-                    num = num * 10 + (nb - 48)
+                tb = sbyte(s, end_p)
+                while tb and tb >= 48 and tb <= 57 do
+                    num = num * 10 + (tb - 48)
                     end_p = end_p + 1
-                    nb = sbyte(obj, end_p)
+                    tb = sbyte(s, end_p)
                 end
-                if nb == 46 or nb == 69 or nb == 101 then return nil, nil end
-            else
-                if d4 == 46 or d4 == 69 or d4 == 101 then return nil, nil end
             end
-        else
-            if d3 == 46 or d3 == 69 or d3 == 101 then return nil, nil end
         end
-    else
-        if d2 == 46 or d2 == 69 or d2 == 101 then return nil, nil end
+    end
+    if tb and tb ~= 44 and tb ~= 125 and tb ~= 93 and tb ~= 32 and tb ~= 9 and tb ~= 10 and tb ~= 13 and tb ~= 92 then
+        return nil, nil
     end
     return neg and -num or num, end_p
 end
 
-local function fast_esc_bool(obj, pat, init_pos)
-    local s, e = sfind(obj, pat, init_pos or 1, true)
-    if not s and init_pos and init_pos > 1 then
-        s, e = sfind(obj, pat, 1, true)
+--- Parse a JSON boolean (or `null` -> `false`) at `p` inside `body_raw`.
+--- Returns (nil, nil) on unsupported representations so caller falls back to full json_decode.
+local function parse_esc_bool(s, p)
+    local b = sbyte(s, p)
+    if b == 116 and ssub(s, p, p + 3) == "true" then
+        local tb = sbyte(s, p + 4)
+        if not tb or tb == 44 or tb == 125 or tb == 93 or tb == 32 or tb == 9 or tb == 10 or tb == 13 or tb == 92 then
+            return true, p + 4
+        end
+    elseif b == 102 and ssub(s, p, p + 4) == "false" then
+        local tb = sbyte(s, p + 5)
+        if not tb or tb == 44 or tb == 125 or tb == 93 or tb == 32 or tb == 9 or tb == 10 or tb == 13 or tb == 92 then
+            return false, p + 5
+        end
+    elseif b == 110 and ssub(s, p, p + 3) == "null" then
+        local tb = sbyte(s, p + 4)
+        if not tb or tb == 44 or tb == 125 or tb == 93 or tb == 32 or tb == 9 or tb == 10 or tb == 13 or tb == 92 then
+            return false, p + 4
+        end
     end
-    if not s then return false, init_pos end
-    return sbyte(obj, e + 1) == 116, e + 2
+    return nil, nil
 end
 
---- Direct object-slice parser + inline best-asset selector over a JSON-escaped SteamGridDB `body_raw`.
---- Jumps over arbitrarily long escaped `notes` / `author` fields in O(1) iterations and stays well
---- under Blood's 500k step limit even on 80+ KiB escaped-notes payloads.
+--- Single-pass forward key-value scanner + inline best-asset selector over JSON-escaped `body_raw`.
+--- Zero rescanning for absent optional fields (`humor`, `upvotes`, `downvotes`), full JSON whitespace
+--- tolerance (`"nsfw": true`, `"epilepsy": true`, `"humor": true`), and quote-aware O(1) skipping of
+--- arbitrarily long escaped `notes` / nested `author` / `tags`.
 local function try_fast_parse_sgdb_assets_escaped(body_raw, asset_kind, opts)
     local len = #body_raw
     if len < 4096 then return nil end
-    if not sfind(body_raw, '\\"success\\":true', 1, true) then return nil end
 
-    local ds, de = sfind(body_raw, '\\"data\\":[', 1, true)
+    local ss, se = sfind(body_raw, '\\"success\\"', 1, true)
+    if not ss then return nil end
+    local sp, sb = skip_esc_ws(body_raw, se + 1)
+    if sb ~= 58 then return nil end
+    sp, sb = skip_esc_ws(body_raw, sp + 1)
+    local ok_flag, sp2 = parse_esc_bool(body_raw, sp)
+    if ok_flag ~= true or not sp2 then return nil end
+
+    local ds, de = sfind(body_raw, '\\"data\\"', sp2, true)
+    if not ds then ds, de = sfind(body_raw, '\\"data\\"', 1, true) end
     if not ds then return nil end
-    local pos = de + 1
-    local b = sbyte(body_raw, pos)
+    local pos, b = skip_esc_ws(body_raw, de + 1)
+    if b ~= 58 then return nil end
+    pos, b = skip_esc_ws(body_raw, pos + 1)
+    if b ~= 91 then return nil end
+    pos, b = skip_esc_ws(body_raw, pos + 1)
     if b == 93 then return { success = true, data = {} } end
     if b ~= 123 then return nil end
 
+    local is_cover = (asset_kind == "cover" or asset_kind == nil)
     local scorer = score_grid
     if asset_kind == "hero" then scorer = score_hero
     elseif asset_kind == "logo" then scorer = score_logo end
@@ -1345,106 +1578,234 @@ local function try_fast_parse_sgdb_assets_escaped(body_raw, asset_kind, opts)
     local allow_epilepsy = opts and opts.allow_epilepsy == true
     local allow_humor = opts and opts.allow_humor == true
 
-    local best_item = nil
-    local best_score = nil
-    local best_id = nil
+    local has_best = false
+    local best_score, best_id = 0, 0
+    local best_url, best_w, best_h, best_sc_raw, best_up, best_dn, best_mime = nil, nil, nil, nil, nil, nil, nil
+    local best_nsfw, best_epi, best_hum = false, false, false
     local scratch = {}
 
     while true do
-        if sbyte(body_raw, pos) ~= 123 then return nil end
-        local obj_e = sfind(body_raw, "}", pos + 1, true)
-        if not obj_e then return nil end
-        -- Support nested object(s) (e.g. "author":{...}): advance until object boundary `,{` or `]`
-        local nb1, nb2 = sbyte(body_raw, obj_e + 1, obj_e + 2)
-        local hops = 0
-        while not ((nb1 == 44 and nb2 == 123) or nb1 == 93) do
-            hops = hops + 1
-            if hops > 4 then return nil end
-            obj_e = sfind(body_raw, "}", obj_e + 1, true)
-            if not obj_e then return nil end
-            nb1, nb2 = sbyte(body_raw, obj_e + 1, obj_e + 2)
+        if b ~= 123 then return nil end
+        pos = pos + 1
+        local ob = sbyte(body_raw, pos)
+        if ob <= 32 or (ob == 92 and sbyte(body_raw, pos + 1) ~= 34) then
+            pos, ob = skip_esc_ws(body_raw, pos)
         end
 
-        local obj = ssub(body_raw, pos, obj_e)
+        local id, url, width, height, score, upvotes, downvotes, mime = nil, nil, nil, nil, nil, nil, nil, nil
+        local nsfw, epilepsy, humor = false, false, false
 
-        -- Extract only the fields used for filtering, scoring, and media.import
-        local id, p1 = fast_esc_int(obj, '\\"id\\":', 1)
-        local score, p2 = fast_esc_int(obj, '\\"score\\":', p1 or 1)
-        local width, p3 = fast_esc_int(obj, '\\"width\\":', p2 or p1 or 1)
-        local height, p4 = fast_esc_int(obj, '\\"height\\":', p3 or p2 or 1)
-        local nsfw, p5 = fast_esc_bool(obj, '\\"nsfw\\":', p4 or p3 or 1)
-        local humor, p6 = fast_esc_bool(obj, '\\"humor\\":', p5 or p4 or 1)
-        local epilepsy, p7 = fast_esc_bool(obj, '\\"epilepsy\\":', p6 or p5 or 1)
+        if ob == 125 then
+            pos = pos + 1
+        else
+            while true do
+                if ob ~= 92 or sbyte(body_raw, pos + 1) ~= 34 then return nil end
+                local ke = sfind(body_raw, "\\", pos + 2, true)
+                if not ke or sbyte(body_raw, ke + 1) ~= 34 then return nil end
+                local key = ssub(body_raw, pos + 2, ke - 1)
+                pos = ke + 2
+                ob = sbyte(body_raw, pos)
+                if ob ~= 58 then
+                    pos, ob = skip_esc_ws(body_raw, pos)
+                    if ob ~= 58 then return nil end
+                end
+                pos = pos + 1
+                ob = sbyte(body_raw, pos)
+                if ob <= 32 or (ob == 92 and sbyte(body_raw, pos + 1) ~= 34) then
+                    pos, ob = skip_esc_ws(body_raw, pos)
+                end
+
+                local kind = SGDB_KEEP[key]
+                if kind == 2 or kind == 8 then -- url / mime
+                    if ob == 92 and sbyte(body_raw, pos + 1) == 34 then
+                        local bs = sfind(body_raw, "\\", pos + 2, true)
+                        if bs and sbyte(body_raw, bs + 1) == 34 then
+                            local sval = ssub(body_raw, pos + 2, bs - 1)
+                            if kind == 2 then url = sval else mime = sval end
+                            pos = bs + 2
+                        else
+                            local sval, np = read_escaped_json_str(body_raw, pos + 2)
+                            if not np then return nil end
+                            if kind == 2 then url = sval else mime = sval end
+                            pos = np
+                        end
+                    elseif ob == 110 and ssub(body_raw, pos, pos + 3) == "null" then
+                        pos = pos + 4
+                    else
+                        return nil
+                    end
+                elseif kind == 9 or kind == 10 or kind == 11 then -- nsfw / epilepsy / humor (zero-alloc byte check)
+                    local bval
+                    if ob == 102 then
+                        local f2, f3, f4, f5 = sbyte(body_raw, pos + 1, pos + 4)
+                        if f2 == 97 and f3 == 108 and f4 == 115 and f5 == 101 then
+                            bval = false; pos = pos + 5
+                        else return nil end
+                    elseif ob == 116 then
+                        local t2, t3, t4 = sbyte(body_raw, pos + 1, pos + 3)
+                        if t2 == 114 and t3 == 117 and t4 == 101 then
+                            bval = true; pos = pos + 4
+                        else return nil end
+                    elseif ob == 110 then
+                        local n2, n3, n4 = sbyte(body_raw, pos + 1, pos + 3)
+                        if n2 == 117 and n3 == 108 and n4 == 108 then
+                            bval = false; pos = pos + 4
+                        else return nil end
+                    else
+                        return nil
+                    end
+                    if kind == 9 then nsfw = bval elseif kind == 10 then epilepsy = bval else humor = bval end
+                elseif kind then -- integer: id / width / height / score / upvotes / downvotes
+                    local ival
+                    if ob and ob >= 48 and ob <= 57 then
+                        local d2, d3, d4 = sbyte(body_raw, pos + 1, pos + 3)
+                        ival = ob - 48
+                        local ep = pos + 1
+                        local tb = d2
+                        if d2 and d2 >= 48 and d2 <= 57 then
+                            ival = ival * 10 + (d2 - 48); ep = pos + 2; tb = d3
+                            if d3 and d3 >= 48 and d3 <= 57 then
+                                ival = ival * 10 + (d3 - 48); ep = pos + 3; tb = d4
+                                if d4 and d4 >= 48 and d4 <= 57 then
+                                    ival = ival * 10 + (d4 - 48); ep = pos + 4
+                                    tb = sbyte(body_raw, ep)
+                                    while tb and tb >= 48 and tb <= 57 do
+                                        ival = ival * 10 + (tb - 48)
+                                        ep = ep + 1
+                                        tb = sbyte(body_raw, ep)
+                                    end
+                                end
+                            end
+                        end
+                        if tb and tb ~= 44 and tb ~= 125 and tb ~= 32 and tb ~= 9 and tb ~= 10 and tb ~= 13 and tb ~= 92 then
+                            return nil
+                        end
+                        pos = ep
+                    else
+                        local np
+                        ival, np = parse_esc_int(body_raw, pos)
+                        if not np then return nil end
+                        if ival == false then ival = nil end
+                        pos = np
+                    end
+                    if ival ~= nil then
+                        if kind == 1 then id = ival
+                        elseif kind == 3 then width = ival
+                        elseif kind == 4 then height = ival
+                        elseif kind == 5 then score = ival
+                        elseif kind == 6 then upvotes = ival
+                        else downvotes = ival end
+                    end
+                elseif ob == 92 and sbyte(body_raw, pos + 1) == 34 then
+                    local np = skip_esc_prop_str_stream(body_raw, pos + 2)
+                    if not np then return nil end
+                    pos = np
+                else
+                    local np = skip_esc_value(body_raw, pos)
+                    if not np then return nil end
+                    pos = np
+                end
+
+                ob = sbyte(body_raw, pos)
+                if ob ~= 44 and ob ~= 125 then
+                    pos, ob = skip_esc_ws(body_raw, pos)
+                end
+                if ob == 44 then
+                    pos = pos + 1
+                    ob = sbyte(body_raw, pos)
+                    if ob <= 32 or (ob == 92 and sbyte(body_raw, pos + 1) ~= 34) then
+                        pos, ob = skip_esc_ws(body_raw, pos)
+                    end
+                elseif ob == 125 then
+                    pos = pos + 1
+                    break
+                else
+                    return nil
+                end
+            end
+        end
 
         if (not (nsfw and not allow_nsfw))
             and (not (epilepsy and not allow_epilepsy))
             and (not (humor and not allow_humor))
         then
-            local url = nil
-            local us, ue = sfind(obj, '\\"url\\":\\"', p4 or 1, true)
-            if not us then us, ue = sfind(obj, '\\"url\\":\\"', 1, true) end
-            if us then
-                local sval, npos = read_escaped_json_str(obj, ue + 1)
-                if not npos then return nil end
-                url = sval
-            elseif sfind(obj, '\\"url\\":', 1, true) then
-                if not sfind(obj, '\\"url\\":null', 1, true) then return nil end
+            local sc
+            if is_cover then
+                local w = width or 0
+                local h = height or 0
+                local pts = 0
+                if w > 0 and h > 0 then
+                    if w == 600 and h == 900 then
+                        pts = 1000060
+                    else
+                        local ratio = w / h
+                        if w < h and mabs(ratio - 0.75) <= 0.03 then pts = 1000030
+                        elseif w < h and ratio >= 0.62 and ratio <= 0.78 then pts = 1000000
+                        elseif w < h then pts = 500000 end
+                        if w >= 600 then pts = pts + 40 elseif w >= 342 then pts = pts + 15 end
+                    end
+                end
+                if mime == "image/png" or mime == "image/jpeg" then pts = pts + 20
+                elseif mime == "image/webp" then pts = pts + 10
+                elseif ltype(mime) == "string" then
+                    local lm = string.lower(mime)
+                    if lm == "image/png" or lm == "image/jpeg" then pts = pts + 20
+                    elseif lm == "image/webp" then pts = pts + 10 end
+                end
+                local raw_sc = score ~= nil and score or ((upvotes or 0) - (downvotes or 0))
+                if raw_sc > 4000 then raw_sc = 4000 elseif raw_sc < -4000 then raw_sc = -4000 end
+                sc = pts + raw_sc * 100
+            else
+                scratch.id = id; scratch.url = url; scratch.width = width; scratch.height = height
+                scratch.score = score; scratch.upvotes = upvotes; scratch.downvotes = downvotes; scratch.mime = mime
+                sc = scorer(scratch)
             end
-
-            local mime = nil
-            local ms, me = sfind(obj, '\\"mime\\":\\"', p4 or 1, true)
-            if not ms then ms, me = sfind(obj, '\\"mime\\":\\"', 1, true) end
-            if ms then
-                local sval, npos = read_escaped_json_str(obj, me + 1)
-                if not npos then return nil end
-                mime = sval
-            end
-
-            local upvotes, downvotes = nil, nil
-            if score == nil then
-                upvotes = fast_esc_int(obj, '\\"upvotes\\":', p7 or 1)
-                downvotes = fast_esc_int(obj, '\\"downvotes\\":', p7 or 1)
-            end
-
-            scratch.id = id
-            scratch.url = url
-            scratch.width = width
-            scratch.height = height
-            scratch.score = score
-            scratch.upvotes = upvotes
-            scratch.downvotes = downvotes
-            scratch.mime = mime
-            local sc = scorer(scratch)
             local nid = id or 0
-            if best_item == nil or sc > best_score or (sc == best_score and nid < best_id) then
+            if (not has_best) or sc > best_score or (sc == best_score and nid < best_id) then
                 if is_allowed_https_url(url) then
-                    best_item = {
-                        id = id,
-                        url = url,
-                        width = width,
-                        height = height,
-                        score = score,
-                        upvotes = upvotes,
-                        downvotes = downvotes,
-                        mime = mime,
-                        nsfw = nsfw,
-                        epilepsy = epilepsy,
-                        humor = humor,
-                    }
-                    best_score = sc
-                    best_id = nid
+                    has_best = true
+                    best_score = sc; best_id = nid
+                    best_url = url; best_w = width; best_h = height
+                    best_sc_raw = score; best_up = upvotes; best_dn = downvotes; best_mime = mime
+                    best_nsfw = nsfw; best_epi = epilepsy; best_hum = humor
                 end
             end
         end
 
-        if nb1 == 44 then
-            pos = obj_e + 2
-        else -- 93 ']'
-            local tail = trim(ssub(body_raw, obj_e + 2, len))
-            if tail == "}" then
-                return { success = true, data = best_item and { best_item } or {} }
+        b = sbyte(body_raw, pos)
+        if b == 44 and sbyte(body_raw, pos + 1) == 123 then
+            pos = pos + 1
+            b = 123
+        else
+            if b ~= 44 and b ~= 93 then
+                pos, b = skip_esc_ws(body_raw, pos)
             end
-            return nil
+            if b == 44 then
+                pos, b = skip_esc_ws(body_raw, pos + 1)
+            elseif b == 93 then
+                local tp, tb = skip_esc_ws(body_raw, pos + 1)
+                if tb ~= 125 then return nil end
+                local _, end_b = skip_esc_ws(body_raw, tp + 1)
+                if end_b == nil then
+                    local best_item = has_best and {
+                        id = best_id,
+                        url = best_url,
+                        width = best_w,
+                        height = best_h,
+                        score = best_sc_raw,
+                        upvotes = best_up,
+                        downvotes = best_dn,
+                        mime = best_mime,
+                        nsfw = best_nsfw,
+                        epilepsy = best_epi,
+                        humor = best_hum,
+                    } or nil
+                    return { success = true, data = best_item and { best_item } or {} }
+                end
+                return nil
+            else
+                return nil
+            end
         end
     end
 end

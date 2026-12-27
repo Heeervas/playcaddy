@@ -709,4 +709,51 @@ run_test("escaped_notes_artwork_envelope_fast_path", function()
         "selected highest-scoring cover with escaped quotes/backslashes in notes")
 end)
 
+-- ============================================================================
+-- Test 17: Spaced nsfw/epilepsy/humor Flags & Absent humor Field
+-- ============================================================================
+
+run_test("spaced_nsfw_epilepsy_humor_flags_and_absent_humor", function()
+    local items = {}
+    -- Top-scoring entries that MUST all be filtered despite spaces after `:`
+    items[1] = '{\\"id\\": 9001, \\"score\\": 500, \\"width\\": 600, \\"height\\": 900, \\"nsfw\\": true, \\"epilepsy\\": false, \\"humor\\": false, \\"url\\": \\"https://cdn2.steamgriddb.com/grid/nsfw_sp.png\\", \\"mime\\": \\"image/png\\", \\"notes\\": \\"' .. string.rep("pad", 120) .. '\\"}'
+    items[2] = '{\\"id\\": 9002, \\"score\\": 450, \\"width\\": 600, \\"height\\": 900, \\"nsfw\\": false, \\"epilepsy\\": true, \\"humor\\": false, \\"url\\": \\"https://cdn2.steamgriddb.com/grid/epi_sp.png\\", \\"mime\\": \\"image/png\\", \\"notes\\": \\"' .. string.rep("pad", 120) .. '\\"}'
+    items[3] = '{\\"id\\": 9003, \\"score\\": 400, \\"width\\": 600, \\"height\\": 900, \\"nsfw\\": false, \\"epilepsy\\": false, \\"humor\\": true, \\"url\\": \\"https://cdn2.steamgriddb.com/grid/hum_sp.png\\", \\"mime\\": \\"image/png\\", \\"notes\\": \\"' .. string.rep("pad", 120) .. '\\"}'
+    -- Clean entries WITHOUT "humor" field at all (zero rescanning)
+    for i = 4, 16 do
+        items[i] = '{\\"id\\": ' .. tostring(9000 + i)
+            .. ', \\"score\\": ' .. tostring(i == 16 and 75 or i)
+            .. ', \\"width\\": 600, \\"height\\": 900, \\"nsfw\\": false, \\"epilepsy\\": false'
+            .. ', \\"url\\": \\"https://cdn2.steamgriddb.com/grid/clean_' .. tostring(i) .. '.png\\"'
+            .. ', \\"mime\\": \\"image/png\\"'
+            .. ', \\"notes\\": \\"Safe \\\\\\"art\\\\\\" ' .. string.rep("x", 220) .. '\\"}'
+    end
+    local grids_env = '{"status":200,"body":"{\\"success\\": true, \\"data\\": [' .. table.concat(items, ", ") .. ']}"}'
+    check(#grids_env >= 5120, "expected >=5 KiB spaced grids envelope, got " .. tostring(#grids_env))
+
+    local game_env = '{"status":200,"body":"{\\"success\\":true,\\"data\\":{\\"id\\":5242,\\"name\\":\\"Portal 2\\"}}"}'
+    local empty_env = '{"status":200,"body":"{\\"success\\":true,\\"data\\":[]}"}'
+    host_call = function(method, params_json)
+        if method == "kv.get" then return '{"found":false}' end
+        if method == "http.request" then
+            if string.find(params_json, "/games/steam/620", 1, true) then return game_env
+            elseif string.find(params_json, "/grids/game/5242", 1, true) then return grids_env
+            end
+            return empty_env
+        end
+        return '{"ok":true}'
+    end
+
+    local res = M.json_decode(metadata_resolve(M.json_encode({
+        api_key = "sgdb_key",
+        game_id = 42,
+        steam_appid = "620",
+    })))
+    check(res.ok == true and res.status == "succeeded",
+        "spaced flags + absent humor must succeed: " .. tostring(res.error))
+    check(res.selected.cover ~= nil and res.selected.cover.id == 9016,
+        "must filter out spaced nsfw/epilepsy/humor=true and select clean cover 9016, got "
+            .. tostring(res.selected.cover and res.selected.cover.id))
+end)
+
 print("steamgriddb tests passed: " .. tostring(passed) .. "/" .. tostring(passed))

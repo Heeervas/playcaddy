@@ -103,8 +103,27 @@ for b = 0, 31 do
     end
 end
 
+local function has_ctrl_byte(s)
+    local len = #s
+    local i = 1
+    while i <= len do
+        local j = i + 15
+        if j > len then j = len end
+        local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16 = sbyte(s, i, j)
+        if b1 < 32 or (b2 and b2 < 32) or (b3 and b3 < 32) or (b4 and b4 < 32)
+            or (b5 and b5 < 32) or (b6 and b6 < 32) or (b7 and b7 < 32) or (b8 and b8 < 32)
+            or (b9 and b9 < 32) or (b10 and b10 < 32) or (b11 and b11 < 32) or (b12 and b12 < 32)
+            or (b13 and b13 < 32) or (b14 and b14 < 32) or (b15 and b15 < 32) or (b16 and b16 < 32)
+        then
+            return true
+        end
+        i = j + 1
+    end
+    return false
+end
+
 local function json_escape_str(s)
-    if not sfind(s, '"', 1, true) and not sfind(s, "\\", 1, true) and not sfind(s, "%c") then
+    if not sfind(s, '"', 1, true) and not sfind(s, "\\", 1, true) and not has_ctrl_byte(s) then
         return '"' .. s .. '"'
     end
     return '"' .. sgsub(s, '["\\%c]', ESCAPE_MAP) .. '"'
@@ -551,6 +570,7 @@ local function is_valid_api_key(s)
 end
 
 --- Deterministic dual 32-bit digest (16 lowercase hex chars) for collision-free idempotency keys.
+--- Packs 4 bytes per exact IEEE-754 integer round (65599 * 2^32 and 1315423 * 2^32 < 2^53).
 local function stable_hash_hex(s)
     s = ltostring(s or "")
     local h1 = 5381
@@ -561,38 +581,18 @@ local function stable_hash_hex(s)
         local j = i + 7
         if j > len then j = len end
         local b1, b2, b3, b4, b5, b6, b7, b8 = sbyte(s, i, j)
-        h1 = (h1 * 33 + b1) % 4294967296
-        h2 = (h2 * 16777619 + b1 + i) % 4294967296
-        if b2 then
-            h1 = (h1 * 33 + b2) % 4294967296
-            h2 = (h2 * 16777619 + b2 + i + 1) % 4294967296
-            if b3 then
-                h1 = (h1 * 33 + b3) % 4294967296
-                h2 = (h2 * 16777619 + b3 + i + 2) % 4294967296
-                if b4 then
-                    h1 = (h1 * 33 + b4) % 4294967296
-                    h2 = (h2 * 16777619 + b4 + i + 3) % 4294967296
-                    if b5 then
-                        h1 = (h1 * 33 + b5) % 4294967296
-                        h2 = (h2 * 16777619 + b5 + i + 4) % 4294967296
-                        if b6 then
-                            h1 = (h1 * 33 + b6) % 4294967296
-                            h2 = (h2 * 16777619 + b6 + i + 5) % 4294967296
-                            if b7 then
-                                h1 = (h1 * 33 + b7) % 4294967296
-                                h2 = (h2 * 16777619 + b7 + i + 6) % 4294967296
-                                if b8 then
-                                    h1 = (h1 * 33 + b8) % 4294967296
-                                    h2 = (h2 * 16777619 + b8 + i + 7) % 4294967296
-                                end
-                            end
-                        end
-                    end
-                end
-            end
+        local w1 = b1 + (b2 or 0) * 256 + (b3 or 0) * 65536 + (b4 or 0) * 16777216
+        h1 = (h1 * 65599 + w1) % 4294967296
+        h2 = (h2 * 1315423 + w1 + i) % 4294967296
+        if b5 then
+            local w2 = b5 + (b6 or 0) * 256 + (b7 or 0) * 65536 + (b8 or 0) * 16777216
+            h1 = (h1 * 65599 + w2) % 4294967296
+            h2 = (h2 * 1315423 + w2 + i + 4) % 4294967296
         end
         i = j + 1
     end
+    h1 = (h1 * 65599 + len) % 4294967296
+    h2 = (h2 * 1315423 + len) % 4294967296
     return sformat("%08x%08x", h1, h2)
 end
 
@@ -1334,94 +1334,321 @@ local function read_escaped_json_str(s, start)
     return nil, nil
 end
 
---- Extract a positive integer field value right after `pat` inside an escaped JSON object slice.
-local function fast_esc_uint(obj, pat, init_pos)
-    local s, e = sfind(obj, pat, init_pos or 1, true)
-    if not s and init_pos and init_pos > 1 then
-        s, e = sfind(obj, pat, 1, true)
+--- Skip ASCII and JSON-escaped whitespace (` `, `\t`, `\n`, `\r`, `\n`, `\r`, `\t`) in `body_raw`.
+local function skip_esc_ws(s, p)
+    local b = sbyte(s, p)
+    while b == 32 or b == 9 or b == 10 or b == 13
+        or (b == 92 and (sbyte(s, p + 1) == 110 or sbyte(s, p + 1) == 114 or sbyte(s, p + 1) == 116))
+    do
+        p = p + (b == 92 and 2 or 1)
+        b = sbyte(s, p)
     end
-    if not s then return nil, nil end
-    local p = e + 1
-    local d1, d2, d3, d4 = sbyte(obj, p, p + 3)
+    return p, b
+end
+
+--- Skip an ignored double-escaped JSON string starting right after opening `\"`.
+--- Returns next_pos right after closing `\"`, or nil if malformed.
+local function skip_esc_str(s, start)
+    local q = sfind(s, '\\"', start, true)
+    while q do
+        if sbyte(s, q - 1) ~= 92 then
+            return q + 2
+        end
+        local bs_count = 0
+        local k = q - 1
+        while k >= start and sbyte(s, k) == 92 do
+            bs_count = bs_count + 1
+            k = k - 1
+        end
+        if bs_count % 4 == 0 then
+            return q + 2
+        elseif bs_count % 2 ~= 0 then
+            return nil
+        end
+        q = sfind(s, '\\"', q + 2, true)
+    end
+    return nil
+end
+
+--- Fast property-string skipper inside a bounded single-object slice `obj` (len `obj_len`, ending at `}`).
+--- Scans at most 1x over long ignored strings (`description`, `notes`), jumping over arbitrarily many
+--- internal `\\\"` escaped quotes in O(1) `string.find` calls.
+local function skip_esc_prop_str(obj, start, obj_len)
+    -- Common fast path: last string property of `obj` (ends with `\"}` and has no subsequent `\":` key)
+    if obj_len >= start + 2 and sbyte(obj, obj_len - 1) == 34 and sbyte(obj, obj_len - 2) == 92 then
+        if sfind(obj, '\\":', start, true) == nil then
+            local bs_count = 0
+            local k = obj_len - 3
+            while k >= start and sbyte(obj, k) == 92 do
+                bs_count = bs_count + 1
+                k = k - 1
+            end
+            if bs_count % 4 == 0 then
+                return obj_len
+            end
+        end
+    end
+    local q = sfind(obj, '\\",', start, true)
+    while q do
+        if sbyte(obj, q - 1) ~= 92 then
+            return q + 2
+        end
+        local bs_count = 0
+        local k = q - 1
+        while k >= start and sbyte(obj, k) == 92 do
+            bs_count = bs_count + 1
+            k = k - 1
+        end
+        if bs_count % 4 == 0 then
+            return q + 2
+        elseif bs_count % 2 ~= 0 then
+            return nil
+        end
+        q = sfind(obj, '\\",', q + 3, true)
+    end
+    return skip_esc_str(obj, start)
+end
+
+--- Skip any ignored JSON value inside `body_raw` or a single-object slice `obj` starting at `p`.
+local function skip_esc_value(s, p, obj_len)
+    local b = sbyte(s, p)
+    if b == 92 and sbyte(s, p + 1) == 34 then
+        if obj_len then
+            return skip_esc_prop_str(s, p + 2, obj_len)
+        end
+        return skip_esc_str(s, p + 2)
+    elseif b == 123 or b == 91 then
+        local depth = 1
+        local cur = p + 1
+        local slen = #s
+        while cur <= slen and depth > 0 do
+            local cb = sbyte(s, cur)
+            if cb == 92 and sbyte(s, cur + 1) == 34 then
+                cur = skip_esc_str(s, cur + 2)
+                if not cur then return nil end
+            elseif cb == 123 or cb == 91 then
+                depth = depth + 1
+                if depth > 16 then return nil end
+                cur = cur + 1
+            elseif cb == 125 or cb == 93 then
+                depth = depth - 1
+                cur = cur + 1
+            else
+                cur = cur + 1
+            end
+        end
+        return depth == 0 and cur or nil
+    elseif b == 116 then
+        return ssub(s, p, p + 3) == "true" and (p + 4) or nil
+    elseif b == 102 then
+        return ssub(s, p, p + 4) == "false" and (p + 5) or nil
+    elseif b == 110 then
+        return ssub(s, p, p + 3) == "null" and (p + 4) or nil
+    elseif b and ((b >= 48 and b <= 57) or b == 45) then
+        local cur = p + 1
+        local nb = sbyte(s, cur)
+        while nb and ((nb >= 48 and nb <= 57) or nb == 46 or nb == 43 or nb == 45 or nb == 69 or nb == 101) do
+            cur = cur + 1
+            nb = sbyte(s, cur)
+        end
+        return cur
+    end
+    return nil
+end
+
+--- Parse a non-negative integer (or `null` -> `false` sentinel) at `p` inside `body_raw`.
+--- Returns (nil, nil) on unsupported representations (floats, strings, negatives) so caller falls back.
+local function parse_esc_uint(s, p)
+    local d1, d2, d3, d4 = sbyte(s, p, p + 3)
+    if d1 == 110 and ssub(s, p, p + 3) == "null" then
+        local tb = sbyte(s, p + 4)
+        if not tb or tb == 44 or tb == 125 or tb == 93 or tb == 32 or tb == 9 or tb == 10 or tb == 13 or tb == 92 then
+            return false, p + 4
+        end
+        return nil, nil
+    end
     if not d1 or d1 < 48 or d1 > 57 then return nil, nil end
     local num = d1 - 48
     local end_p = p + 1
+    local tb = d2
     if d2 and d2 >= 48 and d2 <= 57 then
-        num = num * 10 + (d2 - 48); end_p = p + 2
+        num = num * 10 + (d2 - 48); end_p = p + 2; tb = d3
         if d3 and d3 >= 48 and d3 <= 57 then
-            num = num * 10 + (d3 - 48); end_p = p + 3
+            num = num * 10 + (d3 - 48); end_p = p + 3; tb = d4
             if d4 and d4 >= 48 and d4 <= 57 then
                 num = num * 10 + (d4 - 48); end_p = p + 4
-                local nb = sbyte(obj, end_p)
-                while nb and nb >= 48 and nb <= 57 do
-                    num = num * 10 + (nb - 48)
+                tb = sbyte(s, end_p)
+                while tb and tb >= 48 and tb <= 57 do
+                    num = num * 10 + (tb - 48)
                     end_p = end_p + 1
-                    nb = sbyte(obj, end_p)
+                    tb = sbyte(s, end_p)
                 end
-                if nb == 46 or nb == 69 or nb == 101 then return nil, nil end
-            else
-                if d4 == 46 or d4 == 69 or d4 == 101 then return nil, nil end
             end
-        else
-            if d3 == 46 or d3 == 69 or d3 == 101 then return nil, nil end
         end
-    else
-        if d2 == 46 or d2 == 69 or d2 == 101 then return nil, nil end
+    end
+    if tb and tb ~= 44 and tb ~= 125 and tb ~= 93 and tb ~= 32 and tb ~= 9 and tb ~= 10 and tb ~= 13 and tb ~= 92 then
+        return nil, nil
     end
     return num, end_p
 end
 
---- Materialize name/playtime/last_activity lazily for a single escaped GetOwnedGames slice.
---- Falls back to full JSON unescape + json_decode for that single game object if needed.
+--- Materialize name/playtime/last_activity lazily for a single escaped GetOwnedGames slice
+--- using ONE single forward key-value pass (zero rescanning for absent optional fields,
+--- full JSON whitespace tolerance, and per-object fallback on unsupported value representations).
 local function materialize_escaped_owned_game(rec)
     if not rec or not rec._src then return rec end
     local obj = ssub(rec._src, rec._s, rec._e)
+    local obj_len = #obj
     rec._src = nil
     rec._s = nil
     rec._e = nil
 
     local ok = true
-    local p_after_id = rec._aid_end or 1
     local name = nil
-    local p_after_name = p_after_id
-    local ns, ne = sfind(obj, '\\"name\\":\\"', p_after_id, true)
-    if not ns then
-        ns, ne = sfind(obj, '\\"name\\":\\"', 1, true)
+    local mins = 0
+    local last_played = nil
+
+    local p = 2 -- right after `{`
+    local b = sbyte(obj, p)
+    if b <= 32 or (b == 92 and sbyte(obj, p + 1) ~= 34) then
+        p, b = skip_esc_ws(obj, p)
     end
-    if ns then
-        local sval, npos = read_escaped_json_str(obj, ne + 1)
-        if not npos then
-            ok = false
-        else
-            name = sval
-            p_after_name = npos
+
+    if b ~= 125 then
+        while true do
+            if b ~= 92 or sbyte(obj, p + 1) ~= 34 then ok = false; break end
+            local ke = sfind(obj, "\\", p + 2, true)
+            if not ke or sbyte(obj, ke + 1) ~= 34 then ok = false; break end
+            local key = ssub(obj, p + 2, ke - 1)
+            p = ke + 2
+            b = sbyte(obj, p)
+            if b ~= 58 then
+                p, b = skip_esc_ws(obj, p)
+                if b ~= 58 then ok = false; break end
+            end
+            p = p + 1
+            b = sbyte(obj, p)
+            if b <= 32 or (b == 92 and sbyte(obj, p + 1) ~= 34) then
+                p, b = skip_esc_ws(obj, p)
+            end
+
+            if key == "name" then
+                if b == 92 and sbyte(obj, p + 1) == 34 then
+                    local bs = sfind(obj, "\\", p + 2, true)
+                    if bs and sbyte(obj, bs + 1) == 34 then
+                        name = ssub(obj, p + 2, bs - 1)
+                        p = bs + 2
+                    else
+                        local sval, np = read_escaped_json_str(obj, p + 2)
+                        if not np then ok = false; break end
+                        name = sval
+                        p = np
+                    end
+                elseif b == 110 and ssub(obj, p, p + 3) == "null" then
+                    name = nil
+                    p = p + 4
+                else
+                    ok = false; break
+                end
+            elseif key == "playtime_forever" then
+                if b and b >= 48 and b <= 57 then
+                    local d2, d3, d4 = sbyte(obj, p + 1, p + 3)
+                    local num = b - 48
+                    local ep = p + 1
+                    local tb = d2
+                    if d2 and d2 >= 48 and d2 <= 57 then
+                        num = num * 10 + (d2 - 48); ep = p + 2; tb = d3
+                        if d3 and d3 >= 48 and d3 <= 57 then
+                            num = num * 10 + (d3 - 48); ep = p + 3; tb = d4
+                            if d4 and d4 >= 48 and d4 <= 57 then
+                                num = num * 10 + (d4 - 48); ep = p + 4
+                                tb = sbyte(obj, ep)
+                                while tb and tb >= 48 and tb <= 57 do
+                                    num = num * 10 + (tb - 48)
+                                    ep = ep + 1
+                                    tb = sbyte(obj, ep)
+                                end
+                            end
+                        end
+                    end
+                    if tb and tb ~= 44 and tb ~= 125 and tb ~= 32 and tb ~= 9 and tb ~= 10 and tb ~= 13 and tb ~= 92 then
+                        ok = false; break
+                    end
+                    mins = num
+                    p = ep
+                else
+                    local val, np = parse_esc_uint(obj, p)
+                    if not np then ok = false; break end
+                    mins = (val == false) and 0 or val
+                    p = np
+                end
+            elseif key == "rtime_last_played" then
+                local val, np = parse_esc_uint(obj, p)
+                if not np then ok = false; break end
+                last_played = (val and val > 0) and val or nil
+                p = np
+            elseif b == 92 and sbyte(obj, p + 1) == 34 then
+                local np = skip_esc_prop_str(obj, p + 2, obj_len)
+                if not np then ok = false; break end
+                p = np
+            elseif b and ((b >= 48 and b <= 57) or b == 45) then
+                local cur = p + 1
+                local nb = sbyte(obj, cur)
+                while nb and ((nb >= 48 and nb <= 57) or nb == 46 or nb == 43 or nb == 45 or nb == 69 or nb == 101) do
+                    cur = cur + 1
+                    nb = sbyte(obj, cur)
+                end
+                p = cur
+            elseif b == 116 and ssub(obj, p, p + 3) == "true" then
+                p = p + 4
+            elseif b == 102 and ssub(obj, p, p + 4) == "false" then
+                p = p + 5
+            elseif b == 110 and ssub(obj, p, p + 3) == "null" then
+                p = p + 4
+            else
+                local np = skip_esc_value(obj, p, obj_len)
+                if not np then ok = false; break end
+                p = np
+            end
+
+            b = sbyte(obj, p)
+            if b ~= 44 and b ~= 125 then
+                p, b = skip_esc_ws(obj, p)
+            end
+            if b == 44 then
+                p = p + 1
+                b = sbyte(obj, p)
+                if b <= 32 or (b == 92 and sbyte(obj, p + 1) ~= 34) then
+                    p, b = skip_esc_ws(obj, p)
+                end
+            elseif b == 125 then
+                break
+            else
+                ok = false; break
+            end
         end
-    elseif sfind(obj, '\\"name\\":', 1, true) then
-        if not sfind(obj, '\\"name\\":null', 1, true) then ok = false end
     end
 
     if ok then
-        local mins, p_after_pt = fast_esc_uint(obj, 'e_forever\\":', p_after_name)
-        local last_played = fast_esc_uint(obj, 't_played\\":', p_after_pt or p_after_name)
-        if last_played and last_played <= 0 then last_played = nil end
-        rec.name = (name and name ~= "") and name or ("Steam App " .. rec.appid)
-        rec.playtime_baseline_s = mfloor((mins or 0) * 60)
+        local clean_name = name and trim(name) or ""
+        rec.name = clean_name ~= "" and clean_name or ("Steam App " .. rec.appid)
+        rec.playtime_baseline_s = mfloor(mins * 60)
         rec.last_activity_unix = last_played
         return rec
     end
 
-    -- Per-object fallback (e.g. \uXXXX inside one game's name): decode ONLY this ~400-byte object
+    -- Per-object fallback (e.g. \uXXXX or float playtime inside one game): decode ONLY this object
     local unesc = json_decode('"' .. obj .. '"')
     if ltype(unesc) == "string" then
         local g = json_decode(unesc)
         if ltype(g) == "table" then
             local raw_name = ltype(g.name) == "string" and trim(g.name) or ""
-            local mins = ltonumber(g.playtime_forever) or 0
-            if mins < 0 then mins = 0 end
+            local fmins = ltonumber(g.playtime_forever) or 0
+            if fmins < 0 then fmins = 0 end
             local lp = ltonumber(g.rtime_last_played)
             if lp and lp <= 0 then lp = nil end
             rec.name = raw_name ~= "" and raw_name or ("Steam App " .. rec.appid)
-            rec.playtime_baseline_s = mfloor(mins * 60)
+            rec.playtime_baseline_s = mfloor(fmins * 60)
             rec.last_activity_unix = lp and mfloor(lp) or nil
             return rec
         end
@@ -1439,64 +1666,114 @@ local function try_fast_parse_owned_games_escaped(body_raw)
     local len = #body_raw
     if len < 4096 then return nil end
 
-    local gs, ge = sfind(body_raw, '\\"games\\":[', 1, true)
+    local gs, ge = sfind(body_raw, '\\"games\\"', 1, true)
     if not gs then return nil end
-    local pos = ge + 1
-    local b = sbyte(body_raw, pos)
+    local pos, b = skip_esc_ws(body_raw, ge + 1)
+    if b ~= 58 then return nil end
+    pos, b = skip_esc_ws(body_raw, pos + 1)
+    if b ~= 91 then return nil end
+    pos, b = skip_esc_ws(body_raw, pos + 1)
     if b == 93 then return {} end
     if b ~= 123 then return nil end
 
     local out = {}
     local n = 0
+    local is_sorted_unique = true
+    local prev_appid = -1
     while true do
         if sbyte(body_raw, pos) ~= 123 then return nil end
         local obj_e = sfind(body_raw, "}", pos + 1, true)
         if not obj_e then return nil end
-        -- Object boundary MUST be `,{` (next game) or `]` (end of games array)
+        -- Fast path for compact `,{` or `]` boundary (zero skip_esc_ws calls on 200+ objects)
         local nb1, nb2 = sbyte(body_raw, obj_e + 1, obj_e + 2)
-        if not ((nb1 == 44 and nb2 == 123) or nb1 == 93) then return nil end
+        local after_p = obj_e + 1
+        if nb1 == 44 and nb2 == 123 then
+            after_p = obj_e + 2
+        elseif nb1 ~= 93 then
+            after_p, nb1 = skip_esc_ws(body_raw, obj_e + 1)
+            local hops = 0
+            while true do
+                if nb1 == 93 then
+                    break
+                elseif nb1 == 44 then
+                    local next_p, next_b = skip_esc_ws(body_raw, after_p + 1)
+                    if next_b == 123 then
+                        after_p = next_p
+                        break
+                    end
+                end
+                hops = hops + 1
+                if hops > 4 then return nil end
+                obj_e = sfind(body_raw, "}", obj_e + 1, true)
+                if not obj_e then return nil end
+                after_p, nb1 = skip_esc_ws(body_raw, obj_e + 1)
+            end
+        end
 
-        -- Extract appid directly from body_raw at pos (avoiding full-object ssub for deferred pages)
-        local as, ae = sfind(body_raw, '\\"appid\\":', pos + 1, true)
-        if as and as < obj_e then
-            local p = ae + 1
+        -- Extract appid directly from body_raw at pos (zero-alloc byte check for compact `{\"appid\":123`)
+        local p = nil
+        local k1, k2, k3, k4, k5, k6, k7, k8, k9, k10 = sbyte(body_raw, pos + 1, pos + 10)
+        if k1 == 92 and k2 == 34 and k3 == 97 and k4 == 112 and k5 == 112 and k6 == 105 and k7 == 100 and k8 == 92 and k9 == 34 and k10 == 58 then
+            p = pos + 11
+        else
+            local as, ae = sfind(body_raw, '\\"appid\\"', pos + 1, true)
+            if as and as < obj_e then
+                p = ae + 1
+                local ab = sbyte(body_raw, p)
+                if ab ~= 58 then p, ab = skip_esc_ws(body_raw, p) end
+                if ab ~= 58 then return nil end
+                p = p + 1
+                ab = sbyte(body_raw, p)
+                if ab <= 32 or ab == 92 then
+                    p, ab = skip_esc_ws(body_raw, p)
+                end
+            end
+        end
+        if p then
             local d1, d2, d3, d4 = sbyte(body_raw, p, p + 3)
             if not d1 or d1 < 48 or d1 > 57 then return nil end
             local appid_num = d1 - 48
             local end_p = p + 1
+            local tb = d2
             if d2 and d2 >= 48 and d2 <= 57 then
-                appid_num = appid_num * 10 + (d2 - 48); end_p = p + 2
+                appid_num = appid_num * 10 + (d2 - 48); end_p = p + 2; tb = d3
                 if d3 and d3 >= 48 and d3 <= 57 then
-                    appid_num = appid_num * 10 + (d3 - 48); end_p = p + 3
+                    appid_num = appid_num * 10 + (d3 - 48); end_p = p + 3; tb = d4
                     if d4 and d4 >= 48 and d4 <= 57 then
                         appid_num = appid_num * 10 + (d4 - 48); end_p = p + 4
-                        local nb = sbyte(body_raw, end_p)
-                        while nb and nb >= 48 and nb <= 57 do
-                            appid_num = appid_num * 10 + (nb - 48)
+                        tb = sbyte(body_raw, end_p)
+                        while tb and tb >= 48 and tb <= 57 do
+                            appid_num = appid_num * 10 + (tb - 48)
                             end_p = end_p + 1
-                            nb = sbyte(body_raw, end_p)
+                            tb = sbyte(body_raw, end_p)
                         end
                     end
                 end
             end
-            local appid = ltostring(appid_num)
+            if tb and tb ~= 44 and tb ~= 125 and tb ~= 93 and tb ~= 32 and tb ~= 9 and tb ~= 10 and tb ~= 13 and tb ~= 92 then
+                return nil
+            end
+            if appid_num <= prev_appid then is_sorted_unique = false end
+            prev_appid = appid_num
             n = n + 1
             out[n] = {
-                appid = appid,
                 appid_num = appid_num,
                 _src = body_raw,
                 _s = pos,
                 _e = obj_e,
-                _aid_end = end_p - pos + 1,
             }
         end
 
         if nb1 == 44 then
-            pos = obj_e + 2
+            pos = after_p
         else -- 93 ']'
-            local tail = trim(ssub(body_raw, obj_e + 2, len))
-            if tail == "}}" or tail == "} }" then
-                return out
+            local tail_p, tb1 = skip_esc_ws(body_raw, after_p + 1)
+            if tb1 ~= 125 then return nil end
+            local tail_p2, tb2 = skip_esc_ws(body_raw, tail_p + 1)
+            if tb2 ~= 125 then return nil end
+            local _, end_b = skip_esc_ws(body_raw, tail_p2 + 1)
+            if end_b == nil then
+                return out, is_sorted_unique
             end
             return nil
         end
@@ -1885,7 +2162,7 @@ local function collect_local_games(params, cfg, warnings)
     return by_appid, local_scan_clean
 end
 
-local function collect_web_games(params, cfg, warnings)
+local function collect_web_games(params, cfg, warnings, allow_ordered_array)
     local by_appid = {}
     local raw_body = params.owned_games_json
     local body_no_bs = false
@@ -1895,7 +2172,7 @@ local function collect_web_games(params, cfg, warnings)
             if cfg.sync_web_api and (cfg.api_key ~= "" or cfg.steam_id ~= "") then
                 warnings[#warnings + 1] = "invalid steam_id or api_key format; skipping Web API sync"
             end
-            return by_appid
+            return by_appid, nil
         end
         local free_flag = cfg.include_free_games and "1" or "0"
         local url = "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?"
@@ -1907,21 +2184,27 @@ local function collect_web_games(params, cfg, warnings)
         local res, err = broker_http_get_raw_envelope(url)
         if err or ltype(res) ~= "table" then
             warnings[#warnings + 1] = "Steam Web API request failed: " .. ltostring(err or "empty response")
-            return by_appid
+            return by_appid, nil
         end
         local status_code = ltonumber(res.status_code or res.status) or 200
         if status_code < 200 or status_code >= 300 then
             warnings[#warnings + 1] = "Steam Web API returned HTTP " .. ltostring(status_code)
-            return by_appid
+            return by_appid, nil
         end
         -- Fast path: parse directly from JSON-escaped body_raw without 300k-step gsub unescape!
         if ltype(res._body_raw) == "string" then
-            local fast_games = try_fast_parse_owned_games_escaped(res._body_raw)
+            local fast_games, is_sorted_unique = try_fast_parse_owned_games_escaped(res._body_raw)
             if fast_games ~= nil then
-                for i = 1, #fast_games do
-                    by_appid[fast_games[i].appid] = fast_games[i]
+                if allow_ordered_array and is_sorted_unique then
+                    return by_appid, fast_games
                 end
-                return by_appid
+                for i = 1, #fast_games do
+                    local fg = fast_games[i]
+                    local aid = fg.appid or ltostring(fg.appid_num)
+                    fg.appid = aid
+                    by_appid[aid] = fg
+                end
+                return by_appid, nil
             end
             -- Fallback: unescape outer envelope and parse normally
             local full_env = decode_http_envelope(res._raw_envelope)
@@ -1929,7 +2212,7 @@ local function collect_web_games(params, cfg, warnings)
                 local dec, derr = json_decode(res._raw_envelope)
                 if derr or ltype(dec) ~= "table" then
                     warnings[#warnings + 1] = "Steam Web API invalid envelope: " .. ltostring(derr)
-                    return by_appid
+                    return by_appid, nil
                 end
                 full_env = dec
             end
@@ -2010,7 +2293,54 @@ local function encode_game_proposal_json(merged, fp)
     return tconcat(parts)
 end
 
-local function encode_kv_fingerprints_json(fp_map, digest)
+--- Fast flat string->string KV loader for persisted fingerprint buckets (`{"found":true,"value":{"appid":"hex",...}}`).
+--- Falls back to full `load_kv_json` on any escape, non-string value, or unexpected shape.
+local function load_kv_fingerprints(key)
+    if ltype(host_call) ~= "function" then return {} end
+    local ok, raw = pcall(host_call, "kv.get", '{"key":' .. json_escape_str(key) .. ',"plugin_id":"steam-library"}')
+    if not ok or ltype(raw) ~= "string" or raw == "" or raw == '{"found":false}' then
+        return {}
+    end
+    if not sfind(raw, "\\", 1, true) then
+        local vs, ve = sfind(raw, '"value":{', 1, true)
+        if vs and sfind(raw, '"found":true', 1, true) then
+            local p = ve + 1
+            local map = {}
+            local b = sbyte(raw, p)
+            if b == 125 then return map end
+            local parsed_ok = true
+            while true do
+                if b ~= 34 then parsed_ok = false; break end
+                local ke = sfind(raw, '"', p + 1, true)
+                if not ke or sbyte(raw, ke + 1) ~= 58 or sbyte(raw, ke + 2) ~= 34 then
+                    parsed_ok = false; break
+                end
+                local ve2 = sfind(raw, '"', ke + 3, true)
+                if not ve2 then parsed_ok = false; break end
+                map[ssub(raw, p + 1, ke - 1)] = ssub(raw, ke + 3, ve2 - 1)
+                p = ve2 + 1
+                b = sbyte(raw, p)
+                if b == 44 then
+                    p = p + 1
+                    b = sbyte(raw, p)
+                elseif b == 125 then
+                    break
+                else
+                    parsed_ok = false; break
+                end
+            end
+            if parsed_ok then return map end
+        end
+    end
+    local decoded = json_decode(raw)
+    if ltype(decoded) == "table" and decoded.found ~= false and ltype(decoded.value) == "table" then
+        return decoded.value
+    end
+    return {}
+end
+
+local function encode_kv_fingerprints_json(fp_map, digest, kv_key)
+    local key_name = kv_key or "sync_fingerprints"
     local keys = {}
     local kn = 0
     for k, _ in lpairs(fp_map) do
@@ -2018,21 +2348,20 @@ local function encode_kv_fingerprints_json(fp_map, digest)
         keys[kn] = ltostring(k)
     end
     if kn > 1 then tsort(keys) end
-    local parts = {
-        '{"idempotency_key":"steam-library:kv:sync_fingerprints:',
-        digest,
-        '","key":"sync_fingerprints","plugin_id":"steam-library","value":{',
-    }
-    local n = 3
+    local val_parts = {}
+    local vn = 0
     for i = 1, kn do
         local k = keys[i]
-        if i > 1 then n = n + 1; parts[n] = "," end
-        n = n + 1; parts[n] = json_escape_str(k)
-        n = n + 1; parts[n] = ":"
-        n = n + 1; parts[n] = json_escape_str(ltostring(fp_map[k]))
+        local v = ltostring(fp_map[k])
+        if i > 1 then vn = vn + 1; val_parts[vn] = "," end
+        vn = vn + 1; val_parts[vn] = json_escape_str(k)
+        vn = vn + 1; val_parts[vn] = ":"
+        vn = vn + 1; val_parts[vn] = json_escape_str(v)
     end
-    n = n + 1; parts[n] = "}}"
-    return tconcat(parts)
+    local val_body = tconcat(val_parts)
+    local final_digest = digest or stable_hash_hex(val_body)
+    return '{"idempotency_key":"steam-library:kv:' .. key_name .. ':' .. final_digest
+        .. '","key":"' .. key_name .. '","plugin_id":"steam-library","value":{' .. val_body .. "}}"
 end
 
 local function hash_fingerprint_map(fp_map)
@@ -2064,45 +2393,52 @@ local function run_sync(params)
     end
 
     local web_games = {}
+    local ordered_web = nil
+    local has_local = (next(local_games) ~= nil)
     if cfg.sync_web_api and not STATE.cancelled then
         report_progress("steam.sync", 30, 100, "running", "Fetching Steam Web API owned games")
-        web_games = collect_web_games(params, cfg, warnings)
+        web_games, ordered_web = collect_web_games(params, cfg, warnings, not has_local)
     end
 
-    -- Merge local + web records by numeric appid (native numeric sort avoids closure overhead)
-    local all_id_nums = {}
-    local num_to_id = {}
-    local all_n = 0
-    for appid, _ in lpairs(local_games) do
-        local id_num = ltonumber(appid)
-        if id_num and not num_to_id[id_num] then
-            num_to_id[id_num] = appid
-            all_n = all_n + 1
-            all_id_nums[all_n] = id_num
+    -- Merge local + web records by numeric appid; when local_games is empty and web_games arrived
+    -- as an already sorted unique array, skip double-hashing/sorting deferred pages entirely!
+    local all_id_nums = nil
+    local num_to_id = nil
+    local total = 0
+    if ordered_web ~= nil then
+        total = #ordered_web
+    else
+        all_id_nums = {}
+        num_to_id = {}
+        local is_sorted = true
+        local prev_id = -1
+        for appid, _ in lpairs(local_games) do
+            local id_num = ltonumber(appid)
+            if id_num and not num_to_id[id_num] then
+                num_to_id[id_num] = appid
+                total = total + 1
+                all_id_nums[total] = id_num
+                if id_num < prev_id then is_sorted = false end
+                prev_id = id_num
+            end
         end
-    end
-    for appid, rec in lpairs(web_games) do
-        local id_num = rec.appid_num or ltonumber(appid)
-        if id_num and not num_to_id[id_num] then
-            num_to_id[id_num] = appid
-            all_n = all_n + 1
-            all_id_nums[all_n] = id_num
+        for appid, rec in lpairs(web_games) do
+            local id_num = rec.appid_num or ltonumber(appid)
+            if id_num and not num_to_id[id_num] then
+                num_to_id[id_num] = appid
+                total = total + 1
+                all_id_nums[total] = id_num
+                if id_num < prev_id then is_sorted = false end
+                prev_id = id_num
+            end
         end
-    end
-    if all_n > 1 then tsort(all_id_nums) end
-
-    local prev_fp = load_kv_json("sync_fingerprints")
-    if ltype(prev_fp) ~= "table" then prev_fp = {} end
-    local next_fp = {}
-    for k, v in lpairs(prev_fp) do
-        next_fp[k] = v
+        if total > 1 and not is_sorted then tsort(all_id_nums) end
     end
 
     local proposed = 0
     local skipped_unchanged = 0
     local local_installed = 0
     local web_owned = 0
-    local total = all_n
 
     -- Bounded proposal pagination so large high-density libraries (e.g. 200+ compact titles)
     -- stay well inside Blood's 500k per-RPC step limit and can resume cleanly via next_offset.
@@ -2123,6 +2459,22 @@ local function run_sync(params)
     local next_offset = nil
     local deferred = 0
 
+    -- O(1) bucketed fingerprints across paginated syncs so later pages (offset=120, 160, ...)
+    -- never re-decode/re-hash/re-encode all earlier pages' fingerprints. Single-page syncs
+    -- keep the canonical "sync_fingerprints" key for backward compatibility.
+    local is_paginated = (start_offset > 0) or (total > max_proposals)
+    local fp_kv_key = is_paginated
+        and ("sync_fingerprints_p" .. ltostring(mfloor(start_offset / max_proposals)))
+        or "sync_fingerprints"
+    local prev_fp = load_kv_fingerprints(fp_kv_key)
+    if ltype(prev_fp) ~= "table" then prev_fp = {} end
+    local next_fp = {}
+    if not is_paginated then
+        for k, v in lpairs(prev_fp) do
+            next_fp[k] = v
+        end
+    end
+
     for i = start_idx, total do
         if STATE.cancelled then
             report_progress("steam.sync", i - 1, total, "cancelled", "Steam sync cancelled")
@@ -2139,16 +2491,24 @@ local function run_sync(params)
             }
         end
 
-        if proposed >= max_proposals then
+        if (i - start_idx) >= max_proposals then
             has_more = true
             next_offset = i - 1
             deferred = total - (i - 1)
             break
         end
 
-        local appid = num_to_id[all_id_nums[i]]
-        local loc = local_games[appid]
-        local web = web_games[appid]
+        local appid, loc, web
+        if ordered_web ~= nil then
+            web = ordered_web[i]
+            appid = web.appid or ltostring(web.appid_num)
+            web.appid = appid
+            loc = nil
+        else
+            appid = num_to_id[all_id_nums[i]]
+            loc = local_games[appid]
+            web = web_games[appid]
+        end
         if web and web._src then
             materialize_escaped_owned_game(web)
         end
@@ -2174,6 +2534,7 @@ local function run_sync(params)
         local fp = stable_hash_hex(fp_raw)
         if not cfg.force and prev_fp[appid] == fp then
             skipped_unchanged = skipped_unchanged + 1
+            if is_paginated then next_fp[appid] = fp end
         else
             local merged = {
                 appid = appid,
@@ -2203,8 +2564,7 @@ local function run_sync(params)
     end
 
     if proposed > 0 then
-        local digest = hash_fingerprint_map(next_fp)
-        broker_call_raw("kv.set", encode_kv_fingerprints_json(next_fp, digest))
+        broker_call_raw("kv.set", encode_kv_fingerprints_json(next_fp, nil, fp_kv_key))
     end
 
     local summary = {
