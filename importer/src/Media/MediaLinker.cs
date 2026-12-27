@@ -139,8 +139,14 @@ public sealed class MediaLinker
             PublishedBackup entry = journal[index];
             try
             {
-                if (entry.BackupPath is not null && File.Exists(entry.BackupPath))
+                if (entry.BackupPath is not null)
                 {
+                    if (!File.Exists(entry.BackupPath))
+                    {
+                        errors.Add($"{entry.PublishedPath}: expected backup '{entry.BackupPath}' is missing");
+                        continue;
+                    }
+
                     File.Move(entry.BackupPath, entry.PublishedPath, overwrite: true);
                 }
                 else if (File.Exists(entry.PublishedPath))
