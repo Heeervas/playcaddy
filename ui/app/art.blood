@@ -1,0 +1,122 @@
+namespace playcaddy.gui
+
+priv fn release_art(mut sh: ui.Window, mut state: playcaddy.renderer.RendererState) needs { ui.WindowHost } {
+    for id in state.cover_textures.values_view() { sh.release_image(id) }
+    state.microtrailer.release_gpu(mut sh)
+    let _ = state.backdrop.clear_if_mismatched(.None, "", 0.0, mut sh)
+}
+
+priv fn readable(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    info.kind == .File && info.len <= 32 * 1024 * 1024
+}
+
+// The renderer owns fixed 168x224 RGBA textures, not media.ImageCache's
+// CPU buffers. Retain at most ~23 MiB of covers without a second decoded copy.
+priv const COVER_LIMIT: u64 = 160
+priv const SETTLE_NS: u64 = 120_000_000
+
+priv struct ArtState {
+    last_used: Map<i64, u64> = [],
+    missing: Set<i64> = [],
+    selection: Option<i64> = .None,
+    selected_at: u64 = 0,
+    pending: bool = false,
+}
+
+// Promote the whole working set before admitting a miss. Never evict another
+// visible card in a loop if an unusually large viewport fills the cache.
+priv fn next_cover(state: playcaddy.renderer.RendererState, mut art: ArtState, now: u64) -> Option<u64> {
+    let range = state.nav.visible_range(1)
+    let visible: Option<u64> = .None
+    let prefetch: Option<u64> = .None
+    for i in range.overscan_start..range.overscan_end {
+        let id = state.games[i].id
+        if state.cover_textures.contains(id) {
+            art.last_used.insert(id, now)
+        } else if !state.games[i].cover_path.is_empty() && !art.missing.contains(id) {
+            if i >= range.start_index && i < range.end_index {
+                if visible.is_none() { visible = .Some(i) }
+            } else if prefetch.is_none() {
+                prefetch = .Some(i)
+            }
+        }
+    }
+    if visible.is_some() { visible } else { prefetch }
+}
+
+priv fn oldest_cover(art: ArtState, now: u64) -> Option<i64> {
+    let oldest = now
+    let victim: Option<i64> = .None
+    art.last_used.for_each { id, used =>
+        if used < oldest {
+            oldest = used
+            victim = .Some(id)
+        }
+    }
+    victim
+}
+
+priv fn load_cover(mut state: playcaddy.renderer.RendererState, mut sh: ui.Window, mut art: ArtState, i: u64, now: u64)
+    needs { ui.WindowHost, std.sys.Fs } {
+    let row = state.games[i]
+    if row.cover_path.is_empty() || state.cover_textures.contains(row.id) || art.missing.contains(row.id) { return }
+    let victim: Option<i64> = .None
+    if state.cover_textures.len() >= COVER_LIMIT {
+        victim = oldest_cover(art, now)
+        if victim.is_none() { return }
+    }
+    art.pending = true
+    let texture = if readable(row.cover_path) {
+        playcaddy.renderer.load_cover_texture(row.cover_path, mut sh) ?? ui.ImageId.none()
+    } else { ui.ImageId.none() }
+    if texture.is_none() {
+        let _ = art.missing.insert(row.id)
+        return
+    }
+    if victim is .Some(id) {
+        let _ = art.last_used.remove(id)
+        if state.cover_textures.remove(id) is .Some(old) { sh.release_image(old) }
+    }
+    state.cover_textures.insert(row.id, texture)
+    art.last_used.insert(row.id, now)
+    state.frame.mark_dirty()
+}
+
+priv fn prepare_art(mut state: playcaddy.renderer.RendererState, mut sh: ui.Window, mut art: ArtState, now: u64)
+    needs { ui.WindowHost, std.sys.Fs } {
+    art.pending = false
+    if art.selection != state.nav.selected_id {
+        art.selection = state.nav.selected_id
+        art.selected_at = now
+    }
+    if art.selection is .Some(id) && state.game_backdrops.lookup(id) is .Some(path) {
+        if now - art.selected_at < SETTLE_NS {
+            art.pending = true
+        } else {
+            let blur = state.editor.current().surfaces.backdrop_blur
+            if state.backdrop.needs_prepare(.Some(id), path, blur) {
+                prepare_backdrop(mut state, mut sh, id, path, blur)
+                art.pending = true
+                return
+            }
+        }
+    }
+    if next_cover(state, mut art, now) is .Some(i) {
+        load_cover(mut state, mut sh, mut art, i, now)
+    }
+}
+
+priv fn prepare_backdrop(mut state: playcaddy.renderer.RendererState, mut sh: ui.Window, id: i64, path: str, blur: f32)
+    needs { ui.WindowHost, std.sys.Fs } {
+    if readable(path) {
+        let prepared: Option<playcaddy.renderer.PreparedBackdrop> = try playcaddy.renderer.prepare_backdrop_off_render(id, path, blur)
+        if move prepared is .Some(image) {
+            state.backdrop.stage_preblurred_rgba(move image)
+            return
+        }
+    }
+    // Don't retry corrupt or missing media every idle tick.
+    let _ = state.game_backdrops.remove(id)
+    let _ = state.backdrop.mark_prepare_failed(id, path, blur, .Some(id), path, blur, "Unavailable backdrop", mut sh)
+}

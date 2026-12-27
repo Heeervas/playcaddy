@@ -11,6 +11,10 @@ priv struct Flags {
     plugin_host: bool,
     /// Dispatch a playcaddy:// action.
     uri: Option<str>,
+    /// Measure this many frames after warmup.
+    bench: Option<u64>,
+    /// Encode benchmark frames without a window (not GPU evidence).
+    headless: bool,
     /// Select a local profile directory.
     data_dir: Option<str>,
     /// es_ES (default) or en_US.
@@ -21,6 +25,8 @@ pub struct Startup {
     pub mode: playcaddy.model.ThemeMode = .Desktop,
     pub locale: playcaddy.model.LocaleCode = .EsEs,
     pub data_dir: Option<str> = .None,
+    pub bench: u64 = 0,
+    pub headless: bool = false,
     pub action: Option<playcaddy.model.DeepLinkAction> = .None,
 }
 
@@ -40,6 +46,11 @@ pub fn parse_cli(args: Vec<str>) -> Command {
         cli.Usage { code: 0, message, .. } => return .Show(message),
         cli.Usage { .. } => return .Invalid,
     }
+    if flags.bench is .Some(n) {
+        if n == 0 || n > 300_000 || flags.plugin_host || flags.uri.is_some() { return .Invalid }
+    } else if flags.headless {
+        return .Invalid
+    }
     if flags.plugin_host {
         if flags.fullscreen || flags.desktop || flags.uri.is_some() || flags.locale.is_some() || flags.data_dir.is_some() {
             return .Invalid
@@ -52,7 +63,7 @@ pub fn parse_cli(args: Vec<str>) -> Command {
     if flags.data_dir is .Some(path) && (path.trim().is_empty() || has_control(path)) {
         return .Invalid
     }
-    let request = Startup { data_dir: flags.data_dir }
+    let request = Startup { data_dir: flags.data_dir, bench: flags.bench ?? 0, headless: flags.headless }
     if flags.fullscreen {
         request.mode = .Fullscreen
     }
@@ -112,25 +123,83 @@ pub fn dispatch(command: Command) -> u8 needs { InstanceHost, std.sys.Env, std.s
     InstanceHost.serve(root, request)
 }
 
-// Coordinator replaces this layer with the Windows UI, IPC and worker hosts.
-// Never acknowledge an undelivered URI or write non-RPC data on worker stdout.
-priv layer InstanceHost.Unwired: InstanceHost {
-    fn serve(_root: str, _request: Startup) -> u8 { 1 }
-    fn handoff(_root: str, _request: Startup) -> bool { false }
-    fn plugin_host() -> u8 { 1 }
+/// The GUI supplies the long-lived event loop. Neither the worker nor a
+/// contending process enters this service or opens the database.
+pub service Frontend {
+    fn run(mut app: AppRuntime, request: Startup) -> u8;
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    provide { InstanceHost.Unwired } {
-        let status = dispatch(parse_cli(std.os.args())) catch {
+priv fn primary(root: str, request: Startup) -> u8
+    needs { Frontend, GameHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { AppError } {
+    let exe = std.sys.Process.self_path() ?? ""
+    let base = std.path.parent(exe) ?? "."
+    let bundled = std.path.join(base, "ui/locales")
+    let locales = if std.sys.Fs.exists(bundled) ?? false { bundled } else { "ui/locales" }
+    let app = AppRuntime.open(root, request, locales)?
+    let plugins = std.path.join(base, "plugins")
+    if std.sys.Fs.exists(plugins) ?? false { app.plugins_dir = move plugins }
+    if request.bench != 0 { return Frontend.run(mut app, request) }
+    app.pump() catch { e => std.sys.Stdio.eprintln("PlayCaddy startup service: $e") }
+    if request.action is .Some(action) {
+        handle_deep_link(mut app, action) catch { e => std.sys.Stdio.eprintln("PlayCaddy startup action: $e") }
+    }
+    let result = Frontend.run(mut app, request)
+    // Keep serving handoffs if the window closes before the game. Only an
+    // explicit navigation request may reopen the GUI, never a worker update.
+    while app.tracker.active_game_id.is_some() {
+        app.selection = .None
+        app.reopen_requested = false
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+        app.pump() catch { e => std.sys.Stdio.eprintln("PlayCaddy background service: $e") }
+        if result == 0 && (app.reopen_requested || app.selection.is_some()) {
+            result = Frontend.run(mut app, request)
+        }
+    }
+    result
+}
+
+priv layer InstanceHost.Live: InstanceHost needs {
+    Frontend, GameHost, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process,
+} {
+    fn serve(root: str, request: Startup) -> u8 {
+        primary(root, request) catch { e => {
+            std.sys.Stdio.eprintln("PlayCaddy startup failed: $e")
+            return 1
+        } }
+    }
+    fn handoff(root: str, request: Startup) -> bool {
+        if request.bench != 0 { return false }
+        (try send(root, request)).is_ok()
+    }
+    fn plugin_host() -> u8 {
+        worker() catch { e => {
+            std.sys.Stdio.eprintln("PlayCaddy worker failed: $e")
+            return 1
+        } }
+        0
+    }
+}
+
+pub fn run() -> u8 needs { Frontend, GameHost, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    provide { InstanceHost.Live } {
+        dispatch(parse_cli(std.os.args())) catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("PlayCaddy startup I/O failure.")
                 return 1
             }
         }
-        if status == 1 {
-            std.sys.Stdio.eprintln("PlayCaddy host unavailable.")
-        }
-        status
     }
+}
+
+priv layer Frontend.Console: Frontend needs { std.sys.Stdio } {
+    fn run(mut app: AppRuntime, request: Startup) -> u8 {
+        if request.bench != 0 { return 2 }
+        let title = app.catalog.lookup("desktop.library", app.locale)
+        std.sys.Stdio.write_out("$title: ${app.games.len()}\n") catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    provide { GameHost.Live, Frontend.Console } { run() }
 }

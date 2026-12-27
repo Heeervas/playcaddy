@@ -1,0 +1,78 @@
+namespace playcaddy.integration
+
+test "ranked library and Flow projection refer to the same selected cover after a DPI change" {
+    let game = sample()
+    let summary = playcaddy.model.GameSummary {
+        id: game.id, legacy_guid: game.legacy_guid, name: game.name, sorting_name: game.sorting_name,
+        primary_source: game.primary_source, is_installed: true, is_favorite: true, is_hidden: false,
+        effective_playtime_s: playcaddy.sessions.build_playtime_breakdown(7, 7200, 3600, 180, -60, 1, 1, 1).effective_playtime_s,
+        last_activity: "", cover_path: playcaddy.media.resolve_media("profile", game.cover_path)?,
+        hltb_main_s: .Some(3600), hltb_extra_s: .None, hltb_completionist_s: .None,
+    }
+    let candidate = playcaddy.db.GameCandidate { summary, added: "", release_date: "", critic_score: .None }
+    let filter = playcaddy.model.GameFilter.default()
+    filter.query = "nvsk"
+    let rows = playcaddy.library.rank_and_paginate_candidates([candidate], [], filter)
+    let snapshot = playcaddy.ipc.decode_projection(playcaddy.ipc.encode_projection(rows)?)?
+    let hits = playcaddy.ipc.search(snapshot, playcaddy.ipc.parse_flow_query("pc !fav sky"), 4)
+    assert hits.len() == 1 && hits[0].subtitle.contains("Played 2h 2m")
+    let .Open(request) = playcaddy.app.parse_cli([playcaddy.ipc.Action.Fullscreen.link(hits[0].game_id)]) else { fail NotFound {} }
+    let doc = playcaddy.theme_engine.builtin_theme(request.mode)?
+    let theme = playcaddy.theme_engine.resolve_theme(doc, playcaddy.theme_engine.TokenSet.new(), playcaddy.theme_engine.DisplayConstraints {})
+    let panes = playcaddy.theme_engine.PaneState {}
+    let nav = playcaddy.navigation.NavigatorState.new(theme, playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 }, panes, [rows[0].id])
+    nav.relayout(theme, playcaddy.theme_engine.Viewport { width: 800.0, height: 600.0 }, panes)
+    assert nav.collection_layout == .HorizontalStrip && nav.layout.breakpoint == .Compact
+    let flags = playcaddy.components.CoverCardFlags { is_selected: nav.selected_id == .Some(rows[0].id) }
+    let card = playcaddy.components.build_cover_card(rows[0], theme, nav.layout, flags, playcaddy.components.CoverCardSpring.rest())
+    assert card.is_selected && card.cover_path == hits[0].icon && card.is_favorite
+    assert nav.dispatch(.Activate).activated_game_id == .Some(hits[0].game_id)
+}
+
+test "scanner emulator configuration preserves one spaced ROM argument and rejects an interpreter" {
+    let config = playcaddy.scanners.parse_config("[[scanner]]\nprofile='eden'\nroot='D:/ROMs'\nemulator='D:/Apps/Eden.exe'")?[0].clone()
+    let action = playcaddy.model.LaunchAction { ordinal: 1, name: "Play", action_type: "emulator", path: config.emulator,
+        arguments: "--game \"{InstallDir}/Nova Sky.nsp\"", working_dir: "", is_play_action: true }
+    let plan = playcaddy.launch.plan_action(7, action, config.root)?
+    assert plan.target is .EmulatorRom { args, rom_path, .. } && args.len() == 2 && rom_path == "D:/ROMs/Nova Sky.nsp"
+    let tracker = playcaddy.launch.LaunchTracker.new()
+    tracker.begin_launch(plan, 100)?
+    tracker.mark_running()?
+    assert !tracker.can_request_focus()
+    action.path = "C:/Windows/System32/cmd.exe"
+    assert (try playcaddy.launch.plan_action(7, action, config.root)).err() is .Some(.DisallowedInterpreter(_))
+}
+
+test "auth CLI preserves encoded code for the one-shot broker and rejects replay" {
+    let broker = playcaddy.auth.Broker.new()
+    let nonce = "0123456789abcdefghijklm"
+    broker.begin(playcaddy.auth.Login { provider: "store", state: nonce.clone(), expires_at_s: 200,
+        challenge: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+        verifier: std.Redacted.new("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq") }, 100)?
+    let .Open(start) = playcaddy.app.parse_cli(["playcaddy://auth/store?code=x%2By&state=$nonce"]) else { fail NotFound {} }
+    let .Some(.AuthCallback { provider, query }) = start.action else { fail NotFound {} }
+    let uri = "playcaddy://auth/$provider?$query"
+    assert broker.consume(uri, 110)?.code.expose() == "x+y"
+    assert (try broker.consume(uri, 111)).err() == .Some(.NoSession)
+}
+
+test "authorized localized progress stays passive and a modal request is rejected and counted" {
+    let manifest = playcaddy.plugins.parse_manifest(PACKAGE)?
+    let recorder = playcaddy.diagnostics.Recorder.new(3, 3)
+    let messages = playcaddy.locales.LocaleCatalog.parse("[common]\nloading='Cargando'", "[common]\nloading='Loading'")?
+    let drawer = playcaddy.activity_drawer.ActivityDrawerState.new()
+    for component in ["progress", "modal"] {
+        let params = "{\"slot\":\"activity.entries\",\"component\":\"$component\"}"
+        let allowed = playcaddy.plugins.authorize_call(manifest, "ui.publish", params)
+        recorder.rpc(10, manifest.id, 100, !allowed)
+        if !allowed { continue }
+        let job = playcaddy.model.JobRecord { id: 1, kind: "covers", idempotency_key: "", payload_json: "{}",
+            status: .Running, priority: .Background, attempts: 1, progress_current: 1, progress_total: 4,
+            message: messages.lookup("common.loading"), last_error: "", created_at: "", updated_at: "" }
+        recorder.job(10, job.id, job.status, job.attempts)
+        drawer.update(move job)
+    }
+    assert recorder.counters().rpc_errors == 1 && recorder.counters().started == 1
+    assert !drawer.is_open() && drawer.lines()[0].text == "Cargando" && drawer.header().progress == .Some(0.25)
+    assert !playcaddy.plugins.authorize_call(manifest, "ui.publish", r#"{"slot":"activity.entries","component":"modal"}"#)
+}

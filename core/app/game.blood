@@ -1,0 +1,92 @@
+namespace playcaddy.app
+
+/// The session timer belongs to the controller; only the process owner can
+/// report exit. No shell, pipe buffers or foreground activation requests.
+pub service GameHost {
+    fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError };
+    fn exited() -> bool fails { AppError };
+}
+
+priv fn game_command(plan: playcaddy.launch.LaunchPlan) -> std.sys.Command needs { std.sys.Env } fails { AppError } {
+    let cmd = std.sys.command("")
+    match plan.target {
+        .Executable { program, args, working_dir } => {
+            cmd.program = program.clone()
+            cmd.args = args.clone()
+            cmd.cwd = working_dir.clone()
+        },
+        .EmulatorRom { emulator, args, working_dir, .. } => {
+            cmd.program = emulator.clone()
+            cmd.args = args.clone()
+            cmd.cwd = working_dir.clone()
+        },
+        .UriScheme { scheme, uri } => {
+            // Never recurse through our own registered handler. Store launchers
+            // expose the lifetime of the dispatch process, not the remote game.
+            if scheme == "playcaddy" || !std.os.windows() { fail AppError.Launch }
+            let .Some(dir) = std.sys.Env.var("SystemRoot") else { fail AppError.Launch }
+            cmd.program = std.path.join(dir, "explorer.exe")
+            cmd.args = [uri.clone()]
+        },
+    }
+    if !std.path.OsPath.from_str(cmd.program).is_absolute() || cmd.program.contains("\"") { fail AppError.Launch }
+    if std.os.windows() && !cmd.program.ascii_lower_str().ends_with(".exe") { fail AppError.Launch }
+    cmd
+}
+
+priv fn reap(move child: Option<std.sys.IoChild>) needs { std.sys.Process } fails { AppError } {
+    if move child is .Some(process) {
+        let _ = std.sys.IoChild.wait(move process) catch { _ => fail AppError.Launch }
+    }
+}
+
+priv fn release_slot(move slot: Mutex<Option<std.sys.IoChild>>) needs { std.sys.Process, std.sys.Stdio } {
+    reap(Mutex.into_inner(move slot)) catch { e => std.sys.Stdio.eprintln("Game wait failed: $e.") }
+}
+
+pub layer GameHost.Live: GameHost needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let slot: Mutex<Option<std.sys.IoChild>> = Mutex.new(.None)
+    defer release_slot(move slot)
+
+    fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError } {
+        let cmd = game_command(plan)?
+        let detached = plan.target is .UriScheme { .. }
+        let result = slot.with { child => try spawn(mut child, cmd, detached) }
+        match result { .Ok(value) => value, .Err(e) => fail e }
+    }
+    fn exited() -> bool fails { AppError } {
+        let result = slot.with { child => try poll(mut child) }
+        match result { .Ok(value) => value, .Err(e) => fail e }
+    }
+}
+
+priv fn spawn(mut child: Option<std.sys.IoChild>, cmd: std.sys.Command, detached: bool) needs { std.sys.Process } fails { AppError } {
+    if child.is_some() { fail AppError.Busy }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached }
+    let process = std.sys.spawn_io(cmd, options) catch { _ => fail AppError.Launch }
+    if detached {
+        match move std.sys.IoChild.detach(move process) {
+            .Ok(_) => return,
+            .Err(err) => {
+                let std.sys.IoDetachError { child: owned, error: _ } = move err
+                reap(.Some(move owned))?
+                fail AppError.Launch
+            },
+        }
+    }
+    let old = std.mem.replace(mut child, .Some(move process))
+    reap(move old)?
+}
+
+priv fn poll(mut child: Option<std.sys.IoChild>) -> bool needs { std.sys.Process } fails { AppError } {
+    let .Some(process) = std.mem.replace(mut child, .None) else { return true }
+    let result = try process.try_wait()
+    if result is .Ok(.Some(_)) {
+        reap(.Some(move process))?
+        return true
+    }
+    let old = std.mem.replace(mut child, .Some(move process))
+    reap(move old)?
+    if result.is_err() { fail AppError.Launch }
+    false
+}

@@ -1,0 +1,156 @@
+namespace playcaddy.gui
+
+priv struct HostState {
+    menu: Option<i64> = .None,
+    revision: u64 = 0,
+    art: ArtState = ArtState {},
+    override_stamp: Option<i64> = .None,
+    next_theme_check: u64 = 0,
+}
+
+priv fn poll_inputs(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>,
+    mut state: playcaddy.renderer.RendererState, mut events: [ui.engine.HostEvent], text: ui.OutlineText, wait: u64) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let n = sh.poll_window(wait, mut events, mut scene, text)
+    for i in 0..n {
+        let event = events[i]
+        if event.kind == ui.engine.EV_KEY && sh.event_input(event, 0.0, 0.0) is .Some(.Key { key, mods }) {
+            let action = playcaddy.renderer.ui_key_to_nav(key, mods)
+            if action == .ToggleFullscreen {
+                let mode: playcaddy.model.ThemeMode = if app.theme.meta.mode == .Desktop { .Fullscreen } else { .Desktop }
+                app.set_mode(mode) catch { e => std.sys.Stdio.eprintln("Theme switch failed: $e") }
+                continue
+            }
+            if state.nav.selected_id is .Some(id) {
+                if action == .ToggleFavorite { state.pending_commands.push(.ToggleFavorite(id)) }
+                if action == .ContextMenu { state.pending_commands.push(.OpenContextMenu(id)) }
+            }
+        }
+        if !sh.route_event_with(event, mut scene, mut state, playcaddy.renderer.draw_scene, playcaddy.renderer.handle_msg) { return false }
+    }
+    true
+}
+
+priv fn dispatch_command(mut app: playcaddy.app.AppRuntime, mut state: playcaddy.renderer.RendererState,
+    mut host: HostState, command: playcaddy.renderer.HostCommand)
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost } fails { playcaddy.app.AppError } {
+    match command {
+        .LaunchGame(id) => playcaddy.app.handle_deep_link(mut app, .LaunchGame("$id"))?,
+        .ToggleFavorite(id) => playcaddy.app.handle_deep_link(mut app, .ToggleFavorite("$id"))?,
+        .OpenContextMenu(id) => {
+            if state.nav.select_id(id) || state.nav.selected_id == .Some(id) {
+                host.menu = .Some(id)
+                state.panes.details_open = true
+            }
+        },
+        .InvokePluginAction { plugin_id, action_id } => {
+            if plugin_id == "@menu" {
+                let .Some(id) = host.menu else { fail playcaddy.app.AppError.InvalidAction }
+                if state.nav.selected_id != .Some(id) { fail playcaddy.app.AppError.InvalidAction }
+                let action: playcaddy.model.DeepLinkAction = match action_id {
+                    "play" => .LaunchGame("$id"),
+                    "favorite" => .ToggleFavorite("$id"),
+                    _ => fail playcaddy.app.AppError.InvalidAction,
+                }
+                host.menu = .None
+                playcaddy.app.handle_deep_link(mut app, action)?
+            } else {
+                app.invoke(plugin_id, action_id, state.nav.selected_id)?
+            }
+        },
+        .OpenHomeHub => { let _ = state.nav.dispatch(.Home) },
+        .NavigateBack => {
+            host.menu = .None
+            if app.theme.meta.mode == .Fullscreen { app.set_mode(.Desktop)? }
+            else { let _ = state.nav.dispatch(.Home) }
+        },
+    }
+    state.nav.relayout(state.editor.current(), state.last_viewport, state.panes)
+    state.frame.mark_dirty()
+}
+
+@derive(std.Json)
+priv struct MenuItem { id: str, label: str }
+@derive(std.Json)
+priv struct Menu { actions: Vec<MenuItem> }
+@derive(std.Json)
+priv struct Detail { text: str }
+
+priv fn contributions(app: playcaddy.app.AppRuntime, state: playcaddy.renderer.RendererState, host: HostState) -> Vec<playcaddy.model.UiContribution> {
+    let items = if state.nav.activity_open { app.activity() } else { [] }
+    if state.nav.selected_index >= state.games.len() { return items }
+    let row = state.games[state.nav.selected_index]
+    let label = app.catalog.lookup("desktop.playtime", app.locale)
+    let detail = Detail { text: "${row.primary_source} · $label: ${row.effective_playtime_s / 60} min" }
+    items.push(playcaddy.model.UiContribution { plugin_id: "core", slot: "details.details", title: label,
+        kind: .Text, payload_json: std.json.encode(detail), order_hint: 1 })
+    if host.menu == .Some(row.id) {
+        let menu = Menu { actions: [
+            MenuItem { id: "play", label: app.catalog.lookup("desktop.play", app.locale) },
+            MenuItem { id: "favorite", label: app.catalog.lookup("desktop.favorites", app.locale) },
+        ] }
+        items.push(playcaddy.model.UiContribution { plugin_id: "@menu", slot: "details.details", title: "",
+            kind: .Actions, payload_json: std.json.encode(menu), order_hint: 0 })
+    }
+    items
+}
+
+priv fn sync_host(mut app: playcaddy.app.AppRuntime, mut state: playcaddy.renderer.RendererState,
+    mut host: HostState, mut sh: ui.Window) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if app.theme.meta.mode != state.editor.current().meta.mode {
+        state.set_theme(app.theme, playcaddy.theme_engine.TokenSet.new(), playcaddy.theme_engine.DisplayConstraints {})
+        host.next_theme_check = 0
+        host.override_stamp = .None
+        sh.core.toggle_fullscreen()
+    }
+    let now = std.sys.Clock.now()
+    if now >= host.next_theme_check {
+        host.next_theme_check = now + 500_000_000
+        sync_overrides(app, mut state, mut host) catch { e => std.sys.Stdio.eprintln("Theme override rejected: $e") }
+    }
+    if app.selection is .Some(id) {
+        let _ = state.nav.select_id(id)
+        state.panes.details_open = app.details
+        state.nav.relayout(state.editor.current(), state.last_viewport, state.panes)
+        state.frame.mark_dirty()
+        app.selection = .None
+    }
+    if host.revision != app.revision {
+        state.games = app.games.clone()
+        host.revision = app.revision
+        state.frame.mark_dirty()
+    }
+    if state.playing_game_id != app.tracker.active_game_id {
+        state.playing_game_id = app.tracker.active_game_id
+        state.frame.mark_dirty()
+    }
+    if host.menu != state.nav.selected_id || !state.panes.details_open { host.menu = .None }
+    let items = contributions(app, state, host)
+    if state.contributions != items {
+        state.contributions = move items
+        state.frame.mark_dirty()
+    }
+}
+
+/// The editor exports a sparse TOML layer. Keep the last valid theme while
+/// an edit is incomplete, and restore the base when the override is removed.
+priv fn sync_overrides(app: playcaddy.app.AppRuntime, mut state: playcaddy.renderer.RendererState,
+    mut host: HostState) needs { std.sys.Fs } fails { playcaddy.app.AppError } {
+    let path = std.path.join(app.root, "${app.theme.meta.id}.overrides.toml")
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if host.override_stamp.is_some() {
+                state.editor.reset_to_theme()
+                host.override_stamp = .None
+            }
+            return
+        },
+        _ => fail playcaddy.app.AppError.Theme,
+    }
+    if host.override_stamp == .Some(info.modified.ns) { return }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536) catch { _ => fail playcaddy.app.AppError.Theme }
+    host.override_stamp = .Some(info.modified.ns)
+    let text = bytes.to_str() catch { _ => fail playcaddy.app.AppError.Theme }
+    let doc = playcaddy.theme_engine.parse_overrides(text) catch { _ => fail playcaddy.app.AppError.Theme }
+    if doc.base != app.theme.meta.id { fail playcaddy.app.AppError.Theme }
+    state.set_theme(app.theme, doc.tokens, playcaddy.theme_engine.DisplayConstraints {})
+}

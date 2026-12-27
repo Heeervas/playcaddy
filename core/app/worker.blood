@@ -1,0 +1,94 @@
+namespace playcaddy.app
+
+priv fn manifest_at(dir: str) -> playcaddy.model.PluginManifest needs { std.sys.Fs } fails { AppError } {
+    let root = std.sys.Fs.lstat(dir) catch { _ => fail AppError.Plugin }
+    if root.kind != .Dir { fail AppError.Plugin }
+    let path = std.path.join(dir, "plugin.toml")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536) catch { _ => fail AppError.Plugin }
+    let text = bytes.to_str() catch { _ => fail AppError.Plugin }
+    playcaddy.plugins.parse_manifest(text) catch { _ => fail AppError.Plugin }
+}
+
+/// The trusted spawner sets cwd to the package root (or provides an absolute
+/// package directory). No code, paths or permissions are taken from the RPC.
+priv fn worker() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { AppError } {
+    let dir = std.sys.Env.var("PLAYCADDY_PLUGIN_DIR") ?? "."
+    let manifest = manifest_at(dir)?
+    if manifest.runtime != .Lua { fail AppError.Plugin }
+    let path = dir.clone()
+    let parts = manifest.entry.split("/")
+    for i in 0..parts.len() - 1 {
+        path = std.path.join(path, parts[i])
+        let stat = std.sys.Fs.lstat(path) catch { _ => fail AppError.Plugin }
+        if stat.kind != .Dir { fail AppError.Plugin }
+    }
+    path = std.path.join(path, parts[parts.len() - 1])
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576) catch { _ => fail AppError.Plugin }
+    let source = bytes.to_str() catch { _ => fail AppError.Plugin }
+    playcaddy.plugins.run_plugin_host(manifest, source) catch { _ => fail AppError.Plugin }
+}
+
+@derive(std.Json)
+priv struct Invocation { action_id: str, game_id: Option<i64> }
+
+/// Only enqueue declared actions; Lua never loads in the GUI process.
+pub fn AppRuntime.invoke(mut app: AppRuntime, plugin: str, action: str, game_id: Option<i64>)
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if !valid_id(plugin, true) { fail AppError.Plugin }
+    let manifest = manifest_at(std.path.join(app.plugins_dir, plugin))?
+    if manifest.id != plugin || !playcaddy.plugins.can_start(manifest, false) || !manifest.activation_actions.contains(action) { fail AppError.Plugin }
+    let request = playcaddy.jobs.Request {
+        plugin_id: plugin.clone(), kind: "action.invoke", priority: .Interactive,
+        payload_json: std.json.encode(Invocation { action_id: action.clone(), game_id }),
+    }
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let _ = playcaddy.jobs.enqueue(mut db, request, std.time.wall_ns()) catch { _ => fail AppError.Jobs }
+    read_jobs(mut app, mut db)?
+}
+
+priv fn read_jobs(mut app: AppRuntime, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let jobs = app.queue.snapshot(mut db) catch { _ => fail AppError.Jobs }
+    let drawer = playcaddy.activity_drawer.ActivityDrawerState.new()
+    for job in move jobs { drawer.update(move job) }
+    app.drawer = move drawer
+    app.next_progress = std.sys.Clock.now() + 1_000_000_000
+}
+
+/// The renderer never polls SQL. Refresh outstanding claims at most once per
+/// second, and force a snapshot after the gameplay pause overlay changes.
+priv fn refresh_progress(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if std.sys.Clock.now() < app.next_progress { return }
+    let header = app.drawer.header()
+    if header.active == 0 && header.queued == 0 { return }
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    read_jobs(mut app, mut db)?
+}
+
+@derive(std.Json)
+priv struct ActivityText { text: str }
+
+/// Convert only passive, payload-free drawer lines to renderer contributions.
+pub fn AppRuntime.activity(app: AppRuntime) -> Vec<playcaddy.model.UiContribution> {
+    let out: Vec<playcaddy.model.UiContribution> = []
+    let drawer = app.drawer.clone()
+    let tabs: Vec<playcaddy.activity_drawer.Tab> = [.Active, .Failed, .Queued]
+    for tab in tabs {
+        drawer.user_select(tab)
+        for line in drawer.lines() {
+            let progress = if line.progress is .Some(p) { " ${(p * 100.0).to_u64()}%" } else { "" }
+            let key = match line.status {
+                .Queued => "activity.queued", .Running => "activity.running", .Paused => "activity.paused",
+                .Failed => "activity.failed", .Succeeded | .Cancelled => "activity.completed",
+            }
+            let text = "${app.catalog.lookup(key, app.locale)}: ${line.text}$progress"
+            out.push(playcaddy.model.UiContribution {
+                plugin_id: "core", slot: "activity.entries", title: line.kind.clone(), kind: .Text,
+                payload_json: std.json.encode(ActivityText { text }), order_hint: out.len().to_i64(),
+            })
+            if out.len() == 12 { return out }
+        }
+    }
+    out
+}
