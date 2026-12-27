@@ -1,0 +1,32 @@
+# PlayCaddy — Project Governance & Agent Rules
+
+Profile: product
+
+## Product Intent & Architecture Authority
+- **Product:** Standalone, local-first, ultra-lightweight Windows game launcher replacing Playnite (Desktop `CustomNovaX`-inspired + Fullscreen `Aniki ReMake`-inspired) over ONE native GPU renderer, ONE SQLite/bsqlite DB, ONE declarative Theme Engine, and 46 independent `/plugins/<slug>/` mini-packages.
+- **Primary language/compiler:** Blood `v0.0.25` (`x86_64-pc-windows-msvc`), gated by Spike 0; **fallback:** Rust keeping the exact same contracts, SQLite schema, importer, Lua plugins, themes, Windows C shims, and Flow Launcher plugin.
+- **Canonical design brief:** [docs/change-brief.md](docs/change-brief.md).
+- **Blood skill (pinned repo reference):** [.agents/skills/blood/SKILL.md](.agents/skills/blood/SKILL.md) (plus `references/{language,errors,packages,traps}.md`). Read before writing or building any `.blood` code.
+
+## Memory
+Read order on entry:
+1. `AGENTS.md` (this file — durable rules & read routes; never put mutable status here)
+2. `STATE.md` (current snapshot: authority, active wave, blockers, latest evidence)
+3. `.agents/validation.md` (sole executable validation & performance gate command owner)
+4. Active task record: `tasks/<task-id>/task.md` (sole plan, checkpoint, and evidence owner)
+5. Contracts: `docs/contracts/{plugin,theme,import,flow}-v1.md`
+6. Decisions / Lessons: none yet (create `decisions/` or `agent-lessons.md` only when durable entries accrue; global preferences live in `samsk` outside this repo)
+
+## Non-Negotiable Engineering Invariants
+1. **Zero focus theft & zero modal plugin dialogs:** Plugins have NO window/modal dialog API. All background work reports to the passive Activity Drawer. Worker/child processes run under Windows Job Objects + headless/hidden desktop containment.
+2. **One plugin protocol, zero in-process third-party code:** All 46 plugins communicate via JSON-RPC 2.0 over stdio (`lua` sandboxed out-of-process via `playcaddy.exe --plugin-host`, or explicitly trusted external workers). First-party plugins use the exact same public API — zero private hooks.
+3. **Zero permanent Chromium & zero unaudited TLS:** Use WinHTTP/Schannel + Windows DPAPI for HTTPS/credentials. Auth prefers system default browser + `playcaddy://auth/<provider>` deep links; on-demand WebView2 is destroyed immediately after token capture (`0` idle processes).
+4. **Never mutate Playnite's files:** Migration is one-way read-only from a snapshot. NTFS hardlinks are permitted ONLY for immutable media (`library\files`, `ExtraMetadata`), and any subsequent media replacement MUST write a new file + atomic rename. `ExtensionsData` is always deep-copied.
+5. **Responsive & DPI-aware from minute 1:** Logical viewport breakpoints (`<900`, `900–1439`, `1440–2099`, `≥2100`), fluid units, and 2560×1440 @ 144 Hz (`p99 ≤ 6.9 ms`).
+6. **Self-contained `/plugins/<slug>/` packages:** Every plugin owns its own `plugin.toml`, `src/`, `tests/`, `README.md`. No plugin imports another plugin's source or Core internals. Auto-discovered via `plugin.toml` (no shared registration bottleneck).
+7. **Never commit personal data, media, credentials, Playnite binaries/code, or proprietary theme assets.**
+
+## Orchestration & Review Policy
+- Follow global ROSTER (`samsk` card `m-34c932715fff2a8f`): build, plan, and review ONLY with **Opus**, **Astra**, or **Neon**. Independent reviewer MUST be a different model family from the builder. **Hydrogen** only for scoped visual critique alongside Neon. **Terra/Sonnet** only for read-only scouts.
+- Swarming WIP cap: max 4 concurrent disjoint writers (5 for fully independent `/plugins/<slug>/` packages), each in its own worktree. Coordinator owns root manifests, contracts, and serialized integration.
+- Git author/committer: `eve-ai-dev <eve.ai.ahh@gmail.com>`. Never push or create remotes without explicit authorization.
