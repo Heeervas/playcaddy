@@ -57,6 +57,9 @@ stays on disk until the next sign-in deletes it.
 
 - Top-level pages must be `https://`. Frames can also use `about:`, `data:` and `blob:`.
 - A popup opens in the same window. A sign-in that needs `window.opener` does not work.
+- A popup whose own URL is the callback is dropped and does not complete the sign-in, because a
+  third-party frame can open one. A popup to another `https://` page is still loaded, and a redirect
+  from that page to the callback does count. The caller must therefore check the `state` value.
 - A callback navigation is cancelled first, and its URL is returned only if WebView2 confirms that.
 - A callback in a frame is cancelled but not returned: a frame can be third-party content. A store
   that ends its sign-in inside a frame therefore times out.

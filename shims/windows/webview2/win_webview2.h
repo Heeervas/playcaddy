@@ -20,9 +20,11 @@ typedef struct pc_webview_auth_options {
     const char *start_url; /* Required, percent-encoded, https:// only, no user info or fragment. */
     /*
      * Required. Either playcaddy://auth/<provider>, or an https:// redirect URI with a path. No
-     * query or fragment, lowercase host, no :443, no "." or ".." segment and no %2e. It matches a
-     * whole URL up to its query or fragment. No page or frame ever requests a matching URL, so the
-     * code in it never leaves this PC. Only the top-level page or a popup completes the sign-in.
+     * query or fragment, no "." or ".." segment and no %2e. The host and port must be written as
+     * Chromium reports them: lowercase, no final dot, no :443, no leading zeros, and no IPv6. It
+     * matches a whole URL up to its query or fragment. No page or frame ever requests a matching
+     * URL, so the code in it never leaves this PC. Only a navigation of the top-level page
+     * completes the sign-in.
      */
     const char *callback_prefix;
     const char *window_title; /* NULL means "PlayCaddy". */

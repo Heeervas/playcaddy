@@ -21,6 +21,7 @@
 #define BROWSER_EXE L"msedgewebview2.exe"
 #define PROFILE_PREFIX L"PlayCaddyWebView2-"
 #define DEEP_LINK_PREFIX "playcaddy://auth/"
+#define NAME_CHARACTERS "abcdefghijklmnopqrstuvwxyz0123456789-_"
 
 #define WAIT_SLICE_MS 100u
 #define LAUNCH_SLICE_MS 5u /* While the browser starts; see contain_new_processes(). */
@@ -385,7 +386,7 @@ static bool https_url_is_valid(const char *url)
 static bool deep_link_is_valid(const char *url)
 {
     const char *provider = url + strlen(DEEP_LINK_PREFIX);
-    size_t length = strspn(provider, "abcdefghijklmnopqrstuvwxyz0123456789-_");
+    size_t length = strspn(provider, NAME_CHARACTERS);
     return length > 0 && length <= 63 && provider[length] == '\0';
 }
 
@@ -401,6 +402,62 @@ static bool has_dot_segment(const char *path)
         path += length;
     }
     return false;
+}
+
+/* A decimal number as Chromium writes it: no sign and no leading zeros. */
+static bool is_canonical_number(const char *digits, size_t length, uint32_t max)
+{
+    if (length == 0 || length > 5 || (length > 1 && digits[0] == '0')) {
+        return false;
+    }
+    uint32_t value = 0;
+    for (size_t i = 0; i < length; i++) {
+        if (digits[i] < '0' || digits[i] > '9') {
+            return false;
+        }
+        value = value * 10 + (uint32_t)(digits[i] - '0');
+    }
+    return value <= max;
+}
+
+/*
+ * Accepts only a host and port that Chromium would write in the same way. `authority` must be
+ * followed by a slash. IPv6 hosts are refused as a whole, because they have many spellings and no
+ * store uses one. A last label that is a number makes Chromium read the host as an IPv4 address.
+ */
+static bool authority_is_canonical(const char *authority)
+{
+    const char *label = authority;
+    size_t labels = 0;
+    size_t bytes = 0;
+    bool ends_in_number;
+    for (;;) {
+        size_t length = strspn(label, NAME_CHARACTERS);
+        if (length == 0 || length > 63 || label[0] == '-' || label[length - 1] == '-') {
+            return false;
+        }
+        labels++;
+        if (is_canonical_number(label, length, 255)) {
+            bytes++;
+        }
+        ends_in_number =
+            strspn(label, "0123456789") == length || strncmp(label, "0x", 2) == 0;
+        label += length;
+        if (*label != '.') {
+            break;
+        }
+        label++;
+    }
+    if (label - authority > 253 || (ends_in_number && (labels != 4 || bytes != 4))) {
+        return false;
+    }
+    if (*label != ':') {
+        return *label == '/';
+    }
+    const char *port = label + 1;
+    size_t length = strcspn(port, "/");
+    return is_canonical_number(port, length, 65535) && port[0] != '0' &&
+           strncmp(port, "443/", 4) != 0;
 }
 
 /*
@@ -420,16 +477,8 @@ static bool callback_prefix_is_valid(const char *prefix)
         return false;
     }
     const char *authority = prefix + 8;
-    size_t length = strcspn(authority, "/");
-    if (authority[length] != '/' || has_dot_segment(authority + length)) {
-        return false;
-    }
-    for (size_t i = 0; i < length; i++) {
-        if (authority[i] >= 'A' && authority[i] <= 'Z') {
-            return false;
-        }
-    }
-    return length < 4 || memcmp(authority + length - 4, ":443", 4) != 0;
+    const char *path = strchr(authority, '/');
+    return path != NULL && !has_dot_segment(path) && authority_is_canonical(authority);
 }
 
 static bool window_size_is_valid(uint32_t size)
@@ -749,8 +798,8 @@ static bool is_allowed_page(const wchar_t *uri, bool is_frame)
 
 /*
  * The callback is cancelled in every frame: its code must reach this process and nobody else. It
- * is only captured from the top-level page, because a frame can be third-party content, which
- * must not be able to end the sign-in with a code of its own.
+ * is only captured from a navigation of the top-level page, because a frame can be third-party
+ * content, which must not be able to end the sign-in with a code of its own.
  */
 static void on_navigation_starting(auth_session *session, wv_navigation_args *args, bool is_frame)
 {
@@ -780,7 +829,11 @@ static void on_navigation_completed(auth_session *session, wv_navigated_args *ar
     }
 }
 
-/* There is only one window: a popup opens in place of the current page. */
+/*
+ * There is only one window: a popup opens in place of the current page. A popup to the callback is
+ * dropped. A third-party frame can open one, so it must neither complete the sign-in nor become a
+ * top-level navigation, which would complete it.
+ */
 static void on_new_window(auth_session *session, wv_new_window_args *args)
 {
     HRESULT hr = args->vtbl->put_Handled(args, TRUE);
@@ -793,9 +846,7 @@ static void on_new_window(auth_session *session, wv_new_window_args *args)
     }
     wchar_t *uri = NULL;
     if (SUCCEEDED(args->vtbl->get_Uri(args, &uri)) && uri != NULL) {
-        if (url_is_callback(session->callback_prefix, uri)) {
-            capture_callback(session, uri);
-        } else if (starts_with(uri, L"https://")) {
+        if (!url_is_callback(session->callback_prefix, uri) && starts_with(uri, L"https://")) {
             session->webview->vtbl->Navigate(session->webview, uri);
         }
     }
