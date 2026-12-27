@@ -14,7 +14,7 @@ data=${PLAYCADDY_WIN_DATA:-'C:\Users\Alberto\playcaddy-spike0\real-import-test'}
 mode=${1:?build|shot|again}
 profile=${PLAYCADDY_UI_PROFILE:-release}   # dev builds faster; judge speed and memory on release only
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/playcaddy-win-ui.lock"
-flock -w 1800 9 || { echo "Windows build slot busy for 30 min" >&2; exit 75; }
+flock -w 5400 9 || { echo "Windows build slot busy for 90 min" >&2; exit 75; }
 
 run() { ssh -n -T -S "$sock" -o BatchMode=yes "$host" "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $1"; }
 put() { scp -q -o ControlPath="$sock" -o BatchMode=yes "$1" "$host:$2"; }
@@ -70,6 +70,7 @@ put "$scenes" "$fbase/ui-shots/scenes.txt"; put "$tmp/shot.ps1" "$fbase/ui-shot.
 run "$base\\ui-shot.ps1"
 scp -q -o ControlPath="$sock" -o BatchMode=yes "$host:$fbase/ui-shots/shots.tar" "$tmp/" && tar -xf "$tmp/shots.tar" -C "$out" && ls "$out"/*.png
 # A run that stopped halfway is a failure, however good the photographs it left.
+tar -tf "$tmp/shots.tar" > "$tmp/list" 2>/dev/null || true
 missing=$(tr -d '\r' < "$scenes" | awk '$1 == "shot" { print $2 }' | while read -r name; do
-  tar -tf "$tmp/shots.tar" 2>/dev/null | grep -qxE "(\./)?$name\.png" || printf '%s ' "$name"; done)
+  grep -qxE "(\./)?$name\.png" "$tmp/list" || printf '%s ' "$name"; done)
 [ -z "$missing" ] || { echo "NOT PHOTOGRAPHED: $missing" >&2; exit 1; }
