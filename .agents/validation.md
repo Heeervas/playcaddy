@@ -15,7 +15,10 @@ Sole authority for executable validation commands, smoke checks, and performance
 
 ### `G-BLOOD-CHECK` (Blood compile, typecheck & test — status: `verified`)
 - Windows (`pc-alberto`): `blood check` && `blood test`
-- Linux parallel worktrees (pure Blood packages): `~/.local/blood/blood check` && `~/.local/blood/blood test --engine vm`
+- Linux, every commit: `scripts/test.sh` (check, lint, compiled-in themes match the shipped ones, whole VM suite in parallel groups). It skips tests tagged `db_native`, `gui_native` and `plugin_native`, which need a native build.
+
+### `G-UI-PHOTO` (every UI screen, on the PC — status: `verified`)
+- `scripts/win-ui.sh shot SCENES OUTDIR`: release build on `pc-alberto`, replays the scenes offscreen on the real library, brings back the pictures with layout and contrast findings, frame times and private memory. It opens no window. Open every picture: it proves looks, not borderless, controller or sustained frame time.
 
 ### `G-SHIMS-SMOKE` (Windows C11 ABI shims — status: `verified` 42/42, 0 failed / 0 skipped)
 - Windows (`pc-alberto`, Session 1): `powershell -ExecutionPolicy Bypass -File shims/windows/build_smoke.ps1` + `smoke_shims.exe` against real `VideoMicrotrailer.mp4` and `https://api.github.com/zen`.
