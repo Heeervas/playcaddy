@@ -93,16 +93,15 @@ test('unconfirmed, 404, null or failed conversions/writes never succeed', functi
     made, denied = nil, function(method) return method == 'media.import' end
     assert(run_last().error == 'import_failed')
     denied = nil
-    custom_reply = function(method)
-        if method == 'media.import' then return '{"status_code":404}' end
+    for _, bad_reply in ipairs({'{"status_code":404}', 'null', '{"id":false}',
+        '{"id":0,"accepted":false,"imported":false}', '{"ok":true,"imported":false}'}) do
+        custom_reply = function(method)
+            if method == 'media.import' then return bad_reply end
+        end
+        assert(run_last().error == 'import_failed', bad_reply)
     end
-    assert(run_last().error == 'import_failed')
     custom_reply = function(method)
-        if method == 'media.import' then return 'null' end
-    end
-    assert(run_last().error == 'import_failed')
-    custom_reply = function(method)
-        if method == 'kv.set' then return 'null' end
+        if method == 'kv.set' then return '{"id":false}' end
     end
     assert(act('configure', {format = 'png'}).error == 'state_failed')
 end)

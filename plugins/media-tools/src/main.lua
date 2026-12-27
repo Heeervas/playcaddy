@@ -158,16 +158,28 @@ local function encode(v)
     return '{' .. table.concat(out, ',') .. '}'
 end
 
-local function write_ok(reply)
-    if type(reply) ~= 'table' or reply == null or #reply > 0 then return false end
-    if reply.error ~= nil or reply.ok == false then return false end
-    local code = reply.status_code ~= nil and reply.status_code or (type(reply.status) == 'number' and reply.status or nil)
-    if code ~= nil then
-        return type(code) == 'number' and code >= 200 and code < 300
+local function positive_id(v)
+    return (type(v) == 'number' and v > 0 and v <= 9007199254740991 and v == math.floor(v))
+        or (type(v) == 'string' and #v > 0)
+end
+
+local function write_ok(res)
+    if res == true then return true end
+    if type(res) ~= 'table' or res == null or #res > 0 then return false end
+    if res.error ~= nil or res.ok == false or res.accepted == false or res.imported == false
+        or res.saved == false or res.queued == false then
+        return false
     end
-    if reply.ok == true then return true end
-    return reply.id ~= nil or reply.media_id ~= nil or reply.handle ~= nil
-        or reply.imported == true or reply.saved == true or reply.stored == true or reply.queued == true
+    if res.status_code ~= nil and (type(res.status_code) ~= 'number' or res.status_code < 200 or res.status_code >= 300) then
+        return false
+    end
+    if type(res.status) == 'number' and (res.status < 200 or res.status >= 300) then
+        return false
+    end
+    if res.status_code ~= nil or type(res.status) == 'number' then return true end
+    return res.ok == true or res.accepted == true or res.imported == true or res.saved == true or res.queued == true
+        or positive_id(res.id) or positive_id(res.job_id) or positive_id(res.media_id)
+        or positive_id(res.game_id) or positive_id(res.handle)
 end
 
 local function rpc(method, args)
@@ -186,9 +198,11 @@ local function rpc(method, args)
 end
 
 local function rpc_write(method, args)
-    local reply = rpc(method, args)
-    if not write_ok(reply) then return nil end
-    return reply
+    local ok, raw = pcall(host_call, method, encode(args))
+    if not ok or type(raw) ~= 'string' then return nil end
+    local parsed, result = pcall(decode, raw)
+    if not parsed or not write_ok(result) then return nil end
+    return result
 end
 
 local function valid_id(id)

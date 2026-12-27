@@ -31,9 +31,9 @@ when omitted.
 | `tags` | separated by `;`, `,` or `\|`, or a JSON array |
 | `playtime_minutes` | whole minutes, sent as a baseline that never replaces sessions |
 
-**Limits:** 12 KiB and 500 rows per file, verified end-to-end inside the host's 500k-step
-and 16 MiB Lua sandbox budget. Split larger lists: importing them separately does not
-duplicate games.
+**Limits:** 8 KiB and 200 rows per file, verified end-to-end inside one persistent
+500k-step and 16 MiB Lua sandbox VM. Split larger lists: importing them separately does
+not duplicate games.
 
 ## Safety
 
@@ -53,14 +53,17 @@ counts, so "C" and "C++" stay separate. The first row wins within a list. That i
 hashes to a compact deterministic `store_game_id`, so importing an edited list updates the
 same games.
 
-Jobs handle up to 6 rows (or 200 physical lines) each and queue the next one bound to a
-byte-order-sensitive 64-bit content digest (`digest16`) of the source file, keeping
-deduplication state compactly in plugin KV rather than carrying it in job payloads. The
-final result and the settings page give the proposed, duplicate, rejected and failed
-counts. The result also names the row and reason of the first 10 rejections. If Core
-refuses a whole batch (or returns `null` / non-2xx / unconfirmed replies), the job fails
-without moving on, so a retry repeats it with the same compact idempotency keys. A
-malformed file stops there and keeps the rows already accepted.
+Jobs handle up to 20 rows (or 200 scanned records) each, persist a coherent resumable
+checkpoint (`offset`, counters, and compact `seen` digest set) in plugin KV before
+queueing the next page, and bind continuations to a byte-order-sensitive 64-bit content
+digest (`digest16`) of the source file. If a continuation enqueue fails, retrying the job
+resumes from the persisted checkpoint without double-counting already-committed rows, and
+the checkpoint is cleared only after the final summary is saved. The final result and the
+settings page give the proposed, duplicate, rejected and failed counts. The result also
+names the row and reason of the first 10 rejections. If Core refuses a whole batch (or
+returns `null`, non-2xx, or contradictory/unconfirmed replies), the job fails without
+moving on, so a retry repeats it with the same compact idempotency keys. A malformed file
+stops there and keeps the rows already accepted.
 
 ## Tests
 

@@ -4,6 +4,8 @@ local PLUGIN = 'simple-game-import'
 local MAX_JSON = 131072
 local null = {}
 local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+local valid_escapes = { ['\\"'] = '"', ['\\\\'] = '\\', ['\\/'] = '/', ['\\b'] = '\b',
+    ['\\f'] = '\f', ['\\n'] = '\n', ['\\r'] = '\r', ['\\t'] = '\t' }
 
 local function utf8(n)
     local function tail(x) return 128 + math.floor(x) % 64 end
@@ -19,13 +21,20 @@ local function simple_escape(c) return assert(escapes[c]) end
 -- The VM charges about 9 steps per byte for a set like ["\\%c] but 1 for a plain
 -- find. `mark` remembers the next backslash, so no byte is searched for it twice.
 local function decode_at(s, pos, mark)
-    local find, sub = string.find, string.sub
-    mark = mark or {slash = 0}
+    local find, sub, byte = string.find, string.sub, string.byte
+    mark = mark or {slash = 0, ctrl = 0}
     local function peek()
         local c = sub(s, pos, pos)
         if c > ' ' then return c end
         pos = find(s, '[^ \r\n\t]', pos) or #s + 1
         return sub(s, pos, pos)
+    end
+    local function check_ctrl(start, stop)
+        if mark.ctrl < start then mark.ctrl = find(s, '%c', start) or math.huge end
+        while mark.ctrl < stop do
+            assert(byte(s, mark.ctrl) >= 32)
+            mark.ctrl = find(s, '%c', mark.ctrl + 1) or math.huge
+        end
     end
     local function hex()
         local h = s:match('^%x%x%x%x', pos)
@@ -50,7 +59,7 @@ local function decode_at(s, pos, mark)
         while true do
             if not quote then quote = assert(find(s, '"', from, true)) end
             local first = quote
-            while first > from and sub(s, first - 1, first - 1) == '\\' do first = first - 1 end
+            while first > from and byte(s, first - 1) == 92 do first = first - 1 end
             if (quote - first) % 2 == 0 then return quote end
             quote = assert(find(s, '"', quote + 1, true))
         end
@@ -60,10 +69,19 @@ local function decode_at(s, pos, mark)
         if mark.slash < start then mark.slash = find(s, '\\', start, true) or math.huge end
         local stop = find(s, '"', start, true)
         if stop and stop < mark.slash then
+            check_ctrl(start, stop)
             pos = stop + 1
             return sub(s, start, stop - 1)
         end
         stop = closing_quote(start, stop)
+        check_ctrl(start, stop)
+        local text = sub(s, start, stop - 1)
+        if not find(text, '\\u', 1, true) then
+            pos = stop + 1
+            local out, hits = text:gsub('\\.', valid_escapes)
+            assert(#text - #out == hits)
+            return out
+        end
         local parts, n = {}, 0
         pos = start
         local slash = mark.slash
@@ -166,16 +184,28 @@ local function encode(v)
     return '{' .. table.concat(out, ',') .. '}'
 end
 
-local function write_ok(reply)
-    if type(reply) ~= 'table' or reply == null or #reply > 0 then return false end
-    if reply.error ~= nil or reply.ok == false then return false end
-    local code = reply.status_code ~= nil and reply.status_code or (type(reply.status) == 'number' and reply.status or nil)
-    if code ~= nil then
-        return type(code) == 'number' and code >= 200 and code < 300
+local function positive_id(v)
+    return (type(v) == 'number' and v > 0 and v <= 9007199254740991 and v == math.floor(v))
+        or (type(v) == 'string' and #v > 0)
+end
+
+local function write_ok(res)
+    if res == true then return true end
+    if type(res) ~= 'table' or res == null or #res > 0 then return false end
+    if res.error ~= nil or res.ok == false or res.accepted == false or res.imported == false
+        or res.saved == false or res.queued == false then
+        return false
     end
-    if reply.ok == true then return true end
-    return reply.id ~= nil or reply.game_id ~= nil or reply.accepted == true
-        or reply.saved == true or reply.stored == true or reply.queued == true
+    if res.status_code ~= nil and (type(res.status_code) ~= 'number' or res.status_code < 200 or res.status_code >= 300) then
+        return false
+    end
+    if type(res.status) == 'number' and (res.status < 200 or res.status >= 300) then
+        return false
+    end
+    if res.status_code ~= nil or type(res.status) == 'number' then return true end
+    return res.ok == true or res.accepted == true or res.imported == true or res.saved == true or res.queued == true
+        or positive_id(res.id) or positive_id(res.job_id) or positive_id(res.media_id)
+        or positive_id(res.game_id) or positive_id(res.handle)
 end
 
 local function rpc(method, args)
@@ -194,9 +224,11 @@ local function rpc(method, args)
 end
 
 local function rpc_write(method, args)
-    local reply = rpc(method, args)
-    if not write_ok(reply) then return nil end
-    return reply
+    local ok, raw = pcall(host_call, method, encode(args))
+    if not ok or type(raw) ~= 'string' then return nil end
+    local parsed, result = pcall(decode, raw)
+    if not parsed or not write_ok(result) then return nil end
+    return result
 end
 
 local function valid_id(id)
@@ -289,8 +321,9 @@ function shutdown() return '{"ok":true}' end
 function library_sync() return 'null' end
 function metadata_resolve() return 'null' end
 
--- Sized so that a full page of the largest list stays inside the step budget.
-local PAGE, MAX_SCAN, MAX_INLINE, MAX_FILE, MAX_ROWS, MAX_NOTES = 6, 200, 8192, 12288, 500, 10
+-- Sized so that every full multi-page import stays inside the 500k-step and
+-- 16 MiB persistent-VM sandbox limits (at most 10 pages per import).
+local PAGE, MAX_SCAN, MAX_INLINE, MAX_FILE, MAX_ROWS, MAX_NOTES = 20, 200, 8192, 8192, 200, 10
 local extensions = {csv = 'csv', tsv = 'csv', txt = 'lines', ndjson = 'lines', jsonl = 'lines', json = 'json'}
 local columns = {title = 'title', name = 'title', platform = 'platform', source = 'source',
     install_dir = 'install_dir', install_directory = 'install_dir', executable = 'executable', exe = 'executable',
@@ -326,7 +359,7 @@ local function trim(s)
 end
 
 local function skip_ws(s, pos)
-    return s:find('[^ \r\n\t]', pos) or #s + 1
+    return s:find('%S', pos) or #s + 1
 end
 
 local function is_reserved_device(part)
@@ -342,7 +375,14 @@ local function is_reserved_device(part)
     local stem = dot and base:sub(1, dot - 1) or base
     stem = trim(stem)
     if reserved_devices[stem] then return true end
-    return stem:match('^com[0-9]$') ~= nil or stem:match('^lpt[0-9]$') ~= nil
+    local prefix = stem:sub(1, 3)
+    if prefix == 'com' or prefix == 'lpt' then
+        local rest = stem:sub(4)
+        if rest:match('^[0-9]$') or rest == '\194\185' or rest == '\194\178' or rest == '\194\179' then
+            return true
+        end
+    end
+    return false
 end
 
 -- Absent and blank fields are both nil. Anything but clean text is refused.
@@ -536,8 +576,11 @@ end
 local function open_csv(s, start)
     local map, first, delimiter, width = csv_header(s, start)
     if not map then return nil, first end
+    local find = string.find
     return function(pos)
-        local fields, after = csv_record(s, pos, delimiter)
+        local nxt = find(s, '[^\r\n]', pos)
+        if not nxt then return false, #s + 1 end
+        local fields, after = csv_record(s, nxt, delimiter)
         if not fields then return nil, nil, 'malformed_csv' end
         if #fields == 1 and trim(fields[1]) == '' then return false, after end
         if #fields > width then return nil, after, 'extra_columns' end
@@ -549,26 +592,17 @@ end
 
 local function open_lines(s, start)
     local find, sub, byte = string.find, string.sub, string.byte
-    local has_cr = find(s, '\r', start, true) ~= nil
     return function(pos)
-        local b = byte(s, pos)
-        if b == 10 then return false, pos + 1 end
-        if b == 13 then return false, pos + (byte(s, pos + 1) == 10 and 2 or 1) end
-        local stop = find(s, '\n', pos, true)
+        pos = find(s, '%S', pos)
+        if not pos then return false, #s + 1 end
+        local stop = find(s, '[\r\n]', pos)
         local line_end, next_pos
         if stop then
-            next_pos = stop + 1
-            line_end = (has_cr and stop > pos and byte(s, stop - 1) == 13) and (stop - 2) or (stop - 1)
+            line_end = stop - 1
+            next_pos = stop + ((byte(s, stop) == 13 and byte(s, stop + 1) == 10) and 2 or 1)
         else
             line_end = #s
             next_pos = #s + 1
-        end
-        if has_cr then
-            local cr = find(s, '\r', pos, true)
-            if cr and cr <= line_end then
-                line_end = cr - 1
-                next_pos = cr + (byte(s, cr + 1) == 10 and 2 or 1)
-            end
         end
         local line = trim(sub(s, pos, line_end))
         if line == '' then return false, next_pos end
@@ -584,7 +618,7 @@ local function open_json(s, start)
     if s:sub(open, open) ~= '[' then return nil, 'expected_json_array' end
     local first = skip_ws(s, open + 1)
     if first > #s then return nil, 'malformed_json' end
-    local mark = {slash = 0}
+    local mark = {slash = 0, ctrl = 0}
     return function(pos)
         pos = skip_ws(s, pos)
         if pos > #s then return nil, nil, 'malformed_json' end
@@ -693,15 +727,16 @@ function action_invoke(raw)
     return encode({ok = true, queued = true})
 end
 
-local function finish(state, job, reason, seen_key, seen_rec)
-    if seen_key and seen_rec and seen_rec.hashes ~= nil then
-        save(seen_key, {}, seen_rec)
-    end
+local function finish(state, job, reason, ckpt_key, ckpt)
     local previous = load('last_import')
     local summary = {status = reason or 'done'}
     for _, name in ipairs(counters) do summary[name] = state[name] end
     local saved = previous ~= nil and save('last_import', summary, previous) ~= nil
     if not saved and not reason then reason = 'state_failed' end
+    -- Clear the resumable checkpoint ONLY AFTER final summary kv.set succeeds.
+    if saved and ckpt_key and ckpt and ckpt.offset ~= nil then
+        save(ckpt_key, {}, ckpt)
+    end
     progress(job, nil, 100, reason or (state.failed > 0 and 'partial') or 'imported')
     summary.ok = reason == nil and state.failed == 0
     summary.error = reason or (state.failed > 0 and 'proposal_failed') or nil
@@ -718,20 +753,37 @@ local function import_page(p, job)
     if state.offset ~= nil and (state.size ~= #source or state.digest ~= digest) then
         return finish(state, job, 'file_changed')
     end
-    local seen_key = 'seen:' .. digest16(state.request)
-    local seen_rec = load(seen_key)
-    if not seen_rec then return failure('state_failed') end
-    local seen_blob = '|'
-    if state.offset ~= nil then
-        if type(seen_rec.hashes) == 'string' then
-            seen_blob = seen_rec.hashes
-        elseif state.proposed > 0 then
-            return finish(state, job, 'state_failed', seen_key, seen_rec)
-        end
-    end
+    local ckpt_key = 'ckpt:' .. digest16(state.request)
+    local ckpt = load(ckpt_key)
+    if not ckpt then return failure('state_failed') end
     local read, first = openers[state.format](source, source:sub(1, 3) == '\239\187\191' and 4 or 1)
-    if not read then return finish(state, job, first, seen_key, seen_rec) end
-    local pos, handled, scanned, accepted, failed = state.offset or first, 0, 0, 0, 0
+    if not read then return finish(state, job, first, ckpt_key, ckpt) end
+    local pos, seen_blob = state.offset or first, '|'
+    if ckpt.offset ~= nil then
+        if ckpt.size ~= #source or ckpt.digest ~= digest then
+            return finish(state, job, 'file_changed', ckpt_key, ckpt)
+        end
+        if state.offset == nil or state.offset < ckpt.offset then
+            -- Retry after a failed continuation enqueue: resume cleanly from the
+            -- persisted checkpoint without re-reading or double-counting rows.
+            pos = ckpt.offset
+            for _, name in ipairs(counters) do state[name] = ckpt[name] or 0 end
+            state.notes = {}
+            if type(ckpt.notes) == 'table' then
+                for i, note in ipairs(ckpt.notes) do state.notes[i] = note end
+            end
+            seen_blob = type(ckpt.seen) == 'string' and ckpt.seen or '|'
+        elseif state.offset == ckpt.offset then
+            seen_blob = type(ckpt.seen) == 'string' and ckpt.seen or '|'
+        else
+            if state.proposed > 0 then
+                return finish(state, job, 'state_failed', ckpt_key, ckpt)
+            end
+        end
+    elseif state.offset ~= nil and state.proposed > 0 then
+        return finish(state, job, 'state_failed', ckpt_key, ckpt)
+    end
+    local handled, scanned, accepted, failed = 0, 0, 0, 0
     local function reject(reason)
         state.rejected = state.rejected + 1
         if #state.notes < MAX_NOTES then state.notes[#state.notes + 1] = 'row ' .. encode(state.rows) .. ': ' .. reason end
@@ -741,7 +793,7 @@ local function import_page(p, job)
         scanned = scanned + 1
         if row ~= false then
             handled, state.rows = handled + 1, state.rows + 1
-            if state.rows > MAX_ROWS then return finish(state, job, 'too_many_rows', seen_key, seen_rec) end
+            if state.rows > MAX_ROWS then return finish(state, job, 'too_many_rows', ckpt_key, ckpt) end
             local game, reason
             if not broken then game, reason = normalize(row) end
             if not game then
@@ -754,7 +806,7 @@ local function import_page(p, job)
             else
                 failed, state.failed = failed + 1, state.failed + 1
             end
-            if not after then return finish(state, job, broken, seen_key, seen_rec) end
+            if not after then return finish(state, job, broken, ckpt_key, ckpt) end
         end
         pos = after
     end
@@ -764,11 +816,14 @@ local function import_page(p, job)
         progress(job, nil, 100, 'proposal_failed')
         return failure('proposal_failed')
     end
-    if pos > #source then return finish(state, job, nil, seen_key, seen_rec) end
-    if accepted > 0 or (state.offset == nil and seen_rec.hashes ~= nil) then
-        if not save(seen_key, {hashes = seen_blob}, seen_rec) then
-            return failure('state_failed')
-        end
+    if pos > #source then return finish(state, job, nil, ckpt_key, ckpt) end
+    -- Persist coherent checkpoint BEFORE enqueuing continuation so a retry
+    -- after enqueue failure resumes at `pos` with exact counts and dedup state.
+    local next_ckpt = {offset = pos, size = #source, digest = digest,
+        notes = state.notes[1] and state.notes or nil, seen = seen_blob}
+    for _, name in ipairs(counters) do next_ckpt[name] = state[name] end
+    if not save(ckpt_key, next_ckpt, ckpt) then
+        return failure('state_failed')
     end
     state.offset, state.size, state.digest = pos, #source, digest
     if not state.notes[1] then state.notes = nil end

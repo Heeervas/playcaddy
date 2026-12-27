@@ -158,16 +158,28 @@ local function encode(v)
     return '{' .. table.concat(out, ',') .. '}'
 end
 
-local function write_ok(reply)
-    if type(reply) ~= 'table' or reply == null or #reply > 0 then return false end
-    if reply.error ~= nil or reply.ok == false then return false end
-    local code = reply.status_code ~= nil and reply.status_code or (type(reply.status) == 'number' and reply.status or nil)
-    if code ~= nil then
-        return type(code) == 'number' and code >= 200 and code < 300
+local function positive_id(v)
+    return (type(v) == 'number' and v > 0 and v <= 9007199254740991 and v == math.floor(v))
+        or (type(v) == 'string' and #v > 0)
+end
+
+local function write_ok(res)
+    if res == true then return true end
+    if type(res) ~= 'table' or res == null or #res > 0 then return false end
+    if res.error ~= nil or res.ok == false or res.accepted == false or res.imported == false
+        or res.saved == false or res.queued == false then
+        return false
     end
-    if reply.ok == true then return true end
-    return reply.id ~= nil or reply.media_id ~= nil or reply.handle ~= nil
-        or reply.imported == true or reply.saved == true or reply.stored == true or reply.queued == true
+    if res.status_code ~= nil and (type(res.status_code) ~= 'number' or res.status_code < 200 or res.status_code >= 300) then
+        return false
+    end
+    if type(res.status) == 'number' and (res.status < 200 or res.status >= 300) then
+        return false
+    end
+    if res.status_code ~= nil or type(res.status) == 'number' then return true end
+    return res.ok == true or res.accepted == true or res.imported == true or res.saved == true or res.queued == true
+        or positive_id(res.id) or positive_id(res.job_id) or positive_id(res.media_id)
+        or positive_id(res.game_id) or positive_id(res.handle)
 end
 
 local function rpc(method, args)
@@ -186,9 +198,11 @@ local function rpc(method, args)
 end
 
 local function rpc_write(method, args)
-    local reply = rpc(method, args)
-    if not write_ok(reply) then return nil end
-    return reply
+    local ok, raw = pcall(host_call, method, encode(args))
+    if not ok or type(raw) ~= 'string' then return nil end
+    local parsed, result = pcall(decode, raw)
+    if not parsed or not write_ok(result) then return nil end
+    return result
 end
 
 local function valid_id(id)
@@ -274,7 +288,14 @@ local function is_reserved_device(name)
     while s_end > 0 and stem:byte(s_end) == 32 do s_end = s_end - 1 end
     stem = stem:sub(1, s_end)
     if reserved_devices[stem] then return true end
-    return stem:match('^com[0-9]$') ~= nil or stem:match('^lpt[0-9]$') ~= nil
+    local prefix = stem:sub(1, 3)
+    if prefix == 'com' or prefix == 'lpt' then
+        local rest = stem:sub(4)
+        if rest:match('^[0-9]$') or rest == '\194\185' or rest == '\194\178' or rest == '\194\179' then
+            return true
+        end
+    end
+    return false
 end
 
 -- One plain Windows-safe file name: no separators, traversal, streams, wildcards,
@@ -503,13 +524,22 @@ local function scan_page(p, job)
         return encode({ok = true, continued = true, after = page.after})
     end
     local last = load('last_scan')
-    -- A newer scan owns the summary now.
-    if last and last.rev == p.run then
-        save('last_scan', {status = 'done', games = page.games, found = page.found, failed = page.failed,
-            skipped = page.skipped}, last)
+    if not last then
+        progress(job, nil, 100, 'state_failed')
+        return failure('state_failed')
     end
-    progress(job, nil, 100, page.failed > 0 and 'import_failed' or 'indexed')
-    page.ok, page.run, page.after = page.failed == 0, nil, nil
+    local scan_ok = page.failed == 0
+    -- A newer scan owns the summary now.
+    if last.rev == p.run then
+        local summary = {status = scan_ok and 'done' or 'failed', error = (not scan_ok) and 'scan_failed' or nil,
+            games = page.games, found = page.found, failed = page.failed, skipped = page.skipped}
+        if not save('last_scan', summary, last) then
+            progress(job, nil, 100, 'state_failed')
+            return failure('state_failed')
+        end
+    end
+    progress(job, nil, 100, scan_ok and 'indexed' or 'scan_failed')
+    page.ok, page.run, page.after = scan_ok, nil, nil
     if not page.ok then page.error = 'scan_failed' end
     return encode(page)
 end

@@ -158,16 +158,28 @@ local function encode(v)
     return '{' .. table.concat(out, ',') .. '}'
 end
 
-local function write_ok(reply)
-    if type(reply) ~= 'table' or reply == null or #reply > 0 then return false end
-    if reply.error ~= nil or reply.ok == false then return false end
-    local code = reply.status_code ~= nil and reply.status_code or (type(reply.status) == 'number' and reply.status or nil)
-    if code ~= nil then
-        return type(code) == 'number' and code >= 200 and code < 300
+local function positive_id(v)
+    return (type(v) == 'number' and v > 0 and v <= 9007199254740991 and v == math.floor(v))
+        or (type(v) == 'string' and #v > 0)
+end
+
+local function write_ok(res)
+    if res == true then return true end
+    if type(res) ~= 'table' or res == null or #res > 0 then return false end
+    if res.error ~= nil or res.ok == false or res.accepted == false or res.imported == false
+        or res.saved == false or res.queued == false then
+        return false
     end
-    if reply.ok == true then return true end
-    return reply.id ~= nil or reply.media_id ~= nil or reply.handle ~= nil
-        or reply.imported == true or reply.saved == true or reply.stored == true or reply.queued == true
+    if res.status_code ~= nil and (type(res.status_code) ~= 'number' or res.status_code < 200 or res.status_code >= 300) then
+        return false
+    end
+    if type(res.status) == 'number' and (res.status < 200 or res.status >= 300) then
+        return false
+    end
+    if res.status_code ~= nil or type(res.status) == 'number' then return true end
+    return res.ok == true or res.accepted == true or res.imported == true or res.saved == true or res.queued == true
+        or positive_id(res.id) or positive_id(res.job_id) or positive_id(res.media_id)
+        or positive_id(res.game_id) or positive_id(res.handle)
 end
 
 local function rpc(method, args)
@@ -186,9 +198,11 @@ local function rpc(method, args)
 end
 
 local function rpc_write(method, args)
-    local reply = rpc(method, args)
-    if not write_ok(reply) then return nil end
-    return reply
+    local ok, raw = pcall(host_call, method, encode(args))
+    if not ok or type(raw) ~= 'string' then return nil end
+    local parsed, result = pcall(decode, raw)
+    if not parsed or not write_ok(result) then return nil end
+    return result
 end
 
 local function valid_id(id)
@@ -390,38 +404,53 @@ local function library_game(id)
     return nil, true
 end
 
--- Require verified steam / steam-library provenance and reject conflicting
--- identities before any network call.
+-- Inspect ALL source and Steam ID fields across outer and nested game objects.
+-- Reject any non-Steam source or conflicting IDs before touching network or queue.
+local function extract_provenance(p)
+    local pg = type(p.game) == 'table' and p.game or nil
+    local sources = {p.primary_source, p.source, pg and pg.primary_source or nil, pg and pg.source or nil}
+    local source
+    for i = 1, 4 do
+        local s = sources[i]
+        if s ~= nil then
+            if type(s) ~= 'string' or not is_steam_source(s) then return nil, nil, nil, 'not_steam' end
+            source = source or s
+        end
+    end
+    local raw_ids = {p.steam_appid, p.store_game_id, pg and pg.steam_appid or nil, pg and pg.store_game_id or nil}
+    local steam_id, store_id, app
+    for i = 1, 4 do
+        local raw = raw_ids[i]
+        if raw ~= nil then
+            local id = app_id(raw)
+            if not id then return nil, nil, nil, 'conflicting_identity' end
+            if app and app ~= id then return nil, nil, nil, 'conflicting_identity' end
+            app = id
+            if i == 1 or i == 3 then steam_id = id else store_id = id end
+        end
+    end
+    return source, steam_id, store_id, nil
+end
+
+-- Require authoritative Core confirmation + verified steam / steam-library
+-- provenance before any network call. Fail closed when games.query fails or
+-- returns empty/null.
 local function verify_steam_game(p, id)
-    local pg = type(p.game) == 'table' and p.game or p
-    local p_source = pg.primary_source or pg.source or p.primary_source or p.source
-    if p_source ~= nil and not is_steam_source(p_source) then return nil, 'not_steam' end
-    local p_steam = app_id(pg.steam_appid or p.steam_appid)
-    local p_store = app_id(pg.store_game_id or p.store_game_id)
-    if p_steam and p_store and p_steam ~= p_store then return nil, 'conflicting_identity' end
+    local _, p_steam, p_store, p_bad = extract_provenance(p)
+    if p_bad then return nil, p_bad end
     local p_app = p_steam or p_store
 
     local game, query_ok = library_game(id)
-    if not query_ok then
-        if is_steam_source(p_source) then
-            return p_app, nil, pg.name or pg.title or p.title or p.name
-        end
-        return nil, 'query_failed'
-    end
-    if game then
-        local g_source = game.primary_source or game.source
-        if not is_steam_source(g_source) then return nil, 'not_steam' end
-        local g_steam = app_id(game.steam_appid)
-        local g_store = app_id(game.store_game_id)
-        if g_steam and g_store and g_steam ~= g_store then return nil, 'conflicting_identity' end
-        local g_app = g_steam or g_store
-        if p_app and g_app and p_app ~= g_app then return nil, 'conflicting_identity' end
-        return g_app or p_app, nil, game.name or pg.name or pg.title or p.title or p.name
-    end
-    if is_steam_source(p_source) then
-        return p_app, nil, pg.name or pg.title or p.title or p.name
-    end
-    return nil, 'not_steam'
+    if not query_ok then return nil, 'query_failed' end
+    if not game then return nil, 'game_not_found' end
+
+    local g_source, g_steam, g_store, g_bad = extract_provenance(game)
+    if g_bad then return nil, g_bad end
+    if not is_steam_source(g_source) then return nil, 'not_steam' end
+    local g_app = g_steam or g_store
+    if p_app and g_app and p_app ~= g_app then return nil, 'conflicting_identity' end
+    local pg = type(p.game) == 'table' and p.game or p
+    return g_app or p_app, nil, game.name or pg.name or pg.title or p.title or p.name
 end
 
 -- Only used for verified Steam games missing a store_game_id/steam_appid.
@@ -454,15 +483,28 @@ local function resolve_app(p, id, cached, now_s)
     return app, reason, wait, title
 end
 
+local function is_json_array(t)
+    if type(t) ~= 'table' or t == null then return false end
+    local count = 0
+    for k in pairs(t) do
+        if type(k) ~= 'number' or k < 1 or k % 1 ~= 0 then return false end
+        count = count + 1
+    end
+    return count == #t
+end
+
 local function find_movie(now_s, app)
     local reply, reason, wait = http_json(now_s, STORE .. 'appdetails?appids=' .. app .. '&filters=movies')
     if not reply then return nil, reason, wait end
     local entry = reply[app]
     if type(entry) ~= 'table' or type(entry.success) ~= 'boolean' then return nil, 'invalid_response' end
     if entry.success == false then return nil, 'not_found' end
-    if type(entry.data) ~= 'table' then return nil, 'invalid_response' end
+    if type(entry.data) ~= 'table' or entry.data == null then return nil, 'invalid_response' end
+    local list = entry.data.movies
+    if list == nil then return nil, 'no_trailers' end
+    if not is_json_array(list) then return nil, 'invalid_response' end
     local first
-    for _, movie in ipairs(type(entry.data.movies) == 'table' and entry.data.movies or {}) do
+    for _, movie in ipairs(list) do
         if type(movie) == 'table' and valid_id(movie.id) then
             if movie.highlight == true then return movie end
             first = first or movie
@@ -503,9 +545,9 @@ local function import(id, role, movie, urls, height)
                 local status = reply.status_code ~= nil and reply.status_code or reply.status
                 local reason = transient(status)
                 if reason then return nil, reason end
-                if write_ok(reply) then
-                    return format == 'm3u8' and 'hls' or 'mp4'
-                end
+            end
+            if parsed and write_ok(reply) then
+                return format == 'm3u8' and 'hls' or 'mp4'
             end
         end
     end
@@ -583,12 +625,9 @@ end
 local function schedule(p, force)
     local id = game_id(p)
     if not id then return failure('invalid_game') end
+    local source, s_app, st_id, bad = extract_provenance(p)
+    if bad then return failure(bad) end
     local game = type(p.game) == 'table' and p.game or p
-    local source = game.primary_source or game.source or p.primary_source or p.source
-    if source ~= nil and not is_steam_source(source) then return failure('not_steam') end
-    local s_app = app_id(game.steam_appid or p.steam_appid)
-    local st_id = app_id(game.store_game_id or p.store_game_id)
-    if s_app and st_id and s_app ~= st_id then return failure('conflicting_identity') end
     local title = game.name or game.title or p.title or p.name
     local job = {game_id = id, force = force, primary_source = source, steam_appid = s_app, store_game_id = st_id,
         title = type(title) == 'string' and title or nil}

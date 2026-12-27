@@ -88,19 +88,26 @@ test('refused, 404 or null media.import replies are never marked imported', func
     local result = scan()
     assert(not result.ok and result.error == 'import_failed' and result.failed == 5)
     denied = nil
-    custom_reply = function(method)
-        if method == 'media.import' then return '{"status_code":404}' end
+    for _, bad_reply in ipairs({'{"status_code":404}', 'null'}) do
+        custom_reply = function(method)
+            if method == 'media.import' then return bad_reply end
+        end
+        result = scan()
+        assert(not result.ok and result.error == 'import_failed' and result.failed == 5 and result.imported == 0, bad_reply)
+        for _, f in ipairs(store['index:7'].files) do assert(f.imported == false) end
     end
-    result = scan()
-    assert(not result.ok and result.error == 'import_failed' and result.failed == 5 and result.imported == 0)
-    for _, f in ipairs(store['index:7'].files) do assert(f.imported == false) end
-    custom_reply = function(method)
-        if method == 'media.import' then return 'null' end
-    end
-    result = scan()
-    assert(not result.ok and result.error == 'import_failed' and result.failed == 5 and result.imported == 0)
     custom_reply = nil
     assert(scan().imported == 5)
+end)
+
+test('contradictory write replies (id=false, accepted=false, imported=false) are rejected', function()
+    for _, bad_reply in ipairs({'{"id":false}', '{"id":0,"accepted":false,"imported":false}', '{"ok":true,"imported":false}'}) do
+        custom_reply = function(method)
+            if method == 'media.import' then return bad_reply end
+        end
+        local result = scan()
+        assert(not result.ok and result.error == 'import_failed' and result.failed == 5 and result.imported == 0, bad_reply)
+    end
 end)
 
 test('an unreadable or partial folder never erases the index', function()
@@ -136,6 +143,8 @@ test('reparse/symlink Music Files, non-dir Music Files, shell chars and reserved
         {"name":"aux.mp3","size":8,"modified":1},{"name":"nul.png","size":8,"modified":1},
         {"name":"CON.mp3","size":8,"modified":1},{"name":"COM1.ogg","size":8,"modified":1},
         {"name":"LPT9.flac","size":8,"modified":1},{"name":"conin$.mp3","size":8,"modified":1},
+        {"name":"COM¹.ogg","size":8,"modified":1},{"name":"LPT².flac","size":8,"modified":1},
+        {"name":"LPT³.mp3","size":8,"modified":1},
         {"name":"track&calc.mp3","size":8,"modified":1},{"name":"bad;name.mp3","size":8,"modified":1},
         {"name":"a`b.mp3","size":8,"modified":1},{"name":"a^b.wav","size":8,"modified":1},
         {"name":"a..b.mp3","size":8,"modified":1},{"name":"good.mp3","size":8,"modified":1}]}]=]
@@ -172,6 +181,16 @@ test('a library scan pages forward, records failed enqueue, and distinguishes fa
     library_sync('{}')
     local fail_res = decode(job_run(encode(queue[#queue])))
     assert(not fail_res.ok and fail_res.skipped == 1 and fail_res.failed == 1 and fail_res.games == 0)
+    assert(store.last_scan.status == 'failed')
+    local failed_ui = decode(ui_resolve('{"slot":"settings.extra-metadata"}')).payload.rows[3].value
+    assert(failed_ui:find('Failed', 1, true))
+    -- Final last_scan kv.set failure must fail scan_page cleanly.
+    library = function() return '{"games":[],"has_more":false}' end
+    library_sync('{}')
+    custom_reply = function(method, p)
+        if method == 'kv.set' and p.key == 'last_scan' then return '{"id":false}' end
+    end
+    assert(decode(job_run(encode(queue[#queue]))).error == 'state_failed')
     custom_reply = nil
     -- Split large page and unordered page check.
     library = function() return '{"games":[{"id":1,"legacy_guid":"' .. GAME .. '"},{"id":2,"legacy_guid":"' .. GAME .. '"}],"has_more":false}' end

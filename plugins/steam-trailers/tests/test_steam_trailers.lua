@@ -151,23 +151,34 @@ test('outer now_s is preserved, download 429s double backoff, and partial 429 pr
     assert(ok_res.ok and ok_res.status == 'imported' and store.backoff.attempts == nil)
 end)
 
-test('failed, 404, null media.import and malformed Steam replies are never cached as answers', function()
+test('failed, 404 and null media.import replies are never cached', function()
     refuse = function() error('denied') end
     assert(run().error == 'import_failed' and store['game:7'] == nil)
-    refuse = function() return '{"status_code":404}' end
-    assert(run().error == 'import_failed' and store['game:7'] == nil)
-    refuse = function() return 'null' end
-    assert(run().error == 'import_failed' and store['game:7'] == nil)
+    for _, bad_reply in ipairs({'{"status_code":404}', 'null'}) do
+        refuse = function() return bad_reply end
+        assert(run().error == 'import_failed' and store['game:7'] == nil, bad_reply)
+    end
+end)
+
+test('contradictory media.import and kv.set write replies are rejected and never cached', function()
+    for _, bad_reply in ipairs({'{"id":false}', '{"id":0,"accepted":false,"imported":false}', '{"ok":true,"imported":false}'}) do
+        refuse = function() return bad_reply end
+        assert(run().error == 'import_failed' and store['game:7'] == nil, bad_reply)
+    end
     refuse = nil
-    kv_reply = function() return 'null' end
+    kv_reply = function() return '{"id":false}' end
     assert(decode(action_invoke('{"action":"steam-trailers.configure","quality":"max"}')).error == 'state_failed')
-    kv_reply = nil
+end)
+
+test('malformed Steam replies and non-array data.movies are never cached as answers', function()
     for _, reply in ipairs({
         '{"status_code":200,"body":"null"}',
         '{"status_code":200,"body":"<html>"}',
         '{}',
         respond('{"620":{}}'),
         respond('{"620":{"success":true}}'),
+        respond('{"620":{"success":true,"data":{"movies":"bad"}}}'),
+        respond('{"620":{"success":true,"data":{"movies":{"id":77}}}}'),
     }) do
         http = function() return reply end
         local res = run()
@@ -195,6 +206,16 @@ test('strict Steam provenance rejects non-Steam and conflicting identities witho
     library = '{"games":[{"id":7,"name":"Portal 2","primary_source":"steam","store_game_id":"620"}]}'
     assert(decode(action_invoke('{"action":"steam-trailers.fetch","game_id":7,"primary_source":"gog","steam_appid":620}')).error == 'not_steam')
     assert(run({primary_source = 'gog', steam_appid = 620}).error == 'not_steam' and not calls['http.request'])
+    -- Conflicting outer primary_source vs nested game.primary_source MUST be rejected!
+    assert(decode(action_invoke('{"action":"steam-trailers.fetch","game_id":7,"primary_source":"gog","game":{"id":7,"primary_source":"steam","store_game_id":"620"}}')).error == 'not_steam')
+    assert(run({primary_source = 'gog', game = {id = 7, primary_source = 'steam', store_game_id = '620'}}).error == 'not_steam' and not calls['http.request'])
+    -- Fail closed when games.query returns null, empty, or fails (never fall through to Steam HTTP/media.import)!
+    for _, bad_lib in ipairs({'null', '{"games":[]}', '{"error":"db_down"}'}) do
+        library = bad_lib
+        local r = run({primary_source = 'steam', store_game_id = '620', title = 'Portal 2'})
+        assert(not r.ok and not calls['http.request'] and not calls['media.import'], bad_lib)
+    end
+    library = '{"games":[{"id":7,"name":"Portal 2","primary_source":"steam","store_game_id":"620"}]}'
     -- Conflicting steam_appid vs store_game_id MUST be rejected without HTTP calls!
     assert(run({steam_appid = 730}).error == 'conflicting_identity' and not calls['http.request'])
     -- Verified steam-library game without store_game_id may resolve via title search + byte-vector body.
