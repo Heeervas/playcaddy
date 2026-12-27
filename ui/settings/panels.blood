@@ -1,7 +1,7 @@
 /// Domain-specific Settings panel models:
-/// 1. Plugins & Permissions (Lua sandboxed vs Trusted Worker full-access trust badges & inline consent)
-/// 2. Migration & Import (reconciliation.json summary, read-only Playnite validator, passive Activity Drawer intent)
-/// 3. Flow Launcher (keyword, live IPC, atomic fallback projection, !fav / !installed / HLTB toggles)
+/// 1. Plugins & Permissions (Lua sandboxed vs Trusted Worker full-access trust badges & strict inline consent)
+/// 2. Migration & Import (exact `Reconciler.cs` `playcaddy.reconciliation/1` parser, Windows-safe read-only Playnite validator, unconditional ExtensionsData deep-copy, passive Activity Drawer intent)
+/// 3. Flow Launcher (keyword, live IPC, hardened atomic fallback projection path, !fav / !installed / HLTB toggles)
 namespace playcaddy.settings
 
 // ===========================================================================
@@ -161,12 +161,16 @@ pub fn PluginsPermissionsModel.request_toggle(
 }
 
 /// Confirms explicit inline user consent for a `trusted-worker` plugin and enables it.
+/// Requires `pending_consent_confirmation` to be active for `plugin_id`; rejects stale confirmations.
 pub fn PluginsPermissionsModel.confirm_trusted_consent(
     mut model: PluginsPermissionsModel,
     plugin_id: str,
 ) -> bool {
     for i in 0..model.rows.len() {
-        if model.rows[i].id == plugin_id && model.rows[i].runtime == .TrustedWorker {
+        if model.rows[i].id == plugin_id
+            && model.rows[i].runtime == .TrustedWorker
+            && model.rows[i].pending_consent_confirmation
+        {
             model.rows[i].consent_granted = true
             model.rows[i].pending_consent_confirmation = false
             model.rows[i].enabled = true
@@ -229,99 +233,364 @@ pub fn PluginsPermissionsModel.consented_trusted_ids(model: PluginsPermissionsMo
 // 2. Migration & Import Panel Model (One-Way Read-Only Playnite Source)
 // ===========================================================================
 
-/// Parsed summary of the last Playnite `reconciliation.json` report.
+pub const RECONCILIATION_SCHEMA_V1: str = "playcaddy.reconciliation/1"
+
+/// Per-LiteDB comparison entry inside `reconciliation.json`'s `databases` object.
+@derive(Eq)
+pub struct DatabaseComparison {
+    pub name: str,
+    pub source: u64,
+    pub destination: Option<u64>,
+    pub missing_count: u64,
+    pub stale_count: u64,
+}
+
+/// `source_totals` / `destination_totals` record matching `Reconciler.cs` `GameTotals`.
+@derive(Copy, Eq)
+pub struct GameTotalsSummary {
+    pub games: u64,
+    pub installed: u64,
+    pub playtime_seconds: i64,
+}
+
+/// `media` object matching `Reconciler.cs` `MediaSummary`.
+@derive(Copy, Eq)
+pub struct MediaReconciliationSummary {
+    pub references: u64,
+    pub resolved: u64,
+    pub remote: u64,
+    pub external: u64,
+    pub missing_count: u64,
+    pub orphan_folder_count: u64,
+}
+
+/// Parsed summary matching `importer/src/Reconciliation/Reconciler.cs` (`playcaddy.reconciliation/1`).
 @derive(Eq)
 pub struct ReconciliationSummary {
-    pub source_path: str,
+    pub schema: str,
+    pub generated_at: str,
+    pub source_directory: str,
+    pub destination_directory: str,
     pub mode: MigrationMediaMode,
-    pub source_game_count: u64,
-    pub imported_game_count: u64,
-    pub guid_matched_count: u64,
-    pub guid_match_rate: f64,
-    pub installed_count: u64,
-    pub playtime_delta_s: i64,
-    pub media_resolved_count: u64,
-    pub media_missing_count: u64,
-    pub orphan_folder_count: u64,
-    pub db_tables_reconciled: u64,
-    pub completed_at: str,
+    pub dry_run: bool,
+    pub ok: bool,
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+    pub databases: Vec<DatabaseComparison>,
+    /// Match ratio in `0.0..=1.0` (`None` in dry runs).
+    pub guid_match_rate: Option<f64>,
+    pub source_totals: GameTotalsSummary,
+    pub destination_totals: Option<GameTotalsSummary>,
+    pub playtime_delta_seconds: Option<i64>,
+    pub media: MediaReconciliationSummary,
 }
 
+/// True only for a real (non-dry-run) completed migration with `ok == true`, zero errors,
+/// zero missing media, zero playtime delta, and 100% (`1.0`) GUID match rate.
 pub fn ReconciliationSummary.is_clean(rec: ReconciliationSummary) -> bool {
-    rec.source_game_count == rec.imported_game_count
-        && rec.guid_matched_count == rec.source_game_count
-        && rec.media_missing_count == 0u64
-        && rec.playtime_delta_s == 0i64
+    if !rec.ok || !rec.errors.is_empty() || rec.dry_run || rec.media.missing_count != 0u64 {
+        return false
+    }
+    let .Some(dest) = rec.destination_totals else { return false }
+    let .Some(rate) = rec.guid_match_rate else { return false }
+    let .Some(delta) = rec.playtime_delta_seconds else { return false }
+    dest.games == rec.source_totals.games
+        && dest.installed == rec.source_totals.installed
+        && delta == 0i64
+        && rate >= 1.0
 }
 
-/// Parses a `reconciliation.json` document into a typed `ReconciliationSummary`.
+/// Parses a `Reconciler.cs` `reconciliation.json` document (`playcaddy.reconciliation/1`) strictly.
+/// Rejects empty `{}`, missing required fields, wrong schema, out-of-range `guid_match_rate` (`0.0..=1.0`),
+/// and inconsistent `ok` vs `errors`.
 pub fn parse_reconciliation_json(json_text: str) -> ReconciliationSummary fails { SettingsError } {
-    let cur = std.json.Cursor.new(json_text)
-    let source_path = cur.str_or("source_path", "") catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.source_path", reason: e.format() } }
+    let root = std.json.Cursor.new(json_text)
+    let root_kind = root.kind() catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation", reason: e.format() } }
     }
-    let mode_raw = cur.str_or("mode", "hardlink") catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.mode", reason: e.format() } }
+    if root_kind != .Object {
+        fail SettingsError.InvalidJson { key: "reconciliation", reason: "expected a JSON object" }
     }
+
+    let schema = req_json_str(root, "schema")?
+    if schema != RECONCILIATION_SCHEMA_V1 {
+        fail SettingsError.InvalidValue {
+            key: "reconciliation.schema",
+            reason: "expected schema \"$RECONCILIATION_SCHEMA_V1\"",
+        }
+    }
+    let generated_at = req_json_str(root, "generated_at")?
+    if generated_at.trim().is_empty() {
+        fail SettingsError.InvalidValue { key: "reconciliation.generated_at", reason: "must not be empty" }
+    }
+    let source_directory = req_json_str(root, "source_directory")?
+    let destination_directory = req_json_str(root, "destination_directory")?
+    let mode_raw = req_json_str(root, "mode")?
     let .Some(mode) = MigrationMediaMode.parse(mode_raw) else {
         fail SettingsError.InvalidValue { key: "reconciliation.mode", reason: "expected \"hardlink\" or \"copy\"" }
     }
-    let source_games = cur.u64_or("source_game_count", 0u64) catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.source_game_count", reason: e.format() } }
-    }
-    let imported_games = cur.u64_or("imported_game_count", 0u64) catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.imported_game_count", reason: e.format() } }
-    }
-    let guid_matched = cur.u64_or("guid_matched_count", imported_games) catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.guid_matched_count", reason: e.format() } }
-    }
-    let computed_rate = if source_games == 0u64 {
-        100.0
-    } else {
-        let clamped_matched = if guid_matched > source_games { source_games } else { guid_matched }
-        (clamped_matched.to_f64() / source_games.to_f64()) * 100.0
-    }
-    let guid_match_rate = cur.f64_or("guid_match_rate", computed_rate) catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.guid_match_rate", reason: e.format() } }
-    }
-    let installed = cur.u64_or("installed_count", 0u64) catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.installed_count", reason: e.format() } }
-    }
-    let playtime_delta = cur.i64_or("playtime_delta_s", 0i64) catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.playtime_delta_s", reason: e.format() } }
-    }
-    let media_resolved = cur.u64_or("media_resolved_count", 0u64) catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.media_resolved_count", reason: e.format() } }
-    }
-    let media_missing = cur.u64_or("media_missing_count", 0u64) catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.media_missing_count", reason: e.format() } }
-    }
-    let orphan_folders = cur.u64_or("orphan_folder_count", 0u64) catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.orphan_folder_count", reason: e.format() } }
-    }
-    let db_tables = cur.u64_or("db_tables_reconciled", 17u64) catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.db_tables_reconciled", reason: e.format() } }
-    }
-    let completed_at = cur.str_or("completed_at", "") catch {
-        e => { fail SettingsError.InvalidJson { key: "reconciliation.completed_at", reason: e.format() } }
+    let dry_run = req_json_bool(root, "dry_run")?
+    let ok = req_json_bool(root, "ok")?
+    let errors = req_json_str_array(root, "errors")?
+    let warnings = req_json_str_array(root, "warnings")?
+    if ok && !errors.is_empty() {
+        fail SettingsError.InvalidValue {
+            key: "reconciliation.ok",
+            reason: "cannot report ok = true when errors is non-empty",
+        }
     }
 
+    let databases = parse_databases_object(req_json_field(root, "databases")?)?
+    let source_totals = parse_game_totals(req_json_field(root, "source_totals")?, "reconciliation.source_totals")?
+    let destination_totals = parse_opt_game_totals(root, "destination_totals", dry_run)?
+    let guid_match_rate = parse_opt_guid_match_rate(root, dry_run)?
+    let playtime_delta_seconds = parse_opt_i64_field(root, "playtime_delta_seconds")?
+    let media = parse_media_summary(req_json_field(root, "media")?)?
+
     ReconciliationSummary {
-        source_path: move source_path,
+        schema: move schema,
+        generated_at: move generated_at,
+        source_directory: move source_directory,
+        destination_directory: move destination_directory,
         mode: mode,
-        source_game_count: source_games,
-        imported_game_count: imported_games,
-        guid_matched_count: guid_matched,
-        guid_match_rate: std.f64.min(std.f64.max(guid_match_rate, 0.0), 100.0),
-        installed_count: installed,
-        playtime_delta_s: playtime_delta,
-        media_resolved_count: media_resolved,
-        media_missing_count: media_missing,
-        orphan_folder_count: orphan_folders,
-        db_tables_reconciled: db_tables,
-        completed_at: move completed_at,
+        dry_run: dry_run,
+        ok: ok,
+        errors: move errors,
+        warnings: move warnings,
+        databases: move databases,
+        guid_match_rate: guid_match_rate,
+        source_totals: source_totals,
+        destination_totals: destination_totals,
+        playtime_delta_seconds: playtime_delta_seconds,
+        media: media,
     }
 }
+
+priv fn req_json_field(cur: std.json.Cursor, key: str) -> std.json.Cursor fails { SettingsError } {
+    cur.field(key) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.$key", reason: e.format() } }
+    }
+}
+
+priv fn req_json_str(cur: std.json.Cursor, key: str) -> str fails { SettingsError } {
+    let f = req_json_field(cur, key)?
+    f.as_str() catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.$key", reason: e.format() } }
+    }
+}
+
+priv fn req_json_bool(cur: std.json.Cursor, key: str) -> bool fails { SettingsError } {
+    let f = req_json_field(cur, key)?
+    f.as_bool() catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.$key", reason: e.format() } }
+    }
+}
+
+priv fn req_json_u64(cur: std.json.Cursor, key: str, prefix: str) -> u64 fails { SettingsError } {
+    let f = cur.field(key) catch {
+        e => { fail SettingsError.InvalidJson { key: "$prefix.$key", reason: e.format() } }
+    }
+    f.as_u64() catch {
+        e => { fail SettingsError.InvalidJson { key: "$prefix.$key", reason: e.format() } }
+    }
+}
+
+priv fn req_json_i64(cur: std.json.Cursor, key: str, prefix: str) -> i64 fails { SettingsError } {
+    let f = cur.field(key) catch {
+        e => { fail SettingsError.InvalidJson { key: "$prefix.$key", reason: e.format() } }
+    }
+    f.as_i64() catch {
+        e => { fail SettingsError.InvalidJson { key: "$prefix.$key", reason: e.format() } }
+    }
+}
+
+priv fn req_json_str_array(cur: std.json.Cursor, key: str) -> Vec<str> fails { SettingsError } {
+    let arr = req_json_field(cur, key)?
+    parse_str_array(arr, "reconciliation.$key")?
+}
+
+priv fn parse_str_array(arr: std.json.Cursor, full_key: str) -> Vec<str> fails { SettingsError } {
+    let cur = arr
+    let k = cur.kind() catch {
+        e => { fail SettingsError.InvalidJson { key: full_key.clone(), reason: e.format() } }
+    }
+    if k != .Array {
+        fail SettingsError.InvalidJson { key: full_key.clone(), reason: "expected a JSON array of strings" }
+    }
+    let out: Vec<str> = []
+    while true {
+        let next = cur.next_elem() catch {
+            e => { fail SettingsError.InvalidJson { key: full_key.clone(), reason: e.format() } }
+        }
+        let .Some(elem) = next else { break }
+        let s = elem.as_str() catch {
+            e => { fail SettingsError.InvalidJson { key: full_key.clone(), reason: e.format() } }
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn parse_databases_object(obj: std.json.Cursor) -> Vec<DatabaseComparison> fails { SettingsError } {
+    let cur = obj
+    let k = cur.kind() catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.databases", reason: e.format() } }
+    }
+    if k != .Object {
+        fail SettingsError.InvalidJson { key: "reconciliation.databases", reason: "expected a JSON object" }
+    }
+    let out: Vec<DatabaseComparison> = []
+    while true {
+        let next = cur.next_field() catch {
+            e => { fail SettingsError.InvalidJson { key: "reconciliation.databases", reason: e.format() } }
+        }
+        let .Some(field) = next else { break }
+        let db_name = field.key_str() catch {
+            e => { fail SettingsError.InvalidJson { key: "reconciliation.databases", reason: e.format() } }
+        }
+        let prefix = "reconciliation.databases.$db_name"
+        let source = req_json_u64(field.value, "source", prefix)?
+        let dest_field = field.value.field("destination") catch {
+            e => { fail SettingsError.InvalidJson { key: "$prefix.destination", reason: e.format() } }
+        }
+        let dest_kind = dest_field.kind() catch {
+            e => { fail SettingsError.InvalidJson { key: "$prefix.destination", reason: e.format() } }
+        }
+        let destination: Option<u64> = if dest_kind == .Null {
+            .None
+        } else {
+            let n = dest_field.as_u64() catch {
+                e => { fail SettingsError.InvalidJson { key: "$prefix.destination", reason: e.format() } }
+            }
+            .Some(n)
+        }
+        let missing_arr = field.value.field("missing") catch {
+            e => { fail SettingsError.InvalidJson { key: "$prefix.missing", reason: e.format() } }
+        }
+        let stale_arr = field.value.field("stale") catch {
+            e => { fail SettingsError.InvalidJson { key: "$prefix.stale", reason: e.format() } }
+        }
+        let missing = parse_str_array(missing_arr, "$prefix.missing")?
+        let stale = parse_str_array(stale_arr, "$prefix.stale")?
+        out.push(DatabaseComparison {
+            name: move db_name,
+            source: source,
+            destination: destination,
+            missing_count: missing.len(),
+            stale_count: stale.len(),
+        })
+    }
+    out
+}
+
+priv fn parse_game_totals(cur: std.json.Cursor, prefix: str) -> GameTotalsSummary fails { SettingsError } {
+    let k = cur.kind() catch {
+        e => { fail SettingsError.InvalidJson { key: prefix.clone(), reason: e.format() } }
+    }
+    if k != .Object {
+        fail SettingsError.InvalidJson { key: prefix.clone(), reason: "expected a JSON object" }
+    }
+    GameTotalsSummary {
+        games: req_json_u64(cur, "games", prefix)?,
+        installed: req_json_u64(cur, "installed", prefix)?,
+        playtime_seconds: req_json_i64(cur, "playtime_seconds", prefix)?,
+    }
+}
+
+priv fn parse_opt_game_totals(
+    root: std.json.Cursor,
+    key: str,
+    dry_run: bool,
+) -> Option<GameTotalsSummary> fails { SettingsError } {
+    let opt = root.get_field(key) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.$key", reason: e.format() } }
+    }
+    let .Some(f) = opt else {
+        if dry_run { return .None }
+        fail SettingsError.InvalidJson { key: "reconciliation.$key", reason: "required for non-dry-run report" }
+    }
+    let k = f.kind() catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.$key", reason: e.format() } }
+    }
+    if k == .Null {
+        if dry_run { return .None }
+        fail SettingsError.InvalidValue { key: "reconciliation.$key", reason: "must not be null for non-dry-run report" }
+    }
+    .Some(parse_game_totals(f, "reconciliation.$key")?)
+}
+
+priv fn parse_opt_guid_match_rate(root: std.json.Cursor, dry_run: bool) -> Option<f64> fails { SettingsError } {
+    let opt = root.get_field("guid_match_rate") catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.guid_match_rate", reason: e.format() } }
+    }
+    let .Some(f) = opt else {
+        if dry_run { return .None }
+        fail SettingsError.InvalidJson { key: "reconciliation.guid_match_rate", reason: "required for non-dry-run report" }
+    }
+    let k = f.kind() catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.guid_match_rate", reason: e.format() } }
+    }
+    if k == .Null {
+        if dry_run { return .None }
+        fail SettingsError.InvalidValue { key: "reconciliation.guid_match_rate", reason: "must not be null for non-dry-run report" }
+    }
+    let rate = f.as_f64() catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.guid_match_rate", reason: e.format() } }
+    }
+    if !std.f64.is_finite(rate) || rate < 0.0 || rate > 1.0 {
+        fail SettingsError.InvalidValue {
+            key: "reconciliation.guid_match_rate",
+            reason: "guid_match_rate must be between 0.0 and 1.0",
+        }
+    }
+    .Some(rate)
+}
+
+priv fn parse_opt_i64_field(root: std.json.Cursor, key: str) -> Option<i64> fails { SettingsError } {
+    let opt = root.get_field(key) catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.$key", reason: e.format() } }
+    }
+    let .Some(f) = opt else { return .None }
+    let k = f.kind() catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.$key", reason: e.format() } }
+    }
+    if k == .Null {
+        return .None
+    }
+    let n = f.as_i64() catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.$key", reason: e.format() } }
+    }
+    .Some(n)
+}
+
+priv fn parse_media_summary(cur: std.json.Cursor) -> MediaReconciliationSummary fails { SettingsError } {
+    let k = cur.kind() catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.media", reason: e.format() } }
+    }
+    if k != .Object {
+        fail SettingsError.InvalidJson { key: "reconciliation.media", reason: "expected a JSON object" }
+    }
+    let missing_cur = cur.field("missing") catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.media.missing", reason: e.format() } }
+    }
+    let orphan_cur = cur.field("orphan_folders") catch {
+        e => { fail SettingsError.InvalidJson { key: "reconciliation.media.orphan_folders", reason: e.format() } }
+    }
+    let missing = parse_str_array(missing_cur, "reconciliation.media.missing")?
+    let orphans = parse_str_array(orphan_cur, "reconciliation.media.orphan_folders")?
+    MediaReconciliationSummary {
+        references: req_json_u64(cur, "references", "reconciliation.media")?,
+        resolved: req_json_u64(cur, "resolved", "reconciliation.media")?,
+        remote: req_json_u64(cur, "remote", "reconciliation.media")?,
+        external: req_json_u64(cur, "external", "reconciliation.media")?,
+        missing_count: missing.len(),
+        orphan_folder_count: orphans.len(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardened Windows Path Normalization, Reserved Names & Overlap Validation
+// ---------------------------------------------------------------------------
 
 /// Pure read-only validation result for a Playnite source directory path.
 @derive(Eq, Show)
@@ -337,61 +606,54 @@ pub enum SourcePathValidation {
 }
 
 /// Validates a Playnite source path purely (zero filesystem mutation).
-/// Rejects empty paths, control characters, path traversal (`..`), and overlapping destination paths.
+/// Normalizes `.` segments, preserves drive roots (`C:/`), rejects traversal (`..`),
+/// drive-relative paths (`C:foo`), Windows reserved device names, NTFS ADS (`:`),
+/// and any overlap (`source == dest`, `source` inside `dest`, or `dest` inside `source`).
 pub fn validate_playnite_source_path(source_path: str, destination_path: str) -> SourcePathValidation {
-    let trimmed = source_path.trim()
-    if trimmed.is_empty() {
-        return .Invalid { reason: "Playnite source path must not be empty" }
+    let src_norm = match normalize_safe_path(source_path) {
+        .Ok(p) => p,
+        .Err(reason) => { return .Invalid { reason: reason } }
     }
-    if trimmed.len() > 512u64 {
-        return .Invalid { reason: "Playnite source path exceeds 512 bytes" }
-    }
-    for i in 0..trimmed.len() {
-        let b = trimmed.byte(i)
-        if b < 32u8 || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
-            return .Invalid { reason: "Playnite source path contains illegal characters" }
+    if !destination_path.trim().is_empty() {
+        let dst_norm = match normalize_safe_path(destination_path) {
+            .Ok(p) => p,
+            .Err(reason) => {
+                return .Invalid { reason: "PlayCaddy destination directory is invalid: $reason" }
+            }
         }
-    }
-    let normalized = trim_trailing_slashes(trimmed.replace("\\", "/"))
-    if normalized.is_empty() {
-        return .Invalid { reason: "Playnite source path must point to a folder" }
-    }
-    for part in normalized.split("/") {
-        if part == ".." {
-            return .Invalid { reason: "Playnite source path must not contain '..' traversal segments" }
-        }
-    }
-    let dest_norm = trim_trailing_slashes(destination_path.trim().replace("\\", "/"))
-    if !dest_norm.is_empty() {
-        let low_src = ascii_lower(normalized)
-        let low_dst = ascii_lower(dest_norm)
-        if low_src == low_dst || low_src.starts_with("$low_dst/") || low_dst.starts_with("$low_src/") {
+        if paths_overlap(src_norm, dst_norm) {
             return .Invalid {
                 reason: "Playnite source path must be completely separate from PlayCaddy's data directory",
             }
         }
     }
-    let low = ascii_lower(normalized)
-    let warning: Option<str> = if low.contains("appdata/roaming/playnite") && !low.contains("snapshot") && !low.contains("backup") {
+    let low = ascii_lower(src_norm)
+    let is_live_appdata = (low.contains("appdata/roaming/playnite") || low.contains("appdata/local/playnite"))
+        && !low.contains("snapshot")
+        && !low.contains("backup")
+    let warning: Option<str> = if is_live_appdata {
         .Some("Live Playnite directory detected: close Playnite before migrating. PlayCaddy opens this folder read-only and never modifies it.")
     } else {
         .None
     }
     .Valid {
-        normalized_path: move normalized,
+        normalized_path: move src_norm,
         read_only_guaranteed: true,
         warning: move warning,
     }
 }
 
 /// Non-blocking job intent dispatched to the passive Activity Drawer (never a modal dialog).
+/// `copy_extensions_data` and `read_only_source` are unconditional contract invariants (`true`).
 @derive(Eq)
 pub struct MigrationTriggerIntent {
     pub job_kind: str,
     pub source_path: str,
     pub destination_path: str,
     pub media_mode: MigrationMediaMode,
+    /// Non-negotiable invariant: `ExtensionsData` is ALWAYS deep-copied.
     pub copy_extensions_data: bool,
+    /// Non-negotiable invariant: Playnite source directory is ALWAYS opened read-only.
     pub read_only_source: bool,
     pub idempotency_key: str,
 }
@@ -403,7 +665,8 @@ pub struct MigrationPanelModel {
     pub destination_path: str,
     pub source_validation: SourcePathValidation,
     pub media_mode: MigrationMediaMode,
-    pub copy_extensions_data: bool,
+    /// Always `true`: Playnite `ExtensionsData` is unconditionally deep-copied.
+    pub extensions_data_deep_copy_invariant: bool,
     pub read_only_source_guarantee: bool,
     pub non_blocking_activity_drawer: bool,
     pub last_reconciliation: Option<ReconciliationSummary>,
@@ -413,7 +676,6 @@ pub fn MigrationPanelModel.new(
     source_path: str,
     destination_path: str,
     media_mode: MigrationMediaMode,
-    copy_extensions_data: bool,
     move last_reconciliation: Option<ReconciliationSummary>,
 ) -> MigrationPanelModel {
     let validation = validate_playnite_source_path(source_path, destination_path)
@@ -422,7 +684,7 @@ pub fn MigrationPanelModel.new(
         destination_path: destination_path.clone(),
         source_validation: move validation,
         media_mode: media_mode,
-        copy_extensions_data: copy_extensions_data,
+        extensions_data_deep_copy_invariant: true,
         read_only_source_guarantee: true,
         non_blocking_activity_drawer: true,
         last_reconciliation: move last_reconciliation,
@@ -439,15 +701,12 @@ pub fn MigrationPanelModel.set_media_mode(mut m: MigrationPanelModel, mode: Migr
     m.media_mode = mode
 }
 
-pub fn MigrationPanelModel.set_copy_extensions_data(mut m: MigrationPanelModel, enabled: bool) {
-    m.copy_extensions_data = enabled
-}
-
 pub fn MigrationPanelModel.set_last_reconciliation(mut m: MigrationPanelModel, summary: ReconciliationSummary) {
     m.last_reconciliation = .Some(summary.clone())
 }
 
 /// Builds a passive Activity Drawer job intent for Playnite migration, refusing invalid source paths.
+/// Includes normalized destination in the idempotency key so distinct destinations never collide.
 pub fn MigrationPanelModel.build_trigger_intent(
     m: MigrationPanelModel,
 ) -> MigrationTriggerIntent fails { SettingsError } {
@@ -458,14 +717,23 @@ pub fn MigrationPanelModel.build_trigger_intent(
         }
         fail SettingsError.InvalidSourcePath { reason: reason }
     }
+    let dest_norm = if m.destination_path.trim().is_empty() {
+        ""
+    } else {
+        match normalize_safe_path(m.destination_path) {
+            .Ok(p) => p,
+            .Err(reason) => { fail SettingsError.InvalidSourcePath { reason: reason } }
+        }
+    }
+    let dest_key = if dest_norm.is_empty() { "<default>" } else { dest_norm.clone() }
     MigrationTriggerIntent {
         job_kind: "migration.playnite_import",
         source_path: normalized_path.clone(),
-        destination_path: m.destination_path.clone(),
+        destination_path: dest_norm,
         media_mode: m.media_mode,
-        copy_extensions_data: m.copy_extensions_data,
+        copy_extensions_data: true,
         read_only_source: read_only_guaranteed,
-        idempotency_key: "migration:${m.media_mode.as_str()}:$normalized_path",
+        idempotency_key: "migration:${m.media_mode.as_str()}:$normalized_path->$dest_key",
     }
 }
 
@@ -495,25 +763,16 @@ pub fn validate_flow_keyword(keyword: str) -> str fails { SettingsError } {
 }
 
 /// Validates an optional custom atomic fallback projection path (empty means default managed path).
+/// Rejects `..`, control/illegal chars, Windows reserved device names (`NUL.json`, `CON.json`,
+/// `PRN`, `AUX`, `COM1..9`, `LPT1..9`), and NTFS alternate data streams (`:` outside drive prefix).
 pub fn validate_projection_path(path: str) -> str fails { SettingsError } {
     let trimmed = path.trim()
     if trimmed.is_empty() {
         return ""
     }
-    if trimmed.len() > 512u64 {
-        fail SettingsError.InvalidProjectionPath { reason: "projection path exceeds 512 bytes" }
-    }
-    let normalized = trimmed.replace("\\", "/")
-    for i in 0..normalized.len() {
-        let b = normalized.byte(i)
-        if b < 32u8 || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
-            fail SettingsError.InvalidProjectionPath { reason: "projection path contains illegal characters" }
-        }
-    }
-    for part in normalized.split("/") {
-        if part == ".." {
-            fail SettingsError.InvalidProjectionPath { reason: "projection path must not contain '..'" }
-        }
+    let normalized = match normalize_safe_path(trimmed) {
+        .Ok(p) => p,
+        .Err(reason) => { fail SettingsError.InvalidProjectionPath { reason: reason } }
     }
     if !ascii_lower(normalized).ends_with(".json") {
         fail SettingsError.InvalidProjectionPath { reason: "atomic fallback projection path must end with .json" }
@@ -542,7 +801,15 @@ pub fn FlowLauncherPanelModel.from_settings(s: AppSettings) -> FlowLauncherPanel
         if s.data_directory.trim().is_empty() {
             DEFAULT_FLOW_PROJECTION_PATH
         } else {
-            "${trim_trailing_slashes(s.data_directory.trim().replace("\\", "/"))}/$DEFAULT_FLOW_PROJECTION_PATH"
+            let base = match normalize_safe_path(s.data_directory) {
+                .Ok(p) => p,
+                .Err(_) => s.data_directory.trim().replace("\\", "/"),
+            }
+            if base.ends_with("/") {
+                "$base$DEFAULT_FLOW_PROJECTION_PATH"
+            } else {
+                "$base/$DEFAULT_FLOW_PROJECTION_PATH"
+            }
         }
     } else {
         s.flow_projection_path.clone()
@@ -570,10 +837,103 @@ pub fn FlowLauncherPanelModel.from_settings(s: AppSettings) -> FlowLauncherPanel
     }
 }
 
-priv fn trim_trailing_slashes(path: str) -> str {
-    let end = path.len()
-    while end > 1u64 && path.byte(end - 1u64) == '/' {
-        end -= 1
+// ---------------------------------------------------------------------------
+// Pure Windows-aware path normalization & safety helpers
+// ---------------------------------------------------------------------------
+
+priv fn normalize_safe_path(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("path must not be empty")
     }
-    path[..end].clone()
+    if trimmed.len() > 512u64 {
+        return .Err("path exceeds 512 bytes")
+    }
+    let slashed = trimmed.replace("\\", "/")
+    for i in 0..slashed.len() {
+        let b = slashed.byte(i)
+        if b < 32u8 || b == 127u8 || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
+            return .Err("path contains illegal characters")
+        }
+    }
+
+    // Detect Windows drive prefix (`C:/...`), reject drive-relative (`C:` or `C:foo`), and reject `:` elsewhere (NTFS ADS).
+    let prefix = ""
+    let rest = slashed.clone()
+    let has_drive = slashed.len() >= 2u64 && is_ascii_alpha(slashed.byte(0)) && slashed.byte(1) == ':'
+    if has_drive {
+        if slashed.len() < 3u64 || slashed.byte(2) != '/' {
+            return .Err("drive-relative Windows paths (e.g. 'C:foo') are not allowed; use 'C:/...'")
+        }
+        prefix = "${slashed[0..2]}/"
+        rest = slashed[3..].clone()
+    } else if slashed.starts_with("/") {
+        prefix = "/"
+        rest = slashed[1..].clone()
+    }
+
+    if rest.contains(":") {
+        return .Err("path contains ':' outside drive prefix (NTFS alternate data streams are forbidden)")
+    }
+
+    let kept: Vec<str> = []
+    for seg in rest.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            return .Err("path must not contain '..' traversal segments")
+        }
+        if seg.ends_with(".") || seg.ends_with(" ") {
+            return .Err("path segment must not end with a dot or space")
+        }
+        if is_windows_reserved_device_name(seg) {
+            return .Err("path segment '$seg' is a reserved Windows device name")
+        }
+        kept.push(seg.clone())
+    }
+
+    if kept.is_empty() {
+        if !prefix.is_empty() {
+            return .Ok(prefix)
+        }
+        return .Err("path must point to a valid location")
+    }
+    .Ok("$prefix${std.text.join(kept, "/")}")
+}
+
+priv fn paths_overlap(a: str, b: str) -> bool {
+    let la = ascii_lower(a)
+    let lb = ascii_lower(b)
+    if la == lb {
+        return true
+    }
+    is_path_ancestor(la, lb) || is_path_ancestor(lb, la)
+}
+
+priv fn is_path_ancestor(parent: str, child: str) -> bool {
+    if parent.ends_with("/") {
+        child.starts_with(parent)
+    } else {
+        child.starts_with("$parent/")
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_windows_reserved_device_name(segment: str) -> bool {
+    let low = ascii_lower(segment)
+    let stem = low.split(".")[0]
+    if stem is "con" | "prn" | "aux" | "nul" {
+        return true
+    }
+    if stem.len() == 4u64 && (stem.starts_with("com") || stem.starts_with("lpt")) {
+        let d = stem.byte(3)
+        if d >= '1' && d <= '9' {
+            return true
+        }
+    }
+    false
 }

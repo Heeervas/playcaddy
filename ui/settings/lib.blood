@@ -1,5 +1,5 @@
 /// PlayCaddy Settings (`playcaddy.settings`) — clean, zero-clutter settings state,
-/// typed `AppSettings`, dirty tracking, revert/apply, and declarative `SettingsView`.
+/// typed `AppSettings`, dirty tracking, strict validation, revert/apply, and declarative `SettingsView`.
 namespace playcaddy.settings
 
 pub fn module_version() -> str {
@@ -126,9 +126,11 @@ pub enum SettingsError {
     InvalidKeyword { reason: str },
     InvalidProjectionPath { reason: str },
     UnknownPlugin { plugin_id: str },
+    UnconsentedTrustedWorker { plugin_id: str },
 }
 
 /// Typed application settings persisted to SQLite `settings(key, value_json)` and TOML.
+/// Note: `ExtensionsData` is ALWAYS deep-copied during migration (non-negotiable invariant, never toggleable).
 @derive(Eq)
 pub struct AppSettings {
     // General
@@ -169,7 +171,6 @@ pub struct AppSettings {
     // Migration
     pub migration_playnite_path: str,
     pub migration_media_mode: MigrationMediaMode,
-    pub migration_copy_extensions_data: bool,
 
     // Flow Launcher
     pub flow_keyword: str,
@@ -220,7 +221,6 @@ pub fn AppSettings.default() -> AppSettings {
 
         migration_playnite_path: "",
         migration_media_mode: .Hardlink,
-        migration_copy_extensions_data: true,
 
         flow_keyword: "pc",
         flow_live_ipc_enabled: true,
@@ -237,11 +237,17 @@ pub fn AppSettings.default() -> AppSettings {
 }
 
 /// Converts appearance accessibility fields into Layer 4 `DisplayConstraints` for `theme_engine`.
+/// Keeps minimum readable font-scale alignment even when `font_scale <= 1.0` (clamped `0.75..=3.0`).
 pub fn AppSettings.display_constraints(s: AppSettings) -> playcaddy.theme_engine.DisplayConstraints {
+    let clamped_scale = if std.f64.is_finite(s.font_scale) && s.font_scale > 0.0 {
+        std.f64.min(std.f64.max(s.font_scale, 0.75), 3.0).to_f32()
+    } else {
+        1.0
+    }
     playcaddy.theme_engine.DisplayConstraints {
         reduced_motion: s.reduced_motion,
         high_contrast: s.high_contrast,
-        min_font_scale: if s.font_scale > 1.0 { s.font_scale.to_f32() } else { 0.0 },
+        min_font_scale: clamped_scale,
     }
 }
 
@@ -280,8 +286,8 @@ pub struct SettingsView {
     pub flow: FlowLauncherPanelModel,
 }
 
-/// Interactive Settings UI controller with dirty tracking, Revert/Apply, search,
-/// and synchronized Plugins, Migration, and Flow Launcher panel models.
+/// Interactive Settings UI controller with dirty tracking, strict validation, Revert/Apply,
+/// search, and synchronized Plugins, Migration, and Flow Launcher panel models.
 pub struct SettingsState {
     priv saved: AppSettings,
     priv draft: AppSettings,
@@ -306,7 +312,6 @@ pub fn SettingsState.new(
         saved.migration_playnite_path,
         saved.data_directory,
         saved.migration_media_mode,
-        saved.migration_copy_extensions_data,
         last_reconciliation.clone(),
     )
     SettingsState {
@@ -371,15 +376,17 @@ pub fn SettingsState.dirty_keys(st: SettingsState) -> Vec<str> {
     changed
 }
 
-/// Replaces the draft directly (useful for bulk UI form bindings) and resyncs sub-panels.
-pub fn SettingsState.update_draft(mut st: SettingsState, move next: AppSettings) {
+/// Validates and replaces the draft (refusing invalid values or unconsented trusted workers without mutating state).
+pub fn SettingsState.update_draft(mut st: SettingsState, move next: AppSettings) fails { SettingsError } {
+    validate_settings_for_manifests(next, st.manifests)?
     st.draft = move next
     st.sync_panels_from_draft()
 }
 
-/// Applies all draft edits into `saved` and returns only the changed `(key, value_json)` entries
-/// ready for `playcaddy.db.set_setting`.
-pub fn SettingsState.apply(mut st: SettingsState) -> Vec<(str, str)> {
+/// Strictly validates the draft, commits into `saved`, and returns only the changed `(key, value_json)`
+/// entries ready for `playcaddy.db.set_setting`.
+pub fn SettingsState.apply(mut st: SettingsState) -> Vec<(str, str)> fails { SettingsError } {
+    validate_settings_for_manifests(st.draft, st.manifests)?
     let before = st.saved.to_settings_entries()
     let after = st.draft.to_settings_entries()
     let delta: Vec<(str, str)> = []
@@ -446,7 +453,6 @@ pub fn SettingsState.reset_section_defaults(mut st: SettingsState, section: Sett
         .Migration => {
             st.draft.migration_playnite_path = def.migration_playnite_path
             st.draft.migration_media_mode = def.migration_media_mode
-            st.draft.migration_copy_extensions_data = def.migration_copy_extensions_data
         }
         .FlowLauncher => {
             st.draft.flow_keyword = def.flow_keyword
@@ -503,11 +509,6 @@ pub fn SettingsState.set_migration_source_path(mut st: SettingsState, path: str)
 pub fn SettingsState.set_migration_media_mode(mut st: SettingsState, mode: MigrationMediaMode) {
     st.draft.migration_media_mode = mode
     st.migration.set_media_mode(mode)
-}
-
-pub fn SettingsState.set_migration_copy_extensions(mut st: SettingsState, enabled: bool) {
-    st.draft.migration_copy_extensions_data = enabled
-    st.migration.set_copy_extensions_data(enabled)
 }
 
 pub fn SettingsState.set_last_reconciliation(mut st: SettingsState, summary: ReconciliationSummary) {
@@ -582,7 +583,6 @@ priv fn SettingsState.sync_panels_from_draft(mut st: SettingsState) {
         st.draft.migration_playnite_path,
         st.draft.data_directory,
         st.draft.migration_media_mode,
-        st.draft.migration_copy_extensions_data,
         move last_rec,
     )
 }

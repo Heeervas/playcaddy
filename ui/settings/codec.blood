@@ -1,5 +1,38 @@
-/// Serialization (`settings(key, value_json)` SQLite table & TOML) and searchable catalog for `AppSettings`.
+/// Serialization (`settings(key, value_json)` SQLite table & TOML), strict validation,
+/// and searchable catalog for `AppSettings`.
 namespace playcaddy.settings
+
+// ---------------------------------------------------------------------------
+// Strict validation shared by update_draft, apply, JSON decode, and TOML decode
+// ---------------------------------------------------------------------------
+
+/// Validates every field of `AppSettings` against domain, path, and range invariants.
+pub fn AppSettings.validate(s: AppSettings) fails { SettingsError } {
+    let _ = validate_theme_id("appearance.desktop_theme_id", s.desktop_theme_id)?
+    let _ = validate_theme_id("appearance.fullscreen_theme_id", s.fullscreen_theme_id)?
+    let _ = validate_font_scale("appearance.font_scale", s.font_scale)?
+    let _ = validate_u64_range("scanners.scan_max_depth", s.scan_max_depth, 1u64, 16u64)?
+    let _ = validate_u64_range("plugins.idle_timeout_s", s.plugin_idle_timeout_s, 10u64, 600u64)?
+    let _ = validate_flow_keyword(s.flow_keyword)?
+    let _ = validate_projection_path(s.flow_projection_path)?
+    let _ = validate_u64_range("diagnostics.target_refresh_hz", s.target_refresh_hz, 30u64, 360u64)?
+}
+
+/// Validates `AppSettings` AND verifies that no `TrustedWorker` manifest is enabled without explicit consent.
+pub fn validate_settings_for_manifests(
+    s: AppSettings,
+    manifests: Vec<playcaddy.model.PluginManifest>,
+) fails { SettingsError } {
+    s.validate()?
+    for m in manifests {
+        if m.runtime == .TrustedWorker
+            && s.enabled_plugins.contains(m.id)
+            && !s.trusted_worker_consents.contains(m.id)
+        {
+            fail SettingsError.UnconsentedTrustedWorker { plugin_id: m.id.clone() }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // SQLite `settings(key, value_json)` serialization & deserialization
@@ -46,7 +79,6 @@ pub fn AppSettings.to_settings_entries(s: AppSettings) -> Vec<(str, str)> {
         // Migration
         ("migration.playnite_path", std.json.encode(s.migration_playnite_path)),
         ("migration.media_mode", std.json.encode(s.migration_media_mode.as_str())),
-        ("migration.copy_extensions_data", std.json.encode(s.migration_copy_extensions_data)),
 
         // Flow Launcher
         ("flow.keyword", std.json.encode(s.flow_keyword)),
@@ -66,13 +98,14 @@ pub fn AppSettings.to_settings_entries(s: AppSettings) -> Vec<(str, str)> {
 
 /// Reconstructs `AppSettings` from SQLite `settings(key, value_json)` rows.
 /// Missing keys inherit defaults; unknown keys are ignored for forward compatibility;
-/// malformed JSON or out-of-range values for known keys fail cleanly.
+/// malformed JSON, type mismatches, or out-of-range values for known keys fail cleanly.
 pub fn AppSettings.from_settings_entries(entries: Vec<(str, str)>) -> AppSettings fails { SettingsError } {
     let s = AppSettings.default()
     for entry in entries {
         let (key, raw_json) = entry
         apply_json_entry(mut s, key, raw_json)?
     }
+    s.validate()?
     s
 }
 
@@ -90,8 +123,8 @@ priv fn apply_json_entry(mut s: AppSettings, key: str, raw_json: str) fails { Se
         "general.check_updates_on_start" => { s.check_updates_on_start = decode_json_bool(key, raw_json)? }
         "general.data_directory" => { s.data_directory = decode_json_str(key, raw_json)? }
 
-        "appearance.desktop_theme_id" => { s.desktop_theme_id = validate_nonempty_id(key, decode_json_str(key, raw_json)?)? }
-        "appearance.fullscreen_theme_id" => { s.fullscreen_theme_id = validate_nonempty_id(key, decode_json_str(key, raw_json)?)? }
+        "appearance.desktop_theme_id" => { s.desktop_theme_id = validate_theme_id(key, decode_json_str(key, raw_json)?)? }
+        "appearance.fullscreen_theme_id" => { s.fullscreen_theme_id = validate_theme_id(key, decode_json_str(key, raw_json)?)? }
         "appearance.reduced_motion" => { s.reduced_motion = decode_json_bool(key, raw_json)? }
         "appearance.high_contrast" => { s.high_contrast = decode_json_bool(key, raw_json)? }
         "appearance.font_scale" => { s.font_scale = validate_font_scale(key, decode_json_f64(key, raw_json)?)? }
@@ -116,7 +149,15 @@ priv fn apply_json_entry(mut s: AppSettings, key: str, raw_json: str) fails { Se
 
         "migration.playnite_path" => { s.migration_playnite_path = decode_json_str(key, raw_json)? }
         "migration.media_mode" => { s.migration_media_mode = parse_migration_mode(key, decode_json_str(key, raw_json)?)? }
-        "migration.copy_extensions_data" => { s.migration_copy_extensions_data = decode_json_bool(key, raw_json)? }
+        "migration.copy_extensions_data" => {
+            let on = decode_json_bool(key, raw_json)?
+            if !on {
+                fail SettingsError.InvalidValue {
+                    key: key.clone(),
+                    reason: "ExtensionsData is always deep-copied and cannot be disabled",
+                }
+            }
+        }
 
         "flow.keyword" => { s.flow_keyword = validate_flow_keyword(decode_json_str(key, raw_json)?)? }
         "flow.live_ipc_enabled" => { s.flow_live_ipc_enabled = decode_json_bool(key, raw_json)? }
@@ -180,8 +221,7 @@ pub fn AppSettings.to_toml(s: AppSettings) -> str {
 
     out.push_str("[migration]\n")
     out.push_str("playnite_path = ${toml.format_toml_string(s.migration_playnite_path)}\n")
-    out.push_str("media_mode = ${toml.format_toml_string(s.migration_media_mode.as_str())}\n")
-    out.push_str("copy_extensions_data = ${s.migration_copy_extensions_data}\n\n")
+    out.push_str("media_mode = ${toml.format_toml_string(s.migration_media_mode.as_str())}\n\n")
 
     out.push_str("[flow]\n")
     out.push_str("keyword = ${toml.format_toml_string(s.flow_keyword)}\n")
@@ -200,84 +240,158 @@ pub fn AppSettings.to_toml(s: AppSettings) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Parses a `settings.toml` document back into typed `AppSettings`.
+/// Parses a `settings.toml` document strictly: absent keys inherit defaults, while any key
+/// present with a wrong TOML type or out-of-range value fails with `SettingsError`.
 pub fn AppSettings.from_toml(source: str) -> AppSettings fails { SettingsError } {
     let root = toml.parse(source) catch {
         e => { fail SettingsError.InvalidToml { line: e.line, message: e.msg } }
     }
     let s = AppSettings.default()
 
-    if root.get_table("general") is .Some(t) {
-        if t.get_str("locale") is .Some(v) { s.locale = parse_locale("general.locale", v)? }
-        if t.get_str("startup_mode") is .Some(v) { s.startup_mode = parse_theme_mode("general.startup_mode", v)? }
-        if t.get_bool("minimize_to_tray") is .Some(v) { s.minimize_to_tray = v }
-        if t.get_bool("check_updates_on_start") is .Some(v) { s.check_updates_on_start = v }
-        if t.get_str("data_directory") is .Some(v) { s.data_directory = v }
+    if toml_opt_table(root, "general")? is .Some(t) {
+        if toml_opt_str(t, "locale", "general.locale")? is .Some(v) {
+            s.locale = parse_locale("general.locale", v)?
+        }
+        if toml_opt_str(t, "startup_mode", "general.startup_mode")? is .Some(v) {
+            s.startup_mode = parse_theme_mode("general.startup_mode", v)?
+        }
+        if toml_opt_bool(t, "minimize_to_tray", "general.minimize_to_tray")? is .Some(v) {
+            s.minimize_to_tray = v
+        }
+        if toml_opt_bool(t, "check_updates_on_start", "general.check_updates_on_start")? is .Some(v) {
+            s.check_updates_on_start = v
+        }
+        if toml_opt_str(t, "data_directory", "general.data_directory")? is .Some(v) {
+            s.data_directory = v
+        }
     }
 
-    if root.get_table("appearance") is .Some(t) {
-        if t.get_str("desktop_theme_id") is .Some(v) { s.desktop_theme_id = validate_nonempty_id("appearance.desktop_theme_id", v)? }
-        if t.get_str("fullscreen_theme_id") is .Some(v) { s.fullscreen_theme_id = validate_nonempty_id("appearance.fullscreen_theme_id", v)? }
-        if t.get_bool("reduced_motion") is .Some(v) { s.reduced_motion = v }
-        if t.get_bool("high_contrast") is .Some(v) { s.high_contrast = v }
-        if t.get("font_scale") is .Some(raw) {
-            let num = toml_number("appearance.font_scale", raw)?
+    if toml_opt_table(root, "appearance")? is .Some(t) {
+        if toml_opt_str(t, "desktop_theme_id", "appearance.desktop_theme_id")? is .Some(v) {
+            s.desktop_theme_id = validate_theme_id("appearance.desktop_theme_id", v)?
+        }
+        if toml_opt_str(t, "fullscreen_theme_id", "appearance.fullscreen_theme_id")? is .Some(v) {
+            s.fullscreen_theme_id = validate_theme_id("appearance.fullscreen_theme_id", v)?
+        }
+        if toml_opt_bool(t, "reduced_motion", "appearance.reduced_motion")? is .Some(v) {
+            s.reduced_motion = v
+        }
+        if toml_opt_bool(t, "high_contrast", "appearance.high_contrast")? is .Some(v) {
+            s.high_contrast = v
+        }
+        if toml_opt_number(t, "font_scale", "appearance.font_scale")? is .Some(num) {
             s.font_scale = validate_font_scale("appearance.font_scale", num)?
         }
-        if t.get_bool("use_acrylic_backdrop") is .Some(v) { s.use_acrylic_backdrop = v }
+        if toml_opt_bool(t, "use_acrylic_backdrop", "appearance.use_acrylic_backdrop")? is .Some(v) {
+            s.use_acrylic_backdrop = v
+        }
     }
 
-    if root.get_table("library") is .Some(t) {
-        if t.get_bool("hide_secondary_duplicates") is .Some(v) { s.hide_secondary_duplicates = v }
-        if t.get_bool("auto_group_duplicates") is .Some(v) { s.auto_group_duplicates = v }
-        if t.get_bool("show_hidden_games") is .Some(v) { s.show_hidden_games = v }
-        if t.get_str("default_sort_field") is .Some(v) { s.default_sort_field = parse_sort_field("library.default_sort_field", v)? }
-        if t.get_str("default_sort_dir") is .Some(v) { s.default_sort_dir = parse_sort_dir("library.default_sort_dir", v)? }
-        if t.get_bool("confirm_uninstall") is .Some(v) { s.confirm_uninstall = v }
+    if toml_opt_table(root, "library")? is .Some(t) {
+        if toml_opt_bool(t, "hide_secondary_duplicates", "library.hide_secondary_duplicates")? is .Some(v) {
+            s.hide_secondary_duplicates = v
+        }
+        if toml_opt_bool(t, "auto_group_duplicates", "library.auto_group_duplicates")? is .Some(v) {
+            s.auto_group_duplicates = v
+        }
+        if toml_opt_bool(t, "show_hidden_games", "library.show_hidden_games")? is .Some(v) {
+            s.show_hidden_games = v
+        }
+        if toml_opt_str(t, "default_sort_field", "library.default_sort_field")? is .Some(v) {
+            s.default_sort_field = parse_sort_field("library.default_sort_field", v)?
+        }
+        if toml_opt_str(t, "default_sort_dir", "library.default_sort_dir")? is .Some(v) {
+            s.default_sort_dir = parse_sort_dir("library.default_sort_dir", v)?
+        }
+        if toml_opt_bool(t, "confirm_uninstall", "library.confirm_uninstall")? is .Some(v) {
+            s.confirm_uninstall = v
+        }
     }
 
-    if root.get_table("scanners") is .Some(t) {
-        if t.get_bool("auto_scan_on_startup") is .Some(v) { s.auto_scan_on_startup = v }
-        if t.get_int("scan_max_depth") is .Some(v) {
+    if toml_opt_table(root, "scanners")? is .Some(t) {
+        if toml_opt_bool(t, "auto_scan_on_startup", "scanners.auto_scan_on_startup")? is .Some(v) {
+            s.auto_scan_on_startup = v
+        }
+        if toml_opt_int(t, "scan_max_depth", "scanners.scan_max_depth")? is .Some(v) {
             s.scan_max_depth = validate_i64_range("scanners.scan_max_depth", v, 1i64, 16i64)?
         }
-        if t.get("scan_folders") is .Some(raw) { s.scan_folders = toml_read_str_vec("scanners.scan_folders", raw)? }
-        if t.get("scan_exclusions") is .Some(raw) { s.scan_exclusions = toml_read_str_vec("scanners.scan_exclusions", raw)? }
-        if t.get_bool("emulator_profiles_enabled") is .Some(v) { s.emulator_profiles_enabled = v }
+        if t.get("scan_folders") is .Some(raw) {
+            s.scan_folders = toml_read_str_vec("scanners.scan_folders", raw)?
+        }
+        if t.get("scan_exclusions") is .Some(raw) {
+            s.scan_exclusions = toml_read_str_vec("scanners.scan_exclusions", raw)?
+        }
+        if toml_opt_bool(t, "emulator_profiles_enabled", "scanners.emulator_profiles_enabled")? is .Some(v) {
+            s.emulator_profiles_enabled = v
+        }
     }
 
-    if root.get_table("plugins") is .Some(t) {
-        if t.get("enabled_plugins") is .Some(raw) { s.enabled_plugins = toml_read_str_vec("plugins.enabled_plugins", raw)? }
-        if t.get("trusted_worker_consents") is .Some(raw) { s.trusted_worker_consents = toml_read_str_vec("plugins.trusted_worker_consents", raw)? }
-        if t.get_int("idle_timeout_s") is .Some(v) {
+    if toml_opt_table(root, "plugins")? is .Some(t) {
+        if t.get("enabled_plugins") is .Some(raw) {
+            s.enabled_plugins = toml_read_str_vec("plugins.enabled_plugins", raw)?
+        }
+        if t.get("trusted_worker_consents") is .Some(raw) {
+            s.trusted_worker_consents = toml_read_str_vec("plugins.trusted_worker_consents", raw)?
+        }
+        if toml_opt_int(t, "idle_timeout_s", "plugins.idle_timeout_s")? is .Some(v) {
             s.plugin_idle_timeout_s = validate_i64_range("plugins.idle_timeout_s", v, 10i64, 600i64)?
         }
     }
 
-    if root.get_table("migration") is .Some(t) {
-        if t.get_str("playnite_path") is .Some(v) { s.migration_playnite_path = v }
-        if t.get_str("media_mode") is .Some(v) { s.migration_media_mode = parse_migration_mode("migration.media_mode", v)? }
-        if t.get_bool("copy_extensions_data") is .Some(v) { s.migration_copy_extensions_data = v }
+    if toml_opt_table(root, "migration")? is .Some(t) {
+        if toml_opt_str(t, "playnite_path", "migration.playnite_path")? is .Some(v) {
+            s.migration_playnite_path = v
+        }
+        if toml_opt_str(t, "media_mode", "migration.media_mode")? is .Some(v) {
+            s.migration_media_mode = parse_migration_mode("migration.media_mode", v)?
+        }
+        if toml_opt_bool(t, "copy_extensions_data", "migration.copy_extensions_data")? is .Some(v) {
+            if !v {
+                fail SettingsError.InvalidValue {
+                    key: "migration.copy_extensions_data",
+                    reason: "ExtensionsData is always deep-copied and cannot be disabled",
+                }
+            }
+        }
     }
 
-    if root.get_table("flow") is .Some(t) {
-        if t.get_str("keyword") is .Some(v) { s.flow_keyword = validate_flow_keyword(v)? }
-        if t.get_bool("live_ipc_enabled") is .Some(v) { s.flow_live_ipc_enabled = v }
-        if t.get_str("projection_path") is .Some(v) { s.flow_projection_path = validate_projection_path(v)? }
-        if t.get_bool("filter_fav_enabled") is .Some(v) { s.flow_filter_fav_enabled = v }
-        if t.get_bool("filter_installed_enabled") is .Some(v) { s.flow_filter_installed_enabled = v }
-        if t.get_bool("hltb_preview_enabled") is .Some(v) { s.flow_hltb_preview_enabled = v }
+    if toml_opt_table(root, "flow")? is .Some(t) {
+        if toml_opt_str(t, "keyword", "flow.keyword")? is .Some(v) {
+            s.flow_keyword = validate_flow_keyword(v)?
+        }
+        if toml_opt_bool(t, "live_ipc_enabled", "flow.live_ipc_enabled")? is .Some(v) {
+            s.flow_live_ipc_enabled = v
+        }
+        if toml_opt_str(t, "projection_path", "flow.projection_path")? is .Some(v) {
+            s.flow_projection_path = validate_projection_path(v)?
+        }
+        if toml_opt_bool(t, "filter_fav_enabled", "flow.filter_fav_enabled")? is .Some(v) {
+            s.flow_filter_fav_enabled = v
+        }
+        if toml_opt_bool(t, "filter_installed_enabled", "flow.filter_installed_enabled")? is .Some(v) {
+            s.flow_filter_installed_enabled = v
+        }
+        if toml_opt_bool(t, "hltb_preview_enabled", "flow.hltb_preview_enabled")? is .Some(v) {
+            s.flow_hltb_preview_enabled = v
+        }
     }
 
-    if root.get_table("diagnostics") is .Some(t) {
-        if t.get_int("target_refresh_hz") is .Some(v) {
+    if toml_opt_table(root, "diagnostics")? is .Some(t) {
+        if toml_opt_int(t, "target_refresh_hz", "diagnostics.target_refresh_hz")? is .Some(v) {
             s.target_refresh_hz = validate_i64_range("diagnostics.target_refresh_hz", v, 30i64, 360i64)?
         }
-        if t.get_bool("idle_render_sleep") is .Some(v) { s.idle_render_sleep = v }
-        if t.get_str("telemetry_log_level") is .Some(v) { s.telemetry_log_level = parse_log_level("diagnostics.telemetry_log_level", v)? }
-        if t.get_bool("bundle_include_plugin_logs") is .Some(v) { s.diagnostics_bundle_include_plugin_logs = v }
+        if toml_opt_bool(t, "idle_render_sleep", "diagnostics.idle_render_sleep")? is .Some(v) {
+            s.idle_render_sleep = v
+        }
+        if toml_opt_str(t, "telemetry_log_level", "diagnostics.telemetry_log_level")? is .Some(v) {
+            s.telemetry_log_level = parse_log_level("diagnostics.telemetry_log_level", v)?
+        }
+        if toml_opt_bool(t, "bundle_include_plugin_logs", "diagnostics.bundle_include_plugin_logs")? is .Some(v) {
+            s.diagnostics_bundle_include_plugin_logs = v
+        }
     }
 
+    s.validate()?
     s
 }
 
@@ -333,9 +447,8 @@ pub fn setting_descriptors() -> Vec<SettingDescriptor> {
         desc("plugins.idle_timeout_s", .PluginsPermissions, "Plugin Idle Shutdown Timeout", "Seconds before idle out-of-process plugin hosts exit (0 idle processes).", "timeout memory idle lua host"),
 
         // Migration
-        desc("migration.playnite_path", .Migration, "Playnite Source Path (Read-Only)", "Closed Playnite directory or verified snapshot. PlayCaddy never writes here.", "playnite import migrate snapshot readonly"),
-        desc("migration.media_mode", .Migration, "Media Transfer Mode", "NTFS hardlinks (0 extra GB same volume) or full byte copy.", "hardlink copy media ntfs"),
-        desc("migration.copy_extensions_data", .Migration, "Copy ExtensionsData", "Deep-copy Playnite ExtensionsData for HLTB, SuccessStory, and GameActivity adapters.", "extensionsdata hltb achievements sessions"),
+        desc("migration.playnite_path", .Migration, "Playnite Source Path (Read-Only)", "Closed Playnite directory or verified snapshot. PlayCaddy never writes here; ExtensionsData is always deep-copied.", "playnite import migrate snapshot readonly extensionsdata"),
+        desc("migration.media_mode", .Migration, "Media Transfer Mode", "NTFS hardlinks (0 extra GB same volume) or full byte copy for immutable media.", "hardlink copy media ntfs"),
 
         // Flow Launcher
         desc("flow.keyword", .FlowLauncher, "Flow Launcher Keyword", "Action keyword used in Flow Launcher (default: pc).", "flow launcher keyword pc search"),
@@ -435,6 +548,48 @@ priv fn toml_str_array(items: Vec<str>) -> str {
     "[${std.text.join(parts, ", ")}]"
 }
 
+priv fn toml_opt_table(root: toml.Value, key: str) -> Option<toml.Value> fails { SettingsError } {
+    let .Some(val) = root.get(key) else { return .None }
+    if val is .Table(_) {
+        .Some(val)
+    } else {
+        fail SettingsError.InvalidValue { key: key.clone(), reason: "expected a TOML table" }
+    }
+}
+
+priv fn toml_opt_str(table: toml.Value, key: str, full_key: str) -> Option<str> fails { SettingsError } {
+    let .Some(val) = table.get(key) else { return .None }
+    match val {
+        .Str(s) => .Some(s),
+        _ => { fail SettingsError.InvalidValue { key: full_key.clone(), reason: "expected a string" } }
+    }
+}
+
+priv fn toml_opt_bool(table: toml.Value, key: str, full_key: str) -> Option<bool> fails { SettingsError } {
+    let .Some(val) = table.get(key) else { return .None }
+    match val {
+        .Bool(b) => .Some(b),
+        _ => { fail SettingsError.InvalidValue { key: full_key.clone(), reason: "expected a boolean" } }
+    }
+}
+
+priv fn toml_opt_int(table: toml.Value, key: str, full_key: str) -> Option<i64> fails { SettingsError } {
+    let .Some(val) = table.get(key) else { return .None }
+    match val {
+        .Int(n) => .Some(n),
+        _ => { fail SettingsError.InvalidValue { key: full_key.clone(), reason: "expected an integer" } }
+    }
+}
+
+priv fn toml_opt_number(table: toml.Value, key: str, full_key: str) -> Option<f64> fails { SettingsError } {
+    let .Some(val) = table.get(key) else { return .None }
+    match val {
+        .Int(n) => .Some(n.to_f64()),
+        .Float(f) => .Some(f),
+        _ => { fail SettingsError.InvalidValue { key: full_key.clone(), reason: "expected a number" } }
+    }
+}
+
 priv fn toml_read_str_vec(key: str, raw: toml.Value) -> Vec<str> fails { SettingsError } {
     let .Array(items) = raw else {
         fail SettingsError.InvalidValue { key: key.clone(), reason: "expected an array of strings" }
@@ -449,18 +604,24 @@ priv fn toml_read_str_vec(key: str, raw: toml.Value) -> Vec<str> fails { Setting
     out
 }
 
-priv fn toml_number(key: str, raw: toml.Value) -> f64 fails { SettingsError } {
-    match raw {
-        .Int(v) => v.to_f64(),
-        .Float(v) => v,
-        _ => { fail SettingsError.InvalidValue { key: key.clone(), reason: "expected a number" } }
-    }
-}
-
-priv fn validate_nonempty_id(key: str, value: str) -> str fails { SettingsError } {
+/// Strictly validates theme IDs identically to `playcaddy.theme_engine` (no traversal, slashes, or control chars).
+priv fn validate_theme_id(key: str, value: str) -> str fails { SettingsError } {
     let trimmed = value.trim()
-    if trimmed.is_empty() || trimmed.len() > 64u64 {
-        fail SettingsError.InvalidValue { key: key.clone(), reason: "expected a non-empty theme id (1..64 bytes)" }
+    if trimmed != value || trimmed.is_empty() || trimmed.len() > 64u64 {
+        fail SettingsError.InvalidValue {
+            key: key.clone(),
+            reason: "theme id must be 1..64 lowercase letters, digits, and internal dashes",
+        }
+    }
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c == '-' && i > 0u64)
+        if !ok {
+            fail SettingsError.InvalidValue {
+                key: key.clone(),
+                reason: "theme id must use only lowercase letters, digits, and internal dashes",
+            }
+        }
     }
     trimmed
 }
