@@ -25,6 +25,12 @@
 #define WARMUP_ITERATIONS 10
 #define FRAMES_PER_OPEN 3
 #define MAX_PRIVATE_GROWTH (16 * 1024 * 1024)
+/*
+ * A leak of 255 KB per cycle, the rate first seen with software decoding, stays under
+ * MAX_PRIVATE_GROWTH for 50 cycles, so a plateau needs a limit per cycle as well.
+ */
+#define MAX_PRIVATE_GROWTH_PER_CYCLE (80 * 1024)
+#define MIN_PLATEAU_CYCLES 25
 #define MAX_HANDLE_GROWTH 32
 
 static int failures;
@@ -120,7 +126,6 @@ static void test_http(const char *url)
     options.headers = headers;
     options.header_count = 1;
     options.timeout_ms = 15000;
-    options.follow_redirects = true;
 
     uint32_t error = 0;
     pc_http_response response;
@@ -130,15 +135,60 @@ static void test_http(const char *url)
           response.status_code, response.body_size, error);
     pc_http_response_free(&response);
 
-    options.max_response_bytes = 16;
+    options.max_response_bytes = 4; /* Some api.github.com/zen replies have only 15 bytes. */
     status = pc_http_request(&options, &response, &error);
     check(status == PC_ERR_TOO_LARGE && response.body == NULL, "http.limit",
-          "16-byte limit returned status=%" PRId32, status);
+          "4-byte limit returned status=%" PRId32, status);
     pc_http_response_free(&response);
+    options.max_response_bytes = 0;
 
     options.url = "http://example.com/";
     status = pc_http_request(&options, &response, &error);
     check(status == PC_ERR_INVALID_ARG, "http.plaintext_rejected", "status=%" PRId32, status);
+
+    options.url = "https://www.github.com/"; /* Redirects to https://github.com/. */
+    status = pc_http_request(&options, &response, &error);
+    bool has_location = response.headers != NULL &&
+                        (strstr(response.headers, "\nLocation:") != NULL ||
+                         strstr(response.headers, "\nlocation:") != NULL);
+    check(status == PC_OK && response.status_code / 100 == 3 && has_location,
+          "http.redirect_not_followed",
+          "%s status=%" PRId32 " http=%" PRIu32 " location header=%d os_error=%" PRIu32,
+          options.url, status, response.status_code, has_location, error);
+    pc_http_response_free(&response);
+}
+
+/*
+ * Expects PC_ERR_DENIED, or PC_ERR_INVALID_ARG if WinHTTP cannot parse the literal. Any other
+ * failure does not count: a closed port gives PC_ERR_NETWORK even without the address check.
+ */
+static void test_http_private_addresses(void)
+{
+    static const char *const urls[] = {
+        "https://127.0.0.1/",   "https://169.254.169.254/", "https://10.0.0.1/",
+        "https://172.16.0.1/",  "https://192.168.0.1/",     "https://0.0.0.0/",
+        "https://[::1]/",       "https://[::]/",            "https://[::ffff:7f00:1]/",
+        "https://[fe80::1]/",   "https://[fc00::1]/",       "https://localhost/",
+    };
+    pc_http_options options = {0};
+    pc_http_response response;
+    uint32_t error = 0;
+    options.timeout_ms = 5000;
+    for (size_t i = 0; i < sizeof(urls) / sizeof(urls[0]); i++) {
+        options.url = urls[i];
+        pc_status status = pc_http_request(&options, &response, &error);
+        check(status == PC_ERR_DENIED || status == PC_ERR_INVALID_ARG, "http.private_denied",
+              "%s status=%" PRId32 " os_error=%" PRIu32, urls[i], status, error);
+        pc_http_response_free(&response);
+    }
+
+    options.url = "https://127.0.0.1:1/";
+    options.allow_private_addresses = true;
+    pc_status status = pc_http_request(&options, &response, &error);
+    check(status == PC_ERR_NETWORK || status == PC_ERR_TIMEOUT, "http.private_opt_in",
+          "%s was tried and nothing listens there, status=%" PRId32 " os_error=%" PRIu32,
+          options.url, status, error);
+    pc_http_response_free(&response);
 }
 
 static void test_dpapi(void)
@@ -453,27 +503,63 @@ static bool test_video_decode(pc_video_context *context, bool expect_d3d11, cons
     return true;
 }
 
+static int run_cycles(pc_video_context *context, const char *path, int cycles)
+{
+    int errors = 0;
+    for (int i = 0; i < cycles; i++) {
+        errors += open_and_read(context, path) ? 0 : 1;
+    }
+    return errors;
+}
+
+static int64_t growth(size_t before, size_t after)
+{
+    return (int64_t)after - (int64_t)before;
+}
+
+/*
+ * Two batches tell a cache from a leak: a cache fills during the first batch and then stops
+ * growing, but a leak grows at the same rate in both. Only the second batch has a memory limit.
+ */
 static void test_video_leaks(pc_video_context *context, const char *label, const char *path,
                              int iterations)
 {
-    int errors = 0;
-    for (int i = 0; i < WARMUP_ITERATIONS; i++) {
-        errors += open_and_read(context, path) ? 0 : 1;
-    }
-    memory_usage before = measure_memory();
-    for (int i = 0; i < iterations; i++) {
-        errors += open_and_read(context, path) ? 0 : 1;
-    }
-    memory_usage after = measure_memory();
+    int first = iterations / 2;
+    int second = iterations - first;
+    int errors = run_cycles(context, path, WARMUP_ITERATIONS);
+    memory_usage start = measure_memory();
+    errors += run_cycles(context, path, first);
+    memory_usage middle = measure_memory();
+    errors += run_cycles(context, path, second);
+    memory_usage end = measure_memory();
 
-    int64_t private_growth = (int64_t)after.private_bytes - (int64_t)before.private_bytes;
-    int64_t handle_growth = (int64_t)after.handles - (int64_t)before.handles;
-    check(errors == 0 && private_growth <= MAX_PRIVATE_GROWTH && handle_growth <= MAX_HANDLE_GROWTH,
+    int64_t first_growth = growth(start.private_bytes, middle.private_bytes);
+    int64_t second_growth = growth(middle.private_bytes, end.private_bytes);
+    int64_t handle_growth = growth(start.handles, end.handles);
+    printf("       %s batch 1: %d cycles, RSS %zu -> %zu KB (%+" PRId64
+           "), private %zu -> %zu KB (%+" PRId64 ")\n",
+           label, first, start.working_set / 1024, middle.working_set / 1024,
+           growth(start.working_set, middle.working_set) / 1024, start.private_bytes / 1024,
+           middle.private_bytes / 1024, first_growth / 1024);
+    printf("       %s batch 2: %d cycles, RSS %zu -> %zu KB (%+" PRId64
+           "), private %zu -> %zu KB (%+" PRId64 ")\n",
+           label, second, middle.working_set / 1024, end.working_set / 1024,
+           growth(middle.working_set, end.working_set) / 1024, middle.private_bytes / 1024,
+           end.private_bytes / 1024, second_growth / 1024);
+
+    check(errors == 0 && second_growth <= MAX_PRIVATE_GROWTH && handle_growth <= MAX_HANDLE_GROWTH,
           label,
-          "%d open/read/close cycles, errors=%d, RSS %zu -> %zu KB, private %zu -> %zu KB, "
-          "handles %lu -> %lu",
-          iterations, errors, before.working_set / 1024, after.working_set / 1024,
-          before.private_bytes / 1024, after.private_bytes / 1024, before.handles, after.handles);
+          "errors=%d, private growth in batch 2 %+" PRId64 " KB (limit %d), handles %lu -> %lu",
+          errors, second_growth / 1024, MAX_PRIVATE_GROWTH / 1024, start.handles, end.handles);
+    if (second < MIN_PLATEAU_CYCLES) {
+        skip(label, "plateau check needs --iterations %d or more", 2 * MIN_PLATEAU_CYCLES);
+        return;
+    }
+    check(second_growth <= (int64_t)second * MAX_PRIVATE_GROWTH_PER_CYCLE, label,
+          "plateau: private growth per cycle %+" PRId64 " KB in batch 1, %+" PRId64
+          " KB in batch 2 (limit %d)",
+          first_growth / first / 1024, second_growth / second / 1024,
+          MAX_PRIVATE_GROWTH_PER_CYCLE / 1024);
 }
 
 static void test_video(const char *path, int iterations)
@@ -545,7 +631,8 @@ int wmain(int argc, wchar_t **argv)
         return 2;
     }
 
-    test_http(url != NULL ? url : "https://example.com/");
+    test_http(url != NULL ? url : "https://api.github.com/zen");
+    test_http_private_addresses();
     test_dpapi();
     test_worker_echo(self);
     test_worker_kill_on_close(self);

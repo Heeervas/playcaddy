@@ -33,7 +33,8 @@ enum {
     PC_ERR_CODEC_MISSING = -12,
     PC_ERR_DEVICE_LOST = -13,
     PC_ERR_BUSY = -14,
-    PC_ERR_CLOSED = -15
+    PC_ERR_CLOSED = -15,
+    PC_ERR_DENIED = -16 /* Refused by a shim security policy, not by Windows. */
 };
 
 #endif

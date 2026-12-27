@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using LiteDB;
 using Microsoft.Data.Sqlite;
@@ -74,10 +75,40 @@ public sealed class SyntheticPlaynite : IDisposable
         return Path.Combine(Destination, ImportPipeline.MediaFolder, folder, relativePath);
     }
 
-    /// <summary>Content hash and modification time of every file in the source folder.</summary>
+    public string PathOf(string relativePath)
+    {
+        return Path.GetFullPath(Path.Combine(root, relativePath));
+    }
+
+    /// <summary>Links two folders below the test root. Junctions, unlike symlinks, need no privilege on Windows.</summary>
+    public void LinkFolder(string link, string target)
+    {
+        string linkPath = PathOf(link);
+        Directory.CreateDirectory(PathOf(target));
+        Directory.CreateDirectory(Path.GetDirectoryName(linkPath)!);
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(linkPath, PathOf(target));
+            return;
+        }
+
+        using Process process = Process.Start("cmd.exe", ["/c", "mklink", "/J", linkPath, PathOf(target)]);
+        process.WaitForExit();
+        if (process.ExitCode != 0)
+        {
+            throw new IOException($"mklink failed with exit code {process.ExitCode}.");
+        }
+    }
+
     public Dictionary<string, string> DescribeSource()
     {
-        return Directory.EnumerateFiles(Source, "*", SearchOption.AllDirectories).ToDictionary(
+        return Describe(Source);
+    }
+
+    /// <summary>Content hash and modification time of every file in a folder.</summary>
+    public static Dictionary<string, string> Describe(string folder)
+    {
+        return Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).ToDictionary(
             path => path,
             path => $"{Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))} {File.GetLastWriteTimeUtc(path):O}");
     }
@@ -93,7 +124,28 @@ public sealed class SyntheticPlaynite : IDisposable
 
     public void Dispose()
     {
+        if (!Directory.Exists(root))
+        {
+            return;
+        }
+        DeleteReparseDirectories(root);
         Directory.Delete(root, recursive: true);
+    }
+
+    private static void DeleteReparseDirectories(string dir)
+    {
+        foreach (string sub in Directory.EnumerateDirectories(dir))
+        {
+            FileAttributes attrs = File.GetAttributes(sub);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                Directory.Delete(sub, recursive: false);
+            }
+            else
+            {
+                DeleteReparseDirectories(sub);
+            }
+        }
     }
 
     public static BsonDocument PortalDocument()

@@ -3,14 +3,28 @@ using Microsoft.Data.Sqlite;
 
 namespace PlayCaddy.Import;
 
-/// <summary>Snapshot, read, transfer files, write SQLite, reconcile. Playnite's folder is only ever read.</summary>
+/// <summary>
+/// Snapshot, read, stage files and SQLite, reconcile, publish. Playnite's folder is only ever read, and
+/// published PlayCaddy data only changes after a reconciliation without errors.
+/// </summary>
 public static class ImportPipeline
 {
     public const string DatabaseFile = "playcaddy.sqlite";
     public const string MediaFolder = "media";
     public const string RawExtensionsFolder = "migrated-extensions-raw";
     public const string ReportFile = "reconciliation.json";
+    public const string FailedReportFile = "reconciliation.failed.json";
+
+    /// <summary>Inside the destination, so that publishing is a rename on the same volume.</summary>
+    public const string StagingFolder = "import.staging";
     private const string SnapshotFolder = "snapshot";
+
+    /// <summary>Everything the importer writes to or replaces in the destination.</summary>
+    private static readonly string[] OwnedPaths =
+    [
+        DatabaseFile, DatabaseFile + "-wal", DatabaseFile + "-shm", MediaFolder, RawExtensionsFolder,
+        ReportFile, FailedReportFile, StagingFolder, SnapshotFolder,
+    ];
 
     /// <summary>Returns null for a snapshot-only run, which has nothing to reconcile.</summary>
     public static ReconciliationReport? Run(ImportOptions requested, Action<string>? log = null)
@@ -35,18 +49,16 @@ public static class ImportPipeline
             return null;
         }
 
-        ImportData data = ReadAndTransfer(options, snapshot, log);
-
-        log("Writing the PlayCaddy database");
-        using SqliteConnection connection =
-            PlayCaddyWriter.Open(Path.Combine(options.DestinationDirectory, DatabaseFile));
-        long runId = PlayCaddyWriter.Write(connection, data, options);
-
-        log("Reconciling");
-        ReconciliationReport report = Reconciler.Run(data, options, connection);
-        AtomicFile.ReplaceText(Path.Combine(options.DestinationDirectory, ReportFile), ToJson(report));
-        PlayCaddyWriter.FinishRun(connection, runId, report.Ok);
-        return report;
+        string staging = Path.Combine(options.DestinationDirectory, StagingFolder);
+        DeleteFolder(staging);
+        try
+        {
+            return StageAndPublish(options, snapshot, staging, log);
+        }
+        finally
+        {
+            DeleteFolder(staging);
+        }
     }
 
     public static string ToJson(ReconciliationReport report)
@@ -54,15 +66,16 @@ public static class ImportPipeline
         return JsonSerializer.Serialize(report, JsonFields.Indented);
     }
 
-    /// <summary>Uses a temporary snapshot, so neither the source nor the destination is written to.</summary>
+    /// <summary>Works in a temporary folder, so neither the source nor the destination is written to.</summary>
     private static ReconciliationReport DryRun(ImportOptions options, Action<string> log)
     {
         DirectoryInfo temporary = Directory.CreateTempSubdirectory("playcaddy-import-");
         try
         {
             log("Copying databases to a temporary snapshot");
-            PlayniteSnapshot.Create(FindLibrary(options), temporary.FullName);
-            ImportData data = ReadAndTransfer(options, temporary.FullName, log);
+            string snapshot = Path.Combine(temporary.FullName, SnapshotFolder);
+            PlayniteSnapshot.Create(FindLibrary(options), snapshot);
+            ImportData data = ReadAndStage(options, snapshot, Path.Combine(temporary.FullName, StagingFolder), log);
             return Reconciler.Run(data, options, connection: null);
         }
         finally
@@ -80,36 +93,108 @@ public static class ImportPipeline
             JsonSerializer.Serialize(files, JsonFields.Indented));
     }
 
-    private static ImportData ReadAndTransfer(ImportOptions options, string snapshot, Action<string> log)
+    private static ReconciliationReport StageAndPublish(
+        ImportOptions options,
+        string snapshot,
+        string staging,
+        Action<string> log)
+    {
+        string database = Path.Combine(options.DestinationDirectory, DatabaseFile);
+        string stagedDatabase = Path.Combine(staging, DatabaseFile);
+        Directory.CreateDirectory(staging);
+
+        ImportData data = ReadAndStage(options, snapshot, staging, log);
+
+        log("Writing the staged PlayCaddy database");
+        if (File.Exists(database))
+        {
+            // Starting from the published database keeps its history and everything added in PlayCaddy.
+            PlayCaddyWriter.CopyDatabase(database, stagedDatabase);
+        }
+
+        string? copiedVersion = DescribeVersion(database);
+        ReconciliationReport report;
+        using (SqliteConnection connection = PlayCaddyWriter.Open(stagedDatabase))
+        {
+            long runId = PlayCaddyWriter.Write(connection, data, options);
+            log("Reconciling");
+            report = Reconciler.Run(data, options, connection, Path.Combine(staging, MediaFolder));
+            if (report.Ok)
+            {
+                PlayCaddyWriter.FinishRun(connection, runId);
+            }
+        }
+
+        SqliteConnection.ClearAllPools();
+        string failedReport = Path.Combine(options.DestinationDirectory, FailedReportFile);
+        if (!report.Ok)
+        {
+            AtomicFile.ReplaceText(failedReport, ToJson(report));
+            return report;
+        }
+
+        // A WAL file means that another process has the database open.
+        if (File.Exists(database + "-wal") || DescribeVersion(database) != copiedVersion)
+        {
+            throw new ImportException(
+                "The PlayCaddy database was used during the import, so nothing was published. "
+                + "Close PlayCaddy and run the import again.");
+        }
+
+        log("Publishing");
+        // Files go first and none are removed, so both the previous and the new database find theirs.
+        foreach (TransferReport transfer in data.Transfers.Values)
+        {
+            MediaLinker.Publish(transfer);
+        }
+
+        File.Move(stagedDatabase, database, overwrite: true);
+        AtomicFile.ReplaceText(Path.Combine(options.DestinationDirectory, ReportFile), ToJson(report));
+        File.Delete(failedReport);
+        return report;
+    }
+
+    private static ImportData ReadAndStage(
+        ImportOptions options,
+        string snapshot,
+        string staging,
+        Action<string> log)
     {
         log("Reading Playnite databases");
         PlayniteLibrary library = PlayniteReader.Read(snapshot);
 
-        string extensions = Path.Combine(options.SourceDirectory, "ExtensionsData");
         string media = Path.Combine(options.DestinationDirectory, MediaFolder);
+        string stagedMedia = Path.Combine(staging, MediaFolder);
+        string stagedExtensions = Path.Combine(staging, RawExtensionsFolder);
         var linker = new MediaLinker(options.Mode, options.DryRun);
-        // Extensions rewrite their data in place, so it is never hardlinked.
-        var copier = new MediaLinker(TransferMode.Copy, options.DryRun);
+        // Extensions rewrite their data in place, so it is never hardlinked. A dry run copies it too,
+        // into its temporary folder, because only the copy is parsed.
+        var copier = new MediaLinker(TransferMode.Copy);
 
         log("Transferring library media");
         TransferReport libraryFiles = linker.TransferTree(
             Path.Combine(FindLibrary(options), "files"),
-            Path.Combine(media, MediaCatalogBuilder.LibraryFolder));
+            Path.Combine(media, MediaCatalogBuilder.LibraryFolder),
+            Path.Combine(stagedMedia, MediaCatalogBuilder.LibraryFolder));
 
         log("Transferring extra metadata");
         TransferReport extraFiles = linker.TransferTree(
             Path.Combine(options.SourceDirectory, "ExtraMetadata"),
-            Path.Combine(media, MediaCatalogBuilder.ExtraFolder));
+            Path.Combine(media, MediaCatalogBuilder.ExtraFolder),
+            Path.Combine(stagedMedia, MediaCatalogBuilder.ExtraFolder));
 
         log("Copying extension data");
         TransferReport rawExtensions = copier.TransferTree(
-            extensions,
-            Path.Combine(options.DestinationDirectory, RawExtensionsFolder));
+            Path.Combine(options.SourceDirectory, "ExtensionsData"),
+            Path.Combine(options.DestinationDirectory, RawExtensionsFolder),
+            stagedExtensions,
+            stageAll: true);
 
+        log("Reading the copied extension data");
         HashSet<string> knownGames = library.Games.Select(game => game.LegacyGuid).ToHashSet();
         return new ImportData(
             library,
-            ExtensionDataReader.Read(extensions, knownGames),
+            ExtensionDataReader.Read(stagedExtensions, knownGames),
             MediaCatalogBuilder.Build(library, libraryFiles.Files, extraFiles.Files),
             new Dictionary<string, TransferReport>
             {
@@ -129,6 +214,21 @@ public static class ImportPipeline
         return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
     }
 
+    /// <summary>Null when the file does not exist.</summary>
+    private static string? DescribeVersion(string path)
+    {
+        var file = new FileInfo(path);
+        return file.Exists ? $"{file.Length} {file.LastWriteTimeUtc:O}" : null;
+    }
+
+    private static void DeleteFolder(string path)
+    {
+        if (Directory.Exists(path))
+        {
+            Directory.Delete(path, recursive: true);
+        }
+    }
+
     private static void CheckDirectories(ImportOptions options)
     {
         if (!File.Exists(Path.Combine(FindLibrary(options), "games.db")))
@@ -136,18 +236,16 @@ public static class ImportPipeline
             throw new ImportException($"{options.SourceDirectory} has no library/games.db; is it a Playnite folder?");
         }
 
-        bool overlaps = Contains(options.SourceDirectory, options.DestinationDirectory)
-            || Contains(options.DestinationDirectory, options.SourceDirectory);
-        if (overlaps)
+        if (SafePath.Overlap(options.SourceDirectory, options.DestinationDirectory))
         {
             throw new ImportException("The source and destination folders must not contain each other.");
         }
-    }
 
-    private static bool Contains(string parent, string child)
-    {
-        StringComparison comparison =
-            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        return (child + Path.DirectorySeparatorChar).StartsWith(parent + Path.DirectorySeparatorChar, comparison);
+        SafePath.RejectLink(options.SourceDirectory);
+        SafePath.RejectLink(options.DestinationDirectory);
+        foreach (string owned in OwnedPaths)
+        {
+            SafePath.RejectLinks(Path.Combine(options.DestinationDirectory, owned));
+        }
     }
 }

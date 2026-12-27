@@ -33,15 +33,19 @@ public sealed class PlayCaddyWriter
             options.Mode.ToString().ToLowerInvariant());
     }
 
+    /// <summary>Copies a database through SQLite, which includes changes that are still in its WAL file.</summary>
+    public static void CopyDatabase(string sourcePath, string destinationPath)
+    {
+        using SqliteConnection source = Connect(sourcePath);
+        using SqliteConnection destination = Connect(destinationPath);
+        source.Open();
+        destination.Open();
+        source.BackupDatabase(destination);
+    }
+
     public static SqliteConnection Open(string databasePath)
     {
-        var settings = new SqliteConnectionStringBuilder
-        {
-            DataSource = databasePath,
-            ForeignKeys = true,
-            Pooling = false,
-        };
-        var connection = new SqliteConnection(settings.ToString());
+        SqliteConnection connection = Connect(databasePath);
 
         try
         {
@@ -67,19 +71,32 @@ public sealed class PlayCaddyWriter
         return writer.runId;
     }
 
-    public static void FinishRun(SqliteConnection connection, long runId, bool isReconciled)
+    /// <summary>Marks a reconciled run and leaves all data in the main file, ready to be moved on its own.</summary>
+    public static void FinishRun(SqliteConnection connection, long runId)
     {
         using var finish = new Statement(
             connection,
             null,
-            "UPDATE import_runs SET finished_at = $1, status = $2 WHERE id = $3");
-        finish.Run(JsonFields.ToIso(DateTime.UtcNow), isReconciled ? "reconciled" : "failed", runId);
+            "UPDATE import_runs SET finished_at = $1, status = 'reconciled' WHERE id = $2");
+        finish.Run(JsonFields.ToIso(DateTime.UtcNow), runId);
         Execute(connection, "PRAGMA wal_checkpoint(TRUNCATE)");
     }
 
     public static string SettingsPrefix(string database)
     {
         return $"{Origin}/{database}/items/";
+    }
+
+    /// <summary>Not pooled: a pooled connection would keep the file open and block renaming it.</summary>
+    private static SqliteConnection Connect(string databasePath)
+    {
+        var settings = new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            ForeignKeys = true,
+            Pooling = false,
+        };
+        return new SqliteConnection(settings.ToString());
     }
 
     private static void EnsureSchema(SqliteConnection connection)
@@ -116,6 +133,20 @@ public sealed class PlayCaddyWriter
         WriteCollections(gameIds);
         WriteHistory(gameIds);
         WriteMedia(gameIds);
+        RebuildSearch();
+    }
+
+    private void RebuildSearch()
+    {
+        // Recreate FTS5 table using implicit rowid = games.id (compatible with both SQLite 3 and Blood bsqlite).
+        using Statement drop = Prepare("DROP TABLE IF EXISTS game_fts");
+        drop.Run();
+        using Statement create = Prepare(
+            "CREATE VIRTUAL TABLE game_fts USING fts5(title, sort_title)");
+        create.Run();
+        using Statement fill = Prepare(
+            "INSERT INTO game_fts (rowid, title, sort_title) SELECT id, name, sorting_name FROM games");
+        fill.Run();
     }
 
     private void WriteSourceItems()

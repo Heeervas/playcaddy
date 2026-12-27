@@ -93,14 +93,22 @@ public sealed class Reconciler
         };
     }
 
-    /// <summary>Pass no connection for a dry run: the report then describes the source only.</summary>
-    public static ReconciliationReport Run(ImportData data, ImportOptions options, SqliteConnection? connection)
+    /// <summary>
+    /// Pass no connection for a dry run: the report then describes the source only. Files found in
+    /// <paramref name="stagedMedia"/> are checked instead of the published ones they will replace.
+    /// </summary>
+    public static ReconciliationReport Run(
+        ImportData data,
+        ImportOptions options,
+        SqliteConnection? connection,
+        string? stagedMedia = null)
     {
         var reconciler = new Reconciler(data, options, connection);
         reconciler.CompareDatabases();
         reconciler.CompareTotals();
         reconciler.CompareRecords();
-        reconciler.CheckMedia(Path.Combine(options.DestinationDirectory, ImportPipeline.MediaFolder));
+        reconciler.CheckMedia(
+            Path.Combine(options.DestinationDirectory, ImportPipeline.MediaFolder), stagedMedia);
         reconciler.CollectWarnings();
         return reconciler.report;
     }
@@ -257,7 +265,7 @@ public sealed class Reconciler
         return new SetComparison(expected.Count, actual.Count, missing, stale);
     }
 
-    private void CheckMedia(string mediaDirectory)
+    private void CheckMedia(string publishedMedia, string? stagedMedia)
     {
         foreach ((string name, TransferReport transfer) in data.Transfers)
         {
@@ -273,7 +281,12 @@ public sealed class Reconciler
             data.Media.Records.Where(record => record.Storage == MediaCatalogBuilder.FileStorage);
         foreach (MediaRecord record in files)
         {
-            var file = new FileInfo(Path.Combine(mediaDirectory, record.Location));
+            var file = new FileInfo(Path.Combine(stagedMedia ?? publishedMedia, record.Location));
+            if (!file.Exists)
+            {
+                file = new FileInfo(Path.Combine(publishedMedia, record.Location));
+            }
+
             if (!file.Exists || file.Length != record.ByteSize)
             {
                 report.Errors.Add($"Media file is absent or has the wrong size: {record.Location}");

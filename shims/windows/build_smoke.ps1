@@ -6,7 +6,7 @@
 # Exit code: 0 when everything passed, otherwise the exit code of clang or of the smoke test.
 param(
     [string]$Mp4 = "",
-    [string]$Url = "https://example.com/",
+    [string]$Url = "https://api.github.com/zen",
     [int]$Iterations = 100,
     [string]$Clang = "",
     # For example 10.0.19041.0. Empty lets clang pick the newest installed SDK.
@@ -41,7 +41,7 @@ $sources = @(
 ) | ForEach-Object { Join-Path $PSScriptRoot $_ }
 
 $libraries = @(
-    "kernel32", "user32", "advapi32", "winhttp", "crypt32", "ole32",
+    "kernel32", "user32", "advapi32", "winhttp", "ws2_32", "crypt32", "ole32",
     "mfplat", "mfreadwrite", "mfuuid", "d3d11", "dxguid"
 ) | ForEach-Object { "-l$_" }
 

@@ -16,7 +16,7 @@ public static class Program
           --dry-run        print the source report without writing to the destination
           --snapshot-only  copy the 17 library databases and stop
 
-        Exit codes: 0 success, 1 failure, 2 imported but reconciliation found errors
+        Exit codes: 0 success, 1 failure, 2 reconciliation found errors, so nothing was published
         """;
 
     public static int Main(string[] arguments)
@@ -120,10 +120,12 @@ public static class Program
         }
         else
         {
+            string outcome = report.Ok ? "Imported" : "Nothing was published. Staged";
+            string reportFile = report.Ok ? ImportPipeline.ReportFile : ImportPipeline.FailedReportFile;
             Console.WriteLine(
-                $"Imported {report.DestinationTotals!.Games} of {report.SourceTotals.Games} games with "
+                $"{outcome} {report.DestinationTotals!.Games} of {report.SourceTotals.Games} games with "
                 + $"{report.Errors.Count} errors and {report.Warnings.Count} warnings. "
-                + $"Details: {Path.Combine(report.DestinationDirectory, ImportPipeline.ReportFile)}");
+                + $"Details: {Path.Combine(report.DestinationDirectory, reportFile)}");
         }
 
         return report.Ok ? Success : NotReconciled;

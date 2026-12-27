@@ -542,6 +542,8 @@ void pc_video_close(pc_video *video)
         return;
     }
     if (video->reader != NULL) {
+        /* Drops queued samples while the decoder still exists. Closing continues if it fails. */
+        (void)IMFSourceReader_Flush(video->reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS);
         IMFSourceReader_Release(video->reader);
     }
     if (video->uses_d3d11) {

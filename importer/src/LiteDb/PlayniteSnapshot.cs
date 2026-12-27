@@ -9,6 +9,8 @@ public static class PlayniteSnapshot
 {
     public static IReadOnlyList<SnapshotFile> Create(string libraryDirectory, string snapshotDirectory)
     {
+        SafePath.RejectLink(libraryDirectory);
+        SafePath.RejectLinks(snapshotDirectory);
         Directory.CreateDirectory(snapshotDirectory);
         var copied = new List<(FileInfo Before, string Target)>();
 
@@ -16,6 +18,7 @@ public static class PlayniteSnapshot
         {
             var source = new FileInfo(Path.Combine(libraryDirectory, name + ".db"));
             string target = Path.Combine(snapshotDirectory, name + ".db");
+            SafePath.RejectLink(source.FullName);
 
             if (!source.Exists)
             {

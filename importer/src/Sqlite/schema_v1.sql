@@ -28,6 +28,9 @@ CREATE TABLE games (
     links_json           TEXT
 );
 
+-- Title search (rowid = games.id). Rebuilt from games by every import.
+CREATE VIRTUAL TABLE IF NOT EXISTS game_fts USING fts5(title, sort_title);
+
 CREATE TABLE game_sources (
     game_id        INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
     plugin_id      TEXT NOT NULL,
@@ -186,7 +189,7 @@ CREATE TABLE import_runs (
     finished_at  TEXT,
     source_path  TEXT NOT NULL,
     mode         TEXT NOT NULL,
-    status       TEXT NOT NULL -- written, reconciled, failed
+    status       TEXT NOT NULL -- written, then reconciled; a failed run is never published
 );
 
 -- Every source record with all of its fields, including those PlayCaddy does not map yet.

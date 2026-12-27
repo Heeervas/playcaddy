@@ -32,11 +32,10 @@ typedef struct pc_http_options {
     uint32_t timeout_ms;         /* 0 means 30000. See pc_http_request. */
     uint32_t max_response_bytes; /* 0 means 16 MiB. Applies after decompression. */
     /*
-     * Off by default: a 3xx is returned as-is so that the capability broker can check the
-     * Location host. When on, WinHTTP resends custom headers (including Authorization) to
-     * the redirect target.
+     * Off by default: PC_ERR_DENIED if any address of the host is loopback, private, link-local
+     * or otherwise not public. Turn it on only for a local server that the user configured.
      */
-    bool follow_redirects;
+    bool allow_private_addresses;
 } pc_http_options;
 
 typedef struct pc_http_response {
@@ -50,9 +49,19 @@ typedef struct pc_http_response {
  * Blocking request; call it from a worker thread. PC_OK means that a complete response arrived,
  * whatever its HTTP status. Bodies over the limit fail with PC_ERR_TOO_LARGE, never truncated.
  *
+ * Redirects are never followed: a 3xx is returned with its Location header. The capability
+ * broker must check that host against the manifest, drop Authorization and Cookie when the
+ * origin changes, and then make a new request.
+ *
+ * The address check resolves the host before WinHTTP resolves it again, so a DNS server that
+ * changes its answer in between can still cause a connection to a private address. No request
+ * data is sent there unless that server has a trusted certificate for the host name. Behind a
+ * proxy, the proxy resolves the host, so the check covers only what this PC resolves.
+ *
  * timeout_ms limits each WinHTTP phase (resolve, connect, send, each receive) and is also
  * checked against total elapsed time between body reads. A stalled request can therefore
- * outlast it by the phases that were still within their own limit.
+ * outlast it by the phases that were still within their own limit. The DNS lookup of the
+ * address check uses the system's own time limits.
  */
 pc_status pc_http_request(const pc_http_options *options, pc_http_response *response,
                           uint32_t *os_error);

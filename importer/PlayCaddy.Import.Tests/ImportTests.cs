@@ -243,6 +243,92 @@ public sealed class ImportTests : IDisposable
         Assert.False(Directory.Exists(inside));
     }
 
+    [Theory]
+    [InlineData("Alias", "Playnite", "Alias", "contain each other")]
+    [InlineData("Alias", "Playnite", "Alias/PlayCaddy", "contain each other")]
+    [InlineData("Alias", "Elsewhere", "Alias", "link or junction")]
+    [InlineData("PlayCaddy/media", "Playnite/library/files", "PlayCaddy", "link or junction")]
+    [InlineData("Playnite/ExtraMetadata/linked", "Elsewhere", "PlayCaddy", "link or junction")]
+    public void Links_and_aliased_roots_are_refused(string link, string target, string destination, string reason)
+    {
+        playnite.LinkFolder(link, target);
+        Dictionary<string, string> before = playnite.DescribeSource();
+
+        ImportException refusal = Assert.Throws<ImportException>(() => ImportPipeline.Run(
+            playnite.Options() with { DestinationDirectory = playnite.PathOf(destination) }));
+
+        Assert.Contains(reason, refusal.Message);
+        Assert.Equal(before, playnite.DescribeSource());
+    }
+
+    [Fact]
+    public void Failed_reconciliation_publishes_nothing()
+    {
+        playnite.Import(TransferMode.Copy);
+        Dictionary<string, string> before = DescribePublished();
+        playnite.WriteSourceFile($"library/files/{SyntheticPlaynite.CoverPath}", "changed cover bytes");
+        playnite.WriteSourceFile("ExtensionsData/99999999-0000-4000-8000-000000000000/config.json", "{}");
+        // A second record with the same id cannot be reconciled, although it can be written.
+        playnite.Upsert("games", "Duplicate", SyntheticPlaynite.PortalDocument());
+
+        ReconciliationReport report = playnite.Import(TransferMode.Copy);
+
+        Assert.False(report.Ok);
+        Assert.Equal(1, report.Media.Transfers["library_files"].Copied);
+        Assert.Equal(before, DescribePublished());
+        Assert.True(File.Exists(Path.Combine(playnite.Destination, ImportPipeline.FailedReportFile)));
+        Assert.False(Directory.Exists(Path.Combine(playnite.Destination, ImportPipeline.StagingFolder)));
+    }
+
+    [Fact]
+    public void Copy_mode_detaches_media_hardlinked_by_an_earlier_import()
+    {
+        playnite.Import(TransferMode.Hardlink);
+        string source = Path.Combine(playnite.Source, "library", "files", SyntheticPlaynite.CoverPath);
+        string cover = playnite.MediaPath("library", SyntheticPlaynite.CoverPath);
+        Assert.True(HardLink.AreSamePhysicalFile(source, cover));
+
+        ReconciliationReport report = playnite.Import(TransferMode.Copy);
+
+        Assert.Empty(report.Errors);
+        Assert.Equal(1, report.Media.Transfers["library_files"].Copied);
+        Assert.False(HardLink.AreSamePhysicalFile(source, cover));
+        File.WriteAllText(source, "edited in Playnite");
+        Assert.Equal("cover bytes", File.ReadAllText(cover));
+    }
+
+    [Fact]
+    public void Extension_data_is_parsed_from_the_copy_and_not_from_the_source()
+    {
+        string extensions = Path.Combine(playnite.Source, "ExtensionsData");
+
+        ReconciliationReport report = ImportPipeline.Run(playnite.Options(), message =>
+        {
+            if (message == "Reading the copied extension data")
+            {
+                Directory.Delete(extensions, recursive: true);
+            }
+        })!;
+
+        Assert.Empty(report.Errors);
+        Assert.False(Directory.Exists(extensions));
+        Assert.Equal(3L, playnite.Query("SELECT count(*) FROM sessions"));
+    }
+
+    [Fact]
+    public void Title_search_is_rebuilt_and_added_to_databases_that_lack_it()
+    {
+        const string Search = "SELECT group_concat(g.name) FROM game_fts f JOIN games g ON g.id = f.rowid "
+            + "WHERE game_fts MATCH 'portal'";
+        playnite.Import();
+        Assert.Equal("Portal", playnite.Query(Search));
+        playnite.Query("DROP TABLE game_fts");
+
+        playnite.Import();
+
+        Assert.Equal("Portal", playnite.Query(Search));
+    }
+
     [Fact]
     public void Arguments_are_parsed_and_mistakes_rejected()
     {
@@ -255,11 +341,21 @@ public sealed class ImportTests : IDisposable
         Assert.Throws<ImportException>(() => Program.ParseArguments(["--unknown"]));
     }
 
+    /// <summary>Everything PlayCaddy reads. The snapshot and the failed report describe the latest attempt instead.</summary>
+    private Dictionary<string, string> DescribePublished()
+    {
+        string snapshot = Path.Combine(playnite.Destination, "snapshot") + Path.DirectorySeparatorChar;
+        return SyntheticPlaynite.Describe(playnite.Destination)
+            .Where(file => !file.Key.StartsWith(snapshot, StringComparison.Ordinal)
+                && Path.GetFileName(file.Key) != ImportPipeline.FailedReportFile)
+            .ToDictionary(file => file.Key, file => file.Value);
+    }
+
     private Dictionary<string, long> CountRows()
     {
         string[] tables =
         [
-            "games", "game_sources", "game_actions", "terms", "game_terms", "collections", "collection_items",
+            "games", "game_fts","game_sources", "game_actions", "terms", "game_terms", "collections", "collection_items",
             "media", "sessions", "achievements", "hltb", "import_items", "settings",
         ];
         return tables.ToDictionary(table => table, table => (long)playnite.Query($"SELECT count(*) FROM {table}")!);

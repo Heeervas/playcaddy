@@ -5,6 +5,9 @@
 #include <string.h>
 #include <wchar.h>
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include <strsafe.h>
 #include <wincrypt.h>
 #include <winhttp.h>
@@ -240,6 +243,90 @@ static bool http_options_are_valid(const pc_http_options *options)
     return true;
 }
 
+/* Everything that a public HTTPS host cannot use, including multicast and reserved ranges. */
+static bool ipv4_is_private(const uint8_t *a)
+{
+    return a[0] == 0 || a[0] == 10 || a[0] == 127 || a[0] >= 224 ||
+           (a[0] == 100 && (a[1] & 0xC0) == 64) || /* 100.64.0.0/10, carrier-grade NAT */
+           (a[0] == 169 && a[1] == 254) ||         /* 169.254.0.0/16, link-local */
+           (a[0] == 172 && (a[1] & 0xF0) == 16) || /* 172.16.0.0/12 */
+           (a[0] == 192 && a[1] == 168);           /* 192.168.0.0/16 */
+}
+
+static bool ipv6_is_private(const uint8_t *a)
+{
+    /* Prefixes that carry an IPv4 address in their last four bytes. */
+    static const uint8_t compatible[12] = {0}; /* ::/96, which includes :: and ::1 */
+    static const uint8_t mapped[12] = {[10] = 0xFF, [11] = 0xFF};
+    static const uint8_t nat64[12] = {[1] = 0x64, [2] = 0xFF, [3] = 0x9B};
+    if (memcmp(a, compatible, 12) == 0 || memcmp(a, mapped, 12) == 0 ||
+        memcmp(a, nat64, 12) == 0) {
+        return ipv4_is_private(a + 12);
+    }
+    if (a[0] == 0x20 && a[1] == 0x02) { /* 2002::/16 (6to4) carries it after the prefix. */
+        return ipv4_is_private(a + 2);
+    }
+    return (a[0] & 0xFE) == 0xFC ||                /* fc00::/7, unique local */
+           (a[0] == 0xFE && (a[1] & 0x80) != 0) || /* fe80::/10 and the old fec0::/10 */
+           a[0] == 0xFF;                           /* ff00::/8, multicast */
+}
+
+static bool address_is_private(const struct sockaddr *address)
+{
+    if (address->sa_family == AF_INET) {
+        const struct sockaddr_in *ipv4 = (const void *)address;
+        return ipv4_is_private((const uint8_t *)&ipv4->sin_addr);
+    }
+    if (address->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *ipv6 = (const void *)address;
+        return ipv6_is_private((const uint8_t *)&ipv6->sin6_addr);
+    }
+    return true;
+}
+
+/* One private address is enough to refuse: WinHTTP may connect to any address of the host. */
+static pc_status http_check_host_is_public(const wchar_t *host, uint32_t *os_error)
+{
+    /* URLs write IPv6 literals as [::1], but the resolver expects them without brackets. */
+    wchar_t name[NI_MAXHOST];
+    size_t length = wcslen(host);
+    if (length >= 2 && host[0] == L'[' && host[length - 1] == L']') {
+        host++;
+        length -= 2;
+    }
+    if (length == 0 || length >= NI_MAXHOST) {
+        return PC_ERR_INVALID_ARG;
+    }
+    memcpy(name, host, length * sizeof(*name));
+    name[length] = L'\0';
+
+    WSADATA winsock;
+    int error = WSAStartup(MAKEWORD(2, 2), &winsock);
+    if (error != 0) {
+        return fail_with(os_error, (DWORD)error);
+    }
+    pc_status status = PC_OK;
+    ADDRINFOW hints = {0};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    ADDRINFOW *addresses = NULL;
+    error = GetAddrInfoW(name, NULL, &hints, &addresses);
+    if (error != 0) {
+        pc_internal_set_error(os_error, (uint32_t)error);
+        status = PC_ERR_NETWORK;
+    } else {
+        for (const ADDRINFOW *entry = addresses; entry != NULL; entry = entry->ai_next) {
+            if (address_is_private(entry->ai_addr)) {
+                status = PC_ERR_DENIED;
+                break;
+            }
+        }
+        FreeAddrInfoW(addresses);
+    }
+    WSACleanup();
+    return status;
+}
+
 static pc_status http_open_session(http_call *call, const pc_http_options *options,
                                    uint32_t *os_error)
 {
@@ -314,6 +401,12 @@ static pc_status http_connect(http_call *call, const pc_http_options *options, u
         goto cleanup;
     }
     memcpy(host, parts.lpszHostName, (size_t)parts.dwHostNameLength * sizeof(*host));
+    if (!options->allow_private_addresses) {
+        status = http_check_host_is_public(host, os_error);
+        if (status != PC_OK) {
+            goto cleanup;
+        }
+    }
 
     call->connection = WinHttpConnect(call->session, host, parts.nPort, 0);
     if (call->connection == NULL) {
@@ -329,11 +422,10 @@ static pc_status http_connect(http_call *call, const pc_http_options *options, u
         goto cleanup;
     }
 
-    DWORD redirects = options->follow_redirects
-                          ? WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
-                          : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    if (!WinHttpSetOption(call->request, WINHTTP_OPTION_REDIRECT_POLICY, &redirects,
-                          sizeof(redirects))) {
+    /* WinHTTP would resend custom headers, including Authorization, to any redirect target. */
+    DWORD disabled = WINHTTP_DISABLE_REDIRECTS;
+    if (!WinHttpSetOption(call->request, WINHTTP_OPTION_DISABLE_FEATURE, &disabled,
+                          sizeof(disabled))) {
         status = http_fail(os_error);
     }
 

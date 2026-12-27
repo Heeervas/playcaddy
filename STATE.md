@@ -1,23 +1,20 @@
 # PlayCaddy — Current State
 
 - **Updated:** 2026-12-27
-- **Authority:** Wave 0 (Spike 0) + full autonomous execution authorized by Alberto (2026-12-27: *"Okay si, lo que quieras, si surgen dudas me vas preguntando"*). Keep repo local/private (no remote push without explicit grant).
-- **Functional Version:** `0.0.0-spike0` (`building`)
-- **Primary Stack:** Blood `v0.0.25` (`x86_64-pc-windows-msvc`); fallback Rust if Gate A or B hits an unrecoverable Blood blocker.
-- **Active Task:** [tasks/spike-0/task.md](tasks/spike-0/task.md)
+- **Authority:** Wave 0 (Spike 0) + full autonomous execution authorized by Alberto (2026-12-27); private GitHub repo `https://github.com/Heeervas/playcaddy` authorized (`origin`); `wheelsdown` landing queue active; maximum parallelism + `--fast` for Pi Astra authorized.
+- **Functional Version:** `0.1.0-spike0` (`verifying_land`)
+- **Primary Stack:** **Blood `v0.0.25`** (`x86_64-pc-windows-msvc`, `pkg/ui` pinned to `anomalyco/blood@8a1f6ff2cd1cddc17dabda696ec56e62a014d1c7`) + Windows C11 ABI shims (`shims/windows/`) + `.NET 8` one-time Playnite importer (`importer/`).
+- **Active Task:** [tasks/spike-0/task.md](tasks/spike-0/task.md) (ready for final Astra XHigh `--fast` re-review and `wheelsdown` landing before Wave 1).
 - **Design Brief:** [docs/change-brief.md](docs/change-brief.md)
 
-## Current Capabilities & Gaps
-- **Completed:**
-  - Read-only audit of Alberto's portable Playnite (`C:\Users\Alberto\AppData\Local\Playnite`): 3,412 games (83 installed), ~884 MB idle RAM, 65 extension dirs (61 active, 3 disabled, 1 orphan), 58.62 GB media/metadata, `CustomNovaX` + `Aniki ReMake`.
-  - 2-round 3-way architecture council (Neon High + Astra High + Opus High) + drift-guarded blueprint + `#change-brief`.
-  - Local Git repo initialized; official Blood `v0.0.25` skill downloaded to `.agents/skills/blood/`.
-- **In Progress (Wave 0 — Spike 0):**
-  - **Toolchain setup (`pc-alberto`)**: Installing LLVM/Clang + `lld-link`, Windows 10/11 SDK / MSVC verification, and `blood-0.0.25-windows-x86_64.zip`.
-  - **Gate C (LiteDB read-only export)**: `LiteDB.dll` loads cleanly in PowerShell 5.1; `dotnet` SDK present on `pc-alberto`; live `games.db` currently locked by running `Playnite.DesktopApp.exe`.
-  - **Gate A (Blood `pkg/ui/win` + `bsqlite` + 3,412-cover grid @ 2K 144 Hz)**: Pending Windows toolchain completion.
-  - **Gate B (Media Foundation MP4 + XInput + `pkg/audio` + Lua host isolation + WinHTTP + deep-link/WebView2)**: Pending Gate A.
+## Current Capabilities & Verified Evidence
+- **Completed & Verified on `pc-alberto` (`tasks/spike-0/evidence/spike0-receipts.md`):**
+  - **Gate A (2K@144Hz D3D12 UI):** 2560×1440 (`2544×1353` physical), 100 distinct real Playnite covers, pre-blurred backdrop, DComp Acrylic toolbar, 3,412 virtualized games → **`p99 = 4.78 ms`, `0/240 > 6.9 ms`, `110.2 MB` post-scroll WS** (8× lower than Playnite's 884 MB), `457 ms` cold start (20 covers).
+  - **Gate B (Windows C11 Shims + Out-of-process Lua `--plugin-host`):** `0` warnings/errors under `-Wall -Wextra -Werror`; **42/42 checks passed (`0 failed, 0 skipped`)** including WinHTTP Schannel TLS + disabled redirects + 12/12 SSRF blocks, DPAPI, Job Object + hidden desktop (`foreground stolen=0`), XInput, NTFS hardlinks, `playcaddy://` URI scheme, Media Foundation software + hardware D3D11 2-phase 100-cycle leak checks; out-of-process NDJSON JSON-RPC 2.0 sandboxed Lua host verified.
+  - **Gate C (`.NET 8` Playnite Importer + C# ↔ Blood `bsqlite` Interchange):** **25/25 xUnit tests passed**; live read-only hardlink migration of Alberto's real **3,423-game** Playnite library passed Pass 1 + Pass 2 idempotency + Pass 3 (`0` errors, `guid_match_rate = 1`, exact 1:1 across all 17 LiteDB DBs); Blood `bsqlite` verified WAL + FTS5 (`rowid = games.id`) + `ROLLBACK` + `COMMIT`, read back cleanly from C# `Microsoft.Data.Sqlite`.
+- **Deferred to W1/W3 Verification:** Live `pkg/audio` WASAPI mute, on-demand WebView2 teardown (`0` residual processes), game launch focus-return, physical controller test, and locale-independent `WorkingSetPrivate` counter in W1/W2 perf harness.
 
-## Blockers / Next Action
-- **Next action:** Finish Windows toolchain check/install on `pc-alberto`, execute Gate C + Gate A + Gate B with raw receipts in `tasks/spike-0/evidence/`, then run cross-family independent review (**Astra XHigh**) before unlocking Wave 1 swarm.
-- **SSH access note:** Windows OpenSSH ControlMaster socket at `/run/user/1000/playcaddy-win.sock` — always invoke sequentially via `ssh -n -T` + `-InputFormat None` + `scp`-copied `.ps1` scripts (never pipe stdin to `powershell -Command -` over Windows `sshd.exe`).
+## Next Action
+1. Commit Spike 0 fixes on `feat/spike-0`, run `wheelsdown land feat/spike-0 --check --json`, run final **Astra XHigh `--fast`** re-review, and land onto `main` + `origin/main` via `wheelsdown land feat/spike-0 --json`.
+2. Initialize root `workspace.blood` and fan out **Wave 1 across 4 concurrent disjoint Git worktrees** (`2× Opus High + 2× Astra High --fast`).
+- **SSH access note:** Windows OpenSSH ControlMaster socket at `/run/user/1000/playcaddy-win.sock` — always invoke sequentially (1 channel at a time) via `ssh -n -T` + `-InputFormat None` + `scp`-copied `.ps1` scripts. Local Linux `blood v0.0.25` at `~/.local/blood/blood` available for parallel worktree `check`/`lint`/VM tests.
