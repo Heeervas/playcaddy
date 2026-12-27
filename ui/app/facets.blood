@@ -1,25 +1,506 @@
+/// The filter panel's state: which sections are open, what is being typed and where the keyboard is.
+/// The choice itself lives in the shell (`live.desktop.facets`), so every list follows it.
 namespace playcaddy.gui
 
-/// What this screen asks the background service for, and what comes back.
-priv enum FacetsAsk { Load }
+@derive(Copy, Eq)
+priv enum FacetSection { Presets, Order, State, Of(playcaddy.desktop.Facet) }
 
-priv struct FacetsData {}
+/// What the text box in use is for.
+@derive(Copy, Eq)
+priv enum FacetTyping { Nothing, Find(playcaddy.desktop.Facet), Save, Rename(i64) }
 
-priv fn facets_message(mut live: Live, msg: playcaddy.renderer.FacetsMsg, now: u64) {
-    match msg {
-        .Clear => choose_filter(mut live, 0),
-    }
+/// What a row does when it is clicked or entered. Parallel to the drawn rows.
+@derive(Copy, Eq)
+priv enum FacetAct {
+    Nothing,
+    Open(FacetSection),
+    ShowAll(FacetSection),
+    MoreFilters,
+    Value(u32),
+    Type(FacetTyping),
+    Strict,
+    Sort(playcaddy.desktop.FacetSort),
+    Turn,
+    Preset(u64),
+    Delete(i64),
+    Hide(u64),
+    ShowHidden,
 }
 
-/// True when the screen used the key.
-priv fn facets_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool { false }
+priv struct FacetsPanel {
+    presets: Vec<StoredPreset> = [],
+    /// The preset on show, until the choice is changed by hand.
+    active: Option<playcaddy.desktop.FacetPreset> = .None,
+    open: Vec<FacetSection> = [.Presets, .State],
+    /// Long lists shown whole.
+    whole: Vec<FacetSection> = [],
+    more: bool = false,
+    typing: FacetTyping = .Nothing,
+    find_in: Option<playcaddy.desktop.Facet> = .None,
+    find: str = "",
+    name: str = "",
+    asks_delete: bool = false,
+    shows_hidden: bool = false,
+    acts: Vec<FacetAct> = [],
+    /// Keyboard and controller act on the panel, and its cursor shows once they were used.
+    focused: bool = false,
+    keys: bool = false,
+    cursor: u64 = 0,
+    was_open: bool = false,
+    /// The button that opened the panel gets the focus back.
+    opener: playcaddy.renderer.RendererMsg = .Filters,
+    returns: bool = false,
+    asked_at: Option<u64> = .None,
+    stale: bool = true,
+}
+
+/// What this screen asks the background service for, and what comes back.
+priv enum FacetsAsk { Load, Save { name: str, rules: str }, Rename { id: i64, name: str }, Delete(i64), Hide { key: str, hidden: bool } }
+
+priv struct StoredPreset { id: i64, key: str, name: str, rules: str, is_own: bool, is_hidden: bool }
+
+/// `index` comes only with a full load.
+priv struct FacetsData { index: Option<playcaddy.desktop.FacetIndex> = .None, presets: Vec<StoredPreset> = [] }
+
+priv const OWN_KIND: str = "saved_filter"
+priv const HIDDEN_KEY: str = "filters.hidden_presets"
 
 priv fn facets_work(app: playcaddy.app.AppRuntime, ask: FacetsAsk) -> FacetsData
     needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
-    match ask { .Load => FacetsData {} }
+    // A photo session and a read-only start never write, whatever the window asked for.
+    if app.read_only && !(ask is .Load) { fail playcaddy.app.AppError.InvalidAction }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    facets_stored(mut db, ask) catch { _ => fail playcaddy.app.AppError.Database }
 }
 
-priv fn facets_update(mut live: Live, data: FacetsData) { live.state.frame.mark_dirty() }
+priv fn facets_stored(mut db: playcaddy.db.Database, ask: FacetsAsk) -> FacetsData
+    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    let data = FacetsData {}
+    let hidden = hidden_presets(mut db)?
+    match ask {
+        .Load => data.index = .Some(load_index(mut db)?),
+        .Save { name, rules } => {
+            // The same name again means the same filter, changed.
+            let same: Option<i64> = .None
+            for row in playcaddy.db.list_collections(mut db, OWN_KIND)? { if row.name == name { same = .Some(row.id) } }
+            if same is .Some(id) { playcaddy.db.update_collection(mut db, id, name, rules)? }
+            else {
+                let key = "$name ${playcaddy.db.now_rfc3339()}"
+                let _ = playcaddy.db.upsert_collection(mut db, playcaddy.db.CollectionRecord { id: 0, kind: OWN_KIND.clone(), external_key: .Some(key), name: name.clone(), rules_json: rules.clone(), origin: "playcaddy" })?
+            }
+        },
+        .Rename { id, name } => {
+            let row = playcaddy.db.get_collection(mut db, id)?
+            if row.kind == OWN_KIND { playcaddy.db.update_collection(mut db, id, name, row.rules_json)? }
+        },
+        .Delete(id) => {
+            // An imported preset stays in the library whatever is asked.
+            if playcaddy.db.get_collection(mut db, id)?.kind == OWN_KIND { playcaddy.db.delete_collection(mut db, id)? }
+        },
+        .Hide { key, hidden: hide } => {
+            hidden.retain { k => k != key }
+            if hide { hidden.push(key.clone()) }
+            playcaddy.db.set_setting(mut db, HIDDEN_KEY, std.json.encode(hidden))?
+        },
+    }
+    for (kind, is_own) in [(OWN_KIND.clone(), true), ("filter_preset", false)] {
+        let stored = playcaddy.db.list_collections(mut db, kind)?
+        for row in stored {
+            let key = row.external_key.clone() ?? ""
+            data.presets.push(StoredPreset { id: row.id, name: row.name.clone(), rules: row.rules_json.clone(), is_own, is_hidden: hidden.contains(key), key: key.clone() })
+        }
+    }
+    data
+}
+
+// Kept apart from the presets themselves: a new import writes those again.
+priv fn hidden_presets(mut db: playcaddy.db.Database) -> Vec<str> needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let text = playcaddy.db.get_setting(mut db, HIDDEN_KEY)? ?? "[]"
+    (try std.json.decode<Vec<str>>(text)).ok() ?? []
+}
+
+priv fn load_index(mut db: playcaddy.db.Database) -> playcaddy.desktop.FacetIndex needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    let named = [f for f in playcaddy.desktop.FACETS if !playcaddy.desktop.facet_role(f).is_empty()]
+    let roles = [playcaddy.desktop.facet_role(f) for f in named]
+    let rows = playcaddy.db.load_facet_rows(mut db, roles.view_of())?
+    let source = playcaddy.desktop.FacetSource { now: playcaddy.db.now_rfc3339(), stores: move rows.stores }
+    for g in rows.games {
+        source.games.push(playcaddy.desktop.FacetGame { id: g.id, added: g.added.clone(), release_date: g.release_date.clone(), user_score: g.user_score,
+            critic_score: g.critic_score, community_score: g.community_score, install_size: g.install_size })
+    }
+    for t in rows.terms { source.terms.push(playcaddy.desktop.FacetTerm { id: t.id, guid: t.guid.clone(), name: playcaddy.renderer.unescape_html_text(t.name) }) }
+    for i in 0..named.len() { source.links.push((named[i], rows.links[i].1.clone())) }
+    playcaddy.desktop.FacetIndex.build(move source)
+}
+
+// The first ones of a long list; the rest is one row away.
+priv const FIRST_VALUES: u64 = 8
+priv const FIRST_PRESETS: u64 = 6
+// Time bands are cut by the clock, so a day-old index would call yesterday "today".
+priv const REFRESH_MS: u64 = 3_600_000
+
+priv const MAIN_FACETS: [playcaddy.desktop.Facet; 5] = [.Store, .Platform, .Genre, .Completion, .Year]
+priv const MORE_FACETS: [playcaddy.desktop.Facet; 16] = [.Playtime, .LastPlayed, .Added, .UserScore, .Critic, .Community, .InstallSize, .Category, .Tag,
+    .Feature, .Developer, .Publisher, .Series, .Source, .AgeRating, .Region]
+
+priv fn facets_message(mut live: Live, msg: playcaddy.renderer.FacetsMsg, now: u64) {
+    live.facets.stale = true
+    if !(msg is .Row(_)) { live.facets.asks_delete = false }
+    match msg {
+        .Clear => {
+            set_picks(mut live, [])
+            live.facets.active = .None
+        },
+        .Close => close_facets(mut live),
+        .Save => {
+            live.state.chrome.filters_open = true
+            if !live.facets.open.contains(FacetSection.Presets) { live.facets.open.push(.Presets) }
+            start_typing(mut live, .Save, "")
+        },
+        .Row(i) => {
+            live.facets.focused = true
+            live.facets.keys = false
+            live.facets.cursor = i
+            facet_act(mut live, act_at(live.facets.acts, i))
+        },
+        .Chip(i) => {
+            let picks = live.desktop.facets.picks
+            live.facets.active = .None
+            set_picks(mut live, [picks[at].clone() for at in 0..picks.len() if at != i])
+        },
+    }
+}
+
+priv fn close_facets(mut live: Live) {
+    live.state.chrome.filters_open = false
+    live.facets.typing = .Nothing
+}
+
+/// Every click passes here first: one elsewhere takes the keyboard back from the panel.
+priv fn facets_clicked(mut live: Live, msg: playcaddy.renderer.RendererMsg) {
+    if msg is .Filters | .Posters(.More) {
+        if !live.state.chrome.filters_open { live.facets.opener = msg.clone() }
+    } else if !(msg is .Facets(_) | .Nav(_)) { live.facets.focused = false }
+}
+
+/// Runs once the bar knows its buttons again, because an open panel leaves room for fewer.
+priv fn facets_return(mut live: Live) {
+    if !live.facets.returns { return }
+    live.facets.returns = false
+    let buttons = playcaddy.renderer.toolbar_actions(live.state.chrome)
+    let home = buttons.find_index({ b => b == live.facets.opener }) ?? buttons.find_index({ b => b == .Filters }) ?? 0
+    let _ = live.desktop.nav.dispatch(.Focus(.Toolbar))
+    live.desktop.nav.toolbar_index = home
+}
+
+priv fn covers_library(live: Live) -> bool { live.state.last_viewport.width < playcaddy.renderer.FILTERS_BESIDE }
+
+priv fn set_picks(mut live: Live, picks: Vec<playcaddy.desktop.FacetPick>) { live.desktop.set_facets(picks, live.desktop.facets.all) }
+
+priv fn start_typing(mut live: Live, typing: FacetTyping, text: str) {
+    live.facets.typing = typing
+    live.facets.name = text.clone()
+    live.facets.focused = true
+    build_facets(mut live)
+    // The box may have just appeared, so the cursor looks for it.
+    live.facets.cursor = live.facets.acts.find_index({ a => a == .Type(typing) }) ?? live.facets.cursor
+    show_cursor(mut live)
+}
+
+priv fn facet_act(mut live: Live, act: FacetAct) {
+    if !(act is .Delete(_)) { live.facets.asks_delete = false }
+    if live.facets.typing != .Nothing && act != .Type(live.facets.typing) { live.facets.typing = .Nothing }
+    match act {
+        .Nothing => {},
+        .Open(section) => {
+            if live.facets.open.contains(section) { live.facets.open.retain { o => o != section } } else { live.facets.open.push(section) }
+            if section is .Of(facet) && live.facets.find_in == .Some(facet) { live.facets.find_in = .None }
+        },
+        .ShowAll(section) => if live.facets.whole.contains(section) { live.facets.whole.retain { o => o != section } } else { live.facets.whole.push(section) },
+        .MoreFilters => live.facets.more = !live.facets.more,
+        .Value(value) => {
+            let of = live.desktop.facets.index.values[value.to_u64()]
+            let pick = playcaddy.desktop.FacetPick { facet: of.facet, key: of.key.clone() }
+            let picks = live.desktop.facets.picks.clone()
+            // The key's case may differ in a preset, so chosen is asked by number.
+            if live.desktop.facets.has(value) { picks.retain { p => live.desktop.facets.index.find(p.facet, p.key) != .Some(value) } } else { picks.push(move pick) }
+            live.facets.active = .None
+            set_picks(mut live, picks)
+        },
+        .Type(typing) => {
+            if typing is .Rename(id) && live.facets.typing != typing {
+                let name = if live.facets.presets.find_index({ p => p.id == id }) is .Some(at) { live.facets.presets[at].name.clone() } else { "" }
+                start_typing(mut live, typing, name)
+            } else {
+                if typing is .Find(facet) && live.facets.find_in != .Some(facet) {
+                    live.facets.find_in = .Some(facet)
+                    live.facets.find = ""
+                }
+                live.facets.typing = typing
+            }
+        },
+        .Strict => {
+            let all = !live.desktop.facets.all
+            live.facets.active = .None
+            live.desktop.set_facets(live.desktop.facets.picks.clone(), all)
+        },
+        .Sort(sort) => {
+            if live.desktop.facet_sort() == sort { return turn_order(mut live) }
+            match sort {
+                .Field(by) => live.desktop.set_sort(by, playcaddy.desktop.natural_sort_dir(by)),
+                .Order(order) => live.desktop.set_facet_order(order, .Desc),
+            }
+        },
+        .Turn => turn_order(mut live),
+        .Preset(i) => {
+            let .Some(row) = live.facets.presets.get_cloned(i) else { return }
+            if live.facets.active is .Some(shown) && shown.id == row.id {
+                live.facets.active = .None
+                live.desktop.set_facets([], false)
+                return
+            }
+            let preset = live.desktop.facets.index.read_preset(row.id, row.name, row.is_own, row.rules)
+            live.desktop.apply_preset(preset)
+            live.facets.active = .Some(preset)
+        },
+        .Delete(id) => {
+            if !live.facets.asks_delete {
+                live.facets.asks_delete = true
+                return
+            }
+            live.facets.asks_delete = false
+            live.facets.active = .None
+            facets_write(mut live, .Delete(id))
+        },
+        .Hide(i) => {
+            let .Some(row) = live.facets.presets.get_cloned(i) else { return }
+            facets_write(mut live, .Hide { key: row.key.clone(), hidden: !row.is_hidden })
+        },
+        .ShowHidden => live.facets.shows_hidden = !live.facets.shows_hidden,
+    }
+}
+
+priv fn turn_order(mut live: Live) {
+    let dir: playcaddy.model.SortDir = if live.desktop.toolbar.sort_dir == .Asc { .Desc } else { .Asc }
+    match live.desktop.facet_sort() {
+        .Field(by) => live.desktop.set_sort(by, dir),
+        .Order(order) => live.desktop.set_facet_order(order, dir),
+    }
+}
+
+/// Photographs look at a real library, so nothing they press may change it.
+priv fn facets_write(mut live: Live, move ask: FacetsAsk) {
+    if live.offscreen { return }
+    live.pending.push(.Facets(move ask))
+}
+
+/// The box is done: a name is stored, a search simply stays.
+priv fn finish_typing(mut live: Live) {
+    let typing = live.facets.typing
+    live.facets.typing = .Nothing
+    let name = live.facets.name.trim()
+    if typing is .Find(_) || typing == .Nothing || name.is_empty() { return }
+    if typing is .Rename(id) { return facets_write(mut live, .Rename { id, name }) }
+    let bar = live.desktop.toolbar
+    let rules = playcaddy.desktop.facet_rules(live.desktop.facets.picks, live.desktop.facets.all, bar.query, live.desktop.facet_sort(), bar.sort_dir)
+    facets_write(mut live, .Save { name, rules })
+}
+
+/// True when the screen used the key. The panel answers first while it has the focus; Escape closes
+/// it from anywhere.
+priv fn facets_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bool {
+    live.facets.keys = true
+    if !live.state.chrome.filters_open || live.state.chrome.page != .Library || live.desktop.overlay.is_some() || live.desktop.nav.activity_open
+        || live.desktop.toolbar.search_focused || mods.ctrl || mods.cmd || key == .F(11) { return false }
+    live.facets.stale = true
+    if key == .Escape {
+        if !live.facets.focused || live.facets.typing == .Nothing { close_facets(mut live) }
+        else {
+            live.facets.typing = .Nothing
+            live.facets.asks_delete = false
+        }
+        return true
+    }
+    let zone = live.desktop.nav.zone
+    if !live.facets.focused {
+        // The panel stands last, after the grid or its inspector.
+        let last = zone == .Details || (zone == .Grid && live.desktop.nav.layout.details_width <= 0.0)
+        if (key == .Tab && !mods.shift && last) || (key == .Tab && mods.shift && zone == .Toolbar) {
+            live.facets.focused = true
+            return true
+        }
+        return false
+    }
+    // Over the library there is nowhere else to go: Tab walks the panel.
+    if key == .Tab && !covers_library(live) {
+        live.facets.focused = false
+        live.facets.typing = .Nothing
+        let _ = live.desktop.nav.dispatch(.Focus(if mods.shift { .Grid } else { .Toolbar }))
+        return true
+    }
+    let count = live.facets.acts.len()
+    let foot = playcaddy.renderer.facets_foot(live.state.chrome, live.state.last_viewport.width)
+    let at = std.num.min(live.facets.cursor, count + foot.len() - 1)
+    let act = act_at(live.facets.acts, at)
+    if live.facets.typing != .Nothing && key is .Char(_) | .Backspace | .Space {
+        type_facet(mut live, key)
+        return true
+    }
+    match key {
+        .Up | .Down | .Tab => {
+            live.facets.typing = .Nothing
+            live.facets.cursor = next_stop(live.facets.acts, count + foot.len(), at, key == .Down || (key == .Tab && !mods.shift))
+        },
+        .PageUp | .PageDown | .Home | .End => {
+            live.facets.typing = .Nothing
+            let to = match key {
+                .PageUp => at.saturating_sub(10),
+                .PageDown => std.num.min(at + 10, count - 1),
+                .Home => 0,
+                _ => count - 1,
+            }
+            live.facets.cursor = if act_at(live.facets.acts, to) == .Nothing { next_stop(live.facets.acts, count + foot.len(), to, true) } else { to }
+        },
+        .Left | .Right => {
+            // The heading above the cursor opens and closes from any of its rows.
+            let head = at
+            while head > 0 && !(act_at(live.facets.acts, head) is .Open(_)) { head -= 1 }
+            if act_at(live.facets.acts, head) is .Open(section) {
+                live.facets.typing = .Nothing
+                live.facets.cursor = head
+                if live.facets.open.contains(section) == (key == .Left) { facet_act(mut live, .Open(section)) }
+            }
+        },
+        .Enter if live.facets.typing != .Nothing => finish_typing(mut live),
+        .Enter | .Space => {
+            if at >= count { facets_message(mut live, foot[at - count].1, now) } else { facet_act(mut live, act) }
+        },
+        .Char(_) => {
+            // Typing inside a long section searches it.
+            let box_at = at
+            while box_at > 0 && !(act_at(live.facets.acts, box_at) is .Open(_)) && !(act_at(live.facets.acts, box_at) is .Type(.Find(_))) { box_at -= 1 }
+            if act_at(live.facets.acts, box_at) is .Type(typing) {
+                facet_act(mut live, .Type(typing))
+                live.facets.cursor = box_at
+                type_facet(mut live, key)
+            }
+        },
+        // The game behind must not react to a key meant for the panel.
+        _ => return true,
+    }
+    build_facets(mut live)
+    show_cursor(mut live)
+    true
+}
+
+priv fn type_facet(mut live: Live, key: ui.KeyIn) {
+    if live.facets.typing is .Find(_) { live.facets.find = search_text(live.facets.find, key) } else { live.facets.name = search_text(live.facets.name, key) }
+}
+
+priv fn act_at(acts: Vec<FacetAct>, i: u64) -> FacetAct { acts.get(i) ?? .Nothing }
+
+/// The next row that does something, staying put at either end.
+priv fn next_stop(acts: Vec<FacetAct>, count: u64, at: u64, forward: bool) -> u64 {
+    let to = at
+    loop {
+        if (forward && to + 1 >= count) || (!forward && to == 0) { return at }
+        to = if forward { to + 1 } else { to - 1 }
+        if to >= acts.len() || acts[to] != .Nothing { return to }
+    }
+}
+
+/// Scrolls just enough for the cursor's row, leaving room for a pinned heading above it.
+priv fn show_cursor(mut live: Live) {
+    let rows = live.state.chrome.facets.rows
+    if live.facets.cursor >= rows.len() { return }
+    let top: f32 = 0.0
+    for i in 0..live.facets.cursor { top += playcaddy.renderer.facet_row_height(rows[i].kind) }
+    let low = top + playcaddy.renderer.facet_row_height(rows[live.facets.cursor].kind)
+    let room = playcaddy.renderer.facets_room(live.state.last_viewport)
+    let above = if rows[live.facets.cursor].kind == .Section { 0.0 } else { 46.0f32 }
+    let scroll = live.state.chrome.facets.scroll
+    if top - above < scroll { scroll = top - above }
+    if low > scroll + room { scroll = low - room }
+    live.state.chrome.facets.scroll = std.f32.max(0.0, scroll)
+}
+
+/// The wheel over the panel moves its rows. True when the pointer is there.
+priv fn facets_wheel(mut live: Live, forward: bool) -> bool {
+    if !live.state.chrome.filters_open || live.state.chrome.page != .Library { return false }
+    let window = live.state.last_viewport.width
+    // On a narrow window the library behind the panel must not move either.
+    if live.pointer_x < window - playcaddy.renderer.facets_width(window) { return window < playcaddy.renderer.FILTERS_BESIDE }
+    live.state.chrome.facets.scroll += if forward { 108.0f32 } else { -108.0 }
+    clamp_scroll(mut live)
+    live.state.frame.mark_dirty()
+    true
+}
+
+priv fn clamp_scroll(mut live: Live) {
+    let whole: f32 = 0.0
+    for row in live.state.chrome.facets.rows { whole += playcaddy.renderer.facet_row_height(row.kind) }
+    let most = std.f32.max(0.0, whole - playcaddy.renderer.facets_room(live.state.last_viewport))
+    live.state.chrome.facets.scroll = std.f32.max(0.0, std.f32.min(most, live.state.chrome.facets.scroll))
+}
+
+/// The first frame of the library asks for everything, so that opening the panel finds it ready.
+priv fn facets_ask(mut live: Live, now_ms: u64) {
+    let old = live.facets.asked_at is .Some(at) && now_ms > at + REFRESH_MS && live.state.chrome.filters_open
+    if live.facets.asked_at.is_some() && !old { return }
+    live.facets.asked_at = .Some(now_ms)
+    live.pending.push(.Facets(.Load))
+}
+
+priv fn facets_update(mut live: Live, data: FacetsData) {
+    if data.index is .Some(index) { live.desktop.set_facet_index(index.clone()) }
+    live.facets.presets = [p.clone() for p in data.presets]
+    live.facets.stale = true
+    if live.facets.active is .Some(shown) {
+        if live.facets.presets.find_index({ p => p.id == shown.id }) is .Some(at) { live.facets.active = .Some(playcaddy.desktop.FacetPreset { name: live.facets.presets[at].name.clone(), ..shown.clone() }) }
+    }
+    project(mut live)
+}
+
+/// "3 más" is about stores, so the panel opens on them.
+priv fn place_cursor(mut live: Live) {
+    live.facets.cursor = 0
+    live.state.chrome.facets.scroll = 0.0
+    if live.facets.opener != .Posters(.More) { return }
+    if !live.facets.open.contains(FacetSection.Of(.Store)) { live.facets.open.push(.Of(.Store)) }
+    build_facets(mut live)
+    live.facets.cursor = live.facets.acts.find_index({ a => a == .Open(.Of(.Store)) }) ?? 0
+    // The heading at the top leaves the most stores in sight.
+    let rows = live.state.chrome.facets.rows
+    let top: f32 = 0.0
+    for i in 0..std.num.min(live.facets.cursor, rows.len()) { top += playcaddy.renderer.facet_row_height(rows[i].kind) }
+    live.state.chrome.facets.scroll = top
+}
+
+/// Keeps rows, chips and focus in step with the shell. Runs before the layout is solved.
+priv fn facets_sync(mut live: Live) {
+    // The search box lies under a panel that covers the library.
+    if live.desktop.toolbar.search_focused && covers_library(live) { live.state.chrome.filters_open = false }
+    let open = live.state.chrome.filters_open
+    if open != live.facets.was_open {
+        live.facets.was_open = open
+        live.facets.returns = !open && live.facets.focused
+        live.facets.focused = open
+        live.facets.stale = true
+        if open { place_cursor(mut live) }
+    }
+    if live.desktop.toolbar.search_focused || live.state.chrome.page != .Library { live.facets.focused = false }
+    else if open && covers_library(live) { live.facets.focused = true }
+    live.state.chrome.posters.sort_shown = live.desktop.facets.order.is_none()
+    live.state.chrome.posters.beside = live.state.last_viewport.width >= playcaddy.renderer.FILTERS_BESIDE
+    if live.facets.stale || live.facets_seen != live.desktop.facets.revision {
+        live.facets_seen = live.desktop.facets.revision
+        build_facets(mut live)
+        clamp_scroll(mut live)
+    }
+    live.state.chrome.facets.typing = live.facets.typing != .Nothing
+    live.state.chrome.facets.cursor = if live.facets.focused && (live.facets.keys || live.facets.typing != .Nothing) { .Some(live.facets.cursor) } else { .None }
+}
 
 /// The pictures this screen is about to draw, most important first.
 priv fn facets_art(live: Live, mut wants: Vec<ArtWant>) {}

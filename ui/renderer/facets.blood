@@ -1,35 +1,293 @@
-/// The filter panel that slides beside any library view.
+/// The filter panel and the chips above the library. The app decides the rows; here they are only
+/// drawn. Every row has a known height, so a list of two thousand tags costs what fits on screen.
 namespace playcaddy.renderer
 
 @derive(Copy, Eq)
-pub enum FacetsMsg { Clear }
+pub enum FacetsMsg { Clear, Close, Save, Row(u64), Chip(u64) }
 
-pub struct FacetsView { pub loaded: bool = false }
+@derive(Copy, Eq)
+pub enum FacetRowKind { Section, Group, Find, Name, Value, Radio, Switch, Action, Note }
 
-priv fn draw_filters(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
-    let p = t.palette
-    let bg = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.background)), clip_children: true })
-    v.row("filters", ui.Box { w: .Fixed(FILTERS), h: .Fill, style: bg }) { v =>
-        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: look.hair })
-        v.col("panel", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 14.0) }) { v =>
-            v.row("head", ui.Box { align: .Center }) { v =>
-                v.text_box("title", "Filtros", .Fill, .Hug, look.strong)
-                icon_button(mut v, t, look, "close", ICON_CLOSE, "Cerrar filtros", 32.0, Spot {}, .Filters)
+pub struct FacetRow {
+    pub kind: FacetRowKind,
+    /// Names the row while others come and go around it.
+    pub key: str,
+    pub label: str,
+    /// A closed section's choice, or what a text field says while it is empty.
+    pub note: str = "",
+    pub count: Option<u64> = .None,
+    pub on: bool = false,
+}
+
+pub struct FacetsView {
+    pub loaded: bool = false,
+    pub rows: Vec<FacetRow> = [],
+    /// What is chosen, in words, for the strip above the library.
+    pub chips: Vec<str> = [],
+    /// Rules of the shown preset that are not followed.
+    pub skipped: u64 = 0,
+    pub scroll: f32 = 0.0,
+    /// The row the keyboard is on; the footer's buttons follow the last row.
+    pub cursor: Option<u64> = .None,
+    pub typing: bool = false,
+}
+
+/// Room for names as long as his; the count keeps its own column.
+pub const FILTERS: f32 = 340.0
+/// From this window width the panel stands beside the library; below, it covers it.
+pub const FILTERS_BESIDE: f32 = 900.0
+priv const FILTERS_HEAD: f32 = 56.0
+priv const FILTERS_FOOT: f32 = 60.0
+priv const CHIPS: f32 = 46.0
+priv const PANEL_PAD: f32 = 16.0
+
+pub fn facet_row_height(kind: FacetRowKind) -> f32 {
+    match kind {
+        .Section | .Group => 46.0,
+        .Find | .Name => 46.0,
+        .Switch => 60.0,
+        .Note => 42.0,
+        .Value | .Radio | .Action => 36.0,
+    }
+}
+
+/// Height the rows scroll in.
+pub fn facets_room(vp: playcaddy.theme_engine.Viewport) -> f32 { std.f32.max(1.0, vp.height - 56.0 - FILTERS_HEAD - FILTERS_FOOT) }
+
+/// The panel's width when it covers the library: a strip of it stays visible to go back to.
+pub fn facets_width(window: f32) -> f32 { if window >= FILTERS_BESIDE { FILTERS } else { std.f32.min(440.0, window - RAIL) } }
+
+/// Open, or with something chosen, the strip has its place whatever it says: picking and removing
+/// values never moves the games.
+pub fn chips_height(c: Chrome) -> f32 {
+    if c.page == .Library && c.view != .Details && (c.filters_open || !c.facets.chips.is_empty()) { CHIPS } else { 0.0 }
+}
+
+/// Buttons under the rows, in keyboard order.
+pub fn facets_foot(c: Chrome, window: f32) -> Vec<(str, FacetsMsg)> {
+    let foot: Vec<(str, FacetsMsg)> = []
+    if window < FILTERS_BESIDE { foot.push(("Ver los juegos", .Close)) }
+    if !c.facets.chips.is_empty() {
+        foot.push(("Guardar filtro", .Save))
+        foot.push(("Borrar todo", .Clear))
+    }
+    foot
+}
+
+priv fn games_in_words(n: u64) -> str { if n == 1 { "1 juego" } else { "${grouped(n)} juegos" } }
+
+/// The strip above the library: what is chosen, each with its cross.
+priv fn draw_chips(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
+    let c = s.chrome
+    let high = chips_height(c)
+    if high == 0.0 { return }
+    let font = type_font(t, 0.93, ui.FACE_USER)
+    let text = v.style(ui.Style { color: .Some(ink_to_ui_color(t.palette.text)), font })
+    let cross = v.style(ui.Style { color: .Some(ink_to_ui_color(t.palette.text_muted)), font: type_font(t, 0.7, FACE_ICONS) })
+    let shape = v.style(ui.Style { radius: 15.0, bg: .Some(look.pick), hover_bg: .Some(look.pick_hover), pressed_bg: .Some(look.pick_hover) })
+    let clear = "Borrar todo"
+    let skipped = if c.facets.skipped == 0 { "" } else if c.facets.skipped == 1 { "1 regla no aplicada" } else { "${c.facets.skipped} reglas no aplicadas" }
+    let room = c.posters.room - 2.0 * EDGE - v.measure_text(clear, font) - 34.0 - (if skipped.is_empty() { 0.0 } else { v.measure_text(skipped, font) + 30.0 })
+    let more_room = v.measure_text("y 88 más", font) + 34.0
+    v.col("chips", ui.Box { h: .Fixed(high) }) { v =>
+        v.row("line", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(EDGE, 0.0) }) { v =>
+            let chips = c.facets.chips
+            if chips.is_empty() { v.text("none", "Sin filtros. Lo que elijas en el panel aparecerá aquí.", look.note) }
+            let used: f32 = 0.0
+            let shown: u64 = 0
+            while shown < chips.len() {
+                let label = one_line(mut v, chips[shown], font, 260.0)
+                let w = std.f32.ceil(v.measure_text(label, font)) + 46.0
+                let last = shown + 1 == chips.len()
+                if used + w + (if last { 0.0 } else { more_room }) > room && shown > 0 { break }
+                v.row("chip-${chips[shown]}", ui.Box { w: .Fixed(w), h: .Fixed(30.0), align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(12.0, 0.0), style: shape }) { v =>
+                    v.on_click(.Facets(.Chip(shown)))
+                    v.describe_label("Quitar ${chips[shown]}")
+                    v.text("name", label, text)
+                    v.text("x", ICON_CLOSE, cross)
+                }
+                used += w + 8.0
+                shown += 1
             }
-            v.scroll("presets", ui.Box { h: .Fill, gap: 2.0 }) { v =>
-                for i in 0..s.chrome.presets.len() {
-                    if i == 0 { v.text("state", "Estado", look.note) }
-                    if i == RAIL_SCOPES { v.spacer("air", .Fill, .Fixed(12.0)); v.text("store", "Tienda y otros", look.note) }
-                    let on = s.chrome.active == i
-                    let row = v.style(ui.Style { radius: t.radii.control, hover_bg: .Some(if on { look.pick_hover } else { look.hover }), bg: if on { .Some(look.pick) } else { .None } })
-                    v.row("preset-$i", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: row }) { v =>
-                        v.on_click(.Filter(i))
-                        v.text_box("name", s.chrome.presets[i].label, .Fill, .Hug, if on { look.accent } else { look.body })
-                        v.text("count", grouped(s.chrome.presets[i].count), look.note)
-                    }
+            if shown < chips.len() { ghost_button(mut v, t, look, "more", "", "y ${chips.len() - shown} más", Spot {}, .Filters) }
+            if !chips.is_empty() {
+                v.row("clear", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { radius: 15.0, hover_bg: .Some(look.hover), pressed_bg: .Some(look.pick_hover) }) }) { v =>
+                    v.on_click(.Facets(.Clear))
+                    v.text("label", clear, look.accent)
                 }
             }
-            ghost_button(mut v, t, look, "reset", "", "Restablecer", Spot {}, .Filter(0))
+            if !skipped.is_empty() { v.text("skipped", skipped, look.note) }
+        }
+        hair_line(mut v, "rule", look)
+    }
+}
+
+priv fn draw_filters(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
+    let window = v.width()
+    let width = facets_width(window)
+    let room = facets_room(playcaddy.theme_engine.Viewport { width: window, height: v.height() })
+    let bg = v.style(ui.Style { bg: .Some(ink_to_ui_color(t.palette.surface)) })
+    v.row("filters", ui.Box { w: .Fixed(width), h: .Fill, style: bg }) { v =>
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: look.hair })
+        v.col("panel", ui.Box { h: .Fill }) { v =>
+            v.row("head", ui.Box { h: .Fixed(FILTERS_HEAD), align: .Center, gap: 10.0, pad: ui.Insets { left: PANEL_PAD, top: 0.0, right: 10.0, bottom: 0.0 } }) { v =>
+                v.text("title", "Filtros", look.value)
+                v.text("found", games_in_words(s.games.len()), look.muted)
+                v.spacer("push", .Fill, .Fixed(1.0))
+                icon_button(mut v, t, look, "close", ICON_CLOSE, "Cerrar los filtros", 36.0, Spot { flip: true }, .Facets(.Close))
+            }
+            hair_line(mut v, "rule", look)
+            draw_facet_rows(s, t, look, width - 1.0, room, mut v)
+            hair_line(mut v, "foot-rule", look)
+            v.row("foot", ui.Box { h: .Fixed(FILTERS_FOOT - 2.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { v =>
+                let foot = facets_foot(s.chrome, window)
+                if foot.is_empty() { v.text("hint", "Elige uno o varios valores", look.note) }
+                for i in 0..foot.len() {
+                    let focus = s.chrome.facets.cursor == .Some(s.chrome.facets.rows.len() + i)
+                    if foot[i].1 == .Close && !focus { primary_button(mut v, t, "foot-$i", "", foot[i].0, 34.0, t.radii.control, .Facets(foot[i].1)) }
+                    else { ghost_button(mut v, t, look, "foot-$i", "", foot[i].0, Spot { focus }, .Facets(foot[i].1)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_facet_rows(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, width: f32, room: f32, mut v: ui.View<RendererMsg>) {
+    let f = s.chrome.facets
+    if !f.loaded {
+        v.col("loading", ui.Box { h: .Fixed(room), pad: ui.Insets.all(PANEL_PAD) }) { v => v.text("text", "Preparando los filtros…", look.muted) }
+        return
+    }
+    let at = if t.effects.motion { v.spring("scroll", f.scroll, motion.SWIFT) } else { f.scroll }
+    let first: u64 = 0
+    let top: f32 = 0.0
+    let head: Option<u64> = .None
+    while first < f.rows.len() && top + facet_row_height(f.rows[first].kind) <= at {
+        if f.rows[first].kind == .Section { head = .Some(first) }
+        top += facet_row_height(f.rows[first].kind)
+        first += 1
+    }
+    let end = first
+    let low = top
+    while end < f.rows.len() && low < at + room {
+        low += facet_row_height(f.rows[end].kind)
+        end += 1
+    }
+    let whole = low
+    for i in end..f.rows.len() { whole += facet_row_height(f.rows[i].kind) }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("rows", ui.Box { h: .Fixed(room), style: clip }) { v =>
+        v.list("list", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: top - at, sticky: .None, count: f.rows.len() }) { v =>
+            for i in first..end { facet_row(s, t, look, i, width, false, mut v) }
+        }
+        // Deep in a long list its heading stays in reach, until the next one pushes it out.
+        if head is .Some(section) && first < f.rows.len() && f.rows[first].kind != .Section && f.rows[first].kind != .Group {
+            let next = first
+            let below = top - at
+            while next < end && f.rows[next].kind != .Section && f.rows[next].kind != .Group {
+                below += facet_row_height(f.rows[next].kind)
+                next += 1
+            }
+            if below > facet_row_height(.Section) || next == end { v.col("pinned", ui.Box { h: .Hug }) { v => facet_row(s, t, look, section, width, true, mut v) } }
+        }
+        if whole > room {
+            let size = std.f32.max(36.0, room * room / whole)
+            let thumb = v.style(ui.Style { bg: .Some(tone(t.palette.surface, ink_to_ui_color(t.palette.text), 0.28)), radius: 2.0 })
+            v.row("position", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: (room - size) * std.f32.min(1.0, at / (whole - room)), right: 3.0, bottom: 0.0 } }) { v =>
+                v.decorative()
+                v.rect("thumb", ui.Box { w: .Fixed(4.0), h: .Fixed(size), style: thumb })
+            }
+        }
+    }
+}
+
+priv fn facet_row(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, i: u64, width: f32, pinned: bool, mut v: ui.View<RendererMsg>) {
+    let p = t.palette
+    let row = s.chrome.facets.rows[i]
+    let focus = s.chrome.facets.cursor == .Some(i) && !pinned
+    let high = facet_row_height(row.kind)
+    let msg = RendererMsg.Facets(.Row(i))
+    // Everything but the padding on both sides.
+    let inner = width - 2.0 * PANEL_PAD
+    let ground = v.style(ui.Style { bg: if pinned { .Some(ink_to_ui_color(p.surface)) } else { .None } })
+    let face = v.style(ui.Style { radius: t.radii.control, hover_bg: .Some(look.hover), pressed_bg: .Some(look.pick_hover), border: .Some(ink_to_ui_color(p.focus)), border_w: if focus { 2.0 } else { 0.0 } })
+    v.col(row.key, ui.Box { h: .Fixed(high), style: ground, pad: ui.Insets.xy(PANEL_PAD - 8.0, 0.0) }) { v =>
+        match row.kind {
+            .Section | .Group => {
+                if i > 0 && !pinned { hair_line(mut v, "rule", look) }
+                v.row("row", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0), style: face }) { v =>
+                    v.on_click(msg)
+                    v.describe_label(row.label)
+                    let bold = type_font(t, 1.0, FACE_STRONG)
+                    v.text("name", row.label, look.strong)
+                    let left = inner - v.measure_text(row.label, bold) - 34.0
+                    v.row("chosen", ui.Box { justify: .End }) { v =>
+                        if !row.note.is_empty() { v.text("note", one_line(mut v, row.note, type_font(t, 0.88, ui.FACE_USER), left), v.style(ui.Style { color: .Some(ink_to_ui_color(p.accent)), font: type_font(t, 0.88, ui.FACE_USER) })) }
+                    }
+                    v.text("arrow", if row.on { "\u{E70E}" } else { "\u{E70D}" }, v.style(ui.Style { color: .Some(ink_to_ui_color(p.text_muted)), font: type_font(t, 0.8, FACE_ICONS) }))
+                }
+            },
+            .Find | .Name => {
+                let live = focus && s.chrome.facets.typing
+                let field = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.background)), radius: 3.0, border_w: 1.0, border: .Some(ink_to_ui_color(if live { p.accent } else { p.border })) })
+                v.row("row", ui.Box { h: .Fixed(38.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0), style: field }) { v =>
+                    v.on_click(msg)
+                    v.describe_label(row.note)
+                    if row.kind == .Find { v.text("icon", ICON_SEARCH, look.icon_muted) }
+                    if row.label.is_empty() && !live { v.text("hint", row.note, look.muted) }
+                    else { v.text("text", if live { "${row.label}│" } else { row.label.clone() }, look.body) }
+                }
+            },
+            .Note => {
+                flow_text(mut v, "row", row.label, look.note, type_font(t, 0.88, ui.FACE_USER), inner, 18.0)
+            },
+            .Switch => switch_row(mut v, t, look, "row", row.label, row.note, row.on, focus, msg),
+            .Value | .Radio | .Action => {
+                v.row("row", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0, 0.0), style: face }) { v =>
+                    v.on_click(msg)
+                    v.describe_label(row.label)
+                    let left = inner
+                    if row.kind != .Action {
+                        facet_mark(t, look, row.kind == .Radio, row.on, mut v)
+                        left -= 30.0
+                    }
+                    let count = if row.count is .Some(n) { grouped(n) } else { "" }
+                    let small = type_font(t, 0.93, FACE_STRONG)
+                    if !count.is_empty() { left -= v.measure_text(count, small) + 12.0 }
+                    let face = type_font(t, 1.0, if row.on { FACE_STRONG } else { ui.FACE_USER })
+                    v.text("name", one_line(mut v, row.label, face, left), if row.kind == .Action { look.accent } else if row.on { look.strong } else { look.body })
+                    if !count.is_empty() {
+                        v.spacer("push", .Fill, .Fixed(1.0))
+                        v.text("count", count, v.style(ui.Style { color: .Some(ink_to_ui_color(p.text_muted)), font: small }))
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// A box for values that add up, a ring for a choice of one.
+priv fn facet_mark(t: playcaddy.theme_engine.ResolvedTheme, look: Look, round: bool, on: bool, mut v: ui.View<RendererMsg>) {
+    let p = t.palette
+    let edge = tone(p.surface, ink_to_ui_color(p.text), 0.42)
+    let shape = v.style(ui.Style { radius: if round { 9.0 } else { 4.0 }, border_w: if on { 0.0 } else { 1.5 }, border: .Some(edge), bg: if on { .Some(ink_to_ui_color(p.accent)) } else { .None } })
+    v.row("mark", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: shape }) { v =>
+        if on && round { v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { radius: 3.5, bg: .Some(ink_to_ui_color(p.accent_text)) }) }) }
+        else if on { v.text("tick", ICON_CHECK, v.style(ui.Style { color: .Some(ink_to_ui_color(p.accent_text)), font: type_font(t, 0.8, FACE_ICONS) })) }
+    }
+}
+
+/// On a narrow window the panel lies over the library, and a tap beside it goes back.
+priv fn draw_filters_over(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
+    let cover = v.style(ui.Style { overlay: true })
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.srgb(5, 7, 14, 0.62)) })
+    v.col("filters-over", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 56.0, right: 0.0, bottom: 0.0 }, style: cover }) { v =>
+        v.row("line", ui.Box { h: .Fill }) { v =>
+            v.row("beside", ui.Box { h: .Fill, style: shade }) { v =>
+                v.on_click(.Facets(.Close))
+                v.describe_label("Cerrar los filtros")
+            }
+            draw_filters(s, t, look, mut v)
         }
     }
 }
