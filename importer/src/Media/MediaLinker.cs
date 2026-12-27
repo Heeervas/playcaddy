@@ -8,6 +8,8 @@ public sealed record TransferredFile(string RelativePath, long ByteSize);
 
 public sealed record StagedFile(string StagedPath, string PublishedPath);
 
+public sealed record PublishedBackup(string PublishedPath, string? BackupPath);
+
 public sealed class TransferReport
 {
     public int SourceFiles { get; set; }
@@ -91,13 +93,63 @@ public sealed class MediaLinker
         return report;
     }
 
-    /// <summary>Renames staged files over the published ones. Call only after a clean reconciliation.</summary>
-    public static void Publish(TransferReport report)
+    /// <summary>
+    /// Moves staged files into place, saving backups of overwritten files in <paramref name="backupRoot"/>
+    /// so <see cref="Rollback"/> can restore the prior generation if any subsequent step fails.
+    /// </summary>
+    public static void Publish(TransferReport report, string backupRoot, List<PublishedBackup> journal)
     {
         foreach (StagedFile file in report.Staged)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(file.PublishedPath)!);
-            File.Move(file.StagedPath, file.PublishedPath, overwrite: true);
+            string? backupPath = null;
+            if (File.Exists(file.PublishedPath))
+            {
+                Directory.CreateDirectory(backupRoot);
+                backupPath = Path.Combine(backupRoot, $"{journal.Count}.bak");
+                File.Move(file.PublishedPath, backupPath, overwrite: true);
+            }
+
+            try
+            {
+                File.Move(file.StagedPath, file.PublishedPath, overwrite: true);
+                journal.Add(new PublishedBackup(file.PublishedPath, backupPath));
+            }
+            catch
+            {
+                if (backupPath is not null && File.Exists(backupPath) && !File.Exists(file.PublishedPath))
+                {
+                    File.Move(backupPath, file.PublishedPath, overwrite: true);
+                }
+
+                throw;
+            }
+        }
+    }
+
+    /// <summary>Best-effort reverse restore of files moved by <see cref="Publish"/>.</summary>
+    public static void Rollback(List<PublishedBackup> journal)
+    {
+        for (int index = journal.Count - 1; index >= 0; index--)
+        {
+            PublishedBackup entry = journal[index];
+            try
+            {
+                if (entry.BackupPath is not null && File.Exists(entry.BackupPath))
+                {
+                    File.Move(entry.BackupPath, entry.PublishedPath, overwrite: true);
+                }
+                else if (File.Exists(entry.PublishedPath))
+                {
+                    File.Delete(entry.PublishedPath);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
         }
     }
 
@@ -108,11 +160,21 @@ public sealed class MediaLinker
         var existing = new FileInfo(paths.PublishedPath);
 
         bool isNewer = existing.Exists && existing.LastWriteTimeUtc > sourceInfo.LastWriteTimeUtc;
-        // A file hardlinked by an earlier import always looks unchanged, but copy mode must detach it.
-        bool isUnchanged = existing.Exists
-            && existing.Length == sourceInfo.Length
-            && existing.LastWriteTimeUtc == sourceInfo.LastWriteTimeUtc
-            && !(mode == TransferMode.Copy && HardLink.AreSamePhysicalFile(source, paths.PublishedPath));
+        bool sameInode = existing.Exists && HardLink.AreSamePhysicalFile(source, paths.PublishedPath);
+        // Never trust size+mtime alone: verify same physical inode (hardlink mode) or exact SHA-256 content.
+        // In copy mode, an existing hardlink must always be detached into an independent copy.
+        bool isUnchanged = false;
+        if (existing.Exists && !isNewer && existing.Length == sourceInfo.Length)
+        {
+            if (sameInode)
+            {
+                isUnchanged = mode == TransferMode.Hardlink;
+            }
+            else
+            {
+                isUnchanged = HashFile(source).SequenceEqual(HashFile(paths.PublishedPath));
+            }
+        }
 
         bool linked = false;
         if (stageAll || !(isNewer || isUnchanged))

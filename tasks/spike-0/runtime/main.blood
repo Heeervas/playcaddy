@@ -48,63 +48,88 @@ priv fn eval_plugin_lua(code: str, max_steps: u64) -> (bool, str) {
     (true, out)
 }
 
-/// Real NDJSON JSON-RPC 2.0 `--plugin-host` loop over stdio.
-/// Accepts lines like:
-///   {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
-///   {"jsonrpc":"2.0","id":2,"method":"lua.eval","params":{"code":"return host_hltb_upsert('g1', 3600)"}}
-///   {"jsonrpc":"2.0","id":3,"method":"shutdown","params":{}}
-priv fn run_plugin_host() -> u8 needs { std.sys.Stdio } {
-    let raw_bytes = std.sys.Stdio.read_all_bytes(1_048_576u64) catch {
-        _ => { return 20u8 }
+/// Handle one NDJSON JSON-RPC 2.0 request line; returns true when `shutdown` was received.
+priv fn handle_rpc_line(trimmed: str) -> bool needs { std.sys.Stdio } {
+    if trimmed.is_empty() {
+        return false
     }
-    let input = raw_bytes.to_str() catch {
-        _ => { return 21u8 }
+    let doc = std.json.decode<std.json.Value>(trimmed) catch {
+        _ => {
+            let _ = std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}\n") catch { _ => () }
+            return false
+        }
     }
-    let lines = input.lines()
-    for line in lines {
-        let trimmed = line.trim()
-        if trimmed.is_empty() {
-            continue
+    let id_str = match doc.get_view("id") {
+        .Some(v) => std.json.encode(v),
+        .None => "null",
+    }
+    let method = match doc.get_view("method") {
+        .Some(std.json.Value.Str { value }) => value.clone(),
+        _ => "",
+    }
+    if method == "initialize" {
+        let _ = std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_str},\"result\":{\"protocol\":1,\"runtime\":\"lua\",\"sandboxed\":true}}\n") catch { _ => () }
+        return false
+    }
+    if method == "shutdown" {
+        let _ = std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_str},\"result\":{\"ok\":true}}\n") catch { _ => () }
+        return true
+    }
+    if method == "lua.eval" {
+        let code = match doc.get_view("params") {
+            .Some(p) => match p.get_view("code") {
+                .Some(std.json.Value.Str { value }) => value.clone(),
+                _ => "",
+            },
+            .None => "",
         }
-        let doc = std.json.decode<std.json.Value>(trimmed) catch {
-            _ => {
-                let _ = std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}\n") catch { _ => () }
-                continue
-            }
-        }
-        let id_str = match doc.get_view("id") {
-            .Some(v) => std.json.encode(v),
-            .None => "null",
-        }
-        let method = match doc.get_view("method") {
-            .Some(std.json.Value.Str { value }) => value.clone(),
-            _ => "",
-        }
-        if method == "initialize" {
-            let _ = std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_str},\"result\":{\"protocol\":1,\"runtime\":\"lua\",\"sandboxed\":true}}\n") catch { _ => () }
-        } else if method == "shutdown" {
-            let _ = std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_str},\"result\":{\"ok\":true}}\n") catch { _ => () }
-            return 0u8
-        } else if method == "lua.eval" {
-            let code = match doc.get_view("params") {
-                .Some(p) => match p.get_view("code") {
-                    .Some(std.json.Value.Str { value }) => value.clone(),
-                    _ => "",
-                },
-                .None => "",
-            }
-            let (ok, out) = eval_plugin_lua(code, 50_000u64)
-            let escaped = std.json.encode(std.json.Value.Str { value: out })
-            if ok {
-                let _ = std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_str},\"result\":{\"value\":${escaped}}}\n") catch { _ => () }
-            } else {
-                let _ = std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_str},\"error\":{\"code\":-32001,\"message\":${escaped}}}\n") catch { _ => () }
-            }
+        let (ok, out) = eval_plugin_lua(code, 50_000u64)
+        let escaped = std.json.encode(std.json.Value.Str { value: out })
+        if ok {
+            let _ = std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_str},\"result\":{\"value\":${escaped}}}\n") catch { _ => () }
         } else {
-            let _ = std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_str},\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}\n") catch { _ => () }
+            let _ = std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_str},\"error\":{\"code\":-32001,\"message\":${escaped}}}\n") catch { _ => () }
+        }
+        return false
+    }
+    let _ = std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_str},\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}\n") catch { _ => () }
+    false
+}
+
+/// Real interactive streaming NDJSON JSON-RPC 2.0 `--plugin-host` loop over stdio.
+/// Reads incrementally via `read_in`, answering each newline-delimited request immediately
+/// without waiting for stdin EOF.
+priv fn run_plugin_host() -> u8 needs { std.sys.Stdio } {
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch {
+            _ => { return 20u8 }
+        }
+        if n == 0u64 {
+            if !pending.is_empty() {
+                let tail = pending.to_str() catch { _ => "" }
+                let _ = handle_rpc_line(tail.trim())
+            }
+            return 0u8
+        }
+        let raw = chunk.view_of()
+        for i in 0..raw.len() {
+            let b = raw[i]
+            if b == 10u8 {
+                let line = pending.to_str() catch { _ => "" }
+                pending.clear()
+                if handle_rpc_line(line.trim()) {
+                    return 0u8
+                }
+            } else if b != 13u8 {
+                if pending.len() < 1_048_576u64 {
+                    pending.push_byte(b)
+                }
+            }
         }
     }
-    0u8
 }
 
 priv fn cell_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {

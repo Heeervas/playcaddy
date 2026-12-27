@@ -330,6 +330,71 @@ public sealed class ImportTests : IDisposable
     }
 
     [Fact]
+    public void Same_size_and_timestamp_changed_extension_json_is_republished()
+    {
+        playnite.Import();
+
+        string sourceJson = Path.Combine(
+            playnite.Source,
+            "ExtensionsData",
+            "e08cd51f-9c9a-4ee3-a094-fde03b55492f",
+            "HowLongToBeat",
+            $"{SyntheticPlaynite.Portal}.json");
+        string publishedJson = Path.Combine(
+            playnite.Destination,
+            ImportPipeline.RawExtensionsFolder,
+            "e08cd51f-9c9a-4ee3-a094-fde03b55492f",
+            "HowLongToBeat",
+            $"{SyntheticPlaynite.Portal}.json");
+
+        string original = File.ReadAllText(sourceJson);
+        DateTime originalMtime = File.GetLastWriteTimeUtc(sourceJson);
+        // Same byte length as the original, and explicitly reset to the exact same timestamp.
+        string mutated = original.Replace("10800", "14400");
+        Assert.Equal(original.Length, mutated.Length);
+        File.WriteAllText(sourceJson, mutated);
+        File.SetLastWriteTimeUtc(sourceJson, originalMtime);
+
+        playnite.Import();
+
+        Assert.Equal(mutated, File.ReadAllText(publishedJson));
+        Assert.Equal(14400L, playnite.Query("SELECT main_story_s FROM hltb"));
+    }
+
+    [Fact]
+    public void Failed_publish_rolls_back_media_and_preserves_previous_database()
+    {
+        playnite.Import(TransferMode.Copy);
+        Dictionary<string, string> before = DescribePublished();
+
+        // Update both library cover (published first) and extra logo (published second) with newer timestamps.
+        string sourceCover = Path.Combine(
+            playnite.Source, "library", "files", SyntheticPlaynite.Portal.ToString("D"), "cover.jpg");
+        string sourceLogo = Path.Combine(
+            playnite.Source, "ExtraMetadata", "games", SyntheticPlaynite.Portal.ToString("D"), "Logo.png");
+        File.WriteAllText(sourceCover, "new-cover-generation-bytes");
+        File.SetLastWriteTimeUtc(sourceCover, DateTime.UtcNow.AddMinutes(2));
+        File.WriteAllText(sourceLogo, "new-logo-generation-bytes");
+        File.SetLastWriteTimeUtc(sourceLogo, DateTime.UtcNow.AddMinutes(2));
+
+        // Lock the second published file (Logo.png) without FileShare.Delete so cover.jpg is moved into place
+        // first, then Logo.png fails inside Publish() and triggers MediaLinker.Rollback() before DB swap.
+        string publishedLogo = Path.Combine(
+            playnite.Destination,
+            ImportPipeline.MediaFolder,
+            MediaCatalogBuilder.ExtraFolder,
+            "games",
+            SyntheticPlaynite.Portal.ToString("D"),
+            "Logo.png");
+        using (var lockStream = new FileStream(publishedLogo, System.IO.FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert.ThrowsAny<IOException>(() => playnite.Import(TransferMode.Copy));
+        }
+
+        Assert.Equal(before, DescribePublished());
+    }
+
+    [Fact]
     public void Arguments_are_parsed_and_mistakes_rejected()
     {
         ImportOptions options = Program.ParseArguments(["--source", "a", "--dest", "b", "--mode", "copy", "--dry-run"]);

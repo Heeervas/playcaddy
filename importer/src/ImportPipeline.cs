@@ -142,13 +142,29 @@ public static class ImportPipeline
         }
 
         log("Publishing");
-        // Files go first and none are removed, so both the previous and the new database find theirs.
-        foreach (TransferReport transfer in data.Transfers.Values)
+        string backupRoot = Path.Combine(staging, "publish-backup");
+        List<PublishedBackup> journal = [];
+        try
         {
-            MediaLinker.Publish(transfer);
+            foreach (TransferReport transfer in data.Transfers.Values)
+            {
+                MediaLinker.Publish(transfer, backupRoot, journal);
+            }
+
+            if (File.Exists(database + "-wal") || DescribeVersion(database) != copiedVersion)
+            {
+                throw new ImportException(
+                    "The PlayCaddy database was modified during publish; rolled back staged files.");
+            }
+
+            File.Move(stagedDatabase, database, overwrite: true);
+        }
+        catch
+        {
+            MediaLinker.Rollback(journal);
+            throw;
         }
 
-        File.Move(stagedDatabase, database, overwrite: true);
         AtomicFile.ReplaceText(Path.Combine(options.DestinationDirectory, ReportFile), ToJson(report));
         File.Delete(failedReport);
         return report;

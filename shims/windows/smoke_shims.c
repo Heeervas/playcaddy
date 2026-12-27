@@ -33,6 +33,7 @@
 #define MIN_PLATEAU_CYCLES 25
 #define MAX_HANDLE_GROWTH 32
 
+static int passes;
 static int failures;
 static int skips;
 
@@ -52,7 +53,9 @@ static bool check(bool ok, const char *name, const char *format, ...)
     va_start(arguments, format);
     report(ok ? "PASS" : "FAIL", name, format, arguments);
     va_end(arguments);
-    if (!ok) {
+    if (ok) {
+        passes++;
+    } else {
         failures++;
     }
     return ok;
@@ -177,7 +180,7 @@ static void test_http_private_addresses(void)
     for (size_t i = 0; i < sizeof(urls) / sizeof(urls[0]); i++) {
         options.url = urls[i];
         pc_status status = pc_http_request(&options, &response, &error);
-        check(status == PC_ERR_DENIED || status == PC_ERR_INVALID_ARG, "http.private_denied",
+        check(status == PC_ERR_DENIED, "http.private_denied",
               "%s status=%" PRId32 " os_error=%" PRIu32, urls[i], status, error);
         pc_http_response_free(&response);
     }
@@ -603,7 +606,8 @@ int wmain(int argc, wchar_t **argv)
 
     char *url = NULL;
     char *mp4 = NULL;
-    int iterations = 100;
+    /* 200 cycles = two 100-cycle batches so batch 1 absorbs Windows's one-time ~25 MB SW MFT slab. */
+    int iterations = 200;
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 < argc && wcscmp(argv[i], L"--url") == 0) {
             pc_free(url);
@@ -642,7 +646,7 @@ int wmain(int argc, wchar_t **argv)
     test_controllers();
     test_video(mp4, iterations);
 
-    printf("\n%d failed, %d skipped\n", failures, skips);
+    printf("\n%d passed, %d failed, %d skipped\n", passes, failures, skips);
     pc_free(self);
     pc_free(mp4);
     pc_free(url);
