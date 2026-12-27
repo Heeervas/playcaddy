@@ -116,6 +116,13 @@ uint64_t pc_gui_memory_kb(uint32_t what)
     return counters.base.PrivateUsage / 1024;
 }
 
+// Same letters in the window as in the photos. pkg/ui otherwise adds coloured ClearType edges, only
+// where text lies on a solid colour, and keeps 32 MB of extra letter pictures for them.
+int32_t pc_gui_plain_letters(void)
+{
+    return SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", "0");
+}
+
 // Hands the free pages of every heap back to Windows.
 int32_t pc_gui_give_back(void)
 {
