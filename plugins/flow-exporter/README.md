@@ -32,7 +32,8 @@ The host allows 1 MiB per message and 500,000 VM instructions per call; a
   no parts.
 - **One changed game**: only the page covering its `id` is queried and rewritten,
   and `flow.json` is published again.
-- **Changes during a rebuild** coalesce into one more pass.
+- **Changes during a rebuild** coalesce into one more pass. After 25 of them without
+  a page of progress the export starts over, in case its job failed for good.
 - **Failures** leave the last complete `flow.json` alone. Progress is in
   `kv` key `projection`, so running an interrupted job again continues it.
 

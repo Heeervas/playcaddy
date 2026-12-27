@@ -63,6 +63,9 @@ dotnet test PlayCaddy.FlowPlugin.Tests
 dotnet publish PlayCaddy.FlowPlugin.csproj -c Release -f net8.0-windows -o "$env:APPDATA\FlowLauncher\Plugins\PlayCaddy"
 ```
 
+It needs Flow Launcher 2.0 or later: 1.x runs on .NET 7, which cannot load .NET 8 code.
+
 `net8.0-windows` is the plugin, built against the `Flow.Launcher.Plugin` 4.7.0 SDK (the
-last one for .NET 8). `net8.0` leaves out `src/Flow/`, so everything else can also be
+last one for .NET 8). Do not copy `Flow.Launcher.Plugin.dll` next to it; Flow Launcher
+provides its own. `net8.0` leaves out `src/Flow/`, so everything else can also be
 tested on other systems with `dotnet test PlayCaddy.FlowPlugin.Tests -f net8.0`.

@@ -5,6 +5,7 @@
 local PAGE_SIZE = 40  -- under half of what 500,000 VM steps allow for typical rows
 local MAX_REQUEST = 1000000      -- host lines stop at 1 MiB, envelope included
 local MAX_ID = 9007199254740991
+local MAX_WAITING = 25           -- events without a page of progress before starting over
 local SCOPE, TARGET, STATE_KEY = 'flow', 'flow.json', 'projection'
 
 local null = {}
@@ -295,7 +296,7 @@ end
 
 local function save(state)
     return rpc('kv.set', {key = STATE_KEY, value = state, idempotency_key = operation('state', state,
-        string.format('%.0f:%s:%s', state.after, state.status, tostring(state.dirty)))})
+        string.format('%.0f:%s:%s:%.0f', state.after, state.status, tostring(state.dirty), state.waiting))})
 end
 
 local function failure(reason) return encode({ok = false, error = reason}) end
@@ -320,7 +321,7 @@ end
 
 local function begin(state, stamp)
     state.generation = state.generation + 1
-    state.status, state.dirty, state.after = 'running', false, 0
+    state.status, state.dirty, state.after, state.waiting = 'running', false, 0, 0
     state.stamp, state.shards, state.count, state.games, state.skipped = stamp, '', 0, 0, 0
 end
 
@@ -359,7 +360,7 @@ local function export_page(state, p)
         if not publish(state, shard_list(state)) then return abandon(state, 'write_failed') end
         return published(state, p)
     end
-    state.after = page.last
+    state.after, state.waiting = page.last, 0
     if not save(state) then return failure('state_failed') end
     if not enqueue(state) then return abandon(state, 'enqueue_failed') end
     progress(p, state.games, 'exporting')
@@ -400,10 +401,10 @@ local function changed(p)
     local state = load_state()
     if not state then return failure('state_unavailable') end
     if state.status == 'running' then
-        if not state.dirty then
-            state.dirty = true
-            if not save(state) then return failure('state_failed') end
-        end
+        -- A continuation that failed for good keeps its key, so queueing it again does nothing.
+        state.dirty, state.waiting = true, state.waiting + 1
+        if state.waiting > MAX_WAITING then return rebuild(state, p) end
+        if not save(state) then return failure('state_failed') end
         return keep_running(state)
     end
     if state.status == 'ready' and state.count > 1 and integer(p.game_id, 1) then

@@ -150,9 +150,15 @@ public class IpcClientTests
             var request = JsonDocument.Parse((await reader.ReadLineAsync())!).RootElement;
             await server.WriteAsync(Encoding.UTF8.GetBytes(Result(request, PortalRow)));
         });
-        var items = await new IpcClient(new NamedPipeTransport(name), TimeSpan.FromSeconds(10)).SearchAsync(Portal, 20, default);
-        await serving;
-        Assert.Equal(7, Assert.Single(items!).GameId);
+        IReadOnlyList<LiveItem>? items = null;
+        // Connecting has its own short limit, which a busy test machine can miss.
+        for (var attempt = 0; items is null && attempt < 20; attempt++)
+        {
+            items = await new IpcClient(new NamedPipeTransport(name), TimeSpan.FromSeconds(10)).SearchAsync(Portal, 20, default);
+        }
+        Assert.NotNull(items);
+        await serving.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(7, Assert.Single(items).GameId);
     }
 
     private static SearchService Service(IIpcTransport core, string path) =>

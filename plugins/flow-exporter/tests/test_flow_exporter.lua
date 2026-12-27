@@ -184,6 +184,16 @@ test('changes during an export coalesce into one more pass', function()
     assert(projection().games[1].is_favorite and #jobs == 0)
 end)
 
+test('events restart an export whose job failed for good', function()
+    fill(PAGE_SIZE * 2)
+    rebuild_index()
+    jobs = {}
+    for _ = 1, MAX_WAITING do assert(event('game.played', 1).coalesced and #jobs == 0) end
+    assert(event('game.played', 1).ok and #jobs == 1)
+    drain()
+    projection()
+end)
+
 test('a manual rebuild supersedes a running one', function()
     fill(PAGE_SIZE * 2)
     rebuild_index()
