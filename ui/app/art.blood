@@ -16,6 +16,10 @@ priv fn readable(path: str) -> bool needs { std.sys.Fs } {
 priv const COVER_LIMIT: u64 = 232
 priv const ART_BYTES: u64 = 48 * 1024 * 1024
 priv const SETTLE_NS: u64 = 120_000_000
+/// Quiet time before the app gives back what no screen is showing.
+priv const REST_NS: u64 = 3_000_000_000
+// Letting one go waits for the graphics card (0.2 ms), so a rest is spread over many turns.
+priv const REST_STEP: u64 = 4
 
 /// One picture a screen is about to draw. Its key fixes the decode size.
 priv struct ArtWant { key: i64, path: str }
@@ -27,6 +31,9 @@ priv struct ArtState {
     turn: u64 = 0,
     selection: Option<i64> = .None,
     selected_at: u64 = 0,
+    loaded_at: u64 = 0,
+    /// Nothing was loaded since the last rest.
+    rested: bool = true,
 }
 
 priv fn library_want(state: playcaddy.renderer.RendererState, i: u64) -> ArtWant {
@@ -176,6 +183,35 @@ priv fn request_hero(mut live: Live, id: i64, cover: str, work: std.sync.Channel
     true
 }
 
+priv fn drop_cover(mut state: playcaddy.renderer.RendererState, mut art: ArtState, id: i64, mut sh: ui.Window) needs { ui.WindowHost } {
+    let _ = art.last_used.remove(id)
+    if state.cover_textures.remove(id) is .Some(old) { sh.release_image(old) }
+}
+
+/// True once nothing has been loading for a while and there may be something to give back.
+priv fn rest_due(mut art: ArtState, loading: bool, now: u64) -> bool {
+    if loading {
+        art.loaded_at = now
+        art.rested = false
+    }
+    !art.rested && now - art.loaded_at >= REST_NS
+}
+
+/// Windows keeps a copy of every picture in the app's memory besides the graphics card's. Once the
+/// reader stops, only the pictures on screen and next to it stay, and the freed memory goes back.
+priv fn rest(mut live: Live, mut sh: ui.Window, now: u64) needs { ui.WindowHost, Feedback } {
+    if !rest_due(mut live.art, live.loading, now) { return }
+    for _ in 0..REST_STEP {
+        let .Some(id) = oldest_cover(live.art, live.art.turn) else {
+            if live.state.hero_subject().is_none() { live.state.art.release(mut sh) }
+            if std.os.target() is .Windows { let _ = Feedback.give_back() }
+            live.art.rested = true
+            return
+        }
+        drop_cover(mut live.state, mut live.art, id, mut sh)
+    }
+}
+
 priv fn upload_cover(mut state: playcaddy.renderer.RendererState, mut art: ArtState, id: i64, pixels: Vec<u8>,
     mut sh: ui.Window, now: u64) needs { ui.WindowHost } {
     if pixels.is_empty() {
@@ -187,8 +223,7 @@ priv fn upload_cover(mut state: playcaddy.renderer.RendererState, mut art: ArtSt
     while state.cover_textures.len() >= COVER_LIMIT || bytes > ART_BYTES {
         // Never evict what is on screen: a view larger than the budget leaves the rest without art.
         let .Some(victim) = oldest_cover(art, art.turn) else { return }
-        let _ = art.last_used.remove(victim)
-        if state.cover_textures.remove(victim) is .Some(old) { sh.release_image(old) }
+        drop_cover(mut state, mut art, victim, mut sh)
         bytes = bytes.saturating_sub(texture_bytes(victim))
     }
     let (w, h) = playcaddy.renderer.texture_size(id)
