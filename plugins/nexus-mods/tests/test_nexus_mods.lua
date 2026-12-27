@@ -1,6 +1,6 @@
 -- Append to src/main.lua and run as a single sandbox chunk.
 local request = '{"game_id":7,"nexus_domain":"skyrim"}'
-local details = '{"slot":"details.nexus-mods","game_id":7}'
+local details = '{"slot":"details.details","game_id":7}'
 local prefix = 'https://api.nexusmods.com/v1/'
 local game = 'games/skyrim'
 local passed, cache, requests, writes, reject, replies = 0
@@ -58,7 +58,7 @@ test('resolve library domain and restrict updates and endorsements to this game'
     assert(rows[6].value == 'https://www.nexusmods.com/skyrim/mods/3')
     local badge = decode(ui_resolve('{"slot":"game.badges","game_id":7}'))
     assert(badge.payload.badges[1].label == 'Updates: 1' and #requests == 4)
-    assert(ui_resolve('{"slot":"details.nexus-mods","game_id":8}') == 'null')
+    assert(ui_resolve('{"slot":"details.details","game_id":8}') == 'null')
 end)
 
 test('cache mapping is reusable and compact keys reflect changed summaries', function()

@@ -357,7 +357,7 @@ function ui_resolve(raw)
         return ui(p.slot, 'metadata-rows', {rows = {{label = 'API key', value = 'Managed by PlayCaddy'},
             {label = 'Updates', value = 'Tracked mods in the latest Nexus updates'}}})
     end
-    if p.slot ~= 'game.badges' and p.slot ~= 'details.nexus-mods' then return 'null' end
+    if p.slot ~= 'game.badges' and p.slot ~= 'details.details' then return 'null' end
     local id = game_id(p)
     local data = id and cached(id)
     local requested = p.nexus_domain or p.domain_name or (id and p.game and p.game.nexus_domain)

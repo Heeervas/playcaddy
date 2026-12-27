@@ -314,6 +314,11 @@ local function propose(id, market)
     if type(title) ~= 'string' or #title > 256 or not title:find('%S') or title:find('[%c<>]') then
         return failure('invalid_product')
     end
+    local lower = title:lower()
+    if lower:find('javascript:', 1, true) or lower:find('vbscript:', 1, true)
+        or lower:find('data:text/html', 1, true) then
+        return failure('invalid_product')
+    end
     local game = {product_id = id, external_id = id, name = title, source = 'gamepass-catalog',
         tags = {'gamepass-catalog'}, is_installed = false}
     local saved = rpc('games.propose', {games = {game}, insert_only = true,
@@ -371,7 +376,7 @@ function ui_resolve(raw)
         return ui(p.slot, 'metadata-rows', {rows = {{label = 'Catalog', value = 'PC Game Pass · ' .. (market_for(p) or 'US')},
             {label = 'Library proposals', value = 'Opt in per product; never update installed games'}}})
     end
-    if p.slot ~= 'game.badges' and p.slot ~= 'details.gamepass-catalog' then return 'null' end
+    if p.slot ~= 'game.badges' and p.slot ~= 'details.details' then return 'null' end
     local id, market = product(p), market_for(p)
     local data = market and id and status(cached(market), id)
     if not data then return 'null' end

@@ -1,6 +1,6 @@
 -- Append to src/main.lua and run as a single sandbox chunk.
 local target = '{"product_id":"9ABCDEF12345","propose":true}'
-local details = '{"product_id":"9ABCDEF12345","slot":"details.gamepass-catalog"}'
+local details = '{"product_id":"9ABCDEF12345","slot":"details.details"}'
 local all = [[{"status_code":200,"body":[{"siglId":"609d944c-d395-4c0a-9ea4-e9f39b52c1ad"},{"id":"9ABCDEF12345"},{"id":"9ABCDEF12346"}]}]]
 local overlay = [[{"status_code":200,"body":[{"id":"9ABCDEF12345"}]}]]
 local title = [[{"status_code":200,"body":{"Products":[{"ProductId":"9ABCDEF12345","LocalizedProperties":[{"ProductTitle":"Test \"Game\" \u2605"}]}]}}]]
@@ -72,14 +72,22 @@ test('opt-in proposals check current membership, verified title and insert-only 
     assert(decode(job_run(target)).error == 'invalid_product' and #proposals == 1)
 end)
 
+test('unsafe title schemes never reach games.propose', function()
+    cache['catalog:US'] = {included = ',9ABCDEF12345,'}
+    for _, scheme in ipairs({'JavaScript:', 'vBsCrIpT:', 'DATA:Text/HTML'}) do
+        reply.product = title:gsub('Test', 'Game ' .. scheme)
+        assert(decode(job_run(target)).error == 'invalid_product' and #proposals == 0)
+    end
+end)
+
 test('installed, hidden and unknown games are never overwritten', function()
-    library_sync('{}')
+    cache['catalog:US'] = {included = ',9ABCDEF12345,'}
     local installed = '{"game":{"product_id":"9ABCDEF12345","is_installed":true},"propose":true}'
     assert(decode(job_run(installed)).proposed == false)
     library = '{"games":[{"is_installed":true,"is_hidden":true}]}'
     assert(decode(job_run(target)).reason == 'already_in_library')
     reject = 'games.query'
-    assert(decode(job_run(target)).error == 'query_failed' and #proposals == 0 and #requests == 3)
+    assert(decode(job_run(target)).error == 'query_failed' and #proposals == 0 and #requests == 0)
 end)
 
 test('same snapshot same key, removed membership collapses on refresh', function()

@@ -8,7 +8,7 @@ Pass `{"game_id":7,"nexus_domain":"skyrim"}` to `metadata.resolve` or `job.run`.
 
 Four GETs below `https://api.nexusmods.com/v1/` validate the game (`games/<domain>.json`), read `user/tracked_mods.json`, `games/<domain>/mods/latest_updated.json` and `user/endorsements.json`. **Updates** counts distinct tracked IDs in the latest feed for this game, not locally outdated versions. The first matching update supplies a link. Endorsements count distinct mods marked `Endorsed` by this account in this domain.
 
-Only a complete check replaces the domain, totals and latest tracked ID in plugin-owned KV. Clear this cache when changing accounts. `game.badges` and `details.nexus-mods` read it without network or auth; absent or invalid summaries collapse. Links are constructed only under `https://www.nexusmods.com/`, not fetched. Settings and **Check Nexus Mods updates** are declarative.
+Only a complete check replaces the domain, totals and latest tracked ID in plugin-owned KV. Clear this cache when changing accounts. `game.badges` and `details.details` read it without network or auth; absent or invalid summaries collapse. Links are constructed only under `https://www.nexusmods.com/`, not fetched. Settings and **Check Nexus Mods updates** are declarative.
 
 ## Broker requirements
 

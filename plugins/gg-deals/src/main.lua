@@ -141,7 +141,7 @@ end
 
 -- Non-secret retry identity. Hash canonical fields, not unordered table iteration.
 local function digest(id, region, price)
-    local s = price.url and price.url:sub(23) or ''
+    local s = price.url and price.url:sub(18) or ''
     local a = (tonumber(id) * 257 + region:byte(1)) % 2147483647
     local b = (tonumber(id) * 263 + region:byte(2)) % 2147483629
     for _, n in ipairs({price.official or -1, price.keyshop or -1, price.low or -1, #s}) do
@@ -272,7 +272,10 @@ local function requested_ids(p)
 end
 
 local function link(url)
-    return type(url) == 'string' and #url <= 256 and url:match('^https://gg%.deals/game/[%w_%-]+/?$')
+    if type(url) ~= 'string' or #url > 256 then return false end
+    local kind = url:match('^https://gg%.deals/([a-z]+)/[%w_%-]+/?$')
+        or url:match('^https://gg%.deals/[a-z][a-z]/([a-z]+)/[%w_%-]+/?$')
+    return kind == 'game' or kind == 'dlc' or kind == 'pack'
 end
 
 -- Store integer cents. Zero is a price, not missing data.
@@ -357,7 +360,7 @@ function ui_resolve(raw)
         return ui(p.slot, 'metadata-rows', {rows = {{label = 'Regions', value = 'es (default), eu, us'},
             {label = 'API key', value = 'Managed by PlayCaddy'}}})
     end
-    if p.slot ~= 'game.badges' and p.slot ~= 'details.gg-deals' then return 'null' end
+    if p.slot ~= 'game.badges' and p.slot ~= 'details.details' then return 'null' end
     local region, id = p.region or 'es', single(p)
     if not id or not currencies[region] then return 'null' end
     local reply = rpc('kv.get', {key = cache_key(region, id)})
