@@ -1,0 +1,316 @@
+/// Loads each tab of the lounge on the service thread, formatted and ready to draw.
+namespace playcaddy.gui
+
+/// One request per tab. A year of 0 means the latest one with play.
+priv enum HubAsk { Home, Stats, Year(i64), Picks, List }
+
+priv enum HubData {
+    Home(playcaddy.renderer.HubHome),
+    Stats(playcaddy.renderer.HubStats),
+    Year(playcaddy.renderer.HubYear),
+    Picks { today: str, candidates: Vec<HubCandidate> },
+    List(playcaddy.renderer.HubList),
+    Failed,
+}
+
+/// A failed read is an answer too: the page explains it and offers another try.
+priv fn hub_work(app: playcaddy.app.AppRuntime, ask: HubAsk) -> HubData
+    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
+    let db = playcaddy.db.Database.open_ready(std.path.join(app.root, "playcaddy.sqlite")) catch { _ => return .Failed }
+    defer playcaddy.db.Database.close(move db)
+    let shelf = HubShelf.new(app.games, playcaddy.db.now_rfc3339()[..10].clone())
+    let answer: Result<HubData, playcaddy.db.DbError> = match ask {
+        .Home => try load_home(mut db, shelf),
+        .Stats => try load_stats(mut db, shelf),
+        .Year(year) => try load_year(mut db, shelf, year),
+        .Picks => try load_picks(mut db, shelf),
+        .List => try load_list(mut db, shelf),
+    }
+    (move answer).ok() ?? .Failed
+}
+
+priv fn hub_update(mut live: Live, data: HubData) {
+    let hub = live.state.chrome.hub.tab
+    live.state.chrome.hub.waiting = false
+    let tab: u64 = match data {
+        .Home(home) => {
+            live.state.chrome.hub.home = home.clone()
+            0
+        },
+        .Stats(stats) => {
+            live.state.chrome.hub.stats = stats.clone()
+            1
+        },
+        .Year(year) => {
+            live.state.chrome.hub.year = year.clone()
+            2
+        },
+        .Picks { today, candidates } => {
+            live.hub = HubStore { candidates: candidates.clone(), today: today.clone() }
+            hub_deal(mut live)
+            3
+        },
+        .List(list) => {
+            live.state.chrome.hub.list = list.clone()
+            4
+        },
+        .Failed => {
+            live.state.chrome.hub.failed = true
+            let _ = live.state.chrome.hub.ready.remove(hub)
+            live.state.frame.mark_dirty()
+            return
+        },
+    }
+    let _ = live.state.chrome.hub.ready.insert(tab)
+    live.state.frame.mark_dirty()
+}
+
+/// The visible library by id, and today's date.
+priv struct HubShelf { games: Map<i64, playcaddy.model.GameSummary>, today: str }
+
+priv fn HubShelf.new(rows: Vec<playcaddy.model.GameSummary>, today: str) -> HubShelf {
+    let games: Map<i64, playcaddy.model.GameSummary> = []
+    for row in rows {
+        if row.is_hidden { continue }
+        let game = row.clone()
+        playcaddy.renderer.clean_summary(mut game)
+        games.insert(game.id, game)
+    }
+    HubShelf { games: move games, today: today.clone() }
+}
+
+priv fn HubShelf.tile(shelf: HubShelf, id: i64, note: str) -> Option<playcaddy.renderer.HubTile> {
+    let .Some(game) = shelf.games.get_view(id) else { return .None }
+    .Some(playcaddy.renderer.HubTile { game: game.to_owned(), note: note.clone() })
+}
+
+/// "Hoy", "Hace 3 días", "21 dic"; the year only when it is another one.
+priv fn hub_date(iso: str, today: str) -> str {
+    let text = playcaddy.renderer.relative_date(iso, today)
+    text.strip_suffix(" ${today[..4]}") ?? text
+}
+
+priv fn hub_day(day: i64) -> str { std.time.format_date(std.time.civil_from_days(day)) }
+
+// Start page ----------------------------------------------------------------
+
+priv fn load_home(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    let raw = playcaddy.db.load_startpage_snapshot(mut db, shelf.today)?
+    let now = playcaddy.renderer.day_number(shelf.today) ?? 0
+    let days = playcaddy.db.load_daily_playtime(mut db, hub_day(now - 400), hub_day(now + 1), false)?
+    let home = playcaddy.renderer.HubHome { today: playcaddy.renderer.short_date(shelf.today), story: hub_story(days, now) }
+    for g in raw.recently_played {
+        if shelf.tile(g.game_id, hub_date(g.last_activity, shelf.today)) is .Some(tile) && home.recent.len() < 11 { home.recent.push(tile) }
+    }
+    for g in raw.plan_to_play {
+        if shelf.tile(g.game_id, "") is .Some(tile) && home.planned.len() < 10 {
+            tile.note = if tile.game.hltb_main_s is .Some(main) && main > 0 { "Dura ${playcaddy.renderer.short_duration(main)}" } else if g.playtime_s > 0 { "${playcaddy.renderer.short_duration(g.playtime_s)} jugadas" } else { "Sin empezar" }
+            home.planned.push(tile)
+        }
+    }
+    for g in raw.acclaimed {
+        if g.score > 0 && shelf.tile(g.game_id, "Nota ${g.score}") is .Some(tile) { home.rated.push(tile) }
+    }
+    for a in raw.recent_achievements {
+        if home.unlocks.len() == playcaddy.renderer.HUB_UNLOCKS { break }
+        let rarity = playcaddy.renderer.known_rarity(a.rarity_percent)
+        let game = playcaddy.renderer.unescape_html_text(a.game_name)
+        home.unlocks.push(playcaddy.renderer.HubUnlock { game: a.game_id, name: playcaddy.renderer.unescape_html_text(a.achievement_name),
+            from: if rarity > 0.0 { "$game · lo tiene el ${playcaddy.renderer.percent(rarity)}" } else { game }, date: hub_date(a.unlocked_at, shelf.today) })
+    }
+    .Home(home)
+}
+
+/// Seconds per calendar month, the last `count` months up to and including the one of `day`.
+priv fn month_spans(days: Vec<playcaddy.db.DailyActivityPoint>, day: i64, count: i64) -> Vec<playcaddy.renderer.Span> {
+    let last = playcaddy.renderer.month_index(day)
+    let spans: Vec<playcaddy.renderer.Span> = []
+    for m in last - count + 1..last + 1 {
+        let tick = playcaddy.renderer.MONTHS[(m % 12).to_u64()]
+        spans.push(playcaddy.renderer.Span { label: MONTH_NAMES[(m % 12).to_u64()].clone(), tick: tick.clone() })
+    }
+    for d in days {
+        let .Some(n) = playcaddy.renderer.day_number(d.date) else { continue }
+        let at = playcaddy.renderer.month_index(n) - (last - count + 1)
+        if at >= 0 && at < count { spans[at.to_u64()].seconds += d.duration_s }
+    }
+    spans
+}
+
+priv const MONTH_NAMES: [str; 12] = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+
+priv fn best_span(spans: Vec<playcaddy.renderer.Span>) -> u64 {
+    let best: u64 = 0
+    for i in 0..spans.len() { if spans[i].seconds > spans[best].seconds { best = i } }
+    best
+}
+
+/// Two weeks of play as days. With fewer than three played days those bars say nothing,
+/// so the sheet steps back to the last twelve months.
+priv fn hub_story(days: Vec<playcaddy.db.DailyActivityPoint>, now: i64) -> playcaddy.renderer.HubStory {
+    let fortnight: Vec<playcaddy.renderer.Span> = []
+    for n in now - 13..now + 1 {
+        fortnight.push(playcaddy.renderer.Span { label: hub_date(hub_day(n), hub_day(now)), tick: "${std.time.civil_from_days(n).day.to_i64()}" })
+    }
+    let total: i64 = 0
+    let played: u64 = 0
+    for d in days {
+        let at = (playcaddy.renderer.day_number(d.date) ?? 0) - (now - 13)
+        if at < 0 || at > 13 { continue }
+        fortnight[at.to_u64()].seconds += d.duration_s
+        total += d.duration_s
+        if d.duration_s > 0 { played += 1 }
+    }
+    if played >= 3 {
+        let best = fortnight[best_span(fortnight)]
+        return playcaddy.renderer.HubStory { title: "Últimos 14 días", headline: "${playcaddy.renderer.duration(total)} en $played días",
+            note: "Lo que más, ${playcaddy.renderer.duration(best.seconds)}: ${std.text.lower(best.label)}", spans: move fortnight }
+    }
+    let months = month_spans(days, now, 12)
+    let best = months[best_span(months)]
+    if best.seconds <= 0 {
+        return playcaddy.renderer.HubStory { title: "Tu último año", headline: "Un año de descanso", note: "Cualquier juego de esta página es un buen regreso." }
+    }
+    let headline = if played == 0 { "Dos semanas sin jugar" } else { "${playcaddy.renderer.duration(total)} en las dos últimas semanas" }
+    playcaddy.renderer.HubStory { title: "Tu último año", headline, note: "Tu mejor mes fue ${best.label}, con ${playcaddy.renderer.duration(best.seconds)}", spans: move months }
+}
+
+// Statistics ----------------------------------------------------------------
+
+priv fn load_stats(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    let raw = playcaddy.db.load_library_stats(mut db, false, shelf.today[..7])?
+    let now = playcaddy.renderer.day_number(shelf.today) ?? 0
+    let days = playcaddy.db.load_daily_playtime(mut db, hub_day(now - 400), hub_day(now + 1), false)?
+    let done: i64 = 0
+    let unmarked: i64 = 0
+    let statuses: Vec<(str, i64)> = []
+    for bucket in raw.completion_breakdown {
+        if finished_status(bucket.label) { done += bucket.count }
+        if bucket.label == "Unspecified" { unmarked = bucket.count } else { statuses.push((bucket.label.clone(), bucket.count)) }
+    }
+    let stores: Vec<(str, i64)> = []
+    for bucket in raw.library_breakdown {
+        let known = playcaddy.components.store_banner_label(bucket.label)
+        let name = if bucket.label == "Playnite" { "Añadidos a mano" } else if known.is_empty() { "Otras tiendas" } else { known }
+        if stores.find_index({ s => s.0 == name }) is .Some(i) { stores[i].1 += bucket.count } else { stores.push((name, bucket.count)) }
+    }
+    let stats = playcaddy.renderer.HubStats {
+        figures: [("${hub_count((raw.total_playtime_s + 1800) / 3600)} h", "de juego"), (hub_count(raw.total_games), "juegos"), (hub_count(raw.installed_count), "instalados"),
+            (hub_count(done), "terminados"), (hub_count(raw.total_unlocked_achievements), "logros de ${hub_count(raw.total_achievements)}")],
+        statuses: hub_shares(statuses, 8), stores: hub_shares(stores, 8),
+        status_note: if unmarked > 0 { "${hub_count(unmarked)} sin marcar" } else { "" },
+    }
+    let most: i64 = 1
+    for row in raw.top_played {
+        if stats.top.len() == 12 { break }
+        if shelf.tile(row.game_id, playcaddy.renderer.short_duration(row.playtime_s)) is .Some(tile) {
+            most = std.num.max(most, row.playtime_s)
+            stats.shares.push(row.playtime_s.to_f32() / most.to_f32())
+            stats.top.push(tile)
+        }
+    }
+    // The twelve full months before this one; the current one would pull its own average down.
+    let months = month_spans(days, now, 13)
+    let current = months[12].seconds
+    let sum: i64 = 0
+    for i in 0..12u64 { sum += months[i].seconds }
+    let average = sum / 12
+    let longest = std.num.max(1, std.num.max(current, average))
+    stats.month_title = "Este mes"
+    stats.month = [playcaddy.renderer.HubRank { label: "En ${months[12].label}", value: hub_time(current), share: current.to_f32() / longest.to_f32() },
+        playcaddy.renderer.HubRank { label: "Tu media", value: hub_time(average), share: average.to_f32() / longest.to_f32() }]
+    stats.month_note = hub_pace(current, average)
+    .Stats(stats)
+}
+
+priv fn hub_pace(current: i64, average: i64) -> str {
+    if average <= 0 { return "Hace falta un mes de juego para calcular tu media." }
+    if current >= average { return "${playcaddy.renderer.duration(std.num.max(60, current - average))} más que tu media del último año." }
+    "${playcaddy.renderer.duration(std.num.max(60, average - current))} menos que tu media del último año."
+}
+
+priv fn hub_time(seconds: i64) -> str { if seconds > 0 { playcaddy.renderer.duration(seconds) } else { "0 h" } }
+
+priv fn hub_count(n: i64) -> str { playcaddy.renderer.grouped(std.num.max(0, n).to_u64()) }
+
+/// Largest first, each bar measured against the first.
+priv fn hub_shares(move counts: Vec<(str, i64)>, limit: u64) -> Vec<playcaddy.renderer.HubRank> {
+    counts.sort_by { a, b => b.1.cmp(a.1) }
+    let most = if counts.get_view(0) is .Some(first) { std.num.max(1, first.1) } else { 1 }
+    [playcaddy.renderer.HubRank { label: counts[i].0.clone(), value: hub_count(counts[i].1), share: counts[i].1.to_f32() / most.to_f32() }
+        for i in 0..std.num.min(limit, counts.len())]
+}
+
+// Year in review ------------------------------------------------------------
+
+priv fn load_year(mut db: playcaddy.db.Database, shelf: HubShelf, wanted: i64) -> HubData needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    let raw = playcaddy.db.load_wrapped_year(mut db, wanted)?
+    if wanted == 0 && raw.available_years.get_view(0) is .Some(latest) { raw = playcaddy.db.load_wrapped_year(mut db, latest)? }
+    let year = playcaddy.renderer.HubYear { year: raw.year, years: raw.available_years.clone() }
+    for row in raw.top_games {
+        if shelf.tile(row.game_id, playcaddy.renderer.short_duration(row.playtime_s)) is .Some(tile) && year.top.len() < 5 { year.top.push(tile) }
+    }
+    if raw.total_playtime_s <= 0 { return .Year(year) }
+    let days = playcaddy.db.load_daily_playtime(mut db, "${raw.year}-01-01", "${raw.year + 1}-01-01", true)?
+    let before = playcaddy.db.load_wrapped_year(mut db, raw.year - 1)?
+    year.figures = [("${(raw.total_playtime_s + 1800) / 3600} h", "de juego"), (hub_count(raw.total_sessions), if raw.total_sessions == 1 { "sesión" } else { "sesiones" }),
+        (hub_count(raw.games_played_count), if raw.games_played_count == 1 { "juego" } else { "juegos" })]
+    year.months = month_spans(days, playcaddy.renderer.day_number("${raw.year}-12-31") ?? 0, 12)
+    let best = year.months[best_span(year.months)]
+    year.headline = "Tu mejor mes fue ${best.label}, con ${playcaddy.renderer.duration(best.seconds)}"
+    let (streak, day) = hub_records(days)
+    if day is .Some(d) { year.moments.push(("Tu día más largo, el ${hub_date(d.date, "${raw.year}")}", playcaddy.renderer.duration(d.duration_s))) }
+    year.moments.push(("Días con partida", "${days.len()}"))
+    year.moments.push(("Tu mejor racha", if streak == 1 { "1 día" } else { "$streak días seguidos" }))
+    if before.total_playtime_s > 0 { year.moments.push(("El año anterior", "${(before.total_playtime_s + 1800) / 3600} h")) }
+    .Year(year)
+}
+
+/// The longest run of consecutive played days, and the day with most play.
+priv fn hub_records(days: Vec<playcaddy.db.DailyActivityPoint>) -> (i64, Option<playcaddy.db.DailyActivityPoint>) {
+    let best: i64 = 0
+    let run: i64 = 0
+    let last: i64 = -2
+    let top: Option<playcaddy.db.DailyActivityPoint> = .None
+    for d in days {
+        let .Some(n) = playcaddy.renderer.day_number(d.date) else { continue }
+        run = if n == last + 1 { run + 1 } else { 1 }
+        last = n
+        best = std.num.max(best, run)
+        let more = if top is .Some(t) { d.duration_s > t.duration_s } else { true }
+        if more { top = .Some(d.clone()) }
+    }
+    (best, top)
+}
+
+// What to play, and the playlist --------------------------------------------
+
+priv fn load_picks(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    let now = playcaddy.renderer.day_number(shelf.today) ?? 0
+    let candidates: Vec<HubCandidate> = []
+    for row in playcaddy.db.load_pick_rows(mut db)? {
+        let .Some(g) = shelf.games.get_view(row.game_id) else { continue }
+        let main = g.hltb_main_s ?? 0
+        // Without a length nothing true can be said about time; past it, the story is over.
+        if main <= 0 || g.effective_playtime_s >= main || settled_status(row.status) { continue }
+        let days_here = if playcaddy.renderer.day_number(row.added) is .Some(day) { now - day } else { 0 }
+        candidates.push(HubCandidate { id: g.id, moods: mood_bits(row.genres), installed: g.is_installed, planned: row.status.clone().ascii_lower_str() == "plan to play",
+            played_s: g.effective_playtime_s, main_s: main, critic: row.critic, days_here, store: g.primary_source.clone() })
+    }
+    .Picks { today: shelf.today.clone(), candidates }
+}
+
+priv fn load_list(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    let list = playcaddy.renderer.HubList {}
+    let ahead: i64 = 0
+    for row in playcaddy.db.load_playlist_rows(mut db)? {
+        let .Some(tile) = shelf.tile(row.game_id, "") else { continue }
+        let left = std.num.max(0, (tile.game.hltb_main_s ?? 0) - row.playtime_s)
+        ahead += left
+        list.entries.push(playcaddy.renderer.HubEntry { tile, status: if row.completion_status.is_empty() { "Sin marcar" } else { row.completion_status.clone() },
+            played: if row.playtime_s > 0 { playcaddy.renderer.short_duration(row.playtime_s) } else { "" }, left: if left > 0 { playcaddy.renderer.short_duration(left) } else { "" } })
+    }
+    let count = list.entries.len()
+    if count > 0 { list.summary = "${if count == 1 { "1 juego" } else { "$count juegos" }}, ${hub_count((ahead + 1800) / 3600)} h por delante" }
+    .List(list)
+}

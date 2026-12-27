@@ -1,0 +1,54 @@
+/// Reads only the lounge needs. Private query helpers live in the other files of this namespace.
+namespace playcaddy.db
+
+/// Seconds played per day from `from` up to, but not including, `to` ("YYYY-MM-DD").
+/// Days without play are left out.
+pub fn load_daily_playtime(mut db: Database, from: str, to: str, include_hidden: bool) -> Vec<DailyActivityPoint>
+    needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, """
+        SELECT substr(s.started_at,1,10) AS day, SUM(s.duration_s) FROM sessions s JOIN games g ON g.id = s.game_id
+        WHERE (? OR g.is_hidden = 0) AND s.started_at >= ? AND s.started_at < ? GROUP BY day ORDER BY day
+        """, [val_bool(include_hidden), val_text(from), val_text(to)], "daily playtime")?
+    [DailyActivityPoint { date: col_str(r, 0), duration_s: col_i64(r, 1) } for r in rows.rows]
+}
+
+/// What a suggestion is decided on, beyond the library summary the app already holds.
+pub struct PickRow {
+    pub game_id: i64,
+    pub added: str = "",
+    pub critic: i64 = 0,
+    pub status: str = "",
+    pub genres: Vec<str> = [],
+}
+
+pub fn load_pick_rows(mut db: Database) -> Vec<PickRow> needs { std.sys.Fs } fails { DbError } {
+    let status = completion_links(mut db)?
+    let genres: Map<i64, Vec<str>> = Map.new()
+    let links = db_query_params(mut db, """
+        SELECT gt.game_id, t.name FROM game_terms gt JOIN terms t ON t.id = gt.term_id
+        WHERE gt.role = ? ORDER BY gt.game_id, gt.ordinal
+        """, [val_text("genre")], "pick genres")?
+    for r in links.rows {
+        let names = genres.take_or(col_i64(r, 0), [])
+        names.push(col_str(r, 1).trim())
+        genres.insert(col_i64(r, 0), move names)
+    }
+    let rows = db_query_params(mut db, "SELECT id, added, COALESCE(critic_score,0) FROM games WHERE is_hidden = ? ORDER BY id",
+        [val_bool(false)], "pick games")?
+    [PickRow { game_id: col_i64(r, 0), added: col_str(r, 1), critic: col_i64(r, 2),
+        status: status.take_or(col_i64(r, 0), "").trim(), genres: genres.take_or(col_i64(r, 0), []) } for r in rows.rows]
+}
+
+@tag("db_native")
+test "daily playtime merges sessions of one day, keeps the end date out and can hide games" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        let seen = load_daily_playtime(mut db, "2026-12-21", "2026-12-28", false)?
+        assert seen.len() == 2 && seen[0].duration_s == 50 && seen[1].date == "2026-12-27" && seen[1].duration_s == 350
+        assert load_daily_playtime(mut db, "2026-12-21", "2026-12-28", true)?.len() == 3
+        let picks = load_pick_rows(mut db)?
+        assert picks.len() == 3 && picks[0].genres.len() == 2 && picks[0].critic == 92 && picks[1].status == "Plan to Play"
+    }
+}
