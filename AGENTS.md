@@ -29,4 +29,5 @@ Read order on entry:
 ## Orchestration & Review Policy
 - Follow global ROSTER (`samsk` card `m-34c932715fff2a8f`): build, plan, and review ONLY with **Opus**, **Astra**, or **Neon**. Independent reviewer MUST be a different model family from the builder. **Hydrogen** only for scoped visual critique alongside Neon. **Terra/Sonnet** only for read-only scouts.
 - Swarming WIP cap: max 4 concurrent disjoint writers (5 for fully independent `/plugins/<slug>/` packages), each in its own worktree. Coordinator owns root manifests, contracts, and serialized integration.
+- **Landing queue (`wheelsdown`):** Land ALL parallel worktree branches onto `main` via `wheelsdown land <branch> --json` (never merge or reset `main` by hand; commit on the branch first; use `--check --json` for pre-review evidence).
 - Git author/committer: `eve-ai-dev <eve.ai.ahh@gmail.com>`. Never push or create remotes without explicit authorization.
