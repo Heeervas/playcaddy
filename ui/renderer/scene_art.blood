@@ -130,9 +130,27 @@ pub fn RendererState.hero_subject(s: RendererState) -> Option<(i64, str)> {
     if s.games.get_view(s.nav.selected_index) is .Some(g) { .Some((g.id, g.cover_path.clone())) } else { .None }
 }
 
+/// How many eighths of a JPEG still cover `w` by `h`. A 4K picture for a thumbnail is never unpacked whole.
+priv fn jpeg_eighths(have_w: u32, have_h: u32, w: u32, h: u32) -> u32 {
+    for part in [1u32, 2, 4] {
+        if have_w.to_u64() * part.to_u64() / 8 >= w.to_u64() && have_h.to_u64() * part.to_u64() / 8 >= h.to_u64() { return part }
+    }
+    8
+}
+
+/// Decodes a picture that will be drawn at `w` by `h`: never smaller, and no larger than it has to be.
+pub fn decode_near(bytes: [u8], w: u32, h: u32) -> image.Image fails { image.Error } {
+    let caps = image.Caps.default()
+    if image.probe(bytes, caps) is .Some(head) && head.format == .Jpeg {
+        let part = jpeg_eighths(head.w, head.h, w, h)
+        if part < 8 { return image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale: part })? }
+    }
+    image.decode(bytes, caps)?
+}
+
 /// Centre-crops to the frame's shape (slightly above the middle, where faces usually are)
 /// before the Lanczos resize, so art fills the frame without distortion.
-pub fn cover_fit(src: image.Image, w: u32, h: u32) -> Picture fails { image.Error } {
+pub fn cover_fit(move src: image.Image, w: u32, h: u32) -> Picture fails { image.Error } {
     let sw = src.w.to_u64()
     let sh = src.h.to_u64()
     let tw = w.to_u64()
@@ -141,9 +159,12 @@ pub fn cover_fit(src: image.Image, w: u32, h: u32) -> Picture fails { image.Erro
     let ch = std.num.max(1, std.num.min(sh, sw * th / tw))
     let x = (sw - cw) / 2
     let y = (sh - ch) * 2 / 5
-    let out = Vec.filled<u8>(cw * ch * 4, 0)
-    for row in 0..ch { out.copy_from_slice(row * cw * 4, src.pixels, ((y + row) * sw + x) * 4, cw * 4) }
-    let cut = image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move out }
+    // In place: a second copy of a 4K picture costs 30 MB for a moment.
+    let cut = image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move src.pixels }
+    if cw != sw || ch != sh {
+        for row in 0..ch { cut.pixels.copy_within(row * cw * 4, ((y + row) * sw + x) * 4, cw * 4) }
+        cut.pixels.truncate(cw * ch * 4)
+    }
     let scaled = image.resize(cut, w, h)?
     Picture { w, h, rgba: move scaled.pixels }
 }
@@ -157,33 +178,62 @@ pub fn clean_logo(src: image.Image) -> image.Image {
     let x1: u64 = 0
     let y0 = h
     let y1: u64 = 0
-    let light: u64 = 0
-    let solid: u64 = 0
     for y in 0..h {
         for x in 0..w {
-            let i = (y * w + x) * 4
-            let a = src.pixels[i + 3].to_u64()
-            if a < 12 { continue }
+            if src.pixels[(y * w + x) * 4 + 3] < 12 { continue }
             x0 = std.num.min(x0, x)
             x1 = std.num.max(x1, x)
             y0 = std.num.min(y0, y)
             y1 = std.num.max(y1, y)
-            light += (src.pixels[i].to_u64() * 3 + src.pixels[i + 1].to_u64() * 6 + src.pixels[i + 2].to_u64()) / 10 * a / 255
-            solid += a
         }
     }
-    if solid == 0 { return image.Image { w: 0, h: 0, pixels: [] } }
-    let dark = light * 255 / solid < 60
+    if x0 == w { return image.Image { w: 0, h: 0, pixels: [] } }
     let cw = x1 - x0 + 1
     let ch = y1 - y0 + 1
     let out = Vec.filled<u8>(cw * ch * 4, 0)
     for row in 0..ch { out.copy_from_slice(row * cw * 4, src.pixels, ((y0 + row) * w + x0) * 4, cw * 4) }
-    if dark {
-        for i in 0..cw * ch {
-            for c in 0..3u64 { out[i * 4 + c] = 244 }
+    image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move out }
+}
+
+/// A logo stands on dark ground here, so each separate piece that is dark on its own is lightened.
+/// White letters with a black edge are one light piece and stay as they were drawn.
+pub fn light_letters(mut logo: Picture) {
+    let w = logo.w.to_u64()
+    let total = w * logo.h.to_u64()
+    let seen = Vec.filled<bool>(total, false)
+    let piece: Vec<u64> = []
+    for start in 0..total {
+        if seen[start] || logo.rgba[start * 4 + 3] < 12 { continue }
+        piece.clear()
+        piece.push(start)
+        seen[start] = true
+        let light: u64 = 0
+        let solid: u64 = 0
+        let next: u64 = 0
+        while next < piece.len() {
+            let at = piece[next]
+            next += 1
+            let a = logo.rgba[at * 4 + 3].to_u64()
+            light += (logo.rgba[at * 4].to_u64() * 3 + logo.rgba[at * 4 + 1].to_u64() * 6 + logo.rgba[at * 4 + 2].to_u64()) / 10 * a
+            solid += a
+            for side in 0..4u64 {
+                let there = match side {
+                    0 if at % w > 0 => at - 1,
+                    1 if at % w + 1 < w => at + 1,
+                    2 if at >= w => at - w,
+                    3 if at + w < total => at + w,
+                    _ => continue,
+                }
+                if seen[there] || logo.rgba[there * 4 + 3] < 12 { continue }
+                seen[there] = true
+                piece.push(there)
+            }
+        }
+        if light / solid >= 60 { continue }
+        for at in piece {
+            for c in 0..3u64 { logo.rgba[at * 4 + c] = 244 }
         }
     }
-    image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move out }
 }
 
 /// Fits inside the bounds, keeping shape and never enlarging.
@@ -195,12 +245,17 @@ pub fn contain_fit(src: image.Image, max_w: u32, max_h: u32) -> Picture fails { 
     Picture { w, h, rgba: move scaled.pixels }
 }
 
-test "logos lose their margins, and black ones turn white" {
+test "logos lose their margins, and only their dark pieces turn white" {
     let pixels = Vec.filled<u8>(4 * 4 * 4, 0)
     pixels[(1 * 4 + 2) * 4 + 3] = 255
     pixels[(2 * 4 + 2) * 4 + 3] = 255
     let logo = clean_logo(image.Image { w: 4, h: 4, pixels: move pixels })
-    assert logo.w == 1 && logo.h == 2 && logo.pixels[0] == 244 && logo.pixels[3] == 255
+    assert logo.w == 1 && logo.h == 2 && logo.pixels[0] == 0 && logo.pixels[3] == 255
+    // A white letter with a black edge, a gap, then a black letter standing alone.
+    let mixed = Picture { w: 5, h: 1, rgba: [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0, 10, 10, 10, 255, 0, 0, 0, 200] }
+    light_letters(mut mixed)
+    assert mixed.rgba[0] == 0 && mixed.rgba[4] == 255 && mixed.rgba[8] == 0
+    assert mixed.rgba[12] == 244 && mixed.rgba[16] == 244 && mixed.rgba[19] == 200
     assert clean_logo(image.Image { w: 1, h: 1, pixels: [9, 9, 9, 0] }).pixels.is_empty()
 }
 
@@ -233,4 +288,19 @@ test "a glow keeps only light and shade, and a tint is dim enough to write on" {
     assert glow[0] == 0 && glow[last - 1] == 0 && glow[3] == 238 && glow[last] < 100
     assert art_light(art_key(.Tint, 1), [82, 170, 255, 255]) == [33u8, 69, 104, 255] && art_light(art_key(.Tint, 1), [0, 0, 0, 255])[0] == 0
     assert art_light(art_key(.Poster, 1), [9, 9, 9, 9]) == [9u8, 9, 9, 9]
+}
+
+test "a large JPEG is unpacked only as far as its place on screen needs" {
+    assert jpeg_eighths(3840, 2160, 2560, 678) == 8 && jpeg_eighths(3840, 2160, 1280, 700) == 4 && jpeg_eighths(600, 900, 130, 183) == 2
+    assert jpeg_eighths(600, 900, 75, 112) == 1 && jpeg_eighths(100, 100, 400, 400) == 8 && jpeg_eighths(0, 0, 10, 10) == 8
+    let big = image.Image { w: 160, h: 96, pixels: Vec.filled<u8>(160 * 96 * 4, 255) }
+    for y in 0..96u64 { for x in 0..160u64 { big.pixels[(y * 160 + x) * 4] = if x < 80 { 200u8 } else { 40u8 } } }
+    let file = image.jpeg_encode(big, 90)?
+    let small = decode_near(file, 40, 24)?
+    assert small.w == 40 && small.h == 24
+    let left = small.pixels[(12 * 40 + 8) * 4].to_u64()
+    let right = small.pixels[(12 * 40 + 32) * 4].to_u64()
+    assert left > 190 && left < 210 && right > 30 && right < 50
+    assert decode_near(file, 41, 24)?.w == 80 && decode_near(file, 500, 500)?.w == 160
+    assert decode_near(image.png_encode(big)?, 10, 10)?.w == 160 && (try decode_near([1u8, 2], 10, 10)).is_err()
 }
