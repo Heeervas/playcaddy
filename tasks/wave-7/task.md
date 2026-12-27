@@ -1,0 +1,65 @@
+# Task: Wave 7 — the real UI on the approved directions
+
+- **Classification:** `risk high · size T3 (L) · novelty P2`
+- **Authority:** Alberto, 2026-12-27: chose the five directions below and asked for "a polished ui, end product, not a shitty prototype ui". Use Blood's own pieces wherever they exist.
+- **Parent plan:** [docs/change-brief.md](../../docs/change-brief.md)
+- **Coordinator:** Opus, responsible for the result. Owns every shared file and the landing.
+
+## Approved directions
+| Screen | Direction | What it must keep |
+|---|---|---|
+| Desktop details | Editorial Cinema Split | Full-width art, logo, stat ribbon, tabs |
+| Grid and list | Pósters Limpios + Pill Sutil | Clean posters, play on hover, **an inspector that can be switched off** |
+| Hub | Warm Atmospheric Lounge | Blurred warm backdrop, amber accent, large rounded hero, shelves |
+| Fullscreen | Adaptive Game Aura | Full-bleed art, cover-coloured focus, glass strip, preset bar revealed with Down |
+| Settings, F3, themes | Drawer Compacto Sin Fricción | Translucent right drawer over the library, live preview, no modal |
+
+He does not want a copy of Playnite: take the ideas and make them prettier. Everything visible works and shows his real data, or it is not there.
+
+## Ownership
+Each track owns its drawing file, its app file and new files named after it. Nobody else edits them.
+
+| Track | Branch | Files | Builder | Reviewer |
+|---|---|---|---|---|
+| Base + details | `feat/w7-ui-cinema` | everything not listed below | Opus (coordinator) | Astra |
+| Posters | `feat/w7-ui-posters` | `ui/renderer/{posters,collection,details}.blood`, `ui/app/posters.blood` | Opus | Astra |
+| Hub | `feat/w7-ui-hub` | `ui/renderer/hub*.blood`, `ui/app/hub.blood` | Opus | Astra |
+| Aura | `feat/w7-ui-aura` | `ui/renderer/aura*.blood`, `ui/app/aura.blood`, `ui/fullscreen/` | Opus | Astra |
+| Drawer | `feat/w7-ui-drawer` | `ui/renderer/drawer*.blood`, `ui/app/{drawer,panels}.blood`, `ui/settings/`, `ui/theme-editor/` | Opus | Astra |
+| Facets | `feat/w7-ui-facets` | `ui/renderer/facets.blood`, `ui/app/facets.blood`, `ui/desktop/library.blood` | Opus | Astra |
+
+A track that needs a shared file changed makes the smallest edit, says so in its report, and never reshapes it.
+
+## How a screen plugs in
+For a screen `X` (`hub`, `posters`, `aura`, `drawer`, `facets`):
+- `ui/renderer/X.blood`: `XMsg` (what a click means), `XView` (what is shown, in `RendererState.chrome.X`), `draw_*`. Drawing never reads disk or database.
+- `ui/app/X.blood`: `X_message` (a click), `X_key` (true when it used the key), `X_work` (runs on the service thread, may use `playcaddy.db`), `X_update` (its answer arrives), `X_art` (pictures it is about to draw, most important first).
+- Ask for data with `live.pending.push(.X(XAsk...))`; it comes back through `X_update`.
+- Pictures: push `ArtWant { key: art_key(size, id), path }` in `X_art`, draw `s.picture(size, id)`. Sizes are in `scene_art.blood`. Draw at the decode size or slightly below: there are no mip levels.
+- Sharp main art: `hub_frame`/`hub_subject`, `aura_frame`, then `s.art.hero_for(id)` and `s.art.logo_for(id)`.
+- Shared controls are in `kit.blood`: `Look`, `type_font`, `one_line`, `flow_text`, `icon_button`, `primary_button`, `ghost_button`, `chip_button`, `underline_tabs`, `tag_flow`, `meter`, `switch_row`, `slide_bar`, `hint`. Blood's `ui.kit` has only two fixed palettes, so it cannot follow a theme.
+
+## Design rules
+1. Look at the render before judging function. Fix the biggest visible cause, then look again.
+2. Georgia only for names; numbers always in Segoe semibold. One accent. One radius scale: control 4, cover 10, panel 12; circles only for icon buttons.
+3. No neon glow, no pure black, no decorative dots, no duplicated facts. Hairlines only where they organise.
+4. Natural Spanish. No em or en dashes and at most one middle dot per line in our own text. Buttons name their result.
+5. Charts: calendar axis without gaps, bars up to 24 px with rounded tops and square base, one hue, hover names the value, text never in the data colour.
+6. Every control has hover, focus and pressed states, a name and, if it is only an icon, a tooltip. Targets about 40 px.
+7. Empty, loading and error states say what to do next. Nothing jumps when data arrives.
+8. Mouse, keyboard and controller reach the same things. Motion explains cause; with motion off it snaps.
+9. Check 860, 1280, 1920, 2560 and 3440 wide, the longest names, missing art, and zero, one and many.
+
+## Facts that cost time to learn
+- The GPU blends translucent fills in linear light: use `tone()` for solid tints; veils only over art.
+- Each text run is clipped to its own box and wrapped text ignores `line_height`: use `type_font` and `flow_text`.
+- No ellipsis, no wrapping row, no negative margins: `one_line`, `tag_flow`.
+- A `rarity_percent` of exactly 100 means unknown: `known_rarity`.
+- Completion statuses are his own English names; keep them.
+- One Blood store runs one command at a time; the Windows PC has one build slot, guarded by `scripts/win-ui.sh`.
+
+## Checks
+`scripts/test.sh`, then `scripts/win-ui.sh shot SCENES OUTDIR` and look at every photo. The capture prints frame times, layout and contrast findings. Photographs prove looks only: borderless, controller and sustained frame time need the real window, which opens on his PC only with his OK.
+
+## Checkpoint
+- 2026-12-27: base, capture tool and Editorial Cinema built on real data; seams above compile.

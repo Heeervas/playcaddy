@@ -12,37 +12,46 @@ priv fn readable(path: str) -> bool needs { std.sys.Fs } {
     info.kind == .File && info.len <= 32 * 1024 * 1024
 }
 
-// The renderer owns fixed 168x224 RGBA textures, not media.ImageCache's
-// CPU buffers. Retain at most ~23 MiB of covers without a second decoded copy.
+// Textures are the only copy kept: at most this many, and at most this many bytes.
 priv const COVER_LIMIT: u64 = 160
+priv const ART_BYTES: u64 = 48 * 1024 * 1024
 priv const SETTLE_NS: u64 = 120_000_000
+
+/// One picture a screen is about to draw. Its key fixes the decode size.
+priv struct ArtWant { key: i64, path: str }
 
 priv struct ArtState {
     last_used: Map<i64, u64> = [],
     missing: Set<i64> = [],
+    /// When the working set was last marked used; nothing marked then may be evicted.
+    turn: u64 = 0,
     selection: Option<i64> = .None,
     selected_at: u64 = 0,
 }
 
-// Promote the whole working set before admitting a miss. Never evict another
-// visible card in a loop if an unusually large viewport fills the cache.
-priv fn next_cover(state: playcaddy.renderer.RendererState, mut art: ArtState, now: u64) -> Option<u64> {
+priv fn library_want(state: playcaddy.renderer.RendererState, i: u64) -> ArtWant {
+    ArtWant { key: state.texture_key(state.games[i].id), path: state.games[i].cover_path.clone() }
+}
+
+/// The list's own pictures: visible rows first, then the ones just outside.
+priv fn library_art(state: playcaddy.renderer.RendererState, mut wants: Vec<ArtWant>) {
     let range = state.nav.visible_range(1)
-    let visible: Option<u64> = .None
-    let prefetch: Option<u64> = .None
-    for i in range.overscan_start..range.overscan_end {
-        let id = state.texture_key(state.games[i].id)
-        if state.cover_textures.contains(id) {
-            art.last_used.insert(id, now)
-        } else if !state.games[i].cover_path.is_empty() && !art.missing.contains(id) {
-            if i >= range.start_index && i < range.end_index {
-                if visible.is_none() { visible = .Some(i) }
-            } else if prefetch.is_none() {
-                prefetch = .Some(i)
-            }
-        }
+    for i in range.start_index..range.end_index { wants.push(library_want(state, i)) }
+    for i in range.overscan_start..range.start_index { wants.push(library_want(state, i)) }
+    for i in range.end_index..range.overscan_end { wants.push(library_want(state, i)) }
+}
+
+/// Marks the whole working set as used, then names the first picture still to load.
+/// `wants` is in order of importance.
+priv fn next_want(state: playcaddy.renderer.RendererState, mut art: ArtState, wants: Vec<ArtWant>, now: u64) -> Option<u64> {
+    let first: Option<u64> = .None
+    art.turn = now
+    for i in 0..wants.len() {
+        let key = wants[i].key
+        if state.cover_textures.contains(key) { art.last_used.insert(key, now) }
+        else if first.is_none() && !wants[i].path.is_empty() && !art.missing.contains(key) { first = .Some(i) }
     }
-    if visible.is_some() { visible } else { prefetch }
+    first
 }
 
 priv fn oldest_cover(art: ArtState, now: u64) -> Option<i64> {
@@ -57,14 +66,12 @@ priv fn oldest_cover(art: ArtState, now: u64) -> Option<i64> {
     victim
 }
 
-priv fn load_cover(mut state: playcaddy.renderer.RendererState, mut sh: ui.Window, mut art: ArtState, i: u64, now: u64)
+priv fn load_cover(mut state: playcaddy.renderer.RendererState, mut sh: ui.Window, mut art: ArtState, want: ArtWant, now: u64)
     needs { ui.WindowHost, std.sys.Fs } {
-    let row = state.games[i]
-    let id = state.texture_key(row.id)
-    if row.cover_path.is_empty() || state.cover_textures.contains(id) || art.missing.contains(id) { return }
-    let (w, h) = playcaddy.renderer.texture_size(id)
-    let pixels = decode_sized(row.cover_path, w, h) ?? []
-    upload_cover(mut state, mut art, id, pixels, mut sh, now)
+    if want.path.is_empty() || state.cover_textures.contains(want.key) || art.missing.contains(want.key) { return }
+    let (w, h) = playcaddy.renderer.texture_size(want.key)
+    let pixels = decode_sized(want.path, w, h) ?? []
+    upload_cover(mut state, mut art, want.key, pixels, mut sh, now)
 }
 
 priv fn prepare_art(mut state: playcaddy.renderer.RendererState, mut sh: ui.Window, mut art: ArtState, now: u64)
@@ -82,9 +89,9 @@ priv fn prepare_art(mut state: playcaddy.renderer.RendererState, mut sh: ui.Wind
             }
         }
     }
-    if next_cover(state, mut art, now) is .Some(i) {
-        load_cover(mut state, mut sh, mut art, i, now)
-    }
+    let wants: Vec<ArtWant> = []
+    library_art(state, mut wants)
+    if next_want(state, mut art, wants, now) is .Some(i) { load_cover(mut state, mut sh, mut art, wants[i], now) }
 }
 
 priv fn prepare_backdrop(mut state: playcaddy.renderer.RendererState, mut sh: ui.Window, id: i64, path: str, blur: f32)
@@ -109,19 +116,10 @@ priv fn request_art(mut live: Live, work: std.sync.Channel<Work>, now: u64) {
         live.art.selected_at = now
     }
     let settled = now - live.art.selected_at >= SETTLE_NS
-    if live.state.games.get_view(live.state.nav.selected_index) is .Some(selected) {
-        // Art for the open game comes before the list's thumbnails, once the cursor rests.
-        if settled && request_hero(mut live, selected.id, selected.cover_path, work) { return }
-        // The selected cover must stay resident when the user scrolls past its row.
-        let key = live.state.texture_key(selected.id)
-        if live.state.cover_textures.contains(key) {
-            live.art.last_used.insert(key, now)
-        } else if !selected.cover_path.is_empty() && !live.art.missing.contains(key) {
-            live.loading = work.try_send(.Cover { id: key, path: selected.cover_path.clone() }).is_ok()
-            return
-        }
-    }
-    let ambient = fullscreen(live) || live.state.chrome.view != .Details
+    let lounge = !fullscreen(live) && live.state.chrome.page == .Hub
+    // Art for the open game comes before the list's thumbnails, once the cursor rests.
+    if settled && live.state.hero_subject() is .Some((id, cover)) && request_hero(mut live, id, cover, work) { return }
+    let ambient = !lounge && (fullscreen(live) || live.state.chrome.view != .Details)
     if ambient && settled && live.art.selection is .Some(id) && live.state.game_backdrops.get_view(id) is .Some(path) {
         let blur = live.state.editor.current().surfaces.backdrop_blur
         if live.state.backdrop.needs_prepare(.Some(id), path, blur) {
@@ -129,9 +127,14 @@ priv fn request_art(mut live: Live, work: std.sync.Channel<Work>, now: u64) {
             return
         }
     }
-    if next_cover(live.state, mut live.art, now) is .Some(i) {
-        let row = live.state.games[i]
-        live.loading = work.try_send(.Cover { id: live.state.texture_key(row.id), path: row.cover_path.clone() }).is_ok()
+    let wants: Vec<ArtWant> = []
+    if fullscreen(live) { aura_art(live, mut wants) }
+    else if lounge { hub_art(live, mut wants) }
+    else if live.state.chrome.view == .Details { library_art(live.state, mut wants) }
+    else { posters_art(live, mut wants) }
+    if live.desktop.overlay.is_some() { drawer_art(live, mut wants) }
+    if next_want(live.state, mut live.art, wants, now) is .Some(i) {
+        live.loading = work.try_send(.Cover { id: wants[i].key, path: wants[i].path.clone() }).is_ok()
     }
 }
 
@@ -157,11 +160,18 @@ priv fn upload_cover(mut state: playcaddy.renderer.RendererState, mut art: ArtSt
         let _ = art.missing.insert(id)
         return
     }
-    if state.cover_textures.len() >= COVER_LIMIT {
-        let _ = next_cover(state, mut art, now)
-        let .Some(victim) = oldest_cover(art, now) else { return }
+    let bytes: u64 = pixels.len()
+    for key in state.cover_textures.keys() {
+        let (w, h) = playcaddy.renderer.texture_size(key)
+        bytes += w.to_u64() * h.to_u64() * 4
+    }
+    while state.cover_textures.len() >= COVER_LIMIT || bytes > ART_BYTES {
+        // Never evict what is on screen: a view larger than the budget leaves the rest without art.
+        let .Some(victim) = oldest_cover(art, art.turn) else { return }
         let _ = art.last_used.remove(victim)
         if state.cover_textures.remove(victim) is .Some(old) { sh.release_image(old) }
+        let (w, h) = playcaddy.renderer.texture_size(victim)
+        bytes = bytes.saturating_sub(w.to_u64() * h.to_u64() * 4)
     }
     let (w, h) = playcaddy.renderer.texture_size(id)
     let texture = sh.upload_image(pixels, w.to_u64(), h.to_u64())

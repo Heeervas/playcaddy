@@ -31,14 +31,14 @@ logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
 for i in "${!groups[@]}"; do
   mkdir -p "$stores/$i"
   # shellcheck disable=SC2086
-  "$blood" --db "$stores/$i" test ${groups[$i]} --frozen --engine vm "${skip[@]}" > "$logs/$i" 2>&1 || echo "exit $?" >> "$logs/$i" &
+  { "$blood" --db "$stores/$i" test ${groups[$i]} --frozen --engine vm "${skip[@]}" > "$logs/$i" 2>&1 || echo "exit $?" >> "$logs/$i"; echo "$SECONDS" > "$logs/$i.s"; } &
 done
 wait
 status=0
 for i in "${!groups[@]}"; do
   # An empty log is a failure too; say how the group ended.
   line=$(grep -o 'picked=.*' "$logs/$i" | tail -1)
-  echo "group $i: ${line:-no summary, $(tail -1 "$logs/$i" | cut -c1-200)}"
+  echo "group $i: ${line:-no summary, $(tail -1 "$logs/$i" | cut -c1-200)} (done at $(cat "$logs/$i.s") s)"
   [[ "$line" == *"failed=0 skipped=0 refused=0"* ]] || { status=1; grep -v '^ok' "$logs/$i" | tail -50; }
 done
 exit $status
