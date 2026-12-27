@@ -1,0 +1,120 @@
+namespace playcaddy.winshim
+
+/// `MAX_DIMENSION` in `win_mf_video.c`.
+pub const VIDEO_MAX_DIMENSION: u32 = 16_384
+/// Times are in 100 ns units.
+pub const VIDEO_TICKS_PER_SECOND: i64 = 10_000_000
+
+/// Opaque handles owned by the host layer. 0 is never valid.
+@derive(Copy, Eq)
+pub struct VideoContextHandle { pub id: u64 }
+@derive(Copy, Eq)
+pub struct VideoHandle { pub id: u64 }
+
+pub struct VideoOpenSpec { pub path: str, pub loop_playback: bool = false }
+
+/// Same layout as `pc_video_info`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct VideoInfo {
+    pub width: u32,
+    pub height: u32,
+    /// 0/0 when the file does not state a frame rate.
+    pub fps_numerator: u32,
+    pub fps_denominator: u32,
+    /// 0 when unknown.
+    pub duration: i64,
+    pub uses_d3d11: bool,
+}
+
+/// `pc_video_frame` without its borrowed `pixels` pointer. The size can change mid-stream.
+@derive(Copy, Eq)
+pub struct VideoFrameMeta {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes per row, at least `width * 4`.
+    pub stride: u32,
+    /// Can be negative at the start of files with an edit list.
+    pub timestamp: i64,
+    pub loop_index: u32,
+}
+
+@derive(Copy, Eq)
+pub struct OpenVideo { pub handle: VideoHandle, pub info: VideoInfo }
+
+priv fn is_frame_size(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width <= VIDEO_MAX_DIMENSION && height <= VIDEO_MAX_DIMENSION
+}
+
+pub fn VideoInfo.validate(i: VideoInfo) fails { Breach } {
+    if !is_frame_size(i.width, i.height) || i.duration < 0 { fail .InvalidVideo }
+}
+
+/// Size of the BGRA buffer. `u64` because the largest valid frame is 1 GiB before padding.
+pub fn VideoFrameMeta.byte_len(f: VideoFrameMeta) -> u64 { f.stride.to_u64() * f.height.to_u64() }
+
+pub fn VideoFrameMeta.validate(f: VideoFrameMeta) fails { Breach } {
+    if !is_frame_size(f.width, f.height) { fail .InvalidFrame }
+    // The shim allocates tightly packed rows; allow alignment padding, not an arbitrary stride.
+    let row = f.width.to_u64() * 4
+    let stride = f.stride.to_u64()
+    if stride < row || stride > row + 4096 { fail .InvalidFrame }
+}
+
+/// Keep one context for the app's lifetime. After `DeviceLost`, close every video and make a new one.
+pub fn create_video_context(allow_hardware: bool) -> VideoContextHandle needs { PlatformHost } fails { Error } {
+    let context = PlatformHost.video_context_create(allow_hardware) catch { e => fail Error.Host(e) }
+    if context.id == 0 { fail Error.Contract(.InvalidVideo) }
+    context
+}
+
+/// Fails with `Busy`, releasing nothing, while videos are open.
+pub fn destroy_video_context(context: VideoContextHandle) needs { PlatformHost } fails { Error } {
+    if context.id == 0 { fail Error.Rejected(.InvalidHandle) }
+    PlatformHost.video_context_destroy(context) catch { e => fail Error.Host(e) }
+}
+
+pub fn open_video(context: VideoContextHandle, spec: VideoOpenSpec) -> OpenVideo needs { PlatformHost } fails { Error } {
+    if context.id == 0 { fail Error.Rejected(.InvalidHandle) }
+    validate_path(spec.path) catch { v => fail Error.Rejected(v) }
+    let video = PlatformHost.video_open(context, spec) catch { e => fail Error.Host(e) }
+    if video.handle.id == 0 { fail Error.Contract(.InvalidVideo) }
+    video.info.validate() catch {
+        b => {
+            PlatformHost.video_close(video.handle)
+            fail Error.Contract(b)
+        }
+    }
+    // Windows passes on the rate that the file states, such as 0/1. Half a fraction is no rate.
+    if video.info.fps_numerator == 0 || video.info.fps_denominator == 0 {
+        video.info.fps_numerator = 0
+        video.info.fps_denominator = 0
+    }
+    video
+}
+
+/// Replaces `pixels` with the next frame, or returns `None` at the end of a video that does not
+/// loop. It does not pace playback: show each frame at its timestamp.
+pub fn next_video_frame(video: VideoHandle, mut pixels: std.bytes.Bytes) -> Option<VideoFrameMeta>
+    needs { PlatformHost } fails { Error }
+{
+    if video.id == 0 { fail Error.Rejected(.InvalidHandle) }
+    pixels.clear()
+    let next = PlatformHost.video_next_frame(video, mut pixels) catch { e => fail Error.Host(e) }
+    let .Some(frame) = next else { return .None }
+    frame.validate() catch { b => fail Error.Contract(b) }
+    if pixels.len() != frame.byte_len() { fail Error.Contract(.InvalidFrame) }
+    .Some(frame)
+}
+
+/// Seeks to the key frame at or before `position`.
+pub fn seek_video(video: VideoHandle, position: i64) needs { PlatformHost } fails { Error } {
+    if video.id == 0 { fail Error.Rejected(.InvalidHandle) }
+    if position < 0 { fail Error.Rejected(.NegativePosition) }
+    PlatformHost.video_seek(video, position) catch { e => fail Error.Host(e) }
+}
+
+pub fn close_video(video: VideoHandle) needs { PlatformHost } fails { Error } {
+    if video.id == 0 { fail Error.Rejected(.InvalidHandle) }
+    PlatformHost.video_close(video)
+}

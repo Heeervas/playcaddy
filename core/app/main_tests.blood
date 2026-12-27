@@ -25,3 +25,47 @@ test "CLI refuses ambiguous modes, missing values and unsafe dispatch" {
         assert parse_cli(args) is .Invalid
     }
 }
+
+test "bench is bounded and cannot impersonate a worker or dispatch a link" {
+    let .Open(run) = parse_cli(["--bench", "240", "--headless"]) else { fail NotFound {} }
+    assert run.bench == 240 && run.headless
+    let bad: Vec<Vec<str>> = [["--bench", "0"], ["--bench", "300001"], ["--headless"], ["--plugin-host", "--bench", "1"]]
+    for args in bad {
+        assert parse_cli(args) is .Invalid
+    }
+}
+
+test "one-shot handoffs expire at 60 seconds and reject clock rollback" {
+    assert fresh_handoff(10, 60_000_000_009)
+    assert !fresh_handoff(10, 60_000_000_010)
+    assert !fresh_handoff(10, 9)
+    assert !fresh_handoff(std.i64.MIN, std.i64.MAX)
+}
+
+priv layer InboxProbe: GameHost {
+    fn start(_plan: playcaddy.launch.LaunchPlan) fails { AppError } { fail AppError.Launch }
+    fn exited() -> bool { false }
+}
+
+@tag("db_native")
+test "inbox quarantines malformed, invalid UTF-8 and oversized files without starving mode changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, InboxProbe } {
+        std.sys.Fs.make_dir_all("profile/inbox")?
+        let app = AppRuntime {
+            root: "profile", locale: .EnUs, catalog: playcaddy.locales.LocaleCatalog.parse("", "")?,
+            games: [], theme: playcaddy.theme_engine.builtin_theme(.Desktop)?,
+            drawer: playcaddy.activity_drawer.ActivityDrawerState.new(), broker: playcaddy.auth.Broker.new(),
+            tracker: playcaddy.launch.LaunchTracker.new(), queue: playcaddy.jobs.Queue.new(4, 4)?,
+        }
+        std.sys.write_text("profile/inbox/1.uri", "off:playcaddy://launch/1")?
+        std.sys.Fs.write("profile/inbox/2.uri", [255])?
+        std.sys.Fs.write("profile/inbox/3.uri", Vec.filled<u8>(8197, 65))?
+        std.sys.write_text("profile/inbox/4.uri", "fullscreen")?
+        drain(mut app)?
+        assert app.theme.meta.mode == .Fullscreen && pending("profile/inbox")?.is_empty()
+        for id in 1u64..4 { assert std.sys.Fs.exists("profile/inbox/$id.uri.corrupt")? }
+        app.set_mode(.Desktop)?
+        drain(mut app)?
+        assert app.theme.meta.mode == .Desktop
+    }
+}

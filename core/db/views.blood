@@ -1,0 +1,883 @@
+/// Screen projections. Only SQL fragments and lists of placeholders are
+/// composed in code; runtime values are always bound. Load off the render path.
+namespace playcaddy.db
+
+@derive(Eq)
+pub struct DailyActivityPoint {
+    pub date: str,
+    pub duration_s: i64,
+}
+
+pub struct GameRichDetail {
+    pub achievements: Vec<AchievementRecord> = [],
+    pub unlocked_achievements: i64 = 0,
+    pub total_achievements: i64 = 0,
+    pub sessions: Vec<playcaddy.model.SessionRecord> = [],
+    pub daily_activity: Vec<DailyActivityPoint> = [],
+    pub media_cover: str = "",
+    pub media_background: str = "",
+    pub media_icon: str = "",
+    pub media_logo: str = "",
+    pub media_trailer: str = "",
+    pub media_microtrailer: str = "",
+    pub hltb_main_s: i64 = 0,
+    pub hltb_extra_s: i64 = 0,
+    pub hltb_completionist_s: i64 = 0,
+    pub hltb_url: str = "",
+    pub platforms: Vec<str> = [],
+    pub genres: Vec<str> = [],
+    pub developers: Vec<str> = [],
+    pub publishers: Vec<str> = [],
+    pub categories: Vec<str> = [],
+    pub tags: Vec<str> = [],
+    pub features: Vec<str> = [],
+    pub series: Vec<str> = [],
+    pub regions: Vec<str> = [],
+    pub sources: Vec<str> = [],
+    pub completion_status: str = "",
+    pub other_copies: i64 = 0,
+    pub store_plugin_id: str = "",
+    pub links_json: str = "",
+}
+
+// Group each child independently before joining. Historical sessions belong only
+// to dated charts, never the imported baseline (compute_effective_playtime_s).
+priv const PLAYTIME: str = "MAX(0, g.imported_playtime_s + COALESCE(n.seconds,0) + COALESCE(a.delta,0))"
+priv const PLAYTIME_JOINS: str = """
+LEFT JOIN (SELECT game_id, SUM(duration_s) AS seconds FROM sessions
+           WHERE origin = 'playcaddy' GROUP BY game_id) n ON n.game_id = g.id
+LEFT JOIN (SELECT game_id, SUM(delta_s) AS delta FROM playtime_adjustments
+           GROUP BY game_id) a ON a.game_id = g.id
+"""
+priv const ART_ORDER: str = "AND storage IN ('file','external') AND location != '' ORDER BY CASE WHEN storage = 'file' THEN 0 ELSE 1 END, id"
+
+// Bulk views read one ordered stream per relationship, rather than evaluating
+// a correlated lookup for every game. First row wins just as in the detail view.
+priv fn first_by_game(move rows: bsqlite.RowSet) -> Map<i64, str> {
+    let result: Map<i64, str> = Map.new()
+    for r in rows.rows {
+        let id = col_i64(r, 0)
+        if !result.contains(id) { result.insert(id, col_str(r, 1)) }
+    }
+    result
+}
+
+priv fn primary_stores(mut db: Database) -> Map<i64, str> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, "SELECT game_id, MIN(plugin_id) FROM game_sources GROUP BY game_id", [], "primary stores")?
+    first_by_game(move rows)
+}
+
+priv fn art_paths(mut db: Database, role: str) -> Map<i64, str> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, "SELECT game_id, location FROM media WHERE game_id IS NOT NULL AND role = ? $ART_ORDER",
+        [val_text(role)], "game artwork")?
+    first_by_game(move rows)
+}
+
+priv fn read_detail_terms(mut db: Database, game_id: i64, mut detail: GameRichDetail) needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, """
+        SELECT gt.role, t.name FROM game_terms gt JOIN terms t ON t.id = gt.term_id
+        WHERE gt.game_id = ? ORDER BY gt.ordinal, gt.term_id
+        """, [val_i64(game_id)], "detail terms")?
+    for r in rows.rows {
+        let name = col_str(r, 1).trim()
+        match col_str(r, 0) {
+            "platform" => detail.platforms.push(name),
+            "genre" => detail.genres.push(name),
+            "developer" => detail.developers.push(name),
+            "publisher" => detail.publishers.push(name),
+            "category" => detail.categories.push(name),
+            "tag" => detail.tags.push(name),
+            "feature" => detail.features.push(name),
+            "series" => detail.series.push(name),
+            "region" => detail.regions.push(name),
+            "source" => detail.sources.push(name),
+            "completion_status" if detail.completion_status.is_empty() => detail.completion_status = name,
+            _ => (),
+        }
+    }
+}
+
+priv fn read_detail_achievements(mut db: Database, game_id: i64, mut detail: GameRichDetail) needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, """
+        SELECT provider, achievement_key, name, description, unlocked_icon, locked_icon,
+               is_unlocked, unlocked_at, is_hidden, CAST(rarity_percent AS REAL)
+        FROM achievements WHERE game_id = ? ORDER BY is_unlocked DESC,
+            CASE WHEN is_unlocked = 1 THEN unlocked_at END DESC,
+            rarity_percent DESC, provider, achievement_key
+        """, [val_i64(game_id)], "detail achievements")?
+    for r in rows.rows {
+        let is_unlocked = col_bool(r, 6)
+        if is_unlocked { detail.unlocked_achievements += 1 }
+        detail.total_achievements += 1
+        detail.achievements.push(AchievementRecord {
+            game_id, provider: col_str(r, 0), achievement_key: col_str(r, 1), name: col_str(r, 2),
+            description: col_str(r, 3), unlocked_icon: col_str(r, 4), locked_icon: col_str(r, 5),
+            is_unlocked, unlocked_at: col_opt_str(r, 7), is_hidden: col_bool(r, 8), rarity_percent: col_opt_f64(r, 9),
+        })
+    }
+}
+
+pub fn load_game_rich_detail(mut db: Database, game_id: i64) -> GameRichDetail needs { std.sys.Fs } fails { DbError } {
+    let detail = GameRichDetail {}
+    let p: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let game = db_query_params(mut db, """
+        SELECT g.links_json, (SELECT plugin_id FROM game_sources WHERE game_id = g.id ORDER BY plugin_id, store_game_id LIMIT 1)
+        FROM games g WHERE g.id = ?
+        """, p, "detail source")?
+    let .Some(row) = game.get(0) else { return detail }
+    detail.links_json = col_str(row, 0)
+    detail.store_plugin_id = col_str(row, 1)
+    if get_hltb(mut db, game_id)? is .Some(h) {
+        detail.hltb_main_s = h.main_story_s ?? 0
+        detail.hltb_extra_s = h.main_extra_s ?? 0
+        detail.hltb_completionist_s = h.completionist_s ?? 0
+        detail.hltb_url = h.url.clone()
+    }
+    let copies = db_query_params(mut db, """
+        SELECT COUNT(DISTINCT game_id) FROM duplicate_members
+        WHERE game_id != ?1 AND group_id IN (SELECT group_id FROM duplicate_members WHERE game_id = ?1)
+        """, p, "detail duplicates")?
+    if copies.get(0) is .Some(c) { detail.other_copies = col_i64(c, 0) }
+    let media = db_query_params(mut db, "SELECT role, location FROM media WHERE game_id = ? $ART_ORDER", p, "detail media")?
+    let art: Map<str, str> = Map.new()
+    for r in media.rows {
+        let role = col_str(r, 0)
+        if !art.contains(role) { art.insert(role, col_str(r, 1)) }
+    }
+    detail.media_cover = art.take_or("cover", "")
+    detail.media_background = art.take_or("background", "")
+    detail.media_icon = art.take_or("icon", "")
+    detail.media_logo = art.take_or("logo", "")
+    detail.media_trailer = art.take_or("trailer", "")
+    detail.media_microtrailer = art.take_or("microtrailer", "")
+    read_detail_terms(mut db, game_id, mut detail)?
+    read_detail_achievements(mut db, game_id, mut detail)?
+    detail.sessions = list_game_sessions(mut db, game_id, 200)?
+    let days = db_query_params(mut db, """
+        SELECT substr(started_at,1,10) AS day, SUM(duration_s) FROM sessions
+        WHERE game_id = ? GROUP BY substr(started_at,1,10) ORDER BY day DESC LIMIT 30
+        """, p, "detail activity")?
+    for r in days.rows {
+        detail.daily_activity.push(DailyActivityPoint { date: col_str(r, 0), duration_s: col_i64(r, 1) })
+    }
+    detail.daily_activity.reverse()
+    detail
+}
+
+/// Full editable form. None preserves the completion link; Some("") clears it.
+pub struct GameEditorPatch {
+    pub game_id: i64,
+    pub name: str,
+    pub sorting_name: str,
+    pub description: str,
+    pub notes: str,
+    pub install_directory: str,
+    pub release_date: str,
+    pub user_score: Option<i64>,
+    pub critic_score: Option<i64>,
+    pub community_score: Option<i64>,
+    pub is_installed: bool,
+    pub is_favorite: bool,
+    pub is_hidden: bool,
+    pub links_json: str,
+    pub completion_status: Option<str> = .None,
+}
+
+priv fn replace_completion(mut db: Database, game_id: i64, status: str) needs { std.sys.Fs } fails { DbError } {
+    let _ = db_exec_params(mut db, "DELETE FROM game_terms WHERE game_id = ? AND role = 'completion_status'",
+        [val_i64(game_id)], "clear completion")?
+    let name = status.trim()
+    if name.is_empty() { return }
+    let terms = db_query_params(mut db, """
+        SELECT id FROM terms WHERE kind = 'completion_status' AND lower(trim(name, char(9,10,11,12,13,32))) = lower(?) ORDER BY id LIMIT 1
+        """, [val_text(name)], "find completion")?
+    let term_id = match terms.get(0) {
+        .Some(row) => col_i64(row, 0),
+        .None => upsert_term(mut db, TermRecord { id: 0, kind: "completion_status", legacy_guid: .None, name, raw_json: "" })?,
+    }
+    upsert_game_term(mut db, GameTermRecord { game_id, term_id, role: "completion_status", ordinal: 0, origin: "playcaddy" })?
+}
+
+pub fn update_game_editor_fields(mut db: Database, patch: GameEditorPatch) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    if patch.name.trim().is_empty() { fail .InvalidArgument { detail: "game name must not be empty" } }
+    db.sync_clock()
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(patch.name), val_opt_text_nonempty(patch.sorting_name), val_opt_text_nonempty(patch.description),
+        val_opt_text_nonempty(patch.notes), val_opt_text_nonempty(patch.install_directory), val_opt_text_nonempty(patch.release_date),
+        val_opt_i64(patch.user_score), val_opt_i64(patch.critic_score), val_opt_i64(patch.community_score),
+        val_bool(patch.is_installed), val_bool(patch.is_favorite), val_bool(patch.is_hidden),
+        val_opt_text_nonempty(patch.links_json), val_text(now_rfc3339()), val_i64(patch.game_id),
+    ]
+    db.in_or_new_transaction({ mut tx: Database =>
+        let changed = db_exec_params(mut tx, """
+            UPDATE games SET name=?, sorting_name=?, description=?, notes=?, install_directory=?, release_date=?,
+                user_score=?, critic_score=?, community_score=?, is_installed=?, is_favorite=?, is_hidden=?,
+                links_json=?, modified=? WHERE id=?
+            """, params, "save editor")?
+        if changed == 0 { fail DbError.NotFound { entity: "game id=${patch.game_id}" } }
+        sync_fts_row(mut tx, patch.game_id, patch.name, patch.sorting_name)?
+        if patch.completion_status is .Some(status) { replace_completion(mut tx, patch.game_id, status)? }
+    })?
+}
+
+// StartPage -----------------------------------------------------------------
+
+pub struct GameHighlight {
+    pub game_id: i64,
+    pub name: str,
+    pub cover_path: str,
+    pub playtime_s: i64,
+    pub last_activity: str,
+    pub score: i64,
+    pub store_plugin_id: str,
+    pub is_favorite: bool,
+    pub is_installed: bool,
+}
+
+pub struct RecentAchievementItem {
+    pub game_id: i64,
+    pub game_name: str,
+    pub achievement_name: str,
+    pub description: str,
+    pub unlocked_at: str,
+    pub rarity_percent: Option<f64>,
+    pub icon_path: str,
+}
+
+pub struct StartPageSnapshot {
+    pub top_2w: Option<GameHighlight> = .None,
+    pub top_3m: Option<GameHighlight> = .None,
+    pub top_1y: Option<GameHighlight> = .None,
+    pub top_all: Option<GameHighlight> = .None,
+    pub plan_to_play: Vec<GameHighlight> = [],
+    pub recently_played: Vec<GameHighlight> = [],
+    pub acclaimed: Vec<GameHighlight> = [],
+    pub play_next: Vec<GameHighlight> = [],
+    pub recent_achievements: Vec<RecentAchievementItem> = [],
+    pub daily_playtime_7d: Vec<DailyActivityPoint> = [],
+}
+
+priv fn day_offset(today: std.time.Date, offset: i64) -> str {
+    std.time.format_date(std.time.add_days(today, offset))
+}
+
+priv fn dashboard_activity(mut db: Database, today: std.time.Date) -> Vec<DailyActivityPoint> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, """
+        SELECT substr(s.started_at,1,10), SUM(s.duration_s) FROM sessions s JOIN games g ON g.id = s.game_id
+        WHERE g.is_hidden = 0 AND s.started_at >= ? AND s.started_at < ? GROUP BY substr(s.started_at,1,10)
+        """, [val_text(day_offset(today, -6)), val_text(day_offset(today, 1))], "weekly activity")?
+    let days: Map<str, i64> = Map.new()
+    for r in rows.rows { days.insert(col_str(r, 0), col_i64(r, 1)) }
+    let points: Vec<DailyActivityPoint> = []
+    for i in 0u64..7 {
+        let date = day_offset(today, i.to_i64() - 6)
+        let duration_s = days.lookup(date) ?? 0i64
+        points.push(DailyActivityPoint { date, duration_s })
+    }
+    points
+}
+
+priv fn recent_unlocks(mut db: Database) -> Vec<RecentAchievementItem> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, """
+        SELECT g.id, g.name, a.name, a.description, a.unlocked_at, CAST(a.rarity_percent AS REAL), a.unlocked_icon
+        FROM achievements a JOIN games g ON g.id = a.game_id WHERE a.is_unlocked = 1 AND g.is_hidden = 0
+        ORDER BY a.unlocked_at DESC, g.id, a.provider, a.achievement_key LIMIT ?
+        """, [val_i64(15)], "recent unlocks")?
+    let items: Vec<RecentAchievementItem> = []
+    for r in rows.rows {
+        items.push(RecentAchievementItem {
+            game_id: col_i64(r, 0), game_name: col_str(r, 1), achievement_name: col_str(r, 2),
+            description: col_str(r, 3), unlocked_at: col_str(r, 4), rarity_percent: col_opt_f64(r, 5), icon_path: col_str(r, 6),
+        })
+    }
+    items
+}
+
+priv const PLANNED_IDS: str = """
+SELECT gt.game_id FROM game_terms gt JOIN terms t ON t.id = gt.term_id
+WHERE gt.role = 'completion_status' AND lower(trim(t.name, char(9,10,11,12,13,32))) = 'plan to play'
+"""
+
+priv struct DashboardGame {
+    card: GameHighlight,
+    imported: i64,
+    rating: i64,
+    affinity: i64 = 0,
+}
+
+priv fn dashboard_games(mut db: Database) -> Vec<DashboardGame> needs { std.sys.Fs } fails { DbError } {
+    let covers = art_paths(mut db, "cover")?
+    let stores = primary_stores(mut db)?
+    let rows = db_query_params(mut db, """
+        SELECT g.id, g.name, $PLAYTIME, g.last_activity, COALESCE(g.user_score,g.critic_score,g.community_score,0),
+               g.is_favorite, g.is_installed, g.imported_playtime_s, COALESCE(g.critic_score,g.community_score,0)
+        FROM games g $PLAYTIME_JOINS WHERE g.is_hidden = ? ORDER BY g.id
+        """, [val_bool(false)], "dashboard games")?
+    let games: Vec<DashboardGame> = []
+    for r in rows.rows {
+        let game_id = col_i64(r, 0)
+        games.push(DashboardGame {
+            card: GameHighlight {
+                game_id, name: col_str(r, 1), cover_path: covers.take_or(game_id, ""), playtime_s: col_i64(r, 2),
+                last_activity: col_str(r, 3), score: col_i64(r, 4), store_plugin_id: stores.take_or(game_id, ""),
+                is_favorite: col_bool(r, 5), is_installed: col_bool(r, 6),
+            },
+            imported: col_i64(r, 7), rating: col_i64(r, 8),
+        })
+    }
+    games
+}
+
+priv fn consider_top(mut best: Option<GameHighlight>, game: GameHighlight, seconds: i64) {
+    if seconds <= 0 { return }
+    if best is .Some(prev) && prev.playtime_s >= seconds { return }
+    let card = game.clone()
+    card.playtime_s = seconds
+    best = .Some(card)
+}
+
+// All dated windows include today; the upper bound also excludes future imports.
+priv fn dated_leaders(mut db: Database, today: std.time.Date, games: [DashboardGame], mut page: StartPageSnapshot) needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, """
+        SELECT game_id, SUM(CASE WHEN started_at >= ? THEN duration_s ELSE 0 END),
+               SUM(CASE WHEN started_at >= ? THEN duration_s ELSE 0 END), SUM(duration_s)
+        FROM sessions WHERE started_at >= ? AND started_at < ? GROUP BY game_id ORDER BY game_id
+        """, [val_text(day_offset(today, -13)), val_text(day_offset(today, -89)),
+              val_text(day_offset(today, -364)), val_text(day_offset(today, 1))], "dashboard windows")?
+    let i = 0u64
+    for r in rows.rows {
+        let id = col_i64(r, 0)
+        while i < games.len() && games[i].card.game_id < id { i += 1 }
+        if i < games.len() && games[i].card.game_id == id {
+            consider_top(mut page.top_2w, games[i].card, col_i64(r, 1))
+            consider_top(mut page.top_3m, games[i].card, col_i64(r, 2))
+            consider_top(mut page.top_1y, games[i].card, col_i64(r, 3))
+        }
+    }
+}
+
+// Count distinct matching tags/genres from the ten most played games. A light
+// game that is itself a leader must not earn points for matching only itself.
+priv fn rank_next(mut db: Database, mut games: Vec<DashboardGame>) needs { std.sys.Fs } fails { DbError } {
+    let leaders: Set<i64> = Set.new()
+    let candidates: Map<i64, u64> = Map.new()
+    for i in 0u64..games.len() {
+        let card: view GameHighlight = games[i].card
+        if i < 10 && card.playtime_s > 0 { let _ = leaders.insert(card.game_id) }
+        if card.playtime_s < 1800 { candidates.insert(card.game_id, i) }
+    }
+    if !leaders.is_empty() && !candidates.is_empty() {
+        let rows = db_query_params(mut db, "SELECT game_id, term_id FROM game_terms WHERE role IN (?, ?)",
+            [val_text("genre"), val_text("tag")], "recommendation terms")?
+        let frequency: Map<i64, i64> = Map.new()
+        for r in rows.rows {
+            if leaders.contains(col_i64(r, 0)) {
+                let term = col_i64(r, 1)
+                let count = frequency.lookup(term) ?? 0i64
+                frequency.insert(term, count + 1)
+            }
+        }
+        for r in rows.rows {
+            let id = col_i64(r, 0)
+            if candidates.lookup(id) is .Some(i) {
+                let matches = frequency.lookup(col_i64(r, 1)) ?? 0i64
+                let own = if leaders.contains(id) { 1i64 } else { 0i64 }
+                if matches > own { games[i].affinity += 1 }
+            }
+        }
+    }
+    games.sort_by { a, b =>
+        if a.affinity != b.affinity { b.affinity.cmp(a.affinity) }
+        else if a.rating != b.rating { b.rating.cmp(a.rating) }
+        else { a.card.game_id.cmp(b.card.game_id) }
+    }
+}
+
+/// Visible games only. Dated leaders report the seconds in their own inclusive
+/// 14/90/365-day window; all other cards show effective lifetime playtime.
+pub fn load_startpage_snapshot(mut db: Database, now_date_iso: str) -> StartPageSnapshot needs { std.sys.Fs } fails { DbError } {
+    let today = std.time.parse_date(now_date_iso) catch { _ => fail .InvalidArgument { detail: "expected YYYY-MM-DD" } }
+    let page = StartPageSnapshot {}
+    let games = dashboard_games(mut db)?
+    dated_leaders(mut db, today, games, mut page)?
+    page.daily_playtime_7d = dashboard_activity(mut db, today)?
+    page.recent_achievements = recent_unlocks(mut db)?
+    let rows = db_query_params(mut db, """
+        $PLANNED_IDS UNION SELECT ci.game_id FROM collection_items ci JOIN collections c ON c.id = ci.collection_id
+        WHERE c.kind = ? AND ci.game_id IS NOT NULL
+        """, [val_text("playlist")], "planned games")?
+    let planned: Set<i64> = Set.new()
+    for r in rows.rows { let _ = planned.insert(col_i64(r, 0)) }
+    for g in games {
+        if page.plan_to_play.len() == 16 { break }
+        if planned.contains(g.card.game_id) { page.plan_to_play.push(g.card.clone()) }
+    }
+    games.sort_by { a, b =>
+        if a.card.last_activity != b.card.last_activity { std.text.cmp(b.card.last_activity, a.card.last_activity) }
+        else { a.card.game_id.cmp(b.card.game_id) }
+    }
+    for g in games {
+        if page.recently_played.len() == 18 || g.card.last_activity.is_empty() { break }
+        page.recently_played.push(g.card.clone())
+    }
+    games.sort_by { a, b =>
+        if a.card.score != b.card.score { b.card.score.cmp(a.card.score) }
+        else if a.imported != b.imported { b.imported.cmp(a.imported) }
+        else { a.card.game_id.cmp(b.card.game_id) }
+    }
+    for g in games {
+        if page.acclaimed.len() == 10 { break }
+        page.acclaimed.push(g.card.clone())
+    }
+    games.sort_by { a, b =>
+        if a.card.playtime_s != b.card.playtime_s { b.card.playtime_s.cmp(a.card.playtime_s) }
+        else { a.card.game_id.cmp(b.card.game_id) }
+    }
+    if games.get_view(0) is .Some(g) { consider_top(mut page.top_all, g.card, g.card.playtime_s) }
+    rank_next(mut db, mut games)?
+    for g in move games {
+        if page.play_next.len() == 16 { break }
+        if g.card.playtime_s < 1800 { page.play_next.push(g.card) }
+    }
+    page
+}
+
+// Statistics and Wrapped ----------------------------------------------------
+
+pub struct StatBucket {
+    pub label: str,
+    pub count: i64,
+    pub value_s: i64,
+    pub percent: i64,
+}
+
+pub struct TopPlayedRow {
+    pub game_id: i64,
+    pub name: str,
+    pub cover_path: str,
+    pub playtime_s: i64,
+    pub percent: i64,
+}
+
+pub struct LibraryStatsSnapshot {
+    pub total_games: i64 = 0,
+    pub installed_count: i64 = 0,
+    pub not_installed_count: i64 = 0,
+    pub hidden_count: i64 = 0,
+    pub favorite_count: i64 = 0,
+    pub total_playtime_s: i64 = 0,
+    pub avg_playtime_s: i64 = 0,
+    pub total_install_size_bytes: i64 = 0,
+    pub monthly_playtime_s: i64 = 0,
+    pub played_this_month_count: i64 = 0,
+    pub completed_count: i64 = 0,
+    pub total_unlocked_achievements: i64 = 0,
+    pub total_achievements: i64 = 0,
+    pub top_platform: str = "",
+    pub top_series: str = "",
+    pub top_tag: str = "",
+    pub completion_breakdown: Vec<StatBucket> = [],
+    pub top_played: Vec<TopPlayedRow> = [],
+    pub library_breakdown: Vec<StatBucket> = [],
+}
+
+pub struct WrappedYearSnapshot {
+    pub available_years: Vec<i64> = [],
+    pub year: i64,
+    pub total_playtime_s: i64 = 0,
+    pub total_sessions: i64 = 0,
+    pub games_played_count: i64 = 0,
+    pub top_games: Vec<TopPlayedRow> = [],
+}
+
+// Percent of the complete population, not just of the displayed leaders.
+priv fn chart_percent(value: i64, total: i64) -> i64 {
+    if total <= 0 || value <= 0 { return 0 }
+    if value >= total { return 100 }
+    (value.to_f64() * 100.0 / total.to_f64() + 0.5).to_i64()
+}
+
+priv fn store_label(plugin_id: str) -> str {
+    let id = plugin_id.trim().ascii_lower_str()
+    if id.is_empty() || id == "00000000-0000-0000-0000-000000000000" || id == "playnite" { "Playnite" } else { id }
+}
+
+priv fn add_bucket(mut groups: Map<str, StatBucket>, label: str, seconds: i64) {
+    let index = groups.ensure_str(label, StatBucket { label: label.clone(), count: 0, value_s: 0, percent: 0 })
+    groups.with_value_mut(index, { mut bucket =>
+        bucket.count += 1
+        bucket.value_s += seconds
+    })
+}
+
+priv fn ranked_buckets(groups: Map<str, StatBucket>, total: i64) -> Vec<StatBucket> {
+    let buckets = groups.values()
+    for bucket in mut buckets { bucket.percent = chart_percent(bucket.count, total) }
+    buckets.sort_by { a, b =>
+        if a.count != b.count { b.count.cmp(a.count) } else { std.text.cmp(a.label, b.label) }
+    }
+    buckets
+}
+
+priv fn played_row(r: bsqlite.OutRow) -> TopPlayedRow {
+    TopPlayedRow { game_id: col_i64(r, 0), name: col_str(r, 1), cover_path: "", playtime_s: col_i64(r, 2), percent: 0 }
+}
+
+priv fn complete_leaders(mut db: Database, mut leaders: Vec<TopPlayedRow>, total: i64) needs { std.sys.Fs } fails { DbError } {
+    if leaders.is_empty() { return }
+    let params: Vec<bsqlite.OwnedVal> = []
+    let slots = ""
+    for item in leaders {
+        if !params.is_empty() { slots.push(",") }
+        slots.push("?")
+        params.push(val_i64(item.game_id))
+    }
+    let rows = db_query_params(mut db, "SELECT game_id, location FROM media WHERE role = 'cover' AND game_id IN ($slots) $ART_ORDER",
+        params, "leader covers")?
+    let covers = first_by_game(move rows)
+    for item in mut leaders {
+        item.percent = chart_percent(item.playtime_s, total)
+        item.cover_path = covers.take_or(item.game_id, "")
+    }
+}
+
+priv fn completion_links(mut db: Database) -> Map<i64, str> needs { std.sys.Fs } fails { DbError } {
+    let links = db_query_params(mut db, """
+        SELECT gt.game_id, t.name FROM game_terms gt JOIN terms t ON t.id = gt.term_id
+        WHERE gt.role = ? ORDER BY gt.ordinal, gt.term_id
+        """, [val_text("completion_status")], "completion links")?
+    first_by_game(move links)
+}
+
+priv fn library_totals(mut db: Database, include_hidden: bool) -> LibraryStatsSnapshot needs { std.sys.Fs } fails { DbError } {
+    let sources = primary_stores(mut db)?
+    let completion = completion_links(mut db)?
+    let rows = db_query_params(mut db, """
+        SELECT g.id, g.name, $PLAYTIME AS played,
+               g.is_installed, g.is_hidden, g.is_favorite, g.install_size
+        FROM games g $PLAYTIME_JOINS WHERE (? OR g.is_hidden = 0) ORDER BY played DESC, g.id
+        """, [val_bool(include_hidden)], "library totals")?
+    let stats = LibraryStatsSnapshot {}
+    let stores: Map<str, StatBucket> = Map.new()
+    let statuses: Map<str, StatBucket> = Map.new()
+    for r in rows.rows {
+        let id = col_i64(r, 0)
+        let seconds = col_i64(r, 2)
+        stats.total_games += 1
+        stats.total_playtime_s += seconds
+        stats.total_install_size_bytes += col_i64(r, 6)
+        if col_bool(r, 3) { stats.installed_count += 1 } else { stats.not_installed_count += 1 }
+        if col_bool(r, 4) { stats.hidden_count += 1 }
+        if col_bool(r, 5) { stats.favorite_count += 1 }
+        let status = completion.take_or(id, "").trim()
+        if status.ascii_lower_str() == "completed" { stats.completed_count += 1 }
+        add_bucket(mut statuses, if status.is_empty() { "Unspecified" } else { status }, seconds)
+        add_bucket(mut stores, store_label(sources.take_or(id, "")), seconds)
+        if seconds > 0 && stats.top_played.len() < 15 { stats.top_played.push(played_row(r)) }
+    }
+    if stats.total_games > 0 { stats.avg_playtime_s = stats.total_playtime_s / stats.total_games }
+    complete_leaders(mut db, mut stats.top_played, stats.total_playtime_s)?
+    stats.completion_breakdown = ranked_buckets(statuses, stats.total_games)
+    stats.library_breakdown = ranked_buckets(stores, stats.total_games)
+    stats
+}
+
+/// Counts and buckets use the same visibility scope as the filter facets.
+/// Bucket percents are game shares; leader percents are playtime shares.
+pub fn load_library_stats(
+    mut db: Database, include_hidden: bool, current_month_prefix: str,
+) -> LibraryStatsSnapshot needs { std.sys.Fs } fails { DbError } {
+    let stats = library_totals(mut db, include_hidden)?
+    let month = db_query_params(mut db, """
+        SELECT SUM(s.duration_s), COUNT(DISTINCT s.game_id) FROM sessions s JOIN games g ON g.id = s.game_id
+        WHERE (? OR g.is_hidden = 0) AND substr(s.started_at,1,7) = ?
+        """, [val_bool(include_hidden), val_text(current_month_prefix)], "monthly activity")?
+    if month.get(0) is .Some(r) {
+        stats.monthly_playtime_s = col_i64(r, 0)
+        stats.played_this_month_count = col_i64(r, 1)
+    }
+    let achievements = db_query_params(mut db, """
+        SELECT SUM(a.is_unlocked), COUNT(*) FROM achievements a JOIN games g ON g.id = a.game_id
+        WHERE (? OR g.is_hidden = 0)
+        """, [val_bool(include_hidden)], "library achievements")?
+    if achievements.get(0) is .Some(r) {
+        stats.total_unlocked_achievements = col_i64(r, 0)
+        stats.total_achievements = col_i64(r, 1)
+    }
+    let facets = term_counts(mut db, include_hidden, true)?
+    if facets.platforms.get_view(0) is .Some(f) { stats.top_platform = f.name.clone() }
+    if facets.series.get_view(0) is .Some(f) { stats.top_series = f.name.clone() }
+    if facets.tags.get_view(0) is .Some(f) { stats.top_tag = f.name.clone() }
+    stats
+}
+
+pub fn load_wrapped_year(mut db: Database, year: i64) -> WrappedYearSnapshot needs { std.sys.Fs } fails { DbError } {
+    let snapshot = WrappedYearSnapshot { year }
+    let years = db_query_params(mut db, """
+        SELECT DISTINCT CAST(substr(started_at,1,4) AS INTEGER) AS yyyy FROM sessions WHERE started_at GLOB ? ORDER BY yyyy DESC
+        """, [val_text("[0-9][0-9][0-9][0-9]-*")], "session years")?
+    for r in years.rows {
+        snapshot.available_years.push(col_i64(r, 0))
+    }
+    let rows = db_query_params(mut db, """
+        SELECT g.id, g.name, y.seconds, y.plays FROM games g JOIN (
+            SELECT game_id, SUM(duration_s) AS seconds, COUNT(*) AS plays FROM sessions
+            WHERE substr(started_at,1,5) = printf('%04d-', ?) GROUP BY game_id
+        ) y ON g.id = y.game_id ORDER BY y.seconds DESC, g.id
+        """, [val_i64(year)], "wrapped totals")?
+    for r in rows.rows {
+        snapshot.total_playtime_s += col_i64(r, 2)
+        snapshot.total_sessions += col_i64(r, 3)
+        snapshot.games_played_count += 1
+        if snapshot.top_games.len() < 9 { snapshot.top_games.push(played_row(r)) }
+    }
+    complete_leaders(mut db, mut snapshot.top_games, snapshot.total_playtime_s)?
+    snapshot
+}
+
+// Facets --------------------------------------------------------------------
+
+pub struct FacetCount {
+    pub name: str,
+    pub count: i64,
+}
+
+pub struct FilterFacets {
+    pub installed_count: i64 = 0,
+    pub not_installed_count: i64 = 0,
+    pub hidden_count: i64 = 0,
+    pub favorite_count: i64 = 0,
+    pub platforms: Vec<FacetCount> = [],
+    pub genres: Vec<FacetCount> = [],
+    pub developers: Vec<FacetCount> = [],
+    pub publishers: Vec<FacetCount> = [],
+    pub categories: Vec<FacetCount> = [],
+    pub tags: Vec<FacetCount> = [],
+    pub completion_statuses: Vec<FacetCount> = [],
+    pub series: Vec<FacetCount> = [],
+    pub sources: Vec<FacetCount> = [],
+}
+
+priv fn term_counts(mut db: Database, include_hidden: bool, profile_only: bool) -> FilterFacets needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, """
+        SELECT gt.role, trim(t.name, char(9,10,11,12,13,32)) AS label, COUNT(DISTINCT gt.game_id) AS hits
+        FROM game_terms gt JOIN terms t ON t.id = gt.term_id JOIN games g ON g.id = gt.game_id
+        WHERE (? OR g.is_hidden = 0) AND (? OR gt.role IN ('platform','series','tag'))
+              AND trim(t.name, char(9,10,11,12,13,32)) != ''
+        GROUP BY gt.role, trim(t.name, char(9,10,11,12,13,32)) ORDER BY gt.role, hits DESC, label
+        """, [val_bool(include_hidden), val_bool(!profile_only)], "term counts")?
+    let facets = FilterFacets {}
+    // The query groups rows by role, most frequent label first.
+    let per_role = if profile_only { 1u64 } else { 40u64 }
+    let current = ""
+    let rank = 0u64
+    for r in rows.rows {
+        let role = col_str(r, 0)
+        if role != current {
+            current = role.clone()
+            rank = 0
+        }
+        if rank == per_role { continue }
+        rank += 1
+        let item = FacetCount { name: col_str(r, 1), count: col_i64(r, 2) }
+        match role {
+            "platform" => facets.platforms.push(item),
+            "genre" => facets.genres.push(item),
+            "developer" => facets.developers.push(item),
+            "publisher" => facets.publishers.push(item),
+            "category" => facets.categories.push(item),
+            "tag" => facets.tags.push(item),
+            "completion_status" => facets.completion_statuses.push(item),
+            "series" => facets.series.push(item),
+            "source" => facets.sources.push(item),
+            _ => (),
+        }
+    }
+    facets
+}
+
+pub fn load_filter_facets(mut db: Database, include_hidden: bool) -> FilterFacets needs { std.sys.Fs } fails { DbError } {
+    let facets = term_counts(mut db, include_hidden, false)?
+    let counts = db_query_params(mut db, """
+        SELECT SUM(is_installed), COUNT(*), SUM(is_hidden), SUM(is_favorite) FROM games WHERE (? OR is_hidden = 0)
+        """, [val_bool(include_hidden)], "filter counts")?
+    if counts.get(0) is .Some(r) {
+        facets.installed_count = col_i64(r, 0)
+        facets.not_installed_count = col_i64(r, 1) - facets.installed_count
+        facets.hidden_count = col_i64(r, 2)
+        facets.favorite_count = col_i64(r, 3)
+    }
+    facets
+}
+
+// Playlist, table and MindGame ----------------------------------------------
+
+pub struct PlaylistRow {
+    pub game_id: i64,
+    pub name: str,
+    pub icon_path: str,
+    pub playtime_s: i64,
+    pub completion_status: str,
+    pub ordinal: i64,
+    pub collection_id: i64,
+}
+
+/// The virtual Plan to Play list uses collection_id 0 and zero-based ordinals.
+pub fn load_playlist_rows(mut db: Database) -> Vec<PlaylistRow> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, """
+        SELECT g.id, g.name, $PLAYTIME, ci.ordinal, c.id
+        FROM collections c JOIN collection_items ci ON ci.collection_id = c.id JOIN games g ON g.id = ci.game_id
+        $PLAYTIME_JOINS WHERE c.kind = ? ORDER BY ci.ordinal, c.id
+        """, [val_text("playlist")], "playlist items")?
+    let fallback = rows.is_empty()
+    if fallback {
+        rows = db_query_params(mut db, """
+            SELECT g.id, g.name, $PLAYTIME, 0, 0 FROM games g $PLAYTIME_JOINS
+            WHERE g.id IN ($PLANNED_IDS) ORDER BY g.name COLLATE NOCASE, g.id
+            """, [], "virtual backlog")?
+    }
+    if rows.is_empty() { return [] }
+    let icons = art_paths(mut db, "icon")?
+    let completion = completion_links(mut db)?
+    let items: Vec<PlaylistRow> = []
+    for r in rows.rows {
+        let game_id = col_i64(r, 0)
+        let ordinal = if fallback { items.len().to_i64() } else { col_i64(r, 3) }
+        items.push(PlaylistRow {
+            game_id, name: col_str(r, 1), icon_path: icons.lookup(game_id) ?? "", playtime_s: col_i64(r, 2),
+            completion_status: (completion.lookup(game_id) ?? "").trim(), ordinal, collection_id: col_i64(r, 4),
+        })
+    }
+    items
+}
+
+pub struct GameTableRow {
+    pub game_id: i64,
+    pub name: str,
+    pub icon_path: str,
+    pub user_score: Option<i64>,
+    pub critic_score: Option<i64>,
+    pub community_score: Option<i64>,
+    pub category_summary: str,
+    pub genre_summary: str,
+    pub last_activity: str,
+    pub playtime_s: i64,
+    pub is_installed: bool,
+    pub is_favorite: bool,
+    pub store_plugin_id: str,
+}
+
+pub struct MindGameCandidate {
+    pub game_id: i64,
+    pub name: str,
+    pub cover_path: str,
+    pub icon_path: str,
+    pub tags: Vec<str>,
+    pub genres: Vec<str>,
+    pub platforms: Vec<str>,
+    pub playtime_s: i64,
+}
+
+priv struct PageTerms {
+    genres: Vec<str> = [],
+    categories: Vec<str> = [],
+    tags: Vec<str> = [],
+    platforms: Vec<str> = [],
+}
+
+// Page game IDs before expanding the many-to-many terms. Keep names as values
+// (including commas) until the table explicitly asks for a display string.
+priv const PAGE_FILTER: str = """
+WHERE (? OR g.is_hidden = 0) AND (? OR g.is_installed = 1)
+ORDER BY g.name COLLATE NOCASE, g.id LIMIT ? OFFSET ?
+"""
+
+priv fn page_terms(mut db: Database, params: [bsqlite.OwnedVal]) -> Map<i64, PageTerms> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, """
+        SELECT gt.game_id, gt.role, t.name FROM game_terms gt JOIN terms t ON t.id = gt.term_id
+        WHERE gt.role IN ('genre','category','tag','platform') AND gt.game_id IN (SELECT g.id FROM games g $PAGE_FILTER)
+        ORDER BY gt.game_id, gt.ordinal, gt.term_id
+        """, params, "page terms")?
+    let terms: Map<i64, PageTerms> = Map.new()
+    for r in rows.rows {
+        let i = terms.ensure(col_i64(r, 0), PageTerms {})
+        terms.with_value_mut(i, { mut entry =>
+            match col_str(r, 1) {
+                "genre" => entry.genres.push(col_str(r, 2).trim()),
+                "category" => entry.categories.push(col_str(r, 2).trim()),
+                "tag" => entry.tags.push(col_str(r, 2).trim()),
+                "platform" => entry.platforms.push(col_str(r, 2).trim()),
+                _ => (),
+            }
+        })
+    }
+    terms
+}
+
+pub fn load_game_table_rows(
+    mut db: Database, include_hidden: bool, limit: i64, offset: i64,
+) -> Vec<GameTableRow> needs { std.sys.Fs } fails { DbError } {
+    if limit <= 0 { return [] }
+    let params: Vec<bsqlite.OwnedVal> = [val_bool(include_hidden), val_bool(true), val_i64(limit), val_i64(std.num.max(0i64, offset))]
+    let rows = db_query_params(mut db, """
+        SELECT g.id, g.name, g.user_score, g.critic_score, g.community_score, g.last_activity,
+               $PLAYTIME, g.is_installed, g.is_favorite FROM games g $PLAYTIME_JOINS $PAGE_FILTER
+        """, params, "table page")?
+    if rows.is_empty() { return [] }
+    let terms = page_terms(mut db, params)?
+    let icons = art_paths(mut db, "icon")?
+    let stores = primary_stores(mut db)?
+    let table: Vec<GameTableRow> = []
+    for r in rows.rows {
+        let game_id = col_i64(r, 0)
+        let names = terms.take_or(game_id, PageTerms {})
+        table.push(GameTableRow {
+            game_id, name: col_str(r, 1), icon_path: icons.take_or(game_id, ""), user_score: col_opt_i64(r, 2),
+            critic_score: col_opt_i64(r, 3), community_score: col_opt_i64(r, 4), last_activity: col_str(r, 5),
+            category_summary: std.text.join(names.categories, ", "), genre_summary: std.text.join(names.genres, ", "),
+            playtime_s: col_i64(r, 6), is_installed: col_bool(r, 7), is_favorite: col_bool(r, 8), store_plugin_id: stores.take_or(game_id, ""),
+        })
+    }
+    table
+}
+
+/// Prefer Installation.InstalledOnly or Installation.Any when passing literal
+/// flags. A caller holding the UI's installed_only checkbox can pass it directly.
+@derive(Copy, Eq)
+pub enum Installation { Any, InstalledOnly }
+
+pub trait InstallationFilter {
+    fn installed_only(filter: Self) -> bool
+}
+
+impl InstallationFilter for Installation {
+    fn installed_only(filter: Self) -> bool { filter == .InstalledOnly }
+}
+
+impl InstallationFilter for bool {
+    fn installed_only(filter: Self) -> bool { filter }
+}
+
+pub fn load_mindgame_candidates<T: InstallationFilter>(
+    mut db: Database, include_hidden: bool, installed_only: T, limit: i64,
+) -> Vec<MindGameCandidate> needs { std.sys.Fs } fails { DbError } {
+    if limit <= 0 { return [] }
+    let allow_uninstalled = !InstallationFilter.installed_only(installed_only)
+    let params: Vec<bsqlite.OwnedVal> = [val_bool(include_hidden), val_bool(allow_uninstalled), val_i64(limit), val_i64(0)]
+    let rows = db_query_params(mut db, "SELECT g.id, g.name, $PLAYTIME FROM games g $PLAYTIME_JOINS $PAGE_FILTER",
+        params, "mindgame candidates")?
+    if rows.is_empty() { return [] }
+    let terms = page_terms(mut db, params)?
+    let covers = art_paths(mut db, "cover")?
+    let icons = art_paths(mut db, "icon")?
+    let pool: Vec<MindGameCandidate> = []
+    for r in rows.rows {
+        let game_id = col_i64(r, 0)
+        let names = terms.take_or(game_id, PageTerms {})
+        pool.push(MindGameCandidate {
+            game_id, name: col_str(r, 1), cover_path: covers.take_or(game_id, ""), icon_path: icons.take_or(game_id, ""),
+            tags: names.tags, genres: names.genres, platforms: names.platforms, playtime_s: col_i64(r, 2),
+        })
+    }
+    pool
+}

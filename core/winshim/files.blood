@@ -1,0 +1,116 @@
+namespace playcaddy.winshim
+
+/// Both paths must be canonical `X:\...` paths, as `GetFinalPathNameByHandleW` reports them without
+/// its `\\?\` prefix.
+pub struct HardlinkRequest {
+    pub existing_path: str,
+    pub new_path: str,
+    /// True only after Windows itself resolved both: the source file, and the directory that gets
+    /// the link. Text cannot show that a junction, an 8.3 name or a `subst` drive leads back into
+    /// the Playnite library, so an unverified request is refused.
+    pub canonical_paths_verified: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum LinkOutcome {
+    Linked,
+    /// Another volume, or a file system without hardlinks. The importer copies instead.
+    CopyInstead,
+}
+
+/// Index of the first segment below `library\files` or `ExtraMetadata`, or `None`.
+priv fn immutable_media_start(segments: Vec<str>) -> Option<u64> {
+    for i in 1..segments.len() {
+        if segments[i] == "extrametadata" { return .Some(i) }
+        if segments[i] == "files" && segments[i - 1] == "library" { return .Some(i - 1) }
+    }
+    .None
+}
+
+/// One is the other, or contains it. Both lists come from `path_segments`.
+priv fn directories_overlap(a: Vec<str>, b: Vec<str>) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..shared {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// A canonical path is on a drive and has backslashes only. `path_segments` refuses the rest:
+/// relative and device paths, dot segments, streams, and empty segments.
+priv fn canonical_segments(path: str) -> Vec<str> fails { Violation } {
+    if path.starts_with("\\\\") || path.contains("/") { fail .InvalidPath }
+    path_segments(path)?
+}
+
+/// Playnite's files are never changed: only its immutable media can be linked, `ExtensionsData`
+/// never. The link is never created in the library that it comes from, nor in a directory that
+/// contains the source.
+pub fn HardlinkRequest.validate(r: HardlinkRequest) fails { Violation } {
+    let source = canonical_segments(r.existing_path)?
+    let target = canonical_segments(r.new_path)?
+    if !r.canonical_paths_verified { fail .PathNotVerified }
+    if source.contains("extensionsdata") || target.contains("extensionsdata") { fail .NotImmutableMedia }
+    let .Some(root) = immutable_media_start(source) else { fail .NotImmutableMedia }
+    let below = if source[root] == "library" { root + 2 } else { root + 1 }
+    if below >= source.len() { fail .NotImmutableMedia }
+    let target_directory = target.slice(0, target.len() - 1)
+    // The library root is above every source directory, so this also covers the same directory.
+    if directories_overlap(source.slice(0, root), target_directory) { fail .WouldModifySource }
+    if directories_overlap(source.slice(0, source.len() - 1), target_directory) { fail .WouldModifySource }
+}
+
+pub fn link_immutable_media(r: HardlinkRequest) -> LinkOutcome needs { PlatformHost } fails { Error } {
+    r.validate() catch { v => fail Error.Rejected(v) }
+    PlatformHost.hardlink_file(r) catch {
+        e => {
+            if e.status is .CrossVolume | .Unsupported { return .CopyInstead }
+            fail Error.Host(e)
+        }
+    }
+    .Linked
+}
+
+/// The registered command is `"exe_path" "%1"` under `HKCU\Software\Classes\<scheme>`.
+pub struct UriSchemeSpec { pub scheme: str = "playcaddy", pub exe_path: str }
+
+/// The shim accepts any lowercase RFC 3986 scheme. PlayCaddy only owns `playcaddy` and
+/// `playcaddy-<channel>`, so it can never take over `https` or `steam`.
+priv fn validate_scheme(scheme: str) fails { Violation } {
+    if scheme != "playcaddy" && !(scheme.starts_with("playcaddy-") && scheme.len() > 10) { fail .InvalidUriScheme }
+    if scheme.len() > 64 { fail .InvalidUriScheme }
+    for i in 0..scheme.len() {
+        let c = scheme.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '-' { fail .InvalidUriScheme }
+    }
+}
+
+pub fn UriSchemeSpec.validate(s: UriSchemeSpec) fails { Violation } {
+    validate_scheme(s.scheme)?
+    validate_executable(s.exe_path)?
+    // Quotes are already refused in paths. The shell would expand a percent sign like `%1`.
+    if s.exe_path.contains("%") { fail .InvalidPath }
+}
+
+pub fn register_deep_link(spec: UriSchemeSpec) needs { PlatformHost } fails { Error } {
+    spec.validate() catch { v => fail Error.Rejected(v) }
+    PlatformHost.register_uri_scheme(spec) catch { e => fail Error.Host(e) }
+}
+
+/// False when there was no registration to remove.
+pub fn unregister_deep_link(scheme: str) -> bool needs { PlatformHost } fails { Error } {
+    validate_scheme(scheme) catch { v => fail Error.Rejected(v) }
+    PlatformHost.unregister_uri_scheme(scheme) catch {
+        e => {
+            if e.status == .NotFound { return false }
+            fail Error.Host(e)
+        }
+    }
+    true
+}
+
+/// Process that owns the foreground window. `None` is a normal state.
+pub fn foreground_process() -> Option<u32> needs { PlatformHost } {
+    let pid = PlatformHost.foreground_pid()
+    if pid == 0 { .None } else { .Some(pid) }
+}

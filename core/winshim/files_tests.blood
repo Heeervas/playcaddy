@@ -1,0 +1,117 @@
+namespace playcaddy.winshim
+
+priv const FAILED: HostError = HostError { status: .Denied }
+priv const SOURCE: str = "C:\\Playnite\\library\\files\\ab\\cover.jpg"
+priv const TARGET: str = "C:\\PlayCaddy\\media\\cover.jpg"
+
+priv fn verified_link() -> HardlinkRequest {
+    HardlinkRequest { existing_path: SOURCE, new_path: TARGET, canonical_paths_verified: true }
+}
+
+priv fn link_refusal(existing: str, new: str) -> Option<Error> {
+    provide { PlatformHost.Mock(.FailAll(FAILED)) } {
+        (try link_immutable_media(HardlinkRequest { existing_path: existing.clone(), new_path: new.clone(), canonical_paths_verified: true })).err()
+    }
+}
+
+test "immutable Playnite media can be linked" {
+    provide { PlatformHost.Mock(.Healthy) } {
+        assert link_immutable_media(verified_link())? == .Linked
+        let trailer = HardlinkRequest {
+            existing_path: "D:\\Playnite\\ExtraMetadata\\games\\x\\VideoTrailer.mp4", new_path: "D:\\PlayCaddy\\x.mp4", ..verified_link()
+        }
+        assert link_immutable_media(trailer)? == .Linked
+    }
+}
+
+test "other volumes and file systems ask the importer to copy" {
+    for status in [PcStatus.CrossVolume, .Unsupported] {
+        provide { PlatformHost.Mock(.FailAll(HostError { status })) } {
+            assert link_immutable_media(verified_link())? == .CopyInstead
+        }
+    }
+    let exists = HostError { status: .AlreadyExists, os_error: 183 }
+    provide { PlatformHost.Mock(.FailAll(exists)) } {
+        assert (try link_immutable_media(verified_link())).err() == .Some(.Host(exists))
+    }
+}
+
+test "mutable Playnite data is never linked" {
+    for path in ["C:\\Playnite\\ExtensionsData\\a\\library\\files\\x.json", "C:\\Playnite\\extensionsdata\\x.json",
+        "C:\\Playnite\\library\\games.db", "C:\\Playnite\\files\\x.jpg", "C:\\Playnite\\library\\files", "C:\\Playnite\\ExtraMetadata"] {
+        assert link_refusal(path, TARGET) == .Some(.Rejected(.NotImmutableMedia))
+    }
+    assert link_refusal(SOURCE, "C:\\PlayCaddy\\ExtensionsData\\x.jpg") == .Some(.Rejected(.NotImmutableMedia))
+}
+
+test "a link is never created inside the source library" {
+    for path in [SOURCE, "C:\\Playnite\\new.jpg", "c:\\PLAYNITE\\library\\files\\new.jpg", "C:\\Playnite\\library\\files\\ab\\copy.jpg"] {
+        assert link_refusal(SOURCE, path) == .Some(.Rejected(.WouldModifySource))
+    }
+    assert link_refusal(SOURCE, "D:\\Playnite\\new.jpg") == .Some(.Host(FAILED))
+    assert link_refusal(SOURCE, "C:\\Playnite2\\new.jpg") == .Some(.Host(FAILED))
+}
+
+test "a link is never created above its source" {
+    let nested = "C:\\Games\\Launchers\\Playnite\\library\\files\\ab\\cover.jpg"
+    for path in ["C:\\Games\\Launchers\\new.jpg", "C:\\Games\\new.jpg", "C:\\new.jpg", "C:\\Games\\Launchers\\Playnite"] {
+        assert link_refusal(nested, path) == .Some(.Rejected(.WouldModifySource))
+    }
+    assert link_refusal(nested, "C:\\Games\\PlayCaddy\\new.jpg") == .Some(.Host(FAILED))
+}
+
+test "paths that Windows has not resolved are refused by default" {
+    provide { PlatformHost.Mock(.FailAll(FAILED)) } {
+        let unverified = HardlinkRequest { existing_path: SOURCE, new_path: TARGET }
+        assert (try link_immutable_media(unverified)).err() == .Some(.Rejected(.PathNotVerified))
+    }
+}
+
+test "link paths cannot hide where they point" {
+    for path in ["C:\\Playnite\\library\\files\\..\\games.db", "C:\\Playnite\\library\\files\\x\0y", "library\\files\\x",
+        "C:\\Playnite\\ExtensionsData.\\library\\files\\x", "\\\\?\\C:\\Playnite\\library\\files\\x", "C:\\Playnite\\library\\files\\x:s",
+        "C:\\Playnite\\library\\\\files\\x", "C:\\Playnite\\library\\files\\.\\x", "..\\library\\files\\x", "C:library\\files\\x",
+        "\\\\nas\\Playnite\\library\\files\\x", "//nas/Playnite/library/files/x", "C:/Playnite/library/files/x",
+        "\\\\localhost\\C$\\Playnite\\library\\files\\x"] {
+        assert link_refusal(path, TARGET) == .Some(.Rejected(.InvalidPath))
+        assert link_refusal(SOURCE, path) == .Some(.Rejected(.InvalidPath))
+    }
+}
+
+priv fn scheme_refusal(scheme: str, exe: str) -> Option<Error> {
+    provide { PlatformHost.Mock(.FailAll(FAILED)) } {
+        (try register_deep_link(UriSchemeSpec { scheme: scheme.clone(), exe_path: exe.clone() })).err()
+    }
+}
+
+test "only PlayCaddy schemes can be registered" {
+    let exe = "C:\\PlayCaddy\\playcaddy.exe"
+    assert scheme_refusal("playcaddy", exe) == .Some(.Host(FAILED))
+    assert scheme_refusal("playcaddy-dev", exe) == .Some(.Host(FAILED))
+    for scheme in ["", "https", "steam", "directory", "Playcaddy", "playcaddyx", "playcaddy-", "playcaddy\\shell", "playcaddy-\\..",
+        "playcaddy-\"", "playcaddy-a b", "playcaddy-a/b", "playcaddy-a\0", "playcaddy-${"a".repeat(60)}"] {
+        assert scheme_refusal(scheme, exe) == .Some(.Rejected(.InvalidUriScheme))
+        provide { PlatformHost.Mock(.FailAll(FAILED)) } {
+            assert (try unregister_deep_link(scheme)).err() == .Some(.Rejected(.InvalidUriScheme))
+        }
+    }
+}
+
+test "the registered command cannot be extended through the path" {
+    for exe in ["C:\\x\" --evil \".exe", "C:\\%TEMP%\\x.exe", "x.exe", "C:\\x\n.exe"] {
+        assert scheme_refusal("playcaddy", exe) == .Some(.Rejected(.InvalidPath))
+    }
+    assert scheme_refusal("playcaddy", "C:\\x.cmd") == .Some(.Rejected(.NotAnExecutable))
+}
+
+test "removing a missing registration is not an error" {
+    provide { PlatformHost.Mock(.Healthy) } { assert unregister_deep_link("playcaddy")? }
+    provide { PlatformHost.Mock(.FailAll(HostError { status: .NotFound, os_error: 2 })) } {
+        assert !unregister_deep_link("playcaddy")?
+    }
+}
+
+test "no foreground window is a normal state" {
+    provide { PlatformHost.Mock(.Healthy) } { assert foreground_process().is_none() }
+    provide { PlatformHost.Mock(.Foreground(77)) } { assert foreground_process() == .Some(77) }
+}

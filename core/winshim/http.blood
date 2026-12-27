@@ -1,0 +1,276 @@
+namespace playcaddy.winshim
+
+pub const HTTP_DEFAULT_TIMEOUT_MS: u32 = 30_000
+pub const HTTP_MAX_TIMEOUT_MS: u32 = 300_000
+pub const HTTP_DEFAULT_RESPONSE_BYTES: u32 = 16_777_216
+pub const HTTP_MAX_RESPONSE_BYTES: u32 = 268_435_456
+pub const HTTP_MAX_BODY_BYTES: u64 = 67_108_864
+priv const MAX_URL: u64 = 8192
+priv const MAX_HEADERS: u64 = 64
+priv const MAX_HEADER_VALUE: u64 = 16_384
+
+/// The value is redacted because it can be an Authorization token or a cookie.
+pub struct HttpHeader { pub name: str, pub value: std.Redacted<str> }
+
+/// Mirrors `pc_http_options`. The defaults are always sent explicitly: 0 never means "default".
+pub struct HttpRequest {
+    pub method: str = "GET",
+    pub url: str,
+    pub user_agent: str = "PlayCaddy",
+    pub headers: Vec<HttpHeader> = [],
+    pub body: Vec<u8> = [],
+    pub timeout_ms: u32 = 30_000,
+    pub max_response_bytes: u32 = 16_777_216,
+    /// Only for a local server that the user configured, never for a plugin request.
+    pub allow_private_addresses: bool = false,
+}
+
+/// Mirrors `pc_http_response`. `headers` is the raw status line and headers, CRLF separated.
+/// It can contain Set-Cookie, so do not log it.
+pub struct HttpResponse { pub status_code: u32, pub headers: str, pub body: Vec<u8> }
+
+/// The `Name: value` line that `pc_http_options.headers` expects. The adapter must not keep it.
+pub fn HttpHeader.to_line(h: HttpHeader) -> std.Redacted<str> {
+    let value: view str = h.value.expose()
+    std.Redacted.new("${h.name}: $value")
+}
+
+/// Redirects are never followed. The capability broker checks `header("Location")` against the
+/// manifest, drops credentials when the origin changes, and then makes a new request.
+pub fn HttpResponse.is_redirect(r: HttpResponse) -> bool { r.status_code is 301 | 302 | 303 | 307 | 308 }
+
+/// First header with this name, ignoring case.
+pub fn HttpResponse.header(r: HttpResponse, name: str) -> Option<str> {
+    let first = true
+    for line in r.headers.split("\r\n") {
+        if first {
+            first = false
+            continue
+        }
+        let colon = line.find(":") catch { NotFound { .. } => continue }
+        if same_ascii(line[..colon], name) { return .Some(line[colon + 1..].trim()) }
+    }
+    .None
+}
+
+/// Everything that a public HTTPS host cannot use. Same ranges as `ipv4_is_private` in
+/// `win_platform.c`; only the first two bytes matter.
+priv fn ipv4_is_private(a: u32, b: u32) -> bool {
+    a == 0 || a == 10 || a == 127 || a >= 224 ||
+        (a == 100 && b >= 64 && b <= 127) ||
+        (a == 169 && b == 254) ||
+        (a == 172 && b >= 16 && b <= 31) ||
+        (a == 192 && b == 168)
+}
+
+/// Four canonical decimal bytes. Short, octal and hexadecimal spellings are not accepted.
+priv fn parse_ipv4(s: str) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    for part in s.split(".") {
+        if part.is_empty() || part.len() > 3 || (part.len() > 1 && part.byte(0) == '0') { return .None }
+        let n: u32 = 0
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !std.text.is_ascii_digit(c) { return .None }
+            n = n * 10 + (c - '0').to_u32()
+        }
+        if n > 255 { return .None }
+        out.push(n)
+    }
+    if out.len() == 4 { .Some(out) } else { .None }
+}
+
+priv fn hex_value(c: u8) -> u32 {
+    let lower = std.text.ascii_lower(c)
+    if lower <= '9' { (lower - '0').to_u32() } else { (lower - 'a').to_u32() + 10 }
+}
+
+/// The 16-bit groups on one side of `::`. An IPv4 tail is only valid at the very end.
+priv fn parse_ipv6_groups(s: str, allow_ipv4: bool) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    if s.is_empty() { return .Some(out) }
+    let parts = s.split(":")
+    for i in 0..parts.len() {
+        let part: view str = parts[i]
+        if part.contains(".") {
+            if !allow_ipv4 || i + 1 != parts.len() { return .None }
+            let .Some(v4) = parse_ipv4(part) else { return .None }
+            out.push(v4[0] * 256 + v4[1])
+            out.push(v4[2] * 256 + v4[3])
+            continue
+        }
+        if part.is_empty() || part.len() > 4 { return .None }
+        let n: u32 = 0
+        for j in 0..part.len() {
+            if !std.text.is_ascii_hexdigit(part.byte(j)) { return .None }
+            n = n * 16 + hex_value(part.byte(j))
+        }
+        out.push(n)
+    }
+    .Some(out)
+}
+
+priv fn parse_ipv6(s: str) -> Option<Vec<u32>> {
+    let halves = s.split("::")
+    if halves.len() > 2 { return .None }
+    let .Some(groups) = parse_ipv6_groups(halves[0], halves.len() == 1) else { return .None }
+    if halves.len() == 1 { return if groups.len() == 8 { .Some(groups) } else { .None } }
+    let .Some(tail) = parse_ipv6_groups(halves[1], true) else { return .None }
+    if groups.len() + tail.len() > 7 { return .None }
+    while groups.len() + tail.len() < 8 { groups.push(0) }
+    for g in tail { groups.push(g) }
+    .Some(groups)
+}
+
+/// Same ranges as `ipv6_is_private` in `win_platform.c`, on eight 16-bit groups.
+priv fn ipv6_is_private(g: Vec<u32>) -> bool {
+    let middle_is_zero = g[2] == 0 && g[3] == 0 && g[4] == 0
+    let compatible_or_mapped = g[0] == 0 && g[1] == 0 && middle_is_zero && (g[5] == 0 || g[5] == 65_535)
+    let nat64 = g[0] == 100 && g[1] == 65_435 && middle_is_zero && g[5] == 0
+    if compatible_or_mapped || nat64 { return ipv4_is_private(g[6] / 256, g[6] % 256) }
+    // 2002::/16 (6to4) carries the IPv4 address right after the prefix.
+    if g[0] == 8194 { return ipv4_is_private(g[1] / 256, g[1] % 256) }
+    // fc00::/7, fe80::/10 with the old fec0::/10, and ff00::/8.
+    (g[0] >= 64_512 && g[0] <= 65_023) || (g[0] >= 65_152 && g[0] <= 65_279) || g[0] >= 65_280
+}
+
+priv fn is_dns_name(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false }
+        }
+    }
+    true
+}
+
+/// Windows and browsers read such a last label as part of an IPv4 address, for example
+/// `2130706433`, `0x7f.1` or `127.1`.
+priv fn looks_like_ipv4(host: str) -> bool {
+    let labels = host.split(".")
+    let last = std.text.ascii_lower_str(labels[labels.len() - 1])
+    if last.starts_with("0x") { return true }
+    for i in 0..last.len() {
+        if !std.text.is_ascii_digit(last.byte(i)) { return false }
+    }
+    true
+}
+
+/// Refuses literal private addresses and names that can only be local. A public name that
+/// resolves to a private address is refused by `pc_http_request` itself (`Denied`), because only
+/// the shim sees the DNS answer.
+priv fn validate_host(host: str, public_only: bool) fails { Violation } {
+    if host.starts_with("[") {
+        if !host.ends_with("]") { fail .InvalidUrl }
+        let .Some(groups) = parse_ipv6(host[1..host.len() - 1]) else { fail .AmbiguousHost }
+        if public_only && ipv6_is_private(groups) { fail .PrivateAddress }
+        return
+    }
+    if !is_dns_name(host) { fail .InvalidUrl }
+    if looks_like_ipv4(host) {
+        let .Some(v4) = parse_ipv4(host) else { fail .AmbiguousHost }
+        if public_only && ipv4_is_private(v4[0], v4[1]) { fail .PrivateAddress }
+        return
+    }
+    if !public_only { return }
+    let name = std.text.ascii_lower_str(host)
+    if !name.contains(".") { fail .PrivateAddress }
+    for suffix in [".localhost", ".local", ".internal", ".home.arpa"] {
+        if name.ends_with(suffix) { fail .PrivateAddress }
+    }
+}
+
+/// Offset where the path or query of an `https://` URL starts, or its length.
+priv fn authority_end(url: str) -> u64 {
+    for i in 8..url.len() {
+        if url.byte(i) is '/' | '?' { return i }
+    }
+    url.len()
+}
+
+pub fn validate_https_url(url: str, public_only: bool) fails { Violation } {
+    if url.len() > MAX_URL { fail .InvalidUrl }
+    // Must already be percent-encoded. Backslash and fragment change where a parser sees the host.
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= 32 || c >= 127 || c == '\\' || c == '#' { fail .InvalidUrl }
+    }
+    if !url.starts_with("https://") { fail .NotHttps }
+    let authority: view str = url[8..authority_end(url)]
+    if authority.contains("@") { fail .UserInfoInUrl }
+    let host_end = authority.len()
+    let bracket: u64 = if authority.starts_with("[") {
+        authority.find("]") catch { NotFound { .. } => fail .InvalidUrl }
+    } else { 0 }
+    let after_host: view str = authority[bracket..]
+    if after_host.contains(":") {
+        let colon = authority.find_from(":", bracket) catch { NotFound { .. } => fail .InvalidUrl }
+        let port = std.num.parse_u64(authority[colon + 1..]) catch { _ => fail .InvalidUrl }
+        if port == 0 || port > 65_535 { fail .InvalidUrl }
+        host_end = colon
+    }
+    validate_host(authority[..host_end], public_only)?
+}
+
+/// RFC 9110 token.
+priv fn is_token(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && !(c is '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~') { return false }
+    }
+    !s.is_empty()
+}
+
+/// Names that would let a caller disagree with WinHTTP about where the request goes or ends.
+priv fn is_connection_header(lower: str) -> bool {
+    lower is "host" | "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "te" | "trailer" |
+        "upgrade" | "expect" | "proxy-connection" | "proxy-authorization"
+}
+
+priv fn validate_headers(headers: Vec<HttpHeader>) fails { Violation } {
+    if headers.len() > MAX_HEADERS { fail .TooManyHeaders }
+    let seen: Vec<str> = []
+    for h in headers {
+        if !is_token(h.name) { fail .InvalidHeaderName }
+        let value: view str = h.value.expose()
+        if value.len() > MAX_HEADER_VALUE { fail .InvalidHeaderValue }
+        for i in 0..value.len() {
+            let c = value.byte(i)
+            if (c < 32 && c != '\t') || c >= 127 { fail .InvalidHeaderValue }
+        }
+        let lower = std.text.ascii_lower_str(h.name)
+        if is_connection_header(lower) { fail .ForbiddenHeader }
+        // WinHTTP would silently keep only the last one.
+        if seen.contains(lower) { fail .DuplicateHeader }
+        seen.push(lower)
+    }
+}
+
+pub fn HttpRequest.validate(r: HttpRequest) fails { Violation } {
+    if !(r.method is "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") { fail .InvalidMethod }
+    validate_https_url(r.url, !r.allow_private_addresses)?
+    if r.user_agent.is_empty() || r.user_agent.len() > 256 || !std.text.is_ascii(r.user_agent) || !is_plain_text(r.user_agent) {
+        fail .InvalidUserAgent
+    }
+    validate_headers(r.headers)?
+    if r.body.len() > HTTP_MAX_BODY_BYTES { fail .BodyTooLarge }
+    if r.timeout_ms == 0 || r.timeout_ms > HTTP_MAX_TIMEOUT_MS { fail .TimeoutOutOfRange }
+    if r.max_response_bytes == 0 || r.max_response_bytes > HTTP_MAX_RESPONSE_BYTES { fail .ResponseCapOutOfRange }
+}
+
+/// One HTTPS request. Any HTTP status, including a redirect, is a normal reply.
+pub fn https_request(r: HttpRequest) -> HttpResponse needs { PlatformHost } fails { Error } {
+    r.validate() catch { v => fail Error.Rejected(v) }
+    let response = PlatformHost.http_request(r) catch { e => fail Error.Host(e) }
+    if response.body.len() > r.max_response_bytes.to_u64() { fail Error.Contract(.ResponseTooLarge) }
+    if response.status_code < 100 || response.status_code > 599 { fail Error.Contract(.InvalidHttpStatus) }
+    response
+}
+
+/// GET for a plugin. The capability broker has already matched the host against the manifest.
+/// Private addresses are always refused and redirects are returned, not followed.
+pub fn brokered_https_get(url: str, max_response_bytes: u32) -> HttpResponse needs { PlatformHost } fails { Error } {
+    https_request(HttpRequest { url: url.clone(), max_response_bytes, allow_private_addresses: false })?
+}

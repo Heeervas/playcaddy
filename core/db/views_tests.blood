@@ -1,0 +1,309 @@
+namespace playcaddy.db
+
+priv fn seed_views(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    db_exec(mut db, """
+        INSERT INTO games(id,name,is_installed,is_hidden,is_favorite,imported_playtime_s,last_activity,user_score,critic_score,install_size) VALUES
+            (1,'Atlas',1,0,1,4000,'2026-12-27T12:00:00Z',70,92,1024),
+            (2,'Bloom',0,0,0,100,'2026-12-15',NULL,85,NULL),
+            (3,'Cave',1,1,1,30000,'2026-12-20',100,NULL,3000),
+            (4,'Drift',0,0,0,0,'',NULL,96,NULL);
+        INSERT INTO sessions(game_id,started_at,duration_s,origin) VALUES
+            (1,'2026-12-27T01:00:00Z',120,'playcaddy'), (1,'2026-12-27T12:00:00Z',230,'playcaddy'),
+            (1,'2026-12-21',50,'history'), (1,'2026-12-13',600,'history'), (1,'2025-12-27',5000,'history'),
+            (2,'2026-12-14',500,'history'), (2,'2026-09-28',2000,'history'), (2,'2026-12-28',9000,'history'),
+            (3,'2026-12-25',800,'history');
+        INSERT INTO playtime_adjustments(game_id,delta_s,created_at) VALUES (1,-100,'2026'),(1,50,'2026'),(2,-200,'2026');
+        INSERT INTO game_sources VALUES (1,'z','42','import'),(1,'Steam','1','import');
+        INSERT INTO media(game_id,owner_guid,role,storage,location,origin) VALUES
+            (1,'a','cover','external','old.jpg','import'),(1,'a','cover','file','best.jpg','import'),
+            (1,'a','icon','external','icon.png','import'),(1,'a','logo','file','logo.png','import'),
+            (1,'a','trailer','file','long.mp4','import'),(1,'a','microtrailer','file','short.mp4','import'),
+            (1,'a','background','file','bg.png','import');
+        INSERT INTO terms(id,kind,name) VALUES (1,'genre','Puzzle'),(2,'tag','Retro'),(3,'platform','PC'),
+            (4,'completion_status','Completed'),(5,'completion_status',char(9)||'Plan to Play '),(6,'series','Saga'),
+            (7,'company','Studio'),(8,'category','Classic'),(9,'genre','Adventure'),(10,'source','Store'),
+            (11,'region','EU'),(12,'feature','Co-op');
+        INSERT INTO game_terms VALUES (1,1,'genre',1,'import'),(1,2,'tag',0,'import'),(1,3,'platform',0,'import'),
+            (1,4,'completion_status',0,'import'),(1,6,'series',0,'import'),(1,7,'developer',0,'import'),
+            (1,7,'publisher',0,'import'),(1,8,'category',0,'import'),(1,9,'genre',0,'import'),(1,10,'source',0,'import'),
+            (1,11,'region',0,'import'),(1,12,'feature',0,'import'),(2,1,'genre',0,'import'),
+            (2,5,'completion_status',0,'import'),(3,1,'genre',0,'import');
+        INSERT INTO achievements(game_id,provider,achievement_key,name,is_unlocked,unlocked_at,rarity_percent,unlocked_icon) VALUES
+            (1,'s','1','Rare',0,NULL,1.0,NULL),(1,'s','2','Old',1,'2025-01-01',80,NULL),
+            (1,'s','3','Common',0,NULL,90,NULL),(1,'s','4','New',1,'2026-12-27',12.5,'win.png'),
+            (3,'s','5','Hidden',1,'2026-12-26',NULL,NULL);
+        """, "seed views")?
+}
+
+@tag("db_native")
+test "rich detail uses roles, local art, ordered achievements, all session origins and distinct siblings" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        db_exec(mut db, """
+            INSERT INTO hltb VALUES (1,'a','url',100,200,300);
+            INSERT INTO duplicate_groups VALUES (1,'a','now'),(2,'b','now');
+            INSERT INTO duplicate_members VALUES (1,1,1),(1,2,0),(2,1,1),(2,2,0),(2,3,0);
+            """, "extras")?
+        let d = load_game_rich_detail(mut db, 1)?
+        assert d.other_copies == 2 && d.store_plugin_id == "Steam"
+        assert d.media_cover == "best.jpg" && d.media_icon == "icon.png" && d.media_background == "bg.png"
+        assert d.media_logo == "logo.png" && d.media_trailer == "long.mp4" && d.media_microtrailer == "short.mp4"
+        assert d.hltb_main_s == 100 && d.hltb_extra_s == 200 && d.hltb_completionist_s == 300 && d.hltb_url == "url"
+        assert d.unlocked_achievements == 2 && d.total_achievements == 4
+        assert d.achievements[0].name == "New" && d.achievements[1].name == "Old"
+        assert d.achievements[2].name == "Common" && d.achievements[3].name == "Rare"
+        assert d.sessions.len() == 5 && d.sessions[0].duration_s == 230
+        assert d.daily_activity.len() == 4 && d.daily_activity[0].date == "2025-12-27" && d.daily_activity[3].duration_s == 350
+        assert d.completion_status == "Completed" && d.genres[0] == "Adventure" && d.genres[1] == "Puzzle"
+        assert d.platforms[0] == "PC" && d.developers[0] == "Studio" && d.publishers[0] == "Studio"
+        assert d.tags[0] == "Retro" && d.categories[0] == "Classic" && d.features[0] == "Co-op"
+        assert d.regions[0] == "EU" && d.series[0] == "Saga" && d.sources[0] == "Store"
+    }
+}
+
+@tag("db_native")
+test "editor binds text and updates only the editable fields, search and optional completion" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        let patch = GameEditorPatch {
+            game_id: 1, name: "Pilot's Quest", sorting_name: "Flight", description: "d", notes: "'); DELETE FROM games;--",
+            install_directory: "D:/Game", release_date: "2025-05-01", user_score: .None, critic_score: .Some(72),
+            community_score: .Some(84), is_installed: false, is_favorite: false, is_hidden: true, links_json: "[]",
+            completion_status: .Some("plan to play"),
+        }
+        update_game_editor_fields(mut db, patch)?
+        let game = get_game(mut db, 1)?
+        assert game.name == patch.name && game.sorting_name == "Flight" && game.notes == patch.notes && game.description == "d"
+        assert game.user_score.is_none() && game.critic_score == .Some(72) && game.community_score == .Some(84)
+        assert game.is_hidden && !game.is_installed && !game.is_favorite && game.install_directory == "D:/Game"
+        assert game.release_date == patch.release_date && game.imported_playtime_s == 4000 && game.install_size == .Some(1024)
+        let d = load_game_rich_detail(mut db, 1)?
+        assert d.links_json == "[]" && d.completion_status == "Plan to Play" && d.genres.len() == 2
+        assert search_fts_game_ids(mut db, "Flight")?.len() == 1
+        patch.name = "Island"
+        patch.sorting_name = ""
+        patch.completion_status = .None
+        update_game_editor_fields(mut db, patch)?
+        assert load_game_rich_detail(mut db, 1)?.completion_status == "Plan to Play"
+        assert search_fts_game_ids(mut db, "Flight")?.is_empty() && search_fts_game_ids(mut db, "Island")?.len() == 1
+        patch.completion_status = .Some("")
+        update_game_editor_fields(mut db, patch)?
+        assert load_game_rich_detail(mut db, 1)?.completion_status.is_empty()
+        patch.name = "  "
+        assert (try update_game_editor_fields(mut db, patch)) is .Err(.InvalidArgument { .. })
+        assert get_game(mut db, 1)?.name == "Island"
+    }
+}
+
+test "chart dates use civil days through year and leap boundaries" {
+    assert day_offset(std.time.parse_date("2024-03-01")?, -1) == "2024-02-29"
+    assert day_offset(std.time.parse_date("2026-01-03")?, -6) == "2025-12-28"
+}
+
+@tag("db_native")
+test "startpage separates dated play from lifetime and ranks by shared terms before critic score" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        db_exec(mut db, "INSERT INTO collections(id,kind,name,origin) VALUES(1,'playlist','Queue','import'); INSERT INTO collection_items VALUES(1,0,4,NULL),(1,1,2,NULL);", "queue")?
+        let page = load_startpage_snapshot(mut db, "2026-12-27")?
+        assert page.top_2w is .Some(a) && a.game_id == 2 && a.playtime_s == 500
+        assert page.top_3m is .Some(b) && b.game_id == 1 && b.playtime_s == 1000
+        assert page.top_1y is .Some(c) && c.game_id == 2 && c.playtime_s == 2500
+        assert page.top_all is .Some(d) && d.game_id == 1 && d.playtime_s == 4300 && d.cover_path == "best.jpg" && d.store_plugin_id == "Steam"
+        assert page.daily_playtime_7d.len() == 7 && page.daily_playtime_7d[0].duration_s == 50
+        assert page.daily_playtime_7d[4].duration_s == 0 && page.daily_playtime_7d[6].duration_s == 350
+        assert page.plan_to_play.len() == 2 && page.plan_to_play[0].game_id == 2 && page.plan_to_play[1].game_id == 4
+        assert page.recently_played.len() == 2 && page.recently_played[0].is_favorite && page.recently_played[0].is_installed
+        assert page.acclaimed.len() == 3 && page.acclaimed[0].game_id == 4 && page.acclaimed[2].score == 70
+        assert page.play_next.len() == 2 && page.play_next[0].game_id == 2 && page.play_next[0].playtime_s == 0
+        assert page.recent_achievements.len() == 2 && page.recent_achievements[0].icon_path == "win.png"
+        assert page.recent_achievements[0].rarity_percent == .Some(12.5)
+    }
+}
+
+test "chart percentages handle empty and large totals, and imported source IDs normalize" {
+    assert chart_percent(0, 0) == 0 && chart_percent(2, 3) == 67
+    assert chart_percent(4_000_000_000_000_000_000, 8_000_000_000_000_000_000) == 50
+    assert store_label("  STEAM  ") == "steam" && store_label("") == "Playnite"
+    assert store_label("00000000-0000-0000-0000-000000000000") == "Playnite"
+}
+
+@tag("db_native")
+test "library stats and facets scope hidden games consistently without multiplying session or term counts" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        let s = load_library_stats(mut db, false, "2026-12")?
+        assert s.total_games == 3 && s.installed_count == 1 && s.not_installed_count == 2 && s.favorite_count == 1
+        assert s.total_playtime_s == 4300 && s.avg_playtime_s == 1433 && s.total_install_size_bytes == 1024
+        assert s.monthly_playtime_s == 10500 && s.played_this_month_count == 2 && s.completed_count == 1
+        assert s.total_unlocked_achievements == 2 && s.total_achievements == 4
+        assert s.top_platform == "PC" && s.top_series == "Saga" && s.top_tag == "Retro"
+        assert s.completion_breakdown.len() == 3 && s.completion_breakdown[0].label == "Completed"
+        assert s.completion_breakdown[0].value_s == 4300 && s.completion_breakdown[0].percent == 33
+        assert s.library_breakdown.len() == 2 && s.library_breakdown[0].label == "Playnite" && s.library_breakdown[0].count == 2
+        assert s.library_breakdown[1].label == "steam" && s.library_breakdown[1].value_s == 4300
+        assert s.top_played[0].percent == 100 && s.top_played[0].cover_path == "best.jpg"
+        let all = load_library_stats(mut db, true, "2026-09")?
+        assert all.total_games == 4 && all.hidden_count == 1 && all.total_playtime_s == 34300
+        assert all.monthly_playtime_s == 2000 && all.top_played[0].game_id == 3 && all.total_achievements == 5
+        let facets = load_filter_facets(mut db, false)?
+        assert facets.installed_count == 1 && facets.not_installed_count == 2 && facets.favorite_count == 1
+        assert facets.genres[0].name == "Puzzle" && facets.genres[0].count == 2
+        assert facets.developers[0].name == "Studio" && facets.publishers[0].name == "Studio"
+        assert facets.sources[0].name == "Store" && facets.completion_statuses.len() == 2 && facets.categories.len() == 1
+        let every = load_filter_facets(mut db, true)?
+        assert every.hidden_count == 1 && every.genres[0].count == 3
+    }
+}
+
+@tag("db_native")
+test "wrapped includes all dated sessions but excludes malformed year prefixes and lifetime adjustments" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        db_exec(mut db, "INSERT INTO sessions(game_id,started_at,duration_s,origin) VALUES(1,'oops',500,'history')", "bad date")?
+        let year = load_wrapped_year(mut db, 2026)?
+        assert year.year == 2026 && year.available_years.len() == 2 && year.available_years[0] == 2026 && year.available_years[1] == 2025
+        assert year.total_playtime_s == 13300 && year.total_sessions == 8 && year.games_played_count == 3
+        assert year.top_games[0].game_id == 2 && year.top_games[0].playtime_s == 11500 && year.top_games[0].percent == 86
+        assert year.top_games[1].cover_path == "best.jpg" && year.top_games[1].playtime_s == 1000
+        let empty = load_wrapped_year(mut db, 2020)?
+        assert empty.top_games.is_empty() && empty.total_sessions == 0 && empty.available_years.len() == 2
+    }
+}
+
+@tag("db_native")
+test "playlist fallback yields to resolved items in ordinal order, preserving gaps" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        let backlog = load_playlist_rows(mut db)?
+        assert backlog.len() == 1 && backlog[0].collection_id == 0 && backlog[0].game_id == 2 && backlog[0].playtime_s == 0
+        db_exec(mut db, """
+            INSERT INTO collections(id,kind,name,origin) VALUES(5,'playlist','Queue','import'),(6,'list','Ignored','import');
+            INSERT INTO collection_items VALUES(5,7,1,NULL),(5,2,4,NULL),(5,1,NULL,'lost'),(6,0,2,NULL);
+            """, "mixed collections")?
+        let items = load_playlist_rows(mut db)?
+        assert items.len() == 2 && items[0].game_id == 4 && items[0].ordinal == 2 && items[0].completion_status.is_empty()
+        assert items[1].ordinal == 7 && items[1].collection_id == 5 && items[1].icon_path == "icon.png"
+        assert items[1].playtime_s == 4300 && items[1].completion_status == "Completed"
+    }
+}
+
+@tag("db_native")
+test "table and MindGame page games before term expansion and apply visibility and installation filters" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        let table = load_game_table_rows(mut db, false, 1, 0)?
+        assert table.len() == 1 && table[0].name == "Atlas" && table[0].genre_summary == "Adventure, Puzzle"
+        assert table[0].category_summary == "Classic" && table[0].icon_path == "icon.png" && table[0].store_plugin_id == "Steam"
+        assert table[0].user_score == .Some(70) && table[0].community_score.is_none() && table[0].playtime_s == 4300
+        let next = load_game_table_rows(mut db, false, 10, 1)?
+        assert next.len() == 2 && next[0].game_id == 2 && next[0].genre_summary == "Puzzle" && next[0].playtime_s == 0
+        assert next[1].game_id == 4 && next[1].last_activity.is_empty() && next[1].category_summary.is_empty()
+        assert load_game_table_rows(mut db, true, 1, 2)?[0].game_id == 3
+        assert load_game_table_rows(mut db, true, -1, 0)?.is_empty()
+        let pool = load_mindgame_candidates(mut db, false, true, 10)?
+        assert pool.len() == 1 && pool[0].cover_path == "best.jpg" && pool[0].icon_path == "icon.png" && pool[0].playtime_s == 4300
+        assert pool[0].tags[0] == "Retro" && pool[0].genres.len() == 2 && pool[0].platforms[0] == "PC"
+        assert load_mindgame_candidates(mut db, true, Installation.InstalledOnly, 10)?.len() == 2
+        assert load_mindgame_candidates(mut db, false, false, 2)?[1].game_id == 2
+    }
+}
+
+@tag("db_native")
+test "empty views have zero totals and seven dated zeroes without fabricated highlights" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let page = load_startpage_snapshot(mut db, "2024-03-01")?
+        assert page.top_all.is_none() && page.top_2w.is_none() && page.acclaimed.is_empty() && page.play_next.is_empty()
+        assert page.daily_playtime_7d.len() == 7 && page.daily_playtime_7d[5].date == "2024-02-29" && page.daily_playtime_7d[5].duration_s == 0
+        let s = load_library_stats(mut db, false, "2024-03")?
+        assert s.total_games == 0 && s.avg_playtime_s == 0 && s.monthly_playtime_s == 0 && s.top_platform.is_empty()
+        assert load_wrapped_year(mut db, 2024)?.available_years.is_empty()
+        assert load_game_rich_detail(mut db, 77)?.sessions.is_empty()
+        assert load_playlist_rows(mut db)?.is_empty() && load_filter_facets(mut db, true)?.installed_count == 0
+        assert load_game_table_rows(mut db, true, 10, 0)?.is_empty() && load_mindgame_candidates(mut db, true, false, 10)?.is_empty()
+    }
+}
+
+@tag("db_native")
+test "editor rolls back the game, FTS and completion deletion on a rejected link" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        rebuild_fts(mut db)?
+        db_exec(mut db, """
+            CREATE TRIGGER reject_status BEFORE INSERT ON game_terms
+            BEGIN SELECT RAISE(ABORT, 'rejected completion'); END;
+            """, "reject link")?
+        let patch = GameEditorPatch {
+            game_id: 1, name: "Renamed", sorting_name: "", description: "", notes: "", install_directory: "", release_date: "",
+            user_score: .None, critic_score: .None, community_score: .None, is_installed: false, is_favorite: false,
+            is_hidden: false, links_json: "", completion_status: .Some("Playing"),
+        }
+        assert (try update_game_editor_fields(mut db, patch)) is .Err(.Constraint { .. })
+        assert !db.is_in_transaction() && get_game(mut db, 1)?.name == "Atlas"
+        assert search_fts_game_ids(mut db, "Atlas")?.len() == 1 && search_fts_game_ids(mut db, "Renamed")?.is_empty()
+        assert load_game_rich_detail(mut db, 1)?.completion_status == "Completed"
+        assert list_terms(mut db, "completion_status")?.len() == 2
+        db_exec(mut db, "DROP TRIGGER reject_status", "accept link")?
+        update_game_editor_fields(mut db, patch)?
+        assert load_game_rich_detail(mut db, 1)?.completion_status == "Playing"
+        patch.game_id = 9999
+        assert (try update_game_editor_fields(mut db, patch)) is .Err(.NotFound { .. })
+    }
+}
+
+@tag("db_native")
+test "row caps apply after aggregation and do not truncate statistics or active days" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        db_exec(mut db, """
+            CREATE TABLE digits(n INTEGER);
+            INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
+            INSERT INTO games(id,name,last_activity,imported_playtime_s)
+                SELECT 1+a.n+10*b.n, 'Test'||a.n||b.n, '2026-01-01', 1 FROM digits a, digits b;
+            INSERT INTO terms(id,kind,name) SELECT id,'tag',name FROM games;
+            INSERT INTO game_terms SELECT id,id,'tag',0,'import' FROM games;
+            INSERT INTO game_terms VALUES(1,100,'tag',1,'import');
+            INSERT INTO collections(id,kind,name,origin) VALUES(1,'playlist','Queue','import');
+            INSERT INTO collection_items SELECT 1,id,id,NULL FROM games;
+            INSERT INTO achievements(game_id,provider,achievement_key,name,is_unlocked,unlocked_at)
+                SELECT id,'store','win','Won',1,'2026-01-01' FROM games;
+            INSERT INTO sessions(game_id,started_at,duration_s,origin) SELECT id,'2026-01-01',1,'history' FROM games;
+            INSERT INTO sessions(game_id,started_at,duration_s,origin)
+                SELECT 1,printf('2026-03-%02d',id),1,'history' FROM games WHERE id <= 31;
+            INSERT INTO sessions(game_id,started_at,duration_s,origin)
+                SELECT 1,'2026-03-31',1,'history' FROM games, digits LIMIT 201;
+            """, "many games and sessions")?
+        let detail = load_game_rich_detail(mut db, 1)?
+        assert detail.sessions.len() == 200 && detail.daily_activity.len() == 30
+        assert detail.daily_activity[0].date == "2026-03-02" && detail.daily_activity[29].duration_s == 202
+        let facets = load_filter_facets(mut db, false)?
+        assert facets.tags.len() == 40 && facets.tags[0].count == 2
+        let year = load_wrapped_year(mut db, 2026)?
+        assert year.games_played_count == 100 && year.total_sessions == 332 && year.top_games.len() == 9
+        assert year.top_games[0].playtime_s == 233 && year.total_playtime_s == 332
+        let stats = load_library_stats(mut db, true, "2026-03")?
+        assert stats.top_played.len() == 15 && stats.total_playtime_s == 100 && stats.monthly_playtime_s == 232
+        let page = load_startpage_snapshot(mut db, "2026-04-01")?
+        assert page.recently_played.len() == 18 && page.play_next.len() == 16 && page.plan_to_play.len() == 16
+        assert page.recent_achievements.len() == 15 && page.acclaimed.len() == 10
+    }
+}

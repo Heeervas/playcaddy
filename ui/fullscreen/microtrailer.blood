@@ -1,0 +1,169 @@
+/// Single-active-slot delayed microtrailer controller.
+/// Enforces the Theme Spec v1 invariant: at most ONE decoder active at any time, armed after
+/// `media.microtrailer.delay_ms`, and cancelled immediately on D-pad move, selection change,
+/// window blur, game launch, mode exit, or reduced motion.
+/// Supports pending-timestamp arming (`armed_at_ms: .None`) for untimestamped mutations so the
+/// next `tick(now_ms)` always starts a full `delay_ms` countdown.
+namespace playcaddy.fullscreen
+
+@derive(Eq, Show)
+pub enum MicrotrailerPhase {
+    Idle,
+    Armed { game_id: i64, path: str, armed_at_ms: Option<u64> },
+    Playing { game_id: i64, path: str },
+}
+
+@derive(Eq, Show)
+pub struct MicrotrailerTransition {
+    pub stop_previous: bool = false,
+    pub start: Option<(i64, str)> = .None,
+}
+
+@derive(Eq)
+pub struct MicrotrailerState {
+    pub enabled: bool,
+    pub delay_ms: u64,
+    pub muted: bool,
+    pub phase: MicrotrailerPhase,
+}
+
+pub fn MicrotrailerState.from_media(media: playcaddy.theme_engine.MediaTokens) -> MicrotrailerState {
+    MicrotrailerState {
+        enabled: media.microtrailers,
+        delay_ms: media.microtrailer_delay_ms,
+        muted: media.microtrailer_muted,
+        phase: .Idle,
+    }
+}
+
+pub fn MicrotrailerState.apply_media(
+    mut mt: MicrotrailerState,
+    media: playcaddy.theme_engine.MediaTokens,
+) -> MicrotrailerTransition {
+    mt.enabled = media.microtrailers
+    mt.delay_ms = media.microtrailer_delay_ms
+    mt.muted = media.microtrailer_muted
+    if !mt.enabled {
+        return mt.cancel()
+    }
+    MicrotrailerTransition {}
+}
+
+pub fn MicrotrailerState.is_playing(mt: MicrotrailerState) -> bool {
+    mt.phase is .Playing { .. }
+}
+
+pub fn MicrotrailerState.active_game_id(mt: MicrotrailerState) -> Option<i64> {
+    match mt.phase {
+        .Playing { game_id, .. } => .Some(game_id),
+        .Idle | .Armed { .. } => .None,
+    }
+}
+
+/// Immediately cancels any armed or active microtrailer. Emits `stop_previous = true` if a
+/// decoder was actively running.
+pub fn MicrotrailerState.cancel(mut mt: MicrotrailerState) -> MicrotrailerTransition {
+    let was_playing = mt.phase is .Playing { .. }
+    mt.phase = .Idle
+    MicrotrailerTransition { stop_previous: was_playing, start: .None }
+}
+
+/// Cancels any previous trailer and arms `game_id` with `path` at explicit timestamp `now_ms`.
+pub fn MicrotrailerState.focus_game(
+    mut mt: MicrotrailerState,
+    game_id: i64,
+    path: str,
+    now_ms: u64,
+    can_play: bool,
+) -> MicrotrailerTransition {
+    mt.focus_game_at(game_id, path, .Some(now_ms), can_play)
+}
+
+/// Cancels any previous trailer and arms `game_id` with `path`.
+/// When `now_ms` is `.None` (untimestamped mutation), stores `armed_at_ms: .None` so the very next
+/// `tick(t)` anchors the start of the full `delay_ms` countdown at `t`.
+pub fn MicrotrailerState.focus_game_at(
+    mut mt: MicrotrailerState,
+    game_id: i64,
+    path: str,
+    now_ms: Option<u64>,
+    can_play: bool,
+) -> MicrotrailerTransition {
+    let trimmed = path.trim()
+    // If already playing or armed for the exact same game and path while allowed, keep single slot.
+    if mt.enabled && can_play && !trimmed.is_empty() {
+        match mt.phase {
+            .Playing { game_id: cur_id, path: cur_path } => {
+                if cur_id == game_id && cur_path == trimmed {
+                    return MicrotrailerTransition {}
+                }
+            }
+            .Armed { game_id: cur_id, path: cur_path, .. } => {
+                if cur_id == game_id && cur_path == trimmed {
+                    return MicrotrailerTransition {}
+                }
+            }
+            .Idle => {}
+        }
+    }
+
+    let was_playing = mt.phase is .Playing { .. }
+    if !mt.enabled || !can_play || trimmed.is_empty() {
+        mt.phase = .Idle
+        return MicrotrailerTransition { stop_previous: was_playing, start: .None }
+    }
+
+    if mt.delay_ms == 0u64 && now_ms.is_some() {
+        mt.phase = .Playing { game_id: game_id, path: trimmed.clone() }
+        return MicrotrailerTransition {
+            stop_previous: was_playing,
+            start: .Some((game_id, move trimmed)),
+        }
+    }
+
+    mt.phase = .Armed { game_id: game_id, path: move trimmed, armed_at_ms: now_ms }
+    MicrotrailerTransition { stop_previous: was_playing, start: .None }
+}
+
+/// Advances the delayed microtrailer timer at `now_ms`.
+/// If `armed_at_ms` is `.None` (pending from an untimestamped mutation), stamps `armed_at_ms = .Some(now_ms)`
+/// and waits the full `delay_ms` from this tick (or starts immediately if `delay_ms == 0`).
+pub fn MicrotrailerState.tick(
+    mut mt: MicrotrailerState,
+    now_ms: u64,
+    can_play: bool,
+) -> MicrotrailerTransition {
+    if !mt.enabled || !can_play {
+        return mt.cancel()
+    }
+    match mt.phase {
+        .Armed { game_id, path, armed_at_ms } => {
+            match armed_at_ms {
+                .None => {
+                    let p = path.clone()
+                    if mt.delay_ms == 0u64 {
+                        mt.phase = .Playing { game_id: game_id, path: p.clone() }
+                        return MicrotrailerTransition {
+                            stop_previous: false,
+                            start: .Some((game_id, move p)),
+                        }
+                    }
+                    mt.phase = .Armed { game_id: game_id, path: move p, armed_at_ms: .Some(now_ms) }
+                    MicrotrailerTransition {}
+                }
+                .Some(start_ms) => {
+                    if now_ms >= start_ms && now_ms - start_ms >= mt.delay_ms {
+                        let p = path.clone()
+                        mt.phase = .Playing { game_id: game_id, path: p.clone() }
+                        return MicrotrailerTransition {
+                            stop_previous: false,
+                            start: .Some((game_id, move p)),
+                        }
+                    }
+                    MicrotrailerTransition {}
+                }
+            }
+        }
+        .Idle | .Playing { .. } => MicrotrailerTransition {},
+    }
+}

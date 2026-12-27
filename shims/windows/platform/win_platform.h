@@ -97,6 +97,11 @@ typedef struct pc_worker_options {
      * nor become foreground. Turning this on gives up the focus-theft protection.
      */
     bool share_user_desktop;
+    /*
+     * When true, pc_worker_spawn fails BEFORE resuming the child if Windows refuses Job Object
+     * UI limits (rather than retrying without UI limits). Keeps zero unrestricted execution.
+     */
+    bool require_ui_limits;
 } pc_worker_options;
 
 typedef struct pc_worker_info {

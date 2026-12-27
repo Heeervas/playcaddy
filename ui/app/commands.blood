@@ -1,0 +1,269 @@
+namespace playcaddy.gui
+
+// Shells own interaction. The renderer gets the active shell's ordered rows,
+// never indexes into the database snapshot with a filtered/sorted index.
+priv struct Live {
+    state: playcaddy.renderer.RendererState,
+    catalog: playcaddy.locales.LocaleCatalog,
+    desktop: playcaddy.desktop.DesktopShell,
+    full: playcaddy.fullscreen.FullscreenShell,
+    editor: playcaddy.theme_editor.VisualThemeEditor,
+    settings: playcaddy.settings.SettingsState,
+    base: playcaddy.theme_engine.ThemeDocument,
+    console: playcaddy.theme_engine.ThemeDocument,
+    console_tokens: playcaddy.theme_engine.TokenSet,
+    rows: Map<i64, playcaddy.model.GameSummary> = [],
+    activity: Vec<playcaddy.model.UiContribution> = [],
+    art: ArtState = ArtState {},
+    requested: Option<i64> = .None,
+    fetching: bool = false,
+    pointer_x: f32 = 0.0,
+    scroll_details: f32 = 0.0,
+    undo: Vec<playcaddy.theme_editor.AccessibilityInput> = [],
+    redo: Vec<playcaddy.theme_editor.AccessibilityInput> = [],
+    last_click: Option<(i64, u64)> = .None,
+    pad: playcaddy.navigation.GamepadMapper = playcaddy.navigation.GamepadMapper.new(),
+    wait_neutral: bool = true,
+    loading: bool = false,
+    focused: bool = true,
+    quit: bool = false,
+    resume: bool = false,
+    audio: AudioHooks = AudioHooks {},
+    cursor: u64 = 0,
+    message: str = "",
+    pending: Vec<Work> = [],
+}
+
+priv fn console_game(row: playcaddy.model.GameSummary, state: playcaddy.renderer.RendererState) -> playcaddy.fullscreen.FullscreenGame {
+    playcaddy.fullscreen.FullscreenGame {
+        summary: row.clone(), background_path: state.game_backdrops.lookup(row.id) ?? "",
+        microtrailer_path: state.game_microtrailers.lookup(row.id) ?? "",
+    }
+}
+
+priv fn bootstrap(move state: playcaddy.renderer.RendererState, locale: playcaddy.model.LocaleCode, catalog: playcaddy.locales.LocaleCatalog)
+    -> Live fails { playcaddy.theme_engine.ThemeError } {
+    let base = playcaddy.theme_engine.builtin_theme(.Desktop)?
+    let console = playcaddy.theme_engine.builtin_theme(.Fullscreen)?
+    let defaults = playcaddy.settings.AppSettings.default()
+    defaults.locale = locale
+    let limits = defaults.display_constraints()
+    let editor = playcaddy.theme_editor.VisualThemeEditor.new(base, playcaddy.theme_engine.TokenSet.new(), limits)
+    let theme = playcaddy.theme_engine.resolve_theme(console, playcaddy.theme_engine.TokenSet.new(), limits)
+    let games: Vec<playcaddy.desktop.DesktopGame> = []
+    let strip: Vec<playcaddy.fullscreen.FullscreenGame> = []
+    let rows: Map<i64, playcaddy.model.GameSummary> = []
+    for row in state.games {
+        games.push(desktop_game(row))
+        strip.push(console_game(row, state))
+        rows.insert(row.id, row.clone())
+    }
+    let desktop = playcaddy.desktop.DesktopShell.new(editor.current(), state.last_viewport,
+        playcaddy.desktop.DesktopLibrary.new(move games, [], [recent_preset()]), playcaddy.desktop.StartPageConfig {}, playcaddy.desktop.DesktopLabels {
+            all_games: catalog.lookup("fullscreen.library", locale), installed: catalog.lookup("desktop.installed", locale),
+            favorites: catalog.lookup("desktop.favorites", locale), recently_played: catalog.lookup("desktop.recent", locale),
+            hidden: catalog.lookup("desktop.hidden", locale), genres: catalog.lookup("desktop.genre", locale),
+            tags: catalog.lookup("desktop.tags", locale), playlists: catalog.lookup("desktop.playlists", locale),
+        })
+    desktop.set_view(.LibraryGrid)
+    let full = playcaddy.fullscreen.FullscreenShell.new(theme, state.last_viewport,
+        playcaddy.fullscreen.FullscreenLibrary.new(move strip), playcaddy.fullscreen.FullscreenLabels {
+            home_hub: catalog.lookup("fullscreen.home", locale), play: catalog.lookup("desktop.play", locale),
+            install: catalog.lookup("desktop.install", locale), quick_menu: catalog.lookup("fullscreen.menu", locale),
+            back: catalog.lookup("fullscreen.back", locale), switch_to_desktop: catalog.lookup("fullscreen.desktop", locale),
+            favorite_add: catalog.lookup("desktop.favorite", locale), favorite_remove: catalog.lookup("desktop.unfavorite", locale),
+            quit: catalog.lookup("fullscreen.exit", locale), library: catalog.lookup("fullscreen.library", locale),
+            mute_audio: "Silenciar", unmute_audio: "Activar sonido", activity_drawer: "Actividad",
+            ost_toggle: "Música de fondo", sfx_toggle: "Efectos de sonido", achievements: "Logros", resume_running: "En ejecución",
+        })
+    let live = Live { state, desktop, full, editor, base, console, rows, catalog: catalog.clone(),
+        console_tokens: playcaddy.theme_engine.TokenSet.new(), settings: playcaddy.settings.SettingsState.new(defaults, [], .None) }
+    count_presets(mut live)
+    live
+}
+
+priv fn label(live: Live, key: str) -> str { live.catalog.lookup(key, live.settings.saved().locale) }
+
+priv fn fullscreen(live: Live) -> bool { live.state.editor.current().meta.mode == .Fullscreen }
+
+priv fn set_profile(mut live: Live, mode: playcaddy.model.ThemeMode) {
+    let limits = live.settings.saved().display_constraints()
+    if mode == .Desktop {
+        live.state.set_theme(live.base, live.editor.overrides(), limits)
+        live.desktop.set_theme(live.state.editor.current())
+    } else {
+        let tokens = live.console_tokens.clone()
+        for control in playcaddy.theme_editor.control_catalog() {
+            if control.tab == .FullscreenMedia && live.editor.overrides().get(control.path) is .Some(value) {
+                tokens.put(control.path, value.clone())
+            }
+        }
+        live.state.set_theme(live.console, tokens, limits)
+        live.full.set_theme(live.state.editor.current())
+    }
+}
+
+priv fn navigate(mut live: Live, mode: playcaddy.model.ThemeMode, target: Option<i64>, details: bool, now: u64) {
+    live.last_click = .None
+    live.wait_neutral = true
+    live.message = ""
+    live.resume = false
+    let chosen = if target.is_some() { target } else { live.state.nav.selected_id }
+    live.state.microtrailer.reset_target()
+    live.state.hovered_game_id = .None
+    live.desktop.overlay = .None
+    live.desktop.toolbar.search_focused = false
+    live.audio = AudioHooks {}
+    set_profile(mut live, mode)
+    if mode == .Fullscreen {
+        live.full.enter_fullscreen(now)
+        live.full.set_window_focused(live.focused, now)
+        if live.full.activity.is_open() { live.full.toggle_activity_drawer_at(now) }
+        if chosen is .Some(id) {
+            if !live.full.nav.select_id(id) {
+                live.full.filter = playcaddy.fullscreen.FullscreenFilter.default()
+                live.full.set_search_query("")
+                let _ = live.full.nav.select_id(id)
+            }
+        }
+        live.full.open_library_strip(now)
+        live.audio.ost_gain = live.full.audio.effective_ost_gain()
+    } else {
+        live.full.set_window_focused(false, now)
+        live.full.mode_active = false
+        let _ = live.full.drain_intents()
+        if live.desktop.nav.activity_open { live.desktop.toggle_activity() }
+        let mode_view = live.state.chrome.view
+        choose_view(mut live, mode_view)
+        if chosen is .Some(id) {
+            if !live.desktop.select_game(id) {
+                live.desktop.set_query("")
+                let _ = live.desktop.select_sidebar(.AllGames)
+                let _ = live.desktop.select_game(id)
+            }
+            if details && target.is_some() {
+                choose_view(mut live, .Details)
+                let _ = live.desktop.open_details(id)
+            }
+        }
+    }
+    project(mut live)
+}
+
+priv fn project(mut live: Live) {
+    sync_workspace(mut live)
+    let current = if fullscreen(live) { live.full.nav.clone() } else { live.desktop.nav.clone() }
+    let selection = if !fullscreen(live) { live.desktop.focused_game() }
+        else if live.full.screen == .QuickMenu { live.state.nav.selected_id }
+        else { live.full.focused_game_id() }
+    if selection is .Some(id) && current.selected_id != selection && !current.select_id(id) {
+        // Home/detail may point outside a filtered strip.
+        current.set_items([id])
+    }
+    if current.item_ids != live.state.nav.item_ids {
+        live.state.games.clear()
+        for id in current.item_ids {
+            if live.rows.get_view(id) is .Some(row) { live.state.games.push(row.to_owned()) }
+        }
+    }
+    if live.state.nav.selected_id != current.selected_id {
+        live.state.microtrailer.reset_target()
+        live.state.metadata = playcaddy.renderer.Details {}
+        live.requested = .None
+        live.last_click = .None
+    }
+    live.state.nav = move current
+    if fullscreen(live) { live.state.nav.activity_open = live.full.activity.is_open() }
+    live.state.contributions.retain { c => c.slot != "activity.entries" }
+    if live.state.nav.activity_open { live.state.contributions.append_cloned(live.activity) }
+    live.state.frame.mark_dirty()
+}
+
+priv fn update_row(mut live: Live, raw: playcaddy.model.GameSummary) {
+    let row = raw.clone()
+    playcaddy.renderer.clean_summary(mut row)
+    live.rows.insert(row.id, row.clone())
+    let _ = live.desktop.update_game(desktop_game(row))
+    live.full.upsert_game(console_game(row, live.state))
+    for item in mut live.state.games {
+        if item.id == row.id { item = row.clone() }
+    }
+    if live.state.nav.selected_id == .Some(row.id) { live.requested = .None }
+    count_presets(mut live)
+    project(mut live)
+}
+
+priv fn playing_changed(mut live: Live, id: Option<i64>, now: u64) {
+    live.desktop.playing_game_id = id
+    live.full.set_playing_game(id, now)
+    live.state.playing_game_id = id
+    if id.is_some() { live.state.microtrailer.reset_target() }
+    live.state.frame.mark_dirty()
+}
+
+priv fn desktop_intent(mut live: Live, intent: playcaddy.desktop.DesktopIntent) {
+    match intent {
+        .OpenFullscreen(game) => {
+            if game is .Some(id) { live.pending.push(.Link(.OpenFullscreen("$id"))) }
+            else { live.pending.push(.Mode(.Fullscreen)) }
+        },
+        .LaunchGame(id) => live.pending.push(.Link(.LaunchGame("$id"))),
+        .ToggleFavorite(id) => live.pending.push(.Link(.ToggleFavorite("$id"))),
+        .OpenThemeEditor | .OpenSettings => { live.cursor = 0 },
+        .FilterChanged(_) => {}, // The shell already queried its in-memory snapshot.
+        .InvokePluginAction { plugin_id, action_id, game_id } => {
+            live.pending.push(.Invoke { plugin: plugin_id.clone(), action: action_id.clone(), game: .Some(game_id) })
+        },
+        .InstallGame(id) => live.pending.push(.Install(id)),
+        .StopGame(_) | .AdjustPlaytime { .. } | .CancelJob(_) | .RetryJob(_) => {
+            live.message = "Action unavailable in this host"
+        },
+    }
+}
+
+@derive(Copy)
+priv struct AudioHooks {
+    ost_gain: f32 = 0.0,
+    cue: Option<(playcaddy.fullscreen.SfxKind, f32)> = .None,
+    silence: bool = true,
+}
+
+priv fn fullscreen_intent(mut live: Live, intent: playcaddy.fullscreen.FullscreenIntent, now: u64) {
+    match intent {
+        .LaunchGame(id) => live.pending.push(.Link(.LaunchGame("$id"))),
+        .ResumeRunningGame(id) => {
+            live.resume = live.focused && live.state.playing_game_id == .Some(id)
+        },
+        .ToggleFavorite(id) => live.pending.push(.Link(.ToggleFavorite("$id"))),
+        .SwitchToDesktop => live.pending.push(.Mode(.Desktop)),
+        .Quit => { live.quit = true },
+        .StartMicrotrailer { game_id, path } => {
+            if live.full.can_play_microtrailer() && live.full.focused_game_id() == .Some(game_id)
+                && live.state.game_microtrailers.get_view(game_id) is .Some(current) && current == path {
+                // The shell already waited for the hover delay. Don't delay twice.
+                let delay = live.full.theme.media.microtrailer_delay_ms * 1_000_000
+                live.state.microtrailer.on_selection_changed(.Some(game_id), true, now - std.num.min(now, delay), live.full.theme)
+                let _ = live.state.microtrailer.tick(now, live.full.theme)
+            }
+        },
+        .StopMicrotrailer => live.state.microtrailer.reset_target(),
+        .PlaySfx { kind, gain } => {
+            if live.full.accepts_input() { live.audio.cue = .Some((kind, gain)) }
+        },
+        .SilenceActiveSfx => {
+            live.audio.cue = .None
+            live.audio.silence = true
+        },
+        .SetOstGain(gain) => { live.audio.ost_gain = gain },
+        .InvokePluginAction { plugin_id, action_id, game_id } => {
+            live.pending.push(.Invoke { plugin: plugin_id.clone(), action: action_id.clone(), game: .Some(game_id) })
+        },
+        .InstallGame(id) => live.pending.push(.Install(id)),
+        .CancelJob(_) | .RetryJob(_) => { live.message = "Action unavailable in this host" },
+    }
+}
+
+priv fn collect_intents(mut live: Live, now_ns: u64) {
+    for intent in move live.desktop.drain_intents() { desktop_intent(mut live, intent) }
+    for intent in move live.full.drain_intents() { fullscreen_intent(mut live, intent, now_ns) }
+}

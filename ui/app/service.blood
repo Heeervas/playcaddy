@@ -1,0 +1,244 @@
+namespace playcaddy.gui
+
+// One owner for SQLite, inbox and media reads. Only the original GameHost
+// may start/reap a child: its lifetime also spans closing/reopening the GUI.
+priv enum Work {
+    Begin(Box<playcaddy.app.AppRuntime>),
+    Finish,
+    Metadata(i64),
+    Install(i64),
+    Link(playcaddy.model.DeepLinkAction),
+    Mode(playcaddy.model.ThemeMode),
+    Invoke { plugin: str, action: str, game: Option<i64> },
+    Cover { id: i64, path: str },
+    Backdrop { id: i64, path: str, blur: f32 },
+}
+
+priv enum Update {
+    Finished(Box<playcaddy.app.AppRuntime>),
+    Playing(Option<i64>),
+    Navigate { mode: playcaddy.model.ThemeMode, id: Option<i64>, details: bool },
+    Row(playcaddy.model.GameSummary),
+    Metadata { id: i64, data: Option<playcaddy.renderer.Details> },
+    Activity { drawer: playcaddy.activity_drawer.ActivityDrawerState, items: Vec<playcaddy.model.UiContribution> },
+    Overrides { mode: playcaddy.model.ThemeMode, tokens: playcaddy.theme_engine.TokenSet },
+    Cover { id: i64, pixels: Vec<u8> },
+    Backdrop { id: i64, image: Option<playcaddy.renderer.PreparedBackdrop> },
+    Problem(playcaddy.app.AppError),
+}
+
+priv enum ProcessRequest { Start(playcaddy.launch.LaunchPlan), Poll }
+
+priv struct Bridge {
+    request: Option<ProcessRequest> = .None,
+    reply: Option<Result<bool, playcaddy.app.AppError>> = .None,
+}
+
+priv layer ProcessBridge(move bridge: Shared<Mutex<Bridge>>): playcaddy.app.GameHost needs { std.sys.Clock } {
+    fn start(plan: playcaddy.launch.LaunchPlan) fails { playcaddy.app.AppError } {
+        let _ = process_request(bridge, .Start(plan.clone()))?
+    }
+    fn exited() -> bool fails { playcaddy.app.AppError } {
+        process_request(bridge, .Poll)?
+    }
+}
+
+priv fn process_request(bridge: Shared<Mutex<Bridge>>, request: ProcessRequest) -> bool
+    needs { std.sys.Clock } fails { playcaddy.app.AppError } {
+    bridge.with_mutex { slot => slot.request = .Some(request.clone()) }
+    loop {
+        let result = bridge.with_mutex { slot => std.mem.take(mut slot.reply) }
+        if result is .Some(.Ok(done)) { return done }
+        if result is .Some(.Err(e)) { fail e }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+}
+
+priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: std.sync.Channel<Update>)
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost } fails { playcaddy.app.AppError } {
+    match work {
+        .Begin(_) | .Finish => fail playcaddy.app.AppError.InvalidAction,
+        .Link(action) => playcaddy.app.handle_deep_link(mut app, action)?,
+        .Metadata(id) => {
+            let data = (try load_details(app, id)).ok()
+            let _ = updates.send(.Metadata { id, data })
+        },
+        .Install(id) => install_game(app, id)?,
+        .Mode(mode) => app.set_mode(mode)?,
+        .Invoke { plugin, action, game } => app.invoke(plugin, action, game)?,
+        .Cover { id, path } => {
+            let pixels = decode_cover(path) ?? []
+            let _ = updates.send(.Cover { id, pixels })
+        },
+        .Backdrop { id, path, blur } => {
+            let image: Option<playcaddy.renderer.PreparedBackdrop> = if readable(path) {
+                (try playcaddy.renderer.prepare_backdrop_off_render(id, path, blur)).ok()
+            } else { .None }
+            let _ = updates.send(.Backdrop { id, image })
+        },
+    }
+}
+
+priv fn decode_cover(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 32 * 1024 * 1024)?
+    let decoded = image.decode(bytes, image.Caps.default())?
+    let cover = image.resize(decoded, playcaddy.renderer.COVER_TEX_W, playcaddy.renderer.COVER_TEX_H)?
+    cover.pixels
+}
+
+priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
+    loop {
+        let .Some(.Begin(session)) = (try work.recv()).ok() else { break }
+        let owned = session.take()
+        service_loop(mut owned, work, updates)
+        let _ = updates.send(.Finished(Box.new(move owned)))
+    }
+}
+
+priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
+    let mode = app.theme.meta.mode
+    let playing = app.tracker.active_game_id
+    let revision = app.revision
+    let rows = app.games.clone()
+    let next_poll: u64 = 0
+    let next_check: u64 = 0
+    let desktop_stamp: Option<i64> = .None
+    let full_stamp: Option<i64> = .None
+    loop {
+        let now = std.sys.Clock.now()
+        let reconcile_favorite: Option<i64> = .None
+        if now >= next_poll {
+            app.pump() catch { e => { let _ = updates.send(.Problem(e)) } }
+            next_poll = std.sys.Clock.now() + 100_000_000
+        } else {
+            match move work.recv_timeout(next_poll - now) {
+                .Err(.Closed) | .Ok(.Finish) => break,
+                .Err(.Timeout) => continue,
+                .Ok(command) => {
+                    service_command(mut app, command, updates) catch { e => {
+                        if command is .Link(.ToggleFavorite(target)) { reconcile_favorite = (try std.num.parse_i64(target)).ok() }
+                        let _ = updates.send(.Problem(e))
+                    } }
+                },
+            }
+        }
+        if playing != app.tracker.active_game_id {
+            playing = app.tracker.active_game_id
+            let _ = updates.send(.Playing(playing))
+        }
+        // Runtime revisions edit existing rows (favorite/session), never order.
+        if revision != app.revision || reconcile_favorite.is_some() {
+            revision = app.revision
+            for i in 0..app.games.len() {
+                if rows[i] != app.games[i] || reconcile_favorite == .Some(rows[i].id) {
+                    rows[i] = app.games[i].clone()
+                    let _ = updates.send(.Row(rows[i].clone()))
+                }
+            }
+        }
+        if mode != app.theme.meta.mode || app.selection.is_some() {
+            mode = app.theme.meta.mode
+            let _ = updates.send(.Navigate { mode, id: app.selection, details: app.details })
+            app.selection = .None
+            next_check = 0
+        }
+        if now >= next_check {
+            let _ = updates.send(.Activity { drawer: app.drawer.clone(), items: app.activity() })
+            let result = if mode == .Desktop { try read_overrides(app, mut desktop_stamp, updates) }
+                else { try read_overrides(app, mut full_stamp, updates) }
+            if result is .Err(e) { let _ = updates.send(.Problem(e)) }
+            next_check = now + 500_000_000
+        }
+    }
+}
+
+priv fn read_overrides(app: playcaddy.app.AppRuntime, mut stamp: Option<i64>, updates: std.sync.Channel<Update>) needs { std.sys.Fs } fails { playcaddy.app.AppError } {
+    let path = std.path.join(app.root, "${app.theme.meta.id}.overrides.toml")
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if stamp.is_some() {
+                let _ = updates.send(.Overrides { mode: app.theme.meta.mode, tokens: playcaddy.theme_engine.TokenSet.new() })
+                stamp = .None
+            }
+            return
+        },
+        _ => fail playcaddy.app.AppError.Theme,
+    }
+    if stamp == .Some(info.modified.ns) { return }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536) catch { _ => fail playcaddy.app.AppError.Theme }
+    stamp = .Some(info.modified.ns)
+    let text = bytes.to_str() catch { _ => fail playcaddy.app.AppError.Theme }
+    let doc = playcaddy.theme_engine.parse_overrides(text) catch { _ => fail playcaddy.app.AppError.Theme }
+    if doc.base != app.theme.meta.id { fail playcaddy.app.AppError.Theme }
+    let _ = updates.send(.Overrides { mode: app.theme.meta.mode, tokens: doc.tokens })
+}
+
+priv fn load_details(app: playcaddy.app.AppRuntime, id: i64) -> playcaddy.renderer.Details needs { std.sys.Fs } fails { playcaddy.app.AppError } {
+    let raw = app.metadata(id)?
+    let limit = raw.description.floor_char_boundary(std.num.min(raw.description.len(), 32768))
+    let data = playcaddy.renderer.Details {
+        description: playcaddy.renderer.unescape_html_text(raw.description[..limit].clone()), directory: raw.directory.clone(),
+        size: if raw.size is .Some(n) { "${n / 1048576} MiB" } else { "" }, links: std.text.join(raw.links, " · "),
+        main_s: raw.main_s, extra_s: raw.extra_s,
+    }
+    let terms: Map<str, Vec<str>> = []
+    for term in raw.terms { terms.push_entry(term.0.clone(), playcaddy.renderer.unescape_html_text(term.1)) }
+    data.platforms = std.text.join(terms.lookup("platform") ?? [], " · ")
+    data.genres = std.text.join(terms.lookup("genre") ?? [], " · ")
+    data.developers = std.text.join(terms.lookup("developer") ?? [], ", ")
+    data.publishers = std.text.join(terms.lookup("publisher") ?? [], ", ")
+    data.tags = std.text.join(terms.lookup("tag") ?? [], " · ")
+    for a in raw.achievements {
+        let prefix = if a.1 { "★" } else { "☆" }
+        data.achievements.push("$prefix  ${playcaddy.renderer.unescape_html_text(a.0)}")
+    }
+    for session in raw.sessions { data.sessions.push("${session.0}   ·   ${playcaddy.renderer.duration(session.1)}") }
+    data
+}
+
+priv fn accept_details(mut live: Live, id: i64, data: Option<playcaddy.renderer.Details>) {
+    live.fetching = false
+    if live.state.nav.selected_id != .Some(id) { return }
+    if data is .Some(info) {
+        let idx = live.state.nav.selected_index
+        live.state.games[idx].hltb_main_s = info.main_s
+        live.state.games[idx].hltb_extra_s = info.extra_s
+        live.state.metadata = info.clone()
+    } else { live.message = "No se pudieron cargar los detalles" }
+    live.state.frame.mark_dirty()
+}
+
+// Only fixed store verbs with a validated product identifier. Never execute a
+// path or command from descriptions, links or arbitrary install metadata.
+priv fn install_game(app: playcaddy.app.AppRuntime, id: i64) needs { std.sys.Fs, playcaddy.app.GameHost } fails { playcaddy.app.AppError } {
+    if app.tracker.active_game_id.is_some() { fail playcaddy.app.AppError.Busy }
+    let .Some(idx) = app.games.find_index({ g => g.id == id && !g.is_installed }) else { fail playcaddy.app.AppError.InvalidAction }
+    let game = app.games[idx].clone()
+    playcaddy.renderer.clean_summary(mut game)
+    let product = app.metadata(id)?.store_id
+    let uri = install_uri(game.primary_source, product) ?? ""
+    if uri.is_empty() { fail playcaddy.app.AppError.InvalidAction }
+    let action = playcaddy.model.LaunchAction { ordinal: 0, name: "Instalar", action_type: "URL", path: uri, arguments: "", working_dir: "", is_play_action: false }
+    let plan = playcaddy.launch.plan_action(id, action, "") catch { _ => fail playcaddy.app.AppError.Launch }
+    playcaddy.app.GameHost.start(plan)?
+}
+
+priv fn install_uri(store: str, product: str) -> Option<str> {
+    if product.is_empty() || product.len() > 128 { return .None }
+    for i in 0..product.len() {
+        let c = product.byte(i)
+        if c >= '0' && c <= '9' { continue }
+        if store == "Steam" || store == "Ubisoft" { return .None }
+        if !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') && c != '-' && c != '_' { return .None }
+    }
+    match store {
+        "Steam" => .Some("steam://install/$product"),
+        "Ubisoft" => .Some("uplay://install/$product"),
+        "Xbox" => .Some("ms-windows-store://pdp/?productid=$product"),
+        "Epic" => .Some("com.epicgames.launcher://apps/$product?action=install"),
+        "GOG" => .Some("goggalaxy://openGameView/$product"),
+        _ => .None,
+    }
+}

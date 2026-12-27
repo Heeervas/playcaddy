@@ -1,12 +1,202 @@
-/// PlayCaddy native GPU desktop/fullscreen executable entry point (Wave 2 scaffold).
 namespace playcaddy.gui
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    let args = std.os.args()
-    let cmd = playcaddy.app.parse_cli(args)
-    if cmd is .Show(text) {
-        std.sys.Stdio.write_out(text)?
-        return 0u8
+priv layer Native(work: view std.sync.Channel<Work>, updates: view std.sync.Channel<Update>,
+    bridge: view Shared<Mutex<Bridge>>): playcaddy.app.Frontend needs {
+    ui.WindowHost, Feedback, std.sys.Fs, std.sys.Stdio, playcaddy.app.GameHost,
+} {
+    fn run(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup) -> u8 {
+        desktop(mut app, request, work, updates, bridge)
     }
-    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let work = std.sync.Channel.new<Work>(64)
+    let updates = std.sync.Channel.new<Update>(32)
+    let bridge = Shared.new_mutex(Bridge {})
+    defer std.sync.Channel.release(move work)
+    defer std.sync.Channel.release(move updates)
+    defer Shared.release_mutex(move bridge)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let task = fork {
+                provide { ProcessBridge(bridge.share()) } {
+                    serve_windows(work, updates)
+                }
+            }
+            let result = provide { ui.WindowHost, Feedback, playcaddy.app.GameHost.Live, Native(work, updates, bridge) } {
+                playcaddy.app.run()
+            }
+            work.close()
+            std.tasks.Task.join_ok(move task)
+            result
+        }
+    }
+}
+
+priv const WARMUP: u64 = 15
+
+priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup,
+    work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) -> u8
+    needs { ui.WindowHost, Feedback, std.sys.Fs, std.sys.Stdio, playcaddy.app.GameHost } {
+    let vp = playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 }
+    let sh = if request.headless {
+        ui.Window.headless(.Dark)
+    } else {
+        ui.Window.open(vp.width, vp.height, "PlayCaddy", .Dark, .Standard { unified_toolbar: std.os.windows() && request.bench == 0 })
+    }
+    if !request.headless && !sh.is_open() {
+        std.sys.Stdio.eprintln("PlayCaddy: unable to open GPU window.")
+        return 2
+    }
+    defer sh.close()
+    if request.bench == 0 { let _ = sh.set_min_size(760.0, 560.0) }
+    if std.os.target() is .Windows && request.bench == 0 && Feedback.route_f11(sh.core.host_handle()) == 0 {
+        std.sys.Stdio.eprintln("PlayCaddy: failed to bind fullscreen shortcut.")
+        return 2
+    }
+    let state = playcaddy.renderer.RendererState.new(app.theme, playcaddy.theme_engine.TokenSet.new(),
+        playcaddy.theme_engine.DisplayConstraints {}, vp, app.games.clone())
+    state.game_backdrops = std.mem.take(mut app.backdrops)
+    state.game_microtrailers = std.mem.take(mut app.trailers)
+    if request.bench == 0 {
+        let live = bootstrap(move state, app.locale, app.catalog) catch { playcaddy.theme_engine.ThemeError { .. } => return 2 }
+        live.base = packaged_theme(live.base)
+        live.console = packaged_theme(live.console)
+        live.editor = playcaddy.theme_editor.VisualThemeEditor.new(live.base, playcaddy.theme_engine.TokenSet.new(), live.settings.saved().display_constraints())
+        defer {
+            app.backdrops = std.mem.take(mut live.state.game_backdrops)
+            app.trailers = std.mem.take(mut live.state.game_microtrailers)
+            release_art(mut sh, mut live.state)
+        }
+        return interactive(mut app, mut sh, mut live, work, updates, bridge)
+    }
+    defer {
+        app.backdrops = std.mem.take(mut state.game_backdrops)
+        app.trailers = std.mem.take(mut state.game_microtrailers)
+        release_art(mut sh, mut state)
+    }
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(2048, vp.width, vp.height)
+    let text = ui.OutlineText { advance: 8.5 }
+    let events = Vec.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let stats = playcaddy.diagnostics.Recorder.new(request.bench, 0)
+    let loop_stats = playcaddy.diagnostics.Recorder.new(request.bench, 0)
+    // Steady-state scroll traverses a bounded warm working set, one upload
+    // per warmup tick. The full library stays in the renderer and navigator.
+    let warm_covers = std.num.min(COVER_LIMIT, state.games.len())
+    let warmup = warm_covers + WARMUP
+    let frames: u64 = 0
+    let previous = std.perf.now_ns()
+    let art = ArtState {}
+    if app.theme.meta.mode == .Fullscreen && !request.headless { sh.core.toggle_fullscreen() }
+    scene.input_with(mut state, .Tick { now_ns: previous }, playcaddy.renderer.draw_scene, playcaddy.renderer.handle_msg)
+    loop {
+        let loop_start = std.perf.now_ns()
+        if !request.headless {
+            let n = sh.poll_window(0, mut events[..], mut scene, text)
+            for i in 0..n {
+                if !sh.route_event_with(events[i], mut scene, mut state, playcaddy.renderer.draw_scene, playcaddy.renderer.handle_msg) { return 3 }
+            }
+        }
+        let _ = state.drain_commands()
+        let now = std.perf.now_ns()
+        if frames >= warm_covers { scroll_benchmark(mut state.nav, warm_covers) }
+        state.frame.mark_dirty()
+        // Bound all disk reads to warmup; keep cache traversal in the timed loop.
+        if frames < warm_covers {
+            load_cover(mut state, mut sh, mut art, frames, now)
+        } else if frames < warmup {
+            prepare_art(mut state, mut sh, mut art, now)
+        } else {
+            let _ = next_cover(state, mut art, now)
+        }
+        let start = std.perf.now_ns()
+        let dt = std.f32.min(0.1, (start - previous).to_f32() / 1_000_000_000.0)
+        previous = start
+        let presented = playcaddy.renderer.step_renderer_frame(mut state, mut scene, mut sh, text, start, dt)
+        if !presented { return 3 }
+        if frames >= warmup {
+            stats.frame(state.frame.last_frame_us)
+            // Include input, host synchronization and art in the pass/fail budget.
+            loop_stats.frame((std.perf.now_ns() - loop_start) / 1000)
+        }
+        frames += 1
+        if frames == warmup + request.bench {
+            let px = sh.pixel_size()
+            let size = scene.vp()
+            let viewport = "logical=${size.w.to_u64()}x${size.h.to_u64()} phys=${px.w}x${px.h}"
+            let workload = "$viewport warmup=$warmup scroll_items=$warm_covers textures=${state.cover_textures.len()}"
+            return report(stats.frame_stats(), loop_stats.frame_stats().p99_us, request.headless, state.games.len(), workload)
+        }
+    }
+}
+
+priv fn scroll_benchmark(mut nav: playcaddy.navigation.NavigatorState, count: u64) {
+    let direction: playcaddy.navigation.Direction = if nav.collection_layout == .HorizontalStrip { .Right } else { .Down }
+    let move_result = nav.dispatch(.Move(direction))
+    if !move_result.moved_selection || nav.visible_range(1).overscan_end > count {
+        let _ = nav.dispatch(.Home)
+    }
+}
+
+priv fn report(s: playcaddy.diagnostics.FrameStats, loop_p99: u64, headless: bool, games: u64, workload: str) -> u8 needs { std.sys.Stdio } {
+    let line = "PLAYCADDY_BENCH headless=$headless games=$games $workload measured=${s.count} p50_us=${s.p50_us} p95_us=${s.p95_us} p99_us=${s.p99_us} max_us=${s.max_us} over_6.9ms=${s.over_budget_6900us} loop_p99_us=$loop_p99"
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => return 1 }
+    if std.num.max(s.p99_us, loop_p99) > playcaddy.renderer.FRAME_BUDGET_144HZ_US { 4 } else { 0 }
+}
+
+priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut live: Live,
+    work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) -> u8
+    needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
+    let now = std.perf.now_ns() / 1_000_000
+    navigate(mut live, app.theme.meta.mode, app.selection, app.details, now)
+    playing_changed(mut live, app.tracker.active_game_id, now)
+    if fullscreen(live) { set_window_mode(mut live, mut sh, true) }
+    app.selection = .None
+    let rows = std.mem.take(mut app.games)
+    let owned = app.clone()
+    owned.games = move rows
+    let _ = work.send(.Begin(Box.new(move owned)))
+    run_window(mut live, mut sh, work, updates, bridge)
+    // Finish accepted actions without stranding a blocked producer.
+    let sent = false
+    loop {
+        if !sent { sent = work.try_send(.Finish).is_ok() }
+        answer_process(bridge)
+        let .Ok(.Finished(session)) = updates.recv_timeout(1_000_000) else { continue }
+        app = session.take()
+        return 0
+    }
+}
+
+priv fn answer_process(bridge: Shared<Mutex<Bridge>>) needs { playcaddy.app.GameHost } {
+    let request = bridge.with_mutex { slot => std.mem.take(mut slot.request) }
+    let result = match request {
+        .Some(.Start(plan)) => try {
+            playcaddy.app.GameHost.start(plan)?
+            false
+        },
+        .Some(.Poll) => try playcaddy.app.GameHost.exited(),
+        _ => return,
+    }
+    bridge.with_mutex { slot => slot.reply = .Some(result) }
+}
+
+// The engine's built-in snapshot predates the packaged profiles. Read once
+// before entering the window loop, retaining the validated fallback offline.
+priv fn packaged_theme(base: playcaddy.theme_engine.ThemeDocument) -> playcaddy.theme_engine.ThemeDocument needs { std.sys.Fs } {
+    let path = "themes/${base.meta.id}/theme.toml"
+    let file = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? std.bytes.Bytes.new()
+    if (try playcaddy.theme_engine.parse_theme(file.to_str() ?? "")).ok() is .Some(doc)
+        && doc.meta.id == base.meta.id && doc.meta.mode == base.meta.mode { return doc.clone() }
+    let fallback = base.clone()
+    if base.meta.mode == .Desktop {
+        fallback.tokens.put("layout.sidebar_width", .Number(220.0))
+        fallback.tokens.put("layout.details_width", .Number(460.0))
+        fallback.tokens.put("layout.toolbar_height", .Number(48.0))
+        for entry in [("background", 0x141619ffu32), ("surface", 0x1b1e23ff), ("surface_raised", 0x23272eff),
+            ("border", 0x2c313aff), ("text", 0xf0f4f8ff), ("text_muted", 0x8b949eff), ("accent", 0x2eb85cff), ("focus", 0x2eb85cff)] {
+            fallback.tokens.put("tokens.colors.${entry.0}", .Color(playcaddy.theme_engine.Ink.from_packed(entry.1)))
+        }
+    }
+    fallback
 }

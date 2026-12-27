@@ -1,0 +1,361 @@
+namespace playcaddy.gui
+
+priv fn key_press(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64, repeated: bool = false) {
+    if !live.focused { return }
+    // pkg/ui maps Windows Ctrl to the cross-platform command modifier.
+    let ctrl = (mods.cmd || mods.ctrl) && !mods.opt
+    let action = playcaddy.renderer.ui_key_to_nav(key, ui.Mods { ctrl, ..mods })
+    live.last_click = .None
+    live.message = ""
+    let previous = live.desktop.overlay
+    if ctrl && mods.shift && key is .Char('d') | .Char('D') {
+        live.state.chrome.debug = !live.state.chrome.debug
+    } else if ctrl && key is .Char('q') | .Char('Q') {
+        live.quit = true
+    } else if fullscreen(live) {
+        let nav_mods = playcaddy.navigation.KeyModifiers { ctrl, shift: mods.shift, alt: mods.opt }
+        if key == .F(11) && live.full.playing_game_id.is_some() {
+            live.pending.push(.Mode(.Desktop))
+        } else if key == .Enter && live.full.screen == .LibraryStrip && !live.full.activity.is_open() {
+            if live.full.nav.selected_id is .Some(id) { primary(mut live, id) }
+        } else if live.full.accepts_input() && !live.full.activity.is_open() && live.full.screen == .FilterDrawer
+            && live.full.filter_drawer_model().selected_row_index == 0 && !ctrl && key is .Char(_) | .Space | .Backspace {
+            live.full.set_search_query(search_text(live.full.filter.query, key))
+        } else if live.full.screen == .LibraryStrip && !live.full.activity.is_open() && live.full.accepts_input() && key is .Char('y') | .Char('Y') {
+            live.full.open_filter_drawer()
+        } else if live.full.screen == .LibraryStrip && !live.full.activity.is_open() && live.full.accepts_input() && key is .Char('x') | .Char('X') {
+            if live.full.nav.selected_id is .Some(id) { live.full.open_game_detail(id, now) }
+        } else if key is .Char(ch) {
+            live.full.dispatch_key_event(.Char(ch), nav_mods, repeated, now)
+        } else if repeat_key(key) is .Some(code) {
+            live.full.dispatch_key_event(code, nav_mods, repeated, now)
+        } else {
+            live.full.dispatch_action(action, now)
+        }
+    } else if ctrl && key is .Char('t') | .Char('T') {
+        live.desktop.toggle_theme_editor()
+    } else if ctrl && key == .Char(',') {
+        live.desktop.toggle_settings()
+    } else if key == .Escape && live.desktop.overlay.is_none() && !live.desktop.toolbar.search_focused
+        && !live.desktop.nav.activity_open && live.state.chrome.view == .Details {
+        choose_view(mut live, .Grid)
+    } else if key == .F(11) || key == .Escape {
+        live.desktop.handle_action(action)
+    } else if live.desktop.overlay.is_some() {
+        let applied: Option<()> = try panel_key(mut live, key)
+        if applied.is_none() { live.message = "Ajuste no válido" }
+    } else if ctrl && key is .Char('f') | .Char('F') {
+        live.desktop.focus_search()
+    } else if action == .ToggleActivityDrawer {
+        live.desktop.toggle_activity()
+    } else if live.desktop.toolbar.search_focused && key != .Enter && key != .Tab {
+        if !ctrl { live.desktop.set_query(search_text(live.desktop.toolbar.query, key)) }
+    } else if ctrl && key is .Char('1') | .Char('2') | .Char('3') {
+        choose_view(mut live, if key == .Char('1') { .Details } else if key == .Char('2') { .Grid } else { .List })
+    } else if live.desktop.nav.zone == .Toolbar && !live.desktop.toolbar.search_focused && key is .Enter | .Space {
+        let buttons = playcaddy.renderer.toolbar_actions(live.state.chrome, live.state.last_viewport.width)
+        if buttons.get_view(live.desktop.nav.toolbar_index) is .Some(button) { dispatch_click(mut live, button, now) }
+        return
+    } else if live.desktop.nav.zone == .Sidebar && key is .Enter | .Space {
+        let index = live.desktop.nav.sidebar_index
+        choose_filter(mut live, index)
+    } else if live.desktop.nav.zone == .Details && key is .Up | .Down | .PageUp | .PageDown {
+        let magnitude = if key is .PageUp | .PageDown { 288.0f32 } else { 96.0 }
+        live.scroll_details += if key is .Up | .PageUp { -magnitude } else { magnitude }
+    } else if live.desktop.nav.zone == .Details && key is .Left | .Right {
+        let delta: u64 = if key == .Left { 3 } else { 1 }
+        live.state.chrome.tab = (live.state.chrome.tab + delta) % 4
+    } else if key == .Enter {
+        live.desktop.handle_key(.Enter, playcaddy.navigation.KeyModifiers {})
+    } else if action != .ToggleFullscreen {
+        live.desktop.handle_action(action)
+    }
+    if previous != live.desktop.overlay && live.desktop.overlay.is_some() {
+        live.cursor = 0
+        if live.desktop.nav.activity_open { live.desktop.toggle_activity() }
+    }
+    project(mut live)
+}
+
+priv fn search_text(text: str, key: ui.KeyIn) -> str {
+    if key == .Backspace && !text.is_empty() { return text[..text.floor_char_boundary(text.len() - 1)].clone() }
+    let query = text.clone()
+    if query.len() < 512 {
+        if key == .Space { query.push(" ") }
+        if key is .Char(ch) && ch >= 32 && std.text.Char.check(ch) is .Some(c) { query.push_char(c) }
+    }
+    query
+}
+
+priv fn panel_key(mut live: Live, key: ui.KeyIn) fails { playcaddy.theme_editor.EditorError, playcaddy.settings.SettingsError } {
+    let panel = live.desktop.overlay
+    if panel == .Some(.ThemeEditor) && key == .Tab {
+        let tabs = playcaddy.theme_editor.all_editor_tabs()
+        let i = tabs.find_index({ tab => tab == live.editor.active_tab() }) ?? 0
+        live.editor.select_tab(tabs[(i + 1) % tabs.len()])
+        live.cursor = 0
+        return
+    }
+    let count = panel_rows(live).len()
+    if count == 0 { return }
+    if key == .Down { live.cursor = (live.cursor + 1) % count }
+    if key == .Up { live.cursor = (live.cursor + count - 1) % count }
+    if panel == .Some(.ThemeEditor) {
+        if key is .Char('z') | .Char('Z') { let _ = live.editor.undo() }
+        if key is .Char('y') | .Char('Y') { let _ = live.editor.redo() }
+        if key == .Left || key == .Right || key == .Enter || key == .Delete {
+            adjust_theme(mut live.editor, live.cursor, key)?
+        }
+        set_profile(mut live, .Desktop)
+    } else if panel == .Some(.Settings) {
+        adjust_settings(mut live, key)?
+    } else if panel is .Some(.ContextActions(id)) && key == .Enter && live.desktop.focused_game() == .Some(id) {
+        live.desktop.overlay = .None
+        match live.cursor {
+            0 => primary(mut live, id),
+            1 => live.desktop.toggle_favorite(),
+            2 => choose_view(mut live, .Details),
+            _ => live.desktop.open_fullscreen(),
+        }
+    }
+}
+
+priv fn adjust_settings(mut live: Live, key: ui.KeyIn) fails { playcaddy.settings.SettingsError } {
+    let settings = live.settings.saved().to_owned()
+    let before = playcaddy.theme_editor.AccessibilityInput {
+        reduced_motion: settings.reduced_motion, high_contrast: settings.high_contrast, font_scale: settings.font_scale,
+    }
+    let after = before
+    if key is .Char('z') | .Char('Z') {
+        let .Some(previous) = (try live.undo.pop()).ok() else { return }
+        live.redo.push(before)
+        after = previous
+    } else if key is .Char('y') | .Char('Y') {
+        let .Some(next) = (try live.redo.pop()).ok() else { return }
+        live.undo.push(before)
+        after = next
+    } else {
+        if key == .Delete {
+            let defaults = playcaddy.settings.AppSettings.default()
+            after = playcaddy.theme_editor.AccessibilityInput { font_scale: defaults.font_scale,
+                reduced_motion: defaults.reduced_motion, high_contrast: defaults.high_contrast }
+        } else if key == .Left || key == .Right || key == .Enter {
+            match live.cursor {
+                0 => { after.reduced_motion = !after.reduced_motion },
+                1 => { after.high_contrast = !after.high_contrast },
+                _ => {
+                    let delta: f64 = if key == .Left { -0.05 } else { 0.05 }
+                    after.font_scale = std.f64.min(3.0, std.f64.max(0.75, after.font_scale + delta))
+                },
+            }
+        }
+        if after == before { return }
+        if live.undo.len() == 64 { live.undo = live.undo.slice(1, 64) }
+        live.undo.push(before)
+        live.redo.clear()
+    }
+    settings.font_scale = after.font_scale
+    settings.high_contrast = after.high_contrast
+    settings.reduced_motion = after.reduced_motion
+    live.settings.update_draft(move settings)?
+    let _ = live.settings.apply()?
+    live.editor.set_accessibility(after)
+    set_profile(mut live, .Desktop)
+}
+
+priv fn adjust_theme(mut editor: playcaddy.theme_editor.VisualThemeEditor, index: u64, key: ui.KeyIn)
+    fails { playcaddy.theme_editor.EditorError } {
+    let controls = editor.controls_for_tab(editor.active_tab())
+    let .Some(control) = controls.get_view(index) else { return }
+    if key == .Delete {
+        editor.reset_field(control.path())
+        return
+    }
+    let back = key == .Left
+    match control {
+        .Toggle(t) => editor.set_toggle(t.path, !t.value)?,
+        .Slider(s) => editor.set_slider(s.path, if back { s.value - s.step } else { s.value + s.step })?,
+        .Color(c) => {
+            let colors: Vec<str> = [c.default_hex.clone(), "#17314F", "#268AF0", "#F3B44E", "#F7F9FC"]
+            editor.set_color_hex(c.path, cycle(colors, c.hex, back))?
+        },
+        .Text(t) => {
+            let choices: Vec<str> = if t.choices.is_empty() { [t.default_value.clone(), "Segoe UI", "Yu Gothic UI"] } else { t.choices.clone() }
+            editor.set_text(t.path, cycle(choices, t.value, back))?
+        },
+    }
+}
+
+priv fn cycle(options: Vec<str>, current: str, back: bool) -> str {
+    let at = options.find_index({ x => x == current }) ?? 0
+    let n = options.len()
+    options[if back { (at + n - 1) % n } else { (at + 1) % n }].clone()
+}
+
+priv fn toggle_text(on: bool) -> str { if on { "Sí" } else { "No" } }
+
+priv fn panel_rows(live: Live) -> Vec<str> {
+    if live.desktop.overlay == .Some(.Settings) {
+        let s = live.settings.saved()
+        return ["Reducir movimiento: ${toggle_text(s.reduced_motion)}", "Alto contraste: ${toggle_text(s.high_contrast)}", "Escala de texto: ${(s.font_scale * 100.0 + 0.5).to_u64()}%"]
+    }
+    if live.desktop.overlay is .Some(.ContextActions(id)) {
+        let favorite = live.rows.get_view(id) is .Some(row) && row.is_favorite
+        let installed = live.rows.get_view(id) is .Some(row) && row.is_installed
+        return [if installed { "▶ Jugar" } else { "Instalar" }, if favorite { "★ Quitar favorito" } else { "☆ Favorito" },
+            "Ver detalles", "Abrir en Fullscreen"]
+    }
+    let lines: Vec<str> = []
+    for control in live.editor.controls_for_tab(live.editor.active_tab()) {
+        lines.push(match control {
+            .Slider(s) => "${s.label}: ${s.value}${s.unit}",
+            .Toggle(t) => "${t.label}: ${toggle_text(t.value)}",
+            .Color(c) => "${c.label}: ${c.hex}",
+            .Text(t) => "${t.label}: ${t.value}",
+        })
+    }
+    lines
+}
+
+priv struct Panel { title: str, summary: str = "", rows: Vec<str> = [], cursor: u64 = 0 }
+
+priv fn active_panel(live: Live) -> Option<Panel> {
+    if live.state.nav.activity_open { return .None }
+    if fullscreen(live) {
+        let shell = live.full
+        match shell.screen {
+            .QuickMenu => {
+                let menu = shell.quick_menu_model()
+                let heading = label(live, "fullscreen.menu")
+                return .Some(Panel { title: "$heading · OST ${(live.audio.ost_gain * 100.0).to_u64()}%", cursor: menu.selected_index,
+                    rows: ["${entry.label}  ${entry.detail}" for entry in menu.entries] })
+            },
+            .GameDetail => {
+                let .Some(detail) = shell.game_detail_model() else { return .None }
+                let data = live.state.metadata
+                let summary = if detail.achievements_expanded {
+                    if data.achievements.is_empty() { "Sin logros registrados" } else { std.text.join(data.achievements, "   ·   ") }
+                } else {
+                    let bits: Vec<str> = []
+                    for field in [data.platforms.clone(), data.genres.clone(), data.developers.clone(), data.description.clone()] {
+                        if !field.is_empty() { bits.push(field.clone()) }
+                    }
+                    std.text.join(bits, "   ·   ")
+                }
+                return .Some(Panel { title: "${detail.title} · ${detail.playtime_text}", cursor: detail.focused_action_index,
+                    summary, rows: [item.label.clone() for item in detail.actions] })
+            },
+            .FilterDrawer => {
+                let filter = shell.filter_drawer_model()
+                let f = filter.filter
+                return .Some(Panel { title: "Filtros · ${filter.matching_count} juegos", cursor: filter.selected_row_index,
+                    rows: ["Buscar: ${f.query}", "Instalados: ${toggle_text(f.installed_only)}", "Favoritos: ${toggle_text(f.favorites_only)}",
+                        "Tienda: ${f.source_plugin}", filter.sort_field_name.clone(), "Invertir orden", "Restablecer filtros"] })
+            },
+            .HomeHub => {
+                let hub = shell.home_hub_model()
+                let title = if hub.focused_game_id is .Some(id) && live.rows.get_view(id) is .Some(row) {
+                    row.name.clone()
+                } else { label(live, "fullscreen.home") }
+                let shelf = if !hub.focus_on_hero && hub.shelves.get_view(hub.active_shelf_index) is .Some(s) {
+                    s.title.clone()
+                } else { label(live, "fullscreen.home") }
+                return .Some(Panel { title: "$shelf · $title" })
+            },
+            .LibraryStrip => return .None,
+        }
+    }
+    let d = live.desktop
+    if d.overlay is .Some(panel) {
+        let title = match panel {
+            .Settings => "Ajustes   /   Apariencia",
+            .ThemeEditor => "Tema   /   CustomNovaX",
+            _ => "Acciones del juego",
+        }
+        return .Some(Panel { title, rows: panel_rows(live), cursor: live.cursor })
+    }
+    .None
+}
+
+priv fn draw_live(live: Live, mut v: ui.View<playcaddy.renderer.RendererMsg>) {
+    v.stack("live", ui.Box { h: .Fill }) { v =>
+        playcaddy.renderer.draw_scene(live.state, mut v)
+        if !live.message.is_empty() {
+            let notice = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.srgb(36, 39, 45, 1.0)),
+                color: .Some(ui.Color.srgb(255, 205, 122, 1.0)), pad: ui.Insets.all(12.0), radius: 8.0 })
+            v.col("notice", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets.all(20.0) }) { v =>
+                v.button_styled("dismiss", "${live.message}    ×", notice, .Dismiss)
+            }
+        }
+        let .Some(panel) = active_panel(live) else { return }
+        let t = live.state.editor.current()
+        let p = t.palette
+        let editor = live.desktop.overlay == .Some(.ThemeEditor)
+        let settings = live.desktop.overlay == .Some(.Settings)
+        let dim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.55)) })
+        let surface = v.style(ui.Style { bg: .Some(playcaddy.renderer.ink_to_ui_color(p.surface.opaque())),
+            border: .Some(playcaddy.renderer.ink_to_ui_color(p.border)), border_w: 1.0, pad: ui.Insets.all(20.0), radius: t.radii.panel, clip_children: true })
+        let base = ui.Style { color: .Some(playcaddy.renderer.ink_to_ui_color(p.text)), font: ui.Font { size_pt: t.fonts.size, face: ui.FACE_USER },
+            bg: .Some(playcaddy.renderer.ink_to_ui_color(p.surface_raised)), hover_bg: .Some(playcaddy.renderer.ink_to_ui_color(p.border)),
+            radius: t.radii.control, pad: ui.Insets.xy(8.0, 6.0) }
+        let text = v.style(base)
+        let selected = v.style(ui.Style { color: .Some(playcaddy.renderer.ink_to_ui_color(p.accent_text)),
+            bg: .Some(playcaddy.renderer.ink_to_ui_color(p.accent)), hover_bg: .Some(playcaddy.renderer.ink_to_ui_color(p.accent)), ..base })
+        let heading = v.style(ui.Style { color: .Some(playcaddy.renderer.ink_to_ui_color(p.text)), font: ui.Font { size_pt: 20.0, face: ui.FACE_BOLD } })
+        let space = if editor { 244.0f32 } else if !panel.summary.is_empty() { 320.0 } else { 180.0 }
+        let count = std.num.max(1u64, ((v.height() - space) / 44.0).to_u64())
+        let cursor = std.num.min(panel.cursor, panel.rows.len().saturating_sub(1))
+        let first = cursor / count * count
+        let width = std.f32.min(v.width() - 24.0, if editor { 880.0 } else { 520.0 })
+        let controls = if editor { live.editor.controls_for_tab(live.editor.active_tab()) } else { [] }
+        v.col("scrim", ui.Box { h: .Fill, align: .Center, justify: .Center, style: dim }) { v =>
+            v.col("panel", ui.Box { w: .Fixed(width), style: surface, gap: 8.0 }) { v =>
+                v.row("heading", ui.Box { align: .Center }) { v =>
+                    v.text_box("title", panel.title, .Fill, .Fixed(36.0), heading)
+                    v.button_styled("close", "Cerrar  ×", text, .Nav(.Back))
+                }
+                if !panel.summary.is_empty() {
+                    v.scroll("summary", ui.Box { h: .Fixed(130.0) }) { v =>
+                        v.text_box("text", panel.summary, .Fill, .Hug, text)
+                    }
+                }
+                if editor {
+                    let tabs = playcaddy.theme_editor.all_editor_tabs()
+                    let names = ["Paleta", "Tipografía", "Cuadrícula", "Superficies", "Detalles", "Fullscreen", "Accesibilidad"]
+                    v.row("categories", ui.Box { gap: 4.0 }) { v =>
+                        for i in 0..tabs.len() {
+                            let style = if tabs[i] == live.editor.active_tab() { selected } else { text }
+                            v.button_box("tab-$i", names[i], .Fill, .Fixed(38.0), style, .EditorTab(i))
+                        }
+                    }
+                }
+                for i in first..std.num.min(first + count, panel.rows.len()) {
+                    v.row("row-$i", ui.Box { h: .Fixed(36.0), gap: 6.0 }) { v =>
+                        let style = if i == cursor { selected } else { text }
+                        v.button_box("label", panel.rows[i], .Fill, .Fill, style, .PanelRow(i))
+                        if controls.get_view(i) is .Some(.Color(color)) {
+                            let swatch = v.style(ui.Style { bg: .Some(playcaddy.renderer.ink_to_ui_color(color.value)), radius: 8.0,
+                                border: .Some(playcaddy.renderer.ink_to_ui_color(p.text_muted)), border_w: 1.0 })
+                            v.button_box("color", "", .Fixed(52.0), .Fill, swatch, .Adjust(i, true))
+                        }
+                        if (editor && !(controls[i] is .Toggle(_))) || (settings && i == 2) {
+                            v.button_box("minus", "−", .Fixed(42.0), .Fill, text, .Adjust(i, false))
+                            v.button_box("plus", "+", .Fixed(42.0), .Fill, text, .Adjust(i, true))
+                        }
+                    }
+                }
+                v.row("tools", ui.Box { gap: 6.0, justify: .End }) { v =>
+                    if panel.rows.len() > count {
+                        v.button_styled("previous", "↑", text, .Nav(.PageUp))
+                        v.button_styled("next", "↓", text, .Nav(.PageDown))
+                    }
+                    if editor || settings {
+                        v.button_styled("undo", "Deshacer", text, .Undo)
+                        v.button_styled("redo", "Rehacer", text, .Redo)
+                    }
+                    if settings || editor { v.button_styled("reset", "Restablecer", text, .Reset) }
+                }
+            }
+        }
+    }
+}

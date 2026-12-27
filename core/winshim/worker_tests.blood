@@ -1,0 +1,122 @@
+namespace playcaddy.winshim
+
+priv const WORKER_EXE: str = "C:\\Program Files\\PlayCaddy\\playcaddy.exe"
+priv const SPAWN_FAILED: HostError = HostError { status: .Os, os_error: 5 }
+priv const WORKER: WorkerHandle = WorkerHandle { id: 1 }
+
+priv fn spawn_refusal(spec: WorkerSpawnSpec) -> Option<Error> {
+    provide { PlatformHost.Mock(.FailAll(SPAWN_FAILED)) } { (try spawn_contained_worker(spec)).err() }
+}
+
+test "a contained worker starts with its limits" {
+    provide { PlatformHost.Mock(.Healthy) } {
+        let spec = WorkerSpawnSpec { exe_path: WORKER_EXE, arguments: ["--plugin-host", "a \"quoted\" arg", ""], working_directory: .Some("C:\\Work") }
+        let info = spawn_contained_worker(spec)?
+        assert info.process_id == 4242 && info.ui_limits_applied && info.handle == WORKER
+    }
+    assert WORKER_DESKTOP == "PlayCaddyWorkers"
+}
+
+test "the visible desktop is never allowed" {
+    assert spawn_refusal(WorkerSpawnSpec { exe_path: WORKER_EXE, share_user_desktop: true }) == .Some(.Rejected(.VisibleDesktop))
+    assert spawn_refusal(WorkerSpawnSpec { exe_path: WORKER_EXE }) == .Some(.Host(SPAWN_FAILED))
+}
+
+test "unlimited and absurd memory limits are rejected" {
+    for memory_limit_bytes in [0u64, WORKER_MIN_MEMORY - 1, WORKER_MAX_MEMORY + 1, std.u64.MAX] {
+        assert spawn_refusal(WorkerSpawnSpec { exe_path: WORKER_EXE, memory_limit_bytes }) == .Some(.Rejected(.MemoryLimitOutOfRange))
+    }
+    for memory_limit_bytes in [WORKER_MIN_MEMORY, WORKER_MAX_MEMORY] {
+        assert spawn_refusal(WorkerSpawnSpec { exe_path: WORKER_EXE, memory_limit_bytes }) == .Some(.Host(SPAWN_FAILED))
+    }
+}
+
+test "worker programs must be absolute exe paths" {
+    for exe in ["C:\\x\\run.bat", "C:\\x\\run.CMD", "C:\\x\\run", "C:\\x\\run.exe.cmd", "C:\\x\\run.ps1"] {
+        assert spawn_refusal(WorkerSpawnSpec { exe_path: exe.clone() }) == .Some(.Rejected(.NotAnExecutable))
+    }
+    for exe in ["", "run.exe", ".\\run.exe", "C:run.exe", "C:\\x\\..\\run.exe", "C:\\x\0.exe", "C:\\x.bat .exe\\", "C:\\x.exe.",
+        "C:\\x.exe ", "\\\\?\\C:\\x.exe", "\\\\.\\pipe\\x.exe", "C:\\x.txt:evil.exe", "C:\\a\"b.exe", "C:\\a*.exe", "1:\\x.exe"] {
+        assert spawn_refusal(WorkerSpawnSpec { exe_path: exe.clone() }) == .Some(.Rejected(.InvalidPath))
+    }
+    assert spawn_refusal(WorkerSpawnSpec { exe_path: "c:/Tools/Run.EXE" }) == .Some(.Host(SPAWN_FAILED))
+    assert spawn_refusal(WorkerSpawnSpec { exe_path: "\\\\nas\\share\\run.exe" }) == .Some(.Host(SPAWN_FAILED))
+}
+
+test "arguments cannot be truncated or overflow the command line" {
+    assert spawn_refusal(WorkerSpawnSpec { exe_path: WORKER_EXE, arguments: ["ok", "a\0b"] }) == .Some(.Rejected(.InvalidArgument))
+    assert spawn_refusal(WorkerSpawnSpec { exe_path: WORKER_EXE, arguments: ["x".repeat(16_400)] }) == .Some(.Rejected(.CommandLineTooLong))
+    let many: Vec<str> = []
+    for _ in 0..257 { many.push("a") }
+    assert spawn_refusal(WorkerSpawnSpec { exe_path: WORKER_EXE, arguments: move many }) == .Some(.Rejected(.InvalidArgument))
+    assert spawn_refusal(WorkerSpawnSpec { exe_path: WORKER_EXE, working_directory: .Some("relative") }) == .Some(.Rejected(.InvalidPath))
+}
+
+test "a worker that needs UI limits is never resumed without them" {
+    // Reaching the kill would report its error, so `Denied` shows that no worker was started.
+    let unlimited = MockPlan.Worker { process_id: 7, ui_limits_applied: false, checks_ui_limits: true, kill_error: .Some(SPAWN_FAILED) }
+    provide { PlatformHost.Mock(unlimited) } {
+        assert (try spawn_contained_worker(WorkerSpawnSpec { exe_path: WORKER_EXE })).err() == .Some(.Host(HostError { status: .Denied }))
+        assert !spawn_contained_worker(WorkerSpawnSpec { exe_path: WORKER_EXE, require_ui_limits: false })?.ui_limits_applied
+    }
+}
+
+test "a host that ignores the UI limits requirement has its worker stopped" {
+    provide { PlatformHost.Mock(.Worker { process_id: 7, ui_limits_applied: false, checks_ui_limits: false, kill_error: .None }) } {
+        assert (try spawn_contained_worker(WorkerSpawnSpec { exe_path: WORKER_EXE })).err() == .Some(.Contract(.UiLimitsMissing))
+        assert !spawn_contained_worker(WorkerSpawnSpec { exe_path: WORKER_EXE, require_ui_limits: false })?.ui_limits_applied
+    }
+    // The kill error only surfaces if the worker really was killed.
+    provide { PlatformHost.Mock(.Worker { process_id: 7, ui_limits_applied: false, checks_ui_limits: false, kill_error: .Some(SPAWN_FAILED) }) } {
+        assert (try spawn_contained_worker(WorkerSpawnSpec { exe_path: WORKER_EXE })).err() == .Some(.Host(SPAWN_FAILED))
+    }
+}
+
+test "a worker without a process id is refused" {
+    provide { PlatformHost.Mock(.Worker { process_id: 0, ui_limits_applied: true, checks_ui_limits: true, kill_error: .None }) } {
+        assert (try spawn_contained_worker(WorkerSpawnSpec { exe_path: WORKER_EXE })).err() == .Some(.Contract(.InvalidWorker))
+    }
+}
+
+test "worker waits are bounded and states pass through" {
+    provide { PlatformHost.Mock(.Poll(.Exited { code: 3 })) } {
+        assert poll_worker(WORKER, WORKER_MAX_WAIT_MS)? == .Exited { code: 3 }
+        assert (try poll_worker(WORKER, std.u32.MAX)).err() == .Some(.Rejected(.TimeoutOutOfRange))
+    }
+}
+
+test "worker reads stay inside the buffer" {
+    provide { PlatformHost.Mock(.Healthy) } {
+        assert read_worker(WORKER, .Stdout, 4)? == .Data(std.bytes.of_str("oooo"))
+        assert (try read_worker(WORKER, .Stderr, 3)).err() == .Some(.Contract(.ReadOverflow))
+        for capacity in [0u32, WORKER_MAX_IO + 1] {
+            assert (try read_worker(WORKER, .Stdout, capacity)).err() == .Some(.Rejected(.BufferSizeOutOfRange))
+        }
+    }
+    provide { PlatformHost.Mock(.Read(.EndOfStream)) } { assert read_worker(WORKER, .Stdout, 4)? == .EndOfStream }
+    provide { PlatformHost.Mock(.Read(.NothingYet)) } { assert read_worker(WORKER, .Stdout, 4)? == .NothingYet }
+    assert WorkerStream.Stdout.to_u32() == 1 && WorkerStream.Stderr.to_u32() == 2
+}
+
+test "worker writes are bounded and report a closed pipe" {
+    let closed = HostError { status: .Closed }
+    provide { PlatformHost.Mock(.FailAll(closed)) } {
+        assert (try write_worker(WORKER, [])).err() == .Some(.Rejected(.BufferSizeOutOfRange))
+        assert (try write_worker(WORKER, Vec.filled(1_048_577, 0))).err() == .Some(.Rejected(.BufferSizeOutOfRange))
+        assert (try write_worker(WORKER, [1])).err() == .Some(.Host(closed))
+    }
+}
+
+test "a null worker handle never reaches the host" {
+    let null = WorkerHandle { id: 0 }
+    let expected: Option<Error> = .Some(.Rejected(.InvalidHandle))
+    provide { PlatformHost.Mock(.FailAll(SPAWN_FAILED)) } {
+        assert (try poll_worker(null, 0)).err() == expected
+        assert (try read_worker(null, .Stdout, 1)).err() == expected
+        assert (try write_worker(null, [1])).err() == expected
+        assert (try close_worker_stdin(null)).err() == expected
+        assert (try kill_worker(null, 1)).err() == expected
+        assert (try close_worker(null)).err() == expected
+        assert (try kill_worker(WORKER, 1)).err() == .Some(.Host(SPAWN_FAILED))
+    }
+}
