@@ -1,0 +1,155 @@
+/// What the drawer does to the library: save a game, remove one, keep settings, open a folder.
+/// Everything that writes or launches refuses a read-only session by itself.
+namespace playcaddy.app
+
+/// A picture he chose, already decoded once to prove it is one.
+pub struct NewPicture { pub role: str, pub extension: str, pub bytes: std.bytes.Bytes }
+
+/// Saves the draft and everything derived from it. When anything fails, the library, its files and
+/// the draft's own copy of what is stored stay exactly as they were.
+pub fn AppRuntime.save_game(mut app: AppRuntime, before: playcaddy.model.GameForm, after: playcaddy.model.GameForm, pictures: Vec<NewPicture>)
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let index = game_index(app, "${after.game_id}")?
+    let changes: Vec<playcaddy.db.MediaChange> = []
+    let made: Vec<str> = []
+    errdefer {
+        // Only files this save created; never one that was there before.
+        for path in made.clone() { let _ = try std.sys.Fs.remove(path) }
+    }
+    for picture in pictures {
+        let location = picture_location(app.games[index].legacy_guid, after.game_id, picture)
+        let path = playcaddy.media.resolve_media(app.root, location) catch { _ => fail AppError.InvalidAction }
+        // The name comes from the content, so a file with this name already holds these bytes.
+        if !(std.sys.Fs.exists(path) catch { _ => fail AppError.Projection }) {
+            playcaddy.media.replace_media_atomic(app.root, location, picture.bytes) catch { _ => fail AppError.Projection }
+            made.push(path)
+        }
+        changes.push(playcaddy.db.MediaChange { role: picture.role.clone(), location, byte_size: picture.bytes.len().to_i64() })
+    }
+    {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.save_game_form(mut db, before, after, changes) catch { _ => fail AppError.Database }
+    }
+    app.reload_library()
+}
+
+priv fn picture_location(guid: str, id: i64, picture: NewPicture) -> str {
+    let owner = if guid.is_empty() { "game-$id" } else { guid.clone() }
+    "library/$owner/${picture.role}-${std.enc.hex_32(std.crypto.sha256(picture.bytes))[..24]}.${picture.extension}"
+}
+
+/// Takes the game out of the library. Its folder and pictures stay on disk.
+pub fn AppRuntime.remove_game(mut app: AppRuntime, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    if app.tracker.active_game_id == .Some(id) { fail AppError.Busy }
+    let _ = game_index(app, "$id")?
+    {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.remove_game(mut db, id) catch { _ => fail AppError.Database }
+    }
+    app.reload_library()
+}
+
+pub fn AppRuntime.set_hidden(mut app: AppRuntime, id: i64, hidden: bool) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let index = game_index(app, "$id")?
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.library.set_hidden(mut db, id, hidden) catch { _ => fail AppError.Database }
+    app.games[index].is_hidden = hidden
+    app.touch()
+}
+
+/// The committed change is what matters: a row that cannot be read again right now is not a failed save.
+priv fn AppRuntime.reload_library(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock } {
+    if (try library(app.root, true, app.read_only)).ok() is .Some(rows) { app.games = rows.clone() }
+    app.touch()
+}
+
+priv fn AppRuntime.touch(mut app: AppRuntime) needs { std.sys.Fs } {
+    app.revision += 1
+    app.projection_dirty = true
+    // Not written now? The next pump tries again.
+    let _ = try app.publish()
+}
+
+pub fn AppRuntime.settings(app: AppRuntime) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let rows = playcaddy.db.list_settings(mut db) catch { _ => fail AppError.Database }
+    [(r.key.clone(), r.value_json.clone()) for r in rows]
+}
+
+/// All of them or none. Changing which copies are shown reloads the library.
+pub fn AppRuntime.save_settings(mut app: AppRuntime, entries: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
+        for entry in entries { playcaddy.db.set_setting(mut tx, entry.0, entry.1)? }
+    }) catch { _ => fail AppError.Database }
+    if entries.find_index({ e => e.0 == "library.hide_secondary_duplicates" }).is_some() { app.reload_library() }
+}
+
+/// The plugins that are really there and whose manifest is valid, by name.
+pub fn AppRuntime.plugins(app: AppRuntime) -> Vec<playcaddy.model.PluginManifest> needs { std.sys.Fs } fails { AppError } {
+    let out: Vec<playcaddy.model.PluginManifest> = []
+    let entries = std.sys.Fs.list(app.plugins_dir) catch { _ => return out }
+    for entry in entries {
+        if (try manifest_at(std.path.join(app.plugins_dir, entry.name))).ok() is .Some(manifest) && manifest.id == entry.name { out.push(manifest.clone()) }
+    }
+    out.sort_by({ a, b => a.name.ascii_lower_str().cmp(b.name.ascii_lower_str()) })
+    out
+}
+
+/// A plugin works only while its switch is on, and an external program only once he trusts it.
+priv fn plugin_allowed(app: AppRuntime, manifest: playcaddy.model.PluginManifest) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let enabled = false
+    let trusted = false
+    for entry in app.settings()? {
+        let ids = if entry.0 is "plugins.enabled_plugins" | "plugins.trusted_worker_consents" { std.json.decode<Vec<str>>(entry.1) ?? [] } else { [] }
+        if ids.contains(manifest.id) {
+            if entry.0 == "plugins.enabled_plugins" { enabled = true } else { trusted = true }
+        }
+    }
+    enabled && playcaddy.plugins.can_start(manifest, trusted)
+}
+
+/// Opens the game's own folder in Explorer. A folder is never run, and a file is refused.
+pub fn AppRuntime.open_folder(app: AppRuntime, id: i64) needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let dir = app.metadata(id)?.game.install_directory
+    let info = std.sys.Fs.lstat(dir) catch { _ => fail AppError.InvalidAction }
+    if info.kind != .Dir || !std.path.OsPath.from_str(dir).is_absolute() { fail AppError.InvalidAction }
+    app.hand_over(id, "folder", dir)?
+}
+
+/// Opens one of the game's own web links in his browser.
+pub fn AppRuntime.open_link(app: AppRuntime, id: i64, url: str) needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let known = app.metadata(id)?.links.find_index({ l => l.1 == url }).is_some()
+    if !known || has_control(url) || url.contains("\"") || url.contains(" ") { fail AppError.InvalidAction }
+    app.hand_over(id, "https", url)?
+}
+
+priv fn AppRuntime.hand_over(app: AppRuntime, id: i64, scheme: str, target: str) needs { GameHost } fails { AppError } {
+    GameHost.start(playcaddy.launch.LaunchPlan {
+        game_id: id, action_origin: "playcaddy", action_name: "Abrir", action_ordinal: 0,
+        target: .UriScheme { scheme: scheme.clone(), uri: target.clone() }, suppress_focus_steal: false,
+    })?
+}
+
+/// Puts a failed or cancelled task back in the queue, or takes a waiting one out of it.
+pub fn AppRuntime.change_job(mut app: AppRuntime, id: i64, retry: bool) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let now = std.time.wall_ns()
+    let done = if retry { playcaddy.jobs.retry_job(mut db, id, now) catch { _ => fail AppError.Jobs } }
+        else { playcaddy.jobs.cancel_job(mut db, id, now) catch { _ => fail AppError.Jobs } }
+    if !done { fail AppError.InvalidAction }
+    read_jobs(mut app, mut db)?
+}
