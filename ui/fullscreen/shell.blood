@@ -154,7 +154,8 @@ pub struct FullscreenShell {
     priv last_now_ms: u64,
     priv host_microtrailer_active: bool,
     priv suppress_gamepad_until_neutral: bool,
-    priv suppress_repeat_keys_after_blur: bool,
+    /// Directional keys that received a fresh non-repeat key-down since the last blur/exit/game-run.
+    priv keys_allowed_repeat: Vec<playcaddy.navigation.KeyCode>,
     priv intents: Vec<FullscreenIntent>,
 }
 
@@ -222,7 +223,7 @@ pub fn FullscreenShell.new(
         last_now_ms: 0u64,
         host_microtrailer_active: false,
         suppress_gamepad_until_neutral: false,
-        suppress_repeat_keys_after_blur: false,
+        keys_allowed_repeat: [],
         intents: [],
     }
     if initial_ost > 0.0 {
@@ -254,9 +255,13 @@ pub fn FullscreenShell.accepts_input(s: FullscreenShell) -> bool {
 }
 
 /// Re-activates Fullscreen mode after a prior `SwitchToDesktop` / `F11` exit.
+/// Arms gamepad neutralization and per-key repeat suppression immediately even if no input
+/// was polled while outside Fullscreen.
 pub fn FullscreenShell.enter_fullscreen(mut s: FullscreenShell, now_ms: u64) {
     s.last_now_ms = now_ms
     s.mode_active = true
+    s.suppress_gamepad_until_neutral = true
+    s.keys_allowed_repeat.clear()
     s.reconcile_microtrailer_at(.Some(now_ms))
 }
 
@@ -365,7 +370,7 @@ pub fn FullscreenShell.set_window_focused(mut s: FullscreenShell, focused: bool,
     s.window_focused = focused
     if !focused {
         s.suppress_gamepad_until_neutral = true
-        s.suppress_repeat_keys_after_blur = true
+        s.keys_allowed_repeat.clear()
     }
     let upd = s.audio.set_window_focused(focused)
     s.apply_audio_update(upd)
@@ -386,7 +391,7 @@ pub fn FullscreenShell.set_playing_game(mut s: FullscreenShell, game_id: Option<
     let running = game_id.is_some()
     if running {
         s.suppress_gamepad_until_neutral = true
-        s.suppress_repeat_keys_after_blur = true
+        s.keys_allowed_repeat.clear()
         s.purge_pending_launch_intents()
     }
     let upd = s.audio.set_game_running(running)
@@ -496,6 +501,10 @@ pub fn FullscreenShell.open_home_hub(mut s: FullscreenShell, now_ms: u64) {
     if !s.theme.layout.home_hub {
         return
     }
+    if !s.mode_active {
+        s.suppress_gamepad_until_neutral = true
+        s.keys_allowed_repeat.clear()
+    }
     s.mode_active = true
     s.cancel_microtrailer()
     s.screen = .HomeHub
@@ -508,6 +517,10 @@ pub fn FullscreenShell.open_home_hub(mut s: FullscreenShell, now_ms: u64) {
 
 pub fn FullscreenShell.open_library_strip(mut s: FullscreenShell, now_ms: u64) {
     s.last_now_ms = now_ms
+    if !s.mode_active {
+        s.suppress_gamepad_until_neutral = true
+        s.keys_allowed_repeat.clear()
+    }
     s.mode_active = true
     s.cancel_microtrailer()
     s.screen = .LibraryStrip
@@ -521,6 +534,10 @@ pub fn FullscreenShell.open_library_strip(mut s: FullscreenShell, now_ms: u64) {
 pub fn FullscreenShell.open_game_detail(mut s: FullscreenShell, game_id: i64, now_ms: u64) {
     s.last_now_ms = now_ms
     let .Some(game) = s.library.find(game_id) else { return }
+    if !s.mode_active {
+        s.suppress_gamepad_until_neutral = true
+        s.keys_allowed_repeat.clear()
+    }
     s.mode_active = true
     s.cancel_microtrailer()
     if s.screen == .HomeHub || s.screen == .LibraryStrip {
@@ -660,8 +677,9 @@ pub fn FullscreenShell.dispatch_key(
 /// Dispatches a keyboard event with explicit `is_repeat` flag:
 /// - Discrete confirm/dismiss/toggle keys (`Enter`, `Space`, `Escape`, `F11`, `Tab`, `Char`)
 ///   ALWAYS ignore OS auto-repeat (`is_repeat == true`).
-/// - After blur or gameplay, ALL auto-repeat key events are suppressed until key-up or a clean
-///   fresh key press.
+/// - Directional keys only allow auto-repeat for THAT specific key once it has received a clean
+///   non-repeat press in the current active foreground session (never un-suppressed by releasing
+///   some unrelated key).
 pub fn FullscreenShell.dispatch_key_event(
     mut s: FullscreenShell,
     key: playcaddy.navigation.KeyCode,
@@ -674,11 +692,11 @@ pub fn FullscreenShell.dispatch_key_event(
         return
     }
     if is_repeat {
-        if s.suppress_repeat_keys_after_blur || is_discrete_key(key) {
+        if is_discrete_key(key) || !s.keys_allowed_repeat.contains(key) {
             return
         }
-    } else {
-        s.suppress_repeat_keys_after_blur = false
+    } else if !is_discrete_key(key) && !s.keys_allowed_repeat.contains(key) {
+        s.keys_allowed_repeat.push(key)
     }
     // Console Fullscreen shortcut: bare `S` invokes Y-button semantics (Search/Sort / Achievements).
     if key is .Char { ch } && !mods.ctrl && !mods.alt && (ch == 115u32 || ch == 83u32) {
@@ -689,9 +707,15 @@ pub fn FullscreenShell.dispatch_key_event(
     s.dispatch_action(action, now_ms)
 }
 
-/// Notifies the shell that a key was released, clearing post-blur auto-repeat suppression.
-pub fn FullscreenShell.notify_key_up(mut s: FullscreenShell, _key: playcaddy.navigation.KeyCode) {
-    s.suppress_repeat_keys_after_blur = false
+/// Notifies the shell that `key` was released, removing ONLY `key` from the repeat-allowed set.
+pub fn FullscreenShell.notify_key_up(mut s: FullscreenShell, key: playcaddy.navigation.KeyCode) {
+    let kept: Vec<playcaddy.navigation.KeyCode> = []
+    for k in s.keys_allowed_repeat {
+        if k != key {
+            kept.push(k)
+        }
+    }
+    s.keys_allowed_repeat = move kept
 }
 
 /// Dispatches a `NavigationAction` directly, strictly gated on foreground focus and overlay guards.
@@ -723,6 +747,8 @@ pub fn FullscreenShell.dispatch_action(
         .ToggleActivityDrawer => { s.set_activity_drawer_open_at(!s.activity.is_open(), .Some(now_ms)) }
         .ToggleFullscreen => {
             s.mode_active = false
+            s.suppress_gamepad_until_neutral = true
+            s.keys_allowed_repeat.clear()
             s.cancel_microtrailer()
             s.emit_sfx(.Back)
             s.intents.push(.SwitchToDesktop)
@@ -1255,6 +1281,8 @@ priv fn FullscreenShell.activate_quick_menu_item(mut s: FullscreenShell, now_ms:
     match chosen {
         .SwitchToDesktop => {
             s.mode_active = false
+            s.suppress_gamepad_until_neutral = true
+            s.keys_allowed_repeat.clear()
             s.cancel_microtrailer()
             s.emit_sfx(.Activate)
             s.intents.push(.SwitchToDesktop)
@@ -1299,6 +1327,8 @@ priv fn FullscreenShell.activate_quick_menu_item(mut s: FullscreenShell, now_ms:
         }
         .Quit => {
             s.mode_active = false
+            s.suppress_gamepad_until_neutral = true
+            s.keys_allowed_repeat.clear()
             s.cancel_microtrailer()
             s.emit_sfx(.Back)
             s.intents.push(.Quit)
@@ -1926,6 +1956,7 @@ priv fn FullscreenShell.refresh_library_views(mut s: FullscreenShell) {
         s.home_shelf_index = 0u64
         s.home_item_index = 0u64
         s.home_shelf_scroll_px = 0.0
+        s.home_vertical_scroll_px = 0.0
         s.home_focus_on_hero = true
         s.home_focused_shelf_kind = .None
         s.home_focused_game_id = .None

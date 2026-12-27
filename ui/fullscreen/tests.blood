@@ -1694,3 +1694,125 @@ test "delta #10: combined installed+favorites uses Filtered tab and live theme d
         assert !(it is .PlaySfx { kind: .Event, .. })
     }
 }
+
+// ---------------------------------------------------------------------------
+// 12. Final Residual Regression Tests (4/4)
+// ---------------------------------------------------------------------------
+
+test "residual #1: F11 exit and enter_fullscreen arm gamepad neutralization even without background polling" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    let _ = shell.drain_intents()
+
+    // Exit Fullscreen via keyboard F11 (zero gamepad polls while exited!), then re-enter Fullscreen.
+    shell.dispatch_key(.F11, playcaddy.navigation.KeyModifiers {}, 100u64)
+    let _ = shell.drain_intents()
+    shell.enter_fullscreen(200u64)
+
+    // First gamepad sample after re-entry has A already held -> MUST NOT launch game!
+    shell.poll_gamepad(playcaddy.navigation.GamepadState { a: true }, 220u64)
+    for it in shell.drain_intents() {
+        assert !(it is .LaunchGame { .. })
+    }
+
+    // Neutral sample clears neutralization; subsequent fresh A press launches normally!
+    shell.poll_gamepad(playcaddy.navigation.GamepadState {}, 260u64)
+    tap_button(mut shell, playcaddy.navigation.GamepadState { a: true }, 320u64)
+    assert shell.drain_intents().contains(.LaunchGame { game_id: 101i64 })
+}
+
+test "residual #2: 3-copy duplicate group where middle copy omits self cycles canonically 101 -> 102 -> 103 -> 101" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let g101 = make_game(101i64, "Hades II (Steam)", "steam", true, false, 0i64, "", .None, "")
+    let g102 = make_game(102i64, "Hades II (GOG)", "gog", false, false, 0i64, "", .None, "")
+    let g103 = make_game(103i64, "Hades II (Epic)", "epic", false, false, 0i64, "", .None, "")
+    let full_group: Vec<DuplicateCopy> = [
+        DuplicateCopy { game_id: 101i64, source: "steam", store_label: "Steam", is_installed: true },
+        DuplicateCopy { game_id: 102i64, source: "gog", store_label: "GOG", is_installed: false },
+        DuplicateCopy { game_id: 103i64, source: "epic", store_label: "Epic", is_installed: false },
+    ]
+    g101.duplicate_copies = full_group.clone()
+    // Middle copy 102 deliberately omits itself!
+    g102.duplicate_copies = [
+        DuplicateCopy { game_id: 103i64, source: "epic", store_label: "Epic", is_installed: false },
+        DuplicateCopy { game_id: 101i64, source: "steam", store_label: "Steam", is_installed: true },
+    ]
+    g103.duplicate_copies = move full_group
+
+    let shell = FullscreenShell.new(
+        theme,
+        vp,
+        FullscreenLibrary.new([move g101, move g102, move g103]),
+        FullscreenLabels {},
+    )
+    shell.open_game_detail(101i64, 0u64)
+    assert shell.focused_game_id() == .Some(101i64)
+
+    tap_button(mut shell, playcaddy.navigation.GamepadState { rb: true }, 100u64)
+    assert shell.focused_game_id() == .Some(102i64)
+    let .Some(d102) = shell.game_detail_model() else {
+        assert false
+        return
+    }
+    assert d102.active_copy_index == 1u64
+
+    // Next RB MUST land on 103 (never skip 103 back to 101)!
+    tap_button(mut shell, playcaddy.navigation.GamepadState { rb: true }, 200u64)
+    assert shell.focused_game_id() == .Some(103i64)
+
+    tap_button(mut shell, playcaddy.navigation.GamepadState { rb: true }, 300u64)
+    assert shell.focused_game_id() == .Some(101i64)
+}
+
+test "residual #3: per-key repeat suppression does not let unrelated key-up re-enable a key held across blur" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let shell = FullscreenShell.new(theme, vp, sample_library(), FullscreenLabels {})
+    let _ = shell.drain_intents()
+
+    // Blur and regain focus.
+    shell.set_window_focused(false, 100u64)
+    shell.set_window_focused(true, 200u64)
+
+    // Releasing an unrelated key (Right) MUST NOT un-suppress repeat events for Down held across blur!
+    shell.notify_key_up(.Right)
+    shell.dispatch_key_event(.Down, playcaddy.navigation.KeyModifiers {}, true, 240u64)
+    assert shell.home_hub_model().focus_on_hero
+
+    // Fresh non-repeat press of Down enters shelves and enables repeat for Down ONLY!
+    shell.dispatch_key_event(.Down, playcaddy.navigation.KeyModifiers {}, false, 300u64)
+    assert !shell.home_hub_model().focus_on_hero
+    assert shell.home_hub_model().active_shelf_index == 0u64
+
+    shell.dispatch_key_event(.Down, playcaddy.navigation.KeyModifiers {}, true, 360u64)
+    assert shell.home_hub_model().active_shelf_index == 1u64
+
+    // Repeat of Up (never freshly pressed) stays suppressed!
+    shell.dispatch_key_event(.Up, playcaddy.navigation.KeyModifiers {}, true, 400u64)
+    assert shell.home_hub_model().active_shelf_index == 1u64
+}
+
+test "residual #4: home_vertical_scroll_px resets to 0.0 when library becomes empty" {
+    let theme = aniki_theme(playcaddy.theme_engine.DisplayConstraints {})
+    let vp = playcaddy.theme_engine.Viewport { width: 1920.0, height: 1080.0 }
+    let g1 = make_game(101i64, "Solo", "steam", true, true, 3600i64, "2026-03-10T10:00:00Z", .None, "")
+    let shell = FullscreenShell.new(theme, vp, FullscreenLibrary.new([move g1]), FullscreenLabels {})
+
+    // Navigate down to the 4th shelf (All Games) so vertical_scroll_offset_px > 0.
+    for step in 0..4u64 {
+        tap_button(mut shell, playcaddy.navigation.GamepadState { dpad_down: true }, 100u64 + step * 100u64)
+    }
+    assert shell.home_hub_model().vertical_scroll_offset_px > 0.0
+
+    // Hide the only game -> shelves become empty and focus resets to hero with vertical_scroll_offset_px == 0.0!
+    let hidden = make_game(101i64, "Solo", "steam", true, true, 3600i64, "2026-03-10T10:00:00Z", .None, "")
+    hidden.summary.is_hidden = true
+    shell.upsert_game(move hidden)
+    let hub = shell.home_hub_model()
+    assert hub.shelves.is_empty()
+    assert hub.focus_on_hero
+    assert hub.shelf_scroll_offset_px == 0.0
+    assert hub.vertical_scroll_offset_px == 0.0
+}
