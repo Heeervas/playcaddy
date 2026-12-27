@@ -51,13 +51,11 @@ Get-ChildItem \$out -Filter *.png -ErrorAction SilentlyContinue | Remove-Item -F
 Set-Location '$base\repo'
 \$p = Start-Process '$base\playcaddy-ui.exe' -ArgumentList '--data-dir "$data" --capture "$base\ui-shots" ${PLAYCADDY_UI_ARGS:-}' -NoNewWindow -PassThru -RedirectStandardOutput "\$out\out.txt" -RedirectStandardError "\$out\err.txt"
 \$null = \$p.Handle
-\$peak = 0; \$last = 0; \$seen = 0; \$end = (Get-Date).AddSeconds(240)
+\$peak = 0; \$last = 0; \$end = (Get-Date).AddSeconds(240)
 while (-not \$p.WaitForExit(1000)) {
   \$c = Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess=\$(\$p.Id)" -ErrorAction SilentlyContinue
   if (\$c -and \$c.WorkingSetPrivate -gt \$peak) { \$peak = \$c.WorkingSetPrivate }
   if (\$c) { \$last = \$c.WorkingSetPrivate }
-  # Same clock as the CAPTURE lines, so a jump can be matched to the scene that caused it.
-  if (\$c -and [math]::Abs(\$last - \$seen) -gt 8MB) { \$seen = \$last; Write-Output "MEM at=\$([math]::Floor([Diagnostics.Stopwatch]::GetTimestamp() / [Diagnostics.Stopwatch]::Frequency)) mb=\$([math]::Round(\$last/1MB))" }
   if ((Get-Date) -gt \$end) { \$p.Kill(); Write-Output 'CAPTURE_TIMEOUT'; break }
 }
 Get-Content "\$out\out.txt", "\$out\err.txt"
