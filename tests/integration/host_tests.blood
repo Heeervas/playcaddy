@@ -77,3 +77,117 @@ test "worker CLI streams sandboxed NDJSON without a profile or GUI and refuses a
         assert playcaddy.app.run() == 1 && std.sys.Stdio.Capture.stdout_text()?.is_empty()
     }
 }
+
+@tag("db_native")
+test "cold startup opens the frontend even when Flow cannot publish and the link is stale" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, UnexpectedWindow, Game } {
+        std.sys.Env.TestControl.set("LOCALAPPDATA", "profile")
+        std.sys.Env.TestControl.push_arg("playcaddy://launch/missing")
+        provide { DenyProjection } {
+            assert playcaddy.app.run() == 99
+        }
+        let warnings = std.sys.Stdio.Capture.stderr_text()?
+        assert warnings.contains("Projection") && warnings.contains("InvalidAction")
+    }
+}
+
+@tag("db_native")
+test "a failed startup projection is republished on the next successful pump" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Game } {
+        seed()?
+        let app = provide { DenyProjection } {
+            playcaddy.app.AppRuntime.open("profile", playcaddy.app.Startup {}, "locales")?
+        }
+        assert !std.sys.Fs.exists("profile/flow.json")?
+        app.pump()?
+        assert playcaddy.ipc.load_projection("profile/flow.json")? == app.games
+    }
+}
+
+priv layer CloseWindow: playcaddy.app.Frontend needs { std.sys.Fs, std.sys.Clock } {
+    fn run(mut app: playcaddy.app.AppRuntime, _request: playcaddy.app.Startup) -> u8 {
+        if app.theme.meta.mode == .Fullscreen { return 42 }
+        std.sys.Clock.sleep(std.time.Duration { ns: 67_000_000_000 })
+        std.sys.write_text("profile/inbox/1.uri", "fullscreen") catch { std.sys.IoError { .. } => return 3 }
+        0
+    }
+}
+
+priv layer FlakyPoll: playcaddy.app.GameHost needs { std.sys.Clock } {
+    fn start(_plan: playcaddy.launch.LaunchPlan) {}
+    fn exited() -> bool fails { playcaddy.app.AppError } {
+        let now = std.sys.Clock.now()
+        if now == 67_100_000_000 { fail playcaddy.app.AppError.Launch }
+        now >= 67_300_000_000
+    }
+}
+
+@tag("db_native")
+test "closed window survives one pump error, honors a plain reopen and commits the game once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, CloseWindow, FlakyPoll } {
+        seed()?
+        for arg in ["--data-dir", "profile", "--uri", "playcaddy://launch/7"] { std.sys.Env.TestControl.push_arg(arg) }
+        assert playcaddy.app.run() == 42
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Launch")
+        let db = playcaddy.db.Database.open_file("profile/playcaddy.sqlite")?
+        defer playcaddy.db.Database.close(move db)
+        let stats = playcaddy.sessions.game_playtime_breakdown(mut db, 7)?
+        assert stats.native_session_count == 1 && stats.native_playtime_s == 67
+    }
+}
+
+priv layer ObserveLaunch: playcaddy.app.GameHost needs { std.sys.Fs } {
+    fn start(_plan: playcaddy.launch.LaunchPlan) fails { playcaddy.app.AppError } {
+        if std.sys.Fs.exists("profile/inbox/1.uri") ?? true { fail playcaddy.app.AppError.Inbox }
+    }
+    fn exited() -> bool { false }
+}
+
+@tag("db_native")
+test "launch file is gone at spawn and a busy launch cannot fire after exit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, ObserveLaunch } {
+        seed()?
+        let app = playcaddy.app.AppRuntime.open("profile", playcaddy.app.Startup {}, "locales")?
+        std.sys.Fs.make_dir_all("profile/inbox")?
+        let path = "profile/inbox/1.uri"
+        std.sys.write_text(path, "playcaddy://launch/7")?
+        app.pump()?
+        assert app.tracker.state == .Running
+        std.sys.write_text(path, "playcaddy://launch/7")?
+        app.pump()?
+        assert !std.sys.Fs.exists(path)? && std.sys.Stdio.Capture.stderr_text()?.contains("Busy")
+        provide { Game } { app.pump()? }
+        assert app.tracker.state == .Idle
+    }
+}
+
+@tag("db_native")
+test "expired launches and otherwise valid auth callbacks are discarded but navigation still works" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Game } {
+        seed()?
+        let app = playcaddy.app.AppRuntime.open("profile", playcaddy.app.Startup {}, "locales")?
+        let nonce = "0123456789abcdefghijklm"
+        app.broker.begin(playcaddy.auth.Login { provider: "store", state: nonce.clone(), expires_at_s: 200,
+            challenge: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+            verifier: std.Redacted.new("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq") }, 0)?
+        std.sys.Fs.make_dir_all("profile/inbox")?
+        std.sys.write_text("profile/inbox/1.uri", "playcaddy://launch/7")?
+        std.sys.write_text("profile/inbox/2.uri", "playcaddy://auth/store?state=$nonce&code=x")?
+        std.sys.write_text("profile/inbox/3.uri", "playcaddy://details/7")?
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 61_000_000_000 })
+        app.pump()?
+        assert app.tracker.state == .Idle && app.exchange.is_none() && app.selection == .Some(7)
+        assert std.sys.Fs.list("profile/inbox")?.is_empty()
+    }
+}
+
+@tag("db_native")
+test "benchmark startup leaves the live instance inbox untouched" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Null, UnexpectedWindow, Game } {
+        std.sys.Fs.make_dir_all("profile/inbox")?
+        std.sys.write_text("profile/inbox/1.uri", "desktop")?
+        for arg in ["--data-dir", "profile", "--bench", "1"] { std.sys.Env.TestControl.push_arg(arg) }
+        assert playcaddy.app.run() == 99
+        assert std.sys.Fs.read_text("profile/inbox/1.uri")? == "desktop"
+    }
+}
