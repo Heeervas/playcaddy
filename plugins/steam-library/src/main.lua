@@ -12,6 +12,12 @@ local ALLOWED_MEDIA_HOSTS = {
     ["shared.akamai.steamstatic.com"] = true,
 }
 
+local ltype = type
+local lpairs = pairs
+local ltostring = tostring
+local ltonumber = tonumber
+local mfloor = math.floor
+local mhuge = math.huge
 local sbyte = string.byte
 local schar = string.char
 local sfind = string.find
@@ -104,17 +110,21 @@ local function json_encode_val(v, depth)
     if v == nil or v == JSON_NULL then
         return "null"
     end
-    local tv = type(v)
+    local tv = ltype(v)
     if tv == "boolean" then
         return v and "true" or "false"
     elseif tv == "number" then
-        if v ~= v or v == math.huge or v == -math.huge then
+        if v ~= v or v == mhuge or v == -mhuge then
             return "null"
         end
-        if math.floor(v) == v and v >= -9007199254740992 and v <= 9007199254740992 then
-            return string.format("%.0f", v)
+        if mfloor(v) == v then
+            if v >= -1000000000000 and v <= 1000000000000 then
+                return ltostring(v)
+            elseif v >= -9007199254740992 and v <= 9007199254740992 then
+                return sformat("%.0f", v)
+            end
         end
-        return tostring(v)
+        return ltostring(v)
     elseif tv == "string" then
         return json_escape_str(v)
     elseif tv == "table" then
@@ -123,24 +133,28 @@ local function json_encode_val(v, depth)
             for i = 1, #v do
                 parts[i] = json_encode_val(v[i], depth + 1)
             end
-            return "[" .. table.concat(parts, ",") .. "]"
+            return "[" .. tconcat(parts, ",") .. "]"
         else
             local keys = {}
-            for k, _ in pairs(v) do
-                if type(k) == "string" then
-                    keys[#keys + 1] = k
+            local kn = 0
+            for k, _ in lpairs(v) do
+                if ltype(k) == "string" then
+                    kn = kn + 1
+                    keys[kn] = k
                 end
             end
-            table.sort(keys)
+            if kn > 1 then tsort(keys) end
             local parts = {}
-            for i = 1, #keys do
+            local pn = 0
+            for i = 1, kn do
                 local k = keys[i]
                 local val = v[k]
                 if val ~= nil then
-                    parts[#parts + 1] = json_escape_str(k) .. ":" .. json_encode_val(val, depth + 1)
+                    pn = pn + 1
+                    parts[pn] = json_escape_str(k) .. ":" .. json_encode_val(val, depth + 1)
                 end
             end
-            return "{" .. table.concat(parts, ",") .. "}"
+            return "{" .. tconcat(parts, ",") .. "}"
         end
     end
     return "null"
@@ -175,75 +189,80 @@ local function json_parse_string(s, pos)
     if not q then
         return nil, len + 1, "unterminated string"
     end
-    if JSON_NEXT_BS < pos then
-        JSON_NEXT_BS = sfind(s, "\\", pos, true) or (len + 1)
+    local bs = JSON_NEXT_BS
+    if bs < pos then
+        bs = sfind(s, "\\", pos, true) or (len + 1)
+        JSON_NEXT_BS = bs
     end
     -- Fast path: zero backslash escapes between pos and q -> single bulk slice.
-    if q < JSON_NEXT_BS then
+    if q < bs then
         return ssub(s, pos, q - 1), q + 1, nil
     end
 
+    -- Single-pass plain-KMP chunked unescape loop (ZERO Lua patterns, ZERO pre-scans).
+    -- For \", \\, \/, next chunk starts at pos=bs+1 so the unescaped char is included with 1 write.
     local out = {}
-    while pos <= len do
-        local sp = sfind(s, '["\\%c]', pos)
-        if not sp then
-            return nil, len + 1, "unterminated string"
-        end
-        if sp > pos then
-            out[#out + 1] = ssub(s, pos, sp - 1)
-        end
-        pos = sp
-        local b = sbyte(s, pos)
-        if b == 34 then -- '"'
-            return tconcat(out), pos + 1, nil
-        elseif b == 92 then -- '\'
-            pos = pos + 1
-            if pos > len then return nil, pos, "unterminated escape" end
-            local esc = ssub(s, pos, pos)
-            if esc == '"' or esc == "\\" or esc == "/" then
-                out[#out + 1] = esc
-                pos = pos + 1
-            elseif esc == "b" then
-                out[#out + 1] = "\b"; pos = pos + 1
-            elseif esc == "f" then
-                out[#out + 1] = "\f"; pos = pos + 1
-            elseif esc == "n" then
-                out[#out + 1] = "\n"; pos = pos + 1
-            elseif esc == "r" then
-                out[#out + 1] = "\r"; pos = pos + 1
-            elseif esc == "t" then
-                out[#out + 1] = "\t"; pos = pos + 1
-            elseif esc == "u" then
-                local hex = ssub(s, pos + 1, pos + 4)
-                if #hex < 4 or not smatch(hex, "^%x%x%x%x$") then
-                    return nil, pos, "invalid unicode escape"
-                end
-                local cp = tonumber(hex, 16)
-                pos = pos + 5
-                -- Handle UTF-16 surrogate pairs
-                if cp >= 0xD800 and cp <= 0xDBFF and ssub(s, pos, pos + 1) == "\\u" then
-                    local hex2 = ssub(s, pos + 2, pos + 5)
-                    if #hex2 == 4 and smatch(hex2, "^%x%x%x%x$") then
-                        local low = tonumber(hex2, 16)
-                        if low >= 0xDC00 and low <= 0xDFFF then
-                            cp = 0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)
-                            pos = pos + 6
-                        end
+    local n = 0
+    if bs > len then bs = nil end
+    while bs and bs < q do
+        n = n + 1
+        out[n] = ssub(s, pos, bs - 1)
+        pos = bs + 1
+        local eb = sbyte(s, pos)
+        if eb == 34 then -- '"' (dominant escape in broker-wrapped HTTP JSON)
+            if q == pos then
+                q = sfind(s, '"', pos + 1, true)
+                if not q then return nil, len + 1, "unterminated string" end
+            end
+            bs = sfind(s, "\\", pos + 1, true)
+        elseif eb == 92 or eb == 47 then -- '\\' or '\/'
+            bs = sfind(s, "\\", pos + 1, true)
+        elseif eb == 110 then -- 'n'
+            n = n + 1; out[n] = "\n"; pos = pos + 1
+            bs = sfind(s, "\\", pos, true)
+        elseif eb == 114 then -- 'r'
+            n = n + 1; out[n] = "\r"; pos = pos + 1
+            bs = sfind(s, "\\", pos, true)
+        elseif eb == 116 then -- 't'
+            n = n + 1; out[n] = "\t"; pos = pos + 1
+            bs = sfind(s, "\\", pos, true)
+        elseif eb == 98 then -- 'b'
+            n = n + 1; out[n] = "\b"; pos = pos + 1
+            bs = sfind(s, "\\", pos, true)
+        elseif eb == 102 then -- 'f'
+            n = n + 1; out[n] = "\f"; pos = pos + 1
+            bs = sfind(s, "\\", pos, true)
+        elseif eb == 117 then -- 'u'
+            local hex = ssub(s, pos + 1, pos + 4)
+            if #hex < 4 or not smatch(hex, "^%x%x%x%x$") then
+                return nil, pos, "invalid unicode escape"
+            end
+            local cp = ltonumber(hex, 16)
+            pos = pos + 5
+            if cp >= 0xD800 and cp <= 0xDBFF and ssub(s, pos, pos + 1) == "\\u" then
+                local hex2 = ssub(s, pos + 2, pos + 5)
+                if #hex2 == 4 and smatch(hex2, "^%x%x%x%x$") then
+                    local low = ltonumber(hex2, 16)
+                    if low >= 0xDC00 and low <= 0xDFFF then
+                        cp = 0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)
+                        pos = pos + 6
                     end
                 end
-                out[#out + 1] = codepoint_to_utf8(cp)
-            else
-                return nil, pos, "invalid escape char"
             end
-        elseif b < 32 then
-            return nil, pos, "unescaped control char"
+            n = n + 1; out[n] = codepoint_to_utf8(cp)
+            bs = sfind(s, "\\", pos, true)
+        elseif not eb then
+            return nil, pos, "unterminated escape"
         else
-            -- 0x7F (DEL) is permitted inside JSON strings
-            out[#out + 1] = ssub(s, pos, pos)
-            pos = pos + 1
+            return nil, pos, "invalid escape char"
         end
     end
-    return nil, pos, "unterminated string"
+    if q > pos then
+        n = n + 1
+        out[n] = ssub(s, pos, q - 1)
+    end
+    JSON_NEXT_BS = bs or (len + 1)
+    return tconcat(out), q + 1, nil
 end
 
 local json_parse_value
@@ -484,16 +503,48 @@ end
 
 --- Deterministic dual 32-bit digest (16 lowercase hex chars) for collision-free idempotency keys.
 local function stable_hash_hex(s)
-    s = tostring(s or "")
+    s = ltostring(s or "")
     local h1 = 5381
     local h2 = 2166136261
     local len = #s
-    for i = 1, len do
-        local b = string.byte(s, i)
-        h1 = (h1 * 33 + b) % 4294967296
-        h2 = ((h2 * 16777619) + b + i) % 4294967296
+    local i = 1
+    while i <= len do
+        local j = i + 7
+        if j > len then j = len end
+        local b1, b2, b3, b4, b5, b6, b7, b8 = sbyte(s, i, j)
+        h1 = (h1 * 33 + b1) % 4294967296
+        h2 = (h2 * 16777619 + b1 + i) % 4294967296
+        if b2 then
+            h1 = (h1 * 33 + b2) % 4294967296
+            h2 = (h2 * 16777619 + b2 + i + 1) % 4294967296
+            if b3 then
+                h1 = (h1 * 33 + b3) % 4294967296
+                h2 = (h2 * 16777619 + b3 + i + 2) % 4294967296
+                if b4 then
+                    h1 = (h1 * 33 + b4) % 4294967296
+                    h2 = (h2 * 16777619 + b4 + i + 3) % 4294967296
+                    if b5 then
+                        h1 = (h1 * 33 + b5) % 4294967296
+                        h2 = (h2 * 16777619 + b5 + i + 4) % 4294967296
+                        if b6 then
+                            h1 = (h1 * 33 + b6) % 4294967296
+                            h2 = (h2 * 16777619 + b6 + i + 5) % 4294967296
+                            if b7 then
+                                h1 = (h1 * 33 + b7) % 4294967296
+                                h2 = (h2 * 16777619 + b7 + i + 6) % 4294967296
+                                if b8 then
+                                    h1 = (h1 * 33 + b8) % 4294967296
+                                    h2 = (h2 * 16777619 + b8 + i + 7) % 4294967296
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        i = j + 1
     end
-    return string.format("%08x%08x", h1, h2)
+    return sformat("%08x%08x", h1, h2)
 end
 
 local function is_allowed_media_https_url(url)
@@ -543,23 +594,26 @@ local function join_path(base, rel)
     return base .. sep .. clean_rel
 end
 
-local function broker_call(method, params_tbl)
-    if type(host_call) ~= "function" then
+local function broker_call_raw(method, encoded_json)
+    if ltype(host_call) ~= "function" then
         return nil, "HOST_CALL_UNAVAILABLE"
     end
-    local encoded = json_encode(params_tbl or {})
-    local ok, raw = pcall(host_call, method, encoded)
+    local ok, raw = pcall(host_call, method, encoded_json)
     if not ok then
-        return nil, tostring(raw)
+        return nil, ltostring(raw)
     end
-    if raw == nil or raw == "" or raw == "null" then
-        return {}, nil
+    if raw == nil or raw == "" or raw == "null" or raw == '{"ok":true}' then
+        return { ok = true }, nil
     end
     local decoded, err = json_decode(raw)
     if err then
         return nil, "invalid broker response: " .. err
     end
     return decoded or {}, nil
+end
+
+local function broker_call(method, params_tbl)
+    return broker_call_raw(method, json_encode(params_tbl or {}))
 end
 
 local function report_progress(job_id, current, total, status, message)
@@ -965,10 +1019,11 @@ end
 
 local function build_game_proposal(merged)
     local appid = merged.appid
-    local fp = compute_fingerprint(merged)
+    local fp_raw = compute_fingerprint(merged)
+    local fp = stable_hash_hex(fp_raw)
     local preserve_local = merged.preserve_local_install_state == true
     local proposal = {
-        idempotency_key = "steam-library:game:" .. appid .. ":" .. stable_hash_hex(fp),
+        idempotency_key = "steam-library:game:" .. appid .. ":" .. fp,
         plugin_id = PLUGIN_ID,
         source = "steam",
         store_game_id = appid,
@@ -1079,14 +1134,11 @@ local function collect_local_games(params, cfg, warnings)
             op = "read_file",
             path = vdf_path,
         })
-        if err then
+        if err or type(res) ~= "table" or res.ok == false or res.error ~= nil or type(res.content) ~= "string" then
             had_local_error = true
-            warnings[#warnings + 1] = "libraryfolders.vdf read failed: " .. err
-        elseif type(res) == "table" and type(res.content) == "string" then
-            vdf_text = res.content
+            warnings[#warnings + 1] = "libraryfolders.vdf read failed: " .. tostring(err or (type(res) == "table" and res.error) or "empty content")
         else
-            had_local_error = true
-            warnings[#warnings + 1] = "libraryfolders.vdf returned empty content"
+            vdf_text = res.content
         end
     end
 
@@ -1147,10 +1199,10 @@ local function collect_local_games(params, cfg, warnings)
                 op = "list_dir",
                 path = steamapps_dir,
             })
-            if derr then
+            if derr or type(dir_res) ~= "table" or dir_res.ok == false or dir_res.error ~= nil or type(dir_res.entries) ~= "table" then
                 had_local_error = true
-                warnings[#warnings + 1] = "steamapps list_dir failed: " .. derr
-            elseif type(dir_res) == "table" and type(dir_res.entries) == "table" then
+                warnings[#warnings + 1] = "steamapps list_dir failed: " .. tostring(derr or (type(dir_res) == "table" and dir_res.error) or "invalid entries")
+            else
                 had_local_source = true
                 for j = 1, #dir_res.entries do
                     local fname = tostring(dir_res.entries[j])
@@ -1178,10 +1230,10 @@ local function collect_local_games(params, cfg, warnings)
                     op = "read_file",
                     path = acf_path,
                 })
-                if rerr then
+                if rerr or type(res) ~= "table" or res.ok == false or res.error ~= nil or type(res.content) ~= "string" then
                     had_local_error = true
-                    warnings[#warnings + 1] = "appmanifest_" .. appid .. ".acf read failed: " .. rerr
-                elseif type(res) == "table" and type(res.content) == "string" then
+                    warnings[#warnings + 1] = "appmanifest_" .. appid .. ".acf read failed: " .. tostring(rerr or (type(res) == "table" and res.error) or "empty content")
+                else
                     local parsed, perr = parse_appmanifest_acf(res.content, folder.path)
                     if perr then
                         had_local_error = true
@@ -1189,9 +1241,6 @@ local function collect_local_games(params, cfg, warnings)
                     else
                         by_appid[parsed.appid] = parsed
                     end
-                else
-                    had_local_error = true
-                    warnings[#warnings + 1] = "appmanifest_" .. appid .. ".acf returned empty content"
                 end
             end
         end
@@ -1248,6 +1297,81 @@ local function collect_web_games(params, cfg, warnings)
     end
 
     return by_appid
+end
+
+local function encode_game_proposal_json(merged, fp)
+    local appid = merged.appid
+    local preserve_local = merged.preserve_local_install_state == true
+    local parts = {
+        '{"actions":[{"action_type":"url","arguments":"","is_play_action":true,"name":"Play on Steam","ordinal":0,"path":"steam://run/',
+        appid,
+        '","working_dir":""}],"idempotency_key":"steam-library:game:',
+        appid,
+        ":",
+        fp,
+    }
+    local n = 6
+    if not preserve_local then
+        n = n + 1; parts[n] = '","install_directory":'
+        n = n + 1; parts[n] = json_escape_str(merged.install_directory or "")
+        if merged.install_size ~= nil then
+            n = n + 1; parts[n] = ',"install_size":'
+            n = n + 1; parts[n] = sformat("%.0f", merged.install_size)
+        end
+        n = n + 1; parts[n] = ',"is_installed":'
+        n = n + 1; parts[n] = merged.is_installed and "true" or "false"
+        if merged.last_updated ~= nil then
+            n = n + 1; parts[n] = ',"last_updated":'
+            n = n + 1; parts[n] = sformat("%.0f", merged.last_updated)
+        end
+    else
+        n = n + 1; parts[n] = '"'
+    end
+    if merged.last_activity_unix ~= nil then
+        n = n + 1; parts[n] = ',"last_activity_unix":'
+        n = n + 1; parts[n] = sformat("%.0f", merged.last_activity_unix)
+    end
+    n = n + 1; parts[n] = ',"links":[{"name":"Steam Store","url":"https://store.steampowered.com/app/'
+    n = n + 1; parts[n] = appid
+    n = n + 1; parts[n] = '/"}],"name":'
+    n = n + 1; parts[n] = json_escape_str(merged.name or ("Steam App " .. appid))
+    if merged.playtime_baseline_s ~= nil then
+        n = n + 1; parts[n] = ',"playtime_baseline_s":'
+        n = n + 1; parts[n] = sformat("%.0f", merged.playtime_baseline_s)
+    end
+    n = n + 1; parts[n] = ',"playtime_merge_policy":"baseline_only_preserve_native","plugin_id":"steam-library","preserve_local_install_state":'
+    n = n + 1; parts[n] = preserve_local and "true" or "false"
+    n = n + 1; parts[n] = ',"source":"steam","store_game_id":"'
+    n = n + 1; parts[n] = appid
+    n = n + 1; parts[n] = '"}'
+    return tconcat(parts)
+end
+
+local function encode_kv_fingerprints_json(fp_map, digest)
+    local keys = {}
+    local kn = 0
+    for k, _ in lpairs(fp_map) do
+        kn = kn + 1
+        keys[kn] = ltostring(k)
+    end
+    if kn > 1 then tsort(keys) end
+    local parts = {
+        '{"idempotency_key":"steam-library:kv:sync_fingerprints:',
+        digest,
+        '","key":"sync_fingerprints","plugin_id":"steam-library","value":{',
+    }
+    local n = 3
+    for i = 1, kn do
+        local k = keys[i]
+        if i > 1 then n = n + 1; parts[n] = "," end
+        n = n + 1; parts[n] = '"'
+        n = n + 1; parts[n] = k
+        n = n + 1; parts[n] = '":"'
+        n = n + 1; parts[n] = ltostring(fp_map[k])
+        n = n + 1; parts[n] = '"'
+    end
+    n = n + 1; parts[n] = "}}"
+    return tconcat(parts)
 end
 
 local function hash_fingerprint_map(fp_map)
@@ -1348,26 +1472,29 @@ local function run_sync(params)
             last_activity_unix = web and web.last_activity_unix or nil,
         }
 
-        local proposal, fp = build_game_proposal(merged)
+        local fp = stable_hash_hex(compute_fingerprint(merged))
         if not cfg.force and prev_fp[appid] == fp then
             skipped_unchanged = skipped_unchanged + 1
         else
-            local _, perr = broker_call("games.propose", proposal)
-            if perr then
-                errors[#errors + 1] = "games.propose failed for appid " .. appid .. ": " .. perr
+            local pres, perr = broker_call_raw("games.propose", encode_game_proposal_json(merged, fp))
+            local struct_err = (not perr and ltype(pres) == "table" and (pres.ok == false or pres.error ~= nil))
+                and ltostring(pres.error or "games.propose rejected") or nil
+            if perr or struct_err then
+                errors[#errors + 1] = "games.propose failed for appid " .. appid .. ": " .. (perr or struct_err)
             else
                 proposed = proposed + 1
                 next_fp[appid] = fp
             end
         end
 
-        if i == total or i % 25 == 0 then
-            report_progress("steam.sync", i, total, "running", "Synced " .. tostring(i) .. "/" .. tostring(total) .. " Steam titles")
+        if i == total or i % 50 == 0 then
+            report_progress("steam.sync", i, total, "running", "Synced " .. ltostring(i) .. "/" .. ltostring(total) .. " Steam titles")
         end
     end
 
     if proposed > 0 then
-        save_kv_json("sync_fingerprints", next_fp, hash_fingerprint_map(next_fp))
+        local digest = hash_fingerprint_map(next_fp)
+        broker_call_raw("kv.set", encode_kv_fingerprints_json(next_fp, digest))
     end
 
     local summary = {
@@ -1463,7 +1590,8 @@ function metadata_resolve(params_json)
 
     local imported_media = json_array({})
     local warnings = json_array({})
-    if params.import_media == true and params.game_id ~= nil then
+    local target_game = trim(tostring(params.game_id or params.external_id or ""))
+    if params.import_media == true and target_game ~= "" then
         local candidates = {
             { role = "background", url = meta.background },
         }
@@ -1473,17 +1601,20 @@ function metadata_resolve(params_json)
                 if not is_allowed_media_https_url(c.url) then
                     warnings[#warnings + 1] = "rejected undeclared media URL for " .. c.role
                 else
-                    local _, merr = broker_call("media.import", {
-                        idempotency_key = "steam-library:media:" .. appid .. ":" .. c.role .. ":" .. stable_hash_hex(c.url),
+                    local mres, merr = broker_call("media.import", {
+                        idempotency_key = "steam-library:media:" .. target_game .. ":" .. appid .. ":" .. c.role .. ":" .. stable_hash_hex(c.url),
                         plugin_id = PLUGIN_ID,
                         game_id = params.game_id,
+                        external_id = params.external_id,
                         role = c.role,
                         source = "steam",
                         url = c.url,
                         replace_policy = "atomic_new_file",
                     })
-                    if merr then
-                        warnings[#warnings + 1] = "media.import(" .. c.role .. ") failed: " .. merr
+                    local struct_err = (not merr and type(mres) == "table" and (mres.ok == false or mres.error ~= nil))
+                        and tostring(mres.error or "media.import rejected") or nil
+                    if merr or struct_err then
+                        warnings[#warnings + 1] = "media.import(" .. c.role .. ") failed: " .. (merr or struct_err)
                     else
                         imported_media[#imported_media + 1] = c.role
                     end
@@ -1499,6 +1630,24 @@ function metadata_resolve(params_json)
         imported_media = imported_media,
         warnings = warnings,
     })
+end
+
+local function next_persisted_launch_token(params)
+    local req_id = trim(tostring(params.request_id or params.correlation_id or ""))
+    if req_id ~= "" then
+        return req_id
+    end
+    local persisted = tonumber(load_kv_json("launch_seq")) or 0
+    local cur = STATE.launch_seq
+    if persisted > cur then cur = persisted end
+    local next_seq = mfloor(cur) + 1
+    STATE.launch_seq = next_seq
+    save_kv_json("launch_seq", next_seq, "seq-" .. tostring(next_seq))
+    local ts = trim(tostring(params.timestamp or params.nonce or ""))
+    if ts ~= "" then
+        return "seq-" .. tostring(next_seq) .. ":" .. ts
+    end
+    return "seq-" .. tostring(next_seq)
 end
 
 function action_invoke(params_json)
@@ -1521,13 +1670,9 @@ function action_invoke(params_json)
         local uri = action == "steam.open_store"
             and ("steam://store/" .. appid)
             or ("steam://validate/" .. appid)
-        local req_id = trim(tostring(params.request_id or params.correlation_id or ""))
-        if req_id == "" then
-            STATE.launch_seq = STATE.launch_seq + 1
-            req_id = "seq-" .. tostring(STATE.launch_seq)
-        end
+        local req_token = next_persisted_launch_token(params)
         local _, lerr = broker_call("launch.request", {
-            idempotency_key = "steam-library:action:" .. action .. ":" .. appid .. ":" .. stable_hash_hex(req_id),
+            idempotency_key = "steam-library:action:" .. action .. ":" .. appid .. ":" .. stable_hash_hex(req_token),
             plugin_id = PLUGIN_ID,
             action_type = "url",
             path = uri,
@@ -1568,33 +1713,40 @@ local function format_bytes_gb(bytes)
     return tostring(math.floor(bytes)) .. " B"
 end
 
---- Require explicit Steam store provenance; never treat arbitrary numeric store IDs
---- from GOG/Epic/IGDB/etc. as Steam AppIDs.
+local function is_steam_source_id(val)
+    return val == "steam" or val == PLUGIN_ID
+end
+
+--- Require explicit Steam store provenance ("steam" or "steam-library"); never treat
+--- arbitrary numeric store IDs from GOG/Epic/IGDB/etc. as Steam AppIDs, and reject
+--- non-empty non-Steam sources[] even if a stray steam_appid field is present.
 local function resolve_steam_provenance(game)
     if type(game) ~= "table" then return false, "" end
     local src = string.lower(trim(tostring(game.primary_source or game.source or "")))
     local pid = string.lower(trim(tostring(game.plugin_id or "")))
 
-    if src == "steam" or pid == PLUGIN_ID then
-        local candidate = trim(tostring(game.steam_appid or game.store_game_id or game.appid or ""))
-        return true, is_digits(candidate) and candidate or ""
-    end
-
-    if type(game.sources) == "table" then
+    -- If game.sources is non-empty, require an explicit Steam source entry inside it.
+    if type(game.sources) == "table" and #game.sources > 0 then
         for i = 1, #game.sources do
             local entry = game.sources[i]
             if type(entry) == "table" then
                 local esrc = string.lower(trim(tostring(entry.source or entry.provider or "")))
                 local epid = string.lower(trim(tostring(entry.plugin_id or "")))
-                if esrc == "steam" or epid == PLUGIN_ID then
+                if is_steam_source_id(esrc) or is_steam_source_id(epid) then
                     local candidate = trim(tostring(entry.store_game_id or entry.appid or ""))
                     return true, is_digits(candidate) and candidate or ""
                 end
             end
         end
+        return false, ""
     end
 
-    -- Allow explicit steam_appid field only when no conflicting non-Steam source is declared
+    if is_steam_source_id(src) or is_steam_source_id(pid) then
+        local candidate = trim(tostring(game.steam_appid or game.store_game_id or game.appid or ""))
+        return true, is_digits(candidate) and candidate or ""
+    end
+
+    -- Allow explicit steam_appid only when no conflicting non-Steam source is declared
     local explicit_steam_id = trim(tostring(game.steam_appid or ""))
     if src == "" and pid == "" and is_digits(explicit_steam_id) then
         return true, explicit_steam_id

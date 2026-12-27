@@ -10,6 +10,12 @@ local ALLOWED_HOSTS = {
     ["cdn2.steamgriddb.com"] = true,
 }
 
+local ltype = type
+local lpairs = pairs
+local ltostring = tostring
+local ltonumber = tonumber
+local mfloor = math.floor
+local mhuge = math.huge
 local sbyte = string.byte
 local schar = string.char
 local sfind = string.find
@@ -101,17 +107,21 @@ local function json_encode_val(v, depth)
     if v == nil or v == JSON_NULL then
         return "null"
     end
-    local tv = type(v)
+    local tv = ltype(v)
     if tv == "boolean" then
         return v and "true" or "false"
     elseif tv == "number" then
-        if v ~= v or v == math.huge or v == -math.huge then
+        if v ~= v or v == mhuge or v == -mhuge then
             return "null"
         end
-        if math.floor(v) == v and v >= -9007199254740992 and v <= 9007199254740992 then
-            return string.format("%.0f", v)
+        if mfloor(v) == v then
+            if v >= -1000000000000 and v <= 1000000000000 then
+                return ltostring(v)
+            elseif v >= -9007199254740992 and v <= 9007199254740992 then
+                return sformat("%.0f", v)
+            end
         end
-        return tostring(v)
+        return ltostring(v)
     elseif tv == "string" then
         return json_escape_str(v)
     elseif tv == "table" then
@@ -120,24 +130,28 @@ local function json_encode_val(v, depth)
             for i = 1, #v do
                 parts[i] = json_encode_val(v[i], depth + 1)
             end
-            return "[" .. table.concat(parts, ",") .. "]"
+            return "[" .. tconcat(parts, ",") .. "]"
         else
             local keys = {}
-            for k, _ in pairs(v) do
-                if type(k) == "string" then
-                    keys[#keys + 1] = k
+            local kn = 0
+            for k, _ in lpairs(v) do
+                if ltype(k) == "string" then
+                    kn = kn + 1
+                    keys[kn] = k
                 end
             end
-            table.sort(keys)
+            if kn > 1 then tsort(keys) end
             local parts = {}
-            for i = 1, #keys do
+            local pn = 0
+            for i = 1, kn do
                 local k = keys[i]
                 local val = v[k]
                 if val ~= nil then
-                    parts[#parts + 1] = json_escape_str(k) .. ":" .. json_encode_val(val, depth + 1)
+                    pn = pn + 1
+                    parts[pn] = json_escape_str(k) .. ":" .. json_encode_val(val, depth + 1)
                 end
             end
-            return "{" .. table.concat(parts, ",") .. "}"
+            return "{" .. tconcat(parts, ",") .. "}"
         end
     end
     return "null"
@@ -171,72 +185,80 @@ local function json_parse_string(s, pos)
     if not q then
         return nil, len + 1, "unterminated string"
     end
-    if JSON_NEXT_BS < pos then
-        JSON_NEXT_BS = sfind(s, "\\", pos, true) or (len + 1)
+    local bs = JSON_NEXT_BS
+    if bs < pos then
+        bs = sfind(s, "\\", pos, true) or (len + 1)
+        JSON_NEXT_BS = bs
     end
     -- Fast path: zero backslash escapes between pos and q -> single bulk slice.
-    if q < JSON_NEXT_BS then
+    if q < bs then
         return ssub(s, pos, q - 1), q + 1, nil
     end
 
+    -- Single-pass plain-KMP chunked unescape loop (ZERO Lua patterns, ZERO pre-scans).
+    -- For \", \\, \/, next chunk starts at pos=bs+1 so the unescaped char is included with 1 write.
     local out = {}
-    while pos <= len do
-        local sp = sfind(s, '["\\%c]', pos)
-        if not sp then
-            return nil, len + 1, "unterminated string"
-        end
-        if sp > pos then
-            out[#out + 1] = ssub(s, pos, sp - 1)
-        end
-        pos = sp
-        local b = sbyte(s, pos)
-        if b == 34 then
-            return tconcat(out), pos + 1, nil
-        elseif b == 92 then
-            pos = pos + 1
-            if pos > len then return nil, pos, "unterminated escape" end
-            local esc = ssub(s, pos, pos)
-            if esc == '"' or esc == "\\" or esc == "/" then
-                out[#out + 1] = esc; pos = pos + 1
-            elseif esc == "b" then
-                out[#out + 1] = "\b"; pos = pos + 1
-            elseif esc == "f" then
-                out[#out + 1] = "\f"; pos = pos + 1
-            elseif esc == "n" then
-                out[#out + 1] = "\n"; pos = pos + 1
-            elseif esc == "r" then
-                out[#out + 1] = "\r"; pos = pos + 1
-            elseif esc == "t" then
-                out[#out + 1] = "\t"; pos = pos + 1
-            elseif esc == "u" then
-                local hex = ssub(s, pos + 1, pos + 4)
-                if #hex < 4 or not smatch(hex, "^%x%x%x%x$") then
-                    return nil, pos, "invalid unicode escape"
-                end
-                local cp = tonumber(hex, 16)
-                pos = pos + 5
-                if cp >= 0xD800 and cp <= 0xDBFF and ssub(s, pos, pos + 1) == "\\u" then
-                    local hex2 = ssub(s, pos + 2, pos + 5)
-                    if #hex2 == 4 and smatch(hex2, "^%x%x%x%x$") then
-                        local low = tonumber(hex2, 16)
-                        if low >= 0xDC00 and low <= 0xDFFF then
-                            cp = 0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)
-                            pos = pos + 6
-                        end
+    local n = 0
+    if bs > len then bs = nil end
+    while bs and bs < q do
+        n = n + 1
+        out[n] = ssub(s, pos, bs - 1)
+        pos = bs + 1
+        local eb = sbyte(s, pos)
+        if eb == 34 then -- '"' (dominant escape in broker-wrapped HTTP JSON)
+            if q == pos then
+                q = sfind(s, '"', pos + 1, true)
+                if not q then return nil, len + 1, "unterminated string" end
+            end
+            bs = sfind(s, "\\", pos + 1, true)
+        elseif eb == 92 or eb == 47 then -- '\\' or '\/'
+            bs = sfind(s, "\\", pos + 1, true)
+        elseif eb == 110 then -- 'n'
+            n = n + 1; out[n] = "\n"; pos = pos + 1
+            bs = sfind(s, "\\", pos, true)
+        elseif eb == 114 then -- 'r'
+            n = n + 1; out[n] = "\r"; pos = pos + 1
+            bs = sfind(s, "\\", pos, true)
+        elseif eb == 116 then -- 't'
+            n = n + 1; out[n] = "\t"; pos = pos + 1
+            bs = sfind(s, "\\", pos, true)
+        elseif eb == 98 then -- 'b'
+            n = n + 1; out[n] = "\b"; pos = pos + 1
+            bs = sfind(s, "\\", pos, true)
+        elseif eb == 102 then -- 'f'
+            n = n + 1; out[n] = "\f"; pos = pos + 1
+            bs = sfind(s, "\\", pos, true)
+        elseif eb == 117 then -- 'u'
+            local hex = ssub(s, pos + 1, pos + 4)
+            if #hex < 4 or not smatch(hex, "^%x%x%x%x$") then
+                return nil, pos, "invalid unicode escape"
+            end
+            local cp = ltonumber(hex, 16)
+            pos = pos + 5
+            if cp >= 0xD800 and cp <= 0xDBFF and ssub(s, pos, pos + 1) == "\\u" then
+                local hex2 = ssub(s, pos + 2, pos + 5)
+                if #hex2 == 4 and smatch(hex2, "^%x%x%x%x$") then
+                    local low = ltonumber(hex2, 16)
+                    if low >= 0xDC00 and low <= 0xDFFF then
+                        cp = 0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)
+                        pos = pos + 6
                     end
                 end
-                out[#out + 1] = codepoint_to_utf8(cp)
-            else
-                return nil, pos, "invalid escape char"
             end
-        elseif b < 32 then
-            return nil, pos, "unescaped control char"
+            n = n + 1; out[n] = codepoint_to_utf8(cp)
+            bs = sfind(s, "\\", pos, true)
+        elseif not eb then
+            return nil, pos, "unterminated escape"
         else
-            out[#out + 1] = ssub(s, pos, pos)
-            pos = pos + 1
+            return nil, pos, "invalid escape char"
         end
     end
-    return nil, pos, "unterminated string"
+    if q > pos then
+        n = n + 1
+        out[n] = ssub(s, pos, q - 1)
+    end
+    JSON_NEXT_BS = bs or (len + 1)
+    return tconcat(out), q + 1, nil
 end
 
 local json_parse_value
@@ -786,7 +808,7 @@ end
 
 local function resolve_sgdb_game(game, api_key)
     local steam_appid = trim(tostring(game.steam_appid or ""))
-    if steam_appid == "" and (game.source == "steam" or game.primary_source == "steam") then
+    if steam_appid == "" and (game.source == "steam" or game.primary_source == "steam" or game.primary_source == "steam-library") then
         steam_appid = trim(tostring(game.store_game_id or ""))
     end
 
@@ -794,26 +816,26 @@ local function resolve_sgdb_game(game, api_key)
     if is_digits(steam_appid) then
         local doc, err = sgdb_get("/games/steam/" .. steam_appid, api_key)
         if err then
-            return nil, "steam_lookup", err
+            return nil, "failed", err
         end
         if doc and doc.success == true and type(doc.data) == "table" and tonumber(doc.data.id) ~= nil then
             return {
                 id = math.floor(tonumber(doc.data.id)),
                 name = tostring(doc.data.name or game.name or ""),
                 matched_by = "steam_appid",
-            }, "steam_appid", nil
+            }, "ok", nil
         end
     end
 
     -- 2. Fallback to title autocomplete search with strict RFC 3986 URL encoding
     local title = trim(tostring(game.name or game.title or ""))
     if title == "" then
-        return nil, "none", "missing steam_appid and game name"
+        return nil, "not_found", "missing steam_appid and game name"
     end
     local encoded_query = url_encode(title)
     local doc, err = sgdb_get("/search/autocomplete/" .. encoded_query, api_key)
     if err then
-        return nil, "title_search", err
+        return nil, "failed", err
     end
     if doc and doc.success == true and type(doc.data) == "table" then
         local matched = pick_autocomplete_match(doc.data, title)
@@ -822,11 +844,11 @@ local function resolve_sgdb_game(game, api_key)
                 id = math.floor(tonumber(matched.id)),
                 name = tostring(matched.name or title),
                 matched_by = "title_search",
-            }, "title_search", nil
+            }, "ok", nil
         end
     end
 
-    return nil, "title_search", "game not found on SteamGridDB"
+    return nil, "not_found", "game not found on SteamGridDB"
 end
 
 -- ============================================================================
@@ -842,9 +864,9 @@ local STATE = {
 }
 
 local function resolve_api_key(params)
-    -- Always refresh persisted config so disabling allow_nsfw in kv takes effect cleanly.
+    -- Always refresh persisted config; omitting allow_nsfw restores the safe default (false).
     local cfg = load_kv("config")
-    if type(cfg) == "table" and cfg.allow_nsfw ~= nil then
+    if type(cfg) == "table" then
         STATE.allow_nsfw = (cfg.allow_nsfw == true)
     end
     if type(params.api_key) == "string" and trim(params.api_key) ~= "" then
@@ -912,12 +934,14 @@ local function fetch_artwork_for_game(params)
     local apply = params.apply ~= false
 
     report_progress(job_id, 1, 5, "running", "Resolving game on SteamGridDB")
-    local sgdb_game, _, rerr = resolve_sgdb_game(game, api_key)
+    local sgdb_game, lookup_status, rerr = resolve_sgdb_game(game, api_key)
     if not sgdb_game then
-        report_progress(job_id, 5, 5, "failed", "SteamGridDB lookup failed: " .. tostring(rerr), "LOOKUP_FAILED")
+        local out_status = (lookup_status == "not_found") and "not_found" or "failed"
+        local err_code = (lookup_status == "not_found") and "NOT_FOUND" or "LOOKUP_FAILED"
+        report_progress(job_id, 5, 5, "failed", "SteamGridDB lookup failed: " .. tostring(rerr), err_code)
         return {
             ok = false,
-            status = "not_found",
+            status = out_status,
             error = tostring(rerr),
             imported = json_array({}),
         }
@@ -1017,7 +1041,7 @@ local function fetch_artwork_for_game(params)
             if asset and is_allowed_https_url(asset.url) then
                 import_attempts = import_attempts + 1
                 local asset_id = tostring(asset.id or "0")
-                local _, merr = broker_call("media.import", {
+                local mres, merr = broker_call("media.import", {
                     idempotency_key = "steamgriddb:media:" .. game_key .. ":" .. role .. ":" .. asset_id,
                     plugin_id = PLUGIN_ID,
                     game_id = params.game_id or game.id,
@@ -1031,10 +1055,13 @@ local function fetch_artwork_for_game(params)
                     height = tonumber(asset.height),
                     replace_policy = "atomic_new_file",
                 })
-                if merr then
+                local struct_err = (not merr and type(mres) == "table" and (mres.ok == false or mres.error ~= nil))
+                    and tostring(mres.error or "media.import rejected") or nil
+                if merr or struct_err then
                     import_failures = import_failures + 1
-                    errors[#errors + 1] = "media.import(" .. role .. ") failed: " .. merr
-                    warnings[#warnings + 1] = "media.import(" .. role .. ") failed: " .. merr
+                    local reason = merr or struct_err
+                    errors[#errors + 1] = "media.import(" .. role .. ") failed: " .. reason
+                    warnings[#warnings + 1] = "media.import(" .. role .. ") failed: " .. reason
                 else
                     imported[#imported + 1] = {
                         role = role,
@@ -1155,6 +1182,7 @@ function job_run(params_json)
     elseif kind == "steamgriddb.fetch_batch" and type(params.games) == "table" then
         local results = json_array({})
         local succeeded_count = 0
+        local partial_count = 0
         local failed_count = 0
         for i = 1, #params.games do
             if STATE.cancelled then break end
@@ -1170,20 +1198,30 @@ function job_run(params_json)
                 }
                 local res = fetch_artwork_for_game(sub)
                 results[#results + 1] = res
-                if res.ok == true then
-                    succeeded_count = succeeded_count + 1
-                else
+                if res.ok ~= true then
                     failed_count = failed_count + 1
+                elseif res.status == "partial" then
+                    partial_count = partial_count + 1
+                else
+                    succeeded_count = succeeded_count + 1
                 end
             end
         end
-        local all_failed = (#results > 0) and (succeeded_count == 0)
-        local status = all_failed and "failed" or ((failed_count > 0) and "partial" or "succeeded")
+        local all_failed = (#results > 0) and (succeeded_count == 0) and (partial_count == 0)
+        local status
+        if all_failed then
+            status = "failed"
+        elseif failed_count > 0 or partial_count > 0 then
+            status = "partial"
+        else
+            status = "succeeded"
+        end
         return json_encode({
             ok = not all_failed,
             status = status,
             processed = #results,
             succeeded = succeeded_count,
+            partial = partial_count,
             failed = failed_count,
             results = results,
         })
@@ -1203,7 +1241,7 @@ function ui_resolve(params_json)
         local actions = json_array({})
         local title = trim(tostring(game.name or game.title or ""))
         local steam_appid = trim(tostring(game.steam_appid or ""))
-        if steam_appid == "" and (game.primary_source == "steam" or game.source == "steam") then
+        if steam_appid == "" and (game.primary_source == "steam" or game.primary_source == "steam-library" or game.source == "steam") then
             steam_appid = trim(tostring(game.store_game_id or ""))
         end
         if title ~= "" or is_digits(steam_appid) or game.id ~= nil then

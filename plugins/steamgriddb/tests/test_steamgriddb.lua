@@ -329,6 +329,16 @@ run_test("explicit_allow_nsfw_false_and_config_reset", function()
     local r3 = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
     check(r3.ok == true and r3.selected.cover == nil, "kv config allow_nsfw=false must restore NSFW filtering")
     check(string.find(seen_urls[2], "nsfw=false", 1, true) ~= nil, "grids URL must request nsfw=false after config reset")
+
+    -- 4. Persisted kv config OMITTING allow_nsfw MUST also reset STATE.allow_nsfw to safe default (false)
+    kv.config = { api_key = "sgdb_key", allow_nsfw = true }
+    local r4a = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
+    check(r4a.ok == true and r4a.selected.cover ~= nil, "re-enabled allow_nsfw=true")
+    kv.config = { api_key = "sgdb_key" }
+    seen_urls = {}
+    local r4b = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
+    check(r4b.ok == true and r4b.selected.cover == nil, "omitting allow_nsfw in kv config must reset to false")
+    check(string.find(seen_urls[2], "nsfw=false", 1, true) ~= nil, "grids URL must request nsfw=false when omitted")
 end)
 
 -- ============================================================================
@@ -409,6 +419,88 @@ run_test("honest_failure_reporting_429_import_and_batch", function()
     })))
     check(rbatch.ok == false and rbatch.status == "failed", "batch with all failed items must return ok=false status=failed")
     check(rbatch.succeeded == 0 and rbatch.failed == 2, "batch counts reflect 0 succeeded, 2 failed")
+end)
+
+-- ============================================================================
+-- Test 11: Structured media.import Rejection, Partial Batch & HTTP 429 Lookup
+-- ============================================================================
+
+run_test("structured_import_rejection_partial_batch_and_429_lookup", function()
+    -- Case A: Structured { ok = false, error = ... } from media.import (no Lua exception)
+    make_mock_broker({
+        ["http.request"] = function(p)
+            if string.find(p.url, "/games/steam/620", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
+            elseif string.find(p.url, "/grids/game/5242", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":[{"id":101,"url":"https://cdn2.steamgriddb.com/grid/p2.png","width":600,"height":900,"score":10,"nsfw":false,"mime":"image/png"}]}' }
+            end
+            return { status_code = 200, body = '{"success":true,"data":[]}' }
+        end,
+        ["media.import"] = function()
+            return { ok = false, error = "storage quota exceeded" }
+        end,
+    })
+    local r_rej = M.json_decode(metadata_resolve(M.json_encode({
+        api_key = "sgdb_key",
+        game_id = 10,
+        steam_appid = "620",
+    })))
+    check(r_rej.ok == false and r_rej.status == "failed", "structured media.import ok=false must fail")
+    check(#r_rej.imported == 0, "rejected media.import must NOT be counted as imported")
+
+    -- Case B: Batch where all items are 'partial' (cover ok, heroes HTTP 500) -> batch status 'partial', NOT 'succeeded'
+    make_mock_broker({
+        ["http.request"] = function(p)
+            if string.find(p.url, "/games/steam/620", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
+            elseif string.find(p.url, "/grids/game/5242", 1, true) then
+                return { status_code = 200, body = '{"success":true,"data":[{"id":101,"url":"https://cdn2.steamgriddb.com/grid/p2.png","width":600,"height":900,"score":10,"nsfw":false,"mime":"image/png"}]}' }
+            elseif string.find(p.url, "/heroes/game/5242", 1, true) then
+                return { status_code = 500, body = '{"success":false}' }
+            end
+            return { status_code = 200, body = '{"success":true,"data":[]}' }
+        end,
+    })
+    local r_part = M.json_decode(job_run(M.json_encode({
+        kind = "steamgriddb.fetch_batch",
+        api_key = "sgdb_key",
+        games = {
+            { id = 1, steam_appid = "620", name = "Portal 2" },
+            { id = 2, steam_appid = "620", name = "Portal 2 B" },
+        },
+    })))
+    check(r_part.ok == true and r_part.status == "partial", "all-partial batch must report status='partial', never 'succeeded'")
+    check(r_part.partial == 2 and r_part.succeeded == 0, "batch partial=2 succeeded=0")
+
+    -- Case C: Initial game lookup HTTP 429 must report status='failed', NOT 'not_found'
+    make_mock_broker({
+        ["http.request"] = function()
+            return { status_code = 429, body = '{"success":false}' }
+        end,
+    })
+    local r_429_lookup = M.json_decode(metadata_resolve(M.json_encode({
+        api_key = "sgdb_key",
+        game_id = 10,
+        steam_appid = "620",
+    })))
+    check(r_429_lookup.ok == false and r_429_lookup.status == "failed",
+        "initial lookup HTTP 429 must report status='failed', NOT 'not_found'")
+end)
+
+-- ============================================================================
+-- Test 12: Broker-Wrapped ~65 KiB Escaped HTTP Envelope Step-Budget Regression
+-- ============================================================================
+
+run_test("broker_wrapped_65kb_http_envelope_step_budget", function()
+    local notes = string.rep("High-DPI 2560x1440 vertical cover artwork notes with escaped \\\\\\\"quotes\\\\\\\" and clean layout metadata. ", 5)
+    local escaped_item = '{\\"id\\":5010,\\"url\\":\\"https://cdn2.steamgriddb.com/grid/asset_600x900.png\\",\\"notes\\":\\"' .. notes .. '\\",\\"width\\":600,\\"height\\":900,\\"score\\":12,\\"nsfw\\":false,\\"mime\\":\\"image/png\\"},'
+    local escaped_last = '{\\"id\\":5999,\\"url\\":\\"https://cdn2.steamgriddb.com/grid/winner_600x900.png\\",\\"width\\":600,\\"height\\":900,\\"score\\":42,\\"nsfw\\":false,\\"mime\\":\\"image/png\\"}'
+    local envelope = '{"status_code":200,"body":"{\\"success\\":true,\\"data\\":[' .. string.rep(escaped_item, 100) .. escaped_last .. ']}"}'
+    check(#envelope >= 65536, "expected >=65 KiB SteamGridDB broker envelope, got " .. tostring(#envelope))
+    local decoded, err = M.json_decode(envelope)
+    check(err == nil and decoded.status_code == 200 and type(decoded.body) == "string", "broker envelope decoded cleanly")
+    check(string.sub(decoded.body, 1, 25) == '{"success":true,"data":[{', "unescaped SteamGridDB body JSON intact")
+    check(string.find(decoded.body, 'escaped \\"quotes\\"', 1, true) ~= nil, "nested escaped quotes preserved")
 end)
 
 print("steamgriddb tests passed: " .. tostring(passed) .. "/" .. tostring(passed))

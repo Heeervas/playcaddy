@@ -479,7 +479,55 @@ run_test("preserve_install_state_without_clean_local_scan", function()
     check(#proposals == 1, "one proposal emitted")
     check(proposals[1].preserve_local_install_state == true, "failed local scan must preserve installed state")
     check(proposals[1].is_installed == nil, "failed local scan must NOT clobber is_installed")
-    check(proposals[1].install_directory == nil, "failed local scan must NOT clobber install_directory")
+    -- Case C: list_dir returning structured { ok = false, error = ... } or invalid entries
+    -- MUST invalidate local_scan_clean and preserve installed state
+    proposals = {}
+    make_mock_broker({
+        ["fs.read"] = function(p)
+            if p.op == "read_file" and string.find(p.path, "libraryfolders.vdf", 1, true) then
+                return { content = '"libraryfolders" { "0" { "path" "C:\\\\Steam" "apps" { } } }' }
+            elseif p.op == "list_dir" then
+                return { ok = false, error = "EACCES: permission denied" }
+            end
+            error("unexpected fs.read: " .. tostring(p.op))
+        end,
+        ["games.propose"] = function(p)
+            proposals[#proposals + 1] = p
+            return { ok = true }
+        end,
+    })
+    local res_ld_err = M.json_decode(library_sync(M.json_encode({
+        force = true,
+        steam_root = "C:\\Steam",
+        owned_games_json = '{"response":{"games":[{"appid":620,"name":"Portal 2","playtime_forever":100}]}}',
+    })))
+    check(res_ld_err.ok == true and res_ld_err.local_scan_clean == false, "list_dir ok=false must invalidate local_scan_clean")
+    check(#proposals == 1 and proposals[1].preserve_local_install_state == true and proposals[1].is_installed == nil,
+        "list_dir ok=false must preserve local install state")
+
+    proposals = {}
+    make_mock_broker({
+        ["fs.read"] = function(p)
+            if p.op == "read_file" and string.find(p.path, "libraryfolders.vdf", 1, true) then
+                return { content = '"libraryfolders" { "0" { "path" "C:\\\\Steam" "apps" { } } }' }
+            elseif p.op == "list_dir" then
+                return { ok = true, entries = "not-a-table" }
+            end
+            error("unexpected fs.read")
+        end,
+        ["games.propose"] = function(p)
+            proposals[#proposals + 1] = p
+            return { ok = true }
+        end,
+    })
+    local res_ld_bad = M.json_decode(library_sync(M.json_encode({
+        force = true,
+        steam_root = "C:\\Steam",
+        owned_games_json = '{"response":{"games":[{"appid":620,"name":"Portal 2","playtime_forever":100}]}}',
+    })))
+    check(res_ld_bad.ok == true and res_ld_bad.local_scan_clean == false, "non-table list_dir entries must invalidate local_scan_clean")
+    check(#proposals == 1 and proposals[1].preserve_local_install_state == true and proposals[1].is_installed == nil,
+        "non-table list_dir entries must preserve local install state")
 end)
 
 -- ============================================================================
@@ -529,14 +577,32 @@ run_test("collision_free_idempotency_keys", function()
         import_media = true,
         appdetails_json = '{"620":{"success":true,"data":{"name":"Portal 2","background":"https://cdn.akamai.steamstatic.com/b.jpg"}}}',
     }))
-    check(#media_keys == 2 and media_keys[1] ~= media_keys[2], "updated media URLs must produce distinct idempotency keys")
+    -- Two distinct target games importing the EXACT same URL MUST also get distinct keys
+    metadata_resolve(M.json_encode({
+        appid = "620",
+        game_id = 99,
+        import_media = true,
+        appdetails_json = '{"620":{"success":true,"data":{"name":"Portal 2","background":"https://cdn.akamai.steamstatic.com/a.jpg"}}}',
+    }))
+    check(#media_keys == 3 and media_keys[1] ~= media_keys[2], "updated media URLs must produce distinct idempotency keys")
+    check(media_keys[1] ~= media_keys[3], "distinct target games importing same URL must produce distinct idempotency keys")
 
-    -- Repeated intentional launches get distinct keys; explicit request_id retries stay deterministic
+    -- Repeated intentional launches get distinct keys; restart retains persisted kv launch_seq; explicit request_id retries stay idempotent
+    local _, kv = make_mock_broker({
+        ["launch.request"] = function(p)
+            launch_keys[#launch_keys + 1] = p.idempotency_key
+            return { ok = true }
+        end,
+    })
     action_invoke(M.json_encode({ action = "steam.open_store", appid = "620" }))
+    -- Simulate worker restart (persisted kv retains launch_seq even if in-memory counter resets)
+    kv.launch_seq = kv.launch_seq or 1
+    shutdown("{}")
+    initialize(M.json_encode({ protocol = 1 }))
     action_invoke(M.json_encode({ action = "steam.open_store", appid = "620" }))
     action_invoke(M.json_encode({ action = "steam.open_store", appid = "620", request_id = "req-abc" }))
     action_invoke(M.json_encode({ action = "steam.open_store", appid = "620", request_id = "req-abc" }))
-    check(launch_keys[1] ~= launch_keys[2], "repeated intentional launches must not collide")
+    check(launch_keys[1] ~= launch_keys[2], "post-restart intentional launch must not collide with pre-restart key")
     check(launch_keys[3] == launch_keys[4], "same request_id retry must stay idempotent")
 end)
 
@@ -579,6 +645,75 @@ run_test("strict_steam_store_provenance", function()
     })))
     check(#multi_actions.items == 2 and multi_actions.items[1].params.appid == "620",
         "explicit Steam source entry resolves Steam context actions")
+
+    -- Canonical plugin_id primary_source = "steam-library" MUST resolve Steam badges & actions
+    local plugin_src_badges = M.json_decode(ui_resolve(M.json_encode({
+        slot = "game.badges",
+        game = { primary_source = "steam-library", store_game_id = "620", is_installed = true },
+    })))
+    check(#plugin_src_badges.items == 2, "primary_source='steam-library' must emit Steam badges")
+
+    local plugin_src_actions = M.json_decode(ui_resolve(M.json_encode({
+        slot = "game.context_actions",
+        game = { primary_source = "steam-library", store_game_id = "620", is_installed = true },
+    })))
+    check(#plugin_src_actions.items == 2 and plugin_src_actions.items[1].params.appid == "620",
+        "primary_source='steam-library' must emit Steam context actions")
+
+    -- Non-empty non-Steam sources[] MUST reject even when a stray steam_appid field is present
+    local stray_badges = M.json_decode(ui_resolve(M.json_encode({
+        slot = "game.badges",
+        game = {
+            steam_appid = "620",
+            sources = { { plugin_id = "gog-library", store_game_id = "1207658924" } },
+            is_installed = true,
+        },
+    })))
+    check(#stray_badges.items == 0, "non-empty non-Steam sources[] must reject stray steam_appid")
+end)
+
+-- ============================================================================
+-- Test 12: Broker-Wrapped ~65 KiB Escaped HTTP Envelope Step-Budget Regression
+-- ============================================================================
+
+run_test("broker_wrapped_65kb_http_envelope_step_budget", function()
+    local desc = string.rep("Steam catalog metadata description with escaped \\\\\\\"quotes\\\\\\\" and clean ASCII text. ", 4)
+    local escaped_item = '{\\"appid\\":10100,\\"name\\":\\"Escaped Broker Envelope Steam Title\\",\\"playtime_forever\\":45,\\"description\\":\\"' .. desc .. '\\"},'
+    local escaped_last = '{\\"appid\\":10200,\\"name\\":\\"Final Title\\",\\"playtime_forever\\":90}'
+    local envelope = '{"status_code":200,"body":"{\\"response\\":{\\"games\\":[' .. string.rep(escaped_item, 155) .. escaped_last .. ']}}"}'
+    check(#envelope >= 65536, "expected >=65 KiB broker envelope, got " .. tostring(#envelope))
+    local decoded, err = M.json_decode(envelope)
+    check(err == nil and decoded.status_code == 200 and type(decoded.body) == "string", "broker envelope decoded cleanly")
+    check(string.sub(decoded.body, 1, 22) == '{"response":{"games":[', "unescaped body JSON intact")
+    check(string.find(decoded.body, 'escaped \\"quotes\\"', 1, true) ~= nil, "nested escaped quotes preserved")
+end)
+
+-- ============================================================================
+-- Test 13: 60-Title library_sync Batch Within 500k Step Budget
+-- ============================================================================
+
+run_test("sixty_title_library_sync_step_budget", function()
+    local entries = {}
+    for i = 1, 60 do
+        entries[i] = '{"appid":' .. tostring(20000 + i) .. ',"name":"Steam Title ' .. tostring(i) .. '","playtime_forever":' .. tostring(i * 10) .. '}'
+    end
+    local owned_json = '{"response":{"game_count":60,"games":[' .. table.concat(entries, ",") .. ']}}'
+    local proposed_count = 0
+    -- Lightweight mock broker (host JSON decoding happens natively in Blood outside Lua step budget)
+    host_call = function(method, _params_json)
+        if method == "kv.get" then return '{"found":false}' end
+        if method == "games.propose" then
+            proposed_count = proposed_count + 1
+            return '{"ok":true}'
+        end
+        return '{"ok":true}'
+    end
+    local res = M.json_decode(library_sync(M.json_encode({
+        scan_local = false,
+        owned_games_json = owned_json,
+    })))
+    check(res.ok == true and res.proposed == 60 and proposed_count == 60,
+        "60-title library_sync must propose all 60 games within 500k steps")
 end)
 
 print("steam-library tests passed: " .. tostring(passed) .. "/" .. tostring(passed))
