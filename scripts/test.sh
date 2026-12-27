@@ -26,6 +26,18 @@ source = pathlib.Path("ui/theme-engine/builtin.blood").read_text()
 stale = [p for p in sorted(pathlib.Path("themes").glob("*/theme.toml")) if p.read_text() not in source]
 sys.exit(f"ui/theme-engine/builtin.blood is out of date for: {', '.join(map(str, stale))}" if stale else 0)
 PY
+# A store always tests the worktree that made it, whatever folder the command runs in. So each
+# worktree has its own, also for a single test or the native ones:
+#   scripts/test.sh -k "words of the test's name"     scripts/test.sh --native
+if [[ "${1:-}" == -k || "${1:-}" == --native ]]; then
+  mkdir -p "$stores"
+  exec 9> "$(dirname "$stores")/suite.lock" && flock 9 || exit 1
+  if [[ "$1" == -k ]]; then "$blood" --db "$stores/one" test --frozen --engine vm -k "${2:?words of the test}" 9>&-; exit; fi
+  export BLOOD_CC=${BLOOD_CC:-/usr/lib64/rocm/llvm/bin/clang}
+  "$blood" --db "$stores/native" test playcaddy.app --frozen --engine native --tag db_native 9>&- \
+    && "$blood" --db "$stores/native" test playcaddy.gui --frozen --engine native --tag gui_native 9>&-
+  exit
+fi
 "$blood" check --frozen && "$blood" lint --frozen && git diff --check || exit 1
 logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
 # A group peaks near 2.5 GB. Worktrees share the machine, so one suite runs at a time and only as
@@ -34,8 +46,11 @@ mkdir -p "$stores"
 exec 9> "$(dirname "$stores")/suite.lock" || exit 1
 flock --nonblock 9 || { echo "waiting for another worktree's suite"; flock 9 || exit 1; }
 SECONDS=0
-free_mb=$(awk '/^MemAvailable/ { print int($2 / 1024) }' /proc/meminfo)
-slots=$(( (free_mb - 4000) / 2600 )); (( slots > 0 )) || slots=1
+free_mb() { awk '/^MemAvailable/ { print int($2 / 1024) }' /proc/meminfo; }
+until slots=$(( ($(free_mb) - 4000) / 2600 )); (( slots > 0 )); do
+  (( SECONDS < 600 )) || { echo "not enough free memory for one group: $(free_mb) MB"; exit 1; }
+  sleep 5
+done
 for i in "${!groups[@]}"; do
   while (( $(jobs -rp | wc -l) >= slots )); do wait -n; done
   mkdir -p "$stores/$i"
