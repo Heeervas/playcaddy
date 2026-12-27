@@ -1,6 +1,250 @@
-/// PlayCaddy workspace module `playcaddy.db` (Wave 1 scaffold).
+/// PlayCaddy `bsqlite` repository (`playcaddy.db`).
+/// Encapsulates all SQLite/bsqlite access, schema initialization, transaction management,
+/// and typed CRUD/upsert helpers matching `importer/src/Sqlite/schema_v1.sql`.
 namespace playcaddy.db
 
 pub fn module_version() -> str {
     "0.1.0"
+}
+
+@derive(Eq)
+pub enum DbError {
+    Sql { message: str },
+    Constraint { detail: str },
+    NotFound { entity: str },
+    InvalidArgument { detail: str },
+    TransactionFailed { detail: str },
+    UnsupportedSchemaVersion { found: i64, supported: i64 },
+}
+
+/// Linear handle wrapping an open `bsqlite.Database`.
+/// Always close with `defer playcaddy.db.Database.close(move db)`.
+pub linear struct Database {
+    priv inner: bsqlite.Database,
+}
+
+priv fn map_bsqlite_error(e: bsqlite.Error, context: str) -> DbError {
+    let msg = bsqlite.error_text(e)
+    match e {
+        .Constraint => .Constraint { detail: "$context: $msg" },
+        .Transaction => .TransactionFailed { detail: "$context: $msg" },
+        .NotFound => .NotFound { entity: "$context: $msg" },
+        _ => .Sql { message: "$context: $msg" },
+    }
+}
+
+/// Syncs `bsqlite`'s internal wall clock from Blood's `std.sys.Clock` service.
+/// Must be called before executing date/time SQL or creating timestamped rows.
+pub fn Database.sync_clock(mut db: Database) needs { std.sys.Clock } {
+    db.inner.set_clock_wall_ns(std.time.wall_ns())
+}
+
+/// Formats the current UTC wall clock timestamp as ISO-8601 / RFC-3339 text.
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Opens a fresh, initialized in-memory `bsqlite` database (ideal for fast VM tests).
+pub fn Database.open_memory() -> Database needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    let raw = bsqlite.Database.open_memory_rw() catch {
+        e => fail map_bsqlite_error(e, "open_memory")
+    }
+    let db = Database { inner: move raw }
+    errdefer Database.close(move db)
+    db.sync_clock()
+    init_schema_internal(mut db, false)?
+    db
+}
+
+/// Opens (or creates) a file-backed `bsqlite` database at `path` and ensures schema v1 is initialized.
+pub fn Database.open_file(path: str) -> Database needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    if path.trim().is_empty() {
+        fail .InvalidArgument { detail: "database path must not be empty" }
+    }
+    let raw = bsqlite.Database.open_rw(path) catch {
+        e => fail map_bsqlite_error(e, "open_file")
+    }
+    let db = Database { inner: move raw }
+    errdefer Database.close(move db)
+    db.sync_clock()
+    init_schema_internal(mut db, true)?
+    db
+}
+
+/// Closes the underlying `bsqlite.Database` handle.
+pub fn Database.close(move db: Database) needs { std.sys.Fs } {
+    let Database { inner } = move db
+    bsqlite.Database.close(move inner)
+}
+
+/// Runs `body` inside an explicit SQLite transaction (`BEGIN` / `COMMIT`, with automatic `ROLLBACK` on failure).
+pub fn Database.with_transaction<T>(
+    mut db: Database,
+    body: |mut Database| -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { DbError, E } {
+    if db.inner.is_in_transaction() {
+        fail .TransactionFailed { detail: "nested transaction not supported" }
+    }
+    let _ = db.inner.exec("BEGIN") catch {
+        e => fail map_bsqlite_error(e, "begin transaction")
+    }
+    let committed = false
+    defer {
+        if !committed && db.inner.is_in_transaction() {
+            let _ = try db.inner.exec("ROLLBACK")
+        }
+    }
+    let result = body(mut db)?
+    let _ = db.inner.exec("COMMIT") catch {
+        e => fail map_bsqlite_error(e, "commit transaction")
+    }
+    committed = true
+    result
+}
+
+/// Runs `body` inside the current transaction if one is already open, or opens a new transaction.
+pub fn Database.in_or_new_transaction<T>(
+    mut db: Database,
+    body: |mut Database| -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { DbError, E } {
+    if db.inner.is_in_transaction() {
+        return body(mut db)?
+    }
+    db.with_transaction(body)?
+}
+
+pub fn Database.is_in_transaction(db: Database) -> bool {
+    db.inner.is_in_transaction()
+}
+
+// ---------------------------------------------------------------------------
+// Package-internal low-level bsqlite helpers (accessible to sibling files)
+// ---------------------------------------------------------------------------
+
+priv fn db_exec(mut db: Database, sql: str, ctx: str) needs { std.sys.Fs } fails { DbError } {
+    let _ = db.inner.exec(sql) catch {
+        e => fail map_bsqlite_error(e, ctx)
+    }
+}
+
+priv fn db_exec_params(
+    mut db: Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+    ctx: str,
+) -> i64 needs { std.sys.Fs } fails { DbError } {
+    db.inner.exec_params(sql, params) catch {
+        e => fail map_bsqlite_error(e, ctx)
+    }
+}
+
+priv fn db_query(mut db: Database, sql: str, ctx: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
+    db.inner.query(sql) catch {
+        e => fail map_bsqlite_error(e, ctx)
+    }
+}
+
+priv fn db_query_params(
+    mut db: Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+    ctx: str,
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
+    db.inner.query_params(sql, params) catch {
+        e => fail map_bsqlite_error(e, ctx)
+    }
+}
+
+priv fn db_last_insert_rowid(db: Database) -> i64 {
+    db.inner.last_insert_rowid()
+}
+
+priv fn db_changes(db: Database) -> i64 {
+    db.inner.changes()
+}
+
+// ---------------------------------------------------------------------------
+// Bound parameter & row decoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn val_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.text(s)
+}
+
+priv fn val_opt_text_nonempty(s: str) -> bsqlite.OwnedVal {
+    if s.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(s) }
+}
+
+priv fn val_opt_str(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(s) => bsqlite.OwnedVal.text(s),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn val_i64(n: i64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(n)
+}
+
+priv fn val_opt_i64(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(n) => bsqlite.OwnedVal.Int(n),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn val_opt_f64(v: Option<f64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(x) => bsqlite.OwnedVal.Real(x),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn val_bool(b: bool) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(if b { 1i64 } else { 0i64 })
+}
+
+priv fn col_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
+    match row.vals.get_view(idx) {
+        .Some(v) => v.as_i64() ?? 0i64,
+        .None => 0i64,
+    }
+}
+
+priv fn col_opt_i64(row: bsqlite.OutRow, idx: u64) -> Option<i64> {
+    match row.vals.get_view(idx) {
+        .Some(v) => {
+            if v.is_null() { .None } else { v.as_i64() }
+        }
+        .None => .None,
+    }
+}
+
+priv fn col_opt_f64(row: bsqlite.OutRow, idx: u64) -> Option<f64> {
+    match row.vals.get_view(idx) {
+        .Some(v) => {
+            if v.is_null() { .None } else { v.as_f64() }
+        }
+        .None => .None,
+    }
+}
+
+priv fn col_str(row: bsqlite.OutRow, idx: u64) -> str {
+    match row.vals.get_view(idx) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn col_opt_str(row: bsqlite.OutRow, idx: u64) -> Option<str> {
+    match row.vals.get_view(idx) {
+        .Some(v) => {
+            if v.is_null() { .None } else { v.as_str() }
+        }
+        .None => .None,
+    }
+}
+
+priv fn col_bool(row: bsqlite.OutRow, idx: u64) -> bool {
+    col_i64(row, idx) != 0i64
 }

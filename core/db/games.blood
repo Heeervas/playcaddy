@@ -1,0 +1,934 @@
+/// Games, FTS5 index, game_sources, game_actions, media, and hltb repositories.
+namespace playcaddy.db
+
+@derive(Eq)
+pub struct GameSource {
+    pub game_id: i64,
+    pub plugin_id: str,
+    pub store_game_id: str,
+    pub origin: str,
+}
+
+@derive(Eq)
+pub struct GameActionRecord {
+    pub game_id: i64,
+    pub origin: str,
+    pub ordinal: i64,
+    pub name: str,
+    pub action_type: str,
+    pub path: str,
+    pub arguments: str,
+    pub working_dir: str,
+    pub is_play_action: bool,
+    pub raw_json: str,
+}
+
+pub fn GameActionRecord.to_launch_action(a: GameActionRecord) -> playcaddy.model.LaunchAction {
+    playcaddy.model.LaunchAction {
+        ordinal: a.ordinal,
+        name: a.name.clone(),
+        action_type: a.action_type.clone(),
+        path: a.path.clone(),
+        arguments: a.arguments.clone(),
+        working_dir: a.working_dir.clone(),
+        is_play_action: a.is_play_action,
+    }
+}
+
+@derive(Eq)
+pub struct MediaRecord {
+    pub id: i64,
+    pub game_id: Option<i64>,
+    pub owner_guid: str,
+    pub role: str,
+    pub storage: str,
+    pub location: str,
+    pub byte_size: Option<i64>,
+    pub origin: str,
+}
+
+/// Filter criteria for `list_game_candidates`.
+@derive(Eq)
+pub struct CandidateQuery {
+    pub installed_only: bool,
+    pub favorites_only: bool,
+    pub include_hidden: bool,
+    pub source_plugin: str,
+    pub term_kind: str,
+    pub term_name: str,
+    pub collection_id: Option<i64>,
+    pub hide_secondary_duplicates: bool,
+}
+
+pub fn CandidateQuery.all() -> CandidateQuery {
+    CandidateQuery {
+        installed_only: false,
+        favorites_only: false,
+        include_hidden: true,
+        source_plugin: "",
+        term_kind: "",
+        term_name: "",
+        collection_id: .None,
+        hide_secondary_duplicates: false,
+    }
+}
+
+/// Repair action for a duplicate group after one of its member games is deleted.
+@derive(Copy, Eq)
+pub enum DuplicateRepairAction {
+    DeleteGroup,
+    PromotePrimary { game_id: i64 },
+    KeepAsIs,
+}
+
+/// Pure planner determining how to repair a duplicate group's remaining members after deleting a game.
+/// Ensures surviving games are never stranded as hidden secondaries when a primary is deleted.
+pub fn plan_duplicate_group_after_delete(
+    remaining_members: [DuplicateMemberRecord],
+) -> DuplicateRepairAction {
+    if remaining_members.len <= 1u64 {
+        return .DeleteGroup
+    }
+    let has_primary = false
+    let lowest_gid = remaining_members[0].game_id
+    for m in remaining_members {
+        if m.is_primary {
+            has_primary = true
+        }
+        if m.game_id < lowest_gid {
+            lowest_gid = m.game_id
+        }
+    }
+    if has_primary {
+        .KeepAsIs
+    } else {
+        .PromotePrimary { game_id: lowest_gid }
+    }
+}
+
+/// Computes effective playtime strictly from imported baseline + native PlayCaddy sessions + adjustments,
+/// clamped at 0. Historical imported sessions (`origin != 'playcaddy'`) are never added.
+pub fn compute_effective_playtime_s(imported_s: i64, native_s: i64, adjustment_s: i64) -> i64 {
+    let raw = imported_s + native_s + adjustment_s
+    if raw < 0i64 { 0i64 } else { raw }
+}
+
+/// Monotonically advances an ISO-8601 UTC `last_activity` timestamp (keeping the newer value).
+pub fn choose_next_last_activity(current_iso: str, candidate_iso: str) -> str {
+    if current_iso.is_empty() || std.text.cmp(candidate_iso, current_iso) == .Greater {
+        candidate_iso.clone()
+    } else {
+        current_iso.clone()
+    }
+}
+
+/// Enriched game projection used by `playcaddy.library` for filtering, sorting, and fuzzy ranking.
+@derive(Eq)
+pub struct GameCandidate {
+    pub summary: playcaddy.model.GameSummary,
+    pub added: str,
+    pub release_date: str,
+    pub critic_score: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// games + game_fts
+// ---------------------------------------------------------------------------
+
+priv fn sync_fts_row(mut db: Database, game_id: i64, name: str, sorting_name: str) needs { std.sys.Fs } fails { DbError } {
+    let sort_title = if sorting_name.is_empty() { name.clone() } else { sorting_name.clone() }
+    let del_params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let _ = db_exec_params(mut db, "DELETE FROM game_fts WHERE rowid = ?", del_params.view_of(), "delete game_fts row")?
+    let ins_params: Vec<bsqlite.OwnedVal> = [val_i64(game_id), val_text(name), val_text(sort_title)]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO game_fts(rowid, title, sort_title) VALUES (?, ?, ?)",
+        ins_params.view_of(),
+        "insert game_fts row",
+    )?
+}
+
+/// Inserts a new game row (assigning an autoincrement id when `game.id <= 0`) and updates `game_fts`.
+pub fn insert_game(
+    mut db: Database,
+    game: playcaddy.model.GameRecord,
+) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    if game.name.trim().is_empty() {
+        fail .InvalidArgument { detail: "game name must not be empty" }
+    }
+    db.sync_clock()
+    let now = now_rfc3339()
+    let added = if game.added.is_empty() { now.clone() } else { game.added.clone() }
+    let modified = if game.modified.is_empty() { now } else { game.modified.clone() }
+
+    db.in_or_new_transaction({ mut tx: Database =>
+        let gid = if game.id > 0i64 {
+            let params: Vec<bsqlite.OwnedVal> = [
+                val_i64(game.id),
+                val_opt_text_nonempty(game.legacy_guid),
+                val_text(game.name),
+                val_opt_text_nonempty(game.sorting_name),
+                val_opt_text_nonempty(game.description),
+                val_opt_text_nonempty(game.notes),
+                val_opt_text_nonempty(game.install_directory),
+                val_bool(game.is_installed),
+                val_bool(game.is_hidden),
+                val_bool(game.is_favorite),
+                val_i64(game.imported_playtime_s),
+                val_i64(game.imported_play_count),
+                val_opt_text_nonempty(game.last_activity),
+                val_opt_text_nonempty(added),
+                val_opt_text_nonempty(modified),
+                val_opt_text_nonempty(game.release_date),
+                val_opt_i64(game.user_score),
+                val_opt_i64(game.critic_score),
+                val_opt_i64(game.community_score),
+                val_opt_i64(game.install_size),
+            ]
+            let _ = db_exec_params(
+                mut tx,
+                "INSERT INTO games(id, legacy_guid, name, sorting_name, description, notes, install_directory, is_installed, is_hidden, is_favorite, imported_playtime_s, imported_play_count, last_activity, added, modified, release_date, user_score, critic_score, community_score, install_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params.view_of(),
+                "insert game with id",
+            )?
+            game.id
+        } else {
+            let params: Vec<bsqlite.OwnedVal> = [
+                val_opt_text_nonempty(game.legacy_guid),
+                val_text(game.name),
+                val_opt_text_nonempty(game.sorting_name),
+                val_opt_text_nonempty(game.description),
+                val_opt_text_nonempty(game.notes),
+                val_opt_text_nonempty(game.install_directory),
+                val_bool(game.is_installed),
+                val_bool(game.is_hidden),
+                val_bool(game.is_favorite),
+                val_i64(game.imported_playtime_s),
+                val_i64(game.imported_play_count),
+                val_opt_text_nonempty(game.last_activity),
+                val_opt_text_nonempty(added),
+                val_opt_text_nonempty(modified),
+                val_opt_text_nonempty(game.release_date),
+                val_opt_i64(game.user_score),
+                val_opt_i64(game.critic_score),
+                val_opt_i64(game.community_score),
+                val_opt_i64(game.install_size),
+            ]
+            let _ = db_exec_params(
+                mut tx,
+                "INSERT INTO games(legacy_guid, name, sorting_name, description, notes, install_directory, is_installed, is_hidden, is_favorite, imported_playtime_s, imported_play_count, last_activity, added, modified, release_date, user_score, critic_score, community_score, install_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params.view_of(),
+                "insert game",
+            )?
+            db_last_insert_rowid(tx)
+        }
+        sync_fts_row(mut tx, gid, game.name, game.sorting_name)?
+        gid
+    })?
+}
+
+/// Inserts or updates a game (matching existing `id > 0` or `legacy_guid`) and syncs `game_fts`.
+pub fn upsert_game(
+    mut db: Database,
+    game: playcaddy.model.GameRecord,
+) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    if game.name.trim().is_empty() {
+        fail .InvalidArgument { detail: "game name must not be empty" }
+    }
+    db.sync_clock()
+    let now = now_rfc3339()
+    let modified = if game.modified.is_empty() { now.clone() } else { game.modified.clone() }
+
+    db.in_or_new_transaction({ mut tx: Database =>
+        let existing_id: Option<i64> = if game.id > 0i64 {
+            let p: Vec<bsqlite.OwnedVal> = [val_i64(game.id)]
+            let r = db_query_params(mut tx, "SELECT id FROM games WHERE id = ?", p.view_of(), "lookup game id")?
+            match r.get(0u64) {
+                .Some(row) => .Some(col_i64(row, 0u64)),
+                .None => .None,
+            }
+        } else if !game.legacy_guid.is_empty() {
+            let p: Vec<bsqlite.OwnedVal> = [val_text(game.legacy_guid)]
+            let r = db_query_params(mut tx, "SELECT id FROM games WHERE legacy_guid = ?", p.view_of(), "lookup game guid")?
+            match r.get(0u64) {
+                .Some(row) => .Some(col_i64(row, 0u64)),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+
+        match existing_id {
+            .Some(gid) => {
+                let params: Vec<bsqlite.OwnedVal> = [
+                    val_opt_text_nonempty(game.legacy_guid),
+                    val_text(game.name),
+                    val_opt_text_nonempty(game.sorting_name),
+                    val_opt_text_nonempty(game.description),
+                    val_opt_text_nonempty(game.notes),
+                    val_opt_text_nonempty(game.install_directory),
+                    val_bool(game.is_installed),
+                    val_bool(game.is_hidden),
+                    val_bool(game.is_favorite),
+                    val_i64(game.imported_playtime_s),
+                    val_i64(game.imported_play_count),
+                    val_opt_text_nonempty(game.last_activity),
+                    val_opt_text_nonempty(game.added),
+                    val_opt_text_nonempty(modified),
+                    val_opt_text_nonempty(game.release_date),
+                    val_opt_i64(game.user_score),
+                    val_opt_i64(game.critic_score),
+                    val_opt_i64(game.community_score),
+                    val_opt_i64(game.install_size),
+                    val_i64(gid),
+                ]
+                let _ = db_exec_params(
+                    mut tx,
+                    "UPDATE games SET legacy_guid = ?, name = ?, sorting_name = ?, description = ?, notes = ?, install_directory = ?, is_installed = ?, is_hidden = ?, is_favorite = ?, imported_playtime_s = ?, imported_play_count = ?, last_activity = ?, added = COALESCE(?, added), modified = ?, release_date = ?, user_score = ?, critic_score = ?, community_score = ?, install_size = ? WHERE id = ?",
+                    params.view_of(),
+                    "update game",
+                )?
+                sync_fts_row(mut tx, gid, game.name, game.sorting_name)?
+                gid
+            }
+            .None => {
+                insert_game(mut tx, game)?
+            }
+        }
+    })?
+}
+
+priv fn decode_game_record(mut db: Database, row: bsqlite.OutRow) -> playcaddy.model.GameRecord needs { std.sys.Fs } fails { DbError } {
+    let gid = col_i64(row, 0u64)
+    let native_s = sum_native_playtime_s(mut db, gid)?
+    let adj_s = sum_playtime_adjustments_s(mut db, gid)?
+
+    let src_params: Vec<bsqlite.OwnedVal> = [val_i64(gid)]
+    let src_rows = db_query_params(
+        mut db,
+        "SELECT plugin_id FROM game_sources WHERE game_id = ? ORDER BY plugin_id, store_game_id LIMIT 1",
+        src_params.view_of(),
+        "read primary source",
+    )?
+    let primary_source = match src_rows.get(0u64) {
+        .Some(sr) => col_str(sr, 0u64),
+        .None => "",
+    }
+
+    let media_rows = db_query_params(
+        mut db,
+        "SELECT role, location FROM media WHERE game_id = ? ORDER BY id",
+        src_params.view_of(),
+        "read game media roles",
+    )?
+    let cover_path = ""
+    let background_path = ""
+    let logo_path = ""
+    let microtrailer_path = ""
+    for mrow in media_rows.rows {
+        let role = col_str(mrow, 0u64)
+        let loc = col_str(mrow, 1u64)
+        if role == "cover" && cover_path.is_empty() {
+            cover_path = loc
+        } else if role == "background" && background_path.is_empty() {
+            background_path = loc
+        } else if role == "logo" && logo_path.is_empty() {
+            logo_path = loc
+        } else if role == "microtrailer" && microtrailer_path.is_empty() {
+            microtrailer_path = loc
+        }
+    }
+
+    playcaddy.model.GameRecord {
+        id: gid,
+        legacy_guid: col_str(row, 1u64),
+        name: col_str(row, 2u64),
+        sorting_name: col_str(row, 3u64),
+        description: col_str(row, 4u64),
+        notes: col_str(row, 5u64),
+        install_directory: col_str(row, 6u64),
+        is_installed: col_bool(row, 7u64),
+        is_hidden: col_bool(row, 8u64),
+        is_favorite: col_bool(row, 9u64),
+        imported_playtime_s: col_i64(row, 10u64),
+        imported_play_count: col_i64(row, 11u64),
+        native_playtime_s: native_s,
+        adjustment_playtime_s: adj_s,
+        last_activity: col_str(row, 12u64),
+        added: col_str(row, 13u64),
+        modified: col_str(row, 14u64),
+        release_date: col_str(row, 15u64),
+        user_score: col_opt_i64(row, 16u64),
+        critic_score: col_opt_i64(row, 17u64),
+        community_score: col_opt_i64(row, 18u64),
+        install_size: col_opt_i64(row, 19u64),
+        primary_source: primary_source,
+        cover_path: cover_path,
+        background_path: background_path,
+        logo_path: logo_path,
+        microtrailer_path: microtrailer_path,
+    }
+}
+
+pub fn get_game(mut db: Database, game_id: i64) -> playcaddy.model.GameRecord needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT id, legacy_guid, name, sorting_name, description, notes, install_directory, is_installed, is_hidden, is_favorite, imported_playtime_s, imported_play_count, last_activity, added, modified, release_date, user_score, critic_score, community_score, install_size FROM games WHERE id = ?",
+        params.view_of(),
+        "get_game",
+    )?
+    match rows.get(0u64) {
+        .Some(row) => decode_game_record(mut db, row)?,
+        .None => fail .NotFound { entity: "game id=$game_id" },
+    }
+}
+
+pub fn get_game_by_guid(mut db: Database, legacy_guid: str) -> playcaddy.model.GameRecord needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(legacy_guid)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT id, legacy_guid, name, sorting_name, description, notes, install_directory, is_installed, is_hidden, is_favorite, imported_playtime_s, imported_play_count, last_activity, added, modified, release_date, user_score, critic_score, community_score, install_size FROM games WHERE legacy_guid = ?",
+        params.view_of(),
+        "get_game_by_guid",
+    )?
+    match rows.get(0u64) {
+        .Some(row) => decode_game_record(mut db, row)?,
+        .None => fail .NotFound { entity: "game guid=$legacy_guid" },
+    }
+}
+
+pub fn game_exists(mut db: Database, game_id: i64) -> bool needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let rows = db_query_params(mut db, "SELECT 1 FROM games WHERE id = ?", params.view_of(), "game_exists")?
+    !rows.is_empty()
+}
+
+pub fn list_games(mut db: Database) -> Vec<playcaddy.model.GameRecord> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(
+        mut db,
+        "SELECT id, legacy_guid, name, sorting_name, description, notes, install_directory, is_installed, is_hidden, is_favorite, imported_playtime_s, imported_play_count, last_activity, added, modified, release_date, user_score, critic_score, community_score, install_size FROM games ORDER BY id",
+        "list_games",
+    )?
+    let out: Vec<playcaddy.model.GameRecord> = []
+    for row in rows.rows {
+        out.push(decode_game_record(mut db, row)?)
+    }
+    out
+}
+
+pub fn delete_game(mut db: Database, game_id: i64) needs { std.sys.Fs } fails { DbError } {
+    db.in_or_new_transaction({ mut tx: Database =>
+        let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+        // Record duplicate groups containing this game before CASCADE deletes its membership rows.
+        let grp_rows = db_query_params(
+            mut tx,
+            "SELECT group_id FROM duplicate_members WHERE game_id = ? ORDER BY group_id",
+            params.view_of(),
+            "find duplicate groups for deleted game",
+        )?
+        let affected_groups: Vec<i64> = []
+        for gr in grp_rows.rows {
+            affected_groups.push(col_i64(gr, 0u64))
+        }
+
+        let _ = db_exec_params(mut tx, "DELETE FROM game_fts WHERE rowid = ?", params.view_of(), "delete game_fts")?
+        let affected = db_exec_params(mut tx, "DELETE FROM games WHERE id = ?", params.view_of(), "delete game")?
+        if affected == 0i64 {
+            fail .NotFound { entity: "game id=$game_id" }
+        }
+
+        // Repair any affected duplicate groups so surviving games never vanish as orphaned secondaries.
+        for group_id in affected_groups {
+            let remaining = list_duplicate_members(mut tx, group_id)?
+            match plan_duplicate_group_after_delete(remaining.view_of()) {
+                .DeleteGroup => {
+                    let del_g: Vec<bsqlite.OwnedVal> = [val_i64(group_id)]
+                    let _ = db_exec_params(
+                        mut tx,
+                        "DELETE FROM duplicate_groups WHERE id = ?",
+                        del_g.view_of(),
+                        "delete degenerate duplicate group",
+                    )?
+                }
+                .PromotePrimary { game_id: next_primary } => {
+                    set_primary_duplicate_member(mut tx, group_id, next_primary)?
+                }
+                .KeepAsIs => (),
+            }
+        }
+    })?
+}
+
+pub fn set_game_favorite(mut db: Database, game_id: i64, is_favorite: bool) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    db.sync_clock()
+    let now = now_rfc3339()
+    let params: Vec<bsqlite.OwnedVal> = [val_bool(is_favorite), val_text(now), val_i64(game_id)]
+    let affected = db_exec_params(
+        mut db,
+        "UPDATE games SET is_favorite = ?, modified = ? WHERE id = ?",
+        params.view_of(),
+        "set_game_favorite",
+    )?
+    if affected == 0i64 {
+        fail .NotFound { entity: "game id=$game_id" }
+    }
+}
+
+pub fn set_game_hidden(mut db: Database, game_id: i64, is_hidden: bool) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    db.sync_clock()
+    let now = now_rfc3339()
+    let params: Vec<bsqlite.OwnedVal> = [val_bool(is_hidden), val_text(now), val_i64(game_id)]
+    let affected = db_exec_params(
+        mut db,
+        "UPDATE games SET is_hidden = ?, modified = ? WHERE id = ?",
+        params.view_of(),
+        "set_game_hidden",
+    )?
+    if affected == 0i64 {
+        fail .NotFound { entity: "game id=$game_id" }
+    }
+}
+
+/// Updates `games.last_activity` (advancing only if `last_activity_iso` is newer or current value is empty).
+pub fn update_game_last_activity(
+    mut db: Database,
+    game_id: i64,
+    last_activity_iso: str,
+) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    db.sync_clock()
+    let now = now_rfc3339()
+    let check_p: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let existing = db_query_params(mut db, "SELECT last_activity FROM games WHERE id = ?", check_p.view_of(), "read last_activity")?
+    let .Some(row) = existing.get(0u64) else {
+        fail .NotFound { entity: "game id=$game_id" }
+    }
+    let cur = col_str(row, 0u64)
+    let next_activity = choose_next_last_activity(cur, last_activity_iso)
+    let params: Vec<bsqlite.OwnedVal> = [val_text(next_activity), val_text(now), val_i64(game_id)]
+    let _ = db_exec_params(
+        mut db,
+        "UPDATE games SET last_activity = ?, modified = ? WHERE id = ?",
+        params.view_of(),
+        "update_game_last_activity",
+    )?
+}
+
+/// Rebuilds `game_fts` completely from `games`.
+pub fn rebuild_fts(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    db.in_or_new_transaction({ mut tx: Database =>
+        db_exec(mut tx, "DELETE FROM game_fts;", "clear game_fts")?
+        let rows = db_query(mut tx, "SELECT id, name, sorting_name FROM games ORDER BY id", "scan games for fts")?
+        for row in rows.rows {
+            let gid = col_i64(row, 0u64)
+            let name = col_str(row, 1u64)
+            let sname = col_str(row, 2u64)
+            let sort_title = if sname.is_empty() { name.clone() } else { sname }
+            let params: Vec<bsqlite.OwnedVal> = [val_i64(gid), val_text(name), val_text(sort_title)]
+            let _ = db_exec_params(
+                mut tx,
+                "INSERT INTO game_fts(rowid, title, sort_title) VALUES (?, ?, ?)",
+                params.view_of(),
+                "rebuild game_fts row",
+            )?
+        }
+    })?
+}
+
+/// Searches `game_fts` using a sanitized FTS5 MATCH expression and returns matching `games.id`s.
+pub fn search_fts_game_ids(mut db: Database, fts_match_expr: str) -> Vec<i64> needs { std.sys.Fs } fails { DbError } {
+    if fts_match_expr.trim().is_empty() {
+        return []
+    }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(fts_match_expr)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT rowid FROM game_fts WHERE game_fts MATCH ? ORDER BY rowid",
+        params.view_of(),
+        "search_fts_game_ids",
+    )?
+    let out: Vec<i64> = []
+    for row in rows.rows {
+        out.push(col_i64(row, 0u64))
+    }
+    out
+}
+
+/// Loads filtered game candidates with precomputed effective playtime, primary source, cover, and HLTB data.
+pub fn list_game_candidates(
+    mut db: Database,
+    query: CandidateQuery,
+) -> Vec<GameCandidate> needs { std.sys.Fs } fails { DbError } {
+    let sql = "SELECT g.id, g.legacy_guid, g.name, g.sorting_name, g.is_installed, g.is_favorite, g.is_hidden, g.imported_playtime_s, g.last_activity, g.added, g.release_date, g.critic_score, h.main_story_s, h.main_extra_s, h.completionist_s FROM games g LEFT JOIN hltb h ON h.game_id = g.id WHERE 1 = 1"
+    let params: Vec<bsqlite.OwnedVal> = []
+
+    if query.installed_only {
+        sql.push(" AND g.is_installed = 1")
+    }
+    if query.favorites_only {
+        sql.push(" AND g.is_favorite = 1")
+    }
+    if !query.include_hidden {
+        sql.push(" AND g.is_hidden = 0")
+    }
+    if !query.source_plugin.trim().is_empty() {
+        sql.push(" AND g.id IN (SELECT game_id FROM game_sources WHERE plugin_id = ?)")
+        params.push(val_text(query.source_plugin.trim()))
+    }
+    if !query.term_kind.trim().is_empty() || !query.term_name.trim().is_empty() {
+        let tk = query.term_kind.trim()
+        let tn = query.term_name.trim()
+        if !tk.is_empty() && !tn.is_empty() {
+            sql.push(" AND g.id IN (SELECT gt.game_id FROM game_terms gt JOIN terms t ON t.id = gt.term_id WHERE (t.kind = ? OR gt.role = ?) AND LOWER(t.name) = LOWER(?))")
+            params.push(val_text(tk))
+            params.push(val_text(tk))
+            params.push(val_text(tn))
+        } else if !tk.is_empty() {
+            sql.push(" AND g.id IN (SELECT gt.game_id FROM game_terms gt JOIN terms t ON t.id = gt.term_id WHERE t.kind = ? OR gt.role = ?)")
+            params.push(val_text(tk))
+            params.push(val_text(tk))
+        } else {
+            sql.push(" AND g.id IN (SELECT gt.game_id FROM game_terms gt JOIN terms t ON t.id = gt.term_id WHERE LOWER(t.name) = LOWER(?))")
+            params.push(val_text(tn))
+        }
+    }
+    if query.collection_id is .Some(cid) {
+        sql.push(" AND g.id IN (SELECT game_id FROM collection_items WHERE collection_id = ? AND game_id IS NOT NULL)")
+        params.push(val_i64(cid))
+    }
+    if query.hide_secondary_duplicates {
+        sql.push(" AND g.id NOT IN (SELECT game_id FROM duplicate_members WHERE is_primary = 0)")
+    }
+    sql.push(" ORDER BY g.id")
+
+    let rows = db_query_params(mut db, sql, params.view_of(), "list_game_candidates")?
+
+    // Batch-aggregate native playtime (ONLY origin = 'playcaddy'), adjustments, primary sources, and cover media.
+    let native_map: Map<i64, i64> = Map.new()
+    let nat_rows = db_query(
+        mut db,
+        "SELECT game_id, COALESCE(SUM(duration_s), 0) FROM sessions WHERE origin = 'playcaddy' GROUP BY game_id",
+        "agg native playtime",
+    )?
+    for r in nat_rows.rows {
+        native_map.insert(col_i64(r, 0u64), col_i64(r, 1u64))
+    }
+
+    let adj_map: Map<i64, i64> = Map.new()
+    let adj_rows = db_query(
+        mut db,
+        "SELECT game_id, COALESCE(SUM(delta_s), 0) FROM playtime_adjustments GROUP BY game_id",
+        "agg playtime adjustments",
+    )?
+    for r in adj_rows.rows {
+        adj_map.insert(col_i64(r, 0u64), col_i64(r, 1u64))
+    }
+
+    let src_map: Map<i64, str> = Map.new()
+    let src_rows = db_query(
+        mut db,
+        "SELECT game_id, plugin_id FROM game_sources ORDER BY game_id, plugin_id, store_game_id",
+        "agg primary sources",
+    )?
+    for r in src_rows.rows {
+        let gid = col_i64(r, 0u64)
+        if !src_map.contains(gid) {
+            src_map.insert(gid, col_str(r, 1u64))
+        }
+    }
+
+    let cover_map: Map<i64, str> = Map.new()
+    let cov_rows = db_query(
+        mut db,
+        "SELECT game_id, location FROM media WHERE role = 'cover' AND game_id IS NOT NULL ORDER BY game_id, id",
+        "agg cover media",
+    )?
+    for r in cov_rows.rows {
+        let gid = col_i64(r, 0u64)
+        if !cover_map.contains(gid) {
+            cover_map.insert(gid, col_str(r, 1u64))
+        }
+    }
+
+    let out: Vec<GameCandidate> = []
+    for row in rows.rows {
+        let gid = col_i64(row, 0u64)
+        let imported_s = col_i64(row, 7u64)
+        let native_s = native_map.lookup(gid) ?? 0i64
+        let adj_s = adj_map.lookup(gid) ?? 0i64
+        let eff_s = compute_effective_playtime_s(imported_s, native_s, adj_s)
+        let primary_source = src_map.lookup(gid) ?? ""
+        let cover_path = cover_map.lookup(gid) ?? ""
+        let summary = playcaddy.model.GameSummary {
+            id: gid,
+            legacy_guid: col_str(row, 1u64),
+            name: col_str(row, 2u64),
+            sorting_name: col_str(row, 3u64),
+            primary_source: primary_source,
+            is_installed: col_bool(row, 4u64),
+            is_favorite: col_bool(row, 5u64),
+            is_hidden: col_bool(row, 6u64),
+            effective_playtime_s: eff_s,
+            last_activity: col_str(row, 8u64),
+            cover_path: cover_path,
+            hltb_main_s: col_opt_i64(row, 12u64),
+            hltb_extra_s: col_opt_i64(row, 13u64),
+            hltb_completionist_s: col_opt_i64(row, 14u64),
+        }
+        out.push(GameCandidate {
+            summary: summary,
+            added: col_str(row, 9u64),
+            release_date: col_str(row, 10u64),
+            critic_score: col_opt_i64(row, 11u64),
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// game_sources
+// ---------------------------------------------------------------------------
+
+pub fn upsert_game_source(mut db: Database, src: GameSource) needs { std.sys.Fs } fails { DbError } {
+    if src.plugin_id.trim().is_empty() || src.store_game_id.trim().is_empty() {
+        fail .InvalidArgument { detail: "game_source plugin_id and store_game_id must not be empty" }
+    }
+    let origin = if src.origin.is_empty() { "playcaddy" } else { src.origin.clone() }
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_i64(src.game_id),
+        val_text(src.plugin_id),
+        val_text(src.store_game_id),
+        val_text(origin),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO game_sources(game_id, plugin_id, store_game_id, origin) VALUES (?, ?, ?, ?) ON CONFLICT(game_id, plugin_id, store_game_id) DO UPDATE SET origin = excluded.origin",
+        params.view_of(),
+        "upsert_game_source",
+    )?
+}
+
+pub fn list_game_sources(mut db: Database, game_id: i64) -> Vec<GameSource> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT game_id, plugin_id, store_game_id, origin FROM game_sources WHERE game_id = ? ORDER BY plugin_id, store_game_id",
+        params.view_of(),
+        "list_game_sources",
+    )?
+    let out: Vec<GameSource> = []
+    for r in rows.rows {
+        out.push(GameSource {
+            game_id: col_i64(r, 0u64),
+            plugin_id: col_str(r, 1u64),
+            store_game_id: col_str(r, 2u64),
+            origin: col_str(r, 3u64),
+        })
+    }
+    out
+}
+
+pub fn delete_game_source(
+    mut db: Database,
+    game_id: i64,
+    plugin_id: str,
+    store_game_id: str,
+) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id), val_text(plugin_id), val_text(store_game_id)]
+    let _ = db_exec_params(
+        mut db,
+        "DELETE FROM game_sources WHERE game_id = ? AND plugin_id = ? AND store_game_id = ?",
+        params.view_of(),
+        "delete_game_source",
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// game_actions
+// ---------------------------------------------------------------------------
+
+pub fn upsert_game_action(mut db: Database, action: GameActionRecord) needs { std.sys.Fs } fails { DbError } {
+    let origin = if action.origin.is_empty() { "playcaddy" } else { action.origin.clone() }
+    let raw_json = if action.raw_json.is_empty() { "{}" } else { action.raw_json.clone() }
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_i64(action.game_id),
+        val_text(origin),
+        val_i64(action.ordinal),
+        val_opt_text_nonempty(action.name),
+        val_opt_text_nonempty(action.action_type),
+        val_opt_text_nonempty(action.path),
+        val_opt_text_nonempty(action.arguments),
+        val_opt_text_nonempty(action.working_dir),
+        val_bool(action.is_play_action),
+        val_text(raw_json),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO game_actions(game_id, origin, ordinal, name, type, path, arguments, working_dir, is_play_action, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(game_id, origin, ordinal) DO UPDATE SET name = excluded.name, type = excluded.type, path = excluded.path, arguments = excluded.arguments, working_dir = excluded.working_dir, is_play_action = excluded.is_play_action, raw_json = excluded.raw_json",
+        params.view_of(),
+        "upsert_game_action",
+    )?
+}
+
+pub fn list_game_actions(mut db: Database, game_id: i64) -> Vec<GameActionRecord> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT game_id, origin, ordinal, name, type, path, arguments, working_dir, is_play_action, raw_json FROM game_actions WHERE game_id = ? ORDER BY ordinal, origin",
+        params.view_of(),
+        "list_game_actions",
+    )?
+    let out: Vec<GameActionRecord> = []
+    for r in rows.rows {
+        out.push(GameActionRecord {
+            game_id: col_i64(r, 0u64),
+            origin: col_str(r, 1u64),
+            ordinal: col_i64(r, 2u64),
+            name: col_str(r, 3u64),
+            action_type: col_str(r, 4u64),
+            path: col_str(r, 5u64),
+            arguments: col_str(r, 6u64),
+            working_dir: col_str(r, 7u64),
+            is_play_action: col_bool(r, 8u64),
+            raw_json: col_str(r, 9u64),
+        })
+    }
+    out
+}
+
+pub fn list_launch_actions(mut db: Database, game_id: i64) -> Vec<playcaddy.model.LaunchAction> needs { std.sys.Fs } fails { DbError } {
+    let recs = list_game_actions(mut db, game_id)?
+    let out: Vec<playcaddy.model.LaunchAction> = []
+    for rec in recs {
+        out.push(GameActionRecord.to_launch_action(rec))
+    }
+    out
+}
+
+pub fn delete_game_action(
+    mut db: Database,
+    game_id: i64,
+    origin: str,
+    ordinal: i64,
+) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id), val_text(origin), val_i64(ordinal)]
+    let _ = db_exec_params(
+        mut db,
+        "DELETE FROM game_actions WHERE game_id = ? AND origin = ? AND ordinal = ?",
+        params.view_of(),
+        "delete_game_action",
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// media
+// ---------------------------------------------------------------------------
+
+pub fn upsert_media(mut db: Database, media: MediaRecord) -> i64 needs { std.sys.Fs } fails { DbError } {
+    if media.owner_guid.trim().is_empty() || media.role.trim().is_empty() || media.location.trim().is_empty() {
+        fail .InvalidArgument { detail: "media owner_guid, role, and location must not be empty" }
+    }
+    let origin = if media.origin.is_empty() { "playcaddy" } else { media.origin.clone() }
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_opt_i64(media.game_id),
+        val_text(media.owner_guid),
+        val_text(media.role),
+        val_text(media.storage),
+        val_text(media.location),
+        val_opt_i64(media.byte_size),
+        val_text(origin),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO media(game_id, owner_guid, role, storage, location, byte_size, origin) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(owner_guid, role, location) DO UPDATE SET game_id = excluded.game_id, storage = excluded.storage, byte_size = excluded.byte_size, origin = excluded.origin",
+        params.view_of(),
+        "upsert_media",
+    )?
+    let lookup_p: Vec<bsqlite.OwnedVal> = [val_text(media.owner_guid), val_text(media.role), val_text(media.location)]
+    let r = db_query_params(
+        mut db,
+        "SELECT id FROM media WHERE owner_guid = ? AND role = ? AND location = ?",
+        lookup_p.view_of(),
+        "lookup media id",
+    )?
+    match r.get(0u64) {
+        .Some(row) => col_i64(row, 0u64),
+        .None => db_last_insert_rowid(db),
+    }
+}
+
+pub fn list_game_media(mut db: Database, game_id: i64) -> Vec<MediaRecord> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT id, game_id, owner_guid, role, storage, location, byte_size, origin FROM media WHERE game_id = ? ORDER BY role, id",
+        params.view_of(),
+        "list_game_media",
+    )?
+    let out: Vec<MediaRecord> = []
+    for r in rows.rows {
+        out.push(MediaRecord {
+            id: col_i64(r, 0u64),
+            game_id: col_opt_i64(r, 1u64),
+            owner_guid: col_str(r, 2u64),
+            role: col_str(r, 3u64),
+            storage: col_str(r, 4u64),
+            location: col_str(r, 5u64),
+            byte_size: col_opt_i64(r, 6u64),
+            origin: col_str(r, 7u64),
+        })
+    }
+    out
+}
+
+pub fn delete_media(mut db: Database, media_id: i64) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(media_id)]
+    let _ = db_exec_params(mut db, "DELETE FROM media WHERE id = ?", params.view_of(), "delete_media")?
+}
+
+// ---------------------------------------------------------------------------
+// hltb
+// ---------------------------------------------------------------------------
+
+pub fn upsert_hltb(mut db: Database, h: playcaddy.model.HltbSummary) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_i64(h.game_id),
+        val_opt_text_nonempty(h.hltb_id),
+        val_opt_text_nonempty(h.url),
+        val_opt_i64(h.main_story_s),
+        val_opt_i64(h.main_extra_s),
+        val_opt_i64(h.completionist_s),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO hltb(game_id, hltb_id, url, main_story_s, main_extra_s, completionist_s) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(game_id) DO UPDATE SET hltb_id = excluded.hltb_id, url = excluded.url, main_story_s = excluded.main_story_s, main_extra_s = excluded.main_extra_s, completionist_s = excluded.completionist_s",
+        params.view_of(),
+        "upsert_hltb",
+    )?
+}
+
+pub fn get_hltb(mut db: Database, game_id: i64) -> Option<playcaddy.model.HltbSummary> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT game_id, hltb_id, url, main_story_s, main_extra_s, completionist_s FROM hltb WHERE game_id = ?",
+        params.view_of(),
+        "get_hltb",
+    )?
+    match rows.get(0u64) {
+        .Some(r) => .Some(playcaddy.model.HltbSummary {
+            game_id: col_i64(r, 0u64),
+            hltb_id: col_str(r, 1u64),
+            url: col_str(r, 2u64),
+            main_story_s: col_opt_i64(r, 3u64),
+            main_extra_s: col_opt_i64(r, 4u64),
+            completionist_s: col_opt_i64(r, 5u64),
+        }),
+        .None => .None,
+    }
+}
+
+pub fn delete_hltb(mut db: Database, game_id: i64) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let _ = db_exec_params(mut db, "DELETE FROM hltb WHERE game_id = ?", params.view_of(), "delete_hltb")?
+}

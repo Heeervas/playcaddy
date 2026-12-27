@@ -1,0 +1,645 @@
+/// Terms, game_terms, collections, collection_items, and duplicate_groups/duplicate_members repositories.
+namespace playcaddy.db
+
+@derive(Eq)
+pub struct TermRecord {
+    pub id: i64,
+    pub kind: str,
+    pub legacy_guid: Option<str>,
+    pub name: str,
+    pub raw_json: str,
+}
+
+@derive(Eq)
+pub struct GameTermRecord {
+    pub game_id: i64,
+    pub term_id: i64,
+    pub role: str,
+    pub ordinal: i64,
+    pub origin: str,
+}
+
+@derive(Eq)
+pub struct CollectionRecord {
+    pub id: i64,
+    pub kind: str,
+    pub external_key: Option<str>,
+    pub name: str,
+    pub rules_json: str,
+    pub origin: str,
+}
+
+@derive(Eq)
+pub struct CollectionItemRecord {
+    pub collection_id: i64,
+    pub ordinal: i64,
+    pub game_id: Option<i64>,
+    pub legacy_guid: str,
+}
+
+@derive(Eq)
+pub struct DuplicateGroupRecord {
+    pub id: i64,
+    pub group_key: str,
+    pub created_at: str,
+}
+
+@derive(Copy, Eq)
+pub struct DuplicateMemberRecord {
+    pub group_id: i64,
+    pub game_id: i64,
+    pub is_primary: bool,
+}
+
+// ---------------------------------------------------------------------------
+// terms & game_terms
+// ---------------------------------------------------------------------------
+
+pub fn upsert_term(mut db: Database, term: TermRecord) -> i64 needs { std.sys.Fs } fails { DbError } {
+    if term.kind.trim().is_empty() || term.name.trim().is_empty() {
+        fail .InvalidArgument { detail: "term kind and name must not be empty" }
+    }
+    match term.legacy_guid {
+        .Some(guid) if !guid.is_empty() => {
+            let params: Vec<bsqlite.OwnedVal> = [
+                val_text(term.kind),
+                val_text(guid),
+                val_text(term.name),
+                val_opt_text_nonempty(term.raw_json),
+            ]
+            let _ = db_exec_params(
+                mut db,
+                "INSERT INTO terms(kind, legacy_guid, name, raw_json) VALUES (?, ?, ?, ?) ON CONFLICT(kind, legacy_guid) DO UPDATE SET name = excluded.name, raw_json = excluded.raw_json",
+                params.view_of(),
+                "upsert_term by guid",
+            )?
+            let lp: Vec<bsqlite.OwnedVal> = [val_text(term.kind), val_text(guid)]
+            let r = db_query_params(mut db, "SELECT id FROM terms WHERE kind = ? AND legacy_guid = ?", lp.view_of(), "lookup term")?
+            match r.get(0u64) {
+                .Some(row) => col_i64(row, 0u64),
+                .None => db_last_insert_rowid(db),
+            }
+        }
+        _ => {
+            if term.id > 0i64 {
+                let params: Vec<bsqlite.OwnedVal> = [
+                    val_text(term.kind),
+                    val_text(term.name),
+                    val_opt_text_nonempty(term.raw_json),
+                    val_i64(term.id),
+                ]
+                let affected = db_exec_params(
+                    mut db,
+                    "UPDATE terms SET kind = ?, name = ?, raw_json = ? WHERE id = ?",
+                    params.view_of(),
+                    "update term by id",
+                )?
+                if affected > 0i64 {
+                    return term.id
+                }
+            }
+            let params: Vec<bsqlite.OwnedVal> = [
+                val_text(term.kind),
+                bsqlite.OwnedVal.Null,
+                val_text(term.name),
+                val_opt_text_nonempty(term.raw_json),
+            ]
+            let _ = db_exec_params(
+                mut db,
+                "INSERT INTO terms(kind, legacy_guid, name, raw_json) VALUES (?, ?, ?, ?)",
+                params.view_of(),
+                "insert term",
+            )?
+            db_last_insert_rowid(db)
+        }
+    }
+}
+
+pub fn get_term(mut db: Database, term_id: i64) -> TermRecord needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(term_id)]
+    let rows = db_query_params(mut db, "SELECT id, kind, legacy_guid, name, raw_json FROM terms WHERE id = ?", params.view_of(), "get_term")?
+    match rows.get(0u64) {
+        .Some(r) => TermRecord {
+            id: col_i64(r, 0u64),
+            kind: col_str(r, 1u64),
+            legacy_guid: col_opt_str(r, 2u64),
+            name: col_str(r, 3u64),
+            raw_json: col_str(r, 4u64),
+        },
+        .None => fail .NotFound { entity: "term id=$term_id" },
+    }
+}
+
+pub fn list_terms(mut db: Database, kind_filter: str) -> Vec<TermRecord> needs { std.sys.Fs } fails { DbError } {
+    let rows = if kind_filter.trim().is_empty() {
+        db_query(mut db, "SELECT id, kind, legacy_guid, name, raw_json FROM terms ORDER BY kind, name, id", "list_terms")?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [val_text(kind_filter.trim())]
+        db_query_params(
+            mut db,
+            "SELECT id, kind, legacy_guid, name, raw_json FROM terms WHERE kind = ? ORDER BY name, id",
+            params.view_of(),
+            "list_terms by kind",
+        )?
+    }
+    let out: Vec<TermRecord> = []
+    for r in rows.rows {
+        out.push(TermRecord {
+            id: col_i64(r, 0u64),
+            kind: col_str(r, 1u64),
+            legacy_guid: col_opt_str(r, 2u64),
+            name: col_str(r, 3u64),
+            raw_json: col_str(r, 4u64),
+        })
+    }
+    out
+}
+
+pub fn delete_term(mut db: Database, term_id: i64) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(term_id)]
+    let affected = db_exec_params(mut db, "DELETE FROM terms WHERE id = ?", params.view_of(), "delete_term")?
+    if affected == 0i64 {
+        fail .NotFound { entity: "term id=$term_id" }
+    }
+}
+
+pub fn upsert_game_term(mut db: Database, link: GameTermRecord) needs { std.sys.Fs } fails { DbError } {
+    if link.role.trim().is_empty() {
+        fail .InvalidArgument { detail: "game_term role must not be empty" }
+    }
+    let origin = if link.origin.is_empty() { "playcaddy" } else { link.origin.clone() }
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_i64(link.game_id),
+        val_i64(link.term_id),
+        val_text(link.role),
+        val_i64(link.ordinal),
+        val_text(origin),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO game_terms(game_id, term_id, role, ordinal, origin) VALUES (?, ?, ?, ?, ?) ON CONFLICT(game_id, term_id, role) DO UPDATE SET ordinal = excluded.ordinal, origin = excluded.origin",
+        params.view_of(),
+        "upsert_game_term",
+    )?
+}
+
+pub fn list_game_terms(mut db: Database, game_id: i64) -> Vec<GameTermRecord> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT game_id, term_id, role, ordinal, origin FROM game_terms WHERE game_id = ? ORDER BY role, ordinal, term_id",
+        params.view_of(),
+        "list_game_terms",
+    )?
+    let out: Vec<GameTermRecord> = []
+    for r in rows.rows {
+        out.push(GameTermRecord {
+            game_id: col_i64(r, 0u64),
+            term_id: col_i64(r, 1u64),
+            role: col_str(r, 2u64),
+            ordinal: col_i64(r, 3u64),
+            origin: col_str(r, 4u64),
+        })
+    }
+    out
+}
+
+pub fn delete_game_term(mut db: Database, game_id: i64, term_id: i64, role: str) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id), val_i64(term_id), val_text(role)]
+    let _ = db_exec_params(
+        mut db,
+        "DELETE FROM game_terms WHERE game_id = ? AND term_id = ? AND role = ?",
+        params.view_of(),
+        "delete_game_term",
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// collections & collection_items
+// ---------------------------------------------------------------------------
+
+pub fn upsert_collection(mut db: Database, col: CollectionRecord) -> i64 needs { std.sys.Fs } fails { DbError } {
+    if col.kind.trim().is_empty() || col.name.trim().is_empty() {
+        fail .InvalidArgument { detail: "collection kind and name must not be empty" }
+    }
+    let origin = if col.origin.is_empty() { "playcaddy" } else { col.origin.clone() }
+    match col.external_key {
+        .Some(ek) if !ek.is_empty() => {
+            let params: Vec<bsqlite.OwnedVal> = [
+                val_text(col.kind),
+                val_text(ek),
+                val_text(col.name),
+                val_opt_text_nonempty(col.rules_json),
+                val_text(origin),
+            ]
+            let _ = db_exec_params(
+                mut db,
+                "INSERT INTO collections(kind, external_key, name, rules_json, origin) VALUES (?, ?, ?, ?, ?) ON CONFLICT(kind, external_key) DO UPDATE SET name = excluded.name, rules_json = excluded.rules_json, origin = excluded.origin",
+                params.view_of(),
+                "upsert_collection by key",
+            )?
+            let lp: Vec<bsqlite.OwnedVal> = [val_text(col.kind), val_text(ek)]
+            let r = db_query_params(mut db, "SELECT id FROM collections WHERE kind = ? AND external_key = ?", lp.view_of(), "lookup collection")?
+            match r.get(0u64) {
+                .Some(row) => col_i64(row, 0u64),
+                .None => db_last_insert_rowid(db),
+            }
+        }
+        _ => {
+            if col.id > 0i64 {
+                let params: Vec<bsqlite.OwnedVal> = [
+                    val_text(col.kind),
+                    val_text(col.name),
+                    val_opt_text_nonempty(col.rules_json),
+                    val_text(origin),
+                    val_i64(col.id),
+                ]
+                let affected = db_exec_params(
+                    mut db,
+                    "UPDATE collections SET kind = ?, name = ?, rules_json = ?, origin = ? WHERE id = ?",
+                    params.view_of(),
+                    "update collection",
+                )?
+                if affected > 0i64 {
+                    return col.id
+                }
+            }
+            let params: Vec<bsqlite.OwnedVal> = [
+                val_text(col.kind),
+                bsqlite.OwnedVal.Null,
+                val_text(col.name),
+                val_opt_text_nonempty(col.rules_json),
+                val_text(origin),
+            ]
+            let _ = db_exec_params(
+                mut db,
+                "INSERT INTO collections(kind, external_key, name, rules_json, origin) VALUES (?, ?, ?, ?, ?)",
+                params.view_of(),
+                "insert collection",
+            )?
+            db_last_insert_rowid(db)
+        }
+    }
+}
+
+pub fn update_collection(
+    mut db: Database,
+    collection_id: i64,
+    name: str,
+    rules_json: str,
+) needs { std.sys.Fs } fails { DbError } {
+    if name.trim().is_empty() {
+        fail .InvalidArgument { detail: "collection name must not be empty" }
+    }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(name), val_opt_text_nonempty(rules_json), val_i64(collection_id)]
+    let affected = db_exec_params(
+        mut db,
+        "UPDATE collections SET name = ?, rules_json = ? WHERE id = ?",
+        params.view_of(),
+        "update_collection",
+    )?
+    if affected == 0i64 {
+        fail .NotFound { entity: "collection id=$collection_id" }
+    }
+}
+
+pub fn get_collection(mut db: Database, collection_id: i64) -> CollectionRecord needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(collection_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT id, kind, external_key, name, rules_json, origin FROM collections WHERE id = ?",
+        params.view_of(),
+        "get_collection",
+    )?
+    match rows.get(0u64) {
+        .Some(r) => CollectionRecord {
+            id: col_i64(r, 0u64),
+            kind: col_str(r, 1u64),
+            external_key: col_opt_str(r, 2u64),
+            name: col_str(r, 3u64),
+            rules_json: col_str(r, 4u64),
+            origin: col_str(r, 5u64),
+        },
+        .None => fail .NotFound { entity: "collection id=$collection_id" },
+    }
+}
+
+pub fn list_collections(mut db: Database, kind_filter: str) -> Vec<CollectionRecord> needs { std.sys.Fs } fails { DbError } {
+    let rows = if kind_filter.trim().is_empty() {
+        db_query(mut db, "SELECT id, kind, external_key, name, rules_json, origin FROM collections ORDER BY kind, name, id", "list_collections")?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [val_text(kind_filter.trim())]
+        db_query_params(
+            mut db,
+            "SELECT id, kind, external_key, name, rules_json, origin FROM collections WHERE kind = ? ORDER BY name, id",
+            params.view_of(),
+            "list_collections by kind",
+        )?
+    }
+    let out: Vec<CollectionRecord> = []
+    for r in rows.rows {
+        out.push(CollectionRecord {
+            id: col_i64(r, 0u64),
+            kind: col_str(r, 1u64),
+            external_key: col_opt_str(r, 2u64),
+            name: col_str(r, 3u64),
+            rules_json: col_str(r, 4u64),
+            origin: col_str(r, 5u64),
+        })
+    }
+    out
+}
+
+pub fn delete_collection(mut db: Database, collection_id: i64) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(collection_id)]
+    let affected = db_exec_params(mut db, "DELETE FROM collections WHERE id = ?", params.view_of(), "delete_collection")?
+    if affected == 0i64 {
+        fail .NotFound { entity: "collection id=$collection_id" }
+    }
+}
+
+pub fn upsert_collection_item(mut db: Database, item: CollectionItemRecord) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_i64(item.collection_id),
+        val_i64(item.ordinal),
+        val_opt_i64(item.game_id),
+        val_opt_text_nonempty(item.legacy_guid),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO collection_items(collection_id, ordinal, game_id, legacy_guid) VALUES (?, ?, ?, ?) ON CONFLICT(collection_id, ordinal) DO UPDATE SET game_id = excluded.game_id, legacy_guid = excluded.legacy_guid",
+        params.view_of(),
+        "upsert_collection_item",
+    )?
+}
+
+pub fn list_collection_items(mut db: Database, collection_id: i64) -> Vec<CollectionItemRecord> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(collection_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT collection_id, ordinal, game_id, legacy_guid FROM collection_items WHERE collection_id = ? ORDER BY ordinal",
+        params.view_of(),
+        "list_collection_items",
+    )?
+    let out: Vec<CollectionItemRecord> = []
+    for r in rows.rows {
+        out.push(CollectionItemRecord {
+            collection_id: col_i64(r, 0u64),
+            ordinal: col_i64(r, 1u64),
+            game_id: col_opt_i64(r, 2u64),
+            legacy_guid: col_str(r, 3u64),
+        })
+    }
+    out
+}
+
+pub fn delete_collection_item(mut db: Database, collection_id: i64, ordinal: i64) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(collection_id), val_i64(ordinal)]
+    let _ = db_exec_params(
+        mut db,
+        "DELETE FROM collection_items WHERE collection_id = ? AND ordinal = ?",
+        params.view_of(),
+        "delete_collection_item",
+    )?
+}
+
+/// Pure helper filtering a collection's items when removing `remove_game_id`.
+/// Strictly preserves unresolved entries (`game_id == .None`) and every retained item's `legacy_guid`,
+/// re-compacting `ordinal` sequentially from `0`.
+pub fn filter_collection_items_removing_game(
+    items: [CollectionItemRecord],
+    remove_game_id: i64,
+) -> Vec<CollectionItemRecord> {
+    let kept: Vec<CollectionItemRecord> = []
+    let ord: i64 = 0i64
+    for item in items {
+        if item.game_id != .Some(remove_game_id) {
+            kept.push(CollectionItemRecord {
+                collection_id: item.collection_id,
+                ordinal: ord,
+                game_id: item.game_id,
+                legacy_guid: item.legacy_guid.clone(),
+            })
+            ord += 1i64
+        }
+    }
+    kept
+}
+
+/// Removes rows matching `game_id` from `collection_id` while preserving unresolved entries
+/// (`game_id IS NULL`) and every retained item's `legacy_guid`.
+pub fn remove_collection_game(
+    mut db: Database,
+    collection_id: i64,
+    game_id: i64,
+) needs { std.sys.Fs } fails { DbError } {
+    db.in_or_new_transaction({ mut tx: Database =>
+        let _ = get_collection(mut tx, collection_id)?
+        let existing = list_collection_items(mut tx, collection_id)?
+        let kept = filter_collection_items_removing_game(existing.view_of(), game_id)
+        let del_p: Vec<bsqlite.OwnedVal> = [val_i64(collection_id)]
+        let _ = db_exec_params(
+            mut tx,
+            "DELETE FROM collection_items WHERE collection_id = ?",
+            del_p.view_of(),
+            "clear collection_items for removal",
+        )?
+        for item in kept {
+            let ins_p: Vec<bsqlite.OwnedVal> = [
+                val_i64(item.collection_id),
+                val_i64(item.ordinal),
+                val_opt_i64(item.game_id),
+                val_opt_text_nonempty(item.legacy_guid),
+            ]
+            let _ = db_exec_params(
+                mut tx,
+                "INSERT INTO collection_items(collection_id, ordinal, game_id, legacy_guid) VALUES (?, ?, ?, ?)",
+                ins_p.view_of(),
+                "reinsert retained collection_item",
+            )?
+        }
+    })?
+}
+
+pub fn replace_collection_items(
+    mut db: Database,
+    collection_id: i64,
+    game_ids: [i64],
+) needs { std.sys.Fs } fails { DbError } {
+    db.in_or_new_transaction({ mut tx: Database =>
+        let _ = get_collection(mut tx, collection_id)?
+        let del_p: Vec<bsqlite.OwnedVal> = [val_i64(collection_id)]
+        let _ = db_exec_params(mut tx, "DELETE FROM collection_items WHERE collection_id = ?", del_p.view_of(), "clear collection_items")?
+        let ord: i64 = 0i64
+        for gid in game_ids {
+            let ins_p: Vec<bsqlite.OwnedVal> = [val_i64(collection_id), val_i64(ord), val_i64(gid), bsqlite.OwnedVal.Null]
+            let _ = db_exec_params(
+                mut tx,
+                "INSERT INTO collection_items(collection_id, ordinal, game_id, legacy_guid) VALUES (?, ?, ?, ?)",
+                ins_p.view_of(),
+                "insert collection_item",
+            )?
+            ord += 1i64
+        }
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// duplicate_groups & duplicate_members
+// ---------------------------------------------------------------------------
+
+pub fn insert_duplicate_group(
+    mut db: Database,
+    group_key: str,
+) -> DuplicateGroupRecord needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    if group_key.trim().is_empty() {
+        fail .InvalidArgument { detail: "duplicate group_key must not be empty" }
+    }
+    db.sync_clock()
+    let created_at = now_rfc3339()
+    let params: Vec<bsqlite.OwnedVal> = [val_text(group_key), val_text(created_at)]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO duplicate_groups(group_key, created_at) VALUES (?, ?)",
+        params.view_of(),
+        "insert_duplicate_group",
+    )?
+    let id = db_last_insert_rowid(db)
+    DuplicateGroupRecord {
+        id: id,
+        group_key: group_key.clone(),
+        created_at: created_at,
+    }
+}
+
+pub fn get_duplicate_group(mut db: Database, group_id: i64) -> DuplicateGroupRecord needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(group_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT id, group_key, created_at FROM duplicate_groups WHERE id = ?",
+        params.view_of(),
+        "get_duplicate_group",
+    )?
+    match rows.get(0u64) {
+        .Some(r) => DuplicateGroupRecord {
+            id: col_i64(r, 0u64),
+            group_key: col_str(r, 1u64),
+            created_at: col_str(r, 2u64),
+        },
+        .None => fail .NotFound { entity: "duplicate_group id=$group_id" },
+    }
+}
+
+pub fn list_duplicate_groups(mut db: Database) -> Vec<DuplicateGroupRecord> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(mut db, "SELECT id, group_key, created_at FROM duplicate_groups ORDER BY id", "list_duplicate_groups")?
+    let out: Vec<DuplicateGroupRecord> = []
+    for r in rows.rows {
+        out.push(DuplicateGroupRecord {
+            id: col_i64(r, 0u64),
+            group_key: col_str(r, 1u64),
+            created_at: col_str(r, 2u64),
+        })
+    }
+    out
+}
+
+pub fn delete_duplicate_group(mut db: Database, group_id: i64) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(group_id)]
+    let affected = db_exec_params(mut db, "DELETE FROM duplicate_groups WHERE id = ?", params.view_of(), "delete_duplicate_group")?
+    if affected == 0i64 {
+        fail .NotFound { entity: "duplicate_group id=$group_id" }
+    }
+}
+
+pub fn upsert_duplicate_member(mut db: Database, member: DuplicateMemberRecord) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(member.group_id), val_i64(member.game_id), val_bool(member.is_primary)]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO duplicate_members(group_id, game_id, is_primary) VALUES (?, ?, ?) ON CONFLICT(group_id, game_id) DO UPDATE SET is_primary = excluded.is_primary",
+        params.view_of(),
+        "upsert_duplicate_member",
+    )?
+}
+
+pub fn list_duplicate_members(mut db: Database, group_id: i64) -> Vec<DuplicateMemberRecord> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(group_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT group_id, game_id, is_primary FROM duplicate_members WHERE group_id = ? ORDER BY is_primary DESC, game_id",
+        params.view_of(),
+        "list_duplicate_members",
+    )?
+    let out: Vec<DuplicateMemberRecord> = []
+    for r in rows.rows {
+        out.push(DuplicateMemberRecord {
+            group_id: col_i64(r, 0u64),
+            game_id: col_i64(r, 1u64),
+            is_primary: col_bool(r, 2u64),
+        })
+    }
+    out
+}
+
+pub fn set_primary_duplicate_member(
+    mut db: Database,
+    group_id: i64,
+    primary_game_id: i64,
+) needs { std.sys.Fs } fails { DbError } {
+    db.in_or_new_transaction({ mut tx: Database =>
+        let chk_p: Vec<bsqlite.OwnedVal> = [val_i64(group_id), val_i64(primary_game_id)]
+        let chk = db_query_params(
+            mut tx,
+            "SELECT 1 FROM duplicate_members WHERE group_id = ? AND game_id = ?",
+            chk_p.view_of(),
+            "check duplicate member",
+        )?
+        if chk.is_empty() {
+            fail .NotFound { entity: "duplicate_member group=$group_id game=$primary_game_id" }
+        }
+        let reset_p: Vec<bsqlite.OwnedVal> = [val_i64(group_id)]
+        let _ = db_exec_params(
+            mut tx,
+            "UPDATE duplicate_members SET is_primary = 0 WHERE group_id = ?",
+            reset_p.view_of(),
+            "reset primary duplicate",
+        )?
+        let set_p: Vec<bsqlite.OwnedVal> = [val_i64(group_id), val_i64(primary_game_id)]
+        let _ = db_exec_params(
+            mut tx,
+            "UPDATE duplicate_members SET is_primary = 1 WHERE group_id = ? AND game_id = ?",
+            set_p.view_of(),
+            "set primary duplicate",
+        )?
+    })?
+}
+
+/// Removes `game_id` from `group_id` and repairs the group atomically:
+/// promotes the lowest surviving `game_id` to primary if the primary was removed,
+/// or dissolves the group if `<= 1` member remains.
+pub fn delete_duplicate_member(mut db: Database, group_id: i64, game_id: i64) needs { std.sys.Fs } fails { DbError } {
+    db.in_or_new_transaction({ mut tx: Database =>
+        let params: Vec<bsqlite.OwnedVal> = [val_i64(group_id), val_i64(game_id)]
+        let _ = db_exec_params(
+            mut tx,
+            "DELETE FROM duplicate_members WHERE group_id = ? AND game_id = ?",
+            params.view_of(),
+            "delete_duplicate_member",
+        )?
+        let remaining = list_duplicate_members(mut tx, group_id)?
+        match plan_duplicate_group_after_delete(remaining.view_of()) {
+            .DeleteGroup => {
+                let del_g: Vec<bsqlite.OwnedVal> = [val_i64(group_id)]
+                let _ = db_exec_params(
+                    mut tx,
+                    "DELETE FROM duplicate_groups WHERE id = ?",
+                    del_g.view_of(),
+                    "dissolve degenerate duplicate group",
+                )?
+            }
+            .PromotePrimary { game_id: next_primary } => {
+                set_primary_duplicate_member(mut tx, group_id, next_primary)?
+            }
+            .KeepAsIs => (),
+        }
+    })?
+}

@@ -1,0 +1,530 @@
+/// Comprehensive VM tests for `playcaddy.launch`.
+namespace playcaddy.launch
+
+priv fn sample_game(name: str, install_dir: str) -> playcaddy.model.GameRecord {
+    playcaddy.model.GameRecord {
+        id: 0i64,
+        legacy_guid: "",
+        name: name.clone(),
+        sorting_name: "",
+        description: "",
+        notes: "",
+        install_directory: install_dir.clone(),
+        is_installed: true,
+        is_hidden: false,
+        is_favorite: false,
+        imported_playtime_s: 0i64,
+        imported_play_count: 0i64,
+        native_playtime_s: 0i64,
+        adjustment_playtime_s: 0i64,
+        last_activity: "",
+        added: "",
+        modified: "",
+        release_date: "",
+        user_score: .None,
+        critic_score: .None,
+        community_score: .None,
+        install_size: .None,
+        primary_source: "",
+        cover_path: "",
+        background_path: "",
+        logo_path: "",
+        microtrailer_path: "",
+    }
+}
+
+@tag("db_native")
+test "launch resolves preferred play action, explicit ordinal, and target classification" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = playcaddy.db.Database.open_memory()?
+        defer playcaddy.db.Database.close(move db)
+
+        let gid = playcaddy.db.insert_game(mut db, sample_game("Portal", "C:\\Games\\Portal"))?
+        playcaddy.db.upsert_game_action(mut db, playcaddy.db.GameActionRecord {
+            game_id: gid,
+            origin: "playcaddy",
+            ordinal: 0i64,
+            name: "Config Tool",
+            action_type: "file",
+            path: "{InstallDir}\\config.exe",
+            arguments: "--safe-mode",
+            working_dir: "{InstallDir}",
+            is_play_action: false,
+            raw_json: "{}",
+        })?
+        playcaddy.db.upsert_game_action(mut db, playcaddy.db.GameActionRecord {
+            game_id: gid,
+            origin: "playcaddy",
+            ordinal: 1i64,
+            name: "Play Steam",
+            action_type: "url",
+            path: "steam://run/400",
+            arguments: "",
+            working_dir: "",
+            is_play_action: true,
+            raw_json: "{}",
+        })?
+
+        // Default chooses is_play_action=true (ordinal 1)
+        let plan_default = plan_launch(mut db, gid, .None)?
+        assert plan_default.action_ordinal == 1i64
+        assert plan_default.suppress_focus_steal
+        match plan_default.target {
+            .UriScheme { scheme, uri } => {
+                assert scheme == "steam"
+                assert uri == "steam://run/400"
+            }
+            _ => assert false,
+        }
+
+        // Explicit ordinal 0 selects executable and expands {InstallDir}
+        let plan_cfg = plan_launch(mut db, gid, .Some(0i64))?
+        assert plan_cfg.action_ordinal == 0i64
+        match plan_cfg.target {
+            .Executable { program, args, working_dir } => {
+                assert program == "C:\\Games\\Portal\\config.exe"
+                assert working_dir == "C:\\Games\\Portal"
+                assert args.len() == 1u64 && args[0] == "--safe-mode"
+            }
+            _ => assert false,
+        }
+
+        // EmulatorRom classification
+        let emu_plan = plan_action(gid, playcaddy.model.LaunchAction {
+            ordinal: 2i64,
+            name: "Dolphin",
+            action_type: "emulator",
+            path: "C:\\Emulators\\Dolphin.exe",
+            arguments: "-b -e \"C:\\ROMs\\Metroid Prime.rvz\"",
+            working_dir: "C:\\Emulators",
+            is_play_action: true,
+        }, "")?
+        match emu_plan.target {
+            .EmulatorRom { emulator, rom_path, args, working_dir } => {
+                assert emulator == "C:\\Emulators\\Dolphin.exe"
+                assert rom_path == "C:\\ROMs\\Metroid Prime.rvz"
+                assert working_dir == "C:\\Emulators"
+                assert args.len() == 3u64
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "launch URI allowlist and shell/control-char injection rejection" {
+    // Allowlisted schemes pass
+    assert is_allowed_uri_scheme("steam")
+    assert is_allowed_uri_scheme("COM.EPICGAMES.LAUNCHER")
+    assert is_allowed_uri_scheme("uplay")
+    assert is_allowed_uri_scheme("origin")
+    assert is_allowed_uri_scheme("origin2")
+    assert is_allowed_uri_scheme("ea")
+    assert is_allowed_uri_scheme("battlenet")
+    assert is_allowed_uri_scheme("goggalaxy")
+    assert is_allowed_uri_scheme("xbox")
+    assert is_allowed_uri_scheme("ms-windows-store")
+    assert is_allowed_uri_scheme("playcaddy")
+
+    // Epic query param with single '&' passes
+    assert validate_uri("com.epicgames.launcher://apps/Foo?action=launch&silent=true")? == "com.epicgames.launcher"
+
+    // Disallowed schemes rejected
+    let bad_js = try validate_uri("javascript:alert(1)")
+    match bad_js {
+        .Err(.DisallowedUriScheme { scheme }) => assert scheme == "javascript",
+        _ => assert false,
+    }
+    let bad_file = try validate_uri("file:///C:/Windows/System32/cmd.exe")
+    match bad_file {
+        .Err(.DisallowedUriScheme { scheme }) => assert scheme == "file",
+        _ => assert false,
+    }
+    let bad_http = try validate_uri("https://evil.example/payload")
+    match bad_http {
+        .Err(.DisallowedUriScheme { .. }) => {}
+        _ => assert false,
+    }
+
+    // Shell metacharacters and control characters rejected in URIs
+    assert (try validate_uri("steam://run/400|calc")).is_err()
+    assert (try validate_uri("steam://run/400;calc")).is_err()
+    assert (try validate_uri("steam://run/400\ncalc")).is_err()
+    assert (try validate_uri("steam://run/400&&calc")).is_err()
+    assert (try validate_uri("steam://run/400?a=1&&b=2")).is_err()
+
+    // Executable path & arguments reject control chars and shell metacharacters
+    let bad_exe = try plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Bad",
+        action_type: "file",
+        path: "C:\\Games\\game.exe & calc.exe",
+        arguments: "",
+        working_dir: "",
+        is_play_action: true,
+    }, "")
+    assert bad_exe.is_err()
+
+    let bad_args = try parse_safe_arguments("--ok | whoami")
+    assert bad_args.is_err()
+    let bad_ctrl = try parse_safe_arguments("--ok\r\n--evil")
+    assert bad_ctrl.is_err()
+    let bad_quote = try parse_safe_arguments("--title \"unterminated")
+    assert bad_quote.is_err()
+}
+
+test "launch tracker zero-focus-stealing state machine" {
+    let plan = plan_action(42i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Play",
+        action_type: "url",
+        path: "steam://run/400",
+        arguments: "",
+        working_dir: "",
+        is_play_action: true,
+    }, "")?
+
+    let tracker = LaunchTracker.new()
+    assert tracker.state == .Idle
+    assert !tracker.can_request_focus()
+
+    tracker.begin_launch(plan, 1000i64)?
+    assert tracker.state == .Launching
+    assert !tracker.can_request_focus()
+
+    // Concurrent launch while active is rejected
+    let dup = try tracker.begin_launch(plan, 2000i64)
+    match dup {
+        .Err(.AlreadyRunning { active_game_id }) => assert active_game_id == 42i64,
+        _ => assert false,
+    }
+
+    tracker.mark_running()?
+    assert tracker.state == .Running
+    assert !tracker.can_request_focus()
+
+    tracker.mark_exiting()?
+    assert tracker.state == .Exiting
+    assert !tracker.can_request_focus()
+
+    // Clean exit when user stayed with game -> RestoreOnExit -> finish_focus_return -> Idle
+    let policy = tracker.complete_exit(false)?
+    assert policy == .RestoreOnExit
+    assert tracker.state == .ReturningFocus
+    assert tracker.can_request_focus()
+
+    tracker.finish_focus_return()?
+    assert tracker.state == .Idle
+    assert !tracker.can_request_focus()
+
+    // Exit when user switched to another app -> StayBackground directly to Idle (zero focus steal!)
+    tracker.begin_launch(plan, 3000i64)?
+    tracker.mark_running()?
+    tracker.mark_exiting()?
+    let bg_policy = tracker.complete_exit(true)?
+    assert bg_policy == .StayBackground
+    assert tracker.state == .Idle
+    assert !tracker.can_request_focus()
+}
+
+test "launch pure action selection, InstallDir expansion, and EmulatorRom planning" {
+    let actions: Vec<playcaddy.model.LaunchAction> = [
+        playcaddy.model.LaunchAction {
+            ordinal: 0i64,
+            name: "Config",
+            action_type: "file",
+            path: "{InstallDir}\\config.exe",
+            arguments: "--safe-mode",
+            working_dir: "{InstallDir}",
+            is_play_action: false,
+        },
+        playcaddy.model.LaunchAction {
+            ordinal: 2i64,
+            name: "Play DX12",
+            action_type: "file",
+            path: "{InstallDir}\\game_dx12.exe",
+            arguments: "-fullscreen \"My Profile\"",
+            working_dir: "{InstallDir}",
+            is_play_action: true,
+        },
+        playcaddy.model.LaunchAction {
+            ordinal: 1i64,
+            name: "Play Steam",
+            action_type: "url",
+            path: "steam://run/400",
+            arguments: "",
+            working_dir: "",
+            is_play_action: true,
+        },
+    ]
+
+    // Preferred play action selects lowest ordinal among is_play_action == true (ordinal 1)
+    let chosen = select_play_action(7i64, actions.view_of(), .None)?
+    assert chosen.ordinal == 1i64
+    let uri_plan = plan_action(7i64, chosen, "C:\\Games\\Portal")?
+    assert uri_plan.suppress_focus_steal
+    match uri_plan.target {
+        .UriScheme { scheme, uri } => {
+            assert scheme == "steam"
+            assert uri == "steam://run/400"
+        }
+        _ => assert false,
+    }
+
+    // Explicit ordinal 2 picks DX12 executable, expands {InstallDir}, preserves quoted argv
+    let dx12 = select_play_action(7i64, actions.view_of(), .Some(2i64))?
+    let exe_plan = plan_action(7i64, dx12, "C:\\Games\\Portal")?
+    match exe_plan.target {
+        .Executable { program, args, working_dir } => {
+            assert program == "C:\\Games\\Portal\\game_dx12.exe"
+            assert working_dir == "C:\\Games\\Portal"
+            assert args.len() == 2u64
+            assert args[0] == "-fullscreen"
+            assert args[1] == "My Profile"
+        }
+        _ => assert false,
+    }
+
+    // Missing explicit ordinal fails ActionNotFound
+    let miss_ord = try select_play_action(7i64, actions.view_of(), .Some(99i64))
+    match miss_ord {
+        .Err(.ActionNotFound { game_id, ordinal }) => assert game_id == 7i64 && ordinal == 99i64,
+        _ => assert false,
+    }
+
+    // Only non-play actions fails NoPlayAction when explicit_ordinal is None
+    let non_play: Vec<playcaddy.model.LaunchAction> = [actions[0].clone()]
+    let no_play = try select_play_action(7i64, non_play.view_of(), .None)
+    match no_play {
+        .Err(.NoPlayAction { game_id }) => assert game_id == 7i64,
+        _ => assert false,
+    }
+
+    // Emulator action with ROM succeeds; without ROM argument fails InvalidArguments
+    let emu_ok = plan_action(7i64, playcaddy.model.LaunchAction {
+        ordinal: 3i64,
+        name: "Dolphin",
+        action_type: "emulator",
+        path: "C:\\Emulators\\Dolphin.exe",
+        arguments: "-b -e \"C:\\ROMs\\Metroid Prime.rvz\"",
+        working_dir: "C:\\Emulators",
+        is_play_action: true,
+    }, "")?
+    match emu_ok.target {
+        .EmulatorRom { emulator, rom_path, args, working_dir } => {
+            assert emulator == "C:\\Emulators\\Dolphin.exe"
+            assert rom_path == "C:\\ROMs\\Metroid Prime.rvz"
+            assert working_dir == "C:\\Emulators"
+            assert args.len() == 3u64
+        }
+        _ => assert false,
+    }
+
+    let emu_no_rom = try plan_action(7i64, playcaddy.model.LaunchAction {
+        ordinal: 4i64,
+        name: "Dolphin",
+        action_type: "emulator",
+        path: "C:\\Emulators\\Dolphin.exe",
+        arguments: "",
+        working_dir: "",
+        is_play_action: true,
+    }, "")
+    assert emu_no_rom.is_err()
+}
+
+test "launch rejects shell and script interpreters as executable or emulator" {
+    assert is_disallowed_interpreter("cmd")
+    assert is_disallowed_interpreter("C:\\Windows\\System32\\cmd.exe")
+    assert is_disallowed_interpreter("cmd.exe.")
+    assert is_disallowed_interpreter("C:\\Windows\\System32\\cmd.exe.. ")
+    assert is_disallowed_interpreter("POWERSHELL.EXE")
+    assert is_disallowed_interpreter("powershell.exe ")
+    assert is_disallowed_interpreter("pwsh")
+    assert is_disallowed_interpreter("wscript.exe")
+    assert is_disallowed_interpreter("cscript.exe")
+    assert is_disallowed_interpreter("mshta.exe")
+    assert is_disallowed_interpreter("/bin/bash")
+    assert is_disallowed_interpreter("/bin/sh")
+    assert !is_disallowed_interpreter("C:\\Games\\Portal\\portal.exe")
+
+    let cmd_res = try plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Evil CMD",
+        action_type: "file",
+        path: "C:\\Windows\\System32\\cmd.exe",
+        arguments: "/c calc.exe",
+        working_dir: "",
+        is_play_action: true,
+    }, "")
+    match cmd_res {
+        .Err(.DisallowedInterpreter { .. }) => {}
+        _ => assert false,
+    }
+
+    let cmd_dot = try plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Evil CMD Trailing Dot",
+        action_type: "file",
+        path: "C:\\Windows\\System32\\cmd.exe.",
+        arguments: "/c calc.exe",
+        working_dir: "",
+        is_play_action: true,
+    }, "")
+    match cmd_dot {
+        .Err(.DisallowedInterpreter { .. }) => {}
+        _ => assert false,
+    }
+
+    let ps_res = try plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Evil PS",
+        action_type: "file",
+        path: "powershell.exe",
+        arguments: "-Command Get-Process",
+        working_dir: "",
+        is_play_action: true,
+    }, "")
+    match ps_res {
+        .Err(.DisallowedInterpreter { .. }) => {}
+        _ => assert false,
+    }
+
+    let emu_shell = try plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Evil Emu",
+        action_type: "emulator",
+        path: "cmd.exe",
+        arguments: "/c game.rom",
+        working_dir: "",
+        is_play_action: true,
+    }, "")
+    match emu_shell {
+        .Err(.DisallowedInterpreter { .. }) => {}
+        _ => assert false,
+    }
+}
+
+test "launch safe InstallDir expansion rejects empty dir and never splits spaced paths into extra args" {
+    // Empty or whitespace install_directory fails MissingInstallDir whenever {InstallDir} is referenced
+    let empty_path = try plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Play",
+        action_type: "file",
+        path: "{InstallDir}\\game.exe",
+        arguments: "",
+        working_dir: "",
+        is_play_action: true,
+    }, "   ")
+    match empty_path {
+        .Err(.MissingInstallDir) => {}
+        _ => assert false,
+    }
+
+    let empty_arg = try plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Play",
+        action_type: "file",
+        path: "C:\\Games\\game.exe",
+        arguments: "--cfg={InstallDir}\\cfg.ini",
+        working_dir: "",
+        is_play_action: true,
+    }, "")
+    match empty_arg {
+        .Err(.MissingInstallDir) => {}
+        _ => assert false,
+    }
+
+    // Spaces inside install_directory MUST NOT split a single parsed token into multiple args
+    let spaced_dir = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Portal 2"
+    let plan = plan_action(1i64, playcaddy.model.LaunchAction {
+        ordinal: 0i64,
+        name: "Play",
+        action_type: "file",
+        path: "{InstallDir}\\portal2.exe",
+        arguments: "--dir={InstallDir} {InstallDir}\\mod.cfg",
+        working_dir: "{InstallDir}",
+        is_play_action: true,
+    }, spaced_dir)?
+    match plan.target {
+        .Executable { program, args, working_dir } => {
+            assert program == "$spaced_dir\\portal2.exe"
+            assert working_dir == spaced_dir
+            assert args.len() == 2u64
+            assert args[0] == "--dir=$spaced_dir"
+            assert args[1] == "$spaced_dir\\mod.cfg"
+        }
+        _ => assert false,
+    }
+}
+
+test "launch disambiguates actions by (origin, ordinal) with deterministic native precedence" {
+    let actions: Vec<playcaddy.db.GameActionRecord> = [
+        playcaddy.db.GameActionRecord {
+            game_id: 9i64,
+            origin: "playnite",
+            ordinal: 0i64,
+            name: "Imported Play",
+            action_type: "url",
+            path: "steam://run/400",
+            arguments: "",
+            working_dir: "",
+            is_play_action: true,
+            raw_json: "{}",
+        },
+        playcaddy.db.GameActionRecord {
+            game_id: 9i64,
+            origin: "playcaddy",
+            ordinal: 0i64,
+            name: "Native Play",
+            action_type: "url",
+            path: "steam://run/620",
+            arguments: "",
+            working_dir: "",
+            is_play_action: true,
+            raw_json: "{}",
+        },
+    ]
+
+    // Without explicit origin, native "playcaddy" takes precedence over imported "playnite" on shared ordinal 0
+    let default_pick = select_stored_play_action(9i64, actions.view_of(), .None, .None)?
+    assert default_pick.origin == "playcaddy"
+    assert default_pick.path == "steam://run/620"
+
+    let ord0_pick = select_stored_play_action(9i64, actions.view_of(), .None, .Some(0i64))?
+    assert ord0_pick.origin == "playcaddy"
+
+    // Explicit origin selects the imported action unambiguously
+    let imported_pick = select_stored_play_action(9i64, actions.view_of(), .Some("playnite"), .Some(0i64))?
+    assert imported_pick.origin == "playnite"
+    assert imported_pick.path == "steam://run/400"
+
+    // Lowest ordinal wins first even if imported (imported ordinal 0 beats native ordinal 5)
+    let mixed_ords: Vec<playcaddy.db.GameActionRecord> = [
+        playcaddy.db.GameActionRecord {
+            game_id: 9i64,
+            origin: "playnite",
+            ordinal: 0i64,
+            name: "Imported Primary",
+            action_type: "url",
+            path: "steam://run/400",
+            arguments: "",
+            working_dir: "",
+            is_play_action: true,
+            raw_json: "{}",
+        },
+        playcaddy.db.GameActionRecord {
+            game_id: 9i64,
+            origin: "playcaddy",
+            ordinal: 5i64,
+            name: "Native Secondary",
+            action_type: "url",
+            path: "steam://run/620",
+            arguments: "",
+            working_dir: "",
+            is_play_action: true,
+            raw_json: "{}",
+        },
+    ]
+    let lowest_wins = select_stored_play_action(9i64, mixed_ords.view_of(), .None, .None)?
+    assert lowest_wins.origin == "playnite"
+    assert lowest_wins.ordinal == 0i64
+}

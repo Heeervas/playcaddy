@@ -1,0 +1,553 @@
+/// Sessions, playtime_adjustments, achievements, plugin_kv, and settings repositories.
+namespace playcaddy.db
+
+@derive(Eq)
+pub struct PlaytimeAdjustmentRecord {
+    pub id: i64,
+    pub game_id: i64,
+    pub delta_s: i64,
+    pub reason: str,
+    pub created_at: str,
+}
+
+pub struct AchievementRecord {
+    pub game_id: i64,
+    pub provider: str,
+    pub achievement_key: str,
+    pub name: str,
+    pub description: str,
+    pub unlocked_icon: str,
+    pub locked_icon: str,
+    pub is_unlocked: bool,
+    pub unlocked_at: Option<str>,
+    pub is_hidden: bool,
+    pub rarity_percent: Option<f64>,
+}
+
+@derive(Eq)
+pub struct PluginKvRecord {
+    pub plugin_id: str,
+    pub key: str,
+    pub value_json: str,
+    pub updated_at: str,
+}
+
+@derive(Eq)
+pub struct SettingRecord {
+    pub key: str,
+    pub value_json: str,
+}
+
+@derive(Eq)
+pub struct SessionWithGame {
+    pub session: playcaddy.model.SessionRecord,
+    pub game_name: str,
+}
+
+// ---------------------------------------------------------------------------
+// sessions
+// ---------------------------------------------------------------------------
+
+/// Validates a session's `origin` and strictly rejects cross-origin overwrites on an existing
+/// keyed session (protecting both historical and native playtime classifications symmetrically).
+pub fn validate_session_origin_transition(
+    existing_origin: Option<str>,
+    incoming_origin: str,
+) -> str fails { DbError } {
+    let trimmed = incoming_origin.trim()
+    if trimmed.is_empty() {
+        fail .InvalidArgument { detail: "session origin must not be empty" }
+    }
+    match existing_origin {
+        .Some(prev) => {
+            if prev != trimmed {
+                fail .InvalidArgument {
+                    detail: "cannot overwrite session origin '$prev' with different origin '$trimmed'",
+                }
+            }
+            prev.clone()
+        }
+        .None => trimmed,
+    }
+}
+
+pub fn insert_session(
+    mut db: Database,
+    session: playcaddy.model.SessionRecord,
+) -> playcaddy.model.SessionRecord needs { std.sys.Fs } fails { DbError } {
+    if session.started_at.trim().is_empty() {
+        fail .InvalidArgument { detail: "session started_at must not be empty" }
+    }
+    if session.duration_s < 0i64 {
+        fail .InvalidArgument { detail: "session duration_s must be non-negative" }
+    }
+    let origin = validate_session_origin_transition(.None, session.origin)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_i64(session.game_id),
+        val_opt_text_nonempty(session.external_key),
+        val_text(session.started_at),
+        val_i64(session.duration_s),
+        val_text(origin),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO sessions(game_id, external_key, started_at, duration_s, origin) VALUES (?, ?, ?, ?, ?)",
+        params.view_of(),
+        "insert_session",
+    )?
+    let id = db_last_insert_rowid(db)
+    playcaddy.model.SessionRecord {
+        id: id,
+        game_id: session.game_id,
+        external_key: session.external_key.clone(),
+        started_at: session.started_at.clone(),
+        duration_s: session.duration_s,
+        origin: origin,
+    }
+}
+
+pub fn upsert_session(
+    mut db: Database,
+    session: playcaddy.model.SessionRecord,
+) -> playcaddy.model.SessionRecord needs { std.sys.Fs } fails { DbError } {
+    if session.external_key.is_empty() {
+        return insert_session(mut db, session)?
+    }
+    if session.started_at.trim().is_empty() {
+        fail .InvalidArgument { detail: "session started_at must not be empty" }
+    }
+    if session.duration_s < 0i64 {
+        fail .InvalidArgument { detail: "session duration_s must be non-negative" }
+    }
+    db.in_or_new_transaction({ mut tx: Database =>
+        let lp: Vec<bsqlite.OwnedVal> = [val_text(session.external_key)]
+        let existing_rows = db_query_params(
+            mut tx,
+            "SELECT id, origin FROM sessions WHERE external_key = ?",
+            lp.view_of(),
+            "lookup existing session by external_key",
+        )?
+        let existing_origin: Option<str> = match existing_rows.get(0u64) {
+            .Some(row) => .Some(col_str(row, 1u64)),
+            .None => .None,
+        }
+        let effective_origin = validate_session_origin_transition(existing_origin, session.origin)?
+        let params: Vec<bsqlite.OwnedVal> = [
+            val_i64(session.game_id),
+            val_text(session.external_key),
+            val_text(session.started_at),
+            val_i64(session.duration_s),
+            val_text(effective_origin),
+        ]
+        // Never overwrite an existing row's origin on conflict (preserves historical vs native separation).
+        let _ = db_exec_params(
+            mut tx,
+            "INSERT INTO sessions(game_id, external_key, started_at, duration_s, origin) VALUES (?, ?, ?, ?, ?) ON CONFLICT(external_key) DO UPDATE SET game_id = excluded.game_id, started_at = excluded.started_at, duration_s = excluded.duration_s",
+            params.view_of(),
+            "upsert_session",
+        )?
+        let r = db_query_params(mut tx, "SELECT id FROM sessions WHERE external_key = ?", lp.view_of(), "lookup session")?
+        let id = match r.get(0u64) {
+            .Some(row) => col_i64(row, 0u64),
+            .None => db_last_insert_rowid(tx),
+        }
+        playcaddy.model.SessionRecord {
+            id: id,
+            game_id: session.game_id,
+            external_key: session.external_key.clone(),
+            started_at: session.started_at.clone(),
+            duration_s: session.duration_s,
+            origin: effective_origin,
+        }
+    })?
+}
+
+pub fn list_game_sessions(
+    mut db: Database,
+    game_id: i64,
+    limit: u64,
+) -> Vec<playcaddy.model.SessionRecord> needs { std.sys.Fs } fails { DbError } {
+    if limit == 0u64 {
+        return []
+    }
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id), val_i64(limit.to_i64())]
+    let rows = db_query_params(
+        mut db,
+        "SELECT id, game_id, external_key, started_at, duration_s, origin FROM sessions WHERE game_id = ? ORDER BY started_at DESC, id DESC LIMIT ?",
+        params.view_of(),
+        "list_game_sessions",
+    )?
+    let out: Vec<playcaddy.model.SessionRecord> = []
+    for r in rows.rows {
+        out.push(playcaddy.model.SessionRecord {
+            id: col_i64(r, 0u64),
+            game_id: col_i64(r, 1u64),
+            external_key: col_str(r, 2u64),
+            started_at: col_str(r, 3u64),
+            duration_s: col_i64(r, 4u64),
+            origin: col_str(r, 5u64),
+        })
+    }
+    out
+}
+
+pub fn list_recent_sessions(
+    mut db: Database,
+    limit: u64,
+) -> Vec<SessionWithGame> needs { std.sys.Fs } fails { DbError } {
+    if limit == 0u64 {
+        return []
+    }
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(limit.to_i64())]
+    let rows = db_query_params(
+        mut db,
+        "SELECT s.id, s.game_id, s.external_key, s.started_at, s.duration_s, s.origin, g.name FROM sessions s JOIN games g ON g.id = s.game_id ORDER BY s.started_at DESC, s.id DESC LIMIT ?",
+        params.view_of(),
+        "list_recent_sessions",
+    )?
+    let out: Vec<SessionWithGame> = []
+    for r in rows.rows {
+        out.push(SessionWithGame {
+            session: playcaddy.model.SessionRecord {
+                id: col_i64(r, 0u64),
+                game_id: col_i64(r, 1u64),
+                external_key: col_str(r, 2u64),
+                started_at: col_str(r, 3u64),
+                duration_s: col_i64(r, 4u64),
+                origin: col_str(r, 5u64),
+            },
+            game_name: col_str(r, 6u64),
+        })
+    }
+    out
+}
+
+pub fn delete_session(mut db: Database, session_id: i64) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(session_id)]
+    let affected = db_exec_params(mut db, "DELETE FROM sessions WHERE id = ?", params.view_of(), "delete_session")?
+    if affected == 0i64 {
+        fail .NotFound { entity: "session id=$session_id" }
+    }
+}
+
+/// Sums ONLY native PlayCaddy sessions (`origin = 'playcaddy'`).
+/// Never includes historical imported sessions (`origin != 'playcaddy'`).
+pub fn sum_native_playtime_s(mut db: Database, game_id: i64) -> i64 needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT COALESCE(SUM(duration_s), 0) FROM sessions WHERE game_id = ? AND origin = 'playcaddy'",
+        params.view_of(),
+        "sum_native_playtime_s",
+    )?
+    match rows.get(0u64) {
+        .Some(r) => col_i64(r, 0u64),
+        .None => 0i64,
+    }
+}
+
+/// Informational sum of historical imported sessions (`origin != 'playcaddy'`).
+/// NEVER add this to `imported_playtime_s`!
+pub fn sum_imported_sessions_playtime_s(mut db: Database, game_id: i64) -> i64 needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT COALESCE(SUM(duration_s), 0) FROM sessions WHERE game_id = ? AND origin != 'playcaddy'",
+        params.view_of(),
+        "sum_imported_sessions_playtime_s",
+    )?
+    match rows.get(0u64) {
+        .Some(r) => col_i64(r, 0u64),
+        .None => 0i64,
+    }
+}
+
+pub fn count_game_sessions(mut db: Database, game_id: i64, native_only: bool) -> i64 needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let sql = if native_only {
+        "SELECT COUNT(*) FROM sessions WHERE game_id = ? AND origin = 'playcaddy'"
+    } else {
+        "SELECT COUNT(*) FROM sessions WHERE game_id = ? AND origin != 'playcaddy'"
+    }
+    let rows = db_query_params(mut db, sql, params.view_of(), "count_game_sessions")?
+    match rows.get(0u64) {
+        .Some(r) => col_i64(r, 0u64),
+        .None => 0i64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// playtime_adjustments
+// ---------------------------------------------------------------------------
+
+pub fn insert_playtime_adjustment(
+    mut db: Database,
+    game_id: i64,
+    delta_s: i64,
+    reason: str,
+) -> PlaytimeAdjustmentRecord needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    db.sync_clock()
+    let created_at = now_rfc3339()
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_i64(game_id),
+        val_i64(delta_s),
+        val_opt_text_nonempty(reason),
+        val_text(created_at),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO playtime_adjustments(game_id, delta_s, reason, created_at) VALUES (?, ?, ?, ?)",
+        params.view_of(),
+        "insert_playtime_adjustment",
+    )?
+    PlaytimeAdjustmentRecord {
+        id: db_last_insert_rowid(db),
+        game_id: game_id,
+        delta_s: delta_s,
+        reason: reason.clone(),
+        created_at: created_at,
+    }
+}
+
+pub fn list_playtime_adjustments(
+    mut db: Database,
+    game_id: i64,
+) -> Vec<PlaytimeAdjustmentRecord> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT id, game_id, delta_s, reason, created_at FROM playtime_adjustments WHERE game_id = ? ORDER BY created_at DESC, id DESC",
+        params.view_of(),
+        "list_playtime_adjustments",
+    )?
+    let out: Vec<PlaytimeAdjustmentRecord> = []
+    for r in rows.rows {
+        out.push(PlaytimeAdjustmentRecord {
+            id: col_i64(r, 0u64),
+            game_id: col_i64(r, 1u64),
+            delta_s: col_i64(r, 2u64),
+            reason: col_str(r, 3u64),
+            created_at: col_str(r, 4u64),
+        })
+    }
+    out
+}
+
+pub fn sum_playtime_adjustments_s(mut db: Database, game_id: i64) -> i64 needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT COALESCE(SUM(delta_s), 0) FROM playtime_adjustments WHERE game_id = ?",
+        params.view_of(),
+        "sum_playtime_adjustments_s",
+    )?
+    match rows.get(0u64) {
+        .Some(r) => col_i64(r, 0u64),
+        .None => 0i64,
+    }
+}
+
+pub fn delete_playtime_adjustment(mut db: Database, adjustment_id: i64) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(adjustment_id)]
+    let affected = db_exec_params(mut db, "DELETE FROM playtime_adjustments WHERE id = ?", params.view_of(), "delete_playtime_adjustment")?
+    if affected == 0i64 {
+        fail .NotFound { entity: "playtime_adjustment id=$adjustment_id" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// achievements
+// ---------------------------------------------------------------------------
+
+pub fn upsert_achievement(mut db: Database, a: AchievementRecord) needs { std.sys.Fs } fails { DbError } {
+    if a.provider.trim().is_empty() || a.achievement_key.trim().is_empty() || a.name.trim().is_empty() {
+        fail .InvalidArgument { detail: "achievement provider, key, and name must not be empty" }
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_i64(a.game_id),
+        val_text(a.provider),
+        val_text(a.achievement_key),
+        val_text(a.name),
+        val_opt_text_nonempty(a.description),
+        val_opt_text_nonempty(a.unlocked_icon),
+        val_opt_text_nonempty(a.locked_icon),
+        val_bool(a.is_unlocked),
+        val_opt_str(a.unlocked_at),
+        val_bool(a.is_hidden),
+        val_opt_f64(a.rarity_percent),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO achievements(game_id, provider, achievement_key, name, description, unlocked_icon, locked_icon, is_unlocked, unlocked_at, is_hidden, rarity_percent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(game_id, provider, achievement_key) DO UPDATE SET name = excluded.name, description = excluded.description, unlocked_icon = excluded.unlocked_icon, locked_icon = excluded.locked_icon, is_unlocked = excluded.is_unlocked, unlocked_at = excluded.unlocked_at, is_hidden = excluded.is_hidden, rarity_percent = excluded.rarity_percent",
+        params.view_of(),
+        "upsert_achievement",
+    )?
+}
+
+pub fn list_game_achievements(mut db: Database, game_id: i64) -> Vec<AchievementRecord> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT game_id, provider, achievement_key, name, description, unlocked_icon, locked_icon, is_unlocked, unlocked_at, is_hidden, rarity_percent FROM achievements WHERE game_id = ? ORDER BY provider, achievement_key",
+        params.view_of(),
+        "list_game_achievements",
+    )?
+    let out: Vec<AchievementRecord> = []
+    for r in rows.rows {
+        out.push(AchievementRecord {
+            game_id: col_i64(r, 0u64),
+            provider: col_str(r, 1u64),
+            achievement_key: col_str(r, 2u64),
+            name: col_str(r, 3u64),
+            description: col_str(r, 4u64),
+            unlocked_icon: col_str(r, 5u64),
+            locked_icon: col_str(r, 6u64),
+            is_unlocked: col_bool(r, 7u64),
+            unlocked_at: col_opt_str(r, 8u64),
+            is_hidden: col_bool(r, 9u64),
+            rarity_percent: col_opt_f64(r, 10u64),
+        })
+    }
+    out
+}
+
+pub fn delete_achievement(
+    mut db: Database,
+    game_id: i64,
+    provider: str,
+    achievement_key: str,
+) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id), val_text(provider), val_text(achievement_key)]
+    let _ = db_exec_params(
+        mut db,
+        "DELETE FROM achievements WHERE game_id = ? AND provider = ? AND achievement_key = ?",
+        params.view_of(),
+        "delete_achievement",
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// plugin_kv
+// ---------------------------------------------------------------------------
+
+pub fn set_plugin_kv(
+    mut db: Database,
+    plugin_id: str,
+    key: str,
+    value_json: str,
+) -> PluginKvRecord needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    if plugin_id.trim().is_empty() || key.trim().is_empty() {
+        fail .InvalidArgument { detail: "plugin_kv plugin_id and key must not be empty" }
+    }
+    db.sync_clock()
+    let updated_at = now_rfc3339()
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(plugin_id),
+        val_text(key),
+        val_text(value_json),
+        val_text(updated_at),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO plugin_kv(plugin_id, key, value_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(plugin_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        params.view_of(),
+        "set_plugin_kv",
+    )?
+    PluginKvRecord {
+        plugin_id: plugin_id.clone(),
+        key: key.clone(),
+        value_json: value_json.clone(),
+        updated_at: updated_at,
+    }
+}
+
+pub fn get_plugin_kv(
+    mut db: Database,
+    plugin_id: str,
+    key: str,
+) -> Option<PluginKvRecord> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(plugin_id), val_text(key)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT plugin_id, key, value_json, updated_at FROM plugin_kv WHERE plugin_id = ? AND key = ?",
+        params.view_of(),
+        "get_plugin_kv",
+    )?
+    match rows.get(0u64) {
+        .Some(r) => .Some(PluginKvRecord {
+            plugin_id: col_str(r, 0u64),
+            key: col_str(r, 1u64),
+            value_json: col_str(r, 2u64),
+            updated_at: col_str(r, 3u64),
+        }),
+        .None => .None,
+    }
+}
+
+pub fn list_plugin_kv(mut db: Database, plugin_id: str) -> Vec<PluginKvRecord> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(plugin_id)]
+    let rows = db_query_params(
+        mut db,
+        "SELECT plugin_id, key, value_json, updated_at FROM plugin_kv WHERE plugin_id = ? ORDER BY key",
+        params.view_of(),
+        "list_plugin_kv",
+    )?
+    let out: Vec<PluginKvRecord> = []
+    for r in rows.rows {
+        out.push(PluginKvRecord {
+            plugin_id: col_str(r, 0u64),
+            key: col_str(r, 1u64),
+            value_json: col_str(r, 2u64),
+            updated_at: col_str(r, 3u64),
+        })
+    }
+    out
+}
+
+pub fn delete_plugin_kv(mut db: Database, plugin_id: str, key: str) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(plugin_id), val_text(key)]
+    let _ = db_exec_params(mut db, "DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?", params.view_of(), "delete_plugin_kv")?
+}
+
+// ---------------------------------------------------------------------------
+// settings
+// ---------------------------------------------------------------------------
+
+pub fn set_setting(mut db: Database, key: str, value_json: str) needs { std.sys.Fs } fails { DbError } {
+    if key.trim().is_empty() {
+        fail .InvalidArgument { detail: "setting key must not be empty" }
+    }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(key), val_text(value_json)]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO settings(key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        params.view_of(),
+        "set_setting",
+    )?
+}
+
+pub fn get_setting(mut db: Database, key: str) -> Option<str> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(key)]
+    let rows = db_query_params(mut db, "SELECT value_json FROM settings WHERE key = ?", params.view_of(), "get_setting")?
+    match rows.get(0u64) {
+        .Some(r) => .Some(col_str(r, 0u64)),
+        .None => .None,
+    }
+}
+
+pub fn list_settings(mut db: Database) -> Vec<SettingRecord> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(mut db, "SELECT key, value_json FROM settings ORDER BY key", "list_settings")?
+    let out: Vec<SettingRecord> = []
+    for r in rows.rows {
+        out.push(SettingRecord {
+            key: col_str(r, 0u64),
+            value_json: col_str(r, 1u64),
+        })
+    }
+    out
+}
+
+pub fn delete_setting(mut db: Database, key: str) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(key)]
+    let _ = db_exec_params(mut db, "DELETE FROM settings WHERE key = ?", params.view_of(), "delete_setting")?
+}

@@ -1,6 +1,311 @@
-/// PlayCaddy workspace module `playcaddy.sessions` (Wave 1 scaffold).
+/// PlayCaddy Session Tracking, FriendlySetTime Playtime Adjustments, and Playtime Stats (`playcaddy.sessions`).
+///
+/// PLAYTIME INVARIANT:
+///   effective_playtime_s = max(0, imported_playtime_s + native_playtime_s + adjustment_playtime_s)
+/// where:
+///   - `imported_playtime_s` is the immutable Playnite lifetime baseline stored on `games`.
+///   - `native_playtime_s` sums ONLY `sessions` with `origin = 'playcaddy'`.
+///   - Historical imported `GameActivity` sessions (`origin != 'playcaddy'`) are preserved for
+///     history/breakdowns and are NEVER added to `imported_playtime_s` or `effective_playtime_s`.
+///   - `adjustment_playtime_s` sums `playtime_adjustments.delta_s`.
 namespace playcaddy.sessions
 
 pub fn module_version() -> str {
     "0.1.0"
+}
+
+@derive(Eq)
+pub enum SessionError {
+    Db { detail: str },
+    GameNotFound { game_id: i64 },
+    InvalidDuration { detail: str },
+}
+
+@derive(Eq)
+pub struct ActiveSession {
+    pub game_id: i64,
+    pub started_at: str,
+    pub started_mono_ns: u64,
+}
+
+@derive(Eq)
+pub struct GamePlaytimeBreakdown {
+    pub game_id: i64,
+    pub imported_playtime_s: i64,
+    /// Informational sum of historical imported sessions (`origin != 'playcaddy'`).
+    /// Never included in `effective_playtime_s`.
+    pub imported_session_history_s: i64,
+    pub native_playtime_s: i64,
+    pub adjustment_playtime_s: i64,
+    pub effective_playtime_s: i64,
+    pub native_session_count: i64,
+    pub imported_session_count: i64,
+    pub adjustment_count: i64,
+}
+
+priv fn map_db_err(e: playcaddy.db.DbError, ctx: str) -> SessionError {
+    match e {
+        .NotFound { entity } => .Db { detail: "$ctx: not found ($entity)" },
+        .Constraint { detail } => .Db { detail: "$ctx: constraint ($detail)" },
+        .InvalidArgument { detail } => .Db { detail: "$ctx: invalid ($detail)" },
+        .TransactionFailed { detail } => .Db { detail: "$ctx: tx ($detail)" },
+        .UnsupportedSchemaVersion { found, supported } => .Db { detail: "$ctx: unsupported schema v$found (supported v$supported)" },
+        .Sql { message } => .Db { detail: "$ctx: sql ($message)" },
+    }
+}
+
+/// Starts a live PlayCaddy play session timer for `game_id`.
+pub fn start_session(
+    mut db: playcaddy.db.Database,
+    game_id: i64,
+) -> ActiveSession needs { std.sys.Clock, std.sys.Fs } fails { SessionError } {
+    db.sync_clock()
+    let exists = playcaddy.db.game_exists(mut db, game_id) catch {
+        e => fail map_db_err(e, "start_session")
+    }
+    if !exists {
+        fail .GameNotFound { game_id: game_id }
+    }
+    ActiveSession {
+        game_id: game_id,
+        started_at: playcaddy.db.now_rfc3339(),
+        started_mono_ns: std.sys.Clock.now(),
+    }
+}
+
+/// Computes non-negative elapsed seconds between two monotonic clock readings (in nanoseconds).
+pub fn compute_elapsed_seconds(started_mono_ns: u64, ended_mono_ns: u64) -> i64 {
+    let elapsed_ns = if ended_mono_ns >= started_mono_ns {
+        ended_mono_ns - started_mono_ns
+    } else {
+        0u64
+    }
+    (elapsed_ns / 1000000000u64).to_i64()
+}
+
+/// Computes the exact `playtime_adjustments` delta needed to reach `target_effective_s`,
+/// strictly preserving `imported_s` untouched and ignoring historical imported sessions.
+pub fn compute_target_adjustment_delta(
+    imported_s: i64,
+    native_s: i64,
+    current_adjustment_s: i64,
+    target_effective_s: i64,
+) -> i64 fails { SessionError } {
+    if target_effective_s < 0i64 {
+        fail .InvalidDuration { detail: "target effective playtime must be non-negative" }
+    }
+    let current_raw = imported_s + native_s + current_adjustment_s
+    target_effective_s - current_raw
+}
+
+/// Pure constructor for `GamePlaytimeBreakdown` enforcing the non-double-counting invariant:
+/// `effective_playtime_s = max(0, imported_playtime_s + native_playtime_s + adjustment_playtime_s)`.
+pub fn build_playtime_breakdown(
+    game_id: i64,
+    imported_playtime_s: i64,
+    imported_session_history_s: i64,
+    native_playtime_s: i64,
+    adjustment_playtime_s: i64,
+    native_session_count: i64,
+    imported_session_count: i64,
+    adjustment_count: i64,
+) -> GamePlaytimeBreakdown {
+    let eff = playcaddy.db.compute_effective_playtime_s(
+        imported_playtime_s,
+        native_playtime_s,
+        adjustment_playtime_s,
+    )
+    GamePlaytimeBreakdown {
+        game_id: game_id,
+        imported_playtime_s: imported_playtime_s,
+        imported_session_history_s: imported_session_history_s,
+        native_playtime_s: native_playtime_s,
+        adjustment_playtime_s: adjustment_playtime_s,
+        effective_playtime_s: eff,
+        native_session_count: native_session_count,
+        imported_session_count: imported_session_count,
+        adjustment_count: adjustment_count,
+    }
+}
+
+/// Finishes an active play session using elapsed monotonic clock time, writes a `sessions` row
+/// with `origin = "playcaddy"`, and updates `games.last_activity`.
+pub fn finish_session(
+    mut db: playcaddy.db.Database,
+    session: ActiveSession,
+) -> playcaddy.model.SessionRecord needs { std.sys.Clock, std.sys.Fs } fails { SessionError } {
+    let duration_s = compute_elapsed_seconds(session.started_mono_ns, std.sys.Clock.now())
+    let finished_iso = playcaddy.db.now_rfc3339()
+    finish_session_with_duration(mut db, session, duration_s, finished_iso)?
+}
+
+/// Finishes an active play session with an explicit duration (in seconds) and completion timestamp.
+pub fn finish_session_with_duration(
+    mut db: playcaddy.db.Database,
+    session: ActiveSession,
+    duration_s: i64,
+    finished_at_iso: str,
+) -> playcaddy.model.SessionRecord needs { std.sys.Clock, std.sys.Fs } fails { SessionError } {
+    if duration_s < 0i64 {
+        fail .InvalidDuration { detail: "session duration_s must be non-negative" }
+    }
+    db.sync_clock()
+    let activity_ts = if finished_at_iso.trim().is_empty() {
+        session.started_at.clone()
+    } else {
+        finished_at_iso.trim()
+    }
+
+    let exists = playcaddy.db.game_exists(mut db, session.game_id) catch {
+        e => fail map_db_err(e, "finish_session exists")
+    }
+    if !exists {
+        fail .GameNotFound { game_id: session.game_id }
+    }
+
+    db.with_transaction({ mut tx: playcaddy.db.Database =>
+        let inserted = playcaddy.db.insert_session(mut tx, playcaddy.model.SessionRecord {
+            id: 0i64,
+            game_id: session.game_id,
+            external_key: "",
+            started_at: session.started_at.clone(),
+            duration_s: duration_s,
+            origin: "playcaddy",
+        })?
+        playcaddy.db.update_game_last_activity(mut tx, session.game_id, activity_ts)?
+        inserted
+    }) catch {
+        e => fail map_db_err(e, "finish_session tx")
+    }
+}
+
+/// Adds a manual playtime delta (`FriendlySetTime` style) to `playtime_adjustments`.
+/// Never mutates `games.imported_playtime_s`.
+pub fn add_playtime_adjustment(
+    mut db: playcaddy.db.Database,
+    game_id: i64,
+    delta_s: i64,
+    reason: str,
+) -> playcaddy.db.PlaytimeAdjustmentRecord needs { std.sys.Clock, std.sys.Fs } fails { SessionError } {
+    let exists = playcaddy.db.game_exists(mut db, game_id) catch {
+        e => fail map_db_err(e, "add_playtime_adjustment exists")
+    }
+    if !exists {
+        fail .GameNotFound { game_id: game_id }
+    }
+    playcaddy.db.insert_playtime_adjustment(mut db, game_id, delta_s, reason) catch {
+        e => fail map_db_err(e, "add_playtime_adjustment")
+    }
+}
+
+/// Sets a game's target effective playtime (`FriendlySetTime` style) by appending a compensating
+/// `playtime_adjustments` delta. Strictly preserves `imported_playtime_s` untouched and never
+/// double-counts historical imported sessions. Returns `.None` if no adjustment was needed.
+pub fn set_effective_playtime(
+    mut db: playcaddy.db.Database,
+    game_id: i64,
+    target_effective_s: i64,
+    reason: str,
+) -> Option<playcaddy.db.PlaytimeAdjustmentRecord> needs { std.sys.Clock, std.sys.Fs } fails { SessionError } {
+    if target_effective_s < 0i64 {
+        fail .InvalidDuration { detail: "target effective playtime must be non-negative" }
+    }
+    let exists = playcaddy.db.game_exists(mut db, game_id) catch {
+        e => fail map_db_err(e, "set_effective_playtime exists")
+    }
+    if !exists {
+        fail .GameNotFound { game_id: game_id }
+    }
+    let adj_reason = if reason.trim().is_empty() { "manual playtime adjustment" } else { reason.trim() }
+
+    db.with_transaction({ mut tx: playcaddy.db.Database =>
+        let g = playcaddy.db.get_game(mut tx, game_id)?
+        let delta_s = target_effective_s - (g.imported_playtime_s + g.native_playtime_s + g.adjustment_playtime_s)
+        if delta_s == 0i64 {
+            .None
+        } else {
+            let rec = playcaddy.db.insert_playtime_adjustment(mut tx, game_id, delta_s, adj_reason)?
+            .Some(rec)
+        }
+    }) catch {
+        e => fail map_db_err(e, "set_effective_playtime tx")
+    }
+}
+
+/// Returns the complete playtime breakdown for a single game.
+pub fn game_playtime_breakdown(
+    mut db: playcaddy.db.Database,
+    game_id: i64,
+) -> GamePlaytimeBreakdown needs { std.sys.Fs } fails { SessionError } {
+    let exists = playcaddy.db.game_exists(mut db, game_id) catch {
+        e => fail map_db_err(e, "breakdown exists")
+    }
+    if !exists {
+        fail .GameNotFound { game_id: game_id }
+    }
+    let g = playcaddy.db.get_game(mut db, game_id) catch {
+        e => fail map_db_err(e, "breakdown get_game")
+    }
+    let imported_hist = playcaddy.db.sum_imported_sessions_playtime_s(mut db, game_id) catch {
+        e => fail map_db_err(e, "breakdown imported_hist")
+    }
+    let native_count = playcaddy.db.count_game_sessions(mut db, game_id, true) catch {
+        e => fail map_db_err(e, "breakdown native_count")
+    }
+    let imported_count = playcaddy.db.count_game_sessions(mut db, game_id, false) catch {
+        e => fail map_db_err(e, "breakdown imported_count")
+    }
+    let adjs = playcaddy.db.list_playtime_adjustments(mut db, game_id) catch {
+        e => fail map_db_err(e, "breakdown adjustments")
+    }
+
+    build_playtime_breakdown(
+        game_id,
+        g.imported_playtime_s,
+        imported_hist,
+        g.native_playtime_s,
+        g.adjustment_playtime_s,
+        native_count,
+        imported_count,
+        adjs.len().to_i64(),
+    )
+}
+
+/// Computes the total effective playtime in seconds across all games in the library,
+/// strictly respecting the non-double-counting invariant.
+pub fn total_effective_playtime_s(
+    mut db: playcaddy.db.Database,
+) -> i64 needs { std.sys.Fs } fails { SessionError } {
+    let candidates = playcaddy.db.list_game_candidates(
+        mut db,
+        playcaddy.db.CandidateQuery.all(),
+    ) catch {
+        e => fail map_db_err(e, "total_effective_playtime_s")
+    }
+    let total: i64 = 0i64
+    for c in candidates {
+        total += c.summary.effective_playtime_s
+    }
+    total
+}
+
+/// Returns the most recent play sessions across all games.
+pub fn recent_sessions(
+    mut db: playcaddy.db.Database,
+    limit: u64,
+) -> Vec<playcaddy.db.SessionWithGame> needs { std.sys.Fs } fails { SessionError } {
+    playcaddy.db.list_recent_sessions(mut db, limit) catch {
+        e => fail map_db_err(e, "recent_sessions")
+    }
+}
+
+/// Returns the most recent play sessions for a specific game.
+pub fn game_sessions(
+    mut db: playcaddy.db.Database,
+    game_id: i64,
+    limit: u64,
+) -> Vec<playcaddy.model.SessionRecord> needs { std.sys.Fs } fails { SessionError } {
+    playcaddy.db.list_game_sessions(mut db, game_id, limit) catch {
+        e => fail map_db_err(e, "game_sessions")
+    }
 }
