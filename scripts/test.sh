@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Every-commit gate: check and lint, then the whole VM suite in parallel groups.
+# A Blood store runs one command at a time, so each group keeps its own store.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+blood=${BLOOD:-$HOME/.local/blood/blood}
+stores=${XDG_CACHE_HOME:-$HOME/.cache}/playcaddy-test-stores/$(pwd | sha1sum | cut -c1-10)
+skip=(--skip-tag db_native --skip-tag gui_native --skip-tag plugin_native)
+groups=(
+  "playcaddy.gui playcaddy.renderer playcaddy.components playcaddy.navigation"
+  "playcaddy.fullscreen playcaddy.settings playcaddy.theme_editor"
+  "playcaddy.desktop playcaddy.theme_engine playcaddy.activity_drawer playcaddy.locales playcaddy.app"
+)
+# Whatever is not named above runs in the last group, so nothing is skipped.
+rest=()
+while read -r dir; do
+  name=$(sed -n 's/^ *name: "\(playcaddy[^"]*\)".*/\1/p' "$dir/package.blood" | head -1)
+  [[ " ${groups[*]} " == *" $name "* ]] || rest+=("$name")
+done < <(grep -o '"[a-z-]*/[a-z-]*"' workspace.blood | tr -d '"')
+groups+=("${rest[*]}")
+
+"$blood" check --frozen && "$blood" lint --frozen && git diff --check || exit 1
+logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
+for i in "${!groups[@]}"; do
+  mkdir -p "$stores/$i"
+  # shellcheck disable=SC2086
+  "$blood" --db "$stores/$i" test ${groups[$i]} --frozen --engine vm "${skip[@]}" > "$logs/$i" 2>&1 &
+done
+wait
+status=0
+for i in "${!groups[@]}"; do
+  line=$(grep -o 'picked=.*' "$logs/$i" | tail -1)
+  echo "group $i: ${line:-no summary}"
+  [[ "$line" == *"failed=0 skipped=0 refused=0"* ]] || { status=1; grep -v '^ok' "$logs/$i" | tail -50; }
+done
+exit $status

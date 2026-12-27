@@ -41,6 +41,8 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
     let vp = playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 }
     let sh = if request.headless {
         ui.Window.headless(.Dark)
+    } else if request.capture.is_some() {
+        ui.Window.open(vp.width, vp.height, "PlayCaddy", .Dark, .Headless { scale: .Scale1x })
     } else {
         ui.Window.open(vp.width, vp.height, "PlayCaddy", .Dark, .Standard { unified_toolbar: std.os.windows() && request.bench == 0 })
     }
@@ -50,7 +52,7 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
     }
     defer sh.close()
     if request.bench == 0 { let _ = sh.set_min_size(760.0, 560.0) }
-    if std.os.target() is .Windows && request.bench == 0 && Feedback.route_f11(sh.core.host_handle()) == 0 {
+    if std.os.target() is .Windows && request.bench == 0 && request.capture.is_none() && Feedback.route_f11(sh.core.host_handle()) == 0 {
         std.sys.Stdio.eprintln("PlayCaddy: failed to bind fullscreen shortcut.")
         return 2
     }
@@ -68,7 +70,7 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
             app.trailers = std.mem.take(mut live.state.game_microtrailers)
             release_art(mut sh, mut live.state)
         }
-        return interactive(mut app, mut sh, mut live, work, updates, bridge)
+        return interactive(mut app, mut sh, mut live, request.capture, work, updates, bridge)
     }
     defer {
         app.backdrops = std.mem.take(mut state.game_backdrops)
@@ -144,19 +146,22 @@ priv fn report(s: playcaddy.diagnostics.FrameStats, loop_p99: u64, headless: boo
     if std.num.max(s.p99_us, loop_p99) > playcaddy.renderer.FRAME_BUDGET_144HZ_US { 4 } else { 0 }
 }
 
-priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut live: Live,
+priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut live: Live, shots: Option<str>,
     work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) -> u8
-    needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
+    needs { ui.WindowHost, Feedback, std.sys.Fs, std.sys.Stdio, playcaddy.app.GameHost } {
     let now = std.perf.now_ns() / 1_000_000
     navigate(mut live, app.theme.meta.mode, app.selection, app.details, now)
     playing_changed(mut live, app.tracker.active_game_id, now)
-    if fullscreen(live) { set_window_mode(mut live, mut sh, true) }
+    if fullscreen(live) && shots.is_none() { set_window_mode(mut live, mut sh, true) }
     app.selection = .None
     let rows = std.mem.take(mut app.games)
     let owned = app.clone()
     owned.games = move rows
     let _ = work.send(.Begin(Box.new(move owned)))
-    run_window(mut live, mut sh, work, updates, bridge)
+    let status: u8 = 0
+    if shots is .Some(dir) {
+        if !capture(mut live, mut sh, dir, work, updates, bridge) { status = 1 }
+    } else { run_window(mut live, mut sh, work, updates, bridge) }
     // Finish accepted actions without stranding a blocked producer.
     let sent = false
     loop {
@@ -164,7 +169,7 @@ priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut li
         answer_process(bridge)
         let .Ok(.Finished(session)) = updates.recv_timeout(1_000_000) else { continue }
         app = session.take()
-        return 0
+        return status
     }
 }
 

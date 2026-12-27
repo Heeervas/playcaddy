@@ -49,57 +49,74 @@ priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bo
     false
 }
 
+priv struct WindowLoop {
+    scene: ui.Scene<playcaddy.renderer.RendererMsg>,
+    text: ui.OutlineText = ui.OutlineText { advance: 8.5 },
+    events: Vec<ui.engine.HostEvent>,
+    previous: u64,
+}
+
+priv fn open_loop(mut live: Live) -> WindowLoop {
+    let vp = live.state.last_viewport
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(2048, vp.width, vp.height)
+    let previous = std.perf.now_ns()
+    scene.input_with(mut live, .Tick(previous), draw_live, live_message)
+    WindowLoop { scene: move scene, previous,
+        events: Vec.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }) }
+}
+
 priv fn run_window(mut live: Live, mut sh: ui.Window, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>,
     bridge: Shared<Mutex<Bridge>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
     defer silence()
-    let vp = live.state.last_viewport
-    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(2048, vp.width, vp.height)
-    let text = ui.OutlineText { advance: 8.5 }
-    let events = Vec.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
-    let previous = std.perf.now_ns()
-    scene.input_with(mut live, .Tick(previous), draw_live, live_message)
+    let window = open_loop(mut live)
     while !live.quit {
         let wait: u64 = if live.state.frame.should_present() { 0 }
             else if live.loading || live.state.frame.wants_timer_wake() || live.full.microtrailer.phase is .Armed { .. } { 7 }
             else if live.focused { 16 } else { 40 }
-        let n = sh.poll_window(wait, mut events[..], mut scene, text)
-        let now = std.perf.now_ns()
-        let ms = now / 1_000_000
-        answer_process(bridge)
-        while updates.try_recv() is .Ok(update) { receive(mut live, update, mut sh, ms) }
-        for i in 0..n {
-            let event = events[i]
-            if window_input(mut live, event, now) { continue }
-            // The native scroll containers consume dy; adapt horizontal wheels too.
-            if event.kind == ui.engine.EV_SCROLL && event.b == 0 { event.b = event.a }
-            if !sh.route_event_with(event, mut scene, mut live, draw_live, live_message) { live.quit = true }
-        }
-        if std.os.target() is .Windows && live.focused && live.pending.len() < 64 {
-            gamepad_input(mut live, Feedback.pad(), ms)
-        }
-        if live.scroll_details != 0.0 {
-            let dy = live.scroll_details
-            live.scroll_details = 0.0
-            let size = scene.vp()
-            scene.input_with(mut live, .Wheel { x: size.w - 60.0, y: size.h - 50.0, dy }, draw_live, live_message)
-        }
-        if fullscreen(live) { live.full.tick(ms) }
-        collect_intents(mut live, now)
-        flush_commands(mut live, work)
-        if live.quit { break }
-        flush_media(mut live)
-        let size = scene.vp()
-        let viewport = playcaddy.theme_engine.Viewport { width: size.w, height: size.h }
-        resize_live(mut live, viewport)
-        if !live.fetching && live.requested != live.state.nav.selected_id && live.state.nav.selected_id is .Some(id) {
-            live.fetching = work.try_send(.Metadata(id)).is_ok()
-            if live.fetching { live.requested = .Some(id) }
-        }
-        request_art(mut live, work, now)
-        let dt = std.f32.min(0.1, (now - previous).to_f32() / 1_000_000_000.0)
-        previous = now
-        present_live(mut live, mut scene, mut sh, text, now, dt)
+        step_loop(mut live, mut sh, mut window, wait, work, updates, bridge)
     }
+}
+
+// One turn of the window: input, worker updates, media requests, present.
+priv fn step_loop(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, wait: u64, work: std.sync.Channel<Work>,
+    updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
+    let n = sh.poll_window(wait, mut window.events[..], mut window.scene, window.text)
+    let now = std.perf.now_ns()
+    let ms = now / 1_000_000
+    answer_process(bridge)
+    while updates.try_recv() is .Ok(update) { receive(mut live, update, mut sh, ms) }
+    for i in 0..n {
+        let event = window.events[i]
+        if window_input(mut live, event, now) { continue }
+        // The native scroll containers consume dy; adapt horizontal wheels too.
+        if event.kind == ui.engine.EV_SCROLL && event.b == 0 { event.b = event.a }
+        if !sh.route_event_with(event, mut window.scene, mut live, draw_live, live_message) { live.quit = true }
+    }
+    if std.os.target() is .Windows && live.focused && !live.offscreen && live.pending.len() < 64 {
+        gamepad_input(mut live, Feedback.pad(), ms)
+    }
+    if live.scroll_details != 0.0 {
+        let dy = live.scroll_details
+        live.scroll_details = 0.0
+        let size = window.scene.vp()
+        window.scene.input_with(mut live, .Wheel { x: size.w - 60.0, y: size.h - 50.0, dy }, draw_live, live_message)
+    }
+    if fullscreen(live) { live.full.tick(ms) }
+    collect_intents(mut live, now)
+    if live.offscreen { live.pending.clear() }
+    flush_commands(mut live, work)
+    if live.quit { return }
+    if !live.offscreen { flush_media(mut live) }
+    let size = window.scene.vp()
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: size.w, height: size.h })
+    if !live.fetching && live.requested != live.state.nav.selected_id && live.state.nav.selected_id is .Some(id) {
+        live.fetching = work.try_send(.Metadata(id)).is_ok()
+        if live.fetching { live.requested = .Some(id) }
+    }
+    request_art(mut live, work, now)
+    let dt = std.f32.min(0.1, (now - window.previous).to_f32() / 1_000_000_000.0)
+    window.previous = now
+    present_live(mut live, mut window.scene, mut sh, window.text, now, dt)
 }
 
 // Preserve FIFO on backpressure, including an optimistic favorite or a
