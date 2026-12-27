@@ -75,7 +75,8 @@ end)
 
 test('reject paths, malformed hashes and missing system before auth', function()
     for _, p in ipairs({{platform_id = 1, filename = 'C:\\private.zip'}, {platform_id = 1, crc32 = 'BAD'},
-        {platform_id = 1, sha1 = 'abc'}, {filename = 'valid.zip'}}) do
+        {platform_id = 1, sha1 = 'abc'}, {filename = 'valid.zip'},
+        {platform_id = 1, game = {platform_id = 2}, rom = {filename = 'valid.zip'}}}) do
         p.game_id = 7
         assert(decode(job_run(encode(p))).error == 'invalid_rom')
     end
@@ -84,10 +85,11 @@ end)
 
 test('quota and server errors are distinct from no match', function()
     for _, code in ipairs({429, 430, 431, 503}) do
-        response = encode({ok = false, status_code = code})
+        response = encode({ok = false, status_code = code, retry_after_ms = 2500})
         local r = decode(metadata_resolve(request))
         local expected = {[429] = 'rate_limited', [430] = 'quota_exceeded', [431] = 'quota_exceeded', [503] = 'http_error'}
         assert(not r.ok and r.status_code == code and r.error == expected[code])
+        assert(r.retry_after_ms == (code == 429 and 2500 or nil))
     end
     assert(not calls['games.propose'] and not calls['media.import'])
 end)

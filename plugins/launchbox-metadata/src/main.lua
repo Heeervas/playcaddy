@@ -102,16 +102,20 @@ local display = 'LaunchBox'
 local settings = 'Local Metadata.xml or online GamesDB search'
 local media_hosts = {['images.launchbox-app.com'] = true}
 
--- Sorted object keys and round-trip numbers give writes a stable, unambiguous identity.
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
+    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do
+    local c = string.char(i)
+    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
+end
+
+-- Sorted object keys and round-trip numbers give writes stable payload bytes.
 local function encode(v)
     if v == null or v == nil then return 'null' end
     if type(v) == 'number' then return string.format('%.17g', v) end
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
-        if not v:find('["\\%c]') then return '"' .. v .. '"' end
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
     if #v > 0 then
@@ -144,8 +148,8 @@ end
 
 -- Fast path for Core's compact HttpsResponse. Parsing every byte as a JSON
 -- number burns the VM budget before even a 2 KiB description reaches decode.
-local byte_chars = {}
-for i = 0, 255 do byte_chars[tostring(i)] = string.char(i) end
+local byte_map = {}
+for i = 0, 255 do byte_map[tostring(i) .. ','] = string.char(i) end
 
 local function http_reply(raw)
     assert(type(raw) == 'string' and #raw <= 65536)
@@ -154,12 +158,16 @@ local function http_reply(raw)
     local bytes = raw:sub(start, -3)
     if bytes:find('[^%d,]') then return decode(raw) end
     if status ~= '200' then return {status_code = tonumber(status)} end
-    local body = (bytes .. ','):gsub('(%d*),', function(token) return assert(byte_chars[token]) end)
+    if bytes == '' then return {status_code = 200, body = ''} end
+    assert(bytes:sub(1, 1) ~= ',' and bytes:sub(-1) ~= ',' and not bytes:find(',,', 1, true))
+    local body, count = (bytes .. ','):gsub('%d+,', byte_map)
+    -- Unmapped tokens (including out-of-range bytes) survive gsub verbatim.
+    assert(#body == count)
     return {status_code = 200, body = body}
 end
 
-local function rpc(method, args)
-    local ok, raw = pcall(host_call, method, encode(args))
+local function rpc_encoded(method, payload)
+    local ok, raw = pcall(host_call, method, payload)
     if not ok then return nil end
     local parsed, result = pcall(method == 'http.request' and http_reply or decode, raw)
     if not parsed or not object(result) then return nil end
@@ -170,9 +178,25 @@ local function rpc(method, args)
     return result
 end
 
+local function rpc(method, args)
+    return rpc_encoded(method, encode(args))
+end
+
+-- Non-cryptographic retry identity. Read big-endian words to amortize VM
+-- calls; the length disambiguates padding and both sums stay below 2^53.
 local function write(method, args)
-    args.idempotency_key = provider .. ':' .. method .. ':' .. encode(args)
-    local result = rpc(method, args)
+    local payload = encode(args)
+    local padded = payload .. string.char(0, 0, 0)
+    local h1, h2 = 0, 0
+    for i = 1, #payload, 4 do
+        local a, b, c, d = padded:byte(i, i + 3)
+        local word = ((a * 256 + b) * 256 + c) * 256 + d
+        h1 = (h1 * 65599 + word) % 4294967291
+        h2 = (h2 * 1000003 + word) % 4294967279
+    end
+    local key = string.format('%s:%s:%d:%08x:%08x', provider, method, #payload, h1, h2)
+    -- Writes are nonempty objects. Reuse the hashed bytes instead of escaping twice.
+    local result = rpc_encoded(method, payload:sub(1, -2) .. ',"idempotency_key":' .. encode(key) .. '}')
     return result and result.ok == true
 end
 
@@ -241,7 +265,13 @@ local function unescape(value)
     return (value:gsub('&(#?%w+);', function(k)
         if entities[k] then return entities[k] end
         if k:sub(1, 1) == '#' then
-            local n = tonumber(k:sub(2))
+            local rest = k:sub(2)
+            local n
+            if rest:match('^[xX]%x+$') then
+                n = tonumber(rest:sub(2), 16)
+            elseif rest:match('^%d+$') then
+                n = tonumber(rest)
+            end
             if n and n > 0 and n <= 1114111 and (n < 55296 or n > 57343) then return utf8(n) end
         end
     end))
@@ -265,7 +295,7 @@ local function xml_rows(xml, title, platform)
         if name == 'Game' or name == 'GameImage' then
             if closing == '' then
                 if record then return nil end
-                record, tag = {}, name
+                if empty == '' then record, tag = {}, name end
             elseif not record or tag ~= name then
                 return nil
             else
@@ -277,7 +307,9 @@ local function xml_rows(xml, title, platform)
                 end
                 record, tag = nil, nil
             end
-        elseif record and closing == '' and empty == '' then
+        elseif record and closing == '/' then
+            return nil
+        elseif record and empty == '' then
             local next_tag = xml:find('<', stop + 1, true)
             local close = '</' .. name .. '>'
             if not next_tag or xml:sub(next_tag, next_tag + #close - 1) ~= close then return nil end
@@ -316,7 +348,7 @@ local function fields_for(game)
     local genres = {}
     if text(game.Genres) then
         for genre in game.Genres:gmatch('[^;]+') do
-            if text(genre) then genres[#genres + 1] = genre:gsub('^%s+', '') end
+            if text(genre) then genres[#genres + 1] = genre:gsub('^%s+', ''):gsub('%s+$', '') end
         end
     end
     local date = text(game.ReleaseYear) or text(game.ReleaseDate)
@@ -342,8 +374,8 @@ local function refresh(p, id)
     if platform and not text(platform) then return failure('invalid_platform') end
     local game, images
     if p.source == 'online' then
-        local html, err, status = get('https://gamesdb.launchbox-app.com/games/results/?title=' .. escape(title))
-        if not html then return failure(err, status) end
+        local html, err, status, wait = get('https://gamesdb.launchbox-app.com/games/results/?title=' .. escape(title))
+        if not html then return failure(err, status, positive(wait) and wait or nil) end
         game, images = cards(html, title, platform)
     elseif p.source == nil or p.source == 'local' then
         local result = rpc('fs.read', {scope = 'launchbox', path = 'Metadata.xml', max_bytes = 49152,

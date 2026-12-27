@@ -71,8 +71,14 @@ end)
 test('credential failure and provider errors cannot become success', function()
     denied = 'auth.request'
     assert(decode(job_run(request)).error == 'auth_required' and not calls['http.request'])
-    denied, response = nil, '{"status":429}'
-    assert(decode(job_run(request)).error == 'rate_limited')
+    denied, response = nil, '{"status":429,"retry_after_ms":1234}'
+    local limited = decode(job_run(request))
+    assert(limited.error == 'rate_limited' and limited.retry_after_ms == 1234)
+    calls, detail, response = {}, response, fixture
+    assert(decode(job_run(request)).retry_after_ms == 1234)
+    calls, response = {}, '{"status":429,"retry_after_ms":-1}'
+    local invalid = decode(job_run(request))
+    assert(invalid.error == 'rate_limited' and invalid.retry_after_ms == nil)
     calls, response, detail = {}, fixture, '{"status_code":503}'
     local r = decode(metadata_resolve(request))
     assert(not r.ok and r.status_code == 503 and not calls['games.propose'] and not calls['kv.set'])

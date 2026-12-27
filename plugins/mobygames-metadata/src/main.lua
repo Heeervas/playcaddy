@@ -102,16 +102,20 @@ local display = 'MobyGames'
 local settings = 'Broker API key; one request per second'
 local media_hosts = {['cdn.mobygames.com'] = true}
 
--- Sorted object keys and round-trip numbers give writes a stable, unambiguous identity.
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
+    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do
+    local c = string.char(i)
+    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
+end
+
+-- Sorted object keys and round-trip numbers give writes stable payload bytes.
 local function encode(v)
     if v == null or v == nil then return 'null' end
     if type(v) == 'number' then return string.format('%.17g', v) end
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
-        if not v:find('["\\%c]') then return '"' .. v .. '"' end
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
     if #v > 0 then
@@ -144,8 +148,8 @@ end
 
 -- Fast path for Core's compact HttpsResponse. Parsing every byte as a JSON
 -- number burns the VM budget before even a 2 KiB description reaches decode.
-local byte_chars = {}
-for i = 0, 255 do byte_chars[tostring(i)] = string.char(i) end
+local byte_map = {}
+for i = 0, 255 do byte_map[tostring(i) .. ','] = string.char(i) end
 
 local function http_reply(raw)
     assert(type(raw) == 'string' and #raw <= 65536)
@@ -154,12 +158,16 @@ local function http_reply(raw)
     local bytes = raw:sub(start, -3)
     if bytes:find('[^%d,]') then return decode(raw) end
     if status ~= '200' then return {status_code = tonumber(status)} end
-    local body = (bytes .. ','):gsub('(%d*),', function(token) return assert(byte_chars[token]) end)
+    if bytes == '' then return {status_code = 200, body = ''} end
+    assert(bytes:sub(1, 1) ~= ',' and bytes:sub(-1) ~= ',' and not bytes:find(',,', 1, true))
+    local body, count = (bytes .. ','):gsub('%d+,', byte_map)
+    -- Unmapped tokens (including out-of-range bytes) survive gsub verbatim.
+    assert(#body == count)
     return {status_code = 200, body = body}
 end
 
-local function rpc(method, args)
-    local ok, raw = pcall(host_call, method, encode(args))
+local function rpc_encoded(method, payload)
+    local ok, raw = pcall(host_call, method, payload)
     if not ok then return nil end
     local parsed, result = pcall(method == 'http.request' and http_reply or decode, raw)
     if not parsed or not object(result) then return nil end
@@ -170,9 +178,25 @@ local function rpc(method, args)
     return result
 end
 
+local function rpc(method, args)
+    return rpc_encoded(method, encode(args))
+end
+
+-- Non-cryptographic retry identity. Read big-endian words to amortize VM
+-- calls; the length disambiguates padding and both sums stay below 2^53.
 local function write(method, args)
-    args.idempotency_key = provider .. ':' .. method .. ':' .. encode(args)
-    local result = rpc(method, args)
+    local payload = encode(args)
+    local padded = payload .. string.char(0, 0, 0)
+    local h1, h2 = 0, 0
+    for i = 1, #payload, 4 do
+        local a, b, c, d = padded:byte(i, i + 3)
+        local word = ((a * 256 + b) * 256 + c) * 256 + d
+        h1 = (h1 * 65599 + word) % 4294967291
+        h2 = (h2 * 1000003 + word) % 4294967279
+    end
+    local key = string.format('%s:%s:%d:%08x:%08x', provider, method, #payload, h1, h2)
+    -- Writes are nonempty objects. Reuse the hashed bytes instead of escaping twice.
+    local result = rpc_encoded(method, payload:sub(1, -2) .. ',"idempotency_key":' .. encode(key) .. '}')
     return result and result.ok == true
 end
 

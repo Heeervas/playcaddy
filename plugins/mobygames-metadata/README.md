@@ -46,11 +46,12 @@ vectors. The host owns transport, deadlines, credentials and redaction.
 
 `games.propose` sends `game_id`, `provider`, `external_id` and nonempty
 `fields`; `media.import` sends the same identity plus `kind` and `url` (up to
-12 distinct pairs). Writes require `ok:true`. Keys include the operation and
-canonical payload so identical retries replay safely; a later failure does
-not roll back earlier acknowledged proposals.
+12 distinct pairs). Writes require `ok:true`. Keys include the operation, canonical
+payload length and two 32-bit hashes, not the payload itself. Identical retries
+reuse the key; a later failure does not roll back earlier acknowledged proposals.
 
-Concatenate `src/main.lua` and `tests/test_mobygames_metadata.lua` in
-one Blood `pkg/lua` VM evaluation. The tests use synthetic broker replies,
+For each `tests/test_*.lua`, concatenate `src/main.lua` and that file in a
+separate Blood `pkg/lua` evaluation (500,000 steps, 16 MiB). The HTTP and
+write tests exercise 8 KiB inputs. Tests use synthetic broker replies,
 not live provider sessions. Core authorization checks permissions, not the
 availability of the host adapters described above. [MIT](LICENSE).
