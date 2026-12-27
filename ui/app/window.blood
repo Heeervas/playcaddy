@@ -1,9 +1,41 @@
 namespace playcaddy.gui
 
+// The fullscreen shell tracks repeat permission per physical navigation key.
+priv fn repeat_key(key: ui.KeyIn) -> Option<playcaddy.navigation.KeyCode> {
+    match key {
+        .Up => .Some(.Up),
+        .Down => .Some(.Down),
+        .Left => .Some(.Left),
+        .Right => .Some(.Right),
+        .PageUp => .Some(.PageUp),
+        .PageDown => .Some(.PageDown),
+        _ => .None,
+    }
+}
+
 // Never repeat launch, favorite, quit or mode toggles on a held key.
 priv fn window_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, repeated: bool, now: u64) {
-    if repeated && !(key is .Up | .Down | .Left | .Right | .PageUp | .PageDown | .Backspace) { return }
-    key_press(mut live, key, mods, now)
+    if repeated && key != .Backspace && repeat_key(key).is_none() { return }
+    key_press(mut live, key, mods, now, repeated)
+}
+
+// Focus and key releases also need to reach the scene, even under backpressure.
+priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bool {
+    let ms = now / 1_000_000
+    if event.kind == ui.engine.EV_BLUR || event.kind == ui.engine.EV_FOCUS {
+        live.focused = event.kind == ui.engine.EV_FOCUS
+        live.full.set_window_focused(live.focused && fullscreen(live), ms)
+    } else if event.kind == ui.engine.EV_KEY_UP && event.a > 0 {
+        if repeat_key(ui.engine.mac_key(event.a)) is .Some(code) { live.full.notify_key_up(code) }
+    } else if (event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT)
+        && event.input(0.0, 0.0) is .Some(.Key { key, mods }) {
+        if live.pending.len() < 64 {
+            window_key(mut live, key, mods, (event.mods & ui.engine.MOD_REPEAT) != 0, ms)
+            collect_intents(mut live, now)
+        }
+        return true
+    }
+    false
 }
 
 priv fn run_window(mut live: Live, mut sh: ui.Window, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>,
@@ -26,18 +58,7 @@ priv fn run_window(mut live: Live, mut sh: ui.Window, work: std.sync.Channel<Wor
         while updates.try_recv() is .Ok(update) { receive(mut live, update, mut sh, ms) }
         for i in 0..n {
             let event = events[i]
-            if event.kind == ui.engine.EV_BLUR || event.kind == ui.engine.EV_FOCUS {
-                live.focused = event.kind == ui.engine.EV_FOCUS
-                live.full.set_window_focused(live.focused && fullscreen(live), ms)
-            }
-            if (event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT)
-                && event.input(0.0, 0.0) is .Some(.Key { key, mods }) {
-                if live.pending.len() < 64 {
-                    window_key(mut live, key, mods, (event.mods & ui.engine.MOD_REPEAT) != 0, ms)
-                    collect_intents(mut live, now)
-                }
-                continue
-            }
+            if window_input(mut live, event, now) { continue }
             if !sh.route_event_with(event, mut scene, mut live, draw_live, live_message) { live.quit = true }
         }
         if fullscreen(live) { live.full.tick(ms) }
@@ -96,15 +117,7 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
                 if live.state.nav.activity_open { project(mut live) }
             }
         },
-        .Overrides { mode, tokens } => {
-            if mode == .Desktop {
-                live.editor = playcaddy.theme_editor.VisualThemeEditor.new(live.base, tokens, live.settings.saved().display_constraints())
-            } else { live.console_tokens = tokens.clone() }
-            if mode == live.state.editor.current().meta.mode {
-                set_profile(mut live, mode)
-                project(mut live)
-            }
-        },
+        .Overrides { mode, tokens } => apply_overrides(mut live, mode, tokens),
         .Cover { id, pixels } => {
             live.loading = false
             upload_cover(mut live.state, mut live.art, id, pixels, mut sh, now * 1_000_000)
@@ -119,6 +132,19 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
             live.state.frame.mark_dirty()
         },
         .Finished(_) => {},
+    }
+}
+
+priv fn apply_overrides(mut live: Live, mode: playcaddy.model.ThemeMode, tokens: playcaddy.theme_engine.TokenSet) {
+    if mode == .Desktop {
+        let tab = live.editor.active_tab()
+        live.editor = playcaddy.theme_editor.VisualThemeEditor.new(live.base, tokens, live.settings.saved().display_constraints())
+        live.editor.select_tab(tab)
+        live.cursor = std.num.min(live.cursor, panel_rows(live).len().saturating_sub(1))
+    } else { live.console_tokens = tokens.clone() }
+    if mode == live.state.editor.current().meta.mode {
+        set_profile(mut live, mode)
+        project(mut live)
     }
 }
 
