@@ -28,14 +28,14 @@ sys.exit(f"ui/theme-engine/builtin.blood is out of date for: {', '.join(map(str,
 PY
 "$blood" check --frozen && "$blood" lint --frozen && git diff --check || exit 1
 logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
-# A group peaks near 2 GB. Worktrees share the machine, so one suite runs at a time and only
-# as many groups side by side as fit in free memory; the others wait their turn.
+# A group peaks near 2.5 GB. Worktrees share the machine, so one suite runs at a time and only as
+# many groups side by side as fit in free memory with 4 GB to spare; the others wait their turn.
 mkdir -p "$stores"
-exec 9> "$(dirname "$stores")/suite.lock"
-flock --nonblock 9 || { echo "waiting for another worktree's suite"; flock 9; }
+exec 9> "$(dirname "$stores")/suite.lock" || exit 1
+flock --nonblock 9 || { echo "waiting for another worktree's suite"; flock 9 || exit 1; }
 SECONDS=0
 free_mb=$(awk '/^MemAvailable/ { print int($2 / 1024) }' /proc/meminfo)
-slots=$(( free_mb / 2500 )); (( slots > 0 )) || slots=1
+slots=$(( (free_mb - 4000) / 2600 )); (( slots > 0 )) || slots=1
 for i in "${!groups[@]}"; do
   while (( $(jobs -rp | wc -l) >= slots )); do wait -n; done
   mkdir -p "$stores/$i"
