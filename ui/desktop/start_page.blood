@@ -1,0 +1,161 @@
+/// The StartPage: shelves of games to resume or launch, and totals for the whole library.
+namespace playcaddy.desktop
+
+@derive(Copy, Eq, Show)
+pub enum ShelfKind {
+    RecentlyPlayed,
+    Favorites,
+    QuickLaunch,
+}
+
+/// How many games each shelf holds. 0 turns the shelf off.
+@derive(Copy, Eq)
+pub struct StartPageConfig {
+    pub recently_played: u64 = 10,
+    pub favorites: u64 = 12,
+    pub quick_launch: u64 = 12,
+}
+
+@derive(Eq)
+pub struct Shelf {
+    pub kind: ShelfKind,
+    pub label: str,
+    /// Never empty: a shelf with nothing to show is left out.
+    pub game_ids: Vec<i64>,
+}
+
+@derive(Eq, Show)
+pub struct StoreCount {
+    pub plugin_id: str,
+    pub label: str,
+    pub count: u64,
+}
+
+/// Totals over listed games: hidden games and duplicate copies do not count.
+@derive(Eq, Show)
+pub struct LibraryMetrics {
+    pub total_games: u64 = 0,
+    pub installed_games: u64 = 0,
+    pub total_playtime_s: i64 = 0,
+    /// Stores with at least one listed game, largest first. A game counts in each of its stores.
+    pub stores: Vec<StoreCount> = [],
+}
+
+pub fn LibraryMetrics.playtime_hours(m: LibraryMetrics) -> i64 { m.total_playtime_s / 3600 }
+
+@derive(Eq)
+pub struct StartPageModel {
+    pub shelves: Vec<Shelf>,
+    pub metrics: LibraryMetrics,
+}
+
+/// The focused cover. It stays valid only for the model it was moved in; `clamp` repairs it.
+@derive(Copy, Eq, Show)
+pub struct ShelfCursor {
+    pub shelf: u64 = 0,
+    pub item: u64 = 0,
+}
+
+pub fn build_start_page(lib: DesktopLibrary, config: StartPageConfig, labels: DesktopLabels) -> StartPageModel {
+    let recent = DesktopFilter.default()
+    recent.game.sort_by = .LastActivity
+    recent.game.sort_dir = .Desc
+    let favorites = DesktopFilter.default()
+    favorites.game.favorites_only = true
+    // Installed games most recently played first: those are the likely launches.
+    let quick = recent.clone()
+    quick.game.installed_only = true
+
+    let played: Vec<i64> = []
+    for id in lib.query(recent) {
+        if lib.find(id) is .Some(game) && !game.summary.last_activity.is_empty() {
+            played.push(id)
+        }
+    }
+    let shelves: Vec<Shelf> = []
+    push_shelf(mut shelves, .RecentlyPlayed, labels.recently_played, played, config.recently_played)
+    push_shelf(mut shelves, .Favorites, labels.favorites, lib.query(favorites), config.favorites)
+    push_shelf(mut shelves, .QuickLaunch, labels.quick_launch, lib.query(quick), config.quick_launch)
+    StartPageModel { shelves: move shelves, metrics: library_metrics(lib) }
+}
+
+priv fn push_shelf(mut shelves: Vec<Shelf>, kind: ShelfKind, label: str, ids: Vec<i64>, limit: u64) {
+    let shown = ids.slice(0, std.num.min(ids.len(), limit))
+    if !shown.is_empty() {
+        shelves.push(Shelf { kind: kind, label: label.clone(), game_ids: move shown })
+    }
+}
+
+pub fn library_metrics(lib: DesktopLibrary) -> LibraryMetrics {
+    let m = LibraryMetrics {}
+    for game in lib.games_view() {
+        if game.is_listed() {
+            m.total_games += 1
+            if game.summary.is_installed {
+                m.installed_games += 1
+            }
+            let played = std.num.max(game.summary.effective_playtime_s, 0)
+            m.total_playtime_s = std.i64.saturating_add(m.total_playtime_s, played)
+        }
+    }
+    for node in store_nodes(lib) {
+        if node.target is .Store(id) {
+            m.stores.push(StoreCount { plugin_id: id.clone(), label: node.label.clone(), count: node.count })
+        }
+    }
+    m.stores.sort_by { a, b =>
+        if a.count != b.count { b.count.cmp(a.count) } else { std.text.cmp(a.label, b.label) }
+    }
+    m
+}
+
+pub fn StartPageModel.game_at(page: StartPageModel, at: ShelfCursor) -> Option<i64> {
+    let .Some(shelf) = page.shelves.get_view(at.shelf) else { return .None }
+    shelf.game_ids.get_cloned(at.item)
+}
+
+/// The cursor on `game_id`, looking first in the shelf the cursor is already on.
+pub fn StartPageModel.locate(page: StartPageModel, game_id: i64, from: ShelfCursor) -> Option<ShelfCursor> {
+    let n = page.shelves.len()
+    for step in 0..n {
+        let shelf = (from.shelf + step) % n
+        if page.shelves[shelf].game_ids.find_index({ id => id == game_id }) is .Some(item) {
+            return .Some(ShelfCursor { shelf: shelf, item: item })
+        }
+    }
+    .None
+}
+
+/// The nearest cover that exists.
+pub fn StartPageModel.clamp(page: StartPageModel, at: ShelfCursor) -> ShelfCursor {
+    if page.shelves.is_empty() {
+        return ShelfCursor {}
+    }
+    let shelf = std.num.min(at.shelf, page.shelves.len() - 1)
+    ShelfCursor { shelf: shelf, item: std.num.min(at.item, page.shelves[shelf].game_ids.len() - 1) }
+}
+
+/// One step within the shelves, or `.None` at an edge, where focus leaves the page.
+pub fn StartPageModel.step(
+    page: StartPageModel,
+    at: ShelfCursor,
+    dir: playcaddy.navigation.Direction,
+) -> Option<ShelfCursor> {
+    let .Some(shelf) = page.shelves.get_view(at.shelf) else { return .None }
+    match dir {
+        .Left => if at.item > 0 { .Some(ShelfCursor { item: at.item - 1, ..at }) } else { .None },
+        .Right => {
+            if at.item + 1 < shelf.game_ids.len() { .Some(ShelfCursor { item: at.item + 1, ..at }) } else { .None }
+        }
+        .Up => {
+            if at.shelf > 0 { .Some(page.clamp(ShelfCursor { shelf: at.shelf - 1, ..at })) } else { .None }
+        }
+        .Down => {
+            if at.shelf + 1 < page.shelves.len() {
+                .Some(page.clamp(ShelfCursor { shelf: at.shelf + 1, ..at }))
+            } else {
+                .None
+            }
+        }
+    }
+}

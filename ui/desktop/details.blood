@@ -1,0 +1,305 @@
+/// The game details pane: header, actions and up to 15 sections in the theme's order.
+/// Built-in sections are typed here; plugin sections pass `playcaddy.components`, which rejects any
+/// dialog, window, HTML or script and drops empty contributions.
+namespace playcaddy.desktop
+
+/// Everything the host loads for one game after it is selected.
+@derive(Eq)
+pub struct GameDetails {
+    pub record: playcaddy.model.GameRecord,
+    pub hltb: Option<playcaddy.model.HltbSummary> = .None,
+    /// Newest first.
+    pub sessions: Vec<playcaddy.model.SessionRecord> = [],
+    /// What plugins published for this game, in any slot.
+    pub contributions: Vec<playcaddy.model.UiContribution> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum PrimaryAction {
+    Play,
+    Install,
+    Stop,
+}
+
+/// Header art, as paths. Empty means the game has none.
+@derive(Eq)
+pub struct HeroModel {
+    pub backdrop_path: str = "",
+    pub logo_path: str = "",
+    pub cover_path: str = "",
+    pub microtrailer_path: str = "",
+}
+
+/// A plugin button. Pressing it sends these two ids back to the plugin, never a callback.
+@derive(Eq, Show)
+pub struct PluginAction {
+    pub plugin_id: str,
+    pub action_id: str,
+    pub label: str,
+}
+
+@derive(Eq)
+pub struct DetailsPaneModel {
+    pub game_id: i64,
+    pub title: str,
+    pub hero: HeroModel,
+    pub store_badge: Option<str>,
+    pub is_installed: bool,
+    pub is_favorite: bool,
+    pub primary_action: PrimaryAction,
+    pub playtime_text: str,
+    /// `game.badges` contributions.
+    pub plugin_badges: Vec<playcaddy.components.RenderedContribution>,
+    /// `game.context_actions` contributions.
+    pub context_actions: Vec<PluginAction>,
+    /// Only sections with content.
+    pub sections: Vec<playcaddy.components.DetailsSectionRender>,
+    /// Refused plugin contributions, for diagnostics.
+    pub rejected: Vec<playcaddy.components.RejectedContribution>,
+    /// The record has not arrived yet: header only.
+    pub is_loading: bool,
+}
+
+/// Plugin id of the sections PlayCaddy itself provides.
+pub const BUILTIN_ID: str = "playcaddy"
+
+priv const RECENT_SESSIONS: u64 = 5
+
+/// Builds the pane for `game`; `store_badge` is its store's name. `loaded` is used only when it belongs to that game.
+/// It parses plugin payloads, so call it when something changed, not on every frame.
+pub fn build_details(
+    game: DesktopGame,
+    store_badge: Option<str>,
+    loaded: Option<GameDetails>,
+    is_playing: bool,
+    theme: playcaddy.theme_engine.ResolvedTheme,
+    labels: DesktopLabels,
+) -> DetailsPaneModel {
+    let g = game.summary
+    let pane = DetailsPaneModel {
+        game_id: g.id,
+        title: g.name.clone(),
+        hero: HeroModel { cover_path: g.cover_path.clone() },
+        store_badge: store_badge.clone(),
+        is_installed: g.is_installed,
+        is_favorite: g.is_favorite,
+        primary_action: primary_action(g, is_playing),
+        playtime_text: playcaddy.components.format_duration_s(g.effective_playtime_s),
+        plugin_badges: [],
+        context_actions: [],
+        sections: [],
+        rejected: [],
+        is_loading: true,
+    }
+    let .Some(details) = loaded else { return pane }
+    if details.record.id != g.id {
+        return pane
+    }
+    let record = details.record
+    pane.is_loading = false
+    pane.hero.backdrop_path = record.background_path.clone()
+    pane.hero.logo_path = record.logo_path.clone()
+    pane.hero.microtrailer_path = record.microtrailer_path.clone()
+
+    let plugin = playcaddy.components.compose_details_sections(theme, details.contributions)
+    pane.sections = merge_sections(theme, builtin_sections(game, details, labels), plugin.sections)
+    // Each composer also reports misplaced dialog slots; only the details one is kept, so once each.
+    pane.rejected = plugin.rejected.clone()
+    let badges = playcaddy.components.compose_slot("game.badges", in_slot(details.contributions, "game.badges"))
+    let actions = playcaddy.components.compose_slot(
+        "game.context_actions",
+        in_slot(details.contributions, "game.context_actions"),
+    )
+    pane.rejected.append_cloned(badges.rejected)
+    pane.rejected.append_cloned(actions.rejected)
+    pane.plugin_badges = badges.items.clone()
+    pane.context_actions = declared_actions(actions.items)
+    pane
+}
+
+pub fn primary_action(game: playcaddy.model.GameSummary, is_playing: bool) -> PrimaryAction {
+    if is_playing {
+        .Stop
+    } else if game.is_installed {
+        .Play
+    } else {
+        .Install
+    }
+}
+
+/// Whether the pane currently offers this plugin action, in a section or the context menu.
+pub fn DetailsPaneModel.offers(pane: DetailsPaneModel, plugin_id: str, action_id: str) -> bool {
+    let offered = pane.context_actions.clone()
+    for section in pane.sections {
+        offered.append_move(declared_actions(section.items))
+    }
+    offered.any { a => a.plugin_id == plugin_id && a.action_id == action_id }
+}
+
+priv fn in_slot(all: Vec<playcaddy.model.UiContribution>, slot: str) -> Vec<playcaddy.model.UiContribution> {
+    all.filter { c => c.slot == slot }
+}
+
+priv fn declared_actions(items: Vec<playcaddy.components.RenderedContribution>) -> Vec<PluginAction> {
+    let out: Vec<PluginAction> = []
+    for item in items {
+        if item.component is .Actions { actions } {
+            for action in actions {
+                out.push(PluginAction {
+                    plugin_id: item.plugin_id.clone(),
+                    action_id: action.id.clone(),
+                    label: action.label.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Built-in content first in each section, in `details_order`. The built-in HLTB times step aside
+/// for an HLTB plugin, which shows the same times.
+priv fn merge_sections(
+    theme: playcaddy.theme_engine.ResolvedTheme,
+    builtin: Vec<playcaddy.components.DetailsSectionRender>,
+    plugin: Vec<playcaddy.components.DetailsSectionRender>,
+) -> Vec<playcaddy.components.DetailsSectionRender> {
+    let out: Vec<playcaddy.components.DetailsSectionRender> = []
+    for section in theme.layout.details_order {
+        let from_plugins = plugin.find { s => s.section == section }
+        let own = builtin.find { s => s.section == section }
+        if own is .Some(mine) {
+            if from_plugins is .Some(theirs) {
+                let merged = if section == .Hltb { theirs.clone() } else { mine.clone() }
+                if section != .Hltb {
+                    merged.items.append_cloned(theirs.items)
+                }
+                out.push(move merged)
+            } else {
+                out.push(mine.clone())
+            }
+        } else if from_plugins is .Some(theirs) {
+            out.push(theirs.clone())
+        }
+    }
+    out
+}
+
+priv fn builtin_sections(
+    game: DesktopGame,
+    details: GameDetails,
+    labels: DesktopLabels,
+) -> Vec<playcaddy.components.DetailsSectionRender> {
+    let record = details.record
+    let out: Vec<playcaddy.components.DetailsSectionRender> = []
+    if details.hltb is .Some(times) {
+        push_builtin(mut out, .Hltb, hltb_times(times, labels))
+    }
+    push_builtin(mut out, .Details, .MetadataRows(metadata_rows(game, record, labels)))
+    push_builtin(mut out, .Notes, .Text { heading: "", text: record.notes.trim(), tone: .Body })
+    push_builtin(mut out, .Description, .Text { heading: "", text: plain_text(record.description), tone: .Body })
+    push_builtin(mut out, .GameActivity, recent_sessions(details.sessions))
+    out
+}
+
+priv fn push_builtin(
+    mut out: Vec<playcaddy.components.DetailsSectionRender>,
+    section: playcaddy.theme_engine.DetailsSection,
+    move component: playcaddy.components.RenderedComponent,
+) {
+    if component.is_empty() {
+        return
+    }
+    out.push(playcaddy.components.DetailsSectionRender {
+        section: section,
+        name: section.name(),
+        items: [playcaddy.components.RenderedContribution {
+            plugin_id: BUILTIN_ID,
+            slot: "details.${lower_ascii(section.name())}",
+            title: "",
+            order_hint: 0,
+            component: move component,
+        }],
+    })
+}
+
+priv fn hltb_times(times: playcaddy.model.HltbSummary, labels: DesktopLabels) -> playcaddy.components.RenderedComponent {
+    let entries: Vec<playcaddy.components.DurationEntry> = []
+    let rows: Vec<(str, Option<i64>)> = [
+        (labels.main_story.clone(), times.main_story_s),
+        (labels.main_extra.clone(), times.main_extra_s),
+        (labels.completionist.clone(), times.completionist_s),
+    ]
+    for row in rows {
+        if row.1 is .Some(seconds) && seconds > 0 {
+            entries.push(playcaddy.components.DurationEntry {
+                label: row.0.clone(),
+                seconds: seconds,
+                formatted: playcaddy.components.format_duration_s(seconds),
+            })
+        }
+    }
+    .DurationSummary(move entries)
+}
+
+priv fn metadata_rows(
+    game: DesktopGame,
+    record: playcaddy.model.GameRecord,
+    labels: DesktopLabels,
+) -> Vec<playcaddy.components.MetadataRow> {
+    let rows: Vec<playcaddy.components.MetadataRow> = []
+    // The summary, not the record: it is what the header and the grid show.
+    push_row(mut rows, labels.playtime, playcaddy.components.format_duration_s(game.summary.effective_playtime_s))
+    if record.imported_play_count > 0 {
+        push_row(mut rows, labels.play_count, "${record.imported_play_count}")
+    }
+    push_row(mut rows, labels.last_played, game.summary.last_activity)
+    push_row(mut rows, labels.added, record.added)
+    push_row(mut rows, labels.release_date, record.release_date)
+    push_row(mut rows, labels.developers, term_names(game, "developer"))
+    push_row(mut rows, labels.publishers, term_names(game, "publisher"))
+    push_row(mut rows, labels.platforms, term_names(game, "platform"))
+    push_row(mut rows, labels.genres, term_names(game, "genre"))
+    push_row(mut rows, labels.categories, term_names(game, "category"))
+    push_row(mut rows, labels.tags, term_names(game, "tag"))
+    push_score(mut rows, labels.user_score, record.user_score)
+    push_score(mut rows, labels.critic_score, record.critic_score)
+    push_score(mut rows, labels.community_score, record.community_score)
+    push_row(mut rows, labels.install_directory, record.install_directory)
+    rows
+}
+
+priv fn push_row(mut rows: Vec<playcaddy.components.MetadataRow>, label: str, value: str) {
+    if !value.trim().is_empty() {
+        rows.push(playcaddy.components.MetadataRow { label: label.clone(), value: value.clone() })
+    }
+}
+
+priv fn push_score(mut rows: Vec<playcaddy.components.MetadataRow>, label: str, score: Option<i64>) {
+    if score is .Some(points) {
+        push_row(mut rows, label, "$points")
+    }
+}
+
+priv fn term_names(game: DesktopGame, kind: str) -> str {
+    let names: Vec<str> = []
+    for term in game.terms {
+        if (term.kind == kind || term.role == kind) && !names.contains(term.name) {
+            names.push(term.name.clone())
+        }
+    }
+    std.text.join(names, ", ")
+}
+
+priv fn recent_sessions(sessions: Vec<playcaddy.model.SessionRecord>) -> playcaddy.components.RenderedComponent {
+    let items: Vec<playcaddy.components.ListItem> = []
+    for session in sessions {
+        if items.len() < RECENT_SESSIONS && session.duration_s > 0 {
+            items.push(playcaddy.components.ListItem {
+                title: session.started_at.clone(),
+                subtitle: "",
+                meta: playcaddy.components.format_duration_s(session.duration_s),
+            })
+        }
+    }
+    .List(move items)
+}

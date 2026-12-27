@@ -1,0 +1,827 @@
+/// The Desktop shell: one state machine over the sidebar, toolbar, grid, details pane and overlays.
+/// Every key, gamepad action and click comes through a method here and leaves as state changes plus
+/// `DesktopIntent`s. Nothing in the background (jobs, details arriving) can move focus.
+namespace playcaddy.desktop
+
+@derive(Copy, Eq, Show)
+pub enum DesktopViewMode {
+    StartPage,
+    LibraryGrid,
+    LibraryList,
+    /// Below 900 points, where the details view replaces the grid.
+    DedicatedDetails,
+}
+
+/// Side effects for the host. Intents carry ids, and the database stays the only source of truth:
+/// after acting, the host sends the changed game back with `update_game`.
+@derive(Eq)
+pub enum DesktopIntent {
+    LaunchGame { game_id: i64 },
+    InstallGame { game_id: i64 },
+    StopGame { game_id: i64 },
+    ToggleFavorite { game_id: i64 },
+    /// Seconds to add to the game's playtime, as one `playtime_adjustments` row.
+    AdjustPlaytime { game_id: i64, delta_s: i64 },
+    FilterChanged { filter: DesktopFilter },
+    OpenFullscreen { game_id: Option<i64> },
+    OpenThemeEditor,
+    OpenSettings,
+    CancelJob { job_id: i64 },
+    RetryJob { job_id: i64 },
+    InvokePluginAction { plugin_id: str, action_id: str, game_id: i64 },
+}
+
+/// PlayCaddy's own panels, drawn inside the window. One at a time; plugins cannot open any.
+@derive(Copy, Eq, Show)
+pub enum DesktopOverlay {
+    Settings,
+    ThemeEditor,
+    ContextActions { game_id: i64 },
+    /// FriendlySetTime, starting from the current playtime.
+    EditPlaytime { game_id: i64, hours: u64, minutes: u64, seconds: u64 },
+}
+
+pub struct DesktopShell {
+    pub theme: playcaddy.theme_engine.ResolvedTheme,
+    pub nav: playcaddy.navigation.NavigatorState,
+    pub sidebar: SidebarModel,
+    pub toolbar: ToolbarState,
+    pub activity: playcaddy.activity_drawer.ActivityDrawerState,
+    pub start_page: StartPageModel,
+    pub start_cursor: ShelfCursor,
+    pub overlay: Option<DesktopOverlay>,
+    pub playing_game_id: Option<i64>,
+    priv library: DesktopLibrary,
+    priv labels: DesktopLabels,
+    priv start_config: StartPageConfig,
+    priv viewport: playcaddy.theme_engine.Viewport,
+    priv panes: playcaddy.theme_engine.PaneState,
+    /// On the StartPage whenever the theme has one and nothing is being searched.
+    priv at_home: bool,
+    /// The game the user last chose. A search may filter it out; clearing the search brings it back.
+    priv chosen_id: Option<i64>,
+    priv details: Option<GameDetails>,
+    priv last_filter: DesktopFilter,
+    priv intents: Vec<DesktopIntent>,
+}
+
+/// Everything the toolbar draws.
+@derive(Eq)
+pub struct ToolbarModel {
+    pub state: ToolbarState,
+    pub view: DesktopViewMode,
+    pub result_count: u64,
+    /// Running and queued jobs, plus failures to look at. 0 shows no badge.
+    pub activity_badge: u64,
+    pub activity_progress: Option<f64>,
+    pub activity_open: bool,
+    pub theme_editor_open: bool,
+    pub settings_open: bool,
+}
+
+/// One row of `LibraryList`.
+@derive(Eq)
+pub struct LibraryRow {
+    pub game_id: i64,
+    pub title: str,
+    pub store_badge: Option<str>,
+    pub playtime_text: str,
+    pub last_activity: str,
+    pub is_installed: bool,
+    pub is_favorite: bool,
+    pub is_playing: bool,
+    pub is_selected: bool,
+}
+
+pub fn DesktopShell.new(
+    theme: playcaddy.theme_engine.ResolvedTheme,
+    viewport: playcaddy.theme_engine.Viewport,
+    move library: DesktopLibrary,
+    start_config: StartPageConfig,
+    labels: DesktopLabels,
+) -> DesktopShell {
+    let panes = playcaddy.theme_engine.PaneState {}
+    let filter = DesktopFilter.default()
+    let shell = DesktopShell {
+        theme: theme.clone(),
+        nav: playcaddy.navigation.NavigatorState.new(theme, viewport, panes, library.query(filter)),
+        sidebar: SidebarModel.new(library, labels),
+        toolbar: ToolbarState {},
+        activity: playcaddy.activity_drawer.ActivityDrawerState.new(),
+        start_page: build_start_page(library, start_config, labels),
+        start_cursor: ShelfCursor {},
+        overlay: .None,
+        playing_game_id: .None,
+        library: move library,
+        labels: labels.clone(),
+        start_config: start_config,
+        viewport: viewport,
+        panes: panes,
+        at_home: true,
+        chosen_id: .None,
+        details: .None,
+        last_filter: move filter,
+        intents: [],
+    }
+    shell.nav.toolbar_count = toolbar_items().len()
+    shell.nav.sidebar_count = shell.sidebar.rows.len()
+    shell.chosen_id = shell.focused_game()
+    shell
+}
+
+/// Takes the intents emitted since the last call, oldest first.
+pub fn DesktopShell.drain_intents(mut s: DesktopShell) -> Vec<DesktopIntent> {
+    std.mem.replace(mut s.intents, [])
+}
+
+// ---------------------------------------------------------------------------
+// Derived state
+// ---------------------------------------------------------------------------
+
+/// Derived, never stored, so a resize or a theme change cannot leave a stale mode behind.
+pub fn DesktopShell.view_mode(s: DesktopShell) -> DesktopViewMode {
+    if s.nav.layout.details is .Dedicated {
+        .DedicatedDetails
+    } else if s.on_start_page() {
+        .StartPage
+    } else if s.nav.collection_layout == .List {
+        .LibraryList
+    } else {
+        .LibraryGrid
+    }
+}
+
+/// Also true underneath a dedicated details view opened from the StartPage.
+priv fn DesktopShell.on_start_page(s: DesktopShell) -> bool {
+    s.at_home && s.theme.layout.start_page && s.toolbar.query.trim().is_empty()
+}
+
+/// The game keys act on and the details pane shows. Never one the user cannot see.
+pub fn DesktopShell.focused_game(s: DesktopShell) -> Option<i64> {
+    if s.on_start_page() { s.start_page.game_at(s.start_cursor) } else { s.nav.selected_id }
+}
+
+pub fn DesktopShell.toolbar_model(s: DesktopShell) -> ToolbarModel {
+    let header = s.activity.header()
+    ToolbarModel {
+        state: s.toolbar.clone(),
+        view: s.view_mode(),
+        result_count: s.nav.item_ids.len(),
+        activity_badge: header.badge(),
+        activity_progress: header.progress,
+        activity_open: s.activity.is_open(),
+        theme_editor_open: s.overlay == .Some(.ThemeEditor),
+        settings_open: s.overlay == .Some(.Settings),
+    }
+}
+
+/// The details pane, or `.None` when no game is focused. Build it when something changed.
+pub fn DesktopShell.details_model(s: DesktopShell) -> Option<DetailsPaneModel> {
+    let .Some(id) = s.focused_game() else { return .None }
+    let .Some(game) = s.library.find(id) else { return .None }
+    let badge = s.library.store_badge(game.summary)
+    .Some(build_details(game, badge, s.details, s.playing_game_id == .Some(id), s.theme, s.labels))
+}
+
+/// The focused game when its details are not loaded yet; the host loads them and calls `set_details`.
+pub fn DesktopShell.wanted_details(s: DesktopShell) -> Option<i64> {
+    let focused = s.focused_game()
+    if s.details is .Some(loaded) && focused == .Some(loaded.record.id) { .None } else { focused }
+}
+
+/// A grid or shelf cover. The renderer owns hover and the springs.
+pub fn DesktopShell.cover_card(
+    s: DesktopShell,
+    game_id: i64,
+    is_hovered: bool,
+    spring: playcaddy.components.CoverCardSpring,
+) -> Option<playcaddy.components.CoverCardModel> {
+    let .Some(game) = s.library.find(game_id) else { return .None }
+    let flags = playcaddy.components.CoverCardFlags {
+        is_selected: s.focused_game() == .Some(game_id),
+        is_hovered: is_hovered,
+        is_playing: s.playing_game_id == .Some(game_id),
+    }
+    let card = playcaddy.components.build_cover_card(game.summary, s.theme, s.nav.layout, flags, spring)
+    if s.theme.cover.store_banners {
+        card.store_banner = s.library.store_badge(game.summary)
+    }
+    .Some(move card)
+}
+
+pub fn DesktopShell.library_row(s: DesktopShell, game_id: i64) -> Option<LibraryRow> {
+    let .Some(game) = s.library.find(game_id) else { return .None }
+    let g = game.summary
+    .Some(LibraryRow {
+        game_id: game_id,
+        title: g.name.clone(),
+        store_badge: s.library.store_badge(g),
+        playtime_text: playcaddy.components.format_duration_s(g.effective_playtime_s),
+        last_activity: g.last_activity.clone(),
+        is_installed: g.is_installed,
+        is_favorite: g.is_favorite,
+        is_playing: s.playing_game_id == .Some(game_id),
+        is_selected: s.focused_game() == .Some(game_id),
+    })
+}
+
+/// The sidebar node, narrowed by the search box, in the toolbar's order. Built afresh each time, so
+/// clearing `!installed` cannot clear the sidebar's own Installed.
+pub fn DesktopShell.effective_filter(s: DesktopShell) -> DesktopFilter {
+    let filter = target_filter(s.library, s.sidebar.active)
+    let search = parse_search(s.toolbar.query)
+    if !search.text.is_empty() {
+        // Typing replaces the text a preset was saved with.
+        filter.game.query = search.text.clone()
+    }
+    filter.game.favorites_only = filter.game.favorites_only || search.favorites_only
+    filter.game.installed_only = filter.game.installed_only || search.installed_only
+    filter.game.sort_by = s.toolbar.sort_by
+    filter.game.sort_dir = s.toolbar.sort_dir
+    // The default page would cut off larger libraries.
+    filter.game.limit = std.num.max(filter.game.limit, s.library.len())
+    filter
+}
+
+// ---------------------------------------------------------------------------
+// Updates from the host
+// ---------------------------------------------------------------------------
+
+/// Replaces the whole snapshot, for example after a sync. Selection, scroll and zone stay.
+pub fn DesktopShell.set_library(mut s: DesktopShell, move library: DesktopLibrary) {
+    s.library = move library
+    s.after_library_change()
+}
+
+/// Applies one changed game. Returns false when the snapshot does not have it.
+pub fn DesktopShell.update_game(mut s: DesktopShell, move game: DesktopGame) -> bool {
+    let known = s.library.update(move game)
+    if known {
+        s.after_library_change()
+    }
+    known
+}
+
+priv fn DesktopShell.after_library_change(mut s: DesktopShell) {
+    let focused = s.focused_game()
+    let row = s.focused_row()
+    s.sidebar.reindex(s.library, s.labels)
+    s.restore_row(row)
+    s.start_page = build_start_page(s.library, s.start_config, s.labels)
+    let kept: Option<ShelfCursor> = if focused is .Some(id) { s.start_page.locate(id, s.start_cursor) } else { .None }
+    s.start_cursor = kept ?? s.start_page.clamp(s.start_cursor)
+    s.refresh_results()
+    // A game that left the view for good must not pull the selection back later.
+    s.chosen_id = s.focused_game()
+}
+
+/// Details for a game that is no longer focused are dropped.
+pub fn DesktopShell.set_details(mut s: DesktopShell, move details: GameDetails) {
+    if s.focused_game() == .Some(details.record.id) {
+        s.details = .Some(move details)
+    }
+}
+
+/// Changes the badge and the drawer's lines only: never focus, overlays or whether it is open.
+pub fn DesktopShell.on_job(mut s: DesktopShell, move job: playcaddy.model.JobRecord) {
+    s.activity.update(move job)
+}
+
+pub fn DesktopShell.resize(mut s: DesktopShell, viewport: playcaddy.theme_engine.Viewport) {
+    s.viewport = viewport
+    s.relayout()
+}
+
+pub fn DesktopShell.set_theme(mut s: DesktopShell, theme: playcaddy.theme_engine.ResolvedTheme) {
+    s.theme = theme.clone()
+    s.relayout()
+}
+
+priv fn DesktopShell.relayout(mut s: DesktopShell) {
+    s.nav.relayout(s.theme, s.viewport, s.panes)
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar, search, sorting and views
+// ---------------------------------------------------------------------------
+
+/// Re-runs the query and reports the filter when it changed. The zone never moves.
+priv fn DesktopShell.refresh_results(mut s: DesktopShell) {
+    let filter = s.effective_filter()
+    s.nav.set_items(s.library.query(filter))
+    if s.chosen_id is .Some(id) && s.nav.selected_id != .Some(id) {
+        let _ = s.nav.select_id(id)
+    }
+    if filter != s.last_filter {
+        s.last_filter = filter.clone()
+        s.intents.push(.FilterChanged(move filter))
+    }
+}
+
+priv fn DesktopShell.focused_row(s: DesktopShell) -> Option<SidebarRowId> {
+    if s.sidebar.rows.get_view(s.nav.sidebar_index) is .Some(row) { .Some(row.id.clone()) } else { .None }
+}
+
+priv fn DesktopShell.restore_row(mut s: DesktopShell, row: Option<SidebarRowId>) {
+    s.nav.sidebar_count = s.sidebar.rows.len()
+    s.nav.sidebar_index = if row is .Some(id) { s.sidebar.position_of(id) } else { 0 }
+}
+
+/// Shows a sidebar node in the library view. Returns false when the node does not exist.
+pub fn DesktopShell.select_sidebar(mut s: DesktopShell, target: SidebarTarget) -> bool {
+    if !s.sidebar.select(target, s.labels) {
+        return false
+    }
+    s.nav.sidebar_index = s.sidebar.position_of(.Node(target.clone()))
+    if target is .FilterPreset(_) {
+        // A preset also saves its order; the user can still change it afterwards.
+        let preset = target_filter(s.library, target)
+        s.toolbar.sort_by = preset.game.sort_by
+        s.toolbar.sort_dir = preset.game.sort_dir
+    }
+    s.leave_home()
+    s.refresh_results()
+    true
+}
+
+pub fn DesktopShell.toggle_group(mut s: DesktopShell, group: FacetGroup) {
+    let row = s.focused_row()
+    s.sidebar.toggle_group(group, s.labels)
+    s.restore_row(row)
+}
+
+/// Selects a node, or opens or closes a group.
+pub fn DesktopShell.activate_row(mut s: DesktopShell, index: u64) {
+    let .Some(row) = s.sidebar.rows.get_cloned(index) else { return }
+    match row.id {
+        .Node(target) => { let _ = s.select_sidebar(target) }
+        .Group(group) => { s.toggle_group(group) }
+    }
+}
+
+/// Live search text, straight from the text field. Results show at once, also from a details view
+/// that covers the grid.
+pub fn DesktopShell.set_query(mut s: DesktopShell, query: str) {
+    let was_home = s.on_start_page()
+    s.toolbar.query = query.clone()
+    if !query.trim().is_empty() {
+        s.close_dedicated()
+    }
+    s.refresh_results()
+    if !was_home && s.on_start_page() {
+        s.reveal_on_start_page()
+    }
+}
+
+pub fn DesktopShell.focus_search(mut s: DesktopShell) {
+    s.toolbar.search_focused = true
+    s.nav.toolbar_index = toolbar_items().find_index({ item => item == .Search }) ?? 0
+    let _ = s.nav.dispatch(.Focus(.Toolbar))
+}
+
+/// Moves from the search box to its results. After a title search the best match is selected.
+priv fn DesktopShell.submit_search(mut s: DesktopShell) {
+    s.toolbar.search_focused = false
+    s.overlay = .None
+    s.close_dedicated()
+    if !parse_search(s.toolbar.query).text.is_empty() && s.nav.select_index(0) {
+        s.chosen_id = s.nav.selected_id
+    }
+    let _ = s.nav.dispatch(.Focus(.Grid))
+}
+
+pub fn DesktopShell.set_sort(
+    mut s: DesktopShell,
+    by: playcaddy.model.SortField,
+    dir: playcaddy.model.SortDir,
+) {
+    s.toolbar.sort_by = by
+    s.toolbar.sort_dir = dir
+    s.refresh_results()
+}
+
+/// `StartPage` returns home, with the whole library behind it; it does nothing when the theme has no
+/// StartPage. `DedicatedDetails` opens the focused game.
+pub fn DesktopShell.set_view(mut s: DesktopShell, mode: DesktopViewMode) {
+    match mode {
+        .StartPage => { s.go_home() }
+        .LibraryGrid | .LibraryList => {
+            s.close_dedicated()
+            s.leave_home()
+            s.nav.set_collection_layout(if mode == .LibraryList { .List } else { .Grid })
+        }
+        .DedicatedDetails => {
+            if s.focused_game() is .Some(id) {
+                let _ = s.open_details(id)
+            }
+        }
+    }
+}
+
+priv fn DesktopShell.go_home(mut s: DesktopShell) {
+    if !s.theme.layout.start_page {
+        return
+    }
+    s.close_dedicated()
+    s.at_home = true
+    s.toolbar.query = ""
+    let _ = s.sidebar.select(.AllGames, s.labels)
+    s.nav.sidebar_index = 0
+    s.refresh_results()
+    s.reveal_on_start_page()
+}
+
+/// The library opens on the game that was focused on the StartPage.
+priv fn DesktopShell.leave_home(mut s: DesktopShell) {
+    if s.on_start_page() && s.focused_game() is .Some(id) {
+        let _ = s.nav.select_id(id)
+        s.chosen_id = .Some(id)
+    }
+    s.at_home = false
+}
+
+/// Puts the cursor on the chosen game when a shelf has it, and makes the focused cover the choice.
+priv fn DesktopShell.reveal_on_start_page(mut s: DesktopShell) {
+    if s.chosen_id is .Some(id) && s.start_page.locate(id, s.start_cursor) is .Some(at) {
+        s.start_cursor = at
+    }
+    s.chosen_id = s.focused_game()
+}
+
+// ---------------------------------------------------------------------------
+// Games
+// ---------------------------------------------------------------------------
+
+/// A click on a cover or row. Returns false when the game is not in the current view.
+pub fn DesktopShell.select_game(mut s: DesktopShell, game_id: i64) -> bool {
+    if s.on_start_page() {
+        let .Some(at) = s.start_page.locate(game_id, s.start_cursor) else { return false }
+        s.start_cursor = at
+    } else if !s.nav.select_id(game_id) {
+        return false
+    }
+    s.toolbar.search_focused = false
+    s.chosen_id = .Some(game_id)
+    let _ = s.nav.dispatch(.Focus(.Grid))
+    true
+}
+
+/// Selects the game and focuses its details: beside the grid, or instead of it below 900 points.
+pub fn DesktopShell.open_details(mut s: DesktopShell, game_id: i64) -> bool {
+    if !s.select_game(game_id) {
+        return false
+    }
+    s.panes.details_open = true
+    s.relayout()
+    let _ = s.nav.dispatch(.Focus(.Details))
+    true
+}
+
+priv fn DesktopShell.close_dedicated(mut s: DesktopShell) -> bool {
+    if !(s.nav.layout.details is .Dedicated) {
+        return false
+    }
+    s.panes.details_open = false
+    s.relayout()
+    true
+}
+
+/// The Play, Install or Stop button.
+pub fn DesktopShell.press_primary(mut s: DesktopShell) {
+    let .Some(id) = s.focused_game() else { return }
+    let .Some(game) = s.library.find(id) else { return }
+    s.intents.push(match primary_action(game.summary, s.playing_game_id == .Some(id)) {
+        .Play => .LaunchGame(id),
+        .Install => .InstallGame(id),
+        .Stop => .StopGame(id),
+    })
+}
+
+/// Enter on a game. Unlike the button it never stops a running game.
+priv fn DesktopShell.activate_game(mut s: DesktopShell) {
+    if s.playing_game_id.is_none() || s.playing_game_id != s.focused_game() {
+        s.press_primary()
+    }
+}
+
+pub fn DesktopShell.toggle_favorite(mut s: DesktopShell) {
+    if s.focused_game() is .Some(id) {
+        s.intents.push(.ToggleFavorite(id))
+    }
+}
+
+pub fn DesktopShell.open_context_actions(mut s: DesktopShell) {
+    if s.focused_game() is .Some(id) {
+        s.show_overlay(.ContextActions(id))
+    }
+}
+
+pub fn DesktopShell.edit_playtime(mut s: DesktopShell) {
+    let .Some(id) = s.focused_game() else { return }
+    let .Some(game) = s.library.find(id) else { return }
+    let played = std.num.max(game.summary.effective_playtime_s, 0).to_u64()
+    s.show_overlay(.EditPlaytime {
+        game_id: id,
+        hours: played / 3600,
+        minutes: played % 3600 / 60,
+        seconds: played % 60,
+    })
+}
+
+/// Saves the playtime editor: the new total becomes a difference to the current one. Returns false,
+/// leaving the editor open, for minutes or seconds above 59 or more hours than anyone can play.
+pub fn DesktopShell.save_playtime(mut s: DesktopShell, hours: u64, minutes: u64, seconds: u64) -> bool {
+    let .Some(.EditPlaytime { game_id, .. }) = s.overlay else { return false }
+    if hours > MAX_PLAYTIME_HOURS || minutes > 59 || seconds > 59 {
+        return false
+    }
+    s.overlay = .None
+    let .Some(game) = s.library.find(game_id) else { return false }
+    let total = (hours * 3600 + minutes * 60 + seconds).to_i64()
+    let delta = std.i64.saturating_sub(total, game.summary.effective_playtime_s)
+    if delta != 0 {
+        s.intents.push(.AdjustPlaytime { game_id: game_id, delta_s: delta })
+    }
+    true
+}
+
+/// More than a century.
+priv const MAX_PLAYTIME_HOURS: u64 = 1_000_000
+
+/// A plugin button in the details pane or context menu. Refused when the focused game no longer
+/// offers it, so a late click cannot reach another game.
+pub fn DesktopShell.invoke_plugin_action(mut s: DesktopShell, plugin_id: str, action_id: str) -> bool {
+    let .Some(pane) = s.details_model() else { return false }
+    if !pane.offers(plugin_id, action_id) {
+        return false
+    }
+    if s.overlay is .Some(.ContextActions(_)) {
+        s.overlay = .None
+    }
+    s.intents.push(.InvokePluginAction {
+        plugin_id: plugin_id.clone(),
+        action_id: action_id.clone(),
+        game_id: pane.game_id,
+    })
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Activity Drawer and overlays
+// ---------------------------------------------------------------------------
+
+pub fn DesktopShell.toggle_activity(mut s: DesktopShell) {
+    s.toolbar.search_focused = false
+    let _ = s.nav.dispatch(.ToggleActivityDrawer)
+    s.sync_drawer()
+}
+
+/// Navigation and the drawer each hold an open flag; navigation leads.
+priv fn DesktopShell.sync_drawer(mut s: DesktopShell) {
+    if s.activity.is_open() != s.nav.activity_open {
+        s.activity.user_toggle()
+    }
+}
+
+/// A Cancel or Retry button in the drawer. Refused when the job has moved on since it was drawn.
+pub fn DesktopShell.job_action(mut s: DesktopShell, requested: playcaddy.activity_drawer.Intent) -> bool {
+    let .Some(action) = s.activity.user_action(requested) else { return false }
+    s.intents.push(match action {
+        .Cancel(id) => .CancelJob(id),
+        .Retry(id) => .RetryJob(id),
+    })
+    true
+}
+
+priv fn DesktopShell.show_overlay(mut s: DesktopShell, overlay: DesktopOverlay) {
+    s.toolbar.search_focused = false
+    s.overlay = .Some(overlay)
+}
+
+pub fn DesktopShell.toggle_settings(mut s: DesktopShell) {
+    if s.overlay == .Some(.Settings) {
+        s.overlay = .None
+    } else {
+        s.show_overlay(.Settings)
+        s.intents.push(.OpenSettings)
+    }
+}
+
+pub fn DesktopShell.toggle_theme_editor(mut s: DesktopShell) {
+    if s.overlay == .Some(.ThemeEditor) {
+        s.overlay = .None
+    } else {
+        s.show_overlay(.ThemeEditor)
+        s.intents.push(.OpenThemeEditor)
+    }
+}
+
+pub fn DesktopShell.open_fullscreen(mut s: DesktopShell) {
+    s.intents.push(.OpenFullscreen(s.focused_game()))
+}
+
+/// Esc: undoes one thing per press, in this order: the search box, the Activity Drawer, the overlay,
+/// the dedicated details view, focus outside the grid, and last a search left active.
+/// Returns false when there was nothing to dismiss.
+pub fn DesktopShell.dismiss(mut s: DesktopShell) -> bool {
+    if s.toolbar.search_focused {
+        s.toolbar.search_focused = false
+        s.set_query("")
+        s.focus_content()
+    } else if s.nav.activity_open {
+        s.toggle_activity()
+    } else if s.overlay.is_some() {
+        s.overlay = .None
+    } else if s.close_dedicated() {
+        s.focus_content()
+    } else if s.nav.zone != .Grid {
+        s.focus_content()
+    } else if !s.toolbar.query.is_empty() {
+        s.set_query("")
+    } else {
+        return false
+    }
+    true
+}
+
+/// The grid, or the dedicated details view that covers it.
+priv fn DesktopShell.focus_content(mut s: DesktopShell) {
+    let zone: playcaddy.navigation.FocusZone = if s.nav.layout.details is .Dedicated { .Details } else { .Grid }
+    let _ = s.nav.dispatch(.Focus(zone))
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard and gamepad
+// ---------------------------------------------------------------------------
+
+/// Handles a key press. Text for the search box comes through `set_query` instead.
+pub fn DesktopShell.handle_key(
+    mut s: DesktopShell,
+    key: playcaddy.navigation.KeyCode,
+    mods: playcaddy.navigation.KeyModifiers,
+) {
+    // AltGr arrives as Ctrl+Alt and types characters, so it is never a shortcut.
+    if mods.ctrl && !mods.alt && key is .Char(ch) {
+        if (ch == 'f' || ch == 'F') && !mods.shift {
+            s.focus_search()
+            return
+        }
+        if ch == ',' {
+            s.toggle_settings()
+            return
+        }
+        if (ch == 't' || ch == 'T') && mods.shift {
+            s.toggle_theme_editor()
+            return
+        }
+    }
+    if s.toolbar.search_focused && s.handle_search_key(key, mods) {
+        return
+    }
+    if s.nav.zone == .Sidebar && s.overlay.is_none() && s.handle_group_key(key) {
+        return
+    }
+    // Navigation maps every Ctrl+F to fullscreen; on the desktop only F11 is.
+    let action = playcaddy.navigation.map_key_to_action(key, mods)
+    if action == .ToggleFullscreen && key != .F11 {
+        return
+    }
+    s.handle_action(action)
+}
+
+/// Whether the search box used the key. Letters are text, and the caret keeps the arrow keys.
+priv fn DesktopShell.handle_search_key(
+    mut s: DesktopShell,
+    key: playcaddy.navigation.KeyCode,
+    mods: playcaddy.navigation.KeyModifiers,
+) -> bool {
+    match key {
+        .Enter | .Down => {
+            s.submit_search()
+            true
+        }
+        .Char(_) => !mods.ctrl || mods.alt,
+        .Left | .Right | .Up | .Home | .End | .Space => true,
+        .PageUp | .PageDown | .Tab | .Escape | .F11 => false,
+    }
+}
+
+/// Left closes the focused group and Right opens it, as in any tree. Otherwise they leave the sidebar.
+priv fn DesktopShell.handle_group_key(mut s: DesktopShell, key: playcaddy.navigation.KeyCode) -> bool {
+    let .Some(row) = s.sidebar.rows.get_cloned(s.nav.sidebar_index) else { return false }
+    let .Group(group) = row.id else { return false }
+    if (key == .Left && row.is_expanded) || (key == .Right && !row.is_expanded) {
+        s.toggle_group(group)
+        return true
+    }
+    false
+}
+
+/// Handles a navigation action from the keyboard or `GamepadMapper`.
+pub fn DesktopShell.handle_action(mut s: DesktopShell, action: playcaddy.navigation.NavigationAction) {
+    if action == .Back {
+        let _ = s.dismiss()
+        return
+    }
+    if action == .ToggleFullscreen {
+        s.open_fullscreen()
+        return
+    }
+    // An overlay has its own controls; nothing behind it may react.
+    if s.overlay.is_some() {
+        return
+    }
+    s.toolbar.search_focused = false
+    if action == .ToggleActivityDrawer {
+        s.toggle_activity()
+        return
+    }
+    if action == .Activate && s.nav.zone == .Sidebar {
+        s.activate_row(s.nav.sidebar_index)
+        return
+    }
+    if action == .Activate && s.nav.zone == .Toolbar {
+        s.activate_tool(s.nav.toolbar_index)
+        return
+    }
+    if s.view_mode() == .StartPage && s.nav.zone == .Grid && s.move_on_start_page(action) {
+        return
+    }
+    let out = s.nav.dispatch(action)
+    if out.moved_selection {
+        s.chosen_id = s.nav.selected_id
+    }
+    if out.activated_game_id.is_some() {
+        s.activate_game()
+    }
+    if out.context_game_id.is_some() {
+        s.open_context_actions()
+    }
+    if out.toggled_favorite_id.is_some() {
+        s.toggle_favorite()
+    }
+    if out.toggled_sidebar {
+        s.panes.sidebar_open = !s.panes.sidebar_open
+        s.relayout()
+    }
+    if out.toggled_details && !(s.nav.layout.breakpoint is .Wide | .UltraWide) {
+        // Wide windows always show the pane, so there the key must not arm a hidden change.
+        s.panes.details_open = !s.panes.details_open
+        s.relayout()
+    }
+}
+
+/// Moves between covers and shelves; at an edge focus leaves for the neighbouring zone.
+/// Returns false for actions that mean the same as in the grid.
+priv fn DesktopShell.move_on_start_page(mut s: DesktopShell, action: playcaddy.navigation.NavigationAction) -> bool {
+    let at = s.start_cursor
+    let next: Option<ShelfCursor> = match action {
+        .Move { dir } => {
+            let step = s.start_page.step(at, dir)
+            if step.is_none() {
+                let _ = s.nav.dispatch(match dir {
+                    .Left => .Focus(.Sidebar),
+                    .Right => .Focus(.Details),
+                    .Up => .Focus(.Toolbar),
+                    .Down => .None,
+                })
+            }
+            step
+        }
+        .Home => .Some(ShelfCursor { item: 0, ..at }),
+        .End => .Some(ShelfCursor { item: std.u64.MAX, ..at }),
+        .PageUp => .Some(ShelfCursor { shelf: 0, ..at }),
+        .PageDown => .Some(ShelfCursor { shelf: std.u64.MAX, ..at }),
+        _ => return false,
+    }
+    if next is .Some(cursor) {
+        s.start_cursor = s.start_page.clamp(cursor)
+        s.chosen_id = s.focused_game()
+    }
+    true
+}
+
+/// Presses a toolbar control, by its place in `toolbar_items`.
+pub fn DesktopShell.activate_tool(mut s: DesktopShell, index: u64) {
+    let .Some(item) = toolbar_items().get_cloned(index) else { return }
+    match item {
+        .Home => { s.go_home() }
+        .Search => { s.focus_search() }
+        .SortField => {
+            let field = next_sort_field(s.toolbar.sort_by)
+            s.set_sort(field, natural_sort_dir(field))
+        }
+        .SortDirection => {
+            let field = s.toolbar.sort_by
+            let flipped: playcaddy.model.SortDir = if s.toolbar.sort_dir == .Asc { .Desc } else { .Asc }
+            s.set_sort(field, flipped)
+        }
+        .ViewMode => {
+            s.set_view(if s.nav.collection_layout == .Grid && !s.on_start_page() { .LibraryList } else { .LibraryGrid })
+        }
+        .Activity => { s.toggle_activity() }
+        .ThemeEditor => { s.toggle_theme_editor() }
+        .Settings => { s.toggle_settings() }
+        .Fullscreen => { s.open_fullscreen() }
+    }
+}

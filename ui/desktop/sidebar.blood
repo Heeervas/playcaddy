@@ -1,0 +1,313 @@
+/// The explorer sidebar: built-in smart nodes, then collapsible facet groups with exact counts.
+namespace playcaddy.desktop
+
+@derive(Copy, Eq, Show)
+pub enum FacetGroup {
+    Stores,
+    Platforms,
+    Genres,
+    Tags,
+    Categories,
+    Playlists,
+    FilterPresets,
+}
+
+/// What a sidebar node shows when selected. This is also the node's identity: it survives counts,
+/// labels and row positions changing.
+@derive(Eq, Show)
+pub enum SidebarTarget {
+    AllGames,
+    Installed,
+    Favorites,
+    Unplayed,
+    Hidden,
+    Store { plugin_id: str },
+    /// Platforms, genres, tags and categories.
+    Term { group: FacetGroup, name: str },
+    Playlist { id: i64 },
+    FilterPreset { id: i64 },
+}
+
+@derive(Eq, Show)
+pub enum SidebarRowId {
+    Node { target: SidebarTarget },
+    Group { group: FacetGroup },
+}
+
+@derive(Eq, Show)
+pub struct SidebarRow {
+    pub id: SidebarRowId,
+    pub label: str,
+    /// Games the node shows, or nodes inside the group.
+    pub count: u64,
+    pub is_active: bool,
+    /// Only groups expand.
+    pub is_expanded: bool,
+}
+
+priv struct FacetNode {
+    group: FacetGroup,
+    target: SidebarTarget,
+    label: str,
+    count: u64,
+}
+
+pub struct SidebarModel {
+    pub active: SidebarTarget,
+    /// Visible rows, top to bottom. `NavigatorState.sidebar_index` points into them.
+    pub rows: Vec<SidebarRow>,
+    priv collapsed: Vec<FacetGroup>,
+    priv smart: Vec<(SidebarTarget, str, u64)>,
+    priv facets: Vec<FacetNode>,
+}
+
+priv fn all_groups() -> Vec<FacetGroup> {
+    [.Stores, .Platforms, .Genres, .Tags, .Categories, .Playlists, .FilterPresets]
+}
+
+priv fn group_label(group: FacetGroup, labels: DesktopLabels) -> str {
+    match group {
+        .Stores => labels.stores.clone(),
+        .Platforms => labels.platforms.clone(),
+        .Genres => labels.genres.clone(),
+        .Tags => labels.tags.clone(),
+        .Categories => labels.categories.clone(),
+        .Playlists => labels.playlists.clone(),
+        .FilterPresets => labels.filter_presets.clone(),
+    }
+}
+
+/// `terms.kind` of the groups backed by terms, as the importer writes it.
+priv fn term_kind(group: FacetGroup) -> Option<str> {
+    match group {
+        .Platforms => .Some("platform"),
+        .Genres => .Some("genre"),
+        .Tags => .Some("tag"),
+        .Categories => .Some("category"),
+        .Stores | .Playlists | .FilterPresets => .None,
+    }
+}
+
+priv fn group_of(target: SidebarTarget) -> Option<FacetGroup> {
+    match target {
+        .AllGames | .Installed | .Favorites | .Unplayed | .Hidden => .None,
+        .Store(_) => .Some(.Stores),
+        .Term { group, .. } => .Some(group),
+        .Playlist(_) => .Some(.Playlists),
+        .FilterPreset(_) => .Some(.FilterPresets),
+    }
+}
+
+/// The filter a target stands for, before the toolbar adds its search and sorting.
+pub fn target_filter(lib: DesktopLibrary, target: SidebarTarget) -> DesktopFilter {
+    let filter = DesktopFilter.default()
+    match target {
+        .AllGames => {}
+        .Installed => { filter.game.installed_only = true }
+        .Favorites => { filter.game.favorites_only = true }
+        .Unplayed => { filter.unplayed_only = true }
+        .Hidden => {
+            filter.game.include_hidden = true
+            filter.hidden_only = true
+        }
+        .Store { plugin_id } => { filter.game.source_plugin = plugin_id.clone() }
+        .Term { group, name } => {
+            filter.game.term_kind = term_kind(group) ?? ""
+            filter.game.term_name = name.clone()
+        }
+        .Playlist { id } => { filter.game.collection_id = .Some(id) }
+        .FilterPreset { id } => {
+            for preset in lib.presets_view() {
+                if preset.id == id {
+                    filter = preset.filter.clone()
+                }
+            }
+        }
+    }
+    filter
+}
+
+pub fn SidebarModel.new(lib: DesktopLibrary, labels: DesktopLabels) -> SidebarModel {
+    let model = SidebarModel { active: .AllGames, rows: [], collapsed: [], smart: [], facets: [] }
+    model.reindex(lib, labels)
+    model
+}
+
+/// Recounts everything after the library changed. When the active node no longer exists, `AllGames`
+/// becomes active.
+pub fn SidebarModel.reindex(mut model: SidebarModel, lib: DesktopLibrary, labels: DesktopLabels) {
+    let smart: Vec<(SidebarTarget, str)> = [
+        (.AllGames, labels.all_games.clone()),
+        (.Installed, labels.installed.clone()),
+        (.Favorites, labels.favorites.clone()),
+        (.Unplayed, labels.unplayed.clone()),
+        (.Hidden, labels.hidden.clone()),
+    ]
+    model.smart = []
+    for node in smart {
+        model.smart.push((node.0.clone(), node.1.clone(), count_of(lib, node.0)))
+    }
+    model.facets = []
+    for group in all_groups() {
+        let nodes = match group {
+            .Stores => store_nodes(lib),
+            .Platforms | .Genres | .Tags | .Categories => term_nodes(lib, group),
+            .Playlists | .FilterPresets => collection_nodes(lib, group),
+        }
+        nodes.sort_by { a, b => std.text.cmp(fold_text(a.label), fold_text(b.label)) }
+        model.facets.append_move(move nodes)
+    }
+    let is_smart = group_of(model.active).is_none()
+    if !is_smart && !model.facets.any({ node => node.target == model.active }) {
+        model.active = .AllGames
+    }
+    model.rebuild_rows(labels)
+}
+
+priv fn count_of(lib: DesktopLibrary, target: SidebarTarget) -> u64 {
+    lib.query(target_filter(lib, target)).len()
+}
+
+priv fn store_nodes(lib: DesktopLibrary) -> Vec<FacetNode> {
+    let counts: Map<str, u64> = Map.new()
+    for game in lib.games_view() {
+        if game.is_listed() {
+            for id in game.store_ids() {
+                counts.insert(id.clone(), (counts.lookup(id) ?? 0) + 1)
+            }
+        }
+    }
+    let nodes: Vec<FacetNode> = []
+    for entry in counts.entries() {
+        nodes.push(FacetNode {
+            group: .Stores,
+            target: .Store(entry.0.clone()),
+            label: lib.store_label(entry.0),
+            count: entry.1,
+        })
+    }
+    nodes
+}
+
+/// One node per name, ignoring ASCII case as the database does; the first spelling is shown.
+priv fn term_nodes(lib: DesktopLibrary, group: FacetGroup) -> Vec<FacetNode> {
+    let kind = term_kind(group) ?? ""
+    let at: Map<str, u64> = Map.new()
+    let nodes: Vec<FacetNode> = []
+    for game in lib.games_view() {
+        if !game.is_listed() {
+            continue
+        }
+        let seen: Set<str> = Set.new()
+        for term in game.terms {
+            let name = term.name.trim()
+            let key = lower_ascii(name)
+            if (term.kind != kind && term.role != kind) || key.is_empty() || !seen.insert(key.clone()) {
+                continue
+            }
+            if at.lookup(key) is .Some(i) {
+                nodes[i].count += 1
+            } else {
+                at.insert(move key, nodes.len())
+                nodes.push(FacetNode {
+                    group: group,
+                    target: .Term { group: group, name: name.clone() },
+                    label: move name,
+                    count: 1,
+                })
+            }
+        }
+    }
+    nodes
+}
+
+/// The user made these, so an empty one still shows.
+priv fn collection_nodes(lib: DesktopLibrary, group: FacetGroup) -> Vec<FacetNode> {
+    let nodes: Vec<FacetNode> = []
+    if group == .Playlists {
+        for list in lib.playlists_view() {
+            let target = SidebarTarget.Playlist(list.id)
+            let count = count_of(lib, target)
+            nodes.push(FacetNode { group: group, target: move target, label: list.name.clone(), count: count })
+        }
+    } else {
+        for preset in lib.presets_view() {
+            let target = SidebarTarget.FilterPreset(preset.id)
+            let count = count_of(lib, target)
+            nodes.push(FacetNode { group: group, target: move target, label: preset.name.clone(), count: count })
+        }
+    }
+    nodes
+}
+
+priv fn SidebarModel.rebuild_rows(mut model: SidebarModel, labels: DesktopLabels) {
+    let rows: Vec<SidebarRow> = []
+    for node in model.smart {
+        rows.push(SidebarRow {
+            id: .Node(node.0.clone()),
+            label: node.1.clone(),
+            count: node.2,
+            is_active: node.0 == model.active,
+            is_expanded: false,
+        })
+    }
+    for group in all_groups() {
+        let inside = model.facets.count { node => node.group == group }
+        if inside == 0 {
+            continue
+        }
+        let open = !model.collapsed.contains(group)
+        // A closed group stands in for the active node it hides.
+        rows.push(SidebarRow {
+            id: .Group(group),
+            label: group_label(group, labels),
+            count: inside,
+            is_active: !open && group_of(model.active) == .Some(group),
+            is_expanded: open,
+        })
+        if open {
+            for node in model.facets {
+                if node.group == group {
+                    rows.push(SidebarRow {
+                        id: .Node(node.target.clone()),
+                        label: node.label.clone(),
+                        count: node.count,
+                        is_active: node.target == model.active,
+                        is_expanded: false,
+                    })
+                }
+            }
+        }
+    }
+    model.rows = move rows
+}
+
+/// Makes `target` active. Returns false when no such node exists.
+pub fn SidebarModel.select(mut model: SidebarModel, target: SidebarTarget, labels: DesktopLabels) -> bool {
+    if group_of(target).is_some() && !model.facets.any({ node => node.target == target }) {
+        return false
+    }
+    model.active = target.clone()
+    model.rebuild_rows(labels)
+    true
+}
+
+pub fn SidebarModel.toggle_group(mut model: SidebarModel, group: FacetGroup, labels: DesktopLabels) {
+    if model.collapsed.contains(group) {
+        model.collapsed.retain { g => g != group }
+    } else {
+        model.collapsed.push(group)
+    }
+    model.rebuild_rows(labels)
+}
+
+/// Where the row at `id` is now: itself, else the group that hides it, else the top.
+pub fn SidebarModel.position_of(model: SidebarModel, id: SidebarRowId) -> u64 {
+    if model.rows.find_index({ row => row.id == id }) is .Some(at) {
+        return at
+    }
+    if id is .Node(target) && group_of(target) is .Some(group) {
+        return model.rows.find_index({ row => row.id == .Group(group) }) ?? 0
+    }
+    0
+}

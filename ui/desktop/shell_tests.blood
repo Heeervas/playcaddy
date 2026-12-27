@@ -1,0 +1,338 @@
+/// Shell behavior: views, resizing, focus identity, shortcuts, the Esc order, intents and jobs.
+namespace playcaddy.desktop
+
+priv fn job(id: i64, status: playcaddy.model.JobStatus) -> playcaddy.model.JobRecord {
+    playcaddy.model.JobRecord {
+        id: id, kind: "sync", idempotency_key: "", payload_json: "", status: status, priority: .Background,
+        attempts: 1, progress_current: 1, progress_total: 2, message: "", last_error: "", created_at: "", updated_at: "",
+    }
+}
+
+test "views switch between StartPage, grid and list and keep the chosen game" {
+    let s = home_shell(1706.0)
+    assert s.view_mode() == .StartPage && s.focused_game() == .Some(2)
+    press(mut s, .Right)
+    assert s.focused_game() == .Some(1)
+    s.set_view(.LibraryGrid)
+    assert s.view_mode() == .LibraryGrid && s.focused_game() == .Some(1)
+    s.set_view(.LibraryList)
+    assert s.view_mode() == .LibraryList && s.focused_game() == .Some(1)
+    let row = s.library_row(1)
+    assert row is .Some(r) && r.is_selected && r.playtime_text == "2h 0m" && r.store_badge == .Some("Steam")
+    s.set_view(.StartPage)
+    assert s.view_mode() == .StartPage && s.focused_game() == .Some(1)
+}
+
+test "the theme can turn the StartPage off, also while it is showing" {
+    let s = home_shell(1706.0)
+    let off = novax()
+    off.layout.start_page = false
+    s.set_theme(off)
+    assert s.view_mode() == .LibraryGrid
+    s.set_view(.StartPage)
+    assert s.view_mode() == .LibraryGrid
+}
+
+test "an empty library has nothing to launch and nothing traps" {
+    let empty = DesktopLibrary.new([], [], [])
+    let s = DesktopShell.new(novax(), sized(1706.0), move empty, StartPageConfig {}, DesktopLabels {})
+    for key in [playcaddy.navigation.KeyCode.Enter, .Down, .End, .Right, .Up, .Left] {
+        press(mut s, key)
+    }
+    press_char(mut s, 'f')
+    s.edit_playtime()
+    assert s.focused_game().is_none() && s.details_model().is_none() && s.overlay.is_none()
+    assert s.drain_intents().is_empty()
+}
+
+test "start page keys walk shelves and leave at the edges" {
+    let s = home_shell(1706.0)
+    press(mut s, .Down)
+    assert s.focused_game() == .Some(4)
+    press(mut s, .End)
+    assert s.focused_game() == .Some(1)
+    press(mut s, .Down)
+    press(mut s, .Down)
+    assert s.start_cursor == ShelfCursor { shelf: 2, item: 1 } && s.nav.zone == .Grid
+    press(mut s, .Right)
+    assert s.nav.zone == .Details
+    press(mut s, .Left)
+    press(mut s, .PageUp)
+    press(mut s, .Up)
+    assert s.nav.zone == .Toolbar
+    press(mut s, .Escape)
+    press(mut s, .Home)
+    press(mut s, .Left)
+    assert s.nav.zone == .Sidebar
+}
+
+test "covers carry no subtitle and show store, selection and playing glow" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_game(7)
+    s.playing_game_id = .Some(7)
+    let spring = playcaddy.components.CoverCardSpring.rest()
+    spring.glow = motion.rest(1.0)
+    let .Some(card) = s.cover_card(7, false, spring) else {
+        assert false
+        return
+    }
+    assert !card.show_subtitle && card.card_width * 4.0 == card.card_height * 3.0
+    assert card.store_banner == .Some("Epic Games") && card.is_selected && card.glow_opacity > 0.0
+    let none = s.cover_card(4, false, spring)
+    assert none is .Some(c) && c.store_banner.is_none() && c.glow_opacity == 0.0
+}
+
+test "filtering keeps focus where it is and brings the chosen game back" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_game(3)
+    s.focus_search()
+    s.set_query("do")
+    assert s.nav.item_ids == [2] && s.nav.zone == .Toolbar
+    s.set_query("")
+    assert s.focused_game() == .Some(3)
+    // From the sidebar: the zone and the row stay.
+    press(mut s, .Escape)
+    press(mut s, .Left)
+    press(mut s, .Left)
+    press(mut s, .Left)
+    assert s.nav.zone == .Sidebar
+    press(mut s, .Down)
+    press(mut s, .Enter)
+    assert s.sidebar.active == .Installed && s.nav.item_ids == [2, 1]
+    assert s.nav.zone == .Sidebar && s.nav.sidebar_index == 1
+    // The arrows chose Celeste on the way to the sidebar; it is back once it is listed again.
+    assert s.select_sidebar(.AllGames) && s.focused_game() == .Some(7)
+    assert !s.select_sidebar(.Playlist(404))
+}
+
+test "toolbar filters add to the sidebar node and never replace it" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_sidebar(.Installed)
+    s.set_query("!installed !fav")
+    assert s.nav.item_ids == [1]
+    s.set_query("")
+    assert s.nav.item_ids == [2, 1] && s.effective_filter().game.installed_only
+}
+
+test "filter changes are reported once, and a half-typed filter is not a change" {
+    let s = grid_shell(1706.0)
+    s.set_query("!")
+    s.set_query("!fav")
+    s.set_query("!fav ")
+    let out = s.drain_intents()
+    assert out.len() == 1
+    assert out[0] is .FilterChanged(f) && f.game.favorites_only && f.game.query.is_empty()
+    let _ = s.select_sidebar(.Hidden)
+    assert s.drain_intents()[0] is .FilterChanged(h) && h.hidden_only && h.game.include_hidden
+}
+
+test "a preset brings its order; the toolbar can change it" {
+    let s = grid_shell(1706.0)
+    assert s.select_sidebar(.FilterPreset(20))
+    assert s.nav.item_ids == [2, 3] && s.toolbar.sort_by == .ReleaseDate
+    s.activate_tool(3)
+    assert s.nav.item_ids == [3, 2]
+    s.activate_tool(2)
+    assert s.toolbar.sort_by == .CriticScore && s.toolbar.sort_dir == .Desc
+}
+
+test "collapsing a group keeps the sidebar cursor on something visible" {
+    let s = grid_shell(1706.0)
+    let shooter = SidebarTarget.Term { group: .Genres, name: "Shooter" }
+    let _ = s.select_sidebar(shooter)
+    let before = s.nav.sidebar_count
+    s.toggle_group(.Genres)
+    let row = s.sidebar.rows[s.nav.sidebar_index].clone()
+    assert row.id == .Group(.Genres) && row.is_active && !row.is_expanded
+    assert s.nav.sidebar_count == before - 2 && s.nav.item_ids.len() == 2
+    // Left and Right work the group like a tree.
+    let _ = s.nav.dispatch(.Focus(.Sidebar))
+    press(mut s, .Right)
+    assert s.nav.zone == .Sidebar && s.nav.sidebar_count == before
+    press(mut s, .Left)
+    assert s.nav.sidebar_count == before - 2
+}
+
+test "resizing moves between dedicated details and the wide pane without losing the game" {
+    let s = grid_shell(800.0)
+    assert s.nav.layout.sidebar == .Rail && s.nav.layout.details == .Hidden
+    assert s.open_details(3)
+    assert s.view_mode() == .DedicatedDetails && s.nav.zone == .Details
+    s.resize(sized(1706.0))
+    assert s.view_mode() == .LibraryGrid && s.nav.layout.details == .Pane && s.nav.layout.sidebar == .Expanded
+    assert s.focused_game() == .Some(3) && s.nav.zone == .Details
+    s.resize(sized(800.0))
+    assert s.view_mode() == .DedicatedDetails && s.focused_game() == .Some(3)
+    press(mut s, .Escape)
+    assert s.view_mode() == .LibraryGrid && s.nav.zone == .Grid && s.focused_game() == .Some(3)
+    // A wide window always shows the pane: Ctrl+D there must not open details after shrinking.
+    s.resize(sized(1706.0))
+    press_ctrl(mut s, 'd')
+    s.resize(sized(800.0))
+    assert s.view_mode() == .LibraryGrid
+}
+
+test "Enter launches or installs, and never stops a running game" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_game(2)
+    press(mut s, .Enter)
+    let _ = s.select_game(3)
+    press(mut s, .Enter)
+    assert s.drain_intents() == [.LaunchGame(2), .InstallGame(3)]
+    let _ = s.select_game(2)
+    s.playing_game_id = .Some(2)
+    press(mut s, .Enter)
+    assert s.drain_intents().is_empty()
+    s.press_primary()
+    assert s.drain_intents() == [.StopGame(2)]
+}
+
+test "shortcuts: F, F11, Ctrl+comma and Ctrl+Shift+T" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_game(4)
+    press_char(mut s, 'f')
+    press(mut s, .F11)
+    press_ctrl(mut s, ',')
+    assert s.overlay == .Some(.Settings) && s.toolbar_model().settings_open
+    s.handle_key(.Char('T'), playcaddy.navigation.KeyModifiers { ctrl: true, shift: true })
+    assert s.overlay == .Some(.ThemeEditor)
+    assert s.drain_intents() == [.ToggleFavorite(4), .OpenFullscreen(.Some(4)), .OpenSettings, .OpenThemeEditor]
+    // Nothing behind an overlay reacts.
+    press(mut s, .Enter)
+    press_char(mut s, 'f')
+    press(mut s, .Down)
+    assert s.drain_intents().is_empty() && s.focused_game() == .Some(4)
+}
+
+test "Ctrl+F focuses search, where letters are text and Enter goes to the best match" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_game(3)
+    press_ctrl(mut s, 'f')
+    assert s.toolbar.search_focused && s.nav.zone == .Toolbar
+    press_char(mut s, 'f')
+    press_char(mut s, 'm')
+    press(mut s, .Space)
+    press(mut s, .Left)
+    assert s.toolbar.search_focused && s.overlay.is_none()
+    s.set_query("po")
+    press(mut s, .Enter)
+    assert !s.toolbar.search_focused && s.nav.zone == .Grid && s.toolbar.query == "po"
+    assert s.focused_game() == .Some(4)
+    // Typing and Enter launched nothing, toggled no favorite and opened no fullscreen.
+    for intent in s.drain_intents() {
+        assert intent is .FilterChanged(_)
+    }
+    // AltGr+F types a character.
+    s.handle_key(.Char('f'), playcaddy.navigation.KeyModifiers { ctrl: true, alt: true })
+    assert !s.toolbar.search_focused && s.drain_intents().is_empty()
+}
+
+test "searching from the StartPage shows the library, and clearing returns home" {
+    let s = home_shell(1706.0)
+    press_ctrl(mut s, 'f')
+    s.set_query("half")
+    assert s.view_mode() == .LibraryGrid && s.focused_game() == .Some(3)
+    press(mut s, .Escape)
+    assert s.view_mode() == .StartPage && s.focused_game() == .Some(2)
+}
+
+test "Esc dismisses search, drawer, overlay, details, then the search left active" {
+    let s = grid_shell(800.0)
+    s.set_query("po")
+    assert s.open_details(4)
+    press_ctrl(mut s, 'j')
+    s.toggle_settings()
+    press_ctrl(mut s, 'f')
+    assert s.toolbar.search_focused && s.activity.is_open() && s.overlay.is_some()
+    assert s.view_mode() == .DedicatedDetails
+
+    press(mut s, .Escape)
+    assert !s.toolbar.search_focused && s.toolbar.query.is_empty() && s.activity.is_open()
+    press(mut s, .Escape)
+    assert !s.activity.is_open() && !s.nav.activity_open && s.overlay == .Some(.Settings)
+    press(mut s, .Escape)
+    assert s.overlay.is_none() && s.view_mode() == .DedicatedDetails
+    press(mut s, .Escape)
+    assert s.view_mode() == .LibraryGrid && s.nav.zone == .Grid && s.focused_game() == .Some(4)
+    assert !s.dismiss()
+
+    s.set_query("po")
+    press(mut s, .Escape)
+    assert s.toolbar.query.is_empty() && !s.dismiss()
+}
+
+test "background jobs change the badge and nothing else" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_game(3)
+    s.on_job(job(1, .Running))
+    s.on_job(job(2, .Queued))
+    s.on_job(job(3, .Failed))
+    s.on_job(job(4, .Succeeded))
+    let bar = s.toolbar_model()
+    assert bar.activity_badge == 3 && bar.activity_progress == .Some(0.25) && !bar.activity_open
+    assert s.nav.zone == .Grid && s.focused_game() == .Some(3) && s.overlay.is_none()
+    assert s.drain_intents().is_empty()
+
+    press_ctrl(mut s, 'j')
+    assert s.toolbar_model().activity_open && s.nav.zone == .ActivityDrawer
+    assert s.job_action(.Cancel(1)) && s.job_action(.Retry(3))
+    // The job finished before the click arrived.
+    s.on_job(job(1, .Succeeded))
+    assert !s.job_action(.Cancel(1))
+    assert s.drain_intents() == [.CancelJob(1), .RetryJob(3)]
+}
+
+test "editing playtime sends the difference to the current total" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_game(1)
+    s.edit_playtime()
+    assert s.overlay == .Some(.EditPlaytime { game_id: 1, hours: 2, minutes: 0, seconds: 0 })
+    assert !s.save_playtime(1, 60, 0) && s.overlay.is_some()
+    assert !s.save_playtime(std.u64.MAX, 0, 0)
+    assert s.save_playtime(1, 30, 5) && s.overlay.is_none()
+    assert s.drain_intents() == [.AdjustPlaytime { game_id: 1, delta_s: -1795 }]
+    s.edit_playtime()
+    assert s.save_playtime(2, 0, 0) && s.drain_intents().is_empty()
+    assert !s.save_playtime(3, 0, 0)
+}
+
+test "plugin actions reach only the game that offers them" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_game(2)
+    let details = sample_details(2)
+    details.contributions = [contribution("details.web", .Actions, r#"{"actions":[{"id":"open","label":"Open"}]}"#)]
+    assert s.wanted_details() == .Some(2)
+    s.set_details(details.clone())
+    assert s.wanted_details().is_none()
+    assert s.invoke_plugin_action("demo", "open") && !s.invoke_plugin_action("demo", "other")
+    assert s.drain_intents() == [.InvokePluginAction { plugin_id: "demo", action_id: "open", game_id: 2 }]
+    let _ = s.select_game(1)
+    assert !s.invoke_plugin_action("demo", "open")
+    // Details that arrive after the selection moved on are dropped.
+    s.set_details(move details)
+    assert s.wanted_details() == .Some(1)
+    assert s.details_model() is .Some(pane) && pane.is_loading && pane.game_id == 1
+}
+
+test "a changed game updates counts, shelves and results in place" {
+    let s = grid_shell(1706.0)
+    let _ = s.select_sidebar(.Favorites)
+    let _ = s.select_game(1)
+    let game = sample_games()[0].clone()
+    game.summary.is_favorite = false
+    assert s.update_game(move game)
+    assert s.nav.item_ids == [4] && s.focused_game() == .Some(4)
+    assert s.sidebar.rows[2].count == 1 && s.start_page.shelves[1].game_ids == [4]
+    let _ = s.select_sidebar(.AllGames)
+    assert s.focused_game() == .Some(4)
+    assert !s.update_game(sample_game(404, "Gone", "", 0, ""))
+}
+
+test "libraries larger than the default page are not cut off" {
+    let games: Vec<DesktopGame> = []
+    for i in 0..5200 {
+        games.push(sample_game(i.to_i64(), "Game $i", "steam", 0, ""))
+    }
+    let s = DesktopShell.new(novax(), sized(1706.0), DesktopLibrary.new(move games, [], []), StartPageConfig {}, DesktopLabels {})
+    assert s.toolbar_model().result_count == 5200 && s.effective_filter().game.limit == 5200
+}
