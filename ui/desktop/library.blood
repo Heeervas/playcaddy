@@ -1,0 +1,356 @@
+/// The in-memory library snapshot the Desktop shell filters, searches and sorts.
+/// Rules and ordering mirror `playcaddy.library.query_games`, so a grid drawn from this snapshot and
+/// a database query for the same `GameFilter` agree. One exception: spaces around term names are
+/// ignored here, while the database compares them.
+namespace playcaddy.desktop
+
+/// One `game_terms` row: `kind` is the term's (`genre`, `company`), `role` the link's (`developer`).
+@derive(Eq)
+pub struct GameTerm {
+    pub kind: str,
+    pub role: str,
+    pub name: str,
+}
+
+/// A game as the Desktop shell needs it: the shared summary, plus what sorting and facets read.
+@derive(Eq)
+pub struct DesktopGame {
+    pub summary: playcaddy.model.GameSummary,
+    pub added: str = "",
+    pub release_date: str = "",
+    pub critic_score: Option<i64> = .None,
+    /// Plugin id of every store that has the game. `summary.primary_source` always counts.
+    pub sources: Vec<str> = [],
+    pub terms: Vec<GameTerm> = [],
+    pub is_secondary_duplicate: bool = false,
+}
+
+@derive(Eq)
+pub struct Playlist {
+    pub id: i64,
+    pub name: str,
+    pub game_ids: Vec<i64>,
+}
+
+/// A saved filter. The host translates the stored `rules_json`; only the typed result comes here.
+@derive(Eq)
+pub struct FilterPreset {
+    pub id: i64,
+    pub name: str,
+    pub filter: DesktopFilter,
+}
+
+/// `GameFilter` plus the two built-in scopes it cannot express.
+@derive(Eq)
+pub struct DesktopFilter {
+    pub game: playcaddy.model.GameFilter,
+    pub hidden_only: bool = false,
+    pub unplayed_only: bool = false,
+}
+
+pub fn DesktopFilter.default() -> DesktopFilter {
+    DesktopFilter { game: playcaddy.model.GameFilter.default() }
+}
+
+pub struct DesktopLibrary {
+    priv games: Vec<DesktopGame>,
+    priv playlists: Vec<Playlist>,
+    priv presets: Vec<FilterPreset>,
+    /// Position of each game id in `games`.
+    priv index: Map<i64, u64>,
+    /// Parallel to `games`.
+    priv keys: Vec<TitleKey>,
+    /// Name to show for a store plugin id, where games say one.
+    priv store_names: Map<str, str>,
+}
+
+/// The importer writes this id for games no store plugin owns.
+priv const NO_STORE_ID: str = "00000000-0000-0000-0000-000000000000"
+
+/// Titles prepared once, so typing and sorting do not fold the whole library again.
+priv struct TitleKey {
+    name: str,
+    sorting: str,
+    /// Lower-case title the game sorts by.
+    order: str,
+}
+
+pub fn DesktopLibrary.new(
+    move games: Vec<DesktopGame>,
+    move playlists: Vec<Playlist>,
+    move presets: Vec<FilterPreset>,
+) -> DesktopLibrary {
+    let index: Map<i64, u64> = Map.new()
+    let keys: Vec<TitleKey> = Vec.with_capacity(games.len())
+    let store_names: Map<str, str> = Map.new()
+    for i in 0..games.len() {
+        index.insert(games[i].summary.id, i)
+        keys.push(title_key(games[i].summary))
+        learn_store_name(mut store_names, games[i])
+    }
+    DesktopLibrary {
+        games: move games,
+        playlists: move playlists,
+        presets: move presets,
+        index: move index,
+        keys: move keys,
+        store_names: move store_names,
+    }
+}
+
+/// Imported games carry Playnite's library GUID as their store id and its name as a `source` term.
+priv fn learn_store_name(mut names: Map<str, str>, game: DesktopGame) {
+    let id = game.summary.primary_source.trim()
+    if id.is_empty() || names.contains(id) {
+        return
+    }
+    for term in game.terms {
+        if term.kind == "source" && !term.name.trim().is_empty() {
+            names.insert(move id, term.name.trim())
+            return
+        }
+    }
+}
+
+/// The store name to show for a plugin id.
+pub fn DesktopLibrary.store_label(lib: DesktopLibrary, plugin_id: str) -> str {
+    lib.store_names.lookup(plugin_id.trim()) ?? playcaddy.components.store_banner_label(plugin_id)
+}
+
+/// The badge of the store a game is from, if any.
+pub fn DesktopLibrary.store_badge(lib: DesktopLibrary, game: playcaddy.model.GameSummary) -> Option<str> {
+    if is_store(game.primary_source.trim()) { .Some(lib.store_label(game.primary_source)) } else { .None }
+}
+
+priv fn is_store(plugin_id: str) -> bool {
+    !plugin_id.is_empty() && plugin_id != NO_STORE_ID
+}
+
+priv fn title_key(game: playcaddy.model.GameSummary) -> TitleKey {
+    TitleKey {
+        name: fold_text(game.name),
+        sorting: fold_text(game.sorting_name),
+        order: lower_ascii(if game.sorting_name.is_empty() { game.name.clone() } else { game.sorting_name.clone() }),
+    }
+}
+
+pub fn DesktopLibrary.len(lib: DesktopLibrary) -> u64 { lib.games.len() }
+
+pub fn DesktopLibrary.games_view(lib: DesktopLibrary) -> [DesktopGame] { lib.games.view_of() }
+
+pub fn DesktopLibrary.playlists_view(lib: DesktopLibrary) -> [Playlist] { lib.playlists.view_of() }
+
+pub fn DesktopLibrary.presets_view(lib: DesktopLibrary) -> [FilterPreset] { lib.presets.view_of() }
+
+pub fn DesktopLibrary.find(lib: DesktopLibrary, game_id: i64) -> Option<view DesktopGame> {
+    let .Some(at) = lib.index.lookup(game_id) else { return .None }
+    lib.games.get_view(at)
+}
+
+/// Replaces the game with the same id. Returns false, changing nothing, when there is none.
+pub fn DesktopLibrary.update(mut lib: DesktopLibrary, move game: DesktopGame) -> bool {
+    let .Some(at) = lib.index.lookup(game.summary.id) else { return false }
+    lib.keys[at] = title_key(game.summary)
+    learn_store_name(mut lib.store_names, game)
+    lib.games[at] = move game
+    true
+}
+
+/// Every store plugin id of the game, primary first, each once.
+pub fn DesktopGame.store_ids(game: DesktopGame) -> Vec<str> {
+    let ids: Vec<str> = []
+    let primary = game.summary.primary_source.trim()
+    if is_store(primary) {
+        ids.push(move primary)
+    }
+    for source in game.sources {
+        let id = source.trim()
+        if is_store(id) && !ids.contains(id) {
+            ids.push(move id)
+        }
+    }
+    ids
+}
+
+/// Shown unless the user asks for hidden games or duplicate copies.
+pub fn DesktopGame.is_listed(game: DesktopGame) -> bool {
+    !game.summary.is_hidden && !game.is_secondary_duplicate
+}
+
+/// What makes two term names the same, for counting and for filtering.
+priv fn term_key(name: str) -> str { lower_ascii(name.trim()) }
+
+priv fn has_term(game: DesktopGame, kind: str, name: str) -> bool {
+    let wanted = term_key(name)
+    for term in game.terms {
+        if (kind.is_empty() || term.kind == kind || term.role == kind)
+            && (wanted.is_empty() || term_key(term.name) == wanted)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Every rule of `filter` except its search text and its collection.
+priv fn passes(game: DesktopGame, filter: DesktopFilter) -> bool {
+    let f = filter.game
+    let g = game.summary
+    let kind = f.term_kind.trim()
+    let name = f.term_name.trim()
+    let source = f.source_plugin.trim()
+    (!f.installed_only || g.is_installed)
+        && (!f.favorites_only || g.is_favorite)
+        && (f.include_hidden || filter.hidden_only || !g.is_hidden)
+        && (!filter.hidden_only || g.is_hidden)
+        && (!filter.unplayed_only || g.effective_playtime_s <= 0)
+        && (!f.hide_secondary_duplicates || !game.is_secondary_duplicate)
+        && (source.is_empty() || game.store_ids().contains(source))
+        && ((kind.is_empty() && name.is_empty()) || has_term(game, kind, name))
+}
+
+/// How many games `query` would return, without sorting them.
+pub fn DesktopLibrary.count(lib: DesktopLibrary, filter: DesktopFilter) -> u64 {
+    matching(lib, filter).len()
+}
+
+/// Ids of the games `filter` keeps, in display order. Paging is ignored: the grid is virtualized.
+///
+/// A search keeps titles where every word of the query starts a word, in sort order. When no title
+/// does, it falls back to `fuzzy` subsequences (`hl2`), best score first.
+pub fn DesktopLibrary.query(lib: DesktopLibrary, filter: DesktopFilter) -> Vec<i64> {
+    let kept = matching(lib, filter)
+    let by = filter.game.sort_by
+    let dir = filter.game.sort_dir
+    kept.sort_by { a, b =>
+        if a.score != b.score {
+            b.score.cmp(a.score)
+        } else {
+            compare_games(lib, a.at, b.at, by, dir)
+        }
+    }
+    let ids: Vec<i64> = Vec.with_capacity(kept.len())
+    for hit in kept {
+        ids.push(lib.games[hit.at].summary.id)
+    }
+    ids
+}
+
+/// The games `filter` keeps, in library order.
+priv fn matching(lib: DesktopLibrary, filter: DesktopFilter) -> Vec<Hit> {
+    let members: Set<i64> = Set.new()
+    if filter.game.collection_id is .Some(cid) {
+        for list in lib.playlists {
+            if list.id == cid {
+                for id in list.game_ids {
+                    let _ = members.insert(id)
+                }
+            }
+        }
+    }
+    let kept: Vec<Hit> = []
+    for i in 0..lib.games.len() {
+        let game = lib.games.get_view(i)
+        if game is .Some(g) && passes(g, filter)
+            && (filter.game.collection_id.is_none() || members.contains(g.summary.id))
+        {
+            kept.push(Hit { at: i, score: 0 })
+        }
+    }
+    let text = fold_text(filter.game.query.trim())
+    if text.is_empty() { kept } else { search_hits(lib, kept, text) }
+}
+
+@derive(Copy)
+priv struct Hit {
+    at: u64,
+    score: i64,
+}
+
+priv fn search_hits(lib: DesktopLibrary, kept: Vec<Hit>, text: str) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let words = words_of(text)
+    if !words.is_empty() {
+        for hit in kept {
+            let key = lib.keys.get_view(hit.at)
+            if key is .Some(k) && words.all({ w => has_word_prefix(k.name, w) || has_word_prefix(k.sorting, w) }) {
+                hits.push(hit)
+            }
+        }
+    }
+    if !hits.is_empty() {
+        return hits
+    }
+    // Both sides are already folded.
+    let matcher = fuzzy.Matcher.new(.Sensitive)
+    for hit in kept {
+        let .Some(key) = lib.keys.get_view(hit.at) else { continue }
+        let by_name = matcher.score_only(text, key.name)
+        let by_sorting = matcher.score_only(text, key.sorting)
+        if by_name.is_some() || by_sorting.is_some() {
+            let score = std.num.max(by_name ?? std.i64.MIN, by_sorting ?? std.i64.MIN)
+            hits.push(Hit { at: hit.at, score: score })
+        }
+    }
+    hits
+}
+
+priv fn directed(order: Ordering, dir: playcaddy.model.SortDir) -> Ordering {
+    match dir {
+        .Asc => order,
+        .Desc => match order {
+            .Less => .Greater,
+            .Greater => .Less,
+            .Equal => .Equal,
+        },
+    }
+}
+
+priv fn last_when(a: bool, b: bool) -> Ordering {
+    if a == b { .Equal } else if a { .Greater } else { .Less }
+}
+
+/// Unknown numbers come last in both directions.
+priv fn compare_known(a: Option<i64>, b: Option<i64>, dir: playcaddy.model.SortDir) -> Ordering {
+    if a is .Some(x) && b is .Some(y) {
+        return directed(x.cmp(y), dir)
+    }
+    last_when(a.is_none(), b.is_none())
+}
+
+/// Unknown dates come last in both directions.
+priv fn compare_dates(a: str, b: str, dir: playcaddy.model.SortDir) -> Ordering {
+    if !a.is_empty() && !b.is_empty() {
+        return directed(std.text.cmp(a, b), dir)
+    }
+    last_when(a.is_empty(), b.is_empty())
+}
+
+/// `sort_by` in `dir`, then title, then id, so equal games never swap places.
+priv fn compare_games(
+    lib: DesktopLibrary,
+    at: u64,
+    other: u64,
+    by: playcaddy.model.SortField,
+    dir: playcaddy.model.SortDir,
+) -> Ordering {
+    let titles = std.text.cmp(lib.keys[at].order, lib.keys[other].order)
+    let .Some(a) = lib.games.get_view(at) else { return titles }
+    let .Some(b) = lib.games.get_view(other) else { return titles }
+    let primary = match by {
+        .Name => directed(titles, dir),
+        .Playtime => directed(a.summary.effective_playtime_s.cmp(b.summary.effective_playtime_s), dir),
+        .LastActivity => compare_dates(a.summary.last_activity, b.summary.last_activity, dir),
+        .Added => compare_dates(a.added, b.added, dir),
+        .ReleaseDate => compare_dates(a.release_date, b.release_date, dir),
+        .CriticScore => compare_known(a.critic_score, b.critic_score, dir),
+        .HltbMain => compare_known(a.summary.hltb_main_s, b.summary.hltb_main_s, dir),
+    }
+    if primary != .Equal {
+        primary
+    } else if titles != .Equal {
+        titles
+    } else {
+        a.summary.id.cmp(b.summary.id)
+    }
+}
