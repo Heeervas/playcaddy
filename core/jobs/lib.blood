@@ -1,6 +1,222 @@
-/// PlayCaddy workspace module `playcaddy.jobs` (Wave 1 scaffold).
+/// Single writer: borrow the application's open schema-v1 connection. Queue owns only
+/// process-local gameplay and rate policy; every accepted transition is a SQL write.
 namespace playcaddy.jobs
 
-pub fn module_version() -> str {
-    "0.1.0"
+pub struct Queue {
+    priv limits: ratelimit.KeyedLimiter<str>,
+    priv playing: bool = false,
+}
+
+pub fn Queue.new(per_second: u64, burst: u64) -> Queue fails { ratelimit.Error } {
+    let config = ratelimit.KeyedConfig.per_second(per_second, burst)
+    Queue { limits: ratelimit.KeyedLimiter.new<str>(config)? }
+}
+
+/// Keep routing identity separate from the plugin-controlled job body.
+pub struct Claim {
+    pub plugin_id: str,
+    pub job: playcaddy.model.JobRecord,
+}
+
+pub struct Request {
+    pub plugin_id: str,
+    pub kind: str,
+    pub idempotency_key: str = "",
+    pub payload_json: str = "{}",
+    pub priority: playcaddy.model.JobPriority = .Normal,
+}
+
+/// The v1 table has no progress, owner or priority columns. Keep these alongside
+/// (not inside) the caller's opaque payload, without changing the importer schema.
+@derive(std.Json)
+priv struct Payload {
+    version: u64 = 1,
+    plugin: str,
+    priority: u64,
+    body: str,
+    current: i64 = 0,
+    total: i64 = 0,
+    message: str = "",
+}
+
+@derive(Copy, Eq)
+pub enum Error { InvalidJob, CorruptRow, StaleAttempt, InvalidProgress }
+
+priv fn text(s: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(s)) }
+
+priv fn string(v: bsqlite.OwnedVal) -> str fails { Error } {
+    match v {
+        .Text(b) => std.text.from_utf8_slice(b) catch { _ => fail Error.CorruptRow },
+        .Null => "",
+        _ => fail Error.CorruptRow,
+    }
+}
+
+priv fn number(v: bsqlite.OwnedVal) -> i64 fails { Error } {
+    let .Int(n) = v else { fail Error.CorruptRow }
+    n
+}
+
+priv fn stamp(now: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: now }) }
+
+priv fn unpack(v: bsqlite.OwnedVal) -> Payload fails { Error } {
+    let raw = string(v)?
+    let p = std.json.decode<Payload>(raw) catch { _ => fail Error.CorruptRow }
+    if p.version != 1 || p.priority > 2 || p.plugin.is_empty() { fail Error.CorruptRow }
+    p
+}
+
+/// Empty keys opt out of deduplication. Nonempty keys are global, as in schema_v1.
+pub fn enqueue(mut db: bsqlite.Database, req: Request, now_ns: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    if req.kind.is_empty() || req.plugin_id.is_empty() || req.payload_json.len() > 1_048_576 {
+        fail Error.InvalidJob
+    }
+    let key = req.idempotency_key
+    if !key.is_empty() {
+        let existing = db.query_params("SELECT id, payload_json FROM jobs WHERE idempotency_key=?", [text(key)])?
+        if existing.len() > 0 {
+            let row = existing.rows[0].vals
+            if unpack(row[1])?.plugin != req.plugin_id { fail Error.InvalidJob }
+            return number(row[0])?
+        }
+    }
+    let _ = std.json.decode<std.json.Value>(req.payload_json) catch { _ => fail Error.InvalidJob }
+    let priority: u64 = match req.priority { .Interactive => 0, .Normal => 1, .Background => 2 }
+    let p = Payload { plugin: req.plugin_id.clone(), priority, body: req.payload_json.clone() }
+    let bound_key: bsqlite.OwnedVal = if key.is_empty() { .Null } else { text(key) }
+    let now = stamp(now_ns)
+    let _ = db.exec_params("INSERT INTO jobs(kind,idempotency_key,payload_json,status,created_at,updated_at) VALUES(?,?,?,'Queued',?,?)",
+        [text(req.kind), bound_key, text(std.json.encode(p)), text(now), text(now)])?
+    db.last_insert_rowid()
+}
+
+priv const SELECT_JOBS: str = "SELECT id,kind,idempotency_key,payload_json,status,attempts,last_error,created_at,updated_at,run_after FROM jobs"
+
+priv fn record(row: [bsqlite.OwnedVal], move p: Payload) -> playcaddy.model.JobRecord fails { Error } {
+    let status: playcaddy.model.JobStatus = match string(row[4])? {
+        "Queued" => .Queued, "Running" => .Running, "Paused" => .Paused,
+        "Succeeded" => .Succeeded, "Cancelled" => .Cancelled, "Failed" => .Failed,
+        _ => fail Error.CorruptRow,
+    }
+    playcaddy.model.JobRecord {
+        id: number(row[0])?, kind: string(row[1])?, idempotency_key: string(row[2])?,
+        payload_json: p.body, status, attempts: number(row[5])?, last_error: string(row[6])?,
+        priority: match p.priority { 0 => .Interactive, 1 => .Normal, _ => .Background },
+        progress_current: p.current, progress_total: p.total, message: p.message,
+        created_at: string(row[7])?, updated_at: string(row[8])?,
+    }
+}
+
+pub fn Queue.pause_background_for_game(mut q: Queue) { q.playing = true }
+pub fn Queue.resume_background_after_game(mut q: Queue) { q.playing = false }
+
+/// Pausing is an overlay: a running worker retains its claim and must poll this
+/// checkpoint between chunks. Never restart it just because gameplay ended.
+pub fn Queue.checkpoint(q: Queue, mut db: bsqlite.Database, job: playcaddy.model.JobRecord) -> playcaddy.model.JobStatus needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params("SELECT payload_json FROM jobs WHERE id=? AND attempts=? AND status='Running'", [.Int(job.id), .Int(job.attempts)])?
+    if rows.len() == 0 { return .Cancelled }
+    if q.playing && unpack(rows.rows[0].vals[0])?.priority == 2 { return .Paused }
+    .Running
+}
+
+/// The latest 500 records for the passive Activity Drawer.
+pub fn Queue.snapshot(q: Queue, mut db: bsqlite.Database) -> Vec<playcaddy.model.JobRecord> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query("${SELECT_JOBS} ORDER BY id DESC LIMIT 500")?
+    let out: Vec<playcaddy.model.JobRecord> = []
+    for row in rows.rows {
+        let job = record(row.vals, unpack(row.vals[3])?)?
+        if q.playing && job.priority == .Background && (job.status == .Queued || job.status == .Running) {
+            job.status = .Paused
+        }
+        out.push(move job)
+    }
+    out
+}
+
+priv fn select_due(mut q: Queue, rows: [bsqlite.OutRow], now_ns: i64, tick_ns: u64) -> Option<Claim> fails { Error, ratelimit.Error } {
+    let best: Option<playcaddy.model.JobRecord> = .None
+    let owner = ""
+    let rank: u64 = if q.playing { 2 } else { 3 }
+    for row in rows {
+        let due = string(row.vals[9])?
+        if !due.is_empty() {
+            let at = std.time.parse_rfc3339(due) catch { _ => fail Error.CorruptRow }
+            if at.ns > now_ns { continue }
+        }
+        let p = unpack(row.vals[3])?
+        if p.priority >= rank || q.limits.available_tokens(p.plugin, tick_ns) == 0 { continue }
+        rank = p.priority
+        owner = p.plugin.clone()
+        best = .Some(record(row.vals, move p)?)
+        if rank == 0 { break }
+    }
+    let .Some(job) = best else { return .None }
+    if job.attempts < 0 || job.attempts == std.i64.MAX { fail Error.CorruptRow }
+    if !q.limits.allow(owner, tick_ns)? { return .None }
+    .Some(Claim { plugin_id: owner, job })
+}
+
+/// UTC nanoseconds for persistent timers, monotonic nanoseconds for local quotas.
+pub fn Queue.claim(mut q: Queue, mut db: bsqlite.Database, now_ns: i64, tick_ns: u64) -> Option<Claim> needs { std.sys.Fs } fails { bsqlite.Error, Error, ratelimit.Error } {
+    let rows = db.query("${SELECT_JOBS} WHERE status='Queued' ORDER BY id")?
+    let .Some(claim) = select_due(mut q, rows.rows, now_ns, tick_ns)? else { return .None }
+    claim.job.updated_at = stamp(now_ns)
+    let changed = db.exec_params("UPDATE jobs SET status='Running', attempts=attempts+1, run_after=NULL, updated_at=? WHERE id=? AND status='Queued' AND attempts=?",
+        [text(claim.job.updated_at), .Int(claim.job.id), .Int(claim.job.attempts)])?
+    if changed != 1 { fail Error.StaleAttempt }
+    claim.job.status = .Running
+    claim.job.attempts += 1
+    .Some(move claim)
+}
+
+pub fn recover_stale_running_jobs(mut db: bsqlite.Database, now_ns: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec_params("UPDATE jobs SET status='Queued', updated_at=?, run_after=NULL WHERE status='Running'", [text(stamp(now_ns))])?
+}
+
+pub fn cancel_job(mut db: bsqlite.Database, id: i64, now_ns: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec_params("UPDATE jobs SET status='Cancelled', updated_at=?, idempotency_key=NULL, run_after=NULL WHERE id=? AND status IN ('Queued','Running','Paused')", [text(stamp(now_ns)), .Int(id)])? == 1
+}
+
+pub fn report_progress(mut db: bsqlite.Database, job: playcaddy.model.JobRecord, current: i64, total: i64, message: str, now_ns: i64) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    if current < 0 || total < current || message.len() > 1024 { fail Error.InvalidProgress }
+    let rows = db.query_params("SELECT payload_json FROM jobs WHERE id=? AND status='Running' AND attempts=?", [.Int(job.id), .Int(job.attempts)])?
+    if rows.len() == 0 { fail Error.StaleAttempt }
+    let p = unpack(rows.rows[0].vals[0])?
+    p.current = current
+    p.total = total
+    p.message = message.clone()
+    let changed = db.exec_params("UPDATE jobs SET payload_json=?, updated_at=? WHERE id=? AND status='Running' AND attempts=?",
+        [text(std.json.encode(p)), text(stamp(now_ns)), .Int(job.id), .Int(job.attempts)])?
+    if changed != 1 { fail Error.StaleAttempt }
+}
+
+pub enum Outcome { Success, Retry(str), Failure(str) }
+
+priv fn retry_at(attempts: i64, now_ns: i64) -> Option<i64> fails { Error, std.Overflow } {
+    if attempts < 1 || attempts > 3 { return .None }
+    let driver = schedule.exponential(schedule.secs(1)).start()
+    let delay: u64 = 0
+    for _ in 0..attempts.to_u64() {
+        let .Continue { delay_ns, .. } = driver.step(0, 0, .None) else { fail Error.InvalidJob }
+        delay = delay_ns
+    }
+    let due = now_ns.checked_add(delay.to_i64())?
+    .Some(due)
+}
+
+/// Fenced by attempt: late results cannot complete a cancelled or reclaimed job.
+/// Three retries at 1/2/4 seconds; only terminal transitions release the key.
+pub fn finish(mut db: bsqlite.Database, job: playcaddy.model.JobRecord, outcome: Outcome, now_ns: i64) needs { std.sys.Fs } fails { bsqlite.Error, Error, std.Overflow } {
+    let error = match outcome { .Success => "", .Retry(e) | .Failure(e) => e.clone() }
+    let retry: Option<i64> = if outcome is .Retry(_) { retry_at(job.attempts, now_ns)? } else { .None }
+    if retry is .Some(due) {
+        let changed = db.exec_params("UPDATE jobs SET status='Queued', run_after=?, last_error=?, updated_at=? WHERE id=? AND status='Running' AND attempts=?",
+            [text(stamp(due)), text(error), text(stamp(now_ns)), .Int(job.id), .Int(job.attempts)])?
+        if changed != 1 { fail Error.StaleAttempt }
+        return
+    }
+    let status = if outcome is .Success { "Succeeded" } else { "Failed" }
+    let changed = db.exec_params("UPDATE jobs SET status=?, last_error=?, updated_at=?, idempotency_key=NULL WHERE id=? AND status='Running' AND attempts=?",
+        [text(status), text(error), text(stamp(now_ns)), .Int(job.id), .Int(job.attempts)])?
+    if changed != 1 { fail Error.StaleAttempt }
 }

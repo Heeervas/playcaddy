@@ -1,6 +1,143 @@
-/// PlayCaddy workspace module `playcaddy.plugins` (Wave 1 scaffold).
+/// Protocol v1 package boundary. No registration or privileged first-party path.
 namespace playcaddy.plugins
 
-pub fn module_version() -> str {
-    "0.1.0"
+@derive(Copy, Eq)
+pub enum ManifestError { Syntax, Fields, Identity, Version, Protocol, Runtime, Entry, Capability, Network, Activation, Ui }
+
+priv fn fields(table: toml.Value, allowed: Vec<str>) fails { ManifestError } {
+    let .Table(entries) = table else { fail ManifestError.Fields }
+    for entry in entries {
+        if !allowed.contains(entry.key) { fail ManifestError.Fields }
+    }
+}
+
+priv fn string_field(table: toml.Value, key: str) -> str fails { ManifestError } {
+    let .Some(s) = table.get_str(key) else { fail ManifestError.Fields }
+    if s.trim().is_empty() || s.len() > 256 || s.trim() != s { fail ManifestError.Fields }
+    for i in 0..s.len() {
+        if s.byte(i) < 32 { fail ManifestError.Fields }
+    }
+    s
+}
+
+priv fn strings(table: toml.Value, key: str) -> Vec<str> fails { ManifestError } {
+    let .Some(values) = table.get_array(key) else { fail ManifestError.Fields }
+    let out: Vec<str> = []
+    for value in values {
+        let .Str(s) = value else { fail ManifestError.Fields }
+        if s.is_empty() || s.len() > 300 || out.contains(s) { fail ManifestError.Fields }
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn slug(s: str) -> bool {
+    if s.is_empty() || s.len() > 63 || s.starts_with("-") || s.ends_with("-") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '-' { return false }
+    }
+    true
+}
+
+priv fn identifier(s: str) -> bool {
+    for part in s.replace("_", "-").split(".") {
+        if !slug(part) { return false }
+    }
+    !s.is_empty()
+}
+
+/// Canonical ASCII DNS names only. Numeric and hex final labels are rejected
+/// to avoid alternate IPv4 representations accepted by URL parsers.
+priv fn dns_name(host: str) -> bool {
+    if host.len() > 253 || !host.contains(".") || host.ends_with(".") { return false }
+    let parts = host.split(".")
+    for part in parts {
+        if !slug(part) { return false }
+    }
+    let tail = parts[parts.len()-1]
+    tail.len() >= 2 && std.text.is_ascii_lower(tail.byte(0))
+}
+
+/// Lexical package path only. The opener must separately reject reparse points.
+priv fn valid_entry(path: str, runtime: playcaddy.model.PluginRuntime) -> bool {
+    if runtime == .Lua && !path.ends_with(".lua") { return false }
+    if runtime == .TrustedWorker && !path.ends_with(".exe") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part.ends_with(".") || part.starts_with(".") { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+        }
+        let stem = part.split(".")[0].ascii_lower_str()
+        if stem is "con" | "aux" | "prn" | "nul" { return false }
+        if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && std.text.is_ascii_digit(stem.byte(3)) { return false }
+    }
+    true
+}
+
+priv fn slot_allowed(slot: str, plugin: str) -> bool {
+    if slot.starts_with("details.") { return slug(slot[8..]) }
+    slot == "settings.$plugin" || slot is "home.sections" | "sidebar.items" | "game.context_actions" |
+        "game.badges" | "search.filters" | "activity.entries" | "fullscreen.home" | "fullscreen.game"
+}
+
+priv fn ui_bindings(root: toml.Value, id: str, capabilities: Vec<str>) -> Vec<playcaddy.model.PluginUiBinding> fails { ManifestError } {
+    let out: Vec<playcaddy.model.PluginUiBinding> = []
+    let .Some(ui) = root.get("ui") else { return out }
+    let .Array(items) = ui else { fail ManifestError.Ui }
+    for item in items {
+        fields(item, ["slot", "component"])?
+        let slot = string_field(item, "slot")?
+        let component = string_field(item, "component")?
+        if !capabilities.contains("ui.contribute") || !slot_allowed(slot, id) { fail ManifestError.Ui }
+        if !(component is "text" | "metadata-rows" | "badges" | "list" | "cards" | "gallery" |
+            "progress" | "duration-summary" | "table" | "actions") { fail ManifestError.Ui }
+        out.push(playcaddy.model.PluginUiBinding { slot, component })
+    }
+    out
+}
+
+pub fn parse_manifest(source: str) -> playcaddy.model.PluginManifest fails { ManifestError } {
+    if source.len() > 65_536 { fail ManifestError.Syntax }
+    let root = toml.parse(source) catch { _ => fail ManifestError.Syntax }
+    fields(root, ["plugin", "permissions", "activation", "ui"])?
+    let .Some(info) = root.get_table("plugin") else { fail ManifestError.Fields }
+    let .Some(perms) = root.get_table("permissions") else { fail ManifestError.Fields }
+    let .Some(activation) = root.get_table("activation") else { fail ManifestError.Fields }
+    fields(info, ["id", "name", "version", "protocol", "runtime", "entry"])?
+    fields(perms, ["capabilities", "network"])?
+    fields(activation, ["events", "actions"])?
+    let id = string_field(info, "id")?
+    let name = string_field(info, "name")?
+    if !slug(id) { fail ManifestError.Identity }
+    let version = string_field(info, "version")?
+    let _ = semver.Version.parse(version) catch { _ => fail ManifestError.Version }
+    if info.get_int("protocol") != .Some(1) { fail ManifestError.Protocol }
+    let runtime: playcaddy.model.PluginRuntime = match string_field(info, "runtime")? {
+        "lua" => .Lua,
+        "trusted-worker" => .TrustedWorker,
+        _ => fail ManifestError.Runtime,
+    }
+    let entry = string_field(info, "entry")?
+    if !valid_entry(entry, runtime) { fail ManifestError.Entry }
+    let capabilities = strings(perms, "capabilities")?
+    let network_hosts = strings(perms, "network")?
+    for host in network_hosts {
+        if !dns_name(host) { fail ManifestError.Network }
+    }
+    for cap in capabilities {
+        if !known_capability(cap, network_hosts) { fail ManifestError.Capability }
+    }
+    let activation_events = strings(activation, "events")?
+    let activation_actions = strings(activation, "actions")?
+    for event in activation_events {
+        if !identifier(event) { fail ManifestError.Activation }
+    }
+    for action in activation_actions {
+        if !identifier(action) { fail ManifestError.Activation }
+    }
+    let bindings = ui_bindings(root, id, capabilities)?
+    playcaddy.model.PluginManifest { id, name, version, runtime, entry, protocol: 1,
+        capabilities, network_hosts, activation_events, activation_actions, ui_bindings: bindings }
 }

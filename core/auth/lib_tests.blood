@@ -1,0 +1,55 @@
+namespace playcaddy.auth
+
+priv const CALLBACK: str = "playcaddy://auth/store?code=a%2Bb%3D&state=0123456789abcdefghijklm"
+
+priv fn login(flow: Flow) -> Login {
+    Login { provider: "store", state: "0123456789abcdefghijklm", expires_at_s: 200, flow,
+        challenge: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+        verifier: std.Redacted.new("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq") }
+}
+
+test "browser callback exchanges the bound verifier once" {
+    let b = Broker.new()
+    b.begin(login(.SystemBrowserDeepLink), 100)?
+    assert b.active_webview_sessions() == 0
+    let grant = b.consume(CALLBACK, 199)?
+    assert grant.code.expose() == "a+b=" && grant.verifier.expose() == "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq"
+    assert (try b.consume(CALLBACK, 199)).err() == .Some(.NoSession)
+}
+
+test "CSRF, ambiguous code, provider mismatch and refusal tear down fallback" {
+    let b = Broker.new()
+    for bad in [CALLBACK.replace("0123", "1234"), CALLBACK.replace("store", "other"),
+        "$CALLBACK&%63ode=evil", "$CALLBACK&error=denied", "$CALLBACK#fragment"] {
+        b.begin(login(.WebView2Fallback), 100)?
+        assert b.active_webview_sessions() == 1
+        assert (try b.consume(bad, 101)).is_err()
+        assert b.active_webview_sessions() == 0
+    }
+}
+
+test "no idle webview on expiry, cancellation or successful consumption" {
+    let b = Broker.new()
+    b.begin(login(.WebView2Fallback), 100)?
+    assert (try b.begin(login(.WebView2Fallback), 100)).err() == .Some(.Busy)
+    assert (try b.consume(CALLBACK, 200)).err() == .Some(.Expired)
+    assert b.active_webview_sessions() == 0
+    b.begin(login(.WebView2Fallback), 100)?
+    b.cancel()
+    assert b.active_webview_sessions() == 0
+    b.begin(login(.WebView2Fallback), 100)?
+    let _ = b.consume(CALLBACK, 110)?
+    assert b.active_webview_sessions() == 0
+    b.begin(login(.WebView2Fallback), 100)?
+    assert !b.expire(199) && b.expire(200) && b.active_webview_sessions() == 0
+}
+
+test "reject malformed PKCE input before activating a fallback" {
+    let b = Broker.new()
+    let request = login(.WebView2Fallback)
+    request.verifier = std.Redacted.new("short")
+    assert (try b.begin(move request, 10)).err() == .Some(.InvalidRequest)
+    assert b.active_webview_sessions() == 0
+    b.begin(login(.SystemBrowserDeepLink), 10)?
+    assert (try b.consume(CALLBACK.replace("0123", "bad"), 11)).err() == .Some(.StateMismatch)
+}

@@ -1,0 +1,61 @@
+namespace playcaddy.ipc
+
+priv fn game(id: i64, name: str) -> playcaddy.model.GameSummary {
+    playcaddy.model.GameSummary { id, legacy_guid: "guid-$id", name: name.clone(), sorting_name: "",
+        primary_source: "Steam", is_installed: true, is_favorite: true, is_hidden: false,
+        effective_playtime_s: 5400, last_activity: "", cover_path: "a\\cover.jpg",
+        hltb_main_s: .Some(7200), hltb_extra_s: .Some(9000), hltb_completionist_s: .None }
+}
+
+test "Flow composes filters, keywords and free text" {
+    let q = parse_flow_query("pc !fav !installed portal")
+    assert q.favorites_only && q.installed_only && q.text == "portal"
+    assert parse_flow_query(" Portal\t!fav  two !installed ").text == "Portal two"
+    let favorite = game(1, "Portal")
+    let uninstalled = game(2, "Portal 2")
+    uninstalled.is_installed = false
+    let other = game(3, "Portal 3")
+    other.is_favorite = false
+    let results = search([favorite, uninstalled, other], q, 10)
+    assert results.len() == 1 && results[0].title == "Portal"
+    assert results[0].subtitle.contains("★ Steam · Installed · Played 1h 30m · HLTB main 2h 0m / extra 2h 30m")
+    assert results[0].actions[0].intent(1) == .LaunchGame("1")
+}
+
+test "fuzzy title and alternate title rank before applying result limit" {
+    let alias = game(1, "Aperture")
+    alias.sorting_name = "Portal"
+    let games: Vec<playcaddy.model.GameSummary> = [game(2, "Pyramid of Tall Lions"), alias, game(3, "Sims")]
+    let results = search(games, parse_flow_query("prtl"), 1)
+    assert results.len() == 1 && results[0].title == "Aperture"
+    assert search(games, parse_flow_query("pc"), 2).len() == 2
+}
+
+test "versioned projection preserves visible games only and rejects malformed snapshots" {
+    let visible = game(7, "L'été \"special\"")
+    let hidden = game(9, "Secret")
+    hidden.is_hidden = true
+    let json = encode_projection([visible.clone(), hidden])?
+    assert !json.contains("Secret") && decode_projection(json)? == [visible.clone()]
+    assert (try encode_projection([visible.clone(), visible])).err() == .Some(.Invalid)
+    assert (try decode_projection("{")).err() == .Some(.Invalid)
+    assert (try decode_projection(r#"{"version":2,"games":[]}"#)).err() == .Some(.UnsupportedVersion)
+}
+
+test "Flow RPC returns typed deep links and refuses database write methods" {
+    let games: Vec<playcaddy.model.GameSummary> = [game(1, "Portal")]
+    let req = jsonrpc.Request.with_params_raw(.Int(8), "flow.search", r#"{"query":"pc !fav"}"#)?
+    let response = route(req, games)
+    assert response.id == .Int(8) && response.is_ok()
+    let rows = response.decode_result<Vec<WireItem>>()?
+    assert rows[0].actions[3].uri == "playcaddy://toggle_favorite/1"
+    assert route(jsonrpc.Request.new(.Int(9), "games.update"), games).is_err()
+}
+
+test "live actions resolve only visible games and remain read-only" {
+    let games: Vec<playcaddy.model.GameSummary> = [game(1, "Portal")]
+    let req = jsonrpc.Request.with_params_raw(.Int(8), "flow.action", r#"{"action":"toggle_favorite","game_id":1}"#)?
+    assert route_action(req, games)? == .ToggleFavorite("1") && games[0].is_favorite
+    games[0].is_hidden = true
+    assert (try route_action(req, games)).is_err()
+}

@@ -1,0 +1,71 @@
+namespace playcaddy.ipc
+
+/// Separate wire version, no accidental publication of future model fields.
+@derive(std.Json)
+priv struct Projection { version: u64, games: Vec<Row> }
+
+@derive(std.Json)
+priv struct Row {
+    id: i64, legacy_guid: str, name: str, sorting_name: str, primary_source: str,
+    is_installed: bool, is_favorite: bool, effective_playtime_s: i64,
+    last_activity: str, cover_path: str, hltb_main_s: Option<i64>,
+    hltb_extra_s: Option<i64>, hltb_completionist_s: Option<i64>,
+}
+
+@derive(Copy, Eq)
+pub enum ProjectionError { Invalid, UnsupportedVersion, TooLarge }
+
+priv const MAX_BYTES: u64 = 33_554_432
+
+priv fn validate(row: Row, mut ids: Set<i64>) fails { ProjectionError } {
+    if row.id <= 0 || !ids.insert(row.id) || row.name.trim().is_empty() || row.effective_playtime_s < 0 ||
+        (row.hltb_main_s ?? 0) < 0 || (row.hltb_extra_s ?? 0) < 0 || (row.hltb_completionist_s ?? 0) < 0 {
+        fail ProjectionError.Invalid
+    }
+}
+
+pub fn encode_projection(games: Vec<playcaddy.model.GameSummary>) -> str fails { ProjectionError } {
+    let rows: Vec<Row> = []
+    let ids = Set.new<i64>()
+    for g in games {
+        if g.is_hidden { continue }
+        let row = Row { id: g.id, legacy_guid: g.legacy_guid.clone(), name: g.name.clone(), sorting_name: g.sorting_name.clone(),
+            primary_source: g.primary_source.clone(), is_installed: g.is_installed, is_favorite: g.is_favorite,
+            effective_playtime_s: g.effective_playtime_s, last_activity: g.last_activity.clone(), cover_path: g.cover_path.clone(),
+            hltb_main_s: g.hltb_main_s, hltb_extra_s: g.hltb_extra_s, hltb_completionist_s: g.hltb_completionist_s }
+        validate(row, mut ids)?
+        rows.push(move row)
+    }
+    let json = std.json.encode(Projection { version: 1, games: rows })
+    if json.len() > MAX_BYTES { fail ProjectionError.TooLarge }
+    json
+}
+
+pub fn decode_projection(json: str) -> Vec<playcaddy.model.GameSummary> fails { ProjectionError } {
+    if json.len() > MAX_BYTES { fail ProjectionError.TooLarge }
+    let doc = std.json.decode<Projection>(json) catch { _ => fail ProjectionError.Invalid }
+    if doc.version != 1 { fail ProjectionError.UnsupportedVersion }
+    let games: Vec<playcaddy.model.GameSummary> = []
+    let ids = Set.new<i64>()
+    for row in move doc.games {
+        validate(row, mut ids)?
+        games.push(playcaddy.model.GameSummary { id: row.id, legacy_guid: row.legacy_guid, name: row.name,
+            sorting_name: row.sorting_name, primary_source: row.primary_source, is_installed: row.is_installed,
+            is_favorite: row.is_favorite, is_hidden: false, effective_playtime_s: row.effective_playtime_s,
+            last_activity: row.last_activity, cover_path: row.cover_path, hltb_main_s: row.hltb_main_s,
+            hltb_extra_s: row.hltb_extra_s, hltb_completionist_s: row.hltb_completionist_s })
+    }
+    games
+}
+
+/// Exporter only. Pass a Core-owned path in a private per-user directory;
+/// atomic sibling rename preserves the last complete projection on failure.
+pub fn publish_projection(path: str, games: Vec<playcaddy.model.GameSummary>) needs { std.sys.Fs } fails { ProjectionError, std.sys.IoError } {
+    let bytes = encode_projection(games)?
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+pub fn load_projection(path: str) -> Vec<playcaddy.model.GameSummary> needs { std.sys.Fs } fails { ProjectionError, std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BYTES)?
+    decode_projection(bytes.to_str()?)?
+}

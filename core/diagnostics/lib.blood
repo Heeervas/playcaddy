@@ -1,6 +1,163 @@
-/// PlayCaddy workspace module `playcaddy.diagnostics` (Wave 1 scaffold).
+/// Single-owner, local-only recorder. No sink, telemetry transport or payload logs.
 namespace playcaddy.diagnostics
 
-pub fn module_version() -> str {
-    "0.1.0"
+@derive(Copy, Eq)
+pub struct FrameStats {
+    pub count: u64 = 0,
+    pub p50_us: u64 = 0,
+    pub p95_us: u64 = 0,
+    pub p99_us: u64 = 0,
+    pub max_us: u64 = 0,
+    pub over_budget_6900us: u64 = 0,
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Rpc, RpcError, Enqueued, Started, Retried, Succeeded, Failed, Cancelled }
+
+@derive(Copy, Eq)
+pub struct PluginStats {
+    pub calls: u64 = 0,
+    pub errors: u64 = 0,
+    pub latency_us: u64 = 0,
+    pub max_us: u64 = 0,
+}
+
+pub struct Event {
+    pub at_ms: u64,
+    pub level: std.log.Level,
+    pub kind: Kind,
+    pub fields: Vec<log.OwnedField>,
+}
+
+@derive(Eq)
+pub struct Counters {
+    pub rpc_calls: u64 = 0,
+    pub rpc_errors: u64 = 0,
+    pub rpc_latency_us: u64 = 0,
+    pub rpc_max_us: u64 = 0,
+    pub enqueued: u64 = 0,
+    pub started: u64 = 0,
+    pub retried: u64 = 0,
+    pub succeeded: u64 = 0,
+    pub failed: u64 = 0,
+    pub cancelled: u64 = 0,
+}
+
+priv struct Ring<T> { capacity: u64, next: u64 = 0, items: Vec<T> }
+
+priv fn Ring.push<T>(mut ring: Ring<T>, move item: T) {
+    if ring.capacity == 0 { return }
+    if ring.items.len() < ring.capacity {
+        ring.items.push(move item)
+    } else {
+        ring.items[ring.next] = move item
+        ring.next = (ring.next + 1) % ring.capacity
+    }
+}
+
+pub struct Recorder {
+    priv frames: Ring<u64>,
+    priv events: Ring<Event>,
+    priv totals: Counters,
+    priv plugins: Map<str, PluginStats>,
+}
+
+pub fn Recorder.new(frame_window: u64, recent_events: u64) -> Recorder {
+    let frames = std.num.min(frame_window, 300_000u64)
+    let events = std.num.min(recent_events, 4096u64)
+    Recorder { frames: Ring { capacity: frames, items: Vec.with_capacity<u64>(frames) },
+        events: Ring { capacity: events, items: Vec.with_capacity<Event>(events) }, totals: Counters {}, plugins: Map.new() }
+}
+
+pub fn Recorder.frame(mut r: Recorder, duration_us: u64) { r.frames.push(duration_us) }
+
+/// Nearest-rank percentiles. Sort a copy only when the drawer requests a snapshot.
+pub fn Recorder.frame_stats(r: Recorder) -> FrameStats {
+    let samples = r.frames.items.clone()
+    let n = samples.len()
+    if n == 0 { return FrameStats {} }
+    samples.sort()
+    let late: u64 = 0
+    for value in samples {
+        if value > 6900 { late += 1 }
+    }
+    FrameStats { count: n, p50_us: samples[(50 * n - 1) / 100], p95_us: samples[(95 * n - 1) / 100],
+        p99_us: samples[(99 * n - 1) / 100], max_us: samples[n-1], over_budget_6900us: late }
+}
+
+/// plugin_id is the validated package slug. Never pass params, URLs or errors.
+pub fn Recorder.rpc(mut r: Recorder, at_ms: u64, plugin_id: str, duration_us: u64, failed: bool) {
+    r.totals.rpc_calls += 1
+    r.totals.rpc_latency_us = r.totals.rpc_latency_us.checked_add(duration_us) ?? std.u64.MAX
+    r.totals.rpc_max_us = std.num.max(r.totals.rpc_max_us, duration_us)
+    if failed { r.totals.rpc_errors += 1 }
+    let id = if plugin_id.len() <= 63 { plugin_id.clone() } else { "invalid" }
+    // Bound series cardinality even under plugin installation churn.
+    if r.plugins.len() < 128 || r.plugins.contains(id) {
+        let stats = r.plugins.lookup(id) ?? PluginStats {}
+        stats.calls += 1
+        if failed { stats.errors += 1 }
+        stats.latency_us = stats.latency_us.checked_add(duration_us) ?? std.u64.MAX
+        stats.max_us = std.num.max(stats.max_us, duration_us)
+        r.plugins.insert(id.clone(), stats)
+    }
+    r.events.push(Event { at_ms, level: if failed { .Error } else { .Info },
+        kind: if failed { .RpcError } else { .Rpc }, fields: [log.OwnedField.str("plugin", id), log.OwnedField.uint("latency_us", duration_us)] })
+}
+
+pub fn Recorder.plugin_stats(r: Recorder, plugin_id: str) -> Option<PluginStats> {
+    r.plugins.lookup(plugin_id)
+}
+
+pub fn Recorder.job(mut r: Recorder, at_ms: u64, id: i64, status: playcaddy.model.JobStatus, attempts: i64) {
+    let kind: Kind = match status {
+        .Queued if attempts > 0 => {
+            r.totals.retried += 1
+            .Retried
+        },
+        .Queued => {
+            r.totals.enqueued += 1
+            .Enqueued
+        },
+        .Running => {
+            r.totals.started += 1
+            .Started
+        },
+        .Failed => {
+            r.totals.failed += 1
+            .Failed
+        },
+        .Succeeded => {
+            r.totals.succeeded += 1
+            .Succeeded
+        },
+        .Cancelled => {
+            r.totals.cancelled += 1
+            .Cancelled
+        },
+        .Paused => return,
+    }
+    r.events.push(Event { at_ms, kind, level: if kind == .Failed { .Error } else { .Info },
+        fields: [log.OwnedField.int("job_id", id), log.OwnedField.int("attempts", attempts)] })
+}
+
+pub fn Recorder.recent(r: Recorder) -> Vec<Event> {
+    let out: Vec<Event> = []
+    let n = r.events.items.len()
+    for i in 0..n { out.push(r.events.items[(i + r.events.next) % n].clone()) }
+    out
+}
+
+pub fn Recorder.counters(r: Recorder) -> Counters { r.totals.clone() }
+
+priv fn counter(name: str, value: u64) -> metrics.MetricFamily {
+    metrics.MetricFamily { name: "playcaddy_${name}_total", help: name.clone(), kind: .Counter,
+        samples: [metrics.Sample { labels: [], value: value.to_f64() }], histograms: [] }
+}
+
+pub fn Recorder.gather(r: Recorder) -> Vec<metrics.MetricFamily> {
+    let c = r.totals
+    [counter("rpc_calls", c.rpc_calls), counter("rpc_errors", c.rpc_errors), counter("rpc_latency_us", c.rpc_latency_us),
+        counter("jobs_enqueued", c.enqueued), counter("jobs_started", c.started), counter("jobs_retried", c.retried),
+        counter("jobs_succeeded", c.succeeded), counter("jobs_failed", c.failed), counter("jobs_cancelled", c.cancelled)]
 }

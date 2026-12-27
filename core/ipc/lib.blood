@@ -1,6 +1,151 @@
-/// PlayCaddy workspace module `playcaddy.ipc` (Wave 1 scaffold).
+/// Per-user Flow transport adapter. Search reads a supplied snapshot only;
+/// actions are intents for the application, never database mutations.
 namespace playcaddy.ipc
 
-pub fn module_version() -> str {
-    "0.1.0"
+@derive(Eq)
+pub struct FlowQuery {
+    pub favorites_only: bool = false,
+    pub installed_only: bool = false,
+    pub text: str = "",
+}
+
+pub fn parse_flow_query(input: str) -> FlowQuery {
+    let q = FlowQuery {}
+    let words = input.split_whitespace()
+    for i in 0..words.len() {
+        let token = words[i].ascii_lower_str()
+        if i == 0 && token == "pc" { continue }
+        if token == "!fav" {
+            q.favorites_only = true
+        } else if token == "!installed" {
+            q.installed_only = true
+        } else {
+            if !q.text.is_empty() { q.text.push(" ") }
+            q.text.push(words[i])
+        }
+    }
+    q
+}
+
+@derive(Copy, Eq)
+pub enum Action { Launch, Details, Fullscreen, ToggleFavorite }
+
+pub fn Action.name(a: Action) -> str {
+    match a { .Launch => "launch", .Details => "details", .Fullscreen => "fullscreen", .ToggleFavorite => "toggle_favorite" }
+}
+
+pub fn Action.intent(a: Action, id: i64) -> playcaddy.model.DeepLinkAction {
+    if id <= 0 { return .Invalid("invalid game") }
+    match a {
+        .Launch => .LaunchGame("$id"),
+        .Details => .OpenDetails("$id"),
+        .Fullscreen => .OpenFullscreen("$id"),
+        .ToggleFavorite => .ToggleFavorite("$id"),
+    }
+}
+
+pub fn Action.link(a: Action, id: i64) -> str { "playcaddy://${a.name()}/$id" }
+
+pub struct Item {
+    pub game_id: i64,
+    pub title: str,
+    pub subtitle: str,
+    pub icon: str,
+    pub score: i64,
+    pub actions: Vec<Action>,
+}
+
+priv fn duration(seconds: Option<i64>) -> str {
+    let .Some(s) = seconds else { return "—" }
+    if s < 0 { return "—" }
+    "${s / 3600}h ${s % 3600 / 60}m"
+}
+
+priv fn item(g: playcaddy.model.GameSummary, score: i64) -> Item {
+    let star = if g.is_favorite { "★ " } else { "" }
+    let status = if g.is_installed { "Installed" } else { "Not installed" }
+    let played = duration(.Some(g.effective_playtime_s))
+    let main = duration(g.hltb_main_s)
+    let extra = duration(g.hltb_extra_s)
+    Item { game_id: g.id, title: g.name.clone(), icon: g.cover_path.clone(), score,
+        subtitle: "$star${g.primary_source} · $status · Played $played · HLTB main $main / extra $extra",
+        actions: [.Launch, .Details, .Fullscreen, .ToggleFavorite] }
+}
+
+@derive(Copy, Eq)
+priv struct Hit { index: u64, score: i64 }
+
+/// sorting_name is the alternate title supplied by GameSummary. Score each
+/// term against both names; use snapshot order as the stable final tie-break.
+pub fn search(games: Vec<playcaddy.model.GameSummary>, q: FlowQuery, limit: u64) -> Vec<Item> {
+    if limit == 0 || q.text.len() > 512 { return [] }
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let terms = q.text.split_whitespace()
+    let hits: Vec<Hit> = []
+    for i in 0..games.len() {
+        let g = games[i]
+        if g.is_hidden || g.id <= 0 || (q.favorites_only && !g.is_favorite) || (q.installed_only && !g.is_installed) { continue }
+        let score: i64 = 0
+
+        let matched = for term in terms {
+            let title = matcher.score_only(term, g.name)
+            let alias = matcher.score_only(term, g.sorting_name)
+            if title.is_none() && alias.is_none() {
+                break false
+            }
+            score += std.num.max(title ?? std.i64.MIN, alias ?? std.i64.MIN)
+        } else { true }
+        if matched { hits.push(Hit { index: i, score }) }
+    }
+    hits.sort_by { a, b => if a.score == b.score { a.index.cmp(b.index) } else { b.score.cmp(a.score) } }
+    let results: Vec<Item> = []
+    for i in 0..std.num.min(limit, hits.len()) {
+        results.push(item(games[hits[i].index], hits[i].score))
+    }
+    results
+}
+
+@derive(std.Json)
+priv struct SearchParams { query: str, limit: u64 = 20 }
+
+@derive(std.Json)
+priv struct WireAction { name: str, uri: str }
+
+@derive(std.Json)
+priv struct WireItem { game_id: i64, title: str, subtitle: str, icon: str, actions: Vec<WireAction> }
+
+/// Caller authenticates the local user before decoding JSON-RPC requests.
+pub fn route(req: jsonrpc.Request, games: Vec<playcaddy.model.GameSummary>) -> jsonrpc.Response {
+    if req.method != "flow.search" { return jsonrpc.Response.err(req.id.clone(), jsonrpc.RpcError.method_not_found()) }
+    let params = req.decode_params<SearchParams>() catch { e => { return jsonrpc.Response.err(req.id.clone(), move e) } }
+    if params.query.len() > 512 || params.limit > 100 {
+        return jsonrpc.Response.err(req.id.clone(), jsonrpc.RpcError.invalid_params("query or limit too large"))
+    }
+    let items = search(games, parse_flow_query(params.query), params.limit)
+    let rows: Vec<WireItem> = []
+    for result in move items {
+        let actions: Vec<WireAction> = []
+        for a in result.actions { actions.push(WireAction { name: a.name(), uri: a.link(result.game_id) }) }
+        rows.push(WireItem { game_id: result.game_id, title: result.title, subtitle: result.subtitle, icon: result.icon, actions })
+    }
+    jsonrpc.Response.ok(req.id.clone(), rows)
+}
+
+@derive(std.Json)
+priv struct ActionParams { game_id: i64, action: str }
+
+/// Live actions go to the app's deep-link dispatcher. Acknowledgement belongs
+/// to the app after it has handled the intent, not the read-only search router.
+pub fn route_action(req: jsonrpc.Request, games: Vec<playcaddy.model.GameSummary>) -> playcaddy.model.DeepLinkAction fails { jsonrpc.RpcError } {
+    if req.method != "flow.action" { fail jsonrpc.RpcError.method_not_found() }
+    let params = req.decode_params<ActionParams>()?
+    let actions: Vec<Action> = [.Launch, .Details, .Fullscreen, .ToggleFavorite]
+    for a in actions {
+        if a.name() == params.action {
+            for g in games {
+                if g.id == params.game_id && g.id > 0 && !g.is_hidden { return a.intent(g.id) }
+            }
+        }
+    }
+    fail jsonrpc.RpcError.invalid_params("unknown action or unavailable game")
 }

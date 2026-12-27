@@ -1,0 +1,147 @@
+namespace playcaddy.plugins
+
+priv const VALID: str = """
+    [plugin]
+    id = "hltb"
+    name = "HowLongToBeat"
+    version = "1.0.0"
+    protocol = 1
+    runtime = "lua"
+    entry = "src/main.lua"
+    [permissions]
+    capabilities = ["games.read", "hltb.write", "kv.own", "jobs.schedule", "ui.contribute", "net:https"]
+    network = ["howlongtobeat.com"]
+    [activation]
+    events = ["game.imported", "game.metadata_changed"]
+    actions = ["hltb.refresh"]
+    [[ui]]
+    slot = "details.hltb"
+    component = "duration-summary"
+    """
+
+test "manifest validates identity, protocol, activation and trust class" {
+    let m = parse_manifest(VALID)?
+    assert m.runtime == .Lua && m.ui_bindings[0].slot == "details.hltb"
+    assert m.activation_events.len() == 2 && m.activation_actions[0] == "hltb.refresh"
+    for bad in [VALID.replace("id = \"hltb\"", "id = \"../bad\""), VALID.replace("1.0.0", "1.x"),
+        VALID.replace("protocol = 1", "protocol = 2"), VALID.replace("game.imported", "bad event"),
+        VALID.replace("\"lua\"", "\"native\""), VALID.replace("events =", "unknown =")] {
+        assert (try parse_manifest(bad)).is_err()
+    }
+    let worker = parse_manifest(VALID.replace("\"lua\"", "\"trusted-worker\"").replace("main.lua", "worker.exe").replace("hltb\"\nname", "sunshine\"\nname"))?
+    assert worker.runtime == .TrustedWorker && !can_start(worker, false) && can_start(worker, true)
+}
+
+test "permissions, paths, network and UI reject unsafe declarations" {
+    let _ = parse_manifest(VALID)?
+    for cap in ["window", "ui.modal", "random", "auth:*", "net:https:other.com"] {
+        assert (try parse_manifest(VALID.replace("games.read", cap))).err() == .Some(.Capability)
+    }
+    for host in ["127.0.0.1", "[::1]", "0x7f.0x1", "*.example.org", "https://example.org", "test..org", "a.example:8080"] {
+        assert (try parse_manifest(VALID.replace("howlongtobeat.com", host))).err() == .Some(.Network)
+    }
+    for path in ["../main.lua", "src/../main.lua", "C:/foo.lua", "src/..\\\\main.lua", "/main.lua", "aux.lua"] {
+        assert (try parse_manifest(VALID.replace("src/main.lua", path))).err() == .Some(.Entry)
+    }
+    assert (try parse_manifest(VALID.replace("duration-summary", "html"))).err() == .Some(.Ui)
+    assert (try parse_manifest(VALID.replace("details.hltb", "settings.other"))).err() == .Some(.Ui)
+}
+
+test "broker enforces exact HTTPS authority, owner and declared capability" {
+    let m = parse_manifest(VALID)?
+    assert allows(m, "games.query", "") && !allows(m, "games.propose", "")
+    assert allows(m, "kv.get", "hltb") && !allows(m, "kv.set", "other") && !allows(m, "window.open", "")
+    let url = "https://howlongtobeat.com/search?q=portal"
+    assert authorize_https(m, url).is_some()
+    let no_net = parse_manifest(VALID.replace(", \"net:https\"", ""))?
+    assert authorize_https(no_net, url).is_none()
+    for bad in ["http://howlongtobeat.com/", "https://howlongtobeat.com.evil.com", "https://howlongtobeat.com@evil.com/", "https://howlongtobeat.com\\@evil.com/"] {
+        assert authorize_https(m, bad).is_none()
+    }
+}
+
+priv const INIT: str = r#"{"jsonrpc":"2.0","id":"one","method":"initialize","params":{"protocol":1}}"#
+priv const RUN: str = r#"{"jsonrpc":"2.0","id":2,"method":"job.run","params":{"n":7}}"#
+priv const STOP: str = r#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#
+
+priv layer Peer.Test: Peer {
+    fn exchange(method: str, params: str) -> str fails { lua.Error } {
+        let m = parse_manifest(VALID) catch { _ => fail lua.Error.host("invalid manifest") }
+        if !authorize_call(m, method, params) { fail lua.Error.host("CAPABILITY_DENIED") }
+        if method != "games.query" { fail lua.Error.host("unexpected method") }
+        r#"{"games":42}"#
+    }
+}
+
+test "v1 handshake and all host methods preserve ids and JSON results" {
+    let h = open_host(parse_manifest(VALID)?, """
+        function job_run(p) return p end
+        library_sync = job_run
+        metadata_resolve = job_run
+        action_invoke = job_run
+        ui_resolve = job_run
+        """, 5000)?
+    provide { Peer.Test } {
+        assert handle(mut h, RUN, 0).contains("-32000")
+        assert handle(mut h, INIT.replace(":1}", ":2}"), 0).contains("-32602")
+        let res = jsonrpc.parse_response(handle(mut h, INIT, 0))?
+        assert res.id == .Str("one") && res.is_ok()
+        for method in ["library.sync", "metadata.resolve", "action.invoke", "job.run", "ui.resolve"] {
+            let response = jsonrpc.parse_response(handle(mut h, RUN.replace("job.run", method), 0))?
+            assert response.id == .Int(2) && response.outcome == .Result(r#"{"n":7}"#)
+        }
+        assert handle(mut h, RUN.replace("job.run", "lua.eval"), 0).contains("-32601")
+        assert handle(mut h, RUN.replace("\"n\"", "\"deadline_ms\""), 7).contains("-32002")
+        assert handle(mut h, "{", 0).contains("-32700")
+        assert handle(mut h, STOP, 0).contains("result") && h.stopped
+    }
+}
+
+test "Lua has no OS escape; authorized calls cross broker but denied calls fail locally" {
+    let h = open_host(parse_manifest(VALID)?, """
+        function job_run(p)
+            if io or os or loadfile or dofile or require or package or debug then return 'false' end
+            local ok, err = pcall(host_call, 'window.open', '{}')
+            if ok or not string.find(err, 'CAPABILITY_DENIED') then return 'false' end
+            return host_call('games.query', '{}')
+        end
+        """, 5000)?
+    provide { Peer.Test } {
+        let _ = handle(mut h, INIT, 0)
+        assert handle(mut h, RUN, 0).contains(r#""games":42"#)
+    }
+}
+
+test "Lua cannot catch instruction exhaustion" {
+    let h = open_host(parse_manifest(VALID)?, "function job_run() pcall(function() while true do end end) return 'true' end", 1000)?
+    provide { Peer.Test } {
+        let _ = handle(mut h, INIT, 0)
+        assert handle(mut h, RUN, 0).contains("-32001")
+    }
+}
+
+test "scoped grants, write keys and UI are checked at the RPC boundary" {
+    let m = parse_manifest(VALID.replace("games.read", "auth:steam"))?
+    assert authorize_call(m, "auth.request", r#"{"provider":"steam"}"#)
+    assert !authorize_call(m, "auth.request", r#"{"provider":"other"}"#)
+    assert !authorize_call(m, "auth.request", r#"{"provider":"steam","provider":"other"}"#)
+    assert !authorize_call(m, "hltb.upsert", "{}")
+    assert authorize_call(m, "hltb.upsert", r#"{"idempotency_key":"refresh:1"}"#)
+    assert !authorize_call(m, "kv.get", r#"{"plugin_id":"other"}"#)
+    let ui = r#"{"slot":"details.hltb","component":"duration-summary"}"#
+    assert authorize_call(m, "ui.publish", ui)
+    assert !authorize_call(m, "ui.publish", ui.replace("duration-summary", "html"))
+}
+
+test "invalid RPC and notifications cannot bypass protocol negotiation" {
+    let h = open_host(parse_manifest(VALID)?, "function job_run() return 'true' end", 5000)?
+    provide { Peer.Test } {
+        assert handle(mut h, INIT.replace("2.0", "1.0"), 0).contains("-32600")
+        assert handle(mut h, INIT.replace(r#"{"protocol":1}"#, "[2]"), 0).contains("-32602")
+        assert handle(mut h, RUN, 0).contains("-32000")
+        let _ = handle(mut h, INIT, 0)
+        assert handle(mut h, r#"{"jsonrpc":"2.0","method":"cancel","params":{"id":2}}"#, 0).is_empty()
+        assert handle(mut h, r#"{"jsonrpc":"2.0","method":"shutdown"}"#, 0).is_empty()
+        assert h.stopped
+    }
+}
