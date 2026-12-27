@@ -706,6 +706,8 @@ local function broker_http_get_raw_envelope(url, api_key)
     if #raw >= 4096 then
         local env, body_raw = split_http_envelope_raw(raw)
         if env and body_raw then
+            -- Clear placeholder empty body from shell decode so fallback to decode_http_envelope ALWAYS runs.
+            env.body = nil
             env._body_raw = body_raw
             env._raw_envelope = raw
             return env, nil
@@ -719,7 +721,7 @@ local function broker_http_get_raw_envelope(url, api_key)
     if err then
         return nil, "invalid broker response: " .. err
     end
-    return decoded or {}, nil
+    return decoded, nil
 end
 
 local function broker_call(method, params_tbl)
@@ -731,8 +733,14 @@ local function broker_call(method, params_tbl)
     if not ok then
         return nil, ltostring(raw)
     end
-    if raw == nil or raw == "" or raw == "null" or raw == '{"ok":true}' or raw == "{}" then
+    if raw == '{"ok":true}' then
         return { ok = true }, nil
+    end
+    if raw == nil or raw == "" or raw == "null" then
+        return nil, nil
+    end
+    if raw == "{}" then
+        return {}, nil
     end
     if method == "http.request" then
         local fast = decode_http_envelope(raw)
@@ -744,7 +752,7 @@ local function broker_call(method, params_tbl)
     if err then
         return nil, "invalid broker response: " .. err
     end
-    return decoded or {}, nil
+    return decoded, nil
 end
 
 local function report_progress(job_id, current, total, status, message, error_code)
@@ -1207,8 +1215,117 @@ local function try_fast_parse_sgdb_assets(body, body_no_bs)
     end
 end
 
---- Direct single-pass parser + inline best-asset selector over a JSON-escaped SteamGridDB `body_raw`.
---- Batches string.byte reads and skips unused fields & intermediate table allocations.
+--- Decode a double-escaped inner JSON string inside `body_raw` starting right after `\"`.
+local function read_escaped_json_str(s, start)
+    local bs = sfind(s, "\\", start, true)
+    if not bs then return nil, nil end
+    local nb = sbyte(s, bs + 1)
+    if nb == 34 then
+        return ssub(s, start, bs - 1), bs + 2
+    end
+    local parts = {}
+    local pn = 0
+    local chunk_start = start
+    while bs do
+        nb = sbyte(s, bs + 1)
+        if nb == 34 then
+            if bs > chunk_start then
+                pn = pn + 1; parts[pn] = ssub(s, chunk_start, bs - 1)
+            end
+            return tconcat(parts), bs + 2
+        elseif nb == 92 then
+            local c1, c2 = sbyte(s, bs + 2, bs + 3)
+            if bs > chunk_start then
+                pn = pn + 1; parts[pn] = ssub(s, chunk_start, bs - 1)
+            end
+            if c1 == 92 and c2 == 34 then
+                pn = pn + 1; parts[pn] = '"'; chunk_start = bs + 4
+            elseif c1 == 92 and c2 == 92 then
+                pn = pn + 1; parts[pn] = "\\"; chunk_start = bs + 4
+            elseif c1 == 47 then
+                pn = pn + 1; parts[pn] = "/"; chunk_start = bs + 3
+            elseif c1 == 110 then
+                pn = pn + 1; parts[pn] = "\n"; chunk_start = bs + 3
+            elseif c1 == 114 then
+                pn = pn + 1; parts[pn] = "\r"; chunk_start = bs + 3
+            elseif c1 == 116 then
+                pn = pn + 1; parts[pn] = "\t"; chunk_start = bs + 3
+            elseif c1 == 98 then
+                pn = pn + 1; parts[pn] = "\b"; chunk_start = bs + 3
+            elseif c1 == 102 then
+                pn = pn + 1; parts[pn] = "\f"; chunk_start = bs + 3
+            else
+                return nil, nil
+            end
+            bs = sfind(s, "\\", chunk_start, true)
+        elseif nb == 47 then
+            if bs > chunk_start then
+                pn = pn + 1; parts[pn] = ssub(s, chunk_start, bs - 1)
+            end
+            pn = pn + 1; parts[pn] = "/"
+            chunk_start = bs + 2
+            bs = sfind(s, "\\", chunk_start, true)
+        else
+            return nil, nil
+        end
+    end
+    return nil, nil
+end
+
+local function fast_esc_int(obj, pat, init_pos)
+    local s, e = sfind(obj, pat, init_pos or 1, true)
+    if not s and init_pos and init_pos > 1 then
+        s, e = sfind(obj, pat, 1, true)
+    end
+    if not s then return nil, nil end
+    local p = e + 1
+    local neg = false
+    local d1, d2, d3, d4 = sbyte(obj, p, p + 3)
+    if d1 == 45 then
+        neg = true
+        p = p + 1
+        d1, d2, d3, d4 = d2, d3, d4, sbyte(obj, p + 3)
+    end
+    if not d1 or d1 < 48 or d1 > 57 then return nil, nil end
+    local num = d1 - 48
+    local end_p = p + 1
+    if d2 and d2 >= 48 and d2 <= 57 then
+        num = num * 10 + (d2 - 48); end_p = p + 2
+        if d3 and d3 >= 48 and d3 <= 57 then
+            num = num * 10 + (d3 - 48); end_p = p + 3
+            if d4 and d4 >= 48 and d4 <= 57 then
+                num = num * 10 + (d4 - 48); end_p = p + 4
+                local nb = sbyte(obj, end_p)
+                while nb and nb >= 48 and nb <= 57 do
+                    num = num * 10 + (nb - 48)
+                    end_p = end_p + 1
+                    nb = sbyte(obj, end_p)
+                end
+                if nb == 46 or nb == 69 or nb == 101 then return nil, nil end
+            else
+                if d4 == 46 or d4 == 69 or d4 == 101 then return nil, nil end
+            end
+        else
+            if d3 == 46 or d3 == 69 or d3 == 101 then return nil, nil end
+        end
+    else
+        if d2 == 46 or d2 == 69 or d2 == 101 then return nil, nil end
+    end
+    return neg and -num or num, end_p
+end
+
+local function fast_esc_bool(obj, pat, init_pos)
+    local s, e = sfind(obj, pat, init_pos or 1, true)
+    if not s and init_pos and init_pos > 1 then
+        s, e = sfind(obj, pat, 1, true)
+    end
+    if not s then return false, init_pos end
+    return sbyte(obj, e + 1) == 116, e + 2
+end
+
+--- Direct object-slice parser + inline best-asset selector over a JSON-escaped SteamGridDB `body_raw`.
+--- Jumps over arbitrarily long escaped `notes` / `author` fields in O(1) iterations and stays well
+--- under Blood's 500k step limit even on 80+ KiB escaped-notes payloads.
 local function try_fast_parse_sgdb_assets_escaped(body_raw, asset_kind, opts)
     local len = #body_raw
     if len < 4096 then return nil end
@@ -1234,130 +1351,61 @@ local function try_fast_parse_sgdb_assets_escaped(body_raw, asset_kind, opts)
     local scratch = {}
 
     while true do
-        local ob, b1, b2 = sbyte(body_raw, pos, pos + 2)
-        if ob ~= 123 then return nil end
-        local id, url, width, height, score, upvotes, downvotes, mime = nil, nil, nil, nil, nil, nil, nil, nil
-        local nsfw, epilepsy, humor = false, false, false
-
-        if b1 == 125 then
-            pos = pos + 2
-        else
-            pos = pos + 1
-            while true do
-                if b1 ~= 92 or b2 ~= 34 then return nil end
-                local kbs = sfind(body_raw, "\\", pos + 2, true)
-                if not kbs then return nil end
-                local q1, col, vb1, vb2 = sbyte(body_raw, kbs + 1, kbs + 4)
-                if q1 ~= 34 or col ~= 58 then return nil end
-                local kind = SGDB_KEEP[ssub(body_raw, pos + 2, kbs - 1)]
-                pos = kbs + 3
-
-                if kind == 2 or kind == 8 then -- url / mime
-                    if vb1 == 92 and vb2 == 34 then
-                        local vbs = sfind(body_raw, "\\", pos + 2, true)
-                        if not vbs or sbyte(body_raw, vbs + 1) ~= 34 then return nil end
-                        local sval = ssub(body_raw, pos + 2, vbs - 1)
-                        if kind == 2 then url = sval else mime = sval end
-                        pos = vbs + 2
-                    elseif vb1 == 110 then
-                        pos = pos + 4
-                    else
-                        return nil
-                    end
-                elseif kind == 9 or kind == 10 or kind == 11 then -- nsfw / epilepsy / humor
-                    local bval
-                    if vb1 == 116 then bval = true; pos = pos + 4
-                    elseif vb1 == 102 then bval = false; pos = pos + 5
-                    elseif vb1 == 110 then bval = false; pos = pos + 4
-                    else return nil end
-                    if kind == 9 then nsfw = bval elseif kind == 10 then epilepsy = bval else humor = bval end
-                elseif kind then -- integer: id / width / height / score / upvotes / downvotes
-                    local neg = false
-                    local d1, d2 = vb1, vb2
-                    if d1 == 45 then
-                        neg = true
-                        pos = pos + 1
-                        d1, d2 = d2, sbyte(body_raw, pos + 1)
-                    end
-                    if d1 and d1 >= 48 and d1 <= 57 then
-                        local num = d1 - 48
-                        if d2 and d2 >= 48 and d2 <= 57 then
-                            num = num * 10 + (d2 - 48)
-                            pos = pos + 2
-                            local nb = sbyte(body_raw, pos)
-                            while nb and nb >= 48 and nb <= 57 do
-                                num = num * 10 + (nb - 48)
-                                pos = pos + 1
-                                nb = sbyte(body_raw, pos)
-                            end
-                            if nb == 46 or nb == 69 or nb == 101 then return nil end
-                        else
-                            if d2 == 46 or d2 == 69 or d2 == 101 then return nil end
-                            pos = pos + 1
-                        end
-                        if neg then num = -num end
-                        if kind == 1 then id = num
-                        elseif kind == 3 then width = num
-                        elseif kind == 4 then height = num
-                        elseif kind == 5 then score = num
-                        elseif kind == 6 then upvotes = num
-                        else downvotes = num end
-                    elseif not neg and d1 == 110 then
-                        pos = pos + 4
-                    else
-                        return nil
-                    end
-                else
-                    -- Skip unused field without slicing or allocating
-                    if vb1 == 92 and vb2 == 34 then
-                        local vbs = sfind(body_raw, "\\", pos + 2, true)
-                        if not vbs or sbyte(body_raw, vbs + 1) ~= 34 then return nil end
-                        pos = vbs + 2
-                    elseif vb1 == 123 then
-                        local oe = sfind(body_raw, "}", pos + 1, true)
-                        if not oe then return nil end
-                        pos = oe + 1
-                    elseif vb1 == 91 then
-                        local ae = sfind(body_raw, "]", pos + 1, true)
-                        if not ae then return nil end
-                        pos = ae + 1
-                    elseif vb1 == 116 then
-                        pos = pos + 4
-                    elseif vb1 == 102 then
-                        pos = pos + 5
-                    elseif vb1 == 110 then
-                        pos = pos + 4
-                    else
-                        if vb2 == 44 or vb2 == 125 then
-                            pos = pos + 1
-                        else
-                            pos = pos + 2
-                            local nb = sbyte(body_raw, pos)
-                            while nb and nb ~= 44 and nb ~= 125 do
-                                pos = pos + 1
-                                nb = sbyte(body_raw, pos)
-                            end
-                        end
-                    end
-                end
-
-                local sep, nb1, nb2 = sbyte(body_raw, pos, pos + 2)
-                if sep == 44 then
-                    pos = pos + 1
-                    b1, b2 = nb1, nb2
-                elseif sep == 125 then
-                    pos = pos + 1
-                    break
-                else
-                    return nil
-                end
-            end
+        if sbyte(body_raw, pos) ~= 123 then return nil end
+        local obj_e = sfind(body_raw, "}", pos + 1, true)
+        if not obj_e then return nil end
+        -- Support nested object(s) (e.g. "author":{...}): advance until object boundary `,{` or `]`
+        local nb1, nb2 = sbyte(body_raw, obj_e + 1, obj_e + 2)
+        local hops = 0
+        while not ((nb1 == 44 and nb2 == 123) or nb1 == 93) do
+            hops = hops + 1
+            if hops > 4 then return nil end
+            obj_e = sfind(body_raw, "}", obj_e + 1, true)
+            if not obj_e then return nil end
+            nb1, nb2 = sbyte(body_raw, obj_e + 1, obj_e + 2)
         end
+
+        local obj = ssub(body_raw, pos, obj_e)
+
+        -- Extract only the fields used for filtering, scoring, and media.import
+        local id, p1 = fast_esc_int(obj, '\\"id\\":', 1)
+        local score, p2 = fast_esc_int(obj, '\\"score\\":', p1 or 1)
+        local width, p3 = fast_esc_int(obj, '\\"width\\":', p2 or p1 or 1)
+        local height, p4 = fast_esc_int(obj, '\\"height\\":', p3 or p2 or 1)
+        local nsfw, p5 = fast_esc_bool(obj, '\\"nsfw\\":', p4 or p3 or 1)
+        local humor, p6 = fast_esc_bool(obj, '\\"humor\\":', p5 or p4 or 1)
+        local epilepsy, p7 = fast_esc_bool(obj, '\\"epilepsy\\":', p6 or p5 or 1)
 
         if (not (nsfw and not allow_nsfw))
             and (not (epilepsy and not allow_epilepsy))
             and (not (humor and not allow_humor))
         then
+            local url = nil
+            local us, ue = sfind(obj, '\\"url\\":\\"', p4 or 1, true)
+            if not us then us, ue = sfind(obj, '\\"url\\":\\"', 1, true) end
+            if us then
+                local sval, npos = read_escaped_json_str(obj, ue + 1)
+                if not npos then return nil end
+                url = sval
+            elseif sfind(obj, '\\"url\\":', 1, true) then
+                if not sfind(obj, '\\"url\\":null', 1, true) then return nil end
+            end
+
+            local mime = nil
+            local ms, me = sfind(obj, '\\"mime\\":\\"', p4 or 1, true)
+            if not ms then ms, me = sfind(obj, '\\"mime\\":\\"', 1, true) end
+            if ms then
+                local sval, npos = read_escaped_json_str(obj, me + 1)
+                if not npos then return nil end
+                mime = sval
+            end
+
+            local upvotes, downvotes = nil, nil
+            if score == nil then
+                upvotes = fast_esc_int(obj, '\\"upvotes\\":', p7 or 1)
+                downvotes = fast_esc_int(obj, '\\"downvotes\\":', p7 or 1)
+            end
+
             scratch.id = id
             scratch.url = url
             scratch.width = width
@@ -1389,16 +1437,13 @@ local function try_fast_parse_sgdb_assets_escaped(body_raw, asset_kind, opts)
             end
         end
 
-        b = sbyte(body_raw, pos)
-        if b == 44 then
-            pos = pos + 1
-        elseif b == 93 then
-            local tail = trim(ssub(body_raw, pos + 1, len))
+        if nb1 == 44 then
+            pos = obj_e + 2
+        else -- 93 ']'
+            local tail = trim(ssub(body_raw, obj_e + 2, len))
             if tail == "}" then
                 return { success = true, data = best_item and { best_item } or {} }
             end
-            return nil
-        else
             return nil
         end
     end
@@ -1410,8 +1455,8 @@ local function sgdb_get(path, api_key, asset_kind, opts)
         return nil, "disallowed URL: " .. url
     end
     local res, err = broker_http_get_raw_envelope(url, api_key)
-    if err then
-        return nil, err
+    if err or ltype(res) ~= "table" then
+        return nil, ltostring(err or "empty SteamGridDB broker response")
     end
     local code = ltonumber(res.status_code or res.status) or 200
     if code == 401 or code == 403 then

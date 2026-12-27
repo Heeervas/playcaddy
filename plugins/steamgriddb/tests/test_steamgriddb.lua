@@ -613,4 +613,100 @@ run_test("deleted_or_invalid_config_resets_allow_nsfw", function()
     check(r3.ok == true and r3.selected.cover == nil, "invalid non-table kv config must unconditionally reset allow_nsfw=false")
 end)
 
+-- ============================================================================
+-- Test 15: >=5 KiB Pretty-Printed /grids & >=5 KiB Autocomplete Fallback
+-- ============================================================================
+
+run_test("large_pretty_printed_grids_and_autocomplete_fallback", function()
+    -- Case A: >=5 KiB pretty-printed (whitespace-formatted) /grids triggers clean fallback (NOT empty body!)
+    local pretty_items = {}
+    for i = 1, 16 do
+        pretty_items[i] = '    {\\n      \\"id\\": ' .. tostring(7000 + i)
+            .. ',\\n      \\"url\\": \\"https://cdn2.steamgriddb.com/grid/pretty_' .. tostring(i) .. '.png\\"'
+            .. ',\\n      \\"width\\": 600,\\n      \\"height\\": 900,\\n      \\"score\\": ' .. tostring(i == 16 and 88 or i)
+            .. ',\\n      \\"nsfw\\": false,\\n      \\"mime\\": \\"image/png\\",\\n      \\"notes\\": \\"' .. string.rep("Pretty notes ", 14) .. '\\"\\n    }'
+    end
+    local pretty_grids_escaped = '{\\n  \\"success\\": true,\\n  \\"data\\": [\\n' .. table.concat(pretty_items, ',\\n') .. '\\n  ]\\n}'
+    check(#pretty_grids_escaped >= 5120, "expected >=5 KiB pretty-printed /grids body, got " .. tostring(#pretty_grids_escaped))
+
+    -- Case B: >=5 KiB /search/autocomplete response triggers clean fallback (NOT empty body!)
+    local ac_items = {}
+    for i = 1, 36 do
+        local name = (i == 36) and "Hollow Knight" or ("Hollow Knight Fan Project " .. tostring(i) .. " " .. string.rep("padding", 12))
+        ac_items[i] = '{\\"id\\":' .. tostring(8000 + i) .. ',\\"name\\":\\"' .. name .. '\\",\\"verified\\":' .. tostring(i == 36) .. '}'
+    end
+    local large_ac_escaped = '{\\"success\\":true,\\"data\\":[' .. table.concat(ac_items, ",") .. ']}'
+    check(#large_ac_escaped >= 5120, "expected >=5 KiB autocomplete body, got " .. tostring(#large_ac_escaped))
+
+    -- Pre-built broker JSON envelopes (in production, the Blood host encodes these natively)
+    local ac_env = '{"status":200,"body":"' .. large_ac_escaped .. '"}'
+    local grids_env = '{"status":200,"body":"' .. pretty_grids_escaped .. '"}'
+    local empty_env = '{"status":200,"body":"{\\"success\\":true,\\"data\\":[]}"}'
+    host_call = function(method, params_json)
+        if method == "kv.get" then return '{"found":false}' end
+        if method == "http.request" then
+            if string.find(params_json, "/search/autocomplete/", 1, true) then
+                return ac_env
+            elseif string.find(params_json, "/grids/game/8036", 1, true) then
+                return grids_env
+            end
+            return empty_env
+        end
+        return '{"ok":true}'
+    end
+
+    local res = M.json_decode(metadata_resolve(M.json_encode({
+        api_key = "sgdb_key",
+        game_id = 77,
+        name = "Hollow Knight",
+    })))
+    check(res.ok == true and res.status == "succeeded",
+        "5 KiB autocomplete + 5 KiB pretty-printed grids must succeed: " .. tostring(res.error))
+    check(res.sgdb_game.id == 8036, "matched autocomplete entry inside >=5 KiB response")
+    check(res.selected.cover ~= nil and res.selected.cover.id == 7016, "selected top cover from >=5 KiB pretty-printed grids")
+end)
+
+-- ============================================================================
+-- Test 16: Large Escaped-Notes Artwork Envelope Stays in Fast Path
+-- ============================================================================
+
+run_test("escaped_notes_artwork_envelope_fast_path", function()
+    local items = {}
+    for i = 1, 20 do
+        items[i] = '{\\"id\\":' .. tostring(5000 + i)
+            .. ',\\"score\\":' .. tostring(i == 20 and 95 or i)
+            .. ',\\"width\\":600,\\"height\\":900,\\"nsfw\\":false,\\"epilepsy\\":false'
+            .. ',\\"url\\":\\"https://cdn2.steamgriddb.com/grid/esc_' .. tostring(i) .. '.png\\"'
+            .. ',\\"mime\\":\\"image/png\\"'
+            .. ',\\"notes\\":\\"Quote \\\\\\"v2\\\\\\" & path C:\\\\\\\\Steam\\\\\\\\art ' .. string.rep("x", 160) .. '\\"}'
+    end
+    local grids_env = '{"status":200,"body":"{\\"success\\":true,\\"data\\":[' .. table.concat(items, ",") .. ']}"}'
+    check(#grids_env >= 5120, "expected >=5 KiB escaped-notes envelope, got " .. tostring(#grids_env))
+
+    local game_env = '{"status":200,"body":"{\\"success\\":true,\\"data\\":{\\"id\\":5242,\\"name\\":\\"Portal 2\\"}}"}'
+    local empty_env = '{"status":200,"body":"{\\"success\\":true,\\"data\\":[]}"}'
+    host_call = function(method, params_json)
+        if method == "kv.get" then return '{"found":false}' end
+        if method == "http.request" then
+            if string.find(params_json, "/games/steam/620", 1, true) then
+                return game_env
+            elseif string.find(params_json, "/grids/game/5242", 1, true) then
+                return grids_env
+            end
+            return empty_env
+        end
+        return '{"ok":true}'
+    end
+
+    local res = M.json_decode(metadata_resolve(M.json_encode({
+        api_key = "sgdb_key",
+        game_id = 42,
+        steam_appid = "620",
+    })))
+    check(res.ok == true and res.status == "succeeded",
+        "escaped-notes /grids must succeed via fast path: " .. tostring(res.error))
+    check(res.selected.cover ~= nil and res.selected.cover.id == 5020,
+        "selected highest-scoring cover with escaped quotes/backslashes in notes")
+end)
+
 print("steamgriddb tests passed: " .. tostring(passed) .. "/" .. tostring(passed))

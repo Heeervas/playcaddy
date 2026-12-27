@@ -650,24 +650,32 @@ run_test("collision_free_idempotency_keys", function()
     check(launch_keys[1] ~= launch_keys[2], "post-restart intentional launch must not collide with pre-restart key")
     check(launch_keys[3] == launch_keys[4], "same request_id retry must stay idempotent")
 
-    -- Fail closed if kv.set("launch_seq") fails: MUST abort with launch_seq_persist_failed and NOT issue launch.request
-    local blocked_launches = 0
-    make_mock_broker({
-        ["kv.set"] = function(p)
-            if p.key == "launch_seq" then
-                return { ok = false, error = "kv store read-only" }
+    -- Fail closed if kv.set("launch_seq") fails or omits affirmative ok=true:
+    -- MUST reject {ok=false}, raw false, raw null, and raw {} without issuing launch.request!
+    local bad_kv_raws = {
+        '{"ok":false,"error":"kv store read-only"}',
+        "false",
+        "null",
+        "{}",
+    }
+    for idx = 1, #bad_kv_raws do
+        local raw_kv_reply = bad_kv_raws[idx]
+        local blocked_launches = 0
+        host_call = function(method, params_json)
+            if method == "kv.get" then return '{"found":false}' end
+            if method == "kv.set" then return raw_kv_reply end
+            if method == "launch.request" then
+                blocked_launches = blocked_launches + 1
+                return '{"ok":true}'
             end
-            return { ok = true }
-        end,
-        ["launch.request"] = function()
-            blocked_launches = blocked_launches + 1
-            return { ok = true }
-        end,
-    })
-    local lfail = M.json_decode(action_invoke(M.json_encode({ action = "steam.open_store", appid = "620" })))
-    check(lfail.ok == false and lfail.error == "launch_seq_persist_failed",
-        "kv.set(launch_seq) failure must fail closed with launch_seq_persist_failed")
-    check(blocked_launches == 0, "must NOT issue launch.request when launch_seq persistence fails")
+            return '{"ok":true}'
+        end
+        local lfail = M.json_decode(action_invoke(M.json_encode({ action = "steam.open_store", appid = "620" })))
+        check(lfail.ok == false and lfail.error == "launch_seq_persist_failed",
+            "kv.set(launch_seq) returning " .. raw_kv_reply .. " must fail closed with launch_seq_persist_failed")
+        check(blocked_launches == 0,
+            "must NOT issue launch.request when kv.set returns " .. raw_kv_reply)
+    end
 end)
 
 -- ============================================================================
@@ -810,6 +818,68 @@ run_test("kv_fingerprints_json_escapes_backslashes", function()
         "kv.set raw JSON with retained Windows backslashes must decode cleanly: " .. tostring(derr))
     check(decoded_kv.value["620"] == retained_fp, "retained Windows path fingerprint preserved verbatim")
     check(type(decoded_kv.value["440"]) == "string" and #decoded_kv.value["440"] == 16, "new game fingerprint saved")
+end)
+
+-- ============================================================================
+-- Test 15: Paginated High-Density Sync & Escaped Quotes in Broker HTTP Envelope
+-- ============================================================================
+
+run_test("paginated_sync_and_escaped_quotes_envelope", function()
+    -- Build a >=4 KiB broker HTTP envelope with escaped quotes & backslashes in "name" and "description"
+    local items = {}
+    for i = 1, 15 do
+        items[i] = '{\\"appid\\":' .. tostring(30000 + i)
+            .. ',\\"name\\":\\"Tom Clancy\'s \\\\\\"Splinter\\\\\\" Edition ' .. tostring(i) .. '\\"'
+            .. ',\\"playtime_forever\\":' .. tostring(i * 5)
+            .. ',\\"description\\":\\"Notes with \\\\\\"quotes\\\\\\" and C:\\\\\\\\Steam\\\\\\\\path ' .. string.rep("x", 260) .. '\\"}'
+    end
+    local envelope = '{"status":200,"body":"{\\"response\\":{\\"games\\":[' .. table.concat(items, ",") .. ']}}"}'
+    check(#envelope >= 4096, "expected >=4 KiB escaped envelope")
+
+    local proposed_names = {}
+    local kv_store = {}
+    host_call = function(method, params_json)
+        local p = M.json_decode(params_json)
+        if method == "http.request" then
+            return envelope
+        elseif method == "kv.get" then
+            local v = kv_store[p.key]
+            if v == nil then return '{"found":false}' end
+            return M.json_encode({ found = true, value = v })
+        elseif method == "kv.set" then
+            kv_store[p.key] = p.value
+            return '{"ok":true}'
+        elseif method == "games.propose" then
+            proposed_names[#proposed_names + 1] = p.name
+            return '{"ok":true}'
+        end
+        return '{"ok":true}'
+    end
+
+    -- Page 1 with max_proposals = 10 -> proposes 10, sets has_more=true, next_offset=10, deferred=5
+    local p1 = M.json_decode(library_sync(M.json_encode({
+        scan_local = false,
+        sync_web_api = true,
+        steam_id = "76561198000000001",
+        api_key = "0123456789abcdef0123456789abcdef",
+        max_proposals = 10,
+    })))
+    check(p1.ok == true and p1.proposed == 10 and p1.has_more == true and p1.next_offset == 10 and p1.deferred == 5,
+        "page 1 must propose 10 and defer 5")
+    check(proposed_names[1] == 'Tom Clancy\'s "Splinter" Edition 1',
+        "escaped quotes inside name must decode verbatim: " .. tostring(proposed_names[1]))
+
+    -- Page 2 resuming at next_offset = 10 -> proposes remaining 5, sets has_more=false
+    local p2 = M.json_decode(library_sync(M.json_encode({
+        scan_local = false,
+        sync_web_api = true,
+        steam_id = "76561198000000001",
+        api_key = "0123456789abcdef0123456789abcdef",
+        max_proposals = 10,
+        offset = p1.next_offset,
+    })))
+    check(p2.ok == true and p2.proposed == 5 and p2.has_more == false and p2.deferred == 0,
+        "page 2 must propose remaining 5 and finish")
 end)
 
 print("steam-library tests passed: " .. tostring(passed) .. "/" .. tostring(passed))
