@@ -34,6 +34,63 @@ extern uint32_t blood_win_set_titlebar(void *hwnd, float height, uint32_t flags,
 uint32_t pc_gui_route_f11(uint64_t host)
 {
     const uint32_t no_f11 = 0x4u; // BLOOD_WIN_TITLEBAR_NO_F11
-    const float actions[] = {360.0f, 0.0f, 16384.0f, 36.0f};
+    const float actions[] = {88.0f, 0.0f, 16384.0f, 36.0f};
     return blood_win_set_titlebar(blood_win_hwnd_for_host(host), 36.0f, no_f11, actions, 1);
+}
+
+// Keep pkg/ui's own fullscreen flag in sync: it controls non-client hit tests,
+// caption painting, rounded corners and restoration of the saved placement.
+extern uint64_t blood_ui_toggle_fullscreen(uint64_t host);
+
+int pc_gui_set_borderless(void *host_handle, int enable)
+{
+    const uint64_t host = (uint64_t)(uintptr_t)host_handle;
+    HWND hwnd = blood_win_hwnd_for_host(host);
+    if (!hwnd) return 0;
+    const wchar_t *property = L"PlayCaddy.Borderless";
+    const int active = GetPropW(hwnd, property) != NULL;
+    if (active == !!enable) return 1;
+    if (!enable) {
+        if (!blood_ui_toggle_fullscreen(host)) return 0;
+        RemovePropW(hwnd, property);
+        return 1;
+    }
+    MONITORINFO info = {0};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info)) return 0;
+    // The pinned host saves GWL_STYLE + WINDOWPLACEMENT before the first
+    // frame change. Use that single restore owner, including on rollback.
+    if (!blood_ui_toggle_fullscreen(host)) return 0;
+    RECT r = info.rcMonitor;
+    SetLastError(0);
+    LONG_PTR previous = SetWindowLongPtrW(hwnd, GWL_STYLE, (LONG_PTR)(WS_POPUP | WS_VISIBLE));
+    if ((!previous && GetLastError()) ||
+        !SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                      SWP_FRAMECHANGED | SWP_SHOWWINDOW) ||
+        !SetPropW(hwnd, property, (HANDLE)(uintptr_t)1)) {
+        (void)blood_ui_toggle_fullscreen(host);
+        return 0;
+    }
+    return 1;
+}
+
+#include <xinput.h>
+
+// Return the digital XInput mask plus the left stick in a single sample.
+uint64_t pc_gui_pad(void)
+{
+    static DWORD slot;
+    static ULONGLONG retry;
+    const ULONGLONG now = GetTickCount64();
+    if (now < retry) return 0;
+    for (DWORD i = 0; i < XUSER_MAX_COUNT; ++i) {
+        XINPUT_STATE state;
+        if (XInputGetState(slot, &state) == ERROR_SUCCESS) {
+            return state.Gamepad.wButtons | ((uint64_t)(uint16_t)state.Gamepad.sThumbLX << 16)
+                 | ((uint64_t)(uint16_t)state.Gamepad.sThumbLY << 32);
+        }
+        slot = (slot + 1) % XUSER_MAX_COUNT;
+    }
+    retry = now + 1000;
+    return 0;
 }

@@ -5,6 +5,8 @@ namespace playcaddy.gui
 priv enum Work {
     Begin(Box<playcaddy.app.AppRuntime>),
     Finish,
+    Metadata(i64),
+    Install(i64),
     Link(playcaddy.model.DeepLinkAction),
     Mode(playcaddy.model.ThemeMode),
     Invoke { plugin: str, action: str, game: Option<i64> },
@@ -17,6 +19,7 @@ priv enum Update {
     Playing(Option<i64>),
     Navigate { mode: playcaddy.model.ThemeMode, id: Option<i64>, details: bool },
     Row(playcaddy.model.GameSummary),
+    Metadata { id: i64, data: Option<playcaddy.renderer.Details> },
     Activity { drawer: playcaddy.activity_drawer.ActivityDrawerState, items: Vec<playcaddy.model.UiContribution> },
     Overrides { mode: playcaddy.model.ThemeMode, tokens: playcaddy.theme_engine.TokenSet },
     Cover { id: i64, pixels: Vec<u8> },
@@ -56,6 +59,11 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
     match work {
         .Begin(_) | .Finish => fail playcaddy.app.AppError.InvalidAction,
         .Link(action) => playcaddy.app.handle_deep_link(mut app, action)?,
+        .Metadata(id) => {
+            let data = (try load_details(app, id)).ok()
+            let _ = updates.send(.Metadata { id, data })
+        },
+        .Install(id) => install_game(app, id)?,
         .Mode(mode) => app.set_mode(mode)?,
         .Invoke { plugin, action, game } => app.invoke(plugin, action, game)?,
         .Cover { id, path } => {
@@ -165,4 +173,72 @@ priv fn read_overrides(app: playcaddy.app.AppRuntime, mut stamp: Option<i64>, up
     let doc = playcaddy.theme_engine.parse_overrides(text) catch { _ => fail playcaddy.app.AppError.Theme }
     if doc.base != app.theme.meta.id { fail playcaddy.app.AppError.Theme }
     let _ = updates.send(.Overrides { mode: app.theme.meta.mode, tokens: doc.tokens })
+}
+
+priv fn load_details(app: playcaddy.app.AppRuntime, id: i64) -> playcaddy.renderer.Details needs { std.sys.Fs } fails { playcaddy.app.AppError } {
+    let raw = app.metadata(id)?
+    let limit = raw.description.floor_char_boundary(std.num.min(raw.description.len(), 32768))
+    let data = playcaddy.renderer.Details {
+        description: playcaddy.renderer.unescape_html_text(raw.description[..limit].clone()), directory: raw.directory.clone(),
+        size: if raw.size is .Some(n) { "${n / 1048576} MiB" } else { "" }, links: std.text.join(raw.links, " · "),
+        main_s: raw.main_s, extra_s: raw.extra_s,
+    }
+    let terms: Map<str, Vec<str>> = []
+    for term in raw.terms { terms.push_entry(term.0.clone(), playcaddy.renderer.unescape_html_text(term.1)) }
+    data.platforms = std.text.join(terms.lookup("platform") ?? [], " · ")
+    data.genres = std.text.join(terms.lookup("genre") ?? [], " · ")
+    data.developers = std.text.join(terms.lookup("developer") ?? [], ", ")
+    data.publishers = std.text.join(terms.lookup("publisher") ?? [], ", ")
+    data.tags = std.text.join(terms.lookup("tag") ?? [], " · ")
+    for a in raw.achievements {
+        let prefix = if a.1 { "★" } else { "☆" }
+        data.achievements.push("$prefix  ${playcaddy.renderer.unescape_html_text(a.0)}")
+    }
+    for session in raw.sessions { data.sessions.push("${session.0}   ·   ${playcaddy.renderer.duration(session.1)}") }
+    data
+}
+
+priv fn accept_details(mut live: Live, id: i64, data: Option<playcaddy.renderer.Details>) {
+    live.fetching = false
+    if live.state.nav.selected_id != .Some(id) { return }
+    if data is .Some(info) {
+        let idx = live.state.nav.selected_index
+        live.state.games[idx].hltb_main_s = info.main_s
+        live.state.games[idx].hltb_extra_s = info.extra_s
+        live.state.metadata = info.clone()
+    } else { live.message = "No se pudieron cargar los detalles" }
+    live.state.frame.mark_dirty()
+}
+
+// Only fixed store verbs with a validated product identifier. Never execute a
+// path or command from descriptions, links or arbitrary install metadata.
+priv fn install_game(app: playcaddy.app.AppRuntime, id: i64) needs { std.sys.Fs, playcaddy.app.GameHost } fails { playcaddy.app.AppError } {
+    if app.tracker.active_game_id.is_some() { fail playcaddy.app.AppError.Busy }
+    let .Some(idx) = app.games.find_index({ g => g.id == id && !g.is_installed }) else { fail playcaddy.app.AppError.InvalidAction }
+    let game = app.games[idx].clone()
+    playcaddy.renderer.clean_summary(mut game)
+    let product = app.metadata(id)?.store_id
+    let uri = install_uri(game.primary_source, product) ?? ""
+    if uri.is_empty() { fail playcaddy.app.AppError.InvalidAction }
+    let action = playcaddy.model.LaunchAction { ordinal: 0, name: "Instalar", action_type: "URL", path: uri, arguments: "", working_dir: "", is_play_action: false }
+    let plan = playcaddy.launch.plan_action(id, action, "") catch { _ => fail playcaddy.app.AppError.Launch }
+    playcaddy.app.GameHost.start(plan)?
+}
+
+priv fn install_uri(store: str, product: str) -> Option<str> {
+    if product.is_empty() || product.len() > 128 { return .None }
+    for i in 0..product.len() {
+        let c = product.byte(i)
+        if c >= '0' && c <= '9' { continue }
+        if store == "Steam" || store == "Ubisoft" { return .None }
+        if !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') && c != '-' && c != '_' { return .None }
+    }
+    match store {
+        "Steam" => .Some("steam://install/$product"),
+        "Ubisoft" => .Some("uplay://install/$product"),
+        "Xbox" => .Some("ms-windows-store://pdp/?productid=$product"),
+        "Epic" => .Some("com.epicgames.launcher://apps/$product?action=install"),
+        "GOG" => .Some("goggalaxy://openGameView/$product"),
+        _ => .None,
+    }
 }

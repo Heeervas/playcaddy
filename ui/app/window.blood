@@ -22,7 +22,18 @@ priv fn window_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, repeated: bool,
 // Focus and key releases also need to reach the scene, even under backpressure.
 priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bool {
     let ms = now / 1_000_000
+    if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN {
+        live.pointer_x = event.a.to_f32() / 16.0
+    }
+    if event.kind == ui.engine.EV_SCROLL {
+        if !live.focused || live.pending.len() >= 64 { return true }
+        let delta = if event.b != 0 { event.b } else { event.a }
+        if delta == 0 { return true }
+        return wheel(mut live, delta < 0, ms)
+    }
     if event.kind == ui.engine.EV_BLUR || event.kind == ui.engine.EV_FOCUS {
+        live.last_click = .None
+        live.wait_neutral = true
         live.focused = event.kind == ui.engine.EV_FOCUS
         live.full.set_window_focused(live.focused && fullscreen(live), ms)
     } else if event.kind == ui.engine.EV_KEY_UP && event.a > 0 {
@@ -50,7 +61,7 @@ priv fn run_window(mut live: Live, mut sh: ui.Window, work: std.sync.Channel<Wor
     while !live.quit {
         let wait: u64 = if live.state.frame.should_present() { 0 }
             else if live.loading || live.state.frame.wants_timer_wake() || live.full.microtrailer.phase is .Armed { .. } { 7 }
-            else { 40 }
+            else if live.focused { 16 } else { 40 }
         let n = sh.poll_window(wait, mut events[..], mut scene, text)
         let now = std.perf.now_ns()
         let ms = now / 1_000_000
@@ -59,7 +70,18 @@ priv fn run_window(mut live: Live, mut sh: ui.Window, work: std.sync.Channel<Wor
         for i in 0..n {
             let event = events[i]
             if window_input(mut live, event, now) { continue }
+            // The native scroll containers consume dy; adapt horizontal wheels too.
+            if event.kind == ui.engine.EV_SCROLL && event.b == 0 { event.b = event.a }
             if !sh.route_event_with(event, mut scene, mut live, draw_live, live_message) { live.quit = true }
+        }
+        if std.os.target() is .Windows && live.focused && live.pending.len() < 64 {
+            gamepad_input(mut live, Feedback.pad(), ms)
+        }
+        if live.scroll_details != 0.0 {
+            let dy = live.scroll_details
+            live.scroll_details = 0.0
+            let size = scene.vp()
+            scene.input_with(mut live, .Wheel { x: size.w - 60.0, y: size.h - 50.0, dy }, draw_live, live_message)
         }
         if fullscreen(live) { live.full.tick(ms) }
         collect_intents(mut live, now)
@@ -68,11 +90,10 @@ priv fn run_window(mut live: Live, mut sh: ui.Window, work: std.sync.Channel<Wor
         flush_media(mut live)
         let size = scene.vp()
         let viewport = playcaddy.theme_engine.Viewport { width: size.w, height: size.h }
-        if viewport != live.state.last_viewport {
-            live.state.sync_viewport(viewport)
-            live.desktop.resize(viewport)
-            live.full.resize(viewport)
-            project(mut live)
+        resize_live(mut live, viewport)
+        if !live.fetching && live.requested != live.state.nav.selected_id && live.state.nav.selected_id is .Some(id) {
+            live.fetching = work.try_send(.Metadata(id)).is_ok()
+            if live.fetching { live.requested = .Some(id) }
         }
         request_art(mut live, work, now)
         let dt = std.f32.min(0.1, (now - previous).to_f32() / 1_000_000_000.0)
@@ -94,13 +115,15 @@ priv fn flush_commands(mut live: Live, work: std.sync.Channel<Work>) {
     live.pending.reverse()
 }
 
-priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) needs { ui.WindowHost } {
+priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) needs { ui.WindowHost, Feedback } {
     match update {
         .Playing(id) => playing_changed(mut live, id, now),
         .Navigate { mode, id, details } => {
-            if mode != live.state.editor.current().meta.mode { sh.core.toggle_fullscreen() }
+            let switch = mode != live.state.editor.current().meta.mode
             navigate(mut live, mode, id, details, now)
+            if switch { set_window_mode(mut live, mut sh, mode == .Fullscreen) }
         },
+        .Metadata { id, data } => accept_details(mut live, id, data),
         .Row(row) => update_row(mut live, row),
         .Activity { drawer, items } => {
             let badge = live.desktop.activity.header().badge()
@@ -110,7 +133,10 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
             live.full.activity.user_select(tab)
             if opened { live.full.activity.user_toggle() }
             live.desktop.activity = drawer.clone()
-            if badge != live.desktop.activity.header().badge() { live.state.frame.mark_dirty() }
+            if badge != live.desktop.activity.header().badge() {
+                live.state.chrome.badge = live.desktop.activity.header().badge()
+                live.state.frame.mark_dirty()
+            }
             if live.desktop.nav.activity_open { live.desktop.activity.user_toggle() }
             if items != live.activity {
                 live.activity = items.clone()
@@ -150,31 +176,10 @@ priv fn apply_overrides(mut live: Live, mode: playcaddy.model.ThemeMode, tokens:
 
 priv fn live_message(mut live: Live, move msg: playcaddy.renderer.RendererMsg,
     move cmds: ui.Cmds<playcaddy.renderer.RendererMsg>) -> ui.Cmds<playcaddy.renderer.RendererMsg> {
-    if !live.focused { return cmds }
-    if msg is .ToggleFullscreen {
-        key_press(mut live, .F(11), ui.Mods {}, std.perf.now_ns() / 1_000_000)
-    } else if msg is .ToggleActivityDrawer {
-        key_press(mut live, .Char('j'), ui.Mods { ctrl: true }, std.perf.now_ns() / 1_000_000)
-    } else if msg is .ToggleDetails {
-        key_press(mut live, .Char('d'), ui.Mods { ctrl: true }, std.perf.now_ns() / 1_000_000)
-    } else if msg is .Nav(.Back) {
-        key_press(mut live, .Escape, ui.Mods {}, std.perf.now_ns() / 1_000_000)
-    } else if msg is .SelectGame(id) {
-        if fullscreen(live) {
-            if live.full.screen == .LibraryStrip && live.full.accepts_input() && !live.full.activity.is_open() {
-                let _ = live.full.nav.select_id(id)
-            }
-        } else if live.desktop.overlay.is_none() {
-            let _ = live.desktop.select_game(id)
-        }
-        project(mut live)
-    } else if msg is .InvokePluginAction { plugin_id, action_id } {
-        if live.desktop.overlay.is_none() && !fullscreen(live) {
-            live.pending.push(.Invoke { plugin: plugin_id.clone(), action: action_id.clone(), game: live.state.nav.selected_id })
-        }
-    } else if msg is .HoverGame(_) {
-        return playcaddy.renderer.handle_msg(mut live.state, move msg, move cmds)
-    }
+    if !live.focused || live.pending.len() >= 64 { return cmds }
+    let now = std.perf.now_ns()
+    dispatch_click(mut live, msg, now / 1_000_000)
+    collect_intents(mut live, now)
     cmds
 }
 
@@ -211,6 +216,8 @@ priv fn present_live(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rend
 
 priv extern service Feedback {
     fn route_f11(host: u64) -> u32 = "pc_gui_route_f11";
+    fn borderless(host: u64, enable: i32) -> i32 = "pc_gui_set_borderless";
+    fn pad() -> u64 = "pc_gui_pad";
     fn cue(bytes: [u8]) -> i32 = "pc_gui_cue";
     fn yield_window() -> i32 = "pc_gui_yield";
 }
@@ -236,4 +243,20 @@ priv fn flush_media(mut live: Live) needs { Feedback } {
         let wav = audio.encode_wav_i16(cue) ?? []
         if wav.is_empty() || Feedback.cue(wav) == 0 { live.message = "Sound unavailable" }
     }
+}
+
+priv fn set_window_mode(mut live: Live, mut sh: ui.Window, enabled: bool) needs { ui.WindowHost, Feedback } {
+    if std.os.target() is .Windows {
+        if Feedback.borderless(sh.core.host_handle(), if enabled { 1 } else { 0 }) == 0 {
+            live.message = "No se pudo cambiar el modo de ventana"
+        }
+    } else { sh.core.toggle_fullscreen() }
+}
+
+priv fn resize_live(mut live: Live, viewport: playcaddy.theme_engine.Viewport) {
+    if viewport == live.state.last_viewport { return }
+    live.state.sync_viewport(viewport)
+    live.desktop.resize(viewport)
+    live.full.resize(viewport)
+    project(mut live)
 }

@@ -1,0 +1,69 @@
+namespace playcaddy.app
+
+/// Worker-only projection. Keep the DB handle and raw JSON out of the GUI.
+pub struct GameMetadata {
+    pub description: str,
+    pub directory: str,
+    pub size: Option<i64>,
+    pub main_s: Option<i64>,
+    pub extra_s: Option<i64>,
+    pub store_id: str,
+    pub terms: Vec<(str, str)> = [],
+    pub links: Vec<str> = [],
+    pub achievements: Vec<(str, bool)> = [],
+    pub sessions: Vec<(str, i64)> = [],
+}
+
+priv fn game_links(json: str) -> Vec<str> fails { std.json.Bad } {
+    let links: Vec<str> = []
+    let array = std.json.Cursor.new(json)
+    while array.next_elem()? is .Some(item) {
+        let url = item.str_or("Url", "")?
+        if url.starts_with("https://") || url.starts_with("http://") { links.push(move url) }
+        if links.len() == 16 { break }
+    }
+    links
+}
+
+/// One short-lived connection; no schema initialization on every arrow key.
+pub fn AppRuntime.metadata(app: AppRuntime, id: i64) -> GameMetadata needs { std.sys.Fs } fails { AppError } {
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT g.description,g.install_directory,g.install_size,g.links_json,h.main_story_s,h.main_extra_s,(SELECT store_game_id FROM game_sources WHERE game_id=g.id ORDER BY plugin_id,store_game_id LIMIT 1) FROM games g LEFT JOIN hltb h ON h.game_id=g.id WHERE g.id=?", [.Int(id)]) catch { _ => fail AppError.Database }
+    let .Some(row) = rows.rows.get_view(0) else { fail AppError.InvalidAction }
+    let data = GameMetadata {
+        description: row.vals[0].as_str() ?? "", directory: row.vals[1].as_str() ?? "", size: row.vals[2].as_i64(),
+        links: game_links(row.vals[3].as_str() ?? "[]") ?? [], main_s: row.vals[4].as_i64(),
+        extra_s: row.vals[5].as_i64(), store_id: row.vals[6].as_str() ?? "",
+    }
+    let terms = db.query_params("SELECT gt.role,t.name FROM game_terms gt JOIN terms t ON t.id=gt.term_id WHERE gt.game_id=? ORDER BY gt.ordinal", [.Int(id)]) catch { _ => fail AppError.Database }
+    for t in terms.rows { data.terms.push((t.vals[0].as_str() ?? "", t.vals[1].as_str() ?? "")) }
+    let awards = db.query_params("SELECT name,is_unlocked FROM achievements WHERE game_id=? AND (is_hidden=0 OR is_unlocked=1) ORDER BY is_unlocked DESC,name", [.Int(id)]) catch { _ => fail AppError.Database }
+    for a in awards.rows { data.achievements.push((a.vals[0].as_str() ?? "", a.vals[1].as_i64() == .Some(1))) }
+    let sessions = db.query_params("SELECT started_at,duration_s FROM sessions WHERE game_id=? ORDER BY started_at DESC LIMIT 100", [.Int(id)]) catch { _ => fail AppError.Database }
+    for s in sessions.rows { data.sessions.push((s.vals[0].as_str() ?? "", s.vals[1].as_i64() ?? 0)) }
+    data
+}
+
+@tag("db_native")
+test "selected metadata joins imported term roles, links and HLTB and omits locked secret achievements" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("profile")?
+        let app = AppRuntime.open("profile", Startup {}, "locales")?
+        {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO games(id,name,description,links_json) VALUES(7,'Nova','<p>Text</p>','[{\"Url\":\"https://example.org\"}]')")?
+            let _ = db.exec("INSERT INTO terms(id,kind,name) VALUES(3,'company','Studio')")?
+            let _ = db.exec("INSERT INTO game_terms VALUES(7,3,'developer',0,'playnite')")?
+            let _ = db.exec("INSERT INTO hltb(game_id,main_story_s,main_extra_s) VALUES(7,600,900)")?
+            let _ = db.exec("INSERT INTO achievements(game_id,provider,achievement_key,name,is_hidden) VALUES(7,'x','1','Secret',1)")?
+            let _ = db.exec("INSERT INTO game_sources VALUES(7,'steam-library','400','playnite')")?
+        }
+        let result = app.metadata(7)?
+        assert result.terms == [("developer", "Studio")] && result.achievements.is_empty()
+        assert result.store_id == "400" && result.main_s == .Some(600) && result.extra_s == .Some(900)
+        assert result.links == ["https://example.org"] && result.description == "<p>Text</p>"
+        assert (try app.metadata(8)).err() == .Some(.InvalidAction)
+    }
+}
