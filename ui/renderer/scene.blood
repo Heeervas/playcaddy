@@ -1,0 +1,751 @@
+/// PlayCaddy D3D12 scene graph (`pkg/ui`) connecting:
+/// - `playcaddy.theme_engine` (live 4-layer theme + responsive layout solver from LIVE viewport width)
+/// - `playcaddy.navigation` (unified focus zones, virtualized range, resize/DPI preservation)
+/// - `playcaddy.components` (all 10 declarative plugin UI components + 3:4 cover card springs)
+/// - `BackdropCache` (pre-blurred once per selection), `MicrotrailerSlot` (single active video slot),
+///   and `FrameCoordinator` (static-frame idle stop -> 0% idle GPU).
+namespace playcaddy.renderer
+
+@derive(Eq)
+pub enum RendererMsg {
+    Nav { action: playcaddy.navigation.NavigationAction },
+    SelectGame { game_id: i64 },
+    HoverGame { game_id: Option<i64> },
+    InvokePluginAction { plugin_id: str, action_id: str },
+    ToggleFullscreen,
+    ToggleSidebar,
+    ToggleDetails,
+    ToggleActivityDrawer,
+    Quit,
+}
+
+pub struct RendererState {
+    pub editor: playcaddy.theme_engine.ThemeEditorState,
+    pub nav: playcaddy.navigation.NavigatorState,
+    pub panes: playcaddy.theme_engine.PaneState,
+    pub games: Vec<playcaddy.model.GameSummary>,
+    pub game_backdrops: Map<i64, str>,
+    pub game_microtrailers: Map<i64, str>,
+    pub playing_game_id: Option<i64>,
+    pub hovered_game_id: Option<i64>,
+    pub contributions: Vec<playcaddy.model.UiContribution>,
+    pub cover_textures: Map<i64, ui.ImageId>,
+    pub card_springs: Map<i64, playcaddy.components.CoverCardSpring>,
+    pub backdrop: BackdropCache,
+    pub microtrailer: MicrotrailerSlot,
+    pub frame: FrameCoordinator,
+    pub last_viewport: playcaddy.theme_engine.Viewport,
+    pub last_plugin_action: Option<str>,
+    pub window_theme_dirty: bool,
+}
+
+pub fn RendererState.new(
+    theme_doc: playcaddy.theme_engine.ThemeDocument,
+    overrides: playcaddy.theme_engine.TokenSet,
+    limits: playcaddy.theme_engine.DisplayConstraints,
+    viewport: playcaddy.theme_engine.Viewport,
+    move games: Vec<playcaddy.model.GameSummary>,
+) -> RendererState {
+    let editor = playcaddy.theme_engine.ThemeEditorState.new(theme_doc, overrides, limits)
+    let resolved = editor.current().clone()
+    let panes = playcaddy.theme_engine.PaneState {}
+    let ids: Vec<i64> = []
+    for g in games {
+        ids.push(g.id)
+    }
+    let nav = playcaddy.navigation.NavigatorState.new(resolved, viewport, panes, move ids)
+    RendererState {
+        editor: move editor,
+        nav: move nav,
+        panes: panes,
+        games: move games,
+        game_backdrops: Map.new(),
+        game_microtrailers: Map.new(),
+        playing_game_id: .None,
+        hovered_game_id: .None,
+        contributions: [],
+        cover_textures: Map.new(),
+        card_springs: Map.new(),
+        backdrop: BackdropCache.new(),
+        microtrailer: MicrotrailerSlot.new(),
+        frame: FrameCoordinator.new(),
+        last_viewport: viewport,
+        last_plugin_action: .None,
+        window_theme_dirty: true,
+    }
+}
+
+/// Syncs layout whenever the live window viewport or DPI scale changes.
+pub fn RendererState.sync_viewport(mut s: RendererState, viewport: playcaddy.theme_engine.Viewport) {
+    if viewport == s.last_viewport {
+        return
+    }
+    s.last_viewport = viewport
+    let resolved = s.editor.current().clone()
+    s.nav.relayout(resolved, viewport, s.panes)
+    s.frame.mark_dirty()
+}
+
+/// Switches active theme document (e.g., Desktop CustomNovaX <-> Fullscreen Aniki ReMake),
+/// preserving selected game `id` and reconciling focus zone cleanly.
+pub fn RendererState.set_theme(
+    mut s: RendererState,
+    theme_doc: playcaddy.theme_engine.ThemeDocument,
+    overrides: playcaddy.theme_engine.TokenSet,
+    limits: playcaddy.theme_engine.DisplayConstraints,
+) {
+    s.editor = playcaddy.theme_engine.ThemeEditorState.new(theme_doc, overrides, limits)
+    let resolved = s.editor.current().clone()
+    s.nav.set_collection_layout(playcaddy.navigation.default_collection_layout(resolved.meta.mode))
+    s.nav.relayout(resolved, s.last_viewport, s.panes)
+    s.window_theme_dirty = true
+    s.frame.mark_dirty()
+}
+
+/// Advances cover card springs for visible/active items and returns true while any spring moves.
+pub fn RendererState.tick_animations(mut s: RendererState, now_ns: u64, dt_s: f32) -> bool {
+    let theme = s.editor.current().clone()
+    let vr = s.nav.visible_range(1u64)
+    let any_moving = false
+    for idx in vr.overscan_start..vr.overscan_end {
+        if idx < s.games.len() {
+            let gid = s.games[idx].id
+            let flags = playcaddy.components.CoverCardFlags {
+                is_selected: s.nav.selected_id == .Some(gid),
+                is_hovered: s.hovered_game_id == .Some(gid),
+                is_playing: s.playing_game_id == .Some(gid),
+            }
+            let is_active = flags.is_selected || flags.is_hovered
+            let spring = s.card_springs.lookup(gid) ?? playcaddy.components.CoverCardSpring.rest()
+            let moving = spring.advance(theme, flags, dt_s)
+            if moving || is_active || flags.is_playing {
+                s.card_springs.insert(gid, spring)
+            }
+            if moving {
+                any_moving = true
+            }
+        }
+    }
+    if s.microtrailer.tick(now_ns, theme) {
+        s.frame.mark_dirty()
+    }
+    s.frame.set_activity(FrameActivity {
+        animating: any_moving,
+        video_active: s.microtrailer.has_active_video(),
+        microtrailer_armed: s.microtrailer.is_armed(),
+    })
+    any_moving
+}
+
+/// Draws the entire responsive PlayCaddy scene from LIVE viewport dimensions (`v.width()`, `v.height()`).
+pub fn draw_scene(s: RendererState, mut v: ui.View<RendererMsg>) {
+    let theme = s.editor.current().clone()
+    let vp_w = v.width()
+    let vp_h = v.height()
+    let live_vp = playcaddy.theme_engine.Viewport { width: vp_w, height: vp_h }
+    let sol = playcaddy.theme_engine.solve_layout(theme, live_vp, s.panes)
+    let pal = theme.palette
+
+    let root_style = v.style(ui.Style { bg: .Some(ink_to_ui_color(pal.background)) })
+    let darken_style = v.style(ui.Style { bg: .Some(ink_with_alpha(pal.background, theme.surfaces.backdrop_darken)) })
+    let toolbar_glass = if theme.surfaces.acrylic { ui.Glass.Surface } else { ui.Glass.Flat }
+    let toolbar_frost: f32 = if theme.surfaces.acrylic { 1.0 } else { 0.0 }
+    let toolbar_style = v.style(ui.Style {
+        bg: .Some(ink_with_alpha(pal.surface, theme.surfaces.glass_opacity)),
+        border: .Some(ink_to_ui_color(pal.border)),
+        border_w: 1.0,
+        pad: ui.Insets.xy(theme.spacing.lg, theme.spacing.sm),
+        frost: toolbar_frost,
+        glass: toolbar_glass,
+    })
+    let panel_style = v.style(ui.Style {
+        bg: .Some(ink_with_alpha(pal.surface, theme.surfaces.glass_opacity)),
+        border: .Some(ink_to_ui_color(pal.border)),
+        border_w: 1.0,
+        radius: theme.radii.panel,
+        squircle: true,
+        pad: ui.Insets.all(theme.spacing.md),
+        clip_children: true,
+        frost: toolbar_frost,
+        glass: toolbar_glass,
+    })
+    let title_style = v.style(ui.Style {
+        color: .Some(ink_to_ui_color(pal.text)),
+        font: ui.Font { scale: 1.15, face: ui.FACE_USER },
+    })
+    let meta_style = v.style(ui.Style {
+        color: .Some(ink_to_ui_color(pal.text_muted)),
+        font: ui.Font { scale: 0.85, face: ui.FACE_USER },
+    })
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_style }) { v =>
+        bind_scene_keys(mut v)
+
+        // 1. Pre-blurred backdrop (computed ONCE on selection change) + theme darken veil
+        if !s.backdrop.image_id.is_none() {
+            v.image("backdrop", ui.Size { w: vp_w, h: vp_h }, s.backdrop.image_id)
+        }
+        v.rect("backdrop_darken", ui.Box { w: .Fill, h: .Fill, style: darken_style })
+
+        // 2. Main shell (Toolbar + Body)
+        v.col("shell", ui.Box { w: .Fill, h: .Fill }) { v =>
+            // Acrylic glass toolbar
+            v.row("toolbar", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: sol.toolbar_height },
+                gap: theme.spacing.md,
+                align: .Center,
+                style: toolbar_style,
+            }) { v =>
+                let mode_tag = if theme.meta.mode == .Fullscreen { "Fullscreen" } else { "Desktop" }
+                v.text("brand", "PlayCaddy · ${theme.meta.name} ($mode_tag)", title_style)
+                v.text(
+                    "telemetry",
+                    "${s.games.len()} games · cols ${sol.cols} · ${s.frame.last_frame_us}us · idle_skips ${s.frame.frames_skipped_idle}",
+                    meta_style,
+                )
+            }
+
+            // Responsive workspace row: [Sidebar?] [Grid/Strip?] [Details?]
+            v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { v =>
+                if !(sol.sidebar is .None) {
+                    draw_sidebar(s, theme, sol, panel_style, title_style, meta_style, mut v)
+                }
+                if !(sol.details is .Dedicated) {
+                    draw_collection(s, theme, sol, meta_style, mut v)
+                }
+                if !(sol.details is .Hidden) {
+                    draw_details_pane(s, theme, sol, panel_style, title_style, meta_style, mut v)
+                }
+            }
+        }
+
+        // 3. Passive non-modal Activity Drawer overlay (NEVER steals focus or blocks input!)
+        if s.nav.activity_open {
+            let drawer_style = v.style(ui.Style {
+                bg: .Some(ink_to_ui_color(pal.surface_raised)),
+                border: .Some(ink_to_ui_color(pal.accent)),
+                border_w: 1.0,
+                radius: theme.radii.panel,
+                pad: ui.Insets.all(theme.spacing.md),
+                overlay: true,
+                blocks_input: false,
+            })
+            v.col("activity_drawer", ui.Box {
+                w: .Fixed { pt: std.f32.min(360.0, vp_w * 0.4) },
+                h: .Hug,
+                gap: theme.spacing.xs,
+                style: drawer_style,
+            }) { v =>
+                v.text("act_title", "Activity Drawer (Passive)", title_style)
+                let slot_model = playcaddy.components.compose_slot("activity.entries", s.contributions)
+                if slot_model.items.is_empty() {
+                    v.text("act_empty", "No active background jobs.", meta_style)
+                } else {
+                    for i in 0..slot_model.items.len() {
+                        draw_rendered_component("act_${i}", slot_model.items[i], theme, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn bind_scene_keys(mut v: ui.View<RendererMsg>) {
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Nav { action: .Move { dir: .Up } })
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Nav { action: .Move { dir: .Down } })
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Nav { action: .Move { dir: .Left } })
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Nav { action: .Move { dir: .Right } })
+    v.key(ui.KeyIn.PageUp, ui.Mods {}, .Nav { action: .PageUp })
+    v.key(ui.KeyIn.PageDown, ui.Mods {}, .Nav { action: .PageDown })
+    v.key(ui.KeyIn.Home, ui.Mods {}, .Nav { action: .Home })
+    v.key(ui.KeyIn.End, ui.Mods {}, .Nav { action: .End })
+    v.key(ui.KeyIn.Tab, ui.Mods {}, .Nav { action: .NextZone })
+    v.key(ui.KeyIn.Tab, ui.Mods { shift: true }, .Nav { action: .PrevZone })
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Nav { action: .Activate })
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Nav { action: .Back })
+    v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods { ctrl: true }, .ToggleFullscreen)
+    v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { ctrl: true }, .ToggleSidebar)
+    v.key(ui.KeyIn.Char { ch: 100u32 }, ui.Mods { ctrl: true }, .ToggleDetails)
+    v.key(ui.KeyIn.Char { ch: 106u32 }, ui.Mods { ctrl: true }, .ToggleActivityDrawer)
+    v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { ctrl: true }, .Quit)
+}
+
+priv fn draw_sidebar(
+    s: RendererState,
+    theme: playcaddy.theme_engine.ResolvedTheme,
+    sol: playcaddy.theme_engine.LayoutSolution,
+    panel_style: ui.StyleId,
+    title_style: ui.StyleId,
+    meta_style: ui.StyleId,
+    mut v: ui.View<RendererMsg>,
+) {
+    v.col("sidebar", ui.Box {
+        w: .Fixed { pt: sol.sidebar_width },
+        h: .Fill,
+        gap: theme.spacing.sm,
+        style: panel_style,
+    }) { v =>
+        if sol.sidebar is .Expanded {
+            v.text("sb_head", "Library", title_style)
+            let labels: Vec<str> = ["All Games", "Installed", "Favorites", "Recently Played", "Collections", "Hidden"]
+            for i in 0..labels.len() {
+                let st = if s.nav.zone == .Sidebar && s.nav.sidebar_index == i { title_style } else { meta_style }
+                v.text("sb_${i}", labels[i], st)
+            }
+        } else {
+            v.text("sb_rail", "Lib", meta_style)
+        }
+    }
+}
+
+priv fn draw_collection(
+    s: RendererState,
+    theme: playcaddy.theme_engine.ResolvedTheme,
+    sol: playcaddy.theme_engine.LayoutSolution,
+    meta_style: ui.StyleId,
+    mut v: ui.View<RendererMsg>,
+) {
+    let vr = s.nav.visible_range(1u64)
+    let cross = s.nav.cross_count()
+    let pad = ui.Insets.all(sol.grid_padding)
+
+    v.col("collection", ui.Box {
+        w: .Fixed { pt: sol.grid_width },
+        h: .Fill,
+        pad: pad,
+        gap: sol.gap,
+    }) { v =>
+        if s.games.is_empty() {
+            v.text("empty_lib", "No games match the current filter.", meta_style)
+            return
+        }
+        if s.nav.collection_layout == .HorizontalStrip {
+            // Nominal 2x9 (or adaptive) horizontal strip for Aniki ReMake Fullscreen
+            let visible_cols = sol.cols
+            let start_col = vr.start_line
+            for r in 0..cross {
+                v.row("strip_row_${r}", ui.Box { w: .Fill, h: .Hug, gap: sol.gap }) { v =>
+                    for c in 0..visible_cols {
+                        let idx = (start_col + c) * cross + r
+                        if idx < s.games.len() {
+                            draw_cover_card(s, theme, sol, s.games[idx], "fs_${r}_${c}", meta_style, mut v)
+                        }
+                    }
+                }
+            }
+        } else {
+            // Virtualized vertical grid or list using live `sol.cols`
+            let cols = if s.nav.collection_layout == .List { 1u64 } else { sol.cols }
+            let end_line = if vr.end_line > vr.start_line { vr.end_line } else { vr.start_line + 1u64 }
+            for line in vr.start_line..end_line {
+                let rel_r = line - vr.start_line
+                v.row("grid_row_${rel_r}", ui.Box { w: .Fill, h: .Hug, gap: sol.gap }) { v =>
+                    for c in 0..cols {
+                        let idx = line * cols + c
+                        if idx < s.games.len() {
+                            draw_cover_card(s, theme, sol, s.games[idx], "card_${rel_r}_${c}", meta_style, mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_cover_card(
+    s: RendererState,
+    theme: playcaddy.theme_engine.ResolvedTheme,
+    sol: playcaddy.theme_engine.LayoutSolution,
+    game: playcaddy.model.GameSummary,
+    key: str,
+    meta_style: ui.StyleId,
+    mut v: ui.View<RendererMsg>,
+) {
+    let flags = playcaddy.components.CoverCardFlags {
+        is_selected: s.nav.selected_id == .Some(game.id),
+        is_hovered: s.hovered_game_id == .Some(game.id),
+        is_playing: s.playing_game_id == .Some(game.id),
+    }
+    let spring = s.card_springs.lookup(game.id) ?? playcaddy.components.CoverCardSpring.rest()
+    let model = playcaddy.components.build_cover_card(game, theme, sol, flags, spring)
+
+    let card_style = v.style(ui.Style {
+        bg: .Some(ink_to_ui_color(theme.palette.surface)),
+        border: .Some(ink_to_ui_color(model.border_color)),
+        border_w: model.border_width,
+        radius: model.border_radius,
+        squircle: true,
+        pad: ui.Insets.all(4.0),
+        clip_children: true,
+    })
+    let badge_style = v.style(ui.Style {
+        bg: .Some(ink_with_alpha(theme.palette.surface_raised, 0.9)),
+        color: .Some(ink_to_ui_color(theme.palette.text)),
+        radius: theme.radii.control,
+        pad: ui.Insets.xy(6.0, 2.0),
+        font: ui.Font { scale: 0.72, face: ui.FACE_USER },
+    })
+
+    let inner_w = std.f32.max(16.0, model.card_width - 8.0)
+    let inner_h = std.f32.max(16.0, model.card_height - 8.0)
+
+    v.col(key, ui.Box {
+        w: .Fixed { pt: model.card_width },
+        h: .Hug,
+        gap: theme.spacing.xs,
+    }) { v =>
+        v.stack("${key}_frame", ui.Box {
+            w: .Fixed { pt: model.card_width },
+            h: .Fixed { pt: model.card_height },
+            style: card_style,
+        }) { v =>
+            // Single active video preview frame slot takes precedence over static cover on focused card
+            if s.microtrailer.is_active_for(game.id) {
+                v.image("${key}_vid", ui.Size { w: inner_w, h: inner_h }, s.microtrailer.frame_image)
+            } else if s.cover_textures.lookup(game.id) is .Some(tex) {
+                v.image("${key}_cov", ui.Size { w: inner_w, h: inner_h }, tex)
+            } else {
+                v.text("${key}_fb", model.title, meta_style)
+            }
+
+            // Store banner + favorite/installed indicators
+            v.row("${key}_badges", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { v =>
+                if model.store_banner is .Some(store) {
+                    v.text("${key}_store", store, badge_style)
+                }
+                if model.is_favorite {
+                    v.text("${key}_fav", "★", badge_style)
+                }
+                if model.is_installed {
+                    v.text("${key}_inst", "●", badge_style)
+                }
+            }
+        }
+        if model.show_subtitle {
+            v.text("${key}_sub", model.title, meta_style)
+        }
+    }
+}
+
+priv fn draw_details_pane(
+    s: RendererState,
+    theme: playcaddy.theme_engine.ResolvedTheme,
+    sol: playcaddy.theme_engine.LayoutSolution,
+    panel_style: ui.StyleId,
+    title_style: ui.StyleId,
+    meta_style: ui.StyleId,
+    mut v: ui.View<RendererMsg>,
+) {
+    let composed = playcaddy.components.compose_details_sections(theme, s.contributions)
+    let read_w = if sol.reading_width > 64.0 { sol.reading_width } else { sol.details_width }
+
+    v.col("details_pane", ui.Box {
+        w: .Fixed { pt: sol.details_width },
+        h: .Fill,
+        gap: theme.spacing.md,
+        style: panel_style,
+    }) { v =>
+        let selected_title = selected_game_title(s)
+        v.text("det_game_title", selected_title, title_style)
+
+        if composed.sections.is_empty() {
+            v.text("det_empty", "Select a game to inspect details.", meta_style)
+            return
+        }
+        v.col("det_reading", ui.Box { w: .Fill, max_w: read_w, h: .Hug, gap: theme.spacing.md }) { v =>
+            for si in 0..composed.sections.len() {
+                let sec = composed.sections[si]
+                v.col("sec_${si}", ui.Box { w: .Fill, h: .Hug, gap: theme.spacing.xs }) { v =>
+                    v.text("sec_h_${si}", sec.name, title_style)
+                    for ci in 0..sec.items.len() {
+                        draw_rendered_component("sec_${si}_${ci}", sec.items[ci], theme, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders all 10 declarative Plugin Protocol v1 component variants with zero callbacks/modals.
+priv fn draw_rendered_component(
+    prefix: str,
+    item: playcaddy.components.RenderedContribution,
+    theme: playcaddy.theme_engine.ResolvedTheme,
+    mut v: ui.View<RendererMsg>,
+) {
+    let pal = theme.palette
+    let body_style = v.style(ui.Style {
+        color: .Some(ink_to_ui_color(pal.text)),
+        font: ui.Font { scale: 0.92, face: ui.FACE_USER },
+    })
+    let muted_style = v.style(ui.Style {
+        color: .Some(ink_to_ui_color(pal.text_muted)),
+        font: ui.Font { scale: 0.84, face: ui.FACE_USER },
+    })
+
+    match item.component {
+        .Text { heading, text, tone } => {
+            let t_style = v.style(ui.Style {
+                color: .Some(tone_to_ui_color(tone, pal)),
+                font: ui.Font { scale: 0.92, face: ui.FACE_USER },
+            })
+            if !heading.trim().is_empty() {
+                v.text("${prefix}_h", heading, body_style)
+            }
+            if !text.trim().is_empty() {
+                v.text("${prefix}_t", text, t_style)
+            }
+        }
+        .MetadataRows { rows } => {
+            for i in 0..rows.len() {
+                v.row("${prefix}_mr_${i}", ui.Box { w: .Fill, h: .Hug, gap: theme.spacing.sm }) { v =>
+                    v.text("${prefix}_ml_${i}", rows[i].label, muted_style)
+                    v.text("${prefix}_mv_${i}", rows[i].value, body_style)
+                }
+            }
+        }
+        .Badges { badges } => {
+            v.row("${prefix}_badges", ui.Box { w: .Fill, h: .Hug, gap: theme.spacing.xs }) { v =>
+                for i in 0..badges.len() {
+                    let bst = v.style(ui.Style {
+                        bg: .Some(ink_to_ui_color(pal.surface_raised)),
+                        color: .Some(tone_to_ui_color(badges[i].tone, pal)),
+                        radius: theme.radii.control,
+                        pad: ui.Insets.xy(8.0, 3.0),
+                        font: ui.Font { scale: 0.80, face: ui.FACE_USER },
+                    })
+                    v.text("${prefix}_b_${i}", badges[i].label, bst)
+                }
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                v.col("${prefix}_li_${i}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { v =>
+                    v.text("${prefix}_lt_${i}", items[i].title, body_style)
+                    if !items[i].subtitle.is_empty() {
+                        v.text("${prefix}_ls_${i}", "${items[i].subtitle} ${items[i].meta}", muted_style)
+                    }
+                }
+            }
+        }
+        .Cards { cards } => {
+            v.row("${prefix}_cards", ui.Box { w: .Fill, h: .Hug, gap: theme.spacing.sm }) { v =>
+                for i in 0..cards.len() {
+                    let cst = v.style(ui.Style {
+                        bg: .Some(ink_to_ui_color(pal.surface_raised)),
+                        radius: theme.radii.control,
+                        pad: ui.Insets.all(theme.spacing.sm),
+                    })
+                    v.col("${prefix}_c_${i}", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: cst }) { v =>
+                        v.text("${prefix}_ct_${i}", cards[i].title, body_style)
+                        if !cards[i].subtitle.is_empty() {
+                            v.text("${prefix}_cs_${i}", cards[i].subtitle, muted_style)
+                        }
+                    }
+                }
+            }
+        }
+        .Gallery { items } => {
+            v.row("${prefix}_gal", ui.Box { w: .Fill, h: .Hug, gap: theme.spacing.xs }) { v =>
+                for i in 0..items.len() {
+                    let cap = if items[i].caption.is_empty() { items[i].image_handle } else { items[i].caption }
+                    v.text("${prefix}_g_${i}", cap, muted_style)
+                }
+            }
+        }
+        .Progress { label, current, total, ratio, unit } => {
+            let pct = (ratio * 100.0).to_u64()
+            v.text("${prefix}_pr", "$label: $current / $total $unit ($pct%)", body_style)
+        }
+        .DurationSummary { entries } => {
+            v.row("${prefix}_dur", ui.Box { w: .Fill, h: .Hug, gap: theme.spacing.md }) { v =>
+                for i in 0..entries.len() {
+                    v.col("${prefix}_de_${i}", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { v =>
+                        v.text("${prefix}_dl_${i}", entries[i].label, muted_style)
+                        v.text("${prefix}_dv_${i}", entries[i].formatted, body_style)
+                    }
+                }
+            }
+        }
+        .Table { columns, rows } => {
+            v.text("${prefix}_th", std.text.join(columns, " | "), muted_style)
+            for i in 0..rows.len() {
+                v.text("${prefix}_tr_${i}", std.text.join(rows[i], " | "), body_style)
+            }
+        }
+        .Actions { actions } => {
+            v.row("${prefix}_acts", ui.Box { w: .Fill, h: .Hug, gap: theme.spacing.sm }) { v =>
+                for i in 0..actions.len() {
+                    let act = actions[i]
+                    let bg = match act.style {
+                        .Primary => ink_to_ui_color(pal.accent),
+                        .Secondary => ink_to_ui_color(pal.surface_raised),
+                        .Subtle => ink_with_alpha(pal.surface, 0.5),
+                    }
+                    let fg = match act.style {
+                        .Primary => ink_to_ui_color(pal.accent_text),
+                        .Secondary | .Subtle => ink_to_ui_color(pal.text),
+                    }
+                    let ast = v.style(ui.Style {
+                        bg: .Some(bg),
+                        color: .Some(fg),
+                        radius: theme.radii.control,
+                        pad: ui.Insets.xy(10.0, 5.0),
+                    })
+                    v.button_styled(
+                        "${prefix}_act_${i}",
+                        act.label,
+                        ast,
+                        .InvokePluginAction { plugin_id: item.plugin_id.clone(), action_id: act.id.clone() },
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn selected_game_title(s: RendererState) -> str {
+    let .Some(sid) = s.nav.selected_id else { return "Library" }
+    for g in s.games {
+        if g.id == sid {
+            return g.name.clone()
+        }
+    }
+    "Game #$sid"
+}
+
+/// Pure message reducer for the renderer scene.
+pub fn handle_msg(
+    mut s: RendererState,
+    move msg: RendererMsg,
+    move cmds: ui.Cmds<RendererMsg>,
+) -> ui.Cmds<RendererMsg> {
+    let resolved = s.editor.current().clone()
+    match msg {
+        .Nav { action } => {
+            let prev_sel = s.nav.selected_id
+            let outcome = s.nav.dispatch(action)
+            if outcome.toggled_sidebar {
+                s.panes.sidebar_open = !s.panes.sidebar_open
+                s.nav.relayout(resolved, s.last_viewport, s.panes)
+            }
+            if outcome.toggled_details {
+                s.panes.details_open = !s.panes.details_open
+                s.nav.relayout(resolved, s.last_viewport, s.panes)
+            }
+            if outcome.toggled_fullscreen {
+                cmds.fullscreen()
+            }
+            if s.nav.selected_id != prev_sel {
+                s.microtrailer.cancel()
+            }
+            s.frame.mark_dirty()
+        }
+        .SelectGame { game_id } => {
+            if s.nav.select_id(game_id) {
+                s.microtrailer.cancel()
+                s.frame.mark_dirty()
+            }
+        }
+        .HoverGame { game_id } => {
+            if s.hovered_game_id != game_id {
+                s.hovered_game_id = game_id
+                s.frame.mark_dirty()
+            }
+        }
+        .InvokePluginAction { plugin_id, action_id } => {
+            // Declarative dispatch ONLY: records opaque `(plugin_id, action_id)` for host RPC broker.
+            s.last_plugin_action = .Some("$plugin_id:$action_id")
+            s.frame.mark_dirty()
+        }
+        .ToggleFullscreen => {
+            cmds.fullscreen()
+            s.frame.mark_dirty()
+        }
+        .ToggleSidebar => {
+            s.panes.sidebar_open = !s.panes.sidebar_open
+            s.nav.relayout(resolved, s.last_viewport, s.panes)
+            s.frame.mark_dirty()
+        }
+        .ToggleDetails => {
+            s.panes.details_open = !s.panes.details_open
+            s.nav.relayout(resolved, s.last_viewport, s.panes)
+            s.frame.mark_dirty()
+        }
+        .ToggleActivityDrawer => {
+            let _ = s.nav.dispatch(.ToggleActivityDrawer)
+            s.frame.mark_dirty()
+        }
+        .Quit => { cmds.quit() }
+    }
+    cmds
+}
+
+/// Steps one frame of the native renderer loop with:
+/// - live viewport/DPI synchronization
+/// - one-shot pre-blurred backdrop sync
+/// - single-slot microtrailer arming/ticking
+/// - static-frame idle stop (`0%` idle GPU usage when static)
+pub fn step_renderer_frame(
+    mut s: RendererState,
+    mut scene: ui.Scene<RendererMsg>,
+    mut sh: ui.Window,
+    text: ui.OutlineText,
+    now_ns: u64,
+    dt_s: f32,
+) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let theme = s.editor.current().clone()
+
+    // 1. Apply window font & DComp Acrylic when theme changes
+    if s.window_theme_dirty {
+        apply_window_theme(mut sh, theme)
+        s.window_theme_dirty = false
+        s.frame.mark_dirty()
+    }
+
+    // 2. Sync live viewport & DPI scale -> updates responsive grid cols & preserves selection
+    let px = sh.pixel_size()
+    let scale = sh.ui_scale()
+    let live_vp = playcaddy.theme_engine.Viewport.from_physical(px.w, px.h, scale)
+    s.sync_viewport(live_vp)
+
+    // 3. One-shot pre-blurred backdrop sync (zero work when selection unchanged)
+    let bg_path = if s.nav.selected_id is .Some(gid) {
+        s.game_backdrops.lookup(gid) ?? ""
+    } else {
+        ""
+    }
+    if s.backdrop.sync(s.nav.selected_id, bg_path, theme.surfaces.backdrop_blur, mut sh) {
+        s.frame.mark_dirty()
+    }
+
+    // 4. Arm microtrailer when selection settles on a game with a preview
+    if s.nav.selected_id is .Some(gid) {
+        let has_mt = s.game_microtrailers.contains(gid)
+        if s.microtrailer.armed_game_id != .Some(gid) && s.microtrailer.active_game_id != .Some(gid) {
+            s.microtrailer.on_selection_changed(.Some(gid), has_mt, now_ns, theme)
+        }
+    }
+
+    // 5. Advance springs & microtrailer timer
+    let _ = s.tick_animations(now_ns, dt_s)
+
+    // 6. Static-frame idle stop: skip GPU encode/present entirely when static!
+    if !s.frame.should_present() {
+        s.frame.record_idle_skip()
+        return false
+    }
+
+    let t0 = std.perf.now_ns()
+    let kind = scene.step_with(s, mut sh, text, draw_scene)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut scene, kind, s.frame.wants_timer_wake() || scene.wants_frame())
+        let dt_us = (std.perf.now_ns() - t0) / 1_000u64
+        s.frame.record_presented(dt_us)
+        return true
+    }
+    s.frame.dirty = false
+    s.frame.record_idle_skip()
+    false
+}

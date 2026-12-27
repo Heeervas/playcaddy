@@ -1,0 +1,316 @@
+/// VM tests for `playcaddy.theme_engine`:
+/// - Full parsing & validation of actual `customnovax` and `aniki-remake` TOML
+/// - Error reporting (bad syntax, unknown keys/tables, out-of-range numbers, bad colors, bad mode, duplicate sections)
+/// - 4-layer precedence (`Engine defaults -> theme.toml -> user overrides -> accessibility/display constraints`)
+/// - `ThemeEditorState` live mutation, drag coalescing, undo/redo, reset, and TOML diff export roundtrip
+/// - Fluid responsive layout solver across all 4 breakpoints (`<900`, `900..1439`, `1440..2099`, `>=2100`) and DPI scales
+namespace playcaddy.theme_engine
+
+test "parse customnovax reference theme matches contract" {
+    let doc = parse_theme(CUSTOMNOVAX_TOML) catch { _ => { assert false; return } }
+    assert doc.meta.id == "customnovax"
+    assert doc.meta.name == "CustomNovaX"
+    assert doc.meta.version == "1.0.0"
+    assert doc.meta.mode == .Desktop
+    assert doc.meta.author == "PlayCaddy"
+
+    let resolved = resolve_theme(doc, TokenSet.new(), DisplayConstraints {})
+    assert resolved.fonts.body == "Yu Gothic UI"
+    assert resolved.fonts.size == 14.0
+    assert resolved.surfaces.backdrop_blur == 60.0
+    assert resolved.surfaces.backdrop_darken == 0.70
+    assert resolved.surfaces.acrylic == true
+    assert resolved.cover.reference_width == 169.0
+    assert resolved.cover.subtitles == false
+    assert resolved.cover.store_banners == true
+    assert resolved.effects.cover_shine == true
+    assert resolved.effects.playing_glow == true
+    assert resolved.layout.start_page == true
+    assert resolved.layout.home_hub == false
+
+    // Exact 15-section CustomNovaX default details order
+    assert resolved.layout.details_order == reference_section_order()
+    assert resolved.layout.details_order.len() == 15u64
+    assert resolved.layout.details_order[0] == .Hltb
+    assert resolved.layout.details_order[1] == .Details
+    assert resolved.layout.details_order[2] == .Video
+    assert resolved.layout.details_order[3] == .Notes
+    assert resolved.layout.details_order[4] == .Description
+    assert resolved.layout.details_order[5] == .Vndb
+    assert resolved.layout.details_order[6] == .SuccessStory
+    assert resolved.layout.details_order[7] == .Screenshots
+    assert resolved.layout.details_order[8] == .GameActivity
+    assert resolved.layout.details_order[9] == .ReviewViewer
+    assert resolved.layout.details_order[10] == .News
+    assert resolved.layout.details_order[11] == .CheckDlc
+    assert resolved.layout.details_order[12] == .GameRelations
+    assert resolved.layout.details_order[13] == .SteamScreenshots
+    assert resolved.layout.details_order[14] == .Web
+}
+
+test "parse aniki-remake reference theme matches contract" {
+    let doc = parse_theme(ANIKI_REMAKE_TOML) catch { _ => { assert false; return } }
+    assert doc.meta.id == "aniki-remake"
+    assert doc.meta.name == "Aniki ReMake"
+    assert doc.meta.mode == .Fullscreen
+
+    let resolved = resolve_theme(doc, TokenSet.new(), DisplayConstraints {})
+    assert resolved.fonts.body == "Exo 2"
+    assert resolved.fonts.icons == "Segoe Fluent Icons"
+    assert resolved.radii.panel == 15.0
+    assert resolved.layout.fullscreen_rows == 2u64
+    assert resolved.layout.fullscreen_cols == 9u64
+    assert resolved.layout.fullscreen_adaptive == true
+    assert resolved.layout.home_hub == true
+    assert resolved.layout.show_logo == true
+    assert resolved.media.microtrailers == true
+    assert resolved.media.microtrailer_delay_ms == 1200u64
+    assert resolved.media.sfx == true
+    assert resolved.media.sfx_navigation == true
+    assert resolved.media.sfx_activation == true
+    assert resolved.media.sfx_achievements == true
+    assert resolved.media.sfx_events == true
+    assert resolved.media.sfx_mute_in_background == true
+    assert resolved.media.ost == true
+    assert resolved.media.ost_mute_in_background == true
+    assert resolved.layout.details_order.len() == 15u64
+    assert resolved.layout.details_order[0] == .Details
+    assert resolved.layout.details_order[1] == .SuccessStory
+}
+
+test "parser rejects invalid manifests and reports issues" {
+    let bad_mode = """
+[theme]
+id = "bad-mode"
+name = "Bad"
+version = "1.0.0"
+mode = "vr"
+author = "Test"
+"""
+    let r1 = try parse_theme(bad_mode)
+    assert r1.is_err()
+
+    let bad_keys = """
+[theme]
+id = "bad-keys"
+name = "Bad Keys"
+version = "1.0.0"
+mode = "desktop"
+author = "Test"
+
+[tokens.colors]
+accent = "not-a-color"
+unknown_token = "#ffffff"
+
+[tokens.cover]
+aspect = "16:9"
+reference_width = 9999
+
+[layout.details]
+order = ["HLTB", "HLTB"]
+"""
+    let r2 = try parse_theme(bad_keys)
+    assert r2.is_err()
+    if r2 is .Err(err) {
+        assert err.issues.len() >= 4u64
+    }
+
+    let bad_id = """
+[theme]
+id = "../escape"
+name = "Escape"
+version = "1.0.0"
+mode = "desktop"
+author = "Test"
+"""
+    let r3 = try parse_theme(bad_id)
+    assert r3.is_err()
+}
+
+test "partial details order appends remaining sections in reference order" {
+    let partial = """
+[theme]
+id = "partial"
+name = "Partial"
+version = "1.0.0"
+mode = "desktop"
+author = "Test"
+
+[layout.details]
+order = ["News", "HLTB"]
+"""
+    let doc = parse_theme(partial) catch { _ => { assert false; return } }
+    let resolved = resolve_theme(doc, TokenSet.new(), DisplayConstraints {})
+    assert resolved.layout.details_order.len() == 15u64
+    assert resolved.layout.details_order[0] == .News
+    assert resolved.layout.details_order[1] == .Hltb
+    assert resolved.layout.details_order[2] == .Details
+}
+
+test "4-layer override precedence and display constraints win over all" {
+    let doc = builtin_theme(.Desktop) catch { _ => { assert false; return } }
+
+    // Layer 1 (engine default) vs Layer 2 (theme.toml): sidebar_width default 240 -> customnovax 248
+    let base = resolve_theme(doc, TokenSet.new(), DisplayConstraints {})
+    assert base.layout.sidebar_width == 248.0
+    assert base.effects.motion == true
+    assert base.effects.cover_shine == true
+    assert base.effects.hover_scale == 1.04
+    assert base.media.microtrailers == true
+    assert base.surfaces.acrylic == true
+
+    // Layer 3 (user overrides) beats Layer 2
+    let overrides = TokenSet.new()
+    overrides.put("layout.sidebar_width", .Number(300.0))
+    overrides.put("tokens.fonts.scale", .Number(0.8))
+    overrides.put("tokens.effects.motion", .Flag(true))
+    overrides.put("media.microtrailer.enabled", .Flag(true))
+    let with_user = resolve_theme(doc, overrides, DisplayConstraints {})
+    assert with_user.layout.sidebar_width == 300.0
+    assert with_user.fonts.size < 14.0
+
+    // Layer 4 (accessibility/display constraints) beats Layer 3
+    let limits = DisplayConstraints {
+        reduced_motion: true,
+        high_contrast: true,
+        min_font_scale: 1.5,
+    }
+    let constrained = resolve_theme(doc, overrides, limits)
+    assert constrained.effects.motion == false
+    assert constrained.effects.cover_shine == false
+    assert constrained.effects.hover_scale == 1.0
+    assert constrained.media.microtrailers == false
+    assert constrained.surfaces.acrylic == false
+    assert constrained.surfaces.backdrop_blur == 0.0
+    assert constrained.surfaces.backdrop_darken == 1.0
+    assert constrained.surfaces.glass_opacity == 1.0
+    assert constrained.fonts.size >= READABLE_BODY_SIZE * 1.5
+    // WCAG high contrast checks
+    assert constrained.palette.text.contrast(constrained.palette.background) >= 7.0
+    assert constrained.palette.text_muted.contrast(constrained.palette.background) >= 7.0
+    assert constrained.palette.accent.contrast(constrained.palette.background) >= 4.5
+}
+
+test "theme editor undo redo drag coalescing reset and diff export roundtrip" {
+    let doc = builtin_theme(.Desktop) catch { _ => { assert false; return } }
+    let editor = ThemeEditorState.new(doc, TokenSet.new(), DisplayConstraints {})
+    assert !editor.can_undo()
+    assert !editor.can_redo()
+
+    // Live token mutation
+    editor.set("tokens.radii.cover", .Number(16.0)) catch { _ => { assert false } }
+    assert editor.current().radii.cover == 16.0
+    assert editor.can_undo()
+    assert !editor.can_redo()
+
+    // Invalid token value fails without mutating state
+    let bad = try editor.set("tokens.radii.cover", .Number(999.0))
+    assert bad.is_err()
+    assert editor.current().radii.cover == 16.0
+
+    // Drag coalesces multiple steps into a single undo entry
+    editor.drag("tokens.backdrop.blur", .Number(30.0)) catch { _ => { assert false } }
+    editor.drag("tokens.backdrop.blur", .Number(20.0)) catch { _ => { assert false } }
+    editor.drag("tokens.backdrop.blur", .Number(12.0)) catch { _ => { assert false } }
+    editor.end_drag()
+    assert editor.current().surfaces.backdrop_blur == 12.0
+
+    // Export diff to TOML and parse back
+    let exported = editor.export_diff()
+    let parsed_ov = parse_overrides(exported) catch { _ => { assert false; return } }
+    assert parsed_ov.base == "customnovax"
+    assert parsed_ov.tokens.len() == 2u64
+    let re_resolved = resolve_theme(doc, parsed_ov.tokens, DisplayConstraints {})
+    assert re_resolved.radii.cover == 16.0
+    assert re_resolved.surfaces.backdrop_blur == 12.0
+
+    // Single undo reverts entire drag
+    assert editor.undo()
+    assert editor.current().surfaces.backdrop_blur == 60.0
+    assert editor.current().radii.cover == 16.0
+    assert editor.can_redo()
+
+    // Redo restores drag result
+    assert editor.redo()
+    assert editor.current().surfaces.backdrop_blur == 12.0
+
+    // One-click reset to theme defaults is undoable
+    editor.reset_to_theme()
+    assert editor.current().radii.cover == 10.0
+    assert editor.current().surfaces.backdrop_blur == 60.0
+    assert editor.overrides().len() == 0u64
+
+    assert editor.undo()
+    assert editor.current().radii.cover == 16.0
+    assert editor.current().surfaces.backdrop_blur == 12.0
+}
+
+test "responsive layout solver covers all 4 breakpoints and exact 3:4 covers" {
+    let desktop_doc = builtin_theme(.Desktop) catch { _ => { assert false; return } }
+    let desktop = resolve_theme(desktop_doc, TokenSet.new(), DisplayConstraints {})
+
+    // 1. Compact (<900): rail sidebar, optional dedicated details
+    let compact_closed = solve_layout(desktop, Viewport { width: 800.0, height: 600.0 }, PaneState {})
+    assert compact_closed.breakpoint == .Compact
+    assert compact_closed.sidebar == .Rail
+    assert compact_closed.details == .Hidden
+    assert compact_closed.cols >= 1u64
+    assert compact_closed.card_width * 4.0 == compact_closed.card_height * 3.0
+
+    let compact_open = solve_layout(desktop, Viewport { width: 800.0, height: 600.0 }, PaneState { details_open: true })
+    assert compact_open.details == .Dedicated
+    assert compact_open.reading_width <= desktop.layout.reading_width
+
+    // 2. Medium (900..1439): collapsible sidebar, optional details pane
+    let medium_closed = solve_layout(desktop, Viewport { width: 1280.0, height: 720.0 }, PaneState {})
+    assert medium_closed.breakpoint == .Medium
+    assert medium_closed.sidebar == .Rail
+    assert medium_closed.details == .Hidden
+
+    let medium_open = solve_layout(desktop, Viewport { width: 1280.0, height: 720.0 }, PaneState { sidebar_open: true, details_open: true })
+    assert medium_open.sidebar == .Expanded
+    assert medium_open.details == .Pane
+    assert medium_open.card_width * 4.0 == medium_open.card_height * 3.0
+
+    // 3. Wide (1440..2099): persistent explorer + grid + details (2560x1440 @ 150% DPI -> 1706x960)
+    let vp_2k_150 = Viewport.from_physical(2560u32, 1440u32, 1.5)
+    let wide = solve_layout(desktop, vp_2k_150, PaneState {})
+    assert wide.breakpoint == .Wide
+    assert wide.sidebar == .Expanded
+    assert wide.details == .Pane
+    assert wide.cols >= 4u64
+    assert wide.card_width * 4.0 == wide.card_height * 3.0
+
+    // 4. UltraWide (>=2100): expanded grid, bounded reading width (2560x1440 @ 100% DPI)
+    let ultrawide = solve_layout(desktop, Viewport.from_physical(2560u32, 1440u32, 1.0), PaneState {})
+    assert ultrawide.breakpoint == .UltraWide
+    assert ultrawide.sidebar == .Expanded
+    assert ultrawide.details == .Pane
+    assert ultrawide.cols > wide.cols
+    assert ultrawide.reading_width <= desktop.layout.reading_width
+    assert ultrawide.card_width * 4.0 == ultrawide.card_height * 3.0
+
+    // 5. Fullscreen (Aniki ReMake): nominal 2x9 adapting to narrow and wide viewports
+    let fs_doc = builtin_theme(.Fullscreen) catch { _ => { assert false; return } }
+    let fs = resolve_theme(fs_doc, TokenSet.new(), DisplayConstraints {})
+    let fs_2k = solve_layout(fs, Viewport { width: 2560.0, height: 1440.0 }, PaneState {})
+    assert fs_2k.sidebar == .None
+    assert fs_2k.rows == 2u64
+    assert fs_2k.cols >= 9u64
+    assert fs_2k.card_width * 4.0 == fs_2k.card_height * 3.0
+
+    let fs_narrow = solve_layout(fs, Viewport { width: 800.0, height: 600.0 }, PaneState {})
+    assert fs_narrow.cols < 9u64
+    assert fs_narrow.cols >= 1u64
+    assert fs_narrow.card_width * 4.0 == fs_narrow.card_height * 3.0
+}
+
+test "section_from_name normalizes case dashes and underscores" {
+    assert section_from_name("HLTB") == .Some(.Hltb)
+    assert section_from_name("hltb") == .Some(.Hltb)
+    assert section_from_name("success-story") == .Some(.SuccessStory)
+    assert section_from_name("success_story") == .Some(.SuccessStory)
+    assert section_from_name("SteamScreenshots") == .Some(.SteamScreenshots)
+    assert section_from_name("steam_screenshots") == .Some(.SteamScreenshots)
+    assert section_from_name("unknown_slot") == .None
+}

@@ -1,0 +1,763 @@
+/// Virtualized grid, list, and horizontal-strip navigator that preserves selected game `id`,
+/// logical scroll anchor, and focus zone across live viewport resizes, breakpoint changes,
+/// and DPI switches.
+namespace playcaddy.navigation
+
+/// Slice of items that need to be rendered for the current virtualized scroll position.
+@derive(Copy, Eq, Show)
+pub struct VisibleRange {
+    pub start_index: u64,
+    pub end_index: u64,
+    pub overscan_start: u64,
+    pub overscan_end: u64,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub total_lines: u64,
+}
+
+/// Pure event summary returned by `NavigatorState.dispatch`.
+@derive(Copy, Eq, Show)
+pub struct NavigationOutcome {
+    pub moved_selection: bool = false,
+    pub changed_zone: bool = false,
+    pub activated_game_id: Option<i64> = .None,
+    pub context_game_id: Option<i64> = .None,
+    pub toggled_favorite_id: Option<i64> = .None,
+    pub toggled_activity: bool = false,
+    pub toggled_sidebar: bool = false,
+    pub toggled_details: bool = false,
+    pub toggled_fullscreen: bool = false,
+    pub requested_back: bool = false,
+    pub requested_guide: bool = false,
+}
+
+pub struct NavigatorState {
+    pub zone: FocusZone,
+    pub collection_layout: CollectionLayout,
+    pub item_ids: Vec<i64>,
+    pub selected_id: Option<i64>,
+    pub selected_index: u64,
+    /// Primary scroll offset in logical points (vertical for Grid/List, horizontal for HorizontalStrip).
+    pub scroll_offset_px: f32,
+    /// Authoritative top-left visible game `id` used to re-anchor scroll after resize/DPI changes.
+    pub scroll_anchor_id: Option<i64>,
+    /// Fractional progress `[0.0, 1.0)` within the anchor line.
+    pub scroll_anchor_fraction: f32,
+    pub sidebar_index: u64,
+    pub sidebar_count: u64,
+    pub toolbar_index: u64,
+    pub toolbar_count: u64,
+    pub details_scroll_px: f32,
+    pub activity_open: bool,
+    pub layout: playcaddy.theme_engine.LayoutSolution,
+}
+
+const LIST_ROW_BASE_HEIGHT: f32 = 48.0
+const DETAILS_SCROLL_STEP: f32 = 96.0
+
+pub fn NavigatorState.new(
+    theme: playcaddy.theme_engine.ResolvedTheme,
+    viewport: playcaddy.theme_engine.Viewport,
+    panes: playcaddy.theme_engine.PaneState,
+    move item_ids: Vec<i64>,
+) -> NavigatorState {
+    let sol = playcaddy.theme_engine.solve_layout(theme, viewport, panes)
+    let mode = default_collection_layout(theme.meta.mode)
+    let sel_id: Option<i64> = if !item_ids.is_empty() { .Some(item_ids[0]) } else { .None }
+    let start_zone = reconcile_zone(.Grid, sol, false)
+    NavigatorState {
+        zone: start_zone,
+        collection_layout: mode,
+        item_ids: move item_ids,
+        selected_id: sel_id,
+        selected_index: 0u64,
+        scroll_offset_px: 0.0,
+        scroll_anchor_id: sel_id,
+        scroll_anchor_fraction: 0.0,
+        sidebar_index: 0u64,
+        sidebar_count: 6u64,
+        toolbar_index: 0u64,
+        toolbar_count: 5u64,
+        details_scroll_px: 0.0,
+        activity_open: false,
+        layout: sol,
+    }
+}
+
+/// Number of items per primary scroll line (columns in Grid, 1 in List, rows in HorizontalStrip).
+pub fn NavigatorState.cross_count(nav: NavigatorState) -> u64 {
+    cross_count_for(nav.collection_layout, nav.layout)
+}
+
+/// Primary-axis stride per line in logical points.
+pub fn NavigatorState.line_pitch(nav: NavigatorState) -> f32 {
+    line_pitch_for(nav.collection_layout, nav.layout)
+}
+
+/// Primary-axis visible extent in logical points.
+pub fn NavigatorState.viewport_extent(nav: NavigatorState) -> f32 {
+    viewport_extent_for(nav.collection_layout, nav.layout)
+}
+
+priv fn cross_count_for(mode: CollectionLayout, sol: playcaddy.theme_engine.LayoutSolution) -> u64 {
+    match mode {
+        .Grid => if sol.cols > 0u64 { sol.cols } else { 1u64 },
+        .List => 1u64,
+        .HorizontalStrip => if sol.rows > 0u64 { sol.rows } else { 1u64 },
+    }
+}
+
+priv fn line_pitch_for(mode: CollectionLayout, sol: playcaddy.theme_engine.LayoutSolution) -> f32 {
+    let raw = match mode {
+        .Grid => sol.row_pitch,
+        .List => LIST_ROW_BASE_HEIGHT + sol.gap,
+        .HorizontalStrip => sol.card_width + sol.gap,
+    }
+    if std.f32.is_finite(raw) && raw > 1.0 { raw } else { 1.0 }
+}
+
+priv fn viewport_extent_for(mode: CollectionLayout, sol: playcaddy.theme_engine.LayoutSolution) -> f32 {
+    let raw = match mode {
+        .Grid | .List => sol.grid_height - sol.grid_padding * 2.0,
+        .HorizontalStrip => sol.grid_width - sol.grid_padding * 2.0,
+    }
+    if std.f32.is_finite(raw) && raw > 1.0 { raw } else { 1.0 }
+}
+
+priv fn total_lines_for(item_count: u64, cross: u64) -> u64 {
+    if item_count == 0u64 {
+        return 0u64
+    }
+    (item_count + cross - 1u64) / cross
+}
+
+priv fn max_scroll_for(item_count: u64, mode: CollectionLayout, sol: playcaddy.theme_engine.LayoutSolution) -> f32 {
+    let cross = cross_count_for(mode, sol)
+    let lines = total_lines_for(item_count, cross)
+    let pitch = line_pitch_for(mode, sol)
+    let extent = viewport_extent_for(mode, sol)
+    let content = lines.to_f32() * pitch
+    if content > extent { content - extent } else { 0.0 }
+}
+
+priv fn find_item_index(ids: Vec<i64>, target: i64) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_index_visible(
+    index: u64,
+    scroll_px: f32,
+    mode: CollectionLayout,
+    sol: playcaddy.theme_engine.LayoutSolution,
+) -> bool {
+    let cross = cross_count_for(mode, sol)
+    let pitch = line_pitch_for(mode, sol)
+    let extent = viewport_extent_for(mode, sol)
+    let line = index / cross
+    let top = line.to_f32() * pitch
+    let bottom = top + pitch
+    bottom > scroll_px && top < scroll_px + extent
+}
+
+/// Switches between `Grid`, `List`, and `HorizontalStrip`, keeping selection and scroll anchored.
+pub fn NavigatorState.set_collection_layout(mut nav: NavigatorState, mode: CollectionLayout) {
+    if nav.collection_layout == mode {
+        return
+    }
+    let was_visible = !nav.item_ids.is_empty() && is_index_visible(nav.selected_index, nav.scroll_offset_px, nav.collection_layout, nav.layout)
+    nav.collection_layout = mode
+    nav.reanchor_scroll(was_visible)
+}
+
+/// Updates the item ID list (e.g. after filtering or sorting), preserving `selected_id` when present.
+pub fn NavigatorState.set_items(mut nav: NavigatorState, move ids: Vec<i64>) {
+    nav.item_ids = move ids
+    if nav.item_ids.is_empty() {
+        nav.selected_id = .None
+        nav.selected_index = 0u64
+        nav.scroll_offset_px = 0.0
+        nav.scroll_anchor_id = .None
+        nav.scroll_anchor_fraction = 0.0
+        return
+    }
+    if nav.selected_id is .Some(sid) {
+        if find_item_index(nav.item_ids, sid) is .Some(idx) {
+            nav.selected_index = idx
+        } else {
+            let clamped = if nav.selected_index < nav.item_ids.len() {
+                nav.selected_index
+            } else {
+                nav.item_ids.len() - 1u64
+            }
+            nav.selected_index = clamped
+            nav.selected_id = .Some(nav.item_ids[clamped])
+        }
+    } else {
+        nav.selected_index = 0u64
+        nav.selected_id = .Some(nav.item_ids[0])
+    }
+    nav.reanchor_scroll(true)
+}
+
+/// Recomputes layout from the live viewport (never stale columns!) and preserves:
+/// - selected game `id`
+/// - logical scroll anchor (`scroll_anchor_id` + fractional line offset)
+/// - valid focus zone across breakpoint / DPI / mode changes
+pub fn NavigatorState.relayout(
+    mut nav: NavigatorState,
+    theme: playcaddy.theme_engine.ResolvedTheme,
+    viewport: playcaddy.theme_engine.Viewport,
+    panes: playcaddy.theme_engine.PaneState,
+) {
+    let was_visible = !nav.item_ids.is_empty() && is_index_visible(nav.selected_index, nav.scroll_offset_px, nav.collection_layout, nav.layout)
+    let next_layout = playcaddy.theme_engine.solve_layout(theme, viewport, panes)
+    nav.layout = next_layout
+    if nav.selected_id is .Some(sid) {
+        if find_item_index(nav.item_ids, sid) is .Some(idx) {
+            nav.selected_index = idx
+        }
+    }
+    nav.reanchor_scroll(was_visible)
+    nav.zone = reconcile_zone(nav.zone, nav.layout, nav.activity_open)
+}
+
+/// Selects a specific game by its authoritative `id` and scrolls it into view.
+pub fn NavigatorState.select_id(mut nav: NavigatorState, game_id: i64) -> bool {
+    let .Some(idx) = find_item_index(nav.item_ids, game_id) else { return false }
+    nav.selected_index = idx
+    nav.selected_id = .Some(game_id)
+    nav.ensure_selected_visible()
+    true
+}
+
+/// Selects a specific index in `item_ids` and scrolls it into view.
+pub fn NavigatorState.select_index(mut nav: NavigatorState, idx: u64) -> bool {
+    if nav.item_ids.is_empty() {
+        return false
+    }
+    let clamped = if idx < nav.item_ids.len() { idx } else { nav.item_ids.len() - 1u64 }
+    let changed = nav.selected_index != clamped || nav.selected_id != .Some(nav.item_ids[clamped])
+    nav.selected_index = clamped
+    nav.selected_id = .Some(nav.item_ids[clamped])
+    nav.ensure_selected_visible()
+    changed
+}
+
+/// Sets scroll position directly (e.g. mouse wheel or scrollbar drag) and updates the logical anchor.
+pub fn NavigatorState.set_scroll_px(mut nav: NavigatorState, px: f32) {
+    let max_s = max_scroll_for(nav.item_ids.len(), nav.collection_layout, nav.layout)
+    let clamped = if std.f32.is_finite(px) {
+        std.f32.max(0.0, std.f32.min(px, max_s))
+    } else {
+        0.0
+    }
+    nav.scroll_offset_px = clamped
+    nav.capture_scroll_anchor()
+}
+
+/// Computes the virtualized item slice `[start_index, end_index)` plus overscan lines.
+pub fn NavigatorState.visible_range(nav: NavigatorState, overscan_lines: u64) -> VisibleRange {
+    let count = nav.item_ids.len()
+    if count == 0u64 {
+        return VisibleRange {
+            start_index: 0u64,
+            end_index: 0u64,
+            overscan_start: 0u64,
+            overscan_end: 0u64,
+            start_line: 0u64,
+            end_line: 0u64,
+            total_lines: 0u64,
+        }
+    }
+    let cross = nav.cross_count()
+    let pitch = nav.line_pitch()
+    let extent = nav.viewport_extent()
+    let total_lines = total_lines_for(count, cross)
+
+    let first_line = (nav.scroll_offset_px / pitch).to_u64()
+    let start_line = if first_line < total_lines { first_line } else { total_lines - 1u64 }
+    let bottom_px = nav.scroll_offset_px + extent
+    let raw_end = ((bottom_px + pitch - 0.001) / pitch).to_u64()
+    let end_line = if raw_end <= start_line {
+        if start_line + 1u64 <= total_lines { start_line + 1u64 } else { total_lines }
+    } else if raw_end > total_lines {
+        total_lines
+    } else {
+        raw_end
+    }
+
+    let os_start_line = if start_line > overscan_lines { start_line - overscan_lines } else { 0u64 }
+    let os_end_line = if end_line + overscan_lines < total_lines { end_line + overscan_lines } else { total_lines }
+
+    let start_index = start_line * cross
+    let raw_end_idx = end_line * cross
+    let end_index = if raw_end_idx < count { raw_end_idx } else { count }
+    let overscan_start = os_start_line * cross
+    let raw_os_end = os_end_line * cross
+    let overscan_end = if raw_os_end < count { raw_os_end } else { count }
+
+    VisibleRange {
+        start_index: start_index,
+        end_index: end_index,
+        overscan_start: overscan_start,
+        overscan_end: overscan_end,
+        start_line: start_line,
+        end_line: end_line,
+        total_lines: total_lines,
+    }
+}
+
+/// Dispatches a keyboard or gamepad `NavigationAction` against the spatial focus graph.
+pub fn NavigatorState.dispatch(mut nav: NavigatorState, action: NavigationAction) -> NavigationOutcome {
+    let out = NavigationOutcome {}
+    match action {
+        .None => {}
+        .NextZone => {
+            let nz = next_zone(nav.zone, nav.layout, nav.activity_open)
+            if nz != nav.zone {
+                nav.zone = nz
+                out.changed_zone = true
+            }
+        }
+        .PrevZone => {
+            let pz = prev_zone(nav.zone, nav.layout, nav.activity_open)
+            if pz != nav.zone {
+                nav.zone = pz
+                out.changed_zone = true
+            }
+        }
+        .Focus { zone } => {
+            if zone_reachable(zone, nav.layout, nav.activity_open) && zone != nav.zone {
+                nav.zone = zone
+                out.changed_zone = true
+            }
+        }
+        .ToggleActivityDrawer => {
+            nav.activity_open = !nav.activity_open
+            out.toggled_activity = true
+            if nav.activity_open {
+                nav.zone = .ActivityDrawer
+                out.changed_zone = true
+            } else {
+                let nz = reconcile_zone(nav.zone, nav.layout, nav.activity_open)
+                if nz != nav.zone {
+                    nav.zone = nz
+                    out.changed_zone = true
+                }
+            }
+        }
+        .ToggleSidebar => { out.toggled_sidebar = true }
+        .ToggleDetails => { out.toggled_details = true }
+        .ToggleFullscreen => { out.toggled_fullscreen = true }
+        .Guide => { out.requested_guide = true }
+        .Activate => {
+            if nav.zone == .Grid || nav.zone == .Details {
+                out.activated_game_id = nav.selected_id
+            }
+        }
+        .ContextMenu => {
+            if nav.zone == .Grid || nav.zone == .Details {
+                out.context_game_id = nav.selected_id
+            }
+        }
+        .ToggleFavorite => {
+            out.toggled_favorite_id = nav.selected_id
+        }
+        .Back => {
+            if nav.zone == .ActivityDrawer && nav.activity_open {
+                nav.activity_open = false
+                nav.zone = reconcile_zone(.Grid, nav.layout, false)
+                out.toggled_activity = true
+                out.changed_zone = true
+            } else if nav.zone != .Grid && zone_reachable(.Grid, nav.layout, nav.activity_open) {
+                nav.zone = .Grid
+                out.changed_zone = true
+            } else {
+                out.requested_back = true
+            }
+        }
+        .ShoulderPrev => {
+            if nav.sidebar_count > 0u64 {
+                nav.sidebar_index = (nav.sidebar_index + nav.sidebar_count - 1u64) % nav.sidebar_count
+            }
+        }
+        .ShoulderNext => {
+            if nav.sidebar_count > 0u64 {
+                nav.sidebar_index = (nav.sidebar_index + 1u64) % nav.sidebar_count
+            }
+        }
+        .Home => {
+            if nav.zone == .Grid && !nav.item_ids.is_empty() {
+                out.moved_selection = nav.select_index(0u64)
+            } else if nav.zone == .Details {
+                nav.details_scroll_px = 0.0
+            }
+        }
+        .End => {
+            if nav.zone == .Grid && !nav.item_ids.is_empty() {
+                out.moved_selection = nav.select_index(nav.item_ids.len() - 1u64)
+            }
+        }
+        .PageUp => {
+            if nav.zone == .Grid {
+                out.moved_selection = nav.move_page(-1i64)
+            } else if nav.zone == .Details {
+                nav.details_scroll_px = std.f32.max(0.0, nav.details_scroll_px - DETAILS_SCROLL_STEP * 3.0)
+            }
+        }
+        .PageDown => {
+            if nav.zone == .Grid {
+                out.moved_selection = nav.move_page(1i64)
+            } else if nav.zone == .Details {
+                nav.details_scroll_px += DETAILS_SCROLL_STEP * 3.0
+            }
+        }
+        .Move { dir } => {
+            nav.move_in_zone(dir, mut out)
+        }
+    }
+    out
+}
+
+priv fn NavigatorState.move_in_zone(mut nav: NavigatorState, dir: Direction, mut out: NavigationOutcome) {
+    match nav.zone {
+        .Grid => { nav.move_in_collection(dir, mut out) }
+        .Sidebar => {
+            match dir {
+                .Up => {
+                    if nav.sidebar_index > 0u64 {
+                        nav.sidebar_index -= 1u64
+                    } else {
+                        nav.zone = .Toolbar
+                        out.changed_zone = true
+                    }
+                }
+                .Down => {
+                    if nav.sidebar_index + 1u64 < nav.sidebar_count {
+                        nav.sidebar_index += 1u64
+                    }
+                }
+                .Right => {
+                    if zone_reachable(.Grid, nav.layout, nav.activity_open) {
+                        nav.zone = .Grid
+                        out.changed_zone = true
+                    } else if zone_reachable(.Details, nav.layout, nav.activity_open) {
+                        nav.zone = .Details
+                        out.changed_zone = true
+                    }
+                }
+                .Left => {}
+            }
+        }
+        .Toolbar => {
+            match dir {
+                .Left => {
+                    if nav.toolbar_index > 0u64 {
+                        nav.toolbar_index -= 1u64
+                    }
+                }
+                .Right => {
+                    if nav.toolbar_index + 1u64 < nav.toolbar_count {
+                        nav.toolbar_index += 1u64
+                    }
+                }
+                .Down => {
+                    let target: FocusZone = if zone_reachable(.Grid, nav.layout, nav.activity_open) {
+                        .Grid
+                    } else if zone_reachable(.Details, nav.layout, nav.activity_open) {
+                        .Details
+                    } else {
+                        .Toolbar
+                    }
+                    if target != nav.zone {
+                        nav.zone = target
+                        out.changed_zone = true
+                    }
+                }
+                .Up => {}
+            }
+        }
+        .Details => {
+            match dir {
+                .Up => {
+                    if nav.details_scroll_px > 0.0 {
+                        nav.details_scroll_px = std.f32.max(0.0, nav.details_scroll_px - DETAILS_SCROLL_STEP)
+                    } else {
+                        nav.zone = .Toolbar
+                        out.changed_zone = true
+                    }
+                }
+                .Down => {
+                    nav.details_scroll_px += DETAILS_SCROLL_STEP
+                }
+                .Left => {
+                    if zone_reachable(.Grid, nav.layout, nav.activity_open) {
+                        nav.zone = .Grid
+                        out.changed_zone = true
+                    } else if zone_reachable(.Sidebar, nav.layout, nav.activity_open) {
+                        nav.zone = .Sidebar
+                        out.changed_zone = true
+                    }
+                }
+                .Right => {
+                    if nav.activity_open {
+                        nav.zone = .ActivityDrawer
+                        out.changed_zone = true
+                    }
+                }
+            }
+        }
+        .ActivityDrawer => {
+            match dir {
+                .Left => {
+                    let target: FocusZone = if zone_reachable(.Details, nav.layout, nav.activity_open) {
+                        .Details
+                    } else if zone_reachable(.Grid, nav.layout, nav.activity_open) {
+                        .Grid
+                    } else {
+                        .Toolbar
+                    }
+                    if target != nav.zone {
+                        nav.zone = target
+                        out.changed_zone = true
+                    }
+                }
+                .Up | .Down | .Right => {}
+            }
+        }
+    }
+}
+
+priv fn NavigatorState.move_in_collection(mut nav: NavigatorState, dir: Direction, mut out: NavigationOutcome) {
+    let count = nav.item_ids.len()
+    if count == 0u64 {
+        if dir == .Left && zone_reachable(.Sidebar, nav.layout, nav.activity_open) {
+            nav.zone = .Sidebar
+            out.changed_zone = true
+        } else if dir == .Up {
+            nav.zone = .Toolbar
+            out.changed_zone = true
+        } else if dir == .Right && zone_reachable(.Details, nav.layout, nav.activity_open) {
+            nav.zone = .Details
+            out.changed_zone = true
+        }
+        return
+    }
+
+    match nav.collection_layout {
+        .Grid => {
+            let cols = nav.cross_count()
+            let cur = nav.selected_index
+            let col = cur % cols
+            let row = cur / cols
+            match dir {
+                .Left => {
+                    if col == 0u64 {
+                        if zone_reachable(.Sidebar, nav.layout, nav.activity_open) {
+                            nav.zone = .Sidebar
+                            out.changed_zone = true
+                        }
+                    } else {
+                        out.moved_selection = nav.select_index(cur - 1u64)
+                    }
+                }
+                .Right => {
+                    let at_row_end = (col + 1u64 == cols) || (cur + 1u64 == count)
+                    if at_row_end {
+                        if nav.layout.details is .Pane {
+                            nav.zone = .Details
+                            out.changed_zone = true
+                        }
+                    } else {
+                        out.moved_selection = nav.select_index(cur + 1u64)
+                    }
+                }
+                .Up => {
+                    if row == 0u64 {
+                        nav.zone = .Toolbar
+                        out.changed_zone = true
+                    } else {
+                        out.moved_selection = nav.select_index(cur - cols)
+                    }
+                }
+                .Down => {
+                    if cur + cols < count {
+                        out.moved_selection = nav.select_index(cur + cols)
+                    } else {
+                        let last_row = (count - 1u64) / cols
+                        if row < last_row {
+                            out.moved_selection = nav.select_index(count - 1u64)
+                        }
+                    }
+                }
+            }
+        }
+        .List => {
+            let cur = nav.selected_index
+            match dir {
+                .Up => {
+                    if cur == 0u64 {
+                        nav.zone = .Toolbar
+                        out.changed_zone = true
+                    } else {
+                        out.moved_selection = nav.select_index(cur - 1u64)
+                    }
+                }
+                .Down => {
+                    if cur + 1u64 < count {
+                        out.moved_selection = nav.select_index(cur + 1u64)
+                    }
+                }
+                .Left => {
+                    if zone_reachable(.Sidebar, nav.layout, nav.activity_open) {
+                        nav.zone = .Sidebar
+                        out.changed_zone = true
+                    }
+                }
+                .Right => {
+                    if nav.layout.details is .Pane {
+                        nav.zone = .Details
+                        out.changed_zone = true
+                    }
+                }
+            }
+        }
+        .HorizontalStrip => {
+            let rows = nav.cross_count()
+            let cur = nav.selected_index
+            let row = cur % rows
+            let col = cur / rows
+            match dir {
+                .Up => {
+                    if row == 0u64 {
+                        nav.zone = .Toolbar
+                        out.changed_zone = true
+                    } else {
+                        out.moved_selection = nav.select_index(cur - 1u64)
+                    }
+                }
+                .Down => {
+                    if row + 1u64 < rows && cur + 1u64 < count {
+                        out.moved_selection = nav.select_index(cur + 1u64)
+                    }
+                }
+                .Left => {
+                    if col > 0u64 {
+                        out.moved_selection = nav.select_index(cur - rows)
+                    } else if zone_reachable(.Sidebar, nav.layout, nav.activity_open) {
+                        nav.zone = .Sidebar
+                        out.changed_zone = true
+                    }
+                }
+                .Right => {
+                    if cur + rows < count {
+                        out.moved_selection = nav.select_index(cur + rows)
+                    } else {
+                        let last_col = (count - 1u64) / rows
+                        if col < last_col {
+                            out.moved_selection = nav.select_index(count - 1u64)
+                        } else if nav.layout.details is .Pane {
+                            nav.zone = .Details
+                            out.changed_zone = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn NavigatorState.move_page(mut nav: NavigatorState, delta_pages: i64) -> bool {
+    let count = nav.item_ids.len()
+    if count == 0u64 {
+        return false
+    }
+    let cross = nav.cross_count()
+    let pitch = nav.line_pitch()
+    let extent = nav.viewport_extent()
+    let page_lines = (extent / pitch).to_u64()
+    let step_lines = if page_lines > 0u64 { page_lines } else { 1u64 }
+    let step_items = step_lines * cross
+    if delta_pages < 0i64 {
+        let target = if nav.selected_index > step_items { nav.selected_index - step_items } else { 0u64 }
+        return nav.select_index(target)
+    }
+    let target = if nav.selected_index + step_items < count {
+        nav.selected_index + step_items
+    } else {
+        count - 1u64
+    }
+    nav.select_index(target)
+}
+
+priv fn NavigatorState.ensure_selected_visible(mut nav: NavigatorState) {
+    if nav.item_ids.is_empty() {
+        nav.scroll_offset_px = 0.0
+        nav.scroll_anchor_id = .None
+        nav.scroll_anchor_fraction = 0.0
+        return
+    }
+    let cross = nav.cross_count()
+    let pitch = nav.line_pitch()
+    let extent = nav.viewport_extent()
+    let line = nav.selected_index / cross
+    let item_start = line.to_f32() * pitch
+    let item_end = item_start + pitch
+    if item_start < nav.scroll_offset_px {
+        nav.scroll_offset_px = item_start
+    } else if item_end > nav.scroll_offset_px + extent {
+        nav.scroll_offset_px = std.f32.max(0.0, item_end - extent)
+    }
+    let max_s = max_scroll_for(nav.item_ids.len(), nav.collection_layout, nav.layout)
+    nav.scroll_offset_px = std.f32.max(0.0, std.f32.min(nav.scroll_offset_px, max_s))
+    nav.capture_scroll_anchor()
+}
+
+priv fn NavigatorState.reanchor_scroll(mut nav: NavigatorState, keep_selected_visible: bool) {
+    if nav.item_ids.is_empty() {
+        nav.scroll_offset_px = 0.0
+        nav.scroll_anchor_id = .None
+        nav.scroll_anchor_fraction = 0.0
+        return
+    }
+    let cross = nav.cross_count()
+    let pitch = nav.line_pitch()
+    let max_s = max_scroll_for(nav.item_ids.len(), nav.collection_layout, nav.layout)
+    if nav.scroll_anchor_id is .Some(aid) {
+        if find_item_index(nav.item_ids, aid) is .Some(anchor_idx) {
+            let line = anchor_idx / cross
+            let frac = std.f32.max(0.0, std.f32.min(nav.scroll_anchor_fraction, 0.999))
+            nav.scroll_offset_px = std.f32.max(0.0, std.f32.min((line.to_f32() + frac) * pitch, max_s))
+        } else {
+            nav.scroll_offset_px = std.f32.max(0.0, std.f32.min(nav.scroll_offset_px, max_s))
+        }
+    } else {
+        nav.scroll_offset_px = std.f32.max(0.0, std.f32.min(nav.scroll_offset_px, max_s))
+    }
+    if keep_selected_visible {
+        nav.ensure_selected_visible()
+    } else {
+        nav.capture_scroll_anchor()
+    }
+}
+
+priv fn NavigatorState.capture_scroll_anchor(mut nav: NavigatorState) {
+    if nav.item_ids.is_empty() {
+        nav.scroll_anchor_id = .None
+        nav.scroll_anchor_fraction = 0.0
+        return
+    }
+    let cross = nav.cross_count()
+    let pitch = nav.line_pitch()
+    let line_f = nav.scroll_offset_px / pitch
+    let line = line_f.to_u64()
+    let anchor_idx = line * cross
+    let clamped = if anchor_idx < nav.item_ids.len() { anchor_idx } else { nav.item_ids.len() - 1u64 }
+    nav.scroll_anchor_id = .Some(nav.item_ids[clamped])
+    nav.scroll_anchor_fraction = std.f32.max(0.0, std.f32.min(line_f - line.to_f32(), 0.999))
+}

@@ -1,0 +1,242 @@
+/// The one responsive layout solver. Navigation and drawing both call it with the live viewport, so
+/// they can never disagree about the column count.
+namespace playcaddy.theme_engine
+
+/// Logical size (physical pixels divided by the monitor's scale).
+@derive(Copy, Eq)
+pub struct Viewport {
+    pub width: f32,
+    pub height: f32,
+}
+
+/// A window of `width_px` by `height_px` on a monitor scaled by `scale` (1.5 is 150%, 144 DPI).
+pub fn Viewport.from_physical(width_px: u32, height_px: u32, scale: f32) -> Viewport {
+    let s = if std.f32.is_finite(scale) && scale > 0.0 { scale } else { 1.0 }
+    Viewport { width: width_px.to_f32() / s, height: height_px.to_f32() / s }
+}
+
+/// What the user has opened. It matters only where a breakpoint makes a pane optional.
+@derive(Copy, Eq)
+pub struct PaneState {
+    pub sidebar_open: bool = false,
+    pub details_open: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum SidebarMode {
+    /// Fullscreen: controller-first, no explorer.
+    None,
+    /// A narrow strip of icons.
+    Rail,
+    Expanded,
+}
+
+@derive(Copy, Eq)
+pub enum DetailsMode {
+    Hidden,
+    /// Beside the grid.
+    Pane,
+    /// Replaces the grid.
+    Dedicated,
+}
+
+@derive(Copy, Eq)
+pub struct LayoutSolution {
+    pub breakpoint: playcaddy.model.ViewportBreakpoint,
+    pub sidebar: SidebarMode,
+    pub sidebar_width: f32,
+    pub details: DetailsMode,
+    pub details_width: f32,
+    pub toolbar_height: f32,
+    /// The grid's column, still solved while a dedicated details view covers it.
+    pub grid_width: f32,
+    pub grid_height: f32,
+    /// Space around the grid's edge.
+    pub grid_padding: f32,
+    pub cols: u64,
+    /// Whole rows that fit; never 0.
+    pub rows: u64,
+    pub gap: f32,
+    /// Exactly 3:4 in whole points: a multiple of 3 by the same multiple of 4.
+    pub card_width: f32,
+    pub card_height: f32,
+    /// Top of one row to the top of the next, including any subtitle.
+    pub row_pitch: f32,
+    /// Longest comfortable line of text in the details view.
+    pub reading_width: f32,
+}
+
+/// `value` held between the two bounds, as CSS `clamp()`: the lower bound wins when they cross.
+pub fn fluid(lo: f32, value: f32, hi: f32) -> f32 {
+    std.f32.max(lo, std.f32.min(value, hi))
+}
+
+/// 2560 physical pixels at 150%: the width where covers have their reference size.
+pub const REFERENCE_VIEWPORT_WIDTH: f32 = 1706.0
+
+const RAIL_WIDTH: f32 = 56.0
+
+pub fn solve_layout(theme: ResolvedTheme, viewport: Viewport, panes: PaneState) -> LayoutSolution {
+    let vw = positive(viewport.width)
+    let vh = positive(viewport.height)
+    let breakpoint = playcaddy.model.breakpoint_for_width(vw.to_u32())
+    if theme.meta.mode == .Fullscreen {
+        return solve_fullscreen(theme, vw, vh, breakpoint, panes)
+    }
+    let sidebar = desktop_sidebar(breakpoint, panes)
+    let sidebar_width = if sidebar is .Expanded {
+        fluid(120.0, theme.layout.sidebar_width, vw * 0.22)
+    } else {
+        std.f32.min(RAIL_WIDTH, vw * 0.2)
+    }
+    let details = desktop_details(breakpoint, panes)
+    let beside = vw - sidebar_width
+    let details_width = match details {
+        .Hidden => 0.0,
+        .Pane => fluid(280.0, theme.layout.details_width, vw * 0.36),
+        .Dedicated => beside,
+    }
+    let grid_width = if details is .Pane { beside - details_width } else { beside }
+    let toolbar_height = std.f32.min(theme.layout.toolbar_height, vh * 0.3)
+    let grid_height = vh - toolbar_height
+    let padding = std.f32.min(theme.spacing.lg, grid_width * 0.05)
+    let inner = grid_width - padding * 2.0
+    let gap = std.f32.min(theme.layout.grid_gap, inner * 0.1)
+
+    let cover = theme.cover
+    let wanted = fluid(cover.min_width, cover.reference_width * vw / REFERENCE_VIEWPORT_WIDTH, cover.max_width)
+    // Past the reference, extra width buys more columns rather than ever larger covers.
+    let target = std.f32.min(wanted, std.f32.max(cover.reference_width, cover.min_width))
+    let cols = whole_fit(inner, target, gap)
+    let card_width = cover_width(share(inner, cols, gap), cover.max_width)
+    let card_height = card_width / 3.0 * 4.0
+    let pitch = card_height + gap + subtitle_height(theme)
+    LayoutSolution {
+        breakpoint: breakpoint,
+        sidebar: sidebar,
+        sidebar_width: sidebar_width,
+        details: details,
+        details_width: details_width,
+        toolbar_height: toolbar_height,
+        grid_width: grid_width,
+        grid_height: grid_height,
+        grid_padding: padding,
+        cols: cols,
+        rows: whole_fit(grid_height - padding * 2.0, pitch - gap, gap),
+        gap: gap,
+        card_width: card_width,
+        card_height: card_height,
+        row_pitch: pitch,
+        reading_width: reading_width(theme, details_width),
+    }
+}
+
+/// `<900` always uses the rail; `900..1439` collapses to it; wider keeps the explorer open.
+priv fn desktop_sidebar(breakpoint: playcaddy.model.ViewportBreakpoint, panes: PaneState) -> SidebarMode {
+    match breakpoint {
+        .Compact => .Rail,
+        .Medium => if panes.sidebar_open { .Expanded } else { .Rail },
+        .Wide | .UltraWide => .Expanded,
+    }
+}
+
+priv fn desktop_details(breakpoint: playcaddy.model.ViewportBreakpoint, panes: PaneState) -> DetailsMode {
+    match breakpoint {
+        .Compact => if panes.details_open { .Dedicated } else { .Hidden },
+        .Medium => if panes.details_open { .Pane } else { .Hidden },
+        .Wide | .UltraWide => .Pane,
+    }
+}
+
+/// The nominal rows by columns, giving up columns when covers would get too small, adding them when
+/// they would get too large, and giving up rows when the height cannot hold them.
+priv fn solve_fullscreen(
+    theme: ResolvedTheme,
+    vw: f32,
+    vh: f32,
+    breakpoint: playcaddy.model.ViewportBreakpoint,
+    panes: PaneState,
+) -> LayoutSolution {
+    let cover = theme.cover
+    let toolbar_height = std.f32.min(theme.layout.toolbar_height, vh * 0.3)
+    // The rest of the height belongs to the hub and the selected game's logo and panel.
+    let grid_height = (vh - toolbar_height) * 0.68
+    let padding = std.f32.min(theme.spacing.xl, vw * 0.05)
+    let inner = vw - padding * 2.0
+    let gap = std.f32.min(theme.layout.grid_gap, inner * 0.1)
+    let subtitle = subtitle_height(theme)
+
+    let nominal = theme.layout.fullscreen_cols
+    let cols = nominal
+    if theme.layout.fullscreen_adaptive {
+        let most = whole_fit(inner, cover.min_width, gap)
+        if nominal > most {
+            cols = most
+        }
+        while share(inner, cols, gap) > cover.max_width {
+            cols += 1
+        }
+    }
+    let rows = theme.layout.fullscreen_rows
+    let usable = grid_height - gap
+    while rows > 1 && row_cover_width(usable, rows, gap, subtitle) < cover.min_width {
+        rows -= 1
+    }
+    let widest = std.f32.min(row_cover_width(usable, rows, gap, subtitle), cover.max_width)
+    let card_width = cover_width(share(inner, cols, gap), widest)
+    let card_height = card_width / 3.0 * 4.0
+    let details: DetailsMode = if panes.details_open { .Dedicated } else { .Hidden }
+    let details_width = if panes.details_open { vw } else { 0.0 }
+    LayoutSolution {
+        breakpoint: breakpoint,
+        sidebar: .None,
+        sidebar_width: 0.0,
+        details: details,
+        details_width: details_width,
+        toolbar_height: toolbar_height,
+        grid_width: vw,
+        grid_height: grid_height,
+        grid_padding: padding,
+        cols: cols,
+        rows: rows,
+        gap: gap,
+        card_width: card_width,
+        card_height: card_height,
+        row_pitch: card_height + gap + subtitle,
+        reading_width: reading_width(theme, details_width),
+    }
+}
+
+priv fn positive(v: f32) -> f32 {
+    if std.f32.is_finite(v) && v > 1.0 { v } else { 1.0 }
+}
+
+/// How many `size`d items fit in `space` with `gap` between them; at least 1.
+priv fn whole_fit(space: f32, size: f32, gap: f32) -> u64 {
+    let n = ((space + gap) / (size + gap)).to_u64()
+    if n == 0 { 1 } else { n }
+}
+
+/// The width each of `count` items gets.
+priv fn share(space: f32, count: u64, gap: f32) -> f32 {
+    (space - gap * (count - 1).to_f32()) / count.to_f32()
+}
+
+/// The widest 3:4 cover `rows` rows leave room for.
+priv fn row_cover_width(height: f32, rows: u64, gap: f32, subtitle: f32) -> f32 {
+    (share(height, rows, gap) - subtitle) * 0.75
+}
+
+/// The largest multiple of 3 within both limits, so that the 3:4 height is whole too.
+priv fn cover_width(available: f32, widest: f32) -> f32 {
+    std.f32.max(3.0, std.f32.floor(std.f32.min(available, widest) / 3.0) * 3.0)
+}
+
+priv fn subtitle_height(theme: ResolvedTheme) -> f32 {
+    if theme.cover.subtitles { theme.fonts.size * 1.6 + theme.spacing.xs } else { 0.0 }
+}
+
+priv fn reading_width(theme: ResolvedTheme, details_width: f32) -> f32 {
+    let inner = details_width - theme.spacing.lg * 2.0
+    std.f32.max(0.0, std.f32.min(inner, theme.layout.reading_width))
+}

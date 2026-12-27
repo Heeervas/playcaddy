@@ -1,0 +1,674 @@
+/// Declarative Plugin Protocol v1 UI slot renderer and hard anti-modal / anti-injection guard.
+/// Supports all 10 v1 component types, orders details sections by `theme.layout.details_order`,
+/// automatically collapses empty slots, and rejects any modal/window/script/callback request.
+namespace playcaddy.components
+
+pub const MAX_PAYLOAD_BYTES: u64 = 262_144u64
+pub const MAX_JSON_DEPTH: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub enum TextTone {
+    Body,
+    Muted,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ActionStyle {
+    Primary,
+    Secondary,
+    Subtle,
+}
+
+@derive(Eq, Show)
+pub struct MetadataRow {
+    pub label: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct BadgeItem {
+    pub label: str,
+    pub tone: TextTone,
+}
+
+@derive(Eq, Show)
+pub struct ListItem {
+    pub title: str,
+    pub subtitle: str,
+    pub meta: str,
+}
+
+@derive(Eq, Show)
+pub struct CardItem {
+    pub title: str,
+    pub subtitle: str,
+    pub image_handle: str,
+    pub badge: str,
+}
+
+@derive(Eq, Show)
+pub struct GalleryItem {
+    pub image_handle: str,
+    pub thumb_handle: str,
+    pub caption: str,
+}
+
+@derive(Eq, Show)
+pub struct DurationEntry {
+    pub label: str,
+    pub seconds: i64,
+    pub formatted: str,
+}
+
+/// Declarative action trigger: routes by opaque `(plugin_id, action_id)` over JSON-RPC,
+/// never an executable UI callback.
+@derive(Eq, Show)
+pub struct DeclarativeAction {
+    pub id: str,
+    pub label: str,
+    pub style: ActionStyle,
+}
+
+@derive(Eq, Show)
+pub enum RenderedComponent {
+    Text { heading: str, text: str, tone: TextTone },
+    MetadataRows { rows: Vec<MetadataRow> },
+    Badges { badges: Vec<BadgeItem> },
+    List { items: Vec<ListItem> },
+    Cards { cards: Vec<CardItem> },
+    Gallery { items: Vec<GalleryItem> },
+    Progress { label: str, current: i64, total: i64, ratio: f32, unit: str },
+    DurationSummary { entries: Vec<DurationEntry> },
+    Table { columns: Vec<str>, rows: Vec<Vec<str>> },
+    Actions { actions: Vec<DeclarativeAction> },
+}
+
+pub fn RenderedComponent.is_empty(comp: RenderedComponent) -> bool {
+    match comp {
+        .Text { heading, text, .. } => heading.trim().is_empty() && text.trim().is_empty(),
+        .MetadataRows { rows } => rows.is_empty(),
+        .Badges { badges } => badges.is_empty(),
+        .List { items } => items.is_empty(),
+        .Cards { cards } => cards.is_empty(),
+        .Gallery { items } => items.is_empty(),
+        .Progress { label, total, .. } => total <= 0i64 && label.trim().is_empty(),
+        .DurationSummary { entries } => entries.is_empty(),
+        .Table { columns, rows } => columns.is_empty() || rows.is_empty(),
+        .Actions { actions } => actions.is_empty(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct RenderedContribution {
+    pub plugin_id: str,
+    pub slot: str,
+    pub title: str,
+    pub order_hint: i64,
+    pub component: RenderedComponent,
+}
+
+@derive(Eq, Show)
+pub struct RejectedContribution {
+    pub plugin_id: str,
+    pub slot: str,
+    pub reason: str,
+}
+
+@derive(Eq)
+pub struct DetailsSectionRender {
+    pub section: playcaddy.theme_engine.DetailsSection,
+    pub name: str,
+    pub items: Vec<RenderedContribution>,
+}
+
+@derive(Eq)
+pub struct DetailsRenderModel {
+    pub sections: Vec<DetailsSectionRender>,
+    pub rejected: Vec<RejectedContribution>,
+}
+
+@derive(Eq, Show)
+pub struct SlotRenderModel {
+    pub slot: str,
+    pub items: Vec<RenderedContribution>,
+    pub rejected: Vec<RejectedContribution>,
+}
+
+/// Validates and lowers a single plugin UI contribution into a typed `RenderedComponent`.
+/// Hard-enforces the anti-modal, anti-window, and anti-HTML/script invariants.
+pub fn render_contribution(c: playcaddy.model.UiContribution) -> Result<Option<RenderedContribution>, RejectedContribution> {
+    if slot_rejection_reason(c.slot) is .Some(reason) {
+        return .Err(RejectedContribution {
+            plugin_id: c.plugin_id.clone(),
+            slot: c.slot.clone(),
+            reason: move reason,
+        })
+    }
+    if c.payload_json.len() > MAX_PAYLOAD_BYTES {
+        return .Err(RejectedContribution {
+            plugin_id: c.plugin_id.clone(),
+            slot: c.slot.clone(),
+            reason: "payload exceeds 256 KiB limit",
+        })
+    }
+    if c.payload_json.trim().is_empty() {
+        return .Ok(.None)
+    }
+
+    let raw = std.bytes.of_str(c.payload_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let safety = audit_json_safety(cur, 0u64) catch {
+        _ => {
+            return .Err(RejectedContribution {
+                plugin_id: c.plugin_id.clone(),
+                slot: c.slot.clone(),
+                reason: "malformed JSON payload",
+            })
+        }
+    }
+    if safety is .Some(why) {
+        return .Err(RejectedContribution {
+            plugin_id: c.plugin_id.clone(),
+            slot: c.slot.clone(),
+            reason: move why,
+        })
+    }
+
+    let parsed = parse_component(c.kind, std.json.Cursor.new(raw.view_of())) catch {
+        _ => {
+            return .Err(RejectedContribution {
+                plugin_id: c.plugin_id.clone(),
+                slot: c.slot.clone(),
+                reason: "invalid component payload structure",
+            })
+        }
+    }
+    if parsed.is_empty() {
+        return .Ok(.None)
+    }
+    .Ok(.Some(RenderedContribution {
+        plugin_id: c.plugin_id.clone(),
+        slot: c.slot.clone(),
+        title: c.title.clone(),
+        order_hint: c.order_hint,
+        component: move parsed,
+    }))
+}
+
+/// Composes the details view according to `theme.layout.details_order`,
+/// collapsing any section with zero non-empty valid contributions.
+pub fn compose_details_sections(
+    theme: playcaddy.theme_engine.ResolvedTheme,
+    contributions: Vec<playcaddy.model.UiContribution>,
+) -> DetailsRenderModel {
+    let valid: Vec<RenderedContribution> = []
+    let rejected: Vec<RejectedContribution> = []
+
+    for c in contributions {
+        if !c.slot.starts_with("details.") {
+            // Check if it's a forbidden modal/window request attempting to sneak into details composition
+            if is_forbidden_modal_slot(c.slot) {
+                rejected.push(RejectedContribution {
+                    plugin_id: c.plugin_id.clone(),
+                    slot: c.slot.clone(),
+                    reason: "modal/window UI slots are forbidden by Plugin Protocol v1",
+                })
+            }
+            continue
+        }
+        match render_contribution(c) {
+            .Ok(.Some(rc)) => { valid.push(move rc) }
+            .Ok(.None) => {}
+            .Err(rej) => { rejected.push(move rej) }
+        }
+    }
+
+    let sections: Vec<DetailsSectionRender> = []
+    for sec in theme.layout.details_order {
+        let bucket: Vec<RenderedContribution> = []
+        for item in valid {
+            if details_slot_section(item.slot) == .Some(sec) {
+                bucket.push(item.clone())
+            }
+        }
+        if !bucket.is_empty() {
+            sort_contributions(mut bucket)
+            sections.push(DetailsSectionRender {
+                section: sec,
+                name: sec.name(),
+                items: move bucket,
+            })
+        }
+    }
+
+    DetailsRenderModel {
+        sections: move sections,
+        rejected: move rejected,
+    }
+}
+
+/// Composes contributions for any single non-details v1 slot (e.g. `home.sections`, `game.badges`,
+/// `activity.entries`, `fullscreen.home`, `fullscreen.game`), collapsing empty items and enforcing
+/// the anti-modal invariant.
+pub fn compose_slot(
+    slot: str,
+    contributions: Vec<playcaddy.model.UiContribution>,
+) -> SlotRenderModel {
+    let items: Vec<RenderedContribution> = []
+    let rejected: Vec<RejectedContribution> = []
+    if slot_rejection_reason(slot) is .Some(reason) {
+        rejected.push(RejectedContribution {
+            plugin_id: "",
+            slot: slot.clone(),
+            reason: move reason,
+        })
+        return SlotRenderModel { slot: slot.clone(), items: move items, rejected: move rejected }
+    }
+    for c in contributions {
+        if c.slot == slot {
+            match render_contribution(c) {
+                .Ok(.Some(rc)) => { items.push(move rc) }
+                .Ok(.None) => {}
+                .Err(rej) => { rejected.push(move rej) }
+            }
+        } else if is_forbidden_modal_slot(c.slot) {
+            rejected.push(RejectedContribution {
+                plugin_id: c.plugin_id.clone(),
+                slot: c.slot.clone(),
+                reason: "modal/window UI slots are forbidden by Plugin Protocol v1",
+            })
+        }
+    }
+    sort_contributions(mut items)
+    SlotRenderModel {
+        slot: slot.clone(),
+        items: move items,
+        rejected: move rejected,
+    }
+}
+
+/// Formats a duration in seconds as a concise human-readable string (e.g. `"12h 30m"`, `"45m"`).
+pub fn format_duration_s(seconds: i64) -> str {
+    if seconds <= 0i64 {
+        return "0m"
+    }
+    let total_mins = (seconds + 30i64) / 60i64
+    let hours = total_mins / 60i64
+    let mins = total_mins % 60i64
+    if hours > 0i64 {
+        "${hours}h ${mins}m"
+    } else {
+        "${mins}m"
+    }
+}
+
+pub fn details_slot_section(slot: str) -> Option<playcaddy.theme_engine.DetailsSection> {
+    if !slot.starts_with("details.") || slot.len() <= 8u64 {
+        return .None
+    }
+    playcaddy.theme_engine.section_from_name(slot[8..])
+}
+
+pub fn is_forbidden_modal_slot(slot: str) -> bool {
+    let low = ascii_lower(slot)
+    low.contains("modal")
+        || low.contains("dialog")
+        || low.contains("window")
+        || low.contains("popup")
+        || low.contains("alert")
+        || low.contains("prompt")
+        || low.contains("confirm")
+        || low.contains("overlay")
+}
+
+priv fn slot_rejection_reason(slot: str) -> Option<str> {
+    if slot.trim().is_empty() {
+        return .Some("empty UI slot")
+    }
+    if is_forbidden_modal_slot(slot) {
+        return .Some("modal/window UI slots are forbidden by Plugin Protocol v1")
+    }
+    let exact: Vec<str> = [
+        "home.sections",
+        "sidebar.items",
+        "game.context_actions",
+        "game.badges",
+        "search.filters",
+        "activity.entries",
+        "fullscreen.home",
+        "fullscreen.game",
+    ]
+    if exact.contains(slot) {
+        return .None
+    }
+    if slot.starts_with("details.") {
+        if details_slot_section(slot).is_some() {
+            return .None
+        }
+        return .Some("unknown details section slot")
+    }
+    if slot.starts_with("settings.") && slot.len() > 9u64 {
+        return .None
+    }
+    .Some("unknown or unauthorized UI slot")
+}
+
+priv fn is_forbidden_key(key_lower: str) -> bool {
+    let banned: Vec<str> = [
+        "modal",
+        "dialog",
+        "window",
+        "popup",
+        "alert",
+        "prompt",
+        "confirm",
+        "html",
+        "raw_html",
+        "inner_html",
+        "script",
+        "callback",
+        "onclick",
+        "on_click",
+        "handler",
+        "eval",
+        "javascript",
+        "focus_steal",
+        "steal_focus",
+        "open_window",
+        "show_dialog",
+        "show_modal",
+    ]
+    banned.contains(key_lower)
+}
+
+priv fn has_forbidden_script_text(text: str) -> bool {
+    let low = ascii_lower(text)
+    low.contains("<script") || low.contains("</script") || low.contains("javascript:")
+}
+
+priv fn audit_json_safety(cur: std.json.Cursor, depth: u64) -> Option<str> fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH {
+        return .Some("JSON payload exceeds maximum nesting depth")
+    }
+    match cur.kind()? {
+        .Object => {
+            let iter = cur
+            loop {
+                let .Some(field) = iter.next_field()? else { break }
+                let key_str = std.text.from_utf8_lossy(field.key_raw)
+                let key_low = ascii_lower(key_str)
+                if is_forbidden_key(key_low) {
+                    return .Some("forbidden imperative/modal/HTML key \"$key_str\" rejected")
+                }
+                if audit_json_safety(field.value, depth + 1u64)? is .Some(why) {
+                    return .Some(move why)
+                }
+            }
+            .None
+        }
+        .Array => {
+            let iter = cur
+            loop {
+                let .Some(elem) = iter.next_elem()? else { break }
+                if audit_json_safety(elem, depth + 1u64)? is .Some(why) {
+                    return .Some(move why)
+                }
+            }
+            .None
+        }
+        .Str => {
+            let s = cur.as_str()?
+            if has_forbidden_script_text(s) {
+                return .Some("script/HTML injection rejected")
+            }
+            .None
+        }
+        .Null | .Bool | .Number => .None,
+    }
+}
+
+priv fn parse_component(kind: playcaddy.model.UiComponentKind, root: std.json.Cursor) -> RenderedComponent fails { std.json.Bad } {
+    match kind {
+        .Text => {
+            let heading = root.str_or("heading", "")?
+            let text = root.str_or("text", "")?
+            let tone = parse_tone(root.str_or("tone", "body")?)
+            .Text { heading: move heading, text: move text, tone: tone }
+        }
+        .MetadataRows => {
+            let rows: Vec<MetadataRow> = []
+            if root.opt_field("rows")? is .Some(arr) {
+                let iter = arr
+                loop {
+                    let .Some(elem) = iter.next_elem()? else { break }
+                    let label = elem.str_or("label", "")?
+                    let value = elem.str_or("value", "")?
+                    if !label.trim().is_empty() && !value.trim().is_empty() {
+                        rows.push(MetadataRow { label: move label, value: move value })
+                    }
+                }
+            }
+            .MetadataRows { rows: move rows }
+        }
+        .Badges => {
+            let badges: Vec<BadgeItem> = []
+            if root.opt_field("badges")? is .Some(arr) {
+                let iter = arr
+                loop {
+                    let .Some(elem) = iter.next_elem()? else { break }
+                    let label = elem.str_or("label", "")?
+                    let tone = parse_tone(elem.str_or("tone", "body")?)
+                    if !label.trim().is_empty() {
+                        badges.push(BadgeItem { label: move label, tone: tone })
+                    }
+                }
+            }
+            .Badges { badges: move badges }
+        }
+        .List => {
+            let items: Vec<ListItem> = []
+            if root.opt_field("items")? is .Some(arr) {
+                let iter = arr
+                loop {
+                    let .Some(elem) = iter.next_elem()? else { break }
+                    let title = elem.str_or("title", "")?
+                    let subtitle = elem.str_or("subtitle", "")?
+                    let meta = elem.str_or("meta", "")?
+                    if !title.trim().is_empty() {
+                        items.push(ListItem { title: move title, subtitle: move subtitle, meta: move meta })
+                    }
+                }
+            }
+            .List { items: move items }
+        }
+        .Cards => {
+            let cards: Vec<CardItem> = []
+            if root.opt_field("cards")? is .Some(arr) {
+                let iter = arr
+                loop {
+                    let .Some(elem) = iter.next_elem()? else { break }
+                    let title = elem.str_or("title", "")?
+                    let subtitle = elem.str_or("subtitle", "")?
+                    let image_handle = elem.str_or("image_handle", "")?
+                    let badge = elem.str_or("badge", "")?
+                    if !title.trim().is_empty() {
+                        cards.push(CardItem {
+                            title: move title,
+                            subtitle: move subtitle,
+                            image_handle: move image_handle,
+                            badge: move badge,
+                        })
+                    }
+                }
+            }
+            .Cards { cards: move cards }
+        }
+        .Gallery => {
+            let items: Vec<GalleryItem> = []
+            if root.opt_field("items")? is .Some(arr) {
+                let iter = arr
+                loop {
+                    let .Some(elem) = iter.next_elem()? else { break }
+                    let image_handle = elem.str_or("image_handle", "")?
+                    let thumb_handle = elem.str_or("thumb_handle", "")?
+                    let caption = elem.str_or("caption", "")?
+                    if !image_handle.trim().is_empty() {
+                        items.push(GalleryItem {
+                            image_handle: move image_handle,
+                            thumb_handle: move thumb_handle,
+                            caption: move caption,
+                        })
+                    }
+                }
+            }
+            .Gallery { items: move items }
+        }
+        .Progress => {
+            let label = root.str_or("label", "")?
+            let current = root.i64_or("current", 0i64)?
+            let total = root.i64_or("total", 0i64)?
+            let unit = root.str_or("unit", "")?
+            let clamped_cur = if current < 0i64 { 0i64 } else { current }
+            let clamped_tot = if total < 0i64 { 0i64 } else { total }
+            let ratio: f32 = if clamped_tot > 0i64 {
+                let r = clamped_cur.to_f32() / clamped_tot.to_f32()
+                std.f32.max(0.0, std.f32.min(r, 1.0))
+            } else {
+                0.0
+            }
+            .Progress { label: move label, current: clamped_cur, total: clamped_tot, ratio: ratio, unit: move unit }
+        }
+        .DurationSummary => {
+            let entries: Vec<DurationEntry> = []
+            if root.opt_field("entries")? is .Some(arr) {
+                let iter = arr
+                loop {
+                    let .Some(elem) = iter.next_elem()? else { break }
+                    let label = elem.str_or("label", "")?
+                    let seconds = elem.i64_or("seconds", 0i64)?
+                    if !label.trim().is_empty() && seconds > 0i64 {
+                        entries.push(DurationEntry {
+                            label: move label,
+                            seconds: seconds,
+                            formatted: format_duration_s(seconds),
+                        })
+                    }
+                }
+            }
+            .DurationSummary { entries: move entries }
+        }
+        .Table => {
+            let columns: Vec<str> = []
+            if root.opt_field("columns")? is .Some(arr) {
+                let iter = arr
+                loop {
+                    let .Some(elem) = iter.next_elem()? else { break }
+                    let col = elem.as_str()?
+                    if !col.trim().is_empty() {
+                        columns.push(move col)
+                    }
+                }
+            }
+            let rows: Vec<Vec<str>> = []
+            if root.opt_field("rows")? is .Some(arr) {
+                let iter = arr
+                loop {
+                    let .Some(row_cur) = iter.next_elem()? else { break }
+                    let row_cells: Vec<str> = []
+                    let cell_iter = row_cur
+                    loop {
+                        let .Some(cell) = cell_iter.next_elem()? else { break }
+                        row_cells.push(cell.as_str()?)
+                    }
+                    if !row_cells.is_empty() {
+                        rows.push(move row_cells)
+                    }
+                }
+            }
+            .Table { columns: move columns, rows: move rows }
+        }
+        .Actions => {
+            let actions: Vec<DeclarativeAction> = []
+            if root.opt_field("actions")? is .Some(arr) {
+                let iter = arr
+                loop {
+                    let .Some(elem) = iter.next_elem()? else { break }
+                    let id = elem.str_or("id", "")?
+                    let label = elem.str_or("label", "")?
+                    let style = parse_action_style(elem.str_or("style", "secondary")?)
+                    if !id.trim().is_empty() && !label.trim().is_empty() {
+                        actions.push(DeclarativeAction { id: move id, label: move label, style: style })
+                    }
+                }
+            }
+            .Actions { actions: move actions }
+        }
+    }
+}
+
+priv fn parse_tone(s: str) -> TextTone {
+    let low = ascii_lower(s)
+    if low == "muted" {
+        .Muted
+    } else if low == "accent" {
+        .Accent
+    } else if low == "success" {
+        .Success
+    } else if low == "warning" {
+        .Warning
+    } else if low == "danger" {
+        .Danger
+    } else {
+        .Body
+    }
+}
+
+priv fn parse_action_style(s: str) -> ActionStyle {
+    let low = ascii_lower(s)
+    if low == "primary" {
+        .Primary
+    } else if low == "subtle" {
+        .Subtle
+    } else {
+        .Secondary
+    }
+}
+
+priv fn sort_contributions(mut xs: Vec<RenderedContribution>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && contrib_greater(xs[j - 1u64], key) {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = move key
+        i += 1u64
+    }
+}
+
+priv fn contrib_greater(a: RenderedContribution, b: RenderedContribution) -> bool {
+    if a.order_hint != b.order_hint {
+        return a.order_hint > b.order_hint
+    }
+    a.plugin_id > b.plugin_id
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

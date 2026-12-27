@@ -1,0 +1,149 @@
+/// Pre-blurred backdrop cache and cover texture loader.
+/// Computes the downscaled blurred backdrop ONCE per selection/theme-blur change so steady-state
+/// 2K@144Hz scrolling incurs zero per-frame blur cost.
+namespace playcaddy.renderer
+
+pub const BACKDROP_CACHE_W: u32 = 160u32
+pub const BACKDROP_CACHE_H: u32 = 90u32
+pub const COVER_TEX_W: u32 = 168u32
+pub const COVER_TEX_H: u32 = 224u32
+
+pub struct BackdropCache {
+    pub loaded_game_id: Option<i64>,
+    pub loaded_path: str,
+    pub loaded_blur: f32,
+    pub image_id: ui.ImageId,
+    pub upload_count: u64,
+    pub last_error: Option<str>,
+}
+
+pub fn BackdropCache.new() -> BackdropCache {
+    BackdropCache {
+        loaded_game_id: .None,
+        loaded_path: "",
+        loaded_blur: 0.0,
+        image_id: ui.ImageId.none(),
+        upload_count: 0u64,
+        last_error: .None,
+    }
+}
+
+/// Computes the number of 3x3 box-blur passes on the 160x90 backdrop thumbnail.
+pub fn blur_passes_for_radius(blur_radius: f32) -> u64 {
+    if !std.f32.is_finite(blur_radius) || blur_radius <= 0.5 {
+        0u64
+    } else if blur_radius < 25.0 {
+        1u64
+    } else if blur_radius < 55.0 {
+        2u64
+    } else {
+        3u64
+    }
+}
+
+/// Box-blur over a downscaled RGBA buffer, executed once on selection change.
+pub fn preblur_rgba(move src: Vec<u8>, w: u64, h: u64, passes: u64) -> Vec<u8> {
+    if passes == 0u64 || w == 0u64 || h == 0u64 {
+        return src
+    }
+    let cur = move src
+    for _pass in 0..passes {
+        let next: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+        for y in 0..h {
+            for x in 0..w {
+                let r_sum: u64 = 0u64
+                let g_sum: u64 = 0u64
+                let b_sum: u64 = 0u64
+                let cnt: u64 = 0u64
+                for dy in 0..3u64 {
+                    for dx in 0..3u64 {
+                        let ny = if y + dy >= 1u64 { y + dy - 1u64 } else { 0u64 }
+                        let nx = if x + dx >= 1u64 { x + dx - 1u64 } else { 0u64 }
+                        let cy = if ny < h { ny } else { h - 1u64 }
+                        let cx = if nx < w { nx } else { w - 1u64 }
+                        let off = (cy * w + cx) * 4u64
+                        r_sum += cur[off].to_u64()
+                        g_sum += cur[off + 1u64].to_u64()
+                        b_sum += cur[off + 2u64].to_u64()
+                        cnt += 1u64
+                    }
+                }
+                next.push((r_sum / cnt).to_u8())
+                next.push((g_sum / cnt).to_u8())
+                next.push((b_sum / cnt).to_u8())
+                next.push(255u8)
+            }
+        }
+        cur = move next
+    }
+    cur
+}
+
+/// Syncs the GPU backdrop texture only when selection, path, or blur radius changed.
+/// Returns `true` when the texture changed and a frame redraw is needed.
+pub fn BackdropCache.sync(
+    mut cache: BackdropCache,
+    game_id: Option<i64>,
+    bg_path: str,
+    blur_radius: f32,
+    mut sh: ui.Window,
+) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if cache.loaded_game_id == game_id && cache.loaded_path == bg_path && cache.loaded_blur == blur_radius {
+        return false
+    }
+    cache.loaded_game_id = game_id
+    cache.loaded_path = bg_path.clone()
+    cache.loaded_blur = blur_radius
+
+    if bg_path.trim().is_empty() || blur_radius < 0.0 {
+        if !cache.image_id.is_none() {
+            sh.release_image(cache.image_id)
+            cache.image_id = ui.ImageId.none()
+        }
+        return true
+    }
+
+    let raw = std.sys.Fs.read(bg_path) catch {
+        std.sys.IoError { .. } => {
+            cache.last_error = .Some("backdrop read failed: $bg_path")
+            return false
+        }
+    }
+    let dec = image.decode(raw.view_of(), image.Caps.default()) catch {
+        e => {
+            cache.last_error = .Some("backdrop decode failed ($e): $bg_path")
+            return false
+        }
+    }
+    let small = image.resize(dec, BACKDROP_CACHE_W, BACKDROP_CACHE_H) catch {
+        e => {
+            cache.last_error = .Some("backdrop resize failed ($e): $bg_path")
+            return false
+        }
+    }
+    let passes = blur_passes_for_radius(blur_radius)
+    let blurred = preblur_rgba(move small.pixels, BACKDROP_CACHE_W.to_u64(), BACKDROP_CACHE_H.to_u64(), passes)
+
+    if cache.image_id.is_none() {
+        cache.image_id = sh.upload_image(blurred.view_of(), BACKDROP_CACHE_W.to_u64(), BACKDROP_CACHE_H.to_u64())
+    } else {
+        cache.image_id = sh.replace_image(cache.image_id, blurred.view_of(), BACKDROP_CACHE_W.to_u64(), BACKDROP_CACHE_H.to_u64())
+    }
+    cache.upload_count += 1u64
+    cache.last_error = .None
+    true
+}
+
+/// Decodes and uploads a 3:4 cover texture (`168x224`) to the GPU.
+pub fn load_cover_texture(
+    path: str,
+    mut sh: ui.Window,
+) -> ui.ImageId needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    if path.trim().is_empty() {
+        return ui.ImageId.none()
+    }
+    let raw = std.sys.Fs.read(path)?
+    let dec = image.decode(raw.view_of(), image.Caps.default())?
+    let resized = image.resize(dec, COVER_TEX_W, COVER_TEX_H)?
+    sh.upload_image(resized.pixels.view_of(), resized.w.to_u64(), resized.h.to_u64())
+}
