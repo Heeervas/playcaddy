@@ -1,0 +1,370 @@
+/// Comprehensive VM tests for `playcaddy.db`.
+namespace playcaddy.db
+
+priv fn sample_game(name: str, guid: str) -> playcaddy.model.GameRecord {
+    playcaddy.model.GameRecord {
+        id: 0i64,
+        legacy_guid: guid.clone(),
+        name: name.clone(),
+        sorting_name: "",
+        description: "desc",
+        notes: "",
+        install_directory: "C:\\Games\\Sample",
+        is_installed: true,
+        is_hidden: false,
+        is_favorite: false,
+        imported_playtime_s: 3600i64,
+        imported_play_count: 4i64,
+        native_playtime_s: 0i64,
+        adjustment_playtime_s: 0i64,
+        last_activity: "2026-01-01T00:00:00Z",
+        added: "2025-12-01T00:00:00Z",
+        modified: "2026-01-01T00:00:00Z",
+        release_date: "2007-10-09",
+        user_score: .Some(95i64),
+        critic_score: .Some(90i64),
+        community_score: .Some(92i64),
+        install_size: .Some(4096i64),
+        primary_source: "",
+        cover_path: "",
+        background_path: "",
+        logo_path: "",
+        microtrailer_path: "",
+    }
+}
+
+@tag("db_native")
+test "db schema init, games CRUD, and FTS5 sync" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+
+        assert db.schema_version()? == SCHEMA_VERSION
+
+        let g1 = sample_game("Portal", "guid-portal-1")
+        let id1 = insert_game(mut db, g1)?
+        assert id1 > 0i64
+
+        let fetched = get_game(mut db, id1)?
+        assert fetched.name == "Portal"
+        assert fetched.legacy_guid == "guid-portal-1"
+        assert fetched.imported_playtime_s == 3600i64
+        assert fetched.critic_score == .Some(90i64)
+
+        let by_guid = get_game_by_guid(mut db, "guid-portal-1")?
+        assert by_guid.id == id1
+
+        // Multiple native games with empty legacy_guid should not violate UNIQUE(legacy_guid)
+        let id_native_a = insert_game(mut db, sample_game("Native Game A", ""))?
+        let id_native_b = insert_game(mut db, sample_game("Native Game B", ""))?
+        assert id_native_a != id_native_b
+
+        // Upsert by legacy_guid updates existing row + FTS5
+        let g1_updated = sample_game("Portal: Still Alive", "guid-portal-1")
+        g1_updated.sorting_name = "Portal 01"
+        let id1_again = upsert_game(mut db, g1_updated)?
+        assert id1_again == id1
+
+        let fts_hits = search_fts_game_ids(mut db, "\"Still\"*")?
+        assert fts_hits.len() == 1u64
+        assert fts_hits[0] == id1
+
+        // Rebuild FTS preserves hits
+        rebuild_fts(mut db)?
+        let fts_after_rebuild = search_fts_game_ids(mut db, "\"Portal\"*")?
+        assert fts_after_rebuild.len() == 1u64
+        assert fts_after_rebuild[0] == id1
+
+        // Favorite & hidden flags
+        set_game_favorite(mut db, id1, true)?
+        set_game_hidden(mut db, id1, true)?
+        let toggled = get_game(mut db, id1)?
+        assert toggled.is_favorite
+        assert toggled.is_hidden
+
+        // Delete removes game and FTS row
+        delete_game(mut db, id1)?
+        assert !game_exists(mut db, id1)?
+        let fts_after_del = search_fts_game_ids(mut db, "\"Portal\"*")?
+        assert fts_after_del.is_empty()
+    }
+}
+
+@tag("db_native")
+test "db all child tables CRUD and cascade delete" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+
+        let gid = insert_game(mut db, sample_game("Half-Life 2", "guid-hl2"))?
+
+        // game_sources
+        upsert_game_source(mut db, GameSource { game_id: gid, plugin_id: "steam", store_game_id: "220", origin: "import" })?
+        upsert_game_source(mut db, GameSource { game_id: gid, plugin_id: "steam", store_game_id: "220", origin: "playcaddy" })?
+        let sources = list_game_sources(mut db, gid)?
+        assert sources.len() == 1u64
+        assert sources[0].origin == "playcaddy"
+
+        // game_actions
+        upsert_game_action(mut db, GameActionRecord {
+            game_id: gid,
+            origin: "playcaddy",
+            ordinal: 0i64,
+            name: "Play",
+            action_type: "url",
+            path: "steam://run/220",
+            arguments: "",
+            working_dir: "",
+            is_play_action: true,
+            raw_json: "{}",
+        })?
+        let actions = list_launch_actions(mut db, gid)?
+        assert actions.len() == 1u64
+        assert actions[0].path == "steam://run/220"
+
+        // terms & game_terms
+        let tid = upsert_term(mut db, TermRecord {
+            id: 0i64,
+            kind: "genre",
+            legacy_guid: .Some("genre-fps"),
+            name: "FPS",
+            raw_json: "{}",
+        })?
+        let tid2 = upsert_term(mut db, TermRecord {
+            id: 0i64,
+            kind: "genre",
+            legacy_guid: .Some("genre-fps"),
+            name: "First-Person Shooter",
+            raw_json: "{}",
+        })?
+        assert tid == tid2
+        assert get_term(mut db, tid)?.name == "First-Person Shooter"
+        upsert_game_term(mut db, GameTermRecord { game_id: gid, term_id: tid, role: "genre", ordinal: 0i64, origin: "playcaddy" })?
+        assert list_game_terms(mut db, gid)?.len() == 1u64
+
+        // collections & collection_items
+        let cid = upsert_collection(mut db, CollectionRecord {
+            id: 0i64,
+            kind: "playlist",
+            external_key: .Some("fav-classics"),
+            name: "Classics",
+            rules_json: "",
+            origin: "playcaddy",
+        })?
+        replace_collection_items(mut db, cid, [gid])?
+        assert list_collection_items(mut db, cid)?.len() == 1u64
+
+        // media
+        let mid = upsert_media(mut db, MediaRecord {
+            id: 0i64,
+            game_id: .Some(gid),
+            owner_guid: "guid-hl2",
+            role: "cover",
+            storage: "file",
+            location: "media/hl2/cover.jpg",
+            byte_size: .Some(12345i64),
+            origin: "import",
+        })?
+        assert mid > 0i64
+        assert list_game_media(mut db, gid)?.len() == 1u64
+        let hydrated = get_game(mut db, gid)?
+        assert hydrated.primary_source == "steam"
+        assert hydrated.cover_path == "media/hl2/cover.jpg"
+
+        // sessions & playtime_adjustments
+        let _ = insert_session(mut db, playcaddy.model.SessionRecord {
+            id: 0i64,
+            game_id: gid,
+            external_key: "ga-1",
+            started_at: "2025-05-01T10:00:00Z",
+            duration_s: 1800i64,
+            origin: "playnite_gameactivity",
+        })?
+        let _ = insert_session(mut db, playcaddy.model.SessionRecord {
+            id: 0i64,
+            game_id: gid,
+            external_key: "",
+            started_at: "2026-06-01T10:00:00Z",
+            duration_s: 600i64,
+            origin: "playcaddy",
+        })?
+        let _ = insert_playtime_adjustment(mut db, gid, -120i64, "idle trim")?
+        // Only origin='playcaddy' counts toward native_playtime_s
+        assert sum_native_playtime_s(mut db, gid)? == 600i64
+        assert sum_imported_sessions_playtime_s(mut db, gid)? == 1800i64
+        assert sum_playtime_adjustments_s(mut db, gid)? == -120i64
+        let rec = get_game(mut db, gid)?
+        assert playcaddy.model.GameRecord.effective_playtime_s(rec) == 3600i64 + 600i64 - 120i64
+
+        // achievements
+        upsert_achievement(mut db, AchievementRecord {
+            game_id: gid,
+            provider: "steam",
+            achievement_key: "HL2_BEAT_RAVENHOLM",
+            name: "Zombie Chopper",
+            description: "Gravity gun only",
+            unlocked_icon: "u.png",
+            locked_icon: "l.png",
+            is_unlocked: true,
+            unlocked_at: .Some("2026-01-02T00:00:00Z"),
+            is_hidden: false,
+            rarity_percent: .Some(12.5),
+        })?
+        let achs = list_game_achievements(mut db, gid)?
+        assert achs.len() == 1u64
+        assert achs[0].is_unlocked
+
+        // hltb
+        upsert_hltb(mut db, playcaddy.model.HltbSummary {
+            game_id: gid,
+            hltb_id: "4248",
+            url: "https://howlongtobeat.com/game/4248",
+            main_story_s: .Some(46800i64),
+            main_extra_s: .Some(55800i64),
+            completionist_s: .Some(72000i64),
+        })?
+        assert get_hltb(mut db, gid)?.is_some()
+
+        // duplicate_groups & duplicate_members
+        let gid2 = insert_game(mut db, sample_game("Half-Life 2 (GOG)", "guid-hl2-gog"))?
+        let dg = insert_duplicate_group(mut db, "hl2-group")?
+        upsert_duplicate_member(mut db, DuplicateMemberRecord { group_id: dg.id, game_id: gid, is_primary: true })?
+        upsert_duplicate_member(mut db, DuplicateMemberRecord { group_id: dg.id, game_id: gid2, is_primary: false })?
+        assert list_duplicate_members(mut db, dg.id)?.len() == 2u64
+        set_primary_duplicate_member(mut db, dg.id, gid2)?
+        let members = list_duplicate_members(mut db, dg.id)?
+        assert members[0].game_id == gid2 && members[0].is_primary
+
+        // plugin_kv & settings
+        let _ = set_plugin_kv(mut db, "hltb", "last_sync", "{\"ok\":true}")?
+        let kv = get_plugin_kv(mut db, "hltb", "last_sync")?
+        assert kv.is_some()
+        set_setting(mut db, "theme.desktop", "\"custom-novax\"")?
+        assert get_setting(mut db, "theme.desktop")? == .Some("\"custom-novax\"")
+
+        // Foreign key cascade when deleting game
+        delete_game(mut db, gid)?
+        assert list_game_sources(mut db, gid)?.is_empty()
+        assert list_game_actions(mut db, gid)?.is_empty()
+        assert list_game_achievements(mut db, gid)?.is_empty()
+        assert get_hltb(mut db, gid)?.is_none()
+    }
+}
+
+@tag("db_native")
+test "db transaction rollback and constraint error paths" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+
+        let gid = insert_game(mut db, sample_game("Portal", "guid-unique"))?
+        assert gid > 0i64
+
+        // Duplicate legacy_guid fails with Constraint
+        let dup_res = try insert_game(mut db, sample_game("Portal Dup", "guid-unique"))
+        match dup_res {
+            .Err(.Constraint { .. }) => {}
+            _ => assert false,
+        }
+
+        // Foreign key violation on non-existent game_id
+        let fk_res = try upsert_game_source(mut db, GameSource {
+            game_id: 999999i64,
+            plugin_id: "steam",
+            store_game_id: "1",
+            origin: "playcaddy",
+        })
+        match fk_res {
+            .Err(.Constraint { .. }) => {}
+            _ => assert false,
+        }
+
+        // Transaction rollback leaves zero partial state
+        let tx_res: Result<(), DbError> = try db.with_transaction({ mut tx: Database =>
+            let _ = insert_game(mut tx, sample_game("Rolled Back Game", "guid-rb"))?
+            // Trigger constraint error inside transaction
+            let _ = insert_game(mut tx, sample_game("Conflict", "guid-unique"))?
+        })
+        assert tx_res.is_err()
+        assert !db.is_in_transaction()
+        let rb_lookup = try get_game_by_guid(mut db, "guid-rb")
+        assert rb_lookup.is_err()
+    }
+}
+
+@tag("db_native")
+test "db file open, reopen persistence via MemFs" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        {
+            let db = Database.open_file("/playcaddy.db")?
+            defer Database.close(move db)
+            let _ = insert_game(mut db, sample_game("Hollow Knight", "guid-hk"))?
+            set_setting(mut db, "locale", "\"es-ES\"")?
+        }
+        {
+            let db = Database.open_file("/playcaddy.db")?
+            defer Database.close(move db)
+            let g = get_game_by_guid(mut db, "guid-hk")?
+            assert g.name == "Hollow Knight"
+            assert get_setting(mut db, "locale")? == .Some("\"es-ES\"")
+        }
+    }
+}
+
+test "db schema_v1 DDL matches contract invariants" {
+    let ddl = schema_v1_ddl()
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS games")
+    assert ddl.contains("CREATE VIRTUAL TABLE IF NOT EXISTS game_fts USING fts5(title, sort_title);")
+    assert !ddl.contains("UNINDEXED")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS game_sources")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS game_actions")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS terms")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS game_terms")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS collections")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS collection_items")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS media")
+    assert ddl.contains("CHECK (storage IN ('file', 'remote', 'external'))")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS sessions")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS playtime_adjustments")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS achievements")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS hltb")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS duplicate_groups")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS duplicate_members")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS jobs")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS plugin_kv")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS import_runs")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS import_items")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS settings")
+    assert ddl.contains("PRAGMA user_version = 1;")
+}
+
+test "db pure helpers: effective playtime floor, last_activity monotonicity, and action mapping" {
+    assert compute_effective_playtime_s(3600i64, 600i64, -100i64) == 4100i64
+    assert compute_effective_playtime_s(100i64, 0i64, -500i64) == 0i64
+    assert choose_next_last_activity("", "2026-01-01T00:00:00Z") == "2026-01-01T00:00:00Z"
+    assert choose_next_last_activity("2026-02-01T00:00:00Z", "2026-01-01T00:00:00Z") == "2026-02-01T00:00:00Z"
+    assert choose_next_last_activity("2026-01-01T00:00:00Z", "2026-03-01T00:00:00Z") == "2026-03-01T00:00:00Z"
+
+    let rec = GameActionRecord {
+        game_id: 7i64,
+        origin: "playcaddy",
+        ordinal: 2i64,
+        name: "Launch Steam",
+        action_type: "url",
+        path: "steam://run/400",
+        arguments: "",
+        working_dir: "",
+        is_play_action: true,
+        raw_json: "{}",
+    }
+    let la = GameActionRecord.to_launch_action(rec)
+    assert la.ordinal == 2i64
+    assert la.name == "Launch Steam"
+    assert la.path == "steam://run/400"
+    assert la.is_play_action
+
+    let all_q = CandidateQuery.all()
+    assert all_q.include_hidden
+    assert !all_q.installed_only
+    assert !all_q.hide_secondary_duplicates
+}

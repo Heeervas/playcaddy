@@ -1,6 +1,501 @@
-/// PlayCaddy workspace module `playcaddy.launch` (Wave 1 scaffold).
+/// PlayCaddy Game Launch Planner, Safe URI/Command Validator, and Focus-Safe Launch Tracker (`playcaddy.launch`).
 namespace playcaddy.launch
 
 pub fn module_version() -> str {
     "0.1.0"
+}
+
+@derive(Eq)
+pub enum LaunchError {
+    Db { detail: str },
+    NoPlayAction { game_id: i64 },
+    ActionNotFound { game_id: i64, ordinal: i64 },
+    EmptyTarget,
+    DisallowedUriScheme { scheme: str },
+    UnsafeInput { field: str, reason: str },
+    InvalidArguments { reason: str },
+    InvalidStateTransition { from: str, action: str },
+    AlreadyRunning { active_game_id: i64 },
+}
+
+@derive(Eq)
+pub enum LaunchTarget {
+    UriScheme { scheme: str, uri: str },
+    Executable { program: str, args: Vec<str>, working_dir: str },
+    EmulatorRom { emulator: str, rom_path: str, args: Vec<str>, working_dir: str },
+}
+
+@derive(Eq)
+pub struct LaunchPlan {
+    pub game_id: i64,
+    pub action_name: str,
+    pub action_ordinal: i64,
+    pub target: LaunchTarget,
+    /// Invariant: PlayCaddy never steals focus while launching or running a game.
+    pub suppress_focus_steal: bool,
+}
+
+@derive(Copy, Eq)
+pub enum LaunchState {
+    Idle,
+    Launching,
+    Running,
+    Exiting,
+    ReturningFocus,
+}
+
+@derive(Copy, Eq)
+pub enum FocusPolicy {
+    YieldToGame,
+    RestoreOnExit,
+    StayBackground,
+}
+
+@derive(Eq)
+pub struct LaunchTracker {
+    pub state: LaunchState,
+    pub active_game_id: Option<i64>,
+    pub active_action_name: str,
+    pub started_at_ns: i64,
+    pub focus_policy: FocusPolicy,
+}
+
+// ---------------------------------------------------------------------------
+// URI scheme allowlist & input safety validation
+// ---------------------------------------------------------------------------
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_whitespace(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn has_shell_metachar_strict(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 124u8      // |
+            || b == 38u8   // &
+            || b == 59u8   // ;
+            || b == 96u8   // `
+            || b == 36u8   // $
+            || b == 60u8   // <
+            || b == 62u8   // >
+            || b == 94u8   // ^
+            || b == 10u8   // \n
+            || b == 13u8   // \r
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether a normalized lowercase URI scheme is on the safe launcher allowlist.
+pub fn is_allowed_uri_scheme(scheme: str) -> bool {
+    let lower = to_ascii_lower(scheme.trim())
+    lower == "steam"
+        || lower == "com.epicgames.launcher"
+        || lower == "uplay"
+        || lower == "origin"
+        || lower == "origin2"
+        || lower == "ea"
+        || lower == "battlenet"
+        || lower == "goggalaxy"
+        || lower == "xbox"
+        || lower == "ms-windows-store"
+        || lower == "playcaddy"
+}
+
+priv fn is_valid_scheme_char(b: u8, first: bool) -> bool {
+    let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+    if first {
+        is_alpha
+    } else {
+        is_alpha || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8
+    }
+}
+
+/// Extracts a URI scheme if `target` looks like `<scheme>://...` or `<scheme>:...` (excluding Windows drive paths like `C:\...`).
+pub fn extract_uri_scheme(target: str) -> Option<str> {
+    let trimmed = target.trim()
+    let colon_idx = trimmed.find(":") catch {
+        NotFound => return .None,
+    }
+    // Single ASCII letter followed by `:` is a Windows drive path (`C:\...`), not a URI scheme.
+    if colon_idx <= 1u64 {
+        return .None
+    }
+    for i in 0u64..colon_idx {
+        if !is_valid_scheme_char(trimmed.byte(i), i == 0u64) {
+            return .None
+        }
+    }
+    let raw_scheme: view str = trimmed[0u64..colon_idx]
+    .Some(to_ascii_lower(raw_scheme))
+}
+
+/// Validates a launcher URI against control chars, whitespace, shell metacharacters, and the scheme allowlist.
+pub fn validate_uri(uri: str) -> str fails { LaunchError } {
+    if has_control_char(uri) {
+        fail .UnsafeInput { field: "uri", reason: "URI contains control characters" }
+    }
+    let trimmed = uri.trim()
+    if trimmed.is_empty() {
+        fail .EmptyTarget
+    }
+    let .Some(scheme) = extract_uri_scheme(trimmed) else {
+        fail .UnsafeInput { field: "uri", reason: "missing valid URI scheme" }
+    }
+    if !is_allowed_uri_scheme(scheme) {
+        fail .DisallowedUriScheme { scheme: scheme }
+    }
+
+    let in_query = false
+    let prev_amp = false
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if is_ascii_whitespace(b) {
+            fail .UnsafeInput { field: "uri", reason: "URI contains whitespace" }
+        }
+        if b == 124u8 || b == 59u8 || b == 96u8 || b == 36u8 || b == 60u8 || b == 62u8
+            || b == 94u8 || b == 92u8 || b == 34u8 || b == 39u8
+        {
+            fail .UnsafeInput { field: "uri", reason: "URI contains disallowed shell metacharacter" }
+        }
+        if b == 63u8 { // '?'
+            in_query = true
+            prev_amp = false
+        } else if b == 38u8 { // '&'
+            // Allow single '&' only as query parameter separator (e.g. Epic launcher URIs), never '&&' or outside query.
+            if !in_query || prev_amp {
+                fail .UnsafeInput { field: "uri", reason: "URI contains unsafe '&' outside query parameter separator" }
+            }
+            prev_amp = true
+        } else {
+            prev_amp = false
+        }
+    }
+    let rest_start = scheme.len() + 1u64
+    if rest_start >= trimmed.len() {
+        fail .UnsafeInput { field: "uri", reason: "URI has empty body after scheme" }
+    }
+    scheme
+}
+
+/// Safely splits an argument string into argv tokens respecting double quotes without invoking a shell.
+/// Rejects control chars, unterminated quotes, and unquoted shell metacharacters.
+pub fn parse_safe_arguments(raw_args: str) -> Vec<str> fails { LaunchError } {
+    if has_control_char(raw_args) {
+        fail .UnsafeInput { field: "arguments", reason: "arguments contain control characters" }
+    }
+    let args: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    let has_token = false
+    let i: u64 = 0u64
+    let n = raw_args.len()
+
+    while i < n {
+        let b = raw_args.byte(i)
+        if in_quotes {
+            if b == 34u8 { // '"'
+                in_quotes = false
+            } else {
+                cur.push_byte(b)
+            }
+        } else if is_ascii_whitespace(b) {
+            if has_token {
+                let tok = cur.to_str() catch {
+                    _ => fail .InvalidArguments { reason: "invalid UTF-8 in argument" }
+                }
+                args.push(tok)
+                cur.clear()
+                has_token = false
+            }
+        } else if b == 34u8 { // '"'
+            in_quotes = true
+            has_token = true
+        } else if b == 124u8 || b == 38u8 || b == 59u8 || b == 96u8 || b == 36u8
+            || b == 60u8 || b == 62u8 || b == 94u8
+        {
+            fail .UnsafeInput { field: "arguments", reason: "arguments contain unquoted shell metacharacter" }
+        } else {
+            cur.push_byte(b)
+            has_token = true
+        }
+        i += 1u64
+    }
+
+    if in_quotes {
+        fail .InvalidArguments { reason: "unterminated double quote in arguments" }
+    }
+    if has_token {
+        let tok = cur.to_str() catch {
+            _ => fail .InvalidArguments { reason: "invalid UTF-8 in argument" }
+        }
+        args.push(tok)
+    }
+    args
+}
+
+priv fn validate_path_field(field: str, path: str, allow_empty: bool) -> str fails { LaunchError } {
+    if has_control_char(path) {
+        fail .UnsafeInput { field: field.clone(), reason: "$field contains control characters" }
+    }
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        if allow_empty {
+            return ""
+        }
+        fail .EmptyTarget
+    }
+    if has_shell_metachar_strict(trimmed) {
+        fail .UnsafeInput { field: field.clone(), reason: "$field contains shell metacharacters" }
+    }
+    trimmed
+}
+
+priv fn expand_install_dir(template: str, install_dir: str) -> str fails { LaunchError } {
+    if !template.contains("{InstallDir}") {
+        return template.clone()
+    }
+    let clean_dir = validate_path_field("install_directory", install_dir, true)?
+    template.replace("{InstallDir}", clean_dir)
+}
+
+// ---------------------------------------------------------------------------
+// Action resolution & launch plan construction
+// ---------------------------------------------------------------------------
+
+/// Selects the preferred play action (`is_play_action = true` with lowest ordinal) or an explicit ordinal.
+pub fn select_play_action(
+    game_id: i64,
+    actions: [playcaddy.model.LaunchAction],
+    explicit_ordinal: Option<i64>,
+) -> playcaddy.model.LaunchAction fails { LaunchError } {
+    match explicit_ordinal {
+        .Some(ord) => {
+            for a in actions {
+                if a.ordinal == ord {
+                    return a.clone()
+                }
+            }
+            fail .ActionNotFound { game_id: game_id, ordinal: ord }
+        }
+        .None => {
+            let best: Option<playcaddy.model.LaunchAction> = .None
+            for a in actions {
+                if a.is_play_action {
+                    match best {
+                        .Some(cur) => {
+                            if a.ordinal < cur.ordinal {
+                                best = .Some(a.clone())
+                            }
+                        }
+                        .None => {
+                            best = .Some(a.clone())
+                        }
+                    }
+                }
+            }
+            match best {
+                .Some(chosen) => chosen,
+                .None => fail .NoPlayAction { game_id: game_id },
+            }
+        }
+    }
+}
+
+/// Resolves the preferred play action for `game_id` directly from `playcaddy.db`.
+pub fn resolve_play_action(
+    mut db: playcaddy.db.Database,
+    game_id: i64,
+    explicit_ordinal: Option<i64>,
+) -> playcaddy.model.LaunchAction needs { std.sys.Fs } fails { LaunchError } {
+    let actions = playcaddy.db.list_launch_actions(mut db, game_id) catch {
+        e => fail .Db { detail: "failed to list actions for game $game_id" }
+    }
+    select_play_action(game_id, actions.view_of(), explicit_ordinal)?
+}
+
+/// Classifies and validates a single `LaunchAction` into a safe `LaunchPlan`.
+pub fn plan_action(
+    game_id: i64,
+    action: playcaddy.model.LaunchAction,
+    install_directory: str,
+) -> LaunchPlan fails { LaunchError } {
+    let kind = to_ascii_lower(action.action_type.trim())
+    let raw_path = expand_install_dir(action.path, install_directory)?
+    let raw_args = expand_install_dir(action.arguments, install_directory)?
+    let raw_cwd = expand_install_dir(action.working_dir, install_directory)?
+    let action_name = if action.name.trim().is_empty() { "Play" } else { action.name.trim() }
+
+    let target = if kind == "emulator" || kind == "emulator_rom" {
+        let emu = validate_path_field("emulator", raw_path, false)?
+        let cwd = validate_path_field("working_dir", raw_cwd, true)?
+        let argv = parse_safe_arguments(raw_args)?
+        if argv.is_empty() {
+            fail .InvalidArguments { reason: "emulator action requires a ROM path argument" }
+        }
+        let rom = validate_path_field("rom_path", argv[argv.len() - 1u64], false)?
+        LaunchTarget.EmulatorRom {
+            emulator: emu,
+            rom_path: rom,
+            args: argv,
+            working_dir: cwd,
+        }
+    } else if kind == "url" || kind == "uri" || extract_uri_scheme(raw_path).is_some() {
+        let scheme = validate_uri(raw_path)?
+        LaunchTarget.UriScheme {
+            scheme: scheme,
+            uri: raw_path.trim(),
+        }
+    } else {
+        let program = validate_path_field("program", raw_path, false)?
+        let cwd = validate_path_field("working_dir", raw_cwd, true)?
+        let argv = parse_safe_arguments(raw_args)?
+        LaunchTarget.Executable {
+            program: program,
+            args: argv,
+            working_dir: cwd,
+        }
+    }
+
+    LaunchPlan {
+        game_id: game_id,
+        action_name: action_name,
+        action_ordinal: action.ordinal,
+        target: target,
+        suppress_focus_steal: true,
+    }
+}
+
+/// Resolves and validates a complete `LaunchPlan` for `game_id` from `playcaddy.db`.
+pub fn plan_launch(
+    mut db: playcaddy.db.Database,
+    game_id: i64,
+    explicit_ordinal: Option<i64>,
+) -> LaunchPlan needs { std.sys.Fs } fails { LaunchError } {
+    let game = playcaddy.db.get_game(mut db, game_id) catch {
+        _ => fail .Db { detail: "game id=$game_id not found" }
+    }
+    let action = resolve_play_action(mut db, game_id, explicit_ordinal)?
+    plan_action(game_id, action, game.install_directory)?
+}
+
+// ---------------------------------------------------------------------------
+// Focus-safe active launch tracker
+// ---------------------------------------------------------------------------
+
+pub fn LaunchTracker.new() -> LaunchTracker {
+    LaunchTracker {
+        state: .Idle,
+        active_game_id: .None,
+        active_action_name: "",
+        started_at_ns: 0i64,
+        focus_policy: .StayBackground,
+    }
+}
+
+/// Returns `true` ONLY during passive post-exit focus return when the user stayed with PlayCaddy.
+/// Guaranteed `false` during `Launching`, `Running`, and `Exiting` (zero focus stealing).
+pub fn LaunchTracker.can_request_focus(t: LaunchTracker) -> bool {
+    t.state == .ReturningFocus && t.focus_policy == .RestoreOnExit
+}
+
+pub fn LaunchTracker.begin_launch(
+    mut t: LaunchTracker,
+    plan: LaunchPlan,
+    now_ns: i64,
+) fails { LaunchError } {
+    if t.state != .Idle {
+        match t.active_game_id {
+            .Some(gid) => fail .AlreadyRunning { active_game_id: gid },
+            .None => fail .InvalidStateTransition { from: "non-idle", action: "begin_launch" },
+        }
+    }
+    t.state = .Launching
+    t.active_game_id = .Some(plan.game_id)
+    t.active_action_name = plan.action_name.clone()
+    t.started_at_ns = now_ns
+    t.focus_policy = .YieldToGame
+}
+
+pub fn LaunchTracker.mark_running(mut t: LaunchTracker) fails { LaunchError } {
+    if t.state != .Launching {
+        fail .InvalidStateTransition { from: "not-launching", action: "mark_running" }
+    }
+    t.state = .Running
+    t.focus_policy = .YieldToGame
+}
+
+pub fn LaunchTracker.mark_exiting(mut t: LaunchTracker) fails { LaunchError } {
+    if t.state != .Running && t.state != .Launching {
+        fail .InvalidStateTransition { from: "not-active", action: "mark_exiting" }
+    }
+    t.state = .Exiting
+    t.focus_policy = .YieldToGame
+}
+
+/// Transitions out of `Exiting`. Only enters `ReturningFocus` with `RestoreOnExit` if the user
+/// did NOT switch to another app; otherwise stays silently in background (`Idle` + `StayBackground`).
+pub fn LaunchTracker.complete_exit(
+    mut t: LaunchTracker,
+    user_focused_other_app: bool,
+) -> FocusPolicy fails { LaunchError } {
+    if t.state != .Exiting {
+        fail .InvalidStateTransition { from: "not-exiting", action: "complete_exit" }
+    }
+    if user_focused_other_app {
+        t.state = .Idle
+        t.active_game_id = .None
+        t.active_action_name = ""
+        t.started_at_ns = 0i64
+        t.focus_policy = .StayBackground
+        .StayBackground
+    } else {
+        t.state = .ReturningFocus
+        t.focus_policy = .RestoreOnExit
+        .RestoreOnExit
+    }
+}
+
+pub fn LaunchTracker.finish_focus_return(mut t: LaunchTracker) fails { LaunchError } {
+    if t.state != .ReturningFocus {
+        fail .InvalidStateTransition { from: "not-returning-focus", action: "finish_focus_return" }
+    }
+    t.state = .Idle
+    t.active_game_id = .None
+    t.active_action_name = ""
+    t.started_at_ns = 0i64
+    t.focus_policy = .StayBackground
+}
+
+pub fn LaunchTracker.abort_launch(mut t: LaunchTracker) {
+    t.state = .Idle
+    t.active_game_id = .None
+    t.active_action_name = ""
+    t.started_at_ns = 0i64
+    t.focus_policy = .StayBackground
 }
