@@ -24,9 +24,11 @@ results, or pass `games` and `sessions` arrays inline:
 
 `settings.year-in-review` shows distinct played games, hours, top five (ties by
 ID), most-played store, milestones, genre hours and twelve monthly totals.
-Each distinct genre gets full credit for a game's hours, so categories overlap.
-`fullscreen.home` highlights the leading title. Empty years collapse. Failed
-queries and `has_more`/`truncated` pages leave previous reports untouched.
+Genres are grouped case-insensitively, keeping the first spelling. Each distinct
+genre gets full credit once per game. The report keeps the top 16 by time,
+breaking ties by name. `fullscreen.home` highlights the leading title or, if
+no games were played, completions or favorites added. Empty years collapse.
+Failed queries and `has_more`/`truncated` pages leave previous reports untouched.
 
 ## Sandbox contract
 
@@ -36,11 +38,14 @@ content fingerprint. Values over 6,000 encoded bytes are refused, not truncated.
 Send compact inputs: 64 KiB and 16 nesting levels are parser ceilings, not a
 promise that every input fits the host's 500,000-step / 16 MiB budget.
 
-Offline tests: concatenate `src/main.lua` and `tests/test_year_in_review.lua`
-with a newline, then evaluate the chunk in Blood `pkg/lua` or run from here:
+Offline tests: evaluate `src/main.lua` followed by **one** `tests/*.lua`
+file per Blood `pkg/lua` VM, with `max_steps = 500_000`,
+`max_mem_bytes = 16_777_216` and `max_depth = 64`.
+The stress fixture covers 150 games and 150 sessions.
+For a functional check without the VM limits, run from here:
 
 ```sh
-cat src/main.lua tests/test_year_in_review.lua | lua5.1 -
+for suite in tests/*.lua; do cat src/main.lua "$suite" | lua5.1 - || exit 1; done
 ```
 
 MIT; see [LICENSE](LICENSE).

@@ -11,6 +11,7 @@ The offline `games.query` result, or inline `games`, is an array of game rows
 inside a `games` field. Include `id`, `name`, `effective_playtime_s` (missing =
 zero), optional `genres`, `developers`, `tags` string arrays, `critic_score`
 and `community_score` (0–100), and `hltb_main_s` or `hltb.main_story_s`.
+`is_hidden` and `completed` accept booleans or SQLite 0/1 flags.
 No network calls or access to another plugin's KV.
 
 Each facet contributes up to 20 points for its strongest match, proportional
@@ -32,11 +33,14 @@ content fingerprint. Values over 6,000 encoded bytes are refused, not truncated.
 Send compact inputs: 64 KiB and 16 nesting levels are parser ceilings, not a
 promise that every input fits the host's 500,000-step / 16 MiB budget.
 
-Offline tests: concatenate `src/main.lua` and `tests/test_play_next.lua`
-with a newline, then evaluate the chunk in Blood `pkg/lua` or run from here:
+Offline tests: evaluate `src/main.lua` followed by **one** `tests/*.lua`
+file per Blood `pkg/lua` VM, with `max_steps = 500_000`,
+`max_mem_bytes = 16_777_216` and `max_depth = 64`.
+The stress fixture covers 200 games.
+For a functional check without the VM limits, run from here:
 
 ```sh
-cat src/main.lua tests/test_play_next.lua | lua5.1 -
+for suite in tests/*.lua; do cat src/main.lua "$suite" | lua5.1 - || exit 1; done
 ```
 
 MIT; see [LICENSE](LICENSE).

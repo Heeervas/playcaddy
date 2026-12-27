@@ -14,19 +14,16 @@ local function utf8(n)
     return string.char(240 + math.floor(n / 262144), tail(n / 4096), tail(n / 64), tail(n))
 end
 
+local sub, find, byte, match = string.sub, string.find, string.byte, string.match
 local function decode(s)
     assert(type(s) == 'string' and #s <= 65536)
     local pos = 1
-    local function peek()
-        local c = s:sub(pos, pos)
-        if c == ' ' or c == '\n' or c == '\t' or c == '\r' then
-            pos = s:find('[^ \r\n\t]', pos) or #s + 1
-            return s:sub(pos, pos)
-        end
-        return c
+    local function skip_space()
+        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
+        return sub(s, pos, pos)
     end
     local function hex()
-        local h = assert(s:match('^%x%x%x%x', pos))
+        local h = assert(match(s, '^%x%x%x%x', pos))
         pos = pos + 4
         return tonumber(h, 16)
     end
@@ -34,21 +31,21 @@ local function decode(s)
         local parts
         pos = pos + 1
         while true do
-            local stop = assert(s:find('["\\%z\1-\31]', pos))
-            local part = s:sub(pos, stop - 1)
+            local stop = assert(find(s, '["\\%z\1-\31]', pos))
+            local part = sub(s, pos, stop - 1)
             pos = stop + 1
-            local c = s:sub(stop, stop)
+            local c = sub(s, stop, stop)
             if c == '"' and not parts then return part end
             parts = parts or {}
             parts[#parts + 1] = part
             if c == '"' then return table.concat(parts) end
             assert(c == '\\')
-            local esc = s:sub(pos, pos)
+            local esc = sub(s, pos, pos)
             pos = pos + 1
             if esc == 'u' then
                 local n = hex()
                 if n >= 55296 and n <= 56319 then
-                    assert(s:sub(pos, pos + 1) == '\\u')
+                    assert(sub(s, pos, pos + 1) == '\\u')
                     pos = pos + 2
                     local low = hex()
                     assert(low >= 56320 and low <= 57343)
@@ -63,46 +60,87 @@ local function decode(s)
     end
     local function value(depth)
         assert(depth <= 16)
-        local c = peek()
-        if c == '"' then return quoted() end
+        local c = sub(s, pos, pos)
+        if c <= ' ' then c = skip_space() end
+        if c == '"' then
+            local plain, next_pos = match(s, '^"([^"\\%z\1-\31]*)"()', pos)
+            if not next_pos then return quoted() end
+            pos = next_pos
+            return plain
+        end
         if c == '{' or c == '[' then
             local result, close = {}, c == '{' and '}' or ']'
-            local seen = c == '{' and {}
-            if not seen then setmetatable(result, array) end
+            local is_object, null_keys = c == '{', nil
+            if not is_object then setmetatable(result, array) end
             pos = pos + 1
-            if peek() ~= close then
+            local first = sub(s, pos, pos)
+            if first <= ' ' then first = skip_space() end
+            if first ~= close then
                 while true do
-                    if seen then
-                        assert(peek() == '"')
-                        local key = quoted()
-                        assert(not seen[key] and peek() == ':')
-                        seen[key] = true
-                        pos = pos + 1
-                        local v = value(depth + 1)
-                        if v ~= null then result[key] = v end
+                    if is_object then
+                        -- Compact field names include the colon in one scan. Escaped
+                        -- keys and spaced JSON still use the full string parser.
+                        local key, digits, next_pos = match(s, '^"([%w_]+)":(%d*)()', pos)
+                        if next_pos then
+                            pos = next_pos
+                        else
+                            assert(skip_space() == '"')
+                            key = quoted()
+                            assert(skip_space() == ':')
+                            pos = pos + 1
+                        end
+                        assert(result[key] == nil and depth < 16)
+                        -- Compact counters and IDs dominate library snapshots.
+                        local v
+                        if next_pos and digits ~= '' then
+                            local suffix = byte(s, pos)
+                            if suffix == 44 or suffix == 125 then -- comma or closing brace
+                                assert(#digits == 1 or byte(digits) ~= 48)
+                                v = assert(tonumber(digits))
+                                assert(v < math.huge)
+                            else
+                                -- A fraction or exponent needs the full number grammar.
+                                pos = pos - #digits
+                            end
+                        end
+                        if v == nil then v = value(depth + 1) end
+                        result[key] = v
+                        if v == null then
+                            null_keys = null_keys or {}
+                            null_keys[#null_keys + 1] = key
+                        end
                     else
                         result[#result + 1] = value(depth + 1)
                     end
-                    local sep = peek()
+                    local sep = sub(s, pos, pos)
+                    if sep <= ' ' then sep = skip_space() end
                     if sep == close then break end
                     assert(sep == ',')
                     pos = pos + 1
                 end
             end
             pos = pos + 1
+            -- Keep nulls until duplicate-key validation finishes.
+            if null_keys then
+                for _, key in ipairs(null_keys) do result[key] = nil end
+            end
             return result
         end
-        local token = assert(s:match('^[%w%.%+%-]+', pos))
+        local token = assert(match(s, '^[%w%.%+%-]+', pos))
         pos = pos + #token
         if token == 'null' then return null end
         if token == 'true' then return true end
         if token == 'false' then return false end
+        -- Lua's tonumber also accepts hex, leading plus and incomplete decimals.
+        local mantissa = token:match('^([^eE]+)[eE][+-]?%d+$') or token
+        assert(not mantissa:match('^%-?0%d'))
+        assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
         local n = assert(tonumber(token))
         assert(math.abs(n) < math.huge)
         return n
     end
     local result = value(0)
-    assert(peek() == '')
+    assert(skip_space() == '')
     return result
 end
 
@@ -142,9 +180,9 @@ local function text(s, limit) return type(s) == 'string' and #s <= limit and s:f
 local function digest(raw)
     local a, b = 17, 31
     for i = 1, #raw do
-        local byte = raw:byte(i)
-        a = (a * 257 + byte) % 2147483647
-        b = (b * 263 + byte) % 2147483629
+        local part = byte(raw, i)
+        a = (a * 257 + part) % 2147483647
+        b = (b * 263 + part) % 2147483629
     end
     return string.format('%08x%08x', a, b)
 end
@@ -158,6 +196,19 @@ local function save(key, value)
     local ack = rpc('kv.set', args)
     if not ack or ack.ok ~= true then return failure('write_failed') end
     return '{"ok":true}'
+end
+
+-- Sanitize display copies only, never KV identities. Remove controls before
+-- matching schemes so a split prefix cannot reappear after filtering.
+local function sanitize(s, multiline)
+    s = s:gsub(multiline and '[%z\1-\9\11-\31\127]' or '[%z\1-\31\127]', '')
+    s = s:gsub('<', '('):gsub('>', ')')
+    if s:find(':', 1, true) then
+        s = s:gsub('[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:', 'javascript_')
+        s = s:gsub('[vV][bB][sS][cC][rR][iI][pP][tT]:', 'vbscript_')
+        s = s:gsub('[dD][aA][tT][aA]:[tT][eE][xX][tT]/[hH][tT][mM][lL]', 'data_text_html')
+    end
+    return s
 end
 
 local function ui(slot, component, payload)
@@ -236,17 +287,17 @@ function ui_resolve(raw)
     if p.slot == 'game.context_actions' or p.slot == 'settings.mindgame' then
         return ui(p.slot, 'actions', {actions = {{id = 'mindgame.save', label = 'Add personal note'}}})
     end
-    if p.slot ~= 'details.mindgame' and p.slot ~= 'details.notes' then return 'null' end
+    if p.slot ~= 'details.notes' then return 'null' end
     local id = game_id(p)
     local n = id and read_notes(id)
     if not n then return 'null' end
     local rows = {}
-    if n.note then rows[#rows + 1] = {label = 'Note', value = n.note} end
+    if n.note then rows[#rows + 1] = {label = 'Note', value = sanitize(n.note, true)} end
     if n.score then rows[#rows + 1] = {label = 'My review', value = encode(n.score) .. '/10'} end
-    if n.moods and #n.moods > 0 then rows[#rows + 1] = {label = 'Mood', value = table.concat(n.moods, ' · ')} end
+    if n.moods and #n.moods > 0 then rows[#rows + 1] = {label = 'Mood', value = sanitize(table.concat(n.moods, ' · '))} end
     for i = #n.journal, 1, -1 do
         local e = n.journal[i]
-        rows[#rows + 1] = {label = e.date or 'Journal', value = e.text}
+        rows[#rows + 1] = {label = e.date and sanitize(e.date) or 'Journal', value = sanitize(e.text, true)}
     end
     if #rows == 0 then return 'null' end
     return ui(p.slot, 'metadata-rows', {rows = rows})

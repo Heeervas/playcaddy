@@ -82,4 +82,27 @@ test('incomplete and rejected generations never replace a report; empty year col
     assert(invoke(generate_action).ok and not view('fullscreen.home') and not view('settings.year-in-review'))
 end)
 
+test('genres fold once per game, keep first spelling, sort by time then name and stop at 16', function()
+    local genres = {'RPG', 'rpg', 'Zebra', 'Alpha'}
+    for i = 1, 16 do genres[#genres + 1] = string.format('Other%02d', i) end
+    games = encode({games = {{id = 1, name = 'A', genres = genres}, {id = 2, name = 'B', genres = {'Rpg', 'Zebra'}}}})
+    sessions = [[{"sessions":[{"game_id":1,"year":2026,"month":1,"duration_s":100},
+        {"game_id":2,"year":2026,"month":1,"duration_s":50}]}]]
+    assert(invoke(generate_action).ok)
+    local rows = db['review:2026'].genres
+    assert(#rows == 16 and rows[1].name == 'RPG' and rows[1].seconds == 150)
+    assert(rows[2].name == 'Zebra' and rows[3].name == 'Alpha' and rows[16].name == 'Other13')
+end)
+
+test('JSON numbers must have a decimal integer part and complete fraction and exponent', function()
+    assert(ui_resolve('{"slot":"other","n":-0.25E+2,"positive":1.25e-2}') == 'null')
+    for _, token in ipairs({'0x10', '+1', '01', '-01', '.5', '1.', '1e', '1e+'}) do
+        assert(not pcall(ui_resolve, '{"slot":"other","n":' .. token .. '}'), token)
+    end
+end)
+
+test('compact and escaped keys cannot shadow a null field', function()
+    assert(not pcall(ui_resolve, [[{"slot":null, "\u0073lot" : "game.context_actions"}]]))
+end)
+
 return tostring(passed)

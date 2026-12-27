@@ -1,5 +1,5 @@
 -- Concatenate after src/main.lua. The fixture crosses the JSON-string boundary.
-local passed, db, writes, denied, games = 0
+local passed, db, writes, denied, games, queries = 0
 function host_call(method, raw)
     local p = decode(raw)
     if method == denied then return '{"ok":false}' end
@@ -10,12 +10,15 @@ function host_call(method, raw)
         db[p.key] = p.value
         return '{"ok":true,"error":null}'
     end
-    if method == 'games.query' then return games end
+    if method == 'games.query' then
+        queries = queries + 1
+        return games
+    end
     error('unexpected call')
 end
 
 local function test(name, fn)
-    db, writes, denied, games = {}, {}, nil, nil
+    db, writes, denied, games, queries = {}, {}, nil, nil, 0
     local ok, err = pcall(fn)
     if not ok then error(name .. ': ' .. tostring(err)) end
     passed = passed + 1
@@ -41,14 +44,14 @@ local function change(action, id, rank, name)
 end
 
 test('add, insert at rank and move in both directions', function()
-    assert(not view('settings.listicles') and not view('details.listicles', 3))
+    assert(not view('settings.listicles') and not view('details.game-relations', 3))
     assert(change('add', 1).ok and change('add', 3).ok and change('add', 2, 2).ok)
     assert(change('add', 2).ok and #writes == 3)
-    assert(view('details.listicles', 2).items[1].rank == 2)
+    assert(view('details.game-relations', 2).items[1].rank == 2)
     assert(change('reorder', 3, 1).ok)
     games = '{"games":[{"id":3,"name":"Orbit"}]}'
     local items = view('settings.listicles').items
-    assert(items[1].subtitle == 'Orbit' and items[2].subtitle == 'Game 1')
+    assert(queries == 1 and items[1].subtitle == 'Orbit' and items[2].subtitle == 'Game 1')
     assert(#items == 3 and items[1].game_id == 3 and items[2].game_id == 1 and items[3].game_id == 2)
     assert(change('reorder', 3, 3).ok and view('game.badges', 3).badges[1].label == 'Backlog #3')
 end)
@@ -70,6 +73,31 @@ test('missing membership, invalid rank and corrupt reads do not rewrite lists', 
     assert(change('remove', 1).error == 'write_failed')
     denied, db.lists = nil, {{name = 'Bad', ids = {1, 1}}}
     assert(change('add', 2).error == 'lists_unavailable' and #writes == 1)
+end)
+
+local tags_in, tags_out = '<spoiler>x</spoiler><Esc>', '(spoiler)x(/spoiler)(Esc)'
+local uri_in, uri_out = 'javascript:alert(1)vbscript:xdata:text/html,x', 'javascript_alert(1)vbscript_xdata_text_html,x'
+
+test('list and member names are plain text on every surface', function()
+    assert(change('add', 1, nil, tags_in .. uri_in).ok)
+    games = encode({games = {{id = 1, name = 'Java\nScript:' .. tags_in .. uri_in}}})
+    local item = view('settings.listicles').items[1]
+    assert(item.title == tags_out .. uri_out and item.subtitle == 'javascript_' .. tags_out .. uri_out)
+    assert(view('game.badges', 1).badges[1].label == item.title .. ' #1')
+    assert(view('details.game-relations', 1).items[1].title == item.title)
+end)
+
+test('empty membership never queries the entire library or overwrites corrupt lists', function()
+    db.lists = {{name = 'Empty', ids = setmetatable({}, array)}}
+    assert(not view('settings.listicles') and queries == 0)
+    assert(change('add', 1).error == 'lists_unavailable' and #writes == 0)
+end)
+
+test('JSON numbers must have a decimal integer part and complete fraction and exponent', function()
+    assert(ui_resolve('{"slot":"other","n":-0.25E+2,"positive":1.25e-2}') == 'null')
+    for _, token in ipairs({'0x10', '+1', '01', '-01', '.5', '1.', '1e', '1e+'}) do
+        assert(not pcall(ui_resolve, '{"slot":"other","n":' .. token .. '}'), token)
+    end
 end)
 
 return tostring(passed)

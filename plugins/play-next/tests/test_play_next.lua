@@ -76,4 +76,34 @@ test('partial query and rejected writes preserve picks; complete empty snapshot 
     assert(decode(job_run('{"games":[]}')).ok and not view('fullscreen.home'))
 end)
 
+local tags_in, tags_out = '<spoiler>x</spoiler><Esc>', '(spoiler)x(/spoiler)(Esc)'
+local uri_in, uri_out = 'javascript:alert(1)vbscript:xdata:text/html,x', 'javascript_alert(1)vbscript_xdata_text_html,x'
+
+test('SQLite zero flags remain eligible, ones exclude hidden and completed games', function()
+    games = [[{"games":[{"id":1,"name":"Open","is_hidden":0,"completed":0},
+        {"id":2,"name":"Hidden","is_hidden":1},{"id":3,"name":"Done","completed":1}]}]]
+    assert(invoke(refresh_action).ok)
+    local picks = db.picks.picks
+    assert(#picks == 1 and picks[1].game_id == 1)
+end)
+
+test('cached titles and subtitles render as plain text, never arbitrary KV fields', function()
+    db.picks = {picks = {{game_id = 1, title = tags_in .. uri_in, score = 10,
+        subtitle = 'VBScript:x\n', extra = '<div>'}}}
+    local card = view('fullscreen.home').cards[1]
+    assert(card.title == tags_out .. uri_out and card.subtitle == 'vbscript_x' and not card.extra)
+    assert(view('settings.play-next').rows[2].value == card.title .. ' · vbscript_x')
+end)
+
+test('JSON numbers must have a decimal integer part and complete fraction and exponent', function()
+    assert(ui_resolve('{"slot":"other","n":-0.25E+2,"positive":1.25e-2}') == 'null')
+    for _, token in ipairs({'0x10', '+1', '01', '-01', '.5', '1.', '1e', '1e+'}) do
+        assert(not pcall(ui_resolve, '{"slot":"other","n":' .. token .. '}'), token)
+    end
+end)
+
+test('compact and escaped keys cannot shadow a null field', function()
+    assert(not pcall(ui_resolve, [[{"slot":null, "\u0073lot" : "game.context_actions"}]]))
+end)
+
 return tostring(passed)

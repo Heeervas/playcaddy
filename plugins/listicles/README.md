@@ -18,9 +18,8 @@ The `lists` KV record stores `{name,ids}` groups in creation order. Array
 position alone determines rank; serialize edits to this document. No changes
 to the library or Core collections. `settings.listicles` resolves all ranked
 entries in one `games.query` batch (or inline `games` with `id` and `name`),
-falling back to IDs for missing titles. `details.listicles` (reference alias
-`details.game-relations`) and `game.badges` show only memberships for the
-selected game.
+falling back to IDs for missing titles. `details.game-relations` and
+`game.badges` show only memberships for the selected game.
 
 ## Sandbox contract
 

@@ -16,8 +16,9 @@ journal entry, `text` (1,024 bytes) and an optional `date` label (32 bytes).
 Replaying an identical entry does not append or reapply edits; reusing an ID
 with different contents fails. Serialize edits to the same `notes:<game_id>`.
 
-`details.mindgame` and its reference-theme alias `details.notes` show the note,
-review, mood tags and newest journal entries first. Empty sections collapse.
+`details.notes` shows the note, review, mood tags and newest journal entries
+first. Empty sections collapse. Display filtering preserves line breaks in notes
+and journal text without changing the saved contents.
 Notes are plain text and stay in plugin-owned local storage, not game metadata.
 
 ## Sandbox contract
