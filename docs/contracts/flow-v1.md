@@ -1,4 +1,6 @@
-# Flow Launcher Enhanced Integration Contract v1
+# Flow Launcher Enhanced Integration Contract — Frozen v1
+
+**Frozen v1** following Wave 1–6 implementation verification. The atomic fallback projection is `flow.json` in the PlayCaddy profile.
 
 ## 1. Two Components
 1. `/plugins/flow-exporter/`: First-party Lua plugin publishing an incremental, atomic JSON search projection (used when PlayCaddy is closed).

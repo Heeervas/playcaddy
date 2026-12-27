@@ -45,20 +45,26 @@ $libraries = @(
     "mfplat", "mfreadwrite", "mfuuid", "d3d11", "dxguid"
 ) | ForEach-Object { "-l$_" }
 
-$clangArgs = @(
+$compileArgs = @(
     "--target=x86_64-pc-windows-msvc",
     "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-    "-D_WIN32_WINNT=0x0A00",
-    "-fuse-ld=lld",
-    "-o", $exe
+    "-D_WIN32_WINNT=0x0A00"
 )
 if ($WindowsSdkVersion) {
-    $clangArgs += @("-Xmicrosoft-windows-sdk-version", $WindowsSdkVersion)
+    $compileArgs += @("-Xmicrosoft-windows-sdk-version", $WindowsSdkVersion)
 }
-$clangArgs += $sources
-$clangArgs += $libraries
+$webviewArgs = $compileArgs + @(
+    "-c", (Join-Path $PSScriptRoot "webview2\win_webview2.c"),
+    "-o", (Join-Path $buildDir "win_webview2.obj")
+)
+$clangArgs = $compileArgs + @("-fuse-ld=lld", "-o", $exe) + $sources + $libraries
 
 & $Clang --version
+Write-Output "clang $($webviewArgs -join ' ')"
+& $Clang $webviewArgs
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}
 Write-Output "clang $($clangArgs -join ' ')"
 & $Clang $clangArgs
 if ($LASTEXITCODE -ne 0) {

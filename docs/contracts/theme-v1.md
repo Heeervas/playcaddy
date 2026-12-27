@@ -1,4 +1,6 @@
-# Theme Spec v1 (Candidate — One Renderer, Two Declarative Profiles)
+# Theme Spec — Frozen v1
+
+**Frozen v1** following Wave 1–6 implementation verification. Desktop and Fullscreen share the renderer; `details.<section>` contributions follow the resolved section order.
 
 ## 1. Declarative Package (`themes/<id>/theme.toml`)
 No XAML, no executable code inside themes. Override precedence:

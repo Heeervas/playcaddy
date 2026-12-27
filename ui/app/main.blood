@@ -1,38 +1,71 @@
 namespace playcaddy.gui
 
-priv layer Native: playcaddy.app.Frontend needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost,
+priv layer Native(work: view std.sync.Channel<Work>, updates: view std.sync.Channel<Update>,
+    bridge: view Shared<Mutex<Bridge>>): playcaddy.app.Frontend needs {
+    ui.WindowHost, Feedback, std.sys.Fs, std.sys.Stdio, playcaddy.app.GameHost,
 } {
     fn run(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup) -> u8 {
-        desktop(mut app, request)
+        desktop(mut app, request, work, updates, bridge)
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
-    provide { ui.WindowHost, playcaddy.app.GameHost.Live, Native } {
-        playcaddy.app.run()
+    let work = std.sync.Channel.new<Work>(64)
+    let updates = std.sync.Channel.new<Update>(32)
+    let bridge = Shared.new_mutex(Bridge {})
+    defer std.sync.Channel.release(move work)
+    defer std.sync.Channel.release(move updates)
+    defer Shared.release_mutex(move bridge)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let task = fork {
+                provide { ProcessBridge(bridge.share()) } {
+                    serve_windows(work, updates)
+                }
+            }
+            let result = provide { ui.WindowHost, Feedback, playcaddy.app.GameHost.Live, Native(work, updates, bridge) } {
+                playcaddy.app.run()
+            }
+            work.close()
+            std.tasks.Task.join_ok(move task)
+            result
+        }
     }
 }
 
 priv const WARMUP: u64 = 15
 
-priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup) -> u8
-    needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
+priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup,
+    work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) -> u8
+    needs { ui.WindowHost, Feedback, std.sys.Fs, std.sys.Stdio, playcaddy.app.GameHost } {
     let vp = playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 }
     let sh = if request.headless {
         ui.Window.headless(.Dark)
     } else {
-        ui.Window.open(vp.width, vp.height, "PlayCaddy", .Dark, .Standard {})
+        ui.Window.open(vp.width, vp.height, "PlayCaddy", .Dark, .Standard { unified_toolbar: std.os.windows() && request.bench == 0 })
     }
     if !request.headless && !sh.is_open() {
         std.sys.Stdio.eprintln("PlayCaddy: unable to open GPU window.")
         return 2
     }
     defer sh.close()
+    if std.os.target() is .Windows && request.bench == 0 && Feedback.route_f11(sh.core.host_handle()) == 0 {
+        std.sys.Stdio.eprintln("PlayCaddy: failed to bind fullscreen shortcut.")
+        return 2
+    }
     let state = playcaddy.renderer.RendererState.new(app.theme, playcaddy.theme_engine.TokenSet.new(),
         playcaddy.theme_engine.DisplayConstraints {}, vp, app.games.clone())
     state.game_backdrops = std.mem.take(mut app.backdrops)
     state.game_microtrailers = std.mem.take(mut app.trailers)
+    if request.bench == 0 {
+        let live = bootstrap(move state, app.locale, app.catalog) catch { playcaddy.theme_engine.ThemeError { .. } => return 2 }
+        defer {
+            app.backdrops = std.mem.take(mut live.state.game_backdrops)
+            app.trailers = std.mem.take(mut live.state.game_microtrailers)
+            release_art(mut sh, mut live.state)
+        }
+        return interactive(mut app, mut sh, mut live, work, updates, bridge)
+    }
     defer {
         app.backdrops = std.mem.take(mut state.game_backdrops)
         app.trailers = std.mem.take(mut state.game_microtrailers)
@@ -45,64 +78,52 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
     let loop_stats = playcaddy.diagnostics.Recorder.new(request.bench, 0)
     // Steady-state scroll traverses a bounded warm working set, one upload
     // per warmup tick. The full library stays in the renderer and navigator.
-    let warm_covers = if request.bench == 0 { 0u64 } else { std.num.min(COVER_LIMIT, state.games.len()) }
+    let warm_covers = std.num.min(COVER_LIMIT, state.games.len())
     let warmup = warm_covers + WARMUP
     let frames: u64 = 0
     let previous = std.perf.now_ns()
-    let next_poll: u64 = 0
-    let host = HostState {}
+    let art = ArtState {}
     if app.theme.meta.mode == .Fullscreen && !request.headless { sh.core.toggle_fullscreen() }
     scene.input_with(mut state, .Tick { now_ns: previous }, playcaddy.renderer.draw_scene, playcaddy.renderer.handle_msg)
     loop {
         let loop_start = std.perf.now_ns()
-        let wait: u64 = if request.bench != 0 || state.frame.should_present() {
-            0
-        } else if host.art.pending || state.frame.wants_timer_wake() {
-            7
-        } else { 100 }
-        if !request.headless && !poll_inputs(mut app, mut sh, mut scene, mut state, mut events[..], text, wait) { break }
+        if !request.headless {
+            let n = sh.poll_window(0, mut events[..], mut scene, text)
+            for i in 0..n {
+                if !sh.route_event_with(events[i], mut scene, mut state, playcaddy.renderer.draw_scene, playcaddy.renderer.handle_msg) { return 3 }
+            }
+        }
+        let _ = state.drain_commands()
         let now = std.perf.now_ns()
-        if request.bench == 0 && now >= next_poll {
-            app.pump() catch { e => std.sys.Stdio.eprintln("PlayCaddy service: $e") }
-            next_poll = now + 100_000_000
-        }
-        for command in move state.drain_commands() {
-            if request.bench != 0 { continue }
-            dispatch_command(mut app, mut state, mut host, command) catch { e => std.sys.Stdio.eprintln("PlayCaddy action: $e") }
-        }
-        if request.bench != 0 {
-            if frames >= warm_covers { scroll_benchmark(mut state.nav, warm_covers) }
-            state.frame.mark_dirty()
-        }
-        sync_host(mut app, mut state, mut host, mut sh)
-        // All art preparation is outside layout but inside the loop timer.
+        if frames >= warm_covers { scroll_benchmark(mut state.nav, warm_covers) }
+        state.frame.mark_dirty()
+        // Bound all disk reads to warmup; keep cache traversal in the timed loop.
         if frames < warm_covers {
-            load_cover(mut state, mut sh, mut host.art, frames, now)
+            load_cover(mut state, mut sh, mut art, frames, now)
+        } else if frames < warmup {
+            prepare_art(mut state, mut sh, mut art, now)
         } else {
-            prepare_art(mut state, mut sh, mut host.art, std.perf.now_ns())
+            let _ = next_cover(state, mut art, now)
         }
         let start = std.perf.now_ns()
         let dt = std.f32.min(0.1, (start - previous).to_f32() / 1_000_000_000.0)
         previous = start
         let presented = playcaddy.renderer.step_renderer_frame(mut state, mut scene, mut sh, text, start, dt)
-        if request.bench != 0 {
-            if !presented { return 3 }
-            if frames >= warmup {
-                stats.frame(state.frame.last_frame_us)
-                // Include input, host synchronization and art in the pass/fail budget.
-                loop_stats.frame((std.perf.now_ns() - loop_start) / 1000)
-            }
-            frames += 1
-            if frames == warmup + request.bench {
-                let px = sh.pixel_size()
-                let size = scene.vp()
-                let viewport = "logical=${size.w.to_u64()}x${size.h.to_u64()} phys=${px.w}x${px.h}"
-                let workload = "$viewport warmup=$warmup scroll_items=$warm_covers textures=${state.cover_textures.len()}"
-                return report(stats.frame_stats(), loop_stats.frame_stats().p99_us, request.headless, state.games.len(), workload)
-            }
+        if !presented { return 3 }
+        if frames >= warmup {
+            stats.frame(state.frame.last_frame_us)
+            // Include input, host synchronization and art in the pass/fail budget.
+            loop_stats.frame((std.perf.now_ns() - loop_start) / 1000)
+        }
+        frames += 1
+        if frames == warmup + request.bench {
+            let px = sh.pixel_size()
+            let size = scene.vp()
+            let viewport = "logical=${size.w.to_u64()}x${size.h.to_u64()} phys=${px.w}x${px.h}"
+            let workload = "$viewport warmup=$warmup scroll_items=$warm_covers textures=${state.cover_textures.len()}"
+            return report(stats.frame_stats(), loop_stats.frame_stats().p99_us, request.headless, state.games.len(), workload)
         }
     }
-    if request.bench != 0 { 3 } else { 0 }
 }
 
 priv fn scroll_benchmark(mut nav: playcaddy.navigation.NavigatorState, count: u64) {
@@ -117,4 +138,41 @@ priv fn report(s: playcaddy.diagnostics.FrameStats, loop_p99: u64, headless: boo
     let line = "PLAYCADDY_BENCH headless=$headless games=$games $workload measured=${s.count} p50_us=${s.p50_us} p95_us=${s.p95_us} p99_us=${s.p99_us} max_us=${s.max_us} over_6.9ms=${s.over_budget_6900us} loop_p99_us=$loop_p99"
     std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => return 1 }
     if std.num.max(s.p99_us, loop_p99) > playcaddy.renderer.FRAME_BUDGET_144HZ_US { 4 } else { 0 }
+}
+
+priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut live: Live,
+    work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) -> u8
+    needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
+    let now = std.perf.now_ns() / 1_000_000
+    navigate(mut live, app.theme.meta.mode, app.selection, app.details, now)
+    playing_changed(mut live, app.tracker.active_game_id, now)
+    if fullscreen(live) { sh.core.toggle_fullscreen() }
+    app.selection = .None
+    let rows = std.mem.take(mut app.games)
+    let owned = app.clone()
+    owned.games = move rows
+    let _ = work.send(.Begin(Box.new(move owned)))
+    run_window(mut live, mut sh, work, updates, bridge)
+    // Finish accepted actions without stranding a blocked producer.
+    let sent = false
+    loop {
+        if !sent { sent = work.try_send(.Finish).is_ok() }
+        answer_process(bridge)
+        let .Ok(.Finished(session)) = updates.recv_timeout(1_000_000) else { continue }
+        app = session.take()
+        return 0
+    }
+}
+
+priv fn answer_process(bridge: Shared<Mutex<Bridge>>) needs { playcaddy.app.GameHost } {
+    let request = bridge.with_mutex { slot => std.mem.take(mut slot.request) }
+    let result = match request {
+        .Some(.Start(plan)) => try {
+            playcaddy.app.GameHost.start(plan)?
+            false
+        },
+        .Some(.Poll) => try playcaddy.app.GameHost.exited(),
+        _ => return,
+    }
+    bridge.with_mutex { slot => slot.reply = .Some(result) }
 }

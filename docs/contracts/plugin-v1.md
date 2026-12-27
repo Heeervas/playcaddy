@@ -1,4 +1,6 @@
-# Plugin Protocol v1 (Candidate — Frozen After W3 Five-Pilot Dogfood)
+# Plugin Protocol — Frozen v1
+
+**Frozen v1** following Wave 1–6 implementation verification. Provider-scoped `auth:<provider>` grants authorize `auth.request` only for that provider; `details.<section>` targets a known theme section.
 
 ## 1. Manifest (`plugins/<slug>/plugin.toml`)
 Every plugin lives in its own self-contained package under `/plugins/<slug>/` with zero imports of Core internals or sibling plugins. Auto-discovered via `plugin.toml`.
