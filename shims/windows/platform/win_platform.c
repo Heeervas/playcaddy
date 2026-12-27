@@ -865,10 +865,11 @@ static pc_status launch_suspended(const wchar_t *exe, wchar_t *command_line, con
 
 /*
  * Assigns the suspended child to a job. Windows refuses a job with UI limits when the child
- * already inherited a job from us, so that case retries without them and reports it.
+ * already inherited a job from us; unless require_ui_limits is set, retry without UI limits
+ * and report ui_limits_applied = false.
  */
-static pc_status contain_process(pc_worker *worker, uint64_t memory_limit, bool *ui_limits_applied,
-                                 uint32_t *os_error)
+static pc_status contain_process(pc_worker *worker, uint64_t memory_limit, bool require_ui_limits,
+                                 bool *ui_limits_applied, uint32_t *os_error)
 {
     DWORD error = ERROR_SUCCESS;
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -883,7 +884,7 @@ static pc_status contain_process(pc_worker *worker, uint64_t memory_limit, bool 
         }
         error = GetLastError();
         close_handle(&worker->job);
-        if (error != ERROR_ACCESS_DENIED) {
+        if (require_ui_limits || error != ERROR_ACCESS_DENIED) {
             break;
         }
     }
@@ -918,8 +919,8 @@ static pc_status start_worker(pc_worker *worker, const pc_worker_options *option
         goto cleanup;
     }
     worker->process = process.hProcess;
-    status = contain_process(worker, options->memory_limit_bytes, &info->ui_limits_applied,
-                             os_error);
+    status = contain_process(worker, options->memory_limit_bytes, options->require_ui_limits,
+                             &info->ui_limits_applied, os_error);
     if (status == PC_OK && ResumeThread(process.hThread) == (DWORD)-1) {
         status = fail_with(os_error, GetLastError());
     }
