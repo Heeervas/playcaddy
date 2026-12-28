@@ -1,0 +1,153 @@
+namespace playcaddy.gui
+
+priv const PICTURE_BYTES: u64 = 32 * 1024 * 1024
+priv const THEME_BYTES: u64 = 65_536
+
+/// Everything the drawer does with the database and the disk, away from drawing. What goes wrong comes
+/// back as an answer, so that his changes are still there and he can read why.
+priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> DrawerData
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost } fails { playcaddy.app.AppError } {
+    match ask {
+        .Start => DrawerData.Started { manifests: (try app.plugins()).ok(), themes: read_themes(app), own: read_own_theme(app) },
+        .Load(id) => {
+            let (form, terms) = read_form(app, id) ?? (.None, [])
+            DrawerData.Loaded { id, form, terms }
+        },
+        .Facts(id) => {
+            let (form, terms) = read_form(app, id) ?? (.None, [])
+            let folder = false
+            if (try app.metadata(id)).ok() is .Some(raw) {
+                let info = try std.sys.Fs.lstat(raw.game.install_directory)
+                folder = !raw.game.install_directory.is_empty() && info is .Ok(at) && at.kind == .Dir
+            }
+            DrawerData.Facts { id, form, terms, folder }
+        },
+        .Save { before, after, pictures, quiet } => save_form(mut app, before, after, pictures, quiet),
+        .Hide(id, hidden) => {
+            let done = try app.set_hidden(id, hidden)
+            told(done.is_ok(), if hidden { "Oculto. Lo tienes en Ocultos." } else { "De vuelta en la biblioteca." }, "No se pudo cambiar. El juego sigue como estaba.")
+        },
+        .Remove(id) => {
+            let done = try app.remove_game(id)
+            told(done.is_ok(), "Eliminado de la biblioteca.", "No se pudo eliminar. El juego sigue en la biblioteca.")
+        },
+        .Folder(id) => {
+            let done = try app.open_folder(id)
+            if done.is_ok() { .Done } else { .Told("No se pudo abrir la carpeta.", true) }
+        },
+        .Web(id, url) => {
+            let done = try app.open_link(id, url)
+            if done.is_ok() { .Done } else { .Told("No se pudo abrir el enlace.", true) }
+        },
+        .Settings { entries, before } => {
+            let done = try app.save_settings(entries)
+            if done.is_ok() { .Done } else { .SettingsFailed(before.clone()) }
+        },
+        .Theme(files) => {
+            let done: Option<()> = try write_theme(mut app, files)
+            if done.is_none() { .Told("No se pudo guardar el tema. Se pierde al cerrar PlayCaddy.", true) }
+            else if files.told.is_empty() { .Done } else { .Told(files.told.clone(), false) }
+        },
+        .Export { name, text } => {
+            let done: Option<str> = try export_theme(app, name, text)
+            if done is .Some(path) { .Told("Tema guardado en $path", false) } else { .Told("No se pudo exportar el tema.", true) }
+        },
+        .Import(path) => {
+            let read = try std.sys.Fs.read_regular_bounded_nofollow(path, THEME_BYTES)
+            let .Ok(bytes) = read else { return .Told("No se puede leer un tema en esa ruta.", true) }
+            let doc = (try playcaddy.theme_engine.parse_theme(bytes.to_str() ?? "")).ok()
+            if doc is .Some(theme) {
+                if theme.meta.mode == .Desktop { .Imported(theme.clone()) } else { .Told("Ese tema es para la pantalla completa, no para el escritorio.", true) }
+            } else { .Told("Ese archivo no es un tema de PlayCaddy.", true) }
+        },
+        .Job(id, retry) => {
+            let done = try app.change_job(id, retry)
+            if done.is_ok() { .Done } else { .Told(if retry { "La tarea ya no se puede reintentar." } else { "La tarea ya no se puede cancelar." }, true) }
+        },
+    }
+}
+
+priv fn told(ok: bool, good: str, bad: str) -> DrawerData { if ok { .Told(good.clone(), false) } else { .Told(bad.clone(), true) } }
+
+priv fn read_form(app: playcaddy.app.AppRuntime, id: i64) -> (Option<playcaddy.model.GameForm>, Vec<playcaddy.model.TermList>) needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let terms = playcaddy.db.list_term_names(mut db) ?? []
+    let form = (try playcaddy.db.load_game_form(mut db, id)).ok()
+    (form, terms)
+}
+
+priv fn save_form(mut app: playcaddy.app.AppRuntime, before: playcaddy.model.GameForm, after: playcaddy.model.GameForm, files: Vec<(str, str)>, quiet: bool) -> DrawerData
+    needs { std.sys.Fs, std.sys.Clock } {
+    let id = after.game_id
+    let pictures: Vec<playcaddy.app.NewPicture> = []
+    for file in files {
+        let read = (try read_picture(file.0, file.1)).ok()
+        if read is .Some(picture) { pictures.push(picture.clone()) }
+        else { return .SaveFailed { id, text: "No se pudo leer ${file.1}. No se ha guardado nada.", quiet } }
+    }
+    let done = (try app.save_game(before, after, pictures)).ok()
+    let .Some(placed) = done else { return .SaveFailed { id, text: "No se pudo guardar. Vuelve a intentarlo; tus cambios siguen aquí.", quiet } }
+    let (form, terms) = read_form(app, id) ?? (.None, [])
+    .Saved { sent: after.clone(), now: form ?? after.clone(), placed: placed.clone(), terms, quiet }
+}
+
+/// The file must really be a picture; its name decides nothing.
+priv fn read_picture(role: str, path: str) -> playcaddy.app.NewPicture needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, PICTURE_BYTES)?
+    let _ = image.decode(bytes, image.Caps.default())?
+    let first = bytes.view_of()[0]
+    let extension = if first == 137 { "png" } else if first == 255 { "jpg" } else if first == 'R' { "webp" } else { "img" }
+    playcaddy.app.NewPicture { role: role.clone(), extension, bytes }
+}
+
+priv fn themes_folder(app: playcaddy.app.AppRuntime) -> str { std.path.join(app.root, "themes") }
+
+/// His own themes, by name. A folder with something else in it is passed over.
+priv fn read_themes(app: playcaddy.app.AppRuntime) -> Vec<playcaddy.theme_engine.ThemeDocument> needs { std.sys.Fs } {
+    let out: Vec<playcaddy.theme_engine.ThemeDocument> = []
+    let folder = themes_folder(app)
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        let read = try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(std.path.join(folder, entry.name), "theme.toml"), THEME_BYTES)
+        let .Ok(bytes) = read else { continue }
+        if (try playcaddy.theme_engine.parse_theme(bytes.to_str() ?? "")).ok() is .Some(doc) && doc.meta.id == entry.name && doc.meta.mode == .Desktop && doc.meta.id != BUILT_IN {
+            out.push(doc.clone())
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(std.text.lower(a.meta.name), std.text.lower(b.meta.name)) }
+    out
+}
+
+priv fn read_own_theme(app: playcaddy.app.AppRuntime) -> playcaddy.theme_engine.TokenSet needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(themes_folder(app), "customnovax.toml"), THEME_BYTES) ?? std.bytes.Bytes.new()
+    if (try playcaddy.theme_engine.parse_overrides(bytes.to_str() ?? "")).ok() is .Some(doc) { doc.tokens.clone() } else { playcaddy.theme_engine.TokenSet.new() }
+}
+
+priv fn write_theme(mut app: playcaddy.app.AppRuntime, files: ThemeFiles) needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError, std.sys.IoError } {
+    if app.read_only { fail playcaddy.app.AppError.InvalidAction }
+    let folder = themes_folder(app)
+    std.sys.Fs.make_dir_all(folder)?
+    if files.own is .Some(text) { std.sys.Fs.write_atomic(std.path.join(folder, "customnovax.toml"), std.bytes.of_str(text))? }
+    if files.document is .Some((id, text)) {
+        let place = std.path.join(folder, id)
+        std.sys.Fs.make_dir_all(place)?
+        std.sys.Fs.write_atomic(std.path.join(place, "theme.toml"), std.bytes.of_str(text))?
+    }
+    std.sys.Fs.write_atomic(std.path.join(app.root, "customnovax.overrides.toml"), std.bytes.of_str(files.active))?
+    if files.current is .Some(id) { app.save_settings([("appearance.desktop_theme_id", std.json.encode(id))])? }
+}
+
+/// A new file every time: an export never replaces another.
+priv fn export_theme(app: playcaddy.app.AppRuntime, name: str, text: str) -> str needs { std.sys.Fs } fails { playcaddy.app.AppError, std.sys.IoError } {
+    if app.read_only { fail playcaddy.app.AppError.InvalidAction }
+    let folder = std.path.join(app.root, "exports")
+    std.sys.Fs.make_dir_all(folder)?
+    let path = std.path.join(folder, "$name.toml")
+    let n: u64 = 2
+    while std.sys.Fs.exists(path)? {
+        path = std.path.join(folder, "$name-$n.toml")
+        n += 1
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    path
+}

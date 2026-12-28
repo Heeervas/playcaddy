@@ -1,0 +1,107 @@
+namespace playcaddy.app
+
+/// Accepts only what the drawer may hand over: his own folder and his own web link.
+priv layer OpenProbe: GameHost {
+    fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError } {
+        let .UriScheme { scheme, uri } = plan.target else { fail AppError.Launch }
+        if !(scheme == "folder" && uri == "/profile/nova") && !(scheme == "https" && uri == "https://example.org") { fail AppError.Launch }
+    }
+    fn exited() -> bool { false }
+}
+
+priv fn editor_profile() needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all("/profile/nova")?
+    let app = AppRuntime.open("/profile", Startup {}, "locales")?
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("INSERT INTO games(id,legacy_guid,name,install_directory,links_json) VALUES(7,'aaaaaaaa-0000-4000-8000-000000000001','Nova','/profile/nova','[{\"Name\":\"Web\",\"Url\":\"https://example.org\"}]'),(8,NULL,'Otra',NULL,NULL)")?
+    let _ = db.exec("INSERT INTO jobs(id,kind,payload_json,status,attempts,last_error,created_at,updated_at) VALUES (3,'action.invoke','{\"plugin\":\"p\",\"priority\":1,\"body\":\"{}\"}','Failed',2,'sin red','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")?
+}
+
+@tag("db_native")
+test "saving a game stores the picture, the row and the projection, and a failed save undoes the picture" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        editor_profile()?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        let before = { let db = app.database()?; defer playcaddy.db.Database.close(move db); playcaddy.db.load_game_form(mut db, 7)? }
+        let after = before.clone()
+        after.name = "Nova 2"
+        let cover = NewPicture { role: "cover", extension: "png", bytes: std.bytes.Bytes.from_vec(std.bytes.of_str("new picture")) }
+        let revision = app.revision
+        let placed = app.save_game(before, after, [cover.clone()])?
+        let .Some(row) = app.games.find_index({ g => g.id == 7 }) else { fail NotFound {} }
+        assert app.games[row].name == "Nova 2" && app.revision == revision + 1
+        assert placed == [("cover", app.games[row].cover_path.clone())]
+        assert std.sys.Fs.read(app.games[row].cover_path)? == std.bytes.of_str("new picture")
+        assert std.sys.Fs.read_text("/profile/flow.json")?.contains("Nova 2")
+        // The database refuses: the draft's new picture must not stay behind.
+        {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TRIGGER no_edit BEFORE UPDATE ON games BEGIN SELECT RAISE(ABORT, 'full'); END")?
+        }
+        let failing = after.clone()
+        failing.name = "Nova 3"
+        let other = NewPicture { role: "logo", extension: "png", bytes: std.bytes.Bytes.from_vec(std.bytes.of_str("other")) }
+        let files = std.sys.Fs.list("/profile/media/library/aaaaaaaa-0000-4000-8000-000000000001")?.len()
+        assert (try app.save_game(after, failing, [other.clone(), cover.clone()])).err() == .Some(.Database)
+        assert std.sys.Fs.list("/profile/media/library/aaaaaaaa-0000-4000-8000-000000000001")?.len() == files
+        assert std.sys.Fs.exists(app.games[row].cover_path)? && app.games[row].name == "Nova 2"
+    }
+}
+
+@tag("db_native")
+test "the drawer opens only the game's own folder and links, and removes only the game he chose" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        editor_profile()?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        app.open_folder(7)?
+        app.open_link(7, "https://example.org")?
+        assert (try app.open_folder(8)).err() == .Some(.InvalidAction)
+        assert (try app.open_link(7, "https://elsewhere.example")).err() == .Some(.InvalidAction)
+        app.change_job(3, true)?
+        assert app.drawer.header().queued == 1 && (try app.change_job(3, true)).err() == .Some(.InvalidAction)
+        app.set_hidden(8, true)?
+        assert app.games.find_index({ g => g.id == 8 && g.is_hidden }).is_some()
+        app.remove_game(7)?
+        assert app.games.len() == 1 && app.games[0].id == 8 && std.sys.Fs.exists("/profile/nova")?
+        app.save_settings([("general.startup_mode", "\"fullscreen\""), ("appearance.font_scale", "1.2")])?
+        assert app.settings()?.contains(("appearance.font_scale", "1.2"))
+        assert AppRuntime.open("/profile", Startup {}, "locales")?.theme.meta.mode == .Fullscreen
+        assert AppRuntime.open("/profile", Startup { chosen: true }, "locales")?.theme.meta.mode == .Desktop
+    }
+}
+
+@tag("db_native")
+test "a photograph session cannot save, remove, open or queue anything from the drawer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        editor_profile()?
+        let app = AppRuntime.open("/profile", Startup { capture: .Some("x"), chosen: true }, "locales")?
+        let form = playcaddy.model.GameForm { game_id: 7, name: "Nova" }
+        assert (try app.save_game(form, form, [])).err() == .Some(.InvalidAction) && (try app.remove_game(7)).err() == .Some(.InvalidAction)
+        assert (try app.set_hidden(7, true)).err() == .Some(.InvalidAction) && (try app.save_settings([])).err() == .Some(.InvalidAction)
+        assert (try app.open_folder(7)).err() == .Some(.InvalidAction) && (try app.open_link(7, "https://example.org")).err() == .Some(.InvalidAction)
+        assert (try app.change_job(3, true)).err() == .Some(.InvalidAction)
+    }
+}
+
+@tag("db_native")
+test "a plugin runs its public action only while it is enabled, and an external program only once trusted" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        editor_profile()?
+        for (id, runtime, entry) in [("sandboxed", "lua", "src/main.lua"), ("ludusavi", "trusted-worker", "bin/worker.exe")] {
+            std.sys.Fs.make_dir_all("/plugins/$id")?
+            std.sys.write_text("/plugins/$id/plugin.toml", "[plugin]\nid = \"$id\"\nname = \"$id\"\nversion = \"1.0.0\"\nprotocol = 1\nruntime = \"$runtime\"\nentry = \"$entry\"\n[permissions]\ncapabilities = [\"games.read\"]\nnetwork = []\n[activation]\nevents = []\nactions = [\"$id.run\"]\n")?
+        }
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        app.plugins_dir = "/plugins"
+        assert [p.id.clone() for p in app.plugins()?] == ["ludusavi", "sandboxed"]
+        assert (try app.invoke("sandboxed", "sandboxed.run", .Some(7))).err() == .Some(.Plugin)
+        assert (try app.save_settings([("plugins.enabled_plugins", "[\"sandboxed\",\"ludusavi\"]")])).err() == .None
+        assert (try app.invoke("sandboxed", "sandboxed.run", .Some(7))).err() == .None
+        assert (try app.invoke("ludusavi", "ludusavi.run", .Some(7))).err() == .Some(.Plugin)
+        assert (try app.save_settings([("plugins.trusted_worker_consents", "[\"ludusavi\"]")])).err() == .None
+        assert (try app.invoke("ludusavi", "ludusavi.run", .Some(7))).err() == .None
+        assert app.drawer.header().queued == 2
+    }
+}

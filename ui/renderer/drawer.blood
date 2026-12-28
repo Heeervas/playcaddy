@@ -1,19 +1,320 @@
-/// The compact drawer: settings, theme studio, game editor and the game's own menu.
+/// The compact drawer over the right side of the library: settings, the game editor and the theme
+/// studio. The library stays in sight; a floating card shows the game as it will look.
 namespace playcaddy.renderer
 
+/// What a click or a key inside the drawer asks for. `ui/app/drawer*.blood` answers.
+@derive(Eq)
+pub enum DrawerMsg {
+    Tab(u64),
+    Close,
+    Query(str),
+    /// A setting by its key: a switch is 0 or 1, a choice its index, a slider its value.
+    Put(str, f32),
+    PutBack(str),
+    PutBackGroup(str),
+    Plugin(str),
+    PluginMore(str),
+    PluginKind(u64),
+    Trust(str, bool),
+    Page(u64),
+    Text(DraftField, str),
+    Flag(DraftField),
+    Area(DraftField, AreaEdit),
+    TermOpen(u64),
+    TermSeek(str),
+    TermStep(bool),
+    TermPick(u64),
+    TermDrop(u64, u64),
+    Add(DraftList),
+    Remove(DraftList, u64),
+    Kind(u64, u64),
+    PictureBack(u64),
+    Save,
+    Discard,
+    /// Goes back to another game whose draft is still waiting.
+    Resume(i64),
+    Token(str, f32),
+    Ink(str, str),
+    Preset(u64),
+    Face(u64),
+    Fix(u64),
+    Undo,
+    Redo,
+    ThemeBack,
+    ThemeUse(str),
+    ThemeName(str),
+    ThemeCopy,
+    ThemeRename,
+    ThemeExport,
+    ThemePath(str),
+    ThemeImport,
+    Menu(u64),
+    MenuOver(u64),
+    MenuBack,
+    Job(i64, bool),
+}
+
+/// Every box of the editor he can type in or switch. Rows of a list carry their position.
 @derive(Copy, Eq)
-pub enum DrawerMsg { Tab(u64) }
+pub enum DraftField {
+    Name, Sorting, Release, Added, Version, User, Critic, Community, Hours, Minutes, Directory, Size,
+    Installed, Favorite, Hidden,
+    LinkName(u64), LinkTarget(u64), RomName(u64), RomTarget(u64),
+    ActionName(u64), ActionPath(u64), ActionArguments(u64), ActionFolder(u64), ActionPlay(u64),
+    /// Path of a new picture: cover, background or logo.
+    Picture(u64),
+    Description, Notes, ScriptBefore, ScriptStarted, ScriptAfter,
+}
 
-pub struct DrawerView { pub tab: u64 = 0 }
+@derive(Copy, Eq)
+pub enum DraftList { Links, Roms, Actions }
 
-/// Background work, on request only: nothing here ever opens by itself.
-priv fn draw_activity(s: RendererState, theme: playcaddy.theme_engine.ResolvedTheme, text: ui.StyleId, muted: ui.StyleId, mut v: ui.View<RendererMsg>) {
-    let drawer = v.style(ui.Style { bg: .Some(ink_to_ui_color(theme.palette.surface_raised.opaque())),
-        radius: theme.radii.panel, pad: ui.Insets.all(16.0), overlay: true })
-    v.col("activity-drawer", ui.Box { w: .Fixed(std.f32.min(v.width(), 420.0)), gap: 12.0, style: drawer }) { v =>
-        v.button_styled("close", "Actividad    ×", text, .ToggleActivityDrawer)
-        let slot = playcaddy.components.compose_slot("activity.entries", s.contributions)
-        if slot.items.is_empty() { v.text("empty", "No hay tareas en segundo plano.", muted) }
-        for i in 0..slot.items.len() { draw_rendered_component("act_$i", slot.items[i], theme, mut v) }
+/// A line under the tabs: what just happened, or what went wrong. Never a dialog.
+@derive(Eq)
+pub struct DrawerNote { pub text: str = "", pub bad: bool = false }
+
+pub struct DrawerView {
+    pub open: bool = false,
+    pub tab: u64 = 0,
+    pub note: DrawerNote = DrawerNote {},
+    /// The chosen game's colours light the panel. Off: a plain panel.
+    pub glass: bool = true,
+    pub settings: SettingsPage = SettingsPage {},
+    pub draft: DraftView = DraftView {},
+    /// Games whose changes are still waiting to be saved, other than the one in the editor.
+    pub waiting: Vec<(i64, str)> = [],
+    pub studio: StudioView = StudioView {},
+    pub menu: MenuView = MenuView {},
+    pub jobs: Vec<JobRow> = [],
+}
+
+/// Below this width the drawer takes the whole window and the preview goes.
+pub const DRAWER_NARROW: f32 = 900.0
+pub const DRAWER_TOP: f32 = 56.0
+priv const DRAWER_PAD: f32 = 28.0
+
+pub fn drawer_width(window: f32) -> f32 {
+    if window < DRAWER_NARROW { return window }
+    std.f32.round(std.f32.max(640.0, std.f32.min(820.0, window * 0.42)))
+}
+
+priv fn has_preview(window: f32) -> bool { window >= 1280.0 }
+
+/// Drawn after everything else. It also draws while it slides out, so it never vanishes in a blink.
+pub fn draw_drawer(s: RendererState, mut v: ui.View<RendererMsg>) {
+    let theme: playcaddy.theme_engine.ResolvedTheme = s.editor.current().to_owned()
+    if theme.meta.mode == .Fullscreen { return }
+    theme.fonts.line = s.font_line
+    let d = s.chrome.drawer
+    let target: f32 = if d.open { 1.0 } else { 0.0 }
+    let shown = if theme.effects.motion { v.spring("drawer-slide", target, motion.SETTLE) } else { target }
+    if d.menu.open { draw_menu(s, theme, mut v) }
+    if shown < 0.004 { return }
+    let look = make_look(theme, mut v)
+    let vw = v.width()
+    let w = drawer_width(vw)
+    let h = v.height() - DRAWER_TOP
+    let cover = v.style(ui.Style { overlay: true, blocks_input: d.open, clip_children: true })
+    // A light shade, so that the card and the panel stand out from the covers.
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.3 * shown)) })
+    v.stack("drawer", ui.Box { h: .Fill, style: cover }) { v =>
+        // Anywhere outside closes it. Not a button, so Tab never stops here.
+        v.rect("outside", ui.Box { h: .Fill, style: shade })
+        v.on_input_masked(ui.InputMask.of(.Down), { move _e => ui.Reply.Send(RendererMsg.Drawer(.Close)) })
+        if has_preview(vw) { draw_preview(s, theme, look, vw - w, shown, mut v) }
+        v.row("slide", ui.Box { h: .Fill, pad: ui.Insets { left: vw - w * shown, top: DRAWER_TOP, right: 0.0, bottom: 0.0 } }) { v =>
+            drawer_panel(s, theme, look, w, h, mut v)
+        }
     }
+}
+
+priv fn drawer_panel(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: f32, h: f32, mut v: ui.View<RendererMsg>) {
+    let d = s.chrome.drawer
+    let frame = v.style(ui.Style { bg: .Some(ink_to_ui_color(t.palette.surface.opaque())), clip_children: true, shadow_blur: 40.0, shadow_alpha: 0.5 })
+    // The panel's own colour over the light: enough of it to read by, a little more towards the foot.
+    let dark = std.f32.max(0.0, std.f32.min(1.0, t.surfaces.backdrop_darken))
+    let plain = t.palette.surface.opaque()
+    let veil = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink_with_alpha(plain, 0.76 + 0.22 * dark), to: ink_with_alpha(plain, 0.90 + 0.10 * dark), vertical: true }) })
+    v.stack("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: frame }) { v =>
+        if d.glass && s.games.get_view(s.nav.selected_index) is .Some(g) && s.picture(.Wide, picture_id(g.id, LIGHT_SLOT, 0)) is .Some(art) {
+            v.image_styled("light", ui.Size { w, h }, art, v.style(ui.Style { fade_enter: true }))
+        }
+        v.rect("ground", ui.Box { h: .Fill, style: veil })
+        // Clicks on the panel itself stay in the panel.
+        v.on_input_masked(ui.InputMask.of(.Down), { move _e => ui.Reply<RendererMsg>.Take })
+        v.row("body", ui.Box { h: .Fill }) { v =>
+            v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: look.hair })
+            v.col("column", ui.Box { w: .Fixed(w - 1.0), h: .Fill }) { v =>
+                drawer_head(s, t, look, w, mut v)
+                if !d.note.text.is_empty() { drawer_note(t, look, d.note, w, mut v) }
+                if !d.waiting.is_empty() { waiting_note(t, look, d.waiting[0], w, mut v) }
+                match d.tab {
+                    1 => draw_editor(s, t, look, w - 1.0, mut v),
+                    2 => draw_studio(s, t, look, w - 1.0, mut v),
+                    _ => draw_settings(s, t, look, w - 1.0, mut v),
+                }
+            }
+        }
+    }
+}
+
+/// A draft he left in another game, or in the editor while he looks at the settings.
+priv fn waiting_note(t: playcaddy.theme_engine.ResolvedTheme, look: Look, game: (i64, str), w: f32, mut v: ui.View<RendererMsg>) {
+    let box = v.style(ui.Style { bg: .Some(look.fill), radius: t.radii.control })
+    v.col("waiting-line", ui.Box { pad: ui.Insets { left: DRAWER_PAD, top: 16.0, right: DRAWER_PAD, bottom: 0.0 } }) { v =>
+        v.row("waiting", ui.Box { h: .Fixed(40.0), style: box, align: .Center, gap: 12.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { v =>
+            let text = one_line(mut v, "Hay cambios sin guardar en ${game.1}", type_font(t, 1.0, ui.FACE_USER), w - 2.0 * DRAWER_PAD - 150.0)
+            v.text_box("text", text, .Fill, .Hug, look.body)
+            word_button(mut v, t, look, "resume", "Seguir editando", .Drawer(.Resume(game.0)))
+        }
+    }
+}
+
+priv fn drawer_head(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: f32, mut v: ui.View<RendererMsg>) {
+    v.stack("head", ui.Box { h: .Fixed(56.0) }) { v =>
+        v.col("tabs", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: DRAWER_PAD, top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
+            underline_tabs(mut v, t, look, "sections", ["Ajustes", "Editor F3", "Theme Studio"], s.chrome.drawer.tab, false, { i => RendererMsg.Drawer(.Tab(i)) })
+        }
+        v.row("ends", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: w - 64.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { v =>
+            icon_button(mut v, t, look, "close", ICON_CLOSE, "Cerrar", 36.0, Spot {}, .Drawer(.Close))
+        }
+    }
+}
+
+priv fn drawer_note(t: playcaddy.theme_engine.ResolvedTheme, look: Look, note: DrawerNote, w: f32, mut v: ui.View<RendererMsg>) {
+    let ink = if note.bad { t.palette.danger } else { t.palette.accent }
+    let box = v.style(ui.Style { bg: .Some(tone(t.palette.surface, ink_to_ui_color(ink), 0.12)), radius: t.radii.control })
+    let mark = v.style(ui.Style { bg: .Some(ink_to_ui_color(ink)), radius: 1.0 })
+    v.col("note-line", ui.Box { pad: ui.Insets { left: DRAWER_PAD, top: 16.0, right: DRAWER_PAD, bottom: 0.0 } }) { v =>
+        v.row("note", ui.Box { style: box, align: .Center, gap: 12.0, pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0 } }) { v =>
+            v.rect("mark", ui.Box { w: .Fixed(2.0), h: .Fixed(18.0), style: mark })
+            v.text_box("text", note.text, .Fixed(w - 2.0 * DRAWER_PAD - 40.0), .Hug, look.body)
+        }
+    }
+}
+
+/// A group title inside the drawer, with an optional quiet action at its right.
+priv fn group_head(mut v: ui.View<RendererMsg>, look: Look, key: str, title: str, note: str) {
+    v.col(key, ui.Box { gap: 3.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { v =>
+        v.text("title", title, look.strong)
+        if !note.is_empty() { v.text_box("about", note, .Fill, .Hug, look.note) }
+    }
+}
+
+/// A word that acts: for "Restablecer" and the like, which must not compete with the setting.
+priv fn word_button(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, key: str, label: str, move msg: RendererMsg) {
+    let style = v.style(ui.Style { radius: t.radii.control, hover_bg: .Some(look.pick), pressed_bg: .Some(look.pick_hover) })
+    let font = type_font(t, 0.88, ui.FACE_USER)
+    let ink = ink_text(mut v, ink_to_ui_color(t.palette.accent), font)
+    let w = std.f32.ceil(v.measure_text(label, font)) + 2.0
+    v.row(key, ui.Box { w: .Fixed(w + 16.0), h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }) { v =>
+        v.on_click(move msg)
+        v.text_box("label", label, .Fixed(w), .Hug, ink)
+    }
+}
+
+/// A hint one space in, so the caret of an empty field stands before its first letter and not on it.
+priv fn field_hint(words: str) -> str { " $words" }
+
+/// How a text box looks everywhere in the drawer.
+/// An empty box shows its hint in the quiet ink, so that a hint never passes for a value.
+priv fn field_spec(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, w: ui.Sizing, h: f32, empty: bool, left: f32 = 11.0) -> ui.FieldSpec {
+    let p = t.palette
+    // The caret is as tall as what the padding leaves: one line of text.
+    let above = std.f32.max(0.0, std.f32.floor((h - std.f32.ceil(t.fonts.size * 1.55)) * 0.5))
+    let style = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.background.opaque())), radius: t.radii.control, border_w: 1.0,
+        border: .Some(ink_to_ui_color(p.border)), hover_border: .Some(ink_to_ui_color(p.text_muted)), pressed_border: .Some(ink_to_ui_color(p.accent)),
+        color: .Some(ink_to_ui_color(if empty { p.text_muted } else { p.text })), caret_ink: .Some(ink_to_ui_color(p.accent)), pad: ui.Insets { left, top: above, right: 11.0, bottom: above }, font: type_font(t, 1.0, ui.FACE_USER) })
+    ui.FieldSpec { w, h: .Fixed(h), style }
+}
+
+/// Choices side by side; the chosen one is lit. Every segment is as wide as its share.
+priv fn segments(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, key: str, names: [str], current: u64, width: f32, message: |u64| -> RendererMsg) {
+    let p = t.palette
+    let track = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.background.opaque())), radius: t.radii.control, border_w: 1.0, border: .Some(ink_to_ui_color(p.border)), clip_children: true })
+    let on = v.style(ui.Style { bg: .Some(look.pick_hover), radius: t.radii.control, hover_bg: .Some(look.pick_hover) })
+    let off = v.style(ui.Style { hover_bg: .Some(look.hover), radius: t.radii.control })
+    let share = (width - 2.0) / names.len().to_f32()
+    v.row(key, ui.Box { w: .Fixed(width), h: .Fixed(36.0), style: track }) { v =>
+        for i in 0..names.len() {
+            v.row("option-$i", ui.Box { w: .Fixed(share), h: .Fill, align: .Center, justify: .Center, style: if i == current { on } else { off } }) { v =>
+                v.on_click(message(i))
+                v.describe_radio(i == current)
+                v.text("name", names[i], if i == current { look.accent } else { look.muted })
+            }
+        }
+    }
+}
+
+/// The width that fits every name of a segmented choice.
+priv fn segments_width(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, names: [str], most: f32) -> f32 {
+    let widest: f32 = 0.0
+    for name in names { widest = std.f32.max(widest, v.measure_text(name, type_font(t, 1.0, FACE_STRONG))) }
+    std.f32.min(most, std.f32.ceil(widest + 26.0) * names.len().to_f32() + 2.0)
+}
+
+/// The library card, as it will look with the draft and the theme he is editing.
+priv fn draw_preview(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, room: f32, shown: f32, mut v: ui.View<RendererMsg>) {
+    let .Some(row) = s.games.get_view(s.nav.selected_index) else { return }
+    let d = s.chrome.drawer
+    let p = t.palette
+    let drafting = d.tab == 1 && d.draft.form.game_id == row.id
+    let form = d.draft.form
+    let name = if drafting { form.name.clone() } else { row.name.clone() }
+    let w: f32 = std.f32.min(400.0, room - 120.0)
+    let art_h = std.f32.round(w * 0.5625)
+    let place = v.style(ui.Style { opacity: shown })
+    let card = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.surface_raised.opaque())), radius: t.radii.panel, border_w: 1.0, border: .Some(ink_to_ui_color(p.border)),
+        clip_children: true, shadow_blur: 34.0, shadow_dy: 12.0, shadow_alpha: 0.55 })
+    let empty = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.background.opaque())), clip_children: true })
+    v.col("preview", ui.Box { w: .Fixed(room), pad: ui.Insets { left: RAIL + EDGE, top: DRAWER_TOP + BAR + EDGE, right: 0.0, bottom: 0.0 }, style: place }) { v =>
+        v.decorative()
+        v.col("card", ui.Box { w: .Fixed(w), style: card }) { v =>
+            v.row("title", ui.Box { h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { v => v.text("word", "Vista previa", look.note) }
+            v.stack("art", ui.Box { h: .Fixed(art_h), style: empty }) { v =>
+                if preview_art(s, row.id, drafting) is .Some(art) { v.image("wide", ui.Size { w: w - 2.0, h: art_h }, art) }
+                else { monogram(t, name, art_h * 0.5, mut v) }
+            }
+            v.col("facts", ui.Box { gap: 6.0, pad: ui.Insets.all(20.0) }) { v =>
+                let store = row.primary_source
+                if !store.is_empty() { v.text("store", tracked(store), look.caps) }
+                let serif = type_font(t, 1.6, FACE_SERIF)
+                let lines = wrap_lines(mut v, name, serif, w - 42.0)
+                for i in 0..std.num.min(3u64, lines.len()) {
+                    let line = if i == 2 && lines.len() > 3 { "${lines[2]} ${lines[3]}" } else { lines[i].clone() }
+                    v.text("name-$i", one_line(mut v, line, serif, w - 42.0), look.serif)
+                }
+                let m = s.metadata
+                let studio = if drafting { std.text.join(form.names("developer"), ", ") } else if m.game_id == row.id { m.developers.clone() } else { "" }
+                let genre = if drafting { std.text.join([word_label(g) for g in form.names("genre")], ", ") } else if m.game_id == row.id { m.genres.clone() } else { "" }
+                for (key, line) in [("studio", studio), ("genre", genre)] {
+                    if !line.is_empty() { v.text(key, one_line(mut v, line, type_font(t, 1.0, ui.FACE_USER), w - 42.0), look.muted) }
+                }
+                v.spacer("air", .Fill, .Fixed(4.0))
+                let status = if drafting { std.text.join(form.names("completion_status"), "") } else if m.game_id == row.id { m.completion.clone() } else { "" }
+                let installed = if drafting { form.is_installed } else { row.is_installed }
+                let time = if drafting { typed_time(form) } else { duration(row.effective_playtime_s) }
+                v.row("state", ui.Box { gap: 16.0, align: .Center }) { v =>
+                    v.text("installed", if installed { "Instalado" } else { "Sin instalar" }, if installed { look.accent } else { look.muted })
+                    v.text("time", time, look.body)
+                    if !status.is_empty() { v.text("status", status, look.muted) }
+                }
+            }
+        }
+    }
+}
+
+priv fn typed_time(f: playcaddy.model.GameForm) -> str {
+    let seconds = f.playtime_seconds() ?? 0
+    duration(seconds)
+}
+
+/// A picture he has just chosen wins over the one on file; a game without a background shows its cover.
+priv fn preview_art(s: RendererState, id: i64, drafting: bool) -> Option<ui.ImageId> {
+    if drafting {
+        for slot in [1u64, 0u64] {
+            if s.chrome.drawer.draft.new_picture(slot) && s.picture(.Wide, picture_id(id, slot, s.chrome.drawer.draft.pictures[slot].stamp)) is .Some(art) { return .Some(art) }
+        }
+    }
+    s.picture(.Wide, id)
 }

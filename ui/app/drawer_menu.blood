@@ -1,0 +1,250 @@
+namespace playcaddy.gui
+
+@derive(Copy, Eq)
+priv enum MenuLevel { Root, Status, Categories, Links, Remove }
+
+/// What one line of the menu does.
+@derive(Eq)
+priv enum MenuAct {
+    Primary, Card, Favorite, Hide, Folder, Edit, Remove, Back, NewCategory,
+    Into(MenuLevel),
+    Status(str),
+    Category(str),
+    Web(str),
+}
+
+priv struct MenuState {
+    game: i64 = 0,
+    level: MenuLevel = .Root,
+    cursor: u64 = 0,
+    ready: bool = false,
+    form: playcaddy.model.GameForm = playcaddy.model.GameForm {},
+    folder: bool = false,
+    /// The keyboard moved the choice: a long list has to follow it.
+    follow: bool = false,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+}
+
+priv fn menu_open(mut live: Live, id: i64) {
+    let mouse = live.drawer.pointed
+    let (x, y) = if mouse { (live.drawer.x, live.drawer.y) } else { playcaddy.renderer.menu_beside(live.state) }
+    live.drawer.menu = MenuState { game: id, x, y, cursor: if mouse { playcaddy.renderer.MENU_NONE } else { 0 } }
+    drawer_ask(mut live, .Facts(id))
+}
+
+priv fn menu_items(live: Live) -> Vec<(MenuAct, playcaddy.renderer.MenuItem)> {
+    let m = live.drawer.menu
+    let out: Vec<(MenuAct, playcaddy.renderer.MenuItem)> = []
+    let .Some(row) = live.rows.get_view(m.game) else { return out }
+    let known = m.form.game_id == m.game
+    match m.level {
+        .Root => {
+            let playing = live.state.playing_game_id
+            // The same answer as the big button, and none while another game is on: nothing would start.
+            if playing.is_none() || playing == .Some(m.game) {
+                if live.state.main_action(row) is .Some((label, _)) { out.push((.Primary, playcaddy.renderer.MenuItem { label })) }
+            }
+            if live.state.chrome.page != .Library || live.state.chrome.view != .Details { out.push((.Card, playcaddy.renderer.MenuItem { label: "Ver ficha" })) }
+            out.push((.Favorite, playcaddy.renderer.MenuItem { label: if row.is_favorite { "Quitar de favoritos" } else { "Añadir a favoritos" }, gap: !out.is_empty() }))
+            out.push((.Hide, playcaddy.renderer.MenuItem { label: if row.is_hidden { "Dejar de ocultar" } else { "Ocultar" } }))
+            if known {
+                let status = std.text.join(m.form.names("completion_status"), "")
+                out.push((.Into(.Status), playcaddy.renderer.MenuItem { label: "Estado", note: status, sub: true, gap: true }))
+                let count = m.form.names("category").len()
+                out.push((.Into(.Categories), playcaddy.renderer.MenuItem { label: "Categorías", note: if count == 0 { "" } else { "$count" }, sub: true }))
+                if !web_links(m.form).is_empty() { out.push((.Into(.Links), playcaddy.renderer.MenuItem { label: "Enlaces", sub: true })) }
+            }
+            if m.folder { out.push((.Folder, playcaddy.renderer.MenuItem { label: "Abrir carpeta", gap: !known })) }
+            out.push((.Edit, playcaddy.renderer.MenuItem { label: "Editar", note: "F3", gap: true }))
+            if playing != .Some(m.game) { out.push((.Into(.Remove), playcaddy.renderer.MenuItem { label: "Eliminar de la biblioteca", danger: true, gap: true })) }
+        },
+        .Status => {
+            let now = m.form.names("completion_status")
+            for name in term_names(live, "completion_status") { out.push((.Status(name.clone()), playcaddy.renderer.MenuItem { label: name.clone(), on: now.contains(name) })) }
+            if !now.is_empty() { out.push((.Status(""), playcaddy.renderer.MenuItem { label: "Quitar el estado", gap: true })) }
+        },
+        .Categories => {
+            let now = m.form.names("category")
+            for name in term_names(live, "category") { out.push((.Category(name.clone()), playcaddy.renderer.MenuItem { label: name.clone(), on: now.contains(name) })) }
+            out.push((.NewCategory, playcaddy.renderer.MenuItem { label: "Crear otra en el editor", gap: !out.is_empty() }))
+        },
+        .Links => {
+            for link in web_links(m.form) { out.push((.Web(link.target.clone()), playcaddy.renderer.MenuItem { label: if link.name.is_empty() { link.target.clone() } else { link.name.clone() } })) }
+        },
+        .Remove => {
+            out.push((.Back, playcaddy.renderer.MenuItem { label: "Conservar el juego" }))
+            out.push((.Remove, playcaddy.renderer.MenuItem { label: "Eliminar", danger: true }))
+        },
+    }
+    out
+}
+
+priv fn term_names(live: Live, kind: str) -> Vec<str> {
+    for list in live.drawer.terms { if list.role == kind { return list.names.clone() } }
+    []
+}
+
+/// Only pages for his browser; other kinds of link stay in the editor.
+priv fn web_links(f: playcaddy.model.GameForm) -> Vec<playcaddy.model.NamedTarget> {
+    let out: Vec<playcaddy.model.NamedTarget> = []
+    for link in f.links { if link.target.starts_with("https://") || link.target.starts_with("http://") { out.push(link.clone()) } }
+    out
+}
+
+priv fn menu_view(mut live: Live) {
+    let shown = !fullscreen(live) && live.desktop.overlay is .Some(.ContextActions(_)) && live.drawer.menu.ready
+    if !shown {
+        live.state.chrome.drawer.menu.open = false
+        return
+    }
+    let m = live.drawer.menu.clone()
+    let items = [i.1.clone() for i in menu_items(live)]
+    if !items.is_empty() && m.cursor != playcaddy.renderer.MENU_NONE { live.drawer.menu.cursor = std.num.min(m.cursor, items.len() - 1) }
+    let name = if live.rows.get_view(m.game) is .Some(row) { row.name.clone() } else { "" }
+    let title = match m.level { .Root => name.clone(), .Status => "Estado", .Categories => "Categorías", .Links => "Enlaces", .Remove => "Eliminar de la biblioteca" }
+    let text = if m.level == .Remove { "$name dejará de estar en PlayCaddy, con su tiempo de juego y tus notas. Lo que tengas instalado no se toca." } else { "" }
+    live.state.chrome.drawer.menu = playcaddy.renderer.MenuView { open: true, x: m.x, y: m.y, title, text, items, cursor: live.drawer.menu.cursor, inner: m.level != .Root }
+}
+
+priv fn menu_back(mut live: Live) {
+    let from = live.drawer.menu.level
+    live.drawer.menu.level = .Root
+    live.drawer.menu.cursor = if live.drawer.pointed { playcaddy.renderer.MENU_NONE } else { 0 }
+    if !live.drawer.pointed { live.drawer.menu.cursor = menu_items(live).find_index({ i => i.0 == MenuAct.Into(from) }) ?? 0 }
+}
+
+priv fn menu_pick(mut live: Live, index: u64, now: u64) {
+    let id = live.drawer.menu.game
+    let items = menu_items(live)
+    if index >= items.len() || live.desktop.overlay != .Some(.ContextActions(id)) { return }
+    let act = items[index].0.clone()
+    if act is .Into(level) {
+        live.drawer.menu.level = level
+        live.drawer.menu.cursor = if live.drawer.pointed { playcaddy.renderer.MENU_NONE } else { 0 }
+        return
+    }
+    if act == .Back { return menu_back(mut live) }
+    if act is .Category(name) {
+        // Several at a time: the menu stays.
+        let names = live.drawer.menu.form.names("category")
+        if names.find_index({ n => n == name }) is .Some(at) { let _ = try names.remove(at) } else { names.push(name.clone()) }
+        return menu_terms(mut live, "category", names)
+    }
+    live.desktop.overlay = .None
+    match act {
+        .Primary => primary(mut live, id),
+        .Card => {
+            go(mut live, .Library)
+            choose_view(mut live, .Details)
+        },
+        .Favorite => live.desktop.toggle_favorite(),
+        .Hide => {
+            let hidden = live.rows.get_view(id) is .Some(row) && row.is_hidden
+            drawer_ask(mut live, .Hide(id, !hidden))
+        },
+        .Folder => drawer_ask(mut live, .Folder(id)),
+        .Web(url) => drawer_ask(mut live, .Web(id, url)),
+        .Edit => open_panel(mut live, 1),
+        .NewCategory => {
+            open_panel(mut live, 1)
+            if live.state.chrome.drawer.draft.form.game_id == id { draft_seek(mut live, 4) } else { live.drawer.seek = .Some(4) }
+        },
+        .Status(name) => menu_terms(mut live, "completion_status", if name.is_empty() { [] } else { [name.clone()] }),
+        .Remove => drawer_ask(mut live, .Remove(id)),
+        _ => {},
+    }
+}
+
+/// Saves one list of names. A draft open for the same game takes the change too.
+priv fn menu_terms(mut live: Live, role: str, names: Vec<str>) {
+    let before = live.drawer.menu.form.clone()
+    let after = before.clone()
+    after.set_names(role, names.clone())
+    if after == before { return }
+    let id = before.game_id
+    live.drawer.menu.form = after.clone()
+    if live.state.chrome.drawer.draft.form.game_id == id { live.state.chrome.drawer.draft.form.set_names(role, names.clone()) }
+    if live.drawer.drafts.lookup(id) is .Some(found) {
+        let kept = found.clone()
+        kept.form.set_names(role, names.clone())
+        live.drawer.drafts.insert(id, kept)
+    }
+    drawer_ask(mut live, .Save { before, after, pictures: [], quiet: true })
+}
+
+priv fn menu_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool {
+    let items = menu_items(live)
+    if items.is_empty() { return true }
+    live.drawer.menu.follow = true
+    // Nothing is lit after the mouse: the first arrow lights the first or the last line.
+    let none = live.drawer.menu.cursor == playcaddy.renderer.MENU_NONE
+    if none && key is .Enter | .Space | .Right { return true }
+    let at = if none { items.len() - 1 } else { std.num.min(live.drawer.menu.cursor, items.len() - 1) }
+    match key {
+        .Down => { live.drawer.menu.cursor = (at + 1) % items.len() },
+        .Up => { live.drawer.menu.cursor = if none { at } else { (at + items.len() - 1) % items.len() } },
+        .Home => { live.drawer.menu.cursor = 0 },
+        .End => { live.drawer.menu.cursor = items.len() - 1 },
+        .Enter | .Space => menu_pick(mut live, at, now),
+        .Right => { if items[at].0 is .Into(_) { menu_pick(mut live, at, now) } },
+        .Left | .Backspace => { if live.drawer.menu.level != .Root { menu_back(mut live) } },
+        .Char(ch) => {
+            let .Some(c) = std.text.Char.check(ch) else { return true }
+            let letter = ""
+            letter.push_char(c)
+            let wanted = playcaddy.settings.folded(letter)
+            // The next line that starts with that letter, going round.
+            for step in 1..items.len() + 1 {
+                let i = (at + step) % items.len()
+                if playcaddy.settings.folded(items[i].1.label).starts_with(wanted) {
+                    live.drawer.menu.cursor = i
+                    break
+                }
+            }
+        },
+        _ => {},
+    }
+    true
+}
+
+/// Scrolls a long menu just enough to show the line the keyboard is on.
+priv fn menu_follow(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>) {
+    if !live.drawer.menu.follow || !live.state.chrome.drawer.menu.open { return }
+    live.drawer.menu.follow = false
+    let list = ui.key("live").child("root").child("menu").child("place").child("card").child("list")
+    if scene.rect_of(list) is .Some(frame) && scene.rect_of(list.child("rows").child("item-${live.drawer.menu.cursor}")) is .Some(row) {
+        let below = row.y + row.h - frame.y - frame.h
+        let dy = if below > 0.0 { below + 6.0 } else if row.y < frame.y { row.y - frame.y - 6.0 } else { 0.0 }
+        if dy != 0.0 { scene.input_with(mut live, .Wheel { x: frame.x + 20.0, y: frame.y + 20.0, dy, precise: true }, draw_live, live_message) }
+    }
+}
+
+/// Background work, what is happening now first.
+priv fn job_rows(live: Live) -> Vec<playcaddy.renderer.JobRow> {
+    let out: Vec<playcaddy.renderer.JobRow> = []
+    let drawer = live.desktop.activity.clone()
+    let tabs: [(playcaddy.activity_drawer.Tab, u64); 4] = [(.Active, 0), (.Failed, 3), (.Queued, 1), (.Completed, 2)]
+    for (tab, state) in tabs {
+        drawer.user_select(tab)
+        for line in drawer.lines() {
+            let share: Option<f32> = if line.progress is .Some(p) { .Some(p.to_f32()) } else { .None }
+            let done = if share is .Some(p) { ", ${(p * 100.0).to_u64()} %" } else { "" }
+            let detail = match line.status {
+                .Running => "En curso$done", .Paused => "En pausa$done", .Queued => "En espera", .Succeeded => "Terminado", .Cancelled => "Cancelado",
+                .Failed => if line.text == line.kind { "No se pudo completar" } else { "No se pudo completar. ${line.text}" },
+            }
+            out.push(playcaddy.renderer.JobRow { id: line.id, title: job_title(line.kind), detail, state, progress: share,
+                retry: line.action is .Some(.Retry(_)), cancel: line.action is .Some(.Cancel(_)) })
+        }
+    }
+    out
+}
+
+priv fn job_title(kind: str) -> str {
+    let name = std.text.split_once(kind, ".") ?? std.text.Pair { before: kind.clone(), after: "" }
+    match name.before {
+        "action" => "Acción de un plugin", "library" => "Actualizar la biblioteca", "metadata" => "Completar datos de juegos",
+        "media" => "Preparar imágenes", "import" => "Importar juegos", _ => kind.clone(),
+    }
+}

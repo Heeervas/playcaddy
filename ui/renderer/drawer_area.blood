@@ -1,0 +1,369 @@
+/// A text box of several lines. Blood 0.0.25 has none on Windows, so the drawer brings its own:
+/// the caret, the selection and the undo steps live here, and the screen only draws the lines in sight.
+namespace playcaddy.renderer
+
+@derive(Eq)
+pub enum AreaEdit {
+    Put(str),
+    /// Moves the caret; `keep` leaves the other end of the selection where it was. `top` is the first line shown.
+    Go { at: u64, keep: bool, top: u64 },
+    /// The pointer went down here; until it is released, moving it selects.
+    Press { at: u64, keep: bool, top: u64 },
+    Release,
+    Back,
+    Erase,
+    All,
+    Copy,
+    Cut,
+    Paste,
+    Undo,
+    Roll(u64),
+    Leave,
+}
+
+pub struct AreaState {
+    pub field: Option<DraftField> = .None,
+    pub caret: u64 = 0,
+    pub anchor: u64 = 0,
+    pub top: u64 = 0,
+    pub drag: bool = false,
+    /// The view follows the caret until he scrolls.
+    pub follow: bool = true,
+    priv past: Vec<(str, u64)> = [],
+    /// Letters typed in one go are undone in one go.
+    priv typing: bool = false,
+}
+
+priv const AREA_LIMIT: u64 = 1_000_000
+priv const AREA_STEPS: u64 = 40
+
+/// The keyboard has just reached this box.
+pub fn AreaState.at(field: DraftField) -> AreaState { AreaState { field: .Some(field) } }
+
+pub fn AreaState.selection(a: AreaState) -> (u64, u64) { (std.num.min(a.caret, a.anchor), std.num.max(a.caret, a.anchor)) }
+
+pub fn AreaState.selected(a: AreaState, text: str) -> str {
+    let (from, to) = a.fit(text)
+    text[from..to].clone()
+}
+
+// The text can change behind the caret, for example when he discards the draft.
+priv fn AreaState.fit(a: AreaState, text: str) -> (u64, u64) {
+    let (from, to) = a.selection()
+    (text.floor_char_boundary(std.num.min(from, text.len())), text.floor_char_boundary(std.num.min(to, text.len())))
+}
+
+priv fn AreaState.replace(mut a: AreaState, text: str, from: u64, to: u64, put: str, typing: bool) -> Option<str> {
+    if from == to && put.is_empty() { return .None }
+    if text.len() - (to - from) + put.len() > AREA_LIMIT { return .None }
+    if !(typing && a.typing) {
+        if a.past.len() >= AREA_STEPS { let _ = try a.past.remove(0) }
+        a.past.push((text.clone(), a.caret))
+    }
+    a.typing = typing && !put.ends_with(" ")
+    a.caret = from + put.len()
+    a.anchor = a.caret
+    a.follow = true
+    .Some("${text[..from]}$put${text[to..]}")
+}
+
+/// Applies one edit. Returns the new text when it changed; copy and paste belong to the window.
+pub fn AreaState.edit(mut a: AreaState, text: str, edit: AreaEdit) -> Option<str> {
+    let (from, to) = a.fit(text)
+    match edit {
+        .Put(more) => a.replace(text, from, to, more.replace("\r", ""), !more.contains("\n")),
+        .Back => a.replace(text, if from == to { before(text, from) } else { from }, to, "", false),
+        .Erase => a.replace(text, from, if from == to { after(text, to) } else { to }, "", false),
+        .Cut => a.replace(text, from, to, "", false),
+        .Release => {
+            a.drag = false
+            .None
+        },
+        .Go { at, keep, top } | .Press { at, keep, top } => {
+            a.drag = edit is .Press { .. } || (a.drag && keep)
+            a.caret = text.floor_char_boundary(std.num.min(at, text.len()))
+            if !keep { a.anchor = a.caret }
+            a.top = top
+            a.follow = true
+            a.typing = false
+            .None
+        },
+        .All => {
+            a.anchor = 0
+            a.caret = text.len()
+            a.follow = false
+            .None
+        },
+        .Undo => {
+            let .Some((old, caret)) = (try a.past.pop()).ok() else { return .None }
+            a.caret = caret
+            a.anchor = caret
+            a.follow = true
+            a.typing = false
+            .Some(old)
+        },
+        .Roll(top) => {
+            a.top = top
+            a.follow = false
+            .None
+        },
+        .Leave => {
+            a.field = .None
+            .None
+        },
+        .Copy | .Paste => .None,
+    }
+}
+
+priv fn before(text: str, at: u64) -> u64 { if at == 0 { 0 } else { text.floor_char_boundary(at - 1) } }
+
+priv fn after(text: str, at: u64) -> u64 {
+    let next = at + 1
+    while next < text.len() && text.floor_char_boundary(next) != next { next += 1 }
+    std.num.min(next, text.len())
+}
+
+priv fn char_len(ch: std.text.Char) -> u64 { if ch < 128 { 1 } else if ch < 2048 { 2 } else if ch < 65536 { 3 } else { 4 } }
+
+/// Where each shown line starts and ends. Breaks after a space when it can, else inside the word.
+pub fn area_lines(text: str, widths: Map<u32, f32>, room: f32) -> Vec<(u64, u64)> {
+    let lines: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let used: f32 = 0.0
+    let gap: Option<(u64, f32)> = .None
+    for ch in text.chars() {
+        let size = char_len(ch)
+        if ch == '\n' {
+            lines.push((start, at))
+            start = at + size
+            used = 0.0
+            gap = .None
+        } else {
+            let w = widths.lookup(ch) ?? 0.0
+            if used + w > room && at > start && ch != ' ' {
+                if gap is .Some((cut, upto)) {
+                    lines.push((start, cut))
+                    start = cut
+                    used -= upto
+                } else {
+                    lines.push((start, at))
+                    start = at
+                    used = 0.0
+                }
+                gap = .None
+            }
+            used += w
+            if ch == ' ' { gap = .Some((at + size, used)) }
+        }
+        at += size
+    }
+    lines.push((start, at))
+    lines
+}
+
+priv fn line_of(lines: [(u64, u64)], caret: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = lines.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if lines[mid].0 <= caret { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn width_of(text: str, widths: Map<u32, f32>) -> f32 {
+    let w: f32 = 0.0
+    for ch in text.chars() { w += widths.lookup(ch) ?? 0.0 }
+    w
+}
+
+/// The place in the line nearest to `x`.
+priv fn place_at(text: str, line: (u64, u64), widths: Map<u32, f32>, x: f32) -> u64 {
+    let at = line.0
+    let used: f32 = 0.0
+    for ch in text[line.0..line.1].chars() {
+        let w = widths.lookup(ch) ?? 0.0
+        if x < used + w * 0.5 { return at }
+        used += w
+        at += char_len(ch)
+    }
+    at
+}
+
+priv fn char_widths(mut v: ui.View<RendererMsg>, text: str, font: ui.Font) -> Map<u32, f32> {
+    let widths: Map<u32, f32> = []
+    for ch in text.chars() {
+        if widths.contains(ch) { continue }
+        let one = ""
+        one.push_char(ch)
+        let code: u32 = ch
+        widths.insert(code, if ch == '\r' { 0.0 } else { v.measure_text(one, font) })
+    }
+    widths
+}
+
+struct AreaKeys { text: str, lines: Vec<(u64, u64)>, widths: Map<u32, f32>, caret: u64, top: u64, rows: u64, pitch: f32, drag: bool }
+
+priv fn area_send(field: DraftField, move edit: AreaEdit) -> ui.Reply<RendererMsg> { ui.Reply.Send(RendererMsg.Drawer(.Area(field, move edit))) }
+
+// Everything a key or the pointer does to the caret, worked out against the lines on screen.
+priv fn AreaKeys.go(k: AreaKeys, field: DraftField, keep: bool, at: u64) -> ui.Reply<RendererMsg> { area_send(field, .Go { at, keep, top: k.top }) }
+
+priv fn AreaKeys.reply(k: AreaKeys, field: DraftField, e: ui.InputEvent) -> ui.Reply<RendererMsg> {
+    let last = k.lines.len() - 1
+    let line = line_of(k.lines, k.caret)
+    match e.kind {
+        .Move if !k.drag => ui.Reply.Pass,
+        .Up { .. } | .Cancel => area_send(field, .Release),
+        .Down { button: .Left, .. } | .Move => {
+            let row = std.num.min(last, k.top + std.f32.max(0.0, (e.y - e.rect.y - AREA_PAD) / k.pitch).to_u64())
+            let at = place_at(k.text, k.lines[row], k.widths, e.x - e.rect.x - AREA_PAD)
+            area_send(field, if e.kind is .Move { .Go { at, keep: true, top: k.top } } else { .Press { at, keep: e.mods.shift, top: k.top } })
+        },
+        .Wheel { dy, .. } => {
+            if last < k.rows { return ui.Reply.Pass }
+            let step: u64 = 3
+            let most = last + 1 - k.rows
+            let next = if dy > 0.0 { std.num.min(most, k.top + step) } else { k.top.saturating_sub(step) }
+            if next == k.top { ui.Reply.Pass } else { area_send(field, .Roll(next)) }
+        },
+        .Text { text } => area_send(field, .Put(text.clone())),
+        .Focus => area_send(field, .Go { at: k.caret, keep: false, top: k.top }),
+        .Blur => area_send(field, .Leave),
+        .Key { key, .. } => {
+            let keep = e.mods.shift
+            let ctrl = e.mods.cmd || e.mods.ctrl
+            let x = width_of(k.text[k.lines[line].0..std.num.max(k.lines[line].0, k.caret)], k.widths)
+            match key {
+                .Left => k.go(field, keep, before(k.text, k.caret)),
+                .Right => k.go(field, keep, after(k.text, k.caret)),
+                .Up => k.go(field, keep, if line == 0 { 0 } else { place_at(k.text, k.lines[line - 1], k.widths, x) }),
+                .Down => k.go(field, keep, if line == last { k.text.len() } else { place_at(k.text, k.lines[line + 1], k.widths, x) }),
+                .PageUp => k.go(field, keep, place_at(k.text, k.lines[line.saturating_sub(k.rows)], k.widths, x)),
+                .PageDown => k.go(field, keep, place_at(k.text, k.lines[std.num.min(last, line + k.rows)], k.widths, x)),
+                .Home => k.go(field, keep, if ctrl { 0 } else { k.lines[line].0 }),
+                .End => k.go(field, keep, if ctrl { k.text.len() } else { k.lines[line].1 }),
+                .Backspace => area_send(field, .Back),
+                .Delete => area_send(field, .Erase),
+                .Enter => area_send(field, .Put("\n")),
+                .Space => area_send(field, .Put(" ")),
+                .Char { ch } if ctrl && !e.mods.opt => {
+                    if ch == 97 || ch == 65 { area_send(field, .All) }
+                    else if ch == 99 || ch == 67 { area_send(field, .Copy) }
+                    else if ch == 120 || ch == 88 { area_send(field, .Cut) }
+                    else if ch == 118 || ch == 86 { area_send(field, .Paste) }
+                    else if ch == 122 || ch == 90 { area_send(field, .Undo) }
+                    else { ui.Reply.Pass }
+                },
+                _ => ui.Reply.Pass,
+            }
+        },
+        _ => ui.Reply.Pass,
+    }
+}
+
+priv const AREA_PAD: f32 = 11.0
+
+/// `code` sets scripts in the fixed-width face.
+priv fn text_area(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, key: str, field: DraftField, label: str, text: str, a: AreaState,
+    w: f32, rows: u64, code: bool) {
+    let p = t.palette
+    let font = type_font(t, if code { 0.92 } else { 1.0 }, if code { ui.FACE_MONO } else { ui.FACE_USER })
+    let ink = ink_text(mut v, ink_to_ui_color(p.text), font)
+    let on = a.field == .Some(field)
+    let pitch = std.f32.ceil(font.size_pt * 1.55)
+    let widths = char_widths(mut v, text, font)
+    // Kerning can make a drawn line a hair wider than the sum of its letters.
+    let lines = area_lines(text, widths, w - 2.0 * AREA_PAD - 14.0)
+    let state = if on { a.clone() } else { AreaState { follow: false } }
+    let caret = std.num.min(state.caret, text.len())
+    let at = line_of(lines, caret)
+    let top = std.num.min(state.top, lines.len().saturating_sub(rows))
+    if state.follow {
+        if at < top { top = at }
+        if at >= top + rows { top = at + 1 - rows }
+    }
+    let box = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.background.opaque())), radius: t.radii.control, border_w: 1.0, clip_children: true,
+        border: .Some(ink_to_ui_color(if on { p.accent } else { p.border })), hover_border: .Some(ink_to_ui_color(if on { p.accent } else { p.text_muted })) })
+    let mark = v.style(ui.Style { bg: .Some(look.pick_hover) })
+    let pen = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.accent)) })
+    let thumb = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.border)), radius: 2.0 })
+    let high = rows.to_f32() * pitch
+    let (from, to) = state.selection()
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(high + 2.0 * AREA_PAD), style: box }) { v =>
+        v.describe_label(label)
+        v.col("lines", ui.Box { h: .Fill, pad: ui.Insets.all(AREA_PAD) }) { v =>
+            for i in top..std.num.min(lines.len(), top + rows) {
+                let (start, end) = lines[i]
+                v.stack("line-$i", ui.Box { h: .Fixed(pitch) }) { v =>
+                    if on && from < to && to > start && from <= end {
+                        let left = width_of(text[start..std.num.max(start, std.num.min(from, end))], widths)
+                        let right = width_of(text[start..std.num.min(to, end)], widths) + if to > end { 6.0 } else { 0.0 }
+                        v.row("chosen", ui.Box { h: .Fill }) { v =>
+                            v.spacer("before", .Fixed(left), .Fixed(1.0))
+                            v.rect("fill", ui.Box { w: .Fixed(std.f32.max(2.0, right - left)), h: .Fill, style: mark })
+                        }
+                    }
+                    if end > start { v.row("run", ui.Box { h: .Fill, align: .Center }) { v => v.text("text", text[start..end].clone().replace("\t", " ").replace("\r", ""), ink) } }
+                    if on && i == at {
+                        v.row("caret", ui.Box { h: .Fill, align: .Center }) { v =>
+                            v.spacer("before", .Fixed(width_of(text[start..std.num.max(start, caret)], widths)), .Fixed(1.0))
+                            v.rect("pen", ui.Box { w: .Fixed(1.5), h: .Fixed(font.size_pt * 1.25), style: pen })
+                        }
+                    }
+                }
+            }
+        }
+        if lines.len() > rows {
+            let size = std.f32.max(24.0, high * rows.to_f32() / lines.len().to_f32())
+            let share = top.to_f32() / (lines.len() - rows).to_f32()
+            v.row("bar", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: AREA_PAD + share * (high - size), right: 4.0, bottom: 0.0 } }) { v =>
+                v.rect("thumb", ui.Box { w: .Fixed(4.0), h: .Fixed(size), style: thumb })
+            }
+        }
+    }
+    let keys = AreaKeys { text: text.clone(), lines: move lines, widths: move widths, caret, top, rows, pitch, drag: on && a.drag }
+    v.on_input { move e => keys.reply(field, e) }
+}
+
+priv fn fixed_widths(text: str) -> Map<u32, f32> {
+    let widths: Map<u32, f32> = []
+    for ch in text.chars() {
+        let code: u32 = ch
+        widths.insert(code, 10.0)
+    }
+    widths
+}
+
+test "several lines wrap at spaces, keep hard breaks and never lose a letter" {
+    let text = "uno dos tres\n\ncuatrocientos"
+    let lines = area_lines(text, fixed_widths(text), 80.0)
+    assert [text[l.0..l.1].clone() for l in lines] == ["uno dos ", "tres", "", "cuatroci", "entos"]
+    assert area_lines("", fixed_widths(""), 80.0) == [(0u64, 0u64)]
+    assert line_of(lines, 0) == 0 && line_of(lines, 9) == 1 && line_of(lines, text.len()) == 4
+    let long = "añadió"
+    assert place_at(long, (0, long.len()), fixed_widths(long), 21.0) == 3
+}
+
+test "typing, erasing and undoing a text of several lines works by whole letters" {
+    let a = AreaState {}
+    let text = a.edit("", .Put("a")) ?? ""
+    text = a.edit(text, .Put("ñ")) ?? ""
+    text = a.edit(text, .Put("\n")) ?? ""
+    text = a.edit(text, .Put("b")) ?? ""
+    assert text == "añ\nb" && a.caret == 5
+    let _ = a.edit(text, .Go { at: 3, keep: false, top: 0 })
+    text = a.edit(text, .Back) ?? ""
+    assert text == "a\nb" && a.caret == 1
+    text = a.edit(text, .Undo) ?? ""
+    assert text == "añ\nb"
+    let _ = a.edit(text, .All)
+    assert a.selected(text) == text
+    assert a.edit(text, .Put("z")) == .Some("z")
+    assert a.edit("z", .Undo) == .Some(text) && a.edit("", .Back).is_none()
+    // A caret left over from a longer text never cuts outside the new one.
+    a.caret = 99
+    a.anchor = 50
+    assert a.edit("ab", .Put("c")) == .Some("abc")
+}
