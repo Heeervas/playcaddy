@@ -21,6 +21,8 @@ blood build --frozen --release playcaddy.gui.main -o playcaddy.exe
 .\playcaddy.exe --data-dir .\scratch\profile
 ```
 
+The program carries its own icons, and neither this build nor `scripts/win-ui.sh` needs a resource compiler: `windows.icon` in `ui/app/package.blood` gives the `.exe` the default one, and `ui/app/icons/icons.h` holds the pictures the open window changes between. After changing the artwork, run `python3 ui/app/icons/make_icons.py ART_FOLDER` (Pillow and numpy) and keep what it writes.
+
 The importer and Flow plugin are separate .NET 8 projects. Build the importer with `dotnet build importer/PlayCaddy.Import.csproj -c Release`. For Flow Launcher 2.0+, follow the [plugin build and installation steps](flow-launcher-plugin/README.md).
 
 ### Optional Linux development tools
