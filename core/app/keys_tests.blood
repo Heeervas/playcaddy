@@ -1,0 +1,167 @@
+namespace playcaddy.app
+
+/// Sealed is the binding and then the text in hexadecimal, so that another binding does not open it.
+priv layer TestKeys: PluginKeys {
+    fn seal(binding: str, secret: std.Redacted<str>) -> Option<Vec<u8>> { .Some(std.bytes.of_str("$binding|${std.enc.hex_str(std.bytes.of_str(secret.expose()))}")) }
+    fn open(binding: str, sealed: Vec<u8>) -> Option<std.Redacted<str>> {
+        let text = std.text.from_utf8_lossy(sealed)
+        if !text.starts_with("$binding|") { return .None }
+        .Some(std.Redacted.new(std.text.from_utf8_lossy(std.enc.hex_decode_vec(text[binding.len() + 1..]) ?? [])))
+    }
+}
+
+priv const SECRET: str = "s3cr\"et/ñ"
+
+/// The plugin of the other tests with these fields and hosts one.example and two.example.
+priv fn keyed_profile(settings: str) -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, std.sys.IoError, bsqlite.Error } {
+    let app = web_profile()?
+    let path = "/plugins/lootlog/plugin.toml"
+    let text = (std.sys.Fs.read_text(path) ?? "").replace("\"media.import\"", "\"media.import\", \"auth:shop\"")
+    std.sys.write_text(path, "$text\n$settings")?
+    app
+}
+
+priv fn field_text(key: str, kind: str, send: str, hosts: str = "\"one.example\"") -> str {
+    "[[settings]]\nkey = \"$key\"\nlabel = \"Su $key\"\nkind = \"$kind\"\nprovider = \"shop\"\nhosts = [$hosts]\nsend = \"$send\"\n"
+}
+
+priv const ASK_KEY: str = r#"{"provider":"shop","interactive":false}"#
+
+/// What a job was told after each of its calls, what was asked of the web, and how the job ended.
+priv struct Keyed { told: Vec<str>, web: WebScript, end: (str, str) }
+
+priv fn keyed_job(mut app: AppRuntime, says: Vec<str>, web: WebScript, priority: playcaddy.model.JobPriority = .Interactive) -> Keyed
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, bsqlite.Error } {
+    let script = Mutex.new(Script { says: [READY] })
+    script.with { s => for line in says { s.says.push(line.clone()) } }
+    defer { let _ = Mutex.into_inner(move script) }
+    let served = Mutex.new(web.clone())
+    defer { let _ = Mutex.into_inner(move served) }
+    let runner = PluginRunner {}
+    app.queue_work(playcaddy.jobs.Request { plugin_id: "lootlog", kind: "lootlog.look", priority })?
+    provide { Scripted(script), Served(served), TestKeys } { turns(mut app, mut runner, 14)? }
+    Keyed { told: script.with({ s => s.told.clone() }), web: served.with({ w => w.clone() }), end: newest(app)? }
+}
+
+priv fn with_key(url: str, more: str = "") -> str { call("http.request", "{\"url\":\"$url\",\"auth_handle\":\"key-0\"$more}") }
+
+@tag("db_native")
+test "a secret is stored sealed or not at all, and only what is not secret is shown or given" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = keyed_profile("${field_text("api_key", "secret", "query:key")}${field_text("user", "text", "query:user")}[[settings]]\nkey = \"folder\"\nlabel = \"Carpeta\"\nkind = \"folder\"\n")?
+        provide { NoSeal } {
+            assert app.set_plugin_field("lootlog", "api_key", std.Redacted.new(SECRET.clone()))? == .NoSafePlace
+            assert !app.plugin_fields(app.plugins()?)?.any({ f => f.stored })
+        }
+        provide { TestKeys } {
+            assert app.set_plugin_field("lootlog", "api_key", std.Redacted.new("abc"))? == .TooShort
+            assert app.set_plugin_field("lootlog", "api_key", std.Redacted.new("ab\ncde"))? == .Unusable
+            assert app.set_plugin_field("lootlog", "folder", std.Redacted.new("/nowhere"))? == .NotThere
+            assert app.set_plugin_field("lootlog", "folder", std.Redacted.new("\"/plugins/lootlog\""))? == .Stored
+            assert app.set_plugin_field("lootlog", "api_key", std.Redacted.new(" $SECRET "))? == .Stored && app.set_plugin_field("lootlog", "user", std.Redacted.new("ana"))? == .Stored
+            assert (try app.set_plugin_field("lootlog", "other", std.Redacted.new("x"))).is_err()
+            let fields = app.plugin_fields(app.plugins()?)?
+            assert [(f.value.clone(), f.stored) for f in fields] == [("", true), ("ana", true), ("/plugins/lootlog", true)]
+        }
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        for owner in ["lootlog", "lootlog/settings", "lootlog/secret"] {
+            for row in playcaddy.db.list_plugin_kv(mut db, owner)? { assert !row.value_json.contains("s3cr") && (owner != "lootlog") }
+        }
+        let told = keyed_job(mut app, [WORKED], WebScript { replies: [] })?.told
+        assert told[0].contains(r#""settings":{"user":"ana","folder":"/plugins/lootlog"}"#)
+        // An update of the plugin that sends it elsewhere does not take it along.
+        let path = "/plugins/lootlog/plugin.toml"
+        std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("hosts = [\"one.example\"]\nsend = \"query:key\"", "hosts = [\"two.example\"]\nsend = \"query:key\""))?
+        provide { TestKeys } {
+            assert !app.plugin_fields(app.plugins()?)?[0].stored
+            assert app.set_plugin_field("lootlog", "user", std.Redacted.new(""))? == .Stored && !app.plugin_fields(app.plugins()?)?[1].stored
+        }
+    }
+}
+
+priv fn a_token(name: str) -> WebReply { page(200, [], "{\"access_token\":\"$name\",\"expires_in\":5000}") }
+
+priv layer NoSeal: PluginKeys {
+    fn seal(_binding: str, _secret: std.Redacted<str>) -> Option<Vec<u8>> { .None }
+    fn open(_binding: str, _sealed: Vec<u8>) -> Option<std.Redacted<str>> { .None }
+}
+
+@tag("db_native")
+test "the app adds his keys only for their host, and nobody sees them come back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = keyed_profile("${field_text("api_key", "secret", "query:key")}${field_text("user", "text", "header:X-User")}")?
+        provide { TestKeys } {
+            let _ = app.set_plugin_field("lootlog", "api_key", std.Redacted.new(SECRET.clone()))?
+            let _ = app.set_plugin_field("lootlog", "user", std.Redacted.new("ana1"))?
+        }
+        let echo = page(200, [("x-rl-daily-reset", SECRET)], "{\"a\":\"s3cr\\\"et\\/ñ\",\"b\":\"${percent(SECRET)}\",\"c\":\"ana1\",\"d\":\"$SECRET\",\"e\":\"s3cr\\\"et\\/\\u00F1\"}")
+        let good = keyed_job(mut app, [call("auth.request", ASK_KEY), with_key("https://one.example/p?a=1"), WORKED], WebScript { replies: [echo.clone()] })?
+        assert good.end.0 == "Succeeded" && good.told[2].contains("\"handle\":\"key-0\"")
+        assert good.web.asked == ["https://one.example/p?a=1"] && good.web.sent == ["https://one.example/p?a=1&key=${percent(SECRET)} X-User: ana1"]
+        assert good.told[3].contains("ana1") && good.told[3].contains("***")
+        for line in good.told { assert !line.contains("s3cr") }
+        // Another host of the manifest, a handle that was never given, the same name twice, and a header of its own.
+        for (line, word) in [(with_key("https://two.example/p"), "host_not_allowed"), (with_key("https://one.example/p?key=x"), "invalid_params"),
+            (with_key("https://one.example/p?k%65y=x"), "invalid_params"), (with_key("https://one.example/p", ",\"headers\":{\"Authorization\":\"x\"}"), "invalid_params")] {
+            let bad = keyed_job(mut app, [call("auth.request", ASK_KEY), line.clone(), WORKED], WebScript { replies: [echo.clone()] })?
+            assert bad.told[3].contains(word) && bad.web.sent.is_empty()
+        }
+        let unasked = keyed_job(mut app, [with_key("https://one.example/p"), WORKED], WebScript { replies: [echo.clone()] })?
+        assert unasked.told[2].contains("invalid_params") && unasked.web.sent.is_empty()
+        // A redirect to another host goes without them; one that carries the key is not followed.
+        let moved = keyed_job(mut app, [call("auth.request", ASK_KEY), with_key("https://one.example/p"), WORKED], WebScript { replies: [page(302, [("location", "https://two.example/q")], ""), page(200, [], "x")] })?
+        assert moved.web.sent[1] == "https://two.example/q"
+        let near = keyed_job(mut app, [call("auth.request", ASK_KEY), with_key("https://one.example/p"), WORKED], WebScript { replies: [page(302, [("location", "/q")], ""), page(200, [], "x")] })?
+        assert near.web.sent[1] == "https://one.example/q?key=${percent(SECRET)} X-User: ana1"
+        let carried = keyed_job(mut app, [call("auth.request", ASK_KEY), with_key("https://one.example/p"), WORKED], WebScript { replies: [page(302, [("location", "https://two.example/q?k=${percent(SECRET)}")], "")] })?
+        assert carried.web.sent.len() == 1 && carried.told[3].contains("host_not_allowed")
+        let db = raw_connection(app.root)?
+        defer bsqlite.Database.close(move db)
+        assert db.query("SELECT 1 FROM jobs WHERE payload_json || COALESCE(last_error,'') LIKE '%s3cr%'")?.rows.is_empty()
+    }
+}
+
+@tag("db_native")
+test "what is missing is said in the app's words and never tried again by itself" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = keyed_profile(field_text("api_key", "secret", "bearer"))?
+        let later = "{\"jsonrpc\":\"2.0\",\"id\":\"work-0\",\"result\":{\"ok\":false,\"retry_after_s\":60,\"error\":\"x\"}}\n"
+        let job = keyed_job(mut app, [call("auth.request", ASK_KEY), later.clone()], WebScript { replies: [] }, .Background)?
+        assert job.told[2].contains("\"missing\":true") && job.end == ("Failed", "Falta «Su api_key». Ponlo en Ajustes, en Loot Log")
+        // Signing in on the shop's own page does not exist yet.
+        let page = keyed_job(mut app, [call("auth.request", r#"{"provider":"shop","flow":"system_browser"}"#), later], WebScript { replies: [] })?
+        assert page.told[2].contains("unsupported") && page.end == ("Failed", "Todavía no se puede iniciar sesión en Loot Log desde PlayCaddy")
+    }
+}
+
+test "every way in which JSON may write a secret is blanked" {
+    let forms = secret_forms([std.Redacted.new("a/ñ😀 b")])
+    for form in ["a/ñ😀 b", "a\\/ñ😀 b", "a/\\u00f1\\ud83d\\ude00 b", "a\\/\\u00F1\\uD83D\\uDE00 b", "a%2F%C3%B1%F0%9F%98%80%20b", "a%2f%c3%b1%f0%9f%98%80%20b", "a%2F%C3%B1%F0%9F%98%80+b"] { assert forms.contains(form) }
+    assert std.text.from_utf8_lossy(blanked(std.bytes.of_str("<abcdx>abcd"), secret_forms([std.Redacted.new("abcd")]))) == "<***x>***"
+}
+
+@tag("db_native")
+test "a Twitch token is asked for once, kept while it lasts and renewed when it is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = keyed_profile("${field_text("client_id", "text", "twitch")}${field_text("client_secret", "secret", "twitch")}")?
+        provide { TestKeys } {
+            let _ = app.set_plugin_field("lootlog", "client_id", std.Redacted.new("app1"))?
+            let _ = app.set_plugin_field("lootlog", "client_secret", std.Redacted.new("hush"))?
+        }
+        let post = with_key("https://one.example/games", ",\"method\":\"POST\",\"body\":\"fields name;\"")
+        let twice = keyed_job(mut app, [call("auth.request", ASK_KEY), post.clone(), post.clone(), WORKED],
+            WebScript { replies: [a_token("tok-one"), page(200, [], "tok-one []"), page(401, [], ""), a_token("tok-two"), page(200, [], "[]")] })?
+        let asks = ["https://id.twitch.tv/oauth2/token client_id=app1&client_secret=hush&grant_type=client_credentials",
+            "https://one.example/games Client-ID: app1 Authorization: Bearer tok-one fields name;"]
+        assert twice.web.sent == [asks[0].clone(), asks[1].clone(), asks[1].clone(), asks[0].clone(), asks[1].replace("one f", "two f")]
+        assert twice.told[3].contains("*** []") && twice.told[4].contains("200")
+        // Wrong values: the plugin hears it as a refusal of the service.
+        let wrong = keyed_job(mut app, [call("auth.request", ASK_KEY), post.clone(), WORKED], WebScript { replies: [page(400, [], "")] })?
+        assert wrong.told[3].contains("\"status_code\":401") && wrong.web.sent.len() == 1
+        let far = keyed_job(mut app, [call("http.request", r#"{"url":"https://one.example/a","method":"POST","body":"x"}"#), WORKED], WebScript { replies: [page(302, [("location", "/b")], "")] })?
+        assert far.web.sent.len() == 1 && far.told[2].contains("host_not_allowed")
+        let long = keyed_job(mut app, [call("http.request", "{\"url\":\"https://one.example/a\",\"method\":\"POST\",\"body\":\"${std.text.repeat("x", 8193)}\"}"), WORKED], WebScript { replies: [] })?
+        assert long.web.sent.is_empty() && long.told[2].contains("too_large")
+    }
+}
