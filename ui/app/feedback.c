@@ -111,24 +111,90 @@ uint64_t pc_gui_pad(void)
     return 0;
 }
 
-// Kilobytes for the photo tool's log: 0 private working set (the figure the project promises),
-// 1 private commit, 2 what the heap keeps from Windows, 3 what the app really has in it.
-uint64_t pc_gui_memory_kb(uint32_t what)
+static uint64_t private_resident(HANDLE process, SIZE_T working_set_bytes)
 {
-    if (what >= 2) {
-        HEAP_SUMMARY heap = {0};
-        heap.cb = sizeof(heap);
-        if (!HeapSummary(GetProcessHeap(), 0, &heap)) return 0;
-        return (what == 2 ? heap.cbCommitted : heap.cbAllocated) / 1024;
+    // Older Windows releases do not fill the EX2 extension. Count only
+    // non-shareable resident pages, never substitute total WS or PrivateUsage.
+    SYSTEM_INFO system;
+    GetSystemInfo(&system);
+    SIZE_T pages = working_set_bytes / system.dwPageSize + 4096;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        if (pages >= MAXDWORD / sizeof(PSAPI_WORKING_SET_BLOCK)) { return 0; }
+        DWORD bytes = (DWORD)(sizeof(PSAPI_WORKING_SET_INFORMATION) +
+                              (pages - 1) * sizeof(PSAPI_WORKING_SET_BLOCK));
+        PSAPI_WORKING_SET_INFORMATION *ws = HeapAlloc(GetProcessHeap(), 0, bytes);
+        if (!ws) { return 0; }
+        if (QueryWorkingSet(process, ws, bytes)) {
+            SIZE_T count = 0;
+            for (SIZE_T i = 0; i < ws->NumberOfEntries; ++i) {
+                if (!ws->WorkingSetInfo[i].Shared) { ++count; }
+            }
+            HeapFree(GetProcessHeap(), 0, ws);
+            return count * system.dwPageSize;
+        }
+        DWORD error = GetLastError();
+        HeapFree(GetProcessHeap(), 0, ws);
+        if (error != ERROR_BAD_LENGTH) { break; }
+        pages *= 2;
+    }
+    return 0;
+}
+
+typedef struct {
+    uint64_t working_set_bytes;
+    uint64_t private_working_set_bytes;
+    uint64_t private_commit_bytes;
+    uint64_t heap_allocated_bytes;
+    uint64_t heap_committed_bytes;
+} memory_sample;
+
+static memory_sample sample_memory(void)
+{
+    memory_sample sample = {0};
+    HEAP_SUMMARY heap = {0};
+    heap.cb = sizeof(heap);
+    if (HeapSummary(GetProcessHeap(), 0, &heap)) {
+        sample.heap_allocated_bytes = heap.cbAllocated;
+        sample.heap_committed_bytes = heap.cbCommitted;
     }
     // PROCESS_MEMORY_COUNTERS_EX2, spelled out because older SDKs lack it.
     struct { PROCESS_MEMORY_COUNTERS_EX base; SIZE_T private_set; ULONG64 shared_commit; } counters = {0};
+    HANDLE process = GetCurrentProcess();
     counters.base.cb = sizeof(counters);
-    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters)))
-        return (what == 0 ? counters.private_set : counters.base.PrivateUsage) / 1024;
-    counters.base.cb = sizeof(counters.base);
-    if (what == 0 || !GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters.base))) return 0;
-    return counters.base.PrivateUsage / 1024;
+    if (!GetProcessMemoryInfo(process, (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters))) {
+        counters.base.cb = sizeof(counters.base);
+        if (!GetProcessMemoryInfo(process, (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters.base))) { return sample; }
+        counters.private_set = 0;
+    }
+    sample.working_set_bytes = counters.base.WorkingSetSize;
+    sample.private_commit_bytes = counters.base.PrivateUsage;
+    sample.private_working_set_bytes = counters.private_set ? counters.private_set :
+        private_resident(process, sample.working_set_bytes);
+    return sample;
+}
+
+// One snapshot per checkpoint, in bytes. Zero means unavailable, not a pass.
+void pc_gui_memory_bytes(uint64_t *out, size_t count)
+{
+    if (!out || count < 4) { return; }
+    const memory_sample sample = sample_memory();
+    out[0] = sample.working_set_bytes;
+    out[1] = sample.private_working_set_bytes;
+    out[2] = sample.private_commit_bytes;
+    out[3] = sample.heap_allocated_bytes;
+}
+
+// Keep the capture tool's selector order and units.
+uint64_t pc_gui_memory_kb(uint32_t what)
+{
+    const memory_sample sample = sample_memory();
+    switch (what) {
+    case 0: return sample.private_working_set_bytes / 1024;
+    case 1: return sample.private_commit_bytes / 1024;
+    case 2: return sample.heap_committed_bytes / 1024;
+    case 3: return sample.heap_allocated_bytes / 1024;
+    default: return 0;
+    }
 }
 
 // Same letters in the window as in the photos. pkg/ui otherwise adds coloured ClearType edges, only

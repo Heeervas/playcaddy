@@ -1,0 +1,126 @@
+namespace playcaddy.gui
+
+test "pr5|art|video: GUI trace switch preserves the core argument order" {
+    let args: Vec<str> = ["--fullscreen", "--mem-trace", "--locale", "en_US"]
+    assert take_mem_trace(mut args) && !take_mem_trace(mut args)
+    assert args == ["--fullscreen", "--locale", "en_US"]
+}
+
+test "pr5|art|video: art counts actual hero, past, mist, logo and covers against one ceiling" {
+    let state = art_fixture()?
+    let mb: u64 = 1024 * 1024
+    assert art_budget(state) == 32 * mb
+    state.set_theme(playcaddy.theme_engine.builtin_theme(.Fullscreen)?, playcaddy.theme_engine.TokenSet.new(), playcaddy.theme_engine.DisplayConstraints {})
+    assert art_budget(state) == 16 * mb
+    state.art = playcaddy.renderer.SceneArt { hero_bytes: 8 * mb, past_bytes: 7 * mb, mist_bytes: 96 * 54 * 4, logo_bytes: 640 * 320 * 4 }
+    state.cover_textures.insert(1, ui.ImageId { raw: 1 })
+    let art = ArtState { turn: 1 }
+    art.last_used.insert(1, 1)
+    assert art_bytes(state) == 15 * mb + 96 * 54 * 4 + 640 * 320 * 4 + texture_bytes(1)
+    assert !has_room(state, art, 2)
+    state.art.past_bytes = 0
+    assert has_room(state, art, 2)
+    let (w, h) = hero_size(3840, 2160, 4 * mb)
+    assert w * h * 4 <= 4 * mb && w > 1000 && h > 560
+}
+
+test "pr5|art|video: maximum desktop grid and inspector fit without a blank tile" {
+    let state = art_fixture()?
+    for (size, count) in [(playcaddy.renderer.ArtSize.Cover, 208u64), (.Sheet, 150)] {
+        let cover = playcaddy.renderer.art_key(size, 1)
+        let inspector = playcaddy.renderer.art_key(.Wide, 1)
+        assert count + 1 <= COVER_LIMIT
+        assert count * texture_bytes(cover) + texture_bytes(inspector) <= art_budget(state)
+    }
+}
+
+test "pr5|art|video: art idle eviction gives back overscan, not visible covers, and scrolling re-arms it" {
+    let live = bootstrap(art_fixture()?, .EnUs, playcaddy.locales.LocaleCatalog.parse("", "")?)?
+    navigate(mut live, .Desktop, .Some(1), false, 0)
+    dispatch_click(mut live, .View(.Grid), 1)
+    let wants: Vec<ArtWant> = []
+    let visible = desktop_art(mut live, mut wants, 1)
+    assert visible > 0 && wants.len() > visible
+    for i in 0..wants.len() {
+        live.state.cover_textures.insert(wants[i].key, ui.ImageId { raw: (i + 1).to_u32() })
+    }
+    let _ = next_want(live.state, mut live.art, wants, 1, visible)
+    let idle = 1 + REST_NS
+    let still: Vec<ArtWant> = []
+    assert desktop_art(mut live, mut still, idle) == visible && still.len() == visible
+    assert rest_due(mut live.art, false, idle)
+    // Even when a just-arrived transition fills all the room, the visible
+    // keys stay pinned. Every eviction candidate must be from the overscan.
+    live.state.art.past_bytes = ART_BYTES
+    let _ = next_want(live.state, mut live.art, still, idle, visible)
+    let evicted: u64 = 0
+    while oldest_cover(live.art, idle) is .Some(key) {
+        assert !still.any({ want => want.key == key })
+        let _ = live.art.last_used.remove(key)
+        evicted += 1
+    }
+    assert evicted > 0 && live.art.last_used.len() == visible
+    live.state.list_offset = 2.0 * live.state.nav.layout.row_pitch
+    let moved: Vec<ArtWant> = []
+    let shown = desktop_art(mut live, mut moved, idle + 1)
+    assert moved.len() > shown && !rest_due(mut live.art, false, idle + 1)
+}
+
+test "pr5|art|video: Desktop defers Fullscreen rows, includes changes and compacts after the return" {
+    let state = art_fixture()?
+    state.games.truncate(4)
+    let rows = std.mem.take(mut state.games)
+    state.nav.set_items([])
+    let live = library_shell(move state, rows, .EnUs, playcaddy.locales.LocaleCatalog.parse("", "")?)?
+    first_screen(mut live, [], .Desktop, .Some(3), false, 0)
+    assert live.state.games.len() == 4 && live.full.nav.item_ids.is_empty()
+    let row = live.rows.get(3)?
+    row.is_favorite = true
+    update_row(mut live, row)
+    assert live.full.nav.item_ids.is_empty()
+    navigate(mut live, .Fullscreen, .None, false, 10)
+    assert live.full.nav.item_ids.len() == 4 && live.full.focused_game_id() == .Some(3)
+    choose_filter(mut live, 2)
+    assert live.full.nav.item_ids == [3]
+    navigate(mut live, .Desktop, .None, false, 20)
+    assert live.full.nav.item_ids.is_empty() && live.desktop.focused_game() == .Some(3)
+    // Re-entering Fullscreen must reload the deferred strip before selecting,
+    // preserving the active Fullscreen filter and focus.
+    navigate(mut live, .Fullscreen, .None, false, 30)
+    assert live.full.filter.favorites_only && live.full.nav.item_ids == [3] && live.full.focused_game_id() == .Some(3)
+}
+
+test "pr5|art|video: opening directly in Fullscreen resolves the requested game and its preview" {
+    let state = art_fixture()?
+    let rows = std.mem.take(mut state.games)
+    rows.truncate(4)
+    state.nav.set_items([])
+    state.game_microtrailers.insert(4, "trailer.mp4")
+    let live = library_shell(move state, rows, .EnUs, playcaddy.locales.LocaleCatalog.parse("", "")?)?
+    first_screen(mut live, [], .Fullscreen, .Some(4), false, 1)
+    assert live.full.nav.item_ids.len() == 4 && live.state.nav.selected_id == .Some(4)
+    let _ = preview_at(mut live, 2)
+    assert preview_at(mut live, 10_000) == .Some(4)
+}
+
+test "pr5|art|video: service detects row changes separately from reordered IDs" {
+    let state = art_fixture()?
+    state.games.truncate(2)
+    let rows = [row_stamp(g) for g in state.games]
+    state.games[0].cover_path = "replacement.png"
+    state.games[1].hltb_extra_s = .Some(0)
+    assert same_games(rows, state.games)
+    assert rows[0] != row_stamp(state.games[0]) && rows[1] != row_stamp(state.games[1])
+    state.games.reverse()
+    assert !same_games(rows, state.games)
+}
+
+test "pr5|art|video: video stop retires the pending frame and decoder expires at ten seconds" {
+    let desk = VideoDesk { wanted: 9, given: 9, frame: .Some(VideoPicture { w: 1, h: 1, rgba: [1, 2, 3, 255] }) }
+    stop_preview(mut desk)
+    assert desk.frame.is_none() && desk.wanted == 0 && desk.given == 9
+    let stopped = 17 * MILLISECOND
+    assert decoder_wait(stopped, stopped) == 10_000_000_000
+    assert decoder_wait(stopped, stopped + 9_999_999_999) == 1
+    assert decoder_wait(stopped, stopped + 10_000_000_000) == 0
+}

@@ -30,7 +30,7 @@ priv fn may_put_up(preview: Preview, now: u64) -> bool { now >= preview.done + 6
 
 priv const MILLISECOND: u64 = 1_000_000
 /// Windows keeps some tens of megabytes for decoding, given back when he looks at no other preview for a while.
-priv const KEPT_READY: u64 = 30_000 * MILLISECOND
+priv const KEPT_READY: u64 = 10_000 * MILLISECOND
 /// How soon a preview that is no longer wanted is noticed while its next frame is not due.
 priv const LOOK_EVERY: u64 = 20 * MILLISECOND
 
@@ -52,10 +52,21 @@ priv fn video_ended(desk: Shared<Mutex<VideoDesk>>) -> bool needs { std.sys.Cloc
     false
 }
 
+priv fn decoder_wait(idle_since: u64, now: u64) -> u64 {
+    KEPT_READY.saturating_sub(now.saturating_sub(idle_since))
+}
+
 priv fn serve_video(jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<VideoDesk>>) needs { playcaddy.winshim.PlatformHost, std.sys.Clock } {
     let ready: Option<playcaddy.winshim.VideoContextHandle> = .None
+    let idle_since: u64 = 0
     loop {
-        let job = match move jobs.recv_timeout(if ready.is_some() { KEPT_READY } else { 3_600_000 * MILLISECOND }) {
+        // Stale tickets do not restart the idle clock.
+        let wait = if ready.is_some() { decoder_wait(idle_since, std.sys.Clock.now()) } else { 3_600_000 * MILLISECOND }
+        if wait == 0 {
+            give_back(mut ready)
+            continue
+        }
+        let job = match move jobs.recv_timeout(wait) {
             .Ok(asked) => asked,
             .Err(.Timeout) => {
                 give_back(mut ready)
@@ -66,7 +77,10 @@ priv fn serve_video(jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<VideoDe
         if !still_wanted(desk, job.ticket) { continue }
         if ready.is_none() { ready = (try playcaddy.winshim.create_video_context(true)).ok() }
         // A graphics card that was reset takes everything made with it along.
-        if ready is .Some(context) && !play_video(context, job, desk) { give_back(mut ready) }
+        if ready is .Some(context) {
+            if !play_video(context, job, desk) { give_back(mut ready) }
+            idle_since = std.sys.Clock.now()
+        }
     }
     give_back(mut ready)
 }
@@ -82,7 +96,11 @@ priv fn still_wanted(desk: Shared<Mutex<VideoDesk>>, ticket: u64) -> bool { desk
 /// the picture that was there. False when Windows needs to start again before it can show another one.
 priv fn play_video(context: playcaddy.winshim.VideoContextHandle, job: VideoJob, desk: Shared<Mutex<VideoDesk>>) -> bool needs { playcaddy.winshim.PlatformHost, std.sys.Clock } {
     let opened = playcaddy.winshim.open_video(context, playcaddy.winshim.VideoOpenSpec { path: job.path.clone(), loop_playback: !job.long }) catch { e => return !lost(e) }
-    defer { let _ = try playcaddy.winshim.close_video(opened.handle) }
+    defer {
+        // Even a failed/end-of-stream preview may have an unconsumed RGBA frame.
+        desk.with_mutex { d => if d.wanted == job.ticket { d.frame = .None } }
+        let _ = try playcaddy.winshim.close_video(opened.handle)
+    }
     let part = if job.long { best_part(opened.info.duration) } else { (0i64, std.i64.MAX) }
     if job.long { playcaddy.winshim.seek_video(opened.handle, part.0) catch { e => return !lost(e) } }
     let (turn, shown) = (0u32, false)
@@ -190,10 +208,10 @@ priv fn next_picture(live: Live, mut preview: Preview, jobs: std.sync.Channel<Vi
         preview.game = .None
         let file: Option<(str, bool)> = if game is .Some(id) { preview_file(live.state, id) } else { .None }
         preview.ticket = desk.with_mutex { d =>
+            stop_preview(mut d)
             d.given += 1
             d.shape = shape
-            d.wanted = if file.is_some() { d.given } else { 0 }
-            d.frame = .None
+            if file.is_some() { d.wanted = d.given }
             d.given
         }
         // When the line is full it is asked for again at the next turn.
@@ -206,12 +224,15 @@ priv fn next_picture(live: Live, mut preview: Preview, jobs: std.sync.Channel<Vi
     }
 }
 
+// Invalidate the producer and retire any prepared frame in the same critical section.
+priv fn stop_preview(mut desk: VideoDesk) {
+    desk.wanted = 0
+    desk.frame = .None
+}
+
 /// Without a window nothing is wanted.
 priv fn leave_preview(desk: Shared<Mutex<VideoDesk>>) {
-    desk.with_mutex { d =>
-        d.wanted = 0
-        d.frame = .None
-    }
+    desk.with_mutex { d => stop_preview(mut d) }
 }
 
 /// The decoder leaves what it shows and ends.

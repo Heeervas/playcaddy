@@ -11,7 +11,7 @@ priv enum Work {
     Mode(playcaddy.model.ThemeMode),
     Invoke { plugin: str, action: str, game: Option<i64> },
     Cover { id: i64, path: str },
-    Hero { id: i64, path: str, soft: bool, w: u32, h: u32 },
+    Hero { id: i64, path: str, soft: bool, w: u32, h: u32, limit: u64 },
     Logo { id: i64, path: str },
     Hub(HubAsk),
     Posters(PostersAsk),
@@ -96,8 +96,9 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
             let pixels = if playcaddy.renderer.is_light_key(id) { decode_light(path, w, h) ?? [] } else if playcaddy.renderer.is_logo_key(id) { decode_padded(path, w, h) ?? [] } else { playcaddy.renderer.art_light(id, decode_sized(path, w, h) ?? []) }
             let _ = updates.send(.Cover { id, pixels })
         },
-        .Hero { id, path, soft, w, h } => {
-            let picture = decode_hero(path, soft, w, h) ?? playcaddy.renderer.Picture { w, h, rgba: [] }
+        .Hero { id, path, soft, w, h, limit } => {
+            let (tw, th) = hero_size(w, h, limit)
+            let picture = decode_hero(path, soft, tw, th) ?? playcaddy.renderer.Picture { w, h, rgba: [] }
             let _ = updates.send(.Hero { id, frame: (w, h), picture })
         },
         .Hub(ask) => { let _ = updates.send(.Hub(hub_work(app, ask))) },
@@ -141,6 +142,14 @@ priv fn decode_padded(path: str, w: u32, h: u32) -> Vec<u8> needs { std.sys.Fs }
     out
 }
 
+// Limit the decode, not the layout frame used to reject stale arrivals.
+priv fn hero_size(w: u32, h: u32, limit: u64) -> (u32, u32) {
+    let pixels = w.to_u64() * h.to_u64()
+    if pixels <= limit / 4 { return (w, h) }
+    let scale = std.f32.sqrt((limit / 4).to_f32() / pixels.to_f32())
+    (std.num.max(1u32, (w.to_f32() * scale).to_u32()), std.num.max(1u32, (h.to_f32() * scale).to_u32()))
+}
+
 // A game without wide art gets its cover, blurred small: soft colour instead of a stretched poster.
 priv fn decode_hero(path: str, soft: bool, w: u32, h: u32) -> playcaddy.renderer.Picture needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
     if !soft { return playcaddy.renderer.cover_within(decode_art(path, w, h)?, w, h)? }
@@ -180,7 +189,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
     let mode = app.theme.meta.mode
     let playing = app.tracker.active_game_id
     let revision = app.revision
-    let rows = app.games.clone()
+    let rows = [row_stamp(g) for g in app.games]
     let next_poll: u64 = 0
     let next_check: u64 = 0
     let desktop_stamp: Option<i64> = .None
@@ -218,16 +227,17 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
         // A favourite or a session edits a row; a removal or a new name changes the list itself.
         if revision != app.revision && !same_games(rows, app.games) {
             revision = app.revision
-            rows = app.games.clone()
-            let _ = updates.send(.Library(rows.clone()))
+            rows = [row_stamp(g) for g in app.games]
+            let _ = updates.send(.Library(app.games.clone()))
             if (try installable(app)).ok() is .Some(able) { let _ = updates.send(.Installable(able.0, able.1)) }
         }
         if revision != app.revision || reconcile_favorite.is_some() {
             revision = app.revision
             for i in 0..app.games.len() {
-                if rows[i] != app.games[i] || reconcile_favorite == .Some(rows[i].id) {
-                    rows[i] = app.games[i].clone()
-                    let _ = updates.send(.Row(rows[i].clone()))
+                let stamp = row_stamp(app.games[i])
+                if rows[i] != stamp || reconcile_favorite == .Some(stamp.id) {
+                    rows[i] = stamp
+                    let _ = updates.send(.Row(app.games[i].clone()))
                 }
             }
         }
@@ -253,7 +263,28 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
     app.stop_plugins(mut runner)
 }
 
-priv fn same_games(a: [playcaddy.model.GameSummary], b: [playcaddy.model.GameSummary]) -> bool {
+// Only the ordered IDs and a change detector are needed between revisions.
+// Keep no second set of heap-owned names, GUIDs or media paths on the worker.
+@derive(Copy, Eq)
+priv struct RowStamp { id: i64, digest: u64 }
+
+@derive(Eq, Hash)
+priv struct RowFields {
+    guid: u64, name: u64, sort: u64, source: u64, activity: u64, cover: u64,
+    installed: bool, favorite: bool, hidden: bool, played: i64,
+    main: Option<i64>, extra: Option<i64>, completion: Option<i64>,
+}
+
+priv fn row_stamp(g: playcaddy.model.GameSummary) -> RowStamp {
+    let fields = RowFields {
+        guid: g.legacy_guid.hash(), name: g.name.hash(), sort: g.sorting_name.hash(), source: g.primary_source.hash(),
+        activity: g.last_activity.hash(), cover: g.cover_path.hash(), installed: g.is_installed, favorite: g.is_favorite,
+        hidden: g.is_hidden, played: g.effective_playtime_s, main: g.hltb_main_s, extra: g.hltb_extra_s, completion: g.hltb_completionist_s,
+    }
+    RowStamp { id: g.id, digest: fields.hash() }
+}
+
+priv fn same_games(a: [RowStamp], b: [playcaddy.model.GameSummary]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() { if a[i].id != b[i].id { return false } }
     true
