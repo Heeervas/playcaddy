@@ -1,0 +1,60 @@
+/// Who opens `playcaddy://` links on his PC: the Flow Launcher plugin sends them, and a browser after signing in.
+namespace playcaddy.app
+
+pub service LinkHost {
+    /// This program's own path.
+    fn own_exe() -> str;
+    /// The command that opens these links now, none when there is none.
+    fn opener() -> Option<str> fails { AppError };
+    /// Makes this program the one that opens them, for him only.
+    fn register(exe: str) fails { AppError };
+}
+
+priv const LINKS: str = "playcaddy/links"
+
+/// Only the app he uses every day: a link opens the library in its usual place, so a trial with another
+/// folder, a photograph or a measurement must not take them.
+priv fn keeps_links(r: Startup) -> bool { r.bench == 0 && !r.headless && r.capture.is_none() && r.data_dir.is_none() }
+
+/// Takes the links when nobody has them, or when PlayCaddy had them at a place where it no longer is.
+/// Another program keeps them; he reads that once.
+pub fn AppRuntime.keep_links(mut app: AppRuntime) needs { LinkHost, std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if !app.links || app.read_only { return }
+    let own = LinkHost.own_exe()
+    if own.is_empty() { return }
+    let .Some(command) = LinkHost.opener()? else { return LinkHost.register(own)? }
+    if command == "\"$own\" \"%1\"" { return }
+    let exe = program_of(command)
+    if same_file(exe, own) { return LinkHost.register(own)? }
+    let name = file_name(exe)
+    if name.clone().ascii_lower_str().starts_with("playcaddy") {
+        // What cannot be looked at counts as still there.
+        if !(std.sys.Fs.exists(exe) ?? true) { LinkHost.register(own)? }
+        return
+    }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let told = playcaddy.db.get_plugin_kv(mut db, LINKS, "told") catch { _ => fail AppError.Database }
+    let who = std.json.encode(command)
+    if told is .Some(row) && row.value_json == who { return }
+    let jobs = raw_connection(app.root)?
+    defer bsqlite.Database.close(move jobs)
+    playcaddy.jobs.note(mut jobs, "note.links", "Los enlaces playcaddy:// los abre otro programa: $name. No se ha cambiado.", std.time.wall_ns()) catch { _ => fail AppError.Jobs }
+    let _ = playcaddy.db.set_plugin_kv(mut db, LINKS, "told", who) catch { _ => fail AppError.Database }
+    read_jobs(mut app, mut jobs)?
+}
+
+/// The program at the start of a command line.
+priv fn program_of(command: str) -> str {
+    let text = command.trim()
+    if text.starts_with("\"") { return text[1..text.find_from("\"", 1) ?? text.len()].clone() }
+    let end = text.clone().ascii_lower_str().find(".exe") ?? { return text.clone() }
+    text[..end + 4].clone()
+}
+
+priv fn same_file(a: str, b: str) -> bool { a.replace("/", "\\").ascii_lower_str() == b.replace("/", "\\").ascii_lower_str() }
+
+priv fn file_name(path: str) -> str {
+    let parts = path.replace("/", "\\").split("\\")
+    parts[parts.len() - 1].clone()
+}

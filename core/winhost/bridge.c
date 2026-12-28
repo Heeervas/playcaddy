@@ -216,3 +216,55 @@ int32_t pc_host_dpapi(uint32_t seal, const uint8_t *input, size_t input_size,
     pc_free(result);
     return status;
 }
+
+/* ---- Links ----------------------------------------------------------------------------- */
+
+/*
+ * The command that Windows runs for scheme:// links of this user, whoever wrote it, also for all
+ * users. PC_ERR_NOT_FOUND without one. out: bytes written, error.
+ */
+int32_t pc_host_scheme_command(const uint8_t *scheme, uint8_t *output, size_t capacity,
+                               uint64_t *out)
+{
+    wchar_t key[URI_KEY_CAPACITY];
+    if (!uri_scheme_is_valid((const char *)scheme) ||
+        FAILED(StringCchPrintfW(key, URI_KEY_CAPACITY, L"%hs\\shell\\open\\command",
+                                (const char *)scheme))) {
+        return PC_ERR_INVALID_ARG;
+    }
+    uint32_t os_error = 0;
+    wchar_t command[32768];
+    DWORD size = sizeof(command);
+    LSTATUS result =
+        RegGetValueW(HKEY_CLASSES_ROOT, key, NULL, RRF_RT_REG_SZ, NULL, command, &size);
+    if (result != ERROR_SUCCESS) {
+        pc_status status = fail_with(&os_error, (DWORD)result);
+        out[1] = os_error;
+        return status;
+    }
+    char *utf8 = NULL;
+    pc_status status = wide_to_utf8(command, &utf8, &os_error);
+    out[1] = os_error;
+    if (status != PC_OK) {
+        return status;
+    }
+    size_t length = strlen(utf8);
+    if (length > capacity) {
+        status = PC_ERR_TOO_LARGE;
+    } else {
+        memcpy(output, utf8, length);
+        out[0] = length;
+    }
+    pc_free(utf8);
+    return status;
+}
+
+/* out: error. */
+int32_t pc_host_register_scheme(const uint8_t *scheme, const uint8_t *exe, uint64_t *out)
+{
+    uint32_t os_error = 0;
+    pc_status status =
+        pc_register_uri_scheme((const char *)scheme, (const char *)exe, &os_error);
+    out[0] = os_error;
+    return status;
+}
