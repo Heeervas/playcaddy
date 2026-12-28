@@ -46,12 +46,18 @@
     ULONG(STDMETHODCALLTYPE *AddRef)(type *);                                                      \
     ULONG(STDMETHODCALLTYPE *Release)(type *)
 #define UNUSED_SLOTS(first, last) void *unused_##first[(last) - (first) + 1]
+#define WV_SLOT(type, method, slot)                                                                \
+    _Static_assert(offsetof(type##_vtbl, method) == (slot) * sizeof(void *),                       \
+                   "WebView2 ABI: " #type "." #method)
 
 typedef struct auth_handler auth_handler;
 typedef struct wv_environment wv_environment;
 typedef struct wv_controller wv_controller;
 typedef struct wv_webview wv_webview;
 typedef struct wv_settings wv_settings;
+typedef struct wv_cookie_manager wv_cookie_manager;
+typedef struct wv_cookie_list wv_cookie_list;
+typedef struct wv_cookie wv_cookie;
 typedef struct wv_navigation_args wv_navigation_args;
 typedef struct wv_navigated_args wv_navigated_args;
 typedef struct wv_new_window_args wv_new_window_args;
@@ -71,6 +77,8 @@ typedef struct wv_environment_vtbl {
     /* Only on a pointer that was queried as ICoreWebView2Environment7. */
     HRESULT(STDMETHODCALLTYPE *get_UserDataFolder)(wv_environment *, LPWSTR *);
 } wv_environment_vtbl;
+WV_SLOT(wv_environment, CreateCoreWebView2Controller, 3);
+WV_SLOT(wv_environment, get_UserDataFolder, 15);
 struct wv_environment {
     const wv_environment_vtbl *vtbl;
 };
@@ -88,8 +96,12 @@ typedef struct wv_controller_vtbl {
     HRESULT(STDMETHODCALLTYPE *Close)(wv_controller *);
     HRESULT(STDMETHODCALLTYPE *get_CoreWebView2)(wv_controller *, wv_webview **);
 } wv_controller_vtbl;
-_Static_assert(offsetof(wv_controller_vtbl, put_IsVisible) == 4 * sizeof(void *), "WebView2 controller ABI");
-_Static_assert(offsetof(wv_controller_vtbl, put_Bounds) == 6 * sizeof(void *), "WebView2 controller ABI");
+WV_SLOT(wv_controller, put_IsVisible, 4);
+WV_SLOT(wv_controller, put_Bounds, 6);
+WV_SLOT(wv_controller, MoveFocus, 12);
+WV_SLOT(wv_controller, NotifyParentWindowPositionChanged, 23);
+WV_SLOT(wv_controller, Close, 24);
+WV_SLOT(wv_controller, get_CoreWebView2, 25);
 struct wv_controller {
     const wv_controller_vtbl *vtbl;
 };
@@ -115,14 +127,30 @@ typedef struct wv_webview_vtbl {
     HRESULT(STDMETHODCALLTYPE *get_BrowserProcessId)(wv_webview *, UINT32 *);
     UNUSED_SLOTS(38, 43);
     wv_add_handler add_NewWindowRequested;
-    UNUSED_SLOTS(45, 74);
+    UNUSED_SLOTS(45, 65);
+    /* Only on a pointer that was queried as ICoreWebView2_2. */
+    HRESULT(STDMETHODCALLTYPE *get_CookieManager)(wv_webview *, wv_cookie_manager **);
+    UNUSED_SLOTS(67, 74);
     /* Only on a pointer that was queried as ICoreWebView2_4. */
     wv_add_handler add_DownloadStarting;
     UNUSED_SLOTS(76, 116);
     /* Only on a pointer that was queried as ICoreWebView2_18. */
     wv_add_handler add_LaunchingExternalUriScheme;
 } wv_webview_vtbl;
-_Static_assert(offsetof(wv_webview_vtbl, ExecuteScript) == 29 * sizeof(void *), "WebView2 ABI");
+WV_SLOT(wv_webview, get_Settings, 3);
+WV_SLOT(wv_webview, get_Source, 4);
+WV_SLOT(wv_webview, Navigate, 5);
+WV_SLOT(wv_webview, add_NavigationStarting, 7);
+WV_SLOT(wv_webview, add_NavigationCompleted, 15);
+WV_SLOT(wv_webview, add_FrameNavigationStarting, 17);
+WV_SLOT(wv_webview, add_PermissionRequested, 23);
+WV_SLOT(wv_webview, add_ProcessFailed, 25);
+WV_SLOT(wv_webview, ExecuteScript, 29);
+WV_SLOT(wv_webview, get_BrowserProcessId, 37);
+WV_SLOT(wv_webview, add_NewWindowRequested, 44);
+WV_SLOT(wv_webview, get_CookieManager, 66);
+WV_SLOT(wv_webview, add_DownloadStarting, 75);
+WV_SLOT(wv_webview, add_LaunchingExternalUriScheme, 117);
 struct wv_webview {
     const wv_webview_vtbl *vtbl;
 };
@@ -141,9 +169,50 @@ typedef struct wv_settings_vtbl {
     wv_put_setting put_AreDefaultContextMenusEnabled;
     UNUSED_SLOTS(15, 15);
     wv_put_setting put_AreHostObjectsAllowed;
+    UNUSED_SLOTS(17, 21);
+    /* Only on a pointer that was queried as ICoreWebView2Settings2. */
+    HRESULT(STDMETHODCALLTYPE *put_UserAgent)(wv_settings *, LPCWSTR);
 } wv_settings_vtbl;
+WV_SLOT(wv_settings, put_IsWebMessageEnabled, 6);
+WV_SLOT(wv_settings, put_AreDefaultScriptDialogsEnabled, 8);
+WV_SLOT(wv_settings, put_AreDevToolsEnabled, 12);
+WV_SLOT(wv_settings, put_AreDefaultContextMenusEnabled, 14);
+WV_SLOT(wv_settings, put_AreHostObjectsAllowed, 16);
+WV_SLOT(wv_settings, put_UserAgent, 22);
 struct wv_settings {
     const wv_settings_vtbl *vtbl;
+};
+
+typedef struct wv_cookie_manager_vtbl {
+    UNKNOWN_METHODS(wv_cookie_manager);
+    UNUSED_SLOTS(3, 4); /* CreateCookie, CopyCookie */
+    HRESULT(STDMETHODCALLTYPE *GetCookies)(wv_cookie_manager *, LPCWSTR uri, auth_handler *);
+} wv_cookie_manager_vtbl;
+WV_SLOT(wv_cookie_manager, GetCookies, 5);
+struct wv_cookie_manager {
+    const wv_cookie_manager_vtbl *vtbl;
+};
+
+typedef struct wv_cookie_list_vtbl {
+    UNKNOWN_METHODS(wv_cookie_list);
+    HRESULT(STDMETHODCALLTYPE *get_Count)(wv_cookie_list *, UINT *);
+    HRESULT(STDMETHODCALLTYPE *GetValueAtIndex)(wv_cookie_list *, UINT, wv_cookie **);
+} wv_cookie_list_vtbl;
+WV_SLOT(wv_cookie_list, get_Count, 3);
+WV_SLOT(wv_cookie_list, GetValueAtIndex, 4);
+struct wv_cookie_list {
+    const wv_cookie_list_vtbl *vtbl;
+};
+
+typedef struct wv_cookie_vtbl {
+    UNKNOWN_METHODS(wv_cookie);
+    HRESULT(STDMETHODCALLTYPE *get_Name)(wv_cookie *, LPWSTR *);
+    HRESULT(STDMETHODCALLTYPE *get_Value)(wv_cookie *, LPWSTR *);
+} wv_cookie_vtbl;
+WV_SLOT(wv_cookie, get_Name, 3);
+WV_SLOT(wv_cookie, get_Value, 4);
+struct wv_cookie {
+    const wv_cookie_vtbl *vtbl;
 };
 
 typedef struct wv_navigation_args_vtbl {
@@ -153,6 +222,9 @@ typedef struct wv_navigation_args_vtbl {
     HRESULT(STDMETHODCALLTYPE *put_Cancel)(wv_navigation_args *, BOOL);
     HRESULT(STDMETHODCALLTYPE *get_NavigationId)(wv_navigation_args *, UINT64 *);
 } wv_navigation_args_vtbl;
+WV_SLOT(wv_navigation_args, get_Uri, 3);
+WV_SLOT(wv_navigation_args, put_Cancel, 8);
+WV_SLOT(wv_navigation_args, get_NavigationId, 9);
 struct wv_navigation_args {
     const wv_navigation_args_vtbl *vtbl;
 };
@@ -163,6 +235,9 @@ typedef struct wv_navigated_args_vtbl {
     HRESULT(STDMETHODCALLTYPE *get_WebErrorStatus)(wv_navigated_args *, int *);
     HRESULT(STDMETHODCALLTYPE *get_NavigationId)(wv_navigated_args *, UINT64 *);
 } wv_navigated_args_vtbl;
+WV_SLOT(wv_navigated_args, get_IsSuccess, 3);
+WV_SLOT(wv_navigated_args, get_WebErrorStatus, 4);
+WV_SLOT(wv_navigated_args, get_NavigationId, 5);
 struct wv_navigated_args {
     const wv_navigated_args_vtbl *vtbl;
 };
@@ -173,6 +248,8 @@ typedef struct wv_new_window_args_vtbl {
     UNUSED_SLOTS(4, 5);
     HRESULT(STDMETHODCALLTYPE *put_Handled)(wv_new_window_args *, BOOL);
 } wv_new_window_args_vtbl;
+WV_SLOT(wv_new_window_args, get_Uri, 3);
+WV_SLOT(wv_new_window_args, put_Handled, 6);
 struct wv_new_window_args {
     const wv_new_window_args_vtbl *vtbl;
 };
@@ -182,6 +259,7 @@ typedef struct wv_permission_args_vtbl {
     UNUSED_SLOTS(3, 6);
     HRESULT(STDMETHODCALLTYPE *put_State)(wv_permission_args *, int state);
 } wv_permission_args_vtbl;
+WV_SLOT(wv_permission_args, put_State, 7);
 struct wv_permission_args {
     const wv_permission_args_vtbl *vtbl;
 };
@@ -190,6 +268,7 @@ typedef struct wv_process_failed_args_vtbl {
     UNKNOWN_METHODS(wv_process_failed_args);
     HRESULT(STDMETHODCALLTYPE *get_ProcessFailedKind)(wv_process_failed_args *, int *);
 } wv_process_failed_args_vtbl;
+WV_SLOT(wv_process_failed_args, get_ProcessFailedKind, 3);
 struct wv_process_failed_args {
     const wv_process_failed_args_vtbl *vtbl;
 };
@@ -199,6 +278,7 @@ typedef struct wv_download_args_vtbl {
     UNUSED_SLOTS(3, 4);
     HRESULT(STDMETHODCALLTYPE *put_Cancel)(wv_download_args *, BOOL);
 } wv_download_args_vtbl;
+WV_SLOT(wv_download_args, put_Cancel, 5);
 struct wv_download_args {
     const wv_download_args_vtbl *vtbl;
 };
@@ -208,6 +288,7 @@ typedef struct wv_external_scheme_args_vtbl {
     UNUSED_SLOTS(3, 6);
     HRESULT(STDMETHODCALLTYPE *put_Cancel)(wv_external_scheme_args *, BOOL);
 } wv_external_scheme_args_vtbl;
+WV_SLOT(wv_external_scheme_args, put_Cancel, 7);
 struct wv_external_scheme_args {
     const wv_external_scheme_args_vtbl *vtbl;
 };
@@ -229,10 +310,78 @@ typedef HRESULT(STDMETHODCALLTYPE *wv_get_version_fn)(PCWSTR browser_folder, LPW
 static const IID IID_UNKNOWN = {0x00000000, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
 static const IID IID_ENVIRONMENT_7 = {
     0x43C22296, 0x3BBD, 0x43A4, {0x9C, 0x00, 0x5C, 0x0D, 0xF6, 0xDD, 0x29, 0xA2}};
+static const IID IID_SETTINGS_2 = {
+    0xEE9A0F68, 0xF46C, 0x4E32, {0xAC, 0x23, 0xEF, 0x8C, 0xAC, 0x22, 0x4D, 0x2A}};
+static const IID IID_WEBVIEW_2 = {
+    0x9E8F0CF8, 0xE670, 0x4B5E, {0xB2, 0xBC, 0x73, 0xE0, 0x61, 0xE3, 0x18, 0x4C}};
 static const IID IID_WEBVIEW_4 = {
     0x20D02D59, 0x6DF2, 0x42DC, {0xBD, 0x06, 0xF9, 0x8A, 0x69, 0x4B, 0x13, 0x02}};
 static const IID IID_WEBVIEW_18 = {
     0x7A626017, 0x28BE, 0x49B2, {0xB8, 0x65, 0x3B, 0xA2, 0xB3, 0x52, 0x2D, 0x90}};
+
+/* ---- Captures ------------------------------------------------------------------------- */
+
+/* A sign-in that ends on a loaded page of the store instead of on a cancelled callback. */
+typedef struct capture_rule {
+    const char *start;         /* The only start URL. For Epic, up to its query. */
+    const char *callback;      /* The page to read. */
+    const wchar_t *other_page; /* Another page that can be read instead, or NULL. */
+    /* Pages that show that the sign-in is over. The page to read is then opened in their place. */
+    const wchar_t *landing;
+    const wchar_t *script; /* NULL reads the cookies of cookie_url. */
+    const wchar_t *cookie_url;
+    const wchar_t *user_agent; /* NULL keeps the one of Edge. */
+    bool any_query;
+    bool strict; /* Once the page starts to load, any other navigation ends the sign-in. */
+} capture_rule;
+
+#define PAGE_TEXT L"document.body ? document.body.innerText : \"\""
+
+/* The same addresses as `AuthCapture` in core/winshim/webview.blood. */
+static const capture_rule CAPTURE_RULES[] = {
+    [PC_WEBVIEW_CAPTURE_EPIC] =
+        {
+            .start = "https://www.epicgames.com/id/login?",
+            .callback = "https://www.epicgames.com/id/api/redirect",
+            .script = PAGE_TEXT,
+            /* Epic's captcha refuses the browser of an application that it does not know. */
+            .user_agent = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) EpicGamesLauncher",
+            .any_query = true,
+            .strict = true,
+        },
+    [PC_WEBVIEW_CAPTURE_PLAYSTATION] =
+        {
+            .start = "https://web.np.playstation.com/api/session/v1/signin?redirect_uri="
+                     "https://io.playstation.com/central/auth/login%3FpostSignInURL="
+                     "https://www.playstation.com/home%26cancelURL="
+                     "https://www.playstation.com/home&smcid=web:pdc",
+            .callback = "https://ca.account.sony.com/api/v1/ssocookie",
+            .landing = L"https://www.playstation.com/",
+            .script = PAGE_TEXT,
+            .strict = true,
+        },
+    [PC_WEBVIEW_CAPTURE_UBISOFT] =
+        {
+            .start = "https://connect.ubisoft.com/login?appId=82b650c0-6cb3-40c0-9f41-25a53b62b206"
+                     "&genomeId=42d07c95-9914-4450-8b38-267c4e462b21&lang=en-US"
+                     "&nextUrl=https:%2F%2Fconnect.ubisoft.com%2Fready",
+            .callback = "https://connect.ubisoft.com/ready",
+            .script = L"localStorage.getItem(\"PRODloginData\") || \"\"",
+        },
+    [PC_WEBVIEW_CAPTURE_BATTLENET] =
+        {
+            .start = "https://account.battle.net/oauth2/authorization/account-settings",
+            .callback = "https://account.battle.net/overview",
+            .other_page = L"https://account.battle.net/",
+            .cookie_url = L"https://account.battle.net",
+        },
+};
+
+/* NULL when the callback URL itself is the result. */
+static const capture_rule *capture_rule_of(const pc_webview_auth_options *options)
+{
+    return options->capture == PC_WEBVIEW_CAPTURE_URL ? NULL : &CAPTURE_RULES[options->capture];
+}
 
 /* ---- Session -------------------------------------------------------------------------- */
 
@@ -248,12 +397,15 @@ typedef enum handler_kind {
     ON_DOWNLOAD,
     ON_EXTERNAL_SCHEME,
     ON_SCRIPT,
+    ON_COOKIES,
     HANDLER_KINDS
 } handler_kind;
 
 static const IID HANDLER_IIDS[HANDLER_KINDS] = {
     [ON_SCRIPT] =
         {0x49511172, 0xCC67, 0x4BCA, {0x99, 0x23, 0x13, 0x71, 0x12, 0xF4, 0xC4, 0xCC}},
+    [ON_COOKIES] =
+        {0x5A4F5069, 0x5C15, 0x47C3, {0x86, 0x46, 0xF4, 0xDE, 0x1C, 0x11, 0x66, 0x70}},
     [ON_ENVIRONMENT_CREATED] =
         {0x4E8A3389, 0xC9D8, 0x4BD2, {0xB6, 0xB5, 0x12, 0x4F, 0xEE, 0x6C, 0xC1, 0x4D}},
     [ON_CONTROLLER_CREATED] =
@@ -287,8 +439,16 @@ typedef struct file_identity {
     ULONGLONG index;
 } file_identity;
 
+/* Only for a rule with a `landing`. */
+typedef enum landing_state {
+    LANDING_AHEAD,
+    LANDING_REACHED, /* Its navigation was cancelled. wait_for_sign_in() opens the page to read. */
+    LANDING_PASSED
+} landing_state;
+
 typedef struct auth_session {
     const pc_webview_auth_options *options;
+    const capture_rule *rule; /* NULL for a callback URL. */
     pc_webview_auth_result *result;
     uint32_t *os_error;
     wchar_t *start_url;
@@ -314,8 +474,10 @@ typedef struct auth_session {
     tracked_process tracked[MAX_TRACKED];
     size_t tracked_count;
 
-    bool pending_body;
-    UINT64 body_navigation;
+    bool visited_account; /* Sony's sign-in was shown, so a landing page means that it ended. */
+    landing_state landing;
+    bool pending_page; /* The page to read is loading, as navigation `page_navigation`. */
+    UINT64 page_navigation;
     bool reading;
     bool finished;
     pc_status status;
@@ -501,15 +663,26 @@ static bool window_size_is_valid(uint32_t size)
     return size == 0 || (size >= 320 && size <= MAX_WINDOW_SIZE);
 }
 
+static bool capture_is_valid(const pc_webview_auth_options *options)
+{
+    if (options->capture == PC_WEBVIEW_CAPTURE_URL) {
+        return true;
+    }
+    if ((unsigned)options->capture >= ARRAYSIZE(CAPTURE_RULES)) {
+        return false;
+    }
+    const capture_rule *rule = capture_rule_of(options);
+    return strcmp(options->callback_prefix, rule->callback) == 0 &&
+           (rule->any_query ? strncmp(options->start_url, rule->start, strlen(rule->start)) == 0
+                            : strcmp(options->start_url, rule->start) == 0);
+}
+
 static bool options_are_valid(const pc_webview_auth_options *options)
 {
     return options != NULL && options->start_url != NULL && options->callback_prefix != NULL &&
            https_url_is_valid(options->start_url) &&
            callback_prefix_is_valid(options->callback_prefix) &&
-           (!options->capture_body ||
-            (strcmp(options->callback_prefix, "https://www.epicgames.com/id/api/redirect") == 0 &&
-             strncmp(options->start_url, "https://www.epicgames.com/id/login?",
-                     sizeof("https://www.epicgames.com/id/login?") - 1) == 0)) &&
+           capture_is_valid(options) &&
            window_size_is_valid(options->width) && window_size_is_valid(options->height) &&
            options->timeout_ms <= MAX_TIMEOUT_MS;
 }
@@ -789,13 +962,13 @@ static void free_com_string(wchar_t *text)
     }
 }
 
-/* Only for a cancelled callback URL or a verified code response. */
-static void capture_callback(auth_session *session, const wchar_t *url)
+/* Only for a cancelled callback URL or what was read from a verified page. */
+static void capture_callback(auth_session *session, const wchar_t *text)
 {
     if (sign_in_ended(session)) {
         return;
     }
-    int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, url, -1, NULL, 0, NULL, NULL);
+    int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, NULL, 0, NULL, NULL);
     if (size <= 0) {
         finish_last_error(session);
         return;
@@ -809,7 +982,7 @@ static void capture_callback(auth_session *session, const wchar_t *url)
         finish(session, PC_ERR_OUT_OF_MEMORY, 0);
         return;
     }
-    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, url, -1, utf8, size, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, utf8, size, NULL, NULL);
     session->result->callback_url = utf8;
     finish(session, PC_OK, 0);
 }
@@ -866,12 +1039,19 @@ static bool script_text(const wchar_t *json, wchar_t *text)
     return count != 0 && json[1] == 0;
 }
 
-static bool on_code_page(auth_session *session)
+static bool is_capture_page(const auth_session *session, const wchar_t *uri)
+{
+    const wchar_t *other = session->rule->other_page;
+    return url_is_callback(session->callback_prefix, uri) ||
+           (other != NULL && url_is_callback(other, uri));
+}
+
+static bool on_capture_page(auth_session *session)
 {
     wchar_t *source = NULL;
     wv_webview *webview = session->webview;
     HRESULT hr = webview->vtbl->get_Source(webview, &source);
-    bool matches = SUCCEEDED(hr) && source != NULL && url_is_callback(session->callback_prefix, source);
+    bool matches = SUCCEEDED(hr) && source != NULL && is_capture_page(session, source);
     free_com_string(source);
     return matches;
 }
@@ -883,12 +1063,104 @@ static HRESULT STDMETHODCALLTYPE on_script(auth_handler *handler, HRESULT hr, LP
         return S_OK;
     }
     wchar_t text[MAX_URL + 1];
-    if (SUCCEEDED(hr) && session->reading && on_code_page(session) && script_text(json, text)) {
+    if (SUCCEEDED(hr) && session->reading && on_capture_page(session) && script_text(json, text)) {
         capture_callback(session, text);
     } else {
         finish(session, PC_ERR_DENIED, 0);
     }
     SecureZeroMemory(text, sizeof(text));
+    return S_OK;
+}
+
+/* A token of RFC 9110. Same rule as `is_cookie_header` in core/winshim/webview.blood. */
+static bool is_cookie_name(const wchar_t *name)
+{
+    return name[0] != L'\0' &&
+           name[wcsspn(name, L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                             L"!#$%&'*+-.^_`|~")] == L'\0';
+}
+
+/* The printable characters that cannot end a cookie or the header line. */
+static bool is_cookie_value(const wchar_t *value)
+{
+    for (const wchar_t *c = value; *c != L'\0'; c++) {
+        if (*c <= L' ' || *c > L'~' || *c == L';') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Adds "name=value" to `header`, which has room for MAX_URL characters and a NUL. A cookie that
+ * cannot be written in a header is left out. */
+static pc_status append_cookie(wv_cookie *cookie, wchar_t *header, size_t *length)
+{
+    wchar_t *name = NULL;
+    wchar_t *value = NULL;
+    pc_status status = PC_OK;
+    HRESULT hr = cookie->vtbl->get_Name(cookie, &name);
+    if (SUCCEEDED(hr)) {
+        hr = cookie->vtbl->get_Value(cookie, &value);
+    }
+    if (FAILED(hr) || name == NULL || value == NULL) {
+        status = PC_ERR_OS;
+    } else if (is_cookie_name(name) && is_cookie_value(value)) {
+        size_t separator = *length == 0 ? 0 : 2;
+        size_t name_length = wcslen(name);
+        size_t value_length = wcslen(value);
+        size_t room = MAX_URL - *length;
+        if (name_length >= room || value_length >= room ||
+            separator + name_length + 1 + value_length > room) {
+            status = PC_ERR_TOO_LARGE;
+        } else {
+            wchar_t *end = header + *length;
+            wmemcpy(end, L"; ", separator);
+            end += separator;
+            wmemcpy(end, name, name_length);
+            end += name_length;
+            *end++ = L'=';
+            wmemcpy(end, value, value_length);
+            end += value_length;
+            *end = L'\0';
+            *length = (size_t)(end - header);
+        }
+    }
+    free_com_string(name);
+    free_com_string(value);
+    return status;
+}
+
+static HRESULT STDMETHODCALLTYPE on_cookies(auth_handler *handler, HRESULT hr, void *found)
+{
+    auth_session *session = handler->session;
+    if (session == NULL || session->closing || sign_in_ended(session)) {
+        return S_OK;
+    }
+    wv_cookie_list *cookies = found;
+    UINT count = 0;
+    if (FAILED(hr) || cookies == NULL || !session->reading || !on_capture_page(session) ||
+        FAILED(cookies->vtbl->get_Count(cookies, &count))) {
+        finish(session, PC_ERR_DENIED, 0);
+        return S_OK;
+    }
+    wchar_t header[MAX_URL + 1] = {0};
+    size_t length = 0;
+    pc_status status = PC_OK;
+    for (UINT i = 0; i < count && status == PC_OK; i++) {
+        wv_cookie *cookie = NULL;
+        if (FAILED(cookies->vtbl->GetValueAtIndex(cookies, i, &cookie)) || cookie == NULL) {
+            status = PC_ERR_OS;
+        } else {
+            status = append_cookie(cookie, header, &length);
+            cookie->vtbl->Release(cookie);
+        }
+    }
+    if (status == PC_OK && length > 0) {
+        capture_callback(session, header);
+    } else {
+        finish(session, status == PC_OK ? PC_ERR_DENIED : status, 0);
+    }
+    SecureZeroMemory(header, sizeof(header));
     return S_OK;
 }
 
@@ -899,10 +1171,54 @@ static bool is_allowed_page(const wchar_t *uri, bool is_frame)
                          starts_with(uri, L"blob:")));
 }
 
+static bool is_sony_account_page(const wchar_t *uri)
+{
+    return starts_with(uri, L"https://ca.account.sony.com/") ||
+           starts_with(uri, L"https://my.account.sony.com/") ||
+           starts_with(uri, L"https://io.playstation.com/");
+}
+
 /*
- * URL callbacks are cancelled everywhere. Body callbacks load only at top level. A result
- * is only captured from a navigation of the top-level page, because a frame can be third-party
- * content, which must not be able to end the sign-in with a code of its own.
+ * Follows the top-level page of a capture. Returns false when a navigation must not load.
+ *
+ * `pending_page` always describes the latest navigation: a page that redirects to the sign-in
+ * instead of loading is not read. Redirects of one navigation keep its id.
+ */
+static bool follow_capture(auth_session *session, wv_navigation_args *args, const wchar_t *uri)
+{
+    const capture_rule *rule = session->rule;
+    if (rule->landing != NULL && session->landing != LANDING_PASSED) {
+        if (is_sony_account_page(uri)) {
+            session->visited_account = true;
+        } else if (session->visited_account && starts_with(uri, rule->landing)) {
+            session->landing = LANDING_REACHED;
+        }
+        return session->landing == LANDING_AHEAD;
+    }
+
+    bool is_page = is_capture_page(session, uri);
+    UINT64 id = 0;
+    if (FAILED(args->vtbl->get_NavigationId(args, &id)) ||
+        (rule->strict && (session->reading || (session->pending_page &&
+                                               (!is_page || id != session->page_navigation))))) {
+        finish(session, PC_ERR_DENIED, 0);
+        return false;
+    }
+    if (session->reading) {
+        return false; /* The page that is being read stays. */
+    }
+    if (rule->landing != NULL && !is_page) {
+        return false; /* Left over from the sign-in pages. */
+    }
+    session->pending_page = is_page;
+    session->page_navigation = id;
+    return true;
+}
+
+/*
+ * A callback URL is cancelled everywhere. A page that has to be read loads only at top level. A
+ * result is only taken from the top-level page, because a frame can be third-party content, which
+ * must not be able to end the sign-in with a code of its own.
  */
 static void on_navigation_starting(auth_session *session, wv_navigation_args *args, bool is_frame)
 {
@@ -910,33 +1226,53 @@ static void on_navigation_starting(auth_session *session, wv_navigation_args *ar
     HRESULT hr = args->vtbl->get_Uri(args, &uri);
     bool known = SUCCEEDED(hr) && uri != NULL;
     bool is_callback = known && url_is_callback(session->callback_prefix, uri);
-    bool ended = sign_in_ended(session); /* Nothing loads any more after the end. */
-    bool body = session->options->capture_body != 0;
-    if (!ended && body && !is_frame) {
-        if (session->reading || (session->pending_body && !is_callback)) {
-            finish(session, PC_ERR_DENIED, 0);
-            ended = true;
-        } else if (is_callback) {
-            UINT64 id = 0;
-            hr = args->vtbl->get_NavigationId(args, &id);
-            if (FAILED(hr) || (session->pending_body && session->body_navigation != id)) {
-                finish(session, PC_ERR_DENIED, 0);
-                ended = true;
-            } else {
-                session->body_navigation = id;
-                session->pending_body = true;
-            }
-        }
+    bool is_result = is_callback && !is_frame && session->rule == NULL;
+    bool allowed = !sign_in_ended(session) && /* Nothing loads any more after the end. */
+                   known && is_allowed_page(uri, is_frame) && !is_result &&
+                   !(is_callback && is_frame);
+    if (allowed && !is_frame && session->rule != NULL) {
+        allowed = follow_capture(session, args, uri);
     }
-    if (ended || !known || (is_callback && (is_frame || !body)) || !is_allowed_page(uri, is_frame)) {
+    if (!allowed) {
         hr = args->vtbl->put_Cancel(args, TRUE);
         if (FAILED(hr)) {
             finish_hresult(session, hr); /* The code may have left, so it is not used. */
-        } else if (is_callback && !is_frame && !body) {
+        } else if (is_result) {
             capture_callback(session, uri);
         }
     }
     free_com_string(uri);
+}
+
+/* The answer arrives in on_cookies(), also for cookies that scripts cannot see. */
+static HRESULT request_cookies(auth_session *session)
+{
+    wv_webview *newer = NULL;
+    wv_cookie_manager *manager = NULL;
+    HRESULT hr = session->webview->vtbl->QueryInterface(session->webview, &IID_WEBVIEW_2,
+                                                        (void **)&newer);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    hr = newer->vtbl->get_CookieManager(newer, &manager);
+    newer->vtbl->Release(newer);
+    if (FAILED(hr) || manager == NULL) {
+        return FAILED(hr) ? hr : E_POINTER;
+    }
+    hr = manager->vtbl->GetCookies(manager, session->rule->cookie_url,
+                                   session->handlers[ON_COOKIES]);
+    manager->vtbl->Release(manager);
+    return hr;
+}
+
+/* Not from the event that cancelled the landing page: Navigate() could call back into it. */
+static void open_capture_page(auth_session *session)
+{
+    session->landing = LANDING_PASSED;
+    HRESULT hr = session->webview->vtbl->Navigate(session->webview, session->callback_prefix);
+    if (FAILED(hr)) {
+        finish_hresult(session, hr);
+    }
 }
 
 /* The error page of Edge lets the user continue past a bad certificate, so stop before that. */
@@ -947,7 +1283,7 @@ static void on_navigation_completed(auth_session *session, wv_navigated_args *ar
         error >= WV_ERROR_CERTIFICATE_FIRST && error <= WV_ERROR_CERTIFICATE_LAST) {
         finish(session, PC_ERR_TLS, 0);
     }
-    if (session->closing || sign_in_ended(session) || !session->pending_body || session->reading) {
+    if (session->closing || sign_in_ended(session) || !session->pending_page || session->reading) {
         return;
     }
     UINT64 id = 0;
@@ -956,17 +1292,19 @@ static void on_navigation_completed(auth_session *session, wv_navigated_args *ar
         finish_hresult(session, hr);
         return;
     }
-    if (id != session->body_navigation) {
-        return; /* An older document completed while the callback was loading. */
+    if (id != session->page_navigation) {
+        return; /* An older document completed while the page was loading. */
     }
     BOOL success = FALSE;
-    if (FAILED(args->vtbl->get_IsSuccess(args, &success)) || !success || !on_code_page(session)) {
+    if (FAILED(args->vtbl->get_IsSuccess(args, &success)) || !success || !on_capture_page(session)) {
         finish(session, PC_ERR_DENIED, 0);
         return;
     }
     session->reading = true;
-    hr = session->webview->vtbl->ExecuteScript(session->webview,
-        L"document.body ? document.body.innerText : \"\"", session->handlers[ON_SCRIPT]);
+    hr = session->rule->script != NULL
+             ? session->webview->vtbl->ExecuteScript(session->webview, session->rule->script,
+                                                     session->handlers[ON_SCRIPT])
+             : request_cookies(session);
     if (FAILED(hr)) {
         finish_hresult(session, hr);
     }
@@ -984,8 +1322,8 @@ static void on_new_window(auth_session *session, wv_new_window_args *args)
         finish_hresult(session, hr);
         return;
     }
-    if (sign_in_ended(session) || session->options->capture_body) {
-        return; /* Never promote a popup to a top-level body response. */
+    if (sign_in_ended(session) || session->rule != NULL) {
+        return; /* Never promote a popup to the page that is read. */
     }
     wchar_t *uri = NULL;
     if (SUCCEEDED(args->vtbl->get_Uri(args, &uri)) && uri != NULL) {
@@ -1056,6 +1394,8 @@ static const completed_vtbl COMPLETED_VTBL = {handler_query_interface, handler_a
                                               handler_release, handler_on_completed};
 static const script_vtbl SCRIPT_VTBL = {handler_query_interface, handler_add_ref,
                                         handler_release, on_script};
+static const completed_vtbl COOKIES_VTBL = {handler_query_interface, handler_add_ref,
+                                            handler_release, on_cookies};
 static const event_vtbl EVENT_VTBL = {handler_query_interface, handler_add_ref, handler_release,
                                       handler_on_event};
 
@@ -1070,6 +1410,8 @@ static bool create_handlers(auth_session *session)
             handler->vtbl.completed = &COMPLETED_VTBL;
         } else if (kind == ON_SCRIPT) {
             handler->vtbl.script = &SCRIPT_VTBL;
+        } else if (kind == ON_COOKIES) {
+            handler->vtbl.completed = &COOKIES_VTBL;
         } else {
             handler->vtbl.event = &EVENT_VTBL;
         }
@@ -1173,7 +1515,17 @@ static pc_status check_profile(auth_session *session, uint32_t *os_error)
     return same ? PC_OK : PC_ERR_DENIED;
 }
 
-static HRESULT restrict_settings(wv_webview *webview)
+/* An older runtime keeps the user agent of Edge, which can still work. */
+static void set_user_agent(wv_settings *settings, const wchar_t *user_agent)
+{
+    wv_settings *newer = NULL;
+    if (SUCCEEDED(settings->vtbl->QueryInterface(settings, &IID_SETTINGS_2, (void **)&newer))) {
+        newer->vtbl->put_UserAgent(newer, user_agent);
+        newer->vtbl->Release(newer);
+    }
+}
+
+static HRESULT restrict_settings(wv_webview *webview, const capture_rule *rule)
 {
     wv_settings *settings = NULL;
     HRESULT hr = webview->vtbl->get_Settings(webview, &settings);
@@ -1189,6 +1541,9 @@ static HRESULT restrict_settings(wv_webview *webview)
     };
     for (size_t i = 0; i < ARRAYSIZE(disabled) && SUCCEEDED(hr); i++) {
         hr = disabled[i](settings, FALSE);
+    }
+    if (SUCCEEDED(hr) && rule != NULL && rule->user_agent != NULL) {
+        set_user_agent(settings, rule->user_agent);
     }
     settings->vtbl->Release(settings);
     return hr;
@@ -1281,7 +1636,7 @@ static void start_sign_in(auth_session *session)
     if (!contain_browser(session)) {
         return;
     }
-    hr = restrict_settings(session->webview);
+    hr = restrict_settings(session->webview, session->rule);
     if (SUCCEEDED(hr)) {
         hr = add_handlers(session);
     }
@@ -1783,6 +2138,9 @@ static void wait_for_sign_in(auth_session *session)
     ULONGLONG deadline = GetTickCount64() + timeout;
     while (!sign_in_ended(session)) {
         pump_sign_in(session, is_launching(session) ? LAUNCH_SLICE_MS : WAIT_SLICE_MS);
+        if (!session->finished && session->landing == LANDING_REACHED) {
+            open_capture_page(session);
+        }
         bool any = false;
         if (is_launching(session) && !contain_all_processes(session, &any)) {
             finish_last_error(session);
@@ -1995,6 +2353,7 @@ pc_status pc_webview_auth_run(const pc_webview_auth_options *options,
     auth_session *session = pc_internal_alloc(sizeof(*session));
     if (session != NULL) {
         session->options = options;
+        session->rule = capture_rule_of(options);
         session->result = result;
         session->os_error = os_error;
         run_session(session);

@@ -428,7 +428,8 @@ static pc_status http_connect(http_call *call, const pc_http_options *options, u
     }
 
     /* WinHTTP would resend custom headers, including Authorization, to any redirect target. */
-    DWORD disabled = WINHTTP_DISABLE_REDIRECTS;
+    /* Cookies too: the only ones that leave are those in the caller's own header. */
+    DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
     if (!WinHttpSetOption(call->request, WINHTTP_OPTION_DISABLE_FEATURE, &disabled,
                           sizeof(disabled))) {
         status = http_fail(os_error);

@@ -16,6 +16,18 @@
 extern "C" {
 #endif
 
+/*
+ * What ends the sign-in. Every value except PC_WEBVIEW_CAPTURE_URL belongs to one store, and only
+ * works with the start_url and callback_prefix of that store. The scripts are fixed.
+ */
+typedef enum pc_webview_capture {
+    PC_WEBVIEW_CAPTURE_URL = 0,         /* The callback URL. Its page is never loaded. */
+    PC_WEBVIEW_CAPTURE_EPIC = 1,        /* The text of the page with the authorization code. */
+    PC_WEBVIEW_CAPTURE_PLAYSTATION = 2, /* The text of Sony's session page, opened after sign-in. */
+    PC_WEBVIEW_CAPTURE_UBISOFT = 3,     /* The login record in the page's local storage. */
+    PC_WEBVIEW_CAPTURE_BATTLENET = 4    /* The account site's cookies, as a Cookie header value. */
+} pc_webview_capture;
+
 typedef struct pc_webview_auth_options {
     const char *start_url; /* Required, percent-encoded, https:// only, no user info or fragment. */
     /*
@@ -30,13 +42,12 @@ typedef struct pc_webview_auth_options {
     uint32_t width;           /* Logical pixels. 0 means 520. */
     uint32_t height;          /* Logical pixels. 0 means 720. */
     uint32_t timeout_ms;      /* 0 means 300000. At most 900000. */
-    /* Opt-in: read the completed top-level Epic code response instead of its URL. */
-    int capture_body;
+    pc_webview_capture capture;
 } pc_webview_auth_options;
 
 /* The last two fields are also valid after a failure. */
 typedef struct pc_webview_auth_result {
-    char *callback_url; /* Callback URL or decoded body. NULL unless PC_OK. */
+    char *callback_url; /* Callback URL, or what was captured. NULL unless PC_OK. */
     /*
      * Processes of this run that Windows still counts after teardown, and at least 1 when Windows
      * could not list or count them. When it is not 0, the run fails and returns no callback.

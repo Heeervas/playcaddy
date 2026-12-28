@@ -7,6 +7,40 @@ pub const AUTH_MAX_TIMEOUT_MS: u32 = 900_000
 pub const EPIC_CODE_PAGE: str = "https://www.epicgames.com/id/api/redirect"
 priv const DEEP_LINK_AUTH: str = "playcaddy://auth/"
 
+/// What ends the sign-in, with the numbers of `pc_webview_capture`. All but `CallbackUrl` read
+/// something from one page of one store, with a fixed script or none.
+@derive(Copy, Eq, Show)
+pub enum AuthCapture { CallbackUrl, EpicCode, PlayStationSession, UbisoftLogin, BattleNetCookies }
+
+pub fn AuthCapture.to_u32(c: AuthCapture) -> u32 {
+    match c { .CallbackUrl => 0, .EpicCode => 1, .PlayStationSession => 2, .UbisoftLogin => 3, .BattleNetCookies => 4 }
+}
+
+/// The only page of a capture: `start` is the whole address except for Epic, whose query can change.
+/// Same addresses as `CAPTURE_RULES` in `win_webview2.c`.
+priv struct CapturePage { provider: str, start: str, callback: str }
+
+priv fn capture_page(c: AuthCapture) -> Option<CapturePage> {
+    .Some(match c {
+        .CallbackUrl => return .None,
+        .EpicCode => CapturePage { provider: "epic", start: "https://www.epicgames.com/id/login?", callback: EPIC_CODE_PAGE.clone() },
+        .PlayStationSession => CapturePage { provider: "playstation", callback: "https://ca.account.sony.com/api/v1/ssocookie",
+            start: "https://web.np.playstation.com/api/session/v1/signin?redirect_uri=https://io.playstation.com/central/auth/login%3FpostSignInURL=https://www.playstation.com/home%26cancelURL=https://www.playstation.com/home&smcid=web:pdc" },
+        .UbisoftLogin => CapturePage { provider: "ubisoft", callback: "https://connect.ubisoft.com/ready",
+            start: "https://connect.ubisoft.com/login?appId=82b650c0-6cb3-40c0-9f41-25a53b62b206&genomeId=42d07c95-9914-4450-8b38-267c4e462b21&lang=en-US&nextUrl=https:%2F%2Fconnect.ubisoft.com%2Fready" },
+        .BattleNetCookies => CapturePage { provider: "battlenet", callback: "https://account.battle.net/overview",
+            start: "https://account.battle.net/oauth2/authorization/account-settings" },
+    })
+}
+
+/// How a store's sign-in ends when its callback is this one.
+pub fn auth_capture(provider: str, callback: str) -> AuthCapture {
+    for capture in [AuthCapture.EpicCode, .PlayStationSession, .UbisoftLogin, .BattleNetCookies] {
+        if capture_page(capture) is .Some(page) && page.provider == provider && page.callback == callback { return capture }
+    }
+    .CallbackUrl
+}
+
 /// Mirrors `pc_webview_auth_options`, plus the provider that the callback must belong to.
 pub struct WebViewAuthRequest {
     pub provider: str,
@@ -14,8 +48,7 @@ pub struct WebViewAuthRequest {
     /// `playcaddy://auth/<provider>` or the https redirect URI declared by the store, without
     /// query or fragment. By default the page is never loaded.
     pub callback_prefix: str,
-    /// Only the pinned Epic code response can be read after navigation.
-    pub capture_body: bool = false,
+    pub capture: AuthCapture = .CallbackUrl,
     pub window_title: str = "PlayCaddy",
     /// Logical pixels.
     pub width: u32 = 520,
@@ -28,7 +61,7 @@ pub struct WebViewAuthRequest {
 pub struct WebViewAuthResult {
     pub status: PcStatus,
     pub os_error: u32 = 0,
-    /// Contains the authorization code. Only set when `status` is `Ok`.
+    /// Contains the authorization code or the session. Only set when `status` is `Ok`.
     pub callback_url: Option<std.Redacted<str>> = .None,
     /// WebView2 processes still alive after teardown, as counted by Windows.
     pub residual_processes: u32,
@@ -105,8 +138,10 @@ pub fn WebViewAuthRequest.validate(r: WebViewAuthRequest) fails { Violation } {
     if !is_provider(r.provider) { fail .InvalidProvider }
     validate_https_url(r.start_url, true)?
     validate_callback_prefix(r.callback_prefix, r.provider)?
-    if r.capture_body && (r.provider != "epic" || r.callback_prefix != EPIC_CODE_PAGE ||
-        !r.start_url.starts_with("https://www.epicgames.com/id/login?")) { fail .InvalidCallback }
+    if capture_page(r.capture) is .Some(page) {
+        let started = if r.capture == .EpicCode { r.start_url.starts_with(page.start) } else { r.start_url == page.start }
+        if !started || r.provider != page.provider || r.callback_prefix != page.callback { fail .InvalidCallback }
+    }
     // Starting on the callback would end the flow before the user could sign in.
     if callback_matches(r.callback_prefix, r.start_url) { fail .InvalidCallback }
     if r.window_title.is_empty() || r.window_title.len() > 128 || !is_plain_text(r.window_title) { fail .InvalidWindow }
@@ -114,9 +149,22 @@ pub fn WebViewAuthRequest.validate(r: WebViewAuthRequest) fails { Violation } {
     if r.timeout_ms == 0 || r.timeout_ms > AUTH_MAX_TIMEOUT_MS { fail .TimeoutOutOfRange }
 }
 
+/// `name=value; name=value`, as `on_cookies` in `win_webview2.c` writes it.
+priv fn is_cookie_header(text: str) -> bool {
+    for pair in text.split("; ") {
+        let equals = pair.find("=") catch { NotFound { .. } => return false }
+        if !is_token(pair[..equals]) { return false }
+        for i in 0..pair.len() {
+            if pair.byte(i) <= 32 || pair.byte(i) >= 127 || pair.byte(i) == ';' { return false }
+        }
+    }
+    true
+}
+
 priv fn valid_capture(r: WebViewAuthRequest, text: str) -> bool {
     if text.is_empty() || text.len() > 8192 { return false }
-    if !r.capture_body { return is_plain_text(text) && callback_matches(r.callback_prefix, text) }
+    if r.capture == .CallbackUrl { return is_plain_text(text) && callback_matches(r.callback_prefix, text) }
+    if r.capture == .BattleNetCookies { return is_cookie_header(text) }
     let body: view str = text.trim_view()
     if !body.starts_with("{") || text.contains("\0") { return false }
     let .Ok(raw) = (try std.json.Cursor.new(body).raw()) else { return false }

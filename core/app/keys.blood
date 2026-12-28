@@ -353,8 +353,38 @@ priv fn session_path(app: AppRuntime, spec: playcaddy.auth.StoreAuthSpec) -> str
 }
 
 priv const MAX_SEALED_SESSION: u64 = 65_536
+priv const MIN_COOKIE_SECRET: u64 = 16
+
+/// The `name=value` pairs of a Cookie header, or none when it is not one.
+priv fn cookie_pairs(header: std.Redacted<str>) -> Option<Vec<(str, std.Redacted<str>)>> {
+    let text: view str = header.expose()
+    if text.len() < MIN_SECRET || text.len() > 8192 { return .None }
+    let pairs: Vec<(str, std.Redacted<str>)> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let end = text.find_from(";", start) ?? text.len()
+        // A header cannot end in a separator, and only one space can follow it.
+        if end + 1 == text.len() { return .None }
+        if start > 0 && text.byte(start) == ' ' { start += 1 }
+        let part: view str = text[start..end]
+        for i in 0..part.len() {
+            if part.byte(i) <= 32 || part.byte(i) >= 127 { return .None }
+        }
+        let .Ok(at) = (try part.find("=")) else { return .None }
+        // An address or a piece of JSON is not the name of a cookie.
+        for i in 0..at {
+            let c = part.byte(i)
+            if !std.text.is_ascii_alnum(c) && !(c is '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~') { return .None }
+        }
+        if at == 0 { return .None }
+        pairs.push((part[..at].clone(), std.Redacted.new(part[at + 1..].clone())))
+        start = end + 1
+    }
+    .Some(pairs)
+}
 
 priv fn valid_session_token(spec: playcaddy.auth.StoreAuthSpec, value: std.Redacted<str>) -> bool {
+    if spec.header == .Cookie { return cookie_pairs(value).is_some() }
     if !valid_access_token(value) { return false }
     if spec.header == .XboxLive {
         let text: view str = value.expose()
@@ -462,13 +492,18 @@ priv fn add_session(m: playcaddy.model.PluginManifest, bare: WebRequest, spec: p
     if playcaddy.plugins.authorize_https(m, bare.url).is_none() || !spec.api_hosts.contains(host_of(bare.url)) { return .Not(.HostNotAllowed) }
     let .Active { token, .. } = session else { return .Not(.PermissionDenied) }
     let request = bare.clone()
-    request.headers.push(("Authorization", spec.authorization(token)))
+    for header in spec.session_headers(token) { request.headers.push(header.clone()) }
     let secrets: Vec<std.Redacted<str>> = [token.clone()]
     if spec.header == .XboxLive {
         // XBL3.0 carries the user hash and the ticket. Also redact the ticket alone.
         let credential: view str = token.expose()
         let .Ok(separator) = (try credential.find(";")) else { return .Not(.PermissionDenied) }
         secrets.push(std.Redacted.new(credential[separator + 1..].clone()))
+    }
+    if spec.header == .Cookie {
+        let .Some(pairs) = cookie_pairs(token) else { return .Not(.PermissionDenied) }
+        // A server can repeat one of them. Short ones are words such as a language, which an answer needs.
+        for (_, value) in pairs { if value.expose().len() >= MIN_COOKIE_SECRET { secrets.push(value.clone()) } }
     }
     .Whole { request, secrets }
 }

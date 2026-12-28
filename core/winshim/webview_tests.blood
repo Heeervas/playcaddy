@@ -153,16 +153,16 @@ test "cancelling when nothing runs is harmless" {
 
 priv fn epic_body() -> WebViewAuthRequest {
     WebViewAuthRequest { provider: "epic", start_url: "https://www.epicgames.com/id/login?redirectUrl=fixture",
-        callback_prefix: EPIC_CODE_PAGE.clone(), capture_body: true }
+        callback_prefix: EPIC_CODE_PAGE.clone(), capture: .EpicCode }
 }
 
-test "pr7d: body capture is opt-in and limited to the Epic code document" {
+test "pr7d: webview body capture is opt-in and limited to the Epic code document" {
     let r = epic_body()
     assert auth_refusal(r) == AUTH_REACHED_HOST
     for bad in [WebViewAuthRequest { provider: "other", ..epic_body() },
         WebViewAuthRequest { start_url: "https://example.com/id/login?x", ..epic_body() },
         WebViewAuthRequest { callback_prefix: "$EPIC_CODE_PAGE/other", ..epic_body() },
-        WebViewAuthRequest { capture_body: true, ..sign_in() }] {
+        WebViewAuthRequest { capture: .EpicCode, ..sign_in() }] {
         assert auth_refusal(bad) == .Some(.Rejected(.InvalidCallback))
     }
     let body = "{\n  \"authorizationCode\": \"example\"\n}"
@@ -172,5 +172,72 @@ test "pr7d: body capture is opt-in and limited to the Epic code document" {
     }
     provide { PlatformHost.Mock(.SignIn { status: .Ok, callback: .Expected, residual_processes: 0, profile_deleted: false }) } {
         assert (try run_ondemand_auth_webview(r)).err() == .Some(.Contract(.RetainedAuthProfile))
+    }
+}
+
+priv const CAPTURES: Vec<AuthCapture> = [.EpicCode, .PlayStationSession, .UbisoftLogin, .BattleNetCookies]
+
+priv fn capturing(capture: AuthCapture) -> WebViewAuthRequest fails { Error } {
+    let .Some(page) = capture_page(capture) else { fail Error.Rejected(.InvalidCallback) }
+    WebViewAuthRequest { provider: page.provider.clone(), start_url: page.start.clone(), callback_prefix: page.callback.clone(), capture }
+}
+
+test "pr21: webview capture follows from the store and its page" {
+    for capture in CAPTURES {
+        let r = capturing(capture)?
+        assert auth_capture(r.provider, r.callback_prefix) == capture && auth_refusal(r) == AUTH_REACHED_HOST
+        assert auth_capture(r.provider, "${r.callback_prefix}/x") == .CallbackUrl && auth_capture("other", r.callback_prefix) == .CallbackUrl
+    }
+    assert [c.to_u32() for c in CAPTURES] == [1u32, 2, 3, 4] && AuthCapture.CallbackUrl.to_u32() == 0
+    for (provider, callback) in [("xbox", "https://login.live.com/oauth20_desktop.srf"), ("ea", "https://www.ea.com/"), ("gog", "https://embed.gog.com/on_login_success"), ("ubisoft", "playcaddy://auth/ubisoft")] {
+        assert auth_capture(provider, callback) == .CallbackUrl
+    }
+}
+
+test "pr21: webview capture works only from start to end in its own store" {
+    for capture in CAPTURES {
+        for bad in [WebViewAuthRequest { provider: "other", ..capturing(capture)? }, WebViewAuthRequest { start_url: "https://example.com/login?x", ..capturing(capture)? },
+            WebViewAuthRequest { callback_prefix: "https://example.com/ready", ..capturing(capture)? }] {
+            assert auth_refusal(bad) == .Some(.Rejected(.InvalidCallback))
+        }
+        for other in CAPTURES {
+            if other != capture { assert auth_refusal(WebViewAuthRequest { capture: other, ..capturing(capture)? }) == .Some(.Rejected(.InvalidCallback)) }
+        }
+        // Only Epic's address has a part that can change.
+        let longer = capturing(capture)?
+        longer.start_url.push("&x=1")
+        assert (auth_refusal(longer) == AUTH_REACHED_HOST) == (capture == .EpicCode)
+    }
+}
+
+test "pr21: webview capture returns what was read, and nothing when a browser or profile is left" {
+    for capture in CAPTURES {
+        let r = capturing(capture)?
+        provide { PlatformHost.Mock(.SignIn { status: .Ok, callback: .Captured, residual_processes: 0, profile_deleted: true }) } {
+            let done = run_ondemand_auth_webview(r)?
+            assert done.outcome.expose() is .Callback(text) && text.contains("mock")
+        }
+        provide { PlatformHost.Mock(.SignIn { status: .Ok, callback: .Captured, residual_processes: 1, profile_deleted: true }) } {
+            assert (try run_ondemand_auth_webview(r)).err() == .Some(.Contract(.ResidualProcesses { count: 1 }))
+        }
+        provide { PlatformHost.Mock(.SignIn { status: .Ok, callback: .Captured, residual_processes: 0, profile_deleted: false }) } {
+            assert (try run_ondemand_auth_webview(r)).err() == .Some(.Contract(.RetainedAuthProfile))
+        }
+        // The address of the page is never the answer.
+        provide { PlatformHost.Mock(.SignIn { status: .Ok, callback: .Expected, residual_processes: 0, profile_deleted: true }) } {
+            assert (try run_ondemand_auth_webview(r)).err() == .Some(.Contract(.InvalidAuthCallback))
+        }
+    }
+}
+
+test "pr21: webview cookies have to be one header line" {
+    let r = capturing(.BattleNetCookies)?
+    for text in ["SESSION=x", "SESSION=a=b; other=; third=3"] { assert valid_capture(r, text) }
+    for text in ["", "SESSION", "=x", "a=1;b=2", "a=1; ", "a=1; b", "a=1\r\nHost: x=y", "a=two words", "a=ñ", "{\"a\":\"b=c\"}; x", "a=${"x".repeat(8192)}"] {
+        assert !valid_capture(r, text)
+    }
+    for capture in [AuthCapture.PlayStationSession, .UbisoftLogin] {
+        for text in ["", "null", "[]", "SESSION=x", "{\"a\":1} trailing"] { assert !valid_capture(capturing(capture)?, text) }
+        assert valid_capture(capturing(capture)?, "{\"a\":1}")
     }
 }
