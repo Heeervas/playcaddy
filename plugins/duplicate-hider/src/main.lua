@@ -1,5 +1,8 @@
 -- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local null = {}
+local MAX_JSON = 1048576 -- one message of the host
+local null, array = {}, {}
+local function list() return setmetatable({}, array) end
+local function is_list(v) return getmetatable(v) == array end
 local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
 
 local function utf8(n)
@@ -11,11 +14,13 @@ local function utf8(n)
 end
 
 local function decode(s)
-    assert(type(s) == 'string' and #s <= 65536)
-    local pos = 1
+    assert(type(s) == 'string' and #s <= MAX_JSON)
+    local pos, sub, find = 1, string.sub, string.find
     local function peek()
-        pos = s:find('[^ \r\n\t]', pos) or #s + 1
-        return s:sub(pos, pos)
+        local c = sub(s, pos, pos)
+        if c > ' ' then return c end
+        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
+        return sub(s, pos, pos)
     end
     local function hex()
         local h = s:match('^%x%x%x%x', pos)
@@ -23,13 +28,15 @@ local function decode(s)
         return tonumber(assert(h), 16)
     end
     local function quoted()
-        local parts = {}
+        local parts
         pos = pos + 1
         while true do
-            local stop = assert(s:find('["\\%c]', pos))
-            parts[#parts + 1] = s:sub(pos, stop - 1)
+            local stop = assert(find(s, '["\\%c]', pos))
+            local text, c = sub(s, pos, stop - 1), sub(s, stop, stop)
             pos = stop + 1
-            local c = s:sub(stop, stop)
+            if not parts and c == '"' then return text end
+            parts = parts or {}
+            parts[#parts + 1] = text
             if c == '"' then return table.concat(parts) end
             assert(c == '\\')
             local esc = s:sub(pos, pos)
@@ -72,12 +79,14 @@ local function decode(s)
                         -- Keep null array slots so ipairs reaches later elements.
                         result[#result + 1] = value(depth + 1)
                     end
-                    if peek() == close then break end
-                    assert(peek() == ',')
+                    local delimiter = peek()
+                    if delimiter == close then break end
+                    assert(delimiter == ',')
                     pos = pos + 1
                 end
             end
             pos = pos + 1
+            if c == '[' then setmetatable(result, array) end
             return result
         end
         local token = assert(s:match('^[%w%.%+%-]+', pos))
@@ -85,6 +94,7 @@ local function decode(s)
         if token == 'null' then return null end
         if token == 'true' then return true end
         if token == 'false' then return false end
+        if #token <= 16 and token:match('^[1-9]%d*$') then return tonumber(token) end
         local mantissa = token:gsub('[eE][+-]?%d+$', '')
         assert(not mantissa:match('^%-?0%d'))
         assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
@@ -97,31 +107,43 @@ local function decode(s)
     return result
 end
 
--- Only encode locally built objects, nonempty lists, strings, booleans and integers.
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
+    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do
+    local c = string.char(i)
+    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
+end
+
+-- Only encode locally built objects, lists, strings, booleans and integers.
+local encoded_fields = {}
 local function encode(v)
     if v == null or v == nil then return 'null' end
     if type(v) == 'number' then return string.format('%.0f', v) end
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
+        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
-    if #v > 0 then
+    if #v > 0 or is_list(v) then
         for i, item in ipairs(v) do out[i] = encode(item) end
         return '[' .. table.concat(out, ',') .. ']'
     end
-    for k, item in pairs(v) do out[#out + 1] = encode(k) .. ':' .. encode(item) end
+    for k, item in pairs(v) do
+        -- Object keys are the plugin's fixed vocabulary, not user data.
+        encoded_fields[k] = encoded_fields[k] or encode(k) .. ':'
+        out[#out + 1] = encoded_fields[k] .. encode(item)
+    end
+    table.sort(out) -- Stable field order for write identities (fixed-size objects).
     return '{' .. table.concat(out, ',') .. '}'
 end
 
-local function rpc(method, args)
+-- `once` names a write, so that the same one repeated by a job changes nothing.
+local function rpc(method, args, once)
+    if once then args.idempotency_key = 'duplicate-hider:' .. once end
     local ok, raw = pcall(host_call, method, encode(args))
     if not ok then return nil end
     local parsed, result = pcall(decode, raw)
-    if not parsed or result == false then return nil end
-    if type(result) == 'table' and (result.error or result.ok == false) then return nil end
+    if not parsed or type(result) ~= 'table' or result == null or result.ok == false then return nil end
     return result
 end
 
@@ -129,21 +151,42 @@ local function valid_id(id)
     return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
 end
 
-local function failure(reason)
-    return encode({ok = false, error = reason})
+-- What he reads when something fails. `code` is for the tests and whoever looks at the job.
+local said = {
+    library_unavailable = 'No se pudo leer tu biblioteca',
+    not_saved = 'No se pudo guardar qué copias van juntas',
+    not_queued = 'Las copias se quedaron a medio agrupar, vuelve a intentarlo',
+    no_copy = 'Esa copia ya no está entre las de este juego',
+    not_launched = 'No se pudo abrir esa copia',
+    unknown_action = 'Duplicate Hider no conoce esa acción',
+}
+local function failure(code)
+    return encode({ok = false, code = code, error = said[code]})
 end
 
 function initialize() return '{"protocol":1}' end
 function shutdown() return '{"ok":true}' end
 function metadata_resolve() return 'null' end
 
+local function save(key, value, step)
+    return rpc('kv.set', {key = key, value = value}, key .. ':' .. step)
+end
+
+local function load(key)
+    local reply = rpc('kv.get', {key = key})
+    return reply and reply.value
+end
+
 local romans = {i = '1', ii = '2', iii = '3', iv = '4', v = '5', vi = '6', vii = '7',
     viii = '8', ix = '9', xi = '11', xii = '12', xiii = '13', xiv = '14', xv = '15', xvi = '16'}
 
 local function normalize(title)
     if type(title) ~= 'string' or #title > 256 then return '' end
-    local name = title:lower():gsub('™', ''):gsub('®', ''):gsub('’', ''):gsub("'", '')
-    name = name:gsub('–', ' '):gsub('—', ' '):gsub('[%p%s]+', ' ')
+    local name = title:lower()
+    if name:find('[\128-\255]') then
+        name = name:gsub('™', ''):gsub('®', ''):gsub('’', ''):gsub('–', ' '):gsub('—', ' ')
+    end
+    name = name:gsub("'", ''):gsub('[%p%s]+', ' ')
     local words = {}
     for word in name:gmatch('%S+') do
         -- Keep a leading I ("I Am Alive") or standalone X as a word.
@@ -152,52 +195,23 @@ local function normalize(title)
     return table.concat(words, ' ')
 end
 
-local stores = {'steam', 'gog', 'epic', 'ea', 'ubisoft', 'battlenet', 'xbox', 'playstation', 'other'}
-local labels = {steam = 'Steam', gog = 'GOG', epic = 'Epic', ea = 'EA', ubisoft = 'Ubisoft',
-    battlenet = 'Battle.net', xbox = 'Xbox', playstation = 'PlayStation', other = 'Other'}
+-- From the store he would rather play on to the last one.
+local stores = {'steam', 'gog', 'epic', 'ea', 'ubisoft', 'battlenet', 'xbox', 'playstation', 'xbox-cloud', 'amazon', 'oculus', 'other'}
+local labels = {steam = 'Steam', gog = 'GOG', epic = 'Epic', ea = 'EA', ubisoft = 'Ubisoft', battlenet = 'Battle.net',
+    xbox = 'Xbox', playstation = 'PlayStation', ['xbox-cloud'] = 'Xbox Cloud', amazon = 'Amazon', oculus = 'Oculus', other = 'Sin tienda'}
+local ranks = {}
+for rank, store in ipairs(stores) do ranks[store] = rank end
 
-local function store_name(source)
-    if type(source) ~= 'string' then return nil end
-    local store = source:lower():gsub('%-library$', ''):gsub('[%p%s]', '')
-    if labels[store] then return store end
+local FIELDS = {'name', 'store', 'is_installed', 'is_hidden', 'is_favorite', 'effective_playtime_s'}
+local function copy(game)
+    return {id = game.id, rank = ranks[game.store] or ranks.other, installed = game.is_installed == true,
+        hidden = game.is_hidden == true, favorite = game.is_favorite == true, seconds = game.effective_playtime_s or 0}
 end
 
-local function priorities()
-    local result = rpc('kv.get', {key = 'store_priority'})
-    if type(result) ~= 'table' then return nil end
-    local rank, index = {}, 0
-    local function append(list)
-        for _, name in ipairs(list) do
-            local store = store_name(name)
-            if store and not rank[store] then
-                index = index + 1
-                rank[store] = index
-            end
-        end
-    end
-    if type(result.value) == 'table' then
-        append(result.value)
-    else
-        append(result)
-    end
-    append(stores)
-    return rank
-end
-
-local function flag(value)
-    return value == true or value == 1
-end
-
-local function copy(game, rank)
-    local store = store_name(game.primary_source or game.store) or 'other'
-    local time = game.effective_playtime_s or game.playtime_s or 0
-    return {id = game.id, store = store, rank = rank[store],
-        installed = flag(game.is_installed) or flag(game.installed),
-        favorite = flag(game.is_favorite) or flag(game.favorite),
-        seconds = type(time) == 'number' and time or 0}
-end
-
+-- A copy he hid himself never goes first: the game would disappear from the library.
 local function preferred(a, b)
+    if a.hidden ~= b.hidden then return b.hidden end
+    if (a.chosen or false) ~= (b.chosen or false) then return a.chosen or false end
     if a.installed ~= b.installed then return a.installed end
     if a.rank ~= b.rank then return a.rank < b.rank end
     if a.seconds ~= b.seconds then return a.seconds > b.seconds end
@@ -205,148 +219,218 @@ local function preferred(a, b)
     return a.id < b.id
 end
 
-local function groups(games, rank)
-    local by_name, by_id, duplicates = {}, {}, {}
+local function propose(key, members, primary, step)
+    local ids = list()
+    for i, member in ipairs(members) do ids[i] = member.id end
+    return rpc('duplicates.propose', {group_key = key, primary_game_id = primary, member_game_ids = ids},
+        'copies:' .. key .. ':' .. encode(primary) .. ':' .. step)
+end
+
+-- The whole library is read by a chain of jobs, each page left in `page:<n>`, and the last job groups it.
+-- `run` tells a chain that a newer one has taken its place. Normalized titles have no ASCII punctuation, so
+-- the pages are plain text, much cheaper to read back than JSON.
+local PAGE = 1000
+local MOST = 256 -- copies of one game that the app accepts
+local KIND = 'duplicate-hider.page'
+
+local function pack(games)
+    local out = {}
     for _, game in ipairs(games) do
-        if type(game) ~= 'table' or not valid_id(game.id) or by_id[game.id] ~= nil then return nil end
-        by_id[game.id] = false -- Present, but ungrouped unless the title has a usable key.
-        local key = normalize(game.name or game.title)
+        local key = normalize(game.name)
         if key ~= '' then
-            local group = by_name[key] or {key = key, members = {}}
-            by_name[key], by_id[game.id] = group, group
-            local item = copy(game, rank)
-            group.members[#group.members + 1] = item
-            if not group.primary or preferred(item, group.primary) then group.primary = item end
-            if #group.members == 2 then duplicates[#duplicates + 1] = group end
+            local item = copy(game)
+            local marks = (item.installed and 'i' or '') .. (item.hidden and 'h' or '') .. (item.favorite and 'f' or '')
+            out[#out + 1] = key .. '|' .. marks .. '|' .. encode(item.id) .. ',' .. encode(item.rank) .. ',' .. encode(item.seconds)
         end
     end
-    table.sort(duplicates, function(a, b) return a.key < b.key end)
-    for _, group in ipairs(duplicates) do
-        table.sort(group.members, function(a, b) return a.id < b.id end)
-    end
-    return duplicates, by_id
+    return table.concat(out, '/')
 end
 
--- Use complete snapshots, including copies hidden by an earlier proposal. Never
--- submit a partial group from an explicitly truncated page.
-local function snapshot(games, game_id)
-    local primary
-    if games == nil then
-        local result = rpc('games.query', {include_hidden = true, hide_secondary_duplicates = false,
-            game_id = game_id, include_duplicates = true})
-        if type(result) ~= 'table' or result.has_more or result.truncated then return nil end
-        games, primary = result.games, result.primary_game_id
+local function add_page(groups, text)
+    for key, marks, id, rank, seconds in text:gmatch('([^|/]+)|(%a*)|(%d+),(%d+),(%d+)') do
+        local members = groups[key]
+        if not members then
+            members = {}
+            groups[key] = members
+            groups[#groups + 1] = key
+        end
+        members[#members + 1] = {id = tonumber(id), rank = tonumber(rank), seconds = tonumber(seconds),
+            installed = marks:find('i', 1, true) ~= nil, hidden = marks:find('h', 1, true) ~= nil,
+            favorite = marks:find('f', 1, true) ~= nil}
     end
-    if type(games) ~= 'table' or games == null then return nil end
-    local rank = priorities()
-    if not rank then return nil end
-    local list, lookup = groups(games, rank)
-    return list, lookup, primary
 end
 
-local function propose(group, primary)
-    local ids = {}
-    for i, member in ipairs(group.members) do ids[i] = member.id end
-    local key = 'copies:' .. group.key .. ':' .. encode(primary) .. ':' .. encode(ids)
-    return rpc('duplicates.propose', {group_key = group.key, primary_game_id = primary,
-        member_game_ids = ids, idempotency_key = key})
-end
-
-local function recompute(p)
-    if p.has_more or p.truncated then return failure('partial_snapshot') end
-    if p.game_id ~= nil and not valid_id(p.game_id) then return failure('invalid_game') end
-    local list, lookup = snapshot(p.games, p.game_id)
-    if not list then return failure('invalid_snapshot') end
-    if p.game_id then
-        local group = lookup[p.game_id]
-        if group == nil then return failure('missing_game') end
-        list = group and #group.members > 1 and {group} or {}
+local function group_all(work)
+    local step, groups, chosen, grouped = encode(work.run), {}, {}, 0
+    for n = 1, work.pages do
+        local page = load('page:' .. encode(n))
+        if type(page) ~= 'table' or page.run ~= work.run then return failure('library_unavailable') end
+        add_page(groups, page.text)
     end
-    for i, group in ipairs(list) do
-        if not propose(group, group.primary.id) then
-            return encode({ok = false, error = 'proposal_failed', proposed = i - 1})
+    local choices = rpc('kv.get', {key = 'choices'})
+    if not choices then return failure('library_unavailable') end
+    for _, id in ipairs(is_list(choices.value) and choices.value or {}) do chosen[id] = true end
+    for _, key in ipairs(groups) do
+        local members = groups[key]
+        if #members > 1 and #members <= MOST then
+            local first = members[1]
+            for _, member in ipairs(members) do
+                member.chosen = chosen[member.id]
+                if preferred(member, first) then first = member end
+            end
+            if not propose(key, members, first.id, step) then return failure('not_saved') end
+            grouped = grouped + 1
         end
     end
-    return encode({ok = true, proposed = #list})
+    for n = 1, work.pages do save('page:' .. encode(n), null, 'done:' .. step) end
+    save('work', null, 'done:' .. step)
+    return encode({ok = true, games = work.games, grouped = grouped})
 end
 
-function library_sync(raw) return recompute(decode(raw)) end
-function job_run(raw) return recompute(decode(raw)) end
+local function read_page(work)
+    local page = rpc('games.query', {after_id = work.after, limit = PAGE, fields = FIELDS, include_hidden = true,
+        hide_secondary_duplicates = false})
+    if not page or not is_list(page.games) or (page.has_more and #page.games == 0) then return failure('library_unavailable') end
+    for _, game in ipairs(page.games) do
+        if not valid_id(game.id) or game.id <= work.after then return failure('library_unavailable') end
+        work.after = game.id
+    end
+    work.games, work.pages, work.read = work.games + #page.games, work.pages + 1, not page.has_more
+    local step = encode(work.run) .. ':' .. encode(work.pages)
+    if not save('page:' .. encode(work.pages), {run = work.run, text = pack(page.games)}, step) or not save('work', work, step) then
+        return failure('not_saved')
+    end
+    if not rpc('jobs.enqueue', {kind = KIND, payload = {run = work.run, pages = work.pages}}, step) then return failure('not_queued') end
+    return encode({ok = true, pending = true, games = work.games})
+end
 
-local function find_group(games, id, primary)
+local function regroup(p) return read_page({run = p.job_id or 0, after = 0, games = 0, pages = 0}) end
+
+function library_sync(raw) return regroup(decode(raw)) end
+function job_run(raw)
+    local p = decode(raw)
+    local asked, work = p.payload or {}, load('work')
+    if p.kind ~= KIND or type(work) ~= 'table' or work.run ~= asked.run or work.pages ~= asked.pages then
+        return '{"ok":true,"superseded":true}'
+    end
+    if work.read then return group_all(work) end
+    return read_page(work)
+end
+
+-- The copies of one game as they are now, by id, and which of them the library shows, if they are grouped.
+local function copies(id)
     if not valid_id(id) then return nil end
-    local _, lookup, confirmed = snapshot(games, id)
-    local group = lookup and lookup[id]
-    if not group or #group.members < 2 then return nil end
-    -- An accepted manual choice takes precedence over a fresh ranking for display.
-    primary = confirmed or primary
-    if valid_id(primary) and lookup[primary] == group then return group, primary end
-    return group, group.primary.id
+    local reply = rpc('games.query', {game_id = id, include_duplicates = true, include_hidden = true,
+        hide_secondary_duplicates = false, fields = FIELDS})
+    if not reply or not is_list(reply.games) then return nil end
+    local key
+    for _, game in ipairs(reply.games) do
+        if game.id == id then key = normalize(game.name) end
+    end
+    if not key or key == '' then return nil end
+    local members, shown, seen = {}, nil, {}
+    for _, game in ipairs(reply.games) do
+        if normalize(game.name) == key then
+            local item = copy(game)
+            local store = labels[stores[item.rank]]
+            seen[store] = (seen[store] or 0) + 1
+            item.label = seen[store] > 1 and store .. ' (' .. encode(seen[store]) .. ')' or store
+            members[#members + 1] = item
+            if item.id == reply.primary_game_id then shown = item.id end
+        end
+    end
+    if #members < 2 then return nil end
+    return members, shown, key
 end
 
--- The renderer retains action IDs, not arbitrary fields. Bind the mode and
--- target in the ID, then recheck membership against the broker on every click.
-local function switch(p, mode, target)
-    local group = find_group(nil, p.game_id)
-    if not group or not valid_id(target) then return failure('invalid_copy') end
-    local member = false
-    for _, item in ipairs(group.members) do
-        if item.id == target then member = true end
+local function show(p, place)
+    local members, _, key = copies(p.game_id)
+    local target = members and members[place]
+    if not target or target.hidden then return failure('no_copy') end
+    local step, others = encode(p.job_id or 0), {}
+    for _, member in ipairs(members) do others[member.id] = true end
+    -- His choice is kept, so that grouping everything again does not undo it.
+    local reply = rpc('kv.get', {key = 'choices'})
+    if not reply then return failure('not_saved') end
+    local choices = list()
+    for _, id in ipairs(is_list(reply.value) and reply.value or {}) do
+        if not others[id] then choices[#choices + 1] = id end
     end
-    if not member then return failure('invalid_copy') end
-    if mode == 'promote' then
-        if not propose(group, target) then return failure('proposal_failed') end
-    elseif mode == 'launch' then
-        local request = p.idempotency_key or p.request_id
-        if type(request) ~= 'string' or not request:find('%S') then return failure('missing_request_id') end
-        local key = 'launch:' .. encode(target) .. ':' .. request
-        if not rpc('launch.request', {game_id = target, idempotency_key = key}) then
-            return failure('launch_failed')
-        end
-    else
-        return failure('invalid_mode')
-    end
-    return encode({ok = true, game_id = target})
+    choices[#choices + 1] = target.id
+    if not propose(key, members, target.id, step) or not save('choices', choices, step) then return failure('not_saved') end
+    return encode({ok = true, game_id = target.id})
+end
+
+local function play(p, place)
+    local members = copies(p.game_id)
+    local target = members and members[place]
+    if not target or not target.installed then return failure('no_copy') end
+    local step = 'launch:' .. encode(target.id) .. ':' .. (p.request_id or encode(p.job_id or 0))
+    if not rpc('launch.request', {game_id = target.id}, step) then return failure('not_launched') end
+    return encode({ok = true, game_id = target.id})
 end
 
 function action_invoke(raw)
     local p = decode(raw)
-    local action = p.action or p.action_id or p.id
-    if action == 'duplicates.recompute' then return recompute({game_id = p.game_id}) end
-    if action == 'duplicates.switch_copy' then return switch(p, p.mode or 'promote', p.target_game_id) end
-    if type(action) == 'string' then
-        local mode, id = action:match('^duplicates%.switch_copy%.(%a+)%.(%d+)$')
-        if mode then return switch(p, mode, tonumber(id)) end
-    end
+    if p.action_id == 'duplicates.recompute' then return regroup(p) end
+    local verb, place = tostring(p.action_id):match('^duplicates%.(%a+)%.(%d)$')
+    if verb == 'show' then return show(p, tonumber(place)) end
+    if verb == 'play' then return play(p, tonumber(place)) end
     return failure('unknown_action')
 end
 
-local components = {['game.badges'] = 'badges', ['game.context_actions'] = 'actions',
-    ['details.game-relations'] = 'metadata-rows'}
+-- A click only brings back an id that is in the manifest, so the ids name a copy by its place.
+local PLACES = 8
+local function buttons(id, members, shown)
+    local out = {}
+    for place = 1, math.min(PLACES, #members) do
+        local item = members[place]
+        if item.installed and item.id ~= id then
+            out[#out + 1] = {id = 'duplicates.play.' .. encode(place), label = 'Jugar la copia: ' .. item.label}
+        end
+    end
+    for place = 1, math.min(PLACES, #members) do
+        local item = members[place]
+        if not item.hidden and item.id ~= shown then
+            out[#out + 1] = {id = 'duplicates.show.' .. encode(place), label = 'Mostrar en la biblioteca la copia: ' .. item.label}
+        end
+    end
+    return out
+end
+
+-- Each store once, the one of the copy on show in colour. Having no store is not worth a badge.
+local function store_badges(members, shown)
+    local out, by_rank = {}, {}
+    for _, item in ipairs(members) do
+        if item.rank ~= ranks.other and not by_rank[item.rank] then
+            by_rank[item.rank] = {label = labels[stores[item.rank]], tone = 'body'}
+            out[#out + 1] = by_rank[item.rank]
+        end
+        if item.id == shown and by_rank[item.rank] then by_rank[item.rank].tone = 'accent' end
+    end
+    return out
+end
+
+local function status(item, shown)
+    local out = {item.installed and 'Instalada' or 'Sin instalar'}
+    if item.hidden then out[2] = 'la ocultaste' end
+    if item.id == shown then out[#out + 1] = 'es la que se muestra' end
+    return table.concat(out, ', ')
+end
 
 function ui_resolve(raw)
     local p = decode(raw)
-    local component = components[p.slot]
-    if not component then return 'null' end
-    local group, primary_id = find_group(p.games, p.game_id, p.primary_game_id)
-    if not group then return 'null' end
-    local items = {}
-    for _, item in ipairs(group.members) do
-        local label = labels[item.store]
-        local primary = item.id == primary_id
-        if component == 'badges' then
-            items[#items + 1] = {label = label, tone = primary and 'accent' or 'body'}
-        elseif component == 'actions' then
-            for _, mode in ipairs({'launch', 'promote'}) do
-                local verb = mode == 'launch' and 'Launch ' or 'Make primary: '
-                items[#items + 1] = {id = 'duplicates.switch_copy.' .. mode .. '.' .. encode(item.id),
-                    label = verb .. label .. ' (#' .. encode(item.id) .. ')'}
-            end
-        else
-            local status = item.installed and 'Installed' or 'Not installed'
-            items[#items + 1] = {label = label, value = primary and status .. ' · Primary' or status}
-        end
+    local component, field, items
+    local members, shown = copies(p.game_id)
+    if p.slot == 'game.context_actions' then
+        component, field, items = 'actions', 'actions', members and buttons(p.game_id, members, shown) or {}
+        if not shown then items[#items + 1] = {id = 'duplicates.recompute', label = 'Agrupar las copias de toda la biblioteca'} end
+    elseif members and p.slot == 'game.badges' then
+        component, field, items = 'badges', 'badges', store_badges(members, shown)
+    elseif members and p.slot == 'details.game-relations' then
+        component, field, items = 'metadata-rows', 'rows', {}
+        for i, item in ipairs(members) do items[i] = {label = item.label, value = status(item, shown)} end
     end
-    local field = component == 'metadata-rows' and 'rows' or component
+    if not items or #items == 0 then return 'null' end
     return encode({slot = p.slot, component = component, payload = {[field] = items}})
 end

@@ -1,180 +1,176 @@
--- Run after src/main.lua in the same chunk (no file access in the sandbox).
-local passed, calls, settings, denied = 0
-local library = [=[{"games":[
-    {"id":9,"name":"  Quest™: II! ","primary_source":"steam","is_installed":false},
-    {"id":2,"name":"QUEST   2","primary_source":"epic-library","is_installed":true},
-    {"id":5,"name":"Quest-2","primary_source":"GOG","is_installed":true},
-    {"id":6,"name":"Quest III","primary_source":"steam"}
-]}]=]
+-- Append to src/main.lua as a single sandbox chunk, then call run_test(1), run_test(2)... until nil, so that
+-- each test has the steps of a call of its own. The app is a stand-in with the messages of plugin-v1.md.
+local tests, passed, kv, queue, groups, launched, refused, library = {}, 0
+
+local function title_of(id)
+    for _, game in ipairs(library) do
+        if game.id == id then return game.name end
+    end
+end
 
 function host_call(method, raw)
     local p = decode(raw)
-    calls[method] = calls[method] or {}
-    local list = calls[method]
-    list[#list + 1] = p
-    if method == denied then error('rejected') end
-    if method == 'games.query' then return library end
-    if method == 'kv.get' and p.key == 'store_priority' then return settings end
-    return '{"ok":true,"error":null}'
+    if method == refused then error('broker rejected request') end
+    if method == 'kv.get' then return '{"value":' .. (kv[p.key] or 'null') .. '}' end
+    if method == 'games.query' then
+        assert(p.include_hidden and p.hide_secondary_duplicates == false)
+        local rows, more, primary = {}, false, nil
+        for _, game in ipairs(library) do
+            local asked = p.game_id and normalize(game.name) == normalize(title_of(p.game_id)) or not p.game_id and game.id > p.after_id
+            if asked and #rows == p.limit then more = true end
+            if asked and #rows ~= p.limit then
+                local row = {id = game.id}
+                for _, field in ipairs(p.fields) do row[field] = game[field] end
+                rows[#rows + 1] = encode(row)
+            end
+        end
+        for _, group in pairs(groups) do
+            for _, id in ipairs(group.member_game_ids) do
+                if id == p.game_id then primary = group.primary_game_id end
+            end
+        end
+        return '{"games":[' .. table.concat(rows, ',') .. '],"has_more":' .. tostring(more)
+            .. (primary and ',"primary_game_id":' .. primary or '') .. '}'
+    end
+    assert(p.idempotency_key ~= '')
+    if method == 'kv.set' then
+        kv[p.key] = p.value and encode(p.value) or nil
+    elseif method == 'duplicates.propose' then
+        groups[p.group_key] = p
+    elseif method == 'launch.request' then
+        launched[#launched + 1] = p
+    else
+        assert(method == 'jobs.enqueue', method)
+        queue[#queue + 1] = {kind = p.kind, payload = p.payload}
+    end
+    return '{"ok":true,"accepted":true}'
 end
 
-local function test(name, fn)
-    calls, settings, denied = {}, '{"value":null}', nil
-    fn()
-    assert(not calls['games.propose'] and not calls['http.request'] and not calls['kv.set'])
+local function click(action, id, job)
+    return decode(action_invoke(encode({action_id = action, job_id = job or 1, request_id = 'job-' .. (job or 1), game_id = id, game = {id = id}})))
+end
+local function run_queue()
+    local last, jobs = nil, 1
+    while queue[1] do last, jobs = decode(job_run(encode(table.remove(queue, 1)))), jobs + 1 end
+    return last, jobs
+end
+local function regroup_all(job)
+    local first = click('duplicates.recompute', 5, job)
+    assert(first.pending, first.code)
+    return run_queue()
+end
+local function resolve(slot, id)
+    local reply = decode(ui_resolve(encode({slot = slot, game_id = id, game = {id = id}})))
+    return reply ~= null and reply.payload or nil
+end
+local function offered(id)
+    local out = {}
+    for i, action in ipairs(resolve('game.context_actions', id).actions) do out[i] = action.id:gsub('duplicates%.', '') end
+    return table.concat(out, ' ')
+end
+
+local function test(name, fn) tests[#tests + 1] = {name, fn} end
+
+function run_test(n)
+    if not tests[n] then return nil end
+    kv, queue, groups, launched, refused, PAGE = {}, {}, {}, {}, nil, 2
+    library = {{id = 2, name = 'QUEST   2', store = 'epic', is_installed = true}, {id = 5, name = 'Quest-2', store = 'gog', is_installed = true},
+        {id = 6, name = 'Quest III', store = 'steam'}, {id = 8, name = '!!!'}, {id = 9, name = '  Quest™: II! ', store = 'steam'}}
+    tests[n][2]()
     passed = passed + 1
-    print('ok - ' .. name)
+    print('ok - ' .. tests[n][1])
+    return passed
 end
 
-local function proposal()
-    return calls['duplicates.propose'][1]
+test('a group is put together from every page', function()
+    local last, jobs = regroup_all()
+    assert(last.ok and last.grouped == 1 and last.games == 5 and jobs == 4)
+    assert(groups['quest 2'].primary_game_id == 5 and encode(groups['quest 2'].member_game_ids) == '[2,5,9]')
+    assert(next(kv) == nil)
+end)
+
+test('Roman numerals, trademarks and lone titles', function()
+    PAGE = 100
+    library = {{id = 1, name = 'Witcher® III: Wild Hunt'}, {id = 2, name = 'witcher 3 – wild hunt'}, {id = 3, name = 'I Am Alive'},
+        {id = 4, name = '1 am alive'}, {id = 5, name = 'Victor'}, {id = 6, name = '5ictor'}, {id = 7, name = 'Mega Man X'}, {id = 8, name = 'Mega Man 10'}}
+    assert(regroup_all().grouped == 1 and groups['witcher 3 wild hunt'])
+end)
+
+test('installed, then store, playtime, favourite and id decide which one is shown', function()
+    PAGE = 100
+    library = {{id = 1, name = 'A', store = 'steam'}, {id = 2, name = 'A', is_installed = true}, {id = 3, name = 'B', store = 'xbox-cloud'},
+        {id = 4, name = 'B', store = 'xbox'}, {id = 5, name = 'C', is_favorite = true}, {id = 6, name = 'C', effective_playtime_s = 2},
+        {id = 7, name = 'D'}, {id = 8, name = 'D', is_favorite = true}, {id = 9, name = 'E'}, {id = 10, name = 'E'}}
+    regroup_all()
+    local shown = {}
+    for i, key in ipairs({'a', 'b', 'c', 'd', 'e'}) do shown[i] = groups[key].primary_game_id end
+    assert(encode(shown) == '[2,4,6,8,9]')
+end)
+
+-- He hides copies by hand: one of those in front would take the game out of the library.
+test('a copy he hid never goes first and cannot be put first', function()
+    library[1].is_hidden, library[2].is_hidden = true, true
+    regroup_all()
+    assert(groups['quest 2'].primary_game_id == 9)
+    assert(offered(9) == 'play.1 play.2' and click('duplicates.show.1', 9).code == 'no_copy')
+    assert(resolve('details.game-relations', 9).rows[1].value == 'Instalada, la ocultaste')
+end)
+
+test('the buttons are in the manifest, name each copy and leave out what cannot be done', function()
+    assert(offered(9) == 'play.1 play.2 show.1 show.2 show.3 recompute')
+    regroup_all()
+    assert(offered(9) == 'play.1 play.2 show.1 show.3' and offered(2) == 'play.2 show.1 show.3')
+    assert(offered(6) == 'recompute')
+    assert(resolve('game.context_actions', 9).actions[1].label == 'Jugar la copia: Epic')
+    library[3].name = 'Quest 2'
+    assert(resolve('game.context_actions', 9).actions[5].label == 'Mostrar en la biblioteca la copia: Steam (2)')
+end)
+
+test('his choice is shown and grouping again does not undo it', function()
+    regroup_all()
+    assert(click('duplicates.show.3', 5).game_id == 9 and groups['quest 2'].primary_game_id == 9)
+    assert(regroup_all(2).ok and groups['quest 2'].primary_game_id == 9)
+    click('duplicates.show.1', 5)
+    assert(kv.choices == '[2]')
+end)
+
+test('playing another copy asks the app for exactly that one', function()
+    assert(click('duplicates.play.1', 9, 7).ok and launched[1].game_id == 2 and launched[1].idempotency_key:find('job-7', 1, true))
+    assert(click('duplicates.play.3', 2).code == 'no_copy' and click('duplicates.play.8', 2).code == 'no_copy' and #launched == 1)
+    refused = 'launch.request'
+    assert(click('duplicates.play.1', 9).error == 'No se pudo abrir esa copia')
+end)
+
+test('badges and details say where the copies are and which is shown', function()
+    library[1].store = nil
+    regroup_all()
+    local badges = resolve('game.badges', 9).badges
+    assert(#badges == 2 and badges[1].label == 'GOG' and badges[1].tone == 'accent' and badges[2].tone == 'body')
+    local rows = resolve('details.game-relations', 9).rows
+    assert(rows[1].label == 'Sin tienda' and rows[2].value == 'Instalada, es la que se muestra' and rows[3].value == 'Sin instalar')
+    assert(not resolve('game.badges', 6) and not resolve('details.game-relations', 8))
+end)
+
+test('a new round replaces one that is half done', function()
+    click('duplicates.recompute', 5, 1)
+    local old = table.remove(queue)
+    click('duplicates.recompute', 5, 2)
+    assert(decode(job_run(encode(old))).superseded and run_queue().grouped == 1)
+end)
+
+test('a failure says so in plain words', function()
+    for method, code in pairs({['games.query'] = 'library_unavailable', ['kv.set'] = 'not_saved', ['jobs.enqueue'] = 'not_queued'}) do
+        refused = method
+        local r = click('duplicates.recompute', 5)
+        assert(not r.ok and r.code == code and r.error:find('^%u') and not r.error:find('_'))
+    end
+    refused = nil
+    click('duplicates.recompute', 5)
+    refused = 'duplicates.propose'
+    assert(run_queue().code == 'not_saved' and click('duplicates.show.1', 5).code == 'not_saved' and not kv.choices)
+end)
+
+-- Plain Lua has io and no step limit, so it can run them all at once.
+if io then
+    for n in ipairs(tests) do run_test(n) end
 end
-
-test('protocol lifecycle', function()
-    assert(decode(initialize('{}')).protocol == 1 and metadata_resolve('{}') == 'null')
-    assert(decode(shutdown('{}')).ok)
-end)
-
-test('null games query the library and null mode promotes the selected copy', function()
-    local ui = decode(ui_resolve('{"slot":"game.badges","game_id":5,"games":null}'))
-    assert(calls['games.query'][1].game_id == 5 and #ui.payload.badges == 3)
-    local raw = '{"action":"duplicates.switch_copy","game_id":5,"target_game_id":9,"mode":null}'
-    assert(decode(action_invoke(raw)).ok and proposal().primary_game_id == 9)
-    assert(not calls['launch.request'])
-end)
-
-test('Roman numerals, punctuation, escaped trademarks and standalone titles', function()
-    local result = decode(library_sync([=[{"games":[
-        {"id":1,"name":"Witcher\u00ae III: Wild Hunt"},{"id":2,"name":"witcher 3 – wild hunt"},
-        {"id":3,"name":"I Am Alive"},{"id":4,"name":"1 am alive"},
-        {"id":5,"name":"Victor"},{"id":6,"name":"5ictor"},
-        {"id":7,"name":"Mega Man X"},{"id":8,"name":"Mega Man 10"}]}]=]))
-    assert(result.proposed == 1 and proposal().group_key == 'witcher 3 wild hunt')
-end)
-
-test('installed beats uninstalled then GOG beats Epic', function()
-    local result = decode(job_run('{}'))
-    local query = calls['games.query'][1]
-    assert(query.include_hidden and query.hide_secondary_duplicates == false)
-    assert(result.proposed == 1 and proposal().primary_game_id == 5)
-    assert(encode(proposal().member_game_ids) == '[2,5,9]')
-end)
-
-test('a single game event only recomputes that game’s group', function()
-    local result = decode(job_run('{"game_id":6}'))
-    assert(calls['games.query'][1].game_id == 6 and calls['games.query'][1].include_duplicates)
-    assert(result.proposed == 0 and not calls['duplicates.propose'])
-end)
-
-test('custom priority can favor Epic but cannot override installation', function()
-    settings = '{"value":["steam","epic"]}'
-    assert(decode(action_invoke('{"action":"duplicates.recompute"}')).ok)
-    assert(proposal().primary_game_id == 2)
-end)
-
-test('Other is a case-insensitive priority even after a null list entry', function()
-    settings = '{"value":[null,"Other","Steam"]}'
-    library_sync('{"games":[{"id":1,"name":"A","store":"steam"},{"id":2,"name":"A","store":"local"}]}')
-    assert(proposal().primary_game_id == 2)
-end)
-
-test('playtime then favorite then numeric ID break store ties', function()
-    library_sync([=[{"games":[
-        {"id":1,"name":"A","effective_playtime_s":1,"is_favorite":true},
-        {"id":2,"name":"A","effective_playtime_s":2},
-        {"id":4,"name":"B","is_favorite":true},{"id":3,"name":"B"},
-        {"id":10,"name":"C"},{"id":9,"name":"C"}]}]=])
-    local proposals = calls['duplicates.propose']
-    assert(proposals[1].primary_game_id == 2 and proposals[2].primary_game_id == 4)
-    assert(proposals[3].primary_game_id == 9)
-end)
-
-test('exclude singletons, blank names and distinct sequels', function()
-    local result = decode(library_sync([=[{"games":[{"id":1,"name":"Alpha II"},{"id":2,"name":"Alpha III"},
-        {"id":3,"name":"!!!"},{"id":4,"name":""}]}]=]))
-    assert(result.proposed == 0 and not calls['duplicates.propose'])
-    assert(ui_resolve('{"slot":"game.badges","game_id":6}') == 'null')
-end)
-
-test('stable write keys across permutations, changed for a new primary or membership', function()
-    library_sync(library)
-    local input = decode(library)
-    input.games[1], input.games[3] = input.games[3], input.games[1]
-    library_sync(encode(input))
-    settings = '{"value":["epic"]}'
-    library_sync(encode(input))
-    table.remove(input.games, 3)
-    library_sync(encode(input))
-    local list = calls['duplicates.propose']
-    local key = list[1].idempotency_key
-    assert(#key > 0 and key == list[2].idempotency_key and key ~= list[3].idempotency_key)
-    assert(list[3].idempotency_key ~= list[4].idempotency_key)
-end)
-
-test('punctuation-only names count as present but never form a group', function()
-    local result = decode(job_run('{"game_id":5,"games":[{"id":5,"name":"!!!"}],"has_more":null}'))
-    assert(result.ok and result.proposed == 0 and not calls['duplicates.propose'])
-    assert(decode(job_run('{"game_id":5,"games":[]}')).error == 'missing_game')
-end)
-
-test('reject duplicate IDs, null rows and partial snapshots before proposing', function()
-    assert(not decode(library_sync('{"games":[{"id":2,"name":"A"},{"id":2,"name":"A"}]}')).ok)
-    local repeated = '{"games":[{"id":2,"name":"!"},{"id":2,"name":"A"}]}'
-    assert(decode(library_sync(repeated)).error == 'invalid_snapshot')
-    assert(decode(library_sync('{"games":[null,{"id":2,"name":"A"}]}')).error == 'invalid_snapshot')
-    assert(not pcall(library_sync, '{"games":null,"games":[]}'))
-    assert(not decode(library_sync('{"has_more":true,"games":[]}')).ok)
-    assert(not calls['duplicates.propose'])
-end)
-
-test('show every store, the ranked primary and installed status', function()
-    local badges = decode(ui_resolve('{"slot":"game.badges","game_id":9}')).payload.badges
-    assert(#badges == 3 and badges[1].label == 'Epic' and badges[3].label == 'Steam')
-    assert(badges[2].label == 'GOG' and badges[2].tone == 'accent')
-    local details = decode(ui_resolve('{"slot":"details.game-relations","game_id":9}'))
-    assert(details.payload.rows[3].value == 'Not installed')
-    assert(not calls['duplicates.propose'] and not calls['launch.request'])
-end)
-
-test('respect a Core-confirmed promotion in subsequent UI reads', function()
-    local data = decode(library)
-    data.slot, data.game_id, data.primary_game_id = 'game.badges', 5, 9
-    local badges = decode(ui_resolve(encode(data))).payload.badges
-    assert(badges[3].tone == 'accent' and badges[2].tone == 'body')
-end)
-
-test('round-trip renderer action IDs for a launch and a promotion', function()
-    local actions = decode(ui_resolve('{"slot":"game.context_actions","game_id":5}')).payload.actions
-    assert(#actions == 6 and actions[1].label == 'Launch Epic (#2)')
-    local click = {game_id = 5, action = actions[1].id, idempotency_key = null, request_id = 'click1'}
-    assert(decode(action_invoke(encode(click))).ok)
-    local launch = calls['launch.request'][1]
-    assert(launch.game_id == 2 and #launch.idempotency_key > 0 and not calls['duplicates.propose'])
-    click.action = actions[6].id
-    assert(decode(action_invoke(encode(click))).ok)
-    assert(proposal().primary_game_id == 9 and #calls['launch.request'] == 1)
-end)
-
-test('a forged group or unrelated target cannot launch or promote another game', function()
-    local click = {game_id = 5, action = 'duplicates.switch_copy', mode = 'launch', request_id = 'click',
-        games = {{id = 5, name = 'x'}, {id = 6, name = 'x'}}, target_game_id = 6}
-    assert(decode(action_invoke(encode(click))).error == 'invalid_copy')
-    click.mode = 'promote'
-    assert(decode(action_invoke(encode(click))).error == 'invalid_copy')
-    assert(not calls['launch.request'] and not calls['duplicates.propose'])
-end)
-
-test('launch requires a fresh host request identity', function()
-    local raw = '{"action":"duplicates.switch_copy.launch.2","game_id":5}'
-    assert(decode(action_invoke(raw)).error == 'missing_request_id' and not calls['launch.request'])
-end)
-
-test('broker rejection is surfaced and never counted as a proposal', function()
-    denied = 'kv.get'
-    assert(not decode(job_run('{}')).ok and not calls['duplicates.propose'])
-    denied = 'duplicates.propose'
-    local result = decode(job_run('{}'))
-    assert(result.error == 'proposal_failed' and result.proposed == 0)
-end)
-
-print('duplicate-hider: ' .. passed .. ' passed')
