@@ -10,6 +10,7 @@
 #include <psapi.h>
 #include <shlobj.h>
 #include <stdlib.h>
+#include <wchar.h>
 
 #define MAX_ARGUMENTS 256
 
@@ -494,6 +495,10 @@ static pc_status write_registry_text(HKEY key, const wchar_t *inside, const wcha
     if (RegGetValueW(key, inside, value, RRF_RT_REG_SZ, NULL, text, &size) != ERROR_SUCCESS) {
         return PC_OK;
     }
+    /* Each value is one line, so one that has two would be read as two folders. */
+    if (wcspbrk(text, L"\r\n") != NULL) {
+        return PC_OK;
+    }
     char *utf8 = NULL;
     pc_status status = wide_to_utf8(text, &utf8, os_error);
     if (status != PC_OK) {
@@ -512,11 +517,11 @@ static pc_status write_registry_text(HKEY key, const wchar_t *inside, const wcha
 }
 
 /*
- * The text `value` of a key and of each key directly inside it, one a line. `for_all` is the part
- * of the whole PC as 32 bit programs see it, otherwise his own. Nothing without the key. Only
- * reads. out: bytes written, error.
+ * The text `value` of a key, or with `inside` that of each key directly inside it, one a line.
+ * `for_all` is the part of the whole PC as 32 bit programs see it, otherwise his own. Nothing
+ * without the key. Only reads. out: bytes written, error.
  */
-int32_t pc_host_registry(uint32_t for_all, const uint8_t *key, const uint8_t *value,
+int32_t pc_host_registry(uint32_t for_all, uint32_t inside, const uint8_t *key, const uint8_t *value,
                          uint8_t *output, size_t capacity, uint64_t *out)
 {
     out[0] = 0;
@@ -545,11 +550,11 @@ int32_t pc_host_registry(uint32_t for_all, const uint8_t *key, const uint8_t *va
     wchar_t *text = malloc(REGISTRY_TEXT_CAPACITY * sizeof(*text));
     size_t used = 0;
     pc_status status = text == NULL ? PC_ERR_OUT_OF_MEMORY : PC_OK;
-    if (status == PC_OK) {
+    if (status == PC_OK && !inside) {
         status = write_registry_text(opened, NULL, wide_value, text, output, capacity, &used,
                                      &os_error);
     }
-    for (DWORD i = 0; status == PC_OK && i < MAX_REGISTRY_KEYS; i++) {
+    for (DWORD i = 0; status == PC_OK && inside && i < MAX_REGISTRY_KEYS; i++) {
         wchar_t name[REGISTRY_NAME_CAPACITY];
         DWORD length = ARRAYSIZE(name);
         if (RegEnumKeyExW(opened, i, name, &length, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
