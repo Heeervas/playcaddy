@@ -1,0 +1,508 @@
+namespace playcaddy.app
+
+pub struct ManualGameInput {
+    pub name: str,
+    pub source: str = "Manual",
+    pub platforms: Vec<str> = [],
+    pub genres: Vec<str> = [],
+    pub tags: Vec<str> = [],
+    pub install_directory: str = "",
+    pub executable_path: str = "",
+    pub arguments: str = "",
+    pub working_dir: str = "",
+    pub emulator_path: str = "",
+    pub emulator_args_template: str = "",
+    pub rom_path: str = "",
+    pub installed: bool = false,
+    pub favorite: bool = false,
+}
+
+priv fn drive_absolute(path: str) -> bool {
+    path.len() >= 3 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' && path.byte(2) is '/' | '\\'
+}
+
+// Also reject the legacy clock device and the DOS superscript digit aliases.
+priv fn local_component(part: str) -> bool {
+    if !plain_name(part) { return false }
+    let stem = part[..part.find(".") ?? part.len()].trim().lower()
+    !(stem is "clock$$" | "com¹" | "com²" | "com³" | "lpt¹" | "lpt²" | "lpt³")
+}
+
+priv fn launch_path(path: str, directory: bool, allow_meta: bool = false) -> str fails { AppError } {
+    if path.is_empty() { return "" }
+    if !drive_absolute(path) || path.len() > 1024 || has_control(path) { fail AppError.InvalidAction }
+    for c in path.chars() {
+        if c is '{' | '}' { fail AppError.InvalidAction }
+        if !allow_meta && c is '&' | ';' | '`' | '$' | '^' { fail AppError.InvalidAction }
+    }
+    let clean = path.replace("/", "\\")
+    if clean.contains("\\\\") { fail AppError.InvalidAction }
+    if directory && clean.ends_with("\\") && clean.len() > 3 { clean = clean[..clean.len() - 1].clone() }
+    if directory && clean.len() == 3 { return clean }
+    for part in clean[3..].clone().split("\\") {
+        if !local_component(part) { fail AppError.InvalidAction }
+    }
+    clean
+}
+
+priv fn unsafe_program(program: str) -> bool {
+    if playcaddy.launch.is_disallowed_interpreter(program) { return true }
+    let leaf = program[(program.rfind("\\") ?? 0) + 1..].lower()
+    if !leaf.ends_with(".exe") || leaf.len() == 4 || leaf.contains("~") { return true }
+    let stem = leaf[..leaf.len() - 4].trim()
+    if playcaddy.launch.is_disallowed_interpreter(stem) || stem.starts_with("python") { return true }
+    stem is "command" | "powershell_ise" | "zsh" | "dash" | "fish" | "wsl" | "wslhost" | "conhost" | "wt"
+        | "rundll32" | "regsvr32" | "msiexec" | "msbuild" | "installutil" | "certutil" | "bitsadmin" | "forfiles"
+        | "schtasks" | "reg" | "wmic" | "py" | "pyw" | "perl" | "ruby" | "node" | "nodejs" | "deno" | "bun"
+        | "java" | "javaw" | "jshell" | "php" | "lua" | "dotnet" | "explorer" | "msdt" | "hh" | "control"
+}
+
+priv fn rom_arguments(template: str, rom: str) -> str fails { AppError } {
+    if has_control(template) { fail AppError.InvalidAction }
+    let args = template.trim().replace("{ImagePath}", "*").replace("\"*\"", "*")
+    if args.is_empty() { args = "*" }
+    if args.contains("\"") || args.contains("{") || args.contains("}") { fail AppError.InvalidAction }
+    let parts = args.split("*")
+    if parts.len() != 2 || !(parts[0].is_empty() || parts[0].ends_with(" "))
+        || !(parts[1].is_empty() || parts[1].starts_with(" ")) { fail AppError.InvalidAction }
+    args.replace("*", "\"$rom\"")
+}
+
+priv fn title_allowed(name: str) -> bool {
+    !name.is_empty() && !has_control(name) && name.char_count() <= 256
+}
+
+priv fn manual_terms(names: Vec<str>) -> Vec<str> fails { AppError } {
+    let seen: Set<str> = []
+    let out: Vec<str> = []
+    for raw in names {
+        if has_control(raw) { fail AppError.InvalidAction }
+        let name = raw.trim()
+        if !name.is_empty() && seen.insert(name.lower()) { out.push(name) }
+    }
+    out
+}
+
+priv fn manual_form(input: ManualGameInput) -> playcaddy.model.GameForm fails { AppError } {
+    let name = input.name.trim()
+    if has_control(input.name) || !title_allowed(name) || has_control(input.source) || has_control(input.arguments) {
+        fail AppError.InvalidAction
+    }
+    let source = input.source.trim()
+    let install = launch_path(input.install_directory, true)?
+    let work = launch_path(input.working_dir, true)?
+    let rom = launch_path(input.rom_path, false, true)?
+    let emulated = !rom.is_empty()
+    if emulated != !input.emulator_path.is_empty() || (emulated && (!input.executable_path.is_empty() || !input.arguments.is_empty()))
+        || (!emulated && !input.emulator_args_template.is_empty()) { fail AppError.InvalidAction }
+    let program = launch_path(if emulated { input.emulator_path.clone() } else { input.executable_path.clone() }, false)?
+    let form = playcaddy.model.GameForm {
+        name, is_favorite: input.favorite, install_directory: install.clone(),
+        is_installed: input.installed || !program.is_empty() || !install.is_empty(),
+    }
+    form.set_names("source", [if source.is_empty() { "Manual" } else { source }])
+    form.set_names("platform", manual_terms(input.platforms)?)
+    form.set_names("genre", manual_terms(input.genres)?)
+    form.set_names("tag", manual_terms(input.tags)?)
+    if program.is_empty() {
+        if !input.arguments.is_empty() || !work.is_empty() { fail AppError.InvalidAction }
+        return form
+    }
+    if unsafe_program(program) { fail AppError.InvalidAction }
+    if work.is_empty() { work = install.clone() }
+    if work.is_empty() {
+        let sep = program.rfind("\\") ?? 2
+        work = program[..std.num.max(3u64, sep)].clone()
+    }
+    let arguments = if emulated { rom_arguments(input.emulator_args_template, rom)? } else { input.arguments.trim() }
+    let action = playcaddy.model.LaunchAction { ordinal: 0, name: "Play", action_type: "File", path: program.clone(),
+        arguments: arguments.clone(), working_dir: work.clone(), is_play_action: true }
+    let _ = playcaddy.launch.plan_action(0, action, install) catch { _ => fail AppError.InvalidAction }
+    form.actions.push(playcaddy.model.ActionForm { name: "Play", path: program, arguments, working_dir: work, is_play: true })
+    if emulated { form.roms.push(playcaddy.model.NamedTarget { name: form.name.clone(), target: rom }) }
+    form
+}
+
+pub fn AppRuntime.create_manual_game(mut app: AppRuntime, input: ManualGameInput) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let form = manual_form(input)?
+    let id = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.insert_manual_game(mut db, form) catch { _ => fail AppError.Database }
+    }
+    reload_library(mut app)
+    id
+}
+
+pub struct SimpleImportEntry {
+    pub name: str,
+    pub platform: str = "",
+    pub source: str = "",
+    pub tags: Vec<str> = [],
+    pub line: u64 = 0,
+}
+
+pub enum MatchKind {
+    New,
+    ExactDuplicate { existing_id: i64, existing_name: str },
+    SimilarExisting { existing_id: i64, existing_name: str, score_pct: u64 },
+}
+
+pub struct SimpleImportPreview { pub entry: SimpleImportEntry, pub kind: MatchKind }
+
+pub struct SimpleImportReport {
+    pub created_ids: Vec<i64> = [],
+    pub skipped_duplicates: u64 = 0,
+    pub similar_matches: Vec<SimpleImportPreview> = [],
+    pub invalid_lines: Vec<u64> = [],
+    pub enrichment: Vec<RefreshKind> = [],
+}
+
+priv fn import_key(name: str) -> str {
+    let words = name.replace("™", "").replace("®", "").lower().split_whitespace()
+    std.text.join(words, " ")
+}
+
+priv fn strip_marker(line: str) -> str {
+    for prefix in ["- ", "* ", "• "] {
+        if line.starts_with(prefix) { return line[prefix.len()..].trim() }
+    }
+    let i: u64 = 0
+    while i < line.len() && std.text.is_ascii_digit(line.byte(i)) { i += 1 }
+    if i > 0 && i + 1 < line.len() && line.byte(i) is '.' | ')' && std.text.is_ascii_space(line.byte(i + 1)) {
+        return line[i + 2..].trim()
+    }
+    line.clone()
+}
+
+priv fn parse_import(raw: str, mut report: SimpleImportReport) -> Vec<SimpleImportEntry> fails { AppError } {
+    if raw.len() > 65_536 { fail AppError.InvalidAction }
+    let entries: Vec<SimpleImportEntry> = []
+    let seen: Set<str> = []
+    let lines = raw.lines()
+    if lines.len() > 500 { fail AppError.InvalidAction }
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("//") { continue }
+        let parts = strip_marker(line).split("|")
+        let name = (parts.get(0) ?? "").trim()
+        let key = import_key(name)
+        if parts.len() > 4 || key.is_empty() || !title_allowed(name) || has_control(line) {
+            report.invalid_lines.push(i + 1)
+            continue
+        }
+        if !seen.insert(key) {
+            report.skipped_duplicates += 1
+            continue
+        }
+        let tags = manual_terms((parts.get(3) ?? "").split(","))?
+        entries.push(SimpleImportEntry { name, line: i + 1, platform: (parts.get(1) ?? "").trim(), source: (parts.get(2) ?? "").trim(), tags })
+    }
+    entries
+}
+
+/// Refuse the whole paste over either limit, never silently import a prefix.
+priv fn parse_simple_list(raw: str) -> Vec<SimpleImportEntry> {
+    let report = SimpleImportReport {}
+    parse_import(raw, mut report) ?? []
+}
+
+priv struct ImportTitle { id: i64, name: str, key: str, length: u64 }
+
+priv fn similarity(key: str, length: u64, old: ImportTitle) -> u64 {
+    let shorter = std.num.min(length, old.length)
+    let longer = std.num.max(length, old.length)
+    if shorter == 0 { return 0 }
+    if shorter * 100 >= longer * 80 && (key.contains(old.key) || old.key.contains(key)) {
+        return shorter * 100 / longer
+    }
+    if shorter >= 6 && longer <= shorter + 2 && std.text.damerau_levenshtein(key, old.key, 2) is .Some(distance) {
+        return (longer - distance) * 100 / longer
+    }
+    0
+}
+
+priv fn closest_title(name: str, titles: Vec<ImportTitle>, exact: Map<str, u64>) -> MatchKind {
+    let key = import_key(name)
+    if exact.lookup(key) is .Some(i) {
+        return .ExactDuplicate { existing_id: titles[i].id, existing_name: titles[i].name.clone() }
+    }
+    let length = key.char_count()
+    let best: u64 = 0
+    let result = MatchKind.New
+    for old in titles {
+        let score = similarity(key, length, old)
+        if score > best {
+            result = .SimilarExisting { existing_id: old.id, existing_name: old.name.clone(), score_pct: score }
+            best = score
+        }
+    }
+    result
+}
+
+priv fn import_preview(existing: Vec<(i64, str)>, entries: Vec<SimpleImportEntry>) -> Vec<SimpleImportPreview> {
+    let titles: Vec<ImportTitle> = []
+    let exact: Map<str, u64> = []
+    for (id, name) in existing {
+        let key = import_key(name)
+        let length = key.char_count()
+        if exact.contains(key) { continue }
+        exact.insert(key.clone(), titles.len())
+        titles.push(ImportTitle { id, name: name.clone(), key, length })
+    }
+    [SimpleImportPreview { entry: e.clone(), kind: closest_title(e.name, titles, exact) } for e in entries]
+}
+
+priv fn preview_simple_import(existing: Vec<playcaddy.model.GameSummary>, entries: Vec<SimpleImportEntry>) -> Vec<SimpleImportPreview> {
+    import_preview([(g.id, g.name.clone()) for g in existing], entries)
+}
+
+/// Fast preview against the loaded snapshot. The write rechecks all SQLite
+/// titles, including copies suppressed by the desktop's duplicate filter.
+pub fn AppRuntime.preview_simple_list(app: AppRuntime, raw: str) -> Vec<SimpleImportPreview> {
+    preview_simple_import(app.games, parse_simple_list(raw))
+}
+
+priv fn build_enrichment_plan(created_ids: Vec<i64>) -> Vec<RefreshKind> {
+    if created_ids.is_empty() { return [] }
+    [.Metadata { scope: .Games(created_ids.clone()), mode: .MissingOnly, fields: [], providers: [] }]
+}
+
+priv fn simple_form(entry: SimpleImportEntry, options: SimpleImportOptions) -> playcaddy.model.GameForm fails { AppError } {
+    let system = if entry.platform.is_empty() { options.default_platform.trim() } else { entry.platform.clone() }
+    manual_form(ManualGameInput {
+        name: entry.name.clone(), source: if entry.source.is_empty() { options.default_source.clone() } else { entry.source.clone() },
+        platforms: if system.is_empty() { [] } else { [system] }, tags: if entry.tags.is_empty() { options.default_tags.clone() } else { entry.tags.clone() },
+    })?
+}
+
+pub struct SimpleImportOptions {
+    pub default_source: str = "Manual",
+    pub default_platform: str = "",
+    pub default_tags: Vec<str> = [],
+    pub skip_duplicates: bool = true,
+    pub auto_enrich: bool = true,
+}
+
+priv fn import_forms(previews: Vec<SimpleImportPreview>, options: SimpleImportOptions, mut report: SimpleImportReport)
+    -> Vec<playcaddy.model.GameForm> fails { AppError } {
+    let forms: Vec<playcaddy.model.GameForm> = []
+    for preview in previews {
+        if options.skip_duplicates && preview.kind is .ExactDuplicate { .. } {
+            report.skipped_duplicates += 1
+            continue
+        }
+        if preview.kind is .SimilarExisting { .. } { report.similar_matches.push(preview.clone()) }
+        forms.push(simple_form(preview.entry, options)?)
+    }
+    forms
+}
+
+/// Return requests only after commit. A missing provider or queue failure must
+/// never look like an import failure and prompt the caller to insert twice.
+pub fn AppRuntime.import_simple_list(mut app: AppRuntime, raw: str, options: SimpleImportOptions = SimpleImportOptions {}) -> SimpleImportReport
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let report = SimpleImportReport {}
+    let entries = parse_import(raw, mut report)?
+    if entries.is_empty() { return report }
+    {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        db.with_transaction({ mut tx: playcaddy.db.Database =>
+            let titles = playcaddy.db.library_titles(mut tx)?
+            let forms = import_forms(import_preview(titles, entries), options, mut report)?
+            for form in forms {
+                report.created_ids.push(playcaddy.db.insert_manual_game(mut tx, form)?)
+            }
+        }) catch { AppError.InvalidAction => fail AppError.InvalidAction, _ => fail AppError.Database }
+    }
+    if !report.created_ids.is_empty() { reload_library(mut app) }
+    if options.auto_enrich { report.enrichment = build_enrichment_plan(report.created_ids) }
+    report
+}
+
+@derive(Copy, Eq)
+pub enum ExportFormat { Csv, Json, Markdown }
+
+pub enum ExportScope { All, Ids(Vec<i64>) }
+
+@derive(Copy)
+pub struct ExportOptions { pub include_hidden: bool = false, pub include_paths: bool = false }
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b)
+}
+
+priv fn has_drive_path(text: str) -> bool {
+    let n = text.len()
+    if n < 3 { return false }
+    for i in 0..n - 2 {
+        if std.text.is_ascii_alpha(text.byte(i)) && text.byte(i + 1) == ':' && text.byte(i + 2) is '/' | '\\' {
+            if i == 0 || !is_ascii_alnum(text.byte(i - 1)) { return true }
+        }
+    }
+    false
+}
+
+// Free text may have been imported from another database. Never interpret it
+// as markup or as a source of paths or authorization parameters.
+priv fn public_text(text: str) -> str {
+    let trimmed = text.trim()
+    let small = trimmed.ascii_lower_str().replace("\\", "/")
+    if has_drive_path(trimmed) || small.starts_with("/") || trimmed.contains("\\\\")
+        || small.contains(" //") || small.contains("\t//") || small.contains("\n//")
+        || small.contains("\r//") || small.contains("://") {
+        return "[redacted]"
+    }
+    for key in ["password=", "token=", "api_key=", "apikey=", "secret=", "authorization:"] {
+        if small.contains(key) { return "[redacted]" }
+    }
+    if small.contains("/") {
+        for part in small.split("/") {
+            if part is "users" | "home" | "documents and settings" { return "[redacted]" }
+        }
+    }
+    text.clone()
+}
+
+priv fn public_directory(path: str) -> str {
+    if path.is_empty() || (try launch_path(path, true)).is_err() { return "" }
+    for part in path.replace("/", "\\").lower().split("\\") {
+        if part is "users" | "home" | "documents and settings" || part.contains("~") || part.contains("=") { return "" }
+    }
+    path.clone()
+}
+
+priv fn export_copy(row: playcaddy.db.ExportRow, include_paths: bool) -> playcaddy.db.ExportRow {
+    playcaddy.db.ExportRow {
+        name: row.name.clone(), source: public_text(row.source), last_activity: public_text(row.last_activity),
+        completion_status: public_text(row.completion_status), release_date: public_text(row.release_date),
+        platforms: [public_text(n) for n in row.platforms], genres: [public_text(n) for n in row.genres],
+        tags: [public_text(n) for n in row.tags], developers: [public_text(n) for n in row.developers],
+        publishers: [public_text(n) for n in row.publishers], install_directory: if include_paths { public_directory(row.install_directory) } else { "" },
+        ..row
+    }
+}
+
+priv fn csv_text(value: str) -> str {
+    let prefix = ""
+    for c in value.chars() {
+        if c is '=' | '+' | '-' | '@' | '\t' | '\r' | '\n' {
+            prefix = "'"
+            break
+        }
+        if c > 32 && c != 0xfeff && !std.text.is_whitespace(c) { break }
+    }
+    "\"$prefix${value.replace("\"", "\"\"")}\""
+}
+
+priv fn markdown_text(value: str) -> str {
+    let out = ""
+    for c in value.replace("\r\n", "\n").chars() {
+        match c {
+            '\r' | '\n' => out.push("<br>"),
+            '<' => out.push("&lt;"),
+            '>' => out.push("&gt;"),
+            '&' => out.push("&amp;"),
+            '\\' | '|' | '[' | ']' | '*' | '_' | '`' | '~' => {
+                out.push("\\")
+                out.push_char(c)
+            }
+            _ => out.push_char(c),
+        }
+    }
+    out
+}
+
+priv fn export_number(value: Option<i64>) -> str {
+    if value is .Some(n) { "$n" } else { "" }
+}
+
+priv fn export_cells(r: playcaddy.db.ExportRow, escape: fn(str) -> str, include_paths: bool) -> Vec<str> {
+    let cells: Vec<str> = [
+        "${r.id}", escape(r.name), escape(r.source), escape(std.text.join(r.platforms, ", ")),
+        "${r.installed}", "${r.favorite}", "${r.hidden}", "${r.playtime_s}", escape(r.last_activity),
+        export_number(r.critic_score), export_number(r.community_score), export_number(r.user_score),
+        export_number(r.hltb_main_s), export_number(r.hltb_extra_s), export_number(r.hltb_complete_s),
+        "${r.achievements_unlocked}", "${r.achievements_total}", escape(r.completion_status),
+        escape(std.text.join(r.genres, ", ")), escape(std.text.join(r.tags, ", ")),
+        escape(std.text.join(r.developers, ", ")), escape(std.text.join(r.publishers, ", ")), escape(r.release_date),
+    ]
+    if include_paths { cells.push(escape(r.install_directory)) }
+    cells
+}
+
+priv fn render_library_export(rows: Vec<playcaddy.db.ExportRow>, format: ExportFormat, scope: ExportScope = .All,
+    options: ExportOptions = ExportOptions {}) -> str {
+    let include_paths = options.include_paths
+    let wanted: Set<i64> = []
+    if scope is .Ids(ids) {
+        for id in ids { let _ = wanted.insert(id) }
+    }
+    let selected: Vec<playcaddy.db.ExportRow> = []
+    for row in rows {
+        if !options.include_hidden && row.hidden { continue }
+        if scope is .Ids(_) && !wanted.contains(row.id) { continue }
+        selected.push(export_copy(row, include_paths))
+    }
+    selected.sort_by { a, b => a.id.cmp(b.id) }
+    if format == .Json { return std.json.encode(selected) }
+    let headers: Vec<str> = ["id", "name", "source", "platforms", "installed", "favorite", "hidden", "playtime_s", "last_activity",
+        "critic_score", "community_score", "user_score", "hltb_main_s", "hltb_extra_s", "hltb_complete_s", "achievements_unlocked",
+        "achievements_total", "completion_status", "genres", "tags", "developers", "publishers", "release_date"]
+    if include_paths { headers.push("install_directory") }
+    if format == .Csv {
+        let csv = "${std.text.join(headers, ",")}\r\n"
+        for r in selected { csv.push("${std.text.join(export_cells(r, csv_text, include_paths), ",")}\r\n") }
+        return csv
+    }
+    let count = if selected.len() == 1 { "1 game" } else { "${selected.len()} games" }
+    let table = "# PlayCaddy — $count\n\n| ${std.text.join(headers, " | ")} |\n"
+    table.push("| ${std.text.join(["---" for _ in headers], " | ")} |\n")
+    for r in selected { table.push("| ${std.text.join(export_cells(r, markdown_text, include_paths), " | ")} |\n") }
+    table
+}
+
+pub fn AppRuntime.export_library(app: AppRuntime, format: ExportFormat, scope: ExportScope = .All,
+    options: ExportOptions = ExportOptions {}) -> str needs { std.sys.Fs } fails { AppError } {
+    let db = playcaddy.db.Database.open_readonly(std.path.join(app.root, "playcaddy.sqlite")) catch { _ => fail AppError.Database }
+    defer playcaddy.db.Database.close(move db)
+    let rows = playcaddy.db.library_export_rows(mut db, options.include_paths) catch { _ => fail AppError.Database }
+    render_library_export(rows, format, scope, options)
+}
+
+priv fn with_export_target(dest: str, format: ExportFormat, directory: str -> bool, publish: str -> () fails E)
+    fails { AppError, E } {
+    if dest.is_empty() || has_control(dest) || dest.len() > 32767 { fail AppError.InvalidAction }
+    let path = dest.replace("\\", "/")
+    let start: u64 = 0
+    if drive_absolute(path) { start = 3 }
+    else if !std.os.windows() && dest.starts_with("/") { start = 1 }
+    if !std.os.windows() && (dest.contains("\\") || start == 3) { fail AppError.InvalidAction }
+    let parts = path[start..].clone().split("/")
+    if parts.is_empty() { fail AppError.InvalidAction }
+    let parent = path[..start].clone()
+    for i in 0..parts.len() {
+        if !local_component(parts[i]) { fail AppError.InvalidAction }
+        if i + 1 == parts.len() { break }
+        parent = std.path.join(parent, parts[i])
+        if !directory(parent) { fail AppError.InvalidAction }
+    }
+    let leaf = parts[parts.len() - 1].ascii_lower_str()
+    let suffix = match format { .Csv => ".csv", .Json => ".json", .Markdown => ".md" }
+    if !leaf.ends_with(suffix) || leaf == "flow.json" { fail AppError.InvalidAction }
+    publish(dest)?
+}
+
+/// The filesystem primitive creates an exclusive temporary sibling and renames
+/// it over the destination. A predictable .tmp could already be a hard link.
+pub fn AppRuntime.export_library_to_file(app: AppRuntime, dest: str, format: ExportFormat, scope: ExportScope = .All,
+    options: ExportOptions = ExportOptions {}) needs { std.sys.Fs } fails { AppError } {
+    with_export_target(dest, format, { dir => real_folder(dir) }, { path =>
+        let text = app.export_library(format, scope, options)?
+        std.sys.Fs.write_atomic(path, text) catch { _ => fail AppError.Projection }
+    })?
+}

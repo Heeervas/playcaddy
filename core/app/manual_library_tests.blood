@@ -1,0 +1,224 @@
+namespace playcaddy.app
+
+priv fn manual_title(id: i64, name: str) -> playcaddy.model.GameSummary {
+    playcaddy.model.GameSummary { id, name: name.clone(), legacy_guid: "", sorting_name: "", primary_source: "",
+        is_installed: false, is_favorite: false, is_hidden: false, effective_playtime_s: 0, last_activity: "", cover_path: "",
+        hltb_main_s: .None, hltb_extra_s: .None, hltb_completionist_s: .None }
+}
+
+test "manual_library: name bounds are characters, terms trim, installed follows the action" {
+    let name = "á".repeat(256)
+    let bare = manual_form(ManualGameInput { name: " $name ", source: " " })?
+    assert bare.name == name && bare.names("source") == ["Manual"] && !bare.is_installed && bare.actions.is_empty()
+    for invalid in ["   ", "x$name", "bad\nname"] {
+        assert (try manual_form(ManualGameInput { name: invalid.clone() })).is_err()
+    }
+    let pc = ManualGameInput { name: " Game ", executable_path: "D:/Games/One/Game.exe", arguments: "--slot 1", favorite: true,
+        tags: [" RPG ", "rpg", ""], platforms: ["PC"], genres: ["Action"] }
+    let form = manual_form(pc)?
+    assert form.name == "Game" && form.is_installed && form.is_favorite && form.names("tag") == ["RPG"]
+    assert form.actions[0].working_dir == r"D:\Games\One" && form.actions[0].arguments == "--slot 1"
+    pc.install_directory = r"D:\Games"
+    assert manual_form(pc)?.actions[0].working_dir == pc.install_directory
+    pc.working_dir = r"D:\Work"
+    assert manual_form(pc)?.actions[0].working_dir == pc.working_dir
+    assert manual_form(ManualGameInput { name: "Folder", install_directory: pc.install_directory.clone() })?.is_installed
+}
+
+test "manual_library: reject interpreter aliases and unsafe Windows components for both programs" {
+    let bad: Vec<str> = [r"\\share\x.exe", "//share/x.exe", r"\\?\D:\Game.exe", r"\\.\Game.exe", "D:/../Game.exe", "D:/dev/game.cmd",
+        "D:/NUL/Game.exe", "D:/CON.exe", "D:/PRN.exe", "D:/AUX.txt/game.exe", "D:/COM9.exe", "D:/lpt1.exe", "D:/Com².exe",
+        "D:/X. /G.exe", "D:/Game.exe.", "D:/a//game.exe", "D:/x.EXE ", "D:/x.exe:evil.exe", "D:/x\n.exe", "D:/x\".exe", "D:/x${std.text.from_scalar(127)}.exe", "cmd", "D:/POWERS~1.exe"]
+    for stem in ["Cmd", "PowerShell", "pwsh", "wscript", "cscript", "mshta", "bash", "sh", "wsl", "rundll32", "regsvr32", "msiexec",
+        "python", "python3", "node", "java", "command", "wt", "msbuild", "javaw", "perl", "ruby", "deno"] {
+        bad.push("C:/Tools/$stem.exe")
+    }
+    for program in bad {
+        assert (try manual_form(ManualGameInput { name: "A", executable_path: program.clone() })).is_err()
+        assert (try manual_form(ManualGameInput { name: "B", emulator_path: program.clone(), rom_path: "D:/A.iso" })).is_err()
+    }
+    let input = ManualGameInput { name: "A", executable_path: "D:/A.exe", arguments: "x & bad" }
+    assert (try manual_form(input)).is_err()
+    input.arguments = ""
+    input.working_dir = "D:/aux"
+    assert (try manual_form(input)).is_err()
+}
+
+test "manual_library: ROM placeholders expand once as one quoted argument" {
+    let input = ManualGameInput { name: "Orbit", emulator_path: r"C:\Emulators\Player.exe", rom_path: r"D:\Games\Two Words.iso" }
+    for template in ["-f *", "-f {ImagePath}", "-f \"*\""] {
+        input.emulator_args_template = template.clone()
+        let form = manual_form(input)?
+        let action = form.actions[0]
+        assert action.kind == "File" && action.is_play && form.is_installed && form.roms[0].target == input.rom_path
+        assert action.arguments == "-f \"${input.rom_path}\"" && action.working_dir == r"C:\Emulators"
+        assert playcaddy.launch.parse_safe_arguments(action.arguments)? == ["-f", input.rom_path.clone()]
+    }
+    for template in ["-f", "* *", "--bad*", "--bad\n*", "-x\" *", "* & bad"] {
+        input.emulator_args_template = template.clone()
+        assert (try manual_form(input)).is_err()
+    }
+    input.emulator_args_template = ""
+    assert manual_form(input)?.actions[0].arguments == "\"${input.rom_path}\""
+    input.rom_path = r"D:\ROMs\Sonic & Knuckles.md"
+    input.emulator_args_template = "-f *"
+    let ampersand = manual_form(input)?.actions[0].arguments
+    assert ampersand == "-f \"${input.rom_path}\"" && playcaddy.launch.parse_safe_arguments(ampersand)? == ["-f", input.rom_path.clone()]
+    for path in ["", "D:/CON.bin", "D:/A\"B", "D:/A\nB", "//share/x", "D:/..", "D:/bad{InstallDir}.iso"] {
+        input.rom_path = path.clone()
+        assert (try manual_form(input)).is_err()
+    }
+}
+
+test "manual_library: paste strips markers, keeps first spelling, records bad lines and applies defaults" {
+    let raw = "\n # heading\r\n // skip\n 1. Hades II | PC | Store | a, b, A\r\n2) HADES™  II\n- C\n* C++\n• ÁREA®\nárea\n| missing\nA|B|C|D|E"
+    let report = SimpleImportReport {}
+    let rows = parse_import(raw, mut report)?
+    assert [r.name.clone() for r in rows] == ["Hades II", "C", "C++", "ÁREA®"]
+    assert report.invalid_lines == [10, 11] && report.skipped_duplicates == 2
+    let options = SimpleImportOptions { default_source: "Other", default_platform: "Default", default_tags: ["z"] }
+    let first = simple_form(rows[0], options)?
+    assert first.names("source") == ["Store"] && first.names("platform") == ["PC"] && first.names("tag") == ["a", "b"]
+    let second = simple_form(rows[1], options)?
+    assert second.names("source") == ["Other"] && second.names("platform") == ["Default"] && second.names("tag") == ["z"]
+}
+
+test "manual_library: oversized pastes never import a partial batch" {
+    let raw = std.text.join(["Title $i" for i in 0..500], "\n")
+    assert parse_simple_list("$raw\n").len() == 500
+    assert parse_simple_list("$raw\nextra").is_empty()
+    let limit = "Title\n#${"x".repeat(65_529)}"
+    assert parse_simple_list(limit).len() == 1
+    assert parse_simple_list("${limit}x").is_empty()
+}
+
+test "manual_library: exact outranks fuzzy, nearby and unrelated titles, punctuation is significant" {
+    let library: Vec<playcaddy.model.GameSummary> = [manual_title(1, "Hades III"), manual_title(2, "HADES®  II"), manual_title(3, "C"), manual_title(4, "Portal 2")]
+    let rows = preview_simple_import(library, parse_simple_list("Hades II™\nPortel 2\nOther Game\nC++\nPortal 2 X"))
+    assert rows[0].kind is .ExactDuplicate { existing_id: 2, existing_name: "HADES®  II" }
+    assert rows[1].kind is .SimilarExisting { existing_id: 4, existing_name: "Portal 2", score_pct } && score_pct >= 85
+    assert rows[2].kind is .New && rows[3].kind is .New
+    assert rows[4].kind is .SimilarExisting { existing_id: 4, score_pct: 80, .. }
+}
+
+test "manual_library: exact duplicates are optional, fuzzy matches are reported but never merged" {
+    let entries = parse_simple_list("Portal 2\nPortal 3\nUnrelated")
+    let previews = preview_simple_import([manual_title(5, "Portal 2")], entries)
+    let report = SimpleImportReport {}
+    let forms = import_forms(previews, SimpleImportOptions {}, mut report)?
+    assert [f.name.clone() for f in forms] == ["Portal 3", "Unrelated"]
+    assert report.skipped_duplicates == 1 && report.similar_matches.len() == 1
+    assert report.similar_matches[0].entry.line == 2
+    let all = SimpleImportReport {}
+    assert import_forms(previews, SimpleImportOptions { skip_duplicates: false }, mut all)?.len() == 3
+    assert all.skipped_duplicates == 0
+}
+
+test "manual_library: only committed ids request missing metadata and art" {
+    assert build_enrichment_plan([]).is_empty()
+    let plan = build_enrichment_plan([42, 17])
+    assert plan.len() == 1
+    let .Metadata { scope, mode, fields, providers } = plan[0] else { fail NotFound {} }
+    assert scope is .Games(ids) && ids == [42, 17]
+    assert mode == .MissingOnly && fields.is_empty() && providers.is_empty()
+    assert requested(plan[0]).roles.contains("cover") && requested(plan[0]).fields.contains("genres")
+}
+
+priv fn rich_export() -> playcaddy.db.ExportRow {
+    playcaddy.db.ExportRow { id: 8, name: "One, \"Two\"\nThree", source: "Store", platforms: ["PC", "Console"], installed: true,
+        favorite: true, playtime_s: 12345, last_activity: "2025-01-02", critic_score: .Some(0), community_score: .Some(94), user_score: .Some(80),
+        hltb_main_s: .Some(1200), hltb_extra_s: .Some(2400), hltb_complete_s: .Some(3600), achievements_unlocked: 2, achievements_total: 3,
+        completion_status: "Playing", genres: ["Action"], tags: ["A", "B"], developers: ["Studio"], publishers: ["Press"],
+        release_date: "2020", install_directory: r"D:\Games\One" }
+}
+
+test "manual_library: RFC CSV escapes multiline text and neutralizes spreadsheet formulas only in text" {
+    let row = rich_export()
+    let csv = render_library_export([row.clone()], .Csv)
+    assert csv.contains("\r\n8,\"One, \"\"Two\"\"\nThree\",\"Store\",\"PC, Console\",true,true,false,12345,")
+    assert csv.contains(",0,94,80,1200,2400,3600,2,3,") && csv.ends_with("\"2020\"\r\n") && !csv.contains("install_directory")
+    for value in ["=cmd", "+1", "-1", "@SUM", "\t=1", "\r=2", "   @SUM", "  \ttext", "${std.text.from_scalar(0xfeff)}=1"] {
+        row.name = value.clone()
+        assert render_library_export([row.clone()], .Csv).contains("\r\n8,\"'$value\",")
+    }
+}
+
+test "manual_library: JSON is structured, deterministic, scoped and opt-in for paths and hidden rows" {
+    let rows: Vec<playcaddy.db.ExportRow> = [rich_export(), playcaddy.db.ExportRow { id: 4, name: "Secret", hidden: true }, playcaddy.db.ExportRow { id: 1, name: "First" }]
+    let json = render_library_export(rows, .Json)
+    assert !json.contains("Secret") && !json.contains("install_directory") && !json.contains("Games")
+    let parsed = std.json.decode<Vec<playcaddy.db.ExportRow>>(json)?
+    assert parsed.len() == 2 && parsed[0].id == 1 && parsed[1].tags == ["A", "B"]
+    assert parsed[1].critic_score == .Some(0) && parsed[1].hltb_complete_s == .Some(3600) && parsed[1].achievements_total == 3
+    assert render_library_export(rows, .Json, .Ids([])) == "[]"
+    assert render_library_export(rows, .Json, .Ids([4])) == "[]"
+    let scoped = render_library_export(rows, .Json, .Ids([8, 4, 8]), ExportOptions { include_hidden: true, include_paths: true })
+    assert scoped.contains("Secret") && scoped.contains("install_directory") && !scoped.contains("First")
+    assert std.json.decode<Vec<playcaddy.db.ExportRow>>(scoped)?.len() == 2
+}
+
+test "manual_library: opting in to folders still excludes private locations and credential-like text" {
+    let row = rich_export()
+    row.install_directory = r"D:\Documents and Settings\Profile\Games"
+    row.developers = ["Authorization: Bearer placeholder"]
+    row.publishers = ["D:/Private/Game"]
+    for format in [ExportFormat.Csv, ExportFormat.Json, ExportFormat.Markdown] {
+        let output = render_library_export([row.clone()], format, .All, ExportOptions { include_paths: true })
+        assert !output.contains("Profile") && !output.contains("placeholder") && !output.contains("Private")
+        assert output.contains("redacted")
+    }
+    for title in [".hack//G.U. Last Recode", "The Bearer & The Last Flame"] {
+        let kept = rich_export()
+        kept.name = title.clone()
+        kept.tags = [".hack//G.U."]
+        for format in [ExportFormat.Csv, ExportFormat.Json, ExportFormat.Markdown] {
+            let output = render_library_export([kept.clone()], format)
+            assert !output.contains("[redacted]")
+            assert output.contains(".hack//G.U.")
+            if format == .Markdown { assert output.contains(markdown_text(title)) } else { assert output.contains(title) }
+        }
+    }
+    for leak in [r"backup \\nas\private\roms", "see https://host/private", "from file://nas/share", "copy //nas/private",
+        "1.https://host/private", "-https://host/private", "copy\n//nas/private"] {
+        let tagged = rich_export()
+        tagged.tags = [leak.clone()]
+        for format in [ExportFormat.Csv, ExportFormat.Json, ExportFormat.Markdown] {
+            let output = render_library_export([tagged.clone()], format)
+            assert !output.contains("private") && !output.contains("nas")
+            assert output.contains("redacted")
+        }
+    }
+}
+
+test "manual_library: Markdown escapes markup and keeps one physical row per game" {
+    let row = rich_export()
+    row.name = "A|B\r\n[link]<img>"
+    row.tags = ["token=private", "D:/Private/Game"]
+    let table = render_library_export([row], .Markdown)
+    assert table.starts_with("# PlayCaddy — 1 game") && table.contains("A\\|B<br>\\[link\\]&lt;img&gt;")
+    assert !table.contains("private") && !table.contains("Private") && !table.contains("Games")
+}
+
+test "manual_library: atomic MemFs replacement leaves no temporary files and rejects unsafe destinations" {
+    let fs = std.r#test.MemFs.new()
+    fs.make_dir_all("export")?
+    let dest = "export/list.csv"
+    fs.write(dest, std.bytes.of_str("old"))?
+    let text = render_library_export([rich_export()], .Csv)
+    // The VM's value-based MemFs exposes the two steps of Fs.write_atomic separately.
+    let dirs = fs.clone()
+    with_export_target(dest, .Csv, { dir => (try dirs.stat(dir)) is .Ok(info) && info.kind == .Dir }, { path =>
+        fs.write("$path.tmp", std.bytes.of_str(text))?
+        assert fs.read_text(path)? == "old"
+        fs.rename("$path.tmp", path)?
+    })?
+    assert fs.read_text(dest)? == text && fs.list("export")?.len() == 1
+    for path in ["", "export/../list.csv", "export/lpt1.csv", "export/CON.csv", "//share/list.csv", "export/x\n.csv",
+        "export/x:stream.csv", "missing/list.csv", "export/playcaddy.sqlite", "export/aux/list.csv"] {
+        let called = false
+        let result = try with_export_target(path, .Csv, { dir => (try dirs.stat(dir)) is .Ok(info) && info.kind == .Dir },
+            { _ => called = true })
+        assert !called && result.err() == .Some(.InvalidAction)
+    }
+    assert fs.read_text(dest)? == text
+}
