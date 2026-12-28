@@ -40,7 +40,7 @@ local function refresh(p)
         if found.game_id ~= tonumber(id) then
             caddy.stop('MobyGames ha contestado con otro juego')
         end
-        caddy.metadata.check_title(game, found.title)
+        caddy.metadata.check_title(game, rows[1])
     else
         found = caddy.metadata.choose(game, rows).item
     end

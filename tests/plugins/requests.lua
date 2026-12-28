@@ -115,33 +115,93 @@ test('between an edition and the game itself it takes the one with his title', f
     same(press('x').id, nil, 'two that could be are not clear')
 end)
 
-test('what it remembers belongs to a game and not to its number', function()
-    library({ id = 7, name = 'Faro', sources = json_array({ { plugin_id = 'steam-library', store_game_id = '1' } }) })
-    local seen
-    local function look(again)
-        work = function(request)
-            if not again then
-                caddy.remember(request.game, 'note', 'mine')
+test('a sign that tells two games apart counts, and no other', function()
+    local key = caddy.metadata.title_key
+    for _, names in ipairs({
+        { 'N', 'N+', 'N++', 'N++ 2' }, { 'Cave Story', 'Cave Story+' }, { 'Toki Tori 2', 'Toki Tori 2+' },
+        { "Tony Hawk's Pro Skater 1 + 2", "Tony Hawk's Pro Skater 12", "Tony Hawk's Pro Skater 1", "Tony Hawk's Pro Skater 2" },
+        { 'KINGDOM HEARTS HD 1.5 + 2.5 ReMIX', 'KINGDOM HEARTS HD 15 + 25 ReMIX', 'KINGDOM HEARTS HD 1.5 ReMIX' },
+        { 'Tron 2.0', 'Tron 20' }, { 'Kingdom Hearts 358/2 Days', 'Kingdom Hearts 3582 Days' }, { 'Faro 1–2', 'Faro 12' },
+        { 'DOOM + DOOM II', 'DOOM II' },
+    }) do
+        for a = 1, #names do
+            for b = a + 1, #names do
+                same(key(names[a]) ~= key(names[b]), true, names[a] .. ' and ' .. names[b])
+                library({ id = 7, name = names[a] .. ' Deluxe Edition' })
+                work = function(request)
+                    return { ok = caddy.metadata.check_title(request.game, names[b]) == nil }
+                end
+                same(press('x').ok, false, names[a] .. ' and ' .. names[b])
             end
-            seen = caddy.recall(request.game, 'note')
-            return { ok = true }
         end
-        press('x')
-        return seen
     end
-    same(look(), 'mine')
-    row.name, row.sources[2] = 'Faro 2', { plugin_id = 'gog-library', store_game_id = '9' }
-    same(look(true), 'mine', 'another name, and one more store')
-    row.sources = json_array({ row.sources[2] })
-    same(look(true), nil, 'none of the copies it had')
-    row.sources = nil
-    same(look(true), nil, 'another name')
-    same(look(), 'mine')
-    row.release_date = '2021-01-01'
-    same(look(true), 'mine', 'the year came later')
-    look()
-    row.release_date = '1999'
-    same(look(true), nil, 'another year')
+    for ours, theirs in pairs({
+        ['KINGDOM HEARTS HD 1.5 +2.5 ReMIX'] = 'Kingdom Hearts HD 1.5 + 2.5 Remix', ['Warhammer 40,000: Darktide'] = 'Warhammer 40000 Darktide',
+        ['Watch_Dogs 2'] = 'Watch Dogs2', ['Split/Second'] = 'Split Second', ['STEINS;GATE'] = 'Steins Gate', ['Orcs Must Die!'] = 'Orcs Must Die',
+        ['FINAL FANTASY X/X-2 HD Remaster'] = 'Final Fantasy X | X-2 HD Remaster', ['Ratchet & Clank'] = 'Ratchet and Clank',
+        ['Assassin’s Creed Chronicles – Russia'] = "Assassin's Creed Chronicles: Russia", ['N +'] = 'N+', ['DiRT Rally® 2.0'] = 'Dirt Rally 2.0',
+    }) do
+        same(key(ours), key(theirs))
+    end
+end)
+
+test('what is found by a link is measured like what is found by its name', function()
+    local function check(game, theirs)
+        library({ id = 7, name = 'Prey', release_date = game.year, platforms = game.platforms })
+        work = function(request)
+            caddy.metadata.check_title(request.game, theirs)
+            return { ok = caddy.metadata.choose(request.game, { theirs }) == theirs }
+        end
+        return press('x').ok
+    end
+    local old, new = { name = 'Prey', dates = { '2006-07-11' } }, { name = 'Prey', dates = { '2017-05-05' }, platforms = { 'PC' } }
+    same(check({ year = '2006' }, old), true)
+    same(check({ year = '2006' }, new), false, 'another year')
+    same(check({ year = '2016-12' }, new), true, 'a year apart is still one release')
+    same(check({}, new), true, 'he does not say the year')
+    same(check({ year = '2006' }, { name = 'Prey' }), true, 'they do not say it')
+    same(check({ platforms = json_array({ 'Microsoft Xbox 360' }) }, new), false, 'another machine')
+    same(check({ year = '2017', platforms = json_array({ 'Microsoft Xbox 360', 'PC (Windows)' }) }, new), true)
+end)
+
+test('of two pauses the longer one stays', function()
+    caddy.service('Faro', 10)
+    library({ id = 7, name = 'Moonlit Harbor' })
+    on(PAGE, 'busy', 429, { retry_after_ms = 1000 })
+    ask()
+    same(press('x').retry_after_s, 10, 'its own pace is longer than what it was told')
+    same(press('x', 1).retry_after_s, 9)
+    same(#asked, 1)
+    web[1].extra.retry_after_ms = 30000
+    same(press('x', 9).retry_after_s, 30)
+end)
+
+test('a pause that cannot be kept ends with the reason of the app', function()
+    library({ id = 7, name = 'Moonlit Harbor' })
+    on(PAGE, 'busy', 429, { retry_after_ms = 40000 })
+    refused['kv.set'] = function(p)
+        return p.value.asked and 'cancelled'
+    end
+    ask()
+    local reply = press('x')
+    same({ reply.ok, reply.detail or '', reply.retry_after_s or '' }, { false, 'cancelled', '' })
+end)
+
+test('it remembers something of each game', function()
+    library({ id = 7, name = 'Faro' })
+    local seen
+    work = function(request)
+        caddy.remember(request.game, 'note', 'mine')
+        seen = { caddy.recall(request.game, 'note'), caddy.recall({ id = 8, name = 'Faro' }, 'note') }
+        return { ok = true }
+    end
+    press('x')
+    same(seen, { 'mine' })
+    row.name, row.sources = 'Faro 2', json_array({ { plugin_id = 'gog-library', store_game_id = '9' } })
+    work = function(request)
+        return { ok = caddy.recall(request.game, 'note') == 'mine' }
+    end
+    same(press('x').ok, true, 'whatever changes in it')
 end)
 
 finish_tests()

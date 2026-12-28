@@ -107,4 +107,8 @@ test('a description without a word gives way to the short one, and never replace
     same(row.description, '<p>Sail</p>')
 end)
 
+test_link(ACTION, function()
+    linked_game('Moonlit Harbor 2 Remastered')
+end, 'GOG')
+
 finish_tests()

@@ -69,5 +69,6 @@ test('leaves time between two games', function()
     same(press(ACTION, 9).ok, true)
 end)
 
+test_link(ACTION, linked_game, 'MobyGames', true)
 test_key(ACTION, linked_game, 'MobyGames')
 finish_tests()

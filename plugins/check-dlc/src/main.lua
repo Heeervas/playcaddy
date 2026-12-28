@@ -41,7 +41,7 @@ local function extras(shop, id)
         elseif record.data.steam_appid ~= tonumber(id) then
             caddy.stop('Steam ha contestado con otro juego')
         end
-        return numbers(record.data.dlc or caddy.list())
+        return numbers(record.data.dlc == nil and caddy.list() or record.data.dlc)
     end
     local product = caddy.fetch({ url = 'https://api.gog.com/products/' .. id .. '?locale=en-US' }, { dlcs = true, products = true, id = true })
         or caddy.stop('GOG ya no tiene ficha de este juego')

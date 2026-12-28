@@ -63,7 +63,7 @@ test('finds by name only the same title of the same year', function()
     library({ id = 7, name = 'Moonlit Harbor 2', release_date = '1994-01-01' })
     on('https://store.steampowered.com/api/storesearch/', '{"items":[{"type":"app","name":"Moonlit Harbor 2","id":990001}]}')
     on(DETAILS, RECORD)
-    fails(press(ACTION), 'Steam tiene un juego con ese nombre, pero de otro año')
+    fails(press(ACTION), 'Steam tiene un juego con ese nombre, pero de otro año o de otra plataforma')
     same(row.critic_score, nil)
 end)
 
@@ -147,6 +147,13 @@ test('a description without a word gives way to the short one, and never replace
     on(DETAILS, empty)
     press(ACTION)
     same(row.description, 'Two harbors.')
+    for _, code in ipairs({ '<style>p{color:red}</style>', '<SCRIPT async>if (a > 1) { go() }</SCRIPT > ', '<style>p{color:red}' }) do
+        bought()
+        web = {}
+        on(DETAILS, (empty:gsub('<p>&nbsp;<\\\\/p><br>', (code:gsub('"', '\\\\%0')))))
+        press(ACTION)
+        same(row.description, 'Two harbors.', code)
+    end
     web, row.description = {}, 'Lo de antes'
     on(DETAILS, (empty:gsub('Two harbors%.', ' ')))
     press(ACTION)
@@ -173,5 +180,10 @@ test('what could not be read again is not told as saved', function()
     end
     same(press(ACTION).ok, false)
 end)
+
+test_link(ACTION, function()
+    bought()
+    row.sources, row.links = nil, json_array({ { name = 'Steam', url = 'https://store.steampowered.com/app/990001/x' } })
+end, 'Steam')
 
 finish_tests()

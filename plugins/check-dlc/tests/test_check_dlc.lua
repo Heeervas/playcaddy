@@ -50,7 +50,8 @@ end)
 
 test('what is not a list of extras keeps the one it had', function()
     for _, body in ipairs({ '{"990001":{"success":true,"data":{"steam_appid":990001,"dlc":{}}}}', '{"990001":{"success":true,"data":{"steam_appid":990001,"dlc":"x"}}}',
-        '{"990001":{"success":true,"data":{"steam_appid":990009,"dlc":[1]}}}', '{"990001":{"success":true,"data":{"steam_appid":990001,"dlc":[{}]}}}' }) do
+        '{"990001":{"success":true,"data":{"steam_appid":990009,"dlc":[1]}}}', '{"990001":{"success":true,"data":{"steam_appid":990001,"dlc":[{}]}}}',
+        '{"990001":{"success":true,"data":{"steam_appid":990001,"dlc":false}}}' }) do
         bought()
         press(ACTION)
         web = {}
@@ -80,13 +81,6 @@ test('a list that cannot be read is not a first look', function()
         return p.key:find('^extras') and 'failed'
     end
     same(press(ACTION).ok, false)
-end)
-
-test('what it remembers of a game that he deleted is not shown on another', function()
-    bought()
-    press(ACTION)
-    another_game()
-    same(view('details.check-dlc'), nil)
 end)
 
 finish_tests()

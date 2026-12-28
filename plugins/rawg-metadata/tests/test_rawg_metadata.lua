@@ -72,5 +72,6 @@ test('a new address that leads to another game changes nothing', function()
     same(press(ACTION).ok, true)
 end)
 
+test_link(ACTION, linked_game, 'RAWG', true)
 test_key(ACTION, linked_game, 'RAWG')
 finish_tests()

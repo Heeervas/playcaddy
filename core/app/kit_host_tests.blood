@@ -1,0 +1,106 @@
+/// What section 5 of docs/contracts/plugin-v1.md promises, with the app's own two ends: the runner here and, instead of
+/// a script, the loop that the child runs, with the kit and a plugin in it.
+namespace playcaddy.app
+
+/// Without the process: after each message the child starts again with everything it was told, and it says one line for each.
+priv struct KitChild { source: str, told: str = "", said: str = "", lines: u64 = 0, started: u64 = 0 }
+
+priv fn child_says(plugin: playcaddy.model.PluginManifest, source: str, told: str, line: u64) -> str needs { std.sys.Clock } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(told)
+        // It ends for want of an answer to its last call.
+        let _: Option<()> = try playcaddy.plugins.run_plugin_host(plugin, source)
+        let lines = (std.sys.Stdio.Capture.stdout_text() ?? "").lines()
+        if line <= lines.len() { "${lines[line - 1]}\n" } else { "" }
+    }
+}
+
+priv layer KitChildren(child: view Mutex<KitChild>, plugin: view playcaddy.model.PluginManifest): PluginChildren needs { std.sys.Clock } {
+    fn start(_plugin: playcaddy.model.PluginManifest, _dir: str) -> u64 {
+        child.with { c =>
+            c.started += 1
+            c.told = ""
+            c.lines = 0
+            c.started
+        }
+    }
+    fn read(_child: u64, errors: bool) -> Option<Vec<u8>> {
+        if errors { return .Some([]) }
+        .Some(std.bytes.of_str(child.with { c => std.mem.take(mut c.said) }))
+    }
+    fn write(_child: u64, data: [u8]) -> u64 {
+        child.with { c =>
+            c.told.push(data.to_str() ?? "")
+            c.lines += 1
+            c.said = child_says(plugin, c.source, c.told, c.lines)
+        }
+        data.len()
+    }
+    fn ended(_child: u64) -> bool { false }
+    fn close(_child: u64) {}
+}
+
+/// Runs his action with this plugin until nothing is left to do now, and tells how the newest job is.
+priv fn run_kit(mut app: AppRuntime, source: str, web: view Mutex<WebScript>) -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, bsqlite.Error, std.NotFound } {
+    let manifest = app.plugins()?.get(0)?.clone()
+    let child = Mutex.new(KitChild { source: source.clone() })
+    defer { let _ = Mutex.into_inner(move child) }
+    let runner = PluginRunner {}
+    provide { KitChildren(child, manifest), Served(web) } { turns(mut app, mut runner, 12)? }
+    newest(app)?
+}
+
+@tag("db_native")
+test "a refusal of the app reaches a plugin of the kit as its word, and him as a sentence" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = web_profile()?
+        let web = Mutex.new(WebScript { replies: [.NoAnswer] })
+        defer { let _ = Mutex.into_inner(move web) }
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        let ended = run_kit(mut app, r#"
+            function action_invoke(raw)
+                return caddy.answer(raw, function(request)
+                    local words = {}
+                    for i, ask in ipairs({
+                        { 'games.propose', { game_id = 99, metadata = { description = 'x' } } }, { 'games.propose', { game_id = 'x' } },
+                        { 'http.request', { url = 'https://three.example/' } }, { 'http.request', { url = 'https://one.example/' } }, { 'sessions.query', { year = 2024 } },
+                    }) do
+                        local reply, word = (ask[1] == 'games.propose' and caddy.write or caddy.call)(ask[1], ask[2])
+                        words[i] = reply and 'done' or word
+                    end
+                    caddy.store('a', words)
+                    local reply, word = caddy.write('games.propose', { game_id = 99, metadata = { description = 'x' } })
+                    caddy.stop(caddy.explain(word), word)
+                end)
+            end
+            "#, web)?
+        assert stored(app, "a")? == r#"["not_found","invalid_params","host_not_allowed","offline","permission_denied"]"#
+        assert ended.0 == "Failed" && ended.1.starts_with("No se pudo hacer: lo que buscaba este complemento ya no existe")
+    }
+}
+
+@tag("db_native")
+test "a pause that a provider asks of the kit is waited for by the app, and then the job is done" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = web_profile()?
+        let web = Mutex.new(WebScript { replies: [page(429, [("retry-after", "40")], ""), page(200, [], "{\"players\":1234}")] })
+        defer { let _ = Mutex.into_inner(move web) }
+        let source = r#"
+            caddy.service('Faro', 2)
+            function action_invoke(raw)
+                return caddy.answer(raw, function(request)
+                    local game = caddy.game(request)
+                    caddy.remember(game, 'players', caddy.fetch({ url = 'https://one.example/a' }, { players = true }).players)
+                    return caddy.finish(game, 'Faro: ' .. caddy.recall(game, 'players') .. ' jugadores')
+                end)
+            end
+            "#
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        assert run_kit(mut app, source, web)?.0 == "Queued"
+        std.sys.Clock.sleep(std.time.Duration { ns: (30 * SECOND).to_i64() })
+        assert run_kit(mut app, source, web)?.0 == "Queued" && web.with({ w => w.asked.len() }) == 1
+        std.sys.Clock.sleep(std.time.Duration { ns: (10 * SECOND).to_i64() })
+        assert run_kit(mut app, source, web)? == ("Succeeded", "") && web.with({ w => w.asked.len() }) == 2
+        assert stored(app, "players:7")? == "1234"
+    }
+}

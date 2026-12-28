@@ -81,10 +81,12 @@ local function refresh(p)
     local link = caddy.linked(game, '^https?://gamesdb%.launchbox%-app%.com/games/details/(%d[%w%-]*)$')
     local id = link or caddy.metadata.choose(game, cards(caddy.fetch({ url = SITE .. 'results/' .. caddy.url_encode(game.name) }) or '')).id
     local page = caddy.fetch({ url = SITE .. 'details/' .. id }) or caddy.stop('LaunchBox ya no tiene ficha de este juego')
-    caddy.metadata.check_title(game, title_of(page), not link)
+    local title = title_of(page)
     local description, rest = overview(page)
+    local released = caddy.metadata.date(string.match(page, '<time datetime="([^"]*)"'))
+    caddy.metadata.check_title(game, { name = title, platforms = field(rest, 'Platform'), dates = { released } }, not link)
     return caddy.metadata.complete(game, {
-        description = description, release_date = caddy.metadata.date(string.match(page, '<time datetime="([^"]*)"')),
+        description = description, release_date = released,
         developers = field(rest, 'Developers'), publishers = field(rest, 'Publishers'), genres = field(rest, 'Genre'),
         links = { { name = 'LaunchBox', url = SITE .. 'details/' .. id } },
         pictures = {

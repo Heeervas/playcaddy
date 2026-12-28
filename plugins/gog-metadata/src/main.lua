@@ -60,7 +60,8 @@ local function refresh(p)
     elseif product.id ~= tonumber(id or link) then
         caddy.stop('GOG ha contestado con otro juego')
     elseif link or searched then
-        caddy.metadata.check_title(game, product.title, searched)
+        -- GOG says nothing of consoles, so a link in the copy for one is no mistake.
+        caddy.metadata.check_title(game, { name = product.title, dates = { product.release_date or item and item.releaseDate } }, searched)
     end
     -- Only the catalogue knows the studio and the genres.
     if not item and (empty(game, 'developers') or empty(game, 'publishers') or empty(game, 'genres')) then

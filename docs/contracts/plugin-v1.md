@@ -71,7 +71,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
 | `sessions.query` `{"year"}` | `{"sessions":[{"game_id","year","month","duration_s"}],"has_more":false}` |
 | `kv.get` | `{"value":...}`, `null` when nothing is stored |
 | Every write | `{"ok":true,"accepted":true}`, only after its commit. `games.propose` adds `game_id`, or `game_ids` for a list. `kv.set` adds `stored`. A `null` value deletes the key. |
-| `achievements.upsert` | Empty means unknown, and unknown never erases: an empty field keeps the stored value. Only an achievement reported locked loses its `unlocked_at`. |
+| `achievements.upsert` | Nothing he has is lost. One that is unlocked stays unlocked, with the `unlocked_at` it had; a date only fills a gap. A field that is absent, `null` or empty keeps the stored value (`name`, `description`, `unlocked_icon`, `locked_icon`, `hidden`, `rarity_percent`), and so does an achievement that the list leaves out. |
 | `duplicates.propose` | A group with 2 to 256 copies, one of them shown. With an empty `member_game_ids` it dissolves the group that this plugin made under that `group_key`, and every copy is shown again; a key it does not know, or of someone else, is a success that does nothing. |
 | `jobs.enqueue` | `{"ok":true,"accepted":true,"queued":true,"job_id"}`. At most 200 wait for one plugin. |
 | `http.request` | `{"status_code","body"}`, whatever the status. `body` is text, or a list of bytes when it is not UTF-8. `retry_after_ms` and `headers` (`retry-after`, `x-rl-*`) only when the server sent them; cookies never. Asks: `url`, `headers` (`Accept`, `Authorization`), `timeout_ms` (1 to 10 seconds), `max_response_bytes` (at most 900,000). |
@@ -106,6 +106,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
 - **Which game a store means:** the same store and the same id. The title only joins two forms of id of one store (`id_form` in `core/db/plugin_writes.blood` lists them): an imported `CONSOLE_…` and a package family, a list of trophies and a game. A game that already has another id of the same form is another game.
 - A game he removed is not added again by a sync. When a title fits several imported copies in this way, nothing is added either. Both are answered without a `game_id`.
 - **What a proposed game opens:** an `actions` entry of type `url` opens an address of a known store (`steam:`, `com.epicgames.launcher:` and the others the app itself can start). One of type `file` opens a program of his PC and needs the permission `launch.propose`.
+- **The number of a game (`id`) is never used again**, also after he removes it. A write about a game that is no longer there is `not_found`.
 - Dates in seconds count from 1950 to 2100; any other is left out.
 - A write that arrives after he cancelled the job or turned the plugin off is refused and changes nothing.
 
@@ -165,10 +166,10 @@ Its `plugin.toml` asks for `games.read`, `network`, `kv` and `jobs` and names `a
 | `caddy.write(method, params)` | The same for a write. It adds the `idempotency_key`, so the same write twice in a job happens once. Returns the answer when it says `ok`, else `nil` and the word. |
 | `caddy.load(key)` | What the plugin stored under `key`; `nil` when there is nothing, `nil` and the word when the app refuses. |
 | `caddy.store(key, value)` | Stores it; `nil` deletes it. A refusal ends the request. |
-| `caddy.remember(game, name, value)` | Stores something about a game, with the stores and the name it had. A refusal ends the request. |
-| `caddy.recall(game, name)` | What was remembered; `nil` when there is nothing or it was about another game that had the same number, `nil` and the word when the app refuses. |
+| `caddy.remember(game, name, value)` | Stores something about a game, under its number. A refusal ends the request. |
+| `caddy.recall(game, name)` | What was remembered; `nil` when there is nothing, `nil` and the word when the app refuses. |
 | `caddy.key(provider)` | The handle for the key he gave for that provider, for `auth_handle` below. Without a key the request ends and he is told where to put it. |
-| `caddy.fetch(request, keep)` | `http.request`, with 10 seconds and 900,000 bytes unless `request` says otherwise. With `keep`, a table such as `{ name = true }`, the reply is read as JSON and only members with those names are kept, at any depth: much cheaper on a large reply. Without it the body comes as text. A 404 is `nil`; no answer, another status or a reply that is not JSON ends the request. It keeps the pace given to `caddy.service`: the requests of one job go together and the next job waits for all of them. After a 429 nothing is asked until the time the server gave, or a minute. Either wait ends the request with `retry_after_s`. |
+| `caddy.fetch(request, keep)` | `http.request`, with 10 seconds and 900,000 bytes unless `request` says otherwise. With `keep`, a table such as `{ name = true }`, the reply is read as JSON and only members with those names are kept, at any depth: much cheaper on a large reply. What is skipped is not checked, so a reply that is broken only there is read all the same; of two members with one name the last one counts. Without it the body comes as text. A 404 is `nil`; no answer, another status or a reply that is not JSON ends the request. It keeps the pace given to `caddy.service`: the requests of one job go together and the next job waits for all of them. After a 429 nothing is asked until the time the server gave, or a minute, or its own pace if that is longer. Either wait ends the request with `retry_after_s`. |
 
 ### Games
 | Function | What it does |
@@ -191,9 +192,9 @@ Its `plugin.toml` asks for `games.read`, `network`, `kv` and `jobs` and names `a
 ### Completing a game's data: `caddy.metadata`
 | Function | What it does |
 | --- | --- |
-| `title_key(name)` | A title without spaces, signs, accents or capitals, to compare two of them. |
+| `title_key(name)` | A title without spaces, accents, capitals or the signs that say nothing, to compare two of them. A `+` stays ("N", "N+" and "N++" are three games) and whatever is between two figures becomes a dot ("1.5" is not "15"), so it is not for an address. |
 | `date(text)` | `2011-04-18`, `2011-04` or `2011` from the ways providers write a date, else `nil`. |
 | `on_pc(game)` | Whether the game can be one for PC. |
 | `choose(game, rows)` | The one row that is this game: the same title, or the same without the name of an edition (Standard, Deluxe, Digital Deluxe, Gold, Premium, Ultimate, Complete, Game of the Year). A number, a remaster or a remake is another game. Rows have `name` and, when known, `platforms` and `dates`. When none is, or it is not clear, the request ends. |
-| `check_title(game, name, searched)` | Ends the request when `name` is not the title of this game, by the same rule. The sentence blames the link, unless `searched` is true. A plugin asks this about the record it is going to write, not about the one that led to it. A copy that he owns in that store needs no title: its number is enough. |
+| `check_title(game, row, searched)` | Ends the request when `row` is not this game, by the same rule: the title and, when both sides say them, the platform and the year. `row` is as in `choose`; only a name will do when nothing else is known. The sentence blames the link, unless `searched` is true. A plugin asks this about the record it is going to write, not about the one that led to it. A copy that he owns in that store needs none of this: its number is enough. |
 | `complete(game, facts)` | Proposes what a provider knows and returns the answer of the request: what was saved, what stayed as he had it and what could not be done. `facts` can have `description` (a text, or several: the first with something to read is used), `release_date`, `critic_score`, `community_score`, the lists `genres`, `developers`, `publishers`, `features`, `tags` and `series`, `links`, `more_features` (added to the ones it has) and `pictures` (`cover`, `background`, `logo`: addresses). Lists and pictures only fill a gap. |

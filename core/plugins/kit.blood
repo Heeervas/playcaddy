@@ -504,8 +504,13 @@ local function fetch(request, keep)
     local spent = status == 430 or status == 431
     if status == 429 or spent or status == 503 and after > 0 then
         after = min(after > 0 and after or spent and 3600 or 60, 86400)
-        write('kv.set', { key = 'next_request', value = { at = now + after, asked = true } })
-        wait(after, ' ha pedido una pausa')
+        -- Its own pace may already ask for longer.
+        local at = max(now + after, every > 0 and turn.at or 0)
+        local kept, refusal = write('kv.set', { key = 'next_request', value = { at = at, asked = true } })
+        if not kept then
+            stop(explain(refusal, 'PlayCaddy no ha podido apuntar la pausa que pide ' .. service .. '; prueba más tarde'), refusal)
+        end
+        wait(at - now, ' ha pedido una pausa')
     elseif status == 401 or status == 403 then
         stop(request.auth_handle and service .. ' no ha aceptado la clave que hay en los ajustes'
             or service .. ' no deja que PlayCaddy le pregunte en este momento')
@@ -581,14 +586,18 @@ local function unaccent(text)
     return (gsub(text, '\195[\128-\191]', FOLD))
 end
 
--- The words of a title in small letters, without signs or accents.
+-- The words of a title in small letters, without accents or the signs that say nothing. Two signs do tell games apart:
+-- a plus ("N", "N+" and "N++"), and whatever is between two figures, which becomes a dot ("1.5" is not "15").
 local function title_words(name)
     name = gsub(gsub(unaccent(tostring(name or '')), '\226\132\162', ''), '\194[\169\174]', '')
-    name = lower((gsub(gsub(name, '\226\128[\144-\191]', ''), '&', ' and ')))
-    return (gsub(gsub(gsub(name, "'", ''), '[%s%p%c]+', ' '), '^ ?(.-) ?$', '%1'))
+    name = gsub(gsub(name, '\226\128[\144-\149]', ' '), '\226\128[\150-\191]', '')
+    name = lower((gsub(gsub(name, '&', ' and '), "'", '')))
+    name = gsub(name, '(%d),(%d%d%d)%f[%D]', '%1%2')
+    name = gsub(gsub(gsub(name, '[^%w+\128-\255]+', ' '), '^ ?(.-) ?$', '%1'), '(%d) %f[%d]', '%1.')
+    return name
 end
 
--- Letters and digits only: "Nova™: II" and "nova ii" are one title.
+-- A title to compare with another: "Nova™: II" and "nova ii" are one.
 local function title_key(name)
     return (gsub(title_words(name), ' ', ''))
 end
@@ -599,45 +608,16 @@ end
 
 -- ---- What a plugin remembers about a game ----
 
--- The number of a game that he deletes goes to another one later, so what is kept says whose it is.
-local function owner_of(game)
-    local sources = json_array()
-    for _, source in ipairs(type(game.sources) == 'table' and game.sources or {}) do
-        sources[#sources + 1] = tostring(source.plugin_id) .. ':' .. tostring(source.store_game_id)
-    end
-    return { sources = sources, name = title_key(game.name), year = year_of(game.release_date) }
-end
-
--- By a copy in a store that both have. Without copies, by the name, and the year when both know it.
-local function same_owner(a, b)
-    if #a.sources == 0 or #b.sources == 0 then
-        return a.name == b.name and (not a.year or not b.year or a.year == b.year)
-    end
-    local known = {}
-    for _, source in ipairs(a.sources) do
-        known[source] = true
-    end
-    for _, source in ipairs(b.sources) do
-        if known[source] then
-            return true
-        end
-    end
-    return false
-end
-
+-- The number of a game that he removes is never given to another.
 local function remember(game, name, value)
-    store(name .. ':' .. json_encode(game.id), { of = owner_of(game), value = value })
+    store(name .. ':' .. json_encode(game.id), value)
 end
 
 local function recall(game, name)
     if not game.id then
         return nil
     end
-    local kept, reason = load(name .. ':' .. json_encode(game.id))
-    if type(kept) == 'table' and type(kept.of) == 'table' and same_owner(kept.of, owner_of(game)) then
-        return kept.value
-    end
-    return nil, reason
+    return load(name .. ':' .. json_encode(game.id))
 end
 
 -- ---- What he sees ----
@@ -804,6 +784,11 @@ local function near(year, dates)
     return false
 end
 
+-- Whether nothing that both sides say of the machine or the year makes them two games.
+local function same_release(game, row)
+    return shares_platform(game.platforms, row.platforms) and near(year_of(game.release_date), row.dates)
+end
+
 -- Of rows that differ in the machine, the ones for the first machine that the owner lists.
 local function first_platform(game, rows)
     for _, name in ipairs(type(game.platforms) == 'table' and game.platforms or {}) do
@@ -873,7 +858,7 @@ local function choose(game, rows)
         end
     end
     for _, row in ipairs(named) do
-        if shares_platform(game.platforms, row.platforms) and near(year, row.dates) then
+        if same_release(game, row) then
             fits[#fits + 1] = row
         end
     end
@@ -890,12 +875,18 @@ local function choose(game, rows)
     stop(service .. ' tiene ' .. #fits .. ' juegos con ese nombre y no está claro cuál es el tuyo')
 end
 
--- A link in the library may be wrong, and an address may lead to another game now. `searched` when the plugin
--- found it by itself, so there is no link to blame.
-local function check_title(game, name, searched)
-    if type(name) ~= 'string' or not same_title(game.name, name) then
+-- Whether a record is of this game, however it was found: a link in the library may be wrong, and an address may lead
+-- to another game now. `theirs` is a row as in `choose`, or only the name. `searched` when the plugin found it by itself,
+-- so there is no link to blame.
+local function check_title(game, theirs, searched)
+    local row = type(theirs) == 'table' and theirs or { name = theirs }
+    local name = type(row.name) == 'string' and row.name or nil
+    if not name or not same_title(game.name, name) then
         stop((searched and service .. ' ha contestado con otro juego' or 'el enlace a ' .. service .. ' de este juego lleva a otro')
-            .. (type(name) == 'string' and ' que se llama «' .. name .. '»' or ''))
+            .. (name and ' que se llama «' .. name .. '»' or ''))
+    elseif not same_release(game, row) then
+        stop((searched and service .. ' tiene un juego con ese nombre' or 'el enlace a ' .. service .. ' de este juego lleva a uno con el mismo nombre')
+            .. ', pero de otro año o de otra plataforma')
     end
 end
 
@@ -920,11 +911,27 @@ local function address(url)
     return (gsub(gsub(gsub(lower(tostring(url)), '^https?://', ''), '^www%.', ''), '/$', ''))
 end
 
+-- A page without its scripts and styles, which the app does not show either; one that never ends takes the rest.
+local function without_code(text)
+    for _, name in ipairs({ 'script', 'style' }) do
+        local small = lower(text)
+        local open = find(small, '<' .. name, 1, true)
+        while open do
+            local close = find(small, '</' .. name, open, true)
+            local after = (close and find(small, '>', close, true) or #small) + 1
+            text, small = sub(text, 1, open - 1) .. sub(text, after), sub(small, 1, open - 1) .. sub(small, after)
+            open = find(small, '<' .. name, open, true)
+        end
+    end
+    return text
+end
+
 -- Whether there is something to read once the marks are gone.
 local function readable(text)
     if type(text) ~= 'string' then
         return false
     end
+    text = without_code(text)
     text = gsub(gsub(gsub(text, '<[^>]*>', ''), '&nbsp;', ''), '&#?%w+;', 'x')
     return find(gsub(gsub(text, '\194\160', ''), '\226\128[\128-\191]', ''), '[%w\128-\255]') ~= nil
 end
