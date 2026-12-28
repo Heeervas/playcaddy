@@ -6,6 +6,7 @@
 #include "../../shims/windows/platform/win_platform.c"
 #include <appmodel.h>
 #include <shlobj.h>
+#include <stdlib.h>
 
 #define MAX_ARGUMENTS 256
 
@@ -80,7 +81,11 @@ int32_t pc_host_read(uint64_t worker, uint32_t stream, uint8_t *buffer, size_t c
     return status;
 }
 
-/* Hands over as much as the pipe takes now, perhaps nothing. out: bytes taken, error. */
+/*
+ * Hands over as much as the pipe takes now, perhaps nothing. out: bytes taken, error.
+ * A full pipe is no failure here: with PIPE_NOWAIT, WriteFile then succeeds with 0 bytes. It fails only when the
+ * child has closed or is closing its end, and then nobody would read what is lost.
+ */
 int32_t pc_host_offer(uint64_t worker, const uint8_t *data, size_t size, uint64_t *out)
 {
     uint32_t os_error = 0;
@@ -267,6 +272,15 @@ int32_t pc_host_register_scheme(const uint8_t *scheme, const uint8_t *exe, uint6
     uint32_t os_error = 0;
     pc_status status =
         pc_register_uri_scheme((const char *)scheme, (const char *)exe, &os_error);
+    out[0] = os_error;
+    return status;
+}
+
+/* Takes away what pc_host_register_scheme wrote. PC_ERR_NOT_FOUND without it. out: error. */
+int32_t pc_host_unregister_scheme(const uint8_t *scheme, uint64_t *out)
+{
+    uint32_t os_error = 0;
+    pc_status status = pc_unregister_uri_scheme((const char *)scheme, &os_error);
     out[0] = os_error;
     return status;
 }
