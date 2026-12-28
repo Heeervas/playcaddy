@@ -1,0 +1,80 @@
+/// A game's shortcut on his desktop.
+namespace playcaddy.app
+
+/// More than this many shortcuts with one name, and something else is wrong.
+priv const SAME_NAME: u64 = 50
+
+priv fn marked_link(game: str, mark: str) -> str { "playcaddy://launch/$game?of=$mark" }
+
+/// Writes `<name>.url` on the desktop and says where. One that is there already for this game is brought up to
+/// date; any other file keeps its name, and this one gets a number.
+pub fn AppRuntime.create_shortcut(app: AppRuntime, id: i64) -> str needs { LinkHost, std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let index = game_index(app, "$id")?
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let mark = playcaddy.db.ensure_game_mark(mut db, id, "${std.time.wall_ns()}") catch { _ => fail AppError.Database }
+    let line = "URL=${marked_link("$id", mark)}\r\n"
+    let exe = LinkHost.own_exe()
+    // Windows reads this file in the PC's own alphabet; without an icon it shows the one of the links.
+    let icon = if !exe.is_empty() && exe.is_ascii() { "IconFile=$exe\r\nIconIndex=0\r\n" } else { "" }
+    let text = "[InternetShortcut]\r\n$line$icon"
+    let dir = LinkHost.desktop()?
+    let name = file_title(app.games[index].name)
+    for n in 1..SAME_NAME {
+        let path = std.path.join(dir, if n == 1 { "$name.url" } else { "$name ($n).url" })
+        if !new_file(path)? {
+            let old = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) catch { _ => continue }
+            if !(old.to_str() ?? "").contains(line) { continue }
+        }
+        std.sys.write_text(path, text) catch { _ => fail AppError.Links }
+        return path
+    }
+    fail AppError.Links
+}
+
+/// Makes an empty file there; false when something has that name.
+priv fn new_file(path: str) -> bool needs { std.sys.Fs } fails { AppError } {
+    {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => false,
+        _ => fail AppError.Links,
+    }
+}
+
+/// Names that Windows keeps for devices, whatever follows the dot.
+priv const DEVICES: [str; 24] = ["con", "prn", "aux", "nul", "conin$", "conout$", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"]
+
+/// The name as Windows takes it for a file.
+priv fn file_title(name: str) -> str {
+    let out = ""
+    for c in name.trim().chars() {
+        if out.len() > 120 { break }
+        if c < 32 || c is '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' { out.push(" ") } else { out.push_char(c) }
+    }
+    let words = std.text.join([w.clone() for w in out.split(" ") if !w.is_empty()], " ")
+    while words.ends_with(".") || words.ends_with(" ") { words = words[..words.len() - 1].clone() }
+    if words.is_empty() { return "Juego" }
+    let stem = (words.split(".")[0]).trim().clone().ascii_lower_str()
+    if DEVICES.find_index({ d => d == stem }).is_some() { "Juego $words" } else { words }
+}
+
+/// A shortcut to a game that is no longer there says so in the activity list and starts nothing.
+priv fn launch_marked(mut app: AppRuntime, game: str, mark: str) needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
+    let id = std.num.parse_i64(game) ?? 0
+    let there = app.games.any({ g => g.id == id })
+    if there {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        there = (playcaddy.db.game_mark(mut db, id) ?? .None) == .Some(mark.clone())
+    }
+    if there { return begin_game(mut app, id)? }
+    let jobs = raw_connection(app.root)?
+    defer bsqlite.Database.close(move jobs)
+    playcaddy.jobs.note(mut jobs, "note.shortcut", "Ese juego ya no está en la biblioteca. Puedes borrar su acceso directo.", std.time.wall_ns()) catch { _ => fail AppError.Jobs }
+    read_jobs(mut app, mut jobs)?
+}

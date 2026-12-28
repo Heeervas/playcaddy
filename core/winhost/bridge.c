@@ -4,6 +4,7 @@
  * its pointer as a number, and 0 is never one. Results go to `out`; the return value is a pc_status.
  */
 #include "../../shims/windows/platform/win_platform.c"
+#include <shlobj.h>
 
 #define MAX_ARGUMENTS 256
 
@@ -266,5 +267,34 @@ int32_t pc_host_register_scheme(const uint8_t *scheme, const uint8_t *exe, uint6
     pc_status status =
         pc_register_uri_scheme((const char *)scheme, (const char *)exe, &os_error);
     out[0] = os_error;
+    return status;
+}
+
+/* The user's desktop, wherever Windows keeps it. out: bytes written, error. */
+int32_t pc_host_desktop(uint8_t *output, size_t capacity, uint64_t *out)
+{
+    uint32_t os_error = 0;
+    wchar_t *wide = NULL;
+    HRESULT result = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, NULL, &wide);
+    if (FAILED(result)) {
+        CoTaskMemFree(wide);
+        out[1] = (uint32_t)result;
+        return PC_ERR_NOT_FOUND;
+    }
+    char *utf8 = NULL;
+    pc_status status = wide_to_utf8(wide, &utf8, &os_error);
+    CoTaskMemFree(wide);
+    out[1] = os_error;
+    if (status != PC_OK) {
+        return status;
+    }
+    size_t length = strlen(utf8);
+    if (length > capacity) {
+        status = PC_ERR_TOO_LARGE;
+    } else {
+        memcpy(output, utf8, length);
+        out[0] = length;
+    }
+    pc_free(utf8);
     return status;
 }
