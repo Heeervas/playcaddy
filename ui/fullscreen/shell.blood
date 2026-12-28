@@ -21,6 +21,7 @@ pub enum FullscreenIntent {
     CancelJob { job_id: i64 },
     RetryJob { job_id: i64 },
     InvokePluginAction { plugin_id: str, action_id: str, game_id: i64 },
+    OpenSettings,
     Quit,
 }
 
@@ -143,6 +144,8 @@ pub struct FullscreenShell {
     priv detail_focused_action: DetailActionKind,
     priv detail_copy_index: u64,
     priv detail_achievements_expanded: bool,
+    /// Set by the host: whether the open game has achievements to show.
+    pub detail_has_achievements: bool,
     /// Semantic identity of the selected `QuickMenu` entry (immune to dynamic menu shrinking).
     priv quick_menu_selected: QuickMenuItem,
     priv filter_row_index: u64,
@@ -214,6 +217,7 @@ pub fn FullscreenShell.new(
         detail_focused_action: .Play,
         detail_copy_index: 0u64,
         detail_achievements_expanded: false,
+        detail_has_achievements: true,
         quick_menu_selected: .SwitchToDesktop,
         filter_row_index: 0u64,
         activity_tab: .Active,
@@ -243,7 +247,7 @@ pub fn FullscreenShell.drain_intents(mut s: FullscreenShell) -> Vec<FullscreenIn
             .LaunchGame { .. } | .ResumeRunningGame { .. } | .InstallGame { .. }
             | .ToggleFavorite { .. } | .SwitchToDesktop | .PlaySfx { .. }
             | .SilenceActiveSfx | .SetOstGain { .. } | .CancelJob { .. }
-            | .RetryJob { .. } | .InvokePluginAction { .. } | .Quit => {}
+            | .RetryJob { .. } | .InvokePluginAction { .. } | .OpenSettings | .Quit => {}
         }
     }
     drained
@@ -432,6 +436,16 @@ pub fn FullscreenShell.set_game_contributions(
     }
 }
 
+/// Names the titles that are software, so Home stops offering to continue them.
+pub fn FullscreenShell.set_tools(mut s: FullscreenShell, move tools: Vec<i64>) {
+    if s.library.tools == tools { return }
+    s.library.tools = move tools
+    s.refresh_library_views()
+}
+
+/// Names the titles a store can install. Until then no uninstalled title offers it.
+pub fn FullscreenShell.set_installable(mut s: FullscreenShell, move ids: Set<i64>) { s.library.installable = move ids }
+
 /// Updates or inserts a game snapshot from the database and refreshes cached shelves, strip query,
 /// focus identity, and pending microtrailer target (delay anchored on next `tick`).
 pub fn FullscreenShell.upsert_game(mut s: FullscreenShell, move game: FullscreenGame) {
@@ -551,12 +565,47 @@ pub fn FullscreenShell.open_game_detail(mut s: FullscreenShell, game_id: i64, no
     }
     let copies = normalized_duplicate_copies(game)
     s.detail_game_id = .Some(game_id)
-    s.detail_focused_action = primary_action_kind_for(game.summary, s.playing_game_id == .Some(game_id))
+    s.detail_focused_action = s.first_action_for(game.summary)
     s.detail_copy_index = resolve_duplicate_copy_index(copies, game_id, 0u64)
     s.detail_achievements_expanded = false
     s.screen = .GameDetail
     s.relayout_for_screen()
     s.reconcile_microtrailer_at(.Some(now_ms))
+}
+
+/// The screen that an open menu or drawer lies over.
+pub fn FullscreenShell.base_screen(s: FullscreenShell) -> FullscreenScreen {
+    let below = if s.screen == .QuickMenu || s.screen == .FilterDrawer { s.overlay_return_screen } else { s.screen }
+    if below == .GameDetail && s.detail_game_id.is_none() { s.detail_return_screen } else { below }
+}
+
+/// Opens or closes the list of achievements on `GameDetail`.
+pub fn FullscreenShell.toggle_achievements(mut s: FullscreenShell) {
+    s.detail_achievements_expanded = s.screen == .GameDetail && !s.detail_achievements_expanded
+    s.emit_sfx(.Activate)
+}
+
+/// Shows exactly the games of one preset.
+pub fn FullscreenShell.apply_filter(mut s: FullscreenShell, filter: FullscreenFilter) {
+    s.cancel_microtrailer()
+    s.filter = filter.clone()
+    s.refresh_strip_query()
+    let _ = s.nav.select_index(0u64)
+    s.emit_sfx(.Activate)
+    s.reconcile_microtrailer_at(.None)
+}
+
+/// Pointer choice on the Home Hub: one card of the shelf shown, or the first of another shelf.
+pub fn FullscreenShell.point_home(mut s: FullscreenShell, shelf: u64, item: u64) {
+    if s.screen != .HomeHub || !s.accepts_input() || shelf >= s.home_shelves.len() { return }
+    s.cancel_microtrailer()
+    s.home_focus_on_hero = false
+    s.home_shelf_index = shelf
+    s.home_item_index = item
+    s.clamp_home_item_index()
+    s.capture_home_focus_identity()
+    s.ensure_home_focused_visible()
+    s.emit_sfx(.NavMove)
 }
 
 pub fn FullscreenShell.open_quick_menu(mut s: FullscreenShell) {
@@ -988,7 +1037,6 @@ priv fn FullscreenShell.move_in_quick_menu(mut s: FullscreenShell, dir: playcadd
         return
     }
     let cur_idx = resolve_quick_menu_index(items, s.quick_menu_selected)
-    let cur_item = items[cur_idx]
     match dir {
         .Up => {
             let next_idx = (cur_idx + n - 1u64) % n
@@ -1000,26 +1048,7 @@ priv fn FullscreenShell.move_in_quick_menu(mut s: FullscreenShell, dir: playcadd
             s.quick_menu_selected = items[next_idx]
             s.emit_sfx(.NavMove)
         }
-        .Left => {
-            if cur_item == .ToggleSfx {
-                let upd = s.audio.set_sfx_volume(s.audio.sfx_volume - 0.1)
-                s.apply_audio_update(upd)
-                s.emit_sfx(.NavMove)
-            } else if cur_item == .ToggleOst {
-                s.set_ost_volume(s.audio.ost_volume - 0.1)
-                s.emit_sfx(.NavMove)
-            }
-        }
-        .Right => {
-            if cur_item == .ToggleSfx {
-                let upd = s.audio.set_sfx_volume(s.audio.sfx_volume + 0.1)
-                s.apply_audio_update(upd)
-                s.emit_sfx(.NavMove)
-            } else if cur_item == .ToggleOst {
-                s.set_ost_volume(s.audio.ost_volume + 0.1)
-                s.emit_sfx(.NavMove)
-            }
-        }
+        .Left | .Right => {}
     }
 }
 
@@ -1101,6 +1130,10 @@ priv fn FullscreenShell.handle_back(mut s: FullscreenShell, now_ms: u64) {
             s.reconcile_microtrailer_at(.Some(now_ms))
         }
         .GameDetail => {
+            if s.detail_achievements_expanded {
+                s.toggle_achievements()
+                return
+            }
             s.cancel_microtrailer()
             s.detail_game_id = .None
             let dest: FullscreenScreen = if s.detail_return_screen == .HomeHub && !s.theme.layout.home_hub {
@@ -1183,8 +1216,7 @@ priv fn FullscreenShell.handle_y_button(mut s: FullscreenShell, now_ms: u64) {
             s.emit_sfx(.NavMove)
         }
         .GameDetail => {
-            s.detail_achievements_expanded = !s.detail_achievements_expanded
-            s.emit_sfx(.Activate)
+            s.toggle_achievements()
         }
         .QuickMenu => {}
     }
@@ -1266,8 +1298,7 @@ priv fn FullscreenShell.activate_detail_action(mut s: FullscreenShell, now_ms: u
         .ToggleFavorite => { s.toggle_focused_favorite() }
         .SwitchDuplicateCopy => { s.cycle_duplicate_copy(1i64, now_ms) }
         .Achievements => {
-            s.detail_achievements_expanded = !s.detail_achievements_expanded
-            s.emit_sfx(.Activate)
+            s.toggle_achievements()
         }
         .PluginAction { plugin_id, action_id } => {
             s.emit_sfx(.Activate)
@@ -1311,17 +1342,9 @@ priv fn FullscreenShell.activate_quick_menu_item(mut s: FullscreenShell, now_ms:
                 s.emit_sfx(.Activate)
             }
         }
-        .ToggleSfx => {
-            let upd = s.audio.set_sfx_enabled(!s.audio.sfx_enabled)
-            s.apply_audio_update(upd)
-            if s.audio.sfx_enabled {
-                s.emit_sfx(.Activate)
-            }
-        }
-        .ToggleOst => {
-            let upd = s.audio.set_ost_enabled(!s.audio.ost_enabled)
-            s.apply_audio_update(upd)
-            s.emit_sfx(.Activate)
+        .OpenSettings => {
+            s.handle_back(now_ms)
+            s.intents.push(.OpenSettings)
         }
         .GoHomeHub => {
             s.emit_sfx(.Activate)
@@ -1407,8 +1430,10 @@ priv fn FullscreenShell.launch_or_install(mut s: FullscreenShell, game_id: i64) 
         s.intents.push(.ResumeRunningGame { game_id: game_id })
     } else if game.summary.is_installed {
         s.intents.push(.LaunchGame { game_id: game_id })
-    } else {
+    } else if s.library.installable.contains(game_id) {
         s.intents.push(.InstallGame { game_id: game_id })
+    } else if s.screen != .GameDetail {
+        s.open_game_detail(game_id, s.last_now_ms)
     }
 }
 
@@ -1445,10 +1470,7 @@ priv fn FullscreenShell.cycle_duplicate_copy(mut s: FullscreenShell, delta: i64,
             s.detail_game_id = .Some(cand_id)
             s.detail_copy_index = resolve_duplicate_copy_index(dest_copies, cand_id, cand_idx)
             if is_primary_action_kind(s.detail_focused_action) {
-                s.detail_focused_action = primary_action_kind_for(
-                    dest_game.summary,
-                    s.playing_game_id == .Some(cand_id),
-                )
+                s.detail_focused_action = s.first_action_for(dest_game.summary)
             }
             s.reconcile_detail_focus()
             s.cancel_microtrailer()
@@ -1606,8 +1628,10 @@ pub fn FullscreenShell.game_detail_model(s: FullscreenShell) -> Option<GameDetai
     }
     let view_state = GameDetailViewState {
         is_playing: s.playing_game_id == .Some(gid),
+        is_installable: s.library.installable.contains(gid),
         active_copy_index: s.detail_copy_index,
         achievements_expanded: s.detail_achievements_expanded,
+        has_achievements: s.detail_has_achievements,
         focused_action: .Some(s.detail_focused_action.clone()),
     }
     .Some(build_game_detail(
@@ -1635,14 +1659,7 @@ pub fn FullscreenShell.quick_menu_model(s: FullscreenShell) -> QuickMenuModel {
                 if s.audio.muted { s.labels.unmute_audio.clone() } else { s.labels.mute_audio.clone() },
                 if s.audio.muted { "Muted" } else { "Active" },
             ),
-            .ToggleSfx => (
-                s.labels.sfx_toggle.clone(),
-                if s.audio.sfx_enabled { "On" } else { "Off" },
-            ),
-            .ToggleOst => (
-                s.labels.ost_toggle.clone(),
-                if s.audio.ost_enabled { "On" } else { "Off" },
-            ),
+            .OpenSettings => (s.labels.settings.clone(), ""),
             .GoHomeHub => (s.labels.home_hub.clone(), ""),
             .GoLibraryStrip => (s.labels.library.clone(), ""),
             .Quit => (s.labels.quit.clone(), ""),
@@ -1657,10 +1674,6 @@ pub fn FullscreenShell.quick_menu_model(s: FullscreenShell) -> QuickMenuModel {
         glass_opacity: s.theme.surfaces.glass_opacity,
         activity_badge: badge,
         is_muted: s.audio.muted,
-        sfx_enabled: s.audio.sfx_enabled,
-        sfx_volume: s.audio.sfx_volume,
-        ost_enabled: s.audio.ost_enabled,
-        ost_volume: s.audio.ost_volume,
     }
 }
 
@@ -1706,13 +1719,12 @@ priv fn FullscreenShell.quick_menu_items(s: FullscreenShell) -> Vec<QuickMenuIte
         .SwitchToDesktop,
         .ToggleActivityDrawer,
         .ToggleAudioMute,
-        .ToggleSfx,
-        .ToggleOst,
     ]
     if s.theme.layout.home_hub {
         out.push(.GoHomeHub)
     }
     out.push(.GoLibraryStrip)
+    out.push(.OpenSettings)
     out.push(.Quit)
     out
 }
@@ -1748,13 +1760,16 @@ priv fn resolve_quick_menu_index(items: Vec<QuickMenuItem>, selected: QuickMenuI
     0u64
 }
 
-priv fn primary_action_kind_for(summary: playcaddy.model.GameSummary, is_playing: bool) -> DetailActionKind {
-    if is_playing {
+/// Where focus starts on a game's page: its main action, or the next one when it has none.
+priv fn FullscreenShell.first_action_for(s: FullscreenShell, summary: playcaddy.model.GameSummary) -> DetailActionKind {
+    if s.playing_game_id == .Some(summary.id) {
         .ResumeRunning
     } else if summary.is_installed {
         .Play
-    } else {
+    } else if s.library.installable.contains(summary.id) {
         .Install
+    } else {
+        .ToggleFavorite
     }
 }
 
