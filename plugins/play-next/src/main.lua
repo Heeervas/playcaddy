@@ -16,7 +16,7 @@ end
 
 local sub, find, byte, match = string.sub, string.find, string.byte, string.match
 local function decode(s)
-    assert(type(s) == 'string' and #s <= 65536)
+    assert(type(s) == 'string' and #s <= 1048576)
     local pos = 1
     local function skip_space()
         pos = find(s, '[^ \r\n\t]', pos) or #s + 1
@@ -162,46 +162,42 @@ local function encode(v)
     return '{' .. table.concat(out, ',') .. '}'
 end
 
-local function rpc(method, args)
-    local ok, raw = pcall(host_call, method, args)
+-- `once` names a write, so that the same one repeated by a job changes nothing.
+local function rpc(method, args, once)
+    if once then args.idempotency_key = 'play-next:' .. once end
+    local ok, raw = pcall(host_call, method, encode(args))
     if not ok then return nil end
     local parsed, result = pcall(decode, raw)
-    if parsed and object(result) and not result.error and result.ok ~= false then return result end
+    if parsed and object(result) and result.ok ~= false then return result end
 end
 
-local function failure(reason) return encode({ok = false, error = reason}) end
+-- What he reads when something fails. `code` is for the tests and whoever looks at the job.
+local said = {
+    library_unavailable = 'No se pudo leer tu biblioteca',
+    not_saved = 'No se pudieron guardar las sugerencias',
+    not_queued = 'Las sugerencias se quedaron a medias, vuelve a intentarlo',
+    unknown_action = 'Play Next no conoce esa acción',
+}
+local function failure(code) return encode({ok = false, code = code, error = said[code]}) end
 local function integer(n, low, high)
     return type(n) == 'number' and n >= low and n <= high and n % 1 == 0
 end
 local function valid_id(id) return integer(id, 1, 9007199254740991) end
 local function text(s, limit) return type(s) == 'string' and #s <= limit and s:find('%S') ~= nil end
 
--- Two rolling checksums, with all products exact in a binary64 Lua number.
-local function digest(raw)
-    local a, b = 17, 31
-    for i = 1, #raw do
-        local part = byte(raw, i)
-        a = (a * 257 + part) % 2147483647
-        b = (b * 263 + part) % 2147483629
-    end
-    return string.format('%08x%08x', a, b)
+local function load(key)
+    local reply = rpc('kv.get', {key = key})
+    return reply and reply.value
 end
 
-local function get(key) return rpc('kv.get', encode({key = key})) end
-local function save(key, value)
-    local raw = encode(value)
-    if #raw > 6000 then return failure('record_too_large') end
-    local token = digest(key .. ':' .. raw)
-    local args = '{"key":' .. encode(key) .. ',"value":' .. raw .. ',"idempotency_key":"' .. token .. '"}'
-    local ack = rpc('kv.set', args)
-    if not ack or ack.ok ~= true then return failure('write_failed') end
-    return '{"ok":true}'
+local function save(key, value, step)
+    return rpc('kv.set', {key = key, value = value}, key .. ':' .. step)
 end
 
 -- Sanitize display copies only, never KV identities. Remove controls before
 -- matching schemes so a split prefix cannot reappear after filtering.
-local function sanitize(s, multiline)
-    s = s:gsub(multiline and '[%z\1-\9\11-\31\127]' or '[%z\1-\31\127]', '')
+local function sanitize(s)
+    s = s:gsub('[%z\1-\31\127]', '')
     s = s:gsub('<', '('):gsub('>', ')')
     if s:find(':', 1, true) then
         s = s:gsub('[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:', 'javascript_')
@@ -220,14 +216,6 @@ function shutdown() return '{"ok":true}' end
 function library_sync() return 'null' end
 function metadata_resolve() return 'null' end
 
--- Do not replace a valid cache with a partial page or failed query.
-local function snapshot(p, field, args)
-    if p.has_more or p.truncated then return nil end
-    local source = p
-    if source[field] == nil then source = rpc(field .. '.query', encode(args)) end
-    if source and not source.has_more and not source.truncated and list(source[field]) then return source[field] end
-end
-
 -- The output bound is constant, independent of library size.
 local function rank(top, item, limit)
     local at = #top + 1
@@ -242,108 +230,140 @@ end
 
 local facets = {'genres', 'developers', 'tags'}
 local function seconds(game)
-    if game.effective_playtime_s == nil then return 0 end
-    return game.effective_playtime_s
+    return integer(game.effective_playtime_s, 0, 9007199254740991) and game.effective_playtime_s or 0
 end
 
--- Each term receives the playtime of its games, once per game. Normalize by
--- the strongest term in the same facet, so metadata-rich games cannot win
--- just by having more tags.
-local function profile(games)
-    local seen, weights, peaks = {}, {}, {}
-    for _, field in ipairs(facets) do
-        weights[field], peaks[field] = {}, 0
-    end
-    for _, g in ipairs(games) do
-        if not object(g) or not valid_id(g.id) or seen[g.id] or not integer(seconds(g), 0, 9007199254740991) then return nil end
-        seen[g.id] = true
-        for _, field in ipairs(facets) do
-            if g[field] ~= nil then
-                if not list(g[field]) then return nil end
-                local used = {}
-                for _, label in ipairs(g[field]) do
-                    if not text(label, 128) then return nil end
-                    local term = label:lower()
-                    if not used[term] then
-                        local value = (weights[field][term] or 0) + seconds(g)
-                        weights[field][term] = value
-                        peaks[field] = math.max(value, peaks[field])
-                        used[term] = true
-                    end
-                end
-            end
+-- The labels of one facet, once each and without case.
+local function terms(game, field)
+    local out, used = {}, {}
+    for _, label in ipairs(list(game[field]) and game[field] or {}) do
+        local term = text(label, 128) and label:lower()
+        if term and not used[term] then
+            used[term] = true
+            out[#out + 1] = term
         end
     end
-    return weights, peaks
+    return out
+end
+
+-- Each term receives the playtime of its games. A score divides it by the strongest term of the same
+-- facet, so metadata-rich games cannot win just by having more tags.
+local function add_weights(taste, game)
+    if seconds(game) == 0 then return end
+    for _, field in ipairs(facets) do
+        for _, term in ipairs(terms(game, field)) do
+            local value = (taste.weights[field][term] or 0) + seconds(game)
+            taste.weights[field][term] = value
+            taste.peaks[field] = math.max(value, taste.peaks[field])
+        end
+    end
 end
 
 local function rating(value) return integer(value, 0, 100) and value or 0 end
-local function score(g, weights, peaks, short)
-    local points = (rating(g.critic_score) + rating(g.community_score)) / 5
+local function score(game, taste)
+    local points = (rating(game.critic_score) + rating(game.community_score)) / 5
     for _, field in ipairs(facets) do
-        if peaks[field] > 0 and g[field] then
+        if taste.peaks[field] > 0 then
             local best = 0
-            for _, label in ipairs(g[field]) do best = math.max(best, weights[field][label:lower()]) end
-            points = points + 20 * best / peaks[field]
+            for _, term in ipairs(terms(game, field)) do best = math.max(best, taste.weights[field][term] or 0) end
+            points = points + 20 * best / taste.peaks[field]
         end
     end
-    if seconds(g) == 0 then points = points + 5 end
-    local duration = g.hltb_main_s or (object(g.hltb) and g.hltb.main_story_s)
-    if short and integer(duration, 1, 21600) then points = points + 15 end
+    if seconds(game) == 0 then points = points + 5 end
     return math.floor(points * 10 + 0.5)
 end
 
-local function flag(v) return v == true or v == 1 end
-
-local function refresh(p)
-    local limit = p.top_n
-    if limit == nil then limit = 10 end
-    if not integer(limit, 1, 20) or (p.short_session ~= nil and type(p.short_session) ~= 'boolean') then
-        return failure('invalid_preferences')
-    end
-    local games = snapshot(p, 'games', {include_hidden = false, hide_secondary_duplicates = true,
-        fields = {'id', 'name', 'effective_playtime_s', 'genres', 'developers', 'tags', 'critic_score',
-            'community_score', 'hltb_main_s', 'is_hidden', 'completed', 'completed_at'}})
-    if not games then return failure('snapshot_unavailable') end
-    local weights, peaks = profile(games)
-    if not weights then return failure('invalid_games') end
-    local picks = setmetatable({}, array)
-    for _, g in ipairs(games) do
-        if not flag(g.is_hidden) and not flag(g.completed) and not text(g.completed_at, 64)
-            and seconds(g) < 7200 and text(g.name, 256) then
-            rank(picks, {game_id = g.id, title = g.name, score = score(g, weights, peaks, p.short_session),
-                subtitle = seconds(g) == 0 and 'Unplayed' or 'Continue'}, limit)
-        end
-    end
-    return save('picks', {picks = picks, short_session = p.short_session == true, top_n = limit})
+local TOP = 10
+local function consider(picks, game, taste)
+    if game.completed == true or seconds(game) >= 7200 or not text(game.name, 256) then return end
+    rank(picks, {game_id = game.id, title = game.name, score = score(game, taste), started = seconds(game) > 0}, TOP)
 end
 
-function job_run(raw) return refresh(decode(raw)) end
+-- The library is read twice, a page for each job: first what he plays most, then which games are like it.
+-- What is known so far waits in `work`, and `run` tells a chain that a newer one has taken its place.
+local PAGE = 600 -- a page of richly tagged games takes about half of the steps of one call
+local KIND = 'play-next.page'
+local FIELDS = {
+    taste = {'effective_playtime_s', 'genres', 'developers', 'tags'},
+    picks = {'name', 'effective_playtime_s', 'genres', 'developers', 'tags', 'critic_score', 'community_score', 'completed'},
+}
+
+local function next_job(work)
+    local step = encode(work.run) .. ':' .. work.stage .. ':' .. encode(work.after)
+    if not save('work', work, step) then return failure('not_saved') end
+    local payload = {run = work.run, stage = work.stage, after = work.after}
+    if not rpc('jobs.enqueue', {kind = KIND, payload = payload}, step) then return failure('not_queued') end
+    return encode({ok = true, pending = true, stage = work.stage})
+end
+
+local function read_page(work)
+    local page = rpc('games.query', {after_id = work.after, limit = PAGE, fields = FIELDS[work.stage],
+        include_hidden = false, hide_secondary_duplicates = true})
+    if not page or not list(page.games) or (page.has_more and #page.games == 0) then return failure('library_unavailable') end
+    for _, game in ipairs(page.games) do
+        if not object(game) or not valid_id(game.id) or game.id <= work.after then return failure('library_unavailable') end
+        work.after = game.id
+        if work.stage == 'taste' then
+            add_weights(work.taste, game)
+        else
+            consider(work.picks, game, work.taste)
+        end
+    end
+    work.games = work.games + #page.games
+    if page.has_more then return next_job(work) end
+    if work.stage == 'taste' then
+        work.stage, work.after, work.games = 'picks', 0, 0
+        return next_job(work)
+    end
+    if not save('picks', {picks = work.picks, games = work.games, at = work.at}, encode(work.run)) then return failure('not_saved') end
+    save('work', null, 'done:' .. encode(work.run))
+    return encode({ok = true, games = work.games, picks = #work.picks})
+end
+
+local function start(p)
+    local taste = {weights = {}, peaks = {}}
+    for _, field in ipairs(facets) do
+        taste.weights[field], taste.peaks[field] = {}, 0
+    end
+    return read_page({run = p.job_id or 0, at = p.generated_at or '', stage = 'taste', after = 0, games = 0, taste = taste,
+        picks = setmetatable({}, array)})
+end
+
+function job_run(raw)
+    local p = decode(raw)
+    local asked, work = p.payload or {}, load('work')
+    if p.kind ~= KIND or not object(work) or work.run ~= asked.run or work.stage ~= asked.stage or work.after ~= asked.after then
+        return '{"ok":true,"superseded":true}'
+    end
+    return read_page(work)
+end
+
 function action_invoke(raw)
     local p = decode(raw)
-    if (p.action or p.action_id or p.id) ~= 'play-next.refresh' then return failure('unknown_action') end
-    return refresh(p)
+    if p.action_id ~= 'play-next.refresh' then return failure('unknown_action') end
+    return start(p)
+end
+
+local function day(at)
+    local year, month, date = tostring(at):match('^(%d+)%-(%d+)%-(%d+)')
+    return year and date .. '/' .. month .. '/' .. year or 'Nunca'
 end
 
 function ui_resolve(raw)
     local slot = decode(raw).slot
     if slot == 'game.context_actions' then
-        return ui(slot, 'actions', {actions = {{id = 'play-next.refresh', label = 'Refresh Play Next picks'}}})
+        return ui(slot, 'actions', {actions = {{id = 'play-next.refresh', label = 'Actualizar las sugerencias de Play Next'}}})
     end
     if slot ~= 'fullscreen.home' and slot ~= 'settings.play-next' then return 'null' end
-    local reply = get('picks')
-    local data = reply and reply.value
-    if not object(data) or not list(data.picks) or #data.picks == 0 then return 'null' end
-    local cards = {}
-    local rows = {{label = 'Short games', value = data.short_session and 'Boost up to 6h' or 'No boost'}}
-    for i, card in ipairs(data.picks) do
-        if not object(card) or not valid_id(card.game_id) or not text(card.title, 256)
-            or not text(card.subtitle, 32) or not integer(card.score, 0, 1200) then return 'null' end
-        local badge = '#' .. encode(i)
-        local title, subtitle = sanitize(card.title), sanitize(card.subtitle)
-        cards[i] = {game_id = card.game_id, title = title, subtitle = subtitle, badge = badge, score = card.score}
-        rows[i + 1] = {label = badge, value = title .. ' · ' .. subtitle}
+    local data = load('picks')
+    local known = object(data) and list(data.picks) and data.picks or {}
+    local cards, rows = {}, {{label = 'Últimas sugerencias', value = day(object(data) and data.at)}}
+    for i, pick in ipairs(known) do
+        local title, subtitle = sanitize(pick.title), pick.started and 'Empezado' or 'Sin empezar'
+        cards[i] = {game_id = pick.game_id, title = title, subtitle = subtitle, badge = '#' .. encode(i)}
+        rows[i + 1] = {label = encode(i), value = title .. ' · ' .. subtitle}
     end
-    if slot == 'fullscreen.home' then return ui(slot, 'cards', {cards = cards}) end
-    return ui(slot, 'metadata-rows', {rows = rows})
+    if slot == 'settings.play-next' then return ui(slot, 'metadata-rows', {rows = rows}) end
+    if #cards == 0 then return 'null' end
+    return ui(slot, 'cards', {cards = cards})
 end

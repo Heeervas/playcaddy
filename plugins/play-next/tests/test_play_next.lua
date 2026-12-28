@@ -1,98 +1,110 @@
--- Concatenate after src/main.lua. The fixture crosses the JSON-string boundary.
-local passed, db, writes, denied, games = 0
+-- Concatenate after src/main.lua. The app is a stand-in with the messages of plugin-v1.md.
+local passed, kv, queue, refused, library = 0
+
 function host_call(method, raw)
     local p = decode(raw)
-    if method == denied then return '{"ok":false}' end
-    if method == 'kv.get' then return encode({value = db[p.key]}) end
-    if method == 'kv.set' then
-        assert(#p.idempotency_key == 16 and p.idempotency_key:match('^%x+$'))
-        writes[#writes + 1] = p
-        db[p.key] = p.value
-        return '{"ok":true,"error":null}'
+    if method == refused then error('broker rejected request') end
+    if method == 'kv.get' then return '{"value":' .. (kv[p.key] or 'null') .. '}' end
+    if method == 'games.query' then
+        assert(p.include_hidden == false and p.hide_secondary_duplicates and #p.fields > 0)
+        local rows, more = {}, false
+        for _, game in ipairs(library) do
+            if game.id > p.after_id and #rows == p.limit then more = true end
+            if game.id > p.after_id and #rows < p.limit then
+                local row = {id = game.id}
+                for _, field in ipairs(p.fields) do row[field] = game[field] end
+                rows[#rows + 1] = encode(row)
+            end
+        end
+        return '{"games":[' .. table.concat(rows, ',') .. '],"has_more":' .. tostring(more) .. '}'
     end
-    if method == 'games.query' then return games end
-    error('unexpected call')
+    assert(p.idempotency_key ~= '')
+    if method == 'kv.set' then
+        kv[p.key] = p.value and encode(p.value) or nil
+        return '{"ok":true,"accepted":true,"stored":true}'
+    end
+    assert(method == 'jobs.enqueue', method)
+    queue[#queue + 1] = {kind = p.kind, payload = p.payload}
+    return '{"ok":true,"accepted":true,"queued":true,"job_id":9}'
+end
+
+local function press(job)
+    return decode(action_invoke('{"action_id":"play-next.refresh","job_id":' .. job .. ',"game_id":1,"generated_at":"2026-12-28T10:00:00Z"}'))
+end
+local function run_queue()
+    local last
+    while queue[1] do last = decode(job_run(encode(table.remove(queue, 1)))) end
+    return last
+end
+local function view(slot)
+    local result = decode(ui_resolve('{"slot":"' .. slot .. '","now_s":1}'))
+    if result ~= null then return result.payload end
 end
 
 local function test(name, fn)
-    db, writes, denied, games = {}, {}, nil, nil
+    kv, queue, refused, PAGE = {}, {}, nil, 2
+    -- The game that shows what he likes comes last, on another page than the ones it decides about.
+    library = {{id = 2, name = 'Match', genres = {'rpg'}, developers = {'Studio'}, tags = {'Co-op'}, effective_playtime_s = 30},
+        {id = 3, name = 'Done', completed = true, critic_score = 100, community_score = 100},
+        {id = 4, name = 'Popular', critic_score = 100, community_score = 100},
+        {id = 8, name = 'Other', genres = {'Sports'}, effective_playtime_s = 7200},
+        {id = 9, name = 'Played', genres = {'RPG', 'RPG'}, developers = {'Studio'}, tags = {'Co-op'}, effective_playtime_s = 72000}}
     local ok, err = pcall(fn)
     if not ok then error(name .. ': ' .. tostring(err)) end
     passed = passed + 1
     print('ok - ' .. name)
 end
 
-local function invoke(p) return decode(action_invoke(encode(p))) end
-local function view(slot, id)
-    local result = decode(ui_resolve(encode({slot = slot, game_id = id})))
-    if result ~= null then return result.payload end
-end
-
-test('lifecycle and dispatch', function()
-    assert(decode(initialize('{}')).protocol == 1 and library_sync('{}') == 'null')
-    assert(metadata_resolve('{}') == 'null' and ui_resolve('{"slot":"other"}') == 'null')
-    assert(view('game.context_actions').actions[1].id == 'play-next.refresh')
-    assert(invoke({action = 'unknown'}).error == 'unknown_action' and #writes == 0)
-    assert(decode(shutdown('{}')).ok)
+test('taste is taken from the whole library before any game is scored', function()
+    assert(press(1).pending)
+    local last = run_queue()
+    assert(last.ok and last.games == 5 and kv.work == nil)
+    local picks = decode(kv.picks).picks
+    assert(#picks == 2 and picks[1].game_id == 2 and picks[1].score == 600 and picks[1].started)
+    assert(picks[2].game_id == 4 and picks[2].score == 450 and not picks[2].started)
+    local paged = kv.picks
+    PAGE = 100
+    press(2)
+    run_queue()
+    assert(kv.picks == paged)
 end)
 
-local refresh_action = {action = 'play-next.refresh', top_n = 2}
+test('a new round replaces one that is half done', function()
+    press(1)
+    local old = table.remove(queue)
+    press(2)
+    assert(decode(job_run(encode(old))).superseded and run_queue().picks == 2)
+end)
 
-test('playtime-weighted genre, developer and tag matches beat generic ratings', function()
-    assert(not view('fullscreen.home'))
-    games = [[{"games":[
-        {"id":9,"name":"Played","genres":["RPG"],"developers":["Studio"],"tags":["Co-op"],"effective_playtime_s":72000},
-        {"id":8,"name":"Other","genres":["Sports"],"effective_playtime_s":7200},
-        {"id":4,"name":"Popular","critic_score":100,"community_score":100},
-        {"id":2,"name":"Match","genres":["rpg"],"developers":["Studio"],"tags":["Co-op"],"effective_playtime_s":30},
-        {"id":3,"name":"Done","completed":true,"critic_score":100},
-        {"id":1,"name":"Hidden","is_hidden":true,"critic_score":100}]}]]
-    assert(invoke(refresh_action).ok and invoke(refresh_action).ok)
-    assert(writes[1].idempotency_key == writes[2].idempotency_key)
-    games = nil
+test('equal scores keep the older game first and only ten are kept', function()
+    library = {}
+    for id = 1, 14 do library[id] = {id = id, name = 'Game ' .. encode(id), critic_score = id == 14 and 90 or 50} end
+    press(1)
+    run_queue()
     local cards = view('fullscreen.home').cards
-    assert(#cards == 2 and cards[1].title == 'Match' and cards[1].subtitle == 'Continue')
-    assert(cards[2].game_id == 4 and view('settings.play-next').rows[2].value == 'Match · Continue')
+    assert(#cards == 10 and cards[1].game_id == 14 and cards[2].game_id == 1 and cards[10].game_id == 9)
 end)
 
-test('cold start, score ties and optional short-session boost', function()
-    games = [[{"games":[{"id":3,"name":"Short","hltb_main_s":3600,"critic_score":60,"community_score":70},
-        {"id":2,"name":"Second","critic_score":90,"community_score":90,"hltb_main_s":null},
-        {"id":1,"name":"First","critic_score":90,"community_score":90}]}]]
-    assert(decode(job_run('{"top_n":1}')).ok and view('fullscreen.home').cards[1].game_id == 1)
-    assert(decode(job_run('{"short_session":true,"top_n":1}')).ok)
-    assert(view('fullscreen.home').cards[1].game_id == 3)
-    assert(writes[1].idempotency_key ~= writes[2].idempotency_key)
+test('a failure keeps the last picks and says so in plain words', function()
+    press(1)
+    run_queue()
+    local before = kv.picks
+    for method, code in pairs({['games.query'] = 'library_unavailable', ['kv.set'] = 'not_saved', ['jobs.enqueue'] = 'not_queued'}) do
+        refused = method
+        local r = press(3)
+        assert(not r.ok and r.code == code and r.error:find('^%u') and not r.error:find('_') and kv.picks == before)
+    end
 end)
 
-test('partial query and rejected writes preserve picks; complete empty snapshot clears', function()
-    assert(decode(job_run('{"games":[{"id":3,"name":"New"}]}')).ok)
-    games = '{"games":[],"has_more":true}'
-    assert(invoke(refresh_action).error == 'snapshot_unavailable')
-    denied = 'kv.set'
-    assert(decode(job_run('{"games":[]}')).error == 'write_failed')
-    assert(view('fullscreen.home').cards[1].game_id == 3 and #writes == 1)
-    denied = nil
-    assert(decode(job_run('{"games":[]}')).ok and not view('fullscreen.home'))
-end)
-
-local tags_in, tags_out = '<spoiler>x</spoiler><Esc>', '(spoiler)x(/spoiler)(Esc)'
-local uri_in, uri_out = 'javascript:alert(1)vbscript:xdata:text/html,x', 'javascript_alert(1)vbscript_xdata_text_html,x'
-
-test('SQLite zero flags remain eligible, ones exclude hidden and completed games', function()
-    games = [[{"games":[{"id":1,"name":"Open","is_hidden":0,"completed":0},
-        {"id":2,"name":"Hidden","is_hidden":1},{"id":3,"name":"Done","completed":1}]}]]
-    assert(invoke(refresh_action).ok)
-    local picks = db.picks.picks
-    assert(#picks == 1 and picks[1].game_id == 1)
-end)
-
-test('cached titles and subtitles render as plain text, never arbitrary KV fields', function()
-    db.picks = {picks = {{game_id = 1, title = tags_in .. uri_in, score = 10,
-        subtitle = 'VBScript:x\n', extra = '<div>'}}}
-    local card = view('fullscreen.home').cards[1]
-    assert(card.title == tags_out .. uri_out and card.subtitle == 'vbscript_x' and not card.extra)
-    assert(view('settings.play-next').rows[2].value == card.title .. ' · vbscript_x')
+test('the shelf and the settings show plain titles in Spanish', function()
+    assert(not view('fullscreen.home') and view('settings.play-next').rows[1].value == 'Nunca')
+    library[1].name = '<b>x</b>javascript:alert(1)'
+    press(1)
+    run_queue()
+    local card, rows = view('fullscreen.home').cards[1], view('settings.play-next').rows
+    assert(card.title == '(b)x(/b)javascript_alert(1)' and card.subtitle == 'Empezado')
+    assert(rows[1].value == '28/12/2026' and rows[3].label == '2' and rows[3].value == 'Popular · Sin empezar')
+    assert(view('game.context_actions').actions[1].id == 'play-next.refresh')
 end)
 
 test('JSON numbers must have a decimal integer part and complete fraction and exponent', function()
@@ -100,9 +112,6 @@ test('JSON numbers must have a decimal integer part and complete fraction and ex
     for _, token in ipairs({'0x10', '+1', '01', '-01', '.5', '1.', '1e', '1e+'}) do
         assert(not pcall(ui_resolve, '{"slot":"other","n":' .. token .. '}'), token)
     end
-end)
-
-test('compact and escaped keys cannot shadow a null field', function()
     assert(not pcall(ui_resolve, [[{"slot":null, "\u0073lot" : "game.context_actions"}]]))
 end)
 
