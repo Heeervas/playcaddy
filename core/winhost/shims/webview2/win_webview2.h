@@ -22,20 +22,21 @@ typedef struct pc_webview_auth_options {
      * Required. Either playcaddy://auth/<provider>, or an https:// redirect URI with a path. No
      * query or fragment, no "." or ".." segment and no %2e. The host and port must be written as
      * Chromium reports them: lowercase, no final dot, no :443, no leading zeros, and no IPv6. It
-     * matches a whole URL up to its query or fragment. No page or frame ever requests a matching
-     * URL, so the code in it never leaves this PC. Only a navigation of the top-level page
-     * completes the sign-in.
+     * matches a whole URL up to its query or fragment. By default matching navigations are
+     * cancelled before making a request. Only the top-level page can complete sign-in.
      */
     const char *callback_prefix;
     const char *window_title; /* NULL means "PlayCaddy". */
     uint32_t width;           /* Logical pixels. 0 means 520. */
     uint32_t height;          /* Logical pixels. 0 means 720. */
     uint32_t timeout_ms;      /* 0 means 300000. At most 900000. */
+    /* Opt-in: read the completed top-level Epic code response instead of its URL. */
+    int capture_body;
 } pc_webview_auth_options;
 
 /* The last two fields are also valid after a failure. */
 typedef struct pc_webview_auth_result {
-    char *callback_url; /* Contains the authorization code. NULL unless the run returned PC_OK. */
+    char *callback_url; /* Callback URL or decoded body. NULL unless PC_OK. */
     /*
      * Processes of this run that Windows still counts after teardown, and at least 1 when Windows
      * could not list or count them. When it is not 0, the run fails and returns no callback.

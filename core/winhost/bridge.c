@@ -711,13 +711,42 @@ void pc_host_wipe(uint8_t *buffer, size_t size)
     }
 }
 
+/* A distributor can package authorized public-desktop client authentication as raw ASCII
+ * resources. Never search a plugin directory, load another module or consult a user's files. */
+uint32_t pc_host_desktop_auth(uint32_t provider, uint8_t *buffer, size_t capacity)
+{
+    const wchar_t *name;
+    switch (provider) {
+    case 1: name = L"PLAYCADDY_GOG_CLIENT_AUTH"; break;
+    case 2: name = L"PLAYCADDY_EPIC_CLIENT_AUTH"; break;
+    default: return 0;
+    }
+    HMODULE app = GetModuleHandleW(NULL);
+    HRSRC resource = FindResourceW(app, name, MAKEINTRESOURCEW(10)); /* RT_RCDATA */
+    if (resource == NULL) {
+        return 0;
+    }
+    DWORD size = SizeofResource(app, resource);
+    if (size == 0 || size > capacity) {
+        return 0;
+    }
+    HGLOBAL data = LoadResource(app, resource);
+    const void *value = data != NULL ? LockResource(data) : NULL;
+    if (value == NULL) {
+        return 0;
+    }
+    memcpy(buffer, value, size);
+    return size;
+}
+
 /* out: callback size, residual process count, profile deleted, OS error. */
 int32_t pc_host_webview_run(const uint8_t *start, const uint8_t *callback, const uint8_t *title,
                              uint32_t width, uint32_t height, uint32_t timeout_ms,
-                             uint8_t *output, size_t capacity, uint64_t *out)
+                             uint32_t capture_body, uint8_t *output, size_t capacity, uint64_t *out)
 {
     pc_webview_auth_options options = {(const char *)start, (const char *)callback,
-                                       (const char *)title, width, height, timeout_ms};
+                                       (const char *)title, width, height, timeout_ms,
+                                       capture_body != 0};
     pc_webview_auth_result result = {0};
     uint32_t error = 0;
     pc_status status = pc_webview_auth_run(&options, &result, &error);

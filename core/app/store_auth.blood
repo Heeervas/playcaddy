@@ -20,9 +20,19 @@ priv fn authorize_store(spec: playcaddy.auth.StoreAuthSpec) -> StoreCredential
     let grant = playcaddy.auth.store_grant(spec.provider)
     if grant is .Manual { fail .Manual }
     let client = PluginKeys.store_client(spec.provider)
-    if client.is_empty() || client.len() > 256 { fail .NotConfigured }
+    let session = if client.is_empty() { desktop_signin(spec, grant)? }
+        else { registered_signin(spec, grant, client)? }
+    if !valid_session_token(spec, session.token) { fail .Failed }
+    let expiry = std.time.parse_rfc3339(session.expires_at) catch { _ => fail StoreSignInOutcome.Failed }
+    if expiry.ns <= std.sys.Clock.wall().ns { fail .Failed }
+    session
+}
+
+priv fn registered_signin(spec: playcaddy.auth.StoreAuthSpec, grant: playcaddy.auth.StoreGrant, client: str) -> StoreCredential
+    needs { std.sys.Clock, PluginKeys, PluginWeb } fails { StoreSignInOutcome } {
+    if client.len() > 256 { fail .NotConfigured }
     let .Some(proof) = PluginKeys.pkce() else { fail .Unsupported }
-    let session = match grant {
+    match grant {
         .Code(endpoint) => redeem_code(spec, proof, client, endpoint)?,
         .Fragment => {
             let token = fragment_token(spec, proof, client)?
@@ -30,10 +40,84 @@ priv fn authorize_store(spec: playcaddy.auth.StoreAuthSpec) -> StoreCredential
         },
         .Manual => fail .Manual,
     }
-    if !valid_session_token(spec, session.token) { fail .Failed }
-    let expiry = std.time.parse_rfc3339(session.expires_at) catch { _ => fail StoreSignInOutcome.Failed }
-    if expiry.ns <= std.sys.Clock.wall().ns { fail .Failed }
-    session
+}
+
+/// No registered redirect, PKCE verifier or state can be silently reused as a desktop grant.
+priv fn desktop_signin(spec: playcaddy.auth.StoreAuthSpec, grant: playcaddy.auth.StoreGrant) -> StoreCredential
+    needs { std.sys.Clock, PluginKeys, PluginWeb } fails { StoreSignInOutcome } {
+    let .Some(login) = playcaddy.auth.desktop_login(spec.provider) else { fail .NotConfigured }
+    if !spec.auth_hosts.contains(host_of(login.start_url)) { fail .Failed }
+    if grant is .Code(endpoint) {
+        let .Some(client_auth) = PluginKeys.desktop_auth(spec.provider) else { fail .NotConfigured }
+        if !valid_access_token(client_auth) { fail .NotConfigured }
+        let reply = desktop_callback(spec, login)?
+        let request = desktop_exchange(spec.provider, endpoint, reply, client_auth)?
+        return bearer_session(spec.provider, store_exchange(request)?)?
+    }
+    let reply = desktop_callback(spec, login)?
+    let token = parse_fragment(spec.provider, reply, login.callback, "")?
+    if spec.provider == "xbox" { xbox_session(token.token)? } else { token }
+}
+
+priv fn desktop_callback(spec: playcaddy.auth.StoreAuthSpec, login: playcaddy.auth.DesktopLogin) -> std.Redacted<str>
+    needs { std.sys.Clock, PluginKeys } fails { StoreSignInOutcome } {
+    let start = std.sys.Clock.wall().ns / 1_000_000_000
+    let window = PluginKeys.webview(spec.provider, login.start_url, login.callback, "PlayCaddy — ${spec.display_name}")
+    let reply = captured(window)?
+    if std.sys.Clock.wall().ns / 1_000_000_000 >= start + 300 { fail .TimedOut }
+    if reply.expose().len() > 8192 { fail .Failed }
+    reply
+}
+
+priv fn captured(window: SignInWindow) -> std.Redacted<str> fails { StoreSignInOutcome } {
+    match window {
+        .Callback(value) => value.clone(),
+        .Cancelled => fail .Cancelled,
+        .TimedOut => fail .TimedOut,
+        .CleanupFailed => fail .CleanupFailed,
+        .Unsupported => fail .Unsupported,
+        .Failed => fail .Failed,
+    }
+}
+
+priv fn gog_code(reply: std.Redacted<str>) -> std.Redacted<str> fails { StoreSignInOutcome } {
+    let text: view str = reply.expose()
+    let prefix = "${playcaddy.auth.GOG_REDIRECT}?"
+    if !text.starts_with(prefix) || text.contains("#") { fail .Failed }
+    let code = std.Redacted.new("")
+    let origin = false
+    let start = prefix.len()
+    while start < text.len() {
+        let end = text.find_from("&", start) ?? text.len()
+        let part: view str = text[start..end]
+        if part == "origin=client" && !origin { origin = true }
+        else if part.starts_with("code=") && code.expose().is_empty() && part.len() > 5 {
+            let decoded = ""
+            std.enc.push_percent_decode_form(mut decoded, part[5..]) catch { _ => fail StoreSignInOutcome.Failed }
+            code = std.Redacted.new(move decoded)
+        } else { fail .Failed }
+        start = end + 1
+    }
+    if !valid_access_token(code) { fail .Failed }
+    code
+}
+
+priv fn desktop_exchange(provider: str, endpoint: str, reply: std.Redacted<str>, client_auth: std.Redacted<str>) -> WebRequest
+    fails { StoreSignInOutcome } {
+    if provider == "gog" {
+        let code = gog_code(reply)?
+        return WebRequest { url: endpoint.clone(), accept: "application/json", max_bytes: 65_536,
+            query: [("client_id", std.Redacted.new(playcaddy.auth.GOG_CLIENT.clone())), ("client_secret", client_auth.clone()),
+                ("grant_type", std.Redacted.new("authorization_code")), ("code", code),
+                ("redirect_uri", std.Redacted.new("${playcaddy.auth.GOG_REDIRECT}?origin=client"))] }
+    }
+    if provider != "epic" || !valid_exchange(reply) { fail .Failed }
+    let c = std.json.Cursor.new(reply.expose().trim_view())
+    let code = std.Redacted.new(c.str_or("authorizationCode", "") ?? "")
+    if !valid_access_token(code) { fail .Failed }
+    WebRequest { url: endpoint.clone(), method: "POST", accept: "application/json", max_bytes: 65_536,
+        headers: [("Authorization", std.Redacted.new("Basic ${client_auth.expose()}"))], kind: "application/x-www-form-urlencoded",
+        body: std.Redacted.new("grant_type=authorization_code&code=${percent(code.expose())}&token_type=eg1") }
 }
 
 priv fn relative_expiry(seconds: u64) -> str needs { std.sys.Clock } fails { StoreSignInOutcome } {
@@ -52,20 +136,18 @@ priv fn fragment_token(spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, c
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let .Some(url) = start_store_login(mut broker, spec, proof, client, now, true) else { fail .Failed }
     let window = PluginKeys.webview(spec.provider, url, spec.callback_prefix, "PlayCaddy — ${spec.display_name}")
-    let callback = match window {
-        .Callback(value) => value.clone(),
-        .Cancelled => fail .Cancelled,
-        .TimedOut => fail .TimedOut,
-        .CleanupFailed => fail .CleanupFailed,
-        .Unsupported => fail .Unsupported,
-        .Failed => fail .Failed,
-    }
+    let callback = captured(window)?
     if broker.expire(std.sys.Clock.wall().ns / 1_000_000_000) { fail .TimedOut }
+    parse_fragment(spec.provider, callback, spec.callback_prefix, proof.state)?
+}
+
+priv fn parse_fragment(provider: str, callback: std.Redacted<str>, redirect: str, nonce: str) -> StoreCredential
+    needs { std.sys.Clock } fails { StoreSignInOutcome } {
     let text: view str = callback.expose()
-    let prefix = "${spec.callback_prefix}#"
-    if text.len() > 8192 || !text.starts_with(prefix) { fail .Failed }
+    let prefix = "$redirect#"
+    if text.len() > 8192 || !text.starts_with(prefix) || text[prefix.len()..].contains("#") { fail .Failed }
     let token = std.Redacted.new("")
-    let state = false
+    let state = nonce.is_empty()
     let seconds: u64 = 0
     let start = prefix.len()
     while start < text.len() {
@@ -77,7 +159,7 @@ priv fn fragment_token(spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, c
         if key.contains("%") { fail .Failed }
         let value: view str = part[at + 1..]
         match key {
-            "state" if !state && value == proof.state => state = true,
+            "state" if !state && value == nonce => state = true,
             "access_token" if token.expose().is_empty() && !value.is_empty() => {
                 let decoded = ""
                 std.enc.push_percent_decode_form(mut decoded, value) catch { _ => fail StoreSignInOutcome.Failed }
@@ -93,7 +175,7 @@ priv fn fragment_token(spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, c
     }
     if !state || !valid_access_token(token) { fail .Failed }
     // Microsoft may omit the intermediate ticket lifetime. Only NotAfter is persisted.
-    let expires_at = if spec.provider == "xbox" { "" } else { relative_expiry(seconds)? }
+    let expires_at = if provider == "xbox" { "" } else { relative_expiry(seconds)? }
     StoreCredential { token, expires_at }
 }
 
@@ -121,42 +203,60 @@ priv fn redeem_code(spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, clie
     if spec.provider == "epic" { form.push("&token_type=eg1") }
     if spec.provider == "playstation" { form.push("&token_format=jwt") }
     let body = std.Redacted.new("$form&code=${percent(grant.code.expose())}&code_verifier=${percent(grant.verifier.expose())}")
-    let response = store_exchange(endpoint, body, false)?
+    let request = WebRequest { url: endpoint.clone(), method: "POST", accept: "application/json", body, max_bytes: 65_536,
+        kind: "application/x-www-form-urlencoded" }
+    bearer_session(spec.provider, store_exchange(request)?)?
+}
+
+priv fn bearer_session(provider: str, response: std.Redacted<str>) -> StoreCredential needs { std.sys.Clock } fails { StoreSignInOutcome } {
     let data: view str = response.expose()
     let json = std.json.Cursor.new(data)
     let token = std.Redacted.new(json.str_or("access_token", "") ?? "")
-    let expires_at = if spec.provider == "epic" { json.str_or("expires_at", "") ?? "" }
+    let expires_at = if provider == "epic" { json.str_or("expires_at", "") ?? "" }
         else { relative_expiry((try { json.field("expires_in")?.as_u64()? }).ok() ?? 0)? }
     StoreCredential { token, expires_at }
 }
 
-/// The key adapter is not a general-purpose network capability. Match the complete URL
-/// again at the WinHTTP boundary, before combining anything with a secret.
-pub fn allowed_store_post(request: WebRequest) -> bool {
-    if request.method != "POST" || !request.query.is_empty() || request.max_bytes > 65_536 { return false }
-    if request.url == playcaddy.auth.XBOX_USER || request.url == playcaddy.auth.XBOX_XSTS { return true }
+/// The Settings adapter never follows a redirect. Match the method, full base URL and
+/// credential location again before serializing redacted query or header values.
+pub fn allowed_store_request(request: WebRequest) -> bool {
+    if request.max_bytes == 0 || request.max_bytes > 65_536 || request.timeout_ms == 0 || request.timeout_ms > 10_000 { return false }
+    if request.method == "GET" {
+        let .Code(endpoint) = playcaddy.auth.store_grant("gog") else { return false }
+        if request.url != endpoint || !request.headers.is_empty() || !request.body.expose().is_empty() || !request.kind.is_empty() { return false }
+        let names = ["client_id", "client_secret", "grant_type", "code", "redirect_uri"]
+        if request.query.len() != names.len() { return false }
+        for i in 0..names.len() {
+            if request.query[i].0 != names[i] { return false }
+        }
+        return request.query[0].1.expose() == playcaddy.auth.GOG_CLIENT && request.query[2].1.expose() == "authorization_code" &&
+            request.query[4].1.expose() == "${playcaddy.auth.GOG_REDIRECT}?origin=client"
+    }
+    if request.method != "POST" || !request.query.is_empty() { return false }
+    if request.url == playcaddy.auth.XBOX_USER || request.url == playcaddy.auth.XBOX_XSTS {
+        return request.kind == "application/json" && request.headers.len() == 1 &&
+            request.headers[0].0 == "x-xbl-contract-version" && request.headers[0].1.expose() == "1"
+    }
+    if request.kind != "application/x-www-form-urlencoded" { return false }
     for id in ["gog", "epic", "playstation"] {
-        if playcaddy.auth.store_grant(id) is .Code(endpoint) && request.url == endpoint { return true }
+        if playcaddy.auth.store_grant(id) is .Code(endpoint) && request.url == endpoint {
+            return request.headers.is_empty() || (id == "epic" && request.headers.len() == 1 &&
+                request.headers[0].0 == "Authorization" && request.headers[0].1.expose().starts_with("Basic "))
+        }
     }
     false
 }
 
-/// One POST per grant. Never follow a Location or retry a consumed authorization code.
-priv fn store_exchange(endpoint: str, body: std.Redacted<str>, xbox: bool) -> std.Redacted<str>
+priv fn store_exchange(request: WebRequest) -> std.Redacted<str>
     needs { PluginWeb, std.sys.Clock } fails { StoreSignInOutcome } {
-    let request = WebRequest { url: endpoint.clone(), method: "POST", accept: "application/json", body: body.clone(), max_bytes: 65_536,
-        kind: if xbox { "application/json" } else { "application/x-www-form-urlencoded" } }
-    if xbox { request.headers.push(("x-xbl-contract-version", std.Redacted.new("1"))) }
+    if !allowed_store_request(request) { fail .Failed }
     let ticket = PluginWeb.ask(request)
     for _ in 0..1000 {
         if PluginWeb.answer(ticket) is .Some(reply) {
             let .Answer { status: 200, body: bytes, .. } = reply else { fail .Failed }
             if bytes.len() > request.max_bytes { fail .Failed }
             let response = std.Redacted.new(std.text.from_utf8_slice(bytes) catch { _ => fail StoreSignInOutcome.Failed })
-            let text: view str = response.expose().trim_view()
-            let c = std.json.Cursor.new(text)
-            let .Ok(raw) = (try c.raw()) else { fail .Failed }
-            if raw.len() != text.len() || !text.starts_with("{") || !valid_exchange_fields(c) { fail .Failed }
+            if !valid_exchange(response) { fail .Failed }
             return response
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
@@ -166,15 +266,18 @@ priv fn store_exchange(endpoint: str, body: std.Redacted<str>, xbox: bool) -> st
 }
 
 /// Do not select one of several conflicting credentials or expiry dates.
-priv fn valid_exchange_fields(json: std.json.Cursor) -> bool {
-    let fields = json
+priv fn valid_exchange(response: std.Redacted<str>) -> bool {
+    let text: view str = response.expose().trim_view()
+    let fields = std.json.Cursor.new(text)
+    let .Ok(raw) = (try fields.raw()) else { return false }
+    if raw.len() != text.len() || !text.starts_with("{") { return false }
     let seen: Vec<str> = []
     loop {
         let .Ok(next) = (try fields.next_field()) else { return false }
         let .Some(field) = next else { return true }
         let .Ok(key) = (try field.key_str()) else { return false }
         if key == "error" { return false }
-        if key is "access_token" | "expires_in" | "expires_at" | "Token" | "NotAfter" | "DisplayClaims" {
+        if key is "authorizationCode" | "access_token" | "expires_in" | "expires_at" | "Token" | "NotAfter" | "DisplayClaims" {
             if seen.contains(key) { return false }
             seen.push(key)
         }
@@ -185,7 +288,9 @@ priv struct XboxTicket { token: std.Redacted<str>, hash: std.Redacted<str>, expi
 
 priv fn xbox_ticket(endpoint: str, body: std.Redacted<str>) -> XboxTicket
     needs { PluginWeb, std.sys.Clock } fails { StoreSignInOutcome } {
-    let response = store_exchange(endpoint, body, true)?
+    let request = WebRequest { url: endpoint.clone(), method: "POST", accept: "application/json", body: body.clone(), max_bytes: 65_536,
+        kind: "application/json", headers: [("x-xbl-contract-version", std.Redacted.new("1"))] }
+    let response = store_exchange(request)?
     let data: view str = response.expose()
     let json = std.json.Cursor.new(data)
     let token = std.Redacted.new(json.str_or("Token", "") ?? "")

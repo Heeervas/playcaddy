@@ -31,8 +31,15 @@ priv layer LoginWindow(move result: BrowserPlan): PluginKeys needs { PluginKeys 
 
 priv layer LoginWeb: PluginWeb {
     fn ask(request: WebRequest) -> u64 {
-        assert allowed_store_post(request)
-        assert request.method == "POST" && request.accept == "application/json" && request.max_bytes == 65_536
+        assert allowed_store_request(request)
+        assert request.accept == "application/json" && request.max_bytes == 65_536
+        if request.method == "GET" {
+            assert request.url == "https://auth.gog.com/token" && request.headers.is_empty()
+            assert request.address().expose().contains("client_id=46899977096215655&client_secret=fixture-client-auth&grant_type=authorization_code&code=code%2B%26&redirect_uri=")
+            assert request.address().expose().ends_with("https%3A%2F%2Fembed.gog.com%2Fon_login_success%3Forigin%3Dclient")
+            return 3
+        }
+        assert request.method == "POST"
         assert request.query.is_empty() && !request.url.contains("?")
         let body: view str = request.body.expose()
         if request.kind == "application/json" {
@@ -41,7 +48,13 @@ priv layer LoginWeb: PluginWeb {
             if request.url == "https://xsts.auth.xboxlive.com/xsts/authorize" && body.contains(r#""UserTokens":["user-ticket"]"#) { return 2 }
             return 0
         }
-        assert request.kind == "application/x-www-form-urlencoded" && request.headers.is_empty()
+        assert request.kind == "application/x-www-form-urlencoded"
+        if !request.headers.is_empty() {
+            assert request.url == "https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token"
+            assert request.headers[0].0 == "Authorization" && request.headers[0].1.expose() == "Basic fixture-client-auth"
+            assert body == "grant_type=authorization_code&code=code%2B%26&token_type=eg1"
+            return 4
+        }
         assert body.contains("&code=code%2B%26&code_verifier=verifier-") && !body.contains("client_secret")
         match request.url {
             "https://auth.gog.com/token" => 3,
@@ -70,8 +83,12 @@ priv fn login_callback(id: str, state: str = LOGIN_STATE) -> SignInWindow {
 
 /// The VM cannot run Fs. Exercise the production grant and envelope, not a fake file system.
 priv fn check_login(id: str, expected: str) fails { AppError, StoreSignInOutcome } {
+    provide { TestKeys, LoginWindow(.Success) } { check_envelope(id, expected)? }
+}
+
+priv fn check_envelope(id: str, expected: str) needs { PluginKeys } fails { AppError, StoreSignInOutcome } {
     let .Some(spec) = playcaddy.auth.store_auth_spec(id) else { fail AppError.Auth }
-    provide { TestKeys, LoginWindow(.Success), LoginWeb, std.sys.Clock.Fixed } {
+    provide { LoginWeb, std.sys.Clock.Fixed } {
         let result = authorize_store(spec)?
         let bytes = seal_session(spec, result.token, result.expires_at, EPOCH)?
         assert !std.text.from_utf8_lossy(bytes).contains(expected)
@@ -131,16 +148,16 @@ test "pr7c: redirects, bad JSON, invalid credentials and impossible expiry retur
     }
 }
 
-test "pr7c: no registration or exchange policy means no network, not an open session" {
+test "pr7d: missing distribution credentials or unsupported stores do not reach HTTP" {
     provide { NoSeal, RefusedExchange(0), std.sys.Clock.Fixed } {
-        for id in ["ubisoft", "battlenet", "epic"] {
+        for id in ["ubisoft", "battlenet", "epic", "gog", "playstation"] {
             let .Some(spec) = playcaddy.auth.store_auth_spec(id) else { fail AppError.Auth }
-            let expected: StoreSignInOutcome = if id == "epic" { .NotConfigured } else { .Manual }
+            let expected: StoreSignInOutcome = if id is "ubisoft" | "battlenet" { .Manual } else { .NotConfigured }
             assert (try authorize_store(spec)).err() == .Some(expected)
         }
     }
     for url in ["https://auth.gog.com.evil.example/token", "https://auth.gog.com/token?next=x", "http://auth.gog.com/token"] {
-        assert !allowed_store_post(WebRequest { url: url.clone(), method: "POST", max_bytes: 65_536 })
+        assert !allowed_store_request(WebRequest { url: url.clone(), method: "POST", kind: "application/x-www-form-urlencoded", max_bytes: 65_536 })
     }
 }
 
@@ -157,4 +174,106 @@ test "pr7c: runtime writes a sealed profile only on success" {
             assert app.keys_changed == before && app.store_auth_status(id) is .Connected(_)
         }
     }
+}
+
+priv layer DesktopWindow(move result: BrowserPlan): PluginKeys needs { PluginKeys } {
+    fn store_client(_id: str) -> str { "" }
+    fn desktop_auth(id: str) -> Option<std.Redacted<str>> {
+        assert id is "gog" | "epic"
+        .Some(std.Redacted.new("fixture-client-auth"))
+    }
+    fn webview(id: str, url: str, callback: str, _title: str) -> SignInWindow {
+        assert !url.contains("fixture-client-auth") && !url.contains("playcaddy:")
+        match result {
+            .Cancelled => return .Cancelled,
+            .TimedOut => return .TimedOut,
+            .Unsupported => return .Unsupported,
+            .CleanupFailed => return .CleanupFailed,
+            .WrongState => return .Callback(std.Redacted.new("$callback#access_token=example&state=wrong")),
+            .Success => (),
+        }
+        .Callback(std.Redacted.new(match id {
+            "xbox" => {
+                assert url.starts_with("https://login.live.com/oauth20_authorize.srf?client_id=0000000048093EE3&response_type=token&")
+                assert callback == "https://login.live.com/oauth20_desktop.srf" && url.ends_with("scope=Xboxlive.signin%20Xboxlive.offline_access")
+                "$callback#access_token=access%2Bticket"
+            },
+            "ea" => {
+                assert url.starts_with("https://accounts.ea.com/connect/auth?client_id=ORIGIN_JS_SDK&response_type=token&")
+                assert callback == "https://www.ea.com/" && url.ends_with("&prompt=login")
+                "$callback#access_token=access%2Bticket&expires_in=3600"
+            },
+            "epic" => {
+                assert url.starts_with("https://www.epicgames.com/id/login?redirectUrl=") && url.ends_with("%26responseType%3Dcode")
+                assert callback == "https://www.epicgames.com/id/api/redirect"
+                r#"{"authorizationCode":"code+&"}"#
+            },
+            "gog" => {
+                assert url.starts_with("https://auth.gog.com/auth?client_id=46899977096215655&") && url.ends_with("&layout=client2")
+                assert callback == "https://embed.gog.com/on_login_success"
+                "$callback?origin=client&code=code%2B%26"
+            },
+            _ => return .Failed,
+        }))
+    }
+    ..
+}
+
+priv fn desktop_check(id: str, expected: str) fails { AppError, StoreSignInOutcome } {
+    provide { TestKeys, DesktopWindow(.Success) } { check_envelope(id, expected)? }
+}
+
+test "pr7d: Xbox desktop no state or ticket expiry, XBL then XSTS and NotAfter" { desktop_check("xbox", "1234;xsts-ticket")? }
+test "pr7d: EA desktop fragment carries a required lifetime" { desktop_check("ea", "access+ticket")? }
+test "pr7d: packaged GOG client and redacted GET query" { desktop_check("gog", "gog-ticket")? }
+test "pr7d: packaged Epic client exchanges a JSON code for eg1" { desktop_check("epic", "epic-ticket")? }
+
+test "pr7d: cancellation, timeout, cleanup failure or unexpected state prevents exchange" {
+    for id in ["xbox", "ea", "gog", "epic"] {
+        let .Some(spec) = playcaddy.auth.store_auth_spec(id) else { fail AppError.Auth }
+        let cases: Vec<(BrowserPlan, StoreSignInOutcome)> = [(.Cancelled, .Cancelled), (.TimedOut, .TimedOut), (.Unsupported, .Unsupported),
+            (.CleanupFailed, .CleanupFailed), (.WrongState, .Failed)]
+        for (window, reason) in cases {
+            provide { NoSeal, DesktopWindow(window), RefusedExchange(0), std.sys.Clock.Fixed } {
+                assert (try authorize_store(spec)).err() == .Some(reason)
+            }
+        }
+    }
+}
+
+test "pr7d: reject lookalike or ambiguous callbacks" {
+    let callback = "https://embed.gog.com/on_login_success"
+    for text in ["$callback.bad?code=example", "$callback?code=fixture&code=other", "$callback?error=x&code=fixture", "$callback?code=fixture#extra"] {
+        assert (try gog_code(std.Redacted.new(text.clone()))).is_err()
+    }
+    for text in [r#"{"authorizationCode":"fixture","authorizationCode":"other"}"#, "null", "{}", r#"{"authorizationCode":"fixture"} trailing"#] {
+        assert (try desktop_exchange("epic", "", std.Redacted.new(text.clone()), std.Redacted.new("fixture"))).is_err()
+    }
+    provide { std.sys.Clock.Fixed } {
+        let prefix = "https://www.ea.com/"
+        for text in ["$prefix?access_token=fixture", "$prefix#access_token=fixture", "$prefix#access_token=fixture&access_token=other&expires_in=1",
+            "${prefix}x#access_token=fixture&expires_in=1", "$prefix#access_token=fixture&expires_in=1&error=x"] {
+            assert (try parse_fragment("ea", std.Redacted.new(text.clone()), prefix, "")).is_err()
+        }
+    }
+}
+
+test "pr7d: pin request methods, credentials and paths before serializing redacted fields" {
+    let callback = "https://embed.gog.com/on_login_success"
+    let req = desktop_exchange("gog", "https://auth.gog.com/token", std.Redacted.new("$callback?code=example"), std.Redacted.new("fixture"))?
+    assert allowed_store_request(req)
+    for url in ["https://auth.gog.com.evil.example/token", "http://auth.gog.com/token", "https://auth.gog.com/token?next=x", playcaddy.auth.XBOX_USER] {
+        assert !allowed_store_request(WebRequest { url: url.clone(), ..req.clone() })
+    }
+    for method in ["PUT", "POST", "DELETE"] { assert !allowed_store_request(WebRequest { method: method.clone(), ..req.clone() }) }
+    let changed = req.clone()
+    changed.query[3].0 = "redirect_uri"
+    assert !allowed_store_request(changed)
+    let epic = desktop_exchange("epic", "https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token",
+        std.Redacted.new(r#"{"authorizationCode":"example"}"#), std.Redacted.new("fixture"))?
+    assert allowed_store_request(epic) && !std.text.show(epic.headers[0].1).contains("fixture") && !std.text.show(epic.body).contains("example")
+    assert !allowed_store_request(WebRequest { method: "GET", ..epic.clone() })
+    assert !allowed_store_request(WebRequest { url: req.url.clone(), ..epic.clone() })
+    assert !allowed_store_request(WebRequest { url: "${epic.url}/extra", ..epic.clone() })
+    assert !std.text.show(req.query[3].1).contains("example") && !std.text.show(req.address()).contains("fixture")
 }
