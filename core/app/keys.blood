@@ -11,6 +11,8 @@ pub service PluginKeys {
     fn seal(binding: str, secret: std.Redacted<str>) -> Option<Vec<u8>>;
     fn open(binding: str, sealed: Vec<u8>) -> Option<std.Redacted<str>>;
     fn pkce() -> Option<SignInProof> { .None }
+    fn store_client(provider: str) -> str { "" }
+    fn store_post(request: WebRequest) -> WebReply { .NoAnswer }
     fn webview(provider: str, url: str, callback: str, title: str) -> SignInWindow { .Unsupported }
 }
 
@@ -350,13 +352,9 @@ priv fn session_path(app: AppRuntime, spec: playcaddy.auth.StoreAuthSpec) -> str
 priv const MAX_SEALED_SESSION: u64 = 65_536
 
 priv fn valid_session_token(spec: playcaddy.auth.StoreAuthSpec, value: std.Redacted<str>) -> bool {
-    let text: view str = value.expose()
-    if text.len() < MIN_SECRET || text.len() > 8192 { return false }
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if b <= 32 || b >= 127 { return false }
-    }
+    if !valid_access_token(value) { return false }
     if spec.header == .XboxLive {
+        let text: view str = value.expose()
         let .Ok(separator) = (try text.find(";")) else { return false }
         if separator == 0 || text.len() - separator - 1 < MIN_SECRET || text[separator + 1..].contains(";") { return false }
     }
@@ -484,6 +482,10 @@ pub fn begin_store_webview_signin(provider: str) -> SignInResult needs { PluginK
     let .Some(proof) = PluginKeys.pkce() else { return .Unsupported }
     let client = std.sys.Env.var("PLAYCADDY_${std.text.upper(spec.provider)}_CLIENT_ID") ?? ""
     if client.is_empty() || client.len() > 256 { return .NotConfigured }
+    code_signin(spec, proof, client)
+}
+
+priv fn code_signin(spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, client: str) -> SignInResult needs { PluginKeys, std.sys.Clock } {
     let broker = playcaddy.auth.Broker.new()
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let .Some(url) = start_store_login(mut broker, spec, proof, client, now) else { return .Failed }
@@ -491,13 +493,18 @@ pub fn begin_store_webview_signin(provider: str) -> SignInResult needs { PluginK
     finish_store_login(mut broker, result, std.sys.Clock.wall().ns / 1_000_000_000)
 }
 
-priv fn start_store_login(mut broker: playcaddy.auth.Broker, spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, client: str, now: i64) -> Option<str> {
+priv fn start_store_login(mut broker: playcaddy.auth.Broker, spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, client: str, now: i64, fragment: bool = false) -> Option<str> {
     let login = playcaddy.auth.Login { provider: spec.provider.clone(), flow: .WebView2Fallback, state: proof.state.clone(),
         challenge: proof.challenge.clone(), verifier: proof.verifier.clone(), expires_at_s: now + 300 }
     if !spec.start_url.starts_with("https://") || !spec.auth_hosts.contains(host_of(spec.start_url)) { return .None }
     if (try broker.begin(move login, now)).is_err() { return .None }
-    let url = "${spec.start_url}?response_type=code&client_id=${percent(client)}&redirect_uri=${percent(spec.callback_prefix)}"
-    url.push("&state=${proof.state}&code_challenge=${proof.challenge}&code_challenge_method=S256")
+    let response = if fragment { "token" } else { "code" }
+    let url = "${spec.start_url}?response_type=$response&client_id=${percent(client)}&redirect_uri=${percent(spec.callback_prefix)}"
+    url.push("&state=${proof.state}")
+    if !fragment { url.push("&code_challenge=${proof.challenge}&code_challenge_method=S256") }
+    if spec.provider == "xbox" { url.push("&scope=Xboxlive.signin") }
+    if spec.provider == "ea" { url.push("&prompt=login") }
+    if spec.provider == "gog" { url.push("&layout=client2") }
     .Some(url)
 }
 
