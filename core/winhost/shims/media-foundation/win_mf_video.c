@@ -63,13 +63,24 @@ static BOOL CALLBACK find_media(PINIT_ONCE once, PVOID parameter, PVOID *context
     }
     HMODULE reader = system_library(L"mfreadwrite.dll");
     HMODULE graphics = system_library(L"d3d11.dll");
-    return find_function(platform, "MFStartup", &media.startup) &&
-           find_function(platform, "MFShutdown", &media.shutdown) &&
-           find_function(platform, "MFCreateAttributes", &media.create_attributes) &&
-           find_function(platform, "MFCreateMediaType", &media.create_media_type) &&
-           find_function(platform, "MFCreateDXGIDeviceManager", &media.create_device_manager) &&
-           find_function(reader, "MFCreateSourceReaderFromURL", &media.create_reader) &&
-           find_function(graphics, "D3D11CreateDevice", &media.create_device);
+    bool found = find_function(platform, "MFStartup", &media.startup) &&
+                 find_function(platform, "MFShutdown", &media.shutdown) &&
+                 find_function(platform, "MFCreateAttributes", &media.create_attributes) &&
+                 find_function(platform, "MFCreateMediaType", &media.create_media_type) &&
+                 find_function(platform, "MFCreateDXGIDeviceManager", &media.create_device_manager) &&
+                 find_function(reader, "MFCreateSourceReaderFromURL", &media.create_reader) &&
+                 find_function(graphics, "D3D11CreateDevice", &media.create_device);
+    if (!found) {
+        /* Or each further try would hold them once more. */
+        FreeLibrary(platform);
+        if (reader != NULL) {
+            FreeLibrary(reader);
+        }
+        if (graphics != NULL) {
+            FreeLibrary(graphics);
+        }
+    }
+    return found;
 }
 
 struct pc_video_context {
