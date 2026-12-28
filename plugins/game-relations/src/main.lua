@@ -230,12 +230,11 @@ local function settings()
     local summary = chain.live()
     local rows = {{label = 'Últimas relaciones', value = summary and caddy.day(summary.at) or 'Nunca'}}
     if summary then rows[2] = {label = 'Juegos relacionados entre sí', value = tostring(summary.games)} end
-    return 'metadata-rows', {rows = rows}
+    return 'metadata-rows', {rows = rows}, caddy.button('game-relations.rebuild', 'Volver a relacionar los juegos')
 end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
-        ['game.context_actions'] = function() return caddy.button('game-relations.rebuild', 'Volver a relacionar los juegos') end,
         ['settings.game-relations'] = settings,
         ['details.game-relations'] = neighbours,
     })

@@ -157,12 +157,11 @@ local function settings()
         rows[2] = {label = 'Juegos repasados', value = tostring(summary.games)}
         rows[3] = {label = 'Estudios y editoras', value = tostring(summary.companies)}
     end
-    return 'metadata-rows', {rows = rows}
+    return 'metadata-rows', {rows = rows}, caddy.button('company-companion.refresh', 'Repasar los estudios y las editoras')
 end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
-        ['game.context_actions'] = function() return caddy.button('company-companion.refresh', 'Repasar los estudios y las editoras') end,
         ['settings.company-companion'] = settings,
         ['details.game-relations'] = details,
     })

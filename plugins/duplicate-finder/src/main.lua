@@ -207,9 +207,11 @@ local function more(rows, hidden)
     if hidden > 0 then rows[#rows + 1] = {label = 'Y más', value = hidden .. ' juegos que no caben aquí'} end
 end
 
+local function again() return caddy.button('duplicate-finder.scan', 'Buscar copias parecidas') end
+
 local function settings()
     local summary, get = caddy.chain.live()
-    if not summary then return 'metadata-rows', {rows = {{label = 'Última búsqueda', value = 'Nunca'}}} end
+    if not summary then return 'metadata-rows', {rows = {{label = 'Última búsqueda', value = 'Nunca'}}}, again() end
     local clusters, undecided = get('clusters') or {}, still_undecided(get('undecided') or {})
     local rows = {{label = 'Última búsqueda', value = caddy.day(summary.at) or 'Nunca'},
         {label = 'Juegos revisados', value = tostring(summary.scanned)},
@@ -230,12 +232,11 @@ local function settings()
             value = #cluster.game_ids .. ' copias: ' .. reasons(cluster)}
     end
     more(rows, #clusters - SHOWN)
-    return 'metadata-rows', {rows = rows}
+    return 'metadata-rows', {rows = rows}, again()
 end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
-        ['game.context_actions'] = function() return caddy.button('duplicate-finder.scan', 'Buscar copias parecidas') end,
         ['settings.duplicate-finder'] = settings,
     })
 end

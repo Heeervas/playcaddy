@@ -89,7 +89,7 @@ test('the page of a game lists its neighbours by the name they have now', functi
     same(view('details.game-relations').payload.items, { { title = 'Wings', game_id = 2 }, { title = '(Four)', game_id = 4 } })
     local rows = view('settings.game-relations').payload.rows
     same({ rows[1].value, rows[2].value }, { '1/1/2026', '8' })
-    same(view('game.context_actions').payload.actions[1].id, 'game-relations.rebuild')
+    same(view('settings.game-relations').more[1].payload.actions[1].id, 'game-relations.rebuild')
     fails(press('other'), 'Game Relations no conoce esa acción')
 end)
 

@@ -143,12 +143,11 @@ local function settings()
     for i, game in ipairs(current(last and last.picks or {})) do
         rows[i + 1] = {label = tostring(i), value = caddy.plain(game.name) .. ' · ' .. subtitle(game)}
     end
-    return 'metadata-rows', {rows = rows}
+    return 'metadata-rows', {rows = rows}, caddy.button('play-next.refresh', 'Actualizar las sugerencias')
 end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
-        ['game.context_actions'] = function() return caddy.button('play-next.refresh', 'Actualizar las sugerencias') end,
         ['fullscreen.home'] = shelf,
         ['settings.play-next'] = settings,
     })

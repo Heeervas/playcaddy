@@ -51,7 +51,7 @@ test('the settings show when, how many and the names as they are now', function(
     local rows = settings()
     same({ rows[1].value, rows[2].value, rows[3].value, rows[4].value }, { '1/1/2026', '8', '0', '1' })
     same(rows[5], { label = 'Quest II, (renombrado)', value = '4 copias: mismo título, otra edición, otra forma de escribir el número' })
-    same(view('game.context_actions').payload.actions[1].id, 'duplicate-finder.scan')
+    same(view('settings.duplicate-finder').more[1].payload.actions[1].id, 'duplicate-finder.scan')
 end)
 
 test('a cut at any point ends in the same result, and he always sees a whole one', function()

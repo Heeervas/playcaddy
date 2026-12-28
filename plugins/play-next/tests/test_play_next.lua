@@ -85,7 +85,7 @@ test('the shelf and the settings show plain titles in Spanish', function()
     same({ cards()[1].title, cards()[1].subtitle }, { '(b)x(/b)javascript_alert(1)', 'Empezado' })
     local rows = settings()
     same({ rows[1].value, rows[3].label, rows[3].value }, { '1/1/2026', '2', 'Popular · Sin empezar' })
-    same(view('game.context_actions').payload.actions[1].id, 'play-next.refresh')
+    same(view('settings.play-next').more[1].payload.actions[1].id, 'play-next.refresh')
     same(library_sync('{}'), 'null')
 end)
 

@@ -302,11 +302,7 @@ local function badge_items(game)
 end
 
 local function buttons(game)
-    local actions = {{id = 'extra-metadata.scan_library', label = 'Buscar en toda la biblioteca'}}
-    if guid_of(game) then
-        table.insert(actions, 1, {id = 'extra-metadata.scan', label = 'Buscar logotipo, tráiler y música'})
-    end
-    return 'actions', {actions = actions}
+    if guid_of(game) then return caddy.button('extra-metadata.scan', 'Buscar logotipo, tráiler y música') end
 end
 
 local function settings()
@@ -319,7 +315,7 @@ local function settings()
         rows[3] = {label = 'Archivos encontrados', value = tostring(last.found)}
         if last.failed > 0 then rows[4] = {label = 'Archivos que no se pudieron añadir', value = tostring(last.failed)} end
     end
-    return 'metadata-rows', {rows = rows}
+    return 'metadata-rows', {rows = rows}, caddy.button('extra-metadata.scan_library', 'Buscar en toda la biblioteca')
 end
 
 function ui_resolve(raw)

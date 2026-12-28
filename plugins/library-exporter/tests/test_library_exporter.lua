@@ -77,7 +77,7 @@ end)
 
 test('one button, and nothing to say before the first export', function()
     shelve(SHELF)
-    same(view('game.context_actions').payload.actions, { { id = 'library-exporter.export', label = 'Exportar toda la biblioteca a CSV' } })
+    same(view('settings.library-exporter').more[1].payload.actions, { { id = 'library-exporter.export', label = 'Exportar toda la biblioteca a CSV' } })
     same(view('settings.library-exporter').payload.rows[1].value, 'Nunca')
     same(library_sync('{}'), '{"ok":true}')
 end)

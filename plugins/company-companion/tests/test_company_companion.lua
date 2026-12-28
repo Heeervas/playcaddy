@@ -80,7 +80,7 @@ test('names are shown as they are now and as plain text', function()
     same(#shown(1), 1)
     local rows = view('settings.company-companion').payload.rows
     same({ rows[1].value, rows[2].value, rows[3].value }, { '1/1/2026', '5', '4' })
-    same(view('game.context_actions').payload.actions[1].id, 'company-companion.refresh')
+    same(view('settings.company-companion').more[1].payload.actions[1].id, 'company-companion.refresh')
 end)
 
 finish_tests()

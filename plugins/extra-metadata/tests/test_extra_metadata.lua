@@ -173,10 +173,10 @@ end)
 
 test('the button for one game is only offered to a game that can have a folder', function()
     on_disk()
-    local actions = view('game.context_actions').payload.actions
-    same({ actions[1].id, actions[2].id }, { 'extra-metadata.scan', 'extra-metadata.scan_library' })
+    same(view('game.context_actions').payload.actions[1].id, 'extra-metadata.scan')
     about(3)
-    same(#view('game.context_actions').payload.actions, 1)
+    same(view('game.context_actions'), nil)
+    same(view('settings.extra-metadata').more[1].payload.actions[1].id, 'extra-metadata.scan_library')
     same(settings()[1].value, 'Nunca')
 end)
 

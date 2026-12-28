@@ -82,13 +82,12 @@ local function settings()
         rows[2] = {label = 'Juegos incluidos en PC Game Pass', value = tostring(stored.count)}
         rows[3] = {label = 'Se van pronto', value = tostring(stored.leaving_count)}
     end
-    return 'metadata-rows', {rows = rows}
+    return 'metadata-rows', {rows = rows}, caddy.button('gamepass-catalog.refresh', 'Actualizar el catálogo')
 end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
         ['settings.gamepass-catalog'] = settings,
-        ['game.context_actions'] = function() return caddy.button('gamepass-catalog.refresh', 'Actualizar el catálogo') end,
         ['game.badges'] = badges,
         ['details.details'] = details,
     })

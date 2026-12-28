@@ -85,19 +85,20 @@ function job_run(raw)
     return caddy.answer(raw, function(request) return export_page(request.payload, request) end)
 end
 
+local function again() return caddy.button('library-exporter.export', 'Exportar toda la biblioteca a CSV') end
+
 local function settings()
     local last = caddy.load('last_export')
-    if not last then return 'metadata-rows', {rows = {{label = 'Última exportación', value = 'Nunca'}}} end
+    if not last then return 'metadata-rows', {rows = {{label = 'Última exportación', value = 'Nunca'}}}, again() end
     return 'metadata-rows', {rows = {
         {label = 'Última exportación', value = caddy.day(last.at) or 'Sin fecha'},
         {label = 'Archivo', value = last.path},
         {label = 'Juegos exportados', value = tostring(last.count)},
-    }}
+    }}, again()
 end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
-        ['game.context_actions'] = function() return caddy.button('library-exporter.export', 'Exportar toda la biblioteca a CSV') end,
         ['settings.library-exporter'] = settings,
     })
 end
