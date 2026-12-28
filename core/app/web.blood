@@ -5,7 +5,6 @@ namespace playcaddy.app
 priv const MAX_REPLY_BODY: i64 = 900_000
 priv const MAX_PICTURE_BYTES: u32 = 16_777_216
 priv const MAX_VIDEO_BYTES: u32 = 67_108_864
-/// Also the longest that closing the app can take because of a server that does not answer.
 priv const MAX_WEB_MS: i64 = 10_000
 priv const MAX_REDIRECTS: u64 = 3
 
@@ -84,23 +83,21 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
         run.web = .Some(wait)
         return
     }
-    match reply {
-        .NoAnswer => run.talk.refuse(wait.id, "the server did not answer"),
-        .TooLarge => run.talk.refuse(wait.id, "the response is too large"),
-        .Answer { status, headers, body } => {
-            if status is 301 | 302 | 303 | 307 | 308 {
-                if !follow(mut run, wait, headers) { run.talk.refuse(wait.id, "the server sent the request somewhere else") }
-                return
-            }
-            match wait.wanted {
-                .Text => run.talk.reply(wait.id, web_text(status, headers, body)),
-                .Media(ask) => {
-                    if status != 200 { return run.talk.refuse(wait.id, "the server answered $status") }
-                    match store_media(app, run, mut runner, ask, body)? {
-                        .Reply(result) => run.talk.reply(wait.id, result),
-                        .Refuse(reason) => run.talk.refuse(wait.id, reason),
-                    }
-                },
+    if reply is .NoAnswer { return run.talk.refuse(wait.id, "the server did not answer") }
+    if reply is .TooLarge { return run.talk.refuse(wait.id, "the response is too large") }
+    // Taken apart by moving it: a `match` would copy the whole video.
+    let .Answer { status, headers, body } = move reply else { return }
+    if status is 301 | 302 | 303 | 307 | 308 {
+        if !follow(mut run, wait, headers) { run.talk.refuse(wait.id, "the server sent the request somewhere else") }
+        return
+    }
+    match wait.wanted {
+        .Text => run.talk.reply(wait.id, web_text(status, headers, body)),
+        .Media(ask) => {
+            if status != 200 { return run.talk.refuse(wait.id, "the server answered $status") }
+            match store_media(app, run, mut runner, ask, move body)? {
+                .Reply(result) => run.talk.reply(wait.id, result),
+                .Refuse(reason) => run.talk.refuse(wait.id, reason),
             }
         },
     }
@@ -164,13 +161,14 @@ priv fn media_extension(role: str, body: Vec<u8>) -> Option<str> {
     if body.len() > 4 && body[0..4].to_vec() == [26, 69, 223, 163] { .Some("webm") } else { .None }
 }
 
-priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, ask: MediaAsk, body: Vec<u8>) -> HostAnswer needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, ask: MediaAsk, move body: Vec<u8>) -> HostAnswer needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let .Job(job) = run.purpose else { return .Refuse("not now") }
     let .Some(extension) = media_extension(ask.role, body) else { return .Refuse("this is not a picture or a video that PlayCaddy can show") }
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
     let .Ok(game) = (try playcaddy.db.get_game(mut db, ask.game_id)) else { return .Refuse("not found: game") }
-    let picture = NewPicture { role: ask.role.clone(), extension, bytes: std.bytes.Bytes.from_vec(body.clone()) }
+    let byte_size = body.len().to_i64()
+    let picture = NewPicture { role: ask.role.clone(), extension, bytes: std.bytes.Bytes.from_vec(move body) }
     let location = picture_location(game.legacy_guid, ask.game_id, picture)
     let .Ok(path) = (try playcaddy.media.resolve_media(app.root, location)) else { return .Refuse("the picture could not be kept") }
     // The name comes from the content, so a file with this name already holds these bytes.
@@ -185,7 +183,7 @@ priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, a
     let w = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone(), job: job.id, attempt: job.attempts, interactive: job.priority == .Interactive }
     let target = "media.import/${ask.role}/${ask.game_id}${if ask.role == "screenshot" { "/${ask.key}" } else { "" }}"
     let done = try playcaddy.db.plugin_write(mut db, w, target, ask.key, { mut tx: playcaddy.db.Database =>
-        let reply = playcaddy.db.place_media(mut tx, w, ask.game_id, playcaddy.db.MediaChange { role: ask.role.clone(), location: location.clone(), byte_size: body.len().to_i64() })?
+        let reply = playcaddy.db.place_media(mut tx, w, ask.game_id, playcaddy.db.MediaChange { role: ask.role.clone(), location: location.clone(), byte_size })?
         last_look(mut tx, run.manifest, w)?
         reply
     })
