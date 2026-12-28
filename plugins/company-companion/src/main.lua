@@ -1,7 +1,10 @@
--- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local null = {}
-local ARRAY = {}
-local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+-- Protocol v1 JSON strings. No module loader in the sandbox.
+local null, array = {}, {}
+local function list(t) return type(t) == 'table' and getmetatable(t) == array end
+local function object(t) return type(t) == 'table' and t ~= null and not list(t) end
+local escapes = {['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t'}
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\'}
+for i = 0, 31 do ESC_MAP[string.char(i)] = string.format('\\u%04x', i) end
 
 local function utf8(n)
     local function tail(x) return 128 + math.floor(x) % 64 end
@@ -11,36 +14,38 @@ local function utf8(n)
     return string.char(240 + math.floor(n / 262144), tail(n / 4096), tail(n / 64), tail(n))
 end
 
+local sub, find, byte, match = string.sub, string.find, string.byte, string.match
 local function decode(s)
-    assert(type(s) == 'string' and #s <= 65536)
+    assert(type(s) == 'string' and #s <= 1048576)
     local pos = 1
-    local function peek()
-        local b = s:byte(pos)
-        if b and b > 32 then return s:sub(pos, pos) end
-        pos = s:find('[^ \r\n\t]', pos) or #s + 1
-        return s:sub(pos, pos)
+    local function skip_space()
+        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
+        return sub(s, pos, pos)
     end
     local function hex()
-        local h = s:match('^%x%x%x%x', pos)
+        local h = assert(match(s, '^%x%x%x%x', pos))
         pos = pos + 4
-        return tonumber(assert(h), 16)
+        return tonumber(h, 16)
     end
     local function quoted()
-        local parts = {}
+        local parts
         pos = pos + 1
         while true do
-            local stop = assert(s:find('["\\%c]', pos))
-            parts[#parts + 1] = s:sub(pos, stop - 1)
+            local stop = assert(find(s, '["\\%z\1-\31]', pos))
+            local part = sub(s, pos, stop - 1)
             pos = stop + 1
-            local c = s:sub(stop, stop)
+            local c = sub(s, stop, stop)
+            if c == '"' and not parts then return part end
+            parts = parts or {}
+            parts[#parts + 1] = part
             if c == '"' then return table.concat(parts) end
             assert(c == '\\')
-            local esc = s:sub(pos, pos)
+            local esc = sub(s, pos, pos)
             pos = pos + 1
             if esc == 'u' then
                 local n = hex()
                 if n >= 55296 and n <= 56319 then
-                    assert(s:sub(pos, pos + 1) == '\\u')
+                    assert(sub(s, pos, pos + 1) == '\\u')
                     pos = pos + 2
                     local low = hex()
                     assert(low >= 56320 and low <= 57343)
@@ -55,376 +60,346 @@ local function decode(s)
     end
     local function value(depth)
         assert(depth <= 16)
-        local c = peek()
-        if c == '"' then return quoted() end
+        local c = sub(s, pos, pos)
+        if c <= ' ' then c = skip_space() end
+        if c == '"' then
+            local plain, next_pos = match(s, '^"([^"\\%z\1-\31]*)"()', pos)
+            if not next_pos then return quoted() end
+            pos = next_pos
+            return plain
+        end
         if c == '{' or c == '[' then
-            local result = c == '[' and setmetatable({}, ARRAY) or {}
-            local close = c == '{' and '}' or ']'
+            local result, close = {}, c == '{' and '}' or ']'
+            local is_object, null_keys = c == '{', nil
+            if not is_object then setmetatable(result, array) end
             pos = pos + 1
-            if peek() ~= close then
-                local seen = c == '{' and {}
+            local first = sub(s, pos, pos)
+            if first <= ' ' then first = skip_space() end
+            if first ~= close then
                 while true do
-                    if seen then
-                        assert(peek() == '"')
-                        local key = quoted()
-                        assert(not seen[key] and peek() == ':')
-                        seen[key] = true
-                        pos = pos + 1
-                        local v = value(depth + 1)
-                        if v ~= null then result[key] = v end
+                    if is_object then
+                        -- Compact field names include the colon in one scan. Escaped
+                        -- keys and spaced JSON still use the full string parser.
+                        local key, digits, next_pos = match(s, '^"([%w_]+)":(%d*)()', pos)
+                        if next_pos then
+                            pos = next_pos
+                        else
+                            assert(skip_space() == '"')
+                            key = quoted()
+                            assert(skip_space() == ':')
+                            pos = pos + 1
+                        end
+                        assert(result[key] == nil and depth < 16)
+                        -- Compact counters and IDs dominate library snapshots.
+                        local v
+                        if next_pos and digits ~= '' then
+                            local suffix = byte(s, pos)
+                            if suffix == 44 or suffix == 125 then -- comma or closing brace
+                                assert(#digits == 1 or byte(digits) ~= 48)
+                                v = assert(tonumber(digits))
+                                assert(v < math.huge)
+                            else
+                                -- A fraction or exponent needs the full number grammar.
+                                pos = pos - #digits
+                            end
+                        end
+                        if v == nil then v = value(depth + 1) end
+                        result[key] = v
+                        if v == null then
+                            null_keys = null_keys or {}
+                            null_keys[#null_keys + 1] = key
+                        end
                     else
-                        -- Keep null array slots so ipairs reaches later elements.
                         result[#result + 1] = value(depth + 1)
                     end
-                    local delimiter = peek()
-                    if delimiter == close then break end
-                    assert(delimiter == ',')
+                    local sep = sub(s, pos, pos)
+                    if sep <= ' ' then sep = skip_space() end
+                    if sep == close then break end
+                    assert(sep == ',')
                     pos = pos + 1
                 end
             end
             pos = pos + 1
+            -- Keep nulls until duplicate-key validation finishes.
+            if null_keys then
+                for _, key in ipairs(null_keys) do result[key] = nil end
+            end
             return result
         end
-        local token = assert(s:match('^[%w%.%+%-]+', pos))
+        local token = assert(match(s, '^[%w%.%+%-]+', pos))
         pos = pos + #token
         if token == 'null' then return null end
         if token == 'true' then return true end
         if token == 'false' then return false end
-        if token:match('^[1-9]%d*$') or token == '0' then
-            local integer = assert(tonumber(token))
-            assert(integer < math.huge)
-            return integer
-        end
-        local mantissa = token:gsub('[eE][+-]?%d+$', '')
+        -- Lua's tonumber also accepts hex, leading plus and incomplete decimals.
+        local mantissa = token:match('^([^eE]+)[eE][+-]?%d+$') or token
         assert(not mantissa:match('^%-?0%d'))
         assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
-        local number = assert(tonumber(token))
-        assert(math.abs(number) < math.huge)
-        return number
+        local n = assert(tonumber(token))
+        assert(math.abs(n) < math.huge)
+        return n
     end
     local result = value(0)
-    assert(peek() == '')
+    assert(skip_space() == '')
     return result
 end
 
-local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t'}
-for i = 0, 31 do
-    local c = string.char(i)
-    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
-end
-ESC_MAP[string.char(127)] = '\\u007f'
-
-local function is_list(v)
-    return type(v) == 'table' and (#v > 0 or getmetatable(v) == ARRAY)
-end
-
--- Object keys are fixed schema fields. Stable order also makes retries deterministic.
+-- Only fixed-schema objects and ordered arrays are emitted. Keep field order
+-- stable across worker restarts for the content fingerprint.
 local function encode(v)
     if v == null or v == nil then return 'null' end
-    if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'number' then return string.format(v % 1 == 0 and '%.0f' or '%.15g', v) end
-    if type(v) == 'string' then return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"' end
+    if type(v) == 'boolean' then return tostring(v) end
+    if type(v) == 'string' then return '"' .. v:gsub('["\\%z\1-\31]', ESC_MAP) .. '"' end
     local out = {}
-    if is_list(v) then
+    if #v > 0 or list(v) then
         for i, item in ipairs(v) do out[i] = encode(item) end
         return '[' .. table.concat(out, ',') .. ']'
     end
-    local keys = {}
-    for key in pairs(v) do keys[#keys + 1] = key end
-    table.sort(keys)
-    for i, key in ipairs(keys) do out[i] = encode(key) .. ':' .. encode(v[key]) end
+    for k in pairs(v) do out[#out + 1] = k end
+    table.sort(out)
+    for i, k in ipairs(out) do out[i] = encode(k) .. ':' .. encode(v[k]) end
     return '{' .. table.concat(out, ',') .. '}'
 end
 
--- Two rolling checksums, with products below Lua's exact integer limit.
-local function digest(s)
-    local a, b = 5381, 17
-    for i = 1, #s, 4 do
-        local x, y, z, w = s:byte(i, i + 3)
-        local word = ((x * 256 + (y or 0)) * 256 + (z or 0)) * 256 + (w or 0)
-        a = (a * 65537 + word) % 4294967291
-        b = (b * 65599 + word) % 4294967279
-    end
-    return string.format('%08x%08x', a, b)
-end
-
-local function rpc(method, args, write)
-    local params = encode(args)
-    if write then
-        local key = digest(method .. ':' .. params)
-        params = '{"idempotency_key":"' .. key .. '",' .. params:sub(2)
-    end
-    local ok, raw = pcall(host_call, method, params)
+-- `once` names a write, so that the same one repeated by a job changes nothing.
+local function rpc(method, args, once)
+    if once then args.idempotency_key = 'company-companion:' .. once end
+    local ok, raw = pcall(host_call, method, encode(args))
     if not ok then return nil end
     local parsed, result = pcall(decode, raw)
-    if not parsed or type(result) ~= 'table' or result == null or result.error or result.ok == false then return nil end
-    if write and result.ok ~= true then return nil end
-    return result
+    if parsed and object(result) and result.ok ~= false then return result end
 end
+
+-- What he reads when something fails. `code` is for the tests and whoever looks at the job.
+local said = {
+    library_unavailable = 'No se pudo leer tu biblioteca',
+    not_saved = 'No se pudieron guardar los estudios y editoras',
+    not_queued = 'El repaso de estudios y editoras se quedó a medias, vuelve a intentarlo',
+    unknown_action = 'Company Companion no conoce esa acción',
+}
+local function failure(code) return encode({ok = false, code = code, error = said[code]}) end
 
 local function valid_id(id)
     return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
 end
 
-local function failure(reason)
-    return encode({ok = false, error = reason})
+local function load(key)
+    local reply = rpc('kv.get', {key = key})
+    return reply and reply.value
+end
+
+local function save(key, value, step)
+    return rpc('kv.set', {key = key, value = value}, key .. ':' .. step)
+end
+
+-- Sanitize display copies only, never KV identities. Remove controls before
+-- matching schemes so a split prefix cannot reappear after filtering.
+local function sanitize(s)
+    s = s:gsub('[%z\1-\31\127]', '')
+    s = s:gsub('<', '('):gsub('>', ')')
+    if s:find(':', 1, true) then
+        s = s:gsub('[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:', 'javascript_')
+        s = s:gsub('[vV][bB][sS][cC][rR][iI][pP][tT]:', 'vbscript_')
+        s = s:gsub('[dD][aA][tT][aA]:[tT][eE][xX][tT]/[hH][tT][mM][lL]', 'data_text_html')
+    end
+    return s
+end
+
+local function ui(slot, component, payload)
+    return encode({slot = slot, component = component, payload = payload})
 end
 
 function initialize() return '{"protocol":1}' end
 function shutdown() return '{"ok":true}' end
 
-local function game_id(p)
-    if p.game ~= nil and type(p.game) ~= 'table' then return nil end
-    local nested = p.game and p.game.id
-    if nested and p.game_id and nested ~= p.game_id then return nil end
-    local id = p.game_id or nested
-    if valid_id(id) then return id end
-end
-
-local function lookup(id)
-    local reply = rpc('games.query', {game_id = id, include_hidden = true, include_companies = true,
-        hide_secondary_duplicates = false})
-    if reply and is_list(reply.games) then
-        for _, game in ipairs(reply.games) do
-            if type(game) == 'table' and game.id == id then return game end
-        end
-    end
-end
-
-local ACTION = 'company-companion.refresh'
-
-local PAGE = 6
-local MAX_GAMES = 24
-local SAMPLE = 5
-
+-- Each company of a game once per role: publishing a title is not a development credit.
+local roles = {{field = 'developers', mark = 'd', name = 'estudio'}, {field = 'publishers', mark = 'p', name = 'editora'}}
 local function companies(game)
-    local result, seen = {}, {}
-    for _, role in ipairs({'developer', 'publisher'}) do
-        local names = game[role .. 's'] or game[role]
-        if type(names) == 'string' then names = {names} end
-        if names ~= nil and not is_list(names) then return nil end
-        for _, name in ipairs(names or {}) do
-            if type(name) == 'table' then name = name.name end
-            if type(name) ~= 'string' or #name > 128 then return nil end
-            name = name:gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '')
-            local key = role .. ':' .. name:lower()
+    local out, seen = {}, {}
+    for _, role in ipairs(roles) do
+        for _, label in ipairs(list(game[role.field]) and game[role.field] or {}) do
+            local name = label:gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '')
+            local key = role.mark .. ':' .. name:lower()
             if name ~= '' and not seen[key] then
                 seen[key] = true
-                result[#result + 1] = {key = key, role = role, name = name}
+                out[#out + 1] = {key = key, name = name, role = role.name}
             end
         end
     end
-    return result
+    return out
 end
 
-local function add(d, game)
-    local seconds = game.effective_playtime_s or game.playtime_s or 0
-    if seconds ~= 0 and not valid_id(seconds) then return false end
-    d.owned = d.owned + 1
-    if game.is_installed == true or game.installed == true then d.installed = d.installed + 1 end
-    d.seconds = d.seconds + seconds
-    local rating = game.user_score or game.rating
-    if type(rating) == 'number' and rating >= 0 and rating <= 100 then
-        d.rated = d.rated + 1
-        d.score = d.score + rating
-    end
-    local status = game.completion_status
-    if game.completed == true or (type(status) == 'string' and status:lower() == 'completed') then
-        d.completed = d.completed + 1
-    end
-    if #d.games < SAMPLE then d.games[#d.games + 1] = {id = game.id, name = game.name} end
-    return true
+-- Companies are stored by bucket, so that a page of a game reads only a few small values.
+local BUCKETS = 32
+local function bucket(key)
+    local sum = 0
+    for i = 1, #key do sum = (sum * 31 + byte(key, i)) % 65521 end
+    return sum % BUCKETS
 end
 
--- Only reuse a complete, matching dossier from the broker, never unchecked KV fields.
-local function valid_dossier(d, company, generation)
-    if type(d) ~= 'table' or d.generation ~= generation or d.role ~= company.role
-        or type(d.name) ~= 'string' or #d.name > 128 or d.name:lower() ~= company.name:lower()
-        or not is_list(d.games) or #d.games > SAMPLE then return false end
-    for _, key in ipairs({'last_offset', 'owned', 'installed', 'seconds', 'completed', 'rated'}) do
-        if d[key] ~= 0 and not valid_id(d[key]) then return false end
-    end
-    if type(d.score) ~= 'number' or type(d.total_hours) ~= 'number'
-        or (d.average_rating ~= nil and type(d.average_rating) ~= 'number') then return false end
-    for _, game in ipairs(d.games) do
-        if type(game) ~= 'table' or not valid_id(game.id) or type(game.name) ~= 'string'
-            or #game.name > 256 then return false end
-    end
-    return true
-end
-
--- Key by role as well as company: publishing a title is not a development credit.
-local function dossier(company, generation, paged)
-    if paged then
-        local reply = rpc('kv.get', {key = company.key})
-        if not reply then return nil end
-        local old = reply.value
-        if old ~= nil and (type(old) ~= 'table' or type(old.generation) ~= 'string') then return nil end
-        if old and old.generation == generation then
-            if not valid_dossier(old, company, generation) then return nil end
-            return old
+local SAMPLE = 6 -- the game he looks at is one of them, so five others are left
+local counts = {'owned', 'installed', 'seconds', 'completed', 'score', 'rated'}
+local function add_game(buckets, game)
+    for _, company in ipairs(companies(game)) do
+        local place = bucket(company.key)
+        buckets[place] = buckets[place] or {}
+        local d = buckets[place][company.key]
+        if not d then
+            d = {name = company.name, owned = 0, installed = 0, seconds = 0, completed = 0, score = 0, rated = 0, games = {}}
+            buckets[place][company.key] = d
         end
+        d.owned = d.owned + 1
+        d.seconds = d.seconds + (game.effective_playtime_s or 0)
+        if game.is_installed == true then d.installed = d.installed + 1 end
+        if game.completed == true then d.completed = d.completed + 1 end
+        if game.user_score then d.score, d.rated = d.score + game.user_score, d.rated + 1 end
+        if #d.games < SAMPLE then d.games[#d.games + 1] = game.id end
     end
-    return {name = company.name, role = company.role, generation = generation, last_offset = -1,
-        owned = 0, installed = 0, seconds = 0, completed = 0, score = 0, rated = 0, games = {}}
 end
 
-local function aggregate(games, generation, offset, paged)
-    local groups, seen, credits = {}, {}, 0
-    for _, game in ipairs(games) do
-        if type(game) ~= 'table' or not valid_id(game.id) or seen[game.id] or type(game.name) ~= 'string'
-            or #game.name > 256 or not game.name:find('%S') then return nil end
-        seen[game.id] = true
-        local list = companies(game)
-        if not list then return nil end
-        for _, company in ipairs(list) do
-            credits = credits + 1
-            if credits > 24 then return nil end
-            local d = groups[company.key] or dossier(company, generation, paged)
-            if not d then return nil end
-            -- Replaying an acknowledged page must not increment totals again.
-            if d.last_offset < offset and not add(d, game) then return nil end
-            groups[company.key] = d
-        end
-    end
-    for _, d in pairs(groups) do
-        d.last_offset = math.max(d.last_offset, offset)
-        d.total_hours = d.seconds / 3600
-        if d.rated > 0 then d.average_rating = d.score / d.rated end
-    end
-    return groups
+-- The work is a chain of jobs. Each page of games leaves what it adds to every bucket in `part:<page>:<bucket>`;
+-- then the parts of each bucket are put together. `run` tells a chain that a newer one has taken its place.
+local PAGE = 500
+local MERGED = 8 -- buckets put together by one job
+local KIND = 'company-companion.step'
+
+local function next_job(work)
+    local step = encode(work.run) .. ':' .. work.stage .. ':' .. encode(work.after)
+    if not save('work', work, step) then return failure('not_saved') end
+    local payload = {run = work.run, stage = work.stage, after = work.after}
+    if not rpc('jobs.enqueue', {kind = KIND, payload = payload}, step) then return failure('not_queued') end
+    return encode({ok = true, pending = true, stage = work.stage, after = work.after})
 end
 
-local function refresh(p, offset)
-    local page = p
-    if p.games == nil then
-        page = rpc('games.query', {include_hidden = true, hide_secondary_duplicates = false,
-            include_companies = true, offset = offset, limit = PAGE, revision = p.revision})
+local function read_page(work)
+    local page = rpc('games.query', {after_id = work.after, limit = PAGE, include_hidden = false, hide_secondary_duplicates = true,
+        fields = {'developers', 'publishers', 'is_installed', 'effective_playtime_s', 'completed', 'user_score'}})
+    if not page or not list(page.games) or (page.has_more and #page.games == 0) then return failure('library_unavailable') end
+    local buckets = {}
+    for _, game in ipairs(page.games) do
+        if not object(game) or not valid_id(game.id) or game.id <= work.after then return failure('library_unavailable') end
+        work.after = game.id
+        add_game(buckets, game)
     end
-    if not page or not is_list(page.games) or page.truncated or #page.games > MAX_GAMES then
-        return failure('invalid_page')
+    work.games, work.parts = work.games + #page.games, work.parts + 1
+    for place, found in pairs(buckets) do
+        if not save('part:' .. encode(work.parts) .. ':' .. encode(place), {run = work.run, found = found}, encode(work.run)) then return failure('not_saved') end
     end
-    if p.revision ~= nil and page.revision ~= p.revision then return failure('revision_changed') end
-    local count = offset + #page.games
-    local more = page.has_more
-    if more ~= nil and type(more) ~= 'boolean' then return failure('invalid_page') end
-    if page.total ~= nil then
-        if (page.total ~= 0 and not valid_id(page.total)) or count > page.total then return failure('invalid_total') end
-        if more ~= nil and more ~= (count < page.total) then return failure('invalid_total') end
-        more = count < page.total
-    end
-    if more == nil then more = p.games == nil and #page.games == PAGE end
-    if more and (p.games ~= nil or #page.games == 0) then return failure('partial_snapshot') end
-    local generation = p.generation
-    if not generation then
-        local revision = page.revision or p.request_id
-        if more and not revision then return failure('missing_revision') end
-        generation = digest(encode(revision or page.games))
-    end
-    local groups = aggregate(page.games, generation, offset, more or offset > 0)
-    if not groups then return failure('invalid_snapshot') end
-    for key, d in pairs(groups) do
-        if not rpc('kv.set', {key = key, value = d}, true) then return failure('cache_failed') end
-    end
-    if more then
-        local payload = {generation = generation, offset = count, revision = page.revision}
-        if not rpc('jobs.enqueue', {kind = ACTION, payload = payload}, true) then return failure('enqueue_failed') end
-    elseif not rpc('kv.set', {key = 'current', value = generation}, true) then
-        return failure('cache_failed')
-    end
-    return encode({ok = true, pending = more, games = count})
+    if not page.has_more then work.stage, work.after = 'merge', 0 end
+    return next_job(work)
 end
 
-local function run(p)
-    p.generation = nil
-    return refresh(p, 0)
-end
-
-function library_sync(raw) return run(decode(raw)) end
-function metadata_resolve(raw) return run(decode(raw)) end
-function job_run(raw)
-    local p = decode(raw)
-    if p.offset == nil then return run(p) end
-    if not valid_id(p.offset) or type(p.generation) ~= 'string' or #p.generation ~= 16 or p.games ~= nil then
-        return failure('invalid_continuation')
-    end
-    return refresh(p, p.offset)
-end
-
-local function label(text)
-    text = text:gsub('[%c<>]', ' ')
-    if text:find(':', 1, true) then
-        text = text:gsub('[Jj][Aa][Vv][Aa][Ss][Cc][Rr][Ii][Pp][Tt]:', ' ')
-            :gsub('[Vv][Bb][Ss][Cc][Rr][Ii][Pp][Tt]:', ' ')
-            :gsub('[Dd][Aa][Tt][Aa]:[Tt][Ee][Xx][Tt]/[Hh][Tt][Mm][Ll]', ' ')
-    end
-    return (text:gsub(' +', ' '):gsub('^ ', ''):gsub(' $', ''))
-end
-
-local function details(p)
-    local id = game_id(p)
-    if not id then return nil end
-    local game, groups, current = p.game
-    if p.games ~= nil then
-        if not is_list(p.games) or #p.games > MAX_GAMES then return nil end
-        game = nil
-        groups = aggregate(p.games, '', 0)
-        if not groups then return nil end
-        for _, item in ipairs(p.games) do
-            if item.id == id then game = item end
-        end
-    else
-        if not game or not (game.developer or game.publisher or game.developers or game.publishers) then
-            game = lookup(id)
-        end
-        current = rpc('kv.get', {key = 'current'})
-        if not current or type(current.value) ~= 'string' then return nil end
-    end
-    if not game then return nil end
-    local items, seen = {}, {[id] = true}
-    for _, company in ipairs(companies(game) or {}) do
-        local d
-        if groups then
-            d = groups[company.key]
-        else
-            local reply = rpc('kv.get', {key = company.key})
-            if reply and valid_dossier(reply.value, company, current.value) then d = reply.value end
-        end
-        if d then
-            local subtitle = label(d.name) .. ' · ' .. d.role
-            local meta = string.format('%d owned · %d installed · %.1f h · %d completed',
-                d.owned, d.installed, d.total_hours, d.completed)
-            if d.average_rating then meta = meta .. string.format(' · %.1f/100', d.average_rating) end
-            for _, other in ipairs(d.games) do
-                local title = not seen[other.id] and label(other.name)
-                if title and title ~= '' then
-                    seen[other.id] = true
-                    items[#items + 1] = {game_id = other.id, title = title, subtitle = subtitle, meta = meta}
+local function merge(work)
+    local step = encode(work.run)
+    for place = work.after, math.min(work.after + MERGED, BUCKETS) - 1 do
+        local all = {}
+        for n = 1, work.parts do
+            local key = 'part:' .. encode(n) .. ':' .. encode(place)
+            local part = load(key)
+            -- A round that was left half done may have parts of its own here.
+            for company, d in pairs(object(part) and part.run == work.run and part.found or {}) do
+                local sum = all[company]
+                if sum then
+                    for _, count in ipairs(counts) do sum[count] = sum[count] + d[count] end
+                    for _, id in ipairs(d.games) do
+                        if #sum.games < SAMPLE then sum.games[#sum.games + 1] = id end
+                    end
+                else
+                    all[company] = d
+                    work.companies = work.companies + 1
                 end
             end
+            save(key, null, 'done:' .. step)
         end
+        if not save('companies:' .. encode(place), all, step) then return failure('not_saved') end
     end
-    if #items > 0 then return {title = 'More from this developer / publisher', items = items} end
+    work.after = work.after + MERGED
+    if work.after < BUCKETS then return next_job(work) end
+    if not save('summary', {games = work.games, companies = work.companies, at = work.at}, step) then return failure('not_saved') end
+    save('work', null, 'done:' .. step)
+    return encode({ok = true, games = work.games, companies = work.companies})
 end
 
+local function start(p)
+    return read_page({run = p.job_id or 0, at = p.generated_at or '', stage = 'read', after = 0, games = 0, parts = 0, companies = 0})
+end
+
+function library_sync(raw) return start(decode(raw)) end
+function metadata_resolve() return 'null' end
+function job_run(raw)
+    local p = decode(raw)
+    local asked, work = p.payload or {}, load('work')
+    if p.kind ~= KIND or not object(work) or work.run ~= asked.run or work.stage ~= asked.stage or work.after ~= asked.after then
+        return '{"ok":true,"superseded":true}'
+    end
+    if work.stage == 'read' then return read_page(work) end
+    return merge(work)
+end
 function action_invoke(raw)
     local p = decode(raw)
-    if (p.action or p.action_id or p.id) ~= ACTION then return failure('unknown_action') end
-    return run(p)
+    if p.action_id ~= 'company-companion.refresh' then return failure('unknown_action') end
+    return start(p)
+end
+
+local function counted(n, one, many) return encode(n) .. ' ' .. (n == 1 and one or many) end
+
+local function about(d)
+    local out = {counted(d.owned, 'juego', 'juegos')}
+    if d.installed > 0 then out[#out + 1] = counted(d.installed, 'instalado', 'instalados') end
+    if d.completed > 0 then out[#out + 1] = counted(d.completed, 'terminado', 'terminados') end
+    if d.seconds >= 3600 then out[#out + 1] = encode(math.floor(d.seconds / 3600)) .. ' h jugadas' end
+    if d.rated > 0 then out[#out + 1] = 'nota media ' .. encode(math.floor(d.score / d.rated + 0.5)) end
+    return table.concat(out, ', ')
+end
+
+-- The other games of the companies of this one, each once, under the first company they share.
+local function details(id, game)
+    local items, ids, seen, names = {}, setmetatable({}, array), {[id] = true}, {}
+    for _, company in ipairs(companies(game)) do
+        local stored = load('companies:' .. encode(bucket(company.key)))
+        local d = object(stored) and stored[company.key]
+        for _, other in ipairs(d and d.games or {}) do
+            if not seen[other] then
+                seen[other] = true
+                ids[#ids + 1] = other
+                items[#items + 1] = {game_id = other, subtitle = sanitize(d.name) .. ' · ' .. company.role, meta = about(d)}
+            end
+        end
+    end
+    if #ids == 0 then return nil end
+    local reply = rpc('games.query', {game_ids = ids, fields = {'name'}, include_hidden = false})
+    for _, other in ipairs(reply and reply.games or {}) do names[other.id] = other.name end
+    local shown = {}
+    for _, item in ipairs(items) do
+        if names[item.game_id] then
+            item.title = sanitize(names[item.game_id])
+            shown[#shown + 1] = item
+        end
+    end
+    if #shown > 0 then return {title = 'Más de este estudio o editora', items = shown} end
+end
+
+local function day(at)
+    local year, month, date = tostring(at):match('^(%d+)%-(%d+)%-(%d+)')
+    return year and date .. '/' .. month .. '/' .. year or 'Nunca'
 end
 
 function ui_resolve(raw)
     local p = decode(raw)
-    local component, payload
     if p.slot == 'game.context_actions' then
-        component = 'actions'
-        payload = {actions = {{id = ACTION, label = 'Refresh company dossiers'}}}
+        return ui(p.slot, 'actions', {actions = {{id = 'company-companion.refresh', label = 'Volver a repasar los estudios y editoras'}}})
     elseif p.slot == 'settings.company-companion' then
-        component = 'metadata-rows'
-        payload = {rows = {{label = 'Company Companion', value = 'Developers and publishers · offline'}}}
-    elseif p.slot == 'details.game-relations' then
-        component, payload = 'list', details(p)
+        local summary = load('summary')
+        local rows = {{label = 'Último repaso', value = day(object(summary) and summary.at)}}
+        if object(summary) then
+            rows[2] = {label = 'Juegos repasados', value = encode(summary.games)}
+            rows[3] = {label = 'Estudios y editoras', value = encode(summary.companies)}
+        end
+        return ui(p.slot, 'metadata-rows', {rows = rows})
+    elseif p.slot == 'details.game-relations' and valid_id(p.game_id) and object(p.game) then
+        local payload = details(p.game_id, p.game)
+        if payload then return ui(p.slot, 'list', payload) end
     end
-    if not payload then return 'null' end
-    return encode({slot = p.slot, component = component, payload = payload})
+    return 'null'
 end
