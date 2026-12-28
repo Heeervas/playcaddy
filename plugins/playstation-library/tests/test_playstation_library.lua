@@ -1,151 +1,132 @@
--- Concatenate after src/main.lua. All fixtures and broker replies are synthetic.
-local passed = 0
-local calls, replies, denied
-local function test(name, fn)
-    calls, replies, denied = {}, {}, nil
-    fn()
-    passed = passed + 1
-    print('ok - ' .. name)
+local NO_TROPHIES = '{"trophyTitles":null,"totalItemCount":0}'
+
+-- `played` and `trophies` are bodies, or lists of them for each page in turn; `false` for one that is refused.
+local function lists(played, trophies)
+    local turn = { played = 0, trophies = 0 }
+    return function(url)
+        local which = url:find('/trophyTitles', 1, true) and 'trophies' or 'played'
+        local body = which == 'trophies' and (trophies == nil and NO_TROPHIES or trophies) or which == 'played' and played
+        turn[which] = turn[which] + 1
+        if type(body) == 'table' then
+            body = body[turn[which]]
+        end
+        return body or 'refused', body and 200 or 429
+    end
 end
 
-function host_call(method, raw)
-    if method == 'jobs.progress' then
-        calls.progress = raw
-        return 'true'
+local function page(total, ids)
+    local titles = json_array()
+    for id in ids:gmatch('%w+') do
+        titles[#titles + 1] = { titleId = id, name = 'A' }
     end
-    local params = decode(raw)
-    calls[method] = calls[method] or {}
-    local list = calls[method]
-    list[#list + 1] = params
-    if denied == method then error('denied') end
-    if method == 'http.request' then return replies.http[#list] end
-    return replies[method] or '{"ok":true,"error":null}'
+    return json_encode({ titles = titles, totalItemCount = total })
 end
 
-local function proposals()
-    local result = {}
-    for _, row in ipairs(calls['games.propose']) do
-        assert(row.plugin_id == 'playstation-library' and row.source == 'playstation')
-        assert(not result[row.store_game_id] and #row.idempotency_key > 0)
-        result[row.store_game_id] = row
+test('without an account a sync does nothing, and the button says what to do', function()
+    store_with()
+    same(sync().ok, true)
+    same(#sent, 0)
+    same(kv.last, nil)
+    fails(press('playstation.sync'), 'Conecta primero tu cuenta de PlayStation para traer tus juegos')
+    fails(press('playstation.auth'), 'PlayCaddy no pudo abrir el inicio de sesión de PlayStation')
+    fails(press('playstation.other'), 'PlayStation no conoce esa acción')
+    same(view('settings.playstation-library').payload.rows[1].value, 'Sin conectar')
+end)
+
+test('played games keep their id, hours and last day', function()
+    store_with({}, lists('{"titles":[null,{"titleId":"CUSA12345_00","name":"Demo","category":"ps4_game","playDuration":"PT12H3M4S",'
+        .. '"lastPlayedDateTime":"2024-06-05T05:01:02.321Z","concept":{"id":1,"name":"Wrong","media":{"images":[{}]}},"media":{}}],"totalItemCount":2}'))
+    same(sync().ok, true)
+    same(proposed().CUSA12345_00, { store_game_id = 'CUSA12345_00', name = 'Demo', platforms = { 'PS4' }, playtime_baseline_s = 43384,
+        last_activity = '2024-06-05T05:01:02.321Z' })
+    same(kv.last.account, true)
+end)
+
+-- A PS4 game added under the id of its trophies would be there twice.
+test('trophies add only games of older consoles, and complete the rest by id', function()
+    store_with({}, lists('{"titles":[{"titleId":"CUSA1","npCommunicationId":"NPWR1_00"}],"totalItemCount":1}',
+        '{"trophyTitles":[{"npCommunicationId":"NPWR1_00","trophyTitleName":"One","trophyTitlePlatform":"PS4"},'
+        .. '{"npCommunicationId":"NPWR2_00","trophyTitleName":"Two","trophyTitlePlatform":"PS5"},'
+        .. '{"npCommunicationId":"NPWR3_00","trophyTitleName":"Three","trophyTitlePlatform":"PS3,PSVITA"}],"totalItemCount":3}'))
+    same(sync().ok, true)
+    local found, count = proposed()
+    same({ count, found.CUSA1.name, found.NPWR3_00.platforms[2] }, { 2, 'One', 'Vita' })
+end)
+
+test('every page is read', function()
+    store_with({}, lists({ page(3, 'A'), page(3, 'B'), page(3, 'C') }))
+    same(sync().ok, true)
+    same(select(2, proposed()), 3)
+end)
+
+test('a list that is not whole is said as far as it got, and what came is kept', function()
+    for bodies, count in pairs({
+        [{ page(3, 'A'), page(3, 'B'), page(3, '') }] = '2 de tus 3 juegos',
+        [{ page(3, 'A'), page(3, 'B'), '{"titles":null,"totalItemCount":3}' }] = '2 de tus 3 juegos',
+        [{ page(3, 'A'), page(3, 'B'), '<html>' }] = '2 de tus 3 juegos',
+        [{ page(3, 'A'), page(3, 'B'), (' '):rep(890000) }] = '2 de tus 3 juegos',
+        [{ page(3, 'A'), page(3, 'A'), page(3, 'C') }] = '1 de tus 3 juegos',
+        [{ page(4, 'A,B'), page(4, 'B,C') }] = '3 de tus 4 juegos',
+        [{ page(3, 'A'), page(4, 'B'), page(4, 'C,D') }] = '2 de tus 4 juegos',
+        [{ page(3, 'A,B'), page(2, 'C') }] = '3 de tus juegos' }) do
+        store_with({}, lists(bodies))
+        fails(sync(), 'Se trajeron ' .. count .. ' de PlayStation, el resto sigue como estaba')
+        same(select(2, proposed()), tonumber(count:match('%d+')))
+        same(kv.last, nil)
     end
-    return result
-end
-
-test('handshake, settings, shutdown and unknown handlers', function()
-    assert(decode(initialize('{}')).protocol == 1)
-    assert(decode(ui_resolve('{"slot":"settings.playstation-library"}')).component == 'metadata-rows')
-    assert(not decode(action_invoke('{"action":"other.sync"}')).ok)
-    assert(not decode(job_run('{"kind":"other.sync"}')).ok)
-    assert(decode(shutdown('{}')).ok and not next(calls))
 end)
 
-test('explicit browser sign-in uses the provider callback and never returns secrets', function()
-    replies['auth.request'] = '{"ok":true,"token":"private"}'
-    local request = '{"action":"playstation.auth"}'
-    local result = action_invoke(request)
-    local auth = calls['auth.request'][1]
-    assert(decode(result).ok and not result:find('private'))
-    assert(auth.provider == 'playstation-library' and auth.flow == 'system_browser')
-    assert(auth.redirect_uri == 'playcaddy://auth/playstation-library')
-    denied = 'auth.request'
-    assert(decode(action_invoke(request)).error == 'auth_failed')
+test('one list that fails keeps what the other gave, and is a failure in plain words', function()
+    store_with({}, lists('{"titles":[{"titleId":"CUSA1","name":"One"}],"totalItemCount":1}', false))
+    fails(sync(), 'Tus juegos de PlayStation ya están, pero faltan las listas de trofeos')
+    assert(proposed().CUSA1)
+    refused['games.propose'] = 'failed'
+    fails(press('playstation.sync'), 'No se pudieron guardar tus juegos de PlayStation')
+    store_with({}, lists(false))
+    fails(sync(), 'PlayStation no dio la lista de tus juegos, inténtalo más tarde')
 end)
 
-test('badges and actions require positive, unambiguous provenance', function()
-    local badge = '{"slot":"game.badges","game":{"store_game_id":"CUSA12345","primary_source":"playstation"}}'
-    assert(decode(ui_resolve(badge)).component == 'badges')
-    assert(ui_resolve('{"slot":"game.badges","source":"not-playstation","store_game_id":"CUSA12345"}') == 'null')
-    assert(ui_resolve('{"slot":"game.badges","plugin_id":"playstation-library","store_game_id":"CUSA12345"}') == 'null')
-    assert(ui_resolve('{"slot":"game.context_actions","source":"playstation","source_plugin":"other","store_game_id":"CUSA12345"}') == 'null')
-    assert(ui_resolve('{"slot":"game.context_actions","store_game_id":"CUSA12345"}') == 'null')
-    assert(not next(calls))
+test('the button of a game writes only that game and its cover, and needs an account', function()
+    local web = lists('{"titles":[{"titleId":"CUSA1","name":"One","imageUrl":"https://image.api.playstation.com/a.png"},'
+        .. '{"titleId":"CUSA2","name":"Two","imageUrl":"https://image.api.playstation.com.evil.example/a"}],"totalItemCount":2}')
+    store_with({}, web)
+    on_copy('playstation-library', 'CUSA1')
+    assert(not view('game.context_actions'))
+    same(view('game.badges').payload.badges[1].label, 'PlayStation')
+    same(press('playstation.refresh').ok, true)
+    local found, count = proposed()
+    same({ count, found.CUSA1.name, found.CUSA1.cover_url == nil }, { 1, 'One', true })
+    same(imported, { cover = 'https://image.api.playstation.com/a.png' })
+    same(view('game.context_actions').payload.actions[1].id, 'playstation.refresh')
+    refused['media.import'] = 'failed'
+    fails(press('playstation.refresh'), 'Las horas ya están, pero no se pudo traer la carátula')
+    on_copy('playstation-library', 'CUSA2')
+    same(press('playstation.refresh').ok, true, 'a picture of another place is not asked for')
+    on_copy('playstation-library', 'CUSA9')
+    fails(press('playstation.refresh'), 'Tu cuenta de PlayStation no tiene datos de este juego')
+    on_copy()
+    assert(not view('game.context_actions'))
+    fails(press('playstation.refresh'), 'Este juego no es de PlayStation')
+    on_copy('playstation-library', 'CUSA1')
+    account = false
+    fails(press('playstation.refresh'), 'Conecta primero tu cuenta de PlayStation para traer tus juegos')
+    assert(not view('game.context_actions'))
 end)
 
-test('played and trophy titles merge only by identifiers; covers are imported by local ID', function()
-    replies['games.propose'] = '{"ok":true,"game_id":65}'
-    replies.http = {
-        [[{"status_code":200,"body":{"titles":[null,{"titleId":"CUSA12345","name":"Game","playDuration":"PT12H3M4S","lastPlayedDateTime":"2024-06-05T05:01:02.321Z","imageUrl":null,"category":"ps4_game","npCommunicationId":"NPWR12345_00"}],"totalItemCount":17}}]],
-        [[{"status_code":200,"body":{"trophyTitles":[{"npCommunicationId":"NPWR12345_00","trophyTitleName":"Different","trophyTitleIconUrl":"https://image.api.playstation.com/a.png"},{"npCommunicationId":"NPWR22222_00","trophyTitleName":"Game","trophyTitlePlatform":"PS3,PSVITA"}]}}]]}
-    local result = decode(job_run('{"kind":"playstation.sync","offset":8}'))
-    assert(result.ok and result.proposed == 2 and result.next_played_offset == 10)
-    local http = calls['http.request']
-    assert(http[1].url == 'https://m.np.playstation.com/api/gamelist/v2/users/me/titles?limit=8&offset=8')
-    assert(http[2].url == 'https://m.np.playstation.com/api/trophy/v1/users/me/trophyTitles?limit=8&offset=8')
-    assert(http[1].provider == 'playstation-library' and not calls['auth.request'])
-    local rows = proposals()
-    local row = rows.CUSA12345
-    assert(row.name == 'Game' and row.platforms[1] == 'PS4' and row.playtime_baseline_s == 43384)
-    assert(row.playtime_merge_policy == 'baseline_only_preserve_native' and row.is_installed == nil)
-    assert(row.last_activity == '2024-06-05T05:01:02.321Z' and row.np_communication_id == 'NPWR12345_00')
-    assert(rows.NPWR22222_00.platforms[1] == 'PS3' and rows.NPWR22222_00.platforms[2] == 'Vita')
-    local media = calls['media.import'][1]
-    assert(media.game_id == 65 and media.role == 'cover' and #media.idempotency_key > 0)
-    assert(media.url == 'https://image.api.playstation.com/a.png' and not calls['launch.request'])
-end)
-
-test('ISO durations keep zero distinct from missing, malformed or out-of-order values', function()
-    local item = {titleId = 'PPSA11111', platform = 'PS5'}
-    local function read(s)
-        item.playDuration = s
-        local data = {store_game_id = 'PPSA11111', played_json = {titles = {item}}}
-        local row = decode(metadata_resolve(encode(data)))
-        assert(row.platforms[1] == 'PS5')
-        return row.playtime_baseline_s
+test('durations: zero is not the same as missing or malformed', function()
+    for text, seconds in pairs({ PT0S = 0, PT123H = 442800, P1DT2H = 93600, P1D = 86400, P = false, PT = false, P1DT = false, pt1h = false,
+        P1dT2H = false, ['P-1D'] = false, ['PT1.5S'] = false, PT1S2H = false, PT1Mfoo = false, PT9007199254740992S = false }) do
+        store_with({}, lists('{"titles":[{"titleId":"CUSA1","name":"One","playDuration":"' .. text .. '"}],"totalItemCount":1}'))
+        sync()
+        same(proposed().CUSA1.playtime_baseline_s, seconds or nil, text)
     end
-    assert(read('PT0S') == 0 and read('PT123H') == 442800 and read('PT9M2S') == 542)
-    assert(read('PT') == nil and read('PT1S2H') == nil and read('PT1Mfoo') == nil)
-    assert(read('P1DT2H') == 93600 and read('P1D') == 86400)
-    assert(duration('PT9007199254740991S') == 9007199254740991)
-    for _, bad in ipairs({'P', 'P1DT', 'pt1h', 'P1dT2H',
-        'P-1D', 'PT1.5S', 'PT9007199254740992S'}) do
-        assert(duration(bad) == nil, bad)
-    end
-    assert(not next(calls))
 end)
 
-test('null title lists are empty only when the feed reports zero items', function()
-    local result = decode(library_sync([[{"played_json":{"titles":null,"totalItemCount":0},
-        "trophy_json":{"trophyTitles":null,"totalItemCount":0}}]]))
-    assert(result.ok and result.proposed == 0 and not calls['games.propose'])
-    local invalid = decode(library_sync('{"played_json":{"titles":null,"totalItemCount":1}}'))
-    assert(not invalid.ok and invalid.played_failed)
+test('the settings say how many games there are', function()
+    games({ { id = 1, store = 'playstation' }, { id = 2, store = 'playstation' }, { id = 3, store = 'steam' } })
+    kv.last = { account = true, at = '2026-12-28T10:00:00Z' }
+    local rows = view('settings.playstation-library').payload.rows
+    same({ #rows, rows[2].value, rows[3].value }, { 3, '28/12/2026', '2' })
 end)
 
-test('one failed service leaves usable records; reject lookalike cover hosts', function()
-    replies.http = {'{"status_code":429}',
-        [[{"status_code":200,"body":{"trophyTitles":[{"npCommunicationId":"NPWR12345_00","trophyTitleName":"Test","trophyTitleIconUrl":"https://image.api.playstation.com.evil.example/a"}]}}]]}
-    replies['games.propose'] = '{"game_id":4}'
-    local result = decode(library_sync('{}'))
-    assert(not result.ok and result.played_failed and not result.trophy_failed and result.proposed == 1)
-    assert(proposals().NPWR12345_00.cover_url == nil and not calls['media.import'])
-    assert(decode(calls.progress).status == 'failed')
-end)
-
-test('context refresh is scoped to the selected game; a foreign source cannot write', function()
-    local ui = decode(ui_resolve('{"slot":"game.context_actions","source":"playstation","store_game_id":"CUSA12345"}'))
-    local action = ui.payload.actions[1]
-    assert(action.id == 'playstation.refresh')
-    local p = {action = action.id, source = 'other', store_game_id = action.params.store_game_id,
-        played_json = {titles = {{titleId = 'CUSA12345'}, {titleId = 'CUSA99999'}}}}
-    assert(not decode(action_invoke(encode(p))).ok and not next(calls))
-    p.source = 'playstation'
-    assert(decode(action_invoke(encode(p))).ok)
-    assert(#calls['games.propose'] == 1 and proposals().CUSA12345)
-end)
-
-test('a rejected game cannot import media; retry keys reflect changed playtime', function()
-    local item = {titleId = 'PPSA12345', imageUrl = 'https://image.api.playstation.com/cover', playDuration = 'PT5M'}
-    local page = {played_json = {titles = {item}}}
-    denied = 'games.propose'
-    assert(decode(library_sync(encode(page))).rejected == 1 and not calls['media.import'])
-    denied = nil
-    assert(decode(library_sync(encode(page))).ok)
-    item.playDuration = 'PT6M'
-    assert(decode(library_sync(encode(page))).ok)
-    local writes = calls['games.propose']
-    assert(writes[1].idempotency_key == writes[2].idempotency_key)
-    assert(writes[2].idempotency_key ~= writes[3].idempotency_key)
-end)
-
-return tostring(passed)
+finish_tests()

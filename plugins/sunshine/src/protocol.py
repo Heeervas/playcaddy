@@ -3,8 +3,10 @@
 import json
 import sys
 import time
+from itertools import count
 
 MAX_LINE = 1_048_576
+sequence = count(1)
 
 
 class RpcError(Exception):
@@ -64,6 +66,20 @@ def send(**fields):
         raise RpcError(-32603, "Frame too large")
     sys.stdout.buffer.write(line.encode("ascii") + b"\n")
     sys.stdout.buffer.flush()
+
+
+def host_call(method, **params):
+    token = f"plugin:{next(sequence)}"
+    send(id=token, method=method, params=params)
+    reply = receive()
+    if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0"
+            or reply.get("id") != token or "result" not in reply or "error" in reply
+            or "method" in reply):
+        raise RpcError(-32001, "Broker exchange failed")
+    result = reply["result"]
+    if result is False or isinstance(result, dict) and (result.get("error") or result.get("ok") is False):
+        raise RpcError(-32001, "Broker rejected call")
+    return result
 
 
 def serve(handlers):

@@ -85,6 +85,8 @@ def scan(registry=installations, inventory=packages):
             try:
                 game = registry_game(row)
                 games[local_key(game)] = game
+                if 'family' in game:
+                    registered.add(game['family'].lower())
             except ValueError:
                 failures += 1
     except (ImportError, OSError):
@@ -102,7 +104,7 @@ def scan(registry=installations, inventory=packages):
                     config = None
                 for game in manifest_games(read_xml(path / 'AppxManifest.xml'), family,
                                            package.display_name, config, family.lower() in registered):
-                    add_manifest(games, game)
+                    add_manifest(games, game | {'directory': str(path)})
             except (OSError, ValueError, RuntimeError):
                 failures += 1
     except (ImportError, OSError, RuntimeError):

@@ -1,428 +1,100 @@
--- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local null = {}
-local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+-- GOG metadata. The store answers without a key.
+-- It publishes no limit. When it wants a pause it says for how long, and the kit waits.
+caddy.service('GOG', 1)
 
-local function utf8(n)
-    local function tail(x) return 128 + math.floor(x) % 64 end
-    if n < 128 then return string.char(n) end
-    if n < 2048 then return string.char(192 + math.floor(n / 64), tail(n)) end
-    if n < 65536 then return string.char(224 + math.floor(n / 4096), tail(n / 64), tail(n)) end
-    return string.char(240 + math.floor(n / 262144), tail(n / 4096), tail(n / 64), tail(n))
-end
-
-local function decode(s)
-    assert(type(s) == 'string' and #s <= 65536)
-    local pos = 1
-    local sub, find = string.sub, string.find
-    local function peek()
-        local c = sub(s, pos, pos)
-        if c > ' ' then return c end
-        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
-        return sub(s, pos, pos)
-    end
-    local function hex()
-        local h = s:match('^%x%x%x%x', pos)
-        pos = pos + 4
-        return tonumber(assert(h), 16)
-    end
-    local function quoted()
-        local parts
-        pos = pos + 1
-        while true do
-            -- Consume an entire run per escape, including its delimiter.
-            local _, last, part, c = find(s, '^([^"\\%c]*)(.)', pos)
-            pos = last + 1
-            if c == '"' and not parts then return part end
-            parts = parts or {}
-            parts[#parts + 1] = part
-            if c == '"' then return table.concat(parts) end
-            assert(c == '\\')
-            local esc = s:sub(pos, pos)
-            pos = pos + 1
-            if esc == 'u' then
-                local n = hex()
-                if n >= 55296 and n <= 56319 then
-                    assert(s:sub(pos, pos + 1) == '\\u')
-                    pos = pos + 2
-                    local low = hex()
-                    assert(low >= 56320 and low <= 57343)
-                    n = 65536 + (n - 55296) * 1024 + low - 56320
-                end
-                assert(n < 55296 or n > 57343)
-                parts[#parts + 1] = utf8(n)
-            else
-                parts[#parts + 1] = assert(escapes[esc])
-            end
-        end
-    end
-    local function value(depth)
-        assert(depth <= 16)
-        local c = peek()
-        if c == '"' then return quoted() end
-        if c == '{' or c == '[' then
-            local result, close = {}, c == '{' and '}' or ']'
-            pos = pos + 1
-            if peek() ~= close then
-                local seen = c == '{' and {}
-                while true do
-                    if seen then
-                        assert(peek() == '"')
-                        local key = quoted()
-                        assert(not seen[key] and peek() == ':')
-                        seen[key] = true
-                        pos = pos + 1
-                        local v = value(depth + 1)
-                        if v ~= null then result[key] = v end
-                    else
-                        -- Keep null array slots so ipairs reaches later elements.
-                        result[#result + 1] = value(depth + 1)
-                    end
-                    local delimiter = peek()
-                    if delimiter == close then break end
-                    assert(delimiter == ',')
-                    pos = pos + 1
-                end
-            end
-            pos = pos + 1
-            return result
-        end
-        local token = assert(s:match('^[%w%.%+%-]+', pos))
-        pos = pos + #token
-        if token == 'null' then return null end
-        if token == 'true' then return true end
-        if token == 'false' then return false end
-        assert(#token <= 64)
-        local mantissa = token:gsub('[eE][+-]?%d+$', '')
-        assert(not mantissa:match('^%-?0%d'))
-        assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
-        local number = assert(tonumber(token))
-        assert(math.abs(number) < math.huge)
-        return number
-    end
-    local result = value(0)
-    assert(peek() == '')
-    return result
-end
-
-local ESC_MAP = {[string.char(127)] = '\\u007f'}
-for byte = 0, 31 do
-    ESC_MAP[string.char(byte)] = string.format('\\u%04x', byte)
-end
-for code, char in pairs(escapes) do
-    if code ~= '/' then ESC_MAP[char] = '\\' .. code end
-end
-
-local function quote(v)
-    if #v <= 256 then return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"' end
-    -- In Blood, retrying a pattern at every byte costs more than skipping plain runs.
-    local parts = {}
-    for run, escaped in v:gmatch('([^"\\%c]*)(["\\%c]*)') do
-        parts[#parts + 1] = run
-        parts[#parts + 1] = escaped:gsub('["\\%c]', ESC_MAP)
-    end
-    return '"' .. table.concat(parts) .. '"'
-end
-
--- Only encode locally built objects, nonempty lists, strings, booleans and finite numbers.
-local function encode(v)
-    if v == null or v == nil then return 'null' end
-    if type(v) == 'number' then return string.format('%.17g', v) end
-    if type(v) == 'boolean' then return tostring(v) end
-    if type(v) == 'string' then return quote(v) end
+local function text_of(rows)
     local out = {}
-    if #v > 0 then
-        for i, item in ipairs(v) do out[i] = encode(item) end
-        return '[' .. table.concat(out, ',') .. ']'
+    for _, row in ipairs(type(rows) == 'table' and rows or {}) do
+        out[#out + 1] = type(row) == 'table' and row.name or row
     end
-    for k, item in pairs(v) do out[#out + 1] = encode(k) .. ':' .. encode(item) end
-    table.sort(out)
-    return '{' .. table.concat(out, ',') .. '}'
+    return out
 end
 
-local plugin = 'gog-metadata'
-local action = plugin .. '.refresh'
-
-local function object(value)
-    if type(value) == 'table' and value ~= null then return value end
-end
-
-local function text(value)
-    if type(value) == 'string' and value:find('%S') then return value end
-end
-
-local function decimal(value)
-    if type(value) == 'string' then
-        if #value > 16 or not value:match('^[1-9]%d*$') then return nil end
-        value = tonumber(value)
-    end
-    if type(value) == 'number' and value > 0 and value <= 9007199254740991 and value % 1 == 0 then
-        return string.format('%.0f', value)
-    end
-end
-
-local function normalize(value)
-    if type(value) ~= 'string' or #value > 256 then return '' end
-    local name = value:lower():gsub('™', ''):gsub('®', ''):gsub('’', ''):gsub("'", '')
-    name = name:gsub('–', ' '):gsub('—', ' '):gsub('[%p%s%c]+', ' '):gsub('^ ', ''):gsub(' $', '')
-    return name
-end
-
-local function escape(value)
-    return (value:gsub('[^a-zA-Z0-9._~-]', function(c) return string.format('%%%02X', c:byte()) end))
-end
-
-local function exchange(method, params)
-    local ok, raw = pcall(host_call, method, params)
-    if not ok then return nil, 'request_failed' end
-    local parsed, result = pcall(decode, raw)
-    if not parsed then return nil, 'invalid_response' end
-    if result == true and method ~= 'http.request' then return {} end
-    if not object(result) then return nil, 'request_failed' end
-    local status = result.status_code or result.status
-    if status == 429 then return nil, 'rate_limited' end
-    if type(status) == 'number' and status >= 500 then return nil, 'server_error' end
-    if method == 'http.request' and status ~= 200 then return nil, 'http_error' end
-    if type(status) == 'number' and status >= 400 then return nil, 'request_failed' end
-    if result.error or result.ok == false then return nil, 'request_failed' end
-    return result
-end
-
-local function rpc(method, args)
-    return exchange(method, encode(args))
-end
-
--- The broker may return JSON text, a decoded value or a byte vector.
-local function http(args)
-    args.timeout_ms, args.max_response_bytes = 15000, 65536
-    local reply, reason = rpc('http.request', args)
-    if not reply then return nil, reason end
-    local body = reply.body
-    if object(body) and type(body[1]) == 'number' then
-        local chars = {}
-        for i, byte in ipairs(body) do
-            if type(byte) ~= 'number' or byte % 1 ~= 0 or byte < 0 or byte > 255 then
-                return nil, 'invalid_response'
-            end
-            chars[i] = string.char(byte)
-        end
-        body = table.concat(chars)
-    end
-    if type(body) == 'string' then
-        local ok, parsed = pcall(decode, body)
-        if not ok then return nil, 'invalid_response' end
-        body = parsed
-    end
-    if not object(body) or body.error then return nil, 'invalid_response' end
-    return body
-end
-
--- Two rolling checksums over 48-bit words. Distinct prime moduli, with
--- products below 2^53 for exact Lua numbers. Length disambiguates padding.
-local function digest(body)
-    -- Read two big-endian words per call to amortize string.byte in the VM.
-    local padded = body .. string.rep('\0', 11)
-    local byte = string.byte
-    local x, y = 5381, 2166136261
-    for pos = 1, #body, 12 do
-        local a, b, c, d, e, f, g, h, i, j, k, l = byte(padded, pos, pos + 11)
-        local first = ((((a * 256 + b) * 256 + c) * 256 + d) * 256 + e) * 256 + f
-        local second = ((((g * 256 + h) * 256 + i) * 256 + j) * 256 + k) * 256 + l
-        x = (x * 65599 + first) % 4294967291
-        y = (y * 1000003 + first) % 4294967279
-        x = (x * 65599 + second) % 4294967291
-        y = (y * 1000003 + second) % 4294967279
-    end
-    return string.format('%08x%08x', x, y)
-end
-
-local function write(method, args)
-    local body = encode(args)
-    local key = plugin .. ':' .. method .. ':' .. #body .. ':' .. digest(body)
-    return exchange(method, '{"idempotency_key":' .. encode(key) .. ',' .. body:sub(2))
-end
-
-local function local_id(p)
-    if p.game ~= nil and not object(p.game) then return nil end
-    local nested = p.game and p.game.id
-    if nested ~= nil and p.game_id ~= nil and nested ~= p.game_id then return nil end
-    local id = p.game_id
-    if id == nil then id = nested end
-    if type(id) == 'number' and decimal(id) then return id end
-end
-
-local function lookup_input(p, game_id)
-    local game = p.game or {}
-    local title = p.title or p.name or game.name or game.title
-    local external
-    for _, row in ipairs({p, game}) do
-        for _, key in ipairs({'gog_id', 'product_id', 'gog_product_id'}) do
-            if row[key] ~= nil then
-                local id = decimal(row[key])
-                if not id or (external and external ~= id) then return nil, nil, 'invalid_id' end
-                external = id
-            end
-        end
-    end
-    if not title and not external then
-        local result = rpc('games.query', {game_id = game_id, include_hidden = true, hide_secondary_duplicates = false})
-        for _, item in ipairs(result and object(result.games) or {}) do
-            if object(item) and item.id == game_id then title = item.name end
-        end
-    end
-    if not external and normalize(title) == '' then return nil, nil, 'missing_title' end
-    return external, title
-end
-
-local function names(items, field)
-    local list = {}
-    for _, item in ipairs(object(items) or {}) do
-        local name = object(item) and item[field or 'name'] or item
-        if text(name) then list[#list + 1] = name end
-    end
-    if #list > 0 then return list end
-end
-
-local cdn = {
-    ['images.gog-statics.com'] = true,
-    ['images-1.gog-statics.com'] = true,
-    ['images-2.gog-statics.com'] = true,
+local CATALOG_KEEP = {
+    products = true, id = true, title = true, productType = true, releaseDate = true, developers = true,
+    publishers = true, genres = true, name = true,
 }
 
-local function image(media, kind, url)
-    if #media >= 6 or type(url) ~= 'string' or #url > 2048 then return end
-    local host = url:match('^https://([a-z0-9.-]+)/.')
-    if not cdn[host] or not url:match('^[!-~]+$') then return end
-    if url:find('\\', 1, true) or url:find('#', 1, true) then return end
-    for _, previous in ipairs(media) do
-        if previous.kind == kind and previous.url == url then return end
-    end
-    media[#media + 1] = {kind = kind, url = url}
-end
-
-local function catalog(name, id)
-    local data, reason = http({url = 'https://catalog.gog.com/v1/catalog?limit=3&page=1&query=' .. escape(name)})
-    if not data then return nil, reason end
-    if not object(data.products) then return nil, 'invalid_response' end
-    local match
-    for _, row in ipairs(data.products) do
-        local candidate = object(row) and decimal(row.id)
-        if candidate and (candidate == id or (not id and normalize(row.title) == name)) then
-            if match and decimal(match.id) ~= candidate then return nil, 'no_match' end
-            match = row
+local function catalog(title)
+    local body = caddy.fetch({ url = 'https://catalog.gog.com/v1/catalog?limit=10&page=1&productType=in:game,pack&query=like:'
+        .. caddy.url_encode(title) }, CATALOG_KEEP)
+    local rows = {}
+    for _, item in ipairs(body and type(body.products) == 'table' and body.products or {}) do
+        local id = string.match(tostring(item.id), '^%d+$')
+        if id then
+            rows[#rows + 1] = { id = id, name = item.title, dates = { item.releaseDate }, item = item }
         end
     end
-    if not match then return nil, 'no_match' end
-    return match
+    return rows
 end
 
-local function asset(url)
-    if not text(url) then return nil end
-    if url:sub(1, 2) == '//' then url = 'https:' .. url end
-    return (url:gsub('_{formatter}', ''))
+local PRODUCT_KEEP = {
+    id = true, title = true, release_date = true, links = true, product_card = true, images = true, background = true,
+    description = true, full = true, lead = true,
+}
+
+local function empty(game, name)
+    return type(game[name]) ~= 'table' or #game[name] == 0
 end
 
-local function images(product, row)
-    local media, art = {}, object(product.images) or {}
-    image(media, 'cover', asset(art.cover or row.coverVertical or row.coverHorizontal or art.logo))
-    image(media, 'icon', asset(art.icon or art.sidebarIcon))
-    image(media, 'background', asset(art.background or row.galaxyBackgroundImage))
-    for _, shot in ipairs(object(product.screenshots) or object(row.screenshots) or {}) do
-        if #media >= 6 then break end
-        local url = shot
-        if object(shot) then
-            local first = object(shot.formatted_images) and object(shot.formatted_images[1])
-            url = shot.url or shot.formatter_template_url or (first and first.image_url)
-        end
-        image(media, 'screenshot', asset(url))
-    end
-    return media
-end
-
-local function plain(html)
-    if type(html) == 'string' then return text((html:gsub('<[^<>]*>', ''))) end
-end
-
-local function resolve(id, title)
-    local row, reason
-    if not id then
-        row, reason = catalog(normalize(title))
-        if not row then return nil, reason end
-        id = decimal(row.id)
-    end
-    local product, err = http({url = 'https://api.gog.com/products/' .. id
-        .. '?expand=downloads,description,screenshots,videos,related_products'})
-    if not product then return nil, err end
-    if decimal(product.id) ~= id or not text(product.title) then return nil, 'invalid_response' end
-    -- The product endpoint often omits catalog classifications. Only enrich
-    -- from the same product ID, never a similarly named edition.
-    local genres, features = names(product.genres), names(product.features)
-    if not row and not genres and not features and normalize(product.title) ~= '' then
-        row, reason = catalog(normalize(product.title), id)
-        if not row and reason ~= 'no_match' then return nil, reason end
-    end
-    row = row or {}
-    local desc = object(product.description) or {}
-    local lead = plain(desc.lead)
-    local metadata = {name = product.title, description = plain(desc.full or product.description) or lead,
-        short_description = lead, genres = genres or names(row.genres), features = features or names(row.features),
-        release_date = text(product.release_date) or text(row.releaseDate)}
-    return {id = id, metadata = metadata, media = images(product, row)}
+local function linked_product(game)
+    return caddy.linked(game, '^https?://www%.gogdb%.org/product/(%d+)')
 end
 
 local function refresh(p)
-    local id = local_id(p)
-    if not id then return {ok = false, error = 'invalid_game'} end
-    local external, title, reason = lookup_input(p, id)
-    if reason then return {ok = false, error = reason} end
-    local function progress(percent, status)
-        rpc('jobs.progress', {job_id = p.job_id, game_id = id, percent = percent, status = status})
+    local game = caddy.game(p)
+    local id = caddy.store_id(game, 'gog-library')
+    local link = not id and linked_product(game)
+    local item
+    local searched = not id and not link
+    if searched then
+        if not caddy.metadata.on_pc(game) then
+            caddy.stop('GOG solo tiene juegos de PC, y este es de otra plataforma')
+        end
+        local row = caddy.metadata.choose(game, catalog(game.name))
+        id, item = row.id, row.item
     end
-    progress(0, 'resolving')
-    local result, error_code = resolve(external, title)
-    if not result then
-        progress(100, error_code)
-        return {ok = false, error = error_code}
+    local product = caddy.fetch({ url = 'https://api.gog.com/products/' .. (id or link) .. '?expand=description&locale=en-US' }, PRODUCT_KEEP)
+    if not product then
+        caddy.stop('GOG ya no tiene ficha de este juego')
+    elseif product.id ~= tonumber(id or link) then
+        caddy.stop('GOG ha contestado con otro juego')
+    elseif link or searched then
+        -- GOG says nothing of consoles, so a link in the copy for one is no mistake.
+        caddy.metadata.check_title(game, { name = product.title, dates = { product.release_date or item and item.releaseDate } }, searched)
     end
-    local proposal = {game_id = id, provider = plugin, external_id = result.id, metadata = result.metadata}
-    if not write('games.propose', proposal) then
-        progress(100, 'proposal_failed')
-        return {ok = false, error = 'proposal_failed'}
-    end
-    for i, item in ipairs(result.media) do
-        item.game_id, item.provider, item.external_id = id, plugin, result.id
-        if not write('media.import', item) then
-            progress(100, 'media_failed')
-            return {ok = false, error = 'media_failed', proposed = true, imported = i - 1}
+    -- Only the catalogue knows the studio and the genres.
+    if not item and (empty(game, 'developers') or empty(game, 'publishers') or empty(game, 'genres')) then
+        for _, row in ipairs(catalog(product.title)) do
+            if row.id == (id or link) then
+                item = row.item
+            end
         end
     end
-    local saved = write('kv.set', {key = plugin .. ':' .. decimal(id),
-        value = {game_id = id, external_id = result.id, name = result.metadata.name}})
-    progress(100, saved and 'updated' or 'cache_failed')
-    return {ok = true, external_id = result.id, cached = saved ~= nil, imported = #result.media}
+    item = item or {}
+    local texts = type(product.description) == 'table' and product.description or {}
+    local page = type(product.links) == 'table' and product.links.product_card
+    local background = type(product.images) == 'table' and product.images.background
+    return caddy.metadata.complete(game, {
+        description = caddy.list({ texts.full or '', texts.lead }), release_date = caddy.metadata.date(product.release_date or item.releaseDate),
+        developers = text_of(item.developers), publishers = text_of(item.publishers), genres = text_of(item.genres),
+        links = page and { { name = 'GOG', url = page } } or nil,
+        pictures = { background = background and background:gsub('^//', 'https://') or nil },
+    })
 end
 
-function initialize() return '{"protocol":1}' end
-function library_sync() return '{"ok":true,"skipped":true}' end
-function shutdown() return '{"ok":true}' end
-function metadata_resolve(raw) return encode(refresh(decode(raw))) end
-function job_run(raw) return metadata_resolve(raw) end
-function action_invoke(raw)
-    local p = decode(raw)
-    if (p.action or p.action_id or p.id) ~= action then return '{"ok":false,"error":"unknown_action"}' end
-    return encode(refresh(p))
+function metadata_resolve(raw)
+    return caddy.answer(raw, refresh)
 end
+job_run, action_invoke = metadata_resolve, metadata_resolve
 
 function ui_resolve(raw)
-    local p = decode(raw)
-    local component, payload
-    if p.slot == 'game.context_actions' then
-        component = 'actions'
-        payload = {actions = {{id = action, label = 'Refresh GOG metadata'}}}
-    elseif p.slot == 'settings.' .. plugin then
-        component = 'metadata-rows'
-        payload = {rows = {{label = 'Provider', value = 'api.gog.com'},
-            {label = 'Lookup', value = 'GOG product ID or catalog title'}}}
-    end
-    if not payload then return 'null' end
-    return encode({slot = p.slot, component = component, payload = payload})
+    return caddy.show(raw, {
+        ['game.context_actions'] = function(game)
+            if game.name and (caddy.metadata.on_pc(game) or caddy.store_id(game, 'gog-library') or linked_product(game)) then
+                return caddy.button('gog-metadata.refresh', 'Traer los datos de GOG')
+            end
+        end,
+        ['settings.gog-metadata'] = caddy.totals,
+    })
 end

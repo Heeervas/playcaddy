@@ -33,7 +33,9 @@ with `id` in params can interrupt a broker exchange; still return the broker rep
 
 - `job.run` starts a session with e.g. `{"event":"game.started","game_id":7,
   "session_id":42,"pid":5678,"pause_on_blur":true}`. One active launch only.
-  Always pass the same three positive integer IDs for jobs and actions.
+  Always pass the same three positive integer IDs for jobs. A click brings only
+  `action_id` and `game_id`, and acts on the session this worker already watches;
+  for any other game it answers why it cannot, in Spanish.
 - `sessions.query` with `game_id` and `active_only:true` must return the
   **launcher-owned** `active` row: the three IDs, `origin:"playcaddy"`,
   `launcher_pid`, full `image_path` and `created_100ns` (the decimal string
@@ -47,8 +49,8 @@ with `id` in params can interrupt a broker exchange; still return the broker rep
 - The interactive host forwards focus and AFK **edges** via `job.run` events
   `game.focus_changed` (`focused` boolean) and `game.afk_changed` (`afk`
   boolean). Forward the user's global shortcut as `action.invoke` with
-  `action:"play-state.hotkey"` and an increasing positive `sequence` per
-  session. The hidden desktop cannot observe interactive desktop input.
+  `action_id:"play-state.hotkey"` and an increasing positive `sequence` per
+  session (without one, every press counts). The hidden desktop cannot observe interactive desktop input.
   Background shortcuts cannot start a manual pause. Explicit `play-state.pause`
   and `play-state.resume` set/clear manual suspension. Focus auto-pause is
   opt-in; AFK excludes time without itself suspending the game.
@@ -65,7 +67,9 @@ with `id` in params can interrupt a broker exchange; still return the broker rep
   aborts the pending pause; still send the matching broker reply. A failed
   resume is not reported as success.
 
-**Integration boundary:** Core must deliver the events, retain the worker
+**Not possible yet:** the app starts a worker for one job and ends it, sends none of the
+events and does not answer `active_only`, so there is never a session: no badge and no
+button appear, and a press answers "PlayCaddy no puede pausar este juego ahora". Core must deliver the events, retain the worker
 through the session and use `active_s` with `finish_session_with_duration`,
 not elapsed wall time. This branch's public broker authorizes `sessions.query`
 but does not supply that live launcher row or wire the duration into the ledger.

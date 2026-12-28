@@ -1,20 +1,20 @@
-"""Full-access worker. Sunshine's existing apps.json is the only source of truth."""
+"""Full-access worker: his games in Sunshine. Its own apps.json, which he chooses in the settings, is the only source of truth."""
 
 import json
 import os
-import re
 import stat
 import tempfile
 from pathlib import Path
 
-from protocol import RpcError, parse, remaining, require, serve
+from protocol import RpcError, host_call, parse, require, serve
 
 DOS_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {
     prefix + digit for prefix in ("com", "lpt") for digit in "0123456789¹²³"
 }
 MAX_BYTES = 8 * 1024 * 1024
 OWNER = "playcaddy-game-id"
-SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+ADD, REMOVE = "sunshine.add", "sunshine.remove"
+LABELS = {ADD: "Añadir a Sunshine", REMOVE: "Quitar de Sunshine"}
 
 
 def check_local(path):
@@ -64,7 +64,7 @@ def load(path):
     return original, doc
 
 
-def replace(path, data, original, deadline):
+def replace(path, data, original):
     # Never open an existing backup for writing (it may alias another file).
     stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     name = Path(stream.name)
@@ -78,142 +78,101 @@ def replace(path, data, original, deadline):
                 raise RpcError(-32010, "Sunshine configuration changed; reload")
         elif os.path.lexists(path):
             check_local(path)
-        remaining(deadline)
         os.replace(name, path)
     finally:
         name.unlink(missing_ok=True)
 
 
-def save(path, original, doc, deadline):
+def save(path, original, doc):
     data = (json.dumps(doc, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
     require(len(data) <= MAX_BYTES, "Export exceeds 8 MiB")
     backup = path.with_name(path.name + ".bak")
     if read_bytes(path) != original:
         raise RpcError(-32010, "Sunshine configuration changed; reload")
-    replace(backup, original, None, deadline)
-    replace(path, data, original, deadline)
+    replace(backup, original, None)
+    replace(path, data, original)
 
 
-def identifier(value):
-    if type(value) is int:
-        require(0 < value < 2**63)
-        return str(value)
-    require(isinstance(value, str) and SAFE_ID.fullmatch(value),
-            "Invalid game ID")
-    return value
+class Said(Exception):
+    """Ends the work with a sentence for him."""
 
 
-def game_data(p):
-    game = p.get("game")
-    if game is None:
-        return p
-    require(isinstance(game, dict))
-    return game
-
-
-def game_id(p):
-    game = game_data(p)
-    gid = identifier(p.get("game_id", game.get("id")))
-    require(identifier(game.get("id", gid)) == gid, "Conflicting game IDs")
-    return gid
-
-
-def app_for(p):
-    gid = game_id(p)
-    title = game_data(p).get("name") or p.get("title")
-    require(isinstance(title, str) and title.isprintable() and 0 < len(title.strip()) <= 256,
-            "Invalid game name")
+def app_for(game):
     # Sunshine expands $(ENV) even in display names. $$ represents a literal dollar.
-    return {OWNER: gid, "name": title.strip().replace("$", "$$"),
-            "detached": [rf'"$(SystemRoot)\explorer.exe" playcaddy://launch/{gid}']}
+    return {OWNER: str(game["id"]), "name": game["name"].strip().replace("$", "$$"),
+            "detached": [rf'"$(SystemRoot)\explorer.exe" playcaddy://launch/{game["id"]}']}
 
 
-def updates(p, action):
-    if action == "sunshine.remove":
-        return {game_id(p): None}
-    if action == "sunshine.export":
-        app = app_for(p)
-        return {app[OWNER]: app}
-    require(action == "sunshine.sync", "Unknown action")
-    games = p.get("games")
-    require(isinstance(games, list) and p.get("complete") is True, "Complete snapshot required")
-    result = {}
-    for game in games:
-        require(isinstance(game, dict))
-        app = app_for(game)
-        require(app[OWNER] not in result, "Duplicate game ID")
-        result[app[OWNER]] = app
-    return result
+def is_ours(app):
+    return isinstance(app.get(OWNER), str) and app[OWNER].isdecimal()
 
 
-def merge(apps, desired, full):
-    result = []
-    targeted = set(desired)
-    for app in apps:
-        gid = app.get(OWNER)
-        if not isinstance(gid, str) or not SAFE_ID.fullmatch(gid):
-            result.append(app)
-        elif gid in targeted:
-            replacement = desired.pop(gid, None)
-            if replacement:
-                result.append({**app, **replacement})
-        elif not full:
-            result.append(app)
-    result.extend(app for app in desired.values() if app)
-    return result
+def change(path, game, add):
+    """Puts the one game in or takes it out. The apps that he made himself, and whatever else the file has, stay."""
+    original, doc = load(path)
+    mine = str(game["id"])
+    old = next((app for app in doc["apps"] if is_ours(app) and app[OWNER] == mine), {})
+    apps = [app for app in doc["apps"] if app is not old]
+    if add:
+        at = next((i for i, app in enumerate(doc["apps"]) if app is old), len(apps))
+        apps.insert(at, {**old, **app_for(game)})
+    if apps != doc["apps"]:
+        doc["apps"] = apps
+        save(path, original, doc)
 
 
 class Sunshine:
     def initialize(self, p):
-        raw = p.get("settings", {}).get("apps_path")
-        self.path = configured_path(raw) if raw is not None else None
+        self.path = p.get("settings", {}).get("apps_path")
 
-    def apply(self, p, action):
-        require(self.path, "Configure apps.json first")
-        desired = updates(p, action)
-        original, doc = load(self.path)
-        apps = merge(doc["apps"], desired, action == "sunshine.sync")
-        changed = apps != doc["apps"]
-        if changed:
-            doc["apps"] = apps
-            save(self.path, original, doc, p.get("deadline_ms"))
-        return {"ok": True, "changed": changed, "count": len(apps)}
+    def apps(self):
+        """Those that this plugin put there, or None when the file cannot be read."""
+        try:
+            return [app for app in load(configured_path(self.path))[1]["apps"] if is_ours(app)] if self.path else None
+        except (RpcError, OSError, ValueError, RecursionError):
+            return None
 
-    def library_sync(self, p):
-        if "games" in p:
-            return self.apply(p, "sunshine.sync")
-        return None
+    def apply(self, p):
+        game, action = p.get("game"), p.get("action_id")
+        if action not in LABELS or not isinstance(game, dict) or not isinstance(game.get("name"), str):
+            raise Said("hace falta un juego; ábrelo y pruébalo desde su menú")
+        if not self.path:
+            raise Said("falta decir dónde está apps.json de Sunshine; se elige en los ajustes de este plugin")
+        try:
+            change(configured_path(self.path), game, action == ADD)
+        except PermissionError:
+            raise Said("Windows solo deja cambiar apps.json a un administrador; no se ha tocado nada") from None
+        except (RpcError, OSError, ValueError, RecursionError):
+            raise Said("no se ha podido cambiar apps.json; mira en los ajustes si es el de Sunshine. No se ha tocado nada") from None
+        line = f"{game['name']} {'está' if action == ADD else 'ya no está'} en Sunshine; reinicia Sunshine para verlo"
+        try:
+            host_call("jobs.progress", percent=100, status=line)
+        except RpcError:
+            pass
+        return {"ok": True, "message": line}
 
     def action_invoke(self, p):
-        return self.apply(p, p.get("action", p.get("action_id")))
+        try:
+            return self.apply(p)
+        except Said as said:
+            return {"ok": False, "error": str(said)}
 
     def ui_resolve(self, p):
-        slot = p.get("slot")
+        slot, game, apps = p.get("slot"), p.get("game"), self.apps()
         if slot == "settings.sunshine":
-            component = "metadata-rows"
-            payload = {"rows": [{"label": "Sunshine apps.json", "value": "Configured" if self.path else "Not set"},
-                                {"label": "Recovery", "value": "apps.json.bak"}]}
-        elif self.path and slot in ("game.context_actions", "game.badges"):
-            gid = game_id(p)
-            _, doc = load(self.path)
-            active = any(app.get(OWNER) == gid for app in doc["apps"])
-            if slot == "game.badges":
-                if not active:
-                    return None
-                component = "badges"
-                payload = {"badges": [{"label": "Sunshine"}]}
+            if apps is None:
+                value = "Ese archivo no es el apps.json de Sunshine" if self.path else "Falta elegir el archivo apps.json"
             else:
-                component = "actions"
-                action = "sunshine.remove" if active else "sunshine.export"
-                label = "Remove from Sunshine" if active else "Export to Sunshine"
-                payload = {"actions": [{"id": action, "label": label}]}
-        else:
-            return None
-        return {"slot": slot, "component": component, "payload": payload}
+                value = f"{len(apps)} en Sunshine" if apps else "Ninguno; se añaden desde el menú de cada juego"
+            rows = [{"label": "Juegos de PlayCaddy", "value": value},
+                    {"label": "Para que arranquen", "value": "Activa en Ajustes «Abrir juegos desde fuera»; al principio está apagado"}]
+            return {"slot": slot, "component": "metadata-rows", "payload": {"rows": rows}}
+        if slot == "game.context_actions" and apps is not None and isinstance(game, dict):
+            action = REMOVE if any(app[OWNER] == str(game["id"]) for app in apps) else ADD
+            return {"slot": slot, "component": "actions", "payload": {"actions": [{"id": action, "label": LABELS[action]}]}}
+        return None
 
 
 if __name__ == "__main__":
     worker = Sunshine()
-    serve({"initialize": worker.initialize, "metadata.resolve": lambda _: None,
-           "library.sync": worker.library_sync, "action.invoke": worker.action_invoke,
-           "job.run": worker.library_sync, "ui.resolve": worker.ui_resolve})
+    serve({"initialize": worker.initialize, "action.invoke": worker.action_invoke, "ui.resolve": worker.ui_resolve})

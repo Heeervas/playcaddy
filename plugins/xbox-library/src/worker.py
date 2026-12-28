@@ -4,71 +4,123 @@ import hashlib
 import json
 
 import windows
-from catalog import PRODUCT, history, merge, metadata, valid
+from catalog import history, one_per_family
 from rpc import Connection, Fault, Rejected, check_deadline, decode
 
-PROVIDER = 'xbox-library'
-HISTORY = {
-    'titlehub': 'https://titlehub.xboxlive.com/users/me/titles/titlehistory/decoration/detail',
-    'xbl.io': 'https://xbl.io/api/v2/player/titleHistory',
+PLUGIN = 'xbox-library'
+SYNC = 'xbox-library.sync'
+SIGN_IN = 'xbox-library.sign-in'
+HISTORY = 'https://titlehub.xboxlive.com/users/me/titles/titlehistory/decoration/detail'
+BATCH = 50
+PAGE = 1500
+
+# What he reads when something fails. The code is for the tests and whoever looks at the job.
+SAID = {
+    'nothing_found': 'No se encontraron juegos de Xbox instalados en este PC',
+    'not_read': 'No se pudo leer qué juegos de Xbox hay instalados en este PC',
+    'history_failed': 'Xbox no dio la lista de tus juegos, inténtalo más tarde',
+    'library_unavailable': 'No se pudo leer tu biblioteca',
+    'not_saved': 'No se pudieron guardar tus juegos de Xbox',
+    'sign_in_failed': 'PlayCaddy no pudo abrir el inicio de sesión de Xbox',
+    'unknown_action': 'Xbox no conoce esa acción',
 }
-CATALOG = 'https://displaycatalog.mp.microsoft.com/v7.0/products?market=US&languages=en-US&bigIds='
 
 
-class HttpError(Exception):
-    def __init__(self, status_code, reason):
-        super().__init__(reason)
-        self.status_code = status_code
-        self.reason = reason
+def failure(code):
+    return {'ok': False, 'code': code, 'error': SAID[code]}
 
 
-def get(call, url, **options):
-    response = call('http.request', {'url': url, 'method': 'GET', **options})
-    status = response.get('status_code') if isinstance(response, dict) else None
-    if type(status) is not int or not 100 <= status <= 599:
-        raise HttpError(None, 'unavailable')
-    if status in (401, 403):
-        raise HttpError(status, 'auth_required')
-    if status == 429:
-        raise HttpError(status, 'rate_limited')
-    if status >= 500:
-        raise HttpError(status, 'server_error')
-    if status != 200:
-        raise HttpError(status, 'http_error')
-    body = response.get('body')
-    if isinstance(body, list):
-        if any(type(n) is not int or not 0 <= n <= 255 for n in body):
-            raise ValueError('Invalid bytes')
-        body = bytes(body).decode('utf-8')
-    return decode(body) if isinstance(body, str) else body
+def ask(call, method, params):
+    """The reply of the app, or None when it refused."""
+    try:
+        reply = call(method, params)
+    except Rejected:
+        return None
+    if not isinstance(reply, dict) or reply.get('ok') is False:
+        return None
+    return reply
 
 
-def ui(params):
+def library(call):
+    """Every Xbox game of the library: its id in the store, in lower case, and whether it is installed."""
+    games = {}
+    after = 0
+    while True:
+        page = ask(call, 'games.query', {'after_id': after, 'limit': PAGE, 'include_hidden': True,
+                                         'fields': ['sources', 'is_installed']})
+        if page is None or not isinstance(page.get('games'), list):
+            return None
+        for row in page['games']:
+            after = row['id']
+            if family := source_id(row):
+                games[family.lower()] = row.get('is_installed') is True
+        if not page.get('has_more') or not page['games']:
+            return games
+
+
+def source_id(game):
+    """The id this store gave to the game, from the row the app sends."""
+    if not isinstance(game, dict):
+        return None
+    for source in game.get('sources', []):
+        if source.get('plugin_id') == PLUGIN:
+            return source.get('store_game_id')
+    return None
+
+
+def played(call):
+    """What his account played: the games, or None without an account; ValueError when Xbox did not answer."""
+    reply = ask(call, 'auth.request', {'provider': PLUGIN, 'interactive': False})
+    if reply is None or not isinstance(reply.get('handle'), str):
+        return None
+    response = ask(call, 'http.request', {'url': HISTORY, 'auth_handle': reply['handle'],
+                                          'timeout_ms': 10000, 'max_response_bytes': 900000})
+    if response is None or response.get('status_code') != 200 or not isinstance(response.get('body'), str):
+        raise ValueError('No history')
+    return history(decode(response['body']))
+
+
+def propose(call, games, job):
+    for start in range(0, len(games), BATCH):
+        batch = games[start:start + BATCH]
+        raw = json.dumps(batch, sort_keys=True).encode('ascii')
+        key = f'{PLUGIN}:{job}:{hashlib.sha256(raw).hexdigest()}'
+        if ask(call, 'games.propose', {'games': batch, 'idempotency_key': key}) is None:
+            return False
+    return True
+
+
+def day(at):
+    if not isinstance(at, str) or len(at) < 10:
+        return 'Nunca'
+    year, month, date = at[:10].split('-')
+    return f'{date}/{month}/{year}'
+
+
+def settings(call):
+    reply = ask(call, 'kv.get', {'key': 'last'})
+    last = reply.get('value') if reply else None
+    last = last if isinstance(last, dict) else {}
+    games = library(call) or {}
+    return {'rows': [
+        {'label': 'Cuenta de Xbox', 'value': 'Conectada' if last.get('account') else 'Sin conectar'},
+        {'label': 'Última sincronización', 'value': day(last.get('at'))},
+        {'label': 'Juegos en tu biblioteca, con los ocultos', 'value': str(len(games))},
+        {'label': 'De ellos, instalados en este PC', 'value': str(sum(games.values()))},
+    ]}
+
+
+def ui(params, call):
     slot = params.get('slot')
-    sync = {'id': 'xbox-library.sync', 'label': 'Refresh Xbox games'}
     if slot == 'settings.xbox-library':
-        payload = {'actions': [{'id': 'xbox-library.sign-in', 'label': 'Sign in to Xbox'}, sync]}
-        component = 'actions'
-    elif slot == 'game.context_actions' and params.get('store') == PROVIDER:
-        payload = {'actions': [sync]}
-        component = 'actions'
-    elif slot == 'game.badges' and params.get('store') == PROVIDER:
-        payload = {'badges': ['Xbox']}
-        component = 'badges'
+        component, payload = 'metadata-rows', settings(call)
+    elif not source_id(params.get('game')):
+        return None
+    elif slot == 'game.badges':
+        component, payload = 'badges', {'badges': [{'label': 'Xbox', 'tone': 'muted'}]}
     else:
         return None
     return {'slot': slot, 'component': component, 'payload': payload}
-
-
-def propose(call, games):
-    if not games:
-        return
-    patch = {'store': PROVIDER, 'games': games, 'mode': 'upsert'}
-    raw = json.dumps(patch, sort_keys=True, separators=(',', ':')).encode('ascii')
-    patch['idempotency_key'] = 'xbox-library:' + hashlib.sha256(raw).hexdigest()
-    result = call('games.propose', patch)
-    if not isinstance(result, dict) or result.get('ok') is not True:
-        raise Fault(-32001, 'Proposal not acknowledged')
 
 
 class XboxLibrary:
@@ -82,69 +134,57 @@ class XboxLibrary:
     def close(self):
         pass
 
-    def sync(self, params, call):
-        source = params.get('history', 'off')
-        local = params.get('local', True)
-        if type(local) is not bool or source not in ('off', *HISTORY):
-            raise Fault(-32602, 'Invalid sync options')
-        if 'job_id' in params and (type(params['job_id']) is not int or not 0 < params['job_id'] < 2**63):
-            raise Fault(-32602, 'Invalid job')
-        installed, failures = self.scan() if local else ([], 0)
+    def sync(self, params, call, pressed):
+        """Everything only adds: what is missing or unreadable never means that a game is not installed."""
+        job = params.get('job_id', 0)
+        ask(call, 'jobs.progress', {'job_id': job, 'status': 'Buscando tus juegos de Xbox'})
+        installed, failures = self.scan()
         check_deadline(params)
-        remote = []
-        web = 'off'
-        if source != 'off':
-            try:
-                # An Xbox credential must never be attached to a third-party host.
-                if source == 'titlehub':
-                    body = get(call, HISTORY[source], auth_provider=PROVIDER,
-                               headers={'x-xbl-contract-version': '2'})
-                else:
-                    body = get(call, HISTORY[source], api_key_ref='xbl.io')
-                remote = history(body)
-                web = 'ok'
-            except HttpError as exc:
-                web = exc.reason
-            except (Rejected, ValueError, RecursionError):
-                web = 'unavailable'
-        games = []
-        if installed or remote:
-            reply = call('games.query', {'store': PROVIDER})
-            if not isinstance(reply, dict) or not isinstance(reply.get('games'), list):
-                raise Fault(-32001, 'Missing Xbox inventory')
-            games = merge(reply['games'], installed, remote)
-            propose(call, games)
-        report = {'proposed': len(games), 'local': local, 'local_errors': failures, 'history': web}
-        if 'job_id' in params:
-            status = 'partial' if failures or web not in ('off', 'ok') else 'complete'
-            try:
-                call('jobs.progress', {'job_id': params['job_id'], 'percent': 100, 'status': status})
-            except Rejected:
-                report['progress_delivered'] = False
-        return report
+        remote, answered = None, True
+        try:
+            remote = played(call)
+        except (ValueError, RecursionError):
+            answered = False
+        found = one_per_family([*installed, *(remote or [])])
+        if found:
+            known = library(call)
+            if known is None:
+                return failure('library_unavailable')
+            games = []
+            for family, game in found.items():
+                if family in known:
+                    # The name he already sees stays.
+                    game.pop('name', None)
+                elif 'name' not in game:
+                    continue
+                if len(game) > 1:
+                    games.append(game)
+            if not propose(call, games, job):
+                return failure('not_saved')
+        if not answered:
+            return failure('history_failed')
+        if failures and not installed:
+            return failure('not_read')
+        if pressed and not found:
+            return failure('nothing_found')
+        ask(call, 'kv.set', {'key': 'last', 'idempotency_key': f'last:{job}',
+                             'value': {'at': params.get('generated_at'), 'account': remote is not None}})
+        return {'ok': True, 'found': len(found), 'unreadable': failures}
 
     def handle(self, method, params, call):
         if method == 'ui.resolve':
-            return ui(params)
+            return ui(params, call)
         if method == 'metadata.resolve':
-            product = params.get('product_id')
-            if not valid(PRODUCT, product):
-                raise Fault(-32602, 'Invalid product ID')
-            product = product.upper()
-            try:
-                return metadata(get(call, CATALOG + product), product)
-            except HttpError as exc:
-                raise Fault(-32001, f'Catalog {exc.reason}') from None
-            except (Rejected, ValueError, RecursionError):
-                raise Fault(-32001, 'Catalog unavailable') from None
-        if method == 'action.invoke':
-            if params.get('action') == 'xbox-library.sign-in':
-                result = call('auth.request', {'provider': PROVIDER,
-                                              'redirect_uri': 'playcaddy://auth/xbox-library'})
-                return {'ok': isinstance(result, dict) and result.get('ok') is True}
-            if params.get('action') != 'xbox-library.sync':
-                raise Fault(-32602, 'Unknown action')
-        return self.sync(params, call)
+            return None
+        if method == 'library.sync':
+            return self.sync(params, call, False)
+        if method == 'action.invoke' and params.get('action_id') == SYNC:
+            return self.sync(params, call, True)
+        if method == 'action.invoke' and params.get('action_id') == SIGN_IN:
+            if ask(call, 'auth.request', {'provider': PLUGIN, 'flow': 'system_browser'}) is None:
+                return failure('sign_in_failed')
+            return {'ok': True}
+        return failure('unknown_action')
 
 
 if __name__ == '__main__':

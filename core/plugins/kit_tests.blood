@@ -1,0 +1,124 @@
+namespace playcaddy.plugins
+
+/// Answers like the app, or refuses with the word that the request itself asks for.
+priv layer Peer.Kit: Peer {
+    fn exchange(method: str, params: str) -> str fails { lua.Error } {
+        if method == "kv.get" { return r#"{"value":{"list":[],"map":{},"n":7}}"# }
+        for word in ["offline", "busy", "permission_denied"] {
+            if params.contains("\"$word\"") { fail lua.Error.host(word) }
+        }
+        if method == "kv.set" { return r#"{"ok":true,"accepted":true}"# }
+        fail lua.Error.host("something nobody agreed on")
+    }
+}
+
+/// Runs a plugin that keeps its checks in `check`; what stopped it, or nothing.
+priv fn kit_says(source: str) -> str fails { ManifestError, lua.Error } {
+    let h = open_host(parse_manifest(VALID)?, source, MAX_CALL_STEPS)?
+    provide { Peer.Kit } {
+        provide { Broker } {
+            match try h.vm.call_with_host("check", []) { .Ok(_) => "", .Err(e) => e.message.clone() }
+        }
+    }
+}
+
+priv fn passes(source: str) needs { std.test.Asserts } fails { ManifestError, lua.Error } {
+    let why = kit_says(source)?
+    if !why.is_empty() { std.r#test.fail_msg(why) }
+}
+
+test "caddy: the kit reads and writes JSON without losing what it means" {
+    passes(r#"
+function check()
+    local decode, encode = caddy.decode, caddy.encode
+    -- An empty list stays a list and an empty object an object.
+    assert(encode(decode('{"b":[],"a":{},"c":[1,[2.5,-3e2],true,false,"x"]}')) == '{"a":{},"b":[],"c":[1,[2.5,-300],true,false,"x"]}')
+    assert(encode(caddy.list()) == '[]' and encode({}) == '{}' and encode({ 1, 2 }) == '[1,2]')
+    -- A null member is not there; inside a list it keeps its place.
+    assert(decode('{"a":null}').a == nil and encode(decode('[null,1]')) == '[null,1]' and decode('[null]')[1] == caddy.null)
+    assert(encode({ a = caddy.null }) == '{"a":null}')
+    assert(decode('"\\u00e1\\ud83c\\udfae\\ud83c \\\\ \\"\\n"') == '\195\161\240\159\142\174\239\191\189 \\ "\n')
+    assert(encode('a"\\\n\1') == '"a\\"\\\\\\n\\u0001"')
+    assert(encode(9007199254740991) == '9007199254740991' and encode(1e15) == '1000000000000000')
+    assert(decode(' [ 1 , { "a" : 2 } ] \n')[2].a == 2 and decode('0') == 0 and decode('-1.5e3') == -1500)
+    -- Only the members it is asked for.
+    local kept = decode('{"a":1,"b":{"a":2,"c":3},"d":[{"a":4,"c":5}]}', { a = true, d = true })
+    assert(encode(kept) == '{"a":1,"d":[{"a":4}]}', encode(kept))
+    assert(not pcall(encode, 0 / 0) and not pcall(encode, 1 / 0))
+end
+"#)?
+}
+
+test "caddy: the kit answers nothing for JSON that is broken, cut or too deep" {
+    passes(r#"
+function check()
+    for _, text in ipairs({ '', '{', '[1', '[1,]', '{"a"}', '{"a":}', '{"a":1,}', '{a:1}', '"open', '"\\x"', '"\\u12"', '01x', '-', 'tru', '1 2', '{} {}', '[1 2]' }) do
+        local value, why = caddy.decode(text)
+        assert(value == nil and type(why) == 'string', text .. ' was read')
+    end
+    assert(caddy.decode(nil) == nil and caddy.decode(5) == nil)
+    assert(caddy.decode(string.rep('[', 32) .. string.rep(']', 32)))
+    assert(caddy.decode(string.rep('[', 33) .. string.rep(']', 33)) == nil)
+    assert(caddy.decode(string.rep('{"a":', 20000)) == nil)
+end
+"#)?
+}
+
+test "caddy: a refusal reaches the plugin as one word and him as a sentence" {
+    passes(r#"
+function check()
+    assert(caddy.load('x').n == 7)
+    for _, word in ipairs({ 'offline', 'busy', 'permission_denied' }) do
+        local reply, reason = caddy.call('games.query', { x = word })
+        assert(reply == nil and reason == word, tostring(reason))
+        reply, reason = caddy.write('kv.set', { key = 'a', value = word })
+        assert(reply == nil and reason == word, tostring(reason))
+        assert(caddy.explain(word, 'other') ~= 'other')
+    end
+    local reply, reason = caddy.call('games.query', { x = 1 })
+    assert(reply == nil and reason == 'failed', tostring(reason))
+    assert(caddy.explain('failed', 'own') == 'own' and caddy.explain('failed') == caddy.explain('what?'))
+    -- What ends a request inside the kit says the same two things.
+    local said = caddy.decode(caddy.answer('{}', function()
+        return caddy.fetch({ url = 'offline' })
+    end))
+    assert(said.ok == false and said.detail == 'offline' and said.error == caddy.explain('offline'))
+end
+"#)?
+}
+
+test "caddy: nothing that a plugin does changes the kit" {
+    passes(r#"
+local before = caddy.encode({ b = 1, a = { 'x' } })
+for _, change in ipairs({
+    function() caddy = {} end, function() caddy.encode = print end, function() caddy.metadata.choose = print end, function() caddy.chain.run = print end,
+    function() caddy.library.plugin = print end, function() caddy.null.x = 1 end,
+    function() rawset(caddy, 'encode', print) end, function() rawset(caddy.metadata, 'choose', print) end,
+    function() rawset(_G, 'caddy', {}) end, function() setmetatable(caddy, {}) end, function() setmetatable(_G, {}) end,
+    function() setmetatable(caddy.list(), {}) end, function() getmetatable(caddy.list()).x = 1 end,
+}) do
+    assert(not pcall(change), 'something was changed')
+end
+-- Its own names are its own, and the ones of Lua too, without reaching the kit.
+mine, string.gsub, string.format, table.concat, ipairs, host_call = 5, nil, nil, nil, nil, nil
+function check()
+    assert(mine == 5 and before == '{"a":["x"],"b":1}' and caddy.encode({ b = 1, a = { 'x' } }) == before)
+    assert(caddy.load('x').n == 7 and caddy.thousands(1234567) == '1.234.567')
+    assert(initialize == nil and stop == nil and decode == nil and chain == nil and page == nil, 'the kit leaves one name')
+end
+"#)?
+}
+
+test "caddy: days, thousands, addresses and accents" {
+    passes(r#"
+function check()
+    assert(caddy.day(0) == '1/1/1970' and caddy.day(951782400) == '29/2/2000' and caddy.day(1767225599) == '31/12/2025')
+    assert(caddy.thousands(0) == '0' and caddy.thousands(999) == '999' and caddy.thousands(100000) == '100.000')
+    assert(caddy.url_encode('a b&ñ/~') == 'a%20b%26%C3%B1%2F~' and caddy.unaccent('Pokémon Ñ') == 'Pokemon n')
+    assert(caddy.utf8(65) .. caddy.utf8(241) .. caddy.utf8(8364) .. caddy.utf8(127918) == 'Añ€🎮')
+    local date = caddy.metadata.date
+    assert(date('Apr 8, 2021') == '2021-04-08' and date('8 April 2021') == '2021-04-08' and date('2021.4.8') == '2021-04-08')
+    assert(date('2021-04') == '2021-04' and date('Q3 2021') == '2021' and date('Coming soon') == nil and date(nil) == nil)
+end
+"#)?
+}

@@ -1,0 +1,148 @@
+/// The plugins' own Lua tests, in the Lua that the app uses. Too slow without a native build: scripts/test.sh --plugins
+/// Every plugin that uses the kit runs with it, with tests/plugins/app.lua as a stand-in for the app and with its own
+/// plugins/<slug>/tests/*.lua. tests/plugins/shelf.lua adds a library of many games and the jobs a plugin queues.
+/// tests/plugins/shop.lua is for the plugins of the stores: an account, files of this PC and what all of them must do.
+/// tests/plugins/requests.lua and chain.lua are about the kit alone, and tests/plugins/kit.lua about its cost, under
+/// the limits of a real call.
+namespace playcaddy.plugins
+
+/// The kit keeps the `host_call` that it finds, so the stand-in is reached through a second name.
+priv const STAND_IN: str = "function host_call(method, params) return app_host_call(method, params) end"
+
+/// What stopped the sources, run one after another in one Lua, or nothing.
+priv fn stopped(sources: [str], max_steps: u64, max_mem_bytes: u64) -> str {
+    let vm = lua.Vm.with_limits(lua.Limits { max_steps, max_mem_bytes, max_depth: 64 }) catch { e => return e.message.clone() }
+    for source in sources {
+        if (try vm.eval(source)) is .Err(e) { return e.message.clone() }
+    }
+    ""
+}
+
+@tag("lua_native")
+test "the kit reads the largest answer within one call" {
+    provide { std.sys.SystemFs } {
+        let own = std.sys.Fs.read_text("tests/plugins/kit.lua")?
+        // Making the answer costs more than one call may; reading it may not.
+        let vm = lua.Vm.with_limits(lua.Limits { max_steps: 262_144_000, max_mem_bytes: 262_144_000, max_depth: 64 })?
+        for source in [STAND_IN.clone(), KIT.clone(), own] { let _ = vm.eval(source)? }
+        vm.collect()
+        vm.set_limits(lua.Limits { max_steps: MAX_CALL_STEPS, max_mem_bytes: 16_777_216, max_depth: 64 })
+        for name in ["whole", "cut"] {
+            if (try vm.call(name, [])) is .Err(e) { std.r#test.fail_msg("$name: ${e.message}") }
+            vm.collect()
+        }
+    }
+}
+
+@tag("lua_native")
+test "the kit keeps the pace of a provider and knows one game from another" {
+    provide { std.sys.SystemFs } {
+        let app = std.sys.Fs.read_text("tests/plugins/app.lua")?
+        let own = std.sys.Fs.read_text("tests/plugins/requests.lua")?
+        let why = stopped([STAND_IN.clone(), KIT.clone(), "$app\n$own"], 262_144_000, 262_144_000)
+        if !why.is_empty() { std.r#test.fail_msg(why) }
+    }
+}
+
+/// The Lua of the contract that starts at the first `mark`.
+priv fn from_contract(mark: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let doc = std.sys.Fs.read_text("docs/contracts/plugin-v1.md")?
+    let start = doc.find("```lua\n$mark")?
+    let rest = doc[start + 7..doc.len()]
+    let end = rest.find("\n```")?
+    rest[0..end].clone()
+}
+
+@tag("lua_native")
+test "a chain of jobs ends in one result wherever it is cut" {
+    provide { std.sys.SystemFs } {
+        let app = std.sys.Fs.read_text("tests/plugins/app.lua")?
+        let shelf = std.sys.Fs.read_text("tests/plugins/shelf.lua")?
+        let own = std.sys.Fs.read_text("tests/plugins/chain.lua")?
+        let why = stopped([STAND_IN.clone(), KIT.clone(), "$app\n$shelf\n$own"], 262_144_000, 262_144_000)
+        if !why.is_empty() { std.r#test.fail_msg(why) }
+    }
+}
+
+@tag("lua_native")
+test "the chain in the contract works as it is written" {
+    provide { std.sys.SystemFs } {
+        let example = from_contract("local KIND")?
+        let app = std.sys.Fs.read_text("tests/plugins/app.lua")?
+        let shelf = std.sys.Fs.read_text("tests/plugins/shelf.lua")?
+        let own = r#"
+games({ { id = 1, name = 'Faro', completed = true }, { id = 2, name = 'Mar' }, { id = 3, name = 'Isla', completed = true } }, 2)
+same(view('settings.example').payload.rows[1].value, 'Sin contar')
+same(press('example.count').ok, true)
+same(select(2, run_queue()), 2, 'one job for each page')
+local rows = view('settings.example').payload.rows
+same(rows[1].value, '2')
+same(rows[2].value, 'Faro')
+"#
+        let why = stopped([STAND_IN.clone(), KIT.clone(), example, "$app\n$shelf\n$own"], MAX_CALL_STEPS, 16_777_216)
+        if !why.is_empty() { std.r#test.fail_msg(why) }
+    }
+}
+
+@tag("lua_native")
+test "the store in the contract works as it is written" {
+    provide { std.sys.SystemFs } {
+        let example = from_contract("local library = caddy.library")?
+        let app = std.sys.Fs.read_text("tests/plugins/app.lua")?
+        let shelf = std.sys.Fs.read_text("tests/plugins/shelf.lua")?
+        let shop = std.sys.Fs.read_text("tests/plugins/shop.lua")?
+        let own = r#"
+test_store({
+    plugin = 'example-library', store = 'example', name = 'Ejemplo', launcher = 'el programa de Ejemplo', play = 'Jugar en Ejemplo',
+    id = '42', other = '43', address = 'steam://rungameid/42',
+    file = { path = 'installed/42.json', content = '{"id":"42","name":"Demo","folder":"C:/Demo"}' },
+    web = '{"games":[null,{"id":"42","name":"Online"},{"id":"43","name":"Online"}]}',
+})
+finish_tests()
+"#
+        let why = stopped([STAND_IN.clone(), KIT.clone(), example, "$app\n$shelf\n$shop\n$own"], MAX_CALL_STEPS, 16_777_216)
+        if !why.is_empty() { std.r#test.fail_msg(why) }
+    }
+}
+
+@tag("lua_native")
+test "the plugin in the contract works as it is written" {
+    provide { std.sys.SystemFs } {
+        let example = from_contract("caddy.service")?
+        let app = std.sys.Fs.read_text("tests/plugins/app.lua")?
+        let own = r#"
+library({ id = 1, name = 'Two Words' })
+on('https://api.example.org/players?title=Two%20Words', '{"players":1234}')
+same(press('example.look').message, 'Ejemplo: 1.234 jugadores')
+same(kv.players, 1234)
+same(view('game.context_actions').payload.actions[1].id, 'example.look')
+"#
+        let why = stopped([STAND_IN.clone(), KIT.clone(), example, "$app\n$own"], MAX_CALL_STEPS, 16_777_216)
+        if !why.is_empty() { std.r#test.fail_msg(why) }
+    }
+}
+
+@tag("lua_native")
+test "the plugins that use the kit pass their own tests" {
+    provide { std.sys.SystemFs } {
+        let app = std.sys.Fs.read_text("tests/plugins/app.lua")?
+        let shelf = std.sys.Fs.read_text("tests/plugins/shelf.lua")?
+        let shop = std.sys.Fs.read_text("tests/plugins/shop.lua")?
+        let failed = ""
+        let ran: u64 = 0
+        for plugin in std.sys.Fs.list("plugins")? {
+            let main = "plugins/${plugin.name}/src/main.lua"
+            if !std.sys.Fs.exists(main)? { continue }
+            let source = std.sys.Fs.read_text(main)?
+            if !source.contains("caddy.") { continue }
+            for file in std.sys.Fs.list("plugins/${plugin.name}/tests")? {
+                let own = std.sys.Fs.read_text("plugins/${plugin.name}/tests/${file.name}")?
+                // A test makes many calls, so it has more room than one of them.
+                let why = stopped([STAND_IN.clone(), KIT.clone(), source.clone(), "$app\n$shelf\n$shop\n$own"], 262_144_000, 262_144_000)
+                if !why.is_empty() { failed = "$failed\n${plugin.name}: $why" }
+                ran += 1
+            }
+        }
+        if !failed.is_empty() || ran == 0 { std.r#test.fail_msg("$ran ran$failed") }
+    }
+}

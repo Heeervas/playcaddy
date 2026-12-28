@@ -1,49 +1,24 @@
 # Steam Store metadata
 
-Standalone PlayCaddy Protocol v1 Lua provider. **Refresh Steam Store metadata**
-(`steam-metadata.refresh`) and `settings.steam-metadata` are declarative.
-Library sync is inert. All communication goes through `host_call`.
+`steam-metadata.refresh` completes a game from the public record of the Steam store: description, date, critics' score, studio,
+publisher, genres, features, link and background. It needs no key.
 
-Pass `steam_appid` to get Steam Store `appdetails`. Otherwise `storesearch`
-must return a single distinct application ID with a matching normalized title.
-Both calls use `store.steampowered.com`; only a successful app record with
-the requested `steam_appid` is eligible. The field filter limits unrelated data.
+## Which game it is
+The app number that `steam-library` gave, or the one in its only Steam link.
+Otherwise it searches the title: only the same title counts, of the same platform and at most a year apart when both sides say them.
+Case, accents, spaces, signs and the name of an edition (such as "Gold Edition" or "GOTY") do not matter; a number, a remaster or a
+remake is another game. If more than one is left, it says so and changes nothing. The record that it reads in the end has to be of
+the same game too, also when a link led to it; for a copy that he owns there, its number is enough.
 
-The proposal includes descriptions, developers, publishers, genres, categories,
-release date, Metacritic (`critic_score`), controller and Steam Deck features
-when reported. Deck status is not inferred from controller support. Capsule,
-header, background and screenshots require exact HTTPS hosts from the four
-Steam CDN entries in `plugin.toml`; even the API host is not an image CDN.
+## What it changes
+Texts, the date and the critics' score follow the provider when he presses the button. Lists (genres, studio, publisher,
+features, series) and pictures only fill what the game does not have, because every provider has its own words and he chose
+his pictures. The app keeps whatever he wrote by hand. A date is never replaced by a less precise one.
 
-## Host contract
+## Limits
+One request, two when it has to search. Between two jobs it leaves 1.5 seconds for each request. After an answer 429 it asks nothing until
+the time that the provider gave, or for a minute.
 
-`metadata.resolve` and `job.run` take JSON such as `{"game_id":7,"title":"Portal 2"}`.
-`action.invoke` adds `"action":"steam-metadata.refresh"`. A nested `game`
-with `id` and `name` also works. The local ID is never a provider ID.
-If neither title nor provider ID is supplied, `games.query` must return the
-matching row in `games`. Normalization folds ASCII case, punctuation, spaces
-and trademarks; it does not silently drop sequel numbers or edition names.
-
-`games.propose` receives `game_id`, `provider`, `external_id` and `metadata`.
-Up to six validated `media.import` requests follow
-with `kind` and `url`. If an import fails, the result reports `proposed:true`
-and how many imports were accepted; it does not mark the refresh cached.
-`kv.set` records the successful mapping under `steam-metadata:<game_id>`;
-`cached:false` distinguishes a cache failure from a failed proposal. Writes
-are keyed by plugin, method and canonical JSON payload. Progress is best effort.
-
-Use compact `status_code` + `body` responses (decoded JSON preferred; text
-and small byte vectors also accepted). Each JSON input is limited to 64 KiB
-and 16 levels; dense or heavily escaped bodies can hit the VM budget sooner.
-HTTP 429 and 5xx return `rate_limited` and `server_error` without retry.
-Tests use synthetic API replies, not a live-service guarantee.
-
-## Offline tests
-
-```sh
-cat src/main.lua tests/test_steam_metadata.lua | lua5.1 -
-```
-
-In Blood `pkg/lua`, evaluate the concatenation with `sandbox_runner = true`
-set first. Call `run_case(i)` for each index from 1 through the returned count,
-with 500,000 steps per invocation, 16 MiB and depth 64. MIT; see [LICENSE](LICENSE).
+## Tests
+`scripts/test.sh --plugins` runs `tests/` against invented answers, with `tests/plugins/app.lua` as a stand-in for the app. What is
+common to the plugins is in the kit: `docs/contracts/plugin-v1.md`, section 5.

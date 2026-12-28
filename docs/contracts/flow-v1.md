@@ -3,7 +3,7 @@
 **Frozen v1** following Wave 1–6 implementation verification. The atomic fallback projection is `flow.json` in the PlayCaddy profile.
 
 ## 1. Two Components
-1. `/plugins/flow-exporter/`: First-party Lua plugin publishing an incremental, atomic JSON search projection (used when PlayCaddy is closed).
+1. The app itself: it publishes the atomic JSON search projection after every change of the library (used when PlayCaddy is closed). `/plugins/flow-exporter/` can write the same file, but nothing asks it to.
 2. `/flow-launcher-plugin/`: Native C# Flow Launcher plugin (`pc` default keyword, configurable) querying PlayCaddy over **local per-user IPC** when running, seamlessly falling back to the last atomic projection when closed.
 
 ## 2. Query & UX Capabilities

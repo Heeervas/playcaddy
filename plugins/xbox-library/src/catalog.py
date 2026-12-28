@@ -1,6 +1,5 @@
 """Normalize source identities. Only local records may supply launch actions."""
 
-from collections import Counter
 import re
 from xml.etree import ElementTree as ET
 
@@ -130,55 +129,24 @@ def history(body):
     return games
 
 
-def metadata(body, product):
-    if not isinstance(body, dict) or not isinstance(body.get('Products'), list):
-        raise ValueError('Invalid catalog')
-    for row in body['Products']:
-        if not isinstance(row, dict) or row.get('ProductId') != product:
+def one_per_family(rows):
+    """What the app can keep: its Xbox games carry the package family name, one game for each.
+
+    A registry row that only has a title id is left out: no imported game carries it, so it could only add
+    one that is already there.
+    """
+    games = {}
+    for row in rows:
+        family = row.get('family')
+        if not family:
             continue
-        localized = row.get('LocalizedProperties')
-        if isinstance(localized, list) and localized and isinstance(localized[0], dict):
-            if name := label(localized[0].get('ProductTitle')):
-                return {'name': name, 'product_id': product}
-    return None
-
-
-def merge(previous, local, remote):
-    """Upsert patches only. Avoid title-name joins and ambiguous multi-app joins."""
-    aliases = {}
-    changes = {}
-
-    def identities(row):
-        for field in ('family', 'title_id', 'product_id'):
-            value = row.get(field)
-            if isinstance(value, str) and value:
-                yield field, value.lower()
-
-    def index(row, key):
-        for alias in identities(row):
-            aliases.setdefault(alias, set()).add(key)
-
-    local_counts = Counter(alias for row in local for alias in identities(row))
-    known = {}
-    for row in previous:
-        if isinstance(row, dict) and row.get('store') == 'xbox-library' and label(row.get('store_id')):
-            key = row['store_id']
-            known[key] = row
-            index(row, key)
-    for row in [*local, *remote]:
-        key = row['store_id']
-        matches = set()
-        for alias in identities(row):
-            if local_counts[alias] <= 1:
-                matches.update(aliases.get(alias, ()))
-        if key not in known and key not in changes and len(matches) == 1:
-            candidate = next(iter(matches))
-            # Different local AppIds under one family are distinct games.
-            if 'launch' not in row or candidate.startswith('title:'):
-                key = candidate
-        patch = changes.setdefault(key, {})
-        patch.update(row, store_id=key)
-        if 'installed' not in patch and type(known.get(key, {}).get('installed')) is bool:
-            patch['installed'] = known[key]['installed']
-        index(row, key)
-    return list(changes.values())
+        # The registry and Windows may write the same family in different case.
+        game = games.setdefault(family.lower(), {'store_game_id': family})
+        name = row['name']
+        if name != family.split('_')[0]:
+            game.setdefault('name', name)
+        if row.get('installed'):
+            game['is_installed'] = True
+        if row.get('directory'):
+            game['install_directory'] = row['directory']
+    return games

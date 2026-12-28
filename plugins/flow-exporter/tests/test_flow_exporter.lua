@@ -1,715 +1,431 @@
--- Run after src/main.lua in the same chunk (no file access in the sandbox).
-local passed = 0
-local library, kv, files, jobs, keys, calls, denied, crash, has_more
-local STAMP = '2026-12-27T16:00:00Z'
+local STAMP = '2026-12-28T10:00:00Z' -- of every job of the stand-in
+local files, written
+
+-- The file that Flow Launcher reads is one text or parts put together. The same key again is the same write.
+METHODS['fs.write'] = function(p)
+    assert(p.scope == 'flow' and p.atomic == true and p.path:find('^flow%.json') and (p.content == nil) ~= (p.parts == nil))
+    if not written[p.idempotency_key] then
+        local out = {}
+        for i, part in ipairs(p.parts or { { text = p.content } }) do
+            out[i] = part.text or assert(files[part.path], 'a part that was not written')
+        end
+        files[p.path] = table.concat(out)
+        written[p.idempotency_key] = true
+    end
+    return { ok = true }
+end
 
 local function game(id, fields)
-    local g = {id = id, legacy_guid = 'guid-' .. id, name = 'Game ' .. id, sorting_name = '', primary_source = 'Steam',
-        is_installed = true, is_favorite = false, is_hidden = false, effective_playtime_s = id, last_activity = '',
-        cover_path = 'C:\\covers\\' .. id .. '.jpg', hltb_main_s = 3600, hltb_extra_s = null, hltb_completionist_s = null}
-    for k, v in pairs(fields or {}) do g[k] = v end
+    local g = { id = id, legacy_guid = 'guid-' .. id, name = 'Game ' .. id, sorting_name = '', primary_source = 'Steam', is_installed = true,
+        is_favorite = false, effective_playtime_s = id, last_activity = '', cover_path = 'C:\\covers\\' .. id .. '.jpg', hltb_main_s = 3600 }
+    for name, value in pairs(fields or {}) do
+        g[name] = value
+    end
     return g
 end
 
-local function fill(n)
-    library = {}
-    for id = 1, n do library[id] = game(id) end
-end
-
--- A broker with the semantics README.md asks of the host.
-local broker = {}
-broker['games.query'] = function(p)
-    assert(p.include_hidden == false and p.hide_secondary_duplicates == true)
-    local page, more = {}, false
-    for _, g in ipairs(library) do
-        if g.id > p.after_id and not g.is_hidden then
-            if #page == p.limit then more = true break end
-            page[#page + 1] = encode(g)
-        end
+-- `n` games, which the app gives 20 at a time.
+local function fill(n, size)
+    local all = {}
+    for id = 1, n do
+        all[id] = game(id)
     end
-    return '{"games":[' .. table.concat(page, ',') .. ']' .. (has_more and ',"has_more":' .. tostring(more) or '') .. '}'
+    games(all, size or 20)
+    files, written = { ['flow.json'] = 'previous' }, {}
 end
-broker['kv.get'] = function(p) return '{"value":' .. (kv[p.key] or 'null') .. '}' end
-broker['kv.set'] = function(p) kv[p.key] = encode(p.value) end
-broker['jobs.enqueue'] = function(p)
-    if not keys[p.idempotency_key] then jobs[#jobs + 1] = p end
-    keys[p.idempotency_key] = true
-end
-broker['fs.write'] = function(p)
-    assert(p.scope == 'flow' and p.atomic == true and p.path:find('^flow%.json'))
-    assert((p.content == nil) ~= (p.parts == nil))
-    local out = {}
-    for i, part in ipairs(p.parts or {{text = p.content}}) do out[i] = part.text or assert(files[part.path]) end
-    files[p.path] = table.concat(out)
-end
-broker['jobs.progress'] = function() end
 
-function host_call(method, raw)
-    assert(#raw <= 1048576 and not raw:find('[\r\n]'))
-    local p = decode(raw)
-    calls[#calls + 1] = method
-    if method == denied then error('broker rejected request') end
-    if method:find('%.set$') or method:find('write') or method:find('enqueue') then assert(p.idempotency_key:find('%S')) end
-    if crash and crash == #calls then crash = nil error({crash = true}) end
-    return assert(broker[method])(p) or '{"ok":true}'
+local function only(...)
+    fill(0)
+    shelf = { ... }
 end
 
 local function rebuild_index()
-    return decode(action_invoke('{"action":"flow.rebuild_index","generated_at":"' .. STAMP .. '"}'))
+    return json_decode(action_invoke('{"action_id":"flow.rebuild_index","now_s":1798452000,"generated_at":"' .. STAMP .. '"}'))
 end
 
-local function run(job)
-    return decode(job_run('{"job_id":9,"kind":"' .. job.kind .. '","payload":' .. encode(job.payload) .. '}'))
+local function next_job()
+    return run_job(table.remove(queue, 1))
 end
 
 local function drain()
-    local count = 0
-    while #jobs > 0 do
-        assert(run(table.remove(jobs, 1)).ok)
-        count = count + 1
-        assert(count < 1000)
-    end
+    local last, count = run_queue()
+    assert(count == 0 or last.ok, last and last.error)
     return count
 end
 
-local function event(name, id)
-    return decode(job_run('{"event":"' .. name .. '","game_id":' .. id .. ',"generated_at":"' .. STAMP .. '"}'))
+local function event(id)
+    return json_decode(job_run('{"event":"game.metadata_changed","game_id":' .. id .. ',"generated_at":"' .. STAMP .. '"}'))
 end
 
-local function find_part(pattern)
-    for path, content in pairs(files) do
-        if path:find(pattern) then return path, content end
+local function shown()
+    return json_decode(files['flow.json'])
+end
+
+local function parts(index)
+    local found = {}
+    for path in pairs(files) do
+        if path:find('%-p' .. index .. '%-s%d+%-%x+%.json$') then
+            found[#found + 1] = path
+        end
     end
-    return nil, nil
+    return found
 end
 
 -- The published file must list exactly the visible library, once each.
-local function projection()
-    local doc, expected = decode(files['flow.json']), 0
-    assert(doc.version == 1)
-    assert(is_array(doc.games))
-    local seen = {}
-    for _, g in ipairs(library) do
+local function check()
+    local doc, count = shown(), 0
+    same(doc.version, 1)
+    for _, g in ipairs(shelf) do
         if not g.is_hidden then
-            expected = expected + 1
-            local row = doc.games[expected]
-            assert(row and not seen[row.id])
-            seen[row.id] = true
-            assert(row.is_hidden == nil)
-            for k, v in pairs(g) do assert(k == 'is_hidden' or row[k] == v or (v == null and row[k] == nil), k) end
+            count = count + 1
+            for name, value in pairs(g) do
+                same(doc.games[count][name], value, name .. ' of game ' .. g.id)
+            end
         end
     end
-    assert(#doc.games == expected)
+    same(#doc.games, count)
     return doc
 end
 
-local function test(name, fn)
-    library, kv, files, jobs, keys, calls, denied, crash, has_more = {}, {}, {}, {}, {}, {}, nil, nil, true
-    INVALIDATED_GEN = 0
-    fn()
-    passed = passed + 1
-    print('ok - ' .. name)
+local WRITE_FAILED = 'No se pudo escribir el índice de Flow Launcher'
+local NOT_KEPT = 'No se pudo guardar por dónde iba el índice de Flow Launcher'
+local NOT_READ = 'No se pudo leer tu biblioteca'
+
+-- Refuses the state that says that the export is whole, and only that one.
+local function not_committed(p)
+    return p.key == 'projection' and p.value.status == 'ready' and 'failed'
 end
 
-test('handshake, inert providers and shutdown', function()
-    assert(decode(initialize('{"protocol":1}')).protocol == 1 and decode(shutdown('{}')).ok)
-    assert(library_sync('{}') == 'null' and metadata_resolve('{}') == 'null' and #calls == 0)
-end)
-
 test('an empty library publishes an empty list, not an object', function()
-    assert(rebuild_index().published)
-    assert(files['flow.json'] == '{"version":1,"generated_at":"' .. STAMP .. '","games":[]}')
+    only()
+    same(rebuild_index().published, true)
+    same(files['flow.json'], '{"version":1,"generated_at":"' .. STAMP .. '","games":[]}')
 end)
 
 test('a row has the exact field names, order and null durations of Core', function()
-    library = {game(7, {name = 'Portal', cover_path = 'a\\b.jpg'})}
+    only(game(7, { name = 'Portal', cover_path = 'a\\b.jpg' }))
     rebuild_index()
-    assert(files['flow.json'] == '{"version":1,"generated_at":"' .. STAMP .. '","games":[{"id":7,"legacy_guid":"guid-7",'
+    same(files['flow.json'], '{"version":1,"generated_at":"' .. STAMP .. '","games":[{"id":7,"legacy_guid":"guid-7",'
         .. '"name":"Portal","sorting_name":"","primary_source":"Steam","is_installed":true,"is_favorite":false,'
         .. '"effective_playtime_s":7,"last_activity":"","cover_path":"a\\\\b.jpg","hltb_main_s":3600,'
         .. '"hltb_extra_s":null,"hltb_completionist_s":null}]}')
 end)
 
 test('quotes, backslashes, controls and non-ASCII text survive', function()
-    library = {game(1, {name = 'L\195\169t\195\169 "special" \\', sorting_name = 'a\tb\\"', cover_path = '\\\\'}),
-        game(2, {name = '\\"\\\\"', legacy_guid = '\1'})}
+    only(game(1, { name = 'L\195\169t\195\169 "special" \\', sorting_name = 'a\tb\\"', cover_path = '\\\\' }), game(2, { name = '\\"\\\\"', legacy_guid = '\1' }))
     rebuild_index()
-    projection()
-    assert(decode('"\\ud83c\\udfae \\u6771 \\/"') == '\240\159\142\174 \230\157\177 /')
+    check()
 end)
 
-test('hidden games are left out and rows Core would reject are counted', function()
-    library = {game(1), game(2, {is_hidden = true}), game(3, {name = ' \t'}), game(4, {effective_playtime_s = -1}),
-        game(5, {hltb_main_s = -5}), game(6, {effective_playtime_s = 1.5})}
-    local orig_query = broker['games.query']
-    broker['games.query'] = function()
-        local rows = {}
-        for i, g in ipairs(library) do rows[i] = encode(g):gsub('"effective_playtime_s":2', '"effective_playtime_s":1.5') end
-        return '{"has_more":false,"games":[' .. table.concat(rows, ',') .. ']}'
-    end
+test('hidden games are left out, rows that Core would reject are counted, and a store has its name', function()
+    only(game(1, { primary_source = 'epic-library' }), game(2, { is_hidden = true }), game(3, { name = ' \t' }), game(4, { effective_playtime_s = -1 }),
+        game(5, { hltb_main_s = -5 }), game(6, { effective_playtime_s = 1.5 }), { id = 7, name = 'Bare' })
     local result = rebuild_index()
-    broker['games.query'] = orig_query
-    assert(result.games == 1 and result.skipped == 4 and #decode(files['flow.json']).games == 1)
+    same({ result.games, result.skipped }, { 2, 4 })
+    local rows = shown().games
+    same({ rows[1].primary_source, rows[2].primary_source, rows[2].effective_playtime_s }, { 'Epic', '', 0 })
 end)
 
-test('a large library is staged by page and published once, at the end', function()
-    for _, flag in ipairs({true, false}) do
-        has_more = flag
-        for _, n in ipairs({PAGE_SIZE - 1, PAGE_SIZE, PAGE_SIZE + 1, PAGE_SIZE * 3, PAGE_SIZE * 3 + 5}) do
-            fill(n)
-            files, jobs, kv, keys = {['flow.json'] = 'previous'}, {}, {}, {}
-            INVALIDATED_GEN = 0
-            local first = rebuild_index()
-            assert(first.ok and first.published == (n <= PAGE_SIZE))
-            if n > PAGE_SIZE then assert(files['flow.json'] == 'previous') end
-            assert(drain() == math.ceil(n / PAGE_SIZE) - 1)
-            assert(projection().generated_at == STAMP)
+test('a library is staged by page and published once, at the end', function()
+    for _, n in ipairs({ 19, 20, 21, 65 }) do
+        fill(n)
+        local first = rebuild_index()
+        same({ first.ok, first.published }, { true, n <= 20 })
+        if n > 20 then
+            same(files['flow.json'], 'previous')
+            same(queue[1].kind, 'Escribir el índice de Flow Launcher')
         end
+        same(drain(), math.ceil(n / 20) - 1)
+        same(check().generated_at, STAMP)
     end
 end)
 
-test('one changed game writes a new content-addressed generation partition without overwriting committed ones', function()
-    fill(PAGE_SIZE * 3)
+test('one changed game writes a part of its own and touches no other', function()
+    fill(60)
     rebuild_index()
     drain()
-    local old_path, old_part2 = find_part('^flow%.json%.part%-g1%-p2%-s%d+%-%x+%.json$')
-    assert(old_path and type(old_part2) == 'string' and #old_part2 > 0)
-    local id = PAGE_SIZE + 3
-    library[id].is_favorite, calls = true, {}
-    assert(event('game.favorite_changed', id).published)
-    assert(table.concat(calls, ' ') == 'kv.get games.query kv.set fs.write fs.write kv.set')
-    -- Committed partition from gen 1 must stay untouched; gen 2 wrote its own content-addressed path.
-    assert(files[old_path] == old_part2)
-    local new_path, new_part2 = find_part('^flow%.json%.part%-g2%-p2%-s%d+%-%x+%.json$')
-    assert(new_path and new_path ~= old_path and new_part2 ~= old_part2)
-    assert(projection().games[id].is_favorite)
-    library[id].is_hidden = true
-    assert(event('game.metadata_changed', id).games == PAGE_SIZE * 3 - 1)
-    projection()
-    for i = PAGE_SIZE + 1, PAGE_SIZE * 2 do library[i].is_hidden = true end
-    event('game.metadata_changed', id)
-    projection()
-    library[#library + 1] = game(#library + 1)
-    event('game.imported', #library)
-    drain()
-    projection()
-end)
-
-test('changes during an export coalesce and never publish the stale snapshot', function()
-    fill(81)
-    files['flow.json'] = 'previous'
-    rebuild_index()
-    library[1].is_hidden = true
-    for _ = 1, 5 do assert(event('game.metadata_changed', 1).coalesced) end
-    assert(#jobs == 1)
-    local writes_to_target = {}
-    local orig_write = broker['fs.write']
-    broker['fs.write'] = function(p)
-        orig_write(p)
-        if p.path == 'flow.json' then writes_to_target[#writes_to_target + 1] = files['flow.json'] end
+    local old = parts(2)[1]
+    local content = files[old]
+    shelf[23].is_favorite, calls = true, 0
+    same(event(23).published, true)
+    same(calls, 6, 'state, page, reserve, part, file and state')
+    same({ files[old] == content, #parts(1), #parts(2) }, { true, 1, 2 })
+    same(check().games[23].is_favorite, true)
+    shelf[23].is_hidden = true
+    same(event(23).games, 59)
+    check()
+    for i = 21, 40 do
+        shelf[i].is_hidden = true
     end
-    assert(drain() >= 1)
-    broker['fs.write'] = orig_write
-    assert(#writes_to_target == 1)
-    local doc = projection()
-    assert(#doc.games == 80 and doc.games[1].id == 2 and #jobs == 0)
+    event(23)
+    check()
+    shelf[61] = game(61)
+    event(61)
+    drain()
+    check()
 end)
 
-test('dirty rebuild discarded without replacing last good projection even if corrective pass fails', function()
+test('changes during an export are taken together, and what was read before them is never published', function()
     fill(81)
     rebuild_index()
-    drain()
-    local last_good = files['flow.json']
-    rebuild_index()
-    library[1].is_hidden = true
-    assert(event('game.metadata_changed', 1).coalesced)
-    denied = 'fs.write'
-    local res = run(table.remove(jobs, 1))
-    denied = nil
-    assert(not res.ok and files['flow.json'] == last_good)
-end)
-
-test('failed dirty-state persistence still blocks stale publication via in-memory invalidation and schedules rebuild', function()
-    fill(81)
-    rebuild_index()
-    drain()
-    local last_good = files['flow.json']
-
-    -- Start gen 2 rebuild (page 1 staged, continuation queued).
-    assert(rebuild_index().ok)
-    assert(#jobs == 1)
-
-    -- Hide game 1, send change event while ALL kv.set calls FAIL:
-    -- must report dirty_persist_failed AND enqueue a fallback clean rebuild job!
-    library[1].is_hidden = true
-    denied = 'kv.set'
-    local evt = event('game.metadata_changed', 1)
-    assert(not evt.ok and evt.error == 'dirty_persist_failed')
-    assert(#jobs == 2 and jobs[2].kind == 'flow.rebuild_index')
-    -- Even if the continuation runs while kv.set is still broken, it must NEVER publish gen 2.
-    local blocked = run(jobs[1])
-    assert(not blocked.ok and files['flow.json'] == last_good)
-    denied = nil
-
-    -- Once kv.set recovers, running queued jobs discards gen 2 without publishing stale rows.
-    local writes_to_target = 0
-    local orig_write = broker['fs.write']
-    broker['fs.write'] = function(p)
-        orig_write(p)
-        if p.path == 'flow.json' then writes_to_target = writes_to_target + 1 end
+    shelf[1].is_hidden = true
+    for _ = 1, 5 do
+        same(event(1).coalesced, true)
     end
-    assert(drain() >= 1)
-    broker['fs.write'] = orig_write
-    assert(writes_to_target >= 1)
-    local doc = projection()
-    assert(#doc.games == 80 and doc.games[1].id == 2)
+    same(#queue, 1)
+    while queue[1] do
+        same(next_job().ok, true)
+        assert(files['flow.json'] == 'previous' or #shown().games == 80)
+    end
+    check()
 end)
 
-test('single kv.set failure during changed survives a fresh worker restart via redundant dirty_gen marker', function()
+test('a change whose correction fails leaves the last good file', function()
     fill(81)
     rebuild_index()
     drain()
-    local last_good = files['flow.json']
+    local good = files['flow.json']
+    rebuild_index()
+    shelf[1].is_hidden = true
+    event(1)
+    refused['fs.write'] = 'failed'
+    run_queue()
+    same(files['flow.json'], good)
+end)
 
-    -- Start gen 2 rebuild (page 1 staged).
-    assert(rebuild_index().ok)
-    assert(#jobs == 1)
+test('a change that could not be noted down still stops the export at work, and asks for a new one', function()
+    fill(81)
+    rebuild_index()
+    drain()
+    local good = files['flow.json']
+    rebuild_index()
+    shelf[1].is_hidden = true
+    refused['kv.set'] = 'failed'
+    fails(event(1), NOT_KEPT)
+    same({ #queue, queue[2].payload.rebuild }, { 2, true })
+    same(run_job(queue[1]).ok, false)
+    same(files['flow.json'], good)
+    refused = {}
+    drain()
+    same(#check().games, 80)
+end)
 
-    -- Hide game 1 and fail kv.set ONLY on STATE_KEY ('projection') while DIRTY_KEY ('dirty_gen') succeeds!
-    library[1].is_hidden = true
-    local orig_kv_set = broker['kv.set']
-    broker['kv.set'] = function(p)
-        if p.key == STATE_KEY then error('simulated projection state kv.set failure') end
-        return orig_kv_set(p)
-    end
-    local evt = event('game.metadata_changed', 1)
-    broker['kv.set'] = orig_kv_set
-    assert(evt.ok and evt.coalesced)
-
-    -- Simulate a FRESH restarted worker instance: wipe in-memory INVALIDATED_GEN!
-    INVALIDATED_GEN = 0
-
-    local stale_published = false
-    local orig_write = broker['fs.write']
-    broker['fs.write'] = function(p)
-        orig_write(p)
-        if p.path == 'flow.json' then
-            local d = decode(files['flow.json'])
-            if #d.games == 81 then stale_published = true end
+-- Another process of the plugin saw the change: only what it stored can say so.
+test('either of the two notes of a change is enough for a process that has just started', function()
+    for _, only_one in ipairs({ 'dirty_gen', 'projection' }) do
+        fill(41)
+        rebuild_index()
+        shelf[1].is_hidden = true
+        if only_one == 'dirty_gen' then
+            kv.dirty_gen = { gen = kv.projection.active.gen, stamp = STAMP }
+        else
+            kv.projection.active.dirty = true
         end
+        while queue[1] do
+            next_job()
+            assert(files['flow.json'] == 'previous' or #shown().games == 40)
+        end
+        check()
     end
-    assert(drain() >= 1)
-    broker['fs.write'] = orig_write
-    assert(not stale_published)
-    assert(files['flow.json'] ~= last_good)
-    local doc = projection()
-    assert(#doc.games == 80 and doc.games[1].id == 2)
 end)
 
-test('digest16 is strictly non-commutative and Game 1/2 palindrome or Game 16/61 never collide on retry', function()
-    assert(digest16('Game 16') ~= digest16('Game 61'))
-    assert(digest16('ab') ~= digest16('ba'))
-    assert(digest16('0123456789ab') ~= digest16('0123456789ba'))
-    assert(digest16('0123456789abGame 16') ~= digest16('0123456789abGame 61'))
-    assert(digest16('Game 1Game 2Game 2Game 1') ~= digest16('Game 2Game 1Game 1Game 2'))
-
-    -- Final-commit retry changing 'Game 1Game 2Game 2Game 1' -> 'Game 2Game 1Game 1Game 2' under a deduplicating broker!
-    fill(61)
-    library[61].name = 'Game 1Game 2Game 2Game 1'
-    local orig_write, orig_kv_set = broker['fs.write'], broker['kv.set']
-    local write_keys = {}
-    broker['fs.write'] = function(p)
-        if write_keys[p.idempotency_key] then return '{"ok":true}' end
-        write_keys[p.idempotency_key] = true
-        return orig_write(p)
-    end
-    assert(rebuild_index().ok)
-    assert(run(table.remove(jobs, 1)).ok)
-    assert(run(table.remove(jobs, 1)).ok)
-    local final_job = table.remove(jobs, 1)
-
-    -- Allow part_seq/pub_seq reserves, fail only the final commit kv.set.
-    broker['kv.set'] = function(p)
-        if p.idempotency_key:find(':commit:') then error('commit kv.set failure') end
-        return orig_kv_set(p)
-    end
-    assert(not run(final_job).ok)
-    broker['kv.set'] = orig_kv_set
-    assert(decode(files['flow.json']).games[61].name == 'Game 1Game 2Game 2Game 1')
-
-    library[61].name = 'Game 2Game 1Game 1Game 2'
-    local retried = run(final_job)
-    broker['fs.write'] = orig_write
-    assert(retried.ok and retried.published)
-    assert(decode(files['flow.json']).games[61].name == 'Game 2Game 1Game 1Game 2')
+test('a last piece that is done again publishes what the library has by then', function()
+    fill(41)
+    shelf[41].name = 'Game 1Game 2Game 2Game 1'
+    rebuild_index()
+    next_job()
+    local last = table.remove(queue, 1)
+    refused['kv.set'] = not_committed
+    fails(run_job(last), NOT_KEPT)
+    same(shown().games[41].name, 'Game 1Game 2Game 2Game 1')
+    shelf[41].name = 'Game 2Game 1Game 1Game 2'
+    run_job(last)
+    same(shown().games[41].name, 'Game 2Game 1Game 1Game 2', 'the same letters in another order')
+    shelf[41].is_hidden = true
+    run_job(last)
+    same(#shown().games, 40)
+    shelf[41].is_hidden = nil
+    refused = {}
+    local result = run_job(last)
+    same({ result.published, result.games }, { true, 41 })
+    check()
+    same(kv.projection.last.games, 41)
 end)
 
-test('monotonic pub_seq prevents key reuse across 61 -> 60 -> 61 repeated failed final commits', function()
-    fill(61)
-    local orig_write, orig_kv_set = broker['fs.write'], broker['kv.set']
-    local write_keys = {}
-    broker['fs.write'] = function(p)
-        if write_keys[p.idempotency_key] then return '{"ok":true}' end
-        write_keys[p.idempotency_key] = true
-        return orig_write(p)
-    end
-    assert(rebuild_index().ok)
-    assert(run(table.remove(jobs, 1)).ok)
-    assert(run(table.remove(jobs, 1)).ok)
-    local final_job = table.remove(jobs, 1)
-
-    local fail_commit = function(p)
-        if p.idempotency_key:find(':commit:') then error('commit kv.set failure') end
-        return orig_kv_set(p)
-    end
-
-    -- Attempt 1 (61 games): publishes 61, fails final commit.
-    broker['kv.set'] = fail_commit
-    assert(not run(final_job).ok)
-    assert(#decode(files['flow.json']).games == 61)
-
-    -- Attempt 2 (60 games): hides game 61, publishes 60, fails final commit.
-    library[61].is_hidden = true
-    assert(not run(final_job).ok)
-    assert(#decode(files['flow.json']).games == 60)
-
-    -- Attempt 3 (61 games again!): unhides game 61, commit succeeds -> MUST publish 61 (not stay at 60)!
-    library[61].is_hidden = false
-    broker['kv.set'] = orig_kv_set
-    local ok3 = run(final_job)
-    broker['fs.write'] = orig_write
-    assert(ok3.ok and ok3.published and ok3.games == 61)
-    assert(#decode(files['flow.json']).games == 61)
-end)
-
-test('legacy 6-field shard manifest fails closed and triggers clean full rebuild without dropping games', function()
+test('a manifest that cannot be trusted makes the whole file again', function()
     fill(41)
     rebuild_index()
     drain()
-    local state = decode(kv[STATE_KEY])
-    -- Inject a legacy 6-field shard (missing digest16) into the committed manifest!
-    state.committed.shards = '0:1:1:20:0:4000 ' .. state.committed.shards:match('^%S+%s+(.*)$')
-    kv[STATE_KEY] = encode(state)
-
-    -- Mutating game 41 must NOT silently drop the first 20 games; it must trigger a clean full rebuild!
-    library[41].is_favorite = true
-    local res = event('game.favorite_changed', 41)
-    assert(res.ok and not res.published)
+    -- As an older version wrote it, without the digest.
+    kv.projection.committed.shards = '0:1:1:20:0:4000 ' .. kv.projection.committed.shards:match('^%S+%s+(.*)$')
+    shelf[41].is_favorite = true
+    local result = event(41)
+    same({ result.ok, result.published }, { true, false })
     drain()
-    local doc = projection()
-    assert(#doc.games == 41 and doc.games[1].id == 1 and doc.games[41].is_favorite)
+    check()
+    rebuild_index()
+    kv.projection.active.count = nil
+    drain()
+    check()
 end)
 
-test('missing active.count fails closed in shard_list and triggers a clean rebuild without Lua error', function()
-    fill(41)
-    assert(rebuild_index().ok)
-    assert(#jobs == 1)
-    local state = decode(kv[STATE_KEY])
-    state.active.count = nil
-    kv[STATE_KEY] = encode(state)
-
-    local res = run(table.remove(jobs, 1))
-    assert(res.ok)
-    drain()
-    local doc = projection()
-    assert(#doc.games == 41 and doc.games[1].id == 1 and doc.games[41].id == 41)
-end)
-
-test('failed rebuild cannot corrupt next published projection or reuse idempotency keys', function()
+test('a rebuild that failed cannot damage the next one', function()
     fill(81)
     rebuild_index()
     drain()
-    local g1_path, g1_part1 = find_part('^flow%.json%.part%-g1%-p1%-s%d+%-%x+%.json$')
-    assert(g1_path and g1_part1 ~= nil)
-
-    library[1].is_hidden = true
-    local orig_kv_set = broker['kv.set']
-    broker['kv.set'] = function(p)
-        if p.idempotency_key:find(':page:') then error('simulated kv.set failure after staging page 1') end
-        return orig_kv_set(p)
+    local old = parts(1)[1]
+    local content = files[old]
+    shelf[1].is_hidden = true
+    refused['kv.set'] = function(p)
+        return p.value.active and p.value.active.count > 0 and 'failed'
     end
-    local failed = rebuild_index()
-    broker['kv.set'] = orig_kv_set
-    assert(not failed.ok and failed.error == 'state_failed')
-    assert(files[g1_path] == g1_part1)
-
-    library[81].is_favorite = true
-    local res = event('game.favorite_changed', 81)
-    assert(res.ok)
+    fails(rebuild_index(), NOT_KEPT)
+    same(files[old], content)
+    refused = {}
+    shelf[81].is_favorite = true
+    event(81)
     drain()
-    local doc = projection()
-    assert(#doc.games == 80 and doc.games[1].id == 2 and doc.games[80].id == 81 and doc.games[80].is_favorite)
+    check()
 end)
 
-test('61-game continuation retry after failed kv.set uses distinct monotonic part_seq paths and keys', function()
+test('a piece that is done again writes another part and leaves the first', function()
     fill(61)
-    local orig_write, orig_kv_set = broker['fs.write'], broker['kv.set']
-    local write_keys = {}
-    broker['fs.write'] = function(p)
-        if write_keys[p.idempotency_key] then return '{"ok":true}' end
-        write_keys[p.idempotency_key] = p.path
-        return orig_write(p)
+    rebuild_index()
+    local second = table.remove(queue, 1)
+    refused['kv.set'] = function(p)
+        return (p.value.status == 'failed' or p.value.active.count == 2) and 'failed'
     end
-
-    -- Start rebuild: page 1 succeeds, page 2 allows part_seq reserve + stage, then fails page save & abandon
-    -- so KV still holds active = { gen = 1, after = 20, count = 1 } while part_seq advanced!
-    assert(rebuild_index().ok)
-    local page2_job = table.remove(jobs, 1)
-    broker['kv.set'] = function(p)
-        if p.idempotency_key:find(':page:') or p.idempotency_key:find(':abandon:') then
-            error('kv.set unavailable during page 2 save and abandon')
-        end
-        return orig_kv_set(p)
-    end
-    local res = run(page2_job)
-    broker['kv.set'] = orig_kv_set
-    assert(not res.ok and res.error == 'state_failed')
-
-    local first_p2_path, first_p2_content = find_part('^flow%.json%.part%-g1%-p2%-s%d+%-%x+%.json$')
-    assert(first_p2_path ~= nil)
-
-    -- Mutate game 25 (in page 2) without changing generation, then retry the SAME continuation job!
-    library[25].is_favorite = true
-    assert(run(page2_job).ok)
+    fails(run_job(second), NOT_KEPT)
+    refused = {}
+    local first = parts(2)[1]
+    local content = files[first]
+    shelf[25].is_favorite = true
+    same(run_job(second).ok, true)
     drain()
-    broker['fs.write'] = orig_write
-
-    -- Original staged file is untouched AND a second monotonic part_seq file exists for the mutated page 2.
-    assert(files[first_p2_path] == first_p2_content)
-    local p2_count = 0
-    for path in pairs(files) do
-        if path:find('^flow%.json%.part%-g1%-p2%-s%d+%-%x+%.json$') then p2_count = p2_count + 1 end
-    end
-    assert(p2_count == 2)
-    local doc = projection()
-    assert(#doc.games == 61 and doc.games[25].is_favorite)
+    same({ files[first] == content, #parts(2) }, { true, 2 })
+    check()
 end)
 
-test('failed final commit retry under deduplicating broker republishes with new manifest key and matching counts', function()
-    fill(61)
-    local orig_write, orig_kv_set = broker['fs.write'], broker['kv.set']
-    local write_keys = {}
-    broker['fs.write'] = function(p)
-        if write_keys[p.idempotency_key] then return '{"ok":true}' end
-        write_keys[p.idempotency_key] = true
-        return orig_write(p)
-    end
-
-    -- Run pages 1..3 so only the final page (game 61) remains queued.
-    assert(rebuild_index().ok)
-    assert(run(table.remove(jobs, 1)).ok)
-    assert(run(table.remove(jobs, 1)).ok)
-    assert(#jobs == 1)
-    local final_job = table.remove(jobs, 1)
-
-    -- Allow pub_seq reserve + final stage + publish (61 games), then fail final commit kv.set!
-    broker['kv.set'] = function(p)
-        if p.idempotency_key:find(':commit:') then error('kv.set failed on final commit') end
-        return orig_kv_set(p)
-    end
-    local failed_commit = run(final_job)
-    broker['kv.set'] = orig_kv_set
-    assert(not failed_commit.ok and failed_commit.error == 'state_failed')
-    assert(#decode(files['flow.json']).games == 61)
-
-    -- Now hide game 61 and retry the SAME final continuation job:
-    -- Content-addressed publish key must differ so deduplicating broker publishes 60 games matching manifest!
-    library[61].is_hidden = true
-    local retried = run(final_job)
-    broker['fs.write'] = orig_write
-    assert(retried.ok and retried.published and retried.games == 60)
-    local doc = projection()
-    assert(#doc.games == 60)
-    local ui = decode(ui_resolve('{"slot":"settings.flow-exporter"}'))
-    assert(ui.payload.rows[3].value == '60')
+test('one game with too much text, or too many games, is refused and the file stays', function()
+    only(game(1, { name = ('Z'):rep(300000) }))
+    fails(rebuild_index(), 'Hay un juego con textos demasiado largos para el índice de Flow Launcher')
+    fill(41)
+    rebuild_index()
+    kv.projection.active.bytes = 33554000 -- The real limit takes more than a hundred jobs to reach.
+    fails(next_job(), 'Tu biblioteca es demasiado grande para el índice de Flow Launcher')
+    same(files['flow.json'], 'previous')
 end)
 
-test('oversized single row exceeding MAX_PARTITION_BYTES is rejected cleanly with row_too_large', function()
-    files['flow.json'] = 'previous'
-    local huge = string.rep('Z', 60000)
-    library = {game(1, {name = huge}), game(2, {name = huge})}
-    local res = rebuild_index()
-    assert(not res.ok and res.error == 'row_too_large')
-    assert(files['flow.json'] == 'previous')
-    for path, content in pairs(files) do
-        if path ~= 'flow.json' then assert(#content <= MAX_PARTITION_BYTES) end
+test('a page with very long titles is asked for again with fewer games', function()
+    fill(0)
+    for id = 1, 6 do
+        shelf[id] = game(id, { name = (id % 3 == 0 and '   ' or '') .. ('\228\184\173'):rep(27000) .. id })
     end
-end)
-
-test('oversized projection exceeding 33554432 bytes with valid rows is rejected without replacing flow.json', function()
-    files['flow.json'] = 'previous'
-    -- Each row is ~31,200 bytes (<= MAX_PARTITION_BYTES = 32,768), 1100 rows = ~34.32 MB > 33,554,432 bytes.
-    local big_name = string.rep('X', 31000)
-    local orig_query = broker['games.query']
-    broker['games.query'] = function(p)
-        local page, more = {}, false
-        local total = 1100
-        for id = p.after_id + 1, total do
-            if #page == p.limit then more = true break end
-            page[#page + 1] = encode(game(id, {name = big_name}))
-        end
-        return '{"games":[' .. table.concat(page, ',') .. '],"has_more":' .. tostring(more) .. '}'
+    local limits, whole = {}, METHODS['games.query']
+    METHODS['games.query'] = function(p)
+        limits[#limits + 1] = p.limit
+        page_size = p.limit
+        return whole(p)
     end
-    local res = rebuild_index()
-    while res.ok and #jobs > 0 do
-        res = run(table.remove(jobs, 1))
-    end
-    broker['games.query'] = orig_query
-    assert(not res.ok and res.error == 'projection_too_large')
-    assert(files['flow.json'] == 'previous')
-end)
-
-test('large CJK and emoji rows shrink query batch before decode and keep every partition within MAX_PARTITION_BYTES', function()
-    -- 6,000 CJK chars (18,000 UTF-8 bytes) and 6,000 emoji (24,000 UTF-8 bytes): 20 rows exceed MAX_PAGE_INPUT_BYTES!
-    local cjk = string.rep('\228\184\173', 6000)
-    local emoji = string.rep('\240\159\142\174', 6000)
-    library = {}
-    for id = 1, 40 do
-        local prefix = (id % 3 == 0) and '   ' or ''
-        library[id] = game(id, {name = prefix .. ((id % 2 == 0) and emoji or cjk) .. id})
-    end
-    local observed_limits = {}
-    local orig_query = broker['games.query']
-    broker['games.query'] = function(p)
-        observed_limits[#observed_limits + 1] = p.limit
-        return orig_query(p)
-    end
-    assert(rebuild_index().ok)
+    rebuild_index()
     drain()
-    broker['games.query'] = orig_query
-    -- Page 1 had to shrink limit below PAGE_SIZE before decoding the oversized raw response.
-    assert(#observed_limits > 2 and observed_limits[2] < PAGE_SIZE)
+    METHODS['games.query'] = whole
+    assert(#limits > 2 and limits[2] < limits[1])
     for path, content in pairs(files) do
-        if path ~= 'flow.json' then assert(#content <= MAX_PARTITION_BYTES) end
+        assert(path == 'flow.json' or #content <= 262144)
     end
-    projection()
+    check()
 end)
 
-test('malformed broker pages fail cleanly and preserve the last good index', function()
+test('pages that make no sense keep the last good index', function()
     fill(5)
     rebuild_index()
-    local good = files['flow.json']
-    assert(#decode(good).games == 5)
-
-    local bad_payloads = {
-        '{"games":{"unexpected":1}}',
-        '{"games":{}}',
-        '{"games":[],"has_more":true}',
-        '{"games":[],"has_more":"yes"}',
-        '{"games":[null],"has_more":false}',
-        '{"games":[' .. encode(game(2)) .. ',' .. encode(game(1)) .. '],"has_more":false}',
-        '{"games":[' .. encode(game(1)) .. ',' .. encode(game(1)) .. '],"has_more":false}',
-    }
-    local orig_query = broker['games.query']
-    for _, payload in ipairs(bad_payloads) do
-        broker['games.query'] = function() return payload end
-        local res = rebuild_index()
-        assert(not res.ok, 'expected failure for ' .. payload)
-        assert(files['flow.json'] == good, 'last good projection must stay intact for ' .. payload)
+    local good, whole = files['flow.json'], METHODS['games.query']
+    for _, bad in ipairs({ { games = { unexpected = 1 } }, { games = json_array(), has_more = true }, { games = json_array(), has_more = 'yes' },
+        { games = json_array({ caddy.null }), has_more = false }, { games = json_array({ game(2), game(1) }), has_more = false },
+        { games = json_array({ game(1), game(1) }), has_more = false } }) do
+        METHODS['games.query'] = function()
+            return bad
+        end
+        fails(rebuild_index(), NOT_READ)
+        same(files['flow.json'], good)
     end
-    broker['games.query'] = orig_query
+    METHODS['games.query'] = whole
 end)
 
-test('events restart an export whose job failed for good', function()
-    fill(PAGE_SIZE * 2)
+test('events restart an export whose job failed for good, and pressing twice does no harm', function()
+    fill(40)
     rebuild_index()
-    jobs = {}
-    for _ = 1, MAX_WAITING do assert(event('game.played', 1).coalesced and #jobs == 0) end
-    assert(event('game.played', 1).ok and #jobs == 1)
+    queue = {}
+    for _ = 1, 25 do
+        same(event(1).coalesced, true)
+    end
+    queue = {}
+    same(event(1).ok, true)
     drain()
-    projection()
+    check()
+    rebuild_index()
+    rebuild_index()
+    drain()
+    check()
 end)
 
-test('a manual rebuild supersedes a running one', function()
-    fill(PAGE_SIZE * 2)
-    rebuild_index()
-    rebuild_index()
-    assert(#jobs == 2)
-    drain()
-    projection()
-end)
-
-test('a crash at any host call recovers by running the job again', function()
-    fill(PAGE_SIZE * 2 + 1)
+-- Closing the app: nothing is answered from that call on, and the job is done again.
+test('a cut at any point is recovered by doing the job again', function()
+    fill(5, 2)
     rebuild_index()
     drain()
-    local real, total = pcall, #calls
+    local total = calls
     for at = 1, total do
-        files, jobs, kv, keys, calls = {['flow.json'] = 'previous'}, {}, {}, {}, {}
-        INVALIDATED_GEN = 0
-        -- Instruction and memory limits cannot be caught in the host, so pcall must not catch this either.
-        pcall = function(fn, ...)
-            local r = {real(fn, ...)}
-            if not r[1] and type(r[2]) == 'table' and r[2].crash then error(r[2]) end
-            return r[1], r[2]
+        fill(5, 2)
+        local pending = function()
+            return event(1)
         end
-        crash = at
-        local function attempt(fn, ...)
-            local ok, result = real(fn, ...)
-            if not ok then
-                assert(result.crash, result)
-                result = fn(...)
+        calls, cut = 0, at
+        while pending do
+            local result = pending()
+            if cut and calls >= cut then
+                cut = nil
+                result = pending()
             end
-            assert(result.ok)
+            same(result.ok, true, 'cut at ' .. at)
+            local waiting = table.remove(queue, 1)
+            pending = waiting and function()
+                return run_job(waiting)
+            end
         end
-        attempt(event, 'game.imported', 1)
-        while #jobs > 0 do attempt(run, table.remove(jobs, 1)) end
-        pcall = real
-        assert(crash == nil)
-        projection()
+        cut = nil
+        check()
     end
 end)
 
-test('broker failures report, keep the last projection and allow a fresh start', function()
-    fill(PAGE_SIZE + 1)
-    for method, reason in pairs({['games.query'] = 'query_failed', ['fs.write'] = 'write_failed',
-        ['jobs.enqueue'] = 'enqueue_failed', ['kv.get'] = 'state_unavailable', ['kv.set'] = 'state_failed'}) do
-        files, jobs, kv, keys = {['flow.json'] = 'previous'}, {}, {}, {}
-        INVALIDATED_GEN = 0
-        denied = method
-        local result = rebuild_index()
-        assert(not result.ok and result.error == reason and files['flow.json'] == 'previous')
-        denied = nil
-        jobs = {}
-        assert(rebuild_index().ok)
+test('what the app refuses is said, keeps the last file and allows a fresh start', function()
+    for method, sentence in pairs({ ['games.query'] = NOT_READ, ['fs.write'] = WRITE_FAILED, ['kv.get'] = NOT_KEPT, ['kv.set'] = NOT_KEPT,
+        ['jobs.enqueue'] = 'El índice de Flow Launcher se quedó a medias, vuelve a intentarlo' }) do
+        fill(21)
+        refused[method] = 'failed'
+        fails(rebuild_index(), sentence)
+        same(files['flow.json'], 'previous')
+        refused, queue = {}, {}
+        rebuild_index()
         drain()
-        projection()
+        check()
     end
 end)
 
-test('a broker that ignores the cursor cannot publish duplicates', function()
-    fill(PAGE_SIZE + 1)
-    local orig_query = broker['games.query']
-    broker['games.query'] = function(p) p.after_id = 0 return orig_query(p) end
-    rebuild_index()
-    local result = run(table.remove(jobs, 1))
-    broker['games.query'] = orig_query
-    assert(result.error == 'unordered_page' and not files['flow.json'])
-end)
-
-test('actions, parameters and timestamps are validated', function()
-    assert(decode(action_invoke('{"action":"other"}')).error == 'unknown_action')
-    assert(decode(action_invoke('[')).error == 'invalid_params' and decode(job_run('7')).error == 'invalid_params')
-    assert(decode(action_invoke('[]')).error == 'invalid_params')
-    decode(action_invoke('{"action":"flow.rebuild_index","generated_at":"now\\""}'))
-    assert(decode(files['flow.json']).generated_at == '')
-end)
-
-test('null fields count as absent', function()
+test('actions, times and empty fields', function()
     fill(2)
-    local result = decode(job_run('{"event":"game.imported","payload":null,"generation":null,"after":null,'
-        .. '"game_id":null,"job_id":null,"generated_at":null}'))
-    assert(result.published and not table.concat(calls, ' '):find('progress'))
-    projection()
+    fails(press('other'), 'Flow Launcher Exporter no conoce esa acción')
+    json_decode(action_invoke('{"action_id":"flow.rebuild_index","generated_at":"now\\""}'))
+    same(shown().generated_at, '')
+    same(json_decode(job_run('{"event":"game.imported","payload":null,"generation":null,"after":null,"game_id":null,"job_id":null}')).published, true)
+    check()
+    same(library_sync('{}'), '{"ok":true}')
 end)
 
-test('settings are declarative rows', function()
-    fill(3)
-    rebuild_index()
-    local ui = decode(ui_resolve('{"slot":"settings.flow-exporter"}'))
-    assert(ui.slot == 'settings.flow-exporter' and ui.component == 'metadata-rows')
-    assert(ui.payload.rows[2].value == 'ready' and ui.payload.rows[3].value == '3')
-    assert(ui_resolve('{"slot":"settings.other"}') == 'null')
+test('the card has one line', function()
+    fill(0)
+    same(view('settings.flow-exporter').payload.rows, { { label = 'Flow Launcher', value = 'PlayCaddy lo mantiene al día por sí solo' } })
 end)
 
-print(passed .. ' tests passed')
+finish_tests()

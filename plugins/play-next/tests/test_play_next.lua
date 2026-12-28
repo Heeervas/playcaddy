@@ -1,109 +1,109 @@
--- Concatenate after src/main.lua. The fixture crosses the JSON-string boundary.
-local passed, db, writes, denied, games = 0
-function host_call(method, raw)
-    local p = decode(raw)
-    if method == denied then return '{"ok":false}' end
-    if method == 'kv.get' then return encode({value = db[p.key]}) end
-    if method == 'kv.set' then
-        assert(#p.idempotency_key == 16 and p.idempotency_key:match('^%x+$'))
-        writes[#writes + 1] = p
-        db[p.key] = p.value
-        return '{"ok":true,"error":null}'
+-- The game that shows what he likes comes last, on another page than the ones it decides about.
+local SHELF = {{id = 2, name = 'Match', genres = {'rpg'}, developers = {'Studio'}, tags = {'Co-op'}, effective_playtime_s = 30},
+    {id = 3, name = 'Done', completed = true, critic_score = 100, community_score = 100},
+    {id = 4, name = 'Popular', critic_score = 100, community_score = 100},
+    {id = 8, name = 'Other', genres = {'Sports'}, effective_playtime_s = 7200},
+    {id = 9, name = 'Played', genres = {'RPG', 'RPG'}, developers = {'Studio'}, tags = {'Co-op'}, effective_playtime_s = 72000}}
+
+local function refresh()
+    assert(press('play-next.refresh').pending)
+    return run_queue()
+end
+
+local function summary()
+    return json_encode(kv.live.summary)
+end
+
+local function cards()
+    local shown = view('fullscreen.home')
+    return shown and shown.payload.cards
+end
+
+local function settings()
+    return view('settings.play-next').payload.rows
+end
+
+test('taste is taken from the whole library before any game is scored', function()
+    games(copy(SHELF), 2)
+    same(refresh().ok, true)
+    same(kv.live.summary.games, 5)
+    same(kv.live.summary.picks, { { game_id = 2, score = 600 }, { game_id = 4, score = 450 } })
+    local paged = summary()
+    page_size = 1000
+    refresh()
+    same(summary(), paged)
+end)
+
+test('equal scores keep the older game first and only ten are kept', function()
+    local all = {}
+    for id = 1, 14 do
+        all[id] = { id = id, name = 'Game ' .. id, critic_score = id == 14 and 90 or 50 }
     end
-    if method == 'games.query' then return games end
-    error('unexpected call')
-end
-
-local function test(name, fn)
-    db, writes, denied, games = {}, {}, nil, nil
-    local ok, err = pcall(fn)
-    if not ok then error(name .. ': ' .. tostring(err)) end
-    passed = passed + 1
-    print('ok - ' .. name)
-end
-
-local function invoke(p) return decode(action_invoke(encode(p))) end
-local function view(slot, id)
-    local result = decode(ui_resolve(encode({slot = slot, game_id = id})))
-    if result ~= null then return result.payload end
-end
-
-test('lifecycle and dispatch', function()
-    assert(decode(initialize('{}')).protocol == 1 and library_sync('{}') == 'null')
-    assert(metadata_resolve('{}') == 'null' and ui_resolve('{"slot":"other"}') == 'null')
-    assert(view('game.context_actions').actions[1].id == 'play-next.refresh')
-    assert(invoke({action = 'unknown'}).error == 'unknown_action' and #writes == 0)
-    assert(decode(shutdown('{}')).ok)
+    games(all)
+    refresh()
+    local shown = cards()
+    same({ #shown, shown[1].game_id, shown[2].game_id, shown[10].game_id }, { 10, 14, 1, 9 })
 end)
 
-local refresh_action = {action = 'play-next.refresh', top_n = 2}
-
-test('playtime-weighted genre, developer and tag matches beat generic ratings', function()
-    assert(not view('fullscreen.home'))
-    games = [[{"games":[
-        {"id":9,"name":"Played","genres":["RPG"],"developers":["Studio"],"tags":["Co-op"],"effective_playtime_s":72000},
-        {"id":8,"name":"Other","genres":["Sports"],"effective_playtime_s":7200},
-        {"id":4,"name":"Popular","critic_score":100,"community_score":100},
-        {"id":2,"name":"Match","genres":["rpg"],"developers":["Studio"],"tags":["Co-op"],"effective_playtime_s":30},
-        {"id":3,"name":"Done","completed":true,"critic_score":100},
-        {"id":1,"name":"Hidden","is_hidden":true,"critic_score":100}]}]]
-    assert(invoke(refresh_action).ok and invoke(refresh_action).ok)
-    assert(writes[1].idempotency_key == writes[2].idempotency_key)
-    games = nil
-    local cards = view('fullscreen.home').cards
-    assert(#cards == 2 and cards[1].title == 'Match' and cards[1].subtitle == 'Continue')
-    assert(cards[2].game_id == 4 and view('settings.play-next').rows[2].value == 'Match · Continue')
-end)
-
-test('cold start, score ties and optional short-session boost', function()
-    games = [[{"games":[{"id":3,"name":"Short","hltb_main_s":3600,"critic_score":60,"community_score":70},
-        {"id":2,"name":"Second","critic_score":90,"community_score":90,"hltb_main_s":null},
-        {"id":1,"name":"First","critic_score":90,"community_score":90}]}]]
-    assert(decode(job_run('{"top_n":1}')).ok and view('fullscreen.home').cards[1].game_id == 1)
-    assert(decode(job_run('{"short_session":true,"top_n":1}')).ok)
-    assert(view('fullscreen.home').cards[1].game_id == 3)
-    assert(writes[1].idempotency_key ~= writes[2].idempotency_key)
-end)
-
-test('partial query and rejected writes preserve picks; complete empty snapshot clears', function()
-    assert(decode(job_run('{"games":[{"id":3,"name":"New"}]}')).ok)
-    games = '{"games":[],"has_more":true}'
-    assert(invoke(refresh_action).error == 'snapshot_unavailable')
-    denied = 'kv.set'
-    assert(decode(job_run('{"games":[]}')).error == 'write_failed')
-    assert(view('fullscreen.home').cards[1].game_id == 3 and #writes == 1)
-    denied = nil
-    assert(decode(job_run('{"games":[]}')).ok and not view('fullscreen.home'))
-end)
-
-local tags_in, tags_out = '<spoiler>x</spoiler><Esc>', '(spoiler)x(/spoiler)(Esc)'
-local uri_in, uri_out = 'javascript:alert(1)vbscript:xdata:text/html,x', 'javascript_alert(1)vbscript_xdata_text_html,x'
-
-test('SQLite zero flags remain eligible, ones exclude hidden and completed games', function()
-    games = [[{"games":[{"id":1,"name":"Open","is_hidden":0,"completed":0},
-        {"id":2,"name":"Hidden","is_hidden":1},{"id":3,"name":"Done","completed":1}]}]]
-    assert(invoke(refresh_action).ok)
-    local picks = db.picks.picks
-    assert(#picks == 1 and picks[1].game_id == 1)
-end)
-
-test('cached titles and subtitles render as plain text, never arbitrary KV fields', function()
-    db.picks = {picks = {{game_id = 1, title = tags_in .. uri_in, score = 10,
-        subtitle = 'VBScript:x\n', extra = '<div>'}}}
-    local card = view('fullscreen.home').cards[1]
-    assert(card.title == tags_out .. uri_out and card.subtitle == 'vbscript_x' and not card.extra)
-    assert(view('settings.play-next').rows[2].value == card.title .. ' · vbscript_x')
-end)
-
-test('JSON numbers must have a decimal integer part and complete fraction and exponent', function()
-    assert(ui_resolve('{"slot":"other","n":-0.25E+2,"positive":1.25e-2}') == 'null')
-    for _, token in ipairs({'0x10', '+1', '01', '-01', '.5', '1.', '1e', '1e+'}) do
-        assert(not pcall(ui_resolve, '{"slot":"other","n":' .. token .. '}'), token)
+test('one series or one studio does not take every place, unless there is nothing else', function()
+    local all = {}
+    for id = 1, 14 do
+        all[id] = { id = id, name = 'Game ' .. id, critic_score = 100 - id, developers = { id < 7 and 'Big' or 'Studio ' .. id }, series = { id < 4 and 'Saga' or 'Saga ' .. id } }
     end
+    games(all)
+    refresh()
+    local ids = {}
+    for i, card in ipairs(cards()) do ids[i] = card.game_id end
+    same(ids, { 1, 4, 7, 8, 9, 10, 11, 12, 13, 14 })
+    for id = 9, 14 do shelf[id].is_hidden = true end
+    refresh()
+    ids = {}
+    for i, card in ipairs(cards()) do ids[i] = card.game_id end
+    same(ids, { 1, 2, 3, 4, 5, 6, 7, 8 })
 end)
 
-test('compact and escaped keys cannot shadow a null field', function()
-    assert(not pcall(ui_resolve, [[{"slot":null, "\u0073lot" : "game.context_actions"}]]))
+test('a failure keeps the last picks and says so in plain words', function()
+    games(copy(SHELF), 2)
+    refresh()
+    local before = json_encode(kv.live)
+    refused['games.query'] = 'failed'
+    fails(refresh(), 'no se ha podido leer tu biblioteca')
+    same(json_encode(kv.live), before)
+    fails(press('other'), 'Play Next no conoce esa acción')
 end)
 
-return tostring(passed)
+test('a cut at any point ends in the same result, and he always sees a whole one', function()
+    games(copy(SHELF), 2)
+    cut_everywhere('play-next.refresh', summary, function() shelf[3].critic_score = 1 end)
+end)
+
+test('a game he has hidden, removed, finished or played since is not offered any more', function()
+    games(copy(SHELF))
+    for id = 10, 14 do
+        shelf[#shelf + 1] = { id = id, name = 'Game ' .. id, critic_score = 50 }
+    end
+    refresh()
+    same(#cards(), 7)
+    shelf[6].is_hidden, shelf[7].completed, shelf[8].effective_playtime_s = true, true, 7200
+    shelf[9].name = 'Renamed'
+    table.remove(shelf, 10)
+    same({ #cards(), cards()[3].title, #settings() }, { 3, 'Renamed', 4 })
+    for _, game in ipairs(shelf) do
+        game.is_hidden = true
+    end
+    same(cards(), nil)
+end)
+
+test('the shelf and the settings show plain titles in Spanish', function()
+    games(copy(SHELF))
+    same({ cards() == nil, settings()[1].value }, { true, 'Nunca' })
+    shelf[1].name = '<b>x</b>javascript:alert(1)'
+    refresh()
+    same({ cards()[1].title, cards()[1].subtitle }, { '(b)x(/b)javascript_alert(1)', 'Empezado' })
+    local rows = settings()
+    same({ rows[1].value, rows[3].label, rows[3].value }, { '1/1/2026', '2', 'Popular · Sin empezar' })
+    same(view('settings.play-next').more[1].payload.actions[1].id, 'play-next.refresh')
+    same(library_sync('{}'), 'null')
+end)
+
+finish_tests()

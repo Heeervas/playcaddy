@@ -9,6 +9,11 @@ public sealed class PlayCaddyWriter
     public const string Origin = "playnite";
     private const long SchemaVersion = 1;
 
+    /// <summary>The number for a new game: one that no game ever had, not even a removed one (`new_game_id` in core/db/games.blood).</summary>
+    private const string NewGameId =
+        "(SELECT max(coalesce((SELECT max(id) FROM games), 0), "
+        + "coalesce((SELECT CAST(value_json AS INTEGER) FROM settings WHERE key = 'games/last_removed_id'), 0)) + 1)";
+
     private readonly SqliteConnection connection;
     private readonly SqliteTransaction transaction;
     private readonly ImportData data;
@@ -204,7 +209,8 @@ public sealed class PlayCaddyWriter
                 "last_activity", "added", "modified", "release_date",
                 "user_score", "critic_score", "community_score", "install_size", "roms_json", "links_json",
             ],
-            returnId: true);
+            returnId: true,
+            newId: NewGameId);
 
         foreach (PlayniteGame game in data.Library.Games)
         {
@@ -387,12 +393,14 @@ public sealed class PlayCaddyWriter
         return new Statement(connection, transaction, sql);
     }
 
-    private Statement PrepareUpsert(string table, string[] keys, string[] columns, bool returnId = false)
+    private Statement PrepareUpsert(string table, string[] keys, string[] columns, bool returnId = false, string? newId = null)
     {
         string[] all = [.. keys, .. columns];
         string parameters = string.Join(", ", Enumerable.Range(1, all.Length).Select(index => "$" + index));
         string updates = string.Join(", ", columns.Select(column => $"{column} = excluded.{column}"));
-        string sql = $"INSERT INTO {table} ({string.Join(", ", all)}) VALUES ({parameters}) "
+        string idColumn = newId is null ? "" : "id, ";
+        string idValue = newId is null ? "" : newId + ", ";
+        string sql = $"INSERT INTO {table} ({idColumn}{string.Join(", ", all)}) VALUES ({idValue}{parameters}) "
             + $"ON CONFLICT ({string.Join(", ", keys)}) DO UPDATE SET {updates}";
         return Prepare(returnId ? sql + " RETURNING id" : sql);
     }
