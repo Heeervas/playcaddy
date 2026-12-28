@@ -48,7 +48,11 @@ priv fn all_drafts(live: Live) -> Vec<playcaddy.renderer.DraftView> {
 /// Every game with changes he has not saved, except the one in front of him.
 priv fn draft_waiting(live: Live) -> Vec<(i64, str)> {
     let front = live.state.chrome.drawer.draft.form.game_id
-    [(d.form.game_id, d.form.name.clone()) for d in all_drafts(live) if d.changed() && (live.state.chrome.drawer.tab != 1 || d.form.game_id != front)]
+    let left = [(d.form.game_id, d.form.name.clone()) for d in all_drafts(live) if d.changed() && (live.state.chrome.drawer.tab != 1 || d.form.game_id != front)]
+    // Only the first is shown: one he can go on with comes before one that is gone.
+    let out = [g.clone() for g in left if !live.drawer.gone.contains(g.0)]
+    out.append_move([g.clone() for g in left if live.drawer.gone.contains(g.0)])
+    out
 }
 
 priv fn draft_loaded(mut live: Live, id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList>) {
@@ -57,6 +61,8 @@ priv fn draft_loaded(mut live: Live, id: i64, form: Option<playcaddy.model.GameF
     let .Some(read) = form else {
         if live.desktop.focused_game() != .Some(id) { return }
         live.drawer.unread = .Some(id)
+        // The box that was to have the keyboard will not come.
+        if live.drawer.focus.is_some() && live.state.chrome.drawer.tab == 1 { want_focus(mut live, playcaddy.renderer.drawer_tab_id(1)) }
         return drawer_note(mut live, "No se pudieron leer los datos del juego. Cierra el editor y vuelve a abrirlo para probar otra vez.", true)
     }
     if draft_of(live, id) is .Some(kept) {
@@ -119,9 +125,13 @@ priv fn reveal(mut live: Live, id: i64) -> bool {
 priv const DRAFTS_KEY: str = "editor.drafts"
 priv const KEEP_MS: u64 = 2000
 
+/// A save on its way when the changes were put aside.
+@derive(std.Json)
+priv struct KeptSave { ticket: u64, form: playcaddy.model.GameForm, pictures: Vec<str> = [] }
+
 /// Changes to one game that he has not saved, as they are put aside.
 @derive(std.Json)
-priv struct KeptDraft { form: playcaddy.model.GameForm, saved: playcaddy.model.GameForm, pictures: Vec<str> = [] }
+priv struct KeptDraft { form: playcaddy.model.GameForm, saved: playcaddy.model.GameForm, pictures: Vec<str> = [], sent: Option<KeptSave> = .None }
 
 /// Puts unsaved changes aside every two seconds: Windows does not wait for an app when it shuts down,
 /// and a power cut does not say it is coming.
@@ -131,34 +141,58 @@ priv fn keep_drafts(mut live: Live, now: u64) {
     keep_now(mut live)
 }
 
-/// A save on its way counts as unsaved: it may still be refused. The service takes it out when it is stored.
+/// A save on its way counts as unsaved: it may still be refused. Its number says later whether it was stored.
 priv fn keep_now(mut live: Live) {
     if live.offscreen { return }
     let kept: Vec<KeptDraft> = []
     if !live.drawer.forget {
         for d in all_drafts(live) {
-            if d.changed() || d.saving() { kept.push(KeptDraft { form: d.form.clone(), saved: d.saved.clone(), pictures: [p.path.clone() for p in d.pictures] }) }
+            if !d.changed() && !d.saving() { continue }
+            let sent: Option<KeptSave> = if d.sent is .Some(s) { .Some(KeptSave { ticket: s.ticket, form: s.form.clone(), pictures: s.pictures.clone() }) } else { .None }
+            kept.push(KeptDraft { form: d.form.clone(), saved: d.saved.clone(), pictures: [p.path.clone() for p in d.pictures], sent })
         }
     }
     let text = std.json.encode(kept)
     if text == live.drawer.aside { return }
     live.drawer.aside = text.clone()
+    live.drawer.keeping += 1
     drawer_ask(mut live, .Keep(text))
 }
 
-/// Brings back what the last window had put aside.
-priv fn restore_drafts(mut live: Live, text: str) {
+/// Not stored: the next look tries again, and a window that is closing, which has no next look, tries now.
+priv fn draft_kept(mut live: Live, ok: bool) {
+    live.drawer.keeping = live.drawer.keeping.saturating_sub(1)
+    if ok { return }
+    live.drawer.aside = ""
+    if live.quit && live.drawer.last_tries < 3 {
+        live.drawer.last_tries += 1
+        keep_now(mut live)
+    }
+}
+
+/// Brings back what the last window had put aside. `saves` are the numbers of the saves that were stored: what one of
+/// those carried is in the library, and only what he did after it is still his to save.
+priv fn restore_drafts(mut live: Live, text: str, saves: Vec<u64>) {
+    for n in saves { live.drawer.ticket = std.num.max(live.drawer.ticket, n) }
     let kept = std.json.decode<Vec<KeptDraft>>(text) ?? []
     if kept.is_empty() { return }
     live.drawer.aside = text.clone()
     for k in kept {
         let d = playcaddy.renderer.DraftView { form: k.form.clone(), saved: k.saved.clone() }
-        for i in 0..std.num.min(k.pictures.len(), d.pictures.len()) {
-            if k.pictures[i].is_empty() { continue }
-            live.drawer.stamp = live.drawer.stamp % 15 + 1
-            d.pictures[i] = playcaddy.renderer.NewPictureView { path: k.pictures[i].clone(), stamp: live.drawer.stamp }
+        let pictures = k.pictures.clone()
+        if k.sent is .Some(s) {
+            live.drawer.ticket = std.num.max(live.drawer.ticket, s.ticket)
+            if saves.contains(s.ticket) {
+                d.saved = s.form.clone()
+                for i in 0..std.num.min(pictures.len(), s.pictures.len()) { if pictures[i] == s.pictures[i] { pictures[i] = "" } }
+            }
         }
-        live.drawer.drafts.insert(k.form.game_id, move d)
+        for i in 0..std.num.min(pictures.len(), d.pictures.len()) {
+            if pictures[i].is_empty() { continue }
+            live.drawer.stamp = live.drawer.stamp % 15 + 1
+            d.pictures[i] = playcaddy.renderer.NewPictureView { path: pictures[i].clone(), stamp: live.drawer.stamp }
+        }
+        if d.changed() { live.drawer.drafts.insert(k.form.game_id, move d) }
     }
 }
 
@@ -171,11 +205,18 @@ priv fn tell_restored(mut live: Live) {
     live.state.frame.mark_dirty()
 }
 
-/// He wants to go on with a game the library does not show. Only one that is gone takes its changes with it.
+/// He wants to go on with a game the library does not show. What he wrote about one that is gone stays until he lets it go.
 priv fn draft_found(mut live: Live, id: i64, there: bool) {
+    live.drawer.gone.retain { g => g != id }
     if there { return drawer_note(mut live, "Ese juego no se ve porque es una copia repetida. Para seguir, desactiva «Ocultar copias repetidas» en Ajustes. Tus cambios siguen aquí.", true) }
+    live.drawer.gone.push(id)
+    drawer_note(mut live, "Ese juego ya no está en la biblioteca, así que sus cambios no se pueden guardar.", true)
+}
+
+priv fn draft_forget(mut live: Live, id: i64) {
     let _ = live.drawer.drafts.remove(id)
-    drawer_note(mut live, "Ese juego ya no está en la biblioteca.", true)
+    live.drawer.gone.retain { g => g != id }
+    if live.state.chrome.drawer.draft.form.game_id == id { live.state.chrome.drawer.draft = playcaddy.renderer.DraftView {} }
 }
 
 priv fn draft_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
@@ -183,6 +224,7 @@ priv fn draft_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
         if reveal(mut live, id) { return open_panel(mut live, 1, .Some(id)) }
         return drawer_ask(mut live, .Find(id))
     }
+    if msg is .Forget(id) { return draft_forget(mut live, id) }
     let id = live.state.chrome.drawer.draft.form.game_id
     if id == 0 { return }
     // Something new to lose, or a save that may be refused, so closing asks again.
@@ -221,7 +263,7 @@ priv fn draft_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
             live.state.chrome.drawer.draft.form.actions[i].kind = playcaddy.renderer.ACTION_KINDS[kind].clone()
         },
         .PictureBack(slot) if slot < 3 => draft_picture(mut live, id, slot, ""),
-        .Save => draft_save(mut live),
+        .Save => draft_save(mut live, id),
         .Discard => {
             // What has already been sent cannot be called back; only what came after it goes.
             let d = live.state.chrome.drawer.draft.clone()
@@ -326,46 +368,58 @@ priv fn draft_area(mut live: Live, field: playcaddy.renderer.DraftField, edit: p
     if live.state.chrome.drawer.draft.area.edit(text, edit) is .Some(next) { form_put(mut live.state.chrome.drawer.draft.form, field, next) }
 }
 
-priv fn draft_save(mut live: Live) {
-    live.state.chrome.drawer.draft.form.tidy()
-    let d = live.state.chrome.drawer.draft.clone()
-    if d.saving() || !d.changed() { return }
+priv fn draft_save(mut live: Live, id: i64) {
+    let .Some(kept) = draft_of(live, id) else { return }
+    let d = kept.clone()
+    d.form.tidy()
+    let paths = [p.path.clone() for p in d.pictures]
+    if d.sent is .Some(s) {
+        // One at a time: what he has changed since goes as soon as the first is answered.
+        d.again = d.form != s.form || paths != s.pictures
+        return draft_put(mut live, move d)
+    }
+    d.again = false
+    if !d.changed() { return draft_put(mut live, move d) }
     if d.form.problem() is .Some(problem) {
-        live.state.chrome.drawer.draft.page = playcaddy.renderer.problem_page(problem)
-        return
+        d.page = playcaddy.renderer.problem_page(problem)
+        return draft_put(mut live, move d)
     }
     let pictures: Vec<(str, str)> = []
     for slot in 0u64..3 {
         if d.pictures[slot].path.is_empty() { continue }
         if d.pictures[slot].bad {
-            live.state.chrome.drawer.draft.page = 2
-            drawer_note(mut live, "Hay una imagen que no se puede leer. Cambia su ruta o vuelve a la actual.", true)
-            return
+            d.page = 2
+            draft_put(mut live, move d)
+            return drawer_note(mut live, "Hay una imagen que no se puede leer. Cambia su ruta o vuelve a la actual.", true)
         }
         pictures.push((playcaddy.renderer.PICTURE_ROLES[slot].clone(), d.pictures[slot].path.clone()))
     }
-    live.state.chrome.drawer.draft.sent = .Some(playcaddy.renderer.SentDraft { form: d.form.clone(), pictures: [p.path.clone() for p in d.pictures] })
-    live.state.chrome.drawer.draft.failed = false
+    live.drawer.ticket += 1
+    let ticket = live.drawer.ticket
+    let (before, after) = (d.saved.clone(), d.form.clone())
+    d.sent = .Some(playcaddy.renderer.SentDraft { form: after.clone(), pictures: paths, ticket })
+    d.failed = false
+    draft_put(mut live, move d)
     // Put aside first: Windows may shut down before the answer, and the answer may be no.
     keep_now(mut live)
-    drawer_ask(mut live, .Save { before: d.saved.clone(), after: d.form.clone(), pictures, quiet: false })
+    drawer_ask(mut live, .Save { before, after, pictures, ticket })
 }
 
 priv fn draft_saved(mut live: Live, now: playcaddy.model.GameForm, placed: Vec<(str, str)>, terms: Vec<playcaddy.model.TermList>, quiet: bool) {
     let id = now.game_id
+    let again = false
     live.drawer.terms = terms.clone()
     if live.drawer.menu.game == id { live.drawer.menu.form = now.clone() }
     if live.state.nav.selected_id == .Some(id) { live.requested = .None }
     if draft_of(live, id) is .Some(kept) {
         let d = kept.clone()
-        if quiet { d.follow(now) } else { d.arrived(now) }
+        if quiet { d.follow(now) } else {
+            d.arrived(now)
+            again = std.mem.take(mut d.again) && d.changed()
+        }
         draft_put(mut live, move d)
     }
-    if !quiet {
-        // The service has taken this game out of what was put aside.
-        live.drawer.aside = ""
-        drawer_note(mut live, "Guardado.", false)
-    }
+    if again { draft_save(mut live, id) } else if !quiet { drawer_note(mut live, "Guardado.", false) }
     for done in placed { picture_changed(mut live, id, done.0, done.1) }
     read_again(mut live)
 }
@@ -384,6 +438,7 @@ priv fn draft_refused(mut live: Live, id: i64, text: str, quiet: bool) {
     if !quiet && draft_of(live, id) is .Some(kept) {
         let d = kept.clone()
         d.sent = .None
+        d.again = false
         d.failed = true
         if live.state.chrome.drawer.draft.form.game_id != id { whose = "${d.form.name}: " }
         draft_put(mut live, move d)

@@ -97,27 +97,85 @@ test "the library forgets what was put aside as soon as it is saved, and only th
                 assert answer is .Kept(true) | .SaveFailed { .. }
             }
         }
-        assert kept_games(app)? == [3, 2]
+        assert next_window(app)? == [3, 2]
         app.read_only = true
         assert drawer_work(mut app, .Keep("[]"))? is .Kept(false)
         app.read_only = false
         // Tried again and stored; the window dies before the answer.
-        let d = live.state.chrome.drawer.draft.clone()
-        assert drawer_work(mut app, .Save { before: d.saved.clone(), after: d.form.clone(), pictures: [], quiet: false })? is .Saved { .. }
-        assert kept_games(app)? == [2] && stored(app, 3)?.name == "Nova 2"
+        drawer_update(mut live, .SaveFailed { id: 3, text: "no", quiet: false })
+        dispatch_click(mut live, .Drawer(.Save), 4)
+        unheard(mut live, mut app)?
+        assert next_window(app)? == [2] && stored(app, 3)?.name == "Nova 2"
         // A change from the menu says nothing about the editor's draft.
         let alba = stored(app, 2)?
-        assert drawer_work(mut app, .Save { before: alba.clone(), after: alba.clone(), pictures: [], quiet: true })? is .Saved { .. }
-        assert kept_games(app)? == [2]
+        assert drawer_work(mut app, .Save { before: alba.clone(), after: alba.clone(), pictures: [], ticket: 0 })? is .Saved { .. }
+        assert next_window(app)? == [2]
         assert drawer_work(mut app, .Find(2))? is .Found(2, true) && drawer_work(mut app, .Find(99))? is .Found(99, false)
     }
 }
 
-/// The games whose changes are put aside in the library.
-priv fn kept_games(app: playcaddy.app.AppRuntime) -> Vec<i64> needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
-    let text = ""
-    for entry in app.settings()? { if entry.0 == DRAFTS_KEY { text = entry.1.clone() } }
-    [k.form.game_id for k in std.json.decode<Vec<KeptDraft>>(text) ?? []]
+@tag("gui_native")
+test "after a crash in the middle of a save he finds what he did since, whether it was stored or not" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames } {
+        for refused in [false, true] {
+            let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-kept")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let app = seed_library(temp.path())?
+            let picture = std.path.join(temp.path(), "one.png")
+            std.sys.Fs.write_atomic(picture, std.enc.hex_decode_vec(DARK_PNG)?)?
+            let live = shell_fixture()?
+            open_editor(mut live, mut app, 3)?
+            dispatch_click(mut live, .Drawer(.Text(.Name, "Nova II")), 2)
+            dispatch_click(mut live, .Drawer(.Text(.Picture(0), picture.clone())), 2)
+            dispatch_click(mut live, .Drawer(.Save), 3)
+            app.read_only = refused
+            for work in std.mem.take(mut live.pending) { if work is .Drawer(ask) && ask is .Save { .. } { let _ = drawer_work(mut app, ask)? } }
+            app.read_only = false
+            // The name it had, before the answer. What is put aside now was written after the save.
+            dispatch_click(mut live, .Drawer(.Text(.Name, "Nova")), 4)
+            keep_now(mut live)
+            unheard(mut live, mut app)?
+            assert stored(app, 3)?.name == if refused { "Nova" } else { "Nova II" }
+            let next = shell_fixture()?
+            settings_load(mut next, app.settings()?)
+            assert next.drawer.drafts.contains(3) && next.drawer.ticket == 1
+            open_editor(mut next, mut app, 3)?
+            let d = next.state.chrome.drawer.draft.clone()
+            assert d.form.name == "Nova" && d.changed()
+            // The picture is offered again only when it is not in the library yet.
+            assert d.pictures[0].path == if refused { picture.clone() } else { "" }
+            dispatch_click(mut next, .Drawer(.Save), 5)
+            serve(mut next, mut app)?
+            assert stored(app, 3)?.name == "Nova" && next_window(app)?.is_empty()
+        }
+    }
+}
+
+test "a window that is closing says once more what could not be put aside, and does not ask for ever" {
+    let live = editor_fixture()?
+    dispatch_click(mut live, .Drawer(.Text(.Name, "Nova 2")), 1)
+    live.quit = true
+    let text = put_aside(mut live, 10_000)
+    assert text.is_some() && live.drawer.keeping == 1
+    for turn in 1u64..5 {
+        live.pending.clear()
+        draft_kept(mut live, false)
+        assert live.pending.len() == if turn < 4 { 1 } else { 0 } && live.drawer.keeping == live.pending.len()
+    }
+}
+
+/// The service does what it was asked, and the window ends before it hears any answer.
+priv fn unheard(mut live: Live, mut app: playcaddy.app.AppRuntime) needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost } fails { playcaddy.app.AppError } {
+    for work in std.mem.take(mut live.pending) { if work is .Drawer(ask) { let _ = drawer_work(mut app, ask)? } }
+}
+
+/// The games with changes to save that the next window finds.
+priv fn next_window(app: playcaddy.app.AppRuntime) -> Vec<i64> needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError, playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let next = shell_fixture()?
+    settings_load(mut next, app.settings()?)
+    let out = [d.form.game_id for d in all_drafts(next) if d.changed()]
+    out.sort_by { a, b => b.cmp(a) }
+    out
 }
 
 test "going on with a game the library does not show loses nothing until the game is really gone" {
@@ -129,7 +187,21 @@ test "going on with a game the library does not show loses nothing until the gam
     drawer_update(mut live, .Found(99, true))
     assert live.state.chrome.drawer.note.text.contains("copias repetidas") && live.state.chrome.drawer.waiting.len() == 1
     drawer_update(mut live, .Found(99, false))
-    assert live.state.chrome.drawer.note.text.contains("ya no está") && live.state.chrome.drawer.waiting.is_empty()
+    assert live.state.chrome.drawer.note.text.contains("ya no está") && live.state.chrome.drawer.gone == [99] && live.state.chrome.drawer.waiting.len() == 1
+    // It gives way to one he can go on with, and goes when he says so.
+    live.drawer.drafts.insert(2, playcaddy.renderer.DraftView { form: sample_form(2) })
+    project(mut live)
+    assert [w.0 for w in live.state.chrome.drawer.waiting] == [2, 99]
+    dispatch_click(mut live, .Drawer(.Forget(99)), 2)
+    assert [w.0 for w in live.state.chrome.drawer.waiting] == [2] && live.state.chrome.drawer.gone.is_empty()
+    // The same when it is the one in the editor, seen from another panel.
+    dispatch_click(mut live, .Drawer(.Text(.Name, "Nova 2")), 2)
+    dispatch_click(mut live, .Drawer(.Tab(0)), 2)
+    drawer_update(mut live, .Found(3, false))
+    assert [w.0 for w in live.state.chrome.drawer.waiting] == [2, 3]
+    dispatch_click(mut live, .Drawer(.Forget(3)), 2)
+    assert [w.0 for w in live.state.chrome.drawer.waiting] == [2]
+    live = editor_fixture()?
     // Photographs put nothing aside.
     dispatch_click(mut live, .Drawer(.Text(.Name, "Nova 2")), 2)
     live.offscreen = true
