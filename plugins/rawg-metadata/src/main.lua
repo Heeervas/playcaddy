@@ -18,6 +18,11 @@ local function names(list)
     return out
 end
 
+-- A game of RAWG as `caddy.metadata` compares it.
+local function row_of(item)
+    return { name = item.name, dates = { item.released }, platforms = names(item.platforms), item = item }
+end
+
 local function details(handle, slug)
     local data = caddy.fetch({ url = API .. '/' .. slug, auth_handle = handle }, KEEP)
     -- A game that changed its address answers only the new one.
@@ -34,12 +39,12 @@ local function refresh(p)
     local data
     if slug then
         data = details(handle, slug)
-        caddy.metadata.check_title(game, data.name)
+        caddy.metadata.check_title(game, row_of(data))
     else
         local body = caddy.fetch({ url = API .. '?page_size=20&search_precise=true&search=' .. caddy.url_encode(game.name), auth_handle = handle }, KEEP)
         local rows = {}
         for _, item in ipairs(body and type(body.results) == 'table' and body.results or {}) do
-            rows[#rows + 1] = { name = item.name, dates = { item.released }, platforms = names(item.platforms), item = item }
+            rows[#rows + 1] = row_of(item)
         end
         local item = caddy.metadata.choose(game, rows).item
         slug = string.match(tostring(item.slug), '^[%w-]+$') or caddy.stop('RAWG ha contestado algo que no se entiende')
@@ -47,7 +52,7 @@ local function refresh(p)
         if data.id ~= item.id then
             caddy.stop('RAWG ha contestado con otro juego')
         end
-        caddy.metadata.check_title(game, data.name, true)
+        caddy.metadata.check_title(game, row_of(data), true)
     end
     local rating = tonumber(data.rating) or 0
     return caddy.metadata.complete(game, {

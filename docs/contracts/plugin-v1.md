@@ -60,8 +60,9 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
 - `action.invoke`: `action_id` and, when he pressed it on a game, `game_id`. With the permission `games.read` also `game`, the row `games.query` gives for it.
 - `library.sync` and `metadata.resolve`: the same, without an action.
 - `job.run`: a job the plugin queued itself. `kind` is its own name for it and `payload` what it stored.
-- `ui.resolve`: `slot` and, for the slots about a game, `game_id` and `game` in the same way. The answer is `{"slot","component","payload"}` or `null` for nothing to show. Only `games.query`, `sessions.query` and `kv.get` are answered meanwhile: to show something is only to look.
-- The answer to work is any JSON. `{"ok":false,"error":"..."}` is a failed job, and `error` is shown to him. With `"retry_after_s":N` as well, all it takes is to wait: the app asks again after that time and it does not count as a failure (agreed, not built yet).
+- `ui.resolve`: `slot` and, for the slots about a game, `game_id` and `game` in the same way. It is asked when he stops on a game, opens its menu or opens the plugin's card in the settings (`settings.<plugin>`, without a game), and again after a job of the plugin ends or the library changes. An action it offers is one of `actions` in the manifest, or one of them with something added after a dot (`duplicates.switch_copy.launch.9`). The answer is `{"slot","component","payload"}` or `null` for nothing to show. The plugin of a store (its `id` ends in `-library` and it has `games.propose`) is asked only about games that come from it. Only `games.query`, `sessions.query` and `kv.get` are answered meanwhile: to show something is only to look.
+- The answer to work is any JSON. `{"ok":false,"error":"..."}` is a failed job, and `error` is shown to him.
+- `{"ok":false,"retry_after_s":N}` asks for later: the job goes back to the queue for N seconds (1 to 3600; anything else is cut to that) and loses none of its attempts. The other jobs of the plugin wait with it, also after PlayCaddy is closed and opened; other plugins go on. He reads one line for the plugin, "MobyGames pide esperar 40 s". A job put off for 24 hours fails.
 
 ### What the app answers
 | Method | Answer |
@@ -70,20 +71,42 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
 | `sessions.query` `{"year"}` | `{"sessions":[{"game_id","year","month","duration_s"}],"has_more":false}` |
 | `kv.get` | `{"value":...}`, `null` when nothing is stored |
 | Every write | `{"ok":true,"accepted":true}`, only after its commit. `games.propose` adds `game_id`, or `game_ids` for a list. `kv.set` adds `stored`. A `null` value deletes the key. |
+| `achievements.upsert` | Nothing he has is lost. One that is unlocked stays unlocked, with the `unlocked_at` it had; a date only fills a gap. A field that is absent, `null` or empty keeps the stored value (`name`, `description`, `unlocked_icon`, `locked_icon`, `hidden`, `rarity_percent`), and so does an achievement that the list leaves out. |
+| `duplicates.propose` | A group with 2 to 256 copies, one of them shown. With an empty `member_game_ids` it dissolves the group that this plugin made under that `group_key`, and every copy is shown again; a key it does not know, or of someone else, is a success that does nothing. |
 | `jobs.enqueue` | `{"ok":true,"accepted":true,"queued":true,"job_id"}`. At most 200 wait for one plugin. |
 | `http.request` | `{"status_code","body"}`, whatever the status. `body` is text, or a list of bytes when it is not UTF-8. `retry_after_ms` and `headers` (`retry-after`, `x-rl-*`) only when the server sent them; cookies never. Asks: `url`, `headers` (`Accept`, `Authorization`), `timeout_ms` (1 to 10 seconds), `max_response_bytes` (at most 900,000). |
 | `media.import` | `{"ok":true,"accepted":true,"imported":true,"media_id"}`, or `"kept":true` when the picture he has stays; then nothing is downloaded. Asks: `game_id`, `role`, `url`, `idempotency_key`. |
-| `auth.request` (agreed, not built yet) | `{"ok":true,"handle":"..."}`, or `{"ok":false,"missing":true}` when a field of that provider is empty. Asks: `provider`, `"interactive":false`; `kind` is optional. Until the stores' own sign-in exists, `flow = "system_browser"` answers `not supported`. |
+| `auth.request` (agreed, not built yet) | `{"ok":true,"handle":"..."}`, or `{"ok":false,"missing":true}` when a field of that provider is empty. Asks: `provider`, `"interactive":false`; `kind` is optional. Until the stores' own sign-in exists, `flow = "system_browser"` answers `unsupported`. |
 
 - **Handles (agreed, not built yet):** a handle is a word that means something only for that plugin and in that job. `http.request` with it in `auth_handle` gets the stored values added by the app, after checking the host against their `hosts`; never after a redirect to another host. They are in no log, error, reply or stored job, and a reply that repeats one has it blanked. If a job fails after `"missing":true`, he reads the app's own sentence, which names the field and where to fill it in, and the job is not tried again.
 - **Web:** only GET over HTTPS, only to hosts in `network`. Up to 3 redirects; each new address is checked the same way, and `Authorization` is dropped when the host changes.
 - **Pictures:** the bytes decide what a file is, not its address nor its `mime`. PNG, JPEG and WebP up to 16 MB; MP4 and WebM for `trailer`, `microtrailer` and `video` up to 64 MB. A new picture is a new file, never written over the old one. Screenshots are added; every other role has one.
 - `media` rows have `id`, `role`, `storage`, `origin` and `mime`. The size in pixels is not known.
-- A refusal is a JSON-RPC error with a plain reason. A method that is not ready yet answers `not supported`.
+- **Refusals:** a JSON-RPC error with code -32001 whose `message` is one of the words below and nothing else. The same for Lua and for the workers. In Lua the call fails with that word: `local ok, reason = pcall(host_call, method, params)`. The words stay the same; new ones may come, so treat an unknown one as `failed`.
+
+| Word | Meaning |
+| --- | --- |
+| `permission_denied` | The manifest does not have the permission |
+| `host_not_allowed` | The address, or the one it redirects to, is not in `network` |
+| `invalid_params` | Something in the request is missing or wrong |
+| `not_found` | There is no such game, group or address |
+| `unsupported` | The method, or this use of it, does not exist or is not ready yet |
+| `too_large` | The request or its answer does not fit |
+| `bad_media` | The bytes are not a picture or a video that PlayCaddy can show |
+| `rate_limited`, `server_error` | Only for `media.import`: the server said to wait, or answered with an error. `http.request` gives the status instead |
+| `offline` | The server did not answer |
+| `busy` | Too many jobs of this plugin are waiting |
+| `not_now` | Not while the plugin is asked what it shows |
+| `cancelled` | He cancelled the job or turned the plugin off |
+| `failed` | The app could not do it |
+
 - One write is one transaction. The same `idempotency_key` again from the same job gets the first answer and changes nothing.
 - **What he wrote wins.** A field he edited by hand is never changed by a plugin, even when he left it empty. A plugin fills empty fields and updates the ones it filled itself. What came from Playnite or another plugin changes only through an action he pressed.
-- A game he removed is not added again by a sync. When several imported copies have the title of a new one, nothing is added either; both are answered without a `game_id`.
+- **One copy of a group is always shown**, unless he hid them all. When the shown one is removed or hidden, another takes its place: first one that is installed, then the oldest in the library.
+- **Which game a store means:** the same store and the same id. The title only joins two forms of id of one store (`id_form` in `core/db/plugin_writes.blood` lists them): an imported `CONSOLE_…` and a package family, a list of trophies and a game. A game that already has another id of the same form is another game.
+- A game he removed is not added again by a sync. When a title fits several imported copies in this way, nothing is added either. Both are answered without a `game_id`.
 - **What a proposed game opens:** an `actions` entry of type `url` opens an address of a known store (`steam:`, `com.epicgames.launcher:` and the others the app itself can start). One of type `file` opens a program of his PC and needs the permission `launch.propose`.
+- **The number of a game (`id`) is never used again**, also after he removes it. A write about a game that is no longer there is `not_found`.
 - Dates in seconds count from 1950 to 2100; any other is left out.
 - A write that arrives after he cancelled the job or turned the plugin off is refused and changes nothing.
 
@@ -91,7 +114,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
 At most two children at once; the second is only for what he asks himself. A job has 180 seconds, `ui.resolve` has 10, and a call has 10 million Lua steps, so longer work is a chain of jobs. While a game runs, everything but his own actions waits. A child is told `shutdown` when its work is done and is ended after one second. Cancelling, turning the plugin off or closing the app ends it at once; closing gives the job back to the queue.
 
 ## 4. Declarative UI & Anti-Focus-Theft Invariant
-- Slots: `home.sections`, `sidebar.items`, `details.<section>`, `game.context_actions`, `game.badges`, `search.filters`, `settings.<plugin>`, `activity.entries`, `fullscreen.home`, `fullscreen.game`.
+- Slots: `home.sections`, `sidebar.items`, `details.<section>`, `game.context_actions`, `game.badges`, `search.filters`, `settings.<plugin>`, `activity.entries`, `fullscreen.home`, `fullscreen.game`. On the page of a game, `game.badges` and `details.<section>` are drawn at the end, one group for each plugin with its badges first; a plugin that answers late goes after those already shown.
 - Components: `text`, `metadata-rows`, `badges`, `list`, `cards`, `gallery`, `progress`, `duration-summary`, `table`, `actions`.
 - **Hard ban:** No plugin-created windows, no modal dialogs, no HTML injection, no executable UI callbacks, and **no private APIs for first-party plugins**.
 
@@ -143,10 +166,10 @@ Its `plugin.toml` asks for `games.read`, `network`, `kv` and `jobs` and names `a
 | `caddy.write(method, params)` | The same for a write. It adds the `idempotency_key`, so the same write twice in a job happens once. Returns the answer when it says `ok`, else `nil` and the word. |
 | `caddy.load(key)` | What the plugin stored under `key`; `nil` when there is nothing, `nil` and the word when the app refuses. |
 | `caddy.store(key, value)` | Stores it; `nil` deletes it. A refusal ends the request. |
-| `caddy.remember(game, name, value)` | Stores something about a game, with the stores and the name it had. A refusal ends the request. |
-| `caddy.recall(game, name)` | What was remembered; `nil` when there is nothing or it was about another game that had the same number, `nil` and the word when the app refuses. |
+| `caddy.remember(game, name, value)` | Stores something about a game, under its number. A refusal ends the request. |
+| `caddy.recall(game, name)` | What was remembered; `nil` when there is nothing, `nil` and the word when the app refuses. |
 | `caddy.key(provider)` | The handle for the key he gave for that provider, for `auth_handle` below. Without a key the request ends and he is told where to put it. |
-| `caddy.fetch(request, keep)` | `http.request`, with 10 seconds and 900,000 bytes unless `request` says otherwise. With `keep`, a table such as `{ name = true }`, the reply is read as JSON and only members with those names are kept, at any depth: much cheaper on a large reply. Without it the body comes as text. A 404 is `nil`; no answer, another status or a reply that is not JSON ends the request. It keeps the pace given to `caddy.service`: the requests of one job go together and the next job waits for all of them. After a 429 nothing is asked until the time the server gave, or a minute. Either wait ends the request with `retry_after_s`. |
+| `caddy.fetch(request, keep)` | `http.request`, with 10 seconds and 900,000 bytes unless `request` says otherwise. With `keep`, a table such as `{ name = true }`, the reply is read as JSON and only members with those names are kept, at any depth: much cheaper on a large reply. What is skipped is not checked, so a reply that is broken only there is read all the same; of two members with one name the last one counts. Without it the body comes as text. A 404 is `nil`; no answer, another status or a reply that is not JSON ends the request. It keeps the pace given to `caddy.service`: the requests of one job go together and the next job waits for all of them. After a 429 nothing is asked until the time the server gave, or a minute, or its own pace if that is longer. Either wait ends the request with `retry_after_s`. |
 
 ### Games
 | Function | What it does |
@@ -225,9 +248,9 @@ It stores under `work`, `names`, `live` and `<run>/<name>`: a plugin uses other 
 ### Completing a game's data: `caddy.metadata`
 | Function | What it does |
 | --- | --- |
-| `title_key(name)` | A title without spaces, signs, accents or capitals, to compare two of them. |
+| `title_key(name)` | A title without spaces, accents, capitals or the signs that say nothing, to compare two of them. A `+` stays ("N", "N+" and "N++" are three games) and whatever is between two figures becomes a dot ("1.5" is not "15"), so it is not for an address. |
 | `date(text)` | `2011-04-18`, `2011-04` or `2011` from the ways providers write a date, else `nil`. |
 | `on_pc(game)` | Whether the game can be one for PC. |
 | `choose(game, rows)` | The one row that is this game: the same title, or the same without the name of an edition (Standard, Deluxe, Digital Deluxe, Gold, Premium, Ultimate, Complete, Game of the Year). A number, a remaster or a remake is another game. Rows have `name` and, when known, `platforms` and `dates`. When none is, or it is not clear, the request ends. |
-| `check_title(game, name, searched)` | Ends the request when `name` is not the title of this game, by the same rule. The sentence blames the link, unless `searched` is true. A plugin asks this about the record it is going to write, not about the one that led to it. A copy that he owns in that store needs no title: its number is enough. |
+| `check_title(game, row, searched)` | Ends the request when `row` is not this game, by the same rule: the title and, when both sides say them, the platform and the year. `row` is as in `choose`; only a name will do when nothing else is known. The sentence blames the link, unless `searched` is true. A plugin asks this about the record it is going to write, not about the one that led to it. A copy that he owns in that store needs none of this: its number is enough. |
 | `complete(game, facts)` | Proposes what a provider knows and returns the answer of the request: what was saved, what stayed as he had it and what could not be done. `facts` can have `description` (a text, or several: the first with something to read is used), `release_date`, `critic_score`, `community_score`, the lists `genres`, `developers`, `publishers`, `features`, `tags` and `series`, `links`, `more_features` (added to the ones it has) and `pictures` (`cover`, `background`, `logo`: addresses). Lists and pictures only fill a gap. |

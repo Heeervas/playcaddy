@@ -12,7 +12,7 @@ priv fn seed_imported(mut db: Database) needs { std.sys.Fs } fails { DbError } {
             (4,'aaaaaaaa-0000-4000-8000-000000000004','Nova','',0,0);
         INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES
             (1,'00000002-dbd1-46c6-b5d0-b1ba559d10e4','NovaApp','playnite'),
-            (2,'7e4fbb5e-2ae3-48d4-8ba0-6b30e7a4e287','Tundra.Deep_abc','playnite'),
+            (2,'7e4fbb5e-2ae3-48d4-8ba0-6b30e7a4e287','Tundra.Deep_0123456789abc','playnite'),
             (3,'00000000-0000-0000-0000-000000000000','aaaaaaaa-0000-4000-8000-000000000003','playnite'),
             (4,'cb91dfc9-b977-43bf-8e70-55f46e410fab','100','playnite');
         INSERT INTO terms(id,kind,legacy_guid,name) VALUES (10,'genre','g1','Acción');
@@ -29,7 +29,7 @@ test "a sync of an imported library ends with the same number of games, however 
         seed_imported(mut db)?
         let epic = r#"{"store_game_id":"a1b2","app_name":"novaapp","name":"Nova","is_installed":true,"install_directory":"D:/Nova","playtime_baseline_s":7200,
             "actions":[{"name":"Jugar","action_type":"url","path":"com.epicgames.launcher://apps/x","is_play_action":true}]}"#
-        let xbox = r#"{"games":[{"product_id":"9TUNDRA","name":"Tundra: Deep"}]}"#
+        let xbox = r#"{"games":[{"product_id":"9TUNDRA00000","name":"Tundra: Deep"}]}"#
         let steam = r#"{"store_game_id":"100","name":"Nova (Steam)"}"#
         for job in [1i64, 2] {
             assert propose_games(mut db, PluginWriter { plugin: "epic-library", job }, epic)? == [1]
@@ -107,6 +107,17 @@ test "one write with the same key happens once, and a failed one leaves nothing"
         assert failed.is_err() && runs == 1
         let stored = get_plugin_kv(mut db, "lootlog", "n")?
         assert stored is .Some(row) && row.value_json == "1"
+        // Also after another write to the same thing: the first is not done again over the second.
+        let _ = plugin_write(mut db, w, "kv/n", "k3", { mut tx: Database =>
+            let _ = set_plugin_kv(mut tx, w.plugin, "n", "3")?
+            "{\"ok\":true}"
+        })?
+        assert plugin_write(mut db, w, "kv/n", "k1", { mut tx: Database =>
+            let _ = set_plugin_kv(mut tx, w.plugin, "n", "1")?
+            "{\"ok\":true}"
+        })? == "{\"ok\":true,\"n\":1}"
+        let latest = get_plugin_kv(mut db, "lootlog", "n")?
+        assert latest is .Some(row) && row.value_json == "3"
         // Another job with the same content means it again.
         let again = plugin_write(mut db, PluginWriter { plugin: "lootlog", job: 8 }, "kv/n", "k1", { mut _tx: Database => "{\"ok\":true}" })?
         assert again == "{\"ok\":true}"
@@ -158,7 +169,7 @@ test "a copy that moves to another group never leaves the rest hidden" {
 }
 
 @tag("db_native")
-test "a copy he removed stays out, and a title that fits several copies adds nothing" {
+test "a copy he removed stays out" {
     provide { std.sys.Clock.Test, std.sys.MemFs } {
         let db = Database.open_memory()?
         defer Database.close(move db)
@@ -169,12 +180,50 @@ test "a copy he removed stays out, and a title that fits several copies adds not
             """, "second copy")?
         rebuild_fts(mut db)?
         let epic = PluginWriter { plugin: "epic-library" }
-        // Which of the two it means nobody can say.
-        assert propose_games(mut db, epic, r#"{"store_game_id":"unknown","name":"Nova"}"#)?.is_empty()
-        assert count_of(mut db, "SELECT COUNT(*) FROM games")? == 5
         remove_game(mut db, 5)?
         assert propose_games(mut db, epic, r#"{"store_game_id":"NovaOld","name":"Nova"}"#)?.is_empty()
         assert count_of(mut db, "SELECT COUNT(*) FROM game_sources WHERE game_id = 1")? == 1
+    }
+}
+
+priv fn upsert_told(mut db: Database, items: str) needs { std.sys.Fs } fails { DbError } {
+    propose_achievements(mut db, PluginWriter { plugin: "success-story" }, "{\"game_id\":1,\"provider\":\"successstory\",\"achievements\":[$items]}")?
+}
+
+priv fn achievement_line(mut db: Database, key: str) -> str needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, "SELECT name || '|' || COALESCE(description,'') || '|' || COALESCE(unlocked_icon,'') || '|' || COALESCE(locked_icon,'') || '|' || is_unlocked || '|' || COALESCE(unlocked_at,'') || '|' || is_hidden || '|' || COALESCE(rarity_percent,'') FROM achievements WHERE achievement_key = ?", [val_text(key)], "one")?
+    col_str(rows.rows[0], 0)
+}
+
+@tag("db_native")
+test "no answer about achievements loses one he has, its date or what was known of it" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_imported(mut db)?
+        db_exec(mut db, """
+            INSERT INTO achievements VALUES
+                (1,'successstory','WON','Ganado','Texto','on.png','off.png',1,'2015-03-04T05:06:07.0000000Z',1,12.5),
+                (1,'successstory','DATELESS','Sin fecha',NULL,NULL,NULL,1,NULL,0,NULL),
+                (1,'successstory','OPEN','Por ganar',NULL,NULL,NULL,0,NULL,1,50.0);
+            """, "imported achievements")?
+        let won = "Ganado|Texto|on.png|off.png|1|2015-03-04T05:06:07.0000000Z|1|12.5"
+        for answer in [
+            r#"{"key":"WON","name":"Ganado","unlocked":false}"#,
+            r#"{"key":"WON","unlocked":true}"#,
+            r#"{"key":"WON","name":null,"description":null,"unlocked_icon":null,"locked_icon":null,"unlocked":null,"unlocked_at":null,"hidden":null,"rarity_percent":null}"#,
+            r#"{"key":"WON","name":"","description":"","unlocked":true,"unlocked_at":"2024-01-01T00:00:00Z"}"#,
+        ] {
+            upsert_told(mut db, answer)?
+            assert achievement_line(mut db, "WON")? == won
+        }
+        // What was not known is filled in, and what is said of texts, icons, rarity and being hidden is taken.
+        upsert_told(mut db, r#"{"key":"DATELESS","unlocked":true,"unlocked_at":"2024-01-01T00:00:00Z","description":"Ahora sí","rarity_percent":3.5}"#)?
+        assert achievement_line(mut db, "DATELESS")? == "Sin fecha|Ahora sí|||1|2024-01-01T00:00:00Z|0|3.5"
+        upsert_told(mut db, r#"{"key":"OPEN","unlocked":false,"unlocked_at":"2024-01-01T00:00:00Z","hidden":false},{"key":"NEW"}"#)?
+        assert achievement_line(mut db, "OPEN")? == "Por ganar||||0||0|50.0" && achievement_line(mut db, "NEW")? == "NEW||||0||0|"
+        upsert_told(mut db, r#"{"key":"OPEN","unlocked":true,"unlocked_at":"2024-01-01T00:00:00Z"}"#)?
+        assert achievement_line(mut db, "OPEN")? == "Por ganar||||1|2024-01-01T00:00:00Z|0|50.0"
     }
 }
 
@@ -196,5 +245,75 @@ test "no date from a plugin can stop the app" {
         for limits in ["1e300", "9007199254740991", "-5"] {
             let _ = query_games(mut db, GameQuery.parse("{\"limit\":$limits,\"offset\":$limits,\"after_id\":$limits,\"game_id\":$limits}"))?
         }
+    }
+}
+
+@tag("db_native")
+test "a title joins two forms of id, never two ids of one form" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        db_exec(mut db, """
+            INSERT INTO games(id,legacy_guid,name) VALUES (1,'g1','Nova'),(2,'g2','Tundra'),(3,'g3','Duna'),(4,'g4','Duna'),(5,'g5','Faro'),(6,'g6','Lago');
+            INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES
+                (1,'7e4fbb5e-2ae3-48d4-8ba0-6b30e7a4e287','Studio.Nova_0123456789abc','playnite'),
+                (2,'7e4fbb5e-2ae3-48d4-8ba0-6b30e7a4e287','CONSOLE_282062756_Application','playnite'),
+                (3,'7e4fbb5e-2ae3-48d4-8ba0-6b30e7a4e287','CONSOLE_1_Application','playnite'),
+                (4,'7e4fbb5e-2ae3-48d4-8ba0-6b30e7a4e287','CONSOLE_2_Application','playnite'),
+                (5,'7e4fbb5e-2ae3-48d4-8ba0-6b30e7a4e287','CONSOLE_3_Application','playnite'),
+                (6,'e4ac81cb-1b1a-4ec9-8639-9a9633989a71','NPWR04914_00','playnite');
+            """, "seed ids")?
+        let xbox = PluginWriter { plugin: "xbox-library" }
+        // Another package of the same title is another game, and what is installed there says nothing of the first.
+        assert propose_games(mut db, xbox, r#"{"store_game_id":"Studio.NovaTwo_zyxwvutsrqpon","name":"Nova","is_installed":true}"#)? == [7]
+        assert !get_game(mut db, 1)?.is_installed && count_of(mut db, "SELECT COUNT(*) FROM game_sources WHERE game_id = 1")? == 1
+        // The console's id and a package are two names of one game.
+        assert propose_games(mut db, xbox, r#"{"store_game_id":"Studio.Tundra_0123456789abc","name":"Tundra"}"#)? == [2]
+        assert propose_games(mut db, PluginWriter { plugin: "playstation-library" }, r#"{"store_game_id":"CUSA00004_00","name":"Lago"}"#)? == [6]
+        assert propose_games(mut db, PluginWriter { plugin: "playstation-library" }, r#"{"store_game_id":"CUSA00005_00","name":"Lago"}"#)? == [8]
+        // Two fit, so neither. An id of no known form is no bridge.
+        assert propose_games(mut db, xbox, r#"{"store_game_id":"Studio.Duna_0123456789abc","name":"Duna"}"#)?.is_empty()
+        assert propose_games(mut db, xbox, r#"{"store_game_id":"what is this","name":"Faro"}"#)? == [9]
+        // He removed this copy: not even another game with its title gets its id.
+        set_setting(mut db, removed_key("xbox-library", "Studio.Faro_0123456789abc"), "true")?
+        assert propose_games(mut db, xbox, r#"{"store_game_id":"Studio.Faro_0123456789abc","name":"Faro"}"#)?.is_empty()
+        assert propose_games(mut db, xbox, r#"{"store_game_id":"Studio.Faro_0123456789abc","product_id":"CONSOLE_3_Application","name":"Faro"}"#)? == [5]
+        assert count_of(mut db, "SELECT COUNT(*) FROM game_sources WHERE game_id = 5")? == 1
+    }
+}
+
+@tag("db_native")
+test "only who made a group dissolves it, and a hidden copy never hides the others" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_imported(mut db)?
+        let shown = "SELECT COALESCE(SUM(id), 0) FROM games WHERE is_hidden = 0 AND id NOT IN (SELECT game_id FROM duplicate_members WHERE is_primary = 0)"
+        let finder = PluginWriter { plugin: "duplicate-finder" }
+        let other = PluginWriter { plugin: "duplicate-hider" }
+        propose_duplicates(mut db, finder, r#"{"group_key":"k","primary_game_id":1,"member_game_ids":[1,2,4]}"#)?
+        assert count_of(mut db, shown)? == 1 + 3
+        let gone = r#"{"group_key":"k","member_game_ids":[]}"#
+        propose_duplicates(mut db, other, gone)?
+        propose_duplicates(mut db, finder, r#"{"group_key":"unknown","member_game_ids":[]}"#)?
+        assert count_of(mut db, shown)? == 1 + 3
+        assert (try propose_duplicates(mut db, finder, r#"{"group_key":"k","primary_game_id":1,"member_game_ids":[1]}"#)).is_err()
+        // He hides the copy that is shown: an installed one takes its place, then the last one that is left.
+        db_exec(mut db, "UPDATE games SET is_installed = 1 WHERE id = 4", "install")?
+        set_game_hidden(mut db, 1, true)?
+        assert count_of(mut db, shown)? == 4 + 3
+        set_game_hidden(mut db, 4, true)?
+        assert count_of(mut db, shown)? == 2 + 3
+        // With every copy hidden there is no group, and they stay hidden.
+        set_game_hidden(mut db, 2, true)?
+        assert count_of(mut db, shown)? == 3 && count_of(mut db, "SELECT COUNT(*) FROM duplicate_groups")? == 0
+        for id in [1i64, 2, 4] { set_game_hidden(mut db, id, false)? }
+        propose_duplicates(mut db, finder, r#"{"group_key":"k","primary_game_id":1,"member_game_ids":[1,2,4]}"#)?
+        propose_duplicates(mut db, finder, gone)?
+        assert count_of(mut db, shown)? == 1 + 2 + 3 + 4
+        // A group made under the same key by someone else is not the plugin's.
+        let by_hand = insert_duplicate_group(mut db, "k")?
+        propose_duplicates(mut db, finder, gone)?
+        assert get_duplicate_group(mut db, by_hand.id)?.group_key == "k"
     }
 }

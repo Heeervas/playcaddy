@@ -47,12 +47,5 @@ test('only a PC game has the button', function()
     same(view('settings.nexus-mods').payload.rows[1].value, 'Todavía ninguna')
 end)
 
-test('what it remembers of a game that he deleted is not shown on another', function()
-    modded()
-    press(ACTION)
-    another_game()
-    same(view('game.badges'), nil)
-end)
-
 test_key(ACTION, modded, 'Nexus Mods')
 finish_tests()

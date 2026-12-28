@@ -80,9 +80,9 @@ local function refresh(p)
             local done = own.achieved == 1
             count = count + (done and 1 or 0)
             rows[#rows + 1] = {
-                key = item.name, name = item.displayName or item.name, description = item.description,
+                key = item.name, name = item.displayName, description = item.description,
                 unlocked_icon = item.icon, locked_icon = item.icongray, unlocked = done,
-                unlocked_at = done and moment(own.unlocktime) or nil, hidden = item.hidden == 1, rarity_percent = rates[item.name],
+                unlocked_at = done and moment(own.unlocktime) or nil, hidden = item.hidden and item.hidden == 1, rarity_percent = rates[item.name],
             }
         end
     end

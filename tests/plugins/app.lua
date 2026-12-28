@@ -153,12 +153,6 @@ local function same(got, wanted, what)
     end
 end
 
--- Another game gets the number of one that he deleted.
-local function another_game()
-    row = { id = row.id, name = 'Desierto', platforms = row.platforms, sources = json_array({
-        { game_id = row.id, plugin_id = 'steam-library', store_game_id = '555' } }) }
-end
-
 local function fails(result, sentence)
     same(result.ok, false, 'it had to fail')
     same(result.error, sentence)
@@ -184,6 +178,20 @@ local function test_key(action, prepare, service)
         web = {}
         on('https://', '{}', 401)
         fails(press(action), service .. ' no ha aceptado la clave que hay en los ajustes')
+    end)
+end
+
+-- The link and the title are right, but the record is of another release: a remake, or the game of 1998.
+-- `machines` when the provider says for which ones the game is. `prepare` gives a game found by its link alone.
+local function test_link(action, prepare, service, machines)
+    test('a link to a game with the same title of another release changes nothing', function()
+        for name, value in pairs({ release_date = '1998-01-01', platforms = machines and json_array({ 'Nintendo 64' }) }) do
+            prepare()
+            row[name] = value
+            local before = json_encode(row)
+            fails(press(action), 'el enlace a ' .. service .. ' de este juego lleva a uno con el mismo nombre, pero de otro año o de otra plataforma')
+            same(json_encode(row), before)
+        end
     end)
 end
 

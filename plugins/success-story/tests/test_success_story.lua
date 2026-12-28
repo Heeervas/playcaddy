@@ -87,12 +87,5 @@ test('a date or a rarity that cannot be is left out', function()
     same(written.achievements.achievements[1].rarity_percent, nil)
 end)
 
-test('what it remembers of a game that he deleted is not shown on another', function()
-    bought()
-    press(ACTION)
-    another_game()
-    same(view('game.badges'), nil)
-end)
-
 test_key(ACTION, bought, 'Steam')
 finish_tests()

@@ -85,7 +85,7 @@ test('finds the page by its exact title and year', function()
     same(press(ACTION).ok, true)
     same(row.links[1].url, 'https://www.pcgamingwiki.com/wiki/Moonlit_Harbor_2')
     by_name('1999')
-    fails(press(ACTION), 'PCGamingWiki tiene un juego con ese nombre, pero de otro año')
+    fails(press(ACTION), 'PCGamingWiki tiene un juego con ese nombre, pero de otro año o de otra plataforma')
 end)
 
 test('a link with escaped letters stays one page', function()
@@ -132,11 +132,9 @@ test('a page that is not of a game gives nothing, and never a link', function()
     same(row.links, nil)
 end)
 
-test('what it remembers of a game that he deleted is not shown on another', function()
+test_link(ACTION, function()
     linked_game()
-    press(ACTION)
-    another_game()
-    same(view('game.badges'), nil)
-end)
+    row.sources = nil
+end, 'PCGamingWiki')
 
 finish_tests()

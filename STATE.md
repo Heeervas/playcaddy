@@ -8,16 +8,15 @@
 
 ## Done on `main`
 - Earlier waves: engine, database and its view queries, importer (his 3,423 games, 0 errors, no media re-downloaded), theme engine, plugin host, fullscreen shell, Flow Launcher plugin, all 46 plugins (they sync and answer in tests; the app does not run them yet).
+- The whole new UI: details, grid and list, lounge, fullscreen, settings with editor and themes, filter panel. Every review finding answered; not yet seen on his PC since the parts were joined.
 - Receipts live in each wave's task record; commands and gates in [.agents/validation.md](.agents/validation.md).
 
 ## In progress
 | Branch | What |
 |---|---|
-| `feat/w7-ui-joined` | Every screen of the new UI together: details, grid, table and fullscreen reviewed and fixed. Lands when the three below are in |
-| `feat/w7-ui-drawer` | Settings, game editor, theme studio, menu. Fixing its first review |
-| `feat/w7-ui-hub` | Hub, statistics, year, playlists. Fixing its first review |
-| `feat/w7-ui-facets` | Filter panel, 18 facets. Fixing its first review |
-| `feat/w7-plugin-runner` | Running the 46 plugins from the app: menu, badges, jobs. Paused behind the drawer |
+| `feat/w7-plugin-runner` | The app runs the plugins. Reading, writing and pictures work. **On Windows no plugin reaches the web yet**: that and sealing keys are being connected, and count as proven only once tried on his PC. Then keys, and showing in the app what plugins offer |
+| `feat/w7-plugins-library` | 18 store and library plugins made to fit the runner |
+| `feat/w7-plugins-metadata` | 17 metadata plugins, the same. Nine local ones come after |
 
 ## Known gaps
 - Private memory at rest on his PC: details 96 MB, hub 85, fullscreen 81, after ten games 115; the limit is 120. To be measured again on the finished UI.

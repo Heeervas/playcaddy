@@ -75,13 +75,6 @@ local function metacritic(box)
     return tonumber(string.match(box, '{{Infobox game/row/reception *| *Metacritic *|[^|}\n]*| *(%d+)'))
 end
 
--- One year apart can still be the same release.
-local function other_year(game, date)
-    local ours = tonumber(string.match(tostring(game.release_date or ''), '^%d%d%d%d'))
-    local theirs = tonumber(string.match(date or '', '^%d%d%d%d'))
-    return ours ~= nil and theirs ~= nil and math.abs(ours - theirs) > 1
-end
-
 -- The page names the app it is about, so another Steam game is never taken for this one.
 local function check(game, title, box, by_link)
     if not string.find(box, '{{Infobox game', 1, true) then
@@ -95,10 +88,7 @@ local function check(game, title, box, by_link)
         end
         return
     end
-    caddy.metadata.check_title(game, title, not by_link)
-    if not by_link and other_year(game, windows_date(box)) then
-        caddy.stop('PCGamingWiki tiene un juego con ese nombre, pero de otro año')
-    end
+    caddy.metadata.check_title(game, { name = title, dates = { windows_date(box) } }, not by_link)
 end
 
 local function refresh(p)

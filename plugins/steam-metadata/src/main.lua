@@ -50,13 +50,6 @@ local function names(list)
     return out
 end
 
--- One year apart can still be the same release.
-local function other_year(game, date)
-    local ours = tonumber(string.match(tostring(game.release_date or ''), '^%d%d%d%d'))
-    local theirs = tonumber(string.match(date or '', '^%d%d%d%d'))
-    return ours ~= nil and theirs ~= nil and math.abs(ours - theirs) > 1
-end
-
 local function linked_app(game)
     return caddy.linked(game, '^https?://store%.steampowered%.com/app/(%d+)')
 end
@@ -67,15 +60,14 @@ local function refresh(p)
     local link = not app and linked_app(game)
     local found = not app and not link and search(game)
     local data = details(app or link or found)
-    if link then
-        caddy.metadata.check_title(game, data.name)
-    elseif found then
-        caddy.metadata.check_title(game, data.name, true)
-        if data.type ~= 'game' or other_year(game, caddy.metadata.date((data.release_date or {}).date)) then
-            caddy.stop('Steam tiene un juego con ese nombre, pero de otro año')
+    local released = data.release_date or {}
+    if not app then
+        -- Steam says nothing of consoles, so a link in the copy for one is no mistake.
+        caddy.metadata.check_title(game, { name = data.name, dates = { caddy.metadata.date(released.date) } }, found)
+        if found and data.type ~= 'game' then
+            caddy.stop('lo que Steam tiene con ese nombre no es un juego')
         end
     end
-    local released = data.release_date or {}
     return caddy.metadata.complete(game, {
         description = caddy.list({ data.about_the_game or '', data.short_description }),
         release_date = not released.coming_soon and caddy.metadata.date(released.date) or nil,

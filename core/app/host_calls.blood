@@ -2,7 +2,7 @@
 /// permission; here each call becomes one read, or one write in one transaction.
 namespace playcaddy.app
 
-priv enum HostAnswer { Reply(str), Refuse(str) }
+priv enum HostAnswer { Reply(str), Refuse(playcaddy.plugins.Refusal) }
 
 priv const DONE: str = "{\"ok\":true,\"accepted\":true}"
 priv const MAX_KEY: u64 = 512
@@ -13,7 +13,7 @@ priv fn answer_call(app: AppRuntime, manifest: playcaddy.model.PluginManifest, w
     needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let c = std.json.Cursor.new(params)
     let key = c.str_or("idempotency_key", "") ?? ""
-    if key.len() > MAX_KEY { return .Refuse("the idempotency_key is too long") }
+    if key.len() > MAX_KEY { return .Refuse(.InvalidParams) }
     if method == "games.propose" && refused_target(manifest, params) is .Some(reason) { return .Refuse(reason) }
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
@@ -27,14 +27,14 @@ priv fn answer_call(app: AppRuntime, manifest: playcaddy.model.PluginManifest, w
                 last_look(mut tx, manifest, w)?
                 reply
             }),
-        _ => return .Refuse("not supported"),
+        _ => return .Refuse(.Unsupported),
     }
     match done {
         .Ok(reply) => .Reply(reply.clone()),
         .Err(e) => match e {
-            .InvalidArgument { detail } => .Refuse(detail.clone()),
-            .NotFound { entity } => .Refuse("not found: $entity"),
-            _ => .Refuse("the library could not be read or written"),
+            .InvalidArgument { detail } => .Refuse(if detail == STOPPED { .Cancelled } else { .InvalidParams }),
+            .NotFound { .. } => .Refuse(.NotFound),
+            _ => .Refuse(.Failed),
         },
     }
 }
@@ -45,11 +45,11 @@ priv fn last_look(mut db: playcaddy.db.Database, manifest: playcaddy.model.Plugi
 }
 
 /// A game may open its store. Opening a program of his PC is a permission of its own.
-priv fn refused_target(manifest: playcaddy.model.PluginManifest, params: str) -> Option<str> {
+priv fn refused_target(manifest: playcaddy.model.PluginManifest, params: str) -> Option<playcaddy.plugins.Refusal> {
     for (kind, path) in playcaddy.db.proposed_targets(params) {
         if kind == "File" {
-            if !manifest.capabilities.contains("launch.propose") { return .Some("a game that opens a program needs the permission launch.propose") }
-        } else if (try playcaddy.launch.validate_uri(path)).is_err() { return .Some("a game may only open an address of a known store") }
+            if !manifest.capabilities.contains("launch.propose") { return .Some(.PermissionDenied) }
+        } else if (try playcaddy.launch.validate_uri(path)).is_err() { return .Some(.InvalidParams) }
     }
     .None
 }
@@ -120,21 +120,21 @@ priv fn answer_job(app: AppRuntime, manifest: playcaddy.model.PluginManifest, w:
             playcaddy.jobs.report_progress(mut db, job, std.num.clamp(current.to_i64(), 0, most), most, text, now)?
             true
         }
-        return if written.is_some() { .Reply(DONE.clone()) } else { .Refuse("the job is over") }
+        return if written.is_some() { .Reply(DONE.clone()) } else { .Refuse(.Cancelled) }
     }
     let kind = c.str_or("kind", "") ?? ""
     let key = c.str_or("idempotency_key", "") ?? ""
-    if kind.trim().is_empty() || kind.len() > 128 || kind is "action.invoke" | "library.sync" | "metadata.resolve" | "ui.resolve" { return .Refuse("a job needs a kind of its own") }
+    if kind.trim().is_empty() || kind.len() > 128 || kind is "action.invoke" | "library.sync" | "metadata.resolve" | "ui.resolve" { return .Refuse(.InvalidParams) }
     let status = app.queue.checkpoint(mut db, job) catch { _ => fail AppError.Jobs }
-    if status == .Cancelled || !plugin_allowed(app, manifest)? { return .Refuse(STOPPED.clone()) }
+    if status == .Cancelled || !plugin_allowed(app, manifest)? { return .Refuse(.Cancelled) }
     let waiting = playcaddy.jobs.count_waiting(mut db, w.plugin) catch { _ => fail AppError.Jobs }
-    if waiting >= MAX_WAITING_JOBS { return .Refuse("too many jobs are waiting") }
+    if waiting >= MAX_WAITING_JOBS { return .Refuse(.Busy) }
     // Whatever a plugin asks for by itself waits while he plays; only his own actions do not.
     let request = playcaddy.jobs.Request {
         plugin_id: w.plugin.clone(), kind, priority: .Background, payload_json: json_field(c, "payload"), idempotency_key: "${w.plugin}/$key",
     }
     let added: Option<i64> = try playcaddy.jobs.enqueue(mut db, request, now)
-    let .Some(id) = added else { return .Refuse("the job was not accepted") }
+    let .Some(id) = added else { return .Refuse(.Failed) }
     .Reply("{\"ok\":true,\"accepted\":true,\"queued\":true,\"job_id\":$id}")
 }
 

@@ -33,6 +33,15 @@ local function image(item, size)
     return id and 'https://images.igdb.com/igdb/image/upload/' .. size .. '/' .. id .. '.jpg' or nil
 end
 
+-- A game of IGDB as `caddy.metadata` compares it.
+local function row_of(item)
+    local dates = {}
+    for _, date in ipairs(type(item.release_dates) == 'table' and item.release_dates or {}) do
+        dates[#dates + 1] = date.y and string.format('%d', date.y) or nil
+    end
+    return { name = item.name, platforms = names(item.platforms), dates = dates, item = item }
+end
+
 local function refresh(p)
     local game = caddy.game(p)
     local slug = caddy.linked(game, '^https?://www%.igdb%.com/games/([%w-]+)/?$')
@@ -44,16 +53,12 @@ local function refresh(p)
         if found.slug ~= slug then
             caddy.stop('IGDB ha contestado con otro juego')
         end
-        caddy.metadata.check_title(game, found.name)
+        caddy.metadata.check_title(game, row_of(found))
     else
         local rows = {}
         local title = game.name:gsub('["\\%c]', ' ')
         for _, item in ipairs(query(handle, ' search "' .. title .. '"; limit 20;')) do
-            local dates = {}
-            for _, date in ipairs(type(item.release_dates) == 'table' and item.release_dates or {}) do
-                dates[#dates + 1] = date.y and string.format('%d', date.y) or nil
-            end
-            rows[#rows + 1] = { name = item.name, platforms = names(item.platforms), dates = dates, item = item }
+            rows[#rows + 1] = row_of(item)
         end
         found = caddy.metadata.choose(game, rows).item
     end

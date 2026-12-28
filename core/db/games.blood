@@ -73,7 +73,7 @@ pub fn CandidateQuery.all() -> CandidateQuery {
     }
 }
 
-/// Repair action for a duplicate group after one of its member games is deleted.
+/// What a group of copies needs after one of them left it or he hid one.
 @derive(Copy, Eq)
 pub enum DuplicateRepairAction {
     DeleteGroup,
@@ -81,29 +81,21 @@ pub enum DuplicateRepairAction {
     KeepAsIs,
 }
 
-/// Pure planner determining how to repair a duplicate group's remaining members after deleting a game.
-/// Ensures surviving games are never stranded as hidden secondaries when a primary is deleted.
-pub fn plan_duplicate_group_after_delete(
-    remaining_members: [DuplicateMemberRecord],
-) -> DuplicateRepairAction {
-    if remaining_members.len <= 1u64 {
-        return .DeleteGroup
+@derive(Copy, Eq)
+pub struct GroupCopy { pub game_id: i64, pub is_primary: bool = false, pub hidden: bool = false, pub installed: bool = false }
+
+/// Exactly one copy is shown, and never one that he hid while another is not: first an installed one, then
+/// the lowest id. When he hid them all they stay hidden, and there is no group left to choose from.
+pub fn plan_duplicate_group(copies: [GroupCopy]) -> DuplicateRepairAction {
+    let best: Option<GroupCopy> = .None
+    for c in copies {
+        if c.hidden { continue }
+        if c.is_primary { best = .Some(c) }
+        let better = if best is .Some(b) { !b.is_primary && ((c.installed && !b.installed) || (c.installed == b.installed && c.game_id < b.game_id)) } else { true }
+        if better { best = .Some(c) }
     }
-    let has_primary = false
-    let lowest_gid = remaining_members[0].game_id
-    for m in remaining_members {
-        if m.is_primary {
-            has_primary = true
-        }
-        if m.game_id < lowest_gid {
-            lowest_gid = m.game_id
-        }
-    }
-    if has_primary {
-        .KeepAsIs
-    } else {
-        .PromotePrimary { game_id: lowest_gid }
-    }
+    let .Some(shown) = best else { return .DeleteGroup }
+    if copies.len() < 2 { .DeleteGroup } else if shown.is_primary { .KeepAsIs } else { .PromotePrimary { game_id: shown.game_id } }
 }
 
 /// Computes effective playtime strictly from imported baseline + native PlayCaddy sessions + adjustments,
@@ -148,7 +140,25 @@ priv fn sync_fts_row(mut db: Database, game_id: i64, name: str, sorting_name: st
     )?
 }
 
-/// Inserts a new game row (assigning an autoincrement id when `game.id <= 0`) and updates `game_fts`.
+priv const LAST_REMOVED: str = "games/last_removed_id"
+
+/// The highest number of a removed game; 0 when none was. The importer reads it too (`WriteGames`).
+priv fn last_removed(mut db: Database) -> i64 needs { std.sys.Fs } fails { DbError } {
+    std.num.parse_i64(get_setting(mut db, LAST_REMOVED)? ?? "0") ?? 0
+}
+
+/// A number is never used twice: work about a removed game may still be on its way and must not reach another.
+priv fn new_game_id(mut db: Database, wanted: i64) -> i64 needs { std.sys.Fs } fails { DbError } {
+    let removed = last_removed(mut db)?
+    if wanted > 0 {
+        if wanted <= removed { fail .NotFound { entity: "game id=$wanted" } }
+        return wanted
+    }
+    let highest = col_i64(db_query(mut db, "SELECT COALESCE(MAX(id), 0) FROM games", "highest game")?.rows[0], 0)
+    std.num.max(highest, removed) + 1
+}
+
+/// Inserts a new game row, with a number no game ever had when `game.id <= 0`, and updates `game_fts`.
 pub fn insert_game(
     mut db: Database,
     game: playcaddy.model.GameRecord,
@@ -162,66 +172,35 @@ pub fn insert_game(
     let modified = if game.modified.is_empty() { now } else { game.modified.clone() }
 
     db.in_or_new_transaction({ mut tx: Database =>
-        let gid = if game.id > 0i64 {
-            let params: Vec<bsqlite.OwnedVal> = [
-                val_i64(game.id),
-                val_opt_text_nonempty(game.legacy_guid),
-                val_text(game.name),
-                val_opt_text_nonempty(game.sorting_name),
-                val_opt_text_nonempty(game.description),
-                val_opt_text_nonempty(game.notes),
-                val_opt_text_nonempty(game.install_directory),
-                val_bool(game.is_installed),
-                val_bool(game.is_hidden),
-                val_bool(game.is_favorite),
-                val_i64(game.imported_playtime_s),
-                val_i64(game.imported_play_count),
-                val_opt_text_nonempty(game.last_activity),
-                val_opt_text_nonempty(added),
-                val_opt_text_nonempty(modified),
-                val_opt_text_nonempty(game.release_date),
-                val_opt_i64(game.user_score),
-                val_opt_i64(game.critic_score),
-                val_opt_i64(game.community_score),
-                val_opt_i64(game.install_size),
-            ]
-            let _ = db_exec_params(
-                mut tx,
-                "INSERT INTO games(id, legacy_guid, name, sorting_name, description, notes, install_directory, is_installed, is_hidden, is_favorite, imported_playtime_s, imported_play_count, last_activity, added, modified, release_date, user_score, critic_score, community_score, install_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params.view_of(),
-                "insert game with id",
-            )?
-            game.id
-        } else {
-            let params: Vec<bsqlite.OwnedVal> = [
-                val_opt_text_nonempty(game.legacy_guid),
-                val_text(game.name),
-                val_opt_text_nonempty(game.sorting_name),
-                val_opt_text_nonempty(game.description),
-                val_opt_text_nonempty(game.notes),
-                val_opt_text_nonempty(game.install_directory),
-                val_bool(game.is_installed),
-                val_bool(game.is_hidden),
-                val_bool(game.is_favorite),
-                val_i64(game.imported_playtime_s),
-                val_i64(game.imported_play_count),
-                val_opt_text_nonempty(game.last_activity),
-                val_opt_text_nonempty(added),
-                val_opt_text_nonempty(modified),
-                val_opt_text_nonempty(game.release_date),
-                val_opt_i64(game.user_score),
-                val_opt_i64(game.critic_score),
-                val_opt_i64(game.community_score),
-                val_opt_i64(game.install_size),
-            ]
-            let _ = db_exec_params(
-                mut tx,
-                "INSERT INTO games(legacy_guid, name, sorting_name, description, notes, install_directory, is_installed, is_hidden, is_favorite, imported_playtime_s, imported_play_count, last_activity, added, modified, release_date, user_score, critic_score, community_score, install_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params.view_of(),
-                "insert game",
-            )?
-            db_last_insert_rowid(tx)
-        }
+        let gid = new_game_id(mut tx, game.id)?
+        let params: Vec<bsqlite.OwnedVal> = [
+            val_i64(gid),
+            val_opt_text_nonempty(game.legacy_guid),
+            val_text(game.name),
+            val_opt_text_nonempty(game.sorting_name),
+            val_opt_text_nonempty(game.description),
+            val_opt_text_nonempty(game.notes),
+            val_opt_text_nonempty(game.install_directory),
+            val_bool(game.is_installed),
+            val_bool(game.is_hidden),
+            val_bool(game.is_favorite),
+            val_i64(game.imported_playtime_s),
+            val_i64(game.imported_play_count),
+            val_opt_text_nonempty(game.last_activity),
+            val_opt_text_nonempty(added),
+            val_opt_text_nonempty(modified),
+            val_opt_text_nonempty(game.release_date),
+            val_opt_i64(game.user_score),
+            val_opt_i64(game.critic_score),
+            val_opt_i64(game.community_score),
+            val_opt_i64(game.install_size),
+        ]
+        let _ = db_exec_params(
+            mut tx,
+            "INSERT INTO games(id, legacy_guid, name, sorting_name, description, notes, install_directory, is_installed, is_hidden, is_favorite, imported_playtime_s, imported_play_count, last_activity, added, modified, release_date, user_score, critic_score, community_score, install_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params.view_of(),
+            "insert game",
+        )?
         sync_fts_row(mut tx, gid, game.name, game.sorting_name)?
         gid
     })?
@@ -433,10 +412,12 @@ pub fn delete_game(mut db: Database, game_id: i64) needs { std.sys.Fs } fails { 
         }
 
         let _ = db_exec_params(mut tx, "DELETE FROM game_fts WHERE rowid = ?", params.view_of(), "delete game_fts")?
+        delete_setting(mut tx, link_key(game_id))?
         let affected = db_exec_params(mut tx, "DELETE FROM games WHERE id = ?", params.view_of(), "delete game")?
         if affected == 0i64 {
             fail .NotFound { entity: "game id=$game_id" }
         }
+        if game_id > last_removed(mut tx)? { set_setting(mut tx, LAST_REMOVED, "$game_id")? }
 
         // Repair any affected duplicate groups so surviving games never vanish as orphaned secondaries.
         for group_id in affected_groups {
@@ -473,6 +454,7 @@ pub fn set_game_hidden(mut db: Database, game_id: i64, is_hidden: bool) needs { 
     if affected == 0i64 {
         fail .NotFound { entity: "game id=$game_id" }
     }
+    if is_hidden { repair_groups_of(mut db, game_id)? }
 }
 
 /// Updates `games.last_activity` (advancing only if `last_activity_iso` is newer or current value is empty).
@@ -916,4 +898,21 @@ pub fn get_hltb(mut db: Database, game_id: i64) -> Option<playcaddy.model.HltbSu
 pub fn delete_hltb(mut db: Database, game_id: i64) needs { std.sys.Fs } fails { DbError } {
     let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
     let _ = db_exec_params(mut db, "DELETE FROM hltb WHERE game_id = ?", params.view_of(), "delete_hltb")?
+}
+
+priv fn link_key(game_id: i64) -> str { "game/$game_id/link" }
+
+/// What tells this game from the one with its number in another library, for links kept outside: Playnite's GUID,
+/// or a mark kept until it is removed. None when it has neither.
+pub fn game_mark(mut db: Database, game_id: i64) -> Option<str> needs { std.sys.Fs } fails { DbError } {
+    let guid = get_game(mut db, game_id)?.legacy_guid
+    if !guid.is_empty() { return .Some(guid) }
+    get_setting(mut db, link_key(game_id))?
+}
+
+/// The mark, made now if it has none.
+pub fn ensure_game_mark(mut db: Database, game_id: i64, fresh: str) -> str needs { std.sys.Fs } fails { DbError } {
+    if game_mark(mut db, game_id)? is .Some(mark) { return mark }
+    set_setting(mut db, link_key(game_id), fresh)?
+    fresh.clone()
 }

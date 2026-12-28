@@ -8,7 +8,7 @@ local KEEP = { name = true, domain_name = true, mods = true, mod_id = true }
 
 -- Nexus Mods names its pages after the title, without spaces: a guess that its answer has to confirm.
 local function domain_of(game)
-    return caddy.linked(game, '^https?://w*%.?nexusmods%.com/([%l%d]+)/?$') or caddy.metadata.title_key(game.name)
+    return caddy.linked(game, '^https?://w*%.?nexusmods%.com/([%l%d]+)/?$') or (caddy.metadata.title_key(game.name):gsub('[^%l%d]', ''))
 end
 
 local function on_pc(game)

@@ -97,6 +97,26 @@ public sealed class ImportTests : IDisposable
     }
 
     [Fact]
+    public void Importing_again_never_gives_a_game_the_number_of_a_removed_one()
+    {
+        playnite.Import();
+        using (SqliteConnection connection = PlayCaddyWriter.Open(playnite.DatabasePath))
+        using (SqliteCommand remove = connection.CreateCommand())
+        {
+            // What the app leaves when he removes a game.
+            remove.CommandText =
+                $"DELETE FROM games WHERE legacy_guid = '{SyntheticPlaynite.Portal}'; "
+                + "INSERT INTO settings (key, value_json) VALUES ('games/last_removed_id', '40')";
+            remove.ExecuteNonQuery();
+        }
+
+        playnite.Import();
+
+        Assert.Equal(41L, playnite.Query($"SELECT id FROM games WHERE legacy_guid = '{SyntheticPlaynite.Portal}'"));
+        Assert.Equal(2L, playnite.Query("SELECT count(*) FROM games"));
+    }
+
+    [Fact]
     public void Importing_again_follows_source_changes_without_leaving_old_rows()
     {
         playnite.Import();

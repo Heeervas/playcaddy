@@ -11,7 +11,6 @@ priv enum Work {
     Mode(playcaddy.model.ThemeMode),
     Invoke { plugin: str, action: str, game: Option<i64> },
     Cover { id: i64, path: str },
-    Backdrop { id: i64, path: str, blur: f32 },
     Hero { id: i64, path: str, soft: bool, w: u32, h: u32 },
     Logo { id: i64, path: str },
     Hub(HubAsk),
@@ -19,6 +18,8 @@ priv enum Work {
     Drawer(DrawerAsk),
     Aura(AuraAsk),
     Facets(FacetsAsk),
+    /// Instead of anything asked before.
+    Look(playcaddy.app.Look),
 }
 
 priv enum Update {
@@ -32,7 +33,6 @@ priv enum Update {
     Activity { drawer: playcaddy.activity_drawer.ActivityDrawerState, items: Vec<playcaddy.model.UiContribution> },
     Overrides { mode: playcaddy.model.ThemeMode, tokens: playcaddy.theme_engine.TokenSet },
     Cover { id: i64, pixels: Vec<u8> },
-    Backdrop { id: i64, image: Option<playcaddy.renderer.PreparedBackdrop> },
     Hero { id: i64, frame: (u32, u32), picture: playcaddy.renderer.Picture },
     Logo { id: i64, picture: playcaddy.renderer.Picture },
     Hub(HubAnswer),
@@ -44,6 +44,9 @@ priv enum Update {
     Installable(Set<i64>),
     /// A plugin has written to the library; the rows that changed have been sent already.
     PluginWrote(playcaddy.app.PluginChange),
+    Looks(Vec<playcaddy.app.PluginView>),
+    /// These plugins finished a job, so what they show may have changed.
+    PluginsWorked(Vec<(str, i64)>),
 }
 
 priv enum ProcessRequest { Start(playcaddy.launch.LaunchPlan), Poll }
@@ -74,9 +77,9 @@ priv fn process_request(bridge: Shared<Mutex<Bridge>>, request: ProcessRequest) 
 }
 
 priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: std.sync.Channel<Update>)
-    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost } fails { playcaddy.app.AppError } {
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.LinkHost } fails { playcaddy.app.AppError } {
     match work {
-        .Begin(_) | .Finish => fail playcaddy.app.AppError.InvalidAction,
+        .Begin(_) | .Finish | .Look(_) => fail playcaddy.app.AppError.InvalidAction,
         .Install(_) | .Invoke { .. } if app.read_only => fail playcaddy.app.AppError.InvalidAction,
         .Link(action) => playcaddy.app.handle_deep_link(mut app, action)?,
         .Metadata(id) => {
@@ -91,19 +94,13 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
             let pixels = if playcaddy.renderer.is_light_key(id) { decode_light(path, w, h) ?? [] } else if playcaddy.renderer.is_logo_key(id) { decode_padded(path, w, h) ?? [] } else { playcaddy.renderer.art_light(id, decode_sized(path, w, h) ?? []) }
             let _ = updates.send(.Cover { id, pixels })
         },
-        .Backdrop { id, path, blur } => {
-            let image: Option<playcaddy.renderer.PreparedBackdrop> = if readable(path) {
-                (try playcaddy.renderer.prepare_backdrop_off_render(id, path, blur)).ok()
-            } else { .None }
-            let _ = updates.send(.Backdrop { id, image })
-        },
         .Hero { id, path, soft, w, h } => {
             let picture = decode_hero(path, soft, w, h) ?? playcaddy.renderer.Picture { w, h, rgba: [] }
             let _ = updates.send(.Hero { id, frame: (w, h), picture })
         },
         .Hub(ask) => { let _ = updates.send(.Hub(hub_work(app, ask))) },
         .Posters(ask) => { let _ = updates.send(.Posters(posters_work(app, ask)?)) },
-        .Facets(ask) => { let _ = updates.send(.Facets(facets_work(app, ask)?)) },
+        .Facets(ask) => { let _ = updates.send(.Facets(facets_answer(app, ask)?)) },
         .Aura(ask) => { let _ = updates.send(.Aura(aura_work(app, ask)?)) },
         .Drawer(ask) => { let _ = updates.send(.Drawer(drawer_work(mut app, ask)?)) },
         .Logo { id, path } => {
@@ -162,11 +159,12 @@ priv fn decode_logo(path: str) -> playcaddy.renderer.Picture needs { std.sys.Fs 
 }
 
 priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost } {
     loop {
         let .Some(.Begin(session)) = (try work.recv()).ok() else { break }
         let owned = session.take()
         service_loop(mut owned, work, updates)
+        owned.stop_measuring()
         let _ = updates.send(.Finished(Box.new(move owned)))
     }
 }
@@ -175,7 +173,7 @@ priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Up
 priv const PLUGIN_TURN: u64 = 2_000_000
 
 priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost } {
     let runner = playcaddy.app.PluginRunner.new()
     let mode = app.theme.meta.mode
     let playing = app.tracker.active_game_id
@@ -186,6 +184,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
     let desktop_stamp: Option<i64> = .None
     let full_stamp: Option<i64> = .None
     if (try installable(app)).ok() is .Some(able) { let _ = updates.send(.Installable(able)) }
+    app.keep_links() catch { e => std.sys.Stdio.eprintln("PlayCaddy links: $e") }
     loop {
         app.run_plugins(mut runner) catch { e => { let _ = updates.send(.Problem(e)) } }
         let now = std.sys.Clock.now()
@@ -198,6 +197,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                 .Err(.Closed) | .Ok(.Finish) => break,
                 .Err(.Timeout) if !runner.busy() => continue,
                 .Err(.Timeout) => (),
+                .Ok(.Look(wanted)) => runner.look(wanted, std.sys.Clock.now()),
                 .Ok(command) => {
                     service_command(mut app, command, updates) catch { e => {
                         if command is .Link(.ToggleFavorite(target)) { reconcile_favorite = (try std.num.parse_i64(target)).ok() }
@@ -225,6 +225,10 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                 }
             }
         }
+        let views = runner.take_views()
+        if !views.is_empty() { let _ = updates.send(.Looks(views)) }
+        let worked = runner.take_worked()
+        if !worked.is_empty() { let _ = updates.send(.PluginsWorked(worked)) }
         if runner.take_change() is .Some(change) { let _ = updates.send(.PluginWrote(change.clone())) }
         if mode != app.theme.meta.mode || app.selection.is_some() {
             mode = app.theme.meta.mode
@@ -382,6 +386,16 @@ priv fn install_uri(store: str, product: str) -> Option<str> {
         "GOG" => .Some("goggalaxy://openGameView/$product"),
         _ => .None,
     }
+}
+
+/// Only Steam has an address for removing a game; the rest go to the list of apps of Windows.
+priv fn uninstall_uri(app: playcaddy.app.AppRuntime, id: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(idx) = app.games.find_index({ g => g.id == id }) else { return .None }
+    let game = app.games[idx].clone()
+    playcaddy.renderer.clean_summary(mut game)
+    if game.primary_source != "Steam" { return .None }
+    let product = if (try app.metadata(id)).ok() is .Some(data) { data.store_id } else { "" }
+    if install_uri("Steam", product).is_some() { .Some("steam://uninstall/$product") } else { .None }
 }
 
 /// "Publisher.Name_8wekyb3d8bbwe": letters, digits, dots and dashes, then 13 lower-case ones.

@@ -4,8 +4,9 @@ namespace playcaddy.app
 
 priv const MAX_REPLY_BODY: i64 = 900_000
 priv const MAX_PICTURE_BYTES: u32 = 16_777_216
+/// The largest thing taken from the web. In memory once, but on Windows twice for a moment: the C side hands
+/// over its buffer by copying. So the peak while it arrives is about 130 MB, and nothing stays afterwards.
 priv const MAX_VIDEO_BYTES: u32 = 67_108_864
-/// Also the longest that closing the app can take because of a server that does not answer.
 priv const MAX_WEB_MS: i64 = 10_000
 priv const MAX_REDIRECTS: u64 = 3
 
@@ -44,15 +45,15 @@ priv fn host_of(url: str) -> str { url[8..url.find_from("/", 8) ?? url.len()].cl
 priv fn field_of(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { (try c.opt_field(key)).ok() ?? .None }
 
 /// The refusal that the plugin hears, or none when the request is on its way.
-priv fn begin_web(mut run: PluginRun, id: jsonrpc.Id, params: str, wanted: WebUse) -> Option<str> needs { PluginWeb } {
+priv fn begin_web(mut run: PluginRun, id: jsonrpc.Id, params: str, wanted: WebUse) -> Option<playcaddy.plugins.Refusal> needs { PluginWeb } {
     let c = std.json.Cursor.new(params)
     let url = c.str_or("url", "") ?? ""
     if playcaddy.plugins.authorize_https(run.manifest, url).is_none() {
         run.refused = "http.request"
-        return .Some("this address is not in the manifest")
+        return .Some(if url.starts_with("https://") { .HostNotAllowed } else { .InvalidParams })
     }
-    if (c.str_or("method", "GET") ?? "") != "GET" { return .Some("only GET is supported") }
-    if json_field(c, "auth_handle") != "null" { return .Some("not signed in") }
+    if (c.str_or("method", "GET") ?? "") != "GET" { return .Some(.Unsupported) }
+    if json_field(c, "auth_handle") != "null" { return .Some(.Unsupported) }
     let wanted_ms = std.num.clamp(c.i64_or("timeout_ms", MAX_WEB_MS) ?? MAX_WEB_MS, 1000, MAX_WEB_MS)
     let max_bytes = match wanted {
         .Text => std.num.clamp(c.i64_or("max_response_bytes", MAX_REPLY_BODY) ?? MAX_REPLY_BODY, 1, MAX_REPLY_BODY).to_u32(),
@@ -62,14 +63,14 @@ priv fn begin_web(mut run: PluginRun, id: jsonrpc.Id, params: str, wanted: WebUs
     if field_of(c, "headers") is .Some(object) {
         let headers = object
         loop {
-            let .Ok(next) = (try headers.next_field()) else { return .Some("headers is an object") }
+            let .Ok(next) = (try headers.next_field()) else { return .Some(.InvalidParams) }
             let .Some(field) = next else { break }
             let name = (field.key_str() ?? "").ascii_lower_str()
             let value = field.value.as_str() ?? ""
             match name {
                 "accept" => request.accept = value,
                 "authorization" => request.authorization = .Some(std.Redacted.new(value)),
-                _ => return .Some("only the headers Accept and Authorization are supported"),
+                _ => return .Some(.Unsupported),
             }
         }
     }
@@ -84,23 +85,21 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
         run.web = .Some(wait)
         return
     }
-    match reply {
-        .NoAnswer => run.talk.refuse(wait.id, "the server did not answer"),
-        .TooLarge => run.talk.refuse(wait.id, "the response is too large"),
-        .Answer { status, headers, body } => {
-            if status is 301 | 302 | 303 | 307 | 308 {
-                if !follow(mut run, wait, headers) { run.talk.refuse(wait.id, "the server sent the request somewhere else") }
-                return
-            }
-            match wait.wanted {
-                .Text => run.talk.reply(wait.id, web_text(status, headers, body)),
-                .Media(ask) => {
-                    if status != 200 { return run.talk.refuse(wait.id, "the server answered $status") }
-                    match store_media(app, run, mut runner, ask, body)? {
-                        .Reply(result) => run.talk.reply(wait.id, result),
-                        .Refuse(reason) => run.talk.refuse(wait.id, reason),
-                    }
-                },
+    if reply is .NoAnswer { return run.talk.refuse(wait.id, .Offline) }
+    if reply is .TooLarge { return run.talk.refuse(wait.id, .TooLarge) }
+    // Taken apart by moving it: a `match` would copy the whole video.
+    let .Answer { status, headers, body } = move reply else { return }
+    if status is 301 | 302 | 303 | 307 | 308 {
+        if !follow(mut run, wait, headers) { run.talk.refuse(wait.id, .HostNotAllowed) }
+        return
+    }
+    match wait.wanted {
+        .Text => run.talk.reply(wait.id, web_text(status, headers, body)),
+        .Media(ask) => {
+            if status != 200 { return run.talk.refuse(wait.id, match status { 404 | 410 => .NotFound, 429 => .RateLimited, _ => .ServerError }) }
+            match store_media(app, run, mut runner, ask, move body)? {
+                .Reply(result) => run.talk.reply(wait.id, result),
+                .Refuse(reason) => run.talk.refuse(wait.id, reason),
             }
         },
     }
@@ -143,16 +142,16 @@ priv fn import_media(app: AppRuntime, mut run: PluginRun, w: playcaddy.db.Plugin
     needs { std.sys.Fs, std.sys.Clock, PluginWeb } fails { AppError } {
     let c = std.json.Cursor.new(params)
     let ask = MediaAsk { game_id: c.i64_or("game_id", 0) ?? 0, role: c.str_or("role", "") ?? "", key: c.str_or("idempotency_key", "") ?? "" }
-    if !(ask.role is "cover" | "background" | "logo" | "icon" | "screenshot" | "trailer" | "microtrailer" | "video") { return .Some(.Refuse("not supported: this role")) }
-    if ask.key.len() > MAX_KEY { return .Some(.Refuse("the idempotency_key is too long")) }
+    if !(ask.role is "cover" | "background" | "logo" | "icon" | "screenshot" | "trailer" | "microtrailer" | "video") { return .Some(.Refuse(.Unsupported)) }
+    if ask.key.len() > MAX_KEY { return .Some(.Refuse(.InvalidParams)) }
     {
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
         // Asked before the download: his own picture stays, and nobody waits for one that is not used.
-        let .Ok(free) = (try playcaddy.db.may_place_media(mut db, w, ask.game_id, ask.role)) else { return .Some(.Refuse("not found: game")) }
+        let .Ok(free) = (try playcaddy.db.may_place_media(mut db, w, ask.game_id, ask.role)) else { return .Some(.Refuse(.NotFound)) }
         if !free { return .Some(.Reply("{\"ok\":true,\"accepted\":true,\"kept\":true}")) }
     }
-    if (c.str_or("url", "") ?? "").is_empty() { return .Some(.Refuse("not supported: only from a web address")) }
+    if (c.str_or("url", "") ?? "").is_empty() { return .Some(.Refuse(.Unsupported)) }
     if begin_web(mut run, id, params, .Media(ask)) is .Some(reason) { return .Some(.Refuse(reason)) }
     .None
 }
@@ -164,15 +163,16 @@ priv fn media_extension(role: str, body: Vec<u8>) -> Option<str> {
     if body.len() > 4 && body[0..4].to_vec() == [26, 69, 223, 163] { .Some("webm") } else { .None }
 }
 
-priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, ask: MediaAsk, body: Vec<u8>) -> HostAnswer needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    let .Job(job) = run.purpose else { return .Refuse("not now") }
-    let .Some(extension) = media_extension(ask.role, body) else { return .Refuse("this is not a picture or a video that PlayCaddy can show") }
+priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, ask: MediaAsk, move body: Vec<u8>) -> HostAnswer needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let .Job(job) = run.purpose else { return .Refuse(.NotNow) }
+    let .Some(extension) = media_extension(ask.role, body) else { return .Refuse(.BadMedia) }
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
-    let .Ok(game) = (try playcaddy.db.get_game(mut db, ask.game_id)) else { return .Refuse("not found: game") }
-    let picture = NewPicture { role: ask.role.clone(), extension, bytes: std.bytes.Bytes.from_vec(body.clone()) }
+    let .Ok(game) = (try playcaddy.db.get_game(mut db, ask.game_id)) else { return .Refuse(.NotFound) }
+    let byte_size = body.len().to_i64()
+    let picture = NewPicture { role: ask.role.clone(), extension, bytes: std.bytes.Bytes.from_vec(move body) }
     let location = picture_location(game.legacy_guid, ask.game_id, picture)
-    let .Ok(path) = (try playcaddy.media.resolve_media(app.root, location)) else { return .Refuse("the picture could not be kept") }
+    let .Ok(path) = (try playcaddy.media.resolve_media(app.root, location)) else { return .Refuse(.Failed) }
     // The name comes from the content, so a file with this name already holds these bytes.
     let made = !(std.sys.Fs.exists(path) ?? false)
     if made {
@@ -180,20 +180,22 @@ priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, a
             playcaddy.media.replace_media_atomic(app.root, location, picture.bytes)?
             true
         }
-        if written.is_none() { return .Refuse("the picture could not be kept") }
+        if written.is_none() { return .Refuse(.Failed) }
     }
     let w = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone(), job: job.id, attempt: job.attempts, interactive: job.priority == .Interactive }
     let target = "media.import/${ask.role}/${ask.game_id}${if ask.role == "screenshot" { "/${ask.key}" } else { "" }}"
     let done = try playcaddy.db.plugin_write(mut db, w, target, ask.key, { mut tx: playcaddy.db.Database =>
-        let reply = playcaddy.db.place_media(mut tx, w, ask.game_id, playcaddy.db.MediaChange { role: ask.role.clone(), location: location.clone(), byte_size: body.len().to_i64() })?
+        let reply = playcaddy.db.place_media(mut tx, w, ask.game_id, playcaddy.db.MediaChange { role: ask.role.clone(), location: location.clone(), byte_size })?
         last_look(mut tx, run.manifest, w)?
         reply
     })
     let .Ok(result) = done else {
         if made { let _ = try std.sys.Fs.remove(path) }
-        return .Refuse("the library could not be read or written")
+        return .Refuse(.Failed)
     }
     runner.stale = true
+    runner.about = .None
+    if !runner.changed.contains(ask.game_id) { runner.changed.push(ask.game_id) }
     runner.pictures.push((ask.game_id, ask.role.clone(), path))
     .Reply(result)
 }

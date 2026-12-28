@@ -10,7 +10,8 @@ local function picture_of(kind, address)
 end
 local DETAILS = '<h1>Moonlit Harbor 2</h1><dl><dt> Release Date </dt><dd><time datetime="April 8, 2021">April 8, 2021</time></dd></dl>'
     .. '<h2 id="overview" class="x"> Overview </h2><button>Edit</button><span><p data-v>Two harbors &amp; one moon.</p><p></p><p>Sail&#39;s up.</p></span>'
-    .. '<dl class="mt-8"><div><dt class="u"> Developers </dt><dd class="m"><span><a href="x">Studio Faro</a></span></dd></div>'
+    .. '<dl class="mt-8"><div><dt class="u"> Platform </dt><dd class="m"><span><a href="https://gamesdb.launchbox-app.com/platforms/games/84-Windows">Windows</a></span></dd></div>'
+    .. '<div><dt class="u"> Developers </dt><dd class="m"><span><a href="x">Studio Faro</a></span></dd></div>'
     .. '<div><dt class="u"> Publishers </dt><dd><a href="x">Casa Faro</a></dd></div><div><dt class="u"> Genre </dt><dd><a href="y">Puzzle</a><a href="y">Action &amp; Aim</a></dd></div></dl>'
     .. picture_of('Box - 3D', 'https://images.launchbox-app.com//no.png') .. picture_of('Box - Front', 'https://images.launchbox-app.com//cover-1.jpg')
     .. picture_of('Clear Logo', 'https://gamesdb-images.launchbox-app.com/r2_logo.png') .. picture_of('Fanart - Background', 'https://images.launchbox-app.com//back.jpg')
@@ -73,5 +74,11 @@ test('a page that is not of a game gives nothing, and never a link', function()
     same(press(ACTION).ok, false)
     same(row.links, nil)
 end)
+
+test_link(ACTION, function()
+    owned()
+    row.release_date, row.platforms = nil, nil
+    row.links = json_array({ { name = 'LaunchBox', url = 'https://gamesdb.launchbox-app.com/games/details/12-moonlit-harbor-2' } })
+end, 'LaunchBox', true)
 
 finish_tests()

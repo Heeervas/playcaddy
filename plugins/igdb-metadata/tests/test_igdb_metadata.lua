@@ -66,5 +66,6 @@ test('a link to the game before it, or a record of another page, changes nothing
     same(row.description, nil)
 end)
 
+test_link(ACTION, linked_game, 'IGDB', true)
 test_key(ACTION, linked_game, 'IGDB')
 finish_tests()
