@@ -3,10 +3,11 @@
 -- A library rarely fits one 1 MiB message or one instruction budget, so a rebuild
 -- exports one bounded page per job into content-addressed, generation-specific
 -- immutable partitions and publishes only after the last clean page is staged.
-local PAGE_SIZE = 20                  -- caps initial row count per page
-local MAX_PARTITION_BYTES = 32768     -- 32 KiB hard ceiling per staged partition and single row (fits 500k VM steps)
-local MAX_PAGE_BYTES = 32768          -- 32 KiB multi-row packing target keeps every job well under 500k steps
-local MAX_PAGE_INPUT_BYTES = 65536    -- raw query reply cap checked BEFORE decode
+-- Sized for the 10 million steps of a call: his 2,567 visible games take seven jobs.
+local PAGE_SIZE = 400                 -- caps initial row count per page
+local MAX_PARTITION_BYTES = 262144    -- hard ceiling per staged partition and single row
+local MAX_PAGE_BYTES = 262144         -- multi-row packing target
+local MAX_PAGE_INPUT_BYTES = 400000   -- raw query reply cap checked BEFORE decode
 local MAX_REQUEST = 1000000           -- host lines stop at 1 MiB, envelope included
 local MAX_PROJECTION_BYTES = 33554432 -- 32 MiB; matches MAX_BYTES in core/ipc/projection.blood
 local MAX_ID = 9007199254740991
@@ -253,10 +254,17 @@ local function blank(name)
     return true
 end
 
+-- The names that Flow Launcher shows beside a game. The app gives the id of the library plugin.
+local STORES = {['steam-library'] = 'Steam', ['epic-library'] = 'Epic', ['gog-library'] = 'GOG', ['ea-library'] = 'EA',
+    ['ubisoft-library'] = 'Ubisoft', ['battlenet-library'] = 'Battle.net', ['xbox-library'] = 'Xbox',
+    ['xbox-cloud'] = 'Xbox Cloud', ['playstation-library'] = 'PlayStation', amazon = 'Amazon', oculus = 'Oculus'}
+
 -- `g` was decoded with `raw`: its strings are JSON text without the quotes. Core
 -- rejects the whole file for one bad row, so such a row is skipped and counted.
 local function encode_row(g)
-    if blank(text(g.name)) or not integer(g.effective_playtime_s, 0) then return nil end
+    -- The app leaves out what it does not know.
+    local seconds = g.effective_playtime_s or 0
+    if blank(text(g.name)) or not integer(seconds, 0) then return nil end
     local main, extra = duration(g.hltb_main_s), duration(g.hltb_extra_s)
     local complete = duration(g.hltb_completionist_s)
     if not (main and extra and complete) then return nil end
@@ -265,10 +273,10 @@ local function encode_row(g)
         ',"legacy_guid":"', text(g.legacy_guid),
         '","name":"', g.name,
         '","sorting_name":"', text(g.sorting_name),
-        '","primary_source":"', text(g.primary_source),
+        '","primary_source":"', STORES[g.primary_source] or text(g.primary_source),
         '","is_installed":', tostring(g.is_installed == true),
         ',"is_favorite":', tostring(g.is_favorite == true),
-        ',"effective_playtime_s":', string.format('%.0f', g.effective_playtime_s),
+        ',"effective_playtime_s":', string.format('%.0f', seconds),
         ',"last_activity":"', text(g.last_activity),
         '","cover_path":"', text(g.cover_path),
         '","hltb_main_s":', main,
@@ -276,12 +284,15 @@ local function encode_row(g)
         ',"hltb_completionist_s":', complete, '}'})
 end
 
+local FIELDS = {'name', 'legacy_guid', 'sorting_name', 'primary_source', 'is_installed', 'is_favorite', 'effective_playtime_s',
+    'last_activity', 'cover_path', 'hltb_main_s', 'hltb_extra_s', 'hltb_completionist_s'}
+
 -- Check raw reply byte size BEFORE calling decode() so huge rows (e.g. CJK/emoji
--- or 60k-char titles) shrink the query batch instead of exhausting the 500k step budget.
+-- or 60k-char titles) shrink the query batch instead of exhausting the steps of the call.
 local function query(after, limit)
     local batch = integer(limit, 1) and math.min(limit, PAGE_SIZE) or PAGE_SIZE
     while batch >= 1 do
-        local raw_reply = call_raw('games.query', encode({after_id = after, limit = batch,
+        local raw_reply = call_raw('games.query', encode({after_id = after, limit = batch, fields = FIELDS,
             include_hidden = false, hide_secondary_duplicates = true}))
         if not raw_reply then return nil, 'query_failed' end
         if #raw_reply > MAX_PAGE_INPUT_BYTES then
@@ -496,7 +507,23 @@ local function reserve_pub_seq(state, gen)
     return next_pub
 end
 
-local function failure(reason) return encode({ok = false, error = reason}) end
+-- What he reads when something fails. `code` is for the tests and whoever looks at the job.
+local NOT_READ, NOT_KEPT = 'No se pudo leer tu biblioteca', 'No se pudo guardar por dónde iba el índice de Flow Launcher'
+local said = {
+    query_failed = NOT_READ,
+    malformed_page = NOT_READ,
+    unordered_page = NOT_READ,
+    row_too_large = 'Hay un juego con textos demasiado largos para el índice de Flow Launcher',
+    projection_too_large = 'Tu biblioteca es demasiado grande para el índice de Flow Launcher',
+    write_failed = 'No se pudo escribir el índice de Flow Launcher',
+    state_unavailable = NOT_KEPT,
+    state_failed = NOT_KEPT,
+    dirty_persist_failed = NOT_KEPT,
+    enqueue_failed = 'El índice de Flow Launcher se quedó a medias, vuelve a intentarlo',
+    invalid_params = 'Flow Launcher Exporter no entendió lo que se le pidió',
+    unknown_action = 'Flow Launcher Exporter no conoce esa acción',
+}
+local function failure(code) return encode({ok = false, code = code, error = said[code]}) end
 
 local function check_invalidated(active)
     local dgen, dstamp = load_dirty_marker()
@@ -562,7 +589,7 @@ local function restart_dirty(state, p, stamp)
     local ok, err = start_generation(state, stamp)
     if not ok then return failure(err) end
     if not enqueue(state.active) then return abandon(state, 'enqueue_failed') end
-    progress(p, 0, 'exporting')
+    progress(p, 0, 'Preparando el índice de Flow Launcher')
     return encode({ok = true, published = false, restarted = true})
 end
 
@@ -576,7 +603,7 @@ local function commit_active(state, p, pub_seq, pub_hash)
     }
     state.active = nil
     state.last = {games = games, skipped = skipped, generated_at = stamp}
-    progress(p, games, 'published')
+    progress(p, games, 'El índice de Flow Launcher está al día')
     if not save_state(state, gen, string.format('commit:%.0f:%s', pub_seq, pub_hash)) then
         return failure('state_failed')
     end
@@ -663,7 +690,7 @@ local function export_page(state, p)
         return abandon(state, 'state_failed')
     end
     if not enqueue(active) then return abandon(state, 'enqueue_failed') end
-    progress(p, active.games, 'exporting')
+    progress(p, active.games, 'Preparando el índice de Flow Launcher')
     return encode({ok = true, published = false, games = active.games})
 end
 
@@ -728,7 +755,7 @@ local function refresh_game(state, p)
         games = new_games, skipped = new_skipped, bytes = new_bytes, nonempty = new_nonempty,
     }
     state.last = {games = new_games, skipped = new_skipped, generated_at = stamp}
-    progress(p, new_games, 'published')
+    progress(p, new_games, 'El índice de Flow Launcher está al día')
     if not save_state(state, gen, string.format('commit:%.0f:%s', pub_seq, mhash)) then
         return failure('state_failed')
     end
@@ -809,13 +836,13 @@ function initialize() return '{"protocol":1}' end
 function shutdown() return '{"ok":true}' end
 
 -- Neither a store nor a metadata provider.
-function library_sync() return 'null' end
+function library_sync() return '{"ok":true}' end
 function metadata_resolve() return 'null' end
 
 function action_invoke(raw)
     local p = parameters(raw)
     if not p then return failure('invalid_params') end
-    if (p.action or p.action_id or p.id) ~= 'flow.rebuild_index' then return failure('unknown_action') end
+    if p.action_id ~= 'flow.rebuild_index' then return failure('unknown_action') end
     local state = load_state()
     if not state then return failure('state_unavailable') end
     return rebuild(state, p)
@@ -840,15 +867,21 @@ function job_run(raw)
     return changed(p)
 end
 
+local SHOWN = {running = 'Se está escribiendo', refreshing = 'Se está escribiendo', ready = 'Al día',
+    failed = 'La última vez no se pudo escribir'}
+local function day(at)
+    local year, month, date = at:match('^(%d+)%-(%d+)%-(%d+)')
+    return year and date .. '/' .. month .. '/' .. year or 'Nunca'
+end
+
 function ui_resolve(raw)
     local p = parameters(raw)
     if not p or p.slot ~= 'settings.flow-exporter' then return 'null' end
-    local state = load_state() or {status = 'unavailable'}
-    local rows = {{label = 'Projection', value = TARGET}, {label = 'Status', value = state.status}}
-    if is_object(state.last) then
-        rows[3] = {label = 'Games', value = encode(state.last.games)}
-        rows[4] = {label = 'Skipped rows', value = encode(state.last.skipped)}
-        rows[5] = {label = 'Generated at', value = state.last.generated_at}
-    end
+    local state = load_state() or {}
+    local last = is_object(state.last) and state.last or {}
+    local rows = {{label = 'Índice de Flow Launcher', value = SHOWN[state.status] or 'Sin escribir'},
+        {label = 'Última vez que se escribió', value = day(text(last.generated_at))}}
+    if last.games then rows[3] = {label = 'Juegos en el índice', value = encode(last.games)} end
+    if (last.skipped or 0) > 0 then rows[4] = {label = 'Juegos que se quedaron fuera por datos raros', value = encode(last.skipped)} end
     return encode({slot = p.slot, component = 'metadata-rows', payload = {rows = rows}})
 end

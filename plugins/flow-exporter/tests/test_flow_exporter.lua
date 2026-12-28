@@ -1,5 +1,8 @@
--- Run after src/main.lua in the same chunk (no file access in the sandbox).
-local passed = 0
+-- Append to src/main.lua as a single sandbox chunk, then call run_test(1), run_test(2)... until nil, so that
+-- each test has the steps of a call of its own.
+local tests, passed = {}, 0
+-- Small pages, so that a few games are already several jobs.
+PAGE_SIZE, MAX_PARTITION_BYTES, MAX_PAGE_BYTES, MAX_PAGE_INPUT_BYTES = 20, 32768, 32768, 65536
 local library, kv, files, jobs, keys, calls, denied, crash, has_more
 local STAMP = '2026-12-27T16:00:00Z'
 
@@ -55,7 +58,7 @@ function host_call(method, raw)
 end
 
 local function rebuild_index()
-    return decode(action_invoke('{"action":"flow.rebuild_index","generated_at":"' .. STAMP .. '"}'))
+    return decode(action_invoke('{"action_id":"flow.rebuild_index","generated_at":"' .. STAMP .. '"}'))
 end
 
 local function run(job)
@@ -103,17 +106,21 @@ local function projection()
     return doc
 end
 
-local function test(name, fn)
+local function test(name, fn) tests[#tests + 1] = {name, fn} end
+
+function run_test(n)
+    if not tests[n] then return nil end
     library, kv, files, jobs, keys, calls, denied, crash, has_more = {}, {}, {}, {}, {}, {}, nil, nil, true
     INVALIDATED_GEN = 0
-    fn()
+    tests[n][2]()
     passed = passed + 1
-    print('ok - ' .. name)
+    print('ok - ' .. tests[n][1])
+    return passed
 end
 
 test('handshake, inert providers and shutdown', function()
     assert(decode(initialize('{"protocol":1}')).protocol == 1 and decode(shutdown('{}')).ok)
-    assert(library_sync('{}') == 'null' and metadata_resolve('{}') == 'null' and #calls == 0)
+    assert(decode(library_sync('{}')).ok and metadata_resolve('{}') == 'null' and #calls == 0)
 end)
 
 test('an empty library publishes an empty list, not an object', function()
@@ -152,21 +159,20 @@ test('hidden games are left out and rows Core would reject are counted', functio
     assert(result.games == 1 and result.skipped == 4 and #decode(files['flow.json']).games == 1)
 end)
 
-test('a large library is staged by page and published once, at the end', function()
-    for _, flag in ipairs({true, false}) do
-        has_more = flag
-        for _, n in ipairs({PAGE_SIZE - 1, PAGE_SIZE, PAGE_SIZE + 1, PAGE_SIZE * 3, PAGE_SIZE * 3 + 5}) do
+for _, flag in ipairs({true, false}) do
+    for _, n in ipairs({PAGE_SIZE - 1, PAGE_SIZE, PAGE_SIZE + 1, PAGE_SIZE * 3, PAGE_SIZE * 3 + 5}) do
+        test('a library of ' .. n .. ' games is staged by page and published once, at the end', function()
+            has_more = flag
             fill(n)
-            files, jobs, kv, keys = {['flow.json'] = 'previous'}, {}, {}, {}
-            INVALIDATED_GEN = 0
+            files['flow.json'] = 'previous'
             local first = rebuild_index()
             assert(first.ok and first.published == (n <= PAGE_SIZE))
             if n > PAGE_SIZE then assert(files['flow.json'] == 'previous') end
             assert(drain() == math.ceil(n / PAGE_SIZE) - 1)
             assert(projection().generated_at == STAMP)
-        end
+        end)
     end
-end)
+end
 
 test('one changed game writes a new content-addressed generation partition without overwriting committed ones', function()
     fill(PAGE_SIZE * 3)
@@ -244,7 +250,7 @@ test('failed dirty-state persistence still blocks stale publication via in-memor
     library[1].is_hidden = true
     denied = 'kv.set'
     local evt = event('game.metadata_changed', 1)
-    assert(not evt.ok and evt.error == 'dirty_persist_failed')
+    assert(not evt.ok and evt.code == 'dirty_persist_failed')
     assert(#jobs == 2 and jobs[2].kind == 'flow.rebuild_index')
     -- Even if the continuation runs while kv.set is still broken, it must NEVER publish gen 2.
     local blocked = run(jobs[1])
@@ -430,7 +436,7 @@ test('failed rebuild cannot corrupt next published projection or reuse idempoten
     end
     local failed = rebuild_index()
     broker['kv.set'] = orig_kv_set
-    assert(not failed.ok and failed.error == 'state_failed')
+    assert(not failed.ok and failed.code == 'state_failed')
     assert(files[g1_path] == g1_part1)
 
     library[81].is_favorite = true
@@ -463,7 +469,7 @@ test('61-game continuation retry after failed kv.set uses distinct monotonic par
     end
     local res = run(page2_job)
     broker['kv.set'] = orig_kv_set
-    assert(not res.ok and res.error == 'state_failed')
+    assert(not res.ok and res.code == 'state_failed')
 
     local first_p2_path, first_p2_content = find_part('^flow%.json%.part%-g1%-p2%-s%d+%-%x+%.json$')
     assert(first_p2_path ~= nil)
@@ -509,7 +515,7 @@ test('failed final commit retry under deduplicating broker republishes with new 
     end
     local failed_commit = run(final_job)
     broker['kv.set'] = orig_kv_set
-    assert(not failed_commit.ok and failed_commit.error == 'state_failed')
+    assert(not failed_commit.ok and failed_commit.code == 'state_failed')
     assert(#decode(files['flow.json']).games == 61)
 
     -- Now hide game 61 and retry the SAME final continuation job:
@@ -529,21 +535,23 @@ test('oversized single row exceeding MAX_PARTITION_BYTES is rejected cleanly wit
     local huge = string.rep('Z', 60000)
     library = {game(1, {name = huge}), game(2, {name = huge})}
     local res = rebuild_index()
-    assert(not res.ok and res.error == 'row_too_large')
+    assert(not res.ok and res.code == 'row_too_large')
     assert(files['flow.json'] == 'previous')
     for path, content in pairs(files) do
         if path ~= 'flow.json' then assert(#content <= MAX_PARTITION_BYTES) end
     end
 end)
 
-test('oversized projection exceeding 33554432 bytes with valid rows is rejected without replacing flow.json', function()
+test('oversized projection above the limit of Core with valid rows is rejected without replacing flow.json', function()
     files['flow.json'] = 'previous'
-    -- Each row is ~31,200 bytes (<= MAX_PARTITION_BYTES = 32,768), 1100 rows = ~34.32 MB > 33,554,432 bytes.
-    local big_name = string.rep('X', 31000)
+    -- The real limit takes a thousand jobs to reach, so this one is lowered: 15 rows of ~3,200 bytes pass it.
+    assert(MAX_PROJECTION_BYTES == 33554432)
+    MAX_PROJECTION_BYTES = 40000
+    local big_name = string.rep('X', 3000)
     local orig_query = broker['games.query']
     broker['games.query'] = function(p)
         local page, more = {}, false
-        local total = 1100
+        local total = 15
         for id = p.after_id + 1, total do
             if #page == p.limit then more = true break end
             page[#page + 1] = encode(game(id, {name = big_name}))
@@ -554,17 +562,17 @@ test('oversized projection exceeding 33554432 bytes with valid rows is rejected 
     while res.ok and #jobs > 0 do
         res = run(table.remove(jobs, 1))
     end
-    broker['games.query'] = orig_query
-    assert(not res.ok and res.error == 'projection_too_large')
+    broker['games.query'], MAX_PROJECTION_BYTES = orig_query, 33554432
+    assert(not res.ok and res.code == 'projection_too_large')
     assert(files['flow.json'] == 'previous')
 end)
 
 test('large CJK and emoji rows shrink query batch before decode and keep every partition within MAX_PARTITION_BYTES', function()
-    -- 6,000 CJK chars (18,000 UTF-8 bytes) and 6,000 emoji (24,000 UTF-8 bytes): 20 rows exceed MAX_PAGE_INPUT_BYTES!
+    -- 6,000 CJK chars (18,000 UTF-8 bytes) and 6,000 emoji (24,000 UTF-8 bytes): six rows exceed MAX_PAGE_INPUT_BYTES!
     local cjk = string.rep('\228\184\173', 6000)
     local emoji = string.rep('\240\159\142\174', 6000)
     library = {}
-    for id = 1, 40 do
+    for id = 1, 6 do
         local prefix = (id % 3 == 0) and '   ' or ''
         library[id] = game(id, {name = prefix .. ((id % 2 == 0) and emoji or cjk) .. id})
     end
@@ -629,36 +637,41 @@ test('a manual rebuild supersedes a running one', function()
     projection()
 end)
 
-test('a crash at any host call recovers by running the job again', function()
-    fill(PAGE_SIZE * 2 + 1)
-    rebuild_index()
-    drain()
-    local real, total = pcall, #calls
-    for at = 1, total do
-        files, jobs, kv, keys, calls = {['flow.json'] = 'previous'}, {}, {}, {}, {}
-        INVALIDATED_GEN = 0
-        -- Instruction and memory limits cannot be caught in the host, so pcall must not catch this either.
-        pcall = function(fn, ...)
-            local r = {real(fn, ...)}
-            if not r[1] and type(r[2]) == 'table' and r[2].crash then error(r[2]) end
-            return r[1], r[2]
-        end
-        crash = at
-        local function attempt(fn, ...)
-            local ok, result = real(fn, ...)
-            if not ok then
-                assert(result.crash, result)
-                result = fn(...)
+-- In six parts, because all the crashes together pass the steps of a call.
+for part = 1, 6 do
+    test('a crash at any host call recovers by running the job again, part ' .. part, function()
+        PAGE_SIZE = 2
+        fill(PAGE_SIZE * 2 + 1)
+        rebuild_index()
+        drain()
+        local real, total = pcall, #calls
+        for at = part, total, 6 do
+            files, jobs, kv, keys, calls = {['flow.json'] = 'previous'}, {}, {}, {}, {}
+            INVALIDATED_GEN = 0
+            -- Instruction and memory limits cannot be caught in the host, so pcall must not catch this either.
+            pcall = function(fn, ...)
+                local r = {real(fn, ...)}
+                if not r[1] and type(r[2]) == 'table' and r[2].crash then error(r[2]) end
+                return r[1], r[2]
             end
-            assert(result.ok)
+            crash = at
+            local function attempt(fn, ...)
+                local ok, result = real(fn, ...)
+                if not ok then
+                    assert(result.crash, result)
+                    result = fn(...)
+                end
+                assert(result.ok)
+            end
+            attempt(event, 'game.imported', 1)
+            while #jobs > 0 do attempt(run, table.remove(jobs, 1)) end
+            pcall = real
+            assert(crash == nil)
+            projection()
         end
-        attempt(event, 'game.imported', 1)
-        while #jobs > 0 do attempt(run, table.remove(jobs, 1)) end
-        pcall = real
-        assert(crash == nil)
-        projection()
-    end
-end)
+        PAGE_SIZE = 20
+    end)
+end
 
 test('broker failures report, keep the last projection and allow a fresh start', function()
     fill(PAGE_SIZE + 1)
@@ -668,7 +681,7 @@ test('broker failures report, keep the last projection and allow a fresh start',
         INVALIDATED_GEN = 0
         denied = method
         local result = rebuild_index()
-        assert(not result.ok and result.error == reason and files['flow.json'] == 'previous')
+        assert(not result.ok and result.code == reason and files['flow.json'] == 'previous')
         denied = nil
         jobs = {}
         assert(rebuild_index().ok)
@@ -684,14 +697,14 @@ test('a broker that ignores the cursor cannot publish duplicates', function()
     rebuild_index()
     local result = run(table.remove(jobs, 1))
     broker['games.query'] = orig_query
-    assert(result.error == 'unordered_page' and not files['flow.json'])
+    assert(result.code == 'unordered_page' and not files['flow.json'])
 end)
 
 test('actions, parameters and timestamps are validated', function()
-    assert(decode(action_invoke('{"action":"other"}')).error == 'unknown_action')
-    assert(decode(action_invoke('[')).error == 'invalid_params' and decode(job_run('7')).error == 'invalid_params')
-    assert(decode(action_invoke('[]')).error == 'invalid_params')
-    decode(action_invoke('{"action":"flow.rebuild_index","generated_at":"now\\""}'))
+    assert(decode(action_invoke('{"action_id":"other"}')).code == 'unknown_action')
+    assert(decode(action_invoke('[')).code == 'invalid_params' and decode(job_run('7')).code == 'invalid_params')
+    assert(decode(action_invoke('[]')).code == 'invalid_params')
+    decode(action_invoke('{"action_id":"flow.rebuild_index","generated_at":"now\\""}'))
     assert(decode(files['flow.json']).generated_at == '')
 end)
 
@@ -703,13 +716,27 @@ test('null fields count as absent', function()
     projection()
 end)
 
+test('every failure has a sentence of its own and the store its name', function()
+    for code, sentence in pairs(said) do
+        local reply = decode(failure(code))
+        assert(reply.code == code and reply.error == sentence and sentence:find('^%u') and not sentence:find('_'))
+    end
+    library = {game(1, {primary_source = 'epic-library'}), game(2, {primary_source = null, effective_playtime_s = null})}
+    rebuild_index()
+    local rows = decode(files['flow.json']).games
+    assert(rows[1].primary_source == 'Epic' and rows[2].primary_source == '' and rows[2].effective_playtime_s == 0)
+end)
+
 test('settings are declarative rows', function()
     fill(3)
     rebuild_index()
     local ui = decode(ui_resolve('{"slot":"settings.flow-exporter"}'))
     assert(ui.slot == 'settings.flow-exporter' and ui.component == 'metadata-rows')
-    assert(ui.payload.rows[2].value == 'ready' and ui.payload.rows[3].value == '3')
+    assert(ui.payload.rows[1].value == 'Al día' and ui.payload.rows[2].value == '27/12/2026' and ui.payload.rows[3].value == '3')
     assert(ui_resolve('{"slot":"settings.other"}') == 'null')
 end)
 
-print(passed .. ' tests passed')
+-- Plain Lua has io and no step limit, so it can run them all at once.
+if io then
+    for n in ipairs(tests) do run_test(n) end
+end
