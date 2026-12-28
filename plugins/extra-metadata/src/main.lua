@@ -242,7 +242,8 @@ end
 
 local function scan_page(page, job)
     local folders, wanted = load('folders'), {}
-    if not folders or folders.run ~= page.run then return {ok = true, superseded = true} end
+    if not folders then caddy.stop(said.not_queued) end
+    if folders.run ~= page.run then return {ok = true, superseded = true} end
     for guid in folders.list:gmatch('%S+') do wanted[guid] = true end
     local known, games, after, total = pcall(caddy.page, {after_id = page.after, limit = PAGE, fields = {'legacy_guid'},
         include_hidden = true, hide_secondary_duplicates = false})

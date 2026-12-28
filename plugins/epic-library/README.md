@@ -33,10 +33,6 @@ It looks for its own entry in `game.sources`. `game.badges` shows the store. `ga
 
 ## Tests
 
-Evaluate `src/main.lua` and `tests/test_epic_library.lua` as one Lua 5.1 chunk:
-
-```sh
-cat src/main.lua tests/test_epic_library.lua | lua5.1 -
-```
+From the root of the repository: `scripts/test.sh --plugins`. What all the stores share is `caddy.library` of the kit.
 
 See [LICENSE](LICENSE).

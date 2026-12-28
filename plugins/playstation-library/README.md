@@ -28,12 +28,10 @@ says so when the cover could not be brought.
 It is offered on PlayStation games once an account has been connected. `game.badges` shows the store, and
 `settings.playstation-library` the account, the last sync and how many games there are.
 
+The app does not ask it for a sync yet (`library.sync_requested` is not in the manifest), because it has nothing to bring until his account can be connected.
+
 ## Tests
 
-Evaluate `src/main.lua` and `tests/test_playstation_library.lua` as one Lua 5.1 chunk:
-
-```sh
-cat src/main.lua tests/test_playstation_library.lua | lua5.1 -
-```
+From the root of the repository: `scripts/test.sh --plugins`. What all the stores share is `caddy.library` of the kit.
 
 See [LICENSE](LICENSE).

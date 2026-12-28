@@ -180,4 +180,11 @@ test('the button for one game is only offered to a game that can have a folder',
     same(settings()[1].value, 'Nunca')
 end)
 
+test('a scan that cannot read how far it was stops and says so', function()
+    on_disk()
+    press('extra-metadata.scan_library')
+    refused['kv.get'] = 'failed'
+    fails(run_job(table.remove(queue, 1)), 'El repaso se quedó a medias, vuelve a intentarlo')
+end)
+
 finish_tests()

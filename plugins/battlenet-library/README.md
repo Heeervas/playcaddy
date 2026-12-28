@@ -31,12 +31,10 @@ It looks for its own entry in `game.sources`. `game.badges` shows the store. `ga
 
 `settings.battlenet-library` shows whether the account is connected, the last sync and how many games there are.
 
+The app does not ask it for a sync yet (`library.sync_requested` is not in the manifest), because it has nothing to bring: nothing is read from this PC yet, and the card says so.
+
 ## Tests
 
-Evaluate `src/main.lua` and `tests/test_battlenet_library.lua` as one Lua 5.1 chunk:
-
-```sh
-cat src/main.lua tests/test_battlenet_library.lua | lua5.1 -
-```
+From the root of the repository: `scripts/test.sh --plugins`. What all the stores share is `caddy.library` of the kit.
 
 See [LICENSE](LICENSE).

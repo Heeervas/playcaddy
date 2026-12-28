@@ -62,8 +62,32 @@ local function played_at(value)
     if zone == 'Z' or zone:match('^[+-]%d%d:%d%d$') then return value end
 end
 
--- Reading an answer costs steps for each byte, and one call has steps for about this many: some 200 games.
-local READABLE = 900000
+-- The pictures and descriptions of each game are most of an answer, and reading them would take the steps that the
+-- games need. So they are cut out before it is read, while the body is still text inside text; that is why this is not
+-- the `fetch` of the kit. Gives the body and its size once cut, up to `room`.
+local UNREAD = { '\\"concept\\"', '\\"media\\"', '\\"definedTrophies\\"', '\\"earnedTrophies\\"' }
+local function fetch(url, handle, room)
+    local ok, answer = pcall(host_call, 'http.request', caddy.encode({ url = url, auth_handle = handle, timeout_ms = 10000, max_response_bytes = 900000 }))
+    if not ok then return nil end
+    for _, name in ipairs(UNREAD) do
+        local out, at = {}, 1
+        while true do
+            local _, colon = answer:find(name, at, true)
+            local open, close
+            if colon then open, close = answer:find('^%s*:%s*%b{}', colon + 1) end
+            if not open then break end
+            out[#out + 1] = answer:sub(at, colon) .. ':null'
+            at = close + 1
+        end
+        out[#out + 1] = answer:sub(at)
+        answer = table.concat(out)
+    end
+    local reply = #answer <= room and caddy.decode(answer)
+    if is_object(reply) and reply.status_code == 200 then return caddy.decode(reply.body, KEEP), #answer end
+end
+
+-- A call has steps for about this many bytes: some 300 games.
+local READABLE = 230000
 
 -- One of the two lists, `whole` only when it has as many different games as PlayStation announced. `key` is the field
 -- of their id. A page without a new one, or another total than before, ends it: pages that move while they are read
@@ -72,7 +96,7 @@ local PAGE = 100
 local function all_pages(url, field, key, handle, room)
     local found, offset, first, seen, unreadable = { items = {}, room = room }, 0, nil, {}, 0
     while true do
-        local page, size = library.fetch(url .. '?limit=' .. PAGE .. '&offset=' .. offset, handle, KEEP, room)
+        local page, size = fetch(url .. '?limit=' .. PAGE .. '&offset=' .. offset, handle, room)
         if not is_object(page) then return found end
         room = math.max(room - size, 1)
         found.room = room
