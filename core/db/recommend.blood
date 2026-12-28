@@ -33,7 +33,7 @@ pub struct RecommendSnapshot {
 }
 
 @derive(Copy, Eq)
-pub enum RecommendStatus { Other, Planned, Finished, Abandoned }
+pub enum RecommendStatus { Other, Planned, Played, Finished, Abandoned }
 
 pub fn RecommendGame.status(g: RecommendGame) -> RecommendStatus {
     if g.completion_status.is_empty() { return .Other }
@@ -41,6 +41,7 @@ pub fn RecommendGame.status(g: RecommendGame) -> RecommendStatus {
     if finished_state(name) { return .Finished }
     match name {
         "completado" | "terminado" | "finalizado" | "rushed" | "finished" => .Finished,
+        "played" | "jugado" | "playing" | "jugando" | "en curso" => .Played,
         "abandoned" | "abandonado" | "dropped" | "not my type" => .Abandoned,
         "plan to play" | "plan para jugar" | "pendiente" => .Planned,
         _ => .Other,
@@ -52,25 +53,67 @@ pub fn load_recommend_snapshot(mut db: Database) -> RecommendSnapshot needs { st
     let today = std.time.wall_ns() / 86_400_000_000_000
     db.in_or_new_transaction({ mut tx: Database =>
         let snapshot = RecommendSnapshot { today }
-        let copies = db_query(mut tx, "SELECT game_id FROM duplicate_members WHERE is_primary = 0", "secondary games")?
-        let secondary: Set<i64> = []
-        for row in copies.rows { let _ = secondary.insert(col_i64(row, 0)) }
         let rows = db_query(mut tx, """
             SELECT g.id, g.is_installed, g.is_favorite, $PLAYTIME, h.main_story_s,
-                   g.user_score, g.critic_score, g.community_score, g.last_activity, g.release_date, g.name
-            FROM games g $PLAYTIME_JOINS LEFT JOIN hltb h ON h.game_id = g.id WHERE g.is_hidden = 0
+                   g.user_score, g.critic_score, g.community_score, g.last_activity, g.release_date, g.name, g.is_hidden
+            FROM games g $PLAYTIME_JOINS LEFT JOIN hltb h ON h.game_id = g.id
+            WHERE g.is_hidden = 0 OR g.id IN (SELECT game_id FROM duplicate_members)
             """, "recommendation games")?
         for r in rows.rows {
             let id = col_i64(r, 0)
             snapshot.games.insert(id, RecommendGame {
-                game_id: id, name: col_str(r, 10), secondary: secondary.contains(id), is_installed: col_bool(r, 1), is_favorite: col_bool(r, 2),
+                game_id: id, name: col_str(r, 10), is_hidden: col_bool(r, 11), is_installed: col_bool(r, 1), is_favorite: col_bool(r, 2),
                 effective_playtime_s: col_i64(r, 3), hltb_main_s: col_i64(r, 4), user_score: col_opt_i64(r, 5),
                 critic_score: col_opt_i64(r, 6), community_score: col_opt_i64(r, 7), last_activity: col_str(r, 8), release_date: col_str(r, 9),
             })
         }
         read_recommend_terms(mut tx, mut snapshot)?
+        merge_recommend_copies(mut tx, mut snapshot)?
         snapshot
     })?
+}
+
+/// Fold after resolving each copy's own status and distinct terms. Keep the
+/// primary's identity, visibility and installation state as the launch target.
+priv fn merge_recommend_copies(mut db: Database, mut snapshot: RecommendSnapshot) needs { std.sys.Fs } fails { DbError } {
+    let copies = db_query(mut db, """
+        SELECT group_id, game_id, is_primary FROM duplicate_members
+        ORDER BY group_id, is_primary DESC, game_id
+        """, "recommendation copies")?
+    let primary: Option<(i64, u64)> = .None
+    for row in copies.rows {
+        let group = col_i64(row, 0)
+        let .Some(at) = snapshot.games.index_of_opt(col_i64(row, 1)) else { continue }
+        if col_bool(row, 2) {
+            primary = .Some((group, at))
+            continue
+        }
+        // A repeated membership must not contribute the same hours twice.
+        if snapshot.games.values_view()[at].secondary { continue }
+        snapshot.games.with_value_mut(at, { mut g => g.secondary = true })
+        let .Some((owner, target)) = primary else { continue }
+        if owner != group { continue }
+        let copy = snapshot.games.values_view()[at].clone()
+        snapshot.games.with_value_mut(target, { mut g => merge_history(mut g, copy) })
+    }
+}
+
+priv fn status_priority(status: RecommendStatus) -> u64 {
+    match status { .Finished => 4, .Played => 3, .Abandoned => 2, .Planned => 1, .Other => 0 }
+}
+
+priv fn merge_history(mut g: RecommendGame, copy: RecommendGame) {
+    g.effective_playtime_s += std.num.min(copy.effective_playtime_s, std.i64.MAX - g.effective_playtime_s)
+    if copy.last_activity > g.last_activity { g.last_activity = copy.last_activity.clone() }
+    if copy.is_favorite { g.is_favorite = true }
+    if status_priority(copy.status()) > status_priority(g.status()) {
+        g.completion_status = copy.completion_status.clone()
+    }
+    if copy.user_score is .Some(score) && score > (g.user_score ?? -1) { g.user_score = .Some(score) }
+    if g.hltb_main_s <= 0 && copy.hltb_main_s > 0 { g.hltb_main_s = copy.hltb_main_s }
+    for i in copy.terms {
+        if !g.terms.contains(i) { g.terms.push(i) }
+    }
 }
 
 /// Separate scans avoid a join and a sort over every link. Different imported

@@ -22,6 +22,7 @@ Coordinators copy the applicable rules into every worker brief; builders check t
   - **SP-04 Compose orthogonal filters instead of overloading one mutually exclusive index:** base views/presets (`Todos`, `Instalados`, `Favoritos`, `Recientes`, `Listas`, saved presets) and transient store badges (`Steam`, `Xbox`, `GOG`…) are separate state axes (`BaseView AND StoreBadge`). Clicking a store badge narrows the active view; switching base view resets the transient badge.
   - **SP-05 Never collapse distinct DB fields in UI projections:** when SQLite already holds multiple user-relevant fields (`critic_score`, `community_score`, `user_score`), project all of them into view structs instead of silently dropping two and hardcoding a single fallback.
   - **SP-12 Never act on renumbered keys or unloaded data:** "not read yet" is not "read and empty", and a key that a write renumbers is stale from the moment the write is sent, not from its answer.
+  - **SP-14 Count games, not store copies:** merge duplicate history before filtering the recommendation pool. A hidden copy can hold the only playtime or completion record.
 - **D. Plugin runtime, defaults & write boundaries**
   - **SP-07 Activation policy must match user intent and separate local discovery from cloud auth:** never leave all migrated/local plugins silently disabled behind an empty `[]` default; persist a versioned, reversible first-run activation policy in SQLite that never overwrites explicit user toggles, and never block local installed-game scanning when cloud API keys/login are missing.
   - **SP-08 Enforce write-scope guards at the host boundary, not only inside Lua helpers:** `ImagesOnly`, `MissingOnly`, and manual-edit protection must be enforced in Core (`core/app/runner.blood` + transactional guards in `core/db/plugin_writes.blood`), because plugin calls can bypass helper wrappers.
@@ -86,3 +87,7 @@ Coordinators copy the applicable rules into every worker brief; builders check t
 - **Bad pattern:** the big screen took missing `Details` for "one way to start" and skipped the chooser. Open menus kept action ordinals while a save was reordering them, so a press could start another program.
 - **Trap:** `drawer.keeping` counts drafts put aside, not saves. It is answered before the save and never covers saves from the context menu.
 - **Fix (`19a16d8`):** ask `actions_current()` first; hold a start in `launching` until the game's details arrive; count unanswered saves per game in `drawer.saving`; close open choices in `actions_replaced()`.
+
+### SP-14 · A game recommended because you enjoyed another copy of itself
+- **Bad pattern:** filtering hidden games at load time lost progress, while excluding visible secondaries only at ranking time still let them inflate trait counts and supply explanations.
+- **Fix (PR-17A+, [`merge_recommend_copies`](../core/db/recommend.blood)):** fold history and distinct traits into the launchable primary. Use that same identity for taste, document frequency, candidate selection and anchor exclusion.

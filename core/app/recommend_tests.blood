@@ -20,6 +20,8 @@ test "pr17a: presets, dismissals and bounded settings survive JSON" {
     assert decode_playnext_weights("{").developer_weight == 15.0
     let future = decode_playnext_weights(r#"{"length_pref":"unknown","snoozed_ids":[8],"only_installed":true}"#)
     assert future.length_pref == .Any && future.only_installed && future.feedback[0].game_id == 8
+    let mixed = decode_playnext_weights(r#"{"feedback":[{"game_id":7,"kind":"NotTonight","until_day":20090},{"game_id":9,"kind":"Future"},{"game_id":42,"kind":"NotForMe"}]}"#)
+    assert decode_playnext_weights(encode_playnext_weights(mixed)).feedback == normal.feedback
 }
 
 @tag("db_native")
@@ -64,6 +66,47 @@ test "pr17a: file WAL batch joins, distinct terms, effective time and setting pe
         assert s.games.get(90)?.terms.is_empty() && s.games.get(90)?.critic_score.is_none()
         let picks = playnext(s, w)
         assert picks.len() == 1 && picks[0].game_id == 3 && picks[0].breakdown.plan_to_play == 14.0
+    }
+}
+
+@tag("db_native")
+test "pr17a: hidden Epic finish and visible secondary count once under Steam, never as their own anchor" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("copies")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("library.db")?
+        {
+            let db = playcaddy.db.Database.open_file(path)?
+            playcaddy.db.Database.close(move db)
+        }
+        {
+            let raw = bsqlite.Database.open_rw_trusted(path)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("INSERT INTO games(id,name,is_hidden,is_favorite,imported_playtime_s,user_score,last_activity) VALUES(1,'Epic',1,1,2400,90,'2025-01-02'),(2,'Steam',0,0,0,NULL,NULL),(3,'Other',0,0,1500,80,'2024-12-01')")?
+            let _ = raw.exec("INSERT INTO games(id,name) VALUES(4,'Planned'),(5,'Played')")?
+            let _ = raw.exec("INSERT INTO duplicate_groups VALUES(5,'same','2025-01-01'),(6,'another','2025-01-01')")?
+            let _ = raw.exec("INSERT INTO duplicate_members VALUES(5,1,0),(5,2,1),(5,3,0),(6,4,1),(6,5,0)")?
+            let _ = raw.exec("INSERT INTO hltb(game_id,main_story_s) VALUES(1,7200)")?
+            let _ = raw.exec("INSERT INTO terms(id,kind,name) VALUES(1,'completion_status','Completed'),(2,'completion_status','Abandoned'),(3,'genre','RPG'),(4,'tag','Cozy')")?
+            let _ = raw.exec("INSERT INTO game_terms VALUES(1,1,'completion_status',0,'x'),(3,2,'completion_status',0,'x'),(1,4,'tag',0,'x'),(2,3,'genre',0,'x'),(3,3,'genre',0,'x')")?
+            let _ = raw.exec("INSERT INTO terms(id,kind,name) VALUES(5,'completion_status','Plan to Play'),(6,'completion_status','Jugado')")?
+            let _ = raw.exec("INSERT INTO game_terms VALUES(4,5,'completion_status',0,'x'),(5,6,'completion_status',0,'x')")?
+        }
+        let db = playcaddy.db.Database.open_ready(path)?
+        defer playcaddy.db.Database.close(move db)
+        let s = playcaddy.db.load_recommend_snapshot(mut db)?
+        let open = playnext(s, PlayNextWeights {})
+        assert ids_of(open) == [4] && open[0].breakdown.unplayed == 0.0 && open[0].breakdown.plan_to_play == 0.0
+        let g = s.games.get(2)?
+        assert g.status() == .Finished && g.is_favorite && g.user_score == .Some(90)
+        assert g.effective_playtime_s == 3900 && g.hltb_main_s == 7200 && g.last_activity == "2025-01-02"
+        let w = PlayNextWeights { include_completed: true }
+        let profile = taste_profile(s, w, s.today, [])
+        assert g.terms.len() == 2 && profile.terms[0].df == 1 && profile.terms[1].df == 1
+        assert (profile.terms[0].scale * 2.0 - std.f64.ln(2.0)).abs() < 0.00001
+        let picks = playnext(s, w)
+        assert ids_of(picks) == [2, 4] && picks[0].breakdown.unplayed == 0.0
+        assert !picks[0].reasons.contains("Sin empezar") && !picks[0].reasons.any({ r => r.starts_with("Porque disfrutaste") })
     }
 }
 
@@ -411,6 +454,26 @@ test "pr17a: contextual energy is neutral when unknown, signed for Unwind and mu
     }
 }
 
+test "pr17a: decorated Spanish, Steam and IGDB labels feed moods and Avoid previews and filters" {
+    let s = library_of([], [trait_name(.Genre, " 🤠 Adventure"), trait_name(.Genre, "Acción"), trait_name(.Genre, "Role-playing (RPG)"),
+        trait_name(.Feature, "Multi-player"), trait_name(.Feature, "Online PvP"), trait_name(.Feature, "Un jugador"),
+        trait_name(.Tag, "Historia rica"), trait_name(.Tag, "⚠️ DIFÍCIL"), trait_name(.Tag, "Mundo abierto"), trait_name(.Feature, "Online Co-op")])
+    for i in 0u64..s.terms.len() {
+        let id = i.to_i64() + 1
+        s.games.insert(id, playcaddy.db.RecommendGame { game_id: id, terms: [i] })
+    }
+    let w = PlayNextWeights { mood: .Immerse }
+    let ranked = playnext(s, w)
+    assert ids_of(ranked)[..3] == [1, 3, 7] && ranked[2].breakdown.energy > 0.0
+    assert cues(s.terms[1]) & ACTION != 0 && cues(s.terms[4]) & SOCIAL != 0
+    let calm = playnext(s, PlayNextWeights { mood: .Unwind })
+    assert calm[8].game_id == 5 && calm[9].game_id == 8 && calm[8].breakdown.energy < 0.0
+    let session = start_choose_session(s, w)
+    assert preview(session.next_question) == [8, 9, 9, 7, 10]
+    assert apply_choose_answer(mut session, s, .Competitive)
+    assert session.candidates == [1, 2, 3, 6, 7, 8, 9]
+}
+
 test "pr17a: a dominant genre cannot bury four contrasting roles beyond the usual shortlist" {
     let s = library_of([
         playcaddy.db.RecommendGame { game_id: 101, terms: [1, 6], critic_score: .Some(94), is_installed: true, hltb_main_s: 7200 },
@@ -460,6 +523,14 @@ test "pr17a: rare shared trait names its strongest anchor, never the pick itself
     }
 }
 
+test "pr17a: a wishlist favorite can inform taste but cannot be named as enjoyed" {
+    let s = library_of([playcaddy.db.RecommendGame { game_id: 1, name: "Deseado", terms: [0], is_favorite: true },
+        playcaddy.db.RecommendGame { game_id: 2, terms: [0] }], [trait_name(.Genre, "Adventure")])
+    let picks = playnext(s, PlayNextWeights {})
+    assert picks[0].game_id == 2 && picks[0].reasons.contains("Afinidad con Adventure")
+    assert !picks[0].reasons.contains("Porque disfrutaste de Deseado")
+}
+
 test "pr17a: setup time, short completion, explicit dislike and inactivity have distinct confidence" {
     let g = playcaddy.db.RecommendGame { game_id: 1, effective_playtime_s: 1200, hltb_main_s: 54_000, last_activity: "2024-11-17" }
     assert taste_signal(g, 20_089, 12.0) == 0.0
@@ -497,7 +568,12 @@ test "pr17a: expiry is exclusive, temporary rejections never train, NotForMe rev
     w.dismiss(1, .NotTonight, s.today)
     let tonight = playnext(s, w)
     assert ids_of(tonight) == [2] && tonight[0].score == before[1].score
-    assert recommend_shelf(s, w, .Any, "2025-01-02").hero is .Some(p) && p.game_id == 1
+    let tomorrow = "2025-01-02"
+    assert recommend_shelf(s, w, .Any, tomorrow).hero is .Some(p) && p.game_id == 1
+    assert ids_of(playnext(s, w, 12, tomorrow)) == [1, 2]
+    let session = start_choose_session(s, w, tomorrow)
+    assert session.candidates == [1, 2] && ids_of(choose_finalists(session, s, w)) == [1, 2]
+    assert choose_duel(session, s, w) is .Some(duel) && duel.state() == .Final
     w.dismiss(1, .Snooze14d, s.today)
     assert w.feedback.len() == 1 && start_choose_session(s, w).candidates == [2]
     assert recommend_shelf(s, w, .Any, "2025-01-14").hero is .Some(p) && p.game_id == 2 && p.score == before[1].score
