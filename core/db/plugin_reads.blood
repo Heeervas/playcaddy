@@ -78,10 +78,20 @@ priv const TERM_FIELDS: [(str, str); 11] = [("genre", "genres"), ("developer", "
 /// The games of one page as JSON fragments for each game, from one ordered read of a table.
 priv struct PageParts { sources: Map<i64, Vec<GameSource>>, terms: Map<i64, Map<str, Vec<str>>>, media: Map<i64, Vec<str>>, lists: Map<i64, Vec<str>> }
 
-/// Pages run in id order, so everything about them is between the first and the last id.
-priv fn page_parts(mut db: Database, q: GameQuery, first: i64, last: i64) -> PageParts needs { std.sys.Fs } fails { DbError } {
-    let span: Vec<bsqlite.OwnedVal> = [val_i64(first), val_i64(last)]
+/// What belongs to these games, which come in id order. A long page is read from its first id to its last. A few games are read
+/// one by one: they may be far apart, and what is between them can be the whole library.
+priv fn page_parts(mut db: Database, q: GameQuery, ids: Vec<i64>) -> PageParts needs { std.sys.Fs } fails { DbError } {
     let parts = PageParts { sources: Map.new(), terms: Map.new(), media: Map.new(), lists: Map.new() }
+    if ids.len() > 100 {
+        add_parts(mut db, q, ids[0], ids[ids.len() - 1], mut parts)?
+    } else {
+        for id in ids { add_parts(mut db, q, id, id, mut parts)? }
+    }
+    parts
+}
+
+priv fn add_parts(mut db: Database, q: GameQuery, first: i64, last: i64, mut parts: PageParts) needs { std.sys.Fs } fails { DbError } {
+    let span: Vec<bsqlite.OwnedVal> = [val_i64(first), val_i64(last)]
     let sources = db_query_params(mut db, "SELECT game_id, plugin_id, store_game_id, origin FROM game_sources WHERE game_id BETWEEN ? AND ? ORDER BY game_id, plugin_id, store_game_id",
         span, "page sources")?
     for r in sources.rows {
@@ -123,13 +133,11 @@ priv fn page_parts(mut db: Database, q: GameQuery, first: i64, last: i64) -> Pag
             parts.media.with_value_mut(i, { mut list => list.push(one.finish()) })
         }
     }
-    if q.wants("lists") { parts.lists = list_places(mut db, span)? }
-    parts
+    if q.wants("lists") { add_lists(mut db, span, mut parts)? }
 }
 
 /// Where each game is in the lists that came from Playnite's Listicles. The plugin of that name goes on with them.
-priv fn list_places(mut db: Database, span: Vec<bsqlite.OwnedVal>) -> Map<i64, Vec<str>> needs { std.sys.Fs } fails { DbError } {
-    let out: Map<i64, Vec<str>> = Map.new()
+priv fn add_lists(mut db: Database, span: Vec<bsqlite.OwnedVal>, mut parts: PageParts) needs { std.sys.Fs } fails { DbError } {
     let rows = db_query_params(mut db, """
         SELECT i.game_id, c.name, i.ordinal FROM collection_items i JOIN collections c ON c.id = i.collection_id
         WHERE c.kind = 'listicle' AND i.game_id BETWEEN ? AND ? ORDER BY i.game_id, c.name, c.id, i.ordinal
@@ -138,10 +146,9 @@ priv fn list_places(mut db: Database, span: Vec<bsqlite.OwnedVal>) -> Map<i64, V
         let one = RowText {}
         one.string("name", col_str(r, 1))
         one.number("place", .Some(col_i64(r, 2) + 1))
-        let i = out.ensure(col_i64(r, 0), [])
-        out.with_value_mut(i, { mut list => list.push(one.finish()) })
+        let i = parts.lists.ensure(col_i64(r, 0), [])
+        parts.lists.with_value_mut(i, { mut list => list.push(one.finish()) })
     }
-    out
 }
 
 /// One source for each store. A game may be filed under Playnite's id and the library plugin's: the plugin's wins.
@@ -207,7 +214,11 @@ pub fn query_games(mut db: Database, q: GameQuery) -> str needs { std.sys.Fs } f
         // What Playnite called the same product in Xbox's cloud library.
         params.push(val_text("XCloudGame__${q.product_id}"))
     }
-    if q.in_lists { wanted = "$wanted AND g.id IN (SELECT i.game_id FROM collection_items i JOIN collections c ON c.id = i.collection_id WHERE c.kind = 'listicle')" }
+    if q.in_lists {
+        // Read first, because inside the filter it would be asked again for every game.
+        let listed = db_query(mut db, "SELECT DISTINCT i.game_id FROM collection_items i JOIN collections c ON c.id = i.collection_id WHERE c.kind = 'listicle' AND i.game_id IS NOT NULL", "listed games")?
+        wanted = "$wanted AND g.id IN (${std.text.join(["${col_i64(r, 0)}" for r in listed.rows], ",")})"
+    }
     let filter = "(? OR g.is_hidden = 0) AND (? OR NOT EXISTS (SELECT 1 FROM duplicate_members d WHERE d.game_id = g.id AND d.is_primary = 0)) AND $wanted"
     let counted = db_query_params(mut db, "SELECT COUNT(*), COALESCE(MAX(g.id), 0) FROM games g WHERE $filter", params, "count games")?
     let .Some(count) = counted.get(0) else { fail .NotFound { entity: "game count" } }
@@ -224,7 +235,7 @@ pub fn query_games(mut db: Database, q: GameQuery) -> str needs { std.sys.Fs } f
     let out = "{\"games\":["
     let sent: u64 = 0
     if !rows.is_empty() {
-        let parts = page_parts(mut db, q, col_i64(rows.rows[0], 0), col_i64(rows.rows[rows.len() - 1], 0))?
+        let parts = page_parts(mut db, q, [col_i64(r, 0) for r in rows.rows])?
         for r in rows.rows {
             if q.limit > 0 && sent == q.limit.to_u64() { break }
             let row = game_row(q, r, parts)
@@ -299,15 +310,18 @@ priv fn copies_of(mut db: Database, game_id: i64) -> (Vec<i64>, Option<i64>) nee
 @derive(std.Json)
 priv struct SessionMonth { game_id: i64, year: i64, month: i64, duration_s: i64 }
 
-/// `sessions.query {year}`: what he played each month of a year, game by game, from both histories.
+/// `sessions.query {year}`: what he played each month of a year, game by game, from both histories. Without a year, of all of them.
 pub fn query_sessions(mut db: Database, params: str) -> str needs { std.sys.Fs } fails { DbError } {
     let c = std.json.Cursor.new(params)
-    let .Some(year) = whole(number_of(c, ["year"]), 9999) else { fail .InvalidArgument { detail: "a year is needed" } }
+    let year = whole(number_of(c, ["year"]), 9999)
+    if year.is_none() && params.trim() != "{}" { fail .InvalidArgument { detail: "a year is needed, or nothing" } }
+    let of_year = if year.is_some() { "WHERE substr(started_at, 1, 4) = ?" } else { "" }
+    let wanted: Vec<bsqlite.OwnedVal> = if year is .Some(y) { [val_text("$y")] } else { [] }
     let rows = db_query_params(mut db, """
-        SELECT game_id, CAST(substr(started_at, 6, 2) AS INTEGER) AS month, SUM(duration_s) FROM sessions
-        WHERE substr(started_at, 1, 4) = ? GROUP BY game_id, month HAVING month BETWEEN 1 AND 12 ORDER BY game_id, month
-        """, [val_text("$year")], "sessions by month")?
-    let months = [SessionMonth { game_id: col_i64(r, 0), year, month: col_i64(r, 1), duration_s: col_i64(r, 2) } for r in rows.rows]
+        SELECT game_id, CAST(substr(started_at, 1, 4) AS INTEGER) AS year, CAST(substr(started_at, 6, 2) AS INTEGER) AS month, SUM(duration_s)
+        FROM sessions $of_year GROUP BY game_id, year, month HAVING month BETWEEN 1 AND 12 ORDER BY game_id, year, month
+        """, wanted, "sessions by month")?
+    let months = [SessionMonth { game_id: col_i64(r, 0), year: col_i64(r, 1), month: col_i64(r, 2), duration_s: col_i64(r, 3) } for r in rows.rows]
     "{\"sessions\":${std.json.encode(months)},\"has_more\":false}"
 }
 

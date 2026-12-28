@@ -3,21 +3,29 @@ local function start()
     library({ id = 7, name = 'Faro' })
 end
 
-test('he says how a game is for him and takes a part of it back', function()
+local function ticked()
+    local found = {}
+    for _, action in ipairs(view('game.context_actions').payload.actions) do
+        assert(type(action.on) == 'boolean', 'the menu stays open only for an option that is on or off')
+        found[#found + 1] = action.on and action.label or nil
+    end
+    return table.concat(found, ', ')
+end
+
+test('he says how a game is for him in its menu and takes a part of it back', function()
     start()
     same(view('details.details'), nil)
-    same(view('details.notes'), nil, 'no buttons until he asks for them')
-    same(press('mindgame.open').message, 'Elige cómo es Faro para ti al final de su página')
+    same(#view('game.context_actions').payload.actions, 8)
+    same(ticked(), '')
     same(press('mindgame.mood.2').message, 'Faro es relajante')
     press('mindgame.mood.6')
     same(view('details.details').payload.rows, { { label = 'Para ti es', value = 'Relajante, Nostálgico' }, { label = 'Apuntado el', value = '1/1/2026' } })
-    same(view('details.notes').payload.actions[2], { id = 'mindgame.mood.2', label = 'Quitar «Relajante»' })
+    same(ticked(), 'Relajante, Nostálgico')
     same(press('mindgame.mood.2').message, 'Faro ya no es relajante')
     same(view('details.details').payload.rows[1].value, 'Nostálgico')
-    press('mindgame.mood.done')
-    same(view('details.notes'), nil)
     press('mindgame.mood.6')
     same(view('details.details'), nil)
+    same(ticked(), '')
 end)
 
 test('nothing is lost when it cannot be read, and an unknown button does nothing', function()

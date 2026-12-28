@@ -2,7 +2,7 @@
 caddy.service('Listicles')
 
 local SHOWN = 10 -- games of each list in the settings
-local NAMED = 20 -- new lists, because each one is a button in the menu of every game
+local NAMED = 20 -- new lists, because each one is an option in the menu of every game
 
 local settings = {}
 function initialize(raw)
@@ -10,7 +10,7 @@ function initialize(raw)
 end
 
 local function key(name)
-    return caddy.unaccent(name):lower()
+    return caddy.unaccent(caddy.plain(name)):lower()
 end
 
 local function is_named(list, lists)
@@ -81,22 +81,19 @@ end
 
 -- Each takes the numbers of a list, the game and its place in it, and says what it did.
 local CHANGES = {
-    add = function(ids, game, place)
-        if not place then
-            ids[#ids + 1] = game.id
-        end
-        return 'está en'
-    end,
-    remove = function(ids, _, place)
+    list = function(ids, game, place)
         if place then
             table.remove(ids, place)
+            return 'ya no está en'
         end
-        return 'ya no está en'
+        ids[#ids + 1] = game.id
+        return 'está en'
     end,
     up = function(ids, _, place)
-        if place and place > 1 then
-            ids[place - 1], ids[place] = ids[place], ids[place - 1]
+        if not place or place == 1 then
+            return place and 'ya es el primero de' or 'no está en'
         end
+        ids[place - 1], ids[place] = ids[place], ids[place - 1]
         return 'ha subido en'
     end,
 }
@@ -106,7 +103,7 @@ function action_invoke(raw)
         local game = caddy.game(request)
         local change, name = request.action_id:match('^listicles%.(%a+)%.(.+)$')
         local lists, kept = all_lists()
-        local list = change and lists[is_named({ name = name }, lists) or 0]
+        local list = CHANGES[change] and lists[is_named({ name = name }, lists) or 0]
         if not list then
             caddy.stop('esa lista ya no está; abre otra vez el menú del juego')
         end
@@ -117,21 +114,18 @@ function action_invoke(raw)
     end)
 end
 
+-- The lists always in the same lines, so that nothing moves under the pointer when he presses one.
 local function menu(game)
-    local actions = {}
+    local actions, up = {}, {}
     for _, list in ipairs((all_lists())) do
-        local place = place_of(game, list)
-        local function offer(change, label)
-            actions[#actions + 1] = { id = 'listicles.' .. change .. '.' .. list.name, label = label .. ' «' .. list.name .. '»' }
-        end
-        if place then
-            offer('remove', 'Quitar de')
-        else
-            offer('add', 'Añadir a')
-        end
+        local place, name = place_of(game, list), caddy.plain(list.name)
+        actions[#actions + 1] = { id = 'listicles.list.' .. name, label = 'Lista «' .. name .. '»', on = place ~= nil }
         if place and place > 1 then
-            offer('up', 'Subir un puesto en')
+            up[#up + 1] = { id = 'listicles.up.' .. name, label = 'Subir un puesto en «' .. name .. '»' }
         end
+    end
+    for _, action in ipairs(up) do
+        actions[#actions + 1] = action
     end
     return #actions > 0 and 'actions' or nil, { actions = actions }
 end
@@ -141,7 +135,7 @@ local function on_page(game)
     for _, list in ipairs((all_lists())) do
         local place = place_of(game, list)
         if place then
-            items[#items + 1] = { title = list.name, subtitle = 'Puesto ' .. place .. ' de ' .. #list.ids }
+            items[#items + 1] = { title = caddy.plain(list.name), subtitle = 'Puesto ' .. place .. ' de ' .. #list.ids }
         end
     end
     return #items > 0 and 'list' or nil, { items = items }
@@ -157,11 +151,11 @@ local function card()
         local games, names = caddy.games(first, { include_hidden = true, fields = { 'name' } }), {}
         for _, id in ipairs(first) do
             if games[id] then
-                names[#names + 1] = #names + 1 .. '. ' .. games[id].name
+                names[#names + 1] = #names + 1 .. '. ' .. caddy.plain(games[id].name)
             end
         end
         local rest = #list.ids - #first
-        items[i] = { title = list.name, subtitle = #names == 0 and 'Vacía: añádele juegos desde su menú'
+        items[i] = { title = caddy.plain(list.name), subtitle = #names == 0 and 'Vacía: añádele juegos desde su menú'
             or table.concat(names, ', ') .. (rest > 0 and ' y ' .. rest .. ' más' or '') }
     end
     if #items == 0 then

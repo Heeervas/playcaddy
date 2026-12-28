@@ -3,10 +3,14 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+import main as ludusavi
+
 GAME = {"id": 7, "name": '--gui & echo "one"', "sources": [{"plugin_id": "steam-library", "store_game_id": "42"}]}
 NOW = 1767225600  # 1 January 2026
 # Answers as docs/schema/general-output.yaml of Ludusavi says, and records what it was asked.
@@ -90,6 +94,11 @@ class Worker(unittest.TestCase):
                                "large": failed, "empty": "Ludusavi no ha encontrado partidas guardadas de empty"}.items():
             self.assertEqual(self.press(name=name), {"ok": False, "error": sentence})
         self.assertFalse(self.cache)
+
+    def test_a_program_that_never_ends_is_ended(self):
+        started = time.monotonic()
+        self.assertIsNone(ludusavi.run_cli([sys.executable, "-c", "import time; time.sleep(30)"], 0.3))
+        self.assertLess(time.monotonic() - started, 10)
 
     def test_a_copy_that_cannot_be_written_down_is_still_a_copy(self):
         self.deny = "kv.set"

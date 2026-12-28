@@ -71,7 +71,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer" | "twitch"
 | Method | Answer |
 | --- | --- |
 | `games.query` | `{"games":[...],"has_more","total","revision"}`, in `id` order. Asks: `game_id`, `game_ids`, `store_game_id`, `after_id`, `offset`, `limit`, `fields`, `include_hidden`, `hide_secondary_duplicates`, `include_duplicates`, `include_media`, `include_links`, `in_lists`. A page ends early, with `has_more`, before it passes 900 KB. A row leaves out what is unknown. `sources` lists each store once, under the library plugin's own id; `source_names` has the words Playnite used for it, such as `Xbox Game Pass`. `lists` has the lists that came from Playnite's Listicles with this game in them, `[{"name","place"}]`; with `in_lists` only the games that are in one. |
-| `sessions.query` `{"year"}` | `{"sessions":[{"game_id","year","month","duration_s"}],"has_more":false}` |
+| `sessions.query` `{"year"}` | `{"sessions":[{"game_id","year","month","duration_s"}],"has_more":false}`. Without `year`, those of every year. |
 | `kv.get` | `{"value":...}`, `null` when nothing is stored |
 | Every write | `{"ok":true,"accepted":true}`, only after its commit. `games.propose` adds `game_id`, or `game_ids` for a list. `kv.set` adds `stored`. A `null` value deletes the key. |
 | `achievements.upsert` | Nothing he has is lost. One that is unlocked stays unlocked, with the `unlocked_at` it had; a date only fills a gap. A field that is absent, `null` or empty keeps the stored value (`name`, `description`, `unlocked_icon`, `locked_icon`, `hidden`, `rarity_percent`), and so does an achievement that the list leaves out. |

@@ -22,9 +22,9 @@ end
 
 local function start()
     games({
-        { id = 1, name = 'Faro', genres = names('🤠 Aventura', 'Puzle'), developers = names('Eidos Montréal'), publishers = names('N+') },
-        { id = 2, name = 'Mar', genres = names('Aventura', '🤠 Aventura'), developers = names('Eidos-Montreal'), publishers = names('N++') },
-        { id = 3, name = 'Isla', genres = names('🤠 Aventura'), publishers = names('Eidos Montréal'), is_hidden = true },
+        { id = 1, name = 'Faro', genres = names('🏰 Aventura', 'Puzle'), developers = names('Estudio Ánfora'), publishers = names('N+') },
+        { id = 2, name = 'Mar', genres = names('Aventura', '🏰 Aventura'), developers = names('Estudio-Anfora'), publishers = names('N++') },
+        { id = 3, name = 'Isla', genres = names('🏰 Aventura'), publishers = names('Estudio Ánfora'), is_hidden = true },
         { id = 4, name = 'Cala', genres = names('Aventura') },
     }, 3)
     proposals = 0
@@ -45,21 +45,21 @@ test('it finds the names, joins the pair he presses and looks again', function()
     local offered = buttons()
     same(#offered, 4)
     same(offered[1].label, 'Juntar los 2 de una vez')
-    same(offered[2].label, '«Aventura» pasa a ser «🤠 Aventura» en 2 juegos')
-    same(offered[3].label, '«Eidos-Montreal» pasa a ser «Eidos Montréal» en 1 juego')
+    same(offered[2].label, '«Aventura» pasa a ser «🏰 Aventura» en 2 juegos')
+    same(offered[3].label, '«Estudio-Anfora» pasa a ser «Estudio Ánfora» en 1 juego')
     same(press(offered[2].id).message, 'Nombres juntados en 2 juegos')
-    same(shelf[2].genres, { '🤠 Aventura' })
-    same(shelf[2].developers, { 'Eidos-Montreal' }, 'only the pair he pressed')
+    same(shelf[2].genres, { '🏰 Aventura' })
+    same(shelf[2].developers, { 'Estudio-Anfora' }, 'only the pair he pressed')
     run_queue()
     same(#buttons(), 2)
-    fails(press(offered[3].id), 'la lista de nombres ha cambiado; abre otra vez los ajustes de este complemento')
+    fails(press(offered[3].id), 'la lista de nombres ha cambiado; abre otra vez los ajustes de este plugin')
 end)
 
 test('all at once, and what he wrote stays', function()
     start()
     shelf[4].by_hand = true
     same(press(buttons()[1].id).message, 'Nombres juntados en 1 juego; en 1 juego se quedan como los escribiste tú')
-    same(shelf[2].developers, { 'Eidos Montréal' })
+    same(shelf[2].developers, { 'Estudio Ánfora' })
     same(shelf[4].genres, { 'Aventura' })
     same(proposals, 1)
 end)

@@ -1,7 +1,7 @@
 # MindGame
 
 How each game is for him: fun, relaxing, exciting, tense, sad, nostalgic, frustrating or boring, and more than one if he wants.
-`mindgame.open`, in the menu of a game, puts a button for each at the end of its page until he says that he is done. The page
+The menu of a game has an option for each, with a tick on the ones he chose; pressing one of those takes it off. The page of the game
 shows what he chose and the last day he changed it.
 
 His notes and his score are in the app's own form for a game, so the plugin does not have others.

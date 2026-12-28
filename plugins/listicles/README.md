@@ -1,7 +1,8 @@
 # Listicles
 
 His ordered lists of games. The lists that came from Playnite's Listicles are there from the start; a new one is a name in the
-settings, up to twenty of them. The menu of a game adds it to a list, takes it out or moves it one place up. The page of the
+settings, up to twenty of them. The menu of a game has an option for each list, with a tick when the game is in it: pressing it puts the game in or takes it out.
+For a list where the game is not the first there is another to move it one place up. The page of the
 game says in which lists it is and where, and the settings show each list with its first ten games.
 
 Until he changes a list from Playnite the plugin reads it from the app. From then on the plugin keeps its own copy, which

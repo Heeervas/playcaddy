@@ -1,5 +1,4 @@
 -- His years by their sessions: what the lounge's own page of the year does not show.
-local EMPTY_YEARS = 5 -- after so many years without a session there are no older ones
 local SHOWN = 5
 
 local STORES = { steam = 'Steam', xbox = 'Xbox', epic = 'Epic', gog = 'GOG', playstation = 'PlayStation', ubisoft = 'Ubisoft', ea = 'EA',
@@ -11,7 +10,7 @@ local PROGRAM_GENRES = { ['utilidades'] = true, ['utilities'] = true, ['utility'
     ['video production'] = true, ['audio production'] = true, ['photo editing'] = true, ['animation & modeling'] = true,
     ['design & illustration'] = true, ['web publishing'] = true }
 
--- "🤠 Adventure" as the app shows it: "Adventure".
+-- "🧩 Puzle" as the app shows it: "Puzle".
 local function label(genre)
     local start = genre:find('[%w\195-\223]')
     return start and genre:sub(start) or genre
@@ -34,24 +33,22 @@ end
 
 -- Newest first: { year, seconds = { [game] = s } } for each year with sessions.
 local function years()
-    local found, empty = {}, 0
-    local year = tonumber(caddy.day(caddy.now()):match('%d+$'))
-    while empty < EMPTY_YEARS do
-        local reply = caddy.call('sessions.query', { year = year })
-        if not reply then
-            caddy.stop('no se han podido leer tus sesiones')
-        end
-        local seconds = {}
-        for _, played in ipairs(reply.sessions) do
-            seconds[played.game_id] = (seconds[played.game_id] or 0) + played.duration_s
-        end
-        if next(seconds) then
-            found[#found + 1], empty = { year = year, seconds = seconds }, 0
-        else
-            empty = empty + 1
-        end
-        year = year - 1
+    local reply = caddy.call('sessions.query', {})
+    if not reply then
+        caddy.stop('no se han podido leer tus sesiones')
     end
+    local found, by_year = {}, {}
+    for _, played in ipairs(reply.sessions) do
+        local entry = by_year[played.year]
+        if not entry then
+            entry = { year = played.year, seconds = {} }
+            by_year[played.year], found[#found + 1] = entry, entry
+        end
+        entry.seconds[played.game_id] = (entry.seconds[played.game_id] or 0) + played.duration_s
+    end
+    table.sort(found, function(a, b)
+        return a.year > b.year
+    end)
     return found
 end
 
@@ -84,24 +81,26 @@ end
 
 local function on_page(game)
     local list = years()
-    local games, rows = played(list), {}
-    if is_program(game) then
+    local his = {}
+    for _, entry in ipairs(list) do
+        his[#his + 1] = entry.seconds[game.id] and entry or nil
+    end
+    if #his == 0 or is_program(game) then
         return nil
     end
-    for _, entry in ipairs(list) do
+    local games, rows = played(his), {}
+    for _, entry in ipairs(his) do
         local mine = entry.seconds[game.id]
-        if mine then
-            local place = 1
-            for id, seconds in pairs(entry.seconds) do
-                if games[id] and seconds > mine then
-                    place = place + 1
-                end
+        local place = 1
+        for id, seconds in pairs(entry.seconds) do
+            if games[id] and seconds > mine then
+                place = place + 1
             end
-            rows[#rows + 1] = { label = tostring(entry.year), value = time(mine) .. (not games[game.id] and ''
-                or place == 1 and ', tu juego del año' or ', el ' .. place .. '.º que más jugaste') }
         end
+        rows[#rows + 1] = { label = tostring(entry.year), value = time(mine) .. (not games[game.id] and ''
+            or place == 1 and ', tu juego del año' or ', el ' .. place .. '.º que más jugaste') }
     end
-    return #rows > 0 and 'metadata-rows' or nil, { rows = rows }
+    return 'metadata-rows', { rows = rows }
 end
 
 -- "Acción 40 h, Puzle 12 h": the ones with most time.

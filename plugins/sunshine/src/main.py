@@ -137,7 +137,7 @@ class Sunshine:
         if action not in LABELS or not isinstance(game, dict) or not isinstance(game.get("name"), str):
             raise Said("hace falta un juego; ábrelo y pruébalo desde su menú")
         if not self.path:
-            raise Said("falta decir dónde está apps.json de Sunshine; se elige en los ajustes de este complemento")
+            raise Said("falta decir dónde está apps.json de Sunshine; se elige en los ajustes de este plugin")
         try:
             change(configured_path(self.path), game, action == ADD)
         except PermissionError:
@@ -164,7 +164,9 @@ class Sunshine:
                 value = "Ese archivo no es el apps.json de Sunshine" if self.path else "Falta elegir el archivo apps.json"
             else:
                 value = f"{len(apps)} en Sunshine" if apps else "Ninguno; se añaden desde el menú de cada juego"
-            return {"slot": slot, "component": "metadata-rows", "payload": {"rows": [{"label": "Juegos de PlayCaddy", "value": value}]}}
+            rows = [{"label": "Juegos de PlayCaddy", "value": value},
+                    {"label": "Para que arranquen", "value": "Activa en Ajustes los enlaces playcaddy://; al principio están apagados"}]
+            return {"slot": slot, "component": "metadata-rows", "payload": {"rows": rows}}
         if slot == "game.context_actions" and apps is not None and isinstance(game, dict):
             action = REMOVE if any(app[OWNER] == str(game["id"]) for app in apps) else ADD
             return {"slot": slot, "component": "actions", "payload": {"actions": [{"id": action, "label": LABELS[action]}]}}

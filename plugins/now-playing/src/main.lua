@@ -2,7 +2,7 @@
 function ui_resolve(raw)
     return caddy.show(raw, {
         ['settings.now-playing'] = function()
-            return 'text', { text = 'Todavía no hace nada: PlayCaddy aún no avisa a los complementos cuando empiezas o terminas de jugar.' }
+            return 'text', { text = 'Todavía no hace nada: PlayCaddy aún no avisa a los plugins cuando empiezas o terminas de jugar.' }
         end,
     })
 end

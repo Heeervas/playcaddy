@@ -170,7 +170,7 @@ local function test_key(action, prepare, service)
     test('asks for the key it needs', function()
         prepare()
         keys = {}
-        fails(press(action), 'falta la clave de ' .. service .. '; se pone en los ajustes de este complemento')
+        fails(press(action), 'falta la clave de ' .. service .. '; se pone en los ajustes de este plugin')
         same(#asked, 0, 'no request without a key')
     end)
     test('says that the key was refused', function()
