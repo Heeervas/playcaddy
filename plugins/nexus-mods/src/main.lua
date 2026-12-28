@@ -603,6 +603,9 @@ end
 
 local function refresh(p)
     local game = wanted_game(p)
+    if not on_pc(game) then
+        stop('Nexus Mods solo tiene juegos de PC, y este es de otra plataforma')
+    end
     local domain = domain_of(game)
     if not match(domain, '^[%l%d]+$') then
         stop('Nexus Mods no tiene página de este juego')

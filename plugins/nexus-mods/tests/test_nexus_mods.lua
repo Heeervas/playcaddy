@@ -244,6 +244,7 @@ test('only a PC game has the button', function()
     same(view('game.context_actions').payload.actions[1].label, 'Buscar sus mods en Nexus Mods')
     row.platforms = json_array({ 'Sony PlayStation 4' })
     same(view('game.context_actions'), nil)
+    fails(press(ACTION), 'Nexus Mods solo tiene juegos de PC, y este es de otra plataforma')
     same(view('settings.nexus-mods').payload.rows[1].value, 'Todavía ninguna')
 end)
 

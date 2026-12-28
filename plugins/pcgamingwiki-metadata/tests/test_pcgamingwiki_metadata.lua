@@ -308,6 +308,7 @@ test('only a PC game has the button', function()
     same(view('game.context_actions').payload.actions[1].label, 'Ver qué admite en PC según PCGamingWiki')
     row.platforms = json_array({ 'Nintendo Switch' })
     same(view('game.context_actions'), nil)
+    fails(press(ACTION), 'PCGamingWiki solo tiene juegos de PC, y este es de otra plataforma')
     same(view('settings.pcgamingwiki-metadata').payload.rows[1].value, 'Todavía ninguna')
 end)
 

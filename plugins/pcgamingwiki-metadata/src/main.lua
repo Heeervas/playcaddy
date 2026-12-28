@@ -913,6 +913,9 @@ end
 
 local function refresh(p)
     local game = wanted_game(p)
+    if not on_pc(game) then
+        stop('PCGamingWiki solo tiene juegos de PC, y este es de otra plataforma')
+    end
     local link = linked(game, '^https?://www%.pcgamingwiki%.com/wiki/([^?#]+)$')
     local title, text = page_text(link and url_encode((link:gsub('%%(%x%x)', function(hex)
         return char(tonumber(hex, 16))
