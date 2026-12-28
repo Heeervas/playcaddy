@@ -80,7 +80,7 @@ fi
 for system in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
   "$blood" --db "$stores/program" build --frozen playcaddy.gui.main --target "$system" --emit ir -o "$stores/program.ll" > "$stores/program.log" 2>&1 \
     || { grep -v 'advice lint' "$stores/program.log" | tail -20; echo "NOT BUILT: the program for $system" >&2; exit 1; }
-  rm -f "$stores/program.ll" # 300 MB
+  rm -rf "${stores:?}/program.ll" # 300 MB, in one file or in a folder of many
 done
 logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
 # One suite per worktree at a time: each group has its own store.
