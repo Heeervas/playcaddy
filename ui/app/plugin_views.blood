@@ -1,0 +1,175 @@
+/// Asks plugins what they show about the game he looks at, keeps the answers, and says who has to answer again.
+namespace playcaddy.gui
+
+/// The game or the plugin's card that is on screen, and nothing else.
+@derive(Eq)
+priv struct Looked { game: i64 = 0, plugin: str = "", menu: bool = false, on: bool = false }
+
+priv struct Answer { plugin: str, game: i64, parts: Vec<playcaddy.app.ViewPart>, old: bool = false }
+
+priv struct PluginLooks {
+    at: Looked = Looked {},
+    kept: Vec<Answer> = [],
+    /// Plugins that have not answered about `at` yet.
+    waiting: Vec<str> = [],
+    /// Something he sees is out of date.
+    again: bool = false,
+    again_at: u64 = 0,
+    /// The plugins on screen, in the order in which they appeared: a late one goes to the end.
+    order: Vec<str> = [],
+    /// What the plugins offer for the game of the open menu.
+    actions: Vec<PluginChoice> = [],
+}
+
+/// Some dozens of games with everything on. What has not been looked at for longest goes first.
+priv const ANSWERS: u64 = 1200
+/// While he runs through the list nobody is asked.
+priv const LOOK_REST: u64 = 300_000_000
+
+/// While plugins write, what they show is asked again only this often.
+priv const LOOK_AGAIN: u64 = 2_000_000_000
+
+priv fn looked_at(live: Live) -> Looked {
+    if fullscreen(live) { return Looked {} }
+    if live.desktop.overlay is .Some(.ContextActions(id)) { return Looked { game: id, menu: true } }
+    if live.desktop.overlay == .Some(.Settings) {
+        let plugin = live.drawer.opened.clone() ?? ""
+        return Looked { plugin: plugin.clone(), on: live.settings.saved().enabled_plugins.contains(plugin) }
+    }
+    // While he plays, plugins only work for what he opens himself.
+    if live.state.playing_game_id.is_some() { return Looked {} }
+    if live.state.chrome.page != .Library || live.state.nav.layout.details_width <= 0.0 { return Looked {} }
+    Looked { game: live.state.nav.selected_id ?? 0 }
+}
+
+/// The places of a plugin that `at` shows. A plugin that is off shows nothing.
+priv fn slots_of(live: Live, m: playcaddy.model.PluginManifest, at: Looked) -> Vec<str> {
+    if !live.settings.saved().enabled_plugins.contains(m.id) || (at.game == 0 && m.id != at.plugin) { return [] }
+    let out: Vec<str> = []
+    for binding in m.ui_bindings {
+        let slot = binding.slot
+        let wanted = if at.game == 0 { slot.starts_with("settings.") } else { slot is "game.context_actions" | "game.badges" || slot.starts_with("details.") }
+        if wanted && !out.contains(slot) { out.push(slot.clone()) }
+    }
+    out
+}
+
+/// Once per frame. The service gets one message for a new game and none while nothing changes.
+priv fn looks_follow(mut live: Live, work: std.sync.Channel<Work>, now: u64) {
+    if live.offscreen || !live.drawer.ready { return }
+    let at = looked_at(live)
+    if at == live.looks.at && !live.looks.again { return }
+    let again = live.looks.again && at.game == live.looks.at.game && at.plugin == live.looks.at.plugin
+    let asks: Vec<playcaddy.app.ViewAsk> = []
+    if at.game != 0 || !at.plugin.is_empty() {
+        for m in live.drawer.manifests {
+            let slots = slots_of(live, m, at)
+            if slots.is_empty() || live.looks.kept.any({ a => a.plugin == m.id && a.game == at.game && !a.old }) { continue }
+            asks.push(playcaddy.app.ViewAsk { plugin: m.id.clone(), game_id: at.game, slots })
+        }
+    }
+    let waiting = [a.plugin.clone() for a in asks]
+    // An empty list matters too: it takes back what was asked about the game before.
+    let urgent = at.menu || at.game == 0
+    let due = if live.looks.again_at > now { live.looks.again_at } else { now + LOOK_AGAIN }
+    let wait = if urgent { 0 } else if again { due - now } else { LOOK_REST }
+    if work.try_send(.Look(playcaddy.app.Look { asks, wait, urgent, again })).is_err() { return }
+    if again { live.looks.again_at = due }
+    if at.game != live.looks.at.game {
+        // Back from the menu of another game: the page he left stays in its order.
+        live.looks.order = if live.state.chrome.plugins.game == at.game { [p.plugin.clone() for p in live.state.chrome.plugins.parts] } else { [] }
+    }
+    live.looks.again = false
+    live.looks.at = at
+    live.looks.waiting = waiting
+    looks_show(mut live)
+}
+
+priv fn looks_arrived(mut live: Live, views: Vec<playcaddy.app.PluginView>) {
+    for view in views {
+        live.looks.kept.retain { a => a.plugin != view.plugin || a.game != view.game_id }
+        live.looks.kept.push(Answer { plugin: view.plugin.clone(), game: view.game_id, parts: view.parts.clone() })
+        if view.game_id == live.looks.at.game { live.looks.waiting.retain { p => p != view.plugin } }
+    }
+    let many = live.looks.kept.len()
+    if many > ANSWERS { live.looks.kept = live.looks.kept[many - ANSWERS..].to_vec() }
+    looks_show(mut live)
+}
+
+/// What was said about these games, or by a plugin that has worked (for one game or, with 0, for all), may
+/// no longer be true. It stays on screen until the new answer is here.
+priv fn looks_old(mut live: Live, games: Vec<i64>, worked: Vec<(str, i64)>) {
+    for a in mut live.looks.kept {
+        if games.contains(a.game) || worked.any({ w => w.0 == a.plugin && (w.1 == 0 || a.game == 0 || w.1 == a.game) }) {
+            a.old = true
+            if a.game == live.looks.at.game && (a.game != 0 || a.plugin == live.looks.at.plugin) { live.looks.again = true }
+        }
+    }
+    // One that has not answered yet may be reading the old data.
+    if !live.looks.waiting.is_empty() && (games.contains(live.looks.at.game) || worked.any({ w => live.looks.waiting.contains(w.0) })) { live.looks.again = true }
+}
+
+priv fn component_kind(name: str) -> Option<playcaddy.model.UiComponentKind> {
+    match name {
+        "text" => .Some(.Text), "metadata-rows" => .Some(.MetadataRows), "badges" => .Some(.Badges), "list" => .Some(.List), "cards" => .Some(.Cards),
+        "gallery" => .Some(.Gallery), "progress" => .Some(.Progress), "duration-summary" => .Some(.DurationSummary), "table" => .Some(.Table), "actions" => .Some(.Actions),
+        _ => .None,
+    }
+}
+
+/// One piece, if it is well formed and has something to show.
+priv fn checked_part(m: playcaddy.model.PluginManifest, part: playcaddy.app.ViewPart) -> Option<playcaddy.renderer.PluginPart> {
+    let kind = component_kind(part.component)?
+    let raw = playcaddy.model.UiContribution { plugin_id: m.id.clone(), slot: part.slot.clone(), title: m.name.clone(), kind, payload_json: part.payload.clone(), order_hint: 0 }
+    let .Ok(.Some(good)) = playcaddy.components.render_contribution(raw) else { return .None }
+    // Pictures come through `media.import`; without words there is nothing here to show.
+    if good.component is .Gallery { items } && !items.any({ i => !i.caption.is_empty() }) { return .None }
+    .Some(playcaddy.renderer.PluginPart { plugin: m.id.clone(), name: m.name.clone(), component: good.component.clone() })
+}
+
+/// What the plugins say about one game or card, checked. Those that are there from the start go by name.
+priv fn looks_parts(mut live: Live, at: Looked) -> Vec<(str, playcaddy.renderer.PluginPart)> {
+    let out: Vec<(str, playcaddy.renderer.PluginPart)> = []
+    for m in live.drawer.manifests {
+        if !live.looks.order.contains(m.id) && live.looks.kept.any({ a => a.plugin == m.id && a.game == at.game }) { live.looks.order.push(m.id.clone()) }
+    }
+    for id in live.looks.order {
+        let .Some(which) = live.drawer.manifests.find_index({ m => m.id == id }) else { continue }
+        let m = live.drawer.manifests[which]
+        let slots = slots_of(live, m, at)
+        let .Some(i) = live.looks.kept.find_index({ a => a.plugin == m.id && a.game == at.game }) else { continue }
+        // Its badges first.
+        for badges in [true, false] {
+            for part in live.looks.kept[i].parts {
+                if (part.slot == "game.badges") != badges || !slots.contains(part.slot) { continue }
+                if checked_part(m, part) is .Some(good) { out.push((part.slot.clone(), good.clone())) }
+            }
+        }
+    }
+    out
+}
+
+priv fn looks_show(mut live: Live) {
+    let at = live.looks.at.clone()
+    let shown = live.state.chrome.plugins.clone()
+    if at.game != 0 {
+        // A menu opened on another game leaves the page of the chosen one alone.
+        let page = !at.menu || live.state.nav.selected_id == .Some(at.game)
+        if page { shown = playcaddy.renderer.PluginsView { game: at.game, settings: shown.settings } }
+        live.looks.actions = []
+        for (slot, part) in looks_parts(mut live, at) {
+            if part.component is .Actions { actions } && slot == "game.context_actions" {
+                for a in actions { live.looks.actions.push(PluginChoice { plugin: part.plugin.clone(), name: part.name.clone(), action: a.id.clone(), label: a.label.clone() }) }
+            } else if page { shown.parts.push(part.clone()) }
+        }
+    } else if !at.plugin.is_empty() { shown.settings = [p.1.clone() for p in looks_parts(mut live, at)] }
+    live.state.chrome.plugins = shown
+    menu_view(mut live)
+    live.state.frame.mark_dirty()
+}
+
+/// Queues what he pressed. It works in the background, so he is told where to see it.
+priv fn plugin_act(mut live: Live, plugin: str, action: str, game: Option<i64>) {
+    live.pending.push(.Invoke { plugin: plugin.clone(), action: action.clone(), game })
+    live.message = "En marcha. Puedes seguirlo en Actividad."
+}

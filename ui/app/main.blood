@@ -9,7 +9,7 @@ priv layer Native(work: view std.sync.Channel<Work>, updates: view std.sync.Chan
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc } {
     let work = std.sync.Channel.new<Work>(64)
     let updates = std.sync.Channel.new<Update>(32)
     let bridge = Shared.new_mutex(Bridge {})
@@ -24,20 +24,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
     provide { std.tasks.PoolTasks } {
         scope {
             let task = fork {
-                provide { ProcessBridge(bridge.share()), playcaddy.winhost.Bridge } {
-                    provide { playcaddy.winhost.Windows } {
-                        provide { WindowsChildren(exe) } { serve_with_web(work, updates, web, desk) }
+                provide { ProcessBridge(bridge.share()) } {
+                    // Only Windows has the C side; elsewhere, such as in local photos, no plugin runs.
+                    if std.os.target() is .Windows {
+                        provide { playcaddy.winhost.Bridge } {
+                            provide { playcaddy.winhost.Windows } {
+                                provide { WindowsChildren(exe), WindowsLinks(exe) } { serve_with_web(work, updates, web, desk) }
+                            }
+                        }
+                    } else {
+                        provide { NoChildren, NoWeb, NoLinks } { serve_windows(work, updates) }
                     }
                 }
             }
-            let first = fork { provide { playcaddy.winhost.Bridge } { provide { playcaddy.winhost.Windows } { serve_web(web, desk) } } }
-            let second = fork { provide { playcaddy.winhost.Bridge } { provide { playcaddy.winhost.Windows } { serve_web(web, desk) } } }
+            let first = fork { provide { playcaddy.winhost.Bridge } { serve_web_here(web, desk) } }
+            let second = fork { provide { playcaddy.winhost.Bridge } { serve_web_here(web, desk) } }
             let result = provide { ui.WindowHost, Feedback, playcaddy.app.GameHost.Live, Native(work, updates, bridge) } {
                 playcaddy.app.run()
             }
             work.close()
             std.tasks.Task.join_ok(move task)
-            web.close()
+            // The library is closed and every plugin has ended: a server that does not answer holds nothing up.
+            if close_web(web, desk) { std.os.exit(result) }
             std.tasks.Task.join_ok(move first)
             std.tasks.Task.join_ok(move second)
             result
@@ -80,8 +88,6 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
     if request.bench == 0 {
         let live = bootstrap(move state, app.locale, app.catalog) catch { playcaddy.theme_engine.ThemeError { .. } => return 2 }
         if measured { memory_at("shells built", 0) }
-        live.base = packaged_theme(live.base)
-        live.console = packaged_theme(live.console)
         live.editor = playcaddy.theme_editor.VisualThemeEditor.new(live.base, playcaddy.theme_engine.TokenSet.new(), live.settings.saved().display_constraints())
         defer {
             app.backdrops = std.mem.take(mut live.state.game_backdrops)
@@ -172,11 +178,18 @@ priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut li
     work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) -> u8
     needs { ui.WindowHost, Feedback, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
     let now = std.perf.now_ns() / 1_000_000
-    // Read before the first frame, so that nothing jumps into place afterwards.
-    settings_load(mut live, app.settings() ?? [])
-    live.state.chrome.view = first_view(live)
-    live.pending.push(.Drawer(.Start))
-    navigate(mut live, app.theme.meta.mode, if app.selection.is_some() { app.selection } else { last_game(live) }, app.details, now)
+    // Without them his unsaved changes and his settings would be taken for none, and written over.
+    let settings = try app.settings()
+    for _ in 0..5 {
+        if settings.is_ok() { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+        settings = try app.settings()
+    }
+    let .Ok(known) = settings else {
+        std.sys.Stdio.eprintln("PlayCaddy: unable to read the settings.")
+        return 1
+    }
+    first_screen(mut live, known, app.theme.meta.mode, app.selection, app.details, now)
     playing_changed(mut live, app.tracker.active_game_id, now)
     if fullscreen(live) && shots.is_none() { set_window_mode(mut live, mut sh, true) }
     app.selection = .None
@@ -193,12 +206,27 @@ priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut li
     loop {
         // Nothing he did is left behind because the line was full.
         if !live.offscreen { flush_commands(mut live, work) }
-        if !sent && (live.offscreen || live.pending.is_empty()) { sent = work.try_send(.Finish).is_ok() }
+        // The last word on his unsaved changes is waited for: it may have to be said again.
+        if !sent && (live.offscreen || live.pending.is_empty() && live.drawer.keeping == 0) { sent = work.try_send(.Finish).is_ok() }
         answer_process(bridge)
-        let .Ok(.Finished(session)) = updates.recv_timeout(1_000_000) else { continue }
-        app = session.take()
-        return status
+        match updates.recv_timeout(1_000_000) {
+            .Ok(.Drawer(.Kept(ok))) => draft_kept(mut live, ok),
+            .Ok(.Finished(session)) => {
+                app = session.take()
+                return status
+            },
+            _ => {},
+        }
     }
+}
+
+/// The settings are read before the first frame, so that nothing jumps into place afterwards.
+priv fn first_screen(mut live: Live, settings: Vec<(str, str)>, mode: playcaddy.model.ThemeMode, asked: Option<i64>, details: bool, now: u64) {
+    settings_load(mut live, settings)
+    live.state.chrome.view = first_view(live)
+    live.pending.push(.Drawer(.Start))
+    navigate(mut live, mode, if asked.is_some() { asked } else { last_game(live) }, details, now)
+    tell_restored(mut live)
 }
 
 priv fn answer_process(bridge: Shared<Mutex<Bridge>>) needs { playcaddy.app.GameHost } {
@@ -212,24 +240,4 @@ priv fn answer_process(bridge: Shared<Mutex<Bridge>>) needs { playcaddy.app.Game
         _ => return,
     }
     bridge.with_mutex { slot => slot.reply = .Some(result) }
-}
-
-// The engine's built-in snapshot predates the packaged profiles. Read once
-// before entering the window loop, retaining the validated fallback offline.
-priv fn packaged_theme(base: playcaddy.theme_engine.ThemeDocument) -> playcaddy.theme_engine.ThemeDocument needs { std.sys.Fs } {
-    let path = "themes/${base.meta.id}/theme.toml"
-    let file = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? std.bytes.Bytes.new()
-    if (try playcaddy.theme_engine.parse_theme(file.to_str() ?? "")).ok() is .Some(doc)
-        && doc.meta.id == base.meta.id && doc.meta.mode == base.meta.mode { return doc.clone() }
-    let fallback = base.clone()
-    if base.meta.mode == .Desktop {
-        fallback.tokens.put("layout.sidebar_width", .Number(220.0))
-        fallback.tokens.put("layout.details_width", .Number(460.0))
-        fallback.tokens.put("layout.toolbar_height", .Number(48.0))
-        for entry in [("background", 0x0b0e13ffu32), ("surface", 0x15191fff), ("surface_raised", 0x1d232bff),
-            ("border", 0x2a3039ff), ("text", 0xf5f7fbff), ("text_muted", 0xa3adbcff), ("accent", 0x80e4ceff), ("focus", 0xd6fff5ff)] {
-            fallback.tokens.put("tokens.colors.${entry.0}", .Color(playcaddy.theme_engine.Ink.from_packed(entry.1)))
-        }
-    }
-    fallback
 }

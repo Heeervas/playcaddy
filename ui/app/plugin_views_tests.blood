@@ -1,0 +1,176 @@
+namespace playcaddy.gui
+
+priv fn showing(id: str) -> playcaddy.model.PluginManifest {
+    let bindings: Vec<playcaddy.model.PluginUiBinding> = [playcaddy.model.PluginUiBinding { slot: "game.context_actions", component: "actions" }, playcaddy.model.PluginUiBinding { slot: "game.badges", component: "badges" },
+        playcaddy.model.PluginUiBinding { slot: "details.notes", component: "text" }, playcaddy.model.PluginUiBinding { slot: "settings.$id", component: "actions" }]
+    playcaddy.model.PluginManifest { ui_bindings: bindings, ..plugin_fixture(id) }
+}
+
+/// Three plugins, one of them off, and the chosen game 3.
+priv fn looks_fixture() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = shell_fixture()?
+    live.drawer.ready = true
+    live.drawer.manifests = [showing("alpha"), showing("beta"), showing("off")]
+    let saved = playcaddy.settings.AppSettings { enabled_plugins: ["alpha", "beta"], ..live.settings.saved().to_owned() }
+    live.settings = playcaddy.settings.SettingsState.new(saved, live.drawer.manifests, .None)
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: 1520.0, height: 900.0 })
+    live
+}
+
+/// What the service has been asked since the last time, as "plugin/game" words, and how long it waits.
+priv fn asked(mut live: Live, work: std.sync.Channel<Work>) -> Option<(str, u64)> {
+    looks_follow(mut live, work, 0)
+    let last: Option<(str, u64)> = .None
+    while work.try_recv() is .Ok(.Look(ask)) { last = .Some((std.text.join(["${a.plugin}/${a.game_id}/${a.slots.len()}" for a in ask.asks], " "), ask.wait)) }
+    last
+}
+
+priv fn view_of(plugin: str, game: i64, badge: str) -> playcaddy.app.PluginView {
+    playcaddy.app.PluginView { plugin: plugin.clone(), game_id: game, parts: [
+        playcaddy.app.ViewPart { slot: "game.badges", component: "badges", payload: "{\"badges\":[{\"label\":\"$badge\"}]}" },
+        playcaddy.app.ViewPart { slot: "game.context_actions", component: "actions", payload: "{\"actions\":[{\"id\":\"$plugin.go.9\",\"label\":\"Ir\"}]}" },
+        playcaddy.app.ViewPart { slot: "details.notes", component: "text", payload: "{\"text\":\"Hola\"}" }] }
+}
+
+priv fn badges_of(live: Live) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in live.state.chrome.plugins.parts { if p.component is .Badges { badges } { for b in badges { out.push(b.label.clone()) } } }
+    out
+}
+
+@tag("gui_native")
+test "plugins are asked once for the game he looks at, and only those that are on" {
+    let live = looks_fixture()?
+    let work = std.sync.Channel.new<Work>(8)
+    defer std.sync.Channel.release(move work)
+    assert asked(mut live, work) == .Some(("alpha/3/3 beta/3/3", LOOK_REST))
+    assert asked(mut live, work).is_none()
+    looks_arrived(mut live, [view_of("alpha", 3, "Raro"), view_of("beta", 3, "Raro"), view_of("off", 3, "Nunca"), view_of("alpha", 2, "Otro")])
+    let shown = live.state.chrome.plugins
+    assert shown.game == 3 && [p.plugin.clone() for p in shown.parts] == ["alpha", "alpha", "beta", "beta"]
+    // What is known is not asked again, and the answers of another game are not this one's.
+    let _ = live.state.nav.select_id(2)
+    assert asked(mut live, work) == .Some(("beta/2/3", LOOK_REST)) && badges_of(live) == ["Otro"]
+    let _ = live.state.nav.select_id(3)
+    assert asked(mut live, work) == .Some(("", LOOK_REST)) && badges_of(live) == ["Raro", "Raro"]
+    // One that finished a job is asked again, and what it said stays until it answers.
+    looks_old(mut live, [], [("beta", 0)])
+    assert asked(mut live, work) == .Some(("beta/3/3", LOOK_AGAIN)) && live.state.chrome.plugins.parts.len() == 4
+    // Other rows from the library: only the answers about a game that is another now are asked again.
+    let rows = [r.clone() for r in live.rows.values()]
+    for r in mut rows { if r.id == 2 { r.name = "Otro nombre" } }
+    replace_library(mut live, rows)
+    let _ = live.state.nav.select_id(3)
+    let again = ["${a.game} ${a.old}" for a in live.looks.kept if a.plugin == "alpha"]
+    assert std.text.join(again, ",") == "3 false,2 true"
+    // While he plays nobody is asked, and what was waiting is taken back.
+    live.state.playing_game_id = .Some(3)
+    looks_old(mut live, [], [("beta", 0)])
+    assert asked(mut live, work) == .Some(("", 0))
+}
+
+@tag("gui_native")
+test "the menu of a game offers what its plugins offer, and does it for that game" {
+    let live = looks_fixture()?
+    let work = std.sync.Channel.new<Work>(8)
+    defer std.sync.Channel.release(move work)
+    let _ = asked(mut live, work)
+    looks_arrived(mut live, [view_of("alpha", 3, "Raro"), view_of("beta", 3, "Raro")])
+    live.desktop.overlay = .Some(.ContextActions(2))
+    live.drawer.menu = MenuState { game: 2, ready: true }
+    assert asked(mut live, work) == .Some(("alpha/2/3 beta/2/3", 0))
+    // The page behind the menu still shows the chosen game.
+    assert live.state.chrome.plugins.game == 3 && badges_of(live) == ["Raro", "Raro"]
+    let items = menu_items(live)
+    let .Some(at) = items.find_index({ i => i.0 == MenuAct.Into(.Plugins) }) else { fail std.NotFound {} }
+    menu_pick(mut live, at, 1)
+    assert [i.1.label.clone() for i in menu_items(live)] == ["Un momento"]
+    looks_arrived(mut live, [view_of("alpha", 2, "x"), playcaddy.app.PluginView { plugin: "beta", game_id: 2, parts: [] }])
+    assert [i.1.note.clone() for i in menu_items(live)] == ["alpha"]
+    live.pending.clear()
+    menu_pick(mut live, 0, 2)
+    assert live.pending.len() == 1 && live.pending[0] is .Invoke { plugin: "alpha", action: "alpha.go.9", game: .Some(2) }
+}
+
+@tag("gui_native")
+test "a plugin's card asks only for its settings, and its button works for no game" {
+    let live = looks_fixture()?
+    let work = std.sync.Channel.new<Work>(8)
+    defer std.sync.Channel.release(move work)
+    dispatch_click(mut live, .Settings, 1)
+    live.drawer.opened = .Some("off")
+    assert asked(mut live, work) == .Some(("", 0))
+    live.drawer.opened = .Some("beta")
+    assert asked(mut live, work) == .Some(("beta/0/1", 0))
+    looks_arrived(mut live, [playcaddy.app.PluginView { plugin: "beta", game_id: 0, parts: [playcaddy.app.ViewPart { slot: "settings.beta", component: "actions",
+        payload: "{\"actions\":[{\"id\":\"beta.scan\",\"label\":\"Buscar\"}]}" }] }])
+    assert live.state.chrome.plugins.settings.len() == 1
+    live.pending.clear()
+    dispatch_click(mut live, .Drawer(.PluginAct("beta", "beta.scan")), 2)
+    assert live.pending[0] is .Invoke { plugin: "beta", action: "beta.scan", game: .None }
+}
+
+@tag("gui_native")
+test "every kind of piece is drawn on the game's page" {
+    provide { ui.WindowHost } {
+        let live = looks_fixture()?
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(2048, 1520.0, 1400.0)
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width: 1520.0, height: 1400.0 })
+        let pieces = [("text", r#"{"heading":"H","text":"T"}"#), ("metadata-rows", r#"{"rows":[{"label":"L","value":"V"}]}"#), ("badges", r#"{"badges":[{"label":"B"}]}"#),
+            ("list", r#"{"items":[{"title":"I","subtitle":"S"}]}"#), ("cards", r#"{"cards":[{"title":"C"}]}"#), ("gallery", r#"{"items":[{"caption":"G","image_handle":"x"}]}"#),
+            ("progress", r#"{"label":"P","current":1,"total":4}"#), ("duration-summary", r#"{"entries":[{"label":"D","seconds":3600}]}"#),
+            ("table", r#"{"columns":["A","B"],"rows":[["1","2"]]}"#), ("actions", r#"{"actions":[{"id":"alpha.go","label":"Ir"}]}"#)]
+        let parts: Vec<playcaddy.renderer.PluginPart> = []
+        for (kind, payload) in pieces {
+            let raw = playcaddy.model.UiContribution { plugin_id: "alpha", slot: "details.notes", title: "Alfa", kind: component_kind(kind) ?? .Text, payload_json: payload.clone(), order_hint: 0 }
+            let .Ok(.Some(good)) = playcaddy.components.render_contribution(raw) else { fail std.NotFound {} }
+            parts.push(playcaddy.renderer.PluginPart { plugin: "alpha", name: "Alfa", component: good.component.clone() })
+        }
+        accept_details(mut live, 3, .Some(playcaddy.renderer.Details { game_id: 3 }))
+        dispatch_click(mut live, .View(.List), 1)
+        live.state.chrome.plugins = playcaddy.renderer.PluginsView { game: 3, parts: parts.clone() }
+        live.state.frame.mark_dirty()
+        present_live(mut live, mut scene, mut sh, 2, 0.01)
+        let card = ui.key("live").child("root").child("shell").child("workspace").child("posters").child("body").child("inspector").child("card")
+        for i in 0..parts.len() {
+            let .Some(rect) = scene.rect_of(card.child("content-3-0").child("page").child("plugin-alpha").child("parts").child("part-$i")) else { fail std.NotFound {} }
+            assert rect.w > 0.0 && rect.h > 0.0
+        }
+    }
+}
+
+/// Where everything on screen is.
+priv fn places(scene: ui.Scene<playcaddy.renderer.RendererMsg>) -> Vec<(ui.Id, ui.Rect)> {
+    [(scene.slab.shown.id[i], scene.slab.shown.presented[i]) for i in 0..scene.slab.shown.id.len()]
+}
+
+@tag("gui_native")
+test "an answer that comes late moves nothing that was on the page" {
+    provide { ui.WindowHost } {
+        for width in [860.0f32, 1280.0, 2560.0] { for view in [playcaddy.renderer.LibraryView.List, .Details] {
+            let live = looks_fixture()?
+            let sh = ui.Window.headless(.Dark)
+            defer sh.close()
+            let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, width, 1000.0)
+            resize_live(mut live, playcaddy.theme_engine.Viewport { width, height: 1000.0 })
+            dispatch_click(mut live, .View(view), 1)
+            accept_details(mut live, 3, .Some(playcaddy.renderer.Details { game_id: 3, developers: "Estudio", genres: "Rol", platforms: "PC", features: ["Un jugador"], prose: [] }))
+            let work = std.sync.Channel.new<Work>(8)
+            defer std.sync.Channel.release(move work)
+            let _ = asked(mut live, work)
+            settle(mut live, mut scene, mut sh, 40)
+            for plugin in ["beta", "alpha"] {
+                let before = places(scene)
+                looks_arrived(mut live, [view_of(plugin, 3, "Raro")])
+                settle(mut live, mut scene, mut sh, 40)
+                assert live.looks.at.game != 3 || live.state.chrome.plugins.parts.len() > 0
+                for (id, rect) in before {
+                    // Only what holds the page may grow, downwards.
+                    if scene.rect_of(id) is .Some(now) { assert now.x == rect.x && now.y == rect.y && now.w == rect.w && now.h >= rect.h }
+                }
+            }
+        } }
+    }
+}

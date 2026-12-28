@@ -222,6 +222,7 @@ pub fn update_game_editor_fields(mut db: Database, patch: GameEditorPatch) needs
             """, params, "save editor")?
         if changed == 0 { fail DbError.NotFound { entity: "game id=${patch.game_id}" } }
         sync_fts_row(mut tx, patch.game_id, patch.name, patch.sorting_name)?
+        if patch.is_hidden { repair_groups_of(mut tx, patch.game_id)? }
         if patch.completion_status is .Some(status) { replace_completion(mut tx, patch.game_id, status)? }
     })?
 }
@@ -728,14 +729,15 @@ pub struct PlaylistRow {
     pub collection_id: i64,
 }
 
-/// The virtual Plan to Play list uses collection_id 0 and zero-based ordinals.
+/// Without a list of his own he sees the games he plans to play, with collection_id 0 and zero-based ordinals.
+/// A list he has emptied, or whose games this library does not have, stays empty.
 pub fn load_playlist_rows(mut db: Database) -> Vec<PlaylistRow> needs { std.sys.Fs } fails { DbError } {
     let rows = db_query_params(mut db, """
         SELECT g.id, g.name, $PLAYTIME, ci.ordinal, c.id
         FROM collections c JOIN collection_items ci ON ci.collection_id = c.id JOIN games g ON g.id = ci.game_id
         $PLAYTIME_JOINS WHERE c.kind = ? ORDER BY ci.ordinal, c.id
         """, [val_text("playlist")], "playlist items")?
-    let fallback = rows.is_empty()
+    let fallback = rows.is_empty() && list_collections(mut db, "playlist")?.is_empty()
     if fallback {
         rows = db_query_params(mut db, """
             SELECT g.id, g.name, $PLAYTIME, 0, 0 FROM games g $PLAYTIME_JOINS
@@ -755,6 +757,49 @@ pub fn load_playlist_rows(mut db: Database) -> Vec<PlaylistRow> needs { std.sys.
         })
     }
     items
+}
+
+/// Whether the list of the lounge shows this game.
+pub fn in_playlist(mut db: Database, game_id: i64) -> bool needs { std.sys.Fs } fails { DbError } {
+    load_playlist_rows(mut db)?.find_index({ r => r.game_id == game_id }).is_some()
+}
+
+/// Puts a game at the end of his list, or takes it out. Without a list of his own he was looking at the games he
+/// plans to play: they start the new one, so that adding one never makes the others disappear.
+pub fn set_in_playlist(mut db: Database, game_id: i64, listed: bool) needs { std.sys.Fs } fails { DbError } {
+    db.in_or_new_transaction({ mut tx: Database =>
+        let rows = load_playlist_rows(mut tx)?
+        if rows.find_index({ r => r.game_id == game_id }).is_some() == listed { return }
+        let own = list_collections(mut tx, "playlist")?
+        if own.is_empty() {
+            let id = upsert_collection(mut tx, CollectionRecord { id: 0, kind: "playlist", external_key: .None, name: "Lista", rules_json: "", origin: "playcaddy" })?
+            let games = [r.game_id for r in rows if r.game_id != game_id]
+            if listed { games.push(game_id) }
+            replace_collection_items(mut tx, id, games)?
+        } else if listed {
+            let list = own[0].id
+            let last = db_query_params(mut tx, "SELECT COALESCE(MAX(ordinal), -1) FROM collection_items WHERE collection_id = ?", [val_i64(list)], "end of the list")?
+            let end = if last.get(0) is .Some(r) { col_i64(r, 0) } else { -1 }
+            upsert_collection_item(mut tx, CollectionItemRecord { collection_id: list, ordinal: end + 1, game_id: .Some(game_id), legacy_guid: "" })?
+        } else {
+            // He sees them all as one list, so it leaves each one that has it, and the others are not written.
+            for list in own { if rows.find_index({ r => r.game_id == game_id && r.collection_id == list.id }).is_some() { remove_collection_game(mut tx, list.id, game_id)? } }
+        }
+    })?
+}
+
+/// What the files in `dir` take, measured on the disk. False, and nothing written, when the game has another folder
+/// or another size than when the measuring began: that is newer.
+pub fn set_install_size(mut db: Database, game_id: i64, dir: str, was: Option<i64>, bytes: i64) -> bool needs { std.sys.Fs } fails { DbError } {
+    if bytes < 0 { fail .InvalidArgument { detail: "a size below zero" } }
+    db_exec_params(mut db, "UPDATE games SET install_size = ? WHERE id = ? AND install_directory = ? AND install_size IS ?",
+        [val_i64(bytes), val_i64(game_id), val_text(dir), val_opt_i64(was)], "save size")? == 1
+}
+
+/// Where one of the game's own pictures is stored, if it has any.
+pub fn first_picture(mut db: Database, game_id: i64) -> Option<str> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, "SELECT location FROM media WHERE game_id = ? AND location LIKE 'library/%' ORDER BY id LIMIT 1", [val_i64(game_id)], "a picture")?
+    if rows.get(0) is .Some(r) { .Some(col_str(r, 0)) } else { .None }
 }
 
 pub struct GameTableRow {

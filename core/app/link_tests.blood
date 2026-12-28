@@ -1,0 +1,54 @@
+namespace playcaddy.app
+
+priv struct Registry { command: Option<str> = .None, writes: Vec<str> = [] }
+
+priv layer Known(registry: view Mutex<Registry>): LinkHost {
+    fn own_exe() -> str { "C:\\Apps\\PlayCaddy.exe" }
+    fn opener() -> Option<str> fails { AppError } { registry.with { r => r.command.clone() } }
+    fn register(exe: str) fails { AppError } {
+        registry.with { r =>
+            r.writes.push(exe.clone())
+            r.command = .Some("\"$exe\" \"%1\"")
+        }
+    }
+    fn desktop() -> str fails { AppError } { "/desktop" }
+}
+
+/// How often it wrote in two starts with this command there, and what the activity list says.
+priv fn two_starts(command: Option<str>, links: bool) -> (u64, str) fails { AppError, std.sys.IoError, bsqlite.Error } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        editor_profile()?
+        std.sys.Fs.make_dir_all("/still")?
+        std.sys.write_text("/still/playcaddy-ui.exe", "x")?
+        let registry = Mutex.new(Registry { command: command.clone() })
+        defer { let _ = Mutex.into_inner(move registry) }
+        for _ in 0..2 {
+            let app = AppRuntime.open("/profile", Startup {}, "locales")?
+            app.links = links
+            provide { Known(registry) } { app.keep_links()? }
+        }
+        let db = raw_connection("/profile")?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT last_error FROM jobs WHERE kind LIKE 'note.%'")?
+        (registry.with { r => r.writes.len() }, std.text.join([r.vals[0].as_str() ?? "" for r in rows.rows], "|"))
+    }
+}
+
+@tag("db_native")
+test "links are taken when nobody has them or PlayCaddy has moved, and never from another program" {
+    assert two_starts(.None, true)? == (1, "")
+    assert two_starts(.Some("\"C:\\Apps\\PlayCaddy.exe\" \"%1\""), true)? == (0, "")
+    assert two_starts(.Some("\"/gone/playcaddy-ui.exe\" \"%1\""), true)? == (1, "")
+    // Two copies: the one that has them keeps them while it exists.
+    assert two_starts(.Some("\"/still/playcaddy-ui.exe\" \"%1\""), true)? == (0, "")
+    let (writes, notes) = two_starts(.Some("C:\\Other Thing\\Rival.exe %1"), true)?
+    assert writes == 0 && notes == "Los enlaces playcaddy:// los abre otro programa: Rival.exe. No se ha cambiado."
+}
+
+@tag("db_native")
+test "a photograph, a measurement or a trial never touches the links" {
+    assert two_starts(.None, false)? == (0, "")
+    assert keeps_links(Startup {})
+    assert !keeps_links(Startup { bench: 1 }) && !keeps_links(Startup { headless: true })
+    assert !keeps_links(Startup { capture: .Some("x") }) && !keeps_links(Startup { data_dir: .Some("x") })
+}

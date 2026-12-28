@@ -2,7 +2,9 @@ namespace playcaddy.gui
 
 /// Requests of plugins, done by two threads because at most two plugins run. Nobody waits for them:
 /// what a plugin no longer needs is dropped when it arrives.
-priv struct WebDesk { next: u64 = 1, wanted: Vec<u64> = [], done: Vec<(u64, playcaddy.app.WebReply)> = [] }
+priv struct WebDesk { next: u64 = 1, wanted: Vec<u64> = [], done: Vec<(u64, playcaddy.app.WebReply)> = [],
+    /// Requests that are with a server now, and whether any more may start.
+    busy: u64 = 0, closing: bool = false }
 
 priv struct WebJob { ticket: u64, request: playcaddy.app.WebRequest }
 
@@ -20,8 +22,9 @@ priv layer WebDoor(jobs: view std.sync.Channel<WebJob>, desk: view Shared<Mutex<
         desk.with_mutex { d =>
             let .Some(i) = d.done.find_index({ r => r.0 == ticket }) else { return .None }
             d.wanted.retain { t => t != ticket }
-            let taken = try d.done.remove(i)
-            if taken is .Ok(found) { .Some(found.1.clone()) } else { .None }
+            // Moved, never copied: a video has tens of megabytes.
+            let .Ok((_, reply)) = move (try d.done.remove(i)) else { return .None }
+            .Some(move reply)
         }
     }
     fn forget(ticket: u64) {
@@ -34,16 +37,42 @@ priv layer WebDoor(jobs: view std.sync.Channel<WebJob>, desk: view Shared<Mutex<
 
 /// The background service with the web at hand. The layer is made here, in the thread that uses it.
 priv fn serve_with_web(work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, jobs: std.sync.Channel<WebJob>, desk: Shared<Mutex<WebDesk>>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.LinkHost } {
     provide { WebDoor(jobs, desk) } { serve_windows(work, updates) }
+}
+
+priv fn serve_web_here(jobs: std.sync.Channel<WebJob>, desk: Shared<Mutex<WebDesk>>) needs { playcaddy.winhost.Bridge } {
+    if std.os.target() is .Windows {
+        provide { playcaddy.winhost.Windows } { serve_web(jobs, desk) }
+    }
 }
 
 priv fn serve_web(jobs: std.sync.Channel<WebJob>, desk: Shared<Mutex<WebDesk>>) needs { playcaddy.winshim.PlatformHost } {
     while (try jobs.recv()).ok() is .Some(job) {
-        if !desk.with_mutex({ d => d.wanted.contains(job.ticket) }) { continue }
-        let reply = fetch(job.request)
-        desk.with_mutex { d => if d.wanted.contains(job.ticket) { d.done.push((job.ticket, reply.clone())) } }
+        let begun = desk.with_mutex { d =>
+            let go = !d.closing && d.wanted.contains(job.ticket)
+            if go { d.busy += 1 }
+            go
+        }
+        if !begun { continue }
+        let reply: Option<playcaddy.app.WebReply> = .Some(fetch(job.request))
+        desk.with_mutex { d =>
+            d.busy -= 1
+            let arrived = std.mem.take(mut reply)
+            if d.wanted.contains(job.ticket) && move arrived is .Some(answer) { d.done.push((job.ticket, move answer)) }
+        }
     }
+}
+
+/// Lets no other request start and says whether one is still with a server. WinHTTP cannot be told to give
+/// up a request from another thread, so whoever closes the app then ends the process instead of waiting.
+priv fn close_web(jobs: std.sync.Channel<WebJob>, desk: Shared<Mutex<WebDesk>>) -> bool {
+    let busy = desk.with_mutex { d =>
+        d.closing = true
+        d.busy > 0
+    }
+    jobs.close()
+    busy
 }
 
 priv fn fetch(r: playcaddy.app.WebRequest) -> playcaddy.app.WebReply needs { playcaddy.winshim.PlatformHost } {
@@ -51,12 +80,12 @@ priv fn fetch(r: playcaddy.app.WebRequest) -> playcaddy.app.WebReply needs { pla
     if !r.accept.is_empty() { headers.push(playcaddy.winshim.HttpHeader { name: "Accept", value: std.Redacted.new(r.accept.clone()) }) }
     if r.authorization is .Some(secret) { headers.push(playcaddy.winshim.HttpHeader { name: "Authorization", value: secret.clone() }) }
     let asked = try playcaddy.winshim.https_request(playcaddy.winshim.HttpRequest { url: r.url.clone(), headers, timeout_ms: r.timeout_ms, max_response_bytes: r.max_bytes })
-    match asked {
-        .Ok(response) => .Answer { status: response.status_code, headers: told_headers(response), body: response.body.clone() },
-        .Err(.Contract(.ResponseTooLarge)) => .TooLarge,
-        .Err(.Host(e)) if e.status == .TooLarge => .TooLarge,
-        .Err(_) => .NoAnswer,
+    if asked is .Err(e) {
+        return if e is .Contract(.ResponseTooLarge) || (e is .Host(h) && h.status == .TooLarge) { .TooLarge } else { .NoAnswer }
     }
+    let .Ok(response) = move asked else { return .NoAnswer }
+    let headers = told_headers(response)
+    .Answer { status: response.status_code, headers, body: std.mem.take(mut response.body) }
 }
 
 /// Never cookies nor anything else that says who he is.

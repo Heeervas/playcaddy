@@ -34,22 +34,18 @@ priv fn imported_library(plugin: str) -> str {
 
 // ---- One call, one transaction, once ----
 
-@derive(std.Json)
-priv struct AppliedWrite { job: i64, key: str, reply: str }
-
 /// Runs one write of a plugin in its own transaction. The same key again from the same job, as after a
 /// retry, is answered with the first reply and changes nothing. A later job that sends the same content
-/// means it again: only the last write to each `target` is remembered, where no plugin can read it.
+/// means it again. What was answered is kept where no plugin can read it, until the job ends.
 pub fn plugin_write(mut db: Database, w: PluginWriter, target: str, key: str, body: |mut Database| -> str from { body } fails E) -> str
     needs { std.sys.Clock, std.sys.Fs } fails { DbError, E } {
     db.sync_clock()
     let owner = "${w.plugin}/writes"
+    let receipt = "${w.job}/$target/$key"
     db.with_transaction({ mut tx: Database =>
-        if get_plugin_kv(mut tx, owner, target)? is .Some(last) {
-            if (try std.json.decode<AppliedWrite>(last.value_json)).ok() is .Some(done) && done.job == w.job && done.key == key { return done.reply.clone() }
-        }
+        if get_plugin_kv(mut tx, owner, receipt)? is .Some(done) { return done.value_json.clone() }
         let reply = body(mut tx)?
-        let _ = set_plugin_kv(mut tx, owner, target, std.json.encode(AppliedWrite { job: w.job, key: key.clone(), reply: reply.clone() }))?
+        let _ = set_plugin_kv(mut tx, owner, receipt, reply)?
         reply
     })?
 }
@@ -403,18 +399,56 @@ priv fn known_copy(mut db: Database, plugin: str, patch: GamePatch) -> Option<i6
     .None
 }
 
-/// The imported games of that store with this title. Playnite sometimes kept another of a store's several ids.
-priv fn same_title(mut db: Database, plugin: str, patch: GamePatch) -> Vec<i64> needs { std.sys.Fs } fails { DbError } {
-    let imported = imported_library(plugin)
-    // Steam and GOG use one product id everywhere, so an equal title under another id is another game.
-    if imported == plugin || plugin == "steam-library" || plugin == "gog-library" { return [] }
+priv fn only(text: str, digits: bool, lower: bool, upper: bool) -> bool {
+    !text.is_empty() && std.bytes.of_str(text).all { b => (digits && b >= '0' && b <= '9') || (lower && b >= 'a' && b <= 'z') || (upper && b >= 'A' && b <= 'Z') }
+}
+
+/// The forms of id that a store uses, as Playnite kept them or as the store's plugin gives them; "" for any
+/// other. Only between two forms can a title say that two ids are one game. A store that is not here (Steam,
+/// GOG, Epic, Battle.net) has one form, so there every id is exact.
+priv fn id_form(plugin: str, id: str) -> str {
+    let end = id.rfind("_") ?? id.len()
+    let tail = if end < id.len() { id[end + 1..] } else { "" }
+    match plugin {
+        "xbox-library" => if id.starts_with("CONSOLE_") { "console" }        // CONSOLE_1993685552_Application
+            else if tail.len() == 13 && only(tail, true, true, false) { "package" }  // Atari.TotalChaos_xka83p2csqhz2
+            else if only(id, true, false, false) { "title" }                 // 1993685552
+            else if id.len() == 12 && only(id, true, false, true) { "product" } // 9NFM39PSFXJD
+            else { "" },
+        "playstation-library" => if id.len() < 9 || !only(id[..4], false, false, true) || !only(id[4..9], true, false, false) || !(id.len() == 9 || (id.len() == 12 && end == 9 && only(tail, true, false, false))) { "" }
+            else if id.starts_with("NPWR") { "trophies" }                    // NPWR04914_00
+            else { "game" },                                                 // CUSA00004_00, PPSA01234
+        "ea-library" => if id.starts_with("Origin.OFR.") || id.contains(":") { "offer" } // Origin.OFR.50.0001456, OFB-EAST:109551006
+            else if only(id, true, false, false) { "number" }
+            else { "" },
+        "ubisoft-library" => if only(id, true, false, false) { "launch" }    // 11903
+            else if id.len() == 36 && id.split("-").len() == 5 { "space" }
+            else { "" },
+        _ => "",
+    }
+}
+
+priv enum TitleMatch { Nobody, One(i64), Unclear }
+
+/// The imported game that this copy is, by its title. One that already has another id of the same form is another game.
+priv fn same_title(mut db: Database, plugin: str, patch: GamePatch) -> TitleMatch needs { std.sys.Fs } fails { DbError } {
+    let forms = [id_form(plugin, id) for id in patch.store_ids if !id_form(plugin, id).is_empty()]
     let wanted = title_key(patch.name)
-    if wanted.is_empty() { return [] }
-    let rows = db_query_params(mut db, """
-        SELECT s.game_id, g.name FROM game_sources s JOIN games g ON g.id = s.game_id WHERE s.plugin_id = ?
-        AND NOT EXISTS (SELECT 1 FROM game_sources o WHERE o.game_id = s.game_id AND o.plugin_id = ?)
-        """, [val_text(imported), val_text(plugin)], "imported copies")?
-    [col_i64(row, 0) for row in rows.rows if title_key(col_str(row, 1)) == wanted]
+    if wanted.is_empty() || forms.is_empty() { return .Nobody }
+    let rows = db_query_params(mut db, "SELECT s.game_id, g.name, s.store_game_id FROM game_sources s JOIN games g ON g.id = s.game_id WHERE s.plugin_id IN (?, ?) ORDER BY s.game_id",
+        [val_text(imported_library(plugin)), val_text(plugin)], "stored copies")?
+    let titled: Vec<i64> = []
+    let others: Vec<i64> = []
+    for row in rows.rows {
+        if title_key(col_str(row, 1)) != wanted { continue }
+        let id = col_i64(row, 0)
+        if !titled.contains(id) { titled.push(id) }
+        let form = id_form(plugin, col_str(row, 2))
+        if (form.is_empty() || forms.contains(form)) && !others.contains(id) { others.push(id) }
+    }
+    if titled.len() == others.len() { return .Nobody }
+    // Nobody can say which of several it is.
+    if titled.len() > 1 { .Unclear } else { .One(titled[0]) }
 }
 
 priv fn removed_key(plugin: str, store_id: str) -> str { "library/removed/$plugin/${store_id.ascii_lower_str()}" }
@@ -464,13 +498,15 @@ priv fn propose_one(mut db: Database, w: PluginWriter, item: std.json.Cursor, in
     let known = known_copy(mut db, w.plugin, patch)?
     if known.is_none() {
         if was_removed(mut db, w.plugin, patch.store_ids)? { return .None }
-        let alike = same_title(mut db, w.plugin, patch)?
-        if alike.len() > 1 { return .None }
-        if alike.len() == 1 { known = .Some(alike[0]) }
+        match same_title(mut db, w.plugin, patch)? {
+            .One(id) => known = .Some(id),
+            .Unclear => return .None,
+            .Nobody => (),
+        }
     }
     if known is .Some(id) {
         let filed = db_query_params(mut db, "SELECT 1 FROM game_sources WHERE game_id = ? AND store_game_id = ? COLLATE NOCASE", [val_i64(id), val_text(patch.store_ids[0])], "known id")?
-        if filed.is_empty() { upsert_game_source(mut db, GameSource { game_id: id, plugin_id: w.plugin.clone(), store_game_id: patch.store_ids[0].clone(), origin: w.plugin.clone() })? }
+        if filed.is_empty() && !was_removed(mut db, w.plugin, [patch.store_ids[0].clone()])? { upsert_game_source(mut db, GameSource { game_id: id, plugin_id: w.plugin.clone(), store_game_id: patch.store_ids[0].clone(), origin: w.plugin.clone() })? }
         if !insert_only { apply_patch(mut db, w, id, patch, true)? }
         return .Some(id)
     }
@@ -521,11 +557,18 @@ pub fn propose_hltb(mut db: Database, w: PluginWriter, params: str) needs { std.
 }
 
 @derive(std.Json)
-priv struct DuplicateProposal { group_key: str, primary_game_id: i64, member_game_ids: Vec<i64> }
+priv struct DuplicateProposal { group_key: str, primary_game_id: i64 = 0, member_game_ids: Vec<i64> }
 
 /// `duplicates.propose`: the copies of one game and which of them is shown. A group left with one copy goes.
-pub fn propose_duplicates(mut db: Database, _w: PluginWriter, params: str) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+/// Without copies it dissolves a group that this plugin made; about any other key it does nothing.
+pub fn propose_duplicates(mut db: Database, w: PluginWriter, params: str) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     let p = std.json.decode<DuplicateProposal>(params) catch { _ => fail .InvalidArgument { detail: "a group needs group_key, primary_game_id and member_game_ids" } }
+    if p.member_game_ids.is_empty() && !p.group_key.trim().is_empty() {
+        let made = db_query_params(mut db, "SELECT g.id FROM duplicate_groups g JOIN plugin_kv k ON k.plugin_id = ? AND k.key = g.group_key WHERE g.group_key = ? AND k.value_json = ?",
+            [val_text(GROUP_MAKERS), val_text(p.group_key), val_text(std.json.encode(w.plugin))], "group of a plugin")?
+        if made.get(0) is .Some(row) { drop_group(mut db, col_i64(row, 0))? }
+        return
+    }
     if p.group_key.trim().is_empty() || p.group_key.len() > 512 || p.member_game_ids.len() < 2 || p.member_game_ids.len() > 256 || !p.member_game_ids.contains(p.primary_game_id) {
         fail .InvalidArgument { detail: "a group has a key, 2 to 256 copies and one of them first" }
     }
@@ -542,7 +585,10 @@ pub fn propose_duplicates(mut db: Database, _w: PluginWriter, params: str) needs
     let group_id = col_i64(row, 0)
     let _ = db_exec_params(mut db, "DELETE FROM duplicate_members WHERE group_id = ?", [val_i64(group_id)], "replace copies")?
     for id in p.member_game_ids { upsert_duplicate_member(mut db, DuplicateMemberRecord { group_id, game_id: id, is_primary: id == p.primary_game_id })? }
+    let _ = set_plugin_kv(mut db, GROUP_MAKERS, p.group_key, std.json.encode(w.plugin))?
     for old in left.rows { repair_duplicate_group(mut db, col_i64(old, 0))? }
+    // He may have hidden the copy that the plugin wants to show.
+    repair_duplicate_group(mut db, group_id)?
 }
 
 @derive(std.Json)
@@ -609,3 +655,6 @@ pub fn place_media(mut db: Database, w: PluginWriter, game_id: i64, change: Medi
 pub fn job_running(mut db: Database, job: i64, attempt: i64) -> bool needs { std.sys.Fs } fails { DbError } {
     !db_query_params(mut db, "SELECT 1 FROM jobs WHERE id = ? AND attempts = ? AND status = 'Running'", [val_i64(job), val_i64(attempt)], "running job")?.is_empty()
 }
+
+/// Forgets what was answered to jobs of one plugin that are over. Its only parameter is "<plugin>/writes".
+pub const FORGET_WRITES: str = "DELETE FROM plugin_kv WHERE plugin_id = ? AND CAST(key AS INTEGER) NOT IN (SELECT id FROM jobs WHERE status IN ('Queued','Running','Paused'))"

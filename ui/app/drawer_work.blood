@@ -2,11 +2,13 @@ namespace playcaddy.gui
 
 priv const PICTURE_BYTES: u64 = 32 * 1024 * 1024
 priv const THEME_BYTES: u64 = 65_536
+/// Files looked at before other requests get their turn: a few milliseconds.
+priv const MEASURE_STEPS: u64 = 256
 
 /// Everything the drawer does with the database and the disk, away from drawing. What goes wrong comes
 /// back as an answer, so that his changes are still there and he can read why.
 priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> DrawerData
-    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost } fails { playcaddy.app.AppError } {
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.LinkHost } fails { playcaddy.app.AppError } {
     match ask {
         .Start => DrawerData.Started { manifests: (try app.plugins()).ok(), themes: read_themes(app), taken: taken_names(app), own: read_own_theme(app) },
         .Load(id) => {
@@ -15,29 +17,62 @@ priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Drawer
         },
         .Facts(id) => {
             let (form, terms) = read_form(app, id) ?? (.None, [])
-            let folder = false
+            let can = MenuCan { listed: (try app.playlisted(id)).ok() ?? false, shortcut: app.opens_links(), pictures: ((try app.pictures_folder(id)).ok() ?? .None).is_some() }
             if (try app.metadata(id)).ok() is .Some(raw) {
                 let info = try std.sys.Fs.lstat(raw.game.install_directory)
-                folder = !raw.game.install_directory.is_empty() && info is .Ok(at) && at.kind == .Dir
+                can.folder = !raw.game.install_directory.is_empty() && info is .Ok(at) && at.kind == .Dir
             }
-            DrawerData.Facts { id, form, terms, folder }
+            DrawerData.Facts { id, form, terms, can }
         },
-        .Save { before, after, pictures, quiet } => save_form(mut app, before, after, pictures, quiet),
+        .Save { before, after, pictures, ticket, aside } => save_form(mut app, before, after, pictures, ticket, aside),
         .Hide(id, hidden) => {
             let done = try app.set_hidden(id, hidden)
-            told(done.is_ok(), if hidden { "Oculto. Lo tienes en Ocultos." } else { "De vuelta en la biblioteca." }, "No se pudo cambiar. El juego sigue como estaba.")
+            if done.is_ok() { .Hidden(hidden) } else { .Told("No se pudo cambiar. El juego sigue como estaba.", true) }
         },
         .Remove(id) => {
             let done = try app.remove_game(id)
-            told(done.is_ok(), "Eliminado de la biblioteca.", "No se pudo eliminar. El juego sigue en la biblioteca.")
+            if done.is_ok() { .Removed(id) } else { .Told("No se pudo eliminar. El juego sigue en la biblioteca.", true) }
         },
         .Folder(id) => {
             let done = try app.open_folder(id)
             if done.is_ok() { .Done } else { .Told("No se pudo abrir la carpeta.", true) }
         },
+        .Pictures(id) => {
+            let done = try app.open_pictures(id)
+            if done.is_ok() { .Done } else { .Told("No se pudo abrir la carpeta de imágenes.", true) }
+        },
+        .Shortcut(id) => match try app.create_shortcut(id) {
+            .Ok(path) => .Told("Acceso directo creado en $path", false),
+            .Err(_) => .Told("No se pudo crear el acceso directo.", true),
+        },
+        .Listed(id, listed) => {
+            let done = try app.set_playlisted(id, listed)
+            if done.is_ok() { .Listed(id, listed) } else { .Told("No se pudo cambiar la lista. Sigue como estaba.", true) }
+        },
+        .Measure(id) => match try app.measure(id) {
+            .Ok(true) => .Measured(id, .Going),
+            .Ok(false) => .Told("Ya se está calculando.", false),
+            .Err(_) => .Told("La carpeta del juego ya no está donde estaba.", true),
+        },
+        .MeasureOn(id) => match try app.measure_on(id, MEASURE_STEPS) {
+            .Ok(result) => .Measured(id, result),
+            .Err(_) => .Told("No se pudo guardar el tamaño.", true),
+        },
+        .Uninstall(id) => {
+            let done = try app.open_uninstall(id, uninstall_uri(app, id))
+            if done.is_ok() { .Done } else { .Told("No se pudo abrir la desinstalación.", true) }
+        },
         .Web(id, url) => {
             let done = try app.open_link(id, url)
             if done.is_ok() { .Done } else { .Told("No se pudo abrir el enlace.", true) }
+        },
+        .Keep(text) => {
+            // Not a thing to trouble him with: the changes themselves are still in front of him.
+            .Kept((try app.save_settings([(playcaddy.app.DRAFTS_KEY.clone(), text.clone())])).is_ok())
+        },
+        .Find(id) => match try find_game(app, id) {
+            .Ok(there) => .Found(id, there),
+            .Err(_) => .Told("No se pudo leer la biblioteca. Tus cambios siguen aquí; vuelve a intentarlo.", true),
         },
         .Settings(entries) => .SettingsDone((try app.save_settings(entries)).is_ok()),
         .Theme(files) => {
@@ -64,8 +99,6 @@ priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Drawer
     }
 }
 
-priv fn told(ok: bool, good: str, bad: str) -> DrawerData { if ok { .Told(good.clone(), false) } else { .Told(bad.clone(), true) } }
-
 priv fn read_form(app: playcaddy.app.AppRuntime, id: i64) -> (Option<playcaddy.model.GameForm>, Vec<playcaddy.model.TermList>) needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
@@ -74,19 +107,30 @@ priv fn read_form(app: playcaddy.app.AppRuntime, id: i64) -> (Option<playcaddy.m
     (form, terms)
 }
 
-priv fn save_form(mut app: playcaddy.app.AppRuntime, before: playcaddy.model.GameForm, after: playcaddy.model.GameForm, files: Vec<(str, str)>, quiet: bool) -> DrawerData
+priv fn save_form(mut app: playcaddy.app.AppRuntime, before: playcaddy.model.GameForm, after: playcaddy.model.GameForm, files: Vec<(str, str)>, ticket: u64, aside: str) -> DrawerData
     needs { std.sys.Fs, std.sys.Clock } {
     let id = after.game_id
+    let quiet = ticket == 0
     let pictures: Vec<playcaddy.app.NewPicture> = []
     for file in files {
         let read = (try read_picture(file.0, file.1)).ok()
         if read is .Some(picture) { pictures.push(picture.clone()) }
         else { return .SaveFailed { id, text: "No se pudo leer ${file.1}. No se ha guardado nada.", quiet } }
     }
-    let done = (try app.save_game(before, after, pictures)).ok()
+    let done = (try app.save_game(before, after, pictures, ticket, aside)).ok()
     let .Some(placed) = done else { return .SaveFailed { id, text: "No se pudo guardar. Vuelve a intentarlo; tus cambios siguen aquí.", quiet } }
     let (form, terms) = read_form(app, id) ?? (.None, [])
     .Saved { now: form ?? after.clone(), placed: placed.clone(), terms, quiet }
+}
+
+priv fn find_game(app: playcaddy.app.AppRuntime, id: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    match try playcaddy.db.get_game(mut db, id) {
+        .Ok(_) => true,
+        .Err(.NotFound { .. }) => false,
+        .Err(_) => fail playcaddy.app.AppError.Database,
+    }
 }
 
 /// The file must really be a picture; its name decides nothing.

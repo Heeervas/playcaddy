@@ -3,10 +3,14 @@
 namespace playcaddy.renderer
 
 @derive(Copy, Eq)
-pub enum FacetsMsg { Clear, Close, Save, Row(u64), Chip(u64) }
+pub enum FacetsMsg { Clear, Close, Save, Row(u64), Chip(u64),
+    /// Leaves the rail's view or store and keeps the filters.
+    WholeLibrary, ClearQuery,
+    /// Filters, search and view at once.
+    Everything }
 
 @derive(Copy, Eq)
-pub enum FacetRowKind { Section, Group, Find, Name, Value, Radio, Switch, Action, Note }
+pub enum FacetRowKind { Section, Group, Caption, Find, Name, Value, Radio, Switch, Action, Note }
 
 pub struct FacetRow {
     pub kind: FacetRowKind,
@@ -19,8 +23,19 @@ pub struct FacetRow {
     pub on: bool = false,
 }
 
+/// Why no game is shown, and the steps that would each bring some back.
+pub struct EmptyNote { pub title: str = "", pub note: str = "", pub steps: Vec<(str, FacetsMsg)> = [] }
+
 pub struct FacetsView {
+    /// Filled only while the library shows no game.
+    pub empty: EmptyNote = EmptyNote {},
+    /// Opened from the pill that stands for the stores without one.
+    pub from_more: bool = false,
     pub loaded: bool = false,
+    /// The library could not be read; it is tried again shortly.
+    pub failed: bool = false,
+    /// Names of the stores chosen in the panel.
+    pub stores: Vec<str> = [],
     pub rows: Vec<FacetRow> = [],
     /// What is chosen, in words, for the strip above the library.
     pub chips: Vec<str> = [],
@@ -36,8 +51,11 @@ pub struct FacetsView {
 pub const FILTERS: f32 = 340.0
 /// From this window width the panel stands beside the library; below, it covers it.
 pub const FILTERS_BESIDE: f32 = 900.0
+/// The details view also shows a list, so its page needs more before the panel fits beside it.
+priv const FILTERS_BESIDE_CINEMA: f32 = 1025.0
 priv const FILTERS_HEAD: f32 = 56.0
 priv const FILTERS_FOOT: f32 = 60.0
+priv const FILTERS_EMPTY: f32 = 66.0
 priv const CHIPS: f32 = 46.0
 priv const PANEL_PAD: f32 = 16.0
 
@@ -46,16 +64,28 @@ pub fn facet_row_height(kind: FacetRowKind) -> f32 {
         .Section | .Group => 46.0,
         .Find | .Name => 46.0,
         .Switch => 61.0,
+        .Caption => 40.0,
         .Note => 42.0,
         .Value | .Radio | .Action => 36.0,
     }
 }
 
+/// Rows that belong to no section above them.
+pub fn starts_block(kind: FacetRowKind) -> bool { kind is .Section | .Group | .Caption | .Switch }
+
+/// Whether the open panel lies over the library instead of standing beside it.
+pub fn panel_covers(c: Chrome, window: f32) -> bool { window < (if c.view == .Details { FILTERS_BESIDE_CINEMA } else { FILTERS_BESIDE }) }
+
+/// Over the library, the panel hides the page that says why it is empty, so it says it itself.
+priv fn panel_says_empty(c: Chrome, window: f32) -> bool { panel_covers(c, window) && !c.facets.empty.title.is_empty() }
+
 /// Height the rows scroll in.
-pub fn facets_room(vp: playcaddy.theme_engine.Viewport) -> f32 { std.f32.max(1.0, vp.height - 56.0 - FILTERS_HEAD - FILTERS_FOOT) }
+pub fn facets_room(c: Chrome, vp: playcaddy.theme_engine.Viewport) -> f32 {
+    std.f32.max(1.0, vp.height - 56.0 - FILTERS_HEAD - FILTERS_FOOT - (if panel_says_empty(c, vp.width) { FILTERS_EMPTY } else { 0.0 }))
+}
 
 /// The panel's width when it covers the library: a strip of it stays visible to go back to.
-pub fn facets_width(window: f32) -> f32 { if window >= FILTERS_BESIDE { FILTERS } else { std.f32.min(440.0, window - RAIL) } }
+pub fn facets_width(c: Chrome, window: f32) -> f32 { if panel_covers(c, window) { std.f32.min(440.0, window - RAIL) } else { FILTERS } }
 
 /// Open, or with something chosen, the strip has its place whatever it says: picking and removing
 /// values never moves the games.
@@ -66,7 +96,16 @@ pub fn chips_height(c: Chrome) -> f32 {
 /// Buttons under the rows, in keyboard order.
 pub fn facets_foot(c: Chrome, window: f32) -> Vec<(str, FacetsMsg)> {
     let foot: Vec<(str, FacetsMsg)> = []
-    if window < FILTERS_BESIDE { foot.push(("Ver los juegos", .Close)) }
+    if panel_says_empty(c, window) {
+        foot.push(("Cerrar", .Close))
+        // The panel has room for two of them.
+        for i in 0..std.num.min(2, c.facets.empty.steps.len()) {
+            let (label, step) = c.facets.empty.steps[i]
+            foot.push((if step == .Clear { "Borrar todo" } else { label.clone() }, step))
+        }
+        return foot
+    }
+    if panel_covers(c, window) { foot.push(("Ver los juegos", .Close)) }
     if !c.facets.chips.is_empty() {
         foot.push(("Guardar filtro", .Save))
         foot.push(("Borrar todo", .Clear))
@@ -124,8 +163,8 @@ priv fn draw_chips(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, lo
 
 priv fn draw_filters(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
     let window = v.width()
-    let width = facets_width(window)
-    let room = facets_room(playcaddy.theme_engine.Viewport { width: window, height: v.height() })
+    let width = facets_width(s.chrome, window)
+    let room = facets_room(s.chrome, playcaddy.theme_engine.Viewport { width: window, height: v.height() })
     let bg = v.style(ui.Style { bg: .Some(ink_to_ui_color(t.palette.surface)) })
     v.row("filters", ui.Box { w: .Fixed(width), h: .Fill, style: bg }) { v =>
         v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: look.hair })
@@ -139,12 +178,20 @@ priv fn draw_filters(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, 
             hair_line(mut v, "rule", look)
             draw_facet_rows(s, t, look, width - 1.0, room, mut v)
             hair_line(mut v, "foot-rule", look)
+            let says_empty = panel_says_empty(s.chrome, window)
+            if says_empty {
+                v.col("empty", ui.Box { h: .Fixed(FILTERS_EMPTY), justify: .End, gap: 3.0, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { v =>
+                    v.text("title", one_line(mut v, s.chrome.facets.empty.title, type_font(t, 1.0, FACE_STRONG), width - 2.0 * PANEL_PAD), look.strong)
+                    v.text("note", one_line(mut v, s.chrome.facets.empty.note, type_font(t, 0.88, ui.FACE_USER), width - 2.0 * PANEL_PAD), look.note)
+                }
+            }
             v.row("foot", ui.Box { h: .Fixed(FILTERS_FOOT - 2.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { v =>
                 let foot = facets_foot(s.chrome, window)
-                if foot.is_empty() { v.text("hint", "Elige uno o varios valores", look.note) }
+                if foot.is_empty() && !s.chrome.facets.failed { v.text("hint", "Elige uno o varios valores", look.note) }
                 for i in 0..foot.len() {
                     let focus = s.chrome.facets.cursor == .Some(s.chrome.facets.rows.len() + i)
-                    if foot[i].1 == .Close && !focus { primary_button(mut v, t, "foot-$i", "", foot[i].0, 34.0, t.radii.control, .Facets(foot[i].1)) }
+                    let main = if says_empty { i == 1 } else { foot[i].1 == .Close }
+                    if main && !focus { primary_button(mut v, t, "foot-$i", "", foot[i].0, 34.0, t.radii.control, .Facets(foot[i].1)) }
                     else { ghost_button(mut v, t, look, "foot-$i", "", foot[i].0, Spot { focus }, .Facets(foot[i].1)) }
                 }
             }
@@ -155,7 +202,9 @@ priv fn draw_filters(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, 
 priv fn draw_facet_rows(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, width: f32, room: f32, mut v: ui.View<RendererMsg>) {
     let f = s.chrome.facets
     if !f.loaded {
-        v.col("loading", ui.Box { h: .Fixed(room), pad: ui.Insets.all(PANEL_PAD) }) { v => v.text("text", "Preparando los filtros…", look.muted) }
+        v.col("loading", ui.Box { h: .Fixed(room), pad: ui.Insets.all(PANEL_PAD) }) { v =>
+            v.text_box("text", if f.failed { "No se ha podido leer la biblioteca. Se vuelve a intentar en unos segundos." } else { "Preparando los filtros…" }, .Fill, .Hug, look.muted)
+        }
         return
     }
     let at = if t.effects.motion { v.spring("scroll", f.scroll, motion.SWIFT) } else { f.scroll }
@@ -181,10 +230,10 @@ priv fn draw_facet_rows(s: RendererState, t: playcaddy.theme_engine.ResolvedThem
             for i in first..end { facet_row(s, t, look, i, width, false, mut v) }
         }
         // Deep in a long list its heading stays in reach, until the next one pushes it out.
-        if head is .Some(section) && first < f.rows.len() && f.rows[first].kind != .Section && f.rows[first].kind != .Group {
+        if head is .Some(section) && first < f.rows.len() && !starts_block(f.rows[first].kind) {
             let next = first
             let below = top - at
-            while next < end && f.rows[next].kind != .Section && f.rows[next].kind != .Group {
+            while next < end && !starts_block(f.rows[next].kind) {
                 below += facet_row_height(f.rows[next].kind)
                 next += 1
             }
@@ -218,7 +267,8 @@ priv fn facet_row(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, loo
     let ground = v.style(ui.Style { bg: if pinned { .Some(ink_to_ui_color(p.surface)) } else { .None } })
     let face = v.style(ui.Style { radius: t.radii.control, hover_bg: .Some(look.hover), pressed_bg: .Some(look.pick_hover), border: .Some(ink_to_ui_color(p.focus)), border_w: if focus { 2.0 } else { 0.0 } })
     v.col(row.key, ui.Box { h: .Fixed(high), style: ground, justify: .Center, pad: ui.Insets.xy(edge, 0.0) }) { v =>
-        if i > 0 && !pinned && row.kind is .Section | .Group | .Switch {
+        // A caption already drew the line above its first section.
+        if i > 0 && !pinned && starts_block(row.kind) && s.chrome.facets.rows[i - 1].kind != .Caption {
             v.row("rule", ui.Box { h: .Fixed(1.0), pad: ui.Insets.xy(PANEL_PAD - 8.0 - edge, 0.0) }) { v => hair_line(mut v, "line", look) }
         }
         match row.kind {
@@ -245,6 +295,9 @@ priv fn facet_row(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, loo
                     if row.label.is_empty() && !live { v.text("hint", row.note, look.muted) }
                     else { v.text("text", if live { "${row.label}│" } else { row.label.clone() }, look.body) }
                 }
+            },
+            .Caption => {
+                v.row("row", ui.Box { h: .Fill, align: .End, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 2.0 } }) { v => v.text("name", row.label, look.note) }
             },
             .Note => {
                 flow_text(mut v, "row", row.label, look.note, type_font(t, 0.88, ui.FACE_USER), inner - 30.0, 18.0)

@@ -9,6 +9,8 @@ priv struct HubStore {
     year: i64 = 0,
     /// The request the open tab is waiting for.
     asked: Option<HubAsk> = .None,
+    /// The game he chose to light the lounge, also while it cannot.
+    backdrop: Option<i64> = .None,
     /// The window's width on the last frame.
     width: f32 = 0.0,
 }
@@ -28,6 +30,23 @@ priv fn hub_refresh(mut live: Live) {
     live.state.chrome.hub.waiting = true
 }
 
+/// The game that lights the lounge from now on, or none: then it is the last one he played.
+priv fn hub_backdrop(mut live: Live, game: Option<i64>) {
+    let old = live.hub.backdrop ?? 0
+    live.hub.backdrop = game
+    hub_lit(mut live)
+    settings_send(mut live, [(BACKDROP.clone(), "${game ?? 0}")], [(BACKDROP.clone(), "$old")])
+    drawer_note(mut live, if game.is_some() { "Ahora es el fondo de Inicio." } else { "Inicio vuelve al fondo del último juego." }, false)
+}
+
+/// The game he chose lights the lounge only while it is in his library, not hidden, and its picture can be read.
+priv fn hub_lit(mut live: Live) {
+    live.state.chrome.hub.backdrop = .None
+    let .Some(id) = live.hub.backdrop else { return }
+    let .Some(row) = live.rows.get_view(id) else { return }
+    if !row.is_hidden && !live.art.missing.contains(playcaddy.renderer.art_key(.Glow, id)) { live.state.chrome.hub.backdrop = .Some(id) }
+}
+
 priv fn hub_open(mut live: Live) {
     live.state.chrome.hub.focus = ui.Id.none()
     let _ = live.desktop.nav.dispatch(.Focus(.Grid))
@@ -40,13 +59,9 @@ priv fn hub_session_ended(mut live: Live) {
     if live.state.chrome.page == .Hub { hub_refresh(mut live) }
 }
 
-/// Selects a game in the library, clearing a filter that hides it.
+/// Selects a game in the library, clearing whatever hides it.
 priv fn hub_choose(mut live: Live, id: i64) -> bool {
-    if !live.desktop.select_game(id) {
-        live.desktop.set_query("")
-        let _ = live.desktop.select_sidebar(.AllGames)
-        if !live.desktop.select_game(id) { return false }
-    }
+    if !reveal(mut live, id) { return false }
     project(mut live)
     true
 }
@@ -121,17 +136,22 @@ priv fn hub_place(rows: Vec<Vec<playcaddy.renderer.HubStop>>, focus: ui.Id) -> O
     .None
 }
 
+/// The game of the card the keyboard is on.
+priv fn hub_focused(live: Live) -> Option<i64> {
+    let rows = playcaddy.renderer.hub_stops(live.state)
+    let .Some((r, c)) = hub_place(rows, live.state.chrome.hub.focus) else { return .None }
+    match rows[r][c].msg {
+        .Open(id) => .Some(id),
+        .Play(id) => .Some(id),
+        _ => .None,
+    }
+}
+
 /// What F, the menu key and the controller's X and Y do: they act on the focused card's game, or on nothing.
 /// True when the action was the lounge's to handle.
 priv fn hub_action(mut live: Live, action: playcaddy.navigation.NavigationAction, now: u64) -> bool {
     if !hub_listens(live) || !(action is .ContextMenu | .ToggleFavorite) { return false }
-    let rows = playcaddy.renderer.hub_stops(live.state)
-    let .Some((r, c)) = hub_place(rows, live.state.chrome.hub.focus) else { return true }
-    let id: i64 = match rows[r][c].msg {
-        .Open(id) => id,
-        .Play(id) => id,
-        _ => return true,
-    }
+    let .Some(id) = hub_focused(live) else { return true }
     if action == .ContextMenu {
         hub_message(mut live, .Menu(id), now)
         return true
@@ -155,7 +175,9 @@ priv fn hub_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bool 
             if at is .Some((r, c)) {
                 let focus = live.state.chrome.hub.focus
                 hub_message(mut live, rows[r][c].msg, now)
-                live.state.chrome.hub.focus = focus
+                // Another tab does not have the control he was on: then he is on that tab's name.
+                let there = playcaddy.renderer.hub_stops(live.state)
+                live.state.chrome.hub.focus = if hub_place(there, focus).is_some() { focus } else { playcaddy.renderer.hub_id(there[0][0].path) }
             }
         },
         .PageUp | .PageDown => { live.scroll_details += live.state.last_viewport.height * (if key == .PageUp { -0.8f32 } else { 0.8 }) },
@@ -207,6 +229,7 @@ priv fn hub_follow(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererMs
 /// Another width moves the focused control elsewhere on the page, so the page goes after it.
 priv fn hub_settle(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>) {
     if live.state.chrome.page != .Hub { return }
+    hub_lit(mut live)
     live.state.chrome.hub.scrolled = scene.scroll_of(playcaddy.renderer.hub_page(live.state.chrome.hub.tab).0)
     if live.hub.width != live.state.last_viewport.width {
         live.hub.width = live.state.last_viewport.width
@@ -225,8 +248,8 @@ priv fn hub_stand_in(mut live: Live, name: str) -> bool {
 /// The pictures this screen is about to draw, most important first.
 priv fn hub_art(live: Live, mut wants: Vec<ArtWant>) {
     let hub = live.state.chrome.hub
-    if playcaddy.renderer.hub_subject_game(live.state) is .Some(game) && live.state.game_backdrops.contains(game.id) {
-        want_game(live, .Glow, playcaddy.renderer.HubTile { game }, mut wants)
+    if playcaddy.renderer.hub_light(live.state) is .Some(id) {
+        wants.push(ArtWant { key: playcaddy.renderer.art_key(.Glow, id), path: live.state.game_backdrops.lookup(id) ?? "" })
     }
     let (cols, _) = playcaddy.renderer.shelf_columns(playcaddy.renderer.hub_width(live.state.last_viewport))
     match hub.tab {
@@ -262,7 +285,7 @@ priv fn want_stage(live: Live, tile: playcaddy.renderer.HubTile, mut wants: Vec<
 }
 
 priv fn want_game(live: Live, size: playcaddy.renderer.ArtSize, tile: playcaddy.renderer.HubTile, mut wants: Vec<ArtWant>) {
-    let cover = tile.game.cover_path.clone()
+    let cover = cover_of(live, tile.game)
     let path = if size is .Glow | .Stage { live.state.game_backdrops.lookup(tile.game.id) ?? cover } else { cover }
     wants.push(ArtWant { key: playcaddy.renderer.art_key(size, tile.game.id), path })
 }
