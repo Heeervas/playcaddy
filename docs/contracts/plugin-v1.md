@@ -70,7 +70,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
 | `sessions.query` `{"year"}` | `{"sessions":[{"game_id","year","month","duration_s"}],"has_more":false}` |
 | `kv.get` | `{"value":...}`, `null` when nothing is stored |
 | Every write | `{"ok":true,"accepted":true}`, only after its commit. `games.propose` adds `game_id`, or `game_ids` for a list. `kv.set` adds `stored`. A `null` value deletes the key. |
-| `achievements.upsert` | An empty `description`, `unlocked_icon` or `locked_icon` keeps the stored one. |
+| `achievements.upsert` | Empty means unknown, and unknown never erases: an empty field keeps the stored value. Only an achievement reported locked loses its `unlocked_at`. |
 | `jobs.enqueue` | `{"ok":true,"accepted":true,"queued":true,"job_id"}`. At most 200 wait for one plugin. |
 | `http.request` | `{"status_code","body"}`, whatever the status. `body` is text, or a list of bytes when it is not UTF-8. `retry_after_ms` and `headers` (`retry-after`, `x-rl-*`) only when the server sent them; cookies never. Asks: `url`, `headers` (`Accept`, `Authorization`), `timeout_ms` (1 to 10 seconds), `max_response_bytes` (at most 900,000). |
 | `media.import` | `{"ok":true,"accepted":true,"imported":true,"media_id"}`, or `"kept":true` when the picture he has stays; then nothing is downloaded. Asks: `game_id`, `role`, `url`, `idempotency_key`. |

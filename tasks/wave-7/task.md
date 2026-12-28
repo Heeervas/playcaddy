@@ -86,7 +86,7 @@ The web and the sealing of keys go through `core/winhost/bridge.c`, which only t
 1. One real request to a public page, without any of his data.
 2. One test value sealed for a plugin: it opens for that plugin and for no other.
 3. Closing the app while a server does not answer: gone in under half a second. On Linux, with a request stuck on purpose: 0.01 s, and 28.8 s when it still waited for the thread.
-4. Links: start the app without `--data-dir` where nobody has `playcaddy://`, and open `playcaddy://details/<id>` from Flow Launcher. This writes in his registry, so it waits for his word.
+4. Links: start the app without `--data-dir` where nobody has `playcaddy://`, and open `playcaddy://details/<id>` from Flow Launcher. This writes in his registry, so it waits for his word. It writes, for his user only, `HKCU\Software\Classes\playcaddy` (default `URL:playcaddy` and an empty `URL Protocol`) and `HKCU\Software\Classes\playcaddy\shell\open\command` (default `"<path of PlayCaddy>" "%1"`). To undo it: `reg delete HKCU\Software\Classes\playcaddy /f`; the app writes it again the next time it starts.
 
 ## Checkpoint
 - 2026-12-27: base, capture tool and Editorial Cinema built on real data; seams above compile.
