@@ -86,6 +86,7 @@ priv struct ArtState {
     window: Option<(u64, u64)> = .None,
     /// Make space in bounded steps before a large upload, not all in its frame.
     reserve: u64 = 0,
+    reserve_foreground: bool = false,
     last_used: Map<i64, u64> = [],
     /// When the working set was last marked used; nothing marked then may be evicted.
     turn: u64 = 0,
@@ -301,7 +302,10 @@ priv fn request_art(mut live: Live, now: u64, send: (move ArtJob) -> bool) {
         if live.art.demand.is_some() { live.art.demand = .Some(art_demand(live, now)) }
     }
     live.art.over_budget = art_bytes(live.state) > art_budget(live.state)
-    if live.art.large_game.is_none() { live.art.reserve = 0 }
+    if live.art.large_game.is_none() {
+        live.art.reserve = 0
+        live.art.reserve_foreground = false
+    }
     let wants: Vec<ArtWant> = []
     if demand.overlay { drawer_art(live, mut wants) }
     let visible = if demand.full {
@@ -346,10 +350,14 @@ priv fn request_art(mut live: Live, now: u64, send: (move ArtJob) -> bool) {
 
 // Wait for offscreen victims to be retired in rest(), instead of blocking the
 // upload frame on dozens of GPU releases after a mode or picture-size change.
-priv fn reserving(mut live: Live, extra: u64) -> bool {
+// Foreground hero/logo proceeds when no cover is evictable so Fullscreen never stalls.
+priv fn reserving(mut live: Live, extra: u64, foreground: bool = false) -> bool {
     if art_bytes(live.state) + extra <= art_budget(live.state) { return false }
+    if foreground && oldest_cover(live.art, live.art.turn).is_none() { return false }
     live.art.reserve = extra
+    live.art.reserve_foreground = foreground
     live.art.rested = false
+    live.art.demand = .None
     true
 }
 
@@ -361,8 +369,9 @@ priv fn request_hero(mut live: Live, id: i64, cover: str, wants: [ArtWant], send
         let path = live.state.game_logos.lookup(id) ?? ""
         let bytes = playcaddy.renderer.LOGO_MAX_W.to_u64() * playcaddy.renderer.LOGO_MAX_H.to_u64() * 4
         let extra = if path.is_empty() { 0u64 } else { bytes.saturating_sub(art.logo_bytes) }
-        if reserving(mut live, extra) { return true }
+        if reserving(mut live, extra, true) { return true }
         live.art.reserve = extra
+        live.art.reserve_foreground = true
         if send(.Logo { id, path }) { live.art.large_game = .Some(id) }
         else { live.art.demand = .None }
         return true
@@ -386,8 +395,9 @@ priv fn request_hero(mut live: Live, id: i64, cover: str, wants: [ArtWant], send
         else { tw.to_u64() * th.to_u64() * 4 + 96 * 54 * 4 }
     let replaced = art.mist_bytes + art.past_bytes + (if fade { 0u64 } else { art.hero_bytes })
     let extra = incoming.saturating_sub(replaced)
-    if reserving(mut live, extra) { return true }
+    if reserving(mut live, extra, true) { return true }
     live.art.reserve = extra
+    live.art.reserve_foreground = true
     if send(.Hero { id, path: if soft { cover.clone() } else { wide }, soft, w, h, limit }) { live.art.large_game = .Some(id) }
     else { live.art.demand = .None }
     true
@@ -423,7 +433,7 @@ priv fn finish_fade(mut live: Live, mut sh: ui.Window, now: u64) needs { ui.Wind
 }
 
 priv fn may_release(art: ArtState, now: u64) -> bool {
-    art.over_budget || now - art.last_interaction_ns >= INTERACTION_NS
+    art.over_budget || (art.reserve_foreground && art.reserve > 0) || now - art.last_interaction_ns >= INTERACTION_NS
 }
 
 priv fn rest(mut live: Live, mut sh: ui.Window, now: u64) needs { ui.WindowHost, Feedback } {
@@ -443,9 +453,9 @@ priv fn rest(mut live: Live, mut sh: ui.Window, now: u64) needs { ui.WindowHost,
         live.state.art.release(mut sh)
         live.art.demand = .None
     }
-    if !idle && !live.art.over_budget && live.art.reserve == 0 { return }
+    let reserve = if live.art.reserve_foreground || now - live.art.last_interaction_ns >= INTERACTION_NS { live.art.reserve } else { 0u64 }
+    if !idle && !live.art.over_budget && reserve == 0 { return }
     // A mode change or a new hero can put us over budget without a cover upload.
-    let reserve = if now - live.art.last_interaction_ns < INTERACTION_NS { 0u64 } else { live.art.reserve }
     let excess = if idle { 0u64 } else { (art_bytes(live.state) + reserve).saturating_sub(art_budget(live.state)) }
     live.art.over_budget = false
     for _ in 0..REST_STEP {
