@@ -182,7 +182,6 @@ priv fn refresh_targets(mut db: bsqlite.Database, scope: RefreshScope, roles: Ve
     }
     let missing = ""
     if scope is .MissingArtOnly {
-        if roles.is_empty() { fail AppError.InvalidAction }
         let tests = ["NOT EXISTS (SELECT 1 FROM media m WHERE m.game_id=g.id AND m.role='$role')" for role in roles if ART.find_index({ r => r == role }).is_some()]
         missing = " AND (${std.text.join(tests, " OR ")})"
     }
@@ -198,16 +197,32 @@ priv fn refresh_targets(mut db: bsqlite.Database, scope: RefreshScope, roles: Ve
     out
 }
 
+// Reject empty selections before opening the library or checking providers.
+priv fn refresh_selection(req: RefreshKind) -> RefreshProposal fails { AppError } {
+    let wanted = requested(req)
+    if req is .Metadata { scope, .. } | .ImagesOnly { scope, .. } {
+        if wanted.roles.is_empty() && (wanted.fields.is_empty() || scope is .MissingArtOnly) { fail AppError.InvalidAction }
+    }
+    wanted
+}
+
+// A Windows WAL reader refuses an existing -shm file. Use the same
+// connection mode as startup recovery, preserving read-only captures.
+priv fn refresh_connection(app: AppRuntime) -> bsqlite.Database needs { std.sys.Fs } fails { AppError } {
+    if app.read_only {
+        bsqlite.Database.open(std.path.join(app.root, "playcaddy.sqlite")) catch { _ => fail AppError.Database }
+    } else { raw_connection(app.root)? }
+}
+
 pub fn AppRuntime.plan_refresh_batch(app: AppRuntime, req: RefreshKind) -> RefreshBatchPlan
     needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    let wanted = refresh_selection(req)?
     let providers = eligible_refresh_providers(app, req)?
     let game_ids: Vec<i64> = []
     if req is .Metadata { scope, .. } | .ImagesOnly { scope, .. } {
-        let wanted = requested(req)
-        if wanted.fields.is_empty() && wanted.roles.is_empty() { fail AppError.InvalidAction }
-        let db = bsqlite.Database.open(std.path.join(app.root, "playcaddy.sqlite")) catch { _ => fail AppError.Database }
+        let db = refresh_connection(app)?
         defer bsqlite.Database.close(move db)
-        game_ids = refresh_targets(mut db, scope, wanted.roles) catch { AppError.InvalidAction => fail AppError.InvalidAction, _ => fail AppError.Database }
+        game_ids = refresh_targets(mut db, scope, wanted.roles) catch { _ => fail AppError.Database }
     }
     let total = if store_refresh(req) { providers.eligible.len() } else { game_ids.len() }
     RefreshBatchPlan { game_ids, providers: providers.eligible, skipped: providers.skipped, total }
@@ -376,14 +391,17 @@ pub fn AppRuntime.enqueue_refresh_batch(mut app: AppRuntime, req: RefreshKind) -
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN") catch { _ => fail AppError.Jobs }
     errdefer { let _ = try db.exec("ROLLBACK") }
-    let handle = begin_refresh(mut db, req, plan) catch { _ => fail AppError.Jobs }
+    let handle = begin_refresh(mut db, req, plan) catch {
+        AppError.InvalidAction => fail AppError.InvalidAction,
+        _ => fail AppError.Jobs,
+    }
     let _ = db.exec("COMMIT") catch { _ => fail AppError.Jobs }
     read_jobs(mut app, mut db)?
     handle
 }
 
 pub fn AppRuntime.refresh_batch_status(app: AppRuntime, batch_id: str) -> RefreshBatchStatus needs { std.sys.Fs } fails { AppError } {
-    let db = bsqlite.Database.open(std.path.join(app.root, "playcaddy.sqlite")) catch { _ => fail AppError.Database }
+    let db = refresh_connection(app)?
     defer bsqlite.Database.close(move db)
     let cursor = cursor_for(mut db, batch_id) catch { _ => fail AppError.Jobs }
     let rows = db.query_params("SELECT status FROM jobs WHERE id=?", [.Int(cursor.job)]) catch { _ => fail AppError.Jobs }

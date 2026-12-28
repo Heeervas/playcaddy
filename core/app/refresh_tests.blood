@@ -54,6 +54,75 @@ priv fn facts_request(scope: RefreshScope, mode: RefreshMode) -> RefreshKind {
     .Metadata { scope: scope.clone(), mode, fields: ["description", "critic_score", "genres", "links", "release_date"], providers: ["steam-metadata"] }
 }
 
+test "pr16b: refresh rejects an empty selection before accessing the library" {
+    let prefs = default_refresh_prefs()
+    apply_preset_select_none(mut prefs)
+    assert (try refresh_selection(build_refresh_request(prefs, .AllLibrary))) is .Err(.InvalidAction)
+    assert (try refresh_selection(facts_request(.MissingArtOnly, .MissingOnly))) is .Err(.InvalidAction)
+    assert !refresh_selection(facts_request(.Game(90), .MissingOnly))?.fields.is_empty()
+}
+
+// Keep the WAL between disjoint opens. Model Windows refusing the reader
+// even on hosts where bsqlite can normally share a WAL snapshot.
+priv layer LiveWal: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.ends_with("playcaddy.sqlite-wal") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.remove(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .Read && path.ends_with("playcaddy.sqlite-wal") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn check_wal_refresh(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginKeys }
+    fails { AppError, bsqlite.Error, std.sys.IoError } {
+    {
+        let db = raw_connection(app.root)?
+        defer bsqlite.Database.close(move db)
+        assert db.query("PRAGMA journal_mode")?.rows[0].vals[0].as_str() == .Some("wal")
+        let _ = db.exec("INSERT INTO games(id,name) VALUES(90,'WAL Game')")?
+    }
+    assert std.sys.Fs.exists(std.path.join(app.root, "playcaddy.sqlite-wal"))?
+    let handle = app.enqueue_refresh_batch(facts_request(.Game(90), .MissingOnly))?
+    assert !handle.batch_id.is_empty() && app.waiting == 1
+    let status = app.refresh_batch_status(handle.batch_id)?
+    assert status.current_game == "WAL Game" && status.current_provider == "steam-metadata"
+    let runner = PluginRunner.new()
+    let script = Mutex.new(Script { says: [READY, WORKED] })
+    defer { let _ = Mutex.into_inner(move script) }
+    provide { Scripted(script), OpenProbe, NoPlaces, NoWeb } {
+        claim_job(mut app, mut runner, false, std.sys.Clock.now())?
+        assert runner.busy() && newest(app)?.0 == "Running" && app.waiting == 0
+        turns(mut app, mut runner, 8)?
+    }
+    assert script.with({ s => s.started }) == 1 && newest(app)?.0 == "Succeeded"
+    assert app.refresh_batch_status(handle.batch_id)?.completed == 1
+    assert app.export_library(.Json)?.contains("WAL Game")
+    // Capture mode must not silently upgrade to a writable connection.
+    app.read_only = true
+    assert (try app.refresh_batch_status(handle.batch_id)) is .Err(.Database)
+    assert (try app.export_library(.Json)) is .Err(.Database)
+}
+
+test "pr16b: refresh enqueues, reads status and claims with a live WAL" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = refresh_profile()?
+        provide { LiveWal } { check_wal_refresh(mut app)? }
+    }
+}
+
+@tag("db_native")
+test "pr16b: refresh opens a WAL profile on disk without overlapping handles" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("core/app")?, "pr16b")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = AppRuntime.open(temp.join("profile")?, Startup {}, "ui/locales")?
+        provide { LiveWal } { check_wal_refresh(mut app)? }
+    }
+}
+
 @tag("db_native")
 test "refresh planning uses stored ids, visible pages, any missing role and ready plugins only" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
