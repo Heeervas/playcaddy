@@ -54,8 +54,13 @@ priv struct DrawerState {
     tries: u64 = 0,
     /// Where the keyboard was in the last frame.
     held: ui.Id = ui.Id.none(),
-    /// The control with the line around it, and whether it scrolls with the page.
+    /// Which way Tab was going, and, going round the panel, the frames spent and where the page had got to.
+    backwards: bool = false,
+    round: u64 = 0,
+    round_at: f32 = -1.0,
+    /// The control with the line around it, where it was in the last frame, and whether it scrolls with the page.
     ringed: ui.Id = ui.Id.none(),
+    ring_at: Option<ui.Rect> = .None,
     scrolls: bool = false,
     copy: Option<str> = .None,
     paste: Option<playcaddy.renderer.DraftField> = .None,
@@ -308,16 +313,15 @@ priv fn drawer_host(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rende
         }
     }
     if live.drawer.focus is .Some(id) {
+        // Asked again until it is there: a control still sliding in takes no focus from another.
         live.drawer.tries += 1
-        if scene.rect_of(id).is_some() {
-            live.drawer.focus = .None
-            scene.input_with(mut live, .Focus { id }, draw_live, live_message)
-            live.state.frame.mark_dirty()
-        } else if live.drawer.tries > 90 { live.drawer.focus = .None }
-        else { live.state.frame.mark_dirty() }
+        if scene.focused() == id || live.drawer.tries > 300 { live.drawer.focus = .None }
+        else if scene.rect_of(id).is_some() { scene.input_with(mut live, .Focus { id }, draw_live, live_message) }
+        live.state.frame.mark_dirty()
     }
     for key in std.mem.take(mut live.drawer.presses) { pad_key(mut live, mut scene, key) }
     menu_follow(mut live, mut scene)
+    skip_sheets(mut live, mut scene)
     focus_follow(mut live, mut scene)
     ring_follow(mut live, scene)
     draft_check_pictures(mut live)
@@ -357,22 +361,54 @@ priv fn pad_key(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererM
     live.drawer.heard = false
     if !(key is .Up | .Down) || seeking { scene.input_with(mut live, .Key { key, mods: ui.Mods {} }, draw_live, live_message) }
     if key == .Enter || live.drawer.heard { return }
+    live.drawer.backwards = key is .Up | .Left
     scene.input_with(mut live, .Key { key: .Tab, mods: ui.Mods { shift: key is .Up | .Left } }, draw_live, live_message)
+}
+
+/// Tab goes on past what only listens for clicks, the way it was going, so it goes round the panel and never
+/// stops on nothing. It only reaches what is in sight, so the page first goes to the end where he comes in; a long
+/// page learns its height on the way, so it is sent on until it no longer moves.
+priv fn skip_sheets(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>) {
+    if live.drawer.pointed || !playcaddy.renderer.is_sheet(scene.focused()) {
+        live.drawer.round = 0
+        live.drawer.round_at = -1.0
+        return
+    }
+    live.state.frame.mark_dirty()
+    let scroller = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)
+    let now = scene.scroll_of(scroller)
+    if live.drawer.round < 12 && now != live.drawer.round_at {
+        live.drawer.round += 1
+        live.drawer.round_at = now
+        if scene.rect_of(scroller) is .Some(page) {
+            let dy: f32 = if live.drawer.backwards { 100_000.0 } else { -100_000.0 }
+            scene.input_with(mut live, .Wheel { x: page.x + page.w * 0.5, y: page.y + 4.0, dy, precise: true }, draw_live, live_message)
+        }
+        return
+    }
+    for _ in 0..3 {
+        if !playcaddy.renderer.is_sheet(scene.focused()) { return }
+        scene.input_with(mut live, .Key { key: .Tab, mods: ui.Mods { shift: live.drawer.backwards } }, draw_live, live_message)
+    }
 }
 
 /// A clear line around the control he is on, unless he is using the mouse. The text boxes light up by themselves.
 priv fn ring_follow(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>) {
     let id = scene.focused()
     let ring: Option<ui.Rect> = .None
-    if live.state.chrome.drawer.open && !live.drawer.pointed && scene.focus_visible() && scene.field_route(id).is_none()
-        && scene.rect_of(id) is .Some(at) && scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) is .Some(page) && at.x >= page.x - 2.0 {
+    let was = live.drawer.ring_at
+    live.drawer.ring_at = scene.rect_of(id)
+    if live.state.chrome.drawer.open && !live.drawer.pointed && live.drawer.focus.is_none() && scene.focus_visible() && scene.field_route(id).is_none() && !playcaddy.renderer.is_sheet(id)
+        && live.drawer.ring_at is .Some(at) && scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) is .Some(page) {
         let foot = page.y + page.h
         if live.drawer.ringed != id {
             live.drawer.ringed = id
             live.drawer.scrolls = at.y < foot && at.y + at.h > page.y
         }
+        // While it moves, the panel sliding or the page scrolling, the line would trail behind it.
+        if was != .Some(at) { live.state.frame.mark_dirty() }
         // Scrolled out of sight, the line goes too.
-        if !live.drawer.scrolls || (at.y >= page.y - 1.0 && at.y + at.h <= foot + 1.0) { ring = .Some(at) }
+        else if !live.drawer.scrolls || (at.y >= page.y - 1.0 && at.y + at.h <= foot + 1.0) { ring = .Some(at) }
     }
     if ring == live.state.chrome.drawer.ring { return }
     live.state.chrome.drawer.ring = ring
@@ -387,17 +423,7 @@ priv fn focus_follow(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rend
     if !live.state.chrome.drawer.open || !scene.focus_visible() { return }
     let .Some(page) = scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) else { return }
     let .Some(at) = scene.rect_of(id) else { return }
-    // Past its last control Tab would go on behind the panel: it starts again at the first.
-    let around = at.x < page.x - 2.0
-    if around {
-        let first = playcaddy.renderer.drawer_first_id(live.state.chrome.drawer, live.state.chrome.drawer.draft.form.game_id)
-        let .Some(start) = scene.rect_of(first) else { return }
-        scene.input_with(mut live, .Focus { id: first }, draw_live, live_message)
-        live.drawer.held = first
-        live.state.frame.mark_dirty()
-        at = start
-    }
-    if at.y + at.h < page.y && !around { return }
+    if at.y + at.h < page.y { return }
     let below = at.y + at.h + 120.0 - page.y - page.h
     let above = page.y + 80.0 - at.y
     let dy = if below > 0.0 { std.f32.min(below, at.y - page.y) } else if above > 0.0 { -above } else { 0.0 }
