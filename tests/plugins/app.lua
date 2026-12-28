@@ -61,7 +61,7 @@ local METHODS = {
         return { ok = true, accepted = true, game_id = row.id }
     end,
     ['media.import'] = function(p)
-        assert(({ cover = 1, background = 1, logo = 1, icon = 1, trailer = 1 })[p.role], 'unknown role')
+        assert(({ cover = 1, background = 1, logo = 1, icon = 1, trailer = 1, microtrailer = 1 })[p.role], 'unknown role')
         assert(tostring(p.url):find('^https://[%w%.%-]+/[^/]'), 'a picture needs its address')
         imported[p.role] = p.url
         media[#media + 1] = { id = #media + 1, role = p.role }

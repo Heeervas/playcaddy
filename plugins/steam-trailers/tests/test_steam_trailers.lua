@@ -1,48 +1,159 @@
-local ACTION = 'steam-trailers.fetch'
-local DETAILS = 'https://store.steampowered.com/api/appdetails?l=english&cc=US&appids=990001'
-local PIECES = '{"990001":{"success":true,"data":{"steam_appid":990001,"movies":[{"id":5,"name":"Launch","thumbnail":"x","dash_h264":"https://video.akamai.steamstatic.com/a/dash.mpd",'
-    .. '"hls_h264":"https://video.akamai.steamstatic.com/a/hls.m3u8","highlight":true}]}}}'
-local WHOLE = '{"990001":{"success":true,"data":{"steam_appid":990001,"movies":[{"id":5,"name":"Launch","webm":{"480":"http://video.akamai.steamstatic.com/a/480.webm",'
-    .. '"max":"http://video.akamai.steamstatic.com/a/max.webm?t=1"},"highlight":true}]}}}'
+local ONE, ALL = 'steam-trailers.fetch', 'steam-trailers.all'
+local DETAILS = 'https://store.steampowered.com/api/appdetails?filters=movies&appids='
+local CLIP = 'https://video.akamai.steamstatic.com/store_trailers/%d/microtrailer.mp4'
 
-local function bought(body)
-    library({ id = 7, name = 'Moonlit Harbor 2', sources = json_array({ { game_id = 7, plugin_id = 'steam-library', store_game_id = '990001' } }) })
-    on(DETAILS, body or WHOLE)
+local function movies(app, ...)
+    local list = json_array()
+    for i, id in ipairs({ ... }) do
+        list[i] = { id = math.abs(id), name = 'Launch', highlight = id > 0, hls_h264 = 'https://video.akamai.steamstatic.com/a/hls.m3u8' }
+    end
+    return json_encode({ [app] = { success = true, data = { movies = list } } })
 end
 
-test('brings a trailer that is one file', function()
-    bought()
-    same(press(ACTION).message, 'Steam ha puesto el tráiler')
-    same(imported.trailer, 'https://video.akamai.steamstatic.com/a/max.webm?t=1')
+local function owned(id, app)
+    return { id = id, name = 'Moonlit Harbor ' .. id, sources = json_array({ { game_id = id, plugin_id = 'steam-library', store_game_id = app } }) }
+end
+
+local function shown(body)
+    library(owned(7, '990001'))
+    on(DETAILS .. '990001', body or movies('990001', -4, 5, 6))
+end
+
+test('brings the short clip of the video that Steam puts first', function()
+    shown()
+    same(press(ONE).message, 'Steam ha puesto el vídeo corto')
+    same(imported.microtrailer, CLIP:format(5))
+    -- None is highlighted: the first one.
+    shown(movies('990001', -4, -8))
+    press(ONE)
+    same(imported.microtrailer, CLIP:format(4))
 end)
 
-test('its own queued job, with its kind and payload, does the same', function()
-    bought()
-    same(queued('steam-trailers.fetch').ok, true)
-    same(imported.trailer, 'https://video.akamai.steamstatic.com/a/max.webm?t=1')
+test('a game of another store is found by the link to its page in Steam', function()
+    library({ id = 7, name = 'Moonlit Harbor 2', links = json_array({ { name = 'Steam', url = 'https://store.steampowered.com/app/990001/Moonlit/' } }) })
+    on(DETAILS .. '990001', movies('990001', 5))
+    same(view('game.context_actions').payload.actions[1].label, 'Traer el vídeo corto de Steam')
+    same(press(ONE).ok, true)
+    same(imported.microtrailer, CLIP:format(5))
 end)
 
-test('says that a trailer in pieces cannot be kept, and offers no button for it', function()
-    bought(PIECES)
-    fails(press(ACTION), 'Steam solo ofrece este tráiler por trozos, y PlayCaddy todavía no sabe juntarlos')
-    same(next(imported), nil)
+test('without a page in Steam there is no button, and a press says why', function()
+    library({ id = 7, name = 'Moonlit Harbor 2' })
     same(view('game.context_actions'), nil)
+    fails(press(ONE), 'no se sabe qué juego de Steam es: no viene de Steam ni tiene un enlace a su página')
 end)
 
-test('no trailer, no record, no Steam', function()
-    bought('{"990001":{"success":true,"data":{"steam_appid":990001}}}')
-    fails(press(ACTION), 'Steam no tiene ningún tráiler de este juego')
-    bought('{"990001":{"success":false}}')
-    fails(press(ACTION), 'Steam no tiene ficha de este juego; puede que ya no esté a la venta')
-    bought()
-    row.sources = json_array()
-    fails(press(ACTION), 'este juego no es de tu biblioteca de Steam')
+test('no video, no record, no clip, and the one he has stays', function()
+    shown('{"990001":{"success":true,"data":[]}}')
+    fails(press(ONE), 'Steam no tiene ningún vídeo de este juego')
+    shown('{"990001":{"success":false}}')
+    fails(press(ONE), 'Steam no tiene ficha de este juego; puede que ya no esté a la venta')
+    shown('{"990009":{"success":true,"data":{"movies":[{"id":5}]}}}')
+    same(press(ONE).ok, false)
+    shown()
+    refused['media.import'] = 'not_found'
+    fails(press(ONE), 'Steam no tiene ningún vídeo corto de este juego')
+    shown()
+    METHODS['media.import'], refused.import = function() return { ok = true, accepted = true, kept = true } end, METHODS['media.import']
+    same(press(ONE).message, 'Se queda el vídeo corto que ya tenía el juego')
+    METHODS['media.import'] = refused.import
 end)
 
-test('a record of another game brings nothing', function()
-    bought((WHOLE:gsub('"steam_appid":990001', '"steam_appid":990009')))
-    same(press(ACTION).ok, false)
-    same(next(imported), nil)
+-- ---- The whole library ----
+
+local brought
+
+local function shelve(count)
+    local rows = {}
+    for id = 1, count do
+        rows[id] = owned(id, tostring(1000 + id))
+        rows[id].media = json_array()
+    end
+    games(rows, 7)
+    brought = {}
+    METHODS['media.import'] = function(p)
+        assert(p.role == 'microtrailer')
+        brought[p.game_id] = p.url
+        return { ok = true, accepted = true, imported = true, media_id = 1 }
+    end
+    for id = 1, count do
+        on(DETAILS .. (1000 + id), movies(tostring(1000 + id), id))
+    end
+    return rows
+end
+
+-- Does the queue as the app does: a job that has to wait is done when its time comes.
+local function work()
+    local last, jobs, waits = nil, 0, 0
+    while queue[1] do
+        last, jobs = run_job(queue[1]), jobs + 1
+        if last.retry_after_s then
+            clock, waits = clock + last.retry_after_s, waits + 1
+            assert(waits < 100, 'it waits for ever')
+        else
+            table.remove(queue, 1)
+            if not last.ok then break end
+        end
+    end
+    return last, jobs, waits
+end
+
+local function rows_shown()
+    local rows = view('settings.steam-trailers').payload.rows
+    return { rows[2].value, rows[3].value }
+end
+
+test('the button of the card brings one for each game that has no video at all', function()
+    local rows = shelve(20)
+    rows[2].media = json_array({ { id = 1, role = 'trailer' } })
+    rows[3].media = json_array({ { id = 1, role = 'microtrailer' } })
+    rows[4].media = json_array({ { id = 1, role = 'cover' } })
+    rows[5].sources = json_array()
+    assert(view('settings.steam-trailers').payload.text:find('2 MB', 1, true))
+    same(press(ALL).ok, true)
+    same(work().ok, true)
+    same({ brought[1], brought[2], brought[3], brought[4], brought[5], brought[20] }, { CLIP:format(1), nil, nil, CLIP:format(4), nil, CLIP:format(20) })
+    same(rows_shown(), { '17', '0' })
+end)
+
+test('it keeps the pace of the store, and a game without a clip does not stop the others', function()
+    shelve(20)
+    local put = METHODS['media.import']
+    METHODS['media.import'] = function(p)
+        if p.game_id == 3 then error('not_found', 0) end
+        return put(p)
+    end
+    press(ALL)
+    local from = clock
+    local _, _, waits = work() -- three pages of the stand-in: 7, 7 and 6 games
+    assert(waits >= 2 and clock - from >= 14 * 1.5, 'it has to wait between one group and the next')
+    same(rows_shown(), { '19', '1' })
+end)
+
+test('without the web it stops and says so, and another press goes on with those that are missing', function()
+    local rows = shelve(12)
+    local put = METHODS['media.import']
+    METHODS['media.import'] = function(p)
+        if p.game_id == 10 then error('offline', 0) end
+        return put(p)
+    end
+    press(ALL)
+    local last = work()
+    same(last.ok, false)
+    assert(#last.error > 0 and not last.error:find('offline'), last.error)
+    for id in pairs(brought) do rows[id].media = json_array({ { id = 1, role = 'microtrailer' } }) end
+    queue, METHODS['media.import'] = {}, put
+    clock = clock + 60
+    press(ALL)
+    same(work().ok, true)
+    same(rows_shown(), { '3', '0' })
+end)
+
+test('nothing is missing', function()
+    shelve(0)
+    press(ALL)
+    same(work().ok, true)
+    same(rows_shown(), { '0', '0' })
 end)
 
 finish_tests()
