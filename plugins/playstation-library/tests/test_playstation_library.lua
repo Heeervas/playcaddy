@@ -90,7 +90,7 @@ local function lists(played, trophies)
 end
 
 test('played games keep their id, hours and last day', function()
-    web = lists('{"titles":[null,{"titleId":"CUSA12345_00","name":"Demo","category":"ps4_game","playDuration":"PT12H3M4S","lastPlayedDateTime":"2024-06-05T05:01:02.321Z"}],"totalItemCount":2}')
+    web = lists('{"titles":[null,{"titleId":"CUSA12345_00","name":"Demo","category":"ps4_game","playDuration":"PT12H3M4S","lastPlayedDateTime":"2024-06-05T05:01:02.321Z","concept":{"id":1,"media":{"images":[{}]}},"media":{}}],"totalItemCount":2}')
     assert(background().ok)
     local row = proposed().CUSA12345_00
     assert(row.name == 'Demo' and row.platforms[1] == 'PS4' and row.playtime_baseline_s == 43384 and row.is_installed == nil)
@@ -116,10 +116,25 @@ test('every page is read', function()
     assert(background().ok and select(2, proposed()) == 3)
 end)
 
+test('a list that stops before its end is said as far as it got, and what came is kept', function()
+    for _, last in ipairs({'{"titles":[],"totalItemCount":3}', '{"titles":null,"totalItemCount":3}', '<html>', (' '):rep(READABLE)}) do
+        calls = {}
+        web = function(url)
+            local offset = tonumber(url:match('offset=(%d+)'))
+            local body = offset == 2 and last or '{"titles":[{"titleId":"CUSA' .. offset .. '","name":"A"}],"totalItemCount":3}'
+            if url:find('/trophyTitles', 1, true) then body = '{"trophyTitles":[],"totalItemCount":0}' end
+            return encode({status_code = 200, body = body})
+        end
+        local reply = background()
+        assert(reply.code == 'partial' and reply.error == 'Se trajeron 2 de tus 3 juegos de PlayStation, el resto sigue como estaba')
+        assert(select(2, proposed()) == 2 and not kv.last)
+    end
+end)
+
 test('one list that fails keeps what the other gave, and is a failure in plain words', function()
     local good = lists('{"titles":[{"titleId":"CUSA1","name":"One"}],"totalItemCount":1}')
     web = function(url) return url:find('/trophyTitles', 1, true) and '{"status_code":429,"body":""}' or good(url) end
-    assert(said_well(background(), 'web_failed') and proposed().CUSA1)
+    assert(said_well(background(), 'no_trophies') and proposed().CUSA1)
     refused['games.propose'] = true
     assert(said_well(press('sync'), 'not_saved'))
 end)
@@ -132,6 +147,8 @@ test('the button of a game writes only that game and its cover, and needs an acc
     local picture = sent('media.import')[1]
     assert(picture.game_id == 7 and picture.role == 'cover' and picture.url == 'https://image.api.playstation.com/a.png')
     assert(resolve('game.context_actions', about).actions[1].id == 'playstation.refresh' and not resolve('game.context_actions', OTHER))
+    refused['media.import'] = true
+    assert(said_well(press('refresh', about), 'no_cover'))
     assert(said_well(press('refresh', row_of('CUSA9', false)), 'not_found') and said_well(press('refresh', OTHER), 'not_here'))
     refused['auth.request'] = true
     assert(said_well(press('refresh', about), 'no_account') and not resolve('game.context_actions', about))

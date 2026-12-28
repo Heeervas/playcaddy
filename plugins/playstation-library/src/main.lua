@@ -27,20 +27,26 @@ local function decode(s)
         pos = pos + 4
         return tonumber(assert(h), 16)
     end
+    -- Plain searches cost no steps for each byte, and an answer of a store is one long string full of escapes.
+    local slash = 0
     local function quoted()
         local parts
         pos = pos + 1
         while true do
-            local stop = assert(find(s, '["\\%c]', pos))
-            local text, c = sub(s, pos, stop - 1), sub(s, stop, stop)
-            pos = stop + 1
-            if not parts and c == '"' then return text end
+            if slash < pos then slash = find(s, '\\', pos, true) or #s + 1 end
+            local stop = find(s, '"', pos, true)
+            if stop and stop < slash then
+                local text = sub(s, pos, stop - 1)
+                pos = stop + 1
+                if not parts then return text end
+                parts[#parts + 1] = text
+                return table.concat(parts)
+            end
+            assert(slash < #s)
             parts = parts or {}
-            parts[#parts + 1] = text
-            if c == '"' then return table.concat(parts) end
-            assert(c == '\\')
-            local esc = s:sub(pos, pos)
-            pos = pos + 1
+            parts[#parts + 1] = sub(s, pos, slash - 1)
+            local esc = sub(s, slash + 1, slash + 1)
+            pos = slash + 2
             if esc == 'u' then
                 local n = hex()
                 if n >= 55296 and n <= 56319 then
@@ -167,11 +173,18 @@ local said = {
     web_failed = 'PlayStation no dio la lista de tus juegos, inténtalo más tarde',
     not_found = 'Tu cuenta de PlayStation no tiene datos de este juego',
     not_saved = 'No se pudieron guardar tus juegos de PlayStation',
+    no_trophies = 'Tus juegos de PlayStation ya están, pero faltan las listas de trofeos',
+    no_cover = 'Las horas ya están, pero no se pudo traer la carátula',
     not_here = 'Este juego no es de PlayStation',
     unknown_action = 'PlayStation no conoce esa acción',
 }
 local function failure(code)
     return encode({ok = false, code = code, error = said[code]})
+end
+-- The list ended before its end: he reads how far it got.
+local function partial(found, what)
+    local got = encode(#found.items) .. ' de tus ' .. (found.total and encode(found.total) .. ' ' or '') .. what
+    return encode({ok = false, code = 'partial', error = 'Se trajeron ' .. got .. ' de ' .. label .. ', el resto sigue como estaba'})
 end
 
 local function document(v)
@@ -247,9 +260,35 @@ local function account()
     return reply and text(reply.handle)
 end
 
-local function fetch(url, handle)
-    local reply = rpc('http.request', {url = url, auth_handle = handle, timeout_ms = 10000, max_response_bytes = 900000})
-    if reply and reply.status_code == 200 then return document(reply.body) end
+-- An answer of the app, whose body is text inside text, without the objects of these names. They are most of it, and
+-- reading them would take the steps that the games need.
+local UNREAD = {'\\"concept\\"', '\\"media\\"', '\\"definedTrophies\\"', '\\"earnedTrophies\\"'}
+local function trimmed(body)
+    for _, name in ipairs(UNREAD) do
+        local out, at = {}, 1
+        while true do
+            local _, colon = body:find(name, at, true)
+            local open, close
+            if colon then open, close = body:find('^%s*:%s*%b{}', colon + 1) end
+            if not open then break end
+            out[#out + 1] = body:sub(at, colon) .. ':null'
+            at = close + 1
+        end
+        out[#out + 1] = body:sub(at)
+        body = table.concat(out)
+    end
+    return body
+end
+
+-- `room` is how many bytes there are still steps for in this call.
+local READABLE = 230000
+local function fetch(url, handle, room)
+    local ask = {url = url, auth_handle = handle, timeout_ms = 10000, max_response_bytes = 900000}
+    local ok, answer = pcall(host_call, 'http.request', encode(ask))
+    answer = ok and trimmed(answer) or ''
+    if #answer > room then return nil, room end
+    local reply = document(answer)
+    return record(reply) and reply.status_code == 200 and document(reply.body), room - #answer
 end
 
 local function save(key, value, step)
@@ -286,20 +325,29 @@ local function propose(rows, step)
     return not failed, sent
 end
 
--- Every page of one of the two lists, or nothing when one of them could not be read.
-local PAGE, MOST = 100, 30
-local function all_pages(url, field, handle)
-    local out, offset = {}, 0
-    for _ = 1, MOST do
-        local page = fetch(url .. '?limit=' .. encode(PAGE) .. '&offset=' .. encode(offset), handle)
-        local items = record(page) and page[field]
-        if not items and record(page) and page.totalItemCount == 0 then return out end
-        if not is_list(items) then return nil end
-        for _, item in ipairs(items) do out[#out + 1] = item end
+-- One of the two lists, `whole` only when all that PlayStation announced has been read.
+local PAGE = 100
+local function all_pages(url, field, handle, room)
+    local found, offset = {items = {}}, 0
+    while true do
+        local page
+        page, room = fetch(url .. '?limit=' .. encode(PAGE) .. '&offset=' .. encode(offset), handle, room)
+        found.room = room
+        if not record(page) then return found end
+        local items, total = page[field], page.totalItemCount
+        found.total = valid_id(total) and total or nil
+        if not is_list(items) then
+            found.whole = total == 0
+            return found
+        end
+        for _, item in ipairs(items) do found.items[#found.items + 1] = item end
         offset = offset + #items
-        if #items == 0 or not valid_id(page.totalItemCount) or offset >= page.totalItemCount then return out end
+        if offset >= (found.total or 0) and (found.total or #items < PAGE) then
+            found.whole = true
+            return found
+        end
+        if #items == 0 then return found end
     end
-    return out
 end
 
 local function played_rows(played)
@@ -353,11 +401,12 @@ local function sync(p, pressed, target)
         return pressed and failure('no_account') or '{"ok":true,"proposed":0}'
     end
     rpc('jobs.progress', {job_id = p.job_id, status = 'Buscando tus juegos de ' .. label})
-    local played, trophies = all_pages(PLAYED, 'titles', handle), all_pages(TROPHIES, 'trophyTitles', handle)
-    local rows, by_trophies = played_rows(played or {})
-    add_trophies(rows, by_trophies, trophies or {})
+    local played = all_pages(PLAYED, 'titles', handle, READABLE)
+    local trophies = all_pages(TROPHIES, 'trophyTitles', handle, played.room)
+    local rows, by_trophies = played_rows(played.items)
+    add_trophies(rows, by_trophies, trophies.items)
     if target then
-        if not rows[target] then return failure(played and trophies and 'not_found' or 'web_failed') end
+        if not rows[target] then return failure(played.whole and trophies.whole and 'not_found' or 'web_failed') end
         rows = {[target] = rows[target]}
     end
     local covers = {}
@@ -366,8 +415,15 @@ local function sync(p, pressed, target)
     end
     local saved, sent = propose(rows, step)
     if not saved then return failure('not_saved') end
-    if target and covers[target] then add_cover(p.game_id, covers[target], step) end
-    if not played or not trophies then return failure('web_failed') end
+    if target then
+        if covers[target] and not add_cover(p.game_id, covers[target], step) then return failure('no_cover') end
+    elseif not played.whole and #played.items > 0 then
+        return partial(played, 'juegos')
+    elseif not trophies.whole and #trophies.items > 0 then
+        return partial(trophies, 'listas de trofeos')
+    elseif not trophies.whole or not played.whole then
+        return failure(played.whole and #played.items > 0 and 'no_trophies' or 'web_failed')
+    end
     save('last', {at = p.generated_at, account = true}, step)
     return encode({ok = true, proposed = sent})
 end
