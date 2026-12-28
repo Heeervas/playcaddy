@@ -14,10 +14,11 @@ About ten jobs for 2,600 games:
 
 1. **Read.** 500 games per job through `games.query`. What a page adds to each company goes to
    `part:<page>:<bucket>`; a company always falls in the same one of 32 buckets.
-2. **Merge.** Eight buckets per job become `companies:<bucket>` and their parts are deleted. `summary` keeps
-   when and how many.
+2. **Merge.** Eight buckets per job become `companies:<bucket>`. A part that cannot be read stops the work.
+   The last job shows the new result and deletes the parts.
 
-The page of a game reads only the buckets of its companies. A new round replaces one that is half done.
+The page of a game reads only the buckets of its companies. What it shows stays whole until the new result is complete.
+See the block `chain` in the source.
 
 ## Tests
 

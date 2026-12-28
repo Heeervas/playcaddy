@@ -17,11 +17,11 @@ One call has 10 million steps, so the work is a chain of jobs, about forty for 2
 2. **Score.** Each job reads the index and scores games until its steps are nearly spent. Terms go from
    the rarest to the most common; once five games have more points than the remaining terms could give,
    only those already seen are looked at. The result is exact, not an estimate.
-3. `related:<id / 16>` keeps the neighbours of 16 ids, `summary` when and how many. The index is deleted.
+3. `related:<id / 16>` keeps the neighbours of 16 ids. The last job shows the new result and deletes the index.
 
 Past some 5,000 visible games the index alone takes most of a call, and the plugin says so and stops.
 
-A new round replaces one that is half done; until then the earlier relations stay.
+The earlier relations stay whole until the new ones are complete. See the block `chain` in the source.
 
 ## Tests
 

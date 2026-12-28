@@ -174,6 +174,7 @@ end
 -- What he reads when something fails. `code` is for the tests and whoever looks at the job.
 local said = {
     library_unavailable = 'No se pudo leer tu biblioteca',
+    not_read = 'No se pudo leer por dónde iban las relaciones',
     not_saved = 'No se pudieron guardar las relaciones',
     too_many = 'Tu biblioteca tiene demasiados juegos para relacionarlos todos',
     not_queued = 'Las relaciones se quedaron a medias, vuelve a intentarlo',
@@ -185,14 +186,145 @@ local function valid_id(id)
     return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
 end
 
-local function load(key)
-    local reply = rpc('kv.get', {key = key})
-    return reply and reply.value
+-- What a piece of the work gives, for the app.
+local function answer(result, code)
+    if result then return encode(result) end
+    return failure(code)
 end
 
-local function save(key, value, step)
-    return rpc('kv.set', {key = key, value = value}, key .. ':' .. step)
+-- ---- chain ----
+-- Work too long for one job, as a chain of jobs. The same block in every plugin that has such work; it needs only
+-- `rpc`, `encode` and `null`. It keeps where the work goes, so a job cut at any point is done again or passed on,
+-- and it builds the new result beside the one he sees, which changes all at once at the end.
+--
+--   chain.start(p, state)      queues a new run that starts from `state`. It writes nothing: the job of a button may be
+--                              at work at the same time as a piece, while the pieces always follow each other.
+--   chain.run(p, step)         does the piece that the job `p` is for: `step(state)`, which ends in `chain.next` or
+--                              `chain.publish`.
+--   chain.put(values, result)  keeps values by name for the later pieces, or as part of the result.
+--   chain.get(name)            one of them, or nil and why. One that is not there is an error too.
+--   chain.key(name)            the key where it is stored, for a plugin that reads it by itself.
+--   chain.next(state)          remembers `state` and queues the next piece.
+--   chain.publish(summary)     shows the result of this run in place of the last one, which goes away.
+--   chain.live()               the summary on show and the function that gets its values by name, or nil.
+--
+-- What fails gives nil and `not_read`, `not_saved` or `not_queued`. `start`, `run`, `next` and `publish` give
+-- the answer for the app. A newer run takes the place of one that is half done and cleans what that one left.
+local chain = {}
+do
+    local run, number, names, live, stamp, writes -- of the job being done
+
+    local function read(key)
+        local reply = rpc('kv.get', {key = key})
+        if not reply then return nil, 'not_read' end
+        return reply.value
+    end
+
+    -- Writing a value again does no harm and a repeated job must be able to change it, so each has its own name.
+    local function write(key, value)
+        writes = writes + 1
+        return rpc('kv.set', {key = key, value = value}, key .. ':' .. stamp .. ':' .. encode(writes)) ~= nil
+    end
+
+    local function drop(owner, list)
+        for name in list:gmatch('[^|]+') do
+            if not write(owner .. '/' .. name, null) then return false end
+        end
+        return true
+    end
+
+    -- Everything that is not the result on show. The names go last, so that a cut here can be taken up again.
+    local function clean()
+        if names and not drop(names.run, names.work) then return false end
+        if names and not (live and live.run == names.run) and not drop(names.run, names.result) then return false end
+        if live and live.before then
+            if not drop(live.before.run, live.before.result) then return false end
+            live.before = nil
+            if not write('live', live) then return false end
+        end
+        return write('names', null) and write('work', null)
+    end
+
+    -- The app names a job by the start of its kind: this one is "Actualizar la biblioteca". It queues a key only once.
+    local function queue(state)
+        local payload = {run = run, number = number, state = state}
+        if not rpc('jobs.enqueue', {kind = 'library.step', payload = payload}, 'chain:' .. run .. ':' .. encode(number)) then
+            return nil, 'not_queued'
+        end
+        return {ok = true, pending = true}
+    end
+
+    function chain.start(p, state)
+        run, number = encode(p.job_id or 0) .. '-' .. encode(p.now_s or 0), 0
+        return queue(state)
+    end
+
+    function chain.run(p, step)
+        local asked, work, problem = p.payload, nil, nil
+        run, stamp, writes = asked.run, encode(p.now_s or 0), 0
+        work, problem = read('work')
+        if not problem then names, problem = read('names') end
+        if not problem then live, problem = read('live') end
+        if problem then return nil, problem end
+        if live and live.run == run then
+            clean()
+            return {ok = true}
+        end
+        if work and work.run == run then
+            number = work.number
+            if number > asked.number then return queue() end -- It was cut between remembering the next piece and queueing it.
+            return step(work.state)
+        end
+        if not asked.state then return {ok = true, superseded = true} end
+        if (names or work or live and live.before) and not clean() then return nil, 'not_saved' end
+        number, names = 0, {run = run, work = '|', result = '|'}
+        if not write('names', names) then return nil, 'not_saved' end
+        return step(asked.state)
+    end
+
+    function chain.key(name) return run .. '/' .. name end
+
+    -- The names are written before the values: whatever is stored can always be found and cleaned.
+    function chain.put(values, result)
+        local list, known = result and 'result' or 'work', #names.work + #names.result
+        for name in pairs(values) do
+            if not names[list]:find('|' .. name .. '|', 1, true) then names[list] = names[list] .. name .. '|' end
+        end
+        if #names.work + #names.result > known and not write('names', names) then return nil, 'not_saved' end
+        for name, value in pairs(values) do
+            if not write(chain.key(name), value) then return nil, 'not_saved' end
+        end
+        return true
+    end
+
+    function chain.get(name)
+        local value, problem = read(chain.key(name))
+        if value == nil then return nil, problem or 'not_read' end
+        return value
+    end
+
+    function chain.next(state)
+        number = number + 1
+        if not write('work', {run = run, number = number, state = state}) then return nil, 'not_saved' end
+        return queue()
+    end
+
+    function chain.publish(summary)
+        local before = live and {run = live.run, result = live.result} or nil
+        local now = {run = run, result = names.result, summary = summary, before = before}
+        if not write('live', now) then return nil, 'not_saved' end
+        live = now
+        clean() -- What is left if this is cut goes with the next run.
+        return {ok = true}
+    end
+
+    function chain.live()
+        local shown = read('live')
+        if not shown then return nil end
+        return shown.summary, function(name) return (read(shown.run .. '/' .. name)) end
+    end
 end
+-- ---- end of chain ----
 
 local function ui(slot, component, payload)
     return encode({slot = slot, component = component, payload = payload})
@@ -209,22 +341,12 @@ local weight_of = {}
 for _, kind in ipairs(kinds) do weight_of[kind.mark] = kind.weight end
 
 local PAGE = 600        -- games indexed by one job
-local STEPS = 9200000   -- of the 10 million a call has, by the estimates below
+local STEPS = 9000000   -- of the 10 million a call has, by the estimates below
 local BLOCK = 16        -- neighbours are stored for this many ids at a time
 local TOP = 5
-local KIND = 'game-relations.step'
 
--- The whole work is a chain of jobs. `work` says where it goes and `run` tells a chain that a newer one has
--- taken its place. First each page of games becomes an `index:<n>` value, then every game is scored against
--- that index, which no longer changes whatever happens to the library meanwhile.
-local function next_job(work)
-    local step = encode(work.run) .. ':' .. work.stage .. ':' .. encode(work.after)
-    if not save('work', work, step) then return failure('not_saved') end
-    local payload = {run = work.run, stage = work.stage, after = work.after}
-    if not rpc('jobs.enqueue', {kind = KIND, payload = payload}, step) then return failure('not_queued') end
-    return encode({ok = true, pending = true, stage = work.stage, after = work.after})
-end
-
+-- First each page of games becomes part of an index, then every game is scored against that index, which no longer
+-- changes whatever happens to the library meanwhile.
 -- Reading the index back is what every scoring job repeats, so it is written in the cheapest form there is:
 -- each term is a number of three characters, and 0 ends the terms of a game.
 local BASE, ZERO, MAX_TERMS = 44, 48, 44 * 44 * 44 - 1 -- '0' to '[', which JSON never escapes
@@ -236,8 +358,8 @@ end
 local function load_terms(work)
     local numbers, names = {}, {}
     if work.parts == 0 then return numbers, names end
-    local known = load('terms')
-    if type(known) ~= 'string' then return nil end
+    local known, problem = chain.get('terms')
+    if not known then return nil, problem end
     for term in known:gmatch('[^|]+') do
         names[#names + 1] = term
         numbers[term] = #names
@@ -267,28 +389,28 @@ end
 local function index_page(work)
     local page = rpc('games.query', {after_id = work.after, limit = PAGE, include_hidden = false, hide_secondary_duplicates = true,
         fields = {'series', 'developers', 'publishers', 'genres', 'tags'}})
-    if not page or not list(page.games) or (page.has_more and #page.games == 0) then return failure('library_unavailable') end
+    if not page or not list(page.games) or (page.has_more and #page.games == 0) then return nil, 'library_unavailable' end
     local numbers, names = load_terms(work)
-    if not numbers then return '{"ok":true,"superseded":true}' end
+    if not numbers then return nil, names end
     local ids, refs = {}, {}
     for i, game in ipairs(page.games) do
-        if not object(game) or not valid_id(game.id) or game.id <= work.after then return failure('library_unavailable') end
+        if not object(game) or not valid_id(game.id) or game.id <= work.after then return nil, 'library_unavailable' end
         work.after = game.id
         ids[i], refs[i] = encode(game.id), pack_game(game, numbers, names)
     end
     work.games, work.parts = work.games + #ids, work.parts + 1
-    local step, marks = encode(work.run) .. ':' .. encode(work.parts), {}
+    local part, marks = encode(work.parts), {}
     for i, term in ipairs(names) do marks[i] = term:sub(1, 1) end
-    if not save('terms', table.concat(names, '|'), step) or not save('marks', table.concat(marks), step)
-        or not save('ids:' .. encode(work.parts), table.concat(ids, ','), step)
-        or not save('refs:' .. encode(work.parts), table.concat(refs), step) then return failure('not_saved') end
+    local saved, problem = chain.put({terms = table.concat(names, '|'), marks = table.concat(marks),
+        ['ids:' .. part] = table.concat(ids, ','), ['refs:' .. part] = table.concat(refs)})
+    if not saved then return nil, problem end
     if not page.has_more then work.stage, work.after = 'score', 0 end
-    return next_job(work)
+    return chain.next(work)
 end
 
 -- A value written here in plain characters, without the cost of looking at each one for escapes.
-local function load_plain(key)
-    local ok, raw = pcall(host_call, 'kv.get', encode({key = key}))
+local function load_plain(name)
+    local ok, raw = pcall(host_call, 'kv.get', encode({key = chain.key(name)}))
     if ok and sub(raw, 1, 10) == '{"value":"' and sub(raw, -2) == '"}' then return sub(raw, 11, -3) end
 end
 
@@ -393,57 +515,43 @@ local function related(self, ids, has)
     return table.concat(best, ','), spent
 end
 
--- Nothing but the neighbours stays.
-local function clean(work)
-    local step = 'done:' .. encode(work.run)
-    for n = 1, work.parts do
-        save('ids:' .. encode(n), null, step)
-        save('refs:' .. encode(n), null, step)
-    end
-    for _, key in ipairs({'terms', 'marks', 'work'}) do save(key, null, step) end
-end
-
 -- `work.found` holds the neighbours of the ids of a block that a job left half done.
 local function score_games(work)
     local ids, has, spent = load_index(work)
-    if not ids then return '{"ok":true,"superseded":true}' end
-    if spent > STEPS * 0.75 then
-        clean(work)
-        return failure('too_many')
-    end
+    if not ids then return nil, 'not_read' end
+    if spent > STEPS * 0.75 then return nil, 'too_many' end
     local first = work.after + 1
     for place = first, #ids do
         if spent > STEPS and place > first then
             work.after = place - 1
-            return next_job(work)
+            return chain.next(work)
         end
         local block, neighbours, price = math.floor(ids[place] / BLOCK), related(place, ids, has)
         spent, work.found = spent + price, work.found or {}
         work.found[encode(ids[place])] = neighbours
         if not ids[place + 1] or math.floor(ids[place + 1] / BLOCK) ~= block then
-            if not save('related:' .. encode(block), work.found, encode(work.run)) then return failure('not_saved') end
+            local saved, problem = chain.put({['related:' .. encode(block)] = work.found}, true)
+            if not saved then return nil, problem end
             work.found = {}
         end
     end
-    if not save('summary', {games = work.games, at = work.at}, encode(work.run)) then return failure('not_saved') end
-    clean(work)
-    return encode({ok = true, games = work.games})
+    -- Cleaning up needs a call of its own.
+    work.stage = 'publish'
+    return chain.next(work)
+end
+
+local function step(work)
+    if work.stage == 'index' then return index_page(work) end
+    if work.stage == 'score' then return score_games(work) end
+    return chain.publish({games = work.games, at = work.at})
 end
 
 local function start(p)
-    return index_page({run = p.job_id or 0, at = p.generated_at or '', stage = 'index', after = 0, games = 0, parts = 0})
+    return answer(chain.start(p, {at = p.generated_at or '', stage = 'index', after = 0, games = 0, parts = 0}))
 end
 
 function library_sync(raw) return start(decode(raw)) end
-function job_run(raw)
-    local p = decode(raw)
-    local asked, work = p.payload or {}, load('work')
-    if p.kind ~= KIND or not object(work) or work.run ~= asked.run or work.stage ~= asked.stage or work.after ~= asked.after then
-        return '{"ok":true,"superseded":true}'
-    end
-    if work.stage == 'index' then return index_page(work) end
-    return score_games(work)
-end
+function job_run(raw) return answer(chain.run(decode(raw), step)) end
 function action_invoke(raw)
     local p = decode(raw)
     if p.action_id ~= 'game-relations.rebuild' then return failure('unknown_action') end
@@ -457,7 +565,8 @@ end
 
 -- Neighbours are stored as ids; the names are read now, and a game he has hidden or removed since is left out.
 local function neighbours(id)
-    local block = load('related:' .. encode(math.floor(id / BLOCK)))
+    local summary, get = chain.live()
+    local block = summary and get('related:' .. encode(math.floor(id / BLOCK)))
     local ids, items, names = setmetatable({}, array), {}, {}
     local stored = object(block) and block[encode(id)] or ''
     for other in stored:gmatch('%d+') do ids[#ids + 1] = tonumber(other) end
@@ -477,7 +586,7 @@ function ui_resolve(raw)
     if p.slot == 'game.context_actions' then
         return ui(p.slot, 'actions', {actions = {{id = 'game-relations.rebuild', label = 'Volver a relacionar los juegos de la biblioteca'}}})
     elseif p.slot == 'settings.game-relations' then
-        local summary = load('summary')
+        local summary = chain.live()
         local rows = {{label = 'Últimas relaciones', value = day(object(summary) and summary.at)}}
         if object(summary) then rows[2] = {label = 'Juegos relacionados entre sí', value = encode(summary.games)} end
         return ui(p.slot, 'metadata-rows', {rows = rows})

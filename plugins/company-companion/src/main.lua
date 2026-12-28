@@ -174,6 +174,7 @@ end
 -- What he reads when something fails. `code` is for the tests and whoever looks at the job.
 local said = {
     library_unavailable = 'No se pudo leer tu biblioteca',
+    not_read = 'No se pudo leer por dónde iba el repaso de estudios y editoras',
     not_saved = 'No se pudieron guardar los estudios y editoras',
     not_queued = 'El repaso de estudios y editoras se quedó a medias, vuelve a intentarlo',
     unknown_action = 'Company Companion no conoce esa acción',
@@ -184,14 +185,145 @@ local function valid_id(id)
     return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
 end
 
-local function load(key)
-    local reply = rpc('kv.get', {key = key})
-    return reply and reply.value
+-- What a piece of the work gives, for the app.
+local function answer(result, code)
+    if result then return encode(result) end
+    return failure(code)
 end
 
-local function save(key, value, step)
-    return rpc('kv.set', {key = key, value = value}, key .. ':' .. step)
+-- ---- chain ----
+-- Work too long for one job, as a chain of jobs. The same block in every plugin that has such work; it needs only
+-- `rpc`, `encode` and `null`. It keeps where the work goes, so a job cut at any point is done again or passed on,
+-- and it builds the new result beside the one he sees, which changes all at once at the end.
+--
+--   chain.start(p, state)      queues a new run that starts from `state`. It writes nothing: the job of a button may be
+--                              at work at the same time as a piece, while the pieces always follow each other.
+--   chain.run(p, step)         does the piece that the job `p` is for: `step(state)`, which ends in `chain.next` or
+--                              `chain.publish`.
+--   chain.put(values, result)  keeps values by name for the later pieces, or as part of the result.
+--   chain.get(name)            one of them, or nil and why. One that is not there is an error too.
+--   chain.key(name)            the key where it is stored, for a plugin that reads it by itself.
+--   chain.next(state)          remembers `state` and queues the next piece.
+--   chain.publish(summary)     shows the result of this run in place of the last one, which goes away.
+--   chain.live()               the summary on show and the function that gets its values by name, or nil.
+--
+-- What fails gives nil and `not_read`, `not_saved` or `not_queued`. `start`, `run`, `next` and `publish` give
+-- the answer for the app. A newer run takes the place of one that is half done and cleans what that one left.
+local chain = {}
+do
+    local run, number, names, live, stamp, writes -- of the job being done
+
+    local function read(key)
+        local reply = rpc('kv.get', {key = key})
+        if not reply then return nil, 'not_read' end
+        return reply.value
+    end
+
+    -- Writing a value again does no harm and a repeated job must be able to change it, so each has its own name.
+    local function write(key, value)
+        writes = writes + 1
+        return rpc('kv.set', {key = key, value = value}, key .. ':' .. stamp .. ':' .. encode(writes)) ~= nil
+    end
+
+    local function drop(owner, list)
+        for name in list:gmatch('[^|]+') do
+            if not write(owner .. '/' .. name, null) then return false end
+        end
+        return true
+    end
+
+    -- Everything that is not the result on show. The names go last, so that a cut here can be taken up again.
+    local function clean()
+        if names and not drop(names.run, names.work) then return false end
+        if names and not (live and live.run == names.run) and not drop(names.run, names.result) then return false end
+        if live and live.before then
+            if not drop(live.before.run, live.before.result) then return false end
+            live.before = nil
+            if not write('live', live) then return false end
+        end
+        return write('names', null) and write('work', null)
+    end
+
+    -- The app names a job by the start of its kind: this one is "Actualizar la biblioteca". It queues a key only once.
+    local function queue(state)
+        local payload = {run = run, number = number, state = state}
+        if not rpc('jobs.enqueue', {kind = 'library.step', payload = payload}, 'chain:' .. run .. ':' .. encode(number)) then
+            return nil, 'not_queued'
+        end
+        return {ok = true, pending = true}
+    end
+
+    function chain.start(p, state)
+        run, number = encode(p.job_id or 0) .. '-' .. encode(p.now_s or 0), 0
+        return queue(state)
+    end
+
+    function chain.run(p, step)
+        local asked, work, problem = p.payload, nil, nil
+        run, stamp, writes = asked.run, encode(p.now_s or 0), 0
+        work, problem = read('work')
+        if not problem then names, problem = read('names') end
+        if not problem then live, problem = read('live') end
+        if problem then return nil, problem end
+        if live and live.run == run then
+            clean()
+            return {ok = true}
+        end
+        if work and work.run == run then
+            number = work.number
+            if number > asked.number then return queue() end -- It was cut between remembering the next piece and queueing it.
+            return step(work.state)
+        end
+        if not asked.state then return {ok = true, superseded = true} end
+        if (names or work or live and live.before) and not clean() then return nil, 'not_saved' end
+        number, names = 0, {run = run, work = '|', result = '|'}
+        if not write('names', names) then return nil, 'not_saved' end
+        return step(asked.state)
+    end
+
+    function chain.key(name) return run .. '/' .. name end
+
+    -- The names are written before the values: whatever is stored can always be found and cleaned.
+    function chain.put(values, result)
+        local list, known = result and 'result' or 'work', #names.work + #names.result
+        for name in pairs(values) do
+            if not names[list]:find('|' .. name .. '|', 1, true) then names[list] = names[list] .. name .. '|' end
+        end
+        if #names.work + #names.result > known and not write('names', names) then return nil, 'not_saved' end
+        for name, value in pairs(values) do
+            if not write(chain.key(name), value) then return nil, 'not_saved' end
+        end
+        return true
+    end
+
+    function chain.get(name)
+        local value, problem = read(chain.key(name))
+        if value == nil then return nil, problem or 'not_read' end
+        return value
+    end
+
+    function chain.next(state)
+        number = number + 1
+        if not write('work', {run = run, number = number, state = state}) then return nil, 'not_saved' end
+        return queue()
+    end
+
+    function chain.publish(summary)
+        local before = live and {run = live.run, result = live.result} or nil
+        local now = {run = run, result = names.result, summary = summary, before = before}
+        if not write('live', now) then return nil, 'not_saved' end
+        live = now
+        clean() -- What is left if this is cut goes with the next run.
+        return {ok = true}
+    end
+
+    function chain.live()
+        local shown = read('live')
+        if not shown then return nil end
+        return shown.summary, function(name) return (read(shown.run .. '/' .. name)) end
+    end
 end
+-- ---- end of chain ----
 
 -- Sanitize display copies only, never KV identities. Remove controls before
 -- matching schemes so a split prefix cannot reappear after filtering.
@@ -258,47 +390,37 @@ local function add_game(buckets, game)
     end
 end
 
--- The work is a chain of jobs. Each page of games leaves what it adds to every bucket in `part:<page>:<bucket>`;
--- then the parts of each bucket are put together. `run` tells a chain that a newer one has taken its place.
+-- Each page of games leaves what it adds to every bucket in `part:<page>:<bucket>`; then the parts of each bucket
+-- are put together.
 local PAGE = 500
 local MERGED = 8 -- buckets put together by one job
-local KIND = 'company-companion.step'
-
-local function next_job(work)
-    local step = encode(work.run) .. ':' .. work.stage .. ':' .. encode(work.after)
-    if not save('work', work, step) then return failure('not_saved') end
-    local payload = {run = work.run, stage = work.stage, after = work.after}
-    if not rpc('jobs.enqueue', {kind = KIND, payload = payload}, step) then return failure('not_queued') end
-    return encode({ok = true, pending = true, stage = work.stage, after = work.after})
-end
 
 local function read_page(work)
     local page = rpc('games.query', {after_id = work.after, limit = PAGE, include_hidden = false, hide_secondary_duplicates = true,
         fields = {'developers', 'publishers', 'is_installed', 'effective_playtime_s', 'completed', 'user_score'}})
-    if not page or not list(page.games) or (page.has_more and #page.games == 0) then return failure('library_unavailable') end
-    local buckets = {}
+    if not page or not list(page.games) or (page.has_more and #page.games == 0) then return nil, 'library_unavailable' end
+    local buckets, parts = {}, {}
     for _, game in ipairs(page.games) do
-        if not object(game) or not valid_id(game.id) or game.id <= work.after then return failure('library_unavailable') end
+        if not object(game) or not valid_id(game.id) or game.id <= work.after then return nil, 'library_unavailable' end
         work.after = game.id
         add_game(buckets, game)
     end
     work.games, work.parts = work.games + #page.games, work.parts + 1
-    for place, found in pairs(buckets) do
-        if not save('part:' .. encode(work.parts) .. ':' .. encode(place), {run = work.run, found = found}, encode(work.run)) then return failure('not_saved') end
-    end
+    -- Also the empty ones: a part that is not there is then always a failure.
+    for place = 0, BUCKETS - 1 do parts['part:' .. encode(work.parts) .. ':' .. encode(place)] = buckets[place] or {} end
+    local saved, problem = chain.put(parts)
+    if not saved then return nil, problem end
     if not page.has_more then work.stage, work.after = 'merge', 0 end
-    return next_job(work)
+    return chain.next(work)
 end
 
 local function merge(work)
-    local step = encode(work.run)
     for place = work.after, math.min(work.after + MERGED, BUCKETS) - 1 do
         local all = {}
         for n = 1, work.parts do
-            local key = 'part:' .. encode(n) .. ':' .. encode(place)
-            local part = load(key)
-            -- A round that was left half done may have parts of its own here.
-            for company, d in pairs(object(part) and part.run == work.run and part.found or {}) do
+            local part, problem = chain.get('part:' .. encode(n) .. ':' .. encode(place))
+            if not part then return nil, problem end
+            for company, d in pairs(part) do
                 local sum = all[company]
                 if sum then
                     for _, count in ipairs(counts) do sum[count] = sum[count] + d[count] end
@@ -310,32 +432,27 @@ local function merge(work)
                     work.companies = work.companies + 1
                 end
             end
-            save(key, null, 'done:' .. step)
         end
-        if not save('companies:' .. encode(place), all, step) then return failure('not_saved') end
+        local saved, problem = chain.put({['companies:' .. encode(place)] = all}, true)
+        if not saved then return nil, problem end
     end
     work.after = work.after + MERGED
-    if work.after < BUCKETS then return next_job(work) end
-    if not save('summary', {games = work.games, companies = work.companies, at = work.at}, step) then return failure('not_saved') end
-    save('work', null, 'done:' .. step)
-    return encode({ok = true, games = work.games, companies = work.companies})
+    if work.after < BUCKETS then return chain.next(work) end
+    return chain.publish({games = work.games, companies = work.companies, at = work.at})
+end
+
+local function step(work)
+    if work.stage == 'read' then return read_page(work) end
+    return merge(work)
 end
 
 local function start(p)
-    return read_page({run = p.job_id or 0, at = p.generated_at or '', stage = 'read', after = 0, games = 0, parts = 0, companies = 0})
+    return answer(chain.start(p, {at = p.generated_at or '', stage = 'read', after = 0, games = 0, parts = 0, companies = 0}))
 end
 
 function library_sync(raw) return start(decode(raw)) end
 function metadata_resolve() return 'null' end
-function job_run(raw)
-    local p = decode(raw)
-    local asked, work = p.payload or {}, load('work')
-    if p.kind ~= KIND or not object(work) or work.run ~= asked.run or work.stage ~= asked.stage or work.after ~= asked.after then
-        return '{"ok":true,"superseded":true}'
-    end
-    if work.stage == 'read' then return read_page(work) end
-    return merge(work)
-end
+function job_run(raw) return answer(chain.run(decode(raw), step)) end
 function action_invoke(raw)
     local p = decode(raw)
     if p.action_id ~= 'company-companion.refresh' then return failure('unknown_action') end
@@ -356,8 +473,10 @@ end
 -- The other games of the companies of this one, each once, under the first company they share.
 local function details(id, game)
     local items, ids, seen, names = {}, setmetatable({}, array), {[id] = true}, {}
+    local summary, get = chain.live()
+    if not summary then return nil end
     for _, company in ipairs(companies(game)) do
-        local stored = load('companies:' .. encode(bucket(company.key)))
+        local stored = get('companies:' .. encode(bucket(company.key)))
         local d = object(stored) and stored[company.key]
         for _, other in ipairs(d and d.games or {}) do
             if not seen[other] then
@@ -390,7 +509,7 @@ function ui_resolve(raw)
     if p.slot == 'game.context_actions' then
         return ui(p.slot, 'actions', {actions = {{id = 'company-companion.refresh', label = 'Volver a repasar los estudios y editoras'}}})
     elseif p.slot == 'settings.company-companion' then
-        local summary = load('summary')
+        local summary = chain.live()
         local rows = {{label = 'Último repaso', value = day(object(summary) and summary.at)}}
         if object(summary) then
             rows[2] = {label = 'Juegos repasados', value = encode(summary.games)}

@@ -1,10 +1,11 @@
 -- Append to src/main.lua as a single sandbox chunk, then call run_test(1), run_test(2)... until nil, so that
 -- each test has the steps of a call of its own. The app is a stand-in with the messages of plugin-v1.md.
-local tests, passed, kv, queue, refused, library = {}, 0
+local tests, passed, kv, queue, refused, calls, cut, library = {}, 0
 
 function host_call(method, raw)
     local p = decode(raw)
-    if method == refused then error('broker rejected request') end
+    calls = calls + 1
+    if method == refused or cut and calls >= cut then error('failed') end
     if method == 'kv.get' then return '{"value":' .. (kv[p.key] or 'null') .. '}' end
     if method == 'games.query' then
         assert(p.include_hidden == false)
@@ -27,7 +28,10 @@ function host_call(method, raw)
         return '{"ok":true,"accepted":true,"stored":true}'
     end
     assert(method == 'jobs.enqueue', method)
-    queue[#queue + 1] = {kind = p.kind, payload = p.payload}
+    for _, job in ipairs(queue) do
+        if job.key == p.idempotency_key then return '{"ok":true,"accepted":true,"queued":true,"job_id":9}' end
+    end
+    queue[#queue + 1] = {key = p.idempotency_key, kind = p.kind, payload = p.payload}
     return '{"ok":true,"accepted":true,"queued":true,"job_id":9}'
 end
 
@@ -48,11 +52,63 @@ local function shown(id)
     end
 end
 
+-- A press and everything it queues, cut at every call to the app in turn, as when the app closes: that job is then
+-- done again. `part` of 8, for the steps of one call. `shown` gives as text what he sees, which must always be one of the two results, whole.
+local function cut_everywhere(part, shown, change, own)
+    press(1)
+    run_queue()
+    local before, first = shown(), {}
+    for key, value in pairs(kv) do first[key] = value end
+    change()
+    press(2)
+    calls = 0
+    run_queue()
+    local after, total = shown(), calls
+    assert(before ~= after and total > 5)
+    for n = part, total, 8 do
+        kv, queue = {}, {}
+        for key, value in pairs(first) do kv[key] = value end
+        press(2)
+        calls, cut = 0, n
+        while queue[1] do
+            local answer = decode(job_run(encode(queue[1])))
+            if not cut or calls < cut then
+                assert(answer.ok and not answer.superseded)
+                table.remove(queue, 1)
+            end
+            if cut and calls >= cut then cut = nil end
+            local now = shown()
+            assert(now == before or now == after, 'cut at ' .. n)
+        end
+        assert(shown() == after, 'not finished after the cut at ' .. n)
+        local live = decode(kv.live).run .. '/'
+        for key in pairs(kv) do
+            assert(key == 'live' or key:sub(1, #live) == live or own and own[key], key .. ' left by the cut at ' .. n)
+        end
+    end
+end
+
+-- A run that he cancelled changes nothing he sees, and the next one takes away what it left.
+local function cancel_half_way(shown, jobs)
+    press(1)
+    run_queue()
+    local before = shown()
+    press(2)
+    for _ = 1, jobs do assert(decode(job_run(encode(table.remove(queue, 1)))).pending) end
+    queue = {}
+    assert(kv.work and shown() == before)
+    press(3)
+    run_queue()
+    assert(not kv.work)
+    for key in pairs(kv) do assert(not key:find('^[12]%-'), key) end
+end
+
 local function test(name, fn) tests[#tests + 1] = {name, fn} end
 
 function run_test(n)
     if not tests[n] then return nil end
-    kv, queue, refused, PAGE = {}, {}, nil, 2
+    calls, cut = 0, nil
+    kv, queue, refused, PAGE, BUCKETS, MERGED = {}, {}, nil, 2, 32, 8
     library = {{id = 1, name = 'One', developers = {'Ñandú  Soft'}, publishers = {'Big'}, is_installed = true, effective_playtime_s = 7200, user_score = 80},
         {id = 2, name = 'Two', developers = {'Ñandú Soft', 'ñandú soft'}, publishers = {'BIG'}, completed = true, effective_playtime_s = 1800, user_score = 91},
         {id = 3, name = 'Three', developers = {'Big'}}, {id = 4, name = 'Four'}, {id = 5, name = 'Five', publishers = {'big'}}}
@@ -65,8 +121,9 @@ end
 test('totals and games are put together over every page and role', function()
     assert(press(1).pending)
     local last = run_queue()
-    assert(last.ok and last.games == 5 and last.companies == 4 and kv.work == nil)
-    for key in pairs(kv) do assert(not key:find('^part:')) end
+    local summary = decode(kv.live).summary
+    assert(last.ok and summary.games == 5 and summary.companies == 4 and kv.work == nil)
+    for key in pairs(kv) do assert(not key:find('part:')) end
     local items = shown(1)
     assert(#items == 2 and items[1].title == 'Two' and items[1].subtitle == 'Ñandú Soft · estudio')
     assert(items[2].title == 'Five' and items[2].subtitle == 'Big · editora')
@@ -82,21 +139,59 @@ test('a page with many companies in few games is read like any other', function(
         library[id] = {id = id, name = 'Game ' .. id, developers = {'Shared'}, publishers = {}}
         for n = 1, 12 do library[id].publishers[n] = 'Publisher ' .. id .. '-' .. n end
     end
-    assert(press(1).pending and run_queue().companies == 73 and #shown(1) == 5)
+    assert(press(1).pending and run_queue().ok and decode(kv.live).summary.companies == 73 and #shown(1) == 5)
 end)
 
 test('a new round replaces one that is half done', function()
     press(1)
+    local first = table.remove(queue)
+    job_run(encode(first))
     local old = table.remove(queue)
-    kv['part:2:' .. encode(bucket('d:nobody'))] = '{"run":1,"found":{"d:nobody":{"games":[9]}}}'
     press(2)
-    assert(decode(job_run(encode(old))).superseded and run_queue().companies == 4)
+    job_run(encode(table.remove(queue, 1)))
+    assert(decode(job_run(encode(old))).superseded and run_queue().ok and decode(kv.live).run:find('^2%-'))
+end)
+
+local function companies()
+    local out = {encode(decode(kv.live).summary)}
+    for place = 0, BUCKETS - 1 do out[#out + 1] = tostring(kv[decode(kv.live).run .. '/companies:' .. encode(place)]) end
+    return table.concat(out)
+end
+
+for part = 1, 8 do
+    test('a cut at any point ends in the same result, and he always sees a whole one, part ' .. part, function()
+        BUCKETS, MERGED = 3, 2
+        cut_everywhere(part, companies, function() library[5].publishers = {'New'} end)
+    end)
+end
+
+test('a cancelled run leaves what he sees, and the next one cleans up after it', function()
+    cancel_half_way(companies, 4)
+end)
+
+test('what cannot be read is a failure and not a newer run', function()
+    press(1)
+    refused = 'kv.get'
+    local r = decode(job_run(encode(queue[1])))
+    assert(not r.ok and r.code == 'not_read' and not r.superseded and r.error:find('^%u'))
+end)
+
+test('a part that cannot be read stops the work, and what he sees stays', function()
+    press(1)
+    run_queue()
+    local before = companies()
+    press(2)
+    for _ = 1, 3 do job_run(encode(table.remove(queue, 1))) end
+    kv[decode(kv.names).run .. '/part:2:0'] = nil
+    assert(run_queue().code == 'not_read' and companies() == before)
 end)
 
 test('a failure says so in plain words', function()
     for method, code in pairs({['games.query'] = 'library_unavailable', ['kv.set'] = 'not_saved', ['jobs.enqueue'] = 'not_queued'}) do
         refused = method
+        queue = {}
         local r = press(3)
+        if r.ok then r = run_queue() end
         assert(not r.ok and r.code == code and r.error:find('^%u') and not r.error:find('_'))
     end
 end)
