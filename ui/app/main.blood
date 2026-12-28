@@ -1,11 +1,11 @@
 namespace playcaddy.gui
 
 priv layer Native(work: view std.sync.Channel<Work>, updates: view std.sync.Channel<Update>,
-    bridge: view Shared<Mutex<Bridge>>): playcaddy.app.Frontend needs {
+    bridge: view Shared<Mutex<Bridge>>, videos: view std.sync.Channel<VideoJob>, screen: view Shared<Mutex<VideoDesk>>): playcaddy.app.Frontend needs {
     ui.WindowHost, Feedback, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost,
 } {
     fn run(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup) -> u8 {
-        desktop(mut app, request, work, updates, bridge)
+        desktop(mut app, request, work, updates, bridge, videos, screen)
     }
 }
 
@@ -15,12 +15,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
     let bridge = Shared.new_mutex(Bridge {})
     let web = std.sync.Channel.new<WebJob>(8)
     let desk = Shared.new_mutex(WebDesk {})
+    let videos = std.sync.Channel.new<VideoJob>(8)
+    let screen = Shared.new_mutex(VideoDesk {})
     let exe = std.sys.Process.self_path() ?? ""
     defer std.sync.Channel.release(move work)
     defer std.sync.Channel.release(move updates)
     defer Shared.release_mutex(move bridge)
     defer std.sync.Channel.release(move web)
     defer Shared.release_mutex(move desk)
+    defer std.sync.Channel.release(move videos)
+    defer Shared.release_mutex(move screen)
     provide { std.tasks.PoolTasks } {
         scope {
             let task = fork {
@@ -39,22 +43,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
             }
             let first = fork { provide { playcaddy.winhost.Bridge } { serve_web_here(web, desk) } }
             let second = fork { provide { playcaddy.winhost.Bridge } { serve_web_here(web, desk) } }
+            let third = fork { provide { playcaddy.winhost.Bridge } { serve_video_here(videos, screen) } }
             // Programs are asked for on this thread only when the window has closed and a game goes on.
             let result = provide { playcaddy.winhost.Bridge } {
                 provide { playcaddy.winhost.Windows } {
                     provide { WindowsPackages } {
-                        provide { ui.WindowHost, Feedback, playcaddy.app.GameHost.Live, WindowsPrograms, Native(work, updates, bridge) } {
+                        provide { ui.WindowHost, Feedback, playcaddy.app.GameHost.Live, WindowsPrograms, Native(work, updates, bridge, videos, screen) } {
                             playcaddy.app.run()
                         }
                     }
                 }
             }
             work.close()
+            close_video_desk(videos, screen)
             std.tasks.Task.join_ok(move task)
             // The library is closed and every plugin has ended: a server that does not answer holds nothing up.
             if close_web(web, desk) { std.os.exit(result) }
             std.tasks.Task.join_ok(move first)
             std.tasks.Task.join_ok(move second)
+            std.tasks.Task.join_ok(move third)
             result
         }
     }
@@ -63,7 +70,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
 priv const WARMUP: u64 = 15
 
 priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup,
-    work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) -> u8
+    work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>,
+    videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) -> u8
     needs { ui.WindowHost, Feedback, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
     let vp = playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 }
     let measured = request.capture.is_some()
@@ -102,7 +110,7 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
             app.logos = std.mem.take(mut live.state.game_logos)
             release_art(mut sh, mut live.state)
         }
-        return interactive(mut app, mut sh, mut live, request.capture, work, updates, bridge)
+        return interactive(mut app, mut sh, mut live, request.capture, work, updates, bridge, videos, screen)
     }
     defer {
         app.backdrops = std.mem.take(mut state.game_backdrops)
@@ -182,7 +190,8 @@ priv fn report(s: playcaddy.diagnostics.FrameStats, loop_p99: u64, headless: boo
 }
 
 priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut live: Live, shots: Option<str>,
-    work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) -> u8
+    work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>,
+    videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) -> u8
     needs { ui.WindowHost, Feedback, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
     let now = std.perf.now_ns() / 1_000_000
     // Without them his unsaved changes and his settings would be taken for none, and written over.
@@ -207,7 +216,7 @@ priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut li
     let status: u8 = 0
     if shots is .Some(dir) {
         if !capture(mut live, mut sh, dir, work, updates, bridge) { status = 1 }
-    } else { run_window(mut live, mut sh, work, updates, bridge) }
+    } else { run_window(mut live, mut sh, work, updates, bridge, videos, screen) }
     // Finish accepted actions without stranding a blocked producer.
     let sent = false
     loop {

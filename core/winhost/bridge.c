@@ -3,7 +3,9 @@
  * for Blood, so host.blood needs no unsafe code. Strings arrive with their final NUL; a worker is
  * its pointer as a number, and 0 is never one. Results go to `out`; the return value is a pc_status.
  */
+#define COBJMACROS /* Before the first Windows header; the video functions are written with it. */
 #include "../../shims/windows/platform/win_platform.c"
+#include "../../shims/windows/media-foundation/win_mf_video.c"
 #include <appmodel.h>
 #include <psapi.h>
 #include <shlobj.h>
@@ -561,4 +563,114 @@ int32_t pc_host_registry(uint32_t for_all, const uint8_t *key, const uint8_t *va
     out[0] = used;
     out[1] = os_error;
     return status;
+}
+
+/* ---- Video ----------------------------------------------------------------------------- */
+
+/* Nobody sees more than this behind the words, and every byte crosses to the GPU again. */
+#define MAX_PREVIEW_WIDTH 1920u
+#define MAX_PREVIEW_HEIGHT 1080u
+
+/* A video and its last frame, whose pixels stay valid until the next one is asked for. */
+typedef struct host_video {
+    pc_video *video;
+    pc_video_frame frame;
+    uint32_t step; /* One of every `step` pixels is kept, in both directions. */
+} host_video;
+
+static host_video *video_of(uint64_t id)
+{
+    return (host_video *)(uintptr_t)id;
+}
+
+/* out: context, error. */
+int32_t pc_host_video_start(uint32_t allow_hardware, uint64_t *out)
+{
+    pc_video_context *context = NULL;
+    uint32_t os_error = 0;
+    pc_status status = pc_video_context_create(allow_hardware != 0, &context, &os_error);
+    out[0] = (uint64_t)(uintptr_t)context;
+    out[1] = os_error;
+    return status;
+}
+
+int32_t pc_host_video_stop(uint64_t context)
+{
+    return pc_video_context_destroy((pc_video_context *)(uintptr_t)context);
+}
+
+/* out: video, width, height, frames, per seconds, duration, decoded by the GPU, error. */
+int32_t pc_host_video_open(uint64_t context, const uint8_t *path, uint32_t loop, uint64_t *out)
+{
+    host_video *opened = calloc(1, sizeof(*opened));
+    if (opened == NULL) {
+        return PC_ERR_OUT_OF_MEMORY;
+    }
+    pc_video_info info = {0};
+    uint32_t os_error = 0;
+    pc_status status = pc_video_open((pc_video_context *)(uintptr_t)context, (const char *)path,
+                                     loop != 0, &opened->video, &info, &os_error);
+    if (status != PC_OK) {
+        free(opened);
+        opened = NULL;
+    }
+    out[0] = (uint64_t)(uintptr_t)opened;
+    out[1] = info.width;
+    out[2] = info.height;
+    out[3] = info.fps_numerator;
+    out[4] = info.fps_denominator;
+    out[5] = (uint64_t)info.duration;
+    out[6] = info.uses_d3d11;
+    out[7] = os_error;
+    return status;
+}
+
+/* Decodes one frame, which pc_host_video_pixels hands over. out: width, height, time, loop, error. */
+int32_t pc_host_video_next(uint64_t video, uint64_t *out)
+{
+    host_video *opened = video_of(video);
+    uint32_t os_error = 0;
+    pc_status status = pc_video_next_frame(opened->video, &opened->frame, &os_error);
+    uint32_t step = 1;
+    while ((opened->frame.width + step - 1) / step > MAX_PREVIEW_WIDTH ||
+           (opened->frame.height + step - 1) / step > MAX_PREVIEW_HEIGHT) {
+        step++;
+    }
+    opened->step = step;
+    out[0] = (opened->frame.width + step - 1) / step;
+    out[1] = (opened->frame.height + step - 1) / step;
+    out[2] = (uint64_t)opened->frame.timestamp;
+    out[3] = opened->frame.loop_index;
+    out[4] = os_error;
+    return status;
+}
+
+/* The last frame in rows without padding, as the window takes it: R, G, B, A. */
+int32_t pc_host_video_pixels(uint64_t video, uint8_t *output, size_t capacity)
+{
+    const pc_video_frame *frame = &video_of(video)->frame;
+    uint32_t step = video_of(video)->step;
+    size_t width = (frame->width + step - 1) / step;
+    size_t height = (frame->height + step - 1) / step;
+    if (frame->pixels == NULL || capacity != width * height * BYTES_PER_PIXEL) {
+        return PC_ERR_INVALID_ARG;
+    }
+    for (size_t y = 0; y < height; y++) {
+        const uint8_t *row = frame->pixels + y * step * frame->stride;
+        for (size_t x = 0; x < width; x++) {
+            const uint8_t *source = row + x * step * BYTES_PER_PIXEL;
+            output[0] = source[2];
+            output[1] = source[1];
+            output[2] = source[0];
+            output[3] = 255;
+            output += BYTES_PER_PIXEL;
+        }
+    }
+    return PC_OK;
+}
+
+void pc_host_video_close(uint64_t video)
+{
+    pc_video_close(video_of(video)->video);
+    free(video_of(video));
 }

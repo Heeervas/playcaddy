@@ -1,0 +1,90 @@
+namespace playcaddy.gui
+
+priv fn frame_at(ms: i64, turn: u32 = 0) -> playcaddy.winshim.VideoFrameMeta { playcaddy.winshim.VideoFrameMeta { width: 4, height: 2, stride: 16, timestamp: ms * 10_000, loop_index: turn } }
+
+test "a video keeps its own pace, goes round without a jump and does not hurry after a slow moment" {
+    let pace = Pace {}
+    let ms = MILLISECOND
+    // The first time of a file is not always 0.
+    assert due_time(mut pace, frame_at(-66), 1000 * ms) == 1000 * ms
+    assert due_time(mut pace, frame_at(-33), 1001 * ms) == 1033 * ms
+    assert due_time(mut pace, frame_at(0), 1040 * ms) == 1066 * ms
+    assert due_time(mut pace, frame_at(-66, 1), 1070 * ms) == 1099 * ms
+    assert due_time(mut pace, frame_at(-33, 1), 1100 * ms) == 1132 * ms
+    // A little late is caught up; far behind starts counting again from here.
+    assert due_time(mut pace, frame_at(0, 1), 1300 * ms) == 1165 * ms
+    assert due_time(mut pace, frame_at(33, 1), 5000 * ms) == 5000 * ms
+    assert due_time(mut pace, frame_at(66, 1), 5001 * ms) == 5033 * ms
+    // A file that does not say the time is not shown as fast as it can be read.
+    assert due_time(mut pace, frame_at(66, 1), 5034 * ms) == 5049 * ms
+}
+
+/// Each pixel is its column; each row adds ten.
+priv fn numbered(w: u64, h: u64) -> Vec<u8> { [(i / 4 % w + i / 4 / w * 10).to_u8() for i in 0..w * h * 4] }
+
+test "a video fills the window with its middle, without the shape of its picture changing" {
+    let wide = fill_shape(numbered(8, 2), playcaddy.winshim.VideoFrameMeta { width: 8, height: 2, stride: 32, timestamp: 0, loop_index: 0 }, 2.0)
+    assert wide.w == 4 && wide.h == 2 && wide.rgba.len() == 32 && wide.rgba[0] == 2 && wide.rgba[15] == 5 && wide.rgba[16] == 12
+    let tall = fill_shape(numbered(2, 6), playcaddy.winshim.VideoFrameMeta { width: 2, height: 6, stride: 8, timestamp: 0, loop_index: 0 }, 1.0)
+    assert tall.w == 2 && tall.h == 2 && tall.rgba[0] == 20 && tall.rgba[15] == 31
+    let same = fill_shape(numbered(4, 2), frame_at(0), 2.01)
+    assert same.w == 4 && same.h == 2 && same.rgba.len() == 32
+}
+
+test "only a graphics card that was reset asks for a new start, and not a file that cannot be shown" {
+    provide { std.sys.Clock.Test } {
+        let desk = Shared.new_mutex(VideoDesk { wanted: 1 })
+        defer Shared.release_mutex(move desk)
+        for (status, goes_on) in [(playcaddy.winshim.PcStatus.DeviceLost, false), (.CodecMissing, true), (.NotFound, true)] {
+            provide { playcaddy.winshim.PlatformHost.Mock(.FailAll(playcaddy.winshim.HostError { status })) } {
+                assert play_video(playcaddy.winshim.VideoContextHandle { id: 1 }, VideoJob { ticket: 1, path: "C:/data/v.mp4", shape: 1.8 }, desk) == goes_on
+            }
+        }
+    }
+}
+
+priv fn a_moment() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 }) }
+
+@tag("gui_native")
+test "the preview on the screen shows its frames, leaves at once with the game, and a bad file shows nothing" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for plan in [playcaddy.winshim.MockPlan.Healthy, .FailAll(playcaddy.winshim.HostError { status: .CodecMissing }), .FailAll(playcaddy.winshim.HostError { status: .DeviceLost }), .Decodes { frame: .None, pixel_bytes: 0 }] {
+            let works = plan is .Healthy
+            let live = shell_fixture()?
+            navigate(mut live, .Fullscreen, .Some(3), false, 10)
+            let preview = Preview {}
+            let jobs = std.sync.Channel.new<VideoJob>(8)
+            defer std.sync.Channel.release(move jobs)
+            let desk = Shared.new_mutex(VideoDesk {})
+            defer Shared.release_mutex(move desk)
+            scope {
+                let decoder = fork { provide { playcaddy.winshim.PlatformHost.Mock(plan) } { serve_video(jobs, desk) } }
+                assert next_picture(live, mut preview, jobs, desk).is_none() && preview.ticket == 0
+                live.full.tick(10_000)
+                collect_intents(mut live, 10_000 * MILLISECOND)
+                live.state.game_microtrailers.insert(3, "C:/data/media/preview.mp4")
+                // Two frames, so that it goes on after the first one.
+                let seen: u64 = 0
+                for _ in 0..(if works { 400u64 } else { 20 }) {
+                    if next_picture(live, mut preview, jobs, desk) is .Some(p) {
+                        // Four by two, cut to the shape of the window.
+                        assert p.w == 3 && p.h == 2 && p.rgba.len() == 24
+                        seen += 1
+                    }
+                    if seen == 2 { break }
+                    a_moment()
+                }
+                assert seen == if works { 2 } else { 0 }
+                assert preview.game == .Some(3) && jobs.len() == 0
+                // Going to another game takes the frame away, also one that was already on its way.
+                live.state.microtrailer.reset_target()
+                desk.with_mutex { d => d.frame = .Some(VideoPicture { w: 1, h: 1, rgba: [1, 2, 3, 255] }) }
+                assert next_picture(live, mut preview, jobs, desk).is_none()
+                assert preview.game.is_none() && desk.with_mutex({ d => d.wanted == 0 && d.frame.is_none() })
+                // As closing the app does.
+                close_video_desk(jobs, desk)
+                std.tasks.Task.join_ok(move decoder)
+            }
+        }
+    }
+}
