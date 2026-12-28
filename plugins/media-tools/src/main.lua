@@ -110,7 +110,7 @@ local function settings()
     end
     local actions = { { id = 'media-tools.review', label = 'Revisar otra vez' } }
     local on = caddy.load('lists') and true or false
-    if lacking or on then actions[2] = { id = 'media-tools.lists', label = 'Tenerlos en listas', on = on } end
+    if lacking or on then actions[2] = { id = 'media-tools.lists', label = 'Mostrarlos en el filtro «Lista»', on = on } end
     return 'metadata-rows', { rows = rows }, 'actions', { actions = actions }
 end
 
