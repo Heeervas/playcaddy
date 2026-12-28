@@ -59,6 +59,23 @@ test('an unchanged folder costs no imports, a changed file is imported again', f
     same(#imports, 7)
 end)
 
+test('a logo refresh leaves unrequested videos available for the next scan', function()
+    on_disk()
+    local accept = METHODS['media.import']
+    METHODS['media.import'] = function(p)
+        if p.role == 'trailer' then return { ok = true, kept = true } end
+        if p.role == 'microtrailer' then return { ok = true, skipped = true } end
+        return accept(p)
+    end
+    local first = scan()
+    METHODS['media.import'] = accept
+    same({ first.ok, first.imported, first.failed }, { true, 1, 0 })
+    same(kv['index:7'].files[2].imported, false)
+    same(kv['index:7'].files[3].imported, false)
+    local next_scan = scan()
+    same({ next_scan.imported, imports[2].role, imports[3].role }, { 2, 'trailer', 'microtrailer' })
+end)
+
 -- What is stored now has to be recognised, or everything would be imported again.
 test('the mark of a file stays as it was stored before', function()
     on_disk()

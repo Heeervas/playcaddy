@@ -159,7 +159,7 @@ end
 
 local function import(id, file)
     return caddy.write('media.import', {game_id = id, role = file.role, scope = 'extra-metadata', path = file.path,
-        mime = file.mime, size_bytes = file.size, source = PLUGIN, replace_policy = 'atomic_new_file'}) ~= nil
+        mime = file.mime, size_bytes = file.size, source = PLUGIN, replace_policy = 'atomic_new_file'})
 end
 
 local function guid_of(game)
@@ -190,9 +190,15 @@ local function scan_game(id, guid, force)
             -- The app has no place for music yet: it is only known to be there.
             changed, done = true, true
         else
-            changed, done = true, import(id, file)
-            local field = done and 'imported' or 'failed'
-            result[field] = result[field] + 1
+            local reply = import(id, file)
+            -- A role outside this request is neither an import nor a failure.
+            changed = true
+            done = reply ~= nil and reply.kept ~= true and reply.skipped ~= true
+            if done then
+                result.imported = result.imported + 1
+            elseif not reply then
+                result.failed = result.failed + 1
+            end
         end
         index[i] = {role = file.role, path = file.path, stamp = file.stamp, imported = done}
     end
