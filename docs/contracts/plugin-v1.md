@@ -179,6 +179,8 @@ Its `plugin.toml` asks for `games.read`, `network`, `kv` and `jobs` and names `a
 | --- | --- |
 | `caddy.game(request)` | The game of a request or of a queued job. Without one, the request ends. |
 | `caddy.find_game(id, fields)` | The game as it is now, or `nil` and the word. `fields` is optional. |
+| `caddy.page(query)` | One page of `games.query`. Returns its games, the `after_id` of the next page or `nil` when this was the last, and the `total`. A refusal ends the request. |
+| `caddy.games(ids, query)` | The games with these ids, by their id. `query` has the `fields` and the rest. What is not there any more, or cannot be read, is left out. |
 | `caddy.store_id(game, plugin)` | Its number in the store of that library plugin, as text, or `nil`. |
 | `caddy.linked(game, pattern)` | What `pattern` captures in the game's links, or `nil` when none fits or two different ones do. |
 
@@ -188,9 +190,63 @@ Its `plugin.toml` asks for `games.read`, `network`, `kv` and `jobs` and names `a
 | `caddy.decode(text, keep)` | Reads JSON up to 32 levels deep. Returns the value, or `nil` and why it could not. A `null` member is left out; inside a list it is `caddy.null`. `keep` works as in `fetch`. |
 | `caddy.encode(value)` | Writes JSON on one line, with the names in order. A number that JSON cannot hold is an error. |
 | `caddy.list(items)` | Marks a table as a list, so that an empty one is written `[]` and not `{}`. |
+| `caddy.is_list(value)`, `caddy.is_object(value)` | Whether a value that was read from JSON is a list, or an object. |
 | `caddy.null` | Writes `null`. |
 | `caddy.url_encode(text)`, `caddy.utf8(code)`, `caddy.unaccent(text)` | Text for an address, the character with that number, and text with its Latin accents taken off. |
-| `caddy.thousands(n)`, `caddy.day(seconds)` | `1.234.567` and `28/12/2026`. |
+| `caddy.thousands(n)`, `caddy.day(when)` | `1.234.567` and `28/12/2026`. `when` is in seconds, or a time such as `generated_at`. |
+| `caddy.plain(text)` | A name as it may be shown: without control characters, marks of HTML or addresses that run something. |
+
+### Work that is too long for one job: `caddy.chain`
+A call has 10 million steps and a job 180 seconds, so work on his whole library is done in pieces, one job after another. `caddy.chain` remembers how far it got. When the app closes, or a job fails, that piece is done again and the work ends the same. He keeps seeing the last result until the new one is whole. This is all of a plugin that lists the games he has finished:
+
+```lua
+local KIND = 'Repasar los juegos terminados' -- what the activity list says while it works
+
+-- One piece: a page of the library. `state` is whatever the piece before it left.
+local function look(state)
+    local games, after = caddy.page({ after_id = state.after, limit = 1000, fields = { 'name', 'completed' } })
+    local names = caddy.list()
+    for _, game in ipairs(games) do
+        if game.completed then names[#names + 1] = game.name end
+    end
+    state.pages, state.count = state.pages + 1, state.count + #names
+    caddy.chain.put({ ['page:' .. state.pages] = names }, true)
+    if after then
+        state.after = after
+        return caddy.chain.next(state)
+    end
+    return caddy.chain.publish({ count = state.count })
+end
+
+local function start() return caddy.chain.start(KIND, { after = 0, pages = 0, count = 0 }) end
+function action_invoke(raw) return caddy.answer(raw, start) end
+function job_run(raw) return caddy.answer(raw, function(request) return caddy.chain.run(request, look) end) end
+
+local function settings()
+    local summary, get = caddy.chain.live()
+    if not summary then return 'metadata-rows', { rows = { { label = 'Terminados', value = 'Sin contar' } } } end
+    return 'metadata-rows', { rows = {
+        { label = 'Terminados', value = caddy.thousands(summary.count) },
+        { label = 'Los primeros', value = table.concat(get('page:1') or {}, ', ') },
+    } }
+end
+function ui_resolve(raw) return caddy.show(raw, { ['settings.example'] = settings }) end
+```
+
+It needs `games.read`, `kv.own` and `jobs.schedule`. `start` belongs in the action or in `library_sync`, `live` where something is shown, and the rest in the function given to `run`. Whatever the app refuses ends the request, except in `live`.
+
+| Function | What it does |
+| --- | --- |
+| `start(kind, state)` | Queues a new run and returns the answer of the request. `kind` is what the activity list shows, so write it for him; `state` is any value that JSON can hold. A run that was half done gives way to the new one. |
+| `run(request, step)` | For `job_run`: calls `step(state)` for the piece whose turn it is. `step` ends in `return caddy.chain.next(...)` or `return caddy.chain.publish(...)`. It may be called again for the same piece, so it changes nothing outside the chain that cannot be done twice. |
+| `put(values, result)` | Stores values by name, without `|` in it, for the later pieces. With `result` true they are part of the result and stay until the next one. |
+| `get(name)` | A value that this run stored. One that is not there ends the request. |
+| `key(name)` | The key under which `kv.get` finds it. |
+| `next(state)` | Remembers `state` and queues the next piece. |
+| `publish(summary)` | Shows this result in place of the last one and removes everything else the chain stored. `summary` is a small value: how many, when. |
+| `live()` | The `summary` on show and a function that gives a value of its result by name; `nil` when there is none yet. |
+
+It stores under `work`, `names`, `live` and `<run>/<name>`: a plugin uses other keys for what it keeps by itself. `state` travels in a job and is stored for each piece, so keep it small and `put` what is large.
 
 ### Completing a game's data: `caddy.metadata`
 | Function | What it does |

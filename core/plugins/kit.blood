@@ -626,8 +626,12 @@ local function thousands(n)
     return (gsub(reverse((gsub(reverse(format('%d', floor(n))), '(%d%d%d)', '%1.'))), '^%.', ''))
 end
 
--- Seconds since 1970 to "28/12/2026".
+-- Seconds since 1970, or a time as the app writes it ("2026-12-28T10:00:00Z"), to "28/12/2026".
 local function day(seconds)
+    if type(seconds) == 'string' then
+        local year, month, date = match(seconds, '^(%d%d%d%d)%-(%d%d)%-(%d%d)')
+        return year and format('%d/%d/%d', date, month, year)
+    end
     local z = floor(seconds / 86400) + 719468
     local era = floor(z / 146097)
     local doe = z - era * 146097
@@ -1069,6 +1073,214 @@ local function complete(game, facts)
     return finish(game, line or service .. ': no había nada nuevo para este juego')
 end
 
+-- ---- Reading his library ----
+
+local function is_list(value)
+    return getmetatable(value) == 'caddy.list'
+end
+
+local function is_object(value)
+    return type(value) == 'table' and getmetatable(value) == nil
+end
+
+-- One page of `games.query`, and the id to ask the next one after, or nothing when it was the last.
+local function page(query)
+    local reply, reason = call('games.query', query)
+    local rows = reply and reply.games
+    local last = is_list(rows) and rows[#rows]
+    if not is_list(rows) or reply.has_more and not (last and last.id > (query.after_id or 0)) then
+        stop(explain(reason, 'no se ha podido leer tu biblioteca'), reason)
+    end
+    return rows, reply.has_more and last.id or nil, reply.total
+end
+
+-- The games of these ids by their id, as `query` asks for them. What cannot be read is not there.
+local function games_of(ids, query)
+    local found, sent = {}, { game_ids = json_array(ids) }
+    for name, value in pairs(query) do
+        sent[name] = value
+    end
+    local reply = #ids > 0 and call('games.query', sent)
+    for _, row in ipairs(reply and reply.games or {}) do
+        found[row.id] = row
+    end
+    return found
+end
+
+-- A name as the app lets a plugin show it: no control characters, marks of HTML nor addresses that run something.
+local function shown_text(text)
+    text = gsub(gsub(gsub(text, '%c', ''), '<', '('), '>', ')')
+    if find(text, ':', 1, true) then
+        text = gsub(text, '[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:', 'javascript_')
+        text = gsub(text, '[vV][bB][sS][cC][rR][iI][pP][tT]:', 'vbscript_')
+        text = gsub(text, '[dD][aA][tT][aA]:[tT][eE][xX][tT]/[hH][tT][mM][lL]', 'data_text_html')
+    end
+    return text
+end
+
+-- ---- Work that is too long for one job: `caddy.chain` ----
+
+-- A chain of jobs, one after another. It keeps how far the work got, so that a job that is cut at any point can be
+-- done again or passed on, and it builds the new result beside the one on show, which changes all at once at the end.
+-- What it stores, all with `kv.set`:
+--   work        { run, number, state }: the piece whose turn it is
+--   names       { run, work, result }: every value of this run, as '|a|b|'. Written before the values, so that what
+--               is stored can always be found and cleaned
+--   live        { run, result, summary, before }: the result on show, and the one before it until it is cleaned
+--   <run>/<name>  a value
+local chain = {}
+do
+    local run, kind, number, work, names, live, writes -- of the piece that is being done
+
+    local function read(name)
+        local value, reason = load(name)
+        if reason then
+            stop(explain(reason, 'no se ha podido leer por dónde iba este trabajo; prueba otra vez'), reason)
+        end
+        return value
+    end
+
+    -- A piece that is done again may have another value for the same name, so each write has a key of its own.
+    local function write_value(name, value)
+        writes = writes + 1
+        local reply, reason = call('kv.set', { key = name, value = value, idempotency_key = format('%s:%.0f:%d', name, now, writes) })
+        return reply and reply.ok == true, reason
+    end
+
+    local function save(name, value)
+        local saved, reason = write_value(name, value)
+        if not saved then
+            stop(explain(reason, 'no se ha podido guardar por dónde iba este trabajo; prueba otra vez'), reason)
+        end
+    end
+
+    local function drop(owner, list)
+        for name in gmatch(list, '[^|]+') do
+            if not write_value(owner .. '/' .. name, JSON_NULL) then
+                return false
+            end
+        end
+        return true
+    end
+
+    -- Everything of this run that is not the result on show, and with `all`, when it takes the place of another, also
+    -- what that one left. A late retry of a finished run must not touch the newer one that is at work by then. The
+    -- names go last, so that a cut here can be taken up again.
+    local function clean(all)
+        local mine = names and (all or names.run == run)
+        if mine and not drop(names.run, names.work) then
+            return false
+        elseif mine and not (live and live.run == names.run) and not drop(names.run, names.result) then
+            return false
+        end
+        if live and live.before then
+            if not drop(live.before.run, live.before.result) then
+                return false
+            end
+            live.before = nil
+            if not write_value('live', live) then
+                return false
+            end
+        end
+        if mine and not write_value('names', JSON_NULL) then
+            return false
+        end
+        return not (work and (all or work.run == run)) or write_value('work', JSON_NULL)
+    end
+
+    -- The app queues one key only once, however often a cut piece asks for the next one.
+    local function queue(state)
+        local reply, reason = call('jobs.enqueue', { kind = kind, payload = { run = run, number = number, state = state },
+            idempotency_key = format('chain:%s:%.0f', run, number) })
+        if not (reply and reply.ok == true) then
+            stop(explain(reason, 'este trabajo se ha quedado a medias; prueba otra vez'), reason)
+        end
+        return { ok = true, pending = true }
+    end
+
+    -- It only queues: the job of a button may be at work at the same time as a piece, while pieces follow each other.
+    function chain.start(title, state)
+        run, kind, number = format('%.0f-%.0f', job or 0, now), title, 0
+        return queue(state)
+    end
+
+    function chain.run(request, step)
+        local asked = request.payload
+        run, kind, writes = asked.run, request.kind, 0
+        work, names, live = read('work'), read('names'), read('live')
+        if live and live.run == run then
+            clean()
+            return { ok = true }
+        elseif work and work.run == run then
+            number = work.number
+            if number > asked.number then
+                return queue() -- It was cut between keeping the state and queueing the next piece.
+            end
+            return step(work.state)
+        elseif not asked.state then
+            return { ok = true, superseded = true }
+        elseif (names or work or live and live.before) and not clean(true) then
+            stop('no se ha podido quitar lo que dejó la vez anterior; prueba otra vez')
+        end
+        number, names = 0, { run = run, work = '|', result = '|' }
+        save('names', names)
+        return step(asked.state)
+    end
+
+    function chain.key(name)
+        return run .. '/' .. name
+    end
+
+    function chain.put(values, result)
+        local list, known = result and 'result' or 'work', #names.work + #names.result
+        for name in pairs(values) do
+            assert(not find(name, '|', 1, true), 'a name has no |')
+            if not find(names[list], '|' .. name .. '|', 1, true) then
+                names[list] = names[list] .. name .. '|'
+            end
+        end
+        if #names.work + #names.result > known then
+            save('names', names)
+        end
+        for name, value in pairs(values) do
+            save(chain.key(name), value)
+        end
+    end
+
+    function chain.get(name)
+        local value = read(chain.key(name))
+        if value == nil then
+            stop('falta algo de lo que este trabajo había guardado; prueba otra vez')
+        end
+        return value
+    end
+
+    function chain.next(state)
+        number = number + 1
+        save('work', { run = run, number = number, state = state })
+        return queue()
+    end
+
+    function chain.publish(summary)
+        local before = live and { run = live.run, result = live.result } or nil
+        local shown = { run = run, result = names.result, summary = summary, before = before }
+        save('live', shown)
+        live = shown
+        clean() -- What is left when this is cut goes with the next run.
+        return { ok = true }
+    end
+
+    function chain.live()
+        local shown = load('live')
+        if not shown then
+            return nil
+        end
+        return shown.summary, function(name)
+            return (load(shown.run .. '/' .. name))
+        end
+    end
+end
+
 -- ---- What a plugin finds ----
 
 local caddy = frozen({
@@ -1088,6 +1300,8 @@ local caddy = frozen({
     metadata = frozen({
         title_key = title_key, date = plain_date, on_pc = on_pc, choose = choose, check_title = check_title, complete = complete,
     }, 'caddy.metadata'),
+    is_list = is_list, is_object = is_object, page = page, games = games_of, plain = shown_text,
+    chain = frozen(chain, 'caddy.chain'),
 }, 'caddy')
 
 -- The name itself stays too: it is not in the table of globals, where a plugin could write over it.
