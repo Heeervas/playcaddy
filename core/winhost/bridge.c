@@ -6,7 +6,9 @@
 #define COBJMACROS /* Before the first Windows header; the video functions are written with it. */
 #include "shims/platform/win_platform.c"
 #include "shims/media-foundation/win_mf_video.c"
+#include "shims/webview2/win_webview2.h"
 #include <appmodel.h>
+#include <bcrypt.h>
 #include <psapi.h>
 #include <shlobj.h>
 #include <stdlib.h>
@@ -687,4 +689,88 @@ void pc_host_video_close(uint64_t video)
 {
     pc_video_close(video_of(video)->video);
     free(video_of(video));
+}
+
+/* ---- On-demand store sign-in ----------------------------------------------------------- */
+
+int32_t pc_host_webview_available(void)
+{
+    return pc_webview_is_available() ? 1 : 0;
+}
+
+int32_t pc_host_webview_cancel(void)
+{
+    return pc_webview_auth_cancel();
+}
+
+/* out: callback size, residual process count, profile deleted, OS error. */
+int32_t pc_host_webview_run(const uint8_t *start, const uint8_t *callback, const uint8_t *title,
+                             uint32_t width, uint32_t height, uint32_t timeout_ms,
+                             uint8_t *output, size_t capacity, uint64_t *out)
+{
+    pc_webview_auth_options options = {(const char *)start, (const char *)callback,
+                                       (const char *)title, width, height, timeout_ms};
+    pc_webview_auth_result result = {0};
+    uint32_t error = 0;
+    pc_status status = pc_webview_auth_run(&options, &result, &error);
+    out[0] = 0;
+    out[1] = result.residual_processes;
+    out[2] = result.profile_deleted;
+    out[3] = error;
+    if (status == PC_OK) {
+        if (result.residual_processes != 0 || result.callback_url == NULL) {
+            status = PC_ERR_OS;
+        } else {
+            size_t length = strlen(result.callback_url);
+            if (length > capacity) {
+                status = PC_ERR_TOO_LARGE;
+            } else {
+                memcpy(output, result.callback_url, length);
+                out[0] = length;
+            }
+        }
+    }
+    pc_webview_auth_result_free(&result);
+    return status;
+}
+
+/* Independent 128-bit state and 256-bit verifier in hex, then the 43-byte S256 challenge.
+ * Only the state and challenge go to the browser. Windows supplies both randomness and SHA. */
+int32_t pc_host_pkce(uint8_t *output, size_t capacity)
+{
+    static const char hex[] = "0123456789abcdef";
+    uint8_t random[48];
+    uint8_t digest[32];
+    char encoded[45];
+    DWORD size = sizeof(encoded);
+    pc_status status = PC_ERR_OS;
+    if (capacity < 32 + 64 + 43) {
+        return PC_ERR_TOO_LARGE;
+    }
+    if (BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0) {
+        for (size_t i = 0; i < sizeof(random); i++) {
+            output[2 * i] = (uint8_t)hex[random[i] >> 4];
+            output[2 * i + 1] = (uint8_t)hex[random[i] & 15];
+        }
+        if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, output + 32, 64, digest,
+                       sizeof(digest)) >= 0 &&
+            CryptBinaryToStringA(digest, sizeof(digest), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                                 encoded, &size) && size == 44 && encoded[43] == '=') {
+            for (size_t i = 0; i < 43; i++) {
+                char c = encoded[i];
+                if (c == '+') {
+                    c = '-';
+                } else if (c == '/') {
+                    c = '_';
+                }
+                output[96 + i] = (uint8_t)c;
+            }
+            status = PC_OK;
+        }
+    }
+    SecureZeroMemory(random, sizeof(random));
+    if (status != PC_OK) {
+        SecureZeroMemory(output, capacity);
+    }
+    return status;
 }

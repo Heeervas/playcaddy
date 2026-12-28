@@ -1,10 +1,18 @@
 namespace playcaddy.gui
 
 /// What this screen asks the background service for, and what comes back.
+@derive(Copy)
 priv enum PostersAsk { Load }
 
 /// The table's own columns for every game, and today's date for "Hace 3 días".
 priv struct PostersData { today: str, cells: Vec<(i64, playcaddy.renderer.TableCells)> }
+
+/// One mapping for selecting a heading and reflecting orders chosen in the filter panel.
+priv const TABLE_SORTS: [(playcaddy.renderer.TableSort, playcaddy.desktop.FacetSort); 7] = [
+    (.Name, .Field(.Name)), (.Playtime, .Field(.Playtime)), (.LastActivity, .Field(.LastActivity)),
+    (.CriticScore, .Field(.CriticScore)), (.CommunityScore, .Order(.CommunityScore)),
+    (.UserScore, .Order(.UserScore)), (.HltbMain, .Field(.HltbMain)),
+]
 
 priv fn posters_message(mut live: Live, msg: playcaddy.renderer.PostersMsg, now: u64) {
     match msg {
@@ -12,9 +20,8 @@ priv fn posters_message(mut live: Live, msg: playcaddy.renderer.PostersMsg, now:
         .More => live.state.chrome.filters_open = !live.state.chrome.filters_open,
         .Size(size) => live.state.chrome.posters.size = std.num.clamp(size, playcaddy.renderer.SIZE_MIN, playcaddy.renderer.SIZE_MAX),
         .Sort(by) => {
-            let bar = live.desktop.toolbar
-            let dir: playcaddy.model.SortDir = if bar.sort_by != by { playcaddy.desktop.natural_sort_dir(by) } else if bar.sort_dir == .Asc { .Desc } else { .Asc }
-            live.desktop.set_sort(by, dir)
+            let .Some(at) = TABLE_SORTS.find_index({ pair => pair.0 == by }) else { return }
+            facet_act(mut live, .Sort(TABLE_SORTS[at].1))
             // He sorts to see what comes first; the chosen game keeps its mark wherever it went.
             live.desktop.nav.set_scroll_px(0.0)
         },
@@ -46,9 +53,10 @@ priv fn posters_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool {
 /// The window's top bar and the library's own bar are two rows of one keyboard zone.
 priv fn bar_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool {
     let stops = playcaddy.renderer.toolbar_actions(live.state.chrome)
-    let own = stops.len() - playcaddy.renderer.posters_stops(live.state.chrome).len()
+    // The final stop returns to the update menu on the top row.
+    let own = stops.len() - 1 - playcaddy.renderer.posters_stops(live.state.chrome).len()
     let at = live.desktop.nav.toolbar_index
-    if key == .Down && at < own {
+    if key == .Down && (at < own || at + 1 == stops.len()) {
         live.desktop.nav.toolbar_index = own
         return true
     }
@@ -91,7 +99,8 @@ priv fn inspector_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool {
 /// Keeps what the bar draws in step with the shell.
 priv fn posters_sync(mut live: Live, sol: playcaddy.theme_engine.LayoutSolution) {
     if live.state.chrome.view != .Details { live.state.chrome.posters.room = sol.grid_width + sol.details_width }
-    live.state.chrome.posters.sort_by = live.desktop.toolbar.sort_by
+    let sort = live.desktop.facet_sort()
+    live.state.chrome.posters.sort_by = TABLE_SORTS.find_index({ pair => pair.1 == sort }).map({ move i => TABLE_SORTS[i].0 })
     live.state.chrome.posters.sort_dir = live.desktop.toolbar.sort_dir
     if live.desktop.nav.zone == .Details && sol.details == .Hidden { let _ = live.desktop.nav.dispatch(.Focus(.Grid)) }
 }
@@ -103,8 +112,14 @@ priv fn posters_ask(mut live: Live) {
     live.pending.push(.Posters(.Load))
 }
 
-priv fn posters_critic(live: Live, id: i64) -> Option<i64> {
-    if live.state.chrome.posters.cells.get_view(id) is .Some(row) { row.critic } else { .None }
+priv fn rated_game(live: Live, row: playcaddy.model.GameSummary) -> playcaddy.desktop.DesktopGame {
+    let game = desktop_game(row)
+    if live.state.chrome.posters.cells.get_view(row.id) is .Some(cells) {
+        game.critic_score = cells.critic
+        game.community_score = cells.community
+        game.user_score = cells.mine
+    }
+    game
 }
 
 priv fn posters_work(app: playcaddy.app.AppRuntime, ask: PostersAsk) -> PostersData
@@ -112,26 +127,26 @@ priv fn posters_work(app: playcaddy.app.AppRuntime, ask: PostersAsk) -> PostersD
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
     let rows = playcaddy.db.load_game_table_rows(mut db, true, 100_000, 0) catch { _ => fail playcaddy.app.AppError.Database }
-    let cells: Vec<(i64, playcaddy.renderer.TableCells)> = []
-    for row in rows {
-        let genres = [playcaddy.renderer.word_label(playcaddy.renderer.unescape_html_text(g)) for g in row.genre_summary.split(", ")]
-        cells.push((row.game_id, playcaddy.renderer.TableCells { critic: row.critic_score, genre: std.text.join(genres, ", "), completion: if row.completion_status == "Not Played" { "" } else { row.completion_status.clone() },
-            console: playcaddy.renderer.console_name(row.platforms) }))
-    }
+    let awards = playcaddy.db.load_achievement_counts(mut db) catch { _ => fail playcaddy.app.AppError.Database }
+    let cells = [(row.game_id, table_cells(row, awards.lookup(row.game_id))) for row in rows]
     PostersData { today: playcaddy.db.now_rfc3339(), cells: move cells }
+}
+
+priv fn table_cells(row: playcaddy.db.GameTableRow, awards: Option<(i64, i64)>) -> playcaddy.renderer.TableCells {
+    let genres = [playcaddy.renderer.word_label(playcaddy.renderer.unescape_html_text(g)) for g in row.genre_summary.split(", ")]
+    playcaddy.renderer.TableCells {
+        critic: row.critic_score, community: row.community_score, mine: row.user_score, awards,
+        genre: std.text.join(genres, ", "), completion: if row.completion_status == "Not Played" { "" } else { row.completion_status.clone() },
+        console: playcaddy.renderer.console_name(row.platforms),
+    }
 }
 
 priv fn posters_update(mut live: Live, data: PostersData) {
     live.state.chrome.posters.today = data.today.clone()
     live.state.chrome.posters.cells = Map.new()
     for (id, cells) in data.cells { live.state.chrome.posters.cells.insert(id, cells.clone()) }
-    // The shell sorts by critic score, so its library has to know the scores too.
-    let games: Vec<playcaddy.desktop.DesktopGame> = []
-    for row in live.rows.values_view() {
-        let game = desktop_game(row)
-        game.critic_score = posters_critic(live, row.id)
-        games.push(move game)
-    }
+    // Sort by the same scores the table shows, even while the facet index is loading.
+    let games = [rated_game(live, row) for row in live.rows.values_view()]
     live.desktop.set_library(playcaddy.desktop.DesktopLibrary.new(move games, [], [recent_preset()]))
     project(mut live)
 }

@@ -1,0 +1,170 @@
+namespace playcaddy.app
+
+priv fn auth_app() -> AppRuntime fails { playcaddy.locales.InvalidCatalog, playcaddy.theme_engine.ThemeError, ratelimit.Error } {
+    AppRuntime {
+        root: "profile", locale: .EnUs, catalog: playcaddy.locales.LocaleCatalog.parse("", "")?,
+        games: [], theme: playcaddy.theme_engine.builtin_theme(.Desktop)?,
+        drawer: playcaddy.activity_drawer.ActivityDrawerState.new(), broker: playcaddy.auth.Broker.new(),
+        tracker: playcaddy.launch.LaunchTracker.new(), queue: playcaddy.jobs.Queue.new(4, 4)?,
+    }
+}
+
+priv fn auth_run() -> PluginRun {
+    let manifest = playcaddy.model.PluginManifest { id: "epic-library", name: "Epic Games Library", version: "1.0.0",
+        protocol: 1, runtime: .Lua, entry: "src/main.lua", capabilities: ["auth:epic-library", "net:https"],
+        network_hosts: ["library-service.live.use1a.on.epicgames.com", "other.example"],
+        activation_events: [], activation_actions: [], ui_bindings: [] }
+    PluginRun { purpose: .View(ViewAsk { plugin: manifest.id.clone(), game_id: 0, slots: [] }),
+        talk: playcaddy.plugins.Conversation.open(manifest, []), manifest, child: 1, deadline: SECOND, seen: 0 }
+}
+
+priv const ACCOUNT: str = r#"{"provider":"epic-library","interactive":false}"#
+
+priv const LIBRARY_URL: str = "https://library-service.live.use1a.on.epicgames.com/library"
+priv const SAMPLE: str = "Example/Only+42="
+priv const EPOCH: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+
+test "auth_flow: seven store policies separate sign-in from API destinations" {
+    for slug in ["epic", "gog", "ea", "xbox", "playstation", "ubisoft", "battlenet"] {
+        let .Some(spec) = playcaddy.auth.store_auth_spec(slug) else { fail AppError.Auth }
+        let .Some(library) = playcaddy.auth.store_auth_spec("$slug-library") else { fail AppError.Auth }
+        assert spec.provider == slug && spec.binding == "auth_session:$slug" && spec.binding == library.binding
+        assert spec.callback_prefix == "playcaddy://auth/$slug" && !spec.display_name.is_empty()
+        assert spec.start_url.starts_with("https://") && spec.auth_hosts.contains(host_of(spec.start_url))
+        assert !spec.api_hosts.is_empty() && !spec.api_hosts.contains(host_of(spec.start_url))
+    }
+    for other in ["", "steam", "../epic", "epic-library-library"] { assert playcaddy.auth.store_auth_spec(other).is_none() }
+}
+
+test "auth_flow: sealed session expires at its deadline and cannot move to another store" {
+    let .Some(spec) = playcaddy.auth.store_auth_spec("epic") else { fail AppError.Auth }
+    let .Some(other) = playcaddy.auth.store_auth_spec("gog") else { fail AppError.Auth }
+    let token = std.Redacted.new(SAMPLE.clone())
+    provide { NoSeal } { assert (try seal_session(spec, token, "", EPOCH)).err() == .Some(.Auth) }
+    provide { TestKeys } {
+        let sealed = seal_session(spec, token, "1970-01-01T00:00:01Z", EPOCH)?
+        assert !std.text.from_utf8_lossy(sealed).contains(SAMPLE)
+        assert open_session(spec, sealed, EPOCH) is .Active { .. }
+        assert open_session(spec, sealed, std.time.Timestamp { ns: 1_000_000_000 }) is .Expired
+        assert open_session(other, sealed, EPOCH) is .Missing
+        sealed[0] = 0
+        assert open_session(spec, sealed, EPOCH) is .Missing
+        assert (try seal_session(spec, token, "tomorrow", EPOCH)).err() == .Some(.InvalidAction)
+        assert (try seal_session(spec, std.Redacted.new("example\r\nX: bad"), "", EPOCH)).err() == .Some(.InvalidAction)
+    }
+}
+
+test "auth_flow: only an active session earns a run-local handle, revoked on account change" {
+    let .Some(spec) = playcaddy.auth.store_auth_spec("epic") else { fail AppError.Auth }
+    let run = auth_run()
+    for state in [StoreAuthStatus.NotConnected, .Expired] {
+        let .Reply(answer) = give_store_handle(mut run, spec, "epic-library", 1, state) else { fail AppError.Auth }
+        assert answer.contains(r#""needs_signin":true"#) && answer.contains(r#""provider":"epic""#)
+        assert answer.contains("Inicia sesión en Epic Games desde Ajustes para sincronizar tu biblioteca en la nube")
+        assert run.handles.is_empty()
+    }
+    provide { TestKeys } {
+        let sealed = seal_session(spec, std.Redacted.new(SAMPLE.clone()), "", EPOCH)?
+        let .Active { updated_at, .. } = open_session(spec, sealed, EPOCH) else { fail AppError.Auth }
+        let .Reply(ok) = give_store_handle(mut run, spec, "epic-library", 2, .Connected(updated_at.clone())) else { fail AppError.Auth }
+        assert ok == r#"{"ok":true,"handle":"key-0"}"# && !run.handles[0].contains(SAMPLE)
+        assert session_for_slot(run.manifest, run.handles[0], 2).is_some()
+        assert session_for_slot(run.manifest, run.handles[0], 3).is_none()
+        run.manifest.id = "another-library"
+        assert session_for_slot(run.manifest, run.handles[0], 2).is_none()
+        run.manifest.id = "epic-library"
+        run.manifest.capabilities = ["net:https"]
+        assert session_for_slot(run.manifest, run.handles[0], 2).is_none()
+    }
+}
+
+test "auth_flow: token goes only to the intersection of provider and manifest and is blanked on return" {
+    let .Some(spec) = playcaddy.auth.store_auth_spec("epic") else { fail AppError.Auth }
+    let run = auth_run()
+    let bare = WebRequest { url: LIBRARY_URL.clone() }
+    let session = StoreSession.Active { token: std.Redacted.new(SAMPLE.clone()), updated_at: "1970-01-01T00:00:00Z" }
+    let .Whole { request, secrets } = add_session(run.manifest, bare, spec, session) else { fail AppError.Auth }
+    assert request.headers[0].0 == "Authorization" && request.headers[0].1.expose() == "Bearer $SAMPLE"
+    let forms = secret_forms(secrets)
+    assert names_secret("/echo/${percent(SAMPLE)}", forms)
+    let echo = std.bytes.of_str("$SAMPLE ${percent(SAMPLE)} Example%2fOnly%2b42%3d")
+    assert std.text.from_utf8_lossy(blanked(echo, forms)) == "*** *** ***"
+    for url in ["https://other.example/", "https://launcher-public-service-prod06.ol.epicgames.com/", "https://library-service.live.use1a.on.epicgames.com.evil.example/"] {
+        assert add_session(run.manifest, WebRequest { url: url.clone() }, spec, session) is .Not(.HostNotAllowed)
+    }
+    assert add_session(run.manifest, bare, spec, .Missing) is .Not(.PermissionDenied)
+}
+
+test "auth_flow: Xbox requires a complete XSTS credential and blanks the ticket by itself" {
+    let .Some(spec) = playcaddy.auth.store_auth_spec("xbox") else { fail AppError.Auth }
+    let manifest = auth_run().manifest
+    manifest.id = "xbox-library"
+    manifest.network_hosts = ["titlehub.xboxlive.com"]
+    manifest.capabilities = ["auth:xbox-library", "net:https:titlehub.xboxlive.com"]
+    let bare = WebRequest { url: "https://titlehub.xboxlive.com/users/me/titles" }
+    provide { TestKeys } {
+        assert (try seal_session(spec, std.Redacted.new("hash;"), "", EPOCH)).err() == .Some(.InvalidAction)
+        let sealed = seal_session(spec, std.Redacted.new("hash;$SAMPLE"), "", EPOCH)?
+        let .Whole { request, secrets } = add_session(manifest, bare, spec, open_session(spec, sealed, EPOCH)) else { fail AppError.Auth }
+        assert request.headers[0].1.expose() == "XBL3.0 x=hash;$SAMPLE"
+        assert std.text.from_utf8_lossy(blanked(std.bytes.of_str(SAMPLE), secret_forms(secrets))) == "***"
+    }
+}
+
+test "auth_flow: sign-in consumes a matching callback only after clean teardown" {
+    let .Some(spec) = playcaddy.auth.store_auth_spec("epic") else { fail AppError.Auth }
+    let proof = SignInProof { state: "0123456789abcdefghijklm", challenge: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+        verifier: std.Redacted.new("verifier-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ") }
+    let broker = playcaddy.auth.Broker.new()
+    let .Some(url) = start_store_login(mut broker, spec, proof, "client&id", 0) else { fail AppError.Auth }
+    assert url.contains("&client_id=client%26id&") && url.contains("&code_challenge_method=S256") && !url.contains("verifier")
+    let good = SignInWindow.Callback(std.Redacted.new("playcaddy://auth/epic?code=example&state=${proof.state}"))
+    let .Exchange(grant) = finish_store_login(mut broker, good, 1) else { fail AppError.Auth }
+    assert grant.code.expose() == "example" && grant.verifier.expose() == proof.verifier.expose()
+    assert finish_store_login(mut broker, good, 1) is .Failed
+    let wrong = SignInWindow.Callback(std.Redacted.new("playcaddy://auth/epic?code=example&state=wrong"))
+    assert start_store_login(mut broker, spec, proof, "client", 0).is_some()
+    assert finish_store_login(mut broker, wrong, 1) is .Failed
+    assert start_store_login(mut broker, spec, proof, "client", 0).is_some()
+    assert finish_store_login(mut broker, .CleanupFailed, 1) is .CleanupFailed
+    assert broker.active_webview_sessions() == 0
+}
+
+/// Even MemFs and Clock.Test need the native engine. Exercise the complete broker here,
+/// in addition to the VM checks of the policy, sealing and callbacks above.
+@tag("db_native")
+test "store session: give_handle through HTTP, sign-out and corrupt profile" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, TestKeys } {
+        let app = auth_app()?
+        std.sys.Fs.make_dir_all(app.root)?
+        let run = auth_run()
+        let .Reply(answer) = give_handle(app, mut run, ACCOUNT)? else { fail AppError.Auth }
+        assert answer.contains(r#""needs_signin":true"#) && run.handles.is_empty() && run.excuse.is_empty()
+        let .Reply(interactive) = give_handle(app, mut run, ACCOUNT.replace("false", "true"))? else { fail AppError.Auth }
+        assert interactive == answer && run.excuse.contains("Inicia sesión en Epic Games")
+        let .Some(spec) = playcaddy.auth.store_auth_spec("epic") else { fail AppError.Auth }
+        let sealed = seal_session(spec, std.Redacted.new(SAMPLE.clone()), "", EPOCH)?
+        commit_session(mut app, spec, .Some(sealed))?
+        assert app.store_auth_status("epic") is .Connected(_)
+        let .Reply(ok) = give_handle(app, mut run, ACCOUNT)? else { fail AppError.Auth }
+        let handle = std.json.Cursor.new(ok).str_or("handle", "") ?? ""
+        let params = "{\"url\":\"$LIBRARY_URL\",\"auth_handle\":\"$handle\"}"
+        let sent = Mutex.new(WebScript { replies: [page(200, [("x-rl-reset", SAMPLE.clone())], SAMPLE)] })
+        defer { let _ = Mutex.into_inner(move sent) }
+        let runner = PluginRunner {}
+        provide { Served(sent) } {
+            assert begin_web(app, mut run, runner, .Str("1"), params, .Text)?.is_none()
+            take_web(app, mut run, mut runner)?
+            let reply = std.text.from_utf8_lossy(run.talk.unsent())
+            assert reply.contains("***") && !reply.contains(SAMPLE)
+            commit_session(mut app, spec, .None)?
+            assert app.store_auth_status("epic") == .NotConnected
+            assert begin_web(app, mut run, runner, .Str("2"), params, .Text)? == .Some(.PermissionDenied)
+        }
+        assert sent.with({ w => w.sent.clone() }) == ["$LIBRARY_URL Authorization: Bearer $SAMPLE"]
+        std.sys.Fs.write("profile/auth-epic.dpapi", [255, 0, 1])?
+        assert app.store_auth_status("epic") == .NotConnected
+        let .Reply(bad) = give_handle(app, mut run, ACCOUNT)? else { fail AppError.Auth }
+        assert bad.contains(r#""needs_signin":true"#)
+    }
+}

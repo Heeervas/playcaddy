@@ -1,0 +1,162 @@
+namespace playcaddy.app
+
+pub const REFRESH_DEFAULTS_KEY: str = "refresh.defaults_v1"
+
+@derive(Eq, std.Json)
+pub struct RefreshFieldPref {
+    pub field_key: str,
+    pub enabled: bool = true,
+    pub sources: Vec<str>,
+}
+
+@derive(Eq, std.Json)
+pub struct RefreshDefaults {
+    pub missing_only: bool = true,
+    pub fields: Vec<RefreshFieldPref>,
+}
+
+pub fn refresh_media(key: str) -> bool { key is "cover" | "background" | "logo" | "icon" | "trailer" }
+
+/// The controls remember all fields, including those not yet writable through v1.
+pub fn refresh_supported(key: str) -> bool {
+    refresh_media(key) || FACTS.find_index({ k => k == key }).is_some()
+}
+
+pub fn default_refresh_prefs() -> RefreshDefaults {
+    let art: Vec<str> = ["steam-metadata", "igdb-metadata", "gog-metadata"]
+    let covers: Vec<str> = ["steamgriddb", "steam-metadata", "igdb-metadata", "gog-metadata"]
+    let logos: Vec<str> = ["steamgriddb", "extra-metadata", "steam-metadata", "igdb-metadata", "gog-metadata"]
+    let fields: Vec<RefreshFieldPref> = [
+        RefreshFieldPref { field_key: "cover", sources: covers.clone() },
+        RefreshFieldPref { field_key: "background", sources: covers },
+        RefreshFieldPref { field_key: "logo", sources: logos },
+        RefreshFieldPref { field_key: "icon", sources: art },
+        RefreshFieldPref { field_key: "trailer", sources: ["steam-trailers", "extra-metadata"] },
+    ]
+    for key in ["name", "genres", "release_date", "developers", "publishers", "features", "tags", "description", "links", "critic_score", "community_score", "age_rating", "series", "region"] {
+        fields.push(RefreshFieldPref { field_key: key.clone(), sources: ["steam-metadata", "rawg-metadata", "igdb-metadata", "mobygames-metadata",
+            "pcgamingwiki-metadata", "gog-metadata", "launchbox-metadata", "screenscraper-metadata"] })
+    }
+    RefreshDefaults { fields }
+}
+
+/// Reconcile by key, never by position. Keep the saved order, prune unknown
+/// or duplicate ids, and append compatible sources added since the last save.
+pub fn decode_refresh_prefs(text: str) -> RefreshDefaults {
+    let prefs = default_refresh_prefs()
+    if text.len() > 32768 { return prefs }
+    let .Ok(saved) = (try std.json.decode<RefreshDefaults>(text)) else { return prefs }
+    prefs.missing_only = saved.missing_only
+    for field in mut prefs.fields {
+        let .Some(i) = saved.fields.find_index({ f => f.field_key == field.field_key }) else { continue }
+        field.enabled = saved.fields[i].enabled
+        let ordered: Vec<str> = []
+        for id in saved.fields[i].sources {
+            if field.sources.contains(id) && !ordered.contains(id) { ordered.push(id.clone()) }
+        }
+        for id in move std.mem.take(mut field.sources) { if !ordered.contains(id) { ordered.push(move id) } }
+        field.sources = move ordered
+    }
+    prefs
+}
+
+pub fn load_refresh_prefs(mut db: playcaddy.db.Database) -> RefreshDefaults needs { std.sys.Fs } {
+    let saved = playcaddy.db.get_setting(mut db, REFRESH_DEFAULTS_KEY) ?? .None
+    decode_refresh_prefs(saved ?? "")
+}
+
+pub fn save_refresh_prefs(mut db: playcaddy.db.Database, prefs: RefreshDefaults) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    playcaddy.db.set_setting(mut db, REFRESH_DEFAULTS_KEY, std.json.encode(prefs))?
+}
+
+pub fn apply_preset_images_only(mut prefs: RefreshDefaults) {
+    for field in mut prefs.fields { field.enabled = refresh_media(field.field_key) }
+}
+
+pub fn apply_preset_select_all(mut prefs: RefreshDefaults) {
+    for field in mut prefs.fields { field.enabled = true }
+}
+
+pub fn apply_preset_select_none(mut prefs: RefreshDefaults) {
+    for field in mut prefs.fields { field.enabled = false }
+}
+
+pub fn apply_source_to_all(mut prefs: RefreshDefaults, source_id: str) {
+    for field in mut prefs.fields {
+        if field.sources.contains(source_id) {
+            let rest = std.mem.take(mut field.sources)
+            rest.retain { id => id != source_id }
+            field.sources = [source_id.clone()]
+            field.sources.append_move(move rest)
+        }
+    }
+}
+
+pub fn move_field_source(mut prefs: RefreshDefaults, field_key: str, source_idx: u64, delta: i64) {
+    let .Some(i) = prefs.fields.find_index({ f => f.field_key == field_key }) else { return }
+    if source_idx >= prefs.fields[i].sources.len() || (delta != -1 && delta != 1) { return }
+    if delta < 0 && source_idx == 0 { return }
+    let to = (source_idx.to_i64() + delta).to_u64()
+    if to >= prefs.fields[i].sources.len() { return }
+    let id = prefs.fields[i].sources[source_idx].clone()
+    prefs.fields[i].sources[source_idx] = prefs.fields[i].sources[to].clone()
+    prefs.fields[i].sources[to] = move id
+}
+
+/// RefreshKind is the request type accepted by both the planner and worker.
+/// Empty selection must never become Metadata { fields: [] } (all fields).
+pub fn build_refresh_request(prefs: RefreshDefaults, scope: RefreshScope) -> RefreshKind {
+    let priority = [f.clone() for f in prefs.fields if f.enabled]
+    let keys: Vec<str> = []
+    for f in priority {
+        keys.push(f.field_key.clone())
+        if f.field_key == "trailer" { keys.push("microtrailer") }
+    }
+    let providers: Vec<str> = []
+    for f in priority {
+        for id in f.sources { if !providers.contains(id) { providers.push(id.clone()) } }
+    }
+    let mode: RefreshMode = if prefs.missing_only { .MissingOnly } else { .RefreshEligible }
+    if priority.any({ f => !refresh_media(f.field_key) }) {
+        .Metadata { scope: scope.clone(), mode, fields: keys, providers, priority }
+    } else { .ImagesOnly { scope: scope.clone(), mode, roles: keys, providers, priority } }
+}
+
+/// Merge compatible chains into the same provider visit. Opposite orders
+/// (A,B for cover and B,A for logo) require another visit, not another batch.
+/// Never grant a field outside the host's projection, even for malformed prefs.
+priv fn refresh_visits(priority: Vec<RefreshFieldPref>, eligible: Vec<str>, wanted: RefreshProposal) -> Vec<RefreshVisit> fails { NotFound } {
+    let visits: Vec<RefreshVisit> = []
+    for field in priority {
+        let key = field.field_key
+        let is_fact = wanted.fields.contains(key)
+        let role_keys: Vec<str> = []
+        if !is_fact {
+            if wanted.roles.contains(key) { role_keys.push(key.clone()) }
+            if key == "trailer" && wanted.roles.contains("microtrailer") { role_keys.push("microtrailer") }
+        }
+        if !field.enabled || (!is_fact && role_keys.is_empty()) { continue }
+        let next: u64 = 0
+        for id in field.sources {
+            if !eligible.contains(id) { continue }
+            let at = next
+            while at < visits.len() && visits[at].provider != id { at += 1 }
+            if at == visits.len() {
+                // Insert before a shared suffix rather than running all its providers twice.
+                while next < at && !field.sources.contains(visits[next].provider) { next += 1 }
+                visits.insert(next, RefreshVisit { provider: id.clone() })?
+            } else { next = at }
+            if is_fact { visits[next].fields.push(key.clone()) }
+            else {
+                for r in role_keys {
+                    if !visits[next].roles.contains(r) { visits[next].roles.push(r.clone()) }
+                }
+            }
+            next += 1
+        }
+    }
+    visits
+}
+
+@derive(std.Json)
+priv struct RefreshVisit { provider: str, fields: Vec<str> = [], roles: Vec<str> = [] }

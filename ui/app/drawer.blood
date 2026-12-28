@@ -35,6 +35,7 @@ priv struct DrawerState {
     /// Written by this window; reading them back from disk must not undo what he did since.
     echoes: Vec<playcaddy.theme_engine.TokenSet> = [],
     menu: MenuState = MenuState {},
+    refresh: RefreshState = RefreshState {},
     /// The editor's errands: a read on its way, one to repeat, and a box to open when it arrives.
     loading: Option<i64> = .None,
     reload: Option<i64> = .None,
@@ -115,6 +116,7 @@ priv enum DrawerAsk {
     Web(i64, str),
     Settings(Vec<(str, str)>),
     Field { plugin: str, key: str, typed: std.Redacted<str>, secret: bool },
+    Refresh(playcaddy.app.RefreshKind, Option<playcaddy.app.RefreshDefaults>),
     PluginSync(str),
     PluginFolder(str),
     /// Unsaved changes, put aside in case the window goes without a word.
@@ -136,6 +138,7 @@ priv enum DrawerData {
     Saved { now: playcaddy.model.GameForm, placed: Vec<(str, str)>, terms: Vec<playcaddy.model.TermList>, quiet: bool },
     SaveFailed { id: i64, text: str, quiet: bool },
     SettingsDone(bool),
+    Refreshed(str, Option<playcaddy.app.RefreshDefaults>),
     /// None when it could not be written.
     Field { plugin: str, key: str, typed: std.Redacted<str>, result: Option<playcaddy.app.FieldResult>, fields: Vec<playcaddy.app.PluginField> },
     Kept(bool),
@@ -163,6 +166,7 @@ priv fn drawer_tab(live: Live) -> Option<u64> {
         .Some(.Settings) => .Some(0),
         .Some(.GameEditor) => .Some(1),
         .Some(.ThemeEditor) => .Some(2),
+        .Some(.Refresh) => .Some(3),
         _ => .None,
     }
 }
@@ -201,9 +205,16 @@ priv fn drawer_sync(mut live: Live) {
     let was = live.drawer.was
     live.drawer.was = now
     if was == .Some(.Settings) && now != was { live.drawer.together = [] }
+    live.state.chrome.drawer.refresh.menu = now == .Some(.RefreshMenu)
+    if tab == .Some(3) { refresh_scope_view(mut live) }
     live.state.chrome.drawer.open = tab.is_some()
     if tab is .Some(i) { live.state.chrome.drawer.tab = i }
     if now != was {
+        if was == .Some(.Refresh) || was == .Some(.RefreshMenu) {
+            live.drawer.focus = .None
+            live.drawer.tabbed = false
+            live.drawer.leap = .None
+        }
         if was == .Some(.Settings) { forget_secrets(mut live) }
         live.state.chrome.drawer.note = playcaddy.renderer.DrawerNote {}
         live.state.chrome.drawer.draft.seek = playcaddy.renderer.SeekView {}
@@ -214,7 +225,12 @@ priv fn drawer_sync(mut live: Live) {
         }
     }
     if tab == .Some(1) { draft_follow(mut live) }
-    if now != was && tab.is_some() { want_focus(mut live, playcaddy.renderer.drawer_first_id(live.state.chrome.drawer, live.desktop.focused_game() ?? 0)) }
+    if now != was && tab.is_some() {
+        let fields = tab == .Some(0) && was == .Some(.ThemeEditor) && live.state.chrome.drawer.settings.query == playcaddy.renderer.FIELDS_TITLE
+        let target = if fields { playcaddy.renderer.field_view_id(live.state.chrome.view) }
+            else { playcaddy.renderer.drawer_first_id(live.state.chrome.drawer, live.desktop.focused_game() ?? 0) }
+        want_focus(mut live, target)
+    }
     live.state.chrome.drawer.waiting = draft_waiting(live)
     live.state.chrome.drawer.gone = live.drawer.gone.clone()
     if tab == .Some(0) { settings_view(mut live) }
@@ -232,8 +248,16 @@ priv fn drawer_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u
     if !(msg is .Token(_, _) | .Area(_, _) | .MenuOver(_)) { live.state.chrome.drawer.note = playcaddy.renderer.DrawerNote {} }
     match msg {
         .Tab(i) => open_panel(mut live, i),
+        .Close if live.desktop.overlay == .Some(.Refresh) => refresh_cancel(mut live),
         .Close => { live.desktop.overlay = .None },
-        .Query(text) => { live.state.chrome.drawer.settings.query = text.clone() },
+        .Query(text) => {
+            // Studio links to the same filtered Appearance controls, not to a second draft.
+            if live.desktop.overlay == .Some(.ThemeEditor) && text == playcaddy.renderer.FIELDS_TITLE {
+                open_panel(mut live, 0)
+                live.settings.select_section(.Appearance)
+            }
+            live.state.chrome.drawer.settings.query = text.clone()
+        },
         .Put(_, _) | .PutBack(_) | .PutBackGroup(_) | .Plugin(_) | .PluginKind(_) | .PluginsPlain | .PluginMore(_) | .PluginConnect(_) | .Trust(_, _) | .FieldText(_, _, _) | .FieldSave(_, _) | .FieldDrop(_, _) | .PluginSync(_) | .PluginFolder(_) => settings_message(mut live, msg),
         .Token(_, _) | .Ink(_, _) | .Preset(_) | .Face(_) | .Fix(_) | .Undo | .Redo | .ThemeBack | .ThemeUse(_) | .ThemeName(_) | .ThemeCopy
             | .ThemeRename | .ThemeExport | .ThemePath(_) | .ThemeImport => studio_message(mut live, msg, now),
@@ -255,6 +279,10 @@ priv fn drawer_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u
 /// One thing per press: a submenu, a menu, the type-ahead, a question, a search, then the drawer itself.
 priv fn drawer_escape(mut live: Live) -> bool {
     if fullscreen(live) || live.desktop.nav.activity_open { return false }
+    if live.desktop.overlay == .Some(.Refresh) {
+        refresh_cancel(mut live)
+        return true
+    }
     if live.desktop.overlay is .Some(.ContextActions(_)) {
         if live.drawer.menu.level == .Root { live.desktop.overlay = .None } else { menu_back(mut live) }
         return true
@@ -299,6 +327,7 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
             live.drawer.taken = taken.clone()
             live.drawer.own_tokens = own.clone()
             live.drawer.ready = true
+            if live.desktop.overlay == .Some(.Refresh) { refresh_rows(mut live) }
             settings_plugins(mut live)
         },
         .Loaded { id, form, terms } => draft_loaded(mut live, id, form, terms),
@@ -329,6 +358,10 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
         .Saved { now, placed, terms, quiet } => draft_saved(mut live, now, placed, terms, quiet),
         .SaveFailed { id, text, quiet } => draft_refused(mut live, id, text, quiet),
         .SettingsDone(ok) => settings_answer(mut live, ok),
+        .Refreshed(text, saved) => {
+            live.state.chrome.drawer.refresh_report = text.clone()
+            if saved is .Some(prefs) { live.drawer.refresh.saved = prefs.clone() }
+        },
         .Field { plugin, key, typed, result, fields } => field_answer(mut live, "$plugin/$key", typed, result, fields),
         .Kept(ok) => draft_kept(mut live, ok),
         .Found(id, there) => draft_found(mut live, id, there),
@@ -356,7 +389,7 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
 
 /// The pictures this screen is about to draw, most important first.
 priv fn drawer_art(live: Live, mut wants: Vec<ArtWant>) {
-    if drawer_tab(live).is_none() { return }
+    if drawer_tab(live) is .None | .Some(3) { return }
     let .Some(id) = live.desktop.focused_game() else { return }
     let .Some(row) = live.rows.get_view(id) else { return }
     let d = live.state.chrome.drawer.draft
@@ -421,7 +454,7 @@ priv fn drawer_host(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rende
 
 /// The controller on an open panel. False when no panel has the keyboard.
 priv fn drawer_pad(mut live: Live, action: playcaddy.navigation.NavigationAction, now: u64) -> bool {
-    let menu = !fullscreen(live) && live.desktop.overlay is .Some(.ContextActions(_))
+    let menu = !fullscreen(live) && live.desktop.overlay is .Some(.ContextActions(_)) | .Some(.RefreshMenu)
     if !menu && !drawer_takes_keys(live) { return false }
     live.drawer.pointed = false
     if action is .Back | .ToggleDetails { return false }
@@ -434,7 +467,7 @@ priv fn drawer_pad(mut live: Live, action: playcaddy.navigation.NavigationAction
         _ => .None,
     }
     if menu { if key is .Some(k) { key_press(mut live, k, ui.Mods {}, now) } }
-    else if action is .ShoulderPrev | .ShoulderNext && drawer_tab(live) is .Some(tab) {
+    else if action is .ShoulderPrev | .ShoulderNext && drawer_tab(live) is .Some(tab) && tab < 3 {
         drawer_message(mut live, .Tab((tab + if action == .ShoulderNext { 1u64 } else { 2 }) % 3), now)
         project(mut live)
     } else if key is .Some(k) { live.drawer.presses.push(k) }

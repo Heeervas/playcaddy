@@ -1,0 +1,469 @@
+/// Release checks and downloads run on the library worker, never on a render thread.
+namespace playcaddy.app
+
+@derive(Copy, Eq)
+pub enum UpdateChannel { Stable, Main }
+
+pub struct ReleaseManifest {
+    pub version: str,
+    pub channel: UpdateChannel,
+    pub tag: str,
+    pub published_at: str,
+    pub asset_name: str,
+    pub download_url: str,
+    pub sha256: str,
+    pub byte_size: u64,
+    pub notes: str,
+}
+
+pub enum UpdateCheckResult {
+    UpToDate { current: str },
+    Available { current: str, release: ReleaseManifest },
+    Skipped { version: str },
+    Error { detail: str },
+}
+
+pub struct StagedUpdate {
+    pub version: str,
+    pub channel: UpdateChannel,
+    pub staged_path: str,
+    pub sha256: str,
+    pub ready_on_restart: bool,
+}
+
+pub enum UpdateError { Failed { detail: str }, ChecksumsRequired { url: str } }
+
+pub struct UpdatePreferences {
+    pub channel: UpdateChannel = .Stable,
+    pub last_checked_at: str = "",
+    pub skipped_version: str = "",
+}
+
+priv fn channel_name(channel: UpdateChannel) -> str { if channel == .Main { "main" } else { "stable" } }
+
+/// Same (key, value_json) rows as AppRuntime.settings and its transactional save_settings.
+priv fn update_preferences(rows: Vec<(str, str)>) -> UpdatePreferences {
+    let prefs = UpdatePreferences {}
+    for (key, json) in rows {
+        match key {
+            "updater.channel" => if (std.json.decode<str>(json) ?? "") == "main" { prefs.channel = .Main },
+            "updater.last_checked_at" => prefs.last_checked_at = std.json.decode<str>(json) ?? "",
+            "updater.skipped_version" => prefs.skipped_version = std.json.decode<str>(json) ?? "",
+            _ => continue,
+        }
+    }
+    prefs
+}
+
+pub enum UpdatePreference { Channel(UpdateChannel), Skip(str) }
+
+priv fn update_rows(change: UpdatePreference) -> Vec<(str, str)> {
+    match change {
+        .Channel(channel) => [("updater.channel", std.json.encode(channel_name(channel))), ("updater.last_checked_at", "null")],
+        .Skip(version) => [("updater.skipped_version", std.json.encode(version))],
+    }
+}
+
+pub fn AppRuntime.save_update_preference(mut app: AppRuntime, change: UpdatePreference) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    app.save_settings(update_rows(change))?
+}
+
+pub fn AppRuntime.update_preferences(app: AppRuntime) -> UpdatePreferences needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    update_preferences(app.settings()?)
+}
+
+priv fn hex_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn stable_number(tag: str) -> str { if tag.starts_with("v") { tag[1..].clone() } else { tag.clone() } }
+
+/// The SHA identifies the build, not its chronological position.
+priv fn nightly_day(tag: str) -> str fails { UpdateError } {
+    let parts = tag.split("-")
+    if !(parts.len() is 3 | 5) || parts[0] != "main" { fail .Failed("invalid nightly tag") }
+    let sha: view str = parts[parts.len() - 1]
+    if sha.len() < 7 || sha.len() > 40 || !hex_digits(sha) { fail .Failed("invalid nightly SHA") }
+    let date = if parts.len() == 5 { "${parts[1]}${parts[2]}${parts[3]}" } else { parts[1].clone() }
+    if date.len() != 8 { fail .Failed("invalid nightly date") }
+    for i in 0..8 {
+        if !std.text.is_ascii_digit(date.byte(i)) { fail .Failed("invalid nightly date") }
+    }
+    let iso = "${date[..4]}-${date[4..6]}-${date[6..]}"
+    if parts.len() == 5 && tag != "main-$iso-$sha" { fail .Failed("invalid nightly date") }
+    let _ = std.time.parse_rfc3339("${iso}T00:00:00Z") catch { _ => fail UpdateError.Failed("invalid nightly date") }
+    date
+}
+
+priv fn update_semver(version: str) -> semver.Version fails { UpdateError } {
+    semver.Version.parse(stable_number(version)) catch { _ => fail UpdateError.Failed("invalid release version") }
+}
+
+/// Current relative to candidate: Less means an upgrade. Channel switches are separate decisions.
+priv fn compare_versions(current: str, candidate: str) -> Ordering fails { UpdateError } {
+    if current.starts_with("main-") || candidate.starts_with("main-") {
+        return nightly_day(current)?.cmp(nightly_day(candidate)?)
+    }
+    update_semver(current)?.cmp_precedence(update_semver(candidate)?)
+}
+
+priv const UPDATE_REPO: str = "https://github.com/Heeervas/playcaddy/"
+priv const UPDATE_OBJECTS: str = "https://objects.githubusercontent.com/"
+priv const UPDATE_RELEASE_ASSETS: str = "https://release-assets.githubusercontent.com/"
+priv const UPDATE_API: str = "https://api.github.com/repos/Heeervas/playcaddy/releases"
+priv const MAX_RELEASE_JSON: u32 = 2_097_152
+priv const MAX_SUMS: u32 = 65_536
+priv const MAX_UPDATE: u64 = 67_108_864
+
+/// Check the exact authority and path before WinHTTP sees it. Signed object queries may contain escapes.
+priv fn update_url(url: str) -> bool {
+    if url.len() > 8192 { return false }
+    let prefix = if url.starts_with(UPDATE_REPO) {
+        UPDATE_REPO
+    } else if url.starts_with(UPDATE_OBJECTS) {
+        UPDATE_OBJECTS
+    } else if url.starts_with(UPDATE_RELEASE_ASSETS) {
+        UPDATE_RELEASE_ASSETS
+    } else {
+        return false
+    }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= ' ' || c >= 127 || c is '\\' | '#' { return false }
+    }
+    let path = url[prefix.len()..url.find("?") ?? url.len()].clone()
+    if path.contains("%") { return false }
+    for part in path.split("/") {
+        if part is "" | "." | ".." { return false }
+    }
+    !path.is_empty()
+}
+
+@derive(std.Json)
+priv struct GithubAsset {
+    name: str, browser_download_url: str, size: u64, digest: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct GithubRelease {
+    tag_name: str, draft: bool, prerelease: bool, published_at: Option<str>,
+    body: Option<str> = .None, assets: Vec<GithubAsset>,
+}
+
+priv fn release_version(tag: str, channel: UpdateChannel) -> str fails { UpdateError } {
+    if tag.len() > 128 { fail .Failed("release tag too long") }
+    if channel == .Main {
+        let _ = nightly_day(tag)?
+        return tag.clone()
+    }
+    if update_semver(tag)?.is_prerelease() { fail .Failed("not a stable release") }
+    stable_number(tag)
+}
+
+priv fn select_release(json: str, channel: UpdateChannel) -> GithubRelease fails { UpdateError } {
+    if json.len() > MAX_RELEASE_JSON { fail .Failed("release response too large") }
+    let rows: Vec<GithubRelease> = if json.trim_view().starts_with("[") {
+        std.json.decode<Vec<GithubRelease>>(json) catch { _ => fail UpdateError.Failed("invalid GitHub releases") }
+    } else {
+        [std.json.decode<GithubRelease>(json) catch { _ => fail UpdateError.Failed("invalid GitHub release") }]
+    }
+    let best: Option<u64> = .None
+    for i in 0..rows.len() {
+        let row: view GithubRelease = rows[i]
+        if row.draft || row.prerelease != (channel == .Main) { continue }
+        if (try release_version(row.tag_name, channel)).is_err() { continue }
+        if best is .Some(previous) && compare_versions(rows[previous].tag_name, row.tag_name)? != .Less { continue }
+        best = .Some(i)
+    }
+    let .Some(index) = best else { fail UpdateError.Failed("no release for channel") }
+    rows[index].clone()
+}
+
+priv fn checked_digest(hash: str) -> str fails { UpdateError } {
+    if hash.len() != 64 || !hex_digits(hash) { fail .Failed("invalid SHA-256") }
+    hash.ascii_lower_str()
+}
+
+priv fn checksum_for(sums: str, name: str) -> str fails { UpdateError } {
+    if sums.len() > MAX_SUMS { fail .Failed("checksum file too large") }
+    let found = ""
+    for line in sums.lines() {
+        if !line.ends_with("  $name") && !line.ends_with(" *$name") { continue }
+        if !found.is_empty() || line.len() != 66 + name.len() { fail .Failed("ambiguous checksum") }
+        found = checked_digest(line[..64].clone())?
+    }
+    if found.is_empty() { fail .Failed("missing executable checksum") }
+    found
+}
+
+priv fn validate_asset(asset: GithubAsset, tag: str, limit: u64) fails { UpdateError } {
+    if asset.size == 0 || asset.size > limit { fail .Failed("invalid release asset size") }
+    if asset.name.len() > 255 || asset.name.contains("/") || asset.name.contains("\\") || asset.name.contains("?") {
+        fail .Failed("invalid release asset name")
+    }
+    let url = asset.browser_download_url
+    if !update_url(url) || (url.starts_with(UPDATE_REPO) && url != "${UPDATE_REPO}releases/download/$tag/${asset.name}") {
+        fail .Failed("untrusted release asset URL")
+    }
+}
+
+/// A missing digest requires a second, bounded GET. Never expose a manifest without a validated hash.
+priv fn parse_github_release_json(json: str, channel: UpdateChannel, sums: str = "") -> ReleaseManifest fails { UpdateError } {
+    let row = select_release(json, channel)?
+    let published_at = row.published_at ?? fail UpdateError.Failed("unpublished release")
+    let _ = std.time.parse_rfc3339(published_at) catch { _ => fail UpdateError.Failed("invalid publication time") }
+    let executables = row.assets.filter { a => a.name.ascii_lower_str().ends_with(".exe") }
+    if executables.len() != 1 { fail .Failed("expected one release executable") }
+    let exe = executables[0]
+    validate_asset(exe, row.tag_name, MAX_UPDATE)?
+    let sha256 = if exe.digest is .Some(digest) {
+        if !digest.starts_with("sha256:") { fail .Failed("invalid release digest") }
+        checked_digest(digest[7..].clone())?
+    } else {
+        let files = row.assets.filter { a => a.name == "SHA256SUMS.txt" }
+        if files.len() != 1 { fail .Failed("expected one checksum file") }
+        validate_asset(files[0], row.tag_name, MAX_SUMS.to_u64())?
+        if sums.is_empty() { fail .ChecksumsRequired(files[0].browser_download_url.clone()) }
+        checksum_for(sums, exe.name)?
+    }
+    ReleaseManifest {
+        version: release_version(row.tag_name, channel)?, channel, tag: row.tag_name, published_at,
+        asset_name: exe.name.clone(), download_url: exe.browser_download_url.clone(), sha256,
+        byte_size: exe.size, notes: row.body ?? "",
+    }
+}
+
+/// The API origin is fixed; only assets can redirect, and every new destination is checked.
+@derive(Copy)
+priv struct UpdateTransfer { ticket: u64, limit: u32, redirects: u64 = 0, api: bool = false }
+
+priv fn fetch_update_asset(url: str, limit: u32) -> UpdateTransfer needs { PluginWeb } fails { UpdateError } {
+    if !update_url(url) { fail .Failed("untrusted update URL") }
+    let ticket = PluginWeb.ask(WebRequest { url: url.clone(), max_bytes: limit, timeout_ms: 60_000 })
+    UpdateTransfer { ticket, limit }
+}
+
+priv fn poll_transfer(mut transfer: UpdateTransfer) -> Option<Vec<u8>> needs { PluginWeb } fails { UpdateError } {
+    let .Some(reply) = PluginWeb.answer(transfer.ticket) else { return .None }
+    if reply is .TooLarge { fail .Failed("update response too large") }
+    let .Answer { status, headers, body } = move reply else { fail .Failed("update service unavailable") }
+    if !transfer.api && status is 301 | 302 | 303 | 307 | 308 {
+        let .Some(i) = headers.find_index({ h => h.0 == "location" }) else { fail .Failed("missing redirect URL") }
+        if transfer.redirects >= MAX_REDIRECTS { fail .Failed("too many update redirects") }
+        transfer.ticket = fetch_update_asset(headers[i].1, transfer.limit)?.ticket
+        transfer.redirects += 1
+        return .None
+    }
+    if status != 200 { fail .Failed("update HTTP $status") }
+    if body.len() > transfer.limit { fail .Failed("update response too large") }
+    .Some(move body)
+}
+
+pub struct UpdateCheck { priv channel: UpdateChannel, priv transfer: UpdateTransfer, priv json: str = "" }
+
+pub fn AppRuntime.check_for_updates(app: AppRuntime) -> UpdateCheck needs { PluginWeb, std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    start_check(app.update_preferences()?.channel)
+}
+
+priv fn start_check(channel: UpdateChannel) -> UpdateCheck needs { PluginWeb } {
+    let url = if channel == .Stable { "$UPDATE_API/latest" } else { "$UPDATE_API?per_page=30" }
+    let ticket = PluginWeb.ask(WebRequest { url, accept: "application/vnd.github+json", max_bytes: MAX_RELEASE_JSON })
+    UpdateCheck { channel, transfer: UpdateTransfer { ticket, limit: MAX_RELEASE_JSON, api: true } }
+}
+
+pub fn UpdateCheck.cancel(move check: UpdateCheck) needs { PluginWeb } { PluginWeb.forget(check.transfer.ticket) }
+
+priv fn check_release(mut check: UpdateCheck) -> Option<ReleaseManifest> needs { PluginWeb } fails { UpdateError } {
+    let .Some(bytes) = poll_transfer(mut check.transfer)? else { return .None }
+    let text = std.text.from_utf8_slice(bytes) catch { _ => fail UpdateError.Failed("invalid update response text") }
+    if !check.transfer.api {
+        if text.is_empty() { fail .Failed("empty checksum file") }
+        return .Some(parse_github_release_json(check.json, check.channel, text)?)
+    }
+    let release = parse_github_release_json(text, check.channel) catch {
+        UpdateError.ChecksumsRequired(url) => {
+            check.transfer = fetch_update_asset(url, MAX_SUMS)?
+            check.json = text
+            return .None
+        },
+        _ => ?,
+    }
+    .Some(release)
+}
+
+/// A channel switch offers its latest release, without inventing a cross-channel order.
+priv fn newer_build(current: str, candidate: str, channel: UpdateChannel) -> bool fails { UpdateError } {
+    let nightly = current.starts_with("main-")
+    if nightly == (channel == .Main) { return compare_versions(current, candidate)? == .Less }
+    let _ = release_version(current, if nightly { .Main } else { .Stable })?
+    true
+}
+
+priv fn update_decision(current: str, prefs: UpdatePreferences, release: ReleaseManifest) -> UpdateCheckResult {
+    if prefs.channel != release.channel { return .Error("update channel changed") }
+    let .Ok(newer) = (try newer_build(current, release.version, release.channel)) else { return .Error("invalid installed version") }
+    if !newer { return .UpToDate(current.clone()) }
+    if prefs.skipped_version == release.version { return .Skipped(release.version.clone()) }
+    .Available { current: current.clone(), release: release.clone() }
+}
+
+/// Poll until Some, then discard the check. A failed or stale check never advances last_checked_at.
+pub fn UpdateCheck.poll(mut check: UpdateCheck, current: str, mut app: AppRuntime) -> Option<UpdateCheckResult>
+    needs { PluginWeb, std.sys.Fs, std.sys.Clock } {
+    let ready = check_release(mut check) catch {
+        UpdateError.Failed(detail) => return .Some(.Error(detail)),
+        UpdateError.ChecksumsRequired(_) => return .Some(.Error("missing checksum")),
+    }
+    let .Some(release) = ready else { return .None }
+    let .Ok(prefs) = (try app.update_preferences()) else { return .Some(.Error("cannot read update preferences")) }
+    let result = update_decision(current, prefs, release)
+    if (try record_check(mut app, result)).is_err() { return .Some(.Error("cannot save update check")) }
+    .Some(result)
+}
+
+priv fn record_check(mut app: AppRuntime, result: UpdateCheckResult) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if result is .Error(_) { return }
+    app.save_settings([("updater.last_checked_at", std.json.encode(playcaddy.db.now_rfc3339()))])?
+}
+
+pub struct UpdateDownload { priv transfer: UpdateTransfer, priv release: ReleaseManifest }
+
+pub fn AppRuntime.download_update(app: AppRuntime, current: str, release: ReleaseManifest) -> UpdateDownload
+    needs { PluginWeb, std.sys.Fs, std.sys.Clock } fails { AppError, UpdateError } {
+    if app.read_only { fail AppError.InvalidAction }
+    if !(update_decision(current, app.update_preferences()?, release) is .Available { .. }) { fail UpdateError.Failed("update no longer wanted") }
+    start_download(release)?
+}
+
+priv fn start_download(release: ReleaseManifest) -> UpdateDownload needs { PluginWeb } fails { UpdateError } {
+    if !release.asset_name.ascii_lower_str().ends_with(".exe") || release_version(release.tag, release.channel)? != release.version {
+        fail .Failed("invalid update manifest")
+    }
+    validate_asset(GithubAsset { name: release.asset_name.clone(), browser_download_url: release.download_url.clone(),
+        size: release.byte_size }, release.tag, MAX_UPDATE)?
+    let _ = checked_digest(release.sha256)?
+    let transfer = fetch_update_asset(release.download_url, release.byte_size.to_u32())?
+    UpdateDownload { transfer, release: release.clone() }
+}
+
+pub fn UpdateDownload.cancel(move download: UpdateDownload) needs { PluginWeb } { PluginWeb.forget(download.transfer.ticket) }
+
+pub fn UpdateDownload.poll(mut download: UpdateDownload, install_dir: str, app: AppRuntime) -> Option<StagedUpdate>
+    needs { PluginWeb, std.sys.Fs, std.sys.Clock } fails { AppError, UpdateError, std.sys.IoError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let .Some(body) = poll_transfer(mut download.transfer)? else { return .None }
+    let prefs = app.update_preferences()?
+    if prefs.channel != download.release.channel || prefs.skipped_version == download.release.version {
+        fail UpdateError.Failed("update no longer wanted")
+    }
+    .Some(stage_update(install_dir, download.release, body)?)
+}
+
+@derive(std.Json)
+priv struct PendingUpdate { version: str, channel: str, sha256: str, byte_size: u64 }
+
+priv fn verify_update_bytes(bytes: [u8], info: PendingUpdate) fails { UpdateError } {
+    if bytes.len() != info.byte_size { fail UpdateError.Failed("update size mismatch") }
+    if std.enc.hex_32(std.crypto.sha256(bytes)) != checked_digest(info.sha256)? {
+        fail UpdateError.Failed("SHA-256 hash mismatch")
+    }
+}
+
+priv fn restart_update(info: PendingUpdate, path: str) -> StagedUpdate fails { UpdateError } {
+    let channel: UpdateChannel = match info.channel {
+        "main" => .Main, "stable" => .Stable, _ => fail UpdateError.Failed("invalid pending channel"),
+    }
+    if info.byte_size == 0 || info.byte_size > MAX_UPDATE || release_version(info.version, channel)? != info.version {
+        fail .Failed("invalid pending update")
+    }
+    StagedUpdate { version: info.version.clone(), channel, staged_path: path.clone(), sha256: checked_digest(info.sha256)?, ready_on_restart: true }
+}
+
+/// Different profiles can share one install. Serialize only publication and recovery, never network I/O.
+priv fn update_lock(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
+    if dir.is_empty() || std.sys.Fs.lstat(dir)?.kind != .Dir { fail UpdateError.Failed("invalid install directory") }
+    let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(dir, "update-pending"))? else { fail UpdateError.Failed("updater busy") }
+    lock
+}
+
+priv fn remove_update_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}
+
+/// The marker is the commit point. Never replace a previously committed pair.
+priv fn stage_update(dir: str, release: ReleaseManifest, bytes: [u8]) -> StagedUpdate needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
+    let lock = update_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let staging = std.path.join(dir, "PlayCaddy.exe.staging")
+    let path = std.path.join(dir, "PlayCaddy.exe.pending")
+    let marker = std.path.join(dir, "update-pending.json")
+    if std.sys.Fs.exists(marker)? { fail UpdateError.Failed("update already pending") }
+    remove_update_file(staging)?
+    remove_update_file(path)?
+    let info = PendingUpdate { version: release.version.clone(), channel: channel_name(release.channel),
+        sha256: checked_digest(release.sha256)?, byte_size: release.byte_size }
+    let staged = restart_update(info, path)?
+    if bytes.len() != info.byte_size { fail UpdateError.Failed("update size mismatch") }
+    std.sys.Fs.write_atomic(staging, bytes)?
+    try {
+        verify_update_bytes(std.sys.Fs.read_regular_bounded_nofollow(staging, MAX_UPDATE)?, info)?
+        std.sys.Fs.rename(staging, path)?
+    } catch { e => {
+        std.sys.Fs.remove(staging)?
+        fail e
+    } }
+    std.sys.Fs.write_atomic(marker, std.json.encode(info)) catch { e => {
+        std.sys.Fs.remove(path)?
+        fail e
+    } }
+    staged
+}
+
+/// Revalidate at startup. Never trust a path from disk or promote an uncommitted file.
+pub fn AppRuntime.pending_update(app: AppRuntime, dir: str, current: str) -> Option<StagedUpdate>
+    needs { std.sys.Clock, std.sys.Fs } fails { AppError, UpdateError, std.sys.IoError } {
+    if app.read_only { fail AppError.InvalidAction }
+    pending_update(dir, current, app.update_preferences()?)?
+}
+
+priv fn pending_update(dir: str, current: str, prefs: UpdatePreferences) -> Option<StagedUpdate>
+    needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
+    let lock = update_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    remove_update_file(std.path.join(dir, "PlayCaddy.exe.staging"))?
+    let marker = std.path.join(dir, "update-pending.json")
+    if !std.sys.Fs.exists(marker)? {
+        remove_update_file(std.path.join(dir, "PlayCaddy.exe.pending"))?
+        return .None
+    }
+    let staged = recover_pending(dir, { path, limit => try std.sys.Fs.read_regular_bounded_nofollow(path, limit) }, remove_update_file)?
+    if prefs.channel != staged.channel || prefs.skipped_version == staged.version || !newer_build(current, staged.version, staged.channel)? {
+        std.sys.Fs.remove(marker)?
+        std.sys.Fs.remove(staged.staged_path)?
+        return .None
+    }
+    .Some(staged)
+}
+
+priv fn recover_pending(dir: str, read: (str, u64) -> Result<std.bytes.Bytes, std.sys.IoError>, remove: str -> () fails E)
+    -> StagedUpdate fails { UpdateError, E } {
+    let path = std.path.join(dir, "PlayCaddy.exe.pending")
+    let marker = std.path.join(dir, "update-pending.json")
+    try {
+        let .Ok(raw) = read(marker, 1024) else { fail UpdateError.Failed("unreadable pending metadata") }
+        let text = raw.to_str() catch { _ => fail UpdateError.Failed("invalid pending metadata") }
+        let info = std.json.decode<PendingUpdate>(text) catch { _ => fail UpdateError.Failed("invalid pending metadata") }
+        let staged = restart_update(info, path)?
+        let .Ok(bytes) = read(path, MAX_UPDATE) else { fail UpdateError.Failed("unreadable pending executable") }
+        verify_update_bytes(bytes, info)?
+        staged
+    } catch { e => {
+        remove(marker)?
+        remove(path)?
+        fail e
+    } }
+}
