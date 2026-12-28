@@ -1,0 +1,357 @@
+namespace playcaddy.app
+
+test "pr17a: presets, dismissals and bounded settings survive JSON" {
+    let normal = playnext_preset(.Equilibrado)
+    assert normal.genre_weight == 25.0 && normal.max_played_minutes == 120 && normal.length_pref == .Any
+    assert playnext_preset(.JoyasOcultas).community_weight > normal.community_weight
+    assert playnext_preset(.FavoritosPorGenero).genre_weight > normal.genre_weight
+    assert playnext_preset(.InstaladosAhora).only_installed
+    let short = playnext_preset(.CortosHoy, [7, 42])
+    short.critic_weight = 9.75
+    let loaded = decode_playnext_weights(encode_playnext_weights(short))
+    assert loaded.length_pref == .Short && loaded.snoozed_ids == [7, 42] && loaded.critic_weight == 9.75
+    assert encode_playnext_weights(short) == encode_playnext_weights(loaded)
+    let bounded = decode_playnext_weights(r#"{"future":42,"genre_weight":-4,"tag_weight":900,"max_played_minutes":-1,"snoozed_ids":[0,-1,6]}"#)
+    assert bounded.genre_weight == 0.0 && bounded.tag_weight == 100.0 && bounded.feature_weight == 10.0
+    assert bounded.max_played_minutes == 1 && bounded.snoozed_ids == [6]
+    assert decode_playnext_weights("{").developer_weight == 15.0
+    let future = decode_playnext_weights(r#"{"length_pref":"unknown","snoozed_ids":[8],"only_installed":true}"#)
+    assert future.length_pref == .Any && future.only_installed && future.snoozed_ids == [8]
+}
+
+@tag("db_native")
+test "pr17a: file WAL batch joins, distinct terms, effective time and setting persistence" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("playnext")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("library.db")?
+        {
+            let db = playcaddy.db.Database.open_file(path)?
+            defer playcaddy.db.Database.close(move db)
+            assert load_playnext_weights(mut db)?.max_played_minutes == 120
+            save_playnext_weights(mut db, playnext_preset(.InstaladosAhora, [99]))?
+        }
+        {
+            let raw = bsqlite.Database.open_rw_trusted(path)?
+            defer bsqlite.Database.close(move raw)
+            let mode = raw.query("PRAGMA journal_mode")?
+            assert (mode.rows[0].vals[0].as_str() ?? "").ascii_lower_str() == "wal"
+            let _ = raw.exec("INSERT INTO games(id,name,is_installed,is_hidden,is_favorite,imported_playtime_s,user_score,critic_score,community_score,last_activity,release_date) VALUES(3,'Uno',1,0,1,400,95,84,89,'2024-01-03','2019'),(8,'Otro',0,1,0,0,NULL,NULL,NULL,NULL,NULL)")?
+            let _ = raw.exec("INSERT INTO games(id,name) VALUES(77,'Copia'),(90,'Nuevo')")?
+            let _ = raw.exec("INSERT INTO duplicate_groups VALUES(1,'same','2024-01-01')")?
+            let _ = raw.exec("INSERT INTO duplicate_members VALUES(1,3,1),(1,77,0)")?
+            let _ = raw.exec("INSERT INTO sessions(game_id,started_at,duration_s,origin) VALUES(3,'2024-01-01',100,'playcaddy'),(3,'2023-01-01',400,'playnite')")?
+            let _ = raw.exec("INSERT INTO playtime_adjustments(game_id,delta_s,created_at) VALUES(3,-10,'2024-01-02')")?
+            let _ = raw.exec("INSERT INTO hltb(game_id,main_story_s) VALUES(3,28800)")?
+            let _ = raw.exec("INSERT INTO terms(id,kind,name) VALUES(1,'company','Studio'),(2,'tag','RPG'),(3,'tag',' rpg '),(4,'completion_status','Plan to Play'),(5,'genre','RPG'),(6,'feature','Co-op'),(7,'series','Saga')")?
+            let _ = raw.exec("INSERT INTO game_terms VALUES(3,1,'developer',0,'x'),(3,2,'tag',0,'x'),(3,3,'tag',1,'x'),(3,4,'completion_status',0,'x'),(3,5,'genre',0,'x'),(3,6,'feature',0,'x'),(3,7,'series',0,'x'),(8,1,'developer',0,'x')")?
+        }
+        let db = playcaddy.db.Database.open_ready(path)?
+        defer playcaddy.db.Database.close(move db)
+        let w = load_playnext_weights(mut db)?
+        assert w.only_installed && w.snoozed_ids == [99]
+        let s = playcaddy.db.load_recommend_snapshot(mut db)?
+        assert s.games.len() == 3 && !s.games.contains(8) && s.games.get(77)?.secondary
+        let g = s.games.get(3)?
+        assert !g.secondary && g.is_installed && g.is_favorite && g.effective_playtime_s == 490
+        assert g.critic_score == .Some(84) && g.community_score == .Some(89) && g.user_score == .Some(95)
+        assert g.last_activity == "2024-01-03" && g.release_date == "2019" && g.hltb_main_s == 28800
+        assert g.status() == .Planned && g.terms.len() == 5 && s.terms.len() == 5
+        assert g.terms.any({ i => s.terms[i].role == .Developer && s.terms[i].name == "Studio" })
+        assert s.games.get(90)?.terms.is_empty() && s.games.get(90)?.critic_score.is_none()
+        let picks = playnext(s, w)
+        assert picks.len() == 1 && picks[0].game_id == 3 && picks[0].breakdown.plan_to_play == 14.0
+    }
+}
+
+priv fn trait_name(role: playcaddy.db.RecommendRole, name: str) -> playcaddy.db.RecommendTerm {
+    playcaddy.db.RecommendTerm { role, name: name.clone() }
+}
+
+priv fn library_of(move rows: Vec<playcaddy.db.RecommendGame>, move terms: Vec<playcaddy.db.RecommendTerm> = []) -> playcaddy.db.RecommendSnapshot {
+    let s = playcaddy.db.RecommendSnapshot { terms, today: 20_089 } // 2025-01-01
+    for g in move rows {
+        let id = g.game_id
+        s.games.insert(id, g)
+    }
+    s
+}
+
+priv fn ids_of(picks: Vec<Recommendation>) -> Vec<i64> { [p.game_id for p in picks] }
+
+test "pr17a: IDF favors Soulslike over a 95 percent tag and never learns from a candidate alone" {
+    let s = library_of([playcaddy.db.RecommendGame { game_id: 1, terms: [0, 1], effective_playtime_s: 360_000 },
+        playcaddy.db.RecommendGame { game_id: 2, terms: [1] }], [trait_name(.Tag, "Single-player"), trait_name(.Tag, "Soulslike")])
+    for id in 3i64..=20 { s.games.insert(id, playcaddy.db.RecommendGame { game_id: id, terms: [0] }) }
+    let profile = taste_profile(s, PlayNextWeights {})
+    assert profile.terms[0].df == 19 && profile.terms[1].df == 2
+    assert (profile.terms[0].scale * 20.0 - std.f64.ln(2.0)).abs() < 0.00001
+    let picks = playnext(s, PlayNextWeights {})
+    assert picks.len() == 12 && picks[0].game_id == 2
+    assert picks[0].breakdown.tag > picks[1].breakdown.tag && picks[1].breakdown.tag > 0.0
+    assert picks[0].reasons.contains("Afinidad con Soulslike")
+    let alone = library_of([playcaddy.db.RecommendGame { game_id: 7, is_favorite: true, terms: [0] }], [trait_name(.Genre, "RPG")])
+    assert playnext(alone, PlayNextWeights {})[0].breakdown.genre == 0.0
+}
+
+test "pr17a: top three matches diminish, the fourth is free and weights can disable a category" {
+    let s = library_of([playcaddy.db.RecommendGame { game_id: 1, terms: [0, 1, 2, 3], effective_playtime_s: 7200 },
+        playcaddy.db.RecommendGame { game_id: 2, terms: [0, 1, 2, 3] }],
+        [trait_name(.Feature, "A"), trait_name(.Feature, "B"), trait_name(.Feature, "C"), trait_name(.Feature, "D")])
+    let w = PlayNextWeights {}
+    let m = matches_for(s, taste_profile(s, w), 1)
+    assert m.feature.first > 0.0 && m.feature.first == m.feature.second && m.feature.third == m.feature.first
+    let b = playnext(s, w)[0].breakdown
+    assert (b.feature - m.feature.first * 10.0).abs() < 0.00001
+    assert playnext(s, PlayNextWeights { feature_weight: 0.0 })[0].reasons == ["Sin empezar"]
+}
+
+test "pr17a: candidate gates use the exact minute cutoff and respect installed, completed and snoozed" {
+    let s = library_of([
+        playcaddy.db.RecommendGame { game_id: 1, is_hidden: true },
+        playcaddy.db.RecommendGame { game_id: 2, secondary: true },
+        playcaddy.db.RecommendGame { game_id: 3, is_installed: true },
+        playcaddy.db.RecommendGame { game_id: 4, completion_status: "Completed long ago" },
+        playcaddy.db.RecommendGame { game_id: 5, completion_status: "Abandonado" },
+        playcaddy.db.RecommendGame { game_id: 6, effective_playtime_s: 7200 },
+        playcaddy.db.RecommendGame { game_id: 7, effective_playtime_s: 7199, is_installed: true },
+        playcaddy.db.RecommendGame { game_id: 8, last_activity: "2024-01-01" },
+    ])
+    let w = PlayNextWeights { snoozed_ids: [3] }
+    assert ids_of(playnext(s, w)) == [7, 8]
+    assert playnext(s, w)[1].breakdown.unplayed == 0.0
+    assert start_choose_session(s, w).candidates == [7, 8]
+    w.only_installed = true
+    assert ids_of(playnext(s, w)) == [7]
+    w.only_installed = false
+    w.include_completed = true
+    w.max_played_minutes = 121
+    assert ids_of(playnext(s, w)) == [7, 4, 5, 6, 8]
+    assert playnext(s, w, 0).is_empty()
+}
+
+test "pr17a: duration boundaries, Spanish explanations and percentage bounds" {
+    let s = library_of([
+        playcaddy.db.RecommendGame { game_id: 1, hltb_main_s: 28_800 },
+        playcaddy.db.RecommendGame { game_id: 2, hltb_main_s: 90_000 },
+        playcaddy.db.RecommendGame { game_id: 3, hltb_main_s: 90_001 },
+        playcaddy.db.RecommendGame { game_id: 4 },
+    ])
+    for (pref, id) in [(LengthPref.Short, 1i64), (LengthPref.Medium, 2i64), (LengthPref.Long, 3i64)] {
+        let picks = playnext(s, PlayNextWeights { length_pref: pref })
+        assert picks[0].game_id == id && picks[0].breakdown.length > 0.0 && picks[1].breakdown.length == 0.0
+    }
+    let explained = library_of([
+        playcaddy.db.RecommendGame { game_id: 1, effective_playtime_s: 80_000, terms: [0, 1] },
+        playcaddy.db.RecommendGame { game_id: 2, terms: [0, 1], critic_score: .Some(94), is_installed: true, hltb_main_s: 50_400 },
+    ], [trait_name(.Genre, "RPG"), trait_name(.Tag, "Soulslike")])
+    let picks = playnext(explained, PlayNextWeights { length_pref: .Medium })
+    assert picks[0].reasons == ["HLTB 14 h", "Crítica 94", "Afinidad con RPG y Soulslike"]
+    assert picks[0].match_pct > 0 && picks[0].match_pct <= 99
+    assert match_percent(200.0, PlayNextWeights {}) == 99
+}
+
+test "pr17a: recency, favorites, ratings and completion raise independent taste signals" {
+    let g = playcaddy.db.RecommendGame { game_id: 1, effective_playtime_s: 3600, last_activity: "2025-01-01T10:00:00Z" }
+    let old = playcaddy.db.RecommendGame { last_activity: "2021-01-01", ..g.clone() }
+    assert taste_signal(g, 20_089, 12.0) > taste_signal(old, 20_089, 12.0)
+    assert taste_signal(g, 20_089, 0.0) == taste_signal(old, 20_089, 0.0)
+    let base = taste_signal(g, 20_089, 12.0)
+    g.is_favorite = true
+    assert taste_signal(g, 20_089, 12.0) == base + 3.0
+    g.user_score = .Some(95)
+    assert taste_signal(g, 20_089, 12.0) > base + 6.0
+    g.completion_status = "Beaten"
+    assert taste_signal(g, 20_089, 12.0) > base + 8.0
+}
+
+test "pr17a: diversity checks every series and developer, then backfills without duplicating" {
+    let s = library_of([
+        playcaddy.db.RecommendGame { game_id: 1, terms: [0, 1] },
+        playcaddy.db.RecommendGame { game_id: 2, terms: [0, 2] },
+        playcaddy.db.RecommendGame { game_id: 3, terms: [1] },
+        playcaddy.db.RecommendGame { game_id: 4, terms: [2, 1] },
+        playcaddy.db.RecommendGame { game_id: 5, terms: [2] },
+        playcaddy.db.RecommendGame { game_id: 6, terms: [2] },
+    ], [trait_name(.Series, "Saga"), trait_name(.Developer, "West"), trait_name(.Developer, "East")])
+    let w = PlayNextWeights {}
+    assert ids_of(playnext(s, w, 4)) == [1, 3, 5, 6]
+    assert ids_of(playnext(s, w)) == [1, 3, 5, 6, 2, 4]
+}
+
+priv fn preview(q: Option<ChooseQuestion>) -> Vec<u64> {
+    if q is .Some(question) { return [o.count for o in question.options] }
+    []
+}
+
+test "pr17a: balanced wizard, skip, yes, exclude, exact undo and strict finalist order" {
+    let s = library_of([], [trait_name(.Genre, "RPG"), trait_name(.Tag, "Sigilo"), trait_name(.Series, "Saga")])
+    for id in 1i64..=16 {
+        let terms: Vec<u64> = [2]
+        if id <= 8 { terms.push(0) }
+        if id % 2 == 0 { terms.push(1) }
+        s.games.insert(id, playcaddy.db.RecommendGame { game_id: id, is_installed: id <= 8, critic_score: .Some(50 + id), terms })
+    }
+    let w = PlayNextWeights {}
+    let session = start_choose_session(s, w)
+    let initial = session.candidates.clone()
+    let first = session.next_question.clone()
+    assert first is .Some(q) && q.axis == .Installed && q.options[1].label == "No importa"
+    assert preview(first) == [8, 16]
+    assert !apply_choose_answer(mut session, s, .Exclude) && session.history.is_empty()
+    assert apply_choose_answer(mut session, s, .Skip) && session.candidates == initial
+    let second = session.next_question.clone()
+    assert second is .Some(q) && q.axis == .Genre("RPG") && q.prompt == "¿Te apetece RPG?"
+    assert preview(second) == [8, 8, 16]
+    assert apply_choose_answer(mut session, s, .Yes)
+    let third = session.next_question.clone()
+    assert third is .Some(q) && q.axis == .Tag("Sigilo") && q.options[2].label == "Saltar"
+    assert preview(third) == [4, 4, 8]
+    assert apply_choose_answer(mut session, s, .Exclude)
+    assert session.candidates == [1, 3, 5, 7] && session.next_question.is_none()
+    let picks = choose_finalists(session, s, w, 3)
+    assert ids_of(picks) == [7, 5, 3] && picks[0].score > picks[1].score && picks[0].reasons.contains("Instalado")
+    assert !apply_choose_answer(mut session, s, .Skip)
+    assert undo_choose_answer(mut session) && session.next_question == third && session.candidates.len() == 8
+    assert undo_choose_answer(mut session) && session.next_question == second && session.candidates == initial
+    assert undo_choose_answer(mut session) && session.next_question == first && session.asked.is_empty()
+    assert !undo_choose_answer(mut session)
+    assert apply_choose_answer(mut session, s, .Yes) && session.candidates.len() == 8
+    assert session.next_question == third
+}
+
+test "pr17a: unknown lengths and eras are only counted by Skip; 8 h and 25 h are inclusive" {
+    let s = library_of([])
+    for id in 1i64..=10 {
+        let seconds = if id <= 3 { 28_800 } else if id <= 6 { 90_000 } else if id <= 9 { 90_001 } else { 0 }
+        let date = if id <= 4 { "2019-12-31" } else if id <= 9 { "2020" } else { "" }
+        s.games.insert(id, playcaddy.db.RecommendGame { game_id: id, hltb_main_s: seconds, release_date: date })
+    }
+    let session = start_choose_session(s, PlayNextWeights {})
+    assert session.next_question is .Some(q) && q.axis == .Length
+    assert preview(session.next_question) == [3, 3, 3, 10]
+    for (answer, first) in [(ChooseAnswer.Short, 1i64), (ChooseAnswer.Medium, 4i64), (ChooseAnswer.Long, 7i64)] {
+        assert apply_choose_answer(mut session, s, answer)
+        assert session.candidates == [first, first + 1, first + 2]
+        assert undo_choose_answer(mut session)
+    }
+    assert apply_choose_answer(mut session, s, .Skip)
+    assert session.next_question is .Some(q) && q.axis == .Era
+    assert preview(session.next_question) == [5, 4, 10]
+    assert apply_choose_answer(mut session, s, .Classic) && session.candidates == [1, 2, 3, 4]
+    assert undo_choose_answer(mut session)
+    assert apply_choose_answer(mut session, s, .Recent) && session.candidates == [5, 6, 7, 8, 9]
+    assert session.next_question.is_none()
+}
+
+test "pr17a: no questions for constant or 99 to 1 axes; score and feature split at 50 percent" {
+    let s = library_of([], [trait_name(.Genre, "Todos"), trait_name(.Tag, "Raro"), trait_name(.Feature, "Co-op")])
+    for id in 1i64..=100 {
+        let terms: Vec<u64> = [0]
+        if id < 100 { terms.push(1) }
+        if id % 2 == 0 { terms.push(2) }
+        s.games.insert(id, playcaddy.db.RecommendGame { game_id: id, is_installed: true, terms,
+            critic_score: .Some(if id <= 50 { 80 } else { 79 }) })
+    }
+    let session = start_choose_session(s, PlayNextWeights {})
+    assert session.next_question is .Some(q) && q.axis == .Quality
+    assert preview(session.next_question) == [50, 100]
+    assert apply_choose_answer(mut session, s, .Yes) && session.candidates.len() == 50
+    assert session.next_question is .Some(q) && q.axis == .Feature("Co-op")
+    assert preview(session.next_question) == [25, 25, 50]
+    assert apply_choose_answer(mut session, s, .Skip) && session.next_question.is_none()
+    assert undo_choose_answer(mut session) && undo_choose_answer(mut session)
+    assert apply_choose_answer(mut session, s, .Skip) && apply_choose_answer(mut session, s, .Skip)
+    assert session.candidates.len() == 100 && session.next_question.is_none()
+}
+
+priv fn synthetic_library(n: u64) -> playcaddy.db.RecommendSnapshot {
+    let s = library_of([])
+    for role in [playcaddy.db.RecommendRole.Genre, .Tag, .Developer, .Feature, .Series] {
+        for i in 0u64..100 { s.terms.push(trait_name(role, "Grupo $i")) }
+    }
+    for i in 1u64..=n {
+        let id = i.to_i64()
+        let terms: Vec<u64> = [i % 20, 20 + i % 30, 100 + i % 25, 125 + i % 30, 155 + i % 45,
+            200 + i % 100, 300, 301 + i % 15, 320 + i % 80, 400 + i % 100]
+        s.games.insert(id, playcaddy.db.RecommendGame { game_id: id, terms, is_installed: i % 2 == 0,
+            critic_score: .Some(id % 101), community_score: .Some(id % 99), is_favorite: i % 11 == 0,
+            effective_playtime_s: if i % 5 == 0 { 14_400 } else { 0 }, hltb_main_s: id % 40 * 3600,
+            last_activity: if i % 5 == 0 { "2024-12-01" } else { "" }, release_date: "2020-06-11" })
+    }
+    s
+}
+
+test "pr17a: 500-game scoring smoke, bounded shortlist and deterministic ties" {
+    let s = synthetic_library(500)
+    let w = PlayNextWeights {}
+    let picks = playnext(s, w)
+    assert picks.len() == 12 && ids_of(picks) == ids_of(playnext(s, w))
+    for p in picks { assert p.game_id % 5 != 0 && p.match_pct <= 99 && p.reasons.len() <= 3 }
+    assert playnext(s, w, 70).len() == 70
+}
+
+test "pr17a: measure scoring and first question on 3500 games with 35000 links" {
+    provide { std.sys.Host } {
+        let s = synthetic_library(3500)
+        let w = PlayNextWeights {}
+        let start = std.sys.Clock.now()
+        let picks = playnext(s, w)
+        let ranked = std.sys.Clock.now()
+        let session = start_choose_session(s, w)
+        let asked = std.sys.Clock.now()
+        assert picks.len() == 12 && session.candidates.len() == 2800 && session.next_question.is_some()
+        std.sys.Stdio.eprintln("3500 games: PlayNext ${(ranked - start) / 1000} µs, Choose ${(asked - ranked) / 1000} µs")
+    }
+}
+
+test "pr17a: balanced trait beats a merely informative installed split and finalists retain full-library taste" {
+    let s = library_of([playcaddy.db.RecommendGame { game_id: 99, effective_playtime_s: 7200, terms: [1], is_favorite: true }],
+        [trait_name(.Genre, "Aventura"), trait_name(.Developer, "Studio")])
+    for id in 1i64..=10 {
+        let terms: Vec<u64> = []
+        if id <= 5 { terms.push(0) }
+        if id == 5 { terms.push(1) }
+        s.games.insert(id, playcaddy.db.RecommendGame { game_id: id, is_installed: id <= 2, terms })
+    }
+    let w = PlayNextWeights { installed_bonus: 0.0 }
+    let session = start_choose_session(s, w)
+    assert session.next_question is .Some(q) && q.axis == .Genre("Aventura")
+    assert apply_choose_answer(mut session, s, .Yes)
+    assert session.candidates.len() == 5 && session.next_question.is_none()
+    let picks = choose_finalists(session, s, w)
+    assert picks[0].game_id == 5 && picks[0].breakdown.developer > 0.0 && picks[0].reasons.contains("Afinidad con Studio")
+    assert ids_of(picks) == [5, 1, 2, 3, 4]
+}
+
+@tag("db_native")
+test "pr17a: large WAL measurement" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("playnext")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("large.db")?
+        {
+            let db = playcaddy.db.Database.open_file(path)?
+            playcaddy.db.Database.close(move db)
+        }
+        {
+            let raw = bsqlite.Database.open_rw_trusted(path)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("BEGIN")?
+            let _ = raw.exec("INSERT INTO terms(kind,name) VALUES ('genre','G'),('feature','F'),('developer','D'),('tag','T'),('tag','A'),('tag','B'),('tag','C'),('tag','U'),('tag','E'),('tag','H')")?
+            for i in 0i64..35 {
+                let batch = ["(${i * 100 + j},'Juego',1)" for j in 1i64..=100]
+                let _ = raw.exec("INSERT INTO games(id,name,is_installed) VALUES ${std.text.join(batch, ",")}")?
+            }
+            let _ = raw.exec("INSERT INTO game_terms SELECT g.id,t.id,t.kind,0,'x' FROM games g CROSS JOIN terms t")?
+            let _ = raw.exec("COMMIT")?
+        }
+        let db = playcaddy.db.Database.open_ready(path)?
+        defer playcaddy.db.Database.close(move db)
+        let start = std.sys.Clock.now()
+        let s = playcaddy.db.load_recommend_snapshot(mut db)?
+        let elapsed = (std.sys.Clock.now() - start) / 1000
+        assert s.games.len() == 3500 && s.games.get(3)?.terms.len() == 10
+        std.sys.Stdio.eprintln("3500 games: DB $elapsed µs")
+    }
+}

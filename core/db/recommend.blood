@@ -1,0 +1,114 @@
+/// One reusable, point-in-time input for both Qué jugar engines. No artwork,
+/// descriptions or plugin JSON on the scoring path.
+namespace playcaddy.db
+
+@derive(Copy, Eq, Hash)
+pub enum RecommendRole { Genre, Tag, Developer, Feature, Series }
+
+pub struct RecommendTerm { pub role: RecommendRole, pub name: str }
+
+pub struct RecommendGame {
+    pub game_id: i64,
+    pub is_hidden: bool = false,
+    pub secondary: bool = false,
+    pub is_installed: bool = false,
+    pub is_favorite: bool = false,
+    pub effective_playtime_s: i64 = 0,
+    pub hltb_main_s: i64 = 0,
+    pub user_score: Option<i64> = .None,
+    pub critic_score: Option<i64> = .None,
+    pub community_score: Option<i64> = .None,
+    pub last_activity: str = "",
+    pub release_date: str = "",
+    pub completion_status: str = "",
+    /// Distinct indices into this snapshot's dictionary, not SQLite row IDs.
+    pub terms: Vec<u64> = [],
+}
+
+pub struct RecommendSnapshot {
+    pub games: Map<i64, RecommendGame> = [],
+    pub terms: Vec<RecommendTerm> = [],
+    pub today: i64 = 0, // UTC days since epoch
+}
+
+@derive(Copy, Eq)
+pub enum RecommendStatus { Other, Planned, Finished, Abandoned }
+
+pub fn RecommendGame.status(g: RecommendGame) -> RecommendStatus {
+    if g.completion_status.is_empty() { return .Other }
+    let name = g.completion_status.trim().ascii_lower_str()
+    if finished_state(name) { return .Finished }
+    match name {
+        "completado" | "terminado" | "finalizado" | "rushed" | "finished" => .Finished,
+        "abandoned" | "abandonado" | "dropped" | "not my type" => .Abandoned,
+        "plan to play" | "plan para jugar" | "pendiente" => .Planned,
+        _ => .Other,
+    }
+}
+
+/// One connection and a constant number of reads even for sparse game IDs.
+pub fn load_recommend_snapshot(mut db: Database) -> RecommendSnapshot needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let today = std.time.wall_ns() / 86_400_000_000_000
+    db.in_or_new_transaction({ mut tx: Database =>
+        let snapshot = RecommendSnapshot { today }
+        let copies = db_query(mut tx, "SELECT game_id FROM duplicate_members WHERE is_primary = 0", "secondary games")?
+        let secondary: Set<i64> = []
+        for row in copies.rows { let _ = secondary.insert(col_i64(row, 0)) }
+        let rows = db_query(mut tx, """
+            SELECT g.id, g.is_installed, g.is_favorite, $PLAYTIME, h.main_story_s,
+                   g.user_score, g.critic_score, g.community_score, g.last_activity, g.release_date
+            FROM games g $PLAYTIME_JOINS LEFT JOIN hltb h ON h.game_id = g.id WHERE g.is_hidden = 0
+            """, "recommendation games")?
+        for r in rows.rows {
+            let id = col_i64(r, 0)
+            snapshot.games.insert(id, RecommendGame {
+                game_id: id, secondary: secondary.contains(id), is_installed: col_bool(r, 1), is_favorite: col_bool(r, 2),
+                effective_playtime_s: col_i64(r, 3), hltb_main_s: col_i64(r, 4), user_score: col_opt_i64(r, 5),
+                critic_score: col_opt_i64(r, 6), community_score: col_opt_i64(r, 7), last_activity: col_str(r, 8), release_date: col_str(r, 9),
+            })
+        }
+        read_recommend_terms(mut tx, mut snapshot)?
+        snapshot
+    })?
+}
+
+/// Separate scans avoid a join and a sort over every link. Different imported
+/// IDs can name the same trait. Count it once per game and retain the first
+/// spelling. Status follows editor ordinal order, not physical row order.
+priv fn read_recommend_terms(mut db: Database, mut snapshot: RecommendSnapshot) needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(mut db, "SELECT id, name FROM terms", "trait names")?
+    let names: Map<i64, str> = []
+    for r in rows.rows { names.insert(col_i64(r, 0), col_str(r, 1).trim()) }
+    let links = db_query(mut db, "SELECT game_id, term_id, role, ordinal FROM game_terms", "recommendation traits")?
+    let dictionary: Map<(RecommendRole, str), ()> = []
+    let by_id: Map<(RecommendRole, i64), u64> = []
+    let seen: Set<(i64, u64)> = []
+    let status_order: Map<i64, (i64, i64)> = []
+    for r in links.rows {
+        let id = col_i64(r, 0)
+        let .Some(at) = snapshot.games.index_of_opt(id) else { continue }
+        let term_id = col_i64(r, 1)
+        let role: RecommendRole = match col_str(r, 2) {
+            "genre" => .Genre, "tag" => .Tag, "developer" => .Developer, "feature" => .Feature, "series" => .Series,
+            "completion_status" => {
+                let order = (col_i64(r, 3), term_id)
+                if status_order.lookup(id) is .Some(previous) && previous <= order { continue }
+                if names.get_view(term_id) is .Some(name) && !name.is_empty() {
+                    snapshot.games.with_value_mut(at, { mut g => g.completion_status = name.to_owned() })
+                    status_order.insert(id, order)
+                }
+                continue
+            },
+            _ => continue,
+        }
+        let index = if by_id.lookup((role, term_id)) is .Some(i) { i } else {
+            let .Some(name) = names.get_view(term_id) else { continue }
+            if name.is_empty() { continue }
+            let i = dictionary.ensure((role, std.text.lower(name)), ())
+            if i == snapshot.terms.len() { snapshot.terms.push(RecommendTerm { role, name: name.to_owned() }) }
+            by_id.insert((role, term_id), i)
+            i
+        }
+        if seen.insert((id, index)) { snapshot.games.with_value_mut(at, { mut g => g.terms.push(index) }) }
+    }
+}
