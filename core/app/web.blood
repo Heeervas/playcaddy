@@ -227,8 +227,8 @@ priv fn web_text(status: u32, headers: Vec<(str, str)>, body: Vec<u8>) -> str {
 
 priv fn moving(role: str) -> bool { role is "trailer" | "microtrailer" | "video" }
 
-/// `media.import`: from a web address now; from a folder or a `media.transform` when those exist.
-priv fn import_media(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, w: playcaddy.db.PluginWriter, id: jsonrpc.Id, params: str) -> Option<HostAnswer>
+/// `media.import`: from a web address, or from the plugin's own folder. A `media.transform` does not exist yet.
+priv fn import_media(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, w: playcaddy.db.PluginWriter, id: jsonrpc.Id, params: str) -> Option<HostAnswer>
     needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
     let c = std.json.Cursor.new(params)
     let ask = MediaAsk { game_id: c.i64_or("game_id", 0) ?? 0, role: c.str_or("role", "") ?? "", key: c.str_or("idempotency_key", "") ?? "" }
@@ -241,9 +241,30 @@ priv fn import_media(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, 
         let .Ok(free) = (try playcaddy.db.may_place_media(mut db, w, ask.game_id, ask.role)) else { return .Some(.Refuse(.NotFound)) }
         if !free { return .Some(.Reply("{\"ok\":true,\"accepted\":true,\"kept\":true}")) }
     }
-    if (c.str_or("url", "") ?? "").is_empty() { return .Some(.Refuse(.Unsupported)) }
+    let scope = c.str_or("scope", "") ?? ""
+    let url = c.str_or("url", "") ?? ""
+    if !scope.is_empty() && url.is_empty() {
+        return match own_media(app.root, run.manifest, scope, c.str_or("path", "") ?? "", moving(ask.role)) {
+            .Ok(bytes) => .Some(store_media(app, run, mut runner, ask, bytes.clone())?),
+            .Err(why) => .Some(.Refuse(why)),
+        }
+    }
+    if url.is_empty() || !scope.is_empty() { return .Some(.Refuse(.Unsupported)) }
     if begin_web(app, mut run, runner, id, params, .Media(ask))? is .Some(reason) { return .Some(.Refuse(reason)) }
     .None
+}
+
+/// The bytes of a file that he put in the plugin's own folder.
+priv fn own_media(root: str, m: playcaddy.model.PluginManifest, scope: str, path: str, video: bool) -> Result<Vec<u8>, playcaddy.plugins.Refusal> needs { std.sys.Fs } {
+    if !m.capabilities.contains("fs.read:$scope") { return .Err(.PermissionDenied) }
+    if a_store(scope) || path.is_empty() || path.len() > 1024 { return .Err(.InvalidParams) }
+    let .Some(place) = own_place(root, m.id, path) else { return .Err(.InvalidParams) }
+    let .Ok(info) = (try std.sys.Fs.lstat(place)) else { return .Err(.NotFound) }
+    if info.kind != .File { return .Err(.InvalidParams) }
+    let most = (if video { MAX_VIDEO_BYTES } else { MAX_PICTURE_BYTES }).to_u64()
+    if info.len > most { return .Err(.TooLarge) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(place, most) catch { _ => return .Err(.Failed) }
+    .Ok(std.bytes.Bytes.into_vec(move bytes))
 }
 
 /// What the bytes really are decides the name, never the address nor what the plugin says.

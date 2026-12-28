@@ -956,7 +956,7 @@ local function read_steam(op, path, member)
     elseif type(reply) ~= 'table' or reply.ok == false or reply.error ~= nil or reply[member] == nil then
         return nil, tostring(type(reply) == 'table' and reply.error or 'empty reply')
     end
-    return reply[member]
+    return reply[member], nil, reply.path
 end
 
 local function same_folder(a, b)
@@ -966,6 +966,8 @@ end
 -- Read every manifest of every Steam library: the installed games by appid, and
 -- whether the scan was complete. Only a complete scan may say that a game is not
 -- installed, so whatever is missing, unreadable or odd makes it incomplete.
+-- Without a folder the app looks in the one that Windows names for Steam, and its
+-- answer says which.
 local function scan_libraries(steam_root, warnings)
     local by_appid, complete, steps_left = {}, true, SYNC_STEPS
     local function incomplete(what, reason)
@@ -974,7 +976,14 @@ local function scan_libraries(steam_root, warnings)
     end
 
     local folders, err
-    local text, unread = read_steam('read_file', join_path(steam_root, 'steamapps\\libraryfolders.vdf'), 'content')
+    local text, unread, place = read_steam('read_file', join_path(steam_root, 'steamapps\\libraryfolders.vdf'), 'content')
+    if steam_root == '' then
+        steam_root = type(place) == 'string' and match(place, '^(.*)[/\\]steamapps[/\\][^/\\]+$') or ''
+        if steam_root == '' then
+            -- No Steam on this PC: nothing to look at, and nothing to say about what is installed.
+            return {}, false, SYNC_STEPS
+        end
+    end
     if type(text) == 'string' then
         folders, err = parse_libraryfolders_vdf(text)
     else
@@ -1002,11 +1011,12 @@ local function scan_libraries(steam_root, warnings)
         end
         local listed = {}
         for _, entry in ipairs(entries) do
-            if type(entry) ~= 'string' then
+            local name = type(entry) == 'table' and entry.name or entry
+            if type(name) ~= 'string' then
                 incomplete(steamapps, 'invalid listing')
                 break
             end
-            local appid = match(entry, '^appmanifest_(%d+)%.acf$')
+            local appid = match(name, '^appmanifest_(%d+)%.acf$')
             if appid then
                 listed[appid] = true
             end
@@ -1194,7 +1204,7 @@ local function run_sync(params)
     report_progress(0, 100, 'running', 'Mirando tu biblioteca de Steam')
 
     local by_appid, scan_clean, steps_left = {}, false, SYNC_STEPS
-    if cfg.scan_local and cfg.steam_root ~= '' then
+    if cfg.scan_local then
         by_appid, scan_clean, steps_left = scan_libraries(cfg.steam_root, warnings)
     end
     local games, refusal = {}, nil

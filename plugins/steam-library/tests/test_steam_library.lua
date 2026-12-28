@@ -768,6 +768,49 @@ run_test("collision_free_idempotency_keys", function()
 end)
 
 -- ============================================================================
+-- Test 9a: Steam's folder as the app gives it
+-- ============================================================================
+
+run_test("steam_folder_from_the_app", function()
+    -- The plugin names no drive for Steam's own folder; the app answers with the full path and whole entries.
+    local asked = {}
+    local disk = { [ROOT .. "libraryfolders.vdf"] = libraries({ "C:\\Steam" }, { "J:\\Juegos" }),
+        [ROOT .. "appmanifest_620.acf"] = manifest(620, 4), ["J:\\Juegos\\steamapps\\appmanifest_70.acf"] = manifest(70, 4) }
+    local steam = true
+    local calls = make_mock_broker({ ["fs.read"] = function(p)
+        asked[#asked + 1] = p.path
+        local path = string.gsub(p.path, "^steamapps", "C:\\Steam\\steamapps")
+        if not steam then return { ok = false, error = "not_found" } end
+        if p.op == "read_file" then return { path = path, content = disk[path] } end
+        local entries = {}
+        for file in pairs(disk) do
+            if string.sub(file, 1, #path) == path then
+                entries[#entries + 1] = { name = string.sub(file, #path + 2), is_dir = false, size = 1, modified = 1 }
+            end
+        end
+        return M.json_encode({ exists = true, entries = entries })
+    end })
+    initialize('{"protocol":1,"steam_root":""}')
+    local res = M.json_decode(library_sync('{"sync_web_api":false}'))
+    check(asked[1] == "steamapps\\libraryfolders.vdf", "asks without a drive")
+    check(res.ok and res.local_scan_clean and res.local_installed == 2, "both libraries: " .. tostring(res.warnings[1]))
+    local folders = {}
+    for _, called in ipairs(calls) do
+        if called.method == "games.propose" then folders[#folders + 1] = called.params.install_directory end
+    end
+    table.sort(folders)
+    check(folders[1] == "C:\\Steam\\steamapps\\common\\Game620" and folders[2] == "J:\\Juegos\\steamapps\\common\\Game70", "where they are")
+    -- Without Steam nothing is said about what is installed.
+    steam = false
+    calls = make_mock_broker({ ["fs.read"] = function() return { ok = false, error = "not_found" } end })
+    res = M.json_decode(library_sync('{"owned_games_json":"{\\"response\\":{\\"games\\":[{\\"appid\\":620,\\"name\\":\\"Portal 2\\"}]}}"}'))
+    check(res.ok and not res.local_scan_clean and #res.warnings == 0, "no Steam is no failure")
+    for _, called in ipairs(calls) do
+        check(called.method ~= "games.propose" or called.params.is_installed == nil, "and says nothing of what is installed")
+    end
+end)
+
+-- ============================================================================
 -- Test 9b: His card and his activity list, in his words
 -- ============================================================================
 
