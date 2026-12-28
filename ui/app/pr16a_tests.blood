@@ -1,0 +1,328 @@
+/// Moving the mouse only paints, scrolling only scrolls, and the game's menu stands where he clicked.
+namespace playcaddy.gui
+
+priv const WIDE: ui.Size = ui.Size { w: 1600.0, h: 900.0 }
+
+/// Draws until nothing is left to settle.
+priv fn settle_scene(live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>) {
+    let fake = ui.FakeShell {}
+    scene.invalidate()
+    for _ in 0..4 { let _ = scene.step_with(live, mut fake, ui.OutlineText { advance: 8.5 }, draw_live) }
+}
+
+/// The middle of a control on screen.
+priv fn middle(scene: ui.Scene<playcaddy.renderer.RendererMsg>, id: ui.Id) -> (f32, f32) fails { NotFound } {
+    let .Some(r) = scene.rect_of(id) else { fail NotFound {} }
+    assert r.w > 0.0 && r.h > 0.0
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+/// Takes the pointer over every place, going round twice. No move may build the scene again, and once the first has
+/// warmed it up each one must take the toolkit's shortest way, which only a paint-only hover does.
+priv fn sweep(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>, places: Vec<ui.Id>) fails { NotFound } {
+    settle_scene(live, mut scene)
+    let fake = ui.FakeShell {}
+    let points: Vec<(f32, f32)> = []
+    let before: Vec<Option<ui.Rect>> = []
+    for id in places {
+        points.push(middle(scene, id)?)
+        before.push(scene.rect_of(id))
+    }
+    live.state.frame.dirty = false
+    let hits = scene.hover_fast_hits
+    let paints: u64 = 0
+    for turn in 0..2u64 {
+        for (x, y) in points {
+            let event = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: (x * 16.0).to_i64().to_i32(), b: (y * 16.0).to_i64().to_i32(), t_ns: 0 }
+            assert !window_input(mut live, event, MS)
+            scene.input_with(mut live, .Move { x, y }, draw_live, live_message)
+            let kind = scene.step_with(live, mut fake, ui.OutlineText { advance: 8.5 }, draw_live)
+            assert kind is .Paint
+            paints += 1
+            assert !live.state.frame.should_present()
+        }
+    }
+    assert paints == 2 * points.len() && scene.hover_fast_hits - hits >= paints - 2
+    // Nothing has moved under the pointer either.
+    for i in 0..places.len() { assert scene.rect_of(places[i]) == before[i] }
+}
+
+priv fn shell_id() -> ui.Id { ui.key("live").child("root").child("shell") }
+priv fn wall_id() -> ui.Id { shell_id().child("workspace").child("posters").child("body").child("grid").child("rows").child("line-0") }
+
+test "pr16a: static homepage, grid, and details stay fast_hover paint-only" {
+    let home = hub_fixture()?
+    resize_live(mut home, playcaddy.theme_engine.Viewport { width: WIDE.w, height: 2400.0 })
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, 2400.0)
+    settle_scene(home, mut scene)
+    let stops: Vec<ui.Id> = []
+    // Every control of the start page: the hero, the covers of the shelves and the bars.
+    for row in playcaddy.renderer.hub_stops(home.state) { for stop in row { if scene.rect_of(stop.node()).is_some() { stops.push(stop.node()) } } }
+    assert stops.len() >= 8
+    sweep(mut home, mut scene, stops)?
+
+    let grid = shell_fixture()?
+    resize_live(mut grid, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    dispatch_click(mut grid, .View(.Grid), 1)
+    let wall = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+    // Covers, chosen or not, and the buttons that wait on them.
+    let covers: Vec<ui.Id> = []
+    for id in 1i64..5 {
+        let tile = wall_id().child("game-$id")
+        covers.push(tile)
+        covers.push(tile.child("card").child("corners").child("star-face").child("star"))
+    }
+    sweep(mut grid, mut wall, covers)?
+
+    let details = shell_fixture()?
+    resize_live(mut details, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    dispatch_click(mut details, .View(.Details), 1)
+    let page = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+    settle_scene(details, mut page)
+    // Whatever answers the mouse, wherever it is drawn.
+    let controls = hot_places(mut details, mut page)
+    assert controls.len() > 10
+    sweep(mut details, mut page, controls)?
+}
+
+/// The controls found under a net of points over the window, in the order they are met.
+priv fn hot_places(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>) -> Vec<ui.Id> {
+    let out: Vec<ui.Id> = []
+    for row in 0..45u64 {
+        for col in 0..80u64 {
+            scene.input_with(mut live, .Move { x: col.to_f32() * 20.0 + 10.0, y: row.to_f32() * 20.0 + 10.0 }, draw_live, live_message)
+            let id = scene.eph.hover
+            if !id.is_none() && !out.contains(id) && scene.rect_of(id).is_some() { out.push(id) }
+        }
+    }
+    out
+}
+
+test "pr16a: the hidden buttons of a cover answer where they are drawn, and the cover still selects" {
+    let live = shell_fixture()?
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    dispatch_click(mut live, .View(.Grid), 1)
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+    settle_scene(live, mut scene)
+    let tile = wall_id().child("game-2")
+    let .Some(r) = scene.rect_of(tile) else { fail NotFound {} }
+    live.pending.clear()
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.85)
+    scene.input_with(mut live, .Down { x, y }, draw_live, live_message)
+    scene.input_with(mut live, .Up { x, y }, draw_live, live_message)
+    assert live.state.nav.selected_id == .Some(2) && live.pending.is_empty()
+    // On the move the wall builds only what is in sight; at rest the buttons are back.
+    let play = wall_id().child("game-3").child("card").child("quick").child("play-face").child("play")
+    live.state.list_offset = -4.0
+    settle_scene(live, mut scene)
+    assert scene.rect_of(play).is_none() && scene.rect_of(tile).is_some()
+    live.state.list_offset = live.state.nav.scroll_offset_px
+    click_node(mut live, mut scene, wall_id().child("game-3").child("card").child("quick").child("play-face").child("play"))?
+    assert live.state.nav.selected_id == .Some(3) && live.pending.any({ w => w is .Link(.LaunchGame("3")) })
+}
+
+test "pr16a: a press on a cover that had not shown its buttons yet only selects it" {
+    let press = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0, a: 500 * 16, b: 400 * 16, t_ns: 0 }
+    assert press_seen(.Some((500.0, 400.0)), press) && press_seen(.Some((490.0, 415.0)), press)
+    assert !press_seen(.None, press) && !press_seen(.Some((500.0, 300.0)), press) && !press_seen(.Some((560.0, 400.0)), press)
+    let live = shell_fixture()?
+    dispatch_click(mut live, .View(.Grid), 1)
+    live.pending.clear()
+    live.state.chrome.posters.blind = true
+    for (at, id) in [(2u64, 1i64), (3, 2)] {
+        dispatch_click(mut live, if id == 1 { .Posters(.Play(id)) } else { .Posters(.Star(id)) }, at)
+        collect_intents(mut live, at * MS)
+        assert live.state.nav.selected_id == .Some(id) && live.pending.is_empty()
+    }
+    // The star of the chosen game is in sight.
+    dispatch_click(mut live, .Posters(.Star(2)), 4)
+    assert live.pending.any({ w => w is .Link(.ToggleFavorite("2")) })
+    live.state.chrome.posters.blind = false
+    dispatch_click(mut live, .Posters(.Play(1)), 4)
+    collect_intents(mut live, 4 * MS)
+    assert live.pending.any({ w => w is .Link(.LaunchGame("1")) })
+}
+
+/// A library long enough to scroll at any size.
+priv fn long_library(view: playcaddy.renderer.LibraryView) -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = bootstrap(art_fixture_with(400)?, .EnUs, playcaddy.locales.LocaleCatalog.parse("", "")?)?
+    navigate(mut live, .Desktop, .Some(3), false, 0)
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    dispatch_click(mut live, .View(view), 1)
+    live.state.frame.dirty = false
+    live
+}
+
+priv fn notch(mut live: Live, delta: i32) -> bool {
+    live.pointer_x = 300.0
+    window_input(mut live, ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: delta, t_ns: 0 }, MS)
+}
+
+test "pr16a: a wheel notch moves the list and works nothing else out, and none is drawn at its end" {
+    for view in [playcaddy.renderer.LibraryView.Details, .Grid, .List] {
+        let live = long_library(view)?
+        let revision = live.art.revision
+        // `project` lets go of this; a notch must not have to go through it.
+        live.art.demand = .Some(art_demand(live, 0))
+        assert notch(mut live, 120) && live.state.nav.scroll_offset_px == 0.0 && !live.state.frame.should_present()
+        assert notch(mut live, -120) && live.state.frame.should_present()
+        assert live.art.demand.is_some() && live.art.revision == revision
+        assert live.desktop.nav.scroll_offset_px > 0.0 && live.state.nav.scroll_offset_px == live.desktop.nav.scroll_offset_px
+        // The same place as the long way round.
+        let long = long_library(view)?
+        long.pointer_x = 300.0
+        assert wheel(mut long, true, 1) && long.state.nav.scroll_offset_px == live.state.nav.scroll_offset_px
+        project(mut live)
+        assert live.state.nav.scroll_offset_px == long.state.nav.scroll_offset_px
+        // It glides there and then rests.
+        for _ in 0..200 { let _ = live.state.tick_animations(MS, 0.007) }
+        live.state.frame.dirty = false
+        assert live.state.list_offset == live.state.nav.scroll_offset_px && !live.state.tick_animations(MS, 0.007) && !live.state.frame.should_present()
+    }
+}
+
+test "pr16a: changing tabs filters the library once and keeps his usual order" {
+    let live = long_library(.Grid)?
+    live.desktop.toolbar.sort_by = .Playtime
+    let _ = live.desktop.drain_intents()
+    dispatch_click(mut live, .Filter(1), 2)
+    assert live.desktop.drain_intents().count({ i => i is .FilterChanged(_) }) == 1
+    assert live.state.chrome.active == 1 && live.desktop.toolbar.sort_by == live.settings.saved().default_sort_field && live.state.games.len() == 400
+    dispatch_click(mut live, .Filter(2), 3)
+    assert live.state.chrome.active == 2 && live.state.games.is_empty()
+    dispatch_click(mut live, .Filter(0), 4)
+    assert live.state.chrome.active == 0 && live.state.games.len() == 400
+}
+
+test "pr16a: an answer for another tab of the start page asks for no frame" {
+    let live = hub_fixture()?
+    live.state.chrome.page = .Hub
+    live.state.chrome.hub.tab = 0
+    live.state.frame.dirty = false
+    hub_update(mut live, HubAnswer { ask: .Stats, data: .Stats(playcaddy.renderer.HubStats {}) })
+    assert !live.state.frame.should_present() && live.state.chrome.hub.ready.contains(1)
+    hub_update(mut live, HubAnswer { ask: .Home, data: .Home(playcaddy.renderer.HubHome {}) })
+    assert live.state.frame.should_present()
+}
+
+// The menu ------------------------------------------------------------------
+
+/// The menu of game 3 before anything has answered, opened by a real right click at that point.
+priv fn right_click_at(x: f32, y: f32) -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = shell_fixture()?
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    live.drawer.ready = true
+    live.drawer.manifests = [showing("alpha"), showing("beta"), showing("gamma")]
+    let saved = playcaddy.settings.AppSettings { enabled_plugins: ["alpha", "beta", "gamma"], ..live.settings.saved().to_owned() }
+    live.settings = playcaddy.settings.SettingsState.new(saved, live.drawer.manifests, .None)
+    live.looks.at = Looked { game: 3, menu: true }
+    press_right(mut live, x, y)
+    live
+}
+
+priv fn press_right(mut live: Live, x: f32, y: f32) {
+    let event = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0, a: (x * 16.0).to_i64().to_i32(), b: (y * 16.0).to_i64().to_i32(), t_ns: 0 }
+    assert !window_input(mut live, event, MS)
+    dispatch_click(mut live, .Context(3), 1)
+    drawer_update(mut live, .Facts { id: 3, form: .Some(sample_form(3)), terms: sample_terms(), can: MenuCan {} })
+}
+
+/// Some turns of the window, as `drawer_host` does them.
+priv fn menu_turns(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>) {
+    let fake = ui.FakeShell {}
+    for _ in 0..4 {
+        menu_tick(mut live, scene, MS)
+        menu_follow(mut live, mut scene)
+        scene.invalidate()
+        let _ = scene.step_with(live, mut fake, ui.OutlineText { advance: 8.5 }, draw_live)
+    }
+}
+
+priv fn card_of(scene: ui.Scene<playcaddy.renderer.RendererMsg>, pane: u64) -> ui.Rect fails { NotFound } {
+    let .Some(r) = scene.rect_of(playcaddy.renderer.menu_card_id(pane)) else { fail NotFound {} }
+    r
+}
+
+priv fn whole(r: ui.Rect) -> bool { r.x >= 8.0 && r.y >= 8.0 && r.x + r.w <= WIDE.w - 8.0 + 0.01 && r.y + r.h <= WIDE.h - 8.0 + 0.01 }
+
+test "pr16a: a menu on screen grows inside the window and keeps its corner at the pointer" {
+    let was = ui.Rect { x: 200.0, y: 300.0, w: 268.0, h: 200.0 }
+    assert playcaddy.renderer.menu_keep(was, 200.0, 268.0, 400.0, WIDE) == ui.Rect { h: 400.0, ..was }
+    // At the foot it goes up just as far as it needs, and is not cut short.
+    let low = ui.Rect { y: 692.0, ..was }
+    assert playcaddy.renderer.menu_keep(low, 200.0, 268.0, 400.0, WIDE) == ui.Rect { x: 200.0, y: 492.0, w: 268.0, h: 400.0 }
+    // One that turned to the left of the pointer keeps its right edge there.
+    let turned = ui.Rect { x: 1232.0, ..was }
+    assert playcaddy.renderer.menu_keep(turned, 1500.0, 300.0, 200.0, WIDE) == ui.Rect { x: 1200.0, y: 300.0, w: 300.0, h: 200.0 }
+    // One that did not, and has become too wide, moves in from the edge.
+    assert playcaddy.renderer.menu_keep(ui.Rect { x: 1320.0, ..was }, 1320.0, 300.0, 200.0, WIDE).x == 1292.0
+}
+
+test "pr16a: a right click near the edges opens the menu at the pointer, whole, and what comes later keeps it so" {
+    for (x, y) in [(300.0f32, 200.0f32), (300.0, 880.0), (1590.0, 200.0), (1590.0, 890.0), (3.0, 3.0)] {
+        let live = right_click_at(x, y)?
+        assert (live.state.chrome.drawer.menu.x, live.state.chrome.drawer.menu.y) == (x, y)
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+        menu_turns(mut live, mut scene)
+        let first = card_of(scene, 0)?
+        assert whole(first)
+        assert first.x == std.f32.max(8.0, if x < 1000.0 { x } else { x - first.w }) && first.y == std.f32.max(8.0, std.f32.min(y, 892.0 - first.h))
+        // The plugins answer, and the disk.
+        looks_arrived(mut live, [offers("beta", r#"{"id":"beta.go","label":"Guardar"}"#), offers("gamma", r#"{"id":"gamma.a","label":"Uno"}"#)])
+        drawer_update(mut live, .Facts { id: 3, form: .Some(sample_form(3)), terms: sample_terms(), can: MenuCan { folder: true, pictures: true, shortcut: true } })
+        menu_turns(mut live, mut scene)
+        let grown = card_of(scene, 0)?
+        assert grown.h > first.h + 36.0 && whole(grown)
+        // Every line of it fits without scrolling: it moved instead of being cut short.
+        assert scene.rect_of(playcaddy.renderer.menu_row_id(0, "into-remove")) is .Some(last) && last.y + last.h <= grown.y + grown.h
+        assert grown.x == first.x && grown.y == std.f32.max(8.0, std.f32.min(first.y, 892.0 - grown.h))
+    }
+}
+
+test "pr16a: a submenu follows its line when the root makes room, and turns to the left at the right edge" {
+    for (x, y) in [(300.0f32, 880.0f32), (1590.0, 880.0), (300.0, 60.0)] {
+        let live = right_click_at(x, y)?
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+        menu_turns(mut live, mut scene)
+        dispatch_click(mut live, .Drawer(.MenuPress(0, "into-status")), 2)
+        menu_turns(mut live, mut scene)
+        for grown in [false, true] {
+            if grown {
+                looks_arrived(mut live, [offers("beta", r#"{"id":"beta.go","label":"Guardar"}"#)])
+                drawer_update(mut live, .Facts { id: 3, form: .Some(sample_form(3)), terms: sample_terms(), can: MenuCan { folder: true, pictures: true, shortcut: true } })
+                menu_turns(mut live, mut scene)
+            }
+            let (root, card) = (card_of(scene, 0)?, card_of(scene, 1)?)
+            let .Some(line) = scene.rect_of(playcaddy.renderer.menu_row_id(0, "into-status")) else { fail NotFound {} }
+            assert whole(root) && whole(card) && card.y == std.f32.min(line.y, 892.0 - card.h)
+            assert if x < 1000.0 { card.x == root.x + root.w - 4.0 } else { card.x + card.w == root.x + 4.0 }
+        }
+    }
+}
+
+test "pr16a: a right click after the arrow of the main button opens at the pointer, not under the button" {
+    let live = right_click_at(700.0, 420.0)?
+    live.drawer.menu.under = .Some(ui.Rect { x: 200.0, y: 100.0, w: 160.0, h: 42.0 })
+    live.drawer.menu.beside = .Some(ui.key("button"))
+    key_press(mut live, .Escape, ui.Mods {}, 2)
+    assert !live.state.chrome.drawer.menu.open
+    // The choices open under the button and close again.
+    live.state.metadata.game_id = 3
+    live.state.metadata.actions = [playcaddy.model.GameActionChoice { origin: "playcaddy", ordinal: 0, name: "Uno", is_play_action: true, is_default: true },
+        playcaddy.model.GameActionChoice { origin: "playcaddy", ordinal: 1, name: "Dos", is_play_action: true }]
+    live.drawer.pointed = false
+    open_choices(mut live, 3)
+    project(mut live)
+    assert live.drawer.menu.steps[0].level == .Actions && live.drawer.menu.beside.is_some() && !live.drawer.split
+    live.desktop.overlay = .None
+    project(mut live)
+    // Asked for while a menu is already open, they open none and leave nothing behind for the next one.
+    press_right(mut live, 900.0, 500.0)
+    open_choices(mut live, 3)
+    assert !live.drawer.split
+    live.desktop.overlay = .None
+    project(mut live)
+    press_right(mut live, 1100.0, 640.0)
+    let menu = live.state.chrome.drawer.menu
+    assert menu.open && (menu.x, menu.y) == (1100.0, 640.0) && menu.under.is_none() && live.drawer.menu.beside.is_none() && live.drawer.menu.steps[0].level == .Root
+}
