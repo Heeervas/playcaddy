@@ -1,66 +1,42 @@
-# EA App / Origin Library
+# EA Library
 
-Self-contained PlayCaddy Protocol v1 Lua package. The host owns JSON-RPC,
-filesystem access, credentials, HTTPS and launching. No direct file access,
-background sign-in, dialogs or executable UI callbacks.
+Finds his EA games on this PC and in his account, and opens them. It reads files, the web and his session
+only through the app (`fs.read`, `http.request`, `auth.request`); it never sees a password or a token.
 
-## Sync one page
+## Sync
 
-Use `library.sync`, `job.run` with `kind: "ea.sync"`, or `action.invoke`
-with `action: "ea.sync"`. Example offline input:
+`library.sync` and `ea.sync` read:
 
-```json
-{"scan_local":false,"web_json":{"entitlements":[{"offerId":"OFFER:42","displayName":"Example","status":"ACTIVE"}]}}
-```
+- `installerdata.xml` and `install.json` of the EA App, through `fs.read` with the scope `ea`;
+- the list of his account, when `auth.request` gives a handle for `ea-library`.
 
-Local files are `installerdata.xml` or `install.json`. The restricted XML
-reader recognizes nested containers with simple text fields (`offerId`,
-`displayName` or `gameTitle`, `installLocation` or `installDir`, `executable`).
-It accepts a UTF-8 BOM, handles the five predefined entities and skips
-comments. XML over 64 KiB fails the local scan. It is not a full
-XML parser: no DTD, external entities, CDATA or mixed content in fields.
-Only safe relative executables are retained as metadata. Unsafe install
-locations fall back to `installDir`, then to the manifest parent if safe.
+A game is its **offer id**, opened with `origin2://game/launch/?offerIds=<id>`. The XML reader takes only the few tags it needs:
+no DTD, no entities, and a file with two offer ids is refused.
 
-Web pages carry `entitlements`, `entitlement` or a bare array. Entries with
-an explicit status must be `ACTIVE`; identity comes from `offerId`, `offerID`
-or `productId`. Default play: `origin2://game/launch/?offerIds=<offerId>`.
-A game with `launch_scheme: "ea"` requests `ea://launchgame/<offerId>` instead.
+Only entitlements that are `ACTIVE` or say nothing, by `offerId`.
 
-- By default request `fs.read` with scope `ea` and `patterns` from the
-  package. Return `{"files":[{"path":"...","content":"..."}]}`, or supply
-  `files` directly. JSON content may also be a decoded object. Set
-  `scan_local:false` for a web-only page.
-- Supply `web_json` as text or decoded JSON, or opt into one broker GET with
-  `sync_web_api:true` (`status_code:200`, `body` JSON text, object or bytes).
-  `metadata.resolve` selects `store_game_id` from a supplied page without writes.
-- Send compact pages (at most 16 distinct games after merging, 64 KiB per JSON
-  document, nesting depth 16). The host must split larger inputs; the VM's
-  500,000-step limit can bind first, especially for byte vectors. No automatic
-  pagination. Oversized merged pages return `page_too_large` before proposals.
-- `games.propose` is a patch keyed by plugin and store ID. Local records win;
-  the host must preserve omitted fields. No scan infers uninstall. On failed
-  reads the other source may still contribute. Check `local_failed`,
-  `web_failed`, `proposed` and `rejected`; `jobs.progress` is best effort.
-  Retry the page after failure: each proposal has a compact key derived
-  from its length-framed fields.
+Games go to `games.propose` 50 at a time. Without an account and without files a sync does nothing, which is no
+failure; pressed by him, it says to connect the account first. Everything only adds: nothing missing, unreadable
+or refused is taken as "not installed". A game without a name is sent alone: it can only complete one that is
+already here.
 
-## Auth, UI and play
+**Not possible yet:** the app answers neither `fs.read`, `auth.request` nor `launch.request`, so the shape of an
+`fs.read` answer (`{"files":[{"path","content"}]}`) and of a launch (`game_id`, `action_type`, `path`) is
+what this plugin expects, not a tested one. The address of the account list has not been tried with a real account.
 
-`action.invoke` with `action: "ea.auth"` calls `auth.request` (grant
-`auth:ea-library`) for the system browser and `playcaddy://auth/ea-library`.
-Only the broker handles tokens. `ui.resolve` returns settings, badges or
-context actions. Game slots require exact `ea` or `ea-library` provenance
-(`source`, `primary_source`, `source_plugin` or nested `game.plugin_id`),
-not just an ID. Invoke `ea.play` with the returned params and a distinct
-`request_id` per click; reuse it only for retries.
+## On a game
 
-## Offline checks
+It looks for its own entry in `game.sources`. `game.badges` shows the store. `game.context_actions` offers
+**Jugar en EA App** (`ea.play`), only on a game installed on this PC.
+
+`settings.ea-library` shows whether the account is connected, the last sync and how many games there are.
+
+## Tests
+
+Evaluate `src/main.lua` and `tests/test_ea_library.lua` as one Lua 5.1 chunk:
 
 ```sh
 cat src/main.lua tests/test_ea_library.lua | lua5.1 -
 ```
 
-The same concatenated chunk runs in Blood `pkg/lua` with synthetic broker
-responses. These checks do not establish live service routes, account access,
-Windows discovery or installed URI handlers. See [LICENSE](LICENSE).
+See [LICENSE](LICENSE).

@@ -1,65 +1,42 @@
 # Epic Games Library
 
-Self-contained PlayCaddy Protocol v1 Lua package. The host owns JSON-RPC,
-filesystem access, credentials, HTTPS and launching. No direct file access,
-background sign-in, dialogs or executable UI callbacks.
+Finds his Epic Games games on this PC and in his account, and opens them. It reads files, the web and his session
+only through the app (`fs.read`, `http.request`, `auth.request`); it never sees a password or a token.
 
-## Sync one page
+## Sync
 
-Use `library.sync`, `job.run` with `kind: "epic.sync"`, or `action.invoke`
-with `action: "epic.sync"`. Example offline input:
+`library.sync` and `epic.sync` read:
 
-```json
-{"scan_local":false,"web_json":{"records":[{"catalogItemId":"A1","appName":"Example"}]},"catalog_json":{"A1":{"title":"Example"}}}
-```
+- `*.item` files and `LauncherInstalled.dat` of the Epic launcher, through `fs.read` with the scope `epic`;
+- the list of his account, when `auth.request` gives a handle for `epic-library`.
 
-The local page contains `.item` files and optionally `LauncherInstalled.dat`.
-`CatalogItemId` (or `InstallationList[].ItemId`) identifies the game. A complete
-`.item` wins over the installation list. `DisplayName`, `InstallLocation`,
-`InstallSize` and `LaunchExecutable` are local metadata. An app name alone is
-not a catalog ID. Incomplete `.item` records are not installation evidence.
-A complete `.item` requires a safe local install directory. Unsafe or
-absolute launch executables are omitted.
+A game is its **AppName**: what `com.epicgames.launcher://apps/<AppName>?action=launch&silent=true` opens and the id under which
+Playnite filed the same games. `CatalogItemId` is another id and is not used. An extra (`MainGameAppName` is another game) and a half install are left out.
 
-For library data use `records` (`items`, `elements` or a bare array also work).
-Optional `catalog_json` maps IDs to `{title,appName}`. The app name, not the
-catalog ID, selects `com.epicgames.launcher://apps/<AppName>?action=launch&silent=true`.
-Play requires `app_name` as well as `store_game_id`.
+A record of the account needs `appName`; its name comes from `title` or `metadata.title`.
 
-- By default request `fs.read` with scope `epic` and `patterns` from the
-  package. Return `{"files":[{"path":"...","content":"..."}]}`, or supply
-  `files` directly. JSON content may also be a decoded object. Set
-  `scan_local:false` for a web-only page.
-- Supply `web_json` as text or decoded JSON, or opt into one broker GET with
-  `sync_web_api:true` (`status_code:200`, `body` JSON text, object or bytes).
-  `metadata.resolve` selects `store_game_id` from a supplied page without writes.
-- Send compact pages (at most 16 distinct games after merging, 64 KiB per JSON
-  document, nesting depth 16). The host must split larger inputs; the VM's
-  500,000-step limit can bind first, especially for byte vectors. No automatic
-  pagination. Oversized merged pages return `page_too_large` before proposals.
-- `games.propose` is a patch keyed by plugin and store ID. Local records win;
-  the host must preserve omitted fields. No scan infers uninstall. On failed
-  reads the other source may still contribute. Check `local_failed`,
-  `web_failed`, `proposed` and `rejected`; `jobs.progress` is best effort.
-  Retry the page after failure: each proposal has a compact key derived
-  from its length-framed fields.
+Games go to `games.propose` 50 at a time. Without an account and without files a sync does nothing, which is no
+failure; pressed by him, it says to connect the account first. Everything only adds: nothing missing, unreadable
+or refused is taken as "not installed". A game without a name is sent alone: it can only complete one that is
+already here.
 
-## Auth, UI and play
+**Not possible yet:** the app answers neither `fs.read`, `auth.request` nor `launch.request`, so the shape of an
+`fs.read` answer (`{"files":[{"path","content"}]}`) and of a launch (`game_id`, `action_type`, `path`) is
+what this plugin expects, not a tested one. The address of the account list has not been tried with a real account.
 
-`action.invoke` with `action: "epic.auth"` calls `auth.request` (grant
-`auth:epic-library`) for the system browser and `playcaddy://auth/epic-library`.
-Only the broker handles tokens. `ui.resolve` returns settings, badges or
-context actions. Game slots require exact `epic` or `epic-library` provenance
-(`source`, `primary_source`, `source_plugin` or nested `game.plugin_id`),
-not just an ID. Invoke `epic.play` with the returned params and a distinct
-`request_id` per click; reuse it only for retries.
+## On a game
 
-## Offline checks
+It looks for its own entry in `game.sources`. `game.badges` shows the store. `game.context_actions` offers
+**Jugar en Epic Games** (`epic.play`), only on a game installed on this PC.
+
+`settings.epic-library` shows whether the account is connected, the last sync and how many games there are.
+
+## Tests
+
+Evaluate `src/main.lua` and `tests/test_epic_library.lua` as one Lua 5.1 chunk:
 
 ```sh
 cat src/main.lua tests/test_epic_library.lua | lua5.1 -
 ```
 
-The same concatenated chunk runs in Blood `pkg/lua` with synthetic broker
-responses. These checks do not establish live service routes, account access,
-Windows discovery or installed URI handlers. See [LICENSE](LICENSE).
+See [LICENSE](LICENSE).

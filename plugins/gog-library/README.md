@@ -1,64 +1,41 @@
 # GOG Library
 
-Self-contained PlayCaddy Protocol v1 Lua package. The host owns JSON-RPC,
-filesystem access, credentials, HTTPS and launching. No direct file access,
-background sign-in, dialogs or executable UI callbacks.
+Finds his GOG games on this PC and in his account, and opens them. It reads files, the web and his session
+only through the app (`fs.read`, `http.request`, `auth.request`); it never sees a password or a token.
 
-## Sync one page
+## Sync
 
-Use `library.sync`, `job.run` with `kind: "gog.sync"`, or `action.invoke`
-with `action: "gog.sync"`. Example offline input:
+`library.sync` and `gog.sync` read:
 
-```json
-{"scan_local":false,"web_json":{"products":[{"id":42,"title":"Example"}]}}
-```
+- `goggame-<id>.info` files of installed games, through `fs.read` with the scope `gog`;
+- the list of his account, when `auth.request` gives a handle for `gog-library`.
 
-Each local `goggame-<id>.info` must agree with the positive decimal `gameId`.
-The parent directory is the install location. A `primary` or `isPrimary` file
-task in `playTasks` supplies `launch_executable` and `working_dir` (task or
-file `workingDir`). Only safe relative paths are accepted. Unsafe primary
-tasks are skipped; an unsafe manifest parent is omitted. Play opens the
-Galaxy game view via `goggalaxy://openGameView/<id>`; it never executes a
-manifest command.
+A game is its **product id**. The file must be about the id of its name, and one whose `rootGameId` is another is an extra and is left out.
 
-Accepts `getFilteredProducts` pages with `products`, account `owned` or `games`
-lists, or a bare array. IDs can be strings or safe positive JSON integers.
-An ID-only patch omits the title rather than renaming an existing game.
+The first page of `getFilteredProducts`. More pages are not asked for yet.
 
-- By default request `fs.read` with scope `gog` and `patterns` from the
-  package. Return `{"files":[{"path":"...","content":"..."}]}`, or supply
-  `files` directly. JSON content may also be a decoded object. Set
-  `scan_local:false` for a web-only page.
-- Supply `web_json` as text or decoded JSON, or opt into one broker GET with
-  `sync_web_api:true` (`status_code:200`, `body` JSON text, object or bytes).
-  `metadata.resolve` selects `store_game_id` from a supplied page without writes.
-- Send compact pages (at most 16 distinct games after merging, 64 KiB per JSON
-  document, nesting depth 16). The host must split larger inputs; the VM's
-  500,000-step limit can bind first, especially for byte vectors. No automatic
-  pagination. Oversized merged pages return `page_too_large` before proposals.
-- `games.propose` is a patch keyed by plugin and store ID. Local records win;
-  the host must preserve omitted fields. No scan infers uninstall. On failed
-  reads the other source may still contribute. Check `local_failed`,
-  `web_failed`, `proposed` and `rejected`; `jobs.progress` is best effort.
-  Retry the page after failure: each proposal has a compact key derived
-  from its length-framed fields.
+Games go to `games.propose` 50 at a time. Without an account and without files a sync does nothing, which is no
+failure; pressed by him, it says to connect the account first. Everything only adds: nothing missing, unreadable
+or refused is taken as "not installed". A game without a name is sent alone: it can only complete one that is
+already here.
 
-## Auth, UI and play
+**Not possible yet:** the app answers neither `fs.read`, `auth.request` nor `launch.request`, so the shape of an
+`fs.read` answer (`{"files":[{"path","content"}]}`) and of a launch (`game_id`, `action_type`, `path`) is
+what this plugin expects, not a tested one. The address of the account list has not been tried with a real account.
 
-`action.invoke` with `action: "gog.auth"` calls `auth.request` (grant
-`auth:gog-library`) for the system browser and `playcaddy://auth/gog-library`.
-Only the broker handles tokens. `ui.resolve` returns settings, badges or
-context actions. Game slots require exact `gog` or `gog-library` provenance
-(`source`, `primary_source`, `source_plugin` or nested `game.plugin_id`),
-not just an ID. Invoke `gog.play` with the returned params and a distinct
-`request_id` per click; reuse it only for retries.
+## On a game
 
-## Offline checks
+It looks for its own entry in `game.sources`. `game.badges` shows the store. `game.context_actions` offers
+**Abrir en GOG Galaxy** (`gog.play`) on any GOG game: Galaxy has no address that starts a game, only `goggalaxy://openGameView/<id>`, its page.
+
+`settings.gog-library` shows whether the account is connected, the last sync and how many games there are.
+
+## Tests
+
+Evaluate `src/main.lua` and `tests/test_gog_library.lua` as one Lua 5.1 chunk:
 
 ```sh
 cat src/main.lua tests/test_gog_library.lua | lua5.1 -
 ```
 
-The same concatenated chunk runs in Blood `pkg/lua` with synthetic broker
-responses. These checks do not establish live service routes, account access,
-Windows discovery or installed URI handlers. See [LICENSE](LICENSE).
+See [LICENSE](LICENSE).

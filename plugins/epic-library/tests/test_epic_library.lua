@@ -1,171 +1,172 @@
--- Concatenate after src/main.lua; synthetic broker, no modules.
-local file = {path = 'Example.item', content = [[{"CatalogItemId":"A1","AppName":"Example","DisplayName":"Demo\u2122","InstallLocation":"C:\\Demo","InstallSize":512,"LaunchExecutable":"Demo.exe"}]]}
-local web = [[{"records":[null,{"catalogItemId":"A1","title":"Online","appName":"Example"}]}]]
-local context = {source = 'epic', store_game_id = 'A1', app_name = 'Example'}
-local uri = 'com.epicgames.launcher://apps/Example?action=launch&silent=true'
-local passed, calls, denied, http = 0
-local web_reply = encode({status_code = 200, body = web})
-local files_reply = encode({files = {file}})
+-- Append to src/main.lua as a single sandbox chunk, then call run_test(1), run_test(2)... until nil, so that
+-- each test has the steps of a call of its own. The app is a stand-in with the messages of plugin-v1.md.
+local tests, passed, calls, kv, refused, files, web, library = {}, 0
 
 function host_call(method, raw)
-    local list = calls[method] or {}
-    calls[method] = list
-    list[#list + 1] = raw
-    if method == denied then error('denied') end
-    if method == 'fs.read' then return files_reply end
-    if method == 'http.request' then return http end
-    if method == 'auth.request' then return '{"ok":true,"token":"private"}' end
-    return 'true'
+    local p = decode(raw)
+    calls[#calls + 1] = {method = method, p = p}
+    if refused[method] then error('broker rejected request') end
+    if method == 'fs.read' then return encode({files = files}) end
+    if method == 'auth.request' then
+        assert(p.provider == plugin)
+        return p.flow and '{"ok":true}' or '{"ok":true,"handle":"word"}'
+    end
+    if method == 'http.request' then
+        assert(p.auth_handle == 'word' and p.timeout_ms <= 10000 and p.max_response_bytes <= 900000)
+        return web(p.url)
+    end
+    if method == 'kv.get' then return '{"value":' .. (kv[p.key] or 'null') .. '}' end
+    if method == 'games.query' then return encode({games = library, has_more = false}) end
+    if method == 'jobs.progress' then return '{"ok":true}' end
+    assert(#p.idempotency_key > 0)
+    if method == 'kv.set' then kv[p.key] = encode(p.value) end
+    return '{"ok":true,"accepted":true,"game_id":7}'
 end
 
-local function test(name, fn)
-    calls, denied, http = {}, nil, web_reply
-    fn()
-    passed = passed + 1
-    print('ok - ' .. name)
+local function sent(method)
+    local out = {}
+    for _, call in ipairs(calls) do
+        if call.method == method then out[#out + 1] = call.p end
+    end
+    return out
 end
-
-test('lifecycle and settings stay offline', function()
-    assert(decode(initialize('{}')).protocol == 1)
-    assert(decode(ui_resolve('{"slot":"settings.epic-library"}')).component == 'metadata-rows')
-    assert(decode(shutdown('{}')).ok and not next(calls))
-end)
-
-test('one proposal per ID, installed data wins and progress is passive', function()
-    local result = decode(job_run('{"kind":"epic.sync","sync_web_api":true,"job_id":8}'))
-    assert(result.ok and result.proposed == 1)
-    assert(decode(calls['fs.read'][1]).scope == 'epic')
-    assert(decode(calls['http.request'][1]).url:find('https://library-service.live.use1a.on.epicgames.com/', 1, true) == 1)
-    local row = decode(calls['games.propose'][1])
-    assert(row.plugin_id == 'epic-library' and row.store_game_id == context.store_game_id)
-    assert(row.name == 'Demo™' and row.is_installed and row.install_directory == 'C:\\Demo')
-    assert(row.launch_executable == 'Demo.exe' and row.actions[1].path == uri)
-    assert(row.install_size == 512)
-    local events = calls['jobs.progress']
-    assert(decode(events[1]).job_id == 8 and decode(events[2]).percent == 100 and not calls['auth.request'])
-end)
-
-test('web-only and failed scans never clear local state', function()
-    local first = decode(library_sync('{"scan_local":false,"sync_web_api":true}'))
-    assert(first.ok and not calls['fs.read'])
-    denied = 'fs.read'
-    local second = decode(library_sync('{"sync_web_api":true}'))
-    assert(not second.ok and second.local_failed and second.proposed == 1)
-    for _, write in ipairs(calls['games.propose']) do
-        assert(not write:find('is_installed', 1, true) and not write:find('install_directory', 1, true))
-        local row = decode(write)
-        assert(row.name == 'Online' and row.is_installed == nil and row.install_size == nil)
-        assert(row.install_directory == nil and row.launch_executable == nil)
-    end
-end)
-
-test('retry keys are stable but a changed payload has a different key', function()
-    local raw = '{"scan_local":false,"web_json":' .. web .. '}'
-    library_sync(raw)
-    library_sync(raw)
-    library_sync((raw:gsub('Online', 'Updated')))
-    local writes = calls['games.propose']
-    local function key(i) return assert(writes[i]:match('"idempotency_key":"([^"]+)"')) end
-    local first = key(1)
-    assert(#first <= 64 and first == key(2) and first ~= key(3))
-end)
-
-test('null object fields fall back; duplicate after null rejects the page', function()
-    local p = {store_game_id = context.store_game_id, web_json = web}
-    assert(decode(metadata_resolve(encode(p))).name == 'Online')
-    p.web_json = '{"records":null,"records":[]}'
-    assert(decode(library_sync(encode({scan_local = false, web_json = p.web_json}))).web_failed)
-    assert(not calls['games.propose'])
-    assert(decode('{"key":null}').key == nil)
-end)
-
-test('only interactive auth requests broker sign-in; secrets stay out of responses', function()
-    assert(not decode(job_run('{"kind":"epic.auth"}')).ok and not next(calls))
-    local action = '{"action":"epic.auth"}'
-    assert(action_invoke(action) == '{"ok":true}')
-    local auth = decode(calls['auth.request'][1])
-    assert(auth.provider == 'epic-library' and auth.redirect_uri == 'playcaddy://auth/epic-library')
-    denied = 'auth.request'
-    assert(decode(action_invoke(action)).error == 'auth_failed')
-end)
-
-test('exact provenance for badges, action and launch, never just a matching ID', function()
-    local p = {slot = 'game.badges', game = context}
-    assert(decode(ui_resolve(encode(p))).payload.badges[1].id == 'epic-store')
-    p.slot = 'game.context_actions'
-    local act = decode(ui_resolve(encode(p))).payload.actions[1]
-    local args = act.params
-    args.action, args.request_id = act.id, 'click:1'
-    assert(decode(action_invoke(encode(args))).ok)
-    assert(decode(calls['launch.request'][1]).path == uri)
-    args.source = 'not-epic'
-    assert(not decode(action_invoke(encode(args))).ok and #calls['launch.request'] == 1)
-    local encoded = encode(p)
-    for _, source in ipairs({'null', '"not-epic"'}) do
-        local raw = encoded:gsub('"source":"epic"', '"source":' .. source)
-        assert(ui_resolve(raw) == 'null')
-        assert(ui_resolve((raw:gsub('context_actions', 'badges'))) == 'null')
-    end
-end)
-
-test('HTTP and write failures are not reported as success', function()
-    http = '{"status_code":429}'
-    denied = 'games.propose'
-    local result = decode(action_invoke('{"action":"epic.sync","sync_web_api":true}'))
-    assert(not result.ok and result.web_failed and result.rejected == 1 and result.proposed == 0)
-    assert(decode(calls['jobs.progress'][2]).status == 'failed' and not calls['auth.request'])
-end)
-
-test('LauncherInstalled.dat merges by ItemId without shadowing richer item data', function()
-    local dat = {path = 'LauncherInstalled.dat', content = {InstallationList = {
-        {AppName = 'Example', ItemId = 'A1', InstallLocation = 'D:\\Other'},
-        {AppName = 'Solo', ItemId = 'A2', InstallLocation = 'D:\\Solo'}}}}
-    assert(decode(library_sync(encode({files = {dat, file}}))).proposed == 2)
-    for _, write in ipairs(calls['games.propose']) do
-        local row = decode(write)
-        if row.store_game_id == 'A2' then
-            assert(row.install_directory == 'D:\\Solo' and row.is_installed and row.app_name == 'Solo')
-        else
-            assert(row.install_directory == 'C:\\Demo' and row.install_size == 512)
+-- Every game proposed, by its id in the store.
+local function proposed()
+    local out, count = {}, 0
+    for _, p in ipairs(sent('games.propose')) do
+        for _, row in ipairs(p.games or {p}) do
+            assert(not out[row.store_game_id])
+            out[row.store_game_id], count = row, count + 1
         end
     end
+    return out, count
+end
+local function reply_with(body)
+    return function() return encode({status_code = 200, body = body}) end
+end
+
+-- What the app sends: the work, or the row of a game with its sources.
+local WORK = '"job_id":4,"request_id":"job-4","now_s":1798452000,"generated_at":"2026-12-28T10:00:00Z"'
+local function row_of(id, on_pc)
+    return '"game_id":7,"game":{"id":7,"name":"Demo","is_installed":' .. tostring(on_pc) .. ',"store_game_id":"other","sources":['
+        .. '{"game_id":7,"plugin_id":"steam-library","store_game_id":"other"},{"game_id":7,"plugin_id":"' .. plugin .. '","store_game_id":"' .. id .. '"}]}'
+end
+local OTHER = '"game_id":8,"game":{"id":8,"is_installed":true,"store_game_id":"other","sources":[{"game_id":8,"plugin_id":"steam-library","store_game_id":"other"}]}'
+local function press(action, about)
+    return decode(action_invoke('{"kind":"action.invoke",' .. WORK .. ',"action_id":"' .. store .. '.' .. action .. '"' .. (about and ',' .. about or '') .. '}'))
+end
+local function background() return decode(library_sync('{"kind":"library.sync",' .. WORK .. '}')) end
+local function resolve(slot, about)
+    local reply = decode(ui_resolve('{"slot":"' .. slot .. '","now_s":1' .. (about and ',' .. about or '') .. '}'))
+    return reply ~= null and reply.payload or nil
+end
+local function said_well(reply, code)
+    return reply.ok == false and reply.code == code and reply.error == said[code] and reply.error:find('^%u') and not reply.error:find('_')
+end
+
+local function test(name, fn) tests[#tests + 1] = {name, fn} end
+
+function run_test(n)
+    if not tests[n] then return nil end
+    calls, kv, refused, files, web, library = {}, {}, {}, list(), nil, list()
+    tests[n][2]()
+    passed = passed + 1
+    print('ok - ' .. tests[n][1])
+    return passed
+end
+
+local ID, URI = 'Example', 'com.epicgames.launcher://apps/Example?action=launch&silent=true'
+local FILE = {path = 'Manifests/A.item', content = [[{"CatalogItemId":"c1","AppName":"Example","DisplayName":"Demo","InstallLocation":"C:/Demo","InstallSize":512}]]}
+local WEB = [[{"records":[null,{"catalogItemId":"c1","appName":"Example","title":"Online"},{"catalogItemId":"c2","appName":"Second","metadata":{"title":"Online"}},{"catalogItemId":"c3"}]}]]
+
+test('without an account a sync does nothing, and the button says what to do', function()
+    refused['auth.request'], refused['fs.read'] = true, true
+    assert(background().ok and #sent('games.propose') == 0 and not kv.last)
+    assert(said_well(press('sync'), 'no_account') and said_well(press('auth'), 'auth_failed'))
+    assert(resolve('settings.' .. plugin).rows[1].value == 'Sin conectar')
 end)
 
-test('catalog supplies title and missing AppName, invalid launch identifiers fail closed', function()
-    local row = decode(metadata_resolve([[{"store_game_id":"A1","web_json":{"records":[{"catalogItemId":"A1","appName":null}]},"catalog_json":{"A1":{"title":"Catalog","appName":"Example"}}}]]))
-    assert(row.name == 'Catalog' and row.actions[1].path == uri)
-    assert(ui_resolve('{"slot":"game.context_actions","source":"epic","store_game_id":"A1","app_name":"X?action=other"}') == 'null')
+test('the games on this PC are proposed as installed, with how to open them', function()
+    refused['auth.request'], files = true, {FILE}
+    assert(press('sync').ok and sent('fs.read')[1].scope == store)
+    local row = proposed()[ID]
+    assert(row.name == 'Demo' and row.is_installed == true and row.install_directory == 'C:/Demo')
+    assert(row.actions[1].path == URI and row.actions[1].name == PLAY and row.actions[1].is_play_action)
+    assert(decode(kv.last).account == false and #sent('http.request') == 0)
 end)
 
-test('a conflicting primary source cannot acquire Epic actions', function()
-    local raw = [[{"slot":"game.context_actions","source":"epic","primary_source":"gog-library","store_game_id":"A1","app_name":"Example"}]]
-    assert(ui_resolve(raw) == 'null')
+test('the account adds the rest and never says that a game is not installed', function()
+    files, web = {FILE}, reply_with(WEB)
+    assert(background().ok)
+    local rows = proposed()
+    assert(rows[ID].is_installed and rows["Second"].name == 'Online' and rows["Second"].is_installed == nil)
+    refused['fs.read'], calls = true, {}
+    assert(background().ok and next((proposed())))
+    for _, row in pairs(proposed()) do assert(row.is_installed == nil and row.install_directory == nil) end
+    assert(resolve('settings.' .. plugin).rows[1].value == 'Conectada')
 end)
 
-test('unsafe launch and installation paths stay out of proposals', function()
-    local unsafe = {[[..\..\Windows\System32\cmd.exe]], 'powershell.exe', [[\\server\share\Game.exe]],
-        'bin/Game&Other.exe', 'bin/../Game.exe', [[bin\PwSh.CmD. ]], 'C:Game.exe', '/Game.exe', 'G\tame.exe'}
-    local item, rows = decode(file.content), {}
-    local files = {{path = file.path, content = item}}
-    for _, path in ipairs(unsafe) do
-        item.LaunchExecutable = path
-        assert(scan(files, rows) and rows.A1.launch_executable == nil, path)
+test('an answer of the store that is no list, or a refused write, is a failure said in plain words', function()
+    web = function() return '{"status_code":429,"body":"slow down"}' end
+    assert(said_well(background(), 'web_failed'))
+    web, files = reply_with('<html>'), {FILE}
+    assert(said_well(background(), 'web_failed') and proposed()[ID])
+    refused['games.propose'] = true
+    assert(said_well(press('sync'), 'not_saved'))
+    files, refused = {{path = 'x/unknown.txt', content = '?'}}, {['auth.request'] = true}
+    assert(said_well(press('sync'), 'unreadable'))
+end)
+
+test('the button opens exactly the game of the row, under the id of this store', function()
+    local about = row_of(ID, true)
+    local action = resolve('game.context_actions', about).actions[1]
+    assert(action.id == store .. '.play' and action.label == PLAY and resolve('game.badges', about).badges[1].label == label)
+    assert(press('play', about).ok)
+    local launch = sent('launch.request')[1]
+    assert(launch.path == URI and launch.game_id == 7 and launch.idempotency_key:find('job-4', 1, true))
+    refused['launch.request'] = true
+    assert(said_well(press('play', about), 'not_launched'))
+end)
+
+test('no button for a game it cannot open', function()
+    for _, about in ipairs({OTHER, row_of('bad id&x=1', true), row_of(ID, false)}) do
+        assert(not resolve('game.context_actions', about) and not press('play', about).ok)
     end
-    item.InstallLocation = [[\\server\Games]]
-    assert(not scan(files, {}))
+    assert(not resolve('game.badges', OTHER) and #sent('launch.request') == 0 and said_well(press('play', OTHER), 'not_here'))
+    assert(said_well(press('other'), 'unknown_action'))
 end)
 
-test('invalid catalog, app and installation fields fall through independently', function()
-    local dat = {path = 'LauncherInstalled.dat', content = {InstallationList = setmetatable({
-        {AppName = '', ArtifactId = 'Example', ItemId = 0, CatalogItemId = 'A1', InstallLocation = 'D:/Demo'}}, array)}}
-    local rows = {}
-    assert(scan({dat}, rows) and rows.A1.app_name == 'Example')
-    local item = {catalogItemId = '', id = 'A1', title = 0, displayName = ' ', metadata = {title = 'Meta'},
-        appName = 0, artifactId = ''}
-    local catalog = {A1 = {title = '   ', appName = 'Example'}}
-    local row = web_games(setmetatable({item}, array), {catalog_json = catalog}).A1
-    assert(row.name == 'Meta' and row.app_name == 'Example')
+test('the settings say how many games there are', function()
+    library = {{id = 1, store = store, is_installed = true}, {id = 2, store = store}, {id = 3, store = 'steam', is_installed = true}, {id = 4}}
+    kv.last = '{"account":true,"at":"2026-12-28T10:00:00Z"}'
+    local rows = resolve('settings.' .. plugin).rows
+    assert(rows[2].value == '28/12/2026' and rows[3].value == '2' and rows[4].value == '1')
 end)
 
-print('epic-library: ' .. passed .. ' passed')
-return passed
+test('the id is the AppName, extras and half installs are not games, and the .item file wins', function()
+    refused['auth.request'] = true
+    files = {{path = 'LauncherInstalled.dat', content = [[{"InstallationList":[{"AppName":"Example","InstallLocation":"D:/Other"},{"ArtifactId":"Solo","InstallLocation":"D:/Solo"}]}]]}, FILE,
+        {path = 'B.item', content = '{"AppName":"Extra","MainGameAppName":"Example","DisplayName":"Extra","InstallLocation":"C:/Demo"}'},
+        {path = 'C.item', content = '{"AppName":"Half","DisplayName":"Half","bIsIncompleteInstall":true}'}}
+    assert(background().ok)
+    local rows, count = proposed()
+    assert(count == 2 and rows.Example.install_directory == 'C:/Demo' and rows.Example.install_size == 512 and rows.Solo.install_directory == 'D:/Solo')
+end)
+
+-- A game that is not here cannot be added without a name, and must not spoil the others.
+test('a game without a name is sent alone', function()
+    web = reply_with([[{"records":[{"appName":"Unnamed"},{"appName":"A","title":"A"},{"appName":"B","title":"B"}]}]])
+    background()
+    local writes = sent('games.propose')
+    assert(#writes == 2 and writes[1].store_game_id == 'Unnamed' and #writes[2].games == 2)
+end)
+
+test('unsafe folders stay out', function()
+    for _, path in ipairs({'\\\\server\\share', 'C:/a/../b', 'C:a', 'bad|dir', 'a:b'}) do assert(not safe_dir(path), path) end
+    assert(safe_dir('D:\\Juegos\\Demo') and safe_dir('/opt/demo'))
+end)
+
+-- Plain Lua has io and no step limit, so it can run them all at once.
+if io then
+    for n in ipairs(tests) do run_test(n) end
+end

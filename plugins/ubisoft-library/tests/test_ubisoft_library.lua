@@ -1,162 +1,163 @@
--- Concatenate after src/main.lua. All fixtures and broker replies are synthetic.
-local passed = 0
-local calls, replies, denied
-local function test(name, fn)
-    calls, replies, denied = {}, {}, nil
-    fn()
-    passed = passed + 1
-    print('ok - ' .. name)
-end
+-- Append to src/main.lua as a single sandbox chunk, then call run_test(1), run_test(2)... until nil, so that
+-- each test has the steps of a call of its own. The app is a stand-in with the messages of plugin-v1.md.
+local tests, passed, calls, kv, refused, files, web, library = {}, 0
 
 function host_call(method, raw)
-    if method == 'jobs.progress' then
-        calls.progress = raw
-        return 'true'
+    local p = decode(raw)
+    calls[#calls + 1] = {method = method, p = p}
+    if refused[method] then error('broker rejected request') end
+    if method == 'fs.read' then return encode({files = files}) end
+    if method == 'auth.request' then
+        assert(p.provider == plugin)
+        return p.flow and '{"ok":true}' or '{"ok":true,"handle":"word"}'
     end
-    local params = decode(raw)
-    calls[method] = calls[method] or {}
-    local list = calls[method]
-    list[#list + 1] = params
-    if denied == method then error('denied') end
-    if method == 'http.request' then return replies.http[#list] end
-    return replies[method] or '{"ok":true,"error":null}'
+    if method == 'http.request' then
+        assert(p.auth_handle == 'word' and p.timeout_ms <= 10000 and p.max_response_bytes <= 900000)
+        return web(p.url)
+    end
+    if method == 'kv.get' then return '{"value":' .. (kv[p.key] or 'null') .. '}' end
+    if method == 'games.query' then return encode({games = library, has_more = false}) end
+    if method == 'jobs.progress' then return '{"ok":true}' end
+    assert(#p.idempotency_key > 0)
+    if method == 'kv.set' then kv[p.key] = encode(p.value) end
+    return '{"ok":true,"accepted":true,"game_id":7}'
 end
 
-local function proposals()
-    local result = {}
-    for _, row in ipairs(calls['games.propose']) do
-        assert(row.plugin_id == 'ubisoft-library' and row.source == 'ubisoft')
-        assert(not result[row.store_game_id] and #row.idempotency_key > 0)
-        result[row.store_game_id] = row
+local function sent(method)
+    local out = {}
+    for _, call in ipairs(calls) do
+        if call.method == method then out[#out + 1] = call.p end
     end
-    return result
+    return out
+end
+-- Every game proposed, by its id in the store.
+local function proposed()
+    local out, count = {}, 0
+    for _, p in ipairs(sent('games.propose')) do
+        for _, row in ipairs(p.games or {p}) do
+            assert(not out[row.store_game_id])
+            out[row.store_game_id], count = row, count + 1
+        end
+    end
+    return out, count
+end
+local function reply_with(body)
+    return function() return encode({status_code = 200, body = body}) end
 end
 
-test('handshake, settings, shutdown and unknown handlers', function()
-    assert(decode(initialize('{}')).protocol == 1)
-    assert(decode(ui_resolve('{"slot":"settings.ubisoft-library"}')).component == 'metadata-rows')
-    assert(not decode(action_invoke('{"action":"other.sync"}')).ok)
-    assert(not decode(job_run('{"kind":"other.sync"}')).ok)
-    assert(decode(shutdown('{}')).ok and not next(calls))
+-- What the app sends: the work, or the row of a game with its sources.
+local WORK = '"job_id":4,"request_id":"job-4","now_s":1798452000,"generated_at":"2026-12-28T10:00:00Z"'
+local function row_of(id, on_pc)
+    return '"game_id":7,"game":{"id":7,"name":"Demo","is_installed":' .. tostring(on_pc) .. ',"store_game_id":"other","sources":['
+        .. '{"game_id":7,"plugin_id":"steam-library","store_game_id":"other"},{"game_id":7,"plugin_id":"' .. plugin .. '","store_game_id":"' .. id .. '"}]}'
+end
+local OTHER = '"game_id":8,"game":{"id":8,"is_installed":true,"store_game_id":"other","sources":[{"game_id":8,"plugin_id":"steam-library","store_game_id":"other"}]}'
+local function press(action, about)
+    return decode(action_invoke('{"kind":"action.invoke",' .. WORK .. ',"action_id":"' .. store .. '.' .. action .. '"' .. (about and ',' .. about or '') .. '}'))
+end
+local function background() return decode(library_sync('{"kind":"library.sync",' .. WORK .. '}')) end
+local function resolve(slot, about)
+    local reply = decode(ui_resolve('{"slot":"' .. slot .. '","now_s":1' .. (about and ',' .. about or '') .. '}'))
+    return reply ~= null and reply.payload or nil
+end
+local function said_well(reply, code)
+    return reply.ok == false and reply.code == code and reply.error == said[code] and reply.error:find('^%u') and not reply.error:find('_')
+end
+
+local function test(name, fn) tests[#tests + 1] = {name, fn} end
+
+function run_test(n)
+    if not tests[n] then return nil end
+    calls, kv, refused, files, web, library = {}, {}, {}, list(), nil, list()
+    tests[n][2]()
+    passed = passed + 1
+    print('ok - ' .. tests[n][1])
+    return passed
+end
+
+local ID, URI = '42', 'uplay://launch/42/0'
+local FILE = {path = 'installs/42.json', content = [[{"gameId":42,"name":"Demo","installDir":"C:/Demo","installSize":700}]]}
+local WEB = [[{"games":[null,{"launchId":"42","name":"Online","installPath":"C:/Wrong"},{"launchId":43,"name":"Online"}]}]]
+
+test('without an account a sync does nothing, and the button says what to do', function()
+    refused['auth.request'], refused['fs.read'] = true, true
+    assert(background().ok and #sent('games.propose') == 0 and not kv.last)
+    assert(said_well(press('sync'), 'no_account') and said_well(press('auth'), 'auth_failed'))
+    assert(resolve('settings.' .. plugin).rows[1].value == 'Sin conectar')
 end)
 
-test('explicit browser sign-in uses the provider callback and never returns secrets', function()
-    replies['auth.request'] = '{"ok":true,"token":"private"}'
-    local request = '{"action":"ubisoft.auth"}'
-    local result = action_invoke(request)
-    local auth = calls['auth.request'][1]
-    assert(decode(result).ok and not result:find('private'))
-    assert(auth.provider == 'ubisoft-library' and auth.flow == 'system_browser')
-    assert(auth.redirect_uri == 'playcaddy://auth/ubisoft-library')
-    denied = 'auth.request'
-    assert(decode(action_invoke(request)).error == 'auth_failed')
+test('the games on this PC are proposed as installed, with how to open them', function()
+    refused['auth.request'], files = true, {FILE}
+    assert(press('sync').ok and sent('fs.read')[1].scope == store)
+    local row = proposed()[ID]
+    assert(row.name == 'Demo' and row.is_installed == true and row.install_directory == 'C:/Demo')
+    assert(row.actions[1].path == URI and row.actions[1].name == PLAY and row.actions[1].is_play_action)
+    assert(decode(kv.last).account == false and #sent('http.request') == 0)
 end)
 
-test('badges and actions require positive, unambiguous provenance', function()
-    local badge = '{"slot":"game.badges","game":{"store_game_id":"42","primary_source":"ubisoft"}}'
-    assert(decode(ui_resolve(badge)).component == 'badges')
-    assert(ui_resolve('{"slot":"game.badges","source":"not-ubisoft","store_game_id":"42"}') == 'null')
-    assert(ui_resolve('{"slot":"game.badges","plugin_id":"ubisoft-library","store_game_id":"42"}') == 'null')
-    assert(ui_resolve('{"slot":"game.context_actions","source":"ubisoft","source_plugin":"other","store_game_id":"42"}') == 'null')
-    assert(ui_resolve('{"slot":"game.context_actions","store_game_id":"42"}') == 'null')
-    assert(not next(calls))
+test('the account adds the rest and never says that a game is not installed', function()
+    files, web = {FILE}, reply_with(WEB)
+    assert(background().ok)
+    local rows = proposed()
+    assert(rows[ID].is_installed and rows["43"].name == 'Online' and rows["43"].is_installed == nil)
+    refused['fs.read'], calls = true, {}
+    assert(background().ok and next((proposed())))
+    for _, row in pairs(proposed()) do assert(row.is_installed == nil and row.install_directory == nil) end
+    assert(resolve('settings.' .. plugin).rows[1].value == 'Conectada')
 end)
 
-local web = {games = {{launchId = '42', name = 'Test', installPath = 'C:/Wrong', installed = false}}}
-
-test('web-only proposals never overwrite local state, even with misleading fields', function()
-    local summary = decode(library_sync(encode({scan_local = false, web_json = web})))
-    local row = proposals()['42']
-    assert(summary.ok and summary.proposed == 1 and not calls['fs.read'])
-    assert(row.name == 'Test' and row.is_installed == nil and row.install_directory == nil)
-    assert(row.actions[1].path == 'uplay://launch/42/0' and row.actions[1].is_play_action)
+test('an answer of the store that is no list, or a refused write, is a failure said in plain words', function()
+    web = function() return '{"status_code":429,"body":"slow down"}' end
+    assert(said_well(background(), 'web_failed'))
+    web, files = reply_with('<html>'), {FILE}
+    assert(said_well(background(), 'web_failed') and proposed()[ID])
+    refused['games.propose'] = true
+    assert(said_well(press('sync'), 'not_saved'))
+    files, refused = {{path = 'x/unknown.txt', content = '?'}}, {['auth.request'] = true}
+    assert(said_well(press('sync'), 'unreadable'))
 end)
 
-test('empty record arrays succeed but empty objects fail for both sources', function()
-    assert(#scan({files = {{content = ' [ ] '}}}) == 0)
-    assert(#web_page({web_json = '[]'}, {}) == 0)
-    assert(scan({files = {{content = '{}'}}}) == nil)
-    assert(web_page({web_json = '{}'}, {}) == nil)
+test('the button opens exactly the game of the row, under the id of this store', function()
+    local about = row_of(ID, true)
+    local action = resolve('game.context_actions', about).actions[1]
+    assert(action.id == store .. '.play' and action.label == PLAY and resolve('game.badges', about).badges[1].label == label)
+    assert(press('play', about).ok)
+    local launch = sent('launch.request')[1]
+    assert(launch.path == URI and launch.game_id == 7 and launch.idempotency_key:find('job-4', 1, true))
+    refused['launch.request'] = true
+    assert(said_well(press('play', about), 'not_launched'))
 end)
 
-test('broken file discards partial install data but still reports successful account writes', function()
-    replies['fs.read'] = encode({files = {{content = {launchId = '42', installPath = 'D:/Test'}},
-        {content = '{broken'}}})
-    replies.http = {encode({status_code = 200, body = encode(web)})}
-    local result = decode(job_run('{"kind":"ubisoft.sync","sync_web_api":true}'))
-    assert(calls['fs.read'][1].scope == 'ubisoft' and calls['http.request'][1].provider == 'ubisoft-library')
-    assert(not result.ok and result.local_failed and not result.web_failed and result.proposed == 1)
-    local row = proposals()['42']
-    assert(row.is_installed == nil and row.install_directory == nil)
-    assert(decode(calls.progress).status == 'failed' and not calls['auth.request'])
-end)
-
-test('web failure does not suppress valid installs or turn a rejected proposal into success', function()
-    replies.http = {'{"status_code":429}'}
-    replies['games.propose'] = 'null'
-    local result = decode(action_invoke(encode({action = 'ubisoft.sync', sync_web_api = true,
-        files = {{content = {launchId = '42', installPath = 'D:/Test'}}}})))
-    assert(not result.ok and result.web_failed and result.rejected == 1 and result.proposed == 0)
-    assert(proposals()['42'].is_installed)
-end)
-
-test('metadata selection has no writes and invalid IDs cannot create launch URIs', function()
-    local request = {store_game_id = '42', web_json = web}
-    assert(decode(metadata_resolve(encode(request))).actions[1].path == 'uplay://launch/42/0')
-    request.store_game_id = '42/../../bad'
-    assert(metadata_resolve(encode(request)) == 'null' and not next(calls))
-end)
-
-test('retries preserve keys but different names and directories cannot collide', function()
-    local function key(name, path)
-        local file = {content = {launchId = '42', name = name, installPath = path}}
-        assert(decode(library_sync(encode({files = {file}}))).ok)
-        local writes = calls['games.propose']
-        return writes[#writes].idempotency_key
+test('no button for a game it cannot open', function()
+    for _, about in ipairs({OTHER, row_of('bad id&x=1', true), row_of(ID, false)}) do
+        assert(not resolve('game.context_actions', about) and not press('play', about).ok)
     end
-    local original = key('Alpha:Beta', 'X:/Game')
-    assert(original == key('Alpha:Beta', 'X:/Game'))
-    assert(original ~= key('Alpha', 'Beta:X:/Game'))
-    assert(original ~= key('Alpha:Beta', 'Y:/Game'))
+    assert(not resolve('game.badges', OTHER) and #sent('launch.request') == 0 and said_well(press('play', OTHER), 'not_here'))
+    assert(said_well(press('other'), 'unknown_action'))
 end)
 
-test('launch uses only a safe canonical identifier, exact store and per-click key', function()
-    local ui = decode(ui_resolve('{"slot":"game.context_actions","source":"ubisoft","store_game_id":"42"}'))
-    local action = ui.payload.actions[1]
-    local p = action.params
-    p.action, p.request_id, p.path = action.id, 'click:"1"', 'file:///other'
-    assert(decode(action_invoke(encode(p))).ok)
-    p.request_id = 'click:2'
-    assert(decode(action_invoke(encode(p))).ok)
-    p.source = 'other'
-    assert(not decode(action_invoke(encode(p))).ok)
-    p.source, p.store_game_id = 'ubisoft', '42?unsafe'
-    assert(not decode(action_invoke(encode(p))).ok)
-    local launches = calls['launch.request']
-    assert(#launches == 2 and launches[1].path == 'uplay://launch/42/0')
-    assert(launches[1].idempotency_key:find('click:"1"', 1, true))
-    assert(launches[1].idempotency_key ~= launches[2].idempotency_key)
+test('the settings say how many games there are', function()
+    library = {{id = 1, store = store, is_installed = true}, {id = 2, store = store}, {id = 3, store = 'steam', is_installed = true}, {id = 4}}
+    kv.last = '{"account":true,"at":"2026-12-28T10:00:00Z"}'
+    local rows = resolve('settings.' .. plugin).rows
+    assert(rows[2].value == '28/12/2026' and rows[3].value == '2' and rows[4].value == '1')
 end)
 
-test('numeric UUID spaces are valid but zero and padded decimal IDs are not', function()
-    local uuid = '12345678-1234-4234-8234-123456789012'
-    local function lookup(id)
-        return metadata_resolve('{"store_game_id":"' .. id .. '","web_json":[{"spaceId":"' .. id .. '"}]}')
-    end
-    assert(decode(lookup(uuid)).actions[1].path == 'uplay://launch/' .. uuid .. '/0')
-    for _, id in ipairs({'0', '00', '042'}) do assert(lookup(id) == 'null') end
+-- Added under its space it would be there twice: the imported games carry the number.
+test('a space of the account becomes a game only when this PC knows its number', function()
+    files = {{path = 'cache/configurations/a', content = [[{"configurations":[{"spaceId":"space-one","launchId":42}]}]]}}
+    web = reply_with([[{"ownedGames":[{"spaceId":"SPACE-ONE","name":"Known"},{"spaceId":"space-two","name":"Unknown"}]}]])
+    assert(background().ok)
+    local rows, count = proposed()
+    assert(count == 1 and rows['42'].name == 'Known')
 end)
 
-test('configurations link account spaces and separate numeric install manifests', function()
-    local files = {{path = 'installs/42.json', content = {gameId = 42, installDir = 'D:/Test', installSize = 700}},
-        {path = 'cache/configurations/a', content = [[{"configurations":[{"spaceId":"space-one","launchId":42,"name":null,"title":"Title"}]}]]}}
-    local account = [[{"ownedGames":[null,{"spaceId":"SPACE-ONE","name":"Other"},{"spaceId":"space-two","name":"Title"}]}]]
-    local result = decode(library_sync(encode({files = files, web_json = account})))
-    assert(result.ok and result.proposed == 2)
-    local rows = proposals()
-    assert(rows['42'].name == 'Title' and rows['42'].install_size == 700)
-    assert(rows['42'].install_directory == 'D:/Test' and rows['42'].actions[1].path == 'uplay://launch/42/0')
-    assert(not rows['space-two'].is_installed and rows['space-two'].actions[1].path == 'uplay://launch/space-two/0')
+test('unsafe folders stay out', function()
+    for _, path in ipairs({'\\\\server\\share', 'C:/a/../b', 'C:a', 'bad|dir', 'a:b'}) do assert(not safe_dir(path), path) end
+    assert(safe_dir('D:\\Juegos\\Demo') and safe_dir('/opt/demo'))
 end)
 
-return tostring(passed)
+-- Plain Lua has io and no step limit, so it can run them all at once.
+if io then
+    for n in ipairs(tests) do run_test(n) end
+end

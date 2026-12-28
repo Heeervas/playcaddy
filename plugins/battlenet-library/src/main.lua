@@ -1,14 +1,9 @@
 -- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local null, empty_array = {}, {}
+local MAX_JSON = 1048576 -- one message of the host
+local null, array = {}, {}
+local function list() return setmetatable({}, array) end
+local function is_list(v) return getmetatable(v) == array end
 local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
-
--- Build the substitution table once, not once per escaped byte.
-local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
-    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
-for i = 0, 31 do
-    local c = string.char(i)
-    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
-end
 
 local function utf8(n)
     local function tail(x) return 128 + math.floor(x) % 64 end
@@ -19,11 +14,13 @@ local function utf8(n)
 end
 
 local function decode(s)
-    assert(type(s) == 'string' and #s <= 65536)
-    local pos = 1
+    assert(type(s) == 'string' and #s <= MAX_JSON)
+    local pos, sub, find = 1, string.sub, string.find
     local function peek()
-        pos = s:find('[^ \r\n\t]', pos) or #s + 1
-        return s:sub(pos, pos)
+        local c = sub(s, pos, pos)
+        if c > ' ' then return c end
+        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
+        return sub(s, pos, pos)
     end
     local function hex()
         local h = s:match('^%x%x%x%x', pos)
@@ -31,13 +28,15 @@ local function decode(s)
         return tonumber(assert(h), 16)
     end
     local function quoted()
-        local parts = {}
+        local parts
         pos = pos + 1
         while true do
-            local stop = assert(s:find('["\\%c]', pos))
-            parts[#parts + 1] = s:sub(pos, stop - 1)
+            local stop = assert(find(s, '["\\%c]', pos))
+            local text, c = sub(s, pos, stop - 1), sub(s, stop, stop)
             pos = stop + 1
-            local c = s:sub(stop, stop)
+            if not parts and c == '"' then return text end
+            parts = parts or {}
+            parts[#parts + 1] = text
             if c == '"' then return table.concat(parts) end
             assert(c == '\\')
             local esc = s:sub(pos, pos)
@@ -80,14 +79,14 @@ local function decode(s)
                         -- Keep null array slots so ipairs reaches later elements.
                         result[#result + 1] = value(depth + 1)
                     end
-                    if peek() == close then break end
-                    assert(peek() == ',')
+                    local delimiter = peek()
+                    if delimiter == close then break end
+                    assert(delimiter == ',')
                     pos = pos + 1
                 end
             end
             pos = pos + 1
-            -- Preserve [] versus {} for both JSON text and embedded records.
-            if c == '[' and #result == 0 then return empty_array end
+            if c == '[' then setmetatable(result, array) end
             return result
         end
         local token = assert(s:match('^[%w%.%+%-]+', pos))
@@ -95,6 +94,7 @@ local function decode(s)
         if token == 'null' then return null end
         if token == 'true' then return true end
         if token == 'false' then return false end
+        if #token <= 16 and token:match('^[1-9]%d*$') then return tonumber(token) end
         local mantissa = token:gsub('[eE][+-]?%d+$', '')
         assert(not mantissa:match('^%-?0%d'))
         assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
@@ -107,31 +107,43 @@ local function decode(s)
     return result
 end
 
--- Only encode locally built objects, nonempty lists, strings, booleans and integers.
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
+    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
+for i = 0, 31 do
+    local c = string.char(i)
+    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
+end
+
+-- Only encode locally built objects, lists, strings, booleans and integers.
+local encoded_fields = {}
 local function encode(v)
     if v == null or v == nil then return 'null' end
     if type(v) == 'number' then return string.format('%.0f', v) end
     if type(v) == 'boolean' then return tostring(v) end
     if type(v) == 'string' then
-        if not v:find('["\\%c]') then return '"' .. v .. '"' end
         return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
     end
     local out = {}
-    if #v > 0 then
+    if #v > 0 or is_list(v) then
         for i, item in ipairs(v) do out[i] = encode(item) end
         return '[' .. table.concat(out, ',') .. ']'
     end
-    for k, item in pairs(v) do out[#out + 1] = encode(k) .. ':' .. encode(item) end
+    for k, item in pairs(v) do
+        -- Object keys are the plugin's fixed vocabulary, not user data.
+        encoded_fields[k] = encoded_fields[k] or encode(k) .. ':'
+        out[#out + 1] = encoded_fields[k] .. encode(item)
+    end
+    table.sort(out) -- Stable field order for write identities (fixed-size objects).
     return '{' .. table.concat(out, ',') .. '}'
 end
 
-local function rpc(method, args)
+-- `once` names a write, so that the same one repeated by a job changes nothing.
+local function rpc(method, args, once)
+    if once then args.idempotency_key = 'battlenet-library:' .. once end
     local ok, raw = pcall(host_call, method, encode(args))
     if not ok then return nil end
     local parsed, result = pcall(decode, raw)
-    if not parsed or result == null then return nil end
-    if result ~= true and type(result) ~= 'table' then return nil end
-    if type(result) == 'table' and (result.error or result.ok == false) then return nil end
+    if not parsed or type(result) ~= 'table' or result == null or result.ok == false then return nil end
     return result
 end
 
@@ -139,306 +151,288 @@ local function valid_id(id)
     return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
 end
 
-local function failure(reason)
-    return encode({ok = false, error = reason})
-end
-
-local store, plugin, label = 'battlenet', 'battlenet-library', 'Battle.net'
-
 local function record(v)
-    return type(v) == 'table' and v ~= null
+    return type(v) == 'table' and v ~= null and not is_list(v)
 end
 
 local function text(v)
     if type(v) == 'string' and #v <= 1024 and v:find('%S') and not v:find('%c') then return v end
 end
 
+local store, plugin, label = 'battlenet', 'battlenet-library', 'Battle.net'
+-- What he reads when something fails. `code` is for the tests and whoever looks at the job.
+local said = {
+    no_account = 'Conecta primero tu cuenta de Battle.net para traer tus juegos',
+    auth_failed = 'PlayCaddy no pudo abrir el inicio de sesión de Battle.net',
+    web_failed = 'Battle.net no dio la lista de tus juegos, inténtalo más tarde',
+    unreadable = 'No se entendieron los archivos de Battle.net en este PC',
+    not_launched = 'No se pudo abrir Battle.net',
+    not_installed = 'Este juego no está instalado en este PC',
+    not_saved = 'No se pudieron guardar tus juegos de Battle.net',
+    not_here = 'Este juego no es de Battle.net',
+    unknown_action = 'Battle.net no conoce esa acción',
+}
+local function failure(code)
+    return encode({ok = false, code = code, error = said[code]})
+end
+
 local function document(v)
-    if type(v) ~= 'string' then return v end
-    local ok, parsed = pcall(decode, v)
+    if type(v) ~= 'string' then return nil end
+    local ok, parsed = pcall(decode, (v:gsub('^\239\187\191', '')))
     if ok then return parsed end
 end
 
--- The broker binds an opaque account session to the provider, never to a URL parameter.
-local function fetch(url)
-    local reply = rpc('http.request', {url = url, method = 'GET', provider = plugin})
-    if not record(reply) or (reply.status_code or reply.status) ~= 200 then return nil end
-    local body = reply.body
-    if record(body) and type(body[1]) == 'number' then
-        local bytes = {}
-        for i, b in ipairs(body) do
-            if type(b) ~= 'number' or b < 0 or b > 255 or b % 1 ~= 0 then return nil end
-            bytes[i] = string.char(b)
-        end
-        body = table.concat(bytes)
-    end
-    return document(body)
+-- Allow local install roots, but never UNC/device paths or parent segments.
+local function safe_dir(v)
+    if not text(v) or v:find('[|&;`$<>^"]') or v:find('^ ') or v:find('^[/\\][/\\]') then return nil end
+    -- A colon is valid only in a rooted drive prefix.
+    local start = v:match('^[a-zA-Z]:[/\\]') and 3 or 1
+    if v:find(':', start, true) or ('/' .. v .. '/'):find('[/\\]%.%. *[/\\]') then return nil end
+    return v
 end
 
-local function game(id)
-    return {plugin_id = plugin, source = store, store_game_id = id}
+local function game(id, name)
+    return {store_game_id = id, name = text(name)}
 end
 
--- Only an exact source on the game is evidence. A routing plugin_id on the
--- envelope is not. Fail closed if any supplied provenance contradicts it.
-local function owned(p)
-    if p.game ~= nil and not record(p.game) then return nil end
-    local g = p.game or p
-    local seen = p.game ~= nil and g.plugin_id == plugin
-    for _, field in ipairs({'source', 'primary_source', 'source_plugin'}) do
-        if p[field] ~= nil and p[field] ~= store and p[field] ~= plugin then return nil end
-        if g[field] ~= nil then
-            if g[field] ~= store and g[field] ~= plugin then return nil end
-            seen = true
-        end
-    end
-    if not seen or (p.plugin_id ~= nil and p.plugin_id ~= plugin) then return nil end
-    if g.plugin_id ~= nil and g.plugin_id ~= plugin then return nil end
-    if p.store_game_id ~= nil and p.store_game_id ~= g.store_game_id then return nil end
-    return g
-end
-
-local function progress(p, percent, status)
-    local job = valid_id(p.job_id) and p.job_id or text(p.job_id)
-    rpc('jobs.progress', {job_id = job, percent = percent, status = status})
+local function installed(row, directory, size)
+    row.is_installed = true
+    row.install_directory = directory
+    if valid_id(size) then row.install_size = size end
+    return row
 end
 
 local patterns = {'product.db', 'Agent/*.json'}
 local endpoint = 'https://account.battle.net/api/games'
 local local_groups = {'products', 'productInstall', 'ProductInstall', 'product_install', 'installations', 'installs'}
 local web_groups = {'games', 'gameAccounts', 'products'}
+
+-- The codes that Battle.net opens. Its other files use other names for some games, so a code that is not
+-- here is left out: it could be a game that is already here.
 local codes = {pro = 'Pro', d3 = 'D3', fen = 'Fen', hero = 'Hero', s2 = 'S2', wow = 'WoW',
     wtcg = 'WTCG', s1 = 'S1', w3 = 'W3', osi = 'OSI', wow_classic = 'WoW_classic'}
 
 local function store_id(v)
-    if type(v) == 'string' and #v <= 32 and v:match('^[A-Za-z][A-Za-z0-9_]*$') then
-        return codes[v:lower()] or v:lower()
+    if type(v) == 'string' and #v <= 32 and v:match('^[A-Za-z][A-Za-z0-9_]*$') then return codes[v:lower()] or v end
+end
+
+local function play_uri(id) return codes[id:lower()] and 'battlenet://' .. codes[id:lower()] end
+
+-- The records of a document: a list, one of the known members or the document itself.
+local function records(doc, groups)
+    if is_list(doc) then return doc end
+    if not record(doc) then return nil end
+    local out, found = {}, false
+    for _, group in ipairs(groups) do
+        if is_list(doc[group]) then
+            found = true
+            for _, item in ipairs(doc[group]) do out[#out + 1] = item end
+        end
     end
+    return found and out or {doc}
+end
+
+local function name_of(item)
+    return text(item.name) or text(item.title) or text(item.displayName) or text(item.productName)
 end
 
 local function identity(item)
-    return store_id(item.productCode or item.ProductCode or item.product_code or item.product or item.code or item.uid)
+    local code = item.productCode or item.ProductCode or item.product_code or item.product or item.code or item.uid
+    return type(code) == 'string' and codes[code:lower()]
 end
 
-local function play_uri(id) return 'battlenet://' .. id end
-
-local function directory(item)
-    local settings = item.settings or item.Settings
-    if not record(settings) then settings = {} end
-    return item.installPath or item.InstallPath or item.install_path or item.installDirectory or item.path
-        or settings.installPath or settings.InstallPath or settings.install_path
-end
-
--- Only the summary export is text; the Agent's raw binary database is not JSON.
+-- The summary export is text; the Agent's own binary database cannot be read.
 local function local_document(content)
-    if type(content) ~= 'string' then return content end
-    if content:find('^%s*[%[{]') then return document(content) end
-    local rows = {}
+    if type(content) ~= 'string' or content:find('^%s*[%[{]') then return document(content) end
+    local rows = list()
     for line in content:gmatch('[^\r\n]+') do
         local code, name, path = line:match('^([%w_]+)[|\t]([^|\t]*)[|\t]([^|\t]+)$')
         if not code then code, path = line:match('^([%w_]+)[=|\t]([^|\t]+)$') end
-        if not store_id(code) or not text(path) then return nil end
+        if not code then return nil end
         rows[#rows + 1] = {productCode = code, name = name, installPath = path}
     end
-    if #rows > 0 then return rows end
+    return rows
 end
 
-local function add_records(doc, groups, items)
-    if not record(doc) then return false end
-    local function add(item)
-        if not record(item) then return false end
-        local id = identity(item)
-        if not id then return false end
-        items[#items + 1] = {id = id, data = item}
-        return true
-    end
-    local function list(rows)
-        if not record(rows) or (#rows == 0 and next(rows)) then return false end
-        for _, item in ipairs(rows) do
-            if item ~= null and not add(item) then return false end
-        end
-        return true
-    end
-    if doc == empty_array or #doc > 0 then return list(doc) end
-    local found = false
-    for _, key in ipairs(groups) do
-        if doc[key] ~= nil then
-            if not list(doc[key]) then return false end
-            found = true
+local function scan_file(file, rows)
+    local items = records(local_document(file.content), local_groups)
+    for _, item in ipairs(items or {}) do
+        local id = record(item) and identity(item)
+        if id then
+            local row, settings = rows[id] or game(id), record(item.settings) and item.settings or {}
+            row.name = row.name or name_of(item)
+            local directory = safe_dir(item.installPath or item.InstallPath or item.install_path or item.path
+                or settings.installPath or settings.install_path)
+            if directory and item.installed ~= false and item.isInstalled ~= false then installed(row, directory, item.installSize) end
+            rows[id] = row
         end
     end
-    return found or add(doc)
+    return items ~= nil
 end
 
-local function scan(p)
-    local files = p.files
-    if files == nil then
-        local reply = rpc('fs.read', {scope = store, patterns = patterns})
-        if record(reply) and not reply.partial and reply.complete ~= false then files = reply.files end
-    end
-    if not record(files) or (#files == 0 and next(files)) then return nil end
-    local items = {}
-    for _, file in ipairs(files) do
-        if not record(file) or file.error or file.ok == false then return nil end
-        if not add_records(local_document(file.content), local_groups, items) then
-            return nil
-        end
-    end
-    return items
-end
-
-local function web_page(p)
-    local page
-    if p.web_json ~= nil then
-        page = document(p.web_json)
-    else
-        page = fetch(endpoint)
-    end
-    local items = {}
-    if not add_records(page, web_groups, items) then return nil end
-    return items
-end
-
-local function merge(rows, items, is_local)
-    for _, entry in ipairs(items) do
-        local id = entry.id
-        local item = entry.data
-        local row = rows[id] or game(id)
-        row.name = row.name or text(item.name) or text(item.title) or text(item.displayName)
-            or text(item.productName)
-        -- No negative install inference, even on a successful but partial scan.
-        if is_local and item.installed ~= false and item.isInstalled ~= false then
-            local path = text(directory(item))
-            if path or item.installed == true or item.isInstalled == true then
-                row.is_installed = true
-                row.install_directory = path or row.install_directory
-                if valid_id(item.installSize) then row.install_size = item.installSize end
-            end
-        end
-        rows[id] = row
-    end
-end
-
-local context_id, context_label = store .. '.play', 'Play on ' .. label
-
-local function proposal(row)
-    row.actions = {{ordinal = 0, name = context_label, action_type = 'url',
-        path = play_uri(row.store_game_id), arguments = '', working_dir = '', is_play_action = true}}
-    return row
-end
-
-function metadata_resolve(raw)
-    local p = decode(raw)
-    local id = store_id(p.store_game_id)
-    if not id or p.web_json == nil then return 'null' end
+local function web_games(page)
+    local items = records(page, web_groups)
+    if not items then return nil end
     local rows = {}
-    local items = web_page(p)
-    if not items then return 'null' end
-    merge(rows, items, false)
-    local row = rows[id]
-    if row then return encode(proposal(row)) end
-    return 'null'
-end
-
--- Frame arbitrary text by its byte count: delimiters in a title or a path
--- are data. The remaining fields are restricted tokens or decimal integers.
-local function game_key(row)
-    local name, path = row.name or '', row.install_directory or ''
-    return table.concat({plugin, 'game', 'v1', row.store_game_id, #name, name, #path, path,
-        tostring(row.is_installed), encode(row.install_size)}, ':')
-end
-
-local function sync(p)
-    progress(p, 0, 'scanning')
-    local items = {}
-    if p.scan_local ~= false then items = scan(p) end
-    local local_failed = not items
-    if local_failed then items = {} end
-    local web = {}
-    if p.web_json ~= nil or p.sync_web_api == true then web = web_page(p) end
-    local rows = {}
-    merge(rows, items, true)
-    if web then merge(rows, web, false) end
-    local total = 0
-    for _ in pairs(rows) do total = total + 1 end
-    if total > 16 then
-        progress(p, 100, 'page_too_large')
-        return failure('page_too_large')
+    for _, item in ipairs(items) do
+        local id = record(item) and identity(item)
+        if id then rows[id] = game(id, name_of(item)) end
     end
-    local proposed, rejected = 0, 0
-    for _, row in pairs(rows) do
-        row.idempotency_key = game_key(row)
-        if rpc('games.propose', proposal(row)) then
-            proposed = proposed + 1
+    return rows
+end
+
+local PLAY = 'Jugar en Battle.net'
+
+-- The app keeps his session and adds it to the request; here it is only a word that names it.
+local function account()
+    local reply = rpc('auth.request', {provider = plugin, interactive = false})
+    return reply and text(reply.handle)
+end
+
+local function fetch(url, handle)
+    local reply = rpc('http.request', {url = url, auth_handle = handle, timeout_ms = 10000, max_response_bytes = 900000})
+    if reply and reply.status_code == 200 then return document(reply.body) end
+end
+
+local function save(key, value, step)
+    return rpc('kv.set', {key = key, value = value}, key .. ':' .. step)
+end
+
+local function load(key)
+    local reply = rpc('kv.get', {key = key})
+    return reply and record(reply.value) and reply.value or nil
+end
+
+-- The games of `rows` in batches, in the order of their ids. The store does not always give a name: such a
+-- row can only be about a game that is already here, and is sent alone because the app refuses it otherwise.
+local BATCH = 50
+local function propose(rows, step)
+    local ids, batch, sent, failed = {}, list(), 0, false
+    for id in pairs(rows) do ids[#ids + 1] = id end
+    table.sort(ids)
+    local function send()
+        if #batch == 0 then return end
+        if not rpc('games.propose', {games = batch}, 'games:' .. step .. ':' .. batch[1].store_game_id) then failed = true end
+        sent, batch = sent + #batch, list()
+    end
+    for _, id in ipairs(ids) do
+        local row = rows[id]
+        if row.name then
+            batch[#batch + 1] = row
+            if #batch == BATCH then send() end
+        elseif rpc('games.propose', row, 'game:' .. step .. ':' .. id) then
+            sent = sent + 1
+        end
+    end
+    send()
+    return not failed, sent
+end
+
+-- Everything only adds: what is missing, unreadable or refused never means that a game is not installed.
+local function sync(p, pressed)
+    local rows, broken, understood = {}, 0, 0
+    rpc('jobs.progress', {job_id = p.job_id, status = 'Buscando tus juegos de ' .. label})
+    local reply = rpc('fs.read', {scope = store, patterns = patterns})
+    local files = reply and is_list(reply.files) and reply.files
+    for _, file in ipairs(files or {}) do
+        if record(file) and text(file.path) and scan_file(file, rows) then
+            understood = understood + 1
         else
-            rejected = rejected + 1
+            broken = broken + 1
         end
     end
-    local ok = not local_failed and web ~= nil and rejected == 0
-    progress(p, 100, ok and 'succeeded' or 'failed')
-    return encode({ok = ok, proposed = proposed, rejected = rejected,
-        local_failed = local_failed, web_failed = web == nil})
+    local handle = account()
+    local online = handle and web_games(fetch(endpoint, handle))
+    for id, row in pairs(online or {}) do
+        if rows[id] then
+            rows[id].name = rows[id].name or row.name
+        else
+            rows[id] = row
+        end
+    end
+    local step = encode(p.job_id or 0)
+    for id, row in pairs(rows) do
+        row.actions = play_uri(id) and {{ordinal = 0, name = PLAY, action_type = 'url', path = play_uri(id), is_play_action = true}} or nil
+    end
+    local saved, sent = propose(rows, step)
+    if not saved then return failure('not_saved') end
+    if handle and not online then return failure('web_failed') end
+    if broken > 0 and understood == 0 then return failure('unreadable') end
+    if pressed and not handle and sent == 0 then return failure('no_account') end
+    if handle or files then save('last', {at = p.generated_at, account = handle ~= nil}, step) end
+    return encode({ok = true, proposed = sent, unreadable_files = broken})
 end
 
-local function invoke_context(p, id)
-    local request = valid_id(p.request_id) and p.request_id or text(p.request_id) or text(p.idempotency_key)
-    if not request then return failure('missing_request_id') end
-    local uri = play_uri(id)
-    local token = type(request) == 'number' and string.format('%.0f', request) or request
-    local key = table.concat({plugin, 'play', type(request), #token, token, uri}, ':')
-    if not rpc('launch.request', {plugin_id = plugin, action_type = 'url', path = uri,
-        idempotency_key = key}) then return failure('launch_failed') end
+function library_sync(raw) return sync(decode(raw)) end
+function initialize() return '{"protocol":1}' end
+function shutdown() return '{"ok":true}' end
+function metadata_resolve() return 'null' end
+function job_run() return failure('unknown_action') end
+
+-- The id this store gave to the game, from the row the app sends.
+local function owned(p)
+    for _, source in ipairs(record(p.game) and is_list(p.game.sources) and p.game.sources or {}) do
+        if source.plugin_id == plugin then return store_id(source.store_game_id) end
+    end
+end
+
+local function sign_in()
+    if not rpc('auth.request', {provider = plugin, flow = 'system_browser'}) then return failure('auth_failed') end
     return '{"ok":true}'
 end
 
-function initialize() return '{"protocol":1}' end
-function shutdown() return '{"ok":true}' end
-function library_sync(raw) return sync(decode(raw)) end
-
-function job_run(raw)
-    local p = decode(raw)
-    local kind = p.kind or p.job
-    if kind and kind ~= store .. '.sync' then return failure('unknown_job') end
-    return sync(p)
+local function play(p)
+    local id = owned(p)
+    local uri = id and play_uri(id)
+    if not uri then return failure('not_here') end
+    if not p.game.is_installed then return failure('not_installed') end
+    local request = {game_id = p.game_id, action_type = 'url', path = uri}
+    if not rpc('launch.request', request, 'play:' .. (p.request_id or encode(p.job_id or 0))) then return failure('not_launched') end
+    return '{"ok":true}'
 end
 
 function action_invoke(raw)
     local p = decode(raw)
-    local action = p.action or p.action_id
-    if action == store .. '.sync' then return sync(p) end
-    if action == store .. '.auth' then
-        local reply = rpc('auth.request', {provider = plugin, flow = 'system_browser',
-            redirect_uri = 'playcaddy://auth/' .. plugin})
-        if not reply then return failure('auth_failed') end
-        return '{"ok":true}'
+    if p.action_id == store .. '.sync' then return sync(p, true) end
+    if p.action_id == store .. '.auth' then return sign_in() end
+    if p.action_id == store .. '.play' then return play(p) end
+    return failure('unknown_action')
+end
+
+local function day(at)
+    local year, month, date = tostring(at):match('^(%d+)%-(%d+)%-(%d+)')
+    return year and date .. '/' .. month .. '/' .. year or 'Nunca'
+end
+
+local function settings()
+    local last, after, games, ready = load('last') or {}, 0, 0, 0
+    while true do
+        local page = rpc('games.query', {after_id = after, limit = 1500, fields = {'store', 'is_installed'}, include_hidden = true})
+        if not page or not is_list(page.games) or #page.games == 0 then break end
+        for _, row in ipairs(page.games) do
+            if row.store == store then
+                games = games + 1
+                if row.is_installed then ready = ready + 1 end
+            end
+        end
+        if not page.has_more then break end
+        after = page.games[#page.games].id
     end
-    if action ~= context_id then return failure('unknown_action') end
-    local g = owned(p)
-    local id = g and store_id(g.store_game_id)
-    if not id then return failure('invalid_game') end
-    return invoke_context(p, id)
+    return {rows = {{label = 'Cuenta de ' .. label, value = last.account and 'Conectada' or 'Sin conectar'},
+        {label = 'Última sincronización', value = day(last.at)},
+        {label = 'Juegos en tu biblioteca, con los ocultos', value = encode(games)},
+        {label = 'De ellos, instalados en este PC', value = encode(ready)}}}
 end
 
 function ui_resolve(raw)
     local p = decode(raw)
     local component, payload
     if p.slot == 'settings.' .. plugin then
-        component = 'metadata-rows'
-        payload = {rows = {{label = 'Provider', value = label},
-            {label = 'Sign in', value = 'System browser'}}}
-    else
-        local g = owned(p)
-        if not g then return 'null' end
-        if p.slot == 'game.badges' then
-            component = 'badges'
-            payload = {badges = {{id = store .. '-store', label = label}}}
-        elseif p.slot == 'game.context_actions' then
-            local id = store_id(g.store_game_id)
-            if not id then return 'null' end
-            component = 'actions'
-            payload = {actions = {{id = context_id, label = context_label,
-                params = {source = store, store_game_id = id}}}}
-        end
+        component, payload = 'metadata-rows', settings()
+    elseif p.slot == 'game.badges' and owned(p) then
+        component, payload = 'badges', {badges = {{label = label, tone = 'muted'}}}
+    elseif p.slot == 'game.context_actions' and owned(p) and play_uri(owned(p)) and p.game.is_installed then
+        component, payload = 'actions', {actions = {{id = store .. '.play', label = PLAY}}}
     end
     if not payload then return 'null' end
     return encode({slot = p.slot, component = component, payload = payload})
