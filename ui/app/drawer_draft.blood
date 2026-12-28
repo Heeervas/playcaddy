@@ -82,6 +82,8 @@ priv fn leave_when_ready(mut live: Live, now: u64) {
     let left = [d.form.clone() for d in drafts if d.changed()]
     if left.find_index({ f => !live.drawer.warned.contains(f.game_id) }).is_none() {
         live.quit = true
+        // He has been told, and closes all the same.
+        live.drawer.forget = true
         return
     }
     live.drawer.warned = [f.game_id for f in left]
@@ -100,28 +102,75 @@ priv fn want_quit(mut live: Live, now: u64) {
     leave_when_ready(mut live, now)
 }
 
-/// Brings a game in front of him even when the current search or scope hides it.
-priv fn reveal(mut live: Live, id: i64) {
-    if !live.desktop.select_game(id) {
-        live.desktop.set_query("")
-        let _ = live.desktop.select_sidebar(.AllGames)
-        if !live.desktop.select_game(id) {
-            let _ = live.desktop.select_sidebar(.Hidden)
-            let _ = live.desktop.select_game(id)
+/// Selects a game even when the search, the filters or the chosen list hide it. False when it is not in
+/// the library; then nothing he had chosen is touched.
+priv fn reveal(mut live: Live, id: i64) -> bool {
+    if live.desktop.select_game(id) { return true }
+    if !live.rows.contains(id) { return false }
+    live.desktop.set_query("")
+    live.facets.active = .None
+    set_picks(mut live, [])
+    let _ = live.desktop.select_sidebar(.AllGames)
+    if live.desktop.select_game(id) { return true }
+    let _ = live.desktop.select_sidebar(.Hidden)
+    live.desktop.select_game(id)
+}
+
+priv const DRAFTS_KEY: str = "editor.drafts"
+priv const KEEP_MS: u64 = 2000
+
+/// Changes to one game that he has not saved, as they are put aside.
+@derive(std.Json)
+priv struct KeptDraft { form: playcaddy.model.GameForm, saved: playcaddy.model.GameForm, pictures: Vec<str> = [] }
+
+/// Puts unsaved changes aside every two seconds: Windows does not wait for an app when it shuts down,
+/// and a power cut does not say it is coming.
+priv fn keep_drafts(mut live: Live, now: u64) {
+    if live.offscreen || (now < live.drawer.keep_at && !live.quit) { return }
+    live.drawer.keep_at = now + KEEP_MS
+    let kept: Vec<KeptDraft> = []
+    if !live.drawer.forget {
+        for d in all_drafts(live) {
+            // What travels to the library is as good as saved; if it is refused, it comes back here.
+            let saved = if d.sent is .Some(s) { s.form.clone() } else { d.saved.clone() }
+            let pictures = [if d.sent is .Some(s) && s.pictures[i] == d.pictures[i].path { "" } else { d.pictures[i].path.clone() } for i in 0..d.pictures.len()]
+            if d.form != saved || pictures.any({ p => !p.is_empty() }) { kept.push(KeptDraft { form: d.form.clone(), saved, pictures }) }
         }
     }
+    let text = std.json.encode(kept)
+    if text == live.drawer.aside { return }
+    live.drawer.aside = text.clone()
+    drawer_ask(mut live, .Keep(text))
+}
+
+/// Brings back what the last window had put aside.
+priv fn restore_drafts(mut live: Live, text: str) {
+    let kept = std.json.decode<Vec<KeptDraft>>(text) ?? []
+    if kept.is_empty() { return }
+    live.drawer.aside = text.clone()
+    for k in kept {
+        let d = playcaddy.renderer.DraftView { form: k.form.clone(), saved: k.saved.clone() }
+        for i in 0..std.num.min(k.pictures.len(), d.pictures.len()) {
+            if k.pictures[i].is_empty() { continue }
+            live.drawer.stamp = live.drawer.stamp % 15 + 1
+            d.pictures[i] = playcaddy.renderer.NewPictureView { path: k.pictures[i].clone(), stamp: live.drawer.stamp }
+        }
+        live.drawer.drafts.insert(k.form.game_id, move d)
+    }
+    let more = match kept.len() { 1 => "", 2 => " y de otro juego", n => " y de otros ${n - 1} juegos" }
+    live.message = "Hay cambios sin guardar de ${kept[0].form.name}$more. Te esperan en el editor, con F3."
 }
 
 priv fn draft_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
     if msg is .Resume(id) {
-        reveal(mut live, id)
-        open_panel(mut live, 1)
-        return
+        if reveal(mut live, id) { return open_panel(mut live, 1) }
+        let _ = live.drawer.drafts.remove(id)
+        return drawer_note(mut live, "Ese juego ya no está en la biblioteca.", true)
     }
     let id = live.state.chrome.drawer.draft.form.game_id
     if id == 0 { return }
-    // Something new to lose, so closing asks again.
-    if !(msg is .Page(_) | .Save) { live.drawer.warned = [] }
+    // Something new to lose, or a save that may be refused, so closing asks again.
+    if !(msg is .Page(_)) { live.drawer.warned = [] }
     match msg {
         .Page(i) if i < 7 => {
             live.state.chrome.drawer.draft.page = i
@@ -296,6 +345,14 @@ priv fn draft_saved(mut live: Live, now: playcaddy.model.GameForm, placed: Vec<(
     }
     if !quiet { drawer_note(mut live, "Guardado.", false) }
     for done in placed { picture_changed(mut live, id, done.0, done.1) }
+    read_again(mut live)
+}
+
+/// The table, the filters and the lounge keep facts of every game that its row does not have.
+priv fn read_again(mut live: Live) {
+    live.state.chrome.posters.asked = false
+    live.facets.asked_at = .None
+    if live.state.chrome.page == .Hub { hub_refresh(mut live) }
 }
 
 priv fn draft_refused(mut live: Live, id: i64, text: str, quiet: bool) {
@@ -314,18 +371,19 @@ priv fn draft_refused(mut live: Live, id: i64, text: str, quiet: bool) {
 
 /// Every copy of the old picture goes, in memory and on the graphics card.
 priv fn picture_changed(mut live: Live, id: i64, role: str, path: str) {
-    let keys: Vec<i64> = [playcaddy.renderer.art_key(.Wide, id)]
+    let keys: Vec<i64> = []
+    if role is "cover" | "background" {
+        // Each size, whichever of the two it was made from: a cover stands in for a missing background.
+        for size in playcaddy.renderer.ART_SIZES { keys.push(playcaddy.renderer.art_key(size, id)) }
+        for slot in [1u64, playcaddy.renderer.LIGHT_SLOT] { keys.push(playcaddy.renderer.art_key(.Wide, playcaddy.renderer.picture_id(id, slot, 0))) }
+    }
     if role == "cover" {
-        for size in [playcaddy.renderer.ArtSize.Cover, playcaddy.renderer.ArtSize.Thumb, playcaddy.renderer.ArtSize.Poster, playcaddy.renderer.ArtSize.Tall, playcaddy.renderer.ArtSize.Icon] {
-            keys.push(playcaddy.renderer.art_key(size, id))
-        }
         if live.rows.lookup(id) is .Some(found) {
             let row = found.clone()
             row.cover_path = path.clone()
             update_row(mut live, row)
         }
     } else if role == "background" {
-        keys.push(playcaddy.renderer.art_key(.Wide, playcaddy.renderer.picture_id(id, 1, 0)))
         live.state.game_backdrops.insert(id, path.clone())
     } else {
         keys.push(playcaddy.renderer.art_key(.Wide, playcaddy.renderer.picture_id(id, 2, 0)))

@@ -1,0 +1,164 @@
+/// What happens between one screen and another: each was built alone, and these are the ways he goes from one to the next.
+namespace playcaddy.gui
+
+priv const CLOSE: ui.engine.HostEvent = ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0u32, a: 0, b: 0, t_ns: 0 }
+
+priv fn only_racing() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = facets_fixture()?
+    dispatch_click(mut live, .Filters, 1)
+    click_row(mut live, "Género")
+    click_row(mut live, "Racing")
+    live
+}
+
+test "a game he asks for by name appears even when the filters leave it out" {
+    let live = only_racing()?
+    assert live.state.nav.item_ids == [3]
+    go(mut live, .Hub)
+    dispatch_click(mut live, .Hub(.Open(1)), 2)
+    assert live.state.nav.selected_id == .Some(1) && live.state.chrome.page == .Library && live.state.chrome.facets.chips.is_empty()
+    // Back from fullscreen on another game.
+    let back = only_racing()?
+    navigate(mut back, .Fullscreen, .Some(2), false, 3)
+    navigate(mut back, .Desktop, .Some(2), false, 4)
+    assert back.state.nav.selected_id == .Some(2)
+    // The editor opens on the draft he goes on with, not on whatever was chosen.
+    let editing = only_racing()?
+    editing.drawer.drafts.insert(2, playcaddy.renderer.DraftView { form: sample_form(2), saved: playcaddy.model.GameForm { game_id: 2 } })
+    dispatch_click(mut editing, .Drawer(.Resume(2)), 5)
+    assert editing.state.nav.selected_id == .Some(2) && editing.state.chrome.drawer.draft.form.game_id == 2
+}
+
+test "a game that is gone takes nothing he had chosen with it" {
+    let live = only_racing()?
+    assert !hub_choose(mut live, 99)
+    assert live.state.nav.item_ids == [3] && live.state.chrome.facets.chips == ["Racing"]
+}
+
+test "F3 on a lounge card edits that game" {
+    let live = hub_fixture()?
+    live.state.chrome.hub.focus = playcaddy.renderer.hub_id("page-0/middle/body/recent/shelf/game-2")
+    key_press(mut live, .F(3), ui.Mods {}, 1)
+    assert live.state.chrome.page == .Library && live.state.nav.selected_id == .Some(2)
+    let loads = [id for work in live.pending if work is .Drawer(.Load(id))]
+    assert loads == [2]
+}
+
+test "the filters open from the search box, and what he types then goes to the filters" {
+    for width in [860.0f32, 1600.0] {
+        let live = facets_fixture()?
+        live.desktop.resize(playcaddy.theme_engine.Viewport { width, height: 900.0 })
+        live.state.last_viewport = playcaddy.theme_engine.Viewport { width, height: 900.0 }
+        key_press(mut live, .Char('f'), ui.Mods { cmd: true }, 1)
+        assert live.desktop.toolbar.search_focused
+        dispatch_click(mut live, .Filters, 2)
+        assert live.state.chrome.filters_open && live.facets.focused && !live.desktop.toolbar.search_focused
+        dispatch_click(mut live, .Facets(.Save), 3)
+        press_keys(mut live, [.Char('r')])
+        assert live.facets.name == "r" && live.desktop.toolbar.query.is_empty()
+    }
+}
+
+test "searching from the lounge goes to the library, and going to the lounge leaves the search" {
+    let live = hub_fixture()?
+    key_press(mut live, .Char('f'), ui.Mods { cmd: true }, 1)
+    assert live.state.chrome.page == .Library && live.desktop.toolbar.search_focused
+    dispatch_click(mut live, .Go(.Hub), 2)
+    press_keys(mut live, [.Char('x')])
+    assert live.state.chrome.page == .Hub && live.desktop.toolbar.query.is_empty()
+}
+
+test "removing the only result of a search empties the screen" {
+    let live = shell_fixture()?
+    live.desktop.set_query("Alpha")
+    project(mut live)
+    assert live.state.games.len() == 1
+    replace_library(mut live, [row.clone() for row in live.rows.values_view() if row.id != 2])
+    assert live.state.games.is_empty() && live.state.nav.item_ids.is_empty()
+}
+
+test "a saved change reaches the table and the filters" {
+    let live = editor_fixture()?
+    facets_ask(mut live, 10)
+    posters_ask(mut live)
+    live.pending.clear()
+    facets_ask(mut live, 20)
+    posters_ask(mut live)
+    assert live.pending.is_empty()
+    drawer_update(mut live, .Saved { now: sample_form(3), placed: [], terms: sample_terms(), quiet: true })
+    facets_ask(mut live, 30)
+    posters_ask(mut live)
+    assert live.pending.len() == 2 && live.pending[0] is .Facets(.Load) && live.pending[1] is .Posters(.Load)
+}
+
+test "a new picture replaces every size of the old one, on every screen" {
+    for role in ["cover", "background"] {
+        let live = shell_fixture()?
+        picture_changed(mut live, 2, role, "new.png")
+        for size in playcaddy.renderer.ART_SIZES { assert live.drawer.stale.contains(playcaddy.renderer.art_key(size, 2)) }
+        assert live.drawer.stale.contains(playcaddy.renderer.art_key(.Wide, playcaddy.renderer.picture_id(2, playcaddy.renderer.LIGHT_SLOT, 0)))
+        assert !live.drawer.stale.contains(playcaddy.renderer.art_key(.Cover, 3))
+    }
+    // The lounge read its list before the change.
+    let hub = hub_fixture()?
+    picture_changed(mut hub, 2, "cover", "new.png")
+    let wants: Vec<ArtWant> = []
+    hub_art(hub, mut wants)
+    let paths = [w.path.clone() for w in wants if w.key == playcaddy.renderer.art_key(.Poster, 2)]
+    assert !paths.is_empty() && paths.all({ p => p == "new.png" })
+}
+
+test "a wall of covers never keeps the open panel's pictures out" {
+    let state = art_fixture()?
+    let art = ArtState {}
+    let wall: Vec<ArtWant> = []
+    for id in 1i64..181 {
+        let key = playcaddy.renderer.art_key(.Sheet, id)
+        wall.push(ArtWant { key, path: "$id.png" })
+        // As many as fit are on the graphics card.
+        if id <= 155 { state.cover_textures.insert(key, ui.ImageId { raw: id.to_u32() }) }
+    }
+    // Nothing more fits, and nothing is asked for in vain.
+    assert next_want(state, mut art, wall, 5).is_none()
+    let panel = playcaddy.renderer.art_key(.Poster, playcaddy.renderer.picture_id(1, 0, 1))
+    let wants: Vec<ArtWant> = [ArtWant { key: panel, path: "new.png" }]
+    wants.append_move(move wall)
+    assert next_want(state, mut art, wants, 6) == .Some(0) && has_room(state, art, panel)
+    // Room is made at the end of the wall, not where he is looking.
+    let victim = oldest_cover(art, art.turn) ?? 0
+    assert victim > playcaddy.renderer.art_key(.Sheet, 150)
+}
+
+test "what he sets on the sofa is still set tomorrow" {
+    let live = sofa()?
+    for setting in [AuraSetting.Motion, .Contrast, .Text] {
+        live.pending.clear()
+        let rows: Vec<(AuraSetting, playcaddy.renderer.AuraRow)> = []
+        for tab in 0u64..4 { for row in setting_rows(live, tab) { if row.0 == setting { rows.push((row.0, row.1.clone())) } } }
+        adjust_aura(mut live, rows.remove(0)?, 1.0)?
+        assert live.pending.len() == 1 && live.pending[0] is .Drawer(.Settings(_))
+    }
+    assert live.settings.saved().reduced_motion && live.settings.saved().high_contrast && live.settings.saved().font_scale > 1.05
+}
+
+test "changing the size of the text does not reorder his table" {
+    let live = table_fixture()?
+    settings_load(mut live, [])
+    dispatch_click(mut live, .Posters(.Sort(.CriticScore)), 1)
+    let order = live.state.nav.item_ids.clone()
+    dispatch_click(mut live, .Drawer(.Put("appearance.font_scale", 110.0)), 2)
+    assert live.desktop.toolbar.sort_by == .CriticScore && live.state.nav.item_ids == order
+    dispatch_click(mut live, .Drawer(.Put("library.default_sort_field", 1.0)), 3)
+    assert live.desktop.toolbar.sort_by == .Playtime
+}
+
+test "a save refused while he closes is a change he can still lose, so it asks again" {
+    let live = editor_fixture()?
+    dispatch_click(mut live, .Drawer(.Text(.Name, "Nova 2")), 1)
+    assert window_input(mut live, CLOSE, 2) && !live.quit
+    dispatch_click(mut live, .Drawer(.Save), 3)
+    assert window_input(mut live, CLOSE, 4) && !live.quit
+    drawer_update(mut live, .SaveFailed { id: 3, text: "No se pudo guardar.", quiet: false })
+    leave_when_ready(mut live, 5)
+    assert !live.quit && live.state.chrome.drawer.note.text.contains("se pierden")
+}
