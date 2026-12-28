@@ -1,0 +1,273 @@
+/// The cascading menu of a game: where its submenus stand, when the pointer opens and keeps them, and the keyboard.
+namespace playcaddy.gui
+
+/// The innermost open menu as it is drawn, or one without lines when the menu is shut.
+priv fn menu_top(live: Live) -> playcaddy.renderer.MenuPane {
+    let m = live.state.chrome.drawer.menu
+    if !m.open || m.panes.is_empty() { return playcaddy.renderer.MenuPane { cursor: playcaddy.renderer.MENU_NONE } }
+    m.panes[m.panes.len() - 1].clone()
+}
+
+priv const MS: u64 = 1_000_000
+
+/// The menu of game 3 with everything read and three plugins on, opened with the mouse at a point.
+priv fn cascade_fixture() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = shell_fixture()?
+    live.drawer.ready = true
+    live.drawer.manifests = [showing("alpha"), showing("beta"), showing("gamma")]
+    let saved = playcaddy.settings.AppSettings { enabled_plugins: ["alpha", "beta", "gamma"], ..live.settings.saved().to_owned() }
+    live.settings = playcaddy.settings.SettingsState.new(saved, live.drawer.manifests, .None)
+    live.drawer.pointed = true
+    live.drawer.x = 90.0
+    live.drawer.y = 90.0
+    live.looks.at = Looked { game: 3, menu: true }
+    dispatch_click(mut live, .Context(3), 1)
+    drawer_update(mut live, .Facts { id: 3, form: .Some(sample_form(3)), terms: sample_terms(), can: MenuCan {} })
+    looks_arrived(mut live, [offers("beta", r#"{"id":"beta.go","label":"Guardar"}"#), offers("gamma", r#"{"id":"gamma.a","label":"Uno"},{"id":"gamma.b","label":"Dos"}"#)])
+    live.pending.clear()
+    live.drawer.menu.window = ui.Size { w: 1600.0, h: 900.0 }
+    live
+}
+
+/// The open menus as if drawn side by side from x = 100, or towards the left, each level with its line.
+priv fn drawn(live: Live, left: bool = false) -> Vec<Option<MenuSpot>> {
+    let out: Vec<Option<MenuSpot>> = []
+    let panes = live.state.chrome.drawer.menu.panes
+    let y: f32 = 100.0
+    for i in 0..panes.len() {
+        if i > 0 { y += 46.0 + panes[i - 1].cursor.to_f32() * 36.0 }
+        let x = if left { 900.0 - i.to_f32() * 264.0 } else { 100.0 + i.to_f32() * 264.0 }
+        let card = ui.Rect { x, y, w: 268.0, h: 60.0 + panes[i].items.len().to_f32() * 36.0 }
+        let rows = [(panes[i].items[n].id.clone(), ui.Rect { x: x + 5.0, y: y + 46.0 + n.to_f32() * 36.0, w: 258.0, h: 36.0 }) for n in 0..panes[i].items.len()]
+        out.push(.Some(MenuSpot { card, rows }))
+    }
+    out
+}
+
+/// One move of the mouse and the turn of the window after it. True when something has to be drawn.
+priv fn aim_at(mut live: Live, x: f32, y: f32, ms: u64, left: bool = false) -> bool {
+    let event = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: (x * 16.0).to_i64().to_i32(), b: (y * 16.0).to_i64().to_i32(), t_ns: 0 }
+    // The scene goes on with the move; the menu takes none.
+    assert !window_input(mut live, event, ms * MS)
+    rest_at(mut live, ms, left)
+}
+
+priv fn rest_at(mut live: Live, ms: u64, left: bool = false) -> bool {
+    let spots = drawn(live, left)
+    let changed = menu_aim(mut live, spots, ms * MS)
+    if changed { menu_view(mut live) }
+    changed
+}
+
+/// The middle of a line of `drawn`.
+priv fn line_y(live: Live, pane: u64, act: MenuAct) -> f32 {
+    let id = act_id(act)
+    if drawn(live)[pane] is .Some(spot) { for row in spot.rows { if row.0 == id { return row.1.y + 18.0 } } }
+    -1.0
+}
+
+priv fn open_panes(live: Live) -> Vec<str> { [p.title.clone() for p in live.state.chrome.drawer.menu.panes[1..]] }
+
+/// Whether a pointer that left its line at (200, 300) is on its way to a submenu from y = 100 to 500 with this near edge.
+priv fn aimed(edge: f32, x: f32, y: f32) -> bool { playcaddy.renderer.in_safe_triangle((x, y), (200.0, 300.0), edge, 88.0, 512.0) }
+
+test "pr13: the safe triangle leads to the near edge at either side" {
+    assert aimed(364.0, 230.0, 320.0) && aimed(364.0, 300.0, 400.0) && aimed(364.0, 364.0, 500.0) && aimed(364.0, 230.0, 280.0)
+    // Straight up or down, back, and past the edge are other ways.
+    assert !aimed(364.0, 200.0, 340.0) && !aimed(364.0, 204.0, 340.0) && !aimed(364.0, 190.0, 300.0) && !aimed(364.0, 370.0, 300.0)
+    assert aimed(36.0, 170.0, 320.0) && aimed(36.0, 100.0, 400.0) && aimed(36.0, 36.0, 500.0)
+    assert !aimed(36.0, 200.0, 340.0) && !aimed(36.0, 196.0, 340.0) && !aimed(36.0, 210.0, 300.0) && !aimed(36.0, 30.0, 300.0)
+}
+
+test "pr13: a submenu stands beside its line, over a sliver of its parent, and covers no other menu" {
+    let window = ui.Size { w: 1280.0, h: 720.0 }
+    let most = ui.Size { w: 300.0, h: 200.0 }
+    let root = ui.Rect { x: 100.0, y: 80.0, w: 268.0, h: 500.0 }
+    let (side, rect) = playcaddy.renderer.flyout_place([root], 240.0, most, window)
+    assert side == .Right && rect == ui.Rect { x: 364.0, y: 240.0, w: 300.0, h: 200.0 }
+    // Near the right edge it goes to the left, with the same overlap.
+    let far = ui.Rect { x: 900.0, ..root }
+    let (turned, left) = playcaddy.renderer.flyout_place([far], 240.0, most, window)
+    assert turned == .Left && left.x + left.w == 904.0 && left.w == 300.0
+    // Whole inside the window, above and below.
+    assert playcaddy.renderer.flyout_place([root], 700.0, most, window).1.y == 512.0
+    assert playcaddy.renderer.flyout_place([root], -40.0, most, window).1.y == 8.0
+    // The third goes on the way of the second, never back over the first.
+    let third = playcaddy.renderer.flyout_place([far, left], 240.0, most, window)
+    assert third.0 == .Left && third.1.x + third.1.w == left.x + 4.0
+    // A little less room makes it narrower; much less, and it takes its parent's place at the parent's width.
+    let tight = ui.Size { w: 660.0, h: 720.0 }
+    let (_, less) = playcaddy.renderer.flyout_place([root], 240.0, most, tight)
+    assert less.x == 364.0 && less.w == 288.0
+    let narrow = ui.Size { w: 520.0, h: 720.0 }
+    let (inside, over) = playcaddy.renderer.flyout_place([root], 240.0, most, narrow)
+    assert inside == .Inside && over.x == root.x && over.y == root.y && over.w == root.w && !playcaddy.renderer.flyout_fits([root], narrow)
+    // One that is on screen keeps its side when it comes to need more.
+    let kept = playcaddy.renderer.flyout_place([root], 240.0, ui.Size { w: 400.0, h: 200.0 }, tight, .Some(.Right))
+    assert kept.0 == .Right && kept.1.x == 364.0
+}
+
+test "pr13: resting on a line opens its submenu, a click or Right opens it at once" {
+    let live = cascade_fixture()?
+    let y = line_y(live, 0, .Into(.Plugins))
+    assert aim_at(mut live, 150.0, y, 1000) && open_panes(live).is_empty()
+    // Moving along the same line, and waiting, ask for no frame.
+    assert !aim_at(mut live, 180.0, y, 1040) && !rest_at(mut live, 1089)
+    assert rest_at(mut live, 1090) && open_panes(live) == ["Plugins"]
+    // The line stays lit behind it, and nothing in the submenu is yet.
+    assert live.state.chrome.drawer.menu.panes[0].items[live.state.chrome.drawer.menu.panes[0].cursor].label == "Plugins" && menu_top(live).cursor == playcaddy.renderer.MENU_NONE
+    live.state.frame.dirty = false
+    for ms in 1091u64..1100 { assert !rest_at(mut live, ms) }
+    assert !live.state.frame.should_present()
+    let click = cascade_fixture()?
+    dispatch_click(mut click, .Drawer(.MenuPress(0, "into-plugins")), 1)
+    assert open_panes(click) == ["Plugins"]
+    let keys = cascade_fixture()?
+    let _ = aim_at(mut keys, 150.0, y, 1000)
+    keys.drawer.pointed = false
+    key_press(mut keys, .Right, ui.Mods {}, 1001)
+    assert open_panes(keys) == ["Plugins"] && menu_top(keys).cursor == 0
+    // Into one that the pointer had opened, too.
+    live.drawer.pointed = false
+    key_press(mut live, .Right, ui.Mods {}, 1100)
+    assert open_panes(live) == ["Plugins"] && menu_top(live).cursor == 0
+}
+
+test "pr13: the question before removing a game never opens by itself nor with Right" {
+    let live = cascade_fixture()?
+    let y = line_y(live, 0, .Into(.Remove))
+    for ms in [1000u64, 1100, 1400, 9000] {
+        let _ = aim_at(mut live, 150.0 + (ms / 100).to_f32() * 0.1, y, ms)
+        assert open_panes(live).is_empty()
+    }
+    assert menu_step(live).lit == .Some(.Into(.Remove))
+    live.drawer.pointed = false
+    key_press(mut live, .Right, ui.Mods {}, 9001)
+    assert open_panes(live).is_empty()
+    key_press(mut live, .Enter, ui.Mods {}, 9002)
+    assert open_panes(live) == ["Eliminar de la biblioteca"] && live.pending.is_empty()
+    // The safe answer is the lit one.
+    key_press(mut live, .Enter, ui.Mods {}, 9003)
+    assert open_panes(live).is_empty() && live.pending.is_empty() && live.desktop.overlay.is_some()
+    dispatch_click(mut live, .Drawer(.MenuPress(0, "into-remove")), 9004)
+    assert open_panes(live) == ["Eliminar de la biblioteca"]
+}
+
+test "pr13: on the way to the submenu other lines take nothing, stopping or turning away does" {
+    for left in [false, true] {
+        let live = cascade_fixture()?
+        let way: f32 = if left { -1.0 } else { 1.0 }
+        let from: f32 = if left { 1100.0 } else { 160.0 }
+        let y = line_y(live, 0, .Into(.Status))
+        let _ = aim_at(mut live, from, y, 1000, left)
+        assert rest_at(mut live, 1090, left) && open_panes(live) == ["Estado"]
+        // The next line opens a submenu of its own, and he crosses it slowly.
+        for step in 1u64..12 {
+            let i = step.to_f32()
+            assert !aim_at(mut live, from + way * i * 9.0, y + i * 2.8, 1090 + step * 50, left) && open_panes(live) == ["Estado"]
+        }
+        assert menu_step(live).lit.is_none() && live.drawer.menu.steps[0].lit == .Some(.Into(.Status))
+        // He stops there.
+        assert !rest_at(mut live, 1640 + 220, left)
+        assert rest_at(mut live, 1640 + 221, left) && open_panes(live) == ["Tu nota"]
+        // Straight down is not on the way: at once.
+        let _ = aim_at(mut live, from, line_y(live, 0, .Into(.Score)), 2000, left)
+        assert aim_at(mut live, from, line_y(live, 0, .Into(.Categories)), 2010, left) && open_panes(live).is_empty()
+        assert menu_step(live).lit == .Some(.Into(.Categories))
+        assert rest_at(mut live, 2100, left) && open_panes(live) == ["Categorías"]
+        // Outside the menus nothing changes.
+        assert !aim_at(mut live, 5.0, 5.0, 2110, left) && !rest_at(mut live, 9000, left) && open_panes(live) == ["Categorías"]
+    }
+}
+
+test "pr13: three levels open one from another, and Escape or Left close one at a time" {
+    let live = cascade_fixture()?
+    let _ = aim_at(mut live, 150.0, line_y(live, 0, .Into(.Plugins)), 1000)
+    let _ = rest_at(mut live, 1090)
+    let _ = aim_at(mut live, 420.0, line_y(live, 1, .Offers("gamma")), 1200)
+    assert rest_at(mut live, 1290) && open_panes(live) == ["Plugins", "gamma"]
+    assert [i.label.clone() for i in menu_top(live).items] == ["Uno", "Dos"]
+    // Every line of every menu has a name of its own.
+    for pane in live.state.chrome.drawer.menu.panes { for i in 0..pane.items.len() { assert pane.items.find_index({ o => o.id == pane.items[i].id }) == .Some(i) } }
+    live.drawer.pointed = false
+    key_press(mut live, .Down, ui.Mods {}, 2000)
+    key_press(mut live, .Down, ui.Mods {}, 2001)
+    assert menu_step(live).lit == .Some(.Plugin { plugin: "gamma", action: "gamma.b" })
+    key_press(mut live, .Escape, ui.Mods {}, 2002)
+    assert open_panes(live) == ["Plugins"] && menu_step(live).lit == .Some(.Offers("gamma"))
+    key_press(mut live, .Right, ui.Mods {}, 2003)
+    assert open_panes(live).len() == 2 && menu_top(live).cursor == 0
+    key_press(mut live, .Left, ui.Mods {}, 2004)
+    key_press(mut live, .Left, ui.Mods {}, 2005)
+    assert open_panes(live).is_empty() && menu_step(live).lit == .Some(.Into(.Plugins))
+    // In the root Left does nothing and Escape closes the menu.
+    key_press(mut live, .Left, ui.Mods {}, 2006)
+    assert live.state.chrome.drawer.menu.open
+    key_press(mut live, .Escape, ui.Mods {}, 2007)
+    assert !live.state.chrome.drawer.menu.open && live.desktop.overlay.is_none()
+}
+
+test "pr13: a plugin that answers late moves neither the root, nor what is lit, nor what a click does" {
+    let live = cascade_fixture()?
+    let _ = aim_at(mut live, 150.0, line_y(live, 0, .Into(.Plugins)), 1000)
+    let _ = rest_at(mut live, 1090)
+    let spots = drawn(live)
+    assert menu_settle(mut live, spots)
+    let _ = menu_settle(mut live, spots)
+    let _ = aim_at(mut live, 420.0, line_y(live, 1, .Offers("gamma")), 1200)
+    let _ = rest_at(mut live, 1290)
+    let lit = live.drawer.menu.steps[1].lit.clone()
+    let at = live.state.chrome.drawer.menu.panes[1].cursor
+    looks_arrived(mut live, [offers("alpha", r#"{"id":"alpha.go","label":"Tarde"}"#)])
+    let menu = live.state.chrome.drawer.menu
+    assert [i.id.clone() for i in menu.panes[1].items] == ["plugin:beta/beta.go", "offers:gamma", "plugin:alpha/alpha.go"]
+    assert menu.panes[1].cursor == at && live.drawer.menu.steps[1].lit == lit && open_panes(live) == ["Plugins", "gamma"]
+    let .Some(root) = menu.panes[0].hold else { fail NotFound {} }
+    let .Some(first) = spots.get_view(0) else { fail NotFound {} }
+    assert first is .Some(spot) && root.rect == spot.card && (menu.x, menu.y) == (90.0, 90.0)
+    // The actions of the open plugin come back in another order: the click does what its line said.
+    looks_arrived(mut live, [offers("gamma", r#"{"id":"gamma.b","label":"Dos"},{"id":"gamma.a","label":"Uno"}"#)])
+    live.pending.clear()
+    dispatch_click(mut live, .Drawer(.MenuPress(2, "plugin:gamma/gamma.a")), 1300)
+    assert live.pending.len() == 1 && live.pending[0] is .Invoke { plugin: "gamma", action: "gamma.a", game: .Some(3) }
+    // What is gone does nothing.
+    let gone = cascade_fixture()?
+    dispatch_click(mut gone, .Drawer(.MenuPress(1, "plugin:beta/beta.go")), 1)
+    dispatch_click(mut gone, .Drawer(.MenuPress(0, "folder")), 1)
+    assert gone.pending.is_empty() && open_panes(gone).is_empty()
+}
+
+@tag("gui_native")
+test "pr13: the menus drawn in a window stand where their lines are, and the root never moves" {
+    for (width, side) in [(1600.0f32, playcaddy.renderer.FlySide.Right), (420.0, .Inside)] {
+        let live = cascade_fixture()?
+        live.drawer.menu.window = ui.Size { w: 0.0, h: 0.0 }
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width, height: 900.0 })
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, width, 900.0)
+        let fake = ui.FakeShell {}
+        let root = playcaddy.renderer.menu_card_id(0)
+        let before: Option<ui.Rect> = .None
+        for path in ["", "into-plugins", "offers:gamma"] {
+            let depth = live.drawer.menu.steps.len() - 1
+            if !path.is_empty() { dispatch_click(mut live, .Drawer(.MenuPress(depth, path.clone())), 1) }
+            for _ in 0..3 {
+                menu_tick(mut live, scene, MS)
+                scene.invalidate()
+                let _ = scene.step_with(live, mut fake, ui.OutlineText { advance: 8.5 }, draw_live)
+            }
+            if before.is_none() { before = scene.rect_of(root) }
+            assert before.is_some()
+            if path.is_empty() { continue }
+            let pane = live.drawer.menu.steps.len() - 1
+            let .Some(card) = scene.rect_of(playcaddy.renderer.menu_card_id(pane)) else { fail NotFound {} }
+            if side == .Inside {
+                assert scene.rect_of(playcaddy.renderer.menu_card_id(pane - 1)).is_none() && before is .Some(r) && card.x == r.x && card.w == r.w
+                continue
+            }
+            assert scene.rect_of(root) == before
+            let .Some(parent) = scene.rect_of(playcaddy.renderer.menu_card_id(pane - 1)) else { fail NotFound {} }
+            let .Some(line) = scene.rect_of(playcaddy.renderer.menu_row_id(pane - 1, path)) else { fail NotFound {} }
+            assert card.x == parent.x + parent.w - 4.0 && card.y == std.f32.min(line.y, 892.0 - card.h)
+        }
+    }
+}
