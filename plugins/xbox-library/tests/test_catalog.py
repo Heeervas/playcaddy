@@ -4,13 +4,13 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from catalog import MAX_XML, history, local_game, manifest_games, merge, registry_game
-from rpc import Fault, Rejected
+from catalog import MAX_XML, history, local_game, manifest_games, one_per_family, registry_game
+from rpc import Rejected
 from windows import scan
-from worker import XboxLibrary, ui
+from worker import SAID, XboxLibrary
 
 FAMILY = 'Studio.Sky_123456789abcd'
 PRODUCT = '9N0123456789'
@@ -50,10 +50,7 @@ class Catalog(unittest.TestCase):
         games, errors = scan(lambda: [row], lambda: [package])
         self.assertEqual((len(games), errors), (1, 0))
         self.assertEqual(games[0]['name'], 'Registry Sky')
-        merged = merge([], games, history(WEB))
-        self.assertEqual([g['store_id'] for g in merged], [FAMILY + '!Game'])
-        self.assertEqual(merged[0]['product_id'], PRODUCT)
-        self.assertEqual(merged[0]['launch']['program'], 'explorer.exe')
+        self.assertEqual(games[0]['store_id'], FAMILY + '!Game')
 
     def test_unreadable_subkeys_do_not_hide_later_case_variant_package(self):
         reg = MagicMock()
@@ -117,91 +114,136 @@ class Catalog(unittest.TestCase):
         self.assertEqual(history({'titles': data}), [{'store': 'xbox-library', 'store_id': 'title:255',
                                                       'title_id': '255', 'family': FAMILY, 'name': 'Sky'}])
 
-    def test_identity_survives_web_then_local_and_duplicate_history(self):
-        web = history(WEB)
-        local = registry_game(REG)
-        games = merge(web, [local], web * 2)
-        self.assertEqual(len(games), 1)
-        self.assertEqual(games[0]['store_id'], 'title:255')
-        self.assertTrue(games[0]['installed'])
-        self.assertEqual(games[0]['launch'], local['launch'])
-        self.assertEqual(merge([], [local], web)[0]['store_id'], local['store_id'])
+    def test_every_app_and_source_of_a_family_is_one_game(self):
+        two = [local_game('Sky', FAMILY.upper(), app) for app in ('One', 'Two')]
+        games = one_per_family([*two, *history(WEB)])
+        self.assertEqual(list(games.values()), [{'store_game_id': FAMILY.upper(), 'name': 'Sky', 'is_installed': True}])
+        title_only = registry_game({'TitleId': 255, 'DisplayName': 'Sky'})
+        self.assertEqual(one_per_family([title_only]), {})
 
-    def test_same_family_multiple_app_ids_do_not_collapse(self):
-        a, b = [local_game('Sky', FAMILY, app) for app in ('One', 'Two')]
-        self.assertEqual(merge([], [a, b], []), [a, b])
-        self.assertEqual(len(merge(history(WEB), [a, b], [])), 2)
+
+class App:
+    """The app with the messages of plugin-v1.md."""
+
+    def __init__(self, games=(), refused=(), web=None):
+        self.games = [{'id': i + 1, 'is_installed': installed, 'sources': [
+            {'game_id': i + 1, 'plugin_id': plugin, 'store_game_id': store_id}]}
+            for i, (plugin, store_id, installed) in enumerate(games)]
+        self.refused = refused
+        self.web = web
+        self.kv = {}
+        self.calls = []
+
+    def __call__(self, method, params):
+        self.calls.append((method, params))
+        if method in self.refused:
+            raise Rejected()
+        if method == 'games.query':
+            rows = [row for row in self.games if row['id'] > params['after_id']]
+            return {'games': rows[:1], 'has_more': len(rows) > 1}
+        if method == 'auth.request':
+            if self.web is None:
+                raise Rejected()
+            return {'ok': True, 'handle': 'word'}
+        if method == 'http.request':
+            assert params['auth_handle'] == 'word'
+            return self.web
+        if method == 'kv.get':
+            return {'value': self.kv.get(params['key'])}
+        if method == 'kv.set':
+            self.kv[params['key']] = params['value']
+        return {'ok': True, 'accepted': True}
+
+    def proposed(self):
+        return [row for method, params in self.calls if method == 'games.propose' for row in params['games']]
+
+
+def work(**more):
+    return {'job_id': 4, 'request_id': 'job-4', 'now_s': 1798452000, 'generated_at': '2026-12-28T10:00:00Z', **more}
+
+
+PRESS = work(kind='action.invoke', action_id='xbox-library.sync')
 
 
 class Sync(unittest.TestCase):
-    def test_web_only_or_degraded_keeps_previous_install_and_omits_launch(self):
-        previous = registry_game(REG)
-        for local in (False, True):
-            scanner = Mock(return_value=([], 1))
-            call = Mock(side_effect=[{'status_code': 200, 'body': list(json.dumps(WEB).encode())},
-                                     {'games': [previous]}, {'ok': True}])
-            result = XboxLibrary(scanner).sync({'local': local, 'history': 'titlehub'}, call)
-            self.assertEqual(result['local_errors'], int(local))
-            self.assertEqual(scanner.called, local)
-            row = call.call_args.args[1]['games'][0]
-            self.assertEqual(row['store_id'], previous['store_id'])
-            self.assertTrue(row['installed'])
-            self.assertNotIn('launch', row)
+    def test_the_real_inventory_becomes_what_the_app_reads(self):
+        """A row as scan() gives it, without a product, about a game imported from Playnite."""
+        tmp = self.enterContext(tempfile.TemporaryDirectory(dir=Path(__file__).parent))
+        (Path(tmp) / 'AppxManifest.xml').write_bytes(XML)
+        package = SimpleNamespace(installed_path=tmp, display_name='Sky', id=SimpleNamespace(family_name=FAMILY))
+        plugin = XboxLibrary(lambda: scan(lambda: [REG], lambda: [package]))
+        app = App([('steam-library', '1', True), ('xbox-library', FAMILY.lower(), False)])
+        self.assertTrue(plugin.handle('action.invoke', PRESS, app)['ok'])
+        self.assertEqual(app.proposed(), [{'store_game_id': FAMILY, 'is_installed': True, 'install_directory': tmp}])
+        app = App()
+        plugin.handle('library.sync', work(), app)
+        self.assertEqual(app.proposed()[0]['name'], 'Sky')
 
-    def test_http_failure_preserves_local_and_writes_are_content_keyed(self):
-        keys = []
-        for response, name, reason in [(Rejected(), 'Sky', 'unavailable'),
-                                       ({'status_code': 403}, 'Sky', 'auth_required'),
-                                       ({'status_code': 200, 'body': 'bad json'}, 'Other', 'unavailable')]:
-            call = Mock(side_effect=[response, {'games': []}, {'ok': True}])
-            plugin = XboxLibrary(lambda: ([registry_game(REG | {'DisplayName': name})], 0))
-            result = plugin.handle('action.invoke', {'action': 'xbox-library.sync', 'history': 'xbl.io'}, call)
-            self.assertEqual(result['history'], reason)
-            patch = call.call_args.args[1]
-            self.assertTrue(patch['games'][0]['installed'])
-            keys.append(patch['idempotency_key'])
-        self.assertEqual(keys[0], keys[1])
-        self.assertNotEqual(keys[1], keys[2])
+    def test_a_new_game_without_a_real_name_is_not_added(self):
+        app = App()
+        plugin = XboxLibrary(lambda: ([local_game('', FAMILY, 'Game')], 0))
+        self.assertTrue(plugin.handle('library.sync', work(), app)['ok'])
+        self.assertEqual(app.proposed(), [])
 
-    def test_http_status_survives_history_and_catalog_failures(self):
-        plugin = XboxLibrary(lambda: ([registry_game(REG)], 0))
-        for status, reason in [(429, 'rate_limited'), (503, 'server_error'), (401, 'auth_required'),
-                               (403, 'auth_required'), (404, 'http_error'), (None, 'unavailable')]:
-            response = {'status_code': status}
-            with self.subTest(status=status, method='sync'):
-                call = Mock(side_effect=[response, {'games': []}, {'ok': True}, {}])
-                report = plugin.sync({'history': 'titlehub', 'job_id': 3}, call)
-                self.assertEqual((report['history'], report['proposed']), (reason, 1))
-                self.assertEqual(call.call_args.args[1]['status'], 'partial')
-            with self.subTest(status=status, method='metadata.resolve'):
-                with self.assertRaisesRegex(Fault, reason) as error:
-                    plugin.handle('metadata.resolve', {'product_id': PRODUCT}, Mock(return_value=response))
-                self.assertEqual(error.exception.code, -32001)
+    def test_the_account_adds_games_and_never_says_not_installed(self):
+        app = App(web={'status_code': 200, 'body': json.dumps(WEB)})
+        plugin = XboxLibrary(lambda: ([], 0))
+        self.assertTrue(plugin.handle('library.sync', work(), app)['ok'])
+        self.assertEqual(app.proposed(), [{'store_game_id': FAMILY, 'name': 'Sky'}])
+        self.assertTrue(app.kv['last']['account'])
 
-    def test_failed_inventory_never_proposes_empty_replacement(self):
-        call = Mock()
-        report = XboxLibrary(lambda: ([], 1)).sync({}, call)
-        call.assert_not_called()
-        self.assertEqual(report['proposed'], 0)
-        self.assertEqual(report['local_errors'], 1)
+    def test_failures_are_said_and_keep_what_was_found(self):
+        local = [local_game('Sky', FAMILY, 'Game')]
+        for scanned, app, code in [
+                (([], 1), App(), 'not_read'),
+                (([], 0), App(), 'nothing_found'),
+                ((local, 0), App(web={'status_code': 429, 'body': ''}), 'history_failed'),
+                ((local, 0), App(web={'status_code': 200, 'body': 'bad json'}), 'history_failed'),
+                ((local, 0), App(refused=['games.query']), 'library_unavailable'),
+                ((local, 0), App(refused=['games.propose']), 'not_saved')]:
+            with self.subTest(code=code):
+                result = XboxLibrary(lambda: scanned).handle('action.invoke', PRESS, app)
+                self.assertEqual((result['ok'], result['error']), (False, SAID[code]))
+                if code == 'history_failed':
+                    self.assertEqual(len(app.proposed()), 1)
 
-    def test_broker_must_acknowledge_proposal(self):
-        call = Mock(side_effect=[{'games': []}, {'ok': False}])
-        with self.assertRaisesRegex(Fault, 'not acknowledged'):
-            XboxLibrary(lambda: ([registry_game(REG)], 0)).sync({}, call)
+    def test_a_background_sync_with_nothing_to_find_is_no_failure(self):
+        self.assertTrue(XboxLibrary(lambda: ([], 0)).handle('library.sync', work(), App())['ok'])
 
-    def test_rejects_bad_options_before_broker_or_scan(self):
-        scan, call = Mock(), Mock()
-        for method, params in [('metadata.resolve', {'product_id': PRODUCT + '&extra=x'}),
-                               ('library.sync', {'history': 'http://example.org'}),
-                               ('job.run', {'job_id': 2**63}),
-                               ('job.run', {'local': 'false'}), ('action.invoke', {'action': 'exec'})]:
-            with self.assertRaises(Fault):
-                XboxLibrary(scan).handle(method, params, call)
-        call.assert_not_called()
-        scan.assert_not_called()
+    def test_many_games_go_in_batches_the_app_accepts(self):
+        rows = [local_game('Sky', f'Studio.Sky{i}_123456789abcd', 'Game') for i in range(120)]
+        app = App()
+        XboxLibrary(lambda: (rows, 0)).handle('library.sync', work(), app)
+        sizes = [len(params['games']) for method, params in app.calls if method == 'games.propose']
+        keys = {params['idempotency_key'] for method, params in app.calls if method == 'games.propose'}
+        self.assertEqual((sizes, len(keys)), ([50, 50, 20], 3))
 
-    def test_badges_and_actions_scoped_to_store(self):
-        for slot, component in [('game.badges', 'badges'), ('game.context_actions', 'actions')]:
-            self.assertIsNone(ui({'slot': slot, 'store': 'other'}))
-            self.assertEqual(ui({'slot': slot, 'store': 'xbox-library'})['component'], component)
+    def test_unknown_actions_and_sign_in(self):
+        plugin = XboxLibrary(lambda: ([], 0))
+        for action, code in [('exec', 'unknown_action'), ('xbox-library.sign-in', 'sign_in_failed')]:
+            result = plugin.handle('action.invoke', work(action_id=action), App())
+            self.assertEqual(result['error'], SAID[code])
+
+
+class Ui(unittest.TestCase):
+    def ask(self, slot, app=None, **about):
+        return XboxLibrary().handle('ui.resolve', {'slot': slot, 'now_s': 1, **about}, app or App())
+
+    def test_only_games_of_this_store_get_a_badge_and_the_button(self):
+        def about(plugin):
+            source = {'game_id': 7, 'plugin_id': plugin, 'store_game_id': FAMILY}
+            return {'game_id': 7, 'game': {'id': 7, 'sources': [source]}}
+
+        self.assertEqual(self.ask('game.badges', **about('xbox-library'))['payload'],
+                         {'badges': [{'label': 'Xbox', 'tone': 'muted'}]})
+        action = self.ask('game.context_actions', **about('xbox-library'))['payload']['actions'][0]
+        self.assertEqual(action['id'], 'xbox-library.sync')
+        for slot in ('game.badges', 'game.context_actions'):
+            self.assertIsNone(self.ask(slot, **about('steam-library')))
+            self.assertIsNone(self.ask(slot, game_id=7))
+
+    def test_settings_say_account_last_sync_and_how_many(self):
+        app = App([('xbox-library', FAMILY, True), ('xbox-library', 'Other_123456789abcd', False), ('steam-library', '1', True)])
+        app.kv['last'] = {'at': '2026-12-28T10:00:00Z', 'account': False}
+        values = [row['value'] for row in self.ask('settings.xbox-library', app)['payload']['rows']]
+        self.assertEqual(values, ['Sin conectar', '28/12/2026', '2', '1'])
