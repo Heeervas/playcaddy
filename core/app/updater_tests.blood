@@ -1,0 +1,231 @@
+namespace playcaddy.app
+
+// SHA-256 of the three bytes abc, independent of the production verifier.
+priv const ABC_HASH: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+priv const RELEASE_ROOT: str = "https://github.com/Heeervas/playcaddy/releases/download"
+
+priv fn release_json(tag: str = "v0.2.0", prerelease: bool = false, digest: str = "default") -> str {
+    let url = "$RELEASE_ROOT/$tag"
+    let hash = if digest == "default" { std.json.encode("sha256:$ABC_HASH") } else if digest.is_empty() { "null" } else { std.json.encode(digest) }
+    """
+        {"id":99,"tag_name":"$tag","prerelease":$prerelease,"draft":false,"published_at":"2026-12-01T12:00:00Z",
+         "body":"Release notes","author":{"login":"publisher"},"assets":[
+           {"name":"SHA256SUMS.txt","browser_download_url":"$url/SHA256SUMS.txt","size":79},
+           {"id":12,"name":"PlayCaddy.exe","size":3,"digest":$hash,"browser_download_url":"$url/PlayCaddy.exe"}]}
+        """
+}
+
+test "updater compares semantic precedence and nightly dates, not hash order" {
+    assert compare_versions("0.1.9", "v0.2.0")? == .Less
+    assert compare_versions("0.10.0", "0.2.0")? == .Greater
+    assert compare_versions("0.2.0-rc.2", "0.2.0-rc.10")? == .Less
+    assert compare_versions("0.2.0+build", "0.2.0")? == .Equal
+    assert compare_versions("main-20261201-fffffff", "main-2026-12-02-abcdef0")? == .Less
+    assert compare_versions("main-20261201-fffffff", "main-20261201-aaaaaaa")? == .Equal
+    for bad in ["main-20260230-1234567", "main-20261201-zzzzzzz", "main-2026120é-abcdef0"] {
+        assert (try compare_versions(bad, "main-20261201-abc1234")).is_err()
+    }
+    assert (try compare_versions("1.0", "1.0.0")).is_err()
+}
+
+test "updater selects published GitHub releases by channel and version" {
+    let stable = release_json()
+    let nightly = release_json("main-20261203-abcdef1", true)
+    let draft = release_json("v9.0.0").replace("false,\"published_at\"", "true,\"published_at\"")
+    let rows = "[$draft,${release_json("v0.1.9")},$nightly,$stable,${release_json("main-20261201-fffffff", true)}]"
+    let release = parse_github_release_json(rows, .Stable)?
+    assert release.tag == "v0.2.0" && release.version == "0.2.0" && release.channel == .Stable
+    assert release.asset_name == "PlayCaddy.exe" && release.byte_size == 3 && release.sha256 == ABC_HASH
+    assert release.notes == "Release notes" && release.published_at == "2026-12-01T12:00:00Z"
+    assert release.download_url == "$RELEASE_ROOT/v0.2.0/PlayCaddy.exe"
+    let build = parse_github_release_json(rows, .Main)?
+    assert build.version == "main-20261203-abcdef1" && build.channel == .Main
+    assert (try parse_github_release_json(stable, .Main)).is_err()
+    assert (try parse_github_release_json(nightly, .Stable)).is_err()
+    assert (try parse_github_release_json(release_json("v1.0.0-rc.1"), .Stable)).is_err()
+    assert (try parse_github_release_json("{}", .Stable)).is_err()
+}
+
+test "updater rejects missing, ambiguous, empty or oversized release binaries" {
+    let json = release_json()
+    for invalid in [json.replace("PlayCaddy.exe", "PlayCaddy.zip"), json.replace("SHA256SUMS.txt", "setup.exe"),
+        json.replace("\"size\":3", "\"size\":0"), json.replace("\"size\":3", "\"size\":67108865")] {
+        assert (try parse_github_release_json(invalid, .Stable)).is_err()
+    }
+    let largest = json.replace("\"size\":3", "\"size\":67108864")
+    assert parse_github_release_json(largest, .Stable)?.byte_size == 67_108_864
+}
+
+test "updater requires an exact checksum entry and never downgrades a malformed digest" {
+    let json = release_json("v0.2.0", false, "")
+    let sums = "$ABC_HASH *PlayCaddy.exe\r\n"
+    assert (try parse_github_release_json(json, .Stable)) is .Err(.ChecksumsRequired(_))
+    assert parse_github_release_json(json, .Stable, sums)?.sha256 == ABC_HASH
+    for bad in ["$ABC_HASH  Other.exe", "$ABC_HASH  PlayCaddy.exe.bak", "$sums$sums", "abc  PlayCaddy.exe"] {
+        assert (try parse_github_release_json(json, .Stable, bad)).is_err()
+    }
+    for hash in ["sha256:abc", "sha256:${ABC_HASH}0", "sha256:z${ABC_HASH[1..]}", "sha1:$ABC_HASH"] {
+        assert (try parse_github_release_json(release_json("v0.2.0", false, hash), .Stable, sums)).is_err()
+    }
+}
+
+test "updater rejects insecure hosts and paths on assets, checksums and redirects" {
+    let json = release_json()
+    for root in ["http://github.com/Heeervas/playcaddy", "file:///updates", "https://example.org", "https://github.com@evil.example",
+        "https://github.com/Heeervas/playcaddy-fork", "https://objects.githubusercontent.com.example.org", "https://github.com/Heeervas/playcaddy/../other",
+        "https://github.com/Heeervas/playcaddy/%2e%2e/other", "https://objects.githubusercontent.com/abc\\file"] {
+        assert !update_url("$root/PlayCaddy.exe")
+        assert (try parse_github_release_json(json.replace(RELEASE_ROOT, root), .Stable)).is_err()
+    }
+    let bad_sums = release_json("v0.2.0", false, "").replace("$RELEASE_ROOT/v0.2.0/SHA", "https://example.org/SHA")
+    assert (try parse_github_release_json(bad_sums, .Stable)) is .Err(.Failed(_))
+    provide { ReleaseServer } {
+        let get = start_download(parse_github_release_json(json, .Stable)?)?
+        assert (try poll_transfer(mut get.transfer)) is .Err(.Failed("untrusted update URL"))
+    }
+}
+
+priv layer ReleaseServer: PluginWeb {
+    fn ask(request: WebRequest) -> u64 {
+        assert request.method == "GET" && request.headers.is_empty() && request.query.is_empty()
+        match request.url {
+            "https://api.github.com/repos/Heeervas/playcaddy/releases?per_page=30" => 1,
+            "https://github.com/Heeervas/playcaddy/releases/download/main-20261202-abcdef0/SHA256SUMS.txt" => 2,
+            "https://github.com/Heeervas/playcaddy/releases/download/main-20261202-abcdef0/PlayCaddy.exe" => {
+                assert request.max_bytes == 3
+                3
+            },
+            "https://objects.githubusercontent.com/releases/asset?sig=a%2Fb" => 4,
+            "https://github.com/Heeervas/playcaddy/releases/download/v0.2.0/PlayCaddy.exe" => 5,
+            _ => { assert false },
+        }
+    }
+    fn answer(ticket: u64) -> Option<WebReply> {
+        .Some(match ticket {
+            1 => page(200, [], "[${release_json("main-20261202-abcdef0", true, "")}]"),
+            2 => page(200, [], "$ABC_HASH  PlayCaddy.exe\n"),
+            3 => page(302, [("location", "https://objects.githubusercontent.com/releases/asset?sig=a%2Fb")], ""),
+            4 => page(200, [], "abc"),
+            5 => page(302, [("location", "https://example.org/update")], ""),
+            _ => .NoAnswer,
+        })
+    }
+    fn forget(_ticket: u64) {}
+}
+
+test "updater checks main through the web queue and follows an allowed redirect after obtaining checksums" {
+    provide { ReleaseServer } {
+        let check = start_check(.Main)
+        assert check_release(mut check)?.is_none()
+        let .Some(release) = check_release(mut check)? else { assert false }
+        assert release.sha256 == ABC_HASH && release.channel == .Main
+        let get = start_download(release)?
+        assert poll_transfer(mut get.transfer)?.is_none()
+        assert poll_transfer(mut get.transfer)? == .Some([97, 98, 99])
+    }
+}
+
+test "updater settings round trip SQLite JSON values with a stable default" {
+    assert update_preferences([]).channel == .Stable
+    assert update_preferences([("updater.channel", "main")]).channel == .Stable
+    for channel in [UpdateChannel.Main, UpdateChannel.Stable] {
+        let rows = update_rows(.Channel(channel))
+        assert rows[0].0 == "updater.channel" && rows[0].1 == (if channel == .Main { "\"main\"" } else { "\"stable\"" })
+        rows.append_move(update_rows(.Skip("0.2.0")))
+        let prefs = update_preferences(rows)
+        assert prefs.channel == channel && prefs.last_checked_at.is_empty() && prefs.skipped_version == "0.2.0"
+    }
+}
+
+test "updater offers only newer unskipped builds for the selected channel" {
+    let release = parse_github_release_json(release_json(), .Stable)?
+    let prefs = UpdatePreferences { skipped_version: "0.2.0" }
+    assert update_decision("0.1.9", prefs, release) is .Skipped("0.2.0")
+    assert update_decision("0.2.0", prefs, release) is .UpToDate("0.2.0")
+    assert update_decision("0.3.0", prefs, release) is .UpToDate("0.3.0")
+    assert update_decision("0.1.9", UpdatePreferences { channel: .Main }, release) is .Error(_)
+    let nightly = parse_github_release_json(release_json("main-20261202-abcdef0", true), .Main)?
+    assert update_decision("0.1.9", UpdatePreferences { channel: .Main }, nightly) is .Available { .. }
+    assert update_decision("0.1.9", prefs, parse_github_release_json(release_json("v0.2.1"), .Stable)?) is .Available { .. }
+}
+
+priv fn recover_fixture(mut fs: std.r#test.MemFs) -> StagedUpdate fails { UpdateError, std.sys.IoError } {
+    let snapshot = fs.clone()
+    recover_pending("app", { path, limit =>
+        let .Ok(bytes) = (try snapshot.read(path)) else { return .Err(std.sys.io(.NotFound, path)) }
+        assert bytes.len() <= limit
+        .Ok(std.bytes.Bytes.from_vec(move bytes))
+    }, { path => fs.remove(path)? })?
+}
+
+test "updater rechecks SHA-256 and rolls back both pending files on corruption" {
+    let fs = std.r#test.MemFs.new()
+    fs.make_dir_all("app")?
+    fs.write("app/PlayCaddy.exe", b"running")?
+    fs.write("app/PlayCaddy.exe.pending", b"abc")?
+    let metadata = "{\"version\":\"0.2.0\",\"channel\":\"stable\",\"byte_size\":3,\"sha256\":\"$ABC_HASH\"}"
+    fs.write("app/update-pending.json", std.bytes.of_str(metadata))?
+    let ready = recover_fixture(mut fs)?
+    assert ready.ready_on_restart && ready.staged_path == "app/PlayCaddy.exe.pending" && ready.sha256 == ABC_HASH
+    fs.write(ready.staged_path, b"abd")?
+    let mismatch = try {
+        let _ = recover_fixture(mut fs)?
+        false
+    } catch { UpdateError.Failed("SHA-256 hash mismatch") => true, _ => ? }
+    assert mismatch
+    assert (try fs.read(ready.staged_path)).is_err() && (try fs.read("app/update-pending.json")).is_err()
+    assert fs.read("app/PlayCaddy.exe")? == std.bytes.of_str("running")
+}
+
+@tag("db_native")
+test "release staging publishes only verified bytes and rolls back a corrupted pending binary" {
+    let release = parse_github_release_json(release_json(), .Stable)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/PlayCaddy.exe", "running")?
+        let failed = try {
+            let _ = stage_update("/app", release, b"abd")?
+            false
+        } catch { UpdateError.Failed("SHA-256 hash mismatch") => true, _ => ? }
+        assert failed
+        assert !std.sys.Fs.exists("/app/PlayCaddy.exe.staging")?
+        assert !std.sys.Fs.exists("/app/PlayCaddy.exe.pending")?
+        assert !std.sys.Fs.exists("/app/update-pending.json")?
+        let short: Option<StagedUpdate> = try stage_update("/app", release, b"ab")
+        assert short.is_none()
+        let staged = stage_update("/app", release, b"abc")?
+        assert staged.staged_path == "/app/PlayCaddy.exe.pending" && staged.ready_on_restart
+        assert !std.sys.Fs.exists("/app/PlayCaddy.exe.staging")?
+        let duplicate: Option<StagedUpdate> = try stage_update("/app", release, b"abd")
+        assert duplicate.is_none()
+        assert std.sys.Fs.read_text(staged.staged_path)? == "abc"
+        let metadata = std.sys.Fs.read_text("/app/update-pending.json")?
+        assert std.json.decode<PendingUpdate>(metadata)?.sha256 == ABC_HASH
+        std.sys.write_text(staged.staged_path, "abd")?
+        let corrupt: Option<Option<StagedUpdate>> = try pending_update("/app", "0.1.9", UpdatePreferences {})
+        assert corrupt.is_none()
+        assert !std.sys.Fs.exists(staged.staged_path)? && !std.sys.Fs.exists("/app/update-pending.json")?
+        assert std.sys.Fs.read_text("/app/PlayCaddy.exe")? == "running"
+    }
+}
+
+@tag("db_native")
+test "release channel and skip persist across SQLite connections" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        assert update_preferences(app.settings()?).channel == .Stable
+        let release = parse_github_release_json(release_json(), .Stable)?
+        let available = update_decision("0.1.9", update_preferences(app.settings()?), release)
+        record_check(mut app, available)?
+        assert !update_preferences(app.settings()?).last_checked_at.is_empty()
+        app.save_settings(update_rows(.Channel(.Main)))?
+        let stale = update_decision("0.1.9", update_preferences(app.settings()?), release)
+        record_check(mut app, stale)?
+        app.save_settings(update_rows(.Skip("main-20261202-abcdef0")))?
+        let prefs = update_preferences(app.settings()?)
+        assert prefs.channel == .Main && prefs.skipped_version == "main-20261202-abcdef0" && prefs.last_checked_at.is_empty()
+        app.save_settings(update_rows(.Channel(.Stable)))?
+        assert update_preferences(app.settings()?).channel == .Stable
+    }
+}
