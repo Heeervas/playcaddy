@@ -6,6 +6,7 @@ local LOOK = 'Buscar nombres escritos de dos maneras' -- the activity list says 
 local KINDS = { genre = { 'genres' }, company = { 'developers', 'publishers' }, series = { 'series' } }
 local FIELDS = { 'genres', 'developers', 'publishers', 'series' }
 local BATCH = 64 -- games in one proposal, and names in one field
+local LONGEST = 256 -- bytes of a name that the app takes; a list with a longer one stays as it is
 local SHARES = 8 -- the names are compared in so many jobs, because one could not read those of a whole library
 
 -- Two names are one when only signs, spaces, accents, capitals or an emoji tell them apart.
@@ -122,15 +123,16 @@ local function joined(game, pairs_of)
     local changes
     for kind, fields in pairs(KINDS) do
         for _, field in ipairs(fields) do
-            local names, seen, changed = caddy.list(), {}, false
+            local names, seen, changed, fits = caddy.list(), {}, false, true
             for _, name in ipairs(game[field] or {}) do
                 local to = pairs_of[kind][name] or name
+                fits = fits and #to <= LONGEST
                 changed = changed or to ~= name
                 if not seen[to] then
                     names[#names + 1], seen[to] = to, true
                 end
             end
-            if changed and #names <= BATCH then
+            if changed and fits and #names <= BATCH then
                 changes = changes or { game_id = game.id }
                 changes[field] = names
             end
@@ -147,7 +149,7 @@ local function changes_of(ids, pairs_of)
         for i = first, math.min(first + 999, #ids) do
             some[#some + 1] = ids[i]
         end
-        for _, game in pairs(caddy.games(some, { include_hidden = true, fields = FIELDS })) do
+        for _, game in pairs(caddy.games(some, { include_hidden = true, fields = FIELDS }, true)) do
             changes[#changes + 1] = joined(game, pairs_of)
         end
     end
@@ -190,7 +192,7 @@ local function join(at, which)
     -- The app keeps what he wrote himself, without saying so.
     local left = #changes > 0 and #changes_of(ids, pairs_of) or 0
     start()
-    return caddy.finish(nil, 'Nombres juntados en ' .. count_of(#changes - left)
+    return caddy.finish(nil, 'Nombres unificados en ' .. count_of(#changes - left)
         .. (left > 0 and '; en ' .. count_of(left) .. ' se quedan como los escribiste tú' or ''))
 end
 
@@ -217,7 +219,7 @@ local function card()
         actions[#actions + 1] = { id = string.format('metadata-utilities.join.%.0f.%s', summary.at, which), label = label }
     end
     if #found > 1 then
-        offer('all', 'Juntar los ' .. #found .. ' de una vez')
+        offer('all', 'Unificar los ' .. #found .. ' de una vez')
     end
     for i, pair in ipairs(found) do
         offer(i, string.format('«%s» pasa a ser «%s» en %s', table.concat(pair.from, '» y «'), pair.to,
