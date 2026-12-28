@@ -63,6 +63,13 @@ priv struct DrawerState {
     /// Field replies arrive in order. A newer switch change cancels activation, not the save.
     enable_after_save: Vec<str> = [],
     kept: Map<str, str> = [],
+    /// Only statuses come back from the worker. Session drafts do not enter the settings map.
+    settings_top: bool = false,
+    store_statuses: Map<str, playcaddy.app.StoreAuthStatus> = [],
+    store_editor: str = "",
+    store_pending: Vec<str> = [],
+    store_token: SecretEntry = SecretEntry {},
+    steam_key: SecretEntry = SecretEntry {},
     /// What plugins need from him, what he has typed in those boxes and not stored, and what was wrong with it.
     fields: Vec<playcaddy.app.PluginField> = [],
     typed: Map<str, str> = [],
@@ -132,6 +139,8 @@ priv enum DrawerAsk {
 }
 
 priv enum DrawerData {
+    Stores(Map<str, playcaddy.app.StoreAuthStatus>),
+    Store { provider: str, status: playcaddy.app.StoreAuthStatus, manual: bool, note: str, bad: bool },
     Library(LibraryAnswer),
     Started { destination: str, manifests: Option<Vec<playcaddy.model.PluginManifest>>, empty: Vec<str>, themes: Vec<playcaddy.theme_engine.ThemeDocument>, taken: Vec<str>, own: playcaddy.theme_engine.TokenSet, fields: Vec<playcaddy.app.PluginField> },
     Loaded { id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList> },
@@ -224,7 +233,14 @@ priv fn drawer_sync(mut live: Live) {
             live.drawer.refresh.tools = false
             if live.drawer.paste == .Some(.ImportList) { live.drawer.paste = .None }
         }
-        if was == .Some(.Settings) { forget_secrets(mut live) }
+        if was == .Some(.Settings) {
+            forget_secrets(mut live)
+            settings_view(mut live)
+        }
+        live.drawer.settings_top = now == .Some(.Settings)
+        if now == .Some(.Settings) && !live.offscreen && !live.drawer.store_statuses.is_empty() {
+            live.pending.push(.Store(.Statuses))
+        }
         live.state.chrome.drawer.note = playcaddy.renderer.DrawerNote {}
         live.state.chrome.drawer.draft.seek = playcaddy.renderer.SeekView {}
         if now == .Some(.GameEditor) { live.drawer.reload = live.desktop.focused_game() }
@@ -272,8 +288,11 @@ priv fn drawer_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u
                 open_panel(mut live, 0)
                 live.settings.select_section(.Appearance)
             }
+            forget_secrets(mut live)
+            live.drawer.settings_top = true
             live.state.chrome.drawer.settings.query = text.clone()
         },
+        .StoreSignIn(_) | .StoreSignOut(_) | .StoreSync(_) | .StoreTokenText(_, _) | .StoreTokenSave(_) | .StoreCancel | .SteamKey => store_message(mut live, msg),
         .Put(key, value) if key.starts_with("updater.") => update_press(mut live, key, value, now),
         .Put(_, _) | .PutBack(_) | .PutBackGroup(_) | .Plugin(_) | .PluginKind(_) | .PluginsPlain | .PluginMore(_) | .PluginConnect(_) | .Trust(_, _) | .FieldText(_, _, _) | .FieldSave(_, _) | .FieldDrop(_, _) | .PluginSync(_) | .PluginFolder(_) => settings_message(mut live, msg),
         .Token(_, _) | .Ink(_, _) | .Preset(_) | .Face(_) | .Fix(_) | .Undo | .Redo | .ThemeBack | .ThemeUse(_) | .ThemeName(_) | .ThemeCopy
@@ -309,8 +328,13 @@ priv fn drawer_escape(mut live: Live) -> bool {
         return true
     }
     if live.desktop.overlay == .Some(.Settings) {
+        if !live.drawer.store_editor.is_empty() {
+            forget_secrets(mut live)
+            return true
+        }
         if settings_stop_asking(mut live) { return true }
         if !live.state.chrome.drawer.settings.query.is_empty() {
+            live.drawer.settings_top = true
             live.state.chrome.drawer.settings.query = ""
             return true
         }
@@ -334,6 +358,15 @@ priv fn drawer_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool {
 
 priv fn drawer_update(mut live: Live, data: DrawerData) {
     match data {
+        .Stores(statuses) => live.drawer.store_statuses = statuses.clone(),
+        .Store { provider, status, manual, note, bad } => {
+            live.drawer.store_pending.retain { id => id != provider }
+            live.drawer.store_statuses.insert(provider.clone(), status.clone())
+            // A delayed answer may update the badge, never reopen a closed editor or take focus.
+            if live.drawer.store_editor == provider && !manual { close_store(mut live) }
+            looks_old(mut live, [], [("$provider-library", 0)])
+            if !note.is_empty() { drawer_note(mut live, note, bad) }
+        },
         .Library(answer) => library_answer(mut live, answer),
         .Updater(view) => {
             if live.drawer.updater is .Some(current) && current.ticket != view.ticket { return }
@@ -435,7 +468,7 @@ priv fn drawer_art(live: Live, mut wants: Vec<ArtWant>) {
     if live.state.chrome.drawer.glass {
         wants.push(ArtWant { key: playcaddy.renderer.art_key(.Wide, playcaddy.renderer.picture_id(id, playcaddy.renderer.LIGHT_SLOT, 0)), path: if wide.is_empty() { row.cover_path.clone() } else { wide.clone() } })
     }
-    wants.push(ArtWant { key: playcaddy.renderer.art_key(.Wide, id), path: if wide.is_empty() { row.cover_path.clone() } else { wide } })
+    if live.state.chrome.drawer.tab != 0 { wants.push(ArtWant { key: playcaddy.renderer.art_key(.Wide, id), path: if wide.is_empty() { row.cover_path.clone() } else { wide } }) }
 }
 
 /// Errands that need the window: old textures, the keyboard focus, the clipboard, and a theme to save.
@@ -453,6 +486,17 @@ priv fn drawer_host(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rende
         if sh.clipboard_read() is .Some(text) {
             drawer_message(mut live, .Area(field, .Put(text)), now)
             project(mut live)
+        }
+    }
+    if live.drawer.settings_top && drawer_tab(live) == .Some(0) {
+        let scroll = panel_scroll(live)
+        if scene.rect_of(scroll) is .Some(page) {
+            live.drawer.settings_top = false
+            let offset = scene.scroll_of(scroll)
+            if offset > 0.0 {
+                scene.input_with(mut live, .Wheel { x: page.x + 4.0, y: page.y + 4.0, dy: -offset, precise: true }, draw_live, live_message)
+                live.state.frame.mark_dirty()
+            }
         }
     }
     if live.drawer.focus is .Some(id) {
