@@ -39,6 +39,7 @@ pub struct AppRuntime {
     priv walks: Vec<FolderWalk> = [],
     priv active: Option<playcaddy.sessions.ActiveSession> = .None,
     priv store_game: Option<StoreGame> = .None,
+    priv woke_store: Option<RunningProgram> = .None,
     priv next_sync: u64 = 0,
     priv first_scan: bool = true,
     priv reopen_requested: bool = false,
@@ -215,7 +216,14 @@ priv fn start_game(mut app: AppRuntime, id: i64, name: str) needs { std.sys.Fs, 
         if left_to_him(uri) is .Some(store) { app.said = .Some("$store se abre en $name. Pulsa Jugar allí.") }
         return
     }
+    let folders = if plan.action_origin == DIRECT_STORE { own_folders(mut db, id)? } else { [] }
     let session = playcaddy.sessions.start_session(mut db, id) catch { _ => fail AppError.Session }
+    launch_child(mut app, plan, move session, move folders, std.time.wall_ns())?
+    tell_of_game(mut app, "game.started", id, .None)
+}
+
+priv fn launch_child(mut app: AppRuntime, plan: playcaddy.launch.LaunchPlan, move session: playcaddy.sessions.ActiveSession, move folders: Vec<str>, since_ns: i64)
+    needs { GameHost } fails { AppError } {
     app.tracker.begin_launch(plan, session.started_mono_ns.to_i64()) catch { _ => fail AppError.Launch }
     app.queue.pause_background_for_game()
     app.next_progress = 0
@@ -225,15 +233,19 @@ priv fn start_game(mut app: AppRuntime, id: i64, name: str) needs { std.sys.Fs, 
     }
     GameHost.start(plan)?
     app.tracker.mark_running() catch { _ => fail AppError.Launch }
-    app.active = .Some(move session)
     app.store_game = .None
-    tell_of_game(mut app, "game.started", id, .None)
+    if !folders.is_empty() {
+        let asked = session.started_mono_ns
+        app.store_game = .Some(StoreGame { plan: plan.clone(), folders, since_ns,
+            asked, next_look: asked, seen: asked, child_running: true })
+    }
+    app.active = .Some(move session)
 }
 
 /// His action, or the one of Playnite or a plugin, always goes before what the app makes of the store and the id.
 priv fn plan_for(mut app: AppRuntime, mut db: playcaddy.db.Database, id: i64, name: str) -> playcaddy.launch.LaunchPlan needs { std.sys.Fs } fails { AppError } {
     let why = match try playcaddy.launch.plan_launch(mut db, id, .None) {
-        .Ok(own) => return package_plan(own),
+        .Ok(own) => return preferred_action(mut db, own),
         .Err(.NoPlayAction { .. }) => match store_plan(mut db, id)? {
             .Ok(link) => return link,
             .Err(reason) => reason,
@@ -251,21 +263,26 @@ priv fn AppRuntime.game_name(app: AppRuntime, id: i64) -> str {
 }
 
 /// Freeze elapsed time on the first exit observation even if persistence fails.
-pub fn AppRuntime.finish_game(mut app: AppRuntime) needs { std.sys.Clock, std.sys.Fs } fails { AppError } {
-    let .Some(session) = app.active.clone() else { return }
-    let clock = std.sys.Clock.now()
-    // A store's game is found to be over some time after it ended.
-    let ended = if app.store_game is .Some(game) { game.seen } else { clock }
+priv fn freeze_session(mut app: AppRuntime, session: playcaddy.sessions.ActiveSession, clock: u64) -> u64 fails { AppError } {
+    let ended = if app.store_game is .Some(game) && !game.child_running { game.seen } else { clock }
     if app.stopped_s.is_none() {
         app.stopped_s = .Some(playcaddy.sessions.compute_elapsed_seconds(session.started_mono_ns, ended))
         app.next_progress = 0
         app.tracker.mark_exiting() catch { _ => fail AppError.Launch }
     }
+    ended
+}
+
+pub fn AppRuntime.finish_game(mut app: AppRuntime) needs { std.sys.Clock, std.sys.Fs, GameHost } fails { AppError } {
+    let .Some(session) = app.active.clone() else { return }
+    let clock = std.sys.Clock.now()
+    let ended = freeze_session(mut app, session, clock)?
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
     let now = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() - (clock - ended).to_i64() })
     let duration = app.stopped_s ?? 0
     let _ = playcaddy.sessions.finish_session_with_duration(mut db, session, duration, now) catch { _ => fail AppError.Session }
+    close_woken_store(mut app, mut db)
     // A store is looked at only when what he played is written down, or it would count twice.
     app.queue.resume_background_after_game()
     app.active = .None
