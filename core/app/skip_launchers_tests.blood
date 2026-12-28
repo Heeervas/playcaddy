@@ -1,0 +1,229 @@
+namespace playcaddy.app
+
+priv layer SteamInstalled: Packages {
+    fn applications(_family: str) -> Vec<str> { [] }
+    fn opens(_scheme: str) -> bool { false }
+    fn steam_exe() -> Option<str> { .Some("/client/steam.exe") }
+}
+
+/// A file lookup can resolve to a different directory; the planner must still enforce containment.
+priv layer GameDisk(installed: bool): InstallFiles {
+    fn root(directory: str) -> Option<str> { .Some(directory.clone()) }
+    fn info(path: str) -> Option<str> {
+        match path {
+            "/game/goggame-42.info" => .Some(r#"{"playTasks":[{"type":"FileTask","category":"game","path":"other.exe"},{"type":"FileTask","isPrimary":true,"path":"bin\\game.exe","arguments":"-p \"dos palabras\"","workingDir":"bin"}]}"#),
+            "/game/goggame-1423049311.info" => .Some(r#"{"playTasks":[{"type":"FileTask","isPrimary":true,"path":"REDlauncher.exe"}]}"#),
+            "/game/goggame-43.info" => .Some(r#"{"playTasks":[{"type":"FileTask","category":"game","path":"bin/game.exe"}]}"#),
+            _ => .None,
+        }
+    }
+    fn resolve(root: str, name: str, file: bool) -> Option<str> {
+        if file && (!installed || name == "bin/x64_dx12/witcher3.exe" || name == "other.exe") { return .None }
+        if name == "out" || name == "link.exe" { return .Some("/game2/$name") }
+        if name == "" || name == "." { return .Some(root.clone()) }
+        .Some("$root/$name")
+    }
+}
+
+test "pr15: Cuphead stays a store session with silent argv or the classic Steam link" {
+    assert skip_setting(.None) && !skip_setting(.Some("false"))
+    let .Some(plan) = (provide { GameDisk(false) } { bypass(1, "Steam", "268910", "/game") }) else { fail NotFound {} }
+    assert plan.target is .UriScheme { scheme: "steam-silent", uri: "steam-silent:268910" }
+    provide { SteamInstalled } {
+        let cmd = game_command(plan, .Some("/windows"))?
+        assert cmd.program == "/client/steam.exe" && cmd.args == ["-silent", "-applaunch", "268910"]
+        for id in ["", "-shutdown", "1 2", "1/2", "123456789012345678901"] {
+            assert (try game_command(link_plan(1, "Steam", "steam-silent:$id"), .None)).err() == .Some(.Launch)
+        }
+    }
+    provide { NoPackages } {
+        let cmd = game_command(plan, .Some("/windows"))?
+        assert cmd.program == "/windows/explorer.exe" && cmd.args == ["steam://rungameid/268910"]
+    }
+    assert !playcaddy.launch.is_allowed_uri_scheme("steam-silent")
+}
+
+test "pr15: only known Steam and GOG titles with installed binaries bypass a sub-launcher" {
+    for (id, gog, path, flag) in [
+        ("1086940", ["1456460669"].to_vec(), "bin/bg3_dx11.exe", "--skip-launcher"),
+        ("1091500", ["1423049311"].to_vec(), "bin/x64/Cyberpunk2077.exe", "--launcher-skip"),
+        ("292030", ["1207664643", "1495134320"].to_vec(), "bin/x64/witcher3.exe", "--launcher-skip"),
+    ] {
+        provide { GameDisk(false) } { assert bypass(4, "Steam", id, "/game") == .Some(link_plan(4, "Steam", "steam-silent:$id")) }
+        provide { GameDisk(true) } {
+            let .Some(plan) = bypass(4, "Steam", id, "/game") else { fail NotFound {} }
+            assert plan.target == .Executable { program: "/game/$path", args: [flag.clone()], working_dir: std.path.parent("/game/$path")? }
+            for product in gog {
+                let .Some(direct) = bypass(4, "GOG", product, "/game") else { fail NotFound {} }
+                assert direct.target == plan.target
+            }
+        }
+    }
+    provide { GameDisk(true) } { assert bypass(4, "Steam", "271590", "/game") == .Some(link_plan(4, "Steam", "steam-silent:271590")) }
+}
+
+priv const INFO: str = "/game/goggame-42.info"
+
+test "pr15: GOG prefers the primary FileTask, splits quoted arguments and defaults the working directory" {
+    provide { GameDisk(true) } {
+        let .Some(plan) = bypass(1, "GOG", "42", "/game") else { fail NotFound {} }
+        assert plan.target == .Executable { program: "/game/bin/game.exe", args: ["-p", "dos palabras"], working_dir: "/game/bin" }
+        let .Some(plan) = bypass(1, "GOG", "43", "/game") else { fail NotFound {} }
+        assert plan.target == .Executable { program: "/game/bin/game.exe", args: [], working_dir: "/game" }
+    }
+}
+
+test "pr15: unsafe or malformed GOG tasks cannot escape the installation or select an interpreter" {
+    provide { GameDisk(true) } {
+        let task = FileTask { path: "game.exe", arguments: "-play", working_dir: "." }
+        assert direct_plan(1, "GOG", "/game", task).is_some()
+        for path in ["..\\game2\\evil.exe", "/game2/evil.exe", "C:/evil.exe", "link.exe", "run.bat", "run.ps1", "run.cmd", "CMD.exe", "powershell.exe", "steam.exe"] {
+            assert direct_plan(1, "GOG", "/game", FileTask { path: path.clone(), ..task.clone() }).is_none()
+        }
+        assert direct_plan(1, "GOG", "/game", FileTask { working_dir: "out", ..task.clone() }).is_none()
+        assert direct_plan(1, "GOG", "/game", FileTask { arguments: "-play & exit", ..task }).is_none()
+        assert bypass(1, "GOG", "55", "/game").is_none()
+    }
+    assert ((try primary_task(r#"{"playTasks":[]}!"#)).ok() ?? .None).is_none()
+}
+
+@tag("db_native")
+test "pr15: local manifest, executable and working directory cannot redirect through symlinks" {
+    provide { std.sys.MemFs } {
+        let galaxy = link_plan(1, "GOG", "goggalaxy://openGameView/42")
+        std.sys.Fs.make_dir_all("/game")?
+        std.sys.Fs.make_dir_all("/game2")?
+        std.sys.write_text("/game2/evil.exe", "")?
+        std.sys.write_text("/game/game.exe", "")?
+        std.sys.Fs.symlink("/game2", "/game/out")?
+        std.sys.Fs.symlink("/game2/evil.exe", "/game/link.exe")?
+        let valid = r#"{"playTasks":[{"type":"FileTask","isPrimary":true,"path":"game.exe","workingDir":"."}]}"#
+        std.sys.write_text(INFO, valid)?
+        assert prefer_direct(galaxy, "GOG", "42", "/game").target is .Executable { .. }
+        for invalid in [valid.replace("game.exe", "out/evil.exe"), valid.replace("game.exe", "link.exe"), valid.replace("\".\"", "\"out\"")] {
+            std.sys.write_text(INFO, invalid)?
+            assert prefer_direct(galaxy, "GOG", "42", "/game") == galaxy
+        }
+        std.sys.Fs.remove(INFO)?
+        std.sys.write_text("/game2/info", valid)?
+        std.sys.Fs.symlink("/game2/info", INFO)?
+        assert prefer_direct(galaxy, "GOG", "42", "/game") == galaxy
+    }
+}
+
+priv layer StoreStub: GameHost {
+    fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError } {
+        if !(plan.target is .Executable { program: "/game/bin/game.exe", .. }) { fail AppError.Launch }
+    }
+    fn exited() -> bool { true }
+}
+
+test "pr15: stub exit hands off to folder tracking and keeps full playtime" {
+    provide { GameDisk(true), StoreStub } {
+        let .Some(plan) = bypass(1, "GOG", "42", "/game") else { fail NotFound {} }
+        assert plan.action_origin == DIRECT_STORE
+        for successor in [true, false] {
+            let app = auth_app()?
+            let session = playcaddy.sessions.ActiveSession { game_id: 1, started_at: "", started_mono_ns: 10 * SECOND }
+            launch_child(mut app, plan, session.clone(), [plain_path("/game")], 10_000_000_000)?
+            assert !child_ended_session(mut app, 12 * SECOND)?
+            assert observe_store(mut app, .Some([]), 12 * SECOND) is .None
+            let missing = 12 * SECOND
+            if successor {
+                let real = RunningProgram { path: "/game/bin/real.exe", started_ns: 12_100_000_000 }
+                assert observe_store(mut app, .Some([real.clone()]), 17 * SECOND) is .None
+                assert observe_store(mut app, .Some([real]), 72 * SECOND) is .None
+                missing = 77 * SECOND
+                assert observe_store(mut app, .Some([]), missing) is .None
+            }
+            assert app.tracker.state == .Running && app.active == .Some(session.clone())
+            let now = missing + GAME_GONE
+            let earlier = RunningProgram { path: "/game/updater.exe", started_ns: 9_000_000_000 }
+            assert observe_store(mut app, .Some([earlier]), now) is .Ended
+            let _ = freeze_session(mut app, session, now)?
+            assert app.stopped_s == .Some(if successor { 62 } else { 2 })
+        }
+    }
+}
+
+priv layer SteamSnapshot(start: i64): Programs {
+    fn running() -> Vec<RunningProgram> {
+        if start == 0 { return [] }
+        [RunningProgram { path: "/client/steam.exe", started_ns: start }]
+    }
+}
+
+test "pr15: graceful shutdown requires opt-in and the same Steam instance newly started with the game" {
+    let plan = link_plan(1, "Steam", "steam-silent:268910")
+    provide { SteamInstalled, OpenProbe } {
+        provide { SteamSnapshot(0), GameHost.WithSteam } {
+            assert idle_client(plan, true) == .Some("/client/steam.exe") && idle_client(plan, false).is_none()
+        }
+        let steam = RunningProgram { path: "/client/steam.exe", started_ns: 2_000_000_000 }
+        assert woken_client(.Some(steam.clone()), 3_000_000_000, 4_000_000_000).is_none()
+        assert woken_client(.Some(steam.clone()), 0, 1_000_000_000).is_none()
+        let .Some(woke) = woken_client(.Some(steam), 1_000_000_000, 3_000_000_000) else { fail NotFound {} }
+        provide { SteamSnapshot(2_000_000_000), GameHost.WithSteam } {
+            assert idle_client(plan, true).is_none()
+            assert shutdown_if_owned(woke, false).is_none()
+            let .Some(exit) = shutdown_if_owned(woke, true) else { fail NotFound {} }
+            assert exit.target == .Executable { program: "/client/steam.exe", args: ["-shutdown"], working_dir: "" }
+        }
+        provide { SteamSnapshot(4_000_000_000), GameHost.WithSteam } { assert shutdown_if_owned(woke, true).is_none() }
+    }
+}
+
+@tag("db_native")
+test "pr15: absent settings default to silent Steam and no shutdown; opting out preserves classic links" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = store_profile()?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE games SET install_directory='/game' WHERE id=7")?
+        }
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        assert skip_launchers(mut db) && !auto_close(mut db)
+        assert store_plan(mut db, 1)? == .Ok(link_plan(1, "Steam", "steam-silent:621"))
+        let saved = link_plan(1, "Steam", "steam://run/621")
+        assert preferred_action(mut db, saved).target is .UriScheme { scheme: "steam-silent", .. }
+        playcaddy.db.upsert_game_source(mut db, playcaddy.db.GameSource { game_id: 7, plugin_id: "gog-library", store_game_id: "42", origin: "x" })?
+        assert store_plan(mut db, 7)? == .Ok(link_plan(7, "GOG", "goggalaxy://openGameView/42"))
+        std.sys.Fs.make_dir_all("/game")?
+        std.sys.write_text("/game/game.exe", "")?
+        std.sys.write_text(INFO, r#"{"playTasks":[{"type":"FileTask","isPrimary":true,"path":"game.exe"}]}"#)?
+        assert store_plan(mut db, 7)? is .Ok(plan) && plan.target is .Executable { .. }
+        playcaddy.db.set_setting(mut db, SKIP_LAUNCHERS, "false")?
+        assert preferred_action(mut db, saved) == saved
+        assert store_plan(mut db, 1)? == .Ok(link_plan(1, "Steam", "steam://rungameid/621"))
+        assert store_plan(mut db, 7)? == .Ok(link_plan(7, "GOG", "goggalaxy://openGameView/42"))
+    }
+}
+
+priv layer SteamDispatch: GameHost needs { std.sys.Fs } {
+    fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError } {
+        if plan.target is .UriScheme { scheme: "steam-silent", .. } {
+            std.sys.write_text("/running", "10|/client/steam.exe\n11|C:\\Games\\Doom\\doom.exe\n") catch { _ => fail AppError.Launch }
+        } else if plan.target is .Executable { program: "/client/steam.exe", args, .. } && args == ["-shutdown"] {
+            std.sys.write_text("/shutdown", "") catch { _ => fail AppError.Launch }
+        } else { fail AppError.Launch }
+    }
+    fn exited() -> bool { true }
+}
+
+@tag("db_native")
+test "pr15: finish_game closes only the client woken during dispatch after tracking the actual game" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, SteamInstalled, Desk, SteamDispatch, GameHost.WithSteam } {
+        let app = store_profile()?
+        app.save_settings([("launch.auto_close_clients", "true")])?
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000_000 })
+        handle_deep_link(mut app, .LaunchGame("1"))?
+        assert app.active.is_none()
+        pass(mut app, 8)?
+        assert app.tracker.active_game_id == .Some(1) && !std.sys.Fs.exists("/shutdown")?
+        std.sys.write_text("/running", "10|/client/steam.exe\n")?
+        pass(mut app, 40)?
+        assert app.active.is_none() && played(app)?.len() == 1 && std.sys.Fs.exists("/shutdown")?
+    }
+}
