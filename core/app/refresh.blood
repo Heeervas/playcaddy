@@ -183,7 +183,7 @@ priv fn refresh_targets(mut db: bsqlite.Database, scope: RefreshScope, roles: Ve
     let missing = ""
     if scope is .MissingArtOnly {
         if roles.is_empty() { fail AppError.InvalidAction }
-        let tests = ["NOT EXISTS (SELECT 1 FROM media m WHERE m.game_id=g.id AND m.role='$role' AND m.storage='file' AND m.location<>'')" for role in roles if ART.find_index({ r => r == role }).is_some()]
+        let tests = ["NOT EXISTS (SELECT 1 FROM media m WHERE m.game_id=g.id AND m.role='$role')" for role in roles if ART.find_index({ r => r == role }).is_some()]
         missing = " AND (${std.text.join(tests, " OR ")})"
     }
     let after: i64 = 0
@@ -230,7 +230,7 @@ priv fn refresh_step(job: playcaddy.model.JobRecord) -> Option<RefreshStep> {
 @derive(std.Json)
 priv struct RefreshCursor {
     status: RefreshBatchStatus, providers: Vec<str>, at: u64 = 0, job: i64 = 0,
-    changed: bool = false, trouble: bool = false,
+    changed: bool = false, trouble: bool = false, first_job: i64 = 0,
 }
 
 /// Private to Core (a slash is never a plugin id). Target pages are immutable,
@@ -263,7 +263,8 @@ priv fn refresh_label(req: RefreshKind) -> str {
 /// missing-art scan after its first successful download is still the same scan.
 priv fn refresh_key(req: RefreshKind) -> str {
     let key = match req {
-        .InstalledScan => "installed", .LibrarySync => "library", .Metadata { .. } => "metadata", .ImagesOnly { .. } => "images",
+        // Both modes claim the same stores. The first request sets the scan mode.
+        .InstalledScan | .LibrarySync => "library", .Metadata { .. } => "metadata", .ImagesOnly { .. } => "images",
     }
     if req is .Metadata { scope, mode, providers, .. } | .ImagesOnly { scope, mode, providers, .. } {
         let target = match scope {
@@ -300,10 +301,19 @@ priv fn queue_refresh_step(mut db: bsqlite.Database, mut cursor: RefreshCursor, 
     step.completed = index
     step.label = "${cursor.status.kind_label} ($index/${step.total}) · ${cursor.status.current_game} $provider"
     cursor.job = playcaddy.jobs.enqueue(mut db, playcaddy.jobs.Request {
-        plugin_id: provider, priority: .Background, kind: if store { "library.sync" } else { "metadata.resolve" },
+        plugin_id: provider, priority: .Background, kind: if store { playcaddy.jobs.LIBRARY_SYNC.clone() } else { "metadata.resolve" },
         idempotency_key: key.clone(), payload_json: std.json.encode(step),
     }, std.time.wall_ns()) catch { _ => fail AppError.Jobs }
     put_refresh(mut db, step.refresh_batch, "cursor", std.json.encode(cursor))?
+}
+
+/// A manual sync can overtake a background batch and finish before its
+/// store's turn. Count it too, but never a scan from before this batch.
+priv fn store_covered(mut db: bsqlite.Database, plugin: str, first_job: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error, AppError } {
+    if playcaddy.jobs.under_way(mut db, plugin, playcaddy.jobs.LIBRARY_SYNC) catch { _ => fail AppError.Jobs } { return true }
+    if first_job == 0 { return false }
+    !db.query_params("SELECT 1 FROM jobs WHERE id>? AND kind=? AND status IN ('Succeeded','Failed') AND json_extract(payload_json, '$.plugin')=? LIMIT 1",
+        [.Int(first_job), sql_text(playcaddy.jobs.LIBRARY_SYNC), sql_text(plugin)])?.rows.is_empty()
 }
 
 priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshBatchPlan) -> RefreshBatchHandle
@@ -315,10 +325,20 @@ priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshB
         let step = std.json.decode<RefreshStep>(body) catch { _ => fail AppError.Jobs }
         return RefreshBatchHandle { batch_id: step.refresh_batch, duplicate: true, skipped: plan.skipped.clone() }
     }
-    if plan.providers.is_empty() || plan.total == 0 { return RefreshBatchHandle { batch_id: "", duplicate: false, skipped: plan.skipped.clone() } }
+    // Exclude every busy store now, even one whose daily sync might finish
+    // before this batch gets to it.
+    let providers: Vec<str> = []
+    let skipped = plan.skipped.clone()
+    for id in plan.providers {
+        if store_refresh(req) && store_covered(mut db, id, 0)? {
+            skipped.push(RefreshError { provider: id.clone(), detail: "Actualización ya en curso" })
+        } else { providers.push(id.clone()) }
+    }
+    if providers.is_empty() || plan.total == 0 { return RefreshBatchHandle { batch_id: "", duplicate: false, skipped } }
     let next = db.query("SELECT COALESCE(MAX(id),0)+1 FROM jobs")?.rows[0].vals[0].as_i64() ?? { fail AppError.Jobs }
     let batch = "refresh-$next"
-    let cursor = RefreshCursor { status: RefreshBatchStatus { batch_id: batch.clone(), kind_label: refresh_label(req), total: plan.total }, providers: plan.providers.clone() }
+    let total = if store_refresh(req) { providers.len() } else { plan.total }
+    let cursor = RefreshCursor { status: RefreshBatchStatus { batch_id: batch.clone(), kind_label: refresh_label(req), total }, providers, first_job: next }
     let start: u64 = 0
     while start < plan.game_ids.len() {
         let end = std.num.min(start + PAGE_SIZE, plan.game_ids.len())
@@ -329,9 +349,9 @@ priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshB
     let missing = req is .ImagesOnly { mode: .MissingOnly, .. } | .Metadata { mode: .MissingOnly, .. }
     let step = RefreshStep { refresh_batch: batch.clone(), game_id: plan.game_ids.get(0) ?? 0, fields: wanted.fields, roles: wanted.roles,
         images_only: req is .ImagesOnly { .. }, missing_only: missing, refresh_eligible: !missing && !store_refresh(req),
-        sync_web_api: req is .LibrarySync, label: "", completed: 0, total: plan.total }
+        sync_web_api: req is .LibrarySync, label: "", completed: 0, total }
     queue_refresh_step(mut db, mut cursor, move step, key)?
-    RefreshBatchHandle { batch_id: batch, duplicate: false, skipped: plan.skipped.clone() }
+    RefreshBatchHandle { batch_id: batch, duplicate: false, skipped }
 }
 
 pub fn AppRuntime.enqueue_refresh_batch(mut app: AppRuntime, req: RefreshKind) -> RefreshBatchHandle
@@ -409,6 +429,14 @@ priv fn finish_refresh(mut db: bsqlite.Database, job: playcaddy.model.JobRecord,
                 cursor.changed = false
                 cursor.trouble = false
                 if step.game_id != 0 { cursor.at = 0 }
+            }
+        }
+        // A retry or another worker may have claimed a later store meanwhile.
+        if !queued && step.game_id == 0 {
+            while cursor.at < cursor.providers.len() && store_covered(mut db, cursor.providers[cursor.at], cursor.first_job)? {
+                cursor.at += 1
+                cursor.status.completed += 1
+                cursor.status.skipped += 1
             }
         }
         if !queued && cursor.status.completed < cursor.status.total {

@@ -3,7 +3,10 @@ namespace playcaddy.db
 
 /// Who writes: a plugin, inside one job. `interactive` means that he pressed the action himself. `closed`: the
 /// folders where plugins put or keep files, which can never be the folder of a game.
-pub struct PluginWriter { pub plugin: str, pub job: i64 = 0, pub attempt: i64 = 0, pub interactive: bool = false, pub missing_only: bool = false, pub closed: Vec<str> = [] }
+pub struct PluginWriter {
+    pub plugin: str, pub job: i64 = 0, pub attempt: i64 = 0, pub interactive: bool = false,
+    pub missing_only: bool = false, pub refresh_eligible: bool = false, pub closed: Vec<str> = [],
+}
 
 /// Marks a field he set himself in `settings` "game/<id>/owners", beside the plugins that filled others.
 priv const BY_HAND: str = "hand"
@@ -73,10 +76,10 @@ priv fn edited_by_hand(owners: Map<str, str>, field: str) -> bool {
 }
 
 /// A plugin fills what is empty and updates what it wrote itself. What came from Playnite, or from another
-/// plugin, changes only when he pressed the action; what he wrote by hand never does.
+/// plugin, changes only on his action or explicit refresh; manual edits always win.
 priv fn may_write(owners: Map<str, str>, w: PluginWriter, field: str, empty: bool) -> bool {
-    if w.missing_only && !empty { return false }
-    !edited_by_hand(owners, field) && (empty || w.interactive || (owners.lookup(field) is .Some(owner) && owner == w.plugin))
+    if edited_by_hand(owners, field) || (w.missing_only && !empty) { return false }
+    empty || w.interactive || w.refresh_eligible || (owners.lookup(field) is .Some(owner) && owner == w.plugin)
 }
 
 // ---- Reading a proposal ----
@@ -703,24 +706,14 @@ pub fn propose_collection(mut db: Database, w: PluginWriter, params: str) needs 
 // ---- Pictures ----
 
 /// Whether a picture of this plugin would be used: his own is never replaced, and what Playnite or another
-/// plugin put there only by an action he pressed.
+/// plugin put there only by his action or an explicit refresh.
 pub fn may_place_media(mut db: Database, w: PluginWriter, game_id: i64, role: str) -> bool needs { std.sys.Fs } fails { DbError } {
     let _ = get_game(mut db, game_id)?
     let kept = db_query_params(mut db, "SELECT origin FROM media WHERE game_id = ? AND role = ?", [val_i64(game_id), val_text(role)], "stored picture")?
     for row in kept.rows { if col_str(row, 0) is "manual" | "playcaddy" { return false } }
-    // The web completion reconstructs its writer after the download. Read the
-    // original policy again *inside* the placement transaction: a file may
-    // have arrived from this same provider while the request was in flight.
-    if !kept.is_empty() && w.missing_only { return false }
-    if !kept.is_empty() && w.job > 0 {
-        let job = db_query_params(mut db, "SELECT payload_json FROM jobs WHERE id=? AND kind='metadata.resolve'", [val_i64(w.job)], "media refresh policy")?
-        if job.get(0) is .Some(row) {
-            let body = { std.json.Cursor.new(col_str(row, 0)).field("body")?.as_str()? } catch { _ => fail .InvalidArgument { detail: "media refresh policy" } }
-            if std.json.Cursor.new(body).bool_or("missing_only", false) ?? true { return false }
-        }
-    }
-    // Screenshots stand side by side.
-    may_write(load_owners(mut db, game_id)?, w, "media/$role", kept.is_empty() || role == "screenshot")
+    // Recheck live rows inside placement, even after a download. Screenshots
+    // may stand side by side outside a missing-only request.
+    may_write(load_owners(mut db, game_id)?, w, "media/$role", kept.is_empty() || (role == "screenshot" && !w.missing_only))
 }
 
 /// Puts a file that is already in the profile in its place. Call it inside `plugin_write`.

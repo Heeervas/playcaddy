@@ -34,7 +34,7 @@ test "refresh image host refuses alternate writes and unscoped jobs" {
 priv fn refresh_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, std.sys.IoError, bsqlite.Error } {
     let app = web_profile()?
     let base = std.sys.Fs.read_text("/plugins/lootlog/plugin.toml") ?? ""
-    for id in ["steam-metadata", "gog-metadata", "igdb-metadata", "steam-library"] {
+    for id in ["steam-metadata", "gog-metadata", "igdb-metadata", "steam-library", "gog-library"] {
         let dir = "/plugins/$id"
         std.sys.Fs.make_dir_all("$dir/src")?
         std.sys.write_text("$dir/src/main.lua", "x = 1")?
@@ -43,7 +43,7 @@ priv fn refresh_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.s
             manifest = manifest.replace("\"media.import\"", "\"media.import\", \"auth:shop\"")
             manifest.push(field_text("api_key", "secret", "bearer"))
         }
-        if id == "steam-library" { manifest = manifest.replace("events = []", "events = [\"library.sync_requested\"]") }
+        if id.ends_with("-library") { manifest = manifest.replace("events = []", "events = [\"library.sync_requested\"]") }
         std.sys.write_text("$dir/plugin.toml", manifest)?
     }
     app.save_settings([("plugins.enabled_plugins", r#"["steam-metadata","igdb-metadata","steam-library"]"#)])?
@@ -62,7 +62,7 @@ test "refresh planning uses stored ids, visible pages, any missing role and read
             let db = raw_connection(app.root)?
             defer bsqlite.Database.close(move db)
             let _ = db.exec("INSERT INTO games(id,name,is_hidden) VALUES(9,'Oculto',1)")?
-            let _ = db.exec("INSERT INTO media(game_id,owner_guid,role,storage,location,origin) VALUES(7,'g','cover','file','a.png','manual'),(7,'g','logo','file','b.png','manual'),(8,'h','cover','file','c.png','manual')")?
+            let _ = db.exec("INSERT INTO media(game_id,owner_guid,role,storage,location,origin) VALUES(7,'g','cover','remote','https://one.example/a.png','playnite'),(7,'g','logo','external','b.png','playnite'),(8,'h','cover','file','c.png','manual')")?
         }
         assert app.plan_refresh_batch(facts_request(.Game(7), .MissingOnly))?.game_ids == [7]
         assert app.plan_refresh_batch(facts_request(.Games([9, 8, 8, 77, 7]), .MissingOnly))?.game_ids == [9, 8, 7]
@@ -146,6 +146,45 @@ test "refresh queues one background step, pauses, deduplicates and cancels witho
     }
 }
 
+priv fn refresh_png() -> Vec<u8> { std.enc.hex_decode_vec("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082") ?? [] }
+
+@tag("db_native")
+test "refresh eligible replaces Playnite facts and cover but keeps manual edits and blanks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces } {
+        let app = refresh_profile()?
+        {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE games SET description='Playnite', release_date='2020' WHERE id=7")?
+            let _ = db.exec("INSERT INTO media(game_id,owner_guid,role,storage,location,origin) VALUES(7,'g','cover','file','old.png','playnite'),(7,'g','logo','file','mine.png','manual')")?
+        }
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let _ = playcaddy.db.propose_games(mut db, playcaddy.db.PluginWriter { plugin: "gog-metadata" }, r#"{"game_id":7,"metadata":{"community_score":40}}"#)?
+            let before = playcaddy.db.load_game_form(mut db, 7)?
+            let edited = before.clone()
+            edited.release_date = ""
+            edited.critic_score = "75"
+            playcaddy.db.save_game_form(mut db, before, edited, [])?
+        }
+        let script = Mutex.new(Script { says: [READY,
+            call("games.propose", r#"{"game_id":7,"metadata":{"description":"Steam","release_date":"2024","critic_score":10,"community_score":90},"idempotency_key":"facts"}"#),
+            bring("logo", "mine"), bring("cover", "new"), WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let served = Mutex.new(WebScript { slow: 2, replies: [.Answer { status: 200, headers: [], body: refresh_png() }] })
+        defer { let _ = Mutex.into_inner(move served) }
+        let runner = PluginRunner.new()
+        let handle = app.enqueue_refresh_batch(.Metadata { scope: .Game(7), mode: .RefreshEligible, fields: [], providers: ["steam-metadata"] })?
+        provide { Scripted(script), Served(served) } { turns(mut app, mut runner, 14)? }
+        let game = app.metadata(7)?.game
+        assert game.description == "Steam" && game.community_score == .Some(90)
+        assert game.critic_score == .Some(75) && game.release_date.is_empty() && game.logo_path == "mine.png"
+        assert served.with({ w => w.asked.len() }) == 1 && game.cover_path != "old.png" && game.cover_path.ends_with(".png")
+        assert app.refresh_batch_status(handle.batch_id)?.updated == 1
+    }
+}
+
 @tag("db_native")
 test "refresh image host drops proposals, unrelated roles and cross-game imports before downloading" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces } {
@@ -154,7 +193,7 @@ test "refresh image host drops proposals, unrelated roles and cross-game imports
             call("games.propose", r#"{"game_id":7,"metadata":{"description":"No","critic_score":98},"idempotency_key":"m"}"#),
             bring("logo", "a"), bring("background", "b").replace("\"game_id\":7", "\"game_id\":8"), bring("background", "c"), WORKED] })
         defer { let _ = Mutex.into_inner(move script) }
-        let png = std.enc.hex_decode_vec("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082") ?? []
+        let png = refresh_png()
         let served = Mutex.new(WebScript { replies: [.Answer { status: 200, headers: [], body: png }] })
         defer { let _ = Mutex.into_inner(move served) }
         let runner = PluginRunner.new()
@@ -170,6 +209,51 @@ test "refresh image host drops proposals, unrelated roles and cross-game imports
             turns(mut app, mut runner, 12)?
             assert app.refresh_batch_status(second.batch_id)?.skipped == 1 && served.with({ w => w.asked.len() }) == 1
         }
+    }
+}
+
+@tag("db_native")
+test "refresh store scans share a claim with each other and never stack with daily or manual sync" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = refresh_profile()?
+        let runner = PluginRunner.new()
+        let script = Mutex.new(Script { says: [READY, WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        provide { Scripted(script) } {
+            app.daily_sync()?
+            std.sys.Clock.sleep(std.time.Duration { ns: 61_000_000_000 })
+            app.daily_sync()?
+            assert app.waiting == 1 && app.enqueue_refresh_batch(.LibrarySync)?.batch_id.is_empty()
+            turns(mut app, mut runner, 8)?
+            assert app.sync_now("steam-library")? == .Started
+            turns(mut app, mut runner, 1)?
+            assert runner.busy() && app.enqueue_refresh_batch(.InstalledScan)?.batch_id.is_empty()
+            turns(mut app, mut runner, 8)?
+            let local = app.enqueue_refresh_batch(.InstalledScan)?
+            let full = app.enqueue_refresh_batch(.LibrarySync)?
+            assert full.duplicate && full.batch_id == local.batch_id && app.waiting == 1
+            assert app.sync_now("steam-library")? == .Already
+            turns(mut app, mut runner, 8)?
+            assert app.waiting == 0 && script.with({ s => s.started }) == 3
+        }
+    }
+}
+
+@tag("db_native")
+test "refresh skips a later store when a manual sync overtakes the batch" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = refresh_profile()?
+        app.save_settings([("plugins.enabled_plugins", r#"["gog-library","steam-library"]"#)])?
+        let batch = app.enqueue_refresh_batch(.LibrarySync)?
+        assert app.refresh_batch_status(batch.batch_id)?.current_provider == "gog-library"
+        assert app.sync_now("steam-library")? == .Started
+        let script = Mutex.new(Script { says: [READY, WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner.new()
+        provide { Scripted(script) } { turns(mut app, mut runner, 16)? }
+        let status = app.refresh_batch_status(batch.batch_id)?
+        assert status.completed == 2 && status.skipped == 2 && status.current_provider.is_empty()
+        assert script.with({ s => s.started }) == 2 && app.waiting == 0
     }
 }
 
@@ -202,7 +286,7 @@ test "refresh checks media again after the download when the same provider alrea
         let runner = PluginRunner.new()
         let script = Mutex.new(Script { says: [READY, bring("cover", "late"), WORKED] })
         defer { let _ = Mutex.into_inner(move script) }
-        let bytes = std.enc.hex_decode_vec("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082") ?? []
+        let bytes = refresh_png()
         let served = Mutex.new(WebScript { slow: 2, replies: [.Answer { status: 200, headers: [], body: bytes }] })
         defer { let _ = Mutex.into_inner(move served) }
         provide { Scripted(script), Served(served) } {
