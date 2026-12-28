@@ -94,3 +94,80 @@ At most two children at once; the second is only for what he asks himself. A job
 - Slots: `home.sections`, `sidebar.items`, `details.<section>`, `game.context_actions`, `game.badges`, `search.filters`, `settings.<plugin>`, `activity.entries`, `fullscreen.home`, `fullscreen.game`.
 - Components: `text`, `metadata-rows`, `badges`, `list`, `cards`, `gallery`, `progress`, `duration-summary`, `table`, `actions`.
 - **Hard ban:** No plugin-created windows, no modal dialogs, no HTML injection, no executable UI callbacks, and **no private APIs for first-party plugins**.
+
+## 5. The kit: `caddy`
+Before a Lua plugin's own source, the app loads one table, `caddy`, into its Lua. It is part of the app (`core/plugins/kit.blood`), so a plugin copies nothing and asks for nothing. It is there to save work and gives no extra power: everything in it goes through `host_call`, with the same permissions as a call the plugin writes itself. It cannot be changed; trying to is an error.
+
+This is a whole plugin. It asks a web page about a game when he presses a button and keeps the answer:
+
+```lua
+caddy.service('Ejemplo') -- the provider's name, for the sentences he reads
+
+local function look(request)
+    local game = caddy.game(request)
+    local address = 'https://api.example.org/players?title=' .. caddy.url_encode(game.name)
+    local body = caddy.fetch({ url = address }, { players = true }) or caddy.stop('Ejemplo no conoce este juego')
+    caddy.store('players', body.players)
+    return caddy.finish(game, 'Ejemplo: ' .. caddy.thousands(body.players) .. ' jugadores')
+end
+
+function action_invoke(raw) return caddy.answer(raw, look) end
+function ui_resolve(raw)
+    return caddy.show(raw, { ['game.context_actions'] = function() return caddy.button('example.look', 'Mirar cuánta gente juega') end })
+end
+```
+
+Its `plugin.toml` asks for `games.read`, `network`, `kv` and `jobs` and names `api.example.org` in `network`. A plugin defines only the functions it needs: `action_invoke`, `job_run`, `metadata_resolve`, `library_sync`, `ui_resolve`. Each takes one line of JSON and returns one.
+
+**When the app refuses.** `host_call` raises one word: `permission_denied`, `host_not_allowed`, `invalid_params`, `not_found`, `unsupported`, `too_large`, `bad_media`, `rate_limited`, `server_error`, `offline`, `busy`, `not_now`, `cancelled` or `failed`. The functions below either return `nil` and that word, or **end the request**: the work stops there and he reads a sentence in Spanish. Each one says which.
+
+### Requests and answers
+| Function | What it does |
+| --- | --- |
+| `caddy.service(name)` | Sets the name that the kit's sentences use. Once, at the top. |
+| `caddy.answer(raw, work)` | Reads the request, calls `work(request)` and returns what it answers as JSON. Whatever ends the request becomes `{"ok":false,"error":"..."}`, with the app's word in `detail`. |
+| `caddy.show(raw, slots)` | For `ui_resolve`. `slots` has one function for each slot; it takes the game and returns a component and its payload, or nothing. An error inside shows nothing. |
+| `caddy.button(id, label)` | A component and its payload: one button that calls `action_invoke` with that `action_id`. |
+| `caddy.stop(sentence, word)` | Ends the request with that sentence. Never returns. |
+| `caddy.explain(word, otherwise)` | The sentence for him about a refusal: what happened and what he can do. `otherwise` is used when the word is `failed` or missing. |
+| `caddy.finish(game, line)` | Counts the game, writes `line` in the activity list and returns the answer of a request that went well. |
+| `caddy.totals()` | A component and its payload with the date of the last request and how many games were asked about. For `settings.<plugin>`. |
+| `caddy.now()` | The time of the request in seconds since 1970. |
+
+### Talking to the app and the web
+| Function | What it does |
+| --- | --- |
+| `caddy.call(method, params)` | Any method of section 3. Returns the answer, or `nil` and the word. |
+| `caddy.write(method, params)` | The same for a write. It adds the `idempotency_key`, so the same write twice in a job happens once. Returns the answer when it says `ok`, else `nil` and the word. |
+| `caddy.load(key)` | What the plugin stored under `key`; `nil` when there is nothing, `nil` and the word when the app refuses. |
+| `caddy.store(key, value)` | Stores it; `nil` deletes it. A refusal ends the request. |
+| `caddy.key(provider)` | The handle for the key he gave for that provider, for `auth_handle` below. Without a key the request ends and he is told where to put it. |
+| `caddy.fetch(request, keep)` | `http.request`, with 10 seconds and 900,000 bytes unless `request` says otherwise. With `keep`, a table such as `{ name = true }`, the reply is read as JSON and only members with those names are kept, at any depth: much cheaper on a large reply. Without it the body comes as text. A 404 is `nil`; no answer, another status or a reply that is not JSON ends the request. After a 429 it asks nothing until the time the server gave. |
+
+### Games
+| Function | What it does |
+| --- | --- |
+| `caddy.game(request)` | The game of a request or of a queued job. Without one, the request ends. |
+| `caddy.find_game(id, fields)` | The game as it is now, or `nil` and the word. `fields` is optional. |
+| `caddy.store_id(game, plugin)` | Its number in the store of that library plugin, as text, or `nil`. |
+| `caddy.linked(game, pattern)` | What `pattern` captures in the game's links, or `nil` when none fits or two different ones do. |
+
+### Values and text
+| Function | What it does |
+| --- | --- |
+| `caddy.decode(text, keep)` | Reads JSON up to 32 levels deep. Returns the value, or `nil` and why it could not. A `null` member is left out; inside a list it is `caddy.null`. `keep` works as in `fetch`. |
+| `caddy.encode(value)` | Writes JSON on one line, with the names in order. A number that JSON cannot hold is an error. |
+| `caddy.list(items)` | Marks a table as a list, so that an empty one is written `[]` and not `{}`. |
+| `caddy.null` | Writes `null`. |
+| `caddy.url_encode(text)`, `caddy.utf8(code)`, `caddy.unaccent(text)` | Text for an address, the character with that number, and text with its Latin accents taken off. |
+| `caddy.thousands(n)`, `caddy.day(seconds)` | `1.234.567` and `28/12/2026`. |
+
+### Completing a game's data: `caddy.metadata`
+| Function | What it does |
+| --- | --- |
+| `title_key(name)` | A title without spaces, signs, accents or capitals, to compare two of them. |
+| `date(text)` | `2011-04-18`, `2011-04` or `2011` from the ways providers write a date, else `nil`. |
+| `on_pc(game)` | Whether the game can be one for PC. |
+| `choose(game, rows)` | The one row that is this game. Rows have `name` and, when known, `platforms` and `dates`. When none is, or it is not clear, the request ends. |
+| `check_title(game, name)` | Ends the request when a link leads to a game with another title. |
+| `complete(game, facts)` | Proposes what a provider knows and returns the answer of the request, with what changed. `facts` can have `description`, `release_date`, `critic_score`, `community_score`, the lists `genres`, `developers`, `publishers`, `features`, `tags` and `series`, `links`, `more_features` (added to the ones it has) and `pictures` (`cover`, `background`, `logo`: addresses). Lists and pictures only fill a gap. |

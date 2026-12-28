@@ -1,0 +1,52 @@
+/// The plugins' own Lua tests, in the Lua that the app uses. Too slow without a native build: scripts/test.sh --plugins
+/// Every plugin that uses the kit runs with it, with tests/plugins/app.lua as a stand-in for the app and with its own
+/// plugins/<slug>/tests/*.lua. tests/plugins/kit.lua is about the kit alone, under the limits of a real call.
+namespace playcaddy.plugins
+
+/// The kit keeps the `host_call` that it finds, so the stand-in is reached through a second name.
+priv const STAND_IN: str = "function host_call(method, params) return app_host_call(method, params) end"
+
+/// What stopped the sources, run one after another in one Lua, or nothing.
+priv fn stopped(sources: [str], max_steps: u64, max_mem_bytes: u64) -> str {
+    let vm = lua.Vm.with_limits(lua.Limits { max_steps, max_mem_bytes, max_depth: 64 }) catch { e => return e.message.clone() }
+    for source in sources {
+        if (try vm.eval(source)) is .Err(e) { return e.message.clone() }
+    }
+    ""
+}
+
+@tag("lua_native")
+test "the kit reads the largest answer within one call" {
+    provide { std.sys.SystemFs } {
+        let own = std.sys.Fs.read_text("tests/plugins/kit.lua")?
+        // Making the answer costs more than one call may; reading it may not.
+        let vm = lua.Vm.with_limits(lua.Limits { max_steps: 262_144_000, max_mem_bytes: 262_144_000, max_depth: 64 })?
+        for source in [STAND_IN.clone(), KIT.clone(), own] { let _ = vm.eval(source)? }
+        vm.collect()
+        vm.set_limits(lua.Limits { max_steps: MAX_CALL_STEPS, max_mem_bytes: 16_777_216, max_depth: 64 })
+        for name in ["whole", "cut"] {
+            if (try vm.call(name, [])) is .Err(e) { std.r#test.fail_msg("$name: ${e.message}") }
+            vm.collect()
+        }
+    }
+}
+
+@tag("lua_native")
+test "the plugin in the contract works as it is written" {
+    provide { std.sys.SystemFs } {
+        let doc = std.sys.Fs.read_text("docs/contracts/plugin-v1.md")?
+        let start = doc.find("```lua\n")?
+        let rest = doc[start + 7..doc.len()]
+        let end = rest.find("\n```")?
+        let app = std.sys.Fs.read_text("tests/plugins/app.lua")?
+        let own = r#"
+library({ id = 1, name = 'Two Words' })
+on('https://api.example.org/players?title=Two%20Words', '{"players":1234}')
+same(press('example.look').message, 'Ejemplo: 1.234 jugadores')
+same(kv.players, 1234)
+same(view('game.context_actions').payload.actions[1].id, 'example.look')
+"#
+        let why = stopped([STAND_IN.clone(), KIT.clone(), rest[0..end].clone(), "$app\n$own"], MAX_CALL_STEPS, 16_777_216)
+        if !why.is_empty() { std.r#test.fail_msg(why) }
+    }
+}
