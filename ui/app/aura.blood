@@ -5,33 +5,56 @@ priv enum AuraAsk { Clock, Home }
 priv enum AuraData { Clock(str), Home(playcaddy.renderer.AuraHome) }
 
 priv const RS_CLICK: u64 = 128
-/// Sort orders the library snapshot carries data for; the shell knows three more.
-priv fn blind_sort(live: Live) -> bool { live.full.filter.sort_by is .Added | .ReleaseDate | .CriticScore }
 
 // Input: controller, keyboard and pointer all end in `aura_press`
 
-/// True when the screen used the key.
-priv fn aura_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool {
+/// The controller spoke last: its buttons are named on screen and the pointer steps aside.
+priv fn pad_speaks(mut live: Live) {
+    if live.state.chrome.aura.pad { return }
+    live.state.chrome.aura.pad = true
+    live.pointer_rest = live.pointer
+}
+
+priv fn mouse_speaks(mut live: Live) {
+    if !live.state.chrome.aura.pad { return }
     live.state.chrome.aura.pad = false
+    live.state.frame.mark_dirty()
+}
+
+/// True when the key is dealt with. What is false goes on to the shell.
+priv fn aura_key(mut live: Live, key: ui.KeyIn, mods: playcaddy.navigation.KeyModifiers, repeated: bool, now: u64) -> bool {
+    let layer = live.state.chrome.aura.layer != .None
+    let plain = !mods.ctrl && !mods.alt
     // The first row of the filters is a text field.
-    if live.full.screen == .FilterDrawer && live.full.filter_drawer_model().selected_row_index == 0 && key is .Char(_) | .Space { return false }
-    let button: playcaddy.renderer.AuraButton = match key {
-        .Up => .Up, .Down => .Down, .Left => .Left, .Right => .Right, .Enter | .Space => .A, .Escape => .B,
-        .Char('x') | .Char('X') => .X, .Char('y') | .Char('Y') => .Y, .Char('r') | .Char('R') => .Rs,
-        .Char('m') | .Char('M') => .Menu, .Char('q') | .Char('Q') => .Lb, .Char('e') | .Char('E') => .Rb,
-        _ => return false,
+    if !layer && plain && live.full.screen == .FilterDrawer && live.full.filter_drawer_model().selected_row_index == 0 && key is .Char(_) | .Space | .Backspace { return false }
+    let button: Option<playcaddy.renderer.AuraButton> = match key {
+        .Up => .Some(.Up), .Down => .Some(.Down), .Left => .Some(.Left), .Right => .Some(.Right), .Enter | .Space => .Some(.A), .Escape => .Some(.B),
+        .Char('x') | .Char('X') if plain => .Some(.X), .Char('y') | .Char('Y') if plain => .Some(.Y), .Char('r') | .Char('R') if plain => .Some(.Rs),
+        .Char('m') | .Char('M') if plain => .Some(.Menu), .Char('q') | .Char('Q') if plain => .Some(.Lb), .Char('e') | .Char('E') if plain => .Some(.Rb),
+        _ => .None,
     }
-    if aura_use(mut live, button, now) { return true }
-    // The arrows keep the shell's own guard against keys held since before a pause.
-    if repeat_key(key).is_some() { return false }
-    live.full.dispatch_action(shell_action(button), now)
+    let .Some(b) = button else { return key != .F(11) && (layer || !shell_key(key, mods.ctrl)) }
+    if repeat_key(key) is .Some(code) && !live.full.key_may_act(code, repeated) { return true }
+    if !aura_use(mut live, b, repeated, now) { live.full.dispatch_action(shell_action(b), now) }
     true
+}
+
+/// The other keys that mean something on the sofa. Everything else the shell knows is for screens it no longer draws.
+priv fn shell_key(key: ui.KeyIn, ctrl: bool) -> bool {
+    match key {
+        .Tab | .Home | .End | .PageUp | .PageDown | .Char('f') | .Char('F') => true,
+        .Char('d') | .Char('D') | .Char('j') | .Char('J') => ctrl,
+        _ => false,
+    }
 }
 
 priv fn aura_pad(mut live: Live, actions: Vec<playcaddy.navigation.NavigationAction>, bits: u64, now: u64) {
     let filters = bits & RS_CLICK != 0 && live.state.chrome.aura.held & RS_CLICK == 0
     live.state.chrome.aura.held = bits
-    if !actions.is_empty() || filters { live.state.chrome.aura.pad = true }
+    if !actions.is_empty() || filters {
+        pad_speaks(mut live)
+        live.message = ""
+    }
     if filters { aura_press(mut live, .Rs, now) }
     for action in actions {
         let button: Option<playcaddy.renderer.AuraButton> = match action {
@@ -39,16 +62,16 @@ priv fn aura_pad(mut live: Live, actions: Vec<playcaddy.navigation.NavigationAct
             .Activate => .Some(.A), .Back => .Some(.B), .ContextMenu => .Some(.X), .ToggleFavorite => .Some(.Y),
             .ShoulderPrev => .Some(.Lb), .ShoulderNext => .Some(.Rb), .ToggleDetails | .Guide => .Some(.Menu), _ => .None,
         }
-        if button is .Some(b) { aura_press(mut live, b, now) }
-        else {
+        if button is .Some(b) { aura_press(mut live, b, now, action is .Move { .. } && live.pad.is_repeating()) }
+        else if live.state.chrome.aura.layer == .None {
             live.full.dispatch_action(action, now)
             project(mut live)
         }
     }
 }
 
-priv fn aura_press(mut live: Live, button: playcaddy.renderer.AuraButton, now: u64) {
-    if !aura_use(mut live, button, now) { live.full.dispatch_action(shell_action(button), now) }
+priv fn aura_press(mut live: Live, button: playcaddy.renderer.AuraButton, now: u64, repeated: bool = false) {
+    if !aura_use(mut live, button, repeated, now) { live.full.dispatch_action(shell_action(button), now) }
     project(mut live)
 }
 
@@ -59,20 +82,21 @@ priv fn shell_action(button: playcaddy.renderer.AuraButton) -> playcaddy.navigat
     }
 }
 
-/// What a button does beyond the shell's own rules; false leaves it to the shell.
-priv fn aura_use(mut live: Live, button: playcaddy.renderer.AuraButton, now: u64) -> bool {
+/// What a button does beyond the shell's own rules; false leaves it to the shell. A held direction
+/// (`repeated`) moves; it never opens, closes or switches anything.
+priv fn aura_use(mut live: Live, button: playcaddy.renderer.AuraButton, repeated: bool, now: u64) -> bool {
     if live.full.activity.is_open() { return false }
     let screen = live.full.screen
     if !live.full.accepts_input() {
         // A running game owns the input. Only going back to it is left.
-        if button != .A || screen != .LibraryStrip { return false }
-        if live.full.nav.selected_id is .Some(id) { primary(mut live, id) }
+        if button != .A || !(screen is .LibraryStrip | .HomeHub | .GameDetail) { return false }
+        if live.full.focused_game_id() is .Some(id) && live.focused && !another_runs(mut live, id) { primary(mut live, id) }
         return true
     }
     match live.state.chrome.aura.layer {
         .None => {},
         .Presets => {
-            use_presets(mut live, button)
+            use_presets(mut live, button, repeated)
             return true
         },
         .Options => {
@@ -80,7 +104,7 @@ priv fn aura_use(mut live: Live, button: playcaddy.renderer.AuraButton, now: u64
             return true
         },
         .Settings => {
-            use_settings(mut live, button)
+            use_settings(mut live, button, repeated)
             return true
         },
     }
@@ -92,6 +116,7 @@ priv fn aura_use(mut live: Live, button: playcaddy.renderer.AuraButton, now: u64
         .B | .Menu => return false,
         _ if reading => {},
         .Down if screen == .LibraryStrip => {
+            if repeated { return true }
             live.state.chrome.aura.cursor = live.state.chrome.aura.preset ?? 0
             live.state.chrome.aura.layer = .Presets
         },
@@ -104,10 +129,7 @@ priv fn aura_use(mut live: Live, button: playcaddy.renderer.AuraButton, now: u64
             live.full.open_library_strip(now)
             live.full.open_filter_drawer()
         },
-        .A | .Left | .Right if screen == .FilterDrawer => {
-            live.full.dispatch_action(shell_action(button), now)
-            while blind_sort(live) { live.full.dispatch_action(shell_action(button), now) }
-        },
+        .Left | .Right if screen == .FilterDrawer && repeated => {},
         _ => return false,
     }
     true
@@ -119,7 +141,7 @@ priv fn open_layer(mut live: Live, layer: playcaddy.renderer.AuraLayer) {
     live.state.chrome.aura.tab = 0
 }
 
-priv fn use_presets(mut live: Live, button: playcaddy.renderer.AuraButton) {
+priv fn use_presets(mut live: Live, button: playcaddy.renderer.AuraButton, repeated: bool) {
     // "Ocultos" closes the list and has no place in the living room.
     let count = live.state.chrome.presets.len() - (if live.state.chrome.presets.any({ p => p.label == "Ocultos" }) { 1 } else { 0 })
     let at = live.state.chrome.aura.cursor
@@ -130,7 +152,7 @@ priv fn use_presets(mut live: Live, button: playcaddy.renderer.AuraButton) {
             live.state.chrome.aura.layer = .None
             live.full.apply_filter(preset_filter(live, at))
         },
-        .Up | .B | .Down => { live.state.chrome.aura.layer = .None },
+        .Up | .B if !repeated => { live.state.chrome.aura.layer = .None },
         _ => {},
     }
 }
@@ -208,7 +230,7 @@ priv fn setting_rows(live: Live, tab: u64) -> Vec<(AuraSetting, playcaddy.render
     }
 }
 
-priv fn use_settings(mut live: Live, button: playcaddy.renderer.AuraButton) {
+priv fn use_settings(mut live: Live, button: playcaddy.renderer.AuraButton, repeated: bool) {
     let view = live.state.chrome.aura
     let count = setting_rows(live, view.tab).len()
     match button {
@@ -219,7 +241,9 @@ priv fn use_settings(mut live: Live, button: playcaddy.renderer.AuraButton) {
         },
         .B | .Menu => { live.state.chrome.aura.layer = .None },
         .Left | .Right | .A => {
-            let applied: Option<()> = try adjust_aura(mut live, setting_rows(live, view.tab)[view.cursor].clone(), if button == .Left { -1.0 } else { 1.0 })
+            let row = setting_rows(live, view.tab)[view.cursor].clone()
+            if repeated && !(row.1.value is .Share(_)) { return }
+            let applied: Option<()> = try adjust_aura(mut live, move row, if button == .Left { -1.0 } else { 1.0 })
             if applied.is_none() { live.message = "Ajuste no válido" }
         },
         _ => {},
@@ -263,17 +287,26 @@ priv fn adjust_aura(mut live: Live, move row: (AuraSetting, playcaddy.renderer.A
 // Pointer
 
 priv fn aura_message(mut live: Live, msg: playcaddy.renderer.AuraMsg, now: u64) {
-    if !live.full.accepts_input() { return }
+    live.message = ""
+    if !live.full.accepts_input() {
+        if msg is .Press(.A) | .Action(0) { aura_press(mut live, .A, now) }
+        return
+    }
     let layer = live.state.chrome.aura.layer
+    let own = msg is .Press(_) || match layer {
+        .Presets => msg is .Preset(_), .Options => msg is .Row(_) | .Step(_, _), .Settings => msg is .Row(_) | .Step(_, _) | .Tab(_),
+        .None => !(live.full.screen is .QuickMenu | .FilterDrawer) || msg is .Row(_) | .Step(_, _),
+    }
+    if !own { return }
     match msg {
         .Press(button) => aura_press(mut live, button, now),
+        .Step(i, up) if live.full.screen == .FilterDrawer => live.full.step_filter_row(i, !up),
         .Row(i) | .Step(i, _) if layer is .Options | .Settings => {
             live.state.chrome.aura.cursor = i
             aura_press(mut live, if msg is .Step(_, false) { .Left } else { .A }, now)
         },
         .Row(i) | .Step(i, _) | .Action(i) if live.full.screen is .QuickMenu | .FilterDrawer | .GameDetail => {
-            if layer == .None { panel_click(mut live, .PanelRow(i), now) }
-            while blind_sort(live) { live.full.dispatch_action(.Activate, now) }
+            panel_click(mut live, .PanelRow(i), now)
         },
         .Action(_) => { if live.full.focused_game_id() is .Some(id) { live.full.activate_game_primary(id) } },
         .Tab(i) => {
@@ -360,7 +393,7 @@ priv fn home_shelf(live: Live) -> playcaddy.renderer.AuraShelf {
 }
 
 priv fn sort_name(field: playcaddy.model.SortField) -> str {
-    match field { .Name => "Nombre", .Playtime => "Tiempo jugado", .LastActivity => "Última sesión", .HltbMain => "Duración", .Added | .ReleaseDate | .CriticScore => "" }
+    match field { .Name => "Nombre", .Playtime => "Tiempo jugado", .LastActivity => "Última sesión", .HltbMain => "Duración", .Added => "Añadido", .ReleaseDate => "Lanzamiento", .CriticScore => "Crítica" }
 }
 
 priv fn aura_panel(live: Live) -> Option<playcaddy.renderer.AuraPanel> {
