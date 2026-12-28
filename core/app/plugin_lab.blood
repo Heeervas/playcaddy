@@ -1,0 +1,151 @@
+/// A tool, not part of the app: runs plugins in real children on Linux, against a copy of a library.
+///   blood build --release playcaddy.app.main -o CHILD && blood build playcaddy.plugin_lab.main -o LAB
+///   LAB_ROOT     a profile folder with a playcaddy.sqlite that may be written
+///   LAB_PLUGINS  the plugins folder
+///   LAB_CHILD    this program built for Linux, which serves `--plugin-host`
+///   LAB_ASKS     a file of lines: plugin, a tab, "action.invoke", "library.sync", a job kind or "view", a tab, JSON
+namespace playcaddy.plugin_lab
+
+/// Children 1 and 2: the runner never has more.
+priv struct Lab { one: Option<std.sys.IoChild> = .None, two: Option<std.sys.IoChild> = .None }
+
+priv fn swap_child(mut lab: Lab, id: u64, move child: Option<std.sys.IoChild>) -> Option<std.sys.IoChild> {
+    if id == 1 { std.mem.replace(mut lab.one, move child) } else { std.mem.replace(mut lab.two, move child) }
+}
+
+priv fn drop_child(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if move child is .Some(c) { std.sys.IoChild.abort(move c) }
+}
+
+priv fn end_lab(move lab: Lab) needs { std.sys.Process } {
+    drop_child(move lab.one)
+    drop_child(move lab.two)
+}
+
+priv fn take_child(mut lab: Lab, id: u64) -> Option<std.sys.IoChild> { swap_child(mut lab, id, .None) }
+
+priv fn put_back(mut lab: Lab, id: u64, move child: std.sys.IoChild) needs { std.sys.Process } { drop_child(swap_child(mut lab, id, .Some(move child))) }
+
+priv layer LabChildren(lab: view Mutex<Lab>, exe: str): playcaddy.app.PluginChildren needs { std.sys.Process } {
+    fn start(_plugin: playcaddy.model.PluginManifest, dir: str) -> u64 fails { playcaddy.app.AppError } {
+        let cmd = std.sys.command(exe)
+        cmd.args = ["--plugin-host"]
+        cmd.cwd = dir.clone()
+        let options = std.sys.SpawnOptions.piped()
+        options.own_group = true
+        let child = std.sys.spawn_io(cmd, options) catch { _ => fail playcaddy.app.AppError.Plugin }
+        lab.with { l =>
+            let id: u64 = if l.one.is_none() { 1 } else { 2 }
+            put_back(mut l, id, move child)
+            id
+        }
+    }
+    fn read(child: u64, errors: bool) -> Option<Vec<u8>> {
+        lab.with { l =>
+            let .Some(c) = take_child(mut l, child) else { return .None }
+            let into = std.bytes.Bytes.new()
+            let got = if errors { try c.read_stderr_within(mut into, 0) } else { try c.read_stdout_within(mut into, 0) }
+            put_back(mut l, child, move c)
+            match got {
+                .Ok(0) => .None,
+                .Ok(_) => .Some(into.view_of().to_vec()),
+                .Err(e) => if e.kind == .TimedOut { .Some([]) } else { .None },
+            }
+        }
+    }
+    fn write(child: u64, data: [u8]) -> u64 {
+        lab.with { l =>
+            let .Some(c) = take_child(mut l, child) else { return 0 }
+            let taken = c.write_some(data) ?? 0
+            put_back(mut l, child, move c)
+            taken
+        }
+    }
+    fn ended(child: u64) -> bool {
+        lab.with { l =>
+            let .Some(c) = take_child(mut l, child) else { return true }
+            let gone = (c.try_wait() ?? .None).is_some()
+            put_back(mut l, child, move c)
+            gone
+        }
+    }
+    fn close(child: u64) {
+        lab.with { l => drop_child(take_child(mut l, child)) }
+    }
+}
+
+priv layer NoGame: playcaddy.app.GameHost {
+    fn start(_plan: playcaddy.launch.LaunchPlan) fails { playcaddy.app.AppError } { fail playcaddy.app.AppError.Launch }
+    fn exited() -> bool { false }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    lab_run() catch { e => {
+        std.sys.Stdio.eprintln("$e")
+        return 1
+    } }
+    0
+}
+
+priv fn lab_run() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { playcaddy.app.AppError } {
+    provide { NoGame } {
+        let app = playcaddy.app.AppRuntime.open(std.sys.Env.var("LAB_ROOT") ?? "", playcaddy.app.Startup {}, "ui/locales")?
+        app.plugins_dir = std.sys.Env.var("LAB_PLUGINS") ?? ""
+        let asks = std.sys.Fs.read_text(std.sys.Env.var("LAB_ASKS") ?? "") catch { _ => fail playcaddy.app.AppError.Inbox }
+        let lab = Mutex.new(Lab {})
+        defer end_lab(Mutex.into_inner(move lab))
+        let runner = playcaddy.app.PluginRunner.new()
+                provide { LabChildren(lab, std.sys.Env.var("LAB_CHILD") ?? "") } {
+            for line in asks.lines() {
+                let parts = line.split("\t")
+                if parts.len() < 3 { continue }
+                let started = std.sys.Clock.now()
+                app.save_settings([("plugins.enabled_plugins", "[\"${parts[0]}\"]")])?
+                if parts[1] == "view" {
+                    let ask = std.json.Cursor.new(parts[2])
+                    let slots: Vec<str> = []
+                    for m in app.plugins()? { if m.id == parts[0] { slots = [b.slot.clone() for b in m.ui_bindings] } }
+                    runner.ask(playcaddy.app.ViewAsk { plugin: parts[0].clone(), game_id: ask.i64_or("game_id", 0) ?? 0, slots })
+                } else {
+                    app.queue_work(playcaddy.jobs.Request { plugin_id: parts[0].clone(), kind: parts[1].clone(), payload_json: parts[2].clone(), priority: .Interactive })?
+                }
+                // Until nothing of this plugin is left, also the jobs it queued itself.
+                let steps: u64 = 0
+                loop {
+                    app.run_plugins(mut runner)?
+                    let _ = try app.pump()
+                    if !runner.busy() && !waiting(app.root)? { break }
+                    if std.sys.Clock.now() - started > 240_000_000_000 { break }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                    steps += 1
+                }
+                let ms = (std.sys.Clock.now() - started) / 1_000_000
+                for view in runner.take_views() {
+                    for part in view.parts { say("LAB\t${view.plugin}\tview\t${part.slot}\t${part.component}\t${part.payload}") }
+                    say("LAB\t${view.plugin}\tview\tdone\t${view.parts.len()}\t$ms ms")
+                }
+                if parts[1] != "view" {
+                    let db = jobs_table(app.root)?
+                    defer bsqlite.Database.close(move db)
+                    let rows = db.query("SELECT kind, status, COALESCE(last_error, ''), payload_json FROM jobs ORDER BY id") catch { _ => fail playcaddy.app.AppError.Jobs }
+                    for row in rows.rows { say("LAB\t${parts[0]}\t${row.vals[0].as_str() ?? ""}\t${row.vals[1].as_str() ?? ""}\t${row.vals[2].as_str() ?? ""}\t$ms ms\t${row.vals[3].as_str() ?? ""}") }
+                    let _ = db.exec("DELETE FROM jobs") catch { _ => fail playcaddy.app.AppError.Jobs }
+                }
+            }
+            app.stop_plugins(mut runner)
+        }
+    }
+}
+
+priv fn jobs_table(root: str) -> bsqlite.Database needs { std.sys.Fs } fails { playcaddy.app.AppError } {
+    bsqlite.Database.open_rw(std.path.join(root, "playcaddy.sqlite")) catch { _ => fail playcaddy.app.AppError.Database }
+}
+
+priv fn waiting(root: str) -> bool needs { std.sys.Fs } fails { playcaddy.app.AppError } {
+    let db = jobs_table(root)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT 1 FROM jobs WHERE status IN ('Queued', 'Running') LIMIT 1") catch { _ => fail playcaddy.app.AppError.Database }
+    !rows.is_empty()
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }

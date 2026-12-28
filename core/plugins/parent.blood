@@ -7,10 +7,14 @@ priv const MAX_CALLS: u64 = 20_000
 
 priv enum Stage { Starting, Working, Over }
 
+/// One thing a child is asked to do, with its one JSON object.
+pub struct PluginWork { pub method: str, pub params: str }
+
 pub struct Conversation {
     priv manifest: playcaddy.model.PluginManifest,
-    priv method: str,
-    priv params: str,
+    priv works: Vec<PluginWork>,
+    /// The work it is doing now.
+    priv at: u64 = 0,
     priv stage: Stage = .Starting,
     /// The start of a line whose end has not arrived.
     priv partial: std.bytes.Bytes,
@@ -23,16 +27,18 @@ pub enum PluginEvent {
     Call { id: jsonrpc.Id, method: str, params: str },
     /// It asked for something its manifest does not allow, and was told so.
     Refused { method: str },
-    /// The result of the work it was started for, as JSON.
-    Answer { result: str },
+    /// The result of work number `at`, as JSON.
+    Answer { at: u64, result: str },
+    /// Work number `at` failed inside the plugin, which still lives.
+    Failed { at: u64 },
     /// It did not keep to the protocol. Nothing it says afterwards counts.
     Broken { reason: str },
 }
 
-/// `method` is what the child is started for and `params` its one JSON object.
-pub fn Conversation.open(manifest: playcaddy.model.PluginManifest, method: str, params: str) -> Conversation {
+/// The child does the works one after another and is then told to stop.
+pub fn Conversation.open(manifest: playcaddy.model.PluginManifest, works: Vec<PluginWork>) -> Conversation {
     let c = Conversation {
-        manifest: manifest.clone(), method: method.clone(), params: params.clone(),
+        manifest: manifest.clone(), works: works.clone(),
         partial: std.bytes.Bytes.new(), outgoing: std.bytes.Bytes.new(),
     }
     c.ask("start", "initialize", "{\"protocol\":1}")
@@ -99,6 +105,7 @@ priv fn Conversation.take_line(mut c: Conversation, line: str, mut events: Vec<P
         events.push(garbled)
         return
     } }
+    let awaited = jsonrpc.Id.Str("work-${c.at}")
     match message {
         .Request(request) if c.stage is .Working => c.take_call(request, mut events),
         .Response(response) if response.id == jsonrpc.Id.Str("start") && c.stage is .Starting => {
@@ -108,17 +115,15 @@ priv fn Conversation.take_line(mut c: Conversation, line: str, mut events: Vec<P
                 return
             }
             c.stage = .Working
-            let method = c.method.clone()
-            let params = std.mem.take(mut c.params)
-            c.ask("work", method, params)
+            c.ask_next()
         },
-        .Response(response) if response.id == jsonrpc.Id.Str("work") && c.stage is .Working => {
-            c.stage = .Over
+        .Response(response) if response.id == awaited && c.stage is .Working => {
             match response.outcome {
-                .Result(raw) => events.push(.Answer { result: raw.clone() }),
-                .Error(_) => events.push(.Broken { reason: "falló mientras trabajaba" }),
+                .Result(raw) => events.push(.Answer { at: c.at, result: raw.clone() }),
+                .Error(_) => events.push(.Failed { at: c.at }),
             }
-            c.ask("stop", "shutdown", "{}")
+            c.at += 1
+            c.ask_next()
         },
         .Notification(_) => (),
         _ => {
@@ -127,6 +132,18 @@ priv fn Conversation.take_line(mut c: Conversation, line: str, mut events: Vec<P
         },
     }
 }
+
+priv fn Conversation.ask_next(mut c: Conversation) {
+    if c.at < c.works.len() {
+        let work = c.works[c.at].clone()
+        return c.ask("work-${c.at}", work.method, work.params)
+    }
+    c.stage = .Over
+    c.ask("stop", "shutdown", "{}")
+}
+
+/// Whether every work has its answer.
+pub fn Conversation.finished(c: Conversation) -> bool { c.at == c.works.len() }
 
 priv fn Conversation.take_call(mut c: Conversation, request: jsonrpc.Request, mut events: Vec<PluginEvent>) {
     c.calls += 1
