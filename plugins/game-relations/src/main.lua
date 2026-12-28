@@ -1,8 +1,10 @@
--- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
+-- Protocol v1 JSON strings. No module loader in the sandbox.
 local null, array = {}, {}
-local function list() return setmetatable({}, array) end
-local function is_list(v) return getmetatable(v) == array end
-local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+local function list(t) return type(t) == 'table' and getmetatable(t) == array end
+local function object(t) return type(t) == 'table' and t ~= null and not list(t) end
+local escapes = {['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t'}
+local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\'}
+for i = 0, 31 do ESC_MAP[string.char(i)] = string.format('\\u%04x', i) end
 
 local function utf8(n)
     local function tail(x) return 128 + math.floor(x) % 64 end
@@ -12,38 +14,38 @@ local function utf8(n)
     return string.char(240 + math.floor(n / 262144), tail(n / 4096), tail(n / 64), tail(n))
 end
 
+local sub, find, byte, match = string.sub, string.find, string.byte, string.match
 local function decode(s)
-    assert(type(s) == 'string' and #s <= 65536)
-    local pos, sub, find = 1, string.sub, string.find
-    local function peek()
-        local c = sub(s, pos, pos)
-        if c > ' ' then return c end
+    assert(type(s) == 'string' and #s <= 1048576)
+    local pos = 1
+    local function skip_space()
         pos = find(s, '[^ \r\n\t]', pos) or #s + 1
         return sub(s, pos, pos)
     end
     local function hex()
-        local h = s:match('^%x%x%x%x', pos)
+        local h = assert(match(s, '^%x%x%x%x', pos))
         pos = pos + 4
-        return tonumber(assert(h), 16)
+        return tonumber(h, 16)
     end
     local function quoted()
         local parts
         pos = pos + 1
         while true do
-            local stop = assert(find(s, '["\\%c]', pos))
-            local text, c = sub(s, pos, stop - 1), sub(s, stop, stop)
+            local stop = assert(find(s, '["\\%z\1-\31]', pos))
+            local part = sub(s, pos, stop - 1)
             pos = stop + 1
-            if not parts and c == '"' then return text end
+            local c = sub(s, stop, stop)
+            if c == '"' and not parts then return part end
             parts = parts or {}
-            parts[#parts + 1] = text
+            parts[#parts + 1] = part
             if c == '"' then return table.concat(parts) end
             assert(c == '\\')
-            local esc = s:sub(pos, pos)
+            local esc = sub(s, pos, pos)
             pos = pos + 1
             if esc == 'u' then
                 local n = hex()
                 if n >= 55296 and n <= 56319 then
-                    assert(s:sub(pos, pos + 1) == '\\u')
+                    assert(sub(s, pos, pos + 1) == '\\u')
                     pos = pos + 2
                     local low = hex()
                     assert(low >= 56320 and low <= 57343)
@@ -58,266 +60,430 @@ local function decode(s)
     end
     local function value(depth)
         assert(depth <= 16)
-        local c = peek()
-        if c == '"' then return quoted() end
+        local c = sub(s, pos, pos)
+        if c <= ' ' then c = skip_space() end
+        if c == '"' then
+            local plain, next_pos = match(s, '^"([^"\\%z\1-\31]*)"()', pos)
+            if not next_pos then return quoted() end
+            pos = next_pos
+            return plain
+        end
         if c == '{' or c == '[' then
             local result, close = {}, c == '{' and '}' or ']'
+            local is_object, null_keys = c == '{', nil
+            if not is_object then setmetatable(result, array) end
             pos = pos + 1
-            if peek() ~= close then
-                local seen = c == '{' and {}
+            local first = sub(s, pos, pos)
+            if first <= ' ' then first = skip_space() end
+            if first ~= close then
                 while true do
-                    if seen then
-                        assert(peek() == '"')
-                        local key = quoted()
-                        assert(not seen[key] and peek() == ':')
-                        seen[key] = true
-                        pos = pos + 1
-                        local v = value(depth + 1)
-                        if v ~= null then result[key] = v end
+                    if is_object then
+                        -- Compact field names include the colon in one scan. Escaped
+                        -- keys and spaced JSON still use the full string parser.
+                        local key, digits, next_pos = match(s, '^"([%w_]+)":(%d*)()', pos)
+                        if next_pos then
+                            pos = next_pos
+                        else
+                            assert(skip_space() == '"')
+                            key = quoted()
+                            assert(skip_space() == ':')
+                            pos = pos + 1
+                        end
+                        assert(result[key] == nil and depth < 16)
+                        -- Compact counters and IDs dominate library snapshots.
+                        local v
+                        if next_pos and digits ~= '' then
+                            local suffix = byte(s, pos)
+                            if suffix == 44 or suffix == 125 then -- comma or closing brace
+                                assert(#digits == 1 or byte(digits) ~= 48)
+                                v = assert(tonumber(digits))
+                                assert(v < math.huge)
+                            else
+                                -- A fraction or exponent needs the full number grammar.
+                                pos = pos - #digits
+                            end
+                        end
+                        if v == nil then v = value(depth + 1) end
+                        result[key] = v
+                        if v == null then
+                            null_keys = null_keys or {}
+                            null_keys[#null_keys + 1] = key
+                        end
                     else
-                        -- Keep null array slots so ipairs reaches later elements.
                         result[#result + 1] = value(depth + 1)
                     end
-                    local delimiter = peek()
-                    if delimiter == close then break end
-                    assert(delimiter == ',')
+                    local sep = sub(s, pos, pos)
+                    if sep <= ' ' then sep = skip_space() end
+                    if sep == close then break end
+                    assert(sep == ',')
                     pos = pos + 1
                 end
             end
             pos = pos + 1
-            if c == '[' then setmetatable(result, array) end
+            -- Keep nulls until duplicate-key validation finishes.
+            if null_keys then
+                for _, key in ipairs(null_keys) do result[key] = nil end
+            end
             return result
         end
-        local token = assert(s:match('^[%w%.%+%-]+', pos))
+        local token = assert(match(s, '^[%w%.%+%-]+', pos))
         pos = pos + #token
         if token == 'null' then return null end
         if token == 'true' then return true end
         if token == 'false' then return false end
-        if #token <= 16 and token:match('^[1-9]%d*$') then return tonumber(token) end
-        local mantissa = token:gsub('[eE][+-]?%d+$', '')
+        -- Lua's tonumber also accepts hex, leading plus and incomplete decimals.
+        local mantissa = token:match('^([^eE]+)[eE][+-]?%d+$') or token
         assert(not mantissa:match('^%-?0%d'))
         assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
-        local number = assert(tonumber(token))
-        assert(math.abs(number) < math.huge)
-        return number
+        local n = assert(tonumber(token))
+        assert(math.abs(n) < math.huge)
+        return n
     end
     local result = value(0)
-    assert(peek() == '')
+    assert(skip_space() == '')
     return result
 end
 
-local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
-    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
-for i = 0, 31 do
-    local c = string.char(i)
-    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
-end
-
--- Only encode locally built objects, lists, strings, booleans and integers.
-local encoded_fields = {}
+-- Only fixed-schema objects and ordered arrays are emitted. Keep field order
+-- stable across worker restarts for the content fingerprint.
 local function encode(v)
     if v == null or v == nil then return 'null' end
-    if type(v) == 'number' then return string.format('%.0f', v) end
+    if type(v) == 'number' then return string.format(v % 1 == 0 and '%.0f' or '%.15g', v) end
     if type(v) == 'boolean' then return tostring(v) end
-    if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
-    end
+    if type(v) == 'string' then return '"' .. v:gsub('["\\%z\1-\31]', ESC_MAP) .. '"' end
     local out = {}
-    if #v > 0 or is_list(v) then
+    if #v > 0 or list(v) then
         for i, item in ipairs(v) do out[i] = encode(item) end
         return '[' .. table.concat(out, ',') .. ']'
     end
-    for k, item in pairs(v) do
-        -- Object keys are the plugin's fixed vocabulary, not user data.
-        encoded_fields[k] = encoded_fields[k] or encode(k) .. ':'
-        out[#out + 1] = encoded_fields[k] .. encode(item)
-    end
-    table.sort(out) -- Stable field order for write identities (fixed-size objects).
+    for k in pairs(v) do out[#out + 1] = k end
+    table.sort(out)
+    for i, k in ipairs(out) do out[i] = encode(k) .. ':' .. encode(v[k]) end
     return '{' .. table.concat(out, ',') .. '}'
 end
 
--- Retry fingerprint, not authentication. Both products stay exact in Lua doubles.
-local function write_key(op, payload)
-    local a, b, byte_at = 0, 0, string.byte
-    for i = 1, #payload, 2 do
-        local hi, lo = byte_at(payload, i, i + 1)
-        local word = hi * 256 + (lo or 0)
-        a = (a * 65537 + word) % 4294967291
-        b = (b * 65539 + word) % 4294967279
-    end
-    return string.format('game-relations:%s:%d:%08x%08x', op, #payload, a, b)
-end
-
-local function rpc(method, args, op)
-    local payload = encode(args)
-    if op then
-        -- Writes always have nonempty named params. Reuse the exact bytes hashed.
-        payload = '{"idempotency_key":"' .. write_key(op, payload) .. '",' .. payload:sub(2)
-    end
-    local ok, raw = pcall(host_call, method, payload)
+-- `once` names a write, so that the same one repeated by a job changes nothing.
+local function rpc(method, args, once)
+    if once then args.idempotency_key = 'game-relations:' .. once end
+    local ok, raw = pcall(host_call, method, encode(args))
     if not ok then return nil end
     local parsed, result = pcall(decode, raw)
-    if not parsed or result == false or result == null then return nil end
-    if type(result) == 'table' and (result.error or result.ok == false) then return nil end
-    return result
+    if parsed and object(result) and result.ok ~= false then return result end
 end
+
+-- What he reads when something fails. `code` is for the tests and whoever looks at the job.
+local said = {
+    library_unavailable = 'No se pudo leer tu biblioteca',
+    not_saved = 'No se pudieron guardar las relaciones',
+    too_many = 'Tu biblioteca tiene demasiados juegos para relacionarlos todos',
+    not_queued = 'Las relaciones se quedaron a medias, vuelve a intentarlo',
+    unknown_action = 'Game Relations no conoce esa acción',
+}
+local function failure(code) return encode({ok = false, code = code, error = said[code]}) end
 
 local function valid_id(id)
     return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
 end
 
-local function failure(reason)
-    return encode({ok = false, error = reason})
+local function load(key)
+    local reply = rpc('kv.get', {key = key})
+    return reply and reply.value
 end
 
-function initialize() return '{"protocol":1}' end
-function shutdown() return '{"ok":true}' end
-
-local function save(key, value)
-    return rpc('kv.set', {key = key, value = value}, 'kv')
+local function save(key, value, step)
+    return rpc('kv.set', {key = key, value = value}, key .. ':' .. step)
 end
 
 local function ui(slot, component, payload)
     return encode({slot = slot, component = component, payload = payload})
 end
 
+function initialize() return '{"protocol":1}' end
+function shutdown() return '{"ok":true}' end
 function metadata_resolve() return 'null' end
 
-local function snapshot(p)
-    if p.has_more or p.truncated then return nil, 'partial_snapshot' end
-    local result = p
-    if p.games == nil then
-        result = rpc('games.query', {include_hidden = true, hide_secondary_duplicates = false})
-    end
-    if type(result) ~= 'table' or not is_list(result.games) then return nil, 'invalid_snapshot' end
-    if result.has_more or result.truncated then return nil, 'partial_snapshot' end
-    local seen = {}
-    for _, game in ipairs(result.games) do
-        if type(game) ~= 'table' or not valid_id(game.id) or seen[game.id] then
-            return nil, 'invalid_game'
-        end
-        seen[game.id] = true
-    end
-    return result.games
+-- What one term in common is worth. The first letter keeps the kinds apart in the index.
+local kinds = {{field = 'series', mark = 's', weight = 16}, {field = 'developers', mark = 'd', weight = 8},
+    {field = 'publishers', mark = 'p', weight = 4}, {field = 'genres', mark = 'g', weight = 2}, {field = 'tags', mark = 't', weight = 1}}
+local weight_of = {}
+for _, kind in ipairs(kinds) do weight_of[kind.mark] = kind.weight end
+
+local PAGE = 600        -- games indexed by one job
+local STEPS = 9200000   -- of the 10 million a call has, by the estimates below
+local BLOCK = 16        -- neighbours are stored for this many ids at a time
+local TOP = 5
+local KIND = 'game-relations.step'
+
+-- The whole work is a chain of jobs. `work` says where it goes and `run` tells a chain that a newer one has
+-- taken its place. First each page of games becomes an `index:<n>` value, then every game is scored against
+-- that index, which no longer changes whatever happens to the library meanwhile.
+local function next_job(work)
+    local step = encode(work.run) .. ':' .. work.stage .. ':' .. encode(work.after)
+    if not save('work', work, step) then return failure('not_saved') end
+    local payload = {run = work.run, stage = work.stage, after = work.after}
+    if not rpc('jobs.enqueue', {kind = KIND, payload = payload}, step) then return failure('not_queued') end
+    return encode({ok = true, pending = true, stage = work.stage, after = work.after})
 end
 
--- Keep term spaces separate except series/franchise. One vote per term per game.
-local weights = {series = 16, developers = 8, publishers = 4, genres = 2, tags = 1}
-local function index_games(games)
-    local index, profiles, titles = {}, {}, {}
-    for i, game in ipairs(games) do
-        local profile, seen = {}, {}
-        profiles[i] = profile
-        local name = game.name or game.title
-        if type(name) == 'string' and #name <= 256 and name:find('%S') then titles[game.id] = name end
-        for field, values in pairs(game) do
-            local kind = field == 'franchise' and 'series' or field
-            if weights[kind] then
-                if type(values) == 'string' then values = {values}
-                elseif not is_list(values) then return nil end
-                for _, value in ipairs(values) do
-                    if type(value) ~= 'string' then return nil end
-                    local term = value:lower():gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '')
-                    local key = kind .. ':' .. term
-                    if term ~= '' and not seen[key] then
-                        seen[key] = true
-                        local posting = index[key] or {weight = weights[kind]}
-                        index[key] = posting
-                        posting[#posting + 1] = game.id
-                        profile[#profile + 1] = posting
-                    end
-                end
+-- Reading the index back is what every scoring job repeats, so it is written in the cheapest form there is:
+-- each term is a number of three characters, and 0 ends the terms of a game.
+local BASE, ZERO, MAX_TERMS = 44, 48, 44 * 44 * 44 - 1 -- '0' to '[', which JSON never escapes
+local function packed(n)
+    return string.char(ZERO + math.floor(n / (BASE * BASE)), ZERO + math.floor(n / BASE) % BASE, ZERO + n % BASE)
+end
+
+-- The terms known so far, numbered in the order they were found.
+local function load_terms(work)
+    local numbers, names = {}, {}
+    if work.parts == 0 then return numbers, names end
+    local known = load('terms')
+    if type(known) ~= 'string' then return nil end
+    for term in known:gmatch('[^|]+') do
+        names[#names + 1] = term
+        numbers[term] = #names
+    end
+    return numbers, names
+end
+
+-- The terms of a game, once each and without case.
+local function pack_game(game, numbers, names)
+    local used, out = {}, {}
+    for _, kind in ipairs(kinds) do
+        for _, label in ipairs(list(game[kind.field]) and game[kind.field] or {}) do
+            local term = kind.mark .. label:lower():gsub('%s+', ' '):gsub('|', '¦')
+            if not numbers[term] and #names < MAX_TERMS then
+                names[#names + 1] = term
+                numbers[term] = #names
+            end
+            if numbers[term] and not used[term] then
+                used[term] = true
+                out[#out + 1] = packed(numbers[term])
             end
         end
     end
-    return profiles, titles
+    return table.concat(out) .. packed(0)
 end
 
-local function related(profile, self, limit)
-    local scores = {}
-    for _, posting in ipairs(profile) do
-        for _, id in ipairs(posting) do
-            if id ~= self then scores[id] = (scores[id] or 0) + posting.weight end
-        end
+local function index_page(work)
+    local page = rpc('games.query', {after_id = work.after, limit = PAGE, include_hidden = false, hide_secondary_duplicates = true,
+        fields = {'series', 'developers', 'publishers', 'genres', 'tags'}})
+    if not page or not list(page.games) or (page.has_more and #page.games == 0) then return failure('library_unavailable') end
+    local numbers, names = load_terms(work)
+    if not numbers then return '{"ok":true,"superseded":true}' end
+    local ids, refs = {}, {}
+    for i, game in ipairs(page.games) do
+        if not object(game) or not valid_id(game.id) or game.id <= work.after then return failure('library_unavailable') end
+        work.after = game.id
+        ids[i], refs[i] = encode(game.id), pack_game(game, numbers, names)
     end
-    -- Bounded insertion, not a sort of all neighbours. Smaller IDs win ties.
-    local ids = list()
-    for id, score in pairs(scores) do
-        local pos = #ids + 1
-        while pos > 1 do
-            local prev = ids[pos - 1]
-            if scores[prev] > score or (scores[prev] == score and prev < id) then break end
-            if pos <= limit then ids[pos] = prev end
-            pos = pos - 1
-        end
-        if pos <= limit then ids[pos] = id end
-    end
-    return ids
+    work.games, work.parts = work.games + #ids, work.parts + 1
+    local step, marks = encode(work.run) .. ':' .. encode(work.parts), {}
+    for i, term in ipairs(names) do marks[i] = term:sub(1, 1) end
+    if not save('terms', table.concat(names, '|'), step) or not save('marks', table.concat(marks), step)
+        or not save('ids:' .. encode(work.parts), table.concat(ids, ','), step)
+        or not save('refs:' .. encode(work.parts), table.concat(refs), step) then return failure('not_saved') end
+    if not page.has_more then work.stage, work.after = 'score', 0 end
+    return next_job(work)
 end
 
-local function rebuild(p)
-    local limit, offset = p.top_n, p.offset
-    if limit == nil then limit = 5 end
-    if offset == nil then offset = 0 end
-    if not valid_id(limit) or limit > 10 then return failure('invalid_top_n') end
-    local games, err = snapshot(p)
-    if not games then return failure(err) end
-    if offset ~= 0 and (not valid_id(offset) or offset >= #games) then return failure('invalid_offset') end
-    local profiles, titles = index_games(games)
-    if not profiles then return failure('invalid_taxonomy') end
-    -- A popular genre can induce a clique. Page *targets*, never candidates:
-    -- charge even unmatched games for ranking and KV writes. Always advance.
-    local budget, saved = 1152, 0
-    for i = offset + 1, #games do
-        local game = games[i]
-        local cost = 64
-        for _, posting in ipairs(profiles[i]) do cost = cost + #posting end
-        if saved > 0 and cost > budget then
-            return encode({ok = true, saved = saved, next_offset = i - 1})
-        end
-        budget = budget - cost
-        local ids = related(profiles[i], game.id, limit)
-        local labels = list()
-        for j, id in ipairs(ids) do labels[j] = titles[id] or ('#' .. encode(id)) end
-        local record = {game_id = game.id, related_ids = ids, labels = labels}
-        if not save('related:' .. encode(game.id), record) then
-            return encode({ok = false, error = 'cache_failed', saved = saved, next_offset = i - 1})
-        end
-        saved = saved + 1
-    end
-    return encode({ok = true, saved = saved})
+-- A value written here in plain characters, without the cost of looking at each one for escapes.
+local function load_plain(key)
+    local ok, raw = pcall(host_call, 'kv.get', encode({key = key}))
+    if ok and sub(raw, 1, 10) == '{"value":"' and sub(raw, -2) == '"}' then return sub(raw, 11, -3) end
 end
 
-function library_sync(raw) return rebuild(decode(raw)) end
-function job_run(raw) return rebuild(decode(raw)) end
+-- Every term as the list of places of its games, and the set of terms of each game. The third result is
+-- about what reading them cost.
+local function load_index(work)
+    local marks, ids, terms, has, spent = load_plain('marks'), {}, {}, {}, 0
+    if not marks then return nil end
+    for n = 1, #marks do terms[n] = {weight = weight_of[sub(marks, n, n)]} end
+    for n = 1, work.parts do
+        local some_ids, refs = load_plain('ids:' .. encode(n)), load_plain('refs:' .. encode(n))
+        if not some_ids or not refs then return nil end
+        local place = #ids + 1
+        for id in some_ids:gmatch('%d+') do ids[#ids + 1] = tonumber(id) end
+        local mine = {}
+        for i = 1, #refs, 3 do
+            local a, b, c = byte(refs, i, i + 2)
+            local entry = terms[((a - ZERO) * BASE + b - ZERO) * BASE + c - ZERO]
+            if entry then
+                entry[#entry + 1] = place
+                mine[entry] = true
+            else
+                has[place], mine, place = mine, {}, place + 1
+            end
+        end
+        spent = spent + #refs * 25
+    end
+    return ids, has, spent + #marks * 30
+end
+
+-- Puts a game among the best found, higher score first and then smaller id. `best` never passes TOP.
+local function keep(best, place, score)
+    local at = #best + 1
+    while at > 1 and (best[at - 1].score < score or (best[at - 1].score == score and best[at - 1].place > place)) do
+        if at <= TOP then best[at] = best[at - 1] end
+        at = at - 1
+    end
+    if at <= TOP then best[at] = {place = place, score = score} end
+end
+
+local function shorter(a, b) return #a < #b end
+
+-- Whether TOP of the games seen have more than `left`. The best ones were seen first.
+local function decided(seen, scores, left)
+    local above = 0
+    for i = 1, #seen do
+        if scores[seen[i]] > left then
+            above = above + 1
+            if above == TOP then return true end
+        end
+    end
+    return false
+end
+
+-- The best neighbours of the game in one place, exactly, without adding up the whole library. Its terms go
+-- from the rarest to the most common. As soon as TOP games have more than all the terms left could give,
+-- only the games seen so far can still win, and each of those is dropped when it no longer can.
+local function related(self, ids, has)
+    local entries, left = {}, 0
+    for entry in pairs(has[self]) do
+        entries[#entries + 1] = entry
+        left = left + entry.weight
+    end
+    table.sort(entries, shorter)
+    local scores, seen, spent, used = {[self] = 0}, {}, 10000, 0
+    for i, entry in ipairs(entries) do
+        if #entry > 60 and #seen >= TOP then
+            spent = spent + #seen * 10
+            if decided(seen, scores, left) then break end
+        end
+        local weight = entry.weight
+        for j = 1, #entry do
+            local place = entry[j]
+            local score = scores[place]
+            if score then
+                scores[place] = score + weight
+            else
+                scores[place] = weight
+                seen[#seen + 1] = place
+            end
+        end
+        spent, left, used = spent + #entry * 24, left - weight, i
+    end
+    local best, floor = {}, 0
+    for i = 1, #seen do
+        local place = seen[i]
+        local most = scores[place] + left
+        if most >= floor then
+            local terms = has[place]
+            for n = used + 1, #entries do
+                if not terms[entries[n]] then most = most - entries[n].weight end
+                if most < floor then break end
+            end
+            if most >= floor then
+                keep(best, place, most)
+                floor = best[TOP] and best[TOP].score or 0
+            end
+        end
+    end
+    spent = spent + #seen * 30
+    for i, found in ipairs(best) do best[i] = encode(ids[found.place]) end
+    return table.concat(best, ','), spent
+end
+
+-- Nothing but the neighbours stays.
+local function clean(work)
+    local step = 'done:' .. encode(work.run)
+    for n = 1, work.parts do
+        save('ids:' .. encode(n), null, step)
+        save('refs:' .. encode(n), null, step)
+    end
+    for _, key in ipairs({'terms', 'marks', 'work'}) do save(key, null, step) end
+end
+
+-- `work.found` holds the neighbours of the ids of a block that a job left half done.
+local function score_games(work)
+    local ids, has, spent = load_index(work)
+    if not ids then return '{"ok":true,"superseded":true}' end
+    if spent > STEPS * 0.75 then
+        clean(work)
+        return failure('too_many')
+    end
+    local first = work.after + 1
+    for place = first, #ids do
+        if spent > STEPS and place > first then
+            work.after = place - 1
+            return next_job(work)
+        end
+        local block, neighbours, price = math.floor(ids[place] / BLOCK), related(place, ids, has)
+        spent, work.found = spent + price, work.found or {}
+        work.found[encode(ids[place])] = neighbours
+        if not ids[place + 1] or math.floor(ids[place + 1] / BLOCK) ~= block then
+            if not save('related:' .. encode(block), work.found, encode(work.run)) then return failure('not_saved') end
+            work.found = {}
+        end
+    end
+    if not save('summary', {games = work.games, at = work.at}, encode(work.run)) then return failure('not_saved') end
+    clean(work)
+    return encode({ok = true, games = work.games})
+end
+
+local function start(p)
+    return index_page({run = p.job_id or 0, at = p.generated_at or '', stage = 'index', after = 0, games = 0, parts = 0})
+end
+
+function library_sync(raw) return start(decode(raw)) end
+function job_run(raw)
+    local p = decode(raw)
+    local asked, work = p.payload or {}, load('work')
+    if p.kind ~= KIND or not object(work) or work.run ~= asked.run or work.stage ~= asked.stage or work.after ~= asked.after then
+        return '{"ok":true,"superseded":true}'
+    end
+    if work.stage == 'index' then return index_page(work) end
+    return score_games(work)
+end
 function action_invoke(raw)
     local p = decode(raw)
-    if (p.action or p.action_id or p.id) ~= 'game-relations.rebuild' then return failure('unknown_action') end
-    return rebuild(p)
+    if p.action_id ~= 'game-relations.rebuild' then return failure('unknown_action') end
+    return start(p)
+end
+
+local function day(at)
+    local year, month, date = tostring(at):match('^(%d+)%-(%d+)%-(%d+)')
+    return year and date .. '/' .. month .. '/' .. year or 'Nunca'
+end
+
+-- Neighbours are stored as ids; the names are read now, and a game he has hidden or removed since is left out.
+local function neighbours(id)
+    local block = load('related:' .. encode(math.floor(id / BLOCK)))
+    local ids, items, names = setmetatable({}, array), {}, {}
+    local stored = object(block) and block[encode(id)] or ''
+    for other in stored:gmatch('%d+') do ids[#ids + 1] = tonumber(other) end
+    if #ids == 0 then return nil end
+    local reply = rpc('games.query', {game_ids = ids, fields = {'name'}, include_hidden = false})
+    for _, game in ipairs(reply and reply.games or {}) do names[game.id] = game.name end
+    for _, other in ipairs(ids) do
+        if names[other] then
+            items[#items + 1] = {game_id = other, title = (names[other]:gsub('<', '('):gsub('>', ')'))}
+        end
+    end
+    if #items > 0 then return {title = 'Juegos relacionados', items = items} end
 end
 
 function ui_resolve(raw)
     local p = decode(raw)
     if p.slot == 'game.context_actions' then
-        return ui(p.slot, 'actions', {actions = {{id = 'game-relations.rebuild', label = 'Rebuild relations'}}})
+        return ui(p.slot, 'actions', {actions = {{id = 'game-relations.rebuild', label = 'Volver a relacionar los juegos de la biblioteca'}}})
     elseif p.slot == 'settings.game-relations' then
-        return ui(p.slot, 'metadata-rows', {rows = {{label = 'Related Games', value = 'Top 5 by default (1–10)'},
-            {label = 'Weights', value = 'Series 16 · Developer 8 · Publisher 4 · Genre 2 · Tag 1'}}})
+        local summary = load('summary')
+        local rows = {{label = 'Últimas relaciones', value = day(object(summary) and summary.at)}}
+        if object(summary) then rows[2] = {label = 'Juegos relacionados entre sí', value = encode(summary.games)} end
+        return ui(p.slot, 'metadata-rows', {rows = rows})
+    elseif p.slot == 'details.game-relations' and valid_id(p.game_id) then
+        local payload = neighbours(p.game_id)
+        if payload then return ui(p.slot, 'list', payload) end
     end
-    if p.slot ~= 'details.game-relations' then return 'null' end
-    local id = p.game_id or (type(p.game) == 'table' and p.game.id)
-    if not valid_id(id) then return 'null' end
-    local result = rpc('kv.get', {key = 'related:' .. encode(id)})
-    local value = type(result) == 'table' and result.value
-    if type(value) ~= 'table' or value.game_id ~= id or not is_list(value.related_ids) then return 'null' end
-    local rows = {}
-    for i, target in ipairs(value.related_ids) do
-        if valid_id(target) and target ~= id then
-            local label = is_list(value.labels) and value.labels[i]
-            rows[#rows + 1] = {game_id = target, label = 'Related game',
-                value = type(label) == 'string' and label or ('#' .. encode(target))}
-        end
-    end
-    if #rows == 0 then return 'null' end
-    return ui(p.slot, 'metadata-rows', {title = 'Related Games', rows = rows})
+    return 'null'
 end
