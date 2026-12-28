@@ -1,79 +1,73 @@
-local passed, proposals, preview, reject, query = 0, {}
-local fixture = [[{"games":[{"id":11,"genres":["RPG","role-playing"],"tags":["Steam Cloud"],
-    "developers":["A Ltd.","A"],"publishers":["Pub"," PUB "],"series":null},
-    {"id":12,"genres":["Adventure"],"tags":["Indie"]}]}]]
-function host_call(method, raw)
-    local p = decode(raw)
-    if method == 'games.query' then
-        query = p
-        return fixture
+-- Metadata Utilities, against a stand-in for the app: tests/plugins/app.lua and shelf.lua. A proposal without `metadata`
+-- replaces the lists it has.
+local proposals
+
+METHODS['games.propose'] = function(p)
+    proposals = proposals + 1
+    assert(#p.games <= 64)
+    for _, change in ipairs(p.games) do
+        about(change.game_id)
+        for field, names in pairs(change) do
+            if field ~= 'game_id' and not row.by_hand then
+                row[field] = names
+            end
+        end
     end
-    if method == 'kv.get' then
-        if p.key == 'rules' then return '{"value":{"developers":{"aliases":{"A Ltd.":"A"}}}}' end
-        return encode({value = preview})
-    end
-    if method == 'kv.set' then preview = p.value
-    elseif method == 'games.propose' then
-        if #proposals == reject then return '{"ok":false}' end
-        proposals[#proposals + 1] = p
-    else error(method) end
-    return '{"ok":true}'
-end
-local function test(name, fn)
-    proposals, reject, query = {}, nil, nil
-    fn()
-    passed = passed + 1
-    print('ok - ' .. name)
+    return { ok = true, accepted = true }
 end
 
-test('sync only previews, even with an apply flag', function()
-    local r = decode(library_sync('{"dry_run":false}'))
-    assert(query.game_id == nil)
-    assert(r.ok and r.dry_run and preview.changed == 1 and preview.fields == 4 and #proposals == 0)
-    local settings = decode(ui_resolve('{"slot":"settings.metadata-utilities"}'))
-    assert(settings.payload.rows[2].value == '1 / 2')
-end)
+local function names(...)
+    return json_array({ ... })
+end
 
-test('apply proposes only changed arrays including explicit empty arrays', function()
-    local r = decode(action_invoke('{"action":"metadata-utilities.apply"}'))
-    assert(r.proposed == 1 and #proposals[1].games == 1)
-    local g = proposals[1].games[1]
-    assert(g.id == 11 and encode(g.genres) == '["Role-Playing"]' and encode(g.tags) == '[]')
-    assert(encode(g.developers) == '["A"]' and encode(g.publishers) == '["Pub"]' and not g.series)
-    assert(decode(job_run(encode({games = {g}, dry_run = false}))).changed == 0 and #proposals == 1)
-end)
+local function start()
+    games({
+        { id = 1, name = 'Faro', genres = names('🏰 Aventura', 'Puzle'), developers = names('Estudio Ánfora'), publishers = names('N+') },
+        { id = 2, name = 'Mar', genres = names('Aventura', '🏰 Aventura'), developers = names('Estudio-Anfora'), publishers = names('N++') },
+        { id = 3, name = 'Isla', genres = names('🏰 Aventura'), publishers = names('Estudio Ánfora'), is_hidden = true },
+        { id = 4, name = 'Cala', genres = names('Aventura') },
+    }, 3)
+    proposals = 0
+    press('metadata-utilities.look')
+    run_queue()
+end
 
-test('custom merges and blocklists preserve delimiters in retry identities', function()
-    for _, name in ipairs({'R|PG', 'R|PG', 'R:PG'}) do
-        local rules = {genres = {aliases = {RPG = name}, blocklist = {'role-playing'}}}
-        local r = decode(job_run(encode({game_id = 11, dry_run = false, rules = rules})))
-        assert(r.proposed == 1 and proposals[#proposals].games[1].genres[1] == name)
+local function buttons()
+    local found = {}
+    for i, action in ipairs(view('settings.metadata-utilities').payload.actions) do
+        found[i] = action
     end
-    local key = proposals[1].idempotency_key
-    assert(key and key == proposals[2].idempotency_key and key ~= proposals[3].idempotency_key)
+    return found
+end
+
+test('it finds the names, joins the pair he presses and looks again', function()
+    start()
+    local offered = buttons()
+    same(#offered, 4)
+    same(offered[1].label, 'Juntar los 2 de una vez')
+    same(offered[2].label, '«Aventura» pasa a ser «🏰 Aventura» en 2 juegos')
+    same(offered[3].label, '«Estudio-Anfora» pasa a ser «Estudio Ánfora» en 1 juego')
+    same(press(offered[2].id).message, 'Nombres juntados en 2 juegos')
+    same(shelf[2].genres, { '🏰 Aventura' })
+    same(shelf[2].developers, { 'Estudio-Anfora' }, 'only the pair he pressed')
+    run_queue()
+    same(#buttons(), 2)
+    fails(press(offered[3].id), 'la lista de nombres ha cambiado; abre otra vez los ajustes de este plugin')
 end)
 
-test('invalid taxonomy and conflicting rules fail before any proposals', function()
-    local r = decode(job_run('{"dry_run":false,"games":[{"id":1,"genres":["RPG"]},{"id":2,"tags":{}}]}'))
-    assert(r.error == 'invalid_taxonomy')
-    local bad = '{"dry_run":false,"rules":{"tags":{"aliases":{"a":"b","b":"c"}}}}'
-    assert(decode(job_run(bad)).error == 'invalid_rules' and #proposals == 0)
+test('all at once, and what he wrote stays', function()
+    start()
+    shelf[4].by_hand = true
+    same(press(buttons()[1].id).message, 'Nombres juntados en 1 juego; en 1 juego se quedan como los escribiste tú')
+    same(shelf[2].developers, { 'Estudio Ánfora' })
+    same(shelf[4].genres, { 'Aventura' })
+    same(proposals, 1)
 end)
 
-test('rejected second batch reports only submitted games', function()
-    local games = {}
-    for i = 1, 9 do games[i] = {id = i, genres = {'RPG'}} end
-    reject = 1
-    local r = decode(job_run(encode({games = games, dry_run = false})))
-    assert(not r.ok and r.proposed == 8 and #proposals[1].games == 8)
+test('it says when a change could not be stored', function()
+    start()
+    refused['games.propose'] = 'failed'
+    fails(press(buttons()[1].id), 'no se han podido cambiar todos los juegos; prueba otra vez')
 end)
 
-test('single-game actions scope the query and filter an overbroad reply', function()
-    local raw = '{"action":"metadata-utilities.preview","game_id":11}'
-    local r = decode(action_invoke(raw))
-    assert(r.ok and r.scanned == 1 and preview.game_id == 11 and #proposals == 0)
-    assert(query.game_id == 11 and query.include_hidden and query.hide_secondary_duplicates == false)
-    query = nil
-    r = decode(action_invoke('{"action":"metadata-utilities.apply","game_id":11}'))
-    assert(query.game_id == 11 and r.proposed == 1 and proposals[1].games[1].id == 11)
-end)
+finish_tests()

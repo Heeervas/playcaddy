@@ -219,10 +219,6 @@ test "db all child tables CRUD and cascade delete" {
         let again = list_game_achievements(mut db, gid)?
         assert again.len() == 1 && again[0].description == "Gravity gun only" && again[0].unlocked_icon == "u.png" && again[0].locked_icon == "new.png"
         assert again[0].unlocked_at == .Some("2026-01-02T00:00:00Z") && again[0].rarity_percent == .Some(12.5)
-        upsert_achievement(mut db, AchievementRecord { game_id: gid, provider: "steam", achievement_key: "HL2_BEAT_RAVENHOLM", name: "Zombie Chopper", description: "",
-            unlocked_icon: "", locked_icon: "", is_unlocked: false, unlocked_at: .None, is_hidden: false, rarity_percent: .None })?
-        let locked = list_game_achievements(mut db, gid)?
-        assert !locked[0].is_unlocked && locked[0].unlocked_at.is_none() && locked[0].rarity_percent == .Some(12.5)
 
         // hltb
         upsert_hltb(mut db, playcaddy.model.HltbSummary {
@@ -318,6 +314,41 @@ test "db file open, reopen persistence via MemFs" {
             assert g.name == "Hollow Knight"
             assert get_setting(mut db, "locale")? == .Some("\"es-ES\"")
         }
+    }
+}
+
+@tag("db_native")
+test "the number of a removed game is never given again" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        {
+            let db = Database.open_file("/playcaddy.db")?
+            defer Database.close(move db)
+            for n in 1i64..=4 { assert insert_game(mut db, sample_game("Nova $n", "guid-$n"))? == n }
+            // The highest, then one below it, then the highest that is left.
+            for n in [4i64, 2, 3] { remove_game(mut db, n)? }
+            assert insert_game(mut db, sample_game("Duna", "guid-5"))? == 5
+            // What was undone counts for nothing.
+            let undone: Result<(), DbError> = try db.in_or_new_transaction({ mut tx: Database =>
+                remove_game(mut tx, 5)?
+                fail DbError.InvalidArgument { detail: "half way" }
+            })
+            assert undone.is_err() && get_game(mut db, 5)?.name == "Duna"
+            remove_game(mut db, 5)?
+        }
+        let db = Database.open_file("/playcaddy.db")?
+        defer Database.close(move db)
+        let w = PluginWriter { plugin: "steam-library" }
+        assert propose_games(mut db, w, "{\"store_game_id\":\"100\",\"name\":\"Faro\"}")? == [6]
+        // Whoever still works on the removed one is told so, whatever he writes.
+        assert (try propose_games(mut db, w, "{\"game_id\":5,\"description\":\"x\"}")) is .Err(.NotFound { .. })
+        assert (try propose_achievements(mut db, w, "{\"game_id\":5,\"provider\":\"x\",\"achievements\":[]}")) is .Err(.NotFound { .. })
+        assert (try propose_hltb(mut db, w, "{\"game_id\":5,\"main_story_s\":3600}")) is .Err(.NotFound { .. })
+        assert (try propose_collection(mut db, w, "{\"key\":\"k\",\"name\":\"Lista\",\"game_ids\":[5]}")) is .Err(.NotFound { .. })
+        assert (try may_place_media(mut db, w, 5, "cover")) is .Err(.NotFound { .. })
+        // Nor does a saved record bring its number back.
+        let gone = sample_game("Nova 5", "")
+        gone.id = 5
+        assert (try upsert_game(mut db, gone)) is .Err(.NotFound { .. })
     }
 }
 

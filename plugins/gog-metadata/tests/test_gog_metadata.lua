@@ -1,134 +1,114 @@
-local request = '{"game_id":7,"gog_id":"42"}'
-local small = '{"status":200,"body":{"id":42,"title":"Portal 2","genres":["Puzzle"]}}'
-local product = [[{"status_code":200,"body":{"id":42,"title":"Portal 2","description":{"lead":"Short","full":"<p>Story</p>"},"release_date":"2011-04-19","images":{"icon":"//images-1.gog-statics.com/i.png","background":"https://images-2.gog-statics.com/b.jpg"},"screenshots":[null,{"formatter_template_url":"https://images.gog-statics.com/s_{formatter}.jpg"},{"url":"https://images.gog-statics.com.evil.com/s.jpg"},{"url":"https://images.gog-statics.com@evil.com/x"},{"url":"http://images.gog-statics.com/s"}]}}]]
--- Concatenate with src/main.lua. The fixture broker handles JSON strings only.
-local cases = {}
-local calls, replies, cache, denied
-local function test(name, fn)
-    cases[#cases + 1] = {name = name, run = fn}
+local ACTION = 'gog-metadata.refresh'
+local PRODUCT = '{"id":1200000001,"title":"Moonlit Harbor 2 — Remastered","slug":"moonlit_harbor_2","links":'
+    .. '{"product_card":"https://www.gog.com/game/moonlit_harbor_2"},"release_date":"2021-04-08T01:00:00+0200",'
+    .. '"images":{"background":"//images-4.gog-statics.com/aa.jpg","logo":"//images-3.gog-statics.com/bb.jpg"},'
+    .. '"description":{"lead":"<p>Sail</p>","full":"<p>Sail far</p>"}}'
+local CATALOG = '{"pages":1,"products":[{"id":"1200000001","title":"Moonlit Harbor 2 — Remastered","productType":"game",'
+    .. '"releaseDate":"2021.04.08","developers":["Studio Faro"],"publishers":["Casa Faro"],"genres":[{"name":"Adventure","slug":"adventure"}]},'
+    .. '{"id":"1200000009","title":"Moonlit Harbor 2","productType":"game","releaseDate":"1999.01.02","developers":["Otro"],"publishers":[],"genres":[]}]}'
+
+local function bought()
+    library({ id = 7, name = 'Moonlit Harbor 2', sources = json_array({ { game_id = 7, plugin_id = 'gog-library', store_game_id = '1200000001' } }) })
+    on('https://api.gog.com/products/1200000001?', PRODUCT)
+    on('https://catalog.gog.com/v1/catalog?', CATALOG)
 end
 
--- Blood gives each invocation its own instruction budget.
-function run_case(i)
-    calls, replies, cache, denied = {}, {}, nil, nil
-    cases[i].run()
-    print('ok - ' .. cases[i].name)
+test('fills a GOG game from its own number', function()
+    bought()
+    same(press(ACTION).ok, true)
+    same(row.description, '<p>Sail far</p>')
+    same(row.release_date, '2021-04-08')
+    same(row.developers, json_array({ 'Studio Faro' }))
+    same(row.genres, json_array({ 'Adventure' }))
+    same(row.links[1].url, 'https://www.gog.com/game/moonlit_harbor_2')
+    same(imported.background, 'https://images-4.gog-statics.com/aa.jpg')
+    local before = json_encode(row)
+    same(press(ACTION).message, 'GOG: no había nada nuevo para este juego')
+    same(json_encode(row), before)
+end)
+
+test('one request is enough when only the text is missing', function()
+    bought()
+    row.developers, row.publishers, row.genres = json_array({ 'a' }), json_array({ 'b' }), json_array({ 'c' })
+    press(ACTION)
+    same(#asked, 1)
+end)
+
+test('uses the year between two games of one name', function()
+    library({ id = 7, name = 'Moonlit Harbor 2', release_date = '1999' })
+    on('https://catalog.gog.com/v1/catalog?', CATALOG)
+    on('https://api.gog.com/products/1200000009?', '{"id":1200000009,"title":"Moonlit Harbor 2","description":{"full":"Old"},"release_date":null}')
+    same(press(ACTION).ok, true)
+    same(row.description, 'Old')
+    same(row.release_date, '1999-01-02')
+    library({ id = 7, name = 'Moonlit Harbor 2', release_date = '2010' })
+    on('https://catalog.gog.com/v1/catalog?', CATALOG)
+    fails(press(ACTION), 'GOG tiene un juego con ese nombre, pero de otro año o de otra plataforma')
+end)
+
+test('a game that GOG no longer has', function()
+    bought()
+    web = {}
+    on('https://api.gog.com/', '{"error":"not_found"}', 404)
+    fails(press(ACTION), 'GOG ya no tiene ficha de este juego')
+end)
+
+test('what he sees', function()
+    bought()
+    same(view('game.context_actions').payload.actions[1].label, 'Traer los datos de GOG')
+    same(view('settings.gog-metadata').payload.rows[1].value, 'Todavía ninguna')
+end)
+
+test('a game of a console only is not looked for by its name', function()
+    row.sources, row.links, row.platforms = nil, nil, json_array({ 'Nintendo Switch' })
+    same(view('game.context_actions'), nil)
+    fails(press(ACTION), 'GOG solo tiene juegos de PC, y este es de otra plataforma')
+    row.platforms = json_array({ 'Nintendo Switch', 'PC (Windows)' })
+    same(view('game.context_actions').payload.actions[1].label, 'Traer los datos de GOG')
+end)
+
+local function linked_game(name)
+    library({ id = 7, name = name, links = json_array({ { name = 'GOGDB', url = 'https://www.gogdb.org/product/1200000001' } }) })
+    on('https://api.gog.com/products/1200000001?', PRODUCT)
+    on('https://catalog.gog.com/v1/catalog?', CATALOG)
 end
 
-function host_call(method, raw)
-    calls[method] = calls[method] or {}
-    local list = calls[method]
-    list[#list + 1] = raw
-    if denied == method then error('denied') end
-    if method == 'http.request' then return replies[#list] end
-    if method == 'games.query' then return '{"games":[{"id":9,"name":"Other"},{"id":7,"name":"Portal 2"}]}' end
-    if method == 'kv.set' then cache = decode(raw).value end
-    if method == 'kv.get' then return encode({value = cache}) end
-    return '{"ok":true,"error":null}'
-end
-
-local function call(method, index) return decode(calls[method][index or 1]) end
-local function rejected(reason, input)
-    local result = decode(metadata_resolve(input or request))
-    assert(result.ok == false and result.error == reason, result.error or 'unexpected success')
-    assert(not calls['games.propose'] and not calls['media.import'] and not calls['kv.set'])
-end
-
-test('protocol lifecycle, passive UI and unknown actions', function()
-    assert(decode(initialize('{}')).protocol == 1 and decode(shutdown('{}')).ok)
-    local sync = decode(library_sync('{}'))
-    assert(sync.ok and sync.skipped)
-    local item = decode(ui_resolve('{"slot":"game.context_actions"}')).payload.actions[1]
-    assert(item.id == 'gog-metadata.refresh' and item.label == 'Refresh GOG metadata')
-    assert(decode(ui_resolve('{"slot":"settings.gog-metadata"}')).component == 'metadata-rows')
-    assert(ui_resolve('{"slot":"other"}') == 'null')
-    assert(not decode(action_invoke('{"action":"unknown"}')).ok and not next(calls))
+test('a link needs the same title, an own copy does not', function()
+    linked_game('Moonlit Harbor 2')
+    same(press(ACTION).ok, false, 'a remaster is another game')
+    same(row.description, nil)
+    linked_game('Moonlit Harbor 2 Remastered')
+    same(press(ACTION).ok, true)
 end)
 
-test('reject mismatched library identity and unsafe provider IDs before network access', function()
-    rejected('invalid_game', '{"game_id":7,"game":{"id":2}}')
-    rejected('invalid_id', '{"game_id":7,"gog_id":"1;limit 500"}')
-    assert(not next(calls))
+test('a record of another game changes nothing', function()
+    bought()
+    web = {}
+    on('https://api.gog.com/products/1200000001?', (PRODUCT:gsub('1200000001', '1200000005')))
+    on('https://catalog.gog.com/v1/catalog?', CATALOG)
+    same(press(ACTION).ok, false)
+    same(row.description, nil)
 end)
 
-test('report rate limits and outages without retries or writes', function()
-    replies = {'{"status_code":429,"error":"slow"}', '{"status":503,"body":null}'}
-    rejected('rate_limited')
-    rejected('server_error')
-    assert(#calls['http.request'] == 2 and call('jobs.progress', 4).status == 'server_error')
+test('only a number of the catalogue enters an address', function()
+    library({ id = 7, name = 'Moonlit Harbor 2' })
+    on('https://catalog.gog.com/v1/catalog?', '{"products":[{"id":"../../me","title":"Moonlit Harbor 2"}]}')
+    on('https://api.gog.com/', PRODUCT)
+    same(press(ACTION).ok, false)
+    same(#asked, 1, 'one request')
 end)
 
-test('reject duplicate object keys even after null and Unicode escapes', function()
-    assert(not pcall(decode, [[{"id":null,"\u0069d":42}]]))
-    replies = {[[{"status":200,"body":"{\"id\":null,\"\\u0069d\":42}"}]]}
-    rejected('invalid_response')
+test('a description without a word gives way to the short one, and never replaces his', function()
+    bought()
+    web = {}
+    on('https://api.gog.com/products/1200000001?', (PRODUCT:gsub('<p>Sail far</p>', '<p></p>')))
+    on('https://catalog.gog.com/v1/catalog?', CATALOG)
+    press(ACTION)
+    same(row.description, '<p>Sail</p>')
 end)
 
-test('denied proposals cannot populate caches or import artwork', function()
-    denied, replies = 'games.propose', {small}
-    assert(decode(metadata_resolve(request)).error == 'proposal_failed')
-    assert(not calls['kv.set'] and not calls['media.import'])
-end)
+test_link(ACTION, function()
+    linked_game('Moonlit Harbor 2 Remastered')
+end, 'GOG')
 
-test('same write replays the same key; changed metadata produces a different key', function()
-    replies = {small, small, (small:gsub('Portal 2', 'Portal 3'))}
-    for i = 1, 3 do assert(decode(metadata_resolve(request)).ok) end
-    local first = call('games.propose').idempotency_key
-    local hex = first:match('^gog%-metadata:games%.propose:%d+:(%x+)$')
-    assert(hex and #hex == 16)
-    assert(first == call('games.propose', 2).idempotency_key)
-    assert(first ~= call('games.propose', 3).idempotency_key and first ~= call('kv.set').idempotency_key)
-end)
-
-test('catalog fallback, exact title, product details and CDN-only artwork', function()
-    replies = {[[{"status":200,"body":{"products":[{"id":"2","title":"Portal 3"},{"title":"Portal 2","id":"42","coverVertical":"https://images.gog-statics.com/c.jpg","genres":[{"name":"Puzzle"}],"features":["Cloud saves"]}]}}]], product}
-    local result = decode(action_invoke('{"game_id":7,"action":"gog-metadata.refresh","title":"PORTAL™: 2"}'))
-    assert(result.cached and result.imported == 4 and result.external_id == '42')
-    assert(call('http.request').url:find('query=portal%202', 1, true))
-    assert(call('http.request', 2).url == 'https://api.gog.com/products/42?expand=downloads,description,screenshots,videos,related_products')
-    local data = call('games.propose').metadata
-    assert(data.description == 'Story' and data.short_description == 'Short' and data.release_date == '2011-04-19')
-    assert(data.genres[1] == 'Puzzle' and data.features[1] == 'Cloud saves')
-    assert(call('media.import').kind == 'cover' and call('media.import', 2).url == 'https://images-1.gog-statics.com/i.png')
-    assert(call('media.import', 3).kind == 'background' and call('media.import', 4).url == 'https://images.gog-statics.com/s.jpg')
-end)
-
-test('direct product enrichment uses ID, not another edition', function()
-    replies = {product, [[{"status":200,"body":{"products":[{"id":1,"genres":["Other"]},{"id":42,"genres":["Puzzle"]}]}}]]}
-    denied = 'media.import'
-    local result = decode(job_run(request))
-    assert(result.error == 'media_failed' and result.proposed and not cache)
-    assert(call('games.propose').metadata.genres[1] == 'Puzzle')
-end)
-
-test('ambiguous catalog hits and inconsistent product IDs fail closed', function()
-    replies = {[[{"status":200,"body":{"products":[{"id":1,"title":"Portal 2"},{"id":2,"title":"Portal 2"}]}}]], small}
-    rejected('no_match', '{"game_id":7,"title":null}')
-    assert(call('games.query').game_id == 7)
-    rejected('invalid_response', '{"game_id":7,"gog_id":2}')
-end)
-
-test('broker byte vectors decode as JSON and null object fields are absent', function()
-    local bytes = {}
-    local json = '{"id":42,"title":"Game","genres":["RPG"],"release_date":null}'
-    for i = 1, #json do bytes[i] = json:byte(i) end
-    replies = {encode({status_code = 200, body = bytes})}
-    assert(decode(metadata_resolve(request)).ok)
-    local data = call('games.propose').metadata
-    assert(data.name == 'Game' and data.release_date == nil)
-end)
-
-test('empty HTML falls back to the lead and empty lists trigger ID-locked enrichment', function()
-    replies = {[[{"status":200,"body":{"id":42,"title":"Game","genres":[],"features":[],"description":{"full":"<br> ","lead":"<p>Intro</p>"}}}]],
-        [[{"status":200,"body":{"products":[{"id":1,"title":"Game","genres":["Other"]},{"id":42,"genres":["Puzzle"],"features":["Cloud saves"]}]}}]]}
-    assert(decode(metadata_resolve(request)).ok)
-    local data = call('games.propose').metadata
-    assert(data.description == 'Intro' and data.short_description == 'Intro')
-    assert(data.genres[1] == 'Puzzle' and data.features[1] == 'Cloud saves')
-end)
-
-if not sandbox_runner then
-    for i = 1, #cases do run_case(i) end
-    print('gog-metadata: ' .. #cases .. ' passed')
-end
-return #cases
+finish_tests()
