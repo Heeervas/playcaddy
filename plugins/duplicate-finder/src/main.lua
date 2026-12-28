@@ -1,4 +1,5 @@
 -- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
+local MAX_JSON = 1048576 -- one message of the host
 local null, array = {}, {}
 local function list() return setmetatable({}, array) end
 local function is_list(v) return getmetatable(v) == array end
@@ -13,7 +14,7 @@ local function utf8(n)
 end
 
 local function decode(s)
-    assert(type(s) == 'string' and #s <= 65536)
+    assert(type(s) == 'string' and #s <= MAX_JSON)
     local pos, sub, find = 1, string.sub, string.find
     local function peek()
         local c = sub(s, pos, pos)
@@ -136,29 +137,13 @@ local function encode(v)
     return '{' .. table.concat(out, ',') .. '}'
 end
 
--- Retry fingerprint, not authentication. Both products stay exact in Lua doubles.
-local function write_key(op, payload)
-    local a, b, byte_at = 0, 0, string.byte
-    for i = 1, #payload, 2 do
-        local hi, lo = byte_at(payload, i, i + 1)
-        local word = hi * 256 + (lo or 0)
-        a = (a * 65537 + word) % 4294967291
-        b = (b * 65539 + word) % 4294967279
-    end
-    return string.format('duplicate-finder:%s:%d:%08x%08x', op, #payload, a, b)
-end
-
-local function rpc(method, args, op)
-    local payload = encode(args)
-    if op then
-        -- Writes always have nonempty named params. Reuse the exact bytes hashed.
-        payload = '{"idempotency_key":"' .. write_key(op, payload) .. '",' .. payload:sub(2)
-    end
-    local ok, raw = pcall(host_call, method, payload)
+-- `once` names a write, so that the same one repeated by a job changes nothing.
+local function rpc(method, args, once)
+    if once then args.idempotency_key = 'duplicate-finder:' .. once end
+    local ok, raw = pcall(host_call, method, encode(args))
     if not ok then return nil end
     local parsed, result = pcall(decode, raw)
-    if not parsed or result == false or result == null then return nil end
-    if type(result) == 'table' and (result.error or result.ok == false) then return nil end
+    if not parsed or type(result) ~= 'table' or result == null or result.ok == false then return nil end
     return result
 end
 
@@ -166,15 +151,27 @@ local function valid_id(id)
     return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
 end
 
-local function failure(reason)
-    return encode({ok = false, error = reason})
+-- What he reads when something fails. `code` is for the tests and whoever looks at the job.
+local said = {
+    library_unavailable = 'No se pudo leer tu biblioteca',
+    not_saved = 'No se pudo guardar el resultado de la búsqueda',
+    not_queued = 'La búsqueda se quedó a medias, vuelve a intentarlo',
+    unknown_action = 'Duplicate Finder no conoce esa acción',
+}
+local function failure(code)
+    return encode({ok = false, code = code, error = said[code]})
 end
 
 function initialize() return '{"protocol":1}' end
 function shutdown() return '{"ok":true}' end
 
-local function save(key, value)
-    return rpc('kv.set', {key = key, value = value}, 'kv')
+local function save(key, value, step)
+    return rpc('kv.set', {key = key, value = value}, key .. ':' .. step)
+end
+
+local function load(key)
+    local reply = rpc('kv.get', {key = key})
+    return reply and reply.value
 end
 
 local function ui(slot, component, payload)
@@ -182,24 +179,6 @@ local function ui(slot, component, payload)
 end
 
 function metadata_resolve() return 'null' end
-
-local function snapshot(p)
-    if p.has_more or p.truncated then return nil, 'partial_snapshot' end
-    local result = p
-    if p.games == nil then
-        result = rpc('games.query', {include_hidden = true, hide_secondary_duplicates = false})
-    end
-    if type(result) ~= 'table' or not is_list(result.games) then return nil, 'invalid_snapshot' end
-    if result.has_more or result.truncated then return nil, 'partial_snapshot' end
-    local seen = {}
-    for _, game in ipairs(result.games) do
-        if type(game) ~= 'table' or not valid_id(game.id) or seen[game.id] then
-            return nil, 'invalid_game'
-        end
-        seen[game.id] = true
-    end
-    return result.games
-end
 
 -- Do not fold a leading pronoun (I Am Alive) or X (Mega Man X).
 local romans = {i = '1', ii = '2', iii = '3', iv = '4', v = '5', vi = '6', vii = '7',
@@ -229,80 +208,162 @@ local function title_keys(title)
     return table.concat(words, ' '), name, base, edition
 end
 
-local function match_title(buckets, title)
-    local key, name, base, edition = title_keys(title)
-    if not key then return nil end
-    local group = buckets[key]
+-- One group for each normalized title: `ids` in library order and `names`, its spellings in the order found.
+local function add_game(groups, game)
+    local key, name, base, edition = title_keys(game.name)
+    if not key then return end
+    local group = groups[key]
     if not group then
-        group = {base = base, edition = edition, names = {}, report = {title = key, game_ids = {}}}
-        buckets[key] = group
+        groups[key] = {ids = {game.id}, names = {name}}
+        groups[#groups + 1] = key
+        return
     end
-    local report = group.report
-    if group.names[name] then report.exact = true end
-    if group.edition ~= edition then report.edition = true end
-    if group.base ~= base then report.numeral = true end
-    group.names[name] = true
-    return report
+    group.ids[#group.ids + 1] = game.id
+    for _, seen in ipairs(group.names) do
+        if seen == name then
+            group.exact = true
+            return
+        end
+    end
+    local _, _, first_base, first_edition = title_keys(group.names[1])
+    group.edition = group.edition or first_edition ~= edition
+    group.numeral = group.numeral or first_base ~= base
+    group.names[#group.names + 1] = name
 end
 
-local function scan(p)
-    local games, err = snapshot(p)
-    if not games then return failure(err) end
-    local buckets, by_title, clusters, selected = {}, {}, list(), nil
-    for _, game in ipairs(games) do
-        -- Identical titles share a report; normalize each spelling only once.
-        local title = game.name or game.title
-        local report = by_title[title]
-        if report then
-            report.exact = true
-        else
-            report = match_title(buckets, title)
-            if report then by_title[title] = report end
-        end
-        if report then
-            report.game_ids[#report.game_ids + 1] = game.id
-            if #report.game_ids == 2 then clusters[#clusters + 1] = report end
-            if game.id == p.game_id then selected = report end
-        end
+-- The groups so far as text, much cheaper to read back than nested JSON. Normalized titles have no ASCII
+-- punctuation, so none of it needs escaping. Most groups have one spelling, equal to the key.
+local function pack(groups)
+    local out = {}
+    for i, key in ipairs(groups) do
+        local group = groups[key]
+        local names = table.concat(group.names, ';')
+        out[i] = key .. '|' .. (group.exact and 'x' or '') .. (group.edition and 'e' or '') .. (group.numeral and 'n' or '')
+            .. '|' .. table.concat(group.ids, ',') .. '|' .. (names ~= key and names or '')
     end
-    if p.game_id ~= nil and not selected then return failure('missing_title_or_game') end
-    if not save('report', {scanned = #games, clusters = clusters}) then return failure('cache_failed') end
-    local similar = list()
-    if selected then
-        for _, id in ipairs(selected.game_ids) do
-            if id ~= p.game_id then similar[#similar + 1] = id end
-        end
-    end
-    return encode({ok = true, scanned = #games, clusters = #clusters, similar = similar})
+    return table.concat(out, '/')
 end
+
+local function unpack_groups(text)
+    local groups = {}
+    for key, marks, ids, names in text:gmatch('([^|/]+)|(%a*)|([%d,]+)|([^/]*)') do
+        local group = {ids = {}, names = {}}
+        for id in ids:gmatch('%d+') do group.ids[#group.ids + 1] = tonumber(id) end
+        if names == '' then names = key end
+        for name in names:gmatch('[^;]+') do group.names[#group.names + 1] = name end
+        if marks ~= '' then
+            group.exact = marks:find('x', 1, true) ~= nil
+            group.edition = marks:find('e', 1, true) ~= nil
+            group.numeral = marks:find('n', 1, true) ~= nil
+        end
+        groups[key] = group
+        groups[#groups + 1] = key
+    end
+    return groups
+end
+
+local function finish(groups, scanned, at)
+    local clusters = list()
+    for _, key in ipairs(groups) do
+        local group = groups[key]
+        if #group.ids > 1 then
+            clusters[#clusters + 1] = {title = key, game_ids = group.ids, exact = group.exact or nil,
+                edition = group.edition or nil, numeral = group.numeral or nil}
+        end
+    end
+    if not save('report', {scanned = scanned, clusters = clusters, at = at}, at) then return failure('not_saved') end
+    save('scan', null, 'done')
+    return encode({ok = true, scanned = scanned, clusters = #clusters})
+end
+
+-- A page of titles fits in the steps of one call whatever their length. The groups wait in `scan` between
+-- jobs, and `run` tells a chain that a newer search has taken its place.
+local PAGE = 1000
+local KIND = 'duplicate-finder.page'
+local function scan_page(run, after, groups, scanned, at)
+    local page = rpc('games.query', {after_id = after, limit = PAGE, fields = {'name'}, include_hidden = true,
+        hide_secondary_duplicates = false})
+    if not page or not is_list(page.games) or (page.has_more and #page.games == 0) then
+        return failure('library_unavailable')
+    end
+    for _, game in ipairs(page.games) do
+        if not valid_id(game.id) or game.id <= after then return failure('library_unavailable') end
+        after = game.id
+        add_game(groups, game)
+    end
+    scanned = scanned + #page.games
+    if not page.has_more then return finish(groups, scanned, at) end
+    local state = {run = run, after = after, scanned = scanned, at = at, groups = pack(groups)}
+    if not save('scan', state, encode(after)) then return failure('not_saved') end
+    if not rpc('jobs.enqueue', {kind = KIND, payload = {run = run, after = after}}, 'page:' .. encode(run) .. ':' .. encode(after)) then
+        return failure('not_queued')
+    end
+    return encode({ok = true, pending = true, scanned = scanned})
+end
+
+local function scan(p) return scan_page(p.job_id or 0, 0, {}, 0, p.generated_at or '') end
 
 function library_sync(raw) return scan(decode(raw)) end
-function job_run(raw) return scan(decode(raw)) end
+function job_run(raw)
+    local p = decode(raw)
+    local next_page, state = p.payload or {}, load('scan')
+    if p.kind ~= KIND or type(state) ~= 'table' or state.run ~= next_page.run or state.after ~= next_page.after then
+        return '{"ok":true,"superseded":true}'
+    end
+    return scan_page(state.run, state.after, unpack_groups(state.groups), state.scanned, state.at)
+end
 function action_invoke(raw)
     local p = decode(raw)
-    if (p.action or p.action_id or p.id) ~= 'duplicate-finder.scan' then return failure('unknown_action') end
+    if p.action_id ~= 'duplicate-finder.scan' then return failure('unknown_action') end
     return scan(p)
+end
+
+local function day(at)
+    local year, month, date = tostring(at):match('^(%d+)%-(%d+)%-(%d+)')
+    return year and date .. '/' .. month .. '/' .. year or 'Nunca'
+end
+
+local function reasons(cluster)
+    local out = {}
+    if cluster.exact then out[#out + 1] = 'mismo título' end
+    if cluster.edition then out[#out + 1] = 'otra edición' end
+    if cluster.numeral then out[#out + 1] = 'otra forma de escribir el número' end
+    return table.concat(out, ', ')
+end
+
+-- The report keeps ids; the names are read now, as he writes them today.
+local SHOWN = 100
+local function shown_names(clusters)
+    local ids, names = list(), {}
+    for i = 1, math.min(SHOWN, #clusters) do ids[i] = clusters[i].game_ids[1] end
+    if #ids == 0 then return names end
+    local reply = rpc('games.query', {game_ids = ids, fields = {'name'}, include_hidden = true})
+    for _, game in ipairs(reply and reply.games or {}) do names[game.id] = game.name end
+    return names
 end
 
 function ui_resolve(raw)
     local slot = decode(raw).slot
     if slot == 'game.context_actions' then
-        return ui(slot, 'actions', {actions = {{id = 'duplicate-finder.scan', label = 'Find similar copies'}}})
+        return ui(slot, 'actions', {actions = {{id = 'duplicate-finder.scan', label = 'Buscar copias parecidas en la biblioteca'}}})
     end
     if slot ~= 'settings.duplicate-finder' then return 'null' end
-    local result = rpc('kv.get', {key = 'report'})
-    local report = type(result) == 'table' and result.value
-    local rows = {{label = 'Candidate clusters', value = 'Not scanned'}}
-    if type(report) == 'table' and is_list(report.clusters) then
-        rows[1].value = encode(#report.clusters)
-        for _, cluster in ipairs(report.clusters) do
-            local reasons = {}
-            for _, reason in ipairs({'exact', 'edition', 'numeral'}) do
-                if cluster[reason] then reasons[#reasons + 1] = reason end
-            end
-            rows[#rows + 1] = {label = cluster.title,
-                value = table.concat(reasons, ', ') .. ' ' .. encode(cluster.game_ids)}
-        end
+    local report = load('report')
+    if type(report) ~= 'table' or not is_list(report.clusters) then
+        return ui(slot, 'metadata-rows', {rows = {{label = 'Última búsqueda', value = 'Nunca'}}})
+    end
+    local clusters = report.clusters
+    local names, rows = shown_names(clusters), {{label = 'Última búsqueda', value = day(report.at)},
+        {label = 'Juegos revisados', value = encode(report.scanned)},
+        {label = 'Juegos con copias parecidas', value = encode(#clusters)}}
+    for i = 1, math.min(SHOWN, #clusters) do
+        local cluster = clusters[i]
+        local name = names[cluster.game_ids[1]] or cluster.title
+        rows[#rows + 1] = {label = (name:gsub('<', '('):gsub('>', ')')),
+            value = encode(#cluster.game_ids) .. ' copias: ' .. reasons(cluster)}
+    end
+    if #clusters > SHOWN then
+        rows[#rows + 1] = {label = 'Y más', value = encode(#clusters - SHOWN) .. ' juegos que no caben aquí'}
     end
     return ui(slot, 'metadata-rows', {rows = rows})
 end
