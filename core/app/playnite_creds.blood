@@ -1,0 +1,255 @@
+/// Read-only, fixed-schema import from a closed Playnite profile or snapshot.
+namespace playcaddy.app
+
+@derive(Eq)
+pub struct PlayniteCredsItem { pub plugin: str, pub key: str, pub label: str }
+
+pub struct PlayniteCredsReport {
+    pub source_dir: str,
+    pub imported: Vec<PlayniteCredsItem> = [],
+    pub already_stored: Vec<PlayniteCredsItem> = [],
+    pub skipped: Vec<PlayniteCredsItem> = [],
+    pub stores_to_signin: Vec<str> = [],
+    pub activated_plugins: Vec<str> = [],
+}
+
+pub fn PlayniteCredsReport.summary_es(r: PlayniteCredsReport) -> str {
+    let labels: Vec<str> = []
+    for item in r.imported { if !labels.contains(item.label) { labels.push(item.label.clone()) } }
+    let count = r.imported.len()
+    let text = if count == 1 { "1 campo importado" } else { "$count campos importados" }
+    if !labels.is_empty() { text.push(" (${std.text.join(labels, ", ")})") }
+    text.push(".")
+    if !r.already_stored.is_empty() { text.push(" Ya guardados: ${r.already_stored.len()}.") }
+    if !r.skipped.is_empty() { text.push(" Omitidos: ${r.skipped.len()}.") }
+    if r.stores_to_signin.contains("Steam") { text.push(" Steam: vuelve a introducir la clave API o inicia sesión.") }
+    text
+}
+
+// Check parents from the top down, before even looking up a child. Do not
+// normalize a link/.. pair into a different directory or traverse UNC shares.
+priv fn local_path(path: str) -> Option<str> {
+    let input = path.replace("\\", "/")
+    if input.trim().is_empty() || has_control(input) || input.starts_with("//") || input.split("/").contains("..") { return .None }
+    if input.contains(":") && (input.len() < 3 || !std.text.is_ascii_alpha(input.byte(0)) || input.byte(1) != ':' || input.byte(2) != '/' || input[3..].contains(":")) { return .None }
+    .Some(std.path.normalize(input))
+}
+
+priv fn local_dir(path: str, allow_missing: bool = false) -> Option<str> needs { std.sys.Fs } {
+    let dir = local_path(path)?
+    let parent = if dir.starts_with("/") || dir.starts_with("\\") { "/" } else { "." }
+    for i in 1..=dir.len() {
+        if i < dir.len() && !(dir.byte(i) is '/' | '\\') { continue }
+        if i == 2 && dir.byte(1) == ':' {
+            parent = dir[..3].clone()
+            continue
+        }
+        let part: view str = dir[..i]
+        let info = std.sys.Fs.lstat(part) catch { e => {
+            if allow_missing && e.kind == .NotFound { return .Some(parent) }
+            return .None
+        } }
+        if info.kind != .Dir { return .None }
+        parent = part.to_owned()
+    }
+    .Some(dir)
+}
+
+priv fn extensions_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let root = local_dir(path)?
+    if (std.path.file_name(root) ?? "").ascii_lower_str() == "extensionsdata" { return .Some(root) }
+    let dir = std.path.join(root, "ExtensionsData")
+    if real_folder(dir) { .Some(dir) } else { .None }
+}
+
+/// Returns the ExtensionsData directory, never guesses after an explicit selection.
+pub fn detect_playnite_data_dir(explicit: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if !explicit.is_empty() { return extensions_dir(explicit) }
+    for name in ["LOCALAPPDATA", "APPDATA"] {
+        let .Some(base) = std.sys.Env.var(name) else { continue }
+        if base.trim().is_empty() { continue }
+        if extensions_dir(std.path.join(base, "Playnite")) is .Some(dir) { return .Some(dir.clone()) }
+    }
+    .None
+}
+
+// This check also runs before CLI profile creation and locking. Compare the
+// closest existing parent, since a first run may not have a profile yet.
+priv fn separate_profile(profile: str, extensions: str) -> bool needs { std.sys.Fs } {
+    let .Some(dir) = local_dir(profile, true) else { return false }
+    let .Ok(source) = (try std.sys.Fs.resolve(extensions)) else { return false }
+    let .Ok(root) = (try std.path.parent(source)) else { return false }
+    let .Ok(real) = (try std.sys.Fs.resolve(dir)) else { return false }
+    !within(plain_path(real), plain_path(root))
+}
+
+priv const PLAYNITE_STEAM: str = "cb91dfc9-b977-43bf-8e70-55f46e410fab"
+priv const PLAYNITE_SCREEN: str = "7f06b81a-3271-44ee-a234-b32fc15c42f1"
+
+priv fn config_text(dir: str) -> std.Redacted<str> needs { std.sys.Fs } {
+    let empty = std.Redacted.new("{}")
+    if !real_folder(dir) { return empty }
+    let path = std.path.join(dir, "config.json")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * 1024 * 1024) ?? return empty
+    let text = std.Redacted.new(bytes.to_str() ?? return empty)
+    let data: view str = text.expose()
+    let start: u64 = if data.len() >= 3 && data.byte(0) == 239 && data.byte(1) == 187 && data.byte(2) == 191 { 3 } else { 0 }
+    let json: view str = data[start..].trim_view()
+    if !json.starts_with("{") { return empty }
+    // Cursor.field alone could accept a field preceding a malformed suffix.
+    let raw = std.json.Cursor.new(json).raw() ?? return empty
+    if raw.len() != json.len() { return empty }
+    std.Redacted.new(json.to_owned())
+}
+
+priv fn config_value(root: str, guid: str, name: str) -> std.Redacted<str> needs { std.sys.Fs } {
+    let text = config_text(std.path.join(root, guid))
+    let data: view str = text.expose()
+    let c = std.json.Cursor.new(data)
+    // Keep an integer SteamID in decimal, never round-trip through a float.
+    if name == "UserId" { return std.Redacted.new(c.str_or(name, "") ?? json_field(c, name)) }
+    std.Redacted.new(c.str_or(name, "") ?? "")
+}
+
+priv fn connected_stores(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let stores: Vec<(str, str, Vec<str>)> = [
+        (PLAYNITE_STEAM, "Steam", ["keys.dat"]),
+        ("00000002-dbd1-46c6-b5d0-b1ba559d10e4", "Epic Games", ["tokens.json"]),
+        ("aebe8b7c-6dc3-4a66-af31-e7375c6b5e9e", "GOG", []),
+        ("85dd7072-2f20-4e76-a007-41035e390724", "EA", []),
+        ("7e4fbb5e-2ae3-48d4-8ba0-6b30e7a4e287", "Xbox", ["xsts.json", "login.json"]),
+        ("e4ac81cb-1b1a-4ec9-8639-9a9633989a71", "PlayStation", ["token.json"]),
+        ("c2f038e5-8b92-4877-91f1-da9094155fc5", "Ubisoft Connect", []),
+        ("e3c26a3d-d695-4cb7-a769-5ff7612c7edd", "Battle.net", []),
+    ]
+    let connected: Vec<str> = []
+    for (guid, label, markers) in stores {
+        let dir = std.path.join(root, guid)
+        if !real_folder(dir) { continue }
+        // Encrypted material is never opened, copied or passed to a decoder.
+        if markers.any({ name => (try std.sys.Fs.lstat(std.path.join(dir, name))) is .Ok(info) && info.kind == .File }) {
+            connected.push(label.clone())
+        } else if label != "PlayStation" {
+            let text = config_text(dir)
+            let data: view str = text.expose()
+            if std.json.Cursor.new(data).bool_or("ConnectAccount", false) ?? false { connected.push(label.clone()) }
+        }
+    }
+    connected
+}
+
+// A substituted manifest must not redirect a silently imported secret.
+priv fn expected_binding(plugin: str) -> str {
+    match plugin {
+        "steamgriddb" => "steamgriddb/api_key/steamgriddb/bearer/www.steamgriddb.com",
+        "rawg-metadata" => "rawg-metadata/api_key/rawg/query:key/api.rawg.io",
+        "mobygames-metadata" => "mobygames-metadata/api_key/mobygames/query:api_key/api.mobygames.com",
+        "gg-deals" => "gg-deals/api_key/gg-deals/query:key/api.gg.deals",
+        "screenscraper-metadata" => "screenscraper-metadata/password/screenscraper/query:sspassword/api.screenscraper.fr",
+        _ => "",
+    }
+}
+
+// A copied Windows path can be quoted. Never let a blank quoted path
+// remove an existing setting, or let a network path trigger a remote lookup.
+priv fn local_tool(value: str) -> bool needs { std.sys.Fs } {
+    let path = value.trim()
+    if path.len() > 1 && path.starts_with("\"") && path.ends_with("\"") { path = path[1..path.len() - 1].clone() }
+    let .Some(local) = local_path(path) else { return false }
+    let parent = std.path.parent(local) ?? "."
+    parent.is_empty() || local_dir(parent).is_some()
+}
+
+priv fn keep_import(mut app: AppRuntime, mut report: PlayniteCredsReport, overwrite: bool, plugin: str, key: str, label: str, value: std.Redacted<str>)
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    let plain: view str = value.expose()
+    if plain.trim_view().is_empty() { return }
+    let item = PlayniteCredsItem { plugin: plugin.clone(), key: key.clone(), label: label.clone() }
+    if key == "steam_id" && (plain.len() != 17 || !only(plain, { c => c >= '0' && c <= '9' })) {
+        report.skipped.push(item)
+        return
+    }
+    let secret = key is "api_key" | "password"
+    let manifest = manifest_at(std.path.join(app.plugins_dir, plugin))?
+    let .Some(index) = manifest.settings.find_index({ s => s.key == key }) else { fail AppError.Plugin }
+    let field = manifest.settings[index]
+    if manifest.id != plugin || (plugin == "ludusavi") != (manifest.runtime == .TrustedWorker)
+        || (key == "cli_path" && field.kind != .File)
+        || (secret && binding_of(plugin, field) != expected_binding(plugin)) { fail AppError.Plugin }
+    if !overwrite {
+        let fields = app.plugin_fields([manifest.clone()])?
+        if fields[index].stored {
+            report.already_stored.push(item)
+            return
+        }
+        // An unavailable DPAPI binding is not evidence that the slot is empty.
+        if secret {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let existing = playcaddy.db.get_plugin_kv(mut db, secret_owner(plugin), key) catch { _ => fail AppError.Database }
+            if existing.is_some() { fail AppError.Auth }
+        }
+    }
+    if key == "cli_path" && !local_tool(plain) {
+        report.skipped.push(item)
+        return
+    }
+    match app.set_plugin_field(plugin, key, value, secret)? {
+        .Stored => report.imported.push(item),
+        .NoSafePlace => fail AppError.Auth,
+        .Changed | .NotThere | .TooShort | .Unusable => report.skipped.push(item),
+    }
+}
+
+priv fn activate_imports(mut app: AppRuntime, mut report: PlayniteCredsReport) needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    if report.imported.is_empty() { return }
+    let enabled: Vec<str> = []
+    let disabled: Vec<str> = []
+    for (key, raw) in app.settings()? {
+        if key == ENABLED { enabled = std.json.decode<Vec<str>>(raw) catch { _ => fail AppError.Database } }
+        if key == "plugins.disabled_plugins" { disabled = std.json.decode<Vec<str>>(raw) catch { _ => fail AppError.Database } }
+    }
+    for item in report.imported {
+        let id = item.plugin
+        if id == "ludusavi" || enabled.contains(id) || disabled.contains(id) { continue }
+        let m = manifest_at(std.path.join(app.plugins_dir, id))?
+        if m.id != id || m.runtime != .Lua || m.settings.is_empty() { continue }
+        let fields = app.plugin_fields([m.clone()])?
+        if fields.any({ f => !f.stored }) { continue }
+        enabled.push(id.clone())
+        report.activated_plugins.push(id.clone())
+    }
+    if !report.activated_plugins.is_empty() { app.save_settings([(ENABLED, std.json.encode(enabled))])? }
+}
+
+pub fn AppRuntime.import_playnite_credentials(mut app: AppRuntime, playnite_dir: str = "", overwrite: bool = false) -> PlayniteCredsReport
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, PluginKeys } fails { AppError } {
+    let .Some(root) = detect_playnite_data_dir(playnite_dir) else { fail AppError.InvalidAction }
+    if app.read_only || !separate_profile(app.root, root) { fail AppError.InvalidAction }
+    let report = PlayniteCredsReport { source_dir: root.clone(), stores_to_signin: connected_stores(root) }
+    let keys: Vec<(str, str, str, str)> = [
+        ("steamgriddb", "SteamGridDB", "f9a763e1-1ccb-4d7d-b955-d59e708f71c1", "ApiKey"),
+        ("rawg-metadata", "RAWG", "07f4f852-bfc8-4937-b189-3a5a308569a6", "ApiKey"),
+        ("mobygames-metadata", "MobyGames", "5d65902f-9bd9-44f9-b647-04f349622bb8", "ApiKey"),
+        ("gg-deals", "GG.deals", "2af05ded-085c-426b-a10e-8e03185092bf", "AuthenticationToken"),
+    ]
+    for (plugin, label, guid, name) in keys {
+        let value = config_value(root, guid, name)
+        if plugin == "steamgriddb" && value.expose().trim_view().is_empty() {
+            value = config_value(root, "705fdbca-e1fc-4004-b839-1d040b8b4429", "SgdbApiKey")
+        }
+        keep_import(mut app, mut report, overwrite, plugin, "api_key", label, value)?
+    }
+    let steam = config_value(root, PLAYNITE_STEAM, "UserId")
+    for plugin in ["steam-library", "success-story"] {
+        keep_import(mut app, mut report, overwrite, plugin, "steam_id", "Steam", steam)?
+    }
+    let path = config_value(root, "72e2de43-d859-44d8-914e-4277741c8208", "ExecutablePath")
+    if path.expose().trim_view().is_empty() { path = config_value(root, "e9861c36-68a8-4654-8071-a9c50612bc24", "LudusaviExecutablePath") }
+    keep_import(mut app, mut report, overwrite, "ludusavi", "cli_path", "Ludusavi", path)?
+    for (key, name) in [("user", "Username"), ("password", "Password")] {
+        keep_import(mut app, mut report, overwrite, "screenscraper-metadata", key, "ScreenScraper", config_value(root, PLAYNITE_SCREEN, name))?
+    }
+    activate_imports(mut app, mut report)?
+    report
+}
