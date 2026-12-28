@@ -2,8 +2,7 @@
 /// - `playcaddy.theme_engine` (live 4-layer theme + responsive layout solver from exact logical viewport)
 /// - `playcaddy.navigation` (unified focus zones, virtualized range, resize/DPI preservation)
 /// - `playcaddy.components` (all 10 declarative plugin UI components + 3:4 cover card springs)
-/// - `BackdropCache` (off-render pre-blur, zero sync disk I/O in render loop),
-///   `MicrotrailerSlot` (single active video slot, cancelled on move/hover),
+/// - `MicrotrailerSlot` (single active video slot, cancelled on move/hover),
 ///   and `FrameCoordinator` (static-frame idle stop -> 0% idle GPU).
 namespace playcaddy.renderer
 
@@ -77,7 +76,6 @@ pub struct RendererState {
     pub contributions: Vec<playcaddy.model.UiContribution>,
     pub cover_textures: Map<i64, ui.ImageId>,
     pub card_springs: Map<i64, playcaddy.components.CoverCardSpring>,
-    pub backdrop: BackdropCache,
     pub microtrailer: MicrotrailerSlot,
     pub frame: FrameCoordinator,
     pub last_viewport: playcaddy.theme_engine.Viewport,
@@ -115,7 +113,6 @@ pub fn RendererState.new(
         contributions: [],
         cover_textures: Map.new(),
         card_springs: Map.new(),
-        backdrop: BackdropCache.new(),
         microtrailer: MicrotrailerSlot.new(),
         frame: FrameCoordinator.new(),
         last_viewport: viewport,
@@ -243,18 +240,11 @@ pub fn draw_scene(s: RendererState, mut v: ui.View<RendererMsg>) {
     let sol = workspace_layout(theme, if theme.meta.mode == .Desktop { s.chrome.library_viewport(full) } else { full }, s.panes, s.chrome)
     let pal = theme.palette
     let background = v.style(ui.Style { bg: .Some(ink_to_ui_color(pal.background)) })
-    let veil = v.style(ui.Style { bg: .Some(ink_with_alpha(pal.background, theme.surfaces.backdrop_darken)) })
     let text = v.style(ui.Style { color: .Some(ink_to_ui_color(pal.text)), font: theme_font(theme, 1.0) })
     v.stack("root", ui.Box { h: .Fill, style: background }) { v =>
         // A panel over the library has its own controls: Tab, Enter and the arrows are theirs.
         if !s.chrome.drawer.open && !s.nav.activity_open { bind_scene_keys(mut v) }
         let cinema = theme.meta.mode == .Desktop && s.chrome.page == .Library && s.chrome.view == .Details
-        // The library shows its own art; a blurred picture behind it only gets in the way of the text.
-        let library = s.chrome.page == .Library
-        if theme.meta.mode == .Desktop && !library && !s.backdrop.image_id.is_none() {
-            v.image("backdrop", ui.Size { w: vp_w, h: vp_h }, s.backdrop.image_id)
-            v.rect("veil", ui.Box { h: .Fill, style: veil })
-        }
         v.col("shell", ui.Box { h: .Fill }) { v =>
             if theme.meta.mode == .Fullscreen {
                 draw_aura(s, theme, mut v)
@@ -273,11 +263,11 @@ pub fn draw_scene(s: RendererState, mut v: ui.View<RendererMsg>) {
                 v.row("workspace", ui.Box { h: .Fill }) { v =>
                     draw_rail(s, theme, look, mut v)
                     draw_posters(s, theme, look, sol, mut v)
-                    if s.chrome.filters_open && vp_w >= FILTERS_BESIDE { draw_filters(s, theme, look, mut v) }
+                    if s.chrome.filters_open && !panel_covers(s.chrome, vp_w) { draw_filters(s, theme, look, mut v) }
                 }
             }
         }
-        if s.chrome.filters_open && theme.meta.mode == .Desktop && s.chrome.page == .Library && vp_w < FILTERS_BESIDE {
+        if s.chrome.filters_open && theme.meta.mode == .Desktop && s.chrome.page == .Library && panel_covers(s.chrome, vp_w) {
             draw_filters_over(s, theme, make_look(theme, mut v), mut v)
         }
         if s.chrome.debug {
@@ -417,7 +407,6 @@ pub fn handle_msg(
 /// - starts frame timing before all frame work
 /// - detects live `ThemeEditorState` changes even when viewport is unchanged
 /// - uses the exact same logical viewport (`scene.vp()`) as `draw_scene`
-/// - commits off-render pre-blurred backdrops and clears stale art on mismatch
 /// - flushes cancelled video frame handles before drawing
 /// - propagates dirtiness via `scene.invalidate()` so external updates always redraw
 /// - enforces static-frame idle stop (`0%` idle GPU usage when static)
@@ -447,20 +436,7 @@ pub fn step_renderer_frame(
     let live_vp = playcaddy.theme_engine.Viewport { width: sz.w, height: sz.h }
     s.sync_viewport(live_vp)
 
-    // 4. Backdrop GPU sync (ZERO disk I/O: clear mismatched stale art + commit off-render staged buffer)
-    let bg_path = if s.nav.selected_id is .Some(gid) {
-        s.game_backdrops.lookup(gid) ?? ""
-    } else {
-        ""
-    }
-    if s.backdrop.commit_staged(s.nav.selected_id, bg_path, theme.surfaces.backdrop_blur, mut sh) {
-        s.frame.mark_dirty()
-    }
-    if s.backdrop.clear_if_mismatched(s.nav.selected_id, bg_path, theme.surfaces.backdrop_blur, mut sh) {
-        s.frame.mark_dirty()
-    }
-
-    // 5. Microtrailer slot sync: consistent `hovered_game_id ?? selected_id` target;
+    // 4. Microtrailer slot sync: consistent `hovered_game_id ?? selected_id` target;
     //    never rearms a starvation-suppressed game until the target game changes.
     let preview_target = effective_preview_target(s)
     if preview_target is .Some(gid) {
@@ -482,10 +458,10 @@ pub fn step_renderer_frame(
         s.frame.mark_dirty()
     }
 
-    // 6. Advance springs & microtrailer timer
+    // 5. Advance springs & microtrailer timer
     let _ = s.tick_animations(now_ns, dt_s)
 
-    // 7. Static-frame idle stop: skip GPU encode/present entirely when static!
+    // 6. Static-frame idle stop: skip GPU encode/present entirely when static!
     if !s.frame.should_present() {
         s.frame.record_idle_skip()
         return false

@@ -34,10 +34,11 @@ priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bo
         // Windows also sends moves of its own, and a hand on the table shakes the mouse a little.
         let from = live.pointer_rest ?? (x, y)
         live.pointer_rest = .Some(from)
-        if std.f32.abs(x - from.0) > 2.0 || std.f32.abs(y - from.1) > 2.0 { mouse_speaks(mut live) }
+        let moved = std.f32.abs(x - from.0) > 2.0 || std.f32.abs(y - from.1) > 2.0
+        if moved { mouse_speaks(mut live) }
+        if moved || event.kind == ui.engine.EV_DOWN { live.drawer.pointed = true }
         live.pointer = .Some((x, y))
         live.pointer_x = x
-        live.drawer.pointed = true
         live.drawer.x = x
         live.drawer.y = y
     }
@@ -56,10 +57,12 @@ priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bo
         if repeat_key(ui.engine.mac_key(event.a)) is .Some(code) { live.full.notify_key_up(code) }
     } else if (event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT)
         && event.input(0.0, 0.0) is .Some(.Key { key, mods }) {
+        live.drawer.pointed = false
+        live.pointer_rest = live.pointer
+        if key == .Tab { live.drawer.backwards = mods.shift }
         // The controls of an open drawer read the keyboard themselves.
         if drawer_takes_keys(live) && !drawer_shortcut(live, key, mods) { return false }
         if live.pending.len() < 64 {
-            live.drawer.pointed = false
             window_key(mut live, key, mods, (event.mods & ui.engine.MOD_REPEAT) != 0, ms)
             collect_intents(mut live, now)
         }
@@ -133,6 +136,7 @@ priv fn step_loop(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, wai
     drawer_host(mut live, mut window.scene, mut sh, now)
     aura_tick(mut live, mut sh, ms)
     collect_intents(mut live, now)
+    keep_drafts(mut live, ms)
     // Photographs may read, never launch or write.
     if live.offscreen { live.pending.retain { w => w is .Hub(_) | .Posters(_) | .Drawer(_) | .Aura(_) | .Facets(_) } }
     flush_commands(mut live, work)
@@ -200,27 +204,21 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
         },
         .Overrides { mode, tokens } => apply_overrides(mut live, mode, tokens),
         .Cover { id, pixels } => {
-            live.loading = false
-            aura_tint(mut live, id, pixels)
-            upload_cover(mut live.state, mut live.art, id, pixels, mut sh, now * 1_000_000)
-        },
-        .Backdrop { id, image } => {
-            live.loading = false
-            if image is .Some(prepared) { live.state.backdrop.stage_preblurred_rgba(prepared.clone()) }
-            else { let _ = live.state.game_backdrops.remove(id) }
+            if art_arrived(mut live) {
+                aura_tint(mut live, id, pixels)
+                upload_cover(mut live.state, mut live.art, id, pixels, mut sh, now * 1_000_000)
+            }
         },
         .Hero { id, frame, picture } => {
-            live.loading = false
             // The cursor may have moved on, or the window changed size, while this was decoding.
-            if hero_wanted(live, id) && live.state.hero_frame() == .Some(frame) {
+            if art_arrived(mut live) && hero_wanted(live, id) && live.state.hero_frame() == .Some(frame) {
                 if fullscreen(live) && playcaddy.renderer.only_a_trace(picture, frame.0) { live.state.art.show_hero(id, frame, playcaddy.renderer.calm_art(picture), mut sh) }
                 else { live.state.art.show_hero(id, frame, picture, mut sh) }
                 live.state.frame.mark_dirty()
             }
         },
         .Logo { id, picture } => {
-            live.loading = false
-            if hero_wanted(live, id) {
+            if art_arrived(mut live) && hero_wanted(live, id) {
                 live.state.art.show_logo(id, picture, mut sh)
                 live.state.frame.mark_dirty()
             }
@@ -244,6 +242,7 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
                 if role is "cover" | "background" | "logo" { picture_changed(mut live, id, role, path) }
                 else if role == "microtrailer" { live.state.game_microtrailers.insert(id, path.clone()) }
             }
+            read_again(mut live)
             // Read again the page of the game he looks at, and what he has not touched in its editor.
             live.requested = .None
             if live.desktop.overlay == .Some(.GameEditor) { live.drawer.reload = live.desktop.focused_game() }
@@ -287,11 +286,6 @@ priv fn present_live(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rend
         playcaddy.renderer.apply_window_theme(mut sh, live.state.editor.current())
         live.state.window_theme_dirty = false
     }
-    let selected = live.state.nav.selected_id
-    let path = if selected is .Some(id) { live.state.game_backdrops.lookup(id) ?? "" } else { "" }
-    let blur = live.state.editor.current().surfaces.backdrop_blur
-    if live.state.backdrop.commit_staged(selected, path, blur, mut sh) { live.state.frame.mark_dirty() }
-    if live.state.backdrop.clear_if_mismatched(selected, path, blur, mut sh) { live.state.frame.mark_dirty() }
     if live.state.microtrailer.sync_gpu(mut sh) { live.state.frame.mark_dirty() }
     let _ = live.state.tick_animations(now, dt)
     if !live.state.frame.should_present() && !scene.wants_frame() {

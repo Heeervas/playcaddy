@@ -14,6 +14,8 @@ priv struct DrawerState {
     /// The last thing he used was the mouse, so a menu belongs at the pointer.
     pointed: bool = false,
     start_view: u64 = 1,
+    /// The order of the library that his settings asked for last.
+    order: Option<(playcaddy.model.SortField, playcaddy.model.SortDir)> = .None,
     /// Settings, plugins and themes have been read.
     ready: bool = false,
     opened: Option<str> = .None,
@@ -34,6 +36,11 @@ priv struct DrawerState {
     /// Closing waits for the saves on their way, and the games he has been told he would lose.
     leaving: bool = false,
     warned: Vec<i64> = [],
+    /// The unsaved changes put aside in the library (empty when that is not known), when to look at them
+    /// again, and whether he let them go.
+    aside: str = "[]",
+    keep_at: u64 = 0,
+    forget: bool = false,
     /// Settings on their way to the library, oldest first, and what is stored of each until they arrive.
     sending: Vec<Vec<(str, str)>> = [],
     kept: Map<str, str> = [],
@@ -47,6 +54,14 @@ priv struct DrawerState {
     tries: u64 = 0,
     /// Where the keyboard was in the last frame.
     held: ui.Id = ui.Id.none(),
+    /// Which way Tab was going, and, going round the panel, the frames spent and where the page had got to.
+    backwards: bool = false,
+    round: u64 = 0,
+    round_at: f32 = -1.0,
+    /// The control with the line around it, where it was in the last frame, and whether it scrolls with the page.
+    ringed: ui.Id = ui.Id.none(),
+    ring_at: Option<ui.Rect> = .None,
+    scrolls: bool = false,
     copy: Option<str> = .None,
     paste: Option<playcaddy.renderer.DraftField> = .None,
     /// Textures whose file has changed.
@@ -67,6 +82,10 @@ priv enum DrawerAsk {
     Folder(i64),
     Web(i64, str),
     Settings(Vec<(str, str)>),
+    /// Unsaved changes, put aside in case the window goes without a word.
+    Keep(str),
+    /// Whether a game that is not on show is still in the library.
+    Find(i64),
     Theme(ThemeFiles),
     Export { name: str, text: str },
     Import(str),
@@ -80,6 +99,8 @@ priv enum DrawerData {
     Saved { now: playcaddy.model.GameForm, placed: Vec<(str, str)>, terms: Vec<playcaddy.model.TermList>, quiet: bool },
     SaveFailed { id: i64, text: str, quiet: bool },
     SettingsDone(bool),
+    Kept(bool),
+    Found(i64, bool),
     Imported(playcaddy.theme_engine.ThemeDocument),
     /// A line to tell him, good or bad.
     Told(str, bool),
@@ -119,8 +140,14 @@ priv fn drawer_shortcut(live: Live, key: ui.KeyIn, mods: ui.Mods) -> bool {
     }
 }
 
-priv fn open_panel(mut live: Live, tab: u64) {
-    if tab == 1 { go(mut live, .Library) }
+/// `about` is the game he has named. Without it, from the lounge the editor is about the card he is on.
+priv fn open_panel(mut live: Live, tab: u64, about: Option<i64> = .None) {
+    if tab == 1 {
+        let on = if about.is_none() && live.state.chrome.page == .Hub { hub_focused(live) } else { about }
+        // The library may be hiding it.
+        if on is .Some(id) && !reveal(mut live, id) { return }
+        go(mut live, .Library)
+    }
     live.desktop.toolbar.search_focused = false
     live.desktop.overlay = .Some(match tab { 1 => .GameEditor, 2 => .ThemeEditor, _ => .Settings })
 }
@@ -136,7 +163,6 @@ priv fn drawer_sync(mut live: Live) {
     if now != was {
         live.state.chrome.drawer.note = playcaddy.renderer.DrawerNote {}
         live.state.chrome.drawer.draft.seek = playcaddy.renderer.SeekView {}
-        if now is .Some(.Settings) { want_focus(mut live, playcaddy.renderer.settings_search_id()) }
         if now == .Some(.GameEditor) { live.drawer.reload = live.desktop.focused_game() }
         if now is .Some(.ContextActions(id)) { menu_open(mut live, id) }
         if tab.is_none() && was is .Some(.GameEditor) && live.state.chrome.drawer.draft.changed() {
@@ -144,6 +170,7 @@ priv fn drawer_sync(mut live: Live) {
         }
     }
     if tab == .Some(1) { draft_follow(mut live) }
+    if now != was && tab.is_some() { want_focus(mut live, playcaddy.renderer.drawer_first_id(live.state.chrome.drawer, live.desktop.focused_game() ?? 0)) }
     live.state.chrome.drawer.waiting = draft_waiting(live)
     if tab == .Some(0) { settings_view(mut live) }
     if tab == .Some(2) { studio_view(mut live) }
@@ -233,6 +260,9 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
         .Saved { now, placed, terms, quiet } => draft_saved(mut live, now, placed, terms, quiet),
         .SaveFailed { id, text, quiet } => draft_refused(mut live, id, text, quiet),
         .SettingsDone(ok) => settings_answer(mut live, ok),
+        // Not stored: the next look tries again.
+        .Kept(ok) => if !ok { live.drawer.aside = "" },
+        .Found(id, there) => draft_found(mut live, id, there),
         .Imported(doc) => theme_arrived(mut live, doc),
         .Told(text, bad) => drawer_note(mut live, text, bad),
         .Done => {},
@@ -284,17 +314,17 @@ priv fn drawer_host(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rende
         }
     }
     if live.drawer.focus is .Some(id) {
+        // Asked again until it is there: a control still sliding in takes no focus from another.
         live.drawer.tries += 1
-        if scene.rect_of(id).is_some() {
-            live.drawer.focus = .None
-            scene.input_with(mut live, .Focus { id }, draw_live, live_message)
-            live.state.frame.mark_dirty()
-        } else if live.drawer.tries > 90 { live.drawer.focus = .None }
-        else { live.state.frame.mark_dirty() }
+        if scene.focused() == id || live.drawer.tries > 300 { live.drawer.focus = .None }
+        else if scene.rect_of(id).is_some() { scene.input_with(mut live, .Focus { id }, draw_live, live_message) }
+        live.state.frame.mark_dirty()
     }
     for key in std.mem.take(mut live.drawer.presses) { pad_key(mut live, mut scene, key) }
     menu_follow(mut live, mut scene)
+    skip_sheets(mut live, mut scene)
     focus_follow(mut live, mut scene)
+    ring_follow(mut live, scene)
     draft_check_pictures(mut live)
     if live.drawer.theme_at is .Some(at) && (live.quit || now / 1_000_000 >= at + 400) { theme_save(mut live) }
 }
@@ -332,7 +362,58 @@ priv fn pad_key(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererM
     live.drawer.heard = false
     if !(key is .Up | .Down) || seeking { scene.input_with(mut live, .Key { key, mods: ui.Mods {} }, draw_live, live_message) }
     if key == .Enter || live.drawer.heard { return }
+    live.drawer.backwards = key is .Up | .Left
     scene.input_with(mut live, .Key { key: .Tab, mods: ui.Mods { shift: key is .Up | .Left } }, draw_live, live_message)
+}
+
+/// Tab goes on past what only listens for clicks, the way it was going, so it goes round the panel and never
+/// stops on nothing. It only reaches what is in sight, so the page first goes to the end where he comes in; a long
+/// page learns its height on the way, so it is sent on until it no longer moves.
+priv fn skip_sheets(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>) {
+    if live.drawer.pointed || !playcaddy.renderer.is_sheet(scene.focused()) {
+        live.drawer.round = 0
+        live.drawer.round_at = -1.0
+        return
+    }
+    live.state.frame.mark_dirty()
+    let scroller = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)
+    let now = scene.scroll_of(scroller)
+    if live.drawer.round < 12 && now != live.drawer.round_at {
+        live.drawer.round += 1
+        live.drawer.round_at = now
+        if scene.rect_of(scroller) is .Some(page) {
+            let dy: f32 = if live.drawer.backwards { 100_000.0 } else { -100_000.0 }
+            scene.input_with(mut live, .Wheel { x: page.x + page.w * 0.5, y: page.y + 4.0, dy, precise: true }, draw_live, live_message)
+        }
+        return
+    }
+    for _ in 0..3 {
+        if !playcaddy.renderer.is_sheet(scene.focused()) { return }
+        scene.input_with(mut live, .Key { key: .Tab, mods: ui.Mods { shift: live.drawer.backwards } }, draw_live, live_message)
+    }
+}
+
+/// A clear line around the control he is on, unless he is using the mouse. The text boxes light up by themselves.
+priv fn ring_follow(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>) {
+    let id = scene.focused()
+    let ring: Option<ui.Rect> = .None
+    let was = live.drawer.ring_at
+    live.drawer.ring_at = scene.rect_of(id)
+    if live.state.chrome.drawer.open && !live.drawer.pointed && live.drawer.focus.is_none() && scene.focus_visible() && scene.field_route(id).is_none() && !playcaddy.renderer.is_sheet(id)
+        && live.drawer.ring_at is .Some(at) && scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) is .Some(page) {
+        let foot = page.y + page.h
+        if live.drawer.ringed != id {
+            live.drawer.ringed = id
+            live.drawer.scrolls = at.y < foot && at.y + at.h > page.y
+        }
+        // While it moves, the panel sliding or the page scrolling, the line would trail behind it.
+        if was != .Some(at) { live.state.frame.mark_dirty() }
+        // Scrolled out of sight, the line goes too.
+        else if !live.drawer.scrolls || (at.y >= page.y - 1.0 && at.y + at.h <= foot + 1.0) { ring = .Some(at) }
+    }
+    if ring == live.state.chrome.drawer.ring { return }
+    live.state.chrome.drawer.ring = ring
+    live.state.frame.mark_dirty()
 }
 
 /// Tab only reaches what is in sight, so the page keeps the focused control, and the one after it, in view.
