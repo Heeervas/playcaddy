@@ -28,6 +28,8 @@ function host_call(method, params)
     if method == 'http.request' then
         return params:find('/games/steam/', 1, true)
             and '{"status":200,"body":"{\\"success\\":true,\\"data\\":{\\"id\\":5242,\\"name\\":\\"Portal 2\\"}}"}' or list
+    elseif method == 'auth.request' then
+        return '{"ok":true,"handle":"key-0"}'
     elseif method == 'kv.get' then
         return '{"found":false}'
     elseif method == 'media.import' then
@@ -38,6 +40,6 @@ end
 
 function stress_run()
     imported = 0
-    local result = job_run('{"kind":"steamgriddb.fetch_batch","api_key":"key","games":[' .. table.concat(games, ',') .. ']}')
+    local result = job_run('{"kind":"steamgriddb.fetch_batch","games":[' .. table.concat(games, ',') .. ']}')
     assert(imported == 3 * #games and result:find('"ok":true', 1, true), result:sub(1, 300))
 end

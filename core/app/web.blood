@@ -9,14 +9,28 @@ priv const MAX_PICTURE_BYTES: u32 = 16_777_216
 priv const MAX_VIDEO_BYTES: u32 = 67_108_864
 priv const MAX_WEB_MS: i64 = 10_000
 priv const MAX_REDIRECTS: u64 = 3
+priv const MAX_BODY: u64 = 8192
 
-/// One GET. The address was checked against the manifest.
+/// One request. The address was checked against the manifest. What the app adds for him travels apart from it,
+/// so that the address can be compared and followed without his keys.
 pub struct WebRequest {
     pub url: str,
+    pub method: str = "GET",
     pub accept: str = "",
-    pub authorization: Option<std.Redacted<str>> = .None,
+    pub query: Vec<(str, std.Redacted<str>)> = [],
+    pub headers: Vec<(str, std.Redacted<str>)> = [],
+    /// Only for POST, with its content type.
+    pub body: std.Redacted<str> = std.Redacted.new(""),
+    pub kind: str = "",
     pub timeout_ms: u32 = 10_000,
     pub max_bytes: u32 = 900_000,
+}
+
+/// Only here, on its way out, do the address and his keys meet.
+pub fn WebRequest.address(r: WebRequest) -> std.Redacted<str> {
+    let out = r.url.clone()
+    for (name, value) in r.query { out = "$out${if out.contains("?") { "&" } else { "?" }}$name=${percent(value.expose())}" }
+    std.Redacted.new(out)
 }
 
 pub enum WebReply {
@@ -38,28 +52,46 @@ priv struct MediaAsk { game_id: i64, role: str, key: str }
 
 priv enum WebUse { Text, Media(MediaAsk) }
 
-priv struct WebWait { ticket: u64, id: jsonrpc.Id, request: WebRequest, wanted: WebUse, redirects: u64 = 0 }
+/// `request` is without his keys; `secrets` are those that went with it, to blank them in the answer.
+priv struct WebWait {
+    ticket: u64 = 0, id: jsonrpc.Id, request: WebRequest, wanted: WebUse, redirects: u64 = 0,
+    provider: str = "", secrets: Vec<std.Redacted<str>> = [],
+    /// This answer brings a token, and whether one has been renewed already for this request.
+    token: bool = false, renewed: bool = false,
+}
 
 priv fn host_of(url: str) -> str { url[8..url.find_from("/", 8) ?? url.len()].clone() }
 
 priv fn field_of(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { (try c.opt_field(key)).ok() ?? .None }
 
 /// The refusal that the plugin hears, or none when the request is on its way.
-priv fn begin_web(mut run: PluginRun, id: jsonrpc.Id, params: str, wanted: WebUse) -> Option<playcaddy.plugins.Refusal> needs { PluginWeb } {
+priv fn begin_web(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, id: jsonrpc.Id, params: str, wanted: WebUse) -> Option<playcaddy.plugins.Refusal>
+    needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
     let c = std.json.Cursor.new(params)
     let url = c.str_or("url", "") ?? ""
     if playcaddy.plugins.authorize_https(run.manifest, url).is_none() {
         run.refused = "http.request"
         return .Some(if url.starts_with("https://") { .HostNotAllowed } else { .InvalidParams })
     }
-    if (c.str_or("method", "GET") ?? "") != "GET" { return .Some(.Unsupported) }
-    if json_field(c, "auth_handle") != "null" { return .Some(.Unsupported) }
+    let method = c.str_or("method", "GET") ?? ""
+    let post = method == "POST"
+    if method != "GET" && !(post && wanted is .Text) { return .Some(.Unsupported) }
+    let body = json_field(c, "body")
+    if !post && body != "null" { return .Some(.InvalidParams) }
+    let .Ok(sent) = (try c.str_or("body", "")) else { return .Some(.InvalidParams) }
+    if sent.len() > MAX_BODY { return .Some(.TooLarge) }
+    let provider = ""
+    if json_field(c, "auth_handle") != "null" {
+        let handle = c.str_or("auth_handle", "") ?? ""
+        for i in 0..run.handles.len() { if handle == "key-$i" { provider = run.handles[i].clone() } }
+        if provider.is_empty() { return .Some(.InvalidParams) }
+    }
     let wanted_ms = std.num.clamp(c.i64_or("timeout_ms", MAX_WEB_MS) ?? MAX_WEB_MS, 1000, MAX_WEB_MS)
     let max_bytes = match wanted {
         .Text => std.num.clamp(c.i64_or("max_response_bytes", MAX_REPLY_BODY) ?? MAX_REPLY_BODY, 1, MAX_REPLY_BODY).to_u32(),
         .Media(m) => if moving(m.role) { MAX_VIDEO_BYTES } else { MAX_PICTURE_BYTES },
     }
-    let request = WebRequest { url, timeout_ms: wanted_ms.to_u32(), max_bytes }
+    let request = WebRequest { url, method, body: std.Redacted.new(sent), kind: if post { "text/plain" } else { "" }, timeout_ms: wanted_ms.to_u32(), max_bytes }
     if field_of(c, "headers") is .Some(object) {
         let headers = object
         loop {
@@ -69,17 +101,40 @@ priv fn begin_web(mut run: PluginRun, id: jsonrpc.Id, params: str, wanted: WebUs
             let value = field.value.as_str() ?? ""
             match name {
                 "accept" => request.accept = value,
-                "authorization" => request.authorization = .Some(std.Redacted.new(value)),
+                "authorization" => {
+                    if !provider.is_empty() { return .Some(.InvalidParams) }
+                    request.headers.push(("Authorization", std.Redacted.new(value)))
+                },
                 _ => return .Some(.Unsupported),
             }
         }
     }
-    run.web = .Some(WebWait { ticket: PluginWeb.ask(request), id: id.clone(), request, wanted: wanted.clone() })
+    send_web(app, mut run, runner, WebWait { id: id.clone(), request, wanted: wanted.clone(), provider })?
+}
+
+/// Sends what `wait` is about, with his keys if they belong there, or first asks for the token it needs.
+priv fn send_web(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, wait: WebWait) -> Option<playcaddy.plugins.Refusal>
+    needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
+    let next = wait.clone()
+    match add_keys(app, runner, run.manifest, wait.request, wait.provider)? {
+        .Not(reason) => return .Some(reason),
+        .Whole { request, secrets } => {
+            next.ticket = PluginWeb.ask(request)
+            next.secrets = secrets.clone()
+            next.token = false
+        },
+        .TokenFirst { request, secrets } => {
+            next.ticket = PluginWeb.ask(request)
+            next.secrets = secrets.clone()
+            next.token = true
+        },
+    }
+    run.web = .Some(next)
     .None
 }
 
 /// Takes the answer, if it has arrived, to the plugin or to its place in the library.
-priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) needs { std.sys.Fs, std.sys.Clock, PluginWeb } fails { AppError } {
+priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
     let .Some(wait) = std.mem.take(mut run.web) else { return }
     let .Some(reply) = PluginWeb.answer(wait.ticket) else {
         run.web = .Some(wait)
@@ -89,12 +144,23 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
     if reply is .TooLarge { return run.talk.refuse(wait.id, .TooLarge) }
     // Taken apart by moving it: a `match` would copy the whole video.
     let .Answer { status, headers, body } = move reply else { return }
+    if wait.token { return take_token(app, mut run, mut runner, wait, status, body)? }
     if status is 301 | 302 | 303 | 307 | 308 {
-        if !follow(mut run, wait, headers) { run.talk.refuse(wait.id, .HostNotAllowed) }
+        if follow(app, mut run, runner, wait, headers)? is .Some(reason) { run.talk.refuse(wait.id, reason) }
+        return
+    }
+    if status == 401 && !wait.renewed && runner.tokens.any({ t => t.plugin == run.manifest.id }) && by_token(run.manifest, wait.provider) {
+        // Twitch may end a token before its time.
+        runner.tokens.retain { t => t.plugin != run.manifest.id }
+        if send_web(app, mut run, runner, WebWait { renewed: true, ..wait.clone() })? is .Some(reason) { run.talk.refuse(wait.id, reason) }
         return
     }
     match wait.wanted {
-        .Text => run.talk.reply(wait.id, web_text(status, headers, body)),
+        .Text => {
+            let forms = secret_forms(wait.secrets)
+            let told = [(h.0.clone(), if names_secret(h.1, forms) { "***" } else { h.1.clone() }) for h in headers]
+            run.talk.reply(wait.id, web_text(status, told, if forms.is_empty() { body } else { blanked(body, forms) }))
+        },
         .Media(ask) => {
             if status != 200 { return run.talk.refuse(wait.id, match status { 404 | 410 => .NotFound, 429 => .RateLimited, _ => .ServerError }) }
             match store_media(app, run, mut runner, ask, move body)? {
@@ -105,19 +171,40 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
     }
 }
 
+priv fn by_token(m: playcaddy.model.PluginManifest, provider: str) -> bool { m.settings.any { s => s.provider == provider && s.send == "twitch" } }
+
+/// Keeps the token and sends what was waiting for it.
+priv fn take_token(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, wait: WebWait, status: u32, body: Vec<u8>)
+    needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
+    // His own values are wrong: the plugin hears what it would hear from the service itself.
+    if status is 400 | 401 | 403 {
+        if wait.wanted is .Text { run.talk.reply(wait.id, web_text(401, [], [])) } else { run.talk.refuse(wait.id, .PermissionDenied) }
+        return
+    }
+    if status == 429 { return run.talk.refuse(wait.id, .RateLimited) }
+    let given: Option<Token> = if status == 200 { read_token(run.manifest.id, body, app.keys_changed, std.sys.Clock.now()) } else { .None }
+    let .Some(token) = given else { return run.talk.refuse(wait.id, .ServerError) }
+    runner.tokens.retain { t => t.plugin != run.manifest.id }
+    runner.tokens.push(token)
+    if send_web(app, mut run, runner, wait)? is .Some(reason) { run.talk.refuse(wait.id, reason) }
+}
+
 /// A new address has to be in the manifest too, and what identifies him never goes to another host.
-priv fn follow(mut run: PluginRun, wait: WebWait, headers: Vec<(str, str)>) -> bool needs { PluginWeb } {
-    let .Some(at) = headers.find_index({ h => h.0 == "location" }) else { return false }
+priv fn follow(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, wait: WebWait, headers: Vec<(str, str)>) -> Option<playcaddy.plugins.Refusal>
+    needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
+    let .Some(at) = headers.find_index({ h => h.0 == "location" }) else { return .Some(.HostNotAllowed) }
     let next = wait.clone()
     let place = headers[at].1.clone()
     let host = host_of(wait.request.url)
     next.request.url = if place.starts_with("/") && !place.starts_with("//") { "https://$host$place" } else { place }
     next.redirects += 1
-    if next.redirects > MAX_REDIRECTS || playcaddy.plugins.authorize_https(run.manifest, next.request.url).is_none() { return false }
-    if host_of(next.request.url) != host { next.request.authorization = .None }
-    next.ticket = PluginWeb.ask(next.request)
-    run.web = .Some(next)
-    true
+    if wait.request.method != "GET" || next.redirects > MAX_REDIRECTS || playcaddy.plugins.authorize_https(run.manifest, next.request.url).is_none() { return .Some(.HostNotAllowed) }
+    if names_secret(next.request.url, secret_forms(wait.secrets)) { return .Some(.HostNotAllowed) }
+    if host_of(next.request.url) != host {
+        next.request.headers = []
+        next.provider = ""
+    }
+    send_web(app, mut run, runner, next)?
 }
 
 /// The body is text when it is UTF-8 and a list of bytes when it is not.
@@ -138,8 +225,8 @@ priv fn web_text(status: u32, headers: Vec<(str, str)>, body: Vec<u8>) -> str {
 priv fn moving(role: str) -> bool { role is "trailer" | "microtrailer" | "video" }
 
 /// `media.import`: from a web address now; from a folder or a `media.transform` when those exist.
-priv fn import_media(app: AppRuntime, mut run: PluginRun, w: playcaddy.db.PluginWriter, id: jsonrpc.Id, params: str) -> Option<HostAnswer>
-    needs { std.sys.Fs, std.sys.Clock, PluginWeb } fails { AppError } {
+priv fn import_media(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, w: playcaddy.db.PluginWriter, id: jsonrpc.Id, params: str) -> Option<HostAnswer>
+    needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
     let c = std.json.Cursor.new(params)
     let ask = MediaAsk { game_id: c.i64_or("game_id", 0) ?? 0, role: c.str_or("role", "") ?? "", key: c.str_or("idempotency_key", "") ?? "" }
     if !(ask.role is "cover" | "background" | "logo" | "icon" | "screenshot" | "trailer" | "microtrailer" | "video") { return .Some(.Refuse(.Unsupported)) }
@@ -152,7 +239,7 @@ priv fn import_media(app: AppRuntime, mut run: PluginRun, w: playcaddy.db.Plugin
         if !free { return .Some(.Reply("{\"ok\":true,\"accepted\":true,\"kept\":true}")) }
     }
     if (c.str_or("url", "") ?? "").is_empty() { return .Some(.Refuse(.Unsupported)) }
-    if begin_web(mut run, id, params, .Media(ask)) is .Some(reason) { return .Some(.Refuse(reason)) }
+    if begin_web(app, mut run, runner, id, params, .Media(ask))? is .Some(reason) { return .Some(.Refuse(reason)) }
     .None
 }
 

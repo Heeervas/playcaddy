@@ -62,8 +62,9 @@ local function make_mock_broker(handlers)
         elseif method == "kv.set" then
             kv_store[params.key] = params.value
             return M.json_encode({ ok = true })
-        elseif method == "jobs.progress" then
-            return M.json_encode({ ok = true })
+        elseif method == "auth.request" then
+            check(params.provider == "steam" and params.interactive == false, "the handle of Steam's own keys")
+            return M.json_encode({ ok = true, handle = "key-0" })
         end
         return M.json_encode({ ok = true })
     end
@@ -104,7 +105,7 @@ local function manifest(appid, flags)
 end
 
 local ROOT = "C:\\Steam\\steamapps\\"
-local KEYS = ',"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef"}'
+local KEYS = '}'
 
 -- ============================================================================
 -- Test 1: VDF Parser (escaped quotes, comments, nested blocks, error cases)
@@ -245,7 +246,7 @@ do
             end,
         })
         return M.json_decode(library_sync(
-            '{"scan_local":false,"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef"}'))
+            '{"scan_local":false}'))
     end
     -- @ stands for the whitespace under test between every pair of tokens.
     local games = '{@"response"@:@{@"games"@:@[@'
@@ -371,8 +372,6 @@ run_test("library_sync_merge_and_idempotency", function()
     -- First sync: proposes 2 games (220 uninstalled, 620 merged installed + playtime)
     local sync_params = M.json_encode({
         steam_root = "C:\\Steam",
-        steam_id = "76561198000000001",
-        api_key = "ABCDEF1234567890ABCDEF1234567890",
     })
     local res1 = M.json_decode(library_sync(sync_params))
     check(res1.ok == true, "sync 1 ok")
@@ -474,7 +473,7 @@ run_test("metadata_actions_ui_and_errors", function()
     check(ui_actions.payload.actions[2].label == "Verify Files", "verify files action")
 
     local ui_settings = M.json_decode(ui_resolve(M.json_encode({ slot = "settings.steam-library" })))
-    check(ui_settings.component == "metadata-rows" and #ui_settings.payload.rows == 4, "settings rows")
+    check(ui_settings.component == "metadata-rows" and #ui_settings.payload.rows == 2, "settings rows")
 
     -- shutdown
     local stop_res = M.json_decode(shutdown("{}"))
@@ -891,6 +890,7 @@ run_test("escaped_quotes_envelope_and_unchanged_resync", function()
         local p = M.json_decode(params_json)
         if method == "http.request" then
             return envelope
+        elseif method == "auth.request" then return '{"ok":true,"handle":"key-0"}'
         elseif method == "kv.get" then
             local v = kv_store[p.key]
             if v == nil then return '{"found":false}' end
@@ -905,7 +905,7 @@ run_test("escaped_quotes_envelope_and_unchanged_resync", function()
         return '{"ok":true}'
     end
 
-    local request = '{"scan_local":false,"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef"}'
+    local request = '{"scan_local":false}'
     local first = M.json_decode(library_sync(request))
     check(first.ok == true and first.proposed == 15, "one sync proposes every game")
     check(proposed_names[1] == 'Tom Clancy\'s "Splinter" Edition 1',
@@ -934,6 +934,7 @@ run_test("spaced_playtime_float_fallback_and_absent_last_played", function()
     host_call = function(method, params_json)
         local p = M.json_decode(params_json)
         if method == "http.request" then return envelope
+        elseif method == "auth.request" then return '{"ok":true,"handle":"key-0"}'
         elseif method == "kv.get" then return '{"found":false}'
         elseif method == "games.propose" then
             proposed_by_id[p.store_game_id] = p
@@ -945,8 +946,6 @@ run_test("spaced_playtime_float_fallback_and_absent_last_played", function()
     local res = M.json_decode(library_sync(M.json_encode({
         scan_local = false,
         sync_web_api = true,
-        steam_id = "76561198000000001",
-        api_key = "0123456789abcdef0123456789abcdef",
     })))
     check(res.ok == true and res.proposed == 14, "all 14 spaced games proposed")
     check(proposed_by_id["40001"] ~= nil and proposed_by_id["40001"].playtime_baseline_s == 7200,

@@ -58,8 +58,9 @@ local function make_mock_broker(handlers)
         elseif method == "kv.set" then
             kv_store[params.key] = params.value
             return M.json_encode({ ok = true })
-        elseif method == "jobs.progress" then
-            return M.json_encode({ ok = true })
+        elseif method == "auth.request" then
+            check(params.provider == "steamgriddb" and params.interactive == false, "the handle of its own key")
+            return M.json_encode({ ok = true, handle = "key-0" })
         end
         return M.json_encode({ ok = true })
     end
@@ -142,7 +143,7 @@ run_test("steam_appid_lookup_and_media_import", function()
     make_mock_broker({
         ["http.request"] = function(p)
             http_urls[#http_urls + 1] = p.url
-            check(p.headers and p.headers.Authorization == "Bearer sgdb_secret_key", "Bearer token header required")
+            check(p.auth_handle == "key-0" and p.headers.Authorization == nil, "the app adds the key, not the plugin")
             if string.find(p.url, "/games/steam/620", 1, true) then
                 return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
             elseif string.find(p.url, "/grids/game/5242", 1, true) then
@@ -168,7 +169,6 @@ run_test("steam_appid_lookup_and_media_import", function()
     check(init_res.ok == true, "initialize ok")
 
     local res = M.json_decode(metadata_resolve(M.json_encode({
-        api_key = "sgdb_secret_key",
         game_id = 77,
         steam_appid = "620",
         name = "Portal 2",
@@ -218,7 +218,6 @@ run_test("title_search_fallback_encoded", function()
 
     local res = M.json_decode(action_invoke(M.json_encode({
         action = "steamgriddb.fetch_artwork",
-        api_key = "sgdb_secret_key",
         game_id = 91,
         steam_appid = "999999",
         name = "Hollow Knight: Silksong",
@@ -241,6 +240,7 @@ run_test("missing_api_key_passive_error", function()
             http_count = http_count + 1
             return { status_code = 200, body = "{}" }
         end,
+        ["auth.request"] = function() return { ok = false, missing = true } end,
         ["jobs.progress"] = function(p)
             progress_events[#progress_events + 1] = p
             return { ok = true }
@@ -274,7 +274,7 @@ run_test("ui_resolve_and_shutdown", function()
     check(ui_resolve('{"slot":"game.context_actions"}') == "null", "nothing to fetch without a game")
 
     local ui_settings = M.json_decode(ui_resolve(M.json_encode({ slot = "settings.steamgriddb" })))
-    check(ui_settings.component == "metadata-rows" and #ui_settings.payload.rows == 4, "settings rows present")
+    check(ui_settings.component == "metadata-rows" and #ui_settings.payload.rows == 3, "settings rows present")
 
     local stop_res = M.json_decode(shutdown("{}"))
     check(stop_res.ok == true, "shutdown ok")
@@ -299,7 +299,7 @@ run_test("explicit_allow_nsfw_false_and_config_reset", function()
     })
 
     -- 1. Enable allow_nsfw in kv config & initialize
-    kv.config = { api_key = "sgdb_key", allow_nsfw = true }
+    kv.config = { allow_nsfw = true }
     initialize(M.json_encode({ protocol = 1, allow_nsfw = true }))
     local r1 = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
     check(r1.ok == true and r1.selected.cover ~= nil and r1.selected.cover.id == 901, "NSFW allowed when enabled")
@@ -316,7 +316,7 @@ run_test("explicit_allow_nsfw_false_and_config_reset", function()
     check(string.find(seen_urls[2], "nsfw=false", 1, true) ~= nil, "grids URL must request nsfw=false")
 
     -- 3. Disabling allow_nsfw in persisted kv config MUST reset STATE.allow_nsfw to false
-    kv.config = { api_key = "sgdb_key", allow_nsfw = false }
+    kv.config = { allow_nsfw = false }
     seen_urls = {}
     local r3 = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
     check(r3.ok == true and r3.selected.cover == nil, "kv config allow_nsfw=false must restore NSFW filtering")
@@ -338,10 +338,10 @@ run_test("omitted_allow_nsfw_resets_to_false", function()
     })
 
     -- 4. Persisted kv config OMITTING allow_nsfw MUST also reset STATE.allow_nsfw to safe default (false)
-    kv.config = { api_key = "sgdb_key", allow_nsfw = true }
+    kv.config = { allow_nsfw = true }
     local r4a = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
     check(r4a.ok == true and r4a.selected.cover ~= nil, "re-enabled allow_nsfw=true")
-    kv.config = { api_key = "sgdb_key" }
+    kv.config = {}
     seen_urls = {}
     local r4b = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
     check(r4b.ok == true and r4b.selected.cover == nil, "omitting allow_nsfw in kv config must reset to false")
@@ -380,7 +380,6 @@ run_test("honest_failure_reporting_429_import_and_batch", function()
         end,
     })
     local r429 = M.json_decode(metadata_resolve(M.json_encode({
-        api_key = "sgdb_key",
         game_id = 10,
         steam_appid = "620",
     })))
@@ -408,7 +407,6 @@ run_test("honest_failure_reporting_429_import_and_batch", function()
         end,
     })
     local rimp = M.json_decode(metadata_resolve(M.json_encode({
-        api_key = "sgdb_key",
         game_id = 10,
         steam_appid = "620",
     })))
@@ -418,7 +416,6 @@ run_test("honest_failure_reporting_429_import_and_batch", function()
     -- Case C: Batch job where every item fails must return ok=false status=failed
     local rbatch = M.json_decode(job_run(M.json_encode({
         kind = "steamgriddb.fetch_batch",
-        api_key = "sgdb_key",
         games = {
             { id = 1, steam_appid = "620", name = "Portal 2" },
             { id = 2, steam_appid = "620", name = "Portal 2 B" },
@@ -451,7 +448,6 @@ run_test("structured_import_rejection_partial_batch_and_429_lookup", function()
         end,
     })
     local r_rej = M.json_decode(metadata_resolve(M.json_encode({
-        api_key = "sgdb_key",
         game_id = 10,
         steam_appid = "620",
     })))
@@ -466,7 +462,7 @@ run_test("structured_import_rejection_partial_batch_and_429_lookup", function()
     for raw, count in pairs({ ["false"] = 0, ["null"] = 0, ["{}"] = 0, ['{"accepted":false}'] = 0,
         ["true"] = 1, ['{"media_id":9}'] = 1, ['{"imported":true}'] = 1 }) do
         answer = raw
-        local res = M.json_decode(metadata_resolve('{"api_key":"sgdb_key","game_id":10,"steam_appid":"620"}'))
+        local res = M.json_decode(metadata_resolve('{"game_id":10,"steam_appid":"620"}'))
         check(#res.imported == count and res.ok == (count == 1), raw .. " imports " .. count)
     end
 
@@ -485,7 +481,6 @@ run_test("structured_import_rejection_partial_batch_and_429_lookup", function()
     })
     local r_part = M.json_decode(job_run(M.json_encode({
         kind = "steamgriddb.fetch_batch",
-        api_key = "sgdb_key",
         games = {
             { id = 1, steam_appid = "620", name = "Portal 2" },
             { id = 2, steam_appid = "620", name = "Portal 2 B" },
@@ -501,7 +496,6 @@ run_test("structured_import_rejection_partial_batch_and_429_lookup", function()
         end,
     })
     local r_429_lookup = M.json_decode(metadata_resolve(M.json_encode({
-        api_key = "sgdb_key",
         game_id = 10,
         steam_appid = "620",
     })))
@@ -529,7 +523,6 @@ run_test("consistent_steam_provenance", function()
 
     -- 1. primary_source = "steam-library" and source = "steam-library" MUST resolve Steam AppID
     local r_sl = M.json_decode(metadata_resolve(M.json_encode({
-        api_key = "sgdb_key",
         apply = false,
         game = { id = 1, primary_source = "steam-library", store_game_id = "620", name = "Portal 2" },
     })))
@@ -538,7 +531,6 @@ run_test("consistent_steam_provenance", function()
     -- 2. Non-empty non-Steam sources[] MUST reject stray steam_appid and fall back to title search
     requested_urls = {}
     local r_gog = M.json_decode(metadata_resolve(M.json_encode({
-        api_key = "sgdb_key",
         apply = false,
         game = {
             id = 2,
@@ -571,15 +563,14 @@ run_test("deleted_or_invalid_config_resets_allow_nsfw", function()
         end,
     })
 
-    -- Enable allow_nsfw via persisted config, then delete kv.config (found=false) while supplying api_key directly
-    kv.config = { api_key = "sgdb_key", allow_nsfw = true }
+    -- Enable allow_nsfw via persisted config, then delete kv.config (found=false)
+    kv.config = { allow_nsfw = true }
     local r1 = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
     check(r1.ok == true and r1.selected.cover ~= nil, "allow_nsfw=true active before config deletion")
 
     kv.config = nil
     seen_urls = {}
     local r2 = M.json_decode(metadata_resolve(M.json_encode({
-        api_key = "direct_param_key",
         game_id = 1,
         steam_appid = "620",
         apply = false,
@@ -588,12 +579,11 @@ run_test("deleted_or_invalid_config_resets_allow_nsfw", function()
     check(string.find(seen_urls[2], "nsfw=false", 1, true) ~= nil, "grids URL must request nsfw=false when kv config is missing")
 
     -- Re-enable, then replace kv.config with invalid non-table value
-    kv.config = { api_key = "sgdb_key", allow_nsfw = true }
+    kv.config = { allow_nsfw = true }
     M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
     kv.config = "corrupted-non-table"
     seen_urls = {}
     local r3 = M.json_decode(metadata_resolve(M.json_encode({
-        api_key = "direct_param_key",
         game_id = 1,
         steam_appid = "620",
         apply = false,
@@ -632,6 +622,7 @@ run_test("large_pretty_printed_grids_and_autocomplete_fallback", function()
     local empty_env = '{"status":200,"body":"{\\"success\\":true,\\"data\\":[]}"}'
     host_call = function(method, params_json)
         if method == "kv.get" then return '{"found":false}' end
+        if method == "auth.request" then return '{"ok":true,"handle":"key-0"}' end
         if method == "http.request" then
             if string.find(params_json, "/search/autocomplete/", 1, true) then
                 return ac_env
@@ -644,7 +635,6 @@ run_test("large_pretty_printed_grids_and_autocomplete_fallback", function()
     end
 
     local res = M.json_decode(metadata_resolve(M.json_encode({
-        api_key = "sgdb_key",
         game_id = 77,
         name = "Hollow Knight",
     })))
@@ -675,6 +665,7 @@ run_test("escaped_notes_artwork_envelope_fast_path", function()
     local empty_env = '{"status":200,"body":"{\\"success\\":true,\\"data\\":[]}"}'
     host_call = function(method, params_json)
         if method == "kv.get" then return '{"found":false}' end
+        if method == "auth.request" then return '{"ok":true,"handle":"key-0"}' end
         if method == "http.request" then
             if string.find(params_json, "/games/steam/620", 1, true) then
                 return game_env
@@ -687,7 +678,6 @@ run_test("escaped_notes_artwork_envelope_fast_path", function()
     end
 
     local res = M.json_decode(metadata_resolve(M.json_encode({
-        api_key = "sgdb_key",
         game_id = 42,
         steam_appid = "620",
     })))
@@ -723,6 +713,7 @@ run_test("spaced_nsfw_epilepsy_humor_flags_and_absent_humor", function()
     local empty_env = '{"status":200,"body":"{\\"success\\":true,\\"data\\":[]}"}'
     host_call = function(method, params_json)
         if method == "kv.get" then return '{"found":false}' end
+        if method == "auth.request" then return '{"ok":true,"handle":"key-0"}' end
         if method == "http.request" then
             if string.find(params_json, "/games/steam/620", 1, true) then return game_env
             elseif string.find(params_json, "/grids/game/5242", 1, true) then return grids_env
@@ -733,7 +724,6 @@ run_test("spaced_nsfw_epilepsy_humor_flags_and_absent_humor", function()
     end
 
     local res = M.json_decode(metadata_resolve(M.json_encode({
-        api_key = "sgdb_key",
         game_id = 42,
         steam_appid = "620",
     })))
@@ -766,7 +756,7 @@ local function check_layout(body)
             return { status = 200, body = string.find(p.url, "/grids/", 1, true) and grids or '{"success":true,"data":[]}' }
         end,
     })
-    local res = M.json_decode(metadata_resolve('{"api_key":"k","game_id":1,"steam_appid":"620"}'))
+    local res = M.json_decode(metadata_resolve('{"game_id":1,"steam_appid":"620"}'))
     local cover = res.ok and res.selected.cover or {}
     check(cover.id == 4 and cover.url == "https://cdn2.steamgriddb.com/d.png",
         "flagged assets lose, notes and author are not members: " .. tostring(cover.id))

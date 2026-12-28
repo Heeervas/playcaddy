@@ -358,10 +358,6 @@ local function is_digits(s)
     return type(s) == "string" and #s > 0 and find(s, "%D") == nil
 end
 
-local function is_valid_api_key(s)
-    return type(s) == "string" and #s >= 16 and #s <= 128 and match(s, "^[%x%w_%-]+$") ~= nil
-end
-
 -- Two 32-bit digests in one pass, as 16 hex characters. Four bytes at a time
 -- keeps every product below 2^53, where Lua's numbers are still exact.
 local function stable_hash_hex(text)
@@ -507,8 +503,11 @@ local function library_game(id)
 end
 
 -- GET a JSON document; `keep` names the members the caller reads.
-local function http_get(url, keep, max_bytes)
-    local ok, raw = pcall(host_call, 'http.request', json_encode({ plugin_id = PLUGIN_ID, method = 'GET', url = url }))
+-- `handle` stands for his key and his Steam number, which the app adds.
+local function http_get(url, keep, max_bytes, handle)
+    local ok, raw = pcall(host_call, 'http.request', json_encode({
+        plugin_id = PLUGIN_ID, method = 'GET', url = url, auth_handle = handle,
+    }))
     if not ok or type(raw) ~= 'string' then
         return nil, tostring(raw or 'empty response')
     elseif max_bytes and #raw > max_bytes then
@@ -905,8 +904,6 @@ local STATE = {
     initialized = false,
     cancelled = false,
     steam_root = "",
-    steam_id = "",
-    has_api_key = false,
     last_sync_summary = nil,
     launch_seq = 0,
 }
@@ -932,15 +929,9 @@ local function resolve_config(params)
     local stored = load_kv("config")
     if type(stored) ~= "table" then stored = {} end
     local steam_root = trim(tostring(params.steam_root or stored.steam_root or STATE.steam_root or ""))
-    local steam_id = trim(tostring(params.steam_id or stored.steam_id or STATE.steam_id or ""))
-    local api_key = trim(tostring(params.api_key or stored.api_key or ""))
     STATE.steam_root = steam_root
-    STATE.steam_id = steam_id
-    STATE.has_api_key = is_valid_api_key(api_key)
     return {
         steam_root = steam_root,
-        steam_id = steam_id,
-        api_key = api_key,
         scan_local = params.scan_local ~= false,
         sync_web_api = params.sync_web_api ~= false,
         force = params.force == true,
@@ -1044,6 +1035,15 @@ local function scan_libraries(steam_root, warnings)
     return by_appid, complete, steps_left
 end
 
+-- The word that stands for his key in this job, or nothing when he has not filled in both fields.
+local function steam_handle()
+    local reply = call('auth.request', { provider = 'steam', interactive = false })
+    if type(reply) == 'table' and reply.ok == true and type(reply.handle) == 'string' then
+        return reply.handle
+    end
+    return nil
+end
+
 -- The owned games, or none and the reason when the library is too large to sync.
 local function collect_web_games(params, cfg, steps_left, warnings, errors)
     local doc, err
@@ -1053,11 +1053,15 @@ local function collect_web_games(params, cfg, steps_left, warnings, errors)
             return {}, 'the owned games are too large to sync'
         end
         doc, err = json_decode(params.owned_games_json, OWNED_KEEP)
-    elseif is_valid_api_key(cfg.api_key) and is_digits(cfg.steam_id) then
+    else
+        local handle = steam_handle()
+        if not handle then
+            return {}
+        end
         local reply, too_large
-        reply, err, too_large = http_get('https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key=' .. cfg.api_key
-            .. '&steamid=' .. cfg.steam_id .. '&include_appinfo=1&include_played_free_games='
-            .. (cfg.include_free_games and '1' or '0') .. '&format=json', OWNED_KEEP, max_bytes)
+        reply, err, too_large = http_get('https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/'
+            .. '?include_appinfo=1&include_played_free_games=' .. (cfg.include_free_games and '1' or '0')
+            .. '&format=json', OWNED_KEEP, max_bytes, handle)
         if too_large then
             return {}, err
         elseif not reply then
@@ -1065,11 +1069,6 @@ local function collect_web_games(params, cfg, steps_left, warnings, errors)
             return {}
         end
         doc, err = reply.body, reply.body_error
-    else
-        if cfg.api_key ~= '' or cfg.steam_id ~= '' then
-            warnings[#warnings + 1] = 'invalid steam_id or api_key format; skipping Web API sync'
-        end
-        return {}
     end
     local games
     if not err then
@@ -1354,9 +1353,6 @@ function initialize(params_json)
     if type(params.steam_root) == "string" then
         STATE.steam_root = normalize_path(params.steam_root)
     end
-    if type(params.steam_id) == "string" then
-        STATE.steam_id = trim(params.steam_id)
-    end
     return json_encode({
         ok = true,
         plugin_id = PLUGIN_ID,
@@ -1553,8 +1549,6 @@ function ui_resolve(params_json)
         local last = STATE.last_sync_summary
         return ui(slot, 'metadata-rows', { rows = json_array({
             { label = 'Steam Root', value = STATE.steam_root ~= '' and STATE.steam_root or 'Not configured' },
-            { label = 'SteamID64', value = STATE.steam_id ~= '' and STATE.steam_id or 'Not configured' },
-            { label = 'Web API Key', value = STATE.has_api_key and 'Configured (DPAPI)' or 'Not configured' },
             {
                 label = 'Last Sync',
                 value = last and last.total_discovered .. ' games (' .. last.local_installed .. ' installed)' or 'Never',

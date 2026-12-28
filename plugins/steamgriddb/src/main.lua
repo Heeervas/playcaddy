@@ -581,7 +581,8 @@ local ASSET_KEEP = {
     score = true, upvotes = true, downvotes = true, nsfw = true, epilepsy = true, humor = true,
 }
 
-local function sgdb_get(path, api_key, keep)
+-- `handle` stands for his key, which only the app knows and adds.
+local function sgdb_get(path, handle, keep)
     local url = API_BASE .. path
     if not is_allowed_https_url(url) then
         return nil, "disallowed URL: " .. url
@@ -590,7 +591,8 @@ local function sgdb_get(path, api_key, keep)
         plugin_id = PLUGIN_ID,
         method = "GET",
         url = url,
-        headers = { Accept = "application/json", Authorization = "Bearer " .. api_key },
+        headers = { Accept = "application/json" },
+        auth_handle = handle,
     }))
     if not ok then
         return nil, tostring(raw)
@@ -659,12 +661,12 @@ local function resolve_steam_appid(game)
     return ""
 end
 
-local function resolve_sgdb_game(game, api_key)
+local function resolve_sgdb_game(game, handle)
     local steam_appid = resolve_steam_appid(game)
 
     -- 1. Direct lookup via Steam AppID
     if is_digits(steam_appid) then
-        local doc, err = sgdb_get("/games/steam/" .. steam_appid, api_key, GAME_KEEP)
+        local doc, err = sgdb_get("/games/steam/" .. steam_appid, handle, GAME_KEEP)
         if err then
             return nil, "failed", err
         end
@@ -682,7 +684,7 @@ local function resolve_sgdb_game(game, api_key)
     if title == "" then
         return nil, "not_found", "missing steam_appid and game name"
     end
-    local doc, err = sgdb_get("/search/autocomplete/" .. url_encode(title), api_key, GAME_KEEP)
+    local doc, err = sgdb_get("/search/autocomplete/" .. url_encode(title), handle, GAME_KEEP)
     if err then
         return nil, "failed", err
     end
@@ -711,12 +713,11 @@ local MAX_BATCH = 12
 local STATE = {
     initialized = false,
     cancelled = false,
-    has_api_key = false,
     allow_nsfw = false,
     last_fetched_game = "",
 }
 
-local function resolve_api_key(params)
+local function load_config()
     -- Always reset to safe default before reading persisted config so missing/deleted/invalid
     -- config can never leave stale allow_nsfw=true active from a prior call.
     STATE.allow_nsfw = false
@@ -724,21 +725,15 @@ local function resolve_api_key(params)
     if type(cfg) == "table" then
         STATE.allow_nsfw = (cfg.allow_nsfw == true)
     end
-    if type(params.api_key) == "string" and trim(params.api_key) ~= "" then
-        STATE.has_api_key = true
-        return trim(params.api_key)
+end
+
+-- The word that stands for his key in this job, or nothing when he has not filled it in.
+local function key_handle()
+    local reply = call("auth.request", { provider = "steamgriddb", interactive = false })
+    if type(reply) == "table" and reply.ok == true and type(reply.handle) == "string" then
+        return reply.handle
     end
-    if type(cfg) == "table" and type(cfg.api_key) == "string" and trim(cfg.api_key) ~= "" then
-        STATE.has_api_key = true
-        return trim(cfg.api_key)
-    end
-    local key_val = load_kv("api_key")
-    if type(key_val) == "string" and trim(key_val) ~= "" then
-        STATE.has_api_key = true
-        return trim(key_val)
-    end
-    STATE.has_api_key = false
-    return ""
+    return nil
 end
 
 local ARTWORK = {
@@ -781,10 +776,11 @@ end
 local function fetch_artwork_for_game(params)
     STATE.cancelled = false
     local job_id = tostring(params.job_id or "steamgriddb.fetch_artwork")
-    local api_key = resolve_api_key(params)
+    load_config()
+    local handle = key_handle()
 
     -- Passive error reporting when API key is missing (ZERO modal dialogs!)
-    if api_key == "" then
+    if not handle then
         local msg = "SteamGridDB API key is not configured; add it under Settings > SteamGridDB."
         report_progress(job_id, 0, 1, "blocked", msg, "MISSING_API_KEY")
         return { ok = false, status = "missing_api_key", error = msg, imported = json_array() }
@@ -806,7 +802,7 @@ local function fetch_artwork_for_game(params)
     end
 
     report_progress(job_id, 1, 5, "running", "Resolving game on SteamGridDB")
-    local sgdb_game, lookup_status, lookup_err = resolve_sgdb_game(game, api_key)
+    local sgdb_game, lookup_status, lookup_err = resolve_sgdb_game(game, handle)
     if not sgdb_game then
         report_progress(job_id, 5, 5, "failed", "SteamGridDB lookup failed: " .. lookup_err,
             lookup_status == "not_found" and "NOT_FOUND" or "LOOKUP_FAILED")
@@ -821,7 +817,7 @@ local function fetch_artwork_for_game(params)
         end
         report_progress(job_id, i + 1, 5, "running", "Fetching " .. art.label .. " for " .. sgdb_game.name)
         local doc, err = sgdb_get("/" .. art.list .. "/game/" .. sgdb_game.id .. "?" .. art.dimensions
-            .. "nsfw=" .. (opts.allow_nsfw and "any" or "false") .. "&humor=false&epilepsy=false", api_key, ASSET_KEEP)
+            .. "nsfw=" .. (opts.allow_nsfw and "any" or "false") .. "&humor=false&epilepsy=false", handle, ASSET_KEEP)
         if err then
             fetch_failures = fetch_failures + 1
             errors[#errors + 1] = art.list .. " fetch failed: " .. err
@@ -955,7 +951,6 @@ function job_run(params_json)
             local item = params.games[i]
             if type(item) == "table" then
                 local sub = {
-                    api_key = params.api_key,
                     allow_nsfw = params.allow_nsfw,
                     apply = params.apply,
                     game_id = item.game_id or item.id,
@@ -1015,7 +1010,6 @@ function ui_resolve(params_json)
         }) })
     elseif slot == 'settings.steamgriddb' then
         return ui(slot, 'metadata-rows', { rows = json_array({
-            { label = 'API Key', value = STATE.has_api_key and 'Configured (DPAPI)' or 'Not configured' },
             { label = 'Cover Aspect Preference', value = '3:4 / 2:3 vertical (600x900)' },
             { label = 'NSFW Filter', value = STATE.allow_nsfw and 'Allowed' or 'Filtered (Safe)' },
             { label = 'Last Fetched', value = STATE.last_fetched_game ~= '' and STATE.last_fetched_game or 'None' },

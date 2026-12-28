@@ -1,367 +1,194 @@
--- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local null, array = {}, {}
-local function list() return setmetatable({}, array) end
-local function is_list(v) return getmetatable(v) == array end
-local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+-- Names that his library has written in two ways, "Eidos Montréal" and "Eidos-Montréal": it finds them all and joins the ones he says.
+caddy.service('Metadata Utilities')
 
-local function utf8(n)
-    local function tail(x) return 128 + math.floor(x) % 64 end
-    if n < 128 then return string.char(n) end
-    if n < 2048 then return string.char(192 + math.floor(n / 64), tail(n)) end
-    if n < 65536 then return string.char(224 + math.floor(n / 4096), tail(n / 64), tail(n)) end
-    return string.char(240 + math.floor(n / 262144), tail(n / 4096), tail(n / 64), tail(n))
+local LOOK = 'Buscar nombres escritos de dos maneras' -- the activity list says this while it works
+-- What is compared, and the fields where it is written. Tags are left alone: a game may have more than one proposal can carry.
+local KINDS = { genre = { 'genres' }, company = { 'developers', 'publishers' }, series = { 'series' } }
+local FIELDS = { 'genres', 'developers', 'publishers', 'series' }
+local BATCH = 64 -- games in one proposal, and names in one field
+
+-- Two names are one when only signs, spaces, accents, capitals or an emoji tell them apart.
+local function same_key(name)
+    return caddy.metadata.title_key((name:gsub('[\240-\244][\128-\191]*', ''):gsub('\226[\128-\191][\128-\191]', ''):gsub('\239\184\143', '')))
 end
 
-local function decode(s)
-    assert(type(s) == 'string' and #s <= 65536)
-    local pos, sub, find = 1, string.sub, string.find
-    local function peek()
-        local c = sub(s, pos, pos)
-        if c > ' ' then return c end
-        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
-        return sub(s, pos, pos)
-    end
-    local function hex()
-        local h = s:match('^%x%x%x%x', pos)
-        pos = pos + 4
-        return tonumber(assert(h), 16)
-    end
-    local function quoted()
-        local parts
-        pos = pos + 1
-        while true do
-            local stop = assert(find(s, '["\\%c]', pos))
-            local text, c = sub(s, pos, stop - 1), sub(s, stop, stop)
-            pos = stop + 1
-            if not parts and c == '"' then return text end
-            parts = parts or {}
-            parts[#parts + 1] = text
-            if c == '"' then return table.concat(parts) end
-            assert(c == '\\')
-            local esc = s:sub(pos, pos)
-            pos = pos + 1
-            if esc == 'u' then
-                local n = hex()
-                if n >= 55296 and n <= 56319 then
-                    assert(s:sub(pos, pos + 1) == '\\u')
-                    pos = pos + 2
-                    local low = hex()
-                    assert(low >= 56320 and low <= 57343)
-                    n = 65536 + (n - 55296) * 1024 + low - 56320
-                end
-                assert(n < 55296 or n > 57343)
-                parts[#parts + 1] = utf8(n)
-            else
-                parts[#parts + 1] = assert(escapes[esc])
-            end
+-- { { kind, to, from = { names }, ids } }: what each name would become, and the games where it is.
+local function twice(names)
+    local found = caddy.list()
+    for kind, all in pairs(names) do
+        local groups = {}
+        for name in pairs(all) do
+            local key = same_key(name)
+            groups[key] = groups[key] or {}
+            table.insert(groups[key], name)
         end
-    end
-    local function value(depth)
-        assert(depth <= 16)
-        local c = peek()
-        if c == '"' then return quoted() end
-        if c == '{' or c == '[' then
-            local result, close = {}, c == '{' and '}' or ']'
-            pos = pos + 1
-            if peek() ~= close then
-                local seen = c == '{' and {}
-                while true do
-                    if seen then
-                        assert(peek() == '"')
-                        local key = quoted()
-                        assert(not seen[key] and peek() == ':')
-                        seen[key] = true
-                        pos = pos + 1
-                        local v = value(depth + 1)
-                        if v ~= null then result[key] = v end
-                    else
-                        -- Keep null array slots so ipairs reaches later elements.
-                        result[#result + 1] = value(depth + 1)
+        for key, group in pairs(groups) do
+            if key ~= '' and #group > 1 then
+                table.sort(group, function(a, b)
+                    return #all[a] > #all[b] or #all[a] == #all[b] and a < b
+                end)
+                local pair = { kind = kind, to = table.remove(group, 1), from = caddy.list(group), ids = caddy.list() }
+                for _, name in ipairs(group) do
+                    for _, id in ipairs(all[name]) do
+                        pair.ids[#pair.ids + 1] = id
                     end
-                    local delimiter = peek()
-                    if delimiter == close then break end
-                    assert(delimiter == ',')
-                    pos = pos + 1
                 end
+                found[#found + 1] = pair
             end
-            pos = pos + 1
-            if c == '[' then setmetatable(result, array) end
-            return result
-        end
-        local token = assert(s:match('^[%w%.%+%-]+', pos))
-        pos = pos + #token
-        if token == 'null' then return null end
-        if token == 'true' then return true end
-        if token == 'false' then return false end
-        if #token <= 16 and token:match('^[1-9]%d*$') then return tonumber(token) end
-        local mantissa = token:gsub('[eE][+-]?%d+$', '')
-        assert(not mantissa:match('^%-?0%d'))
-        assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
-        local number = assert(tonumber(token))
-        assert(math.abs(number) < math.huge)
-        return number
-    end
-    local result = value(0)
-    assert(peek() == '')
-    return result
-end
-
-local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
-    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
-for i = 0, 31 do
-    local c = string.char(i)
-    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
-end
-
--- Only encode locally built objects, lists, strings, booleans and integers.
-local encoded_fields = {}
-local function encode(v)
-    if v == null or v == nil then return 'null' end
-    if type(v) == 'number' then return string.format('%.0f', v) end
-    if type(v) == 'boolean' then return tostring(v) end
-    if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
-    end
-    local out = {}
-    if #v > 0 or is_list(v) then
-        for i, item in ipairs(v) do out[i] = encode(item) end
-        return '[' .. table.concat(out, ',') .. ']'
-    end
-    for k, item in pairs(v) do
-        -- Object keys are the plugin's fixed vocabulary, not user data.
-        encoded_fields[k] = encoded_fields[k] or encode(k) .. ':'
-        out[#out + 1] = encoded_fields[k] .. encode(item)
-    end
-    table.sort(out) -- Stable field order for write identities (fixed-size objects).
-    return '{' .. table.concat(out, ',') .. '}'
-end
-
--- Retry fingerprint, not authentication. Both products stay exact in Lua doubles.
-local function write_key(op, payload)
-    local a, b, byte_at = 0, 0, string.byte
-    for i = 1, #payload, 2 do
-        local hi, lo = byte_at(payload, i, i + 1)
-        local word = hi * 256 + (lo or 0)
-        a = (a * 65537 + word) % 4294967291
-        b = (b * 65539 + word) % 4294967279
-    end
-    return string.format('metadata-utilities:%s:%d:%08x%08x', op, #payload, a, b)
-end
-
-local function rpc(method, args, op)
-    local payload = encode(args)
-    if op then
-        -- Writes always have nonempty named params. Reuse the exact bytes hashed.
-        payload = '{"idempotency_key":"' .. write_key(op, payload) .. '",' .. payload:sub(2)
-    end
-    local ok, raw = pcall(host_call, method, payload)
-    if not ok then return nil end
-    local parsed, result = pcall(decode, raw)
-    if not parsed or result == false or result == null then return nil end
-    if type(result) == 'table' and (result.error or result.ok == false) then return nil end
-    return result
-end
-
-local function valid_id(id)
-    return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
-end
-
-local function failure(reason)
-    return encode({ok = false, error = reason})
-end
-
-function initialize() return '{"protocol":1}' end
-function shutdown() return '{"ok":true}' end
-
-local function save(key, value)
-    return rpc('kv.set', {key = key, value = value}, 'kv')
-end
-
-local function ui(slot, component, payload)
-    return encode({slot = slot, component = component, payload = payload})
-end
-
-function metadata_resolve() return 'null' end
-
-local function snapshot(p)
-    if p.has_more or p.truncated then return nil, 'partial_snapshot' end
-    local result = p
-    if p.games == nil then
-        result = rpc('games.query', {game_id = p.game_id, include_hidden = true, hide_secondary_duplicates = false})
-    end
-    if type(result) ~= 'table' or not is_list(result.games) then return nil, 'invalid_snapshot' end
-    if result.has_more or result.truncated then return nil, 'partial_snapshot' end
-    local seen = {}
-    for _, game in ipairs(result.games) do
-        if type(game) ~= 'table' or not valid_id(game.id) or seen[game.id] then
-            return nil, 'invalid_game'
-        end
-        seen[game.id] = true
-    end
-    return result.games
-end
-
-local fields = {'genres', 'tags', 'developers', 'publishers', 'series'}
-local defaults = {
-    genres = {aliases = {RPG = 'Role-Playing'}},
-    tags = {blocklist = setmetatable({'Steam Trading Cards', 'Steam Cloud'}, array)}
-}
-
-local function clean(s)
-    if type(s) ~= 'string' or #s > 256 then return nil end
-    return (s:gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', ''))
-end
-
-local function compile(rule)
-    if type(rule) ~= 'table' or is_list(rule) then return nil end
-    for k in pairs(rule) do
-        if k ~= 'aliases' and k ~= 'blocklist' then return nil end
-    end
-    local aliases, blocked = {}, {}
-    if rule.aliases ~= nil and (type(rule.aliases) ~= 'table' or is_list(rule.aliases)) then return nil end
-    for from, to in pairs(rule.aliases or {}) do
-        local source, target = clean(from), clean(to)
-        if not source or not target or source == '' or target == '' then return nil end
-        -- Canonical spelling wins even if the destination precedes its aliases.
-        for _, name in ipairs({source:lower(), target:lower()}) do
-            if aliases[name] and aliases[name] ~= target then return nil end
-            aliases[name] = target
         end
     end
-    if rule.blocklist ~= nil and not is_list(rule.blocklist) then return nil end
-    for _, value in ipairs(rule.blocklist or {}) do
-        local name = clean(value)
-        if not name or name == '' then return nil end
-        blocked[name:lower()] = true
-    end
-    return {aliases = aliases, blocked = blocked}
+    table.sort(found, function(a, b)
+        return #a.ids > #b.ids or #a.ids == #b.ids and a.to < b.to
+    end)
+    return found
 end
 
-local function rules_for(input)
-    if input == nil then
-        local saved = rpc('kv.get', {key = 'rules'})
-        if type(saved) ~= 'table' then return nil, 'rules_unavailable' end
-        input = saved.value
-        if input == nil then input = defaults end
-    end
-    if type(input) ~= 'table' or is_list(input) then return nil, 'invalid_rules' end
-    local rules = {}
-    for _, field in ipairs(fields) do
-        local rule = input[field]
-        if rule == nil then rule = defaults[field] or {} end
-        rules[field] = compile(rule)
-        if not rules[field] then return nil, 'invalid_rules' end
-    end
-    for key in pairs(input) do
-        if not rules[key] then return nil, 'invalid_rules' end
-    end
-    return rules
-end
-
-local function normalize(values, rule)
-    if not is_list(values) then return nil end
-    local out, seen = list(), {}
-    for _, value in ipairs(values) do
-        local name = clean(value)
-        if not name then return nil end
-        local key = name:lower()
-        local canonical = rule.aliases[key] or name
-        local folded = canonical:lower()
-        if key ~= '' and not seen[folded] and not rule.blocked[key] and not rule.blocked[folded] then
-            seen[folded] = true
-            out[#out + 1] = canonical
-        end
-    end
-    return out
-end
-
-local function changed(before, after)
-    if #before ~= #after then return true end
-    for i, value in ipairs(before) do
-        if value ~= after[i] then return true end
-    end
-    return false
-end
-
-local function plan(games, rules, target)
-    local patches, scanned, changes = {}, 0, 0
+-- One page of the library: which games have each name.
+local function look(state)
+    local games, after = caddy.page({ after_id = state.after, limit = 1000, include_hidden = true, fields = FIELDS })
+    local names = state.pages > 0 and caddy.chain.get('names:' .. state.pages) or { genre = {}, company = {}, series = {} }
     for _, game in ipairs(games) do
-        if not target or target == game.id then
-            scanned = scanned + 1
-            local patch = {}
+        for kind, fields in pairs(KINDS) do
+            local seen = {}
             for _, field in ipairs(fields) do
-                if game[field] ~= nil then
-                    local out = normalize(game[field], rules[field])
-                    if not out then return nil, 'invalid_taxonomy' end
-                    if changed(game[field], out) then
-                        patch[field] = out
-                        changes = changes + 1
+                for _, name in ipairs(game[field] or {}) do
+                    if not seen[name] then
+                        seen[name] = true
+                        names[kind][name] = names[kind][name] or caddy.list()
+                        table.insert(names[kind][name], game.id)
                     end
                 end
             end
-            if next(patch) then
-                patch.id = game.id
-                patches[#patches + 1] = patch
+        end
+    end
+    if after then
+        caddy.chain.put({ ['names:' .. state.pages + 1] = names })
+        return caddy.chain.next({ after = after, pages = state.pages + 1 })
+    end
+    local found = twice(names)
+    caddy.chain.put({ found = found }, true)
+    return caddy.chain.publish({ at = caddy.now(), count = #found })
+end
+
+local function count_of(games)
+    return games == 1 and '1 juego' or caddy.thousands(games) .. ' juegos'
+end
+
+local function start()
+    return caddy.chain.start(LOOK, { after = 0, pages = 0 })
+end
+
+-- The fields of a game that change with these pairs, or nothing.
+local function joined(game, pairs_of)
+    local changes
+    for kind, fields in pairs(KINDS) do
+        for _, field in ipairs(fields) do
+            local names, seen, changed = caddy.list(), {}, false
+            for _, name in ipairs(game[field] or {}) do
+                local to = pairs_of[kind][name] or name
+                changed = changed or to ~= name
+                if not seen[to] then
+                    names[#names + 1], seen[to] = to, true
+                end
+            end
+            if changed and #names <= BATCH then
+                changes = changes or { game_id = game.id }
+                changes[field] = names
             end
         end
     end
-    if target and scanned == 0 then return nil, 'missing_game' end
-    return patches, {scanned = scanned, changed = #patches, fields = changes, game_id = target}
+    return changes
 end
 
-local function run(p, apply)
-    if p.dry_run ~= nil and type(p.dry_run) ~= 'boolean' then return failure('invalid_dry_run') end
-    if p.game_id ~= nil and not valid_id(p.game_id) then return failure('invalid_game') end
-    local rules, err = rules_for(p.rules)
-    if not rules then return failure(err) end
-    local games, reason = snapshot(p)
-    if not games then return failure(reason) end
-    local patches, summary = plan(games, rules, p.game_id)
-    if not patches then return failure(summary) end
-    if not apply then
-        if not save('preview', summary) then return failure('cache_failed') end
-    else
-        for first = 1, #patches, 8 do
-            local batch = {}
-            for i = first, math.min(first + 7, #patches) do batch[#batch + 1] = patches[i] end
-            local result = rpc('games.propose', {games = batch}, 'propose')
-            if not result then
-                return encode({ok = false, error = 'proposal_failed', proposed = first - 1})
+-- What would change in these games, as they are now.
+local function changes_of(ids, pairs_of)
+    local changes = {}
+    for first = 1, #ids, 1000 do
+        local some = {}
+        for i = first, math.min(first + 999, #ids) do
+            some[#some + 1] = ids[i]
+        end
+        for _, game in pairs(caddy.games(some, { include_hidden = true, fields = FIELDS })) do
+            changes[#changes + 1] = joined(game, pairs_of)
+        end
+    end
+    table.sort(changes, function(a, b)
+        return a.game_id < b.game_id
+    end)
+    return changes
+end
+
+local function join(at, which)
+    local summary, get = caddy.chain.live()
+    local found = summary and string.format('%.0f', summary.at) == at and get('found')
+    if not found then
+        caddy.stop('la lista de nombres ha cambiado; abre otra vez los ajustes de este complemento')
+    end
+    local pairs_of, ids, known = { genre = {}, company = {}, series = {} }, {}, {}
+    for i, pair in ipairs(found) do
+        if which == 'all' or tonumber(which) == i then
+            for _, name in ipairs(pair.from) do
+                pairs_of[pair.kind][name] = pair.to
+            end
+            for _, id in ipairs(pair.ids) do
+                if not known[id] then
+                    ids[#ids + 1], known[id] = id, true
+                end
             end
         end
     end
-    summary.ok, summary.dry_run, summary.proposed = true, not apply, apply and #patches or 0
-    return encode(summary)
+    local changes = changes_of(ids, pairs_of)
+    for first = 1, #changes, BATCH do
+        local some = caddy.list()
+        for i = first, math.min(first + BATCH - 1, #changes) do
+            some[#some + 1] = changes[i]
+        end
+        local reply, reason = caddy.write('games.propose', { games = some })
+        if not reply then
+            caddy.stop(caddy.explain(reason, 'no se han podido cambiar todos los juegos; prueba otra vez'), reason)
+        end
+    end
+    -- The app keeps what he wrote himself, without saying so.
+    local left = #changes > 0 and #changes_of(ids, pairs_of) or 0
+    start()
+    return caddy.finish(nil, 'Nombres juntados en ' .. count_of(#changes - left)
+        .. (left > 0 and '; en ' .. count_of(left) .. ' se quedan como los escribiste tú' or ''))
 end
 
-function library_sync(raw) return run(decode(raw), false) end
-function job_run(raw)
-    local p = decode(raw)
-    return run(p, p.dry_run == false)
-end
 function action_invoke(raw)
-    local p = decode(raw)
-    local action = p.action or p.action_id or p.id
-    if action == 'metadata-utilities.preview' then return run(p, false) end
-    if action == 'metadata-utilities.apply' then return run(p, p.dry_run ~= true) end
-    return failure('unknown_action')
+    return caddy.answer(raw, function(request)
+        local at, which = request.action_id:match('^metadata%-utilities%.join%.(%d+)%.(%w+)$')
+        return at and join(at, which) or start()
+    end)
+end
+
+function job_run(raw)
+    return caddy.answer(raw, function(request)
+        return caddy.chain.run(request, look)
+    end)
+end
+
+local function card()
+    local summary, get = caddy.chain.live()
+    if not summary then
+        return caddy.button('metadata-utilities.look', LOOK)
+    end
+    local actions, found = {}, get('found') or {}
+    local function offer(which, label)
+        actions[#actions + 1] = { id = string.format('metadata-utilities.join.%.0f.%s', summary.at, which), label = label }
+    end
+    if #found > 1 then
+        offer('all', 'Juntar los ' .. #found .. ' de una vez')
+    end
+    for i, pair in ipairs(found) do
+        offer(i, string.format('«%s» pasa a ser «%s» en %s', table.concat(pair.from, '» y «'), pair.to,
+            count_of(#pair.ids)))
+    end
+    actions[#actions + 1] = { id = 'metadata-utilities.look', label = #found == 0 and 'Ningún nombre está escrito de dos maneras; buscar otra vez'
+        or 'Buscar otra vez' }
+    return 'actions', { actions = actions }
 end
 
 function ui_resolve(raw)
-    local slot = decode(raw).slot
-    if slot == 'game.context_actions' then
-        return ui(slot, 'actions', {actions = {
-            {id = 'metadata-utilities.preview', label = 'Preview metadata cleanup'},
-            {id = 'metadata-utilities.apply', label = 'Propose metadata cleanup'}}})
-    end
-    if slot ~= 'settings.metadata-utilities' then return 'null' end
-    local result = rpc('kv.get', {key = 'preview'})
-    local summary = type(result) == 'table' and result.value
-    local rows = {{label = 'Rules', value = 'Aliases, merges and blocklists by field'}}
-    if type(summary) == 'table' then
-        rows[2] = {label = 'Preview · games changed / scanned',
-            value = encode(summary.changed) .. ' / ' .. encode(summary.scanned)}
-        rows[3] = {label = 'Fields changed', value = encode(summary.fields)}
-    end
-    return ui(slot, 'metadata-rows', {rows = rows})
+    return caddy.show(raw, { ['settings.metadata-utilities'] = card })
 end

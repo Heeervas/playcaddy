@@ -18,7 +18,9 @@ pub struct GameQuery {
     pub hide_secondary_duplicates: bool = false,
     pub include_duplicates: bool = false,
     pub include_media: bool = false,
-    /// Empty is every field except `media`, `links` and `description`, which one game or a request by name gets.
+    /// Only the games of the lists that came from Playnite.
+    pub in_lists: bool = false,
+    /// Empty is every field except `media`, `links`, `lists` and `description`, which one game or a request by name gets.
     pub fields: Vec<str> = [],
 }
 
@@ -31,7 +33,8 @@ pub fn GameQuery.parse(params: str) -> GameQuery {
         after_id: whole(number_of(c, ["after_id", "cursor"]), std.i64.MAX) ?? 0, offset: whole(number_of(c, ["offset"]), std.i64.MAX) ?? 0,
         limit: whole(number_of(c, ["limit"]), 100_000) ?? 0, include_hidden: c.bool_or("include_hidden", false) ?? false,
         hide_secondary_duplicates: c.bool_or("hide_secondary_duplicates", false) ?? false, include_duplicates: c.bool_or("include_duplicates", false) ?? false,
-        include_media: c.bool_or("include_media", false) ?? false, fields: names_of(c, ["fields"]),
+        include_media: c.bool_or("include_media", false) ?? false, in_lists: c.bool_or("in_lists", false) ?? false,
+        fields: names_of(c, ["fields"]),
     }
     if (c.bool_or("include_links", false) ?? false) && !q.fields.is_empty() { q.fields.push("links") }
     q
@@ -40,7 +43,7 @@ pub fn GameQuery.parse(params: str) -> GameQuery {
 priv fn GameQuery.wants(q: GameQuery, field: str) -> bool {
     match field {
         "media" => q.include_media || q.fields.contains(field),
-        "links" | "description" => q.fields.contains(field) || (q.fields.is_empty() && q.game_id > 0),
+        "links" | "lists" | "description" => q.fields.contains(field) || (q.fields.is_empty() && q.game_id > 0),
         _ => q.fields.is_empty() || q.fields.contains(field),
     }
 }
@@ -67,16 +70,18 @@ priv fn finished_state(name: str) -> bool {
     false
 }
 
-priv const TERM_FIELDS: [(str, str); 10] = [("genre", "genres"), ("developer", "developers"), ("publisher", "publishers"), ("platform", "platforms"),
-    ("tag", "tags"), ("category", "categories"), ("feature", "features"), ("series", "series"), ("region", "regions"), ("age_rating", "age_ratings")]
+priv const TERM_FIELDS: [(str, str); 11] = [("genre", "genres"), ("developer", "developers"), ("publisher", "publishers"), ("platform", "platforms"),
+    ("tag", "tags"), ("category", "categories"), ("feature", "features"), ("series", "series"), ("region", "regions"), ("age_rating", "age_ratings"),
+    // What Playnite called where the game is from: "Xbox Game Pass" is not the same as "Xbox".
+    ("source", "source_names")]
 
 /// The games of one page as JSON fragments for each game, from one ordered read of a table.
-priv struct PageParts { sources: Map<i64, Vec<GameSource>>, terms: Map<i64, Map<str, Vec<str>>>, media: Map<i64, Vec<str>> }
+priv struct PageParts { sources: Map<i64, Vec<GameSource>>, terms: Map<i64, Map<str, Vec<str>>>, media: Map<i64, Vec<str>>, lists: Map<i64, Vec<str>> }
 
 /// Pages run in id order, so everything about them is between the first and the last id.
 priv fn page_parts(mut db: Database, q: GameQuery, first: i64, last: i64) -> PageParts needs { std.sys.Fs } fails { DbError } {
     let span: Vec<bsqlite.OwnedVal> = [val_i64(first), val_i64(last)]
-    let parts = PageParts { sources: Map.new(), terms: Map.new(), media: Map.new() }
+    let parts = PageParts { sources: Map.new(), terms: Map.new(), media: Map.new(), lists: Map.new() }
     let sources = db_query_params(mut db, "SELECT game_id, plugin_id, store_game_id, origin FROM game_sources WHERE game_id BETWEEN ? AND ? ORDER BY game_id, plugin_id, store_game_id",
         span, "page sources")?
     for r in sources.rows {
@@ -118,7 +123,25 @@ priv fn page_parts(mut db: Database, q: GameQuery, first: i64, last: i64) -> Pag
             parts.media.with_value_mut(i, { mut list => list.push(one.finish()) })
         }
     }
+    if q.wants("lists") { parts.lists = list_places(mut db, span)? }
     parts
+}
+
+/// Where each game is in the lists that came from Playnite's Listicles. The plugin of that name goes on with them.
+priv fn list_places(mut db: Database, span: Vec<bsqlite.OwnedVal>) -> Map<i64, Vec<str>> needs { std.sys.Fs } fails { DbError } {
+    let out: Map<i64, Vec<str>> = Map.new()
+    let rows = db_query_params(mut db, """
+        SELECT i.game_id, c.name, i.ordinal FROM collection_items i JOIN collections c ON c.id = i.collection_id
+        WHERE c.kind = 'listicle' AND i.game_id BETWEEN ? AND ? ORDER BY i.game_id, c.name, c.id, i.ordinal
+        """, span, "page lists")?
+    for r in rows.rows {
+        let one = RowText {}
+        one.string("name", col_str(r, 1))
+        one.number("place", .Some(col_i64(r, 2) + 1))
+        let i = out.ensure(col_i64(r, 0), [])
+        out.with_value_mut(i, { mut list => list.push(one.finish()) })
+    }
+    out
 }
 
 /// One source for each store. A game may be filed under Playnite's id and the library plugin's: the plugin's wins.
@@ -184,6 +207,7 @@ pub fn query_games(mut db: Database, q: GameQuery) -> str needs { std.sys.Fs } f
         // What Playnite called the same product in Xbox's cloud library.
         params.push(val_text("XCloudGame__${q.product_id}"))
     }
+    if q.in_lists { wanted = "$wanted AND g.id IN (SELECT i.game_id FROM collection_items i JOIN collections c ON c.id = i.collection_id WHERE c.kind = 'listicle')" }
     let filter = "(? OR g.is_hidden = 0) AND (? OR NOT EXISTS (SELECT 1 FROM duplicate_members d WHERE d.game_id = g.id AND d.is_primary = 0)) AND $wanted"
     let counted = db_query_params(mut db, "SELECT COUNT(*), COALESCE(MAX(g.id), 0) FROM games g WHERE $filter", params, "count games")?
     let .Some(count) = counted.get(0) else { fail .NotFound { entity: "game count" } }
@@ -245,6 +269,7 @@ priv fn game_row(q: GameQuery, r: bsqlite.OutRow, parts: PageParts) -> str {
         let links = [LinkOut { name: l.name.clone(), url: l.target.clone() } for l in named_targets(col_str(r, 18), "Url") ?? []]
         o.raw("links", std.json.encode(links))
     }
+    if q.wants("lists") && parts.lists.lookup(id) is .Some(places) { o.raw("lists", "[${std.text.join(places, ",")}]") }
     if q.wants("media") { o.raw("media", "[${std.text.join(parts.media.get(id) ?? [], ",")}]") }
     o.finish()
 }
