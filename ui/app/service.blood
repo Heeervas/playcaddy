@@ -5,6 +5,7 @@ namespace playcaddy.gui
 priv enum Work {
     Begin(Box<playcaddy.app.AppRuntime>),
     Finish,
+    Updater(u64, UpdateAction),
     Metadata(i64),
     Install(i64),
     Link(playcaddy.model.DeepLinkAction),
@@ -81,7 +82,7 @@ priv fn process_request(bridge: Shared<Mutex<Bridge>>, request: ProcessRequest) 
 priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: std.sync.Channel<Update>)
     needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.LinkHost, playcaddy.app.PluginKeys } fails { playcaddy.app.AppError } {
     match work {
-        .Begin(_) | .Finish | .Look(_) => fail playcaddy.app.AppError.InvalidAction,
+        .Begin(_) | .Finish | .Look(_) | .Updater(_, _) => fail playcaddy.app.AppError.InvalidAction,
         .Install(_) | .Invoke { .. } if app.read_only => fail playcaddy.app.AppError.InvalidAction,
         .Link(action) => playcaddy.app.handle_deep_link(mut app, action)?,
         .Metadata(id) => {
@@ -186,6 +187,7 @@ priv const PLUGIN_TURN: u64 = 2_000_000
 priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.StorePlaces } {
     let runner = playcaddy.app.PluginRunner.new()
+    let updater = new_updater(playcaddy.app.LinkHost.own_exe())
     let mode = app.theme.meta.mode
     let playing = app.tracker.active_game_id
     let revision = app.revision
@@ -201,6 +203,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
         let now = std.sys.Clock.now()
         let reconcile_favorite: Option<i64> = .None
         if now >= next_poll {
+            if poll_update(mut updater, mut app) { report_update(updater, updates) }
             app.daily_sync() catch { e => { let _ = updates.send(.Problem(e)) } }
             app.follow_store() catch { e => { let _ = updates.send(.Problem(e)) } }
             app.pump() catch { e => { let _ = updates.send(.Problem(e)) } }
@@ -211,7 +214,15 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                 .Err(.Timeout) if !runner.busy() => continue,
                 .Err(.Timeout) => (),
                 .Ok(.Look(wanted)) => runner.look(wanted, std.sys.Clock.now()),
+                .Ok(.Updater(ticket, action)) => {
+                    start_update(mut updater, mut app, ticket, action)
+                    if updater.transfer.is_none() { report_update(updater, updates) }
+                },
                 .Ok(command) => {
+                    if command is .Drawer(.Start) {
+                        load_updates(mut updater, app)
+                        report_update(updater, updates)
+                    }
                     service_command(mut app, command, updates) catch { e => {
                         if command is .Link(.ToggleFavorite(target)) { reconcile_favorite = (try std.num.parse_i64(target)).ok() }
                         if !app.has_said() { let _ = updates.send(.Problem(e)) }
@@ -260,6 +271,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
             next_check = now + 500_000_000
         }
     }
+    cancel_update(mut updater)
     app.stop_plugins(mut runner)
 }
 

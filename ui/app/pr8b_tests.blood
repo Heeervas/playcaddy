@@ -1,0 +1,153 @@
+namespace playcaddy.gui
+
+priv fn update_fixture() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .Settings, 1)
+    drawer_update(mut live, .Updater(UpdateView { installed: "0.1.0" }))
+    live.pending.clear()
+    live
+}
+
+priv fn updater_click(mut live: Live, key: str, value: f32 = 0.0) {
+    dispatch_click(mut live, .Drawer(.Put(key.clone(), value)), 2)
+}
+
+test "pr8b: canal estable y desarrollo se guardan y borran la última comprobación" {
+    let live = update_fixture()?
+    let screen = UpdateView { installed: "0.1.0" }
+    let written: Vec<playcaddy.app.UpdateChannel> = []
+    for (index, channel) in [(1.0f32, playcaddy.app.UpdateChannel.Main), (0.0f32, .Stable)] {
+        screen.prefs.last_checked_at = "2026-01-03T01:02:00Z"
+        drawer_update(mut live, .Updater(screen.clone()))
+        assert update_group(screen).lines[1].note == "Última comprobación: 03/01/2026 · 01:02 UTC"
+        updater_click(mut live, "updater.channel", index)
+        let .Updater(ticket, .Save(change)) = live.pending.pop()? else { fail NotFound {} }
+        screen.ticket = ticket
+        let failed = screen.clone()
+        save_update_choice(mut failed, change, { _ => false })
+        assert failed.phase is .Error(_) && failed.prefs.channel != channel && !failed.prefs.last_checked_at.is_empty()
+        save_update_choice(mut screen, change) { pref =>
+            let .Channel(selected) = pref else { return false }
+            written.push(selected)
+            true
+        }
+        drawer_update(mut live, .Updater(screen.clone()))
+        let .Some(shown) = live.drawer.updater else { fail NotFound {} }
+        assert shown.prefs.channel == channel && shown.prefs.last_checked_at.is_empty()
+        assert update_group(shown).lines[1].note.contains("Sin comprobar")
+    }
+    assert written == [.Main, .Stable]
+}
+
+test "pr8b: buscar el canal muestra el grupo completo en español" {
+    let live = update_fixture()?
+    for query in ["canal", "stable", "MAIN", "actualizaciones", "desarrollo"] {
+        dispatch_click(mut live, .Drawer(.Query(query.clone())), 2)
+        let page = live.state.chrome.drawer.settings
+        assert page.groups.len() == 1 && page.groups[0].title == "Actualizaciones"
+        let lines = page.groups[0].lines
+        assert lines[0].name == "Canal" && lines[0].control is .Choice { names, current: 0 } && names == ["Estable", "Desarrollo"]
+        assert lines[1].name == "PlayCaddy v0.1.0 · Estable" && lines[1].note == "Última comprobación: Sin comprobar"
+        assert lines[1].control is .UpdateCard { actions, .. } && actions == [("updater.check", "Buscar actualizaciones")]
+    }
+}
+
+priv fn offered_update(mut live: Live) -> UpdateWorker fails { NotFound } {
+    updater_click(mut live, "updater.check")
+    updater_click(mut live, "updater.check")
+    assert live.pending.len() == 1 && update_activity(live.drawer.updater)[0].detail == "Buscando actualizaciones…"
+    let .Updater(ticket, .Check) = live.pending.pop()? else { fail NotFound {} }
+    let worker = UpdateWorker { dir: "/app", screen: UpdateView { installed: "0.1.0", ticket } }
+    let release = playcaddy.app.ReleaseManifest { channel: .Stable, version: "0.2.0", tag: "v0.2.0", notes: "Nuevo modo\n  rápido.",
+        asset_name: "PlayCaddy.exe", download_url: "", byte_size: 3, sha256: "", published_at: "" }
+    checked_update(mut worker, .Available { current: "0.1.0", release })
+    drawer_update(mut live, .Updater(worker.screen.clone()))
+    assert worker.offer is .Some(manifest) && manifest.tag == "v0.2.0"
+    let .UpdateCard { status, notes, actions, .. } = update_group(worker.screen).lines[1].control else { fail NotFound {} }
+    assert status == "Disponible: v0.2.0" && notes == "Nuevo modo rápido."
+    assert actions == [("updater.check", "Buscar actualizaciones"), ("updater.download", "Descargar actualización"),
+        ("updater.skip", "Omitir esta versión")]
+    worker
+}
+
+test "pr8b: omitir solo la versión ofrecida y volver a comprobar sin cambiar el foco" {
+    let live = update_fixture()?
+    let focus = live.drawer.focus
+    let worker = offered_update(mut live)?
+    updater_click(mut live, "updater.skip")
+    let .Updater(ticket, .Save(change)) = live.pending.pop()? else { fail NotFound {} }
+    worker.screen.ticket = ticket
+    save_update_choice(mut worker.screen, change, { pref => pref is .Skip("0.2.0") })
+    drawer_update(mut live, .Updater(worker.screen.clone()))
+    assert worker.screen.prefs.skipped_version == "0.2.0"
+    assert update_activity(live.drawer.updater)[0].detail == "Versión v0.2.0 omitida."
+    updater_click(mut live, "updater.check")
+    let .Updater(again, .Check) = live.pending.pop()? else { fail NotFound {} }
+    worker.screen.ticket = again
+    checked_update(mut worker, .UpToDate { current: "0.1.0" })
+    drawer_update(mut live, .Updater(worker.screen.clone()))
+    assert update_activity(live.drawer.updater)[0].detail == "PlayCaddy está al día."
+    assert live.desktop.overlay == .Some(.Settings) && !live.state.nav.activity_open && live.drawer.focus == focus && !live.quit
+}
+
+test "pr8b: la descarga es pasiva y solo el botón explícito solicita el cierre normal" {
+    let live = update_fixture()?
+    let worker = offered_update(mut live)?
+    updater_click(mut live, "updater.download")
+    let .Updater(ticket, .Download) = live.pending.pop()? else { fail NotFound {} }
+    updater_click(mut live, "updater.restart")
+    assert !live.quit && update_activity(live.drawer.updater)[0].state == 0
+    dispatch_click(mut live, .Drawer(.Close), 3)
+    let staged = playcaddy.app.StagedUpdate { version: "0.2.0", channel: .Stable, staged_path: "", sha256: "", ready_on_restart: false }
+    assert staged_phase(staged) is .Error(_)
+    staged.ready_on_restart = true
+    worker.screen.ticket = ticket
+    worker.screen.phase = staged_phase(staged)
+    drawer_update(mut live, .Updater(worker.screen.clone()))
+    assert !live.quit && live.desktop.overlay.is_none() && !live.state.nav.activity_open && live.message.is_empty()
+    dispatch_click(mut live, .ToggleActivityDrawer, 4)
+    let job = live.state.chrome.drawer.jobs[0]
+    assert job.detail == "Lista al reiniciar (v0.2.0)" && !job.cancel && !job.retry && job.state == 2
+    dispatch_click(mut live, .ToggleActivityDrawer, 5)
+    dispatch_click(mut live, .Settings, 6)
+    let .UpdateCard { ready, actions, .. } = update_group(worker.screen).lines[1].control else { fail NotFound {} }
+    assert ready && actions == [("updater.restart", "Reiniciar para aplicar")] && !live.quit
+    updater_click(mut live, "updater.restart")
+    assert live.quit && live.drawer.forget
+}
+
+test "pr8b: un canal nuevo descarta respuestas tardías y un error nunca habilita el reinicio" {
+    let live = update_fixture()?
+    let worker = offered_update(mut live)?
+    updater_click(mut live, "updater.download")
+    updater_click(mut live, "updater.channel", 1.0)
+    let .Updater(old, .Download) = live.pending[0] else { fail NotFound {} }
+    worker.screen.ticket = old
+    worker.screen.phase = .Ready("0.2.0")
+    drawer_update(mut live, .Updater(worker.screen.clone()))
+    updater_click(mut live, "updater.restart")
+    assert !live.quit && live.drawer.updater is .Some(view) && view.phase is .Saving
+    let .Updater(next, .Save(.Channel(.Main))) = live.pending[1] else { fail NotFound {} }
+    worker.screen.ticket = next
+    checked_update(mut worker, .Error("update service unavailable"))
+    drawer_update(mut live, .Updater(worker.screen.clone()))
+    let row = update_activity(live.drawer.updater)[0]
+    assert row.state == 3 && row.detail.contains("No se pudo comprobar")
+    assert update_error("SHA-256 hash mismatch", true).contains("Se descartó la descarga")
+    updater_click(mut live, "updater.restart")
+    assert !live.quit
+}
+
+test "pr8b: una captura no actúa y reiniciar respeta los cambios sin guardar" {
+    let live = editor_fixture()?
+    dispatch_click(mut live, .Drawer(.Text(.Name, "Otro nombre")), 1)
+    dispatch_click(mut live, .Drawer(.Tab(0)), 2)
+    drawer_update(mut live, .Updater(UpdateView { installed: "0.1.0", phase: .Ready("0.2.0") }))
+    live.offscreen = true
+    updater_click(mut live, "updater.channel", 1.0)
+    updater_click(mut live, "updater.restart")
+    assert !live.quit && !live.pending.any({ work => work is .Updater(_, _) })
+    live.offscreen = false
+    updater_click(mut live, "updater.restart")
+    assert !live.quit && live.state.chrome.drawer.note.text.contains("sin guardar")
+}

@@ -1,0 +1,292 @@
+namespace playcaddy.gui
+
+// Only the worker owns the verified offer, network handles and installation path.
+priv enum UpdateAction { Check, Save(playcaddy.app.UpdatePreference), Download }
+priv enum UpdateTransfer { Checking(playcaddy.app.UpdateCheck), Downloading(playcaddy.app.UpdateDownload) }
+priv enum UpdatePhase {
+    Idle, Saving, Checking, Downloading, Current, Skipped(str), Available(str, str), Ready(str), Error(str),
+}
+
+priv struct UpdateView {
+    ticket: u64 = 0,
+    installed: str,
+    prefs: playcaddy.app.UpdatePreferences = playcaddy.app.UpdatePreferences {},
+    phase: UpdatePhase = .Idle,
+}
+
+priv struct UpdateWorker {
+    dir: str,
+    screen: UpdateView,
+    offer: Option<playcaddy.app.ReleaseManifest> = .None,
+    transfer: Option<UpdateTransfer> = .None,
+}
+
+priv fn new_updater(exe: str) -> UpdateWorker {
+    // Use Core's version, never the selected channel or the last release seen.
+    let installed = if playcaddy.app.parse_cli(["--version"]) is .Show(line) {
+        let words = std.text.split_whitespace(line)
+        words.pop() ?? ""
+    } else { "" }
+    let dir = if std.path.OsPath.from_str(exe).is_absolute() { std.path.parent(exe) ?? "" } else { "" }
+    UpdateWorker { dir, screen: UpdateView { installed } }
+}
+
+priv fn report_update(worker: UpdateWorker, updates: std.sync.Channel<Update>) {
+    let _ = updates.send(.Drawer(.Updater(worker.screen.clone())))
+}
+
+priv fn cancel_update(mut worker: UpdateWorker) needs { playcaddy.app.PluginWeb } {
+    match move std.mem.take(mut worker.transfer) {
+        .Some(.Checking(handle)) => handle.cancel(),
+        .Some(.Downloading(handle)) => handle.cancel(),
+        .None => {},
+    }
+}
+
+priv fn staged_phase(staged: playcaddy.app.StagedUpdate) -> UpdatePhase {
+    if staged.ready_on_restart { .Ready(staged.version.clone()) }
+    else { .Error("La actualización aún no está lista para instalarse.") }
+}
+
+/// Revalidate on opening and after changing channels. A screenshot never touches the installation.
+priv fn load_updates(mut worker: UpdateWorker, app: playcaddy.app.AppRuntime) needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(prefs) = (try app.update_preferences()) else {
+        worker.screen.phase = .Error("No se pudieron leer los ajustes de actualización.")
+        return
+    }
+    worker.screen.prefs = prefs
+    worker.screen.phase = .Idle
+    recover_update(mut worker, app)
+}
+
+priv fn recover_update(mut worker: UpdateWorker, app: playcaddy.app.AppRuntime) needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only || worker.dir.is_empty() || worker.screen.installed.is_empty() { return }
+    let result: Option<Option<playcaddy.app.StagedUpdate>> = try app.pending_update(worker.dir, worker.screen.installed)
+    let .Some(pending) = result else {
+        worker.screen.phase = .Error("No se pudo verificar la actualización pendiente.")
+        return
+    }
+    if pending is .Some(staged) { worker.screen.phase = staged_phase(staged) }
+}
+
+/// Commit first. A rejected write leaves the old channel and timestamp visible.
+priv fn save_update_choice(mut screen: UpdateView, change: playcaddy.app.UpdatePreference,
+    save: playcaddy.app.UpdatePreference -> bool) {
+    if !save(change) {
+        screen.phase = .Error("No se pudo guardar el ajuste. Sigue como estaba.")
+        return
+    }
+    match change {
+        .Channel(channel) => {
+            screen.prefs.channel = channel
+            screen.prefs.last_checked_at = ""
+            screen.phase = .Idle
+        },
+        .Skip(version) => {
+            screen.prefs.skipped_version = version.clone()
+            screen.phase = .Skipped(version.clone())
+        },
+    }
+}
+
+priv fn start_update(mut worker: UpdateWorker, mut app: playcaddy.app.AppRuntime, ticket: u64, action: UpdateAction)
+    needs { playcaddy.app.PluginWeb, std.sys.Fs, std.sys.Clock } {
+    cancel_update(mut worker)
+    worker.screen.ticket = ticket
+    let offer = std.mem.take(mut worker.offer)
+    match action {
+        .Save(change) => {
+            save_update_choice(mut worker.screen, change) { pref => (try app.save_update_preference(pref)).is_ok() }
+            if worker.screen.phase is .Idle { recover_update(mut worker, app) }
+        },
+        .Check => {
+            let .Ok(handle) = (try app.check_for_updates()) else {
+                worker.screen.phase = .Error("No se pudo iniciar la comprobación.")
+                return
+            }
+            worker.transfer = .Some(.Checking(handle))
+        },
+        .Download => {
+            let .Some(release) = offer else {
+                worker.screen.phase = .Error("Vuelve a buscar actualizaciones.")
+                return
+            }
+            if worker.dir.is_empty() {
+                worker.screen.phase = .Error("No se encontró la carpeta de instalación de PlayCaddy.")
+                return
+            }
+            let result: Option<playcaddy.app.UpdateDownload> = try app.download_update(worker.screen.installed, release)
+            let .Some(handle) = result else {
+                worker.screen.phase = .Error("No se pudo iniciar la descarga. Vuelve a buscar actualizaciones.")
+                return
+            }
+            worker.transfer = .Some(.Downloading(handle))
+        },
+    }
+}
+
+/// Only report terminal results. Pending handles (including redirects) keep their mutated state.
+priv fn poll_update(mut worker: UpdateWorker, mut app: playcaddy.app.AppRuntime) -> bool
+    needs { playcaddy.app.PluginWeb, std.sys.Fs, std.sys.Clock } {
+    match move std.mem.take(mut worker.transfer) {
+        .None => return false,
+        .Some(.Checking(handle)) => {
+            let .Some(result) = handle.poll(worker.screen.installed, mut app) else {
+                worker.transfer = .Some(.Checking(handle))
+                return false
+            }
+            if !(result is .Error(_)) {
+                let .Ok(prefs) = (try app.update_preferences()) else {
+                    worker.screen.phase = .Error("No se pudo leer la última comprobación.")
+                    return true
+                }
+                worker.screen.prefs = prefs
+            }
+            checked_update(mut worker, result)
+        },
+        .Some(.Downloading(handle)) => {
+            let result: Result<Option<playcaddy.app.StagedUpdate>, str> = try {
+                .Ok(handle.poll(worker.dir, app)?)
+            } catch {
+                playcaddy.app.UpdateError.Failed(detail) => .Err(update_error(detail, true)),
+                _ => .Err("No se pudo guardar la actualización. Comprueba el espacio y los permisos."),
+            }
+            worker.screen.phase = match result {
+                .Ok(.Some(staged)) => staged_phase(staged),
+                .Ok(.None) => {
+                    worker.transfer = .Some(.Downloading(handle))
+                    return false
+                },
+                .Err(message) => .Error(message.clone()),
+            }
+        },
+    }
+    true
+}
+
+priv fn checked_update(mut worker: UpdateWorker, result: playcaddy.app.UpdateCheckResult) {
+    worker.screen.phase = match result {
+        .UpToDate { .. } => .Current,
+        .Skipped(version) => .Skipped(version.clone()),
+        .Error(detail) => .Error(update_error(detail, false)),
+        .Available { release, .. } => {
+            worker.offer = .Some(release.clone())
+            .Available(release.version.clone(), release_summary(release.notes))
+        },
+    }
+}
+
+priv fn update_error(detail: str, download: bool) -> str {
+    match detail {
+        "SHA-256 hash mismatch" => "El valor SHA-256 no coincide. Se descartó la descarga.",
+        "update size mismatch" => "El tamaño del archivo no coincide. Se descartó la descarga.",
+        "no release for channel" | "update HTTP 404" if !download => "No hay una versión publicada para este canal.",
+        "update already pending" => "Ya hay una actualización pendiente. Vuelve a abrir PlayCaddy.",
+        "invalid installed version" => "No se reconoce la versión instalada.",
+        "cannot save update check" => "No se pudo guardar la última comprobación.",
+        _ if download => "No se pudo descargar la actualización. Inténtalo de nuevo.",
+        _ => "No se pudo comprobar si hay actualizaciones. Inténtalo de nuevo.",
+    }
+}
+
+priv fn release_summary(notes: str) -> str {
+    let end = notes.floor_char_boundary(std.num.min(240u64, notes.len()))
+    let short = std.text.join(std.text.split_whitespace(notes[..end]), " ")
+    if end < notes.len() { "$short…" } else { short }
+}
+
+priv fn version_label(version: str) -> str {
+    if version.is_empty() { return "(versión desconocida)" }
+    if version.starts_with("main-") || version.starts_with("v") { version.clone() } else { "v$version" }
+}
+
+priv fn update_status(phase: UpdatePhase) -> str {
+    match phase {
+        .Idle => "",
+        .Saving => "Guardando el ajuste…",
+        .Checking => "Buscando actualizaciones…",
+        .Downloading => "Descargando la actualización y comprobando el SHA-256…",
+        .Current => "PlayCaddy está al día.",
+        .Skipped(version) => "Versión ${version_label(version)} omitida.",
+        .Available(version, _) => "Disponible: ${version_label(version)}",
+        .Ready(version) => "Lista al reiniciar (${version_label(version)})",
+        .Error(message) => message.clone(),
+    }
+}
+
+priv fn update_activity(updater: Option<UpdateView>) -> Vec<playcaddy.renderer.JobRow> {
+    let .Some(view) = updater else { return [] }
+    let state: u64 = match view.phase {
+        .Idle => return [],
+        .Checking | .Downloading | .Saving => 0,
+        .Error(_) => 3,
+        _ => 2,
+    }
+    [playcaddy.renderer.JobRow { id: -1, title: "Actualizaciones de PlayCaddy", detail: update_status(view.phase), state }]
+}
+
+priv fn can_check(phase: UpdatePhase) -> bool {
+    phase is .Idle | .Current | .Skipped(_) | .Error(_) | .Available(_, _)
+}
+
+priv fn update_group(view: UpdateView) -> playcaddy.renderer.SettingGroup {
+    let main = view.prefs.channel == .Main
+    let channel = if main { "Desarrollo" } else { "Estable" }
+    let stamp = view.prefs.last_checked_at
+    let checked = if (try std.time.parse_rfc3339(stamp)) is .Ok(date) {
+        let utc = std.time.format_rfc3339(date)
+        "${utc[8..10]}/${utc[5..7]}/${utc[..4]} · ${utc[11..16]} UTC"
+    } else { "Sin comprobar" }
+    let actions: Vec<(str, str)> = []
+    let notes = ""
+    if can_check(view.phase) {
+        actions.push(("updater.check", "Buscar actualizaciones"))
+    }
+    match view.phase {
+        .Available(_, summary) => {
+            notes = if summary.is_empty() { "Sin notas de la versión." } else { summary.clone() }
+            actions.push(("updater.download", "Descargar actualización"))
+            actions.push(("updater.skip", "Omitir esta versión"))
+        },
+        .Ready(_) => {
+            notes = "PlayCaddy se cerrará. Vuelve a abrirlo para continuar."
+            actions.push(("updater.restart", "Reiniciar para aplicar"))
+        },
+        _ => {},
+    }
+    playcaddy.renderer.SettingGroup { key: "updates", title: "Actualizaciones", lines: [
+        playcaddy.renderer.SettingLine { key: "updater.channel", name: "Canal", control: .Choice {
+            names: ["Estable", "Desarrollo"], current: if main { 1 } else { 0 } } },
+        playcaddy.renderer.SettingLine { key: "updater.status", name: "PlayCaddy ${version_label(view.installed)} · $channel",
+            note: "Última comprobación: $checked", control: .UpdateCard { status: update_status(view.phase), notes,
+                ready: view.phase is .Ready(_), actions } },
+    ] }
+}
+
+priv fn update_press(mut live: Live, key: str, value: f32, now: u64) {
+    if live.offscreen || drawer_tab(live) != .Some(0) || live.state.nav.activity_open { return }
+    if !live.state.chrome.drawer.settings.groups.any({ group => group.key == "updates" }) { return }
+    let .Some(view) = live.drawer.updater else { return }
+    if view.phase is .Saving { return }
+    let action: UpdateAction = match key {
+        "updater.channel" => {
+            let channel: playcaddy.app.UpdateChannel = if value == 1.0 { .Main } else { .Stable }
+            if channel == view.prefs.channel { return }
+            .Save(.Channel(channel))
+        },
+        "updater.check" if can_check(view.phase) => .Check,
+        "updater.download" if view.phase is .Available(_, _) => .Download,
+        "updater.skip" => {
+            let .Available(version, _) = view.phase else { return }
+            .Save(.Skip(version.clone()))
+        },
+        // Use the ordinary close path, including any unsaved-draft warnings. Never launch the pending file.
+        "updater.restart" if view.phase is .Ready(_) => return want_quit(mut live, now),
+        _ => return,
+    }
+    let next = view.clone()
+    next.ticket += 1
+    next.phase = match action { .Check => .Checking, .Download => .Downloading, _ => .Saving }
+    live.pending.push(.Updater(next.ticket, action))
+    live.drawer.updater = .Some(next)
+}
