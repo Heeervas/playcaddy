@@ -70,7 +70,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer" | "twitch"
 ### What the app answers
 | Method | Answer |
 | --- | --- |
-| `games.query` | `{"games":[...],"has_more","total","revision"}`, in `id` order. Asks: `game_id`, `game_ids`, `store_game_id`, `after_id`, `offset`, `limit`, `fields`, `include_hidden`, `hide_secondary_duplicates`, `include_duplicates`, `include_media`, `include_links`. A page ends early, with `has_more`, before it passes 900 KB. A row leaves out what is unknown. `sources` lists each store once, under the library plugin's own id. |
+| `games.query` | `{"games":[...],"has_more","total","revision"}`, in `id` order. Asks: `game_id`, `game_ids`, `store_game_id`, `after_id`, `offset`, `limit`, `fields`, `include_hidden`, `hide_secondary_duplicates`, `include_duplicates`, `include_media`, `include_links`, `in_lists`. A page ends early, with `has_more`, before it passes 900 KB. A row leaves out what is unknown. `sources` lists each store once, under the library plugin's own id; `source_names` has the words Playnite used for it, such as `Xbox Game Pass`. `lists` has the lists that came from Playnite's Listicles with this game in them, `[{"name","place"}]`; with `in_lists` only the games that are in one. |
 | `sessions.query` `{"year"}` | `{"sessions":[{"game_id","year","month","duration_s"}],"has_more":false}` |
 | `kv.get` | `{"value":...}`, `null` when nothing is stored |
 | Every write | `{"ok":true,"accepted":true}`, only after its commit. `games.propose` adds `game_id`, or `game_ids` for a list. `kv.set` adds `stored`. A `null` value deletes the key. |
@@ -158,7 +158,7 @@ Its `plugin.toml` asks for `games.read`, `network`, `kv` and `jobs` and names `a
 | `caddy.button(id, label)` | A component and its payload: one button that calls `action_invoke` with that `action_id`. |
 | `caddy.stop(sentence, word)` | Ends the request with that sentence. Never returns. |
 | `caddy.explain(word, otherwise)` | The sentence for him about a refusal: what happened and what he can do. `otherwise` is used when the word is `failed` or missing. |
-| `caddy.finish(game, line)` | Counts the game, writes `line` in the activity list and returns the answer of a request that went well. |
+| `caddy.finish(game, line)` | Counts the game (`nil` counts nothing), writes `line` in the activity list and returns the answer of a request that went well. |
 | `caddy.totals()` | A component and its payload with the date of the last request and how many games were asked about. For `settings.<plugin>`. |
 | `caddy.now()` | The time of the request in seconds since 1970. |
 
