@@ -22,7 +22,7 @@ class Worker(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name).resolve() / "apps.json"
-        self.bak = self.path.with_suffix(".json.bak")
+        self.bak = self.path.with_name("apps.json.playcaddy.bak")
         self.doc = {"apps": [HIS_APP], "env": {"custom": "keep"}, "other": 123}
         self.original = json.dumps(self.doc).encode()
         self.path.write_bytes(self.original)
@@ -81,6 +81,14 @@ class Worker(unittest.TestCase):
         self.press("add")
         self.assertEqual(json.loads(self.path.read_bytes()), doc)
 
+    def test_a_game_that_is_there_twice_goes_whole(self):
+        self.press("add")
+        doc = json.loads(self.path.read_bytes())
+        doc["apps"].append({**doc["apps"][1], "name": "Faro 2"})
+        self.path.write_text(json.dumps(doc))
+        self.press("remove")
+        self.assertEqual(json.loads(self.path.read_bytes()), self.doc)
+
     def test_a_file_that_is_not_understood_is_never_written(self):
         for data in [b'{"apps":{}}', b'{"apps":[null]}', b'{"apps":[],"apps":[]}', b"{"]:
             self.path.write_bytes(data)
@@ -116,13 +124,16 @@ class Worker(unittest.TestCase):
                 raise PermissionError
             replace(source, target)
 
+        his = self.path.with_name("apps.json.bak")
+        his.write_text("suyo")
         worker = sunshine.Sunshine()
         worker.path = str(self.path)
         with patch.object(os, "replace", refuse):
             answer = worker.action_invoke({"action_id": "sunshine.add", "game": GAME})
         self.assertEqual(answer["error"], "Windows solo deja cambiar apps.json a un administrador; no se ha tocado nada")
         self.assertEqual(self.path.read_bytes(), self.original)
-        self.assertEqual(set(self.path.parent.iterdir()), {self.path, self.bak})
+        self.assertEqual((his.read_text(), self.bak.read_bytes()), ("suyo", self.original))
+        self.assertEqual(set(self.path.parent.iterdir()), {self.path, self.bak, his})
 
 
 if __name__ == "__main__":

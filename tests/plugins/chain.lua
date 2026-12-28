@@ -89,6 +89,26 @@ test('a new run takes the place of one that is half done', function()
     same(shown(), '2 Faro,Mar,Isla')
 end)
 
+test('a late first piece of an older run leaves the newer one alone', function()
+    start()
+    press('x')
+    local old = table.remove(queue, 1)
+    press('x')
+    run_job(table.remove(queue, 1))
+    local work = kv.work
+    same(run_job(old), { ok = true, superseded = true })
+    assert(kv.work == work and kv.names.run == work.run, 'the newer run lost its work')
+    same(run_queue().ok, true)
+    same(run_job(old), { ok = true, superseded = true }, 'also when the newer one has ended')
+    same(shown(), '2 Faro,Mar,Isla')
+    -- What was stored with a clock that was wrong does not stop the work for ever.
+    press('x')
+    clock = clock - 100000
+    press('x')
+    queue = { queue[2] }
+    same(run_queue(), { ok = true })
+end)
+
 test('the next run cleans what a cancelled one left', function()
     start()
     press('x')

@@ -7,7 +7,7 @@ the settings say how many are there. He chooses Sunshine's `apps.json` in the se
 Sunshine starts the game through `playcaddy://launch/<number>`, and those links work only when he has turned them on in
 PlayCaddy's settings; they are off at first, and the card of the plugin says so. The plugin
 changes only the entries that carry its own `playcaddy-game-id`. His own apps and the rest of the file stay as they are, and so does
-what he adds to one of its entries. The file from before each change is in `apps.json.bak`, next to it; a new file takes the place of the
+what he adds to one of its entries. The file from before each change is in `apps.json.playcaddy.bak`, next to it; a new file takes the place of the
 old one only when it is whole. If the file is not understood, nothing is written. Sunshine reads the list when it starts.
 
 ## Limits

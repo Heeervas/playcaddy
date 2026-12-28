@@ -28,7 +28,9 @@ if name == 'Empty': print('{"errors":{"someGamesFailed":null},"overall":{"totalG
 item = {'failed': name == 'Partial', 'ignored': False}
 game = {'decision': 'Processed', 'failed': name == 'Partial', 'registry': {'HKEY': item},
         'files': {'a.sav': {**item, 'bytes': 12000000}, 'b.cfg': {'bytes': 88, 'failed': False, 'ignored': True}}}
+if name == 'Blank': game['files']['a.sav'] = {}
 print(json.dumps({'errors': {'someGamesFailed': True} if name == 'Partial' else None, 'games': {name: game}}))
+if name == 'Broken': sys.exit(1)
 '''
 
 
@@ -91,13 +93,13 @@ class Worker(unittest.TestCase):
     def test_what_did_not_end_well_is_never_a_copy(self):
         failed = "Ludusavi no ha podido guardar la copia entera; ábrelo para ver qué ha pasado"
         for name, sentence in {"nadie": "Ludusavi no conoce ningún juego que se llame nadie", "partial": failed, "invalid": failed,
-                               "large": failed, "empty": "Ludusavi no ha encontrado partidas guardadas de empty"}.items():
+                               "large": failed, "broken": failed, "blank": failed, "empty": "Ludusavi no ha encontrado partidas guardadas de empty"}.items():
             self.assertEqual(self.press(name=name), {"ok": False, "error": sentence})
         self.assertFalse(self.cache)
 
     def test_a_program_that_never_ends_is_ended(self):
         started = time.monotonic()
-        self.assertIsNone(ludusavi.run_cli([sys.executable, "-c", "import time; time.sleep(30)"], 0.3))
+        self.assertEqual(ludusavi.run_cli([sys.executable, "-c", "import time; time.sleep(30)"], 0.3), (None, False))
         self.assertLess(time.monotonic() - started, 10)
 
     def test_a_copy_that_cannot_be_written_down_is_still_a_copy(self):

@@ -57,7 +57,7 @@ class Said(Exception):
 
 
 def run_cli(argv, timeout):
-    """What Ludusavi answered, or None when it gave no JSON. It ends with an error also when it knows no such game."""
+    """What Ludusavi answered, or None when it gave no JSON, and whether it ended well: with an error also when it knows no such game."""
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -75,19 +75,20 @@ def run_cli(argv, timeout):
             child.wait()
         finally:
             timer.cancel()
+    well = child.returncode == 0
     if len(data) > MAX_REPORT:
-        return None
+        return None, well
     try:
         report = parse(data.decode("utf-8"))
     except (ValueError, RecursionError):
-        return None
-    return report if isinstance(report, dict) and isinstance(report.get("games"), dict) else None
+        return None, well
+    return (report if isinstance(report, dict) and isinstance(report.get("games"), dict) else None), well
 
 
-def saved_size(report, title):
+def saved_size(report, well, title):
     """Bytes and files of a copy that ended well. The registry has no size."""
     failed = Said("Ludusavi no ha podido guardar la copia entera; ábrelo para ver qué ha pasado")
-    if report is None or any((report.get("errors") or {}).values()):
+    if not well or report is None or any((report.get("errors") or {}).values()):
         raise failed
     game = report["games"].get(title)
     if game is None:
@@ -95,14 +96,16 @@ def saved_size(report, title):
     if not isinstance(game, dict) or game.get("decision") != "Processed" or game.get("failed") is not False:
         raise failed
     total = count = 0
-    for item in [*game.get("files", {}).values(), *game.get("registry", {}).values()]:
-        if not isinstance(item, dict) or item.get("failed"):
-            raise failed
-        if not item.get("ignored"):
-            size = item.get("bytes", 0)
+    # It says of each thing whether it failed, and how big each file is.
+    for kind in ("files", "registry"):
+        for item in game.get(kind, {}).values():
+            if not isinstance(item, dict) or item.get("failed") is not False:
+                raise failed
+            size = item.get("bytes") if kind == "files" else 0
             if type(size) is not int or size < 0:
                 raise failed
-            total, count = total + size, count + 1
+            if not item.get("ignored"):
+                total, count = total + size, count + 1
     return total, count
 
 
@@ -131,7 +134,7 @@ class Ludusavi:
         for flag, plugin in (("--steam-id", "steam-library"), ("--gog-id", "gog-library")):
             number = store_number(game, plugin)
             ids += [flag, number] if number else []
-        report = run_cli([*cli, "find", "--api", "--backup", "--normalized", *ids, "--", game["name"]], FIND_SECONDS)
+        report, _ = run_cli([*cli, "find", "--api", "--backup", "--normalized", *ids, "--", game["name"]], FIND_SECONDS)
         found = list(report["games"]) if report else []
         if len(found) != 1:
             raise Said(f"Ludusavi no conoce ningún juego que se llame {game['name']}")
@@ -148,7 +151,7 @@ class Ludusavi:
         except RpcError:
             raise Said("el programa elegido en los ajustes no es Ludusavi o ya no está ahí") from None
         title = self.title(cli, game)
-        size, count = saved_size(run_cli([*cli, "backup", "--api", "--force", "--no-cloud-sync", "--", title], BACKUP_SECONDS), title)
+        size, count = saved_size(*run_cli([*cli, "backup", "--api", "--force", "--no-cloud-sync", "--", title], BACKUP_SECONDS), title)
         if not count:
             raise Said(f"Ludusavi no ha encontrado partidas guardadas de {game['name']}")
         line = f"Copia de {game['name']} guardada, {megabytes(size)}"

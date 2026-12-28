@@ -37,6 +37,11 @@ test('it repairs, joins and cleans, and says nothing when all is well', function
     same(written.links, nil)
 end)
 
+test('two addresses that ask for different things are two links', function()
+    start('https://faro.example/ver?ruta=a', 'https://faro.example/ver?ruta=a/', 'https://faro.example/#mapa', 'https://faro.example/#mapa/')
+    same(view('game.context_actions'), nil)
+end)
+
 test('it adds the page of his own copy in Steam', function()
     start('https://faro.example/', 'http://b.example', 'https://www.b.example/', 'https://store.steampowered.com/app/420/Otro')
     row.sources = json_array({ { plugin_id = 'steam-library', store_game_id = '42' } })

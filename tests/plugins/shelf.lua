@@ -31,7 +31,7 @@ METHODS['games.query'] = function(p)
     end
     for _, game in ipairs(shelf) do
         local seen = (p.include_hidden or not game.is_hidden) and not (p.hide_secondary_duplicates and game.is_secondary)
-        if seen and (wanted and wanted[game.id] or not wanted and game.id > (p.after_id or 0)) then
+        if seen and (not wanted or wanted[game.id]) and game.id > (p.after_id or 0) then
             more = #rows == math.min(p.limit or 1000, page_size)
             if more then
                 break

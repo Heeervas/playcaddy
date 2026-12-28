@@ -43,9 +43,10 @@ local function repaired(url)
     return without_tracking(scheme .. '://' .. host .. rest)
 end
 
--- What two addresses of one page have in common.
+-- What two addresses of one page have in common. A `/` at the end of a question is part of what it asks.
 local function page_of(url)
-    return (url:gsub('^https?://', ''):gsub('^www%.', ''):gsub('/$', ''))
+    local page = url:gsub('^https?://', ''):gsub('^www%.', '')
+    return page:find('[?#]') and page or (page:gsub('/$', ''))
 end
 
 -- The links as they would be, or nothing when they are fine or one of them cannot be understood: none may be lost.
