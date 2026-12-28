@@ -1,0 +1,86 @@
+namespace playcaddy.app
+
+priv const DEFAULTS_VERSION: str = "plugins.defaults_version"
+priv const ENABLED: str = "plugins.enabled_plugins"
+priv const CONSENTS: str = "plugins.trusted_worker_consents"
+// The initial grants cover these programs, not a different executable using the same id.
+pub const BUNDLED_WORKERS: str = "plugins.bundled_workers"
+priv const WORKERS: [(str, str); 4] = [
+    ("xbox-library", "dist/xbox-library/xbox-library.exe"),
+    ("play-state", "dist/play-state/play-state.exe"),
+    ("ludusavi", "dist/ludusavi-worker.exe"),
+    ("sunshine", "dist/sunshine-worker.exe"),
+]
+
+priv fn initial_plugins() -> (Vec<str>, Vec<str>) {
+    let enabled: Vec<str> = [
+        "steam-library", "epic-library", "gog-library", "ea-library",
+        "duplicate-hider", "duplicate-finder", "extra-metadata", "flow-exporter", "hltb",
+        "media-tools", "metadata-utilities", "link-utilities", "listicles", "lootlog",
+        "mindgame", "now-playing", "play-next", "year-in-review", "game-relations",
+        "gamepass-catalog", "check-dlc", "company-companion", "library-exporter",
+        "simple-game-import", "gog-metadata", "launchbox-metadata", "pcgamingwiki-metadata",
+        "steam-metadata", "steam-reviews", "steam-trailers",
+    ]
+    let workers: Vec<str> = []
+    for (id, _) in WORKERS {
+        enabled.push(id.clone())
+        workers.push(id.clone())
+    }
+    (enabled, workers)
+}
+
+/// The marker also belongs on a customized profile: its next edit could turn off the last plugin.
+priv fn seed_plugins(mut db: playcaddy.db.Database) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    if playcaddy.db.get_setting(mut db, DEFAULTS_VERSION)?.is_some() { return }
+    playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
+        if playcaddy.db.get_setting(mut tx, DEFAULTS_VERSION)?.is_some() { return }
+        playcaddy.db.set_setting(mut tx, DEFAULTS_VERSION, "1")?
+        // Never mistake unreadable choices or existing grants for an untouched profile.
+        for key in [ENABLED, CONSENTS, "plugins.disabled_plugins"] {
+            let raw = playcaddy.db.get_setting(mut tx, key)? ?? "[]"
+            if (try std.json.decode<Vec<str>>(raw)).ok() != .Some([]) { return }
+        }
+        let (enabled, workers) = initial_plugins()
+        playcaddy.db.set_setting(mut tx, ENABLED, std.json.encode(enabled))?
+        playcaddy.db.set_setting(mut tx, CONSENTS, std.json.encode(workers))?
+        playcaddy.db.set_setting(mut tx, BUNDLED_WORKERS, std.json.encode(workers))?
+    })?
+}
+
+/// Shared by the drawer, event delivery and every worker start/write check.
+pub fn needs_new_consent(m: playcaddy.model.PluginManifest, bundled: Vec<str>) -> bool {
+    if !bundled.contains(m.id) { return false }
+    for (id, entry) in WORKERS {
+        if id == m.id { return m.runtime != .TrustedWorker || m.entry != entry }
+    }
+    true
+}
+
+/// The initial restriction ends on revocation or an explicit grant for a replacement program.
+priv fn update_grants(mut db: playcaddy.db.Database, folder: str, value: str) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let .Some(raw) = playcaddy.db.get_setting(mut db, BUNDLED_WORKERS)? else { return }
+    let bundled = std.json.decode<Vec<str>>(raw) catch { _ => fail playcaddy.db.DbError.InvalidArgument { detail: "invalid bundled worker list" } }
+    let grants = std.json.decode<Vec<str>>(value) catch { _ => fail playcaddy.db.DbError.InvalidArgument { detail: "invalid worker consents" } }
+    let keep: Vec<str> = []
+    for (id, _) in WORKERS {
+        if !bundled.contains(id) || !grants.contains(id) { continue }
+        if (try manifest_at(std.path.join(folder, id))).ok() is .Some(m) && m.id == id && needs_new_consent(m, bundled) { continue }
+        keep.push(id.clone())
+    }
+    playcaddy.db.set_setting(mut db, BUNDLED_WORKERS, std.json.encode(keep))?
+}
+
+test "plugin defaults grant only the four bundled worker entries, never a replacement" {
+    let (enabled, workers) = initial_plugins()
+    assert enabled.len() == 34 && workers.len() == 4
+    let seen: Set<str> = []
+    for id in enabled { assert seen.insert(id.clone()) }
+    for id in ["xbox-library", "play-state", "ludusavi", "sunshine"] {
+        assert enabled.contains(id) && workers.contains(id)
+        let replacement = playcaddy.model.PluginManifest { runtime: .TrustedWorker, entry: "dist/other.exe", ..store_plugin(id) }
+        assert needs_new_consent(replacement, workers)
+    }
+    let shipped = playcaddy.model.PluginManifest { runtime: .TrustedWorker, entry: "dist/xbox-library/xbox-library.exe", ..store_plugin("xbox-library") }
+    assert !needs_new_consent(shipped, workers)
+}

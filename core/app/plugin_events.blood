@@ -3,20 +3,30 @@
 namespace playcaddy.app
 
 /// Opening the app comes first.
+priv const FIRST_SCAN: u64 = 10 * SECOND
 priv const SYNC_WAIT: u64 = 60 * SECOND
 priv const SYNC_LOOK: u64 = 1800 * SECOND
 priv const DAY_S: i64 = 86_400
 
 priv fn tells_of_game(kind: str) -> bool { kind is "game.started" | "game.session_ended" }
 
+priv fn local_store(id: str) -> bool {
+    id is "steam-library" | "epic-library" | "gog-library" | "ea-library" | "xbox-library"
+}
+
 /// The plugins that may run now and ask to be told of `event`.
-priv fn listeners(app: AppRuntime, event: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+priv fn listeners(app: AppRuntime, event: str, only_local: bool = false) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let out: Vec<str> = []
-    for (key, value) in app.settings()? {
-        if key != "plugins.enabled_plugins" { continue }
-        for plugin in std.json.decode<Vec<str>>(value) ?? [] {
-            if valid_id(plugin, true) && installed(app, plugin) is .Ready(m) && m.activation_events.contains(event) { out.push(plugin.clone()) }
-        }
+    // Reuse the connection rather than reopening the database for every plugin.
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let raw = playcaddy.db.get_setting(mut db, ENABLED) catch { _ => fail AppError.Database }
+    for plugin in std.json.decode<Vec<str>>(raw ?? "[]") ?? [] {
+        if !valid_id(plugin, true) || (only_local && !local_store(plugin)) { continue }
+        let dir = std.path.join(app.plugins_dir, plugin)
+        let .Ok(m) = (try manifest_at(dir)) else { continue }
+        if m.id == plugin && m.activation_events.contains(event) && installed_entry(dir, m)
+            && (switched_on(mut db, m) catch { _ => fail AppError.Database }) { out.push(plugin.clone()) }
     }
     out
 }
@@ -32,22 +42,30 @@ priv fn tell_of_game(mut app: AppRuntime, event: str, id: i64, played: Option<i6
     }
 }
 
+/// A clock that was ahead does not stop a store for ever.
+priv fn sync_due(last: Option<i64>, today: i64, early: bool) -> bool {
+    let .Some(at) = last else { return true }
+    !early && (at > today || at <= today - DAY_S)
+}
+
 /// Asks each library once a day to look at its store. It goes behind everything else and waits while he plays.
 pub fn AppRuntime.daily_sync(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    let now = std.sys.Clock.now()
     if app.read_only { return }
-    if app.next_sync == 0 { app.next_sync = now + SYNC_WAIT }
-    if now < app.next_sync { return }
-    app.next_sync = now + SYNC_LOOK
+    let now = std.sys.Clock.now()
+    if app.next_sync == 0 { app.next_sync = now + FIRST_SCAN }
+    if now < app.next_sync || app.active.is_some() || app.tracker.active_game_id.is_some() { return }
+    // Only the first ever scan of a local store may run before the usual one-minute warm-up.
+    let early = app.first_scan && now - app.next_sync < SYNC_WAIT - FIRST_SCAN
+    app.first_scan = false
+    app.next_sync = if early { app.next_sync + (SYNC_WAIT - FIRST_SCAN) } else { now + SYNC_LOOK }
     let today = std.time.wall_ns() / 1_000_000_000
-    for plugin in listeners(app, "library.sync_requested")? {
+    for plugin in listeners(app, "library.sync_requested", early)? {
         if on_its_way(app, plugin)? { continue }
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
         let last: Option<i64> = .None
         if (playcaddy.db.get_plugin_kv(mut db, "$plugin/app", "synced") catch { _ => fail AppError.Database }) is .Some(row) { last = try std.num.parse_i64(row.value_json) }
-        // A clock that was ahead does not stop it for ever.
-        if last is .Some(at) && at <= today && today - at < DAY_S { continue }
+        if !sync_due(last, today, early) { continue }
         app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: playcaddy.jobs.LIBRARY_SYNC.clone(), priority: .Background })?
         // Only when it is really in the list; if this fails it is asked again, and that harms nothing.
         let _ = playcaddy.db.set_plugin_kv(mut db, "$plugin/app", "synced", "$today") catch { _ => fail AppError.Database }
@@ -70,4 +88,12 @@ pub fn AppRuntime.sync_now(mut app: AppRuntime, plugin: str) -> SyncPress needs 
     let already = on_its_way(app, plugin)?
     if !already { app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: playcaddy.jobs.LIBRARY_SYNC.clone(), priority: .Interactive })? }
     if app.active.is_some() { .AfterGame } else if already { .Already } else { .Started }
+}
+
+test "library event warm-up is only for first local scans and daily sync includes the exact day boundary" {
+    for id in ["steam-library", "epic-library", "gog-library", "ea-library", "xbox-library"] { assert local_store(id) }
+    assert !local_store("ubisoft-library") && !local_store("steam-metadata")
+    assert sync_due(.None, 100_000, true) && !sync_due(.Some(1), 100_000, true)
+    assert !sync_due(.Some(10), 86_409, false) && sync_due(.Some(10), 86_410, false)
+    assert sync_due(.Some(100), 99, false)
 }
