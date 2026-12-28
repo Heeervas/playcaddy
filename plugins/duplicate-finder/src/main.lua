@@ -235,7 +235,7 @@ end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
-        ['game.context_actions'] = function() return caddy.button('duplicate-finder.scan', 'Buscar copias parecidas en la biblioteca') end,
+        ['game.context_actions'] = function() return caddy.button('duplicate-finder.scan', 'Buscar copias parecidas') end,
         ['settings.duplicate-finder'] = settings,
     })
 end

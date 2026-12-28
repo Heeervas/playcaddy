@@ -5,7 +5,7 @@ owns or has installed, and it never adds or changes a game. No account.
 
 ## Catalog
 
-`library.sync` and **Actualizar el catálogo de Game Pass** (`gamepass-catalog.refresh`) read three public lists of
+`library.sync` and **Actualizar el catálogo** (`gamepass-catalog.refresh`) read three public lists of
 Microsoft from `https://catalog.gamepass.com/sigls/v2`, for Spain: PC, leaving soon and EA Play. Only when all three
 were read does one value, `catalog`, take the place of the last one. The ids of the lists belong to Microsoft and may
 change; a list that is empty or has another shape is a failure and the old catalog stays.

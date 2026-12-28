@@ -2,7 +2,7 @@
 
 Offline, diagnostic only. It never hides, promotes, groups or launches a game.
 
-**Buscar copias parecidas en la biblioteca** (`duplicate-finder.scan`) compares every title of the
+**Buscar copias parecidas** (`duplicate-finder.scan`) compares every title of the
 library, hidden and secondary copies included. The settings page shows the last search, how many games
 it looked at, and the games with similar copies with the reason for each.
 

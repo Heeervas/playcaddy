@@ -162,7 +162,7 @@ end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
-        ['game.context_actions'] = function() return caddy.button('company-companion.refresh', 'Volver a repasar los estudios y editoras') end,
+        ['game.context_actions'] = function() return caddy.button('company-companion.refresh', 'Repasar los estudios y las editoras') end,
         ['settings.company-companion'] = settings,
         ['details.game-relations'] = details,
     })

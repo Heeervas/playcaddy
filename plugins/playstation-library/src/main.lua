@@ -194,7 +194,7 @@ playstation.actions = { refresh = refresh }
 
 function playstation.button()
     if (caddy.load('last') or {}).account then
-        return caddy.button('playstation.refresh', 'Traer de PlayStation las horas y la carátula')
+        return caddy.button('playstation.refresh', 'Traer las horas y la carátula')
     end
 end
 

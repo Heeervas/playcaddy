@@ -148,7 +148,7 @@ end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
-        ['game.context_actions'] = function() return caddy.button('play-next.refresh', 'Actualizar las sugerencias de Play Next') end,
+        ['game.context_actions'] = function() return caddy.button('play-next.refresh', 'Actualizar las sugerencias') end,
         ['fullscreen.home'] = shelf,
         ['settings.play-next'] = settings,
     })

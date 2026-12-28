@@ -183,10 +183,9 @@ class PlayState:
             payload = {'badges': [{'label': SHOWN[state['status']], 'tone': tone}]}
         elif slot == 'game.context_actions':
             component = 'actions'
-            action = {'id': 'play-state.pause', 'label': 'Pausar el juego'}
-            if self.session.manual:
-                action = {'id': 'play-state.resume', 'label': 'Pausar el juego', 'on': True}
-            payload = {'actions': [action]}
+            paused = bool(self.session.manual)
+            payload = {'actions': [{'id': 'play-state.resume' if paused else 'play-state.pause',
+                                    'label': 'Pausar el juego', 'on': paused}]}
         else:
             return None
         return {'slot': slot, 'component': component, 'payload': payload}

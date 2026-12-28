@@ -301,9 +301,9 @@ local function badge_items(game)
 end
 
 local function buttons(game)
-    local actions = {{id = 'extra-metadata.scan_library', label = 'Buscar logotipos, tráileres y música de toda la biblioteca'}}
+    local actions = {{id = 'extra-metadata.scan_library', label = 'Buscar en toda la biblioteca'}}
     if guid_of(game) then
-        table.insert(actions, 1, {id = 'extra-metadata.scan', label = 'Buscar el logotipo, el tráiler y la música de este juego'})
+        table.insert(actions, 1, {id = 'extra-metadata.scan', label = 'Buscar logotipo, tráiler y música'})
     end
     return 'actions', {actions = actions}
 end

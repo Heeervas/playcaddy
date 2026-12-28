@@ -2,7 +2,7 @@
 
 Offline. On the page of a game it lists others of the same developer or publisher, with what he has of that
 company: how many games, installed, finished, hours and average of his own scores.
-**Volver a repasar los estudios y editoras** (`company-companion.refresh`) goes over the library again.
+**Repasar los estudios y las editoras** (`company-companion.refresh`) goes over the library again.
 
 A game counts once for each company **and role**: publishing a title is not a development credit. Names
 compare without ASCII case and repeated spaces. Hidden and secondary games are left out. Each company keeps

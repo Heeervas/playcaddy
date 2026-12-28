@@ -1,6 +1,6 @@
 # Play Next
 
-Suggests ten games from the library, offline. **Actualizar las sugerencias de Play Next**
+Suggests ten games from the library, offline. **Actualizar las sugerencias**
 (`play-next.refresh`) works them out again; the fullscreen shelf and the settings page show the last ones.
 
 Hidden, secondary and completed games are left out, and so are those with two hours or more.

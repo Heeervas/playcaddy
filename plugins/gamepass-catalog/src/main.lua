@@ -88,7 +88,7 @@ end
 function ui_resolve(raw)
     return caddy.show(raw, {
         ['settings.gamepass-catalog'] = settings,
-        ['game.context_actions'] = function() return caddy.button('gamepass-catalog.refresh', 'Actualizar el catálogo de Game Pass') end,
+        ['game.context_actions'] = function() return caddy.button('gamepass-catalog.refresh', 'Actualizar el catálogo') end,
         ['game.badges'] = badges,
         ['details.details'] = details,
     })

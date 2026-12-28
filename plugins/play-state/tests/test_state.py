@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import sys
@@ -149,6 +150,8 @@ class Play(unittest.TestCase):
         self.assertEqual([row['value'] for row in self.worker.rows()], ['En pausa', '0 min', '0 min'])
         self.assertIsNone(self.worker.ui({'game_id': 3, 'slot': 'game.badges'}))
         self.assertFalse(self.act('hotkey', sequence=3)['suspended'])
+        actions = self.worker.ui(dict(KEY, slot='game.context_actions'))['payload']['actions']
+        self.assertIn('"on": false', json.dumps(actions))
         self.assertTrue(self.act('hotkey')['suspended'])
 
     def test_failed_control_does_not_commit_state_or_lose_handle(self):

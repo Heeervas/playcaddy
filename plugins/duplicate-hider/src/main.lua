@@ -410,11 +410,11 @@ local function buttons(it)
     for place = 1, #members > 1 and math.min(PLACES, #members) or 0 do
         local item = members[place]
         if not item.hidden and item.id ~= it.shown then
-            out[#out + 1] = {id = 'duplicates.show.' .. place, label = 'Mostrar en la biblioteca la copia: ' .. item.label}
+            out[#out + 1] = {id = 'duplicates.show.' .. place, label = 'Mostrar la copia: ' .. item.label}
         end
     end
     if it.shown then
-        out[#out + 1] = {id = 'duplicates.split', label = #members > 2 and 'Es el mismo juego que las otras copias' or 'Es el mismo juego que la otra copia', on = true}
+        out[#out + 1] = {id = 'duplicates.split', label = #members > 2 and 'Mismo juego que las otras copias' or 'Mismo juego que la otra copia', on = true}
     end
     -- One for each of the other games with this title, named by its first copy.
     for place = 1, math.min(PLACES, #it.all) do
@@ -422,13 +422,13 @@ local function buttons(it)
         for _, set in ipairs(it.sets) do
             if set ~= it.mine and set[1] == item then
                 local store = item.rank ~= ranks.other and ' (' .. labels[stores[item.rank]] .. ')' or ''
-                out[#out + 1] = {id = 'duplicates.same.' .. place, label = 'Es el mismo juego que '
-                    .. (item.year and 'el de ' .. item.year or 'la copia sin año') .. store}
+                out[#out + 1] = {id = 'duplicates.same.' .. place, label = 'Mismo juego: '
+                    .. (item.year or 'sin año') .. store, on = false}
             end
         end
     end
     if not it.shown and #it.sets == 1 and seen then
-        out[#out + 1] = {id = 'duplicates.recompute', label = 'Agrupar las copias de toda la biblioteca'}
+        out[#out + 1] = {id = 'duplicates.recompute', label = 'Agrupar todas las copias'}
     end
     return out
 end

@@ -235,7 +235,7 @@ end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
-        ['game.context_actions'] = function() return caddy.button('game-relations.rebuild', 'Volver a relacionar los juegos de la biblioteca') end,
+        ['game.context_actions'] = function() return caddy.button('game-relations.rebuild', 'Volver a relacionar los juegos') end,
         ['settings.game-relations'] = settings,
         ['details.game-relations'] = neighbours,
     })
