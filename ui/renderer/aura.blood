@@ -184,6 +184,9 @@ priv const QUIET: playcaddy.theme_engine.Ink = playcaddy.theme_engine.Ink { r: 2
 /// How much of the blurred art's light stays behind glass, and how solid the glass is over it.
 /// Together they keep quiet text readable even where the art is white.
 priv const MIST_LIGHT: f32 = 0.42
+priv const WHITE: playcaddy.theme_engine.Ink = playcaddy.theme_engine.Ink { r: 255, g: 255, b: 255, a: 255 }
+/// The brightest a blurred cover may stay, in linear light: grey words on it keep 4.5 to 1.
+priv const TRACE_LIGHT: f32 = 0.07
 priv const GLASS: f32 = 0.64
 
 priv fn ink_of(c: ui.Color) -> playcaddy.theme_engine.Ink {
@@ -256,11 +259,25 @@ priv fn aura_theme(theme: playcaddy.theme_engine.ResolvedTheme, tint: playcaddy.
     t
 }
 
+/// Whether this is a cover blurred down to a few pixels, and not art, which keeps its own size.
+pub fn only_a_trace(art: Picture, screen_w: u32) -> bool { !art.rgba.is_empty() && art.w < screen_w / 16 }
+
+/// How much night to lay over a blurred cover: enough for words on its brightest spot, and no more.
+pub fn trace_night(art: Picture, screen_w: u32) -> f32 {
+    if !only_a_trace(art, screen_w) { return 0.95 }
+    let least: f64 = 21.0
+    for i in 0..art.rgba.len() / 4 {
+        least = std.f64.min(least, WHITE.contrast(playcaddy.theme_engine.Ink { r: art.rgba[i * 4], g: art.rgba[i * 4 + 1], b: art.rgba[i * 4 + 2], a: 255 }))
+    }
+    let brightest = (1.05 / least - 0.05).to_f32()
+    std.f32.clamp(1.0 - TRACE_LIGHT / std.f32.max(0.01, brightest), 0.3, 0.95)
+}
+
 /// The art again, tiny, dark and blurred: what shows through glass. The host has no live blur on
 /// Windows. Averages a few samples per cell, which is plenty for something this soft.
 pub fn mist_of(art: Picture, screen_w: u32) -> Picture {
-    // No art, or a blurred cover of a few pixels: that is calm already, and glass over it is plain.
-    if art.rgba.is_empty() || art.w < screen_w / 4 { return Picture { w: 0, h: 0, rgba: [] } }
+    // Without art, or over a blurred cover, everything is calm already and glass is plain.
+    if art.rgba.is_empty() || only_a_trace(art, screen_w) { return Picture { w: 0, h: 0, rgba: [] } }
     let out: Vec<u8> = Vec.with_capacity(96 * 54 * 4)
     for y in 0..54u64 {
         for x in 0..96u64 {
@@ -405,18 +422,18 @@ priv fn draw_art(s: RendererState, g: Stage, mut v: ui.View<RendererMsg>) {
         let reveal = v.style(ui.Style { fade_enter: g.motion })
         v.image_styled("art-${s.art.hero_game}", all, s.art.hero, reveal)
     }
-    if s.art.mist.is_none() { draw_wash(g, mut v) }
+    if s.art.mist.is_none() { draw_wash(g, s.art.night, mut v) }
 }
 
 priv fn ramp(mut v: ui.View<RendererMsg>, from: ui.Color, to: ui.Color, vertical: bool) -> ui.StyleId { v.style(ui.Style { gradient: .Some(ui.Gradient { from, to, vertical }) }) }
 
 /// No picture to speak of: the game's own colour, calm and dark, falling to the ground. What
 /// little blurred cover there is stays under it as a trace.
-priv fn draw_wash(g: Stage, mut v: ui.View<RendererMsg>) {
+priv fn draw_wash(g: Stage, night: f32, mut v: ui.View<RendererMsg>) {
     let accent = ink_to_ui_color(g.t.palette.accent)
     let clear = accent.with_alpha(0.0)
     // Dimmed here and not in the picture: a gradient is dithered, eight dark bits show their steps.
-    v.rect("night", ui.Box { h: .Fill, style: ramp(mut v, ink_to_ui_color(NIGHT).with_alpha(0.95), ink_to_ui_color(NIGHT).with_alpha(0.955), true) })
+    v.rect("night", ui.Box { h: .Fill, style: ramp(mut v, ink_to_ui_color(NIGHT).with_alpha(night), ink_to_ui_color(NIGHT).with_alpha(night + 0.005), true) })
     v.rect("wash", ui.Box { h: .Fill, style: ramp(mut v, accent.with_alpha(0.05), clear, false) })
     v.rect("fall", ui.Box { h: .Fill, style: ramp(mut v, accent.with_alpha(0.045), clear, true) })
 }
@@ -527,6 +544,29 @@ priv fn cover_face(s: RendererState, g: Stage, game: playcaddy.model.GameSummary
         v.rect("edge", ui.Box { h: .Fill, style: edge })
     }
 }
+
+/// A game with a cover but no wide art shows that cover large, sharp and whole in the free space
+/// between `x0` and `x1`, unless it would have to be squeezed in.
+priv fn draw_sleeve(s: RendererState, g: Stage, game: playcaddy.model.GameSummary, x0: f32, x1: f32, y: f32, room: f32, mut v: ui.View<RendererMsg>) {
+    let h = std.f32.min(room, std.f32.min(800.0 * g.u, (x1 - x0 - 90.0 * g.u) / 0.75))
+    if !s.cover_alone(game) || h < 480.0 * g.u { return }
+    let .Some(art) = s.picture(sleeve_art(s.last_viewport), game.id) else { return }
+    let w = std.f32.round(h * 0.75)
+    let radius = g.t.radii.cover * 1.5
+    let face = v.style(ui.Style { radius, clip_children: true, shadow_blur: 90.0 * g.u, shadow_dy: 26.0 * g.u, shadow_alpha: 0.6, fade_enter: g.motion })
+    let edge = v.style(ui.Style { radius, border_w: 1.5, border: .Some(ui.Color.srgb(255, 255, 255, 0.12)) })
+    at(mut v, "sleeve-${game.id}", std.f32.round((x0 + x1 - w) * 0.5), std.f32.round(y + (room - h) * 0.5)) { v =>
+        v.stack("face", ui.Box { w: .Fixed(w), h: .Fixed(h), style: face }) { v =>
+            v.image("art", ui.Size { w, h }, art)
+            v.rect("edge", ui.Box { h: .Fill, style: edge })
+        }
+    }
+}
+
+/// A cover on file and no wide art.
+pub fn RendererState.cover_alone(s: RendererState, g: playcaddy.model.GameSummary) -> bool { !g.cover_path.is_empty() && (s.game_backdrops.lookup(g.id) ?? "").is_empty() }
+
+pub fn sleeve_art(vp: playcaddy.theme_engine.Viewport) -> ArtSize { if aura_unit(vp) > 0.6 { .Sleeve } else { .Tall } }
 
 /// Which decode of a cover this screen shows: there are no mip levels, so size matters.
 pub fn aura_cover(vp: playcaddy.theme_engine.Viewport, covers: f32) -> ArtSize { if BIG_H * covers * aura_unit(vp) > 344.0 { .Tall } else { .Poster } }
@@ -781,6 +821,15 @@ test "the shade grows only on the side where the art is bright" {
     assert glare[0] == 1.0 && glare[1] == 0.0 && glare[2] == 1.0 && glare[3] == 1.0
     // A game without art, and a blurred cover, have no brightness of their own.
     assert mist_of(Picture { w: 2560, h: 1440, rgba: [] }, 2560).rgba.is_empty() && mist_of(art, 2560).rgba.is_empty() && glare_of(mist_of(art, 2560))[0] == 0.0
+}
+
+test "words read on the light of any cover, and a dark cover keeps its colours" {
+    for (level, least, most) in [(255u8, 0.9f32, 0.95f32), (150, 0.7, 0.85), (40, 0.29, 0.31)] {
+        let night = trace_night(Picture { w: 4, h: 4, rgba: Vec.filled<u8>(64, level) }, 2560)
+        assert night > least && night < most
+    }
+    // Small art is still art, and is not laid under night.
+    assert !only_a_trace(Picture { w: 460, h: 193, rgba: [1] }, 3440) && only_a_trace(Picture { w: 143, h: 60, rgba: [1] }, 3440)
 }
 
 test "every focus colour stands out on glass, and text reads on it and beside it" {
