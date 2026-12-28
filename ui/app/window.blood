@@ -22,11 +22,24 @@ priv fn window_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, repeated: bool,
 // Focus and key releases also need to reach the scene, even under backpressure.
 priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bool {
     let ms = now / 1_000_000
+    if event.kind == ui.engine.EV_QUIT {
+        // With this mark Windows itself is closing: nothing may hold it.
+        if event.mods & 1 != 0 { live.quit = true } else { want_quit(mut live, ms) }
+        return true
+    }
+    if event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_SCROLL { mouse_speaks(mut live) }
     if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN {
-        live.pointer_x = event.a.to_f32() / 16.0
+        let x = event.a.to_f32() / 16.0
+        let y = event.b.to_f32() / 16.0
+        // Windows also sends moves of its own, and a hand on the table shakes the mouse a little.
+        let from = live.pointer_rest ?? (x, y)
+        live.pointer_rest = .Some(from)
+        if std.f32.abs(x - from.0) > 2.0 || std.f32.abs(y - from.1) > 2.0 { mouse_speaks(mut live) }
+        live.pointer = .Some((x, y))
+        live.pointer_x = x
         live.drawer.pointed = true
-        live.drawer.x = live.pointer_x
-        live.drawer.y = event.b.to_f32() / 16.0
+        live.drawer.x = x
+        live.drawer.y = y
     }
     if event.kind == ui.engine.EV_SCROLL {
         if !live.focused || live.pending.len() >= 64 { return true }
@@ -93,6 +106,7 @@ priv fn step_loop(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, wai
     // A real window receives frame ticks from its host; an offscreen one has to be told the time.
     if live.offscreen { window.scene.input_with(mut live, .Tick(now), draw_live, live_message) }
     while updates.try_recv() is .Ok(update) { receive(mut live, update, mut sh, ms) }
+    leave_when_ready(mut live, ms)
     for i in 0..n {
         let event = window.events[i]
         if window_input(mut live, event, now) { continue }
@@ -103,17 +117,21 @@ priv fn step_loop(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, wai
     if std.os.target() is .Windows && live.focused && !live.offscreen && live.pending.len() < 64 {
         gamepad_input(mut live, Feedback.pad(), ms)
     }
+    hub_follow(mut live, window.scene)
     if live.scroll_details != 0.0 {
         let dy = live.scroll_details
         live.scroll_details = 0.0
         let size = window.scene.vp()
         // Over the pane itself: an open filter panel may stand to its right.
+        // Over the lounge's empty edge, so that scrolling lights up no row.
         let sol = live.state.nav.layout
         let edge = std.f32.min(size.w, sol.sidebar_width + sol.grid_width + sol.details_width)
-        window.scene.input_with(mut live, .Wheel { x: edge - 60.0, y: size.h - 50.0, dy }, draw_live, live_message)
+        let (x, y) = if fullscreen(live) { (size.w * 0.85, size.h * 0.5) } else if live.state.chrome.page == .Hub { (size.w - 4.0, size.h - 50.0) } else { (edge - 60.0, size.h - 50.0) }
+        window.scene.input_with(mut live, .Wheel { x, y, dy }, draw_live, live_message)
     }
     if fullscreen(live) { live.full.tick(ms) }
     drawer_host(mut live, mut window.scene, mut sh, now)
+    aura_tick(mut live, mut sh, ms)
     collect_intents(mut live, now)
     // Photographs may read, never launch or write.
     if live.offscreen { live.pending.retain { w => w is .Hub(_) | .Posters(_) | .Drawer(_) | .Aura(_) | .Facets(_) } }
@@ -127,6 +145,7 @@ priv fn step_loop(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, wai
         if live.fetching { live.requested = .Some(id) }
     }
     request_art(mut live, work, now)
+    hub_settle(mut live, window.scene)
     rest(mut live, mut sh, now)
     let dt = std.f32.min(0.1, (now - window.previous).to_f32() / 1_000_000_000.0)
     window.previous = now
@@ -181,6 +200,7 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
         .Overrides { mode, tokens } => apply_overrides(mut live, mode, tokens),
         .Cover { id, pixels } => {
             live.loading = false
+            aura_tint(mut live, id, pixels)
             upload_cover(mut live.state, mut live.art, id, pixels, mut sh, now * 1_000_000)
         },
         .Backdrop { id, image } => {
@@ -192,7 +212,8 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
             live.loading = false
             // The cursor may have moved on, or the window changed size, while this was decoding.
             if hero_wanted(live, id) && live.state.hero_frame() == .Some(frame) {
-                live.state.art.show_hero(id, frame, picture, mut sh)
+                if fullscreen(live) && playcaddy.renderer.only_a_trace(picture, frame.0) { live.state.art.show_hero(id, frame, playcaddy.renderer.calm_art(picture), mut sh) }
+                else { live.state.art.show_hero(id, frame, picture, mut sh) }
                 live.state.frame.mark_dirty()
             }
         },
@@ -210,6 +231,8 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
         .Facets(data) => facets_update(mut live, data),
         .Installable(able) => {
             live.state.chrome.installable = able.clone()
+            live.full.set_installable(able.clone())
+            if fullscreen(live) { project(mut live) }
             live.state.frame.mark_dirty()
         },
         .Problem(e) => {
@@ -235,6 +258,7 @@ priv fn apply_overrides(mut live: Live, mode: playcaddy.model.ThemeMode, tokens:
 priv fn live_message(mut live: Live, move msg: playcaddy.renderer.RendererMsg,
     move cmds: ui.Cmds<playcaddy.renderer.RendererMsg>) -> ui.Cmds<playcaddy.renderer.RendererMsg> {
     if !live.focused || live.pending.len() >= 64 { return cmds }
+    live.drawer.heard = true
     let now = std.perf.now_ns()
     dispatch_click(mut live, msg, now / 1_000_000)
     collect_intents(mut live, now)
@@ -279,6 +303,7 @@ priv extern service Feedback {
     fn pad() -> u64 = "pc_gui_pad";
     fn cue(bytes: [u8]) -> i32 = "pc_gui_cue";
     fn yield_window() -> i32 = "pc_gui_yield";
+    fn pointer(show: i32) -> i32 = "pc_gui_pointer";
     fn memory_kb(what: u32) -> u64 = "pc_gui_memory_kb";
     fn give_back() -> i32 = "pc_gui_give_back";
     fn plain_letters() -> i32 = "pc_gui_plain_letters";
@@ -292,8 +317,13 @@ priv fn flush_media(mut live: Live) needs { Feedback } {
     if live.resume {
         live.resume = false
         if std.os.target() is .Windows {
-            if Feedback.yield_window() == 0 { live.message = "Unable to yield window" }
+            // A game that already took the screen leaves nothing to step aside from.
+            if Feedback.yield_window() == 0 && !live.state.chrome.aura.prefs.minimize { live.message = "No se pudo dejar paso al juego." }
         }
+    }
+    if std.os.target() is .Windows {
+        let hide = fullscreen(live) && live.state.chrome.aura.pad && live.state.chrome.aura.prefs.hide_pointer
+        let _ = Feedback.pointer(if hide { 0 } else { 1 })
     }
     if live.audio.silence {
         silence()
@@ -303,11 +333,14 @@ priv fn flush_media(mut live: Live) needs { Feedback } {
     if std.os.target() is .Windows && fullscreen(live) && live.full.accepts_input() {
         let cue = playcaddy.fullscreen.synthesize_sfx_default(kind, gain)
         let wav = audio.encode_wav_i16(cue) ?? []
-        if wav.is_empty() || Feedback.cue(wav) == 0 { live.message = "Sound unavailable" }
+        if wav.is_empty() || Feedback.cue(wav) == 0 { live.message = "No se pudo reproducir el sonido." }
     }
 }
 
 priv fn set_window_mode(mut live: Live, mut sh: ui.Window, enabled: bool) needs { ui.WindowHost, Feedback } {
+    // The window moves under a mouse that lies still.
+    live.pointer = .None
+    live.pointer_rest = .None
     if std.os.target() is .Windows {
         if Feedback.borderless(sh.core.host_handle(), if enabled { 1 } else { 0 }) == 0 {
             live.message = "No se pudo cambiar el modo de ventana"

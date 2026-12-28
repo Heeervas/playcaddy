@@ -1,21 +1,933 @@
-/// Fullscreen: the art fills the screen and the games run along the bottom.
+/// Fullscreen, "Adaptive Game Aura": the game's art fills the screen, everything else is glass
+/// over it, and the one accent colour comes from the game's own cover.
 namespace playcaddy.renderer
 
 @derive(Copy, Eq)
-pub enum AuraMsg { Menu(u64) }
+pub enum AuraButton { A, B, X, Y, Lb, Rb, Rs, Menu, Up, Down, Left, Right }
 
-pub struct AuraView { pub menu: u64 = 0 }
+@derive(Copy, Eq)
+pub enum AuraMsg {
+    /// A prompt was clicked; it does what the button does.
+    Press(AuraButton),
+    /// Choose a row of the open panel, or move it one step back or forward.
+    Row(u64),
+    Step(u64, bool),
+    Tab(u64),
+    Preset(u64),
+    /// Lounge: a cover of the shelf shown, or another shelf.
+    Card(u64),
+    Shelf(u64),
+    Action(u64),
+    Awards,
+}
 
-priv fn draw_aura(s: RendererState, theme: playcaddy.theme_engine.ResolvedTheme, sol: playcaddy.theme_engine.LayoutSolution,
-    muted: ui.StyleId, mut v: ui.View<RendererMsg>) {
-    let pal = theme.palette
-    draw_strip_bar(s, theme, sol, mut v)
-    draw_showcase(s, theme, sol, mut v)
-    draw_collection(s, theme, sol, muted, mut v)
-    v.text_box("prompts", "(A) Jugar   ·   (X) Detalles   ·   (Y) Filtros   ·   (Start) Menú   ·   (LB/RB) Categoría   ·   (F11) Escritorio",
-        .Fill, .Fixed(42.0), v.style(ui.Style { bg: .Some(ink_to_ui_color(pal.surface)), color: .Some(ink_to_ui_color(pal.text)),
-        text_align: .Some(.Center), font: theme_font(theme, 0.85) }))
+/// Surfaces the shell has no model for; the shell stays where it was underneath.
+@derive(Copy, Eq)
+pub enum AuraLayer { None, Presets, Options, Settings }
+
+@derive(Copy, Eq)
+pub enum AuraBase { Strip, Home, Detail }
+
+pub enum AuraValue { Go, Flag(bool), Share(f32), Word(str) }
+
+pub struct AuraRow { pub icon: str = "", pub label: str, pub value: AuraValue = .Go }
+
+@derive(Copy, Eq)
+pub enum AuraSide { Left, Right }
+
+pub struct AuraPanel {
+    pub title: str,
+    pub note: str = "",
+    pub side: AuraSide = .Right,
+    pub rows: Vec<AuraRow> = [],
+    pub cursor: u64 = 0,
+    /// Icon and name of each section, for a panel that has them.
+    pub tabs: Vec<(str, str)> = [],
+    pub tab: u64 = 0,
+}
+
+pub struct AuraAward { pub game: str, pub name: str, pub when: str, pub rarity: f32 = 0.0 }
+
+/// Lounge figures, read by the background service.
+pub struct AuraHome {
+    pub games: u64 = 0,
+    pub installed: u64 = 0,
+    pub played_s: i64 = 0,
+    pub week_s: i64 = 0,
+    pub awards: Vec<AuraAward> = [],
+    /// Titles that are software, which Home does not offer.
+    pub tools: Vec<i64> = [],
+}
+
+/// What A says on a game without a main action.
+pub const PAGE: str = "Ver ficha"
+
+/// The part of a shelf that can be on screen; `base` is the first card's place in the whole shelf.
+pub struct AuraShelf {
+    /// What A does on the game above the shelves.
+    pub lead: str = "",
+    pub names: Vec<str> = [],
+    pub at: u64 = 0,
+    pub cards: Vec<playcaddy.model.GameSummary> = [],
+    pub base: u64 = 0,
+    pub count: u64 = 0,
+    pub index: u64 = 0,
+    pub on_hero: bool = true,
+}
+
+/// Choices that only this screen has.
+@derive(Copy, Eq)
+pub struct AuraPrefs {
+    pub clock: bool = true,
+    /// Favourite, achievements and store beside the art.
+    pub facts: bool = true,
+    /// Name of the list and the place in it, above the covers.
+    pub place: bool = true,
+    pub covers: f32 = 1.0,
+    /// Step aside when a game starts.
+    pub minimize: bool = false,
+    /// No mouse pointer while the controller is in use.
+    pub hide_pointer: bool = true,
+}
+
+/// What fullscreen shows. The host fills it from the shell after every change.
+pub struct AuraView {
+    pub layer: AuraLayer = .None,
+    pub cursor: u64 = 0,
+    pub tab: u64 = 0,
+    /// The controller spoke last, so prompts show its buttons instead of keys.
+    pub pad: bool = false,
+    /// Controller buttons held at the last poll.
+    pub held: u64 = 0,
+    pub zoom: f32 = 1.0,
+    pub prefs: AuraPrefs = AuraPrefs {},
+    pub clock: str = "",
+    pub tints: Map<i64, playcaddy.theme_engine.Ink> = [],
+    pub base: AuraBase = .Strip,
+    pub panel: Option<AuraPanel> = .None,
+    pub preset: Option<u64> = .None,
+    pub actions: Vec<(str, str)> = [],
+    pub action: u64 = 0,
+    pub awards_open: bool = false,
+    pub home: Option<AuraHome> = .None,
+    pub shelf: AuraShelf = AuraShelf {},
+}
+
+/// Everything a fullscreen surface needs to draw: the theme turned towards this game, and the scale.
+priv struct Stage {
+    t: playcaddy.theme_engine.ResolvedTheme,
+    look: Look,
+    u: f32,
+    /// Size of the covers, by choice.
+    c: f32,
+    w: f32,
+    h: f32,
+    mist: ui.ImageId,
+    glare: [f32; 4],
+    motion: bool,
+}
+
+/// One design unit: a pixel at 2560x1440. Smaller screens keep the proportions, not the pixels.
+pub fn aura_unit(vp: playcaddy.theme_engine.Viewport) -> f32 {
+    std.f32.max(0.42, std.f32.min(1.6, std.f32.min(vp.height / 1440.0, vp.width / 1900.0)))
 }
 
 /// Size of the full-screen art, in pixels.
-priv fn aura_frame(s: RendererState) -> Option<(u32, u32)> { .None }
+priv fn aura_frame(s: RendererState) -> Option<(u32, u32)> {
+    let vp = s.last_viewport
+    .Some((std.f32.max(1.0, vp.width).to_u32(), std.f32.max(1.0, vp.height).to_u32()))
+}
+
+priv const FOOTER: f32 = 84.0
+priv const EDGE_X: f32 = 60.0
+priv const STRIP_PAD: f32 = 28.0
+priv const BIG_H: f32 = 320.0
+priv const SMALL_H: f32 = 268.0
+priv const COVER_GAP: f32 = 20.0
+
+/// One row by design; the navigator still needs its pitch to know how many games fit.
+pub fn aura_layout(mut sol: playcaddy.theme_engine.LayoutSolution, vp: playcaddy.theme_engine.Viewport) {
+    let u = aura_unit(vp)
+    sol.toolbar_height = 0.0
+    sol.rows = 1
+    sol.card_height = SMALL_H * u
+    sol.card_width = sol.card_height * 0.75
+    sol.gap = COVER_GAP * u
+    sol.grid_padding = (EDGE_X + STRIP_PAD) * u
+    sol.grid_height = (BIG_H + 2.0 * STRIP_PAD) * u
+    sol.cols = std.num.max(1, aura_slots(vp, 1.0))
+}
+
+/// Covers that fit whole in the strip next to the larger, selected one.
+priv fn aura_slots(vp: playcaddy.theme_engine.Viewport, covers: f32) -> u64 {
+    let u = aura_unit(vp)
+    let inner = vp.width - 2.0 * (EDGE_X + STRIP_PAD) * u - (BIG_H - SMALL_H) * covers * 0.75 * u
+    std.num.max(1, ((inner + COVER_GAP * u) / ((SMALL_H * covers * 0.75 + COVER_GAP) * u)).to_u64())
+}
+
+/// First cover shown. The selection rests in second place, with the previous game still in sight,
+/// until the end of the row, where it walks to the last place instead of leaving a hole.
+pub fn strip_first(selected: u64, count: u64, slots: u64) -> u64 {
+    std.num.min(selected.saturating_sub(1), count.saturating_sub(slots))
+}
+
+/// Games the strip can draw, and one more on each side so moving never meets an empty frame.
+pub fn strip_range(vp: playcaddy.theme_engine.Viewport, covers: f32, selected: u64, count: u64) -> (u64, u64) {
+    let slots = aura_slots(vp, covers)
+    let first = strip_first(selected, count, slots)
+    (first.saturating_sub(2), std.num.min(count, first + slots + 3))
+}
+
+priv const NIGHT: playcaddy.theme_engine.Ink = playcaddy.theme_engine.Ink { r: 13, g: 15, b: 26, a: 255 }
+priv const PAPER: playcaddy.theme_engine.Ink = playcaddy.theme_engine.Ink { r: 246, g: 245, b: 241, a: 255 }
+priv const QUIET: playcaddy.theme_engine.Ink = playcaddy.theme_engine.Ink { r: 206, g: 210, b: 222, a: 255 }
+/// How much of the blurred art's light stays behind glass, and how solid the glass is over it.
+/// Together they keep quiet text readable even where the art is white.
+priv const MIST_LIGHT: f32 = 0.42
+priv const GLASS: f32 = 0.64
+priv const WHITE: playcaddy.theme_engine.Ink = playcaddy.theme_engine.Ink { r: 255, g: 255, b: 255, a: 255 }
+/// The brightest a blurred cover may stay, in linear light: grey words keep 4.5 to 1 on it.
+priv const TRACE_LIGHT: f32 = 0.095
+
+priv fn ink_of(c: ui.Color) -> playcaddy.theme_engine.Ink {
+    playcaddy.theme_engine.Ink { r: ui.linear_to_srgb_u8(c.r), g: ui.linear_to_srgb_u8(c.g), b: ui.linear_to_srgb_u8(c.b), a: 255 }
+}
+
+/// The game's colour: the most vivid family of hues in its cover, lifted until it stands out on
+/// glass and dark text reads on it. A grey cover gives warm paper.
+pub fn cover_tint(rgba: Vec<u8>) -> playcaddy.theme_engine.Ink {
+    let sum = Vec.filled<(f32, f32, f32, f32)>(12, (0.0, 0.0, 0.0, 0.0))
+    let i: u64 = 0
+    while i + 3 < rgba.len() {
+        let r = rgba[i].to_f32()
+        let g = rgba[i + 1].to_f32()
+        let b = rgba[i + 2].to_f32()
+        i += 4 * 13
+        let most = std.f32.max(r, std.f32.max(g, b))
+        let span = most - std.f32.min(r, std.f32.min(g, b))
+        if span < 40.0 { continue }
+        let turn = if most == r { (g - b) / span + 6.0 } else if most == g { (b - r) / span + 2.0 } else { (r - g) / span + 4.0 }
+        let hue = (turn * 2.0).to_u64() % 12
+        let weight = span / most * span
+        sum[hue] = (sum[hue].0 + r * weight, sum[hue].1 + g * weight, sum[hue].2 + b * weight, sum[hue].3 + weight)
+    }
+    let best = sum[0]
+    for hue in sum { if hue.3 > best.3 { best = hue } }
+    if best.3 < rgba.len().to_f32() * 0.004 { return focus_ink(playcaddy.theme_engine.Ink { r: 226, g: 214, b: 190, a: 255 }) }
+    focus_ink(playcaddy.theme_engine.Ink { r: (best.0 / best.3).to_u8(), g: (best.1 / best.3).to_u8(), b: (best.2 / best.3).to_u8(), a: 255 })
+}
+
+pub fn focus_ink(raw: playcaddy.theme_engine.Ink) -> playcaddy.theme_engine.Ink {
+    let ink = raw
+    for step in 0..20u64 {
+        ink = ink_of(ui.Color.over_srgb(ink_to_ui_color(raw), ui.Color.srgb(255, 255, 255, 1.0), step.to_f32() * 0.05))
+        if ink.contrast(NIGHT) >= 6.5 { break }
+    }
+    ink
+}
+
+/// Glass over the brightest thing that can lie behind it.
+priv fn brightest_glass(surface: playcaddy.theme_engine.Ink) -> playcaddy.theme_engine.Ink {
+    let back = ui.Color.srgb((255.0 * MIST_LIGHT).to_u8(), (255.0 * MIST_LIGHT).to_u8(), (255.0 * MIST_LIGHT).to_u8(), 1.0)
+    let top = ink_to_ui_color(surface)
+    let through = 1.0 - GLASS
+    ink_of(ui.Color { r: back.r * through + top.r * GLASS, g: back.g * through + top.g * GLASS, b: back.b * through + top.b * GLASS, a: 1.0 })
+}
+
+/// High contrast flattens every surface to one ground.
+priv fn plain_ground(t: playcaddy.theme_engine.ResolvedTheme) -> bool { t.palette.surface == t.palette.surface_raised }
+
+/// The theme as this game wears it: solid tinted ground, its own accent, and type for the sofa.
+/// Body text: 24 units, larger for whoever asked for larger text.
+priv fn aura_size(theme: playcaddy.theme_engine.ResolvedTheme, u: f32, zoom: f32) -> f32 { std.f32.max(14.0, 24.0 * u) * std.f32.max(zoom, theme.fonts.size / 18.0) }
+
+priv fn aura_theme(theme: playcaddy.theme_engine.ResolvedTheme, tint: playcaddy.theme_engine.Ink, u: f32, zoom: f32) -> playcaddy.theme_engine.ResolvedTheme {
+    let t = theme.clone()
+    t.fonts.size = aura_size(theme, u, zoom)
+    t.radii.cover = std.f32.max(5.0, t.radii.cover * u * 1.35)
+    t.radii.panel = std.f32.max(5.0, t.radii.panel * u * 1.35)
+    t.radii.control = std.f32.max(5.0, t.radii.control * u * 1.35)
+    // High contrast already chose black, white and one safe accent.
+    if plain_ground(theme) { return t }
+    let ground = ui.Color.over_srgb(ink_to_ui_color(NIGHT), ink_to_ui_color(tint), 0.09)
+    t.palette.surface = ink_of(ground)
+    t.palette.background = t.palette.surface
+    t.palette.surface_raised = ink_of(ui.Color.over_srgb(ground, ink_to_ui_color(PAPER), 0.1))
+    t.palette.border = ink_of(ui.Color.over_srgb(ground, ink_to_ui_color(PAPER), 0.2))
+    t.palette.text = PAPER
+    t.palette.text_muted = QUIET
+    t.palette.accent = tint
+    t.palette.accent_text = NIGHT
+    t.palette.focus = tint
+    t
+}
+
+/// Whether this is a cover blurred down to a few pixels, and not art, which keeps its own size.
+pub fn only_a_trace(art: Picture, screen_w: u32) -> bool { !art.rgba.is_empty() && art.w < screen_w / 16 }
+
+/// Relative luminance, from 0 to 1.
+priv fn light_of(ink: playcaddy.theme_engine.Ink) -> f64 { 1.05 / WHITE.contrast(ink) - 0.05 }
+
+/// How much night to lay over a blurred cover: enough for words on its brightest spot, and no more.
+pub fn trace_night(art: Picture, screen_w: u32) -> f32 {
+    if !only_a_trace(art, screen_w) { return 0.95 }
+    let brightest: f64 = 0.01
+    for i in 0..art.rgba.len() / 4 {
+        brightest = std.f64.max(brightest, light_of(playcaddy.theme_engine.Ink { r: art.rgba[i * 4], g: art.rgba[i * 4 + 1], b: art.rgba[i * 4 + 2], a: 255 }))
+    }
+    std.f32.clamp(1.0 - TRACE_LIGHT / brightest.to_f32(), 0.3, 0.95)
+}
+
+/// The art again, tiny, dark and blurred: what shows through glass. The host has no live blur on
+/// Windows. Averages a few samples per cell, which is plenty for something this soft.
+pub fn mist_of(art: Picture, screen_w: u32) -> Picture {
+    // Without art, or over a blurred cover, everything is calm already and glass is plain.
+    if art.rgba.is_empty() || only_a_trace(art, screen_w) { return Picture { w: 0, h: 0, rgba: [] } }
+    let out: Vec<u8> = Vec.with_capacity(96 * 54 * 4)
+    for y in 0..54u64 {
+        for x in 0..96u64 {
+            let sum = [0u64, 0, 0]
+            for k in 0..16u64 {
+                let px = (x * 4 + k % 4) * art.w.to_u64() / 384
+                let py = (y * 4 + k / 4) * art.h.to_u64() / 216
+                for c in 0..3u64 { sum[c] += art.rgba[(py * art.w.to_u64() + px) * 4 + c].to_u64() }
+            }
+            for c in 0..3u64 { out.push((sum[c].to_f32() / 16.0 * MIST_LIGHT).to_u8()) }
+            out.push(255)
+        }
+    }
+    Picture { w: 96, h: 54, rgba: preblur_rgba(move out, 96, 54, 3) }
+}
+
+/// Puts one surface at an exact place on the screen.
+priv fn at(mut v: ui.View<RendererMsg>, key: str, x: f32, y: f32, body: |mut ui.View<RendererMsg>| -> ()) {
+    v.col(key, ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { v => body(mut v) }
+}
+
+/// A pane of glass at `place`: the matching piece of the blurred art, tinted, with a lit rim.
+priv fn glass(mut v: ui.View<RendererMsg>, g: Stage, key: str, place: ui.Rect, radius: f32, body: |mut ui.View<RendererMsg>| -> ()) {
+    let ground = ink_to_ui_color(g.t.palette.surface)
+    let pane = v.style(ui.Style { bg: .Some(ground), radius, clip_children: true, shadow_blur: 34.0 * g.u, shadow_dy: 12.0 * g.u, shadow_alpha: 0.42 })
+    let tint = v.style(ui.Style { bg: .Some(ground.with_alpha(GLASS)) })
+    let rim = v.style(ui.Style { radius, border_w: 1.0, border: .Some(ui.Color.srgb(255, 255, 255, 0.09)) })
+    at(mut v, key, place.x, place.y) { v =>
+        v.stack("pane", ui.Box { w: .Fixed(place.w), h: .Fixed(place.h), style: pane }) { v =>
+            if !g.mist.is_none() {
+                // The image is laid at the pane's corner and enlarged about the point that brings
+                // screen corner to screen corner, because the layout has no negative offsets.
+                let k: f32 = 12.0
+                let from = v.style(ui.Style { scale: k, anchor_x: place.x / (g.w * (1.0 - 1.0 / k)), anchor_y: place.y / (g.h * (1.0 - 1.0 / k)) })
+                v.image_styled("mist", ui.Size { w: g.w / k, h: g.h / k }, g.mist, from)
+                v.rect("tint", ui.Box { h: .Fill, style: tint })
+            }
+            v.rect("rim", ui.Box { h: .Fill, style: rim })
+            body(mut v)
+        }
+    }
+}
+
+priv fn grown(w: f32, h: f32, by: f32) -> ui.Rect { ui.Rect.new(0.0 - by, 0.0 - by, w + 2.0 * by, h + 2.0 * by) }
+
+/// The ring around whatever holds focus: a dark gap, the game's colour, and a soft bloom.
+priv fn focus_ring(mut v: ui.View<RendererMsg>, g: Stage, w: f32, h: f32, radius: f32, bloom: bool) {
+    let ink = ink_to_ui_color(g.t.palette.focus)
+    if bloom {
+        for i in 1..8u64 {
+            let by = (7.0 + i.to_f32() * 2.6) * g.u
+            let _ = v.paint_rect(ui.PaintRect { at: grown(w, h, by), fill: ink.with_alpha(0.022), radius: radius + by })
+        }
+    }
+    let by = std.f32.max(4.0, 7.0 * g.u)
+    let _ = v.paint_rect(ui.PaintRect { at: grown(w, h, by), fill: ink_to_ui_color(g.t.palette.surface), radius: radius + by, border_w: std.f32.max(2.0, 4.0 * g.u), border_color: ink })
+}
+
+priv fn button_glyph(b: AuraButton) -> str {
+    match b {
+        .A => "\u{F093}", .B => "\u{F094}", .X => "\u{F096}", .Y => "\u{F095}", .Lb => "\u{F10C}", .Rb => "\u{F10D}",
+        .Rs => "", .Menu => "\u{E700}", .Up | .Down | .Left | .Right => "\u{F10E}",
+    }
+}
+
+priv fn button_key(b: AuraButton) -> str {
+    match b {
+        .A => "Intro", .B => "Esc", .X => "X", .Y => "Y", .Lb => "Q", .Rb => "E", .Rs => "R", .Menu => "M",
+        .Up => "↑", .Down => "↓", .Left => "←", .Right => "→",
+    }
+}
+
+/// What each button does right now, left group and right group.
+priv fn aura_prompts(a: AuraView) -> (Vec<(AuraButton, str)>, Vec<(AuraButton, str)>) {
+    if a.layer == .Settings { return ([(.Lb, ""), (.Rb, "Sección")], [(.Left, "Ajustar"), (.A, "Cambiar"), (.B, "Cerrar")]) }
+    if a.layer == .Presets { return ([(.Up, "Ocultar filtros")], [(.A, "Aplicar"), (.B, "Volver")]) }
+    if a.panel is .Some(panel) {
+        if panel.side == .Left { return ([], [(.A, "Cambiar"), (.X, "Restablecer"), (.B, "Cerrar")]) }
+        return ([], [(.A, "Elegir"), (.B, "Cerrar")])
+    }
+    match a.base {
+        .Strip => ([(.Down, "Filtros rápidos")], [(.A, "Detalles"), (.Y, "Opciones"), (.Rs, "Filtrar"), (.B, "Inicio"), (.Menu, "Menú")]),
+        .Home => ([(.Lb, ""), (.Rb, "Cambiar de fila")], [(.A, if a.shelf.on_hero { a.shelf.lead.clone() } else { "Detalles" }), (.Y, "Opciones"), (.B, if a.shelf.on_hero { "Biblioteca" } else { "Subir" }), (.Menu, "Menú")]),
+        .Detail => if a.awards_open { ([(.Down, "Desplazar")], [(.B, "Cerrar logros")]) }
+            else { ([], [(.A, "Elegir"), (.X, "Favorito"), (.Y, "Opciones"), (.B, "Volver"), (.Menu, "Menú")]) },
+    }
+}
+
+/// One prompt: the controller's glyph or the key, and what it does now.
+priv fn draw_prompt(g: Stage, pad: bool, b: AuraButton, label: str, mut v: ui.View<RendererMsg>) {
+    let p = g.t.palette
+    let size = g.t.fonts.size
+    let side = size * 1.5
+    let hit = v.style(ui.Style { radius: g.t.radii.control, hover_bg: .Some(ink_to_ui_color(p.surface_raised)) })
+    v.row("press-${button_key(b)}", ui.Box { w: .Hug, h: .Fixed(side * 1.4), gap: size * 0.42, align: .Center, pad: ui.Insets.xy(size * 0.45, 0.0), style: hit }) { v =>
+        v.on_click(.Aura(.Press(b)))
+        // Segoe's own right-stick symbol is a smudge from the sofa, so it gets an outline and its name.
+        let stick = pad && b == .Rs
+        if pad && !stick { v.text("glyph", button_glyph(b), ink_text(mut v, ink_to_ui_color(p.text), type_font(g.t, 1.3, FACE_ICONS))) }
+        else {
+            let ink = ink_to_ui_color(p.text)
+            let cap = v.style(if stick { ui.Style { radius: size * 0.36, border_w: std.f32.max(1.5, 2.0 * g.u), border: .Some(ink) } }
+                else { ui.Style { radius: g.t.radii.control * 0.55, border_w: 1.0, border: .Some(ink_to_ui_color(p.border)), bg: .Some(ink_to_ui_color(p.surface_raised)) } })
+            v.row("cap", ui.Box { w: .Hug, h: .Fixed(if stick { size * 1.05 } else { side }), min_w: side, align: .Center, justify: .Center, pad: ui.Insets.xy(side * (if stick { 0.0 } else { 0.26 }), 0.0), style: cap }) { v =>
+                v.text("key", if stick { "RS" } else { button_key(b) }, ink_text(mut v, ink_to_ui_color(p.text), type_font(g.t, if stick { 0.62 } else { 0.8 }, FACE_STRONG)))
+            }
+        }
+        if label.is_empty() { v.describe_label("Sección anterior") } else { v.text("label", label, g.look.body) }
+    }
+}
+
+/// While the chosen game runs, going back to it is all there is to do.
+priv fn draw_prompts(g: Stage, a: AuraView, running: bool, mut v: ui.View<RendererMsg>) {
+    let (left, right) = aura_prompts(a)
+    if running {
+        left = []
+        right = [(.A, "Volver al juego")]
+    }
+    at(mut v, "prompts", 0.0, g.h - FOOTER * g.u) { v =>
+        v.row("line", ui.Box { h: .Fixed(FOOTER * g.u), align: .Center, gap: 10.0 * g.u, pad: ui.Insets.xy((EDGE_X - 8.0) * g.u, 0.0) }) { v =>
+            for item in left { draw_prompt(g, a.pad, item.0, item.1, mut v) }
+            v.spacer("push", .Fill, .Fixed(1.0))
+            for item in right { draw_prompt(g, a.pad, item.0, item.1, mut v) }
+        }
+    }
+}
+
+priv fn draw_header(g: Stage, a: AuraView, mut v: ui.View<RendererMsg>) {
+    let name = ink_text(mut v, ink_to_ui_color(g.t.palette.text), type_font(g.t, 1.1, FACE_STRONG))
+    let clock = ink_text(mut v, ink_to_ui_color(g.t.palette.text), type_font(g.t, 1.3, FACE_STRONG))
+    at(mut v, "header", 0.0, 0.0) { v =>
+        v.row("line", ui.Box { h: .Fixed(104.0 * g.u), align: .Center, gap: 14.0 * g.u, pad: ui.Insets.xy(EDGE_X * g.u, 0.0) }) { v =>
+            brand_mark(mut v, ink_to_ui_color(g.t.palette.accent), 34.0 * g.u)
+            v.text("brand", "PlayCaddy", name)
+            v.spacer("push", .Fill, .Fixed(1.0))
+            if a.prefs.clock && !a.clock.is_empty() { v.text("clock", a.clock, clock) }
+        }
+    }
+}
+
+/// The selected game's art. The one before it stays underneath until the new one has faded in, so
+/// changing game never passes through black.
+priv fn draw_art(s: RendererState, g: Stage, mut v: ui.View<RendererMsg>) {
+    // With no game chosen, the last one's art has no business here.
+    if s.games.is_empty() { return draw_wash(g, 0.95, mut v) }
+    let all = ui.Size { w: g.w, h: g.h }
+    if !s.art.past.is_none() { v.image("art-past", all, s.art.past) }
+    if !s.art.hero.is_none() {
+        let reveal = v.style(ui.Style { fade_enter: g.motion })
+        v.image_styled("art-${s.art.hero_game}", all, s.art.hero, reveal)
+    }
+    if s.art.mist.is_none() { draw_wash(g, s.art.night, mut v) }
+}
+
+priv fn ramp(mut v: ui.View<RendererMsg>, from: ui.Color, to: ui.Color, vertical: bool) -> ui.StyleId { v.style(ui.Style { gradient: .Some(ui.Gradient { from, to, vertical }) }) }
+
+/// No picture to speak of: the game's own colour, calm and dark, falling to the ground. What
+/// little blurred cover there is stays under it as a trace.
+priv fn draw_wash(g: Stage, night: f32, mut v: ui.View<RendererMsg>) {
+    let accent = ink_to_ui_color(g.t.palette.accent)
+    let clear = accent.with_alpha(0.0)
+    // Dimmed here and not in the picture: a gradient is dithered, eight dark bits show their steps.
+    v.rect("night", ui.Box { h: .Fill, style: ramp(mut v, ink_to_ui_color(NIGHT).with_alpha(night), ink_to_ui_color(NIGHT).with_alpha(night + 0.005), true) })
+    v.rect("wash", ui.Box { h: .Fill, style: ramp(mut v, accent.with_alpha(0.05), clear, false) })
+    v.rect("fall", ui.Box { h: .Fill, style: ramp(mut v, accent.with_alpha(0.045), clear, true) })
+}
+
+/// A blurred cover arrives a few pixels wide; blurred again, it is the trace `draw_wash` dims.
+pub fn calm_art(art: Picture) -> Picture { Picture { w: art.w, h: art.h, rgba: preblur_rgba(art.rgba.clone(), art.w.to_u64(), art.h.to_u64(), 8) } }
+
+/// The most light that may stay behind grey words for them to keep 4.5 to 1 over the ground's own.
+priv const WORD_LIGHT: f32 = 0.09
+/// How dark the extra shade beside the text gets at most.
+priv const SHELF: f32 = 0.9
+priv const RISE: f32 = 0.96
+
+/// How much of the art's light the shades of every page let through: `x` counts from the text's
+/// side of the screen and `y` from the top, both from 0 to 1.
+priv fn side_light(x: f32) -> f32 { (1.0 - 0.8 * std.f32.max(0.0, 1.0 - x / 0.46)) * (1.0 - 0.8 * std.f32.max(0.0, 1.0 - x / 0.66)) }
+
+priv fn foot_light(y: f32) -> f32 { (1.0 - 0.86 * std.f32.max(0.0, (y - 0.6) / 0.4)) * (1.0 - 0.86 * std.f32.max(0.0, (y - 0.38) / 0.62)) }
+
+priv fn extra_shade(light: f32, most: f32) -> f32 { std.f32.clamp((1.0 - WORD_LIGHT / std.f32.max(0.001, light)) / most, 0.0, 1.0) }
+
+/// How much more shade the words need, 0 to 1: at the left, at the right, along the top and behind
+/// the list's name. The brightest spot behind them decides; dark art gets no more than it always has.
+pub fn glare_of(mist: Picture) -> [f32; 4] {
+    // The art's own light for each value of the dimmed mist.
+    let linear: Vec<f32> = [ui.Color.srgb(std.f32.min(255.0, v.to_f32() / MIST_LIGHT).to_u8(), 0, 0, 1.0).r for v in 0..256u64]
+    let most = [0.0f32, 0.0, 0.0, 0.0]
+    for i in 0..mist.rgba.len() / 4 {
+        let x = (i % mist.w.to_u64()).to_f32() / mist.w.to_f32()
+        let y = (i / mist.w.to_u64()).to_f32() / mist.h.to_f32()
+        let light = 0.2126 * linear[mist.rgba[i * 4].to_u64()] + 0.7152 * linear[mist.rgba[i * 4 + 1].to_u64()] + 0.0722 * linear[mist.rgba[i * 4 + 2].to_u64()]
+        if x < 0.47 && y > 0.12 && y < 0.94 { most[0] = std.f32.max(most[0], light * side_light(x) * foot_light(y)) }
+        if x > 0.63 && y > 0.1 && y < 0.63 { most[1] = std.f32.max(most[1], light * side_light(1.0 - x) * foot_light(y)) }
+        if y < 0.08 && (x < 0.12 || x > 0.92) { most[2] = std.f32.max(most[2], light) }
+        if x < 0.32 && y > 0.56 && y < 0.72 { most[3] = std.f32.max(most[3], light * foot_light(y)) }
+    }
+    [extra_shade(most[0], SHELF), extra_shade(most[1], SHELF), std.f32.clamp(most[2] * 4.33 - 1.0, 0.0, 1.0), extra_shade(most[3], RISE)]
+}
+
+/// Darkness only where text sits: one side as far as the text reaches, the foot, and a band at the top edge.
+priv fn draw_veils(g: Stage, side: AuraSide, reach: f32, mut v: ui.View<RendererMsg>) {
+    let ground = ink_to_ui_color(g.t.palette.surface)
+    let clear = ground.with_alpha(0.0)
+    let right = side == .Right
+    let dark = ground.with_alpha(0.8)
+    let flank = if right { ramp(mut v, clear, dark, false) } else { ramp(mut v, dark, clear, false) }
+    let foot = ramp(mut v, clear, ground.with_alpha(0.86), true)
+    let wide = g.w * (if g.w < 1200.0 { 1.4 } else { 1.0 })
+    // Two linear ramps multiply into the soft shoulder that one ramp cannot give in linear light.
+    for (key, share, low) in [("a", 0.46f32, 0.4f32), ("b", 0.66, 0.62)] {
+        v.row("flank-$key", ui.Box { h: .Fill, justify: if right { .End } else { .Start } }) { v => v.rect("veil", ui.Box { w: .Fixed(std.f32.min(g.w, wide * share)), h: .Fill, style: flank }) }
+        v.col("foot-$key", ui.Box { h: .Fill, justify: .End }) { v => v.rect("veil", ui.Box { h: .Fixed(g.h * low), style: foot }) }
+    }
+    let glare = g.glare[if right { 1 } else { 0 }]
+    if glare > 0.0 {
+        let shade = ground.with_alpha(SHELF * glare)
+        let full = ramp(mut v, shade, shade, false)
+        let fade = if right { ramp(mut v, clear, shade, false) } else { ramp(mut v, shade, clear, false) }
+        v.row("shelf", ui.Box { h: .Fill, justify: if right { .End } else { .Start } }) { v =>
+            if right { v.rect("fade", ui.Box { w: .Fixed(std.f32.round(g.w * 0.3)), h: .Fill, style: fade }) }
+            v.rect("full", ui.Box { w: .Fixed(std.f32.round(reach)), h: .Fill, style: full })
+            if !right { v.rect("fade", ui.Box { w: .Fixed(std.f32.round(g.w * 0.3)), h: .Fill, style: fade }) }
+        }
+    }
+    v.rect("brow", ui.Box { h: .Fixed(170.0 * g.u), style: ramp(mut v, ground.with_alpha(0.62 + 0.32 * g.glare[2]), clear, true) })
+    if g.glare[2] > 0.0 { v.rect("band", ui.Box { h: .Fixed(260.0 * g.u), style: ramp(mut v, ground.with_alpha(0.96 * g.glare[2]), clear, true) }) }
+}
+
+/// Bright art behind the list's name: a band across the whole window, solid from `top` down.
+priv fn draw_rise(g: Stage, top: f32, mut v: ui.View<RendererMsg>) {
+    if g.glare[3] <= 0.0 { return }
+    let dark = ink_to_ui_color(g.t.palette.surface).with_alpha(RISE * g.glare[3])
+    let solid = v.style(ui.Style { bg: .Some(dark) })
+    v.col("rise", ui.Box { h: .Fill, justify: .End }) { v =>
+        v.rect("fade", ui.Box { h: .Fixed(260.0 * g.u), style: ramp(mut v, dark.with_alpha(0.0), dark, true) })
+        v.rect("under", ui.Box { h: .Fixed(g.h - top), style: solid })
+    }
+}
+
+priv fn strip_height(g: Stage) -> f32 { (BIG_H * g.c + 2.0 * STRIP_PAD) * g.u }
+
+priv fn strip_place(g: Stage, top: f32) -> ui.Rect { ui.Rect.new(EDGE_X * g.u, top, g.w - 2.0 * EDGE_X * g.u, strip_height(g)) }
+
+/// One row of covers on glass. Moving slides the row under a ring that is already in place.
+priv fn draw_shelf(s: RendererState, g: Stage, cards: Vec<playcaddy.model.GameSummary>, base: u64, count: u64, index: u64, focused: bool, top: f32, mut v: ui.View<RendererMsg>) {
+    let u = g.u
+    let home = s.chrome.aura.base == .Home
+    let slots = aura_slots(playcaddy.theme_engine.Viewport { width: g.w, height: g.h }, g.c)
+    let first = strip_first(index, count, slots)
+    let slide = v.style(ui.Style { animate: g.motion })
+    glass(mut v, g, "strip", strip_place(g, top), g.t.radii.panel * 1.5) { v =>
+        v.row("row", ui.Box { h: .Fill, align: .Center, gap: COVER_GAP * u, pad: ui.Insets { left: STRIP_PAD * u, top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
+            for i in first..std.num.min(count, first + slots + 2) {
+                if i < base { continue }
+                let .Some(game) = cards.get_view(i - base) else { continue }
+                let on = focused && i == index
+                let h = (if on { BIG_H } else { SMALL_H }) * g.c * u
+                let w = h * 0.75
+                v.stack("cover-${game.id}", ui.Box { w: .Fixed(w), h: .Fixed(h), style: slide }) { v =>
+                    v.describe_label(game.name)
+                    if home { v.on_click(.Aura(.Card(i))) } else { v.on_click(if on { .Aura(.Press(.A)) } else { .SelectGame(game.id) }) }
+                    if !home { v.on_right_click(.Context(game.id)) }
+                    if on { focus_ring(mut v, g, w, h, g.t.radii.cover, true) }
+                    cover_face(s, g, game, w, h, mut v)
+                }
+                if g.motion { v.spring_size() }
+            }
+        }
+        // More games follow: the last cover melts away instead of being cut.
+        if first + slots < count {
+            let ground = ink_to_ui_color(g.t.palette.surface)
+            let melt = ramp(mut v, ground.with_alpha(0.0), ground.with_alpha(0.98), false)
+            v.row("melt", ui.Box { h: .Fill, justify: .End }) { v => v.rect("veil", ui.Box { w: .Fixed(170.0 * u), h: .Fill, style: melt }) }
+        }
+    }
+}
+
+priv fn cover_face(s: RendererState, g: Stage, game: playcaddy.model.GameSummary, w: f32, h: f32, mut v: ui.View<RendererMsg>) {
+    let p = g.t.palette
+    let face = v.style(ui.Style { radius: g.t.radii.cover, gradient: .Some(ui.Gradient { from: tone(p.surface_raised, ink_to_ui_color(p.accent), 0.16), to: ink_to_ui_color(p.surface), vertical: true }), clip_children: true })
+    let edge = v.style(ui.Style { radius: g.t.radii.cover, border_w: 2.0, border: .Some(ui.Color.srgb(255, 255, 255, 0.08)), hover_border: .Some(ink_to_ui_color(p.text)), inherit_hover: true })
+    v.stack("face", ui.Box { h: .Fill, style: face }) { v =>
+        if s.picture(aura_cover(s.last_viewport, g.c), game.id) is .Some(art) { v.image("art", ui.Size { w, h }, art) }
+        else { blank_poster(g.t, game, w, h, mut v, 40.0) }
+        v.rect("edge", ui.Box { h: .Fill, style: edge })
+    }
+}
+
+/// A game with a cover but no wide art shows that cover large, sharp and whole in the free space
+/// between `x0` and `x1`, unless it would have to be squeezed in.
+priv fn draw_sleeve(s: RendererState, g: Stage, game: playcaddy.model.GameSummary, x0: f32, x1: f32, y: f32, room: f32, mut v: ui.View<RendererMsg>) {
+    let h = std.f32.min(room, std.f32.min(800.0 * g.u, (x1 - x0 - 90.0 * g.u) / 0.75))
+    if !s.cover_alone(game) || h < 480.0 * g.u { return }
+    let .Some(art) = s.picture(sleeve_art(s.last_viewport), game.id) else { return }
+    let w = std.f32.round(h * 0.75)
+    let radius = g.t.radii.cover * 1.5
+    let face = v.style(ui.Style { radius, clip_children: true, shadow_blur: 90.0 * g.u, shadow_dy: 26.0 * g.u, shadow_alpha: 0.6, fade_enter: g.motion })
+    let edge = v.style(ui.Style { radius, border_w: 1.5, border: .Some(ui.Color.srgb(255, 255, 255, 0.12)) })
+    at(mut v, "sleeve-${game.id}", std.f32.round((x0 + x1 - w) * 0.5), std.f32.round(y + (room - h) * 0.5)) { v =>
+        v.stack("face", ui.Box { w: .Fixed(w), h: .Fixed(h), style: face }) { v =>
+            v.image("art", ui.Size { w, h }, art)
+            v.rect("edge", ui.Box { h: .Fill, style: edge })
+        }
+    }
+}
+
+/// How long this game was played, for a place that says what the figure is.
+pub fn RendererState.time_of(s: RendererState, g: playcaddy.model.GameSummary) -> str { play_time(g, if s.metadata.game_id == g.id { s.metadata.awards_unlocked } else { 0 }) }
+
+/// The same for a place without a label.
+pub fn RendererState.time_alone(s: RendererState, g: playcaddy.model.GameSummary) -> str {
+    let time = s.time_of(g)
+    if time == "Sin registrar" { "Tiempo sin registrar" } else { time }
+}
+
+/// A cover on file and no wide art.
+pub fn RendererState.cover_alone(s: RendererState, g: playcaddy.model.GameSummary) -> bool { !g.cover_path.is_empty() && (s.game_backdrops.lookup(g.id) ?? "").is_empty() }
+
+pub fn sleeve_art(vp: playcaddy.theme_engine.Viewport) -> ArtSize { if aura_unit(vp) > 0.6 { .Sleeve } else { .Tall } }
+
+/// Which decode of a cover this screen shows: there are no mip levels, so size matters.
+pub fn aura_cover(vp: playcaddy.theme_engine.Viewport, covers: f32) -> ArtSize { if BIG_H * covers * aura_unit(vp) > 344.0 { .Tall } else { .Poster } }
+
+priv fn draw_aura(s: RendererState, theme: playcaddy.theme_engine.ResolvedTheme, mut v: ui.View<RendererMsg>) {
+    let a = s.chrome.aura
+    let vp = playcaddy.theme_engine.Viewport { width: v.width(), height: v.height() }
+    let u = aura_unit(vp)
+    let game = s.games.get_view(s.nav.selected_index)
+    let tint = if game is .Some(g) { a.tints.lookup(g.id) ?? focus_ink(theme.palette.accent) } else { focus_ink(theme.palette.accent) }
+    let t = aura_theme(theme, tint, u, a.zoom)
+    let look = make_look(t, mut v)
+    let g = Stage { look, u, c: a.prefs.covers, w: vp.width, h: vp.height, mist: if plain_ground(theme) || s.games.is_empty() { ui.ImageId.none() } else { s.art.mist }, glare: if s.games.is_empty() { [0.0, 0.0, 0.0, 0.0] } else { s.art.glare }, motion: t.effects.motion, t }
+    v.stack("aura", ui.Box { h: .Fill }) { v =>
+        draw_art(s, g, mut v)
+        match a.base {
+            .Strip => draw_strip(s, g, mut v),
+            .Home => draw_aura_home(s, g, mut v),
+            .Detail => draw_aura_detail(s, g, mut v),
+        }
+        draw_header(g, a, mut v)
+        // An open layer takes every click: nothing behind it reacts.
+        let cover = v.style(ui.Style { overlay: a.panel.is_some() || a.layer == .Presets, blocks_input: true })
+        v.stack("layer", ui.Box { h: .Fill, style: cover }) { v =>
+            if a.panel is .Some(panel) { draw_panel(g, panel, a.layer, mut v) }
+            else if a.layer == .Presets { draw_presets(s, g, g.h - (FOOTER + 72.0) * u, mut v) }
+            draw_prompts(g, a, game is .Some(x) && s.playing_game_id == .Some(x.id), mut v)
+        }
+    }
+}
+
+priv fn draw_strip(s: RendererState, g: Stage, mut v: ui.View<RendererMsg>) {
+    let u = g.u
+    let a = s.chrome.aura
+    draw_veils(g, .Right, (EDGE_X + 8.0) * u + std.f32.min(g.w * 0.4, 860.0 * u), mut v)
+    let open = a.layer == .Presets
+    let bar: f32 = if open { 84.0 * u } else { 0.0 }
+    let lift = if g.motion { v.spring("lift", bar, motion.SETTLE) } else { bar }
+    let top = g.h - FOOTER * u - strip_height(g) - lift
+    let caption = top - g.t.fonts.size * 2.1
+    draw_rise(g, caption - 12.0 * u, mut v)
+    if a.prefs.place {
+        let name = tracked(if a.preset is .Some(i) && s.chrome.presets.get_view(i) is .Some(row) { row.label.clone() } else { "Selección" })
+        let font = type_font(g.t, 0.86, FACE_STRONG)
+        let place = if s.games.is_empty() { "" } else { "${grouped(s.nav.selected_index + 1)} / ${grouped(s.games.len())}" }
+        at(mut v, "caption", (EDGE_X + 8.0) * u, caption) { v =>
+            v.row("line", ui.Box { gap: 16.0 * u, align: .Center }) { v =>
+                v.text("name", name, ink_text(mut v, ink_to_ui_color(g.t.palette.text), font))
+                if !place.is_empty() { v.text("place", place, g.look.body) }
+            }
+        }
+    }
+    if s.games.is_empty() { draw_nothing(g, top, mut v) }
+    else { draw_shelf(s, g, s.games, 0, s.games.len(), s.nav.selected_index, !open, top, mut v) }
+    let .Some(game) = s.games.get_view(s.nav.selected_index) else { return }
+    if a.prefs.facts { draw_pills(s, g, game, caption, mut v) }
+    draw_title(s, g, game, caption - 46.0 * u, mut v)
+}
+
+priv fn draw_nothing(g: Stage, top: f32, mut v: ui.View<RendererMsg>) {
+    glass(mut v, g, "strip", strip_place(g, top), g.t.radii.panel * 1.5) { v =>
+        v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 22.0 * g.u }) { v =>
+            v.text("title", "Ningún juego coincide", g.look.title)
+            aura_button(mut v, g, "all", "", "Ver toda la biblioteca", true, false, .Aura(.Preset(0)))
+        }
+    }
+}
+
+/// A rounded control sized for a thumb: solid when it is the main one.
+priv fn aura_button(mut v: ui.View<RendererMsg>, g: Stage, key: str, glyph: str, label: str, loud: bool, focused: bool, move msg: RendererMsg) {
+    let p = g.t.palette
+    let font = type_font(g.t, 1.0, FACE_STRONG)
+    let h = std.f32.round(g.t.fonts.size * 2.5)
+    let radius = g.t.radii.control
+    let ink = ink_to_ui_color(if loud { p.accent_text } else { p.text })
+    let text = ink_text(mut v, ink, font)
+    let mark = ink_text(mut v, ink, type_font(g.t, 1.05, if glyph == SYMBOL_CUP { FACE_SYMBOL } else { FACE_ICONS }))
+    let rest = ink_to_ui_color(if loud { p.accent } else { p.surface_raised })
+    let fill = v.style(ui.Style { radius, bg: .Some(rest), hover_bg: .Some(ui.Color.over_srgb(rest, ui.Color.srgb(255, 255, 255, 1.0), 0.14)), pressed_opacity: .Some(0.8) })
+    let words = if label.is_empty() { 0.0 } else { std.f32.ceil(v.measure_text(label, font)) }
+    let icon = if glyph.is_empty() { 0.0 } else { std.f32.ceil(g.t.fonts.size * 1.2) }
+    let gap = if words > 0.0 && icon > 0.0 { g.t.fonts.size * 0.55 } else { 0.0 }
+    let w = if words == 0.0 { h } else { words + icon + gap + g.t.fonts.size * 2.4 }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+        if focused { focus_ring(mut v, g, w, h, radius, false) }
+        v.row("fill", ui.Box { h: .Fill, align: .Center, justify: .Center, gap, style: fill }) { v =>
+            v.on_click(move msg)
+            if icon > 0.0 { v.text("glyph", glyph, mark) }
+            if words > 0.0 { v.text("label", label, text) }
+        }
+    }
+}
+
+/// Three quiet facts at the left edge, each on its own glass.
+priv fn draw_pills(s: RendererState, g: Stage, game: playcaddy.model.GameSummary, floor: f32, mut v: ui.View<RendererMsg>) {
+    let p = g.t.palette
+    let font = type_font(g.t, 1.0, FACE_STRONG)
+    let h = std.f32.round(g.t.fonts.size * 2.35)
+    let ready = s.metadata.game_id == game.id
+    let facts: Vec<(str, str, str, ui.Color, Option<AuraMsg>)> = []
+    if game.is_favorite { facts.push(("favorite", ICON_STAR_FILLED, "Favorito", ink_to_ui_color(p.favorite), .None)) }
+    if ready && !s.metadata.awards.is_empty() {
+        facts.push(("awards", SYMBOL_CUP, "${s.metadata.awards_unlocked} / ${s.metadata.awards.len()}", ink_to_ui_color(p.accent), .Some(.Awards)))
+    }
+    if game.is_installed { facts.push(("installed", ICON_CHECK, "Instalado", ink_to_ui_color(p.accent), .None)) }
+    if !game.primary_source.is_empty() { facts.push(("store", "", game.primary_source.clone(), ink_to_ui_color(p.text), .None)) }
+    let y = floor - 46.0 * g.u - facts.len().to_f32() * (h + 14.0 * g.u)
+    for (key, glyph, label, ink, msg) in facts {
+        let icon = if glyph.is_empty() { 0.0 } else { g.t.fonts.size * 1.75 }
+        let w = std.f32.ceil(v.measure_text(label, font)) + 4.0 + icon + h * 0.9
+        let mark = ink_text(mut v, ink, type_font(g.t, 1.0, if glyph == SYMBOL_CUP { FACE_SYMBOL } else { FACE_ICONS }))
+        let hot = v.style(ui.Style { radius: h * 0.5, hover_bg: .Some(ink_to_ui_color(p.surface_raised)) })
+        glass(mut v, g, "pill-$key", ui.Rect.new(EDGE_X * g.u, y, w, h), h * 0.5) { v =>
+            v.row("fact", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(h * 0.45, 0.0), style: if msg.is_some() { hot } else { ui.StyleId.none() } }) { v =>
+                if msg is .Some(m) { v.on_click(.Aura(m)) }
+                if icon > 0.0 { v.row("mark", ui.Box { w: .Fixed(icon) }) { v => v.text("glyph", glyph, mark) } }
+                v.text("label", label, g.look.strong)
+            }
+        }
+        y += h + 14.0 * g.u
+    }
+}
+
+priv fn draw_title(s: RendererState, g: Stage, game: playcaddy.model.GameSummary, floor: f32, mut v: ui.View<RendererMsg>) {
+    let u = g.u
+    let max_w = if s.artless(game) { std.f32.min(g.w * 0.66, 1640.0 * u) } else { std.f32.min(g.w * 0.4, 860.0 * u) }
+    let ready = s.metadata.game_id == game.id
+    let mark = if s.artless(game) { floor * 0.62 } else { std.f32.min(320.0 * u, floor * 0.42) }
+    v.row("title", ui.Box { h: .Fixed(floor), justify: .End, pad: ui.Insets { left: 0.0, top: 104.0 * u, right: (EDGE_X + 8.0) * u, bottom: 0.0 } }) { v =>
+        v.col("copy", ui.Box { w: .Fixed(max_w), h: .Fill, align: .End, justify: .End, gap: 22.0 * u }) { v =>
+            draw_eyebrow(s, g, game.id, max_w, mut v)
+            draw_mark(s, g, game, max_w, mark, .Right, mut v)
+            v.col("time", ui.Box { align: .End, gap: 4.0 * u }) { v =>
+                let big = ink_text(mut v, ink_to_ui_color(g.t.palette.text), type_font(g.t, 1.35, FACE_STRONG))
+                v.text("played", s.time_alone(game), big)
+                let last = if ready { s.metadata.last_played.clone() } else { "" }
+                v.row("last", ui.Box { h: .Fixed(g.t.fonts.size * 1.5), justify: .End }) { v => if !last.is_empty() { v.text("text", played_label(last), g.look.muted) } }
+            }
+        }
+    }
+}
+
+/// The game's logo, or its name in the serif: whole words, three lines at most. The name is all
+/// the art there is for some games, and then it is set as large as the screen allows.
+priv fn draw_mark(s: RendererState, g: Stage, game: playcaddy.model.GameSummary, max_w: f32, max_h: f32, side: AuraSide, mut v: ui.View<RendererMsg>) {
+    if s.art.logo_for(game.id).is_some() { return draw_logo(s, g.t, game, max_w, max_h, mut v) }
+    // Until the logo is looked up, a name would flash before it.
+    if s.art.logo_game != game.id && s.game_logos.contains(game.id) { return }
+    let size_pt = name_size(mut v, game.name, std.f32.min(POSTER_TYPE, (if s.artless(game) { 170.0 } else { 104.0 }) * g.u), max_w, max_h)
+    let font = ui.Font { size_pt, face: FACE_SERIF }
+    let lines = wrap_lines(mut v, game.name, font, max_w)
+    let name = v.style(ui.Style { color: .Some(ui.Color.srgb(255, 243, 212, 1.0)), font })
+    v.col("name", ui.Box { align: if side == .Right { .End } else { .Start } }) { v => for i in 0..lines.len() { v.text("line-$i", lines[i], name) } }
+}
+
+/// Year and maker, as every screen shows them.
+priv fn draw_eyebrow(s: RendererState, g: Stage, id: i64, width: f32, mut v: ui.View<RendererMsg>) {
+    let font = type_font(g.t, 0.84, FACE_STRONG)
+    let bits: Vec<str> = if s.metadata.game_id == id { [s.metadata.year.clone(), s.metadata.developers.clone()] } else { [] }
+    bits.retain { bit => !bit.is_empty() }
+    let text = tracked(std.text.join(bits, "    /    "))
+    let w = std.f32.min(width, std.f32.ceil(v.measure_text(text, font)) + 5.0)
+    v.row("eyebrow", ui.Box { w: .Fixed(w), h: .Fixed(g.t.fonts.size * 1.4), align: .Center }) { v => boxed(mut v, "text", text, w, font, ink_text(mut v, ink_to_ui_color(g.t.palette.text), font)) }
+}
+
+/// Text on one line in a box of its own. A line that hugs inside a hugging parent loses its end.
+priv fn boxed(mut v: ui.View<RendererMsg>, key: str, text: str, width: f32, font: ui.Font, style: ui.StyleId) {
+    v.text_box(key, one_line(mut v, text, font, width - 4.0), .Fixed(width), .Hug, style)
+}
+
+/// First chip shown: the cursor is always in sight, and the row moves no more than it has to.
+pub fn chips_first(widths: Vec<f32>, cursor: u64, gap: f32, room: f32) -> u64 {
+    let first: u64 = 0
+    loop {
+        let used: f32 = 0.0
+        for i in first..std.num.min(cursor + 1, widths.len()) { used += widths[i] + gap }
+        if used - gap <= room || first >= cursor { return first }
+        first += 1
+    }
+}
+
+priv fn draw_presets(s: RendererState, g: Stage, top: f32, mut v: ui.View<RendererMsg>) {
+    let p = g.t.palette
+    let h = std.f32.max(64.0 * g.u, g.t.fonts.size * 2.3)
+    let presets = s.chrome.presets
+    let icons = [ICON_LIBRARY, ICON_INSTALLED, ICON_STAR, ICON_CLOCK]
+    let font = type_font(g.t, 0.92, FACE_STRONG)
+    let small = type_font(g.t, 0.8, ui.FACE_USER)
+    let mark = std.f32.ceil(g.t.fonts.size * 1.1)
+    let gap = 6.0 * g.u
+    let pad = 15.0 * g.u
+    let inner = 10.0 * g.u
+    let words: Vec<(str, str)> = []
+    let widths: Vec<f32> = []
+    for i in 0..presets.len() {
+        if presets[i].label == "Ocultos" { continue }
+        let label = if i == 3 { "Recientes" } else { presets[i].label.clone() }
+        let count = grouped(presets[i].count)
+        let icon = if i < icons.len() { mark + 8.0 * g.u } else { 0.0 }
+        widths.push(std.f32.ceil(v.measure_text(label, font)) + std.f32.ceil(v.measure_text(count, small)) + icon + 8.0 * g.u + 2.0 * pad + 6.0)
+        words.push((label, count))
+    }
+    let cursor = s.chrome.aura.cursor
+    let room = g.w - 2.0 * EDGE_X * g.u - 2.0 * inner
+    let all: f32 = 0.0
+    for w in widths { all += w + gap }
+    // A row that does not fit keeps a place at each end for the arrow that says it goes on.
+    let arrow = if all > room { mark + gap } else { 0.0 }
+    let first = chips_first(widths, cursor, gap, room - 2.0 * arrow)
+    let hint = ink_text(mut v, ink_to_ui_color(p.text), type_font(g.t, 0.8, FACE_ICONS))
+    glass(mut v, g, "presets", ui.Rect.new(EDGE_X * g.u, top - (h - 64.0 * g.u), room + 2.0 * inner, h), h * 0.5) { v =>
+        v.row("row", ui.Box { h: .Fill, align: .Center, gap, pad: ui.Insets.xy(inner, 0.0) }) { v =>
+            let used: f32 = 0.0
+            let next = first
+            if arrow > 0.0 { v.row("before", ui.Box { w: .Fixed(mark), justify: .Center }) { v => if first > 0 { v.text("arrow", "\u{E76B}", hint) } } }
+            for i in first..words.len() {
+                // Whole chips only; the rest come into view as the cursor moves on.
+                if used + widths[i] > room - 2.0 * arrow { break }
+                next = i + 1
+                used += widths[i] + gap
+                let on = cursor == i
+                let here = s.chrome.aura.preset == .Some(i)
+                let rest = if on { p.accent } else { p.surface_raised }
+                let fill = v.style(ui.Style { radius: h * 0.36, bg: if on || here { .Some(ink_to_ui_color(rest)) } else { .None }, hover_bg: .Some(ink_to_ui_color(rest)) })
+                let ink = ink_to_ui_color(if on { p.accent_text } else { p.text })
+                v.row("preset-$i", ui.Box { w: .Fixed(widths[i]), h: .Fixed(h * 0.74), align: .Center, justify: .Center, gap: 8.0 * g.u, style: fill }) { v =>
+                    v.on_click(.Aura(.Preset(i)))
+                    v.describe_label(words[i].0)
+                    if i < icons.len() { v.text("icon", icons[i], ink_text(mut v, ink, type_font(g.t, 0.92, FACE_ICONS))) }
+                    v.text("label", words[i].0, ink_text(mut v, ink, font))
+                    v.text("count", words[i].1, ink_text(mut v, if on { ink } else { ink_to_ui_color(p.text_muted) }, small))
+                }
+            }
+            if next < words.len() {
+                v.spacer("push", .Fill, .Fixed(1.0))
+                v.row("after", ui.Box { w: .Fixed(mark), justify: .Center }) { v => v.text("arrow", "\u{E76C}", hint) }
+            }
+        }
+    }
+}
+
+test "every filter chip can be reached, however many stores there are" {
+    let widths = Vec.filled<f32>(15, 100.0)
+    for cursor in 0..15u64 {
+        let first = chips_first(widths, cursor, 10.0, 640.0)
+        assert first <= cursor && (cursor - first + 1).to_f32() * 110.0 - 10.0 <= 640.0
+    }
+    assert chips_first(widths, 0, 10.0, 640.0) == 0 && chips_first(widths, 14, 10.0, 2000.0) == 0
+    assert chips_first(widths, 14, 10.0, 20.0) == 14
+}
+
+test "words read over the brightest spot of any art, and dark art gets no more shade" {
+    let calm = Picture { w: 48, h: 27, rgba: Vec.filled<u8>(48 * 27 * 4, 25) }
+    assert glare_of(calm) == [0.0f32, 0.0, 0.0, 0.0]
+    // Dark everywhere but for one white cloud behind the text at the left: no average would notice it.
+    for y in 8..11u64 { for x in 17..21u64 { for c in 0..3u64 { calm.rgba[(y * 48 + x) * 4 + c] = 107 } } }
+    let seen = glare_of(calm)
+    assert seen[0] > 0.8 && seen[1] == 0.0 && seen[2] == 0.0
+    for level in [90u8, 130, 170, 210, 235, 255] {
+        let glare = glare_of(Picture { w: 48, h: 27, rgba: Vec.filled<u8>(48 * 27 * 4, (level.to_f32() * MIST_LIGHT).to_u8()) })
+        let light = light_of(playcaddy.theme_engine.Ink { r: level, g: level, b: level, a: 255 }).to_f32()
+        for (x, y) in [(0.03f32, 0.4f32), (0.2, 0.3), (0.3, 0.5), (0.46, 0.35), (0.46, 0.7), (0.1, 0.9)] {
+            let left = light * side_light(x) * foot_light(y) * (1.0 - SHELF * glare[0]) + light_of(NIGHT).to_f32()
+            assert (light_of(QUIET).to_f32() + 0.05) / (left + 0.05) >= 4.5
+        }
+        // The clock and the brand sit within 75 units of the top, behind the brow and the band.
+        let top = light * (1.0 - (0.62 + 0.32 * glare[2]) * (1.0 - 75.0 / 170.0)) * (1.0 - 0.96 * glare[2] * (1.0 - 75.0 / 260.0)) + light_of(NIGHT).to_f32()
+        assert (light_of(PAPER).to_f32() + 0.05) / (top + 0.05) >= 4.5
+    }
+    // A game without art, and a blurred cover, have no brightness of their own.
+    assert mist_of(Picture { w: 2560, h: 1440, rgba: [] }, 2560).rgba.is_empty() && mist_of(calm, 9999).rgba.is_empty() && glare_of(mist_of(calm, 9999))[0] == 0.0
+}
+
+test "words read on the light of any cover, and a dark cover keeps its colours" {
+    for level in [255u8, 200, 150, 110, 90, 40] {
+        let night = trace_night(Picture { w: 4, h: 4, rgba: Vec.filled<u8>(64, level) }, 2560).to_f64()
+        let ground = light_of(playcaddy.theme_engine.Ink { r: level, g: level, b: level, a: 255 }) * (1.0 - night) + light_of(NIGHT) * night
+        assert (light_of(QUIET) + 0.05) / (ground + 0.05) >= 4.5
+        assert if level == 40 { night < 0.31 } else { night > 0.3 }
+    }
+    // Small art is still art, and is not laid under night.
+    let strip = Picture { w: 81, h: 20, rgba: Vec.filled<u8>(81 * 20 * 4, 250) }
+    assert mist_of(strip, 1280).w == 96 && glare_of(mist_of(strip, 1280))[0] > 0.9
+    assert !only_a_trace(Picture { w: 460, h: 193, rgba: [1] }, 3440) && only_a_trace(Picture { w: 143, h: 60, rgba: [1] }, 3440)
+}
+
+test "every focus colour stands out on glass, and text reads on it and beside it" {
+    for raw in [(255u8, 0u8, 0u8), (0, 0, 255), (20, 10, 30), (0, 0, 0), (255, 255, 0), (250, 250, 250), (90, 0, 140), (0, 90, 60)] {
+        let tint = focus_ink(playcaddy.theme_engine.Ink { r: raw.0, g: raw.1, b: raw.2, a: 255 })
+        let theme = playcaddy.theme_engine.resolve_theme(playcaddy.theme_engine.builtin_theme(.Fullscreen)?, playcaddy.theme_engine.TokenSet.new(), playcaddy.theme_engine.DisplayConstraints {})
+        let p = aura_theme(theme, tint, 1.0, 1.0).palette
+        let worst = brightest_glass(p.surface)
+        assert p.accent.contrast(p.accent_text) >= 4.5 && p.accent.contrast(worst) >= 3.0
+        assert p.text.contrast(worst) >= 4.5 && p.text_muted.contrast(worst) >= 4.5
+        assert p.text_muted.contrast(p.surface_raised) >= 4.5
+    }
+}
+
+test "the colour comes from the vivid part of the cover, not from its mud or its white" {
+    let pixels: Vec<u8> = []
+    for i in 0..4000u64 {
+        for c in if i % 5 == 0 { [220u8, 40, 30, 255] } else if i % 2 == 0 { [70u8, 66, 60, 255] } else { [240u8, 240, 240, 255] } { pixels.push(c) }
+    }
+    let tint = cover_tint(pixels)
+    assert tint.r > 200 && tint.g < 170 && tint.b < 170
+    let grey = cover_tint(Vec.filled<u8>(4000, 120))
+    assert grey.r > 180 && grey.b > 140
+    assert cover_tint([]).contrast(NIGHT) >= 4.5
+}
+
+test "the strip keeps the previous game in sight and leaves no hole at the end" {
+    assert strip_first(0, 100, 9) == 0 && strip_first(1, 100, 9) == 0 && strip_first(5, 100, 9) == 4
+    assert strip_first(99, 100, 9) == 91 && strip_first(2, 3, 9) == 0 && strip_first(0, 0, 9) == 0
+    for (w, h) in [(860.0f32, 620.0f32), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0), (3440.0, 1440.0)] {
+        let vp = playcaddy.theme_engine.Viewport { width: w, height: h }
+        for selected in [0u64, 1, 50, 98, 99] {
+            let (from, to) = strip_range(vp, 1.0, selected, 100)
+            assert from <= selected && selected < to && to <= 100
+            assert selected - strip_first(selected, 100, aura_slots(vp, 1.0)) < aura_slots(vp, 1.0)
+        }
+        // The covers that count as whole really fit inside the pane.
+        let u = aura_unit(vp)
+        let used = BIG_H * 0.75 * u + (aura_slots(vp, 1.0) - 1).to_f32() * (SMALL_H * 0.75 + COVER_GAP) * u
+        assert used <= w - 2.0 * (EDGE_X + STRIP_PAD) * u + 0.5
+    }
+}

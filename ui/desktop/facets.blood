@@ -1,0 +1,451 @@
+/// Every way to narrow the library, as numbers prepared once. A choice then costs one pass over the
+/// games, which also says how many each other value would leave.
+namespace playcaddy.desktop
+
+@derive(Copy, Eq)
+pub enum Facet {
+    Installed, Favorite, Hidden, Store, Platform, Genre, Completion, Year,
+    Source, Developer, Publisher, Category, Tag, Feature, Series, Region, AgeRating,
+    Playtime, LastPlayed, Added, Critic, Community, UserScore, InstallSize,
+}
+
+/// In panel order.
+pub const FACETS: [Facet; 24] = [
+    .Installed, .Favorite, .Hidden, .Store, .Platform, .Genre, .Completion, .Year,
+    .Source, .Developer, .Publisher, .Category, .Tag, .Feature, .Series, .Region, .AgeRating,
+    .Playtime, .LastPlayed, .Added, .Critic, .Community, .UserScore, .InstallSize,
+]
+
+/// The game says nothing here: no store, no genre, no score.
+pub const NOTHING: str = "none"
+/// Starts the key of an entry that joins several spellings of one platform.
+priv const JOINT: str = "="
+
+/// The `game_terms` role behind a facet, or nothing when it is not made of terms.
+pub fn facet_role(facet: Facet) -> str {
+    match facet {
+        .Platform => "platform",
+        .Genre => "genre",
+        .Completion => "completion_status",
+        .Source => "source",
+        .Developer => "developer",
+        .Publisher => "publisher",
+        .Category => "category",
+        .Tag => "tag",
+        .Feature => "feature",
+        .Series => "series",
+        .Region => "region",
+        .AgeRating => "age_rating",
+        _ => "",
+    }
+}
+
+/// A game has one store, one status and one year, so asking for "all" of several only makes sense
+/// for the others. The same fields as in Playnite.
+pub fn facet_takes_all(facet: Facet) -> bool {
+    match facet {
+        .Platform | .Genre | .Developer | .Publisher | .Category | .Tag | .Feature | .Series | .Region | .AgeRating => true,
+        _ => false,
+    }
+}
+
+/// How many numbered bands a facet is cut into; 0 when its values are names.
+pub fn facet_bands(facet: Facet) -> u64 {
+    match facet {
+        .Playtime | .LastPlayed | .Added => 7,
+        .InstallSize => 9,
+        .Critic | .Community | .UserScore => 11,
+        _ => 0,
+    }
+}
+
+/// One chosen value. It outlives the index, so it is told by its key.
+@derive(Eq)
+pub struct FacetPick { pub facet: Facet, pub key: str }
+
+pub struct FacetValue {
+    pub facet: Facet,
+    pub key: str,
+    /// The user's own name for it; bands have none and are worded by the host.
+    pub label: str = "",
+    /// One spelling of a joint entry. Only a preset asks for it; the panel lists the joint one.
+    pub is_part: bool = false,
+}
+
+/// What a game never changes while the program runs.
+pub struct FacetGame {
+    pub id: i64,
+    pub added: str = "",
+    pub release_date: str = "",
+    pub user_score: Option<i64> = .None,
+    pub critic_score: Option<i64> = .None,
+    pub community_score: Option<i64> = .None,
+    pub install_size: Option<i64> = .None,
+}
+
+pub struct FacetTerm { pub id: i64, pub guid: str, pub name: str }
+
+/// Plain rows in; `FacetIndex.build` prepares them away from the window's thread.
+pub struct FacetSource {
+    /// The current moment, as the library writes dates.
+    pub now: str,
+    pub games: Vec<FacetGame> = [],
+    pub terms: Vec<FacetTerm> = [],
+    pub links: Vec<(Facet, Vec<(i64, i64)>)> = [],
+    pub stores: Vec<(i64, str)> = [],
+}
+
+pub struct FacetIndex {
+    pub values: Vec<FacetValue> = [],
+    /// Parallel to `values`: where the facet stands in `FACETS`.
+    priv slots: Vec<u8> = [],
+    priv at: Map<str, u32> = Map.new(),
+    pub games: Vec<FacetGame> = [],
+    priv rows: Map<i64, u64> = Map.new(),
+    /// The values of game `r` are `links[from[r]..from[r + 1]]`.
+    priv from: Vec<u32> = [],
+    priv links: Vec<u32> = [],
+    /// Oldest date still in each of Playnite's first five time bands.
+    priv limits: Vec<str> = [],
+}
+
+// Values that follow the game's live state keep fixed places at the front.
+priv const V_INSTALLED: u32 = 0
+priv const V_MISSING: u32 = 1
+priv const V_FAVORITE: u32 = 2
+priv const V_HIDDEN: u32 = 3
+priv const V_PLAYTIME: u32 = 4
+priv const V_PLAYED: u32 = 11
+priv const S_HIDDEN: u64 = 2
+
+/// Playnite's play time bands: whole hours, and each upper hour belongs to the lower band.
+pub fn playtime_band(seconds: i64) -> u64 {
+    if seconds <= 0 { return 0 }
+    let hours = seconds / 3600
+    if hours < 1 { return 1 }
+    if hours <= 10 { return 2 }
+    if hours <= 100 { return 3 }
+    if hours <= 500 { return 4 }
+    if hours <= 1000 { 5 } else { 6 }
+}
+
+/// Bands of ten; 9 also holds 100, and 10 means no score.
+pub fn score_band(score: Option<i64>) -> u64 {
+    if score is .Some(n) && n >= 0 { std.num.min(9, (n / 10).to_u64()) } else { 10 }
+}
+
+/// Playnite's size bands; the limits are 0.1, 1, 5, 10, 20, 40 and 100 GB.
+pub fn size_band(bytes: Option<i64>) -> u64 {
+    let .Some(n) = bytes else { return 0 }
+    if n <= 0 { return 0 }
+    let mb = 1_048_576i64
+    let band: u64 = 1
+    for limit in [100i64, 1024, 5 * 1024, 10 * 1024, 20 * 1024, 40 * 1024, 100 * 1024] {
+        if n <= limit * mb { return band }
+        band += 1
+    }
+    band
+}
+
+/// The dates where Playnite's bands end, seen from `now`: today, yesterday, 7, 31 and 365 days.
+pub fn time_limits(now: str) -> Vec<str> {
+    let limits: Vec<str> = []
+    if now.len() < 19 { return limits }
+    let .Some(month) = std.time.Month.check(std.num.parse_u8(now[5..7]) ?? 0) else { return limits }
+    let .Some(day) = std.time.Day.check(std.num.parse_u8(now[8..10]) ?? 0) else { return limits }
+    let .Ok(today) = try std.time.date(std.num.parse_i32(now[..4]) ?? 0, month, day) else { return limits }
+    for days in [0i64, 1, 7, 31, 365] {
+        let d = std.time.add_days(today, -days)
+        let date = "${two(d.year.to_i64())}-${two(d.month.to_i64())}-${two(d.day.to_i64())}"
+        limits.push(if days < 2 { move date } else { "$date${now[10..19]}" })
+    }
+    limits
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn time_band(limits: Vec<str>, date: str) -> u64 {
+    if date.is_empty() { return 6 }
+    for i in 0..limits.len() { if date >= limits[i] { return i } }
+    5
+}
+
+priv fn value_key(facet: Facet, key: str) -> str {
+    let slot = FACETS.find_index({ f => f == facet }) ?? 0
+    "$slot:${lower_ascii(key)}"
+}
+
+priv fn FacetIndex.add(mut ix: FacetIndex, move value: FacetValue) -> u32 {
+    let key = value_key(value.facet, value.key)
+    if ix.at.lookup(key) is .Some(known) { return known }
+    let id = ix.values.len().to_u32()
+    ix.at.insert(move key, id)
+    ix.slots.push((FACETS.find_index({ f => f == value.facet }) ?? 0).to_u8())
+    ix.values.push(move value)
+    id
+}
+
+/// The value with this key, whatever case the key is written in.
+pub fn FacetIndex.find(ix: FacetIndex, facet: Facet, key: str) -> Option<u32> { ix.at.lookup(value_key(facet, key)) }
+
+priv fn FacetIndex.game(ix: FacetIndex, id: i64) -> Option<view FacetGame> {
+    let .Some(row) = ix.rows.lookup(id) else { return .None }
+    ix.games.get_view(row)
+}
+
+pub fn FacetIndex.user_score(ix: FacetIndex, id: i64) -> Option<i64> { if ix.game(id) is .Some(g) { g.user_score } else { .None } }
+
+pub fn FacetIndex.community_score(ix: FacetIndex, id: i64) -> Option<i64> { if ix.game(id) is .Some(g) { g.community_score } else { .None } }
+
+/// The later of the day it was added and the day it was last played.
+pub fn FacetIndex.last_seen(ix: FacetIndex, summary: playcaddy.model.GameSummary) -> str {
+    let added = if ix.game(summary.id) is .Some(g) { g.added.clone() } else { "" }
+    if added > summary.last_activity { added } else { summary.last_activity.clone() }
+}
+
+/// Whatever a platform is called without its sorting number ("4. ", "z. ").
+pub fn platform_name(name: str) -> str {
+    let text = name.trim()
+    let dot = text.find(". ") ?? 0
+    if dot == 0 || dot > 2 { return text }
+    let head = text[..dot]
+    if head == "z" || (head.byte(0) >= '0' && head.byte(0) <= '9') { text[dot + 2..].trim() } else { text }
+}
+
+/// Two platforms with the same key are one: the number and the maker's name do not count.
+priv fn platform_key(name: str) -> str {
+    let key = lower_ascii(platform_name(name))
+    for maker in ["sony ", "microsoft ", "nintendo ", "sega "] { key = key.strip_prefix(maker) ?? key.clone() }
+    key
+}
+
+pub fn FacetIndex.build(move source: FacetSource) -> FacetIndex {
+    let ix = FacetIndex { limits: time_limits(source.now) }
+    let _ = ix.add(FacetValue { facet: .Installed, key: "yes" })
+    let _ = ix.add(FacetValue { facet: .Installed, key: "no" })
+    let _ = ix.add(FacetValue { facet: .Favorite, key: "yes" })
+    let _ = ix.add(FacetValue { facet: .Hidden, key: "yes" })
+    for facet in [Facet.Playtime, Facet.LastPlayed, Facet.Added, Facet.Critic, Facet.Community, Facet.UserScore, Facet.InstallSize] {
+        for band in 0..facet_bands(facet) { let _ = ix.add(FacetValue { facet, key: "$band" }) }
+    }
+    let of_game: Vec<Vec<u32>> = Vec.with_capacity(source.games.len())
+    for i in 0..source.games.len() {
+        let g = source.games[i]
+        ix.rows.insert(g.id, i)
+        let year = if g.release_date.len() >= 4 { g.release_date[..4].clone() } else { NOTHING.clone() }
+        let own: Vec<u32> = [ix.add(FacetValue { facet: .Year, key: year.clone(), label: year })]
+        let bands = [(Facet.Added, time_band(ix.limits, g.added)), (Facet.Critic, score_band(g.critic_score)), (Facet.Community, score_band(g.community_score)),
+            (Facet.UserScore, score_band(g.user_score)), (Facet.InstallSize, size_band(g.install_size))]
+        for (facet, band) in bands { if ix.find(facet, "$band") is .Some(value) { own.push(value) } }
+        of_game.push(move own)
+    }
+    let stores: Map<i64, u32> = Map.new()
+    for (game, plugin) in source.stores {
+        if !is_store(plugin) { continue }
+        let value = ix.add(FacetValue { facet: .Store, key: plugin.clone(), label: playcaddy.components.store_banner_label(plugin) })
+        stores.insert(game, value)
+        if ix.rows.lookup(game) is .Some(row) && !of_game[row].contains(value) { of_game[row].push(value) }
+    }
+    let none_store = ix.add(FacetValue { facet: .Store, key: NOTHING.clone() })
+    for i in 0..source.games.len() { if !stores.contains(source.games[i].id) { of_game[i].push(none_store) } }
+    let names: Map<i64, u64> = Map.new()
+    for i in 0..source.terms.len() { names.insert(source.terms[i].id, i) }
+    for (facet, pairs) in source.links { ix.link_terms(facet, pairs, source.terms, names, mut of_game) }
+    for own in of_game {
+        ix.from.push(ix.links.len().to_u32())
+        for value in own { ix.links.push(value) }
+    }
+    ix.from.push(ix.links.len().to_u32())
+    ix.games = std.mem.replace(mut source.games, [])
+    ix
+}
+
+/// Gives every game its values of one kind of term, and "nothing" to those without any.
+priv fn FacetIndex.link_terms(mut ix: FacetIndex, facet: Facet, pairs: Vec<(i64, i64)>, terms: Vec<FacetTerm>, names: Map<i64, u64>, mut of_game: Vec<Vec<u32>>) {
+    let joints = if facet == .Platform { joint_platforms(pairs, terms, names) } else { Map.new() }
+    let known: Map<i64, (u32, Option<u32>)> = Map.new()
+    let has: Vec<bool> = Vec.filled(of_game.len(), false)
+    for (game, id) in pairs {
+        let .Some(row) = ix.rows.lookup(game) else { continue }
+        let .Some(at) = names.lookup(id) else { continue }
+        if !known.contains(id) {
+            let term = terms[at]
+            let joint: Option<u32> = if joints.lookup(platform_key(term.name)) is .Some(label) {
+                .Some(ix.add(FacetValue { facet, key: "$JOINT${platform_key(term.name)}", label }))
+            } else { .None }
+            let key = if term.guid.is_empty() { "$JOINT$id" } else { term.guid.clone() }
+            let label = if facet == .Platform && joint.is_none() { platform_name(term.name) } else { term.name.trim() }
+            known.insert(id, (ix.add(FacetValue { facet, key, label, is_part: joint.is_some() }), joint))
+        }
+        let .Some((value, joint)) = known.lookup(id) else { continue }
+        has[row] = true
+        of_game[row].push(value)
+        if joint is .Some(whole) && !of_game[row].contains(whole) { of_game[row].push(whole) }
+    }
+    let nothing = ix.add(FacetValue { facet, key: NOTHING.clone() })
+    for row in 0..has.len() { if !has[row] { of_game[row].push(nothing) } }
+}
+
+/// Platform keys written in more than one way, with the shortest spelling as the shared name.
+priv fn joint_platforms(pairs: Vec<(i64, i64)>, terms: Vec<FacetTerm>, names: Map<i64, u64>) -> Map<str, str> {
+    let first: Map<str, str> = Map.new()
+    let seen: Set<i64> = Set.new()
+    let joint: Map<str, str> = Map.new()
+    for (_, id) in pairs {
+        if !seen.insert(id) { continue }
+        let .Some(at) = names.lookup(id) else { continue }
+        let name = platform_name(terms[at].name)
+        let key = platform_key(name)
+        if first.lookup(key) is .Some(other) {
+            let short = if name.len() < other.len() { name } else { other }
+            joint.insert(key.clone(), short.clone())
+            first.insert(move key, short)
+        } else { first.insert(move key, move name) }
+    }
+    joint
+}
+
+/// What the panel has chosen, and what is left. Lives in the shell, so every list the shell shows
+/// is narrowed the same way.
+pub struct FacetModel {
+    pub index: FacetIndex = FacetIndex {},
+    pub picks: Vec<FacetPick> = [],
+    /// Every chosen value of one filter must be there, not just one of them.
+    pub all: bool = false,
+    pub order: Option<FacetOrder> = .None,
+    /// Games each value would leave, given the other filters. Parallel to `index.values`.
+    pub counts: Vec<u32> = [],
+    /// Grows with every new count, so what is drawn knows when it is old.
+    pub revision: u64 = 0,
+    priv on: Vec<bool> = [],
+    priv need: Vec<u32> = [],
+}
+
+/// Orders the shared `SortField` does not have.
+@derive(Copy, Eq)
+pub enum FacetOrder { UserScore, CommunityScore, RecentActivity, Installed }
+
+pub fn FacetModel.is_loaded(m: FacetModel) -> bool { !m.index.values.is_empty() }
+
+pub fn FacetModel.has(m: FacetModel, value: u32) -> bool { m.on.get(value.to_u64()) ?? false }
+
+/// Picks the index does not know do nothing, so they are left out here and told by the caller.
+priv fn FacetModel.resolve(mut m: FacetModel) {
+    m.on = Vec.filled(m.index.values.len(), false)
+    m.need = Vec.filled(FACETS.len(), 0)
+    for pick in m.picks {
+        let .Some(value) = m.index.find(pick.facet, pick.key) else { continue }
+        if m.on[value.to_u64()] { continue }
+        m.on[value.to_u64()] = true
+        m.need[m.index.slots[value.to_u64()].to_u64()] += 1
+    }
+}
+
+/// Counts every value over the games at `base` and returns those that pass every filter. `shows_hidden`
+/// means the caller already decided which hidden games belong.
+pub fn FacetModel.tally(mut m: FacetModel, games: [DesktopGame], base: Vec<u64>, shows_hidden: bool) -> Vec<u64> {
+    let kept: Vec<u64> = Vec.with_capacity(base.len())
+    let counts: Vec<u32> = Vec.filled(m.index.values.len(), 0)
+    let seen: Vec<u32> = Vec.filled(FACETS.len(), 0)
+    let active = [slot for slot in 0..FACETS.len() if m.need[slot] > 0 && slot != S_HIDDEN]
+    let strict = [m.all && facet_takes_all(f) for f in FACETS]
+    let only_hidden = m.need[S_HIDDEN] > 0
+    let own: Vec<u32> = []
+    for at in base {
+        let g = games[at].summary
+        own.clear()
+        own.push(if g.is_installed { V_INSTALLED } else { V_MISSING })
+        if g.is_favorite { own.push(V_FAVORITE) }
+        if g.is_hidden { own.push(V_HIDDEN) }
+        own.push(V_PLAYTIME + playtime_band(g.effective_playtime_s).to_u32())
+        own.push(V_PLAYED + time_band(m.index.limits, g.last_activity).to_u32())
+        if m.index.rows.lookup(g.id) is .Some(row) {
+            for i in m.index.from[row].to_u64()..m.index.from[row + 1].to_u64() { own.push(m.index.links[i]) }
+        }
+        for value in own { if m.on[value.to_u64()] { seen[m.index.slots[value.to_u64()].to_u64()] += 1 } }
+        let misses: u64 = 0
+        let missed: u64 = 0
+        for slot in active {
+            if seen[slot] == 0 || (strict[slot] && seen[slot] < m.need[slot]) {
+                misses += 1
+                missed = slot
+            }
+            seen[slot] = 0
+        }
+        seen[S_HIDDEN] = 0
+        if !shows_hidden && g.is_hidden != only_hidden {
+            misses += 1
+            missed = S_HIDDEN
+        }
+        if misses == 0 {
+            kept.push(at)
+            for value in own { counts[value.to_u64()] += 1 }
+        } else if misses == 1 && !strict[missed] {
+            // One filter keeps it out: another value of that same filter would let it in.
+            for value in own { if m.index.slots[value.to_u64()].to_u64() == missed { counts[value.to_u64()] += 1 } }
+        }
+    }
+    m.counts = move counts
+    m.revision += 1
+    kept
+}
+
+/// Chooses what to show. Unlike `set_sort` it keeps the panel's own orders.
+pub fn DesktopShell.set_facets(mut s: DesktopShell, picks: Vec<FacetPick>, all: bool) {
+    s.facets.picks = picks.clone()
+    s.facets.all = all
+    s.facets.resolve()
+    refresh_facets(mut s)
+}
+
+pub fn DesktopShell.set_facet_index(mut s: DesktopShell, move index: FacetIndex) {
+    s.facets.index = move index
+    s.facets.resolve()
+    refresh_facets(mut s)
+}
+
+pub fn DesktopShell.set_facet_order(mut s: DesktopShell, order: FacetOrder, dir: playcaddy.model.SortDir) {
+    s.toolbar.sort_dir = dir
+    s.facets.order = .Some(order)
+    refresh_facets(mut s)
+}
+
+/// The values to offer for one filter: those that would leave a game and those already chosen,
+/// the fullest first. Years go back in time and bands keep their order; "none" closes the list.
+pub fn FacetModel.offered(m: FacetModel, facet: Facet, find: str) -> Vec<u32> {
+    let wanted = fold_text(find.trim())
+    let slot = FACETS.find_index({ f => f == facet }) ?? 0
+    let out: Vec<u32> = []
+    for i in 0..m.index.values.len() {
+        if m.index.slots[i].to_u64() != slot { continue }
+        let value = i.to_u32()
+        let on = m.has(value)
+        if !on && (m.counts[i] == 0 || m.index.values[i].is_part) { continue }
+        if !wanted.is_empty() && !fold_text(m.index.values[i].label).contains(wanted) { continue }
+        out.push(value)
+    }
+    if facet_bands(facet) > 0 {
+        // The best scores first; what says nothing about the game last.
+        let scores = facet_bands(facet) == 11
+        out.sort_by { a, b =>
+            let first = band_rank(m.index.values[a.to_u64()].key, facet, scores)
+            first.cmp(band_rank(m.index.values[b.to_u64()].key, facet, scores))
+        }
+        return out
+    }
+    out.sort_by { a, b =>
+        let x = m.index.values[a.to_u64()]
+        let y = m.index.values[b.to_u64()]
+        let none = last_when(x.key == NOTHING, y.key == NOTHING)
+        if none != .Equal { return none }
+        if facet == .Year { return std.text.cmp(y.key, x.key) }
+        let fuller = m.counts[b.to_u64()].cmp(m.counts[a.to_u64()])
+        if fuller != .Equal { fuller } else { std.text.cmp(x.label, y.label) }
+    }
+    out
+}
+
+priv fn band_rank(key: str, facet: Facet, scores: bool) -> u64 {
+    let band = std.num.parse_u64(key) ?? 0
+    if scores { if band == 10 { 10 } else { 9 - band } } else if facet == .InstallSize && band == 0 { 99 } else { band }
+}

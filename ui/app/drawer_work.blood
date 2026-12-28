@@ -8,7 +8,7 @@ priv const THEME_BYTES: u64 = 65_536
 priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> DrawerData
     needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost } fails { playcaddy.app.AppError } {
     match ask {
-        .Start => DrawerData.Started { manifests: (try app.plugins()).ok(), themes: read_themes(app), own: read_own_theme(app) },
+        .Start => DrawerData.Started { manifests: (try app.plugins()).ok(), themes: read_themes(app), taken: taken_names(app), own: read_own_theme(app) },
         .Load(id) => {
             let (form, terms) = read_form(app, id) ?? (.None, [])
             DrawerData.Loaded { id, form, terms }
@@ -39,10 +39,7 @@ priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Drawer
             let done = try app.open_link(id, url)
             if done.is_ok() { .Done } else { .Told("No se pudo abrir el enlace.", true) }
         },
-        .Settings { entries, before } => {
-            let done = try app.save_settings(entries)
-            if done.is_ok() { .Done } else { .SettingsFailed(before.clone()) }
-        },
+        .Settings(entries) => .SettingsDone((try app.save_settings(entries)).is_ok()),
         .Theme(files) => {
             let done: Option<()> = try write_theme(mut app, files)
             if done.is_none() { .Told("No se pudo guardar el tema. Se pierde al cerrar PlayCaddy.", true) }
@@ -89,7 +86,7 @@ priv fn save_form(mut app: playcaddy.app.AppRuntime, before: playcaddy.model.Gam
     let done = (try app.save_game(before, after, pictures)).ok()
     let .Some(placed) = done else { return .SaveFailed { id, text: "No se pudo guardar. Vuelve a intentarlo; tus cambios siguen aquí.", quiet } }
     let (form, terms) = read_form(app, id) ?? (.None, [])
-    .Saved { sent: after.clone(), now: form ?? after.clone(), placed: placed.clone(), terms, quiet }
+    .Saved { now: form ?? after.clone(), placed: placed.clone(), terms, quiet }
 }
 
 /// The file must really be a picture; its name decides nothing.
@@ -103,16 +100,30 @@ priv fn read_picture(role: str, path: str) -> playcaddy.app.NewPicture needs { s
 
 priv fn themes_folder(app: playcaddy.app.AppRuntime) -> str { std.path.join(app.root, "themes") }
 
+/// A folder itself, not a link to another place.
+priv fn real_folder(path: str) -> bool needs { std.sys.Fs } {
+    let info = try std.sys.Fs.lstat(path)
+    if info is .Ok(found) { found.kind == .Dir } else { false }
+}
+
+priv fn read_theme(folder: str, id: str) -> Option<playcaddy.theme_engine.ThemeDocument> needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(std.path.join(folder, id), "theme.toml"), THEME_BYTES)
+    let .Ok(bytes) = read else { return .None }
+    let .Ok(doc) = (try playcaddy.theme_engine.parse_theme(bytes.to_str() ?? "")) else { return .None }
+    if doc.meta.id == id && doc.meta.mode == .Desktop { .Some(doc) } else { .None }
+}
+
+/// Every name in the themes folder, whatever it is: a new theme takes none of them.
+priv fn taken_names(app: playcaddy.app.AppRuntime) -> Vec<str> needs { std.sys.Fs } {
+    [std.text.lower(e.name) for e in std.sys.Fs.list(themes_folder(app)) ?? []]
+}
+
 /// His own themes, by name. A folder with something else in it is passed over.
 priv fn read_themes(app: playcaddy.app.AppRuntime) -> Vec<playcaddy.theme_engine.ThemeDocument> needs { std.sys.Fs } {
     let out: Vec<playcaddy.theme_engine.ThemeDocument> = []
     let folder = themes_folder(app)
     for entry in std.sys.Fs.list(folder) ?? [] {
-        let read = try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(std.path.join(folder, entry.name), "theme.toml"), THEME_BYTES)
-        let .Ok(bytes) = read else { continue }
-        if (try playcaddy.theme_engine.parse_theme(bytes.to_str() ?? "")).ok() is .Some(doc) && doc.meta.id == entry.name && doc.meta.mode == .Desktop && doc.meta.id != BUILT_IN {
-            out.push(doc.clone())
-        }
+        if entry.name != BUILT_IN && read_theme(folder, entry.name) is .Some(doc) { out.push(doc.clone()) }
     }
     out.sort_by { a, b => std.text.cmp(std.text.lower(a.meta.name), std.text.lower(b.meta.name)) }
     out
@@ -127,10 +138,14 @@ priv fn write_theme(mut app: playcaddy.app.AppRuntime, files: ThemeFiles) needs 
     if app.read_only { fail playcaddy.app.AppError.InvalidAction }
     let folder = themes_folder(app)
     std.sys.Fs.make_dir_all(folder)?
+    if !real_folder(folder) { fail playcaddy.app.AppError.InvalidAction }
     if files.own is .Some(text) { std.sys.Fs.write_atomic(std.path.join(folder, "customnovax.toml"), std.bytes.of_str(text))? }
     if files.document is .Some((id, text)) {
         let place = std.path.join(folder, id)
-        std.sys.Fs.make_dir_all(place)?
+        // Only a theme of his that is already there is written again; a new one makes its own folder or fails.
+        let his = !files.fresh && real_folder(place) && read_theme(folder, id).is_some()
+        if !his { std.sys.Fs.create_dir(place)? }
+        errdefer { if !his { let _ = try std.sys.Fs.remove(place) } }
         std.sys.Fs.write_atomic(std.path.join(place, "theme.toml"), std.bytes.of_str(text))?
     }
     std.sys.Fs.write_atomic(std.path.join(app.root, "customnovax.overrides.toml"), std.bytes.of_str(files.active))?

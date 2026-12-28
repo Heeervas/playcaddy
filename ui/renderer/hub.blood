@@ -1,17 +1,400 @@
-/// The lounge: start page, statistics, year in review and what to play next.
+/// The lounge: start page, statistics, year in review, what to play next and the playlist.
+/// This file holds what every tab shares: the warm palette, the frame, tiles, bars and focus.
 namespace playcaddy.renderer
 
 @derive(Copy, Eq)
-pub enum HubMsg { Tab(u64) }
+/// `Rest` does nothing: only a control feels the pointer, and a chart's bars have to.
+pub enum HubMsg { Rest, Tab(u64), Open(i64), Menu(i64), Play(i64), Year(i64), Answer(u64, u64), Again }
+
+pub const HUB_TABS: [str; 5] = ["Inicio", "Estadísticas", "Resumen del año", "Qué jugar", "Lista"]
+
+/// A game on a shelf, with the one fact that shelf is about.
+pub struct HubTile { pub game: playcaddy.model.GameSummary, pub note: str = "" }
+
+/// One ranked bar. `id` 0 is not a game.
+pub struct HubRank { pub id: i64 = 0, pub label: str, pub value: str, pub share: f32 }
 
 /// What the lounge shows. The host fills it; drawing never reads the database.
-pub struct HubView { pub tab: u64 = 0, pub loaded: bool = false }
+pub struct HubView {
+    pub tab: u64 = 0,
+    /// Tabs whose data has arrived; the others draw their shape.
+    pub ready: Set<u64> = [],
+    /// Tabs with nothing to show because their read failed.
+    pub failed: Set<u64> = [],
+    /// A request is on its way.
+    pub waiting: bool = false,
+    pub focus: ui.Id = ui.Id.none(),
+    /// The keyboard moved: the page must scroll to the focused control.
+    pub follow: bool = false,
+    /// How far the open page is scrolled; the playlist draws only the rows around it.
+    pub scrolled: f32 = 0.0,
+    pub home: HubHome = HubHome {},
+    pub stats: HubStats = HubStats {},
+    pub year: HubYear = HubYear {},
+    pub picks: HubPicks = HubPicks {},
+    pub list: HubList = HubList {},
+}
+
+/// `share` of `b` mixed into `a`.
+priv fn blend(a: playcaddy.theme_engine.Ink, b: playcaddy.theme_engine.Ink, share: f32) -> playcaddy.theme_engine.Ink {
+    playcaddy.theme_engine.Ink { r: mix(a.r, b.r, share), g: mix(a.g, b.g, share), b: mix(a.b, b.b, share), a: a.a }
+}
+
+priv fn mix(a: u8, b: u8, share: f32) -> u8 { (a.to_f32() + (b.to_f32() - a.to_f32()) * share + 0.5).to_u8() }
+
+/// The hue of the lounge's light: between the theme's gold and its red, deepened to an ember.
+priv fn ember(p: playcaddy.theme_engine.Palette) -> playcaddy.theme_engine.Ink {
+    let c = blend(p.favorite, p.danger, 0.32)
+    playcaddy.theme_engine.Ink { r: c.r, g: mix(0u8, c.g, c.g.to_f32() / 255.0), b: mix(0u8, c.b, c.b.to_f32() / 255.0), a: 255u8 }
+}
+
+/// The theme by lamplight. Every warm colour of the lounge comes from here, so a theme with other
+/// golds and reds gets its own lounge.
+priv fn warm_theme(t: playcaddy.theme_engine.ResolvedTheme) -> playcaddy.theme_engine.ResolvedTheme {
+    let p = t.palette
+    let glow = ember(p)
+    let gold = blend(p.favorite, p.danger, 0.2)
+    let warm = t.clone()
+    warm.palette.background = blend(p.background, glow, 0.055)
+    warm.palette.surface = blend(p.surface, glow, 0.105)
+    warm.palette.surface_raised = blend(p.surface_raised, glow, 0.16)
+    warm.palette.border = blend(p.border, glow, 0.2)
+    warm.palette.text_muted = blend(p.text_muted, gold, 0.3)
+    warm.palette.accent = gold
+    warm.palette.accent_text = blend(p.accent_text, glow, 0.08)
+    warm.palette.focus = blend(gold, p.text, 0.45)
+    warm
+}
+
+/// Everything a drawing helper needs, so signatures stay readable. `focus` is nowhere while the rail or the toolbar has it.
+priv struct Lounge { t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: f32, h: f32, focus: ui.Id }
+
+priv const HUB_GAP: f32 = 14.0
+priv const HUB_PAD: f32 = 26.0
+priv const HUB_ROUND: f32 = 20.0
+/// From this width on, two sheets fit side by side.
+priv const HUB_BESIDE: f32 = 1000.0
+priv const ALL_ROUND: ui.CornerRadii = ui.CornerRadii { tl: 20.0, tr: 20.0, br: 20.0, bl: 20.0 }
+
+/// Width of the page's column: the window without the rail and margins, held readable on very wide screens.
+pub fn hub_width(vp: playcaddy.theme_engine.Viewport) -> f32 {
+    let edge: f32 = if vp.width >= 1440.0 { 40.0 } else { 24.0 }
+    std.f32.min(2280.0, vp.width - RAIL - 2.0 * edge)
+}
+
+/// How many covers fit a shelf `width` wide, and how wide each one is.
+pub fn shelf_columns(width: f32) -> (u64, f32) {
+    let cols = std.num.max(2, std.num.min(10, ((width + HUB_GAP) / (190.0 + HUB_GAP)).to_u64()))
+    (cols, std.f32.floor((width - HUB_GAP * (cols - 1).to_f32()) / cols.to_f32()))
+}
 
 priv fn draw_hub(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
-    v.col("hub", ui.Box { h: .Fill }) { v => if !s.chrome.hub.loaded { v.spacer("loading", .Fill, .Fill) } }
+    let vp = playcaddy.theme_engine.Viewport { width: v.width(), height: v.height() }
+    let hub = s.chrome.hub
+    let w = hub_width(vp)
+    let page = Lounge { t: t.clone(), look: look.clone(), w, h: vp.height, focus: if s.nav.zone is .Sidebar | .Toolbar { ui.Id.none() } else { hub.focus } }
+    page.look.fill = ink_with_alpha(t.palette.accent, 0.035)
+    page.look.hover = ink_with_alpha(t.palette.accent, 0.06)
+    v.stack("hub", ui.Box { h: .Fill }) { v =>
+        draw_ambient(s, t, vp, mut v)
+        v.col("sheet", ui.Box { h: .Fill, align: .Center }) { v =>
+            v.col("head", ui.Box { w: .Fixed(w) }) { v =>
+                underline_tabs(mut v, t, look, "tabs", HUB_TABS[..], hub.tab, hub_focused(s, hub_id(tab_path(hub.tab))), |i| .Hub(.Tab(i)))
+            }
+            v.scroll("page-${hub.tab}", ui.Box { h: .Fill }) { v =>
+                v.row("middle", ui.Box { justify: .Center }) { v =>
+                    v.col("body", ui.Box { w: .Fixed(w), gap: HUB_GAP, pad: ui.Insets.xy(0.0, 24.0) }) { v =>
+                        if !hub.ready.contains(hub.tab) { return draw_hub_shape(page, hub, mut v) }
+                        match hub.tab {
+                            0 => draw_home(s, page, mut v),
+                            1 => draw_stats(s, page, mut v),
+                            2 => draw_year(s, page, mut v),
+                            3 => draw_picks(s, page, mut v),
+                            _ => draw_list(s, page, mut v),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Lamplight in the theme's ember, with the shadows of the last played game's art across it.
+priv fn draw_ambient(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, vp: playcaddy.theme_engine.Viewport, mut v: ui.View<RendererMsg>) {
+    let p = t.palette
+    let light = ink_to_ui_color(ember(s.editor.current().palette))
+    let size = ui.Size { w: vp.width - RAIL, h: vp.height - 56.0 }
+    let ground = v.style(ui.Style { gradient: .Some(ui.Gradient { from: tone(p.background, light, 0.8), to: tone(p.background, light, 0.4), vertical: true }) })
+    let far = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink_with_alpha(p.background, 0.8), to: ink_with_alpha(p.background, 0.0) }) })
+    let deep = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink_with_alpha(p.background, 0.0), to: ink_with_alpha(p.background, 0.92), vertical: true }) })
+    v.stack("ambient", ui.Box { h: .Fill }) { v =>
+        v.decorative()
+        v.rect("ground", ui.Box { h: .Fill, style: ground })
+        if hub_subject_game(s) is .Some(g) && s.game_backdrops.contains(g.id) && s.picture(.Glow, g.id) is .Some(art) {
+            v.image_styled("glow-${g.id}", size, art, v.style(ui.Style { fade_enter: true }))
+        } else {
+            // As much light as a glow lets through. A cover is too narrow to stretch: its shape would show.
+            v.rect("dusk", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink_with_alpha(p.background, 0.86)) }) })
+        }
+        v.rect("far", ui.Box { w: .Fixed(size.w * 0.45), h: .Fill, style: far })
+        v.rect("deep", ui.Box { h: .Fill, style: deep })
+    }
+}
+
+/// A raised sheet with an optional title and a quiet note on its right.
+priv fn hub_panel(l: Lounge, key: str, title: str, note: str, w: f32, mut v: ui.View<RendererMsg>, body: |mut ui.View<RendererMsg>| -> ()) {
+    let on = l.focus == v.scope_id().child(key)
+    v.col(key, ui.Box { w: .Fixed(w), pad: ui.Insets.all(HUB_PAD), style: hub_sheet(l, mut v, on) }) { v =>
+        if !title.is_empty() {
+            v.row("title", ui.Box { h: .Fixed(26.0), align: .Center, justify: .SpaceBetween }) { v =>
+                v.text("name", title, v.style(ui.Style { color: .Some(ink_to_ui_color(l.t.palette.text)), font: type_font(l.t, 1.14, FACE_STRONG) }))
+                if !note.is_empty() { v.text("note", note, l.look.muted) }
+            }
+            v.spacer("under-title", .Fill, .Fixed(16.0))
+        }
+        body(mut v)
+    }
+}
+
+priv fn hub_sheet(l: Lounge, mut v: ui.View<RendererMsg>, on: bool = false) -> ui.StyleId {
+    let p = l.t.palette
+    v.style(ui.Style { bg: .Some(ink_with_alpha(p.background, 0.74)), radius: HUB_ROUND, border_w: if on { 2.0 } else { 1.0 },
+        border: .Some(if on { ink_to_ui_color(p.accent) } else { ink_with_alpha(p.accent, 0.08) }) })
+}
+
+priv fn hub_heading(l: Lounge, title: str, note: str, mut v: ui.View<RendererMsg>) {
+    v.row("heading", ui.Box { h: .Fixed(46.0), align: .Center, justify: .SpaceBetween }) { v =>
+        v.text("title", title, ink_text(mut v, ink_to_ui_color(l.t.palette.text), type_font(l.t, 2.4, FACE_STRONG)))
+        v.text("note", note, l.look.muted)
+    }
+}
+
+/// Two sheets side by side when there is room, stacked otherwise. `body` gets the sheet's width.
+priv fn hub_pair(l: Lounge, key: str, mut v: ui.View<RendererMsg>, left: |f32, mut ui.View<RendererMsg>| -> (), right: |f32, mut ui.View<RendererMsg>| -> ()) {
+    let beside = l.w >= HUB_BESIDE
+    let half = if beside { std.f32.floor((l.w - HUB_GAP) * 0.5) } else { l.w }
+    hub_flow(key, beside, ui.Box { gap: HUB_GAP }, mut v) { v =>
+        left(half, mut v)
+        right(if beside { l.w - HUB_GAP - half } else { l.w }, mut v)
+    }
+}
+
+/// A row when there is room, otherwise a column. Its children keep the same ids either way.
+priv fn hub_flow(key: str, across: bool, b: ui.Box, mut v: ui.View<RendererMsg>, body: |mut ui.View<RendererMsg>| -> ()) {
+    if across { v.row(key, b) { v => body(mut v) } } else { v.col(key, b) { v => body(mut v) } }
+}
+
+/// The border every focusable thing of the lounge wears.
+priv fn hub_ring(l: Lounge, on: bool, radius: f32, bg: Option<ui.Color>, hover: ui.Color, mut v: ui.View<RendererMsg>) -> ui.StyleId {
+    let p = l.t.palette
+    v.style(ui.Style { radius, bg, hover_bg: .Some(hover), pressed_bg: .Some(l.look.pick), border_w: 2.0,
+        border: .Some(if on { ink_to_ui_color(p.accent) } else { ui.Color.clear() }) })
+}
+
+/// A cover at `size`, or the game's name where its art is missing.
+priv fn hub_cover(s: RendererState, l: Lounge, g: playcaddy.model.GameSummary, size: ArtSize, w: f32, h: f32, radius: f32, mut v: ui.View<RendererMsg>) {
+    let frame = v.style(ui.Style { radius, bg: .Some(ink_to_ui_color(l.t.palette.surface_raised)), clip_children: true })
+    v.stack("cover", ui.Box { w: .Fixed(w), h: .Fixed(h), style: frame }) { v =>
+        if s.picture(size, g.id) is .Some(art) {
+            v.image_styled("art", ui.Size { w, h }, art, v.style(ui.Style { radius, fade_enter: true }))
+        } else { monogram(l.t, g.name, std.f32.min(64.0, h * 0.36), mut v) }
+    }
+}
+
+/// A large cover with its fact below. Resting on it swaps the fact for the name.
+priv fn hub_tile(s: RendererState, l: Lounge, tile: HubTile, w: f32, mut v: ui.View<RendererMsg>) {
+    let g = tile.game
+    let key = "game-${g.id}"
+    let id = v.scope_id().child(key)
+    let lit = hub_focused(s, id) || v.hover_within(id)
+    let inner = w - 8.0
+    v.col(key, ui.Box { w: .Fixed(w), pad: ui.Insets.all(4.0), style: hub_ring(l, hub_focused(s, id), 16.0, .Some(l.look.fill), l.look.track, mut v) }) { v =>
+        hub_target(g, mut v)
+        hub_cover(s, l, g, .Poster, inner, std.f32.round(inner * 4.0 / 3.0), 12.0, mut v)
+        v.row("foot", ui.Box { h: .Fixed(32.0), align: .Center, justify: .Center }) { v =>
+            let font = type_font(l.t, 0.9, ui.FACE_USER)
+            v.text("note", one_line(mut v, if lit { g.name } else { tile.note }, font, inner - 12.0), ink_text(mut v, ink_to_ui_color(if lit { l.t.palette.text } else { l.t.palette.text_muted }), font))
+        }
+    }
+}
+
+/// Where a game has no wide art: a dim ground of its cover's colour, with the cover standing on it.
+priv fn hub_stage(s: RendererState, l: Lounge, g: playcaddy.model.GameSummary, w: f32, h: f32, corners: ui.CornerRadii, mut v: ui.View<RendererMsg>) {
+    let p = l.t.palette
+    if s.picture(.Tint, g.id) is .Some(tint) { v.image_styled("tint", ui.Size { w, h }, tint, v.style(ui.Style { fade_enter: true, radii: .Some(corners) })) }
+    let shade = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink_with_alpha(p.background, 0.35), to: ink_with_alpha(p.background, 0.8), vertical: true }), radii: .Some(corners) })
+    v.rect("shade", ui.Box { h: .Fill, style: shade })
+    if g.cover_path.is_empty() { return }
+    let ch = std.f32.min(440.0, h - 2.0 * HUB_PAD)
+    v.row("stand", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(HUB_PAD, 0.0) }) { v =>
+        hub_cover(s, l, g, .Tall, std.f32.round(ch * 0.75), ch, 12.0, mut v)
+    }
+}
+
+/// The same gestures on every game: click for its details, right click for its menu.
+priv fn hub_target(g: playcaddy.model.GameSummary, mut v: ui.View<RendererMsg>) {
+    v.on_click(.Hub(.Open(g.id)))
+    v.on_right_click(.Hub(.Menu(g.id)))
+    v.describe_label(g.name)
+}
+
+priv fn hub_shelf(s: RendererState, l: Lounge, key: str, title: str, note: str, tiles: Vec<HubTile>, mut v: ui.View<RendererMsg>) {
+    if tiles.is_empty() { return }
+    let (cols, w) = shelf_columns(l.w - 2.0 * HUB_PAD)
+    hub_panel(l, key, title, note, l.w, mut v) { v =>
+        v.row("shelf", ui.Box { gap: HUB_GAP }) { v =>
+            for i in 0..std.num.min(cols, tiles.len()) { hub_tile(s, l, tiles[i], w, mut v) }
+        }
+    }
+}
+
+/// Calendar bars. The highest one always carries its value; the others show theirs under the pointer or the focus.
+priv fn hub_bars(l: Lounge, spans: Vec<Span>, w: f32, h: f32, mut v: ui.View<RendererMsg>) {
+    let p = l.t.palette
+    let slot = std.f32.floor(w / spans.len().to_f32())
+    let most: i64 = 1
+    for span in spans { most = std.num.max(most, span.seconds) }
+    let radii: Option<ui.CornerRadii> = .Some(ui.CornerRadii { tl: 5.0, tr: 5.0, br: 0.0, bl: 0.0 })
+    let solid = v.style(ui.Style { radii, bg: .Some(tone(p.surface, ink_to_ui_color(p.accent), 0.78)) })
+    let bright = v.style(ui.Style { radii, bg: .Some(ink_to_ui_color(p.accent)) })
+    v.row("bars", ui.Box { h: .Fixed(h) }) { v =>
+        for i in 0..spans.len() {
+            let span = spans[i]
+            let id = v.scope_id().child("span-$i")
+            let over = l.focus == id || v.hover_within(id)
+            v.col("span-$i", ui.Box { w: .Fixed(slot), h: .Fill, style: hub_ring(l, l.focus == id, 6.0, .None, l.look.hover, mut v) }) { v =>
+                v.on_click(.Hub(.Rest))
+                v.describe_label("${span.label}: ${if span.seconds > 0 { duration(span.seconds) } else { "sin jugar" }}")
+                v.col("plot", ui.Box { h: .Fill, justify: .End, align: .Center, gap: 5.0 }) { v =>
+                    if over || (span.seconds == most && most > 1) {
+                        let value = if span.seconds > 0 { short_duration(span.seconds) } else { "0 h" }
+                        v.text("value", value, if over { l.look.strong } else { l.look.note })
+                    }
+                    if span.seconds > 0 {
+                        v.rect("bar", ui.Box { w: .Fixed(std.f32.min(24.0, slot * 0.6)), h: .Fixed(std.f32.max(4.0, span.seconds.to_f32() / most.to_f32() * (h - 56.0))), style: if over { bright } else { solid } })
+                    }
+                }
+                hair_line(mut v, "base", l.look)
+                v.row("foot", ui.Box { h: .Fixed(26.0), align: .Center, justify: .Center }) { v => v.text("tick", span.tick, l.look.note) }
+            }
+        }
+    }
+}
+
+/// Name, bar and value on one line; the bar's length is its share of the longest.
+priv fn hub_rank(l: Lounge, key: str, label: str, value: str, share: f32, w: f32, mut v: ui.View<RendererMsg>) {
+    let side = std.f32.min(170.0, w * 0.34)
+    let font = type_font(l.t, 1.0, ui.FACE_USER)
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(34.0), align: .Center }) { v =>
+        v.row("name", ui.Box { w: .Fixed(side) }) { v => v.text("label", one_line(mut v, label, font, side - 12.0), l.look.body) }
+        meter(mut v, l.look, "bar", share, w - side - 96.0, 8.0, ink_to_ui_color(l.t.palette.accent))
+        v.row("end", ui.Box { justify: .End }) { v => v.text("value", value, l.look.strong) }
+    }
+}
+
+/// The page's outline while its data is on the way, or the reason it never came.
+priv fn draw_hub_shape(l: Lounge, hub: HubView, mut v: ui.View<RendererMsg>) {
+    hub_heading(l, if hub.tab == 0 { "Vuelve a jugar" } else { HUB_TABS[hub.tab] }, "", mut v)
+    if hub.failed.contains(hub.tab) {
+        return hub_panel(l, "failed", "No se ha podido leer tu biblioteca", "", l.w, mut v) { v =>
+            v.text("why", "Puede que otra aplicación la esté usando. Tus datos siguen ahí.", l.look.muted)
+            v.spacer("air", .Fill, .Fixed(18.0))
+            ghost_button(mut v, l.t, l.look, "retry", "", "Volver a intentarlo", Spot {}, .Hub(.Tab(hub.tab)))
+        }
+    }
+    let sheet = hub_sheet(l, mut v)
+    let block = v.style(ui.Style { bg: .Some(l.look.fill), radius: 16.0 })
+    v.rect("first", ui.Box { h: .Fixed(if hub.tab == 0 { hub_hero_height(l.h) } else { 180.0 }), style: sheet })
+    let (cols, w) = shelf_columns(l.w - 2.0 * HUB_PAD)
+    v.col("second", ui.Box { pad: ui.Insets { left: HUB_PAD, top: 68.0, right: HUB_PAD, bottom: HUB_PAD }, style: sheet }) { v =>
+        v.row("shelf", ui.Box { gap: HUB_GAP }) { v =>
+            for i in 0..cols { v.rect("tile-$i", ui.Box { w: .Fixed(w), h: .Fixed(std.f32.round((w - 8.0) * 4.0 / 3.0) + 40.0), style: block }) }
+        }
+    }
+}
+
+// Keyboard ------------------------------------------------------------------
+
+/// Something the keyboard can stop at: its name, what Enter does, and where it is drawn below the
+/// lounge when that is not its name, because it moves with the width of the window.
+pub struct HubStop { pub path: str, pub msg: HubMsg, pub place: str = "" }
+
+pub fn HubStop.node(stop: HubStop) -> ui.Id { hub_id(if stop.place.is_empty() { stop.path } else { stop.place }) }
+
+/// A sheet or a bar that only has something to read.
+priv fn rest_stop(path: str) -> HubStop { HubStop { path: path.clone(), msg: .Rest } }
+
+priv fn bar_stops(path: str, spans: Vec<Span>) -> Vec<HubStop> { [rest_stop("$path/bars/span-$i") for i in 0..spans.len()] }
+
+/// The node a path names. Drawing and focus agree because both build the same id.
+pub fn hub_id(path: str) -> ui.Id {
+    let id = ui.key("live")
+    for part in "root/shell/lounge/hub/sheet/$path".split("/") { id = id.child(part) }
+    id
+}
+
+priv fn hub_focused(s: RendererState, id: ui.Id) -> bool {
+    s.chrome.hub.focus == id && !(s.nav.zone is .Sidebar | .Toolbar)
+}
+
+priv fn tab_path(tab: u64) -> str { "head/tabs/tabs/tab-$tab" }
+
+/// The scrolling page of a tab, and the column inside it that moves.
+pub fn hub_page(tab: u64) -> (ui.Id, ui.Id) { (hub_id("page-$tab"), hub_id("page-$tab/middle/body")) }
+
+/// Every stop of the open tab, in reading order, one entry per visual row. The tabs come first.
+pub fn hub_stops(s: RendererState) -> Vec<Vec<HubStop>> {
+    let hub = s.chrome.hub
+    let rows: Vec<Vec<HubStop>> = [[HubStop { path: tab_path(hub.tab), msg: .Tab(hub.tab) }]]
+    let body = "page-${hub.tab}/middle/body"
+    if !hub.ready.contains(hub.tab) {
+        if hub.failed.contains(hub.tab) { rows.push([HubStop { path: "$body/failed/retry", msg: .Tab(hub.tab) }]) }
+        return rows
+    }
+    let w = hub_width(s.last_viewport)
+    match hub.tab {
+        0 => home_stops(hub.home, body, w, mut rows),
+        1 => stats_stops(hub.stats, body, w, mut rows),
+        2 => year_stops(hub.year, body, w, mut rows),
+        3 => picks_stops(hub.picks, body, w, mut rows),
+        _ => list_stops(s, hub.list, body, w, mut rows),
+    }
+    rows.retain { row => !row.is_empty() }
+    rows
+}
+
+// Art -----------------------------------------------------------------------
+
+/// Whose art lights the room.
+pub fn hub_subject_game(s: RendererState) -> Option<playcaddy.model.GameSummary> {
+    let hub = s.chrome.hub
+    if hub.tab == 2 && hub.year.top.get_view(0) is .Some(tile) { return .Some(tile.game.clone()) }
+    if hub.home.recent.get_view(0) is .Some(tile) { .Some(tile.game.clone()) } else { .None }
 }
 
 /// Size of the lounge's sharp art, and the game (with its cover) it shows.
-priv fn hub_frame(s: RendererState) -> Option<(u32, u32)> { .None }
+priv fn hub_frame(s: RendererState) -> Option<(u32, u32)> {
+    if s.chrome.hub.tab != 0 { return .None }
+    .Some((hub_width(s.last_viewport).to_u32(), hub_hero_height(s.last_viewport.height).to_u32()))
+}
 
-priv fn hub_subject(s: RendererState) -> Option<(i64, str)> { .None }
+priv fn hub_subject(s: RendererState) -> Option<(i64, str)> {
+    if s.chrome.hub.tab != 0 { return .None }
+    if hub_subject_game(s) is .Some(g) { .Some((g.id, g.cover_path.clone())) } else { .None }
+}
+
+test "a shelf fills its width with covers between 190 and 250 points on every window" {
+    for width in [860.0f32, 1280.0, 1440.0, 1920.0, 2560.0, 3440.0] {
+        let room = hub_width(playcaddy.theme_engine.Viewport { width, height: 900.0 }) - 2.0 * HUB_PAD
+        let (cols, w) = shelf_columns(room)
+        let used = w * cols.to_f32() + HUB_GAP * (cols - 1).to_f32()
+        assert w >= 190.0 && w <= 250.0 && used <= room && room - used < cols.to_f32()
+    }
+}
+
+test "the warm palette follows the theme and keeps its text readable" {
+    let t = playcaddy.theme_engine.resolve_theme(playcaddy.theme_engine.builtin_theme(.Desktop)?, playcaddy.theme_engine.TokenSet.new(), playcaddy.theme_engine.DisplayConstraints {})
+    let p = warm_theme(t).palette
+    assert p.accent.r > p.accent.g && p.accent.g > p.accent.b && p.surface.r > p.surface.b
+    assert p.text_muted.contrast(p.surface_raised) > 4.5 && p.accent.contrast(p.surface) > 4.5 && p.accent_text.contrast(p.accent) > 7.0
+}

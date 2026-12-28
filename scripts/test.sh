@@ -29,33 +29,53 @@ PY
 # A store always tests the worktree that made it, whatever folder the command runs in. So each
 # worktree has its own, also for a single test or the native ones:
 #   scripts/test.sh -k "words of the test's name"     scripts/test.sh --native
+# Worktrees share the machine and a run peaks near 2.6 GB, so every run takes one of three places,
+# and only while 3 GB would stay free once the runs already going have grown to their full size.
+# A single test waits for a place, not for somebody's whole suite.
+mkdir -p "$stores"
+places=$(dirname "$stores")
+room_mb() {
+  local free; free=$(awk '/^MemAvailable/ { print int($2 / 1024) }' /proc/meminfo)
+  ps -C blood -o rss=,args= | awk -v free="$free" '/ test / { mb = $1 / 1024; if (mb < 2600) free -= 2600 - mb } END { print int(free) }'
+}
+in_place() {
+  local start fd n run code since=$SECONDS
+  while :; do
+    exec {start}> "$places/start.lock"; flock "$start"
+    if (( $(room_mb) > 5600 )); then
+      for n in 1 2 3; do
+        exec {fd}> "$places/place-$n.lock"
+        if flock --nonblock "$fd"; then
+          "$@" {fd}>&- {start}>&- & run=$!
+          sleep 1; exec {start}>&-   # long enough for the next one to see this run
+          wait "$run"; code=$?
+          exec {fd}>&-; return "$code"
+        fi
+        exec {fd}>&-
+      done
+    fi
+    exec {start}>&-
+    (( SECONDS - since < 3600 )) || { echo "no place or memory for an hour ($(room_mb) MB of room)"; return 1; }
+    sleep $((1 + RANDOM % 3))
+  done
+}
 if [[ "${1:-}" == -k || "${1:-}" == --native ]]; then
-  mkdir -p "$stores"
-  exec 9> "$(dirname "$stores")/suite.lock" && flock 9 || exit 1
-  if [[ "$1" == -k ]]; then "$blood" --db "$stores/one" test --frozen --engine vm -k "${2:?words of the test}" 9>&-; exit; fi
+  exec 8> "$stores/${1#-}.lock" && flock 8 || exit 1
+  if [[ "$1" == -k ]]; then in_place "$blood" --db "$stores/one" test --frozen --engine vm -k "${2:?words of the test}" 8>&-; exit; fi
   export BLOOD_CC=${BLOOD_CC:-/usr/lib64/rocm/llvm/bin/clang}
-  "$blood" --db "$stores/native" test playcaddy.app --frozen --engine native --tag db_native 9>&- \
-    && "$blood" --db "$stores/native" test playcaddy.gui --frozen --engine native --tag gui_native 9>&-
+  in_place "$blood" --db "$stores/native" test playcaddy.app playcaddy.db --frozen --engine native --tag db_native 8>&- \
+    && in_place "$blood" --db "$stores/native" test playcaddy.gui --frozen --engine native --tag gui_native 8>&-
   exit
 fi
 "$blood" check --frozen && "$blood" lint --frozen && git diff --check || exit 1
 logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
-# A group peaks near 2.5 GB. Worktrees share the machine, so one suite runs at a time and only as
-# many groups side by side as fit in free memory with 4 GB to spare; the others wait their turn.
-mkdir -p "$stores"
-exec 9> "$(dirname "$stores")/suite.lock" || exit 1
-flock --nonblock 9 || { echo "waiting for another worktree's suite"; flock 9 || exit 1; }
+# One suite per worktree at a time: each group has its own store.
+exec 8> "$stores/suite.lock" && flock 8 || exit 1
 SECONDS=0
-free_mb() { awk '/^MemAvailable/ { print int($2 / 1024) }' /proc/meminfo; }
-until slots=$(( ($(free_mb) - 4000) / 2600 )); (( slots > 0 )); do
-  (( SECONDS < 600 )) || { echo "not enough free memory for one group: $(free_mb) MB"; exit 1; }
-  sleep 5
-done
 for i in "${!groups[@]}"; do
-  while (( $(jobs -rp | wc -l) >= slots )); do wait -n; done
   mkdir -p "$stores/$i"
   # shellcheck disable=SC2086
-  { "$blood" --db "$stores/$i" test ${groups[$i]} --frozen --engine vm "${skip[@]}" > "$logs/$i" 2>&1 ; echo "$?" > "$logs/$i.rc"; echo "$SECONDS" > "$logs/$i.s"; } 9>&- &
+  { in_place "$blood" --db "$stores/$i" test ${groups[$i]} --frozen --engine vm "${skip[@]}" > "$logs/$i" 2>&1 ; echo "$?" > "$logs/$i.rc"; echo "$SECONDS" > "$logs/$i.s"; } 8>&- &
 done
 wait
 status=0

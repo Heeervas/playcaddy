@@ -64,14 +64,22 @@ For a screen `X` (`hub`, `posters`, `aura`, `drawer`, `facets`):
 - 1,420 visible games belong to no store. Name their console, if any; nothing for a PC game.
 - Text cut although there is room is the most frequent mistake: a label hugging its own width inside a parent that hugs too. Give it a measured width or Fill.
 - Hugging children are fitted inside their parent, so a tooltip needs a measured fixed width.
-- `scripts/test.sh` runs one suite at a time on this machine and as many groups as fit in free memory (a group peaks near 2.5 GB). Use it instead of starting several `blood test` by hand.
+- `scripts/test.sh` shares three places between every worktree and starts a group only when memory allows (a group peaks near 2.5 GB), so a single test does not wait for somebody's whole suite. Use it instead of starting `blood test` by hand.
 - The host dithers gradients, not plain fills or pictures. A small blurred picture multiplied down on the CPU shows squares: keep it at full strength and dim it with a gradient rect.
 - Pass `decode_art` the size a picture is drawn at; it unpacks a large JPEG no further than that.
 - In the photo log `build_us` is our own work; `frame_us` adds the graphics card and any wait for it, so a busy PC inflates it.
 - One Blood store runs one command at a time; the Windows PC has one build slot, guarded by `scripts/win-ui.sh`.
 
+- A Blood store belongs to the worktree that made it, whatever folder a command runs in. `scripts/test.sh` keeps one per worktree, also for `-k "words"` and `--native`.
+- Only an element with a click feels the pointer. Where a click should do nothing, `.Hub(.Rest)`.
+- A new C function must be listed in `ffi.symbols` of `ui/app/package.blood`; only the Windows build notices a missing one.
+- The window host keeps a copy of every uploaded picture in main memory (up to 64 MB) and the driver up to three transfer copies. Never enlarge art on the CPU, and let big art go when its page closes (`rest`).
+- ClearType must be off before the window opens (`BLOOD_UI_CLEARTYPE=0`): over art it leaves coloured edges.
+- Blood accepts the graphics library's headers on Linux only from the system's folders. `scripts/local-ui.sh` shows them there to its own commands and installs nothing.
+- One long Astra review at a time: several together run the local router out of memory, and every review comes back empty.
+
 ## Checks
-`scripts/test.sh`, then `scripts/win-ui.sh shot SCENES OUTDIR` and look at every photo. The capture prints frame times, layout and contrast findings. Photographs prove looks only: borderless, controller and sustained frame time need the real window, which opens on his PC only with his OK.
+`scripts/test.sh`, then `scripts/local-ui.sh` for layout, text and focus on this machine (no Windows fonts, icons or artwork), then `scripts/win-ui.sh shot SCENES OUTDIR` for the final look, speed and memory. Look at every photo. The capture prints frame times, layout and contrast findings. Photographs prove looks only: borderless, controller and sustained frame time need the real window, which opens on his PC only with his OK.
 
 ## Checkpoint
 - 2026-12-27: base, capture tool and Editorial Cinema built on real data; seams above compile.
@@ -79,3 +87,5 @@ For a screen `X` (`hub`, `posters`, `aura`, `drawer`, `facets`):
 - 2026-12-27: the rest fixed with tests: one gate for keyboard and controller behind the lounge (the test fails without it), photographs replaced only when complete, scroll place kept when the filter panel opens, link names, code bodies. Two rounds is the limit, so nothing lands yet: the first screen's review must cover this commit too. Suite 642/642, native 15 database and 7 window tests.
 - 2026-12-27: store ids corrected from the real library (Xbox, EA; Amazon, Xbox Cloud and Oculus added), stores ordered by games held, main platform is his Windows PC, titles file under their first letter. Suite 647/647, native 15 and 7. Photographed: a game with no art at three widths, links by site name.
 - 2026-12-27: pictures unpacked at drawn size and cropped in place. Details, five scenes at three widths: private memory peak 117 MB (140 before, on slightly different scenes), 108 at the end; median frame 0.3 to 1.2 ms, worst 5.2 ms, offscreen on a quiet PC. Logos lighten only their dark pieces; `only_a_tool` is shared. Suite 649/649. Still over 120 MB in their last runs, before this change: posters 154, fullscreen 192.
+- 2026-12-28: every screen joined in `feat/w7-ui-joined`. First reviews: posters (Astra, two rounds), fullscreen and filters (Neon), drawer and hub (Astra): all FAIL on behaviour, none on design. Each builder fixes its own on top of the joined branch in one round; the coordinator checks the delta. Memory at rest on his PC: details 96 MB, home 85, fullscreen 81, after ten games 115. The PC went offline at 02:00, so the final look, speed and memory of the joined app are still to be measured there.
+- 2026-12-28: both Steam plugins on `main` (46 of 46). Fullscreen's five blocking findings fixed, checked and merged into `feat/w7-ui-joined`. Used with real keys and mouse on an invisible screen at 760, 1000 and 2560 wide: the app opens on the game he played last, typing shows the best match, Down leaves the search box, a heading of the table goes back to the first rows.

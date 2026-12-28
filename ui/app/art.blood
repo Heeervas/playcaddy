@@ -34,6 +34,8 @@ priv struct ArtState {
     loaded_at: u64 = 0,
     /// Nothing was loaded since the last rest.
     rested: bool = true,
+    /// Where that was: another page needs other pictures, even when it loads none.
+    place: Option<(playcaddy.renderer.Page, playcaddy.renderer.LibraryView, bool)> = .None,
 }
 
 priv fn library_want(state: playcaddy.renderer.RendererState, i: u64) -> ArtWant {
@@ -115,6 +117,11 @@ priv fn prepare_backdrop(mut state: playcaddy.renderer.RendererState, mut sh: ui
     let _ = state.backdrop.mark_prepare_failed(id, path, blur, .Some(id), path, blur, "Unavailable backdrop", mut sh)
 }
 
+// Fullscreen draws two large pictures as well, and never more than a few dozen covers.
+priv fn art_budget(state: playcaddy.renderer.RendererState) -> u64 {
+    if state.editor.current().meta.mode == .Fullscreen { ART_BYTES / 3 } else { ART_BYTES }
+}
+
 priv fn texture_bytes(key: i64) -> u64 {
     let (w, h) = playcaddy.renderer.texture_size(key)
     w.to_u64() * h.to_u64() * 4
@@ -125,7 +132,7 @@ priv fn has_room(state: playcaddy.renderer.RendererState, art: ArtState, key: i6
     if oldest_cover(art, art.turn).is_some() { return true }
     let bytes = texture_bytes(key)
     for held in state.cover_textures.keys() { bytes += texture_bytes(held) }
-    state.cover_textures.len() < COVER_LIMIT && bytes <= ART_BYTES
+    state.cover_textures.len() < COVER_LIMIT && bytes <= art_budget(state)
 }
 
 priv fn hero_wanted(live: Live, id: i64) -> bool {
@@ -136,6 +143,7 @@ priv fn hero_wanted(live: Live, id: i64) -> bool {
 priv fn request_art(mut live: Live, work: std.sync.Channel<Work>, now: u64) {
     let wants: Vec<ArtWant> = []
     let lounge = !fullscreen(live) && live.state.chrome.page == .Hub
+    if !fullscreen(live) { facets_ask(mut live, now / 1_000_000) }
     if fullscreen(live) { aura_art(live, mut wants) }
     else if lounge { hub_art(live, mut wants) }
     else if live.state.chrome.view == .Details { library_art(live.state, mut wants) }
@@ -154,13 +162,6 @@ priv fn request_art(mut live: Live, work: std.sync.Channel<Work>, now: u64) {
     let settled = now - live.art.selected_at >= SETTLE_NS
     // Art for the open game comes before the list's thumbnails, once the cursor rests.
     if settled && live.state.hero_subject() is .Some((id, cover)) && request_hero(mut live, id, cover, work) { return }
-    if fullscreen(live) && settled && live.art.selection is .Some(id) && live.state.game_backdrops.get_view(id) is .Some(path) {
-        let blur = live.state.editor.current().surfaces.backdrop_blur
-        if live.state.backdrop.needs_prepare(.Some(id), path, blur) {
-            live.loading = work.try_send(.Backdrop { id, path: path.to_owned(), blur }).is_ok()
-            return
-        }
-    }
     if next is .Some(i) && has_room(live.state, live.art, wants[i].key) {
         live.loading = work.try_send(.Cover { id: wants[i].key, path: wants[i].path.clone() }).is_ok()
     }
@@ -199,10 +200,13 @@ priv fn rest_due(mut art: ArtState, loading: bool, now: u64) -> bool {
 /// Windows keeps a copy of every picture in the app's memory besides the graphics card's. Once the
 /// reader stops, only the pictures on screen and next to it stay, and the freed memory goes back.
 priv fn rest(mut live: Live, mut sh: ui.Window, now: u64) needs { ui.WindowHost, Feedback } {
-    if !rest_due(mut live.art, live.loading, now) { return }
+    let place: Option<(playcaddy.renderer.Page, playcaddy.renderer.LibraryView, bool)> = .Some((live.state.chrome.page, live.state.chrome.view, fullscreen(live)))
+    let moved = place != live.art.place
+    live.art.place = place
+    if !rest_due(mut live.art, live.loading || moved, now) { return }
     for _ in 0..REST_STEP {
         let .Some(id) = oldest_cover(live.art, live.art.turn) else {
-            if live.state.hero_subject().is_none() { live.state.art.release(mut sh) }
+            if live.state.hero_subject().is_none() || live.state.hero_frame().is_none() { live.state.art.release(mut sh) }
             if std.os.target() is .Windows { let _ = Feedback.give_back() }
             live.art.rested = true
             return
@@ -219,7 +223,7 @@ priv fn upload_cover(mut state: playcaddy.renderer.RendererState, mut art: ArtSt
     }
     let bytes: u64 = pixels.len()
     for key in state.cover_textures.keys() { bytes += texture_bytes(key) }
-    while state.cover_textures.len() >= COVER_LIMIT || bytes > ART_BYTES {
+    while state.cover_textures.len() >= COVER_LIMIT || bytes > art_budget(state) {
         // Never evict what is on screen: a view larger than the budget leaves the rest without art.
         let .Some(victim) = oldest_cover(art, art.turn) else { return }
         drop_cover(mut state, mut art, victim, mut sh)
