@@ -8,11 +8,9 @@ priv const INSPECTOR_STOPS: u64 = 7
 
 /// Buttons, then tabs, in keyboard order.
 pub fn RendererState.inspector_actions(s: RendererState, id: i64) -> Vec<RendererMsg> {
-    let rest: Vec<RendererMsg> = [.Favorite(id), .Inspect(id), .Context(id), .Tab(0), .Tab(2), .Tab(3)]
-    let able = s.games.get_view(s.nav.selected_index) is .Some(g) && g.id == id && s.main_action(g).is_some()
-    if !able { return rest }
-    let stops: Vec<RendererMsg> = [.Primary(id)]
-    stops.append_move(move rest)
+    let stops: Vec<RendererMsg> = []
+    if s.games.get_view(s.nav.selected_index) is .Some(g) && g.id == id && s.main_action(g).is_some() { stops.push(.Primary(id)) }
+    stops.append_move([.Favorite(id), .Inspect(id), .Context(id), .Tab(0), .Tab(2), .Tab(3)])
     stops
 }
 
@@ -50,9 +48,12 @@ priv fn draw_inspector(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme
             v.col("head", ui.Box { pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 4.0 } }) { v =>
                 v.col("title", ui.Box { pad: ui.Insets.xy(3.0, 0.0) }) { v =>
                     let year = if s.metadata.game_id == g.id { s.metadata.year.clone() } else { "" }
-                    let place = origin(s.chrome, g)
-                    v.text("from", if year.is_empty() || place.is_empty() { "$place$year" } else { "$place · $year" }, look.note)
-                    v.spacer("a", .Fill, .Fixed(4.0))
+                    let place = if s.chrome.fields.store { origin(s.chrome, g) } else { "" }
+                    if !year.is_empty() || !place.is_empty() {
+                        let from = if year.is_empty() || place.is_empty() { "$place$year" } else { "$place · $year" }
+                        v.text("from", one_line(mut v, from, type_font(t, 0.88, ui.FACE_USER), inner), look.note)
+                        v.spacer("a", .Fill, .Fixed(4.0))
+                    }
                     inspector_name(t, g.name, inner, mut v)
                 }
                 v.spacer("b", .Fill, .Fixed(12.0))
@@ -61,8 +62,15 @@ priv fn draw_inspector(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme
             }
             v.scroll("content-${g.id}-$tab", ui.Box { h: .Fill, style: page }) { v =>
                 v.col("page", ui.Box { pad: ui.Insets { left: 19.0, top: 14.0, right: 19.0, bottom: 24.0 } }) { v =>
-                    // Until this game's data arrives, its page stays empty instead of claiming there is none.
-                    if s.metadata.game_id != g.id { return }
+                    // During a selection change only show known facts for the new game.
+                    if s.metadata.game_id != g.id {
+                        if tab == 0 {
+                            let facts = s.chrome.game_facts(g, s.metadata)
+                            facts.retain { fact => !fact.1.is_empty() }
+                            stat_pairs(t, look, facts, inner, mut v)
+                        }
+                        return
+                    }
                     match tab {
                         0 => inspector_summary(s, t, look, g, s.metadata, inner, mut v),
                         1 => inspector_awards(t, look, g.id, s.metadata, inner, mut v),
@@ -78,19 +86,22 @@ priv fn inspector_summary(s: RendererState, t: playcaddy.theme_engine.ResolvedTh
     let font = type_font(t, 1.0, ui.FACE_USER)
     if !d.developers.is_empty() { v.text("studio", one_line(mut v, d.developers, font, width), look.body) }
     if !d.genres.is_empty() { v.text("genre", one_line(mut v, d.genres, font, width), look.muted) }
-    v.spacer("a", .Fill, .Fixed(16.0))
-    let awards = if d.awards.is_empty() { "" } else { "${d.awards_unlocked}/${d.awards.len()}" }
-    stat_pairs(look, [("Tiempo", play_time(g, d.awards_unlocked)), ("Logros", awards), ("Crítica", if d.critic is .Some(n) { "$n/100" } else { "" }), ("HLTB", hltb_range(g, d))], width, mut v)
-    if !d.awards.is_empty() {
+    let f = s.chrome.fields
+    let facts = s.chrome.game_facts(g, d)
+    if !facts.is_empty() {
+        v.spacer("a", .Fill, .Fixed(16.0))
+        stat_pairs(t, look, facts, width, mut v)
+    }
+    if f.awards && !d.awards.is_empty() {
         v.spacer("b", .Fill, .Fixed(16.0))
         meter(mut v, look, "awards", d.awards_unlocked.to_f32() / d.awards.len().to_f32(), width, 6.0, ink_to_ui_color(t.palette.accent))
     }
     v.spacer("c", .Fill, .Fixed(22.0))
     let first = false
-    if !d.platforms.is_empty() { section(mut v, look, mut first, "platforms", "Plataformas") { v => v.text_box("text", d.platforms, .Fill, .Hug, look.body) } }
+    if f.store && !d.platforms.is_empty() { section(mut v, look, mut first, "platforms", "Plataformas") { v => v.text_box("text", d.platforms, .Fill, .Hug, look.body) } }
     let about = synopsis(d.prose)
     if !about.is_empty() { section(mut v, look, mut first, "about", "De qué va") { v => prose_blocks(t, look, about, width, false, mut v) } }
-    shelf(t, look, g, d, width, mut first, mut v)
+    shelf(t, look, g, d, f, width, mut first, mut v)
     plugin_sections(s, t, look, g.id, width, mut first, mut v)
 }
 
@@ -143,22 +154,23 @@ priv fn inspector_activity(t: playcaddy.theme_engine.ResolvedTheme, look: Look, 
         total += day.seconds
         most = std.num.max(most, day.seconds)
     }
-    stat_pairs(look, [("Sesiones", "${d.sessions}"), ("Última vez", d.last_played.clone()), ("Media por día jugado", duration(total / d.days.len().to_i64())), ("Tu mejor día", duration(most))], width, mut v)
+    stat_pairs(t, look, [("Sesiones", "${d.sessions}"), ("Última vez", d.last_played.clone()), ("Media por día jugado", duration(total / d.days.len().to_i64())), ("Tu mejor día", duration(most))], width, mut v)
     v.spacer("a", .Fill, .Fixed(22.0))
     let first = false
     if d.activity.len() > 2 { section(mut v, look, mut first, "chart", "Cuándo has jugado") { v => activity_chart(mut v, t, look, d, width, 120.0) } }
     day_log(t, look, d, width, most, mut first, mut v)
 }
 
-/// Four figures, two by two.
-priv fn stat_pairs(look: Look, facts: [(str, str); 4], width: f32, mut v: ui.View<RendererMsg>) {
+/// Only the enabled facts take space, two per row.
+priv fn stat_pairs(t: playcaddy.theme_engine.ResolvedTheme, look: Look, facts: [(str, str)], width: f32, mut v: ui.View<RendererMsg>) {
+    let figure = ink_text(mut v, ink_to_ui_color(t.palette.text), type_font(t, 1.0, ui.FACE_SEMIBOLD))
     v.col("facts", ui.Box { gap: 14.0 }) { v =>
-        for line in 0..2u64 {
+        for line in 0..(facts.len() + 1) / 2 {
             v.row("pair-$line", ui.Box {}) { v =>
-                for i in line * 2..line * 2 + 2 {
+                for i in line * 2..std.num.min(line * 2 + 2, facts.len()) {
                     v.col("fact-$i", ui.Box { w: .Fixed(width * 0.5), gap: 2.0 }) { v =>
-                        v.text("label", facts[i].0, look.note)
-                        v.text("value", if facts[i].1.is_empty() { "Sin datos" } else { facts[i].1.clone() }, if facts[i].1.is_empty() { look.muted } else { look.strong })
+                        v.text_box("label", facts[i].0, .Fill, .Hug, look.note)
+                        v.text_box("value", if facts[i].1.is_empty() { "Sin datos" } else { facts[i].1.clone() }, .Fill, .Hug, if facts[i].1.is_empty() { look.muted } else { figure })
                     }
                 }
             }
@@ -195,7 +207,7 @@ priv fn inspector_buttons(s: RendererState, t: playcaddy.theme_engine.ResolvedTh
             v.row("main", ui.Box { w: .Hug, pad: ui.Insets.all(3.0), style: ring }) { v =>
                 primary_button(mut v, t, "play", glyph, tracked(std.text.upper(label)), 40.0, t.radii.control, .Primary(g.id))
             }
-        } else {
+        } else if s.chrome.fields.status {
             // As far in as the text above and below it.
             v.spacer("lead", .Fixed(1.0), .Fixed(1.0))
             v.text("absent", "Sin instalar", look.muted)
