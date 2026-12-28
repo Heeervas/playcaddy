@@ -1,0 +1,201 @@
+namespace playcaddy.gui
+
+test "pr7b: accounts appear first, with searchable names and actions independent of plugin activation" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .Settings, 1)
+    let rows = live.state.chrome.drawer.settings.stores.clone()
+    assert [r.name.clone() for r in rows] == ["Steam", "Xbox", "Epic Games", "GOG", "EA", "PlayStation", "Ubisoft Connect", "Battle.net"]
+    assert rows[0].action() == "Conectar"
+    for i in 1..rows.len() { assert rows[i].action() == "Iniciar sesión" && !rows[i].connected }
+    for query in ["tiendas", "cuentas", "iniciar sesion", "conectar"] {
+        dispatch_click(mut live, .Drawer(.Query(query.clone())), 2)
+        assert live.state.chrome.drawer.settings.stores.len() == 8
+    }
+    for row in rows {
+        dispatch_click(mut live, .Drawer(.Query(row.provider.clone())), 3)
+        assert live.state.chrome.drawer.settings.stores.len() == 1 && live.state.chrome.drawer.settings.stores[0].provider == row.provider
+    }
+    live.drawer.store_statuses.insert("epic", .Expired)
+    dispatch_click(mut live, .Drawer(.Query("epic")), 4)
+    let epic = live.state.chrome.drawer.settings.stores[0]
+    assert epic.status == "Caducada" && epic.action() == "Iniciar sesión"
+}
+
+priv fn store_edit(mut live: Live, id: str, text: str) {
+    dispatch_click(mut live, .Drawer(.StoreTokenText(id.clone(), playcaddy.renderer.StoreInput { edit: std.Redacted.new(text.clone()) })), 2)
+}
+
+test "pr7b: discard token on collapse or close, ignore stale answers and mismatched providers" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .Settings, 1)
+    live.pending.clear()
+    dispatch_click(mut live, .Drawer(.StoreSignIn("https://example.invalid")), 1)
+    assert live.pending.is_empty()
+    dispatch_click(mut live, .Drawer(.StoreSignIn("epic")), 1)
+    dispatch_click(mut live, .Drawer(.Close), 2)
+    drawer_update(mut live, .Store { provider: "epic", status: .NotConnected, manual: true, note: "", bad: false })
+    assert !live.state.chrome.drawer.open && live.drawer.store_editor.is_empty()
+    dispatch_click(mut live, .Settings, 3)
+    for next in [playcaddy.renderer.DrawerMsg.StoreCancel, .Query("xbox"), .Close] {
+        dispatch_click(mut live, .Drawer(.Query("")), 4)
+        dispatch_click(mut live, .Drawer(.StoreSignIn("epic")), 5)
+        drawer_update(mut live, .Store { provider: "epic", status: .NotConnected, manual: true, note: "", bad: false })
+        store_edit(mut live, "epic", "fixture")
+        assert !live.drawer.store_token.token.expose().is_empty()
+        live.pending.clear()
+        dispatch_click(mut live, .Drawer(.StoreTokenSave("xbox")), 6)
+        assert live.pending.is_empty()
+        dispatch_click(mut live, .Drawer(next.clone()), 7)
+        assert live.drawer.store_token.token.expose().is_empty() && live.drawer.store_editor.is_empty()
+    }
+}
+
+test "pr7b: Steam opens inline, hides its key and disconnects without disabling the local scanner" {
+    let live = shell_fixture()?
+    live.drawer.fields = [playcaddy.app.PluginField { plugin: "steam-library", key: "api_key", kind: .Secret, label: "Clave" },
+        playcaddy.app.PluginField { plugin: "steam-library", key: "steam_id", kind: .Text, label: "Steam ID", stored: true }]
+    dispatch_click(mut live, .Settings, 1)
+    dispatch_click(mut live, .Drawer(.StoreSignIn("steam")), 2)
+    store_edit(mut live, "steam", "fixture")
+    let fields = live.state.chrome.drawer.settings.steam_fields.clone()
+    assert fields.len() == 2 && fields[0].changed && fields[0].value == "*******"
+    dispatch_click(mut live, .Drawer(.FieldSave("steam-library", "api_key")), 3)
+    assert live.drawer.steam_key.token.expose().is_empty()
+    assert live.pending.pop()? is .Drawer(.Field { secret: true, typed, .. }) && typed.expose() == "fixture"
+    let stored = live.drawer.fields.clone()
+    stored[0].stored = true
+    drawer_update(mut live, .Field { plugin: "steam-library", key: "api_key", typed: std.Redacted.new("fixture"), result: .Some(.Stored), fields: stored })
+    assert live.state.chrome.drawer.settings.stores[0].connected && live.drawer.store_editor.is_empty()
+    dispatch_click(mut live, .Drawer(.StoreSignOut("steam")), 4)
+    assert live.pending.pop()? is .Drawer(.Field { key: "api_key", secret: true, typed, .. }) && typed.expose().is_empty()
+}
+
+test "pr7b: a manual store sync respects an explicit disable and uses the declared account action" {
+    let live = shell_fixture()?
+    live.drawer.manifests = [playcaddy.model.PluginManifest { activation_actions: ["ubisoft.sync"], ..plugin_fixture("ubisoft-library") }]
+    live.drawer.store_statuses.insert("ubisoft", .Connected("now"))
+    settings_load(mut live, [])
+    dispatch_click(mut live, .Settings, 1)
+    dispatch_click(mut live, .Drawer(.StoreSync("ubisoft")), 2)
+    assert live.pending.pop()? is .Invoke { plugin: "ubisoft-library", action: "ubisoft.sync", game: .None }
+    dispatch_click(mut live, .Drawer(.Plugin("ubisoft-library")), 3)
+    live.pending.clear()
+    dispatch_click(mut live, .Drawer(.StoreSync("ubisoft")), 4)
+    assert live.pending.is_empty() && live.state.chrome.drawer.note.bad
+}
+
+/// Fixed synthetic envelope: no plaintext on disk, no live browser, no Windows credentials.
+priv layer AccountKeys: playcaddy.app.PluginKeys {
+    fn seal(binding: str, secret: std.Redacted<str>) -> Option<Vec<u8>> {
+        if binding == "auth_session:epic" && secret.expose().ends_with("\n\nfixture") { .Some([42]) } else { .None }
+    }
+    fn open(binding: str, sealed: Vec<u8>) -> Option<std.Redacted<str>> {
+        if binding != "auth_session:epic" || sealed != [42] { return .None }
+        .Some(std.Redacted.new("1970-01-01T00:00:00Z\n\nfixture"))
+    }
+    fn pkce() -> Option<playcaddy.app.SignInProof> {
+        .Some(playcaddy.app.SignInProof { state: "0123456789abcdefghijklm", challenge: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+            verifier: std.Redacted.new("verifier-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ") })
+    }
+    fn webview(provider: str, url: str, callback: str, _title: str) -> playcaddy.app.SignInWindow {
+        if provider != "epic" || !url.contains("client_id=fixture") { return .Failed }
+        .Callback(std.Redacted.new("$callback?code=example&state=0123456789abcdefghijklm"))
+    }
+}
+
+priv layer AccountBrowser: playcaddy.app.GameHost {
+    fn start(plan: playcaddy.launch.LaunchPlan) fails { playcaddy.app.AppError } {
+        if !plan.suppress_focus_steal || !(plan.target is .UriScheme { scheme: "https", uri: "https://www.epicgames.com/id/login" }) {
+            fail playcaddy.app.AppError.Launch
+        }
+    }
+    fn exited() -> bool { true }
+}
+
+@tag("gui_native")
+test "pr7b: browser fallback, sealed save, account and plugin badges, sync and disconnect" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, AccountKeys, AccountBrowser, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/profile")?
+        let app = playcaddy.app.AppRuntime.open("/profile", playcaddy.app.Startup {}, "locales")?
+        let live = shell_fixture()?
+        live.drawer.manifests = [playcaddy.model.PluginManifest { activation_events: ["library.sync_requested"], ..plugin_fixture("epic-library") }]
+        settings_load(mut live, [("plugins.enabled_plugins", "[\"epic-library\"]")])
+        dispatch_click(mut live, .Settings, 1)
+        live.pending.clear()
+        dispatch_click(mut live, .Drawer(.StoreSignIn("epic")), 2)
+        let .Store(start) = live.pending.pop()? else { fail NotFound {} }
+        let answer = store_work(mut app, start)
+        assert answer is .Store { manual: true, bad: false, .. }
+        drawer_update(mut live, answer)
+        store_edit(mut live, "epic", "fixture")
+        assert !live.state.chrome.drawer.settings.stores[2].field.value.contains("fixture")
+        dispatch_click(mut live, .Drawer(.StoreTokenSave("epic")), 3)
+        assert live.drawer.store_token.token.expose().is_empty()
+        let .Store(save) = live.pending.pop()? else { fail NotFound {} }
+        drawer_update(mut live, store_work(mut app, save))
+        assert app.store_auth_status("epic") is .Connected(_) && badge(live, "epic-library")? == "Conectada"
+        let row = live.state.chrome.drawer.settings.stores[2].clone()
+        assert row.connected && row.status == "Conectada" && row.action() == "Sincronizar" && !row.open
+        dispatch_click(mut live, .Drawer(.StoreSync("epic")), 4)
+        assert live.pending.pop()? is .Drawer(.PluginSync("epic-library"))
+        dispatch_click(mut live, .Drawer(.StoreSignOut("epic")), 5)
+        let .Store(drop) = live.pending.pop()? else { fail NotFound {} }
+        drawer_update(mut live, store_work(mut app, drop))
+        assert app.store_auth_status("epic") == .NotConnected && badge(live, "epic-library")? == "Solo local"
+        assert live.state.chrome.drawer.settings.stores[2].action() == "Iniciar sesión"
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PLAYCADDY_EPIC_CLIENT_ID", "fixture")])?) } {
+            let callback = store_work(mut app, .StoreSignIn("epic"))
+            assert callback is .Store { status: .NotConnected, manual: true, note, .. } && note.contains("Autorización")
+            assert app.store_auth_status("epic") == .NotConnected
+        }
+    }
+}
+
+@tag("gui_native")
+test "pr7b: only editor and studio show the preview and all eight account buttons fit without scrolling" {
+    let live = shell_fixture()?
+    settings_load(mut live, [("appearance.reduced_motion", "true")])
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 2560.0, 1440.0)
+    let fake = ui.FakeShell {}
+    let preview = ui.key("live").child("root").child("drawer").child("preview")
+    for tab in [0u64, 1, 2] {
+        dispatch_click(mut live, .Drawer(.Tab(tab)), 1)
+        scene.invalidate()
+        let _ = scene.step_with(live, mut fake, ui.OutlineText { advance: 8.5 }, draw_live)
+        assert scene.rect_of(preview).is_some() == (tab != 0)
+        if tab != 0 { continue }
+        let scroll = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)
+        let stores = scroll.child("page").child("stores")
+        for id in STORES {
+            let .Some(button) = scene.rect_of(stores.child(id).child("actions").child("action")) else { fail NotFound {} }
+            assert button.h >= 32.0 && button.y + button.h <= 720.0
+        }
+        live.drawer.store_statuses.insert("epic", .Connected("now"))
+        project(mut live)
+        click_node(mut live, mut scene, stores.child("epic").child("actions").child("disconnect"))?
+        assert live.pending.any({ w => w is .Store(.StoreSignOut("epic")) })
+    }
+}
+
+@tag("gui_native")
+test "pr7b: expanded plugin sign-in receives masked edits and clears them when the group closes" {
+    let live = shell_fixture()?
+    live.drawer.manifests = [plugin_fixture("epic-library")]
+    settings_load(mut live, [("appearance.reduced_motion", "true")])
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 2560.0, 1440.0)
+    dispatch_click(mut live, .Settings, 1)
+    dispatch_click(mut live, .Drawer(.Query("epic")), 2)
+    let page = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer).child("page")
+    let card = page.child("group-plugins").child("in-0").child("plugin-epic-library")
+    let copy = card.child("main").child("copy")
+    click_node(mut live, mut scene, copy)?
+    assert scene.rect_of(copy) is .Some(rect) && rect.h >= 48.0
+    click_node(mut live, mut scene, card.child("actions").child("action"))?
+    assert live.pending.pop()? is .Store(.StoreSignIn("epic"))
+    drawer_update(mut live, .Store { provider: "epic", status: .NotConnected, manual: true, note: "", bad: false })
+    click_node(mut live, mut scene, card.child("session").child("token"))?
+    scene.input_with(mut live, .Commit { text: "fixture" }, draw_live, live_message)
+    assert live.state.chrome.drawer.settings.stores[0].field.value == "*******"
+    click_node(mut live, mut scene, copy)?
+    assert live.drawer.store_token.token.expose().is_empty()
+}

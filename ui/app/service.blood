@@ -14,6 +14,7 @@ priv enum Work {
     Hub(HubAsk),
     Posters(PostersAsk),
     Drawer(DrawerAsk),
+    Store(StoreAsk),
     Library(LibraryAsk),
     Aura(AuraAsk),
     Facets(FacetsAsk),
@@ -74,7 +75,7 @@ priv fn process_request(bridge: Shared<Mutex<Bridge>>, request: ProcessRequest) 
     }
 }
 
-priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: std.sync.Channel<Update>)
+priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: std.sync.Channel<Update>, clients: std.sys.EnvMap)
     needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.LinkHost, playcaddy.app.PluginKeys } fails { playcaddy.app.AppError } {
     match work {
         .Begin(_) | .Finish | .Look(_) | .Library(_) | .Updater(_, _) => fail playcaddy.app.AppError.InvalidAction,
@@ -91,7 +92,90 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
         .Posters(ask) => { let _ = updates.send(.Posters(posters_work(app, ask)?)) },
         .Facets(ask) => { let _ = updates.send(.Facets(facets_answer(app, ask)?)) },
         .Aura(ask) => { let _ = updates.send(.Aura(aura_work(app, ask)?)) },
-        .Drawer(ask) => { let _ = updates.send(.Drawer(drawer_work(mut app, ask)?)) },
+        .Drawer(ask) => {
+            if ask is .Start { let _ = updates.send(.Drawer(store_statuses(app))) }
+            let _ = updates.send(.Drawer(drawer_work(mut app, ask)?))
+        },
+        .Store(ask) => {
+            let answer = provide { std.sys.Env.Fixed(clients.clone()) } { store_work(mut app, ask) }
+            let _ = updates.send(.Drawer(move answer))
+        },
+    }
+}
+
+/// Account requests have their own route like library tools. No tokens come back in DrawerData.
+priv enum StoreAsk {
+    Statuses,
+    SteamKey,
+    StoreSignIn(str),
+    StoreTokenSave(str, std.Redacted<str>),
+    StoreSignOut(str),
+}
+
+priv fn store_statuses(app: playcaddy.app.AppRuntime) -> DrawerData needs { std.sys.Fs, std.sys.Clock, playcaddy.app.PluginKeys } {
+    let statuses: Map<str, playcaddy.app.StoreAuthStatus> = []
+    for id in STORES {
+        if id != "steam" { statuses.insert(id.clone(), app.store_auth_status(id)) }
+    }
+    .Stores(statuses)
+}
+
+/// The same HTTPS dispatch as game links. Neither manifests nor user input supply a URL.
+priv fn open_store_page(id: str) -> bool needs { playcaddy.app.GameHost } {
+    let uri = match id {
+        "steam" => "https://steamcommunity.com/dev/apikey",
+        "epic" => "https://www.epicgames.com/id/login",
+        "gog" => "https://auth.gog.com/auth",
+        "ea" => "https://accounts.ea.com/",
+        "xbox" => "https://login.live.com/",
+        "playstation" => "https://ca.account.sony.com/api/v1/ssocookie",
+        "ubisoft" => "https://connect.ubisoft.com/",
+        "battlenet" => "https://account.battle.net/",
+        _ => return false,
+    }
+    (try playcaddy.app.GameHost.start(playcaddy.launch.LaunchPlan {
+        game_id: 0, action_origin: "playcaddy", action_name: "Abrir", action_ordinal: 0,
+        target: .UriScheme { scheme: "https", uri }, suppress_focus_steal: true,
+    })).is_ok()
+}
+
+priv fn store_work(mut app: playcaddy.app.AppRuntime, ask: StoreAsk) -> DrawerData
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, playcaddy.app.GameHost, playcaddy.app.PluginKeys } {
+    let id = match ask {
+        .Statuses => return store_statuses(app),
+        .SteamKey => return if !app.read_only && open_store_page("steam") { .Done } else { .Told("No se pudo abrir Steam.", true) },
+        .StoreSignIn(id) | .StoreTokenSave(id, _) | .StoreSignOut(id) => id.clone(),
+    }
+    let result = if app.read_only || STORES.find_index({ p => p == id }).is_none() || id == "steam" {
+        StoreResult { note: "No se puede cambiar esta cuenta.", bad: true }
+    } else if ask is .StoreTokenSave(_, token) {
+        match try app.save_store_session(id, token, "") {
+            .Ok(_) => StoreResult { note: "Sesión guardada." },
+            .Err(.InvalidAction) => StoreResult { note: "Token no válido. Comprueba el formato.", manual: true, bad: true },
+            .Err(_) => StoreResult { note: "No se pudo guardar la sesión protegida.", manual: true, bad: true },
+        }
+    } else if ask is .StoreSignOut(_) {
+        if (try app.clear_store_session(id)).is_ok() { StoreResult { note: "Cuenta desconectada." } }
+        else { StoreResult { note: "No se pudo desconectar la cuenta.", bad: true } }
+    } else { begin_signin(id) }
+    let status = app.store_auth_status(id)
+    .Store { provider: id, status, manual: result.manual, note: result.note, bad: result.bad }
+}
+
+priv struct StoreResult { note: str, manual: bool = false, bad: bool = false }
+
+priv fn begin_signin(id: str) -> StoreResult needs { std.sys.Env, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.PluginKeys } {
+    match playcaddy.app.begin_store_webview_signin(id) {
+        .NotConfigured | .Unsupported => {
+            let opened = open_store_page(id)
+            StoreResult { manual: true, bad: !opened, note: if opened { "" } else { "No se pudo abrir el navegador. Puedes pegar un token." } }
+        },
+        // A PKCE grant still needs a provider exchange. Never save the code as a session.
+        .Exchange(_) => StoreResult { manual: true, note: "Autorización recibida. Falta el token de sesión." },
+        .Cancelled => StoreResult { note: "Inicio de sesión cancelado." },
+        .TimedOut => StoreResult { note: "Se agotó el tiempo. Vuelve a iniciar sesión.", bad: true },
+        .CleanupFailed => StoreResult { note: "No se pudo cerrar el navegador integrado.", bad: true },
+        .Failed => StoreResult { note: "No se pudo iniciar sesión. Vuelve a intentarlo.", bad: true },
     }
 }
 
@@ -151,12 +235,14 @@ priv fn decode_logo(path: str) -> playcaddy.renderer.Picture needs { std.sys.Fs 
     fitted
 }
 
-priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>)
+/// Only startup can read the process environment. Pass the public PLAYCADDY_*_CLIENT_ID
+/// entries here; an unregistered distribution uses the browser and manual token entry.
+priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, clients: std.sys.EnvMap = std.sys.EnvMap.empty())
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.StorePlaces } {
     loop {
         let .Some(.Begin(session)) = (try work.recv()).ok() else { break }
         let owned = session.take()
-        service_loop(mut owned, work, updates)
+        service_loop(mut owned, work, updates, clients)
         owned.stop_measuring()
         let _ = updates.send(.Finished(Box.new(move owned)))
     }
@@ -165,7 +251,7 @@ priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Up
 /// How soon a working plugin gets its next answer.
 priv const PLUGIN_TURN: u64 = 2_000_000
 
-priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>)
+priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, clients: std.sys.EnvMap)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.StorePlaces } {
     let runner = playcaddy.app.PluginRunner.new()
     let updater = new_updater(playcaddy.app.LinkHost.own_exe())
@@ -206,7 +292,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                         load_updates(mut updater, app)
                         report_update(updater, updates)
                     }
-                    service_command(mut app, command, updates) catch { e => {
+                    service_command(mut app, command, updates, clients) catch { e => {
                         if command is .Link(.ToggleFavorite(target)) { reconcile_favorite = (try std.num.parse_i64(target)).ok() }
                         if !app.has_said() { let _ = updates.send(.Problem(e)) }
                     } }
