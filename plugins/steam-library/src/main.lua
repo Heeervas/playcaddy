@@ -475,7 +475,7 @@ local function refused(method, reply, err)
     end
     local status = tonumber(reply.status_code or reply.status)
     if status and (status < 200 or status >= 300) then
-        return 'HTTP ' .. status
+        return 'respuesta ' .. status
     end
     if status or reply.ok == true or reply.success == true then
         return nil
@@ -509,8 +509,10 @@ local function http_reason(status)
     elseif status == 429 then
         return 'Steam pide esperar un rato'
     end
-    return 'Steam no responde bien (HTTP ' .. status .. ')'
+    return 'Steam no responde bien (respuesta ' .. status .. ')'
 end
+
+local UNCLEAR = 'Steam ha contestado algo que no se entiende'
 
 -- GET a JSON document; `keep` names the members the caller reads.
 -- `handle` stands for his key and his Steam number, which the app adds.
@@ -523,9 +525,9 @@ local function http_get(url, keep, max_bytes, handle)
     elseif max_bytes and #raw > max_bytes then
         return nil, 'tienes demasiados juegos para traerlos de una vez', true
     end
-    local reply, err = decode_http(raw, keep)
+    local reply = decode_http(raw, keep)
     if not reply then
-        return nil, err
+        return nil, UNCLEAR
     end
     local status = tonumber(reply.status_code or reply.status) or 200
     if status < 200 or status >= 300 then
@@ -808,7 +810,7 @@ local function parse_appmanifest_acf(acf_text, library_path)
 
     return {
         appid = string.format("%.0f", appid),
-        name = name ~= "" and name or ("Steam App " .. appid),
+        name = name ~= "" and name or ("Juego de Steam " .. appid),
         installdir = installdir,
         install_directory = install_directory,
         install_size = size_on_disk and floor(size_on_disk) or nil,
@@ -867,11 +869,11 @@ end
 local function store_details(doc, appid)
     local key = tostring(appid)
     if type(doc) ~= "table" or type(doc[key]) ~= "table" then
-        return nil, "Steam no conoce el juego " .. key
+        return nil, "Steam no conoce este juego"
     end
     local entry = doc[key]
     if entry.success ~= true or type(entry.data) ~= "table" then
-        return nil, "Steam no da datos del juego " .. key
+        return nil, "Steam no da datos de este juego"
     end
     local d = entry.data
     local genres = json_array({})
@@ -1123,9 +1125,9 @@ local function proposal_json(appid, name, fields, preserve_local, fingerprint)
         '{"plugin_id":"steam-library","source":"steam","store_game_id":"', appid,
         '","idempotency_key":"steam-library:game:', appid, ':', fingerprint,
         '","name":', json_string(name),
-        ',"actions":[{"ordinal":0,"name":"Play on Steam","action_type":"url","path":"steam://run/', appid,
+        ',"actions":[{"ordinal":0,"name":"Jugar en Steam","action_type":"url","path":"steam://run/', appid,
         '","arguments":"","working_dir":"","is_play_action":true}]',
-        ',"links":[{"name":"Steam Store","url":"https://store.steampowered.com/app/', appid, '/"}]',
+        ',"links":[{"name":"Steam","url":"https://store.steampowered.com/app/', appid, '/"}]',
         ',"playtime_merge_policy":"baseline_only_preserve_native","preserve_local_install_state":',
         tostring(preserve_local),
     }
@@ -1143,7 +1145,7 @@ end
 local function prepare_game(appid, game, loc, scan_clean, known, force)
     local name = loc and loc.name or trim(game.name)
     if name == '' then
-        name = 'Steam App ' .. appid
+        name = 'Juego de Steam ' .. appid
     end
     -- Only an installed manifest or a complete scan says where a game stands: a leftover
     -- manifest may belong to a game moved to a drive that is unplugged now.
@@ -1269,7 +1271,7 @@ local function run_sync(params)
         local title = pending[i]
         local err = propose(title.request, confirmed)
         if err then
-            errors[#errors + 1] = 'el juego ' .. title.appid .. ' de Steam no se pudo guardar: ' .. err
+            errors[#errors + 1] = 'No se pudo guardar uno de tus juegos de Steam: ' .. err
             title.fingerprint = nil
         else
             summary.proposed = summary.proposed + 1
@@ -1436,7 +1438,9 @@ function metadata_resolve(params_json)
         doc, derr = reply.body, reply.body_error
     end
     local meta
-    if not derr then
+    if derr then
+        derr = UNCLEAR
+    else
         meta, derr = store_details(doc, appid)
     end
     if derr then
@@ -1530,7 +1534,7 @@ function action_invoke(params_json)
         end
         return json_encode({ ok = true, action = action, appid = appid, uri = uri })
     end
-    return json_encode({ ok = false, error = "no conoce esa acción: " .. action })
+    return json_encode({ ok = false, error = "no conoce esa acción" })
 end
 
 function job_run(params_json)
@@ -1551,19 +1555,19 @@ function job_run(params_json)
     elseif kind == "steam.metadata_refresh" then
         return metadata_resolve(json_encode(params))
     end
-    return json_encode({ ok = false, error = "no conoce ese trabajo: " .. kind })
+    return json_encode({ ok = false, error = "no conoce ese trabajo" })
 end
 
 -- How long ago something was. Lua has no clock: the app sends the time with every call.
 local function ago(seconds)
     if seconds < 60 then
-        return 'hace un momento'
+        return 'Hace un momento'
     elseif seconds < 3600 then
-        return 'hace ' .. count(floor(seconds / 60), 'minuto', 'minutos')
+        return 'Hace ' .. count(floor(seconds / 60), 'minuto', 'minutos')
     elseif seconds < 86400 then
-        return 'hace ' .. count(floor(seconds / 3600), 'hora', 'horas')
+        return 'Hace ' .. count(floor(seconds / 3600), 'hora', 'horas')
     end
-    return 'hace ' .. count(floor(seconds / 86400), 'día', 'días')
+    return 'Hace ' .. count(floor(seconds / 86400), 'día', 'días')
 end
 
 -- What his card says: when it last looked, how many games, and what is missing if something is.
@@ -1573,7 +1577,7 @@ local function card_rows(params)
         rows[1] = { label = 'Última actualización', value = ago((tonumber(params.now_s) or last.at) - last.at) }
         rows[2] = { label = 'Juegos', value = string.format('%.0f', last.games) }
     else
-        rows[1] = { label = 'Última actualización', value = 'Todavía ninguna' }
+        rows[1] = { label = 'Última actualización', value = 'Nunca' }
     end
     if type(last) == 'table' and last.no_keys == true then
         -- Right until the next update, so it names that step too.

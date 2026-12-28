@@ -99,7 +99,7 @@ test('the button of a game writes only that game and its cover, and needs an acc
     same(imported, { cover = 'https://image.api.playstation.com/a.png' })
     same(view('game.context_actions').payload.actions[1].id, 'playstation.refresh')
     refused['media.import'] = 'failed'
-    fails(press('playstation.refresh'), 'Las horas ya están, pero no se pudo traer la carátula')
+    fails(press('playstation.refresh'), 'Las horas ya están, pero no se pudo traer la portada')
     on_copy('playstation-library', 'CUSA2')
     same(press('playstation.refresh').ok, true, 'a picture of another place is not asked for')
     on_copy('playstation-library', 'CUSA9')

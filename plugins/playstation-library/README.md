@@ -23,7 +23,7 @@ are not used, which are cut out before reading it.
 
 ## On a game
 
-**Traer las horas y la carátula** (`playstation.refresh`) writes only that game and brings its cover, and
+**Traer las horas y la portada** (`playstation.refresh`) writes only that game and brings its cover, and
 says so when the cover could not be brought.
 It is offered on PlayStation games once an account has been connected. `game.badges` shows the store, and
 `settings.playstation-library` the account, the last sync and how many games there are.

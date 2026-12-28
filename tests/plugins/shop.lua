@@ -78,7 +78,7 @@ local function test_store(shop)
         end
         return values
     end
-    local ACCOUNT, LAST = 'Cuenta de ' .. shop.name, 'Última sincronización'
+    local ACCOUNT, LAST = 'Cuenta de ' .. shop.name, 'Última actualización'
     local HERE, INSTALLED = 'Juegos en tu biblioteca, con los ocultos', 'De ellos, instalados en este PC'
 
     test('without an account a sync does nothing, and the button says what to do', function()

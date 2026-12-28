@@ -102,7 +102,7 @@ def settings(call):
     games = library(call) or {}
     account = [{'label': 'Cuenta de Xbox', 'value': 'Conectada'}] if last.get('account') else []
     return {'rows': account + [
-        {'label': 'Última sincronización', 'value': day(last.get('at'))},
+        {'label': 'Última actualización', 'value': day(last.get('at'))},
         {'label': 'Juegos en tu biblioteca, con los ocultos', 'value': str(len(games))},
         {'label': 'De ellos, instalados en este PC', 'value': str(sum(games.values()))},
     ]}

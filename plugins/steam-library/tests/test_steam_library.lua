@@ -264,7 +264,7 @@ do
         check(b.name == "a\\" and b.playtime_baseline_s == 3600, "nested members stay nested")
         check(c.name == '\195\169\240\159\152\128 / "q"' and c.playtime_baseline_s == 750 and c.last_activity_unix == nil,
             "escapes, fraction and null")
-        check(d.name == "Steam App 4" and d.playtime_baseline_s == 0, "absent members use defaults")
+        check(d.name == "Juego de Steam 4" and d.playtime_baseline_s == 0, "absent members use defaults")
     end
 
     run_test("json_compact", function()
@@ -470,7 +470,7 @@ run_test("metadata_actions_ui_and_errors", function()
     check(ui_actions.payload.actions[2].label == "Comprobar los archivos en Steam", "verify files action")
 
     local ui_settings = M.json_decode(ui_resolve(M.json_encode({ slot = "settings.steam-library" })))
-    check(#ui_settings.payload.rows == 1 and ui_settings.payload.rows[1].value == "Todavía ninguna", "nothing yet, nothing missing")
+    check(#ui_settings.payload.rows == 1 and ui_settings.payload.rows[1].value == "Nunca", "nothing yet, nothing missing")
 
     -- shutdown
     local stop_res = M.json_decode(shutdown("{}"))
@@ -837,18 +837,18 @@ run_test("card_and_progress_in_his_words", function()
     end
     check(M.json_decode(library_sync('{"now_s":1000}')).ok == true, "sync")
     check(last_message() == "2 juegos puestos al día", "what was done")
-    for _, case in ipairs({ { 1030, "hace un momento" }, { 1060, "hace 1 minuto" }, { 8200, "hace 2 horas" }, { 260200, "hace 3 días" } }) do
+    for _, case in ipairs({ { 1030, "Hace un momento" }, { 1060, "Hace 1 minuto" }, { 8200, "Hace 2 horas" }, { 260200, "Hace 3 días" } }) do
         check(rows(case[1]) == "Última actualización: " .. case[2] .. " | Juegos: 2", "the card: " .. rows(case[1]))
     end
     -- One that fails says why, and is no update.
     answer = { status = 403, body = "" }
     local failed = M.json_decode(library_sync('{"now_s":9000}'))
     check(failed.ok == false and failed.error == "no se pudieron pedir tus juegos: Steam no acepta tu clave", "the reason: " .. tostring(failed.error))
-    check(last_message() == failed.error and rows(1030) == "Última actualización: hace un momento | Juegos: 2", "the last one that worked")
+    check(last_message() == failed.error and rows(1030) == "Última actualización: Hace un momento | Juegos: 2", "the last one that worked")
     -- The app refuses auth.request while a card is drawn, so this comes from the update.
     handle = false
     check(M.json_decode(library_sync('{"now_s":9000}')).ok == true, "no keys, no failure")
-    check(rows(9000) == "Última actualización: hace un momento | Juegos: 0 | Falta: Tu clave y tu número de Steam. Escríbelos aquí y actualiza", "what is missing: " .. rows(9000))
+    check(rows(9000) == "Última actualización: Hace un momento | Juegos: 0 | Falta: Tu clave y tu número de Steam. Escríbelos aquí y actualiza", "what is missing: " .. rows(9000))
 end)
 
 -- ============================================================================
