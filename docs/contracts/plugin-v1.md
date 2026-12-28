@@ -27,7 +27,7 @@ slot = "details.hltb"
 component = "duration-summary"
 ```
 
-### Settings and keys (agreed, not built yet)
+### Settings and keys (read and checked; the fields and the handles are not built yet)
 What a plugin needs from him is a field in its card in the settings:
 
 ```toml
@@ -40,8 +40,9 @@ hosts = ["api.gg.deals"]   # each one also in `network`
 send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
 ```
 
-- A `secret` always has `provider`, `hosts` and `send`. It is sealed for his Windows user and the plugin never receives it. The card shows only whether there is one, and lets him replace or remove it. Where there is no such sealing, it is not stored at all.
-- A `text` may have them too, when a provider wants a value that is not secret, such as a user name.
+- A `secret` always has `provider`, `hosts` and `send`, and `auth:<provider>` among its capabilities. It is sealed for his Windows user and the plugin never receives it. The card shows only whether there is one, and lets him replace or remove it. Where there is no such sealing, it is not stored at all.
+- A `text` may have them too, when a provider wants a value that is not secret, such as a user name. It is stored and shown as he typed it.
+- `send = "twitch"` is for a `client_id` (`text`) and a `client_secret` (`secret`) with which the app itself gets a token.
 - Several fields with the same `provider` are all added by its one handle.
 
 ## 2. Execution & Trust Classes

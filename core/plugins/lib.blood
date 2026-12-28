@@ -2,7 +2,7 @@
 namespace playcaddy.plugins
 
 @derive(Copy, Eq)
-pub enum ManifestError { Syntax, Fields, Identity, Version, Protocol, Runtime, Entry, Capability, Network, Activation, Ui }
+pub enum ManifestError { Syntax, Fields, Identity, Version, Protocol, Runtime, Entry, Capability, Network, Activation, Ui, Settings }
 
 priv fn fields(table: toml.Value, allowed: Vec<str>) fails { ManifestError } {
     let .Table(entries) = table else { fail ManifestError.Fields }
@@ -98,10 +98,61 @@ priv fn ui_bindings(root: toml.Value, id: str, capabilities: Vec<str>) -> Vec<pl
     out
 }
 
+priv const MAX_SETTINGS: u64 = 16
+
+priv fn setting_fields(root: toml.Value, capabilities: Vec<str>, network: Vec<str>) -> Vec<playcaddy.model.PluginSetting> fails { ManifestError } {
+    let out: Vec<playcaddy.model.PluginSetting> = []
+    let .Some(found) = root.get("settings") else { return out }
+    let .Array(items) = found else { fail ManifestError.Settings }
+    if items.len() > MAX_SETTINGS { fail ManifestError.Settings }
+    for item in items {
+        fields(item, ["key", "label", "kind", "provider", "hosts", "send"])?
+        let key = string_field(item, "key")?
+        let label = string_field(item, "label")?
+        if !plain_name(key, "_") || label.len() > 80 || out.find_index({ s => s.key == key }).is_some() { fail ManifestError.Settings }
+        let kind: playcaddy.model.PluginSettingKind = match string_field(item, "kind")? {
+            "secret" => .Secret,
+            "text" => .Text,
+            "file" => .File,
+            "folder" => .Folder,
+            _ => fail ManifestError.Settings,
+        }
+        let field = playcaddy.model.PluginSetting { key, label, kind }
+        let sent = item.get("provider").is_some() || item.get("hosts").is_some() || item.get("send").is_some()
+        if kind == .Secret && !sent { fail ManifestError.Settings }
+        if sent {
+            field.provider = string_field(item, "provider")?
+            field.hosts = strings(item, "hosts")?
+            field.send = string_field(item, "send")?
+            if kind is .File | .Folder || !capabilities.contains("auth:${field.provider}") || !known_send(field.send) { fail ManifestError.Settings }
+            if field.hosts.is_empty() || field.hosts.any({ h => !network.contains(h) }) { fail ManifestError.Settings }
+        }
+        out.push(field)
+    }
+    out
+}
+
+/// How a value travels. The name is written into a request, so it is only letters, digits and a few signs.
+priv fn known_send(send: str) -> bool {
+    if send is "bearer" | "twitch" { return true }
+    if send.starts_with("query:") { return plain_name(send[6..], "_-.") }
+    if !send.starts_with("header:") { return false }
+    let name = send[7..].clone().ascii_lower_str()
+    plain_name(name, "-") && !(name is "host" | "cookie" | "authorization" | "content-length")
+}
+
+priv fn plain_name(name: str, signs: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && !signs.contains(name[i..i + 1]) { return false }
+    }
+    true
+}
+
 pub fn parse_manifest(source: str) -> playcaddy.model.PluginManifest fails { ManifestError } {
     if source.len() > 65_536 { fail ManifestError.Syntax }
     let root = toml.parse(source) catch { _ => fail ManifestError.Syntax }
-    fields(root, ["plugin", "permissions", "activation", "ui"])?
+    fields(root, ["plugin", "permissions", "activation", "ui", "settings"])?
     let .Some(info) = root.get_table("plugin") else { fail ManifestError.Fields }
     let .Some(perms) = root.get_table("permissions") else { fail ManifestError.Fields }
     let .Some(activation) = root.get_table("activation") else { fail ManifestError.Fields }
@@ -138,6 +189,7 @@ pub fn parse_manifest(source: str) -> playcaddy.model.PluginManifest fails { Man
         if !identifier(action) { fail ManifestError.Activation }
     }
     let bindings = ui_bindings(root, id, capabilities)?
+    let settings = setting_fields(root, capabilities, network_hosts)?
     playcaddy.model.PluginManifest { id, name, version, runtime, entry, protocol: 1,
-        capabilities, network_hosts, activation_events, activation_actions, ui_bindings: bindings }
+        capabilities, network_hosts, activation_events, activation_actions, ui_bindings: bindings, settings }
 }
