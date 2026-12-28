@@ -1,0 +1,167 @@
+/// How a game starts when nothing says how: from its store and the id it has there. Nothing of this is stored.
+namespace playcaddy.app
+
+/// What to hand to Windows for a store's game. None when the id is not one that this store uses.
+pub fn play_link(store: str, id: str) -> Option<str> {
+    match store {
+        "Steam" if digits(id, 20) => .Some("steam://rungameid/$id"),
+        "Epic" if epic_name(id) => .Some("com.epicgames.launcher://apps/$id?action=launch&silent=true"),
+        "EA" if ea_offer(id) => .Some("origin2://game/launch?offerIds=$id"),
+        "Ubisoft" if digits(id, 8) => .Some("uplay://launch/$id/0"),
+        "Battle.net" if battlenet_product(id) => .Some("battlenet://$id"),
+        "GOG" if digits(id, 20) => .Some("goggalaxy://openGameView/$id"),
+        "Xbox Cloud" => {
+            let product = if id.starts_with("XCloudGame__") { id["XCloudGame__".len()..].clone() } else { "" }
+            if product.len() == 12 && only(product, { c => (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }) { .Some("https://www.xbox.com/play/launch/game/$product") } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// These two open the store at the game and leave the last press to him.
+priv fn left_to_him(uri: str) -> Option<str> {
+    if uri.starts_with("battlenet://") { .Some("Battle.net") } else if uri.starts_with("goggalaxy://openGameView/") { .Some("GOG Galaxy") } else { .None }
+}
+
+priv fn only(text: str, allowed: fn(u8) -> bool) -> bool {
+    for i in 0..text.len() { if !allowed(text.byte(i)) { return false } }
+    !text.is_empty()
+}
+
+priv fn letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
+priv fn letter_or_digit(c: u8) -> bool { letter(c) || (c >= '0' && c <= '9') }
+
+priv fn digits(id: str, longest: u64) -> bool { id.len() <= longest && !id.starts_with("0") && only(id, { c => c >= '0' && c <= '9' }) }
+
+priv fn epic_name(id: str) -> bool { id.len() <= 64 && only(id, { c => letter_or_digit(c) || c == '-' || c == '_' }) }
+
+/// "Origin.OFR.50.0004532", "OFB-EAST:109551006" or "DR:119971300".
+priv fn ea_offer(id: str) -> bool {
+    let number = if id.starts_with("Origin.OFR.") { id["Origin.OFR.".len()..].clone().replace(".", "") }
+        else if id.starts_with("OFB-EAST:") { id["OFB-EAST:".len()..].clone() }
+        else if id.starts_with("DR:") { id["DR:".len()..].clone() }
+        else { return false }
+    number.len() <= 16 && only(number, { c => c >= '0' && c <= '9' })
+}
+
+/// A short code such as "WTCG". The four old games that never went through the client have one too, of Playnite's own.
+priv fn battlenet_product(id: str) -> bool {
+    id.len() >= 2 && id.len() <= 5 && letter(id.byte(0)) && only(id, letter_or_digit) && !(id is "D2" | "D2X" | "W3C" | "W3CX")
+}
+
+/// "Publisher.Name_8wekyb3d8bbwe": letters, digits, dots and dashes, then 13 lower-case ones.
+pub fn package_family(id: str) -> bool {
+    let .Some(cut) = (try id.find("_")).ok() else { return false }
+    if cut == 0 || cut > 50 || id.len() != cut + 14 { return false }
+    only(id[..cut], { c => letter_or_digit(c) || c == '.' || c == '-' }) && only(id[cut + 1..], { c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') })
+}
+
+priv const MANIFEST_MAX: u64 = 1_048_576
+
+/// Windows starts an installed package by its family and the name of the program inside, which only the package says.
+priv fn package_link(dir: str, family: str) -> Option<str> needs { std.sys.Fs } {
+    if !package_family(family) || dir.is_empty() { return .None }
+    let owner = family[..family.find("_") ?? 0].clone().ascii_lower_str()
+    for place in [dir.clone(), std.path.join(dir, "Content")] {
+        for (file, tag) in [("appxmanifest.xml", "Application"), ("MicrosoftGame.config", "Executable")] {
+            let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(place, file), MANIFEST_MAX)) else { continue }
+            let .Ok(text) = (try bytes.to_str()) else { continue }
+            let plain = without_comments(text)
+            // The folder may hold another package by now.
+            if !tags(plain, "Identity").any({ t => attribute(t, "Name").ascii_lower_str() == owner }) { continue }
+            for found in tags(plain, tag) {
+                let id = attribute(found, "Id")
+                if application_id(id) && !attribute(found, "TargetDeviceFamily").starts_with("Xbox") { return .Some("shell:AppsFolder\\$family!$id") }
+            }
+        }
+    }
+    .None
+}
+
+priv fn application_id(id: str) -> bool { id.len() <= 64 && only(id, { c => letter_or_digit(c) || c == '.' }) && letter(id.byte(0)) }
+
+priv fn without_comments(text: str) -> str {
+    let out = ""
+    let at = 0u64
+    loop {
+        let open = text.find_from("<!--", at) ?? {
+            out.push(text[at..])
+            return out
+        }
+        out.push(text[at..open])
+        at = (text.find_from("-->", open) ?? { return out }) + 3
+    }
+}
+
+/// Every `<name …>` of a file, on one line and without spaces around `=`.
+priv fn tags(text: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    loop {
+        let open = text.find_from("<$name", at) ?? { return out }
+        let end = text.find_from(">", open) ?? { return out }
+        let inside = text[open + name.len() + 1..end].clone().replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        if inside.starts_with(" ") { out.push(inside.replace(" =", "=").replace("= ", "=")) }
+        at = end
+    }
+}
+
+/// Its value, nothing when it is not there.
+priv fn attribute(tag: str, name: str) -> str {
+    for quote in ["\"", "'"] {
+        let key = " $name=$quote"
+        let .Ok(open) = (try tag.find(key)) else { continue }
+        let start = open + key.len()
+        return tag[start..tag.find_from(quote, start) ?? start].clone()
+    }
+    ""
+}
+
+priv const TELL_HOW: str = "Puedes indicar cómo se abre en el editor (F3)."
+
+/// How to start a game without an action of its own, or why it cannot be started.
+priv fn store_plan(mut db: playcaddy.db.Database, id: i64) -> Result<playcaddy.launch.LaunchPlan, str> needs { std.sys.Fs } fails { AppError } {
+    let game = playcaddy.db.get_game(mut db, id) catch { _ => fail AppError.Database }
+    let sources = playcaddy.db.list_game_sources(mut db, id) catch { _ => fail AppError.Database }
+    let store = ""
+    let package = false
+    let console = false
+    for source in sources {
+        let label = playcaddy.components.store_banner_label(source.plugin_id)
+        if store.is_empty() { store = label.clone() }
+        let link: Option<str> = if label == "Xbox" && game.is_installed { package_link(game.install_directory, source.store_game_id) }
+            else if label == "Xbox Cloud" || game.is_installed { play_link(label, source.store_game_id) }
+            else { .None }
+        if link is .Some(uri) { return .Ok(link_plan(id, label, uri)) }
+        package = package || (label == "Xbox" && package_family(source.store_game_id))
+        console = console || label == "PlayStation" || source.store_game_id.starts_with("CONSOLE_")
+    }
+    if console && !package { return .Err("${game.name} es de consola y no se abre en este PC.") }
+    if !game.is_installed { return .Err("${game.name} no está instalado.") }
+    if package { return .Err("No se encuentra ${game.name} en la carpeta donde estaba. Prueba a abrirlo desde la app Xbox.") }
+    .Err(if store.is_empty() { "PlayCaddy no sabe cómo se abre ${game.name}. $TELL_HOW" } else { "PlayCaddy todavía no sabe abrir ${game.name} desde $store. $TELL_HOW" })
+}
+
+/// Playnite's way of opening an installed package: Explorer with its address. Any other use of Explorer stays refused.
+priv fn package_plan(plan: playcaddy.launch.LaunchPlan) -> playcaddy.launch.LaunchPlan {
+    let start = "shell:AppsFolder\\"
+    if plan.target is .Executable { program, args, .. } && program.clone().ascii_lower_str() == "explorer.exe" && args.len() == 1 && args[0].starts_with(start) {
+        let address = args[0][start.len()..].clone()
+        let parts = address.split("!")
+        if parts.len() == 2 && package_family(parts[0]) && application_id(parts[1]) { return link_plan(plan.game_id, plan.action_name, args[0]) }
+    }
+    plan.clone()
+}
+
+priv fn link_plan(id: i64, store: str, uri: str) -> playcaddy.launch.LaunchPlan {
+    playcaddy.launch.LaunchPlan {
+        game_id: id, action_origin: "playcaddy", action_name: store.clone(), action_ordinal: 0,
+        target: .UriScheme { scheme: uri[..uri.find(":") ?? 0].clone(), uri: uri.clone() }, suppress_focus_steal: true,
+    }
+}
+
+/// What he reads about the game he last asked for, once. A press on "Jugar" that starts nothing always says something.
+pub fn AppRuntime.take_said(mut app: AppRuntime) -> Option<str> { std.mem.take(mut app.said) }
+
+pub fn AppRuntime.has_said(app: AppRuntime) -> bool { app.said.is_some() }
