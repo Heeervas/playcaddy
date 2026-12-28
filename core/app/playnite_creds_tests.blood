@@ -1,0 +1,189 @@
+namespace playcaddy.app
+
+priv fn extension_fixture(root: str, guid: str, text: str, name: str = "config.json") needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(std.path.join(root, "ExtensionsData"), guid)
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(std.path.join(folder, name), text)?
+}
+
+test "pr12: CLI takes an optional directory and refuses mixed modes" {
+    let flag = "--import-playnite-creds"
+    let .Open(explicit) = parse_cli([flag.clone(), "D:/Playnite Data"]) else { fail NotFound {} }
+    assert explicit.import_playnite_creds == .Some("D:/Playnite Data")
+    let .Open(auto) = parse_cli([flag.clone(), "--data-dir", "profile"]) else { fail NotFound {} }
+    assert auto.import_playnite_creds == .Some("") && auto.data_dir == .Some("profile")
+    assert parse_cli([flag.clone()]) is .Open(request) && request.import_playnite_creds == .Some("")
+    for mode in ["--plugin-host", "--desktop", "--fullscreen"] { assert parse_cli([flag.clone(), mode.clone()]) is .Invalid }
+    assert parse_cli([flag.clone(), "--uri", "playcaddy://launch/7"]) is .Invalid
+    assert parse_cli(["--capture", "shots", flag.clone()]) is .Invalid
+    assert parse_cli([flag.clone(), "--bench", "20"]) is .Invalid
+}
+
+priv layer NoImportWindow: Frontend {
+    fn run(mut _app: AppRuntime, _request: Startup) -> u8 { 99 }
+}
+
+@tag("db_native")
+test "pr12: keyed CLI imports under the profile lock and emits only the Spanish summary and sign-in list" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Test, std.sys.Stdio.Capture, InboxProbe, NoPrograms, NoImportWindow } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("core/app")?, "pr12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let source = temp.join("source")?
+        let profile = temp.join("profile")?
+        extension_fixture(source, "07f4f852-bfc8-4937-b189-3a5a308569a6", r#"{"ApiKey":"mock-rawg"}"#)?
+        extension_fixture(source, "aebe8b7c-6dc3-4a66-af31-e7375c6b5e9e", r#"{"ConnectAccount":true}"#)?
+        for arg in ["--import-playnite-creds", source.clone(), "--data-dir", profile.clone()] { std.sys.Env.TestControl.push_arg(arg) }
+        assert run() == 1 && std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        provide { TestKeys } {
+            assert run_with_keys() == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "1 campo importado (RAWG).\nInicia sesión en: GOG.\n"
+            let app = AppRuntime.open(profile, Startup {}, "ui/locales")?
+            assert field_matches(app, "rawg-metadata", "api_key", "mock-rawg")?
+            let lock = std.sys.Fs.lock_path(std.path.join(profile, "playcaddy"))?
+            defer std.sys.Fs.Lock.release(move lock)
+            assert run_with_keys() == 1
+        }
+        assert std.sys.Fs.list(source)?.len() == 1
+    }
+}
+
+@tag("db_native")
+test "pr12: explicit source wins, local precedes roaming, and source ancestors cannot be links" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("LOCALAPPDATA", "/local")
+        std.sys.Env.TestControl.set("APPDATA", "/roaming")
+        std.sys.Fs.make_dir_all("/roaming/Playnite/ExtensionsData")?
+        assert detect_playnite_data_dir("") == .Some("/roaming/Playnite/ExtensionsData")
+        std.sys.Fs.make_dir_all("/local/Playnite/ExtensionsData")?
+        assert detect_playnite_data_dir("") == .Some("/local/Playnite/ExtensionsData")
+        assert detect_playnite_data_dir("/roaming/Playnite/ExtensionsData/") == .Some("/roaming/Playnite/ExtensionsData")
+        assert detect_playnite_data_dir("/missing").is_none()
+        std.sys.Fs.symlink("/local", "/link")?
+        assert !local_tool("/link/tool.exe") && !local_tool("\"\"") && !local_tool("//remote/tool.exe")
+        assert detect_playnite_data_dir("/link/Playnite").is_none()
+        assert !separate_profile("/local/Playnite/nested", "/local/Playnite/ExtensionsData")
+        assert separate_profile("/local/PlayCaddy", "/local/Playnite/ExtensionsData")
+    }
+}
+
+@tag("db_native")
+test "pr12: token audit accepts only the documented regular files or true connection flags" {
+    provide { std.sys.MemFs } {
+        let root = "/source"
+        let dir = "/source/ExtensionsData"
+        for (guid, name) in [("cb91dfc9-b977-43bf-8e70-55f46e410fab", "keys.dat"), ("00000002-dbd1-46c6-b5d0-b1ba559d10e4", "tokens.json"),
+            ("7e4fbb5e-2ae3-48d4-8ba0-6b30e7a4e287", "login.json"), ("e4ac81cb-1b1a-4ec9-8639-9a9633989a71", "token.json")] {
+            extension_fixture(root, guid, "opaque", name)?
+        }
+        extension_fixture(root, "aebe8b7c-6dc3-4a66-af31-e7375c6b5e9e", r#"{"ConnectAccount":"true"}"#)?
+        extension_fixture(root, "85dd7072-2f20-4e76-a007-41035e390724", r#"{"ConnectAccount":true}junk"#)?
+        assert connected_stores(dir) == ["Steam", "Epic Games", "Xbox", "PlayStation"]
+        for guid in ["aebe8b7c-6dc3-4a66-af31-e7375c6b5e9e", "85dd7072-2f20-4e76-a007-41035e390724", "c2f038e5-8b92-4877-91f1-da9094155fc5", "e3c26a3d-d695-4cb7-a769-5ff7612c7edd"] {
+            extension_fixture(root, guid, r#"{"ConnectAccount":true}"#)?
+        }
+        assert connected_stores(dir) == ["Steam", "Epic Games", "GOG", "EA", "Xbox", "PlayStation", "Ubisoft Connect", "Battle.net"]
+    }
+}
+
+@tag("db_native")
+test "pr12: config reads reject linked directories, linked files, malformed JSON and oversize inputs" {
+    provide { std.sys.MemFs } {
+        let dir = "/source/ExtensionsData"
+        std.sys.Fs.make_dir_all("$dir/other")?
+        std.sys.Fs.make_dir_all("/away")?
+        std.sys.write_text("/away/config.json", r#"{"ApiKey":"outside"}"#)?
+        std.sys.Fs.symlink("/away", "$dir/link")?
+        std.sys.Fs.symlink("/away/config.json", "$dir/other/config.json")?
+        extension_fixture("/source", "bad", r#"{"ApiKey":"test",}"#)?
+        std.sys.Fs.make_dir_all("$dir/large")?
+        let bytes = std.bytes.of_str(r#"{"ApiKey":"mock-bound"}"#)
+        bytes.append_move(Vec.filled<u8>(2 * 1024 * 1024 - bytes.len(), ' '))
+        std.sys.Fs.write("$dir/large/config.json", bytes)?
+        assert !config_value(dir, "large", "ApiKey").expose().is_empty()
+        bytes.push(' ')
+        std.sys.Fs.write("$dir/large/config.json", bytes)?
+        for guid in ["link", "other", "bad", "large"] { assert config_value(dir, guid, "ApiKey").expose().is_empty() }
+    }
+}
+
+// Read through the mock binding: a plain value or a secret sealed for a
+// different field cannot satisfy this check. Never include a key in a failure.
+priv fn field_matches(app: AppRuntime, plugin: str, key: str, expected: str) -> bool needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    let m = manifest_at(std.path.join(app.plugins_dir, plugin))?
+    let .Some(at) = m.settings.find_index({ s => s.key == key }) else { return false }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let .Some(value) = stored_field(mut db, plugin, m.settings[at]) else { return false }
+    value.expose() == expected
+}
+
+@tag("db_native")
+test "pr12: all seven sources import through the bundled manifests without leaking credentials or enabling incomplete plugins" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test, std.sys.Stdio.Null, TestKeys } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("core/app")?, "pr12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("source")?
+        let tool = temp.join("tool.exe")?
+        std.sys.write_text(tool, "fixture")?
+        let app = AppRuntime.open(temp.path(), Startup {}, "ui/locales")?
+        assert (try app.import_playnite_credentials(root)).err() == .Some(.InvalidAction)
+        app.save_settings([("plugins.disabled_plugins", r#"["gg-deals"]"#)])?
+        extension_fixture(root, "f9a763e1-1ccb-4d7d-b955-d59e708f71c1", r#"{"ApiKey":"mock-grid"}"#)?
+        extension_fixture(root, "705fdbca-e1fc-4004-b839-1d040b8b4429", r#"{"SgdbApiKey":"mock-unused"}"#)?
+        extension_fixture(root, "07f4f852-bfc8-4937-b189-3a5a308569a6", r#"{"ApiKey":"mock-rawg"}"#)?
+        extension_fixture(root, "5d65902f-9bd9-44f9-b647-04f349622bb8", r#"{"ApiKey":"mock-moby"}"#)?
+        extension_fixture(root, "2af05ded-085c-426b-a10e-8e03185092bf", r#"{"AuthenticationToken":"mock-gg"}"#)?
+        extension_fixture(root, "cb91dfc9-b977-43bf-8e70-55f46e410fab", r#"{"UserId":"12345678901234567","ConnectAccount":true}"#)?
+        extension_fixture(root, "72e2de43-d859-44d8-914e-4277741c8208", "{\"ExecutablePath\":${std.json.encode(tool)}}")?
+        extension_fixture(root, "7f06b81a-3271-44ee-a234-b32fc15c42f1", r#"{"Username":"mock-user","Password":"mock-pass"}"#)?
+        let report = app.import_playnite_credentials(root)?
+        assert report.imported.len() == 9 && report.already_stored.is_empty() && report.skipped.is_empty()
+        assert report.stores_to_signin == ["Steam"] && report.source_dir == std.path.join(root, "ExtensionsData")
+        assert report.activated_plugins == ["steamgriddb", "rawg-metadata", "mobygames-metadata"]
+        for (plugin, key, expected) in [("steamgriddb", "api_key", "mock-grid"), ("rawg-metadata", "api_key", "mock-rawg"),
+            ("mobygames-metadata", "api_key", "mock-moby"), ("gg-deals", "api_key", "mock-gg"), ("screenscraper-metadata", "user", "mock-user"),
+            ("screenscraper-metadata", "password", "mock-pass"), ("steam-library", "steam_id", "12345678901234567"), ("success-story", "steam_id", "12345678901234567"),
+            ("ludusavi", "cli_path", tool.clone())] {
+            assert field_matches(app, plugin, key, expected)?
+        }
+        for item in report.imported { assert !item.plugin.contains("mock-") && !item.key.contains("mock-") && !item.label.contains("mock-") }
+        assert !report.summary_es().contains("mock-") && !report.summary_es().contains("12345678901234567") && report.summary_es().contains("RAWG")
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let enabled = std.json.decode<Vec<str>>(playcaddy.db.get_setting(mut db, "plugins.enabled_plugins")? ?? "[]")?
+        for id in report.activated_plugins { assert enabled.contains(id) }
+        assert enabled.contains("steam-library") && !enabled.contains("gg-deals") && !enabled.contains("success-story") && !enabled.contains("screenscraper-metadata")
+    }
+}
+
+@tag("db_native")
+test "pr12: fallback, no overwrite, explicit replacement, invalid SteamID and missing tool are independent" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test, std.sys.Stdio.Null } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("core/app")?, "pr12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("source")?
+        let app = AppRuntime.open(temp.path(), Startup {}, "ui/locales")?
+        extension_fixture(root, "705fdbca-e1fc-4004-b839-1d040b8b4429", r#"{"SgdbApiKey":"mock-fallback"}"#)?
+        extension_fixture(root, "cb91dfc9-b977-43bf-8e70-55f46e410fab", r#"{"UserId":"1234567890123456x"}"#)?
+        extension_fixture(root, "e9861c36-68a8-4654-8071-a9c50612bc24", "{\"LudusaviExecutablePath\":${std.json.encode(temp.join("missing.exe")?)}}")?
+        extension_fixture(root, "7f06b81a-3271-44ee-a234-b32fc15c42f1", r#"{"Username":"  ","Password":""}"#)?
+        provide { NoSeal } { assert (try app.import_playnite_credentials(root)).err() == .Some(.Auth) }
+        provide { TestKeys } {
+            assert app.set_plugin_field("steamgriddb", "api_key", std.Redacted.new("mock-manual"), true)? == .Stored
+            let kept = app.import_playnite_credentials(std.path.join(root, "ExtensionsData"))?
+            assert kept.imported.is_empty() && kept.already_stored.len() == 1 && kept.already_stored[0].plugin == "steamgriddb"
+            assert kept.activated_plugins == ["steamgriddb"]
+            assert field_matches(app, "steamgriddb", "api_key", "mock-manual")?
+            assert [i.key.clone() for i in kept.skipped] == ["steam_id", "steam_id", "cli_path"]
+            extension_fixture(root, "cb91dfc9-b977-43bf-8e70-55f46e410fab", r#"{"UserId":"123"}"#)?
+            assert app.import_playnite_credentials(root)?.skipped.len() == 3
+            extension_fixture(root, "cb91dfc9-b977-43bf-8e70-55f46e410fab", r#"{"UserId":12345678901234567}"#)?
+            assert app.set_plugin_field("success-story", "api_key", std.Redacted.new("mock-steam"), true)? == .Stored
+            let replaced = app.import_playnite_credentials(root, true)?
+            assert replaced.imported.len() == 3 && replaced.skipped.len() == 1 && replaced.already_stored.is_empty()
+            assert replaced.activated_plugins.contains("success-story")
+            assert field_matches(app, "success-story", "steam_id", "12345678901234567")?
+            assert field_matches(app, "steamgriddb", "api_key", "mock-fallback")?
+        }
+    }
+}
