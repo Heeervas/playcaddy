@@ -218,7 +218,11 @@ priv fn prose_lines(html: str) -> Vec<ProseLine> {
 /// What the editor shows of a stored description.
 pub fn description_text(html: str) -> str { std.text.join([l.text.clone() for l in prose_lines(real_markup(html))], "\n") }
 
-priv fn escaped(line: str) -> str { line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+/// What he types is always text. Reading undoes the codes twice and takes `&lt;` for a tag that a shop sent as text, so
+/// a code he types himself is written twice and his `<` as a number.
+priv fn escaped(line: str) -> str {
+    line.replace("&", if decode_entities(line) == line { "&amp;" } else { "&amp;amp;" }).replace("<", "&#60;").replace(">", "&#62;")
+}
 
 /// The tags of `markup` whose name is one of `names`.
 priv fn only(markup: str, names: Vec<str>) -> str {
@@ -263,8 +267,17 @@ priv fn in_item(out: str) -> bool {
     false
 }
 
+priv fn leaves_gap(out: str) -> bool {
+    let from = out.rfind("<") ?? out.len()
+    markup_at(out, from) is .Some(m) && m.closing && m.end >= out.trim_end().len() && is_block(m.name) && m.name != "li" && !in_item(out)
+}
+
 priv fn put_line(mut out: str, line: str, brk: str) {
     if brk == "\n" && !line.is_empty() && !line.starts_with("• ") && in_item(out) { return out.push("<p>${escaped(line)}</p>") }
+    // Under a closed paragraph, heading or list there is a gap already. After other tags, the line breaks of the text
+    // itself say nothing.
+    if line.is_empty() && leaves_gap(out) { return }
+    if line.is_empty() && brk == "\n" && out.trim_end().ends_with(">") { return out.push("<p></p>") }
     if !is_ended(out, brk) { out.push(brk) }
     if line.is_empty() { return out.push(brk) }
     if line.starts_with("• ") { return out.push("<li>${escaped(line.strip_prefix("• ") ?? "")}</li>") }
@@ -305,51 +318,101 @@ priv fn same_lines(old: Vec<str>, new: Vec<str>) -> Vec<Option<u64>> {
     out
 }
 
+/// His text in lines, as `description_text` would give them.
+priv fn typed_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.replace("\r", "").split("\n") {
+        let words = std.text.join([w.clone() for w in line.replace("\t", " ").replace("\u{A0}", " ").split(" ") if !w.is_empty()], " ")
+        if words.is_empty() && (out.is_empty() || out[out.len() - 1].is_empty()) { continue }
+        out.push(words)
+    }
+    if !out.is_empty() && out[out.len() - 1].is_empty() { let _ = try out.pop() }
+    out
+}
+
+/// The old line whose markup each new one takes: its own when he has not touched it, and when he has changed as many
+/// lines as there were, the one that stood in its place.
+priv fn kept_lines(was: Vec<ProseLine>, now: Vec<str>) -> Vec<Option<u64>> {
+    let kept = same_lines([l.text.clone() for l in was], now)
+    let (i, j) = (0u64, 0u64)
+    while j < now.len() {
+        let to = j
+        while to < now.len() && kept[to].is_none() { to += 1 }
+        let until = if to < now.len() { kept[to] ?? was.len() } else { was.len() }
+        if until - i == to - j {
+            for k in 0..to - j {
+                let l = was[i + k]
+                if !l.text.is_empty() && !now[j + k].is_empty() && l.bullet == now[j + k].starts_with("• ") { kept[j + k] = .Some(i + k) }
+            }
+        }
+        i = until + 1
+        j = to + 1
+    }
+    kept
+}
+
+/// Puts a line right under the paragraph that has just been closed: a paragraph of its own would leave a gap between.
+priv fn reopen(mut out: str, brk: str) -> bool {
+    let end = out.trim_end().len()
+    if end < 4 || !out[..end].clone().ascii_lower_str().ends_with("</p>") { return false }
+    out = out[..end - 4].clone()
+    out.push(brk)
+    true
+}
+
 /// The markup for `text`, his version of the `stored` description. Lines he has not touched keep theirs, with its
 /// bold words, links and pictures; one he has changed keeps its place in a list or a heading.
 pub fn description_html(stored: str, text: str) -> str {
     let old = real_markup(stored)
     let was = prose_lines(old)
-    let brk = if own_breaks(old) && !old.trim().is_empty() { "\n" } else { "<br>" }
-    let now: Vec<str> = []
-    for line in text.replace("\r", "").split("\n") {
-        let words = std.text.join([w.clone() for w in line.replace("\t", " ").replace("\u{A0}", " ").split(" ") if !w.is_empty()], " ")
-        if words.is_empty() && (now.is_empty() || now[now.len() - 1].is_empty()) { continue }
-        now.push(words)
-    }
-    if !now.is_empty() && now[now.len() - 1].is_empty() { let _ = try now.pop() }
+    if was.len() == 1 && was[0].text.is_empty() { was = [] }
+    let brk = if own_breaks(old) && !was.is_empty() { "\n" } else { "<br>" }
+    let now = typed_lines(text)
     if now.is_empty() { return "" }
-    let same = same_lines([l.text.clone() for l in was], now)
+    let kept = kept_lines(was, now)
     let out = ""
-    let (i, j) = (0u64, 0u64)
-    while i < was.len() || j < now.len() {
-        // Up to the next line that is in both.
-        let to = j
-        while to < now.len() && same[to].is_none() { to += 1 }
-        let until = if to < now.len() { same[to] ?? was.len() } else { was.len() }
-        let changed = until - i == to - j
-        for k in 0..std.num.max(until - i, to - j) {
-            if changed && !was[i + k].text.is_empty() && !now[j + k].is_empty() && was[i + k].bullet == now[j + k].starts_with("• ") {
-                let l = was[i + k]
-                if !is_ended(out, brk) && !breaks_line(l.lead, brk) { out.push(brk) }
-                let words = if l.bullet { now[j + k].strip_prefix("• ") ?? "" } else { now[j + k].clone() }
-                out.push("${l.lead}${escaped(words)}${only(l.inner, ["img", "video", "source"])}${l.tail}")
-                continue
-            }
-            if i + k < until { out.push(only("${was[i + k].lead}${was[i + k].tail}", ["ul", "ol", "div", "table", "tbody", "tr", "blockquote"])) }
-            if changed { put_line(mut out, now[j + k], brk) }
+    let i: u64 = 0
+    for j in 0..now.len() {
+        // The boxes that the lines he has taken away open or close stay, before what he puts in their place.
+        let until = i
+        if j == 0 || kept[j].is_some() || kept[j - 1].is_some() {
+            let next = j
+            while next < now.len() && kept[next].is_none() { next += 1 }
+            until = if next < now.len() { kept[next] ?? was.len() } else { was.len() }
         }
-        if !changed { for k in j..to { put_line(mut out, now[k], brk) } }
-        if to < now.len() {
-            let l = was[until]
-            if !l.text.is_empty() && !is_ended(out, brk) && !breaks_line(l.lead, brk) { out.push(brk) }
-            out.push(l.source())
+        for k in i..until { out.push(only("${was[k].lead}${was[k].tail}", ["ul", "ol", "div", "table", "tbody", "tr", "blockquote"])) }
+        i = std.num.max(i, until)
+        let under = j > 0 && !now[j - 1].is_empty() && !now[j].is_empty()
+        let .Some(at) = kept[j] else {
+            let inside = under && !now[j].starts_with("• ") && reopen(mut out, brk)
+            if inside { out.push("${escaped(now[j])}</p>") } else { put_line(mut out, now[j], brk) }
+            continue
         }
-        i = std.num.min(until + 1, was.len())
-        j = std.num.min(to + 1, now.len())
+        i = at + 1
+        let l = was[at]
+        if l.text.is_empty() {
+            // A gap that the tags around it make is only there while both are.
+            let alone = l.source().is_empty() && !(j > 0 && kept[j - 1] == .Some(at - 1) && j + 1 < now.len() && kept[j + 1] == .Some(at + 1))
+            if alone { put_line(mut out, "", brk) } else { out.push(l.source()) }
+            continue
+        }
+        let lead = l.lead.clone()
+        // He has taken away the gap between two paragraphs.
+        if under && at > 0 && was[at - 1].text.is_empty() && lead.trim().ascii_lower_str().starts_with("<p") && next_markup(lead, 0).1 is .Some(m) && m.name == "p" && reopen(mut out, brk) {
+            lead = lead[m.end..].clone()
+        } else if !is_ended(out, brk) && !breaks_line(lead, brk) { out.push(brk) }
+        if l.text == now[j] { out.push("$lead${l.inner}${l.tail}") }
+        else {
+            let words = if l.bullet { now[j].strip_prefix("• ") ?? "" } else { now[j].clone() }
+            out.push("$lead${escaped(words)}${only(l.inner, ["img", "video", "source"])}${l.tail}")
+        }
     }
+    for k in i..was.len() { out.push(only("${was[k].lead}${was[k].tail}", ["ul", "ol", "div", "table", "tbody", "tr", "blockquote"])) }
     // Without its last `<br>`, the line breaks of the text would become the layout.
-    if brk == "<br>" && own_breaks(out) { out.replace("\n", " ") } else { out }
+    if brk == "<br>" && own_breaks(out) { out = out.replace("\n", " ") }
+    // Markup too broken to put his lines back into: his words count more.
+    let read = [l.text.clone() for l in prose_lines(real_markup(out)) if !l.text.is_empty()]
+    if read == [l.clone() for l in now if !l.is_empty()] { out } else { "${std.text.join([escaped(l) for l in now], "<br>")}<br>" }
 }
 
 test "a description reads as text, and every line knows its markup" {
@@ -369,9 +432,9 @@ test "changing a line of a description leaves the markup of the others alone" {
     let html = "<h2>Título</h2><p>Un <b>gran</b> juego<br />de acción</p><ul><li>Uno</li><li><a href='x'>Dos</a></li></ul><p>Fin <img src='f'></p>"
     assert description_html(html, "Otro título\n\nUn gran juego\nde acción\n• Uno\n• Dos\n\nFin") == html.replace("Título", "Otro título")
     assert description_html(html, "Título\n\nUn gran juego\nde <acción>\n• Uno & 2\n• Dos\n\nFinal")
-        == html.replace("de acción", "de &lt;acción&gt;").replace("Uno", "Uno &amp; 2").replace("Fin ", "Final")
+        == html.replace("de acción", "de &#60;acción&#62;").replace("Uno", "Uno &amp; 2").replace("Fin ", "Final")
     let more = description_html(html, "Título\n\nUn gran juego\nmuy bueno\nde acción\n• Uno\n• Uno y medio\n• Dos\n\nFin\nY más")
-    assert more == "<h2>Título</h2><p>Un <b>gran</b> juego<br />muy bueno<br>de acción</p><ul><li>Uno</li><li>Uno y medio</li><li><a href='x'>Dos</a></li></ul><p>Fin <img src='f'></p>Y más<br>"
+    assert more == "<h2>Título</h2><p>Un <b>gran</b> juego<br />muy bueno<br>de acción</p><ul><li>Uno</li><li>Uno y medio</li><li><a href='x'>Dos</a></li></ul><p>Fin <img src='f'><br>Y más</p>"
     assert description_text(description_html(html, "Un gran juego\nde acción")) == "Un gran juego\nde acción"
     assert description_html(html, " \n ") == "" && description_html("", "Uno\nDos") == "Uno<br>Dos<br>" && description_html("a\nb", "a\nc\nb") == "a\nc\nb"
     // A list entry nobody closed, a deleted `<br>` that was the only one, and tags sent as text.
@@ -379,6 +442,14 @@ test "changing a line of a description leaves the markup of the others alone" {
     assert description_text(description_html("a<br>b\nc", "b c")) == "b c"
     let shop = "<p>&lt;h3&gt;Juego&lt;/h3&gt;&lt;br/&gt;Un &lt;strong&gt;héroe&lt;/strong&gt; &lt; 3</p>"
     assert description_text(shop) == "Juego\n\nUn héroe < 3" && description_html(shop, "Juego\n\nDos") == "<p><h3>Juego</h3><br/>Dos</p>"
+    // What he writes from nothing, or in place of everything, comes back as he left it, and a tag he types is only text.
+    let mine = "Uno\n\nUsa <b> y &amp; y a < b\n• <img src='x'>\n\n• Dos\nFin"
+    for stored in ["", "<p> </p>", "Hola", "<p>a</p><p>b</p>", "a<br><br>b", "<ul><li>a</li></ul>", "a\n\nb"] {
+        assert description_text(description_html(stored, mine)) == mine
+    }
+    // The gap between two paragraphs goes when he takes it away, and a line under one stays under it.
+    assert description_html("<p>a</p>\n<p class='x'>b</p>", "a\nb") == "<p>a\nb</p>"
+    assert description_html("<p>a</p><p>b</p>", "a\nc\n\nb") == "<p>a\nc</p><p>b</p>"
     // Two lines never run into one.
     assert description_text(description_html("a<h2>b</h2>c", "a\nc")) == "a\nc"
 }
