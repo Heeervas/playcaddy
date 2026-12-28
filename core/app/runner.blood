@@ -200,39 +200,48 @@ pub fn AppRuntime.stop_plugins(mut app: AppRuntime, mut runner: PluginRunner) ne
     if runner.stale { reload_library(mut app) }
 }
 
-/// While a job runs, the other child is only for what he asks himself.
-priv fn claim_job(mut app: AppRuntime, mut runner: PluginRunner, working: bool, now: u64) needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } fails { AppError } {
-    if app.waiting == 0 { return }
+priv fn next_claim(mut app: AppRuntime, working: bool, now: u64) -> Option<playcaddy.jobs.Claim> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
     let wall = std.time.wall_ns()
-    let claimed = if !working { app.queue.claim(mut db, wall, now) catch { _ => fail AppError.Jobs } }
-        else { app.queue.claim_action(mut db, wall, now) catch { _ => fail AppError.Jobs } }
-    let .Some(claim) = claimed else { return }
+    if !working { app.queue.claim(mut db, wall, now) catch { _ => fail AppError.Jobs } }
+    else { app.queue.claim_action(mut db, wall, now) catch { _ => fail AppError.Jobs } }
+}
+
+priv fn finish_claim(mut app: AppRuntime, end: Option<(str, playcaddy.model.JobRecord, playcaddy.jobs.Outcome)>) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    if end is .Some((plugin, job, result)) { end_job(mut db, plugin, job, false, result)? }
+    read_jobs(mut app, mut db)?
+}
+
+/// While a job runs, the other child is only for what he asks himself.
+/// Keep job-queue and repository `bsqlite` handles strictly disjoint: Windows locks open rw handles.
+priv fn claim_job(mut app: AppRuntime, mut runner: PluginRunner, working: bool, now: u64) needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } fails { AppError } {
+    if app.waiting == 0 { return }
+    let .Some(claim) = next_claim(mut app, working, now)? else { return }
     let refresh = prepare_refresh(app, claim.job) catch { _ => {
-        end_job(mut db, claim.plugin_id, claim.job, false, .Failure("No se pudo comprobar la actualización"))?
-        return read_jobs(mut app, mut db)?
+        return finish_claim(mut app, .Some((claim.plugin_id, claim.job, .Failure("No se pudo comprobar la actualización"))))?
     } }
     if refresh is .Some(step) && step.game_id > 0 && step.fields.is_empty() && step.roles.is_empty() {
-        end_job(mut db, claim.plugin_id, claim.job, false, .Success)?
-        return read_jobs(mut app, mut db)?
+        return finish_claim(mut app, .Some((claim.plugin_id, claim.job, .Success)))?
     }
     match move start_job(app, claim, now) {
         .Started(run) => {
             run.refresh = move refresh
             runner.runs.push(move run)
+            finish_claim(mut app, .None)?
         },
         .Impossible(reason) => {
-            end_job(mut db, claim.plugin_id, claim.job, false, .Failure(reason.clone()))?
             // He pressed it: he reads why nothing came, and the button stops waiting.
             if claim.job.kind == "action.invoke" {
                 let name = if (try manifest_at(std.path.join(app.plugins_dir, claim.plugin_id))) is .Ok(m) { m.name.clone() } else { "" }
                 app.said = .Some(said_by(name, reason))
             }
             runner.has_worked(claim.plugin_id, claim.job)
+            finish_claim(mut app, .Some((claim.plugin_id, claim.job, .Failure(reason.clone()))))?
         },
     }
-    read_jobs(mut app, mut db)?
 }
 
 priv enum StartResult { Started(PluginRun), Impossible(str) }
