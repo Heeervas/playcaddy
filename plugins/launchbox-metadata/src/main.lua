@@ -599,6 +599,16 @@ local function shares_platform(ours, theirs)
     return false
 end
 
+-- Without a platform it may be one.
+local function on_pc(game)
+    for _, name in ipairs({ 'PC (Windows)', 'PC (DOS)', 'PC (Linux)', 'Macintosh' }) do
+        if shares_platform(game.platforms, { name }) then
+            return true
+        end
+    end
+    return false
+end
+
 local MONTHS = { jan = 1, feb = 2, mar = 3, apr = 4, may = 5, jun = 6, jul = 7, aug = 8, sep = 9, oct = 10, nov = 11, dec = 12 }
 
 -- "2011-04-18", "2011-04" or "2011" from any way the providers write a date; nothing from "soon".

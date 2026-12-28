@@ -599,6 +599,16 @@ local function shares_platform(ours, theirs)
     return false
 end
 
+-- Without a platform it may be one.
+local function on_pc(game)
+    for _, name in ipairs({ 'PC (Windows)', 'PC (DOS)', 'PC (Linux)', 'Macintosh' }) do
+        if shares_platform(game.platforms, { name }) then
+            return true
+        end
+    end
+    return false
+end
+
 local MONTHS = { jan = 1, feb = 2, mar = 3, apr = 4, may = 5, jun = 6, jul = 7, aug = 8, sep = 9, oct = 10, nov = 11, dec = 12 }
 
 -- "2011-04-18", "2011-04" or "2011" from any way the providers write a date; nothing from "soon".
@@ -936,15 +946,10 @@ function metadata_resolve(raw)
 end
 job_run, action_invoke = metadata_resolve, metadata_resolve
 
--- The wiki is only about PC games.
-local function on_pc(game)
-    return game.name and (shares_platform(game.platforms, { 'PC (Windows)' }) or shares_platform(game.platforms, { 'PC (DOS)' }))
-end
-
 function ui_resolve(raw)
     return show(raw, {
         ['game.context_actions'] = function(game)
-            if on_pc(game) then
+            if game.name and on_pc(game) then
                 return button('pcgamingwiki-metadata.refresh', 'Ver qué admite en PC según PCGamingWiki')
             end
         end,

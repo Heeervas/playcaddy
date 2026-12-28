@@ -599,6 +599,16 @@ local function shares_platform(ours, theirs)
     return false
 end
 
+-- Without a platform it may be one.
+local function on_pc(game)
+    for _, name in ipairs({ 'PC (Windows)', 'PC (DOS)', 'PC (Linux)', 'Macintosh' }) do
+        if shares_platform(game.platforms, { name }) then
+            return true
+        end
+    end
+    return false
+end
+
 local MONTHS = { jan = 1, feb = 2, mar = 3, apr = 4, may = 5, jun = 6, jul = 7, aug = 8, sep = 9, oct = 10, nov = 11, dec = 12 }
 
 -- "2011-04-18", "2011-04" or "2011" from any way the providers write a date; nothing from "soon".
@@ -813,12 +823,12 @@ end
 
 -- ==== End of those lines
 
-local FIELDS = 'fields name,url,summary,first_release_date,aggregated_rating,total_rating,cover.image_id,artworks.image_id,'
+local FIELDS = 'fields name,url,summary,first_release_date,aggregated_rating,rating,cover.image_id,artworks.image_id,'
     .. 'genres.name,franchises.name,platforms.name,release_dates.y,'
     .. 'involved_companies.developer,involved_companies.publisher,involved_companies.company.name;'
 
 local KEEP = {
-    name = true, url = true, summary = true, first_release_date = true, aggregated_rating = true, total_rating = true,
+    name = true, url = true, summary = true, first_release_date = true, aggregated_rating = true, rating = true,
     cover = true, artworks = true, image_id = true, genres = true, franchises = true, platforms = true,
     release_dates = true, y = true, involved_companies = true, developer = true, publisher = true, company = true,
 }
@@ -871,7 +881,7 @@ local function refresh(p)
         description = found.summary,
         release_date = year and string.format('%s-%02d-%02d', year, tonumber(month), tonumber(day)) or nil,
         critic_score = found.aggregated_rating and floor(found.aggregated_rating + 0.5) or nil,
-        community_score = found.total_rating and floor(found.total_rating + 0.5) or nil,
+        community_score = found.rating and floor(found.rating + 0.5) or nil,
         genres = names(found.genres), series = names(found.franchises),
         developers = names(found.involved_companies, 'developer'), publishers = names(found.involved_companies, 'publisher'),
         links = found.url and { { name = 'IGDB', url = found.url } } or nil,

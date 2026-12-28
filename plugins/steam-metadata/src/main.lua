@@ -599,6 +599,16 @@ local function shares_platform(ours, theirs)
     return false
 end
 
+-- Without a platform it may be one.
+local function on_pc(game)
+    for _, name in ipairs({ 'PC (Windows)', 'PC (DOS)', 'PC (Linux)', 'Macintosh' }) do
+        if shares_platform(game.platforms, { name }) then
+            return true
+        end
+    end
+    return false
+end
+
 local MONTHS = { jan = 1, feb = 2, mar = 3, apr = 4, may = 5, jun = 6, jul = 7, aug = 8, sep = 9, oct = 10, nov = 11, dec = 12 }
 
 -- "2011-04-18", "2011-04" or "2011" from any way the providers write a date; nothing from "soon".
@@ -837,6 +847,9 @@ local function details(app)
 end
 
 local function search(game)
+    if not on_pc(game) then
+        stop('Steam solo tiene juegos de PC, y este es de otra plataforma')
+    end
     local body = ask({ url = STORE .. 'storesearch/?l=english&cc=US&term=' .. url_encode(game.name) },
         { items = true, type = true, name = true, id = true })
     local rows = {}
@@ -856,10 +869,14 @@ local function names(list)
     return out
 end
 
+local function linked_app(game)
+    return linked(game, '^https?://store%.steampowered%.com/app/(%d+)')
+end
+
 local function refresh(p)
     local game = wanted_game(p)
     local app = store_id(game, 'steam-library')
-    local link = not app and linked(game, '^https?://store%.steampowered%.com/app/(%d+)')
+    local link = not app and linked_app(game)
     local found = not app and not link and search(game)
     local data = details(app or link or found)
     if link then
@@ -888,7 +905,7 @@ job_run, action_invoke = metadata_resolve, metadata_resolve
 function ui_resolve(raw)
     return show(raw, {
         ['game.context_actions'] = function(game)
-            if game.name then
+            if game.name and (on_pc(game) or store_id(game, 'steam-library') or linked_app(game)) then
                 return button('steam-metadata.refresh', 'Traer los datos de Steam')
             end
         end,

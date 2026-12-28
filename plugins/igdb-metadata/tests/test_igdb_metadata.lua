@@ -202,7 +202,7 @@ end
 local ACTION = 'igdb-metadata.refresh'
 local function record(name, year, platform)
     return '{"id":1,"name":"' .. name .. '","url":"https://www.igdb.com/games/moonlit-harbor-2","summary":"Two harbors.",'
-        .. '"first_release_date":' .. (year == 2021 and 1617840000 or 915235200) .. ',"aggregated_rating":87.6,"total_rating":80.2,'
+        .. '"first_release_date":' .. (year == 2021 and 1617840000 or 915235200) .. ',"aggregated_rating":87.6,"rating":80.2,"total_rating":84,'
         .. '"cover":{"id":5,"image_id":"co1abc"},"artworks":[{"id":6,"image_id":"ar2def"}],"genres":[{"id":8,"name":"Adventure"}],'
         .. '"franchises":[{"id":9,"name":"Moonlit Harbor"}],"platforms":[{"id":6,"name":"' .. platform .. '"}],"release_dates":[{"id":3,"y":' .. year .. '}],'
         .. '"involved_companies":[{"id":1,"company":{"id":2,"name":"Studio Faro"},"developer":true,"publisher":false},'
