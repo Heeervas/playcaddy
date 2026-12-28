@@ -27,10 +27,10 @@ test('without an account a sync does nothing, and the button says what to do', f
     same(sync().ok, true)
     same(#sent, 0)
     same(kv.last, nil)
-    fails(press('playstation.sync'), 'Conecta primero tu cuenta de PlayStation para traer tus juegos')
-    fails(press('playstation.auth'), 'PlayCaddy no pudo abrir el inicio de sesión de PlayStation')
+    fails(press('playstation.sync'), 'Entrar con tu cuenta de PlayStation todavía no se puede')
+    fails(press('playstation.auth'), 'PlayStation no conoce esa acción')
     fails(press('playstation.other'), 'PlayStation no conoce esa acción')
-    same(view('settings.playstation-library').payload.rows[1].value, 'Sin conectar')
+    same(view('settings.playstation-library').payload.rows, { { label = 'Juegos en tu biblioteca, con los ocultos', value = '0' } })
 end)
 
 test('played games keep their id, hours and last day', function()
@@ -109,7 +109,7 @@ test('the button of a game writes only that game and its cover, and needs an acc
     fails(press('playstation.refresh'), 'Este juego no es de PlayStation')
     on_copy('playstation-library', 'CUSA1')
     account = false
-    fails(press('playstation.refresh'), 'Conecta primero tu cuenta de PlayStation para traer tus juegos')
+    fails(press('playstation.refresh'), 'Entrar con tu cuenta de PlayStation todavía no se puede')
     assert(not view('game.context_actions'))
 end)
 

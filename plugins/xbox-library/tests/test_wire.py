@@ -51,18 +51,16 @@ class Protocol(unittest.TestCase):
 
     def test_every_method_answers_with_the_messages_of_the_app(self):
         rows = run(INIT, request('metadata.resolve', 3, game_id=1),
-                   request('action.invoke', 4, action_id='xbox-library.sign-in'),
-                   reply('plugin:1', {'ok': True}),
+                   request('action.invoke', 4, action_id='other'),
                    request('ui.resolve', 5, slot='settings.xbox-library'),
-                   reply('plugin:2', {'value': None}), reply('plugin:3', {'games': [], 'has_more': False}),
+                   reply('plugin:1', {'value': None}), reply('plugin:2', {'games': [], 'has_more': False}),
                    request('job.run', 6, kind='other', payload={}), STOP)
         self.assertEqual(rows[1], reply(3, None))
-        self.assertEqual(rows[2], request('auth.request', 'plugin:1', provider='xbox-library', flow='system_browser'))
-        self.assertEqual(rows[3], reply(4, {'ok': True}))
-        self.assertEqual([row['method'] for row in rows[4:6]], ['kv.get', 'games.query'])
-        self.assertEqual(rows[6]['result']['component'], 'metadata-rows')
-        self.assertEqual(rows[7]['result']['code'], 'unknown_action')
-        self.assertEqual(rows[8], reply(99, {'ok': True}))
+        self.assertEqual(rows[2]['result']['code'], 'unknown_action')
+        self.assertEqual([row['method'] for row in rows[3:5]], ['kv.get', 'games.query'])
+        self.assertEqual(rows[5]['result']['component'], 'metadata-rows')
+        self.assertEqual(rows[6]['result']['code'], 'unknown_action')
+        self.assertEqual(rows[7], reply(99, {'ok': True}))
 
     def test_mismatched_correlation_stops_the_sync(self):
         rows = run(INIT, request('library.sync', job_id=4), reply('plugin:9', {}), STOP)

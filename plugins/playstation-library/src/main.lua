@@ -198,7 +198,7 @@ end
 -- The hours and the picture of the one game he is on.
 local function refresh(request)
     local id = library.own_id(playstation, request.game) or caddy.stop('Este juego no es de PlayStation')
-    local handle = library.account(playstation) or caddy.stop('Conecta primero tu cuenta de PlayStation para traer tus juegos')
+    local handle = library.account(playstation) or caddy.stop(library.no_account(playstation))
     caddy.call('jobs.progress', { job_id = request.job_id, status = 'Buscando tus juegos de PlayStation' })
     local rows, covers, played, trophies = read_all(handle)
     if not rows[id] then

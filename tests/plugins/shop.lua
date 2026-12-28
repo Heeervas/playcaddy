@@ -10,14 +10,14 @@ local function store_with(on_this_pc, web)
     refused = {}
 
     METHODS['fs.read'] = function(p)
-        return { files = files, scope = p.scope }
+        return { files = #files > 0 and files or json_array(), scope = p.scope }
     end
     METHODS['auth.request'] = function(p)
-        if p.flow == 'system_browser' then
+        assert(p.interactive == false, 'nothing may open a window')
+        if not account then
             error('unsupported', 0)
         end
-        assert(p.interactive == false, 'nothing may open a window')
-        return account and { ok = true, handle = 'word' } or { ok = false, missing = true }
+        return { ok = true, handle = 'word' }
     end
     METHODS['http.request'] = function(p)
         assert(p.auth_handle == 'word' and p.timeout_ms <= 10000 and p.max_response_bytes <= 900000, 'his session goes with it')
@@ -66,14 +66,20 @@ local function on_copy(plugin, id, installed)
 end
 
 -- `shop`: plugin, store, name, launcher, play, always, as in the plugin; `file` of a game on this PC in C:/Demo with
--- the id `id` and the name Demo; `web`, an answer with that game and `other`, both called Online; and `address`.
+-- the id `id` and the name Demo, or none when nothing is read there; `web`, an answer with that game and `other`, both called Online; and `address`.
 local function test_store(shop)
     local function pressed(action)
         return press(shop.store .. '.' .. action)
     end
     local function settings()
-        return view('settings.' .. shop.plugin).payload.rows
+        local values = {}
+        for _, line in ipairs(view('settings.' .. shop.plugin).payload.rows) do
+            values[line.label] = line.value
+        end
+        return values
     end
+    local ACCOUNT, LAST = 'Cuenta de ' .. shop.name, 'Última sincronización'
+    local HERE, INSTALLED = 'Juegos en tu biblioteca, con los ocultos', 'De ellos, instalados en este PC'
 
     test('without an account a sync does nothing, and the button says what to do', function()
         store_with()
@@ -81,12 +87,16 @@ local function test_store(shop)
         same(sync().ok, true)
         same(#sent, 0)
         same(kv.last, nil)
-        fails(pressed('sync'), 'Conecta primero tu cuenta de ' .. shop.name .. ' para traer tus juegos')
-        fails(pressed('auth'), 'PlayCaddy no pudo abrir el inicio de sesión de ' .. shop.name)
-        same(settings()[1].value, 'Sin conectar')
+        fails(pressed('sync'), shop.file and 'No se pudieron leer los archivos de ' .. shop.launcher or 'Entrar con tu cuenta de ' .. shop.name .. ' todavía no se puede')
+        fails(pressed('auth'), shop.name .. ' no conoce esa acción')
+        same(settings()[ACCOUNT], nil, 'nothing promises an account')
+        if shop.file then
+            store_with()
+            fails(pressed('sync'), 'No hay juegos de ' .. shop.name .. ' instalados en este PC')
+        end
     end)
 
-    test('the games on this PC are proposed as installed', function()
+    _ = shop.file and test('the games on this PC are proposed as installed', function()
         store_with({ shop.file })
         same(pressed('sync').ok, true)
         local game = proposed()[shop.id]
@@ -100,10 +110,9 @@ local function test_store(shop)
         same(sync().ok, true)
         local found, count = proposed()
         same(count, 2)
-        same({ found[shop.id].name, found[shop.id].is_installed }, { 'Demo', true })
+        same({ found[shop.id].name, found[shop.id].is_installed == true }, shop.file and { 'Demo', true } or { 'Online', false })
         same({ found[shop.other].name, found[shop.other].is_installed == nil }, { 'Online', true })
-        same(settings()[1].value, 'Conectada')
-        same(settings()[2].value, '28/12/2026')
+        same({ settings()[ACCOUNT], settings()[LAST] }, { 'Conectada', '28/12/2026' })
         sent, refused['fs.read'] = {}, 'unsupported'
         same(sync().ok, true)
         for _, game in pairs(proposed()) do
@@ -111,7 +120,7 @@ local function test_store(shop)
         end
         account = false
         same(sync().ok, true)
-        same(settings()[1].value, 'Sin conectar', 'an account that is gone')
+        same(settings()[ACCOUNT], nil, 'an account that is gone')
     end)
 
     test('what the store does not say well is a failure in plain words, and what came is kept', function()
@@ -120,14 +129,16 @@ local function test_store(shop)
             return 'slow down', 429
         end)
         fails(sync(), bad)
-        assert(proposed()[shop.id])
+        assert(not shop.file or proposed()[shop.id])
         answers, kv.last = says('<html>'), nil
         fails(sync(), bad)
         same(kv.last, nil)
-        refused['games.propose'] = 'failed'
+        refused['games.propose'], answers = 'failed', says(shop.web)
         fails(pressed('sync'), 'No se pudieron guardar tus juegos de ' .. shop.name)
-        store_with({ { path = 'x/unknown.txt', content = '?' } })
-        fails(pressed('sync'), 'No se entendieron los archivos de ' .. shop.launcher .. ' en este PC')
+        if shop.file then
+            store_with({ { path = 'x/unknown.txt', content = '?' } })
+            fails(pressed('sync'), 'No se entendieron los archivos de ' .. shop.launcher .. ' en este PC')
+        end
     end)
 
     test('the button opens exactly the game of the row, under the id of this store', function()
@@ -158,8 +169,9 @@ local function test_store(shop)
         games({ { id = 1, store = shop.store, is_installed = true }, { id = 2, store = shop.store }, { id = 3, store = 'steam', is_installed = true }, { id = 4 } }, 2)
         kv.last = { account = true, at = '2026-12-28T10:00:00Z' }
         local rows = settings()
-        same({ rows[2].value, rows[3].value, rows[4].value }, { '28/12/2026', '2', '1' })
+        same({ rows[LAST], rows[HERE] }, { '28/12/2026', '2' })
+        same(rows[INSTALLED], shop.file and '1' or nil)
         kv.last = nil
-        same(settings()[2].value, 'Nunca')
+        same(settings()[LAST], shop.file and 'Nunca' or nil)
     end)
 end

@@ -218,11 +218,11 @@ class Sync(unittest.TestCase):
         keys = {params['idempotency_key'] for method, params in app.calls if method == 'games.propose'}
         self.assertEqual((sizes, len(keys)), ([50, 50, 20], 3))
 
-    def test_unknown_actions_and_sign_in(self):
+    def test_unknown_actions(self):
         plugin = XboxLibrary(lambda: ([], 0))
-        for action, code in [('exec', 'unknown_action'), ('xbox-library.sign-in', 'sign_in_failed')]:
+        for action in ('exec', 'xbox-library.sign-in'):
             result = plugin.handle('action.invoke', work(action_id=action), App())
-            self.assertEqual(result['error'], SAID[code])
+            self.assertEqual(result['error'], SAID['unknown_action'])
 
 
 class Ui(unittest.TestCase):
@@ -242,6 +242,7 @@ class Ui(unittest.TestCase):
 
     def test_settings_say_account_last_sync_and_how_many(self):
         app = App([('xbox-library', FAMILY, True), ('xbox-library', 'Other_123456789abcd', False), ('steam-library', '1', True)])
-        app.kv['last'] = {'at': '2026-12-28T10:00:00Z', 'account': False}
-        values = [row['value'] for row in self.ask('settings.xbox-library', app)['payload']['rows']]
-        self.assertEqual(values, ['Sin conectar', '28/12/2026', '2', '1'])
+        for account, first in [(False, []), (True, ['Conectada'])]:
+            app.kv['last'] = {'at': '2026-12-28T10:00:00Z', 'account': account}
+            values = [row['value'] for row in self.ask('settings.xbox-library', app)['payload']['rows']]
+            self.assertEqual(values, first + ['28/12/2026', '2', '1'])

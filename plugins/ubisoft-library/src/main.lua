@@ -2,15 +2,12 @@ local library, is_object, text = caddy.library, caddy.is_object, caddy.library.t
 
 local ubisoft = {
     plugin = 'ubisoft-library', store = 'ubisoft', name = 'Ubisoft Connect', launcher = 'Ubisoft Connect', play = 'Jugar en Ubisoft Connect',
-    files = { 'cache/configurations', 'cache/configurations/*', 'installs/*.json' },
-    note = { label = 'Juegos instalados en este PC', value = 'Por ahora PlayCaddy no puede leerlos' },
 }
 
 local ENDPOINT = 'https://public-ubiservices.ubi.com/v1/profiles/me/games'
-local LOCAL_GROUPS = { 'configurations', 'installs', 'installations', 'manifests', 'games' }
 local WEB_GROUPS = { 'games', 'ownedGames', 'products' }
 local KEEP = { games = true, ownedGames = true, products = true, name = true, title = true, displayName = true, productName = true,
-    launchId = true, launch_id = true, uplayId = true, launchGameId = true, gameId = true, id = true, spaceId = true, space_id = true }
+    launchId = true, launch_id = true, uplayId = true, launchGameId = true, gameId = true, id = true }
 
 -- The number that Ubisoft Connect launches, and the one Playnite filed the same games under.
 function ubisoft.id(value)
@@ -38,32 +35,8 @@ local function name_of(item)
     return text(item.name) or text(item.title) or text(item.displayName) or text(item.productName)
 end
 
--- His account names a game by its space, and only a local configuration says which number that is.
-local spaces = {}
 local function identity(item)
-    local id = ubisoft.id(item.launchId or item.launch_id or item.uplayId or item.launchGameId or item.gameId or item.id)
-    local space = text(item.spaceId or item.space_id)
-    if space and id then spaces[space:lower()] = id end
-    return id or (space and spaces[space:lower()])
-end
-
-function ubisoft.read(file, found)
-    local known = false
-    for _, item in ipairs(records(caddy.decode(file.content), LOCAL_GROUPS) or {}) do
-        local id = is_object(item) and identity(item)
-        if id then
-            known = true
-            local name = found[id] and found[id].name or name_of(item)
-            local place = library.folder(item.installDirectory or item.installDir or item.installPath or item.path)
-            if place and item.installed ~= false and item.isInstalled ~= false then
-                found[id] = library.installed(name, place, item.installSize)
-            else
-                found[id] = found[id] or {}
-                found[id].name = name
-            end
-        end
-    end
-    return known
+    return ubisoft.id(item.launchId or item.launch_id or item.uplayId or item.launchGameId or item.gameId or item.id)
 end
 
 -- A space without a number is left out: it could be a game that is already here under its number.
