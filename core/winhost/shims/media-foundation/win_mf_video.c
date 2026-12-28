@@ -346,13 +346,24 @@ static void read_visible_area(pc_video *video, IMFMediaType *type)
     }
 }
 
-/* Reads the current output format and resizes the frame buffer to match. */
+/*
+ * Reads the current output format and resizes the frame buffer to match. A video that asks to be
+ * turned (MF_MT_VIDEO_ROTATION) is shown as it is stored: the short videos of the stores never do.
+ */
 static HRESULT update_format(pc_video *video, pc_video_info *info)
 {
     IMFMediaType *type = NULL;
     HRESULT hr = IMFSourceReader_GetCurrentMediaType(video->reader, VIDEO_STREAM, &type);
     if (FAILED(hr)) {
         return hr;
+    }
+    GUID subtype = {0};
+    hr = IMFMediaType_GetGUID(type, &MF_MT_SUBTYPE, &subtype);
+    if (SUCCEEDED(hr) && !IsEqualGUID(&subtype, &MFVideoFormat_RGB32)) {
+        hr = MF_E_INVALIDMEDIATYPE;
+    }
+    if (FAILED(hr)) {
+        goto cleanup;
     }
     UINT64 frame_size = 0;
     hr = IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &frame_size);
@@ -402,7 +413,7 @@ cleanup:
     return hr;
 }
 
-/* Asks for smaller frames, so that they cost less from here on. Without them nothing changes. */
+/* Asks for smaller frames, so that they cost less from here on. Without them it goes on with those it has. */
 static HRESULT limit_width(pc_video *video, uint32_t max_width, pc_video_info *info)
 {
     if (max_width == 0 || video->width <= max_width) {
@@ -426,7 +437,8 @@ static HRESULT limit_width(pc_video *video, uint32_t max_width, pc_video_info *i
         hr = IMFSourceReader_SetCurrentMediaType(video->reader, VIDEO_STREAM, NULL, type);
     }
     IMFMediaType_Release(type);
-    return SUCCEEDED(hr) ? update_format(video, info) : S_OK;
+    /* Read again also when it was refused: what counts is what the reader now has. */
+    return update_format(video, info);
 }
 
 static int64_t read_duration(IMFSourceReader *reader)
@@ -521,6 +533,13 @@ static void copy_visible_rows(pc_video *video, const BYTE *top_row, LONG stride)
     }
 }
 
+/* Whether rows this far apart hold the whole picture. */
+static bool holds_rows(const pc_video *video, LONG stride)
+{
+    int64_t pitch = stride < 0 ? -(int64_t)stride : stride;
+    return pitch >= (int64_t)video->coded_width * BYTES_PER_PIXEL;
+}
+
 static HRESULT copy_linear_buffer(pc_video *video, IMFMediaBuffer *buffer)
 {
     BYTE *data = NULL;
@@ -531,9 +550,8 @@ static HRESULT copy_linear_buffer(pc_video *video, IMFMediaBuffer *buffer)
     }
     LONG stride = video->coded_stride;
     size_t pitch = stride < 0 ? (size_t)(-(int64_t)stride) : (size_t)stride;
-    if (pitch < (size_t)video->coded_width * BYTES_PER_PIXEL ||
-        pitch * video->coded_height > length) {
-        hr = MF_E_BUFFERTOOSMALL;
+    if (!holds_rows(video, stride) || pitch * video->coded_height > length) {
+        hr = MF_E_INVALIDMEDIATYPE;
     } else {
         const BYTE *top_row = stride < 0 ? data + pitch * (video->coded_height - 1u) : data;
         copy_visible_rows(video, top_row, stride);
@@ -556,7 +574,11 @@ static HRESULT copy_sample(pc_video *video, IMFSample *sample)
         LONG stride = 0;
         hr = IMF2DBuffer_Lock2D(surface, &top_row, &stride);
         if (SUCCEEDED(hr)) {
-            copy_visible_rows(video, top_row, stride);
+            if (holds_rows(video, stride)) {
+                copy_visible_rows(video, top_row, stride);
+            } else {
+                hr = MF_E_INVALIDMEDIATYPE;
+            }
             IMF2DBuffer_Unlock2D(surface);
         }
         IMF2DBuffer_Release(surface);
