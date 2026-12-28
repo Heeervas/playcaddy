@@ -1,23 +1,14 @@
 #!/usr/bin/env bash
-# Every-commit gate: check and lint, then the whole VM suite in parallel groups.
-# A Blood store runs one command at a time, so each group keeps its own store.
+# Every-commit gate: check, lint, dual-target IR build, and the whole VM suite in ONE shared store.
+# In Blood v0.0.25+, `blood test <pkg>` also runs dependent workspace packages (SP-10), so splitting
+# packages across multiple groups/stores re-runs `playcaddy.gui` 4x (1,237 runs for 511 unique tests)
+# and defeats incremental verdict caching. A single `--db` store runs all unique tests once and reuses
+# cached parsed/checked/verdict state across runs.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 blood=${BLOOD:-$(command -v blood || printf '%s' "$HOME/.local/blood/blood")}
 stores=${XDG_CACHE_HOME:-$HOME/.cache}/playcaddy-test-stores/$(pwd | sha1sum | cut -c1-10)
 skip=(--skip-tag db_native --skip-tag gui_native --skip-tag plugin_native --skip-tag lua_native)
-groups=(
-  "playcaddy.gui playcaddy.renderer playcaddy.components playcaddy.navigation"
-  "playcaddy.fullscreen playcaddy.settings playcaddy.theme_editor"
-  "playcaddy.desktop playcaddy.theme_engine playcaddy.activity_drawer playcaddy.locales playcaddy.app"
-)
-# Whatever is not named above runs in the last group, so nothing is skipped.
-rest=()
-while read -r dir; do
-  name=$(sed -n 's/^ *name: "\(playcaddy[^"]*\)".*/\1/p' "$dir/package.blood" | head -1)
-  [[ " ${groups[*]} " == *" $name "* ]] || rest+=("$name")
-done < <(grep -o '"[a-z-]*/[a-z-]*"' workspace.blood | tr -d '"')
-groups+=("${rest[*]}")
 
 # The compiled-in themes are the fallback for a damaged install; they must equal the shipped files.
 python3 - <<'PY' || exit 1
@@ -75,31 +66,21 @@ if [[ "${1:-}" == -k || "${1:-}" == --native ]]; then
     && in_place "$blood" --db "$stores/native" test playcaddy.gui --frozen --engine native --tag gui_native 8>&-
   exit
 fi
-"$blood" check --frozen && "$blood" lint --frozen && git diff --check || exit 1
+# One suite per worktree at a time, reusing one warm incremental Blood store across check/lint/build/test.
+exec 8> "$stores/suite.lock" && flock 8 || exit 1
+SECONDS=0
+"$blood" --db "$stores/all" check --frozen && "$blood" --db "$stores/all" lint --frozen && git diff --check || exit 1
 # What only the finished program refuses is seen by no check and no test. Nothing in C is compiled here, so Windows' program
 # is looked at too, without a Windows host. Run under in_place so parallel worktrees never stack IR builds into OOM.
 for system in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
-  in_place "$blood" --db "$stores/program" build --frozen playcaddy.gui.main --target "$system" --emit ir -o "$stores/program.ll" > "$stores/program.log" 2>&1 \
+  in_place "$blood" --db "$stores/all" build --frozen playcaddy.gui.main --target "$system" --emit ir -o "$stores/program.ll" > "$stores/program.log" 2>&1 8>&- \
     || { grep -v 'advice lint' "$stores/program.log" | tail -20; echo "NOT BUILT: the program for $system" >&2; exit 1; }
   rm -rf "${stores:?}/program.ll" # 300 MB, in one file or in a folder of many
 done
-logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
-# One suite per worktree at a time: each group has its own store.
-exec 8> "$stores/suite.lock" && flock 8 || exit 1
-SECONDS=0
-for i in "${!groups[@]}"; do
-  mkdir -p "$stores/$i"
-  # shellcheck disable=SC2086
-  # A test takes a few seconds alone; with other suites and agents on this machine, ten times as long.
-  { in_place "$blood" --db "$stores/$i" test ${groups[$i]} --frozen --engine vm --timeout 120 "${skip[@]}" > "$logs/$i" 2>&1 ; echo "$?" > "$logs/$i.rc"; echo "$SECONDS" > "$logs/$i.s"; } 8>&- &
-done
-wait
-status=0
-for i in "${!groups[@]}"; do
-  # An empty log is a failure too; say how the group ended.
-  line=$(grep -o 'picked=.*' "$logs/$i" | tail -1)
-  echo "group $i: ${line:-no summary, $(tail -1 "$logs/$i" | cut -c1-200)} (done at $(cat "$logs/$i.s") s)"
-  # Both must hold: a clean summary and a clean exit.
-  [[ "$(cat "$logs/$i.rc")" == 0 && "$line" == *"failed=0 skipped=0 refused=0"* ]] || { status=1; grep -v '^ok' "$logs/$i" | tail -50; }
-done
-exit $status
+log=$(mktemp); trap 'rm -rf "$log"' EXIT
+in_place "$blood" --db "$stores/all" test --frozen --engine vm --timeout 120 "${skip[@]}" > "$log" 2>&1 8>&-
+rc=$?
+line=$(grep -o 'picked=.*' "$log" | tail -1)
+echo "suite: ${line:-no summary, $(tail -1 "$log" | cut -c1-200)} (done at ${SECONDS} s)"
+[[ "$rc" == 0 && "$line" == *"failed=0 skipped=0 refused=0"* ]] || { grep -v '^ok' "$log" | tail -50; exit 1; }
+exit 0
