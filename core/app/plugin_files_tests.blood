@@ -1,0 +1,189 @@
+namespace playcaddy.app
+
+test "a plugin may write a file of text with a plain name, and nothing else" {
+    for name in ["library.csv", "status.json", "a-b_c.MD", "flow.json.part-g1.json"] { assert text_file_name(name) }
+    for name in ["", "a", "a.exe", "a.lnk", "a.csv.bat", "../a.csv", "a/b.csv", "a\\b.csv", "c:a.csv", "a.csv:x.txt", ".a.csv", "con.txt", "Aux.json", "lpt1.txt", "a.csv ", "a.csv.", "ñ.csv", "a b.csv"] { assert !text_file_name(name) }
+    for name in ["Music Files", "Ñu (1).mp3"] { assert plain_name(name) }
+    for name in ["..", ".", "a:b", "nul", "com1.png", " a", "a?"] { assert !plain_name(name) }
+}
+
+test "a store's word gives only its own files" {
+    let yes: Vec<(str, str)> = [("epic", "0A.item"), ("epic", "LauncherInstalled.dat"), ("gog", "goggame-1423.info"), ("ea", "installerdata.xml"), ("steam", "libraryfolders.vdf"), ("steam", "appmanifest_620.acf")]
+    for (store, name) in yes { assert store_file(store, name) }
+    let no: Vec<(str, str)> = [("epic", "accounts.json"), ("gog", "goggame-1.dll"), ("ea", "x.xml"), ("steam", "loginusers.vdf"), ("steam", "appmanifest_.acf"), ("steam", "appmanifest_6a.acf"), ("steam", "a.item"), ("battlenet", "product.db")]
+    for (store, name) in no { assert !store_file(store, name) }
+    assert library_paths("\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Steam\"\n\t\t\"label\"\t\t\"\"\n\t\t\"path\" \"J:\\\\Juegos\"\n") == ["C:\\Steam", "J:\\Juegos"]
+}
+
+priv layer Stores: StorePlaces {
+    fn folders(store: str) -> Vec<str> fails { AppError } {
+        match store { "steam" => ["/steam"], "epic" => ["/epic", "/nothing"], "ea" => ["/ea/nova"], _ => [] }
+    }
+}
+
+priv fn files_plugin() -> playcaddy.model.PluginManifest fails { AppError } {
+    playcaddy.plugins.parse_manifest("[plugin]\nid = \"lootlog\"\nname = \"Loot Log\"\nversion = \"1.0.0\"\nprotocol = 1\nruntime = \"lua\"\nentry = \"src/main.lua\"\n[permissions]\ncapabilities = [\"fs.read:steam\"]\nnetwork = []\n[activation]\nevents = []\nactions = []\n") catch { _ => fail AppError.Plugin }
+}
+
+priv fn reads(app: AppRuntime, params: str) -> str needs { std.sys.Fs, StorePlaces } fails { AppError } {
+    match read_files(app, files_plugin()?, params) { .Reply(text) => text.clone(), .Refuse(why) => why.word() }
+}
+
+@tag("db_native")
+test "what is installed is read from the store's files, and never through a link or outside them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Stores } {
+        editor_profile()?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        for dir in ["/steam/steamapps/common", "/games/steamapps", "/other/steamapps", "/epic", "/ea/nova/__Installer", "/profile/plugin-files/lootlog/in", "/secret"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/steam/steamapps/libraryfolders.vdf", "\t\"path\"\t\"/steam\"\n\t\"path\"\t\"/games\"\n")?
+        std.sys.write_text("/games/steamapps/appmanifest_620.acf", "uno")?
+        std.sys.write_text("/other/steamapps/appmanifest_7.acf", "no")?
+        std.sys.write_text("/secret/a.item", "secreto")?
+        std.sys.write_text("/steam/steamapps/passwords.txt", "secreto")?
+        // Steam: its own folder without naming it, its other libraries, and nothing more.
+        assert reads(app, r#"{"scope":"steam","op":"read_file","path":"steamapps\\libraryfolders.vdf"}"#)?.starts_with("{\"path\":\"/steam/steamapps/libraryfolders.vdf\"")
+        assert reads(app, r#"{"scope":"steam","op":"read_file","path":"/games/steamapps/appmanifest_620.acf"}"#)?.contains("\"content\":\"uno\"")
+        let listed = reads(app, r#"{"scope":"steam","op":"list_dir","path":"steamapps"}"#)?
+        assert listed.contains("\"name\":\"libraryfolders.vdf\",\"is_dir\":false") && !listed.contains("passwords") && !listed.contains("common")
+        for path in ["/other/steamapps/appmanifest_7.acf", "/games/steamapps/../../secret/a.item", "steamapps/passwords.txt", "/secret/a.item", "/games/steamapps/x/appmanifest_620.acf", ""] {
+            assert reads(app, "{\"scope\":\"steam\",\"op\":\"read_file\",\"path\":${std.json.encode(path)}}")? is "not_found" | "invalid_params"
+        }
+        // The files of a store come together; a link and a binary one are left out.
+        std.sys.write_text("/epic/A.item", "{}")?
+        std.sys.write_text("/epic/other.json", "no")?
+        std.sys.Fs.symlink("/secret/a.item", "/epic/b.item")?
+        std.sys.Fs.write("/epic/c.item", [0xffu8, 0xfe])?
+        assert reads(app, r#"{"scope":"epic"}"#)? == r#"{"files":[{"path":"/epic/A.item","content":"{}"}],"has_more":false}"#
+        std.sys.write_text("/ea/nova/__Installer/installerdata.xml", "<a/>")?
+        assert reads(app, r#"{"scope":"ea","patterns":["installerdata.xml"]}"#)?.contains("/ea/nova/__Installer/installerdata.xml")
+        // Any other word is its own folder.
+        std.sys.write_text("/profile/plugin-files/lootlog/in/games.csv", "a,b")?
+        std.sys.Fs.symlink("/secret", "/profile/plugin-files/lootlog/out")?
+        assert reads(app, r#"{"scope":"lootlog","op":"read_file","path":"in/games.csv"}"#)? == r#"{"path":"in/games.csv","content":"a,b"}"#
+        assert reads(app, r#"{"scope":"lootlog","op":"list_dir","path":""}"#)?.contains("\"name\":\"in\",\"is_dir\":true") && !reads(app, r#"{"scope":"lootlog","op":"list_dir","path":""}"#)?.contains("out")
+        assert reads(app, r#"{"scope":"lootlog","op":"list_dir","path":"games"}"#)? == r#"{"exists":false,"entries":[]}"#
+        for path in ["out/a.item", "../../playcaddy.sqlite", "/secret/a.item", "in/../../x"] { assert reads(app, "{\"scope\":\"lootlog\",\"op\":\"read_file\",\"path\":\"$path\"}")? == "invalid_params" }
+        std.sys.Fs.write("/profile/plugin-files/lootlog/big.txt", [65u8 for _ in 0..ONE_READ + 1])?
+        assert reads(app, r#"{"scope":"lootlog","op":"read_file","path":"big.txt"}"#)? == "too_large"
+    }
+}
+
+/// What a plugin may do in these tests, and which events it wants.
+priv fn allow(capabilities: str, events: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("/plugins/lootlog/plugin.toml")?
+    std.sys.write_text("/plugins/lootlog/plugin.toml", text.replace("\"games.propose\"]", "\"games.propose\", $capabilities]").replace("events = []", "events = [$events]"))?
+}
+
+@tag("db_native")
+test "what a plugin writes is whole or not there, also when it comes in pages" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } { provide { HandedOver } {
+        let app = runner_profile()?
+        allow("\"fs.write:exports\"", "")?
+        let out = "/profile/plugin-files/lootlog/list.csv"
+        let done = keyed_job(mut app, [call("fs.write", r#"{"scope":"exports","path":"list.csv","content":"a","idempotency_key":"1"}"#), call("fs.write", r#"{"scope":"exports","path":"../list.csv","content":"a","idempotency_key":"2"}"#), call("fs.write", r#"{"scope":"other","path":"b.csv","content":"a","idempotency_key":"3"}"#), WORKED], WebScript { replies: [] })?
+        assert std.sys.Fs.read_text(out)? == "a" && done.told[3].contains("invalid_params") && done.told[4].contains("permission_denied")
+        // The first page, twice as after a lost answer; the file he has stays until the last one.
+        let first = r#"{"scope":"exports","path":"list.csv","content":"uno\n","row_offset":0,"final":false,"idempotency_key":"1"}"#
+        let paged = keyed_job(mut app, [call("fs.write", first), call("fs.write", first), WORKED], WebScript { replies: [] })?
+        let handle = std.json.Cursor.new(json_field(std.json.Cursor.new(paged.told[2]), "result")).str_or("handle", "") ?? ""
+        assert handle.ends_with("-list.csv") && paged.told[2] == paged.told[3] && std.sys.Fs.read_text(out)? == "a"
+        // Rows 100 and 20 in the order of the rows, not in that of the letters.
+        let next = keyed_job(mut app, [call("fs.write", "{\"scope\":\"exports\",\"path\":\"list.csv\",\"content\":\"tres\\n\",\"row_offset\":100,\"final\":false,\"handle\":\"$handle\",\"idempotency_key\":\"1\"}"),
+            call("fs.write", "{\"scope\":\"exports\",\"path\":\"other.csv\",\"content\":\"x\",\"row_offset\":100,\"final\":true,\"handle\":\"$handle\",\"idempotency_key\":\"2\"}"), WORKED], WebScript { replies: [] })?
+        assert next.told[3].contains("invalid_params") && std.sys.Fs.read_text(out)? == "a"
+        let last = "{\"scope\":\"exports\",\"path\":\"list.csv\",\"content\":\"dos\\n\",\"row_offset\":20,\"final\":true,\"handle\":\"$handle\",\"idempotency_key\":\"1\"}"
+        let end = keyed_job(mut app, [call("fs.write", last), call("fs.write", last), WORKED], WebScript { replies: [] })?
+        assert end.told[2].contains("accepted") && end.told[2] == end.told[3] && std.sys.Fs.read_text(out)? == "uno\ndos\ntres\n"
+        assert std.sys.Fs.list("/profile/plugin-files/.pages/lootlog")?.is_empty()
+        let late = keyed_job(mut app, [call("fs.write", last), WORKED], WebScript { replies: [] })?
+        assert late.told[2].contains("not_found") && std.sys.Fs.read_text(out)? == "uno\ndos\ntres\n"
+    } }
+}
+
+@tag("db_native")
+test "a plugin opens a game only for something he pressed, once, and never over another game" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } { provide { HandedOver } {
+        let app = runner_profile()?
+        allow("\"launch.request\"", "")?
+        {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE games SET is_installed=1 WHERE id=7")?
+            let _ = db.exec("DELETE FROM game_actions WHERE game_id=7")?
+            let _ = db.exec("DELETE FROM game_sources WHERE game_id=7")?
+            let _ = db.exec("INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES(7,'steam-library','620','playnite')")?
+        }
+        let play = call("launch.request", r#"{"game_id":7,"idempotency_key":"a"}"#)
+        let alone = keyed_job(mut app, [play.clone(), WORKED], WebScript { replies: [] }, .Background)?
+        assert alone.told[2].contains("not_now") && !std.sys.Fs.exists("/handed")?
+        let pressed = keyed_job(mut app, [play.clone(), WORKED], WebScript { replies: [] })?
+        assert pressed.told[2].contains("accepted") && std.sys.Fs.read_text("/handed")? == "steam steam://rungameid/620"
+        std.sys.Fs.remove("/handed")?
+        // The second is the same request; an address goes to a store or nowhere.
+        let link = call("launch.request", r#"{"game_id":7,"action_type":"url","path":"steam://store/620","idempotency_key":"b"}"#)
+        let twice = keyed_job(mut app, [link.clone(), link, WORKED], WebScript { replies: [] })?
+        assert twice.told[2].contains("accepted") && std.sys.Fs.read_text("/handed")? == "steam steam://store/620"
+        std.sys.Fs.remove("/handed")?
+        for params in [r#"{"action_type":"url","path":"https://example.org","idempotency_key":"c"}"#, r#"{"action_type":"file","path":"C:\\a.exe","idempotency_key":"d"}"#, r#"{"action_type":"url","path":"playcaddy://launch/7","idempotency_key":"e"}"#, r#"{"game_id":99999,"idempotency_key":"f"}"#, r#"{"idempotency_key":"g"}"#] {
+            let no = keyed_job(mut app, [call("launch.request", params), WORKED], WebScript { replies: [] })?
+            assert (no.told[2].contains("invalid_params") || no.told[2].contains("not_found")) && !std.sys.Fs.exists("/handed")?
+        }
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        app.active = .Some(playcaddy.sessions.start_session(mut db, 8)?)
+        assert keyed_job(mut app, [play, WORKED], WebScript { replies: [] })?.told[2].contains("busy") && !std.sys.Fs.exists("/handed")?
+    } }
+}
+
+@tag("db_native")
+test "a plugin that wants to know is told when his game starts and ends, and each library is asked once a day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } { provide { HandedOver } {
+        let app = runner_profile()?
+        tell_of_game(mut app, "game.started", 7, .None)
+        assert app.waiting == 0
+        allow("\"launch.request\"", "\"game.started\", \"game.session_ended\", \"library.sync_requested\"")?
+        // Opening the app comes first: nobody is asked in the first minute.
+        app.daily_sync()?
+        std.sys.Clock.sleep(std.time.Duration { ns: 59_000_000_000 })
+        app.daily_sync()?
+        assert app.waiting == 0
+        std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000_000_000 })
+        app.queue.pause_background_for_game()
+        tell_of_game(mut app, "game.started", 7, .None)
+        app.daily_sync()?
+        app.daily_sync()?
+        assert app.waiting == 2
+        let script = Mutex.new(Script { says: [READY, call("launch.request", r#"{"game_id":7,"idempotency_key":"a"}"#), WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        provide { Scripted(script), NoWeb, TestKeys, NoPlaces } {
+            turns(mut app, mut runner, 12)?
+            // While he plays only the short word arrives, and it is not a wish of his.
+            let told = script.with { s => s.told.clone() }
+            assert app.waiting == 1 && told[1].contains("\"method\":\"job.run\"") && told[1].contains("\"event\":\"game.started\"") && told[1].contains("\"game\":{\"id\":7")
+            assert told[2].contains("not_now") && !std.sys.Fs.exists("/handed")?
+            app.queue.resume_background_after_game()
+            tell_of_game(mut app, "game.session_ended", 7, .Some(90))
+            turns(mut app, mut runner, 30)?
+            {
+                let db = raw_connection(app.root)?
+                defer bsqlite.Database.close(move db)
+                let rows = db.query("SELECT payload_json, status FROM jobs WHERE kind='game.session_ended'")?
+                assert (rows.rows[0].vals[0].as_str() ?? "").contains("duration_s") && rows.rows[0].vals[1].as_str() == .Some("Succeeded")
+            }
+            assert app.waiting == 0 && script.with({ s => s.told[1].contains("\"method\":\"library.sync\"") })
+        }
+        // Not again today, also after closing and opening; tomorrow yes.
+        let again = AppRuntime.open("/profile", Startup {}, "locales")?
+        again.plugins_dir = "/plugins"
+        let steps: Vec<(i64, i64)> = [(1, 0), (22, 0), (2, 1)]
+        for (hours, waits) in steps {
+            std.sys.Clock.sleep(std.time.Duration { ns: hours * 3_600_000_000_000 })
+            again.daily_sync()?
+            again.daily_sync()?
+            std.sys.Clock.sleep(std.time.Duration { ns: 61_000_000_000 })
+            again.daily_sync()?
+            assert again.waiting == waits
+        }
+    } }
+}

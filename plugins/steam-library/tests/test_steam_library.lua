@@ -264,7 +264,7 @@ do
         check(b.name == "a\\" and b.playtime_baseline_s == 3600, "nested members stay nested")
         check(c.name == '\195\169\240\159\152\128 / "q"' and c.playtime_baseline_s == 750 and c.last_activity_unix == nil,
             "escapes, fraction and null")
-        check(d.name == "Steam App 4" and d.playtime_baseline_s == 0, "absent members use defaults")
+        check(d.name == "Juego de Steam 4" and d.playtime_baseline_s == 0, "absent members use defaults")
     end
 
     run_test("json_compact", function()
@@ -470,7 +470,7 @@ run_test("metadata_actions_ui_and_errors", function()
     check(ui_actions.payload.actions[2].label == "Comprobar los archivos en Steam", "verify files action")
 
     local ui_settings = M.json_decode(ui_resolve(M.json_encode({ slot = "settings.steam-library" })))
-    check(#ui_settings.payload.rows == 1 and ui_settings.payload.rows[1].value == "Todavía ninguna", "nothing yet, nothing missing")
+    check(#ui_settings.payload.rows == 1 and ui_settings.payload.rows[1].value == "Nunca", "nothing yet, nothing missing")
 
     -- shutdown
     local stop_res = M.json_decode(shutdown("{}"))
@@ -768,6 +768,49 @@ run_test("collision_free_idempotency_keys", function()
 end)
 
 -- ============================================================================
+-- Test 9a: Steam's folder as the app gives it
+-- ============================================================================
+
+run_test("steam_folder_from_the_app", function()
+    -- The plugin names no drive for Steam's own folder; the app answers with the full path and whole entries.
+    local asked = {}
+    local disk = { [ROOT .. "libraryfolders.vdf"] = libraries({ "C:\\Steam" }, { "J:\\Juegos" }),
+        [ROOT .. "appmanifest_620.acf"] = manifest(620, 4), ["J:\\Juegos\\steamapps\\appmanifest_70.acf"] = manifest(70, 4) }
+    local steam = true
+    local calls = make_mock_broker({ ["fs.read"] = function(p)
+        asked[#asked + 1] = p.path
+        local path = string.gsub(p.path, "^steamapps", "C:\\Steam\\steamapps")
+        if not steam then return { ok = false, error = "not_found" } end
+        if p.op == "read_file" then return { path = path, content = disk[path] } end
+        local entries = {}
+        for file in pairs(disk) do
+            if string.sub(file, 1, #path) == path then
+                entries[#entries + 1] = { name = string.sub(file, #path + 2), is_dir = false, size = 1, modified = 1 }
+            end
+        end
+        return M.json_encode({ exists = true, entries = entries })
+    end })
+    initialize('{"protocol":1,"steam_root":""}')
+    local res = M.json_decode(library_sync('{"sync_web_api":false}'))
+    check(asked[1] == "steamapps\\libraryfolders.vdf", "asks without a drive")
+    check(res.ok and res.local_scan_clean and res.local_installed == 2, "both libraries: " .. tostring(res.warnings[1]))
+    local folders = {}
+    for _, called in ipairs(calls) do
+        if called.method == "games.propose" then folders[#folders + 1] = called.params.install_directory end
+    end
+    table.sort(folders)
+    check(folders[1] == "C:\\Steam\\steamapps\\common\\Game620" and folders[2] == "J:\\Juegos\\steamapps\\common\\Game70", "where they are")
+    -- Without Steam nothing is said about what is installed.
+    steam = false
+    calls = make_mock_broker({ ["fs.read"] = function() return { ok = false, error = "not_found" } end })
+    res = M.json_decode(library_sync('{"owned_games_json":"{\\"response\\":{\\"games\\":[{\\"appid\\":620,\\"name\\":\\"Portal 2\\"}]}}"}'))
+    check(res.ok and not res.local_scan_clean and #res.warnings == 0, "no Steam is no failure")
+    for _, called in ipairs(calls) do
+        check(called.method ~= "games.propose" or called.params.is_installed == nil, "and says nothing of what is installed")
+    end
+end)
+
+-- ============================================================================
 -- Test 9b: His card and his activity list, in his words
 -- ============================================================================
 
@@ -794,18 +837,18 @@ run_test("card_and_progress_in_his_words", function()
     end
     check(M.json_decode(library_sync('{"now_s":1000}')).ok == true, "sync")
     check(last_message() == "2 juegos puestos al día", "what was done")
-    for _, case in ipairs({ { 1030, "hace un momento" }, { 1060, "hace 1 minuto" }, { 8200, "hace 2 horas" }, { 260200, "hace 3 días" } }) do
+    for _, case in ipairs({ { 1030, "Hace un momento" }, { 1060, "Hace 1 minuto" }, { 8200, "Hace 2 horas" }, { 260200, "Hace 3 días" } }) do
         check(rows(case[1]) == "Última actualización: " .. case[2] .. " | Juegos: 2", "the card: " .. rows(case[1]))
     end
     -- One that fails says why, and is no update.
     answer = { status = 403, body = "" }
     local failed = M.json_decode(library_sync('{"now_s":9000}'))
     check(failed.ok == false and failed.error == "no se pudieron pedir tus juegos: Steam no acepta tu clave", "the reason: " .. tostring(failed.error))
-    check(last_message() == failed.error and rows(1030) == "Última actualización: hace un momento | Juegos: 2", "the last one that worked")
+    check(last_message() == failed.error and rows(1030) == "Última actualización: Hace un momento | Juegos: 2", "the last one that worked")
     -- The app refuses auth.request while a card is drawn, so this comes from the update.
     handle = false
     check(M.json_decode(library_sync('{"now_s":9000}')).ok == true, "no keys, no failure")
-    check(rows(9000) == "Última actualización: hace un momento | Juegos: 0 | Falta: Tu clave y tu número de Steam. Escríbelos aquí y actualiza", "what is missing: " .. rows(9000))
+    check(rows(9000) == "Última actualización: Hace un momento | Juegos: 0 | Falta: Tu clave y tu número de Steam. Escríbelos aquí y actualiza", "what is missing: " .. rows(9000))
 end)
 
 -- ============================================================================

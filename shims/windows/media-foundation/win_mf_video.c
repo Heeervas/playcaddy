@@ -19,6 +19,58 @@
 #define BYTES_PER_PIXEL 4u
 #define MAX_DIMENSION 16384u
 
+/* ---- What Windows brings ---------------------------------------------------------------- */
+
+/*
+ * Looked up when the first video is asked for, and kept. An edition of Windows without its media
+ * pack still opens the app, and whoever sees no video does not load any of it.
+ */
+static struct {
+    __typeof__(&MFStartup) startup;
+    __typeof__(&MFShutdown) shutdown;
+    __typeof__(&MFCreateAttributes) create_attributes;
+    __typeof__(&MFCreateMediaType) create_media_type;
+    __typeof__(&MFCreateDXGIDeviceManager) create_device_manager;
+    __typeof__(&MFCreateSourceReaderFromURL) create_reader;
+    __typeof__(&D3D11CreateDevice) create_device;
+} media;
+
+static INIT_ONCE media_once = INIT_ONCE_STATIC_INIT;
+
+/* `target` is a function pointer of `media`. */
+static bool find_function(HMODULE library, const char *name, void *target)
+{
+    FARPROC found = library != NULL ? GetProcAddress(library, name) : NULL;
+    memcpy(target, &found, sizeof(found));
+    return found != NULL;
+}
+
+static HMODULE system_library(const wchar_t *name)
+{
+    return LoadLibraryExW(name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
+/* Fails when anything is missing, and is then tried again with the next video. */
+static BOOL CALLBACK find_media(PINIT_ONCE once, PVOID parameter, PVOID *context)
+{
+    (void)once;
+    (void)parameter;
+    (void)context;
+    HMODULE platform = system_library(L"mfplat.dll");
+    if (platform == NULL) {
+        return FALSE;
+    }
+    HMODULE reader = system_library(L"mfreadwrite.dll");
+    HMODULE graphics = system_library(L"d3d11.dll");
+    return find_function(platform, "MFStartup", &media.startup) &&
+           find_function(platform, "MFShutdown", &media.shutdown) &&
+           find_function(platform, "MFCreateAttributes", &media.create_attributes) &&
+           find_function(platform, "MFCreateMediaType", &media.create_media_type) &&
+           find_function(platform, "MFCreateDXGIDeviceManager", &media.create_device_manager) &&
+           find_function(reader, "MFCreateSourceReaderFromURL", &media.create_reader) &&
+           find_function(graphics, "D3D11CreateDevice", &media.create_device);
+}
+
 struct pc_video_context {
     CO_MTA_USAGE_COOKIE mta_cookie;
     ID3D11Device *device;
@@ -92,7 +144,7 @@ static void release_device(pc_video_context *context)
 
 static HRESULT create_device(pc_video_context *context)
 {
-    HRESULT hr = D3D11CreateDevice(
+    HRESULT hr = media.create_device(
         NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
         D3D11_SDK_VERSION, &context->device, NULL, &context->immediate);
@@ -111,7 +163,7 @@ static HRESULT create_device(pc_video_context *context)
     ID3D10Multithread_Release(multithread);
 
     UINT reset_token = 0;
-    hr = MFCreateDXGIDeviceManager(&reset_token, &context->device_manager);
+    hr = media.create_device_manager(&reset_token, &context->device_manager);
     if (SUCCEEDED(hr)) {
         hr = IMFDXGIDeviceManager_ResetDevice(context->device_manager,
                                               (IUnknown *)context->device, reset_token);
@@ -127,6 +179,9 @@ pc_status pc_video_context_create(bool allow_hardware, pc_video_context **out_co
         return PC_ERR_INVALID_ARG;
     }
     *out_context = NULL;
+    if (!InitOnceExecuteOnce(&media_once, find_media, NULL, NULL)) {
+        return PC_ERR_UNSUPPORTED;
+    }
     pc_video_context *context = pc_internal_alloc(sizeof(*context));
     if (context == NULL) {
         return PC_ERR_OUT_OF_MEMORY;
@@ -138,7 +193,7 @@ pc_status pc_video_context_create(bool allow_hardware, pc_video_context **out_co
         pc_free(context);
         return video_fail(os_error, hr);
     }
-    hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    hr = media.startup(MF_VERSION, MFSTARTUP_LITE);
     if (FAILED(hr)) {
         CoDecrementMTAUsage(context->mta_cookie);
         pc_free(context);
@@ -160,7 +215,7 @@ pc_status pc_video_context_destroy(pc_video_context *context)
         return PC_ERR_BUSY;
     }
     release_device(context);
-    MFShutdown();
+    media.shutdown();
     CoDecrementMTAUsage(context->mta_cookie);
     pc_free(context);
     return PC_OK;
@@ -171,7 +226,7 @@ pc_status pc_video_context_destroy(pc_video_context *context)
 /* The software converter and the D3D manager are mutually exclusive reader attributes. */
 static HRESULT create_reader_attributes(IMFDXGIDeviceManager *manager, IMFAttributes **out)
 {
-    HRESULT hr = MFCreateAttributes(out, 2);
+    HRESULT hr = media.create_attributes(out, 2);
     if (FAILED(hr)) {
         return hr;
     }
@@ -198,7 +253,7 @@ static HRESULT select_rgb32_output(IMFSourceReader *reader)
     }
 
     IMFMediaType *type = NULL;
-    hr = MFCreateMediaType(&type);
+    hr = media.create_media_type(&type);
     if (FAILED(hr)) {
         return hr;
     }
@@ -220,7 +275,7 @@ static HRESULT open_reader(const wchar_t *path, IMFDXGIDeviceManager *manager,
     IMFSourceReader *reader = NULL;
     HRESULT hr = create_reader_attributes(manager, &attributes);
     if (SUCCEEDED(hr)) {
-        hr = MFCreateSourceReaderFromURL(path, attributes, &reader);
+        hr = media.create_reader(path, attributes, &reader);
     }
     if (attributes != NULL) {
         IMFAttributes_Release(attributes);

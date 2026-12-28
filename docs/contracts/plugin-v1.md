@@ -79,8 +79,11 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer" | "twitch"
 | `jobs.enqueue` | `{"ok":true,"accepted":true,"queued":true,"job_id"}`. At most 200 wait for one plugin. |
 | `http.request` | `{"status_code","body"}`, whatever the status. `body` is text, or a list of bytes when it is not UTF-8. `retry_after_ms` and `headers` (`retry-after`, `x-rl-*`) only when the server sent them; cookies never. Asks: `url`, `method` (`GET` or `POST`), `body` (text up to 8 KB, only for `POST`), `auth_handle`, `headers` (`Accept`, `Authorization`; the second not together with a handle), `timeout_ms` (1 to 10 seconds), `max_response_bytes` (at most 900,000). |
 | `jobs.progress` | `{"ok":true,"accepted":true}`. Asks: `current`, `total` or `percent`, and `message`, the sentence he reads in Actividad. Without one he reads `status`. |
-| `media.import` | `{"ok":true,"accepted":true,"imported":true,"media_id"}`, or `"kept":true` when the picture he has stays; then nothing is downloaded. Asks: `game_id`, `role`, `url`, `idempotency_key`. |
-| `auth.request` | `{"ok":true,"handle":"..."}`, or `{"ok":false,"missing":true}` when a field of that provider is empty. Asks: `provider`, `"interactive":false`; `kind` is optional. A provider without fields in the manifest, and `flow = "system_browser"` until the stores' own sign-in exists, answer `unsupported`; if the job then fails he reads that signing in there is not possible yet. |
+| `media.import` | `{"ok":true,"accepted":true,"imported":true,"media_id"}`, or `"kept":true` when the picture he has stays; then nothing is downloaded. Asks: `game_id`, `role`, `idempotency_key` and either `url`, or `scope` and `path` for a file in the plugin's own folder (it needs `fs.read:<scope>`; the same limits of size and kind). |
+| `fs.read` | See "Files". |
+| `fs.write` | `{"ok":true,"accepted":true}`, and `handle` after each page but the last. See "Files". |
+| `launch.request` | `{"ok":true,"accepted":true}`. Asks: `game_id`, or `"action_type":"url"` with `path`, an address of a known store. With both, the time he plays counts for that game. Only for something he pressed (`not_now` otherwise), and once for each job; `busy` while he plays. |
+| `auth.request` | `{"ok":true,"handle":"..."}`, or `{"ok":false,"missing":true}` when a field of that provider is empty. Asks: `provider`, `"interactive":false`; `kind` is optional. A provider without fields in the manifest, and `flow = "system_browser"` until the stores' own sign-in exists, answer `unsupported`. If the plugin asked to sign in (`flow`, or `"interactive":true`) and the job then fails, he reads that signing in there is not possible yet; with `"interactive":false` he reads the plugin's own sentence. |
 
 - **Handles:** a handle is a word that means something only for that plugin and in that job. `http.request` with it in `auth_handle` gets the stored values added by the app, after checking the host against their `hosts`. The address must not have a parameter with the same name already. Never after a redirect to another host. They are in no log, error, reply or stored job, and a reply that repeats a secret has it blanked (`***`); values that are not secret are not blanked. If a job fails after `"missing":true`, he reads the app's own sentence, which names the field and where to fill it in, and the job is not tried again.
 - **Web:** only GET and POST over HTTPS, only to hosts in `network`. Up to 3 redirects, none for POST; each new address is checked the same way, and `Authorization` is dropped when the host changes.
@@ -100,7 +103,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer" | "twitch"
 | `rate_limited`, `server_error` | Only for `media.import`: the server said to wait, or answered with an error. `http.request` gives the status instead |
 | `offline` | The server did not answer |
 | `busy` | Too many jobs of this plugin are waiting |
-| `not_now` | Not while the plugin is asked what it shows |
+| `not_now` | Not while the plugin is asked what it shows, nor `launch.request` for something he did not press |
 | `cancelled` | He cancelled the job or turned the plugin off |
 | `failed` | The app could not do it |
 
@@ -118,6 +121,38 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer" | "twitch"
 - **The number of a game (`id`) is never used again**, also after he removes it. A write about a game that is no longer there is `not_found`.
 - Dates in seconds count from 1950 to 2100; any other is left out.
 - A write that arrives after he cancelled the job or turned the plugin off is refused and changes nothing.
+
+### Files
+A plugin names a word, its `scope`, and never a folder of his PC. It needs `fs.read:<scope>` or `fs.write:<scope>`. Links are never followed, and nothing outside these places can be named.
+
+| Scope | What it reads | Asks and answer |
+| --- | --- | --- |
+| `epic` | `*.item` in Epic's manifests and `LauncherInstalled.dat` | no `op`: `{"files":[{"path","content"}],"has_more"}` |
+| `gog` | `goggame-*.info` in the folder of each installed game | the same |
+| `ea` | `__Installer/installerdata.xml` of each installed game | the same |
+| `steam` | `libraryfolders.vdf` and `appmanifest_<number>.acf` in each library of Steam | `op` and `path`. A path that starts with `steamapps\` is in Steam's own folder; the answer has the full `path` |
+| `battlenet`, `ubisoft` | nothing: their files are not text | `unsupported` |
+| any other word | the plugin's own folder, which he opens from its card | `op` and `path`, from that folder; up to 8 folders deep |
+
+- These places are open to any plugin with the permission; they are only for reading, except the plugin's own folder.
+- `"op":"read_file"`: `{"path","content"}`. `"op":"list_dir"`: `{"exists","entries":[{"name","is_dir","size","modified"}]}`. A folder that is not there has `"exists":false`.
+- A file is UTF-8 text of up to 256 KB. All the files of a store together are up to 700 KB; `has_more` says that some did not fit.
+- `fs.write` asks `path` (one name ending in `json`, `csv`, `md`, `txt` or `xml`; letters without accents, digits, `.`, `-` and `_`) and `content`. Whoever reads the file finds the old one or the new one, never half. Up to 2,000 files.
+- **A long file in pages:** each page has `row_offset` (its first row) and `final`. The first has `row_offset` 0 and no `handle`; the others repeat the `handle` of its answer. The pages are joined in the order of their rows when the one with `"final":true` arrives, and until then the old file stays. Up to 1,000 pages and 64 MB. A new first page forgets what was half done.
+- `flow.json` is written only by the app. A plugin that writes one leaves it in its own folder, where Flow Launcher does not look.
+- After the import nothing is read from Playnite.
+
+### What it is told
+A plugin that names one of these in `events`, and is on, is told by itself:
+
+| Event | What it gets |
+| --- | --- |
+| `game.started` | `job.run` with `kind` and `event` = `game.started`, and `game_id` (with `games.read` also `game`) |
+| `game.session_ended` | the same, with `duration_s`, the seconds he played |
+| `library.sync_requested` | `library.sync`: once a day, not before one minute after opening the app and never while he plays |
+
+- The first two arrive also while he plays, so they must be short. They are not something he pressed. If the app closes first, `game.session_ended` arrives when it opens again, perhaps a second time, so what is written for it needs the same key both times; `game.started` is not told late.
+- The start and end of a game of a store are seen by the program that runs in the folder of the game. A game without a known folder has no time and tells nothing.
 
 ### How long it lives
 At most two children at once; the second is only for what he asks himself. **His actions for one plugin run one at a time, in the order he asked for them**, so an action may read a value, change it and store it. One that waits to be tried again does not hold back the next. Actions of different plugins run side by side, and so may an action and a background job of the same plugin. A job has 180 seconds, `ui.resolve` has 10, and a call has 10 million Lua steps, so longer work is a chain of jobs. While a game runs, everything but his own actions waits. A child is told `shutdown` when its work is done and is ended after one second. Cancelling, turning the plugin off or closing the app ends it at once; closing gives the job back to the queue.
@@ -268,7 +303,7 @@ local library = caddy.library
 
 local shop = {
     plugin = 'example-library', store = 'example', name = 'Ejemplo', launcher = 'el programa de Ejemplo', play = 'Jugar en Ejemplo',
-    files = { 'installed/*.json' }, -- what `fs.read` gives of its program
+    files = { 'installed/*.json' }, -- only for a store of the table "Files"; leave it out for any other
 }
 
 -- The number of a game in the store, or nothing when it is not one.
@@ -302,7 +337,7 @@ end
 library_sync, action_invoke, ui_resolve = library.plugin(shop)
 ```
 
-It needs `games.read`, `games.propose`, `kv.own`, `launch.request`, `fs.read:example`, `auth:example-library` and `net:https`, and names the actions `example.sync`, `example.auth` and `example.play`. With `events = ["library.sync_requested"]` the app asks it to bring them; one that cannot bring anything yet leaves that out. It proposes no way to open a game, because the app knows how to start those of each store. It stores when it last worked and whether there was an account under `last`. A game that is not in a file or in the account is never reported as gone.
+It needs `games.read`, `games.propose`, `kv.own`, `launch.request`, `fs.read:example`, `auth:example-library` and `net:https`, and names the actions `example.sync` and `example.play`. The app has no sign-in for any store yet: `shop.games` is not called until it has, and he is told so only by the plugin's card. With `events = ["library.sync_requested"]` the app asks it to bring them; one that cannot bring anything yet leaves that out. It proposes no way to open a game, because the app knows how to start those of each store. It stores when it last worked and whether there was an account under `last`. A game that is not in a file or in the account is never reported as gone.
 
 | Name | What it is |
 | --- | --- |

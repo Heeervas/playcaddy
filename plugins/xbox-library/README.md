@@ -40,15 +40,13 @@ category, extension, Xbox Live protocol, configuration or Gaming Services entry;
   History never says what is installed.
 - Everything only adds. What is missing or unreadable is never taken as "not installed".
 
-`xbox-library.sign-in` asks the app to open his sign-in. The worker never sees a password or a token.
-
 **Not possible or not tried yet:** the app has no Xbox sign-in. The inventory has not been run on Windows, the tests
 use synthetic packages. How to open an Xbox game (`shell:AppsFolder\<family>!<app>`) is read but not proposed: the
 app would need the permission to store actions that open a program.
 
 ## On a game
 
-`game.badges` shows the store, only on games that have this store among their `sources`. `settings.xbox-library` shows whether the account is connected, the last sync and how many games there are.
+`game.badges` shows the store, only on games that have this store among their `sources`. `settings.xbox-library` shows the last sync and how many games there are.
 
 ## Wire
 

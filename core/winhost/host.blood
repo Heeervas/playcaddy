@@ -16,7 +16,15 @@ pub shareable extern service Bridge {
     fn dpapi(seal: u32, input: [u8], entropy: [u8], mut output: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_dpapi";
     fn scheme_command(@ptr scheme: [u8], mut output: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_scheme_command";
     fn desktop(mut output: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_desktop";
+    fn programs(mut output: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_programs";
     fn package(@ptr family: [u8], mut output: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_package";
+    fn registry(for_all: u32, @ptr key: [u8], @ptr value: [u8], mut output: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_registry";
+    fn video_start(allow_hardware: u32, @ptr mut out: [u64]) -> i32 = "pc_host_video_start";
+    fn video_stop(context: u64) -> i32 = "pc_host_video_stop";
+    fn video_open(context: u64, @ptr path: [u8], repeat: u32, @ptr mut out: [u64]) -> i32 = "pc_host_video_open";
+    fn video_next(video: u64, @ptr mut out: [u64]) -> i32 = "pc_host_video_next";
+    fn video_pixels(video: u64, mut output: [u8]) -> i32 = "pc_host_video_pixels";
+    fn video_close(video: u64) = "pc_host_video_close";
     fn register_scheme(@ptr scheme: [u8], @ptr exe: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_register_scheme";
     fn unregister_scheme(@ptr scheme: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_unregister_scheme";
 }
@@ -36,6 +44,21 @@ priv fn terminated(text: str) -> Vec<u8> {
 
 /// The longest path of Windows in UTF-8, with room for arguments.
 priv const COMMAND_ROOM: u64 = 131_072
+
+/// Some hundred programs at about a hundred bytes each; the C side refuses more than fits.
+priv const PROGRAMS_ROOM: u64 = 1_048_576
+
+/// One line for each: when it started, in tenths of a microsecond since 1601, a tab, and its path.
+priv fn read_programs(text: str) -> Vec<playcaddy.winshim.ProgramInfo> {
+    let out: Vec<playcaddy.winshim.ProgramInfo> = []
+    for line in text.lines() {
+        let .Ok(tab) = (try line.find("\t")) else { continue }
+        let parsed: Option<i64> = try std.num.parse_i64(line[..tab])
+        let .Some(ticks) = parsed else { continue }
+        out.push(playcaddy.winshim.ProgramInfo { path: line[tab + 1..].clone(), started_ns: std.num.max(ticks - 116_444_736_000_000_000, 0) * 100 })
+    }
+    out
+}
 
 /// What Windows adds to a secret when it seals it is a few hundred bytes.
 priv const DPAPI_ROOM: u64 = 16_384
@@ -134,6 +157,22 @@ pub layer Windows: playcaddy.winshim.PlatformHost needs { Bridge } {
         checked(code, out[1])?
         std.text.from_utf8_lossy(output[..out[0]])
     }
+    fn running_programs() -> Vec<playcaddy.winshim.ProgramInfo> fails { playcaddy.winshim.HostError } {
+        let output = Vec.filled<u8>(PROGRAMS_ROOM, 0u8)
+        let out: Vec<u64> = [0, 0]
+        let code = Bridge.programs(mut output, mut out)
+        checked(code, out[1])?
+        read_programs(std.text.from_utf8_lossy(output[..out[0]]))
+    }
+    fn registry_values(for_all: bool, key: str, value: str) -> Vec<str> fails { playcaddy.winshim.HostError } {
+        let output = Vec.filled<u8>(PROGRAMS_ROOM, 0u8)
+        let out: Vec<u64> = [0, 0]
+        let code = Bridge.registry(if for_all { 1 } else { 0 }, terminated(key), terminated(value), mut output, mut out)
+        checked(code, out[1])?
+        let found: Vec<str> = []
+        for line in std.text.from_utf8_lossy(output[..out[0]]).lines() { if !line.is_empty() { found.push(line.clone()) } }
+        found
+    }
     fn package_applications(family: str) -> Vec<str> fails { playcaddy.winshim.HostError } {
         let output = Vec.filled<u8>(COMMAND_ROOM, 0u8)
         let out: Vec<u64> = [0, 0]
@@ -153,12 +192,33 @@ pub layer Windows: playcaddy.winshim.PlatformHost needs { Bridge } {
     fn controllers_state(_controllers: playcaddy.winshim.ControllersHandle, _controller: u32) -> playcaddy.winshim.AbiControllerState fails { playcaddy.winshim.HostError } { fail UNSUPPORTED }
     fn controllers_have_guide(_controllers: playcaddy.winshim.ControllersHandle) -> bool { false }
     fn controllers_close(_controllers: playcaddy.winshim.ControllersHandle) {}
-    fn video_context_create(_allow_hardware: bool) -> playcaddy.winshim.VideoContextHandle fails { playcaddy.winshim.HostError } { fail UNSUPPORTED }
-    fn video_context_destroy(_context: playcaddy.winshim.VideoContextHandle) fails { playcaddy.winshim.HostError } { fail UNSUPPORTED }
-    fn video_open(_context: playcaddy.winshim.VideoContextHandle, _spec: playcaddy.winshim.VideoOpenSpec) -> playcaddy.winshim.OpenVideo fails { playcaddy.winshim.HostError } { fail UNSUPPORTED }
-    fn video_next_frame(_video: playcaddy.winshim.VideoHandle, mut _pixels: std.bytes.Bytes) -> Option<playcaddy.winshim.VideoFrameMeta> fails { playcaddy.winshim.HostError } { fail UNSUPPORTED }
+    fn video_context_create(allow_hardware: bool) -> playcaddy.winshim.VideoContextHandle fails { playcaddy.winshim.HostError } {
+        let out: Vec<u64> = [0, 0]
+        let code = Bridge.video_start(if allow_hardware { 1 } else { 0 }, mut out)
+        checked(code, out[1])?
+        playcaddy.winshim.VideoContextHandle { id: out[0] }
+    }
+    fn video_context_destroy(context: playcaddy.winshim.VideoContextHandle) fails { playcaddy.winshim.HostError } { checked(Bridge.video_stop(context.id), 0)? }
+    fn video_open(context: playcaddy.winshim.VideoContextHandle, spec: playcaddy.winshim.VideoOpenSpec) -> playcaddy.winshim.OpenVideo fails { playcaddy.winshim.HostError } {
+        let out = Vec.filled<u64>(8, 0)
+        let code = Bridge.video_open(context.id, terminated(spec.path), if spec.loop_playback { 1 } else { 0 }, mut out)
+        checked(code, out[7])?
+        let info = playcaddy.winshim.VideoInfo { width: out[1].to_u32(), height: out[2].to_u32(), fps_numerator: out[3].to_u32(), fps_denominator: out[4].to_u32(),
+            duration: out[5].to_i64(), uses_d3d11: out[6] != 0 }
+        playcaddy.winshim.OpenVideo { handle: playcaddy.winshim.VideoHandle { id: out[0] }, info }
+    }
+    fn video_next_frame(video: playcaddy.winshim.VideoHandle, mut pixels: std.bytes.Bytes) -> Option<playcaddy.winshim.VideoFrameMeta> fails { playcaddy.winshim.HostError } {
+        let out = Vec.filled<u64>(5, 0)
+        let code = Bridge.video_next(video.id, mut out)
+        if playcaddy.winshim.PcStatus.from_i32(code) == .EndOfStream { return .None }
+        checked(code, out[4])?
+        let rgba = Vec.filled<u8>(out[0] * out[1] * 4, 0u8)
+        checked(Bridge.video_pixels(video.id, mut rgba), 0)?
+        pixels = std.bytes.Bytes.from_vec(move rgba)
+        .Some(playcaddy.winshim.VideoFrameMeta { width: out[0].to_u32(), height: out[1].to_u32(), stride: out[0].to_u32() * 4, timestamp: out[2].to_i64(), loop_index: out[3].to_u32() })
+    }
     fn video_seek(_video: playcaddy.winshim.VideoHandle, _position: i64) fails { playcaddy.winshim.HostError } { fail UNSUPPORTED }
-    fn video_close(_video: playcaddy.winshim.VideoHandle) {}
+    fn video_close(video: playcaddy.winshim.VideoHandle) { Bridge.video_close(video.id) }
     fn webview_is_available() -> bool { false }
     fn webview_auth_run(_request: playcaddy.winshim.WebViewAuthRequest) -> playcaddy.winshim.WebViewAuthResult {
         playcaddy.winshim.WebViewAuthResult { status: .Unsupported, callback_url: .None, residual_processes: 0, profile_deleted: true }

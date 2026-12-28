@@ -1,0 +1,127 @@
+/// A game that a store opens. The store only says that it took the link, so the session follows the programs
+/// that start in the game's own folder.
+namespace playcaddy.app
+
+/// A program that runs now. `started_ns` counts from 1970.
+pub struct RunningProgram { pub path: str, pub started_ns: i64 }
+
+pub service Programs {
+    /// Asks Windows, so only from a thread that the window does not wait for.
+    fn running() -> Vec<RunningProgram> fails { AppError };
+}
+
+/// Where no store opens anything.
+pub layer NoPrograms: Programs {
+    fn running() -> Vec<RunningProgram> fails { AppError } { [] }
+}
+
+/// How long the store has to open the game: it may update it first, or ask him something.
+priv const STORE_WAIT: u64 = 300 * SECOND
+/// How long nothing of the game may run before it is over. A game may start a second program and end the first.
+priv const GAME_GONE: u64 = 30 * SECOND
+
+/// The game he asked a store for: waited for until `app.active` holds its session, then followed.
+priv struct StoreGame {
+    plan: playcaddy.launch.LaunchPlan,
+    folders: Vec<str>,
+    /// Programs that ran before he asked are not this game starting.
+    since_ns: i64,
+    asked: u64,
+    next_look: u64,
+    /// The last time something of the game ran.
+    seen: u64,
+}
+
+/// One form for every way of writing a folder: `\`, small letters, no `\\?\` and nothing at the end.
+priv fn plain_path(path: str) -> str {
+    let text = std.text.lower(path.trim()).replace("/", "\\")
+    if text.starts_with("\\\\?\\unc\\") { text = "\\\\${text[8..]}" } else if text.starts_with("\\\\?\\") { text = text[4..].clone() }
+    while text.ends_with("\\") { text = text[..text.len() - 1].clone() }
+    text
+}
+
+/// Whether it names a folder of its own, neither a whole disk nor a whole share.
+priv fn names_folder(plain: str) -> bool {
+    let parts: Vec<str> = []
+    for part in plain.split("\\") { if !part.is_empty() { parts.push(part.clone()) } }
+    if parts.any({ p => p == "." || p == ".." }) { return false }
+    if plain.starts_with("\\\\") { return parts.len() > 2 }
+    if plain.len() > 2 && plain.byte(1) == ':' { parts.len() > 1 } else { plain.starts_with("\\") && !parts.is_empty() }
+}
+
+priv fn within(path: str, folder: str) -> bool { path == folder || path.starts_with("$folder\\") }
+
+/// The ways to write this game's folder. None when it is not only this game's: what ran there could be another one.
+priv fn own_folders(mut db: playcaddy.db.Database, id: i64) -> Vec<str> needs { std.sys.Fs } fails { AppError } {
+    let all = playcaddy.db.install_folders(mut db) catch { _ => fail AppError.Database }
+    let .Some(at) = all.find_index({ f => f.0 == id }) else { return [] }
+    let folders = [plain_path(all[at].1)].to_vec()
+    // Windows names a program by its real place, also when the folder is a link.
+    if (try std.sys.Fs.resolve(all[at].1)).ok() is .Some(real) && plain_path(real) != folders[0] { folders.push(plain_path(real)) }
+    for folder in folders {
+        if !names_folder(folder) || all.any({ f => f.0 != id && within(plain_path(f.1), folder) }) { return [] }
+    }
+    folders
+}
+
+/// Hands the link over, and from then on waits for the game. Another one that was waited for is forgotten.
+priv fn begin_store_game(mut app: AppRuntime, mut db: playcaddy.db.Database, plan: playcaddy.launch.LaunchPlan)
+    needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
+    let folders = own_folders(mut db, plan.game_id)?
+    let since_ns = std.time.wall_ns()
+    GameHost.start(plan)?
+    let asked = std.sys.Clock.now()
+    app.store_game = .None
+    if !folders.is_empty() {
+        app.store_game = .Some(StoreGame { plan: plan.clone(), folders, since_ns, asked, next_look: asked + 2 * SECOND, seen: asked })
+    }
+}
+
+/// The window that asked has closed. A game already being played goes on.
+pub fn AppRuntime.stop_waiting(mut app: AppRuntime) { if app.active.is_none() { app.store_game = .None } }
+
+/// Looks, when it is time, whether the store's game has started or ended.
+pub fn AppRuntime.follow_store(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock, Programs } fails { AppError } {
+    let .Some(game) = app.store_game.clone() else { return }
+    if app.stopped_s.is_some() || std.sys.Clock.now() < game.next_look { return }
+    // A look that fails has seen nothing; the next one may.
+    let programs = (try Programs.running()).ok() ?? []
+    let now = std.sys.Clock.now()
+    let first: Option<i64> = .None
+    for p in programs {
+        if p.started_ns < game.since_ns || p.started_ns >= (first ?? std.i64.MAX) { continue }
+        let path = plain_path(p.path)
+        if game.folders.any({ f => within(path, f) }) { first = .Some(p.started_ns) }
+    }
+    let playing = app.active.is_some()
+    game.next_look = now + (if !playing && now - game.asked < 60 * SECOND { 2 * SECOND } else { 5 * SECOND })
+    if first is .Some(started_ns) {
+        game.seen = now
+        if !playing {
+            app.store_game = .None
+            let running = std.num.max(std.time.wall_ns() - started_ns, 0).to_u64()
+            begin_session(mut app, game.plan, started_ns, now - std.num.min(running, now))?
+        }
+    } else if playing {
+        if now - game.seen >= GAME_GONE { return app.finish_game()? }
+    } else if now - game.asked >= STORE_WAIT {
+        app.store_game = .None
+        return
+    }
+    app.store_game = .Some(game)
+}
+
+/// The store's game runs: from here on it is a session like any other.
+priv fn begin_session(mut app: AppRuntime, plan: playcaddy.launch.LaunchPlan, started_ns: i64, started: u64) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let session = playcaddy.sessions.start_session(mut db, plan.game_id) catch { _ => fail AppError.Session }
+    session.started_at = std.time.format_rfc3339(std.time.Timestamp { ns: started_ns })
+    session.started_mono_ns = started
+    app.tracker.begin_launch(plan, started.to_i64()) catch { _ => fail AppError.Launch }
+    app.tracker.mark_running() catch { _ => fail AppError.Launch }
+    app.queue.pause_background_for_game()
+    app.next_progress = 0
+    app.active = .Some(move session)
+    tell_of_game(mut app, "game.started", plan.game_id, .None)
+}

@@ -3,8 +3,11 @@
  * for Blood, so host.blood needs no unsafe code. Strings arrive with their final NUL; a worker is
  * its pointer as a number, and 0 is never one. Results go to `out`; the return value is a pc_status.
  */
+#define COBJMACROS /* Before the first Windows header; the video functions are written with it. */
 #include "../../shims/windows/platform/win_platform.c"
+#include "../../shims/windows/media-foundation/win_mf_video.c"
 #include <appmodel.h>
+#include <psapi.h>
 #include <shlobj.h>
 #include <stdlib.h>
 
@@ -314,6 +317,78 @@ int32_t pc_host_desktop(uint8_t *output, size_t capacity, uint64_t *out)
     return status;
 }
 
+/* ---- Programs -------------------------------------------------------------------------- */
+
+#define MAX_PROGRAMS 8192
+#define PROGRAM_PATH_CAPACITY 32768
+#define PROGRAM_TIME_CAPACITY 24
+
+/* The line of one program at `output`, which has room for it. 0 when Windows does not tell. */
+static size_t write_program(DWORD id, wchar_t *path, uint8_t *output)
+{
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+    if (process == NULL) {
+        return 0;
+    }
+    FILETIME started, ended, kernel, user;
+    DWORD length = PROGRAM_PATH_CAPACITY;
+    BOOL known = GetProcessTimes(process, &started, &ended, &kernel, &user) &&
+                 QueryFullProcessImageNameW(process, 0, path, &length);
+    CloseHandle(process);
+    if (!known || length == 0) {
+        return 0;
+    }
+    ULARGE_INTEGER ticks;
+    ticks.LowPart = started.dwLowDateTime;
+    ticks.HighPart = started.dwHighDateTime;
+    char *line = (char *)output;
+    if (FAILED(StringCchPrintfA(line, PROGRAM_TIME_CAPACITY, "%I64u\t", ticks.QuadPart))) {
+        return 0;
+    }
+    size_t used = strlen(line);
+    int written = WideCharToMultiByte(CP_UTF8, 0, path, (int)length, line + used, (int)length * 3,
+                                      NULL, NULL);
+    if (written <= 0) {
+        return 0;
+    }
+    used += (size_t)written;
+    line[used++] = '\n';
+    return used;
+}
+
+/*
+ * One line for each program that runs: when it started (100 ns since 1601), a tab, its path. Asks
+ * with the least access there is, and leaves out the ones that refuse. out: bytes written, error.
+ */
+int32_t pc_host_programs(uint8_t *output, size_t capacity, uint64_t *out)
+{
+    /* A character takes at most three bytes in UTF-8. */
+    const size_t longest = PROGRAM_TIME_CAPACITY + PROGRAM_PATH_CAPACITY * 3 + 1;
+    DWORD *ids = malloc(MAX_PROGRAMS * sizeof(*ids));
+    wchar_t *path = malloc(PROGRAM_PATH_CAPACITY * sizeof(*path));
+    pc_status status = PC_OK;
+    uint32_t os_error = 0;
+    DWORD size = 0;
+    size_t used = 0;
+    if (ids == NULL || path == NULL) {
+        status = PC_ERR_OUT_OF_MEMORY;
+    } else if (!EnumProcesses(ids, MAX_PROGRAMS * sizeof(*ids), &size)) {
+        status = fail_with(&os_error, GetLastError());
+    }
+    for (DWORD i = 0; status == PC_OK && i < size / sizeof(*ids); i++) {
+        if (capacity - used < longest) {
+            status = PC_ERR_TOO_LARGE;
+        } else {
+            used += write_program(ids[i], path, output + used);
+        }
+    }
+    free(ids);
+    free(path);
+    out[0] = used;
+    out[1] = os_error;
+    return status;
+}
+
 /* ---- Packages of the Microsoft Store ------------------------------------------------------ */
 
 #define MAX_PACKAGES 16
@@ -402,4 +477,200 @@ int32_t pc_host_package(const uint8_t *family, uint8_t *output, size_t capacity,
     out[0] = used;
     out[1] = os_error;
     return status;
+}
+
+/* ---- Registry ------------------------------------------------------------------------------ */
+
+#define MAX_REGISTRY_KEYS 4096
+#define REGISTRY_TEXT_CAPACITY 32768
+#define REGISTRY_NAME_CAPACITY 256
+
+/* Adds one text value as a line, nothing when the key does not have it. */
+static pc_status write_registry_text(HKEY key, const wchar_t *inside, const wchar_t *value,
+                                     wchar_t *text, uint8_t *output, size_t capacity, size_t *used,
+                                     uint32_t *os_error)
+{
+    DWORD size = REGISTRY_TEXT_CAPACITY * sizeof(*text);
+    if (RegGetValueW(key, inside, value, RRF_RT_REG_SZ, NULL, text, &size) != ERROR_SUCCESS) {
+        return PC_OK;
+    }
+    char *utf8 = NULL;
+    pc_status status = wide_to_utf8(text, &utf8, os_error);
+    if (status != PC_OK) {
+        return status;
+    }
+    size_t length = strlen(utf8);
+    if (capacity - *used <= length) {
+        status = PC_ERR_TOO_LARGE;
+    } else {
+        memcpy(output + *used, utf8, length);
+        *used += length;
+        output[(*used)++] = '\n';
+    }
+    pc_free(utf8);
+    return status;
+}
+
+/*
+ * The text `value` of a key and of each key directly inside it, one a line. `for_all` is the part
+ * of the whole PC as 32 bit programs see it, otherwise his own. Nothing without the key. Only
+ * reads. out: bytes written, error.
+ */
+int32_t pc_host_registry(uint32_t for_all, const uint8_t *key, const uint8_t *value,
+                         uint8_t *output, size_t capacity, uint64_t *out)
+{
+    out[0] = 0;
+    out[1] = 0;
+    wchar_t wide_key[REGISTRY_NAME_CAPACITY];
+    wchar_t wide_value[REGISTRY_NAME_CAPACITY];
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)key, -1, wide_key,
+                            ARRAYSIZE(wide_key)) <= 0 ||
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)value, -1, wide_value,
+                            ARRAYSIZE(wide_value)) <= 0) {
+        return PC_ERR_INVALID_ARG;
+    }
+    uint32_t os_error = 0;
+    HKEY root = for_all ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    REGSAM access = KEY_READ | (for_all ? KEY_WOW64_32KEY : 0);
+    HKEY opened = NULL;
+    LSTATUS result = RegOpenKeyExW(root, wide_key, 0, access, &opened);
+    if (result == ERROR_FILE_NOT_FOUND) {
+        return PC_OK;
+    }
+    if (result != ERROR_SUCCESS) {
+        pc_status failed = fail_with(&os_error, (DWORD)result);
+        out[1] = os_error;
+        return failed;
+    }
+    wchar_t *text = malloc(REGISTRY_TEXT_CAPACITY * sizeof(*text));
+    size_t used = 0;
+    pc_status status = text == NULL ? PC_ERR_OUT_OF_MEMORY : PC_OK;
+    if (status == PC_OK) {
+        status = write_registry_text(opened, NULL, wide_value, text, output, capacity, &used,
+                                     &os_error);
+    }
+    for (DWORD i = 0; status == PC_OK && i < MAX_REGISTRY_KEYS; i++) {
+        wchar_t name[REGISTRY_NAME_CAPACITY];
+        DWORD length = ARRAYSIZE(name);
+        if (RegEnumKeyExW(opened, i, name, &length, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+            break;
+        }
+        status = write_registry_text(opened, name, wide_value, text, output, capacity, &used,
+                                     &os_error);
+    }
+    free(text);
+    RegCloseKey(opened);
+    out[0] = used;
+    out[1] = os_error;
+    return status;
+}
+
+/* ---- Video ----------------------------------------------------------------------------- */
+
+/* Nobody sees more than this behind the words, and every byte crosses to the GPU again. */
+#define MAX_PREVIEW_WIDTH 1920u
+#define MAX_PREVIEW_HEIGHT 1080u
+
+/* A video and its last frame, whose pixels stay valid until the next one is asked for. */
+typedef struct host_video {
+    pc_video *video;
+    pc_video_frame frame;
+    uint32_t step; /* One of every `step` pixels is kept, in both directions. */
+} host_video;
+
+static host_video *video_of(uint64_t id)
+{
+    return (host_video *)(uintptr_t)id;
+}
+
+/* out: context, error. */
+int32_t pc_host_video_start(uint32_t allow_hardware, uint64_t *out)
+{
+    pc_video_context *context = NULL;
+    uint32_t os_error = 0;
+    pc_status status = pc_video_context_create(allow_hardware != 0, &context, &os_error);
+    out[0] = (uint64_t)(uintptr_t)context;
+    out[1] = os_error;
+    return status;
+}
+
+int32_t pc_host_video_stop(uint64_t context)
+{
+    return pc_video_context_destroy((pc_video_context *)(uintptr_t)context);
+}
+
+/* out: video, width, height, frames, per seconds, duration, decoded by the GPU, error. */
+int32_t pc_host_video_open(uint64_t context, const uint8_t *path, uint32_t loop, uint64_t *out)
+{
+    host_video *opened = calloc(1, sizeof(*opened));
+    if (opened == NULL) {
+        return PC_ERR_OUT_OF_MEMORY;
+    }
+    pc_video_info info = {0};
+    uint32_t os_error = 0;
+    pc_status status = pc_video_open((pc_video_context *)(uintptr_t)context, (const char *)path,
+                                     loop != 0, &opened->video, &info, &os_error);
+    if (status != PC_OK) {
+        free(opened);
+        opened = NULL;
+    }
+    out[0] = (uint64_t)(uintptr_t)opened;
+    out[1] = info.width;
+    out[2] = info.height;
+    out[3] = info.fps_numerator;
+    out[4] = info.fps_denominator;
+    out[5] = (uint64_t)info.duration;
+    out[6] = info.uses_d3d11;
+    out[7] = os_error;
+    return status;
+}
+
+/* Decodes one frame, which pc_host_video_pixels hands over. out: width, height, time, loop, error. */
+int32_t pc_host_video_next(uint64_t video, uint64_t *out)
+{
+    host_video *opened = video_of(video);
+    uint32_t os_error = 0;
+    pc_status status = pc_video_next_frame(opened->video, &opened->frame, &os_error);
+    uint32_t step = 1;
+    while ((opened->frame.width + step - 1) / step > MAX_PREVIEW_WIDTH ||
+           (opened->frame.height + step - 1) / step > MAX_PREVIEW_HEIGHT) {
+        step++;
+    }
+    opened->step = step;
+    out[0] = (opened->frame.width + step - 1) / step;
+    out[1] = (opened->frame.height + step - 1) / step;
+    out[2] = (uint64_t)opened->frame.timestamp;
+    out[3] = opened->frame.loop_index;
+    out[4] = os_error;
+    return status;
+}
+
+/* The last frame in rows without padding, as the window takes it: R, G, B, A. */
+int32_t pc_host_video_pixels(uint64_t video, uint8_t *output, size_t capacity)
+{
+    const pc_video_frame *frame = &video_of(video)->frame;
+    uint32_t step = video_of(video)->step;
+    size_t width = (frame->width + step - 1) / step;
+    size_t height = (frame->height + step - 1) / step;
+    if (frame->pixels == NULL || capacity != width * height * BYTES_PER_PIXEL) {
+        return PC_ERR_INVALID_ARG;
+    }
+    for (size_t y = 0; y < height; y++) {
+        const uint8_t *row = frame->pixels + y * step * frame->stride;
+        for (size_t x = 0; x < width; x++) {
+            const uint8_t *source = row + x * step * BYTES_PER_PIXEL;
+            output[0] = source[2];
+            output[1] = source[1];
+            output[2] = source[0];
+            output[3] = 255;
+            output += BYTES_PER_PIXEL;
+        }
+    }
+    return PC_OK;
+}
+
+void pc_host_video_close(uint64_t video)
+{
+    pc_video_close(video_of(video)->video);
+    free(video_of(video));
 }

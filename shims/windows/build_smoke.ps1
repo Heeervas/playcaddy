@@ -42,7 +42,7 @@ $sources = @(
 
 $libraries = @(
     "kernel32", "user32", "advapi32", "winhttp", "ws2_32", "crypt32", "ole32",
-    "mfplat", "mfreadwrite", "mfuuid", "d3d11", "dxguid"
+    "mfuuid", "dxguid"
 ) | ForEach-Object { "-l$_" }
 
 $compileArgs = @(

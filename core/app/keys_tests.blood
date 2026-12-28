@@ -31,7 +31,7 @@ priv const ASK_KEY: str = r#"{"provider":"shop","interactive":false}"#
 priv struct Keyed { told: Vec<str>, web: WebScript, end: (str, str) }
 
 priv fn keyed_job(mut app: AppRuntime, says: Vec<str>, web: WebScript, priority: playcaddy.model.JobPriority = .Interactive) -> Keyed
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, bsqlite.Error } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, GameHost } fails { AppError, bsqlite.Error } {
     let script = Mutex.new(Script { says: [READY] })
     script.with { s => for line in says { s.says.push(line.clone()) } }
     defer { let _ = Mutex.into_inner(move script) }
@@ -39,7 +39,7 @@ priv fn keyed_job(mut app: AppRuntime, says: Vec<str>, web: WebScript, priority:
     defer { let _ = Mutex.into_inner(move served) }
     let runner = PluginRunner {}
     app.queue_work(playcaddy.jobs.Request { plugin_id: "lootlog", kind: "lootlog.look", priority })?
-    provide { Scripted(script), Served(served), TestKeys } { turns(mut app, mut runner, 14)? }
+    provide { Scripted(script), Served(served), TestKeys, NoPlaces } { turns(mut app, mut runner, 14)? }
     Keyed { told: script.with({ s => s.told.clone() }), web: served.with({ w => w.clone() }), end: newest(app)? }
 }
 
@@ -53,7 +53,7 @@ test "a secret is stored sealed or not at all, and only what is not secret is sh
             assert app.set_plugin_field("lootlog", "api_key", std.Redacted.new(SECRET.clone()), true)? == .NoSafePlace
             assert !app.plugin_fields(app.plugins()?)?.any({ f => f.stored })
         }
-        provide { TestKeys } {
+        provide { TestKeys, NoPlaces } {
             assert app.set_plugin_field("lootlog", "api_key", std.Redacted.new("abc"), true)? == .TooShort
             assert app.set_plugin_field("lootlog", "api_key", std.Redacted.new("ab\ncde"), true)? == .Unusable
             assert app.set_plugin_field("lootlog", "folder", std.Redacted.new("/nowhere"), false)? == .NotThere
@@ -75,7 +75,7 @@ test "a secret is stored sealed or not at all, and only what is not secret is sh
         // An update of the plugin that sends it elsewhere does not take it along.
         let path = "/plugins/lootlog/plugin.toml"
         std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("hosts = [\"one.example\"]\nsend = \"query:key\"", "hosts = [\"two.example\"]\nsend = \"query:key\""))?
-        provide { TestKeys } {
+        provide { TestKeys, NoPlaces } {
             assert !app.plugin_fields(app.plugins()?)?[0].stored
             assert app.set_plugin_field("lootlog", "user", std.Redacted.new(""), false)? == .Stored && !app.plugin_fields(app.plugins()?)?[1].stored
         }
@@ -93,7 +93,7 @@ priv layer NoSeal: PluginKeys {
 test "the app adds his keys only for their host, and nobody sees them come back" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
         let app = keyed_profile("${field_text("api_key", "secret", "query:key")}${field_text("user", "text", "header:X-User")}")?
-        provide { TestKeys } {
+        provide { TestKeys, NoPlaces } {
             let _ = app.set_plugin_field("lootlog", "api_key", std.Redacted.new(SECRET.clone()), true)?
             let _ = app.set_plugin_field("lootlog", "user", std.Redacted.new("ana1"), false)?
         }
@@ -137,6 +137,16 @@ test "what is missing is said in the app's words and never tried again by itself
     }
 }
 
+@tag("db_native")
+test "only asking whether he has a session does not cover what really went wrong" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let sad = "{\"jsonrpc\":\"2.0\",\"id\":\"work-0\",\"result\":{\"ok\":false,\"error\":\"No se entienden los archivos\"}}\n"
+        let app = keyed_profile("")?
+        let asked = keyed_job(mut app, [call("auth.request", r#"{"provider":"shop","interactive":false}"#), sad], WebScript { replies: [] })?
+        assert asked.told[2].contains("unsupported") && asked.end == ("Failed", "No se pudo hacer: No se entienden los archivos")
+    }
+}
+
 test "every way in which JSON may write a secret is blanked" {
     let forms = secret_forms([std.Redacted.new("a/ñ😀 b")])
     for form in ["a/ñ😀 b", "a\\/ñ😀 b", "a/\\u00f1\\ud83d\\ude00 b", "a\\/\\u00F1\\uD83D\\uDE00 b", "a%2F%C3%B1%F0%9F%98%80%20b", "a%2f%c3%b1%f0%9f%98%80%20b", "a%2F%C3%B1%F0%9F%98%80+b"] { assert forms.contains(form) }
@@ -147,7 +157,7 @@ test "every way in which JSON may write a secret is blanked" {
 test "a Twitch token is asked for once, kept while it lasts and renewed when it is refused" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
         let app = keyed_profile("${field_text("client_id", "text", "twitch")}${field_text("client_secret", "secret", "twitch")}")?
-        provide { TestKeys } {
+        provide { TestKeys, NoPlaces } {
             let _ = app.set_plugin_field("lootlog", "client_id", std.Redacted.new("app1"), false)?
             let _ = app.set_plugin_field("lootlog", "client_secret", std.Redacted.new("hush"), true)?
         }
@@ -210,7 +220,7 @@ test "a Twitch token belongs to the values it was asked with, and to its provide
         defer { let _ = Mutex.into_inner(move served) }
         let runner = PluginRunner {}
         app.queue_work(playcaddy.jobs.Request { plugin_id: "lootlog", kind: "lootlog.look", priority: .Interactive })?
-        provide { Scripted(script), Served(served), TestKeys } {
+        provide { Scripted(script), Served(served), TestKeys, NoPlaces } {
             for _ in 0..14 {
                 if served.with({ w => w.sent.len() == 1 }) { break }
                 turns(mut app, mut runner, 1)?

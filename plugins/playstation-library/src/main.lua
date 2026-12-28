@@ -198,7 +198,7 @@ end
 -- The hours and the picture of the one game he is on.
 local function refresh(request)
     local id = library.own_id(playstation, request.game) or caddy.stop('Este juego no es de PlayStation')
-    local handle = library.account(playstation) or caddy.stop('Conecta primero tu cuenta de PlayStation para traer tus juegos')
+    local handle = library.account(playstation) or caddy.stop(library.no_account(playstation))
     caddy.call('jobs.progress', { job_id = request.job_id, status = 'Buscando tus juegos de PlayStation' })
     local rows, covers, played, trophies = read_all(handle)
     if not rows[id] then
@@ -209,7 +209,7 @@ local function refresh(request)
     if refusal then caddy.stop('No se pudieron guardar tus juegos de PlayStation', refusal) end
     if covers[id] then
         local done, reason = caddy.write('media.import', { game_id = request.game_id, role = 'cover', url = covers[id] })
-        if not done then caddy.stop('Las horas ya están, pero no se pudo traer la carátula', reason) end
+        if not done then caddy.stop('Las horas ya están, pero no se pudo traer la portada', reason) end
     end
     caddy.store('last', { at = request.generated_at, account = true })
     return { ok = true }
@@ -218,7 +218,7 @@ playstation.actions = { refresh = refresh }
 
 function playstation.button()
     if (caddy.load('last') or {}).account then
-        return caddy.button('playstation.refresh', 'Traer las horas y la carátula')
+        return caddy.button('playstation.refresh', 'Traer las horas y la portada')
     end
 end
 

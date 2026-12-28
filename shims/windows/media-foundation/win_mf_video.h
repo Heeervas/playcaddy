@@ -48,7 +48,8 @@ typedef struct pc_video_frame {
 
 /*
  * With allow_hardware, creates a D3D11 device, or continues in software when there is none.
- * After PC_ERR_DEVICE_LOST, close all videos and create a new context.
+ * After PC_ERR_DEVICE_LOST, close all videos and create a new context. PC_ERR_UNSUPPORTED means that
+ * Windows came without its media pack.
  */
 pc_status pc_video_context_create(bool allow_hardware, pc_video_context **out_context,
                                   uint32_t *os_error);

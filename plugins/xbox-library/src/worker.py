@@ -9,7 +9,6 @@ from rpc import Connection, Fault, Rejected, check_deadline, decode
 
 PLUGIN = 'xbox-library'
 SYNC = 'xbox-library.sync'
-SIGN_IN = 'xbox-library.sign-in'
 HISTORY = 'https://titlehub.xboxlive.com/users/me/titles/titlehistory/decoration/detail'
 BATCH = 50
 PAGE = 1500
@@ -21,7 +20,6 @@ SAID = {
     'history_failed': 'Xbox no dio la lista de tus juegos, inténtalo más tarde',
     'library_unavailable': 'No se pudo leer tu biblioteca',
     'not_saved': 'No se pudieron guardar tus juegos de Xbox',
-    'sign_in_failed': 'PlayCaddy no pudo abrir el inicio de sesión de Xbox',
     'unknown_action': 'Xbox no conoce esa acción',
 }
 
@@ -102,9 +100,9 @@ def settings(call):
     last = reply.get('value') if reply else None
     last = last if isinstance(last, dict) else {}
     games = library(call) or {}
-    return {'rows': [
-        {'label': 'Cuenta de Xbox', 'value': 'Conectada' if last.get('account') else 'Sin conectar'},
-        {'label': 'Última sincronización', 'value': day(last.get('at'))},
+    account = [{'label': 'Cuenta de Xbox', 'value': 'Conectada'}] if last.get('account') else []
+    return {'rows': account + [
+        {'label': 'Última actualización', 'value': day(last.get('at'))},
         {'label': 'Juegos en tu biblioteca, con los ocultos', 'value': str(len(games))},
         {'label': 'De ellos, instalados en este PC', 'value': str(sum(games.values()))},
     ]}
@@ -180,10 +178,6 @@ class XboxLibrary:
             return self.sync(params, call, False)
         if method == 'action.invoke' and params.get('action_id') == SYNC:
             return self.sync(params, call, True)
-        if method == 'action.invoke' and params.get('action_id') == SIGN_IN:
-            if ask(call, 'auth.request', {'provider': PLUGIN, 'flow': 'system_browser'}) is None:
-                return failure('sign_in_failed')
-            return {'ok': True}
         return failure('unknown_action')
 
 
