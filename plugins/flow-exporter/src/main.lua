@@ -712,17 +712,9 @@ local function work(request)
 end
 function job_run(raw) return caddy.answer(raw, work) end
 
-local SHOWN = {running = 'Se está escribiendo', refreshing = 'Se está escribiendo', ready = 'Al día',
-    failed = 'La última vez no se pudo escribir'}
-
+-- The app writes the same file itself after every change.
 local function settings()
-    local state = load_state() or {}
-    local last = is_object(state.last) and state.last or {}
-    local rows = {{label = 'Índice de Flow Launcher', value = SHOWN[state.status] or 'Sin escribir'},
-        {label = 'Última vez que se escribió', value = caddy.day(text(last.generated_at)) or 'Nunca'}}
-    if last.games then rows[3] = {label = 'Juegos en el índice', value = tostring(last.games)} end
-    if (last.skipped or 0) > 0 then rows[4] = {label = 'Juegos que se quedaron fuera por datos raros', value = tostring(last.skipped)} end
-    return 'metadata-rows', {rows = rows}
+    return 'metadata-rows', {rows = {{label = 'Flow Launcher', value = 'PlayCaddy lo mantiene al día por sí solo'}}}
 end
 
 function ui_resolve(raw) return caddy.show(raw, {['settings.flow-exporter'] = settings}) end

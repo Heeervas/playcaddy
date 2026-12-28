@@ -118,9 +118,6 @@ def ui(params, call):
         return None
     elif slot == 'game.badges':
         component, payload = 'badges', {'badges': [{'label': 'Xbox', 'tone': 'muted'}]}
-    elif slot == 'game.context_actions':
-        component = 'actions'
-        payload = {'actions': [{'id': SYNC, 'label': 'Buscar los juegos de Xbox instalados en este PC'}]}
     else:
         return None
     return {'slot': slot, 'component': component, 'payload': payload}

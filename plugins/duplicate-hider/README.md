@@ -18,8 +18,8 @@ The same title is not always the same game, so the years decide which copies go 
 - all of them hidden by him: no group, there is nothing to show;
 - a copy without a year stays alone when there are two games of that title, because it could be either.
 
-He has the last word: what he said goes before the years, and a no before a yes. It is kept in `said` as pairs of ids: **Es el mismo juego que el de 2018 (Steam)** and **No es el mismo
-juego**. The app finds copies by the letters of a title, so the ones that only differ in
+He has the last word: what he said goes before the years, and a no before a yes. It is kept in `said` as pairs of ids: **Es el mismo juego que el de 2018 (Steam)**, and
+taking off the tick of **Es el mismo juego que la otra copia**. The app finds copies by the letters of a title, so the ones that only differ in
 a Roman number are taken from `apart`, which the last round left. `made` has the groups of this plugin. A round that has read the whole library undoes those that are no longer
 there, with a `duplicates.propose` without members; one that has not undoes none.
 
@@ -39,7 +39,7 @@ The copy shown is the first by:
   and **Mostrar en la biblioteca la copia** for those that are neither hidden nor on show already
   (`duplicates.show.<n>`). A click only brings back an id written in the manifest, so `<n>` is the place of
   the copy by id, up to 8, and the copies are read again on each click. **Es el mismo juego que** another of that title
-  (`duplicates.same.<n>`) and, on a grouped game, **No es el mismo juego** (`duplicates.split`) group everything again.
+  (`duplicates.same.<n>`) and, on a grouped game, taking off the tick of **Es el mismo juego que la otra copia** (`duplicates.split`) group everything again.
   The button that only groups is on games with nothing to decide that are not grouped yet.
 
 ## Tests

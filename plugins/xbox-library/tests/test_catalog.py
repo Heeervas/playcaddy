@@ -229,18 +229,16 @@ class Ui(unittest.TestCase):
     def ask(self, slot, app=None, **about):
         return XboxLibrary().handle('ui.resolve', {'slot': slot, 'now_s': 1, **about}, app or App())
 
-    def test_only_games_of_this_store_get_a_badge_and_the_button(self):
+    def test_only_games_of_this_store_get_a_badge_and_none_a_button(self):
         def about(plugin):
             source = {'game_id': 7, 'plugin_id': plugin, 'store_game_id': FAMILY}
             return {'game_id': 7, 'game': {'id': 7, 'sources': [source]}}
 
         self.assertEqual(self.ask('game.badges', **about('xbox-library'))['payload'],
                          {'badges': [{'label': 'Xbox', 'tone': 'muted'}]})
-        action = self.ask('game.context_actions', **about('xbox-library'))['payload']['actions'][0]
-        self.assertEqual(action['id'], 'xbox-library.sync')
-        for slot in ('game.badges', 'game.context_actions'):
-            self.assertIsNone(self.ask(slot, **about('steam-library')))
-            self.assertIsNone(self.ask(slot, game_id=7))
+        self.assertIsNone(self.ask('game.context_actions', **about('xbox-library')))
+        self.assertIsNone(self.ask('game.badges', **about('steam-library')))
+        self.assertIsNone(self.ask('game.badges', game_id=7))
 
     def test_settings_say_account_last_sync_and_how_many(self):
         app = App([('xbox-library', FAMILY, True), ('xbox-library', 'Other_123456789abcd', False), ('steam-library', '1', True)])

@@ -145,7 +145,7 @@ class Play(unittest.TestCase):
         self.assertEqual(self.worker.ui(dict(KEY, slot='game.badges'))['payload']['badges'],
                          [{'label': 'En pausa', 'tone': 'warning'}])
         actions = self.worker.ui(dict(KEY, slot='game.context_actions'))['payload']['actions']
-        self.assertEqual(actions, [{'id': 'play-state.resume', 'label': 'Reanudar el juego'}])
+        self.assertEqual(actions, [{'id': 'play-state.resume', 'label': 'Pausar el juego', 'on': True}])
         self.assertEqual([row['value'] for row in self.worker.rows()], ['En pausa', '0 min', '0 min'])
         self.assertIsNone(self.worker.ui({'game_id': 3, 'slot': 'game.badges'}))
         self.assertFalse(self.act('hotkey', sequence=3)['suspended'])

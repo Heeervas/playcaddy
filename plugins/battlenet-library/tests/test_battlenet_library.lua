@@ -22,4 +22,10 @@ test('the summary in text is read too', function()
     same({ found.Pro.name, found.Fen.install_directory }, { 'Demo', 'D:/Four' })
 end)
 
+test('the card says that nothing is read from this PC for now', function()
+    store_with()
+    local rows = view('settings.battlenet-library').payload.rows
+    same({ #rows, rows[5].value }, { 5, 'Por ahora PlayCaddy no puede leerlos' })
+end)
+
 finish_tests()

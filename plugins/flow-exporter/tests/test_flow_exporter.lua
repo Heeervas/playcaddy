@@ -249,7 +249,7 @@ test('a last piece that is done again publishes what the library has by then', f
     local result = run_job(last)
     same({ result.published, result.games }, { true, 41 })
     check()
-    same(view('settings.flow-exporter').payload.rows[3].value, '41')
+    same(kv.projection.last.games, 41)
 end)
 
 test('a manifest that cannot be trusted makes the whole file again', function()
@@ -423,12 +423,9 @@ test('actions, times and empty fields', function()
     same(library_sync('{}'), '{"ok":true}')
 end)
 
-test('the settings say how it is, since when and how many', function()
-    fill(3)
-    same(view('settings.flow-exporter').payload.rows[1].value, 'Sin escribir')
-    rebuild_index()
-    local rows = view('settings.flow-exporter').payload.rows
-    same({ rows[1].value, rows[2].value, rows[3].value }, { 'Al día', '28/12/2026', '3' })
+test('the card has one line', function()
+    fill(0)
+    same(view('settings.flow-exporter').payload.rows, { { label = 'Flow Launcher', value = 'PlayCaddy lo mantiene al día por sí solo' } })
 end)
 
 finish_tests()

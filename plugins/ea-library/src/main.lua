@@ -3,7 +3,7 @@ local text, folder = library.text, library.folder
 
 local ea = {
     plugin = 'ea-library', store = 'ea', name = 'EA', launcher = 'EA App', play = 'Jugar en EA App',
-    files = { 'installerdata.xml', 'install.json' },
+    files = { 'installerdata.xml', 'install.json' }, -- the first is in the folder `__Installer` of each game
 }
 
 local ENDPOINT = 'https://api1.origin.com/ecommerce2/user/me/entitlements'
@@ -14,9 +14,9 @@ function ea.id(value)
     if type(value) == 'string' and #value <= 128 and value:match('^[a-zA-Z0-9][a-zA-Z0-9_.:%-]*$') then return value end
 end
 
-function ea.address(id) return 'origin2://game/launch/?offerIds=' .. id end
+function ea.address(id) return 'origin2://game/launch?offerIds=' .. id end
 
-local FIELDS = { offerid = 'offerId', displayname = 'displayName', gametitle = 'gameTitle',
+local FIELDS = { offerid = 'offerId', contentid = 'contentId', displayname = 'displayName', gametitle = 'gameTitle',
     installlocation = 'installLocation', installdir = 'installDir', executable = 'executable' }
 
 local function xml_text(value)
@@ -63,7 +63,10 @@ local function installer(xml)
             local key = top.key
             if key then
                 local val = xml_text(xml:sub(pos, open - 1))
-                if val then
+                if key == 'contentId' then
+                    data.contents = data.contents or {}
+                    data.contents[#data.contents + 1] = val
+                elseif val then
                     if key == 'offerId' and data[key] then return nil end
                     data[key] = val
                 elseif key == 'offerId' and not data[key] then
@@ -84,6 +87,19 @@ local function installer(xml)
     if root and #stack == 0 and not xml:find('%S', pos) then return data end
 end
 
+-- What EA writes in `contentIDs`: the offers of a game, or numbers of another kind. With several offers, nothing says
+-- which one is his.
+local function only_offer(contents)
+    local offer
+    for _, id in ipairs(contents) do
+        if id:find('^Origin%.OFR%.%d') or id:find('^OFB%-EAST:%d') or id:find('^DR:%d') then
+            if offer and offer ~= id then return nil end
+            offer = id
+        end
+    end
+    return ea.id(offer)
+end
+
 function ea.read(file, found)
     local name, info = library.file_name(file.path), nil
     if name == 'installerdata.xml' then
@@ -91,9 +107,12 @@ function ea.read(file, found)
     elseif name == 'install.json' then
         info = caddy.decode(file.content)
     end
-    local id = is_object(info) and (ea.id(info.offerId) or ea.id(info.offerID))
-    if not id then return false end
-    local place = folder(info.installLocation) or folder(info.installDir) or file.path:match('^(.*)[/\\]')
+    if not is_object(info) then return false end
+    local contents = name == 'installerdata.xml' and info.contents
+    local id = ea.id(info.offerId) or ea.id(info.offerID) or contents and only_offer(contents)
+    if not id then return contents and true or false end
+    local place = folder(info.installLocation) or folder(info.installDir)
+        or file.path:match('^(.*)[/\\]__[Ii]nstaller[/\\]') or file.path:match('^(.*)[/\\]')
     found[id] = library.installed(text(info.displayName) or info.gameTitle, place, info.installSize)
     return true
 end

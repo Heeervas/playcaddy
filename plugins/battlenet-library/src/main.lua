@@ -3,6 +3,7 @@ local library, is_object, text = caddy.library, caddy.is_object, caddy.library.t
 local battlenet = {
     plugin = 'battlenet-library', store = 'battlenet', name = 'Battle.net', launcher = 'Battle.net', play = 'Jugar en Battle.net',
     files = { 'product.db', 'Agent/*.json' },
+    note = { label = 'Juegos instalados en este PC', value = 'Por ahora PlayCaddy no puede leerlos' },
 }
 
 local ENDPOINT = 'https://account.battle.net/api/games'

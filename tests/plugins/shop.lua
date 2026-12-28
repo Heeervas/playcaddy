@@ -86,12 +86,12 @@ local function test_store(shop)
         same(settings()[1].value, 'Sin conectar')
     end)
 
-    test('the games on this PC are proposed as installed, with how to open them', function()
+    test('the games on this PC are proposed as installed', function()
         store_with({ shop.file })
         same(pressed('sync').ok, true)
         local game = proposed()[shop.id]
         same({ game.name, game.is_installed, game.install_directory }, { 'Demo', true, 'C:/Demo' })
-        same(game.actions[1], { ordinal = 0, name = shop.play, action_type = 'url', path = shop.address, is_play_action = true })
+        same(game.actions, nil, 'the app knows how to start it')
         same(kv.last.account, false)
     end)
 

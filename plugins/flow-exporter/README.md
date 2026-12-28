@@ -5,6 +5,9 @@ projection that the [Flow Launcher plugin](../../flow-launcher-plugin/README.md)
 uses while PlayCaddy is closed. It is fully offline: no network, dialogs, direct
 file access or database access.
 
+**Nothing asks it to work now.** PlayCaddy writes `flow.json` itself after every change, so the manifest names no event
+nor action, and the settings say so in one line. What follows is how it exports when it is asked.
+
 ## Projection
 
 The file is what `playcaddy.ipc.decode_projection` accepts (`version` 1), plus an
@@ -46,8 +49,7 @@ whole library may not fit in one of either. So:
 
 ## Host contract
 
-The app does not run `fs.write` yet, so today the button answers that the index could
-not be written. The `parts` form is a proposal of this plugin, not in the contract:
+The app does not run `fs.write` yet. The `parts` form is a proposal of this plugin, not in the contract:
 
 | Call | Parameters | Expected |
 |---|---|---|

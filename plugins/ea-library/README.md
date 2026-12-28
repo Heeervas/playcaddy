@@ -7,7 +7,8 @@ only through the app (`fs.read`, `http.request`, `auth.request`); it never sees 
 
 `library.sync` and `ea.sync` read:
 
-- `installerdata.xml` and `install.json` of the EA App, through `fs.read` with the scope `ea`;
+- `<game>\__Installer\installerdata.xml` and `install.json` of the EA App, through `fs.read` with the scope `ea`. The
+  offer comes from `offerId` or from the only one in `contentIDs`; a file with only other numbers adds nothing;
 - the list of his account, when `auth.request` gives a handle for `ea-library`.
 
 A game is its **offer id**, opened with `origin2://game/launch/?offerIds=<id>`. The XML reader takes only the few tags it needs:

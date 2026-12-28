@@ -413,7 +413,9 @@ local function buttons(it)
             out[#out + 1] = {id = 'duplicates.show.' .. place, label = 'Mostrar en la biblioteca la copia: ' .. item.label}
         end
     end
-    if it.shown then out[#out + 1] = {id = 'duplicates.split', label = 'No es el mismo juego'} end
+    if it.shown then
+        out[#out + 1] = {id = 'duplicates.split', label = #members > 2 and 'Es el mismo juego que las otras copias' or 'Es el mismo juego que la otra copia', on = true}
+    end
     -- One for each of the other games with this title, named by its first copy.
     for place = 1, math.min(PLACES, #it.all) do
         local item = it.all[place]

@@ -3,6 +3,7 @@ local library, is_object, text = caddy.library, caddy.is_object, caddy.library.t
 local ubisoft = {
     plugin = 'ubisoft-library', store = 'ubisoft', name = 'Ubisoft Connect', launcher = 'Ubisoft Connect', play = 'Jugar en Ubisoft Connect',
     files = { 'cache/configurations', 'cache/configurations/*', 'installs/*.json' },
+    note = { label = 'Juegos instalados en este PC', value = 'Por ahora PlayCaddy no puede leerlos' },
 }
 
 local ENDPOINT = 'https://public-ubiservices.ubi.com/v1/profiles/me/games'

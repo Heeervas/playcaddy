@@ -26,8 +26,8 @@ python3 -B -m unittest discover -s tests -v
 
 ## Sync
 
-`library.sync` and **Buscar los juegos de Xbox instalados en este PC** (`xbox-library.sync`) read the packages of
-his Windows user (`PackageManager`, with a bounded AppxManifest.xml and MicrosoftGame.config) and the 64-bit HKLM
+`library.sync`, which the app asks for with its button **Actualizar la biblioteca** and once a day, and
+`xbox-library.sync` read the packages of his Windows user (`PackageManager`, with a bounded AppxManifest.xml and MicrosoftGame.config) and the 64-bit HKLM
 `SOFTWARE\Microsoft\GamingServices\PackageRepository\Root` installation subkeys. A package is a game by its
 category, extension, Xbox Live protocol, configuration or Gaming Services entry; one without any of these is missed.
 
@@ -48,8 +48,7 @@ app would need the permission to store actions that open a program.
 
 ## On a game
 
-`game.badges` shows the store and `game.context_actions` the button above, only on games that have this store among
-their `sources`. `settings.xbox-library` shows whether the account is connected, the last sync and how many games there are.
+`game.badges` shows the store, only on games that have this store among their `sources`. `settings.xbox-library` shows whether the account is connected, the last sync and how many games there are.
 
 ## Wire
 

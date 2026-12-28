@@ -149,6 +149,7 @@ test('the buttons are in the manifest, name each copy and leave out what cannot 
     regroup_all()
     assert(offered(9) == 'play.1 play.2 show.1 show.3 split' and offered(2) == 'play.2 show.1 show.3 split')
     assert(offered(6) == 'recompute')
+    same(resolve('game.context_actions', 2).actions[4], { id = 'duplicates.split', label = 'Es el mismo juego que las otras copias', on = true })
     assert(resolve('game.context_actions', 9).actions[1].label == 'Jugar la copia: Epic')
     shelf[3].name = 'Quest 2'
     assert(resolve('game.context_actions', 9).actions[5].label == 'Mostrar en la biblioteca la copia: Steam (2)')

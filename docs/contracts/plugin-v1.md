@@ -290,12 +290,13 @@ end
 library_sync, action_invoke, ui_resolve = library.plugin(shop)
 ```
 
-It needs `games.read`, `games.propose`, `kv.own`, `launch.request`, `fs.read:example`, `auth:example-library` and `net:https`, and names the actions `example.sync`, `example.auth` and `example.play`. It stores when it last worked and whether there was an account under `last`. A game that is not in a file or in the account is never reported as gone.
+It needs `games.read`, `games.propose`, `kv.own`, `launch.request`, `fs.read:example`, `auth:example-library` and `net:https`, and names the actions `example.sync`, `example.auth` and `example.play`. With `events = ["library.sync_requested"]` the app asks it to bring them; one that cannot bring anything yet leaves that out. It proposes no way to open a game, because the app knows how to start those of each store. It stores when it last worked and whether there was an account under `last`. A game that is not in a file or in the account is never reported as gone.
 
 | Name | What it is |
 | --- | --- |
 | `shop.always` | True when the address opens something also for a game that is not on this PC. |
 | `shop.games(handle)` | It may return a second value: the sentence about what is missing from the list. What came is saved and he reads that sentence. |
+| `shop.note` | One more row for the card in the settings, with `label` and `value`. |
 | `shop.button(id)` | Instead of the button that opens the game: a component and its payload, or nothing. |
 | `shop.actions` | More actions by their name after the dot, each a function of the request. |
 | `library.plugin(shop)` | The functions for `library_sync`, `action_invoke` and `ui_resolve`. |
@@ -303,7 +304,7 @@ It needs `games.read`, `games.propose`, `kv.own`, `launch.request`, `fs.read:exa
 | `library.propose(found)` | Proposes games by their number: how many were sent, and the app's word when it refused some. |
 | `library.installed(name, folder, size)` | What `found` has for a game on this PC. |
 | `library.account(shop)`, `library.own_id(shop, game)` | The handle of his session, or `nil`; and the number that this store gave to a game. |
-| `library.text(value)`, `library.folder(path)`, `library.file_name(path)` | A line of text or `nil`; a folder of this PC or `nil`, never one of the network or with a step up in it; and the name of a file in small letters. |
+| `library.text(value)`, `library.folder(path)`, `library.file_name(path)` | A line of text or `nil`; a whole folder of this PC, with the letter of its drive, or `nil`; and the name of a file in small letters. |
 
 ### Completing a game's data: `caddy.metadata`
 | Function | What it does |
