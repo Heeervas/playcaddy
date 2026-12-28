@@ -1,0 +1,194 @@
+namespace playcaddy.gui
+
+priv struct RefreshState {
+    saved: playcaddy.app.RefreshDefaults = playcaddy.app.default_refresh_prefs(),
+    prefs: playcaddy.app.RefreshDefaults = playcaddy.app.default_refresh_prefs(),
+    editor: bool = false,
+    target: Option<i64> = .None,
+    sources: Vec<str> = [],
+    source: u64 = 0,
+}
+
+priv fn show_activity(mut live: Live) {
+    live.desktop.overlay = .None
+    if !live.desktop.nav.activity_open { live.desktop.toggle_activity() }
+}
+
+priv fn send_refresh(mut live: Live, move req: playcaddy.app.RefreshKind, save: bool) {
+    let prefs: Option<playcaddy.app.RefreshDefaults> = if save { .Some(live.drawer.refresh.prefs.clone()) } else { .None }
+    drawer_ask(mut live, .Refresh(move req, prefs))
+    live.state.chrome.drawer.refresh_report = "Preparando la actualización…"
+    show_activity(mut live)
+}
+
+priv fn refresh_menu_key(mut live: Live, key: ui.KeyIn, back: bool) {
+    let at = live.state.chrome.drawer.refresh.cursor
+    let count = playcaddy.renderer.UPDATE_ACTIONS.len()
+    match key {
+        .Escape => { live.desktop.overlay = .None },
+        .Down | .Up | .Tab => {
+            let prev = key == .Up || (key == .Tab && back)
+            live.state.chrome.drawer.refresh.cursor = (at + if prev { count - 1 } else { 1 }) % count
+        },
+        .Enter | .Space => refresh_message(mut live, .Choose(at)),
+        _ => {},
+    }
+}
+
+priv fn start_refresh(mut live: Live, editor: bool, pictures: bool) {
+    let target = if !editor && live.state.chrome.page == .Hub { hub_focused(live) } else { live.desktop.focused_game() }
+    if editor && target.is_none() { return }
+    let prefs = live.drawer.refresh.saved.clone()
+    if pictures { playcaddy.app.apply_preset_images_only(mut prefs) }
+    let sources: Vec<str> = []
+    for field in prefs.fields {
+        for id in field.sources { if !sources.contains(id) { sources.push(id.clone()) } }
+    }
+    live.drawer.refresh = RefreshState { saved: live.drawer.refresh.saved.clone(), prefs, editor, target, sources }
+    live.desktop.toolbar.search_focused = false
+    live.desktop.overlay = .Some(.Refresh)
+    let filtered = live.desktop.nav.item_ids.len()
+    let scope: u64 = if editor { 2 } else if filtered > 0 && (filtered < library_count(live) || live.desktop.sidebar.active == .Hidden) { 1 } else { 0 }
+    live.state.chrome.drawer.refresh = playcaddy.renderer.RefreshView { scope }
+    refresh_rows(mut live)
+}
+
+/// The renderer never sees plugin settings or the contents of a secret.
+priv fn refresh_rows(mut live: Live) {
+    let state = live.drawer.refresh
+    let missing = [m.id.clone() for m in live.drawer.manifests if missing_field(m, live.drawer.fields).is_some()]
+    let rows: Vec<playcaddy.renderer.RefreshRow> = []
+    for f in state.prefs.fields {
+        rows.push(playcaddy.renderer.RefreshRow { key: f.field_key.clone(), enabled: f.enabled, media: playcaddy.app.refresh_media(f.field_key),
+            supported: playcaddy.app.refresh_supported(f.field_key), sources: f.sources.clone(), needs_key: missing.contains(f.sources[0]) })
+    }
+    live.state.chrome.drawer.refresh.rows = move rows
+    live.state.chrome.drawer.refresh.missing_only = state.prefs.missing_only
+    live.state.chrome.drawer.refresh.source = state.sources[state.source].clone()
+}
+
+/// AllLibrary skips hidden games, while an explicit filtered set can include them.
+priv fn library_count(live: Live) -> u64 {
+    if live.state.chrome.presets.get_view(0) is .Some(all) { all.count } else { 0 }
+}
+
+priv fn refresh_scope_view(mut live: Live) {
+    let target = live.drawer.refresh.target
+    let selected = if target is .Some(id) && live.rows.get_view(id) is .Some(row) { row.name.clone() } else { "" }
+    live.state.chrome.drawer.refresh.game = selected
+    live.state.chrome.drawer.refresh.all = library_count(live)
+    live.state.chrome.drawer.refresh.filtered = live.desktop.nav.item_ids.len()
+}
+
+priv fn refresh_cancel(mut live: Live) {
+    live.desktop.overlay = if live.drawer.refresh.editor { .Some(.GameEditor) } else { .None }
+}
+
+priv fn submit_refresh(mut live: Live) {
+    let page = live.state.chrome.drawer.refresh
+    if !page.can_submit() { return }
+    let scope: playcaddy.app.RefreshScope = match page.scope {
+        0 => .AllLibrary,
+        1 => .Games(live.desktop.nav.item_ids.clone()),
+        _ => .Game(live.drawer.refresh.target ?? return),
+    }
+    let req = playcaddy.app.build_refresh_request(live.drawer.refresh.prefs, scope)
+    let save = page.save
+    send_refresh(mut live, move req, save)
+}
+
+priv fn refresh_message(mut live: Live, msg: playcaddy.renderer.RefreshMsg) {
+    if fullscreen(live) || live.desktop.nav.activity_open { return }
+    match live.desktop.overlay {
+        .None => {
+            if msg == .Menu {
+                live.desktop.overlay = .Some(.RefreshMenu)
+                live.desktop.toolbar.search_focused = false
+                live.state.chrome.drawer.refresh.cursor = 0
+            }
+            return
+        },
+        .Some(.RefreshMenu) => {
+            match msg {
+                .Menu | .Cancel => { live.desktop.overlay = .None },
+                .Over(i) => {
+                    if live.drawer.pointed && i < playcaddy.renderer.UPDATE_ACTIONS.len() { live.state.chrome.drawer.refresh.cursor = i }
+                },
+                .Choose(0) => send_refresh(mut live, .InstalledScan, false),
+                .Choose(1) => send_refresh(mut live, .LibrarySync, false),
+                .Choose(2) | .Choose(3) => start_refresh(mut live, false, msg == .Choose(3)),
+                .Choose(4) => show_activity(mut live),
+                _ => {},
+            }
+            return
+        },
+        .Some(.GameEditor) => {
+            if msg is .Editor(images) { start_refresh(mut live, true, images) }
+            return
+        },
+        .Some(.Refresh) => {},
+        _ => return,
+    }
+    let page = live.state.chrome.drawer.refresh
+    if msg == .Cancel { return refresh_cancel(mut live) }
+    if !page.second {
+        match msg {
+            .Scope(i) if page.available(i) => { live.state.chrome.drawer.refresh.scope = i },
+            .Missing => { live.drawer.refresh.prefs.missing_only = !page.missing_only },
+            .Next if page.available(page.scope) => {
+                live.state.chrome.drawer.refresh.second = true
+                want_focus(mut live, playcaddy.renderer.refresh_first(live.state.chrome.drawer.refresh))
+            },
+            _ => return,
+        }
+    } else {
+        match msg {
+            .Back => {
+                live.state.chrome.drawer.refresh.second = false
+                want_focus(mut live, playcaddy.renderer.refresh_first(live.state.chrome.drawer.refresh))
+            },
+            .Images => playcaddy.app.apply_preset_images_only(mut live.drawer.refresh.prefs),
+            .All => playcaddy.app.apply_preset_select_all(mut live.drawer.refresh.prefs),
+            .NoneSelected => playcaddy.app.apply_preset_select_none(mut live.drawer.refresh.prefs),
+            .Cycle => { live.drawer.refresh.source = (live.drawer.refresh.source + 1) % live.drawer.refresh.sources.len() },
+            .Apply => playcaddy.app.apply_source_to_all(mut live.drawer.refresh.prefs, page.source),
+            .Toggle(i) if i < page.rows.len() => { live.drawer.refresh.prefs.fields[i].enabled = !page.rows[i].enabled },
+            .Expand(i) if i < page.rows.len() => { live.state.chrome.drawer.refresh.expanded = if page.expanded == .Some(i) { .None } else { .Some(i) } },
+            .Move(i, at, delta) if i < page.rows.len() => playcaddy.app.move_field_source(mut live.drawer.refresh.prefs, page.rows[i].key, at, delta),
+            .Remember => { live.state.chrome.drawer.refresh.save = !page.save },
+            .Submit => return submit_refresh(mut live),
+            _ => return,
+        }
+    }
+    refresh_rows(mut live)
+}
+
+priv fn refresh_result(handle: playcaddy.app.RefreshBatchHandle) -> str {
+    let text = if handle.duplicate { "Esta actualización ya está en curso." }
+        else if handle.batch_id.is_empty() { "No se inició ninguna tarea." } else { "Actualización enviada." }
+    if !handle.skipped.is_empty() {
+        let i = handle.skipped.find_index({ e => e.detail.starts_with("Falta «") }) ?? 0
+        let reason = handle.skipped[i]
+        text.push(" ${reason.provider}: ${reason.detail}.")
+        if reason.detail.starts_with("Falta «") { text.push(" Revisa las claves en Ajustes.") }
+        if handle.skipped.len() > 1 { text.push(" Otras fuentes con avisos: ${handle.skipped.len() - 1}.") }
+    } else if handle.batch_id.is_empty() { text.push(" No hay juegos o fuentes disponibles.") }
+    text
+}
+
+priv fn refresh_work(mut app: playcaddy.app.AppRuntime, req: playcaddy.app.RefreshKind, save: Option<playcaddy.app.RefreshDefaults>) -> DrawerData
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.PluginKeys } {
+    let .Ok(handle) = (try app.enqueue_refresh_batch(req)) else { return .Refreshed("No se pudo iniciar la actualización.", .None) }
+    let text = refresh_result(handle)
+    if save is .Some(prefs) {
+        if (try app.database()) is .Ok(db) {
+            defer playcaddy.db.Database.close(move db)
+            if (try playcaddy.app.save_refresh_prefs(mut db, prefs)).is_ok() {
+                let stored = playcaddy.app.load_refresh_prefs(mut db)
+                if stored == prefs { return .Refreshed(text, .Some(stored)) }
+            }
+        }
+        text.push(" No se guardaron las preferencias.")
+    }
+    .Refreshed(text, .None)
+}

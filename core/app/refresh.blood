@@ -10,8 +10,8 @@ pub enum RefreshScope { Game(i64), Games(Vec<i64>), MissingArtOnly, AllLibrary }
 pub enum RefreshKind {
     InstalledScan,
     LibrarySync,
-    Metadata { scope: RefreshScope, mode: RefreshMode, fields: Vec<str>, providers: Vec<str> },
-    ImagesOnly { scope: RefreshScope, mode: RefreshMode, roles: Vec<str>, providers: Vec<str> },
+    Metadata { scope: RefreshScope, mode: RefreshMode, fields: Vec<str>, providers: Vec<str>, priority: Vec<RefreshFieldPref> = [] },
+    ImagesOnly { scope: RefreshScope, mode: RefreshMode, roles: Vec<str>, providers: Vec<str>, priority: Vec<RefreshFieldPref> = [] },
 }
 
 @derive(std.Json)
@@ -230,6 +230,7 @@ priv fn refresh_step(job: playcaddy.model.JobRecord) -> Option<RefreshStep> {
 @derive(std.Json)
 priv struct RefreshCursor {
     status: RefreshBatchStatus, providers: Vec<str>, at: u64 = 0, job: i64 = 0,
+    visits: Vec<RefreshVisit> = [],
     changed: bool = false, trouble: bool = false, first_job: i64 = 0,
 }
 
@@ -266,7 +267,7 @@ priv fn refresh_key(req: RefreshKind) -> str {
         // Both modes claim the same stores. The first request sets the scan mode.
         .InstalledScan | .LibrarySync => "library", .Metadata { .. } => "metadata", .ImagesOnly { .. } => "images",
     }
-    if req is .Metadata { scope, mode, providers, .. } | .ImagesOnly { scope, mode, providers, .. } {
+    if req is .Metadata { scope, mode, providers, priority, .. } | .ImagesOnly { scope, mode, providers, priority, .. } {
         let target = match scope {
             .Game(id) => "[$id]",
             .Games(ids) => {
@@ -279,8 +280,9 @@ priv fn refresh_key(req: RefreshKind) -> str {
         }
         let wanted = requested(req)
         let seen: Set<str> = []
-        let priority = [p.clone() for p in providers if seen.insert(p.clone())]
-        key.push("/$target/${mode == .MissingOnly}/${std.json.encode(wanted.fields)}/${std.json.encode(wanted.roles)}/${std.json.encode(priority)}")
+        let order = [p.clone() for p in providers if seen.insert(p.clone())]
+        key.push("/$target/${mode == .MissingOnly}/${std.json.encode(wanted.fields)}/${std.json.encode(wanted.roles)}/${std.json.encode(order)}")
+        if !priority.is_empty() { key.push("/${std.json.encode(priority)}") }
     }
     ":refresh/${std.enc.hex_32(std.crypto.sha256(key))}"
 }
@@ -297,6 +299,11 @@ priv fn queue_refresh_step(mut db: bsqlite.Database, mut cursor: RefreshCursor, 
         cursor.status.current_game = if names.get(0) is .Some(row) { plain_line(row.vals[0].as_str() ?? "") } else { "Juego eliminado" }
     }
     let provider = cursor.providers.get(cursor.at) catch { _ => fail AppError.Jobs }
+    if !cursor.visits.is_empty() {
+        let .Some(visit) = cursor.visits.get_view(cursor.at) else { fail AppError.Jobs }
+        step.fields = visit.fields.clone()
+        step.roles = visit.roles.clone()
+    }
     cursor.status.current_provider = provider.clone()
     step.completed = index
     step.label = "${cursor.status.kind_label} ($index/${step.total}) · ${cursor.status.current_game} $provider"
@@ -346,6 +353,13 @@ priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshB
         start = end
     }
     let wanted = requested(req)
+    if req is .Metadata { priority, .. } | .ImagesOnly { priority, .. } {
+        if !priority.is_empty() {
+            cursor.visits = refresh_visits(priority, cursor.providers, wanted) catch { _ => fail AppError.Jobs }
+            if cursor.visits.is_empty() { fail AppError.InvalidAction }
+            cursor.providers = [v.provider.clone() for v in cursor.visits]
+        }
+    }
     let missing = req is .ImagesOnly { mode: .MissingOnly, .. } | .Metadata { mode: .MissingOnly, .. }
     let step = RefreshStep { refresh_batch: batch.clone(), game_id: plan.game_ids.get(0) ?? 0, fields: wanted.fields, roles: wanted.roles,
         images_only: req is .ImagesOnly { .. }, missing_only: missing, refresh_eligible: !missing && !store_refresh(req),
