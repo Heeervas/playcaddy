@@ -102,3 +102,126 @@ test "a week that holds only a program's session is a week without play" {
         assert load_aura_home(mut db, games, "2026-12-28T00:10:00Z")?.week_s == 600
     }
 }
+
+priv fn sofa_key(mut live: Live, key: ui.KeyIn, repeated: bool = false, ctrl: bool = false) { window_key(mut live, key, ui.Mods { ctrl }, repeated, 50) }
+
+test "S does nothing on the sofa, and the filters only offer orders the library can sort by" {
+    let live = sofa()?
+    let before = live.full.filter.sort_by
+    sofa_key(mut live, .Char('s'))
+    assert live.full.filter.sort_by == before
+    press(mut live, 128, 1000)
+    for _ in 0..4u64 { sofa_key(mut live, .Down) }
+    let seen: Vec<playcaddy.model.SortField> = []
+    for _ in 0..4u64 {
+        sofa_key(mut live, .Right)
+        seen.push(live.full.filter.sort_by)
+    }
+    assert seen[3] == before && !seen.contains(.Added) && !seen.contains(.ReleaseDate) && !seen.contains(.CriticScore)
+    // Backwards retraces the same orders, by key and by the arrow on the row.
+    sofa_key(mut live, .Left)
+    assert live.full.filter.sort_by == seen[2]
+    dispatch_click(mut live, .Aura(.Step(4, false)), 60)
+    assert live.full.filter.sort_by == seen[1]
+    dispatch_click(mut live, .Aura(.Step(4, true)), 61)
+    assert live.full.filter.sort_by == seen[2]
+}
+
+test "a running game comes back from the strip, from home and from its own page" {
+    for at in 0..3u64 {
+        let live = sofa()?
+        if at == 1 { press(mut live, 8192, 1000) }
+        if at == 2 { press(mut live, 4096, 1000) }
+        let .Some(id) = live.full.focused_game_id() else { fail NotFound {} }
+        let _ = live.full.drain_intents()
+        for way in 0..3u64 {
+            playing_changed(mut live, .Some(id), 1500)
+            live.resume = false
+            if way == 0 { press(mut live, 4096, 2000) }
+            else if way == 1 { sofa_key(mut live, .Enter) }
+            else { dispatch_click(mut live, if at == 0 { .Aura(.Press(.A)) } else { .Aura(.Action(0)) }, 2600) }
+            collect_intents(mut live, 0)
+            assert live.resume
+        }
+        // Another game's page brings nothing back.
+        playing_changed(mut live, .Some(if id == 1 { 2 } else { 1 }), 3000)
+        live.resume = false
+        press(mut live, 4096, 3500)
+        collect_intents(mut live, 0)
+        assert !live.resume && !live.pending.any({ w => w is .Link(_) })
+    }
+}
+
+test "an open layer lets nothing reach the screen behind it" {
+    for layer in [playcaddy.renderer.AuraLayer.Options, .Settings, .Presets] {
+        let live = sofa()?
+        open_layer(mut live, layer)
+        project(mut live)
+        let (game, filter) = (live.full.focused_game_id(), live.full.filter.clone())
+        for key in [ui.KeyIn.Tab, .Home, .End, .PageDown, .Char('f'), .Char('s'), .Backspace] { sofa_key(mut live, key) }
+        for ch in [100u32, 106, 102] { sofa_key(mut live, .Char(ch), false, true) }
+        press(mut live, 32, 1000)
+        let clicks: Vec<playcaddy.renderer.RendererMsg> = [.SelectGame(1), .Context(2), .Primary(3), .Favorite(3), .Filters, .Aura(.Shelf(1)), .Aura(.Card(1)), .Aura(.Awards), .Aura(.Action(0))]
+        for msg in clicks { dispatch_click(mut live, msg, 1500) }
+        collect_intents(mut live, 0)
+        assert live.state.chrome.aura.layer == layer && live.full.screen == .LibraryStrip && live.full.focused_game_id() == game
+        assert live.full.filter == filter && live.pending.is_empty() && !live.full.activity.is_open()
+        sofa_key(mut live, .F(11))
+        collect_intents(mut live, 0)
+        assert live.pending.any({ w => w is .Mode(.Desktop) })
+    }
+}
+
+test "holding a direction moves, but never opens, closes or switches" {
+    let live = sofa()?
+    // Held on the controller: down opens the quick filters once and leaves them open.
+    gamepad_input(mut live, 0, 1000)
+    for i in 0..30u64 {
+        gamepad_input(mut live, 2, 1100 + i * 100)
+        assert live.state.chrome.aura.layer == .Presets
+    }
+    press(mut live, 8192, 5000)
+    // The same on the keyboard, where a key held since before the press counts for nothing.
+    sofa_key(mut live, .Down, true)
+    assert live.state.chrome.aura.layer == .None
+    for i in 0..5u64 { sofa_key(mut live, .Down, i > 0) }
+    assert live.state.chrome.aura.layer == .Presets
+    open_layer(mut live, .Settings)
+    let sound = live.full.theme.media.sfx
+    for i in 0..4u64 { sofa_key(mut live, .Right, i > 0) }
+    assert live.full.theme.media.sfx != sound
+    // A share does keep moving.
+    sofa_key(mut live, .Down)
+    let volume = live.full.theme.media.sfx_volume
+    for i in 0..3u64 { sofa_key(mut live, .Left, i > 0) }
+    assert live.full.theme.media.sfx_volume < volume - 0.25
+    live.state.chrome.aura.layer = .None
+    press(mut live, 128, 9000)
+    sofa_key(mut live, .Down)
+    let installed = live.full.filter.installed_only
+    for i in 0..4u64 { sofa_key(mut live, .Right, i > 0) }
+    assert live.full.filter.installed_only != installed
+}
+
+priv fn mouse(mut live: Live, kind: u32, x: i32, y: i32) { let _ = window_input(mut live, ui.engine.HostEvent { kind, mods: 0, a: x * 16, b: y * 16, t_ns: 0 }, 0) }
+
+test "the pointer hides only for the controller, and any real use of the mouse brings it back" {
+    let live = sofa()?
+    assert !live.state.chrome.aura.pad
+    mouse(mut live, ui.engine.EV_MOVE, 500, 500)
+    press(mut live, 8, 1000)
+    assert live.state.chrome.aura.pad
+    // Slow and straight down: one pixel at a time.
+    mouse(mut live, ui.engine.EV_MOVE, 500, 501)
+    assert live.state.chrome.aura.pad
+    for y in 502..505i32 { mouse(mut live, ui.engine.EV_MOVE, 500, y) }
+    assert !live.state.chrome.aura.pad
+    press(mut live, 8, 2000)
+    mouse(mut live, ui.engine.EV_DOWN, 500, 504)
+    assert !live.state.chrome.aura.pad
+    // From the desktop the last device to speak decides.
+    navigate(mut live, .Desktop, .None, false, 3000)
+    press(mut live, 16, 3500)
+    navigate(mut live, .Fullscreen, .None, false, 4000)
+    assert live.state.chrome.aura.pad
+}
