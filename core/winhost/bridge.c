@@ -5,6 +5,7 @@
  */
 #include "../../shims/windows/platform/win_platform.c"
 #include <appmodel.h>
+#include <psapi.h>
 #include <shlobj.h>
 
 #define MAX_ARGUMENTS 256
@@ -297,6 +298,78 @@ int32_t pc_host_desktop(uint8_t *output, size_t capacity, uint64_t *out)
         out[0] = length;
     }
     pc_free(utf8);
+    return status;
+}
+
+/* ---- Programs -------------------------------------------------------------------------- */
+
+#define MAX_PROGRAMS 8192
+#define PROGRAM_PATH_CAPACITY 32768
+#define PROGRAM_TIME_CAPACITY 24
+
+/* The line of one program at `output`, which has room for it. 0 when Windows does not tell. */
+static size_t write_program(DWORD id, wchar_t *path, uint8_t *output)
+{
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+    if (process == NULL) {
+        return 0;
+    }
+    FILETIME started, ended, kernel, user;
+    DWORD length = PROGRAM_PATH_CAPACITY;
+    BOOL known = GetProcessTimes(process, &started, &ended, &kernel, &user) &&
+                 QueryFullProcessImageNameW(process, 0, path, &length);
+    CloseHandle(process);
+    if (!known || length == 0) {
+        return 0;
+    }
+    ULARGE_INTEGER ticks;
+    ticks.LowPart = started.dwLowDateTime;
+    ticks.HighPart = started.dwHighDateTime;
+    char *line = (char *)output;
+    if (FAILED(StringCchPrintfA(line, PROGRAM_TIME_CAPACITY, "%I64u\t", ticks.QuadPart))) {
+        return 0;
+    }
+    size_t used = strlen(line);
+    int written = WideCharToMultiByte(CP_UTF8, 0, path, (int)length, line + used, (int)length * 3,
+                                      NULL, NULL);
+    if (written <= 0) {
+        return 0;
+    }
+    used += (size_t)written;
+    line[used++] = '\n';
+    return used;
+}
+
+/*
+ * One line for each program that runs: when it started (100 ns since 1601), a tab, its path. Asks
+ * with the least access there is, and leaves out the ones that refuse. out: bytes written, error.
+ */
+int32_t pc_host_programs(uint8_t *output, size_t capacity, uint64_t *out)
+{
+    /* A character takes at most three bytes in UTF-8. */
+    const size_t longest = PROGRAM_TIME_CAPACITY + PROGRAM_PATH_CAPACITY * 3 + 1;
+    DWORD *ids = malloc(MAX_PROGRAMS * sizeof(*ids));
+    wchar_t *path = malloc(PROGRAM_PATH_CAPACITY * sizeof(*path));
+    pc_status status = PC_OK;
+    uint32_t os_error = 0;
+    DWORD size = 0;
+    size_t used = 0;
+    if (ids == NULL || path == NULL) {
+        status = PC_ERR_OUT_OF_MEMORY;
+    } else if (!EnumProcesses(ids, MAX_PROGRAMS * sizeof(*ids), &size)) {
+        status = fail_with(&os_error, GetLastError());
+    }
+    for (DWORD i = 0; status == PC_OK && i < size / sizeof(*ids); i++) {
+        if (capacity - used < longest) {
+            status = PC_ERR_TOO_LARGE;
+        } else {
+            used += write_program(ids[i], path, output + used);
+        }
+    }
+    free(ids);
+    free(path);
+    out[0] = used;
+    out[1] = os_error;
     return status;
 }
 
