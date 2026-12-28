@@ -8,13 +8,13 @@
 
 ## Done on `main`
 - Earlier waves: engine, database and its view queries, importer (his 3,423 games, 0 errors, no media re-downloaded), theme engine, plugin host, fullscreen shell, Flow Launcher plugin, all 46 plugins (they sync and answer in tests; the app does not run them yet).
+- The whole new UI: details, grid and list, lounge, fullscreen, settings with editor and themes, filter panel. Every review finding answered; not yet seen on his PC since the parts were joined.
 - Receipts live in each wave's task record; commands and gates in [.agents/validation.md](.agents/validation.md).
 
 ## In progress
 | Branch | What |
 |---|---|
-| `feat/w7-ui-joined` | The whole new UI, every screen and panel joined. Last review of the parts together, then it lands |
-| `feat/w7-plugin-runner` | The app runs the plugins. Reading, writing, web and pictures work; its first review failed and is being fixed. Then keys, and showing in the app what plugins offer |
+| `feat/w7-plugin-runner` | The app runs the plugins. Reading, writing and pictures work. **On Windows no plugin reaches the web yet**: that and sealing keys are being connected, and count as proven only once tried on his PC. Then keys, and showing in the app what plugins offer |
 | `feat/w7-plugins-library` | 18 store and library plugins made to fit the runner |
 | `feat/w7-plugins-metadata` | 17 metadata plugins, the same. Nine local ones come after |
 
