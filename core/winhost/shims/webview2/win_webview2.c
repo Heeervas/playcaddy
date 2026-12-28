@@ -77,7 +77,9 @@ struct wv_environment {
 
 typedef struct wv_controller_vtbl {
     UNKNOWN_METHODS(wv_controller);
-    UNUSED_SLOTS(3, 5);
+    UNUSED_SLOTS(3, 3); /* get_IsVisible */
+    HRESULT(STDMETHODCALLTYPE *put_IsVisible)(wv_controller *, BOOL);
+    UNUSED_SLOTS(5, 5); /* get_Bounds */
     HRESULT(STDMETHODCALLTYPE *put_Bounds)(wv_controller *, RECT);
     UNUSED_SLOTS(7, 11);
     HRESULT(STDMETHODCALLTYPE *MoveFocus)(wv_controller *, int reason);
@@ -86,6 +88,8 @@ typedef struct wv_controller_vtbl {
     HRESULT(STDMETHODCALLTYPE *Close)(wv_controller *);
     HRESULT(STDMETHODCALLTYPE *get_CoreWebView2)(wv_controller *, wv_webview **);
 } wv_controller_vtbl;
+_Static_assert(offsetof(wv_controller_vtbl, put_IsVisible) == 4 * sizeof(void *), "WebView2 controller ABI");
+_Static_assert(offsetof(wv_controller_vtbl, put_Bounds) == 6 * sizeof(void *), "WebView2 controller ABI");
 struct wv_controller {
     const wv_controller_vtbl *vtbl;
 };
@@ -1290,6 +1294,9 @@ static void start_sign_in(auth_session *session)
         return;
     }
     ShowWindow(session->window, SW_SHOWNORMAL);
+    UpdateWindow(session->window);
+    session->controller->vtbl->put_IsVisible(session->controller, TRUE);
+    resize_browser(session);
     session->controller->vtbl->MoveFocus(session->controller, WV_FOCUS_PROGRAMMATIC);
 }
 
@@ -1723,7 +1730,7 @@ static bool create_window(auth_session *session)
     window_class.lpfnWndProc = window_procedure;
     window_class.hInstance = GetModuleHandleW(NULL);
     window_class.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
-    window_class.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    window_class.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     window_class.lpszClassName = WINDOW_CLASS;
     if (RegisterClassExW(&window_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         return false;
