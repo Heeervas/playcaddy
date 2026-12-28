@@ -18,6 +18,7 @@
 #define VIDEO_STREAM ((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM)
 #define BYTES_PER_PIXEL 4u
 #define MAX_DIMENSION 16384u
+#define MAX_READS_PER_FRAME 300
 
 /* ---- What Windows brings ---------------------------------------------------------------- */
 
@@ -574,8 +575,8 @@ pc_status pc_video_next_frame(pc_video *video, pc_video_frame *frame, uint32_t *
         return PC_ERR_INVALID_ARG;
     }
 
-    /* A successful read without a sample is normal: a format change, a gap or the end. */
-    for (;;) {
+    /* A successful read without a sample is normal: a format change, a gap or the end. A broken file can go on like that. */
+    for (int read = 0; read < MAX_READS_PER_FRAME; read++) {
         DWORD flags = 0;
         LONGLONG timestamp = 0;
         IMFSample *sample = NULL;
@@ -619,6 +620,7 @@ pc_status pc_video_next_frame(pc_video *video, pc_video_frame *frame, uint32_t *
             video->loop_index++;
         }
     }
+    return PC_ERR_UNSUPPORTED;
 }
 
 void pc_video_close(pc_video *video)
