@@ -455,7 +455,7 @@ static bool open_and_read(pc_video_context *context, const char *path)
 {
     pc_video *video = NULL;
     pc_video_info info;
-    pc_status status = pc_video_open(context, path, true, &video, &info, NULL);
+    pc_status status = pc_video_open(context, path, true, 0, &video, &info, NULL);
     for (int i = 0; i < FRAMES_PER_OPEN && status == PC_OK; i++) {
         pc_video_frame frame;
         status = pc_video_next_frame(video, &frame, NULL);
@@ -470,7 +470,7 @@ static bool test_video_decode(pc_video_context *context, bool expect_d3d11, cons
     pc_video *video = NULL;
     pc_video_info info;
     uint32_t error = 0;
-    pc_status status = pc_video_open(context, path, false, &video, &info, &error);
+    pc_status status = pc_video_open(context, path, false, 960, &video, &info, &error);
     /* A silent fallback to software must not count as a hardware pass. */
     if (!check(status == PC_OK && info.uses_d3d11 == expect_d3d11, label,
                "open status=%" PRId32 " error=0x%08" PRIX32 " %" PRIu32 "x%" PRIu32 " fps=%" PRIu32
@@ -480,6 +480,9 @@ static bool test_video_decode(pc_video_context *context, bool expect_d3d11, cons
         pc_video_close(video);
         return false;
     }
+
+    check(info.width > 0 && info.width <= 960 && info.height > 0, label, "asked for at most 960 wide, got %" PRIu32 "x%" PRIu32,
+          info.width, info.height);
 
     pc_video_frame frame = {0};
     int frames = 0;

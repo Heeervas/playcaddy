@@ -83,6 +83,8 @@ priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bo
 priv struct WindowLoop {
     scene: ui.Scene<playcaddy.renderer.RendererMsg>,
     text: ui.OutlineText = ui.OutlineText { advance: 8.5 },
+    /// What putting up the preview's frame took in this turn, which counts as part of drawing it.
+    uploading: u64 = 0,
     events: Vec<ui.engine.HostEvent>,
     previous: u64,
 }
@@ -105,15 +107,32 @@ priv fn run_window(mut live: Live, mut sh: ui.Window, work: std.sync.Channel<Wor
         let wait: u64 = if live.state.frame.should_present() { 0 }
             else if live.loading || live.state.frame.wants_timer_wake() || live.full.microtrailer.phase is .Armed { .. } { 7 }
             else if live.focused { 16 } else { 40 }
-        step_loop(mut live, mut sh, mut window, wait, work, updates, bridge)
-        follow_preview(mut live, mut sh, mut preview, videos, screen, std.perf.now_ns())
+        let n = sh.poll_window(wait, mut window.events[..], mut window.scene, window.text)
+        // Windows waits for the graphics card to put a picture up. Now it has finished the one before.
+        window.uploading = follow_preview(mut live, mut sh, mut preview, videos, screen)
+        take_turn(mut live, mut sh, mut window, n, work, updates, bridge)
     }
+    leave_preview(screen)
 }
 
 // One turn of the window: input, worker updates, media requests, present.
 priv fn step_loop(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, wait: u64, work: std.sync.Channel<Work>,
     updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
     let n = sh.poll_window(wait, mut window.events[..], mut window.scene, window.text)
+    take_turn(mut live, mut sh, mut window, n, work, updates, bridge)
+}
+
+/// Whether a menu of his lies over the big screen, so that a video behind it would only cost.
+priv fn preview_covered(live: Live) -> bool { live.state.chrome.aura.layer != .None || live.desktop.overlay.is_some() }
+
+priv fn tick_shell(mut live: Live, ms: u64) {
+    live.full.set_covered(preview_covered(live), ms)
+    live.full.tick(ms)
+}
+
+/// The turn after its `n` events have arrived.
+priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: u64, work: std.sync.Channel<Work>,
+    updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
     let now = std.perf.now_ns()
     let ms = now / 1_000_000
     answer_process(bridge)
@@ -143,7 +162,7 @@ priv fn step_loop(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, wai
         let (x, y) = if fullscreen(live) { (size.w * 0.85, size.h * 0.5) } else if live.state.chrome.page == .Hub { (size.w - 4.0, size.h - 50.0) } else { (edge - 60.0, size.h - 50.0) }
         window.scene.input_with(mut live, .Wheel { x, y, dy }, draw_live, live_message)
     }
-    if fullscreen(live) { live.full.tick(ms) }
+    if fullscreen(live) { tick_shell(mut live, ms) }
     drawer_host(mut live, mut window.scene, mut sh, now)
     aura_tick(mut live, mut sh, ms)
     collect_intents(mut live, now)
@@ -165,7 +184,7 @@ priv fn step_loop(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, wai
     rest(mut live, mut sh, now)
     let dt = std.f32.min(0.1, (now - window.previous).to_f32() / 1_000_000_000.0)
     window.previous = now
-    present_live(mut live, mut window.scene, mut sh, now, dt)
+    present_live(mut live, mut window.scene, mut sh, now, dt, window.uploading)
 }
 
 // Preserve FIFO on backpressure, including an optimistic favorite or a
@@ -257,7 +276,10 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
             looks_old(mut live, change.games, [])
             for (id, role, path) in change.pictures {
                 if role is "cover" | "background" | "logo" { picture_changed(mut live, id, role, path) }
-                else if role == "microtrailer" { live.state.game_microtrailers.insert(id, path.clone()) }
+                else if role is "microtrailer" | "trailer" {
+                    if role == "trailer" { live.state.game_full_trailers.insert(id, path.clone()) } else { live.state.game_microtrailers.insert(id, path.clone()) }
+                    if preview_file(live.state, id) is .Some(shown) { live.full.set_microtrailer(id, shown.0) }
+                }
             }
             read_again(mut live)
             // Read again the page of the game he looks at, and what he has not touched in its editor.
@@ -303,8 +325,8 @@ priv fn live_message(mut live: Live, move msg: playcaddy.renderer.RendererMsg,
 // Same native scene, texture cache, timing and idle contract as the benchmark.
 // Live uses a composed draw callback and the shell's single preview timer.
 priv fn present_live(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>, mut sh: ui.Window,
-    now: u64, dt: f32) needs { ui.WindowHost } {
-    let start = std.perf.now_ns()
+    now: u64, dt: f32, uploading: u64 = 0) needs { ui.WindowHost } {
+    let start = std.perf.now_ns() - uploading
     if live.state.window_theme_dirty {
         playcaddy.renderer.apply_window_theme(mut sh, live.state.editor.current())
         live.state.window_theme_dirty = false

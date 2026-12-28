@@ -5,17 +5,28 @@ namespace playcaddy.gui
 priv struct VideoDesk {
     /// The preview that is on the screen, or 0. Whatever belongs to another one is dropped.
     wanted: u64 = 0,
+    /// The last number given. It only goes up, also when the window is closed and opened again.
+    given: u64 = 0,
     frame: Option<VideoPicture> = .None,
+    /// Width over height of the window, which the picture fills.
+    shape: f32 = 0.0,
+    /// The decoder has given everything back.
+    ended: bool = false,
 }
 
 priv struct VideoJob { ticket: u64, path: str,
-    /// Width over height of the window, which the picture fills.
-    shape: f32 }
+    /// A whole trailer, of which only a part is shown.
+    long: bool = false }
 
 priv struct VideoPicture { w: u64, h: u64, rgba: Vec<u8> }
 
 /// What the window asked for last.
-priv struct Preview { ticket: u64 = 0, game: Option<i64> = .None }
+priv struct Preview { ticket: u64 = 0, game: Option<i64> = .None,
+    /// How long the last frame took to put up, and when it was done.
+    took: u64 = 0, done: u64 = 0 }
+
+/// Drawing goes first: at most a seventh of the time is spent on putting frames up. The frames in between are left out.
+priv fn may_put_up(preview: Preview, now: u64) -> bool { now >= preview.done + 6 * preview.took }
 
 priv const MILLISECOND: u64 = 1_000_000
 /// Windows keeps some tens of megabytes for decoding, given back when he looks at no other preview for a while.
@@ -28,6 +39,17 @@ priv fn serve_video_here(jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<Vi
     if std.os.target() is .Windows {
         provide { playcaddy.winhost.Windows } { serve_video(jobs, desk) }
     }
+    desk.with_mutex { d => d.ended = true }
+}
+
+/// Waits a moment for the decoder. Windows may never answer while it reads a file, and cannot be told to give up:
+/// then whoever closes the app ends the process, as with a server that does not answer.
+priv fn video_ended(desk: Shared<Mutex<VideoDesk>>) -> bool needs { std.sys.Clock } {
+    for _ in 0..50u64 {
+        if desk.with_mutex({ d => d.ended }) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_EVERY.to_i64() })
+    }
+    false
 }
 
 priv fn serve_video(jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<VideoDesk>>) needs { playcaddy.winshim.PlatformHost, std.sys.Clock } {
@@ -59,13 +81,26 @@ priv fn still_wanted(desk: Shared<Mutex<VideoDesk>>, ticket: u64) -> bool { desk
 /// Shows it from the beginning, over and over, until it is no longer wanted. A file that cannot be shown leaves
 /// the picture that was there. False when Windows needs to start again before it can show another one.
 priv fn play_video(context: playcaddy.winshim.VideoContextHandle, job: VideoJob, desk: Shared<Mutex<VideoDesk>>) -> bool needs { playcaddy.winshim.PlatformHost, std.sys.Clock } {
-    let opened = playcaddy.winshim.open_video(context, playcaddy.winshim.VideoOpenSpec { path: job.path.clone(), loop_playback: true }) catch { e => return !lost(e) }
+    let opened = playcaddy.winshim.open_video(context, playcaddy.winshim.VideoOpenSpec { path: job.path.clone(), loop_playback: !job.long }) catch { e => return !lost(e) }
     defer { let _ = try playcaddy.winshim.close_video(opened.handle) }
+    let part = if job.long { best_part(opened.info.duration) } else { (0i64, std.i64.MAX) }
+    if job.long { playcaddy.winshim.seek_video(opened.handle, part.0) catch { e => return !lost(e) } }
+    let (turn, shown) = (0u32, false)
     let pace = Pace {}
     let buffer = std.bytes.Bytes.new()
     while still_wanted(desk, job.ticket) {
         let read = playcaddy.winshim.next_video_frame(opened.handle, mut buffer) catch { e => return !lost(e) }
+        if job.long && (read.is_none() || read is .Some(late) && late.timestamp >= part.1) {
+            // Again from the same place. A file with nothing there is given up.
+            if !shown { return true }
+            shown = false
+            turn += 1
+            playcaddy.winshim.seek_video(opened.handle, part.0) catch { e => return !lost(e) }
+            continue
+        }
         let .Some(meta) = read else { return true }
+        if job.long { meta.loop_index = turn }
+        shown = true
         let due = due_time(mut pace, meta, std.sys.Clock.now())
         loop {
             if !still_wanted(desk, job.ticket) { return true }
@@ -73,11 +108,17 @@ priv fn play_video(context: playcaddy.winshim.VideoContextHandle, job: VideoJob,
             if now >= due { break }
             std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(due - now, LOOK_EVERY).to_i64() })
         }
-        let picture = fill_shape(std.bytes.Bytes.into_vec(std.mem.replace(mut buffer, std.bytes.Bytes.new())), meta, job.shape)
+        let picture = fill_shape(std.bytes.Bytes.into_vec(std.mem.replace(mut buffer, std.bytes.Bytes.new())), meta, desk.with_mutex({ d => d.shape }))
         let arrived: Option<VideoPicture> = .Some(move picture)
         desk.with_mutex { d => if d.wanted == job.ticket { d.frame = std.mem.take(mut arrived) } }
     }
     true
+}
+
+/// Twenty seconds of a whole trailer, once the names of the companies have passed.
+priv fn best_part(duration: i64) -> (i64, i64) {
+    let from = duration / 100 * 15
+    (from, from + 20 * playcaddy.winshim.VIDEO_TICKS_PER_SECOND)
 }
 
 priv fn lost(e: playcaddy.winshim.Error) -> bool { e is .Host(h) && h.status == .DeviceLost }
@@ -128,36 +169,53 @@ priv fn fill_shape(move rgba: Vec<u8>, meta: playcaddy.winshim.VideoFrameMeta, s
     VideoPicture { w: keep_w, h: keep_h, rgba: move out }
 }
 
-/// One turn of the window: puts up the frame that arrived.
-priv fn follow_preview(mut live: Live, mut sh: ui.Window, mut preview: Preview, jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<VideoDesk>>, now: u64) needs { ui.WindowHost } {
-    let arrived = next_picture(live, mut preview, jobs, desk)
-    if move arrived is .Some(p) && preview.game is .Some(id) && live.state.microtrailer.push_frame(id, p.rgba, p.w, p.h, now, mut sh) { live.state.frame.mark_dirty() }
+/// One turn of the window: puts up the frame that arrived. Gives how long that took.
+priv fn follow_preview(mut live: Live, mut sh: ui.Window, mut preview: Preview, jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<VideoDesk>>) -> u64 needs { ui.WindowHost } {
+    let start = std.perf.now_ns()
+    let arrived = next_picture(live, mut preview, jobs, desk, start)
+    if move arrived is .Some(p) && preview.game is .Some(id) {
+        if live.state.microtrailer.push_frame(id, p.rgba, p.w, p.h, start, mut sh) { live.state.frame.mark_dirty() }
+        preview.done = std.perf.now_ns()
+        preview.took = preview.done - start
+        return preview.took
+    }
+    0
 }
 
 /// Asks for the preview that the screen has just begun, and takes its last frame if there is a new one.
-priv fn next_picture(live: Live, mut preview: Preview, jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<VideoDesk>>) -> Option<VideoPicture> {
+priv fn next_picture(live: Live, mut preview: Preview, jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<VideoDesk>>, now: u64) -> Option<VideoPicture> {
     let game = live.state.microtrailer.active_game_id
+    let shape = live.state.last_viewport.width / std.f32.max(live.state.last_viewport.height, 1.0)
     if game != preview.game {
-        preview.ticket += 1
         preview.game = .None
-        let path: Option<str> = .None
-        if game is .Some(id) && live.state.game_microtrailers.get_view(id) is .Some(known) { path = .Some(known.to_owned()) }
-        desk.with_mutex { d =>
-            d.wanted = if path.is_some() { preview.ticket } else { 0 }
+        let file: Option<(str, bool)> = if game is .Some(id) { preview_file(live.state, id) } else { .None }
+        preview.ticket = desk.with_mutex { d =>
+            d.given += 1
+            d.shape = shape
+            d.wanted = if file.is_some() { d.given } else { 0 }
             d.frame = .None
+            d.given
         }
         // When the line is full it is asked for again at the next turn.
-        if move path is .Some(found) {
-            let shape = live.state.last_viewport.width / std.f32.max(live.state.last_viewport.height, 1.0)
-            if jobs.try_send(VideoJob { ticket: preview.ticket, path: move found, shape }).is_ok() { preview.game = game }
-        }
+        if move file is .Some(found) && jobs.try_send(VideoJob { ticket: preview.ticket, path: found.0.clone(), long: found.1 }).is_ok() { preview.game = game }
     }
-    if preview.game.is_none() { return .None }
-    desk.with_mutex { d => std.mem.take(mut d.frame) }
+    if preview.game.is_none() || !may_put_up(preview, now) { return .None }
+    desk.with_mutex { d =>
+        d.shape = shape
+        std.mem.take(mut d.frame)
+    }
+}
+
+/// Without a window nothing is wanted.
+priv fn leave_preview(desk: Shared<Mutex<VideoDesk>>) {
+    desk.with_mutex { d =>
+        d.wanted = 0
+        d.frame = .None
+    }
 }
 
 /// The decoder leaves what it shows and ends.
 priv fn close_video_desk(jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<VideoDesk>>) {
-    desk.with_mutex { d => d.wanted = 0 }
+    leave_preview(desk)
     jobs.close()
 }

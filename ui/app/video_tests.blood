@@ -19,6 +19,52 @@ test "a video keeps its own pace, goes round without a jump and does not hurry a
     assert due_time(mut pace, frame_at(66, 1), 5034 * ms) == 5049 * ms
 }
 
+test "putting frames up leaves six parts of seven for drawing, and the last frame waits for its turn" {
+    let live = shell_fixture()?
+    live.state.microtrailer = playcaddy.renderer.MicrotrailerSlot { active_game_id: .Some(3), ..playcaddy.renderer.MicrotrailerSlot.new() }
+    let jobs = std.sync.Channel.new<VideoJob>(8)
+    defer std.sync.Channel.release(move jobs)
+    let desk = Shared.new_mutex(VideoDesk { wanted: 1 })
+    defer Shared.release_mutex(move desk)
+    // Three milliseconds, done at 100.
+    let preview = Preview { ticket: 1, game: .Some(3), took: 3 * MILLISECOND, done: 100 * MILLISECOND }
+    for (ms, up) in [(100u64, false), (117, false), (118, true)] {
+        desk.with_mutex { d => d.frame = .Some(VideoPicture { w: 1, h: 1, rgba: [1, 2, 3, 255] }) }
+        assert next_picture(live, mut preview, jobs, desk, ms * MILLISECOND).is_some() == up
+    }
+    // The window changes its shape, and the next frame is cut to the new one.
+    live.state.last_viewport.width = live.state.last_viewport.height * 3.0
+    let _ = next_picture(live, mut preview, jobs, desk, 200 * MILLISECOND)
+    assert desk.with_mutex({ d => d.shape == 3.0 })
+}
+
+test "a window opened again never takes the frames that the one before asked for" {
+    let live = shell_fixture()?
+    live.state.microtrailer = playcaddy.renderer.MicrotrailerSlot { active_game_id: .Some(3), ..playcaddy.renderer.MicrotrailerSlot.new() }
+    let jobs = std.sync.Channel.new<VideoJob>(8)
+    defer std.sync.Channel.release(move jobs)
+    let desk = Shared.new_mutex(VideoDesk {})
+    defer Shared.release_mutex(move desk)
+    let (before, after) = (Preview {}, Preview {})
+    assert next_picture(live, mut before, jobs, desk, 0).is_none() && still_wanted(desk, before.ticket)
+    leave_preview(desk)
+    assert before.ticket > 0 && !still_wanted(desk, before.ticket)
+    assert next_picture(live, mut after, jobs, desk, 0).is_none() && still_wanted(desk, after.ticket) && !still_wanted(desk, before.ticket)
+}
+
+test "closing waits a moment for the video, and not for one that never answers" {
+    provide { std.sys.Clock.Test } {
+        let desk = Shared.new_mutex(VideoDesk {})
+        defer Shared.release_mutex(move desk)
+        let start = std.sys.Clock.now()
+        assert !video_ended(desk)
+        let waited = std.sys.Clock.now() - start
+        assert waited >= 500 * MILLISECOND && waited <= 2000 * MILLISECOND
+        desk.with_mutex { d => d.ended = true }
+        assert video_ended(desk) && std.sys.Clock.now() - start == waited
+    }
+}
+
 /// Each pixel is its column; each row adds ten.
 priv fn numbered(w: u64, h: u64) -> Vec<u8> { [(i / 4 % w + i / 4 / w * 10).to_u8() for i in 0..w * h * 4] }
 
@@ -37,9 +83,57 @@ test "only a graphics card that was reset asks for a new start, and not a file t
         defer Shared.release_mutex(move desk)
         for (status, goes_on) in [(playcaddy.winshim.PcStatus.DeviceLost, false), (.CodecMissing, true), (.NotFound, true)] {
             provide { playcaddy.winshim.PlatformHost.Mock(.FailAll(playcaddy.winshim.HostError { status })) } {
-                assert play_video(playcaddy.winshim.VideoContextHandle { id: 1 }, VideoJob { ticket: 1, path: "C:/data/v.mp4", shape: 1.8 }, desk) == goes_on
+                assert play_video(playcaddy.winshim.VideoContextHandle { id: 1 }, VideoJob { ticket: 1, path: "C:/data/v.mp4" }, desk) == goes_on
             }
         }
+    }
+}
+
+/// The game whose preview the window would be playing at `ms`.
+priv fn preview_at(mut live: Live, ms: u64) -> Option<i64> {
+    tick_shell(mut live, ms)
+    collect_intents(mut live, ms * MILLISECOND)
+    live.state.microtrailer.active_game_id
+}
+
+test "a menu over the big screen ends the preview and its wait, and closing it starts the wait again" {
+    let live = sofa()?
+    let at: u64 = 10_000
+    let ways: Vec<(playcaddy.renderer.AuraLayer, Option<playcaddy.desktop.DesktopOverlay>)> = [(.Options, .None), (.Presets, .None), (.Settings, .None), (.None, .Some(.GameEditor))]
+    for (layer, overlay) in ways {
+        let _ = preview_at(mut live, at)
+        assert preview_at(mut live, at + 10_000) == .Some(3)
+        live.state.chrome.aura.layer = layer
+        live.desktop.overlay = overlay
+        assert preview_at(mut live, at + 10_010).is_none()
+        assert preview_at(mut live, at + 20_000).is_none()
+        live.state.chrome.aura.layer = .None
+        live.desktop.overlay = .None
+        // The whole wait again, not at once.
+        assert preview_at(mut live, at + 20_010).is_none()
+        assert preview_at(mut live, at + 30_000) == .Some(3)
+        at += 40_000
+    }
+}
+
+@tag("gui_native")
+test "a short video that arrives while he looks at the game plays without going out and in" {
+    provide { ui.WindowHost, Feedback } {
+        let live = shell_fixture()?
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        navigate(mut live, .Fullscreen, .Some(4), false, 0)
+        let _ = preview_at(mut live, 10_000)
+        assert preview_at(mut live, 20_000).is_none()
+        receive(mut live, .PluginWrote(playcaddy.app.PluginChange { pictures: [(4, "microtrailer", "new.mp4")] }), mut sh, 20_000 * MILLISECOND)
+        let _ = preview_at(mut live, 20_010)
+        assert preview_at(mut live, 30_000) == .Some(4)
+        // A long one never takes the place of the short one, and serves where there is none.
+        receive(mut live, .PluginWrote(playcaddy.app.PluginChange { pictures: [(4, "trailer", "long.mp4"), (1, "trailer", "other.mp4")] }), mut sh, 30_000 * MILLISECOND)
+        assert preview_at(mut live, 30_010) == .Some(4) && preview_file(live.state, 4) == .Some(("new.mp4", false))
+        navigate(mut live, .Fullscreen, .Some(1), false, 30_020)
+        let _ = preview_at(mut live, 30_030)
+        assert preview_at(mut live, 40_000) == .Some(1) && preview_file(live.state, 1) == .Some(("other.mp4", true))
     }
 }
 
@@ -59,14 +153,14 @@ test "the preview on the screen shows its frames, leaves at once with the game, 
             defer Shared.release_mutex(move desk)
             scope {
                 let decoder = fork { provide { playcaddy.winshim.PlatformHost.Mock(plan) } { serve_video(jobs, desk) } }
-                assert next_picture(live, mut preview, jobs, desk).is_none() && preview.ticket == 0
+                assert next_picture(live, mut preview, jobs, desk, 0).is_none() && preview.ticket == 0
                 live.full.tick(10_000)
                 collect_intents(mut live, 10_000 * MILLISECOND)
                 live.state.game_microtrailers.insert(3, "C:/data/media/preview.mp4")
                 // Two frames, so that it goes on after the first one.
                 let seen: u64 = 0
                 for _ in 0..(if works { 400u64 } else { 20 }) {
-                    if next_picture(live, mut preview, jobs, desk) is .Some(p) {
+                    if next_picture(live, mut preview, jobs, desk, 0) is .Some(p) {
                         // Four by two, cut to the shape of the window.
                         assert p.w == 3 && p.h == 2 && p.rgba.len() == 24
                         seen += 1
@@ -79,7 +173,7 @@ test "the preview on the screen shows its frames, leaves at once with the game, 
                 // Going to another game takes the frame away, also one that was already on its way.
                 live.state.microtrailer.reset_target()
                 desk.with_mutex { d => d.frame = .Some(VideoPicture { w: 1, h: 1, rgba: [1, 2, 3, 255] }) }
-                assert next_picture(live, mut preview, jobs, desk).is_none()
+                assert next_picture(live, mut preview, jobs, desk, 0).is_none()
                 assert preview.game.is_none() && desk.with_mutex({ d => d.wanted == 0 && d.frame.is_none() })
                 // As closing the app does.
                 close_video_desk(jobs, desk)
@@ -110,6 +204,57 @@ priv layer LosesCard(told: view Mutex<Vec<str>>): playcaddy.winshim.PlatformHost
     ..
 }
 
+/// A trailer of a hundred seconds with a picture every five, and what was asked of it. The player leaves at the tenth.
+priv layer Trailer(told: view Mutex<Vec<i64>>, at: view Mutex<i64>, desk: view Shared<Mutex<VideoDesk>>, ends: i64): playcaddy.winshim.PlatformHost needs { playcaddy.winshim.PlatformHost } {
+    fn video_open(_context: playcaddy.winshim.VideoContextHandle, spec: playcaddy.winshim.VideoOpenSpec) -> playcaddy.winshim.OpenVideo fails { playcaddy.winshim.HostError } {
+        assert !spec.loop_playback
+        playcaddy.winshim.OpenVideo { handle: playcaddy.winshim.VideoHandle { id: 1 }, info: playcaddy.winshim.VideoInfo { width: 4, height: 2, fps_numerator: 30, fps_denominator: 1, duration: 100 * SECOND, uses_d3d11: true } }
+    }
+    fn video_seek(_video: playcaddy.winshim.VideoHandle, position: i64) fails { playcaddy.winshim.HostError } {
+        told.with { t => t.push(-position / SECOND) }
+        at.with { a => a = position }
+    }
+    fn video_next_frame(_video: playcaddy.winshim.VideoHandle, mut pixels: std.bytes.Bytes) -> Option<playcaddy.winshim.VideoFrameMeta> fails { playcaddy.winshim.HostError } {
+        let now = at.with { a =>
+            a += 5 * SECOND
+            a - 5 * SECOND
+        }
+        if now >= ends { return .None }
+        let count = told.with { t =>
+            t.push(now / SECOND)
+            t.len()
+        }
+        if count >= 10 { desk.with_mutex { d => d.wanted = 0 } }
+        pixels = std.bytes.Bytes.from_vec(Vec.filled<u8>(32, 1u8))
+        .Some(playcaddy.winshim.VideoFrameMeta { width: 4, height: 2, stride: 16, timestamp: now, loop_index: 0 })
+    }
+    ..
+}
+
+priv const SECOND: i64 = 10_000_000
+
+test "of a whole trailer twenty seconds are shown from after its start, again and again" {
+    provide { std.sys.Clock.Test } {
+        // Where it went, with a minus, and each picture it read, in seconds: the whole part, one that ends before, and one with nothing there.
+        let ways: Vec<(i64, Vec<i64>)> = [(100, [-15, 15, 20, 25, 30, 35, -15, 15, 20, 25]), (25, [-15, 15, 20, -15, 15, 20, -15, 15, 20, -15, 15]), (10, [-15])]
+        for (ends, path) in ways {
+            let desk = Shared.new_mutex(VideoDesk { wanted: 1 })
+            defer Shared.release_mutex(move desk)
+            let told: Mutex<Vec<i64>> = Mutex.new([])
+            defer { let _ = Mutex.into_inner(move told) }
+            let at: Mutex<i64> = Mutex.new(0)
+            defer { let _ = Mutex.into_inner(move at) }
+            let start = std.sys.Clock.now()
+            provide { playcaddy.winshim.PlatformHost.Mock(.Healthy), Trailer(told, at, desk, ends * SECOND) } {
+                assert play_video(playcaddy.winshim.VideoContextHandle { id: 1 }, VideoJob { ticket: 1, path: "C:/data/v.mp4", long: true }, desk)
+            }
+            assert told.with({ t => t.clone() }) == path
+            // The second time at the same pace as the first.
+            if ends == 100 { assert std.sys.Clock.now() - start >= 20_000 * MILLISECOND }
+        }
+    }
+}
+
 @tag("gui_native")
 test "after the graphics card is lost everything is made again for the next video, and only then" {
     provide { std.sys.Clock.Test } {
@@ -119,7 +264,7 @@ test "after the graphics card is lost everything is made again for the next vide
         defer Shared.release_mutex(move desk)
         let told: Mutex<Vec<str>> = Mutex.new([])
         defer { let _ = Mutex.into_inner(move told) }
-        for _ in 0..3 { assert jobs.try_send(VideoJob { ticket: 1, path: "C:/data/v.mp4", shape: 1.8 }).is_ok() }
+        for _ in 0..3 { assert jobs.try_send(VideoJob { ticket: 1, path: "C:/data/v.mp4" }).is_ok() }
         jobs.close()
         provide { playcaddy.winshim.PlatformHost.Mock(.Decodes { frame: .None, pixel_bytes: 0 }), LosesCard(told) } { serve_video(jobs, desk) }
         assert told.with({ t => t.clone() }) == ["made", "opened", "given back", "made", "opened", "opened", "given back"]
