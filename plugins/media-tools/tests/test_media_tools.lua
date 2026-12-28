@@ -1,199 +1,211 @@
--- Run after src/main.lua in the same chunk (no file access in the sandbox).
--- run_test(n) runs one test, so each gets a full step budget like a real call.
-local tests, passed, calls, store, media, denied, custom_reply, made = {}, 0
+-- Tests: cat src/main.lua tests/test_media_tools.lua | lua5.1 -
+-- ==== A stand-in for the app, with the shapes of docs/contracts/plugin-v1.md. The metadata plugins carry these
+-- ==== same lines. Every answer below is invented.
 
-function host_call(method, raw)
-    local p = decode(raw)
-    calls[method] = calls[method] or {}
-    table.insert(calls[method], p)
-    if denied and denied(method, p) then error('rejected') end
-    if custom_reply then
-        local override = custom_reply(method, p)
-        if override ~= nil then return override end
-    end
-    if method == 'kv.get' then return encode({value = store[p.key]}) end
-    if method == 'kv.set' then store[p.key] = p.value end
-    if method == 'games.query' then return '{"games":[{"id":7,"media":' .. media .. '}]}' end
-    if method == 'media.transform' then return made or encode({handle = 'h1', width = p.width, height = p.height}) end
-    return '{"ok":true}'
+local NOW_S = 1767225600 -- 1 January 2026
+local WRITES = { ['games.propose'] = true, ['media.import'] = true, ['kv.set'] = true, ['achievements.upsert'] = true,
+    ['media.transform'] = true, ['hltb.upsert'] = true, ['jobs.enqueue'] = true }
+local row, media, kv, web, keys, by_hand, asked, imported, written, said_line
+
+-- A game as `games.query` gives it, and what the app knows around it.
+local function library(game, pictures)
+    row, media, kv, web, keys, by_hand = game, pictures or {}, {}, {}, {}, {}
+    asked, imported, written, said_line = {}, {}, {}, nil
 end
 
-local function test(name, fn) tests[#tests + 1] = {name, fn} end
-
-function run_test(n)
-    if not tests[n] then return nil end
-    calls, store, denied, custom_reply, made = {}, {}, nil, nil, nil
-    media = [=[[{"id":1,"role":"cover","width":660,"height":930,"mime":"image/jpeg"},
-        {"id":2,"role":"background","width":1920,"height":1080,"mime":"image/png"},{"id":3,"role":"icon"},
-        {"id":4,"role":"logo"},{"id":5,"role":"background","width":2560,"height":1440},
-        {"id":6,"role":"background"},{"id":8,"role":"background"}]]=]
-    tests[n][2]()
-    assert(not calls['http.request'] and not calls['tool.run'] and not calls['launch.request'])
-    passed = passed + 1
-    print('ok - ' .. tests[n][1])
-    return passed
+-- The recorded answer to every address that starts so.
+local function on(start, body, status, extra)
+    web[#web + 1] = { start = start, body = body, status = status or 200, extra = extra }
 end
 
-local function act(action, extra)
-    local p = {action = 'media-tools.' .. action, game_id = 7}
-    for k, v in pairs(extra or {}) do p[k] = v end
-    return decode(action_invoke(encode(p)))
+local function copy(value)
+    return json_decode(json_encode(value))
 end
 
-local function run_last()
-    local queue = calls['jobs.enqueue']
-    return decode(job_run(encode(queue[#queue])))
-end
-
-test('a click checks the source and queues, the job converts and imports', function()
-    assert(decode(initialize('{}')).protocol == 1 and library_sync('{}') == 'null' and decode(shutdown('{}')).ok)
-    assert(act('optimize_cover').queued and not calls['media.transform'])
-    assert(calls['jobs.enqueue'][1].priority == 'background' and run_last().status == 'imported')
-    local convert, import = calls['media.transform'][1], calls['media.import'][1]
-    assert(convert.width == 600 and convert.height == 900 and convert.format == 'webp' and convert.quality == 85)
-    assert(import.handle == 'h1' and import.role == 'cover' and import.replace_policy == 'atomic_new_file')
-    assert(#convert.idempotency_key > 0 and convert.idempotency_key ~= import.idempotency_key)
-end)
-
-test('hero, icon and splash presets keep the original background', function()
-    for i, name in ipairs({'hero', 'icon', 'splash'}) do
-        assert(act('optimize_' .. name).ok and run_last().ok)
-        assert(calls['media.import'][i].role == name)
-    end
-    local list = calls['media.transform']
-    assert(list[1].width == 1920 and list[1].height == 620 and list[1].overlay_media_id == nil)
-    assert(list[2].format == 'png' and list[2].width == 256 and list[2].quality == nil)
-    assert(list[3].height == 1080 and list[3].overlay_media_id == 4)
-end)
-
-test('reject wrong shapes, tiny, unsupported and missing sources before queueing', function()
-    local cases = {{'"width":460,"height":215', 'aspect_mismatch'}, {'"width":200,"height":300', 'too_small'},
-        {'"width":0,"height":900', 'invalid_dimensions'}, {'"width":600', 'invalid_dimensions'},
-        {'"mime":"image/svg+xml"', 'unsupported_format'}}
-    for _, case in ipairs(cases) do
-        media = '[{"id":1,"role":"cover",' .. case[1] .. '}]'
-        assert(act('optimize_cover').error == case[2], case[2])
-    end
-    assert(act('optimize_icon').error == 'missing_source' and act('optimize_x').error == 'unknown_preset')
-    assert(not calls['jobs.enqueue'])
-end)
-
-test('an exact match is left alone', function()
-    media = '[{"id":1,"role":"cover","width":600,"height":900,"mime":"image/webp"}]'
-    act('optimize_cover')
-    assert(run_last().status == 'already_optimal' and not calls['media.transform'])
-end)
-
-test('unconfirmed, 404, null or failed conversions/writes never succeed', function()
-    act('optimize_cover')
-    made = '{"handle":"h1","width":600,"height":899}'
-    assert(run_last().error == 'unverified_result')
-    made = '{"handle":""}'
-    assert(run_last().error == 'transform_failed' and not calls['media.import'])
-    made = '{"handle":"h1","width":600,"height":900,"success":false}'
-    assert(run_last().error == 'transform_failed' and not calls['media.import'])
-    made = '{"handle":"h1","width":600,"height":900,"stored":false}'
-    assert(run_last().error == 'transform_failed' and not calls['media.import'])
-    made, denied = nil, function(method) return method == 'media.import' end
-    assert(run_last().error == 'import_failed')
-    denied = nil
-    for _, bad_reply in ipairs({'{"status_code":404}', 'null', '{"id":false}',
-        '{"id":0,"accepted":false,"imported":false}', '{"ok":true,"imported":false}',
-        '{"game_id":7}', '{"game_id":7,"success":false}', '{"ok":true,"stored":false}'}) do
-        custom_reply = function(method)
-            if method == 'media.import' then return bad_reply end
+-- What the app does with a proposal in `metadata`: names are added, texts replaced, his own fields kept.
+local function apply(fields)
+    for name, value in pairs(fields) do
+        if by_hand[name] then
+            written.refused = name
+        elseif type(value) == 'table' then
+            local list, known = row[name] or json_array(), {}
+            for _, item in ipairs(list) do
+                known[type(item) == 'table' and item.url or item:lower()] = true
+            end
+            for _, item in ipairs(value) do
+                if not known[type(item) == 'table' and item.url or item:lower()] then
+                    list[#list + 1] = item
+                end
+            end
+            row[name] = list
+        else
+            row[name] = value
         end
-        assert(run_last().error == 'import_failed', bad_reply)
     end
-    custom_reply = function(method)
-        if method == 'kv.set' then return '{"ok":true,"stored":false}' end
-    end
-    assert(act('configure', {format = 'png'}).error == 'state_failed')
-    custom_reply = function(method, p)
-        if method == 'kv.set' then store[p.key] = p.value return '{"stored":true}' end
-    end
-    assert(act('configure', {format = 'png'}).ok)
-end)
-
-test('format settings are validated and every change is a new write', function()
-    assert(act('configure', {format = 'png'}).ok and act('configure', {format = 'webp', quality = 70}).ok)
-    assert(act('configure', {format = 'png', quality = 70}).ok)
-    local writes = calls['kv.set']
-    assert(writes[1].idempotency_key ~= writes[3].idempotency_key)
-    assert(act('configure', {format = 'bmp'}).error == 'invalid_setting' and act('configure', {quality = 101}).error)
-    act('optimize_cover')
-    run_last()
-    assert(calls['media.transform'][1].format == 'png' and calls['media.transform'][1].quality == nil)
-end)
-
-test('shuffle shows every background once per cycle', function()
-    assert(act('set_rotation', {media_ids = {2, 5, 6, 8}, order = 'shuffle'}).images == 4)
-    local shown = {}
-    for _ = 1, 4 do
-        assert(decode(metadata_resolve('{"event":"game.played","game_id":7}')).queued)
-        shown[run_last().media_id] = true
-    end
-    assert(shown[2] and shown[5] and shown[6] and shown[8])
-    local list = calls['media.import']
-    assert(list[1].role == 'background' and list[1].idempotency_key ~= list[2].idempotency_key)
-end)
-
-test('a repeated rotation job does not skip an image', function()
-    act('set_rotation', {media_ids = {2, 5}, trigger = 'manual'})
-    assert(metadata_resolve('{"event":"game.played","game_id":7}') == 'null')
-    assert(act('rotate').queued and run_last().media_id == 2)
-    assert(run_last().status == 'superseded' and #calls['media.import'] == 1)
-end)
-
-test('rotation passes over a deleted or refused image and fails when all are gone', function()
-    act('set_rotation', {media_ids = {2, 5}})
-    act('rotate')
-    denied = function(method, p) return method == 'media.import' and p.media_id == 2 end
-    assert(run_last().media_id == 5)
-    denied = function(method) return method == 'media.import' end
-    act('rotate')
-    assert(run_last().error == 'import_failed')
-end)
-
-test('playlists enforce artwork-only entries and re-verify eligibility on rotate', function()
-    media = [=[[{"id":2,"role":"background","width":1920,"height":1080,"mime":"image/png"},
-        {"id":5,"role":"screenshot","width":1920,"height":1080,"mime":"image/webp"},
-        {"id":6,"mime":"image/jpeg","width":1920,"height":1080},
-        {"id":9,"role":"trailer"},
-        {"id":10,"role":"soundtrack"},
-        {"id":11,"role":"background","mime":"application/octet-stream"},
-        {"id":12,"role":"other"}]]=]
-    -- Reject trailer, soundtrack, unknown MIME, and unknown role without image MIME!
-    for _, bad_id in ipairs({9, 10, 11, 12}) do
-        assert(act('set_rotation', {media_ids = {2, bad_id}}).error == 'invalid_playlist', 'bad id ' .. bad_id)
-    end
-    -- Accept eligible artwork role and positively verified image MIME!
-    assert(act('set_rotation', {media_ids = {2, 5, 6}}).images == 3)
-    -- Now mutate Core media so id=2 becomes a trailer before rotate executes!
-    media = [=[[{"id":2,"role":"trailer","mime":"video/mp4"},
-        {"id":5,"role":"screenshot","width":1920,"height":1080,"mime":"image/webp"},
-        {"id":6,"mime":"image/jpeg","width":1920,"height":1080}]]=]
-    assert(act('rotate').queued)
-    local res = run_last()
-    assert(res.ok and res.media_id == 5 and res.skipped == 1)
-    assert(#calls['media.import'] == 1 and calls['media.import'][1].media_id == 5)
-end)
-
-test('playlists only accept distinct usable images of the game', function()
-    for _, ids in ipairs({{2}, {2, 2}, {2, 99}, {2, 'x'}}) do
-        assert(act('set_rotation', {media_ids = ids}).error == 'invalid_playlist')
-    end
-    assert(act('set_rotation', {media_ids = {2, 5}, order = 'random'}).error == 'invalid_rule')
-    assert(act('rotate').error == 'no_rotation' and metadata_resolve('{"game_id":7}') == 'null')
-    act('set_rotation', {media_ids = {2, 5}})
-    assert(#decode(ui_resolve('{"slot":"game.context_actions","game_id":7}')).payload.actions == 5)
-    act('set_rotation', {clear = true})
-    assert(#decode(ui_resolve('{"slot":"game.context_actions","game_id":7}')).payload.actions == 4)
-    assert(decode(ui_resolve('{"slot":"settings.media-tools"}')).payload.rows[1].value == 'WebP, quality 85')
-end)
-
--- Plain Lua has io and no step budget, so it can run the whole suite at once.
-if io then
-    for n in ipairs(tests) do run_test(n) end
-    print('media-tools: ' .. passed .. ' passed')
 end
+
+local METHODS = {
+    ['games.query'] = function(p)
+        local found = copy(row)
+        for _, name in ipairs(p.fields or {}) do
+            if name == 'media' then
+                found = { id = row.id, media = json_array(copy(media)) }
+            end
+        end
+        return { games = json_array(p.game_id == row.id and { found } or {}), has_more = false, total = 1 }
+    end,
+    ['games.propose'] = function(p)
+        assert(p.game_id == row.id and type(p.metadata) == 'table', 'a proposal needs game_id and metadata')
+        apply(p.metadata)
+        return { ok = true, accepted = true, game_id = row.id }
+    end,
+    ['media.import'] = function(p)
+        assert(({ cover = 1, background = 1, logo = 1, icon = 1, trailer = 1 })[p.role], 'unknown role')
+        assert(tostring(p.url):find('^https://[%w%.%-]+/[^/]'), 'a picture needs its address')
+        imported[p.role] = p.url
+        media[#media + 1] = { id = #media + 1, role = p.role }
+        return { ok = true, accepted = true, imported = true, media_id = #media }
+    end,
+    ['achievements.upsert'] = function(p)
+        written.achievements = p
+        return { ok = true, accepted = true }
+    end,
+    ['kv.get'] = function(p)
+        return { value = kv[p.key] }
+    end,
+    ['kv.set'] = function(p)
+        kv[p.key] = p.value
+        return { ok = true, accepted = true, stored = true }
+    end,
+    ['jobs.progress'] = function(p)
+        said_line = p.status
+        return { ok = true, accepted = true }
+    end,
+    ['auth.request'] = function(p)
+        assert(p.interactive == false, 'nothing may open a window')
+        if keys[p.provider] then
+            return { ok = true, handle = 'handle-' .. p.provider }
+        end
+        return { ok = false, missing = true }
+    end,
+    ['http.request'] = function(p)
+        assert(p.url:find('^https://[%w%.%-]+/[%w%p]*$') and not p.url:find('[#\\]'), 'the app refuses this address: ' .. p.url)
+        assert(not p.url:find('key=', 1, true) and not p.headers, 'a plugin never sends a key itself')
+        assert((p.method or 'GET') == 'GET' or p.method == 'POST' and #p.body <= 8192, 'only GET or a short POST')
+        assert(p.timeout_ms <= 10000 and p.max_response_bytes <= 900000, 'over the app\'s limits')
+        asked[#asked + 1] = p
+        for _, reply in ipairs(web) do
+            if p.url:sub(1, #reply.start) == reply.start then
+                local out = { status_code = reply.status, body = reply.body }
+                for name, value in pairs(reply.extra or {}) do
+                    out[name] = value
+                end
+                return out
+            end
+        end
+        error('the server did not answer')
+    end,
+}
+
+function host_call(method, params)
+    assert(not params:find('[\r\n]'), 'one line')
+    local p = assert(json_decode(params))
+    assert(not WRITES[method] or type(p.idempotency_key) == 'string' and #p.idempotency_key <= 512, 'a write needs its key')
+    return json_encode((METHODS[method] or error('not supported: ' .. method))(p))
+end
+
+-- He presses an action on the game's page.
+local function press(action)
+    return json_decode(action_invoke(json_encode({
+        job_id = 7, request_id = 'r7', kind = 'action.invoke', now_s = NOW_S, generated_at = '2026-01-01T00:00:00Z',
+        action_id = action, game_id = row.id, game = copy(row),
+    })))
+end
+
+-- A job that the plugin queued: only its own kind and payload.
+local function queued(kind)
+    return json_decode(job_run(json_encode({
+        job_id = 8, request_id = 'r8', kind = kind, now_s = NOW_S, generated_at = '2026-01-01T00:00:00Z',
+        game_id = row.id, payload = { game_id = row.id },
+    })))
+end
+
+local function view(slot)
+    return json_decode(ui_resolve(json_encode({ slot = slot, now_s = NOW_S, game_id = row.id, game = copy(row) })))
+end
+
+local function same(got, wanted, what)
+    got = type(got) == 'table' and json_encode(got) or tostring(got)
+    wanted = type(wanted) == 'table' and json_encode(wanted) or tostring(wanted)
+    if got ~= wanted then
+        error((what or 'different') .. ': expected ' .. wanted .. ', got ' .. got, 2)
+    end
+end
+
+local function fails(result, sentence)
+    same(result.ok, false, 'it had to fail')
+    same(result.error, sentence)
+end
+
+local failures = {}
+local function test(name, body)
+    local ok, err = pcall(body)
+    if not ok then
+        failures[#failures + 1] = name .. ': ' .. tostring(err)
+    end
+end
+
+-- A provider that is busy is left alone until the time it asked for.
+local function test_pause(action, prepare, service)
+    test('waits when the provider asks for it', function()
+        prepare()
+        web = {}
+        on('https://', 'busy', 429, { retry_after_ms = 600000 })
+        fails(press(action), service .. ' ha pedido una pausa; prueba dentro de 10 minutos')
+        local before = #asked
+        fails(press(action), service .. ' ha pedido una pausa; prueba dentro de 10 minutos')
+        same(#asked, before, 'no request while it waits')
+    end)
+end
+
+local function test_silence(action, prepare, service)
+    test('says that there is no answer', function()
+        prepare()
+        web = {}
+        fails(press(action), 'no se ha podido hablar con ' .. service .. '; prueba más tarde')
+    end)
+end
+
+local function test_key(action, prepare, service)
+    test('asks for the key it needs', function()
+        prepare()
+        keys = {}
+        fails(press(action), 'falta la clave de ' .. service .. '; se pone en los ajustes de este complemento')
+        same(#asked, 0, 'no request without a key')
+    end)
+    test('says that the key was refused', function()
+        prepare()
+        web = {}
+        on('https://', '{}', 401)
+        fails(press(action), service .. ' no ha aceptado la clave que hay en los ajustes')
+    end)
+end
+
+local function finish_tests()
+    if #failures > 0 then
+        error(#failures .. ' failed\n' .. table.concat(failures, '\n'), 0)
+    end
+end
+
+-- ==== End of the shared lines
+
+test('says what the app cannot do yet, and offers no button', function()
+    library({ id = 7, name = 'Moonlit Harbor 2' }, { { id = 3, role = 'cover', storage = 'file', origin = 'playnite', mime = 'image/jpeg' } })
+    fails(press('media-tools.optimize_cover'), 'PlayCaddy todavía no sabe cambiar el tamaño de las imágenes')
+    fails(press('media-tools.optimize_icon'), 'este juego no tiene icono')
+    fails(press('media-tools.rotate'), 'esa tarea ya no existe')
+    same(view('game.context_actions'), nil)
+    same(#media, 1)
+end)
+
+finish_tests()

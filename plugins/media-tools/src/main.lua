@@ -1,548 +1,611 @@
-local PLUGIN = 'media-tools'
+-- Pictures of a game in the exact size of each place. It needs the app to convert them (`media.transform`), which
+-- it cannot do yet: until then an action says so, and no button is offered.
+local SERVICE = 'Imágenes'
 
--- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local MAX_JSON = 65536
-local null = {}
-local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+-- ==== Shared lines: the metadata plugins carry these same ones, because no plugin may
+-- ==== read another's files. Change them in all of them, or in none.
 
-local function utf8(n)
-    local function tail(x) return 128 + math.floor(x) % 64 end
-    if n < 128 then return string.char(n) end
-    if n < 2048 then return string.char(192 + math.floor(n / 64), tail(n)) end
-    if n < 65536 then return string.char(224 + math.floor(n / 4096), tail(n / 64), tail(n)) end
-    return string.char(240 + math.floor(n / 262144), tail(n / 4096), tail(n / 64), tail(n))
+local find, match, sub, byte, char = string.find, string.match, string.sub, string.byte, string.char
+local floor, concat = math.floor, table.concat
+
+-- Lua 5.1 has no array type: decoded arrays carry a marker, so [] stays an array.
+local JSON_NULL, ARRAY = {}, {}
+
+local function json_array(items)
+    return setmetatable(items or {}, ARRAY)
 end
 
-local function simple_escape(c) return assert(escapes[c]) end
+local function is_json_array(value)
+    return getmetatable(value) == ARRAY
+end
 
--- Decode one value starting at `pos`; return it with the position after it.
--- The VM charges about 9 steps per byte for a set like ["\\%c] but 1 for a plain
--- find. `mark` remembers the next backslash, so no byte is searched for it twice.
-local function decode_at(s, pos, mark)
-    local find, sub = string.find, string.sub
-    mark = mark or {slash = 0}
-    local function peek()
-        local c = sub(s, pos, pos)
-        if c > ' ' then return c end
-        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
-        return sub(s, pos, pos)
+local function utf8(code)
+    if code < 128 then
+        return char(code)
+    elseif code < 2048 then
+        return char(192 + floor(code / 64), 128 + code % 64)
+    elseif code < 65536 then
+        return char(224 + floor(code / 4096), 128 + floor(code / 64) % 64, 128 + code % 64)
     end
-    local function hex()
-        local h = s:match('^%x%x%x%x', pos)
-        pos = pos + 4
-        return tonumber(assert(h), 16)
+    return char(240 + floor(code / 262144), 128 + floor(code / 4096) % 64,
+        128 + floor(code / 64) % 64, 128 + code % 64)
+end
+
+local UNESCAPE = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+setmetatable(UNESCAPE, { __index = function() error('bad escape') end })
+
+-- Undo one level of JSON string escaping.
+local function unescape(raw)
+    local slash = find(raw, '\\', 1, true)
+    if not slash then
+        return raw
     end
-    local function unicode()
-        local n = hex()
-        if n >= 55296 and n <= 56319 then
-            assert(sub(s, pos, pos + 1) == '\\u')
-            pos = pos + 2
-            local low = hex()
-            assert(low >= 56320 and low <= 57343)
-            n = 65536 + (n - 55296) * 1024 + low - 56320
-        end
-        assert(n < 55296 or n > 57343)
-        return utf8(n)
+    if not find(raw, '\\u', slash, true) then
+        return (raw:gsub('\\(.)', UNESCAPE))
     end
-    -- A quote ends the string unless an odd run of backslashes precedes it.
-    local function closing_quote(from)
-        local quote = from - 1
-        while true do
-            quote = assert(find(s, '"', quote + 1, true))
-            local first = quote
-            while first > from and sub(s, first - 1, first - 1) == '\\' do first = first - 1 end
-            if (quote - first) % 2 == 0 then return quote end
-        end
-    end
-    local function quoted()
-        local start = pos + 1
-        if mark.slash < start then mark.slash = find(s, '\\', start, true) or math.huge end
-        local stop = find(s, '"', start, true)
-        if stop and stop < mark.slash then
-            pos = stop + 1
-            return sub(s, start, stop - 1)
-        end
-        stop = closing_quote(start)
-        local text = sub(s, start, stop - 1)
-        if not find(text, '\\u', 1, true) then
-            pos = stop + 1
-            return (text:gsub('\\(.)', simple_escape))
-        end
-        local parts = {}
-        pos = start
-        while true do
-            local slash = find(s, '\\', pos, true)
-            if not slash or slash > stop then break end
-            parts[#parts + 1] = sub(s, pos, slash - 1)
-            local escape = sub(s, slash + 1, slash + 1)
-            pos = slash + 2
-            parts[#parts + 1] = escapes[escape] or (assert(escape == 'u') and unicode())
-        end
-        parts[#parts + 1] = sub(s, pos, stop - 1)
-        pos = stop + 1
-        return table.concat(parts)
-    end
-    local function value(depth)
-        assert(depth <= 16)
-        local c = peek()
-        if c == '"' then return quoted() end
-        if c == '{' or c == '[' then
-            local result, close = {}, c == '{' and '}' or ']'
-            pos = pos + 1
-            if peek() ~= close then
-                local seen = c == '{' and {}
-                while true do
-                    if seen then
-                        assert(peek() == '"')
-                        local key = quoted()
-                        assert(not seen[key] and peek() == ':')
-                        seen[key] = true
-                        pos = pos + 1
-                        local v = value(depth + 1)
-                        if v ~= null then result[key] = v end
-                    else
-                        -- Keep null array slots so ipairs reaches later elements.
-                        result[#result + 1] = value(depth + 1)
-                    end
-                    if peek() == close then break end
-                    assert(peek() == ',')
-                    pos = pos + 1
+    local parts, from = {}, 1
+    while slash do
+        parts[#parts + 1] = sub(raw, from, slash - 1)
+        local kind = sub(raw, slash + 1, slash + 1)
+        from = slash + 2
+        if kind == 'u' then
+            local code = tonumber(assert(raw:match('^%x%x%x%x', from), 'bad unicode escape'), 16)
+            from = from + 4
+            if code >= 55296 and code <= 57343 then
+                local low = tonumber(raw:match('^\\u([dD][c-fC-F]%x%x)', from) or '0', 16)
+                if code < 56320 and low > 0 then
+                    code = 65536 + (code - 55296) * 1024 + low - 56320
+                    from = from + 6
+                else
+                    code = 65533
                 end
             end
-            pos = pos + 1
-            return result
+            parts[#parts + 1] = utf8(code)
+        else
+            parts[#parts + 1] = UNESCAPE[kind]
         end
-        local token = assert(s:match('^[%w%.%+%-]+', pos))
-        pos = pos + #token
-        if token == 'null' then return null end
-        if token == 'true' then return true end
-        if token == 'false' then return false end
-        if #token < 16 and token:find('^[1-9]%d*$') then return tonumber(token) end
-        local mantissa = token:gsub('[eE][+-]?%d+$', '')
-        assert(not mantissa:match('^%-?0%d'))
-        assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
-        local number = assert(tonumber(token))
-        assert(math.abs(number) < math.huge)
-        return number
+        slash = find(raw, '\\', from, true)
     end
-    return value(0), pos
+    parts[#parts + 1] = sub(raw, from)
+    return concat(parts)
 end
 
-local function decode(s)
-    assert(type(s) == 'string' and #s <= MAX_JSON)
-    local result, pos = decode_at(s, 1)
-    assert(not s:find('[^ \r\n\t]', pos))
-    return result
-end
+local LITERALS = { [116] = { 'true', true }, [102] = { 'false', false }, [110] = { 'null', JSON_NULL } }
 
--- Only encode locally built objects with literal keys, nonempty lists, strings,
--- booleans and integers.
-local function encode(v)
-    local kind = type(v)
-    if kind == 'string' then
-        -- Without control characters %q escapes exactly what JSON needs, almost for free.
-        if not v:find('%c') then return string.format('%q', v) end
-        return '"' .. v:gsub('["\\%c]', function(c)
-            return string.format('\\u%04x', c:byte())
-        end) .. '"'
-    end
-    if kind == 'number' then return string.format('%.0f', v) end
-    if kind == 'boolean' then return tostring(v) end
-    if v == null or v == nil then return 'null' end
-    local out = {}
-    if #v > 0 then
-        for i, item in ipairs(v) do out[i] = encode(item) end
-        return '[' .. table.concat(out, ',') .. ']'
-    end
-    for k, item in pairs(v) do out[#out + 1] = '"' .. k .. '":' .. encode(item) end
-    return '{' .. table.concat(out, ',') .. '}'
-end
+-- Parse one JSON value of `s` at `pos` in a single forward pass; return it and
+-- the position after it. `embedded` reads JSON that is itself inside a JSON
+-- string (a broker HTTP body): a quote is \" and a newline between tokens is \n,
+-- so a large body needs no separate unescape pass. With `keep`, members under
+-- other names are skipped, never copied. With `body_keep`, a string member
+-- "body" of the outer object is itself parsed as embedded JSON.
+local function parse(s, pos, embedded, keep, body_keep)
+    local quote = embedded and 92 or 34
+    local width = embedded and 2 or 1
+    -- Sibling objects repeat their member names, so remember which member text
+    -- followed which (the depth stands for an object's start) and try that first:
+    -- comparing it is cheaper than parsing it.
+    local follows, names = {}, {}
+    local value
 
-local function positive_id(v)
-    return (type(v) == 'number' and v > 0 and v <= 9007199254740991 and v == math.floor(v))
-        or (type(v) == 'string' and #v > 0)
-end
-
-local function write_ok(method, res)
-    if res == true then return true end
-    if type(res) ~= 'table' or res == null or #res > 0 then return false end
-    if res.error ~= nil or res.ok == false or res.success == false or res.accepted == false
-        or res.imported == false or res.saved == false or res.stored == false or res.queued == false then
-        return false
-    end
-    if res.status_code ~= nil and (type(res.status_code) ~= 'number' or res.status_code < 200 or res.status_code >= 300) then
-        return false
-    end
-    if type(res.status) == 'number' and (res.status < 200 or res.status >= 300) then
-        return false
-    end
-    if res.status_code ~= nil or type(res.status) == 'number' then return true end
-    if res.ok == true or res.success == true then return true end
-    if method == 'media.import' then
-        return res.imported == true or res.accepted == true or positive_id(res.media_id) or positive_id(res.id) or positive_id(res.handle)
-    elseif method == 'media.transform' then
-        return positive_id(res.handle)
-    elseif method == 'jobs.enqueue' then
-        return res.queued == true or res.accepted == true or positive_id(res.job_id) or positive_id(res.id)
-    elseif method == 'kv.set' then
-        return res.stored == true or res.saved == true
-    end
-    return false
-end
-
-local function rpc(method, args)
-    local ok, raw = pcall(host_call, method, encode(args))
-    if not ok or type(raw) ~= 'string' then return nil end
-    local parsed, result = pcall(decode, raw)
-    if not parsed or type(result) ~= 'table' or result == null or #result > 0 then return nil end
-    if result.error ~= nil or result.ok == false then return nil end
-    if result.status_code ~= nil and (type(result.status_code) ~= 'number' or result.status_code < 200 or result.status_code >= 300) then
-        return nil
-    end
-    if type(result.status) == 'number' and (result.status < 200 or result.status >= 300) then
-        return nil
-    end
-    return result
-end
-
-local function rpc_write(method, args)
-    local ok, raw = pcall(host_call, method, encode(args))
-    if not ok or type(raw) ~= 'string' then return nil end
-    local parsed, result = pcall(decode, raw)
-    if not parsed or not write_ok(method, result) then return nil end
-    return result
-end
-
-local function valid_id(id)
-    return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
-end
-
-local function failure(reason)
-    return encode({ok = false, error = reason})
-end
-
--- Length prefixes keep ("a:b", "c") and ("a", "b:c") from sharing a key.
-local function operation(...)
-    local parts = {...}
-    for i, part in ipairs(parts) do
-        local text = type(part) == 'string' and part or encode(part)
-        parts[i] = #text .. ':' .. text
-    end
-    return PLUGIN .. '/' .. table.concat(parts, '/')
-end
-
--- Returns {} for an unset key and nil when the store cannot be read.
-local function load(key)
-    local reply = rpc('kv.get', {key = key})
-    if type(reply) ~= 'table' then return nil end
-    return type(reply.value) == 'table' and reply.value or {}
-end
-
--- `previous` is the value just loaded. Its revision makes every write a new
--- operation, so changing a setting from A to B and back to A is never dropped.
-local function save(key, value, previous)
-    value.rev = (previous.rev or 0) + 1
-    return rpc_write('kv.set', {key = key, value = value, idempotency_key = operation('kv', key, value.rev)})
-end
-
-local function game_id(p)
-    if p.game and type(p.game) ~= 'table' then return nil end
-    local nested = p.game and p.game.id
-    if nested and p.game_id and nested ~= p.game_id then return nil end
-    local id = p.game_id or nested
-    if valid_id(id) then return id end
-end
-
--- A queued job may arrive with its body nested under `payload`.
-local function job_body(raw)
-    local p = decode(raw)
-    local body = p.payload or p
-    assert(type(body) == 'table')
-    return body, p.job_id, p.kind
-end
-
-local function progress(job, id, percent, status)
-    if job == nil then return end
-    rpc('jobs.progress', {job_id = job, game_id = id, percent = percent, current = percent, total = 100, status = status})
-end
-
-function initialize() return '{"protocol":1}' end
-function shutdown() return '{"ok":true}' end
-function library_sync() return 'null' end
-
--- `from` lists the stored roles that can feed a preset, best first.
-local presets = {
-    cover = {role = 'cover', width = 600, height = 900, from = {'cover'}, label = 'Optimize cover (600×900)'},
-    hero = {role = 'hero', width = 1920, height = 620, from = {'background', 'hero'}, label = 'Create hero (1920×620)'},
-    icon = {role = 'icon', width = 256, height = 256, from = {'icon'}, format = 'png', label = 'Optimize icon (256×256)'},
-    splash = {role = 'splash', width = 1920, height = 1080, from = {'background', 'hero'}, overlay = 'logo',
-        label = 'Prepare splash frame (1920×1080)'}}
-local order = {'cover', 'hero', 'icon', 'splash'}
-local mimes = {webp = 'image/webp', png = 'image/png'}
-local readable = {['image/webp'] = true, ['image/png'] = true, ['image/jpeg'] = true, ['image/bmp'] = true}
-local artwork_roles = {background = true, cover = true, hero = true, screenshot = true, logo = true, icon = true}
-local non_artwork_roles = {trailer = true, microtrailer = true, soundtrack = true, video = true, audio = true}
-local rotation_mimes = {['image/png'] = true, ['image/jpeg'] = true, ['image/webp'] = true}
-local MAX_ROTATION = 50
-
-local function dimension(n) return valid_id(n) and n <= 16384 end
-
--- Compare with whole numbers. Fitting crops the longer side: refuse to lose more
--- than half of the picture or to enlarge it more than twice.
-local function check_source(media, preset)
-    if media.mime and not readable[media.mime] then return 'unsupported_format' end
-    if media.width == nil and media.height == nil then return nil end
-    if not dimension(media.width) or not dimension(media.height) then return 'invalid_dimensions' end
-    local across, down = media.width * preset.height, media.height * preset.width
-    if math.min(across, down) * 2 < math.max(across, down) then return 'aspect_mismatch' end
-    if media.width * 2 < preset.width or media.height * 2 < preset.height then return 'too_small' end
-end
-
--- Rotation entries must be artwork (known artwork role OR positively verified
--- image MIME), never videos/audio/unknown MIME, and suitable for 1920x1080.
-local function rotation_eligible(media)
-    if type(media) ~= 'table' or not valid_id(media.id) then return false end
-    if media.role ~= nil and non_artwork_roles[media.role] then return false end
-    if media.mime ~= nil and not rotation_mimes[media.mime] then return false end
-    if not artwork_roles[media.role] and not rotation_mimes[media.mime] then return false end
-    return check_source(media, presets.splash) == nil
-end
-
--- The game's stored media, always read back from Core: a click or a queued job
--- carries ids, not trusted dimensions or ownership.
-local function library_media(id)
-    local reply = rpc('games.query', {game_id = id, include_media = true, include_hidden = true,
-        hide_secondary_duplicates = false})
-    if type(reply) ~= 'table' or type(reply.games) ~= 'table' then return nil end
-    for _, game in ipairs(reply.games) do
-        if type(game) == 'table' and game.id == id then
-            local list = {}
-            for _, media in ipairs(type(game.media) == 'table' and game.media or {}) do
-                if type(media) == 'table' and valid_id(media.id) then list[#list + 1] = media end
+    -- Next token: its position and first byte.
+    local function token(p)
+        while true do
+            local b = byte(s, p) or 0
+            if b == 92 and embedded then
+                local escape = byte(s, p + 1)
+                if escape == 34 then
+                    return p, b
+                end
+                assert(escape == 110 or escape == 114 or escape == 116, 'unexpected escape')
+                p = p + 2
+            elseif b > 32 or b == 0 then
+                return p, b
+            else
+                p = assert(match(s, '^%s+()', p), 'control character')
             end
-            return list
         end
     end
-end
 
-local function pick(list, roles, wanted)
-    for _, role in ipairs(roles) do
-        for _, media in ipairs(list) do
-            if media.role == role and (wanted == nil or media.id == wanted) then return media end
+    -- Read or skip the string whose opening quote is at `p`.
+    local function text(p, wanted)
+        local from = p + width
+        local stop = find(s, '"', from, true)
+        while byte(s, stop - width) == 92 do
+            -- The quote is escaped unless the backslashes before it pair up.
+            if byte(s, stop - 2 * width) == 92 then
+                local slash = stop - width
+                while slash > from and byte(s, slash - 1) == 92 do
+                    slash = slash - 1
+                end
+                if (stop - slash) % (2 * width) == width - 1 then
+                    break
+                end
+            end
+            stop = find(s, '"', stop + 1, true)
+        end
+        assert(not embedded or byte(s, stop - 1) == 92, 'unterminated string')
+        if not wanted then
+            return nil, stop + 1
+        end
+        local raw = sub(s, from, stop - width)
+        if embedded then
+            raw = unescape(raw)
+        end
+        return unescape(raw), stop + 1
+    end
+
+    local function object(p, depth)
+        local result, last = {}, depth
+        while true do
+            local lead = follows[last]
+            local after = p + (lead and #lead or 0)
+            local key, nested
+            if lead and sub(s, p, after - 1) == lead then
+                key, p = names[lead], after
+            else
+                local from, b = p, nil
+                p, b = token(p)
+                if b == 125 then
+                    return result, p + 1
+                end
+                if last ~= depth then
+                    assert(b == 44, 'expected a comma')
+                    p, b = token(p + 1)
+                end
+                assert(b == quote, 'expected a member name')
+                key, p = text(p, true)
+                p, b = token(p)
+                assert(b == 58, 'expected a colon')
+                p = match(s, '^ *()', p + 1)
+                lead = sub(s, from, p - 1)
+                nested = body_keep and depth == 1 and key == 'body' and byte(s, p) == 34
+                key = (not keep or keep[key]) and key
+                follows[last], names[lead] = lead, key
+            end
+            last = lead
+
+            -- Most members are short; one pattern reads or skips them.
+            local digits, stop
+            if key then
+                digits, stop = match(s, '^(%d+)()[,}]', p)
+            else
+                stop = match(s, '^%w+()[,}]', p) or match(s, '^%[[%w,]*%]()', p)
+            end
+            if stop then
+                if key then
+                    result[key] = tonumber(digits)
+                end
+                p = stop
+            else
+                local member
+                member, p = value(p, key, depth, nested)
+                if key and member ~= JSON_NULL then
+                    result[key] = member
+                end
+            end
         end
     end
-end
 
-local function settings()
-    local value = load('settings')
-    if not value then return nil end
-    return {format = mimes[value.format] and value.format or 'webp', quality = value.quality or 85, rev = value.rev}
-end
-
-local function enqueue(kind, payload, ...)
-    if not rpc_write('jobs.enqueue', {kind = kind, priority = 'background', payload = payload,
-        idempotency_key = operation(kind, payload.game_id, ...)}) then return failure('enqueue_failed') end
-    return encode({ok = true, queued = true})
-end
-
-local function schedule(p, name)
-    local id, preset = game_id(p), presets[name]
-    if not id then return failure('invalid_game') end
-    if not preset then return failure('unknown_preset') end
-    local list = library_media(id)
-    if not list then return failure('query_failed') end
-    local media = pick(list, preset.from, p.media_id)
-    if not media then return failure('missing_source') end
-    local problem = check_source(media, preset)
-    if problem then return failure(problem) end
-    return enqueue('media-tools.optimize', {game_id = id, preset = name, media_id = media.id}, name, media.id)
-end
-
-local function import(id, role, fields, ...)
-    fields.game_id, fields.role, fields.source = id, role, PLUGIN
-    fields.replace_policy = 'atomic_new_file'
-    fields.idempotency_key = operation('import', id, role, ...)
-    return rpc_write('media.import', fields)
-end
-
-local function optimize(p, job)
-    local id, preset = game_id(p), presets[p.preset]
-    if not id then return failure('invalid_game') end
-    if not preset then return failure('unknown_preset') end
-    local function finish(reason)
-        progress(job, id, 100, reason)
-        return failure(reason)
-    end
-    local list, config = library_media(id), settings()
-    if not list then return finish('query_failed') end
-    if not config then return finish('state_failed') end
-    local media = pick(list, preset.from, p.media_id)
-    if not media then return finish('missing_source') end
-    local problem = check_source(media, preset)
-    if problem then return finish(problem) end
-    local format = preset.format or config.format
-    local overlay = preset.overlay and pick(list, {preset.overlay})
-    if media.role == preset.role and media.width == preset.width and media.height == preset.height
-        and media.mime == mimes[format] then
-        progress(job, id, 100, 'already_optimal')
-        return encode({ok = true, status = 'already_optimal'})
-    end
-    progress(job, id, 0, 'converting')
-    local quality = format == 'webp' and config.quality or nil
-    local made = rpc_write('media.transform', {game_id = id, media_id = media.id, fit = 'cover', width = preset.width,
-        height = preset.height, format = format, quality = quality, overlay_media_id = overlay and overlay.id,
-        idempotency_key = operation('transform', id, p.preset, media.id, media.size_bytes or '', format,
-            quality or '', overlay and overlay.id or '')})
-    if type(made) ~= 'table' or type(made.handle) ~= 'string' or made.handle == '' then return finish('transform_failed') end
-    -- Never replace artwork with a result Core cannot confirm.
-    if made.width ~= preset.width or made.height ~= preset.height then return finish('unverified_result') end
-    if not import(id, preset.role, {handle = made.handle, mime = mimes[format], width = made.width,
-        height = made.height}, made.handle) then return finish('import_failed') end
-    progress(job, id, 100, 'imported')
-    return encode({ok = true, status = 'imported', role = preset.role})
-end
-
-local function rotation_key(id) return 'rotation:' .. encode(id) end
-
-local function common_factor(a, b)
-    while b > 0 do a, b = b, a % b end
-    return a
-end
-
--- A step that shares no factor with the length visits every image once per cycle.
-local function stride(rule)
-    local count = #rule.media_ids
-    if rule.order ~= 'shuffle' or count < 4 then return 1 end
-    local step = math.floor(count * 0.62)
-    while common_factor(step, count) ~= 1 do step = step + 1 end
-    return step
-end
-
-local function set_rotation(p)
-    local id = game_id(p)
-    if not id then return failure('invalid_game') end
-    local previous = load(rotation_key(id))
-    if not previous then return failure('state_failed') end
-    if p.clear == true then
-        if not save(rotation_key(id), {}, previous) then return failure('state_failed') end
-        return '{"ok":true,"images":0}'
-    end
-    local rule = {media_ids = p.media_ids, order = p.order or 'sequential', trigger = p.trigger or 'played', cursor = 0}
-    if (rule.order ~= 'sequential' and rule.order ~= 'shuffle') or (rule.trigger ~= 'played' and rule.trigger ~= 'manual') then
-        return failure('invalid_rule')
-    end
-    if type(rule.media_ids) ~= 'table' or #rule.media_ids < 2 or #rule.media_ids > MAX_ROTATION then
-        return failure('invalid_playlist')
-    end
-    local list, usable, seen = library_media(id), {}, {}
-    if not list then return failure('query_failed') end
-    for _, media in ipairs(list) do
-        if rotation_eligible(media) then usable[media.id] = true end
-    end
-    for _, item in ipairs(rule.media_ids) do
-        if not usable[item] or seen[item] then return failure('invalid_playlist') end
-        seen[item] = true
-    end
-    if not save(rotation_key(id), rule, previous) then return failure('state_failed') end
-    return encode({ok = true, images = #rule.media_ids})
-end
-
-local function schedule_rotation(p, event)
-    local id = game_id(p)
-    local rule = id and load(rotation_key(id))
-    if not id then return failure('invalid_game') end
-    if not rule then return failure('state_failed') end
-    if not rule.media_ids or (event and rule.trigger ~= 'played') then
-        return event and 'null' or failure('no_rotation')
-    end
-    return enqueue('media-tools.rotate', {game_id = id, revision = rule.rev}, rule.rev)
-end
-
-local function rotate(p, job)
-    local id = game_id(p)
-    if not id then return failure('invalid_game') end
-    local rule = load(rotation_key(id))
-    if not rule then return failure('state_failed') end
-    -- A retry or a job queued before an edit must not advance the new playlist.
-    if not rule.media_ids or rule.rev ~= p.revision then return '{"ok":true,"status":"superseded"}' end
-    local list = library_media(id)
-    if not list then
-        progress(job, id, 100, 'query_failed')
-        return failure('query_failed')
-    end
-    local usable = {}
-    for _, media in ipairs(list) do
-        if rotation_eligible(media) then usable[media.id] = true end
-    end
-    local count, step = #rule.media_ids, stride(rule)
-    for skipped = 0, count - 1 do
-        local cursor = (rule.cursor + step * skipped) % count
-        local media = rule.media_ids[cursor + 1]
-        if usable[media] and import(id, 'background', {media_id = media}, rule.rev, media) then
-            local saved = save(rotation_key(id), {media_ids = rule.media_ids, order = rule.order, trigger = rule.trigger,
-                cursor = (cursor + step) % count}, rule)
-            progress(job, id, 100, saved and 'rotated' or 'state_failed')
-            if not saved then return failure('state_failed') end
-            return encode({ok = true, status = 'rotated', media_id = media, skipped = skipped})
+    local function list(p, wanted, depth)
+        local result, n = json_array(), 0
+        local start, b = token(p)
+        if b == 93 then
+            return result, start + 1
+        end
+        while true do
+            n = n + 1
+            result[n], p = value(p, wanted, depth)
+            p, b = token(p)
+            if b == 93 then
+                return result, p + 1
+            end
+            assert(b == 44, 'expected a comma')
+            p = p + 1
         end
     end
-    progress(job, id, 100, 'import_failed')
-    return failure('import_failed')
+
+    -- `nested`: the string at `p` holds a JSON document of its own.
+    function value(p, wanted, depth, nested)
+        local b, after = byte(s, p, p + 1)
+        if b == 92 and after == 34 and embedded then
+            -- With no escape inside, the next backslash closes the string.
+            local slash = find(s, '\\', p + 2, true)
+            if byte(s, slash + 1) == 34 then
+                return wanted and sub(s, p + 2, slash - 1), slash + 2
+            end
+            return text(p, wanted)
+        elseif nested then
+            local document, stop = parse(s, p + 1, true, body_keep)
+            assert(byte(s, stop) == 34, 'trailing text in body')
+            return document, stop + 1
+        elseif b ~= 123 and b ~= 34 then
+            p, b = token(p)
+        end
+        if b == quote then
+            return text(p, wanted)
+        elseif b == 123 or b == 91 then
+            assert(depth < 32, 'json is nested too deeply')
+            if b == 123 then
+                return object(p + 1, depth + 1)
+            end
+            return list(p + 1, wanted, depth + 1)
+        end
+        local literal = LITERALS[b]
+        if literal then
+            local stop = p + #literal[1]
+            assert(sub(s, p, stop - 1) == literal[1], 'bad literal')
+            return literal[2], stop
+        end
+        local _, stop = find(s, '^-?%d+[,}]', p)
+        if stop then
+            stop = stop - 1
+        else
+            _, stop = find(s, '^-?%d+%.?%d*[eE]?[+-]?%d*', p)
+            assert(stop, 'unexpected token')
+        end
+        return assert(tonumber(sub(s, p, stop)), 'bad number'), stop + 1
+    end
+
+    value, pos = value(pos, true, 0)
+    return value, (token(pos))
 end
 
-local function configure(p)
-    local previous = load('settings')
-    if not previous then return failure('state_failed') end
-    local format, quality = p.format or previous.format or 'webp', p.quality or previous.quality or 85
-    if not mimes[format] or not valid_id(quality) or quality > 100 then return failure('invalid_setting') end
-    if not save('settings', {format = format, quality = quality}, previous) then return failure('state_failed') end
-    return encode({ok = true, format = format, quality = quality})
+-- Decode a whole document; return the value, or nil and an error.
+local function json_decode(text, keep, body_keep)
+    if type(text) ~= 'string' then
+        return nil, 'json input must be a string'
+    end
+    local ok, value, pos = pcall(parse, text, 1, false, keep, body_keep)
+    if not ok then
+        return nil, tostring(value)
+    elseif pos <= #text then
+        return nil, 'trailing characters after json'
+    elseif value == JSON_NULL then
+        return nil
+    end
+    return value
 end
 
--- game.played arrives as an event. Other metadata requests are not ours.
-function metadata_resolve(raw)
-    local p = decode(raw)
-    if p.event ~= 'game.played' then return 'null' end
-    return schedule_rotation(p, true)
+local ESCAPE = { ['"'] = '\\"', ['\\'] = '\\\\', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
+setmetatable(ESCAPE, { __index = function(_, c) return string.format('\\u%04x', byte(c)) end })
+
+local function json_string(text)
+    if not find(text, '^[^"\\%c]*$') then
+        text = text:gsub('["\\%c]', ESCAPE)
+    end
+    return '"' .. text .. '"'
 end
 
-function job_run(raw)
-    local p, job, kind = job_body(raw)
-    if kind == 'media-tools.rotate' then return rotate(p, job) end
-    if kind == 'media-tools.optimize' then return optimize(p, job) end
-    return failure('unknown_job')
+-- Encode on one line with sorted keys, so equal values give equal text.
+local function json_encode(value)
+    local kind = type(value)
+    if kind == 'string' then
+        return json_string(value)
+    elseif kind == 'number' then
+        assert(value == value and value > -math.huge and value < math.huge, 'number is not finite')
+        return value == floor(value) and string.format('%.0f', value) or tostring(value)
+    elseif kind ~= 'table' or value == JSON_NULL then
+        return kind == 'boolean' and tostring(value) or 'null'
+    end
+    local parts = {}
+    if is_json_array(value) or value[1] ~= nil then
+        for i = 1, #value do
+            parts[i] = json_encode(value[i])
+        end
+        return '[' .. concat(parts, ',') .. ']'
+    end
+    for key in pairs(value) do
+        parts[#parts + 1] = key
+    end
+    table.sort(parts)
+    for i, key in ipairs(parts) do
+        parts[i] = json_string(key) .. ':' .. json_encode(value[key])
+    end
+    return '{' .. concat(parts, ',') .. '}'
+end
+
+
+-- ---- Talking to the app ----
+
+-- When this request was made, in seconds: Lua has no clock.
+local NOW = 0
+-- The sentence that ended the request, for the owner.
+local said
+
+local function stop(sentence)
+    said = sentence
+    error(sentence, 0)
+end
+
+local function call(method, params)
+    local ok, raw = pcall(host_call, method, json_encode(params))
+    local reply = ok and json_decode(raw)
+    return type(reply) == 'table' and reply or nil
+end
+
+-- Names a write by its content, so that a repeated job is answered and not applied twice.
+local function digest(text)
+    local a, b = 5381, 52711
+    local padded = text .. '\0\0\0'
+    for i = 1, #text, 4 do
+        local w, x, y, z = byte(padded, i, i + 3)
+        local word = ((w * 256 + x) * 256 + y) * 256 + z
+        a = (a * 65599 + word) % 2147483647
+        b = (b * 65537 + word) % 2147483629
+    end
+    return string.format('%d-%08x%08x', #text, a, b)
+end
+
+local function write(method, params)
+    params.idempotency_key = method .. ':' .. digest(json_encode(params))
+    local reply = call(method, params)
+    return reply and reply.ok == true and reply or nil
+end
+
+local function stored(key)
+    local reply = call('kv.get', { key = key })
+    return reply and reply.value
+end
+
+local function store(key, value)
+    if not write('kv.set', { key = key, value = value }) then
+        stop('PlayCaddy no ha podido guardar el resultado')
+    end
+end
+
+-- The app adds the owner's key to a request that carries this word. The key itself never comes here.
+local function key_handle(provider)
+    local reply = call('auth.request', { provider = provider, interactive = false })
+    if reply and reply.ok == true and type(reply.handle) == 'string' then
+        return reply.handle
+    end
+    stop('falta la clave de ' .. SERVICE .. '; se pone en los ajustes de este complemento')
+end
+
+local function url_encode(text)
+    return (tostring(text or ''):gsub('[^%w%-%._~]', function(c)
+        return string.format('%%%02X', byte(c))
+    end))
+end
+
+local function pause_text(seconds)
+    if seconds <= 90 then
+        return 'un minuto'
+    elseif seconds < 5400 then
+        return math.ceil(seconds / 60) .. ' minutos'
+    end
+    return math.ceil(seconds / 3600) .. ' horas'
+end
+
+-- One request to the provider. `keep` names the members of its JSON that are read; without it the body
+-- comes as text. Nothing for "not found"; anything else that is not an answer ends the request.
+local function ask(request, keep)
+    local pause = stored('pause_until')
+    if type(pause) == 'number' and pause > NOW then
+        stop(SERVICE .. ' ha pedido una pausa; prueba dentro de ' .. pause_text(pause - NOW))
+    end
+    request.timeout_ms, request.max_response_bytes = 10000, 900000
+    local ok, raw = pcall(host_call, 'http.request', json_encode(request))
+    if not ok then
+        stop('no se ha podido hablar con ' .. SERVICE .. '; prueba más tarde')
+    end
+    -- A page of HTML in place of the JSON still has its status.
+    local reply = keep and json_decode(raw, nil, keep) or json_decode(raw)
+    if type(reply) ~= 'table' then
+        stop(SERVICE .. ' ha contestado algo que no se entiende')
+    end
+    local status = tonumber(reply.status_code) or 0
+    if status == 429 then
+        local wait = math.max(60, math.ceil((tonumber(reply.retry_after_ms) or 0) / 1000))
+        write('kv.set', { key = 'pause_until', value = NOW + math.min(wait, 86400) })
+        stop(SERVICE .. ' ha pedido una pausa; prueba dentro de ' .. pause_text(wait))
+    elseif status == 401 or status == 403 then
+        stop(request.auth_handle and SERVICE .. ' no ha aceptado la clave que hay en los ajustes'
+            or SERVICE .. ' no deja que PlayCaddy le pregunte en este momento')
+    elseif status == 404 then
+        return nil
+    elseif status ~= 200 then
+        stop(SERVICE .. ' tiene un problema en este momento (respuesta ' .. floor(status) .. '); prueba más tarde')
+    elseif type(reply.body) ~= (keep and 'table' or 'string') then
+        stop(SERVICE .. ' ha contestado algo que no se entiende')
+    end
+    return reply.body
+end
+
+-- ---- Games ----
+
+local function query_game(id, fields)
+    local reply = call('games.query', { game_id = id, include_hidden = true, fields = fields })
+    local games = reply and reply.games
+    return type(games) == 'table' and type(games[1]) == 'table' and games[1].id == id and games[1] or nil
+end
+
+-- The app sends the row with the request; a queued job has only its id.
+local function wanted_game(p)
+    if type(p.game) == 'table' and p.game.id then
+        return p.game
+    elseif type(p.game_id) ~= 'number' then
+        stop('hace falta un juego; ábrelo y pruébalo desde su ficha')
+    end
+    return query_game(p.game_id) or stop('ese juego ya no está en la biblioteca')
+end
+
+-- The game's id in a store, from the library plugin that brought it.
+local function store_id(game, library, pattern)
+    for _, source in ipairs(type(game.sources) == 'table' and game.sources or {}) do
+        if source.plugin_id == library then
+            return match(tostring(source.store_game_id or ''), pattern or '^%d+$')
+        end
+    end
+    return nil
+end
+
+-- What the one link of the game that fits `pattern` captures. Two different ones say nothing.
+local function linked(game, pattern)
+    local found
+    for _, link in ipairs(type(game.links) == 'table' and game.links or {}) do
+        local id = match(tostring(link.url or ''), pattern)
+        if id and found and found ~= id then
+            return nil
+        end
+        found = found or id
+    end
+    return found
+end
+
+local FOLD = {}
+for plain, letters in pairs({
+    a = 'àáâãäåÀÁÂÃÄÅ', c = 'çÇ', e = 'èéêëÈÉÊË', i = 'ìíîïÌÍÎÏ',
+    n = 'ñÑ', o = 'òóôõöøÒÓÔÕÖØ', u = 'ùúûüÙÚÛÜ', y = 'ýÿÝ',
+}) do
+    for letter in letters:gmatch('\195[\128-\191]') do
+        FOLD[letter] = plain
+    end
+end
+
+-- Letters and digits only: "Nova™: II" and "nova ii" are one title.
+local function title_key(name)
+    name = tostring(name or ''):gsub('\195[\128-\191]', FOLD):gsub('\226\132\162', ''):gsub('\194[\169\174]', '')
+        :gsub('\226\128[\144-\191]', ''):gsub('&', ' and '):lower():gsub('[%s%p%c]+', '')
+    return name
+end
+
+-- ---- What the owner sees ----
+
+local function thousands(n)
+    local text = string.format('%d', floor(n))
+    return (text:reverse():gsub('(%d%d%d)', '%1.'):reverse():gsub('^%.', ''))
+end
+
+-- Days since 1970 to "28/12/2026".
+local function day_text(seconds)
+    local z = floor(seconds / 86400) + 719468
+    local era = floor(z / 146097)
+    local doe = z - era * 146097
+    local yoe = floor((doe - floor(doe / 1460) + floor(doe / 36524) - floor(doe / 146096)) / 365)
+    local doy = doe - (365 * yoe + floor(yoe / 4) - floor(yoe / 100))
+    local mp = floor((5 * doy + 2) / 153)
+    local month = mp < 10 and mp + 3 or mp - 9
+    return string.format('%d/%d/%d', doy - floor((153 * mp + 2) / 5) + 1, month, yoe + era * 400 + (month <= 2 and 1 or 0))
+end
+
+-- Closes a request that went well: counts the game once and leaves a line in the activity list.
+local function finish(p, game, line)
+    local totals = stored('totals')
+    totals = type(totals) == 'table' and totals or { games = 0 }
+    local seen = 'seen:' .. json_encode(game.id)
+    if not stored(seen) then
+        store(seen, true)
+        totals.games = (totals.games or 0) + 1
+    end
+    totals.at = NOW
+    store('totals', totals)
+    call('jobs.progress', { job_id = p.job_id, percent = 100, status = line })
+    return { ok = true, message = line }
+end
+
+local function totals_rows()
+    local totals = stored('totals')
+    if type(totals) ~= 'table' or type(totals.at) ~= 'number' then
+        return { { label = 'Última consulta', value = 'Todavía ninguna' } }
+    end
+    return {
+        { label = 'Última consulta', value = day_text(totals.at) },
+        { label = 'Juegos consultados', value = thousands(totals.games or 0) },
+    }
+end
+
+-- Runs one request and turns whatever ended it into an answer.
+local function answer(raw, work)
+    said = nil
+    local ok, result = pcall(function()
+        local p = json_decode(raw)
+        p = type(p) == 'table' and p or {}
+        NOW = tonumber(p.now_s) or 0
+        return work(p)
+    end)
+    if ok then
+        return json_encode(result)
+    elseif said then
+        return json_encode({ ok = false, error = said })
+    end
+    return json_encode({ ok = false, error = 'el complemento ' .. SERVICE .. ' ha fallado por dentro', detail = tostring(result) })
+end
+
+-- `slots` has a function for each slot: it takes the game and answers a component and its payload, or nothing.
+local function show(raw, slots)
+    local shown = 'null'
+    answer(raw, function(p)
+        local slot = slots[p.slot]
+        local component, payload
+        if slot then
+            component, payload = slot(type(p.game) == 'table' and p.game or {})
+        end
+        if component then
+            shown = json_encode({ slot = p.slot, component = component, payload = payload })
+        end
+    end)
+    return shown
+end
+
+local function button(id, label)
+    return 'actions', { actions = { { id = id, label = label } } }
+end
+
+function initialize()
+    return '{"protocol":1}'
+end
+
+function library_sync()
+    return '{"ok":true,"skipped":true}'
+end
+
+function shutdown()
+    return '{"ok":true}'
+end
+
+-- ==== End of the shared lines
+
+local PRESETS = {
+    ['media-tools.optimize_cover'] = { role = 'cover', from = 'cover', width = 600, height = 900, name = 'portada' },
+    ['media-tools.optimize_background'] = { role = 'background', from = 'background', width = 1920, height = 1080, name = 'fondo' },
+    ['media-tools.optimize_icon'] = { role = 'icon', from = 'icon', width = 256, height = 256, name = 'icono' },
+}
+
+local function optimize(p)
+    local game = wanted_game(p)
+    local preset = PRESETS[p.action_id or p.kind] or stop('esa tarea ya no existe')
+    local row = query_game(game.id, { 'id', 'media' }) or {}
+    local source
+    for _, media in ipairs(type(row.media) == 'table' and row.media or {}) do
+        if media.role == preset.from then
+            source = media
+        end
+    end
+    if not source then
+        stop('este juego no tiene ' .. preset.name)
+    end
+    local made = write('media.transform', {
+        game_id = game.id, media_id = source.id, width = preset.width, height = preset.height, fit = 'cover',
+    })
+    if not made or type(made.handle) ~= 'string' then
+        stop('PlayCaddy todavía no sabe cambiar el tamaño de las imágenes')
+    end
+    if not write('media.import', { game_id = game.id, role = preset.role, handle = made.handle }) then
+        stop('no se ha podido guardar la imagen nueva')
+    end
+    return finish(p, game, 'La imagen ya tiene el tamaño justo')
+end
+
+function metadata_resolve()
+    return '{"ok":true,"skipped":true}'
 end
 
 function action_invoke(raw)
-    local p = decode(raw)
-    local action = p.action or p.action_id or p.id
-    if action == 'media-tools.rotate' then return schedule_rotation(p) end
-    if action == 'media-tools.set_rotation' then return set_rotation(p) end
-    if action == 'media-tools.configure' then return configure(p) end
-    local preset = type(action) == 'string' and action:match('^media%-tools%.optimize_(%l+)$')
-    if preset then return schedule(p, preset) end
-    return failure('unknown_action')
+    return answer(raw, optimize)
 end
+job_run = action_invoke
 
-function ui_resolve(raw)
-    local p = decode(raw)
-    local component, payload
-    if p.slot == 'game.context_actions' then
-        local actions = {}
-        for i, name in ipairs(order) do actions[i] = {id = 'media-tools.optimize_' .. name, label = presets[name].label} end
-        local id = game_id(p)
-        local rule = id and load(rotation_key(id))
-        if rule and rule.media_ids then
-            actions[#actions + 1] = {id = 'media-tools.rotate', label = 'Next background'}
-        end
-        component, payload = 'actions', {actions = actions}
-    elseif p.slot == 'settings.media-tools' then
-        local config = settings() or {format = 'webp', quality = 85}
-        component = 'metadata-rows'
-        payload = {rows = {{label = 'Artwork format', value = config.format == 'png' and 'PNG'
-            or 'WebP, quality ' .. encode(config.quality)}, {label = 'Icon format', value = 'PNG'},
-            {label = 'Sizes', value = 'Cover 600×900, hero 1920×620, icon 256×256, splash 1920×1080'}}}
-    end
-    if not payload then return 'null' end
-    return encode({slot = p.slot, component = component, payload = payload})
+function ui_resolve()
+    return 'null'
 end
