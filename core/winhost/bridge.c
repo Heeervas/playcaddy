@@ -4,6 +4,7 @@
  * its pointer as a number, and 0 is never one. Results go to `out`; the return value is a pc_status.
  */
 #include "../../shims/windows/platform/win_platform.c"
+#include <appmodel.h>
 #include <shlobj.h>
 
 #define MAX_ARGUMENTS 256
@@ -296,5 +297,95 @@ int32_t pc_host_desktop(uint8_t *output, size_t capacity, uint64_t *out)
         out[0] = length;
     }
     pc_free(utf8);
+    return status;
+}
+
+/* ---- Packages of the Microsoft Store ------------------------------------------------------ */
+
+#define MAX_PACKAGES 16
+
+/* Adds the names of what one package can start to `output`, a line each. */
+static pc_status write_applications(const wchar_t *full_name, uint8_t *output, size_t capacity,
+                                    size_t *used, uint32_t *os_error)
+{
+    PACKAGE_INFO_REFERENCE package = NULL;
+    LONG result = OpenPackageInfoByFullName(full_name, 0, &package);
+    if (result != ERROR_SUCCESS) {
+        return fail_with(os_error, (DWORD)result);
+    }
+    pc_status status = PC_OK;
+    /* The buffer starts with one pointer for each name; the names follow. */
+    BYTE *buffer = NULL;
+    UINT32 size = 0;
+    UINT32 count = 0;
+    result = GetPackageApplicationIds(package, &size, NULL, &count);
+    if (result == ERROR_INSUFFICIENT_BUFFER && size > 0) {
+        buffer = malloc(size);
+        if (buffer == NULL) {
+            status = PC_ERR_OUT_OF_MEMORY;
+        } else {
+            result = GetPackageApplicationIds(package, &size, buffer, &count);
+        }
+    }
+    if (status == PC_OK && result != ERROR_SUCCESS) {
+        status = fail_with(os_error, (DWORD)result);
+    }
+    for (UINT32 i = 0; status == PC_OK && buffer != NULL && i < count; i++) {
+        const wchar_t *name = ((PWSTR *)buffer)[i];
+        if (name == NULL) {
+            continue;
+        }
+        char *utf8 = NULL;
+        status = wide_to_utf8(name, &utf8, os_error);
+        if (status != PC_OK) {
+            break;
+        }
+        size_t length = strlen(utf8);
+        if (capacity - *used <= length) {
+            status = PC_ERR_TOO_LARGE;
+        } else {
+            memcpy(output + *used, utf8, length);
+            *used += length;
+            output[(*used)++] = '\n';
+        }
+        pc_free(utf8);
+    }
+    free(buffer);
+    ClosePackageInfo(package);
+    return status;
+}
+
+/*
+ * What the packages of a family that this user has can start, one `family!id` a line. Nothing
+ * without a package. out: bytes written, error.
+ */
+int32_t pc_host_package(const uint8_t *family, uint8_t *output, size_t capacity, uint64_t *out)
+{
+    out[0] = 0;
+    out[1] = 0;
+    wchar_t wide[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)family, -1, wide,
+                            ARRAYSIZE(wide)) <= 0) {
+        return PC_ERR_INVALID_ARG;
+    }
+    PWSTR names[MAX_PACKAGES] = {0};
+    wchar_t buffer[MAX_PACKAGES * (PACKAGE_FULL_NAME_MAX_LENGTH + 1)];
+    UINT32 count = MAX_PACKAGES;
+    UINT32 length = ARRAYSIZE(buffer);
+    uint32_t os_error = 0;
+    pc_status status = PC_OK;
+    LONG result = GetPackagesByPackageFamily(wide, &count, names, &length, buffer);
+    if (result != ERROR_SUCCESS) {
+        status = fail_with(&os_error, (DWORD)result);
+        count = 0;
+    }
+    size_t used = 0;
+    for (UINT32 i = 0; status == PC_OK && i < count && i < MAX_PACKAGES; i++) {
+        if (names[i] != NULL) {
+            status = write_applications(names[i], output, capacity, &used, &os_error);
+        }
+    }
+    out[0] = used;
+    out[1] = os_error;
     return status;
 }
