@@ -47,6 +47,8 @@ test "the editor's draft carries every field and a save writes only what changed
         after.is_favorite = true
         // The existing name wins over how it was typed; a new one is created once.
         after.set_names("genre", ["Puzle", "Rol"])
+        // Read back, each link brings the object it is stored in.
+        after.links = playcaddy.model.follow_targets(after.links, after.links, saved.links)
         assert saved == after
         assert db_query(mut db, "SELECT 1 FROM terms WHERE name IN ('Rol','puzle')", "terms")?.rows.len() == 1
         assert db_query(mut db, "SELECT origin FROM game_terms WHERE role = 'developer'", "origin")?.rows[0].vals[0].as_str() == .Some("playnite")
@@ -95,5 +97,89 @@ test "removing a game leaves nothing behind but its files, and never touches ano
             assert db_query(mut db, sql, "left")?.rows.is_empty()
         }
         assert get_game(mut db, 2)?.name == "Otra" && (try remove_game(mut db, 1)) is .Err(.NotFound { .. })
+    }
+}
+
+/// The same library in a real file, as the app opens it.
+priv fn editor_file(root: str) -> Database needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    let db = Database.open_file(std.path.join(root, "playcaddy.sqlite"))?
+    errdefer Database.close(move db)
+    seed_editor(mut db)?
+    rebuild_fts(mut db)?
+    db
+}
+
+@tag("db_native")
+test "adding one genre leaves two imported ones with the same name exactly as they were" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("core/db")?, "editor")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let db = editor_file(temp.path())?
+        defer Database.close(move db)
+        db_exec(mut db, "INSERT INTO terms(id,kind,legacy_guid,name) VALUES (20,'genre','g9','Acción'); INSERT INTO game_terms VALUES (1,20,'genre',1,'playnite');", "twins")?
+        let before = load_game_form(mut db, 1)?
+        let after = before.clone()
+        after.set_names("genre", ["Acción", "Acción", "Puzle"])
+        save_game_form(mut db, before, after, [])?
+        let links = "SELECT group_concat(term_id || ':' || ordinal || ':' || origin, ' ') FROM (SELECT * FROM game_terms WHERE role = 'genre' ORDER BY ordinal)"
+        assert db_query(mut db, links, "links")?.rows[0].vals[0].as_str() == .Some("10:0:playnite 20:1:playnite 11:2:playcaddy")
+        // Taking one of the twins away leaves the other; a status replaces the one there was.
+        let now = load_game_form(mut db, 1)?
+        let less = now.clone()
+        less.set_names("genre", ["Acción", "Puzle"])
+        less.set_names("completion_status", ["Beaten"])
+        save_game_form(mut db, now, less, [])?
+        assert db_query(mut db, links, "links")?.rows[0].vals[0].as_str() == .Some("10:0:playnite 11:2:playcaddy")
+        assert load_game_form(mut db, 1)?.names("completion_status") == ["Beaten"]
+    }
+}
+
+@tag("db_native")
+test "editing one link or ROM keeps what PlayCaddy does not show in all of them" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("core/db")?, "editor")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let db = editor_file(temp.path())?
+        defer Database.close(move db)
+        db_exec(mut db, """
+            UPDATE games SET links_json = '[{"Name":"Web","Url":"https://example.org","Id":"w1"},{"Id":"w2","Name":null,"Url":"https://example.org/2"}]',
+                roms_json = '[{"Name":"Main","Path":"a.rom","Crc":77}]' WHERE id = 1
+            """, "extra")?
+        let before = load_game_form(mut db, 1)?
+        let after = before.clone()
+        after.links[0].target = "https://example.org/nuevo"
+        after.links.push(playcaddy.model.NamedTarget { name: "Wiki", target: "https://example.org/w" })
+        after.roms[0].name = "Disco 1"
+        // Another link arrives while he writes.
+        db_exec(mut db, """
+            UPDATE games SET links_json = '[{"Name":"Web","Url":"https://example.org","Id":"w1"},{"Id":"w2","Name":null,"Url":"https://example.org/2"},{"Name":"Foro","Url":"https://example.org/f"}]' WHERE id = 1
+            """, "late")?
+        save_game_form(mut db, before, after, [])?
+        let row = db_query(mut db, "SELECT links_json, roms_json FROM games WHERE id = 1", "json")?
+        let wanted_0 = """
+            [{"Name":"Web","Url":"https://example.org/nuevo","Id":"w1"},{"Id":"w2","Name":null,"Url":"https://example.org/2"},{"Name":"Wiki","Url":"https://example.org/w"},{"Name":"Foro","Url":"https://example.org/f"}]
+            """
+        assert row.rows[0].vals[0].as_str() == .Some(wanted_0.trim())
+        let wanted_1 = """
+            [{"Name":"Disco 1","Path":"a.rom","Crc":77}]
+            """
+        assert row.rows[0].vals[1].as_str() == .Some(wanted_1.trim())
+    }
+}
+
+@tag("db_native")
+test "the time he writes is the time he sees, also when the corrections had gone below zero" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("core/db")?, "editor")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let db = editor_file(temp.path())?
+        defer Database.close(move db)
+        let _ = insert_playtime_adjustment(mut db, 1, -4325, "x")?
+        let before = load_game_form(mut db, 1)?
+        assert before.hours == "0" && before.minutes == "0"
+        let after = before.clone()
+        after.hours = "1"
+        save_game_form(mut db, before, after, [])?
+        assert get_game(mut db, 1)?.effective_playtime_s() == 3600
     }
 }

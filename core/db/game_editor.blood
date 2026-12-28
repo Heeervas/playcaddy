@@ -28,26 +28,40 @@ priv fn named_targets(json: str, field: str) -> Vec<playcaddy.model.NamedTarget>
     if json.is_empty() { return out }
     let array = std.json.Cursor.new(json)
     while array.next_elem()? is .Some(item) {
-        out.push(playcaddy.model.NamedTarget { name: item.str_or("Name", "")?, target: item.str_or(field, "")? })
+        out.push(playcaddy.model.NamedTarget { name: item.str_or("Name", "")?, target: item.str_or(field, "")?, raw_json: item.raw()?.to_str() ?? "" })
     }
     out
 }
 
-@derive(std.Json)
-priv struct LinkJson { Name: str, Url: str }
-
-@derive(std.Json)
-priv struct RomJson { Name: str, Path: str }
-
-priv fn links_text(links: Vec<playcaddy.model.NamedTarget>) -> str {
-    if links.is_empty() { return "" }
-    std.json.encode([LinkJson { Name: l.name.trim(), Url: l.target.trim() } for l in links])
+/// The stored list with his changes, each on the object it came from: what is not shown here survives.
+priv fn targets_json(stored: str, before: Vec<playcaddy.model.NamedTarget>, after: Vec<playcaddy.model.NamedTarget>, field: str) -> str fails { std.json.Bad } {
+    let items = playcaddy.model.follow_targets(after, before, named_targets(stored, field)?)
+    if items.is_empty() { return "" }
+    let out = ""
+    for item in items { out.push("${if out.is_empty() { "[" } else { "," }}${target_json(item, field)?}") }
+    "$out]"
 }
 
-priv fn roms_text(roms: Vec<playcaddy.model.NamedTarget>) -> str {
-    if roms.is_empty() { return "" }
-    std.json.encode([RomJson { Name: r.name.trim(), Path: r.target.trim() } for r in roms])
+priv fn target_json(item: playcaddy.model.NamedTarget, field: str) -> str fails { std.json.Bad } {
+    let wanted: Vec<(str, str)> = [("Name", item.name.clone()), (field.clone(), item.target.clone())]
+    let parts: Vec<str> = []
+    if !item.raw_json.is_empty() {
+        let object = std.json.Cursor.new(item.raw_json)
+        while object.next_field()? is .Some(part) {
+            let key = part.key_str()?
+            let value = part.value.raw()?.to_str() ?? "null"
+            if wanted.find_index({ w => w.0 == key }) is .Some(i) {
+                let (_, text) = wanted.remove(i) catch { _ => continue }
+                if text != (item_text(part.value)?) { value = std.json.encode(text.trim()) }
+            }
+            parts.push("${std.json.encode(key)}:$value")
+        }
+    }
+    for (key, text) in wanted { if item.raw_json.is_empty() || !text.is_empty() { parts.push("${std.json.encode(key)}:${std.json.encode(text.trim())}") } }
+    "{${std.text.join(parts, ",")}}"
 }
+
+priv fn item_text(value: std.json.Cursor) -> str fails { std.json.Bad } { if value.kind()? == .Null { "" } else { value.as_str()? } }
 
 priv fn imported_extra(raw: str) -> GameExtra fails { std.json.Bad } {
     let item = std.json.Cursor.new(raw)
@@ -78,7 +92,7 @@ pub fn load_game_form(mut db: Database, game_id: i64) -> playcaddy.model.GameFor
     }
     for role in playcaddy.model.form_roles() { form.terms.push(playcaddy.model.TermList { role: role.clone() }) }
     let terms = db_query_params(mut db, """
-        SELECT gt.role, t.name FROM game_terms gt JOIN terms t ON t.id = gt.term_id WHERE gt.game_id = ? ORDER BY gt.role, gt.ordinal, t.name
+        SELECT gt.role, t.name FROM game_terms gt JOIN terms t ON t.id = gt.term_id WHERE gt.game_id = ? ORDER BY gt.role, gt.ordinal, t.name, t.id
         """, [val_i64(game_id)], "game terms")?
     for row in terms.rows {
         let role = col_str(row, 0)
@@ -92,8 +106,7 @@ pub fn load_game_form(mut db: Database, game_id: i64) -> playcaddy.model.GameFor
         form.roms = named_targets(col_str(row, 1), "Path") ?? []
     }
     for a in list_game_actions(mut db, game_id)? {
-        form.actions.push(playcaddy.model.ActionForm { name: a.name.clone(), kind: a.action_type.clone(), path: a.path.clone(),
-            arguments: a.arguments.clone(), working_dir: a.working_dir.clone(), is_play: a.is_play_action, raw_json: a.raw_json.clone() })
+        form.actions.push(action_form(a))
     }
     let extra = load_extra(mut db, game_id, g.legacy_guid)?
     form.version = extra.version.clone()
@@ -122,25 +135,57 @@ priv fn term_by_name(mut db: Database, kind: str, name: str) -> i64 needs { std.
     upsert_term(mut db, TermRecord { id: 0, kind: kind.clone(), legacy_guid: .None, name: name.clone(), raw_json: "" })?
 }
 
-// Links that stay keep their origin; only what he removed or added is touched.
-priv fn save_terms(mut db: Database, game_id: i64, role: str, names: Vec<str>) needs { std.sys.Fs } fails { DbError } {
-    let rows = db_query_params(mut db, "SELECT term_id, origin FROM game_terms WHERE game_id = ? AND role = ?",
+/// Takes away the links whose names he removed and adds those he added. Every other link stays as it is,
+/// also when two terms share a name, and so does what arrived since he read them.
+priv fn save_terms(mut db: Database, game_id: i64, role: str, before: Vec<str>, after: Vec<str>) needs { std.sys.Fs } fails { DbError } {
+    let added = after.clone()
+    let gone: Vec<str> = []
+    for name in before {
+        if added.find_index({ n => n == name }) is .Some(i) { let _ = try added.remove(i) } else { gone.push(name.clone()) }
+    }
+    let rows = db_query_params(mut db, "SELECT gt.term_id, t.name, gt.ordinal FROM game_terms gt JOIN terms t ON t.id = gt.term_id WHERE gt.game_id = ? AND gt.role = ? ORDER BY gt.ordinal, t.name, t.id",
         [val_i64(game_id), val_text(role)], "current terms")?
-    let origins: Map<i64, str> = []
-    for row in rows.rows { origins.insert(col_i64(row, 0), col_str(row, 1)) }
-    let _ = db_exec_params(mut db, "DELETE FROM game_terms WHERE game_id = ? AND role = ?", [val_i64(game_id), val_text(role)], "clear terms")?
+    let held: Vec<(i64, str)> = []
     let ordinal: i64 = 0
-    for raw in names {
-        let name = raw.trim()
-        if name.is_empty() { continue }
-        let term_id = term_by_name(mut db, playcaddy.model.term_kind(role), name)?
-        upsert_game_term(mut db, GameTermRecord { game_id, term_id, role: role.clone(), ordinal, origin: origins.lookup(term_id) ?? "playcaddy" })?
+    for row in rows.rows {
+        held.push((col_i64(row, 0), col_str(row, 1)))
+        ordinal = std.num.max(ordinal, col_i64(row, 2) + 1)
+    }
+    let wanted: Vec<i64> = []
+    for raw in added {
+        if !raw.trim().is_empty() { wanted.push(term_by_name(mut db, playcaddy.model.term_kind(role), raw.trim())?) }
+    }
+    let leaving: Vec<i64> = []
+    // A game has one status: a new one takes the place of whatever is there.
+    if playcaddy.model.single_term(role) && !wanted.is_empty() { leaving = [h.0 for h in held] }
+    for name in gone {
+        for i in 0..held.len() {
+            let h = held[held.len() - 1 - i]
+            if h.1 == name && !leaving.contains(h.0) {
+                leaving.push(h.0)
+                break
+            }
+        }
+    }
+    for id in leaving {
+        if wanted.contains(id) { continue }
+        let _ = db_exec_params(mut db, "DELETE FROM game_terms WHERE game_id = ? AND role = ? AND term_id = ?", [val_i64(game_id), val_text(role), val_i64(id)], "remove term")?
+    }
+    for term_id in wanted {
+        if held.find_index({ h => h.0 == term_id }).is_some() { continue }
+        upsert_game_term(mut db, GameTermRecord { game_id, term_id, role: role.clone(), ordinal, origin: "playcaddy" })?
         ordinal += 1
     }
 }
 
-priv fn save_actions(mut db: Database, game_id: i64, actions: Vec<playcaddy.model.ActionForm>) needs { std.sys.Fs } fails { DbError } {
+priv fn action_form(a: GameActionRecord) -> playcaddy.model.ActionForm {
+    playcaddy.model.ActionForm { name: a.name.clone(), kind: a.action_type.clone(), path: a.path.clone(),
+        arguments: a.arguments.clone(), working_dir: a.working_dir.clone(), is_play: a.is_play_action, raw_json: a.raw_json.clone() }
+}
+
+priv fn save_actions(mut db: Database, game_id: i64, before: Vec<playcaddy.model.ActionForm>, after: Vec<playcaddy.model.ActionForm>) needs { std.sys.Fs } fails { DbError } {
     let known = list_game_actions(mut db, game_id)?
+    let actions = playcaddy.model.follow_list(after, before, [action_form(a) for a in known], { a, b => a == b })
     let _ = db_exec_params(mut db, "DELETE FROM game_actions WHERE game_id = ?", [val_i64(game_id)], "clear actions")?
     for i in 0..actions.len() {
         let a = actions[i]
@@ -183,9 +228,10 @@ priv fn write_form(mut db: Database, before: playcaddy.model.GameForm, after: pl
     needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     let id = after.game_id
     let g = get_game(mut db, id)?
-    let links = db_query_params(mut db, "SELECT links_json FROM games WHERE id = ?", [val_i64(id)], "stored links")?
-    let links_json = if links.get(0) is .Some(row) { col_str(row, 0) } else { "" }
+    let listed = db_query_params(mut db, "SELECT links_json, roms_json FROM games WHERE id = ?", [val_i64(id)], "stored links")?
+    let (links_json, roms_json) = if listed.get(0) is .Some(row) { (col_str(row, 0), col_str(row, 1)) } else { ("", "") }
     let invalid = DbError.InvalidArgument { detail: "score" }
+    let unreadable = DbError.InvalidArgument { detail: "stored links" }
     update_game_editor_fields(mut db, GameEditorPatch {
         game_id: id,
         name: changed(before.name, after.name, g.name).trim(),
@@ -200,10 +246,10 @@ priv fn write_form(mut db: Database, before: playcaddy.model.GameForm, after: pl
         is_installed: changed(before.is_installed, after.is_installed, g.is_installed),
         is_favorite: changed(before.is_favorite, after.is_favorite, g.is_favorite),
         is_hidden: changed(before.is_hidden, after.is_hidden, g.is_hidden),
-        links_json: if before.links == after.links { links_json } else { links_text(after.links) },
+        links_json: if before.links == after.links { links_json } else { targets_json(links_json, before.links, after.links, "Url") catch { _ => fail unreadable } },
     })?
     for role in playcaddy.model.form_roles() {
-        if before.names(role) != after.names(role) { save_terms(mut db, id, role, after.names(role))? }
+        if before.names(role) != after.names(role) { save_terms(mut db, id, role, before.names(role), after.names(role))? }
     }
     if before.added != after.added {
         let _ = db_exec_params(mut db, "UPDATE games SET added = ? WHERE id = ?", [val_opt_text_nonempty(after.added.trim()), val_i64(id)], "save added")?
@@ -213,13 +259,15 @@ priv fn write_form(mut db: Database, before: playcaddy.model.GameForm, after: pl
         let _ = db_exec_params(mut db, "UPDATE games SET install_size = ? WHERE id = ?", [val_opt_i64(bytes), val_i64(id)], "save size")?
     }
     if before.roms != after.roms {
-        let _ = db_exec_params(mut db, "UPDATE games SET roms_json = ? WHERE id = ?", [val_opt_text_nonempty(roms_text(after.roms)), val_i64(id)], "save roms")?
+        let text = targets_json(roms_json, before.roms, after.roms, "Path") catch { _ => fail unreadable }
+        let _ = db_exec_params(mut db, "UPDATE games SET roms_json = ? WHERE id = ?", [val_opt_text_nonempty(text), val_i64(id)], "save roms")?
     }
     if before.hours != after.hours || before.minutes != after.minutes {
+        // Against the plain sum, which corrections can leave below the zero he sees.
         let wanted = after.playtime_seconds() catch { _ => fail invalid }
-        let _ = insert_playtime_adjustment(mut db, id, wanted - g.effective_playtime_s(), "Editado a mano")?
+        let _ = insert_playtime_adjustment(mut db, id, wanted - g.imported_playtime_s - g.native_playtime_s - g.adjustment_playtime_s, "Editado a mano")?
     }
-    if before.actions != after.actions { save_actions(mut db, id, after.actions)? }
+    if before.actions != after.actions { save_actions(mut db, id, before.actions, after.actions)? }
     if before.version != after.version || before.scripts != after.scripts {
         let extra = GameExtra { version: after.version.trim(), before: after.scripts.before.clone(), started: after.scripts.started.clone(), after: after.scripts.after.clone() }
         set_setting(mut db, extra_key(id), std.json.encode(extra))?
