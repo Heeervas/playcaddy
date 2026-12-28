@@ -214,15 +214,15 @@ local function settings()
     if not summary then return 'metadata-rows', {rows = {{label = 'Última búsqueda', value = 'Nunca'}}}, again() end
     local clusters, undecided = get('clusters') or {}, still_undecided(get('undecided') or {})
     local rows = {{label = 'Última búsqueda', value = caddy.day(summary.at) or 'Nunca'},
-        {label = 'Juegos revisados', value = tostring(summary.scanned)},
-        {label = 'Mismo título con años distintos, no se juntan solos', value = tostring(#undecided)}}
+        {label = 'Juegos revisados', value = caddy.thousands(summary.scanned)},
+        {label = 'Mismo título con años distintos, no se juntan solos', value = caddy.thousands(#undecided)}}
     for i = 1, math.min(SHOWN, #undecided) do
         local two = undecided[i]
         rows[#rows + 1] = {label = caddy.plain(two.name),
             value = 'Uno es de ' .. two.from .. ' y otro de ' .. two.to .. ', puede que no sean el mismo juego'}
     end
     more(rows, #undecided - SHOWN)
-    rows[#rows + 1] = {label = 'Juegos con copias parecidas', value = tostring(#clusters)}
+    rows[#rows + 1] = {label = 'Juegos con copias parecidas', value = caddy.thousands(#clusters)}
     local shown = {}
     for i = 1, math.min(SHOWN, #clusters) do shown[i] = clusters[i] end
     local games = read_games(shown, 1)

@@ -59,20 +59,46 @@ local function score(game, taste)
 end
 
 local TOP = 10
+local POOL = 60 -- enough to choose from when his taste is mostly one studio
 local function eligible(game)
     return game.completed ~= true and seconds(game) < 7200 and text(game.name, 256)
 end
 
 local function consider(picks, game, taste)
     if not eligible(game) then return end
-    rank(picks, {game_id = game.id, score = score(game, taste)}, TOP)
+    rank(picks, {game_id = game.id, score = score(game, taste), series = terms(game, 'series')[1],
+        studio = terms(game, 'developers')[1]}, POOL)
+end
+
+-- The best ones, but one of each series and two of each studio, or the ten would be the same game ten times.
+-- When that leaves places free, the best of the rest take them.
+local function varied(pool)
+    local used, chosen, out = {}, {}, caddy.list()
+    local left = TOP
+    local function free(name, most)
+        return not name or (used[name] or 0) < most
+    end
+    for i, item in ipairs(pool) do
+        local series, studio = item.series and 's' .. item.series, item.studio and 'd' .. item.studio
+        if left > 0 and free(series, 1) and free(studio, 2) then
+            chosen[i], left = true, left - 1
+            for _, name in pairs({series, studio}) do used[name] = (used[name] or 0) + 1 end
+        end
+    end
+    for i in ipairs(pool) do
+        if left > 0 and not chosen[i] then chosen[i], left = true, left - 1 end
+    end
+    for i, item in ipairs(pool) do
+        if chosen[i] then out[#out + 1] = {game_id = item.game_id, score = item.score} end
+    end
+    return out
 end
 
 -- The library is read twice, a page for each job: first what he plays most, then which games are like it.
 local PAGE = 600 -- a page of richly tagged games takes about half of the steps of one call
 local FIELDS = {
     taste = {'effective_playtime_s', 'genres', 'developers', 'tags'},
-    picks = {'name', 'effective_playtime_s', 'genres', 'developers', 'tags', 'critic_score', 'community_score', 'completed'},
+    picks = {'name', 'effective_playtime_s', 'genres', 'developers', 'series', 'tags', 'critic_score', 'community_score', 'completed'},
 }
 
 local function read_page(work)
@@ -91,7 +117,7 @@ local function read_page(work)
         work.stage, work.after, work.games = 'picks', 0, 0
         return caddy.chain.next(work)
     end
-    return caddy.chain.publish({picks = work.picks, games = work.games, at = work.at})
+    return caddy.chain.publish({picks = varied(work.picks), games = work.games, at = work.at})
 end
 
 local function start(request)

@@ -93,7 +93,7 @@ local function settings()
     return 'metadata-rows', {rows = {
         {label = 'Última exportación', value = caddy.day(last.at) or 'Sin fecha'},
         {label = 'Archivo', value = last.path},
-        {label = 'Juegos exportados', value = tostring(last.count)},
+        {label = 'Juegos exportados', value = caddy.thousands(last.count)},
     }}, again()
 end
 

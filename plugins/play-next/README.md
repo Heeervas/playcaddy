@@ -11,7 +11,8 @@ Each of the others scores:
 - up to 20 for each rating (`critic_score`, `community_score`, 0 to 100);
 - 5 when he has not started it.
 
-Scores are kept in tenths. On a tie the smaller game id goes first.
+Scores are kept in tenths. On a tie the smaller game id goes first. Of the sixty best, the ten are chosen with one of
+each series and two of each developer at most; places that this leaves free go to the best of the rest.
 
 ## How it works
 

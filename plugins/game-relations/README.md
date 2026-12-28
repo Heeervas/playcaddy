@@ -1,7 +1,7 @@
 # Game Relations
 
 Offline. Shows, on the page of a game, the five games of the library that have most in common with it.
-**Volver a relacionar los juegos** (`game-relations.rebuild`) works them all out again.
+**Relacionar los juegos** (`game-relations.rebuild`) works them all out again.
 
 Each distinct series in common scores 16, developer 8, publisher 4, genre 2 and tag 1. Names compare
 without ASCII case and repeated spaces. On a tie the smaller game id goes first. A game is never related

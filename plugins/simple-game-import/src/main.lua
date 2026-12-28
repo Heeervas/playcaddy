@@ -608,10 +608,10 @@ local function settings()
     local rows = {{label = 'Última importación', value = 'Nunca'}}
     if last.status then
         rows[1].value = last.at and caddy.day(last.at) or 'Sin fecha'
-        rows[2] = {label = 'Juegos añadidos o puestos al día', value = tostring(last.proposed)}
+        rows[2] = {label = 'Juegos añadidos o puestos al día', value = caddy.thousands(last.proposed)}
         for _, count in ipairs({{'Repetidos en la lista', last.duplicates}, {'Filas con datos no válidos', last.rejected},
             {'Juegos que no se pudieron añadir', last.failed}}) do
-            if count[2] > 0 then rows[#rows + 1] = {label = count[1], value = tostring(count[2])} end
+            if count[2] > 0 then rows[#rows + 1] = {label = count[1], value = caddy.thousands(count[2])} end
         end
         if last.status ~= 'done' then rows[#rows + 1] = {label = 'Se paró porque', value = said[last.status]} end
     end

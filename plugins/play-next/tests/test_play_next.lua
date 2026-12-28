@@ -45,6 +45,23 @@ test('equal scores keep the older game first and only ten are kept', function()
     same({ #shown, shown[1].game_id, shown[2].game_id, shown[10].game_id }, { 10, 14, 1, 9 })
 end)
 
+test('one series or one studio does not take every place, unless there is nothing else', function()
+    local all = {}
+    for id = 1, 14 do
+        all[id] = { id = id, name = 'Game ' .. id, critic_score = 100 - id, developers = { id < 7 and 'Big' or 'Studio ' .. id }, series = { id < 4 and 'Saga' or 'Saga ' .. id } }
+    end
+    games(all)
+    refresh()
+    local ids = {}
+    for i, card in ipairs(cards()) do ids[i] = card.game_id end
+    same(ids, { 1, 4, 7, 8, 9, 10, 11, 12, 13, 14 })
+    for id = 9, 14 do shelf[id].is_hidden = true end
+    refresh()
+    ids = {}
+    for i, card in ipairs(cards()) do ids[i] = card.game_id end
+    same(ids, { 1, 2, 3, 4, 5, 6, 7, 8 })
+end)
+
 test('a failure keeps the last picks and says so in plain words', function()
     games(copy(SHELF), 2)
     refresh()

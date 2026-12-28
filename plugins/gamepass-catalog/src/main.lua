@@ -79,8 +79,8 @@ local function settings()
     local stored = caddy.load('catalog')
     local rows = {{label = 'Última actualización del catálogo', value = stored and caddy.day(stored.at) or 'Nunca'}}
     if stored then
-        rows[2] = {label = 'Juegos incluidos en PC Game Pass', value = tostring(stored.count)}
-        rows[3] = {label = 'Se van pronto', value = tostring(stored.leaving_count)}
+        rows[2] = {label = 'Juegos incluidos en PC Game Pass', value = caddy.thousands(stored.count)}
+        rows[3] = {label = 'Se van pronto', value = caddy.thousands(stored.leaving_count)}
     end
     return 'metadata-rows', {rows = rows}, caddy.button('gamepass-catalog.refresh', 'Actualizar el catálogo')
 end

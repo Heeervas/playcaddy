@@ -311,9 +311,9 @@ local function settings()
     if last.code then
         rows[2] = {label = 'Resultado', value = said[last.code]}
     elseif last.at then
-        rows[2] = {label = 'Juegos con carpeta', value = tostring(last.games)}
-        rows[3] = {label = 'Archivos encontrados', value = tostring(last.found)}
-        if last.failed > 0 then rows[4] = {label = 'Archivos que no se pudieron añadir', value = tostring(last.failed)} end
+        rows[2] = {label = 'Juegos con carpeta', value = caddy.thousands(last.games)}
+        rows[3] = {label = 'Archivos encontrados', value = caddy.thousands(last.found)}
+        if last.failed > 0 then rows[4] = {label = 'Archivos que no se pudieron añadir', value = caddy.thousands(last.failed)} end
     end
     return 'metadata-rows', {rows = rows}, caddy.button('extra-metadata.scan_library', 'Buscar en toda la biblioteca')
 end

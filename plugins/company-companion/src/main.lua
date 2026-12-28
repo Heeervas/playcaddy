@@ -154,8 +154,8 @@ local function settings()
     local summary = chain.live()
     local rows = {{label = 'Último repaso', value = summary and caddy.day(summary.at) or 'Nunca'}}
     if summary then
-        rows[2] = {label = 'Juegos repasados', value = tostring(summary.games)}
-        rows[3] = {label = 'Estudios y editoras', value = tostring(summary.companies)}
+        rows[2] = {label = 'Juegos repasados', value = caddy.thousands(summary.games)}
+        rows[3] = {label = 'Estudios y editoras', value = caddy.thousands(summary.companies)}
     end
     return 'metadata-rows', {rows = rows}, caddy.button('company-companion.refresh', 'Repasar los estudios y las editoras')
 end
