@@ -77,9 +77,18 @@ test "a store's game is a session from its own start to the last time it was see
         pass(mut app, 100)?
         assert app.active.is_some() && played(app)?.is_empty()
         let gone = std.sys.Clock.now() / 1_000_000_000
-        // Without an answer from Windows there is nothing seen either.
+        // Without an answer from Windows nothing is known: the game may still run, and it does.
         std.sys.Fs.remove("/running")?
-        pass(mut app, 45)?
+        pass(mut app, 60)?
+        assert app.active.is_some()
+        std.sys.write_text("/running", "${others}1090|C:\\Games\\Doom\\doom2.exe\n")?
+        pass(mut app, 10)?
+        gone = std.sys.Clock.now() / 1_000_000_000
+        // Half a minute without it, looked at and seen.
+        std.sys.write_text("/running", others)?
+        pass(mut app, 25)?
+        assert app.active.is_some()
+        pass(mut app, 15)?
         assert app.active.is_none() && app.store_game.is_none() && app.tracker.state == .Idle
         let found = played(app)?
         assert found.len() == 1 && found[0].0 == 1 && found[0].1.starts_with("1970-01-01T00:16:48")
@@ -93,7 +102,7 @@ test "a store's game is a session from its own start to the last time it was see
 }
 
 @tag("db_native")
-test "the wait for a store's game ends after five minutes, with another game or with the window" {
+test "the wait for a store's game ends after five minutes or with another game, and begins with the first time he asked" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } { provide { HandedOver, Desk } {
         let app = store_profile()?
         handle_deep_link(mut app, .LaunchGame("1"))?
@@ -114,20 +123,20 @@ test "the wait for a store's game ends after five minutes, with another game or 
         std.sys.write_text("/running", "9000|C:\\Games\\Doom\\doom.exe\n")?
         pass(mut app, 5)?
         assert app.active.is_none() && app.store_game is .Some(game) && game.plan.game_id == 2
-        app.stop_waiting()
-        assert app.store_game.is_none()
+        // Asked for again it is the same wait, so what started meanwhile counts.
+        let second = std.sys.Clock.now() / 1_000_000_000
+        pass(mut app, 1)?
+        handle_deep_link(mut app, .LaunchGame("2"))?
+        std.sys.write_text("/running", "$second|C:\\Games\\Doom 3\\d3.exe\n")?
+        pass(mut app, 3)?
+        assert app.tracker.active_game_id == .Some(2)
+        app.finish_game()?
+        std.sys.write_text("/running", "")?
         // Folders that are not only this game's, and none at all: it opens and is not timed.
         for id in [3i64, 4, 5, 6, 7] {
             handle_deep_link(mut app, .LaunchGame("$id"))?
             assert app.store_game.is_none() && std.sys.Fs.read_text("/handed")? == "steam steam://rungameid/62$id"
         }
-        // Being played, closing the window leaves it alone.
-        std.sys.write_text("/running", "")?
-        handle_deep_link(mut app, .LaunchGame("2"))?
-        std.sys.write_text("/running", "9000|C:\\Games\\Doom 3\\d3.exe\n")?
-        pass(mut app, 3)?
-        app.stop_waiting()
-        assert app.active.is_some() && app.store_game.is_some()
     } }
 }
 
@@ -147,4 +156,46 @@ test "a folder that is a link is followed to where Windows says the program is" 
         pass(mut app, 3)?
         assert app.active.is_some()
     } }
+}
+
+/// The window: the first time he asks for a game and closes it; afterwards it only says that it was opened again.
+priv layer AskAndClose: Frontend needs { std.sys.Fs, std.sys.Clock, GameHost } {
+    fn run(mut app: AppRuntime, _request: Startup) -> u8 {
+        if std.sys.Fs.exists("/opened") ?? false {
+            std.sys.write_text("/again", "${std.sys.Clock.now() / 1_000_000_000}") catch { _ => return 3 }
+            return 0
+        }
+        handle_deep_link(mut app, .LaunchGame("1")) catch { _ => return 3 }
+        // Meanwhile he opens PlayCaddy again from the desktop.
+        let _: () = {
+            std.sys.write_text("/opened", "")?
+            std.sys.Fs.make_dir_all("/profile/inbox")?
+            std.sys.write_text("/profile/inbox/1.uri", "desktop")?
+        } catch { _ => return 3 }
+        0
+    }
+}
+
+/// Nothing runs until a minute after the start, and then the game does for two.
+priv layer LaterDoom: Programs needs { std.sys.Clock } {
+    fn running() -> Vec<RunningProgram> fails { AppError } {
+        let now = std.sys.Clock.now() / 1_000_000_000
+        if now < 60 || now > 180 { return [] }
+        [RunningProgram { path: "C:\\Games\\Doom\\doom.exe", started_ns: 59 * 1_000_000_000 }]
+    }
+}
+
+@tag("db_native")
+test "a window closed before the store opens the game still times it, and without a game the app ends by itself" {
+    for comes in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Process.Test } { provide { HandedOver } { provide { AskAndClose } {
+            let app = store_profile()?
+            let ended = if comes { provide { LaterDoom } { primary("/profile", Startup {})? } } else { provide { NoPrograms } { primary("/profile", Startup {})? } }
+            let s = std.sys.Clock.now() / 1_000_000_000
+            assert ended == 0 && std.sys.Fs.exists("/again")?
+            let found = played(app)?
+            if comes { assert found.len() == 1 && found[0].0 == 1 && found[0].2 >= 115 && found[0].2 <= 122 && s < 230 }
+            else { assert found.is_empty() && s >= 300 && s < 310 }
+        } } }
+    }
 }
