@@ -44,6 +44,10 @@ priv struct Live {
     facets: FacetsPanel = FacetsPanel {},
     facets_seen: u64 = 0,
     looks: PluginLooks = PluginLooks {},
+    /// The actions of the page on show may have been replaced since they were read.
+    actions_old: bool = false,
+    /// Fullscreen: the game he started before it was known in how many ways it can start.
+    launching: Option<i64> = .None,
 }
 
 /// The video that the big screen shows behind a game, and whether it is a long one.
@@ -127,6 +131,7 @@ priv fn navigate(mut live: Live, mode: playcaddy.model.ThemeMode, target: Option
     live.wait_neutral = true
     live.message = ""
     live.resume = false
+    live.launching = .None
     let chosen = if target.is_some() { target } else { live.state.nav.selected_id }
     live.state.microtrailer.reset_target()
     live.state.hovered_game_id = .None
@@ -318,12 +323,11 @@ priv struct AudioHooks {
 priv fn fullscreen_intent(mut live: Live, intent: playcaddy.fullscreen.FullscreenIntent, now: u64) {
     match intent {
         .LaunchGame(id) => if !another_runs(mut live, id) {
-            // From its page, a game with several ways to start asks which; the usual one is a second press away.
-            if offers_choice(live, id) {
-                open_layer(mut live, .Actions)
-                aura_sync(mut live)
-                live.state.frame.mark_dirty()
-            } else { live.pending.push(.Link(.LaunchGame("$id"))) }
+            live.launching = .Some(id)
+            // A read that failed is not asked for again by itself.
+            if !live.fetching && !actions_current(live, id) { live.requested = .None }
+            aura_sync(mut live)
+            live.state.frame.mark_dirty()
         },
         .ResumeRunningGame(id) => {
             live.resume = live.focused && live.state.playing_game_id == .Some(id)
@@ -362,9 +366,45 @@ priv fn fullscreen_intent(mut live: Live, intent: playcaddy.fullscreen.Fullscree
     }
 }
 
+/// Whether the actions that came with the page of this game are the stored ones, by their present numbers.
+priv fn actions_current(live: Live, id: i64) -> bool {
+    live.state.metadata.game_id == id && !live.actions_old && !live.drawer.saving.contains(id)
+}
+
+/// The actions of this game are being replaced, and their numbers with them. What offers them closes: a choice made there
+/// could start another one. The big screen closes its own in `aura_sync`.
+priv fn actions_replaced(mut live: Live, id: i64) {
+    if live.state.metadata.game_id == id { live.actions_old = true }
+    if live.drawer.menu.game != id { return }
+    live.drawer.menu.old = true
+    let .Some(at) = live.drawer.menu.steps.find_index({ s => s.level == .Actions }) else { return }
+    if at > 0 {
+        live.drawer.menu.steps.truncate(at)
+        live.drawer.menu.aim = MenuAim {}
+    } else if live.desktop.overlay == .Some(.ContextActions(id)) { live.desktop.overlay = .None }
+}
+
+/// They have been replaced, or may have been: nothing offers them until they are read again.
+priv fn actions_read_again(mut live: Live, id: i64) {
+    actions_replaced(mut live, id)
+    if live.state.nav.selected_id == .Some(id) { live.requested = .None }
+    if live.desktop.overlay == .Some(.ContextActions(id)) { drawer_ask(mut live, .Facts(id)) }
+}
+
+/// Plugins have written to these games.
+priv fn plugins_replaced(mut live: Live, games: Vec<i64>) {
+    if games.is_empty() { return }
+    for id in games { actions_read_again(mut live, id) }
+    project(mut live)
+}
+
 /// Starts the action he picked, under the same rules as Iniciar.
 priv fn launch_action(mut live: Live, id: i64, origin: str, ordinal: i64) {
     if another_runs(mut live, id) { return }
+    if live.drawer.saving.contains(id) {
+        live.message = "Se están guardando los cambios de este juego. Vuelve a elegir en un momento."
+        return
+    }
     if live.state.playing_game_id == .Some(id) {
         live.resume = true
         return
