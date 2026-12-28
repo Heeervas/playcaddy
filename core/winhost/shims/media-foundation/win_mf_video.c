@@ -96,6 +96,7 @@ struct pc_video {
     IMFSourceReader *reader;
     bool loop;
     bool uses_d3d11;
+    bool broken; /* The reader failed for good, and takes no more calls. */
     bool has_frame_since_start; /* Stops an empty stream from looping forever. */
     uint32_t loop_index;
 
@@ -134,6 +135,19 @@ static pc_status video_fail(uint32_t *os_error, HRESULT hr)
     default:
         return PC_ERR_OS;
     }
+}
+
+/*
+ * What went wrong first: with the graphics card gone, whatever is asked next fails in a way of its
+ * own, and only a new context helps.
+ */
+static HRESULT first_cause(const pc_video_context *context, HRESULT hr)
+{
+    if (FAILED(hr) && context->device != NULL &&
+        FAILED(ID3D11Device_GetDeviceRemovedReason(context->device))) {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    return hr;
 }
 
 /* ---- Context -------------------------------------------------------------------------- */
@@ -466,8 +480,9 @@ pc_status pc_video_open(pc_video_context *context, const char *path, bool loop, 
     if (context->device_manager != NULL) {
         hr = open_reader(wide_path, context->device_manager, &video->reader);
         video->uses_d3d11 = SUCCEEDED(hr);
+        hr = first_cause(context, hr);
     }
-    if (FAILED(hr)) {
+    if (FAILED(hr) && hr != DXGI_ERROR_DEVICE_REMOVED) {
         hr = open_reader(wide_path, NULL, &video->reader);
     }
     pc_free(wide_path);
@@ -478,6 +493,7 @@ pc_status pc_video_open(pc_video_context *context, const char *path, bool loop, 
         hr = limit_width(video, max_width, info);
     }
     if (FAILED(hr)) {
+        hr = first_cause(context, hr);
         pc_video_close(video);
         *info = (pc_video_info){0};
         return video_fail(os_error, hr);
@@ -594,6 +610,7 @@ pc_status pc_video_next_frame(pc_video *video, pc_video_frame *frame, uint32_t *
         HRESULT hr = IMFSourceReader_ReadSample(video->reader, VIDEO_STREAM, 0, NULL, &flags,
                                                 &timestamp, &sample);
         if (SUCCEEDED(hr) && (flags & MF_SOURCE_READERF_ERROR) != 0) {
+            video->broken = true;
             hr = E_FAIL;
         }
         if (SUCCEEDED(hr) && (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0) {
@@ -607,7 +624,7 @@ pc_status pc_video_next_frame(pc_video *video, pc_video_frame *frame, uint32_t *
             IMFSample_Release(sample);
         }
         if (FAILED(hr)) {
-            return video_fail(os_error, hr);
+            return video_fail(os_error, first_cause(video->context, hr));
         }
 
         if (got_frame) {
@@ -626,7 +643,7 @@ pc_status pc_video_next_frame(pc_video *video, pc_video_frame *frame, uint32_t *
             }
             hr = seek_reader(video, 0);
             if (FAILED(hr)) {
-                return video_fail(os_error, hr);
+                return video_fail(os_error, first_cause(video->context, hr));
             }
             video->loop_index++;
         }
@@ -641,7 +658,9 @@ void pc_video_close(pc_video *video)
     }
     if (video->reader != NULL) {
         /* Drops queued samples while the decoder still exists. Closing continues if it fails. */
-        (void)IMFSourceReader_Flush(video->reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS);
+        if (!video->broken) {
+            (void)IMFSourceReader_Flush(video->reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS);
+        }
         IMFSourceReader_Release(video->reader);
     }
     if (video->uses_d3d11) {
