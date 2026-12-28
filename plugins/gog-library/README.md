@@ -12,7 +12,8 @@ only through the app (`fs.read`, `http.request`, `auth.request`); it never sees 
 
 A game is its **product id**. The file must be about the id of its name, and one whose `rootGameId` is another is an extra and is left out.
 
-The first page of `getFilteredProducts`. More pages are not asked for yet.
+Every page of `getFilteredProducts`, up to `totalPages`. One call has steps to read some 300 games; when a page
+fails, comes empty too soon or does not fit, the games that came are kept and he reads how many of his games that was.
 
 Games go to `games.propose` 50 at a time. Without an account and without files a sync does nothing, which is no
 failure; pressed by him, it says to connect the account first. Everything only adds: nothing missing, unreadable

@@ -106,6 +106,34 @@ test('the account adds the rest and never says that a game is not installed', fu
     assert(resolve('settings.' .. plugin).rows[1].value == 'Conectada')
 end)
 
+-- Three pages of one game each; `answer` may give another for a page.
+local function pages(answer)
+    return function(url)
+        local n = tonumber(url:match('&page=(%d+)$'))
+        local body = answer(n) or '{"page":' .. n .. ',"totalPages":3,"totalProducts":3,"products":[{"id":' .. n .. ',"title":"G"}]}'
+        return encode({status_code = body == 'refused' and 503 or 200, body = body})
+    end
+end
+
+test('every page is read', function()
+    web = pages(function() end)
+    local rows, count = nil, nil
+    assert(background().ok)
+    local rows, count = proposed()
+    assert(count == 3 and rows['3'].name == 'G' and #sent('http.request') == 3)
+end)
+
+test('a list that stops before its end is said as far as it got, and nothing goes missing', function()
+    for _, last in ipairs({'refused', '{"totalPages":3,"totalProducts":3,"products":[]}', (' '):rep(READABLE)}) do
+        calls = {}
+        web = pages(function(n) return n == 3 and last end)
+        local reply = background()
+        assert(reply.code == 'partial' and reply.error == 'Se trajeron 2 de tus 3 juegos de GOG, el resto sigue como estaba')
+        local rows, count = proposed()
+        assert(count == 2 and rows['1'].is_installed == nil and not kv.last)
+    end
+end)
+
 test('an answer of the store that is no list, or a refused write, is a failure said in plain words', function()
     web = function() return '{"status_code":429,"body":"slow down"}' end
     assert(said_well(background(), 'web_failed'))

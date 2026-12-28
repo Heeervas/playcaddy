@@ -27,20 +27,26 @@ local function decode(s)
         pos = pos + 4
         return tonumber(assert(h), 16)
     end
+    -- Plain searches cost no steps for each byte, and an answer of a store is one long string full of escapes.
+    local slash = 0
     local function quoted()
         local parts
         pos = pos + 1
         while true do
-            local stop = assert(find(s, '["\\%c]', pos))
-            local text, c = sub(s, pos, stop - 1), sub(s, stop, stop)
-            pos = stop + 1
-            if not parts and c == '"' then return text end
+            if slash < pos then slash = find(s, '\\', pos, true) or #s + 1 end
+            local stop = find(s, '"', pos, true)
+            if stop and stop < slash then
+                local text = sub(s, pos, stop - 1)
+                pos = stop + 1
+                if not parts then return text end
+                parts[#parts + 1] = text
+                return table.concat(parts)
+            end
+            assert(slash < #s)
             parts = parts or {}
-            parts[#parts + 1] = text
-            if c == '"' then return table.concat(parts) end
-            assert(c == '\\')
-            local esc = s:sub(pos, pos)
-            pos = pos + 1
+            parts[#parts + 1] = sub(s, pos, slash - 1)
+            local esc = sub(s, slash + 1, slash + 1)
+            pos = slash + 2
             if esc == 'u' then
                 local n = hex()
                 if n >= 55296 and n <= 56319 then
@@ -174,6 +180,11 @@ local said = {
 local function failure(code)
     return encode({ok = false, code = code, error = said[code]})
 end
+-- The list ended before its end: he reads how far it got.
+local function partial(found, what)
+    local got = encode(#found.items) .. ' de tus ' .. (found.total and encode(found.total) .. ' ' or '') .. what
+    return encode({ok = false, code = 'partial', error = 'Se trajeron ' .. got .. ' de ' .. label .. ', el resto sigue como estaba'})
+end
 
 local function document(v)
     if type(v) ~= 'string' then return nil end
@@ -202,7 +213,7 @@ local function installed(row, directory, size)
 end
 
 local patterns = {'goggame-*.info'}
-local endpoint = 'https://embed.gog.com/account/getFilteredProducts?mediaType=1'
+local endpoint = 'https://embed.gog.com/account/getFilteredProducts?mediaType=1&page='
 
 local function store_id(v)
     if valid_id(v) then return encode(v) end
@@ -229,17 +240,6 @@ local function scan_file(file, rows)
     return true
 end
 
-local function web_games(page)
-    local items = record(page) and page.products
-    if not is_list(items) then return nil end
-    local rows = {}
-    for _, item in ipairs(items) do
-        local id = record(item) and store_id(item.id)
-        if id then rows[id] = game(id, item.title) end
-    end
-    return rows
-end
-
 local PLAY = 'Abrir en GOG Galaxy'
 
 -- The app keeps his session and adds it to the request; here it is only a word that names it.
@@ -248,9 +248,32 @@ local function account()
     return reply and text(reply.handle)
 end
 
-local function fetch(url, handle)
+-- Reading an answer costs steps for each byte, and one call has steps for about this many.
+local READABLE = 230000
+local function fetch(url, handle, room)
     local reply = rpc('http.request', {url = url, auth_handle = handle, timeout_ms = 10000, max_response_bytes = 900000})
-    if reply and reply.status_code == 200 then return document(reply.body) end
+    local body = reply and reply.status_code == 200 and reply.body
+    if type(body) == 'string' and #body <= room then return document(body), room - #body end
+end
+
+-- The list of his games, `whole` only when the last page that GOG announced has been read.
+local function web_games(handle)
+    local found, room = {items = {}}, READABLE
+    local number, last = 0, 1
+    while number < last do
+        local page
+        page, room = fetch(endpoint .. encode(number + 1), handle, room)
+        if not record(page) or not is_list(page.products) then return found end
+        number, last = number + 1, valid_id(page.totalPages) and page.totalPages or last
+        found.total = valid_id(page.totalProducts) and page.totalProducts or nil
+        if #page.products == 0 and last > 1 then return found end
+        for _, item in ipairs(page.products) do
+            local id = record(item) and store_id(item.id)
+            if id then found.items[#found.items + 1] = game(id, item.title) end
+        end
+    end
+    found.whole = true
+    return found
 end
 
 local function save(key, value, step)
@@ -301,8 +324,9 @@ local function sync(p, pressed)
         end
     end
     local handle = account()
-    local online = handle and web_games(fetch(endpoint, handle))
-    for id, row in pairs(online or {}) do
+    local online = handle and web_games(handle)
+    for _, row in ipairs(online and online.items or {}) do
+        local id = row.store_game_id
         if rows[id] then
             rows[id].name = rows[id].name or row.name
         else
@@ -315,7 +339,9 @@ local function sync(p, pressed)
     end
     local saved, sent = propose(rows, step)
     if not saved then return failure('not_saved') end
-    if handle and not online then return failure('web_failed') end
+    if online and not online.whole then
+        return #online.items > 0 and partial(online, 'juegos') or failure('web_failed')
+    end
     if broken > 0 and understood == 0 then return failure('unreadable') end
     if pressed and not handle and sent == 0 then return failure('no_account') end
     if handle or files then save('last', {at = p.generated_at, account = handle ~= nil}, step) end
