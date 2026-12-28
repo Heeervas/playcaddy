@@ -245,8 +245,33 @@ local function nonneg_int(n, limit)
     return type(n) == 'number' and n >= 0 and n <= limit and n % 1 == 0
 end
 
-local function failure(reason)
-    return encode({ok = false, error = reason})
+-- What he reads when something fails. `code` is for the tests and whoever looks at the job.
+local NOT_READABLE, NOT_KEPT = 'No se pudo leer la lista de juegos', 'No se pudo guardar por dónde iba la importación'
+local said = {
+    missing_list = 'Todavía no hay forma de elegir desde aquí el archivo con la lista de juegos',
+    invalid_path = 'El archivo de la lista tiene que estar en la carpeta de importación',
+    unknown_format = 'La lista de juegos tiene que ser un archivo CSV, de texto o JSON',
+    file_too_large = 'La lista de juegos es demasiado grande, divídela en varias de 200 juegos como mucho',
+    malformed_csv = 'La lista de juegos tiene unas comillas sin cerrar o mal puestas',
+    malformed_json = 'La lista de juegos no es un JSON correcto',
+    missing_title_column = 'A la lista de juegos le falta la columna con el título',
+    duplicate_column = 'La lista de juegos tiene una columna repetida',
+    file_changed = 'La lista de juegos cambió mientras se importaba, vuelve a empezar',
+    proposal_failed = 'Hay juegos de la lista que no se pudieron añadir',
+    enqueue_failed = 'La importación se quedó a medias, vuelve a intentarlo',
+    read_failed = NOT_READABLE,
+    partial_file = NOT_READABLE,
+    invalid_header = NOT_READABLE,
+    state_failed = NOT_KEPT,
+    invalid_job = 'Simple Game Import no entendió lo que se le pidió',
+    unknown_action = 'Simple Game Import no conoce esa acción',
+}
+said.content_too_large, said.too_many_rows = said.file_too_large, said.file_too_large
+said.expected_json_array, said.missing_request_id = said.malformed_json, said.invalid_job
+said.unknown_job = said.unknown_action
+
+local function failure(code)
+    return encode({ok = false, code = code, error = said[code]})
 end
 
 local function hex8(n)
@@ -309,14 +334,6 @@ local function save(key, value, previous)
     return rpc_write('kv.set', {key = key, value = value, idempotency_key = compact_key('kv', key, value.rev)})
 end
 
--- A queued job may arrive with its body nested under `payload`.
-local function job_body(raw)
-    local p = decode(raw)
-    local body = p.payload or p
-    assert(type(body) == 'table')
-    return body, p.job_id, p.kind
-end
-
 local function progress(job, id, percent, status)
     if job == nil then return end
     rpc('jobs.progress', {job_id = job, game_id = id, percent = percent, current = percent, total = 100, status = status})
@@ -324,11 +341,11 @@ end
 
 function initialize() return '{"protocol":1}' end
 function shutdown() return '{"ok":true}' end
-function library_sync() return 'null' end
+function library_sync() return '{"ok":true}' end
 function metadata_resolve() return 'null' end
 
 -- Sized so that every full multi-page import stays comfortably inside the
--- 500k-step and 16 MiB persistent-VM sandbox limits across all 20 pages.
+-- 10-million-step and 16 MiB persistent-VM sandbox limits across all 20 pages.
 local PAGE, MAX_SCAN, MAX_INLINE, MAX_FILE, MAX_ROWS, MAX_NOTES = 10, 200, 8192, 8192, 200, 10
 local extensions = {csv = 'csv', tsv = 'csv', txt = 'lines', ndjson = 'lines', jsonl = 'lines', json = 'json'}
 local columns = {title = 'title', name = 'title', platform = 'platform', source = 'source',
@@ -511,8 +528,8 @@ local function propose(game)
         actions[#actions + 1] = {ordinal = #actions, name = name, action_type = kind, path = path, arguments = '',
             working_dir = folder, is_play_action = true}
     end
-    if game.uri then add('Play', 'url', game.uri, '') end
-    if game.program then add('Play', 'file', game.program, game.directory and '{InstallDir}' or '') end
+    if game.uri then add('Jugar', 'url', game.uri, '') end
+    if game.program then add('Jugar', 'file', game.program, game.directory and '{InstallDir}' or '') end
     -- Compact digest covers every field: an edited row is a new write, a retry is not.
     return rpc_write('games.propose', {source = PLUGIN, store_game_id = game.identity, name = game.title,
         platform = game.platform, source_name = game.source, tags = game.tags[1] and game.tags or nil,
@@ -736,7 +753,7 @@ end
 
 function action_invoke(raw)
     local p = decode(raw)
-    if (p.action or p.action_id or p.id) ~= 'simple-game-import.import' then return failure('unknown_action') end
+    if p.action_id ~= 'simple-game-import.import' then return failure('unknown_action') end
     local job, reason = validate_request(p, false)
     if not job then return failure(reason) end
     if not enqueue(job) then return failure('enqueue_failed') end
@@ -745,7 +762,7 @@ end
 
 local function finish(state, job, reason, ckpt_key, ckpt, src_key)
     local previous = load('last_import')
-    local summary = {status = reason or 'done'}
+    local summary = {status = reason or 'done', at = state.at}
     for _, name in ipairs(counters) do summary[name] = state[name] end
     local saved = previous ~= nil and save('last_import', summary, previous) ~= nil
     if not saved and not reason then reason = 'state_failed' end
@@ -756,16 +773,17 @@ local function finish(state, job, reason, ckpt_key, ckpt, src_key)
     if saved and src_key and (state.inline or ckpt and ckpt.has_src) then
         save(src_key, {}, {rev = (ckpt and ckpt.src_rev) or 1})
     end
-    progress(job, nil, 100, reason or (state.failed > 0 and 'partial') or 'imported')
-    summary.ok = reason == nil and state.failed == 0
-    summary.error = reason or (state.failed > 0 and 'proposal_failed') or nil
+    local code = reason or (state.failed > 0 and 'proposal_failed') or nil
+    progress(job, nil, 100, code and said[code] or 'Lista de juegos importada')
+    summary.ok, summary.code, summary.error = code == nil, code, said[code]
     summary.notes = state.notes[1] and state.notes or nil
     return encode(summary)
 end
 
-local function import_page(p, job)
+local function import_page(p, job, at)
     local state, bad = validate_request(p, true)
     if not state then return failure(bad) end
+    state.at = at
     local req_hash = digest16(state.request)
     local ckpt_key, src_key = 'ckpt:' .. req_hash, 'src:' .. req_hash
     local source, problem = load_text(state, src_key)
@@ -842,7 +860,7 @@ local function import_page(p, job)
     -- Nothing accepted usually means Core is unavailable. Fail without moving on,
     -- so a retry repeats this page with the same keys.
     if failed > 0 and accepted == 0 then
-        progress(job, nil, 100, 'proposal_failed')
+        progress(job, nil, 100, said.proposal_failed)
         return failure('proposal_failed')
     end
     if pos > #source then return finish(state, job, nil, ckpt_key, ckpt, src_key) end
@@ -870,29 +888,32 @@ local function import_page(p, job)
     local next_job = {request = state.request, format = state.format, offset = pos, size = #source, digest = digest,
         path = state.path, inline = has_src or nil, notes = state.notes[1] and state.notes or nil}
     for _, name in ipairs(counters) do next_job[name] = state[name] end
-    progress(job, nil, math.floor(pos * 100 / #source), 'importing')
+    progress(job, nil, math.floor(pos * 100 / #source), 'Importando la lista de juegos')
     if not enqueue(next_job) then return failure('enqueue_failed') end
     return encode({ok = true, continued = true, rows = state.rows, next_offset = pos})
 end
 
 function job_run(raw)
-    local p, job, kind = job_body(raw)
-    if kind and kind ~= 'simple-game-import.import' then return failure('unknown_job') end
-    return import_page(p, job)
+    local p = decode(raw)
+    if p.kind ~= 'simple-game-import.import' then return failure('unknown_job') end
+    return import_page(p.payload, p.job_id, p.generated_at)
 end
 
+-- No slot of a game: a list has no game, and a press cannot carry the file yet.
 function ui_resolve(raw)
     local p = decode(raw)
     if p.slot ~= 'settings.simple-game-import' then return 'null' end
     local last = load('last_import') or {}
-    local summary = 'Never'
+    local rows = {{label = 'Última importación', value = 'Nunca'}}
     if last.status then
-        summary = string.format('%.0f added or updated, %.0f duplicates, %.0f rejected, %.0f failed',
-            last.proposed, last.duplicates, last.rejected, last.failed)
-        if last.status ~= 'done' then summary = summary .. ' (stopped: ' .. last.status:gsub('_', ' ') .. ')' end
+        local year, month, date = tostring(last.at):match('^(%d+)%-(%d+)%-(%d+)')
+        rows[1].value = year and date .. '/' .. month .. '/' .. year or 'Sin fecha'
+        rows[2] = {label = 'Juegos añadidos o puestos al día', value = encode(last.proposed)}
+        for _, count in ipairs({{'Repetidos en la lista', last.duplicates}, {'Filas con datos no válidos', last.rejected},
+            {'Juegos que no se pudieron añadir', last.failed}}) do
+            if count[2] > 0 then rows[#rows + 1] = {label = count[1], value = encode(count[2])} end
+        end
+        if last.status ~= 'done' then rows[#rows + 1] = {label = 'Se paró porque', value = said[last.status]} end
     end
-    return encode({slot = p.slot, component = 'metadata-rows', payload = {rows = {
-        {label = 'Formats', value = 'CSV, one title or JSON object per line, JSON array'},
-        {label = 'Columns', value = 'title, platform, source, install_dir, executable, play_uri, tags, playtime_minutes'},
-        {label = 'Last import', value = summary}}}})
+    return encode({slot = p.slot, component = 'metadata-rows', payload = {rows = rows}})
 end

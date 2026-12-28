@@ -40,7 +40,7 @@ end
 local function import(content, format, path)
     clicks = clicks + 1
     calls['games.propose'], calls['jobs.enqueue'] = {}, {}
-    local queued = decode(action_invoke(encode({action = 'simple-game-import.import', content = content, format = format,
+    local queued = decode(action_invoke(encode({action_id = 'simple-game-import.import', content = content, format = format,
         path = path, request_id = 'click' .. clicks})))
     if not queued.ok then return queued end
     local result, i = nil, 0
@@ -52,7 +52,7 @@ local function import(content, format, path)
 end
 
 test('import a quoted CSV with every column', function()
-    assert(decode(initialize('{}')).protocol == 1 and library_sync('{}') == 'null')
+    assert(decode(initialize('{}')).protocol == 1 and decode(library_sync('{}')).ok)
     assert(metadata_resolve('{}') == 'null' and decode(shutdown('{}')).ok)
     file = '\239\187\191Title,Platform,Source,Install Dir,Executable,Play URI,Tags,playtime_minutes,Extra\r\n'
         .. '"Quest, ""Deluxe""",PC,Disc,D:\\Games\\Quest\\,bin/quest.exe,steam://rungameid/5,"RPG;Co-op;rpg",90,x\r\n\r\n'
@@ -128,26 +128,26 @@ end)
 
 test('broken CSV rejects unclosed quotes, unescaped inner quotes and bad headers', function()
     local result = import('title\nA\n"B', 'csv')
-    assert(result.error == 'malformed_csv' and result.proposed == 1)
-    assert(import('title\nA"B\n', 'csv').error == 'malformed_csv')
-    assert(import('title\nGood\nBad"Quote\n', 'csv').error == 'malformed_csv')
-    assert(import('name,title\nA,B\n', 'csv').error == 'duplicate_column')
-    assert(import('game\nA\n', 'csv').error == 'missing_title_column')
+    assert(result.code == 'malformed_csv' and result.proposed == 1)
+    assert(import('title\nA"B\n', 'csv').code == 'malformed_csv')
+    assert(import('title\nGood\nBad"Quote\n', 'csv').code == 'malformed_csv')
+    assert(import('name,title\nA,B\n', 'csv').code == 'duplicate_column')
+    assert(import('game\nA\n', 'csv').code == 'missing_title_column')
 end)
 
 test('truncated and malformed JSON arrays fail without accepting trailing EOF', function()
     for _, text in ipairs({'[', '[   ', '[{"title":"A"},', '[{"title":"A"},   ', '[{"title":"A"},]',
         '[{"title":"A"}', '[{"title":"A"}] x', '[{"title":"A","title":"B"}]'}) do
-        assert(import(text, 'json').error == 'malformed_json', text)
+        assert(import(text, 'json').code == 'malformed_json', text)
     end
-    assert(import('{}', 'json').error == 'expected_json_array')
+    assert(import('{}', 'json').code == 'expected_json_array')
 end)
 
 test('unescaped raw control bytes and non-RFC JSON whitespace (\\f, \\v) fail', function()
     for _, text in ipairs({'[{"title":"A","extra":"bad\nline"}]', '[{"title":"A","extra":"bad\rline"}]',
         '[{"title":"A\0B"}]', '[{"title":"A","extra":"tab\there"}]',
         '[\12{"title":"A"}]', '[{"title":"A"}\11]', '[{"title":"A"},\12{"title":"B"}]'}) do
-        assert(import(text, 'json').error == 'malformed_json', text)
+        assert(import(text, 'json').code == 'malformed_json', text)
     end
 end)
 
@@ -167,14 +167,14 @@ test('long lists continue via coherent KV checkpoint and detect same-length file
     local same_len = file:gsub('Game K', 'Game X')
     assert(#same_len == #file)
     file = same_len
-    assert(decode(job_run(encode(calls['jobs.enqueue'][2]))).error == 'file_changed')
+    assert(decode(job_run(encode(calls['jobs.enqueue'][2]))).code == 'file_changed')
 end)
 
 test('retry after failed continuation enqueue resumes from checkpoint without double-counting', function()
     local titles = {}
     for i = 1, 21 do titles[i] = 'Title ' .. i end
     file = table.concat(titles, '\n') .. '\n'
-    local initial = decode(action_invoke('{"action":"simple-game-import.import","path":"list.txt","request_id":"retry-21"}'))
+    local initial = decode(action_invoke('{"action_id":"simple-game-import.import","path":"list.txt","request_id":"retry-21"}'))
     assert(initial.ok and #calls['jobs.enqueue'] == 1)
     local job1 = calls['jobs.enqueue'][1]
     -- Fail the continuation enqueue on page 1 after 10 games are proposed + checkpointed.
@@ -186,7 +186,7 @@ test('retry after failed continuation enqueue resumes from checkpoint without do
         end
     end
     local r1 = decode(job_run(encode(job1)))
-    assert(not r1.ok and r1.error == 'enqueue_failed' and #calls['games.propose'] == 10)
+    assert(not r1.ok and r1.code == 'enqueue_failed' and #calls['games.propose'] == 10)
     -- Retry exact same job1, then drain remaining queued continuations: exact proposed=21, duplicates=0!
     custom_reply = nil
     local next_idx = #calls['jobs.enqueue'] + 1
@@ -201,20 +201,20 @@ end)
 
 test('Core refusing or returning null/404/partial failures on games.propose is reported', function()
     denied = function(method) return method == 'games.propose' end
-    assert(import('A\nB', 'lines').error == 'proposal_failed' and store.last_import == nil)
+    assert(import('A\nB', 'lines').code == 'proposal_failed' and store.last_import == nil)
     denied = nil
     for _, bad_reply in ipairs({'{"status_code":404}', 'null', '{"id":false}', '{"id":0,"accepted":false,"imported":false}'}) do
         custom_reply = function(method)
             if method == 'games.propose' then return bad_reply end
         end
-        assert(import('A\nB', 'lines').error == 'proposal_failed' and store.last_import == nil, bad_reply)
+        assert(import('A\nB', 'lines').code == 'proposal_failed' and store.last_import == nil, bad_reply)
     end
     custom_reply = nil
     denied = function(method, p) return method == 'games.propose' and p.name == 'A' end
     local result = import('A\nB', 'lines')
     assert(not result.ok and result.proposed == 1 and result.failed == 1)
     denied = function(method) return method == 'fs.read' end
-    assert(import(nil, nil, 'games.csv').error == 'read_failed')
+    assert(import(nil, nil, 'games.csv').code == 'read_failed')
 end)
 
 test('contradictory and wrong-method write replies are rejected; stored=true works on kv.set', function()
@@ -223,12 +223,12 @@ test('contradictory and wrong-method write replies are rejected; stored=true wor
         custom_reply = function(method)
             if method == 'games.propose' then return bad_reply end
         end
-        assert(import('A', 'lines').error == 'proposal_failed' and store.last_import == nil, bad_reply)
+        assert(import('A', 'lines').code == 'proposal_failed' and store.last_import == nil, bad_reply)
     end
     custom_reply = function(method)
         if method == 'kv.set' then return '{"ok":true,"stored":false}' end
     end
-    assert(import('A', 'lines').error == 'state_failed')
+    assert(import('A', 'lines').code == 'state_failed')
     custom_reply = function(method, p)
         if method == 'kv.set' then store[p.key] = p.value return '{"stored":true}' end
     end
@@ -236,33 +236,33 @@ test('contradictory and wrong-method write replies are rejected; stored=true wor
 end)
 
 test('action_invoke and job_run both validate paths, reserved names and continuations before fs.read', function()
-    assert(decode(action_invoke('{"action":"simple-game-import.import","content":"A","format":"lines"}')).error == 'missing_request_id')
+    assert(decode(action_invoke('{"action_id":"simple-game-import.import","content":"A","format":"lines"}')).code == 'missing_request_id')
     local bad_paths = {'../games.csv', 'sub/../games.csv', 'C:\\games.csv', '\\\\s\\games.csv', '/games.csv',
         'NUL.exe', 'NUL.csv', 'CON.csv', 'AUX.txt', 'PRN.json', 'COM1.csv', 'LPT9.txt', 'CONIN$.csv', 'CONOUT$.csv',
         'COM¹.csv', 'LPT².txt', 'LPT³.json',
         'nul .csv', 'games.csv:ads', 'games|x.csv', 'games\1.csv', 'dir/'}
     for _, path in ipairs(bad_paths) do
-        assert(import(nil, nil, path).error == 'invalid_path', 'action ' .. path)
+        assert(import(nil, nil, path).code == 'invalid_path', 'action ' .. path)
         calls['fs.read'] = nil
         local job_res = decode(job_run(encode({kind = 'simple-game-import.import',
             payload = {request = 'direct1', path = path, format = 'csv'}})))
-        assert(job_res.error == 'invalid_path', 'job_run ' .. path)
+        assert(job_res.code == 'invalid_path', 'job_run ' .. path)
         assert(not calls['fs.read'], 'fs.read called for ' .. path)
     end
     -- Direct job_run with oversized inline content or malformed continuation fields must fail before reads.
     assert(decode(job_run(encode({kind = 'simple-game-import.import',
-        payload = {request = 'direct2', content = ('x'):rep(9000), format = 'lines'}}))).error == 'content_too_large')
+        payload = {request = 'direct2', content = ('x'):rep(9000), format = 'lines'}}))).code == 'content_too_large')
     assert(decode(job_run(encode({kind = 'simple-game-import.import',
-        payload = {request = 'direct3', path = 'games.csv', format = 'csv', offset = 5}}))).error == 'invalid_job')
+        payload = {request = 'direct3', path = 'games.csv', format = 'csv', offset = 5}}))).code == 'invalid_job')
     assert(not calls['fs.read'])
-    assert(import(nil, nil, 'games.exe').error == 'unknown_format' and import(nil, 'csv').error == 'missing_list')
-    assert(import(('x'):rep(9000), 'lines').error == 'content_too_large' and #calls['jobs.enqueue'] == 0)
-    assert(decode(ui_resolve('{"slot":"settings.simple-game-import"}')).payload.rows[3].value == 'Never')
+    assert(import(nil, nil, 'games.exe').code == 'unknown_format' and import(nil, 'csv').code == 'missing_list')
+    assert(import(('x'):rep(9000), 'lines').code == 'content_too_large' and #calls['jobs.enqueue'] == 0)
+    assert(decode(ui_resolve('{"slot":"settings.simple-game-import"}')).payload.rows[1].value == 'Nunca')
 end)
 
 test('files larger than the 8 KiB limit fail cleanly with file_too_large', function()
     file = ('a'):rep(9000)
-    assert(import(nil, nil, 'huge.txt').error == 'file_too_large')
+    assert(import(nil, nil, 'huge.txt').code == 'file_too_large')
 end)
 
 test('1024-space lines stay linear without pattern-too-complex', function()
@@ -287,6 +287,26 @@ test('mixed CRLF, LF and bare CR line endings import every line without tail res
     end
     local res, list, jobs = import(table.concat(lines), 'lines')
     assert(res.ok and res.proposed == 30 and #list == 30 and jobs == 3)
+end)
+
+test('a press on a game says in plain words that it cannot carry the list, and no button offers it', function()
+    local reply = decode(action_invoke('{"action_id":"simple-game-import.import","request_id":"job-4","job_id":4,"game_id":7,'
+        .. '"kind":"action.invoke","now_s":1766880000,"generated_at":"2026-12-28T00:00:00Z"}'))
+    assert(not reply.ok and reply.code == 'missing_list' and reply.error == said.missing_list and not calls['jobs.enqueue'])
+    assert(ui_resolve('{"slot":"game.context_actions","game_id":7}') == 'null')
+    for code, sentence in pairs(said) do assert(sentence:find('^%u') and not sentence:find('_'), code) end
+end)
+
+test('a title that several imported games share is left as it is, and the settings say what happened', function()
+    custom_reply = function(method) if method == 'games.propose' then return '{"ok":true,"accepted":true}' end end
+    local result = import('A\nA\nB', 'lines')
+    assert(result.ok and result.failed == 0)
+    store.last_import.at = '2026-12-28T00:00:00Z'
+    local rows = decode(ui_resolve('{"slot":"settings.simple-game-import"}')).payload.rows
+    assert(rows[1].value == '28/12/2026' and rows[2].value == '2' and rows[3].label == 'Repetidos en la lista' and #rows == 3)
+    import('title\nA"B\n', 'csv')
+    rows = decode(ui_resolve('{"slot":"settings.simple-game-import"}')).payload.rows
+    assert(rows[#rows].value == said.malformed_csv)
 end)
 
 test('8 KiB inline JSON with escaped quotes and newlines stays well under step bounds', function()
