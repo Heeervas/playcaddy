@@ -53,7 +53,8 @@ priv struct MenuStep {
 priv struct MenuAim {
     /// It has moved since the menu opened or since the last key.
     on: bool = false,
-    /// It has moved, or a menu under it has, since `menu_aim` last looked; without that it looks again only when this is due.
+    /// It has moved, or he scrolled a menu under it, since `menu_aim` last looked; without that it looks again only when
+    /// this is due. A menu that moves by itself counts only while no submenu is open.
     moved: bool = false,
     due: Option<u64> = .None,
     /// It is on the line whose submenu is open. The time to get there starts when it leaves, however long it rested.
@@ -68,9 +69,9 @@ priv struct MenuAim {
     since: u64 = 0,
 }
 
-/// A menu as it is on screen: its card and the part of each line in sight, by the line's id.
+/// A menu as it is on screen: its card, the part of each line in sight, by the line's id, and how far it is scrolled.
 @derive(Eq)
-priv struct MenuSpot { card: ui.Rect, rows: Vec<(str, ui.Rect)> = [] }
+priv struct MenuSpot { card: ui.Rect, rows: Vec<(str, ui.Rect)> = [], scrolled: f32 = 0.0 }
 
 /// Resting this long on a line opens its submenu.
 priv const MENU_REST: u64 = 90_000_000
@@ -113,8 +114,10 @@ priv struct MenuState {
 priv fn open_choices(mut live: Live, id: i64) {
     let .Some(row) = live.rows.get_view(id) else { return }
     if live.state.nav.selected_id != .Some(id) || !live.state.splits(row) { return }
-    live.drawer.split = true
+    let before = live.desktop.overlay
     live.desktop.open_context_actions()
+    // Only for the menu that opens now: left behind, it would hang his next right click from the button too.
+    live.drawer.split = live.desktop.overlay != before
 }
 
 priv fn menu_open(mut live: Live, id: i64) {
@@ -367,6 +370,7 @@ priv fn menu_home(mut live: Live) {
     live.drawer.menu.aim.from_x = live.drawer.x
     live.drawer.menu.aim.from_y = live.drawer.y
     live.drawer.menu.aim.nearest = .None
+    live.drawer.menu.aim.due = .None
 }
 
 /// It has set off, and has this long to get nearer.
@@ -592,7 +596,9 @@ priv fn menu_spots(live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>) 
             continue
         }
         let list = scene.rect_of(playcaddy.renderer.menu_list_id(i)) ?? card
-        let spot = MenuSpot { card }
+        // From the same frame as its lines: the toolkit's own figure is already ahead of them after a wheel.
+        let lines = scene.rect_of(playcaddy.renderer.menu_list_id(i).child("rows")) ?? list
+        let spot = MenuSpot { card, scrolled: list.y - lines.y }
         for item in panes[i].items {
             let .Some(r) = scene.rect_of(playcaddy.renderer.menu_row_id(i, item.id)) else { continue }
             let top = std.f32.max(r.y, list.y)
@@ -602,6 +608,14 @@ priv fn menu_spots(live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>) 
         out.push(.Some(move spot))
     }
     out
+}
+
+/// Whether he has scrolled one of the menus that were already there.
+priv fn menu_scrolled(before: Vec<Option<MenuSpot>>, after: Vec<Option<MenuSpot>>) -> bool {
+    for i in 0..std.num.min(before.len(), after.len()) {
+        if before[i] is .Some(was) && after[i] is .Some(spot) && std.f32.abs(was.scrolled - spot.scrolled) >= 0.5 { return true }
+    }
+    false
 }
 
 /// Once per turn while the menu is open, against the clock of the turn. It asks for no frame until a line, a submenu or
@@ -616,8 +630,9 @@ priv fn menu_tick(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg
         // A frame that only paints what is under the pointer moves nothing; any other may have laid out or scrolled.
         if menu_stale(mut live, scene.frames.wrapping_sub(scene.hover_fast_hits)) {
             let spots = menu_spots(live, scene)
-            // A line that comes under a pointer at rest counts as if he had moved to it.
-            if spots != live.drawer.menu.spots { live.drawer.menu.aim.moved = true }
+            // A line that comes under a pointer at rest counts as if he had moved to it. Not while a submenu is open: a
+            // late answer that makes its menu grow would close it, and he has done nothing.
+            if spots != live.drawer.menu.spots && (live.drawer.menu.steps.len() == 1 || menu_scrolled(live.drawer.menu.spots, spots)) { live.drawer.menu.aim.moved = true }
             changed = menu_settle(mut live, spots)
             live.drawer.menu.spots = move spots
         }
@@ -646,7 +661,8 @@ priv fn menu_resized(mut live: Live, window: ui.Size) -> bool {
     true
 }
 
-/// Keeps every menu where it was first seen, and starts a new one level with its line as it is on screen.
+/// Keeps every menu where it was first seen, and each submenu level with its line as it is on screen: the line moves when
+/// others come before it, when its menu makes room for them and when that is scrolled.
 priv fn menu_settle(mut live: Live, spots: Vec<Option<MenuSpot>>) -> bool {
     let changed = false
     for i in 0..std.num.min(spots.len(), live.drawer.menu.steps.len()) {
@@ -656,11 +672,13 @@ priv fn menu_settle(mut live: Live, spots: Vec<Option<MenuSpot>>) -> bool {
         }
     }
     for i in 1..live.drawer.menu.steps.len() {
-        if live.drawer.menu.steps[i].anchor.is_some() || i > spots.len() { continue }
+        if i > spots.len() { break }
         if spots[i - 1] is .Some(before) && live.drawer.menu.steps[i - 1].lit is .Some(act) {
             let id = act_id(act)
             if before.rows.find_index({ r => r.0 == id }) is .Some(at) {
-                live.drawer.menu.steps[i].anchor = .Some(before.rows[at].1.y)
+                let y = before.rows[at].1.y
+                if live.drawer.menu.steps[i].anchor is .Some(had) && std.f32.abs(had - y) < 0.5 { continue }
+                live.drawer.menu.steps[i].anchor = .Some(y)
                 changed = true
             }
         }
