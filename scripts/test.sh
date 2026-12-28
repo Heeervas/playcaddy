@@ -42,8 +42,8 @@ in_place() {
   local start fd n run code since=$SECONDS
   while :; do
     exec {start}> "$places/start.lock"; flock "$start"
-    if (( $(room_mb) > 5600 )); then
-      for n in 1 2 3; do
+    if (( $(room_mb) > 6400 )); then
+      for n in 1 2; do
         exec {fd}> "$places/place-$n.lock"
         if flock --nonblock "$fd"; then
           "$@" {fd}>&- {start}>&- & run=$!
@@ -76,9 +76,9 @@ if [[ "${1:-}" == -k || "${1:-}" == --native ]]; then
 fi
 "$blood" check --frozen && "$blood" lint --frozen && git diff --check || exit 1
 # What only the finished program refuses is seen by no check and no test. Nothing in C is compiled here, so Windows' program
-# is looked at too, whether or not his PC is on.
+# is looked at too, whether or not his PC is on. Run under in_place so parallel worktrees never stack IR builds into OOM.
 for system in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
-  "$blood" --db "$stores/program" build --frozen playcaddy.gui.main --target "$system" --emit ir -o "$stores/program.ll" > "$stores/program.log" 2>&1 \
+  in_place "$blood" --db "$stores/program" build --frozen playcaddy.gui.main --target "$system" --emit ir -o "$stores/program.ll" > "$stores/program.log" 2>&1 \
     || { grep -v 'advice lint' "$stores/program.log" | tail -20; echo "NOT BUILT: the program for $system" >&2; exit 1; }
   rm -rf "${stores:?}/program.ll" # 300 MB, in one file or in a folder of many
 done

@@ -15,7 +15,7 @@ Read order on entry:
 3. `.agents/validation.md` (sole executable validation & performance gate command owner)
 4. Active task record: `tasks/<task-id>/task.md` (sole plan, checkpoint, and evidence owner)
 5. Contracts: `docs/contracts/{plugin,theme,import,flow}-v1.md`
-6. Decisions / Lessons: none yet (create `decisions/` or `agent-lessons.md` only when durable entries accrue; global preferences live in `samsk` outside this repo)
+6. Spotted patterns / lessons: `tasks/SPOTTED-PATTERNS.md` (read before planning, building, or reviewing; add new repeatable anti-patterns with fix commits; global preferences live in `samsk` outside this repo)
 
 ## Non-Negotiable Engineering Invariants
 1. **Zero focus theft & zero modal plugin dialogs:** Plugins have NO window/modal dialog API. All background work reports to the passive Activity Drawer. Worker/child processes run under Windows Job Objects + headless/hidden desktop containment.
