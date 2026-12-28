@@ -202,17 +202,17 @@ end
 local ACTION = 'pcgamingwiki-metadata.refresh'
 local PAGE = [[{{Infobox game
 |cover        = Moonlit Harbor 2 cover.jpg
-|developers   = 
+|developers   =
 {{Infobox game/row/developer|Studio Faro}}
-|publishers   = 
+|publishers   =
 {{Infobox game/row/publisher|Casa Faro}}
 {{Infobox game/row/publisher|Otra Casa|Russia|ref=<ref>{{Refurl|url=https://example.test/a?id=1|title=x|date=2020-01-01}}</ref>}}
-|engines      = 
+|engines      =
 {{Infobox game/row/engine|Faro Engine}}
-|release dates= 
+|release dates=
 {{Infobox game/row/date|OS X|May 2, 2022}}
 {{Infobox game/row/date|Windows|April 8, 2021}}
-|reception    = 
+|reception    =
 {{Infobox game/row/reception|Metacritic|moonlit-harbor-2|88}}
 |taxonomy     =
 {{Infobox game/row/taxonomy/genres            | Platform, Puzzle}}
