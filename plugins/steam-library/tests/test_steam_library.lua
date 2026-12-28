@@ -287,7 +287,7 @@ do
             check(#proposals == 0 and #res.warnings == 1, "a malformed reply proposes nothing: " .. body)
         end
         -- One valid installed game beside the refusal: not even that one is written.
-        for case, message in pairs({ web = "too large to sync", thin = "too many games", installed = "too many installed" }) do
+        for case, message in pairs({ web = "demasiados juegos para", thin = "demasiados juegos (5000)", installed = "demasiados juegos instalados" }) do
             local disk = { [ROOT .. "libraryfolders.vdf"] = libraries({ "C:\\Steam" }),
                 [ROOT .. "appmanifest_620.acf"] = manifest(620, 4) }
             local reply = '{"response":{"games":[]}}'
@@ -308,7 +308,7 @@ do
                 ["http.request"] = function() return { status = 200, body = reply } end,
             })
             local res = M.json_decode(library_sync('{"steam_root":"C:\\\\Steam"' .. KEYS))
-            check(res.ok == false and string.find(res.errors[1], message, 1, true), case .. ": a visible error")
+            check(res.ok == false and string.find(res.error, message, 1, true), case .. ": a visible error")
             for _, called in ipairs(calls) do
                 check(called.method ~= "games.propose" and called.method ~= "kv.set", case .. ": nothing is written")
             end
@@ -455,25 +455,22 @@ run_test("metadata_actions_ui_and_errors", function()
     local a3 = M.json_decode(action_invoke(M.json_encode({ action = "steam.bogus" })))
     check(a3.ok == false, "unknown action returns ok=false")
 
-    -- ui.resolve: game.badges, game.context_actions, settings.steam-library
-    local ui_badges = M.json_decode(ui_resolve(M.json_encode({
+    -- ui.resolve: game.context_actions, settings.steam-library
+    check(ui_resolve(M.json_encode({
         slot = "game.badges",
         game = { primary_source = "steam", store_game_id = "620", is_installed = true, install_size = 12884901888 },
-    })))
-    check(ui_badges.component == "badges" and #ui_badges.payload.badges == 2, "badges slot returns Steam + Installed")
-    check(ui_badges.payload.badges[1].label == "Steam", "Steam badge label")
-    check(string.find(ui_badges.payload.badges[2].label, "12.0 GB", 1, true) ~= nil, "size formatted in badge")
+    })) == "null", "the page already says the store and what is installed")
 
     local ui_actions = M.json_decode(ui_resolve(M.json_encode({
         slot = "game.context_actions",
         game = { primary_source = "steam", store_game_id = "620", is_installed = true },
     })))
     check(ui_actions.component == "actions" and #ui_actions.payload.actions == 2, "context actions count")
-    check(ui_actions.payload.actions[1].label == "Open Steam Store", "open store action")
-    check(ui_actions.payload.actions[2].label == "Verify Files", "verify files action")
+    check(ui_actions.payload.actions[1].label == "Ver en la tienda de Steam", "open store action")
+    check(ui_actions.payload.actions[2].label == "Comprobar los archivos en Steam", "verify files action")
 
     local ui_settings = M.json_decode(ui_resolve(M.json_encode({ slot = "settings.steam-library" })))
-    check(ui_settings.component == "metadata-rows" and #ui_settings.payload.rows == 2, "settings rows")
+    check(#ui_settings.payload.rows == 1 and ui_settings.payload.rows[1].value == "Todavía ninguna", "nothing yet, nothing missing")
 
     -- shutdown
     local stop_res = M.json_decode(shutdown("{}"))
@@ -763,11 +760,52 @@ run_test("collision_free_idempotency_keys", function()
             return '{"ok":true}'
         end
         local lfail = M.json_decode(action_invoke(M.json_encode({ action = "steam.open_store", appid = "620" })))
-        check(lfail.ok == false and lfail.error == "launch_seq_persist_failed",
-            "kv.set(launch_seq) returning " .. raw_kv_reply .. " must fail closed with launch_seq_persist_failed")
+        check(lfail.ok == false and lfail.error == "PlayCaddy no pudo guardar el paso anterior",
+            "kv.set(launch_seq) returning " .. raw_kv_reply .. " must fail closed with its reason")
         check(blocked_launches == 0,
             "must NOT issue launch.request when kv.set returns " .. raw_kv_reply)
     end
+end)
+
+-- ============================================================================
+-- Test 9b: His card and his activity list, in his words
+-- ============================================================================
+
+run_test("card_and_progress_in_his_words", function()
+    local answer, handle = { status = 200, body = '{"response":{"games":[{"appid":620,"name":"Portal 2"},{"appid":70,"name":"Half-Life"}]}}' }, true
+    local calls = make_mock_broker({
+        ["http.request"] = function() return answer end,
+        ["auth.request"] = function() return handle and { ok = true, handle = "key-0" } or { ok = false } end,
+    })
+    local function rows(now)
+        local out, before = {}, #calls
+        for i, row in ipairs(M.json_decode(ui_resolve(M.json_encode({ slot = "settings.steam-library", now_s = now }))).payload.rows) do
+            out[i] = row.label .. ": " .. row.value
+        end
+        for i = before + 1, #calls do
+            check(calls[i].method == "kv.get", "a card may only look: " .. calls[i].method)
+        end
+        return table.concat(out, " | ")
+    end
+    local function last_message()
+        for i = #calls, 1, -1 do
+            if calls[i].method == "jobs.progress" then return calls[i].params.message end
+        end
+    end
+    check(M.json_decode(library_sync('{"now_s":1000}')).ok == true, "sync")
+    check(last_message() == "2 juegos puestos al día", "what was done")
+    for _, case in ipairs({ { 1030, "hace un momento" }, { 1060, "hace 1 minuto" }, { 8200, "hace 2 horas" }, { 260200, "hace 3 días" } }) do
+        check(rows(case[1]) == "Última actualización: " .. case[2] .. " | Juegos: 2", "the card: " .. rows(case[1]))
+    end
+    -- One that fails says why, and is no update.
+    answer = { status = 403, body = "" }
+    local failed = M.json_decode(library_sync('{"now_s":9000}'))
+    check(failed.ok == false and failed.error == "no se pudieron pedir tus juegos: Steam no acepta tu clave", "the reason: " .. tostring(failed.error))
+    check(last_message() == failed.error and rows(1030) == "Última actualización: hace un momento | Juegos: 2", "the last one that worked")
+    -- The app refuses auth.request while a card is drawn, so this comes from the update.
+    handle = false
+    check(M.json_decode(library_sync('{"now_s":9000}')).ok == true, "no keys, no failure")
+    check(rows(9000) == "Última actualización: hace un momento | Juegos: 0 | Falta: Tu clave y tu número de Steam. Escríbelos aquí y actualiza", "what is missing: " .. rows(9000))
 end)
 
 -- ============================================================================
@@ -777,13 +815,7 @@ end)
 run_test("strict_steam_store_provenance", function()
     make_mock_broker({})
 
-    -- Non-Steam (GOG) game with a numeric store_game_id MUST NOT get Steam badges or actions
-    local gog_badges = ui_resolve(M.json_encode({
-        slot = "game.badges",
-        game = { primary_source = "gog", store_game_id = "1207658924", is_installed = true },
-    }))
-    check(gog_badges == "null", "GOG game with numeric store_game_id must get 0 Steam badges")
-
+    -- Non-Steam (GOG) game with a numeric store_game_id MUST NOT get Steam actions
     local gog_actions = ui_resolve(M.json_encode({
         slot = "game.context_actions",
         game = { primary_source = "gog", store_game_id = "1207658924", is_installed = true },
@@ -791,13 +823,13 @@ run_test("strict_steam_store_provenance", function()
     check(gog_actions == "null", "GOG game with numeric store_game_id must get 0 Steam context actions")
 
     -- Unsourced numeric store_game_id alone must NOT be assumed Steam
-    local unknown_badges = ui_resolve(M.json_encode({
-        slot = "game.badges",
+    local unknown_actions = ui_resolve(M.json_encode({
+        slot = "game.context_actions",
         game = { store_game_id = "620", is_installed = true },
     }))
-    check(unknown_badges == "null", "unsourced numeric store_game_id must not be assumed Steam")
+    check(unknown_actions == "null", "unsourced numeric store_game_id must not be assumed Steam")
 
-    -- Explicit Steam source entry in sources[] MUST resolve Steam badges & actions
+    -- Explicit Steam source entry in sources[] MUST resolve Steam actions
     local multi_actions = M.json_decode(ui_resolve(M.json_encode({
         slot = "game.context_actions",
         game = {
@@ -810,13 +842,7 @@ run_test("strict_steam_store_provenance", function()
     check(#multi_actions.payload.actions == 2,
         "explicit Steam source entry resolves Steam context actions")
 
-    -- Canonical plugin_id primary_source = "steam-library" MUST resolve Steam badges & actions
-    local plugin_src_badges = M.json_decode(ui_resolve(M.json_encode({
-        slot = "game.badges",
-        game = { primary_source = "steam-library", store_game_id = "620", is_installed = true },
-    })))
-    check(#plugin_src_badges.payload.badges == 2, "primary_source='steam-library' must emit Steam badges")
-
+    -- Canonical plugin_id primary_source = "steam-library" MUST resolve Steam actions
     local plugin_src_actions = M.json_decode(ui_resolve(M.json_encode({
         slot = "game.context_actions",
         game = { primary_source = "steam-library", store_game_id = "620", is_installed = true },
@@ -825,15 +851,15 @@ run_test("strict_steam_store_provenance", function()
         "primary_source='steam-library' must emit Steam context actions")
 
     -- Non-empty non-Steam sources[] MUST reject even when a stray steam_appid field is present
-    local stray_badges = ui_resolve(M.json_encode({
-        slot = "game.badges",
+    local stray_actions = ui_resolve(M.json_encode({
+        slot = "game.context_actions",
         game = {
             steam_appid = "620",
             sources = { { plugin_id = "gog-library", store_game_id = "1207658924" } },
             is_installed = true,
         },
     }))
-    check(stray_badges == "null", "non-empty non-Steam sources[] must reject stray steam_appid")
+    check(stray_actions == "null", "non-empty non-Steam sources[] must reject stray steam_appid")
 end)
 
 -- ============================================================================

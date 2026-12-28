@@ -78,6 +78,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer" | "twitch"
 | `duplicates.propose` | A group with 2 to 256 copies, one of them shown. With an empty `member_game_ids` it dissolves the group that this plugin made under that `group_key`, and every copy is shown again; a key it does not know, or of someone else, is a success that does nothing. |
 | `jobs.enqueue` | `{"ok":true,"accepted":true,"queued":true,"job_id"}`. At most 200 wait for one plugin. |
 | `http.request` | `{"status_code","body"}`, whatever the status. `body` is text, or a list of bytes when it is not UTF-8. `retry_after_ms` and `headers` (`retry-after`, `x-rl-*`) only when the server sent them; cookies never. Asks: `url`, `method` (`GET` or `POST`), `body` (text up to 8 KB, only for `POST`), `auth_handle`, `headers` (`Accept`, `Authorization`; the second not together with a handle), `timeout_ms` (1 to 10 seconds), `max_response_bytes` (at most 900,000). |
+| `jobs.progress` | `{"ok":true,"accepted":true}`. Asks: `current`, `total` or `percent`, and `message`, the sentence he reads in Actividad. Without one he reads `status`. |
 | `media.import` | `{"ok":true,"accepted":true,"imported":true,"media_id"}`, or `"kept":true` when the picture he has stays; then nothing is downloaded. Asks: `game_id`, `role`, `url`, `idempotency_key`. |
 | `auth.request` | `{"ok":true,"handle":"..."}`, or `{"ok":false,"missing":true}` when a field of that provider is empty. Asks: `provider`, `"interactive":false`; `kind` is optional. A provider without fields in the manifest, and `flow = "system_browser"` until the stores' own sign-in exists, answer `unsupported`; if the job then fails he reads that signing in there is not possible yet. |
 
@@ -109,11 +110,20 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer" | "twitch"
 - **Which game a store means:** the same store and the same id. The title only joins two forms of id of one store (`id_form` in `core/db/plugin_writes.blood` lists them): an imported `CONSOLE_…` and a package family, a list of trophies and a game. A game that already has another id of the same form is another game.
 - A game he removed is not added again by a sync. When a title fits several imported copies in this way, nothing is added either. Both are answered without a `game_id`.
 - **What a proposed game opens:** an `actions` entry of type `url` opens an address of a known store (`steam:`, `com.epicgames.launcher:` and the others the app itself can start). One of type `file` opens a program of his PC and needs the permission `launch.propose`.
+- Without `launch.propose`, a `url` entry has to start a game of the plugin's own store, and name an id of that same proposal. Any other makes the whole proposal `invalid_params`.
+- `install_directory` is a full path with its drive letter. A network path, `\\?\`, `..` and anything inside PlayCaddy's own folders are left out, and the rest of the proposal counts.
+- A proposal may carry several ids of the same copy: all are kept, except those of a copy he removed or of another game.
+- `jobs.enqueue` refuses the kinds that the app uses itself, and any that starts with `note.`.
+- A `media.import` sent again under the same key leaves no second file and shows nothing new.
 - Dates in seconds count from 1950 to 2100; any other is left out.
 - A write that arrives after he cancelled the job or turned the plugin off is refused and changes nothing.
 
 ### How long it lives
 At most two children at once; the second is only for what he asks himself. **His actions for one plugin run one at a time, in the order he asked for them**, so an action may read a value, change it and store it. One that waits to be tried again does not hold back the next. Actions of different plugins run side by side, and so may an action and a background job of the same plugin. A job has 180 seconds, `ui.resolve` has 10, and a call has 10 million Lua steps, so longer work is a chain of jobs. While a game runs, everything but his own actions waits. A child is told `shutdown` when its work is done and is ended after one second. Cancelling, turning the plugin off or closing the app ends it at once; closing gives the job back to the queue.
+- A request to the web that a plugin makes in the 250 ms after he cancels may still leave: that is how often the app looks.
+- One of his actions that failed and is tried again goes before the newer ones that wait.
+
+A plugin with `library.sync_requested` in `events` gets the button "Actualizar la biblioteca" on its card, made by the app, so it needs none of its own. It queues one `library.sync`; while that waits or runs, another press queues nothing.
 
 ## 4. Declarative UI & Anti-Focus-Theft Invariant
 - Slots: `home.sections`, `sidebar.items`, `details.<section>`, `game.context_actions`, `game.badges`, `search.filters`, `settings.<plugin>`, `activity.entries`, `fullscreen.home`, `fullscreen.game`. On the page of a game, `game.badges` and `details.<section>` are drawn at the end, one group for each plugin with its badges first; a plugin that answers late goes after those already shown.

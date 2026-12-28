@@ -464,13 +464,13 @@ local function refused(method, reply, err)
     elseif reply == true then
         return nil
     elseif type(reply) ~= 'table' then
-        return 'not confirmed by the host'
+        return 'PlayCaddy no lo ha guardado'
     elseif reply.error ~= nil then
         return tostring(reply.error)
     end
     for _, flag in ipairs(FLAGS) do
         if reply[flag] == false then
-            return 'refused by the host'
+            return 'PlayCaddy no lo ha aceptado'
         end
     end
     local status = tonumber(reply.status_code or reply.status)
@@ -485,7 +485,7 @@ local function refused(method, reply, err)
             return nil
         end
     end
-    return 'not confirmed by the host'
+    return 'PlayCaddy no lo ha guardado'
 end
 
 -- The library's record of a game, which names the stores it came from.
@@ -502,6 +502,16 @@ local function library_game(id)
     return nil
 end
 
+-- What an HTTP answer of Steam means for him.
+local function http_reason(status)
+    if status == 401 or status == 403 then
+        return 'Steam no acepta tu clave'
+    elseif status == 429 then
+        return 'Steam pide esperar un rato'
+    end
+    return 'Steam no responde bien (HTTP ' .. status .. ')'
+end
+
 -- GET a JSON document; `keep` names the members the caller reads.
 -- `handle` stands for his key and his Steam number, which the app adds.
 local function http_get(url, keep, max_bytes, handle)
@@ -509,9 +519,9 @@ local function http_get(url, keep, max_bytes, handle)
         plugin_id = PLUGIN_ID, method = 'GET', url = url, auth_handle = handle,
     }))
     if not ok or type(raw) ~= 'string' then
-        return nil, tostring(raw or 'empty response')
+        return nil, 'no se pudo hablar con Steam'
     elseif max_bytes and #raw > max_bytes then
-        return nil, 'the reply is too large to sync (' .. #raw .. ' bytes, limit ' .. max_bytes .. ')', true
+        return nil, 'tienes demasiados juegos para traerlos de una vez', true
     end
     local reply, err = decode_http(raw, keep)
     if not reply then
@@ -519,7 +529,7 @@ local function http_get(url, keep, max_bytes, handle)
     end
     local status = tonumber(reply.status_code or reply.status) or 200
     if status < 200 or status >= 300 then
-        return nil, 'HTTP ' .. status
+        return nil, http_reason(status)
     end
     return reply
 end
@@ -857,11 +867,11 @@ end
 local function store_details(doc, appid)
     local key = tostring(appid)
     if type(doc) ~= "table" or type(doc[key]) ~= "table" then
-        return nil, "missing appdetails entry for appid " .. key
+        return nil, "Steam no conoce el juego " .. key
     end
     local entry = doc[key]
     if entry.success ~= true or type(entry.data) ~= "table" then
-        return nil, "storefront lookup unsuccessful for appid " .. key
+        return nil, "Steam no da datos del juego " .. key
     end
     local d = entry.data
     local genres = json_array({})
@@ -904,7 +914,6 @@ local STATE = {
     initialized = false,
     cancelled = false,
     steam_root = "",
-    last_sync_summary = nil,
     launch_seq = 0,
 }
 
@@ -1050,11 +1059,12 @@ local function collect_web_games(params, cfg, steps_left, warnings, errors)
     local max_bytes = floor(steps_left / OWNED_BYTE_STEPS)
     if type(params.owned_games_json) == 'string' then
         if #params.owned_games_json > max_bytes then
-            return {}, 'the owned games are too large to sync'
+            return {}, 'tienes demasiados juegos para traerlos de una vez'
         end
         doc, err = json_decode(params.owned_games_json, OWNED_KEEP)
     else
         local handle = steam_handle()
+        STATE.no_keys = handle == nil
         if not handle then
             return {}
         end
@@ -1065,7 +1075,7 @@ local function collect_web_games(params, cfg, steps_left, warnings, errors)
         if too_large then
             return {}, err
         elseif not reply then
-            errors[#errors + 1] = 'Steam Web API request failed: ' .. err
+            errors[#errors + 1] = 'no se pudieron pedir tus juegos: ' .. err
             return {}
         end
         doc, err = reply.body, reply.body_error
@@ -1173,11 +1183,15 @@ local function propose(request, confirmed)
     return err
 end
 
+local function count(number, one, many)
+    return string.format('%.0f', number) .. ' ' .. (number == 1 and one or many)
+end
+
 local function run_sync(params)
-    STATE.cancelled = false
+    STATE.cancelled, STATE.no_keys = false, false
     local cfg = resolve_config(params)
     local warnings, errors = json_array(), json_array()
-    report_progress(0, 100, 'running', 'Starting Steam library sync')
+    report_progress(0, 100, 'running', 'Mirando tu biblioteca de Steam')
 
     local by_appid, scan_clean, steps_left = {}, false, SYNC_STEPS
     if cfg.scan_local and cfg.steam_root ~= '' then
@@ -1185,12 +1199,12 @@ local function run_sync(params)
     end
     local games, refusal = {}, nil
     if steps_left < 0 then
-        refusal = 'too many installed games to sync'
+        refusal = 'hay demasiados juegos instalados para mirarlos de una vez'
     elseif cfg.sync_web_api and not STATE.cancelled then
-        report_progress(30, 100, 'running', 'Fetching Steam Web API owned games')
+        report_progress(30, 100, 'running', 'Pidiendo tus juegos a Steam')
         games, refusal = collect_web_games(params, cfg, steps_left, warnings, errors)
         if #games * OWNED_TITLE_STEPS > steps_left then
-            refusal = 'too many games to sync (' .. #games .. ')'
+            refusal = 'tienes demasiados juegos (' .. #games .. ') para traerlos de una vez'
         end
     end
     if refusal then
@@ -1245,7 +1259,7 @@ local function run_sync(params)
         local title = pending[i]
         local err = propose(title.request, confirmed)
         if err then
-            errors[#errors + 1] = 'games.propose failed for appid ' .. title.appid .. ': ' .. err
+            errors[#errors + 1] = 'el juego ' .. title.appid .. ' de Steam no se pudo guardar: ' .. err
             title.fingerprint = nil
         else
             summary.proposed = summary.proposed + 1
@@ -1260,19 +1274,24 @@ local function run_sync(params)
         end
         local unsaved = save_kv('sync_fingerprints', fingerprints, stable_hash_hex(concat(all)))
         if unsaved then
-            warnings[#warnings + 1] = 'the next sync proposes these games again: ' .. unsaved
+            warnings[#warnings + 1] = 'la próxima vez se vuelven a mandar estos juegos: ' .. unsaved
         end
     end
     if STATE.cancelled then
         summary.cancelled, summary.ok = true, false
-        report_progress(0, 100, 'cancelled', 'Steam sync cancelled')
+        report_progress(0, 100, 'cancelled', 'Cancelado')
         return summary
     end
 
     summary.ok = #errors == 0
-    STATE.last_sync_summary = summary
+    summary.error = errors[1]
+    if summary.ok and type(params.now_s) == 'number' then
+        -- Each job is a new process, so what his card says is kept by the app.
+        local last = { at = floor(params.now_s), games = #games, no_keys = STATE.no_keys }
+        save_kv('last_sync', last, last.at .. ':' .. last.games .. ':' .. tostring(last.no_keys))
+    end
     report_progress(100, 100, summary.ok and 'succeeded' or 'failed',
-        'Steam sync: ' .. summary.proposed .. ' updated, ' .. summary.skipped_unchanged .. ' unchanged')
+        summary.ok and count(summary.proposed, 'juego puesto al día', 'juegos puestos al día') or errors[1])
     return summary
 end
 
@@ -1375,7 +1394,7 @@ end
 function library_sync(params_json)
     local params, err = json_decode(params_json or "{}")
     if err or type(params) ~= "table" then
-        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+        return json_encode({ ok = false, error = "no se entiende el encargo" })
     end
     return json_encode(run_sync(params))
 end
@@ -1383,11 +1402,11 @@ end
 function metadata_resolve(params_json)
     local params, err = json_decode(params_json or "{}")
     if err or type(params) ~= "table" then
-        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+        return json_encode({ ok = false, error = "no se entiende el encargo" })
     end
     local appid = trim(tostring(params.store_game_id or requested_appid(params)))
     if not is_digits(appid) then
-        return json_encode({ ok = false, error = "missing or non-numeric Steam appid" })
+        return json_encode({ ok = false, error = "este juego no tiene número de Steam" })
     end
 
     local doc, derr
@@ -1402,7 +1421,7 @@ function metadata_resolve(params_json)
         }
         local reply, herr = http_get("https://store.steampowered.com/api/appdetails?appids=" .. appid .. "&l=english", keep)
         if not reply then
-            return json_encode({ ok = false, appid = appid, error = "storefront request failed: " .. herr })
+            return json_encode({ ok = false, appid = appid, error = "no se pudo mirar la tienda: " .. herr })
         end
         doc, derr = reply.body, reply.body_error
     end
@@ -1457,7 +1476,7 @@ local function next_persisted_launch_token(params)
     if persisted > cur then cur = persisted end
     local next_seq = floor(cur) + 1
     if save_kv("launch_seq", next_seq, next_seq) then
-        return nil, "launch_seq_persist_failed"
+        return nil, "PlayCaddy no pudo guardar el paso anterior"
     end
     STATE.launch_seq = next_seq
     local ts = trim(tostring(params.timestamp or params.nonce or ""))
@@ -1470,7 +1489,7 @@ end
 function action_invoke(params_json)
     local params, err = json_decode(params_json or "{}")
     if err or type(params) ~= "table" then
-        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+        return json_encode({ ok = false, error = "no se entiende el encargo" })
     end
     local action = tostring(params.action or params.action_id or "")
     if action == "steam.sync" then
@@ -1482,14 +1501,14 @@ function action_invoke(params_json)
     elseif action == "steam.open_store" or action == "steam.verify_files" then
         local appid = requested_appid(params)
         if not is_digits(appid) then
-            return json_encode({ ok = false, action = action, error = "not a Steam game" })
+            return json_encode({ ok = false, action = action, error = "este juego no es de Steam" })
         end
         local uri = action == "steam.open_store"
             and ("steam://store/" .. appid)
             or ("steam://validate/" .. appid)
         local req_token, tok_err = next_persisted_launch_token(params)
         if tok_err or not req_token then
-            return json_encode({ ok = false, action = action, appid = appid, error = tok_err or "launch_seq_persist_failed" })
+            return json_encode({ ok = false, action = action, appid = appid, error = tok_err or "PlayCaddy no pudo guardar el paso anterior" })
         end
         local lerr = refused("launch.request", call("launch.request", {
             idempotency_key = "steam-library:action:" .. action .. ":" .. appid .. ":" .. stable_hash_hex(req_token),
@@ -1501,13 +1520,13 @@ function action_invoke(params_json)
         end
         return json_encode({ ok = true, action = action, appid = appid, uri = uri })
     end
-    return json_encode({ ok = false, error = "unknown action: " .. action })
+    return json_encode({ ok = false, error = "no conoce esa acción: " .. action })
 end
 
 function job_run(params_json)
     local params, err = json_decode(params_json or "{}")
     if err or type(params) ~= "table" then
-        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+        return json_encode({ ok = false, error = "no se entiende el encargo" })
     end
     local kind = tostring(params.kind or params.job or "steam.sync")
     if type(params.payload) == "table" then
@@ -1522,17 +1541,35 @@ function job_run(params_json)
     elseif kind == "steam.metadata_refresh" then
         return metadata_resolve(json_encode(params))
     end
-    return json_encode({ ok = false, error = "unknown job kind: " .. kind })
+    return json_encode({ ok = false, error = "no conoce ese trabajo: " .. kind })
 end
 
-local function format_bytes_gb(bytes)
-    if type(bytes) ~= "number" or bytes <= 0 then return nil end
-    if bytes >= 1073741824 then
-        return string.format("%.1f GB", bytes / 1073741824)
-    elseif bytes >= 1048576 then
-        return string.format("%.0f MB", bytes / 1048576)
+-- How long ago something was. Lua has no clock: the app sends the time with every call.
+local function ago(seconds)
+    if seconds < 60 then
+        return 'hace un momento'
+    elseif seconds < 3600 then
+        return 'hace ' .. count(floor(seconds / 60), 'minuto', 'minutos')
+    elseif seconds < 86400 then
+        return 'hace ' .. count(floor(seconds / 3600), 'hora', 'horas')
     end
-    return tostring(floor(bytes)) .. " B"
+    return 'hace ' .. count(floor(seconds / 86400), 'día', 'días')
+end
+
+-- What his card says: when it last looked, how many games, and what is missing if something is.
+local function card_rows(params)
+    local last, rows = load_kv('last_sync'), json_array()
+    if type(last) == 'table' and type(last.at) == 'number' and type(last.games) == 'number' then
+        rows[1] = { label = 'Última actualización', value = ago((tonumber(params.now_s) or last.at) - last.at) }
+        rows[2] = { label = 'Juegos', value = string.format('%.0f', last.games) }
+    else
+        rows[1] = { label = 'Última actualización', value = 'Todavía ninguna' }
+    end
+    if type(last) == 'table' and last.no_keys == true then
+        -- Right until the next update, so it names that step too.
+        rows[#rows + 1] = { label = 'Falta', value = 'Tu clave y tu número de Steam. Escríbelos aquí y actualiza' }
+    end
+    return rows
 end
 
 local function ui(slot, component, payload)
@@ -1542,38 +1579,24 @@ end
 function ui_resolve(params_json)
     local params, err = json_decode(params_json or "{}")
     if err or type(params) ~= "table" then
-        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+        return json_encode({ ok = false, error = "no se entiende el encargo" })
     end
     local slot = params.slot
     if slot == 'settings.steam-library' then
-        local last = STATE.last_sync_summary
-        return ui(slot, 'metadata-rows', { rows = json_array({
-            { label = 'Steam Root', value = STATE.steam_root ~= '' and STATE.steam_root or 'Not configured' },
-            {
-                label = 'Last Sync',
-                value = last and last.total_discovered .. ' games (' .. last.local_installed .. ' installed)' or 'Never',
-            },
-        }) })
-    elseif slot ~= 'game.badges' and slot ~= 'game.context_actions' then
+        return ui(slot, 'metadata-rows', { rows = card_rows(params) })
+    elseif slot ~= 'game.context_actions' then
         return 'null'
     end
 
     local game, is_steam, appid = steam_game(params)
     if not is_steam then
         return 'null'
-    elseif slot == 'game.badges' then
-        local badges = json_array({ { label = 'Steam', tone = 'accent' } })
-        if game.is_installed == true then
-            local size = format_bytes_gb(tonumber(game.install_size))
-            badges[2] = { label = size and 'Installed (' .. size .. ')' or 'Installed', tone = 'success' }
-        end
-        return ui(slot, 'badges', { badges = badges })
     elseif appid == '' then
         return 'null'
     end
-    local actions = json_array({ { id = 'steam.open_store', label = 'Open Steam Store' } })
+    local actions = json_array({ { id = 'steam.open_store', label = 'Ver en la tienda de Steam' } })
     if game.is_installed == true then
-        actions[2] = { id = 'steam.verify_files', label = 'Verify Files' }
+        actions[2] = { id = 'steam.verify_files', label = 'Comprobar los archivos en Steam' }
     end
     return ui(slot, 'actions', { actions = actions })
 end
