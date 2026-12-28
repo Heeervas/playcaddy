@@ -165,7 +165,7 @@ class Sunshine:
             else:
                 value = f"{len(apps)} en Sunshine" if apps else "Ninguno; se añaden desde el menú de cada juego"
             rows = [{"label": "Juegos de PlayCaddy", "value": value},
-                    {"label": "Para que arranquen", "value": "Activa en Ajustes los enlaces playcaddy://; al principio están apagados"}]
+                    {"label": "Para que arranquen", "value": "Activa en Ajustes «Abrir juegos desde fuera»; al principio está apagado"}]
             return {"slot": slot, "component": "metadata-rows", "payload": {"rows": rows}}
         if slot == "game.context_actions" and apps is not None and isinstance(game, dict):
             action = REMOVE if any(app[OWNER] == str(game["id"]) for app in apps) else ADD
