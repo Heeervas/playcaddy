@@ -1,0 +1,59 @@
+/// What the app tells plugins by itself: that a game starts and ends, and once a day that it is time to look at
+/// their store. Only those that are on and name it in `events` hear of it.
+namespace playcaddy.app
+
+/// Opening the app comes first.
+priv const SYNC_WAIT: u64 = 60 * SECOND
+priv const SYNC_LOOK: u64 = 1800 * SECOND
+priv const DAY_S: i64 = 86_400
+
+priv fn tells_of_game(kind: str) -> bool { kind is "game.started" | "game.session_ended" }
+
+/// The plugins that may run now and ask to be told of `event`.
+priv fn listeners(app: AppRuntime, event: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let out: Vec<str> = []
+    for (key, value) in app.settings()? {
+        if key != "plugins.enabled_plugins" { continue }
+        for plugin in std.json.decode<Vec<str>>(value) ?? [] {
+            if valid_id(plugin, true) && installed(app, plugin) is .Ready(m) && m.activation_events.contains(event) { out.push(plugin.clone()) }
+        }
+    }
+    out
+}
+
+/// Tells of his game, also while he plays: a child for a moment, and never what a game waits for or fails with.
+priv fn tell_of_game(mut app: AppRuntime, event: str, id: i64, played: Option<i64>) needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only { return }
+    let time = if played is .Some(seconds) { ",\"duration_s\":$seconds" } else { "" }
+    for plugin in listeners(app, event) ?? [] {
+        let told = try app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: event.clone(), priority: .Interactive, payload_json: "{\"event\":\"$event\",\"game_id\":$id$time}" })
+        // The next thing that happens is told again.
+        if told.is_err() { return }
+    }
+}
+
+/// Asks each library once a day to look at its store. It goes behind everything else and waits while he plays.
+pub fn AppRuntime.daily_sync(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let now = std.sys.Clock.now()
+    if app.read_only { return }
+    if app.next_sync == 0 { app.next_sync = now + SYNC_WAIT }
+    if now < app.next_sync { return }
+    app.next_sync = now + SYNC_LOOK
+    let today = std.time.wall_ns() / 1_000_000_000
+    for plugin in listeners(app, "library.sync_requested")? {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let last: Option<i64> = .None
+        if (playcaddy.db.get_plugin_kv(mut db, "$plugin/app", "synced") catch { _ => fail AppError.Database }) is .Some(row) { last = try std.num.parse_i64(row.value_json) }
+        // A clock that was ahead does not stop it for ever.
+        if last is .Some(at) && at <= today && today - at < DAY_S { continue }
+        let _ = playcaddy.db.set_plugin_kv(mut db, "$plugin/app", "synced", "$today") catch { _ => fail AppError.Database }
+        app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: "library.sync", priority: .Background })?
+    }
+}
+
+/// He asks for it now.
+pub fn AppRuntime.sync_now(mut app: AppRuntime, plugin: str) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if !valid_id(plugin, true) || !listeners(app, "library.sync_requested")?.contains(plugin) { fail AppError.Plugin }
+    app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: "library.sync", priority: .Interactive })?
+}

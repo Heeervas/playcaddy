@@ -115,7 +115,7 @@ pub fn PluginRunner.take_views(mut r: PluginRunner) -> Vec<PluginView> { std.mem
 
 /// One step for every child, and the next work if there is room for it.
 pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren, PluginWeb, PluginKeys } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, GameHost, PluginChildren, PluginWeb, PluginKeys, StorePlaces } fails { AppError } {
     let now = std.sys.Clock.now()
     let problem: Option<AppError> = .None
     let runs = std.mem.take(mut runner.runs)
@@ -128,7 +128,7 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
         } }
         if alive { runner.runs.push(move next) } else {
             if next.purpose is .Job(job) {
-                let about = if job.kind == "action.invoke" { std.json.Cursor.new(job.payload_json).i64_or("game_id", 0) ?? 0 } else { 0 }
+                let about = if job.kind == "action.invoke" || tells_of_game(job.kind) { std.json.Cursor.new(job.payload_json).i64_or("game_id", 0) ?? 0 } else { 0 }
                 if !runner.worked.contains((next.manifest.id.clone(), about)) { runner.worked.push((next.manifest.id.clone(), about)) }
             }
             end_child(next)
@@ -291,7 +291,8 @@ priv fn work_for(app: AppRuntime, manifest: playcaddy.model.PluginManifest, job:
     let params = "{\"job_id\":${job.id},\"request_id\":\"job-${job.id}\",\"now_s\":$wall,\"kind\":${std.json.encode(job.kind)}"
     let body = std.json.Cursor.new(job.payload_json)
     // Started by the app itself; any other kind is one the plugin queued.
-    let own = job.kind is "action.invoke" | "library.sync" | "metadata.resolve"
+    let told = tells_of_game(job.kind)
+    let own = told || job.kind is "action.invoke" | "library.sync" | "metadata.resolve"
     let taken: Vec<str> = ["job_id", "request_id", "now_s", "kind", "payload"]
     if own {
         params.push(subject(app, manifest, body.i64_or("game_id", 0) ?? 0)?)
@@ -310,12 +311,12 @@ priv fn work_for(app: AppRuntime, manifest: playcaddy.model.PluginManifest, job:
     if !taken.contains("generated_at") { params.push(",\"generated_at\":\"${std.time.format_rfc3339(std.time.Timestamp { ns: wall * 1_000_000_000 })}\"") }
     if !own { params.push(",\"payload\":${job.payload_json}") }
     params.push("}")
-    playcaddy.plugins.PluginWork { method: if own { job.kind.clone() } else { "job.run" }, params }
+    playcaddy.plugins.PluginWork { method: if own && !told { job.kind.clone() } else { "job.run" }, params }
 }
 
 /// Moves the bytes that are ready and answers what the child asked. False once it can be closed.
 priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, now: u64) -> bool
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren, PluginWeb, PluginKeys } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, GameHost, PluginChildren, PluginWeb, PluginKeys, StorePlaces } fails { AppError } {
     if run.paused { run.deadline += now - run.seen }
     run.seen = now
     if run.ended {
@@ -341,7 +342,7 @@ priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: Plu
         if bytes.is_empty() { break }
         for event in run.talk.receive(bytes) {
             match event {
-                .Call { id, method, params } => take_call(app, mut run, mut runner, id, method, params)?,
+                .Call { id, method, params } => take_call(mut app, mut run, mut runner, id, method, params)?,
                 .Refused { method } => run.refused = method.clone(),
                 .Broken { reason } => return fail_run(mut app, mut run, mut runner, "${run.manifest.name} $reason")?,
                 .Failed { .. } => if run.purpose is .Job(_) { return fail_run(mut app, mut run, mut runner, "${run.manifest.name} falló mientras trabajaba")? },
@@ -387,15 +388,18 @@ priv fn read_errors(mut run: PluginRun) needs { PluginChildren } {
     }
 }
 
-priv fn take_call(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, id: jsonrpc.Id, method: str, params: str)
-    needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
+/// Whether he pressed something to have this done. What the app tells about his game goes as fast, but is not his wish.
+priv fn by_him(job: playcaddy.model.JobRecord) -> bool { job.priority == .Interactive && !tells_of_game(job.kind) }
+
+priv fn take_call(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, id: jsonrpc.Id, method: str, params: str)
+    needs { std.sys.Fs, std.sys.Clock, GameHost, PluginWeb, PluginKeys, StorePlaces } fails { AppError } {
     let .Job(job) = run.purpose else {
         // To show something is only to look.
         if !(method is "games.query" | "sessions.query" | "kv.get") { return run.talk.refuse(id, .NotNow) }
         let viewer = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone() }
         return match answer_call(app, run.manifest, viewer, method, params)? { .Reply(result) => run.talk.reply(id, result), .Refuse(reason) => run.talk.refuse(id, reason) }
     }
-    let writer = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone(), job: job.id, attempt: job.attempts, interactive: job.priority == .Interactive }
+    let writer = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone(), job: job.id, attempt: job.attempts, interactive: by_him(job) }
     if method is "http.request" | "media.import" {
         let now: Option<HostAnswer> = .None
         if method == "media.import" { now = import_media(app, mut run, runner, writer, id, params)? }
@@ -407,7 +411,7 @@ priv fn take_call(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner,
         }
         return
     }
-    let answer = if method == "auth.request" { give_handle(app, mut run, params)? } else if method is "jobs.enqueue" | "jobs.progress" { answer_job(app, run.manifest, writer, job, method, params)? } else { answer_call(app, run.manifest, writer, method, params)? }
+    let answer = if method == "auth.request" { give_handle(app, mut run, params)? } else if method == "fs.read" { read_files(app, run.manifest, params) } else if method == "launch.request" { answer_launch(mut app, run.manifest, writer, params)? } else if method is "jobs.enqueue" | "jobs.progress" { answer_job(app, run.manifest, writer, job, method, params)? } else { answer_call(app, run.manifest, writer, method, params)? }
     match answer {
         .Reply(result) => {
             if method is "games.propose" | "hltb.upsert" | "duplicates.propose" | "achievements.upsert" | "collections.update" {

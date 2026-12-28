@@ -1,0 +1,262 @@
+/// The files that a plugin reads and leaves. It names a word, never a folder: a store's word gives the few files
+/// where that store writes what is installed, only to read; any other word is the plugin's own folder.
+namespace playcaddy.app
+
+/// Where a store keeps its files on this PC, as Windows tells: for "epic" its data, for "steam" its program, for
+/// "gog" and "ea" the folder of each game.
+pub service StorePlaces {
+    fn folders(store: str) -> Vec<str> fails { AppError };
+}
+
+pub layer NoPlaces: StorePlaces {
+    fn folders(_store: str) -> Vec<str> fails { AppError } { [] }
+}
+
+priv const OWN_FILES: u64 = 2_000
+/// What one answer carries, before JSON writes it.
+priv const ONE_READ: u64 = 262_144
+priv const ALL_READ: u64 = 700_000
+/// A file that arrives in pages.
+priv const PAGES: u64 = 1_000
+priv const PAGED_BYTES: u64 = 67_108_864
+
+/// One name of a file or a folder that means the same on every disk of Windows.
+priv fn plain_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || name.starts_with(" ") || name.ends_with(" ") || name.ends_with(".") { return false }
+    if !only(name, { c => c >= ' ' && c != 127 && !(c is '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') }) { return false }
+    let small = name.clone().ascii_lower_str()
+    let first = small[..small.find(".") ?? small.len()].trim().clone()
+    if first is "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" { return false }
+    !(first.len() == 4 && (first.starts_with("com") || first.starts_with("lpt")) && first.byte(3) >= '0' && first.byte(3) <= '9')
+}
+
+/// The name of a file of text that a plugin may write.
+priv fn text_file_name(name: str) -> bool {
+    if !plain_name(name) || name.starts_with(".") || !only(name, { c => letter_or_digit(c) || c == '.' || c == '-' || c == '_' }) { return false }
+    let small = name.clone().ascii_lower_str()
+    let .Ok(dot) = (try small.rfind(".")) else { return false }
+    small[dot + 1..].clone() is "json" | "csv" | "md" | "txt" | "xml"
+}
+
+priv fn plugin_files(root: str) -> str { std.path.join(root, "plugin-files") }
+
+priv fn own_folder(root: str, plugin: str) -> str { std.path.join(plugin_files(root), plugin) }
+
+/// Whether its permissions let it use a folder of its own.
+pub fn has_own_folder(m: playcaddy.model.PluginManifest) -> bool {
+    m.capabilities.any { c => c.starts_with("fs.write:") || (c.starts_with("fs.read:") && !(c is "fs.read:steam" | "fs.read:epic" | "fs.read:gog" | "fs.read:ea" | "fs.read:battlenet" | "fs.read:ubisoft")) }
+}
+
+/// Opens it in Explorer, made if the plugin has not needed it yet, so that he can put or find files there.
+pub fn AppRuntime.open_plugin_folder(app: AppRuntime, plugin: str) needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
+    if app.read_only || !valid_id(plugin, true) || !(installed(app, plugin) is .Ready(m) && has_own_folder(m)) { fail AppError.InvalidAction }
+    let folder = own_folder(app.root, plugin)
+    std.sys.Fs.make_dir_all(folder) catch { _ => fail AppError.InvalidAction }
+    if !real_folder(folder) || !std.path.OsPath.from_str(folder).is_absolute() { fail AppError.InvalidAction }
+    GameHost.start(playcaddy.launch.LaunchPlan {
+        game_id: 0, action_origin: "playcaddy", action_name: "Abrir", action_ordinal: 0,
+        target: .UriScheme { scheme: "folder", uri: folder }, suppress_focus_steal: false,
+    })?
+}
+
+// ---- Reading ----
+
+/// Which files of a store a plugin may read.
+priv fn store_file(store: str, name: str) -> bool {
+    let small = name.clone().ascii_lower_str()
+    match store {
+        "epic" => small.ends_with(".item") || small == "launcherinstalled.dat",
+        "gog" => small.starts_with("goggame-") && small.ends_with(".info"),
+        "ea" => small == "installerdata.xml",
+        "steam" => small == "libraryfolders.vdf" || (small.starts_with("appmanifest_") && small.ends_with(".acf") && digits(small[12..std.num.max(small.len(), 16) - 4], 20)),
+        _ => false,
+    }
+}
+
+priv fn read_files(app: AppRuntime, manifest: playcaddy.model.PluginManifest, params: str) -> HostAnswer needs { std.sys.Fs, StorePlaces } {
+    let c = std.json.Cursor.new(params)
+    let scope = c.str_or("scope", "") ?? ""
+    let op = c.str_or("op", "") ?? ""
+    let path = c.str_or("path", "") ?? ""
+    if path.len() > 1024 { return .Refuse(.InvalidParams) }
+    if scope is "epic" | "gog" | "ea" { return if op.is_empty() { store_files(scope) } else { .Refuse(.InvalidParams) } }
+    if !(op is "read_file" | "list_dir") { return .Refuse(.InvalidParams) }
+    if scope == "steam" { return steam_files(op, path) }
+    let .Some(place) = own_place(app.root, manifest.id, path) else { return .Refuse(.InvalidParams) }
+    if scope is "battlenet" | "ubisoft" { return .Refuse(.Unsupported) }
+    if op == "list_dir" { list_folder(place, { _ => true }) } else { read_one(place, path) }
+}
+
+/// Everything a store has written about what is installed.
+priv fn store_files(store: str) -> HostAnswer needs { std.sys.Fs, StorePlaces } {
+    let .Ok(folders) = (try StorePlaces.folders(store)) else { return .Refuse(.Failed) }
+    let out: Vec<str> = []
+    let size: u64 = 0
+    let more = false
+    for base in folders {
+        // EA keeps it in a folder of its own inside each game.
+        let folder = if store == "ea" { std.path.join(base, "__Installer") } else { base.clone() }
+        if !real_folder(folder) { continue }
+        for entry in std.sys.Fs.list(folder) ?? [] {
+            if entry.kind != .File || !store_file(store, entry.name) { continue }
+            let path = std.path.join(folder, entry.name)
+            let .Some(text) = small_text(path) else { continue }
+            size += text.len() + path.len()
+            if size > ALL_READ {
+                more = true
+                break
+            }
+            out.push("{\"path\":${std.json.encode(path)},\"content\":${std.json.encode(text)}}")
+        }
+    }
+    answered("{\"files\":[${std.text.join(out, ",")}],\"has_more\":$more}")
+}
+
+/// Steam names its libraries in a file of its own; what is installed in each is in the files beside it.
+priv fn steam_files(op: str, path: str) -> HostAnswer needs { std.sys.Fs, StorePlaces } {
+    let .Ok(folders) = (try StorePlaces.folders("steam")) else { return .Refuse(.Failed) }
+    if folders.is_empty() { return .Refuse(.NotFound) }
+    let main = std.path.join(folders[0], "steamapps")
+    let libraries = [main.clone()].to_vec()
+    for library in library_paths(small_text(std.path.join(main, "libraryfolders.vdf")) ?? "") { libraries.push(std.path.join(library, "steamapps")) }
+    let wanted = plain_path(path)
+    // Without a drive it is about the folder of Steam itself, which the plugin does not know.
+    if wanted == "steamapps" || wanted.starts_with("steamapps\\") { wanted = plain_path(std.path.join(folders[0], path)) }
+    for library in libraries {
+        let plain = plain_path(library)
+        if !within(wanted, plain) || !names_folder(plain) || !real_folder(library) { continue }
+        if op == "list_dir" { return if wanted == plain { list_folder(library, { name => store_file("steam", name) }) } else { .Refuse(.InvalidParams) } }
+        if wanted == plain { return .Refuse(.InvalidParams) }
+        let name = wanted[plain.len() + 1..].clone()
+        return if store_file("steam", name) { read_one(std.path.join(library, name), std.path.join(library, name)) } else { .Refuse(.InvalidParams) }
+    }
+    .Refuse(.NotFound)
+}
+
+/// The folders after each "path" of `libraryfolders.vdf`.
+priv fn library_paths(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let parts = line.trim().split("\"")
+        if parts.len() == 5 && parts[1].clone().ascii_lower_str() == "path" && out.len() < 64 { out.push(parts[3].replace("\\\\", "\\")) }
+    }
+    out
+}
+
+/// A folder and not a link to another one.
+priv fn real_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind == .Dir }
+
+priv fn small_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, ONE_READ)) else { return .None }
+    (try bytes.to_str()).ok()
+}
+
+priv fn answered(move reply: str) -> HostAnswer { if reply.len() + 4096 > playcaddy.plugins.MAX_LINE { .Refuse(.TooLarge) } else { .Reply(reply) } }
+
+priv fn read_one(place: str, shown: str) -> HostAnswer needs { std.sys.Fs } {
+    let .Ok(info) = (try std.sys.Fs.lstat(place)) else { return .Refuse(.NotFound) }
+    if info.kind != .File { return .Refuse(.InvalidParams) }
+    if info.len > ONE_READ { return .Refuse(.TooLarge) }
+    let .Some(text) = small_text(place) else { return .Refuse(.InvalidParams) }
+    answered("{\"path\":${std.json.encode(shown)},\"content\":${std.json.encode(text)}}")
+}
+
+/// What a folder has; links are left out. A folder that is not there has nothing.
+priv fn list_folder(place: str, wanted: fn(str) -> bool) -> HostAnswer needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(place) ?? true) { return .Reply("{\"exists\":false,\"entries\":[]}") }
+    if !real_folder(place) { return .Refuse(.InvalidParams) }
+    let .Ok(found) = (try std.sys.Fs.list(place)) else { return .Refuse(.Failed) }
+    let out: Vec<str> = []
+    for entry in found {
+        if !(entry.kind is .File | .Dir) || !wanted(entry.name) { continue }
+        let .Ok(info) = (try std.sys.Fs.lstat(std.path.join(place, entry.name))) else { continue }
+        out.push("{\"name\":${std.json.encode(entry.name)},\"is_dir\":${entry.kind == .Dir},\"size\":${info.len},\"modified\":${info.modified.ns / 1_000_000_000}}")
+    }
+    answered("{\"exists\":true,\"entries\":[${std.text.join(out, ",")}]}")
+}
+
+/// A place in the plugin's own folder, or in one of the folders he put in it, without passing through a link.
+priv fn own_place(root: str, plugin: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let place = own_folder(root, plugin)
+    if path.is_empty() { return .Some(place) }
+    let parts = path.replace("\\", "/").split("/")
+    if parts.len() > 8 { return .None }
+    for part in parts {
+        if !plain_name(part) || ((try std.sys.Fs.lstat(place)) is .Ok(info) && info.kind != .Dir) { return .None }
+        place = std.path.join(place, part)
+    }
+    .Some(place)
+}
+
+// ---- Writing ----
+
+/// Puts a file in the plugin's own folder. Whoever reads it finds the old one or the new one, never half.
+priv fn write_own_file(root: str, w: playcaddy.db.PluginWriter, params: str) -> str needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let c = std.json.Cursor.new(params)
+    let name = c.str_or("path", "") ?? ""
+    let content = c.str_or("content", "") ?? ""
+    if !text_file_name(name) || !json_field(c, "content").starts_with("\"") { fail .InvalidArgument { detail: "a name of a file and its text are needed" } }
+    let last = c.bool_or("final", true) ?? true
+    let handle = c.str_or("handle", "") ?? ""
+    let offset = c.i64_or("row_offset", 0) ?? 0
+    if handle.is_empty() && last { return put_own_file(root, w.plugin, name, std.bytes.of_str(content))? }
+    // Its pages wait outside the plugin's folder until the last one arrives.
+    if offset < 0 || offset > 1_000_000_000 || (handle.is_empty() && offset != 0) { fail .InvalidArgument { detail: "the first page starts at row 0" } }
+    let waiting = std.path.join(std.path.join(plugin_files(root), ".pages"), w.plugin)
+    let started = if handle.is_empty() { "${w.job}-$name" } else { handle.clone() }
+    if !text_file_name(started) || !started.ends_with("-$name") { fail .InvalidArgument { detail: "that handle is of another file" } }
+    let folder = std.path.join(waiting, started)
+    if !handle.is_empty() && !real_folder(folder) { fail .NotFound { entity: "handle" } }
+    match try keep_page(waiting, folder, name, if handle.is_empty() { .None } else { .Some(offset) }, content, last) {
+        .Err(_) => fail .TransactionFailed { detail: "the page could not be written" },
+        .Ok(.TooLarge) => fail .InvalidArgument { detail: "the file is too large" },
+        .Ok(.Kept) => "{\"ok\":true,\"accepted\":true,\"handle\":${std.json.encode(started)}}",
+        .Ok(.Whole(bytes)) => {
+            let done = put_own_file(root, w.plugin, name, bytes)?
+            // What stays goes with the next export.
+            let _ = (try std.sys.Fs.remove_tree(folder)).ok()
+            done
+        },
+    }
+}
+
+priv enum Page { Kept, TooLarge, Whole(Vec<u8>) }
+
+/// Keeps one page in a file named after its first row, so that the same page twice is one. Without `offset` it is the first.
+priv fn keep_page(waiting: str, folder: str, name: str, offset: Option<i64>, content: str, last: bool) -> Page needs { std.sys.Fs } fails { std.sys.IoError } {
+    if offset.is_none() {
+        // What an earlier export of the same file left half done goes.
+        std.sys.Fs.make_dir_all(waiting)?
+        for old in std.sys.Fs.list(waiting)? { if old.name.ends_with("-$name") { std.sys.Fs.remove_tree(std.path.join(waiting, old.name))? } }
+        std.sys.Fs.make_dir_all(folder)?
+    }
+    std.sys.Fs.write(std.path.join(folder, "page-${1_000_000_000_000 + (offset ?? 0)}"), std.bytes.of_str(content))?
+    let pages = [p.name.clone() for p in std.sys.Fs.list(folder)?]
+    pages.sort()
+    let size: u64 = 0
+    for page in pages { size += std.sys.Fs.lstat(std.path.join(folder, page))?.len }
+    if pages.len() > PAGES || size > PAGED_BYTES {
+        std.sys.Fs.remove_tree(folder)?
+        return .TooLarge
+    }
+    if !last { return .Kept }
+    let all: Vec<u8> = []
+    for page in pages { all.append_cloned(std.sys.Fs.read(std.path.join(folder, page))?) }
+    .Whole(all)
+}
+
+priv fn put_own_file(root: str, plugin: str, name: str, bytes: Vec<u8>) -> str needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let folder = own_folder(root, plugin)
+    let done: Result<bool, std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(folder)?
+        let there = std.sys.Fs.list(folder)?
+        let room = there.len() < OWN_FILES || there.any({ e => e.name == name })
+        if room { std.sys.Fs.write_atomic(std.path.join(folder, name), bytes)? }
+        room
+    }
+    match done {
+        .Ok(true) => DONE.clone(),
+        .Ok(false) => fail .InvalidArgument { detail: "there are too many files" },
+        .Err(_) => fail .TransactionFailed { detail: "the file could not be written" },
+    }
+}

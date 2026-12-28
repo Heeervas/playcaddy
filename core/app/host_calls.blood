@@ -21,9 +21,9 @@ priv fn answer_call(app: AppRuntime, manifest: playcaddy.model.PluginManifest, w
         "games.query" => try playcaddy.db.query_games(mut db, playcaddy.db.GameQuery.parse(params)),
         "sessions.query" => try playcaddy.db.query_sessions(mut db, params),
         "kv.get" => try stored_value(mut db, w.plugin, c.str_or("key", "") ?? ""),
-        "games.propose" | "hltb.upsert" | "duplicates.propose" | "achievements.upsert" | "collections.update" | "kv.set" | "ui.publish" =>
+        "games.propose" | "hltb.upsert" | "duplicates.propose" | "achievements.upsert" | "collections.update" | "kv.set" | "ui.publish" | "fs.write" =>
             try playcaddy.db.plugin_write(mut db, w, target_of(method, c), key, { mut tx: playcaddy.db.Database =>
-                let reply = write_call(mut tx, w, method, params)?
+                let reply = write_call(mut tx, app.root, w, method, params)?
                 last_look(mut tx, manifest, w)?
                 reply
             }),
@@ -37,6 +37,48 @@ priv fn answer_call(app: AppRuntime, manifest: playcaddy.model.PluginManifest, w
             _ => .Refuse(.Failed),
         },
     }
+}
+
+/// Opens a game, or an address of a store, for something he has just pressed. Whatever happens later, the same job never does it twice.
+priv fn answer_launch(mut app: AppRuntime, manifest: playcaddy.model.PluginManifest, w: playcaddy.db.PluginWriter, params: str) -> HostAnswer
+    needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
+    // Work he did not ask for must not put a window in front of him.
+    if !w.interactive { return .Refuse(.NotNow) }
+    let c = std.json.Cursor.new(params)
+    let id = c.i64_or("game_id", 0) ?? 0
+    let path = (c.str_or("path", "") ?? "").trim().clone()
+    if path.is_empty() { if id <= 0 { return .Refuse(.InvalidParams) } }
+    else if (c.str_or("action_type", "") ?? "") != "url" || (try playcaddy.launch.validate_uri(path)).is_err() || path.clone().ascii_lower_str().starts_with("playcaddy:") { return .Refuse(.InvalidParams) }
+    if id != 0 && (try game_index(app, "$id")).is_err() { return .Refuse(.NotFound) }
+    if app.active.is_some() { return .Refuse(.Busy) }
+    let first = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let asked = "${w.job}/launch.request"
+        let owner = "${w.plugin}/writes"
+        let done: Result<bool, playcaddy.db.DbError> = try db.with_transaction({ mut tx: playcaddy.db.Database =>
+            if playcaddy.db.get_plugin_kv(mut tx, owner, asked)?.is_some() { return false }
+            last_look(mut tx, manifest, w)?
+            let _ = playcaddy.db.set_plugin_kv(mut tx, owner, asked, "1")?
+            true
+        })
+        match done {
+            .Ok(fresh) => fresh,
+            .Err(.InvalidArgument { .. }) => return .Refuse(.Cancelled),
+            .Err(_) => return .Refuse(.Failed),
+        }
+    }
+    if !first { return .Reply(DONE.clone()) }
+    let opened = if path.is_empty() { try begin_game(mut app, id) }
+        else if id > 0 { try begin_link(mut app, id, path) }
+        else { try GameHost.start(link_plan(0, "Abrir", path)) }
+    if opened.is_ok() { .Reply(DONE.clone()) } else { .Refuse(.Failed) }
+}
+
+priv fn begin_link(mut app: AppRuntime, id: i64, uri: str) needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    begin_store_game(mut app, mut db, link_plan(id, "Abrir", uri))?
 }
 
 /// The last step of every write, inside its transaction: he has not cancelled the job nor turned the plugin off.
@@ -61,7 +103,7 @@ priv fn target_of(method: str, c: std.json.Cursor) -> str {
     "$method$about/${c.i64_or("game_id", 0) ?? 0}"
 }
 
-priv fn write_call(mut db: playcaddy.db.Database, w: playcaddy.db.PluginWriter, method: str, params: str) -> str
+priv fn write_call(mut db: playcaddy.db.Database, root: str, w: playcaddy.db.PluginWriter, method: str, params: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
     match method {
         "games.propose" => {
@@ -83,6 +125,7 @@ priv fn write_call(mut db: playcaddy.db.Database, w: playcaddy.db.PluginWriter, 
             if value == "null" { playcaddy.db.delete_plugin_kv(mut db, w.plugin, key)? } else { let _ = playcaddy.db.set_plugin_kv(mut db, w.plugin, key, value)? }
             return "{\"ok\":true,\"accepted\":true,\"stored\":true}"
         },
+        "fs.write" => return write_own_file(root, w, params)?,
         _ => {
             // ui.publish. The slot and component were checked against the manifest.
             let c = std.json.Cursor.new(params)
@@ -124,7 +167,7 @@ priv fn answer_job(app: AppRuntime, manifest: playcaddy.model.PluginManifest, w:
     }
     let kind = c.str_or("kind", "") ?? ""
     let key = c.str_or("idempotency_key", "") ?? ""
-    if kind.trim().is_empty() || kind.len() > 128 || kind is "action.invoke" | "library.sync" | "metadata.resolve" | "ui.resolve" { return .Refuse(.InvalidParams) }
+    if kind.trim().is_empty() || kind.len() > 128 || kind is "action.invoke" | "library.sync" | "metadata.resolve" | "ui.resolve" || tells_of_game(kind) { return .Refuse(.InvalidParams) }
     let status = app.queue.checkpoint(mut db, job) catch { _ => fail AppError.Jobs }
     if status == .Cancelled || !plugin_allowed(app, manifest)? { return .Refuse(.Cancelled) }
     let waiting = playcaddy.jobs.count_waiting(mut db, w.plugin) catch { _ => fail AppError.Jobs }

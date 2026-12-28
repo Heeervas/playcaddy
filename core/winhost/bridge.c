@@ -462,3 +462,89 @@ int32_t pc_host_package(const uint8_t *family, uint8_t *output, size_t capacity,
     out[1] = os_error;
     return status;
 }
+
+/* ---- Registry ------------------------------------------------------------------------------ */
+
+#define MAX_REGISTRY_KEYS 4096
+#define REGISTRY_TEXT_CAPACITY 32768
+#define REGISTRY_NAME_CAPACITY 256
+
+/* Adds one text value as a line, nothing when the key does not have it. */
+static pc_status write_registry_text(HKEY key, const wchar_t *inside, const wchar_t *value,
+                                     wchar_t *text, uint8_t *output, size_t capacity, size_t *used,
+                                     uint32_t *os_error)
+{
+    DWORD size = REGISTRY_TEXT_CAPACITY * sizeof(*text);
+    if (RegGetValueW(key, inside, value, RRF_RT_REG_SZ, NULL, text, &size) != ERROR_SUCCESS) {
+        return PC_OK;
+    }
+    char *utf8 = NULL;
+    pc_status status = wide_to_utf8(text, &utf8, os_error);
+    if (status != PC_OK) {
+        return status;
+    }
+    size_t length = strlen(utf8);
+    if (capacity - *used <= length) {
+        status = PC_ERR_TOO_LARGE;
+    } else {
+        memcpy(output + *used, utf8, length);
+        *used += length;
+        output[(*used)++] = '\n';
+    }
+    pc_free(utf8);
+    return status;
+}
+
+/*
+ * The text `value` of a key and of each key directly inside it, one a line. `for_all` is the part
+ * of the whole PC as 32 bit programs see it, otherwise his own. Nothing without the key. Only
+ * reads. out: bytes written, error.
+ */
+int32_t pc_host_registry(uint32_t for_all, const uint8_t *key, const uint8_t *value,
+                         uint8_t *output, size_t capacity, uint64_t *out)
+{
+    out[0] = 0;
+    out[1] = 0;
+    wchar_t wide_key[REGISTRY_NAME_CAPACITY];
+    wchar_t wide_value[REGISTRY_NAME_CAPACITY];
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)key, -1, wide_key,
+                            ARRAYSIZE(wide_key)) <= 0 ||
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)value, -1, wide_value,
+                            ARRAYSIZE(wide_value)) <= 0) {
+        return PC_ERR_INVALID_ARG;
+    }
+    uint32_t os_error = 0;
+    HKEY root = for_all ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    REGSAM access = KEY_READ | (for_all ? KEY_WOW64_32KEY : 0);
+    HKEY opened = NULL;
+    LSTATUS result = RegOpenKeyExW(root, wide_key, 0, access, &opened);
+    if (result == ERROR_FILE_NOT_FOUND) {
+        return PC_OK;
+    }
+    if (result != ERROR_SUCCESS) {
+        pc_status failed = fail_with(&os_error, (DWORD)result);
+        out[1] = os_error;
+        return failed;
+    }
+    wchar_t *text = malloc(REGISTRY_TEXT_CAPACITY * sizeof(*text));
+    size_t used = 0;
+    pc_status status = text == NULL ? PC_ERR_OUT_OF_MEMORY : PC_OK;
+    if (status == PC_OK) {
+        status = write_registry_text(opened, NULL, wide_value, text, output, capacity, &used,
+                                     &os_error);
+    }
+    for (DWORD i = 0; status == PC_OK && i < MAX_REGISTRY_KEYS; i++) {
+        wchar_t name[REGISTRY_NAME_CAPACITY];
+        DWORD length = ARRAYSIZE(name);
+        if (RegEnumKeyExW(opened, i, name, &length, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+            break;
+        }
+        status = write_registry_text(opened, name, wide_value, text, output, capacity, &used,
+                                     &os_error);
+    }
+    free(text);
+    RegCloseKey(opened);
+    out[0] = used;
+    out[1] = os_error;
+    return status;
+}
