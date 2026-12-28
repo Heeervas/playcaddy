@@ -1,12 +1,12 @@
 # Battle.net Library
 
-Opens his Battle.net games. It cannot bring any yet: their files on this PC are not text, and the app has no sign-in for this store.
+Opens his Battle.net games. Their files on this PC are not text, so only his account can say which ones he has.
 
 ## Sync
 
 `library.sync` and `battlenet.sync` read:
 
-- the list of his account, the day `auth.request` gives a handle for `battlenet-library`. Today it never does: the app has no sign-in for the store.
+- the list of his account, when `auth.request` gives a handle for `battlenet-library`: after he signs in from Settings.
 
 A game is the **code** that `battlenet://<code>` opens, whatever its case. The known codes are in `codes`; another one is neither added
 nor offered, because the other files of Battle.net use other names for some games that may already be here.

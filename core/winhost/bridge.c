@@ -742,11 +742,11 @@ uint32_t pc_host_desktop_auth(uint32_t provider, uint8_t *buffer, size_t capacit
 /* out: callback size, residual process count, profile deleted, OS error. */
 int32_t pc_host_webview_run(const uint8_t *start, const uint8_t *callback, const uint8_t *title,
                              uint32_t width, uint32_t height, uint32_t timeout_ms,
-                             uint32_t capture_body, uint8_t *output, size_t capacity, uint64_t *out)
+                             uint32_t capture, uint8_t *output, size_t capacity, uint64_t *out)
 {
     pc_webview_auth_options options = {(const char *)start, (const char *)callback,
                                        (const char *)title, width, height, timeout_ms,
-                                       capture_body != 0};
+                                       (pc_webview_capture)capture};
     pc_webview_auth_result result = {0};
     uint32_t error = 0;
     pc_status status = pc_webview_auth_run(&options, &result, &error);

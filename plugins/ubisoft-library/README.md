@@ -1,12 +1,12 @@
 # Ubisoft Connect Library
 
-Opens his Ubisoft Connect games. It cannot bring any yet: their files on this PC are not text, and the app has no sign-in for this store.
+Opens his Ubisoft Connect games. Their files on this PC are not text, so only his account can say which ones he has.
 
 ## Sync
 
 `library.sync` and `ubisoft.sync` read:
 
-- the list of his account, the day `auth.request` gives a handle for `ubisoft-library`. Today it never does: the app has no sign-in for the store.
+- the list of his account, when `auth.request` gives a handle for `ubisoft-library`: after he signs in from Settings.
 
 A game is its numeric **launch id**, opened with `uplay://launch/<id>/0`, the id of the imported games. The account names games by
 *space* (a UUID) and not always by its number. A space without a number is left out, because it could be a game that is already here.

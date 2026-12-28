@@ -1,6 +1,7 @@
 # WebView2 sign-in shim
 
-Runs one store sign-in in a temporary WebView2 window and returns the callback URL. Use it only for
+Runs one store sign-in in a temporary WebView2 window and returns the callback URL, or what one of
+four pinned store pages holds at the end (`pc_webview_capture`). Use it only for
 stores that cannot sign in through the system browser and `playcaddy://auth/<provider>`. The API is
 in `win_webview2.h`, and `playcaddy.winshim` (`core/winshim/webview.blood`) is its Blood side.
 
@@ -61,12 +62,28 @@ stays on disk until the next sign-in deletes it.
   third-party frame can open one. A popup to another `https://` page is still loaded, and a redirect
   from that page to the callback does count. The caller must therefore check the `state` value.
 - A callback navigation is cancelled first, and its URL is returned only if WebView2 confirms that.
+- A capture (`CAPTURE_RULES`) loads its page at top level and reads it once, when that navigation
+  completed and the page is still the source: a fixed script for Epic, PlayStation and Ubisoft, and
+  the cookie manager for Battle.net. Popups are dropped. Cookies that cannot be written in a header
+  are left out, and none at all is a failure.
+- PlayStation needs two pages. Its landing page is cancelled, and Sony's session page is opened from
+  the message loop, only after Sony's sign-in was shown.
 - A callback in a frame is cancelled but not returned: a frame can be third-party content. A store
   that ends its sign-in inside a frame therefore times out.
 - A cancelled sign-in never returns a callback, even if it was already captured.
 - Invalid certificates end the sign-in with `PC_ERR_TLS`.
 - Permissions, downloads, other URI schemes, script dialogs, developer tools, context menus and
   web messages are off.
+
+## Checks without a browser
+
+`capture_tests.c` includes `win_webview2.c` and drives its event handlers with fake COM objects. It
+opens no window and uses no network. It is not part of the app. From this folder, on Windows:
+
+    clang -std=c11 -Wall -Wextra -Werror -Wno-unused-function capture_tests.c ../platform/win_platform.c -o capture_tests.exe -luser32 -lgdi32 -lole32 -luuid -lwinhttp -lws2_32 -lcrypt32 -ladvapi32 -lshell32
+
+It has only run under Wine, built for `x86_64-w64-mingw32`. `WV_SLOT` asserts every COM slot in use;
+the slots and interface ids were compiled against `WebView2.h` from SDK 1.0.4443.33.
 
 ## Checks to run on Windows
 
@@ -80,4 +97,5 @@ Nothing in this folder has run on Windows yet. Check these before relying on it:
 - A junction placed inside the profile folder during a sign-in is deleted and its target is intact.
 - A run with `WEBVIEW2_USER_DATA_FOLDER` set returns `PC_ERR_DENIED`.
 - A run with `%TEMP%` set to a short 8.3 path still works.
+- Each of the seven stores signs in with a real account, and its library request is accepted.
 - Without `WebView2Loader.dll`, the run returns `PC_ERR_NOT_FOUND`.
