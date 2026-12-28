@@ -198,7 +198,7 @@ end
 -- the answer for the app. A newer run takes the place of one that is half done and cleans what that one left.
 local chain = {}
 do
-    local run, number, names, live, stamp, writes -- of the job being done
+    local run, number, work, names, live, stamp, writes -- of the job being done
 
     local function read(key)
         local reply = rpc('kv.get', {key = key})
@@ -219,16 +219,20 @@ do
         return true
     end
 
-    -- Everything that is not the result on show. The names go last, so that a cut here can be taken up again.
-    local function clean()
-        if names and not drop(names.run, names.work) then return false end
-        if names and not (live and live.run == names.run) and not drop(names.run, names.result) then return false end
+    -- Everything of this run that is not the result on show, and with `all`, when it takes the place of another, also
+    -- what that one left. A late retry of a finished run must not touch the newer one that is at work by then. The
+    -- names go last, so that a cut here can be taken up again.
+    local function clean(all)
+        local mine = names and (all or names.run == run)
+        if mine and not drop(names.run, names.work) then return false end
+        if mine and not (live and live.run == names.run) and not drop(names.run, names.result) then return false end
         if live and live.before then
             if not drop(live.before.run, live.before.result) then return false end
             live.before = nil
             if not write('live', live) then return false end
         end
-        return write('names', null) and write('work', null)
+        if mine and not write('names', null) then return false end
+        return not (work and (all or work.run == run)) or write('work', null)
     end
 
     -- The app names a job by the start of its kind: this one is "Actualizar la biblioteca". It queues a key only once.
@@ -246,7 +250,7 @@ do
     end
 
     function chain.run(p, step)
-        local asked, work, problem = p.payload, nil, nil
+        local asked, problem = p.payload, nil
         run, stamp, writes = asked.run, encode(p.now_s or 0), 0
         work, problem = read('work')
         if not problem then names, problem = read('names') end
@@ -262,7 +266,7 @@ do
             return step(work.state)
         end
         if not asked.state then return {ok = true, superseded = true} end
-        if (names or work or live and live.before) and not clean() then return nil, 'not_saved' end
+        if (names or work or live and live.before) and not clean(true) then return nil, 'not_saved' end
         number, names = 0, {run = run, work = '|', result = '|'}
         if not write('names', names) then return nil, 'not_saved' end
         return step(asked.state)
@@ -398,64 +402,73 @@ local function said_text(answers)
 end
 
 local function by_id(a, b) return a.id < b.id end
-local function by_year(a, b) return a.year < b.year or (a.year == b.year and a.id < b.id) end
 
--- The copies with one title in sets of the same game. By itself only when the years are equal or one apart, or
--- when one is not known and there is no doubt about which game it is; the rest is what he said.
+-- The copies with one title in sets of the same game. What he said goes first, and a no before a yes. Then sets go
+-- together by themselves when they have copies of equal years or one apart, or when the year of one is not known and
+-- there is no doubt about which game it is. Everything goes by id, so the order of `members` changes nothing.
 local function split(members, answers)
-    local sets, known, unknown = {}, {}, {}
-    local function allowed(set, others)
+    local sets = {}
+    for i, member in ipairs(members) do sets[i] = {member, windows = {}} end
+    table.sort(sets, function(a, b) return a[1].id < b[1].id end)
+
+    local function allowed(set, other)
         for _, a in ipairs(set) do
-            for _, b in ipairs(others) do
+            for _, b in ipairs(other) do
                 if answers.other[pair(a.id, b.id)] then return false end
             end
         end
         return true
     end
-    local function linked(set, others)
+    local function join_all(reason)
+        local i = 1
+        while i < #sets do
+            local joined = false
+            for j = i + 1, #sets do
+                if reason(sets[i], sets[j]) and allowed(sets[i], sets[j]) then
+                    local other = table.remove(sets, j)
+                    for _, member in ipairs(other) do sets[i][#sets[i] + 1] = member end
+                    for window in pairs(other.windows) do sets[i].windows[window] = true end
+                    joined = true
+                    break
+                end
+            end
+            -- A set that has grown may now go with one it had nothing to do with.
+            i = joined and 1 or i + 1
+        end
+    end
+    local function same(set, other)
         for _, a in ipairs(set) do
-            for _, b in ipairs(others) do
+            for _, b in ipairs(other) do
                 if answers.same[pair(a.id, b.id)] then return true end
             end
         end
         return false
     end
-    local function join()
-        for i = #sets, 2, -1 do
-            for j = 1, i - 1 do
-                if linked(sets[i], sets[j]) and allowed(sets[i], sets[j]) then
-                    for _, member in ipairs(table.remove(sets, i)) do sets[j][#sets[j] + 1] = member end
-                    break
-                end
-            end
+    local function near(set, other)
+        for window in pairs(set.windows) do
+            if other.windows[window] then return true end
         end
+        return false
     end
-    local function place(member, fits)
-        for _, set in ipairs(sets) do
-            if fits(set) and allowed(set, {member}) then
-                set[#set + 1] = member
-                return
-            end
-        end
-        sets[#sets + 1] = {member}
+
+    -- A window is a year and the next one, from the first year there is: 2009 and 2010 go together, 2011 does not.
+    local by_year, first = {}, nil
+    for _, set in ipairs(sets) do
+        if set[1].year then by_year[#by_year + 1] = set end
     end
-    for _, member in ipairs(members) do
-        local where = member.year and known or unknown
-        where[#where + 1] = member
+    table.sort(by_year, function(a, b) return a[1].year < b[1].year end)
+    for _, set in ipairs(by_year) do
+        if not first or set[1].year - first > 1 then first = set[1].year end
+        set.windows[first] = true
     end
-    table.sort(known, by_year)
-    for _, member in ipairs(known) do
-        place(member, function(set) return member.year - set[1].year <= 1 end)
+    join_all(same)
+    join_all(near)
+    local dated = 0
+    for _, set in ipairs(sets) do dated = dated + (next(set.windows) and 1 or 0) end
+    for _, set in ipairs(sets) do
+        if dated <= 1 or not next(set.windows) then set.windows.unknown = true end
     end
-    join()
-    local sure = #sets == 1
-    for _, member in ipairs(unknown) do
-        place(member, function(set)
-            if sure then return true end
-            return not set[1].year and not linked({member}, members) and not linked(set, members)
-        end)
-    end
-    join()
+    join_all(near)
     for _, set in ipairs(sets) do table.sort(set, by_id) end
     table.sort(sets, function(a, b) return a[1].id < b[1].id end)
     return sets

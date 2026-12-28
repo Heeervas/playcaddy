@@ -153,6 +153,28 @@ local function cancel_half_way(shown, jobs)
     for key in pairs(kv) do assert(not key:find('^[12]%-'), key) end
 end
 
+-- A run that was cut while it cleaned up is done again when a newer one is already at work: that one must finish.
+local function late_retry()
+    press(1)
+    local before, last
+    while queue[1] do
+        before = {}
+        for key, value in pairs(kv) do before[key] = value end
+        last, calls = encode(table.remove(queue, 1)), 0
+        job_run(last)
+    end
+    kv, calls, cut = before, 0, calls
+    job_run(last)
+    cut = nil
+    assert(decode(kv.live).run:find('^1%-') and kv.work)
+    press(2)
+    job_run(encode(table.remove(queue, 1)))
+    local names, work = kv.names, kv.work
+    assert(decode(job_run(last)).ok and names and work and kv.names == names and kv.work == work)
+    local answer = run_queue()
+    assert(answer.ok and not answer.superseded and decode(kv.live).run:find('^2%-') and not kv.work)
+end
+
 local function test(name, fn) tests[#tests + 1] = {name, fn} end
 
 function run_test(n)
@@ -268,6 +290,8 @@ for part = 1, 8 do
     end)
 end
 
+test('a late retry of a finished run leaves the newer one alone', late_retry)
+
 test('a cancelled round leaves what he sees, and the next one cleans up after it', function()
     cancel_half_way(together, 2)
 end)
@@ -320,6 +344,28 @@ test('he says that one is not the same game, and that lasts until he says otherw
     regroup_all(4)
     click('duplicates.split', 5)
     assert(run_queue().ok and together() == '' and kv.made == '""')
+end)
+
+test('what he said goes before the years, and a no before a yes', function()
+    named('1:2020:steam 2:2020:epic 3:2010:gog')
+    assert(together() == '1,2>1' and click('duplicates.split', 1).ok and run_queue().ok)
+    assert(offered(2):find('same.3', 1, true) and click('duplicates.same.3', 2).ok and run_queue().ok and together() == '2,3>3')
+    assert(named('1:2020:steam 2:2020:epic 3:2020:gog') == '2,3>3')
+    -- Copies he said nothing about go by their year with the sets he made, and his sets with each other.
+    kv.said = '{"same":"1:2|3:4","other":""}'
+    assert(named('1:2020:steam 2:2010:epic 3:2010:gog 4:2005:ea 5:2006:xbox') == '1,2,3,4,5>1')
+    -- 1 is 2 and 2 is 3, but 1 is not 3. The order of the copies changes nothing, and his words stay.
+    kv.said = '{"same":"1:2|2:3","other":"1:3"}'
+    local said = kv.said
+    for _, order in ipairs({{1, 2, 3}, {3, 2, 1}, {2, 3, 1}}) do
+        local copies = {}
+        for i, id in ipairs(order) do copies[i] = {id = id, year = 2020} end
+        local sets = split(copies, read_said())
+        assert(#sets == 2 and #sets[1] == 2 and sets[1][2].id == 2 and sets[2][1].id == 3)
+    end
+    for _, years in ipairs({{2001, 2010, 2020}, {2020, 2010, 2001}, {2010, 2010, 2010}, {'', '', ''}}) do
+        assert(named('1:' .. years[1] .. ':steam 2:' .. years[2] .. ':epic 3:' .. years[3] .. ':gog') == '1,2>1' and kv.said == said)
+    end
 end)
 
 test('two spellings of one title can be put together again', function()

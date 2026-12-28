@@ -105,6 +105,28 @@ local function cancel_half_way(shown, jobs)
     for key in pairs(kv) do assert(not key:find('^[12]%-'), key) end
 end
 
+-- A run that was cut while it cleaned up is done again when a newer one is already at work: that one must finish.
+local function late_retry()
+    press(1)
+    local before, last
+    while queue[1] do
+        before = {}
+        for key, value in pairs(kv) do before[key] = value end
+        last, calls = encode(table.remove(queue, 1)), 0
+        job_run(last)
+    end
+    kv, calls, cut = before, 0, calls
+    job_run(last)
+    cut = nil
+    assert(decode(kv.live).run:find('^1%-') and kv.work)
+    press(2)
+    job_run(encode(table.remove(queue, 1)))
+    local names, work = kv.names, kv.work
+    assert(decode(job_run(last)).ok and names and work and kv.names == names and kv.work == work)
+    local answer = run_queue()
+    assert(answer.ok and not answer.superseded and decode(kv.live).run:find('^2%-') and not kv.work)
+end
+
 local function test(name, fn) tests[#tests + 1] = {name, fn} end
 
 function run_test(n)
@@ -198,6 +220,8 @@ for part = 1, 8 do
         cut_everywhere(part, all_relations, function() library[8].series = nil end)
     end)
 end
+
+test('a late retry of a finished run leaves the newer one alone', late_retry)
 
 test('a cancelled run leaves what he sees, and the next one cleans up after it', function()
     cancel_half_way(all_relations, 3)

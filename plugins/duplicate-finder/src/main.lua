@@ -192,7 +192,7 @@ end
 -- the answer for the app. A newer run takes the place of one that is half done and cleans what that one left.
 local chain = {}
 do
-    local run, number, names, live, stamp, writes -- of the job being done
+    local run, number, work, names, live, stamp, writes -- of the job being done
 
     local function read(key)
         local reply = rpc('kv.get', {key = key})
@@ -213,16 +213,20 @@ do
         return true
     end
 
-    -- Everything that is not the result on show. The names go last, so that a cut here can be taken up again.
-    local function clean()
-        if names and not drop(names.run, names.work) then return false end
-        if names and not (live and live.run == names.run) and not drop(names.run, names.result) then return false end
+    -- Everything of this run that is not the result on show, and with `all`, when it takes the place of another, also
+    -- what that one left. A late retry of a finished run must not touch the newer one that is at work by then. The
+    -- names go last, so that a cut here can be taken up again.
+    local function clean(all)
+        local mine = names and (all or names.run == run)
+        if mine and not drop(names.run, names.work) then return false end
+        if mine and not (live and live.run == names.run) and not drop(names.run, names.result) then return false end
         if live and live.before then
             if not drop(live.before.run, live.before.result) then return false end
             live.before = nil
             if not write('live', live) then return false end
         end
-        return write('names', null) and write('work', null)
+        if mine and not write('names', null) then return false end
+        return not (work and (all or work.run == run)) or write('work', null)
     end
 
     -- The app names a job by the start of its kind: this one is "Actualizar la biblioteca". It queues a key only once.
@@ -240,7 +244,7 @@ do
     end
 
     function chain.run(p, step)
-        local asked, work, problem = p.payload, nil, nil
+        local asked, problem = p.payload, nil
         run, stamp, writes = asked.run, encode(p.now_s or 0), 0
         work, problem = read('work')
         if not problem then names, problem = read('names') end
@@ -256,7 +260,7 @@ do
             return step(work.state)
         end
         if not asked.state then return {ok = true, superseded = true} end
-        if (names or work or live and live.before) and not clean() then return nil, 'not_saved' end
+        if (names or work or live and live.before) and not clean(true) then return nil, 'not_saved' end
         number, names = 0, {run = run, work = '|', result = '|'}
         if not write('names', names) then return nil, 'not_saved' end
         return step(asked.state)
