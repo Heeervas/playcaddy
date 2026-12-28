@@ -3,7 +3,7 @@ namespace playcaddy.db
 
 /// Who writes: a plugin, inside one job. `interactive` means that he pressed the action himself. `closed`: the
 /// folders where plugins put or keep files, which can never be the folder of a game.
-pub struct PluginWriter { pub plugin: str, pub job: i64 = 0, pub attempt: i64 = 0, pub interactive: bool = false, pub closed: Vec<str> = [] }
+pub struct PluginWriter { pub plugin: str, pub job: i64 = 0, pub attempt: i64 = 0, pub interactive: bool = false, pub missing_only: bool = false, pub closed: Vec<str> = [] }
 
 /// Marks a field he set himself in `settings` "game/<id>/owners", beside the plugins that filled others.
 priv const BY_HAND: str = "hand"
@@ -57,7 +57,7 @@ priv fn owners_key(game_id: i64) -> str { "game/$game_id/owners" }
 
 priv fn load_owners(mut db: Database, game_id: i64) -> Map<str, str> needs { std.sys.Fs } fails { DbError } {
     let raw = get_setting(mut db, owners_key(game_id))? ?? "{}"
-    std.json.decode<Map<str, str>>(raw) ?? Map.new()
+    std.json.decode<Map<str, str>>(raw) catch { _ => fail .InvalidArgument { detail: "game field owners" } }
 }
 
 /// He set these himself: from now on no plugin changes them, even if he left them empty.
@@ -68,14 +68,15 @@ priv fn mark_by_hand(mut db: Database, game_id: i64, fields: Vec<str>) needs { s
     set_setting(mut db, owners_key(game_id), std.json.encode(owners))?
 }
 
+priv fn edited_by_hand(owners: Map<str, str>, field: str) -> bool {
+    owners.lookup(field) is .Some(owner) && (owner == BY_HAND || owner == "manual")
+}
+
 /// A plugin fills what is empty and updates what it wrote itself. What came from Playnite, or from another
 /// plugin, changes only when he pressed the action; what he wrote by hand never does.
 priv fn may_write(owners: Map<str, str>, w: PluginWriter, field: str, empty: bool) -> bool {
-    match owners.lookup(field) {
-        .Some(owner) if owner == BY_HAND => false,
-        .Some(owner) if owner == w.plugin => true,
-        _ => empty || w.interactive,
-    }
+    if w.missing_only && !empty { return false }
+    !edited_by_hand(owners, field) && (empty || w.interactive || (owners.lookup(field) is .Some(owner) && owner == w.plugin))
 }
 
 // ---- Reading a proposal ----
@@ -319,7 +320,7 @@ priv fn read_patch(top: std.json.Cursor) -> GamePatch {
 
 /// Changes one stored game as far as the rules above allow. `from_store`: the store that owns the copy is
 /// speaking, so what is installed is its word, as it was that of the same library in Playnite.
-priv fn apply_patch(mut db: Database, w: PluginWriter, game_id: i64, patch: GamePatch, from_store: bool) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+priv fn apply_patch(mut db: Database, w: PluginWriter, game_id: i64, patch: GamePatch, from_store: bool) needs { std.sys.Fs } fails { DbError } {
     let game = get_game(mut db, game_id)?
     let owners = load_owners(mut db, game_id)?
     let before = owners.clone()
@@ -363,7 +364,7 @@ priv fn apply_terms(mut db: Database, w: PluginWriter, game_id: i64, list: playc
     let origins: Map<str, str> = Map.new()
     for row in rows.rows {
         // A name he added in the editor.
-        if col_str(row, 1) == "playcaddy" { return }
+        if col_str(row, 1) is "playcaddy" | "manual" { return }
         origins.insert(col_str(row, 0).trim().ascii_lower_str(), col_str(row, 1))
     }
     if !may_write(owners, w, list.role, rows.is_empty()) { return }
@@ -384,7 +385,7 @@ priv fn apply_terms(mut db: Database, w: PluginWriter, game_id: i64, list: playc
 
 priv fn apply_links(mut db: Database, w: PluginWriter, game_id: i64, patch: GamePatch, mut owners: Map<str, str>) needs { std.sys.Fs } fails { DbError } {
     let rows = db_query_params(mut db, "SELECT links_json FROM games WHERE id = ?", [val_i64(game_id)], "stored links")?
-    let stored = if rows.get(0) is .Some(row) { named_targets(col_str(row, 0), "Url") ?? [] } else { [] }
+    let stored = if rows.get(0) is .Some(row) { named_targets(col_str(row, 0), "Url") catch { _ => fail .InvalidArgument { detail: "stored links" } } } else { [] }
     if !may_write(owners, w, "links", stored.is_empty()) { return }
     let links: Vec<playcaddy.model.NamedTarget> = if patch.exact { [] } else { stored.clone() }
     for link in patch.links {
@@ -405,9 +406,9 @@ priv fn apply_store_state(mut db: Database, w: PluginWriter, game: playcaddy.mod
         ("install_size", given_number(patch.size)),
     ]
     for (column, value) in columns {
-        if value is .Some(wanted) && owners.lookup(column) != .Some(BY_HAND) { set_column(mut db, id, column, wanted)? }
+        if value is .Some(wanted) && !edited_by_hand(owners, column) { set_column(mut db, id, column, wanted)? }
     }
-    if patch.playtime_s is .Some(total) && owners.lookup("playtime") != .Some(BY_HAND) {
+    if patch.playtime_s is .Some(total) && !edited_by_hand(owners, "playtime") {
         // The store counts what was played from here too, so only what PlayCaddy did not measure is new.
         let elsewhere = total - sum_native_playtime_s(mut db, id)?
         if elsewhere > game.imported_playtime_s { set_column(mut db, id, "imported_playtime_s", val_i64(elsewhere))? }
@@ -415,7 +416,7 @@ priv fn apply_store_state(mut db: Database, w: PluginWriter, game: playcaddy.mod
     if !patch.last_activity.is_empty() && (try std.time.parse_rfc3339(patch.last_activity)).is_ok() {
         set_column(mut db, id, "last_activity", val_opt_text_nonempty(choose_next_last_activity(game.last_activity, patch.last_activity)))?
     }
-    if patch.actions.is_empty() || owners.lookup("actions") == .Some(BY_HAND) { return }
+    if patch.actions.is_empty() || edited_by_hand(owners, "actions") { return }
     let known = list_game_actions(mut db, id)?
     if known.find_index({ a => a.origin != w.plugin }).is_some() { return }
     let _ = db_exec_params(mut db, "DELETE FROM game_actions WHERE game_id = ?", [val_i64(id)], "replace plugin actions")?
@@ -485,6 +486,7 @@ priv fn id_form(plugin: str, id: str) -> str {
     }
 }
 
+@derive(Copy)
 priv enum TitleMatch { Nobody, One(i64), Unclear }
 
 /// The imported game that this copy is, by its title. One that already has another id of the same form is another game.
@@ -704,7 +706,19 @@ pub fn propose_collection(mut db: Database, w: PluginWriter, params: str) needs 
 /// plugin put there only by an action he pressed.
 pub fn may_place_media(mut db: Database, w: PluginWriter, game_id: i64, role: str) -> bool needs { std.sys.Fs } fails { DbError } {
     let _ = get_game(mut db, game_id)?
-    let kept = db_query_params(mut db, "SELECT 1 FROM media WHERE game_id = ? AND role = ? LIMIT 1", [val_i64(game_id), val_text(role)], "stored picture")?
+    let kept = db_query_params(mut db, "SELECT origin FROM media WHERE game_id = ? AND role = ?", [val_i64(game_id), val_text(role)], "stored picture")?
+    for row in kept.rows { if col_str(row, 0) is "manual" | "playcaddy" { return false } }
+    // The web completion reconstructs its writer after the download. Read the
+    // original policy again *inside* the placement transaction: a file may
+    // have arrived from this same provider while the request was in flight.
+    if !kept.is_empty() && w.missing_only { return false }
+    if !kept.is_empty() && w.job > 0 {
+        let job = db_query_params(mut db, "SELECT payload_json FROM jobs WHERE id=? AND kind='metadata.resolve'", [val_i64(w.job)], "media refresh policy")?
+        if job.get(0) is .Some(row) {
+            let body = { std.json.Cursor.new(col_str(row, 0)).field("body")?.as_str()? } catch { _ => fail .InvalidArgument { detail: "media refresh policy" } }
+            if std.json.Cursor.new(body).bool_or("missing_only", false) ?? true { return false }
+        }
+    }
     // Screenshots stand side by side.
     may_write(load_owners(mut db, game_id)?, w, "media/$role", kept.is_empty() || role == "screenshot")
 }

@@ -1,0 +1,514 @@
+/// Library-worker API. A batch has one live background claim, never a queue of
+/// every game times every provider. Only the current game's id goes to a child.
+namespace playcaddy.app
+
+@derive(Copy, Eq)
+pub enum RefreshMode { MissingOnly, RefreshEligible }
+
+pub enum RefreshScope { Game(i64), Games(Vec<i64>), MissingArtOnly, AllLibrary }
+
+pub enum RefreshKind {
+    InstalledScan,
+    LibrarySync,
+    Metadata { scope: RefreshScope, mode: RefreshMode, fields: Vec<str>, providers: Vec<str> },
+    ImagesOnly { scope: RefreshScope, mode: RefreshMode, roles: Vec<str>, providers: Vec<str> },
+}
+
+@derive(std.Json)
+pub struct RefreshError { pub game_id: i64 = 0, pub game_name: str = "", pub provider: str, pub detail: str }
+
+/// Count games (stores for scans). A partial success counts as updated; the
+/// individual failures are still visible. Keep at most 64 recent errors.
+@derive(std.Json)
+pub struct RefreshBatchStatus {
+    pub batch_id: str, pub kind_label: str, pub total: u64,
+    pub completed: u64 = 0, pub updated: u64 = 0, pub skipped: u64 = 0, pub failed: u64 = 0,
+    pub current_game: str = "", pub current_provider: str = "", pub cancelled: bool = false,
+    pub errors: Vec<RefreshError> = [],
+}
+
+pub struct RefreshProviders { pub eligible: Vec<str> = [], pub skipped: Vec<RefreshError> = [] }
+pub struct RefreshBatchPlan {
+    pub game_ids: Vec<i64>, pub providers: Vec<str>, pub skipped: Vec<RefreshError>, pub total: u64,
+}
+
+/// Empty id means no work (no matching games or no eligible providers).
+pub struct RefreshBatchHandle { pub batch_id: str, pub duplicate: bool, pub skipped: Vec<RefreshError> }
+
+priv const ART: [str; 6] = ["cover", "background", "logo", "icon", "trailer", "microtrailer"]
+priv const FACTS: [str; 12] = ["description", "release_date", "critic_score", "community_score", "genres", "developers", "publishers", "platforms", "tags", "features", "series", "links"]
+
+/// Names in the public games.query projection, paired with editor ownership keys.
+priv fn owner_field(name: str) -> str {
+    match name {
+        "genres" => "genre", "developers" => "developer", "publishers" => "publisher",
+        "platforms" => "platform", "tags" => "tag", "features" => "feature",
+        _ => name.clone(),
+    }
+}
+
+pub struct RefreshExisting { pub nonempty: Vec<str> = [], pub manual: Vec<str> = [] }
+pub struct RefreshProposal { pub fields: Vec<str> = [], pub roles: Vec<str> = [] }
+
+/// The host projects only these keys into a fresh proposal. Unknown keys never
+/// pass through, even for an empty selection. Manual includes deliberate blanks.
+pub fn filter_proposal_for_refresh(existing_game: RefreshExisting, existing_media_roles: Vec<str>, mode: RefreshMode,
+    images_only: bool, allowed_roles: Vec<str>, proposal: RefreshProposal) -> RefreshProposal {
+    let out = RefreshProposal {}
+    if !images_only {
+        for field in proposal.fields {
+            if FACTS.find_index({ f => f == field }).is_none() || existing_game.manual.contains(owner_field(field)) { continue }
+            if mode == .MissingOnly && existing_game.nonempty.contains(field) { continue }
+            out.fields.push(field.clone())
+        }
+    }
+    for role in proposal.roles {
+        if ART.find_index({ r => r == role }).is_none() || !allowed_roles.contains(role) || existing_game.manual.contains("media/$role") { continue }
+        if mode == .MissingOnly && existing_media_roles.contains(role) { continue }
+        out.roles.push(role.clone())
+    }
+    out
+}
+
+/// No implicit widening of an image request. Metadata with no selection asks
+/// for the full fact sheet, including pictures the provider supplies.
+priv fn requested(kind: RefreshKind) -> RefreshProposal {
+    match kind {
+        .ImagesOnly { roles, .. } => RefreshProposal { roles: [r.clone() for r in ART if roles.contains(r)] },
+        .Metadata { fields, .. } => RefreshProposal {
+            fields: [f.clone() for f in FACTS if fields.is_empty() || fields.contains(f)],
+            roles: [r.clone() for r in ART if fields.is_empty() || fields.contains(r)],
+        },
+        _ => RefreshProposal {},
+    }
+}
+
+priv fn store_refresh(kind: RefreshKind) -> bool { kind is .InstalledScan | .LibrarySync }
+
+priv fn refresh_provider(m: playcaddy.model.PluginManifest, kind: RefreshKind, wanted: RefreshProposal) -> bool {
+    if store_refresh(kind) { return m.activation_events.contains("library.sync_requested") }
+    let metadata = m.id.ends_with("-metadata") && m.activation_actions.contains("${m.id}.refresh")
+    if metadata && !wanted.fields.is_empty() && m.capabilities.contains("games.propose") { return true }
+    if !m.capabilities.contains("media.import") { return false }
+    for role in wanted.roles {
+        let supplies = match m.id {
+            "steamgriddb" => role is "cover" | "background" | "logo",
+            "steam-trailers" => role == "microtrailer",
+            "extra-metadata" => role is "logo" | "trailer" | "microtrailer",
+            _ => metadata && role is "cover" | "background" | "logo" | "icon",
+        }
+        if supplies { return true }
+    }
+    false
+}
+
+/// Caller order wins. Otherwise local files first, then dedicated art sources,
+/// store metadata and finally the other matching manifests by slug.
+pub fn eligible_refresh_providers(app: AppRuntime, kind: RefreshKind) -> RefreshProviders
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    let wanted = requested(kind)
+    let all = app.plugins()?
+    let order: Vec<str> = ["extra-metadata", "steamgriddb", "steam-trailers", "steam-metadata", "gog-metadata"]
+    let ids = match kind {
+        .Metadata { providers, .. } | .ImagesOnly { providers, .. } => providers.clone(),
+        _ => [],
+    }
+    if ids.is_empty() {
+        ids = [m.id.clone() for m in all if refresh_provider(m, kind, wanted)]
+        ids.sort()
+        let rest = [id.clone() for id in ids if !order.contains(id)]
+        ids = [id.clone() for id in order if ids.contains(id)]
+        ids.append_move(move rest)
+    }
+    let out = RefreshProviders {}
+    let seen: Set<str> = []
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    for id in ids {
+        if !seen.insert(id.clone()) { continue }
+        let reason = "No ofrece esta actualización"
+        if all.find_index({ m => m.id == id }) is .Some(i) && refresh_provider(all[i], kind, wanted) {
+            let m = all[i]
+            if !(switched_on(mut db, m) catch { _ => fail AppError.Database }) { reason = "Plugin apagado o sin autorización" }
+            else if !installed_entry(std.path.join(app.plugins_dir, id), m) { reason = "Falta el programa del plugin" }
+            else {
+                reason = ""
+                // A store's online account is optional: still look on this PC.
+                if !(kind is .InstalledScan) {
+                    for field in m.settings {
+                        if !field.provider.is_empty() && stored_field(mut db, id, field).is_none() {
+                            reason = "Falta «${field.label}»"
+                            break
+                        }
+                    }
+                }
+                if reason.is_empty() || store_refresh(kind) { out.eligible.push(id.clone()) }
+                if !reason.is_empty() && store_refresh(kind) { reason.push("; solo se buscará en este PC") }
+            }
+        }
+        if !reason.is_empty() { out.skipped.push(RefreshError { provider: id.clone(), detail: reason }) }
+    }
+    out
+}
+
+priv fn sql_text(text: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(text)) }
+
+priv const PAGE_SIZE: u64 = 128
+
+priv fn unique_game_ids(ids: Vec<i64>) -> Vec<i64> {
+    let seen: Set<i64> = []
+    [id for id in ids if id > 0 && seen.insert(id)]
+}
+
+/// Explicit sets preserve selection order, including explicitly selected hidden
+/// games. Whole-library scopes use keyset pages and never select hidden rows.
+priv fn refresh_targets(mut db: bsqlite.Database, scope: RefreshScope, roles: Vec<str>) -> Vec<i64>
+    needs { std.sys.Fs } fails { bsqlite.Error, AppError } {
+    let out: Vec<i64> = []
+    if scope is .Game(_) | .Games(_) {
+        let unique = match scope { .Game(id) => unique_game_ids([id]), .Games(ids) => unique_game_ids(ids), _ => [] }
+        let start: u64 = 0
+        while start < unique.len() {
+            let end = std.num.min(start + PAGE_SIZE, unique.len())
+            let chunk = unique.slice(start, end)
+            let marks = std.text.join(["?" for _ in chunk], ",")
+            let rows = db.query_params("SELECT id FROM games WHERE id IN ($marks)", [bsqlite.OwnedVal.Int(n) for n in chunk])?
+            let found: Set<i64> = []
+            for row in rows.rows { found.insert(row.vals[0].as_i64() ?? 0) }
+            for id in chunk { if found.contains(id) { out.push(id) } }
+            start = end
+        }
+        return out
+    }
+    let missing = ""
+    if scope is .MissingArtOnly {
+        if roles.is_empty() { fail AppError.InvalidAction }
+        let tests = ["NOT EXISTS (SELECT 1 FROM media m WHERE m.game_id=g.id AND m.role='$role' AND m.storage='file' AND m.location<>'')" for role in roles if ART.find_index({ r => r == role }).is_some()]
+        missing = " AND (${std.text.join(tests, " OR ")})"
+    }
+    let after: i64 = 0
+    loop {
+        let rows = db.query_params("SELECT g.id FROM games g WHERE g.id>? AND g.is_hidden=0$missing ORDER BY g.id LIMIT $PAGE_SIZE", [.Int(after)])?
+        for row in rows.rows {
+            after = row.vals[0].as_i64() ?? { fail AppError.Database }
+            out.push(after)
+        }
+        if rows.len() < PAGE_SIZE { break }
+    }
+    out
+}
+
+pub fn AppRuntime.plan_refresh_batch(app: AppRuntime, req: RefreshKind) -> RefreshBatchPlan
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    let providers = eligible_refresh_providers(app, req)?
+    let game_ids: Vec<i64> = []
+    if req is .Metadata { scope, .. } | .ImagesOnly { scope, .. } {
+        let wanted = requested(req)
+        if wanted.fields.is_empty() && wanted.roles.is_empty() { fail AppError.InvalidAction }
+        let db = bsqlite.Database.open(std.path.join(app.root, "playcaddy.sqlite")) catch { _ => fail AppError.Database }
+        defer bsqlite.Database.close(move db)
+        game_ids = refresh_targets(mut db, scope, wanted.roles) catch { AppError.InvalidAction => fail AppError.InvalidAction, _ => fail AppError.Database }
+    }
+    let total = if store_refresh(req) { providers.eligible.len() } else { game_ids.len() }
+    RefreshBatchPlan { game_ids, providers: providers.eligible, skipped: providers.skipped, total }
+}
+
+// Only the app can enqueue library.sync and metadata.resolve. In particular a
+// plugin's own job payload cannot opt into the batch lifecycle or its authority.
+@derive(std.Json)
+priv struct RefreshStep {
+    refresh_batch: str, game_id: i64 = 0, images_only: bool, missing_only: bool,
+    fields: Vec<str>, roles: Vec<str>, sync_web_api: bool, scan_local: bool = true,
+    refresh_eligible: bool, label: str, completed: u64, total: u64,
+}
+
+priv fn refresh_step(job: playcaddy.model.JobRecord) -> Option<RefreshStep> {
+    if !(job.kind is "metadata.resolve" | "library.sync") || !job.payload_json.contains("\"refresh_batch\"") { return .None }
+    (try std.json.decode<RefreshStep>(job.payload_json)).ok()
+}
+
+@derive(std.Json)
+priv struct RefreshCursor {
+    status: RefreshBatchStatus, providers: Vec<str>, at: u64 = 0, job: i64 = 0,
+    changed: bool = false, trouble: bool = false,
+}
+
+/// Private to Core (a slash is never a plugin id). Target pages are immutable,
+/// separate from the small cursor that changes after every provider.
+priv fn put_refresh(mut db: bsqlite.Database, batch: str, key: str, value: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let _ = db.exec_params("INSERT INTO plugin_kv(plugin_id,key,value_json,updated_at) VALUES(?,?,?,?) ON CONFLICT(plugin_id,key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+        [sql_text("refresh/$batch"), sql_text(key), sql_text(value), sql_text(now)])?
+}
+
+priv fn get_refresh(mut db: bsqlite.Database, batch: str, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error, AppError } {
+    let rows = db.query_params("SELECT value_json FROM plugin_kv WHERE plugin_id=? AND key=?", [sql_text("refresh/$batch"), sql_text(key)])?
+    let .Some(row) = rows.get(0) else { fail AppError.InvalidAction }
+    row.vals[0].as_str() ?? { fail AppError.Jobs }
+}
+
+priv fn cursor_for(mut db: bsqlite.Database, batch: str) -> RefreshCursor needs { std.sys.Fs } fails { bsqlite.Error, AppError } {
+    let text = get_refresh(mut db, batch, "cursor")?
+    std.json.decode<RefreshCursor>(text) catch { _ => fail AppError.Jobs }
+}
+
+priv fn refresh_label(req: RefreshKind) -> str {
+    match req {
+        .InstalledScan => "Buscando juegos instalados", .LibrarySync => "Actualizando biblioteca",
+        .Metadata { .. } => "Descargando metadatos", .ImagesOnly { .. } => "Actualizando imágenes",
+    }
+}
+
+/// Identify the request, not the current contents of the library. Repeating a
+/// missing-art scan after its first successful download is still the same scan.
+priv fn refresh_key(req: RefreshKind) -> str {
+    let key = match req {
+        .InstalledScan => "installed", .LibrarySync => "library", .Metadata { .. } => "metadata", .ImagesOnly { .. } => "images",
+    }
+    if req is .Metadata { scope, mode, providers, .. } | .ImagesOnly { scope, mode, providers, .. } {
+        let target = match scope {
+            .Game(id) => "[$id]",
+            .Games(ids) => {
+                // The first request sets execution order. Re-selecting the same set is not new work.
+                let selected = unique_game_ids(ids)
+                selected.sort()
+                std.json.encode(selected)
+            },
+            .AllLibrary => "all", .MissingArtOnly => "art",
+        }
+        let wanted = requested(req)
+        let seen: Set<str> = []
+        let priority = [p.clone() for p in providers if seen.insert(p.clone())]
+        key.push("/$target/${mode == .MissingOnly}/${std.json.encode(wanted.fields)}/${std.json.encode(wanted.roles)}/${std.json.encode(priority)}")
+    }
+    ":refresh/${std.enc.hex_32(std.crypto.sha256(key))}"
+}
+
+priv fn queue_refresh_step(mut db: bsqlite.Database, mut cursor: RefreshCursor, move step: RefreshStep, key: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, AppError } {
+    let store = step.game_id == 0
+    let index = cursor.status.completed
+    if !store {
+        let raw = get_refresh(mut db, step.refresh_batch, "${index / PAGE_SIZE}")?
+        let ids = std.json.decode<Vec<i64>>(raw) catch { _ => fail AppError.Jobs }
+        step.game_id = ids.get(index % PAGE_SIZE) catch { _ => fail AppError.Jobs }
+        let names = db.query_params("SELECT name FROM games WHERE id=?", [.Int(step.game_id)])?
+        cursor.status.current_game = if names.get(0) is .Some(row) { plain_line(row.vals[0].as_str() ?? "") } else { "Juego eliminado" }
+    }
+    let provider = cursor.providers.get(cursor.at) catch { _ => fail AppError.Jobs }
+    cursor.status.current_provider = provider.clone()
+    step.completed = index
+    step.label = "${cursor.status.kind_label} ($index/${step.total}) · ${cursor.status.current_game} $provider"
+    cursor.job = playcaddy.jobs.enqueue(mut db, playcaddy.jobs.Request {
+        plugin_id: provider, priority: .Background, kind: if store { "library.sync" } else { "metadata.resolve" },
+        idempotency_key: key.clone(), payload_json: std.json.encode(step),
+    }, std.time.wall_ns()) catch { _ => fail AppError.Jobs }
+    put_refresh(mut db, step.refresh_batch, "cursor", std.json.encode(cursor))?
+}
+
+priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshBatchPlan) -> RefreshBatchHandle
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, AppError } {
+    let key = refresh_key(req)
+    let active = db.query_params("SELECT payload_json FROM jobs WHERE idempotency_key=?", [sql_text(key)])?
+    if active.get(0) is .Some(row) {
+        let body = std.json.Cursor.new(row.vals[0].as_str() ?? "").str_or("body", "") catch { _ => fail AppError.Jobs }
+        let step = std.json.decode<RefreshStep>(body) catch { _ => fail AppError.Jobs }
+        return RefreshBatchHandle { batch_id: step.refresh_batch, duplicate: true, skipped: plan.skipped.clone() }
+    }
+    if plan.providers.is_empty() || plan.total == 0 { return RefreshBatchHandle { batch_id: "", duplicate: false, skipped: plan.skipped.clone() } }
+    let next = db.query("SELECT COALESCE(MAX(id),0)+1 FROM jobs")?.rows[0].vals[0].as_i64() ?? { fail AppError.Jobs }
+    let batch = "refresh-$next"
+    let cursor = RefreshCursor { status: RefreshBatchStatus { batch_id: batch.clone(), kind_label: refresh_label(req), total: plan.total }, providers: plan.providers.clone() }
+    let start: u64 = 0
+    while start < plan.game_ids.len() {
+        let end = std.num.min(start + PAGE_SIZE, plan.game_ids.len())
+        put_refresh(mut db, batch, "${start / PAGE_SIZE}", std.json.encode(plan.game_ids.slice(start, end)))?
+        start = end
+    }
+    let wanted = requested(req)
+    let missing = req is .ImagesOnly { mode: .MissingOnly, .. } | .Metadata { mode: .MissingOnly, .. }
+    let step = RefreshStep { refresh_batch: batch.clone(), game_id: plan.game_ids.get(0) ?? 0, fields: wanted.fields, roles: wanted.roles,
+        images_only: req is .ImagesOnly { .. }, missing_only: missing, refresh_eligible: !missing && !store_refresh(req),
+        sync_web_api: req is .LibrarySync, label: "", completed: 0, total: plan.total }
+    queue_refresh_step(mut db, mut cursor, move step, key)?
+    RefreshBatchHandle { batch_id: batch, duplicate: false, skipped: plan.skipped.clone() }
+}
+
+pub fn AppRuntime.enqueue_refresh_batch(mut app: AppRuntime, req: RefreshKind) -> RefreshBatchHandle
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let plan = app.plan_refresh_batch(req)?
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN") catch { _ => fail AppError.Jobs }
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let handle = begin_refresh(mut db, req, plan) catch { _ => fail AppError.Jobs }
+    let _ = db.exec("COMMIT") catch { _ => fail AppError.Jobs }
+    read_jobs(mut app, mut db)?
+    handle
+}
+
+pub fn AppRuntime.refresh_batch_status(app: AppRuntime, batch_id: str) -> RefreshBatchStatus needs { std.sys.Fs } fails { AppError } {
+    let db = bsqlite.Database.open(std.path.join(app.root, "playcaddy.sqlite")) catch { _ => fail AppError.Database }
+    defer bsqlite.Database.close(move db)
+    let cursor = cursor_for(mut db, batch_id) catch { _ => fail AppError.Jobs }
+    let rows = db.query_params("SELECT status FROM jobs WHERE id=?", [.Int(cursor.job)]) catch { _ => fail AppError.Jobs }
+    if rows.get(0) is .Some(row) && row.vals[0].as_str() == .Some("Cancelled") {
+        cursor.status.cancelled = true
+        cursor.status.current_game = ""
+        cursor.status.current_provider = ""
+    }
+    cursor.status
+}
+
+pub fn AppRuntime.cancel_refresh_batch(mut app: AppRuntime, batch_id: str) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN") catch { _ => fail AppError.Jobs }
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let cursor = cursor_for(mut db, batch_id) catch { _ => fail AppError.Jobs }
+    if playcaddy.jobs.cancel_job(mut db, cursor.job, std.time.wall_ns()) catch { _ => fail AppError.Jobs } {
+        cursor.status.cancelled = true
+        cursor.status.current_game = ""
+        cursor.status.current_provider = ""
+        drop_targets(mut db, batch_id) catch { _ => fail AppError.Jobs }
+        put_refresh(mut db, batch_id, "cursor", std.json.encode(cursor)) catch { _ => fail AppError.Jobs }
+    }
+    let _ = db.exec("COMMIT") catch { _ => fail AppError.Jobs }
+    read_jobs(mut app, mut db)?
+}
+
+/// The claim and its successor change together. A delayed or retried claim
+/// keeps its key and cursor; a stale attempt cannot advance a cancelled batch.
+priv fn finish_refresh(mut db: bsqlite.Database, job: playcaddy.model.JobRecord, outcome: playcaddy.jobs.Outcome, move step: RefreshStep, changed: bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, AppError, playcaddy.jobs.Error, std.Overflow } {
+    let _ = db.exec("BEGIN")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    playcaddy.jobs.finish(mut db, job, outcome, std.time.wall_ns())?
+    let cursor = cursor_for(mut db, step.refresh_batch)?
+    // The drawer can retry a single old step. It cannot rewind the whole batch.
+    if cursor.job == job.id && !job.idempotency_key.is_empty() {
+        let rows = db.query_params("SELECT status,last_error FROM jobs WHERE id=?", [.Int(job.id)])?
+        let row = rows.rows[0].vals
+        cursor.changed = cursor.changed || changed
+        let queued = row[0].as_str() == .Some("Queued")
+        if !queued {
+            if row[0].as_str() == .Some("Failed") {
+                cursor.trouble = true
+                if cursor.status.errors.len() == 64 { let _ = cursor.status.errors.remove(0) ?? { fail AppError.Jobs } }
+                cursor.status.errors.push(RefreshError { game_id: step.game_id, game_name: cursor.status.current_game.clone(),
+                    provider: job.plugin.clone(), detail: plain_line(row[1].as_str() ?? "Error del plugin") })
+            }
+            cursor.at += 1
+            if step.game_id == 0 || cursor.at == cursor.providers.len() {
+                cursor.status.completed += 1
+                if cursor.changed { cursor.status.updated += 1 }
+                else if cursor.trouble { cursor.status.failed += 1 }
+                else { cursor.status.skipped += 1 }
+                cursor.changed = false
+                cursor.trouble = false
+                if step.game_id != 0 { cursor.at = 0 }
+            }
+        }
+        if !queued && cursor.status.completed < cursor.status.total {
+            queue_refresh_step(mut db, mut cursor, move step, job.idempotency_key)?
+        } else {
+            if !queued {
+                cursor.status.current_game = ""
+                cursor.status.current_provider = ""
+                drop_targets(mut db, step.refresh_batch)?
+            }
+            put_refresh(mut db, step.refresh_batch, "cursor", std.json.encode(cursor))?
+        }
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn drop_targets(mut db: bsqlite.Database, batch: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM plugin_kv WHERE plugin_id=? AND key<>'cursor'", [sql_text("refresh/$batch")])?
+}
+
+priv const KEPT: str = r#"{"ok":true,"accepted":true,"kept":true}"#
+
+/// Only reads, private bookkeeping and the explicitly requested writes. In
+/// particular a plugin cannot escape the policy by scheduling an unscoped job.
+priv enum RefreshCall { Pass, Keep, Refuse, Propose(str) }
+
+priv fn refresh_call(step: RefreshStep, method: str, params: str) -> RefreshCall {
+    if method is "jobs.enqueue" | "launch.request" | "fs.write" { return .Refuse }
+    if step.game_id == 0 {
+        if !step.sync_web_api && method is "auth.request" | "http.request" | "media.import" { return .Refuse }
+        return .Pass
+    }
+    if method is "games.query" | "sessions.query" | "kv.get" | "kv.set" | "http.request" | "auth.request" | "fs.read" | "jobs.progress" { return .Pass }
+    if !(method is "games.propose" | "media.import") { return .Refuse }
+    let c = std.json.Cursor.new(params)
+    if (c.i64_or("game_id", 0) ?? 0) != step.game_id { return .Refuse }
+    // Availability and ownership are checked against the live transaction in
+    // plugin_writes, not a possibly stale game snapshot from the plan.
+    if method == "media.import" {
+        let role = c.str_or("role", "") ?? ""
+        return if step.roles.contains(role) { .Pass } else { .Keep }
+    }
+    if step.images_only { return .Keep }
+    if field_of(c, "games").is_some() { return .Refuse }
+    let facts = field_of(c, "metadata") ?? field_of(c, "fields") ?? c
+    let parts: Vec<str> = []
+    for key in step.fields {
+        let value = json_field(facts, key)
+        if value != "null" { parts.push("${std.json.encode(key)}:$value") }
+    }
+    if parts.is_empty() { return .Keep }
+    let key = std.json.encode(c.str_or("idempotency_key", "") ?? "")
+    .Propose("{\"game_id\":${step.game_id},\"metadata\":{${std.text.join(parts, ",")}},\"idempotency_key\":$key}")
+}
+
+priv fn prepare_refresh(app: AppRuntime, job: playcaddy.model.JobRecord) -> Option<RefreshStep>
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let .Some(step) = refresh_step(job) else {
+        if job.idempotency_key.starts_with(":refresh/") { fail AppError.Jobs }
+        return .None
+    }
+    if job.kind == "library.sync" {
+        if step.game_id != 0 || step.images_only { fail AppError.Jobs }
+        return .Some(step)
+    }
+    if step.game_id <= 0 { fail AppError.Jobs }
+    let allowed = available_refresh(app, step)?
+    step.fields = allowed.fields
+    step.roles = allowed.roles
+    .Some(step)
+}
+
+/// Re-evaluate gaps between providers, before spending a network request. This
+/// is an optimization, never a substitute for the transaction's ownership check.
+priv fn available_refresh(app: AppRuntime, step: RefreshStep) -> RefreshProposal
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let game = playcaddy.db.plugin_game(mut db, step.game_id) catch {
+        playcaddy.db.DbError.NotFound { .. } => return RefreshProposal {},
+        _ => fail AppError.Database,
+    }
+    let c = std.json.Cursor.new(game)
+    let existing = RefreshExisting {}
+    for key in step.fields {
+        if !(json_field(c, key) is "null" | "[]" | "\"\"") { existing.nonempty.push(key.clone()) }
+    }
+    let owners = playcaddy.db.get_setting(mut db, "game/${step.game_id}/owners") catch { _ => fail AppError.Database }
+    let map = std.json.decode<Map<str, str>>(owners ?? "{}") catch { _ => fail AppError.Database }
+    for key in map.keys_view() {
+        if map.lookup(key) is .Some("hand") | .Some("manual") { existing.manual.push(key.clone()) }
+    }
+    let roles: Vec<str> = []
+    if !step.roles.is_empty() {
+        let media = playcaddy.db.list_game_media(mut db, step.game_id) catch { _ => fail AppError.Database }
+        for m in media {
+            roles.push(m.role.clone())
+            if m.origin is "manual" | "playcaddy" { existing.manual.push("media/${m.role}") }
+        }
+    }
+    let mode: RefreshMode = if step.missing_only { .MissingOnly } else { .RefreshEligible }
+    filter_proposal_for_refresh(existing, roles, mode, step.images_only, step.roles, RefreshProposal { fields: step.fields.clone(), roles: step.roles.clone() })
+}
