@@ -60,7 +60,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
 - `action.invoke`: `action_id` and, when he pressed it on a game, `game_id`. With the permission `games.read` also `game`, the row `games.query` gives for it.
 - `library.sync` and `metadata.resolve`: the same, without an action.
 - `job.run`: a job the plugin queued itself. `kind` is its own name for it and `payload` what it stored.
-- `ui.resolve`: `slot` and, for the slots about a game, `game_id` and `game` in the same way. The answer is `{"slot","component","payload"}` or `null` for nothing to show. Only `games.query`, `sessions.query` and `kv.get` are answered meanwhile: to show something is only to look.
+- `ui.resolve`: `slot` and, for the slots about a game, `game_id` and `game` in the same way. It is asked when he stops on a game, opens its menu or opens the plugin's card in the settings (`settings.<plugin>`, without a game), and again after a job of the plugin ends or the library changes. An action it offers is one of `actions` in the manifest, or one of them with something added after a dot (`duplicates.switch_copy.launch.9`). The answer is `{"slot","component","payload"}` or `null` for nothing to show. Only `games.query`, `sessions.query` and `kv.get` are answered meanwhile: to show something is only to look.
 - The answer to work is any JSON. `{"ok":false,"error":"..."}` is a failed job, and `error` is shown to him.
 
 ### What the app answers
