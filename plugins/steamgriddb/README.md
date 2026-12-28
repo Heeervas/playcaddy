@@ -30,9 +30,7 @@ artworks costs about 632,000, key handle included. A
 `steamgriddb.fetch_batch` job holds at most 12 games (7.5 million steps) and refuses more.
 
 ## Tests
-`tests/test_steamgriddb.lua` holds the unit tests and `tests/stress.lua` the largest
-cases. From the repository root, `python3 tasks/wave-7/plugin_lua_tests.py` runs both
-natively under the host's limits (set `BLOOD_CC` to a clang), and `--measure` prints
-the numbers above. It also runs both plugins inside the app: the worker's own click
-payload, the plugin host with its capability checks, and the slot renderer
-(`tasks/wave-7/steam_host_tests.blood`).
+From the repository root, run `lua5.1 plugins/steamgriddb/tests/test_steamgriddb.lua`
+for the standalone unit tests. See [tests/stress.lua](tests/stress.lua) for the
+separate stress cases and [Contributing](../../CONTRIBUTING.md) for the shared
+plugin test workflow.

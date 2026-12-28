@@ -13,6 +13,7 @@ Coordinators copy the applicable rules into every worker brief; builders check t
 - **B. Build/test load & `wheelsdown` hygiene**
   - **SP-02 Never run full Blood suites or `blood build --emit ir` across parallel worktrees:** `blood test` (~2.6 GB/group) and dual-target `blood build --emit ir` (~300 MB IR/target) can exhaust host memory when launched concurrently. Parallel builders run only `blood check --frozen`, `blood lint --frozen`, and targeted `scripts/test.sh -k "<words>"`; full `scripts/test.sh` runs serialized inside `wheelsdown.toml`, and Windows release builds offload to the configured Windows build host via `scripts/win-ui.sh build`.
   - **SP-06 Blood repos do not use Python `.agents/quality.yaml` preflights:** launch Pi Astra workers with `--no-skills --skill .agents/skills/blood/SKILL.md` and validate against `.agents/validation.md` (`blood check`, zero *new* lint findings in touched files, targeted `-k` / serialized `wheelsdown`).
+  - **SP-09 Keep tests that call `*_tests.blood` helpers out of production `.blood` files:** put the entire test in a sibling `*_tests.blood` file so release builds exclude the caller and helper together.
 - **C. Desktop & Fullscreen UX / muscle memory**
   - **SP-03 No passive `v.decorative()` scrollbars:** every visible scrollbar in a scrollable view (Details list, Dossier, Grid, List) must be genuinely interactive (`v.on_drag` + track click, 12–14 pt hit zone, bypassing `glide_list()` during drag so the thumb tracks the pointer with zero lag).
   - **SP-04 Compose orthogonal filters instead of overloading one mutually exclusive index:** base views/presets (`Todos`, `Instalados`, `Favoritos`, `Recientes`, `Listas`, saved presets) and transient store badges (`Steam`, `Xbox`, `GOG`…) are separate state axes (`BaseView AND StoreBadge`). Clicking a store badge narrows the active view; switching base view resets the transient badge.
@@ -58,3 +59,8 @@ Coordinators copy the applicable rules into every worker brief; builders check t
 ### SP-08 · Host-boundary enforcement for `ImagesOnly` and `MissingOnly` writes
 - **Bad pattern:** filtering proposals only in Lua kit helpers leaves `core/app/runner.blood` able to dispatch raw plugin writes, and `core/db/plugin_writes.blood` permits providers to overwrite their own earlier fields even when the user asked for *missing-only* refresh.
 - **Rule:** enforce `ImagesOnly` at `core/app/runner.blood` and `MissingOnly` transactionally in `core/db/plugin_writes.blood` (PR-4A).
+
+### SP-09 · Test-only helpers break Blood release builds
+- **Bad pattern:** placing an `@test` function (a Blood `test` block) in a production `.blood` file when it calls a helper defined in `*_tests.blood`.
+- **Why tests pass:** `blood test` loads both files. `blood build --release` excludes `*_tests.blood` but still resolves names in the production file, so the helper call fails with `unbound_name`.
+- **Fix:** move the test, not the helper. `3d2b732` moved the `store_plugin` caller to `core/app/plugin_defaults_tests.blood`; `a8b91b2` moved the `stopped` caller to `core/plugins/kit_tests.blood`.

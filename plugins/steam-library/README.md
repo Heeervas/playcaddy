@@ -31,7 +31,7 @@ First-party PlayCaddy pilot plugin implementing local Steam library discovery an
 A sync is one call: it scans the manifests once, reads the owned games once and
 proposes every changed title. The host allows 10,000,000 Lua steps and 16 MiB per call.
 
-| Installed + owned | Reply | Steps | Memory |
+| Synthetic installed + owned | Reply | Steps | Memory |
 | --- | --- | --- | --- |
 | 20 + 68 | 28 KB | 1.14 million | 1.0 MB |
 | 100 + 1,000 | 416 KB | 9.49 million | 8.4 MB |
@@ -52,9 +52,7 @@ proposes every changed title. The host allows 10,000,000 Lua steps and 16 MiB pe
   difference costs up to 1,600 steps per title and can stop a sync near the limit.
 
 ## Tests
-`tests/test_steam_library.lua` holds the unit tests and `tests/stress.lua` the largest
-cases. From the repository root, `python3 tasks/wave-7/plugin_lua_tests.py` runs both
-natively under the host's limits (set `BLOOD_CC` to a clang), and `--measure` prints
-the numbers above. It also runs both plugins inside the app: the worker's own click
-payload, the plugin host with its capability checks, and the slot renderer
-(`tasks/wave-7/steam_host_tests.blood`).
+From the repository root, run `lua5.1 plugins/steam-library/tests/test_steam_library.lua`
+for the standalone unit tests. See [tests/stress.lua](tests/stress.lua) for the
+separate stress cases and [Contributing](../../CONTRIBUTING.md) for the shared
+plugin test workflow.
