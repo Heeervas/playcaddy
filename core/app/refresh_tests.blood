@@ -186,6 +186,61 @@ test "refresh eligible replaces Playnite facts and cover but keeps manual edits 
 }
 
 @tag("db_native")
+test "refresh eligible keeps the first provider's description and cover while the second replaces the imported genre" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces } {
+        let app = refresh_profile()?
+        app.save_settings([("plugins.enabled_plugins", r#"["steam-metadata","gog-metadata"]"#)])?
+        {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE games SET description='Playnite', release_date='2020' WHERE id=7")?
+            let _ = db.exec("INSERT INTO terms(id,kind,name) VALUES(3,'genre','Old')")?
+            let _ = db.exec("INSERT INTO game_terms VALUES(7,3,'genre',0,'playnite')")?
+            let _ = db.exec("INSERT INTO media(game_id,owner_guid,role,storage,location,origin) VALUES(7,'g','cover','file','old.png','playnite')")?
+        }
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let before = playcaddy.db.load_game_form(mut db, 7)?
+            let edited = before.clone()
+            edited.release_date = ""
+            edited.critic_score = "75"
+            playcaddy.db.save_game_form(mut db, before, edited, [])?
+        }
+        let script = Mutex.new(Script { says: [READY,
+            call("games.propose", r#"{"game_id":7,"metadata":{"description":"GOG","release_date":"2021","critic_score":10},"idempotency_key":"facts"}"#),
+            bring("cover", "gog"), WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let png = WebReply.Answer { status: 200, headers: [], body: refresh_png() }
+        let served = Mutex.new(WebScript { slow: 2, replies: [png.clone(), png] })
+        defer { let _ = Mutex.into_inner(move served) }
+        let runner = PluginRunner.new()
+        let handle = app.enqueue_refresh_batch(.Metadata { scope: .Game(7), mode: .RefreshEligible, fields: [], providers: ["gog-metadata", "steam-metadata"] })?
+        provide { Scripted(script), Served(served) } {
+            // Switch the next child's offers while the first cover is in flight.
+            turns(mut app, mut runner, 4)?
+            assert served.with({ w => w.asked.len() }) == 1
+            script.with { s =>
+                s.says[1] = call("games.propose", r#"{"game_id":7,"metadata":{"description":"Steam","genres":["RPG"],"release_date":"2022","critic_score":20},"idempotency_key":"facts"}"#)
+                s.says[2] = bring("cover", "steam")
+            }
+            turns(mut app, mut runner, 20)?
+        }
+        let status = app.refresh_batch_status(handle.batch_id)?
+        assert status.updated == 1 && status.errors.is_empty() && script.with({ s => s.started }) == 2
+        let result = app.metadata(7)?
+        assert result.game.description == "GOG"
+        assert result.rich.genres == ["RPG"]
+        assert result.game.release_date.is_empty() && result.game.critic_score == .Some(75)
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let media = playcaddy.db.list_game_media(mut db, 7)?
+        assert media.len() == 1 && media[0].role == "cover" && media[0].origin == "gog-metadata"
+        assert served.with({ w => w.asked.len() }) == 1 && script.with({ s => s.told[3].contains("kept") })
+    }
+}
+
+@tag("db_native")
 test "refresh image host drops proposals, unrelated roles and cross-game imports before downloading" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces } {
         let app = refresh_profile()?
@@ -305,6 +360,40 @@ test "refresh checks media again after the download when the same provider alrea
             assert app.metadata(7)?.game.cover_path == "first.png" && app.refresh_batch_status(handle.batch_id)?.skipped == 1
             assert script.with({ s => s.told[2].contains("kept") })
         }
+    }
+}
+
+@tag("db_native")
+test "refresh eligible rechecks claims inside writes after the provider has started downloading" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces } {
+        let app = refresh_profile()?
+        let runner = PluginRunner.new()
+        let script = Mutex.new(Script { says: [READY, bring("cover", "late"),
+            call("games.propose", r#"{"game_id":7,"metadata":{"description":"Late","genres":["RPG"]},"idempotency_key":"late"}"#), WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let served = Mutex.new(WebScript { slow: 2, replies: [.Answer { status: 200, headers: [], body: refresh_png() }] })
+        defer { let _ = Mutex.into_inner(move served) }
+        let batch = app.enqueue_refresh_batch(.Metadata { scope: .Game(7), mode: .RefreshEligible, fields: [], providers: ["steam-metadata"] })?
+        provide { Scripted(script), Served(served) } {
+            turns(mut app, mut runner, 3)?
+            assert served.with({ w => w.asked.len() }) == 1
+            // Commit the competing write after both the step and the download passed preflight.
+            {
+                let db = app.database()?
+                defer playcaddy.db.Database.close(move db)
+                let w = playcaddy.db.PluginWriter { plugin: "gog-metadata", refresh_batch: batch.batch_id.clone() }
+                let placed = playcaddy.db.plugin_write(mut db, w, "first", "first", { mut tx: playcaddy.db.Database =>
+                    let _ = playcaddy.db.propose_games(mut tx, w, r#"{"game_id":7,"metadata":{"description":"First"}}"#)?
+                    playcaddy.db.place_media(mut tx, w, 7, playcaddy.db.MediaChange { role: "cover", location: "first.png", byte_size: 10 })?
+                })?
+                assert placed.contains("imported")
+            }
+            turns(mut app, mut runner, 10)?
+        }
+        let result = app.metadata(7)?
+        assert result.game.cover_path == "first.png" && script.with({ s => s.told[2].contains("kept") })
+        assert result.game.description == "First" && result.rich.genres == ["RPG"]
+        assert app.refresh_batch_status(batch.batch_id)?.updated == 1
     }
 }
 

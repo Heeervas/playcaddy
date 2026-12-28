@@ -428,7 +428,13 @@ priv fn finish_refresh(mut db: bsqlite.Database, job: playcaddy.model.JobRecord,
                 else { cursor.status.skipped += 1 }
                 cursor.changed = false
                 cursor.trouble = false
-                if step.game_id != 0 { cursor.at = 0 }
+                if step.game_id != 0 {
+                    cursor.at = 0
+                    if step.refresh_eligible && cursor.status.completed < cursor.status.total {
+                        let _ = db.exec_params("DELETE FROM plugin_kv WHERE plugin_id=? AND key=?",
+                            [sql_text("refresh/${step.refresh_batch}"), sql_text("claims/${step.game_id}")])?
+                    }
+                }
             }
         }
         // A retry or another worker may have claimed a later store meanwhile.
@@ -503,7 +509,7 @@ priv fn prepare_refresh(app: AppRuntime, job: playcaddy.model.JobRecord) -> Opti
         return .Some(step)
     }
     if step.game_id <= 0 { fail AppError.Jobs }
-    let allowed = available_refresh(app, step)?
+    let allowed = available_refresh(app, step, job.plugin)?
     step.fields = allowed.fields
     step.roles = allowed.roles
     .Some(step)
@@ -511,7 +517,7 @@ priv fn prepare_refresh(app: AppRuntime, job: playcaddy.model.JobRecord) -> Opti
 
 /// Re-evaluate gaps between providers, before spending a network request. This
 /// is an optimization, never a substitute for the transaction's ownership check.
-priv fn available_refresh(app: AppRuntime, step: RefreshStep) -> RefreshProposal
+priv fn available_refresh(app: AppRuntime, step: RefreshStep, provider: str) -> RefreshProposal
     needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
@@ -538,5 +544,11 @@ priv fn available_refresh(app: AppRuntime, step: RefreshStep) -> RefreshProposal
         }
     }
     let mode: RefreshMode = if step.missing_only { .MissingOnly } else { .RefreshEligible }
-    filter_proposal_for_refresh(existing, roles, mode, step.images_only, step.roles, RefreshProposal { fields: step.fields.clone(), roles: step.roles.clone() })
+    let allowed = filter_proposal_for_refresh(existing, roles, mode, step.images_only, step.roles, RefreshProposal { fields: step.fields.clone(), roles: step.roles.clone() })
+    if step.refresh_eligible {
+        let claims = playcaddy.db.refresh_claims(mut db, step.refresh_batch, step.game_id) catch { _ => fail AppError.Database }
+        allowed.fields.retain { key => (claims.lookup(owner_field(key)) ?? provider) == provider }
+        allowed.roles.retain { role => (claims.lookup("media/$role") ?? provider) == provider }
+    }
+    allowed
 }
