@@ -233,7 +233,7 @@ public class IpcClientTests
         using var temp = new TempFolder();
         var path = temp.Write("flow.json", Fixtures.Document(Fixtures.Row(), Fixtures.Row(8, "Doom")));
         var rows = await Service(new NoCore(), path).SearchAsync("!fav portal", default);
-        Assert.Equal("★ [Steam] · Installed · 1.5h · HLTB 2h / —", Assert.Single(rows).Subtitle);
+        Assert.Equal("★ Steam · Installed · 1 h 30 min · HLTB 2 h / —", Assert.Single(rows).Subtitle);
         Assert.Single(await new SearchService(null, new ProjectionStore(path), new ResultFormatter(Texts.English, "icon"), 1)
             .SearchAsync("", default));
     }
