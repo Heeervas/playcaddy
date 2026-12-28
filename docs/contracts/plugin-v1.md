@@ -37,6 +37,31 @@ component = "duration-summary"
 - **Host → Plugin:** `initialize`, `library.sync`, `metadata.resolve`, `action.invoke`, `job.run`, `ui.resolve`, `shutdown`.
 - **Plugin → Host:** `games.query`, `games.propose`, `collections.update`, `sessions.query`, `achievements.upsert`, `hltb.upsert`, `duplicates.propose`, `media.import`, `media.transform`, `http.request`, `auth.request`, `fs.read`, `fs.write`, `tool.run`, `kv.get`, `kv.set`, `jobs.enqueue`, `jobs.progress`, `ui.publish`, `launch.request`.
 
+### What a plugin is asked
+- Every request is one JSON object. It carries `now_s` and `generated_at` (the time, because Lua has no clock), `request_id`, `job_id` and `kind`.
+- `action.invoke`: `action_id` and, when he pressed it on a game, `game_id` and `game`, the row `games.query` gives for it.
+- `library.sync` and `metadata.resolve`: the same, without an action.
+- `job.run`: a job the plugin queued itself. `kind` is its own name for it and `payload` what it stored.
+- `ui.resolve`: `slot` and, for the slots about a game, `game_id` and `game`. The answer is `{"slot","component","payload"}` or `null` for nothing to show. Only `games.query`, `sessions.query` and `kv.get` are answered meanwhile: to show something is only to look.
+- The answer to work is any JSON. `{"ok":false,"error":"..."}` is a failed job, and `error` is shown to him.
+
+### What the app answers
+| Method | Answer |
+| --- | --- |
+| `games.query` | `{"games":[...],"has_more","total","revision"}`, in `id` order. Asks: `game_id`, `game_ids`, `store_game_id`, `after_id`, `offset`, `limit`, `fields`, `include_hidden`, `hide_secondary_duplicates`, `include_duplicates`, `include_media`, `include_links`. A page ends early, with `has_more`, before it passes 900 KB. A row leaves out what is unknown. `sources` lists each store once, under the library plugin's own id. |
+| `sessions.query` `{"year"}` | `{"sessions":[{"game_id","year","month","duration_s"}],"has_more":false}` |
+| `kv.get` | `{"value":...}`, `null` when nothing is stored |
+| Every write | `{"ok":true,"accepted":true}`, only after its commit. `games.propose` adds `game_id`, or `game_ids` for a list. `kv.set` adds `stored`. A `null` value deletes the key. |
+| `jobs.enqueue` | `{"ok":true,"accepted":true,"queued":true,"job_id"}`. At most 200 wait for one plugin. |
+
+- A refusal is a JSON-RPC error with a plain reason. A method that is not ready yet answers `not supported`.
+- One write is one transaction. The same `idempotency_key` again from the same job gets the first answer and changes nothing.
+- **What he wrote wins.** A field he edited by hand is never changed by a plugin, even when he left it empty. A plugin fills empty fields and updates the ones it filled itself. What came from Playnite or another plugin changes only through an action he pressed.
+- A game he removed is not added again by a sync.
+
+### How long it lives
+At most two children at once; the second is only for what he asks himself. A job has 180 seconds, `ui.resolve` has 10, and a call has 10 million Lua steps, so longer work is a chain of jobs. While a game runs, everything but his own actions waits. A child is told `shutdown` when its work is done and is ended after one second. Cancelling, turning the plugin off or closing the app ends it at once; closing gives the job back to the queue.
+
 ## 4. Declarative UI & Anti-Focus-Theft Invariant
 - Slots: `home.sections`, `sidebar.items`, `details.<section>`, `game.context_actions`, `game.badges`, `search.filters`, `settings.<plugin>`, `activity.entries`, `fullscreen.home`, `fullscreen.game`.
 - Components: `text`, `metadata-rows`, `badges`, `list`, `cards`, `gallery`, `progress`, `duration-summary`, `table`, `actions`.
