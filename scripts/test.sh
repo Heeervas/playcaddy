@@ -82,7 +82,8 @@ SECONDS=0
 for i in "${!groups[@]}"; do
   mkdir -p "$stores/$i"
   # shellcheck disable=SC2086
-  { in_place "$blood" --db "$stores/$i" test ${groups[$i]} --frozen --engine vm "${skip[@]}" > "$logs/$i" 2>&1 ; echo "$?" > "$logs/$i.rc"; echo "$SECONDS" > "$logs/$i.s"; } 8>&- &
+  # A test takes a few seconds alone; with other suites and agents on this machine, ten times as long.
+  { in_place "$blood" --db "$stores/$i" test ${groups[$i]} --frozen --engine vm --timeout 120 "${skip[@]}" > "$logs/$i" 2>&1 ; echo "$?" > "$logs/$i.rc"; echo "$SECONDS" > "$logs/$i.s"; } 8>&- &
 done
 wait
 status=0
