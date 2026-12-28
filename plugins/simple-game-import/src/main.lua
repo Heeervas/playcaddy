@@ -14,10 +14,12 @@ end
 -- What he reads when something fails. The last import is stored with its code.
 local NOT_READABLE, NOT_KEPT = 'No se pudo leer la lista de juegos', 'No se pudo guardar por dónde iba la importación'
 local said = {
-    missing_list = 'Todavía no hay forma de elegir desde aquí el archivo con la lista de juegos',
+    missing_list = 'No hay ninguna lista en su carpeta: ábrela desde aquí y pon un archivo CSV, de texto o JSON',
+    too_many_lists = 'Hay más de 10 listas en su carpeta, deja solo las que quieras importar',
+    folder_failed = 'No se pudo mirar en su carpeta',
     invalid_path = 'El archivo de la lista tiene que estar en la carpeta de importación',
     unknown_format = 'La lista de juegos tiene que ser un archivo CSV, de texto o JSON',
-    file_too_large = 'La lista de juegos es demasiado grande, divídela en varias de 200 juegos como mucho',
+    file_too_large = 'La lista de juegos es demasiado grande, divídela en varias de 1.000 juegos como mucho',
     malformed_csv = 'La lista de juegos tiene unas comillas sin cerrar o mal puestas',
     malformed_json = 'La lista de juegos no es un JSON correcto',
     missing_title_column = 'A la lista de juegos le falta la columna con el título',
@@ -89,7 +91,7 @@ local function progress(job, percent, status)
     caddy.call('jobs.progress', {job_id = job, percent = percent, current = percent, total = 100, status = status})
 end
 
-local PAGE, MAX_SCAN, MAX_INLINE, MAX_FILE, MAX_ROWS, MAX_NOTES = 10, 200, 8192, 8192, 200, 10
+local PAGE, MAX_SCAN, MAX_INLINE, MAX_FILE, MAX_ROWS, MAX_NOTES, MAX_LISTS = 25, 200, 8192, 65536, 1000, 10, 10
 local extensions = {csv = 'csv', tsv = 'csv', txt = 'lines', ndjson = 'lines', jsonl = 'lines', json = 'json'}
 local columns = {title = 'title', name = 'title', platform = 'platform', source = 'source',
     install_dir = 'install_dir', install_directory = 'install_dir', executable = 'executable', exe = 'executable',
@@ -456,7 +458,8 @@ local function load_text(p, src_key)
         if #rec.content > MAX_INLINE then return nil, 'content_too_large' end
         return rec.content
     end
-    local reply = caddy.call('fs.read', {scope = PLUGIN, op = 'read_file', path = p.path})
+    local reply, why = caddy.call('fs.read', {scope = PLUGIN, op = 'read_file', path = p.path})
+    if why == 'too_large' then return nil, 'file_too_large' end
     if type(reply) ~= 'table' or type(reply.content) ~= 'string' then return nil, 'read_failed' end
     if reply.truncated or reply.has_more then return nil, 'partial_file' end
     if #reply.content > MAX_FILE then return nil, 'file_too_large' end
@@ -467,8 +470,28 @@ local function enqueue(job)
     if not caddy.write('jobs.enqueue', {kind = KIND, priority = 'background', payload = job}) then fail('enqueue_failed') end
 end
 
+-- Every list in the plugin's own folder, each with jobs and a result of its own.
+local function import_folder(request)
+    local folder = caddy.call('fs.read', {scope = PLUGIN, op = 'list_dir', path = ''}) or fail('folder_failed')
+    local names = caddy.list()
+    for _, entry in ipairs(folder.entries or {}) do
+        local path, format = list_path(entry.name)
+        if path and format and not entry.is_dir then names[#names + 1] = path end
+    end
+    if not names[1] then fail('missing_list') end
+    if #names > MAX_LISTS then fail('too_many_lists') end
+    table.sort(names)
+    if not save('lists', {run = request.request_id, at = request.generated_at, names = names}) then fail('state_failed') end
+    for i, name in ipairs(names) do
+        local _, format = list_path(name)
+        enqueue({request = request.request_id .. '/' .. i, path = name, format = format})
+    end
+    return {ok = true, queued = #names}
+end
+
 local function import(request)
     if request.action_id ~= 'simple-game-import.import' then caddy.stop('Simple Game Import no conoce esa acción') end
+    if request.path == nil and request.content == nil and type(request.request_id) == 'string' then return import_folder(request) end
     local job, reason = validate_request(request, false)
     if not job then fail(reason) end
     enqueue(job)
@@ -476,9 +499,9 @@ local function import(request)
 end
 
 local function finish(state, job, reason, ckpt_key, ckpt, src_key)
-    local summary = {status = reason or 'done', at = state.at}
+    local summary = {status = reason or 'done', at = state.at, request = state.request}
     for _, name in ipairs(counters) do summary[name] = state[name] end
-    local saved = save('last_import', summary)
+    local saved = save(state.path and 'list:' .. digest16(state.path) or 'last_import', summary)
     if not saved and not reason then reason = 'state_failed' end
     -- Clear the resumable checkpoint (and any cached inline source) ONLY AFTER final summary kv.set succeeds.
     if saved and ckpt_key and ckpt and ckpt.offset ~= nil then
@@ -603,22 +626,35 @@ function job_run(raw)
     return caddy.answer(raw, function(request) return import_page(request.payload, request.job_id, request.generated_at) end)
 end
 
-local function settings()
-    local last = load('last_import') or {}
-    local rows = {{label = 'Última importación', value = 'Nunca'}}
-    if last.status then
-        rows[1].value = last.at and caddy.day(last.at) or 'Sin fecha'
-        rows[2] = {label = 'Juegos añadidos o puestos al día', value = caddy.thousands(last.proposed)}
-        for _, count in ipairs({{'Repetidos en la lista', last.duplicates}, {'Filas con datos no válidos', last.rejected},
-            {'Juegos que no se pudieron añadir', last.failed}}) do
-            if count[2] > 0 then rows[#rows + 1] = {label = count[1], value = caddy.thousands(count[2])} end
-        end
-        if last.status ~= 'done' then rows[#rows + 1] = {label = 'Motivo', value = said[last.status]} end
+-- How one list went, in a few words.
+local function outcome(result)
+    if result.status ~= 'done' and result.status ~= 'too_many_rows' then return said[result.status] end
+    local parts = {result.proposed == 1 and '1 juego' or caddy.thousands(result.proposed) .. ' juegos'}
+    for _, count in ipairs({{result.duplicates, 'repetido', 'repetidos'}, {result.rejected, 'fila con datos no válidos', 'filas con datos no válidos'},
+        {result.failed, 'que no se pudo añadir', 'que no se pudieron añadir'}}) do
+        if count[1] > 0 then parts[#parts + 1] = caddy.thousands(count[1]) .. ' ' .. (count[1] == 1 and count[2] or count[3]) end
     end
-    return 'metadata-rows', {rows = rows}
+    if result.status ~= 'done' then parts[#parts + 1] = 'el resto no cabe: ' .. caddy.thousands(MAX_ROWS) .. ' como mucho en cada lista' end
+    return table.concat(parts, ', ')
 end
 
--- No slot of a game: a list has no game, and a press cannot carry the file yet.
+local function settings()
+    local lists = load('lists') or {}
+    local kind, buttons = caddy.button('simple-game-import.import', 'Importar las listas de su carpeta')
+    if not lists.names then
+        return 'text', {text = 'Pon en su carpeta un archivo de texto con un juego en cada línea, un CSV o un JSON. '
+            .. 'Importar otra vez la misma lista no repite los juegos.'}, kind, buttons
+    end
+    local rows = {{label = 'Última importación', value = lists.at and caddy.day(lists.at) or 'Sin fecha'}}
+    for i, name in ipairs(lists.names) do
+        local result = load('list:' .. digest16(name)) or {}
+        -- One of an import before this one is not its result.
+        rows[#rows + 1] = {label = name, value = result.request == lists.run .. '/' .. i and outcome(result) or 'Esperando'}
+    end
+    return 'metadata-rows', {rows = rows}, kind, buttons
+end
+
+-- No slot of a game: a list has no game.
 function ui_resolve(raw)
     return caddy.show(raw, {['settings.simple-game-import'] = settings})
 end
