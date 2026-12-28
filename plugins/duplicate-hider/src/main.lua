@@ -157,6 +157,8 @@ local said = {
     not_saved = 'No se pudo guardar qué copias van juntas',
     not_queued = 'Las copias se quedaron a medio agrupar, vuelve a intentarlo',
     no_copy = 'Esa copia ya no está entre las de este juego',
+    hidden_copy = 'Esa copia la ocultaste tú, muéstrala antes de ponerla delante',
+    not_installed = 'Esa copia no está instalada en este PC',
     not_launched = 'No se pudo abrir esa copia',
     unknown_action = 'Duplicate Hider no conoce esa acción',
 }
@@ -346,7 +348,8 @@ end
 local function show(p, place)
     local members, _, key = copies(p.game_id)
     local target = members and members[place]
-    if not target or target.hidden then return failure('no_copy') end
+    if not target then return failure('no_copy') end
+    if target.hidden then return failure('hidden_copy') end
     local step, others = encode(p.job_id or 0), {}
     for _, member in ipairs(members) do others[member.id] = true end
     -- His choice is kept, so that grouping everything again does not undo it.
@@ -364,7 +367,8 @@ end
 local function play(p, place)
     local members = copies(p.game_id)
     local target = members and members[place]
-    if not target or not target.installed then return failure('no_copy') end
+    if not target then return failure('no_copy') end
+    if not target.installed then return failure('not_installed') end
     local step = 'launch:' .. encode(target.id) .. ':' .. (p.request_id or encode(p.job_id or 0))
     if not rpc('launch.request', {game_id = target.id}, step) then return failure('not_launched') end
     return encode({ok = true, game_id = target.id})

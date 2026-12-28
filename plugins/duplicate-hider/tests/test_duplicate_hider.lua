@@ -112,7 +112,7 @@ test('a copy he hid never goes first and cannot be put first', function()
     library[1].is_hidden, library[2].is_hidden = true, true
     regroup_all()
     assert(groups['quest 2'].primary_game_id == 9)
-    assert(offered(9) == 'play.1 play.2' and click('duplicates.show.1', 9).code == 'no_copy')
+    assert(offered(9) == 'play.1 play.2' and click('duplicates.show.1', 9).code == 'hidden_copy')
     assert(resolve('details.game-relations', 9).rows[1].value == 'Instalada, la ocultaste')
 end)
 
@@ -136,7 +136,7 @@ end)
 
 test('playing another copy asks the app for exactly that one', function()
     assert(click('duplicates.play.1', 9, 7).ok and launched[1].game_id == 2 and launched[1].idempotency_key:find('job-7', 1, true))
-    assert(click('duplicates.play.3', 2).code == 'no_copy' and click('duplicates.play.8', 2).code == 'no_copy' and #launched == 1)
+    assert(click('duplicates.play.3', 2).code == 'not_installed' and click('duplicates.play.8', 2).code == 'no_copy' and #launched == 1)
     refused = 'launch.request'
     assert(click('duplicates.play.1', 9).error == 'No se pudo abrir esa copia')
 end)
