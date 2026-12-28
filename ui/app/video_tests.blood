@@ -128,6 +128,12 @@ test "a short video that arrives while he looks at the game plays without going 
         receive(mut live, .PluginWrote(playcaddy.app.PluginChange { pictures: [(4, "microtrailer", "new.mp4")] }), mut sh, 20_000 * MILLISECOND)
         let _ = preview_at(mut live, 20_010)
         assert preview_at(mut live, 30_000) == .Some(4)
+        // A long one never takes the place of the short one, and serves where there is none.
+        receive(mut live, .PluginWrote(playcaddy.app.PluginChange { pictures: [(4, "trailer", "long.mp4"), (1, "trailer", "other.mp4")] }), mut sh, 30_000 * MILLISECOND)
+        assert preview_at(mut live, 30_010) == .Some(4) && preview_file(live.state, 4) == .Some(("new.mp4", false))
+        navigate(mut live, .Fullscreen, .Some(1), false, 30_020)
+        let _ = preview_at(mut live, 30_030)
+        assert preview_at(mut live, 40_000) == .Some(1) && preview_file(live.state, 1) == .Some(("other.mp4", true))
     }
 }
 
@@ -196,6 +202,57 @@ priv layer LosesCard(told: view Mutex<Vec<str>>): playcaddy.winshim.PlatformHost
         playcaddy.winshim.PlatformHost.video_open(context, spec)?
     }
     ..
+}
+
+/// A trailer of a hundred seconds with a picture every five, and what was asked of it. The player leaves at the tenth.
+priv layer Trailer(told: view Mutex<Vec<i64>>, at: view Mutex<i64>, desk: view Shared<Mutex<VideoDesk>>, ends: i64): playcaddy.winshim.PlatformHost needs { playcaddy.winshim.PlatformHost } {
+    fn video_open(_context: playcaddy.winshim.VideoContextHandle, spec: playcaddy.winshim.VideoOpenSpec) -> playcaddy.winshim.OpenVideo fails { playcaddy.winshim.HostError } {
+        assert !spec.loop_playback
+        playcaddy.winshim.OpenVideo { handle: playcaddy.winshim.VideoHandle { id: 1 }, info: playcaddy.winshim.VideoInfo { width: 4, height: 2, fps_numerator: 30, fps_denominator: 1, duration: 100 * SECOND, uses_d3d11: true } }
+    }
+    fn video_seek(_video: playcaddy.winshim.VideoHandle, position: i64) fails { playcaddy.winshim.HostError } {
+        told.with { t => t.push(-position / SECOND) }
+        at.with { a => a = position }
+    }
+    fn video_next_frame(_video: playcaddy.winshim.VideoHandle, mut pixels: std.bytes.Bytes) -> Option<playcaddy.winshim.VideoFrameMeta> fails { playcaddy.winshim.HostError } {
+        let now = at.with { a =>
+            a += 5 * SECOND
+            a - 5 * SECOND
+        }
+        if now >= ends { return .None }
+        let count = told.with { t =>
+            t.push(now / SECOND)
+            t.len()
+        }
+        if count >= 10 { desk.with_mutex { d => d.wanted = 0 } }
+        pixels = std.bytes.Bytes.from_vec(Vec.filled<u8>(32, 1u8))
+        .Some(playcaddy.winshim.VideoFrameMeta { width: 4, height: 2, stride: 16, timestamp: now, loop_index: 0 })
+    }
+    ..
+}
+
+priv const SECOND: i64 = 10_000_000
+
+test "of a whole trailer twenty seconds are shown from after its start, again and again" {
+    provide { std.sys.Clock.Test } {
+        // Where it went, with a minus, and each picture it read, in seconds: the whole part, one that ends before, and one with nothing there.
+        let ways: Vec<(i64, Vec<i64>)> = [(100, [-15, 15, 20, 25, 30, 35, -15, 15, 20, 25]), (25, [-15, 15, 20, -15, 15, 20, -15, 15, 20, -15, 15]), (10, [-15])]
+        for (ends, path) in ways {
+            let desk = Shared.new_mutex(VideoDesk { wanted: 1 })
+            defer Shared.release_mutex(move desk)
+            let told: Mutex<Vec<i64>> = Mutex.new([])
+            defer { let _ = Mutex.into_inner(move told) }
+            let at: Mutex<i64> = Mutex.new(0)
+            defer { let _ = Mutex.into_inner(move at) }
+            let start = std.sys.Clock.now()
+            provide { playcaddy.winshim.PlatformHost.Mock(.Healthy), Trailer(told, at, desk, ends * SECOND) } {
+                assert play_video(playcaddy.winshim.VideoContextHandle { id: 1 }, VideoJob { ticket: 1, path: "C:/data/v.mp4", long: true }, desk)
+            }
+            assert told.with({ t => t.clone() }) == path
+            // The second time at the same pace as the first.
+            if ends == 100 { assert std.sys.Clock.now() - start >= 20_000 * MILLISECOND }
+        }
+    }
 }
 
 @tag("gui_native")

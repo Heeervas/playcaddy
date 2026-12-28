@@ -14,7 +14,9 @@ priv struct VideoDesk {
     ended: bool = false,
 }
 
-priv struct VideoJob { ticket: u64, path: str }
+priv struct VideoJob { ticket: u64, path: str,
+    /// A whole trailer, of which only a part is shown.
+    long: bool = false }
 
 priv struct VideoPicture { w: u64, h: u64, rgba: Vec<u8> }
 
@@ -79,13 +81,26 @@ priv fn still_wanted(desk: Shared<Mutex<VideoDesk>>, ticket: u64) -> bool { desk
 /// Shows it from the beginning, over and over, until it is no longer wanted. A file that cannot be shown leaves
 /// the picture that was there. False when Windows needs to start again before it can show another one.
 priv fn play_video(context: playcaddy.winshim.VideoContextHandle, job: VideoJob, desk: Shared<Mutex<VideoDesk>>) -> bool needs { playcaddy.winshim.PlatformHost, std.sys.Clock } {
-    let opened = playcaddy.winshim.open_video(context, playcaddy.winshim.VideoOpenSpec { path: job.path.clone(), loop_playback: true }) catch { e => return !lost(e) }
+    let opened = playcaddy.winshim.open_video(context, playcaddy.winshim.VideoOpenSpec { path: job.path.clone(), loop_playback: !job.long }) catch { e => return !lost(e) }
     defer { let _ = try playcaddy.winshim.close_video(opened.handle) }
+    let part = if job.long { best_part(opened.info.duration) } else { (0i64, std.i64.MAX) }
+    if job.long { playcaddy.winshim.seek_video(opened.handle, part.0) catch { e => return !lost(e) } }
+    let (turn, shown) = (0u32, false)
     let pace = Pace {}
     let buffer = std.bytes.Bytes.new()
     while still_wanted(desk, job.ticket) {
         let read = playcaddy.winshim.next_video_frame(opened.handle, mut buffer) catch { e => return !lost(e) }
+        if job.long && (read.is_none() || read is .Some(late) && late.timestamp >= part.1) {
+            // Again from the same place. A file with nothing there is given up.
+            if !shown { return true }
+            shown = false
+            turn += 1
+            playcaddy.winshim.seek_video(opened.handle, part.0) catch { e => return !lost(e) }
+            continue
+        }
         let .Some(meta) = read else { return true }
+        if job.long { meta.loop_index = turn }
+        shown = true
         let due = due_time(mut pace, meta, std.sys.Clock.now())
         loop {
             if !still_wanted(desk, job.ticket) { return true }
@@ -98,6 +113,12 @@ priv fn play_video(context: playcaddy.winshim.VideoContextHandle, job: VideoJob,
         desk.with_mutex { d => if d.wanted == job.ticket { d.frame = std.mem.take(mut arrived) } }
     }
     true
+}
+
+/// Twenty seconds of a whole trailer, once the names of the companies have passed.
+priv fn best_part(duration: i64) -> (i64, i64) {
+    let from = duration / 100 * 15
+    (from, from + 20 * playcaddy.winshim.VIDEO_TICKS_PER_SECOND)
 }
 
 priv fn lost(e: playcaddy.winshim.Error) -> bool { e is .Host(h) && h.status == .DeviceLost }
@@ -167,17 +188,16 @@ priv fn next_picture(live: Live, mut preview: Preview, jobs: std.sync.Channel<Vi
     let shape = live.state.last_viewport.width / std.f32.max(live.state.last_viewport.height, 1.0)
     if game != preview.game {
         preview.game = .None
-        let path: Option<str> = .None
-        if game is .Some(id) && live.state.game_microtrailers.get_view(id) is .Some(known) { path = .Some(known.to_owned()) }
+        let file: Option<(str, bool)> = if game is .Some(id) { preview_file(live.state, id) } else { .None }
         preview.ticket = desk.with_mutex { d =>
             d.given += 1
             d.shape = shape
-            d.wanted = if path.is_some() { d.given } else { 0 }
+            d.wanted = if file.is_some() { d.given } else { 0 }
             d.frame = .None
             d.given
         }
         // When the line is full it is asked for again at the next turn.
-        if move path is .Some(found) && jobs.try_send(VideoJob { ticket: preview.ticket, path: move found }).is_ok() { preview.game = game }
+        if move file is .Some(found) && jobs.try_send(VideoJob { ticket: preview.ticket, path: found.0.clone(), long: found.1 }).is_ok() { preview.game = game }
     }
     if preview.game.is_none() || !may_put_up(preview, now) { return .None }
     desk.with_mutex { d =>

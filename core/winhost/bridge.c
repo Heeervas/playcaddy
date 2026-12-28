@@ -674,6 +674,15 @@ int32_t pc_host_video_pixels(uint64_t video, uint8_t *output, size_t capacity)
     return PC_OK;
 }
 
+/* out: error. */
+int32_t pc_host_video_seek(uint64_t video, int64_t position, uint64_t *out)
+{
+    uint32_t os_error = 0;
+    pc_status status = pc_video_seek(video_of(video)->video, position, &os_error);
+    out[0] = os_error;
+    return status;
+}
+
 void pc_host_video_close(uint64_t video)
 {
     pc_video_close(video_of(video)->video);
