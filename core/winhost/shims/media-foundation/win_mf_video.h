@@ -60,9 +60,10 @@ pc_status pc_video_context_destroy(pc_video_context *context);
 /*
  * Opens a local file. Falls back to software decoding if the GPU path cannot be set up.
  * PC_ERR_CODEC_MISSING means that Windows has no decoder for the format, which is common for
- * HEVC. PC_ERR_UNSUPPORTED means that the file is not a usable video.
+ * HEVC. PC_ERR_UNSUPPORTED means that the file is not a usable video. A picture wider than
+ * `max_width` is made smaller, in its own shape, where Windows can; 0 leaves it as it is.
  */
-pc_status pc_video_open(pc_video_context *context, const char *path, bool loop,
+pc_status pc_video_open(pc_video_context *context, const char *path, bool loop, uint32_t max_width,
                         pc_video **out_video, pc_video_info *info, uint32_t *os_error);
 
 /*

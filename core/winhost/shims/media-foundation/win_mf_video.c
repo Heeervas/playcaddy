@@ -376,6 +376,33 @@ cleanup:
     return hr;
 }
 
+/* Asks for smaller frames, so that they cost less from here on. Without them nothing changes. */
+static HRESULT limit_width(pc_video *video, uint32_t max_width, pc_video_info *info)
+{
+    if (max_width == 0 || video->width <= max_width) {
+        return S_OK;
+    }
+    /* Even, as decoders have it. */
+    uint32_t height = (uint32_t)((uint64_t)video->height * max_width / video->width) & ~1u;
+    IMFMediaType *type = NULL;
+    HRESULT hr = height == 0 ? MF_E_INVALIDMEDIATYPE : media.create_media_type(&type);
+    if (FAILED(hr)) {
+        return S_OK;
+    }
+    hr = IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    if (SUCCEEDED(hr)) {
+        hr = IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = IMFMediaType_SetUINT64(type, &MF_MT_FRAME_SIZE, ((UINT64)max_width << 32) | height);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = IMFSourceReader_SetCurrentMediaType(video->reader, VIDEO_STREAM, NULL, type);
+    }
+    IMFMediaType_Release(type);
+    return SUCCEEDED(hr) ? update_format(video, info) : S_OK;
+}
+
 static int64_t read_duration(IMFSourceReader *reader)
 {
     PROPVARIANT value;
@@ -390,7 +417,7 @@ static int64_t read_duration(IMFSourceReader *reader)
     return duration;
 }
 
-pc_status pc_video_open(pc_video_context *context, const char *path, bool loop,
+pc_status pc_video_open(pc_video_context *context, const char *path, bool loop, uint32_t max_width,
                         pc_video **out_video, pc_video_info *info, uint32_t *os_error)
 {
     pc_internal_set_error(os_error, 0);
@@ -434,6 +461,9 @@ pc_status pc_video_open(pc_video_context *context, const char *path, bool loop,
     pc_free(wide_path);
     if (SUCCEEDED(hr)) {
         hr = update_format(video, info);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = limit_width(video, max_width, info);
     }
     if (FAILED(hr)) {
         pc_video_close(video);

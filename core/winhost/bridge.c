@@ -572,8 +572,8 @@ int32_t pc_host_registry(uint32_t for_all, uint32_t inside, const uint8_t *key, 
 
 /* ---- Video ----------------------------------------------------------------------------- */
 
-/* Nobody sees more than this behind the words, and every byte crosses to the GPU again. */
-#define MAX_PREVIEW_WIDTH 1920u
+/* Behind the words nobody sees more than this, and every byte crosses to the GPU again. */
+#define MAX_PREVIEW_WIDTH 960u
 #define MAX_PREVIEW_HEIGHT 1080u
 
 /* A video and its last frame, whose pixels stay valid until the next one is asked for. */
@@ -614,7 +614,7 @@ int32_t pc_host_video_open(uint64_t context, const uint8_t *path, uint32_t loop,
     pc_video_info info = {0};
     uint32_t os_error = 0;
     pc_status status = pc_video_open((pc_video_context *)(uintptr_t)context, (const char *)path,
-                                     loop != 0, &opened->video, &info, &os_error);
+                                     loop != 0, MAX_PREVIEW_WIDTH, &opened->video, &info, &os_error);
     if (status != PC_OK) {
         free(opened);
         opened = NULL;

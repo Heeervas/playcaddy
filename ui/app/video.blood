@@ -15,7 +15,12 @@ priv struct VideoJob { ticket: u64, path: str,
 priv struct VideoPicture { w: u64, h: u64, rgba: Vec<u8> }
 
 /// What the window asked for last.
-priv struct Preview { ticket: u64 = 0, game: Option<i64> = .None }
+priv struct Preview { ticket: u64 = 0, game: Option<i64> = .None,
+    /// How long the last frame took to put up, and when it was done.
+    took: u64 = 0, done: u64 = 0 }
+
+/// Drawing goes first: at most a seventh of the time is spent on putting frames up. The frames in between are left out.
+priv fn may_put_up(preview: Preview, now: u64) -> bool { now >= preview.done + 6 * preview.took }
 
 priv const MILLISECOND: u64 = 1_000_000
 /// Windows keeps some tens of megabytes for decoding, given back when he looks at no other preview for a while.
@@ -128,14 +133,21 @@ priv fn fill_shape(move rgba: Vec<u8>, meta: playcaddy.winshim.VideoFrameMeta, s
     VideoPicture { w: keep_w, h: keep_h, rgba: move out }
 }
 
-/// One turn of the window: puts up the frame that arrived.
-priv fn follow_preview(mut live: Live, mut sh: ui.Window, mut preview: Preview, jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<VideoDesk>>, now: u64) needs { ui.WindowHost } {
-    let arrived = next_picture(live, mut preview, jobs, desk)
-    if move arrived is .Some(p) && preview.game is .Some(id) && live.state.microtrailer.push_frame(id, p.rgba, p.w, p.h, now, mut sh) { live.state.frame.mark_dirty() }
+/// One turn of the window: puts up the frame that arrived. Gives how long that took.
+priv fn follow_preview(mut live: Live, mut sh: ui.Window, mut preview: Preview, jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<VideoDesk>>) -> u64 needs { ui.WindowHost } {
+    let start = std.perf.now_ns()
+    let arrived = next_picture(live, mut preview, jobs, desk, start)
+    if move arrived is .Some(p) && preview.game is .Some(id) {
+        if live.state.microtrailer.push_frame(id, p.rgba, p.w, p.h, start, mut sh) { live.state.frame.mark_dirty() }
+        preview.done = std.perf.now_ns()
+        preview.took = preview.done - start
+        return preview.took
+    }
+    0
 }
 
 /// Asks for the preview that the screen has just begun, and takes its last frame if there is a new one.
-priv fn next_picture(live: Live, mut preview: Preview, jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<VideoDesk>>) -> Option<VideoPicture> {
+priv fn next_picture(live: Live, mut preview: Preview, jobs: std.sync.Channel<VideoJob>, desk: Shared<Mutex<VideoDesk>>, now: u64) -> Option<VideoPicture> {
     let game = live.state.microtrailer.active_game_id
     if game != preview.game {
         preview.ticket += 1
@@ -152,7 +164,7 @@ priv fn next_picture(live: Live, mut preview: Preview, jobs: std.sync.Channel<Vi
             if jobs.try_send(VideoJob { ticket: preview.ticket, path: move found, shape }).is_ok() { preview.game = game }
         }
     }
-    if preview.game.is_none() { return .None }
+    if preview.game.is_none() || !may_put_up(preview, now) { return .None }
     desk.with_mutex { d => std.mem.take(mut d.frame) }
 }
 
