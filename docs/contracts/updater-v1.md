@@ -15,7 +15,7 @@ On the library worker, start `app.check_for_updates()` and poll the handle with 
 
 `ReleaseManifest` contains `version` (stable strips `v`), `channel`, `tag` (`tag_name`), `published_at`, `notes` (`body` or empty), and one `.exe` asset's `asset_name`, `download_url` (`browser_download_url`), `byte_size` and `sha256`.
 
-Use the WinHTTP queue without credentials. Only the fixed API requests use `api.github.com` (2 MiB, 10 s, no redirects). Asset GETs and up to three absolute redirects must stay under `https://github.com/Heeervas/playcaddy/` or `https://objects.githubusercontent.com/`; other CDNs fail closed. Repository asset links must match `releases/download/<tag>/<name>`. Limit requests to 60 s per hop, 64 KiB for checksums and the declared size (1 byte to 64 MiB) for the executable.
+Use the WinHTTP queue without credentials. Only the fixed API requests use `api.github.com` (2 MiB, 10 s, no redirects). Asset GETs and up to three absolute redirects must stay under `https://github.com/Heeervas/playcaddy/`, `https://objects.githubusercontent.com/`, or `https://release-assets.githubusercontent.com/`; other CDNs and other `*.githubusercontent.com` subdomains fail closed. Repository asset links must match `releases/download/<tag>/<name>`. Limit requests to 60 s per hop, 64 KiB for checksums and the declared size (1 byte to 64 MiB) for the executable.
 
 Require `digest: "sha256:<64 hex>"`. Only an absent/null digest permits fetching the same release's `SHA256SUMS.txt`: exactly one `<64 hex>  <name>` or `<64 hex> *<name>` line for the executable. Never substitute the checksum asset's own digest. SHA-256 checks integrity against the GitHub release, not independent publisher identity.
 
