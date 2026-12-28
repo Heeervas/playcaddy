@@ -273,8 +273,7 @@ run_test("ui_resolve_and_shutdown", function()
     check(ui_actions.payload.actions[1].id == "steamgriddb.fetch_artwork", "action id")
     check(ui_resolve('{"slot":"game.context_actions"}') == "null", "nothing to fetch without a game")
 
-    local ui_settings = M.json_decode(ui_resolve(M.json_encode({ slot = "settings.steamgriddb" })))
-    check(ui_settings.component == "metadata-rows" and #ui_settings.payload.rows == 3, "settings rows present")
+    check(ui_actions.payload.actions[1].label == "Buscar imágenes en SteamGridDB", "in his words")
 
     local stop_res = M.json_decode(shutdown("{}"))
     check(stop_res.ok == true, "shutdown ok")
@@ -425,7 +424,7 @@ run_test("honest_failure_reporting_429_import_and_batch", function()
     check(rbatch.succeeded == 0 and rbatch.failed == 2, "batch counts reflect 0 succeeded, 2 failed")
 
     local rbig = M.json_decode(job_run('{"kind":"steamgriddb.fetch_batch","games":[' .. string.rep("{},", 12) .. '{}]}'))
-    check(rbig.ok == false and string.find(rbig.error, "too many games", 1, true), "a batch beyond the limit is a visible error")
+    check(rbig.ok == false and string.find(rbig.error, "demasiados juegos", 1, true), "a batch beyond the limit is a visible error")
 end)
 
 -- ============================================================================

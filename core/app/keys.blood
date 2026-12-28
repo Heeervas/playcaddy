@@ -17,7 +17,11 @@ pub service PluginKeys {
 pub struct PluginField { pub plugin: str, pub key: str, pub label: str, pub kind: playcaddy.model.PluginSettingKind, pub value: str = "", pub stored: bool = false }
 
 @derive(Copy, Eq)
-pub enum FieldResult { Stored, TooShort, Unusable, NotThere, NoSafePlace }
+pub enum FieldResult {
+    Stored, TooShort, Unusable, NotThere, NoSafePlace,
+    /// The plugin has changed since he saw the field: what he took for a secret is not one now, or the other way round.
+    Changed,
+}
 
 // No plugin can have these names, so none can read or write what is under them.
 priv fn value_owner(plugin: str) -> str { "$plugin/settings" }
@@ -28,14 +32,17 @@ priv fn binding_of(plugin: str, field: playcaddy.model.PluginSetting) -> str {
     "$plugin/${field.key}/${field.provider}/${field.send}/${std.text.join(field.hosts, ",")}"
 }
 
-/// Stores what he typed; nothing typed removes what there was.
-pub fn AppRuntime.set_plugin_field(mut app: AppRuntime, plugin: str, key: str, typed: std.Redacted<str>) -> FieldResult
+/// Stores what he typed; nothing typed removes what there was. `as_secret`: whether the field he saw was a secret.
+pub fn AppRuntime.set_plugin_field(mut app: AppRuntime, plugin: str, key: str, typed: std.Redacted<str>, as_secret: bool) -> FieldResult
     needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     if app.read_only || !valid_id(plugin, true) { fail AppError.InvalidAction }
     let manifest = manifest_at(std.path.join(app.plugins_dir, plugin)) catch { _ => fail AppError.Plugin }
     let .Some(at) = manifest.settings.find_index({ s => s.key == key }) else { fail AppError.InvalidAction }
     let field = manifest.settings[at]
+    if (field.kind == .Secret) != as_secret { return .Changed }
     let value = typed.expose().trim().clone()
+    // Only spaces are no key, and no order to remove the one there is.
+    if value.is_empty() && field.kind == .Secret && !typed.expose().is_empty() { return .TooShort }
     let path = field.kind is .File | .Folder
     // Windows copies a path with quotes around it.
     if path && value.len() > 1 && value.starts_with("\"") && value.ends_with("\"") { value = value[1..value.len() - 1].clone() }
@@ -153,7 +160,8 @@ priv fn give_handle(app: AppRuntime, mut run: PluginRun, params: str) -> HostAns
 }
 
 /// A Twitch token, kept only in memory. `since` is `keys_changed` when it was asked for.
-priv struct Token { plugin: str, value: std.Redacted<str>, until: u64, since: u64 }
+/// `since` is the `keys_changed` of when it was asked for: with other values of his it is not the same token.
+priv struct Token { plugin: str, provider: str, value: std.Redacted<str>, until: u64, since: u64 }
 
 priv enum Added {
     /// The request with his keys, and those that must not come back in the answer.
@@ -188,7 +196,7 @@ priv fn add_keys(app: AppRuntime, runner: PluginRunner, m: playcaddy.model.Plugi
     if twitch.is_empty() { return .Whole { request, secrets } }
     let id = twitch.find_index({ t => t.0 == "client_id" }) ?? { return .Not(.InvalidParams) }
     let now = std.sys.Clock.now()
-    if runner.tokens.find_index({ t => t.plugin == m.id && t.since == app.keys_changed && now < t.until }) is .Some(at) {
+    if runner.tokens.find_index({ t => t.plugin == m.id && t.provider == provider && t.since == app.keys_changed && now < t.until }) is .Some(at) {
         let token = runner.tokens[at].value.clone()
         request.headers.push(("Client-ID", std.Redacted.new(twitch[id].1.clone())))
         request.headers.push(("Authorization", std.Redacted.new("Bearer ${token.expose()}")))
@@ -202,7 +210,7 @@ priv fn add_keys(app: AppRuntime, runner: PluginRunner, m: playcaddy.model.Plugi
 }
 
 /// The token that Twitch gave, or none when the answer has no such thing.
-priv fn read_token(plugin: str, body: Vec<u8>, since: u64, now: u64) -> Option<Token> {
+priv fn read_token(plugin: str, provider: str, body: Vec<u8>, since: u64, now: u64) -> Option<Token> {
     let .Ok(text) = (try std.text.from_utf8_slice(body)) else { return .None }
     let c = std.json.Cursor.new(text)
     let value = c.str_or("access_token", "") ?? ""
@@ -210,7 +218,7 @@ priv fn read_token(plugin: str, body: Vec<u8>, since: u64, now: u64) -> Option<T
     if value.len() < MIN_SECRET || lasts <= 60 { return .None }
     for i in 0..value.len() { if value.byte(i) <= 32 || value.byte(i) >= 127 { return .None } }
     // Renewed a minute before it ends.
-    .Some(Token { plugin: plugin.clone(), value: std.Redacted.new(value), until: now + (lasts - 60).to_u64() * SECOND, since })
+    .Some(Token { plugin: plugin.clone(), provider: provider.clone(), value: std.Redacted.new(value), until: now + (lasts - 60).to_u64() * SECOND, since })
 }
 
 priv fn has_query(url: str, name: str) -> bool {

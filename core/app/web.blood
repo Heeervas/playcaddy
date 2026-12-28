@@ -58,6 +58,8 @@ priv struct WebWait {
     provider: str = "", secrets: Vec<std.Redacted<str>> = [],
     /// This answer brings a token, and whether one has been renewed already for this request.
     token: bool = false, renewed: bool = false,
+    /// His values were these when the token was asked for.
+    since: u64 = 0,
 }
 
 priv fn host_of(url: str) -> str { url[8..url.find_from("/", 8) ?? url.len()].clone() }
@@ -127,6 +129,7 @@ priv fn send_web(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, wait
             next.ticket = PluginWeb.ask(request)
             next.secrets = secrets.clone()
             next.token = true
+            next.since = app.keys_changed
         },
     }
     run.web = .Some(next)
@@ -149,9 +152,9 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
         if follow(app, mut run, runner, wait, headers)? is .Some(reason) { run.talk.refuse(wait.id, reason) }
         return
     }
-    if status == 401 && !wait.renewed && runner.tokens.any({ t => t.plugin == run.manifest.id }) && by_token(run.manifest, wait.provider) {
+    if status == 401 && !wait.renewed && runner.tokens.any({ t => t.plugin == run.manifest.id && t.provider == wait.provider }) && by_token(run.manifest, wait.provider) {
         // Twitch may end a token before its time.
-        runner.tokens.retain { t => t.plugin != run.manifest.id }
+        runner.tokens.retain { t => t.plugin != run.manifest.id || t.provider != wait.provider }
         if send_web(app, mut run, runner, WebWait { renewed: true, ..wait.clone() })? is .Some(reason) { run.talk.refuse(wait.id, reason) }
         return
     }
@@ -182,9 +185,9 @@ priv fn take_token(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner
         return
     }
     if status == 429 { return run.talk.refuse(wait.id, .RateLimited) }
-    let given: Option<Token> = if status == 200 { read_token(run.manifest.id, body, app.keys_changed, std.sys.Clock.now()) } else { .None }
+    let given: Option<Token> = if status == 200 { read_token(run.manifest.id, wait.provider, body, wait.since, std.sys.Clock.now()) } else { .None }
     let .Some(token) = given else { return run.talk.refuse(wait.id, .ServerError) }
-    runner.tokens.retain { t => t.plugin != run.manifest.id }
+    runner.tokens.retain { t => t.plugin != run.manifest.id || t.provider != wait.provider }
     runner.tokens.push(token)
     if send_web(app, mut run, runner, wait)? is .Some(reason) { run.talk.refuse(wait.id, reason) }
 }
@@ -269,16 +272,23 @@ priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, a
         }
         if written.is_none() { return .Refuse(.Failed) }
     }
-    let w = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone(), job: job.id, attempt: job.attempts, interactive: by_him(job) }
+    let w = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone(), job: job.id, attempt: job.attempts, interactive: by_him(job), closed: [app.root.clone(), app.plugins_dir.clone()] }
     let target = "media.import/${ask.role}/${ask.game_id}${if ask.role == "screenshot" { "/${ask.key}" } else { "" }}"
+    // Stays so when this was answered before, or when his own picture is there: then this file is nobody's.
+    let placed = false
     let done = try playcaddy.db.plugin_write(mut db, w, target, ask.key, { mut tx: playcaddy.db.Database =>
         let reply = playcaddy.db.place_media(mut tx, w, ask.game_id, playcaddy.db.MediaChange { role: ask.role.clone(), location: location.clone(), byte_size })?
         last_look(mut tx, run.manifest, w)?
+        placed = !reply.contains("\"kept\":true")
         reply
     })
     let .Ok(result) = done else {
         if made { let _ = try std.sys.Fs.remove(path) }
         return .Refuse(.Failed)
+    }
+    if !placed {
+        if made { let _ = try std.sys.Fs.remove(path) }
+        return .Reply(result)
     }
     runner.stale = true
     runner.about = .None

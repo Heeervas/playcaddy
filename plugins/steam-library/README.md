@@ -11,11 +11,11 @@ First-party PlayCaddy pilot plugin implementing local Steam library discovery an
 
 ## Protocol v1 Handlers
 - `initialize`, `cancel`, `shutdown`
-- `library.sync` — Parses local VDF/ACF manifests + optional `IPlayerService/GetOwnedGames/v1/`, merges by numeric AppID, deduplicates unchanged titles via `kv.own`, and emits idempotent `games.propose` payloads with `steam://run/<appid>` play actions.
+- `library.sync` — Parses local VDF/ACF manifests + optional `IPlayerService/GetOwnedGames/v1/`, merges by numeric AppID, keeps when it ran and how many games there are for its card, deduplicates unchanged titles via `kv.own`, and emits idempotent `games.propose` payloads with `steam://run/<appid>` play actions.
 - `metadata.resolve` — Queries `store.steampowered.com/api/appdetails` and normalizes genres, developers, publishers, release date, Metacritic score, and optional URL-handle `media.import`.
 - `action.invoke` — Takes what the app sends, `action_id` and `game_id`, and finds the AppID through `games.query`. Supports `steam.sync`, `steam.scan_local`, `steam.open_store`, and `steam.verify_files`.
 - `job.run` — Supports `steam.sync`, `steam.scan_local`, and `steam.metadata_refresh`.
-- `ui.resolve` — Contributes declarative UI to `game.badges`, `game.context_actions`, and `settings.steam-library`.
+- `ui.resolve` — Contributes declarative UI to `game.context_actions` and `settings.steam-library`.
 
 ## Rules
 - **Steam games** are those whose source is `steam`, `steam-library` or Playnite's Steam

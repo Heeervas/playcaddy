@@ -419,13 +419,13 @@ local function refused(method, reply, err)
     elseif reply == true then
         return nil
     elseif type(reply) ~= 'table' then
-        return 'not confirmed by the host'
+        return 'PlayCaddy no lo ha guardado'
     elseif reply.error ~= nil then
         return tostring(reply.error)
     end
     for _, flag in ipairs(FLAGS) do
         if reply[flag] == false then
-            return 'refused by the host'
+            return 'PlayCaddy no lo ha aceptado'
         end
     end
     local status = tonumber(reply.status_code or reply.status)
@@ -440,7 +440,7 @@ local function refused(method, reply, err)
             return nil
         end
     end
-    return 'not confirmed by the host'
+    return 'PlayCaddy no lo ha guardado'
 end
 
 -- The library's record of a game, which names the stores it came from.
@@ -581,11 +581,21 @@ local ASSET_KEEP = {
     score = true, upvotes = true, downvotes = true, nsfw = true, epilepsy = true, humor = true,
 }
 
+-- What an HTTP answer of SteamGridDB means for him.
+local function http_reason(status)
+    if status == 401 or status == 403 then
+        return 'SteamGridDB no acepta tu clave'
+    elseif status == 429 then
+        return 'SteamGridDB pide esperar un rato'
+    end
+    return 'SteamGridDB no responde bien (HTTP ' .. status .. ')'
+end
+
 -- `handle` stands for his key, which only the app knows and adds.
 local function sgdb_get(path, handle, keep)
     local url = API_BASE .. path
     if not is_allowed_https_url(url) then
-        return nil, "disallowed URL: " .. url
+        return nil, "esa dirección no es de SteamGridDB"
     end
     local ok, raw = pcall(host_call, "http.request", json_encode({
         plugin_id = PLUGIN_ID,
@@ -595,7 +605,7 @@ local function sgdb_get(path, handle, keep)
         auth_handle = handle,
     }))
     if not ok then
-        return nil, tostring(raw)
+        return nil, "no se pudo hablar con SteamGridDB"
     end
     local reply, err = decode_http(raw, keep)
     if not reply then
@@ -603,13 +613,13 @@ local function sgdb_get(path, handle, keep)
     end
     local code = tonumber(reply.status_code or reply.status) or 200
     if code == 401 or code == 403 then
-        return nil, "HTTP_" .. code .. "_UNAUTHORIZED"
+        return nil, http_reason(code)
     elseif code == 404 then
         return { success = false }
     elseif code < 200 or code >= 300 then
-        return nil, "HTTP_" .. code
+        return nil, http_reason(code)
     elseif type(reply.body) ~= "table" then
-        return nil, "invalid SteamGridDB JSON: " .. (reply.body_error or "empty response")
+        return nil, "la respuesta de SteamGridDB no se entiende"
     end
     return reply.body
 end
@@ -682,7 +692,7 @@ local function resolve_sgdb_game(game, handle)
     -- 2. Fallback to title autocomplete search with strict RFC 3986 URL encoding
     local title = trim(tostring(game.name or game.title or ""))
     if title == "" then
-        return nil, "not_found", "missing steam_appid and game name"
+        return nil, "not_found", "el juego no tiene nombre"
     end
     local doc, err = sgdb_get("/search/autocomplete/" .. url_encode(title), handle, GAME_KEEP)
     if err then
@@ -699,7 +709,7 @@ local function resolve_sgdb_game(game, handle)
         end
     end
 
-    return nil, "not_found", "game not found on SteamGridDB"
+    return nil, "not_found", "no está en SteamGridDB"
 end
 
 -- ============================================================================
@@ -714,7 +724,6 @@ local STATE = {
     initialized = false,
     cancelled = false,
     allow_nsfw = false,
-    last_fetched_game = "",
 }
 
 local function load_config()
@@ -737,9 +746,9 @@ local function key_handle()
 end
 
 local ARTWORK = {
-    { role = "cover", kind = "grid", list = "grids", label = "vertical covers", dimensions = "dimensions=600x900,342x482,660x930&" },
-    { role = "background", kind = "hero", list = "heroes", label = "hero backdrops", dimensions = "" },
-    { role = "logo", kind = "logo", list = "logos", label = "logos", dimensions = "" },
+    { role = "cover", kind = "grid", list = "grids", label = "portadas", dimensions = "dimensions=600x900,342x482,660x930&" },
+    { role = "background", kind = "hero", list = "heroes", label = "fondos", dimensions = "" },
+    { role = "logo", kind = "logo", list = "logos", label = "logotipos", dimensions = "" },
 }
 
 local function describe(asset)
@@ -762,7 +771,7 @@ local function import_asset(asset, role, game_id, game_key)
         replace_policy = "atomic_new_file",
     }))
     if err then
-        return nil, "media.import(" .. role .. ") failed: " .. err
+        return nil, "no se pudo guardar una imagen: " .. err
     end
     return {
         role = role,
@@ -781,7 +790,7 @@ local function fetch_artwork_for_game(params)
 
     -- Passive error reporting when API key is missing (ZERO modal dialogs!)
     if not handle then
-        local msg = "SteamGridDB API key is not configured; add it under Settings > SteamGridDB."
+        local msg = "Falta tu clave de SteamGridDB. Escríbela en Ajustes, en la ficha de SteamGridDB."
         report_progress(job_id, 0, 1, "blocked", msg, "MISSING_API_KEY")
         return { ok = false, status = "missing_api_key", error = msg, imported = json_array() }
     end
@@ -801,10 +810,10 @@ local function fetch_artwork_for_game(params)
         opts.allow_nsfw = params.allow_nsfw == true
     end
 
-    report_progress(job_id, 1, 5, "running", "Resolving game on SteamGridDB")
+    report_progress(job_id, 1, 5, "running", "Buscando el juego en SteamGridDB")
     local sgdb_game, lookup_status, lookup_err = resolve_sgdb_game(game, handle)
     if not sgdb_game then
-        report_progress(job_id, 5, 5, "failed", "SteamGridDB lookup failed: " .. lookup_err,
+        report_progress(job_id, 5, 5, "failed", "No se encontraron imágenes: " .. lookup_err,
             lookup_status == "not_found" and "NOT_FOUND" or "LOOKUP_FAILED")
         return { ok = false, status = lookup_status, error = lookup_err, imported = json_array() }
     end
@@ -812,15 +821,15 @@ local function fetch_artwork_for_game(params)
     local errors, selected, fetch_failures = json_array(), {}, 0
     for i, art in ipairs(ARTWORK) do
         if STATE.cancelled then
-            report_progress(job_id, i, 5, "cancelled", "SteamGridDB artwork fetch cancelled")
+            report_progress(job_id, i, 5, "cancelled", "Cancelado")
             return { ok = false, status = "cancelled", cancelled = true, imported = json_array() }
         end
-        report_progress(job_id, i + 1, 5, "running", "Fetching " .. art.label .. " for " .. sgdb_game.name)
+        report_progress(job_id, i + 1, 5, "running", "Buscando " .. art.label .. " de " .. sgdb_game.name)
         local doc, err = sgdb_get("/" .. art.list .. "/game/" .. sgdb_game.id .. "?" .. art.dimensions
             .. "nsfw=" .. (opts.allow_nsfw and "any" or "false") .. "&humor=false&epilepsy=false", handle, ASSET_KEEP)
         if err then
             fetch_failures = fetch_failures + 1
-            errors[#errors + 1] = art.list .. " fetch failed: " .. err
+            errors[#errors + 1] = "no se pudieron pedir " .. art.label .. ": " .. err
         elseif doc.success == true then
             selected[art.role] = pick_best_asset(doc.data, art.kind, opts)
         end
@@ -853,18 +862,18 @@ local function fetch_artwork_for_game(params)
     }
     local failure, code
     if fetch_failures == #ARTWORK then
-        failure, code = "All SteamGridDB artwork requests failed for ", "ARTWORK_FETCH_FAILED"
+        failure, code = "SteamGridDB no dio imágenes de ", "ARTWORK_FETCH_FAILED"
     elseif attempts > 0 and #imported == 0 then
-        failure, code = "All SteamGridDB media.import requests failed for ", "MEDIA_IMPORT_FAILED"
+        failure, code = "No se pudo guardar ninguna imagen de ", "MEDIA_IMPORT_FAILED"
     end
     if failure then
         result.ok, result.status, result.error = false, "failed", failure .. sgdb_game.name
         report_progress(job_id, 5, 5, "failed", result.error, code)
         return result
     end
-    STATE.last_fetched_game = sgdb_game.name
     report_progress(job_id, 5, 5, result.status,
-        "SteamGridDB imported " .. #imported .. " artwork asset(s) for " .. sgdb_game.name)
+        #imported == 0 and "Sin imágenes nuevas de " .. sgdb_game.name
+            or (#imported == 1 and "1 imagen" or #imported .. " imágenes") .. " de " .. sgdb_game.name)
     return result
 end
 
@@ -908,7 +917,7 @@ end
 function metadata_resolve(params_json)
     local params, err = json_decode(params_json or "{}")
     if err or type(params) ~= "table" then
-        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+        return json_encode({ ok = false, error = "no se entiende el encargo" })
     end
     return json_encode(fetch_artwork_for_game(params))
 end
@@ -916,19 +925,19 @@ end
 function action_invoke(params_json)
     local params, err = json_decode(params_json or "{}")
     if err or type(params) ~= "table" then
-        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+        return json_encode({ ok = false, error = "no se entiende el encargo" })
     end
     local action = tostring(params.action or params.action_id or "")
     if action == "steamgriddb.fetch_artwork" then
         return json_encode(fetch_artwork_for_game(params))
     end
-    return json_encode({ ok = false, error = "unknown action: " .. action })
+    return json_encode({ ok = false, error = "no conoce esa acción: " .. action })
 end
 
 function job_run(params_json)
     local params, err = json_decode(params_json or "{}")
     if err or type(params) ~= "table" then
-        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+        return json_encode({ ok = false, error = "no se entiende el encargo" })
     end
     local kind = tostring(params.kind or params.job or "steamgriddb.fetch_artwork")
     if type(params.payload) == "table" then
@@ -938,7 +947,7 @@ function job_run(params_json)
         return json_encode(fetch_artwork_for_game(params))
     elseif kind == "steamgriddb.fetch_batch" and type(params.games) == "table" then
         if #params.games > MAX_BATCH then
-            return json_encode({ ok = false, error = "too many games in one batch (limit " .. MAX_BATCH .. ")" })
+            return json_encode({ ok = false, error = "son demasiados juegos de una vez (como mucho " .. MAX_BATCH .. ")" })
         end
         local results = json_array()
         local succeeded_count = 0
@@ -987,7 +996,7 @@ function job_run(params_json)
             results = results,
         })
     end
-    return json_encode({ ok = false, error = "unknown job kind: " .. kind })
+    return json_encode({ ok = false, error = "no conoce ese trabajo: " .. kind })
 end
 
 local function ui(slot, component, payload)
@@ -997,7 +1006,7 @@ end
 function ui_resolve(params_json)
     local params, err = json_decode(params_json or "{}")
     if err or type(params) ~= "table" then
-        return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
+        return json_encode({ ok = false, error = "no se entiende el encargo" })
     end
     local slot = params.slot
     if slot == 'game.context_actions' then
@@ -1006,13 +1015,7 @@ function ui_resolve(params_json)
             return 'null'
         end
         return ui(slot, 'actions', { actions = json_array({
-            { id = 'steamgriddb.fetch_artwork', label = 'Fetch Artwork (SteamGridDB)' },
-        }) })
-    elseif slot == 'settings.steamgriddb' then
-        return ui(slot, 'metadata-rows', { rows = json_array({
-            { label = 'Cover Aspect Preference', value = '3:4 / 2:3 vertical (600x900)' },
-            { label = 'NSFW Filter', value = STATE.allow_nsfw and 'Allowed' or 'Filtered (Safe)' },
-            { label = 'Last Fetched', value = STATE.last_fetched_game ~= '' and STATE.last_fetched_game or 'None' },
+            { id = 'steamgriddb.fetch_artwork', label = 'Buscar imágenes en SteamGridDB' },
         }) })
     end
     return 'null'

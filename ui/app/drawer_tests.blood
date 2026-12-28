@@ -109,7 +109,7 @@ test "settings apply at once, go back one by one or together, and a failed write
     dispatch_click(mut live, .Drawer(.Query("cuadricula")), 7)
     assert live.state.chrome.drawer.settings.groups.len() == 1 && live.state.chrome.drawer.settings.groups[0].lines[0].name == "Vista de la biblioteca"
     key_press(mut live, .Escape, ui.Mods {}, 8)
-    assert live.state.chrome.drawer.open && live.state.chrome.drawer.settings.groups.len() == 3
+    assert live.state.chrome.drawer.open && live.state.chrome.drawer.settings.groups.len() == 4
 }
 
 test "one bad saved value never loses the other settings" {
@@ -510,4 +510,116 @@ test "the game he chose lights the lounge, also after a restart, and a refusal p
     let _ = live.art.missing.insert(playcaddy.renderer.art_key(.Glow, 2))
     hub_lit(mut live)
     assert playcaddy.renderer.hub_light(live.state) != .Some(2)
+}
+
+priv layer CountedLinks(log: view Mutex<Vec<str>>, works: bool): playcaddy.app.LinkHost {
+    fn own_exe() -> str { "C:\\Apps\\playcaddy-ui.exe" }
+    fn opener() -> Option<str> fails { playcaddy.app.AppError } { if log.with({ l => l.len() % 2 == 1 }) { .Some("\"C:\\Apps\\playcaddy-ui.exe\" \"%1\"") } else { .None } }
+    fn register(_exe: str) fails { playcaddy.app.AppError } {
+        if !works { fail playcaddy.app.AppError.Links }
+        log.with { l => l.push("on") }
+    }
+    fn unregister() fails { playcaddy.app.AppError } { log.with { l => l.push("off") } }
+    fn desktop() -> str fails { playcaddy.app.AppError } { fail playcaddy.app.AppError.Links }
+}
+
+@tag("gui_native")
+test "opening games from outside is his switch: off until he turns it on, and taken back when Windows refuses" {
+    for works in [true, false] {
+        let log: Mutex<Vec<str>> = Mutex.new([])
+        defer { let _ = Mutex.into_inner(move log) }
+        provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames, CountedLinks(log, works), NoKeys } {
+            let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-links")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let app = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup {}, "ui/locales")?
+            app.links = true
+            app.keep_links()?
+            let live = shell_fixture()?
+            live.drawer.ready = true
+            settings_load(mut live, app.settings()?)
+            dispatch_click(mut live, .Settings, 1)
+            serve(mut live, mut app)?
+            let line = live.state.chrome.drawer.settings.groups[3].lines[0].clone()
+            assert line.control is .Switch(false) && line.note.contains("Flow Launcher") && !app.opens_links() && log.with({ l => l.is_empty() })
+            dispatch_click(mut live, .Drawer(.Put(line.key.clone(), 1.0)), 2)
+            serve(mut live, mut app)?
+            assert live.drawer.links == works && live.state.chrome.drawer.note.bad == !works && app.opens_links() == works
+            // Also what is stored, or it would come back at the next start.
+            assert app.settings()?.any({ e => e.0 == playcaddy.app.LINKS_KEY && e.1 == "true" }) == works
+            if !works { continue }
+            dispatch_click(mut live, .Drawer(.PutBack(line.key)), 3)
+            serve(mut live, mut app)?
+            assert !live.drawer.links && !app.opens_links() && log.with({ l => l.clone() }) == ["on", "off"]
+        }
+    }
+}
+
+test "a key he typed and did not save is forgotten when its card or Ajustes closes" {
+    for by_card in [true, false] {
+        let live = shell_fixture()?
+        live.drawer.fields = [playcaddy.app.PluginField { plugin: "hltb", key: "api_key", label: "Clave", kind: .Secret }, playcaddy.app.PluginField { plugin: "hltb", key: "user", label: "Usuario", kind: .Text }]
+        dispatch_click(mut live, .Settings, 1)
+        drawer_sync(mut live)
+        drawer_message(mut live, .PluginMore("hltb"), 1)
+        drawer_message(mut live, .FieldText("hltb", "api_key", "medio"), 1)
+        drawer_message(mut live, .FieldText("hltb", "user", "ana"), 1)
+        if by_card { drawer_message(mut live, .PluginMore("hltb"), 1) } else {
+            key_press(mut live, .Escape, ui.Mods {}, 2)
+            drawer_sync(mut live)
+        }
+        // What is no secret waits for him.
+        let lines = field_lines(live, "hltb")
+        assert lines[0].value.is_empty() && lines[1].value == "ana" && live.drawer.typed.len() == 1
+    }
+}
+
+test "a field that is another one now empties its box and says so" {
+    let live = shell_fixture()?
+    live.drawer.fields = [playcaddy.app.PluginField { plugin: "hltb", key: "api_key", label: "Clave", kind: .Secret }]
+    drawer_message(mut live, .FieldText("hltb", "api_key", "abcdef"), 1)
+    drawer_message(mut live, .FieldSave("hltb", "api_key"), 1)
+    let .Some(.Drawer(.Field { secret, .. })) = live.pending.get_view(0) else { fail NotFound {} }
+    assert secret
+    drawer_update(mut live, .Field { plugin: "hltb", key: "api_key", typed: std.Redacted.new("abcdef"), result: .Some(.Changed),
+        fields: [playcaddy.app.PluginField { plugin: "hltb", key: "api_key", label: "Clave", kind: .Text }] })
+    let line = field_lines(live, "hltb")[0]
+    assert line.value.is_empty() && line.problem.contains("ha cambiado") && live.drawer.fields[0].kind == .Text
+}
+
+priv fn store_card(id: str, events: Vec<str>) -> playcaddy.model.PluginManifest { playcaddy.model.PluginManifest { activation_events: events.clone(), ..plugin_fixture(id) } }
+
+test "the card of a store that is on has one button to look at the store, and its answer says what happens" {
+    let live = shell_fixture()?
+    live.drawer.ready = true
+    live.drawer.manifests = [store_card("alpha", ["library.sync_requested"]), store_card("beta", []), store_card("off", ["library.sync_requested"])]
+    live.settings = playcaddy.settings.SettingsState.new(playcaddy.settings.AppSettings { enabled_plugins: ["alpha", "beta"], ..live.settings.saved().to_owned() }, live.drawer.manifests, .None)
+    dispatch_click(mut live, .Settings, 1)
+    drawer_sync(mut live)
+    let syncs: Vec<str> = []
+    for group in live.state.chrome.drawer.settings.plugins { for line in group.lines { if line.syncs { syncs.push(line.id.clone()) } } }
+    assert syncs == ["alpha"]
+    live.pending.clear()
+    dispatch_click(mut live, .Drawer(.PluginSync("alpha")), 2)
+    assert live.pending[0] is .Drawer(.PluginSync("alpha"))
+}
+
+@tag("gui_native")
+test "a press on Actualizar la biblioteca queues it once, and the next one says that it is on its way" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames, NoLinks, NoKeys } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup {}, "ui/locales")?
+        app.plugins_dir = std.sys.Fs.resolve("plugins")?
+        app.save_settings([("plugins.enabled_plugins", "[\"steam-library\"]")])?
+        let live = shell_fixture()?
+        for said in ["Actualizando la biblioteca. Puedes seguirlo en Actividad.", "Ya se está actualizando. Puedes seguirlo en Actividad."] {
+            live.pending.clear()
+            dispatch_click(mut live, .Drawer(.PluginSync("steam-library")), 1)
+            assert live.pending.len() == 1
+            for work in std.mem.take(mut live.pending) {
+                if work is .Drawer(ask) { assert drawer_work(mut app, ask)? is .Told(text, false) && text == said }
+            }
+        }
+        assert app.waiting == 1
+    }
 }

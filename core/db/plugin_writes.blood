@@ -1,8 +1,9 @@
 /// What a plugin may change in the library, and what protects the owner's own work from it.
 namespace playcaddy.db
 
-/// Who writes: a plugin, inside one job. `interactive` means that he pressed the action himself.
-pub struct PluginWriter { pub plugin: str, pub job: i64 = 0, pub attempt: i64 = 0, pub interactive: bool = false }
+/// Who writes: a plugin, inside one job. `interactive` means that he pressed the action himself. `closed`: the
+/// folders where plugins put or keep files, which can never be the folder of a game.
+pub struct PluginWriter { pub plugin: str, pub job: i64 = 0, pub attempt: i64 = 0, pub interactive: bool = false, pub closed: Vec<str> = [] }
 
 /// Marks a field he set himself in `settings` "game/<id>/owners", beside the plugins that filled others.
 priv const BY_HAND: str = "hand"
@@ -218,17 +219,66 @@ priv fn actions_of(c: std.json.Cursor) -> Vec<ProposedAction> {
     out
 }
 
+/// One proposed way to start a game, with the ids that the store gives to that game.
+pub struct ProposedTarget { pub kind: str, pub path: str, pub store_ids: Vec<str> }
+
 /// What each proposed way to start a game would open, read exactly as it would be stored.
-pub fn proposed_targets(params: str) -> Vec<(str, str)> {
+pub fn proposed_targets(params: str) -> Vec<ProposedTarget> {
     let top = std.json.Cursor.new(params)
-    let out = [(a.kind.clone(), a.path.clone()) for a in actions_of(top)]
+    let out = targets_of(top)
     let .Some(list) = field_of(top, "games") else { return out }
     loop {
         let next = (try list.next_elem()).ok() ?? .None
         let .Some(item) = next else { break }
-        for a in actions_of(item) { out.push((a.kind.clone(), a.path.clone())) }
+        out.append_cloned(targets_of(item))
     }
     out
+}
+
+priv fn targets_of(item: std.json.Cursor) -> Vec<ProposedTarget> {
+    let store_ids = store_ids_of(item)
+    [ProposedTarget { kind: a.kind.clone(), path: a.path.clone(), store_ids: store_ids.clone() } for a in actions_of(item)]
+}
+
+/// Every id that one proposal gives to the same copy.
+priv fn store_ids_of(top: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["store_game_id", "app_name", "product_id"] {
+        let id = text_of(top, [key.clone()], 256)
+        if !id.is_empty() && !out.contains(id) { out.push(id) }
+    }
+    out
+}
+
+/// A folder of his PC as a game may have it: a full path with its drive, or empty. None for the network, for a path
+/// that goes up or that Windows reads as another one, and for a folder where plugins have files.
+priv fn game_folder(written: str, closed: Vec<str>) -> Option<str> {
+    let path = written.trim().replace("/", "\\")
+    if path.is_empty() { return .Some(path) }
+    if path.len() < 3 || !std.text.is_ascii_alpha(path.byte(0)) || path.byte(1) != ':' || path.byte(2) != '\\' { return .None }
+    let parts = path.split("\\")
+    for i in 1..parts.len() {
+        let part = parts[i]
+        // Empty only at the end, or alone after the drive.
+        if part.is_empty() && i + 1 < parts.len() { return .None }
+        if part.ends_with(".") || part.ends_with(" ") { return .None }
+        for k in 0..part.len() {
+            let c = part.byte(k)
+            if c < 32 || c is ':' | '?' | '*' | '<' | '>' | '|' | '"' { return .None }
+            // "PLAYCA~1" is the short name of another folder.
+            if c == '~' && k + 1 < part.len() && std.text.is_ascii_digit(part.byte(k + 1)) { return .None }
+        }
+    }
+    let here = inside_form(path)
+    for folder in closed { if here.starts_with(inside_form(folder)) { return .None } }
+    .Some(path)
+}
+
+/// To compare two folders: with one "\\" at the end, and without capitals, also those that are not English.
+priv fn inside_form(path: str) -> str {
+    let out = path.replace("/", "\\").lower()
+    while out.ends_with("\\") { out = out[..out.len() - 1].clone() }
+    "$out\\"
 }
 
 /// Metadata may come wrapped in `metadata` or `fields`; then it completes the game instead of defining it.
@@ -261,10 +311,7 @@ priv fn read_patch(top: std.json.Cursor) -> GamePatch {
         let names = names_of(c, keys)
         if !names.is_empty() { patch.terms.push(playcaddy.model.TermList { role: role.clone(), names }) }
     }
-    for key in ["store_game_id", "app_name", "product_id"] {
-        let id = text_of(top, [key.clone()], 256)
-        if !id.is_empty() && !patch.store_ids.contains(id) { patch.store_ids.push(id) }
-    }
+    patch.store_ids = store_ids_of(top)
     patch
 }
 
@@ -354,7 +401,7 @@ priv fn apply_store_state(mut db: Database, w: PluginWriter, game: playcaddy.mod
     let id = game.id
     let columns: Vec<(str, Option<bsqlite.OwnedVal>)> = [
         ("is_installed", if patch.installed is .Some(yes) { .Some(val_bool(yes)) } else { .None }),
-        ("install_directory", if patch.directory is .Some(path) { .Some(val_opt_text_nonempty(path.trim())) } else { .None }),
+        ("install_directory", if patch.directory is .Some(path) && game_folder(path, w.closed) is .Some(folder) { .Some(val_opt_text_nonempty(folder)) } else { .None }),
         ("install_size", given_number(patch.size)),
     ]
     for (column, value) in columns {
@@ -390,13 +437,23 @@ priv fn title_key(name: str) -> str {
 
 /// The game that already is this copy: the same store under either of its names and one of the ids.
 priv fn known_copy(mut db: Database, plugin: str, patch: GamePatch) -> Option<i64> needs { std.sys.Fs } fails { DbError } {
-    let imported = imported_library(plugin)
-    for id in patch.store_ids {
-        let rows = db_query_params(mut db, "SELECT game_id FROM game_sources WHERE store_game_id = ? COLLATE NOCASE AND plugin_id IN (?, ?) ORDER BY game_id LIMIT 1",
-            [val_text(id), val_text(plugin), val_text(imported)], "known copy")?
-        if rows.get(0) is .Some(row) { return .Some(col_i64(row, 0)) }
-    }
+    for id in patch.store_ids { if game_with_id(mut db, plugin, id)? is .Some(game) { return .Some(game) } }
     .None
+}
+
+priv fn game_with_id(mut db: Database, plugin: str, id: str) -> Option<i64> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, "SELECT game_id FROM game_sources WHERE store_game_id = ? COLLATE NOCASE AND plugin_id IN (?, ?) ORDER BY game_id LIMIT 1",
+        [val_text(id), val_text(plugin), val_text(imported_library(plugin))], "known copy")?
+    if rows.get(0) is .Some(row) { .Some(col_i64(row, 0)) } else { .None }
+}
+
+/// Files the game under every id of the proposal, so that a later one with any of them finds it and removing it
+/// covers them all. Not under one of a copy that he removed, nor one that is another game.
+priv fn file_ids(mut db: Database, w: PluginWriter, game_id: i64, ids: Vec<str>) needs { std.sys.Fs } fails { DbError } {
+    for id in ids {
+        if game_with_id(mut db, w.plugin, id)?.is_some() || was_removed(mut db, w.plugin, [id.clone()])? { continue }
+        upsert_game_source(mut db, GameSource { game_id, plugin_id: w.plugin.clone(), store_game_id: id.clone(), origin: w.plugin.clone() })?
+    }
 }
 
 priv fn only(text: str, digits: bool, lower: bool, upper: bool) -> bool {
@@ -415,7 +472,7 @@ priv fn id_form(plugin: str, id: str) -> str {
             else if only(id, true, false, false) { "title" }                 // 1993685552
             else if id.len() == 12 && only(id, true, false, true) { "product" } // 9NFM39PSFXJD
             else { "" },
-        "playstation-library" => if id.len() < 9 || !only(id[..4], false, false, true) || !only(id[4..9], true, false, false) || !(id.len() == 9 || (id.len() == 12 && end == 9 && only(tail, true, false, false))) { "" }
+        "playstation-library" => if id.len() < 9 || !id.is_char_boundary(4) || !id.is_char_boundary(9) || !only(id[..4], false, false, true) || !only(id[4..9], true, false, false) || !(id.len() == 9 || (id.len() == 12 && end == 9 && only(tail, true, false, false))) { "" }
             else if id.starts_with("NPWR") { "trophies" }                    // NPWR04914_00
             else { "game" },                                                 // CUSA00004_00, PPSA01234
         "ea-library" => if id.starts_with("Origin.OFR.") || id.contains(":") { "offer" } // Origin.OFR.50.0001456, OFB-EAST:109551006
@@ -505,14 +562,13 @@ priv fn propose_one(mut db: Database, w: PluginWriter, item: std.json.Cursor, in
         }
     }
     if known is .Some(id) {
-        let filed = db_query_params(mut db, "SELECT 1 FROM game_sources WHERE game_id = ? AND store_game_id = ? COLLATE NOCASE", [val_i64(id), val_text(patch.store_ids[0])], "known id")?
-        if filed.is_empty() && !was_removed(mut db, w.plugin, [patch.store_ids[0].clone()])? { upsert_game_source(mut db, GameSource { game_id: id, plugin_id: w.plugin.clone(), store_game_id: patch.store_ids[0].clone(), origin: w.plugin.clone() })? }
+        file_ids(mut db, w, id, patch.store_ids)?
         if !insert_only { apply_patch(mut db, w, id, patch, true)? }
         return .Some(id)
     }
     if patch.name.is_empty() { fail .InvalidArgument { detail: "a new game needs a name" } }
     let id = insert_game(mut db, new_game(patch.name))?
-    upsert_game_source(mut db, GameSource { game_id: id, plugin_id: w.plugin.clone(), store_game_id: patch.store_ids[0].clone(), origin: w.plugin.clone() })?
+    file_ids(mut db, w, id, patch.store_ids)?
     let owners: Map<str, str> = Map.new()
     owners.insert("name", w.plugin.clone())
     set_setting(mut db, owners_key(id), std.json.encode(owners))?
