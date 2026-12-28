@@ -22,6 +22,9 @@ priv fn window_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, repeated: bool,
 // Focus and key releases also need to reach the scene, even under backpressure.
 priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bool {
     let ms = now / 1_000_000
+    if event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_SCROLL || event.kind == ui.engine.EV_KEY {
+        live.art.last_interaction_ns = now
+    }
     if event.kind == ui.engine.EV_QUIT {
         // With this mark Windows itself is closing: nothing may hold it.
         if event.mods & 1 != 0 { live.quit = true } else { want_quit(mut live, ms) }
@@ -40,8 +43,12 @@ priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bo
         let from = live.pointer_rest ?? (x, y)
         live.pointer_rest = .Some(from)
         let moved = std.f32.abs(x - from.0) > 2.0 || std.f32.abs(y - from.1) > 2.0
-        if moved { mouse_speaks(mut live) }
-        if moved { live.drawer.pointed = true }
+        if moved {
+            live.art.last_interaction_ns = now
+            live.pointer_rest = .Some((x, y))
+            mouse_speaks(mut live)
+            live.drawer.pointed = true
+        }
         live.pointer = .Some((x, y))
         live.pointer_x = x
         live.drawer.x = x
@@ -100,32 +107,35 @@ priv fn open_loop(mut live: Live) -> WindowLoop {
 }
 
 priv fn run_window(mut live: Live, mut sh: ui.Window, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>,
+    art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>,
     bridge: Shared<Mutex<Bridge>>, videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
     defer silence()
     let window = open_loop(mut live)
     let preview = Preview {}
     while !live.quit {
         let wait: u64 = if live.state.frame.should_present() { 0 }
-            else if live.loading || live.state.frame.wants_timer_wake() || live.full.microtrailer.phase is .Armed { .. } { 7 }
+            else if art_busy(live.art) || live.state.frame.wants_timer_wake() || live.full.microtrailer.phase is .Armed { .. } { 7 }
             else if live.focused { 16 } else { 40 }
-        turn_with_preview(mut live, mut sh, mut window, wait, mut preview, work, updates, bridge, videos, screen)
+        turn_with_preview(mut live, mut sh, mut window, wait, mut preview, work, updates, art_work, art_done, bridge, videos, screen)
     }
     leave_preview(screen)
 }
 
 priv fn turn_with_preview(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, wait: u64, mut preview: Preview, work: std.sync.Channel<Work>,
-    updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>, videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
+    updates: std.sync.Channel<Update>,
+    art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>, bridge: Shared<Mutex<Bridge>>, videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
     let n = sh.poll_window(wait, mut window.events[..], mut window.scene, window.text)
     // Windows waits for the graphics card to put a picture up. Now it has finished the one before.
     window.uploading = follow_preview(mut live, mut sh, mut preview, videos, screen)
-    take_turn(mut live, mut sh, mut window, n, work, updates, bridge)
+    take_turn(mut live, mut sh, mut window, n, work, updates, art_work, art_done, bridge)
 }
 
 // One turn of the window: input, worker updates, media requests, present.
 priv fn step_loop(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, wait: u64, work: std.sync.Channel<Work>,
-    updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
+    updates: std.sync.Channel<Update>,
+    art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>, bridge: Shared<Mutex<Bridge>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
     let n = sh.poll_window(wait, mut window.events[..], mut window.scene, window.text)
-    take_turn(mut live, mut sh, mut window, n, work, updates, bridge)
+    take_turn(mut live, mut sh, mut window, n, work, updates, art_work, art_done, bridge)
 }
 
 /// Whether a menu of his lies over the big screen, so that a video behind it would only cost.
@@ -138,13 +148,14 @@ priv fn tick_shell(mut live: Live, ms: u64) {
 
 /// The turn after its `n` events have arrived.
 priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: u64, work: std.sync.Channel<Work>,
-    updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
+    updates: std.sync.Channel<Update>,
+    art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>, bridge: Shared<Mutex<Bridge>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
     let now = std.perf.now_ns()
     let ms = now / 1_000_000
     answer_process(bridge)
     // A real window receives frame ticks from its host; an offscreen one has to be told the time.
     if live.offscreen { window.scene.input_with(mut live, .Tick(now), draw_live, live_message) }
-    while updates.try_recv() is .Ok(update) { receive(mut live, update, mut sh, ms) }
+    take_updates(mut live, updates, mut sh, ms)
     leave_when_ready(mut live, ms)
     for i in 0..n {
         let event = window.events[i]
@@ -152,13 +163,12 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
         // The native scroll containers consume dy; adapt horizontal wheels too.
         if event.kind == ui.engine.EV_SCROLL && event.b == 0 { event.b = event.a }
         if !sh.route_event_with(event, mut window.scene, mut live, draw_live, live_message) { live.quit = true }
-        if live.dossier_to.is_some() || event.kind == ui.engine.EV_SCROLL { follow_dossier(mut live, mut window.scene) }
     }
     if std.os.target() is .Windows && live.focused && !live.offscreen && live.pending.len() < 64 {
         gamepad_input(mut live, Feedback.pad(), ms)
     }
     hub_follow(mut live, window.scene)
-    follow_dossier(mut live, mut window.scene)
+    if live.dossier_to.is_some() || live.scroll_details != 0.0 { follow_dossier(mut live, mut window.scene) }
     if live.scroll_details != 0.0 {
         let dy = live.scroll_details
         live.scroll_details = 0.0
@@ -187,12 +197,21 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
         if live.fetching { live.requested = .Some(id) }
     }
     looks_follow(mut live, work, now)
-    request_art(mut live, work, now)
+    submit_art(mut live, art_work, now)
+    let started = std.perf.now_ns()
+    for _ in 0..COVER_FLIGHTS {
+        let .Ok(result) = art_done.try_recv() else { break }
+        receive_art(mut live, result, mut sh, now)
+        if std.perf.now_ns() - started >= 1_500_000 { break }
+    }
+    let art_time = std.perf.now_ns() - started
+    // Refill before sleeping for the next presentation, not a whole turn later.
+    if live.art.demand.is_none() { submit_art(mut live, art_work, now) }
     hub_settle(mut live, window.scene)
     rest(mut live, mut sh, now)
     let dt = std.f32.min(0.1, (now - window.previous).to_f32() / 1_000_000_000.0)
     window.previous = now
-    present_live(mut live, mut window.scene, mut sh, now, dt, window.uploading)
+    present_live(mut live, mut window.scene, mut sh, now, dt, window.uploading + art_time)
 }
 
 // Preserve FIFO on backpressure, including an optimistic favorite or a
@@ -206,6 +225,67 @@ priv fn flush_commands(mut live: Live, work: std.sync.Channel<Work>) {
         }
     }
     live.pending.reverse()
+}
+
+priv fn receive_art(mut live: Live, result: ArtResult, mut sh: ui.Window, now: u64) needs { ui.WindowHost } {
+    match result {
+        .Cover { id, pixels } => {
+            if cover_arrived(mut live.art, id) {
+                aura_tint(mut live, id, pixels)
+                // Background Grid uploads have no visible effect on Details or List.
+                let repaint = !live.state.shows_thumbs() || live.state.chrome.page != .Library
+                    || !live.art.last_grid_keys.any({ want => want.key == id })
+                upload_cover(mut live.state, mut live.art, id, pixels, mut sh, now, repaint)
+            }
+        },
+        .Hero { id, frame, picture } => {
+            // The cursor may have moved on, or the window changed size, while this was decoding.
+            if large_arrived(mut live.art) && hero_wanted(live, id) && live.state.hero_frame() == .Some(frame) {
+                let fade = fullscreen(live) && live.state.editor.current().effects.motion
+                if fullscreen(live) && playcaddy.renderer.only_a_trace(picture, frame.0) {
+                    live.state.art.show_hero(id, frame, playcaddy.renderer.calm_art(picture), mut sh, fade)
+                } else { live.state.art.show_hero(id, frame, picture, mut sh, fade) }
+                live.state.frame.mark_dirty()
+            }
+        },
+        .Logo { id, picture } => {
+            if large_arrived(mut live.art) && hero_wanted(live, id) && live.state.hero_frame().is_some() {
+                live.state.art.show_logo(id, picture, mut sh)
+                live.state.frame.mark_dirty()
+            }
+        },
+    }
+}
+
+// A turn snapshots at most the service channel capacity. Preserve FIFO up to
+// the last critical message even when its prerequisite rows cost the deadline.
+priv fn take_updates(mut live: Live, updates: std.sync.Channel<Update>, mut sh: ui.Window, ms: u64) needs { ui.WindowHost, Feedback } {
+    let start = std.perf.now_ns()
+    let batch = std.mem.take(mut live.deferred)
+    let through: u64 = 0
+    while batch.len() < 32 && updates.try_recv() is .Ok(update) {
+        batch.push(move update)
+        if batch[batch.len() - 1] is .Navigate { .. } | .Finished(_) { through = batch.len() }
+    }
+    batch.reverse()
+    let total = batch.len()
+    while !batch.is_empty() {
+        let taken = total - batch.len()
+        if taken > 0 && taken >= through && std.perf.now_ns() - start >= 2_000_000 { break }
+        if batch[batch.len() - 1] is .Row(_) { take_rows(mut live, mut batch) }
+        else if (try batch.pop()).ok() is .Some(update) { receive(mut live, update, mut sh, ms) }
+    }
+    batch.reverse()
+    live.deferred = move batch
+}
+
+// A non-row (especially navigation or a replacement library) is an ordering barrier.
+priv fn take_rows(mut live: Live, mut batch: Vec<Update>) {
+    let rows: Vec<playcaddy.model.GameSummary> = []
+    while !batch.is_empty() && batch[batch.len() - 1] is .Row(_) {
+        if (try batch.pop()).ok() is .Some(.Row(row)) { rows.push(move row) }
+    }
+    update_rows(mut live, move rows)
 }
 
 priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) needs { ui.WindowHost, Feedback } {
@@ -245,26 +325,6 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
             }
         },
         .Overrides { mode, tokens } => apply_overrides(mut live, mode, tokens),
-        .Cover { id, pixels } => {
-            if art_arrived(mut live) {
-                aura_tint(mut live, id, pixels)
-                upload_cover(mut live.state, mut live.art, id, pixels, mut sh, now * 1_000_000)
-            }
-        },
-        .Hero { id, frame, picture } => {
-            // The cursor may have moved on, or the window changed size, while this was decoding.
-            if art_arrived(mut live) && hero_wanted(live, id) && live.state.hero_frame() == .Some(frame) {
-                if fullscreen(live) && playcaddy.renderer.only_a_trace(picture, frame.0) { live.state.art.show_hero(id, frame, playcaddy.renderer.calm_art(picture), mut sh) }
-                else { live.state.art.show_hero(id, frame, picture, mut sh) }
-                live.state.frame.mark_dirty()
-            }
-        },
-        .Logo { id, picture } => {
-            if art_arrived(mut live) && hero_wanted(live, id) {
-                live.state.art.show_logo(id, picture, mut sh)
-                live.state.frame.mark_dirty()
-            }
-        },
         .Hub(data) => hub_update(mut live, data),
         .Posters(data) => posters_update(mut live, data),
         .Drawer(data) => drawer_update(mut live, data),
@@ -351,6 +411,11 @@ priv fn follow_dossier(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Re
     }
 }
 
+// Invalidating for a toolkit-only hover would discard its paint-only path.
+priv fn invalidate_app(frame: playcaddy.renderer.FrameCoordinator, invalidate: () -> ()) {
+    if frame.should_present() { invalidate() }
+}
+
 // Same native scene, texture cache, timing and idle contract as the benchmark.
 // Live uses a composed draw callback and the shell's single preview timer.
 priv fn present_live(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>, mut sh: ui.Window,
@@ -361,13 +426,15 @@ priv fn present_live(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rend
         live.state.window_theme_dirty = false
     }
     if live.state.microtrailer.sync_gpu(mut sh) { live.state.frame.mark_dirty() }
-    follow_dossier(mut live, mut scene)
-    let _ = live.state.tick_animations(now, dt)
+    if live.state.frame.should_present() || live.state.frame.wants_timer_wake() || live.state.microtrailer.wants_timer_wake()
+        || live.state.list_offset != live.state.nav.scroll_offset_px {
+        let _ = live.state.tick_animations(now, dt)
+    }
     if !live.state.frame.should_present() && !scene.wants_frame() {
         live.state.frame.record_idle_skip()
         return
     }
-    scene.invalidate()
+    invalidate_app(live.state.frame) { scene.invalidate() }
     let kind = scene.step_host_with(live, mut sh, draw_live)
     live.state.frame.last_build_us = (std.perf.now_ns() - start) / 1000
     if kind is .Idle {
@@ -376,7 +443,10 @@ priv fn present_live(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rend
     } else {
         let _ = sh.present(mut scene, kind, live.state.frame.animating || scene.wants_frame())
         live.state.frame.record_presented((std.perf.now_ns() - start) / 1000)
-        follow_dossier(mut live, mut scene)
+        if kind is .Rebuild { .. } || scene.eph.scroll_clock != live.scroll_clock {
+            live.scroll_clock = scene.eph.scroll_clock
+            follow_dossier(mut live, mut scene)
+        }
     }
 }
 

@@ -1,0 +1,203 @@
+namespace playcaddy.gui
+
+priv fn collect_art(mut live: Live, mut work: Vec<ArtJob>, now: u64) {
+    request_art(mut live, now) { move job =>
+        work.push(move job)
+        true
+    }
+}
+
+test "pr10: mouse motion reuses demand and toolkit hover is paint only" {
+    let live = shell_fixture()?
+    let work: Vec<ArtJob> = []
+    for view in [playcaddy.renderer.LibraryView.Details, .List] {
+        dispatch_click(mut live, .View(view), 1)
+        let invalidated = false
+        live.state.frame.record_presented(1000)
+        collect_art(mut live, mut work, 10)
+        let turn = live.art.turn
+        mouse(mut live, ui.engine.EV_MOVE, 25, 30)
+        collect_art(mut live, mut work, 20)
+        assert live.art.turn == turn && !live.state.frame.should_present()
+        invalidate_app(live.state.frame) { invalidated = true }
+        assert !invalidated
+        live.state.frame.mark_dirty()
+        invalidate_app(live.state.frame) { invalidated = true }
+        assert invalidated
+    }
+}
+
+priv fn resident(mut live: Live, want: ArtWant) {
+    live.state.cover_textures.insert(want.key, ui.ImageId { raw: (live.state.cover_textures.len() + 1).to_u32() })
+    live.art.last_used.insert(want.key, 1)
+}
+
+test "pr10: the last grid survives Details and List rest without a cold decode" {
+    let live = bootstrap(art_fixture()?, .EnUs, playcaddy.locales.LocaleCatalog.parse("", "")?)?
+    navigate(mut live, .Desktop, .Some(1), false, 0)
+    dispatch_click(mut live, .View(.Grid), 1)
+    let work: Vec<ArtJob> = []
+    let wants: Vec<ArtWant> = []
+    let _ = desktop_art(mut live, mut wants, 1)
+    let visible = live.art.last_grid_keys.clone()
+    assert visible.len() > 40
+    for want in wants { resident(mut live, want) }
+    let now = 2u64
+    for view in [playcaddy.renderer.LibraryView.Details, .List] {
+        dispatch_click(mut live, .View(view), 2)
+        let rows: Vec<ArtWant> = []
+        let _ = desktop_art(mut live, mut rows, now)
+        for want in rows { resident(mut live, want) }
+        if live.state.hero_frame() is .Some((w, h)) {
+            live.state.art = playcaddy.renderer.SceneArt { hero_game: 1, logo_game: 1, frame_w: w, frame_h: h, hero_bytes: 8 * 1024 * 1024 }
+        }
+        collect_art(mut live, mut work, now)
+        now += REST_NS + 1
+        collect_art(mut live, mut work, now)
+        assert rest_due(mut live.art, false, now)
+        while oldest_cover(live.art, live.art.turn) is .Some(key) {
+            let _ = live.art.last_used.remove(key)
+            let _ = live.state.cover_textures.remove(key)
+        }
+        assert art_bytes(live.state) <= ART_BYTES
+        for want in visible { assert live.state.cover_textures.contains(want.key) }
+        now += 1
+    }
+    dispatch_click(mut live, .View(.Grid), 3)
+    collect_art(mut live, mut work, now)
+    assert live.art.last_grid_keys.len() == visible.len()
+    for want in live.art.last_grid_keys {
+        assert live.state.cover_textures.contains(want.key) && !live.art.in_flight.contains(want.key)
+    }
+}
+
+test "pr10: idle Details prewarms only after foreground art settles" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .View(.Details), 1)
+    let work: Vec<ArtJob> = []
+    let .Some((w, h)) = live.state.hero_frame() else { fail NotFound {} }
+    live.state.art = playcaddy.renderer.SceneArt { hero_game: 3, logo_game: 3, frame_w: w, frame_h: h }
+    let rows: Vec<ArtWant> = []
+    let _ = desktop_art(mut live, mut rows, 1)
+    for want in rows { resident(mut live, want) }
+    collect_art(mut live, mut work, 1)
+    collect_art(mut live, mut work, WARM_NS)
+    assert work.is_empty()
+    collect_art(mut live, mut work, WARM_NS + 1)
+    assert live.art.last_grid_keys.len() == 4 && work.get_view(0) is .Some(.Cover { .. })
+}
+
+test "pr10: interaction defers rest and heap return but not hard budget pressure" {
+    let live = shell_fixture()?
+    let now = REST_NS + 1
+    live.art.rested = false
+    mouse(mut live, ui.engine.EV_MOVE, 10, 10)
+    let _ = window_input(mut live, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, a: 13 * 16, b: 160, mods: 0, t_ns: now }, now)
+    assert live.art.last_interaction_ns == now
+    assert !may_release(live.art, now) && !rest_due(mut live.art, false, now)
+    let _ = window_input(mut live, ui.engine.HostEvent { kind: ui.engine.EV_KEY, a: 0, b: 0, mods: 0, t_ns: now + 5 }, now + 5)
+    assert !rest_due(mut live.art, false, now + INTERACTION_NS)
+    assert rest_due(mut live.art, false, now + INTERACTION_NS + 5)
+    live.state.art.hero_bytes = ART_BYTES
+    resident(mut live, ArtWant { key: 900, path: "900.png" })
+    let work: Vec<ArtJob> = []
+    collect_art(mut live, mut work, now + 6)
+    assert may_release(live.art, now + 6) && oldest_cover(live.art, live.art.turn) == .Some(900)
+    assert !rest_due(mut live.art, false, now + 6)
+}
+
+test "pr10: four unique cover slots retire independently and reject stale results" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .View(.Grid), 1)
+    let work: Vec<ArtJob> = []
+    collect_art(mut live, mut work, 1)
+    collect_art(mut live, mut work, 2)
+    let keys: Set<i64> = []
+    while (try work.pop()).ok() is .Some(job) {
+        let .Cover { id, .. } = job else { fail NotFound {} }
+        assert keys.insert(id)
+    }
+    assert keys.len() == COVER_FLIGHTS && flight_count(live.art) == COVER_FLIGHTS
+    let key = playcaddy.renderer.art_key(playcaddy.renderer.poster_art(live.state.nav.layout), 3)
+    assert keys.contains(key)
+    picture_changed(mut live, 3, "cover", "new.png")
+    assert !cover_arrived(mut live.art, key) && flight_count(live.art) == COVER_FLIGHTS - 1
+    collect_art(mut live, mut work, 3)
+    assert work.get_view(0) is .Some(.Cover { id, path }) && id == key && path == "new.png"
+    assert cover_arrived(mut live.art, key) && !cover_arrived(mut live.art, key)
+    dispatch_click(mut live, .Go(.Hub), 1)
+    collect_art(mut live, mut work, 4)
+    for id in keys.items_view() { assert !cover_arrived(mut live.art, id) }
+}
+
+test "pr10: thumbnail appears immediately then yields to the requested poster size" {
+    let s = art_fixture()?
+    let sol = s.nav.layout
+    let thumb = ui.ImageId { raw: 1 }
+    let sharp = ui.ImageId { raw: 2 }
+    s.cover_textures.insert(playcaddy.renderer.thumb_key(1), thumb)
+    assert playcaddy.renderer.poster_picture(s, sol, 1) == .Some(thumb)
+    s.cover_textures.insert(playcaddy.renderer.art_key(playcaddy.renderer.poster_art(sol), 1), sharp)
+    assert playcaddy.renderer.poster_picture(s, sol, 1) == .Some(sharp)
+}
+
+test "pr10: consecutive rows yield one revision and recount before the navigation barrier" {
+    let live = shell_fixture()?
+    let revision = live.art.revision
+    let batch: Vec<Update> = [.Navigate { mode: .Desktop, id: .Some(1), details: false }]
+    for id in [1i64, 2, 3] {
+        let row = live.rows.get(id)?
+        row.is_favorite = true
+        batch.push(.Row(move row))
+    }
+    take_rows(mut live, mut batch)
+    assert batch.len() == 1 && batch[0] is .Navigate { .. }
+    assert live.art.revision == revision + 1 && live.state.chrome.presets[2].count == 3
+    assert live.state.games.all({ game => game.is_favorite == (game.id != 4) })
+}
+
+test "pr10: foreground logo and hero proceed without stalling when no cover is evictable" {
+    let live = shell_fixture()?
+    navigate(mut live, .Fullscreen, .Some(1), false, 0)
+    live.state.game_logos.insert(1, "logo1.png")
+    live.state.game_backdrops.insert(1, "hero1.jpg")
+    // Fill Fullscreen art budget with active hero + past fade and zero evictable covers.
+    let mb: u64 = 1024 * 1024
+    live.state.art.hero_bytes = 8 * mb
+    live.state.art.past_bytes = 8 * mb
+    live.art.selection = .Some(1)
+    live.art.selected_at = 0
+    let jobs: Vec<ArtJob> = []
+    request_art(mut live, SETTLE_NS + 1) { move job =>
+        jobs.push(move job)
+        true
+    }
+    assert jobs.len() == 1 && jobs[0] is .Logo { id: 1, .. }
+}
+
+test "pr10: foreground hero reservation bypasses interaction gate when opening Details on a full cache" {
+    let live = shell_fixture()?
+    navigate(mut live, .Desktop, .Some(1), false, 0)
+    choose_view(mut live, .Details)
+    project(mut live)
+    live.state.game_logos.insert(1, "logo1.png")
+    let sheet_key = playcaddy.renderer.art_key(.Sheet, 100)
+    // Fill Desktop 32 MiB budget with old offscreen Sheet covers from Grid.
+    for i in 0..151 {
+        let key = sheet_key + i.to_i64()
+        live.state.cover_textures.insert(key, ui.ImageId { raw: (i + 1).to_u32() })
+        live.art.last_used.insert(key, 1)
+    }
+    live.art.turn = 10
+    live.art.selection = .Some(1)
+    live.art.selected_at = 0
+    let now = SETTLE_NS + 100
+    live.art.last_interaction_ns = now
+    let jobs: Vec<ArtJob> = []
+    request_art(mut live, now) { move job =>
+        jobs.push(move job)
+        true
+    }
+    assert jobs.is_empty() && live.art.reserve > 0 && live.art.reserve_foreground
+    assert may_release(live.art, now)
+}

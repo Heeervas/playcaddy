@@ -83,13 +83,38 @@ pub fn Chrome.game_facts(c: Chrome, g: playcaddy.model.GameSummary, d: Details) 
     cells
 }
 
+// Memo keys describe the rendered text, not just the game id: scores, settings,
+// late metadata and overrides can all change without changing the selection.
+priv fn ink_bits(ink: playcaddy.theme_engine.Ink) -> u32 {
+    (ink.r.to_u32() << 24) | (ink.g.to_u32() << 16) | (ink.b.to_u32() << 8) | ink.a.to_u32()
+}
+
+@derive(Copy, Eq, Hash)
+priv struct TextStamp {
+    width: u32, size: u32, line: u32, text: u32, muted: u32, border: u32,
+    surface: u32, raised: u32, accent: u32, variant: bool,
+}
+
+priv fn text_stamp(t: playcaddy.theme_engine.ResolvedTheme, width: f32, variant: bool) -> u64 {
+    let p = t.palette
+    TextStamp { width: width.to_bits(), size: t.fonts.size.to_bits(), line: t.fonts.line.to_bits(),
+        text: ink_bits(p.text), muted: ink_bits(p.text_muted), border: ink_bits(p.border),
+        surface: ink_bits(p.surface), raised: ink_bits(p.surface_raised), accent: ink_bits(p.accent), variant }.hash()
+}
+
+priv fn stamp_part(stamp: u64, part: u64) -> u64 { stamp.wrapping_mul(1_099_511_628_211) ^ part }
+
 priv fn ribbon(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
     let cells = s.chrome.game_facts(g, d)
     if cells.is_empty() { return }
+    let stamp = text_stamp(t, width, d.game_id != 0)
+    for (label, value) in cells { stamp = stamp_part(stamp_part(stamp, label.hash()), value.hash()) }
+    let .Some(group) = v.begin_memo("stats", stamp) else { return }
     let bg = v.style(ui.Style { bg: .Some(ink_to_ui_color(t.palette.surface_raised)) })
     v.col("ribbon", ui.Box { pad: ui.Insets.xy(GUTTER, 12.0), style: bg }) { v =>
         figure_rows(t, look, cells, width - 2.0 * GUTTER, d.game_id != 0, mut v)
     }
+    v.end_memo(move group)
 }
 
 /// Equal slots align the figures. Balance a wrapped ribbon (three plus three,
@@ -369,6 +394,12 @@ priv fn prose_page(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Detai
 }
 
 priv fn prose_blocks(t: playcaddy.theme_engine.ResolvedTheme, look: Look, blocks: Vec<Prose>, width: f32, opening: bool, mut v: ui.View<RendererMsg>) {
+    let stamp = text_stamp(t, width, opening)
+    for block in blocks {
+        let kind: u64 = match block.kind { .Heading => 1, .Body => 2, .Bullet => 3 }
+        stamp = stamp_part(stamp_part(stamp, kind), block.text.hash())
+    }
+    let .Some(group) = v.begin_memo("paragraphs", stamp) else { return }
     let p = t.palette
     let ink = ink_to_ui_color(p.text)
     let body = type_font(t, 1.04, ui.FACE_USER)
@@ -389,6 +420,7 @@ priv fn prose_blocks(t: playcaddy.theme_engine.ResolvedTheme, look: Look, blocks
             },
         }
     }
+    v.end_memo(move group)
 }
 
 /// Cuts long text after the last sentence that fits, so an excerpt never stops mid-thought.
@@ -499,26 +531,25 @@ priv fn activity_chart(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.Re
     let accent = t.palette.accent
     let round = std.f32.min(4.0, bar * 0.4)
     let radii: Option<ui.CornerRadii> = .Some(ui.CornerRadii { tl: round, tr: round, br: 0.0, bl: 0.0 })
-    let solid = v.style(ui.Style { radii, bg: .Some(tone(t.palette.surface, ink_to_ui_color(accent), 0.82)) })
-    let lit = v.style(ui.Style { radii, bg: .Some(ink_to_ui_color(accent)) })
+    let solid = v.style(ui.Style { radii, bg: .Some(tone(t.palette.surface, ink_to_ui_color(accent), 0.82)),
+        inherit_hover: true, hover_bg: .Some(ink_to_ui_color(accent)) })
     let band = v.style(ui.Style { hover_bg: .Some(look.hover) })
-    let at = v.scope_id().child("plot").child("bars")
     let caption = "${duration(total)} en ${d.days.len()} ${if d.days.len() == 1 { "día" } else { "días" }}"
-    for i in 0..n {
-        if v.hover_within(at.child("span-$i")) { caption = "${d.activity[i].label}:  ${duration(d.activity[i].seconds)}" }
-    }
     v.text("caption", caption, look.body)
     v.spacer("air", .Fill, .Fixed(12.0))
     v.row("plot", ui.Box { h: .Fixed(height), gap: 10.0 }) { v =>
         v.row("bars", ui.Box { w: .Fixed(plot), h: .Fill }) { v =>
             for i in 0..n {
-                let over = v.hover_within(at.child("span-$i"))
                 let seconds = d.activity[i].seconds
-                v.col("span-$i", ui.Box { w: .Fixed(slot), h: .Fill, justify: .End, align: .Center, style: band }) { v =>
+                v.stack("span-$i", ui.Box { w: .Fixed(slot), h: .Fill, style: band }) { v =>
                     // Only something that takes a click feels the pointer. This click does nothing.
                     v.on_click(.Hub(.Rest))
-                    v.describe_label("${d.activity[i].label}: ${duration(seconds)}")
-                    if seconds > 0 { v.rect("bar", ui.Box { w: .Fixed(bar), h: .Fixed(std.f32.max(3.0, seconds.to_f32() / most.to_f32() * height)), style: if over { lit } else { solid } }) }
+                    let label = "${d.activity[i].label}: ${duration(seconds)}"
+                    v.describe_label(label)
+                    v.col("column", ui.Box { h: .Fill, justify: .End, align: .Center }) { v =>
+                        if seconds > 0 { v.rect("bar", ui.Box { w: .Fixed(bar), h: .Fixed(std.f32.max(3.0, seconds.to_f32() / most.to_f32() * height)), style: solid }) }
+                    }
+                    hint(mut v, t, label, slot, true, i >= n / 2)
                 }
             }
         }
