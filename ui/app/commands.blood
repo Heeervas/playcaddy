@@ -26,7 +26,6 @@ priv struct Live {
     last_click: Option<(i64, u64)> = .None,
     pad: playcaddy.navigation.GamepadMapper = playcaddy.navigation.GamepadMapper.new(),
     wait_neutral: bool = true,
-    loading: bool = false,
     focused: bool = true,
     /// Capture runs never play sound, read a controller, launch or write.
     offscreen: bool = false,
@@ -36,6 +35,8 @@ priv struct Live {
     drawer: DrawerState = DrawerState {},
     message: str = "",
     pending: Vec<Work> = [],
+    deferred: Vec<Update> = [],
+    scroll_clock: u64 = 0,
     hub: HubStore = HubStore {},
     /// Fullscreen: when to ask for the time again, and when the previous art may go.
     clock_due: u64 = 0,
@@ -167,6 +168,7 @@ priv fn navigate(mut live: Live, mode: playcaddy.model.ThemeMode, target: Option
 }
 
 priv fn project(mut live: Live) {
+    live.art.demand = .None
     let view = if fullscreen(live) { playcaddy.renderer.LibraryView.Details } else { live.state.chrome.view }
     live.state.chrome.fields = shown_fields(live.settings.saved().visible_fields, view)
     sync_workspace(mut live)
@@ -179,6 +181,7 @@ priv fn project(mut live: Live) {
         current.set_items([id])
     }
     if current.item_ids != live.state.nav.item_ids {
+        live.art.revision += 1
         live.state.games.clear()
         for id in current.item_ids {
             if live.rows.get_view(id) is .Some(row) { live.state.games.push(row.to_owned()) }
@@ -202,17 +205,37 @@ priv fn project(mut live: Live) {
 }
 
 priv fn update_row(mut live: Live, raw: playcaddy.model.GameSummary) {
-    let row = raw.clone()
-    playcaddy.renderer.clean_summary(mut row)
-    live.rows.insert(row.id, row.clone())
-    let game = rated_game(live, row)
-    let _ = live.desktop.update_game(move game)
-    looks_old(mut live, [row.id], [])
-    live.full.upsert_game(console_game(row, live.state))
-    for item in mut live.state.games {
-        if item.id == row.id { item = row.clone() }
+    update_rows(mut live, [raw.clone()])
+}
+
+// One pass through the visible projection, one reindex per active shell, one recount.
+priv fn update_rows(mut live: Live, move rows: Vec<playcaddy.model.GameSummary>) {
+    if rows.is_empty() { return }
+    let changed: Set<i64> = []
+    let desktop: Vec<playcaddy.desktop.DesktopGame> = []
+    let strip: Vec<playcaddy.fullscreen.FullscreenGame> = []
+    for row in move rows {
+        playcaddy.renderer.clean_summary(mut row)
+        let id = row.id
+        let _ = changed.insert(id)
+        if live.state.nav.selected_id == .Some(id) { live.requested = .None }
+        if live.rows.get_view(id) is .Some(old) && old.cover_path != row.cover_path {
+            invalidate_picture(mut live, id, false)
+            for want in mut live.art.last_grid_keys {
+                if want.key == id || want.key == playcaddy.renderer.art_key(.Sheet, id) { want.path = row.cover_path.clone() }
+            }
+        }
+        desktop.push(rated_game(live, row))
+        if live.art.strip_loaded || fullscreen(live) { strip.push(console_game(row, live.state)) }
+        live.rows.insert(id, move row)
     }
-    if live.state.nav.selected_id == .Some(row.id) { live.requested = .None }
+    let _ = live.desktop.update_games(move desktop)
+    if !strip.is_empty() { live.full.upsert_games(move strip) }
+    for item in mut live.state.games {
+        if changed.contains(item.id) && live.rows.get_view(item.id) is .Some(row) { item = row.to_owned() }
+    }
+    looks_old(mut live, changed.items(), [])
+    live.art.revision += 1
     count_presets(mut live)
     project(mut live)
 }
@@ -222,6 +245,7 @@ priv fn replace_library(mut live: Live, rows: Vec<playcaddy.model.GameSummary>) 
     let games: Vec<playcaddy.desktop.DesktopGame> = []
     let keep_strip = fullscreen(live) || live.full.mode_active
     let strip: Vec<playcaddy.fullscreen.FullscreenGame> = []
+    live.art.last_grid_keys.clear()
     let before = std.mem.take(mut live.rows)
     let changed: Vec<i64> = []
     for raw in rows {
@@ -229,7 +253,10 @@ priv fn replace_library(mut live: Live, rows: Vec<playcaddy.model.GameSummary>) 
         playcaddy.renderer.clean_summary(mut row)
         games.push(rated_game(live, row))
         if keep_strip { strip.push(console_game(row, live.state)) }
-        if before.get_view(row.id) is .Some(old) && old != row { changed.push(row.id) }
+        if before.get_view(row.id) is .Some(old) && old != row {
+            changed.push(row.id)
+            if old.cover_path != row.cover_path { invalidate_picture(mut live, row.id, false) }
+        }
         live.rows.insert(row.id, row)
     }
     live.desktop.set_library(playcaddy.desktop.DesktopLibrary.new(move games, [], [recent_preset()]))

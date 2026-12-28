@@ -6,6 +6,41 @@ priv fn release_art(mut sh: ui.Window, mut state: playcaddy.renderer.RendererSta
     state.microtrailer.release_gpu(mut sh)
 }
 
+// Only decoded pixels cross back. Workers never touch the DB, plugins or GPU.
+priv enum ArtJob {
+    Cover { id: i64, path: str },
+    Hero { id: i64, path: str, soft: bool, w: u32, h: u32, limit: u64 },
+    Logo { id: i64, path: str },
+}
+
+priv enum ArtResult {
+    Cover { id: i64, pixels: Vec<u8> },
+    Hero { id: i64, frame: (u32, u32), picture: playcaddy.renderer.Picture },
+    Logo { id: i64, picture: playcaddy.renderer.Picture },
+}
+
+priv fn serve_art(jobs: std.sync.Channel<ArtJob>, done: std.sync.Channel<ArtResult>) needs { std.sys.Fs } {
+    while (try jobs.recv()).ok() is .Some(job) {
+        let result: ArtResult = match job {
+            .Cover { id, path } => {
+                let (w, h) = playcaddy.renderer.texture_size(id)
+                let pixels = if playcaddy.renderer.is_light_key(id) { decode_light(path, w, h) ?? [] } else if playcaddy.renderer.is_logo_key(id) { decode_padded(path, w, h) ?? [] } else { playcaddy.renderer.art_light(id, decode_sized(path, w, h) ?? []) }
+                .Cover { id, pixels }
+            },
+            .Hero { id, path, soft, w, h, limit } => {
+                let (tw, th) = hero_size(w, h, limit)
+                let picture = decode_hero(path, soft, tw, th) ?? playcaddy.renderer.Picture { w, h, rgba: [] }
+                .Hero { id, frame: (w, h), picture }
+            },
+            .Logo { id, path } => {
+                let picture = decode_logo(path) ?? playcaddy.renderer.Picture { w: 0, h: 0, rgba: [] }
+                .Logo { id, picture }
+            },
+        }
+        if !done.send(move result).is_ok() { break }
+    }
+}
+
 priv fn readable(path: str) -> bool needs { std.sys.Fs } {
     let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
     info.kind == .File && info.len <= 32 * 1024 * 1024
@@ -16,14 +51,35 @@ priv const COVER_LIMIT: u64 = 232
 priv const ART_BYTES: u64 = 32 * 1024 * 1024
 priv const SETTLE_NS: u64 = 120_000_000
 /// Quiet time before the app gives back what no screen is showing.
-priv const REST_NS: u64 = 1_000_000_000
+priv const REST_NS: u64 = 8_000_000_000
+priv const INTERACTION_NS: u64 = 3_000_000_000
+priv const WARM_NS: u64 = 1_000_000_000
+priv const COVER_FLIGHTS: u64 = 4
 // Letting one go waits for the graphics card (0.2 ms), so a rest is spread over many turns.
 priv const REST_STEP: u64 = 4
 
 /// One picture a screen is about to draw. Its key fixes the decode size.
 priv struct ArtWant { key: i64, path: str }
 
+@derive(Eq)
+priv struct ArtDemand {
+    page: playcaddy.renderer.Page, view: playcaddy.renderer.LibraryView, full: bool,
+    range: (u64, u64), selected: Option<i64>, cols: u64, rows: u64, width: f32,
+    games: u64, revision: u64, overlay: bool, resident: u64, flights: u64,
+    settled: bool, ahead: bool, warm: bool, scene_bytes: u64,
+}
+
 priv struct ArtState {
+    revision: u64 = 0,
+    demand: Option<ArtDemand> = .None,
+    last_grid_keys: Vec<ArtWant> = [],
+    last_interaction_ns: u64 = 0,
+    in_flight: Set<i64> = [],
+    outdated: Set<i64> = [],
+    wanted: Set<i64> = [],
+    large_game: Option<i64> = .None,
+    large_stale: bool = false,
+    over_budget: bool = false,
     /// Whether the Fullscreen strip owns its per-game artwork paths.
     strip_loaded: bool = false,
     /// Which part of the list was visible when prefetching last made sense.
@@ -31,13 +87,10 @@ priv struct ArtState {
     /// Make space in bounded steps before a large upload, not all in its frame.
     reserve: u64 = 0,
     last_used: Map<i64, u64> = [],
-    missing: Set<i64> = [],
     /// When the working set was last marked used; nothing marked then may be evicted.
     turn: u64 = 0,
     selection: Option<i64> = .None,
     selected_at: u64 = 0,
-    /// A picture was replaced while one was on its way: that one is asked for again.
-    outdated: bool = false,
     loaded_at: u64 = 0,
     /// Nothing was loaded since the last rest.
     rested: bool = true,
@@ -62,14 +115,15 @@ priv fn library_art(state: playcaddy.renderer.RendererState, mut wants: Vec<ArtW
 /// beyond the admission cutoff (e.g. the old size while zooming).
 priv fn next_want(state: playcaddy.renderer.RendererState, mut art: ArtState, wants: Vec<ArtWant>, now: u64, visible: u64 = 0) -> Option<u64> {
     let first: Option<u64> = .None
-    let room = art_budget(state).saturating_sub(state.art.texture_bytes())
+    let room = art_budget(state).saturating_sub(state.art.texture_bytes() + art.reserve)
     let count: u64 = 0
     art.turn = now
+    art.wanted.clear()
     for i in 0..wants.len() {
         let key = wants[i].key
         let held = state.cover_textures.contains(key)
-        if held && art.last_used.lookup(key) == .Some(now) { continue }
-        if !held && (wants[i].path.is_empty() || art.missing.contains(key)) { continue }
+        if art.wanted.contains(key) { continue }
+        if !held && (wants[i].path.is_empty() || state.missing_art.contains(key)) { continue }
         let bytes = texture_bytes(key)
         if bytes > room || count == COVER_LIMIT {
             for j in i..std.num.max(i, visible) {
@@ -78,9 +132,10 @@ priv fn next_want(state: playcaddy.renderer.RendererState, mut art: ArtState, wa
             }
             break
         }
+        let _ = art.wanted.insert(key)
         room -= bytes
         count += 1
-        if held { art.last_used.insert(key, now) } else if first.is_none() { first = .Some(i) }
+        if held { art.last_used.insert(key, now) } else if first.is_none() && !art.in_flight.contains(key) { first = .Some(i) }
     }
     first
 }
@@ -104,7 +159,7 @@ priv fn oldest_cover(art: ArtState, now: u64) -> Option<i64> {
 
 priv fn load_cover(mut state: playcaddy.renderer.RendererState, mut sh: ui.Window, mut art: ArtState, want: ArtWant, now: u64)
     needs { ui.WindowHost, std.sys.Fs } {
-    if want.path.is_empty() || state.cover_textures.contains(want.key) || art.missing.contains(want.key) { return }
+    if want.path.is_empty() || state.cover_textures.contains(want.key) || state.missing_art.contains(want.key) { return }
     let (w, h) = playcaddy.renderer.texture_size(want.key)
     let pixels = decode_sized(want.path, w, h) ?? []
     upload_cover(mut state, mut art, want.key, pixels, mut sh, now)
@@ -140,12 +195,27 @@ priv fn has_room(state: playcaddy.renderer.RendererState, art: ArtState, key: i6
     state.cover_textures.len() < COVER_LIMIT && bytes <= art_budget(state)
 }
 
-/// The picture on its way is here. False when it may be of a file that has been replaced since.
-priv fn art_arrived(mut live: Live) -> bool {
-    let good = !live.art.outdated
-    live.loading = false
-    live.art.outdated = false
-    good
+priv fn flight_count(art: ArtState) -> u64 {
+    art.in_flight.len() + (if art.large_game.is_some() { 1 } else { 0 })
+}
+
+priv fn art_busy(art: ArtState) -> bool { flight_count(art) != 0 }
+
+// Keep invalidated jobs charged until their own reply, even for same-path replacements.
+priv fn cover_arrived(mut art: ArtState, key: i64) -> bool {
+    art.demand = .None
+    let pending = art.in_flight.remove(key)
+    let stale = art.outdated.remove(key)
+    pending && !stale && art.wanted.contains(key)
+}
+
+priv fn large_arrived(mut art: ArtState) -> bool {
+    art.demand = .None
+    let valid = art.large_game.is_some() && !art.large_stale
+    art.large_game = .None
+    art.reserve = 0
+    art.large_stale = false
+    valid
 }
 
 priv fn hero_wanted(live: Live, id: i64) -> bool {
@@ -177,6 +247,10 @@ priv fn desktop_art(mut live: Live, mut wants: Vec<ArtWant>, now: u64) -> u64 {
     let (first, end) = playcaddy.renderer.posters_window(sol, count, live.state.list_offset)
     let cols = std.num.max(1, sol.cols)
     let ahead = prefetch(mut live.art, (first * cols, end * cols), now)
+    if live.state.chrome.view == .Grid {
+        live.art.last_grid_keys.clear()
+        push_covers(live.state, playcaddy.renderer.poster_art(sol), first * cols, end * cols, mut live.art.last_grid_keys)
+    }
     posters_art(live, mut wants)
     // posters_art appends just the next and preceding row after all visible
     // keys, including the inspector and old-size covers still being drawn.
@@ -190,55 +264,107 @@ priv fn desktop_art(mut live: Live, mut wants: Vec<ArtWant>, now: u64) -> u64 {
     wants.len()
 }
 
-// One outstanding image per window; no filesystem capability on the live path.
-priv fn request_art(mut live: Live, work: std.sync.Channel<Work>, now: u64) {
-    let wants: Vec<ArtWant> = []
-    let lounge = !fullscreen(live) && live.state.chrome.page == .Hub
-    if !fullscreen(live) { facets_ask(mut live, now / 1_000_000) }
-    // The open panel's few pictures come first: a wall of covers can fill all the room there is.
-    if live.desktop.overlay.is_some() { drawer_art(live, mut wants) }
-    let visible = if fullscreen(live) {
-        aura_art(live, mut wants)
-        wants.len()
-    } else if lounge {
-        hub_art(live, mut wants)
-        wants.len()
-    } else { desktop_art(mut live, mut wants, now) }
-    // Even while a picture is on its way: what is on screen now is what must not be evicted.
-    let next = next_want(live.state, mut live.art, wants, now, visible)
-    if live.loading { return }
-    live.art.reserve = 0
+// Compare actual row boundaries, not a pixel bucket that could miss a partially visible row.
+priv fn art_demand(live: Live, now: u64) -> ArtDemand {
+    let s = live.state
+    let sol = s.nav.layout
+    let range = if s.chrome.page == .Hub { playcaddy.renderer.list_shown(s) }
+        else if s.chrome.view == .Details || fullscreen(live) {
+            let shown = s.nav.visible_range(1)
+            (shown.start_index, shown.end_index)
+        } else { playcaddy.renderer.posters_window(sol, s.games.len(), s.list_offset) }
+    ArtDemand { page: s.chrome.page, view: s.chrome.view, full: fullscreen(live), range,
+        selected: s.nav.selected_id, cols: sol.cols, rows: sol.rows, width: sol.card_width,
+        games: s.games.len(), revision: live.art.revision, overlay: live.desktop.overlay.is_some(),
+        resident: s.cover_textures.len(), flights: flight_count(live.art), scene_bytes: s.art.texture_bytes(),
+        settled: now - live.art.selected_at >= SETTLE_NS, ahead: now - live.art.loaded_at < REST_NS,
+        warm: now - std.num.max(live.art.last_interaction_ns, live.art.selected_at) >= WARM_NS }
+}
+
+priv fn submit_art(mut live: Live, work: std.sync.Channel<ArtJob>, now: u64) {
+    request_art(mut live, now) { move job => work.try_send(move job).is_ok() }
+}
+
+priv fn request_art(mut live: Live, now: u64, send: (move ArtJob) -> bool) {
+    if !fullscreen(live) { facets_ask(mut live, now / MILLISECOND) }
     if live.art.selection != live.state.nav.selected_id {
         live.art.selection = live.state.nav.selected_id
         live.art.selected_at = now
     }
-    let settled = now - live.art.selected_at >= SETTLE_NS
-    // Art for the open game comes before the list's thumbnails, once the cursor rests.
-    if settled && live.state.hero_frame().is_some() && live.state.hero_subject() is .Some((id, cover)) && request_hero(mut live, id, cover, wants, work) { return }
-    if next is .Some(i) && has_room(live.state, live.art, wants[i].key) {
-        if reserving(mut live, texture_bytes(wants[i].key)) { return }
-        live.loading = work.try_send(.Cover { id: wants[i].key, path: wants[i].path.clone() }).is_ok()
+    let demand = art_demand(live, now)
+    let library = !demand.full && demand.page == .Library
+    // Hub shelves, draft pictures and Fullscreen layers have their own changing projections.
+    let projected = (library && !demand.overlay) || !live.state.frame.dirty
+    if projected && live.art.demand is .Some(previous) && previous == demand { return }
+    live.art.demand = .Some(demand.clone())
+    defer {
+        if live.art.demand.is_some() { live.art.demand = .Some(art_demand(live, now)) }
+    }
+    live.art.over_budget = art_bytes(live.state) > art_budget(live.state)
+    if live.art.large_game.is_none() { live.art.reserve = 0 }
+    let wants: Vec<ArtWant> = []
+    if demand.overlay { drawer_art(live, mut wants) }
+    let visible = if demand.full {
+        aura_art(live, mut wants)
+        wants.len()
+    } else if !library {
+        hub_art(live, mut wants)
+        wants.len()
+    } else { desktop_art(mut live, mut wants, now) }
+    // Reserve the foreground before deciding how many warm covers can stay pinned.
+    let large = live.art.large_game.is_some()
+    if !large && demand.settled && live.state.hero_frame().is_some() && live.state.hero_subject() is .Some((id, cover)) {
+        large = request_hero(mut live, id, cover, wants, send)
+    }
+    let foreground = wants.len()
+    if library && demand.view != .Grid { wants.append_cloned(live.art.last_grid_keys) }
+    let next = next_want(live.state, mut live.art, wants, now, visible)
+    if large { return }
+    if library && demand.view == .Details && !demand.overlay && demand.warm && next.is_none()
+        && !art_busy(live.art) && live.art.last_grid_keys.is_empty() && !live.state.games.is_empty() {
+        first_grid(mut live)
+        wants.append_cloned(live.art.last_grid_keys)
+        next = next_want(live.state, mut live.art, wants, now, visible)
+    }
+    let .Some(start) = next else { return }
+    for i in start..wants.len() {
+        if live.art.in_flight.len() >= COVER_FLIGHTS { break }
+        let key = wants[i].key
+        if !live.art.wanted.contains(key) || live.state.cover_textures.contains(key) || live.art.in_flight.contains(key) { continue }
+        if i >= foreground && (!demand.warm || !library) { break }
+        if !has_room(live.state, live.art, key) { break }
+        // Visible covers can replace an offscreen victim during the bounded upload.
+        // Prefetch must never force a synchronous retirement during interaction.
+        if i >= visible && reserving(mut live, texture_bytes(key)) { break }
+        if !send(.Cover { id: key, path: wants[i].path.clone() }) {
+            live.art.demand = .None
+            break
+        }
+        let _ = live.art.in_flight.insert(key)
     }
 }
 
 // Wait for offscreen victims to be retired in rest(), instead of blocking the
 // upload frame on dozens of GPU releases after a mode or picture-size change.
 priv fn reserving(mut live: Live, extra: u64) -> bool {
-    if art_bytes(live.state) + extra <= art_budget(live.state) || oldest_cover(live.art, live.art.turn).is_none() { return false }
+    if art_bytes(live.state) + extra <= art_budget(live.state) { return false }
     live.art.reserve = extra
     live.art.rested = false
     true
 }
 
 // True when requesting or making room. Record missing logos only once.
-priv fn request_hero(mut live: Live, id: i64, cover: str, wants: [ArtWant], work: std.sync.Channel<Work>) -> bool {
+priv fn request_hero(mut live: Live, id: i64, cover: str, wants: [ArtWant], send: (move ArtJob) -> bool) -> bool {
     let .Some((w, h)) = live.state.hero_frame() else { return false }
     let art = live.state.art
     if art.logo_game != id {
         let path = live.state.game_logos.lookup(id) ?? ""
         let bytes = playcaddy.renderer.LOGO_MAX_W.to_u64() * playcaddy.renderer.LOGO_MAX_H.to_u64() * 4
-        if !path.is_empty() && reserving(mut live, bytes.saturating_sub(art.logo_bytes)) { return true }
-        live.loading = work.try_send(.Logo { id, path }).is_ok()
+        let extra = if path.is_empty() { 0u64 } else { bytes.saturating_sub(art.logo_bytes) }
+        if reserving(mut live, extra) { return true }
+        live.art.reserve = extra
+        if send(.Logo { id, path }) { live.art.large_game = .Some(id) }
+        else { live.art.demand = .None }
         return true
     }
     if art.hero_game == id && art.frame_w == w && art.frame_h == h { return false }
@@ -249,21 +375,26 @@ priv fn request_hero(mut live: Live, id: i64, cover: str, wants: [ArtWant], work
     let room = art_budget(live.state).saturating_sub(art.logo_bytes + 96 * 54 * 4)
     let seen: Set<i64> = []
     for want in wants {
-        if !want.path.is_empty() && !live.art.missing.contains(want.key) && seen.insert(want.key) {
+        if !want.path.is_empty() && !live.state.missing_art.contains(want.key) && seen.insert(want.key) {
             room = room.saturating_sub(texture_bytes(want.key))
         }
     }
     let fade = fullscreen(live) && live.state.editor.current().effects.motion
     let limit = if fade { room / 2 } else { room }
     let (tw, th) = hero_size(w, h, limit)
-    let incoming = if soft { 0u64 } else { tw.to_u64() * th.to_u64() * 4 + 96 * 54 * 4 }
+    let incoming = if soft { std.num.max(8, tw.to_u64() / 24) * std.num.max(8, th.to_u64() / 24) * 4 }
+        else { tw.to_u64() * th.to_u64() * 4 + 96 * 54 * 4 }
     let replaced = art.mist_bytes + art.past_bytes + (if fade { 0u64 } else { art.hero_bytes })
-    if reserving(mut live, incoming.saturating_sub(replaced)) { return true }
-    live.loading = work.try_send(.Hero { id, path: if soft { cover.clone() } else { wide }, soft, w, h, limit }).is_ok()
+    let extra = incoming.saturating_sub(replaced)
+    if reserving(mut live, extra) { return true }
+    live.art.reserve = extra
+    if send(.Hero { id, path: if soft { cover.clone() } else { wide }, soft, w, h, limit }) { live.art.large_game = .Some(id) }
+    else { live.art.demand = .None }
     true
 }
 
 priv fn drop_cover(mut state: playcaddy.renderer.RendererState, mut art: ArtState, id: i64, mut sh: ui.Window) needs { ui.WindowHost } {
+    art.demand = .None
     let _ = art.last_used.remove(id)
     if state.cover_textures.remove(id) is .Some(old) { sh.release_image(old) }
 }
@@ -274,7 +405,7 @@ priv fn rest_due(mut art: ArtState, loading: bool, now: u64) -> bool {
         art.loaded_at = now
         art.rested = false
     }
-    !art.rested && now - art.loaded_at >= REST_NS
+    !art.rested && now - art.loaded_at >= REST_NS && now - art.last_interaction_ns >= INTERACTION_NS
 }
 
 /// Only Fullscreen fades between backdrops. Use the existing window timer,
@@ -291,18 +422,32 @@ priv fn finish_fade(mut live: Live, mut sh: ui.Window, now: u64) needs { ui.Wind
     live.state.frame.mark_dirty()
 }
 
+priv fn may_release(art: ArtState, now: u64) -> bool {
+    art.over_budget || now - art.last_interaction_ns >= INTERACTION_NS
+}
+
 priv fn rest(mut live: Live, mut sh: ui.Window, now: u64) needs { ui.WindowHost, Feedback } {
-    finish_fade(mut live, mut sh, now)
     let place: Option<(playcaddy.renderer.Page, playcaddy.renderer.LibraryView, bool)> = .Some((live.state.chrome.page, live.state.chrome.view, fullscreen(live)))
     let moved = place != live.art.place
     live.art.place = place
-    if (moved || live.state.art.hero_game != 0) && live.state.hero_frame().is_none() {
+    let loading = art_busy(live.art)
+    let idle = rest_due(mut live.art, loading || moved, now)
+    if !may_release(live.art, now) { return }
+    finish_fade(mut live, mut sh, now)
+    if live.state.art.texture_bytes() > art_budget(live.state) {
+        // A Desktop backdrop alone can exceed the Fullscreen ceiling after a mode switch.
         live.state.art.release(mut sh)
+        live.state.frame.mark_dirty()
+        live.art.demand = .None
+    } else if live.state.art.texture_bytes() > 0 && live.state.hero_frame().is_none() {
+        live.state.art.release(mut sh)
+        live.art.demand = .None
     }
-    let idle = rest_due(mut live.art, live.loading || moved, now)
-    if live.art.rested { return }
+    if !idle && !live.art.over_budget && live.art.reserve == 0 { return }
     // A mode change or a new hero can put us over budget without a cover upload.
-    let excess = if idle { 0u64 } else { (art_bytes(live.state) + live.art.reserve).saturating_sub(art_budget(live.state)) }
+    let reserve = if now - live.art.last_interaction_ns < INTERACTION_NS { 0u64 } else { live.art.reserve }
+    let excess = if idle { 0u64 } else { (art_bytes(live.state) + reserve).saturating_sub(art_budget(live.state)) }
+    live.art.over_budget = false
     for _ in 0..REST_STEP {
         if !idle && excess == 0 { return }
         let .Some(id) = oldest_cover(live.art, live.art.turn) else {
@@ -315,15 +460,16 @@ priv fn rest(mut live: Live, mut sh: ui.Window, now: u64) needs { ui.WindowHost,
         drop_cover(mut live.state, mut live.art, id, mut sh)
         excess = excess.saturating_sub(texture_bytes(id))
     }
+    live.art.over_budget = art_bytes(live.state) > art_budget(live.state)
 }
 
 priv fn upload_cover(mut state: playcaddy.renderer.RendererState, mut art: ArtState, id: i64, pixels: Vec<u8>,
-    mut sh: ui.Window, now: u64) needs { ui.WindowHost } {
+    mut sh: ui.Window, now: u64, repaint: bool = true) needs { ui.WindowHost } {
     if pixels.is_empty() {
-        let _ = art.missing.insert(id)
+        if state.missing_art.insert(id) && repaint { state.frame.mark_dirty() }
         return
     }
-    let bytes = pixels.len() + art_bytes(state)
+    let bytes = pixels.len() + art_bytes(state) + (if art.large_game.is_some() { art.reserve } else { 0 })
     for _ in 0..REST_STEP {
         if state.cover_textures.len() < COVER_LIMIT && bytes <= art_budget(state) { break }
         // The viewport may have changed since this picture was requested.
@@ -335,10 +481,10 @@ priv fn upload_cover(mut state: playcaddy.renderer.RendererState, mut art: ArtSt
     let (w, h) = playcaddy.renderer.texture_size(id)
     let texture = sh.upload_image(pixels, w.to_u64(), h.to_u64())
     if texture.is_none() {
-        let _ = art.missing.insert(id)
+        if state.missing_art.insert(id) && repaint { state.frame.mark_dirty() }
         return
     }
     state.cover_textures.insert(id, texture)
     art.last_used.insert(id, now)
-    state.frame.mark_dirty()
+    if repaint { state.frame.mark_dirty() }
 }
