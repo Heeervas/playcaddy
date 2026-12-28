@@ -1,4 +1,4 @@
--- Names that his library has written in two ways, "Eidos Montréal" and "Eidos-Montréal": it finds them all and joins the ones he says.
+-- Names that his library has written in two ways, "Estudio Ánfora" and "Estudio-Ánfora": it finds them all and joins the ones he says.
 caddy.service('Metadata Utilities')
 
 local LOOK = 'Buscar nombres escritos de dos maneras' -- the activity list says this while it works
@@ -6,24 +6,33 @@ local LOOK = 'Buscar nombres escritos de dos maneras' -- the activity list says 
 local KINDS = { genre = { 'genres' }, company = { 'developers', 'publishers' }, series = { 'series' } }
 local FIELDS = { 'genres', 'developers', 'publishers', 'series' }
 local BATCH = 64 -- games in one proposal, and names in one field
+local SHARES = 8 -- the names are compared in so many jobs, because one could not read those of a whole library
 
 -- Two names are one when only signs, spaces, accents, capitals or an emoji tell them apart.
 local function same_key(name)
     return caddy.metadata.title_key((name:gsub('[\240-\244][\128-\191]*', ''):gsub('\226[\128-\191][\128-\191]', ''):gsub('\239\184\143', '')))
 end
 
+-- `into` is { genre = { key = { name = ids } }, ... }: the games of each name, next to the names that are the same.
+local function add(into, kind, key, name, ids)
+    into[kind][key] = into[kind][key] or {}
+    local all = into[kind][key][name] or caddy.list()
+    into[kind][key][name] = all
+    for _, id in ipairs(ids) do
+        all[#all + 1] = id
+    end
+end
+
 -- { { kind, to, from = { names }, ids } }: what each name would become, and the games where it is.
 local function twice(names)
     local found = caddy.list()
-    for kind, all in pairs(names) do
-        local groups = {}
-        for name in pairs(all) do
-            local key = same_key(name)
-            groups[key] = groups[key] or {}
-            table.insert(groups[key], name)
-        end
-        for key, group in pairs(groups) do
-            if key ~= '' and #group > 1 then
+    for kind, keys in pairs(names) do
+        for _, all in pairs(keys) do
+            local group = {}
+            for name in pairs(all) do
+                group[#group + 1] = name
+            end
+            if #group > 1 then
                 table.sort(group, function(a, b)
                     return #all[a] > #all[b] or #all[a] == #all[b] and a < b
                 end)
@@ -37,37 +46,67 @@ local function twice(names)
             end
         end
     end
+    return found
+end
+
+local function empty()
+    return { genre = {}, company = {}, series = {} }
+end
+
+-- After the last page: the names of one share, from every page. What each share finds goes on to the next.
+local function compare(state)
+    local names, share = empty(), state.share
+    for page = 1, state.pages do
+        for kind, keys in pairs(caddy.chain.get('names:' .. page .. ':' .. share)) do
+            for key, all in pairs(keys) do
+                for name, ids in pairs(all) do
+                    add(names, kind, key, name, ids)
+                end
+            end
+        end
+    end
+    local found = share > 1 and caddy.chain.get('found:' .. share - 1) or caddy.list()
+    for _, pair in ipairs(twice(names)) do
+        found[#found + 1] = pair
+    end
+    if share < SHARES then
+        caddy.chain.put({ ['found:' .. share] = found })
+        return caddy.chain.next({ pages = state.pages, share = share + 1 })
+    end
     table.sort(found, function(a, b)
         return #a.ids > #b.ids or #a.ids == #b.ids and a.to < b.to
     end)
-    return found
+    caddy.chain.put({ found = found }, true)
+    return caddy.chain.publish({ at = caddy.now(), count = #found })
 end
 
 -- One page of the library: which games have each name.
 local function look(state)
-    local games, after = caddy.page({ after_id = state.after, limit = 1000, include_hidden = true, fields = FIELDS })
-    local names = state.pages > 0 and caddy.chain.get('names:' .. state.pages) or { genre = {}, company = {}, series = {} }
+    if state.share then
+        return compare(state)
+    end
+    local games, after = caddy.page({ after_id = state.after, limit = 500, include_hidden = true, fields = FIELDS })
+    local shares, key_of = {}, {}
+    for share = 1, SHARES do
+        shares['names:' .. state.pages + 1 .. ':' .. share] = empty()
+    end
     for _, game in ipairs(games) do
         for kind, fields in pairs(KINDS) do
             local seen = {}
             for _, field in ipairs(fields) do
                 for _, name in ipairs(game[field] or {}) do
-                    if not seen[name] then
+                    local key = key_of[name] or same_key(name)
+                    key_of[name] = key
+                    if not seen[name] and key ~= '' then
                         seen[name] = true
-                        names[kind][name] = names[kind][name] or caddy.list()
-                        table.insert(names[kind][name], game.id)
+                        add(shares['names:' .. state.pages + 1 .. ':' .. key:byte() % SHARES + 1], kind, key, name, { game.id })
                     end
                 end
             end
         end
     end
-    if after then
-        caddy.chain.put({ ['names:' .. state.pages + 1] = names })
-        return caddy.chain.next({ after = after, pages = state.pages + 1 })
-    end
-    local found = twice(names)
-    caddy.chain.put({ found = found }, true)
-    return caddy.chain.publish({ at = caddy.now(), count = #found })
+    caddy.chain.put(shares)
+    return caddy.chain.next({ after = after, pages = state.pages + 1, share = not after and 1 or nil })
 end
 
 local function count_of(games)
@@ -122,7 +161,7 @@ local function join(at, which)
     local summary, get = caddy.chain.live()
     local found = summary and string.format('%.0f', summary.at) == at and get('found')
     if not found then
-        caddy.stop('la lista de nombres ha cambiado; abre otra vez los ajustes de este complemento')
+        caddy.stop('la lista de nombres ha cambiado; abre otra vez los ajustes de este plugin')
     end
     local pairs_of, ids, known = { genre = {}, company = {}, series = {} }, {}, {}
     for i, pair in ipairs(found) do

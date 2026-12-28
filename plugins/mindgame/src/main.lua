@@ -1,4 +1,4 @@
--- How a game made him feel, with a button for each feeling. His notes and his score are the app's own.
+-- How a game is for him, with an option for each feeling in its menu. His notes and his score are the app's own.
 caddy.service('MindGame')
 
 local MOODS = { 'Divertido', 'Relajante', 'Emocionante', 'Tenso', 'Triste', 'Nostálgico', 'Frustrante', 'Aburrido' }
@@ -35,29 +35,16 @@ end
 function action_invoke(raw)
     return caddy.answer(raw, function(request)
         local game = caddy.game(request)
-        if request.action_id == 'mindgame.open' then
-            caddy.store('open', game.id)
-            return caddy.finish(nil, 'Elige cómo es ' .. game.name .. ' para ti al final de su página')
-        end
-        local choice = request.action_id:match('^mindgame%.mood%.(%a+)$')
-        if choice == 'done' then
-            caddy.store('open', nil)
-            return caddy.finish(nil, 'Apuntado cómo es ' .. game.name .. ' para ti')
-        end
         local mood = MOODS[tonumber(request.action_id:match('^mindgame%.mood%.(%d+)$')) or 0]
         return toggle(game, mood or caddy.stop('MindGame no conoce esa opción'))
     end)
 end
 
-local function choices(game)
-    if caddy.load('open') ~= game.id then
-        return nil
-    end
+local function menu(game)
     local kept, actions = felt(game), {}
     for i, mood in ipairs(MOODS) do
-        actions[i] = { id = 'mindgame.mood.' .. i, label = has(kept, mood) and 'Quitar «' .. mood .. '»' or mood }
+        actions[i] = { id = 'mindgame.mood.' .. i, label = mood, on = has(kept, mood) ~= nil }
     end
-    actions[#actions + 1] = { id = 'mindgame.mood.done', label = 'Ya está' }
     return 'actions', { actions = actions }
 end
 
@@ -72,10 +59,7 @@ end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
-        ['game.context_actions'] = function()
-            return caddy.button('mindgame.open', 'Apuntar cómo es para mí')
-        end,
-        ['details.details'] = on_page, ['details.notes'] = choices,
+        ['game.context_actions'] = menu, ['details.details'] = on_page,
         ['settings.mindgame'] = function()
             return 'metadata-rows', { rows = { { label = 'Cómo es cada juego para ti', value = 'Se apunta desde el menú del juego' },
                 { label = 'Tus notas y tu puntuación', value = 'Se escriben al editar el juego' } } }

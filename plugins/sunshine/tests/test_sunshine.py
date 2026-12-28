@@ -63,6 +63,8 @@ class Worker(unittest.TestCase):
         self.assertEqual(json.loads(after), {**self.doc, "apps": [HIS_APP, {
             "playcaddy-game-id": "7", "name": "Faro $$(HOME)", "detached": [r'"$(SystemRoot)\explorer.exe" playcaddy://launch/7']}]})
         self.assertEqual(self.card(), "1 en Sunshine")
+        rows = self.call("ui.resolve", slot="settings.sunshine")["payload"]["rows"]
+        self.assertIn("Activa en Ajustes los enlaces playcaddy://", rows[1]["value"])
         self.press("add")
         self.assertEqual(self.bak.read_bytes(), self.original, "nothing changed, so the copy is not replaced")
         self.assertEqual(self.label(), "Quitar de Sunshine")

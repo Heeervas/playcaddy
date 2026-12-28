@@ -1,7 +1,7 @@
 # Metadata Utilities
 
 Finds the genres, companies and series that his library has written in two ways, when only signs, spaces, accents, capitals or an emoji
-tell them apart: "Eidos Montréal" and "Eidos-Montréal", "Adventure" and "🤠 Adventure". The settings have a button that looks through
+tell them apart: "Estudio Ánfora" and "Estudio-Ánfora", "Aventura" and "🏰 Aventura". The settings have a button that looks through
 the library, and then one for each pair and one for all of them. The name that more games have is the one that stays.
 
 Nothing changes until he presses one of those buttons, and a list that he wrote by hand for a game stays as it is; the activity list says how

@@ -34,5 +34,5 @@ function cut()
     local reply = caddy.answer('{}', function()
         return caddy.fetch({ url = 'https://example.test/' }, { id = true })
     end)
-    assert(reply == '{"error":"este complemento ha contestado algo que no se entiende","ok":false}', reply)
+    assert(reply == '{"error":"este plugin ha contestado algo que no se entiende","ok":false}', reply)
 end

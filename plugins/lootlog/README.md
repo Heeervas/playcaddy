@@ -1,8 +1,8 @@
 # LootLog
 
-How he got each game: bought, a gift, free, in a bundle or with a subscription. `lootlog.open`, in the menu of a game, puts the
-five buttons at the end of its page; pressing one closes them. The page then says how he got it and when he noted it, and the
-settings count the games of each way.
+How he got each game: bought, a gift, free, in a bundle or with a subscription. The menu of a game has the five
+options, with a tick on the one he noted; pressing that one again forgets it. The page of the game says how he got it and when he noted
+it, and the settings count the games of each way.
 
 Before he says anything, a game whose source in Playnite was Xbox Game Pass or XCloud says that it came with a subscription. No
 other source nor tag tells how a game was got, so nothing is said about the rest.

@@ -1,4 +1,4 @@
--- How he got each game: what Playnite knew about it first, and what he says with a button.
+-- How he got each game: what Playnite knew about it first, and what he says in its menu.
 caddy.service('LootLog')
 
 local WAYS = {
@@ -41,33 +41,21 @@ end
 
 function action_invoke(raw)
     return caddy.answer(raw, function(request)
-        local game = caddy.game(request)
-        if request.action_id == 'lootlog.open' then
-            caddy.store('open', game.id)
-            return caddy.finish(nil, 'Elige cómo conseguiste ' .. game.name .. ' al final de su página')
-        end
-        local choice = request.action_id:match('^lootlog%.record%.(%a+)$')
-        local way, kept = way_of(choice), ledger()
-        if not way and choice ~= 'none' then
-            caddy.stop('LootLog no conoce esa opción')
-        end
-        kept[number(game)] = way and { way = way.id, at = caddy.now() } or nil
+        local game, kept = caddy.game(request), ledger()
+        local way = way_of(request.action_id:match('^lootlog%.record%.(%a+)$')) or caddy.stop('LootLog no conoce esa opción')
+        local before = kept[number(game)]
+        local again = before and before.way == way.id
+        kept[number(game)] = not again and { way = way.id, at = caddy.now() } or nil
         caddy.store('ledger', kept)
-        caddy.store('open', nil)
-        return caddy.finish(nil, way and game.name .. ': ' .. way.row:lower() or 'Olvidado cómo conseguiste ' .. game.name)
+        return caddy.finish(nil, (again and 'Olvidado' or 'Apuntado') .. ' cómo conseguiste ' .. game.name
+            .. (again and '' or ': ' .. way.row:lower()))
     end)
 end
 
-local function choices(game)
-    if caddy.load('open') ~= game.id then
-        return nil
-    end
-    local actions = {}
+local function menu(game)
+    local kept, actions = ledger()[number(game)], {}
     for i, way in ipairs(WAYS) do
-        actions[i] = { id = 'lootlog.record.' .. way.id, label = way.button }
-    end
-    if ledger()[number(game)] then
-        actions[#actions + 1] = { id = 'lootlog.record.none', label = 'Olvidar lo que apunté' }
+        actions[i] = { id = 'lootlog.record.' .. way.id, label = way.button, on = kept ~= nil and kept.way == way.id }
     end
     return 'actions', { actions = actions }
 end
@@ -99,9 +87,6 @@ end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
-        ['game.context_actions'] = function()
-            return caddy.button('lootlog.open', 'Apuntar cómo lo conseguí')
-        end,
-        ['details.details'] = on_page, ['details.notes'] = choices, ['settings.lootlog'] = card,
+        ['game.context_actions'] = menu, ['details.details'] = on_page, ['settings.lootlog'] = card,
     })
 end

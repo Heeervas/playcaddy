@@ -142,7 +142,7 @@ class Ludusavi:
         if p.get("action_id") != BACKUP or not isinstance(game, dict) or not isinstance(game.get("name"), str):
             raise Said("hace falta un juego; ábrelo y pruébalo desde su menú")
         if not self.cli:
-            raise Said("falta decir dónde está Ludusavi; se elige en los ajustes de este complemento")
+            raise Said("falta decir dónde está Ludusavi; se elige en los ajustes de este plugin")
         try:
             cli = [check_cli_path(self.cli), "--no-interactive", "--no-manifest-update"]
         except RpcError:

@@ -4,8 +4,8 @@ local PLAYED
 METHODS['sessions.query'] = function(p)
     local found = json_array()
     for _, one in ipairs(PLAYED) do
-        if one[1] == p.year then
-            found[#found + 1] = { game_id = one[2], year = p.year, month = 1, duration_s = one[3] }
+        if not p.year or one[1] == p.year then
+            found[#found + 1] = { game_id = one[2], year = one[1], month = 1, duration_s = one[3] }
         end
     end
     return { sessions = found, has_more = false }
@@ -13,7 +13,7 @@ end
 
 local function start()
     games({
-        { id = 1, name = 'Faro', genres = json_array({ '🤠 Aventura', 'Puzle' }), store = 'steam', effective_playtime_s = 999999 },
+        { id = 1, name = 'Faro', genres = json_array({ '🏰 Aventura', 'Puzle' }), store = 'steam', effective_playtime_s = 999999 },
         { id = 2, name = 'Mar', genres = json_array({ 'Aventura' }), store = 'xbox' }, { id = 3, name = 'SteamVR', store = 'steam' },
         { id = 4, name = 'Isla', is_hidden = true, genres = json_array({ 'Puzle' }) }, { id = 5, name = 'Nada', effective_playtime_s = 7200 },
     })
