@@ -1,6 +1,7 @@
 namespace playcaddy.gui
 
 priv const START_VIEW: str = "general.start_view"
+priv const LINKS: str = "general.game_links"
 /// The game that lights the lounge; 0 is the last one played.
 priv const BACKDROP: str = "hub.backdrop"
 priv const FIELDS: [playcaddy.model.SortField; 7] = [.Name, .Playtime, .LastActivity, .Added, .ReleaseDate, .CriticScore, .HltbMain]
@@ -20,6 +21,7 @@ priv fn settings_load(mut live: Live, entries: Vec<(str, str)>) {
             continue
         }
         if entry.0 == START_VIEW { live.drawer.start_view = std.num.min(2u64, std.json.decode<u64>(entry.1) ?? 1) }
+        if entry.0 == LINKS { live.drawer.links = entry.1 == "true" }
         if entry.0 == BACKDROP {
             let id = std.json.decode<i64>(entry.1) ?? 0
             live.hub.backdrop = if id > 0 { .Some(id) } else { .None }
@@ -53,7 +55,7 @@ priv fn first_view(live: Live) -> playcaddy.renderer.LibraryView {
     match live.drawer.start_view { 0 => .Details, 2 => .List, _ => .Grid }
 }
 
-priv fn setting_groups(s: playcaddy.settings.AppSettings, start: u64) -> Vec<playcaddy.renderer.SettingGroup> {
+priv fn setting_groups(s: playcaddy.settings.AppSettings, start: u64, links: bool) -> Vec<playcaddy.renderer.SettingGroup> {
     let base = playcaddy.settings.AppSettings.default()
     let percent = (s.font_scale * 100.0 + 0.5).to_u64()
     [
@@ -79,6 +81,10 @@ priv fn setting_groups(s: playcaddy.settings.AppSettings, start: u64) -> Vec<pla
             playcaddy.renderer.SettingLine { key: START_VIEW, name: "Vista de la biblioteca", changed: start != 1,
                 control: .Choice { names: ["Detalles", "Cuadrícula", "Lista"], current: start } },
         ] },
+        playcaddy.renderer.SettingGroup { key: "outside", title: "Fuera de PlayCaddy", lines: [
+            playcaddy.renderer.SettingLine { key: LINKS, name: "Abrir juegos desde fuera", note: "Para Flow Launcher y los accesos directos de tus juegos. Solo cambia tu usuario de Windows.",
+                changed: links, control: .Switch(links) },
+        ] },
     ]
 }
 
@@ -86,7 +92,7 @@ priv fn settings_view(mut live: Live) {
     let page = live.state.chrome.drawer.settings
     let query = page.query.clone()
     let groups: Vec<playcaddy.renderer.SettingGroup> = []
-    for group in setting_groups(live.settings.saved(), live.drawer.start_view) {
+    for group in setting_groups(live.settings.saved(), live.drawer.start_view, live.drawer.links) {
         let kept: Vec<playcaddy.renderer.SettingLine> = []
         for line in group.lines {
             let extra = if line.control is .Choice { names, .. } { std.text.join(names, " ") } else { "" }
@@ -104,10 +110,11 @@ priv fn settings_view(mut live: Live) {
         let .Some(at) = live.drawer.manifests.find_index({ m => m.id == row.id }) else { continue }
         let about = playcaddy.settings.plugin_about(row.id)
         let kind = playcaddy.settings.plugin_kind(row.id)
-        if !playcaddy.settings.found(query, "plugins ${kinds[kind].title} ${row.name} $about") { continue }
+        if !playcaddy.settings.found(query, "plugins ${kinds[kind].title} ${row.name} ${row.id} $about") { continue }
         if row.enabled { kinds[kind].enabled += 1 }
         kinds[kind].lines.push(playcaddy.renderer.PluginLine { id: row.id.clone(), name: row.name.clone(), about, on: row.enabled, asking: row.pending_consent_confirmation,
-            open: live.drawer.opened == .Some(row.id.clone()), grants: playcaddy.settings.permission_lines(live.drawer.manifests[at]), fields: field_lines(live, row.id) })
+            open: live.drawer.opened == .Some(row.id.clone()), grants: playcaddy.settings.permission_sentence(live.drawer.manifests[at]), fields: field_lines(live, row.id),
+            syncs: row.enabled && live.drawer.manifests[at].activation_events.contains("library.sync_requested") })
     }
     let plugins: Vec<playcaddy.renderer.PluginGroup> = []
     for group in kinds { if !group.lines.is_empty() { plugins.push(group.clone()) } }
@@ -125,13 +132,14 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
             return
         },
         .PutBackGroup(group) => {
-            for entry in setting_groups(next, live.drawer.start_view) {
+            for entry in setting_groups(next, live.drawer.start_view, live.drawer.links) {
                 if entry.key != group { continue }
                 for line in entry.lines { let _ = setting_back(mut live, mut next, base, line.key) }
             }
         },
         .PluginMore(id) => {
             live.drawer.opened = if live.drawer.opened == .Some(id.clone()) { .None } else { .Some(id.clone()) }
+            forget_secrets(mut live)
             return
         },
         .FieldText(plugin, key, text) => {
@@ -153,12 +161,23 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
             let before = live.settings.saved().to_settings_entries()
             let _ = live.settings.toggle_plugin(id)
             settings_save(mut live, before)
+            // What it needs from him is asked where he turned it on.
+            if live.settings.saved().enabled_plugins.contains(id) && live.drawer.opened != .Some(id.clone()) && field_lines(live, id).any({ f => !f.stored }) {
+                live.drawer.opened = .Some(id.clone())
+                forget_secrets(mut live)
+            }
+            looks_show(mut live)
+            return
+        },
+        .PluginSync(id) => {
+            if !live.offscreen { drawer_ask(mut live, .PluginSync(id.clone())) }
             return
         },
         .Trust(id, yes) => {
             let before = live.settings.saved().to_settings_entries()
             if yes { let _ = live.settings.confirm_trusted_worker_consent(id) } else { live.settings.cancel_trusted_worker_consent(id) }
             settings_save(mut live, before)
+            looks_show(mut live)
             return
         },
         _ => return,
@@ -187,8 +206,18 @@ priv fn field_lines(live: Live, plugin: str) -> Vec<playcaddy.renderer.PluginFie
     out
 }
 
+/// A key that he typed and did not save is not kept behind a closed card.
+priv fn forget_secrets(mut live: Live) {
+    for f in live.drawer.fields {
+        if f.kind != .Secret { continue }
+        let _ = live.drawer.typed.remove("${f.plugin}/${f.key}")
+        let _ = live.drawer.problems.remove("${f.plugin}/${f.key}")
+    }
+}
+
 priv fn field_send(mut live: Live, plugin: str, key: str, text: str) {
-    if !live.offscreen { drawer_ask(mut live, .Field { plugin: plugin.clone(), key: key.clone(), typed: std.Redacted.new(text.clone()) }) }
+    let secret = live.drawer.fields.any({ f => f.plugin == plugin && f.key == key && f.kind == .Secret })
+    if !live.offscreen { drawer_ask(mut live, .Field { plugin: plugin.clone(), key: key.clone(), typed: std.Redacted.new(text.clone()), secret }) }
 }
 
 /// Stored, the box shows what is stored. Otherwise what he typed stays, with the reason below.
@@ -206,6 +235,12 @@ priv fn field_answer(mut live: Live, name: str, typed: std.Redacted<str>, result
         .Some(.TooShort) => "Tiene que tener al menos 4 caracteres.",
         .Some(.Unusable) => "Tiene signos que no puede llevar, o es demasiado largo.",
         .Some(.NotThere) => "No existe nada en esa ruta.",
+        .Some(.Changed) => {
+            // The box is another one now, and what he typed for the old one may be a secret.
+            if !fields.is_empty() { live.drawer.fields = fields.clone() }
+            let _ = live.drawer.typed.remove(name)
+            "El plugin ha cambiado este campo. No se ha guardado nada: míralo y escríbelo otra vez."
+        },
         .Some(.NoSafePlace) => "Windows no puede guardarlo protegido, así que no se ha guardado.",
         .None => "No se pudo guardar.",
     }
@@ -230,6 +265,12 @@ priv fn setting_put(mut live: Live, mut s: playcaddy.settings.AppSettings, key: 
             settings_send(mut live, [(START_VIEW.clone(), "${live.drawer.start_view}")], [(START_VIEW.clone(), "$old")])
             return true
         },
+        "general.game_links" => {
+            let old = live.drawer.links
+            live.drawer.links = on
+            settings_send(mut live, [(LINKS.clone(), "$on")], [(LINKS.clone(), "$old")])
+            return true
+        },
         _ => return true,
     }
     false
@@ -245,6 +286,7 @@ priv fn setting_back(mut live: Live, mut s: playcaddy.settings.AppSettings, base
         "library.default_sort_dir" => { s.default_sort_dir = base.default_sort_dir },
         "library.hide_secondary_duplicates" => { s.hide_secondary_duplicates = base.hide_secondary_duplicates },
         "general.startup_mode" => { s.startup_mode = base.startup_mode },
+        "general.game_links" => return setting_put(mut live, mut s, key, 0.0),
         _ => return setting_put(mut live, mut s, key, 1.0),
     }
     false
@@ -273,11 +315,13 @@ priv fn settings_answer(mut live: Live, ok: bool) {
         let shown = live.settings.saved().to_settings_entries()
         shown.push((START_VIEW.clone(), "${live.drawer.start_view}"))
         shown.push((BACKDROP.clone(), "${live.hub.backdrop ?? 0}"))
+        shown.push((LINKS.clone(), "${live.drawer.links}"))
         for entry in entries {
             if live.drawer.sending.find_index({ s => s.find_index({ e => e.0 == entry.0 }).is_some() }).is_some() { continue }
             for line in mut shown { if line.0 == entry.0 { line.1 = live.drawer.kept.lookup(entry.0) ?? line.1.clone() } }
         }
         settings_load(mut live, shown)
+        looks_show(mut live)
         drawer_note(mut live, "No se pudo guardar el ajuste. Sigue como estaba.", true)
     }
     if live.drawer.sending.is_empty() { live.drawer.kept.clear() }

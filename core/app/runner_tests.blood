@@ -403,7 +403,8 @@ test "only a plugin with its own permission can add a game that opens a program"
     let store = call("games.propose", r#"{"store_game_id":"x1","name":"Otro","idempotency_key":"a","actions":[{"action_type":"url","path":"steam://run/1"}]}"#)
     for refused in [file, batch.clone()] { assert told_with("\"games.propose\"", refused)?.1.contains("permission_denied") }
     assert told_with("\"games.propose\"", web)?.1.contains("\"error\"")
-    assert told_with("\"games.propose\"", store)?.1.contains("\"accepted\":true")
+    // Not even another store's address, unless it is the store's own plugin.
+    assert told_with("\"games.propose\"", store.clone())?.1.contains("\"error\"") && told_with("\"games.propose\", \"launch.propose\"", store)?.1.contains("\"accepted\":true")
     assert told_with("\"games.propose\", \"launch.propose\"", batch)?.1.contains("\"accepted\":true")
 }
 
@@ -687,4 +688,100 @@ test "his actions for one plugin go one after another in his order, and those of
     for first in ["", failed, later] { assert his_actions(["lootlog", "lootlog", "lootlog"], first)? == (["act-0", "act-1", "act-2"], 1, false) }
     let (order, most, twice) = his_actions(["lootlog", "lootlog", "other"], "")?
     assert order.len() == 3 && order.find_index({ k => k == "act-0" }) < order.find_index({ k => k == "act-1" }) && most == 2 && !twice
+}
+
+priv fn way_of(id: str, path: str) -> str { "{\"store_game_id\":\"$id\",\"name\":\"Otro\",\"actions\":[{\"action_type\":\"url\",\"path\":\"$path\"}]}" }
+
+test "a store's plugin gives only the address that starts that very game in that store" {
+    let ways = [("steam-library", "620", "steam://run/620"), ("battlenet-library", "WoW_classic", "battlenet://WoW_classic"), ("ea-library", "Origin.OFR.50.0001456", "origin2://game/launch/?offerIds=Origin.OFR.50.0001456"),
+        ("epic-library", "a.b-c_1", "com.epicgames.launcher://apps/a.b-c_1?action=launch&silent=true"), ("gog-library", "1207658924", "goggalaxy://openGameView/1207658924"), ("ubisoft-library", "11903", "uplay://launch/11903/0")]
+    for (plugin, id, path) in ways {
+        let m = store_plugin(plugin)
+        assert refused_target(m, way_of(id, path)).is_none() && refused_target(m, "{\"games\":[${way_of(id, path)}]}").is_none()
+        // Another game of the same store, more behind it, and the right address from another store.
+        assert refused_target(m, way_of("999", path)) == .Some(.InvalidParams) && refused_target(m, way_of(id, "$path&x=1")) == .Some(.InvalidParams)
+        assert refused_target(store_plugin("lootlog"), way_of(id, path)) == .Some(.InvalidParams)
+        assert refused_target(m, "{\"games\":[${way_of(id, path)},${way_of("999", path)}]}") == .Some(.InvalidParams)
+    }
+    let steam = store_plugin("steam-library")
+    for path in ["steam://uninstall/620", "steam://openurl/https://example.org", "https://example.org", "battlenet://620", "steam://run/620//-x"] { assert refused_target(steam, way_of("620", path)) == .Some(.InvalidParams) }
+    // Epic opens a game by its other id.
+    let named = r#"{"store_game_id":"cat","app_name":"Nova","actions":[{"action_type":"url","path":"com.epicgames.launcher://apps/Nova?action=launch&silent=true"}]}"#
+    assert refused_target(store_plugin("epic-library"), named).is_none()
+}
+
+@tag("db_native")
+test "a plugin cannot queue one of the app's own notes" {
+    for kind in ["note.links", " note.x", "note."] {
+        let (_, told) = told_with("\"jobs.schedule\"", call("jobs.enqueue", "{\"kind\":\"$kind\",\"idempotency_key\":\"a\"}"))?
+        assert told.contains("invalid_params")
+    }
+    assert told_with("\"jobs.schedule\"", call("jobs.enqueue", "{\"kind\":\"notes\",\"idempotency_key\":\"a\"}"))?.1.contains("queued")
+}
+
+@tag("db_native")
+test "a picture sent again under the same key leaves no file behind and shows nothing new" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = web_profile()?
+        let png = std.enc.hex_decode_vec("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082") ?? []
+        let other = png.clone()
+        other.push('x')
+        // The server gives another picture the second time.
+        let script = Mutex.new(Script { says: [READY, bring("cover", "a"), bring("cover", "a"), WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let served = Mutex.new(WebScript { replies: [.Answer { status: 200, headers: [], body: png.clone() }, .Answer { status: 200, headers: [], body: other }] })
+        defer { let _ = Mutex.into_inner(move served) }
+        let runner = PluginRunner {}
+        app.queue_work(playcaddy.jobs.Request { plugin_id: "lootlog", kind: "lootlog.scan", priority: .Interactive })?
+        provide { Scripted(script), Served(served), TestKeys } { turns(mut app, mut runner, 14)? }
+        assert served.with({ w => w.asked.len() }) == 2 && script.with({ s => s.told[3].contains("\"imported\":true") })
+        let .Some(at) = app.games.find_index({ g => g.id == 7 }) else { fail NotFound {} }
+        let path = app.games[at].cover_path.clone()
+        let shown = runner.take_change()
+        assert std.sys.Fs.read(path)? == png && std.sys.Fs.list(std.path.parent(path) ?? "")?.len() == 1
+        assert shown is .Some(c) && c.pictures.len() == 1 && c.pictures[0].2 == path
+    }
+}
+
+@tag("db_native")
+test "the button of a store's card gives the plugin one job to look at the store, and a second press says that it is on its way" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        // One that does not ask for it has no such work.
+        assert (try app.sync_now("lootlog")).err() == .Some(.Plugin)
+        let path = "/plugins/lootlog/plugin.toml"
+        std.sys.write_text(path, (std.sys.Fs.read_text(path) ?? "").replace("events = []", "events = [\"library.sync_requested\"]"))?
+        let script = Mutex.new(Script { says: [READY, WORKED], held_at: 2 })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        provide { Scripted(script), NoWeb, TestKeys } {
+            // Waiting, and then working.
+            assert app.sync_now("lootlog")? && !app.sync_now("lootlog")?
+            turns(mut app, mut runner, 4)?
+            assert script.with({ s => s.told.len() == 2 && s.told[1].contains("\"method\":\"library.sync\"") }) && !app.sync_now("lootlog")?
+            script.with { s => s.held_at = 99 }
+            turns(mut app, mut runner, 6)?
+            assert newest(app)? == ("Succeeded", "") && script.with({ s => s.started }) == 1
+            assert app.sync_now("lootlog")?
+        }
+        app.save_settings([("plugins.enabled_plugins", "[]")])?
+        assert (try app.sync_now("lootlog")).err() == .Some(.Plugin)
+    }
+}
+
+@tag("db_native")
+test "the activity list shows the sentence of a plugin, and its one word only when there is no sentence" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe, NoWeb, TestKeys } {
+        let app = runner_profile()?
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        let db = raw_connection(app.root)?
+        defer bsqlite.Database.close(move db)
+        let .Some(claim) = app.queue.claim(mut db, 0, 0)? else { fail NotFound {} }
+        let w = playcaddy.db.PluginWriter { plugin: "lootlog", job: claim.job.id, attempt: claim.job.attempts }
+        let .Ready(manifest) = installed(app, "lootlog") else { fail NotFound {} }
+        for (params, expected) in [(r#"{"current":1,"total":2,"status":"running","message":"Pidiendo tus juegos"}"#, "Pidiendo tus juegos"), (r#"{"current":1,"total":2,"status":"Casi"}"#, "Casi")] {
+            assert answer_job(app, manifest, w, claim.job, "jobs.progress", params)? is .Reply(_)
+            assert app.queue.snapshot(mut db, 0)?[0].message == expected
+        }
+    }
 }

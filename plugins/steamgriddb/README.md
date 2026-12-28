@@ -19,7 +19,7 @@ First-party PlayCaddy pilot plugin for fetching high-resolution vertical covers,
 - `metadata.resolve` — Resolves game + ranks cover/hero/logo + dispatches `media.import`.
 - `action.invoke` — Handles `steamgriddb.fetch_artwork`. The app sends `action_id` and `game_id`; name and AppID come from `games.query`.
 - `job.run` — Handles `steamgriddb.fetch_artwork` and `steamgriddb.fetch_batch`.
-- `ui.resolve` — Contributes declarative UI to `game.context_actions` and `settings.steamgriddb`.
+- `ui.resolve` — Contributes declarative UI to `game.context_actions`.
 
 An import counts only when the host confirms it. Games migrated from Playnite's Steam
 library are looked up by AppID like any other Steam game.

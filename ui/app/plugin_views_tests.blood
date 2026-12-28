@@ -238,3 +238,107 @@ test "an answer that comes late moves nothing that was on the page" {
         } }
     }
 }
+
+/// The badges and sections of the page and the lines of the menu, by plugin.
+priv fn shown_by(live: Live) -> (Vec<str>, Vec<str>) { ([p.plugin.clone() for p in live.state.chrome.plugins.parts], [a.plugin.clone() for a in live.looks.actions]) }
+
+@tag("gui_native")
+test "going to Ajustes or to the menu of another game and back shows the same page and the same menu" {
+    let live = looks_fixture()?
+    let work = std.sync.Channel.new<Work>(16)
+    defer std.sync.Channel.release(move work)
+    let _ = asked(mut live, work)
+    // Beta comes first and stays first.
+    for plugin in ["beta", "alpha"] { looks_arrived(mut live, [view_of(plugin, 3, "Raro"), view_of(plugin, 2, "Otro")]) }
+    let page: Vec<str> = ["beta", "beta", "alpha", "alpha"]
+    assert shown_by(live) == (page.clone(), ["beta", "alpha"])
+    for _ in 0..4 {
+        dispatch_click(mut live, .Settings, 1)
+        let _ = asked(mut live, work)
+        assert shown_by(live).0 == page
+        live.desktop.overlay = .Some(.ContextActions(2))
+        let _ = asked(mut live, work)
+        assert shown_by(live) == (page.clone(), ["alpha", "beta"]) && badges_of(live) == ["Raro", "Raro"]
+        live.desktop.overlay = .None
+        let _ = asked(mut live, work)
+        assert shown_by(live) == (page.clone(), ["beta", "alpha"])
+    }
+}
+
+@tag("gui_native")
+test "a plugin turned off leaves the page at once, and comes back to its place if that could not be saved" {
+    for playing in [false, true] {
+        let live = looks_fixture()?
+        let work = std.sync.Channel.new<Work>(16)
+        defer std.sync.Channel.release(move work)
+        let _ = asked(mut live, work)
+        for plugin in ["beta", "alpha"] { looks_arrived(mut live, [view_of(plugin, 3, "Raro")]) }
+        if playing { live.state.playing_game_id = .Some(3) }
+        dispatch_click(mut live, .Settings, 1)
+        let _ = asked(mut live, work)
+        dispatch_click(mut live, .Drawer(.Plugin("beta")), 2)
+        assert shown_by(live).0 == ["alpha", "alpha"]
+        drawer_update(mut live, .SettingsDone(false))
+        assert shown_by(live).0 == ["beta", "beta", "alpha", "alpha"]
+        dispatch_click(mut live, .Drawer(.Plugin("beta")), 3)
+        drawer_update(mut live, .SettingsDone(true))
+        key_press(mut live, .Escape, ui.Mods {}, 4)
+        let _ = asked(mut live, work)
+        assert shown_by(live).0 == ["alpha", "alpha"]
+        dispatch_click(mut live, .Settings, 5)
+        dispatch_click(mut live, .Drawer(.Plugin("beta")), 6)
+        assert shown_by(live).0 == ["beta", "beta", "alpha", "alpha"]
+    }
+}
+
+@tag("gui_native")
+test "a card says in one sentence what its plugin may do, opens when it needs something, and is found by its short name" {
+    let live = looks_fixture()?
+    let asks = playcaddy.model.PluginManifest { capabilities: ["games.read", "ui.contribute", "kv.own", "net:https", "auth:twitch"], network_hosts: ["api.igdb.com", "images.igdb.com", "id.twitch.tv"], ..showing("off") }
+    live.drawer.manifests = [showing("alpha"), showing("beta"), asks.clone()]
+    assert playcaddy.settings.permission_sentence(asks) == "Puede leer tu biblioteca, usar tu sesión de Twitch y conectarse a igdb.com y twitch.tv."
+    assert playcaddy.settings.permission_sentence(playcaddy.model.PluginManifest { capabilities: ["ui.contribute", "kv.own"], network_hosts: [], ..showing("x") }) == "No necesita ningún permiso."
+    let outside = playcaddy.model.PluginManifest { capabilities: ["games.read"], network_hosts: [], runtime: .TrustedWorker, ..showing("x") }
+    assert playcaddy.settings.permission_sentence(outside) == "Funciona fuera de PlayCaddy, con acceso a todo tu PC. Puede leer tu biblioteca."
+    live.settings = playcaddy.settings.SettingsState.new(live.settings.saved(), live.drawer.manifests, .None)
+    live.drawer.fields = [playcaddy.app.PluginField { plugin: "off", key: "api_key", label: "Clave", kind: .Secret }]
+    live.desktop.overlay = .Some(.Settings)
+    // One with nothing to fill in stays as it is.
+    dispatch_click(mut live, .Drawer(.Plugin("beta")), 1)
+    dispatch_click(mut live, .Drawer(.Plugin("beta")), 2)
+    assert live.drawer.opened.is_none()
+    dispatch_click(mut live, .Drawer(.Plugin("off")), 3)
+    assert live.settings.saved().enabled_plugins.contains("off") && live.drawer.opened == .Some("off")
+    // With its key stored it no longer opens by itself, and turning it off never opens it.
+    dispatch_click(mut live, .Drawer(.PluginMore("off")), 4)
+    dispatch_click(mut live, .Drawer(.Plugin("off")), 5)
+    assert live.drawer.opened.is_none()
+    live.drawer.fields[0].stored = true
+    dispatch_click(mut live, .Drawer(.Plugin("off")), 6)
+    assert live.drawer.opened.is_none()
+    live.drawer.manifests = [showing("alpha"), playcaddy.model.PluginManifest { name: "HowLongToBeat", ..showing("hltb") }]
+    live.settings = playcaddy.settings.SettingsState.new(live.settings.saved(), live.drawer.manifests, .None)
+    dispatch_click(mut live, .Drawer(.Query("HLTB")), 7)
+    let found = live.state.chrome.drawer.settings.plugins
+    assert found.len() == 1 && [l.name.clone() for l in found[0].lines] == ["HowLongToBeat"]
+}
+
+@tag("gui_native")
+test "every plugin that comes with PlayCaddy is described, has its kind and names no account by its id" {
+    provide { std.sys.SystemFs } {
+        let seen: u64 = 0
+        for entry in std.sys.Fs.list("plugins")? {
+            if entry.kind != .Dir { continue }
+            let manifest = playcaddy.plugins.parse_manifest(std.sys.Fs.read_text("plugins/${entry.name}/plugin.toml")?)?
+            assert playcaddy.settings.plugin_about(manifest.id) != "Plugin sin descripción." && playcaddy.settings.known_kind(manifest.id).is_some()
+            for capability in manifest.capabilities {
+                let about = std.text.split_once(capability, ":") ?? std.text.Pair { before: "", after: "" }
+                if !(about.before is "auth" | "fs.read" | "fs.write") { continue }
+                let words = playcaddy.settings.permission_text(capability)
+                for raw in [about.after, about.after.replace("-library", "").replace("-metadata", "")] { assert !words.ends_with(" $raw") }
+            }
+            seen += 1
+        }
+        assert seen >= 46
+    }
+}
