@@ -32,14 +32,15 @@ test "pr7b: discard token on collapse or close, ignore stale answers and mismatc
     dispatch_click(mut live, .Drawer(.StoreSignIn("https://example.invalid")), 1)
     assert live.pending.is_empty()
     dispatch_click(mut live, .Drawer(.StoreSignIn("epic")), 1)
+    let pending = live.state.chrome.drawer.settings.stores[2]
+    assert pending.busy && !pending.open && live.drawer.store_editor.is_empty()
     dispatch_click(mut live, .Drawer(.Close), 2)
     drawer_update(mut live, .Store { provider: "epic", status: .NotConnected, manual: true, note: "", bad: false })
     assert !live.state.chrome.drawer.open && live.drawer.store_editor.is_empty()
     dispatch_click(mut live, .Settings, 3)
     for next in [playcaddy.renderer.DrawerMsg.StoreCancel, .Query("xbox"), .Close] {
         dispatch_click(mut live, .Drawer(.Query("")), 4)
-        dispatch_click(mut live, .Drawer(.StoreSignIn("epic")), 5)
-        drawer_update(mut live, .Store { provider: "epic", status: .NotConnected, manual: true, note: "", bad: false })
+        dispatch_click(mut live, .Drawer(.StoreSignIn("manual:epic")), 5)
         store_edit(mut live, "epic", "fixture")
         assert !live.drawer.store_token.token.expose().is_empty()
         live.pending.clear()
@@ -87,11 +88,20 @@ test "pr7b: a manual store sync respects an explicit disable and uses the declar
 /// Fixed synthetic envelope: no plaintext on disk, no live browser, no Windows credentials.
 priv layer AccountKeys: playcaddy.app.PluginKeys {
     fn seal(binding: str, secret: std.Redacted<str>) -> Option<Vec<u8>> {
-        if binding == "auth_session:epic" && secret.expose().ends_with("\n\nfixture") { .Some([42]) } else { .None }
+        if binding != "auth_session:epic" { return .None }
+        if secret.expose().ends_with("\n2099-01-01T00:00:00Z\nautomatic") { return .Some([43]) }
+        if secret.expose().ends_with("\n\nfixture") { .Some([42]) } else { .None }
     }
     fn open(binding: str, sealed: Vec<u8>) -> Option<std.Redacted<str>> {
-        if binding != "auth_session:epic" || sealed != [42] { return .None }
+        if binding != "auth_session:epic" { return .None }
+        if sealed == [43] { return .Some(std.Redacted.new("1970-01-01T00:00:00Z\n2099-01-01T00:00:00Z\nautomatic")) }
+        if sealed != [42] { return .None }
         .Some(std.Redacted.new("1970-01-01T00:00:00Z\n\nfixture"))
+    }
+    fn store_client(_provider: str) -> str { "fixture" }
+    fn store_post(request: playcaddy.app.WebRequest) -> playcaddy.app.WebReply {
+        if !request.body.expose().contains("code=example&") { return .NoAnswer }
+        .Answer { status: 200, headers: [], body: std.bytes.of_str(r#"{"access_token":"automatic","expires_at":"2099-01-01T00:00:00Z"}"#) }
     }
     fn pkce() -> Option<playcaddy.app.SignInProof> {
         .Some(playcaddy.app.SignInProof { state: "0123456789abcdefghijklm", challenge: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
@@ -104,16 +114,14 @@ priv layer AccountKeys: playcaddy.app.PluginKeys {
 }
 
 priv layer AccountBrowser: playcaddy.app.GameHost {
-    fn start(plan: playcaddy.launch.LaunchPlan) fails { playcaddy.app.AppError } {
-        if !plan.suppress_focus_steal || !(plan.target is .UriScheme { scheme: "https", uri: "https://www.epicgames.com/id/login" }) {
-            fail playcaddy.app.AppError.Launch
-        }
+    fn start(_plan: playcaddy.launch.LaunchPlan) fails { playcaddy.app.AppError } {
+        fail playcaddy.app.AppError.Launch
     }
     fn exited() -> bool { true }
 }
 
 @tag("gui_native")
-test "pr7b: browser fallback, sealed save, account and plugin badges, sync and disconnect" {
+test "pr7b: automatic sign-in, explicit manual save, account and plugin badges, sync and disconnect" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, AccountKeys, AccountBrowser, std.sys.Env.Empty } {
         std.sys.Fs.make_dir_all("/profile")?
         let app = playcaddy.app.AppRuntime.open("/profile", playcaddy.app.Startup {}, "locales")?
@@ -125,8 +133,13 @@ test "pr7b: browser fallback, sealed save, account and plugin badges, sync and d
         dispatch_click(mut live, .Drawer(.StoreSignIn("epic")), 2)
         let .Store(start) = live.pending.pop()? else { fail NotFound {} }
         let answer = store_work(mut app, start)
-        assert answer is .Store { manual: true, bad: false, .. }
+        assert answer is .Store { status: .Connected(_), manual: false, bad: false, note, .. } && !note.contains("automatic")
         drawer_update(mut live, answer)
+        assert live.state.chrome.drawer.settings.stores[2].connected && live.drawer.store_editor.is_empty()
+        dispatch_click(mut live, .Drawer(.StoreSignOut("epic")), 3)
+        let .Store(disconnect) = live.pending.pop()? else { fail NotFound {} }
+        drawer_update(mut live, store_work(mut app, disconnect))
+        dispatch_click(mut live, .Drawer(.StoreSignIn("manual:epic")), 3)
         store_edit(mut live, "epic", "fixture")
         assert !live.state.chrome.drawer.settings.stores[2].field.value.contains("fixture")
         dispatch_click(mut live, .Drawer(.StoreTokenSave("epic")), 3)
@@ -143,10 +156,9 @@ test "pr7b: browser fallback, sealed save, account and plugin badges, sync and d
         drawer_update(mut live, store_work(mut app, drop))
         assert app.store_auth_status("epic") == .NotConnected && badge(live, "epic-library")? == "Solo local"
         assert live.state.chrome.drawer.settings.stores[2].action() == "Iniciar sesión"
-        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PLAYCADDY_EPIC_CLIENT_ID", "fixture")])?) } {
-            let callback = store_work(mut app, .StoreSignIn("epic"))
-            assert callback is .Store { status: .NotConnected, manual: true, note, .. } && note.contains("Autorización")
-            assert app.store_auth_status("epic") == .NotConnected
+        provide { NoKeys } {
+            let unavailable = store_work(mut app, .StoreSignIn("epic"))
+            assert unavailable is .Store { status: .NotConnected, manual: false, .. }
         }
     }
 }
@@ -192,7 +204,8 @@ test "pr7b: expanded plugin sign-in receives masked edits and clears them when t
     assert scene.rect_of(copy) is .Some(rect) && rect.h >= 48.0
     click_node(mut live, mut scene, card.child("actions").child("action"))?
     assert live.pending.pop()? is .Store(.StoreSignIn("epic"))
-    drawer_update(mut live, .Store { provider: "epic", status: .NotConnected, manual: true, note: "", bad: false })
+    drawer_update(mut live, .Store { provider: "epic", status: .NotConnected, manual: false, note: "", bad: false })
+    click_node(mut live, mut scene, card.child("actions").child("manual"))?
     click_node(mut live, mut scene, card.child("session").child("token"))?
     scene.input_with(mut live, .Commit { text: "fixture" }, draw_live, live_message)
     assert live.state.chrome.drawer.settings.stores[0].field.value == "*******"
@@ -205,8 +218,7 @@ test "pr7b: closing settings keeps the page populated during slide-out while cle
     live.drawer.ready = true
     live.drawer.manifests = [plugin_fixture("epic-library")]
     dispatch_click(mut live, .Settings, 1)
-    dispatch_click(mut live, .Drawer(.StoreSignIn("epic")), 1)
-    drawer_update(mut live, .Store { provider: "epic", status: .NotConnected, manual: true, note: "", bad: false })
+    dispatch_click(mut live, .Drawer(.StoreSignIn("manual:epic")), 1)
     store_edit(mut live, "epic", "fixture")
     assert !live.drawer.store_token.token.expose().is_empty()
     assert live.state.chrome.drawer.settings.loaded && !live.state.chrome.drawer.settings.stores.is_empty()

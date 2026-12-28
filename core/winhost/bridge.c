@@ -703,6 +703,14 @@ int32_t pc_host_webview_cancel(void)
     return pc_webview_auth_cancel();
 }
 
+/* Wipe the caller-owned transport buffer after decoding the callback or proof. */
+void pc_host_wipe(uint8_t *buffer, size_t size)
+{
+    if (buffer != NULL && size != 0) {
+        SecureZeroMemory(buffer, size);
+    }
+}
+
 /* out: callback size, residual process count, profile deleted, OS error. */
 int32_t pc_host_webview_run(const uint8_t *start, const uint8_t *callback, const uint8_t *title,
                              uint32_t width, uint32_t height, uint32_t timeout_ms,
@@ -718,7 +726,7 @@ int32_t pc_host_webview_run(const uint8_t *start, const uint8_t *callback, const
     out[2] = result.profile_deleted;
     out[3] = error;
     if (status == PC_OK) {
-        if (result.residual_processes != 0 || result.callback_url == NULL) {
+        if (result.residual_processes != 0 || !result.profile_deleted || result.callback_url == NULL) {
             status = PC_ERR_OS;
         } else {
             size_t length = strlen(result.callback_url);

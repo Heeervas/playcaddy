@@ -1,7 +1,7 @@
 namespace playcaddy.gui
 
 /// Windows binds each secret to this user and one plugin field or store session.
-priv layer WindowsKeys: playcaddy.app.PluginKeys needs { playcaddy.winshim.PlatformHost, playcaddy.winhost.Bridge } {
+priv layer WindowsKeys: playcaddy.app.PluginKeys needs { playcaddy.winshim.PlatformHost, playcaddy.winhost.Bridge, std.sys.Env } {
     fn seal(binding: str, secret: std.Redacted<str>) -> Option<Vec<u8>> {
         let done = try playcaddy.winshim.seal_secret(std.Redacted.new(std.bytes.of_str(secret.expose())), key_binding(binding))
         if done is .Ok(envelope) { .Some(envelope.sealed.clone()) } else { .None }
@@ -11,8 +11,16 @@ priv layer WindowsKeys: playcaddy.app.PluginKeys needs { playcaddy.winshim.Platf
         let .Ok(text) = (try std.text.from_utf8_slice(secret.expose().to_owned())) else { return .None }
         .Some(std.Redacted.new(text.clone()))
     }
+    fn store_client(provider: str) -> str {
+        std.sys.Env.var("PLAYCADDY_${std.text.upper(provider)}_CLIENT_ID") ?? ""
+    }
+    fn store_post(request: playcaddy.app.WebRequest) -> playcaddy.app.WebReply {
+        if !playcaddy.app.allowed_store_post(request) { return .NoAnswer }
+        fetch(request)
+    }
     fn pkce() -> Option<playcaddy.app.SignInProof> {
         let bytes = Vec.filled<u8>(139, 0u8)
+        defer { playcaddy.winhost.Bridge.wipe(mut bytes) }
         if playcaddy.winhost.Bridge.pkce(mut bytes) != 0 { return .None }
         .Some(playcaddy.app.SignInProof { state: std.text.from_utf8_lossy(bytes[..32]),
             verifier: std.Redacted.new(std.text.from_utf8_lossy(bytes[32..96])), challenge: std.text.from_utf8_lossy(bytes[96..]) })
@@ -21,7 +29,7 @@ priv layer WindowsKeys: playcaddy.app.PluginKeys needs { playcaddy.winshim.Platf
         let request = playcaddy.winshim.WebViewAuthRequest { provider: provider.clone(), start_url: url.clone(),
             callback_prefix: callback.clone(), window_title: title.clone() }
         let result = try playcaddy.winshim.run_ondemand_auth_webview(request)
-        if result is .Err(.Contract(.ResidualProcesses { .. })) { return .CleanupFailed }
+        if result is .Err(.Contract(.ResidualProcesses { .. })) | .Err(.Contract(.RetainedAuthProfile)) { return .CleanupFailed }
         let .Ok(done) = result else { return .Failed }
         if !done.profile_deleted { return .CleanupFailed }
         match done.outcome.expose() {
@@ -31,6 +39,19 @@ priv layer WindowsKeys: playcaddy.app.PluginKeys needs { playcaddy.winshim.Platf
             .UseSystemBrowser => .Unsupported,
         }
     }
+}
+
+/// The Settings worker has the key service but not the plugin queue. Use the same
+/// WinHTTP fetch for one bounded exchange at a time; no plugin can submit work here.
+priv layer StoreWeb: playcaddy.app.PluginWeb needs { playcaddy.app.PluginKeys } {
+    let reply: Mutex<Option<playcaddy.app.WebReply>> = Mutex.new(.None)
+    fn ask(request: playcaddy.app.WebRequest) -> u64 {
+        let answer: Option<playcaddy.app.WebReply> = .Some(playcaddy.app.PluginKeys.store_post(request))
+        reply.with { slot => slot = std.mem.take(mut answer) }
+        1
+    }
+    fn answer(_ticket: u64) -> Option<playcaddy.app.WebReply> { reply.with { slot => std.mem.take(mut slot) } }
+    fn forget(_ticket: u64) { reply.with { slot => slot = .None } }
 }
 
 priv fn key_binding(binding: str) -> std.Redacted<Vec<u8>> { std.Redacted.new(std.bytes.of_str("PlayCaddy/plugin-secret/1/$binding")) }

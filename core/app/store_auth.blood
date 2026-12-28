@@ -1,0 +1,204 @@
+/// Interactive Settings action only. No callback, response or token crosses the UI boundary.
+namespace playcaddy.app
+
+@derive(Copy, Eq)
+pub enum StoreSignInOutcome { Connected, Cancelled, TimedOut, Unsupported, NotConfigured, Manual, CleanupFailed, Failed, SaveFailed }
+
+priv struct StoreCredential { token: std.Redacted<str>, expires_at: str }
+
+pub fn AppRuntime.run_store_signin(mut app: AppRuntime, provider: str) -> StoreSignInOutcome
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys, PluginWeb } {
+    if app.read_only { return .SaveFailed }
+    let .Some(spec) = playcaddy.auth.store_auth_spec(provider) else { return .Failed }
+    let session = authorize_store(spec) catch { reason => return reason }
+    if (try app.save_store_session(spec.provider, session.token, session.expires_at)).is_err() { return .SaveFailed }
+    .Connected
+}
+
+priv fn authorize_store(spec: playcaddy.auth.StoreAuthSpec) -> StoreCredential
+    needs { std.sys.Clock, PluginKeys, PluginWeb } fails { StoreSignInOutcome } {
+    let grant = playcaddy.auth.store_grant(spec.provider)
+    if grant is .Manual { fail .Manual }
+    let client = PluginKeys.store_client(spec.provider)
+    if client.is_empty() || client.len() > 256 { fail .NotConfigured }
+    let .Some(proof) = PluginKeys.pkce() else { fail .Unsupported }
+    let session = match grant {
+        .Code(endpoint) => redeem_code(spec, proof, client, endpoint)?,
+        .Fragment => {
+            let token = fragment_token(spec, proof, client)?
+            if spec.provider == "xbox" { xbox_session(token.token)? } else { token }
+        },
+        .Manual => fail .Manual,
+    }
+    if !valid_session_token(spec, session.token) { fail .Failed }
+    let expiry = std.time.parse_rfc3339(session.expires_at) catch { _ => fail StoreSignInOutcome.Failed }
+    if expiry.ns <= std.sys.Clock.wall().ns { fail .Failed }
+    session
+}
+
+priv fn relative_expiry(seconds: u64) -> str needs { std.sys.Clock } fails { StoreSignInOutcome } {
+    let now = std.sys.Clock.wall().ns
+    if seconds == 0 || seconds > 31_536_000 { fail .Failed }
+    let delta = seconds.to_i64() * 1_000_000_000
+    if now > std.i64.MAX - delta { fail .Failed }
+    std.time.format_rfc3339(std.time.Timestamp { ns: now + delta })
+}
+
+/// The only accepted fragment belongs to our registered redirect and this window's nonce.
+priv fn fragment_token(spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, client: str) -> StoreCredential
+    needs { std.sys.Clock, PluginKeys } fails { StoreSignInOutcome } {
+    let broker = playcaddy.auth.Broker.new()
+    defer broker.cancel()
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let .Some(url) = start_store_login(mut broker, spec, proof, client, now, true) else { fail .Failed }
+    let window = PluginKeys.webview(spec.provider, url, spec.callback_prefix, "PlayCaddy — ${spec.display_name}")
+    let callback = match window {
+        .Callback(value) => value.clone(),
+        .Cancelled => fail .Cancelled,
+        .TimedOut => fail .TimedOut,
+        .CleanupFailed => fail .CleanupFailed,
+        .Unsupported => fail .Unsupported,
+        .Failed => fail .Failed,
+    }
+    if broker.expire(std.sys.Clock.wall().ns / 1_000_000_000) { fail .TimedOut }
+    let text: view str = callback.expose()
+    let prefix = "${spec.callback_prefix}#"
+    if text.len() > 8192 || !text.starts_with(prefix) { fail .Failed }
+    let token = std.Redacted.new("")
+    let state = false
+    let seconds: u64 = 0
+    let start = prefix.len()
+    while start < text.len() {
+        let end = text.find_from("&", start) ?? text.len()
+        let part: view str = text[start..end]
+        start = end + 1
+        let at = part.find("=") catch { _ => fail StoreSignInOutcome.Failed }
+        let key: view str = part[..at]
+        if key.contains("%") { fail .Failed }
+        let value: view str = part[at + 1..]
+        match key {
+            "state" if !state && value == proof.state => state = true,
+            "access_token" if token.expose().is_empty() && !value.is_empty() => {
+                let decoded = ""
+                std.enc.push_percent_decode_form(mut decoded, value) catch { _ => fail StoreSignInOutcome.Failed }
+                token = std.Redacted.new(move decoded)
+            },
+            "expires_in" if seconds == 0 => {
+                seconds = std.num.parse_u64(value) catch { _ => fail StoreSignInOutcome.Failed }
+                if seconds == 0 { fail .Failed }
+            },
+            "error" | "state" | "access_token" | "expires_in" => fail .Failed,
+            _ => (),
+        }
+    }
+    if !state || !valid_access_token(token) { fail .Failed }
+    // Microsoft may omit the intermediate ticket lifetime. Only NotAfter is persisted.
+    let expires_at = if spec.provider == "xbox" { "" } else { relative_expiry(seconds)? }
+    StoreCredential { token, expires_at }
+}
+
+priv fn valid_access_token(token: std.Redacted<str>) -> bool {
+    let text: view str = token.expose()
+    if text.len() < MIN_SECRET || text.len() > 8192 { return false }
+    for i in 0..text.len() {
+        if text.byte(i) <= 32 || text.byte(i) >= 127 { return false }
+    }
+    true
+}
+
+priv fn redeem_code(spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, client: str, endpoint: str) -> StoreCredential
+    needs { std.sys.Clock, PluginKeys, PluginWeb } fails { StoreSignInOutcome } {
+    let grant = match code_signin(spec, proof, client) {
+        .Exchange(exchange) => exchange.clone(),
+        .Cancelled => fail .Cancelled,
+        .TimedOut => fail .TimedOut,
+        .CleanupFailed => fail .CleanupFailed,
+        .Unsupported => fail .Unsupported,
+        .NotConfigured => fail .NotConfigured,
+        .Failed => fail .Failed,
+    }
+    let form = "grant_type=authorization_code&client_id=${percent(client)}&redirect_uri=${percent(spec.callback_prefix)}"
+    if spec.provider == "epic" { form.push("&token_type=eg1") }
+    if spec.provider == "playstation" { form.push("&token_format=jwt") }
+    let body = std.Redacted.new("$form&code=${percent(grant.code.expose())}&code_verifier=${percent(grant.verifier.expose())}")
+    let response = store_exchange(endpoint, body, false)?
+    let data: view str = response.expose()
+    let json = std.json.Cursor.new(data)
+    let token = std.Redacted.new(json.str_or("access_token", "") ?? "")
+    let expires_at = if spec.provider == "epic" { json.str_or("expires_at", "") ?? "" }
+        else { relative_expiry((try { json.field("expires_in")?.as_u64()? }).ok() ?? 0)? }
+    StoreCredential { token, expires_at }
+}
+
+/// The key adapter is not a general-purpose network capability. Match the complete URL
+/// again at the WinHTTP boundary, before combining anything with a secret.
+pub fn allowed_store_post(request: WebRequest) -> bool {
+    if request.method != "POST" || !request.query.is_empty() || request.max_bytes > 65_536 { return false }
+    if request.url == playcaddy.auth.XBOX_USER || request.url == playcaddy.auth.XBOX_XSTS { return true }
+    for id in ["gog", "epic", "playstation"] {
+        if playcaddy.auth.store_grant(id) is .Code(endpoint) && request.url == endpoint { return true }
+    }
+    false
+}
+
+/// One POST per grant. Never follow a Location or retry a consumed authorization code.
+priv fn store_exchange(endpoint: str, body: std.Redacted<str>, xbox: bool) -> std.Redacted<str>
+    needs { PluginWeb, std.sys.Clock } fails { StoreSignInOutcome } {
+    let request = WebRequest { url: endpoint.clone(), method: "POST", accept: "application/json", body: body.clone(), max_bytes: 65_536,
+        kind: if xbox { "application/json" } else { "application/x-www-form-urlencoded" } }
+    if xbox { request.headers.push(("x-xbl-contract-version", std.Redacted.new("1"))) }
+    let ticket = PluginWeb.ask(request)
+    for _ in 0..1000 {
+        if PluginWeb.answer(ticket) is .Some(reply) {
+            let .Answer { status: 200, body: bytes, .. } = reply else { fail .Failed }
+            if bytes.len() > request.max_bytes { fail .Failed }
+            let response = std.Redacted.new(std.text.from_utf8_slice(bytes) catch { _ => fail StoreSignInOutcome.Failed })
+            let text: view str = response.expose().trim_view()
+            let c = std.json.Cursor.new(text)
+            let .Ok(raw) = (try c.raw()) else { fail .Failed }
+            if raw.len() != text.len() || !text.starts_with("{") || !valid_exchange_fields(c) { fail .Failed }
+            return response
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    PluginWeb.forget(ticket)
+    fail .TimedOut
+}
+
+/// Do not select one of several conflicting credentials or expiry dates.
+priv fn valid_exchange_fields(json: std.json.Cursor) -> bool {
+    let fields = json
+    let seen: Vec<str> = []
+    loop {
+        let .Ok(next) = (try fields.next_field()) else { return false }
+        let .Some(field) = next else { return true }
+        let .Ok(key) = (try field.key_str()) else { return false }
+        if key == "error" { return false }
+        if key is "access_token" | "expires_in" | "expires_at" | "Token" | "NotAfter" | "DisplayClaims" {
+            if seen.contains(key) { return false }
+            seen.push(key)
+        }
+    }
+}
+
+priv struct XboxTicket { token: std.Redacted<str>, hash: std.Redacted<str>, expiry: str }
+
+priv fn xbox_ticket(endpoint: str, body: std.Redacted<str>) -> XboxTicket
+    needs { PluginWeb, std.sys.Clock } fails { StoreSignInOutcome } {
+    let response = store_exchange(endpoint, body, true)?
+    let data: view str = response.expose()
+    let json = std.json.Cursor.new(data)
+    let token = std.Redacted.new(json.str_or("Token", "") ?? "")
+    let hash = std.Redacted.new((try { json.field("DisplayClaims")?.field("xui")?.index(0)?.field("uhs")?.as_str()? }).ok() ?? "")
+    if !valid_access_token(token) || hash.expose().is_empty() || hash.expose().contains(";") { fail .Failed }
+    XboxTicket { token, hash, expiry: json.str_or("NotAfter", "") ?? "" }
+}
+
+priv fn xbox_session(access: std.Redacted<str>) -> StoreCredential needs { PluginWeb, std.sys.Clock } fails { StoreSignInOutcome } {
+    let user = std.Redacted.new("{\"Properties\":{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\",\"RpsTicket\":${std.json.encode("d=${access.expose()}")}},\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}")
+    let xbl = xbox_ticket(playcaddy.auth.XBOX_USER, user)?
+    let request = std.Redacted.new("{\"Properties\":{\"SandboxId\":\"RETAIL\",\"UserTokens\":[${std.json.encode(xbl.token.expose())}]},\"RelyingParty\":\"http://xboxlive.com\",\"TokenType\":\"JWT\"}")
+    let xsts = xbox_ticket(playcaddy.auth.XBOX_XSTS, request)?
+    if xsts.hash.expose() != xbl.hash.expose() { fail .Failed }
+    StoreCredential { token: std.Redacted.new("${xsts.hash.expose()};${xsts.token.expose()}"), expires_at: xsts.expiry }
+}
