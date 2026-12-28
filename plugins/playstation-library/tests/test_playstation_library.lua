@@ -131,6 +131,25 @@ test('a list that stops before its end is said as far as it got, and what came i
     end
 end)
 
+test('a page sent twice, half repeated or with another total is not the whole list', function()
+    local function page(total, ids)
+        return '{"titles":[{"name":"A","titleId":"' .. ids:gsub(',', '"},{"name":"A","titleId":"') .. '"}],"totalItemCount":' .. total .. '}'
+    end
+    for answers, count in pairs({
+        [{page(3, 'A'), page(3, 'A'), page(3, 'C')}] = '1 de tus 3 juegos',
+        [{page(4, 'A,B'), page(4, 'B,C')}] = '3 de tus 4 juegos',
+        [{page(3, 'A'), page(4, 'B'), page(4, 'C,D')}] = '2 de tus 4 juegos',
+        [{page(3, 'A,B'), page(2, 'C')}] = '3 de tus juegos'}) do
+        local n = 0
+        calls, web = {}, function(url)
+            if url:find('/trophyTitles', 1, true) then return '{"status_code":200,"body":"{\\"trophyTitles\\":[],\\"totalItemCount\\":0}"}' end
+            n = n + 1
+            return encode({status_code = 200, body = answers[n]})
+        end
+        assert(background().error == 'Se trajeron ' .. count .. ' de PlayStation, el resto sigue como estaba' and not kv.last)
+    end
+end)
+
 test('one list that fails keeps what the other gave, and is a failure in plain words', function()
     local good = lists('{"titles":[{"titleId":"CUSA1","name":"One"}],"totalItemCount":1}')
     web = function(url) return url:find('/trophyTitles', 1, true) and '{"status_code":429,"body":""}' or good(url) end

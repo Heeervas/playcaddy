@@ -14,7 +14,8 @@ handle that the app gives (`auth.request`) and adds to `http.request`.
 
 Titles are never compared: two versions of a game share it. Nothing is ever said to be installed or not. Without
 an account a sync does nothing; pressed by him, it says to connect the account first. A list is finished
-only when all that PlayStation announced (`totalItemCount`) has come. Otherwise what came is kept and he reads how many
+only when as many different games came as PlayStation announced (`totalItemCount`). A page without a new one or with
+another total ends it. Otherwise what came is kept and he reads how many
 of his games that was. One call has steps for some 200 games with their trophies, without the parts of an answer that
 are not used, which are cut out before reading it.
 

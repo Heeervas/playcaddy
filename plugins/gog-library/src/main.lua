@@ -182,7 +182,7 @@ local function failure(code)
 end
 -- The list ended before its end: he reads how far it got.
 local function partial(found, what)
-    local got = encode(#found.items) .. ' de tus ' .. (found.total and encode(found.total) .. ' ' or '') .. what
+    local got = encode(#found.items) .. ' de tus ' .. (found.total and found.total > #found.items and encode(found.total) .. ' ' or '') .. what
     return encode({ok = false, code = 'partial', error = 'Se trajeron ' .. got .. ' de ' .. label .. ', el resto sigue como estaba'})
 end
 
@@ -256,23 +256,31 @@ local function fetch(url, handle, room)
     if type(body) == 'string' and #body <= room then return document(body), room - #body end
 end
 
--- The list of his games, `whole` only when the last page that GOG announced has been read.
+-- The list of his games, `whole` only when every page came and has as many different games as GOG announced. A page
+-- without a new game, or another total than before, ends it: pages that move while they are read leave games out.
 local function web_games(handle)
     local found, room = {items = {}}, READABLE
-    local number, last = 0, 1
-    while number < last do
+    local number, pages, seen, unreadable = 0, nil, {}, 0
+    while number < (pages or 1) do
         local page
         page, room = fetch(endpoint .. encode(number + 1), handle, room)
         if not record(page) or not is_list(page.products) then return found end
-        number, last = number + 1, valid_id(page.totalPages) and page.totalPages or last
-        found.total = valid_id(page.totalProducts) and page.totalProducts or nil
-        if #page.products == 0 and last > 1 then return found end
+        number = number + 1
+        local last, total = valid_id(page.totalPages) and page.totalPages or 1, valid_id(page.totalProducts) and page.totalProducts or 0
+        local moved, before = pages and (last ~= pages or total ~= found.total), #found.items
+        pages, found.total = pages or last, math.max(total, found.total or 0)
         for _, item in ipairs(page.products) do
             local id = record(item) and store_id(item.id)
-            if id then found.items[#found.items + 1] = game(id, item.title) end
+            if not id then
+                unreadable = unreadable + 1
+            elseif not seen[id] then
+                seen[id] = true
+                found.items[#found.items + 1] = game(id, item.title)
+            end
         end
+        if moved or pages > 1 and #found.items == before then return found end
     end
-    found.whole = true
+    found.whole = #found.items + unreadable >= found.total
     return found
 end
 

@@ -117,7 +117,6 @@ end
 
 test('every page is read', function()
     web = pages(function() end)
-    local rows, count = nil, nil
     assert(background().ok)
     local rows, count = proposed()
     assert(count == 3 and rows['3'].name == 'G' and #sent('http.request') == 3)
@@ -131,6 +130,18 @@ test('a list that stops before its end is said as far as it got, and nothing goe
         assert(reply.code == 'partial' and reply.error == 'Se trajeron 2 de tus 3 juegos de GOG, el resto sigue como estaba')
         local rows, count = proposed()
         assert(count == 2 and rows['1'].is_installed == nil and not kv.last)
+    end
+end)
+
+test('a page sent twice, half repeated or with another total is not the whole list', function()
+    local function page(total, ids) return '{"totalPages":3,"totalProducts":' .. total .. ',"products":[{"id":' .. ids:gsub(',', '},{"id":') .. '}]}' end
+    for answers, count in pairs({
+        [{page(3, '1'), page(3, '1'), page(3, '3')}] = '1 de tus 3 juegos',
+        [{page(6, '1,2'), page(6, '2,3'), page(6, '4,5')}] = '5 de tus 6 juegos',
+        [{page(3, '1'), page(4, '2'), page(4, '3')}] = '2 de tus 4 juegos',
+        [{page(3, '1'), page(2, '2,3,4'), page(2, '5')}] = '4 de tus juegos'}) do
+        calls, web = {}, pages(function(n) return answers[n] end)
+        assert(background().error == 'Se trajeron ' .. count .. ' de GOG, el resto sigue como estaba' and not kv.last)
     end
 end)
 

@@ -183,7 +183,7 @@ local function failure(code)
 end
 -- The list ended before its end: he reads how far it got.
 local function partial(found, what)
-    local got = encode(#found.items) .. ' de tus ' .. (found.total and encode(found.total) .. ' ' or '') .. what
+    local got = encode(#found.items) .. ' de tus ' .. (found.total and found.total > #found.items and encode(found.total) .. ' ' or '') .. what
     return encode({ok = false, code = 'partial', error = 'Se trajeron ' .. got .. ' de ' .. label .. ', el resto sigue como estaba'})
 end
 
@@ -325,28 +325,40 @@ local function propose(rows, step)
     return not failed, sent
 end
 
--- One of the two lists, `whole` only when all that PlayStation announced has been read.
+-- One of the two lists, `whole` only when it has as many different games as PlayStation announced. `key` is the field
+-- of their id. A page without a new one, or another total than before, ends it: pages that move while they are read
+-- leave games out.
 local PAGE = 100
-local function all_pages(url, field, handle, room)
-    local found, offset = {items = {}}, 0
+local function all_pages(url, field, key, handle, room)
+    local found, offset, first, seen, unreadable = {items = {}}, 0, nil, {}, 0
     while true do
         local page
         page, room = fetch(url .. '?limit=' .. encode(PAGE) .. '&offset=' .. encode(offset), handle, room)
         found.room = room
         if not record(page) then return found end
-        local items, total = page[field], page.totalItemCount
-        found.total = valid_id(total) and total or nil
+        local items, total = page[field], valid_id(page.totalItemCount) and page.totalItemCount or 0
+        local moved, before = first and total ~= first, #found.items
+        first, found.total = first or total, math.max(total, found.total or 0)
         if not is_list(items) then
-            found.whole = total == 0
+            found.whole = page.totalItemCount == 0 and not moved
             return found
         end
-        for _, item in ipairs(items) do found.items[#found.items + 1] = item end
+        for _, item in ipairs(items) do
+            local id = record(item) and store_id(item[key])
+            if not id then
+                unreadable = unreadable + 1
+            elseif not seen[id] then
+                seen[id] = true
+                found.items[#found.items + 1] = item
+            end
+        end
         offset = offset + #items
-        if offset >= (found.total or 0) and (found.total or #items < PAGE) then
-            found.whole = true
+        if moved then return found end
+        if offset >= total and (total > 0 or #items < PAGE) then
+            found.whole = #found.items + unreadable >= total
             return found
         end
-        if #items == 0 then return found end
+        if #found.items == before then return found end
     end
 end
 
@@ -401,8 +413,8 @@ local function sync(p, pressed, target)
         return pressed and failure('no_account') or '{"ok":true,"proposed":0}'
     end
     rpc('jobs.progress', {job_id = p.job_id, status = 'Buscando tus juegos de ' .. label})
-    local played = all_pages(PLAYED, 'titles', handle, READABLE)
-    local trophies = all_pages(TROPHIES, 'trophyTitles', handle, played.room)
+    local played = all_pages(PLAYED, 'titles', 'titleId', handle, READABLE)
+    local trophies = all_pages(TROPHIES, 'trophyTitles', 'npCommunicationId', handle, played.room)
     local rows, by_trophies = played_rows(played.items)
     add_trophies(rows, by_trophies, trophies.items)
     if target then
