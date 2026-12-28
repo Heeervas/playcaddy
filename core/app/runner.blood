@@ -40,11 +40,16 @@ priv struct PluginRun {
     /// The last call it was refused, to explain a failure.
     refused: str = "",
     errors: str = "",
+    /// The web address whose answer the child is waiting for.
+    web: Option<WebWait> = .None,
     /// What it has shown so far, when that is its work.
     parts: Vec<ViewPart> = [],
     /// Its work is over; only the child's own end is left.
     ended: bool = false,
 }
+
+/// What plugins changed that somebody may be looking at.
+pub struct PluginChange { pub pictures: Vec<(i64, str, str)> }
 
 pub struct PluginRunner {
     priv runs: Vec<PluginRun> = [],
@@ -54,8 +59,9 @@ pub struct PluginRunner {
     /// A plugin changed the library since the rows were last read.
     priv stale: bool = false,
     priv next_reload: u64 = 0,
-    /// What he looks at may show something a plugin has changed since.
-    priv changed: bool = false,
+    /// Pictures put in place since `take_change`: the game, the role and the file.
+    priv pictures: Vec<(i64, str, str)> = [],
+    priv change: Option<PluginChange> = .None,
 }
 
 pub fn PluginRunner.new() -> PluginRunner { PluginRunner {} }
@@ -63,8 +69,8 @@ pub fn PluginRunner.new() -> PluginRunner { PluginRunner {} }
 /// Whether a child is alive and its messages should not wait.
 pub fn PluginRunner.busy(r: PluginRunner) -> bool { !r.runs.is_empty() || !r.asks.is_empty() }
 
-/// True once after a plugin has changed the library and `app.games` has the new rows.
-pub fn PluginRunner.take_change(mut r: PluginRunner) -> bool { std.mem.replace(mut r.changed, false) }
+/// Given once after plugins have changed the library, when `app.games` has the new rows.
+pub fn PluginRunner.take_change(mut r: PluginRunner) -> Option<PluginChange> { std.mem.take(mut r.change) }
 
 /// Asks a plugin what it shows. The answer comes later in `take_views`, also when the plugin fails.
 pub fn PluginRunner.ask(mut r: PluginRunner, ask: ViewAsk) {
@@ -78,7 +84,7 @@ pub fn PluginRunner.take_views(mut r: PluginRunner) -> Vec<PluginView> { std.mem
 
 /// One step for every child, and the next work if there is room for it.
 pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren, PluginWeb } fails { AppError } {
     let now = std.sys.Clock.now()
     let problem: Option<AppError> = .None
     let runs = std.mem.take(mut runner.runs)
@@ -89,13 +95,13 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
             problem = .Some(e)
             true
         } }
-        if alive { runner.runs.push(move next) } else { PluginChildren.close(next.child) }
+        if alive { runner.runs.push(move next) } else { end_child(next) }
     }
     if problem is .Some(e) { fail e }
     if runner.stale && now >= runner.next_reload && runner.runs.find_index({ r => !r.ended && r.purpose is .Job(_) }).is_none() {
         runner.stale = false
         runner.next_reload = now + RELOAD_EVERY
-        runner.changed = true
+        runner.change = .Some(PluginChange { pictures: std.mem.take(mut runner.pictures) })
         reload_library(mut app)
     }
     while runner.runs.len() < MAX_CHILDREN && !runner.asks.is_empty() {
@@ -111,10 +117,15 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
     }
 }
 
+priv fn end_child(run: PluginRun) needs { PluginChildren, PluginWeb } {
+    PluginChildren.close(run.child)
+    if run.web is .Some(wait) { PluginWeb.forget(wait.ticket) }
+}
+
 /// Ends every child now and gives its job back to the queue.
-pub fn AppRuntime.stop_plugins(mut app: AppRuntime, mut runner: PluginRunner) needs { std.sys.Fs, std.sys.Clock, PluginChildren } {
+pub fn AppRuntime.stop_plugins(mut app: AppRuntime, mut runner: PluginRunner) needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginWeb } {
     if runner.runs.is_empty() { return }
-    for run in runner.runs { PluginChildren.close(run.child) }
+    for run in runner.runs { end_child(run) }
     let _ = try {
         let db = raw_connection(app.root)?
         defer bsqlite.Database.close(move db)
@@ -214,7 +225,7 @@ priv fn work_for(app: AppRuntime, job: playcaddy.model.JobRecord) -> playcaddy.p
 
 /// Moves the bytes that are ready and answers what the child asked. False once it can be closed.
 priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, now: u64) -> bool
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren, PluginWeb } fails { AppError } {
     if run.paused { run.deadline += now - run.seen }
     run.seen = now
     if run.ended {
@@ -228,6 +239,7 @@ priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: Plu
     // A child whose calls are not answered does nothing: that is the pause.
     if run.paused { return true }
     if now >= run.deadline { return fail_run(mut app, mut run, mut runner, "Tardó demasiado")? }
+    take_web(app, mut run, mut runner)?
     // Read first whether it has ended, so that its last words are never lost.
     let ended = PluginChildren.ended(run.child)
     read_errors(mut run)
@@ -286,7 +298,7 @@ priv fn read_errors(mut run: PluginRun) needs { PluginChildren } {
 }
 
 priv fn take_call(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, id: jsonrpc.Id, method: str, params: str)
-    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, PluginWeb } fails { AppError } {
     let .Job(job) = run.purpose else {
         // To show something is only to look.
         if !(method is "games.query" | "sessions.query" | "kv.get") { return run.talk.refuse(id, "only reads are answered while the plugin is asked what it shows") }
@@ -294,6 +306,17 @@ priv fn take_call(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner,
         return match answer_call(app, viewer, method, params)? { .Reply(result) => run.talk.reply(id, result), .Refuse(reason) => run.talk.refuse(id, reason) }
     }
     let writer = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone(), job: job.id, interactive: job.priority == .Interactive }
+    if method is "http.request" | "media.import" {
+        let now: Option<HostAnswer> = .None
+        if method == "media.import" { now = import_media(app, mut run, writer, id, params)? }
+        else if begin_web(mut run, id, params, .Text) is .Some(reason) { now = .Some(.Refuse(reason)) }
+        match now {
+            .Some(.Reply(result)) => run.talk.reply(id, result),
+            .Some(.Refuse(reason)) => run.talk.refuse(id, reason),
+            .None => (),
+        }
+        return
+    }
     let answer = if method is "jobs.enqueue" | "jobs.progress" { answer_job(app, writer, job, method, params)? } else { answer_call(app, writer, method, params)? }
     match answer {
         .Reply(result) => {
