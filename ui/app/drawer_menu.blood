@@ -40,7 +40,7 @@ priv struct MenuStep {
     plugin: str = "",
     /// The lit line by what it does, since lines come and go while plugins answer.
     lit: Option<MenuAct> = .None,
-    /// He came with the keyboard: the first line is lit until he chooses another.
+    /// He came with the keyboard and there is no line to do anything yet: the first that comes is lit, and stays so by what it does.
     first: bool = false,
     anchor: Option<f32> = .None,
     hold: Option<playcaddy.renderer.MenuHold> = .None,
@@ -50,10 +50,15 @@ priv struct MenuStep {
 priv struct MenuAim {
     /// It has moved since the menu opened or since the last key.
     on: bool = false,
-    /// Where it last was on the line whose submenu is open, how near it has got to that, and until when it may cross other lines.
+    /// It has moved, or a menu under it has, since `menu_aim` last looked; without that it looks again only when this is due.
+    moved: bool = false,
+    due: Option<u64> = .None,
+    /// It is on the line whose submenu is open. The time to get there starts when it leaves, however long it rested.
+    home: bool = false,
+    /// Where it last was on that line, how near it has got to the submenu since, and until when it may cross other lines.
     from_x: f32 = 0.0,
     from_y: f32 = 0.0,
-    nearest: f32 = 0.0,
+    nearest: Option<f32> = .None,
     until: u64 = 0,
     /// The line under it, and since when.
     over: Option<(u64, MenuAct)> = .None,
@@ -61,6 +66,7 @@ priv struct MenuAim {
 }
 
 /// A menu as it is on screen: its card and the part of each line in sight, by the line's id.
+@derive(Eq)
 priv struct MenuSpot { card: ui.Rect, rows: Vec<(str, ui.Rect)> = [] }
 
 /// Resting this long on a line opens its submenu.
@@ -73,6 +79,12 @@ priv struct MenuState {
     /// The root and what is open from it. Never empty.
     steps: Vec<MenuStep> = [MenuStep {}],
     aim: MenuAim = MenuAim {},
+    /// What each line on screen does, menu by menu as `menu_view` last showed them, and how often it has.
+    acts: Vec<Vec<MenuAct>> = [],
+    version: u64 = 0,
+    /// Where the menus are on screen, and the frame and version that was read from.
+    spots: Vec<Option<MenuSpot>> = [],
+    seen: Option<(u64, u64)> = .None,
     /// The window it was placed in.
     window: ui.Size = ui.Size { w: 0.0, h: 0.0 },
     /// The plugins that had answered when he opened their list, by name; a late one goes after them.
@@ -239,45 +251,55 @@ priv fn menu_view(mut live: Live) {
         live.state.chrome.drawer.menu.open = false
         return
     }
-    menu_prune(mut live)
-    let m = live.drawer.menu.clone()
-    let name = if live.rows.get_view(m.game) is .Some(row) { row.name.clone() } else { "" }
+    let game = live.drawer.menu.game
+    let name = if live.rows.get_view(game) is .Some(row) { row.name.clone() } else { "" }
     let panes: Vec<playcaddy.renderer.MenuPane> = []
-    for i in 0..m.steps.len() {
-        let step = m.steps[i]
+    let acts: Vec<Vec<MenuAct>> = []
+    while panes.len() < live.drawer.menu.steps.len() {
+        let i = panes.len()
         let lines = lines_at(live, i)
+        menu_bind(mut live, i, lines)
+        let step = live.drawer.menu.steps[i].clone()
+        let cursor = lit_line(step, lines)
         let title = match step.level { .Root => name.clone(), .Status => "Estado", .Score => "Tu nota", .Categories => "Categorías", .Links => "Enlaces", .Plugins => "Plugins", .Offers => offers_name(live, step.plugin), .Remove => "Eliminar de la biblioteca" }
         let text = if step.level == .Remove { "$name dejará de estar en PlayCaddy, con su tiempo de juego y tus notas. Lo que tengas instalado no se toca." } else { "" }
-        let rows = if step.level == .Plugins { live.drawer.manifests.count({ x => slots_of(live, x, Looked { game: m.game }).contains("game.context_actions") }) } else { 0 }
-        panes.push(playcaddy.renderer.MenuPane { title, text, items: [l.1.clone() for l in lines], cursor: lit_line(step, lines), rows, anchor: step.anchor, hold: step.hold })
+        let rows = if step.level == .Plugins { live.drawer.manifests.count({ x => slots_of(live, x, Looked { game }).contains("game.context_actions") }) } else { 0 }
+        panes.push(playcaddy.renderer.MenuPane { title, text, items: [l.1.clone() for l in lines], cursor, rows, anchor: step.anchor, hold: step.hold })
+        acts.push([l.0.clone() for l in lines])
+        // A submenu whose line is gone goes with it.
+        if cursor == playcaddy.renderer.MENU_NONE { live.drawer.menu.steps.truncate(i + 1) }
     }
-    live.state.chrome.drawer.menu = playcaddy.renderer.MenuView { open: true, x: m.x, y: m.y, panes }
+    live.drawer.menu.acts = move acts
+    live.drawer.menu.version += 1
+    live.state.chrome.drawer.menu = playcaddy.renderer.MenuView { open: true, x: live.drawer.menu.x, y: live.drawer.menu.y, panes }
 }
 
 /// Which line is lit: the one that does the same as before, wherever it is now.
 priv fn lit_line(step: MenuStep, lines: Vec<(MenuAct, playcaddy.renderer.MenuItem)>) -> u64 {
     if step.lit is .Some(act) && lines.find_index({ l => l.0 == act }) is .Some(at) { return at }
-    // "Un momento" gives way to the first answer.
-    if step.first && !lines.is_empty() && (step.lit.is_none() || step.lit == .Some(.Nothing)) { 0 } else { playcaddy.renderer.MENU_NONE }
+    if step.first && !lines.is_empty() { 0 } else { playcaddy.renderer.MENU_NONE }
 }
 
 priv fn menu_light(mut live: Live, pane: u64, act: Option<MenuAct>) {
+    // "Un momento" still gives way to the first answer.
+    live.drawer.menu.steps[pane].first = live.drawer.menu.steps[pane].first && act == .Some(.Nothing)
     live.drawer.menu.steps[pane].lit = act.clone()
-    live.drawer.menu.steps[pane].first = false
 }
 
-/// A submenu whose line is gone goes with it.
-priv fn menu_prune(mut live: Live) {
-    for i in 0..live.drawer.menu.steps.len() - 1 {
-        let lines = lines_at(live, i)
-        if lit_line(live.drawer.menu.steps[i], lines) == playcaddy.renderer.MENU_NONE { return live.drawer.menu.steps.truncate(i + 1) }
-    }
+/// Who came with the keyboard has the first line that does something, by what it does: the next answer may put another in its place.
+priv fn menu_bind(mut live: Live, pane: u64, lines: Vec<(MenuAct, playcaddy.renderer.MenuItem)>) {
+    if !live.drawer.menu.steps[pane].first || lines.is_empty() || lines[0].0 == .Nothing { return }
+    let kept = live.drawer.menu.steps[pane].lit is .Some(act) && lines.any({ l => l.0 == act })
+    if !kept { live.drawer.menu.steps[pane].lit = .Some(lines[0].0.clone()) }
+    live.drawer.menu.steps[pane].first = false
 }
 
 /// Opens what a line leads to beside its menu, in the place of whatever was open there. `keys` lights its first line.
 priv fn menu_into(mut live: Live, pane: u64, act: MenuAct, keys: bool) {
     let open = pane + 1 < live.drawer.menu.steps.len() && live.drawer.menu.steps[pane].lit == .Some(act.clone())
     menu_light(mut live, pane, .Some(act.clone()))
+    // The pointer may set off for it at once, before it is even drawn.
+    if !keys { menu_home(mut live) }
     if open {
         // The pointer had opened it already.
         if keys { live.drawer.menu.steps[pane + 1].first = true }
@@ -292,6 +314,21 @@ priv fn menu_into(mut live: Live, pane: u64, act: MenuAct, keys: bool) {
     }
     if step.level == .Plugins { live.drawer.menu.order = [p.id.clone() for p in live.drawer.manifests if live.looks.actions.any({ a => a.plugin == p.id })] }
     live.drawer.menu.steps.push(move step)
+}
+
+/// The pointer is on the line whose submenu is open: from here it sets off.
+priv fn menu_home(mut live: Live) {
+    live.drawer.menu.aim.home = true
+    live.drawer.menu.aim.from_x = live.drawer.x
+    live.drawer.menu.aim.from_y = live.drawer.y
+    live.drawer.menu.aim.nearest = .None
+}
+
+/// It has set off, and has this long to get nearer.
+priv fn menu_leave(mut live: Live, now: u64) {
+    if !live.drawer.menu.aim.home { return }
+    live.drawer.menu.aim.home = false
+    live.drawer.menu.aim.until = now + MENU_GRACE
 }
 
 /// Closes the innermost submenu. The line it came from is lit again.
@@ -399,12 +436,18 @@ priv fn menu_save(mut live: Live, before: playcaddy.model.GameForm, after: playc
 
 /// The keyboard is always in the innermost open menu.
 priv fn menu_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool {
-    let items = menu_items(live)
-    if items.is_empty() { return true }
     let pane = live.drawer.menu.steps.len() - 1
     live.drawer.menu.follow = true
     // The pointer has to move again before it counts.
     live.drawer.menu.aim = MenuAim {}
+    // Also out of a submenu that has no lines.
+    if key is .Left | .Backspace {
+        menu_back(mut live)
+        return true
+    }
+    let items = menu_items(live)
+    if items.is_empty() { return true }
+    menu_bind(mut live, pane, items)
     let lit = lit_line(live.drawer.menu.steps[pane], items)
     let none = lit == playcaddy.renderer.MENU_NONE
     if none && key is .Enter | .Space | .Right {
@@ -440,7 +483,6 @@ priv fn menu_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool {
     if to is .Some(i) { menu_light(mut live, pane, .Some(items[i].0.clone())) }
     // The question before removing a game asks for Enter.
     else if key is .Enter | .Space || (key == .Right && items[at].1.sub) { menu_do(mut live, pane, items[at].0, true, now) }
-    else if key is .Left | .Backspace { menu_back(mut live) }
     true
 }
 
@@ -467,7 +509,18 @@ priv fn menu_follow(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rende
 
 /// The pointer has moved over an open menu. Only noted: `menu_tick` looks at where it is once per turn.
 priv fn menu_moved(mut live: Live, x: f32, y: f32) {
-    if live.state.chrome.drawer.menu.open && (x != live.drawer.x || y != live.drawer.y) { live.drawer.menu.aim.on = true }
+    if !live.state.chrome.drawer.menu.open || (x == live.drawer.x && y == live.drawer.y) { return }
+    live.drawer.menu.aim.on = true
+    live.drawer.menu.aim.moved = true
+}
+
+/// Whether the places of the menus have to be read again: once for each frame that may have moved them and each time
+/// `menu_view` wrote them.
+priv fn menu_stale(mut live: Live, frame: u64) -> bool {
+    let now = (frame, live.drawer.menu.version)
+    if live.drawer.menu.seen == .Some(now) { return false }
+    live.drawer.menu.seen = .Some(now)
+    true
 }
 
 /// Where the open menus are on screen; none for one that another covers or that is not drawn yet.
@@ -492,8 +545,8 @@ priv fn menu_spots(live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>) 
     out
 }
 
-/// Once per turn while the menu is open, against the clock of the turn: it asks for no frame until a line, a
-/// submenu or a place has changed.
+/// Once per turn while the menu is open, against the clock of the turn. It asks for no frame until a line, a submenu or
+/// a place has changed, and with nothing new on screen it reads no places either.
 priv fn menu_tick(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>, now: u64) {
     if !live.focused || !live.state.chrome.drawer.menu.open { return }
     let changed = false
@@ -507,9 +560,17 @@ priv fn menu_tick(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg
             live.drawer.menu.steps[0].hold = .None
         }
     } else {
-        let spots = menu_spots(live, scene)
-        changed = menu_settle(mut live, spots)
+        // A frame that only paints what is under the pointer moves nothing; any other may have laid out or scrolled.
+        if menu_stale(mut live, scene.frames.wrapping_sub(scene.hover_fast_hits)) {
+            let spots = menu_spots(live, scene)
+            // A line that comes under a pointer at rest counts as if he had moved to it.
+            if spots != live.drawer.menu.spots { live.drawer.menu.aim.moved = true }
+            changed = menu_settle(mut live, spots)
+            live.drawer.menu.spots = move spots
+        }
+        let spots = std.mem.take(mut live.drawer.menu.spots)
         if menu_aim(mut live, spots, now) { changed = true }
+        live.drawer.menu.spots = move spots
     }
     if !changed { return }
     menu_view(mut live)
@@ -538,10 +599,15 @@ priv fn menu_settle(mut live: Live, spots: Vec<Option<MenuSpot>>) -> bool {
     changed
 }
 
-/// What the pointer does where it is now. True when something on screen has to change.
+/// What the pointer does where it is now, when it or a menu has moved or a wait is over. True when something on screen
+/// has to change.
 priv fn menu_aim(mut live: Live, spots: Vec<Option<MenuSpot>>, now: u64) -> bool {
     if !live.drawer.pointed { live.drawer.menu.aim = MenuAim {} }
     if !live.drawer.menu.aim.on { return false }
+    let due = live.drawer.menu.aim.due is .Some(when) && now >= when
+    if !live.drawer.menu.aim.moved && !due { return false }
+    live.drawer.menu.aim.moved = false
+    live.drawer.menu.aim.due = .None
     let at = (live.drawer.x, live.drawer.y)
     let under: Option<(u64, str)> = .None
     for i in 0..std.num.min(spots.len(), live.drawer.menu.steps.len()) {
@@ -552,17 +618,22 @@ priv fn menu_aim(mut live: Live, spots: Vec<Option<MenuSpot>>, now: u64) -> bool
     // Over a title, a rule or outside, all stays as it is.
     let .Some((pane, id)) = under else {
         live.drawer.menu.aim.over = .None
+        menu_leave(mut live, now)
         return false
     }
-    let lines = lines_at(live, pane)
-    let .Some(which) = lines.find_index({ l => l.1.id == id }) else { return false }
-    let act = lines[which].0.clone()
+    if pane >= live.drawer.menu.acts.len() { return false }
+    // What is on screen, as `menu_view` wrote it.
+    let .Some(which) = live.state.chrome.drawer.menu.panes[pane].items.find_index({ l => l.id == id }) else { return false }
+    let act = live.drawer.menu.acts[pane][which].clone()
+    let sub = live.state.chrome.drawer.menu.panes[pane].items[which].sub
     let last = live.drawer.menu.steps.len() - 1
     if live.drawer.menu.aim.over != .Some((pane, act.clone())) {
         live.drawer.menu.aim.over = .Some((pane, act.clone()))
         live.drawer.menu.aim.since = now
     }
     if pane < last {
+        let home = live.drawer.menu.steps[pane].lit == .Some(act.clone())
+        if home { menu_home(mut live) } else { menu_leave(mut live, now) }
         let card = if pane < spots.len() && spots[pane] is .Some(s) { s.card } else { return false }
         // The next one in sight: a third menu may have taken the place of the second.
         let next: Option<ui.Rect> = .None
@@ -574,32 +645,39 @@ priv fn menu_aim(mut live: Live, spots: Vec<Option<MenuSpot>>, now: u64) -> bool
         }
         // None yet: it has just been opened.
         let .Some(child) = next else { return false }
-        let edge = if child.x < card.x { child.x + child.w } else { child.x }
-        let far = std.f32.abs(edge - at.0)
-        if live.drawer.menu.steps[pane].lit == .Some(act.clone()) {
-            live.drawer.menu.aim.from_x = at.0
-            live.drawer.menu.aim.from_y = at.1
-            live.drawer.menu.aim.nearest = far
-            live.drawer.menu.aim.until = now + MENU_GRACE
+        if home {
             // Out of the submenu again: none of its lines is under the pointer.
             let was = live.drawer.menu.steps[last].lit.is_some() || live.drawer.menu.steps[last].first
             menu_light(mut live, last, .None)
             return was
         }
+        let edge = if child.x < card.x { child.x + child.w } else { child.x }
+        let far = std.f32.abs(edge - at.0)
+        let nearest = live.drawer.menu.aim.nearest ?? std.f32.abs(edge - live.drawer.menu.aim.from_x)
         if playcaddy.renderer.in_safe_triangle(at, (live.drawer.menu.aim.from_x, live.drawer.menu.aim.from_y), edge, child.y - 12.0, child.y + child.h + 12.0) {
             // While he gets nearer he is on his way; stopping is choosing the line he stops on.
-            if now <= live.drawer.menu.aim.until && far < live.drawer.menu.aim.nearest - 0.5 {
-                live.drawer.menu.aim.nearest = far
+            if now <= live.drawer.menu.aim.until && far < nearest - 0.5 {
+                live.drawer.menu.aim.nearest = .Some(far)
                 live.drawer.menu.aim.until = now + MENU_GRACE
             }
-            if now <= live.drawer.menu.aim.until { return false }
+            if now <= live.drawer.menu.aim.until {
+                live.drawer.menu.aim.due = .Some(live.drawer.menu.aim.until + 1)
+                return false
+            }
         }
         live.drawer.menu.steps.truncate(pane + 1)
-    } else { live.drawer.menu.aim.until = 0 }
+    } else {
+        live.drawer.menu.aim.home = false
+        live.drawer.menu.aim.until = 0
+    }
     let changed = pane < last || live.drawer.menu.steps[pane].lit != .Some(act.clone())
     if changed { menu_light(mut live, pane, .Some(act.clone())) }
     // Only what is marked as a submenu opens by itself, and only where it covers none of the open menus.
-    if !lines[which].1.sub || now - live.drawer.menu.aim.since < MENU_REST { return changed }
+    if !sub { return changed }
+    if now - live.drawer.menu.aim.since < MENU_REST {
+        live.drawer.menu.aim.due = .Some(live.drawer.menu.aim.since + MENU_REST)
+        return changed
+    }
     let shown = [spot.card for i in 0..pane + 1 if spots[i] is .Some(spot)]
     if !playcaddy.renderer.flyout_fits(shown, live.drawer.menu.window) { return changed }
     menu_into(mut live, pane, act, false)
