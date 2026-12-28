@@ -1,8 +1,7 @@
 /* Non-Windows unsupported stubs so `blood build --dev playcaddy.gui.main` links incrementally on Linux. */
 #include <stddef.h>
 #include <stdint.h>
-
-enum { PC_ERR_UNSUPPORTED = 11 };
+#include "shims/pc_status.h"
 
 int32_t pc_host_spawn(const uint8_t *exe, const uint8_t *arguments, size_t arguments_size,
                       const uint8_t *directory, uint64_t memory, uint32_t ui_limits, uint64_t *out) {

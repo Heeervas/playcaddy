@@ -76,9 +76,14 @@ in_place "$blood" --db "$stores/all" build --frozen --dev playcaddy.gui.main -o 
 rm -f "$stores/playcaddy-dev"
 # Cross-target Windows IR check runs when Windows host/shim/FFI files changed (or PLAYCADDY_CHECK_WIN_IR=1).
 need_win_ir=${PLAYCADDY_CHECK_WIN_IR:-0}
-if [[ "$need_win_ir" != 1 && -n "${WHEELSDOWN_BASE:-}" ]]; then
-  if git diff --name-only "$WHEELSDOWN_BASE" HEAD | grep -qE '^(core/winhost|core/winshim)/|^ui/app/(main|keys|links|web|video|children)\.blood$'; then
-    need_win_ir=1
+win_pat='^(core/winhost|core/winshim)/|^ui/app/(main|keys|links|web|video|children|window|capture)\.blood$|^ui/app/(feedback\.c|package\.blood)$'
+if [[ "$need_win_ir" != 1 ]]; then
+  if [[ -n "${WHEELSDOWN_BASE:-}" ]]; then
+    diff_files=$(git diff --name-only "$WHEELSDOWN_BASE" HEAD) || { need_win_ir=1; diff_files=""; }
+    if printf '%s\n' "$diff_files" | grep -qE "$win_pat"; then need_win_ir=1; fi
+  else
+    diff_files=$(git diff --name-only HEAD 2>/dev/null || true)
+    if printf '%s\n' "$diff_files" | grep -qE "$win_pat"; then need_win_ir=1; fi
   fi
 fi
 if [[ "$need_win_ir" == 1 ]]; then
