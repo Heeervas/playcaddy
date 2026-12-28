@@ -1,0 +1,370 @@
+/// What to play, from the service's answer to the game he starts. No test here gives the page a library to read:
+/// whatever it shows after a press, it worked out in memory.
+namespace playcaddy.gui
+
+priv const TASTES: [str; 6] = ["Cozy", "Arcade", "Story Rich", "Strategy", "Difficult", "Online PvP"]
+
+/// `count` games of six kinds, a third of them installed. Game 1 is finished and loved.
+priv fn picks_library(count: i64) -> playcaddy.db.RecommendSnapshot {
+    let s = playcaddy.db.RecommendSnapshot { today: 20_089, terms: [playcaddy.db.RecommendTerm { role: .Tag, name: name.clone() } for name in TASTES] }
+    for i in 0..6u64 { s.terms.push(playcaddy.db.RecommendTerm { role: .Genre, name: "Kind $i" }) }
+    for id in 1..count + 1 {
+        let kind = (id % 6).to_u64()
+        s.games.insert(id, playcaddy.db.RecommendGame { game_id: id, name: "Game $id", is_installed: id % 3 == 0, hltb_main_s: (id % 5 + 1) * 14_400,
+            critic_score: .Some(60 + id % 40), release_date: if id % 2 == 0 { "2022" } else { "2015" }, terms: [kind, kind + 6] })
+    }
+    s.games.with_value_mut(0, { mut g =>
+        g.completion_status = "Completed"
+        g.is_favorite = true
+        g.effective_playtime_s = 60_000
+    })
+    s
+}
+
+/// On the page, with the answer still to come.
+priv fn picks_waiting(count: i64) -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = bootstrap(art_fixture_with(count)?, .EnUs, playcaddy.locales.LocaleCatalog.parse("", "")?)?
+    navigate(mut live, .Desktop, .Some(1), false, 0)
+    live.state.chrome.page = .Hub
+    live.pending.clear()
+    dispatch_click(mut live, .Hub(.Tab(3)), 1)
+    live
+}
+
+priv fn picks_answer(library: playcaddy.db.RecommendSnapshot, weights: playcaddy.app.PlayNextWeights) -> HubAnswer {
+    HubAnswer { ask: .Picks, data: .Picks(PicksData { library: library.clone(), weights: weights.clone() }) }
+}
+
+priv fn picks_live(count: i64) -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = picks_waiting(count)?
+    hub_update(mut live, picks_answer(picks_library(count), playcaddy.app.PlayNextWeights {}))
+    live.pending.clear()
+    live
+}
+
+priv fn picks_press(mut live: Live, msg: playcaddy.renderer.PicksMsg) { dispatch_click(mut live, .Hub(.Picks(msg)), 1) }
+
+priv fn picks_offered(live: Live) -> Vec<i64> { [o.tile.game.id for o in live.state.chrome.hub.picks.offers] }
+
+/// What is on its way to be stored, if exactly one thing is.
+priv fn picks_stored(live: Live) -> playcaddy.app.PlayNextWeights fails { NotFound } {
+    assert live.pending.len() == 1
+    let .Picks(w) = live.pending[0] else { fail NotFound {} }
+    w.clone()
+}
+
+test "pr17b: the service's answer fills the page, and nothing is ranked or stored before it" {
+    let live = picks_waiting(40)?
+    assert live.pending.len() == 1 && live.pending[0] is .Hub(.Picks) && live.state.chrome.hub.waiting
+    live.pending.clear()
+    for msg in [playcaddy.renderer.PicksMsg.Mood(1), .Reset, .Clear, .Reroll, .Mode(1), .Dismiss(3, 2)] { picks_press(mut live, msg) }
+    assert live.pending.is_empty() && picks_offered(live).is_empty() && !live.state.chrome.hub.picks.choosing
+    hub_update(mut live, picks_answer(picks_library(40), playcaddy.app.PlayNextWeights {}))
+    let d = live.state.chrome.hub.picks
+    assert live.state.chrome.hub.ready.contains(3) && live.pending.is_empty() && d.offers.len() == 5
+    assert !picks_offered(live).contains(1) && d.tune.preset == .Some(0) && !d.settle && !d.undo
+    for o in d.offers { assert !o.reason.is_empty() && !o.chip.is_empty() && !o.facts.is_empty() && !o.reason.contains("%") }
+    // Only the pictures of these five are asked for.
+    let wants: Vec<ArtWant> = []
+    hub_art(live, mut wants)
+    assert wants.len() == 6
+}
+
+test "pr17b: a game that has left the library, or that he has hidden, leaves no hole" {
+    let live = picks_live(40)?
+    let before = picks_offered(live)
+    let _ = live.rows.remove(before[0])
+    let hidden = live.rows.get(before[1])?
+    hidden.is_hidden = true
+    live.rows.insert(before[1], hidden)
+    picks_deal(mut live)
+    assert picks_offered(live) == before.slice(2, 5)
+}
+
+test "pr17b: a mood ranks again at once and only the last choice is stored" {
+    let live = picks_live(40)?
+    picks_press(mut live, .Mood(1))
+    assert live.state.chrome.hub.picks.mood == 1 && picks_stored(live)?.mood == .Unwind
+    let calm = live.hub.picks.library.games.get(picks_offered(live)[0])?
+    assert calm.terms.contains(0)
+    picks_press(mut live, .Mood(4))
+    assert picks_stored(live)?.mood == .Think && live.hub.picks.library.games.get(picks_offered(live)[0])?.terms.contains(3)
+    // A photograph shows the change and stores nothing.
+    live.pending.clear()
+    live.offscreen = true
+    picks_press(mut live, .Mood(2))
+    assert live.state.chrome.hub.picks.mood == 2 && live.pending.is_empty()
+}
+
+test "pr17b: a game put aside goes, and Deshacer brings the same page back" {
+    let live = picks_live(40)?
+    let before = picks_offered(live)
+    for (kind, until) in [(0u64, 20_090i64), (1u64, 20_103), (2u64, 0)] {
+        picks_press(mut live, .Dismiss(before[0], kind))
+        let d = live.state.chrome.hub.picks
+        assert !picks_offered(live).contains(before[0]) && d.offers.len() == 5 && d.undo && d.tune.dismissed == 1
+        assert picks_stored(live)?.feedback == [playcaddy.app.RecommendFeedback { game_id: before[0], kind: SETBACKS[kind], until_day: until }]
+        // The same press again, meant for the game that has gone, puts nothing else aside.
+        picks_press(mut live, .Dismiss(before[0], kind))
+        assert live.state.chrome.hub.picks.tune.dismissed == 1
+        picks_press(mut live, .Undo)
+        assert picks_offered(live) == before && !live.state.chrome.hub.picks.undo && picks_stored(live)?.feedback.is_empty()
+    }
+}
+
+test "pr17b: the panel changes the weights, presets keep mood and setbacks, and what is stored comes back the same" {
+    let live = picks_live(40)?
+    picks_press(mut live, .Adjust)
+    assert live.state.chrome.hub.picks.adjust && live.pending.is_empty()
+    let out = picks_offered(live)[0]
+    picks_press(mut live, .Dismiss(out, 2))
+    picks_press(mut live, .Mood(3))
+    picks_press(mut live, .Preset(4))
+    let t = live.state.chrome.hub.picks.tune
+    assert t.preset == .Some(4) && t.installed && t.dismissed == 1 && live.state.chrome.hub.picks.mood == 3
+    for o in live.state.chrome.hub.picks.offers { assert live.hub.picks.library.games.get(o.tile.game.id)?.is_installed }
+    for i in 0..PRESETS.len() {
+        picks_press(mut live, .Preset(i))
+        assert live.state.chrome.hub.picks.tune.preset == .Some(i)
+    }
+    for row in 0..3u64 { for level in [0u64, 2, 1] {
+        picks_press(mut live, .Level(row, level))
+        assert live.state.chrome.hub.picks.tune.levels[row] == level
+    } }
+    picks_press(mut live, .Length(1))
+    picks_press(mut live, .Started)
+    let kept = picks_stored(live)?
+    assert kept.length_pref == .Short && kept.max_played_minutes > 120 && !kept.include_completed && live.state.chrome.hub.picks.tune.preset.is_none()
+    let shown = live.state.chrome.hub.picks
+    // The next time he opens the program.
+    let next = picks_waiting(40)?
+    hub_update(mut next, picks_answer(picks_library(40), playcaddy.app.decode_playnext_weights(playcaddy.app.encode_playnext_weights(kept))))
+    let again = next.state.chrome.hub.picks
+    assert picks_offered(next) == picks_offered(live) && again.mood == shown.mood && again.tune.levels == shown.tune.levels && again.tune.started && again.tune.dismissed == 1
+    // An answer that was read before his last change does not undo it.
+    hub_update(mut live, picks_answer(picks_library(40), playcaddy.app.PlayNextWeights {}))
+    assert live.state.chrome.hub.picks.tune.length == 1
+    picks_press(mut live, .Clear)
+    picks_press(mut live, .Reset)
+    assert live.state.chrome.hub.picks.tune.preset == .Some(0) && live.state.chrome.hub.picks.mood == 0 && picks_stored(live)?.feedback.is_empty()
+}
+
+test "pr17b: a library with nothing left says so and offers the way back" {
+    let live = picks_live(2)?
+    assert picks_offered(live) == [2]
+    picks_press(mut live, .Dismiss(2, 2))
+    let rows = playcaddy.renderer.hub_stops(live.state)
+    assert picks_offered(live).is_empty() && rows[rows.len() - 1].len() == 3 && rows[rows.len() - 1][0].msg is .Picks(.Undo)
+    picks_press(mut live, .Mode(1))
+    assert live.state.chrome.hub.picks.left == 0
+    picks_press(mut live, .Undo)
+    assert live.state.chrome.hub.picks.left == 1 && live.state.chrome.hub.picks.finalists.len() == 1
+}
+
+test "pr17b: others are really others, and asking twice in a row offers a duel that two choices settle" {
+    let live = picks_live(40)?
+    let first = picks_offered(live)
+    picks_press(mut live, .Duel)
+    assert live.state.chrome.hub.picks.duel.is_none()
+    picks_press(mut live, .Reroll)
+    let second = picks_offered(live)
+    assert second.len() == 5 && !second.any({ id => first.contains(id) }) && !live.state.chrome.hub.picks.settle
+    picks_press(mut live, .Reroll)
+    assert live.state.chrome.hub.picks.settle && live.state.chrome.hub.picks.duel.is_none() && live.pending.is_empty()
+    // Anything else starts the count again.
+    picks_press(mut live, .Mood(1))
+    assert !live.state.chrome.hub.picks.settle && live.hub.picks.passed.is_empty()
+    picks_press(mut live, .Reroll)
+    picks_press(mut live, .Reroll)
+    picks_press(mut live, .Duel)
+    let .Some(semi) = live.state.chrome.hub.picks.duel.clone() else { fail NotFound {} }
+    let left = semi.left.tile.game.id
+    picks_press(mut live, .Choose(left))
+    let .Some(final) = live.state.chrome.hub.picks.duel.clone() else { fail NotFound {} }
+    assert final.title == "Final" && semi.title == "Semifinal"
+    // A press meant for a game that is not on the page any more.
+    picks_press(mut live, .Choose(semi.right.tile.game.id))
+    assert live.state.chrome.hub.picks.winner.is_none() && live.state.chrome.hub.picks.duel.is_some()
+    picks_press(mut live, .Choose(left))
+    assert live.state.chrome.hub.picks.winner is .Some(offer) && offer.tile.game.id == left
+    picks_press(mut live, .Back)
+    assert live.state.chrome.hub.picks.duel is .Some(back) && back.title == "Final"
+    picks_press(mut live, .Choose(left))
+    picks_press(mut live, .NewDuel)
+    let .Some(other) = live.state.chrome.hub.picks.duel.clone() else { fail NotFound {} }
+    for id in [other.left.tile.game.id, other.right.tile.game.id] { assert id != left && id != semi.right.tile.game.id }
+    picks_press(mut live, .Neither(other.left.tile.game.id))
+    assert live.state.chrome.hub.picks.winner.is_some()
+    picks_press(mut live, .Back)
+    picks_press(mut live, .Back)
+    assert live.state.chrome.hub.picks.duel.is_none() && picks_offered(live).len() == 5
+}
+
+test "pr17b: going past every game brings the first ones round again" {
+    let live = picks_live(9)?
+    let first = picks_offered(live)
+    picks_press(mut live, .Reroll)
+    assert picks_offered(live).len() == 3
+    picks_press(mut live, .Reroll)
+    assert picks_offered(live) == first && live.hub.picks.passed.is_empty()
+}
+
+test "pr17b: questions leave games out, Atrás brings them back, and the duel ends in a game he can start" {
+    let live = picks_live(40)?
+    picks_press(mut live, .Mode(1))
+    let .Some(q) = live.state.chrome.hub.picks.question.clone() else { fail NotFound {} }
+    assert q.title == "¿Qué NO te apetece hoy?" && q.step == 0 && live.state.chrome.hub.picks.left == 39 && !live.state.chrome.hub.picks.back
+    picks_press(mut live, .Answer(0, 0))
+    assert live.state.chrome.hub.picks.left == q.options[0].1 && q.options[0].1 < 39
+    // A second press of the same button belongs to the question that has gone.
+    let left = live.state.chrome.hub.picks.left
+    picks_press(mut live, .Answer(0, 1))
+    assert live.state.chrome.hub.picks.left == left && live.state.chrome.hub.picks.question is .Some(next) && next.step == 1
+    picks_press(mut live, .Back)
+    assert live.state.chrome.hub.picks.left == 39 && live.state.chrome.hub.picks.question is .Some(first) && first.step == 0
+    // Always the first choice that leaves some out.
+    while live.state.chrome.hub.picks.question is .Some(open) && !live.state.chrome.hub.picks.few {
+        picks_press(mut live, .Answer(open.step, open.options.find_index({ o => o.1 > 0 }) ?? 0))
+    }
+    let d = live.state.chrome.hub.picks
+    assert d.few && d.left >= 2 && d.back
+    if d.question.is_some() {
+        picks_press(mut live, .Finalists)
+        assert live.state.chrome.hub.picks.question.is_none()
+    }
+    assert !live.state.chrome.hub.picks.finalists.is_empty() && live.state.chrome.hub.picks.finalists.len() <= 5
+    picks_press(mut live, .Duel)
+    for _ in 0..3u64 { if live.state.chrome.hub.picks.duel is .Some(duel) { picks_press(mut live, .Choose(duel.right.tile.game.id)) } }
+    let .Some(winner) = live.state.chrome.hub.picks.winner.clone() else { fail NotFound {} }
+    let id = winner.tile.game.id
+    assert winner.chip == "Tu elección" && live.pending.is_empty()
+    dispatch_click(mut live, .Hub(.Play(id)), 2)
+    collect_intents(mut live, 2)
+    assert live.pending.len() == 1 && live.pending[0] is .Link(.LaunchGame(game)) && game == "$id"
+    dispatch_click(mut live, .Hub(.Open(id)), 3)
+    assert live.state.chrome.page == .Library && live.state.chrome.view == .Details && live.state.nav.selected_id == .Some(id)
+    picks_press(mut live, .Restart)
+    assert live.hub.picks.session is .Some(session) && session.history.is_empty()
+}
+
+test "pr17b: a newer library waits for the question he is in, and a finished game starts the page afresh" {
+    let live = picks_live(40)?
+    picks_press(mut live, .Mode(1))
+    picks_press(mut live, .Answer(0, 0))
+    let left = live.state.chrome.hub.picks.left
+    hub_update(mut live, picks_answer(picks_library(20), playcaddy.app.PlayNextWeights {}))
+    assert live.state.chrome.hub.picks.left == left && live.hub.picks.library.games.len() == 40
+    picks_press(mut live, .Restart)
+    assert live.state.chrome.hub.picks.left == 19 && live.hub.picks.library.games.len() == 20
+    picks_press(mut live, .Answer(0, 0))
+    live.pending.clear()
+    playing_changed(mut live, .Some(3), 1)
+    playing_changed(mut live, .None, 2)
+    assert live.pending.len() == 1 && live.pending[0] is .Hub(.Picks) && live.hub.picks.session.is_none()
+    // Rows that arrive while an answer is awaited ask only once.
+    picks_library_changed(mut live)
+    assert live.pending.len() == 1
+}
+
+test "pr17b: programs, hidden games and raw names do not reach the ranking" {
+    let s = picks_library(5)
+    s.games.with_value_mut(1, { mut g => g.name = "Lossless Scaling" })
+    s.games.with_value_mut(2, { mut g => g.name = "Tom &amp; Jerry" })
+    s.terms[6].name = "🤠 Adventure"
+    s.terms[0].name = "Mood: Cozy"
+    let rows: Vec<playcaddy.model.GameSummary> = []
+    for g in art_fixture_with(4)?.games { rows.push(g.clone()) }
+    picks_tidy(mut s, shelf_of(rows, "2025-01-01"))
+    assert [g.is_hidden for g in s.games.values()] == [false, true, false, false, true]
+    assert s.games.get(3)?.name == "Tom & Jerry" && s.terms[6].name == "Adventure" && s.terms[0].name == "Cozy"
+}
+
+priv const PAGES: u64 = 8
+
+/// Every page this tab can be on: suggestions with the panel open, with a duel on offer, the duel, its winner, nobody, a
+/// question, the finalists, and nothing left.
+priv fn picks_page(page: u64) -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = picks_live(if page == 7 { 1 } else { 40 })?
+    if page == 0 {
+        picks_press(mut live, .Adjust)
+        picks_press(mut live, .Dismiss(picks_offered(live)[0], 0))
+    }
+    if page >= 1 && page <= 4 { for _ in 0..2u64 { picks_press(mut live, .Reroll) } }
+    if page >= 2 && page <= 4 { picks_press(mut live, .Duel) }
+    if page == 3 || page == 4 {
+        for _ in 0..2u64 { if live.state.chrome.hub.picks.duel is .Some(duel) { picks_press(mut live, if page == 3 { .Choose(duel.left.tile.game.id) } else { .Neither(duel.left.tile.game.id) }) } }
+    }
+    if page == 5 || page == 6 { picks_press(mut live, .Mode(1)) }
+    if page == 6 {
+        while live.state.chrome.hub.picks.question is .Some(open) { picks_press(mut live, .Answer(open.step, open.options.find_index({ o => o.1 > 0 }) ?? 0)) }
+    }
+    live.pending.clear()
+    live
+}
+
+test "pr17b: every keyboard stop of every page is drawn, inside the page and big enough to press" {
+    for page in 0..PAGES {
+        for width in [860.0f32, 1280.0, 2560.0] {
+            let live = picks_page(page)?
+            resize_live(mut live, playcaddy.theme_engine.Viewport { width, height: 900.0 })
+            let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, width, 900.0)
+            settle_scene(live, mut scene)
+            let .Some(body) = scene.rect_of(playcaddy.renderer.hub_page(3).1) else { fail NotFound {} }
+            let rows = playcaddy.renderer.hub_stops(live.state)
+            assert rows.len() > 2
+            let drawn: u64 = 0
+            for row in rows { for stop in row {
+                // Choices wrap by text width, so they have no fixed node.
+                if stop.path.starts_with("choice-") { continue }
+                let .Some(r) = scene.rect_of(stop.node()) else { fail NotFound {} }
+                assert r.w >= 24.0 && r.h >= 24.0 && r.x >= 0.0 && r.x + r.w <= body.x + body.w + 1.0
+                drawn += 1
+            } }
+            assert drawn > 1 || page >= 4
+        }
+    }
+}
+
+test "pr17b: no page builds itself again for the pointer, and hover only paints" {
+    for page in 0..PAGES {
+        let live = picks_page(page)?
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: 1400.0 })
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, 1400.0)
+        settle_scene(live, mut scene)
+        // Whatever answers the mouse, the pills too.
+        let controls = hot_places(mut live, mut scene)
+        assert controls.len() > 8
+        sweep(mut live, mut scene, controls)?
+    }
+}
+
+test "pr17b: the keyboard stays on the page when a press changes it" {
+    let live = picks_page(5)?
+    let rows = playcaddy.renderer.hub_stops(live.state)
+    live.state.chrome.hub.focus = playcaddy.renderer.hub_id(rows[2][0].path)
+    key_press(mut live, .Enter, ui.Mods {}, 1)
+    assert live.state.chrome.hub.picks.question is .Some(q) && q.step == 1 && hub_place(playcaddy.renderer.hub_stops(live.state), live.state.chrome.hub.focus) == .Some((2, 0))
+    // The duel on offer goes with the page it was on.
+    let other = picks_page(1)?
+    other.state.chrome.hub.focus = playcaddy.renderer.hub_id("choice-tools-2")
+    key_press(mut other, .Enter, ui.Mods {}, 1)
+    let .Some((r, _)) = hub_place(playcaddy.renderer.hub_stops(other.state), other.state.chrome.hub.focus) else { fail NotFound {} }
+    assert other.state.chrome.hub.picks.duel.is_some() && r > 0
+}
+
+@tag("gui_native")
+test "pr17b: the service stores his preferences and reads them back, and a library that is only read keeps its own" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-picks")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup {}, "ui/locales")?
+        let w = playcaddy.app.playnext_preset(.CortosHoy, [playcaddy.app.RecommendFeedback { game_id: 5, kind: .NotForMe }, playcaddy.app.RecommendFeedback { game_id: 6, kind: .NotTonight, until_day: 10 }])
+        w.mood = .Think
+        assert store_picks(app, w)
+        app.read_only = true
+        assert store_picks(app, playcaddy.app.PlayNextWeights {})
+        let .Picks(data) = hub_work(app, .Picks).data else { fail NotFound {} }
+        // The day of the second one has long passed.
+        assert data.weights.length_pref == .Short && data.weights.mood == .Think && data.weights.feedback == [w.feedback[0]] && data.library.today > 20_000
+    }
+}

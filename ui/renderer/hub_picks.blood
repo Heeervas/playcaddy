@@ -1,16 +1,58 @@
-/// What to play: a few questions, three answers with their reasons. And the playlist.
+/// What to play: a few suggestions with their reasons, or questions that leave games out. And the playlist.
 namespace playcaddy.renderer
 
-pub struct HubQuestion { pub title: str, pub options: [str] }
+/// What he can press on this page. Whatever acts on a game or a question names it, so that a press meant for
+/// something that has just been replaced does nothing.
+@derive(Copy, Eq)
+pub enum PicksMsg {
+    Mode(u64), Mood(u64), Reroll, Adjust,
+    Preset(u64), Level(u64, u64), Length(u64), Installed, Started, Clear, Reset,
+    Dismiss(i64, u64), Undo,
+    Answer(u64, u64), Back, Restart, Finalists,
+    Duel, Choose(i64), Neither(i64), NewDuel,
+}
 
-pub struct HubOffer { pub tile: HubTile, pub reason: str, pub facts: str = "" }
+pub struct HubOffer { pub tile: HubTile, pub chip: str = "", pub reason: str, pub facts: str = "" }
+
+/// The preferences as the panel shows them. A level is 0 for little, 1 for normal and 2 for much.
+@derive(Copy, Eq)
+pub struct HubTune {
+    /// The preset he is on, while nothing in it has been changed.
+    pub preset: Option<u64> = .None,
+    pub levels: [u64; 3] = [1, 1, 1],
+    pub length: u64 = 0,
+    pub installed: bool = false,
+    pub started: bool = false,
+    /// How many games are out because he said so.
+    pub dismissed: u64 = 0,
+}
+
+/// `step` numbers the question. An option without games left cannot be chosen.
+pub struct HubQuestion { pub step: u64, pub title: str, pub options: Vec<(str, u64)> }
+
+pub struct HubDuel { pub title: str, pub left: HubOffer, pub right: HubOffer }
 
 pub struct HubPicks {
-    /// The chosen option of each question; 0 is always "any".
-    pub answers: [u64; 3] = [0, 0, 0],
-    pub round: u64 = 0,
-    pub matches: u64 = 0,
+    /// He is leaving games out instead of looking at suggestions.
+    pub choosing: bool = false,
+    pub mood: u64 = 0,
+    pub adjust: bool = false,
+    pub tune: HubTune = HubTune {},
+    /// The first one is shown large.
     pub offers: Vec<HubOffer> = [],
+    /// He has asked for others often enough to be offered a duel.
+    pub settle: bool = false,
+    pub undo: bool = false,
+    pub question: Option<HubQuestion> = .None,
+    pub left: u64 = 0,
+    pub back: bool = false,
+    /// So few are left that they fit on the page.
+    pub few: bool = false,
+    pub finalists: Vec<HubOffer> = [],
+    pub duel: Option<HubDuel> = .None,
+    pub winner: Option<HubOffer> = .None,
+    /// Neither of the last two was the one.
+    pub nobody: bool = false,
 }
 
 /// `about` is where he has it and what it is.
@@ -18,166 +60,400 @@ pub struct HubEntry { pub tile: HubTile, pub about: str, pub played: str, pub le
 
 pub struct HubList { pub entries: Vec<HubEntry> = [], pub summary: str = "" }
 
-pub const HUB_MOODS: [str; 10] = ["Lo que sea", "Acción", "Aventura", "Rol", "Estrategia", "Disparos", "Plataformas", "Puzles", "Deporte y carreras", "Algo tranquilo"]
-pub const HUB_TIMES: [str; 5] = ["Da igual", "Una tarde", "Un fin de semana", "Un par de semanas", "Sin prisa"]
-pub const HUB_PLACES: [str; 2] = ["Toda la biblioteca", "Solo instalados"]
+priv const MODES: [str; 2] = ["Para ti", "Descartar"]
+pub const HUB_MOODS: [str; 6] = ["Cualquiera", "Desconectar", "Acción rápida", "Sumergirme", "Pensar", "Superarme"]
+pub const HUB_PRESETS: [str; 5] = ["Equilibrado", "Joyas ocultas", "Cortos hoy", "Favoritos por género", "Instalados ahora"]
+pub const HUB_LEVELS: [str; 3] = ["Afinidad", "Valoración", "Descubrir"]
+priv const AMOUNTS: [str; 3] = ["Poco", "Normal", "Mucho"]
+pub const HUB_LENGTHS: [str; 4] = ["Da igual", "Corta", "Media", "Larga"]
 
-priv fn question(i: u64) -> (str, Vec<str>) {
-    match i {
-        0 => ("¿Qué te apetece?", [name.clone() for name in HUB_MOODS]),
-        1 => ("¿Cuánto tiempo le darías?", [name.clone() for name in HUB_TIMES]),
-        _ => ("¿Dónde buscamos?", [name.clone() for name in HUB_PLACES]),
-    }
+// Pills ---------------------------------------------------------------------
+
+/// `live` is false for a choice that leads nowhere: it can be read, not pressed.
+priv struct Pill { label: str, msg: PicksMsg, on: bool = false, live: bool = true }
+
+/// Choices that belong together, on as many lines as they need. The page and the keyboard both read them from here.
+priv struct PillGroup { key: str, title: str = "", pills: Vec<Pill>, h: f32 = 34.0 }
+
+priv fn choices(names: [str], chosen: Option<u64>, msg: |u64| -> PicksMsg) -> Vec<Pill> {
+    [Pill { label: names[i].clone(), msg: msg(i), on: chosen == .Some(i) } for i in 0..names.len()]
 }
 
-priv fn draw_picks(s: RendererState, l: Lounge, mut v: ui.View<RendererMsg>) {
-    let d = s.chrome.hub.picks
-    let count = if d.matches == 1 { "1 juego encaja" } else { "${grouped(d.matches)} juegos encajan" }
-    hub_heading(l, "¿A qué jugamos?", count, mut v)
-    let room = l.w - 2.0 * HUB_PAD
-    let bold = type_font(l.t, 1.0, FACE_STRONG)
-    // As many questions on a line as fit.
-    let lines: Vec<Vec<(u64, f32)>> = [[]]
-    let used: f32 = 0.0
-    for q in 0..3u64 {
-        let (title, options) = question(q)
-        let across: f32 = -8.0
-        for option in options { across += choice_width(option, bold, mut v) }
-        let w = std.f32.min(room, std.f32.max(across, v.measure_text(title, bold)) + 2.0)
-        if used + w > room {
-            lines.push([])
-            used = 0.0
-        }
-        used += w + 44.0
-        lines[lines.len() - 1].push((q, w))
-    }
-    let question_lines = lines.len()
-    hub_panel(l, "questions", "", "", l.w, mut v) { v =>
-        v.col("asked", ui.Box { gap: 18.0 }) { v =>
-            for n in 0..lines.len() {
-                v.row("line-$n", ui.Box { gap: 44.0 }) { v =>
-                    for (q, w) in lines[n] {
-                        v.col("question-$q", ui.Box { w: .Fixed(w), gap: 10.0 }) { v =>
-                            let (title, options) = question(q)
-                            v.text("title", title, l.look.strong)
-                            choice_flow(s, l, q, options, d.answers[q], w, mut v)
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if d.offers.is_empty() {
-        return hub_panel(l, "none", "Nada encaja con todo eso", "", l.w, mut v) { v =>
-            v.text("why", "Prueba con otro plazo, o busca en toda la biblioteca.", l.look.muted)
-        }
-    }
-    let cols: u64 = if l.w >= 1100.0 { 3 } else { 1 }
-    // The answers take the height the window has to spare.
-    let spare = l.h - (if question_lines == 1 { 420.0 } else { 504.0 })
-    let w = std.f32.floor((l.w - HUB_GAP * (cols - 1).to_f32()) / cols.to_f32())
-    hub_flow("offers", cols == 3, ui.Box { gap: HUB_GAP }, mut v) { v =>
-        for offer in d.offers { draw_offer(s, l, offer, w, spare, mut v) }
-    }
-    if d.matches > 3 {
-        v.row("more", ui.Box { h: .Fixed(60.0), align: .Center, justify: .Center }) { v =>
-            ghost_button(mut v, l.t, l.look, "again", "", "Otra ronda", Spot { focus: hub_focused(s, v.scope_id().child("again")) }, .Hub(.Again))
-        }
-    }
+priv fn mode_group(d: HubPicks) -> PillGroup { PillGroup { key: "mode", pills: choices(MODES[..], .Some(if d.choosing { 1 } else { 0 }), { i => .Mode(i) }) } }
+
+/// Moods on one side, what changes the suggestions on the other.
+priv fn mood_groups(d: HubPicks) -> Vec<PillGroup> {
+    let tools: Vec<Pill> = [Pill { label: "Ajustar", msg: .Adjust, on: d.adjust }]
+    if !d.offers.is_empty() { tools.push(Pill { label: "Otras opciones", msg: .Reroll }) }
+    if d.settle { tools.push(Pill { label: "¿Elegimos en 2 clics?", msg: .Duel, on: true }) }
+    [PillGroup { key: "mood", pills: choices(HUB_MOODS[..], .Some(d.mood), { i => .Mood(i) }) }, PillGroup { key: "tools", pills: tools }]
 }
 
-/// One choice with the gap after it.
-priv fn choice_width(option: str, font: ui.Font, mut v: ui.View<RendererMsg>) -> f32 { v.measure_text(option, font) + 36.0 }
+priv fn tune_groups(d: HubPicks) -> Vec<PillGroup> {
+    let t = d.tune
+    let groups: Vec<PillGroup> = [PillGroup { key: "preset", title: "Estilo", pills: choices(HUB_PRESETS[..], t.preset, { i => .Preset(i) }) }]
+    for k in 0..HUB_LEVELS.len() {
+        groups.push(PillGroup { key: "level-$k", title: HUB_LEVELS[k].clone(), pills: choices(AMOUNTS[..], .Some(t.levels[k]), { i => .Level(k, i) }) })
+    }
+    groups.push(PillGroup { key: "length", title: "Duración", pills: choices(HUB_LENGTHS[..], .Some(t.length), { i => .Length(i) }) })
+    groups.push(PillGroup { key: "which", title: "Juegos", pills: [Pill { label: "Solo instalados", msg: .Installed, on: t.installed }, Pill { label: "Incluir empezados", msg: .Started, on: t.started }] })
+    let ends: Vec<Pill> = [Pill { label: "Restablecer", msg: .Reset }]
+    if t.dismissed > 0 { ends.push(Pill { label: "Limpiar descartes (${t.dismissed})", msg: .Clear }) }
+    groups.push(PillGroup { key: "ends", title: "Empezar de nuevo", pills: ends })
+    groups
+}
 
-priv fn choice_flow(s: RendererState, l: Lounge, q: u64, options: Vec<str>, chosen: u64, room: f32, mut v: ui.View<RendererMsg>) {
-    let font = type_font(l.t, 1.0, FACE_STRONG)
-    let lines: Vec<Vec<u64>> = [[]]
-    let used: f32 = 0.0
-    for i in 0..options.len() {
-        let w = choice_width(options[i], font, mut v)
-        if used + w - 8.0 > room {
-            lines.push([])
-            used = 0.0
-        }
-        used += w
-        lines[lines.len() - 1].push(i)
+/// Ways out of a page with nothing to suggest.
+priv fn empty_group(d: HubPicks) -> PillGroup {
+    let pills: Vec<Pill> = []
+    if d.undo { pills.push(Pill { label: "Deshacer", msg: .Undo }) }
+    if d.tune.dismissed > 0 { pills.push(Pill { label: "Limpiar descartes (${d.tune.dismissed})", msg: .Clear }) }
+    pills.push(Pill { label: "Restablecer ajustes", msg: .Reset })
+    PillGroup { key: "empty", pills }
+}
+
+priv fn answer_group(q: HubQuestion) -> PillGroup {
+    let pills: Vec<Pill> = []
+    for i in 0..q.options.len() {
+        let (label, count) = q.options[i]
+        pills.push(Pill { label: "$label · ${grouped(count)}", msg: .Answer(q.step, i), live: count > 0 })
     }
-    v.col("choices-$q", ui.Box { gap: 8.0 }) { v =>
-        for n in 0..lines.len() {
-            v.row("line-$n", ui.Box { gap: 8.0 }) { v =>
-                for i in lines[n] {
-                    let on = hub_focused(s, hub_id(choice_path(q, i)))
-                    ghost_button(mut v, l.t, l.look, "choice-$i", "", options[i], Spot { on: i == chosen, focus: on }, .Hub(.Answer(q, i)))
-                }
-            }
-        }
-    }
+    PillGroup { key: "answer", pills, h: 44.0 }
+}
+
+/// Where to go from a question or from the finalists.
+priv fn way_group(d: HubPicks) -> PillGroup {
+    let pills: Vec<Pill> = []
+    if d.few && d.question.is_some() { pills.push(Pill { label: "Ver finalistas", msg: .Finalists }) }
+    if d.few && d.left >= 2 { pills.push(Pill { label: "Duelo 1v1", msg: .Duel }) }
+    if d.back { pills.push(Pill { label: "Atrás", msg: .Back }) }
+    if d.back { pills.push(Pill { label: "Reiniciar", msg: .Restart }) }
+    PillGroup { key: "way", pills }
+}
+
+priv fn duel_group(d: HubPicks) -> PillGroup {
+    let first: Pill = if d.duel is .Some(duel) { Pill { label: "Ninguno de los dos", msg: .Neither(duel.left.tile.game.id) } } else { Pill { label: "Nuevo duelo", msg: .NewDuel } }
+    PillGroup { key: "duel", pills: [first, Pill { label: "Atrás", msg: .Back }] }
 }
 
 /// Names a choice for the keyboard. Which line it wraps to depends on the font, so this is no node:
-/// focusing one scrolls to the top, where the questions are.
-priv fn choice_path(q: u64, i: u64) -> str { "choice-$q-$i" }
+/// focusing one scrolls to the top, where the choices are.
+priv fn choice_path(group: str, i: u64) -> str { "choice-$group-$i" }
 
-/// A suggestion: its wide art, its name, why it is here and how to start it.
-priv fn draw_offer(s: RendererState, l: Lounge, offer: HubOffer, w: f32, spare: f32, mut v: ui.View<RendererMsg>) {
-    let g = offer.tile.game
-    let key = "game-${g.id}"
-    let id = v.scope_id().child(key)
-    let p = l.t.palette
-    let on = hub_focused(s, id)
-    // Three abreast stand under their art; one alone lies beside it.
-    let tall = l.w >= 1100.0
-    let aw = if tall { w } else { std.f32.round(w * 0.46) }
-    let large = tall && w > 600.0 && spare > 900.0
-    let words: f32 = if large { 290.0 } else { 236.0 }
-    let ah = if tall { std.f32.round(std.f32.max(w * 9.0 / 16.0, std.f32.min(w * 0.8, spare - words))) } else { words }
-    let card = v.style(ui.Style { radius: HUB_ROUND, clip_children: true, bg: .Some(ink_with_alpha(p.background, 0.74)), hover_bg: .Some(ink_with_alpha(p.background, 0.6)),
-        border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { ink_to_ui_color(p.accent) } else { ink_with_alpha(p.accent, 0.08) }) })
-    let corners = ui.CornerRadii { tl: HUB_ROUND, tr: if tall { HUB_ROUND } else { 0.0 }, br: 0.0, bl: if tall { 0.0 } else { HUB_ROUND } }
-    let layers = ui.Box { w: .Fixed(w), h: .Fixed(if tall { ah + words } else { words }), style: card }
-    hub_flow(key, !tall, layers, mut v) { v =>
-        hub_target(g, mut v)
-        v.stack("art", ui.Box { w: .Fixed(aw), h: .Fixed(ah), style: v.style(ui.Style { clip_children: true }) }) { v =>
-            v.decorative()
-            if !s.game_backdrops.contains(g.id) { hub_stage(s, l, g, aw, ah, corners, mut v) }
-            else if s.picture(.Stage, g.id) is .Some(art) { v.image_styled("wide", ui.Size { w: aw, h: std.f32.round(aw * 0.8) }, art, v.style(ui.Style { fade_enter: true, radii: .Some(corners) })) }
+priv fn group_stops(g: PillGroup, mut rows: Vec<Vec<HubStop>>) {
+    rows.push([HubStop { path: choice_path(g.key, i), msg: .Picks(g.pills[i].msg) } for i in 0..g.pills.len() if g.pills[i].live])
+}
+
+/// One pill with the gap after it.
+priv fn pill_width(p: Pill, h: f32, font: ui.Font, mut v: ui.View<RendererMsg>) -> f32 { v.measure_text(p.label, font) + (if h < 40.0 { 36.0 } else { 50.0 }) }
+
+/// As many groups on a line as fit, and as many pills on a line of a group.
+priv fn pill_flow(s: RendererState, l: Lounge, key: str, groups: Vec<PillGroup>, room: f32, mut v: ui.View<RendererMsg>) {
+    let bold = type_font(l.t, 1.0, FACE_STRONG)
+    let apart: f32 = 32.0
+    let lines: Vec<Vec<(u64, f32)>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..groups.len() {
+        let across: f32 = -6.0
+        for p in groups[i].pills { across += pill_width(p, groups[i].h, bold, mut v) }
+        let w = std.f32.min(room, std.f32.max(across, v.measure_text(groups[i].title, bold) + 2.0))
+        if used + w > room && used > 0.0 {
+            lines.push([])
+            used = 0.0
         }
-        let room = w - (if tall { 0.0 } else { aw }) - 2.0 * HUB_PAD
-        v.col("copy", ui.Box { w: .Fixed(room + 2.0 * HUB_PAD), h: .Fixed(words), justify: .SpaceBetween, pad: ui.Insets.xy(HUB_PAD - PLAY_RING, 22.0) }) { v =>
-            let edge = ui.Insets { left: PLAY_RING, top: 0.0, right: 0.0, bottom: 0.0 }
-            let font = type_font(l.t, if large { 1.25 } else { 1.0 }, ui.FACE_USER)
-            let said = ink_text(mut v, ink_to_ui_color(p.text), font)
-            v.col("words", ui.Box { gap: 8.0, pad: edge }) { v =>
-                let title = ui.Font { size_pt: type_font(l.t, if large { 2.6 } else if room > 500.0 { 2.1 } else { 1.5 }, FACE_SERIF).size_pt, face: FACE_SERIF }
-                v.text_box("name", g.name, .Fixed(room), .Hug, ink_text(mut v, ink_to_ui_color(p.text), title))
-                flow_text(mut v, "reason", offer.reason, said, font, room, font.size_pt * 1.6)
-            }
-            v.col("act", ui.Box { gap: 10.0 }) { v =>
-                if !offer.facts.is_empty() { v.row("facts", ui.Box { h: .Hug, pad: edge }) { v => v.text("known", one_line(mut v, offer.facts, type_font(l.t, 0.88, ui.FACE_USER), room), l.look.note) } }
-                play_button(s, l, g, "play", 40.0, mut v)
+        used += w + apart
+        lines[lines.len() - 1].push((i, w))
+    }
+    v.col(key, ui.Box { gap: 14.0 }) { v =>
+        for n in 0..lines.len() {
+            v.row("line-$n", ui.Box { gap: apart }) { v =>
+                for (i, w) in lines[n] { pill_group(s, l, groups[i], w, bold, mut v) }
             }
         }
     }
 }
 
-priv fn picks_stops(d: HubPicks, body: str, w: f32, mut rows: Vec<Vec<HubStop>>) {
-    for q in 0..3u64 { rows.push([HubStop { path: choice_path(q, i), msg: .Answer(q, i) } for i in 0..question(q).1.len()]) }
-    let cards: Vec<HubStop> = []
-    let plays: Vec<HubStop> = []
-    for offer in d.offers {
-        let id = offer.tile.game.id
-        let card = "$body/offers/game-$id"
-        cards.push(HubStop { path: card.clone(), msg: .Open(id) })
-        plays.push(HubStop { path: "$card/copy/act/play-ring/play", msg: .Play(id) })
-        // Stacked cards read top to bottom, so each keeps its own two rows.
-        if w < 1100.0 {
-            rows.push(std.mem.replace(mut cards, []))
-            rows.push(std.mem.replace(mut plays, []))
+priv fn pill_group(s: RendererState, l: Lounge, g: PillGroup, w: f32, bold: ui.Font, mut v: ui.View<RendererMsg>) {
+    let lines: Vec<Vec<u64>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..g.pills.len() {
+        let across = pill_width(g.pills[i], g.h, bold, mut v)
+        if used + across - 8.0 > w && used > 0.0 {
+            lines.push([])
+            used = 0.0
+        }
+        used += across
+        lines[lines.len() - 1].push(i)
+    }
+    v.col("group-${g.key}", ui.Box { w: .Fixed(w), gap: 8.0 }) { v =>
+        if !g.title.is_empty() { v.text("title", g.title, l.look.muted) }
+        for n in 0..lines.len() {
+            v.row("pills-$n", ui.Box { gap: 8.0 }) { v =>
+                for i in lines[n] {
+                    let p = g.pills[i]
+                    if p.live { ghost_button(mut v, l.t, l.look, "pill-$i", "", p.label, Spot { on: p.on, focus: hub_focused(s, hub_id(choice_path(g.key, i))) }, .Hub(.Picks(p.msg)), g.h) }
+                    else { v.row("pill-$i", ui.Box { w: .Hug, h: .Fixed(g.h), align: .Center, pad: ui.Insets.xy(if g.h < 40.0 { 13.0 } else { 20.0 }, 0.0) }) { v => v.text("label", p.label, l.look.muted) } }
+                }
+            }
         }
     }
-    rows.push(move cards)
-    rows.push(move plays)
-    if d.matches > 3 { rows.push([HubStop { path: "$body/more/again", msg: .Again }]) }
+}
+
+// The page ------------------------------------------------------------------
+
+priv fn draw_picks(s: RendererState, l: Lounge, mut v: ui.View<RendererMsg>) {
+    let d = s.chrome.hub.picks
+    v.row("heading", ui.Box { h: .Fixed(46.0), align: .Center, justify: .SpaceBetween }) { v =>
+        v.text("title", "¿A qué jugamos?", ink_text(mut v, ink_to_ui_color(l.t.palette.text), type_font(l.t, 2.4, FACE_STRONG)))
+        // A row that fills: what is measured here has to end at the page's edge.
+        v.row("modes", ui.Box { w: .Fixed(220.0), justify: .End }) { v => pill_flow(s, l, "mode", [mode_group(d)], 220.0, mut v) }
+    }
+    if d.duel is .Some(duel) { return draw_duel(s, l, d, duel, mut v) }
+    if d.winner is .Some(offer) { return draw_spotlight(s, l, offer, winner_feet(), mut v) }
+    if d.nobody {
+        return hub_panel(l, "none", "Ninguno de los dos", "", l.w, mut v) { v => pill_flow(s, l, "ways", [duel_group(d)], l.w - 2.0 * HUB_PAD, mut v) }
+    }
+    if d.choosing { draw_choosing(s, l, d, mut v) } else { draw_for_him(s, l, d, mut v) }
+}
+
+priv fn draw_for_him(s: RendererState, l: Lounge, d: HubPicks, mut v: ui.View<RendererMsg>) {
+    pill_flow(s, l, "moods", mood_groups(d), l.w, mut v)
+    if d.adjust { hub_panel(l, "adjust", "", "", l.w, mut v) { v => pill_flow(s, l, "tune", tune_groups(d), l.w - 2.0 * HUB_PAD, mut v) } }
+    if d.offers.is_empty() { return draw_no_picks(s, l, d, mut v) }
+    draw_spotlight(s, l, d.offers[0], offer_feet(d), mut v)
+    draw_cards(s, l, [d.offers[i].clone() for i in 1..d.offers.len()], true, mut v)
+}
+
+priv fn draw_no_picks(s: RendererState, l: Lounge, d: HubPicks, mut v: ui.View<RendererMsg>) {
+    hub_panel(l, "none", "No queda ningún juego con estos ajustes", "", l.w, mut v) { v => pill_flow(s, l, "ways", [empty_group(d)], l.w - 2.0 * HUB_PAD, mut v) }
+}
+
+priv fn draw_choosing(s: RendererState, l: Lounge, d: HubPicks, mut v: ui.View<RendererMsg>) {
+    if d.left == 0 { return draw_no_picks(s, l, d, mut v) }
+    let count = if d.left == 1 { "Queda 1 juego" } else { "Quedan ${grouped(d.left)} juegos" }
+    let room = l.w - 2.0 * HUB_PAD
+    let ways = way_group(d)
+    if d.question is .Some(q) {
+        return hub_panel(l, "question", "", "", l.w, mut v) { v =>
+            v.col("asked", ui.Box { gap: 22.0 }) { v =>
+                v.row("line", ui.Box { align: .Center, justify: .SpaceBetween }) { v =>
+                    v.text("title", one_line(mut v, q.title, type_font(l.t, 1.45, FACE_STRONG), room - 170.0), l.look.title)
+                    v.text("left", count, l.look.muted)
+                }
+                pill_flow(s, l, "answers", [answer_group(q)], room, mut v)
+                if !ways.pills.is_empty() { pill_flow(s, l, "ways", [ways.clone()], room, mut v) }
+            }
+        }
+    }
+    v.row("line", ui.Box { h: .Fixed(34.0), align: .Center, justify: .SpaceBetween }) { v =>
+        v.text("title", "Finalistas", l.look.title)
+        v.text("left", count, l.look.muted)
+    }
+    if !ways.pills.is_empty() { pill_flow(s, l, "ways", [ways], l.w, mut v) }
+    draw_cards(s, l, d.finalists, false, mut v)
+}
+
+// One game, large -----------------------------------------------------------
+
+/// A quiet action under the large card.
+priv struct Foot { key: str, label: str, msg: PicksMsg }
+
+priv const TONIGHT: str = "Hoy no"
+priv const NEVER: str = "No es para mí"
+
+priv fn offer_feet(d: HubPicks) -> Vec<Foot> {
+    let id = d.offers[0].tile.game.id
+    let feet: Vec<Foot> = [Foot { key: "tonight", label: TONIGHT, msg: .Dismiss(id, 0) }, Foot { key: "later", label: "Más adelante", msg: .Dismiss(id, 1) },
+        Foot { key: "never", label: NEVER, msg: .Dismiss(id, 2) }]
+    if d.undo { feet.push(Foot { key: "undo", label: "Deshacer", msg: .Undo }) }
+    feet
+}
+
+priv fn winner_feet() -> Vec<Foot> { [Foot { key: "again", label: "Nuevo duelo", msg: .NewDuel }, Foot { key: "back", label: "Atrás", msg: .Back }] }
+
+/// The border and ground of every card of this page.
+priv fn card_style(l: Lounge, on: bool, mut v: ui.View<RendererMsg>) -> ui.StyleId {
+    let p = l.t.palette
+    v.style(ui.Style { radius: HUB_ROUND, bg: .Some(ink_with_alpha(p.background, 0.74)), hover_bg: .Some(ink_with_alpha(p.background, 0.6)),
+        border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { ink_to_ui_color(p.accent) } else { ink_with_alpha(p.accent, 0.08) }) })
+}
+
+priv fn draw_spotlight(s: RendererState, l: Lounge, offer: HubOffer, feet: Vec<Foot>, mut v: ui.View<RendererMsg>) {
+    let g = offer.tile.game
+    let p = l.t.palette
+    let h = std.f32.round(std.f32.max(300.0, std.f32.min(480.0, l.h * 0.34)))
+    let aw = std.f32.round(std.f32.min(l.w * (if l.w < HUB_BESIDE { 0.34 } else { 0.42 }), h * 16.0 / 9.0))
+    let room = l.w - aw - 2.0 * HUB_PAD
+    let hero = v.scope_id().child("hero")
+    v.row("hero", ui.Box { w: .Fixed(l.w), h: .Fixed(h), style: card_style(l, hub_focused(s, hero), mut v) }) { v =>
+        hub_target(g, mut v)
+        v.stack("art", ui.Box { w: .Fixed(aw), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { v =>
+            v.decorative()
+            hub_stage(s, l, g, aw, h, ui.CornerRadii { tl: HUB_ROUND, tr: 0.0, br: 0.0, bl: HUB_ROUND }, mut v)
+        }
+        v.col("copy", ui.Box { w: .Fixed(room + 2.0 * HUB_PAD), h: .Fill, justify: .SpaceBetween, pad: ui.Insets.xy(HUB_PAD - PLAY_RING, 22.0) }) { v =>
+            let edge = ui.Insets { left: PLAY_RING, top: 0.0, right: 0.0, bottom: 0.0 }
+            v.col("words", ui.Box { gap: 8.0, pad: edge }) { v =>
+                v.text("chip", offer.chip, l.look.accent)
+                let pt = name_size(mut v, g.name, std.f32.min(60.0, l.w * 0.034), room, h - 246.0)
+                v.text_box("name", g.name, .Fixed(room), .Hug, ink_text(mut v, ink_to_ui_color(p.text), ui.Font { size_pt: pt, face: FACE_SERIF }))
+                let font = type_font(l.t, 1.14, ui.FACE_USER)
+                v.text("reason", one_line(mut v, offer.reason, font, room), ink_text(mut v, ink_to_ui_color(p.text), font))
+                if !offer.facts.is_empty() { v.text("facts", one_line(mut v, offer.facts, type_font(l.t, 1.0, ui.FACE_USER), room), l.look.muted) }
+            }
+            v.col("act", ui.Box { gap: 10.0 }) { v =>
+                v.row("start", ui.Box { gap: 10.0, align: .Center }) { v =>
+                    play_button(s, l, g, "play", 40.0, mut v)
+                    // Without anything to start, the button before this one already opens the page.
+                    if s.main_action(g).is_some() { ghost_button(mut v, l.t, l.look, "open", "", "Ver detalles", Spot { focus: hub_focused(s, v.scope_id().child("open")) }, .Hub(.Open(g.id)), 40.0) }
+                }
+                v.row("feet", ui.Box { gap: 4.0 }) { v =>
+                    for foot in feet { chrome_button(mut v, l.t, l.look, foot.key, "", foot.label, Spot { focus: hub_focused(s, v.scope_id().child(foot.key)) }, .Hub(.Picks(foot.msg))) }
+                }
+            }
+        }
+    }
+}
+
+priv fn spotlight_stops(s: RendererState, offer: HubOffer, feet: Vec<Foot>, body: str, mut rows: Vec<Vec<HubStop>>) {
+    let id = offer.tile.game.id
+    let act = "$body/hero/copy/act"
+    rows.push([HubStop { path: "$body/hero", msg: .Open(id) }])
+    let start: Vec<HubStop> = [HubStop { path: "$act/start/play-ring/play", msg: .Play(id) }]
+    if s.main_action(offer.tile.game).is_some() { start.push(HubStop { path: "$act/start/open", msg: .Open(id) }) }
+    rows.push(move start)
+    rows.push([HubStop { path: "$act/feet/${foot.key}", msg: .Picks(foot.msg) } for foot in feet])
+}
+
+// Several games, small ------------------------------------------------------
+
+priv fn card_columns(w: f32) -> u64 { if w >= 1560.0 { 4 } else { 2 } }
+
+/// `quick` adds the two ways of putting one aside.
+priv fn draw_cards(s: RendererState, l: Lounge, offers: Vec<HubOffer>, quick: bool, mut v: ui.View<RendererMsg>) {
+    let cols = card_columns(l.w)
+    let w = std.f32.floor((l.w - HUB_GAP * (cols - 1).to_f32()) / cols.to_f32())
+    let h: f32 = if cols == 4 && l.h >= 1200.0 { 212.0 } else { 164.0 }
+    v.col("cards", ui.Box { gap: HUB_GAP }) { v =>
+        for r in 0..(offers.len() + cols - 1) / cols {
+            v.row("line-$r", ui.Box { gap: HUB_GAP }) { v =>
+                for i in r * cols..std.num.min((r + 1) * cols, offers.len()) { draw_card(s, l, offers[i], "card-$i", w, h, quick, mut v) }
+            }
+        }
+    }
+}
+
+priv fn draw_card(s: RendererState, l: Lounge, offer: HubOffer, key: str, w: f32, h: f32, quick: bool, mut v: ui.View<RendererMsg>) {
+    let g = offer.tile.game
+    let id = v.scope_id().child(key)
+    let pad: f32 = 12.0
+    let ch = h - 2.0 * pad
+    let cw = std.f32.round(ch * 0.75)
+    let room = w - cw - 3.0 * pad
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(h), gap: pad, pad: ui.Insets.all(pad), style: card_style(l, hub_focused(s, id), mut v) }) { v =>
+        hub_target(g, mut v)
+        hub_cover(s, l, g, .Poster, cw, ch, 10.0, mut v)
+        v.col("copy", ui.Box { w: .Fixed(room), h: .Fill, justify: .SpaceBetween }) { v =>
+            v.col("words", ui.Box { gap: 3.0 }) { v =>
+                let small = type_font(l.t, 0.88, ui.FACE_USER)
+                if !offer.chip.is_empty() { v.text("chip", one_line(mut v, offer.chip, small, room), ink_text(mut v, ink_to_ui_color(l.t.palette.accent), small)) }
+                v.text("name", one_line(mut v, g.name, type_font(l.t, 1.0, FACE_STRONG), room), l.look.strong)
+                v.text("reason", one_line(mut v, offer.reason, small, room), ink_text(mut v, ink_to_ui_color(l.t.palette.text), small))
+                if !offer.facts.is_empty() { v.text("facts", one_line(mut v, offer.facts, small, room), l.look.note) }
+            }
+            v.row("act", ui.Box { gap: 4.0 }) { v =>
+                let act = v.scope_id()
+                if s.main_action(g) is .Some((label, glyph)) { icon_button(mut v, l.t, l.look, "go", glyph, label, 34.0, Spot { focus: hub_focused(s, act.child("go")) }, .Hub(.Play(g.id))) }
+                if quick {
+                    chrome_button(mut v, l.t, l.look, "tonight", "", TONIGHT, Spot { focus: hub_focused(s, act.child("tonight")) }, .Hub(.Picks(.Dismiss(g.id, 0))))
+                    icon_button(mut v, l.t, l.look, "never", ICON_CLOSE, NEVER, 34.0, Spot { focus: hub_focused(s, act.child("never")) }, .Hub(.Picks(.Dismiss(g.id, 2))))
+                }
+            }
+        }
+    }
+}
+
+priv fn card_stops(s: RendererState, offers: Vec<HubOffer>, quick: bool, body: str, w: f32, mut rows: Vec<Vec<HubStop>>) {
+    let cols = card_columns(w)
+    for r in 0..(offers.len() + cols - 1) / cols {
+        let cards: Vec<HubStop> = []
+        let acts: Vec<HubStop> = []
+        for i in r * cols..std.num.min((r + 1) * cols, offers.len()) {
+            let g = offers[i].tile.game
+            let card = "$body/cards/line-$r/card-$i"
+            cards.push(HubStop { path: card.clone(), msg: .Open(g.id) })
+            if s.main_action(g).is_some() { acts.push(HubStop { path: "$card/copy/act/go", msg: .Play(g.id) }) }
+            if quick {
+                acts.push(HubStop { path: "$card/copy/act/tonight", msg: .Picks(.Dismiss(g.id, 0)) })
+                acts.push(HubStop { path: "$card/copy/act/never", msg: .Picks(.Dismiss(g.id, 2)) })
+            }
+        }
+        rows.push(move cards)
+        rows.push(move acts)
+    }
+}
+
+// Two games, side by side ---------------------------------------------------
+
+priv fn draw_duel(s: RendererState, l: Lounge, d: HubPicks, duel: HubDuel, mut v: ui.View<RendererMsg>) {
+    let w = std.f32.min(760.0, std.f32.floor((l.w - HUB_GAP) * 0.5))
+    v.row("round", ui.Box { h: .Fixed(34.0), align: .Center, justify: .SpaceBetween }) { v =>
+        v.text("title", "¿Cuál te apetece más?", l.look.title)
+        v.text("name", duel.title, l.look.muted)
+    }
+    v.row("duel", ui.Box { gap: HUB_GAP, justify: .Center }) { v =>
+        draw_side(s, l, duel.left, "left", w, mut v)
+        draw_side(s, l, duel.right, "right", w, mut v)
+    }
+    pill_flow(s, l, "ways", [duel_group(d)], l.w, mut v)
+}
+
+/// The whole card chooses; the right button still opens the game's menu.
+priv fn draw_side(s: RendererState, l: Lounge, offer: HubOffer, key: str, w: f32, mut v: ui.View<RendererMsg>) {
+    let g = offer.tile.game
+    let art = std.f32.round(std.f32.max(260.0, std.f32.min(480.0, l.h * 0.36)))
+    let room = w - 2.0 * HUB_PAD
+    let on = hub_focused(s, v.scope_id().child(key))
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(art + 206.0), style: card_style(l, on, mut v) }) { v =>
+        v.on_click(.Hub(.Picks(.Choose(g.id))))
+        v.on_right_click(.Hub(.Menu(g.id)))
+        v.describe_label(g.name)
+        v.stack("art", ui.Box { w: .Fixed(w), h: .Fixed(art), style: v.style(ui.Style { clip_children: true }) }) { v =>
+            v.decorative()
+            hub_stage(s, l, g, w, art, ui.CornerRadii { tl: HUB_ROUND, tr: HUB_ROUND, br: 0.0, bl: 0.0 }, mut v)
+        }
+        v.col("copy", ui.Box { h: .Fill, justify: .SpaceBetween, pad: ui.Insets.xy(HUB_PAD, 20.0) }) { v =>
+            v.col("words", ui.Box { gap: 6.0 }) { v =>
+                v.text("name", one_line(mut v, g.name, type_font(l.t, 1.6, FACE_SERIF), room), l.look.serif)
+                v.text("reason", one_line(mut v, offer.reason, type_font(l.t, 1.0, ui.FACE_USER), room), l.look.body)
+                if !offer.facts.is_empty() { v.text("facts", one_line(mut v, offer.facts, type_font(l.t, 1.0, ui.FACE_USER), room), l.look.muted) }
+            }
+            v.row("act", ui.Box {}) { v => primary_button(mut v, l.t, "pick", "", tracked("Elegir este"), 40.0, l.t.radii.control, .Hub(.Picks(.Choose(g.id)))) }
+        }
+    }
+}
+
+/// Every stop of the page as it stands, in the order it is read.
+priv fn picks_stops(s: RendererState, d: HubPicks, body: str, w: f32, mut rows: Vec<Vec<HubStop>>) {
+    group_stops(mode_group(d), mut rows)
+    if d.duel is .Some(duel) {
+        rows.push([HubStop { path: "$body/duel/left", msg: .Picks(.Choose(duel.left.tile.game.id)) }, HubStop { path: "$body/duel/right", msg: .Picks(.Choose(duel.right.tile.game.id)) }])
+        return group_stops(duel_group(d), mut rows)
+    }
+    if d.winner is .Some(offer) { return spotlight_stops(s, offer, winner_feet(), body, mut rows) }
+    if d.nobody { return group_stops(duel_group(d), mut rows) }
+    if d.choosing {
+        if d.left == 0 { return group_stops(empty_group(d), mut rows) }
+        if d.question is .Some(q) { group_stops(answer_group(q), mut rows) }
+        group_stops(way_group(d), mut rows)
+        if d.question.is_none() { card_stops(s, d.finalists, false, body, w, mut rows) }
+        return
+    }
+    for g in mood_groups(d) { group_stops(g, mut rows) }
+    if d.adjust { for g in tune_groups(d) { group_stops(g, mut rows) } }
+    if d.offers.is_empty() { return group_stops(empty_group(d), mut rows) }
+    spotlight_stops(s, d.offers[0], offer_feet(d), body, mut rows)
+    card_stops(s, [d.offers[i].clone() for i in 1..d.offers.len()], true, body, w, mut rows)
 }
 
 // The playlist --------------------------------------------------------------

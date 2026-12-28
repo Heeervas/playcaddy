@@ -1,155 +1,417 @@
-/// Chooses what to suggest and says why. Every reason is built from the fields below, never from a guess.
+/// What to play. `playcaddy.app` ranks the games in memory; this keeps his answers and turns the result into cards.
+/// Nothing here reads or writes the library: the service brings a copy of it and stores his preferences.
 namespace playcaddy.gui
 
-/// A game that could be suggested: visible, unfinished and with a known length.
-priv struct HubCandidate {
-    id: i64,
-    /// Bit `i` is set when the game answers to `HUB_MOODS[i]`.
-    moods: u64 = 0,
-    installed: bool = false,
-    planned: bool = false,
-    played_s: i64 = 0,
-    main_s: i64,
-    critic: i64 = 0,
-    /// Whole days since it joined the library.
-    days_here: i64 = 0,
-    /// It was opened once, even if no time was recorded.
-    opened: bool = false,
-    store: str = "",
+priv struct PicksData { library: playcaddy.db.RecommendSnapshot, weights: playcaddy.app.PlayNextWeights }
+
+priv struct PicksStore {
+    library: playcaddy.db.RecommendSnapshot = playcaddy.db.RecommendSnapshot {},
+    /// A newer copy, waiting for the questions or the duel he is in: their traits are numbered by the old one.
+    next: Option<playcaddy.db.RecommendSnapshot> = .None,
+    /// None until they have been read: until then nothing is ranked and nothing can be stored over them. After that,
+    /// these are ahead of the stored ones.
+    weights: Option<playcaddy.app.PlayNextWeights> = .None,
+    choosing: bool = false,
+    adjust: bool = false,
+    shelf: playcaddy.app.RecommendShelf = playcaddy.app.RecommendShelf {},
+    /// Games he has gone past by asking for others. Never stored.
+    passed: Vec<i64> = [],
+    /// How many times in a row he has asked for others.
+    rerolls: u64 = 0,
+    /// The game he put aside last.
+    undo: Option<i64> = .None,
+    session: Option<playcaddy.app.ChooseSession> = .None,
+    /// He asked for the finalists before the last question.
+    early: bool = false,
+    duel: Option<playcaddy.app.DuelSession> = .None,
 }
 
-/// Statuses that mean the game is behind him, in the words his library uses.
-priv fn finished_status(name: str) -> bool {
-    match name.ascii_lower_str() {
-        "completed" | "beaten" | "100%ed" | "main story" | "main + sides" | "completed long ago" | "rushed" => true,
-        _ => false,
+priv const PRESETS: [playcaddy.app.PlayNextPreset; 5] = [.Equilibrado, .JoyasOcultas, .CortosHoy, .FavoritosPorGenero, .InstaladosAhora]
+priv const MOODS: [playcaddy.app.EnergyMood; 6] = [.Any, .Unwind, .QuickAction, .Immerse, .Think, .Challenge]
+priv const LENGTHS: [playcaddy.app.LengthPref; 4] = [.Any, .Short, .Medium, .Long]
+priv const SETBACKS: [playcaddy.app.FeedbackKind; 3] = [.NotTonight, .Snooze14d, .NotForMe]
+/// So few games that they can be looked at one by one.
+priv const FEW: u64 = 8
+/// Longer than anybody plays: games he has started stay in.
+priv const ANY_PLAYTIME: i64 = 525_600
+
+// On the service thread -----------------------------------------------------
+
+priv fn load_picks(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    let library = playcaddy.db.load_recommend_snapshot(mut db)?
+    picks_tidy(mut library, shelf)
+    let weights = playcaddy.app.load_playnext_weights(mut db)?
+    // What he put off until a day that has come is over.
+    weights.feedback.retain { f => still_out(f, library.today) }
+    .Picks(PicksData { library, weights })
+}
+
+priv fn still_out(f: playcaddy.app.RecommendFeedback, today: i64) -> bool { f.kind == .NotForMe || today < f.until_day }
+
+/// Names as the library shows them, and only games it shows. A program is neither a suggestion nor a reason for one.
+priv fn picks_tidy(mut library: playcaddy.db.RecommendSnapshot, shelf: HubShelf) {
+    for at in 0..library.games.len() {
+        let g: view playcaddy.db.RecommendGame = library.games.values_view()[at]
+        let genres = [library.terms[i].name.clone() for i in g.terms if library.terms[i].role == .Genre]
+        let name = playcaddy.renderer.unescape_html_text(g.name)
+        let out = !shelf.games.contains(g.game_id) || only_a_tool(name, genres)
+        library.games.with_value_mut(at, { mut g =>
+            g.name = name.clone()
+            if out { g.is_hidden = true }
+        })
+    }
+    for term in mut library.terms {
+        let plain = playcaddy.renderer.unescape_html_text(term.name)
+        let label = match term.role { .Genre => playcaddy.renderer.word_label(plain), .Tag => playcaddy.renderer.tag_label(plain), _ => plain.clone() }
+        term.name = if label.is_empty() { plain } else { label }
     }
 }
 
-/// Finished, dropped, or without an end to reach.
-priv fn settled_status(name: str) -> bool {
-    finished_status(name) || match name.ascii_lower_str() {
-        "abandoned" | "not my type" | "endless / yearly" => true,
-        _ => false,
-    }
+/// The whole of his preferences each time, so the last one is always right. A library that is only read keeps its own.
+priv fn store_picks(app: playcaddy.app.AppRuntime, weights: playcaddy.app.PlayNextWeights) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only { return true }
+    let .Ok(db) = try app.database() else { return false }
+    defer playcaddy.db.Database.close(move db)
+    (try playcaddy.app.save_playnext_weights(mut db, weights)).is_ok()
 }
 
-priv fn mood_bits(genres: Vec<str>) -> u64 {
-    let words: [[str]; 10] = [[], ["action", "acción", "hack and slash", "fighting"], ["adventure", "aventura", "point-and-click"], ["rpg", "role-playing"],
-        ["strategy", "estrategia", "tactical", "real-time strategy"], ["shooter"], ["platformer"], ["puzzle"], ["sports", "racing"], ["casual", "simulat", "visual novel"]]
-    let bits: u64 = 1
-    for genre in genres {
-        let name = std.text.lower(playcaddy.renderer.word_label(genre))
-        for i in 1..words.len() {
-            for word in words[i] { if name.starts_with(word) { bits |= 1u64 << i } }
+// In memory -----------------------------------------------------------------
+
+priv fn picks_arrived(mut live: Live, move data: PicksData) {
+    if live.hub.picks.weights.is_none() { live.hub.picks.weights = .Some(data.weights) }
+    live.hub.picks.next = .Some(data.library)
+    picks_deal(mut live)
+}
+
+/// The library has changed under the open page. One question at a time is enough.
+priv fn picks_library_changed(mut live: Live) {
+    if hub_shows(live, 3) && live.hub.asked != .Some(.Picks) { hub_refresh(mut live) }
+}
+
+/// After playing he starts afresh.
+priv fn picks_over(mut live: Live) {
+    live.hub.picks.duel = .None
+    live.hub.picks.session = .None
+    live.hub.picks.early = false
+    live.hub.picks.passed.clear()
+    live.hub.picks.rerolls = 0
+}
+
+/// A duel, or questions he has begun to answer.
+priv fn picks_under_way(p: PicksStore) -> bool {
+    p.duel.is_some() || (p.session is .Some(session) && !session.history.is_empty())
+}
+
+/// His preferences, without the games he has gone past.
+priv fn picks_weights(p: PicksStore) -> playcaddy.app.PlayNextWeights {
+    let .Some(kept) = p.weights else { return playcaddy.app.PlayNextWeights {} }
+    let w = kept.clone()
+    for id in p.passed {
+        // What he said about a game for good also shapes the others.
+        if !w.feedback.any({ f => f.game_id == id && f.kind == .NotForMe }) { w.dismiss(id, .NotTonight, p.library.today) }
+    }
+    w
+}
+
+/// Works out what to show from the library in memory.
+priv fn picks_deal(mut live: Live) {
+    if live.hub.picks.weights.is_none() { return }
+    if live.hub.picks.next.is_some() && !picks_under_way(live.hub.picks) {
+        if std.mem.take(mut live.hub.picks.next) is .Some(library) { live.hub.picks.library = library }
+        live.hub.picks.session = .None
+    }
+    if live.hub.picks.choosing {
+        if live.hub.picks.session.is_none() {
+            live.hub.picks.session = .Some(playcaddy.app.start_choose_session(live.hub.picks.library, live.hub.picks.weights ?? playcaddy.app.PlayNextWeights {}))
+        }
+    } else if live.hub.picks.duel.is_none() {
+        live.hub.picks.shelf = playcaddy.app.recommend_shelf(live.hub.picks.library, picks_weights(live.hub.picks), .Any, "", 0)
+        // He has seen them all: they come round again.
+        if live.hub.picks.shelf.hero.is_none() && !live.hub.picks.passed.is_empty() {
+            live.hub.picks.passed.clear()
+            live.hub.picks.shelf = playcaddy.app.recommend_shelf(live.hub.picks.library, picks_weights(live.hub.picks), .Any, "", 0)
         }
     }
-    bits
+    live.state.chrome.hub.picks = picks_view(live)
 }
 
-priv fn time_left(c: HubCandidate) -> i64 { std.num.max(3600, c.main_s - c.played_s) }
-
-priv fn hub_fits(c: HubCandidate, answers: [u64; 3]) -> bool {
-    let hours = (time_left(c) + 1800) / 3600
-    let time = match answers[1] {
-        1 => hours <= 5,
-        2 => hours > 5 && hours <= 12,
-        3 => hours > 12 && hours <= 30,
-        4 => hours > 30,
-        _ => true,
+/// His preferences have changed: rank again now and have them stored. An unsent copy gives way to this one.
+priv fn picks_changed(mut live: Live, weights: playcaddy.app.PlayNextWeights) {
+    live.hub.picks.weights = .Some(weights.clone())
+    live.hub.picks.session = .None
+    live.hub.picks.early = false
+    live.hub.picks.rerolls = 0
+    if !live.offscreen {
+        live.pending.retain { w => !(w is .Picks(_)) }
+        live.pending.push(.Picks(weights.clone()))
     }
-    time && c.moods & (1u64 << answers[0]) != 0 && (answers[2] == 0 || c.installed)
+    picks_deal(mut live)
 }
 
-/// Better games, games he chose and games he can start now come first; the day moves equals around.
-priv fn hub_weight(c: HubCandidate, day: i64) -> i64 {
-    let weight = if c.critic > 0 { c.critic } else { 60 }
-    if c.planned { weight += 12 }
-    if c.installed { weight += 6 }
-    if c.played_s > 1800 && c.played_s < c.main_s { weight += 8 }
-    weight + (c.id * 7919 + day * 104729) % 17
+/// Another question for the ranking: what he went past may answer this one.
+priv fn picks_tuned(mut live: Live, weights: playcaddy.app.PlayNextWeights) {
+    live.hub.picks.passed.clear()
+    picks_changed(mut live, weights)
 }
 
-/// The ids of one round, and how many games fit the answers. Rounds run through all of them and start over.
-priv fn hub_round(candidates: Vec<HubCandidate>, answers: [u64; 3], round: u64, day: i64) -> (Vec<u64>, u64) {
-    let fits: Vec<(i64, u64)> = []
-    for i in 0..candidates.len() {
-        if hub_fits(candidates[i], answers) { fits.push((hub_weight(candidates[i], day), i)) }
+priv fn picks_on_shelf(p: PicksStore) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    if p.shelf.hero is .Some(hero) { ids.push(hero.game_id) }
+    for pick in p.shelf.contrasts { ids.push(pick.game_id) }
+    ids
+}
+
+/// Two choices settle a duel between three.
+priv fn picks_three(shelf: playcaddy.app.RecommendShelf) -> playcaddy.app.RecommendShelf {
+    playcaddy.app.RecommendShelf { hero: shelf.hero.clone(), contrasts: [shelf.contrasts[i].clone() for i in 0..std.num.min(2, shelf.contrasts.len())] }
+}
+
+/// The duel for the page he is on, if there are two games to put against each other.
+priv fn picks_duel(p: PicksStore) -> Option<playcaddy.app.DuelSession> {
+    if !p.choosing { return playcaddy.app.reroll_duel(picks_three(p.shelf), p.rerolls) }
+    let .Some(session) = p.session else { return .None }
+    if session.candidates.len() > FEW && session.next_question.is_some() { return .None }
+    // With so few left the questions still to come can be skipped.
+    let ready = session.clone()
+    ready.next_question = .None
+    playcaddy.app.choose_duel(ready, p.library, picks_weights(p))
+}
+
+/// Others against each other; when there are no two left that he has not seen, the first ones again.
+priv fn picks_new_duel(mut live: Live, old: playcaddy.app.DuelSession) {
+    // Back to the first pair to see who took part.
+    let first = old.clone()
+    while first.undo() {}
+    let seen: Vec<i64> = if live.hub.picks.choosing { [] } else { picks_on_shelf(live.hub.picks) }
+    while first.pair() is .Some(pair) {
+        for id in [pair.0.game_id, pair.1.game_id] { if !seen.contains(id) { seen.push(id) } }
+        if !first.neither() { break }
     }
-    fits.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
-    if fits.is_empty() { return ([], 0) }
-    let rounds = (fits.len() + 2) / 3
-    let from = round % rounds * 3
-    ([fits[i].1 for i in from..std.num.min(from + 3, fits.len())], fits.len())
-}
-
-/// One or two sentences, strongest fact first.
-priv fn hub_reason(c: HubCandidate) -> str {
-    let length = playcaddy.renderer.short_duration(c.main_s)
-    if c.played_s > 1800 && c.played_s + 1800 < c.main_s {
-        return "Ya llevas ${playcaddy.renderer.short_duration(c.played_s)}. Te quedan unas ${playcaddy.renderer.short_duration(c.main_s - c.played_s)} para acabar la historia."
+    if first.winner() is .Some(last) && !seen.contains(last.game_id) { seen.push(last.game_id) }
+    live.hub.picks.duel = .None
+    live.hub.picks.passed.append_move(move seen)
+    for _ in 0..2u64 {
+        picks_deal(mut live)
+        live.hub.picks.duel = picks_duel(live.hub.picks)
+        if live.hub.picks.duel.is_some() { break }
+        live.hub.picks.passed.clear()
     }
-    let fresh = if c.played_s <= 0 && !c.opened { " y no lo has empezado" } else { "" }
-    if c.days_here >= 365 {
-        let years = c.days_here / 365
-        return "Lo tienes desde hace ${if years == 1 { "un año" } else { "$years años" }} y dura $length."
+    picks_deal(mut live)
+}
+
+priv fn picks_message(mut live: Live, msg: playcaddy.renderer.PicksMsg) {
+    let .Some(w) = live.hub.picks.weights.clone() else { return }
+    let today = live.hub.picks.library.today
+    match msg {
+        .Mode(i) => {
+            live.hub.picks.choosing = i == 1
+            live.hub.picks.duel = .None
+            live.hub.picks.passed.clear()
+            live.hub.picks.rerolls = 0
+            picks_deal(mut live)
+        },
+        .Mood(i) => {
+            w.mood = MOODS[std.num.min(i, MOODS.len() - 1)]
+            picks_tuned(mut live, w)
+        },
+        .Reroll => {
+            live.hub.picks.passed.append_move(picks_on_shelf(live.hub.picks))
+            live.hub.picks.rerolls += 1
+            picks_deal(mut live)
+        },
+        .Adjust => {
+            live.hub.picks.adjust = !live.hub.picks.adjust
+            picks_deal(mut live)
+        },
+        .Preset(_) | .Level(_, _) | .Length(_) | .Installed | .Started | .Clear | .Reset => picks_tuned(mut live, tuned(w, msg)),
+        .Dismiss(id, kind) => {
+            if !picks_on_shelf(live.hub.picks).contains(id) { return }
+            w.dismiss(id, SETBACKS[std.num.min(kind, SETBACKS.len() - 1)], today)
+            live.hub.picks.undo = .Some(id)
+            picks_changed(mut live, w)
+        },
+        .Undo => {
+            let .Some(id) = std.mem.take(mut live.hub.picks.undo) else { return }
+            w.forget(id)
+            picks_changed(mut live, w)
+        },
+        _ => {
+            choose_message(mut live, msg)
+            picks_deal(mut live)
+        },
     }
-    if c.critic >= 85 { return "La crítica le da un ${c.critic} de 100. Dura $length$fresh." }
-    if c.planned { return "Lo apuntaste en tu lista. Dura $length$fresh." }
-    "Dura $length$fresh."
 }
 
-priv fn hub_facts(c: HubCandidate) -> str {
-    let score = if c.critic > 0 { "Crítica ${c.critic}" } else { "" }
-    if score.is_empty() { c.store.clone() } else if c.store.is_empty() { score } else { "$score · ${c.store}" }
-}
-
-priv fn hub_deal(mut live: Live) {
-    let picks = live.state.chrome.hub.picks
-    let day = playcaddy.renderer.day_number(live.hub.today) ?? 0
-    let (chosen, matches) = hub_round(live.hub.candidates, picks.answers, picks.round, day)
-    let offers: Vec<playcaddy.renderer.HubOffer> = []
-    for i in chosen {
-        let c = live.hub.candidates[i]
-        let .Some(game) = live.rows.get_view(c.id) else { continue }
-        offers.push(playcaddy.renderer.HubOffer { tile: playcaddy.renderer.HubTile { game: game.to_owned() }, reason: hub_reason(c), facts: hub_facts(c) })
+/// The questions and the duel.
+priv fn choose_message(mut live: Live, msg: playcaddy.renderer.PicksMsg) {
+    match msg {
+        .Answer(step, i) => {
+            let .Some(session) = std.mem.take(mut live.hub.picks.session) else { return }
+            if session.history.len() == step && session.next_question is .Some(q) && i < q.options.len() {
+                let answer = q.options[i].answer
+                let _ = playcaddy.app.apply_choose_answer(mut session, live.hub.picks.library, answer)
+            }
+            live.hub.picks.session = .Some(session)
+        },
+        .Finalists => { live.hub.picks.early = true },
+        .Restart => {
+            live.hub.picks.session = .None
+            live.hub.picks.early = false
+            live.hub.picks.passed.clear()
+        },
+        .Duel => { live.hub.picks.duel = picks_duel(live.hub.picks) },
+        .Choose(id) => {
+            let .Some(duel) = std.mem.take(mut live.hub.picks.duel) else { return }
+            if duel.pair() is .Some(pair) {
+                if pair.0.game_id == id { let _ = duel.pick_left() } else if pair.1.game_id == id { let _ = duel.pick_right() }
+            }
+            live.hub.picks.duel = .Some(duel)
+        },
+        .Neither(left) => {
+            let .Some(duel) = std.mem.take(mut live.hub.picks.duel) else { return }
+            if duel.pair() is .Some(pair) && pair.0.game_id == left { let _ = duel.neither() }
+            live.hub.picks.duel = .Some(duel)
+        },
+        .NewDuel => if std.mem.take(mut live.hub.picks.duel) is .Some(duel) { picks_new_duel(mut live, duel) },
+        .Back => {
+            if std.mem.take(mut live.hub.picks.duel) is .Some(duel) {
+                // Back from the first pair is back to where he came from.
+                if duel.undo() { live.hub.picks.duel = .Some(duel) } else if live.hub.picks.choosing { live.hub.picks.passed.clear() }
+                return
+            }
+            if live.hub.picks.early {
+                live.hub.picks.early = false
+                return
+            }
+            let .Some(session) = std.mem.take(mut live.hub.picks.session) else { return }
+            let _ = playcaddy.app.undo_choose_answer(mut session)
+            live.hub.picks.session = .Some(session)
+        },
+        _ => {},
     }
-    live.state.chrome.hub.picks.matches = matches
-    live.state.chrome.hub.picks.offers = move offers
 }
 
-priv fn pick_fixture(id: i64, hours: i64, critic: i64) -> HubCandidate { HubCandidate { id, moods: 3, main_s: hours * 3600, critic } }
+// The panel -----------------------------------------------------------------
 
-test "suggestions fit every answer, rank chosen and praised games first, and rounds come back around" {
-    let all: Vec<HubCandidate> = [pick_fixture(1, 4, 90), pick_fixture(2, 10, 50), pick_fixture(3, 20, 50), pick_fixture(4, 60, 50), pick_fixture(5, 5, 50)]
-    all[4].installed = true
-    all[0].moods = 5
-    let (first, matches) = hub_round(all, [0, 0, 0], 0, 20000)
-    assert matches == 5 && first.len() == 3 && first[0] == 0
-    assert hub_round(all, [0, 0, 0], 1, 20000).0.len() == 2 && hub_round(all, [0, 0, 0], 2, 20000).0 == first
-    assert hub_round(all, [0, 1, 0], 0, 20000).1 == 2 && hub_round(all, [0, 2, 0], 0, 20000).0 == [1u64] && hub_round(all, [0, 4, 0], 0, 20000).0 == [3u64]
-    assert hub_round(all, [1, 0, 0], 0, 20000).1 == 4 && hub_round(all, [2, 0, 0], 0, 20000).0 == [0u64]
-    assert hub_round(all, [0, 0, 1], 0, 20000).0 == [4u64] && hub_round(all, [5, 0, 0], 0, 20000).1 == 0
-    all[1].played_s = 6 * 3600
-    assert hub_round(all, [0, 1, 0], 0, 20000).1 == 3
+/// What each level of a row sets. The middle one is what the engine starts with.
+priv fn at_level(mut w: playcaddy.app.PlayNextWeights, row: u64, level: u64) {
+    let i = std.num.min(level, 2)
+    match row {
+        0 => {
+            w.genre_weight = [10.0f64, 25.0, 60.0][i]
+            w.tag_weight = [8.0f64, 20.0, 30.0][i]
+            w.developer_weight = [6.0f64, 15.0, 20.0][i]
+            w.feature_weight = [4.0f64, 10.0, 15.0][i]
+        },
+        1 => {
+            w.critic_weight = [4.0f64, 15.0, 40.0][i]
+            w.community_weight = [3.0f64, 10.0, 28.0][i]
+        },
+        _ => { w.unplayed_bonus = [0.0f64, 8.0, 20.0][i] },
+    }
 }
 
-test "a reason only says what the library knows" {
-    let c = HubCandidate { id: 1, main_s: 8 * 3600, days_here: 800, planned: true }
-    assert hub_reason(c) == "Lo tienes desde hace 2 años y dura 8 h."
-    c.planned = false
-    c.days_here = 364
-    assert hub_reason(c) == "Dura 8 h y no lo has empezado."
-    c.critic = 91
-    assert hub_reason(c) == "La crítica le da un 91 de 100. Dura 8 h y no lo has empezado."
-    c.opened = true
-    assert hub_reason(c) == "La crítica le da un 91 de 100. Dura 8 h."
-    c.played_s = 5 * 3600
-    c.days_here = 800
-    assert hub_reason(c) == "Ya llevas 5 h. Te quedan unas 3 h para acabar la historia."
+/// The level nearest to these weights: a preset sets values of its own.
+priv fn level_of(w: playcaddy.app.PlayNextWeights, row: u64) -> u64 {
+    let (value, low, high) = match row {
+        0 => (w.genre_weight + w.tag_weight + w.developer_weight + w.feature_weight, 49.0f64, 97.0f64),
+        1 => (w.critic_weight + w.community_weight, 16.0f64, 46.0f64),
+        _ => (w.unplayed_bonus, 4.0f64, 14.0f64),
+    }
+    if value < low { 0 } else if value < high { 1 } else { 2 }
 }
 
-test "moods read his genre names, emoji and Spanish included" {
-    assert mood_bits([]) == 1 && mood_bits(["🤠 Adventure"]) == 5 && mood_bits(["Acción", "Role-playing (RPG)"]) == 11 && mood_bits(["Simulator"]) == 513
-    assert finished_status("Main + Sides") && !finished_status("Plan to Play") && settled_status("Abandoned") && !settled_status("Playing")
+priv fn tuned(move w: playcaddy.app.PlayNextWeights, msg: playcaddy.renderer.PicksMsg) -> playcaddy.app.PlayNextWeights {
+    match msg {
+        .Preset(i) => {
+            let mood = w.mood
+            w = playcaddy.app.playnext_preset(PRESETS[std.num.min(i, PRESETS.len() - 1)], w.feedback)
+            w.mood = mood
+        },
+        .Level(row, level) => at_level(mut w, row, level),
+        .Length(i) => { w.length_pref = LENGTHS[std.num.min(i, LENGTHS.len() - 1)] },
+        .Installed => { w.only_installed = !w.only_installed },
+        .Started => { w.max_played_minutes = if starts_too(w) { playcaddy.app.PlayNextWeights {}.max_played_minutes } else { ANY_PLAYTIME } },
+        .Clear => w.feedback.clear(),
+        .Reset => { w = playcaddy.app.playnext_preset(.Equilibrado, w.feedback) },
+        _ => {},
+    }
+    w
+}
+
+priv fn starts_too(w: playcaddy.app.PlayNextWeights) -> bool { w.max_played_minutes >= ANY_PLAYTIME }
+
+priv fn preset_of(w: playcaddy.app.PlayNextWeights) -> Option<u64> {
+    let mine = playcaddy.app.encode_playnext_weights(w)
+    for i in 0..PRESETS.len() {
+        let preset = playcaddy.app.playnext_preset(PRESETS[i], w.feedback)
+        preset.mood = w.mood
+        if playcaddy.app.encode_playnext_weights(preset) == mine { return .Some(i) }
+    }
+    .None
+}
+
+// For drawing ---------------------------------------------------------------
+
+/// The strongest reason that the line of facts does not say already.
+priv fn picks_reason(pick: playcaddy.app.RecommendPick) -> str {
+    for reason in pick.reasons { if reason != "Instalado" && !reason.starts_with("HLTB ") { return reason.clone() } }
+    pick.entry_frame.clone()
+}
+
+/// None once the game is no longer in his library, or he has hidden it.
+priv fn picks_offer(live: Live, pick: playcaddy.app.RecommendPick, chip: str) -> Option<playcaddy.renderer.HubOffer> {
+    let .Some(row) = live.rows.get_view(pick.game_id) else { return .None }
+    if row.is_hidden { return .None }
+    let facts: Vec<str> = []
+    if live.hub.picks.library.games.get_view(pick.game_id) is .Some(g) {
+        if g.effective_playtime_s >= 60 { facts.push("Llevas ${playcaddy.renderer.short_duration(g.effective_playtime_s)}") }
+        if g.hltb_main_s > 0 { facts.push("Dura ${playcaddy.renderer.short_duration(g.hltb_main_s)}") }
+    }
+    facts.push(if row.is_installed { "Instalado" } else { "Sin instalar" })
+    .Some(playcaddy.renderer.HubOffer { tile: playcaddy.renderer.HubTile { game: row.to_owned() }, chip: chip.clone(), reason: picks_reason(pick), facts: std.text.join(facts, " · ") })
+}
+
+priv fn picks_view(live: Live) -> playcaddy.renderer.HubPicks {
+    let p = live.hub.picks
+    let d = playcaddy.renderer.HubPicks { choosing: p.choosing, adjust: p.adjust, undo: p.undo.is_some() }
+    if p.weights is .Some(w) {
+        d.mood = MOODS.find_index({ m => m == w.mood }) ?? 0
+        d.tune = playcaddy.renderer.HubTune { preset: preset_of(w), levels: [level_of(w, 0), level_of(w, 1), level_of(w, 2)],
+            length: LENGTHS.find_index({ x => x == w.length_pref }) ?? 0, installed: w.only_installed, started: starts_too(w),
+            dismissed: w.feedback.count({ f => still_out(f, p.library.today) }) }
+    }
+    if p.duel is .Some(duel) {
+        duel_view(live, duel, mut d)
+        return d
+    }
+    if p.choosing { choose_view_of(live, mut d) } else {
+        if p.shelf.hero is .Some(hero) && picks_offer(live, hero, hero.entry_frame) is .Some(offer) { d.offers.push(offer) }
+        for pick in p.shelf.contrasts { if picks_offer(live, pick, pick.label()) is .Some(offer) { d.offers.push(offer) } }
+        d.settle = picks_duel(p).is_some()
+    }
+    d
+}
+
+priv fn duel_view(live: Live, duel: playcaddy.app.DuelSession, mut d: playcaddy.renderer.HubPicks) {
+    let title = match duel.state() { .FirstSemi | .SecondSemi => "Semifinal", .Final => "Final", .Won | .Neither => "" }
+    if duel.pair() is .Some(pair) && picks_offer(live, pair.0, "") is .Some(left) && picks_offer(live, pair.1, "") is .Some(right) {
+        d.duel = .Some(playcaddy.renderer.HubDuel { title, left, right })
+    } else if duel.winner() is .Some(pick) { d.winner = picks_offer(live, pick, "Tu elección") }
+    d.nobody = d.duel.is_none() && d.winner.is_none()
+}
+
+priv fn choose_view_of(live: Live, mut d: playcaddy.renderer.HubPicks) {
+    let p = live.hub.picks
+    let .Some(session) = p.session else { return }
+    d.left = session.candidates.len()
+    d.back = p.early || !session.history.is_empty()
+    d.few = d.left <= FEW || session.next_question.is_none()
+    if session.next_question is .Some(q) && !p.early {
+        d.question = .Some(playcaddy.renderer.HubQuestion { step: session.history.len(), title: q.prompt.clone(), options: [(o.label.clone(), o.count) for o in q.options] })
+        return
+    }
+    for pick in playcaddy.app.choose_finalists(session, p.library, p.weights ?? playcaddy.app.PlayNextWeights {}) {
+        if picks_offer(live, pick, "") is .Some(offer) { d.finalists.push(offer) }
+    }
 }

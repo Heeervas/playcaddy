@@ -9,7 +9,7 @@ priv enum HubData {
     Home(playcaddy.renderer.HubHome),
     Stats(playcaddy.renderer.HubStats),
     Year(playcaddy.renderer.HubYear),
-    Picks { today: str, candidates: Vec<HubCandidate> },
+    Picks(PicksData),
     List(playcaddy.renderer.HubList),
     Failed,
 }
@@ -36,7 +36,7 @@ priv fn ask_tab(ask: HubAsk) -> u64 {
     match ask { .Home => 0, .Stats => 1, .Year(_) => 2, .Picks => 3, .List => 4 }
 }
 
-priv fn hub_update(mut live: Live, answer: HubAnswer) {
+priv fn hub_update(mut live: Live, move answer: HubAnswer) {
     let tab = ask_tab(answer.ask)
     if live.hub.asked == .Some(answer.ask) {
         live.hub.asked = .None
@@ -46,15 +46,11 @@ priv fn hub_update(mut live: Live, answer: HubAnswer) {
     if tab == 2 && answer.ask != .Year(live.hub.year) { return }
     let at = if live.state.chrome.hub.tab == tab { hub_place(playcaddy.renderer.hub_stops(live.state), live.state.chrome.hub.focus) } else { Option<(u64, u64)>.None }
     let light = playcaddy.renderer.hub_light(live.state)
-    match answer.data {
+    match move answer.data {
         .Home(home) => { live.state.chrome.hub.home = home.clone() },
         .Stats(stats) => { live.state.chrome.hub.stats = stats.clone() },
         .Year(year) => { live.state.chrome.hub.year = year.clone() },
-        .Picks { today, candidates } => {
-            live.hub.candidates = candidates.clone()
-            live.hub.today = today.clone()
-            hub_deal(mut live)
-        },
+        .Picks(data) => picks_arrived(mut live, move data),
         .List(list) => { live.state.chrome.hub.list = list.clone() },
         .Failed => {
             hub_failed(mut live, tab)
@@ -379,18 +375,40 @@ priv fn hub_tally(mut counts: Vec<(str, i64)>, name: str) {
     if counts.find_index({ x => x.0 == name }) is .Some(i) { counts[i].1 += 1 } else { counts.push((name.clone(), 1)) }
 }
 
-/// Hours by the kinds of game "Qué jugar" asks about, because his genres mix languages and camera angles.
+/// Statuses that mean the game is behind him, in the words his library uses.
+priv fn finished_status(name: str) -> bool {
+    match name.ascii_lower_str() {
+        "completed" | "beaten" | "100%ed" | "main story" | "main + sides" | "completed long ago" | "rushed" => true,
+        _ => false,
+    }
+}
+
+priv const KINDS: [str; 9] = ["Acción", "Aventura", "Rol", "Estrategia", "Disparos", "Plataformas", "Puzles", "Deporte y carreras", "Casual y simulación"]
+
+/// Bit `i` is set when the genres make it one of `KINDS[i]`.
+priv fn kind_bits(genres: Vec<str>) -> u64 {
+    let words: [[str]; 9] = [["action", "acción", "hack and slash", "fighting"], ["adventure", "aventura", "point-and-click"], ["rpg", "role-playing"],
+        ["strategy", "estrategia", "tactical", "real-time strategy"], ["shooter"], ["platformer"], ["puzzle"], ["sports", "racing"], ["casual", "simulat", "visual novel"]]
+    let bits: u64 = 0
+    for genre in genres {
+        let name = std.text.lower(playcaddy.renderer.word_label(genre))
+        for i in 0..words.len() {
+            for word in words[i] { if name.starts_with(word) { bits |= 1u64 << i } }
+        }
+    }
+    bits
+}
+
+/// Hours by a few kinds of game, because his genres mix languages and camera angles.
 priv fn genre_hours(rows: Vec<playcaddy.db.PickRow>, shelf: HubShelf, tools: Set<i64>) -> Vec<playcaddy.renderer.HubRank> {
-    let hours: Vec<(str, i64)> = [(playcaddy.renderer.HUB_MOODS[i].clone(), 0) for i in 1..playcaddy.renderer.HUB_MOODS.len()]
+    let hours: Vec<(str, i64)> = [(kind.clone(), 0) for kind in KINDS]
     for row in rows {
         let .Some(g) = shelf.games.get_view(row.game_id) else { continue }
         if tools.contains(row.game_id) { continue }
-        let bits = mood_bits(row.genres)
-        for i in 0..hours.len() { if bits & (2u64 << i) != 0 { hours[i].1 += g.effective_playtime_s } }
+        let bits = kind_bits(row.genres)
+        for i in 0..hours.len() { if bits & (1u64 << i) != 0 { hours[i].1 += g.effective_playtime_s } }
     }
     for i in 0..hours.len() { hours[i].1 = (hours[i].1 + 1800) / 3600 }
-    // As an answer to "¿Qué te apetece?" this one is a mood; here it has to name what is in it.
-    hours[hours.len() - 1].0 = "Casual y simulación"
     hours.retain { h => h.1 > 0 }
     let ranks = hub_shares(hours, 8)
     for i in 0..ranks.len() { ranks[i].value = "${ranks[i].value} h" }
@@ -480,22 +498,7 @@ priv fn hub_records(days: Vec<playcaddy.db.DailyActivityPoint>) -> (i64, Option<
     (best, top)
 }
 
-// What to play, and the playlist --------------------------------------------
-
-priv fn load_picks(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
-    let now = playcaddy.renderer.day_number(shelf.today) ?? 0
-    let candidates: Vec<HubCandidate> = []
-    for row in playcaddy.db.load_pick_rows(mut db)? {
-        let .Some(g) = shelf.games.get_view(row.game_id) else { continue }
-        let main = g.hltb_main_s ?? 0
-        // Without a length nothing true can be said about time; past it, the story is over.
-        if main <= 0 || g.effective_playtime_s >= main || settled_status(row.status) || only_a_tool(g.name, row.genres) { continue }
-        let days_here = if playcaddy.renderer.day_number(local_date(row.added)) is .Some(day) { now - day } else { 0 }
-        candidates.push(HubCandidate { id: g.id, moods: mood_bits(row.genres), installed: g.is_installed, planned: row.status.ascii_lower_str() == "plan to play",
-            played_s: g.effective_playtime_s, main_s: main, critic: row.critic, days_here, opened: !g.last_activity.is_empty(), store: g.primary_source.clone() })
-    }
-    .Picks { today: shelf.today.clone(), candidates }
-}
+// The playlist --------------------------------------------------------------
 
 priv fn load_list(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     let list = playcaddy.renderer.HubList {}
