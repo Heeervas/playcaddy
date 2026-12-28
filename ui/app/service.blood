@@ -160,7 +160,7 @@ priv fn decode_logo(path: str) -> playcaddy.renderer.Picture needs { std.sys.Fs 
 }
 
 priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren } {
     loop {
         let .Some(.Begin(session)) = (try work.recv()).ok() else { break }
         let owned = session.take()
@@ -169,8 +169,12 @@ priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Up
     }
 }
 
+/// How soon a working plugin gets its next answer.
+priv const PLUGIN_TURN: u64 = 2_000_000
+
 priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren } {
+    let runner = playcaddy.app.PluginRunner.new()
     let mode = app.theme.meta.mode
     let playing = app.tracker.active_game_id
     let revision = app.revision
@@ -181,15 +185,17 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
     let full_stamp: Option<i64> = .None
     if (try installable(app)).ok() is .Some(able) { let _ = updates.send(.Installable(able)) }
     loop {
+        app.run_plugins(mut runner) catch { e => { let _ = updates.send(.Problem(e)) } }
         let now = std.sys.Clock.now()
         let reconcile_favorite: Option<i64> = .None
         if now >= next_poll {
             app.pump() catch { e => { let _ = updates.send(.Problem(e)) } }
             next_poll = std.sys.Clock.now() + 100_000_000
         } else {
-            match move work.recv_timeout(next_poll - now) {
+            match move work.recv_timeout(if runner.busy() { std.num.min(next_poll - now, PLUGIN_TURN) } else { next_poll - now }) {
                 .Err(.Closed) | .Ok(.Finish) => break,
-                .Err(.Timeout) => continue,
+                .Err(.Timeout) if !runner.busy() => continue,
+                .Err(.Timeout) => (),
                 .Ok(command) => {
                     service_command(mut app, command, updates) catch { e => {
                         if command is .Link(.ToggleFavorite(target)) { reconcile_favorite = (try std.num.parse_i64(target)).ok() }
@@ -231,6 +237,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
             next_check = now + 500_000_000
         }
     }
+    app.stop_plugins(mut runner)
 }
 
 priv fn same_games(a: [playcaddy.model.GameSummary], b: [playcaddy.model.GameSummary]) -> bool {

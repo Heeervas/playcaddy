@@ -1,0 +1,41 @@
+namespace playcaddy.gui
+
+priv const MAX_READ: u32 = 65_536
+priv const LUA_MEMORY: u64 = 134_217_728
+
+/// `exe` is this same program, which runs a plugin's Lua with `--plugin-host`.
+priv layer WindowsChildren(exe: str): playcaddy.app.PluginChildren needs { playcaddy.winshim.PlatformHost } {
+    fn start(plugin: playcaddy.model.PluginManifest, dir: str) -> u64 fails { playcaddy.app.AppError } {
+        let lua = plugin.runtime == .Lua
+        let spec = playcaddy.winshim.WorkerSpawnSpec {
+            exe_path: if lua { exe.clone() } else { std.path.join(dir, plugin.entry) }, arguments: if lua { ["--plugin-host"] } else { [] },
+            working_directory: .Some(dir.clone()), memory_limit_bytes: if lua { LUA_MEMORY } else { 536_870_912 },
+        }
+        let info = playcaddy.winshim.spawn_contained_worker(spec) catch { _ => fail playcaddy.app.AppError.Plugin }
+        info.handle.id
+    }
+    fn read(child: u64, errors: bool) -> Option<Vec<u8>> {
+        let output = playcaddy.winshim.read_worker(playcaddy.winshim.WorkerHandle { id: child }, if errors { .Stderr } else { .Stdout }, MAX_READ) catch { _ => return .None }
+        match output { .Data(bytes) => .Some(bytes.clone()), .NothingYet => .Some([]), .EndOfStream => .None }
+    }
+    fn write(child: u64, data: [u8]) -> u64 {
+        let part = data[..std.num.min(data.len(), MAX_READ.to_u64())]
+        // A closed pipe shows when reading, together with whatever the child still said.
+        let taken = playcaddy.winshim.write_worker(playcaddy.winshim.WorkerHandle { id: child }, part) catch { _ => return 0 }
+        taken.to_u64()
+    }
+    fn ended(child: u64) -> bool {
+        let state = playcaddy.winshim.poll_worker(playcaddy.winshim.WorkerHandle { id: child }, 0) catch { _ => return true }
+        state != .Running
+    }
+    fn close(child: u64) { let _ = try playcaddy.winshim.close_worker(playcaddy.winshim.WorkerHandle { id: child }) }
+}
+
+/// Where no plugin can run.
+priv layer NoChildren: playcaddy.app.PluginChildren {
+    fn start(_plugin: playcaddy.model.PluginManifest, _dir: str) -> u64 fails { playcaddy.app.AppError } { fail playcaddy.app.AppError.Plugin }
+    fn read(_child: u64, _errors: bool) -> Option<Vec<u8>> { .None }
+    fn write(_child: u64, _data: [u8]) -> u64 { 0 }
+    fn ended(_child: u64) -> bool { true }
+    fn close(_child: u64) {}
+}

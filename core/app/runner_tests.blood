@@ -1,0 +1,210 @@
+namespace playcaddy.app
+
+/// A child made of a script: after each message it gets, it says the next line and lives or dies.
+priv struct Script {
+    /// What it says after starting, after its work arrives, and after each answer.
+    says: Vec<str>,
+    dies_after: u64 = 99,
+    told: Vec<str> = [],
+    output: Vec<u8> = [],
+    open: Vec<u64> = [],
+    started: u64 = 0,
+    most: u64 = 0,
+}
+
+priv layer Scripted(script: view Mutex<Script>): PluginChildren {
+    fn start(_plugin: playcaddy.model.PluginManifest, _dir: str) -> u64 {
+        script.with { s =>
+            s.started += 1
+            s.told = []
+            s.output = []
+            s.open.push(s.started)
+            s.most = std.num.max(s.most, s.open.len())
+            s.started
+        }
+    }
+    fn read(_child: u64, errors: bool) -> Option<Vec<u8>> {
+        if errors { return .Some([]) }
+        script.with { s =>
+            let bytes = std.mem.take(mut s.output)
+            if bytes.is_empty() && s.told.len() >= s.dies_after { .None } else { .Some(bytes) }
+        }
+    }
+    fn write(_child: u64, data: [u8]) -> u64 {
+        script.with { s =>
+            let at = s.told.len()
+            s.told.push(data.to_str() ?? "")
+            if at < s.says.len() { s.output = std.bytes.of_str(s.says[at]) }
+            data.len()
+        }
+    }
+    fn ended(_child: u64) -> bool { script.with { s => s.told.len() >= s.dies_after } }
+    fn close(child: u64) { script.with { s => s.open = [c for c in s.open if c != child] } }
+}
+
+priv const READY: str = "{\"jsonrpc\":\"2.0\",\"id\":\"start\",\"result\":{\"protocol\":1}}\n"
+priv const WORKED: str = "{\"jsonrpc\":\"2.0\",\"id\":\"work\",\"result\":{\"ok\":true}}\n"
+
+priv fn call(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":\"plugin:1\",\"method\":\"$method\",\"params\":$params}\n" }
+
+priv fn runner_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, std.sys.IoError, bsqlite.Error } {
+    editor_profile()?
+    std.sys.Fs.make_dir_all("/plugins/lootlog/src")?
+    std.sys.write_text("/plugins/lootlog/src/main.lua", "x = 1")?
+    std.sys.write_text("/plugins/lootlog/plugin.toml", "[plugin]\nid = \"lootlog\"\nname = \"Loot Log\"\nversion = \"1.0.0\"\nprotocol = 1\nruntime = \"lua\"\nentry = \"src/main.lua\"\n[permissions]\ncapabilities = [\"games.read\", \"kv.own\", \"games.propose\"]\nnetwork = []\n[activation]\nevents = []\nactions = [\"lootlog.add\"]\n")?
+    let app = AppRuntime.open("/profile", Startup {}, "locales")?
+    app.plugins_dir = "/plugins"
+    app.save_settings([("plugins.enabled_plugins", "[\"lootlog\"]")])?
+    app
+}
+
+priv fn turns(mut app: AppRuntime, mut runner: PluginRunner, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren } fails { AppError } {
+    for _ in 0..count {
+        app.run_plugins(mut runner)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
+    }
+}
+
+/// The state and the message of the newest job.
+priv fn newest(app: AppRuntime) -> (str, str) needs { std.sys.Fs } fails { AppError, bsqlite.Error } {
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT status, COALESCE(last_error, '') FROM jobs ORDER BY id DESC LIMIT 1")?
+    (rows.rows[0].vals[0].as_str() ?? "", rows.rows[0].vals[1].as_str() ?? "")
+}
+
+priv fn stored(app: AppRuntime, key: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { AppError, playcaddy.db.DbError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    if playcaddy.db.get_plugin_kv(mut db, "lootlog", key)? is .Some(row) { row.value_json.clone() } else { "" }
+}
+
+/// Runs his action against a child that says `says`, and tells how it ended and how many children are left.
+priv fn run_script(says: Vec<str>, dies_after: u64) -> (str, str) fails { AppError, std.sys.IoError, bsqlite.Error, std.NotFound } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        let script = Mutex.new(Script { says: says.clone(), dies_after })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        provide { Scripted(script) } { turns(mut app, mut runner, 12)? }
+        if runner.busy() || script.with({ s => !s.open.is_empty() }) { fail std.NotFound {} }
+        newest(app)?
+    }
+}
+
+@tag("db_native")
+test "a queued action runs in a child, changes the library once and leaves no child" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        let write = call("games.propose", r#"{"game_id":8,"fields":{"description":"Nueva"},"idempotency_key":"k"}"#)
+        // The same write twice, as after a lost answer.
+        let script = Mutex.new(Script { says: [READY, write.clone(), write, WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        provide { Scripted(script) } { turns(mut app, mut runner, 10)? }
+        assert newest(app)? == ("Succeeded", "") && !runner.busy() && app.metadata(8)?.game.description == "Nueva"
+        let told = script.with { s => s.told.clone() }
+        assert told[1].contains("\"method\":\"action.invoke\"") && told[1].contains("\"action_id\":\"lootlog.add\"") && told[1].contains("\"game\":{\"id\":7,\"name\":\"Nova\"")
+        assert told[2] == told[3] && told[2].contains("\"game_id\":8") && told[4].contains("shutdown")
+        assert script.with { s => s.open.is_empty() && s.started == 1 }
+    }
+}
+
+@tag("db_native")
+test "a child that breaks a rule is ended and the list says why" {
+    let refused = run_script([READY, call("sessions.query", "{\"year\":2024}"), "{\"jsonrpc\":\"2.0\",\"id\":\"work\",\"result\":{\"ok\":false,\"error\":\"sessions_unavailable\"}}\n"], 99)?
+    assert refused == ("Failed", "No se pudo hacer: sessions_unavailable. Sin permiso para sessions.query")
+    assert run_script([READY, "esto no es un mensaje\n"], 99)? == ("Failed", "Loot Log mandó algo que no se entiende")
+    assert run_script([READY, "a".repeat(1_100_000)], 99)? == ("Failed", "Loot Log mandó un mensaje demasiado grande")
+    assert run_script([READY, ""], 2)? == ("Failed", "Loot Log se cerró a medias")
+}
+
+@tag("db_native")
+test "a child that never answers is ended at its deadline, and one he cancels at once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        let script = Mutex.new(Script { says: [READY] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        provide { Scripted(script) } {
+            turns(mut app, mut runner, 4)?
+            assert runner.busy() && newest(app)?.0 == "Running"
+            std.sys.Clock.sleep(std.time.Duration { ns: DEADLINE.to_i64() })
+            turns(mut app, mut runner, 1)?
+            assert newest(app)? == ("Failed", "Tardó demasiado") && !runner.busy()
+            app.invoke("lootlog", "lootlog.add", .Some(7))?
+            turns(mut app, mut runner, 3)?
+            let .Some(id) = app.drawer.lines().get_view(0) else { fail NotFound {} }
+            app.change_job(id.id, false)?
+            turns(mut app, mut runner, 2)?
+            assert newest(app)?.0 == "Cancelled" && !runner.busy()
+        }
+        assert script.with { s => s.open.is_empty() }
+    }
+}
+
+@tag("db_native")
+test "a plugin turned off while its job waits never starts, and closing the app leaves nothing running" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        let script = Mutex.new(Script { says: [READY] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        provide { Scripted(script) } {
+            app.invoke("lootlog", "lootlog.add", .Some(7))?
+            app.save_settings([("plugins.enabled_plugins", "[]")])?
+            turns(mut app, mut runner, 3)?
+            assert newest(app)? == ("Failed", "Loot Log está apagado") && script.with({ s => s.started }) == 0
+            app.save_settings([("plugins.enabled_plugins", "[\"lootlog\"]")])?
+            for _ in 0..3 { app.invoke("lootlog", "lootlog.add", .Some(7))? }
+            turns(mut app, mut runner, 6)?
+            assert script.with({ s => s.most }) == 2
+            // Turned off in the middle: the children go at once.
+            app.save_settings([("plugins.enabled_plugins", "[]")])?
+            turns(mut app, mut runner, 2)?
+            assert script.with({ s => s.open.is_empty() })
+            app.save_settings([("plugins.enabled_plugins", "[\"lootlog\"]")])?
+            app.invoke("lootlog", "lootlog.add", .Some(7))?
+            turns(mut app, mut runner, 3)?
+            assert newest(app)?.0 == "Running"
+            app.stop_plugins(mut runner)
+            assert newest(app)?.0 == "Queued" && script.with({ s => s.open.is_empty() })
+        }
+    }
+}
+
+@tag("db_native")
+test "while he plays, a background job waits and his own action goes on" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        let script = Mutex.new(Script { says: [READY, call("kv.set", "{\"key\":\"a\",\"value\":[1],\"idempotency_key\":\"k\"}"), WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            let _ = playcaddy.jobs.enqueue(mut db, playcaddy.jobs.Request { plugin_id: "lootlog", kind: "lootlog.scan", priority: .Background }, std.time.wall_ns()) catch { _ => fail AppError.Jobs }
+            read_jobs(mut app, mut db)?
+        }
+        app.queue.pause_background_for_game()
+        provide { Scripted(script) } {
+            turns(mut app, mut runner, 4)?
+            assert script.with({ s => s.started }) == 0
+            app.queue.resume_background_after_game()
+            app.run_plugins(mut runner)?
+            app.queue.pause_background_for_game()
+            // Longer than a deadline: time in a game does not count.
+            for _ in 0..4 {
+                turns(mut app, mut runner, 1)?
+                std.sys.Clock.sleep(std.time.Duration { ns: DEADLINE.to_i64() })
+            }
+            assert runner.busy() && stored(app, "a")? == ""
+            app.queue.resume_background_after_game()
+            turns(mut app, mut runner, 8)?
+        }
+        assert newest(app)? == ("Succeeded", "") && stored(app, "a")? == "[1]"
+    }
+}

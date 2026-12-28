@@ -1,0 +1,147 @@
+/// The app's side of the talk with one plugin child. It only turns bytes into events and back;
+/// whoever owns the child moves the bytes, answers the calls and decides when it has lasted enough.
+namespace playcaddy.plugins
+
+/// Calls one child may make before it is taken for a loop.
+priv const MAX_CALLS: u64 = 20_000
+
+priv enum Stage { Starting, Working, Over }
+
+pub struct Conversation {
+    priv manifest: playcaddy.model.PluginManifest,
+    priv method: str,
+    priv params: str,
+    priv stage: Stage = .Starting,
+    /// The start of a line whose end has not arrived.
+    priv partial: std.bytes.Bytes,
+    priv outgoing: std.bytes.Bytes,
+    priv calls: u64 = 0,
+}
+
+pub enum PluginEvent {
+    /// The child waits until `reply` or `refuse` answers this call. Its permission was checked.
+    Call { id: jsonrpc.Id, method: str, params: str },
+    /// It asked for something its manifest does not allow, and was told so.
+    Refused { method: str },
+    /// The result of the work it was started for, as JSON.
+    Answer { result: str },
+    /// It did not keep to the protocol. Nothing it says afterwards counts.
+    Broken { reason: str },
+}
+
+/// `method` is what the child is started for and `params` its one JSON object.
+pub fn Conversation.open(manifest: playcaddy.model.PluginManifest, method: str, params: str) -> Conversation {
+    let c = Conversation {
+        manifest: manifest.clone(), method: method.clone(), params: params.clone(),
+        partial: std.bytes.Bytes.new(), outgoing: std.bytes.Bytes.new(),
+    }
+    c.ask("start", "initialize", "{\"protocol\":1}")
+    c
+}
+
+priv fn Conversation.ask(mut c: Conversation, id: str, method: str, params: str) {
+    jsonrpc.encode_request_raw_into(jsonrpc.Id.Str(id.clone()), method, .Some(params.clone()), mut c.outgoing) catch { jsonrpc.Error { .. } => return }
+    c.outgoing.push_byte('\n')
+}
+
+/// What still has to be written to the child. `taken` drops what its pipe accepted.
+pub fn Conversation.unsent(c: Conversation) -> [u8] { c.outgoing.view_of() }
+
+pub fn Conversation.taken(mut c: Conversation, count: u64) {
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(c.outgoing.view_of()[count..])
+    c.outgoing = move rest
+}
+
+pub fn Conversation.reply(mut c: Conversation, id: jsonrpc.Id, result: str) {
+    let line = std.bytes.Bytes.new()
+    let good = (try jsonrpc.encode_result_raw_into(id, result, mut line)).is_ok()
+    if !good || line.len() >= MAX_LINE { return c.refuse(id, "the answer does not fit in one message") }
+    c.outgoing.push_bytes(line.view_of())
+    c.outgoing.push_byte('\n')
+}
+
+pub fn Conversation.refuse(mut c: Conversation, id: jsonrpc.Id, reason: str) {
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError.new(-32001, reason.clone()), mut c.outgoing)
+    c.outgoing.push_byte('\n')
+}
+
+/// Takes what the child wrote. Stops at the first event that needs an answer: a child has one call at a time.
+pub fn Conversation.receive(mut c: Conversation, bytes: [u8]) -> Vec<PluginEvent> {
+    let events: Vec<PluginEvent> = []
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if c.stage is .Over { return events }
+        if bytes[i] != '\n' { continue }
+        c.partial.push_bytes(bytes[start..i])
+        start = i + 1
+        let line = std.mem.replace(mut c.partial, std.bytes.Bytes.new())
+        if line.len() > MAX_LINE { return c.broken(move events, "mandó un mensaje demasiado grande") }
+        let .Some(text) = (try line.to_str()).ok() else { return c.broken(move events, "mandó algo que no se entiende") }
+        if !text.trim().is_empty() { c.take_line(text, mut events) }
+    }
+    if c.stage is .Over { return events }
+    c.partial.push_bytes(bytes[start..])
+    if c.partial.len() > MAX_LINE { return c.broken(move events, "mandó un mensaje demasiado grande") }
+    events
+}
+
+priv fn Conversation.broken(mut c: Conversation, move events: Vec<PluginEvent>, reason: str) -> Vec<PluginEvent> {
+    c.stage = .Over
+    events.push(.Broken { reason: reason.clone() })
+    events
+}
+
+priv fn Conversation.take_line(mut c: Conversation, line: str, mut events: Vec<PluginEvent>) {
+    let garbled = PluginEvent.Broken { reason: "mandó algo que no se entiende" }
+    let message = jsonrpc.parse_message_bytes_with(line, jsonrpc.Options { max_payload_bytes: MAX_LINE }) catch { _ => {
+        c.stage = .Over
+        events.push(garbled)
+        return
+    } }
+    match message {
+        .Request(request) if c.stage is .Working => c.take_call(request, mut events),
+        .Response(response) if response.id == jsonrpc.Id.Str("start") && c.stage is .Starting => {
+            if response.outcome is .Error(_) {
+                c.stage = .Over
+                events.push(.Broken { reason: "no pudo empezar" })
+                return
+            }
+            c.stage = .Working
+            let method = c.method.clone()
+            let params = std.mem.take(mut c.params)
+            c.ask("work", method, params)
+        },
+        .Response(response) if response.id == jsonrpc.Id.Str("work") && c.stage is .Working => {
+            c.stage = .Over
+            match response.outcome {
+                .Result(raw) => events.push(.Answer { result: raw.clone() }),
+                .Error(_) => events.push(.Broken { reason: "falló mientras trabajaba" }),
+            }
+            c.ask("stop", "shutdown", "{}")
+        },
+        .Notification(_) => (),
+        _ => {
+            c.stage = .Over
+            events.push(garbled)
+        },
+    }
+}
+
+priv fn Conversation.take_call(mut c: Conversation, request: jsonrpc.Request, mut events: Vec<PluginEvent>) {
+    c.calls += 1
+    if c.calls > MAX_CALLS {
+        c.stage = .Over
+        events.push(.Broken { reason: "no paraba de pedir cosas" })
+        return
+    }
+    let params = request.params.clone() ?? "{}"
+    if !authorize_call(c.manifest, request.method, params) {
+        // Safe to repeat: only a name of the protocol, never what the child made up.
+        let method = if required(request.method).is_empty() { "desconocido" } else { request.method.clone() }
+        c.refuse(request.id, "CAPABILITY_DENIED")
+        events.push(.Refused { method })
+        return
+    }
+    events.push(.Call { id: request.id.clone(), method: request.method.clone(), params })
+}

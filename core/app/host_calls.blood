@@ -1,0 +1,121 @@
+/// What the app answers when a plugin asks for something. The talk with the child has already checked its
+/// permission; here each call becomes one read, or one write in one transaction.
+namespace playcaddy.app
+
+priv enum HostAnswer { Reply(str), Refuse(str) }
+
+priv const DONE: str = "{\"ok\":true,\"accepted\":true}"
+priv const MAX_KEY: u64 = 512
+priv const MAX_WAITING_JOBS: i64 = 200
+
+priv fn answer_call(app: AppRuntime, w: playcaddy.db.PluginWriter, job: playcaddy.model.JobRecord, method: str, params: str) -> HostAnswer
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if method is "jobs.enqueue" | "jobs.progress" { return answer_job(app, w, job, method, params)? }
+    let c = std.json.Cursor.new(params)
+    let key = c.str_or("idempotency_key", "") ?? ""
+    if key.len() > MAX_KEY { return .Refuse("the idempotency_key is too long") }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let done: Result<str, playcaddy.db.DbError> = match method {
+        "games.query" => try playcaddy.db.query_games(mut db, playcaddy.db.GameQuery.parse(params)),
+        "sessions.query" => try playcaddy.db.query_sessions(mut db, params),
+        "kv.get" => try stored_value(mut db, w.plugin, c.str_or("key", "") ?? ""),
+        "games.propose" | "hltb.upsert" | "duplicates.propose" | "achievements.upsert" | "collections.update" | "kv.set" | "ui.publish" =>
+            try playcaddy.db.plugin_write(mut db, w, target_of(method, c), key, { mut tx: playcaddy.db.Database => write_call(mut tx, w, method, params)? }),
+        _ => return .Refuse("not supported"),
+    }
+    match done {
+        .Ok(reply) => .Reply(reply.clone()),
+        .Err(e) => match e {
+            .InvalidArgument { detail } => .Refuse(detail.clone()),
+            .NotFound { entity } => .Refuse("not found: $entity"),
+            _ => .Refuse("the library could not be read or written"),
+        },
+    }
+}
+
+/// What a write is about, so that only the last one to each thing has to be remembered.
+priv fn target_of(method: str, c: std.json.Cursor) -> str {
+    let about = ""
+    for name in ["key", "group_key", "store_game_id", "slot", "provider"] { about = "$about/${c.str_or(name, "") ?? ""}" }
+    "$method$about/${c.i64_or("game_id", 0) ?? 0}"
+}
+
+priv fn write_call(mut db: playcaddy.db.Database, w: playcaddy.db.PluginWriter, method: str, params: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    match method {
+        "games.propose" => {
+            let ids = playcaddy.db.propose_games(mut db, w, params)?
+            if ids.len() == 1 { return "{\"ok\":true,\"accepted\":true,\"game_id\":${ids[0]}}" }
+            return "{\"ok\":true,\"accepted\":true,\"game_ids\":${std.json.encode(ids)}}"
+        },
+        "hltb.upsert" => playcaddy.db.propose_hltb(mut db, w, params)?,
+        "duplicates.propose" => playcaddy.db.propose_duplicates(mut db, w, params)?,
+        "achievements.upsert" => playcaddy.db.propose_achievements(mut db, w, params)?,
+        "collections.update" => playcaddy.db.propose_collection(mut db, w, params)?,
+        "kv.set" => {
+            let c = std.json.Cursor.new(params)
+            let key = c.str_or("key", "") ?? ""
+            if key.is_empty() || key.len() > MAX_KEY { fail .InvalidArgument { detail: "a key of up to $MAX_KEY bytes is needed" } }
+            let value = json_field(c, "value")
+            if value == "null" { playcaddy.db.delete_plugin_kv(mut db, w.plugin, key)? } else { let _ = playcaddy.db.set_plugin_kv(mut db, w.plugin, key, value)? }
+            return "{\"ok\":true,\"accepted\":true,\"stored\":true}"
+        },
+        _ => {
+            // ui.publish. The slot and component were checked against the manifest.
+            let c = std.json.Cursor.new(params)
+            let slot = c.str_or("slot", "") ?? ""
+            let _ = playcaddy.db.set_plugin_kv(mut db, "${w.plugin}/ui", "$slot/${c.i64_or("game_id", 0) ?? 0}", params)?
+        },
+    }
+    DONE.clone()
+}
+
+/// A member of an object as it was written, or "null".
+priv fn json_field(c: std.json.Cursor, key: str) -> str {
+    let raw = try { c.field(key)?.raw()? } catch { _ => return "null" }
+    raw.to_str() ?? "null"
+}
+
+priv fn stored_value(mut db: playcaddy.db.Database, plugin: str, key: str) -> str needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let value = if playcaddy.db.get_plugin_kv(mut db, plugin, key)? is .Some(row) { row.value_json.clone() } else { "null" }
+    "{\"value\":$value}"
+}
+
+/// The plugin's own queue and the progress of the job it is in, never another's.
+priv fn answer_job(app: AppRuntime, w: playcaddy.db.PluginWriter, job: playcaddy.model.JobRecord, method: str, params: str) -> HostAnswer
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let c = std.json.Cursor.new(params)
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let now = std.time.wall_ns()
+    if method == "jobs.progress" {
+        let total = c.i64_or("total", 100) ?? 100
+        let current = ((try c.opt_f64("percent")).ok() ?? .None) ?? ((try c.opt_f64("current")).ok() ?? .None) ?? 0.0
+        let text = plain_line(c.str_or("status", "") ?? "")
+        let most = std.num.max(total, 0)
+        playcaddy.jobs.report_progress(mut db, job, std.num.clamp(current.to_i64(), 0, most), most, text, now) catch { _ => return .Refuse("the job is over") }
+        return .Reply(DONE.clone())
+    }
+    let kind = c.str_or("kind", "") ?? ""
+    let key = c.str_or("idempotency_key", "") ?? ""
+    if kind.trim().is_empty() || kind.len() > 128 || kind is "action.invoke" | "library.sync" | "metadata.resolve" | "ui.resolve" { return .Refuse("a job needs a kind of its own") }
+    let waiting = playcaddy.jobs.count_waiting(mut db, w.plugin) catch { _ => fail AppError.Jobs }
+    if waiting >= MAX_WAITING_JOBS { return .Refuse("too many jobs are waiting") }
+    // Whatever a plugin asks for by itself waits while he plays; only his own actions do not.
+    let request = playcaddy.jobs.Request {
+        plugin_id: w.plugin.clone(), kind, priority: .Background, payload_json: json_field(c, "payload"), idempotency_key: "${w.plugin}/$key",
+    }
+    let id = playcaddy.jobs.enqueue(mut db, request, now) catch { _ => return .Refuse("the job was not accepted") }
+    .Reply("{\"ok\":true,\"accepted\":true,\"queued\":true,\"job_id\":$id}")
+}
+
+/// Text from a plugin, short and on one line, for the activity list.
+priv fn plain_line(text: str) -> str {
+    let out = ""
+    for ch in text.trim().chars() {
+        if out.len() >= 200 { break }
+        if std.text.is_whitespace(ch) { out.push(" ") } else { out.push_char(ch) }
+    }
+    out
+}
