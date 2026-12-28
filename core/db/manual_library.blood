@@ -1,0 +1,118 @@
+namespace playcaddy.db
+
+/// Includes hidden and secondary copies, even when the desktop has filtered them out.
+pub fn library_titles(mut db: Database) -> Vec<(i64, str)> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(mut db, "SELECT id, name FROM games ORDER BY id", "import titles")?
+    [(col_i64(r, 0), col_str(r, 1)) for r in rows.rows]
+}
+
+/// The app has already checked the File action. Use the same term identities, ROM
+/// encoding, ownership and FTS maintenance as the editor. A source label is NOT
+/// proof of a store account or product id, so never synthesize a store binding.
+pub fn insert_manual_game(mut db: Database, form: playcaddy.model.GameForm) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    db.in_or_new_transaction({ mut tx: Database =>
+        let game = new_game(form.name)
+        game.id = new_game_id(mut tx, 0)?
+        // Include the never-reused number: even two deliberate copies need distinct media owners.
+        let digest = std.enc.hex_32(std.crypto.sha256("${game.id}:${form.name}"))
+        game.legacy_guid = "manual-${digest[..32]}"
+        game.is_installed = form.is_installed
+        game.is_favorite = form.is_favorite
+        game.install_directory = form.install_directory.clone()
+        let id = insert_game(mut tx, game)?
+        for list in form.terms {
+            if !list.names.is_empty() { save_terms(mut tx, id, list.role, [], list.names)? }
+        }
+        if !form.actions.is_empty() { save_actions(mut tx, id, [], form.actions)? }
+        if !form.roms.is_empty() {
+            let json = targets_json("", [], form.roms, "Path") catch { _ => fail DbError.InvalidArgument { detail: "ROM" } }
+            set_column(mut tx, id, "roms_json", val_text(json))?
+        }
+        mark_by_hand(mut tx, id, changed_fields(playcaddy.model.GameForm {}, form, []))?
+        id
+    })?
+}
+
+/// Explicit export allowlist, independent of the plugin wire format and its page limit.
+@derive(std.Json)
+pub struct ExportRow {
+    pub id: i64,
+    pub name: str,
+    pub source: str = "",
+    pub platforms: Vec<str> = [],
+    pub installed: bool = false,
+    pub favorite: bool = false,
+    pub hidden: bool = false,
+    pub playtime_s: i64 = 0,
+    pub last_activity: str = "",
+    pub critic_score: Option<i64> = .None,
+    pub community_score: Option<i64> = .None,
+    pub user_score: Option<i64> = .None,
+    pub hltb_main_s: Option<i64> = .None,
+    pub hltb_extra_s: Option<i64> = .None,
+    pub hltb_complete_s: Option<i64> = .None,
+    pub achievements_unlocked: i64 = 0,
+    pub achievements_total: i64 = 0,
+    pub completion_status: str = "",
+    pub genres: Vec<str> = [],
+    pub tags: Vec<str> = [],
+    pub developers: Vec<str> = [],
+    pub publishers: Vec<str> = [],
+    pub release_date: str = "",
+    @std.Json(omit_empty)
+    pub install_directory: str = "",
+}
+
+priv fn export_term(mut row: ExportRow, role: str, move name: str) {
+    match role {
+        "platform" => row.platforms.push(name),
+        "genre" => row.genres.push(name),
+        "tag" => row.tags.push(name),
+        "developer" => row.developers.push(name),
+        "publisher" => row.publishers.push(name),
+        "source" if row.source.is_empty() => row.source = name,
+        "completion_status" if row.completion_status.is_empty() => row.completion_status = name,
+        _ => (),
+    }
+}
+
+/// Aggregate before joining: a game with multiple achievements and tags still
+/// counts each session once. Don't even select paths unless explicitly requested.
+pub fn library_export_rows(mut db: Database, include_paths: bool) -> Vec<ExportRow> needs { std.sys.Fs } fails { DbError } {
+    let directory = if include_paths { "g.install_directory" } else { "NULL" }
+    let games = db_query(mut db, """
+        SELECT g.id, g.name, g.is_installed, g.is_favorite, g.is_hidden, $PLAYTIME, g.last_activity,
+               g.critic_score, g.community_score, g.user_score, h.main_story_s, h.main_extra_s, h.completionist_s,
+               COALESCE(ac.won,0), COALESCE(ac.total,0), g.release_date, $directory
+        FROM games g $PLAYTIME_JOINS LEFT JOIN hltb h ON h.game_id = g.id
+        LEFT JOIN (SELECT game_id, SUM(is_unlocked) AS won, COUNT(*) AS total FROM achievements GROUP BY game_id) ac
+          ON ac.game_id = g.id ORDER BY g.id
+        """, "export games")?
+    let rows: Vec<ExportRow> = []
+    for r in games.rows {
+        rows.push(ExportRow {
+            id: col_i64(r, 0), name: col_str(r, 1), installed: col_bool(r, 2), favorite: col_bool(r, 3), hidden: col_bool(r, 4),
+            playtime_s: col_i64(r, 5), last_activity: col_str(r, 6), critic_score: col_opt_i64(r, 7),
+            community_score: col_opt_i64(r, 8), user_score: col_opt_i64(r, 9), hltb_main_s: col_opt_i64(r, 10),
+            hltb_extra_s: col_opt_i64(r, 11), hltb_complete_s: col_opt_i64(r, 12), achievements_unlocked: col_i64(r, 13),
+            achievements_total: col_i64(r, 14), release_date: col_str(r, 15), install_directory: col_str(r, 16),
+        })
+    }
+    let terms = db_query(mut db, """
+        SELECT gt.game_id, gt.role, t.name FROM game_terms gt JOIN terms t ON t.id = gt.term_id
+        WHERE gt.role IN ('source','platform','genre','tag','developer','publisher','completion_status')
+        ORDER BY gt.game_id, gt.ordinal, gt.term_id
+        """, "export terms")?
+    let at: u64 = 0
+    for term in terms.rows {
+        let id = col_i64(term, 0)
+        while at < rows.len() && rows[at].id < id { at += 1 }
+        if at < rows.len() && rows[at].id == id { export_term(mut rows[at], col_str(term, 1), col_str(term, 2).trim()) }
+    }
+    let stores = primary_stores(mut db)?
+    for row in mut rows {
+        if row.source.is_empty() { row.source = stores.take_or(row.id, "") }
+    }
+    rows
+}
