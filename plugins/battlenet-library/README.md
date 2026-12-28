@@ -1,62 +1,40 @@
 # Battle.net Library
 
-PlayCaddy Protocol v1 Lua package. The broker owns read-only discovery, HTTPS,
-account sessions and launches. No installer commands, direct access or dialogs.
+Finds his Battle.net games on this PC and in his account, and opens them. It reads files, the web and his session
+only through the app (`fs.read`, `http.request`, `auth.request`); it never sees a password or a token.
 
-## Inputs and matching
+## Sync
 
-Use a JSON summary export of `product.db` or Battle.net Agent records, not the
-binary database. Supply one record, an array or a document with `products`,
-`productInstall`, `installations` or `installs`. Text summaries accept one
-`code|name|path`, `code|path` or `code=path` per line (tabs also work for pipes).
-Example `library.sync` parameters:
+`library.sync` and `battlenet.sync` read:
 
-```json
-{"files":[{"path":"product.db","content":"PRO|Example|D:/Games/Example"},{"path":"Agent/a.json","content":{"productInstall":[{"productCode":"d3","settings":{"installPath":"D:/Games/Two"}}]}}],"web_json":{"games":[{"productCode":"Pro","name":"Example"}]}}
-```
+- `Agent/*.json`, or `product.db` exported as `code|name|path` lines (the binary database cannot be read), through `fs.read` with the scope `battlenet`;
+- the list of his account, when `auth.request` gives a handle for `battlenet-library`.
 
-The account GET targets `https://account.battle.net/api/games`. Supply `games`,
-`gameAccounts` or `products` lists. Matching is by product code, never title.
-Known codes normalize to `Pro`, `D3`, `Fen`, `Hero`, `S2`, `WoW`, `WTCG`, etc.
-Launch paths are built only as `battlenet://<code>`.
+A game is the **code** that `battlenet://<code>` opens, whatever its case. The known codes are in `codes`; another one is neither added
+nor offered, because the other files of Battle.net use other names for some games that may already be here.
 
-## Sync and recovery
+Records of `games`, `gameAccounts` or `products` with a known code.
 
-- Use `library.sync`, `job.run` with `kind: "battlenet.sync"`, or `action.invoke`
-  with `action: "battlenet.sync"`. By default `fs.read` requests scope `battlenet`
-  and package-defined patterns. Return `files` as above, or supply them directly.
-  Contents and `web_json` may be JSON text or decoded records.
-- `scan_local:false` disables discovery. `sync_web_api:true` opts into one
-  provider-bound GET unless `web_json` was supplied. Return `status_code:200`
-  and `body` (JSON text, decoded page or small byte vector). `metadata.resolve`
-  selects `store_game_id` from `web_json` without writes or network access.
-- `games.propose` is an additive patch keyed by plugin and store ID. Preserve
-  omitted fields. Only positive local evidence can set installation fields;
-  account data never clears them. Failed scans discard partial results.
-  `ok:false` can include successful writes from the other source. Check
-  `local_failed`, `web_failed`, `proposed` and `rejected`. Retry the page:
-  byte-framed keys distinguish changed records. `jobs.progress` is best effort.
-- Split input into compact pages (16 merged games maximum, 64 KiB per JSON
-  document, depth 16). The VM's 500,000-step budget may bind first, especially
-  for byte vectors. More than 16 merged games yields `page_too_large` before
-  proposals. No automatic pagination or uninstall inference.
+Games go to `games.propose` 50 at a time. Without an account and without files a sync does nothing, which is no
+failure; pressed by him, it says to connect the account first. Everything only adds: nothing missing, unreadable
+or refused is taken as "not installed". A game without a name is sent alone: it can only complete one that is
+already here.
 
-## Sign-in and UI
+**Not possible yet:** the app answers neither `fs.read`, `auth.request` nor `launch.request`, so the shape of an
+`fs.read` answer (`{"files":[{"path","content"}]}`) and of a launch (`game_id`, `action_type`, `path`) is
+what this plugin expects, not a tested one. The address of the account list has not been tried with a real account.
 
-Explicit `battlenet.auth` calls `auth.request` (manifest grant `auth:battlenet-library`)
-with the system browser and `playcaddy://auth/battlenet-library`. Tokens stay with
-the broker. Sync never opens sign-in. `ui.resolve` returns settings, badges
-and context actions. A game needs exact `battlenet` or `battlenet-library` provenance
-via `source`, `primary_source`, `source_plugin` or nested `game.plugin_id`.
-Invoke `battlenet.play` with the returned params and a distinct `request_id` per
-click, reused only for retries. Caller-supplied launch paths are ignored.
+## On a game
 
-## Offline checks
+It looks for its own entry in `game.sources`. `game.badges` shows the store. `game.context_actions` offers
+**Jugar en Battle.net** (`battlenet.play`), only on a game installed on this PC with a known code.
 
-```sh
-cat src/main.lua tests/test_battlenet_library.lua | lua5.1 -
-```
+`settings.battlenet-library` shows whether the account is connected, the last sync and how many games there are.
 
-The same chunk runs in Blood `pkg/lua` with synthetic broker responses. This
-does not verify live account routes, Windows installation discovery or URI
-handlers. MIT; see [LICENSE](LICENSE).
+The app does not ask it for a sync yet (`library.sync_requested` is not in the manifest), because it has nothing to bring: nothing is read from this PC yet, and the card says so.
+
+## Tests
+
+From the root of the repository: `scripts/test.sh --plugins`. What all the stores share is `caddy.library` of the kit.
+
+See [LICENSE](LICENSE).

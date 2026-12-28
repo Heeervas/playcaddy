@@ -1,65 +1,80 @@
--- Append to src/main.lua as a single sandbox chunk.
-local passed, report, identity, denied = 0
-local games = [[{"games":[{"id":1,"name":"Quest: II"},{"id":2,"name":"QUEST II™"},
-    {"id":3,"name":"Quest 2 GOTY"},{"id":4,"name":"Quest 2 Definitive Edition"},
-    {"id":5,"name":"Quest II Remastered"},{"id":6,"name":"Quest 2 Director's Cut"},
-    {"id":7,"name":"Mega Man X"},{"id":8,"name":"Mega Man 10"},{"id":9,"name":null}]}]]
-function host_call(method, raw)
-    local p = decode(raw)
-    if method == 'games.query' then
-        assert(p.include_hidden and p.hide_secondary_duplicates == false)
-        return games
-    end
-    assert(p.key == 'report')
-    if method == 'kv.set' then
-        if denied then return '{"ok":false}' end
-        report, identity = p.value, p.idempotency_key
-        return '{"ok":true,"error":null}'
-    end
-    assert(method == 'kv.get')
-    return encode({value = report})
-end
-local function test(name, fn)
-    fn()
-    passed = passed + 1
-    print('ok - ' .. name)
+local SHELF = {{id = 1, name = 'Quest: II'}, {id = 2, name = 'QUEST II™'}, {id = 3, name = 'Quest 2 GOTY'},
+    {id = 4, name = 'Mega Man X'}, {id = 5}, {id = 6, name = 'Mega Man 10'}, {id = 9, name = "Quest 2 Director's Cut"},
+    {id = 12, name = 'Solo'}}
+
+local function scan()
+    return press('duplicate-finder.scan')
 end
 
-test('find similar copies scans all stores but excludes self and X/10', function()
-    local actions = decode(ui_resolve('{"slot":"game.context_actions"}')).payload.actions
-    local r = decode(action_invoke(encode({action = actions[1].id, game_id = 1})))
-    assert(r.ok and r.scanned == 9 and r.clusters == 1 and encode(r.similar) == '[2,3,4,5,6]')
-    local c = report.clusters[1]
-    assert(c.title == 'quest 2' and c.exact and c.edition and c.numeral)
+local function report()
+    local live = kv.live
+    return json_encode({ live.summary, kv[live.run .. '/clusters'], kv[live.run .. '/undecided'] })
+end
+
+local function settings()
+    return view('settings.duplicate-finder').payload.rows
+end
+
+test('a library of several pages gives the same groups as one page', function()
+    games(SHELF, 2)
+    assert(scan().pending)
+    same(queue[1].kind, 'Buscar copias parecidas en la biblioteca')
+    same(run_queue().ok, true)
+    local paged = report()
+    page_size = 1000
+    scan()
+    run_queue()
+    same(report(), paged)
+    local clusters = kv[kv.live.run .. '/clusters']
+    same(#clusters, 1)
+    same(clusters[1], { title = 'quest 2', game_ids = { 1, 2, 3, 9 }, exact = true, edition = true, numeral = true })
 end)
 
-test('report reads persisted clusters', function()
-    local rows = decode(ui_resolve('{"slot":"settings.duplicate-finder"}')).payload.rows
-    assert(rows[1].value == '1' and rows[2].value:find('1,2,3,4,5,6', 1, true))
+test('a failure keeps the last report and says so in plain words', function()
+    games(SHELF, 2)
+    scan()
+    run_queue()
+    local before = json_encode(kv.live)
+    refused['games.query'] = 'failed'
+    scan()
+    fails(run_queue(), 'no se ha podido leer tu biblioteca')
+    same(json_encode(kv.live), before)
+    fails(press('other'), 'Duplicate Finder no conoce esa acción')
 end)
 
-test('retries are stable; an empty scan clears stale clusters', function()
-    local key = identity
-    assert(decode(library_sync(games)).ok and key and key == identity)
-    assert(decode(job_run('{"games":[]}')).clusters == 0 and identity ~= key)
-    assert(encode(report.clusters) == '[]')
+test('the settings show when, how many and the names as they are now', function()
+    games(SHELF, 2)
+    same(settings()[1].value, 'Nunca')
+    scan()
+    run_queue()
+    shelf[1] = { id = 1, name = 'Quest II, <renombrado>' }
+    local rows = settings()
+    same({ rows[1].value, rows[2].value, rows[3].value, rows[4].value }, { '1/1/2026', '8', '0', '1' })
+    same(rows[5], { label = 'Quest II, (renombrado)', value = '4 copias: mismo título, otra edición, otra forma de escribir el número' })
+    same(view('game.context_actions').payload.actions[1].id, 'duplicate-finder.scan')
 end)
 
-test('reject partial or ambiguous snapshots before cache replacement', function()
-    local old = report
-    assert(decode(job_run('{"games":[],"has_more":true}')).error == 'partial_snapshot')
-    assert(decode(job_run('{"games":[{"id":1},{"id":1}]}')).error == 'invalid_game')
-    assert(old == report)
+test('a cut at any point ends in the same result, and he always sees a whole one', function()
+    games(copy(SHELF), 2)
+    cut_everywhere('duplicate-finder.scan', report, function() shelf[8].name = 'Quest 2' end)
 end)
 
-test('report rejection is not success', function()
-    denied = true
-    assert(decode(job_run('{"games":[]}')).error == 'cache_failed')
+test('games with one title and years apart have a section of their own that says why', function()
+    games({{id = 1, name = 'Void', release_date = '1993-12-10'}, {id = 2, name = 'Void', release_date = '2016'},
+        {id = 3, name = 'Near II', release_date = '2009-12-31'}, {id = 4, name = 'Near 2', release_date = '2010-01-01'},
+        {id = 5, name = 'Later', release_date = '2010'}, {id = 6, name = 'Later', release_date = '9998-01-01'}, {id = 7, name = 'Later'},
+        {id = 8, name = 'Old', release_date = '2001'}, {id = 9, name = 'Old Remastered', release_date = '2015'}}, 2)
+    scan()
+    run_queue()
+    local rows = settings()
+    same(rows[3], { label = 'Mismo título con años distintos, no se juntan solos', value = '1' })
+    same(rows[4], { label = 'Void', value = 'Uno es de 1993 y otro de 2016, puede que no sean el mismo juego' })
+    same({ rows[5].value, rows[6].value }, { '4', '2 copias: mismo título, años distintos' })
+    for _, field in ipairs({ 'is_hidden', 'is_secondary' }) do
+        shelf[2][field] = true
+        same(settings()[3].value, '0')
+        shelf[2][field] = nil
+    end
 end)
 
-test('JSON escapes quotes, backslashes, controls and DEL without altering UTF-8', function()
-    local text = '"\\é' .. string.char(127)
-    for i = 0, 31 do text = text .. string.char(i) end
-    local json = encode(text)
-    assert(not json:find('%c') and decode(json) == text)
-end)
+finish_tests()

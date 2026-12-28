@@ -49,46 +49,29 @@ class Protocol(unittest.TestCase):
         self.assertEqual([r['error']['code'] for r in rows if 'error' in r],
                          [-32700, -32700, -32700, -32600, -32600, -32602, -32700])
 
-    def test_all_methods_and_nested_broker_calls(self):
-        product = '9N0123456789'
-        catalog = {'Products': [{'ProductId': product, 'LocalizedProperties': [{'ProductTitle': 'Sky'}]}]}
-        rows = run(INIT, request('library.sync', 2, local=False),
-                   request('metadata.resolve', 3, product_id=product),
-                   reply('plugin:1', {'status_code': 200, 'body': json.dumps(catalog)}),
-                   request('action.invoke', 4, action='xbox-library.sign-in'),
-                   reply('plugin:2', {'ok': True, 'token': 'private'}),
-                   request('job.run', 5, local=False, history='titlehub', job_id=33),
-                   reply('plugin:3', {'status_code': 200, 'body': {'titles': [{'name': 'Sky', 'titleId': 5}]}}),
-                   reply('plugin:4', {'games': []}), reply('plugin:5', {'ok': True}), reply('plugin:6', {}),
-                   request('ui.resolve', 6, slot='settings.xbox-library'), STOP)
-        self.assertEqual(rows[1]['result']['proposed'], 0)
-        self.assertTrue(rows[2]['params']['url'].endswith(product))
-        self.assertEqual(rows[3], reply(3, {'product_id': product, 'name': 'Sky'}))
-        self.assertEqual(rows[4], request('auth.request', 'plugin:2', provider='xbox-library',
-                                          redirect_uri='playcaddy://auth/xbox-library'))
-        self.assertEqual(rows[5], reply(4, {'ok': True}))
-        self.assertEqual([r['method'] for r in rows[6:10]],
-                         ['http.request', 'games.query', 'games.propose', 'jobs.progress'])
-        self.assertTrue(rows[6]['params']['url'].startswith('https://titlehub.xboxlive.com/'))
-        self.assertEqual(rows[6]['params']['auth_provider'], 'xbox-library')
-        self.assertNotIn('installed', rows[8]['params']['games'][0])
-        self.assertEqual(rows[10]['result']['proposed'], 1)
-        self.assertEqual(rows[11]['result']['component'], 'actions')
-        self.assertEqual(rows[12], reply(99, {'ok': True}))
+    def test_every_method_answers_with_the_messages_of_the_app(self):
+        rows = run(INIT, request('metadata.resolve', 3, game_id=1),
+                   request('action.invoke', 4, action_id='xbox-library.sign-in'),
+                   reply('plugin:1', {'ok': True}),
+                   request('ui.resolve', 5, slot='settings.xbox-library'),
+                   reply('plugin:2', {'value': None}), reply('plugin:3', {'games': [], 'has_more': False}),
+                   request('job.run', 6, kind='other', payload={}), STOP)
+        self.assertEqual(rows[1], reply(3, None))
+        self.assertEqual(rows[2], request('auth.request', 'plugin:1', provider='xbox-library', flow='system_browser'))
+        self.assertEqual(rows[3], reply(4, {'ok': True}))
+        self.assertEqual([row['method'] for row in rows[4:6]], ['kv.get', 'games.query'])
+        self.assertEqual(rows[6]['result']['component'], 'metadata-rows')
+        self.assertEqual(rows[7]['result']['code'], 'unknown_action')
+        self.assertEqual(rows[8], reply(99, {'ok': True}))
 
-    def test_mismatched_correlation_never_proposes(self):
-        rows = run(INIT, request('library.sync', local=False, history='xbl.io'),
-                   reply('plugin:9', {}), STOP)
-        self.assertTrue(rows[1]['params']['url'].startswith('https://xbl.io/'))
-        self.assertNotIn('auth_provider', rows[1]['params'])
-        self.assertEqual(rows[1]['params']['api_key_ref'], 'xbl.io')
+    def test_mismatched_correlation_stops_the_sync(self):
+        rows = run(INIT, request('library.sync', job_id=4), reply('plugin:9', {}), STOP)
+        self.assertEqual(rows[1]['method'], 'jobs.progress')
         self.assertEqual(rows[2]['error']['code'], -32603)
         self.assertEqual(rows[3], reply(99, {'ok': True}))
 
     def test_in_flight_cancel_drains_reply_before_next_request(self):
-        rows = run(INIT, request('library.sync', 7, local=False, history='titlehub'),
-                   {'jsonrpc': '2.0', 'method': 'cancel', 'params': {'id': 7}},
-                   reply('plugin:1', {'status_code': 200, 'body': {'titles': [{'titleId': 5, 'name': 'Sky'}]}}),
-                   STOP)
+        rows = run(INIT, request('library.sync', 7, job_id=4),
+                   {'jsonrpc': '2.0', 'method': 'cancel', 'params': {'id': 7}}, reply('plugin:1', {'ok': True}), STOP)
         self.assertEqual(rows[2]['error']['code'], -32800)
         self.assertEqual(rows[3], reply(99, {'ok': True}))

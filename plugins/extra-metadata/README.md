@@ -25,12 +25,14 @@ contents: this plugin only sees names and sizes.
 
 ## Scans
 
-- **Scan Extra Metadata** (`extra-metadata.scan`) imports every file of one game again.
-- `game.imported` and `metadata.resolve` import only new or changed files of one game.
-- `library.sync` and `extra-metadata.scan_library` queue a chain of background jobs, up
-  to 5 games each, ordered by ID. Games without a Playnite GUID are counted as `skipped`;
-  unreadable directories are counted as `failed`. If queueing or scanning fails, the
-  settings summary records a terminal failed state instead of staying on `Running`.
+- The button on a game (`extra-metadata.scan`) imports every file of that game again. It is only offered
+  to games that came from Playnite, because their folder is named after its GUID.
+- `metadata.resolve` imports only new or changed files of one game.
+- `library.sync` and `extra-metadata.scan_library` first list the `games` folder, once. If it cannot be read
+  the scan ends there and says so. Then a chain of jobs goes over the library, 1,000 games each, and opens
+  only the folders that exist; a job ends early after 600 files or 150 folders. When not one file could be
+  added the chain stops, because the rest would fail too.
+- The settings page shows when the last scan was, and how many games and files or why it stopped.
 
 `fs.read` is called with `{scope, op: "list_dir", path}` and must return `entries` (names,
 or objects with `name`, `size`, `modified`, `is_dir`, `is_reparse`, `is_symlink`). Send
@@ -39,25 +41,14 @@ imported on every scan. A missing folder is `{"exists":false}`. An error or a tr
 listing leaves the index untouched.
 
 `media.import` receives `{game_id, role, scope, path, mime, size_bytes}` with
-`replace_policy: "atomic_new_file"`, so Core writes a new file and never changes one
-that may be hard-linked to Playnite. Positive confirmation is required (`ok: true` or 2xx
-`status_code`; `null`, non-2xx, or error replies are refused, reported, and retried by the
-next scan).
+`replace_policy: "atomic_new_file"`, so Core writes a new file and never changes one that may be
+hard-linked to Playnite. A refused file is tried again by the next scan.
 
-**Integration limit:** `core/media` currently has no destination for soundtracks under
-`extra/games/`. They are indexed and get a badge either way, but Core must add that
-role before their import can succeed.
+Music is only listed: the app has no place for it yet, so no import is asked for.
 
-`game.badges` shows Logo, Trailer, Microtrailer and Soundtrack from the last scan. It
+`game.badges` shows Logotipo, Tráiler, Microtráiler and Música from the last scan. It
 reads only the plugin's own index.
 
 ## Tests
 
-From this directory:
-
-```sh
-cat src/main.lua tests/test_extra_metadata.lua | lua5.1 -
-```
-
-In the sandbox, load both files as one chunk and call `run_test(1)`, `run_test(2)`
-and so on, so each test gets its own step budget. MIT; see [LICENSE](LICENSE).
+From the root of the repository: `scripts/test.sh --plugins`. MIT; see [LICENSE](LICENSE).

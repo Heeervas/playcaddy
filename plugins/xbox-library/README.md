@@ -24,60 +24,34 @@ commit build output. Offline Linux tests need only Python 3.11+:
 python3 -B -m unittest discover -s tests -v
 ```
 
-## Protocol v1 and data ownership
+## Sync
 
-One UTF-8 NDJSON request per direction at a time (1 MiB frame limit). Call
-`initialize` with `{"protocol":1}` first, then `shutdown` when done. Optional
-`deadline_ms` is absolute Unix time. Answer nested `plugin:N` requests with
-matching IDs, even when sending a `cancel` notification with the outer `id`
-in params. No background tasks persist between calls. Hard limits are host-owned.
+`library.sync`, which the app asks for with its button **Actualizar la biblioteca** and once a day, and
+`xbox-library.sync` read the packages of his Windows user (`PackageManager`, with a bounded AppxManifest.xml and MicrosoftGame.config) and the 64-bit HKLM
+`SOFTWARE\Microsoft\GamingServices\PackageRepository\Root` installation subkeys. A package is a game by its
+category, extension, Xbox Live protocol, configuration or Gaming Services entry; one without any of these is missed.
 
-- `library.sync`, `job.run` and `action.invoke` (`action:"xbox-library.sync"`)
-  default to local only. Options: `local` boolean, `history` (`off`, `titlehub`
-  or explicitly selected third-party `xbl.io`), optional positive `job_id` for
-  passive `jobs.progress`. Result: `proposed`, `local`, `local_errors`, `history`.
-- The adapter reads the current user's `PackageManager` inventory, bounded
-  AppxManifest.xml and optional MicrosoftGame.config, plus the 64-bit HKLM
-  `SOFTWARE\Microsoft\GamingServices\PackageRepository\Root` installation
-  subkeys. It recognizes game category/extension, Xbox Live protocol, config
-  or Gaming Services evidence, not every Store application. Layouts without
-  these markers may be missed. Failures are counted; surviving rows remain.
-- Only local evidence yields `installed:true` and a launch descriptor.
-  `explorer.exe` has one `shell:AppsFolder\<family>!<app>` argument. The host
-  must resolve the system executable, not search PATH. Title-only registry
-  entries use `ms-xbl-<titleId>://` with eight lowercase hexadecimal digits
-  (decimal 255 → `ms-xbl-000000ff://`) and retain valid Store IDs as `product_id`.
-  A matching WinRT title takes precedence, with registry name and product ID
-  as fallbacks. Core's URI allowlist does not admit the title-only scheme;
-  leave it inactive rather than bypass launch policy. Registry commands and
-  remote launch strings are ignored.
-- `games.query` by `store:"xbox-library"` must return `games` with `store`,
-  `store_id`, `installed`, and known `title_id`, `family`, `product_id` aliases.
-  `games.propose` supplies `mode:"upsert"`, `store`, `games` and a content-based
-  `idempotency_key`; acknowledge with `{"ok":true}`. Merge by identity, not
-  title. Omitted fields and missing rows mean **unchanged**. History cannot
-  uninstall a game or replace its launch action. Scans never infer removals.
-- Only explicit `action.invoke` with `action:"xbox-library.sign-in"` calls
-  `auth.request` for `xbox-library` with `playcaddy://auth/xbox-library`.
-  Core owns browser/PKCE, callback validation, DPAPI and host-bound credentials.
-  `http.request` GETs expect `status_code` and `body` (JSON text, bytes or
-  object). History expects `titles` with `titleId` and `name`. For
-  `auth_provider:"xbox-library"` the broker must use Xbox authorization **only**
-  on TitleHub; OpenXBL uses a separate `api_key_ref:"xbl.io"` for a host-bound
-  X-Authorization key, never the Xbox token. No redirects,
-  credential forwarding or fallback between providers. No credentials in RPC
-  results. `metadata.resolve` uses a 12-character Store `product_id` and checks
-  the returned Display Catalog product ID before returning a name.
-  History reports `off`, `ok`, `auth_required` (401/403), `rate_limited` (429),
-  `server_error` (5xx), `http_error` (other non-200 responses) or `unavailable`
-  (bad response or broker rejection). Failed history marks progress partial
-  without discarding local results. Catalog faults carry the same reasons.
-- `ui.resolve` takes a manifest `slot` and `store:"xbox-library"` for game slots.
-  Returns declarative badges or actions, never callbacks.
+- **A game is its package family name** (`Publisher.Name_8wekyb3d8bbwe`), the id under which Playnite filed the Xbox
+  games. Several applications of one family are one game. A registry row with only a title id, and the few imported
+  games filed as `CONSOLE_<title>`, have no family: they are left out, or they would be there twice.
+- The app receives `store_game_id`, `is_installed` and `install_directory`, 50 games at a time, and `name` only for a
+  new game: the one he already sees stays. A new game without a real name is not added.
+- With an account (`auth.request` gives a handle) the TitleHub history adds the games he played that carry a family.
+  History never says what is installed.
+- Everything only adds. What is missing or unreadable is never taken as "not installed".
 
-**Integration limits:** The broker authorizes these method names and scopes;
-that alone does not provide the response schemas, authenticated GET adapter,
-live Windows inventory or service compatibility. Tests use synthetic data.
-The requested `xbl.io` URL is a legacy endpoint; [current OpenXBL docs](https://api.xbl.io/)
-list `api.xbl.io`, a different host not granted here. Verify on Windows and with
-approved service accounts before release.
+`xbox-library.sign-in` asks the app to open his sign-in. The worker never sees a password or a token.
+
+**Not possible or not tried yet:** the app has no Xbox sign-in. The inventory has not been run on Windows, the tests
+use synthetic packages. How to open an Xbox game (`shell:AppsFolder\<family>!<app>`) is read but not proposed: the
+app would need the permission to store actions that open a program.
+
+## On a game
+
+`game.badges` shows the store, only on games that have this store among their `sources`. `settings.xbox-library` shows whether the account is connected, the last sync and how many games there are.
+
+## Wire
+
+One UTF-8 NDJSON request per direction at a time (1 MiB frame limit), as in `docs/contracts/plugin-v1.md`. An optional
+`deadline_ms` is absolute Unix time. A `cancel` notification during a call to the app ends the request once the app
+has answered. Nothing stays between requests.

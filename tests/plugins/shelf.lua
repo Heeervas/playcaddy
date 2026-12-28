@@ -85,8 +85,8 @@ end
 
 -- `action` and everything it queues, cut at every call to the app in turn, as when the app closes: that job is then
 -- done again. `shown` gives as text what he sees, which must always be one of the two results, whole. `own` has the
--- keys that the plugin keeps outside its chain.
-local function cut_everywhere(action, shown, change, own)
+-- keys that the plugin keeps outside its chain. `every`, for work with very many calls, cuts only at one of so many.
+local function cut_everywhere(action, shown, change, own, every)
     press(action)
     run_queue()
     local before, first = shown(), {}
@@ -99,7 +99,7 @@ local function cut_everywhere(action, shown, change, own)
     run_queue()
     local after, total = shown(), calls
     assert(before ~= after and total > 5, 'nothing to cut')
-    for at = 1, total do
+    for at = 1, total, every or 1 do
         kv, queue = {}, {}
         for name, value in pairs(first) do
             kv[name] = value

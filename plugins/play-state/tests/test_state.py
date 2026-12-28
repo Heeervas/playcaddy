@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import sys
@@ -5,9 +6,9 @@ import unittest
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from rpc import Connection, Fault, Rejected
+from rpc import Connection, Fault
 from windows import GameProcess, allowed_image
-from worker import PlayState
+from worker import SAID, PlayState
 
 KEY = {'pid': 12345678, 'game_id': 12, 'session_id': 22}
 ROW = {**KEY, 'origin': 'playcaddy', 'launcher_pid': os.getppid(), 'created_100ns': '4294979641',
@@ -27,7 +28,8 @@ class Play(unittest.TestCase):
         return self.worker.handle('job.run', {**KEY, 'event': event, **params}, self.call)
 
     def act(self, action, **params):
-        return self.worker.handle('action.invoke', {**KEY, 'action': 'play-state.' + action, **params}, self.call)
+        return self.worker.handle('action.invoke', {'action_id': 'play-state.' + action, 'game_id': KEY['game_id'], 'job_id': 4,
+                                                     'request_id': 'job-4', **params}, self.call)
 
     def test_rejects_non_game_and_unsafe_ids_before_query(self):
         for pid in (None, True, 3.14, 0, 4, -1, 2**32, '42', os.getpid(), os.getppid()):
@@ -45,6 +47,16 @@ class Play(unittest.TestCase):
                 self.job(active=ROW)
         self.opener.assert_not_called()
 
+    def test_without_a_session_nothing_is_offered_and_a_press_says_why(self):
+        about = {'game_id': 12, 'now_s': 1}
+        for slot in ('game.badges', 'game.context_actions'):
+            self.assertIsNone(self.worker.handle('ui.resolve', {'slot': slot, **about}, self.call))
+        rows = self.worker.handle('ui.resolve', {'slot': 'settings.play-state'}, self.call)['payload']['rows']
+        self.assertEqual(rows, [{'label': 'Ahora mismo', 'value': 'Ningún juego en marcha'}])
+        self.assertEqual(self.act('pause'), {'ok': False, 'code': 'no_session', 'error': SAID['no_session']})
+        self.assertEqual(self.act('other')['error'], SAID['unknown_action'])
+        self.call.assert_not_called()
+
     def test_rejects_system_launcher_and_wrong_image(self):
         path = ROW['image_path']
         self.assertTrue(allowed_image(path, path.upper(), r'C:\Windows'))
@@ -58,9 +70,7 @@ class Play(unittest.TestCase):
         self.job()
         with self.assertRaises(Fault):
             self.job(pid=55)
-        for patch in ({'pid': 55}, {'game_id': 5}, {'session_id': 2}):
-            with self.assertRaises(Fault):
-                self.act('pause', **patch)
+        self.assertEqual(self.act('pause', game_id=5)['error'], SAID['no_session'])
         self.opener.assert_called_once_with(ROW)
         self.process.suspend.assert_not_called()
 
@@ -68,8 +78,7 @@ class Play(unittest.TestCase):
         self.job()
         for active in (ROW | {'created_100ns': '99999'}, None):
             self.call.return_value = {'active': active}
-            with self.assertRaises(Fault):
-                self.act('pause')
+            self.assertEqual(self.act('pause')['error'], SAID['no_session'])
         self.process.suspend.assert_not_called()
 
     def test_fractional_overlapping_pauses_never_enter_ledger(self):
@@ -85,7 +94,7 @@ class Play(unittest.TestCase):
         self.now += 600_000_000
         final = self.job('game.stopped', job_id=33)
         self.assertEqual((final['active_s'], final['paused_s']), (2, 11))
-        self.call.assert_called_with('jobs.progress', {**final, 'job_id': 33, 'percent': 100})
+        self.call.assert_called_with('jobs.progress', {'job_id': 33, 'percent': 100, 'status': 'Terminado'})
         self.process.close.assert_called_once()
 
     def test_stopped_totals_survive_passive_progress_failure(self):
@@ -134,17 +143,21 @@ class Play(unittest.TestCase):
         self.job('game.focus_changed', focused=True)
         self.act('hotkey', sequence=2)
         self.assertTrue(self.act('hotkey', sequence=2)['suspended'])
-        self.assertEqual(self.worker.ui(dict(KEY, slot='game.badges'))['payload']['badges'], ['Paused'])
+        self.assertEqual(self.worker.ui(dict(KEY, slot='game.badges'))['payload']['badges'],
+                         [{'label': 'En pausa', 'tone': 'warning'}])
         actions = self.worker.ui(dict(KEY, slot='game.context_actions'))['payload']['actions']
-        self.assertEqual(actions[0]['id'], 'play-state.resume')
+        self.assertEqual(actions, [{'id': 'play-state.resume', 'label': 'Pausar el juego', 'on': True}])
+        self.assertEqual([row['value'] for row in self.worker.rows()], ['En pausa', '0 min', '0 min'])
         self.assertIsNone(self.worker.ui({'game_id': 3, 'slot': 'game.badges'}))
         self.assertFalse(self.act('hotkey', sequence=3)['suspended'])
+        actions = self.worker.ui(dict(KEY, slot='game.context_actions'))['payload']['actions']
+        self.assertIn('"on": false', json.dumps(actions))
+        self.assertTrue(self.act('hotkey')['suspended'])
 
     def test_failed_control_does_not_commit_state_or_lose_handle(self):
         self.job()
         self.process.suspend.side_effect = OSError
-        with self.assertRaises(OSError):
-            self.act('pause')
+        self.assertEqual(self.act('pause')['error'], SAID['not_changed'])
         self.now += 2_000_000_000
         self.process.suspend.side_effect = None
         self.assertEqual(self.act('pause')['active_s'], 2)
@@ -158,8 +171,7 @@ class Play(unittest.TestCase):
 
     def test_cancel_matching_session_or_eof_resumes_and_closes(self):
         self.job()
-        self.call.side_effect = [{'active': ROW}, Rejected()]
-        self.assertFalse(self.act('pause', job_id=33)['progress_delivered'])
+        self.assertTrue(self.act('pause')['ok'])
         self.worker.cancel({'session_id': 3})
         self.process.resume.assert_not_called()
         self.worker.cancel(KEY)

@@ -31,7 +31,7 @@ KEY = {'game_id': 9, 'pid': 23456789, 'session_id': 7}
 ACTIVE = {'active': dict(KEY, origin='playcaddy', launcher_pid=os.getpid(),
                          created_100ns='1234', image_path='Game.exe')}
 PAUSE = (INIT, request('job.run', 2, event='game.started', **KEY), reply('plugin:1', ACTIVE),
-         request('action.invoke', 3, action='play-state.pause', **KEY))
+         request('action.invoke', 3, action_id='play-state.pause', game_id=9, job_id=4))
 HARNESS = '''
 from unittest.mock import Mock
 from worker import Connection, PlayState
@@ -65,12 +65,12 @@ class Protocol(unittest.TestCase):
     def test_all_methods_and_broker_rejection(self):
         key = {'game_id': 9, 'pid': 23456789, 'session_id': 7}
         rows = run(INIT, request('library.sync', 2), request('metadata.resolve', 3),
-                   request('action.invoke', 4, action='play-state.pause', **key),
+                   request('action.invoke', 4, action_id='play-state.pause', game_id=9, job_id=4),
                    request('job.run', 5, event='game.started', **key),
                    reply('plugin:1', {'active': None}),
                    request('ui.resolve', 6, slot='settings.play-state'), STOP)
-        self.assertEqual(rows[1:3], [reply(2, {'games': []}), reply(3, None)])
-        self.assertEqual(rows[3]['error']['code'], -32602)
+        self.assertEqual(rows[1:3], [reply(2, {'ok': True}), reply(3, None)])
+        self.assertEqual(rows[3]['result']['code'], 'no_session')
         self.assertEqual(rows[4], request('sessions.query', 'plugin:1', game_id=9, active_only=True))
         self.assertEqual(rows[5]['error']['code'], -32003)
         self.assertEqual(rows[6]['result']['component'], 'metadata-rows')
@@ -78,7 +78,7 @@ class Protocol(unittest.TestCase):
 
     def test_registered_session_on_live_pipes_with_fake_process(self):
         rows = run(*PAUSE, reply('plugin:2', ACTIVE),
-                   request('action.invoke', 4, action='play-state.resume', **KEY),
+                   request('action.invoke', 4, action_id='play-state.resume', game_id=9, job_id=5),
                    request('job.run', 5, event='game.stopped', job_id=33, **KEY),
                    {'jsonrpc': '2.0', 'method': 'cancel', 'params': {'id': 5}},
                    reply('plugin:3', {}), STOP, command=('-c', HARNESS + '''

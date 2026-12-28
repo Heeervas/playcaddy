@@ -1,35 +1,27 @@
 # Company Companion
 
-Offline Protocol v1 Lua package. **Refresh company dossiers** invokes
-`company-companion.refresh`; `library.sync` and `metadata.resolve` also refresh.
-The `details.game-relations` list **More from this developer / publisher**
-excludes the selected game, combines shared credits, and collapses without matches.
-It neutralizes markup, script schemes and controls in game and company labels,
-skips empty titles and ignores malformed cached dossiers.
+Offline. On the page of a game it lists others of the same developer or publisher, with what he has of that
+company: how many games, installed, finished, hours and average of his own scores.
+**Repasar los estudios y las editoras** (`company-companion.refresh`) goes over the library again.
 
-## Data and broker expectations
+A game counts once for each company **and role**: publishing a title is not a development credit. Names
+compare without ASCII case and repeated spaces. Hidden and secondary games are left out. Each company keeps
+its first six games by id; a game appears once, under the first company it shares.
 
-- Pass a complete `games` array (up to 24 games) or omit it to use `games.query` with
-  `include_companies`, hidden and secondary games included. Supply unique positive
-  `id`, `name`, and `developers` / `publishers` (strings or `{name}` entries;
-  singular `developer` / `publisher` strings also work). Names are whitespace
-  normalized and ASCII case folded. Each game counts once per company **and role**.
-- `kv.own` stores `developer:<name>` and `publisher:<name>` dossiers: `owned`,
-  `installed` (`is_installed`), `total_hours` (`effective_playtime_s / 3600`),
-  `average_rating` (only supplied 0–100 `user_score` or `rating`), `completed`
-  (`completed:true` or status `Completed`), and up to five sample games per role.
-  The sample bounds UI work, not the totals. Reads use `{value:...}`; writes
-  require `{ok:true}`. Details accept `game` or look up `game_id`.
-- Serialize refreshes. Query pages use `limit:6`, `offset`, stable ordering,
-  `has_more` or `total`, and an immutable `revision` (or unique `request_id`
-  with a stable snapshot). Return at most 24 credits per page. `jobs.enqueue`
-  carries the next `payload` into `job.run`. A changed revision stops the scan.
-  The `current` generation marker is written last. During a refresh, overwritten
-  dossiers collapse until published; refresh again after a failed job.
+## How it works
+
+About ten jobs for 2,600 games:
+
+1. **Read.** 500 games per job through `games.query`. What a page adds to each company goes to
+   `part:<page>:<bucket>`; a company always falls in the same one of 32 buckets.
+2. **Merge.** Eight buckets per job become `companies:<bucket>`. A part that cannot be read stops the work.
+   The last job shows the new result and deletes the parts.
+
+The page of a game reads only the buckets of its companies. What it shows stays whole until the new result is complete.
+`caddy.chain` of the kit keeps the work going from job to job.
 
 ## Tests
 
-Run `tests/test_company_companion.lua` and `tests/test_company_boundaries.lua`
-separately. Prepend `src/main.lua` to each fixture and evaluate it as one Blood
-`pkg/lua` chunk (500,000 steps, 16 MiB). Each fixture supplies `host_call` and
-returns the passed case count. No library or network access is needed.
+From the root of the repository: `scripts/test.sh --plugins`.
+
+MIT; see [LICENSE](LICENSE).

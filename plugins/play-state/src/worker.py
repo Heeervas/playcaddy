@@ -7,6 +7,19 @@ from rpc import Connection, Fault
 from windows import GameProcess
 
 
+# What he reads. The app offers a button only for the ids in the manifest.
+SHOWN = {'Active': 'Jugando', 'Paused': 'En pausa', 'Stopped': 'Terminado'}
+SAID = {
+    'no_session': 'PlayCaddy no puede pausar este juego ahora',
+    'not_changed': 'Windows no dejó pausar o reanudar el juego',
+    'unknown_action': 'Play State no conoce esa acción',
+}
+
+
+def failure(code):
+    return {'ok': False, 'code': code, 'error': SAID[code]}
+
+
 def require(condition):
     if not condition:
         raise Fault(-32602, 'Invalid session or action')
@@ -77,7 +90,8 @@ class Session:
             afk = params.get('afk')
             require(type(afk) is bool)
         elif event == 'play-state.hotkey':
-            sequence = params.get('sequence')
+            # A shortcut may arrive twice; a press in the app has no number and always counts.
+            sequence = params.get('sequence', self.sequence + 1)
             require(positive(sequence))
             if sequence <= self.sequence:
                 return self.snapshot()
@@ -130,21 +144,48 @@ class PlayState:
         game = params.get('game_id')
         return positive(game) and self.session is not None and game == self.session.key['game_id']
 
+    def rows(self):
+        if self.session is None:
+            return [{'label': 'Ahora mismo', 'value': 'Ningún juego en marcha'}]
+        state = self.session.snapshot()
+        return [{'label': 'Ahora mismo', 'value': SHOWN[state['status']]},
+                {'label': 'Tiempo jugado en esta partida', 'value': f"{state['active_s'] // 60} min"},
+                {'label': 'Tiempo en pausa', 'value': f"{state['paused_s'] // 60} min"}]
+
+    def act(self, params, call):
+        """A click brings only the action and the game: the session is the one this worker already watches."""
+        action = params.get('action_id')
+        if action not in ('play-state.pause', 'play-state.resume', 'play-state.hotkey'):
+            return failure('unknown_action')
+        if not self.matches_game(params):
+            return failure('no_session')
+        try:
+            return {'ok': True, **self.session.change(action, params, call)}
+        except OSError:
+            return failure('not_changed')
+        except Fault as exc:
+            # A cancelled request or a broken pipe is not about the game.
+            if exc.code not in (-32001, -32003, -32602):
+                raise
+            return failure('no_session')
+
     def ui(self, params):
         slot = params.get('slot')
         if slot == 'settings.play-state':
             component = 'metadata-rows'
-            payload = {'rows': [{'label': 'Global pause shortcut', 'value': 'PlayCaddy hotkeys'},
-                                {'label': 'AFK time', 'value': 'Excluded from playtime'}]}
+            payload = {'rows': self.rows()}
         elif not self.matches_game(params):
             return None
         elif slot == 'game.badges':
             component = 'badges'
-            payload = {'badges': [self.session.snapshot()['status']]}
+            state = self.session.snapshot()
+            tone = 'warning' if state['status'] == 'Paused' else 'success'
+            payload = {'badges': [{'label': SHOWN[state['status']], 'tone': tone}]}
         elif slot == 'game.context_actions':
             component = 'actions'
-            verb = 'resume' if self.session.manual else 'pause'
-            payload = {'actions': [{'id': f'play-state.{verb}', 'label': f'{verb.title()} game process'}]}
+            paused = bool(self.session.manual)
+            payload = {'actions': [{'id': 'play-state.resume' if paused else 'play-state.pause',
+                                    'label': 'Pausar el juego', 'on': paused}]}
         else:
             return None
         return {'slot': slot, 'component': component, 'payload': payload}
@@ -153,20 +194,18 @@ class PlayState:
         if method == 'ui.resolve':
             return self.ui(params)
         if method == 'library.sync':
-            return {'games': []}
+            return {'ok': True}
         if method == 'metadata.resolve':
             if self.matches_game(params):
                 return self.session.snapshot()
             return None
+        if method == 'action.invoke':
+            return self.act(params, call)
         key = identity(params)
         if 'job_id' in params:
             require(positive(params['job_id']))
-        if method == 'action.invoke':
-            event = params.get('action')
-            require(event in ('play-state.pause', 'play-state.resume', 'play-state.hotkey'))
-        else:
-            event = params.get('event')
-            require(event in ('game.started', 'game.stopped', 'game.focus_changed', 'game.afk_changed'))
+        event = params.get('event')
+        require(event in ('game.started', 'game.stopped', 'game.focus_changed', 'game.afk_changed'))
         if event == 'game.started':
             auto = params.get('pause_on_blur', False)
             require(type(auto) is bool and not self.session)
@@ -183,7 +222,7 @@ class PlayState:
                 result = self.session.change(event, params, call)
         if 'job_id' in params:
             try:
-                call('jobs.progress', {**result, 'job_id': params['job_id'], 'percent': 100})
+                call('jobs.progress', {'job_id': params['job_id'], 'percent': 100, 'status': SHOWN[result['status']]})
             except Fault as exc:
                 # The transition is committed. Only a synchronized failure is passive.
                 if exc.code not in (-32001, -32002, -32800):

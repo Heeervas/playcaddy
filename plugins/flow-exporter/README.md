@@ -5,10 +5,14 @@ projection that the [Flow Launcher plugin](../../flow-launcher-plugin/README.md)
 uses while PlayCaddy is closed. It is fully offline: no network, dialogs, direct
 file access or database access.
 
+**Nothing asks it to work now.** PlayCaddy writes `flow.json` itself after every change, so the manifest names no event
+nor action, and the settings say so in one line. What follows is how it exports when it is asked.
+
 ## Projection
 
 The file is what `playcaddy.ipc.decode_projection` accepts (`version` 1), plus an
-informative `generated_at`, which that decoder ignores:
+informative `generated_at`, which that decoder ignores. `primary_source` is the name
+of the store as he reads it, because Flow Launcher shows it as it comes:
 
 ```json
 {"version":1,"generated_at":"2026-12-27T16:00:00Z","games":[{"id":7,"legacy_guid":"…","name":"Portal",
@@ -23,16 +27,16 @@ a negative or fractional number is skipped and counted instead.
 
 ## How it works
 
-The host allows 1 MiB per message and 500,000 VM instructions per call; a
-3,400-game projection is about 1.6 MB. So:
+The host allows 1 MiB per message and 10 million VM instructions per call; a
+whole library may not fit in one of either. So:
 
 - **Rebuild** (`flow.rebuild_index`, or the first event): reserves and persists
   a monotonic generation before staging; each job bounds raw query input before
-  decoding and exports up to 20 games (and 32 KiB) into a content-addressed,
+  decoding and exports up to 400 games (and 256 KiB) into a content-addressed,
   immutable `flow.json.part-gG-pN-sS-HASH.json`, rejecting any single row above
-  32 KiB or any projection above Core's 33,554,432-byte cap. The last clean job
-  publishes all parts as `flow.json` in one atomic write. Up to 20 small games
-  need one job and no parts.
+  256 KiB or any projection above Core's 33,554,432-byte cap. The last clean job
+  publishes all parts as `flow.json` in one atomic write. Up to 400 small games
+  need one job and no parts, and 2,567 games seven jobs.
 - **One changed game**: reserves a new generation, writes a fresh
   generation-specific partition for its shard without overwriting committed
   partitions, and publishes `flow.json` again.
@@ -45,12 +49,11 @@ The host allows 1 MiB per message and 500,000 VM instructions per call; a
 
 ## Host contract
 
-Core authorizes these calls today but does not execute them yet. This is what the
-plugin expects of the broker, for the Contract v1 freeze:
+The app does not run `fs.write` yet. The `parts` form is a proposal of this plugin, not in the contract:
 
 | Call | Parameters | Expected |
 |---|---|---|
-| `games.query` | `after_id`, `limit`, `include_hidden:false`, `hide_secondary_duplicates:true` | `{"games":[GameSummary…],"has_more":bool}`: ids above `after_id`, ascending. Without `has_more`, one more query with `limit:1` finds out |
+| `games.query` | `after_id`, `limit`, `fields`, `include_hidden:false`, `hide_secondary_duplicates:true` | `{"games":[…],"has_more":bool}`: ids above `after_id`, ascending. Without `has_more`, one more query with `limit:1` finds out |
 | `fs.write` | `scope:"flow"`, `path`, `atomic:true`, `idempotency_key`, `content` | Write the text to a sibling and rename it |
 | `fs.write` | the same with `parts` instead of `content` | Concatenate `{"text":…}` and `{"path":…}` entries, then write atomically. **Refuse a request without `content` if `parts` is not supported** |
 | `kv.get`, `kv.set` | `key`, `value` | `kv.get` returns `{"value":…}` |
@@ -64,16 +67,10 @@ plugin expects of the broker, for the Contract v1 freeze:
 - Run one call at a time, and run a job again if its worker dies.
 - Core also writes `flow.json` itself (`AppRuntime.publish`). Both writers are
   atomic and use the same format; the host should pick one owner.
-- The Lua host never calls `Vm.collect()`, so a worker runs out of its 16 MiB
-  after about 50 pages. The export then resumes in a new worker. Collecting
-  between calls avoids the restart.
+- Every failure has a plain sentence in `error`.
 
 ## Tests
 
-From this directory, concatenate the entry and test chunk so no loader is needed:
-
-```sh
-cat src/main.lua tests/test_flow_exporter.lua | lua5.1 -
-```
+From the root of the repository: `scripts/test.sh --plugins`.
 
 MIT; see [LICENSE](LICENSE).
