@@ -11,10 +11,10 @@ end
 
 test('keeps the summary and some reviews', function()
     bought()
-    same(press(ACTION).message, 'Steam: 2.000 reseñas, el 97 % buenas')
+    same(press(ACTION).message, 'Steam: 2.000 reseñas, el 97 % positivas')
     same(view('game.badges').payload.badges, json_array({ { label = 'Extremadamente positivas · 97 %' } }))
     same(view('details.review-viewer').payload.items, json_array({
-        { title = 'Extremadamente positivas · 97 %', subtitle = '1.940 buenas y 60 malas', meta = '1/1/2026' },
+        { title = 'Extremadamente positivas · 97 %', subtitle = '1.940 positivas y 60 negativas', meta = '1/1/2026' },
         { title = 'Great sea yes', subtitle = 'Lo recomienda', meta = 'Útil para 12' },
         { title = 'No.', subtitle = 'No lo recomienda' },
     }))

@@ -100,7 +100,7 @@ function ui_resolve(raw)
         ['game.context_actions'] = function(game)
             local shop = shop_of(game)
             if shop then
-                return caddy.button('check-dlc.check', 'Mirar qué extras vende ' .. shop)
+                return caddy.button('check-dlc.check', 'Comprobar qué extras vende ' .. shop)
             end
         end,
         ['game.badges'] = function(game)
@@ -118,7 +118,7 @@ function ui_resolve(raw)
             if (data.fresh or 0) > 0 then
                 rows[#rows + 1] = { label = 'Nuevos desde la vez anterior', value = caddy.thousands(data.fresh) }
             end
-            rows[#rows + 1] = { label = 'Mirado el', value = caddy.day(data.at) }
+            rows[#rows + 1] = { label = 'Última consulta', value = caddy.day(data.at) }
             return 'metadata-rows', { rows = rows }
         end,
         ['settings.check-dlc'] = caddy.totals,

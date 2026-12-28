@@ -20,7 +20,12 @@ local function cards()
 end
 
 local function settings()
-    return view('settings.play-next').payload.rows
+    local shown = view('settings.play-next')
+    local rows = json_decode(json_encode(shown.payload.rows))
+    for _, row in ipairs(shown.more[1].payload.rows or {}) do
+        rows[#rows + 1] = row
+    end
+    return rows
 end
 
 test('taste is taken from the whole library before any game is scored', function()
@@ -102,7 +107,8 @@ test('the shelf and the settings show plain titles in Spanish', function()
     same({ cards()[1].title, cards()[1].subtitle }, { '(b)x(/b)javascript_alert(1)', 'Empezado' })
     local rows = settings()
     same({ rows[1].value, rows[3].label, rows[3].value }, { '1/1/2026', '2', 'Popular · Sin empezar' })
-    same(view('settings.play-next').more[1].payload.actions[1].id, 'play-next.refresh')
+    local more = view('settings.play-next').more
+    same(more[#more].payload.actions[1].id, 'play-next.refresh')
     same(library_sync('{}'), 'null')
 end)
 

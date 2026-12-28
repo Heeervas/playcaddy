@@ -62,7 +62,7 @@ function ui_resolve(raw)
         ['game.context_actions'] = menu, ['details.details'] = on_page,
         ['settings.mindgame'] = function()
             return 'metadata-rows', { rows = { { label = 'Cómo es cada juego para ti', value = 'Se apunta desde el menú del juego' },
-                { label = 'Tus notas y tu puntuación', value = 'Se escriben al editar el juego' } } }
+                { label = 'Tu nota y tus notas', value = 'Se escriben al editar el juego' } } }
         end,
     })
 end

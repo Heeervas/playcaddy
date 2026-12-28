@@ -165,11 +165,14 @@ end
 
 local function settings()
     local last = caddy.chain.live()
-    local rows = {{label = 'Últimas sugerencias', value = last and caddy.day(last.at) or 'Nunca'}}
+    local when, rows = {{label = 'Últimas sugerencias', value = last and caddy.day(last.at) or 'Nunca'}}, {}
     for i, game in ipairs(current(last and last.picks or {})) do
-        rows[i + 1] = {label = tostring(i), value = caddy.plain(game.name) .. ' · ' .. subtitle(game)}
+        rows[i] = {label = tostring(i), value = caddy.plain(game.name) .. ' · ' .. subtitle(game)}
     end
-    return 'metadata-rows', {rows = rows}, caddy.button('play-next.refresh', 'Actualizar las sugerencias')
+    local component, payload = caddy.button('play-next.refresh', 'Actualizar las sugerencias')
+    if #rows == 0 then return 'metadata-rows', {rows = when}, component, payload end
+    -- Two lists, so that the numbers stand beside the names.
+    return 'metadata-rows', {rows = when}, 'metadata-rows', {rows = rows}, component, payload
 end
 
 function ui_resolve(raw)

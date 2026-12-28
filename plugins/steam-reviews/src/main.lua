@@ -55,7 +55,7 @@ local function refresh(p)
     caddy.store('reviews:' .. app, {
         summary = excerpt(totals.review_score_desc), good = good, bad = bad, at = caddy.now(), top = top_reviews(body.reviews),
     })
-    return caddy.finish(game, 'Steam: ' .. caddy.thousands(good + bad) .. ' reseñas, el ' .. math.floor(100 * good / (good + bad) + 0.5) .. ' % buenas')
+    return caddy.finish(game, 'Steam: ' .. caddy.thousands(good + bad) .. ' reseñas, el ' .. math.floor(100 * good / (good + bad) + 0.5) .. ' % positivas')
 end
 
 function metadata_resolve(raw)
@@ -70,7 +70,7 @@ local function known(game)
         return nil
     end
     local percent = math.floor(100 * data.good / (data.good + data.bad) + 0.5) .. ' %'
-    return data, data.summary ~= '' and data.summary .. ' · ' .. percent or percent .. ' buenas'
+    return data, data.summary ~= '' and data.summary .. ' · ' .. percent or percent .. ' positivas'
 end
 
 function ui_resolve(raw)
@@ -91,7 +91,7 @@ function ui_resolve(raw)
             if not data then
                 return nil
             end
-            local items = { { title = label, subtitle = caddy.thousands(data.good) .. ' buenas y ' .. caddy.thousands(data.bad) .. ' malas',
+            local items = { { title = label, subtitle = caddy.thousands(data.good) .. ' positivas y ' .. caddy.thousands(data.bad) .. ' negativas',
                 meta = caddy.day(data.at) } }
             for _, review in ipairs(type(data.top) == 'table' and data.top or {}) do
                 items[#items + 1] = { title = review.text, subtitle = review.good and 'Lo recomienda' or 'No lo recomienda',

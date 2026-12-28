@@ -47,7 +47,7 @@ function action_invoke(raw)
         local again = before and before.way == way.id
         kept[number(game)] = not again and { way = way.id, at = caddy.now() } or nil
         caddy.store('ledger', kept)
-        return caddy.finish(nil, (again and 'Olvidado' or 'Apuntado') .. ' cómo conseguiste ' .. game.name
+        return caddy.finish(nil, (again and 'Quitado' or 'Apuntado') .. ' cómo conseguiste ' .. game.name
             .. (again and '' or ': ' .. way.row:lower()))
     end)
 end
