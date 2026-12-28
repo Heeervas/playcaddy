@@ -70,7 +70,9 @@ def run_cli(argv, timeout):
         timer.start()
         try:
             data = child.stdout.read(MAX_REPORT + 1)
-            child.kill() if len(data) > MAX_REPORT else child.wait()
+            if len(data) > MAX_REPORT:
+                child.kill()
+            child.wait()
         finally:
             timer.cancel()
     if len(data) > MAX_REPORT:
