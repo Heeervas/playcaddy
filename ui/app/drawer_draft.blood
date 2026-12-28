@@ -1,0 +1,351 @@
+namespace playcaddy.gui
+
+/// Shows the chosen game's draft; another game's changes step aside and wait.
+priv fn draft_follow(mut live: Live) {
+    let .Some(id) = live.desktop.focused_game() else { return }
+    let d = live.state.chrome.drawer.draft
+    if d.form.game_id == id {
+        // Read again on opening: a play session or another panel may have changed the game.
+        if live.drawer.reload == .Some(id) && !d.changed() {
+            live.drawer.reload = .None
+            drawer_ask(mut live, .Load(id))
+        }
+        return
+    }
+    draft_park(mut live)
+    if live.drawer.drafts.remove(id) is .Some(kept) {
+        live.state.chrome.drawer.draft = kept.clone()
+        return
+    }
+    let page = live.state.chrome.drawer.draft.page
+    live.state.chrome.drawer.draft = playcaddy.renderer.DraftView { page }
+    if live.drawer.loading != .Some(id) {
+        live.drawer.loading = .Some(id)
+        drawer_ask(mut live, .Load(id))
+    }
+}
+
+priv fn draft_park(mut live: Live) {
+    let d = live.state.chrome.drawer.draft
+    if d.form.game_id != 0 && d.changed() { live.drawer.drafts.insert(d.form.game_id, d.clone()) }
+}
+
+/// Every game with changes he has not saved, except the one in front of him.
+priv fn draft_waiting(live: Live) -> Vec<(i64, str)> {
+    let out: Vec<(i64, str)> = []
+    let d = live.state.chrome.drawer.draft
+    if live.state.chrome.drawer.tab != 1 && d.form.game_id != 0 && d.changed() { out.push((d.form.game_id, d.form.name.clone())) }
+    for other in live.drawer.drafts.values_view() {
+        if other.form.game_id != d.form.game_id { out.push((other.form.game_id, other.form.name.clone())) }
+    }
+    out
+}
+
+priv fn draft_loaded(mut live: Live, id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList>) {
+    if live.drawer.loading == .Some(id) { live.drawer.loading = .None }
+    if !terms.is_empty() { live.drawer.terms = terms.clone() }
+    let d = live.state.chrome.drawer.draft
+    if live.desktop.focused_game() != .Some(id) || (d.form.game_id == id && d.changed()) { return }
+    if form is .Some(read) {
+        live.state.chrome.drawer.draft.form = read.clone()
+        live.state.chrome.drawer.draft.saved = read.clone()
+        if live.drawer.seek is .Some(role) {
+            live.drawer.seek = .None
+            draft_seek(mut live, role)
+        }
+    } else { drawer_note(mut live, "No se pudieron leer los datos del juego.", true) }
+}
+
+/// Brings a game in front of him even when the current search or scope hides it.
+priv fn reveal(mut live: Live, id: i64) {
+    if !live.desktop.select_game(id) {
+        live.desktop.set_query("")
+        let _ = live.desktop.select_sidebar(.AllGames)
+        if !live.desktop.select_game(id) {
+            let _ = live.desktop.select_sidebar(.Hidden)
+            let _ = live.desktop.select_game(id)
+        }
+    }
+}
+
+priv fn draft_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
+    if msg is .Resume(id) {
+        reveal(mut live, id)
+        open_panel(mut live, 1)
+        return
+    }
+    let id = live.state.chrome.drawer.draft.form.game_id
+    if id == 0 { return }
+    match msg {
+        .Page(i) if i < 7 => {
+            live.state.chrome.drawer.draft.page = i
+            live.state.chrome.drawer.draft.seek = playcaddy.renderer.SeekView {}
+        },
+        .Text(.Picture(slot), text) => draft_picture(mut live, id, slot, text),
+        .Text(field, text) => { form_put(mut live.state.chrome.drawer.draft.form, field, text) },
+        .Flag(field) => form_flip(mut live.state.chrome.drawer.draft.form, field),
+        .Area(field, edit) => draft_area(mut live, field, edit),
+        .TermOpen(role) => draft_seek(mut live, role),
+        .TermSeek(text) => {
+            live.state.chrome.drawer.draft.seek.query = text.clone()
+            draft_offers(mut live)
+        },
+        .TermStep(down) => {
+            let seek = live.state.chrome.drawer.draft.seek
+            let count = seek.hits.len() + if seek.create { 1u64 } else { 0 }
+            if count > 0 { live.state.chrome.drawer.draft.seek.cursor = if down { (seek.cursor + 1) % count } else { (seek.cursor + count - 1) % count } }
+        },
+        .TermPick(i) => draft_pick(mut live, i),
+        .TermDrop(role, i) => {
+            let name = playcaddy.model.form_roles()[role].clone()
+            let names = live.state.chrome.drawer.draft.form.names(name)
+            if i < names.len() {
+                let _ = try names.remove(i)
+                live.state.chrome.drawer.draft.form.set_names(name, move names)
+            }
+        },
+        .Add(list) => form_add(mut live.state.chrome.drawer.draft.form, list),
+        .Remove(list, i) => form_drop(mut live.state.chrome.drawer.draft.form, list, i),
+        .Kind(i, kind) if i < live.state.chrome.drawer.draft.form.actions.len() && kind < 3 => {
+            live.state.chrome.drawer.draft.form.actions[i].kind = playcaddy.renderer.ACTION_KINDS[kind].clone()
+        },
+        .PictureBack(slot) if slot < 3 => draft_picture(mut live, id, slot, ""),
+        .Save => draft_save(mut live),
+        .Discard => {
+            let saved = live.state.chrome.drawer.draft.saved.clone()
+            live.state.chrome.drawer.draft = playcaddy.renderer.DraftView { form: saved.clone(), saved, page: live.state.chrome.drawer.draft.page }
+        },
+        _ => {},
+    }
+}
+
+priv fn draft_seek(mut live: Live, role: u64) {
+    live.state.chrome.drawer.draft.page = 0
+    live.state.chrome.drawer.draft.seek = playcaddy.renderer.SeekView { role: .Some(role) }
+    draft_offers(mut live)
+    want_focus(mut live, playcaddy.renderer.seek_id(live.state.chrome.drawer.draft.form.game_id, role, live.state.last_viewport.width))
+}
+
+/// Names he already uses that match what he types: those that start with it, then those that contain it.
+priv fn draft_offers(mut live: Live) {
+    let .Some(index) = live.state.chrome.drawer.draft.seek.role else { return }
+    let role = playcaddy.model.form_roles()[index].clone()
+    let kind = playcaddy.model.term_kind(role)
+    let query = live.state.chrome.drawer.draft.seek.query.trim().clone()
+    let wanted = playcaddy.settings.folded(query)
+    let held = live.state.chrome.drawer.draft.form.names(role)
+    let first: Vec<str> = []
+    let rest: Vec<str> = []
+    let known = false
+    for list in live.drawer.terms {
+        if list.role != kind { continue }
+        for name in list.names {
+            let plain = playcaddy.settings.folded(name)
+            if plain == wanted || playcaddy.settings.folded(playcaddy.renderer.term_label(role, name)) == wanted { known = true }
+            if held.contains(name) { continue }
+            if plain.starts_with(wanted) { first.push(name.clone()) } else if plain.contains(wanted) { rest.push(name.clone()) }
+        }
+    }
+    first.append_move(move rest)
+    if first.len() > 6 { first = first.slice(0, 6) }
+    // Two names that would read the same keep what tells them apart.
+    let labels = [playcaddy.renderer.term_label(role, name) for name in first]
+    live.state.chrome.drawer.draft.seek.shown = [if labels.count({ l => l == playcaddy.renderer.term_label(role, name) }) > 1 { name.clone() } else { playcaddy.renderer.term_label(role, name) } for name in first]
+    live.state.chrome.drawer.draft.seek.hits = move first
+    live.state.chrome.drawer.draft.seek.create = !query.is_empty() && !known
+    live.state.chrome.drawer.draft.seek.cursor = 0
+}
+
+priv fn draft_pick(mut live: Live, i: u64) {
+    let seek = live.state.chrome.drawer.draft.seek.clone()
+    let .Some(index) = seek.role else { return }
+    let role = playcaddy.model.form_roles()[index].clone()
+    let name = if i < seek.hits.len() { seek.hits[i].clone() } else if seek.create && i == seek.hits.len() { seek.query.trim().clone() } else { "" }
+    if name.is_empty() {
+        live.state.chrome.drawer.draft.seek = playcaddy.renderer.SeekView {}
+        return
+    }
+    let names = if playcaddy.model.single_term(role) { [] } else { live.state.chrome.drawer.draft.form.names(role) }
+    if !names.contains(name) { names.push(move name) }
+    live.state.chrome.drawer.draft.form.set_names(role, move names)
+    if playcaddy.model.single_term(role) { live.state.chrome.drawer.draft.seek = playcaddy.renderer.SeekView {} }
+    else { draft_seek(mut live, index) }
+}
+
+/// Points a slot at a picture file, or back at the one on file when the path is empty.
+priv fn draft_picture(mut live: Live, id: i64, slot: u64, text: str) {
+    if slot >= 3 { return }
+    // Explorer copies paths between quotes.
+    let path = text.replace("\"", "").trim().clone()
+    live.drawer.stamp = live.drawer.stamp % 15 + 1
+    let stamp = live.drawer.stamp
+    for size in [playcaddy.renderer.ArtSize.Poster, playcaddy.renderer.ArtSize.Wide] {
+        live.drawer.stale.push(playcaddy.renderer.art_key(size, playcaddy.renderer.picture_id(id, slot, stamp)))
+    }
+    live.state.chrome.drawer.draft.pictures[slot] = playcaddy.renderer.NewPictureView { path, stamp }
+}
+
+/// A file that turned out not to be a picture says so beside its box.
+priv fn draft_check_pictures(mut live: Live) {
+    let id = live.state.chrome.drawer.draft.form.game_id
+    for slot in 0u64..3 {
+        let fresh = live.state.chrome.drawer.draft.pictures[slot]
+        if fresh.path.is_empty() || fresh.bad { continue }
+        let size: playcaddy.renderer.ArtSize = if slot == 0 { .Poster } else { .Wide }
+        if live.art.missing.contains(playcaddy.renderer.art_key(size, playcaddy.renderer.picture_id(id, slot, fresh.stamp))) {
+            live.state.chrome.drawer.draft.pictures[slot].bad = true
+            live.state.frame.mark_dirty()
+        }
+    }
+}
+
+priv fn draft_area(mut live: Live, field: playcaddy.renderer.DraftField, edit: playcaddy.renderer.AreaEdit) {
+    if live.state.chrome.drawer.draft.area.field != .Some(field) {
+        if edit == .Leave { return }
+        live.state.chrome.drawer.draft.area = playcaddy.renderer.AreaState.at(field)
+    }
+    let text = form_text(live.state.chrome.drawer.draft.form, field)
+    if edit == .Copy || edit == .Cut {
+        let chosen = live.state.chrome.drawer.draft.area.selected(text)
+        if !chosen.is_empty() { live.drawer.copy = .Some(chosen) }
+    }
+    if edit == .Paste { live.drawer.paste = .Some(field) }
+    if live.state.chrome.drawer.draft.area.edit(text, edit) is .Some(next) { form_put(mut live.state.chrome.drawer.draft.form, field, next) }
+}
+
+priv fn draft_save(mut live: Live) {
+    let d = live.state.chrome.drawer.draft.clone()
+    if d.saving || !d.changed() { return }
+    if d.form.problem() is .Some(problem) {
+        live.state.chrome.drawer.draft.page = playcaddy.renderer.problem_page(problem)
+        return
+    }
+    let pictures: Vec<(str, str)> = []
+    for slot in 0u64..3 {
+        if d.pictures[slot].path.is_empty() { continue }
+        if d.pictures[slot].bad {
+            live.state.chrome.drawer.draft.page = 2
+            drawer_note(mut live, "Hay una imagen que no se puede leer. Cambia su ruta o vuelve a la actual.", true)
+            return
+        }
+        pictures.push((playcaddy.renderer.PICTURE_ROLES[slot].clone(), d.pictures[slot].path.clone()))
+    }
+    live.state.chrome.drawer.draft.saving = true
+    live.state.chrome.drawer.draft.failed = false
+    drawer_ask(mut live, .Save { before: d.saved.clone(), after: d.form.clone(), pictures, quiet: false })
+}
+
+priv fn draft_saved(mut live: Live, sent: playcaddy.model.GameForm, now: playcaddy.model.GameForm, placed: Vec<(str, str)>, terms: Vec<playcaddy.model.TermList>, quiet: bool) {
+    let id = now.game_id
+    live.drawer.terms = terms.clone()
+    if live.drawer.menu.game == id { live.drawer.menu.form = now.clone() }
+    if live.state.nav.selected_id == .Some(id) { live.requested = .None }
+    let d = live.state.chrome.drawer.draft.clone()
+    if d.form.game_id == id {
+        // What he typed while it was being saved is still a change.
+        if d.form == sent || !d.changed() { live.state.chrome.drawer.draft.form = now.clone() }
+        live.state.chrome.drawer.draft.saved = now.clone()
+        live.state.chrome.drawer.draft.saving = false
+        live.state.chrome.drawer.draft.failed = false
+        for slot in 0u64..3 {
+            for done in placed {
+                if done.0 == playcaddy.renderer.PICTURE_ROLES[slot] { live.state.chrome.drawer.draft.pictures[slot] = playcaddy.renderer.NewPictureView {} }
+            }
+        }
+    }
+    if !quiet { drawer_note(mut live, "Guardado.", false) }
+    for done in placed { picture_changed(mut live, id, done.0, done.1) }
+}
+
+/// Every copy of the old picture goes, in memory and on the graphics card.
+priv fn picture_changed(mut live: Live, id: i64, role: str, path: str) {
+    let keys: Vec<i64> = [playcaddy.renderer.art_key(.Wide, id)]
+    if role == "cover" {
+        for size in [playcaddy.renderer.ArtSize.Cover, playcaddy.renderer.ArtSize.Thumb, playcaddy.renderer.ArtSize.Poster, playcaddy.renderer.ArtSize.Tall, playcaddy.renderer.ArtSize.Icon] {
+            keys.push(playcaddy.renderer.art_key(size, id))
+        }
+        if live.rows.lookup(id) is .Some(found) {
+            let row = found.clone()
+            row.cover_path = path.clone()
+            update_row(mut live, row)
+        }
+    } else if role == "background" {
+        keys.push(playcaddy.renderer.art_key(.Wide, playcaddy.renderer.picture_id(id, 1, 0)))
+        live.state.game_backdrops.insert(id, path.clone())
+    } else {
+        keys.push(playcaddy.renderer.art_key(.Wide, playcaddy.renderer.picture_id(id, 2, 0)))
+        live.state.game_logos.insert(id, path.clone())
+        live.state.art.logo_game = 0
+    }
+    live.state.art.hero_game = 0
+    live.drawer.stale.append_move(move keys)
+}
+
+priv fn form_text(f: playcaddy.model.GameForm, field: playcaddy.renderer.DraftField) -> str {
+    match field {
+        .Description => f.description.clone(),
+        .Notes => f.notes.clone(),
+        .ScriptBefore => f.scripts.before.clone(),
+        .ScriptStarted => f.scripts.started.clone(),
+        .ScriptAfter => f.scripts.after.clone(),
+        _ => "",
+    }
+}
+
+priv fn form_put(mut f: playcaddy.model.GameForm, field: playcaddy.renderer.DraftField, text: str) {
+    match field {
+        .Name => { f.name = text.clone() },
+        .Sorting => { f.sorting_name = text.clone() },
+        .Release => { f.release_date = text.clone() },
+        .Added => { f.added = text.clone() },
+        .Version => { f.version = text.clone() },
+        .User => { f.user_score = text.clone() },
+        .Critic => { f.critic_score = text.clone() },
+        .Community => { f.community_score = text.clone() },
+        .Hours => { f.hours = text.clone() },
+        .Minutes => { f.minutes = text.clone() },
+        .Directory => { f.install_directory = text.clone() },
+        .Size => { f.install_size = text.clone() },
+        .Description => { f.description = text.clone() },
+        .Notes => { f.notes = text.clone() },
+        .ScriptBefore => { f.scripts.before = text.clone() },
+        .ScriptStarted => { f.scripts.started = text.clone() },
+        .ScriptAfter => { f.scripts.after = text.clone() },
+        .LinkName(i) if i < f.links.len() => { f.links[i].name = text.clone() },
+        .LinkTarget(i) if i < f.links.len() => { f.links[i].target = text.clone() },
+        .RomName(i) if i < f.roms.len() => { f.roms[i].name = text.clone() },
+        .RomTarget(i) if i < f.roms.len() => { f.roms[i].target = text.clone() },
+        .ActionName(i) if i < f.actions.len() => { f.actions[i].name = text.clone() },
+        .ActionPath(i) if i < f.actions.len() => { f.actions[i].path = text.clone() },
+        .ActionArguments(i) if i < f.actions.len() => { f.actions[i].arguments = text.clone() },
+        .ActionFolder(i) if i < f.actions.len() => { f.actions[i].working_dir = text.clone() },
+        _ => {},
+    }
+}
+
+priv fn form_flip(mut f: playcaddy.model.GameForm, field: playcaddy.renderer.DraftField) {
+    match field {
+        .Installed => { f.is_installed = !f.is_installed },
+        .Favorite => { f.is_favorite = !f.is_favorite },
+        .Hidden => { f.is_hidden = !f.is_hidden },
+        .ActionPlay(i) if i < f.actions.len() => { f.actions[i].is_play = !f.actions[i].is_play },
+        _ => {},
+    }
+}
+
+priv fn form_add(mut f: playcaddy.model.GameForm, list: playcaddy.renderer.DraftList) {
+    match list {
+        .Links => f.links.push(playcaddy.model.NamedTarget {}),
+        .Roms => f.roms.push(playcaddy.model.NamedTarget {}),
+        .Actions => f.actions.push(playcaddy.model.ActionForm {}),
+    }
+}
+
+priv fn form_drop(mut f: playcaddy.model.GameForm, list: playcaddy.renderer.DraftList, i: u64) {
+    match list {
+        .Links if i < f.links.len() => { let _ = try f.links.remove(i) },
+        .Roms if i < f.roms.len() => { let _ = try f.roms.remove(i) },
+        .Actions if i < f.actions.len() => { let _ = try f.actions.remove(i) },
+        _ => {},
+    }
+}

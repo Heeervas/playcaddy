@@ -1,0 +1,197 @@
+namespace playcaddy.gui
+
+priv const START_VIEW: str = "general.start_view"
+priv const FIELDS: [playcaddy.model.SortField; 7] = [.Name, .Playtime, .LastActivity, .Added, .ReleaseDate, .CriticScore, .HltbMain]
+
+/// Reads his saved settings. One bad value never throws away the rest.
+priv fn settings_load(mut live: Live, entries: Vec<(str, str)>) {
+    let good: Vec<(str, str)> = []
+    for entry in entries {
+        if entry.0 == START_VIEW { live.drawer.start_view = std.num.min(2u64, std.json.decode<u64>(entry.1) ?? 1) }
+        good.push(entry.clone())
+        if (try playcaddy.settings.AppSettings.from_settings_entries(good)).is_err() { let _ = try good.pop() }
+    }
+    let saved = playcaddy.settings.AppSettings.from_settings_entries(good) ?? playcaddy.settings.AppSettings.default()
+    live.settings = playcaddy.settings.SettingsState.new(saved, live.drawer.manifests, .None)
+    settings_effects(mut live)
+}
+
+/// Makes what is saved true on screen.
+priv fn settings_effects(mut live: Live) {
+    let s = live.settings.saved().to_owned()
+    live.editor.set_accessibility(playcaddy.theme_editor.AccessibilityInput { reduced_motion: s.reduced_motion, high_contrast: s.high_contrast, font_scale: s.font_scale })
+    live.state.chrome.drawer.glass = s.use_acrylic_backdrop && !s.high_contrast
+    if live.desktop.toolbar.sort_by != s.default_sort_field || live.desktop.toolbar.sort_dir != s.default_sort_dir {
+        live.desktop.set_sort(s.default_sort_field, s.default_sort_dir)
+    }
+    let mode = live.state.editor.current().meta.mode
+    set_profile(mut live, mode)
+}
+
+priv fn first_view(live: Live) -> playcaddy.renderer.LibraryView {
+    match live.drawer.start_view { 0 => .Details, 2 => .List, _ => .Grid }
+}
+
+priv fn setting_groups(s: playcaddy.settings.AppSettings, start: u64) -> Vec<playcaddy.renderer.SettingGroup> {
+    let base = playcaddy.settings.AppSettings.default()
+    let percent = (s.font_scale * 100.0 + 0.5).to_u64()
+    [
+        playcaddy.renderer.SettingGroup { key: "look", title: "Apariencia", lines: [
+            playcaddy.renderer.SettingLine { key: "appearance.font_scale", name: "Tamaño del texto", changed: s.font_scale != base.font_scale,
+                control: .Slide { value: percent.to_f32(), lo: 80.0, hi: 160.0, step: 5.0, text: "$percent %" } },
+            playcaddy.renderer.SettingLine { key: "appearance.reduced_motion", name: "Reducir el movimiento", changed: s.reduced_motion != base.reduced_motion, control: .Switch(s.reduced_motion) },
+            playcaddy.renderer.SettingLine { key: "appearance.high_contrast", name: "Alto contraste", changed: s.high_contrast != base.high_contrast, control: .Switch(s.high_contrast) },
+            playcaddy.renderer.SettingLine { key: "appearance.use_acrylic_backdrop", name: "Panel translúcido", note: "Ilumina este panel con los colores del juego elegido.",
+                changed: s.use_acrylic_backdrop != base.use_acrylic_backdrop, control: .Switch(s.use_acrylic_backdrop) },
+        ] },
+        playcaddy.renderer.SettingGroup { key: "library", title: "Biblioteca", lines: [
+            playcaddy.renderer.SettingLine { key: "library.default_sort_field", name: "Ordenar por", changed: s.default_sort_field != base.default_sort_field,
+                control: .Choice { names: ["Nombre", "Tiempo", "Reciente", "Añadido", "Estreno", "Crítica", "Duración"], current: FIELDS.find_index({ f => f == s.default_sort_field }) ?? 0 } },
+            playcaddy.renderer.SettingLine { key: "library.default_sort_dir", name: "Sentido", changed: s.default_sort_dir != base.default_sort_dir,
+                control: .Choice { names: ["Ascendente", "Descendente"], current: if s.default_sort_dir == .Desc { 1 } else { 0 } } },
+            playcaddy.renderer.SettingLine { key: "library.hide_secondary_duplicates", name: "Ocultar copias repetidas", note: "Enseña una sola copia de los juegos que tienes en varias tiendas.",
+                changed: s.hide_secondary_duplicates != base.hide_secondary_duplicates, control: .Switch(s.hide_secondary_duplicates) },
+        ] },
+        playcaddy.renderer.SettingGroup { key: "start", title: "Al abrir PlayCaddy", lines: [
+            playcaddy.renderer.SettingLine { key: "general.startup_mode", name: "Empezar en", changed: s.startup_mode != base.startup_mode,
+                control: .Choice { names: ["Escritorio", "Pantalla completa"], current: if s.startup_mode == .Fullscreen { 1 } else { 0 } } },
+            playcaddy.renderer.SettingLine { key: START_VIEW, name: "Vista de la biblioteca", changed: start != 1,
+                control: .Choice { names: ["Detalles", "Cuadrícula", "Lista"], current: start } },
+        ] },
+    ]
+}
+
+priv fn settings_view(mut live: Live) {
+    let page = live.state.chrome.drawer.settings
+    let query = page.query.clone()
+    let groups: Vec<playcaddy.renderer.SettingGroup> = []
+    for group in setting_groups(live.settings.saved(), live.drawer.start_view) {
+        let kept: Vec<playcaddy.renderer.SettingLine> = []
+        for line in group.lines {
+            let extra = if line.control is .Choice { names, .. } { std.text.join(names, " ") } else { "" }
+            if playcaddy.settings.found(query, "${group.title} ${line.name} ${line.note} $extra") { kept.push(line.clone()) }
+        }
+        if !kept.is_empty() { groups.push(playcaddy.renderer.SettingGroup { key: group.key.clone(), title: group.title.clone(), lines: kept }) }
+    }
+    let kinds: Vec<playcaddy.renderer.PluginGroup> = []
+    for i in 0..playcaddy.settings.PLUGIN_KINDS.len() {
+        kinds.push(playcaddy.renderer.PluginGroup { kind: i, title: playcaddy.settings.PLUGIN_KINDS[i].clone(), open: !query.is_empty() || live.drawer.kinds.contains(i), lines: [] })
+    }
+    let enabled: u64 = 0
+    for row in live.settings.view().plugins.rows {
+        if row.enabled { enabled += 1 }
+        let .Some(at) = live.drawer.manifests.find_index({ m => m.id == row.id }) else { continue }
+        let about = playcaddy.settings.plugin_about(row.id)
+        let kind = playcaddy.settings.plugin_kind(row.id)
+        if !playcaddy.settings.found(query, "plugins ${kinds[kind].title} ${row.name} $about") { continue }
+        if row.enabled { kinds[kind].enabled += 1 }
+        kinds[kind].lines.push(playcaddy.renderer.PluginLine { id: row.id.clone(), name: row.name.clone(), about, on: row.enabled, asking: row.pending_consent_confirmation,
+            open: live.drawer.opened == .Some(row.id.clone()), grants: playcaddy.settings.permission_lines(live.drawer.manifests[at]) })
+    }
+    let plugins: Vec<playcaddy.renderer.PluginGroup> = []
+    for group in kinds { if !group.lines.is_empty() { plugins.push(group.clone()) } }
+    live.state.chrome.drawer.settings = playcaddy.renderer.SettingsPage { query, groups, plugins, enabled, loaded: live.drawer.ready, plugins_lost: live.drawer.plugins_lost }
+}
+
+priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
+    let next = live.settings.saved().to_owned()
+    let base = playcaddy.settings.AppSettings.default()
+    match msg {
+        .Put(key, value) => { if setting_put(mut live, mut next, key, value) { return } },
+        .PutBack(key) => { if setting_back(mut live, mut next, base, key) { return } },
+        .PluginKind(kind) => {
+            if live.drawer.kinds.contains(kind) { live.drawer.kinds.retain { k => k != kind } } else { live.drawer.kinds.push(kind) }
+            return
+        },
+        .PutBackGroup(group) => {
+            for entry in setting_groups(next, live.drawer.start_view) {
+                if entry.key != group { continue }
+                for line in entry.lines { let _ = setting_back(mut live, mut next, base, line.key) }
+            }
+        },
+        .PluginMore(id) => {
+            live.drawer.opened = if live.drawer.opened == .Some(id.clone()) { .None } else { .Some(id.clone()) }
+            return
+        },
+        .Plugin(id) => {
+            let before = live.settings.saved().to_settings_entries()
+            let _ = live.settings.toggle_plugin(id)
+            settings_save(mut live, before)
+            return
+        },
+        .Trust(id, yes) => {
+            let before = live.settings.saved().to_settings_entries()
+            if yes { let _ = live.settings.confirm_trusted_worker_consent(id) } else { live.settings.cancel_trusted_worker_consent(id) }
+            settings_save(mut live, before)
+            return
+        },
+        _ => return,
+    }
+    let before = live.settings.saved().to_settings_entries()
+    if (try live.settings.update_draft(move next)).is_err() { return }
+    settings_save(mut live, before)
+    settings_effects(mut live)
+}
+
+/// True when it was not one of the shared settings and has been dealt with here.
+priv fn setting_put(mut live: Live, mut s: playcaddy.settings.AppSettings, key: str, value: f32) -> bool {
+    let on = value > 0.5
+    match key {
+        "appearance.font_scale" => { s.font_scale = std.f64.round(value.to_f64()) / 100.0 },
+        "appearance.reduced_motion" => { s.reduced_motion = on },
+        "appearance.high_contrast" => { s.high_contrast = on },
+        "appearance.use_acrylic_backdrop" => { s.use_acrylic_backdrop = on },
+        "library.default_sort_field" => { s.default_sort_field = FIELDS[std.num.min(FIELDS.len() - 1, value.to_u64())] },
+        "library.default_sort_dir" => { s.default_sort_dir = if on { .Desc } else { .Asc } },
+        "library.hide_secondary_duplicates" => { s.hide_secondary_duplicates = on },
+        "general.startup_mode" => { s.startup_mode = if on { .Fullscreen } else { .Desktop } },
+        "general.start_view" => {
+            let old = live.drawer.start_view
+            live.drawer.start_view = std.num.min(2u64, value.to_u64())
+            if !live.offscreen { drawer_ask(mut live, .Settings { entries: [(START_VIEW.clone(), "${live.drawer.start_view}")], before: settings_all(live, old) }) }
+            return true
+        },
+        _ => return true,
+    }
+    false
+}
+
+priv fn setting_back(mut live: Live, mut s: playcaddy.settings.AppSettings, base: playcaddy.settings.AppSettings, key: str) -> bool {
+    match key {
+        "appearance.font_scale" => { s.font_scale = base.font_scale },
+        "appearance.reduced_motion" => { s.reduced_motion = base.reduced_motion },
+        "appearance.high_contrast" => { s.high_contrast = base.high_contrast },
+        "appearance.use_acrylic_backdrop" => { s.use_acrylic_backdrop = base.use_acrylic_backdrop },
+        "library.default_sort_field" => { s.default_sort_field = base.default_sort_field },
+        "library.default_sort_dir" => { s.default_sort_dir = base.default_sort_dir },
+        "library.hide_secondary_duplicates" => { s.hide_secondary_duplicates = base.hide_secondary_duplicates },
+        "general.startup_mode" => { s.startup_mode = base.startup_mode },
+        _ => return setting_put(mut live, mut s, key, 1.0),
+    }
+    false
+}
+
+priv fn settings_all(live: Live, start: u64) -> Vec<(str, str)> {
+    let all = live.settings.saved().to_settings_entries()
+    all.push((START_VIEW.clone(), "$start"))
+    all
+}
+
+/// Applied at once; the file follows. If that fails the previous values come back.
+priv fn settings_save(mut live: Live, move before: Vec<(str, str)>) {
+    let entries = live.settings.apply() ?? []
+    if entries.is_empty() || live.offscreen { return }
+    before.push((START_VIEW.clone(), "${live.drawer.start_view}"))
+    drawer_ask(mut live, .Settings { entries, before })
+}
+
+priv fn settings_stop_asking(mut live: Live) -> bool {
+    let stopped = false
+    for row in live.settings.view().plugins.rows {
+        if row.pending_consent_confirmation {
+            live.settings.cancel_trusted_worker_consent(row.id)
+            stopped = true
+        }
+    }
+    stopped
+}

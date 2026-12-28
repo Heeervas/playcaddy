@@ -1,0 +1,99 @@
+namespace playcaddy.db
+
+priv fn seed_editor(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    db_exec(mut db, """
+        INSERT INTO games(id,legacy_guid,name,description,release_date,added,user_score,imported_playtime_s,install_size,is_favorite,links_json,roms_json)
+        VALUES (1,'aaaaaaaa-0000-4000-8000-000000000001','Nova','<p>Uno</p>','2024-05','2023-11-21T10:56:29.2630000Z',80,3725,5438406656,0,
+            '[{"Name":"Web","Url":"https://example.org"}]','[{"Name":"Main","Path":"{InstallDir}/a.rom"}]'),
+            (2,'aaaaaaaa-0000-4000-8000-000000000002','Otra','','','',NULL,0,NULL,0,NULL,NULL);
+        INSERT INTO terms(id,kind,legacy_guid,name) VALUES (10,'genre','g1','Acción'),(11,'genre','g2','Puzle'),(12,'company','c1','Studio'),
+            (13,'completion_status','s1','Playing'),(14,'tag','t1','Retro');
+        INSERT INTO game_terms VALUES (1,10,'genre',0,'playnite'),(1,12,'developer',0,'playnite'),(1,13,'completion_status',0,'playnite');
+        INSERT INTO game_actions VALUES (1,'playnite',0,'Emulado','Emulator',NULL,NULL,NULL,1,'{"EmulatorId":"e1"}');
+        INSERT INTO media(id,game_id,owner_guid,role,storage,location,origin) VALUES
+            (5,1,'aaaaaaaa-0000-4000-8000-000000000001','cover','file','library/a/old.jpg','playnite');
+        INSERT INTO import_runs(id,started_at,source_path,mode,status) VALUES (1,'x','x','x','x');
+        INSERT INTO import_items VALUES ('games','aaaaaaaa-0000-4000-8000-000000000001','Nova','{"Version":"1.0"}',1);
+        """, "seed editor")?
+}
+
+@tag("db_native")
+test "the editor's draft carries every field and a save writes only what changed" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_editor(mut db)?
+        rebuild_fts(mut db)?
+        let before = load_game_form(mut db, 1)?
+        assert before.names("genre") == ["Acción"] && before.names("developer") == ["Studio"] && before.names("tag").is_empty()
+        assert before.hours == "1" && before.minutes == "2" && before.install_size == "5,065" && before.version == "1.0" && before.added == "2023-11-21"
+        assert before.links[0].target == "https://example.org" && before.roms[0].name == "Main" && before.actions[0].kind == "Emulator"
+        let after = before.clone()
+        after.name = "Nova 2"
+        after.set_names("genre", ["puzle", "Rol"])
+        after.set_names("publisher", ["Studio"])
+        after.scripts.before = "echo hola"
+        after.version = "1.1"
+        after.hours = "3"
+        after.minutes = "0"
+        after.links.push(playcaddy.model.NamedTarget { name: "Wiki", target: "https://example.org/w" })
+        // Marked as a favourite elsewhere while the draft was open.
+        set_game_favorite(mut db, 1, true)?
+        save_game_form(mut db, before, after, [MediaChange { role: "cover", location: "library/a/new.png", byte_size: 9 }])?
+        let g = get_game(mut db, 1)?
+        assert g.name == "Nova 2" && g.is_favorite && g.effective_playtime_s() == 10800 && g.cover_path == "library/a/new.png"
+        assert g.added == "2023-11-21T10:56:29.2630000Z" && g.install_size == .Some(5438406656) && g.user_score == .Some(80)
+        let saved = load_game_form(mut db, 1)?
+        after.is_favorite = true
+        // The existing name wins over how it was typed; a new one is created once.
+        after.set_names("genre", ["Puzle", "Rol"])
+        assert saved == after
+        assert db_query(mut db, "SELECT 1 FROM terms WHERE name IN ('Rol','puzle')", "terms")?.rows.len() == 1
+        assert db_query(mut db, "SELECT origin FROM game_terms WHERE role = 'developer'", "origin")?.rows[0].vals[0].as_str() == .Some("playnite")
+        assert search_fts_game_ids(mut db, "Nova")? == [1]
+        assert list_term_names(mut db)?.find_index({ l => l.role == "genre" && l.names == ["Acción", "Puzle", "Rol"] }).is_some()
+    }
+}
+
+@tag("db_native")
+test "a save that fails half way leaves the game exactly as it was" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_editor(mut db)?
+        rebuild_fts(mut db)?
+        db_exec(mut db, "CREATE TRIGGER no_media BEFORE INSERT ON media BEGIN SELECT RAISE(ABORT, 'full'); END;", "trigger")?
+        let before = load_game_form(mut db, 1)?
+        let after = before.clone()
+        after.name = "Nova 2"
+        after.set_names("tag", ["Nueva"])
+        after.hours = "9"
+        after.scripts.after = "x"
+        after.actions.clear()
+        let media: Vec<MediaChange> = [MediaChange { role: "cover", location: "library/a/new.png", byte_size: 9 }]
+        assert (try save_game_form(mut db, before, after, media)).is_err()
+        assert !db.is_in_transaction() && load_game_form(mut db, 1)? == before
+        assert get_game(mut db, 1)?.cover_path == "library/a/old.jpg" && list_terms(mut db, "tag")?.len() == 1
+        after.release_date = "mañana"
+        assert (try save_game_form(mut db, before, after, [])) is .Err(.InvalidArgument { .. })
+    }
+}
+
+@tag("db_native")
+test "removing a game leaves nothing behind but its files, and never touches another" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_editor(mut db)?
+        rebuild_fts(mut db)?
+        let before = load_game_form(mut db, 1)?
+        let after = before.clone()
+        after.version = "2"
+        save_game_form(mut db, before, after, [])?
+        remove_game(mut db, 1)?
+        for sql in ["SELECT 1 FROM games WHERE id=1", "SELECT 1 FROM media", "SELECT 1 FROM game_terms", "SELECT 1 FROM settings WHERE key LIKE 'game/%'"] {
+            assert db_query(mut db, sql, "left")?.rows.is_empty()
+        }
+        assert get_game(mut db, 2)?.name == "Otra" && (try remove_game(mut db, 1)) is .Err(.NotFound { .. })
+    }
+}

@@ -1,0 +1,304 @@
+namespace playcaddy.gui
+
+/// What a theme change writes. Nothing here runs code: they are TOML files of plain values.
+priv struct ThemeFiles {
+    /// Overrides over PlayCaddy's own theme: what the app reads at start and watches.
+    active: str,
+    /// The same, kept apart, when the theme in use is PlayCaddy's own.
+    own: Option<str> = .None,
+    /// One of his themes: its id and its whole document.
+    document: Option<(str, str)> = .None,
+    /// The theme in use, when it has changed.
+    current: Option<str> = .None,
+    told: str = "",
+}
+
+priv const COVER_SIZE: str = "tokens.cover.reference_width"
+priv const BUILT_IN: str = "customnovax"
+
+priv fn current_theme(live: Live) -> str {
+    let id = live.settings.saved().desktop_theme_id
+    if live.drawer.themes.find_index({ d => d.meta.id == id }).is_some() { id.clone() } else { BUILT_IN.clone() }
+}
+
+priv fn theme_name(live: Live, id: str) -> str {
+    for doc in live.drawer.themes {
+        if doc.meta.id == id { return doc.meta.name.clone() }
+    }
+    live.base.meta.name.clone()
+}
+
+/// What a whole theme changes over PlayCaddy's own.
+priv fn theme_difference(base: playcaddy.theme_engine.ThemeDocument, doc: playcaddy.theme_engine.ThemeDocument) -> playcaddy.theme_engine.TokenSet {
+    let out = playcaddy.theme_engine.TokenSet.new()
+    for spec in playcaddy.theme_engine.token_specs() {
+        let wanted = doc.tokens.get(spec.path) ?? spec.default.clone()
+        if wanted != (base.tokens.get(spec.path) ?? spec.default.clone()) { out.put(spec.path, move wanted) }
+    }
+    out
+}
+
+priv fn studio_view(mut live: Live) {
+    let id = current_theme(live)
+    let themes: Vec<(str, str)> = [(BUILT_IN.clone(), live.base.meta.name.clone())]
+    for doc in live.drawer.themes { themes.push((doc.meta.id.clone(), doc.meta.name.clone())) }
+    let name = theme_name(live, id)
+    let old = live.state.chrome.drawer.studio
+    let issues = [playcaddy.renderer.ContrastIssue { text: problem.0.clone(), path: problem.1.clone() } for problem in contrast_problems(live.editor.current().palette)]
+    live.state.chrome.drawer.studio = playcaddy.renderer.StudioView {
+        rename: if old.current == id { old.rename.clone() } else { name.clone() }, path: old.path.clone(), typed: old.typed.clone(), themes, name, current: id,
+        can_undo: live.editor.can_undo(), can_redo: live.editor.can_redo(), changed: live.editor.is_dirty(), issues,
+    }
+}
+
+/// Colours that make something hard to read, one line per colour to correct.
+priv fn contrast_problems(palette: playcaddy.theme_engine.Palette) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for check in playcaddy.theme_editor.evaluate_palette_contrast(palette) {
+        let ring = check.label.starts_with("Focus")
+        if check.passes_aa || (ring && check.ratio >= 3.0) { continue }
+        let (text, path) = if check.label.starts_with("Text") { ("El texto se lee mal sobre el fondo o los paneles.", "tokens.colors.text") }
+            else if check.label.starts_with("Muted") { ("El texto secundario casi no se distingue de los paneles.", "tokens.colors.text_muted") }
+            else if check.label.starts_with("Accent Text") { ("Las letras de los botones se leen mal sobre el acento.", "tokens.colors.accent_text") }
+            else if ring { ("El marco que señala dónde estás casi no se ve.", "tokens.colors.focus") }
+            else { ("El acento se confunde con el fondo.", "tokens.colors.accent") }
+        if out.find_index({ o => o.1 == path }).is_none() { out.push((text.clone(), path.clone())) }
+    }
+    out
+}
+
+/// The nearest colour to his that reads well: his own, moved towards white or black no more than needed.
+priv fn readable_ink(palette: playcaddy.theme_engine.Palette, path: str) -> playcaddy.theme_engine.Ink {
+    let from = match path {
+        "tokens.colors.text" => palette.text, "tokens.colors.text_muted" => palette.text_muted, "tokens.colors.accent_text" => palette.accent_text,
+        "tokens.colors.focus" => palette.focus, _ => palette.accent,
+    }
+    for step in 1u64..33 {
+        for end in [255u64, 0u64] {
+            let mixed = playcaddy.theme_engine.Ink { r: toward(from.r, end, step), g: toward(from.g, end, step), b: toward(from.b, end, step), a: 255u8 }
+            let next = palette
+            match path {
+                "tokens.colors.text" => { next.text = mixed },
+                "tokens.colors.text_muted" => { next.text_muted = mixed },
+                "tokens.colors.accent_text" => { next.accent_text = mixed },
+                "tokens.colors.focus" => { next.focus = mixed },
+                _ => { next.accent = mixed },
+            }
+            if contrast_problems(next).find_index({ p => p.1 == path }).is_none() { return mixed }
+        }
+    }
+    from
+}
+
+priv fn toward(from: u8, end: u64, step: u64) -> u8 { ((from.to_u64() * (32 - step) + end * step) / 32).to_u8() }
+
+priv fn studio_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u64) {
+    match msg {
+        .Token(path, value) => {
+            let v = value.to_f64()
+            let entries: Vec<playcaddy.theme_engine.TokenEntry> = if path == "radius" {
+                // One slider for the whole family, so that buttons, covers and panels stay in proportion.
+                [playcaddy.theme_engine.TokenEntry { path: "tokens.radii.panel", value: .Number(v) }, playcaddy.theme_engine.TokenEntry { path: "tokens.radii.cover", value: .Number(std.f64.round(v * 0.83)) },
+                    playcaddy.theme_engine.TokenEntry { path: "tokens.radii.control", value: .Number(std.f64.round(v / 3.0)) }]
+            } else { [playcaddy.theme_engine.TokenEntry { path: path.clone(), value: .Number(if path == "tokens.backdrop.darken" { v / 100.0 } else { v }) }] }
+            if (try live.editor.set_together(entries, path)).is_ok() {
+                if path == COVER_SIZE { cover_size_follow(mut live) }
+                studio_changed(mut live, now)
+            }
+        },
+        .Ink(path, text) => {
+            let hex = "#${text.replace("#", "").trim()}"
+            live.state.chrome.drawer.studio.typed.retain { t => t.0 != path }
+            if hex.len() == 7 && (try live.editor.set_color_hex(path, hex)).is_ok() { studio_changed(mut live, now) }
+            else { live.state.chrome.drawer.studio.typed.push((path.clone(), text.clone())) }
+        },
+        .Preset(i) if i < 3 => {
+            let (_, ground, panel, raised, line) = playcaddy.renderer.SURFACES[i]
+            let entries: Vec<playcaddy.theme_engine.TokenEntry> = []
+            for (name, ink) in [("background", ground), ("surface", panel), ("surface_raised", raised), ("border", line)] {
+                entries.push(playcaddy.theme_engine.TokenEntry { path: "tokens.colors.$name", value: .Color(playcaddy.theme_engine.Ink.from_packed(ink)) })
+            }
+            live.state.chrome.drawer.studio.typed.clear()
+            if (try live.editor.set_together(entries, "")).is_ok() { studio_changed(mut live, now) }
+        },
+        .Face(i) => {
+            if i < playcaddy.renderer.FACES.len() && (try live.editor.set_text("tokens.fonts.body", playcaddy.renderer.FACES[i])).is_ok() { studio_changed(mut live, now) }
+        },
+        .Fix(i) => {
+            let problems = contrast_problems(live.editor.current().palette)
+            if i >= problems.len() { return }
+            let path = problems[i].1.clone()
+            let ink = readable_ink(live.editor.current().palette, path)
+            if (try live.editor.set_color_ink(path, ink)).is_ok() { studio_changed(mut live, now) }
+        },
+        .Undo => {
+            live.state.chrome.drawer.studio.typed.clear()
+            if live.editor.undo() {
+                cover_size_follow(mut live)
+                studio_changed(mut live, now)
+            }
+        },
+        .Redo => {
+            if live.editor.redo() {
+                cover_size_follow(mut live)
+                studio_changed(mut live, now)
+            }
+        },
+        .ThemeBack => {
+            live.state.chrome.drawer.studio.typed.clear()
+            live.editor.reset_all_to_theme()
+            live.state.chrome.posters.size = playcaddy.renderer.PostersView {}.size
+            studio_changed(mut live, now)
+        },
+        .ThemeName(text) => { live.state.chrome.drawer.studio.rename = text.clone() },
+        .ThemePath(text) => { live.state.chrome.drawer.studio.path = text.clone() },
+        .ThemeUse(id) => theme_use(mut live, id),
+        .ThemeCopy => theme_add(mut live, "${theme_name(live, current_theme(live))} copia", "Tema duplicado. Los cambios que hagas ahora son suyos."),
+        .ThemeRename => {
+            let id = current_theme(live)
+            let name = live.state.chrome.drawer.studio.rename.trim().clone()
+            if id == BUILT_IN || name.is_empty() || name.len() > 128 { return }
+            for doc in mut live.drawer.themes { if doc.meta.id == id { doc.meta.name = name.clone() } }
+            theme_write(mut live, .None, "Nombre cambiado.")
+        },
+        .ThemeExport => {
+            let id = current_theme(live)
+            let name = theme_name(live, id)
+            let slug = theme_slug(name)
+            if theme_text(live, slug, name) is .Some(text) { drawer_ask(mut live, .Export { name: slug, text }) }
+        },
+        .ThemeImport => {
+            let path = live.state.chrome.drawer.studio.path.replace("\"", "").trim().clone()
+            if !path.is_empty() { drawer_ask(mut live, .Import(path)) }
+        },
+        _ => {},
+    }
+}
+
+/// A theme that says how large the covers are moves the library's own slider too.
+priv fn cover_size_follow(mut live: Live) {
+    if live.editor.overrides().get(COVER_SIZE) is .Some(.Number(n)) {
+        live.state.chrome.posters.size = std.num.clamp(std.f64.round(n).to_u64(), playcaddy.renderer.SIZE_MIN, playcaddy.renderer.SIZE_MAX)
+    }
+}
+
+/// The app follows at once; the files wait until his hand rests.
+priv fn studio_changed(mut live: Live, now: u64) {
+    set_profile(mut live, .Desktop)
+    live.drawer.theme_at = .Some(now)
+}
+
+priv fn theme_save(mut live: Live) {
+    live.drawer.theme_at = .None
+    live.editor.end_slider_drag()
+    theme_write(mut live, .None, "")
+}
+
+priv fn theme_text(live: Live, id: str, name: str) -> Option<str> { (try live.editor.export_full_theme_toml(id, name, "PlayCaddy")).ok() }
+
+priv fn theme_write(mut live: Live, current: Option<str>, told: str) {
+    if live.offscreen { return }
+    live.drawer.theme_at = .None
+    let active = live.editor.export_overrides_toml()
+    let echo = (try playcaddy.theme_engine.parse_overrides(active)).ok()
+    if echo is .Some(doc) {
+        if live.drawer.echoes.len() >= 32 { live.drawer.echoes = live.drawer.echoes.slice(1, 32) }
+        live.drawer.echoes.push(doc.tokens.clone())
+    }
+    let id = current_theme(live)
+    let files = ThemeFiles { active: active.clone(), current: current.clone(), told: told.clone() }
+    if id == BUILT_IN {
+        live.drawer.own_tokens = live.editor.overrides().to_owned()
+        files.own = .Some(active)
+    } else if theme_text(live, id, theme_name(live, id)) is .Some(text) {
+        if (try playcaddy.theme_engine.parse_theme(text)).ok() is .Some(doc) {
+            for held in mut live.drawer.themes { if held.meta.id == id { held = doc.clone() } }
+        }
+        files.document = .Some((id, text))
+    }
+    drawer_ask(mut live, .Theme(files))
+}
+
+/// True when these overrides are this window's own, read back from disk.
+priv fn theme_echo(mut live: Live, tokens: playcaddy.theme_engine.TokenSet) -> bool {
+    if live.drawer.echoes.find_index({ e => e == tokens }) is .Some(i) {
+        live.drawer.echoes = live.drawer.echoes.slice(i + 1, live.drawer.echoes.len())
+        return true
+    }
+    live.editor.overrides() == tokens
+}
+
+priv fn set_current_theme(mut live: Live, id: str) {
+    let next = live.settings.saved().to_owned()
+    next.desktop_theme_id = id.clone()
+    if (try live.settings.update_draft(move next)).is_ok() { let _ = try live.settings.apply() }
+}
+
+priv fn theme_load(mut live: Live, tokens: playcaddy.theme_engine.TokenSet) {
+    live.state.chrome.drawer.studio.typed.clear()
+    live.editor = playcaddy.theme_editor.VisualThemeEditor.new(live.base, tokens, live.settings.saved().display_constraints())
+    cover_size_follow(mut live)
+    set_profile(mut live, .Desktop)
+}
+
+priv fn theme_use(mut live: Live, id: str) {
+    if id == current_theme(live) { return }
+    // What he just moved belongs to the theme he is leaving.
+    if live.drawer.theme_at.is_some() { theme_save(mut live) }
+    if current_theme(live) == BUILT_IN { live.drawer.own_tokens = live.editor.overrides().to_owned() }
+    let tokens = live.drawer.own_tokens.clone()
+    for doc in live.drawer.themes { if doc.meta.id == id { tokens = theme_difference(live.base, doc) } }
+    set_current_theme(mut live, id)
+    theme_load(mut live, tokens)
+    theme_write(mut live, .Some(id.clone()), "")
+}
+
+/// Keeps the look on screen as a new theme of his, and moves to it.
+priv fn theme_add(mut live: Live, name: str, told: str) {
+    if live.drawer.theme_at.is_some() { theme_save(mut live) }
+    if current_theme(live) == BUILT_IN { live.drawer.own_tokens = live.editor.overrides().to_owned() }
+    let id = theme_free_id(live, name)
+    let .Some(text) = theme_text(live, id, name) else { return }
+    let .Some(doc) = (try playcaddy.theme_engine.parse_theme(text)).ok() else { return }
+    live.drawer.themes.push(doc.clone())
+    set_current_theme(mut live, id)
+    theme_write(mut live, .Some(id.clone()), told)
+    drawer_note(mut live, told, false)
+}
+
+priv fn theme_arrived(mut live: Live, doc: playcaddy.theme_engine.ThemeDocument) {
+    if live.drawer.theme_at.is_some() { theme_save(mut live) }
+    if current_theme(live) == BUILT_IN { live.drawer.own_tokens = live.editor.overrides().to_owned() }
+    theme_load(mut live, theme_difference(live.base, doc))
+    // From here it is a copy of his, whatever file it came from.
+    let id = theme_free_id(live, doc.meta.name)
+    live.drawer.themes.push(playcaddy.theme_engine.ThemeDocument { meta: playcaddy.theme_engine.ThemeMeta { id: id.clone(), ..doc.meta.clone() }, tokens: doc.tokens.clone() })
+    set_current_theme(mut live, id)
+    live.state.chrome.drawer.studio.path = ""
+    theme_write(mut live, .Some(id.clone()), "")
+    drawer_note(mut live, "Ya tienes ${doc.meta.name} y lo estás usando.", false)
+}
+
+/// Lower case letters, digits and single dashes, as theme ids must be.
+priv fn theme_slug(name: str) -> str {
+    let out = ""
+    for ch in playcaddy.settings.folded(name).chars() {
+        if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') { out.push_char(ch) }
+        else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    if out.len() > 48 { out = out[..48].clone() }
+    while out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    if out.is_empty() { "tema" } else { out }
+}
+
+priv fn theme_taken(live: Live, id: str) -> bool {
+    id == BUILT_IN || id == "aniki-remake" || live.drawer.themes.find_index({ d => d.meta.id == id }).is_some()
+}
+
+priv fn theme_free_id(live: Live, name: str) -> str {
+    let slug = theme_slug(name)
+    if !theme_taken(live, slug) { return slug }
+    let n: u64 = 2
+    while theme_taken(live, "$slug-$n") { n += 1 }
+    "$slug-$n"
+}

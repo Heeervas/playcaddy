@@ -19,8 +19,6 @@ priv struct Live {
     fetching: bool = false,
     pointer_x: f32 = 0.0,
     scroll_details: f32 = 0.0,
-    undo: Vec<playcaddy.theme_editor.AccessibilityInput> = [],
-    redo: Vec<playcaddy.theme_editor.AccessibilityInput> = [],
     last_click: Option<(i64, u64)> = .None,
     pad: playcaddy.navigation.GamepadMapper = playcaddy.navigation.GamepadMapper.new(),
     wait_neutral: bool = true,
@@ -31,9 +29,13 @@ priv struct Live {
     quit: bool = false,
     resume: bool = false,
     audio: AudioHooks = AudioHooks {},
-    cursor: u64 = 0,
+    drawer: DrawerState = DrawerState {},
     message: str = "",
     pending: Vec<Work> = [],
+    hub: HubStore = HubStore {},
+    /// Fullscreen: when to ask for the time again, and when the previous art may go.
+    clock_due: u64 = 0,
+    past_until: u64 = 0,
     facets: FacetsPanel = FacetsPanel {},
     facets_seen: u64 = 0,
 }
@@ -78,7 +80,7 @@ priv fn bootstrap(move state: playcaddy.renderer.RendererState, locale: playcadd
             favorite_add: catalog.lookup("desktop.favorite", locale), favorite_remove: catalog.lookup("desktop.unfavorite", locale),
             quit: catalog.lookup("fullscreen.exit", locale), library: catalog.lookup("fullscreen.library", locale),
             mute_audio: "Silenciar", unmute_audio: "Activar sonido", activity_drawer: "Actividad",
-            ost_toggle: "Música de fondo", sfx_toggle: "Efectos de sonido", achievements: "Logros", resume_running: "En ejecución",
+            settings: "Ajustes", achievements: "Logros", resume_running: "En ejecución",
         })
     let live = Live { state, desktop, full, editor, base, console, rows, catalog: catalog.clone(),
         console_tokens: playcaddy.theme_engine.TokenSet.new(), settings: playcaddy.settings.SettingsState.new(defaults, [], .None) }
@@ -116,6 +118,7 @@ priv fn navigate(mut live: Live, mode: playcaddy.model.ThemeMode, target: Option
     live.state.microtrailer.reset_target()
     live.state.hovered_game_id = .None
     live.desktop.overlay = .None
+    live.state.chrome.aura.layer = .None
     live.desktop.toolbar.search_focused = false
     live.audio = AudioHooks {}
     set_profile(mut live, mode)
@@ -182,6 +185,8 @@ priv fn project(mut live: Live) {
     if fullscreen(live) { live.state.nav.activity_open = live.full.activity.is_open() }
     live.state.contributions.retain { c => c.slot != "activity.entries" }
     if live.state.nav.activity_open { live.state.contributions.append_cloned(live.activity) }
+    drawer_sync(mut live)
+    aura_sync(mut live)
     live.state.frame.mark_dirty()
 }
 
@@ -201,11 +206,32 @@ priv fn update_row(mut live: Live, raw: playcaddy.model.GameSummary) {
     project(mut live)
 }
 
+/// The set of games or their order changed: a removal, a rename, or which copies are shown.
+priv fn replace_library(mut live: Live, rows: Vec<playcaddy.model.GameSummary>) {
+    let games: Vec<playcaddy.desktop.DesktopGame> = []
+    let strip: Vec<playcaddy.fullscreen.FullscreenGame> = []
+    live.rows.clear()
+    for raw in rows {
+        let row = raw.clone()
+        playcaddy.renderer.clean_summary(mut row)
+        games.push(desktop_game(row))
+        strip.push(console_game(row, live.state))
+        live.rows.insert(row.id, row)
+    }
+    live.desktop.set_library(playcaddy.desktop.DesktopLibrary.new(move games, [], [recent_preset()]))
+    live.full.set_library(playcaddy.fullscreen.FullscreenLibrary.new(move strip))
+    live.state.nav.item_ids.clear()
+    live.requested = .None
+    count_presets(mut live)
+    project(mut live)
+}
+
 priv fn playing_changed(mut live: Live, id: Option<i64>, now: u64) {
     live.desktop.playing_game_id = id
     live.full.set_playing_game(id, now)
     live.state.playing_game_id = id
-    if id.is_some() { live.state.microtrailer.reset_target() }
+    if id.is_some() && fullscreen(live) && live.focused && live.state.chrome.aura.prefs.minimize { live.resume = true }
+    if id.is_some() { live.state.microtrailer.reset_target() } else { hub_session_ended(mut live) }
     live.state.frame.mark_dirty()
 }
 
@@ -217,13 +243,15 @@ priv fn desktop_intent(mut live: Live, intent: playcaddy.desktop.DesktopIntent) 
         },
         .LaunchGame(id) => live.pending.push(.Link(.LaunchGame("$id"))),
         .ToggleFavorite(id) => live.pending.push(.Link(.ToggleFavorite("$id"))),
-        .OpenThemeEditor | .OpenSettings => { live.cursor = 0 },
+        .OpenThemeEditor | .OpenSettings => {}, // The drawer follows the shell's overlay.
         .FilterChanged(_) => {}, // The shell already queried its in-memory snapshot.
         .InvokePluginAction { plugin_id, action_id, game_id } => {
             live.pending.push(.Invoke { plugin: plugin_id.clone(), action: action_id.clone(), game: .Some(game_id) })
         },
         .InstallGame(id) => install(mut live, id),
-        .StopGame(_) | .AdjustPlaytime { .. } | .CancelJob(_) | .RetryJob(_) => {
+        .CancelJob(id) => drawer_ask(mut live, .Job(id, false)),
+        .RetryJob(id) => drawer_ask(mut live, .Job(id, true)),
+        .StopGame(_) | .AdjustPlaytime { .. } => {
             live.message = "Action unavailable in this host"
         },
     }
@@ -267,7 +295,12 @@ priv fn fullscreen_intent(mut live: Live, intent: playcaddy.fullscreen.Fullscree
             live.pending.push(.Invoke { plugin: plugin_id.clone(), action: action_id.clone(), game: .Some(game_id) })
         },
         .InstallGame(id) => install(mut live, id),
-        .CancelJob(_) | .RetryJob(_) => { live.message = "Action unavailable in this host" },
+        .OpenSettings => {
+            open_layer(mut live, .Settings)
+            aura_sync(mut live)
+        },
+        .CancelJob(id) => drawer_ask(mut live, .Job(id, false)),
+        .RetryJob(id) => drawer_ask(mut live, .Job(id, true)),
     }
 }
 

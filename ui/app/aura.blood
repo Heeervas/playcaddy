@@ -1,25 +1,515 @@
 namespace playcaddy.gui
 
-/// What this screen asks the background service for, and what comes back.
-priv enum AuraAsk { Open }
+priv enum AuraAsk { Clock, Home }
 
-priv struct AuraData {}
+priv enum AuraData { Clock(str), Home(playcaddy.renderer.AuraHome) }
 
-priv fn aura_message(mut live: Live, msg: playcaddy.renderer.AuraMsg, now: u64) {
-    match msg {
-        .Menu(i) => live.state.chrome.aura.menu = i,
+priv const RS_CLICK: u64 = 128
+/// Sort orders the library snapshot carries data for; the shell knows three more.
+priv fn blind_sort(live: Live) -> bool { live.full.filter.sort_by is .Added | .ReleaseDate | .CriticScore }
+
+// Input: controller, keyboard and pointer all end in `aura_press`
+
+/// True when the screen used the key.
+priv fn aura_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool {
+    live.state.chrome.aura.pad = false
+    // The first row of the filters is a text field.
+    if live.full.screen == .FilterDrawer && live.full.filter_drawer_model().selected_row_index == 0 && key is .Char(_) | .Space { return false }
+    let button: playcaddy.renderer.AuraButton = match key {
+        .Up => .Up, .Down => .Down, .Left => .Left, .Right => .Right, .Enter | .Space => .A, .Escape => .B,
+        .Char('x') | .Char('X') => .X, .Char('y') | .Char('Y') => .Y, .Char('r') | .Char('R') => .Rs,
+        .Char('m') | .Char('M') => .Menu, .Char('q') | .Char('Q') => .Lb, .Char('e') | .Char('E') => .Rb,
+        _ => return false,
+    }
+    if aura_use(mut live, button, now) { return true }
+    // The arrows keep the shell's own guard against keys held since before a pause.
+    if repeat_key(key).is_some() { return false }
+    live.full.dispatch_action(shell_action(button), now)
+    true
+}
+
+priv fn aura_pad(mut live: Live, actions: Vec<playcaddy.navigation.NavigationAction>, bits: u64, now: u64) {
+    let filters = bits & RS_CLICK != 0 && live.state.chrome.aura.held & RS_CLICK == 0
+    live.state.chrome.aura.held = bits
+    if !actions.is_empty() || filters { live.state.chrome.aura.pad = true }
+    if filters { aura_press(mut live, .Rs, now) }
+    for action in actions {
+        let button: Option<playcaddy.renderer.AuraButton> = match action {
+            .Move(dir) => .Some(match dir { .Up => .Up, .Down => .Down, .Left => .Left, .Right => .Right }),
+            .Activate => .Some(.A), .Back => .Some(.B), .ContextMenu => .Some(.X), .ToggleFavorite => .Some(.Y),
+            .ShoulderPrev => .Some(.Lb), .ShoulderNext => .Some(.Rb), .ToggleDetails | .Guide => .Some(.Menu), _ => .None,
+        }
+        if button is .Some(b) { aura_press(mut live, b, now) }
+        else {
+            live.full.dispatch_action(action, now)
+            project(mut live)
+        }
     }
 }
 
-/// True when the screen used the key.
-priv fn aura_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool { false }
+priv fn aura_press(mut live: Live, button: playcaddy.renderer.AuraButton, now: u64) {
+    if !aura_use(mut live, button, now) { live.full.dispatch_action(shell_action(button), now) }
+    project(mut live)
+}
+
+priv fn shell_action(button: playcaddy.renderer.AuraButton) -> playcaddy.navigation.NavigationAction {
+    match button {
+        .Up => .Move(.Up), .Down => .Move(.Down), .Left => .Move(.Left), .Right => .Move(.Right), .A => .Activate, .B => .Back,
+        .X => .ContextMenu, .Lb => .ShoulderPrev, .Rb => .ShoulderNext, .Menu => .ToggleDetails, .Y | .Rs => .None,
+    }
+}
+
+/// What a button does beyond the shell's own rules; false leaves it to the shell.
+priv fn aura_use(mut live: Live, button: playcaddy.renderer.AuraButton, now: u64) -> bool {
+    if live.full.activity.is_open() { return false }
+    let screen = live.full.screen
+    if !live.full.accepts_input() {
+        // A running game owns the input. Only going back to it is left.
+        if button != .A || screen != .LibraryStrip { return false }
+        if live.full.nav.selected_id is .Some(id) { primary(mut live, id) }
+        return true
+    }
+    match live.state.chrome.aura.layer {
+        .None => {},
+        .Presets => {
+            use_presets(mut live, button)
+            return true
+        },
+        .Options => {
+            use_options(mut live, button, now)
+            return true
+        },
+        .Settings => {
+            use_settings(mut live, button)
+            return true
+        },
+    }
+    let reading = screen == .GameDetail && live.full.game_detail_model() is .Some(model) && model.achievements_expanded
+    match button {
+        .Up | .Down if reading => { live.scroll_details += if button == .Up { -260.0 } else { 260.0 } * playcaddy.renderer.aura_unit(live.state.last_viewport) },
+        // Home and the library lead to each other; everything else closes.
+        .B if !reading && screen == .HomeHub && live.full.home_hub_model().focus_on_hero => live.full.open_library_strip(now),
+        .B | .Menu => return false,
+        _ if reading => {},
+        .Down if screen == .LibraryStrip => {
+            live.state.chrome.aura.cursor = live.state.chrome.aura.preset ?? 0
+            live.state.chrome.aura.layer = .Presets
+        },
+        .A | .X if screen == .LibraryStrip => { if live.full.nav.selected_id is .Some(id) { live.full.open_game_detail(id, now) } },
+        .Y if screen is .LibraryStrip | .HomeHub | .GameDetail => {
+            if live.full.focused_game_id().is_some() { open_layer(mut live, .Options) }
+        },
+        .Rs if screen == .FilterDrawer => live.full.dispatch_action(.Back, now),
+        .Rs if screen is .LibraryStrip | .HomeHub => {
+            live.full.open_library_strip(now)
+            live.full.open_filter_drawer()
+        },
+        .A | .Left | .Right if screen == .FilterDrawer => {
+            live.full.dispatch_action(shell_action(button), now)
+            while blind_sort(live) { live.full.dispatch_action(shell_action(button), now) }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn open_layer(mut live: Live, layer: playcaddy.renderer.AuraLayer) {
+    live.state.chrome.aura.layer = layer
+    live.state.chrome.aura.cursor = 0
+    live.state.chrome.aura.tab = 0
+}
+
+priv fn use_presets(mut live: Live, button: playcaddy.renderer.AuraButton) {
+    // "Ocultos" closes the list and has no place in the living room.
+    let count = live.state.chrome.presets.len() - (if live.state.chrome.presets.any({ p => p.label == "Ocultos" }) { 1 } else { 0 })
+    let at = live.state.chrome.aura.cursor
+    match button {
+        .Left | .Lb => { live.state.chrome.aura.cursor = at.saturating_sub(1) },
+        .Right | .Rb => { live.state.chrome.aura.cursor = std.num.min(at + 1, count - 1) },
+        .A => {
+            live.state.chrome.aura.layer = .None
+            live.full.apply_filter(preset_filter(live, at))
+        },
+        .Up | .B | .Down => { live.state.chrome.aura.layer = .None },
+        _ => {},
+    }
+}
+
+priv fn preset_filter(live: Live, i: u64) -> playcaddy.fullscreen.FullscreenFilter {
+    let filter = playcaddy.fullscreen.FullscreenFilter { installed_only: i == 1, favorites_only: i == 2, played_only: i == 3 }
+    if i > 3 && live.state.chrome.presets.get_view(i) is .Some(preset) { filter.source_plugin = preset.label.clone() }
+    filter
+}
+
+@derive(Copy, Eq)
+priv enum AuraChoice { Primary, Favorite, Detail, Awards }
+
+priv fn option_rows(live: Live, game: playcaddy.model.GameSummary) -> Vec<(AuraChoice, playcaddy.renderer.AuraRow)> {
+    let rows: Vec<(AuraChoice, playcaddy.renderer.AuraRow)> = []
+    if live.state.main_action(game) is .Some((label, icon)) { rows.push((.Primary, playcaddy.renderer.AuraRow { icon, label })) }
+    rows.push((.Favorite, if game.is_favorite { playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_STAR_FILLED, label: "Quitar de favoritos" } } else { playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_STAR, label: "Añadir a favoritos" } }))
+    if live.full.screen != .GameDetail { rows.push((.Detail, playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_DETAILS, label: "Ver detalles" })) }
+    if !live.state.metadata.awards.is_empty() { rows.push((.Awards, playcaddy.renderer.AuraRow { icon: playcaddy.renderer.SYMBOL_CUP, label: "Ver logros" })) }
+    rows
+}
+
+priv fn use_options(mut live: Live, button: playcaddy.renderer.AuraButton, now: u64) {
+    let .Some(id) = live.full.focused_game_id() else {
+        live.state.chrome.aura.layer = .None
+        return
+    }
+    let rows: Vec<(AuraChoice, playcaddy.renderer.AuraRow)> = if live.rows.get_view(id) is .Some(game) { option_rows(live, game) } else { [] }
+    let at = live.state.chrome.aura.cursor
+    match button {
+        .Up | .Down if !rows.is_empty() => { live.state.chrome.aura.cursor = (at + (if button == .Up { rows.len() - 1 } else { 1 })) % rows.len() },
+        .B | .Y => { live.state.chrome.aura.layer = .None },
+        .A if at < rows.len() => {
+            live.state.chrome.aura.layer = .None
+            match rows[at].0 {
+                .Primary => live.full.activate_game_primary(id),
+                .Favorite => live.full.dispatch_action(.ToggleFavorite, now),
+                .Detail => live.full.open_game_detail(id, now),
+                .Awards => open_awards(mut live, id, now),
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn open_awards(mut live: Live, id: i64, now: u64) {
+    if live.full.screen != .GameDetail { live.full.open_game_detail(id, now) }
+    live.full.toggle_achievements()
+}
+
+// Settings: the theme tokens and the app settings are the only copies
+
+@derive(Copy, Eq)
+priv enum AuraSetting { Sfx, Volume, MoveSound, PickSound, Motion, Contrast, Text, Covers, Facts, Place, Clock, Home, Minimize, Pointer }
+
+priv fn setting_rows(live: Live, tab: u64) -> Vec<(AuraSetting, playcaddy.renderer.AuraRow)> {
+    let m = live.full.theme.media
+    let s = live.settings.saved()
+    let own = live.state.chrome.aura.prefs
+    match tab {
+        0 => [(.Sfx, playcaddy.renderer.AuraRow { label: "Efectos de sonido", value: .Flag(m.sfx) }),
+            (.Volume, playcaddy.renderer.AuraRow { label: "Volumen", value: .Share(m.sfx_volume) }),
+            (.MoveSound, playcaddy.renderer.AuraRow { label: "Sonido al moverte", value: .Flag(m.sfx_navigation) }),
+            (.PickSound, playcaddy.renderer.AuraRow { label: "Sonido al elegir", value: .Flag(m.sfx_activation) })],
+        1 => [(.Motion, playcaddy.renderer.AuraRow { label: "Animaciones", value: .Flag(!s.reduced_motion) }),
+            (.Contrast, playcaddy.renderer.AuraRow { label: "Alto contraste", value: .Flag(s.high_contrast) }),
+            (.Text, playcaddy.renderer.AuraRow { label: "Tamaño del texto", value: .Share(s.font_scale.to_f32()) })],
+        2 => [(.Covers, playcaddy.renderer.AuraRow { label: "Carátulas", value: .Word(if own.covers < 0.95 { "Pequeñas" } else if own.covers > 1.05 { "Grandes" } else { "Normales" }) }),
+            (.Facts, playcaddy.renderer.AuraRow { label: "Datos del juego a la izquierda", value: .Flag(own.facts) }),
+            (.Place, playcaddy.renderer.AuraRow { label: "Nombre y posición en la lista", value: .Flag(own.place) })],
+        _ => [(.Clock, playcaddy.renderer.AuraRow { label: "Mostrar el reloj", value: .Flag(own.clock) }),
+            (.Home, playcaddy.renderer.AuraRow { label: "Pantalla de inicio", value: .Flag(live.full.theme.layout.home_hub) }),
+            (.Minimize, playcaddy.renderer.AuraRow { label: "Minimizar al empezar un juego", value: .Flag(own.minimize) }),
+            (.Pointer, playcaddy.renderer.AuraRow { label: "Ocultar el puntero con el mando", value: .Flag(own.hide_pointer) })],
+    }
+}
+
+priv fn use_settings(mut live: Live, button: playcaddy.renderer.AuraButton) {
+    let view = live.state.chrome.aura
+    let count = setting_rows(live, view.tab).len()
+    match button {
+        .Up | .Down => { live.state.chrome.aura.cursor = (view.cursor + (if button == .Up { count - 1 } else { 1 })) % count },
+        .Lb | .Rb => {
+            live.state.chrome.aura.tab = (view.tab + (if button == .Lb { 3 } else { 1 })) % 4
+            live.state.chrome.aura.cursor = 0
+        },
+        .B | .Menu => { live.state.chrome.aura.layer = .None },
+        .Left | .Right | .A => {
+            let applied: Option<()> = try adjust_aura(mut live, setting_rows(live, view.tab)[view.cursor].clone(), if button == .Left { -1.0 } else { 1.0 })
+            if applied.is_none() { live.message = "Ajuste no válido" }
+        },
+        _ => {},
+    }
+}
+
+priv fn adjust_aura(mut live: Live, move row: (AuraSetting, playcaddy.renderer.AuraRow), way: f32) fails { playcaddy.settings.SettingsError } {
+    let own = live.state.chrome.aura.prefs
+    match row.0 {
+        .Covers => { own.covers = if way > 0.0 { if own.covers > 1.05 { 0.86 } else if own.covers < 0.95 { 1.0 } else { 1.12 } } else if own.covers > 1.05 { 1.0 } else { 0.86 } },
+        .Facts => { own.facts = !own.facts },
+        .Place => { own.place = !own.place },
+        .Clock => { own.clock = !own.clock },
+        .Minimize => { own.minimize = !own.minimize },
+        .Pointer => { own.hide_pointer = !own.hide_pointer },
+        .Motion | .Contrast | .Text => {
+            let next = live.settings.saved().to_owned()
+            match row.0 {
+                .Motion => { next.reduced_motion = !next.reduced_motion },
+                .Contrast => { next.high_contrast = !next.high_contrast },
+                _ => { next.font_scale = std.f64.max(0.8, std.f64.min(1.4, next.font_scale + way.to_f64() * 0.1)) },
+            }
+            let access = playcaddy.theme_editor.AccessibilityInput { reduced_motion: next.reduced_motion, high_contrast: next.high_contrast, font_scale: next.font_scale }
+            live.settings.update_draft(move next)?
+            let _ = live.settings.apply()?
+            live.editor.set_accessibility(access)
+        },
+        .Sfx | .Volume | .MoveSound | .PickSound | .Home => {
+            let path = match row.0 { .Sfx => "media.sfx.enabled", .Volume => "media.sfx.volume", .MoveSound => "media.sfx.navigation", .PickSound => "media.sfx.activation", _ => "layout.home.home_hub" }
+            live.console_tokens.put(path, match row.1.value {
+                .Flag(on) => .Flag(!on),
+                .Share(n) => .Number(playcaddy.renderer.stepped(n + way * 0.1, 0.0, 1.0, 0.1).to_f64()),
+                _ => return,
+            })
+        },
+    }
+    live.state.chrome.aura.prefs = own
+    set_profile(mut live, .Fullscreen)
+}
+
+// Pointer
+
+priv fn aura_message(mut live: Live, msg: playcaddy.renderer.AuraMsg, now: u64) {
+    if !live.full.accepts_input() { return }
+    let layer = live.state.chrome.aura.layer
+    match msg {
+        .Press(button) => aura_press(mut live, button, now),
+        .Row(i) | .Step(i, _) if layer is .Options | .Settings => {
+            live.state.chrome.aura.cursor = i
+            aura_press(mut live, if msg is .Step(_, false) { .Left } else { .A }, now)
+        },
+        .Row(i) | .Step(i, _) | .Action(i) if live.full.screen is .QuickMenu | .FilterDrawer | .GameDetail => {
+            if layer == .None { panel_click(mut live, .PanelRow(i), now) }
+            while blind_sort(live) { live.full.dispatch_action(.Activate, now) }
+        },
+        .Action(_) => { if live.full.focused_game_id() is .Some(id) { live.full.activate_game_primary(id) } },
+        .Tab(i) => {
+            live.state.chrome.aura.tab = std.num.min(i, 3)
+            live.state.chrome.aura.cursor = 0
+        },
+        .Preset(i) => {
+            live.state.chrome.aura.layer = .None
+            live.full.apply_filter(preset_filter(live, i))
+        },
+        .Shelf(i) => live.full.point_home(i, 0),
+        .Card(i) => {
+            let hub = live.full.home_hub_model()
+            if !hub.focus_on_hero && hub.active_item_index == i { aura_press(mut live, .A, now) } else { live.full.point_home(hub.active_shelf_index, i) }
+        },
+        .Awards => { if live.full.focused_game_id() is .Some(id) { open_awards(mut live, id, now) } },
+        _ => {},
+    }
+    project(mut live)
+}
+
+// The picture of the shell that the renderer draws
+
+/// Called after every change; the renderer never looks at the shell.
+priv fn aura_sync(mut live: Live) {
+    if !fullscreen(live) { return }
+    let screen = live.full.base_screen()
+    let base: playcaddy.renderer.AuraBase = match screen { .HomeHub => .Home, .GameDetail => .Detail, _ => .Strip }
+    if base == .Home && live.state.chrome.aura.base != .Home { live.pending.push(.Aura(.Home)) }
+    let shelf = if base == .Home { home_shelf(live) } else { playcaddy.renderer.AuraShelf {} }
+    let actions: Vec<(str, str)> = []
+    let action: u64 = 0
+    let reading = false
+    live.full.detail_has_achievements = live.state.nav.selected_id == .Some(live.state.metadata.game_id) && !live.state.metadata.awards.is_empty()
+    if base == .Detail && live.full.game_detail_model() is .Some(model) {
+        action = model.focused_action_index
+        reading = model.achievements_expanded
+        for item in model.actions { actions.push(action_face(item, model.is_favorite)) }
+    }
+    let panel = aura_panel(live)
+    let preset: Option<u64> = .None
+    for i in 0..live.state.chrome.presets.len() {
+        if preset.is_none() && preset_filter(live, i) == live.full.filter { preset = .Some(i) }
+    }
+    live.state.chrome.aura.base = base
+    live.state.chrome.aura.shelf = move shelf
+    live.state.chrome.aura.actions = move actions
+    live.state.chrome.aura.action = action
+    live.state.chrome.aura.awards_open = reading
+    live.state.chrome.aura.panel = move panel
+    live.state.chrome.aura.preset = preset
+    live.state.chrome.aura.zoom = live.settings.saved().font_scale.to_f32()
+}
+
+priv fn action_face(item: playcaddy.fullscreen.DetailActionItem, favorite: bool) -> (str, str) {
+    match item.kind {
+        .Play => (playcaddy.renderer.ICON_PLAY, "Iniciar"),
+        .ResumeRunning => (playcaddy.renderer.ICON_PLAY, "Volver al juego"),
+        .Install => (playcaddy.renderer.ICON_INSTALLED, "Instalar"),
+        .ToggleFavorite => if favorite { (playcaddy.renderer.ICON_STAR_FILLED, "Favorito") } else { (playcaddy.renderer.ICON_STAR, "Favorito") },
+        .SwitchDuplicateCopy => ("\u{E8AB}", "Otra copia"),
+        .Achievements => (playcaddy.renderer.SYMBOL_CUP, "Logros"),
+        .Back => ("\u{E72B}", "Volver"),
+        .PluginAction { .. } => ("", item.label.clone()),
+    }
+}
+
+priv fn home_shelf(live: Live) -> playcaddy.renderer.AuraShelf {
+    let hub = live.full.home_hub_model()
+    let shelf = playcaddy.renderer.AuraShelf { at: hub.active_shelf_index, index: hub.active_item_index, on_hero: hub.focus_on_hero,
+        lead: if live.full.focused_game_id() is .Some(id) && live.rows.get_view(id) is .Some(game) && live.state.main_action(game) is .Some((label, _)) { label } else { playcaddy.renderer.PAGE } }
+    for s in hub.shelves {
+        shelf.names.push(match s.kind { .ContinuePlaying => "Seguir jugando", .Installed => "Instalados", .Favorites => "Favoritos", .AllGames => "Todos los juegos" })
+    }
+    if hub.shelves.get_view(shelf.at) is .Some(s) {
+        shelf.count = s.game_ids.len()
+        let (from, to) = playcaddy.renderer.strip_range(live.state.last_viewport, live.state.chrome.aura.prefs.covers, shelf.index, shelf.count)
+        shelf.base = from
+        for i in from..to {
+            if live.rows.get_view(s.game_ids[i]) is .Some(row) { shelf.cards.push(row.to_owned()) }
+        }
+    }
+    shelf
+}
+
+priv fn sort_name(field: playcaddy.model.SortField) -> str {
+    match field { .Name => "Nombre", .Playtime => "Tiempo jugado", .LastActivity => "Última sesión", .HltbMain => "Duración", .Added | .ReleaseDate | .CriticScore => "" }
+}
+
+priv fn aura_panel(live: Live) -> Option<playcaddy.renderer.AuraPanel> {
+    let view = live.state.chrome.aura
+    if view.layer == .Settings {
+        return .Some(playcaddy.renderer.AuraPanel { title: "Ajustes", rows: [row.1.clone() for row in setting_rows(live, view.tab)], cursor: view.cursor,
+            tabs: [("\u{E767}", "Sonido"), ("\u{E7F4}", "Pantalla"), (playcaddy.renderer.ICON_LIBRARY, "Carátulas"), (playcaddy.renderer.ICON_SETTINGS, "Sistema")], tab: view.tab })
+    }
+    if view.layer == .Options {
+        let .Some(id) = live.full.focused_game_id() else { return .None }
+        let .Some(game) = live.rows.get_view(id) else { return .None }
+        let note = live.state.time_alone(game)
+        return .Some(playcaddy.renderer.AuraPanel { title: game.name.clone(), note, rows: [row.1.clone() for row in option_rows(live, game)], cursor: view.cursor })
+    }
+    match live.full.screen {
+        .QuickMenu => {
+            let menu = live.full.quick_menu_model()
+            let rows: Vec<playcaddy.renderer.AuraRow> = []
+            for entry in menu.entries {
+                rows.push(match entry.item {
+                    .SwitchToDesktop => playcaddy.renderer.AuraRow { icon: "\u{E7F4}", label: "Modo escritorio" },
+                    .ToggleActivityDrawer => playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_ACTIVITY, label: "Actividad" },
+                    .ToggleAudioMute => playcaddy.renderer.AuraRow { icon: "\u{E767}", label: "Sonido", value: .Flag(!menu.is_muted) },
+                    .GoHomeHub => playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_HOME, label: "Inicio" },
+                    .GoLibraryStrip => playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_LIBRARY, label: "Biblioteca" },
+                    .OpenSettings => playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_SETTINGS, label: "Ajustes" },
+                    .Quit => playcaddy.renderer.AuraRow { icon: "\u{E7E8}", label: "Salir de PlayCaddy" },
+                })
+            }
+            .Some(playcaddy.renderer.AuraPanel { title: "Menú", rows, cursor: menu.selected_index })
+        },
+        .FilterDrawer => {
+            let model = live.full.filter_drawer_model()
+            let f = model.filter
+            let rows: Vec<playcaddy.renderer.AuraRow> = []
+            for row in model.rows {
+                rows.push(match row {
+                    .SearchQuery => playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_SEARCH, label: if f.query.is_empty() { "Escribe para buscar" } else { "${f.query}│" } },
+                    .InstalledOnly => playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_INSTALLED, label: "Instalados", value: .Flag(f.installed_only) },
+                    .FavoritesOnly => playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_STAR, label: "Favoritos", value: .Flag(f.favorites_only) },
+                    .StoreSource => playcaddy.renderer.AuraRow { icon: "\u{E719}", label: "Tienda", value: .Word(if f.source_plugin.is_empty() { "Todas" } else { f.source_plugin.clone() }) },
+                    .SortField => playcaddy.renderer.AuraRow { icon: "\u{E8CB}", label: "Ordenar por", value: .Word(sort_name(f.sort_by)) },
+                    .SortDirection => playcaddy.renderer.AuraRow { icon: "\u{E8CB}", label: "Orden inverso", value: .Flag(f.sort_dir == .Desc) },
+                    .ResetFilters => playcaddy.renderer.AuraRow { icon: "\u{E72C}", label: "Restablecer" },
+                })
+            }
+            .Some(playcaddy.renderer.AuraPanel { title: "Filtros", note: if model.matching_count == 1 { "1 juego" } else { "${playcaddy.renderer.grouped(model.matching_count)} juegos" }, side: .Left, rows, cursor: model.selected_row_index })
+        },
+        _ => .None,
+    }
+}
+
+// Background work, time and pictures
 
 priv fn aura_work(app: playcaddy.app.AppRuntime, ask: AuraAsk) -> AuraData
     needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
-    match ask { .Open => AuraData {} }
+    match ask {
+        .Clock => {
+            // Without a time zone the header simply shows no clock.
+            let time = (try std.time.local(std.time.Timestamp { ns: std.time.wall_ns() })).ok()
+            .Clock(if time is .Some(t) { std.time.format_civil(t, "%H:%M") } else { "" })
+        },
+        .Home => {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            .Home(load_aura_home(mut db, app.games, playcaddy.db.now_rfc3339()) catch { _ => fail playcaddy.app.AppError.Database })
+        },
+    }
 }
 
-priv fn aura_update(mut live: Live, data: AuraData) { live.state.frame.mark_dirty() }
+/// What Home says about his library. The counts are the library's own; time spent in programs is not play.
+priv fn load_aura_home(mut db: playcaddy.db.Database, games: Vec<playcaddy.model.GameSummary>, today: str) -> playcaddy.renderer.AuraHome needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let home = playcaddy.renderer.AuraHome {}
+    for g in playcaddy.db.load_mindgame_candidates(mut db, false, false, games.len().to_i64())? { if only_a_tool(g.name, g.genres) { home.tools.push(g.game_id) } }
+    let counted: Set<i64> = []
+    for g in games {
+        if g.is_hidden { continue }
+        home.games += 1
+        if g.is_installed { home.installed += 1 }
+        if home.tools.contains(g.id) { continue }
+        let _ = counted.insert(g.id)
+        home.played_s += g.effective_playtime_s
+    }
+    let page = playcaddy.db.load_startpage_snapshot(mut db, today[..10])?
+    let since = page.daily_playtime_7d[0].date
+    // Newest first, and no week holds a thousand sessions.
+    for row in playcaddy.db.list_recent_sessions(mut db, 1000)? {
+        if std.text.cmp(row.session.started_at, since) == .Less { break }
+        if counted.contains(row.session.game_id) { home.week_s += row.session.duration_s }
+    }
+    for a in page.recent_achievements {
+        home.awards.push(playcaddy.renderer.AuraAward { game: a.game_name.clone(), name: playcaddy.renderer.unescape_html_text(a.achievement_name),
+            when: playcaddy.renderer.relative_date(a.unlocked_at, today), rarity: playcaddy.renderer.known_rarity(a.rarity_percent) })
+    }
+    home
+}
+
+priv fn aura_update(mut live: Live, data: AuraData) {
+    match data {
+        .Clock(time) => {
+            if live.state.chrome.aura.clock == time { return }
+            live.state.chrome.aura.clock = time.clone()
+        },
+        .Home(home) => {
+            live.full.set_tools(home.tools.clone())
+            live.state.chrome.aura.home = .Some(home.clone())
+            project(mut live)
+        },
+    }
+    live.state.frame.mark_dirty()
+}
+
+priv const CLOCK_MS: u64 = 5_000
+priv const FADE_MS: u64 = 900
+
+/// Housekeeping between frames: the clock, and the previous game's art once the fade is over.
+priv fn aura_tick(mut live: Live, mut sh: ui.Window, now: u64) needs { ui.WindowHost } {
+    if fullscreen(live) && now >= live.clock_due {
+        live.clock_due = now + CLOCK_MS
+        live.pending.push(.Aura(.Clock))
+    }
+    if live.state.art.past.is_none() { live.past_until = 0 }
+    else if live.past_until == 0 { live.past_until = now + FADE_MS }
+    else if now >= live.past_until {
+        live.state.art.drop_past(mut sh)
+        live.state.frame.mark_dirty()
+    }
+}
+
+/// A game's colour is read once, when its cover arrives. Later the picture may be evicted; the colour stays.
+priv fn aura_tint(mut live: Live, key: i64, pixels: Vec<u8>) {
+    for size in [playcaddy.renderer.ArtSize.Poster, .Tall] {
+        let id = key - playcaddy.renderer.art_key(size, 0)
+        if live.rows.contains(id) && !pixels.is_empty() { live.state.chrome.aura.tints.insert(id, playcaddy.renderer.cover_tint(pixels)) }
+    }
+}
 
 /// The pictures this screen is about to draw, most important first.
-priv fn aura_art(live: Live, mut wants: Vec<ArtWant>) { library_art(live.state, mut wants) }
+priv fn aura_art(live: Live, mut wants: Vec<ArtWant>) {
+    let size = playcaddy.renderer.aura_cover(live.state.last_viewport, live.state.chrome.aura.prefs.covers)
+    let shelf = live.state.chrome.aura.shelf
+    let home = live.state.chrome.aura.base == .Home
+    let at = live.state.nav.selected_index
+    let (from, to) = playcaddy.renderer.strip_range(live.state.last_viewport, live.state.chrome.aura.prefs.covers, at, live.state.games.len())
+    if live.state.games.get_view(at) is .Some(game) {
+        if live.state.chrome.aura.base != .Strip && live.state.cover_alone(game) { wants.push(ArtWant { key: playcaddy.renderer.art_key(playcaddy.renderer.sleeve_art(live.state.last_viewport), game.id), path: game.cover_path.clone() }) }
+        wants.push(ArtWant { key: playcaddy.renderer.art_key(size, game.id), path: game.cover_path.clone() })
+    }
+    for game in if home { shelf.cards } else { live.state.games.slice(from, to) } {
+        wants.push(ArtWant { key: playcaddy.renderer.art_key(size, game.id), path: game.cover_path.clone() })
+    }
+}

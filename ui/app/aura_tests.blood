@@ -1,0 +1,104 @@
+namespace playcaddy.gui
+
+priv fn sofa() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = shell_fixture()?
+    navigate(mut live, .Fullscreen, .Some(3), false, 0)
+    live
+}
+
+/// A full press: let go, press, let go. Presses are far enough apart not to count as bounces.
+priv fn press(mut live: Live, bits: u64, now: u64) { for held in [0u64, bits, 0] { gamepad_input(mut live, held, now) } }
+
+test "B closes one level at a time, by controller and by keyboard" {
+    let live = sofa()?
+    press(mut live, 2, 1500)
+    assert live.state.chrome.aura.layer == .Presets && live.state.chrome.aura.pad
+    press(mut live, 8192, 2000)
+    assert live.state.chrome.aura.layer == .None && live.full.screen == .LibraryStrip
+    press(mut live, 16384, 2500)
+    press(mut live, 32768, 3000)
+    assert live.full.screen == .GameDetail && live.state.chrome.aura.layer == .Options
+    key_press(mut live, .Escape, ui.Mods {}, 11)
+    assert live.full.screen == .GameDetail && live.state.chrome.aura.layer == .None && !live.state.chrome.aura.pad
+    live.full.toggle_achievements()
+    press(mut live, 8192, 3500)
+    assert live.full.screen == .GameDetail && !live.state.chrome.aura.awards_open
+    press(mut live, 8192, 4000)
+    assert live.full.screen == .LibraryStrip
+    press(mut live, 8192, 4500)
+    assert live.full.screen == .HomeHub && live.state.chrome.aura.base == .Home
+    press(mut live, 8192, 5000)
+    assert live.full.screen == .LibraryStrip
+}
+
+test "a preset chosen on the strip filters it, and clearing brings every game back" {
+    let live = sofa()?
+    press(mut live, 2, 5500)
+    press(mut live, 8, 6000)
+    press(mut live, 8, 6500)
+    press(mut live, 4096, 7000)
+    assert live.full.filter.favorites_only && live.state.games.is_empty()
+    assert live.state.chrome.aura.preset == .Some(2) && live.state.chrome.aura.layer == .None
+    dispatch_click(mut live, .Aura(.Preset(0)), 20)
+    assert live.state.games.len() == 4 && live.state.chrome.aura.preset == .Some(0)
+}
+
+test "a sound setting survives a change of text size, and both reach the screen" {
+    let live = sofa()?
+    press(mut live, 16, 7500)
+    press(mut live, 1, 8000)
+    press(mut live, 1, 8500)
+    press(mut live, 4096, 9000)
+    collect_intents(mut live, 30_000_000)
+    assert live.state.chrome.aura.layer == .Settings && live.full.theme.media.sfx
+    press(mut live, 4096, 9500)
+    assert !live.full.theme.media.sfx
+    dispatch_click(mut live, .Aura(.Tab(1)), 31)
+    dispatch_click(mut live, .Aura(.Step(2, true)), 32)
+    dispatch_click(mut live, .Aura(.Tab(3)), 33)
+    dispatch_click(mut live, .Aura(.Row(0)), 34)
+    assert !live.state.chrome.aura.prefs.clock
+    assert live.state.chrome.aura.zoom > 1.05 && !live.full.theme.media.sfx
+    assert live.state.chrome.aura.layer == .Settings && live.full.screen == .LibraryStrip
+}
+
+test "the options do what they say to the game they name" {
+    let live = sofa()?
+    dispatch_click(mut live, .Context(2), 40)
+    let .Some(panel) = live.state.chrome.aura.panel else { fail NotFound {} }
+    assert panel.title == "Alpha"
+    press(mut live, 2, 10000)
+    press(mut live, 4096, 10500)
+    collect_intents(mut live, 41_000_000)
+    assert live.pending.any({ w => w is .Link(.ToggleFavorite("2")) })
+    // While a game runs, only going back to it is left.
+    live.full.set_playing_game(.Some(2), 42)
+    press(mut live, 2, 11000)
+    assert live.state.chrome.aura.layer == .None
+}
+
+priv fn played_on(mut db: playcaddy.db.Database, game_id: i64, started_at: str, duration_s: i64) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let _ = playcaddy.db.insert_session(mut db, playcaddy.model.SessionRecord { id: 0, game_id, external_key: "", started_at: started_at.clone(), duration_s, origin: "history" })?
+}
+
+@tag("gui_native")
+test "a week that holds only a program's session is a week without play" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = playcaddy.db.Database.open_memory()?
+        defer playcaddy.db.Database.close(move db)
+        let games: Vec<playcaddy.model.GameSummary> = []
+        for name in ["Lossless Scaling", "Devil May Cry 5"] {
+            let id = playcaddy.db.insert_game(mut db, playcaddy.model.GameRecord { id: 0, legacy_guid: "", name: name.clone(), sorting_name: "", description: "", notes: "", install_directory: "",
+                is_installed: true, is_hidden: false, is_favorite: false, imported_playtime_s: 480, imported_play_count: 1, native_playtime_s: 0, adjustment_playtime_s: 0, last_activity: "",
+                added: "", modified: "", release_date: "", user_score: .None, critic_score: .None, community_score: .None, install_size: .None, primary_source: "", cover_path: "",
+                background_path: "", logo_path: "", microtrailer_path: "" })?
+            games.push(playcaddy.model.GameSummary { id, name: name.clone(), effective_playtime_s: 480, ..art_fixture()?.games[0].clone() })
+        }
+        played_on(mut db, games[0].id, "2026-12-26", 1260)?
+        played_on(mut db, games[1].id, "2026-09-01", 480)?
+        let home = load_aura_home(mut db, games, "2026-12-28T00:10:00Z")?
+        assert home.week_s == 0 && home.played_s == 480 && home.games == 2 && home.installed == 2
+        played_on(mut db, games[1].id, "2026-12-22", 600)?
+        assert load_aura_home(mut db, games, "2026-12-28T00:10:00Z")?.week_s == 600
+    }
+}

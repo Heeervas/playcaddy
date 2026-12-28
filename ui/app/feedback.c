@@ -26,6 +26,16 @@ int32_t pc_gui_yield(void)
     return ShowWindowAsync(window, SW_MINIMIZE);
 }
 
+// Windows counts the calls, so each change is made exactly once. Only our own windows are affected.
+int32_t pc_gui_pointer(int32_t show)
+{
+    static int hidden;
+    if (hidden == !show) return 1;
+    hidden = !show;
+    ShowCursor(show ? TRUE : FALSE);
+    return 1;
+}
+
 // Pinned pkg/ui/win/ui_win.h public ABI. Otherwise the Win32 shell consumes
 // bare F11 itself, changing only the window and never delivering UI_KEY_F11.
 extern void *blood_win_hwnd_for_host(uint64_t host);

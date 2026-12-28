@@ -5,13 +5,13 @@ namespace playcaddy.renderer
 /// Every small picture lives in one bounded texture map, decoded once at the size it is shown.
 /// The key says which size: a screen asks for the pairs it draws and looks them up by the same key.
 @derive(Copy, Eq)
-pub enum ArtSize { Cover, Thumb, Poster, Tall, Wide, Icon, Sheet }
+pub enum ArtSize { Cover, Thumb, Poster, Tall, Wide, Icon, Glow, Tint, Stage, Sheet, Sleeve }
 
 priv const ART_KIND: i64 = 1_099_511_627_776
 
 /// `id` is a game id, or any stable positive number for art that is not a game's.
 pub fn art_key(size: ArtSize, id: i64) -> i64 {
-    id + ART_KIND * match size { .Cover => 0i64, .Thumb => 1i64, .Poster => 2i64, .Tall => 3i64, .Wide => 4i64, .Icon => 5i64, .Sheet => 7i64 }
+    id + ART_KIND * match size { .Cover => 0i64, .Thumb => 1i64, .Poster => 2i64, .Tall => 3i64, .Wide => 4i64, .Icon => 5i64, .Glow => 6i64, .Tint => 7i64, .Stage => 8i64, .Sheet => 9i64, .Sleeve => 11i64 }
 }
 
 pub fn thumb_key(id: i64) -> i64 { art_key(.Thumb, id) }
@@ -21,16 +21,54 @@ pub const LOGO_MAX_H: u32 = 320u32
 
 /// Decode size for a texture-map key.
 pub fn texture_size(key: i64) -> (u32, u32) {
+    if is_light_key(key) { return (LIGHT_W, LIGHT_H) }
     match key / ART_KIND {
         1 => (66u32, 88u32),
         2 => (240u32, 320u32),
         3 => (360u32, 480u32),
         4 => (560u32, 315u32),
         5 => (64u32, 64u32),
+        6 => (96u32, 54u32),
+        7 => (1u32, 1u32),
+        8 => (768u32, 614u32),
         // The grid's larger cover, in the grid's own shape.
-        7 => (240u32, 338u32),
+        9 => (240u32, 338u32),
+        // The one large cover in fullscreen.
+        11 => (600u32, 800u32),
         _ => (COVER_TEX_W, COVER_TEX_H),
     }
+}
+
+/// Two sizes are not pictures but light, made once off the render path. A glow keeps only the art's
+/// brightness: shadow to lay over a page's own colour. A tint is its average colour, dimmed for a ground.
+pub fn art_light(key: i64, move px: Vec<u8>) -> Vec<u8> {
+    let kind = key / ART_KIND
+    if kind == 7 && px.len() == 4 {
+        let most = std.num.max(1, std.num.max(px[0], std.num.max(px[1], px[2])).to_u64())
+        return [(px[0].to_u64() * 104 / most).to_u8(), (px[1].to_u64() * 104 / most).to_u8(), (px[2].to_u64() * 104 / most).to_u8(), 255]
+    }
+    if kind != 6 || px.len() != 96 * 54 * 4 { return px }
+    let soft = preblur_rgba(move px, 96, 54, 6)
+    let low: u64 = 255
+    let high: u64 = 0
+    let light: Vec<f32> = []
+    for i in 0..soft.len() / 4 {
+        let y = (soft[i * 4].to_u64() * 3 + soft[i * 4 + 1].to_u64() * 6 + soft[i * 4 + 2].to_u64()) / 10
+        low = std.num.min(low, y)
+        high = std.num.max(high, y)
+        light.push(y.to_f32())
+    }
+    let out = Vec.filled<u8>(soft.len(), 0)
+    let sum: f32 = 1.0
+    for i in 0..light.len() {
+        let share = (light[i] - low.to_f32()) / (high - low + 24).to_f32()
+        light[i] = share * share
+        sum += light[i]
+    }
+    // On average every game lets the same light through, so a pale picture does not flood the page.
+    let scale = 0.09 * light.len().to_f32() / sum
+    for i in 0..light.len() { out[i * 4 + 3] = (255.0 * (1.0 - std.f32.min(0.3, 0.05 + light[i] * scale))).to_u8() }
+    out
 }
 
 /// The picture for a key, once it has loaded.
@@ -48,6 +86,14 @@ pub struct Picture { pub w: u32, pub h: u32, pub rgba: Vec<u8> }
 pub struct SceneArt {
     pub hero: ui.ImageId = ui.ImageId.none(),
     pub hero_game: i64 = 0,
+    /// The hero before this one, kept until `drop_past` so a screen can fade between them.
+    pub past: ui.ImageId = ui.ImageId.none(),
+    /// The hero tiny, dark and blurred, for glass panes.
+    pub mist: ui.ImageId = ui.ImageId.none(),
+    /// How bright the art is where fullscreen puts words over it; see `glare_of`.
+    pub glare: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    /// How much night lies over a blurred cover; see `trace_night`.
+    pub night: f32 = 0.95,
     /// Frame the hero was decoded for; a new window size asks for a new decode.
     pub frame_w: u32 = 0,
     pub frame_h: u32 = 0,
@@ -69,8 +115,20 @@ pub fn SceneArt.show_hero(mut a: SceneArt, id: i64, frame: (u32, u32), picture: 
     a.hero_game = id
     a.frame_w = frame.0
     a.frame_h = frame.1
-    sh.release_image(a.hero)
+    a.drop_past(mut sh)
+    a.past = a.hero
+    sh.release_image(a.mist)
+    a.mist = ui.ImageId.none()
+    let mist = mist_of(picture, frame.0)
+    a.glare = glare_of(mist)
+    a.night = trace_night(picture, frame.0)
+    if !mist.rgba.is_empty() { a.mist = sh.upload_image(mist.rgba, mist.w.to_u64(), mist.h.to_u64()) }
     a.hero = if picture.rgba.is_empty() { ui.ImageId.none() } else { sh.upload_image(picture.rgba, picture.w.to_u64(), picture.h.to_u64()) }
+}
+
+pub fn SceneArt.drop_past(mut a: SceneArt, mut sh: ui.Window) needs { ui.WindowHost } {
+    sh.release_image(a.past)
+    a.past = ui.ImageId.none()
 }
 
 pub fn SceneArt.show_logo(mut a: SceneArt, id: i64, picture: Picture, mut sh: ui.Window) needs { ui.WindowHost } {
@@ -81,6 +139,8 @@ pub fn SceneArt.show_logo(mut a: SceneArt, id: i64, picture: Picture, mut sh: ui
 }
 
 pub fn SceneArt.release(mut a: SceneArt, mut sh: ui.Window) needs { ui.WindowHost } {
+    a.drop_past(mut sh)
+    sh.release_image(a.mist)
     sh.release_image(a.hero)
     sh.release_image(a.logo)
     a = SceneArt {}
@@ -277,11 +337,21 @@ test "cover_fit crops to the frame's shape without stretching" {
 
 test "each art size has its own key and decode size" {
     let seen: Set<i64> = []
-    for size in [ArtSize.Cover, ArtSize.Thumb, ArtSize.Poster, ArtSize.Tall, ArtSize.Wide, ArtSize.Icon, ArtSize.Sheet] {
+    for size in [ArtSize.Cover, ArtSize.Thumb, ArtSize.Poster, ArtSize.Tall, ArtSize.Wide, ArtSize.Icon, ArtSize.Glow, ArtSize.Tint, ArtSize.Stage, ArtSize.Sheet, ArtSize.Sleeve] {
         assert seen.insert(art_key(size, 3423))
     }
     assert art_key(.Cover, 7) == 7 && texture_size(7) == (COVER_TEX_W, COVER_TEX_H)
     assert texture_size(thumb_key(3423)) == (66u32, 88u32) && texture_size(art_key(.Icon, 1)) == (64u32, 64u32)
+}
+
+test "a glow keeps only light and shade, and a tint is dim enough to write on" {
+    let px = Vec.filled<u8>(96 * 54 * 4, 255)
+    for i in 0..96u64 * 27 { for c in 0..3u64 { px[i * 4 + c] = 0 } }
+    let glow = art_light(art_key(.Glow, 1), move px)
+    let last = glow.len() - 1
+    assert glow[0] == 0 && glow[last - 1] == 0 && glow[3] == 242 && glow[last] > 170 && glow[last] < 215
+    assert art_light(art_key(.Tint, 1), [82, 170, 255, 255]) == [33u8, 69, 104, 255] && art_light(art_key(.Tint, 1), [0, 0, 0, 255])[0] == 0
+    assert art_light(art_key(.Poster, 1), [9, 9, 9, 9]) == [9u8, 9, 9, 9]
 }
 
 test "a large JPEG is unpacked only as far as its place on screen needs" {
