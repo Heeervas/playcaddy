@@ -1,5 +1,6 @@
 -- ScreenScraper metadata, by title and platform. The app adds the owner's account.
-caddy.service('ScreenScraper')
+-- Each account has its own limit, which we have not seen written; when it is spent, the kit waits.
+caddy.service('ScreenScraper', 2)
 
 local API = 'https://api.screenscraper.fr/api2/jeuRecherche.php?output=json&softname=PlayCaddy&recherche='
 

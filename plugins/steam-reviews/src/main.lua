@@ -1,5 +1,6 @@
 -- What Steam's players say about a game. The answer is public and needs no key.
-caddy.service('Steam')
+-- Its terms allow 100,000 requests a day.
+caddy.service('Steam', 1)
 
 local KEEP = {
     response = true, query_summary = true, review_score_desc = true, total_positive = true, total_negative = true,

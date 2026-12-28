@@ -44,6 +44,4 @@ test('what he sees', function()
 end)
 
 test_key(ACTION, bought, 'GG.deals')
-test_pause(ACTION, bought, 'GG.deals')
-test_silence(ACTION, bought, 'GG.deals')
 finish_tests()

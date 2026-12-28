@@ -1,5 +1,6 @@
 -- MobyGames metadata, from its API v1. The app adds the owner's key.
-caddy.service('MobyGames')
+-- 360 requests an hour, and never two in one second: https://www.mobygames.com/info/api/
+caddy.service('MobyGames', 10)
 
 local API = 'https://api.mobygames.com/v1/games?format=normal&'
 
@@ -36,6 +37,9 @@ local function refresh(p)
     local found
     if id then
         found = rows[1] and rows[1].item or caddy.stop('MobyGames ya no tiene ficha de este juego')
+        if found.game_id ~= tonumber(id) then
+            caddy.stop('MobyGames ha contestado con otro juego')
+        end
         caddy.metadata.check_title(game, found.title)
     else
         found = caddy.metadata.choose(game, rows).item

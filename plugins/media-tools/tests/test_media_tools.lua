@@ -7,4 +7,9 @@ test('says what the app cannot do yet, and offers no button', function()
     same(#media, 1)
 end)
 
+test('a picture that cannot be looked for is not one that is missing', function()
+    refused['games.query'] = 'failed'
+    fails(press('media-tools.optimize_cover'), 'no se han podido mirar las imágenes de este juego; prueba otra vez')
+end)
+
 finish_tests()

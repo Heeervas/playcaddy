@@ -47,6 +47,4 @@ test('what he sees', function()
 end)
 
 test_key(ACTION, found_game, 'ScreenScraper')
-test_pause(ACTION, found_game, 'ScreenScraper')
-test_silence(ACTION, found_game, 'ScreenScraper')
 finish_tests()

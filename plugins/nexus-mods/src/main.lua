@@ -1,5 +1,7 @@
 -- Mods for a game on Nexus Mods, and which of the ones the owner follows were updated. The app adds his key.
-caddy.service('Nexus Mods')
+-- 20,000 requests a day, then 500 an hour:
+-- https://help.nexusmods.com/article/105-i-have-reached-a-daily-or-hourly-limit-api-requests-have-been-consumed-rate-limit-exceeded-what-does-this-mean
+caddy.service('Nexus Mods', 1)
 
 local API = 'https://api.nexusmods.com/v1/'
 local KEEP = { name = true, domain_name = true, mods = true, mod_id = true }
@@ -56,7 +58,7 @@ local function refresh(p)
         return caddy.fetch({ url = API .. 'games/' .. domain .. '/mods/latest_updated.json', auth_handle = handle }, KEEP) or {}
     end)
     local mods = tonumber(page.mods) or 0
-    caddy.store('mods:' .. caddy.encode(game.id), { domain = domain, mods = mods, follows = follows, updated = updated, at = caddy.now() })
+    caddy.remember(game, 'mods', { domain = domain, mods = mods, follows = follows, updated = updated, at = caddy.now() })
     return caddy.finish(game, 'Nexus Mods: ' .. caddy.thousands(mods) .. ' mods' .. (follows > 0 and ', sigues ' .. follows
         .. ' y ' .. updated .. ' tienen novedades' or ''))
 end
@@ -67,7 +69,7 @@ end
 job_run, action_invoke = metadata_resolve, metadata_resolve
 
 local function known(game)
-    local data = game.id and caddy.load('mods:' .. caddy.encode(game.id))
+    local data = caddy.recall(game, 'mods')
     return type(data) == 'table' and data.mods and data or nil
 end
 

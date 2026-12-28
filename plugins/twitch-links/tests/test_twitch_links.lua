@@ -40,7 +40,11 @@ test('what he sees', function()
     same(view('settings.twitch-links').payload.rows[1].value, 'Todavía ninguna')
 end)
 
+test('what could not be read again is told as it is', function()
+    played()
+    refused['games.query'] = 'failed'
+    same(press(ACTION).ok, false)
+end)
+
 test_key(ACTION, played, 'Twitch')
-test_pause(ACTION, played, 'Twitch')
-test_silence(ACTION, played, 'Twitch')
 finish_tests()

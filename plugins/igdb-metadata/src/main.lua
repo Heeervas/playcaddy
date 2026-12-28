@@ -1,12 +1,13 @@
 -- IGDB metadata. The app signs each request with the owner's Twitch application.
-caddy.service('IGDB')
+-- Four requests a second: https://api-docs.igdb.com/#rate-limits
+caddy.service('IGDB', 0.25)
 
-local FIELDS = 'fields name,url,summary,first_release_date,aggregated_rating,rating,cover.image_id,artworks.image_id,'
+local FIELDS = 'fields name,slug,url,summary,first_release_date,aggregated_rating,rating,cover.image_id,artworks.image_id,'
     .. 'genres.name,franchises.name,platforms.name,release_dates.y,'
     .. 'involved_companies.developer,involved_companies.publisher,involved_companies.company.name;'
 
 local KEEP = {
-    name = true, url = true, summary = true, first_release_date = true, aggregated_rating = true, rating = true,
+    name = true, slug = true, url = true, summary = true, first_release_date = true, aggregated_rating = true, rating = true,
     cover = true, artworks = true, image_id = true, genres = true, franchises = true, platforms = true,
     release_dates = true, y = true, involved_companies = true, developer = true, publisher = true, company = true,
 }
@@ -40,6 +41,9 @@ local function refresh(p)
     if slug then
         found = query(handle, ' where slug = "' .. slug .. '"; limit 1;')[1]
             or caddy.stop('IGDB ya no tiene el juego al que lleva el enlace')
+        if found.slug ~= slug then
+            caddy.stop('IGDB ha contestado con otro juego')
+        end
         caddy.metadata.check_title(game, found.name)
     else
         local rows = {}

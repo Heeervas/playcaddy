@@ -7,5 +7,5 @@ that the app does not have yet, so its actions say so and no button offers them:
 - `media.import` with that `handle` in place of an address.
 
 ## Tests
-`cat src/main.lua tests/test_media_tools.lua | lua5.1 -`, with invented data. The shared lines at the top of `src/main.lua` and of
-the tests are the same in the other metadata plugins, since a plugin may not read another's files. Change them in all of them.
+`scripts/test.sh --plugins` runs `tests/` against invented answers, with `tests/plugins/app.lua` as a stand-in for the app. What is
+common to the plugins is in the kit: `docs/contracts/plugin-v1.md`, section 5.

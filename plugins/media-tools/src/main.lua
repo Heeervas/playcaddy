@@ -11,7 +11,10 @@ local PRESETS = {
 local function optimize(p)
     local game = caddy.game(p)
     local preset = PRESETS[p.action_id or p.kind] or caddy.stop('esa tarea ya no existe')
-    local row = caddy.find_game(game.id, { 'id', 'media' }) or {}
+    local row, unseen = caddy.find_game(game.id, { 'id', 'media' })
+    if not row then
+        caddy.stop('no se han podido mirar las imágenes de este juego; prueba otra vez', unseen)
+    end
     local source
     for _, media in ipairs(type(row.media) == 'table' and row.media or {}) do
         if media.role == preset.from then

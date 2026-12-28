@@ -1,8 +1,8 @@
 local ACTION = 'steam-trailers.fetch'
 local DETAILS = 'https://store.steampowered.com/api/appdetails?l=english&cc=US&appids=990001'
-local PIECES = '{"990001":{"success":true,"data":{"movies":[{"id":5,"name":"Launch","thumbnail":"x","dash_h264":"https://video.akamai.steamstatic.com/a/dash.mpd",'
+local PIECES = '{"990001":{"success":true,"data":{"steam_appid":990001,"movies":[{"id":5,"name":"Launch","thumbnail":"x","dash_h264":"https://video.akamai.steamstatic.com/a/dash.mpd",'
     .. '"hls_h264":"https://video.akamai.steamstatic.com/a/hls.m3u8","highlight":true}]}}}'
-local WHOLE = '{"990001":{"success":true,"data":{"movies":[{"id":5,"name":"Launch","webm":{"480":"http://video.akamai.steamstatic.com/a/480.webm",'
+local WHOLE = '{"990001":{"success":true,"data":{"steam_appid":990001,"movies":[{"id":5,"name":"Launch","webm":{"480":"http://video.akamai.steamstatic.com/a/480.webm",'
     .. '"max":"http://video.akamai.steamstatic.com/a/max.webm?t=1"},"highlight":true}]}}}'
 
 local function bought(body)
@@ -30,7 +30,7 @@ test('says that a trailer in pieces cannot be kept, and offers no button for it'
 end)
 
 test('no trailer, no record, no Steam', function()
-    bought('{"990001":{"success":true,"data":[]}}')
+    bought('{"990001":{"success":true,"data":{"steam_appid":990001}}}')
     fails(press(ACTION), 'Steam no tiene ningún tráiler de este juego')
     bought('{"990001":{"success":false}}')
     fails(press(ACTION), 'Steam no tiene ficha de este juego; puede que ya no esté a la venta')
@@ -39,6 +39,10 @@ test('no trailer, no record, no Steam', function()
     fails(press(ACTION), 'este juego no es de tu biblioteca de Steam')
 end)
 
-test_pause(ACTION, bought, 'Steam')
-test_silence(ACTION, bought, 'Steam')
+test('a record of another game brings nothing', function()
+    bought((WHOLE:gsub('"steam_appid":990001', '"steam_appid":990009')))
+    same(press(ACTION).ok, false)
+    same(next(imported), nil)
+end)
+
 finish_tests()

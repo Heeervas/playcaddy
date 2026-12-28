@@ -1,5 +1,6 @@
 -- A link to the game's page on Twitch, once Twitch says that it has one. The app signs the requests.
-caddy.service('Twitch')
+-- 800 requests a minute: https://dev.twitch.tv/docs/api/guide/#twitch-rate-limits
+caddy.service('Twitch', 0.1)
 
 local DIRECTORY = 'https://www.twitch.tv/directory/category/'
 
@@ -34,7 +35,10 @@ local function add(p)
     if not reply then
         caddy.stop(caddy.explain(reason, 'PlayCaddy no ha podido guardar el enlace'), reason)
     end
-    if not has_link(caddy.find_game(game.id) or {}) then
+    local after, why = caddy.find_game(game.id)
+    if not after then
+        caddy.stop('PlayCaddy no ha podido comprobar si el enlace se ha guardado; mira la ficha del juego', why)
+    elseif not has_link(after) then
         return caddy.finish(game, 'Los enlaces de este juego los pusiste tú, así que no se han tocado')
     end
     return caddy.finish(game, 'Twitch: enlace añadido')

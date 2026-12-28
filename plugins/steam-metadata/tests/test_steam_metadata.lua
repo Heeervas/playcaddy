@@ -50,7 +50,7 @@ test('his lists, pictures and own words stay', function()
     same(row.genres, json_array({ '🎯 Acción' }))
     same(row.description, 'Lo mío')
     same(imported.background, nil)
-    same(said_line:find('descripción', 1, true), nil)
+    same(said_line:match('ha puesto ([^;]*)'):find('descripción', 1, true), nil)
 end)
 
 test('finds by name only the same title of the same year', function()
@@ -122,6 +122,56 @@ test('a game of a console only is not looked for by its name', function()
     same(view('game.context_actions').payload.actions[1].label, 'Traer los datos de Steam')
 end)
 
-test_pause(ACTION, bought, 'Steam')
-test_silence(ACTION, bought, 'Steam')
+test('a link to the game before it, or to the one after, changes nothing', function()
+    bought()
+    row.sources, row.name = nil, 'Moonlit Harbor'
+    row.links = json_array({ { name = 'Steam', url = 'https://store.steampowered.com/app/990001/x' } })
+    same(press(ACTION).ok, false)
+    same(row.description, nil)
+    row.name = 'Moonlit Harbor 2: Game of the Year Edition'
+    same(press(ACTION).ok, true, 'an edition is the same game')
+end)
+
+test('a record of another game changes nothing', function()
+    bought()
+    web = {}
+    on(DETAILS, (RECORD:gsub('"steam_appid":990001', '"steam_appid":990009')))
+    same(press(ACTION).ok, false)
+    same(row.description, nil)
+end)
+
+test('a description without a word gives way to the short one, and never replaces his', function()
+    bought()
+    web = {}
+    local empty = RECORD:gsub('"about_the_game":"[^"]*"', '"about_the_game":"<p>&nbsp;<\\\\/p><br>","short_description":"Two harbors."')
+    on(DETAILS, empty)
+    press(ACTION)
+    same(row.description, 'Two harbors.')
+    web, row.description = {}, 'Lo de antes'
+    on(DETAILS, (empty:gsub('Two harbors%.', ' ')))
+    press(ACTION)
+    same(row.description, 'Lo de antes')
+end)
+
+test('says what was saved, what stayed and what could not be done', function()
+    bought()
+    refused['media.import'] = 'bad_media'
+    same(press(ACTION).ok, true)
+    same(said_line:find('; no ha podido traer el fondo: ese archivo no es una imagen', 1, true) ~= nil, true, said_line)
+    same(press(ACTION).ok, false, 'nothing but a picture that could not be brought')
+    bought()
+    row = { id = 7, name = row.name, sources = row.sources, description = 'Lo mío' }
+    by_hand = { description = true }
+    press(ACTION)
+    same(said_line:find('; se queda lo que ya tenías en la descripción', 1, true) ~= nil, true, said_line)
+end)
+
+test('what could not be read again is not told as saved', function()
+    bought()
+    refused['games.query'] = function(p)
+        return row.critic_score and 'failed'
+    end
+    same(press(ACTION).ok, false)
+end)
+
 finish_tests()

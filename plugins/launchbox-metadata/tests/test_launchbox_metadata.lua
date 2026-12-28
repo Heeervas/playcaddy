@@ -59,6 +59,19 @@ test('what he sees', function()
     same(view('settings.launchbox-metadata').payload.rows[1].value, 'Todavía ninguna')
 end)
 
-test_pause(ACTION, owned, 'LaunchBox')
-test_silence(ACTION, owned, 'LaunchBox')
+test('a link to another game changes nothing', function()
+    owned()
+    row.name = 'Moonlit Harbor'
+    row.links = json_array({ { name = 'LaunchBox', url = 'https://gamesdb.launchbox-app.com/games/details/12-moonlit-harbor-2' } })
+    same(press(ACTION).ok, false)
+    same(row.description, nil)
+end)
+
+test('a page that is not of a game gives nothing, and never a link', function()
+    owned()
+    web[2].body = '<!DOCTYPE html><title>LaunchBox Games Database</title><h1>Moonlit Harbor 2</h1><p>Try again</p>'
+    same(press(ACTION).ok, false)
+    same(row.links, nil)
+end)
+
 finish_tests()

@@ -54,7 +54,45 @@ test('what he sees', function()
     same(view('settings.success-story').payload.rows[1].value, 'Todavía ninguna')
 end)
 
+local function answers(list)
+    bought()
+    table.remove(web, 2)
+    on(API .. 'GetPlayerAchievements/', '{"playerstats":{"success":true,"achievements":[' .. list .. ']}}')
+end
+
+test('what Steam leaves out is never locked again', function()
+    answers('')
+    same(press(ACTION).ok, false)
+    same(written.achievements, nil)
+    answers('{"apiname":"FIRST","achieved":1,"unlocktime":1617883384}')
+    same(press(ACTION).ok, true)
+    same(#written.achievements.achievements, 1, 'only the one in the answer')
+    same(said_line, 'Steam solo ha contestado con 1 de 2 logros; los demás se quedan como estaban')
+    same(view('game.badges'), nil, 'a part is not a count')
+    answers('{"apiname":"FIRST","achieved":1,"unlocktime":1617883384},{"apiname":"LAST","achieved":0},{"apiname":"LAST","achieved":1}')
+    same(press(ACTION).ok, true)
+    same(#written.achievements.achievements, 1, 'two answers about one say nothing')
+end)
+
+test('a date or a rarity that cannot be is left out', function()
+    for _, moment in ipairs({ '0', '1', '1617883384000', '"x"' }) do
+        answers('{"apiname":"FIRST","achieved":1,"unlocktime":' .. moment .. '},{"apiname":"LAST","achieved":0,"unlocktime":0}')
+        table.remove(web, 2)
+        on(API .. 'GetGlobal', '{"achievementpercentages":{"achievements":[{"name":"FIRST","percent":"154.5"}]}}')
+        same(press(ACTION).ok, true)
+        local first = written.achievements.achievements[1]
+        same(first.unlocked, true)
+        same(first.unlocked_at, nil, moment)
+    end
+    same(written.achievements.achievements[1].rarity_percent, nil)
+end)
+
+test('what it remembers of a game that he deleted is not shown on another', function()
+    bought()
+    press(ACTION)
+    another_game()
+    same(view('game.badges'), nil)
+end)
+
 test_key(ACTION, bought, 'Steam')
-test_pause(ACTION, bought, 'Steam')
-test_silence(ACTION, bought, 'Steam')
 finish_tests()

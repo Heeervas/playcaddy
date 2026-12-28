@@ -1,5 +1,6 @@
 -- LaunchBox Games Database. It has no public API: these are the two pages that anyone reads in a browser.
-caddy.service('LaunchBox')
+-- It says nothing about a pace; these are whole pages, so one every two seconds.
+caddy.service('LaunchBox', 2)
 
 local SITE = 'https://gamesdb.launchbox-app.com/games/'
 
@@ -15,19 +16,19 @@ end
 
 local CARD = 'href="/games/details/'
 
--- The cards of a search: number, title, platform and date.
+-- The cards of a search: number, title, platform and date. The page is long, so it is read in place and only once.
 local function cards(page)
     local rows = {}
     local at = string.find(page, CARD, 1, true)
     while at do
         local next_card = string.find(page, CARD, at + #CARD, true)
-        local card = string.sub(page, at + #CARD, math.min((next_card or #page + 1) - 1, at + 6000))
-        local heading = string.find(card, '<h3', 1, true)
-        local name, platform = string.match(card, '^<h3[^>]*>([^<]*)</h3>%s*<p[^>]*>([^<]*)</p>', heading or 1)
-        if name then
+        local heading = string.find(page, '<h3', at, true) or #page
+        local name, platform = string.match(page, '^<h3[^>]*>([^<]*)</h3>%s*<p[^>]*>([^<]*)</p>', heading)
+        if name and heading < (next_card or #page) then
+            local date = string.find(page, '<h5', heading, true) or #page
             rows[#rows + 1] = {
-                id = string.match(card, '^[%w%-]+'), name = plain(name), platforms = { plain(platform) },
-                dates = { caddy.metadata.date(string.match(card, '<h5[^>]*>([^<]*)</h5>')) },
+                id = string.match(page, '^[%w%-]+', at + #CARD), name = plain(name), platforms = { plain(platform) },
+                dates = { date < (next_card or #page) and caddy.metadata.date(string.match(page, '^<h5[^>]*>([^<]*)</h5>', date)) or nil },
             }
         end
         at = next_card
@@ -46,6 +47,7 @@ local function field(page, heading)
     return out
 end
 
+-- The description, and the rest of the page: the names and the pictures come after it, and it can be long.
 local function overview(page)
     local start = string.find(page, 'id="overview"', 1, true)
     local stop_at = start and string.find(page, '<dl', start, true)
@@ -55,7 +57,7 @@ local function overview(page)
             out[#out + 1] = '<p>' .. text .. '</p>'
         end
     end
-    return #out > 0 and table.concat(out) or nil
+    return #out > 0 and table.concat(out) or nil, string.sub(page, stop_at or 1)
 end
 
 -- The first picture of a kind; the page names it in the picture's own description.
@@ -68,17 +70,25 @@ local function picture(page, kind)
     return host and 'https://' .. host .. '/' .. path or nil
 end
 
+-- The game that a page is about, or nothing when it is not the page of a game.
+local function title_of(page)
+    local whole = string.find(page, 'id="overview"', 1, true) or string.find(page, '> Genre </dt>', 1, true)
+    return whole and plain(string.match(page, '<h1[^>]*>([^<]+)</h1>')) or caddy.stop('LaunchBox no ha enseñado la ficha de este juego; prueba más tarde')
+end
+
 local function refresh(p)
     local game = caddy.game(p)
-    local id = caddy.linked(game, '^https?://gamesdb%.launchbox%-app%.com/games/details/(%d[%w%-]*)$')
-        or caddy.metadata.choose(game, cards(caddy.fetch({ url = SITE .. 'results/' .. caddy.url_encode(game.name) }) or '')).id
+    local link = caddy.linked(game, '^https?://gamesdb%.launchbox%-app%.com/games/details/(%d[%w%-]*)$')
+    local id = link or caddy.metadata.choose(game, cards(caddy.fetch({ url = SITE .. 'results/' .. caddy.url_encode(game.name) }) or '')).id
     local page = caddy.fetch({ url = SITE .. 'details/' .. id }) or caddy.stop('LaunchBox ya no tiene ficha de este juego')
+    caddy.metadata.check_title(game, title_of(page), not link)
+    local description, rest = overview(page)
     return caddy.metadata.complete(game, {
-        description = overview(page), release_date = caddy.metadata.date(string.match(page, '<time datetime="([^"]*)"')),
-        developers = field(page, 'Developers'), publishers = field(page, 'Publishers'), genres = field(page, 'Genre'),
+        description = description, release_date = caddy.metadata.date(string.match(page, '<time datetime="([^"]*)"')),
+        developers = field(rest, 'Developers'), publishers = field(rest, 'Publishers'), genres = field(rest, 'Genre'),
         links = { { name = 'LaunchBox', url = SITE .. 'details/' .. id } },
         pictures = {
-            cover = picture(page, 'Box - Front'), background = picture(page, 'Fanart - Background'), logo = picture(page, 'Clear Logo'),
+            cover = picture(rest, 'Box - Front'), background = picture(rest, 'Fanart - Background'), logo = picture(rest, 'Clear Logo'),
         },
     })
 end

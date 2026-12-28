@@ -1,5 +1,6 @@
 -- PCGamingWiki: what a game supports on a PC, from the text of its page.
-caddy.service('PCGamingWiki')
+-- It publishes no limit; a small wiki deserves one request every two seconds.
+caddy.service('PCGamingWiki', 2)
 
 local API = 'https://www.pcgamingwiki.com/w/api.php?format=json&action='
 
@@ -83,15 +84,19 @@ end
 
 -- The page names the app it is about, so another Steam game is never taken for this one.
 local function check(game, title, box, by_link)
+    if not string.find(box, '{{Infobox game', 1, true) then
+        caddy.stop('PCGamingWiki no tiene página de este juego')
+    end
     local app, theirs = caddy.store_id(game, 'steam-library'), string.match(box, '|steam appid *= *(%d+)')
     if app and theirs then
         local others = ',' .. (string.match(box, '|steam appid side *= *([%d, ]+)') or ''):gsub(' ', '') .. ','
         if app ~= theirs and not string.find(others, ',' .. app .. ',', 1, true) then
             caddy.stop('la página «' .. title .. '» de PCGamingWiki es de otro juego de Steam')
         end
-    elseif by_link then
-        caddy.metadata.check_title(game, title)
-    elseif other_year(game, windows_date(box)) then
+        return
+    end
+    caddy.metadata.check_title(game, title, not by_link)
+    if not by_link and other_year(game, windows_date(box)) then
         caddy.stop('PCGamingWiki tiene un juego con ese nombre, pero de otro año')
     end
 end
@@ -125,7 +130,7 @@ local function refresh(p)
         more_features = features,
         links = { { name = 'PCGamingWiki', url = 'https://www.pcgamingwiki.com/wiki/' .. caddy.url_encode((title:gsub(' ', '_'))) } },
     })
-    caddy.store('page:' .. caddy.encode(game.id), { badges = badges, engine = rows_of(box, 'engine')[1] })
+    caddy.remember(game, 'page', { badges = badges, engine = rows_of(box, 'engine')[1] })
     return done
 end
 
@@ -142,7 +147,7 @@ function ui_resolve(raw)
             end
         end,
         ['game.badges'] = function(game)
-            local page = game.id and caddy.load('page:' .. caddy.encode(game.id))
+            local page = caddy.recall(game, 'page')
             local badges = caddy.list()
             for _, label in ipairs(type(page) == 'table' and page.badges or {}) do
                 badges[#badges + 1] = { label = label }

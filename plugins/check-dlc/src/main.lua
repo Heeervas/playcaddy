@@ -1,5 +1,6 @@
 -- How many extras (DLC) the store sells for a game, and which are new since the last look.
-caddy.service('La tienda')
+-- For Steam's store people have measured 200 requests in five minutes; GOG publishes no limit.
+caddy.service('La tienda', 1.5)
 
 local function shop_of(game)
     local app = caddy.store_id(game, 'steam-library')
@@ -13,11 +14,18 @@ local function shop_of(game)
     return nil
 end
 
+-- An answer that is not a list of extras must never pass for a game without them.
 local function numbers(list)
     local out = caddy.list()
-    for _, item in ipairs(type(list) == 'table' and list or {}) do
-        local id = tonumber(type(item) == 'table' and item.id or item)
-        out[#out + 1] = id and string.format('%d', id) or nil
+    if type(list) ~= 'table' or #list == 0 and caddy.encode(list) ~= '[]' then
+        caddy.stop('la lista de extras ha llegado mal; se queda la que había')
+    end
+    for _, item in ipairs(list) do
+        local id = type(item) == 'table' and item.id or item
+        if type(id) ~= 'number' then
+            caddy.stop('la lista de extras ha llegado mal; se queda la que había')
+        end
+        out[#out + 1] = string.format('%d', id)
     end
     return out
 end
@@ -26,25 +34,28 @@ end
 local function extras(shop, id)
     if shop == 'Steam' then
         local body = caddy.fetch({ url = 'https://store.steampowered.com/api/appdetails?l=english&cc=US&appids=' .. id },
-            { [id] = true, success = true, data = true, dlc = true })
+            { [id] = true, success = true, data = true, steam_appid = true, dlc = true })
         local record = body and body[id]
         if type(record) ~= 'table' or record.success ~= true or type(record.data) ~= 'table' then
             caddy.stop('Steam no tiene ficha de este juego; puede que ya no esté a la venta')
+        elseif record.data.steam_appid ~= tonumber(id) then
+            caddy.stop('Steam ha contestado con otro juego')
         end
-        return numbers(record.data.dlc)
+        return numbers(record.data.dlc or caddy.list())
     end
     local product = caddy.fetch({ url = 'https://api.gog.com/products/' .. id .. '?locale=en-US' }, { dlcs = true, products = true, id = true })
         or caddy.stop('GOG ya no tiene ficha de este juego')
-    return numbers(type(product.dlcs) == 'table' and product.dlcs.products)
-end
-
-local function key_of(game)
-    return 'extras:' .. caddy.encode(game.id)
+    if product.id ~= tonumber(id) then
+        caddy.stop('GOG ha contestado con otro juego')
+    end
+    -- An empty list when there is none, else a record with the list inside.
+    local dlcs = product.dlcs
+    return numbers(type(dlcs) == 'table' and dlcs.products or dlcs)
 end
 
 local function known(game)
-    local data = game.id and caddy.load(key_of(game))
-    return type(data) == 'table' and type(data.ids) == 'table' and data or nil
+    local data, reason = caddy.recall(game, 'extras')
+    return type(data) == 'table' and type(data.ids) == 'table' and data or nil, reason
 end
 
 local function plural(count, one, many)
@@ -57,8 +68,12 @@ local function refresh(p)
     if not shop then
         caddy.stop('este juego no es de Steam ni de GOG, y las otras tiendas no enseñan sus extras')
     end
-    caddy.service(shop)
-    local ids, before = extras(shop, id), known(game)
+    caddy.service(shop, 1.5)
+    local before, reason = known(game)
+    if reason then
+        caddy.stop(caddy.explain(reason, 'PlayCaddy no ha podido mirar los extras que había la vez anterior; prueba otra vez'), reason)
+    end
+    local ids = extras(shop, id)
     -- The first look has nothing to compare with, so nothing is new.
     local fresh = 0
     if before then
@@ -70,7 +85,7 @@ local function refresh(p)
             fresh = fresh + (seen[extra] and 0 or 1)
         end
     end
-    caddy.store(key_of(game), { shop = shop, ids = ids, fresh = fresh, at = caddy.now() })
+    caddy.remember(game, 'extras', { shop = shop, ids = ids, fresh = fresh, at = caddy.now() })
     return caddy.finish(game, #ids == 0 and shop .. ' no vende extras de este juego'
         or shop .. ' vende ' .. plural(#ids, 'extra', 'extras') .. (fresh > 0 and ', ' .. plural(fresh, 'nuevo', 'nuevos') or ''))
 end

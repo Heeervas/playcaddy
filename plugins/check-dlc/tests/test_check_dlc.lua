@@ -5,7 +5,7 @@ local function bought(dlc)
     library({ id = 7, name = 'Moonlit Harbor 2', sources = json_array({
         { game_id = 7, plugin_id = 'epic-library', store_game_id = 'abc' }, { game_id = 7, plugin_id = 'steam-library', store_game_id = '990001' },
     }) })
-    on(STEAM, '{"990001":{"success":true,"data":{"name":"Moonlit Harbor 2","dlc":[' .. (dlc or '990002,990003') .. ']}}}')
+    on(STEAM, '{"990001":{"success":true,"data":{"name":"Moonlit Harbor 2","steam_appid":990001,"dlc":[' .. (dlc or '990002,990003') .. ']}}}')
 end
 
 test('counts the extras of a Steam game that is in two stores', function()
@@ -19,7 +19,7 @@ test('says which are new since the last time', function()
     bought()
     press(ACTION)
     web = {}
-    on(STEAM, '{"990001":{"success":true,"data":{"dlc":[990003,990004,990002]}}}')
+    on(STEAM, '{"990001":{"success":true,"data":{"steam_appid":990001,"dlc":[990003,990004,990002]}}}')
     same(press(ACTION).message, 'Steam vende 3 extras, 1 nuevo')
     same(view('game.badges').payload.badges, json_array({ { label = '1 extra nuevo', tone = 'accent' } }))
     same(press(ACTION).message, 'Steam vende 3 extras')
@@ -48,6 +48,45 @@ test('what he sees', function()
     same(view('settings.check-dlc').payload.rows[1].value, 'Todavía ninguna')
 end)
 
-test_pause(ACTION, bought, 'Steam')
-test_silence(ACTION, bought, 'Steam')
+test('what is not a list of extras keeps the one it had', function()
+    for _, body in ipairs({ '{"990001":{"success":true,"data":{"steam_appid":990001,"dlc":{}}}}', '{"990001":{"success":true,"data":{"steam_appid":990001,"dlc":"x"}}}',
+        '{"990001":{"success":true,"data":{"steam_appid":990009,"dlc":[1]}}}', '{"990001":{"success":true,"data":{"steam_appid":990001,"dlc":[{}]}}}' }) do
+        bought()
+        press(ACTION)
+        web = {}
+        on(STEAM, body)
+        same(press(ACTION).ok, false, body)
+        bought()
+        web = {}
+        on(STEAM, body)
+        same(press(ACTION).ok, false, body)
+        same(view('details.check-dlc'), nil)
+    end
+    for _, body in ipairs({ '{"error":"unavailable"}', '{"id":1200000001}', '{"id":1200000001,"dlcs":{"products":{}}}', '{"id":5,"dlcs":[]}' }) do
+        library({ id = 7, name = 'Moonlit Harbor 2', sources = json_array({ { game_id = 7, plugin_id = 'gog-library', store_game_id = '1200000001' } }) })
+        on('https://api.gog.com/', '{"id":1200000001,"dlcs":{"products":[{"id":1200000002}]}}')
+        press(ACTION)
+        web = {}
+        on('https://api.gog.com/', body)
+        same(press(ACTION).ok, false, body)
+        same(view('details.check-dlc').payload.rows[1].value, '1')
+    end
+end)
+
+test('a list that cannot be read is not a first look', function()
+    bought()
+    press(ACTION)
+    refused['kv.get'] = function(p)
+        return p.key:find('^extras') and 'failed'
+    end
+    same(press(ACTION).ok, false)
+end)
+
+test('what it remembers of a game that he deleted is not shown on another', function()
+    bought()
+    press(ACTION)
+    another_game()
+    same(view('details.check-dlc'), nil)
+end)
+
 finish_tests()

@@ -57,6 +57,4 @@ test('what he sees', function()
     same(view('settings.steam-reviews').payload.rows[1].value, 'Todavía ninguna')
 end)
 
-test_pause(ACTION, bought, 'Steam')
-test_silence(ACTION, bought, 'Steam')
 finish_tests()

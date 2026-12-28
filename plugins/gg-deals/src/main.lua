@@ -1,5 +1,6 @@
 -- What a Steam game costs now and the least it has cost, from GG.deals. The app adds the owner's key.
-caddy.service('GG.deals')
+-- We have not found its limit written; when it wants a pause, the kit waits.
+caddy.service('GG.deals', 1)
 
 local KEEP = {
     success = true, data = true, url = true, prices = true, currentRetail = true, currentKeyshops = true,

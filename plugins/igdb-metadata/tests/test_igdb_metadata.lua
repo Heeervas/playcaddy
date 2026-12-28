@@ -1,6 +1,6 @@
 local ACTION = 'igdb-metadata.refresh'
 local function record(name, year, platform)
-    return '{"id":1,"name":"' .. name .. '","url":"https://www.igdb.com/games/moonlit-harbor-2","summary":"Two harbors.",'
+    return '{"id":1,"name":"' .. name .. '","slug":"moonlit-harbor-2","url":"https://www.igdb.com/games/moonlit-harbor-2","summary":"Two harbors.",'
         .. '"first_release_date":' .. (year == 2021 and 1617840000 or 915235200) .. ',"aggregated_rating":87.6,"rating":80.2,"total_rating":84,'
         .. '"cover":{"id":5,"image_id":"co1abc"},"artworks":[{"id":6,"image_id":"ar2def"}],"genres":[{"id":8,"name":"Adventure"}],'
         .. '"franchises":[{"id":9,"name":"Moonlit Harbor"}],"platforms":[{"id":6,"name":"' .. platform .. '"}],"release_dates":[{"id":3,"y":' .. year .. '}],'
@@ -55,7 +55,16 @@ test('what he sees', function()
     same(view('settings.igdb-metadata').payload.rows[1].value, 'Todavía ninguna')
 end)
 
+test('a link to the game before it, or a record of another page, changes nothing', function()
+    linked_game()
+    row.name = 'Moonlit Harbor'
+    same(press(ACTION).ok, false)
+    same(row.description, nil)
+    linked_game()
+    row.links[1].url = 'https://www.igdb.com/games/moonlit-harbor-2--1'
+    same(press(ACTION).ok, false)
+    same(row.description, nil)
+end)
+
 test_key(ACTION, linked_game, 'IGDB')
-test_pause(ACTION, linked_game, 'IGDB')
-test_silence(ACTION, linked_game, 'IGDB')
 finish_tests()

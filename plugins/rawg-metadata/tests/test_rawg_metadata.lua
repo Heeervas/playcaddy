@@ -36,7 +36,7 @@ test('uses the platform and the year between games of one name', function()
     keys.rawg = true
     on('https://api.rawg.io/api/games?', '{"count":3,"results":[{"slug":"a","name":"Moonlit Harbor 2","released":"1999-01-01","platforms":[{"platform":{"name":"PC"}}]},'
         .. '{"slug":"b","name":"Moonlit Harbor 2","released":"2021-04-08","platforms":[{"platform":{"name":"Nintendo Switch"}}]},'
-        .. '{"slug":"moonlit-harbor-2","name":"Moonlit Harbor 2","released":"2021-04-08","platforms":[{"platform":{"name":"PC"}}]}]}')
+        .. '{"id":1,"slug":"moonlit-harbor-2","name":"Moonlit Harbor 2","released":"2021-04-08","platforms":[{"platform":{"name":"PC"}}]}]}')
     on('https://api.rawg.io/api/games/moonlit-harbor-2', RECORD)
     same(press(ACTION).ok, true)
     same(row.release_date, '2021-04-08')
@@ -48,7 +48,29 @@ test('what he sees', function()
     same(view('settings.rawg-metadata').payload.rows[1].value, 'Todavía ninguna')
 end)
 
+test('a link to the game before it changes nothing', function()
+    linked_game()
+    row.name = 'Moonlit Harbor'
+    same(press(ACTION).ok, false)
+    same(row.description, nil)
+end)
+
+test('a new address that leads to another game changes nothing', function()
+    local function by_name(record)
+        library({ id = 7, name = 'Moonlit Harbor 2' })
+        keys.rawg = true
+        on('https://api.rawg.io/api/games?', '{"results":[{"id":1,"slug":"moonlit-2","name":"Moonlit Harbor 2"}]}')
+        on('https://api.rawg.io/api/games/moonlit-2', '{"redirect":true,"slug":"moonlit-harbor-2"}')
+        on('https://api.rawg.io/api/games/moonlit-harbor-2', record)
+    end
+    by_name((RECORD:gsub('"name":"Moonlit Harbor 2"', '"name":"Moonlit Harbor 3"')))
+    same(press(ACTION).ok, false)
+    same(row.description, nil)
+    by_name((RECORD:gsub('"id":1,', '"id":77,')))
+    same(press(ACTION).ok, false, 'another number is another game')
+    by_name(RECORD)
+    same(press(ACTION).ok, true)
+end)
+
 test_key(ACTION, linked_game, 'RAWG')
-test_pause(ACTION, linked_game, 'RAWG')
-test_silence(ACTION, linked_game, 'RAWG')
 finish_tests()

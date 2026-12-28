@@ -1,11 +1,12 @@
 -- Steam Store metadata. The store answers without a key.
-caddy.service('Steam')
+-- The store does not publish a limit; people who measured it count 200 requests in five minutes.
+caddy.service('Steam', 1.5)
 
 local STORE = 'https://store.steampowered.com/api/'
 
 -- The members that are read from the store's record of an app.
 local KEEP = {
-    success = true, data = true, name = true, type = true, about_the_game = true, short_description = true,
+    success = true, data = true, steam_appid = true, name = true, type = true, about_the_game = true, short_description = true,
     release_date = true, date = true, coming_soon = true, developers = true, publishers = true, genres = true,
     categories = true, description = true, metacritic = true, score = true, background_raw = true,
 }
@@ -20,6 +21,8 @@ local function details(app)
     local record = body and body[app]
     if type(record) ~= 'table' or record.success ~= true or type(record.data) ~= 'table' then
         caddy.stop('Steam no tiene ficha de este juego; puede que ya no esté a la venta')
+    elseif record.data.steam_appid ~= tonumber(app) then
+        caddy.stop('Steam ha contestado con otro juego')
     end
     return record.data
 end
@@ -32,7 +35,7 @@ local function search(game)
         { items = true, type = true, name = true, id = true })
     local rows = {}
     for _, item in ipairs(body and type(body.items) == 'table' and body.items or {}) do
-        if item.type == 'app' and tonumber(item.id) then
+        if item.type == 'app' and type(item.id) == 'number' and item.id > 0 then
             rows[#rows + 1] = { name = item.name, id = string.format('%d', item.id) }
         end
     end
@@ -66,12 +69,15 @@ local function refresh(p)
     local data = details(app or link or found)
     if link then
         caddy.metadata.check_title(game, data.name)
-    elseif found and (data.type ~= 'game' or other_year(game, caddy.metadata.date((data.release_date or {}).date))) then
-        caddy.stop('Steam tiene un juego con ese nombre, pero de otro año')
+    elseif found then
+        caddy.metadata.check_title(game, data.name, true)
+        if data.type ~= 'game' or other_year(game, caddy.metadata.date((data.release_date or {}).date)) then
+            caddy.stop('Steam tiene un juego con ese nombre, pero de otro año')
+        end
     end
     local released = data.release_date or {}
     return caddy.metadata.complete(game, {
-        description = data.about_the_game or data.short_description,
+        description = caddy.list({ data.about_the_game or '', data.short_description }),
         release_date = not released.coming_soon and caddy.metadata.date(released.date) or nil,
         critic_score = type(data.metacritic) == 'table' and data.metacritic.score or nil,
         developers = data.developers, publishers = data.publishers,

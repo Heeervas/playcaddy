@@ -61,7 +61,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
 - `library.sync` and `metadata.resolve`: the same, without an action.
 - `job.run`: a job the plugin queued itself. `kind` is its own name for it and `payload` what it stored.
 - `ui.resolve`: `slot` and, for the slots about a game, `game_id` and `game` in the same way. The answer is `{"slot","component","payload"}` or `null` for nothing to show. Only `games.query`, `sessions.query` and `kv.get` are answered meanwhile: to show something is only to look.
-- The answer to work is any JSON. `{"ok":false,"error":"..."}` is a failed job, and `error` is shown to him.
+- The answer to work is any JSON. `{"ok":false,"error":"..."}` is a failed job, and `error` is shown to him. With `"retry_after_s":N` as well, all it takes is to wait: the app asks again after that time and it does not count as a failure (agreed, not built yet).
 
 ### What the app answers
 | Method | Answer |
@@ -121,11 +121,13 @@ Its `plugin.toml` asks for `games.read`, `network`, `kv` and `jobs` and names `a
 
 **When the app refuses.** `host_call` raises one word: `permission_denied`, `host_not_allowed`, `invalid_params`, `not_found`, `unsupported`, `too_large`, `bad_media`, `rate_limited`, `server_error`, `offline`, `busy`, `not_now`, `cancelled` or `failed`. The functions below either return `nil` and that word, or **end the request**: the work stops there and he reads a sentence in Spanish. Each one says which.
 
+**What it costs.** Loading the kit costs a call nothing. Reading a full page of 900 KB of `games.query` takes about two thirds of the steps of a call, so ask for the `fields` you need.
+
 ### Requests and answers
 | Function | What it does |
 | --- | --- |
-| `caddy.service(name)` | Sets the name that the kit's sentences use. Once, at the top. |
-| `caddy.answer(raw, work)` | Reads the request, calls `work(request)` and returns what it answers as JSON. Whatever ends the request becomes `{"ok":false,"error":"..."}`, with the app's word in `detail`. |
+| `caddy.service(name, seconds)` | Sets the name that the kit's sentences use and the seconds the provider wants between two requests. Once, at the top. Write next to it where that limit is published. |
+| `caddy.answer(raw, work)` | Reads the request, calls `work(request)` and returns what it answers as JSON. Whatever ends the request becomes `{"ok":false,"error":"..."}`, with the app's word in `detail` and `retry_after_s` when all it takes is to wait. |
 | `caddy.show(raw, slots)` | For `ui_resolve`. `slots` has one function for each slot; it takes the game and returns a component and its payload, or nothing. An error inside shows nothing. |
 | `caddy.button(id, label)` | A component and its payload: one button that calls `action_invoke` with that `action_id`. |
 | `caddy.stop(sentence, word)` | Ends the request with that sentence. Never returns. |
@@ -141,8 +143,10 @@ Its `plugin.toml` asks for `games.read`, `network`, `kv` and `jobs` and names `a
 | `caddy.write(method, params)` | The same for a write. It adds the `idempotency_key`, so the same write twice in a job happens once. Returns the answer when it says `ok`, else `nil` and the word. |
 | `caddy.load(key)` | What the plugin stored under `key`; `nil` when there is nothing, `nil` and the word when the app refuses. |
 | `caddy.store(key, value)` | Stores it; `nil` deletes it. A refusal ends the request. |
+| `caddy.remember(game, name, value)` | Stores something about a game, with the stores and the name it had. A refusal ends the request. |
+| `caddy.recall(game, name)` | What was remembered; `nil` when there is nothing or it was about another game that had the same number, `nil` and the word when the app refuses. |
 | `caddy.key(provider)` | The handle for the key he gave for that provider, for `auth_handle` below. Without a key the request ends and he is told where to put it. |
-| `caddy.fetch(request, keep)` | `http.request`, with 10 seconds and 900,000 bytes unless `request` says otherwise. With `keep`, a table such as `{ name = true }`, the reply is read as JSON and only members with those names are kept, at any depth: much cheaper on a large reply. Without it the body comes as text. A 404 is `nil`; no answer, another status or a reply that is not JSON ends the request. After a 429 it asks nothing until the time the server gave. |
+| `caddy.fetch(request, keep)` | `http.request`, with 10 seconds and 900,000 bytes unless `request` says otherwise. With `keep`, a table such as `{ name = true }`, the reply is read as JSON and only members with those names are kept, at any depth: much cheaper on a large reply. Without it the body comes as text. A 404 is `nil`; no answer, another status or a reply that is not JSON ends the request. It keeps the pace given to `caddy.service`: the requests of one job go together and the next job waits for all of them. After a 429 nothing is asked until the time the server gave, or a minute. Either wait ends the request with `retry_after_s`. |
 
 ### Games
 | Function | What it does |
@@ -168,6 +172,6 @@ Its `plugin.toml` asks for `games.read`, `network`, `kv` and `jobs` and names `a
 | `title_key(name)` | A title without spaces, signs, accents or capitals, to compare two of them. |
 | `date(text)` | `2011-04-18`, `2011-04` or `2011` from the ways providers write a date, else `nil`. |
 | `on_pc(game)` | Whether the game can be one for PC. |
-| `choose(game, rows)` | The one row that is this game. Rows have `name` and, when known, `platforms` and `dates`. When none is, or it is not clear, the request ends. |
-| `check_title(game, name)` | Ends the request when a link leads to a game with another title. |
-| `complete(game, facts)` | Proposes what a provider knows and returns the answer of the request, with what changed. `facts` can have `description`, `release_date`, `critic_score`, `community_score`, the lists `genres`, `developers`, `publishers`, `features`, `tags` and `series`, `links`, `more_features` (added to the ones it has) and `pictures` (`cover`, `background`, `logo`: addresses). Lists and pictures only fill a gap. |
+| `choose(game, rows)` | The one row that is this game: the same title, or the same without the name of an edition (Standard, Deluxe, Digital Deluxe, Gold, Premium, Ultimate, Complete, Game of the Year). A number, a remaster or a remake is another game. Rows have `name` and, when known, `platforms` and `dates`. When none is, or it is not clear, the request ends. |
+| `check_title(game, name, searched)` | Ends the request when `name` is not the title of this game, by the same rule. The sentence blames the link, unless `searched` is true. A plugin asks this about the record it is going to write, not about the one that led to it. A copy that he owns in that store needs no title: its number is enough. |
+| `complete(game, facts)` | Proposes what a provider knows and returns the answer of the request: what was saved, what stayed as he had it and what could not be done. `facts` can have `description` (a text, or several: the first with something to read is used), `release_date`, `critic_score`, `community_score`, the lists `genres`, `developers`, `publishers`, `features`, `tags` and `series`, `links`, `more_features` (added to the ones it has) and `pictures` (`cover`, `background`, `logo`: addresses). Lists and pictures only fill a gap. |

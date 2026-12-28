@@ -1,10 +1,11 @@
 -- RAWG metadata (https://rawg.io). The app adds the owner's key.
-caddy.service('RAWG')
+-- 20,000 requests a month and nothing about a pace: https://rawg.io/apidocs
+caddy.service('RAWG', 1)
 
 local API = 'https://api.rawg.io/api/games'
 
 local KEEP = {
-    redirect = true, slug = true, name = true, description = true, released = true, metacritic = true, rating = true,
+    redirect = true, id = true, slug = true, name = true, description = true, released = true, metacritic = true, rating = true,
     genres = true, developers = true, publishers = true, background_image = true, results = true, platforms = true,
     platform = true,
 }
@@ -38,17 +39,22 @@ local function refresh(p)
         local body = caddy.fetch({ url = API .. '?page_size=20&search_precise=true&search=' .. caddy.url_encode(game.name), auth_handle = handle }, KEEP)
         local rows = {}
         for _, item in ipairs(body and type(body.results) == 'table' and body.results or {}) do
-            rows[#rows + 1] = { name = item.name, dates = { item.released }, platforms = names(item.platforms), slug = item.slug }
+            rows[#rows + 1] = { name = item.name, dates = { item.released }, platforms = names(item.platforms), item = item }
         end
-        slug = string.match(tostring(caddy.metadata.choose(game, rows).slug), '^[%w-]+$') or caddy.stop('RAWG ha contestado algo que no se entiende')
+        local item = caddy.metadata.choose(game, rows).item
+        slug = string.match(tostring(item.slug), '^[%w-]+$') or caddy.stop('RAWG ha contestado algo que no se entiende')
         data = details(handle, slug)
+        if data.id ~= item.id then
+            caddy.stop('RAWG ha contestado con otro juego')
+        end
+        caddy.metadata.check_title(game, data.name, true)
     end
     local rating = tonumber(data.rating) or 0
     return caddy.metadata.complete(game, {
         description = data.description, release_date = caddy.metadata.date(data.released), critic_score = tonumber(data.metacritic),
         community_score = rating > 0 and math.floor(rating * 20 + 0.5) or nil,
         genres = names(data.genres), developers = names(data.developers), publishers = names(data.publishers),
-        links = { { name = 'RAWG', url = 'https://rawg.io/games/' .. (data.slug or slug) } },
+        links = { { name = 'RAWG', url = 'https://rawg.io/games/' .. (string.match(tostring(data.slug), '^[%w-]+$') or slug) } },
         pictures = { background = data.background_image },
     })
 end

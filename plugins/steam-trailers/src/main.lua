@@ -1,5 +1,6 @@
 -- The trailer that Steam shows for a game. The store answers without a key.
-caddy.service('Steam')
+-- The store does not publish a limit; people who measured it count 200 requests in five minutes.
+caddy.service('Steam', 1.5)
 
 local HOSTS = {
     ['video.akamai.steamstatic.com'] = true, ['video.fastly.steamstatic.com'] = true,
@@ -28,12 +29,14 @@ local function refresh(p)
     local game = caddy.game(p)
     local app = app_of(game) or caddy.stop('este juego no es de tu biblioteca de Steam')
     local body = caddy.fetch({ url = 'https://store.steampowered.com/api/appdetails?l=english&cc=US&appids=' .. app }, {
-        [app] = true, success = true, data = true, movies = true, mp4 = true, webm = true, max = true, ['480'] = true,
+        [app] = true, success = true, data = true, steam_appid = true, movies = true, mp4 = true, webm = true, max = true, ['480'] = true,
         hls_h264 = true,
     })
     local record = body and body[app]
     if type(record) ~= 'table' or record.success ~= true or type(record.data) ~= 'table' then
         caddy.stop('Steam no tiene ficha de este juego; puede que ya no esté a la venta')
+    elseif record.data.steam_appid ~= tonumber(app) then
+        caddy.stop('Steam ha contestado con otro juego')
     end
     local movies = type(record.data.movies) == 'table' and record.data.movies or {}
     if #movies == 0 then

@@ -1,5 +1,6 @@
 -- GOG metadata. The store answers without a key.
-caddy.service('GOG')
+-- It publishes no limit. When it wants a pause it says for how long, and the kit waits.
+caddy.service('GOG', 1)
 
 local function text_of(rows)
     local out = {}
@@ -19,13 +20,16 @@ local function catalog(title)
         .. caddy.url_encode(title) }, CATALOG_KEEP)
     local rows = {}
     for _, item in ipairs(body and type(body.products) == 'table' and body.products or {}) do
-        rows[#rows + 1] = { id = tostring(item.id), name = item.title, dates = { item.releaseDate }, item = item }
+        local id = string.match(tostring(item.id), '^%d+$')
+        if id then
+            rows[#rows + 1] = { id = id, name = item.title, dates = { item.releaseDate }, item = item }
+        end
     end
     return rows
 end
 
 local PRODUCT_KEEP = {
-    title = true, release_date = true, links = true, product_card = true, images = true, background = true,
+    id = true, title = true, release_date = true, links = true, product_card = true, images = true, background = true,
     description = true, full = true, lead = true,
 }
 
@@ -42,7 +46,8 @@ local function refresh(p)
     local id = caddy.store_id(game, 'gog-library')
     local link = not id and linked_product(game)
     local item
-    if not id and not link then
+    local searched = not id and not link
+    if searched then
         if not caddy.metadata.on_pc(game) then
             caddy.stop('GOG solo tiene juegos de PC, y este es de otra plataforma')
         end
@@ -52,8 +57,10 @@ local function refresh(p)
     local product = caddy.fetch({ url = 'https://api.gog.com/products/' .. (id or link) .. '?expand=description&locale=en-US' }, PRODUCT_KEEP)
     if not product then
         caddy.stop('GOG ya no tiene ficha de este juego')
-    elseif link then
-        caddy.metadata.check_title(game, product.title)
+    elseif product.id ~= tonumber(id or link) then
+        caddy.stop('GOG ha contestado con otro juego')
+    elseif link or searched then
+        caddy.metadata.check_title(game, product.title, searched)
     end
     -- Only the catalogue knows the studio and the genres.
     if not item and (empty(game, 'developers') or empty(game, 'publishers') or empty(game, 'genres')) then
@@ -64,11 +71,11 @@ local function refresh(p)
         end
     end
     item = item or {}
-    local description = type(product.description) == 'table' and (product.description.full or product.description.lead) or nil
+    local texts = type(product.description) == 'table' and product.description or {}
     local page = type(product.links) == 'table' and product.links.product_card
     local background = type(product.images) == 'table' and product.images.background
     return caddy.metadata.complete(game, {
-        description = description, release_date = caddy.metadata.date(product.release_date or item.releaseDate),
+        description = caddy.list({ texts.full or '', texts.lead }), release_date = caddy.metadata.date(product.release_date or item.releaseDate),
         developers = text_of(item.developers), publishers = text_of(item.publishers), genres = text_of(item.genres),
         links = page and { { name = 'GOG', url = page } } or nil,
         pictures = { background = background and background:gsub('^//', 'https://') or nil },

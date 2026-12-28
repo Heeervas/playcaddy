@@ -6,12 +6,12 @@ local json_array, json_decode, json_encode = caddy.list, caddy.decode, caddy.enc
 local NOW_S = 1767225600 -- 1 January 2026
 local WRITES = { ['games.propose'] = true, ['media.import'] = true, ['kv.set'] = true, ['achievements.upsert'] = true,
     ['media.transform'] = true, ['hltb.upsert'] = true, ['jobs.enqueue'] = true }
-local row, media, kv, web, keys, by_hand, asked, imported, written, said_line
+local row, media, kv, web, keys, by_hand, refused, asked, imported, written, said_line, clock
 
 -- A game as `games.query` gives it, and what the app knows around it.
 local function library(game, pictures)
-    row, media, kv, web, keys, by_hand = game, pictures or {}, {}, {}, {}, {}
-    asked, imported, written, said_line = {}, {}, {}, nil
+    row, media, kv, web, keys, by_hand, refused = game, pictures or {}, {}, {}, {}, {}, {}
+    asked, imported, written, said_line, clock = {}, {}, {}, nil, NOW_S
 end
 
 -- The recorded answer to every address that starts so.
@@ -104,22 +104,31 @@ local METHODS = {
                 return out
             end
         end
-        error('the server did not answer')
+        error('offline', 0)
     end,
 }
 
--- The kit already holds `host_call`; that one leads here.
+-- The kit already holds `host_call`; that one leads here. `refused` has the word for a method that the app will not
+-- do, or a function that takes the question and answers it.
 function app_host_call(method, params)
     assert(not params:find('[\r\n]'), 'one line')
     local p = assert(json_decode(params))
     assert(not WRITES[method] or type(p.idempotency_key) == 'string' and #p.idempotency_key <= 512, 'a write needs its key')
-    return json_encode((METHODS[method] or error('not supported: ' .. method))(p))
+    local word = refused[method]
+    if type(word) == 'function' then
+        word = word(p)
+    end
+    if word or not METHODS[method] then
+        error(word or 'unsupported', 0)
+    end
+    return json_encode(METHODS[method](p))
 end
 
--- He presses an action on the game's page.
-local function press(action)
+-- He presses an action on the game's page, a minute after the last one or `after` seconds.
+local function press(action, after)
+    clock = clock + (after or 60)
     return json_decode(action_invoke(json_encode({
-        job_id = 7, request_id = 'r7', kind = 'action.invoke', now_s = NOW_S, generated_at = '2026-01-01T00:00:00Z',
+        job_id = 7, request_id = 'r7', kind = 'action.invoke', now_s = clock, generated_at = '2026-01-01T00:00:00Z',
         action_id = action, game_id = row.id, game = copy(row),
     })))
 end
@@ -144,6 +153,12 @@ local function same(got, wanted, what)
     end
 end
 
+-- Another game gets the number of one that he deleted.
+local function another_game()
+    row = { id = row.id, name = 'Desierto', platforms = row.platforms, sources = json_array({
+        { game_id = row.id, plugin_id = 'steam-library', store_game_id = '555' } }) }
+end
+
 local function fails(result, sentence)
     same(result.ok, false, 'it had to fail')
     same(result.error, sentence)
@@ -155,27 +170,6 @@ local function test(name, body)
     if not ok then
         failures[#failures + 1] = name .. ': ' .. tostring(err)
     end
-end
-
--- A provider that is busy is left alone until the time it asked for.
-local function test_pause(action, prepare, service)
-    test('waits when the provider asks for it', function()
-        prepare()
-        web = {}
-        on('https://', 'busy', 429, { retry_after_ms = 600000 })
-        fails(press(action), service .. ' ha pedido una pausa; prueba dentro de 10 minutos')
-        local before = #asked
-        fails(press(action), service .. ' ha pedido una pausa; prueba dentro de 10 minutos')
-        same(#asked, before, 'no request while it waits')
-    end)
-end
-
-local function test_silence(action, prepare, service)
-    test('says that there is no answer', function()
-        prepare()
-        web = {}
-        fails(press(action), 'no se ha podido hablar con ' .. service .. '; prueba más tarde')
-    end)
 end
 
 local function test_key(action, prepare, service)
