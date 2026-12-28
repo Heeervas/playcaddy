@@ -149,7 +149,7 @@ priv fn claim_job(mut app: AppRuntime, mut runner: PluginRunner, now: u64) needs
     let .Some(claim) = claimed else { return }
     match move start_job(app, claim, now) {
         .Started(run) => runner.runs.push(move run),
-        .Impossible(reason) => end_job(mut db, claim.job, .Failure(reason))?,
+        .Impossible(reason) => end_job(mut db, claim.plugin_id, claim.job, .Failure(reason))?,
     }
     read_jobs(mut app, mut db)?
 }
@@ -340,7 +340,7 @@ priv fn take_call(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner,
 priv fn take_answer(mut app: AppRuntime, mut run: PluginRun, at: u64, result: str) needs { std.sys.Fs, std.sys.Clock, PluginChildren } fails { AppError } {
     read_errors(mut run)
     match run.purpose {
-        .Job(job) => close_job(mut app, job, outcome_of(result, run.refused))?,
+        .Job(job) => close_job(mut app, run.manifest.id, job, outcome_of(result, run.refused))?,
         .View(ask) => if shown_part(run.manifest, ask.slots[at], result) is .Some(part) { run.parts.push(part.clone()) },
     }
 }
@@ -367,7 +367,7 @@ priv fn still_wanted(mut app: AppRuntime, mut run: PluginRun, mut runner: Plugin
 
 priv fn fail_run(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, reason: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     match run.purpose {
-        .Job(job) => close_job(mut app, job, .Failure(explained(reason, run.refused)))?,
+        .Job(job) => close_job(mut app, run.manifest.id, job, .Failure(explained(reason, run.refused)))?,
         .View(ask) => runner.views.push(PluginView { plugin: ask.plugin.clone(), game_id: ask.game_id, parts: run.parts.clone() }),
     }
     false
@@ -377,25 +377,30 @@ priv fn fail_run(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunn
 priv fn crash_run(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let reason = "${run.manifest.name} se cerró a medias"
     if run.purpose is .Job(job) && job.priority != .Interactive {
-        close_job(mut app, job, .Retry(explained(reason, run.refused)))?
+        close_job(mut app, run.manifest.id, job, .Retry(explained(reason, run.refused)))?
         return false
     }
     fail_run(mut app, mut run, mut runner, reason)?
 }
 
-priv fn close_job(mut app: AppRuntime, job: playcaddy.model.JobRecord, outcome: playcaddy.jobs.Outcome) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+priv fn close_job(mut app: AppRuntime, plugin: str, job: playcaddy.model.JobRecord, outcome: playcaddy.jobs.Outcome) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
-    end_job(mut db, job, outcome)?
+    end_job(mut db, plugin, job, outcome)?
     read_jobs(mut app, mut db)?
 }
 
 /// A job that he cancelled in the meantime stays cancelled.
-priv fn end_job(mut db: bsqlite.Database, job: playcaddy.model.JobRecord, outcome: playcaddy.jobs.Outcome) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    playcaddy.jobs.finish(mut db, job, outcome, std.time.wall_ns()) catch {
-        playcaddy.jobs.Error.StaleAttempt => return,
+priv fn end_job(mut db: bsqlite.Database, plugin: str, job: playcaddy.model.JobRecord, outcome: playcaddy.jobs.Outcome) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    // A stale attempt is a job that he cancelled: there is nothing left to end.
+    let _ = {
+        playcaddy.jobs.finish(mut db, job, outcome, std.time.wall_ns())?
+        true
+    } catch {
+        playcaddy.jobs.Error.StaleAttempt => false,
         _ => fail AppError.Jobs,
     }
+    let _ = db.exec_params(playcaddy.db.FORGET_WRITES, [.Text(std.bytes.of_str("$plugin/writes"))]) catch { _ => fail AppError.Jobs }
 }
 
 priv fn explained(reason: str, refused: str) -> str { if refused.is_empty() { reason.clone() } else { "$reason. Sin permiso para $refused" } }
