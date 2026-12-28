@@ -1,5 +1,4 @@
-/// Native integration checks: bsqlite is host-effectful even under MemFs.
-/// Run: blood run playcaddy.jobs.sqlite_smoke
+/// The queue in a real database: bsqlite is host-effectful even under MemFs.
 namespace playcaddy.jobs
 
 priv fn prepare(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -89,6 +88,32 @@ priv fn verify_recovery() fails { bsqlite.Error, Error, ratelimit.Error, std.Ove
     }
 }
 
+/// what he pressed is not done again by itself when the app opens, unless its plugin had asked for later
+priv fn verify_presses() fails { bsqlite.Error, Error, ratelimit.Error, std.Overflow, NotFound } {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db)?
+        let q = Queue.new(8, 8)?
+        for plugin in ["cut", "later", "waiting"] { let _ = enqueue(mut db, Request { plugin_id: plugin.clone(), kind: "action.invoke", priority: .Interactive }, 0)? }
+        let .Some(cut) = q.claim(mut db, 0, 0)? else { fail NotFound {} }
+        let .Some(later) = q.claim(mut db, 0, 0)? else { fail NotFound {} }
+        finish(mut db, later.job, .Later(60, "Later"), 0)?
+        release_job(mut db, cut.job, 5)?
+        assert recover_stale_running_jobs(mut db, 20)? == 0
+        let shown = q.snapshot(mut db, 20)?
+        assert [j.status for j in shown] == [.Failed, .Queued, .Failed]
+        assert shown[2].last_error == "PlayCaddy se cerró antes de acabar" && q.claim(mut db, 30, 0)?.is_none()
+        assert retry_job(mut db, cut.job.id, 40)? && q.claim(mut db, 50, 0)?.is_some()
+        // By the next day that game does not start any more, but what he played is still told.
+        for kind in ["game.started", "game.session_ended", "game.started", "game.session_ended"] { let _ = enqueue(mut db, Request { plugin_id: kind.clone(), kind: kind.clone(), priority: .Interactive }, 60)? }
+        for _ in 0..2 { assert q.claim(mut db, 60, 0)?.is_some() }
+        assert recover_stale_running_jobs(mut db, 70)? == 1
+        let kept = [j.status for j in q.snapshot(mut db, 70)? if j.kind.starts_with("game.")]
+        assert kept == [.Queued, .Queued]
+    }
+}
+
 /// backoff survives queue recreation and exhausts at four attempts
 priv fn verify_backoff() fails { bsqlite.Error, Error, ratelimit.Error, std.Overflow, NotFound } {
     provide { std.sys.MemFs } {
@@ -108,9 +133,11 @@ priv fn verify_backoff() fails { bsqlite.Error, Error, ratelimit.Error, std.Over
     }
 }
 
-pub fn sqlite_smoke() fails { bsqlite.Error, Error, ratelimit.Error, std.Overflow, NotFound } {
+@tag("db_native")
+test "the queue in a real database: no doubles, turns, closing and opening the app, and trying again" {
     verify_deduplication()?
     verify_dispatch_policy()?
     verify_recovery()?
+    verify_presses()?
     verify_backoff()?
 }

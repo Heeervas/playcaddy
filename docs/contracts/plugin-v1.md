@@ -151,7 +151,7 @@ A plugin that names one of these in `events`, and is on, is told by itself:
 | `game.session_ended` | the same, with `duration_s`, the seconds he played |
 | `library.sync_requested` | `library.sync`: once a day, not before one minute after opening the app and never while he plays |
 
-- The first two arrive also while he plays, so they must be short. They are not something he pressed. If the window closes first they arrive when it opens again.
+- The first two arrive also while he plays, so they must be short. They are not something he pressed. If the app closes first, `game.session_ended` arrives when it opens again, perhaps a second time, so what is written for it needs the same key both times; `game.started` is not told late.
 - The start and end of a game of a store are seen by the program that runs in the folder of the game. A game without a known folder has no time and tells nothing.
 
 ### How long it lives

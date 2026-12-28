@@ -86,7 +86,8 @@ def replace(path, data, original):
 def save(path, original, doc):
     data = (json.dumps(doc, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
     require(len(data) <= MAX_BYTES, "Export exceeds 8 MiB")
-    backup = path.with_name(path.name + ".bak")
+    # A name of its own: `apps.json.bak` may be his.
+    backup = path.with_name(path.name + ".playcaddy.bak")
     if read_bytes(path) != original:
         raise RpcError(-32010, "Sunshine configuration changed; reload")
     replace(backup, original, None)
@@ -111,11 +112,15 @@ def change(path, game, add):
     """Puts the one game in or takes it out. The apps that he made himself, and whatever else the file has, stay."""
     original, doc = load(path)
     mine = str(game["id"])
-    old = next((app for app in doc["apps"] if is_ours(app) and app[OWNER] == mine), {})
-    apps = [app for app in doc["apps"] if app is not old]
-    if add:
-        at = next((i for i, app in enumerate(doc["apps"]) if app is old), len(apps))
-        apps.insert(at, {**old, **app_for(game)})
+    places = [i for i, app in enumerate(doc["apps"]) if is_ours(app) and app[OWNER] == mine]
+    apps = list(doc["apps"])
+    if not add:
+        # Also a copy that he made of it in Sunshine: it opens the same game.
+        apps = [app for i, app in enumerate(apps) if i not in places]
+    elif places:
+        apps[places[0]] = {**apps[places[0]], **app_for(game)}
+    else:
+        apps.append(app_for(game))
     if apps != doc["apps"]:
         doc["apps"] = apps
         save(path, original, doc)

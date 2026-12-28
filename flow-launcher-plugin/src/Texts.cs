@@ -6,6 +6,7 @@ namespace PlayCaddy.FlowPlugin;
 public sealed record Texts(
     string Installed,
     string NotInstalled,
+    string NotPlayed,
     string Launch,
     string OpenDetails,
     string OpenFullscreen,
@@ -16,12 +17,12 @@ public sealed record Texts(
     string OpenFailed)
 {
     public static readonly Texts Spanish = new(
-        "Instalado", "No instalado", "Jugar", "Abrir detalles en Escritorio", "Abrir en pantalla completa",
+        "Instalado", "No instalado", "Sin jugar", "Jugar", "Abrir detalles en Escritorio", "Abrir en pantalla completa",
         "Añadir a favoritos", "Quitar de favoritos", "No hay juegos que coincidan",
         "Filtros: !fav, !installed", "No se pudo abrir PlayCaddy. ¿Está instalado?");
 
     public static readonly Texts English = new(
-        "Installed", "Not installed", "Launch game", "Open details in Desktop", "Open in Fullscreen",
+        "Installed", "Not installed", "Not played", "Launch game", "Open details in Desktop", "Open in Fullscreen",
         "Add to favorites", "Remove from favorites", "No matching games",
         "Filters: !fav, !installed", "Could not open PlayCaddy. Is it installed?");
 

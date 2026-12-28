@@ -35,11 +35,10 @@ The copy shown is the first by:
 
 - `game.badges`: its stores, the one on show in colour.
 - `details.game-relations`: each copy, installed or not, and which is shown.
-- `game.context_actions`: **Jugar la copia** for other copies that are installed (`duplicates.play.<n>`)
+- `game.context_actions`: **Abrir la copia** for other copies that are installed (`duplicates.play.<id>`)
   and **Mostrar la copia** for those that are neither hidden nor on show already
-  (`duplicates.show.<n>`). A click only brings back an id written in the manifest, so `<n>` is the place of
-  the copy by id, up to 8, and the copies are read again on each click. **Mismo juego:** another of that title
-  (`duplicates.same.<n>`) and, on a grouped game, taking off the tick of **Mismo juego que la otra copia** (`duplicates.split`) group everything again.
+  (`duplicates.show.<id>`), for the first 8 copies. `<id>` is the game's id, and the copies are read again on each click. **Mismo juego:** another of that title
+  (`duplicates.same.<id>`) and, on a grouped game, taking off the tick of **Mismo juego que la otra copia** (`duplicates.split`) group everything again.
   The button that only groups is on games with nothing to decide that are not grouped yet.
 
 ## Tests

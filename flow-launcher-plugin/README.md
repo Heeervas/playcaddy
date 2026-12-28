@@ -10,7 +10,7 @@ Enter, whether PlayCaddy is running or not. It never opens PlayCaddy's database.
 | `pc !fav` | Favorites |
 | `pc !fav !installed portal` | Both filters, in any order |
 
-A row reads `★ [Steam] · Instalado · 42.5h · HLTB 12h / 24h`: favorite, store,
+A row reads `★ Steam · Instalado · 42 h 30 min · HLTB 12 h / 24 h`: favorite, store,
 status, playtime, HowLongToBeat main / main + extra. Texts are Spanish on a Spanish
 interface and English otherwise.
 

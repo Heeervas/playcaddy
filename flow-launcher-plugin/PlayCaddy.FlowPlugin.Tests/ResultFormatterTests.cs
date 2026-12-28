@@ -16,24 +16,25 @@ public class ResultFormatterTests
     {
         var row = Spanish.Format(Portal);
         Assert.Equal("Portal", row.Title);
-        Assert.Equal("★ [Steam] · Instalado · 42.5h · HLTB 12h / 24h", row.Subtitle);
+        Assert.Equal("★ Steam · Instalado · 42 h 30 min · HLTB 12 h / 24 h", row.Subtitle);
         var plain = Portal with { IsFavorite = false, IsInstalled = false, PrimarySource = " ", EffectivePlaytimeS = 2100 };
-        Assert.Equal("No instalado · 35m", Spanish.Format(plain with { HltbMainS = null, HltbExtraS = null }).Subtitle);
-        Assert.EndsWith("HLTB — / 24h", Spanish.Format(plain with { HltbMainS = null }).Subtitle);
+        Assert.Equal("No instalado · 35 min", Spanish.Format(plain with { HltbMainS = null, HltbExtraS = null }).Subtitle);
+        Assert.Equal("No instalado · Sin jugar", Spanish.Format(plain with { EffectivePlaytimeS = 0, HltbMainS = 0, HltbExtraS = null }).Subtitle);
+        Assert.EndsWith("HLTB — / 24 h", Spanish.Format(plain with { HltbMainS = null }).Subtitle);
         Assert.StartsWith("Not installed", new ResultFormatter(Texts.English, "").Format(plain).Subtitle);
     }
 
     [Theory]
-    [InlineData(0, "0m")]
-    [InlineData(59, "0m")]
-    [InlineData(2100, "35m")]
-    [InlineData(3599, "59m")]
-    [InlineData(3600, "1h")]
-    [InlineData(153_000, "42.5h")]
-    [InlineData(43_199, "12h")]
-    [InlineData(4_500_000, "1250h")]
-    [InlineData(long.MaxValue, "2562047788015215.5h")]
-    public void Durations_are_short_and_do_not_depend_on_the_culture(long seconds, string expected)
+    [InlineData(0, "0 min")]
+    [InlineData(59, "0 min")]
+    [InlineData(2100, "35 min")]
+    [InlineData(3599, "59 min")]
+    [InlineData(3600, "1 h")]
+    [InlineData(153_000, "42 h 30 min")]
+    [InlineData(43_199, "11 h 59 min")]
+    [InlineData(4_500_000, "1250 h")]
+    [InlineData(long.MaxValue, "2562047788015215 h 30 min")]
+    public void Durations_are_whole_minutes_and_do_not_depend_on_the_culture(long seconds, string expected)
     {
         var previous = CultureInfo.CurrentCulture;
         try
@@ -89,7 +90,7 @@ public class ResultFormatterTests
         var staleUnfav = Portal with { Name = "Portal Old", IsFavorite = false, CoverPath = oldCover };
 
         // Live item newly favorited with full Core subtitle (including HLTB) and updated cover:
-        var liveFav = new LiveItem(7, "Portal", "★ Steam · Installed · Played 2h 0m · HLTB main 12h 0m / extra 24h 0m", newCover);
+        var liveFav = new LiveItem(7, "Portal", "★ Steam · Instalado · 2 h · HLTB 12 h / 24 h", newCover);
         var favRow = Spanish.Format(liveFav, staleUnfav);
         Assert.Equal("Portal", favRow.Title);
         Assert.Equal(liveFav.Subtitle, favRow.Subtitle);
@@ -98,9 +99,9 @@ public class ResultFormatterTests
 
         // Live item newly unfavorited without HLTB or icon: enriches HLTB & icon without inverting favorite!
         var staleFav = Portal with { IsFavorite = true, CoverPath = oldCover };
-        var liveUnfav = new LiveItem(7, "Portal", "Steam · Installed", "");
+        var liveUnfav = new LiveItem(7, "Portal", "Steam · Instalado · Sin jugar", "");
         var unfavRow = Spanish.Format(liveUnfav, staleFav);
-        Assert.Equal("Steam · Installed · HLTB 12h / 24h", unfavRow.Subtitle);
+        Assert.Equal("Steam · Instalado · Sin jugar · HLTB 12 h / 24 h", unfavRow.Subtitle);
         Assert.Equal(oldCover, unfavRow.IconPath);
         Assert.Equal("Añadir a favoritos", unfavRow.Actions[3].Title);
 

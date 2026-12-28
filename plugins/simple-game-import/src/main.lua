@@ -613,7 +613,7 @@ local function settings()
             {'Juegos que no se pudieron añadir', last.failed}}) do
             if count[2] > 0 then rows[#rows + 1] = {label = count[1], value = caddy.thousands(count[2])} end
         end
-        if last.status ~= 'done' then rows[#rows + 1] = {label = 'Se paró porque', value = said[last.status]} end
+        if last.status ~= 'done' then rows[#rows + 1] = {label = 'Motivo', value = said[last.status]} end
     end
     return 'metadata-rows', {rows = rows}
 end

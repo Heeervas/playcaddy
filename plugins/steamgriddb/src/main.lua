@@ -430,7 +430,7 @@ local function refused(method, reply, err)
     end
     local status = tonumber(reply.status_code or reply.status)
     if status and (status < 200 or status >= 300) then
-        return 'HTTP ' .. status
+        return 'respuesta ' .. status
     end
     if status or reply.ok == true or reply.success == true then
         return nil
@@ -588,7 +588,7 @@ local function http_reason(status)
     elseif status == 429 then
         return 'SteamGridDB pide esperar un rato'
     end
-    return 'SteamGridDB no responde bien (HTTP ' .. status .. ')'
+    return 'SteamGridDB no responde bien (respuesta ' .. status .. ')'
 end
 
 -- `handle` stands for his key, which only the app knows and adds.
@@ -931,7 +931,7 @@ function action_invoke(params_json)
     if action == "steamgriddb.fetch_artwork" then
         return json_encode(fetch_artwork_for_game(params))
     end
-    return json_encode({ ok = false, error = "no conoce esa acción: " .. action })
+    return json_encode({ ok = false, error = "no conoce esa acción" })
 end
 
 function job_run(params_json)
@@ -996,7 +996,7 @@ function job_run(params_json)
             results = results,
         })
     end
-    return json_encode({ ok = false, error = "no conoce ese trabajo: " .. kind })
+    return json_encode({ ok = false, error = "no conoce ese trabajo" })
 end
 
 local function ui(slot, component, payload)

@@ -15,9 +15,9 @@ public sealed class ResultFormatter(Texts texts, string defaultIcon)
     public ResultRow Format(GameEntry game)
     {
         var details = new List<string>();
-        if (game.PrimarySource.Trim() is { Length: > 0 } store) details.Add($"[{store}]");
+        if (game.PrimarySource.Trim() is { Length: > 0 } store) details.Add(store);
         details.Add(game.IsInstalled ? texts.Installed : texts.NotInstalled);
-        details.Add(Duration(game.EffectivePlaytimeS));
+        details.Add(game.EffectivePlaytimeS > 0 ? Duration(game.EffectivePlaytimeS) : texts.NotPlayed);
         if (Hltb(game) is { } hltb) details.Add(hltb);
         var subtitle = (game.IsFavorite ? "★ " : "") + string.Join(Separator, details);
         return new ResultRow(game.Name, subtitle, Icon(game.CoverPath),
@@ -50,16 +50,21 @@ public sealed class ResultFormatter(Texts texts, string defaultIcon)
             Actions(item.GameId, isFavorite ? texts.RemoveFavorite : texts.AddFavorite));
     }
 
-    /// <summary>Minutes below an hour, otherwise hours with at most one decimal: 35m, 12h, 42.5h.</summary>
-    public static string Duration(long seconds) => seconds < 3600
-        ? $"{seconds / 60}m"
-        : Math.Round(seconds / 3600m, 1, MidpointRounding.AwayFromZero).ToString("0.#", CultureInfo.InvariantCulture) + "h";
+    /// <summary>As PlayCaddy writes it everywhere: "45 min", "12 h", "12 h 30 min".</summary>
+    public static string Duration(long seconds)
+    {
+        var (hours, minutes) = (seconds / 3600, seconds % 3600 / 60);
+        if (hours == 0) return string.Create(CultureInfo.InvariantCulture, $"{minutes} min");
+        return minutes == 0
+            ? string.Create(CultureInfo.InvariantCulture, $"{hours} h")
+            : string.Create(CultureInfo.InvariantCulture, $"{hours} h {minutes} min");
+    }
 
     private static string? Hltb(GameEntry game)
     {
-        if (game.HltbMainS is null && game.HltbExtraS is null) return null;
+        if (game.HltbMainS is not > 0 && game.HltbExtraS is not > 0) return null;
         return $"HLTB {Estimate(game.HltbMainS)} / {Estimate(game.HltbExtraS)}";
-        static string Estimate(long? seconds) => seconds is { } value ? Duration(value) : "—";
+        static string Estimate(long? seconds) => seconds is > 0 and { } value ? Duration(value) : "—";
     }
 
     private RowAction[] Actions(long id, string favorite) =>

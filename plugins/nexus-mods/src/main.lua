@@ -99,7 +99,7 @@ function ui_resolve(raw)
                 rows[#rows + 1] = { label = 'Mods que sigues', value = caddy.thousands(data.follows) }
                 rows[#rows + 1] = { label = 'De ellos, con novedades', value = caddy.thousands(data.updated) }
             end
-            rows[#rows + 1] = { label = 'Mirado el', value = caddy.day(data.at) }
+            rows[#rows + 1] = { label = 'Última consulta', value = caddy.day(data.at) }
             return 'metadata-rows', { rows = rows }
         end,
         ['settings.nexus-mods'] = caddy.totals,

@@ -329,9 +329,17 @@ local function look(id)
     return it
 end
 
-local function show(request, place)
+-- The copy with this id among some of them, as they are now.
+local function copy_of(copies, id)
+    for _, item in ipairs(copies) do
+        if item.id == id then return item end
+    end
+    caddy.stop(NO_COPY)
+end
+
+local function show(request, id)
     local it = look(request.game_id)
-    local target = #it.mine > 1 and it.mine[place] or caddy.stop(NO_COPY)
+    local target = copy_of(#it.mine > 1 and it.mine or {}, id)
     if target.hidden then caddy.stop('Esa copia la ocultaste tú, muéstrala antes de ponerla delante') end
     -- His choice is kept, so that grouping everything again does not undo it.
     local chosen, choices = read_choices(), caddy.list()
@@ -361,9 +369,9 @@ local function remember(request, it, some, others, same)
     return regroup(request)
 end
 
-local function same_game(request, place)
+local function same_game(request, id)
     local it = look(request.game_id)
-    local target = it.all[place] or caddy.stop(NO_COPY)
+    local target = copy_of(it.all, id)
     for _, set in ipairs(it.sets) do
         for _, item in ipairs(set) do
             if item == target then return remember(request, it, it.mine, set, true) end
@@ -376,9 +384,9 @@ local function other_game(request)
     return remember(request, it, {{id = request.game_id}}, it.mine, false)
 end
 
-local function play(request, place)
+local function play(request, id)
     local it = look(request.game_id)
-    local target = #it.mine > 1 and it.mine[place] or caddy.stop(NO_COPY)
+    local target = copy_of(#it.mine > 1 and it.mine or {}, id)
     if not target.installed then caddy.stop('Esa copia no está instalada en este PC') end
     local opened, why = caddy.write('launch.request', {game_id = target.id})
     if not opened then caddy.stop('No se pudo abrir esa copia', why) end
@@ -390,13 +398,13 @@ local ACTIONS = {['duplicates.recompute'] = regroup, ['duplicates.split'] = othe
 
 function action_invoke(raw)
     return caddy.answer(raw, function(request)
-        local action, place = tostring(request.action_id):match('^(duplicates%.%a+)%.?(%d?)$')
+        local action, id = tostring(request.action_id):match('^(duplicates%.%a+)%.?(%d*)$')
         if not ACTIONS[action] then caddy.stop('Duplicate Hider no conoce esa acción') end
-        return ACTIONS[action](request, tonumber(place))
+        return ACTIONS[action](request, tonumber(id))
     end)
 end
 
--- A click only brings back an id that is in the manifest, so the ids name a copy by its place.
+-- Each button carries the id of its copy: the copies may have changed since they were shown.
 local PLACES = 8
 local function buttons(it)
     local out, members, seen = {}, it.mine, false
@@ -404,13 +412,13 @@ local function buttons(it)
     for place = 1, #members > 1 and math.min(PLACES, #members) or 0 do
         local item = members[place]
         if item.installed and item.id ~= it.id then
-            out[#out + 1] = {id = 'duplicates.play.' .. place, label = 'Jugar la copia: ' .. item.label}
+            out[#out + 1] = {id = 'duplicates.play.' .. item.id, label = 'Abrir la copia: ' .. item.label}
         end
     end
     for place = 1, #members > 1 and math.min(PLACES, #members) or 0 do
         local item = members[place]
         if not item.hidden and item.id ~= it.shown then
-            out[#out + 1] = {id = 'duplicates.show.' .. place, label = 'Mostrar la copia: ' .. item.label}
+            out[#out + 1] = {id = 'duplicates.show.' .. item.id, label = 'Mostrar la copia: ' .. item.label}
         end
     end
     if it.shown then
@@ -422,7 +430,7 @@ local function buttons(it)
         for _, set in ipairs(it.sets) do
             if set ~= it.mine and set[1] == item then
                 local store = item.rank ~= ranks.other and ' (' .. labels[stores[item.rank]] .. ')' or ''
-                out[#out + 1] = {id = 'duplicates.same.' .. place, label = 'Mismo juego: '
+                out[#out + 1] = {id = 'duplicates.same.' .. item.id, label = 'Mismo juego: '
                     .. (item.year or 'sin año') .. store, on = false}
             end
         end

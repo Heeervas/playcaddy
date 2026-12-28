@@ -39,7 +39,7 @@ test('he says how he got it in the menu, changes it and takes it back', function
     press('lootlog.record.bought')
     same(ticked(), 'Lo compré')
     same(view('settings.lootlog').payload.rows, { { label = 'Comprados', value = '1' } })
-    same(press('lootlog.record.bought').message, 'Olvidado cómo conseguiste Faro')
+    same(press('lootlog.record.bought').message, 'Quitado cómo conseguiste Faro')
     same(ticked(), '')
     same(row_shown(), 'Con una suscripción (XCloud), según Playnite')
     fails(press('lootlog.record.none'), 'LootLog no conoce esa opción')

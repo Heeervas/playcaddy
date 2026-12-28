@@ -23,8 +23,15 @@ end
 
 -- The lists as they came from Playnite: { name, ids } in his order.
 local function migrated()
-    local lists, places = {}, {}
-    local games = caddy.page({ in_lists = true, include_hidden = true, fields = { 'lists' } })
+    local lists, places, games, after = {}, {}, {}, 0
+    -- All of them: a list that he changes is stored whole.
+    while after do
+        local some
+        some, after = caddy.page({ in_lists = true, include_hidden = true, after_id = after, fields = { 'lists' } })
+        for _, game in ipairs(some) do
+            games[#games + 1] = game
+        end
+    end
     for _, game in ipairs(games) do
         for _, entry in ipairs(game.lists) do
             local at = is_named(entry, lists)

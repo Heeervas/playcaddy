@@ -53,6 +53,13 @@ test('he changes the list from Playnite and it stays as he left it', function()
     same(kv.lists, { { name = 'Para el verano', ids = { 2, 1 } } })
 end)
 
+test('a list that comes in several pages is kept whole when he changes it', function()
+    start()
+    page_size, shelf[2].lists = 1, json_array()
+    same(press('listicles.list.Para el verano').message, 'Mar está en «Para el verano»')
+    same(kv.lists, { { name = 'Para el verano', ids = { 5, 1, 2 } } })
+end)
+
 test('a new list is a name in the settings, and one that has games stays without it', function()
     start(' Con  amigos, para el VERANO,, ')
     same(labels(), '-Lista «Para el verano», -Lista «Con amigos»')

@@ -15,7 +15,7 @@ test('counts the mods and the news of the followed ones', function()
     same(asked[1].auth_handle, 'handle-nexus-mods')
     same(view('game.badges').payload.badges, json_array({ { label = '1 mod con novedades', tone = 'accent' } }))
     same(view('details.details').payload.rows, json_array({ { label = 'Mods en Nexus Mods', value = '1.204' }, { label = 'Mods que sigues', value = '2' },
-        { label = 'De ellos, con novedades', value = '1' }, { label = 'Mirado el', value = '1/1/2026' } }))
+        { label = 'De ellos, con novedades', value = '1' }, { label = 'Última consulta', value = '1/1/2026' } }))
 end)
 
 test('asks for no news when he follows nothing', function()
