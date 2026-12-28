@@ -1,417 +1,677 @@
--- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local null, array = {}, {}
-local function is_list(v) return getmetatable(v) == array end
-local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+-- How many extras (DLC) the store sells for a game, and which are new since the last look.
+local SERVICE = 'La tienda'
 
-local function utf8(n)
-    local function tail(x) return 128 + math.floor(x) % 64 end
-    if n < 128 then return string.char(n) end
-    if n < 2048 then return string.char(192 + math.floor(n / 64), tail(n)) end
-    if n < 65536 then return string.char(224 + math.floor(n / 4096), tail(n / 64), tail(n)) end
-    return string.char(240 + math.floor(n / 262144), tail(n / 4096), tail(n / 64), tail(n))
+-- ==== Shared lines: the metadata plugins carry these same ones, because no plugin may
+-- ==== read another's files. Change them in all of them, or in none.
+
+local find, match, sub, byte, char = string.find, string.match, string.sub, string.byte, string.char
+local floor, concat = math.floor, table.concat
+
+-- Lua 5.1 has no array type: decoded arrays carry a marker, so [] stays an array.
+local JSON_NULL, ARRAY = {}, {}
+
+local function json_array(items)
+    return setmetatable(items or {}, ARRAY)
 end
 
-local function decode(s)
-    assert(type(s) == 'string' and #s <= 65536)
-    local pos, sub, find = 1, string.sub, string.find
-    local function peek()
-        local c = sub(s, pos, pos)
-        if c > ' ' then return c end
-        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
-        return sub(s, pos, pos)
+local function is_json_array(value)
+    return getmetatable(value) == ARRAY
+end
+
+local function utf8(code)
+    if code < 128 then
+        return char(code)
+    elseif code < 2048 then
+        return char(192 + floor(code / 64), 128 + code % 64)
+    elseif code < 65536 then
+        return char(224 + floor(code / 4096), 128 + floor(code / 64) % 64, 128 + code % 64)
     end
-    local function hex()
-        local h = s:match('^%x%x%x%x', pos)
-        pos = pos + 4
-        return tonumber(assert(h), 16)
+    return char(240 + floor(code / 262144), 128 + floor(code / 4096) % 64,
+        128 + floor(code / 64) % 64, 128 + code % 64)
+end
+
+local UNESCAPE = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+setmetatable(UNESCAPE, { __index = function() error('bad escape') end })
+
+-- Undo one level of JSON string escaping.
+local function unescape(raw)
+    local slash = find(raw, '\\', 1, true)
+    if not slash then
+        return raw
     end
-    local function quoted()
-        local parts
-        pos = pos + 1
+    if not find(raw, '\\u', slash, true) then
+        return (raw:gsub('\\(.)', UNESCAPE))
+    end
+    local parts, from = {}, 1
+    while slash do
+        parts[#parts + 1] = sub(raw, from, slash - 1)
+        local kind = sub(raw, slash + 1, slash + 1)
+        from = slash + 2
+        if kind == 'u' then
+            local code = tonumber(assert(raw:match('^%x%x%x%x', from), 'bad unicode escape'), 16)
+            from = from + 4
+            if code >= 55296 and code <= 57343 then
+                local low = tonumber(raw:match('^\\u([dD][c-fC-F]%x%x)', from) or '0', 16)
+                if code < 56320 and low > 0 then
+                    code = 65536 + (code - 55296) * 1024 + low - 56320
+                    from = from + 6
+                else
+                    code = 65533
+                end
+            end
+            parts[#parts + 1] = utf8(code)
+        else
+            parts[#parts + 1] = UNESCAPE[kind]
+        end
+        slash = find(raw, '\\', from, true)
+    end
+    parts[#parts + 1] = sub(raw, from)
+    return concat(parts)
+end
+
+local LITERALS = { [116] = { 'true', true }, [102] = { 'false', false }, [110] = { 'null', JSON_NULL } }
+
+-- Parse one JSON value of `s` at `pos` in a single forward pass; return it and
+-- the position after it. `embedded` reads JSON that is itself inside a JSON
+-- string (a broker HTTP body): a quote is \" and a newline between tokens is \n,
+-- so a large body needs no separate unescape pass. With `keep`, members under
+-- other names are skipped, never copied. With `body_keep`, a string member
+-- "body" of the outer object is itself parsed as embedded JSON.
+local function parse(s, pos, embedded, keep, body_keep)
+    local quote = embedded and 92 or 34
+    local width = embedded and 2 or 1
+    -- Sibling objects repeat their member names, so remember which member text
+    -- followed which (the depth stands for an object's start) and try that first:
+    -- comparing it is cheaper than parsing it.
+    local follows, names = {}, {}
+    local value
+
+    -- Next token: its position and first byte.
+    local function token(p)
         while true do
-            local stop = assert(find(s, '["\\%c]', pos))
-            local text, c = sub(s, pos, stop - 1), sub(s, stop, stop)
-            pos = stop + 1
-            if not parts and c == '"' then return text end
-            parts = parts or {}
-            parts[#parts + 1] = text
-            if c == '"' then return table.concat(parts) end
-            assert(c == '\\')
-            local esc = s:sub(pos, pos)
-            pos = pos + 1
-            if esc == 'u' then
-                local n = hex()
-                if n >= 55296 and n <= 56319 then
-                    assert(s:sub(pos, pos + 1) == '\\u')
-                    pos = pos + 2
-                    local low = hex()
-                    assert(low >= 56320 and low <= 57343)
-                    n = 65536 + (n - 55296) * 1024 + low - 56320
+            local b = byte(s, p) or 0
+            if b == 92 and embedded then
+                local escape = byte(s, p + 1)
+                if escape == 34 then
+                    return p, b
                 end
-                assert(n < 55296 or n > 57343)
-                parts[#parts + 1] = utf8(n)
+                assert(escape == 110 or escape == 114 or escape == 116, 'unexpected escape')
+                p = p + 2
+            elseif b > 32 or b == 0 then
+                return p, b
             else
-                parts[#parts + 1] = assert(escapes[esc])
+                p = assert(match(s, '^%s+()', p), 'control character')
             end
         end
     end
-    local function value(depth, keep_nulls)
-        assert(depth <= 16)
-        local c = peek()
-        if c == '"' then return quoted() end
-        if c == '{' or c == '[' then
-            local result, close = {}, c == '{' and '}' or ']'
-            pos = pos + 1
-            if peek() ~= close then
-                local seen = c == '{' and {}
-                while true do
-                    if seen then
-                        assert(peek() == '"')
-                        local key = quoted()
-                        assert(not seen[key] and peek() == ':')
-                        seen[key] = true
-                        pos = pos + 1
-                        -- Steam data with an explicit null field is not an empty catalog.
-                        local v = value(depth + 1, key == 'data')
-                        if keep_nulls or v ~= null then result[key] = v end
-                    else
-                        -- Keep null array slots so ipairs reaches later elements.
-                        result[#result + 1] = value(depth + 1)
-                    end
-                    local delimiter = peek()
-                    if delimiter == close then break end
-                    assert(delimiter == ',')
-                    pos = pos + 1
+
+    -- Read or skip the string whose opening quote is at `p`.
+    local function text(p, wanted)
+        local from = p + width
+        local stop = find(s, '"', from, true)
+        while byte(s, stop - width) == 92 do
+            -- The quote is escaped unless the backslashes before it pair up.
+            if byte(s, stop - 2 * width) == 92 then
+                local slash = stop - width
+                while slash > from and byte(s, slash - 1) == 92 do
+                    slash = slash - 1
+                end
+                if (stop - slash) % (2 * width) == width - 1 then
+                    break
                 end
             end
-            pos = pos + 1
-            if c == '[' then setmetatable(result, array) end
-            return result
+            stop = find(s, '"', stop + 1, true)
         end
-        local token = assert(s:match('^[%w%.%+%-]+', pos))
-        pos = pos + #token
-        if token == 'null' then return null end
-        if token == 'true' then return true end
-        if token == 'false' then return false end
-        if #token <= 16 and token:match('^[1-9]%d*$') then return tonumber(token) end
-        local mantissa = token:gsub('[eE][+-]?%d+$', '')
-        assert(not mantissa:match('^%-?0%d'))
-        assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
-        local number = assert(tonumber(token))
-        assert(math.abs(number) < math.huge)
-        return number
+        assert(not embedded or byte(s, stop - 1) == 92, 'unterminated string')
+        if not wanted then
+            return nil, stop + 1
+        end
+        local raw = sub(s, from, stop - width)
+        if embedded then
+            raw = unescape(raw)
+        end
+        return unescape(raw), stop + 1
     end
-    local result = value(0)
-    assert(peek() == '')
-    return result
-end
 
-local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
-    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
-for i = 0, 31 do
-    local c = string.char(i)
-    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
-end
+    local function object(p, depth)
+        local result, last = {}, depth
+        while true do
+            local lead = follows[last]
+            local after = p + (lead and #lead or 0)
+            local key, nested
+            if lead and sub(s, p, after - 1) == lead then
+                key, p = names[lead], after
+            else
+                local from, b = p, nil
+                p, b = token(p)
+                if b == 125 then
+                    return result, p + 1
+                end
+                if last ~= depth then
+                    assert(b == 44, 'expected a comma')
+                    p, b = token(p + 1)
+                end
+                assert(b == quote, 'expected a member name')
+                key, p = text(p, true)
+                p, b = token(p)
+                assert(b == 58, 'expected a colon')
+                p = match(s, '^ *()', p + 1)
+                lead = sub(s, from, p - 1)
+                nested = body_keep and depth == 1 and key == 'body' and byte(s, p) == 34
+                key = (not keep or keep[key]) and key
+                follows[last], names[lead] = lead, key
+            end
+            last = lead
 
--- Only encode locally built objects, lists, strings, booleans and integers.
-local encoded_fields = {}
-local function encode(v)
-    if v == null or v == nil then return 'null' end
-    if type(v) == 'number' then return string.format('%.0f', v) end
-    if type(v) == 'boolean' then return tostring(v) end
-    if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
-    end
-    local out = {}
-    if #v > 0 or is_list(v) then
-        for i, item in ipairs(v) do out[i] = encode(item) end
-        return '[' .. table.concat(out, ',') .. ']'
-    end
-    for k, item in pairs(v) do
-        -- Object keys are the plugin's fixed vocabulary, not user data.
-        encoded_fields[k] = encoded_fields[k] or encode(k) .. ':'
-        out[#out + 1] = encoded_fields[k] .. encode(item)
-    end
-    table.sort(out) -- Stable field order for write identities (fixed-size objects).
-    return '{' .. table.concat(out, ',') .. '}'
-end
-
--- Retry fingerprint, not authentication. Both products stay exact in Lua doubles.
-local function write_key(op, payload)
-    local a, b, byte_at = 0, 0, string.byte
-    for i = 1, #payload, 2 do
-        local hi, lo = byte_at(payload, i, i + 1)
-        local word = hi * 256 + (lo or 0)
-        a = (a * 65537 + word) % 4294967291
-        b = (b * 65539 + word) % 4294967279
-    end
-    return string.format('check-dlc:%s:%d:%08x%08x', op, #payload, a, b)
-end
-
-local function rpc(method, args, op)
-    local payload = encode(args)
-    if op then
-        -- Writes always have nonempty named params. Reuse the exact bytes hashed.
-        payload = '{"idempotency_key":"' .. write_key(op, payload) .. '",' .. payload:sub(2)
-    end
-    local ok, raw = pcall(host_call, method, payload)
-    if not ok then return nil end
-    local parsed, result = pcall(decode, raw)
-    if not parsed or result == false or result == null then return nil end
-    if type(result) == 'table' and (result.error or result.ok == false) then
-        -- Some transports mark non-2xx as failed but still include the status.
-        local status = result.status_code or result.status
-        if method ~= 'http.request' or not status or status == 200 then return nil end
-    end
-    return result
-end
-
-local function valid_id(id)
-    return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
-end
-
-local function failure(reason)
-    return encode({ok = false, error = reason})
-end
-
-function initialize() return '{"protocol":1}' end
-function shutdown() return '{"ok":true}' end
-
-local function save(key, value)
-    return rpc('kv.set', {key = key, value = value}, 'kv')
-end
-
-local function ui(slot, component, payload)
-    return encode({slot = slot, component = component, payload = payload})
-end
-
-function library_sync() return 'null' end
-
-local stores = {steam = true, gog = true, epic = true}
--- The RPC envelope's plugin_id names us, not the game's provider.
-local dispatch_sources = {'primary_source', 'store', 'source'}
-local game_sources = {'primary_source', 'store', 'source', 'plugin_id'}
-local product_fields = {steam_app_id = 'steam', steam_appid = 'steam', appid = 'steam',
-    gog_product_id = 'gog', gog_id = 'gog', epic_id = 'epic', store_game_id = true, external_id = true}
-
-local function product_id(store, value)
-    if valid_id(value) then return encode(value) end
-    if type(value) ~= 'string' or #value > 128 then return nil end
-    if store == 'epic' then return value:match('^[%w_%-]+$') end
-    if #value <= 16 then return value:match('^[1-9]%d*$') end
-end
-
--- All supplied source claims must agree. Neither a numeric ID nor an appid
--- field by itself establishes provenance. Never use a library ID as a store ID.
-local function identify(p)
-    if p.game ~= nil and (type(p.game) ~= 'table' or is_list(p.game)) then return nil end
-    if p.game_id ~= nil and not valid_id(p.game_id) then return nil end
-    local game = p.game or {}
-    local id = p.game_id or game.id
-    if not valid_id(id) or (game.id ~= nil and game.id ~= id) then return nil end
-    local records = {p, game}
-    for _, owner in ipairs({p, game}) do
-        if owner.sources ~= nil then
-            if not is_list(owner.sources) then return nil end
-            for _, source in ipairs(owner.sources) do
-                if type(source) ~= 'table' or source == null or is_list(source) then return nil end
-                if source.game_id ~= nil and source.game_id ~= id then return nil end
-                records[#records + 1] = source
+            -- Most members are short; one pattern reads or skips them.
+            local digits, stop
+            if key then
+                digits, stop = match(s, '^(%d+)()[,}]', p)
+            else
+                stop = match(s, '^%w+()[,}]', p) or match(s, '^%[[%w,]*%]()', p)
+            end
+            if stop then
+                if key then
+                    result[key] = tonumber(digits)
+                end
+                p = stop
+            else
+                local member
+                member, p = value(p, key, depth, nested)
+                if key and member ~= JSON_NULL then
+                    result[key] = member
+                end
             end
         end
     end
-    local store, product
-    for _, record in ipairs(records) do
-        for _, key in ipairs(record == p and dispatch_sources or game_sources) do
-            if record[key] ~= nil then
-                if type(record[key]) ~= 'string' then return nil end
-                local name = record[key]:lower():gsub('%-library$', '')
-                if not stores[name] or (store and store ~= name) then return nil end
-                store = name
+
+    local function list(p, wanted, depth)
+        local result, n = json_array(), 0
+        local start, b = token(p)
+        if b == 93 then
+            return result, start + 1
+        end
+        while true do
+            n = n + 1
+            result[n], p = value(p, wanted, depth)
+            p, b = token(p)
+            if b == 93 then
+                return result, p + 1
             end
+            assert(b == 44, 'expected a comma')
+            p = p + 1
         end
     end
-    if not store then return nil end
-    for _, record in ipairs(records) do
-        for key, value in pairs(record) do
-            local provider = product_fields[key]
-            if provider then
-                if provider ~= true and provider ~= store then return nil end
-                local current = product_id(store, value)
-                if not current or (product and current ~= product) then return nil end
-                product = current
+
+    -- `nested`: the string at `p` holds a JSON document of its own.
+    function value(p, wanted, depth, nested)
+        local b, after = byte(s, p, p + 1)
+        if b == 92 and after == 34 and embedded then
+            -- With no escape inside, the next backslash closes the string.
+            local slash = find(s, '\\', p + 2, true)
+            if byte(s, slash + 1) == 34 then
+                return wanted and sub(s, p + 2, slash - 1), slash + 2
             end
+            return text(p, wanted)
+        elseif nested then
+            local document, stop = parse(s, p + 1, true, body_keep)
+            assert(byte(s, stop) == 34, 'trailing text in body')
+            return document, stop + 1
+        elseif b ~= 123 and b ~= 34 then
+            p, b = token(p)
         end
+        if b == quote then
+            return text(p, wanted)
+        elseif b == 123 or b == 91 then
+            assert(depth < 32, 'json is nested too deeply')
+            if b == 123 then
+                return object(p + 1, depth + 1)
+            end
+            return list(p + 1, wanted, depth + 1)
+        end
+        local literal = LITERALS[b]
+        if literal then
+            local stop = p + #literal[1]
+            assert(sub(s, p, stop - 1) == literal[1], 'bad literal')
+            return literal[2], stop
+        end
+        local _, stop = find(s, '^-?%d+[,}]', p)
+        if stop then
+            stop = stop - 1
+        else
+            _, stop = find(s, '^-?%d+%.?%d*[eE]?[+-]?%d*', p)
+            assert(stop, 'unexpected token')
+        end
+        return assert(tonumber(sub(s, p, stop)), 'bad number'), stop + 1
     end
-    if not product then return nil end
-    return {game_id = id, store = store, product = product,
-        key = store .. ':' .. product .. ':' .. encode(id), game = p.game or p}
+
+    value, pos = value(pos, true, 0)
+    return value, (token(pos))
 end
 
-local function resolve(p)
-    -- An ID-only dispatch needs a broker record. Never fill in missing or
-    -- contradictory supplied provenance by silently switching stores.
-    if p.game ~= nil or p.sources ~= nil or not valid_id(p.game_id) then return identify(p) end
-    for _, key in ipairs(dispatch_sources) do
-        if p[key] ~= nil then return identify(p) end
+-- Decode a whole document; return the value, or nil and an error.
+local function json_decode(text, keep, body_keep)
+    if type(text) ~= 'string' then
+        return nil, 'json input must be a string'
     end
-    for key in pairs(product_fields) do
-        if p[key] ~= nil then return identify(p) end
+    local ok, value, pos = pcall(parse, text, 1, false, keep, body_keep)
+    if not ok then
+        return nil, tostring(value)
+    elseif pos <= #text then
+        return nil, 'trailing characters after json'
+    elseif value == JSON_NULL then
+        return nil
     end
-    local result = rpc('games.query', {game_id = p.game_id, include_hidden = true, hide_secondary_duplicates = false})
-    if type(result) ~= 'table' or not is_list(result.games) or result.has_more or result.truncated then return nil end
+    return value
+end
+
+local ESCAPE = { ['"'] = '\\"', ['\\'] = '\\\\', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
+setmetatable(ESCAPE, { __index = function(_, c) return string.format('\\u%04x', byte(c)) end })
+
+local function json_string(text)
+    if not find(text, '^[^"\\%c]*$') then
+        text = text:gsub('["\\%c]', ESCAPE)
+    end
+    return '"' .. text .. '"'
+end
+
+-- Encode on one line with sorted keys, so equal values give equal text.
+local function json_encode(value)
+    local kind = type(value)
+    if kind == 'string' then
+        return json_string(value)
+    elseif kind == 'number' then
+        assert(value == value and value > -math.huge and value < math.huge, 'number is not finite')
+        return value == floor(value) and string.format('%.0f', value) or tostring(value)
+    elseif kind ~= 'table' or value == JSON_NULL then
+        return kind == 'boolean' and tostring(value) or 'null'
+    end
+    local parts = {}
+    if is_json_array(value) or value[1] ~= nil then
+        for i = 1, #value do
+            parts[i] = json_encode(value[i])
+        end
+        return '[' .. concat(parts, ',') .. ']'
+    end
+    for key in pairs(value) do
+        parts[#parts + 1] = key
+    end
+    table.sort(parts)
+    for i, key in ipairs(parts) do
+        parts[i] = json_string(key) .. ':' .. json_encode(value[key])
+    end
+    return '{' .. concat(parts, ',') .. '}'
+end
+
+
+-- ---- Talking to the app ----
+
+-- When this request was made, in seconds: Lua has no clock.
+local NOW = 0
+-- The sentence that ended the request, for the owner.
+local said
+
+local function stop(sentence)
+    said = sentence
+    error(sentence, 0)
+end
+
+local function call(method, params)
+    local ok, raw = pcall(host_call, method, json_encode(params))
+    local reply = ok and json_decode(raw)
+    return type(reply) == 'table' and reply or nil
+end
+
+-- Names a write by its content, so that a repeated job is answered and not applied twice.
+local function digest(text)
+    local a, b = 5381, 52711
+    local padded = text .. '\0\0\0'
+    for i = 1, #text, 4 do
+        local w, x, y, z = byte(padded, i, i + 3)
+        local word = ((w * 256 + x) * 256 + y) * 256 + z
+        a = (a * 65599 + word) % 2147483647
+        b = (b * 65537 + word) % 2147483629
+    end
+    return string.format('%d-%08x%08x', #text, a, b)
+end
+
+local function write(method, params)
+    params.idempotency_key = method .. ':' .. digest(json_encode(params))
+    local reply = call(method, params)
+    return reply and reply.ok == true and reply or nil
+end
+
+local function stored(key)
+    local reply = call('kv.get', { key = key })
+    return reply and reply.value
+end
+
+local function store(key, value)
+    if not write('kv.set', { key = key, value = value }) then
+        stop('PlayCaddy no ha podido guardar el resultado')
+    end
+end
+
+-- The app adds the owner's key to a request that carries this word. The key itself never comes here.
+local function key_handle(provider)
+    local reply = call('auth.request', { provider = provider, interactive = false })
+    if reply and reply.ok == true and type(reply.handle) == 'string' then
+        return reply.handle
+    end
+    stop('falta la clave de ' .. SERVICE .. '; se pone en los ajustes de este complemento')
+end
+
+local function url_encode(text)
+    return (tostring(text or ''):gsub('[^%w%-%._~]', function(c)
+        return string.format('%%%02X', byte(c))
+    end))
+end
+
+local function pause_text(seconds)
+    if seconds <= 90 then
+        return 'un minuto'
+    elseif seconds < 5400 then
+        return math.ceil(seconds / 60) .. ' minutos'
+    end
+    return math.ceil(seconds / 3600) .. ' horas'
+end
+
+-- One request to the provider. `keep` names the members of its JSON that are read; without it the body
+-- comes as text. Nothing for "not found"; anything else that is not an answer ends the request.
+local function ask(request, keep)
+    local pause = stored('pause_until')
+    if type(pause) == 'number' and pause > NOW then
+        stop(SERVICE .. ' ha pedido una pausa; prueba dentro de ' .. pause_text(pause - NOW))
+    end
+    request.timeout_ms, request.max_response_bytes = 10000, 900000
+    local ok, raw = pcall(host_call, 'http.request', json_encode(request))
+    if not ok then
+        stop('no se ha podido hablar con ' .. SERVICE .. '; prueba más tarde')
+    end
+    -- A page of HTML in place of the JSON still has its status.
+    local reply = keep and json_decode(raw, nil, keep) or json_decode(raw)
+    if type(reply) ~= 'table' then
+        stop(SERVICE .. ' ha contestado algo que no se entiende')
+    end
+    local status = tonumber(reply.status_code) or 0
+    if status == 429 then
+        local wait = math.max(60, math.ceil((tonumber(reply.retry_after_ms) or 0) / 1000))
+        write('kv.set', { key = 'pause_until', value = NOW + math.min(wait, 86400) })
+        stop(SERVICE .. ' ha pedido una pausa; prueba dentro de ' .. pause_text(wait))
+    elseif status == 401 or status == 403 then
+        stop(request.auth_handle and SERVICE .. ' no ha aceptado la clave que hay en los ajustes'
+            or SERVICE .. ' no deja que PlayCaddy le pregunte en este momento')
+    elseif status == 404 then
+        return nil
+    elseif status ~= 200 then
+        stop(SERVICE .. ' tiene un problema en este momento (respuesta ' .. floor(status) .. '); prueba más tarde')
+    elseif type(reply.body) ~= (keep and 'table' or 'string') then
+        stop(SERVICE .. ' ha contestado algo que no se entiende')
+    end
+    return reply.body
+end
+
+-- ---- Games ----
+
+local function query_game(id, fields)
+    local reply = call('games.query', { game_id = id, include_hidden = true, fields = fields })
+    local games = reply and reply.games
+    return type(games) == 'table' and type(games[1]) == 'table' and games[1].id == id and games[1] or nil
+end
+
+-- The app sends the row with the request; a queued job has only its id.
+local function wanted_game(p)
+    if type(p.game) == 'table' and p.game.id then
+        return p.game
+    elseif type(p.game_id) ~= 'number' then
+        stop('hace falta un juego; ábrelo y pruébalo desde su ficha')
+    end
+    return query_game(p.game_id) or stop('ese juego ya no está en la biblioteca')
+end
+
+-- The game's id in a store, from the library plugin that brought it.
+local function store_id(game, library, pattern)
+    for _, source in ipairs(type(game.sources) == 'table' and game.sources or {}) do
+        if source.plugin_id == library then
+            return match(tostring(source.store_game_id or ''), pattern or '^%d+$')
+        end
+    end
+    return nil
+end
+
+-- What the one link of the game that fits `pattern` captures. Two different ones say nothing.
+local function linked(game, pattern)
     local found
-    for _, game in ipairs(result.games) do
-        if type(game) == 'table' and game.id == p.game_id then
-            if found then return nil end
-            found = game
+    for _, link in ipairs(type(game.links) == 'table' and game.links or {}) do
+        local id = match(tostring(link.url or ''), pattern)
+        if id and found and found ~= id then
+            return nil
         end
+        found = found or id
     end
-    if found then return identify({game = found}) end
+    return found
 end
 
-local function response_body(body)
-    if is_list(body) then
-        local chars = {}
-        for i, b in ipairs(body) do
-            if type(b) ~= 'number' or b % 1 ~= 0 or b < 0 or b > 255 then return nil end
-            chars[i] = string.char(b)
-        end
-        body = table.concat(chars)
+local FOLD = {}
+for plain, letters in pairs({
+    a = 'àáâãäåÀÁÂÃÄÅ', c = 'çÇ', e = 'èéêëÈÉÊË', i = 'ìíîïÌÍÎÏ',
+    n = 'ñÑ', o = 'òóôõöøÒÓÔÕÖØ', u = 'ùúûüÙÚÛÜ', y = 'ýÿÝ',
+}) do
+    for letter in letters:gmatch('\195[\128-\191]') do
+        FOLD[letter] = plain
     end
-    if type(body) == 'string' then
-        local ok, parsed = pcall(decode, body)
-        if not ok then return nil end
-        body = parsed
-    end
-    if type(body) == 'table' and body ~= null then return body end
 end
 
-local function catalog(ref)
-    if ref.store == 'epic' then return ref.game.available_dlc, 'missing_local_catalog' end
-    local url = 'https://store.steampowered.com/api/appdetails?appids=' .. ref.product .. '&filters=dlc'
-    if ref.store == 'gog' then
-        url = 'https://api.gog.com/products/' .. ref.product .. '?expand=downloads,related_products'
-    end
-    local response = rpc('http.request', {url = url})
-    if type(response) ~= 'table' then return nil, 'request_failed' end
-    local status = response.status_code or response.status
-    if status == 429 then return nil, 'rate_limited' end
-    if status ~= 200 then return nil, 'http_error' end
-    local body = response_body(response.body)
-    if not body then return nil, 'invalid_response' end
-    if ref.store == 'steam' then
-        local entry = body[ref.product]
-        if type(entry) ~= 'table' or entry.success ~= true or type(entry.data) ~= 'table' then
-            return nil, 'invalid_response'
-        end
-        local app = entry.data.steam_appid
-        if app ~= nil and product_id('steam', app) ~= ref.product then return nil, 'wrong_product' end
-        if next(entry.data) == nil then return setmetatable({}, array) end
-        return entry.data.dlc, 'missing_catalog'
-    end
-    if product_id('gog', body.id) ~= ref.product then return nil, 'wrong_product' end
-    if body.expanded_dlcs then return body.expanded_dlcs end
-    if body.dlcs then return body.dlcs end
-    local related = body.related_products
-    if is_list(related) then
-        -- A related game or bundle is not necessarily a DLC. Require an
-        -- explicit classification instead of silently reporting a false zero.
-        local dlcs = setmetatable({}, array)
-        for _, item in ipairs(related) do
-            if type(item) ~= 'table' or (item.is_dlc == nil and type(item.type) ~= 'string') then
-                return nil, 'invalid_catalog'
-            end
-            if item.is_dlc == true or item.type == 'dlc' then dlcs[#dlcs + 1] = item end
-        end
-        return dlcs
-    end
-    if type(related) == 'table' then return related.dlcs or related.dlc, 'missing_catalog' end
-    return nil, 'missing_catalog'
+-- Letters and digits only: "Nova™: II" and "nova ii" are one title.
+local function title_key(name)
+    name = tostring(name or ''):gsub('\195[\128-\191]', FOLD):gsub('\226\132\162', ''):gsub('\194[\169\174]', '')
+        :gsub('\226\128[\144-\191]', ''):gsub('&', ' and '):lower():gsub('[%s%p%c]+', '')
+    return name
 end
 
-local function collect(set, items, store)
-    if not is_list(items) then return false end
-    for _, item in ipairs(items) do
-        local value = item
-        if type(item) == 'table' then
-            if item.store ~= nil and item.store ~= store then return false end
-            value = item.id or item.appid
-        end
-        local id = product_id(store, value)
-        if not id then return false end
-        set[id] = true
-    end
-    return true
+-- ---- What the owner sees ----
+
+local function thousands(n)
+    local text = string.format('%d', floor(n))
+    return (text:reverse():gsub('(%d%d%d)', '%1.'):reverse():gsub('^%.', ''))
 end
 
-local function check(p)
-    local ref = resolve(p)
-    if not ref then return failure('invalid_provenance') end
-    local items, reason = catalog(ref)
-    if not items then return failure(reason) end
-    local available, owned = {}, {}
-    if not collect(available, items, ref.store) then return failure('invalid_catalog') end
-    local result = rpc('kv.get', {key = 'ownership:' .. ref.key})
-    if type(result) ~= 'table' then return failure('ownership_unavailable') end
-    local saved = result.value
-    if saved == nil then saved = {} end
-    if type(saved) ~= 'table' or is_list(saved) then return failure('invalid_ownership') end
-    for _, source in ipairs({ref.game, saved}) do
-        for _, key in ipairs({'owned_dlc', 'installed_dlc', 'owned_dlc_ids', 'installed_dlc_ids'}) do
-            if source[key] ~= nil and not collect(owned, source[key], ref.store) then
-                return failure('invalid_ownership')
-            end
-        end
-    end
-    local total, count = 0, 0
-    for id in pairs(available) do
-        if id ~= ref.product then
-            total = total + 1
-            if owned[id] then count = count + 1 end
-        end
-    end
-    local status = {game_id = ref.game_id, store = ref.store, product = ref.product,
-        total = total, owned = count, unowned = total - count}
-    if not save('status:' .. ref.key, status) then return failure('cache_failed') end
-    status.ok = true
-    return encode(status)
+-- Days since 1970 to "28/12/2026".
+local function day_text(seconds)
+    local z = floor(seconds / 86400) + 719468
+    local era = floor(z / 146097)
+    local doe = z - era * 146097
+    local yoe = floor((doe - floor(doe / 1460) + floor(doe / 36524) - floor(doe / 146096)) / 365)
+    local doy = doe - (365 * yoe + floor(yoe / 4) - floor(yoe / 100))
+    local mp = floor((5 * doy + 2) / 153)
+    local month = mp < 10 and mp + 3 or mp - 9
+    return string.format('%d/%d/%d', doy - floor((153 * mp + 2) / 5) + 1, month, yoe + era * 400 + (month <= 2 and 1 or 0))
 end
 
-function metadata_resolve(raw) return check(decode(raw)) end
-function job_run(raw) return check(decode(raw)) end
-function action_invoke(raw)
-    local p = decode(raw)
-    if (p.action or p.action_id or p.id) ~= 'check-dlc.check' then return failure('unknown_action') end
-    return check(p)
+-- Closes a request that went well: counts the game once and leaves a line in the activity list.
+local function finish(p, game, line)
+    local totals = stored('totals')
+    totals = type(totals) == 'table' and totals or { games = 0 }
+    local seen = 'seen:' .. json_encode(game.id)
+    if not stored(seen) then
+        store(seen, true)
+        totals.games = (totals.games or 0) + 1
+    end
+    totals.at = NOW
+    store('totals', totals)
+    call('jobs.progress', { job_id = p.job_id, percent = 100, status = line })
+    return { ok = true, message = line }
 end
 
-local function count(n) return n == 0 or valid_id(n) end
+local function totals_rows()
+    local totals = stored('totals')
+    if type(totals) ~= 'table' or type(totals.at) ~= 'number' then
+        return { { label = 'Última consulta', value = 'Todavía ninguna' } }
+    end
+    return {
+        { label = 'Última consulta', value = day_text(totals.at) },
+        { label = 'Juegos consultados', value = thousands(totals.games or 0) },
+    }
+end
+
+-- Runs one request and turns whatever ended it into an answer.
+local function answer(raw, work)
+    said = nil
+    local ok, result = pcall(function()
+        local p = json_decode(raw)
+        p = type(p) == 'table' and p or {}
+        NOW = tonumber(p.now_s) or 0
+        return work(p)
+    end)
+    if ok then
+        return json_encode(result)
+    elseif said then
+        return json_encode({ ok = false, error = said })
+    end
+    return json_encode({ ok = false, error = 'el complemento ' .. SERVICE .. ' ha fallado por dentro', detail = tostring(result) })
+end
+
+-- `slots` has a function for each slot: it takes the game and answers a component and its payload, or nothing.
+local function show(raw, slots)
+    local shown = 'null'
+    answer(raw, function(p)
+        local slot = slots[p.slot]
+        local component, payload
+        if slot then
+            component, payload = slot(type(p.game) == 'table' and p.game or {})
+        end
+        if component then
+            shown = json_encode({ slot = p.slot, component = component, payload = payload })
+        end
+    end)
+    return shown
+end
+
+local function button(id, label)
+    return 'actions', { actions = { { id = id, label = label } } }
+end
+
+function initialize()
+    return '{"protocol":1}'
+end
+
+function library_sync()
+    return '{"ok":true,"skipped":true}'
+end
+
+function shutdown()
+    return '{"ok":true}'
+end
+
+-- ==== End of the shared lines
+
+local function shop_of(game)
+    local app = store_id(game, 'steam-library')
+    if app then
+        return 'Steam', app
+    end
+    local product = store_id(game, 'gog-library')
+    if product then
+        return 'GOG', product
+    end
+    return nil
+end
+
+local function numbers(list)
+    local out = json_array()
+    for _, item in ipairs(type(list) == 'table' and list or {}) do
+        local id = tonumber(type(item) == 'table' and item.id or item)
+        out[#out + 1] = id and string.format('%d', id) or nil
+    end
+    return out
+end
+
+-- The numbers of the extras on sale.
+local function extras(shop, id)
+    if shop == 'Steam' then
+        local body = ask({ url = 'https://store.steampowered.com/api/appdetails?l=english&cc=US&appids=' .. id },
+            { [id] = true, success = true, data = true, dlc = true })
+        local record = body and body[id]
+        if type(record) ~= 'table' or record.success ~= true or type(record.data) ~= 'table' then
+            stop('Steam no tiene ficha de este juego; puede que ya no esté a la venta')
+        end
+        return numbers(record.data.dlc)
+    end
+    local product = ask({ url = 'https://api.gog.com/products/' .. id .. '?locale=en-US' }, { dlcs = true, products = true, id = true })
+        or stop('GOG ya no tiene ficha de este juego')
+    return numbers(type(product.dlcs) == 'table' and product.dlcs.products)
+end
+
+local function key_of(game)
+    return 'extras:' .. json_encode(game.id)
+end
+
+local function known(game)
+    local data = game.id and stored(key_of(game))
+    return type(data) == 'table' and type(data.ids) == 'table' and data or nil
+end
+
+local function plural(count, one, many)
+    return thousands(count) .. ' ' .. (count == 1 and one or many)
+end
+
+local function refresh(p)
+    local game = wanted_game(p)
+    local shop, id = shop_of(game)
+    if not shop then
+        stop('este juego no es de Steam ni de GOG, y las otras tiendas no enseñan sus extras')
+    end
+    SERVICE = shop
+    local ids, before = extras(shop, id), known(game)
+    -- The first look has nothing to compare with, so nothing is new.
+    local fresh = 0
+    if before then
+        local seen = {}
+        for _, old in ipairs(before.ids) do
+            seen[old] = true
+        end
+        for _, extra in ipairs(ids) do
+            fresh = fresh + (seen[extra] and 0 or 1)
+        end
+    end
+    store(key_of(game), { shop = shop, ids = ids, fresh = fresh, at = NOW })
+    return finish(p, game, #ids == 0 and shop .. ' no vende extras de este juego'
+        or shop .. ' vende ' .. plural(#ids, 'extra', 'extras') .. (fresh > 0 and ', ' .. plural(fresh, 'nuevo', 'nuevos') or ''))
+end
+
+function metadata_resolve(raw)
+    return answer(raw, refresh)
+end
+job_run, action_invoke = metadata_resolve, metadata_resolve
 
 function ui_resolve(raw)
-    local p = decode(raw)
-    if p.slot == 'settings.check-dlc' then
-        return ui(p.slot, 'metadata-rows', {rows = {{label = 'Steam / GOG', value = 'Check on demand'},
-            {label = 'Epic', value = 'Local DLC metadata only'}}})
-    end
-    if p.slot ~= 'game.context_actions' and p.slot ~= 'details.check-dlc' and p.slot ~= 'game.badges' then
-        return 'null'
-    end
-    local ref = resolve(p)
-    if not ref then return 'null' end
-    if p.slot == 'game.context_actions' then
-        return ui(p.slot, 'actions', {actions = {{id = 'check-dlc.check', label = 'Check DLCs'}}})
-    end
-    local result = rpc('kv.get', {key = 'status:' .. ref.key})
-    local v = type(result) == 'table' and result.value
-    if type(v) ~= 'table' or v.store ~= ref.store or v.product ~= ref.product or v.game_id ~= ref.game_id
-        or not count(v.total) or not count(v.owned) or not count(v.unowned) or v.owned + v.unowned ~= v.total then
-        return 'null'
-    end
-    local ratio = encode(v.owned) .. '/' .. encode(v.total)
-    if p.slot == 'game.badges' then
-        return ui(p.slot, 'badges', {badges = {{label = 'DLC ' .. ratio}}})
-    end
-    return ui(p.slot, 'metadata-rows', {title = 'DLC Status', rows = {
-        {label = 'Owned', value = ratio}, {label = 'Unowned', value = encode(v.unowned)}}})
+    return show(raw, {
+        ['game.context_actions'] = function(game)
+            local shop = shop_of(game)
+            if shop then
+                return button('check-dlc.check', 'Mirar qué extras vende ' .. shop)
+            end
+        end,
+        ['game.badges'] = function(game)
+            local data = known(game)
+            if data and (data.fresh or 0) > 0 then
+                return 'badges', { badges = { { label = plural(data.fresh, 'extra nuevo', 'extras nuevos'), tone = 'accent' } } }
+            end
+        end,
+        ['details.check-dlc'] = function(game)
+            local data = known(game)
+            if not data then
+                return nil
+            end
+            local rows = { { label = 'Extras en ' .. data.shop, value = #data.ids > 0 and thousands(#data.ids) or 'Ninguno' } }
+            if (data.fresh or 0) > 0 then
+                rows[#rows + 1] = { label = 'Nuevos desde la vez anterior', value = thousands(data.fresh) }
+            end
+            rows[#rows + 1] = { label = 'Mirado el', value = day_text(data.at) }
+            return 'metadata-rows', { rows = rows }
+        end,
+        ['settings.check-dlc'] = function()
+            return 'metadata-rows', { rows = totals_rows() }
+        end,
+    })
 end

@@ -1,604 +1,693 @@
--- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local null = {}
-local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+-- The owner's achievements in his Steam games. The app adds his key and his Steam number to each request.
+local SERVICE = 'Steam'
 
-local function utf8(n)
-    local function tail(x) return 128 + math.floor(x) % 64 end
-    if n < 128 then return string.char(n) end
-    if n < 2048 then return string.char(192 + math.floor(n / 64), tail(n)) end
-    if n < 65536 then return string.char(224 + math.floor(n / 4096), tail(n / 64), tail(n)) end
-    return string.char(240 + math.floor(n / 262144), tail(n / 4096), tail(n / 64), tail(n))
+-- ==== Shared lines: the metadata plugins carry these same ones, because no plugin may
+-- ==== read another's files. Change them in all of them, or in none.
+
+local find, match, sub, byte, char = string.find, string.match, string.sub, string.byte, string.char
+local floor, concat = math.floor, table.concat
+
+-- Lua 5.1 has no array type: decoded arrays carry a marker, so [] stays an array.
+local JSON_NULL, ARRAY = {}, {}
+
+local function json_array(items)
+    return setmetatable(items or {}, ARRAY)
 end
 
-local function decode(s)
-    assert(type(s) == 'string' and #s <= 65536)
-    local pos = 1
-    local function peek()
-        pos = s:find('[^ \r\n\t]', pos) or #s + 1
-        return s:sub(pos, pos)
+local function is_json_array(value)
+    return getmetatable(value) == ARRAY
+end
+
+local function utf8(code)
+    if code < 128 then
+        return char(code)
+    elseif code < 2048 then
+        return char(192 + floor(code / 64), 128 + code % 64)
+    elseif code < 65536 then
+        return char(224 + floor(code / 4096), 128 + floor(code / 64) % 64, 128 + code % 64)
     end
-    local function hex()
-        local h = s:match('^%x%x%x%x', pos)
-        pos = pos + 4
-        return tonumber(assert(h), 16)
+    return char(240 + floor(code / 262144), 128 + floor(code / 4096) % 64,
+        128 + floor(code / 64) % 64, 128 + code % 64)
+end
+
+local UNESCAPE = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+setmetatable(UNESCAPE, { __index = function() error('bad escape') end })
+
+-- Undo one level of JSON string escaping.
+local function unescape(raw)
+    local slash = find(raw, '\\', 1, true)
+    if not slash then
+        return raw
     end
-    local function quoted()
-        local parts = {}
-        pos = pos + 1
-        while true do
-            local stop = assert(s:find('["\\%c]', pos))
-            parts[#parts + 1] = s:sub(pos, stop - 1)
-            pos = stop + 1
-            local c = s:sub(stop, stop)
-            if c == '"' then return table.concat(parts) end
-            assert(c == '\\')
-            local esc = s:sub(pos, pos)
-            pos = pos + 1
-            if esc == 'u' then
-                local n = hex()
-                if n >= 55296 and n <= 56319 then
-                    assert(s:sub(pos, pos + 1) == '\\u')
-                    pos = pos + 2
-                    local low = hex()
-                    assert(low >= 56320 and low <= 57343)
-                    n = 65536 + (n - 55296) * 1024 + low - 56320
+    if not find(raw, '\\u', slash, true) then
+        return (raw:gsub('\\(.)', UNESCAPE))
+    end
+    local parts, from = {}, 1
+    while slash do
+        parts[#parts + 1] = sub(raw, from, slash - 1)
+        local kind = sub(raw, slash + 1, slash + 1)
+        from = slash + 2
+        if kind == 'u' then
+            local code = tonumber(assert(raw:match('^%x%x%x%x', from), 'bad unicode escape'), 16)
+            from = from + 4
+            if code >= 55296 and code <= 57343 then
+                local low = tonumber(raw:match('^\\u([dD][c-fC-F]%x%x)', from) or '0', 16)
+                if code < 56320 and low > 0 then
+                    code = 65536 + (code - 55296) * 1024 + low - 56320
+                    from = from + 6
+                else
+                    code = 65533
                 end
-                assert(n < 55296 or n > 57343)
-                parts[#parts + 1] = utf8(n)
-            else
-                parts[#parts + 1] = assert(escapes[esc])
             end
-        end
-    end
-    -- The player and global lists share one VM budget. Match only complete
-    -- compact rows; other field orders, escapes and extra fields fall back to
-    -- the normal JSON parser without advancing pos.
-    local function steam_row()
-        local api, flag, time, after = s:match('^{"apiname":"([^"\\%c]+)","achieved":([01]),"unlocktime":(%d+)()', pos)
-        local row
-        if api and #time <= 15 and not time:match('^0%d') then
-            row = {apiname = api, achieved = tonumber(flag), unlocktime = tonumber(time)}
-            if s:sub(after, after) == '}' then
-                pos = after + 1
-                return row
-            end
-            local name, desc, stop = s:match('^,"name":"([^"\\%c]*)","description":"([^"\\%c]*)"}()', after)
-            if name then
-                row.name, row.description, pos = name, desc, stop
-                return row
-            end
+            parts[#parts + 1] = utf8(code)
         else
-            local name, next_pos = s:match('^{"name":"([^"\\%c]+)"()', pos)
-            if not name then return nil end
-            row, after = {name = name}, next_pos
+            parts[#parts + 1] = UNESCAPE[kind]
         end
-        local pct, stop = s:match('^,"percent":([%d%.]+)}()', after)
-        if pct and #pct <= 24 and not pct:match('^0%d') and (pct:match('^%d+$') or pct:match('^%d+%.%d+$')) then
-            row.percent, pos = tonumber(pct), stop
-            return row
+        slash = find(raw, '\\', from, true)
+    end
+    parts[#parts + 1] = sub(raw, from)
+    return concat(parts)
+end
+
+local LITERALS = { [116] = { 'true', true }, [102] = { 'false', false }, [110] = { 'null', JSON_NULL } }
+
+-- Parse one JSON value of `s` at `pos` in a single forward pass; return it and
+-- the position after it. `embedded` reads JSON that is itself inside a JSON
+-- string (a broker HTTP body): a quote is \" and a newline between tokens is \n,
+-- so a large body needs no separate unescape pass. With `keep`, members under
+-- other names are skipped, never copied. With `body_keep`, a string member
+-- "body" of the outer object is itself parsed as embedded JSON.
+local function parse(s, pos, embedded, keep, body_keep)
+    local quote = embedded and 92 or 34
+    local width = embedded and 2 or 1
+    -- Sibling objects repeat their member names, so remember which member text
+    -- followed which (the depth stands for an object's start) and try that first:
+    -- comparing it is cheaper than parsing it.
+    local follows, names = {}, {}
+    local value
+
+    -- Next token: its position and first byte.
+    local function token(p)
+        while true do
+            local b = byte(s, p) or 0
+            if b == 92 and embedded then
+                local escape = byte(s, p + 1)
+                if escape == 34 then
+                    return p, b
+                end
+                assert(escape == 110 or escape == 114 or escape == 116, 'unexpected escape')
+                p = p + 2
+            elseif b > 32 or b == 0 then
+                return p, b
+            else
+                p = assert(match(s, '^%s+()', p), 'control character')
+            end
         end
     end
-    local function value(depth)
-        assert(depth <= 16)
-        local c = peek()
-        if c == '"' then return quoted() end
-        if c == '{' or c == '[' then
-            local result, close = {}, c == '{' and '}' or ']'
-            pos = pos + 1
-            if peek() ~= close then
-                local seen = c == '{' and {}
-                while true do
-                    if seen then
-                        assert(peek() == '"')
-                        local key = quoted()
-                        assert(not seen[key] and peek() == ':')
-                        seen[key] = true
-                        pos = pos + 1
-                        local v = value(depth + 1)
-                        if v ~= null then result[key] = v end
-                    else
-                        -- Keep null array slots so ipairs reaches later elements.
-                        local row = depth <= 14 and steam_row()
-                        result[#result + 1] = row or value(depth + 1)
-                    end
-                    local delimiter = s:sub(pos, pos)
-                    if delimiter <= ' ' then delimiter = peek() end
-                    if delimiter == close then break end
-                    assert(delimiter == ',')
-                    pos = pos + 1
+
+    -- Read or skip the string whose opening quote is at `p`.
+    local function text(p, wanted)
+        local from = p + width
+        local stop = find(s, '"', from, true)
+        while byte(s, stop - width) == 92 do
+            -- The quote is escaped unless the backslashes before it pair up.
+            if byte(s, stop - 2 * width) == 92 then
+                local slash = stop - width
+                while slash > from and byte(s, slash - 1) == 92 do
+                    slash = slash - 1
+                end
+                if (stop - slash) % (2 * width) == width - 1 then
+                    break
                 end
             end
-            pos = pos + 1
-            return result
+            stop = find(s, '"', stop + 1, true)
         end
-        local token = assert(s:match('^[%w%.%+%-]+', pos))
-        pos = pos + #token
-        if token == 'null' then return null end
-        if token == 'true' then return true end
-        if token == 'false' then return false end
-        local mantissa = token:gsub('[eE][+-]?%d+$', '')
-        assert(not mantissa:match('^%-?0%d'))
-        assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
-        local number = assert(tonumber(token))
-        assert(math.abs(number) < math.huge)
-        return number
+        assert(not embedded or byte(s, stop - 1) == 92, 'unterminated string')
+        if not wanted then
+            return nil, stop + 1
+        end
+        local raw = sub(s, from, stop - width)
+        if embedded then
+            raw = unescape(raw)
+        end
+        return unescape(raw), stop + 1
     end
-    local result = value(0)
-    assert(peek() == '')
-    return result
-end
 
-local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', [string.char(127)] = '\\u007f'}
-for i = 0, 31 do ESC_MAP[string.char(i)] = string.format('\\u%04x', i) end
-
--- Only encode locally built objects, nonempty lists, strings, booleans and integers.
-local function encode(v)
-    if v == null or v == nil then return 'null' end
-    if type(v) == 'number' then return string.format('%.0f', v) end
-    if type(v) == 'boolean' then return tostring(v) end
-    if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
-    end
-    local out = {}
-    if #v > 0 then
-        for i, item in ipairs(v) do out[i] = encode(item) end
-        return '[' .. table.concat(out, ',') .. ']'
-    end
-    for k, item in pairs(v) do out[#out + 1] = encode(k) .. ':' .. encode(item) end
-    table.sort(out) -- Canonical order for bounded local records used as write identities.
-    return '{' .. table.concat(out, ',') .. '}'
-end
-
--- Non-cryptographic fingerprint of the complete canonical value. Both
--- rolling products stay below Lua's exact integer limit (2^53).
-local function digest(data)
-    local text = encode(data)
-    local a, b = 0, 0
-    for i = 1, #text do
-        local byte = text:byte(i)
-        a = (a * 257 + byte) % 2147483647
-        b = (b * 65599 + byte) % 2147483629
-    end
-    return string.format('%08x%08x', a, b)
-end
-
-local function object(value)
-    return type(value) == 'table' and value ~= null
-end
-
--- Blood serializes HttpsResponse.body as a compact byte vector. Decoding a
--- full JSON number per byte exhausts the VM budget even on ordinary replies.
--- Only fast-path that exact envelope; use the audited decoder for the JSON.
-local byte_chars = {}
-for i = 0, 255 do byte_chars[tostring(i) .. ','] = string.char(i) end
-
--- Dense batches can exhaust the VM before the byte ceiling. Include commas
--- inside strings in this conservative bound, never save a partial batch.
-local function dense(raw)
-    local pos = 0
-    for i = 1, 769 do
-        pos = raw:find(',', pos + 1, true)
-        if not pos then return false end
-    end
-    return true
-end
-
-local function http_reply(raw)
-    local status = raw:match('^{"status_code":(%d%d%d),') or raw:match('^{"status":(%d%d%d),')
-    if status and status ~= '200' then return {status_code = tonumber(status)} end
-    local start = raw:match('^{"status_code":200,"body":%[()')
-    if start and raw:sub(-2) == ']}' then
-        if #raw > 32768 then return {too_large = true} end
-        if start == #raw - 1 then return {status_code = 200, body = ''} end
-        local bytes = raw:sub(start, -3) .. ','
-        local text, count = bytes:gsub('%d%d?%d?,', byte_chars)
-        -- Unmatched separators, noncanonical numbers and out-of-range bytes
-        -- leave extra characters instead of producing one byte per token.
-        assert(#text == count)
-        if dense(text) then return {too_large = true} end
-        return {status_code = 200, body = text}
-    end
-    if #raw > 65536 then return {too_large = true} end
-    if dense(raw) then return {too_large = true} end
-    return decode(raw)
-end
-
-local function rpc(method, args)
-    local ok, raw = pcall(host_call, method, encode(args))
-    if not ok then return nil end
-    local parsed, result = pcall(method == 'http.request' and http_reply or decode, raw)
-    if not parsed or not object(result) then return nil end
-    if method ~= 'http.request' and (result.error or result.ok == false) then return nil end
-    return result
-end
-
-local function get(url, provider)
-    local reply = rpc('http.request', {url = url, provider = provider, max_response_bytes = 65536})
-    if not reply then return nil, 'request_failed' end
-    if reply.too_large then return nil, 'response_too_large' end
-    local status = reply.status_code or reply.status
-    if status == 429 then return nil, 'rate_limited' end
-    if status ~= 200 or reply.error or reply.ok == false then return nil, 'http_error' end
-    local body = reply.body
-    if object(body) and type(body[1]) == 'number' then
-        local bytes = {}
-        for i, byte in ipairs(body) do
-            if type(byte) ~= 'number' or byte % 1 ~= 0 or byte < 0 or byte > 255 then
-                return nil, 'invalid_response'
+    local function object(p, depth)
+        local result, last = {}, depth
+        while true do
+            local lead = follows[last]
+            local after = p + (lead and #lead or 0)
+            local key, nested
+            if lead and sub(s, p, after - 1) == lead then
+                key, p = names[lead], after
+            else
+                local from, b = p, nil
+                p, b = token(p)
+                if b == 125 then
+                    return result, p + 1
+                end
+                if last ~= depth then
+                    assert(b == 44, 'expected a comma')
+                    p, b = token(p + 1)
+                end
+                assert(b == quote, 'expected a member name')
+                key, p = text(p, true)
+                p, b = token(p)
+                assert(b == 58, 'expected a colon')
+                p = match(s, '^ *()', p + 1)
+                lead = sub(s, from, p - 1)
+                nested = body_keep and depth == 1 and key == 'body' and byte(s, p) == 34
+                key = (not keep or keep[key]) and key
+                follows[last], names[lead] = lead, key
             end
-            bytes[i] = string.char(byte)
-        end
-        body = table.concat(bytes)
-    end
-    if type(body) == 'string' then
-        local ok, parsed = pcall(decode, body)
-        if not ok then return nil, 'invalid_response' end
-        body = parsed
-    end
-    if not object(body) or body.error or body.success == false or body.success == 0 then
-        return nil, 'invalid_response'
-    end
-    return body
-end
+            last = lead
 
-local function integer(n)
-    return type(n) == 'number' and n >= 0 and n <= 9007199254740991 and n % 1 == 0
-end
-
-local function decimal(id)
-    if integer(id) and id > 0 then return encode(id) end
-    if type(id) == 'string' and #id <= 20 and id:match('^[1-9]%d*$') then return id end
-end
-
--- The host may name the destination plugin on the event envelope. Only
--- nested source records always use plugin_id as store provenance.
-local function params(raw)
-    local p = decode(raw)
-    if p.plugin_id == 'success-story' then p.plugin_id = nil end
-    return p
-end
-
-local function game_id(p)
-    if p.game ~= nil and not object(p.game) then return nil end
-    local nested = p.game and p.game.id
-    if nested ~= nil and p.game_id ~= nil and nested ~= p.game_id then return nil end
-    local id = p.game_id or nested
-    if integer(id) and id > 0 then return id end
-end
-
-local function lookup(id)
-    local result = rpc('games.query', {game_id = id, include_hidden = true, hide_secondary_duplicates = false})
-    if result and object(result.games) then
-        for _, row in ipairs(result.games) do
-            if object(row) and row.id == id then return row end
+            -- Most members are short; one pattern reads or skips them.
+            local digits, stop
+            if key then
+                digits, stop = match(s, '^(%d+)()[,}]', p)
+            else
+                stop = match(s, '^%w+()[,}]', p) or match(s, '^%[[%w,]*%]()', p)
+            end
+            if stop then
+                if key then
+                    result[key] = tonumber(digits)
+                end
+                p = stop
+            else
+                local member
+                member, p = value(p, key, depth, nested)
+                if key and member ~= JSON_NULL then
+                    result[key] = member
+                end
+            end
         end
     end
-end
 
--- Cut only at a UTF-8 boundary. The byte limit also bounds escaping and storage.
-local function prefix(text, limit)
-    if #text <= limit then return text end
-    while limit > 0 and text:byte(limit + 1) >= 128 and text:byte(limit + 1) < 192 do
-        limit = limit - 1
+    local function list(p, wanted, depth)
+        local result, n = json_array(), 0
+        local start, b = token(p)
+        if b == 93 then
+            return result, start + 1
+        end
+        while true do
+            n = n + 1
+            result[n], p = value(p, wanted, depth)
+            p, b = token(p)
+            if b == 93 then
+                return result, p + 1
+            end
+            assert(b == 44, 'expected a comma')
+            p = p + 1
+        end
     end
-    return text:sub(1, limit)
-end
 
--- Match the slot guard even when a scheme occurs inside otherwise plain text.
-local function strip_schemes(text)
-    if not text:find(':', 1, true) then return text end
-    return text:gsub('[Jj][Aa][Vv][Aa][Ss][Cc][Rr][Ii][Pp][Tt]:', ' ')
-        :gsub('[Vv][Bb][Ss][Cc][Rr][Ii][Pp][Tt]:', ' ')
-        :gsub('[Dd][Aa][Tt][Aa]:[Tt][Ee][Xx][Tt]/[Hh][Tt][Mm][Ll]', ' ')
-end
-
-local function finish(p, id, reason)
-    rpc('jobs.progress', {job_id = p.job_id, game_id = id, percent = 100, status = reason or 'updated'})
-    return encode({ok = not reason, cached = not reason, error = reason})
-end
-
-local function ui(slot, component, payload)
-    return encode({slot = slot, component = component, payload = payload})
-end
-
-function initialize() return '{"protocol":1}' end
-function shutdown() return '{"ok":true}' end
-function library_sync() return '{"ok":true,"skipped":true}' end
-
-local SECTION = 'details.success-story'
-local routes = {
-    steam = function(game, user)
-        return 'https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/?appid='
-            .. game .. '&steamid=' .. user .. '&l=english'
-    end,
-    gog = function(game, user)
-        return 'https://gameplay.gog.com/clients/' .. game .. '/users/' .. user .. '/achievements'
-    end,
-    epic = function(game, user)
-        return 'https://api.epicgames.dev/achievements/v1/' .. game .. '/users/' .. user .. '/achievements'
-    end,
-    retroachievements = function(game, user)
-        return 'https://retroachievements.org/API/API_GetGameInfoAndUserProgress.php?g=' .. game .. '&u=' .. user
+    -- `nested`: the string at `p` holds a JSON document of its own.
+    function value(p, wanted, depth, nested)
+        local b, after = byte(s, p, p + 1)
+        if b == 92 and after == 34 and embedded then
+            -- With no escape inside, the next backslash closes the string.
+            local slash = find(s, '\\', p + 2, true)
+            if byte(s, slash + 1) == 34 then
+                return wanted and sub(s, p + 2, slash - 1), slash + 2
+            end
+            return text(p, wanted)
+        elseif nested then
+            local document, stop = parse(s, p + 1, true, body_keep)
+            assert(byte(s, stop) == 34, 'trailing text in body')
+            return document, stop + 1
+        elseif b ~= 123 and b ~= 34 then
+            p, b = token(p)
+        end
+        if b == quote then
+            return text(p, wanted)
+        elseif b == 123 or b == 91 then
+            assert(depth < 32, 'json is nested too deeply')
+            if b == 123 then
+                return object(p + 1, depth + 1)
+            end
+            return list(p + 1, wanted, depth + 1)
+        end
+        local literal = LITERALS[b]
+        if literal then
+            local stop = p + #literal[1]
+            assert(sub(s, p, stop - 1) == literal[1], 'bad literal')
+            return literal[2], stop
+        end
+        local _, stop = find(s, '^-?%d+[,}]', p)
+        if stop then
+            stop = stop - 1
+        else
+            _, stop = find(s, '^-?%d+%.?%d*[eE]?[+-]?%d*', p)
+            assert(stop, 'unexpected token')
+        end
+        return assert(tonumber(sub(s, p, stop)), 'bad number'), stop + 1
     end
-}
 
-local function segment(value)
-    if integer(value) then return decimal(value) end
-    if type(value) == 'string' and #value <= 128 and value:match('^[%w_%-]+$') then return value end
+    value, pos = value(pos, true, 0)
+    return value, (token(pos))
 end
 
-local function source(row, wanted)
-    if type(wanted) == 'string' then wanted = wanted:lower():gsub('%-library$', '') end
-    local name = row.provider or row.plugin_id or row.source_plugin or row.store or row.source or row.primary_source
-    if type(name) == 'string' then name = name:lower():gsub('%-library$', '') end
-    if not name and (row.steam_appid or row.steam_app_id) then name = 'steam' end
-    name = name or wanted
-    if not routes[name] or (wanted and name ~= wanted) then return nil end
-    local game = row.store_game_id or row.external_id
-    if name == 'steam' then game = row.steam_appid or row.steam_app_id or game or row.appid end
-    if name == 'epic' then game = row.deployment_id or game end
-    if name == 'gog' then game = row.client_id or game end
-    if name == 'retroachievements' then game = row.ra_game_id or game end
-    if name == 'steam' or name == 'retroachievements' then game = decimal(game) end
-    game = segment(game)
-    if game then return name, game end
-end
-
-local function target(p, id)
-    local provider, game = source(p)
-    if provider then return provider, game end
-    -- An explicit claim that failed validation must not select another game.
-    if p.store_game_id ~= nil or p.external_id ~= nil or p.steam_appid ~= nil or p.steam_app_id ~= nil
-        or p.client_id ~= nil or p.deployment_id ~= nil or p.ra_game_id ~= nil or p.appid ~= nil then
+-- Decode a whole document; return the value, or nil and an error.
+local function json_decode(text, keep, body_keep)
+    if type(text) ~= 'string' then
+        return nil, 'json input must be a string'
+    end
+    local ok, value, pos = pcall(parse, text, 1, false, keep, body_keep)
+    if not ok then
+        return nil, tostring(value)
+    elseif pos <= #text then
+        return nil, 'trailing characters after json'
+    elseif value == JSON_NULL then
         return nil
     end
-    local row = p.game or p
-    if row == p and not p.sources then
-        row = lookup(id)
+    return value
+end
+
+local ESCAPE = { ['"'] = '\\"', ['\\'] = '\\\\', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
+setmetatable(ESCAPE, { __index = function(_, c) return string.format('\\u%04x', byte(c)) end })
+
+local function json_string(text)
+    if not find(text, '^[^"\\%c]*$') then
+        text = text:gsub('["\\%c]', ESCAPE)
     end
-    if not row then return nil end
-    provider, game = source(row, p.provider)
-    if provider then return provider, game end
-    if object(row.sources) then
-        for _, entry in ipairs(row.sources) do
-            if object(entry) and (not entry.game_id or entry.game_id == id) then
-                provider, game = source(entry, p.provider)
-                if provider then return provider, game end
-            end
+    return '"' .. text .. '"'
+end
+
+-- Encode on one line with sorted keys, so equal values give equal text.
+local function json_encode(value)
+    local kind = type(value)
+    if kind == 'string' then
+        return json_string(value)
+    elseif kind == 'number' then
+        assert(value == value and value > -math.huge and value < math.huge, 'number is not finite')
+        return value == floor(value) and string.format('%.0f', value) or tostring(value)
+    elseif kind ~= 'table' or value == JSON_NULL then
+        return kind == 'boolean' and tostring(value) or 'null'
+    end
+    local parts = {}
+    if is_json_array(value) or value[1] ~= nil then
+        for i = 1, #value do
+            parts[i] = json_encode(value[i])
+        end
+        return '[' .. concat(parts, ',') .. ']'
+    end
+    for key in pairs(value) do
+        parts[#parts + 1] = key
+    end
+    table.sort(parts)
+    for i, key in ipairs(parts) do
+        parts[i] = json_string(key) .. ':' .. json_encode(value[key])
+    end
+    return '{' .. concat(parts, ',') .. '}'
+end
+
+
+-- ---- Talking to the app ----
+
+-- When this request was made, in seconds: Lua has no clock.
+local NOW = 0
+-- The sentence that ended the request, for the owner.
+local said
+
+local function stop(sentence)
+    said = sentence
+    error(sentence, 0)
+end
+
+local function call(method, params)
+    local ok, raw = pcall(host_call, method, json_encode(params))
+    local reply = ok and json_decode(raw)
+    return type(reply) == 'table' and reply or nil
+end
+
+-- Names a write by its content, so that a repeated job is answered and not applied twice.
+local function digest(text)
+    local a, b = 5381, 52711
+    local padded = text .. '\0\0\0'
+    for i = 1, #text, 4 do
+        local w, x, y, z = byte(padded, i, i + 3)
+        local word = ((w * 256 + x) * 256 + y) * 256 + z
+        a = (a * 65599 + word) % 2147483647
+        b = (b * 65537 + word) % 2147483629
+    end
+    return string.format('%d-%08x%08x', #text, a, b)
+end
+
+local function write(method, params)
+    params.idempotency_key = method .. ':' .. digest(json_encode(params))
+    local reply = call(method, params)
+    return reply and reply.ok == true and reply or nil
+end
+
+local function stored(key)
+    local reply = call('kv.get', { key = key })
+    return reply and reply.value
+end
+
+local function store(key, value)
+    if not write('kv.set', { key = key, value = value }) then
+        stop('PlayCaddy no ha podido guardar el resultado')
+    end
+end
+
+-- The app adds the owner's key to a request that carries this word. The key itself never comes here.
+local function key_handle(provider)
+    local reply = call('auth.request', { provider = provider, interactive = false })
+    if reply and reply.ok == true and type(reply.handle) == 'string' then
+        return reply.handle
+    end
+    stop('falta la clave de ' .. SERVICE .. '; se pone en los ajustes de este complemento')
+end
+
+local function url_encode(text)
+    return (tostring(text or ''):gsub('[^%w%-%._~]', function(c)
+        return string.format('%%%02X', byte(c))
+    end))
+end
+
+local function pause_text(seconds)
+    if seconds <= 90 then
+        return 'un minuto'
+    elseif seconds < 5400 then
+        return math.ceil(seconds / 60) .. ' minutos'
+    end
+    return math.ceil(seconds / 3600) .. ' horas'
+end
+
+-- One request to the provider. `keep` names the members of its JSON that are read; without it the body
+-- comes as text. Nothing for "not found"; anything else that is not an answer ends the request.
+local function ask(request, keep)
+    local pause = stored('pause_until')
+    if type(pause) == 'number' and pause > NOW then
+        stop(SERVICE .. ' ha pedido una pausa; prueba dentro de ' .. pause_text(pause - NOW))
+    end
+    request.timeout_ms, request.max_response_bytes = 10000, 900000
+    local ok, raw = pcall(host_call, 'http.request', json_encode(request))
+    if not ok then
+        stop('no se ha podido hablar con ' .. SERVICE .. '; prueba más tarde')
+    end
+    -- A page of HTML in place of the JSON still has its status.
+    local reply = keep and json_decode(raw, nil, keep) or json_decode(raw)
+    if type(reply) ~= 'table' then
+        stop(SERVICE .. ' ha contestado algo que no se entiende')
+    end
+    local status = tonumber(reply.status_code) or 0
+    if status == 429 then
+        local wait = math.max(60, math.ceil((tonumber(reply.retry_after_ms) or 0) / 1000))
+        write('kv.set', { key = 'pause_until', value = NOW + math.min(wait, 86400) })
+        stop(SERVICE .. ' ha pedido una pausa; prueba dentro de ' .. pause_text(wait))
+    elseif status == 401 or status == 403 then
+        stop(request.auth_handle and SERVICE .. ' no ha aceptado la clave que hay en los ajustes'
+            or SERVICE .. ' no deja que PlayCaddy le pregunte en este momento')
+    elseif status == 404 then
+        return nil
+    elseif status ~= 200 then
+        stop(SERVICE .. ' tiene un problema en este momento (respuesta ' .. floor(status) .. '); prueba más tarde')
+    elseif type(reply.body) ~= (keep and 'table' or 'string') then
+        stop(SERVICE .. ' ha contestado algo que no se entiende')
+    end
+    return reply.body
+end
+
+-- ---- Games ----
+
+local function query_game(id, fields)
+    local reply = call('games.query', { game_id = id, include_hidden = true, fields = fields })
+    local games = reply and reply.games
+    return type(games) == 'table' and type(games[1]) == 'table' and games[1].id == id and games[1] or nil
+end
+
+-- The app sends the row with the request; a queued job has only its id.
+local function wanted_game(p)
+    if type(p.game) == 'table' and p.game.id then
+        return p.game
+    elseif type(p.game_id) ~= 'number' then
+        stop('hace falta un juego; ábrelo y pruébalo desde su ficha')
+    end
+    return query_game(p.game_id) or stop('ese juego ya no está en la biblioteca')
+end
+
+-- The game's id in a store, from the library plugin that brought it.
+local function store_id(game, library, pattern)
+    for _, source in ipairs(type(game.sources) == 'table' and game.sources or {}) do
+        if source.plugin_id == library then
+            return match(tostring(source.store_game_id or ''), pattern or '^%d+$')
         end
     end
+    return nil
 end
 
-local function title(value)
-    if type(value) ~= 'string' then return nil end
-    local text = prefix(value, 96)
-    if text == '' then return nil end
-    if text:match('^[%w_]+$') then return text end
-    if not text:find('[<>%c:]') and not text:find('  ', 1, true)
-        and text:sub(1, 1) ~= ' ' and text:sub(-1) ~= ' ' then return text end
-    text = strip_schemes(text):gsub('[<>%c]', ' '):gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '')
-    if text ~= '' then return text end
-end
-
-local function timestamp(value)
-    if value == nil then return nil end
-    if type(value) == 'string' and value:match('^%d+$') then value = tonumber(value) end
-    if integer(value) and value > 0 then return value end
-    if type(value) == 'string' and #value <= 35 and value:match('^%d%d%d%d%-%d%d%-%d%d[ T]%d%d:%d%d:%d%d[%d%.Z:+%-]*$') then
-        return value
-    end
-end
-
-local function rate(n)
-    if n == nil then return nil end
-    if type(n) == 'string' then n = tonumber(n) end
-    if type(n) == 'number' and n >= 0 and n <= 100 then return n end
-end
-
-local function local_rate(row)
-    return rate(row.percent) or rate(row.rarity) or rate(row.unlockPercentage) or rate(row.rarity_percent)
-end
-
-local function rarity(row, players, global)
-    local pct = local_rate(row) or rate(global[row.apiname])
-    if not pct and players and players > 0 and integer(row.NumAwarded) then
-        pct = rate(100 * row.NumAwarded / players)
-    end
-    if not pct then return 'unknown' end
-    if pct <= 3 then return 'ultra-rare', pct end
-    if pct <= 10 then return 'rare', pct end
-    return 'common', pct
-end
-
-local function unlock(provider, row)
-    local when = timestamp(row.unlocktime) or timestamp(row.date_unlocked) or timestamp(row.unlockTime)
-        or timestamp(row.unlockTimestamp) or timestamp(row.DateEarned) or timestamp(row.DateEarnedHardcore)
-        or timestamp(row.unlocked_at) or timestamp(row.unlockedAt)
-    local flag = row.achieved
-    if flag == nil then flag = row.unlocked end
-    if flag == nil then flag = row.isUnlocked end
-    if flag == true or flag == 1 then return true, when end
-    if flag == false or flag == 0 then return false end
-    if flag ~= nil or provider == 'steam' then return nil end
-    if when or (provider == 'epic' and row.progress == 100) then return true, when end
-    return false
-end
-
--- Constant-width insertion keeps the two leaderboards linear in achievement count.
-local function rank(list, entry, field, ascending)
-    local pos = 1
-    while list[pos] do
-        local a, b = entry[field], list[pos][field]
-        if a ~= b and type(a) == type(b) then
-            if (a < b) == ascending then break end
-        elseif entry.title < list[pos].title then
-            break
+-- What the one link of the game that fits `pattern` captures. Two different ones say nothing.
+local function linked(game, pattern)
+    local found
+    for _, link in ipairs(type(game.links) == 'table' and game.links or {}) do
+        local id = match(tostring(link.url or ''), pattern)
+        if id and found and found ~= id then
+            return nil
         end
-        pos = pos + 1
+        found = found or id
     end
-    if pos <= 3 then
-        table.insert(list, pos, entry)
-        list[4] = nil
+    return found
+end
+
+local FOLD = {}
+for plain, letters in pairs({
+    a = 'àáâãäåÀÁÂÃÄÅ', c = 'çÇ', e = 'èéêëÈÉÊË', i = 'ìíîïÌÍÎÏ',
+    n = 'ñÑ', o = 'òóôõöøÒÓÔÕÖØ', u = 'ùúûüÙÚÛÜ', y = 'ýÿÝ',
+}) do
+    for letter in letters:gmatch('\195[\128-\191]') do
+        FOLD[letter] = plain
     end
 end
 
-local function summarize(provider, body, rows, global)
-    local data = {total = 0, unlocked = 0, tiers = {common = 0, rare = 0, ['ultra-rare'] = 0, unknown = 0}}
-    local recent, rarest, seen = {}, {}, {}
-    local players = body.NumDistinctPlayersCasual or body.NumDistinctPlayers
-    if not integer(players) then players = nil end
-    for key, row in pairs(rows) do
-        if not object(row) then return nil end
-        local code = row.apiname or row.achievement_id or row.achievementId or row.ID or row.id
-        if provider == 'retroachievements' then code = code or key end
-        local name = title(row.displayName or row.name or row.Title or row.title) or title(code) or decimal(code)
-        if code ~= nil then
-            if seen[code] or (type(code) ~= 'string' and not integer(code)) then return nil end
-            seen[code] = true
-        end
-        local earned, when = unlock(provider, row)
-        if not name or earned == nil then return nil end
-        data.total = data.total + 1
-        if earned then
-            data.unlocked = data.unlocked + 1
-            local tier, pct = rarity(row, players, global)
-            data.tiers[tier] = data.tiers[tier] + 1
-            local item = {title = name, tier = tier, unlocked_at = when}
-            if pct then
-                item.rarity_bp = math.floor(pct * 100 + 0.5)
-                rank(rarest, item, 'rarity_bp', true)
-            end
-            if when then rank(recent, item, 'unlocked_at', false) end
-        end
-    end
-    local expected = body.NumAchievements or body.total_count or body.totalCount
-    if expected and expected ~= data.total then return nil end
-    data.platinum = data.total > 0 and data.unlocked == data.total
-    data.percentage = math.floor(100 * data.unlocked / math.max(1, data.total))
-    if #recent > 0 then data.recent = recent end
-    if #rarest > 0 then data.rarest = rarest end
-    return data
+-- Letters and digits only: "Nova™: II" and "nova ii" are one title.
+local function title_key(name)
+    name = tostring(name or ''):gsub('\195[\128-\191]', FOLD):gsub('\226\132\162', ''):gsub('\194[\169\174]', '')
+        :gsub('\226\128[\144-\191]', ''):gsub('&', ' and '):lower():gsub('[%s%p%c]+', '')
+    return name
 end
 
-local function steam_rates(game, rows)
-    local rates = {}
-    for _, row in ipairs(rows) do
-        if object(row) and (row.achieved == 1 or row.achieved == true) and not local_rate(row) then
-            local body, reason = get('https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid=' .. game)
-            if not body then return nil, reason end
-            local stats = body.achievementpercentages
-            if not object(stats) or not object(stats.achievements) then return nil, 'invalid_response' end
-            for _, item in ipairs(stats.achievements) do
-                if object(item) and type(item.name) == 'string' then rates[item.name] = rate(item.percent) end
-            end
-            break
-        end
-    end
-    return rates
+-- ---- What the owner sees ----
+
+local function thousands(n)
+    local text = string.format('%d', floor(n))
+    return (text:reverse():gsub('(%d%d%d)', '%1.'):reverse():gsub('^%.', ''))
 end
 
-local function fetch(provider, game)
-    -- Account identifiers only; the parent owns credentials and signs the GET.
-    local auth = rpc('auth.request', {provider = provider, interactive = false})
-    if not auth or auth.authenticated == false then return nil, 'auth_required' end
-    local user = segment(auth.user_id or auth.steamid or auth.product_user_id or auth.username)
-    if not user then return nil, 'auth_required' end
-    local body, reason = get(routes[provider](game, user), provider)
-    if not body then return nil, reason end
-    local rows, rates = body.achievements or body.items or body.Achievements or body.playerAchievements, {}
-    if provider == 'steam' then
-        local stats = body.playerstats
-        if not object(stats) or stats.success == false or (stats.steamID and stats.steamID ~= user) then
-            return nil, 'invalid_response'
-        end
-        rows = stats.achievements
-        if object(rows) then
-            rates, reason = steam_rates(game, rows)
-            if not rates then return nil, reason end
-        end
+-- Days since 1970 to "28/12/2026".
+local function day_text(seconds)
+    local z = floor(seconds / 86400) + 719468
+    local era = floor(z / 146097)
+    local doe = z - era * 146097
+    local yoe = floor((doe - floor(doe / 1460) + floor(doe / 36524) - floor(doe / 146096)) / 365)
+    local doy = doe - (365 * yoe + floor(yoe / 4) - floor(yoe / 100))
+    local mp = floor((5 * doy + 2) / 153)
+    local month = mp < 10 and mp + 3 or mp - 9
+    return string.format('%d/%d/%d', doy - floor((153 * mp + 2) / 5) + 1, month, yoe + era * 400 + (month <= 2 and 1 or 0))
+end
+
+-- Closes a request that went well: counts the game once and leaves a line in the activity list.
+local function finish(p, game, line)
+    local totals = stored('totals')
+    totals = type(totals) == 'table' and totals or { games = 0 }
+    local seen = 'seen:' .. json_encode(game.id)
+    if not stored(seen) then
+        store(seen, true)
+        totals.games = (totals.games or 0) + 1
     end
-    if not object(rows) or body.has_more or body.truncated then return nil, 'invalid_response' end
-    local data = summarize(provider, body, rows, rates)
-    if not data then return nil, 'invalid_response' end
-    return data
+    totals.at = NOW
+    store('totals', totals)
+    call('jobs.progress', { job_id = p.job_id, percent = 100, status = line })
+    return { ok = true, message = line }
+end
+
+local function totals_rows()
+    local totals = stored('totals')
+    if type(totals) ~= 'table' or type(totals.at) ~= 'number' then
+        return { { label = 'Última consulta', value = 'Todavía ninguna' } }
+    end
+    return {
+        { label = 'Última consulta', value = day_text(totals.at) },
+        { label = 'Juegos consultados', value = thousands(totals.games or 0) },
+    }
+end
+
+-- Runs one request and turns whatever ended it into an answer.
+local function answer(raw, work)
+    said = nil
+    local ok, result = pcall(function()
+        local p = json_decode(raw)
+        p = type(p) == 'table' and p or {}
+        NOW = tonumber(p.now_s) or 0
+        return work(p)
+    end)
+    if ok then
+        return json_encode(result)
+    elseif said then
+        return json_encode({ ok = false, error = said })
+    end
+    return json_encode({ ok = false, error = 'el complemento ' .. SERVICE .. ' ha fallado por dentro', detail = tostring(result) })
+end
+
+-- `slots` has a function for each slot: it takes the game and answers a component and its payload, or nothing.
+local function show(raw, slots)
+    local shown = 'null'
+    answer(raw, function(p)
+        local slot = slots[p.slot]
+        local component, payload
+        if slot then
+            component, payload = slot(type(p.game) == 'table' and p.game or {})
+        end
+        if component then
+            shown = json_encode({ slot = p.slot, component = component, payload = payload })
+        end
+    end)
+    return shown
+end
+
+local function button(id, label)
+    return 'actions', { actions = { { id = id, label = label } } }
+end
+
+function initialize()
+    return '{"protocol":1}'
+end
+
+function library_sync()
+    return '{"ok":true,"skipped":true}'
+end
+
+function shutdown()
+    return '{"ok":true}'
+end
+
+-- ==== End of the shared lines
+
+local API = 'https://api.steampowered.com/ISteamUserStats/'
+-- The achievements that came from Playnite are filed under this name, with the same keys that Steam gives.
+local FILED_AS = 'successstory'
+
+local function app_of(game)
+    return store_id(game, 'steam-library')
+end
+
+local function moment(seconds)
+    seconds = tonumber(seconds) or 0
+    if seconds <= 0 then
+        return nil
+    end
+    local day, month, year = match(day_text(seconds), '^(%d+)/(%d+)/(%d+)$')
+    local rest = seconds % 86400
+    return string.format('%s-%02d-%02dT%02d:%02d:%02dZ', year, tonumber(month), tonumber(day),
+        floor(rest / 3600), floor(rest / 60) % 60, rest % 60)
+end
+
+-- Names, texts and pictures of every achievement of the game.
+local function schema(app, handle)
+    local body = ask({ url = API .. 'GetSchemaForGame/v2/?l=spanish&appid=' .. app, auth_handle = handle }, {
+        game = true, availableGameStats = true, achievements = true, name = true, displayName = true, description = true,
+        hidden = true, icon = true, icongray = true,
+    })
+    local game = body and body.game
+    local stats = type(game) == 'table' and game.availableGameStats
+    return type(stats) == 'table' and type(stats.achievements) == 'table' and stats.achievements or {}
+end
+
+local function unlocked(app, handle)
+    local body = ask({ url = API .. 'GetPlayerAchievements/v1/?appid=' .. app, auth_handle = handle }, {
+        playerstats = true, success = true, achievements = true, apiname = true, achieved = true, unlocktime = true,
+    })
+    local stats = body and body.playerstats
+    if type(stats) ~= 'table' or stats.success ~= true or type(stats.achievements) ~= 'table' then
+        stop('Steam no enseña tus logros de este juego; mira si tu perfil es público')
+    end
+    local out = {}
+    for _, item in ipairs(stats.achievements) do
+        out[item.apiname or ''] = item
+    end
+    return out
+end
+
+local function rarity(app)
+    local body = ask({ url = API .. 'GetGlobalAchievementPercentagesForApp/v2/?gameid=' .. app },
+        { achievementpercentages = true, achievements = true, name = true, percent = true })
+    local rates = body and body.achievementpercentages
+    local out = {}
+    for _, item in ipairs(type(rates) == 'table' and type(rates.achievements) == 'table' and rates.achievements or {}) do
+        out[item.name or ''] = tonumber(item.percent)
+    end
+    return out
 end
 
 local function refresh(p)
-    local id = game_id(p)
-    if not id then return '{"ok":false,"error":"invalid_game"}' end
-    local provider, game = target(p, id)
-    if not provider then return '{"ok":true,"skipped":true}' end
-    local data, reason = fetch(provider, game)
-    if not data then return finish(p, id, reason) end
-    data.game_id, data.provider, data.store_game_id = id, provider, game
-    local key = 'success-story:' .. encode(id)
-    local saved = rpc('kv.set', {key = key, value = data, idempotency_key = key .. ':' .. digest(data)})
-    if not saved then return finish(p, id, 'cache_failed') end
-    return finish(p, id)
+    local game = wanted_game(p)
+    local app = app_of(game) or stop('este juego no es de tu biblioteca de Steam')
+    local handle = key_handle('steam')
+    local list = schema(app, handle)
+    if #list == 0 then
+        stop('este juego no tiene logros en Steam')
+    end
+    local mine, rates = unlocked(app, handle), rarity(app)
+    local rows, count = json_array(), 0
+    for _, item in ipairs(list) do
+        local own = mine[item.name] or {}
+        local done = own.achieved == 1
+        count = count + (done and 1 or 0)
+        rows[#rows + 1] = {
+            key = item.name, name = item.displayName or item.name, description = item.description,
+            unlocked_icon = item.icon, locked_icon = item.icongray, unlocked = done,
+            unlocked_at = done and moment(own.unlocktime) or nil, hidden = item.hidden == 1, rarity_percent = rates[item.name],
+        }
+    end
+    if not write('achievements.upsert', { game_id = game.id, provider = FILED_AS, achievements = rows }) then
+        stop('PlayCaddy no ha podido guardar los logros')
+    end
+    store('achievements:' .. json_encode(game.id), { unlocked = count, total = #rows, at = NOW })
+    return finish(p, game, 'Steam: ' .. count .. ' de ' .. #rows .. ' logros conseguidos')
 end
 
-function metadata_resolve(raw) return refresh(params(raw)) end
-function job_run(raw) return refresh(params(raw)) end
-function action_invoke(raw)
-    local p = params(raw)
-    if (p.action or p.action_id or p.id) ~= 'success-story.refresh' then
-        return '{"ok":false,"error":"unknown_action"}'
-    end
-    return refresh(p)
+function metadata_resolve(raw)
+    return answer(raw, refresh)
 end
+job_run, action_invoke = metadata_resolve, metadata_resolve
 
-local function highlights(data)
-    local items = {}
-    local function add(rows, label)
-        if not object(rows) then return end
-        for i, row in ipairs(rows) do
-            if i > 3 then break end
-            if object(row) and title(row.title) then
-                local when = timestamp(row.unlocked_at)
-                local date = type(when) == 'number' and encode(when) or when
-                items[#items + 1] = {title = title(row.title), subtitle = label .. ' · ' .. (title(row.tier) or 'unknown'), meta = date}
-            end
-        end
-    end
-    add(data.recent, 'Recent')
-    add(data.rarest, 'Rarest')
-    if #items > 0 then return items end
+local function known(game)
+    local data = game.id and stored('achievements:' .. json_encode(game.id))
+    return type(data) == 'table' and tonumber(data.total) and data.total > 0 and data or nil
 end
 
 function ui_resolve(raw)
-    local p = params(raw)
-    local slot = p.slot
-    if slot == 'game.context_actions' then
-        return ui(slot, 'actions', {actions = {{id = 'success-story.refresh', label = 'Refresh achievements'}}})
-    end
-    if slot == 'settings.success-story' then
-        return ui(slot, 'metadata-rows', {rows = {{label = 'Sources', value = 'Steam, GOG, Epic, RetroAchievements'},
-            {label = 'Rarity', value = 'Rare ≤10% · Ultra-rare ≤3%'}}})
-    end
-    if slot == 'game.section' then slot = SECTION end
-    if slot ~= SECTION and slot ~= 'game.badges' and slot ~= 'fullscreen.game' then return 'null' end
-    local id = game_id(p)
-    if not id then return 'null' end
-    local result = rpc('kv.get', {key = 'success-story:' .. encode(id)})
-    local data = result and result.value
-    if not object(data) or data.game_id ~= id or not integer(data.total) or data.total == 0
-        or not integer(data.unlocked) or data.unlocked > data.total then return 'null' end
-    local provider, game = source(p.game or p)
-    if provider and (provider ~= data.provider or game ~= data.store_game_id) then return 'null' end
-    local counts = encode(data.unlocked) .. '/' .. encode(data.total)
-    local pct = encode(math.floor(100 * data.unlocked / data.total)) .. '%'
-    if slot == 'game.badges' then
-        local label = data.unlocked == data.total and '100%' or counts
-        return ui(slot, 'badges', {badges = {{label = label}}})
-    end
-    if slot == 'fullscreen.game' then
-        return ui(slot, 'cards', {cards = {{title = 'Achievements', subtitle = counts .. ' unlocked', badge = pct}}})
-    end
-    local items = highlights(data)
-    if p.component == 'list' then
-        if not items then return 'null' end
-        return ui(slot, 'list', {items = items})
-    end
-    return ui(slot, 'progress', {label = 'Achievements · ' .. pct, current = data.unlocked,
-        total = data.total, unit = 'achievements', items = items})
+    return show(raw, {
+        ['game.context_actions'] = function(game)
+            if app_of(game) then
+                return button('success-story.refresh', 'Actualizar los logros de Steam')
+            end
+        end,
+        ['game.badges'] = function(game)
+            local data = known(game)
+            if data then
+                return 'badges', { badges = { { label = floor(data.unlocked) .. ' de ' .. floor(data.total) .. ' logros' } } }
+            end
+        end,
+        ['details.success-story'] = function(game)
+            local data = known(game)
+            if data then
+                return 'progress', {
+                    label = 'Logros a ' .. day_text(data.at), current = data.unlocked, total = data.total, unit = 'logros',
+                }
+            end
+        end,
+        ['fullscreen.game'] = function(game)
+            local data = known(game)
+            if data then
+                return 'cards', { cards = { { title = 'Logros', subtitle = floor(data.unlocked) .. ' de ' .. floor(data.total),
+                    badge = floor(100 * data.unlocked / data.total) .. ' %' } } }
+            end
+        end,
+        ['settings.success-story'] = function()
+            return 'metadata-rows', { rows = totals_rows() }
+        end,
+    })
 end
