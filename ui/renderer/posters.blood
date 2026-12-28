@@ -46,9 +46,11 @@ priv fn inspector_width(p: PostersView, room: f32) -> f32 { if p.inspector && ro
 /// Rows a window of `area` can touch at once, wherever it is scrolled.
 priv fn lines_in(area: f32, pitch: f32) -> u64 { std.f32.ceil(area / pitch).to_u64() + 1 }
 
+priv fn poster_padding(gap: f32) -> f32 { std.f32.max(TRACK, EDGE - gap * 0.5) }
+
 /// Columns and cover width nearest to `size` that fill `width` and stay within the picture budget.
 pub fn poster_fit(width: f32, area: f32, size: f32, gap: f32) -> (u64, f32) {
-    let room = std.f32.max(1.0, width - 2.0 * EDGE + gap)
+    let room = std.f32.max(1.0, width - 2.0 * poster_padding(gap))
     let cols = std.num.max(1, std.f32.round(room / (size + gap)).to_u64())
     loop {
         let card = std.f32.max(1.0, std.f32.floor(room / cols.to_f32() - gap))
@@ -78,7 +80,7 @@ pub fn posters_layout(mut sol: playcaddy.theme_engine.LayoutSolution, vp: playca
         let (cols, card) = poster_fit(sol.grid_width, area, c.posters.size.to_f32(), sol.gap)
         sol.cols = cols
         // Half a gap belongs to each cover, so the edge lines up with the bar above.
-        sol.grid_padding = EDGE - sol.gap * 0.5
+        sol.grid_padding = poster_padding(sol.gap)
         sol.grid_height = area
         sol.card_width = card
         sol.card_height = std.f32.round(card / POSTER_SHAPE)
@@ -101,10 +103,14 @@ pub fn poster_art(sol: playcaddy.theme_engine.LayoutSolution) -> ArtSize {
     if sol.card_width > 140.0 && sol.cols * lines_in(sol.grid_height, sol.row_pitch) <= 150 { .Sheet } else { .Cover }
 }
 
-/// Below 1080 points the top bar drops its search box, so this bar offers it.
+// Leave room for the Windows caption buttons as well as the three view controls.
+priv fn top_search_from() -> f32 { if std.os.windows() { 1280.0 } else { 1080.0 } }
+
+/// Below the top search breakpoint the top bar drops its search box, so this bar offers it.
 priv fn bar_search(c: Chrome) -> f32 {
     let window = c.posters.room + RAIL + (if c.filters_open && c.posters.beside { FILTERS } else { 0.0 })
-    if window >= 1080.0 { 0.0 } else { std.f32.round(std.f32.max(150.0, c.posters.room * 0.27)) }
+    if c.view == .Details { return if window < 900.0 { 210.0 } else { 0.0 } }
+    if window >= top_search_from() { 0.0 } else { std.f32.round(std.f32.max(150.0, c.posters.room * 0.27)) }
 }
 
 priv fn bar_slider(room: f32) -> f32 { if room < 640.0 { 88.0 } else { 128.0 } }
@@ -114,7 +120,7 @@ priv const COUNT_FROM: f32 = 1200.0
 priv const COUNT_ROOM: f32 = 108.0
 
 // Upper bound of a pill's width: which stores fit has to be known without a text measurer.
-priv fn pill_room(label: str) -> f32 { label.len().to_f32() * 8.0 + 36.0 }
+priv fn pill_room(label: str) -> f32 { std.f32.min(184.0, label.len().to_f32() * 8.0 + 36.0) }
 
 /// Where a copy comes from: its store, or the console it is for.
 pub fn origin(c: Chrome, g: playcaddy.model.GameSummary) -> str {
@@ -140,35 +146,56 @@ pub fn console_name(platforms: Vec<str>) -> str {
     }
 }
 
+/// Keep the current badge even when a search or a panel pick leaves it empty.
+pub fn badge_indices(c: Chrome) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    for i in RAIL_SCOPES..c.presets.len() {
+        let p = c.presets[i]
+        if p.label == "Ocultos" { continue }
+        if p.store_id.is_empty() || p.scoped_count > 0 || c.active_store_badge == .Some(p.store_id.clone()) { indices.push(i) }
+    }
+    indices
+}
+
+priv fn badge_room(p: Preset) -> f32 { pill_room(p.label) + 6.0 + 8.0 * grouped(p.scoped_count).len().to_f32() }
+
+/// The chosen store has first claim on space but stays in the same order if it already fits.
+priv fn badge_stops(c: Chrome, room: f32) -> Vec<RendererMsg> {
+    let indices = badge_indices(c)
+    let remaining = room - pill_room("Todas")
+    let total: f32 = 0.0
+    for i in indices { total += badge_room(c.presets[i]) }
+    let folded = total > remaining
+    if folded { remaining -= pill_room("10 más") }
+    let stops: Vec<RendererMsg> = []
+    if folded {
+        for i in indices {
+            if c.active_store_badge == .Some(c.presets[i].store_id.clone()) { remaining -= badge_room(c.presets[i]) }
+        }
+    }
+    if remaining >= 0.0 || indices.is_empty() { stops.push(.StoreBadge(.None)) }
+    for i in indices {
+        let p = c.presets[i]
+        if !folded || c.active_store_badge != .Some(p.store_id.clone()) {
+            if badge_room(p) > remaining { continue }
+            remaining -= badge_room(p)
+        }
+        stops.push(.StoreBadge(.Some(p.store_id.clone())))
+    }
+    if folded { stops.push(.Posters(.More)) }
+    stops
+}
+
 /// Every control of the bar and the table heading, in keyboard order.
 pub fn posters_stops(c: Chrome) -> Vec<RendererMsg> {
-    let stops: Vec<RendererMsg> = []
-    if c.page != .Library || c.view == .Details { return stops }
+    if c.page != .Library { return [] }
     let room = c.posters.room
     let wide = room >= INSPECTOR_FROM
     let search = bar_search(c)
-    let left = room - 2.0 * EDGE - bar_slider(room) - (if room < 640.0 { 16.0 } else { 88.0 }) - (if wide { 44.0 } else { 0.0 }) - (if room >= COUNT_FROM { COUNT_ROOM } else { 0.0 }) - (if search > 0.0 { search + 16.0 } else { 0.0 })
-    let stores: Vec<u64> = []
-    let whole: f32 = 0.0
-    for i in 0..c.presets.len() {
-        if i > 0 && (i < RAIL_SCOPES || c.presets[i].label == "Ocultos") { continue }
-        stores.push(i)
-        whole += pill_room(c.presets[i].label)
-    }
-    let shown = stores.len()
-    if whole > left {
-        let used = pill_room("10 más")
-        shown = 0
-        while shown < stores.len() && used + pill_room(c.presets[stores[shown]].label) <= left {
-            used += pill_room(c.presets[stores[shown]].label)
-            shown += 1
-        }
-        // With no room for even one store, "más" carries the chosen one's name.
-        // The chosen store always keeps its pill.
-        if stores.find_index({ i => i == c.active }) is .Some(at) && at >= shown && shown > 1 { stores[shown - 1] = c.active }
-    }
-    for i in 0..shown { stops.push(.Filter(stores[i])) }
-    if shown < stores.len() { stops.push(.Posters(.More)) }
+    let left = room - 2.0 * EDGE - (if search > 0.0 { search + 16.0 } else { 0.0 })
+    if c.view == .Details { return badge_stops(c, left) }
+    left -= bar_slider(room) + (if room < 640.0 { 16.0 } else { 88.0 }) + (if wide { 44.0 } else { 0.0 }) + (if room >= COUNT_FROM { COUNT_ROOM } else { 0.0 })
+    let stops = badge_stops(c, left)
     stops.push(.Posters(.Size(c.posters.size)))
     if wide { stops.push(.Posters(.Inspector)) }
     if c.view == .List {
@@ -179,22 +206,8 @@ pub fn posters_stops(c: Chrome) -> Vec<RendererMsg> {
     stops
 }
 
-/// Stores behind "3 más": the filter panel lists them all.
 priv fn hidden_stores(c: Chrome, stops: Vec<RendererMsg>) -> u64 {
-    let hidden: u64 = 0
-    for i in RAIL_SCOPES..c.presets.len() {
-        if c.presets[i].label != "Ocultos" && !stops.contains(RendererMsg.Filter(i)) { hidden += 1 }
-    }
-    hidden
-}
-
-/// A store without a pill is chosen, by itself or in the panel, so the pill that stands for the rest is the chosen one.
-priv fn hidden_chosen(c: Chrome, stops: Vec<RendererMsg>) -> bool {
-    for i in RAIL_SCOPES..c.presets.len() {
-        let label = c.presets[i].label
-        if label != "Ocultos" && (i == c.active || (c.active == 0 && c.facets.stores.contains(label))) && !stops.contains(RendererMsg.Filter(i)) { return true }
-    }
-    false
+    badge_indices(c).len().saturating_sub(stops.filter({ m => m is .StoreBadge(.Some(_)) }).len())
 }
 
 /// Whether keyboard focus rests on this control of the bar or the table heading.
@@ -225,15 +238,20 @@ priv fn draw_bar(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look
                 v.spacer("after-find", .Fixed(0.0), .Fixed(1.0))
             }
             let stops = posters_stops(c)
-            let behind = hidden_chosen(c, stops)
             for stop in stops {
                 let focus = stop_focused(s, stop)
                 match stop {
-                    .Filter(i) => pill(mut v, t, look, "store-$i", if i == 0 { "Todas" } else { c.presets[i].label.clone() }, Spot { on: c.active == i && !behind, focus }, stop.clone()),
+                    .StoreBadge(id) => {
+                        let chosen = c.active_store_badge == id
+                        if id is .Some(key) {
+                            let .Some(i) = c.presets.find_index({ p => p.store_id == key }) else { continue }
+                            let p = c.presets[i]
+                            pill(mut v, t, look, "store-$key", p.label, Spot { on: chosen, focus }, stop.clone(), .Some(p.scoped_count))
+                        } else { pill(mut v, t, look, "store-all", "Todas", Spot { on: chosen, focus }, stop.clone()) }
+                    },
                     .Posters(.More) => {
-                        let alone = !(stops[0] is .Filter(_))
-                        let label = if !alone { "${hidden_stores(c, stops)} más" } else if c.active == 0 { "Todas" } else { c.presets[c.active].label.clone() }
-                        pill(mut v, t, look, "more", label, Spot { on: alone || behind, focus: focus || (c.filters_open && c.facets.from_more) }, stop.clone())
+                        let label = "${hidden_stores(c, stops)} más"
+                        pill(mut v, t, look, "more", label, Spot { on: c.filters_open && c.facets.from_more, focus }, stop.clone())
                     },
                     .Posters(.Size(size)) => {
                         if room >= COUNT_FROM {
@@ -265,14 +283,19 @@ priv fn size_slider(t: playcaddy.theme_engine.ResolvedTheme, look: Look, sol: pl
     }
 }
 
-priv fn pill(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, key: str, label: str, spot: Spot, move msg: RendererMsg) {
+priv fn pill(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, key: str, label: str, spot: Spot, move msg: RendererMsg, count: Option<u64> = .None) {
     let p = t.palette
     let edge = ink_to_ui_color(if spot.focus { p.focus } else if spot.on { p.accent } else { p.border })
-    let style = v.style(ui.Style { radius: 16.0, border_w: if spot.focus { 2.0 } else { 1.0 }, border: .Some(edge), bg: if spot.on { .Some(look.pick) } else { .None },
+    let style = v.style(ui.Style { radius: t.radii.control, border_w: if spot.focus { 2.0 } else { 1.0 }, border: .Some(edge), bg: if spot.on { .Some(look.pick) } else { .None },
         hover_bg: .Some(if spot.on { look.pick_hover } else { look.hover }), pressed_bg: .Some(look.pick_hover) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0), style }) { v =>
+    let figure = if count is .Some(n) { grouped(n) } else { "" }
+    let font = type_font(t, 0.9, FACE_STRONG)
+    let ink = ink_text(mut v, ink_to_ui_color(if spot.on { p.accent } else { p.text }), font)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style }) { v =>
         v.on_click(move msg)
-        v.text("label", label, if spot.on { look.accent } else { look.body })
+        v.describe_label(if figure.is_empty() { label.clone() } else { "$label: $figure" })
+        v.text("label", one_line(mut v, label, font, pill_room(label) - 28.0), ink)
+        if !figure.is_empty() { v.text("count", figure, ink) }
     }
 }
 
@@ -280,7 +303,7 @@ priv fn pill(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedThem
 priv fn nothing_found(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
     let empty = s.chrome.facets.empty
     v.col("nothing", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0, pad: ui.Insets.all(EDGE) }) { v =>
-        v.text("title", one_line(mut v, empty.title, type_font(t, 1.45, FACE_STRONG), v.width() - RAIL - 2.0 * EDGE), look.title)
+        v.text("title", one_line(mut v, empty.title, type_font(t, 1.45, FACE_STRONG), s.chrome.posters.room - 2.0 * EDGE), look.title)
         if !empty.note.is_empty() { v.text("note", empty.note, look.muted) }
         v.row("ways-out", ui.Box { w: .Hug, gap: 10.0 }) { v =>
             for i in 0..empty.steps.len() {
