@@ -84,7 +84,11 @@ local function test_store(shop)
     test('without an account a sync does nothing, and the button says what to do', function()
         store_with()
         refused['fs.read'] = 'unsupported'
-        same(sync().ok, true)
+        if shop.file then
+            fails(sync(), 'No se pudieron leer los archivos de ' .. shop.launcher)
+        else
+            same(sync().ok, true)
+        end
         same(#sent, 0)
         same(kv.last, nil)
         fails(pressed('sync'), shop.file and 'No se pudieron leer los archivos de ' .. shop.launcher or 'Entrar con tu cuenta de ' .. shop.name .. ' todavía no se puede')
@@ -114,11 +118,12 @@ local function test_store(shop)
         same({ found[shop.other].name, found[shop.other].is_installed == nil }, { 'Online', true })
         same({ settings()[ACCOUNT], settings()[LAST] }, { 'Conectada', '28/12/2026' })
         sent, refused['fs.read'] = {}, 'unsupported'
-        same(sync().ok, true)
+        same(sync().ok, not shop.file)
+        same(select(2, proposed()), 2)
         for _, game in pairs(proposed()) do
             assert(game.is_installed == nil and game.install_directory == nil)
         end
-        account = false
+        account, refused = false, {}
         same(sync().ok, true)
         same(settings()[ACCOUNT], nil, 'an account that is gone')
     end)
@@ -138,6 +143,17 @@ local function test_store(shop)
         if shop.file then
             store_with({ { path = 'x/unknown.txt', content = '?' } })
             fails(pressed('sync'), 'No se entendieron los archivos de ' .. shop.launcher .. ' en este PC')
+            for _, reply in ipairs({ { has_more = true }, { unreadable = 1 }, { extra = { path = 'x/unknown.txt', content = '?' } } }) do
+                store_with({ shop.file, reply.extra })
+                local whole = METHODS['fs.read']
+                METHODS['fs.read'] = function(p)
+                    local out = whole(p)
+                    out.has_more, out.unreadable = reply.has_more, reply.unreadable
+                    return out
+                end
+                fails(sync(), 'Puede faltar algún juego: no se pudieron leer todos los archivos de ' .. shop.launcher)
+                assert(proposed()[shop.id] and kv.last)
+            end
         end
     end)
 
