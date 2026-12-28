@@ -6,13 +6,15 @@ priv enum HostAnswer { Reply(str), Refuse(str) }
 
 priv const DONE: str = "{\"ok\":true,\"accepted\":true}"
 priv const MAX_KEY: u64 = 512
+priv const STOPPED: str = "the job was cancelled or the plugin was turned off"
 priv const MAX_WAITING_JOBS: i64 = 200
 
-priv fn answer_call(app: AppRuntime, w: playcaddy.db.PluginWriter, method: str, params: str) -> HostAnswer
+priv fn answer_call(app: AppRuntime, manifest: playcaddy.model.PluginManifest, w: playcaddy.db.PluginWriter, method: str, params: str) -> HostAnswer
     needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let c = std.json.Cursor.new(params)
     let key = c.str_or("idempotency_key", "") ?? ""
     if key.len() > MAX_KEY { return .Refuse("the idempotency_key is too long") }
+    if method == "games.propose" && refused_target(manifest, params) is .Some(reason) { return .Refuse(reason) }
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
     let done: Result<str, playcaddy.db.DbError> = match method {
@@ -20,7 +22,11 @@ priv fn answer_call(app: AppRuntime, w: playcaddy.db.PluginWriter, method: str, 
         "sessions.query" => try playcaddy.db.query_sessions(mut db, params),
         "kv.get" => try stored_value(mut db, w.plugin, c.str_or("key", "") ?? ""),
         "games.propose" | "hltb.upsert" | "duplicates.propose" | "achievements.upsert" | "collections.update" | "kv.set" | "ui.publish" =>
-            try playcaddy.db.plugin_write(mut db, w, target_of(method, c), key, { mut tx: playcaddy.db.Database => write_call(mut tx, w, method, params)? }),
+            try playcaddy.db.plugin_write(mut db, w, target_of(method, c), key, { mut tx: playcaddy.db.Database =>
+                let reply = write_call(mut tx, w, method, params)?
+                last_look(mut tx, manifest, w)?
+                reply
+            }),
         _ => return .Refuse("not supported"),
     }
     match done {
@@ -31,6 +37,21 @@ priv fn answer_call(app: AppRuntime, w: playcaddy.db.PluginWriter, method: str, 
             _ => .Refuse("the library could not be read or written"),
         },
     }
+}
+
+/// The last step of every write, inside its transaction: he has not cancelled the job nor turned the plugin off.
+priv fn last_look(mut db: playcaddy.db.Database, manifest: playcaddy.model.PluginManifest, w: playcaddy.db.PluginWriter) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    if !playcaddy.db.job_running(mut db, w.job, w.attempt)? || !switched_on(mut db, manifest)? { fail .InvalidArgument { detail: STOPPED.clone() } }
+}
+
+/// A game may open its store. Opening a program of his PC is a permission of its own.
+priv fn refused_target(manifest: playcaddy.model.PluginManifest, params: str) -> Option<str> {
+    for (kind, path) in playcaddy.db.proposed_targets(params) {
+        if kind == "File" {
+            if !manifest.capabilities.contains("launch.propose") { return .Some("a game that opens a program needs the permission launch.propose") }
+        } else if (try playcaddy.launch.validate_uri(path)).is_err() { return .Some("a game may only open an address of a known store") }
+    }
+    .None
 }
 
 /// What a write is about, so that only the last one to each thing has to be remembered.
@@ -45,6 +66,8 @@ priv fn write_call(mut db: playcaddy.db.Database, w: playcaddy.db.PluginWriter, 
     match method {
         "games.propose" => {
             let ids = playcaddy.db.propose_games(mut db, w, params)?
+            // He removed it before, or it could be any of several.
+            if ids.is_empty() && json_field(std.json.Cursor.new(params), "games") == "null" { return DONE.clone() }
             if ids.len() == 1 { return "{\"ok\":true,\"accepted\":true,\"game_id\":${ids[0]}}" }
             return "{\"ok\":true,\"accepted\":true,\"game_ids\":${std.json.encode(ids)}}"
         },
@@ -82,7 +105,7 @@ priv fn stored_value(mut db: playcaddy.db.Database, plugin: str, key: str) -> st
 }
 
 /// The plugin's own queue and the progress of the job it is in, never another's.
-priv fn answer_job(app: AppRuntime, w: playcaddy.db.PluginWriter, job: playcaddy.model.JobRecord, method: str, params: str) -> HostAnswer
+priv fn answer_job(app: AppRuntime, manifest: playcaddy.model.PluginManifest, w: playcaddy.db.PluginWriter, job: playcaddy.model.JobRecord, method: str, params: str) -> HostAnswer
     needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let c = std.json.Cursor.new(params)
     let db = raw_connection(app.root)?
@@ -102,6 +125,8 @@ priv fn answer_job(app: AppRuntime, w: playcaddy.db.PluginWriter, job: playcaddy
     let kind = c.str_or("kind", "") ?? ""
     let key = c.str_or("idempotency_key", "") ?? ""
     if kind.trim().is_empty() || kind.len() > 128 || kind is "action.invoke" | "library.sync" | "metadata.resolve" | "ui.resolve" { return .Refuse("a job needs a kind of its own") }
+    let status = app.queue.checkpoint(mut db, job) catch { _ => fail AppError.Jobs }
+    if status == .Cancelled || !plugin_allowed(app, manifest)? { return .Refuse(STOPPED.clone()) }
     let waiting = playcaddy.jobs.count_waiting(mut db, w.plugin) catch { _ => fail AppError.Jobs }
     if waiting >= MAX_WAITING_JOBS { return .Refuse("too many jobs are waiting") }
     // Whatever a plugin asks for by itself waits while he plays; only his own actions do not.

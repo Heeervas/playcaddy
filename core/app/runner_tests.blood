@@ -10,6 +10,8 @@ priv struct Script {
     open: Vec<u64> = [],
     started: u64 = 0,
     most: u64 = 0,
+    /// After this many messages, what it said stays in its pipe.
+    held_at: u64 = 99,
 }
 
 priv layer Scripted(script: view Mutex<Script>): PluginChildren {
@@ -26,6 +28,7 @@ priv layer Scripted(script: view Mutex<Script>): PluginChildren {
     fn read(_child: u64, errors: bool) -> Option<Vec<u8>> {
         if errors { return .Some([]) }
         script.with { s =>
+            if s.told.len() == s.held_at { return .Some([]) }
             let bytes = std.mem.take(mut s.output)
             if bytes.is_empty() && s.told.len() >= s.dies_after { .None } else { .Some(bytes) }
         }
@@ -337,4 +340,100 @@ test "a picture from the web is a new file that never takes the place of his own
         assert kept.contains("\"kept\":true") && downloads == 0
         assert std.sys.Fs.read(app.games[at].cover_path)? == std.bytes.of_str("mine") && std.sys.Fs.exists(first)?
     }
+}
+
+/// The same plugin with other permissions.
+priv fn permit(capabilities: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/plugins/lootlog/plugin.toml"
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let from = text.find("capabilities = [") ?? 0
+    let to = text.find_from("]", from) ?? from
+    std.sys.write_text(path, "${text[..from]}capabilities = [$capabilities${text[to..]}")?
+}
+
+/// One call from a plugin with these permissions: the work it was given and what it was told.
+priv fn told_with(capabilities: str, line: str) -> (str, str) fails { AppError, std.sys.IoError, bsqlite.Error } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        permit(capabilities)?
+        let script = Mutex.new(Script { says: [READY, line.clone(), WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 12)? }
+        script.with { s => (if s.told.len() > 1 { s.told[1].clone() } else { "" }, if s.told.len() > 2 { s.told[2].clone() } else { "" }) }
+    }
+}
+
+@tag("db_native")
+test "a plugin that may not read the library is told only which game" {
+    let (work, _) = told_with("\"kv.own\"", WORKED)?
+    assert work.contains("\"game_id\":7") && !work.contains("Nova") && !work.contains("\"game\":")
+    let (full, _) = told_with("\"games.read\"", WORKED)?
+    assert full.contains("\"game\":{") && full.contains("Nova")
+}
+
+@tag("db_native")
+test "only a plugin with its own permission can add a game that opens a program" {
+    let file = call("games.propose", r#"{"store_game_id":"x1","name":"Otro","idempotency_key":"a","actions":[{"action_type":"FILE","path":"C:/x.exe"}]}"#)
+    let batch = call("games.propose", r#"{"idempotency_key":"a","games":[{"store_game_id":"x1","name":"Otro","actions":[{"action_type":"url","path":"steam://run/1"},{"action_type":"file","path":"C:/x.exe"}]}]}"#)
+    let web = call("games.propose", r#"{"store_game_id":"x1","name":"Otro","idempotency_key":"a","actions":[{"action_type":"url","path":"file:///C:/x.exe"}]}"#)
+    let store = call("games.propose", r#"{"store_game_id":"x1","name":"Otro","idempotency_key":"a","actions":[{"action_type":"url","path":"steam://run/1"}]}"#)
+    for refused in [file, batch.clone()] { assert told_with("\"games.propose\"", refused)?.1.contains("launch.propose") }
+    assert told_with("\"games.propose\"", web)?.1.contains("\"error\"")
+    assert told_with("\"games.propose\"", store)?.1.contains("\"accepted\":true")
+    assert told_with("\"games.propose\", \"launch.propose\"", batch)?.1.contains("\"accepted\":true")
+}
+
+@tag("db_native")
+test "nothing is written after he cancels or turns the plugin off, however soon the write comes" {
+    for off in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+            let app = runner_profile()?
+            let script = Mutex.new(Script { says: [READY, call("kv.set", "{\"key\":\"n\",\"value\":1,\"idempotency_key\":\"a\"}"), WORKED], held_at: 2 })
+            defer { let _ = Mutex.into_inner(move script) }
+            let runner = PluginRunner {}
+            app.invoke("lootlog", "lootlog.add", .Some(7))?
+            provide { Scripted(script), NoWeb } {
+                // No time passes, so the look every quarter of a second does not come round.
+                for _ in 0..20 {
+                    if script.with({ s => s.told.len() == 2 }) { break }
+                    app.run_plugins(mut runner)?
+                }
+                assert script.with({ s => s.told.len() }) == 2
+                if off { app.save_settings([("plugins.enabled_plugins", "[]")])? } else { app.change_job(newest_id(app)?, false)? }
+                script.with { s => s.held_at = 99 }
+                app.run_plugins(mut runner)?
+            }
+            assert stored(app, "n")? == "" && !script.with({ s => s.told.len() > 2 && s.told[2].contains("accepted") })
+        }
+    }
+}
+
+@tag("db_native")
+test "a job behind hundreds of newer finished ones still gets its turn" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        let script = Mutex.new(Script { says: [READY, WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            for _ in 0..501 {
+                let _ = db.exec("INSERT INTO jobs(kind,payload_json,status,attempts,created_at,updated_at) VALUES ('x','{\"version\":1,\"plugin\":\"p\",\"priority\":2,\"body\":\"{}\"}','Succeeded',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")?
+            }
+            read_jobs(mut app, mut db)?
+        }
+        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 12)? }
+        assert script.with({ s => s.started }) == 1
+    }
+}
+
+priv fn newest_id(app: AppRuntime) -> i64 needs { std.sys.Fs } fails { AppError, bsqlite.Error } {
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT MAX(id) FROM jobs")?
+    if rows.rows[0].vals[0] is .Int(id) { id } else { 0 }
 }

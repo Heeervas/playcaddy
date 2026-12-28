@@ -27,6 +27,23 @@ slot = "details.hltb"
 component = "duration-summary"
 ```
 
+### Settings and keys (agreed, not built yet)
+What a plugin needs from him is a field in its card in the settings:
+
+```toml
+[[settings]]
+key = "api_key"
+label = "Clave de GG.deals"
+kind = "secret"            # "secret" | "text" | "file" | "folder"
+provider = "gg-deals"      # the rest only for what the app adds to requests
+hosts = ["api.gg.deals"]   # each one also in `network`
+send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
+```
+
+- A `secret` always has `provider`, `hosts` and `send`. It is sealed for his Windows user and the plugin never receives it. The card shows only whether there is one, and lets him replace or remove it. Where there is no such sealing, it is not stored at all.
+- A `text` may have them too, when a provider wants a value that is not secret, such as a user name.
+- Several fields with the same `provider` are all added by its one handle.
+
 ## 2. Execution & Trust Classes
 - **`lua` (42 default shareable plugins):** Runs out-of-process via `playcaddy.exe --plugin-host`, spawned on demand and terminated after idle timeout (`0` idle processes). Restricted Lua environment (no raw `io`, `os`, FFI, sockets, or shell) + host-enforced capability broker + Windows Job Object + headless/hidden desktop containment.
 - **`trusted-worker` (4 explicit external workers: `play-state`, `xbox-library`, `ludusavi`, `sunshine`):** Same JSON-RPC 2.0/stdio contract, explicitly labeled **"full access / trusted"** (Job Object provides cleanup/resource bounds, never mislabeled as a security sandbox).
@@ -39,10 +56,10 @@ component = "duration-summary"
 
 ### What a plugin is asked
 - Every request is one JSON object. It carries `now_s` and `generated_at` (the time, because Lua has no clock), `request_id`, `job_id` and `kind`.
-- `action.invoke`: `action_id` and, when he pressed it on a game, `game_id` and `game`, the row `games.query` gives for it.
+- `action.invoke`: `action_id` and, when he pressed it on a game, `game_id`. With the permission `games.read` also `game`, the row `games.query` gives for it.
 - `library.sync` and `metadata.resolve`: the same, without an action.
 - `job.run`: a job the plugin queued itself. `kind` is its own name for it and `payload` what it stored.
-- `ui.resolve`: `slot` and, for the slots about a game, `game_id` and `game`. The answer is `{"slot","component","payload"}` or `null` for nothing to show. Only `games.query`, `sessions.query` and `kv.get` are answered meanwhile: to show something is only to look.
+- `ui.resolve`: `slot` and, for the slots about a game, `game_id` and `game` in the same way. The answer is `{"slot","component","payload"}` or `null` for nothing to show. Only `games.query`, `sessions.query` and `kv.get` are answered meanwhile: to show something is only to look.
 - The answer to work is any JSON. `{"ok":false,"error":"..."}` is a failed job, and `error` is shown to him.
 
 ### What the app answers
@@ -55,14 +72,19 @@ component = "duration-summary"
 | `jobs.enqueue` | `{"ok":true,"accepted":true,"queued":true,"job_id"}`. At most 200 wait for one plugin. |
 | `http.request` | `{"status_code","body"}`, whatever the status. `body` is text, or a list of bytes when it is not UTF-8. `retry_after_ms` and `headers` (`retry-after`, `x-rl-*`) only when the server sent them; cookies never. Asks: `url`, `headers` (`Accept`, `Authorization`), `timeout_ms` (1 to 10 seconds), `max_response_bytes` (at most 900,000). |
 | `media.import` | `{"ok":true,"accepted":true,"imported":true,"media_id"}`, or `"kept":true` when the picture he has stays; then nothing is downloaded. Asks: `game_id`, `role`, `url`, `idempotency_key`. |
+| `auth.request` (agreed, not built yet) | `{"ok":true,"handle":"..."}`, or `{"ok":false,"missing":true}` when a field of that provider is empty. Asks: `provider`, `"interactive":false`; `kind` is optional. Until the stores' own sign-in exists, `flow = "system_browser"` answers `not supported`. |
 
+- **Handles (agreed, not built yet):** a handle is a word that means something only for that plugin and in that job. `http.request` with it in `auth_handle` gets the stored values added by the app, after checking the host against their `hosts`; never after a redirect to another host. They are in no log, error, reply or stored job, and a reply that repeats one has it blanked. If a job fails after `"missing":true`, he reads the app's own sentence, which names the field and where to fill it in, and the job is not tried again.
 - **Web:** only GET over HTTPS, only to hosts in `network`. Up to 3 redirects; each new address is checked the same way, and `Authorization` is dropped when the host changes.
 - **Pictures:** the bytes decide what a file is, not its address nor its `mime`. PNG, JPEG and WebP up to 16 MB; MP4 and WebM for `trailer`, `microtrailer` and `video` up to 64 MB. A new picture is a new file, never written over the old one. Screenshots are added; every other role has one.
 - `media` rows have `id`, `role`, `storage`, `origin` and `mime`. The size in pixels is not known.
 - A refusal is a JSON-RPC error with a plain reason. A method that is not ready yet answers `not supported`.
 - One write is one transaction. The same `idempotency_key` again from the same job gets the first answer and changes nothing.
 - **What he wrote wins.** A field he edited by hand is never changed by a plugin, even when he left it empty. A plugin fills empty fields and updates the ones it filled itself. What came from Playnite or another plugin changes only through an action he pressed.
-- A game he removed is not added again by a sync.
+- A game he removed is not added again by a sync. When several imported copies have the title of a new one, nothing is added either; both are answered without a `game_id`.
+- **What a proposed game opens:** an `actions` entry of type `url` opens an address of a known store (`steam:`, `com.epicgames.launcher:` and the others the app itself can start). One of type `file` opens a program of his PC and needs the permission `launch.propose`.
+- Dates in seconds count from 1950 to 2100; any other is left out.
+- A write that arrives after he cancelled the job or turned the plugin off is refused and changes nothing.
 
 ### How long it lives
 At most two children at once; the second is only for what he asks himself. A job has 180 seconds, `ui.resolve` has 10, and a call has 10 million Lua steps, so longer work is a chain of jobs. While a game runs, everything but his own actions waits. A child is told `shutdown` when its work is done and is ended after one second. Cancelling, turning the plugin off or closing the app ends it at once; closing gives the job back to the queue.
