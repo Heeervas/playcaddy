@@ -1,13 +1,50 @@
 # PlayCaddy
 
-Standalone, local-first, native GPU-accelerated game library and launcher for Windows (Desktop + Fullscreen), built to replace Playnite with dramatic RAM/startup/responsiveness improvements and zero focus-stealing background jobs.
+PlayCaddy is a local-first game library and launcher for Windows x64. Browse a collection on the desktop or in fullscreen, search across stores, and launch games without keeping a separate library manager running.
 
-## Key Design Pillars
-- **One native executable (`playcaddy.exe`)** — Blood `v0.0.25` (D3D12 + DirectWrite + DComp Acrylic; Rust fallback if Spike 0 fails) powering both Desktop (`CustomNovaX`-inspired) and Fullscreen (`Aniki ReMake`-inspired) modes.
-- **Responsive 2K@144Hz from minute 1** — fluid breakpoints, per-monitor DPI scaling, `p99 ≤ 6.9 ms` frame budget, `≤ 120 MB` idle RAM, `< 1 s` cold start.
-- **Zero focus theft** — passive Activity Drawer, no modal plugin dialogs, background work paused during gameplay.
-- **Microkernel + 46 independent `/plugins/<slug>/` packages** — out-of-process sandboxed Lua (`playcaddy.exe --plugin-host`) + explicitly trusted external workers over one JSON-RPC 2.0/stdio protocol.
-- **Zero media re-download** — one-time read-only Playnite LiteDB + `ExtensionsData` migration reusing existing covers, logos, and trailers via NTFS hardlinks (or `--copy`).
-- **Enhanced Flow Launcher integration** — live local IPC + atomic fallback with HLTB, playtime, `!fav`, and `!installed` filters.
+**Alpha:** This is a source build, not a supported release. Store sign-in and several integrations are incomplete. The redesigned UI still needs Windows performance, controller and focus testing. Use a disposable profile and a backed-up snapshot for import experiments. See [current status](STATE.md).
 
-See [docs/change-brief.md](docs/change-brief.md) for the complete architecture, 65/65 extension reconciliation, and swarm wave plan, and [STATE.md](STATE.md) for live progress.
+## How it works
+
+- **One UI and library.** Blood powers a native D3D12 renderer with DirectWrite. Desktop and fullscreen share SQLite (`bsqlite`), search, jobs and [declarative TOML themes](docs/contracts/theme-v1.md).
+- **46 independent plugin packages.** Each lives in `plugins/<slug>/`. The 42 Lua packages run in a restricted child process. Four external workers require explicit trust and are **not sandboxed**. Both use JSON-RPC 2.0 over stdio. Background work reports to the Activity Drawer instead of opening dialogs.
+- **Optional Playnite migration.** The [.NET importer](importer/) reads a closed-library snapshot. It copies mutable extension data and can reuse immutable media via NTFS hardlinks. See the [migration contract](docs/contracts/import-v1.md) before importing.
+- **Flow Launcher.** The [C# integration](flow-launcher-plugin/README.md) searches a local index using `pc`, `!fav` and `!installed`, and opens games via deep links. It doesn't write to the database. Live IPC is not required for index search.
+
+## Build from source
+
+On Windows 10/11 (x86-64-v3), install [Blood v0.0.25](https://github.com/anomalyco/blood/releases), Git, Clang 16+ with `lld-link`, the MSVC x64 build tools and the Windows SDK. Use a developer PowerShell with these tools on `PATH`. From the checkout root, with access to the dependencies pinned in `package.lock`:
+
+```powershell
+blood check --frozen
+blood build --frozen --release playcaddy.gui.main -o playcaddy.exe
+.\playcaddy.exe --data-dir .\scratch\profile
+```
+
+The importer and Flow plugin are separate .NET 8 projects. Build the importer with `dotnet build importer/PlayCaddy.Import.csproj -c Release`. For Flow Launcher 2.0+, follow the [plugin build and installation steps](flow-launcher-plugin/README.md).
+
+### Optional Linux development tools
+
+`scripts/test.sh` and `scripts/local-ui.sh` use `BLOOD` if set, then `blood` on `PATH`, then `$HOME/.local/blood/blood`. Set `BLOOD_CC` to select Clang. Local offscreen capture also needs bubblewrap and wgpu-native v29 (`PLAYCADDY_WGPU`, default `$HOME/.local/wgpu-native`).
+
+For remote builds, use a trusted Windows SSH destination with noninteractive access, PowerShell, `tar` and `blood` on its `PATH`. Pre-create a **dedicated disposable** build directory with Blood's offline package cache under `pkg-cache\pkgs`. The script uploads worktree sources, including unignored new files, and replaces the remote `repo` subdirectory on each build.
+
+```bash
+export PLAYCADDY_WIN_HOST=windows-builder   # SSH alias or user@host
+export PLAYCADDY_WIN_BUILD_DIR='D:\PlayCaddy\build'
+scripts/win-ui.sh build
+
+# Only for shot/again: a separate test profile containing playcaddy.sqlite
+export PLAYCADDY_WIN_DATA='D:\PlayCaddy\sample'
+scripts/win-ui.sh shot scenes.txt scratch/shots
+```
+
+`again` reuses the last executable. Set `PLAYCADDY_WIN_SOCK` only to reuse an existing SSH control socket for that destination. Serialize access and never close a shared connection. Keep machine settings, profiles and captures out of Git.
+
+## Write a plugin
+
+1. Create `plugins/<slug>/` with `plugin.toml`, `src/main.lua`, `tests/`, `README.md` and a license. See [Duplicate Hider](plugins/duplicate-hider/) for an example without network access.
+2. Declare `protocol = 1`, `runtime = "lua"`, the entry point, minimal permissions, actions and UI slots. Manifests are discovered automatically; there is no central registration file.
+3. Implement only the handlers you need with the host-provided `caddy` kit. The [plugin contract](docs/contracts/plugin-v1.md) includes complete Lua examples and the broker's error responses. Add tests and run `scripts/test.sh --plugins` on Linux.
+
+[Contributing](CONTRIBUTING.md) · [Security and private reporting](SECURITY.md) · [MIT license](LICENSE)

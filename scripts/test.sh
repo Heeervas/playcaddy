@@ -3,7 +3,7 @@
 # A Blood store runs one command at a time, so each group keeps its own store.
 set -uo pipefail
 cd "$(dirname "$0")/.."
-blood=${BLOOD:-$HOME/.local/blood/blood}
+blood=${BLOOD:-$(command -v blood || printf '%s' "$HOME/.local/blood/blood")}
 stores=${XDG_CACHE_HOME:-$HOME/.cache}/playcaddy-test-stores/$(pwd | sha1sum | cut -c1-10)
 skip=(--skip-tag db_native --skip-tag gui_native --skip-tag plugin_native --skip-tag lua_native)
 groups=(
@@ -29,7 +29,7 @@ PY
 # A store always tests the worktree that made it, whatever folder the command runs in. So each
 # worktree has its own, also for a single test or the native ones:
 #   scripts/test.sh -k "words of the test's name"     scripts/test.sh --native
-# Worktrees share the machine and a run peaks near 2.6 GB, so every run takes one of three places,
+# Worktrees share the machine and a run peaks near 2.6 GB, so every run takes one of two places,
 # and only while 3 GB would stay free once the runs already going have grown to their full size.
 # A single test waits for a place, not for somebody's whole suite.
 mkdir -p "$stores"
@@ -59,9 +59,11 @@ in_place() {
     sleep $((1 + RANDOM % 3))
   done
 }
+if [[ "${1:-}" == --plugins || "${1:-}" == --native ]]; then
+  export BLOOD_CC=${BLOOD_CC:-$(command -v clang || printf '%s' /usr/lib64/rocm/llvm/bin/clang)}
+fi
 # The plugins' own Lua tests, in the Lua of the app with its kit and its limits:   scripts/test.sh --plugins
 if [[ "${1:-}" == --plugins ]]; then
-  export BLOOD_CC=${BLOOD_CC:-/usr/lib64/rocm/llvm/bin/clang}
   exec 8> "$stores/plugins.lock" && flock 8 || exit 1
   in_place "$blood" --db "$stores/plugins" test playcaddy.plugins --frozen --engine native --tag lua_native --timeout 280 8>&-
   exit
@@ -69,14 +71,13 @@ fi
 if [[ "${1:-}" == -k || "${1:-}" == --native ]]; then
   exec 8> "$stores/${1#-}.lock" && flock 8 || exit 1
   if [[ "$1" == -k ]]; then in_place "$blood" --db "$stores/one" test --frozen --engine vm --skip-tag lua_native -k "${2:?words of the test}" 8>&-; exit; fi
-  export BLOOD_CC=${BLOOD_CC:-/usr/lib64/rocm/llvm/bin/clang}
   in_place "$blood" --db "$stores/native" test playcaddy.app playcaddy.db playcaddy.jobs --frozen --engine native --tag db_native 8>&- \
     && in_place "$blood" --db "$stores/native" test playcaddy.gui --frozen --engine native --tag gui_native 8>&-
   exit
 fi
 "$blood" check --frozen && "$blood" lint --frozen && git diff --check || exit 1
 # What only the finished program refuses is seen by no check and no test. Nothing in C is compiled here, so Windows' program
-# is looked at too, whether or not his PC is on. Run under in_place so parallel worktrees never stack IR builds into OOM.
+# is looked at too, without a Windows host. Run under in_place so parallel worktrees never stack IR builds into OOM.
 for system in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
   in_place "$blood" --db "$stores/program" build --frozen playcaddy.gui.main --target "$system" --emit ir -o "$stores/program.ll" > "$stores/program.log" 2>&1 \
     || { grep -v 'advice lint' "$stores/program.log" | tail -20; echo "NOT BUILT: the program for $system" >&2; exit 1; }
