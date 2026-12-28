@@ -112,6 +112,6 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
 At most two children at once; the second is only for what he asks himself. A job has 180 seconds, `ui.resolve` has 10, and a call has 10 million Lua steps, so longer work is a chain of jobs. While a game runs, everything but his own actions waits. A child is told `shutdown` when its work is done and is ended after one second. Cancelling, turning the plugin off or closing the app ends it at once; closing gives the job back to the queue.
 
 ## 4. Declarative UI & Anti-Focus-Theft Invariant
-- Slots: `home.sections`, `sidebar.items`, `details.<section>`, `game.context_actions`, `game.badges`, `search.filters`, `settings.<plugin>`, `activity.entries`, `fullscreen.home`, `fullscreen.game`.
+- Slots: `home.sections`, `sidebar.items`, `details.<section>`, `game.context_actions`, `game.badges`, `search.filters`, `settings.<plugin>`, `activity.entries`, `fullscreen.home`, `fullscreen.game`. On the page of a game, `game.badges` and `details.<section>` are drawn at the end, one group for each plugin with its badges first; a plugin that answers late goes after those already shown.
 - Components: `text`, `metadata-rows`, `badges`, `list`, `cards`, `gallery`, `progress`, `duration-summary`, `table`, `actions`.
 - **Hard ban:** No plugin-created windows, no modal dialogs, no HTML injection, no executable UI callbacks, and **no private APIs for first-party plugins**.

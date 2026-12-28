@@ -19,7 +19,7 @@ priv fn looks_fixture() -> Live fails { playcaddy.theme_engine.ThemeError, playc
 
 /// What the service has been asked since the last time, as "plugin/game" words, and how long it waits.
 priv fn asked(mut live: Live, work: std.sync.Channel<Work>) -> Option<(str, u64)> {
-    looks_follow(mut live, work)
+    looks_follow(mut live, work, 0)
     let last: Option<(str, u64)> = .None
     while work.try_recv() is .Ok(.Look(ask)) { last = .Some((std.text.join(["${a.plugin}/${a.game_id}/${a.slots.len()}" for a in ask.asks], " "), ask.wait)) }
     last
@@ -32,6 +32,12 @@ priv fn view_of(plugin: str, game: i64, badge: str) -> playcaddy.app.PluginView 
         playcaddy.app.ViewPart { slot: "details.notes", component: "text", payload: "{\"text\":\"Hola\"}" }] }
 }
 
+priv fn badges_of(live: Live) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in live.state.chrome.plugins.parts { if p.component is .Badges { badges } { for b in badges { out.push(b.label.clone()) } } }
+    out
+}
+
 @tag("gui_native")
 test "plugins are asked once for the game he looks at, and only those that are on" {
     let live = looks_fixture()?
@@ -41,19 +47,26 @@ test "plugins are asked once for the game he looks at, and only those that are o
     assert asked(mut live, work).is_none()
     looks_arrived(mut live, [view_of("alpha", 3, "Raro"), view_of("beta", 3, "Raro"), view_of("off", 3, "Nunca"), view_of("alpha", 2, "Otro")])
     let shown = live.state.chrome.plugins
-    assert shown.game == 3 && shown.badges == ["Raro"] && [p.plugin.clone() for p in shown.parts] == ["alpha", "beta"]
+    assert shown.game == 3 && [p.plugin.clone() for p in shown.parts] == ["alpha", "alpha", "beta", "beta"]
     // What is known is not asked again, and the answers of another game are not this one's.
     let _ = live.state.nav.select_id(2)
-    assert asked(mut live, work) == .Some(("beta/2/3", LOOK_REST)) && live.state.chrome.plugins.badges == ["Otro"]
+    assert asked(mut live, work) == .Some(("beta/2/3", LOOK_REST)) && badges_of(live) == ["Otro"]
     let _ = live.state.nav.select_id(3)
-    assert asked(mut live, work) == .Some(("", LOOK_REST)) && live.state.chrome.plugins.badges == ["Raro"]
+    assert asked(mut live, work) == .Some(("", LOOK_REST)) && badges_of(live) == ["Raro", "Raro"]
     // One that finished a job is asked again, and what it said stays until it answers.
-    looks_old(mut live, ["beta"], 0)
-    assert asked(mut live, work) == .Some(("beta/3/3", LOOK_REST)) && live.state.chrome.plugins.parts.len() == 2
-    // While he plays nobody is asked.
+    looks_old(mut live, [], [("beta", 0)])
+    assert asked(mut live, work) == .Some(("beta/3/3", LOOK_AGAIN)) && live.state.chrome.plugins.parts.len() == 4
+    // Other rows from the library: only the answers about a game that is another now are asked again.
+    let rows = [r.clone() for r in live.rows.values()]
+    for r in mut rows { if r.id == 2 { r.name = "Otro nombre" } }
+    replace_library(mut live, rows)
+    let _ = live.state.nav.select_id(3)
+    let again = ["${a.game} ${a.old}" for a in live.looks.kept if a.plugin == "alpha"]
+    assert std.text.join(again, ",") == "3 false,2 true"
+    // While he plays nobody is asked, and what was waiting is taken back.
     live.state.playing_game_id = .Some(3)
-    looks_old(mut live, ["beta"], 0)
-    assert asked(mut live, work).is_none()
+    looks_old(mut live, [], [("beta", 0)])
+    assert asked(mut live, work) == .Some(("", 0))
 }
 
 @tag("gui_native")
@@ -67,7 +80,7 @@ test "the menu of a game offers what its plugins offer, and does it for that gam
     live.drawer.menu = MenuState { game: 2, ready: true }
     assert asked(mut live, work) == .Some(("alpha/2/3 beta/2/3", 0))
     // The page behind the menu still shows the chosen game.
-    assert live.state.chrome.plugins.game == 3 && live.state.chrome.plugins.badges == ["Raro"]
+    assert live.state.chrome.plugins.game == 3 && badges_of(live) == ["Raro", "Raro"]
     let items = menu_items(live)
     let .Some(at) = items.find_index({ i => i.0 == MenuAct.Into(.Plugins) }) else { fail std.NotFound {} }
     menu_pick(mut live, at, 1)
@@ -117,15 +130,47 @@ test "every kind of piece is drawn on the game's page" {
         }
         accept_details(mut live, 3, .Some(playcaddy.renderer.Details { game_id: 3 }))
         dispatch_click(mut live, .View(.List), 1)
-        live.state.chrome.plugins = playcaddy.renderer.PluginsView { game: 3, badges: ["Raro"], parts: parts.clone() }
+        live.state.chrome.plugins = playcaddy.renderer.PluginsView { game: 3, parts: parts.clone() }
         live.state.frame.mark_dirty()
         present_live(mut live, mut scene, mut sh, 2, 0.01)
         let card = ui.key("live").child("root").child("shell").child("workspace").child("posters").child("body").child("inspector").child("card")
-        let page = card.child("content-3-0").child("page")
-        assert scene.rect_of(page.child("plugin-badges")).is_some()
         for i in 0..parts.len() {
-            let .Some(rect) = scene.rect_of(page.child("plugin-$i").child("part")) else { fail std.NotFound {} }
+            let .Some(rect) = scene.rect_of(card.child("content-3-0").child("page").child("plugin-alpha").child("parts").child("part-$i")) else { fail std.NotFound {} }
             assert rect.w > 0.0 && rect.h > 0.0
         }
+    }
+}
+
+/// Where everything on screen is.
+priv fn places(scene: ui.Scene<playcaddy.renderer.RendererMsg>) -> Vec<(ui.Id, ui.Rect)> {
+    [(scene.slab.shown.id[i], scene.slab.shown.presented[i]) for i in 0..scene.slab.shown.id.len()]
+}
+
+@tag("gui_native")
+test "an answer that comes late moves nothing that was on the page" {
+    provide { ui.WindowHost } {
+        for width in [860.0f32, 1280.0, 2560.0] { for view in [playcaddy.renderer.LibraryView.List, .Details] {
+            let live = looks_fixture()?
+            let sh = ui.Window.headless(.Dark)
+            defer sh.close()
+            let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, width, 1000.0)
+            resize_live(mut live, playcaddy.theme_engine.Viewport { width, height: 1000.0 })
+            dispatch_click(mut live, .View(view), 1)
+            accept_details(mut live, 3, .Some(playcaddy.renderer.Details { game_id: 3, developers: "Estudio", genres: "Rol", platforms: "PC", features: ["Un jugador"], prose: [] }))
+            let work = std.sync.Channel.new<Work>(8)
+            defer std.sync.Channel.release(move work)
+            let _ = asked(mut live, work)
+            settle(mut live, mut scene, mut sh, 40)
+            for plugin in ["beta", "alpha"] {
+                let before = places(scene)
+                looks_arrived(mut live, [view_of(plugin, 3, "Raro")])
+                settle(mut live, mut scene, mut sh, 40)
+                assert live.looks.at.game != 3 || live.state.chrome.plugins.parts.len() > 0
+                for (id, rect) in before {
+                    // Only what holds the page may grow, downwards.
+                    if scene.rect_of(id) is .Some(now) { assert now.x == rect.x && now.y == rect.y && now.w == rect.w && now.h >= rect.h }
+                }
+            }
+        } }
     }
 }

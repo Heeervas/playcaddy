@@ -48,8 +48,15 @@ priv struct PluginRun {
     ended: bool = false,
 }
 
+/// What to ask, how long after he stopped on it, and whether answers on their way are already out of date.
+pub struct Look { pub asks: Vec<ViewAsk>, pub wait: u64 = 0, pub urgent: bool = false, pub again: bool = false }
+
 /// What plugins changed that somebody may be looking at.
-pub struct PluginChange { pub pictures: Vec<(i64, str, str)> }
+pub struct PluginChange {
+    pub pictures: Vec<(i64, str, str)>,
+    /// The games whose stored data is another now.
+    pub games: Vec<i64> = [],
+}
 
 pub struct PluginRunner {
     priv runs: Vec<PluginRun> = [],
@@ -57,8 +64,13 @@ pub struct PluginRunner {
     /// Not before this moment, and whether it has come.
     priv look_at: u64 = 0,
     priv due: bool = false,
-    /// Plugins that finished a job since `take_worked`.
-    priv worked: Vec<str> = [],
+    /// He has opened the menu or the card these are for, and waits.
+    priv urgent: bool = false,
+    /// The last look at the queue found nothing that may run now.
+    priv idle: bool = false,
+    /// Plugins that finished a job since `take_worked`, with the game it was about, or 0.
+    priv worked: Vec<(str, i64)> = [],
+    priv changed: Vec<i64> = [],
     priv views: Vec<PluginView> = [],
     priv next_claim: u64 = 0,
     /// A plugin changed the library since the rows were last read.
@@ -77,14 +89,15 @@ pub fn PluginRunner.busy(r: PluginRunner) -> bool { !r.runs.is_empty() || (r.due
 /// Given once after plugins have changed the library, when `app.games` has the new rows.
 pub fn PluginRunner.take_change(mut r: PluginRunner) -> Option<PluginChange> { std.mem.take(mut r.change) }
 
-/// Asks plugins what they show, not before `at`. The answers come later in `take_views`, also from a plugin that fails.
+/// Asks plugins what they show, `wanted.wait` from now. The answers come later in `take_views`, also from a plugin that fails.
 /// Only what he looks at now matters: earlier questions that have not started are dropped.
-pub fn PluginRunner.look(mut r: PluginRunner, asks: Vec<ViewAsk>, at: u64) {
-    r.asks = asks.clone()
-    r.look_at = at
+pub fn PluginRunner.look(mut r: PluginRunner, wanted: Look, now: u64) {
+    r.asks = [a.clone() for a in wanted.asks if wanted.again || !r.runs.any({ run => !run.ended && run.purpose is .View(same) && same == a })]
+    r.look_at = now + wanted.wait
+    r.urgent = wanted.urgent
 }
 
-pub fn PluginRunner.take_worked(mut r: PluginRunner) -> Vec<str> { std.mem.take(mut r.worked) }
+pub fn PluginRunner.take_worked(mut r: PluginRunner) -> Vec<(str, i64)> { std.mem.take(mut r.worked) }
 
 pub fn PluginRunner.take_views(mut r: PluginRunner) -> Vec<PluginView> { std.mem.take(mut r.views) }
 
@@ -102,7 +115,10 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
             true
         } }
         if alive { runner.runs.push(move next) } else {
-            if next.purpose is .Job(_) && !runner.worked.contains(next.manifest.id) { runner.worked.push(next.manifest.id.clone()) }
+            if next.purpose is .Job(job) {
+                let about = if job.kind == "action.invoke" { std.json.Cursor.new(job.payload_json).i64_or("game_id", 0) ?? 0 } else { 0 }
+                if !runner.worked.contains((next.manifest.id.clone(), about)) { runner.worked.push((next.manifest.id.clone(), about)) }
+            }
             end_child(next)
         }
     }
@@ -110,20 +126,30 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
     if runner.stale && now >= runner.next_reload && runner.runs.find_index({ r => !r.ended && r.purpose is .Job(_) }).is_none() {
         runner.stale = false
         runner.next_reload = now + RELOAD_EVERY
-        runner.change = .Some(PluginChange { pictures: std.mem.take(mut runner.pictures) })
+        runner.change = .Some(PluginChange { pictures: std.mem.take(mut runner.pictures), games: std.mem.take(mut runner.changed) })
         reload_library(mut app)
     }
     runner.due = now >= runner.look_at
-    while runner.due && runner.runs.len() < MAX_CHILDREN && !runner.asks.is_empty() {
+    if runner.urgent { start_views(app, mut runner, MAX_CHILDREN, now) }
+    let working = runner.runs.any { r => r.purpose is .Job(_) }
+    if !app.read_only && runner.runs.len() < MAX_CHILDREN && now >= runner.next_claim {
+        runner.next_claim = now + CLAIM_EVERY
+        let before = runner.runs.len()
+        claim_job(mut app, mut runner, working, now)?
+        runner.idle = runner.runs.len() == before
+    }
+    // What is only looked at leaves a place for the job that waits.
+    let kept: u64 = if app.waiting > 0 && !runner.idle && !runner.runs.any({ r => r.purpose is .Job(_) }) { 1 } else { 0 }
+    start_views(app, mut runner, MAX_CHILDREN - kept, now)
+}
+
+priv fn start_views(app: AppRuntime, mut runner: PluginRunner, most: u64, now: u64) needs { std.sys.Fs, std.sys.Clock, PluginChildren } {
+    while runner.due && runner.runs.len() < most && !runner.asks.is_empty() {
         let ask = runner.asks.remove(0) ?? { return }
         match move start_view(app, ask, now) {
             .Started(run) => runner.runs.push(move run),
             .Impossible(_) => runner.views.push(PluginView { plugin: ask.plugin.clone(), game_id: ask.game_id, parts: [] }),
         }
-    }
-    if !app.read_only && runner.runs.len() < MAX_CHILDREN && now >= runner.next_claim {
-        runner.next_claim = now + CLAIM_EVERY
-        claim_job(mut app, mut runner, now)?
     }
 }
 
@@ -148,13 +174,13 @@ pub fn AppRuntime.stop_plugins(mut app: AppRuntime, mut runner: PluginRunner) ne
     if runner.stale { reload_library(mut app) }
 }
 
-/// One child is always left for what he asks himself.
-priv fn claim_job(mut app: AppRuntime, mut runner: PluginRunner, now: u64) needs { std.sys.Fs, std.sys.Clock, PluginChildren } fails { AppError } {
+/// While a job runs, the other child is only for what he asks himself.
+priv fn claim_job(mut app: AppRuntime, mut runner: PluginRunner, working: bool, now: u64) needs { std.sys.Fs, std.sys.Clock, PluginChildren } fails { AppError } {
     if app.waiting == 0 { return }
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
     let wall = std.time.wall_ns()
-    let claimed = if runner.runs.is_empty() { app.queue.claim(mut db, wall, now) catch { _ => fail AppError.Jobs } }
+    let claimed = if !working { app.queue.claim(mut db, wall, now) catch { _ => fail AppError.Jobs } }
         else { app.queue.claim_action(mut db, wall, now) catch { _ => fail AppError.Jobs } }
     let .Some(claim) = claimed else { return }
     match move start_job(app, claim, now) {
@@ -340,11 +366,26 @@ priv fn take_call(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner,
     let answer = if method is "jobs.enqueue" | "jobs.progress" { answer_job(app, run.manifest, writer, job, method, params)? } else { answer_call(app, run.manifest, writer, method, params)? }
     match answer {
         .Reply(result) => {
-            if method is "games.propose" | "hltb.upsert" | "duplicates.propose" | "achievements.upsert" | "collections.update" { runner.stale = true }
+            if method is "games.propose" | "hltb.upsert" | "duplicates.propose" | "achievements.upsert" | "collections.update" {
+                runner.stale = true
+                for id in games_of(params, result) { if !runner.changed.contains(id) { runner.changed.push(id) } }
+            }
             run.talk.reply(id, result)
         },
         .Refuse(reason) => run.talk.refuse(id, reason),
     }
+}
+
+/// The games that a write was about, from what was asked and what was answered.
+priv fn games_of(params: str, reply: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for text in [params.clone(), reply.clone()] {
+        let c = std.json.Cursor.new(text)
+        let id = c.i64_or("game_id", 0) ?? 0
+        if id > 0 { out.push(id) }
+        for list in ["game_ids", "member_game_ids"] { out.append_cloned(std.json.decode<Vec<i64>>(json_field(c, list)) ?? []) }
+    }
+    out
 }
 
 priv fn take_answer(mut app: AppRuntime, mut run: PluginRun, at: u64, result: str) needs { std.sys.Fs, std.sys.Clock, PluginChildren } fails { AppError } {

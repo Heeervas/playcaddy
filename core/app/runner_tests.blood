@@ -463,19 +463,98 @@ test "what plugins show is asked after a rest, only about the last game, and tel
         let runner = PluginRunner {}
         provide { Scripted(script), NoWeb } {
             let start = std.sys.Clock.now()
-            runner.look([ViewAsk { plugin: "lootlog", game_id: 7, slots: ["game.badges"] }], start + SECOND)
+            runner.look(Look { asks: [ViewAsk { plugin: "lootlog", game_id: 7, slots: ["game.badges"] }], wait: SECOND }, start)
             turns(mut app, mut runner, 2)?
             assert script.with({ s => s.started }) == 0 && !runner.busy()
-            runner.look([ViewAsk { plugin: "lootlog", game_id: 8, slots: ["game.badges"] }], start + SECOND)
+            runner.look(Look { asks: [ViewAsk { plugin: "lootlog", game_id: 8, slots: ["game.badges"] }], wait: SECOND }, start)
             turns(mut app, mut runner, 12)?
             let views = runner.take_views()
             assert script.with({ s => s.started }) == 1 && views.len() == 1 && views[0].game_id == 8 && !runner.busy()
             assert runner.take_worked().is_empty()
             app.invoke("lootlog", "lootlog.add.9", .Some(7))?
             turns(mut app, mut runner, 12)?
-            assert runner.take_worked() == ["lootlog"]
+            assert runner.take_worked() == [("lootlog", 7)]
             // Only what follows one of its own actions is one of its own actions.
             assert (try app.invoke("lootlog", "lootlog.addition", .Some(7))) == .Err(AppError.Plugin)
+        }
+    }
+}
+
+/// Children that answer whatever they are asked, each for itself: how many messages it got, and the answer it has not given yet. While `slow`, those
+/// that only show something never finish.
+priv struct Crowd { heard: Map<u64, u64> = [], says: Map<u64, str> = [], names: Vec<str> = [], most: u64 = 0, slow: bool = true }
+
+priv layer Answering(crowd: view Mutex<Crowd>): PluginChildren {
+    fn start(plugin: playcaddy.model.PluginManifest, _dir: str) -> u64 {
+        crowd.with { c =>
+            c.names.push(plugin.id.clone())
+            c.heard.insert(c.names.len(), 0)
+            c.most = std.num.max(c.most, c.heard.len())
+            c.names.len()
+        }
+    }
+    fn read(child: u64, errors: bool) -> Option<Vec<u8>> {
+        if errors { return .Some([]) }
+        crowd.with { c => .Some(std.bytes.of_str(c.says.remove(child) ?? "")) }
+    }
+    fn write(child: u64, data: [u8]) -> u64 {
+        crowd.with { c =>
+            let at = c.heard.lookup(child) ?? 0
+            c.heard.insert(child, at + 1)
+            let stuck = c.slow && at == 1 && c.names[child - 1] != "lootlog"
+            if at < 2 && !stuck { c.says.insert(child, if at == 0 { READY.clone() } else { WORKED.clone() }) }
+            data.len()
+        }
+    }
+    fn ended(child: u64) -> bool { crowd.with { c => (c.heard.lookup(child) ?? 0) > 2 } }
+    fn close(child: u64) { crowd.with { c => { let _ = c.heard.remove(child) } } }
+}
+
+priv fn about(plugins: Vec<str>, game: i64) -> Vec<ViewAsk> { [ViewAsk { plugin: p.clone(), game_id: game, slots: ["game.badges"] } for p in plugins] }
+
+@tag("db_native")
+test "jobs go on while he runs through the library with many plugins on, and an open menu goes first" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        let names: Vec<str> = []
+        for i in 0..26 {
+            let name = "shows-$i"
+            std.sys.Fs.make_dir_all("/plugins/$name/src")?
+            std.sys.write_text("/plugins/$name/src/main.lua", "x = 1")?
+            std.sys.write_text("/plugins/$name/plugin.toml", "[plugin]\nid = \"$name\"\nname = \"$name\"\nversion = \"1.0.0\"\nprotocol = 1\nruntime = \"lua\"\nentry = \"src/main.lua\"\n[permissions]\ncapabilities = [\"games.read\"]\nnetwork = []\n[activation]\nevents = []\nactions = []\n")?
+            names.push(name)
+        }
+        let on = names.clone()
+        on.push("lootlog")
+        app.save_settings([("plugins.enabled_plugins", std.json.encode(on))])?
+        let crowd = Mutex.new(Crowd {})
+        defer { let _ = Mutex.into_inner(move crowd) }
+        let runner = PluginRunner {}
+        for i in 0..5 { app.queue_work(playcaddy.jobs.Request { plugin_id: "lootlog", kind: "refresh-$i", priority: .Background })? }
+        provide { Answering(crowd), NoWeb } {
+            // Another game before the first has been answered for, again and again.
+            for turn in 0u64..120 {
+                runner.look(Look { asks: about(names, (turn % 2 + 7).to_i64()) }, std.sys.Clock.now())
+                app.run_plugins(mut runner)?
+                std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+            }
+            assert app.waiting == 0
+            assert crowd.with({ c => c.most }) == 2
+            let jobs = crowd.with { c => [n.clone() for n in c.names if n == "lootlog"].len() }
+            assert jobs == 5
+            // With the menu open, the plugins it waits for come before a job that nobody is waiting for.
+            app.queue_work(playcaddy.jobs.Request { plugin_id: "lootlog", kind: "later", priority: .Background })?
+            crowd.with { c =>
+                c.slow = false
+                c.names = []
+                c.heard.clear()
+            }
+            runner = PluginRunner {}
+            runner.look(Look { asks: about(names, 7), urgent: true }, std.sys.Clock.now())
+            turns(mut app, mut runner, 1)?
+            assert crowd.with({ c => c.names.clone() }).contains("lootlog") == false
+            turns(mut app, mut runner, 60)?
+            assert crowd.with({ c => c.names.contains("lootlog") }) && !runner.busy()
         }
     }
 }
