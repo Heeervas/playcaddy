@@ -1562,8 +1562,7 @@ static void on_new_window(auth_session *session, wv_new_window_args *args)
     }
     wchar_t *uri = NULL;
     if (SUCCEEDED(args->vtbl->get_Uri(args, &uri)) && uri != NULL) {
-        if (!url_is_callback(session->callback_prefix, uri) &&
-            is_allowed_page(session, uri, false)) {
+        if (!url_is_callback(session->callback_prefix, uri) && is_allowed_nav_host(session, uri)) {
             session->webview->vtbl->Navigate(session->webview, uri);
         }
     }
