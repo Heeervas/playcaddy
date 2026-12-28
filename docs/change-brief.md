@@ -110,7 +110,7 @@ playcaddy/
 ├── core/                  # app, db/migrations, library, launch, sessions, scanners, media, jobs, auth, plugins, ipc, diagnostics
 ├── ui/                    # renderer, theme-engine, navigation, components, desktop, fullscreen, activity-drawer, locales/{es_ES,en_US}
 ├── themes/                # customnovax/, aniki-remake/ (theme.toml + clean assets)
-├── shims/windows/         # Thin C ABI shims: media-foundation, controller (XInput), webview2, platform (WinHTTP/DPAPI/JobObjects)
+├── core/winhost/shims/    # Thin C ABI shims: media-foundation, controller (XInput), webview2, platform (WinHTTP/DPAPI/JobObjects)
 ├── importer/              # Disposable C#/.NET CLI using Playnite's LiteDB version + reconciliation report
 ├── plugins/<slug>/        # 46 independent mini-packages (each: plugin.toml, src/, tests/, README.md, LICENSE)
 ├── flow-launcher-plugin/  # Upgraded Flow Launcher C# plugin (live IPC + atomic fallback, HLTB, !fav, !installed)
@@ -127,7 +127,7 @@ Honoring ROSTER `m-34c932715fff2a8f`: **coding, planning, and review run exclusi
 
 | Phase / Wave | Goal & Parallel Tracks (Disjoint Ownership) | Coordinator | Builders (Disjoint Worktrees) | Independent Reviewer (Cross-Family) | Scouts / UI Critique |
 |---|---|---|---|---|---|
-| **W0 · Spike 0** *(Gate — Stop on 1st failure)* | **Gate A**: Blood `v0.0.25` + Clang/WinSDK on `pc-alberto`, `pkg/ui` 3,412-cover grid + blur + DPI + `bsqlite` + RAM/FPS. **Gate B**: Media Foundation microtrailer + XInput + audio mute + Lua host isolation + WinHTTP + deep-link/WebView2. **Gate C** *(parallel)*: C# `LiteDB.dll` read-only snapshot export & reconciliation. | **Neon High** | **A/D**: Neon High (`tasks/spike-0/{ui,runtime}`) · **B/C**: Opus High (`shims/windows/`, `importer/`) | **Astra XHigh** (reviews Opus & Neon spikes + gate receipts) | **Terra High** (read-only API/SDK scout) |
+| **W0 · Spike 0** *(Gate — Stop on 1st failure)* | **Gate A**: Blood `v0.0.25` + Clang/WinSDK on `pc-alberto`, `pkg/ui` 3,412-cover grid + blur + DPI + `bsqlite` + RAM/FPS. **Gate B**: Media Foundation microtrailer + XInput + audio mute + Lua host isolation + WinHTTP + deep-link/WebView2. **Gate C** *(parallel)*: C# `LiteDB.dll` read-only snapshot export & reconciliation. | **Neon High** | **A/D**: Neon High (`tasks/spike-0/{ui,runtime}`) · **B/C**: Opus High (`core/winhost/shims/`, `importer/`) | **Astra XHigh** (reviews Opus & Neon spikes + gate receipts) | **Terra High** (read-only API/SDK scout) |
 | **W1 · Core & Contracts** | 4 parallel tracks: `db+library+launch+sessions` · `importer+media/LOD` · `renderer+theme-engine+navigation` · `jobs+auth+plugins+ipc`. | **Neon High** | **2× Opus High** + **1× Astra High** *(bounded slice <80 turns)* + **1× Neon High** | **Cross-family**: Astra XHigh reviews Opus/Neon; Opus High reviews Astra | **Terra High** |
 | **W2 · Usable Desktop (`CustomNovaX`)** | 4 parallel tracks: `ui/desktop` + `CustomNovaX` theme · migration + hardlink media reconciliation · scanners/playlists/diagnostics · Activity Drawer + settings + live theme customizer + `es_ES`. **First usable daily-driver release.** | **Neon High** | **2× Opus High** + **2× Neon High** | **Astra XHigh** (full integrated W2 candidate review) | **Neon High + 2× Hydrogen High** (visual/UX critique of `CustomNovaX` & Settings) |
 | **W3 · 5 Pilot Plugins + Fullscreen (`Aniki ReMake`) + Flow** | 4 parallel tracks: `steam-library` + `steamgriddb` · `hltb` + `duplicate-hider` · `flow-exporter` + `flow-launcher-plugin` · `ui/fullscreen` + `Aniki ReMake` theme + microtrailers/SFX. **Dogfoods public API → Freezes Contract v1.** | **Neon High** | **2× Opus High** + **1× Astra High** *(contract/pilot slice)* + **1× Neon High** | **Cross-family**: Astra XHigh reviews Opus/Neon; Opus High reviews Astra | **Neon High + 2× Hydrogen High** (Fullscreen Aniki & responsive critique) |
@@ -144,7 +144,7 @@ Honoring ROSTER `m-34c932715fff2a8f`: **coding, planning, and review run exclusi
 
 | Scope / Wave | +Production LOC | +Tests LOC | +Docs / Config | Notes |
 |---|---:|---:|---:|---|
-| **W0 — Spike 0** | 3–6k | 1.5–3k | 0.5–1k | Disposable spike (`tasks/spike-0/`) + kept `shims/` & `importer/` seed |
+| **W0 — Spike 0** | 3–6k | 1.5–3k | 0.5–1k | Disposable spike (`tasks/spike-0/`) + kept `core/winhost/shims/` & `importer/` seed |
 | **W1 — Foundations** | 12–22k | 6–12k | 1.5–3k | Core DB, media/LOD, jobs, broker, Lua host, renderer/theme engine |
 | **W2 — Desktop + Migration** | 10–20k | 5–11k | 1.5–3k | Usable Desktop (`CustomNovaX`), live theme editor, full migration |
 | **W3 — Pilots + Fullscreen + Flow** | 10–20k | 5–10k | 1.5–3k | `Aniki ReMake`, 5 pilot plugins, enhanced Flow Launcher, Contract v1 freeze |

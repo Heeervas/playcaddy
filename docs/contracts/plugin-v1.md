@@ -127,7 +127,7 @@ A plugin names a word, its `scope`, and never a folder of his PC. It needs `fs.r
 
 | Scope | What it reads | Asks and answer |
 | --- | --- | --- |
-| `epic` | `*.item` in Epic's manifests and `LauncherInstalled.dat` | no `op`: `{"files":[{"path","content"}],"has_more"}` |
+| `epic` | `*.item` in Epic's manifests and `LauncherInstalled.dat` | no `op`: `{"files":[{"path","content"}],"has_more","unreadable"}` |
 | `gog` | `goggame-*.info` in the folder of each installed game | the same |
 | `ea` | `__Installer/installerdata.xml` of each installed game | the same |
 | `steam` | `libraryfolders.vdf` and `appmanifest_<number>.acf` in each library of Steam | `op` and `path`. A path that starts with `steamapps\` is in Steam's own folder; the answer has the full `path` |
@@ -136,7 +136,7 @@ A plugin names a word, its `scope`, and never a folder of his PC. It needs `fs.r
 
 - These places are open to any plugin with the permission; they are only for reading, except the plugin's own folder.
 - `"op":"read_file"`: `{"path","content"}`. `"op":"list_dir"`: `{"exists","entries":[{"name","is_dir","size","modified"}]}`. A folder that is not there has `"exists":false`.
-- A file is UTF-8 text of up to 256 KB. All the files of a store together are up to 700 KB; `has_more` says that some did not fit.
+- A file is UTF-8 text of up to 256 KB. All the files of a store together are up to 700 KB; `has_more` says that some did not fit, and `unreadable` how many could not be read. `library.plugin` brings the rest and then ends the job saying that a game may be missing.
 - `fs.write` asks `path` (one name ending in `json`, `csv`, `md`, `txt` or `xml`; letters without accents, digits, `.`, `-` and `_`) and `content`. Whoever reads the file finds the old one or the new one, never half. Up to 2,000 files.
 - **A long file in pages:** each page has `row_offset` (its first row) and `final`. The first has `row_offset` 0 and no `handle`; the others repeat the `handle` of its answer. The pages are joined in the order of their rows when the one with `"final":true` arrives, and until then the old file stays. Up to 1,000 pages and 64 MB. A new first page forgets what was half done.
 - `flow.json` is written only by the app. A plugin that writes one leaves it in its own folder, where Flow Launcher does not look.
@@ -159,7 +159,7 @@ At most two children at once; the second is only for what he asks himself. **His
 - A request to the web that a plugin makes in the 250 ms after he cancels may still leave: that is how often the app looks.
 - One of his actions that failed and is tried again goes before the newer ones that wait.
 
-A plugin with `library.sync_requested` in `events` gets the button "Actualizar la biblioteca" on its card, made by the app, so it needs none of its own. It queues one `library.sync`; while that waits or runs, another press queues nothing.
+A plugin with `library.sync_requested` in `events` gets the button "Actualizar la biblioteca" on its card, made by the app, so it needs none of its own. It queues one `library.sync`; while that waits or runs, another press queues nothing. No `library.sync` runs while he plays, whoever asked for it: it waits, the button and the card say so, and one that was going on stops until he ends.
 
 ## 4. Declarative UI & Anti-Focus-Theft Invariant
 - Slots: `home.sections`, `sidebar.items`, `details.<section>`, `game.context_actions`, `game.badges`, `search.filters`, `settings.<plugin>`, `activity.entries`, `fullscreen.home`, `fullscreen.game`. On the page of a game, `game.badges` and `details.<section>` are drawn at the end, one group for each plugin with its badges first; a plugin that answers late goes after those already shown.

@@ -2,7 +2,7 @@
 
 - **Updated:** 2026-12-28
 - **Authority:** full autonomous execution by Alberto (2026-12-27); private repo `https://github.com/Heeervas/playcaddy`; every branch lands with `wheelsdown`.
-- **Stack:** Blood `v0.0.25`, `pkg/ui` pinned to `anomalyco/blood@8a1f6ff2`; Windows C11 shims (`shims/windows/`); .NET 8 one-time importer (`importer/`).
+- **Stack:** Blood `v0.0.25`, `pkg/ui` pinned to `anomalyco/blood@8a1f6ff2`; Windows C11 shims (`core/winhost/shims/`); .NET 8 one-time importer (`importer/`).
 - **Active task:** [tasks/wave-7/task.md](tasks/wave-7/task.md): the real UI on the five approved directions. It owns the plan, file ownership and design rules.
 - **Design brief:** [docs/change-brief.md](docs/change-brief.md)
 
