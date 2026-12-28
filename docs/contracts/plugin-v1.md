@@ -159,7 +159,7 @@ At most two children at once; the second is only for what he asks himself. **His
 - A request to the web that a plugin makes in the 250 ms after he cancels may still leave: that is how often the app looks.
 - One of his actions that failed and is tried again goes before the newer ones that wait.
 
-A plugin with `library.sync_requested` in `events` gets the button "Actualizar la biblioteca" on its card, made by the app, so it needs none of its own. It queues one `library.sync`; while that waits or runs, another press queues nothing.
+A plugin with `library.sync_requested` in `events` gets the button "Actualizar la biblioteca" on its card, made by the app, so it needs none of its own. It queues one `library.sync`; while that waits or runs, another press queues nothing. No `library.sync` runs while he plays, whoever asked for it: it waits, the button and the card say so, and one that was going on stops until he ends.
 
 ## 4. Declarative UI & Anti-Focus-Theft Invariant
 - Slots: `home.sections`, `sidebar.items`, `details.<section>`, `game.context_actions`, `game.badges`, `search.filters`, `settings.<plugin>`, `activity.entries`, `fullscreen.home`, `fullscreen.game`. On the page of a game, `game.badges` and `details.<section>` are drawn at the end, one group for each plugin with its badges first; a plugin that answers late goes after those already shown.

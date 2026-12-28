@@ -7,8 +7,6 @@ priv const SYNC_WAIT: u64 = 60 * SECOND
 priv const SYNC_LOOK: u64 = 1800 * SECOND
 priv const DAY_S: i64 = 86_400
 
-priv const SYNC: str = "library.sync"
-
 priv fn tells_of_game(kind: str) -> bool { kind is "game.started" | "game.session_ended" }
 
 /// The plugins that may run now and ask to be told of `event`.
@@ -43,25 +41,33 @@ pub fn AppRuntime.daily_sync(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Cl
     app.next_sync = now + SYNC_LOOK
     let today = std.time.wall_ns() / 1_000_000_000
     for plugin in listeners(app, "library.sync_requested")? {
+        if on_its_way(app, plugin)? { continue }
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
         let last: Option<i64> = .None
         if (playcaddy.db.get_plugin_kv(mut db, "$plugin/app", "synced") catch { _ => fail AppError.Database }) is .Some(row) { last = try std.num.parse_i64(row.value_json) }
         // A clock that was ahead does not stop it for ever.
         if last is .Some(at) && at <= today && today - at < DAY_S { continue }
+        app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: playcaddy.jobs.LIBRARY_SYNC.clone(), priority: .Background })?
+        // Only when it is really in the list; if this fails it is asked again, and that harms nothing.
         let _ = playcaddy.db.set_plugin_kv(mut db, "$plugin/app", "synced", "$today") catch { _ => fail AppError.Database }
-        app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: SYNC.clone(), priority: .Background })?
     }
 }
 
-/// He presses the button of a store's card. False when that is already waiting or going on.
-pub fn AppRuntime.sync_now(mut app: AppRuntime, plugin: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+/// Whether looking at this store already waits or goes on.
+priv fn on_its_way(app: AppRuntime, plugin: str) -> bool needs { std.sys.Fs } fails { AppError } {
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    playcaddy.jobs.under_way(mut db, plugin, playcaddy.jobs.LIBRARY_SYNC) catch { _ => fail AppError.Jobs }
+}
+
+@derive(Copy, Eq)
+pub enum SyncPress { Started, Already, AfterGame }
+
+/// He presses the button of a store's card. While he plays it waits until he ends.
+pub fn AppRuntime.sync_now(mut app: AppRuntime, plugin: str) -> SyncPress needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if app.read_only || !valid_id(plugin, true) || !listeners(app, "library.sync_requested")?.contains(plugin) { fail AppError.Plugin }
-    {
-        let db = raw_connection(app.root)?
-        defer bsqlite.Database.close(move db)
-        if playcaddy.jobs.under_way(mut db, plugin, SYNC) catch { _ => fail AppError.Jobs } { return false }
-    }
-    app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: SYNC.clone(), priority: .Interactive })?
-    true
+    let already = on_its_way(app, plugin)?
+    if !already { app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: playcaddy.jobs.LIBRARY_SYNC.clone(), priority: .Interactive })? }
+    if app.active.is_some() { .AfterGame } else if already { .Already } else { .Started }
 }
