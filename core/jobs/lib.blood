@@ -37,7 +37,14 @@ priv struct Payload {
     current: i64 = 0,
     total: i64 = 0,
     message: str = "",
+    /// When its plugin first asked to be left for later, or 0, and the plugin's name for the list.
+    since: i64 = 0,
+    asker: str = "",
 }
+
+priv const SECOND: i64 = 1_000_000_000
+/// A job that has been put off for so long fails.
+priv const LONGEST_WAIT: i64 = 24 * 3600 * SECOND
 
 @derive(Copy, Eq)
 pub enum Error { InvalidJob, CorruptRow, StaleAttempt, InvalidProgress }
@@ -127,12 +134,45 @@ pub fn Queue.checkpoint(q: Queue, mut db: bsqlite.Database, job: playcaddy.model
     .Running
 }
 
-/// The latest 500 records for the passive Activity Drawer.
-pub fn Queue.snapshot(q: Queue, mut db: bsqlite.Database) -> Vec<playcaddy.model.JobRecord> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+/// Until when the plugin of this waiting job has asked to be left alone, or 0.
+priv fn held_until(p: Payload, run_after: str, now_ns: i64) -> i64 fails { Error } {
+    if p.since == 0 || run_after.is_empty() { return 0 }
+    let at = std.time.parse_rfc3339(run_after) catch { _ => fail Error.CorruptRow }
+    if at.ns > now_ns { at.ns } else { 0 }
+}
+
+priv fn wait_words(ns: i64) -> str {
+    let s = (ns + SECOND - 1) / SECOND
+    if s < 60 { "$s s" } else if s < 3600 { "${(s + 59) / 60} min" } else { "1 h" }
+}
+
+/// The latest 500 records for the passive Activity Drawer. A plugin that asked to be left for later has one line,
+/// whatever it has waiting.
+pub fn Queue.snapshot(q: Queue, mut db: bsqlite.Database, now_ns: i64) -> Vec<playcaddy.model.JobRecord> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
     let rows = db.query("${SELECT_JOBS} ORDER BY id DESC LIMIT 500")?
+    drawer_rows(q, rows.rows, now_ns)?
+}
+
+priv fn drawer_rows(q: Queue, rows: [bsqlite.OutRow], now_ns: i64) -> Vec<playcaddy.model.JobRecord> fails { Error } {
     let out: Vec<playcaddy.model.JobRecord> = []
-    for row in rows.rows {
-        let job = record(row.vals, unpack(row.vals[3])?)?
+    // The line of each plugin that waits, by its job.
+    let held: Map<str, i64> = []
+    for row in rows {
+        if string(row.vals[4])? != "Queued" { continue }
+        let p = unpack(row.vals[3])?
+        if held_until(p, string(row.vals[9])?, now_ns)? > 0 { held.insert(p.plugin, number(row.vals[0])?) }
+    }
+    for row in rows {
+        let p = unpack(row.vals[3])?
+        let line = held.lookup(p.plugin) ?? 0
+        let until = held_until(p, string(row.vals[9])?, now_ns)?
+        let asker = p.asker.clone()
+        let job = record(row.vals, move p)?
+        if job.status == .Queued && line != 0 {
+            if job.id != line { continue }
+            job.held = true
+            job.message = "$asker pide esperar ${wait_words(until - now_ns)}"
+        }
         if q.playing && job.priority == .Background && (job.status == .Queued || job.status == .Running) {
             job.status = .Paused
         }
@@ -145,6 +185,11 @@ priv fn select_due(mut q: Queue, rows: [bsqlite.OutRow], only_actions: bool, now
     let best: Option<playcaddy.model.JobRecord> = .None
     let owner = ""
     let rank: u64 = if only_actions { 1 } else if q.playing { 2 } else { 3 }
+    let held: Set<str> = []
+    for row in rows {
+        let p = unpack(row.vals[3])?
+        if held_until(p, string(row.vals[9])?, now_ns)? > 0 { held.insert(p.plugin) }
+    }
     for row in rows {
         let due = string(row.vals[9])?
         if !due.is_empty() {
@@ -152,7 +197,7 @@ priv fn select_due(mut q: Queue, rows: [bsqlite.OutRow], only_actions: bool, now
             if at.ns > now_ns { continue }
         }
         let p = unpack(row.vals[3])?
-        if p.priority >= rank || q.limits.available_tokens(p.plugin, tick_ns) == 0 { continue }
+        if p.priority >= rank || held.contains(p.plugin) || q.limits.available_tokens(p.plugin, tick_ns) == 0 { continue }
         rank = p.priority
         owner = p.plugin.clone()
         best = .Some(record(row.vals, move p)?)
@@ -213,7 +258,8 @@ pub fn cancel_job(mut db: bsqlite.Database, id: i64, now_ns: i64) -> bool needs 
 
 /// A new start asked for by hand. The attempt count keeps growing, so a late result of a cancelled run stays fenced.
 pub fn retry_job(mut db: bsqlite.Database, id: i64, now_ns: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    db.exec_params("UPDATE jobs SET status='Queued', last_error=NULL, updated_at=?, run_after=NULL WHERE id=? AND status IN ('Failed','Cancelled')", [text(stamp(now_ns)), .Int(id)])? == 1
+    // The day a job may be put off starts again too.
+    db.exec_params("UPDATE jobs SET status='Queued', last_error=NULL, updated_at=?, run_after=NULL, payload_json=json_set(payload_json, '$.since', 0) WHERE id=? AND status IN ('Failed','Cancelled')", [text(stamp(now_ns)), .Int(id)])? == 1
 }
 
 pub fn report_progress(mut db: bsqlite.Database, job: playcaddy.model.JobRecord, current: i64, total: i64, message: str, now_ns: i64) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
@@ -229,7 +275,28 @@ pub fn report_progress(mut db: bsqlite.Database, job: playcaddy.model.JobRecord,
     if changed != 1 { fail Error.StaleAttempt }
 }
 
-pub enum Outcome { Success, Retry(str), Failure(str) }
+pub enum Outcome {
+    Success,
+    Retry(str),
+    Failure(str),
+    /// The plugin asks for later: its seconds and its name. Nothing went wrong, so it costs no attempt.
+    Later(i64, str),
+}
+
+/// Back to the queue until the time it asked for. False when it has been put off for a day.
+priv fn put_off(mut db: bsqlite.Database, job: playcaddy.model.JobRecord, seconds: i64, name: str, now_ns: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params("SELECT payload_json FROM jobs WHERE id=? AND status='Running' AND attempts=?", [.Int(job.id), .Int(job.attempts)])?
+    if rows.len() == 0 { fail Error.StaleAttempt }
+    let p = unpack(rows.rows[0].vals[0])?
+    if p.since == 0 { p.since = now_ns }
+    if now_ns - p.since >= LONGEST_WAIT { return false }
+    p.asker = name.clone()
+    let due = now_ns + std.num.clamp(seconds, 1, 3600) * SECOND
+    let changed = db.exec_params("UPDATE jobs SET status='Queued', attempts=attempts-1, run_after=?, payload_json=?, updated_at=? WHERE id=? AND status='Running' AND attempts=?",
+        [text(stamp(due)), text(std.json.encode(p)), text(stamp(now_ns)), .Int(job.id), .Int(job.attempts)])?
+    if changed != 1 { fail Error.StaleAttempt }
+    true
+}
 
 priv fn retry_at(attempts: i64, now_ns: i64) -> Option<i64> fails { Error, std.Overflow } {
     if attempts < 1 || attempts > 3 { return .None }
@@ -246,7 +313,12 @@ priv fn retry_at(attempts: i64, now_ns: i64) -> Option<i64> fails { Error, std.O
 /// Fenced by attempt: late results cannot complete a cancelled or reclaimed job.
 /// Three retries at 1/2/4 seconds; only terminal transitions release the key.
 pub fn finish(mut db: bsqlite.Database, job: playcaddy.model.JobRecord, outcome: Outcome, now_ns: i64) needs { std.sys.Fs } fails { bsqlite.Error, Error, std.Overflow } {
-    let error = match outcome { .Success => "", .Retry(e) | .Failure(e) => e.clone() }
+    if outcome is .Later(seconds, name) && put_off(mut db, job, seconds, name, now_ns)? { return }
+    let error = match outcome {
+        .Success => "",
+        .Retry(e) | .Failure(e) => e.clone(),
+        .Later(_, name) => "$name lleva un día pidiendo esperar",
+    }
     let retry: Option<i64> = if outcome is .Retry(_) { retry_at(job.attempts, now_ns)? } else { .None }
     if retry is .Some(due) {
         let changed = db.exec_params("UPDATE jobs SET status='Queued', run_after=?, last_error=?, updated_at=? WHERE id=? AND status='Running' AND attempts=?",

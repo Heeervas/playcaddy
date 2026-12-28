@@ -558,3 +558,56 @@ test "jobs go on while he runs through the library with many plugins on, and an 
         }
     }
 }
+
+priv fn attempts(app: AppRuntime) -> i64 needs { std.sys.Fs } fails { AppError, bsqlite.Error } {
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    db.query("SELECT attempts FROM jobs ORDER BY id DESC LIMIT 1")?.rows[0].vals[0].as_i64() ?? -1
+}
+
+@tag("db_native")
+test "a job that asks for later waits without losing an attempt, also after a restart, and gives up after a day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        let later = "{\"jsonrpc\":\"2.0\",\"id\":\"work-0\",\"result\":{\"ok\":false,\"retry_after_s\":99999}}\n"
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        let runner = PluginRunner {}
+        for round in 0..26 {
+            let script = Mutex.new(Script { says: [READY, later.clone()] })
+            defer { let _ = Mutex.into_inner(move script) }
+            provide { Scripted(script), NoWeb } {
+                turns(mut app, mut runner, 10)?
+                if round < 24 {
+                    assert newest(app)?.0 == "Queued" && attempts(app)? == 0
+                    // Not before the longest time it may ask for.
+                    std.sys.Clock.sleep(std.time.Duration { ns: (3_500 * SECOND).to_i64() })
+                    let told = script.with { s => s.told.len() }
+                    turns(mut app, mut runner, 5)?
+                    assert script.with({ s => s.told.len() }) == told
+                }
+            }
+            // As after closing and opening.
+            runner = PluginRunner {}
+            std.sys.Clock.sleep(std.time.Duration { ns: (120 * SECOND).to_i64() })
+        }
+        assert newest(app)? == ("Failed", "Loot Log lleva un día pidiendo esperar")
+        let db = raw_connection(app.root)?
+        defer bsqlite.Database.close(move db)
+        app.change_job(db.query("SELECT MAX(id) FROM jobs")?.rows[0].vals[0].as_i64() ?? 0, true)?
+        let script = Mutex.new(Script { says: [READY, later.clone()] })
+        defer { let _ = Mutex.into_inner(move script) }
+        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 10)? }
+        assert newest(app)?.0 == "Queued"
+    }
+}
+
+priv fn store_plugin(id: str) -> playcaddy.model.PluginManifest {
+    playcaddy.model.PluginManifest { id: id.clone(), name: "", version: "1.0.0", protocol: 1, runtime: .Lua, entry: "main.lua", capabilities: ["games.propose"],
+        network_hosts: [], activation_events: [], activation_actions: [], ui_bindings: [] }
+}
+
+test "the plugin of a store is asked only about the games of that store" {
+    let game = "{\"id\":7,\"sources\":[{\"game_id\":7,\"plugin_id\":\"steam-library\",\"store_game_id\":\"620\"}]}"
+    assert concerns(store_plugin("steam-library"), game) && !concerns(store_plugin("gog-library"), game) && concerns(store_plugin("gog-metadata"), game)
+    assert !concerns(store_plugin("steam-library"), "{\"id\":7}")
+}
