@@ -13,10 +13,10 @@
 ## In progress
 | Branch | What |
 |---|---|
-| `feat/w7-ui-joined` | The whole new UI: details, grid, table, fullscreen, lounge, settings, game editor, theme studio and menu, reviewed and fixed. Lands when the filter panel is in |
-| `feat/w7-ui-facets` | Filter panel, 18 facets. Review fixed, last checks |
-| `feat/w7-plugin-runner` | The app runs the plugins: reads and writes work end to end and are in review; web, artwork and provider keys next |
-| `feat/w7-plugins-library` | Store and library plugins made to fit the runner |
+| `feat/w7-ui-joined` | The whole new UI, every screen and panel joined. Last review of the parts together, then it lands |
+| `feat/w7-plugin-runner` | The app runs the plugins. Reading, writing, web and pictures work; its first review failed and is being fixed. Then keys, and showing in the app what plugins offer |
+| `feat/w7-plugins-library` | 18 store and library plugins made to fit the runner |
+| `feat/w7-plugins-metadata` | 17 metadata plugins, the same. Nine local ones come after |
 
 ## Known gaps
 - Private memory at rest on his PC: details 96 MB, hub 85, fullscreen 81, after ten games 115; the limit is 120. To be measured again on the finished UI.
