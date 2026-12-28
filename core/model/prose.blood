@@ -1,0 +1,457 @@
+/// A game's description as he reads and writes it, line by line, and back into the markup it is stored in.
+namespace playcaddy.model
+
+/// One line of the description, and where it comes from: `lead`, `inner` and `tail` of every line, in order, are the
+/// stored markup, byte for byte.
+priv struct ProseLine { text: str = "", lead: str = "", inner: str = "", tail: str = "", bullet: bool = false }
+
+priv fn ProseLine.source(l: ProseLine) -> str { "${l.lead}${l.inner}${l.tail}" }
+
+priv struct Markup { end: u64, name: str, closing: bool }
+
+priv const NAMED: [(str, u32); 49] = [
+    ("amp", 38u32), ("lt", 60), ("gt", 62), ("quot", 34), ("apos", 39), ("nbsp", 32),
+    ("aacute", 225), ("eacute", 233), ("iacute", 237), ("oacute", 243), ("uacute", 250), ("ntilde", 241), ("uuml", 252), ("ccedil", 231),
+    ("Aacute", 193), ("Eacute", 201), ("Iacute", 205), ("Oacute", 211), ("Uacute", 218), ("Ntilde", 209), ("iexcl", 161), ("iquest", 191),
+    ("agrave", 224), ("egrave", 232), ("ograve", 242), ("acirc", 226), ("ecirc", 234), ("ocirc", 244), ("auml", 228), ("ouml", 246),
+    ("ordf", 170), ("ordm", 186), ("laquo", 171), ("raquo", 187), ("hellip", 8230), ("ndash", 8211), ("mdash", 8212),
+    ("lsquo", 8216), ("rsquo", 8217), ("ldquo", 8220), ("rdquo", 8221), ("bull", 8226), ("middot", 183), ("deg", 176),
+    ("reg", 174), ("copy", 169), ("trade", 8482), ("euro", 8364), ("times", 215),
+]
+
+/// Characters written as codes, such as `&#225;` or `&quot;`. One that means nothing stays as it is.
+pub fn decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let at: u64 = 0
+    while (try s.find_from("&", at)).ok() is .Some(i) {
+        out.push(s[at..i])
+        at = i + 1
+        let end = s.find_from(";", i) ?? s.len()
+        let code = if end < s.len() && end - i <= 10 { entity(s[i + 1..end].clone()) } else { Option<u32>.None }
+        if code is .Some(c) {
+            out.push_scalar(c)
+            at = end + 1
+        } else { out.push("&") }
+    }
+    out.push(s[at..])
+    out
+}
+
+priv fn entity(name: str) -> Option<u32> {
+    if name.starts_with("#") {
+        let digits = name.strip_prefix("#") ?? ""
+        let hex = digits.starts_with("x") || digits.starts_with("X")
+        if hex { digits = digits[1..].clone() }
+        if digits.is_empty() || digits.len() > 7 { return .None }
+        let code: u32 = 0
+        for i in 0..digits.len() {
+            let b = digits.byte(i)
+            let value: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() } else if hex && b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+                else if hex && b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 } else { return .None }
+            code = code * if hex { 16u32 } else { 10 } + value
+        }
+        // A space that does not break is still a space. Nothing below it can be drawn.
+        if code == 160 { return .Some(32) }
+        return if code >= 32 && code < 1114112 && !(code >= 55296 && code <= 57343) { .Some(code) } else { .None }
+    }
+    for known in NAMED { if known.0 == name { return .Some(known.1) } }
+    .None
+}
+
+priv fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+
+/// The tag that starts at `at`. None when that `<` is only a sign.
+priv fn markup_at(html: str, at: u64) -> Option<Markup> {
+    let closing = at + 1 < html.len() && html.byte(at + 1) == '/'
+    let from = at + if closing { 2u64 } else { 1 }
+    if from >= html.len() || !(is_letter(html.byte(from)) || html.byte(from) == '!') { return .None }
+    let .Ok(end) = try html.find_from(">", from) else { return .None }
+    let stop = from
+    while stop < end && (is_letter(html.byte(stop)) || html.byte(stop) >= '0' && html.byte(stop) <= '9') { stop += 1 }
+    let name = html[from..stop].clone().ascii_lower_str()
+    if !closing && (name == "script" || name == "style") {
+        // What is inside is code, not text.
+        let close = html.clone().ascii_lower_str().find_from("</$name", end) ?? html.len()
+        return .Some(Markup { end: std.num.min(html.len(), (html.find_from(">", close) ?? html.len()) + 1), name, closing })
+    }
+    .Some(Markup { end: end + 1, name, closing })
+}
+
+priv fn next_markup(html: str, from: u64) -> (u64, Option<Markup>) {
+    let at = from
+    while (try html.find_from("<", at)).ok() is .Some(i) {
+        if markup_at(html, i) is .Some(m) { return (i, .Some(m)) }
+        at = i + 1
+    }
+    (html.len(), .None)
+}
+
+/// Some shops send their tags as text, `&lt;br/&gt;`: the usual ones are tags again.
+pub fn real_markup(html: str) -> str {
+    if !html.contains("&lt;") { return html.clone() }
+    let out = ""
+    let at: u64 = 0
+    while (try html.find_from("&lt;", at)).ok() is .Some(i) {
+        out.push(html[at..i])
+        let end = html.find_from("&gt;", i) ?? html.len()
+        let tag = if end < html.len() && end - i < 200 { "<${html[i + 4..end]}>" } else { "" }
+        let whole = !tag.is_empty() && !tag[1..].contains("<") && !tag[1..].contains("&lt;")
+        if whole && markup_at(tag, 0) is .Some(m) && (is_block(m.name) || m.name is "b" | "strong" | "i" | "em" | "u" | "a" | "span" | "img") {
+            out.push(tag)
+            at = end + 4
+        } else {
+            out.push("&lt;")
+            at = i + 4
+        }
+    }
+    out.push(html[at..])
+    out
+}
+
+/// Tags that end a line. The others only dress the text inside one.
+priv fn is_block(name: str) -> bool {
+    name is "br" | "p" | "div" | "li" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hr" | "tr" | "table" | "tbody" | "blockquote" | "pre"
+}
+
+priv fn is_heading(name: str) -> bool { name.len() == 2 && name.starts_with("h") && name != "hr" }
+
+/// The words between the tags, with one space between them.
+priv fn words_of(inner: str) -> str {
+    let bare = ""
+    let at: u64 = 0
+    while at < inner.len() {
+        let (open, tag) = next_markup(inner, at)
+        bare.push(inner[at..open])
+        let .Some(m) = tag else { break }
+        if m.name is "td" | "th" { bare.push(" ") }
+        at = m.end
+    }
+    // Some shops write the codes twice: `&amp;quot;`.
+    let text = decode_entities(decode_entities(bare)).replace("\u{A0}", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    std.text.join([w.clone() for w in text.split(" ") if !w.is_empty()], " ")
+}
+
+priv struct Reader { lines: Vec<ProseLine> = [], now: ProseLine = ProseLine {}, gap: bool = false, item: bool = false, heading: bool = false, fresh: bool = true }
+
+/// Ends the line being read. Without words it is a blank one, and several of those are one.
+priv fn Reader.finish(mut r: Reader, tail: str) {
+    let line = std.mem.replace(mut r.now, ProseLine {})
+    let words = words_of(line.inner)
+    line.tail = tail.clone()
+    let last = r.lines.len().saturating_sub(1)
+    if words.is_empty() {
+        if r.lines.is_empty() { r.now.lead = line.source() }
+        else if r.lines[last].text.is_empty() { r.lines[last].tail.push(line.source()) }
+        else { r.lines.push(move line) }
+        return
+    }
+    if r.gap && !r.lines.is_empty() && !r.lines[last].text.is_empty() { r.lines.push(ProseLine {}) }
+    r.gap = false
+    line.text = if line.bullet { "• $words" } else { words }
+    r.lines.push(move line)
+}
+
+/// Without `<br>`, the line breaks of the text itself are the layout.
+priv fn own_breaks(html: str) -> bool { !html.contains("<br") && !html.contains("<BR") && !html.contains("<Br") }
+
+priv fn prose_lines(html: str) -> Vec<ProseLine> {
+    let breaks = own_breaks(html)
+    let r = Reader {}
+    let at: u64 = 0
+    while at < html.len() {
+        let (open, tag) = next_markup(html, at)
+        let first = true
+        for part in html[at..open].clone().split("\n") {
+            if !first {
+                if !breaks || r.item || r.heading { r.now.inner.push("\n") }
+                else if r.fresh && words_of(r.now.inner).is_empty() {
+                    r.now.inner.push("\n")
+                    r.now.lead.push(std.mem.take(mut r.now.inner))
+                } else {
+                    r.finish("\n")
+                }
+            }
+            first = false
+            r.now.inner.push(part)
+            if !part.trim().is_empty() { r.fresh = false }
+        }
+        let .Some(m) = tag else { break }
+        let mark = html[open..m.end].clone()
+        at = m.end
+        let words = !words_of(r.now.inner).is_empty()
+        if !is_block(m.name) {
+            if !words && m.name is "img" | "video" | "source" | "script" | "style" {
+                r.now.lead.push(std.mem.take(mut r.now.inner))
+                r.now.lead.push(mark)
+            } else { r.now.inner.push(mark) }
+            continue
+        }
+        r.fresh = true
+        if m.name == "br" {
+            r.finish(mark)
+            continue
+        }
+        if words { r.finish(if m.closing { mark.clone() } else { "" }) }
+        if !(words && m.closing) {
+            r.now.lead.push(std.mem.take(mut r.now.inner))
+            r.now.lead.push(mark)
+        }
+        if m.name == "li" {
+            r.item = !m.closing
+            r.now.bullet = !m.closing
+        } else if m.name is "ul" | "ol" { r.gap = m.closing }
+        else if !r.item { r.gap = true }
+        if is_heading(m.name) { r.heading = !m.closing }
+    }
+    if words_of(r.now.inner).is_empty() {
+        let rest = r.now.source()
+        if r.lines.is_empty() { r.lines.push(ProseLine { lead: rest }) } else { r.lines[r.lines.len() - 1].tail.push(rest) }
+    } else { r.finish("") }
+    while r.lines.len() > 1 && r.lines[r.lines.len() - 1].text.is_empty() {
+        let .Some(last) = (try r.lines.pop()).ok() else { break }
+        r.lines[r.lines.len() - 1].tail.push(last.source())
+    }
+    std.mem.take(mut r.lines)
+}
+
+/// What the editor shows of a stored description.
+pub fn description_text(html: str) -> str { std.text.join([l.text.clone() for l in prose_lines(real_markup(html))], "\n") }
+
+/// What he types is always text. Reading undoes the codes twice and takes `&lt;` for a tag that a shop sent as text, so
+/// a code he types himself is written twice and his `<` as a number.
+priv fn escaped(line: str) -> str {
+    line.replace("&", if decode_entities(line) == line { "&amp;" } else { "&amp;amp;" }).replace("<", "&#60;").replace(">", "&#62;")
+}
+
+/// The tags of `markup` whose name is one of `names`.
+priv fn only(markup: str, names: Vec<str>) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < markup.len() {
+        let (open, tag) = next_markup(markup, at)
+        let .Some(m) = tag else { break }
+        if names.contains(m.name) { out.push(markup[open..m.end]) }
+        at = m.end
+    }
+    out
+}
+
+/// Whether something new can follow without running into the line before.
+priv fn is_ended(out: str, brk: str) -> bool {
+    if out.is_empty() || brk == "\n" && out.ends_with("\n") { return true }
+    if !out.ends_with(">") { return false }
+    let from = out.rfind("<") ?? out.len()
+    markup_at(out, from) is .Some(m) && m.end == out.len() && is_block(m.name)
+}
+
+priv fn breaks_line(lead: str, brk: str) -> bool {
+    if brk == "\n" && lead.contains("\n") { return true }
+    let at: u64 = 0
+    while at < lead.len() {
+        let (_, tag) = next_markup(lead, at)
+        let .Some(m) = tag else { return false }
+        if is_block(m.name) { return true }
+        at = m.end
+    }
+    false
+}
+
+/// Inside a list entry a line break of the text is only a space.
+priv fn in_item(out: str) -> bool {
+    let end = out.len()
+    while (try out[..end].clone().rfind("<")).ok() is .Some(i) {
+        if markup_at(out, i) is .Some(m) && is_block(m.name) && m.name != "p" { return !m.closing && (m.name == "li" || is_heading(m.name)) }
+        end = i
+    }
+    false
+}
+
+priv fn leaves_gap(out: str) -> bool {
+    let from = out.rfind("<") ?? out.len()
+    markup_at(out, from) is .Some(m) && m.closing && m.end >= out.trim_end().len() && is_block(m.name) && m.name != "li" && !in_item(out)
+}
+
+priv fn put_line(mut out: str, line: str, brk: str) {
+    if brk == "\n" && !line.is_empty() && !line.starts_with("• ") && in_item(out) { return out.push("<p>${escaped(line)}</p>") }
+    // Under a closed paragraph, heading or list there is a gap already. After other tags, the line breaks of the text
+    // itself say nothing.
+    if line.is_empty() && leaves_gap(out) { return }
+    if line.is_empty() && brk == "\n" && out.trim_end().ends_with(">") { return out.push("<p></p>") }
+    if !is_ended(out, brk) { out.push(brk) }
+    if line.is_empty() { return out.push(brk) }
+    if line.starts_with("• ") { return out.push("<li>${escaped(line.strip_prefix("• ") ?? "")}</li>") }
+    out.push(escaped(line))
+    out.push(brk)
+}
+
+/// Which old line each new one is. The longest run of equal lines, in order, counts as untouched.
+priv fn same_lines(old: Vec<str>, new: Vec<str>) -> Vec<Option<u64>> {
+    let out = Vec.filled<Option<u64>>(new.len(), .None)
+    let start: u64 = 0
+    while start < old.len() && start < new.len() && old[start] == new[start] {
+        out[start] = .Some(start)
+        start += 1
+    }
+    let ends: u64 = 0
+    while ends < old.len() - start && ends < new.len() - start && old[old.len() - 1 - ends] == new[new.len() - 1 - ends] {
+        out[new.len() - 1 - ends] = .Some(old.len() - 1 - ends)
+        ends += 1
+    }
+    let (a, b) = (old.len() - start - ends, new.len() - start - ends)
+    // A whole new text in place of a very long one is simply new.
+    if a == 0 || b == 0 || a * b > 400_000 { return out }
+    let best = Vec.filled<u32>((a + 1) * (b + 1), 0u32)
+    for up in 0..a { for left in 0..b {
+        let (i, j) = (a - 1 - up, b - 1 - left)
+        best[i * (b + 1) + j] = if old[start + i] == new[start + j] { best[(i + 1) * (b + 1) + j + 1] + 1 }
+            else { std.num.max(best[(i + 1) * (b + 1) + j], best[i * (b + 1) + j + 1]) }
+    } }
+    let (i, j) = (0u64, 0u64)
+    while i < a && j < b {
+        if old[start + i] == new[start + j] {
+            out[start + j] = .Some(start + i)
+            i += 1
+            j += 1
+        } else if best[(i + 1) * (b + 1) + j] >= best[i * (b + 1) + j + 1] { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+/// His text in lines, as `description_text` would give them.
+priv fn typed_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.replace("\r", "").split("\n") {
+        let words = std.text.join([w.clone() for w in line.replace("\t", " ").replace("\u{A0}", " ").split(" ") if !w.is_empty()], " ")
+        if words.is_empty() && (out.is_empty() || out[out.len() - 1].is_empty()) { continue }
+        out.push(words)
+    }
+    if !out.is_empty() && out[out.len() - 1].is_empty() { let _ = try out.pop() }
+    out
+}
+
+/// The old line whose markup each new one takes: its own when he has not touched it, and when he has changed as many
+/// lines as there were, the one that stood in its place.
+priv fn kept_lines(was: Vec<ProseLine>, now: Vec<str>) -> Vec<Option<u64>> {
+    let kept = same_lines([l.text.clone() for l in was], now)
+    let (i, j) = (0u64, 0u64)
+    while j < now.len() {
+        let to = j
+        while to < now.len() && kept[to].is_none() { to += 1 }
+        let until = if to < now.len() { kept[to] ?? was.len() } else { was.len() }
+        if until - i == to - j {
+            for k in 0..to - j {
+                let l = was[i + k]
+                if !l.text.is_empty() && !now[j + k].is_empty() && l.bullet == now[j + k].starts_with("• ") { kept[j + k] = .Some(i + k) }
+            }
+        }
+        i = until + 1
+        j = to + 1
+    }
+    kept
+}
+
+/// Puts a line right under the paragraph that has just been closed: a paragraph of its own would leave a gap between.
+priv fn reopen(mut out: str, brk: str) -> bool {
+    let end = out.trim_end().len()
+    if end < 4 || !out[..end].clone().ascii_lower_str().ends_with("</p>") || brk == "\n" && in_item(out) { return false }
+    out = out[..end - 4].clone()
+    out.push(brk)
+    true
+}
+
+/// The markup for `text`, his version of the `stored` description. Lines he has not touched keep theirs, with its
+/// bold words, links and pictures; one he has changed keeps its place in a list or a heading.
+pub fn description_html(stored: str, text: str) -> str {
+    let old = real_markup(stored)
+    let was = prose_lines(old)
+    if was.len() == 1 && was[0].text.is_empty() { was = [] }
+    let brk = if own_breaks(old) && !was.is_empty() { "\n" } else { "<br>" }
+    let now = typed_lines(text)
+    if now.is_empty() { return "" }
+    let kept = kept_lines(was, now)
+    let out = ""
+    let i: u64 = 0
+    for j in 0..now.len() {
+        // The boxes that the lines he has taken away open or close stay, before what he puts in their place.
+        let until = i
+        if j == 0 || kept[j].is_some() || kept[j - 1].is_some() {
+            let next = j
+            while next < now.len() && kept[next].is_none() { next += 1 }
+            until = if next < now.len() { kept[next] ?? was.len() } else { was.len() }
+        }
+        for k in i..until { out.push(only("${was[k].lead}${was[k].tail}", ["ul", "ol", "div", "table", "tbody", "tr", "blockquote"])) }
+        i = std.num.max(i, until)
+        let under = j > 0 && !now[j - 1].is_empty() && !now[j].is_empty()
+        let .Some(at) = kept[j] else {
+            let inside = under && !now[j].starts_with("• ") && reopen(mut out, brk)
+            if inside { out.push("${escaped(now[j])}</p>") } else { put_line(mut out, now[j], brk) }
+            continue
+        }
+        i = at + 1
+        let l = was[at]
+        if l.text.is_empty() {
+            // A gap that the tags around it make is only there while both are.
+            let alone = l.source().is_empty() && !(j > 0 && kept[j - 1] == .Some(at - 1) && j + 1 < now.len() && kept[j + 1] == .Some(at + 1))
+            if alone { put_line(mut out, "", brk) } else { out.push(l.source()) }
+            continue
+        }
+        let lead = l.lead.clone()
+        // He has taken away the gap between two paragraphs.
+        if under && at > 0 && was[at - 1].text.is_empty() && lead.trim().ascii_lower_str().starts_with("<p") && next_markup(lead, 0).1 is .Some(m) && m.name == "p" && reopen(mut out, brk) {
+            lead = lead[m.end..].clone()
+        } else if !is_ended(out, brk) && !breaks_line(lead, brk) { out.push(brk) }
+        if l.text == now[j] { out.push("$lead${l.inner}${l.tail}") }
+        else {
+            let words = if l.bullet { now[j].strip_prefix("• ") ?? "" } else { now[j].clone() }
+            out.push("$lead${escaped(words)}${only(l.inner, ["img", "video", "source"])}${l.tail}")
+        }
+    }
+    for k in i..was.len() { out.push(only("${was[k].lead}${was[k].tail}", ["ul", "ol", "div", "table", "tbody", "tr", "blockquote"])) }
+    // Without its last `<br>`, the line breaks of the text would become the layout.
+    if brk == "<br>" && own_breaks(out) { out = out.replace("\n", " ") }
+    // Markup too broken to put his lines back into: his words count more.
+    let read = [l.text.clone() for l in prose_lines(real_markup(out)) if !l.text.is_empty()]
+    if read == [l.clone() for l in now if !l.is_empty()] { out } else { "${std.text.join([escaped(l) for l in now], "<br>")}<br>" }
+}
+
+test "a description reads as text, and every line knows its markup" {
+    let html = "<h2>Un <b>héroe</b></h2>\n<p>Hola &#161;t&uacute;!<br />Dos&nbsp;l&#xED;neas</p><p><img src='a.png'>Fin</p>\n<ul>\n<li>Uno</li>\n<li><strong>Dos</strong></li></ul>"
+    assert description_text(html) == "Un héroe\n\nHola ¡tú!\nDos líneas\n\nFin\n• Uno\n• Dos"
+    assert description_text("Uno.\r\n\r\n\r\nDos &amp; tres\n<b>x</b> < y") == "Uno.\n\nDos & tres\nx < y"
+    assert description_text("a\nb<br><br><br>c<br>") == "a b\n\nc" && description_text("") == "" && description_text("<p> </p>") == ""
+    assert description_text("<style>p > a { top: 0 }</style>Hola<script>1<2</script>") == "Hola"
+    assert decode_entities("&#0;&#xD800;&nada;&;&") == "&#0;&#xD800;&nada;&;&" && decode_entities("&amp;lt;") == "&lt;" && description_text("&amp;quot;A&amp;quot;") == "\"A\""
+    for text in [html, "a<br>b", "<p>a\nb</p>", "<ul><li>a<li>b</ul>c", "x < 3 > y", "<img src='x'>", "<br><p>a</p><br><br>"] {
+        assert std.text.join([l.source() for l in prose_lines(text)], "") == text
+        assert description_html(text, description_text(text)) == if description_text(text).is_empty() { "" } else { text }
+    }
+}
+
+test "changing a line of a description leaves the markup of the others alone" {
+    let html = "<h2>Título</h2><p>Un <b>gran</b> juego<br />de acción</p><ul><li>Uno</li><li><a href='x'>Dos</a></li></ul><p>Fin <img src='f'></p>"
+    assert description_html(html, "Otro título\n\nUn gran juego\nde acción\n• Uno\n• Dos\n\nFin") == html.replace("Título", "Otro título")
+    assert description_html(html, "Título\n\nUn gran juego\nde <acción>\n• Uno & 2\n• Dos\n\nFinal")
+        == html.replace("de acción", "de &#60;acción&#62;").replace("Uno", "Uno &amp; 2").replace("Fin ", "Final")
+    let more = description_html(html, "Título\n\nUn gran juego\nmuy bueno\nde acción\n• Uno\n• Uno y medio\n• Dos\n\nFin\nY más")
+    assert more == "<h2>Título</h2><p>Un <b>gran</b> juego<br />muy bueno<br>de acción</p><ul><li>Uno</li><li>Uno y medio</li><li><a href='x'>Dos</a></li></ul><p>Fin <img src='f'><br>Y más</p>"
+    assert description_text(description_html(html, "Un gran juego\nde acción")) == "Un gran juego\nde acción"
+    assert description_html(html, " \n ") == "" && description_html("", "Uno\nDos") == "Uno<br>Dos<br>" && description_html("a\nb", "a\nc\nb") == "a\nc\nb"
+    // A list entry nobody closed, a deleted `<br>` that was the only one, and tags sent as text.
+    assert description_text(description_html("Ideas:<ul>\n<li>Uno\n<li>Dos", "Ideas:\n• Uno\nMás\n• Dos")).contains("• Uno\nMás")
+    assert description_text(description_html("a<br>b\nc", "b c")) == "b c"
+    let shop = "<p>&lt;h3&gt;Juego&lt;/h3&gt;&lt;br/&gt;Un &lt;strong&gt;héroe&lt;/strong&gt; &lt; 3</p>"
+    assert description_text(shop) == "Juego\n\nUn héroe < 3" && description_html(shop, "Juego\n\nDos") == "<p><h3>Juego</h3><br/>Dos</p>"
+    // What he writes from nothing, or in place of everything, comes back as he left it, and a tag he types is only text.
+    let mine = "Uno\n\nUsa <b> y &amp; y a < b\n• <img src='x'>\n\n• Dos\nFin"
+    for stored in ["", "<p> </p>", "Hola", "<p>a</p><p>b</p>", "a<br><br>b", "<ul><li>a</li></ul>", "a\n\nb"] {
+        assert description_text(description_html(stored, mine)) == mine
+    }
+    // The gap between two paragraphs goes when he takes it away, and a line under one stays under it.
+    assert description_html("<p>a</p>\n<p class='x'>b</p>", "a\nb") == "<p>a\nb</p>"
+    assert description_html("<p>a</p><p>b</p>", "a\nc\n\nb") == "<p>a\nc</p><p>b</p>"
+    // Inside a list entry a line break is only a space, so a line of his is a paragraph there.
+    assert description_html("<ul><li><p><b>a</b></p><p>b</p></li></ul>", "• a\nc\nb") == "<ul><li><p><b>a</b></p><p>c</p><p>b</p></li></ul>"
+    // Two lines never run into one.
+    assert description_text(description_html("a<h2>b</h2>c", "a\nc")) == "a\nc"
+}
