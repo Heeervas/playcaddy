@@ -61,7 +61,7 @@ priv fn runner_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sy
     app
 }
 
-priv fn turns(mut app: AppRuntime, mut runner: PluginRunner, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren, PluginWeb } fails { AppError } {
+priv fn turns(mut app: AppRuntime, mut runner: PluginRunner, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren, PluginWeb, PluginKeys } fails { AppError } {
     for _ in 0..count {
         app.run_plugins(mut runner)?
         std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
@@ -90,7 +90,7 @@ priv fn run_script(says: Vec<str>, dies_after: u64) -> (str, str) fails { AppErr
         defer { let _ = Mutex.into_inner(move script) }
         let runner = PluginRunner {}
         app.invoke("lootlog", "lootlog.add", .Some(7))?
-        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 12)? }
+        provide { Scripted(script), NoWeb, TestKeys } { turns(mut app, mut runner, 12)? }
         if runner.busy() || script.with({ s => !s.open.is_empty() }) { fail std.NotFound {} }
         newest(app)?
     }
@@ -106,7 +106,7 @@ test "a queued action runs in a child, changes the library once and leaves no ch
         defer { let _ = Mutex.into_inner(move script) }
         let runner = PluginRunner {}
         app.invoke("lootlog", "lootlog.add", .Some(7))?
-        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 10)? }
+        provide { Scripted(script), NoWeb, TestKeys } { turns(mut app, mut runner, 10)? }
         assert newest(app)? == ("Succeeded", "") && !runner.busy() && app.metadata(8)?.game.description == "Nueva"
         assert runner.take_change().is_some() && runner.take_change().is_none()
         let told = script.with { s => s.told.clone() }
@@ -133,7 +133,7 @@ test "a child that never answers is ended at its deadline, and one he cancels at
         defer { let _ = Mutex.into_inner(move script) }
         let runner = PluginRunner {}
         app.invoke("lootlog", "lootlog.add", .Some(7))?
-        provide { Scripted(script), NoWeb } {
+        provide { Scripted(script), NoWeb, TestKeys } {
             turns(mut app, mut runner, 4)?
             assert runner.busy() && newest(app)?.0 == "Running"
             std.sys.Clock.sleep(std.time.Duration { ns: JOB_TIME.to_i64() })
@@ -157,7 +157,7 @@ test "a plugin turned off while its job waits never starts, and closing the app 
         let script = Mutex.new(Script { says: [READY] })
         defer { let _ = Mutex.into_inner(move script) }
         let runner = PluginRunner {}
-        provide { Scripted(script), NoWeb } {
+        provide { Scripted(script), NoWeb, TestKeys } {
             app.invoke("lootlog", "lootlog.add", .Some(7))?
             app.save_settings([("plugins.enabled_plugins", "[]")])?
             turns(mut app, mut runner, 3)?
@@ -165,10 +165,10 @@ test "a plugin turned off while its job waits never starts, and closing the app 
             app.save_settings([("plugins.enabled_plugins", "[\"lootlog\"]")])?
             for _ in 0..3 { app.invoke("lootlog", "lootlog.add", .Some(7))? }
             turns(mut app, mut runner, 6)?
-            assert script.with({ s => s.most }) == 2
-            // Turned off in the middle: the children go at once.
+            assert script.with({ s => s.most }) == 1
+            // Turned off in the middle: the children go at once, and what waited says why it is not done.
             app.save_settings([("plugins.enabled_plugins", "[]")])?
-            turns(mut app, mut runner, 2)?
+            turns(mut app, mut runner, 5)?
             assert script.with({ s => s.open.is_empty() })
             app.save_settings([("plugins.enabled_plugins", "[\"lootlog\"]")])?
             app.invoke("lootlog", "lootlog.add", .Some(7))?
@@ -194,7 +194,7 @@ test "while he plays, a background job waits and his own action goes on" {
             read_jobs(mut app, mut db)?
         }
         app.queue.pause_background_for_game()
-        provide { Scripted(script), NoWeb } {
+        provide { Scripted(script), NoWeb, TestKeys } {
             turns(mut app, mut runner, 4)?
             assert script.with({ s => s.started }) == 0
             app.queue.resume_background_after_game()
@@ -216,13 +216,18 @@ test "while he plays, a background job waits and his own action goes on" {
 }
 
 /// Servers made of a list. The first questions about an answer find it on its way.
-priv struct WebScript { replies: Vec<WebReply>, slow: u64 = 0, asked: Vec<str> = [], secrets: Vec<bool> = [], forgotten: u64 = 0 }
+priv struct WebScript { replies: Vec<WebReply>, slow: u64 = 0, asked: Vec<str> = [], secrets: Vec<bool> = [], sent: Vec<str> = [], forgotten: u64 = 0 }
 
 priv layer Served(web: view Mutex<WebScript>): PluginWeb {
     fn ask(request: WebRequest) -> u64 {
         web.with { w =>
             w.asked.push(request.url.clone())
-            w.secrets.push(request.authorization.is_some())
+            // As it leaves, with his keys.
+            let whole = request.address().expose().to_owned()
+            for (name, value) in request.headers { whole = "$whole $name: ${value.expose()}" }
+            if !request.body.expose().is_empty() { whole = "$whole ${request.body.expose()}" }
+            w.sent.push(whole)
+            w.secrets.push(request.headers.any({ h => h.0 == "Authorization" }))
             w.asked.len()
         }
     }
@@ -269,7 +274,7 @@ priv fn asked_web(app_call: str, web: WebScript) -> (str, WebScript) fails { App
         defer { let _ = Mutex.into_inner(move served) }
         let runner = PluginRunner {}
         app.invoke("lootlog", "lootlog.add", .Some(7))?
-        provide { Scripted(script), Served(served) } { turns(mut app, mut runner, 12)? }
+        provide { Scripted(script), Served(served), TestKeys } { turns(mut app, mut runner, 12)? }
         let told = script.with { s => if s.told.len() > 2 { s.told[2].clone() } else { "" } }
         (told, served.with { w => w.clone() })
     }
@@ -301,7 +306,7 @@ test "a cancelled plugin leaves its web answer behind" {
         defer { let _ = Mutex.into_inner(move served) }
         let runner = PluginRunner {}
         app.invoke("lootlog", "lootlog.add", .Some(7))?
-        provide { Scripted(script), Served(served) } {
+        provide { Scripted(script), Served(served), TestKeys } {
             turns(mut app, mut runner, 6)?
             assert runner.busy() && served.with({ w => w.asked.len() == 1 && w.forgotten == 0 })
             app.stop_plugins(mut runner)
@@ -318,7 +323,7 @@ priv fn brought(mut app: AppRuntime, line: str, body: Vec<u8>, urgent: bool) -> 
     defer { let _ = Mutex.into_inner(move served) }
     let runner = PluginRunner {}
     app.queue_work(playcaddy.jobs.Request { plugin_id: "lootlog", kind: "lootlog.scan", priority: if urgent { .Interactive } else { .Background } })?
-    provide { Scripted(script), Served(served) } { turns(mut app, mut runner, 12)? }
+    provide { Scripted(script), Served(served), TestKeys } { turns(mut app, mut runner, 12)? }
     let told = script.with { s => if s.told.len() > 2 { s.told[2].clone() } else { "" } }
     (told, served.with({ w => w.asked.len() }), runner.take_change())
 }
@@ -362,7 +367,7 @@ priv fn told_with(capabilities: str, line: str) -> (str, str) fails { AppError, 
         defer { let _ = Mutex.into_inner(move script) }
         let runner = PluginRunner {}
         app.invoke("lootlog", "lootlog.add", .Some(7))?
-        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 12)? }
+        provide { Scripted(script), NoWeb, TestKeys } { turns(mut app, mut runner, 12)? }
         script.with { s => (if s.told.len() > 1 { s.told[1].clone() } else { "" }, if s.told.len() > 2 { s.told[2].clone() } else { "" }) }
     }
 }
@@ -396,7 +401,7 @@ test "nothing is written after he cancels or turns the plugin off, however soon 
             defer { let _ = Mutex.into_inner(move script) }
             let runner = PluginRunner {}
             app.invoke("lootlog", "lootlog.add", .Some(7))?
-            provide { Scripted(script), NoWeb } {
+            provide { Scripted(script), NoWeb, TestKeys } {
                 // No time passes, so the look every quarter of a second does not come round.
                 for _ in 0..20 {
                     if script.with({ s => s.told.len() == 2 }) { break }
@@ -428,7 +433,7 @@ test "a job behind hundreds of newer finished ones still gets its turn" {
             }
             read_jobs(mut app, mut db)?
         }
-        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 12)? }
+        provide { Scripted(script), NoWeb, TestKeys } { turns(mut app, mut runner, 12)? }
         assert script.with({ s => s.started }) == 1
     }
 }
@@ -441,7 +446,7 @@ test "what a job wrote is remembered only until the job ends" {
         defer { let _ = Mutex.into_inner(move script) }
         let runner = PluginRunner {}
         app.invoke("lootlog", "lootlog.add", .Some(7))?
-        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 12)? }
+        provide { Scripted(script), NoWeb, TestKeys } { turns(mut app, mut runner, 12)? }
         assert stored(app, "n")? == "1"
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
@@ -463,7 +468,7 @@ test "what plugins show is asked after a rest, only about the last game, and tel
         let script = Mutex.new(Script { says: [READY, WORKED] })
         defer { let _ = Mutex.into_inner(move script) }
         let runner = PluginRunner {}
-        provide { Scripted(script), NoWeb } {
+        provide { Scripted(script), NoWeb, TestKeys } {
             let start = std.sys.Clock.now()
             runner.look(Look { asks: [ViewAsk { plugin: "lootlog", game_id: 7, slots: ["game.badges"] }], wait: SECOND }, start)
             turns(mut app, mut runner, 2)?
@@ -484,7 +489,9 @@ test "what plugins show is asked after a rest, only about the last game, and tel
 
 /// Children that answer whatever they are asked, each for itself: how many messages it got, and the answer it has not given yet. While `slow`, those
 /// that only show something never finish.
-priv struct Crowd { heard: Map<u64, u64> = [], says: Map<u64, str> = [], names: Vec<str> = [], most: u64 = 0, slow: bool = true }
+priv struct Crowd { heard: Map<u64, u64> = [], says: Map<u64, str> = [], names: Vec<str> = [], most: u64 = 0, slow: bool = true, first: str = "",
+    /// For how many looks a child keeps its answer, to be at work for a while.
+    takes: u64 = 0, left: Map<u64, u64> = [] }
 
 priv layer Answering(crowd: view Mutex<Crowd>): PluginChildren {
     fn start(plugin: playcaddy.model.PluginManifest, _dir: str) -> u64 {
@@ -497,14 +504,22 @@ priv layer Answering(crowd: view Mutex<Crowd>): PluginChildren {
     }
     fn read(child: u64, errors: bool) -> Option<Vec<u8>> {
         if errors { return .Some([]) }
-        crowd.with { c => .Some(std.bytes.of_str(c.says.remove(child) ?? "")) }
+        crowd.with { c =>
+            let left = c.left.lookup(child) ?? 0
+            if left > 0 {
+                c.left.insert(child, left - 1)
+                return .Some([])
+            }
+            .Some(std.bytes.of_str(c.says.remove(child) ?? ""))
+        }
     }
     fn write(child: u64, data: [u8]) -> u64 {
         crowd.with { c =>
             let at = c.heard.lookup(child) ?? 0
             c.heard.insert(child, at + 1)
+            if at == 1 { c.left.insert(child, c.takes) }
             let stuck = c.slow && at == 1 && c.names[child - 1] != "lootlog"
-            if at < 2 && !stuck { c.says.insert(child, if at == 0 { READY.clone() } else { WORKED.clone() }) }
+            if at < 2 && !stuck { c.says.insert(child, if at == 0 { READY.clone() } else if child == 1 && !c.first.is_empty() { c.first.clone() } else { WORKED.clone() }) }
             data.len()
         }
     }
@@ -533,7 +548,7 @@ test "jobs go on while he runs through the library with many plugins on, and an 
         defer { let _ = Mutex.into_inner(move crowd) }
         let runner = PluginRunner {}
         for i in 0..5 { app.queue_work(playcaddy.jobs.Request { plugin_id: "lootlog", kind: "refresh-$i", priority: .Background })? }
-        provide { Answering(crowd), NoWeb } {
+        provide { Answering(crowd), NoWeb, TestKeys } {
             // Another game before the first has been answered for, again and again.
             for turn in 0u64..120 {
                 runner.look(Look { asks: about(names, (turn % 2 + 7).to_i64()) }, std.sys.Clock.now())
@@ -577,7 +592,7 @@ test "a job that asks for later waits without losing an attempt, also after a re
         for round in 0..26 {
             let script = Mutex.new(Script { says: [READY, later.clone()] })
             defer { let _ = Mutex.into_inner(move script) }
-            provide { Scripted(script), NoWeb } {
+            provide { Scripted(script), NoWeb, TestKeys } {
                 turns(mut app, mut runner, 10)?
                 if round < 24 {
                     assert newest(app)?.0 == "Queued" && attempts(app)? == 0
@@ -598,7 +613,7 @@ test "a job that asks for later waits without losing an attempt, also after a re
         app.change_job(db.query("SELECT MAX(id) FROM jobs")?.rows[0].vals[0].as_i64() ?? 0, true)?
         let script = Mutex.new(Script { says: [READY, later.clone()] })
         defer { let _ = Mutex.into_inner(move script) }
-        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 10)? }
+        provide { Scripted(script), NoWeb, TestKeys } { turns(mut app, mut runner, 10)? }
         assert newest(app)?.0 == "Queued"
     }
 }
@@ -612,4 +627,49 @@ test "the plugin of a store is asked only about the games of that store" {
     let game = "{\"id\":7,\"sources\":[{\"game_id\":7,\"plugin_id\":\"steam-library\",\"store_game_id\":\"620\"}]}"
     assert concerns(store_plugin("steam-library"), game) && !concerns(store_plugin("gog-library"), game) && concerns(store_plugin("gog-metadata"), game)
     assert !concerns(store_plugin("steam-library"), "{\"id\":7}")
+}
+
+/// Queues these actions of his at once and runs them. Gives the order in which they started, the most that were
+/// under way at the same time, and whether two of one plugin ever were.
+priv fn his_actions(plugins: Vec<str>, first: str) -> (Vec<str>, i64, bool) fails { AppError, std.sys.IoError, bsqlite.Error } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        std.sys.Fs.make_dir_all("/plugins/other/src")?
+        std.sys.write_text("/plugins/other/src/main.lua", "x = 1")?
+        std.sys.write_text("/plugins/other/plugin.toml", (std.sys.Fs.read_text("/plugins/lootlog/plugin.toml") ?? "").replace("lootlog", "other"))?
+        app.save_settings([("plugins.enabled_plugins", "[\"lootlog\",\"other\"]")])?
+        let crowd = Mutex.new(Crowd { slow: false, first: first.clone(), takes: 6 })
+        defer { let _ = Mutex.into_inner(move crowd) }
+        let runner = PluginRunner {}
+        for i in 0..plugins.len() { app.queue_work(playcaddy.jobs.Request { plugin_id: plugins[i].clone(), kind: "act-$i", priority: .Interactive })? }
+        let started: Vec<str> = []
+        let most: i64 = 0
+        let twice = false
+        let db = raw_connection(app.root)?
+        defer bsqlite.Database.close(move db)
+        provide { Answering(crowd), NoWeb, TestKeys } {
+            for _ in 0..60 {
+                app.run_plugins(mut runner)?
+                let now = db.query("SELECT kind, json_extract(payload_json, '$.plugin') FROM jobs WHERE status='Running' ORDER BY id")?
+                most = std.num.max(most, now.rows.len().to_i64())
+                let whose: Set<str> = []
+                for row in now.rows {
+                    if !started.contains(row.vals[0].as_str() ?? "") { started.push(row.vals[0].as_str() ?? "") }
+                    if whose.contains(row.vals[1].as_str() ?? "") { twice = true }
+                    whose.insert(row.vals[1].as_str() ?? "")
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+            }
+        }
+        (started, most, twice)
+    }
+}
+
+@tag("db_native")
+test "his actions for one plugin go one after another in his order, and those of two plugins side by side" {
+    let failed = "{\"jsonrpc\":\"2.0\",\"id\":\"work-0\",\"result\":{\"ok\":false,\"error\":\"x\"}}\n"
+    let later = "{\"jsonrpc\":\"2.0\",\"id\":\"work-0\",\"result\":{\"ok\":false,\"retry_after_s\":600}}\n"
+    for first in ["", failed, later] { assert his_actions(["lootlog", "lootlog", "lootlog"], first)? == (["act-0", "act-1", "act-2"], 1, false) }
+    let (order, most, twice) = his_actions(["lootlog", "lootlog", "other"], "")?
+    assert order.len() == 3 && order.find_index({ k => k == "act-0" }) < order.find_index({ k => k == "act-1" }) && most == 2 && !twice
 }

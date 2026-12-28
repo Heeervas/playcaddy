@@ -1,0 +1,308 @@
+/// What he fills in for a plugin in its card. A plugin is given what is not secret; a secret stays sealed, and the
+/// app itself adds it to requests for the hosts that the field names.
+namespace playcaddy.app
+
+/// Shorter ones could not be blanked in an answer without spoiling the rest of it.
+priv const MIN_SECRET: u64 = 4
+priv const MAX_VALUE: u64 = 1024
+
+/// Sealing that only his Windows user can undo, tied to `binding`. Where there is none, a secret is not kept.
+pub service PluginKeys {
+    fn seal(binding: str, secret: std.Redacted<str>) -> Option<Vec<u8>>;
+    fn open(binding: str, sealed: Vec<u8>) -> Option<std.Redacted<str>>;
+}
+
+/// One field as his card shows it. `value` is empty for a secret, of which only `stored` is known.
+@derive(Eq)
+pub struct PluginField { pub plugin: str, pub key: str, pub label: str, pub kind: playcaddy.model.PluginSettingKind, pub value: str = "", pub stored: bool = false }
+
+@derive(Copy, Eq)
+pub enum FieldResult { Stored, TooShort, Unusable, NotThere, NoSafePlace }
+
+// No plugin can have these names, so none can read or write what is under them.
+priv fn value_owner(plugin: str) -> str { "$plugin/settings" }
+priv fn secret_owner(plugin: str) -> str { "$plugin/secret" }
+
+/// A secret goes only where the field said when he typed it. If an update of the plugin names other hosts, it no longer opens.
+priv fn binding_of(plugin: str, field: playcaddy.model.PluginSetting) -> str {
+    "$plugin/${field.key}/${field.provider}/${field.send}/${std.text.join(field.hosts, ",")}"
+}
+
+/// Stores what he typed; nothing typed removes what there was.
+pub fn AppRuntime.set_plugin_field(mut app: AppRuntime, plugin: str, key: str, typed: std.Redacted<str>) -> FieldResult
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    if app.read_only || !valid_id(plugin, true) { fail AppError.InvalidAction }
+    let manifest = manifest_at(std.path.join(app.plugins_dir, plugin)) catch { _ => fail AppError.Plugin }
+    let .Some(at) = manifest.settings.find_index({ s => s.key == key }) else { fail AppError.InvalidAction }
+    let field = manifest.settings[at]
+    let value = typed.expose().trim().clone()
+    let path = field.kind is .File | .Folder
+    // Windows copies a path with quotes around it.
+    if path && value.len() > 1 && value.starts_with("\"") && value.ends_with("\"") { value = value[1..value.len() - 1].clone() }
+    let owner = if field.kind == .Secret { secret_owner(plugin) } else { value_owner(plugin) }
+    let kept = ""
+    if !value.is_empty() {
+        if field.kind == .Secret && value.len() < MIN_SECRET { return .TooShort }
+        if !usable(field, value) { return .Unusable }
+        if path && !there(value, field.kind) { return .NotThere }
+        if field.kind == .Secret {
+            let .Some(sealed) = PluginKeys.seal(binding_of(plugin, field), std.Redacted.new(value)) else { return .NoSafePlace }
+            kept = std.json.encode(std.enc.hex_str(sealed))
+        } else { kept = std.json.encode(value) }
+    }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    if kept.is_empty() { playcaddy.db.delete_plugin_kv(mut db, owner, key) catch { _ => fail AppError.Database } }
+    else { let _ = playcaddy.db.set_plugin_kv(mut db, owner, key, kept) catch { _ => fail AppError.Database } }
+    app.keys_changed += 1
+    .Stored
+}
+
+priv fn usable(field: playcaddy.model.PluginSetting, value: str) -> bool {
+    if value.len() > MAX_VALUE { return false }
+    // A header takes only plain signs without spaces; an address can carry any text.
+    let header = field.send is "bearer" | "twitch" || field.send.starts_with("header:")
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 || (header && (b == 32 || b > 127)) { return false }
+    }
+    true
+}
+
+priv fn there(path: str, kind: playcaddy.model.PluginSettingKind) -> bool needs { std.sys.Fs } {
+    let .Ok(info) = (try std.sys.Fs.lstat(path)) else { return false }
+    if kind == .Folder { info.kind == .Dir } else { info.kind == .File }
+}
+
+/// The fields of these plugins, in the order of their manifests.
+pub fn AppRuntime.plugin_fields(app: AppRuntime, manifests: Vec<playcaddy.model.PluginManifest>) -> Vec<PluginField>
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    let out: Vec<PluginField> = []
+    if !manifests.any({ m => !m.settings.is_empty() }) { return out }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    for m in manifests {
+        for field in m.settings {
+            let value = stored_field(mut db, m.id, field)
+            let shown = ""
+            if field.kind != .Secret && value is .Some(v) { shown = v.expose().to_owned() }
+            out.push(PluginField { plugin: m.id.clone(), key: field.key.clone(), label: field.label.clone(), kind: field.kind, value: shown, stored: value.is_some() })
+        }
+    }
+    out
+}
+
+priv fn stored_field(mut db: playcaddy.db.Database, plugin: str, field: playcaddy.model.PluginSetting) -> Option<std.Redacted<str>> needs { std.sys.Fs, PluginKeys } {
+    let secret = field.kind == .Secret
+    let .Some(row) = playcaddy.db.get_plugin_kv(mut db, if secret { secret_owner(plugin) } else { value_owner(plugin) }, field.key) ?? .None else { return .None }
+    let text = std.json.decode<str>(row.value_json) ?? ""
+    if text.is_empty() { return .None }
+    if !secret { return .Some(std.Redacted.new(text)) }
+    let .Ok(sealed) = (try std.enc.hex_decode_vec(text)) else { return .None }
+    PluginKeys.open(binding_of(plugin, field), sealed)
+}
+
+/// What the plugin is given when it starts: every value that is not a secret.
+priv fn told_settings(app: AppRuntime, m: playcaddy.model.PluginManifest) -> str needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    if !m.settings.any({ s => s.kind != .Secret }) { return "{}" }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let out: Vec<str> = []
+    for field in m.settings {
+        if field.kind == .Secret { continue }
+        if stored_field(mut db, m.id, field) is .Some(value) { out.push("${std.json.encode(field.key)}:${std.json.encode(value.expose())}") }
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+priv enum Keys { Ready(Vec<(playcaddy.model.PluginSetting, std.Redacted<str>)>), Missing(str), NoField }
+
+/// The values behind a provider with the fields they belong to, or the label of the first one missing.
+priv fn keys_of(app: AppRuntime, m: playcaddy.model.PluginManifest, provider: str) -> Keys needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let out: Vec<(playcaddy.model.PluginSetting, std.Redacted<str>)> = []
+    for field in m.settings {
+        if field.provider != provider { continue }
+        let .Some(value) = stored_field(mut db, m.id, field) else { return .Missing(field.label.clone()) }
+        out.push((field.clone(), value.clone()))
+    }
+    if out.is_empty() { .NoField } else { .Ready(out) }
+}
+
+/// `auth.request`: a word for the provider's keys, good only in this run of this plugin.
+priv fn give_handle(app: AppRuntime, mut run: PluginRun, params: str) -> HostAnswer needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    let c = std.json.Cursor.new(params)
+    let provider = c.str_or("provider", "") ?? ""
+    let found: Keys = if json_field(c, "flow") != "null" || (c.bool_or("interactive", false) ?? false) { .NoField } else { keys_of(app, run.manifest, provider)? }
+    match found {
+        .NoField => {
+            // "Epic Games Library" signs in at Epic Games.
+            run.excuse = "Todavía no se puede iniciar sesión en ${run.manifest.name.replace(" Library", "")} desde PlayCaddy"
+            .Refuse(.Unsupported)
+        },
+        .Missing(label) => {
+            run.excuse = "Falta «$label». Ponlo en Ajustes, en ${run.manifest.name}"
+            .Reply("{\"ok\":false,\"missing\":true}")
+        },
+        .Ready(_) => {
+            if !run.handles.contains(provider) { run.handles.push(provider.clone()) }
+            .Reply("{\"ok\":true,\"handle\":\"key-${run.handles.find_index({ h => h == provider }) ?? 0}\"}")
+        },
+    }
+}
+
+/// A Twitch token, kept only in memory. `since` is `keys_changed` when it was asked for.
+priv struct Token { plugin: str, value: std.Redacted<str>, until: u64, since: u64 }
+
+priv enum Added {
+    /// The request with his keys, and those that must not come back in the answer.
+    Whole { request: WebRequest, secrets: Vec<std.Redacted<str>> },
+    /// Twitch wants a token first; this asks for one.
+    TokenFirst { request: WebRequest, secrets: Vec<std.Redacted<str>> },
+    Not(playcaddy.plugins.Refusal),
+}
+
+/// Adds the provider's keys to a request whose host is already checked against the manifest.
+priv fn add_keys(app: AppRuntime, runner: PluginRunner, m: playcaddy.model.PluginManifest, bare: WebRequest, provider: str) -> Added
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    let request = bare.clone()
+    if provider.is_empty() { return .Whole { request, secrets: [] } }
+    let values = match keys_of(app, m, provider)? { .Ready(v) => v.clone(), _ => return .Not(.PermissionDenied) }
+    let host = host_of(request.url)
+    let secrets: Vec<std.Redacted<str>> = []
+    let twitch: Vec<(str, str)> = []
+    for (field, value) in values {
+        // One field of these for another host means that none of them is for this one.
+        if !field.hosts.contains(host) { return .Not(.HostNotAllowed) }
+        if field.kind == .Secret { secrets.push(value.clone()) }
+        if field.send.starts_with("query:") {
+            if has_query(request.url, field.send[6..]) { return .Not(.InvalidParams) }
+            request.query.push((field.send[6..].clone(), value.clone()))
+        } else if field.send.starts_with("header:") {
+            request.headers.push((field.send[7..].clone(), value.clone()))
+        } else if field.send == "bearer" {
+            request.headers.push(("Authorization", std.Redacted.new("Bearer ${value.expose()}")))
+        } else { twitch.push((if field.kind == .Secret { "client_secret" } else { "client_id" }, value.expose().to_owned())) }
+    }
+    if twitch.is_empty() { return .Whole { request, secrets } }
+    let id = twitch.find_index({ t => t.0 == "client_id" }) ?? { return .Not(.InvalidParams) }
+    let now = std.sys.Clock.now()
+    if runner.tokens.find_index({ t => t.plugin == m.id && t.since == app.keys_changed && now < t.until }) is .Some(at) {
+        let token = runner.tokens[at].value.clone()
+        request.headers.push(("Client-ID", std.Redacted.new(twitch[id].1.clone())))
+        request.headers.push(("Authorization", std.Redacted.new("Bearer ${token.expose()}")))
+        secrets.push(token)
+        return .Whole { request, secrets }
+    }
+    let form = ["${t.0}=${percent(t.1)}" for t in twitch]
+    form.push("grant_type=client_credentials")
+    .TokenFirst { request: WebRequest { url: "https://id.twitch.tv/oauth2/token", method: "POST", kind: "application/x-www-form-urlencoded",
+        body: std.Redacted.new(std.text.join(form, "&")), timeout_ms: bare.timeout_ms, max_bytes: 65_536 }, secrets }
+}
+
+/// The token that Twitch gave, or none when the answer has no such thing.
+priv fn read_token(plugin: str, body: Vec<u8>, since: u64, now: u64) -> Option<Token> {
+    let .Ok(text) = (try std.text.from_utf8_slice(body)) else { return .None }
+    let c = std.json.Cursor.new(text)
+    let value = c.str_or("access_token", "") ?? ""
+    let lasts = std.num.clamp(c.i64_or("expires_in", 0) ?? 0, 0, 10_000_000)
+    if value.len() < MIN_SECRET || lasts <= 60 { return .None }
+    for i in 0..value.len() { if value.byte(i) <= 32 || value.byte(i) >= 127 { return .None } }
+    // Renewed a minute before it ends.
+    .Some(Token { plugin: plugin.clone(), value: std.Redacted.new(value), until: now + (lasts - 60).to_u64() * SECOND, since })
+}
+
+priv fn has_query(url: str, name: str) -> bool {
+    let .Ok(from) = (try url.find("?")) else { return false }
+    let query = url[from + 1..].clone()
+    for part in query.split("&") {
+        let written = part.split("=")[0]
+        if (percent_text(written)) == name { return true }
+    }
+    false
+}
+
+/// The ways in which a server could write a secret back.
+priv fn secret_forms(secrets: Vec<std.Redacted<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for secret in secrets {
+        let plain = secret.expose().to_owned()
+        let encoded = std.json.encode(plain)
+        let quoted = encoded[1..encoded.len() - 1].clone()
+        let address = percent(plain)
+        let forms: Vec<str> = [plain.clone(), address.clone(), std.text.lower(address), std.text.replace(address, "%20", "+")]
+        // JSON, with the letters that are not English and the slash written in either way.
+        for text in [quoted.clone(), numbered(quoted, false), numbered(quoted, true)] {
+            forms.push(text.replace("/", "\\/"))
+            forms.push(text.clone())
+        }
+        for form in forms { if !out.contains(form) { out.push(form.clone()) } }
+    }
+    out.sort_by({ a, b => b.len().cmp(a.len()) })
+    out
+}
+
+/// Letters that are not English as `\uXXXX`.
+priv fn numbered(text: str, capitals: bool) -> str {
+    let digits = if capitals { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let out = ""
+    for ch in text.chars() {
+        if ch < 128 {
+            out.push_char(ch)
+            continue
+        }
+        let units: Vec<u32> = if ch < 65_536 { [ch] } else { [55_296 + (ch - 65_536) / 1024, 56_320 + (ch - 65_536) % 1024] }
+        for unit in units {
+            out.push("\\u")
+            for place in [4096u32, 256, 16, 1] {
+                let at = (unit / place % 16).to_u64()
+                out.push(digits[at..at + 1])
+            }
+        }
+    }
+    out
+}
+
+/// The same bytes without his secrets, if the server repeated them.
+priv fn blanked(body: Vec<u8>, forms: Vec<str>) -> Vec<u8> {
+    if forms.is_empty() { return body.clone() }
+    let wanted = [std.bytes.of_str(f) for f in forms]
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < body.len() {
+        let hit = wanted.find_index({ form => begins(body, at, form) })
+        if hit is .Some(i) {
+            for _ in 0..3 { out.push('*') }
+            at += wanted[i].len()
+        } else {
+            out.push(body[at])
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn begins(body: Vec<u8>, at: u64, form: Vec<u8>) -> bool {
+    if at + form.len() > body.len() { return false }
+    for i in 0..form.len() { if body[at + i] != form[i] { return false } }
+    true
+}
+
+priv fn names_secret(text: str, forms: Vec<str>) -> bool {
+    let plain = percent_text(text)
+    forms.any { form => text.contains(form) || plain.contains(form) }
+}
+
+priv fn percent(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+/// Without its `%XX`, or as it was when they are not well written.
+priv fn percent_text(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode(mut out, text) catch { std.Malformed { .. } => return text.clone() }
+    out
+}

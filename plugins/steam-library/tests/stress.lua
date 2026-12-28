@@ -53,6 +53,8 @@ function host_call(method, params)
         return reply
     elseif method == 'fs.read' then
         return files[params:match('(%w+)%.vdf') or params:match('(appmanifest_%d+)') or 'listing']
+    elseif method == 'auth.request' then
+        return '{"ok":true,"handle":"key-0"}'
     elseif method == 'kv.get' then
         return params:find('"sync_fingerprints"', 1, true) and stored or '{"found":false}'
     elseif method == 'games.propose' then
@@ -64,8 +66,7 @@ end
 
 function stress_run()
     proposed = 0
-    local result = library_sync('{"steam_root":"C:\\\\Steam","steam_id":"76561198000000001",'
-        .. '"api_key":"0123456789abcdef0123456789abcdef"}')
+    local result = library_sync('{"steam_root":"C:\\\\Steam"}')
     assert(proposed == total and result:find('"ok":true', 1, true) and result:find('"local_scan_clean":true', 1, true),
         result:sub(1, 300))
 end

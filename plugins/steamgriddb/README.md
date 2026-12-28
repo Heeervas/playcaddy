@@ -26,7 +26,7 @@ library are looked up by AppID like any other Steam game.
 
 ## Limits
 The host allows 10,000,000 Lua steps per call. A game with three full lists of 50
-artworks costs about 632,000, with the API key in the request or in `kv`. A
+artworks costs about 632,000, key handle included. A
 `steamgriddb.fetch_batch` job holds at most 12 games (7.5 million steps) and refuses more.
 
 ## Tests

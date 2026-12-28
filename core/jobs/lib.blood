@@ -147,7 +147,7 @@ priv fn wait_words(ns: i64) -> str {
 }
 
 /// The latest 500 records for the passive Activity Drawer. A plugin that asked to be left for later has one line,
-/// whatever it has waiting.
+/// whatever it has waiting, besides what he asks himself.
 pub fn Queue.snapshot(q: Queue, mut db: bsqlite.Database, now_ns: i64) -> Vec<playcaddy.model.JobRecord> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
     let rows = db.query("${SELECT_JOBS} ORDER BY id DESC LIMIT 500")?
     drawer_rows(q, rows.rows, now_ns)?
@@ -168,7 +168,7 @@ priv fn drawer_rows(q: Queue, rows: [bsqlite.OutRow], now_ns: i64) -> Vec<playca
         let until = held_until(p, string(row.vals[9])?, now_ns)?
         let asker = p.asker.clone()
         let job = record(row.vals, move p)?
-        if job.status == .Queued && line != 0 {
+        if job.status == .Queued && line != 0 && (job.id == line || job.priority != .Interactive) {
             if job.id != line { continue }
             job.held = true
             job.message = "$asker pide esperar ${wait_words(until - now_ns)}"
@@ -186,18 +186,25 @@ priv fn select_due(mut q: Queue, rows: [bsqlite.OutRow], only_actions: bool, now
     let owner = ""
     let rank: u64 = if only_actions { 1 } else if q.playing { 2 } else { 3 }
     let held: Set<str> = []
+    // Plugins with an action of his under way: the next one may read what this one is about to write.
+    let acting: Set<str> = []
     for row in rows {
         let p = unpack(row.vals[3])?
+        if string(row.vals[4])? == "Running" {
+            if p.priority == 0 { acting.insert(p.plugin) }
+            continue
+        }
         if held_until(p, string(row.vals[9])?, now_ns)? > 0 { held.insert(p.plugin) }
     }
     for row in rows {
+        if string(row.vals[4])? != "Queued" { continue }
         let due = string(row.vals[9])?
         if !due.is_empty() {
             let at = std.time.parse_rfc3339(due) catch { _ => fail Error.CorruptRow }
             if at.ns > now_ns { continue }
         }
         let p = unpack(row.vals[3])?
-        if p.priority >= rank || held.contains(p.plugin) || q.limits.available_tokens(p.plugin, tick_ns) == 0 { continue }
+        if p.priority >= rank || (if p.priority == 0 { acting } else { held }).contains(p.plugin) || q.limits.available_tokens(p.plugin, tick_ns) == 0 { continue }
         rank = p.priority
         owner = p.plugin.clone()
         best = .Some(record(row.vals, move p)?)
@@ -220,7 +227,7 @@ pub fn Queue.claim_action(mut q: Queue, mut db: bsqlite.Database, now_ns: i64, t
 }
 
 priv fn Queue.claim_from(mut q: Queue, mut db: bsqlite.Database, only_actions: bool, now_ns: i64, tick_ns: u64) -> Option<Claim> needs { std.sys.Fs } fails { bsqlite.Error, Error, ratelimit.Error } {
-    let rows = db.query("${SELECT_JOBS} WHERE status='Queued' ORDER BY id")?
+    let rows = db.query("${SELECT_JOBS} WHERE status IN ('Queued','Running') ORDER BY id")?
     let .Some(claim) = select_due(mut q, rows.rows, only_actions, now_ns, tick_ns)? else { return .None }
     claim.job.updated_at = stamp(now_ns)
     let changed = db.exec_params("UPDATE jobs SET status='Running', attempts=attempts+1, run_after=NULL, updated_at=? WHERE id=? AND status='Queued' AND attempts=?",
