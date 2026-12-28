@@ -12,6 +12,7 @@ priv layer GameDisk(installed: bool): InstallFiles {
     fn info(path: str) -> Option<str> {
         match path {
             "/game/goggame-42.info" => .Some(r#"{"playTasks":[{"type":"FileTask","category":"game","path":"other.exe"},{"type":"FileTask","isPrimary":true,"path":"bin\\game.exe","arguments":"-p \"dos palabras\"","workingDir":"bin"}]}"#),
+            "/game/goggame-1423049311.info" => .Some(r#"{"playTasks":[{"type":"FileTask","isPrimary":true,"path":"REDlauncher.exe"}]}"#),
             "/game/goggame-43.info" => .Some(r#"{"playTasks":[{"type":"FileTask","category":"game","path":"bin/game.exe"}]}"#),
             _ => .None,
         }
@@ -42,12 +43,20 @@ test "pr15: Cuphead stays a store session with silent argv or the classic Steam 
     assert !playcaddy.launch.is_allowed_uri_scheme("steam-silent")
 }
 
-test "pr15: only known Steam titles with installed binaries bypass a sub-launcher" {
-    for (id, path, flag) in [("1086940", "bin/bg3_dx11.exe", "--skip-launcher"), ("1091500", "bin/x64/Cyberpunk2077.exe", "--launcher-skip"), ("292030", "bin/x64/witcher3.exe", "--launcher-skip")] {
+test "pr15: only known Steam and GOG titles with installed binaries bypass a sub-launcher" {
+    for (id, gog, path, flag) in [
+        ("1086940", ["1456460669"].to_vec(), "bin/bg3_dx11.exe", "--skip-launcher"),
+        ("1091500", ["1423049311"].to_vec(), "bin/x64/Cyberpunk2077.exe", "--launcher-skip"),
+        ("292030", ["1207664643", "1495134320"].to_vec(), "bin/x64/witcher3.exe", "--launcher-skip"),
+    ] {
         provide { GameDisk(false) } { assert bypass(4, "Steam", id, "/game") == .Some(link_plan(4, "Steam", "steam-silent:$id")) }
         provide { GameDisk(true) } {
             let .Some(plan) = bypass(4, "Steam", id, "/game") else { fail NotFound {} }
             assert plan.target == .Executable { program: "/game/$path", args: [flag.clone()], working_dir: std.path.parent("/game/$path")? }
+            for product in gog {
+                let .Some(direct) = bypass(4, "GOG", product, "/game") else { fail NotFound {} }
+                assert direct.target == plan.target
+            }
         }
     }
     provide { GameDisk(true) } { assert bypass(4, "Steam", "271590", "/game") == .Some(link_plan(4, "Steam", "steam-silent:271590")) }
@@ -99,6 +108,41 @@ test "pr15: local manifest, executable and working directory cannot redirect thr
         std.sys.write_text("/game2/info", valid)?
         std.sys.Fs.symlink("/game2/info", INFO)?
         assert prefer_direct(galaxy, "GOG", "42", "/game") == galaxy
+    }
+}
+
+priv layer StoreStub: GameHost {
+    fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError } {
+        if !(plan.target is .Executable { program: "/game/bin/game.exe", .. }) { fail AppError.Launch }
+    }
+    fn exited() -> bool { true }
+}
+
+test "pr15: stub exit hands off to folder tracking and keeps full playtime" {
+    provide { GameDisk(true), StoreStub } {
+        let .Some(plan) = bypass(1, "GOG", "42", "/game") else { fail NotFound {} }
+        assert plan.action_origin == DIRECT_STORE
+        for successor in [true, false] {
+            let app = auth_app()?
+            let session = playcaddy.sessions.ActiveSession { game_id: 1, started_at: "", started_mono_ns: 10 * SECOND }
+            launch_child(mut app, plan, session.clone(), [plain_path("/game")], 10_000_000_000)?
+            assert !child_ended_session(mut app, 12 * SECOND)?
+            assert observe_store(mut app, .Some([]), 12 * SECOND) is .None
+            let missing = 12 * SECOND
+            if successor {
+                let real = RunningProgram { path: "/game/bin/real.exe", started_ns: 12_100_000_000 }
+                assert observe_store(mut app, .Some([real.clone()]), 17 * SECOND) is .None
+                assert observe_store(mut app, .Some([real]), 72 * SECOND) is .None
+                missing = 77 * SECOND
+                assert observe_store(mut app, .Some([]), missing) is .None
+            }
+            assert app.tracker.state == .Running && app.active == .Some(session.clone())
+            let now = missing + GAME_GONE
+            let earlier = RunningProgram { path: "/game/updater.exe", started_ns: 9_000_000_000 }
+            assert observe_store(mut app, .Some([earlier]), now) is .Ended
+            let _ = freeze_session(mut app, session, now)?
+            assert app.stopped_s == .Some(if successor { 62 } else { 2 })
+        }
     }
 }
 

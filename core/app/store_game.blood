@@ -1,5 +1,4 @@
-/// A game that a store opens. The store only says that it took the link, so the session follows the programs
-/// that start in the game's own folder.
+/// Follow programs in a game's own folder after a store takes a link or a direct launcher exits.
 namespace playcaddy.app
 
 /// A program that runs now. `started_ns` counts from 1970.
@@ -20,12 +19,15 @@ priv const STORE_WAIT: u64 = 300 * SECOND
 /// How long nothing of the game may run before it is over. A game may start a second program and end the first.
 priv const GAME_GONE: u64 = 30 * SECOND
 
-/// The game he asked a store for: waited for until `app.active` holds its session, then followed.
+/// A store link waits for a process. A direct launch already has an active session.
 priv struct StoreGame {
     plan: playcaddy.launch.LaunchPlan,
     folders: Vec<str>,
+    /// A direct store executable owns the session until it exits, even if a process snapshot misses it.
+    child_running: bool = false,
     idle_steam: Option<str> = .None,
-    dispatched_ns: i64,
+    /// End of URI dispatch, used only to identify a newly started Steam client.
+    dispatched_ns: i64 = 0,
     /// Programs that ran before he asked are not this game starting.
     since_ns: i64,
     asked: u64,
@@ -92,12 +94,45 @@ priv fn begin_store_game(mut app: AppRuntime, mut db: playcaddy.db.Database, pla
 /// A game that he asked a store for may still start, also after he closes the window.
 priv fn waits_for_store(app: AppRuntime) -> bool { app.store_game.is_some() }
 
+/// A store stub can exit before its successor appears. Start the normal grace period, not a new session.
+priv fn child_ended_session(mut app: AppRuntime, now: u64) -> bool needs { GameHost } fails { AppError } {
+    let .Some(watch) = app.store_game else { return GameHost.exited()? }
+    if watch.child_running && GameHost.exited()? {
+        let game = watch.clone()
+        game.child_running = false
+        game.seen = now
+        game.next_look = now
+        app.store_game = .Some(game)
+    }
+    false
+}
+
+priv enum StoreChange {
+    None,
+    Started { started_ns: i64, steam: Option<RunningProgram> },
+    Ended,
+}
+
 /// Looks, when it is time, whether the store's game has started or ended.
 pub fn AppRuntime.follow_store(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock, Programs, GameHost } fails { AppError } {
-    let .Some(game) = app.store_game.clone() else { return }
-    if app.stopped_s.is_some() || std.sys.Clock.now() < game.next_look { return }
+    let .Some(watch) = app.store_game else { return }
+    if app.stopped_s.is_some() || watch.child_running || std.sys.Clock.now() < watch.next_look { return }
     let looked = (try Programs.running()).ok()
-    let now = std.sys.Clock.now()
+    match observe_store(mut app, looked, std.sys.Clock.now()) {
+        .None => (),
+        .Ended => app.finish_game()?,
+        .Started { started_ns, steam } => {
+            let .Some(game) = std.mem.take(mut app.store_game) else { return }
+            let running = std.num.max(std.time.wall_ns() - started_ns, 0).to_u64()
+            begin_session(mut app, game.plan, started_ns, game.seen - std.num.min(running, game.seen))?
+            app.woke_store = woken_client(steam, game.since_ns, std.num.min(started_ns, game.dispatched_ns))
+            app.store_game = .Some(game)
+        },
+    }
+}
+
+priv fn observe_store(mut app: AppRuntime, looked: Option<Vec<RunningProgram>>, now: u64) -> StoreChange {
+    let .Some(game) = app.store_game.clone() else { return .None }
     let first: Option<i64> = .None
     let steam: Option<RunningProgram> = .None
     for p in looked ?? [] {
@@ -115,23 +150,22 @@ pub fn AppRuntime.follow_store(mut app: AppRuntime) needs { std.sys.Fs, std.sys.
         game.seen = now
         game.missed = .None
         if !playing {
-            app.store_game = .None
-            let running = std.num.max(std.time.wall_ns() - started_ns, 0).to_u64()
-            begin_session(mut app, game.plan, started_ns, now - std.num.min(running, now))?
-            app.woke_store = woken_client(steam, game.since_ns, std.num.min(started_ns, game.dispatched_ns))
+            app.store_game = .Some(game)
+            return .Started { started_ns, steam }
         }
     } else if playing {
         // A look that Windows does not answer says nothing about the game.
         if looked.is_some() {
             let missed = game.missed ?? now
-            if now - missed >= GAME_GONE { return app.finish_game()? }
+            if now - missed >= GAME_GONE { return .Ended }
             game.missed = .Some(missed)
         }
     } else if now - game.asked >= STORE_WAIT {
         app.store_game = .None
-        return
+        return .None
     }
     app.store_game = .Some(game)
+    .None
 }
 
 /// The store's game runs: from here on it is a session like any other.
