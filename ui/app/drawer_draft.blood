@@ -126,15 +126,18 @@ priv struct KeptDraft { form: playcaddy.model.GameForm, saved: playcaddy.model.G
 /// Puts unsaved changes aside every two seconds: Windows does not wait for an app when it shuts down,
 /// and a power cut does not say it is coming.
 priv fn keep_drafts(mut live: Live, now: u64) {
-    if live.offscreen || (now < live.drawer.keep_at && !live.quit) { return }
+    if now < live.drawer.keep_at && !live.quit { return }
     live.drawer.keep_at = now + KEEP_MS
+    keep_now(mut live)
+}
+
+/// A save on its way counts as unsaved: it may still be refused. The service takes it out when it is stored.
+priv fn keep_now(mut live: Live) {
+    if live.offscreen { return }
     let kept: Vec<KeptDraft> = []
     if !live.drawer.forget {
         for d in all_drafts(live) {
-            // What travels to the library is as good as saved; if it is refused, it comes back here.
-            let saved = if d.sent is .Some(s) { s.form.clone() } else { d.saved.clone() }
-            let pictures = [if d.sent is .Some(s) && s.pictures[i] == d.pictures[i].path { "" } else { d.pictures[i].path.clone() } for i in 0..d.pictures.len()]
-            if d.form != saved || pictures.any({ p => !p.is_empty() }) { kept.push(KeptDraft { form: d.form.clone(), saved, pictures }) }
+            if d.changed() || d.saving() { kept.push(KeptDraft { form: d.form.clone(), saved: d.saved.clone(), pictures: [p.path.clone() for p in d.pictures] }) }
         }
     }
     let text = std.json.encode(kept)
@@ -157,15 +160,28 @@ priv fn restore_drafts(mut live: Live, text: str) {
         }
         live.drawer.drafts.insert(k.form.game_id, move d)
     }
-    let more = match kept.len() { 1 => "", 2 => " y de otro juego", n => " y de otros ${n - 1} juegos" }
-    live.message = "Hay cambios sin guardar de ${kept[0].form.name}$more. Te esperan en el editor, con F3."
+}
+
+/// Once the first screen is up, because going there clears the last line said.
+priv fn tell_restored(mut live: Live) {
+    let left = all_drafts(live)
+    if left.is_empty() { return }
+    let more = match left.len() { 1 => "", 2 => " y de otro juego", n => " y de otros ${n - 1} juegos" }
+    live.message = "Hay cambios sin guardar de ${left[0].form.name}$more. Te esperan en el editor, con F3."
+    live.state.frame.mark_dirty()
+}
+
+/// He wants to go on with a game the library does not show. Only one that is gone takes its changes with it.
+priv fn draft_found(mut live: Live, id: i64, there: bool) {
+    if there { return drawer_note(mut live, "Ese juego no se ve porque es una copia repetida. Para seguir, desactiva «Ocultar copias repetidas» en Ajustes. Tus cambios siguen aquí.", true) }
+    let _ = live.drawer.drafts.remove(id)
+    drawer_note(mut live, "Ese juego ya no está en la biblioteca.", true)
 }
 
 priv fn draft_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
     if msg is .Resume(id) {
-        if reveal(mut live, id) { return open_panel(mut live, 1) }
-        let _ = live.drawer.drafts.remove(id)
-        return drawer_note(mut live, "Ese juego ya no está en la biblioteca.", true)
+        if reveal(mut live, id) { return open_panel(mut live, 1, .Some(id)) }
+        return drawer_ask(mut live, .Find(id))
     }
     let id = live.state.chrome.drawer.draft.form.game_id
     if id == 0 { return }
@@ -330,6 +346,8 @@ priv fn draft_save(mut live: Live) {
     }
     live.state.chrome.drawer.draft.sent = .Some(playcaddy.renderer.SentDraft { form: d.form.clone(), pictures: [p.path.clone() for p in d.pictures] })
     live.state.chrome.drawer.draft.failed = false
+    // Put aside first: Windows may shut down before the answer, and the answer may be no.
+    keep_now(mut live)
     drawer_ask(mut live, .Save { before: d.saved.clone(), after: d.form.clone(), pictures, quiet: false })
 }
 
@@ -343,7 +361,11 @@ priv fn draft_saved(mut live: Live, now: playcaddy.model.GameForm, placed: Vec<(
         if quiet { d.follow(now) } else { d.arrived(now) }
         draft_put(mut live, move d)
     }
-    if !quiet { drawer_note(mut live, "Guardado.", false) }
+    if !quiet {
+        // The service has taken this game out of what was put aside.
+        live.drawer.aside = ""
+        drawer_note(mut live, "Guardado.", false)
+    }
     for done in placed { picture_changed(mut live, id, done.0, done.1) }
     read_again(mut live)
 }
@@ -391,6 +413,8 @@ priv fn picture_changed(mut live: Live, id: i64, role: str, path: str) {
         live.state.art.logo_game = 0
     }
     live.state.art.hero_game = 0
+    // The one picture on its way may be the old file.
+    live.art.outdated = live.loading
     live.drawer.stale.append_move(move keys)
 }
 
