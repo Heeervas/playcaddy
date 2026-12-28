@@ -8,6 +8,8 @@ local function title_of(id)
     end
 end
 
+local function letters(name) return (name:lower():gsub('™', ''):gsub('[%p%s]', '')) end
+
 function host_call(method, raw)
     local p = decode(raw)
     calls = calls + 1
@@ -15,19 +17,22 @@ function host_call(method, raw)
     if method == 'kv.get' then return '{"value":' .. (kv[p.key] or 'null') .. '}' end
     if method == 'games.query' then
         assert(p.include_hidden and p.hide_secondary_duplicates == false)
-        local rows, more, primary = {}, false, nil
+        local rows, more, primary, together = {}, false, nil, {}
+        for _, group in pairs(groups) do
+            local ids, mine = {}, false
+            for _, id in ipairs(group.member_game_ids) do ids[id], mine = true, mine or id == p.game_id end
+            if mine then primary, together = group.primary_game_id, ids end
+        end
+        for _, id in ipairs(p.game_ids or {}) do together[id] = true end
         for _, game in ipairs(library) do
-            local asked = p.game_id and normalize(game.name) == normalize(title_of(p.game_id)) or not p.game_id and game.id > p.after_id
+            -- The app compares only letters and digits.
+            local asked = together[game.id] or p.game_id and letters(game.name) == letters(title_of(p.game_id))
+                or not p.game_id and not p.game_ids and game.id > p.after_id
             if asked and #rows == p.limit then more = true end
             if asked and #rows ~= p.limit then
                 local row = {id = game.id}
                 for _, field in ipairs(p.fields) do row[field] = game[field] end
                 rows[#rows + 1] = encode(row)
-            end
-        end
-        for _, group in pairs(groups) do
-            for _, id in ipairs(group.member_game_ids) do
-                if id == p.game_id then primary = group.primary_game_id end
             end
         end
         return '{"games":[' .. table.concat(rows, ',') .. '],"has_more":' .. tostring(more)
@@ -155,7 +160,7 @@ function run_test(n)
     calls, cut = 0, nil
     kv, queue, groups, launched, refused, PAGE = {}, {}, {}, {}, nil, 2
     library = {{id = 2, name = 'QUEST   2', store = 'epic', is_installed = true}, {id = 5, name = 'Quest-2', store = 'gog', is_installed = true},
-        {id = 6, name = 'Quest III', store = 'steam'}, {id = 8, name = '!!!'}, {id = 9, name = '  Quest™: II! ', store = 'steam'}}
+        {id = 6, name = 'Quest III', store = 'steam'}, {id = 8, name = '!!!'}, {id = 9, name = '  Quest™: 2! ', store = 'steam'}}
     tests[n][2]()
     passed = passed + 1
     print('ok - ' .. tests[n][1])
@@ -315,6 +320,17 @@ test('he says that one is not the same game, and that lasts until he says otherw
     regroup_all(4)
     click('duplicates.split', 5)
     assert(run_queue().ok and together() == '' and kv.made == '""')
+end)
+
+test('two spellings of one title can be put together again', function()
+    library = {{id = 1, name = 'Quest II', store = 'gog', release_date = '2004'}, {id = 2, name = 'Quest 2', release_date = '2015'},
+        {id = 3, name = 'Solo III'}, {id = 4, name = 'Solo 3'}}
+    regroup_all()
+    assert(resolve('game.context_actions', 2).actions[1].label == 'Es el mismo juego que el de 2004 (GOG)')
+    assert(resolve('game.context_actions', 1).actions[1].label == 'Es el mismo juego que el de 2015')
+    assert(click('duplicates.same.2', 1).ok and run_queue().ok and together() == '1,2>1 3,4>3')
+    assert(click('duplicates.split', 4).ok and run_queue().ok and together() == '1,2>1')
+    assert(offered(4) == 'same.1' and click('duplicates.same.1', 4).ok and run_queue().ok and together() == '1,2>1 3,4>3')
 end)
 
 test('a round that read everything undoes the groups that are no longer there, and one that did not undoes none', function()

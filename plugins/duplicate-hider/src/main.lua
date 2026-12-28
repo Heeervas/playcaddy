@@ -559,9 +559,19 @@ local function group_all(work, step)
     if not answers then return nil, problem end
     local chosen, unread = read_choices()
     if not chosen then return nil, unread end
+    -- `apart` has the copies of each title that is more than one game, for `look`.
+    local apart = {}
     for _, title in ipairs(titles) do
-        if #titles[title] > 1 then add_groups(wanted, title, split(titles[title], answers), chosen) end
+        local sets = #titles[title] > 1 and split(titles[title], answers) or {}
+        add_groups(wanted, title, sets, chosen)
+        if #sets > 1 then
+            local ids = {}
+            for i, member in ipairs(titles[title]) do ids[i] = encode(member.id) end
+            apart[#apart + 1] = table.concat(ids, ',')
+        end
     end
+    local saved, unsaved = chain.put({apart = table.concat(apart, '|')}, true)
+    if not saved then return nil, unsaved end
     local done, why = commit(wanted, step)
     if not done then return nil, why end
     return chain.publish({games = work.games, grouped = #wanted, at = work.at})
@@ -594,6 +604,24 @@ function job_run(raw)
     end))
 end
 
+-- The app finds the copies of a game by its group and by the letters of its title, for which Quest II is not Quest 2.
+-- The last round knows the rest of those that are not grouped.
+local function add_apart(id, games)
+    local _, get = chain.live()
+    local ids, known = list(), {}
+    for _, game in ipairs(games) do known[game.id] = true end
+    for copies in tostring(get and get('apart') or ''):gmatch('[^|]+') do
+        if (',' .. copies .. ','):find(',' .. encode(id) .. ',', 1, true) then
+            for other in copies:gmatch('%d+') do
+                if not known[tonumber(other)] then ids[#ids + 1] = tonumber(other) end
+            end
+        end
+    end
+    if #ids == 0 then return end
+    local reply = rpc('games.query', {game_ids = ids, include_hidden = true, hide_secondary_duplicates = false, fields = FIELDS})
+    for _, game in ipairs(reply and reply.games or {}) do games[#games + 1] = game end
+end
+
 -- The game with this id as it is now: `title`; `all`, the games with that title by id; `sets`, those that are the
 -- same game; `mine`, the set it is in; and `shown`, which of that set the library shows, if they are grouped.
 local function look(id)
@@ -601,6 +629,7 @@ local function look(id)
     local reply = rpc('games.query', {game_id = id, include_duplicates = true, include_hidden = true,
         hide_secondary_duplicates = false, fields = FIELDS})
     if not reply or not is_list(reply.games) then return nil, 'library_unavailable' end
+    add_apart(id, reply.games)
     local answers, problem = read_said()
     if not answers then return nil, problem end
     local it = {id = id, all = {}, answers = answers}
@@ -727,9 +756,9 @@ local function buttons(it)
         local item = it.all[place]
         for _, set in ipairs(it.sets) do
             if set ~= it.mine and set[1] == item then
-                local store = labels[stores[item.rank]]
+                local store = item.rank ~= ranks.other and ' (' .. labels[stores[item.rank]] .. ')' or ''
                 out[#out + 1] = {id = 'duplicates.same.' .. encode(place), label = 'Es el mismo juego que '
-                    .. (item.year and 'el de ' .. encode(item.year) or 'la copia sin año') .. ' (' .. store .. ')'}
+                    .. (item.year and 'el de ' .. encode(item.year) or 'la copia sin año') .. store}
             end
         end
     end

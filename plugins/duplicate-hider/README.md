@@ -19,7 +19,8 @@ The same title is not always the same game, so the years decide which copies go 
 - a copy without a year stays alone when there are two games of that title, because it could be either.
 
 He has the last word, kept in `said` as pairs of ids: **Es el mismo juego que el de 2018 (Steam)** and **No es el mismo
-juego**. `made` has the groups of this plugin. A round that has read the whole library undoes those that are no longer
+juego**. The app finds copies by the letters of a title, so the ones that only differ in
+a Roman number are taken from `apart`, which the last round left. `made` has the groups of this plugin. A round that has read the whole library undoes those that are no longer
 there, with a `duplicates.propose` without members; one that has not undoes none.
 
 The copy shown is the first by:
