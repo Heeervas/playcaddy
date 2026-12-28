@@ -16,6 +16,7 @@ Coordinators copy the applicable rules into every worker brief; builders check t
   - **SP-09 Keep tests that call `*_tests.blood` helpers out of production `.blood` files:** put the entire test in a sibling `*_tests.blood` file so release builds exclude the caller and helper together.
   - **SP-10 Never split `blood test` into parallel package-group stores:** in Blood `v0.0.25+`, `blood test <pkg>` also runs tests in dependent packages (transitive reach). Splitting a workspace into 4 `--db` group stores re-executes top-level suites like `playcaddy.gui` 4× (1,237 executions for 511 unique tests), multiplies RAM peak, and defeats incremental verdict caching. Run one `blood --db "$stores/all" test --frozen --engine vm` across the workspace so every test runs once and unchanged verdicts cache across runs.
 - **C. Desktop & Fullscreen UX / muscle memory**
+  - **SP-11 Keep hover paint-only across the entire scene:** avoid unconditional invalidation, hover reads and state opacity on static screens. See `fb14caf`.
   - **SP-03 No passive `v.decorative()` scrollbars:** every visible scrollbar in a scrollable view (Details list, Dossier, Grid, List) must be genuinely interactive (`v.on_drag` + track click, 12–14 pt hit zone, bypassing `glide_list()` during drag so the thumb tracks the pointer with zero lag).
   - **SP-04 Compose orthogonal filters instead of overloading one mutually exclusive index:** base views/presets (`Todos`, `Instalados`, `Favoritos`, `Recientes`, `Listas`, saved presets) and transient store badges (`Steam`, `Xbox`, `GOG`…) are separate state axes (`BaseView AND StoreBadge`). Clicking a store badge narrows the active view; switching base view resets the transient badge.
   - **SP-05 Never collapse distinct DB fields in UI projections:** when SQLite already holds multiple user-relevant fields (`critic_score`, `community_score`, `user_score`), project all of them into view structs instead of silently dropping two and hardcoding a single fallback.
@@ -26,6 +27,10 @@ Coordinators copy the applicable rules into every worker brief; builders check t
 ---
 
 ## Detailed entries
+
+### SP-11 · One control can disable fast hover for the whole window
+- `Scene.invalidate()` clears `hover_only_paint`. A single `v.hover_within` makes the declaration hover-dependent. Even without a rebuild, any `hover_opacity` or `pressed_opacity` prevents the `fast_hover` shortcut in pinned `pkg/ui/step.blood`.
+- **Fix (`fb14caf`):** invalidate for app changes, not toolkit-only paints. Prefer `inherit_hover` with `hover_bg`, `hover_color` or `hover_border` for stable controls, including shared tooltips and scrollbars.
 
 ### SP-01 · Top-edge layout move breaks Win32 titlebar hit-testing (`feedback.c`)
 - **Bad pattern:** moving the Desktop left rail to start at `y = 0` (`feat/pr1-muscle-memory-scroll`, `a9fe9f5`) put the `Inicio` button at `x = 8..48, y = 12..52`, while `ui/app/feedback.c` still registered `actions[] = {88, 0, 16384, 36}` as the only `HTCLIENT` region. On Windows, the top 24 pt of `Inicio` acted as window caption (dragging or maximizing on click).
