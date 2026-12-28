@@ -4,8 +4,8 @@
  * its pointer as a number, and 0 is never one. Results go to `out`; the return value is a pc_status.
  */
 #define COBJMACROS /* Before the first Windows header; the video functions are written with it. */
-#include "../../shims/windows/platform/win_platform.c"
-#include "../../shims/windows/media-foundation/win_mf_video.c"
+#include "shims/platform/win_platform.c"
+#include "shims/media-foundation/win_mf_video.c"
 #include <appmodel.h>
 #include <psapi.h>
 #include <shlobj.h>

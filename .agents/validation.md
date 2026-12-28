@@ -22,7 +22,7 @@ Sole authority for executable validation commands, smoke checks, and performance
 - `scripts/win-ui.sh shot SCENES OUTDIR`: release build on `pc-alberto`, replays the scenes offscreen on the real library, brings back the pictures with layout and contrast findings, frame times and private memory. It opens no window. Open every picture: it proves looks, not borderless, controller or sustained frame time.
 
 ### `G-SHIMS-SMOKE` (Windows C11 ABI shims — status: `verified` 42/42, 0 failed / 0 skipped)
-- Windows (`pc-alberto`, Session 1): `powershell -ExecutionPolicy Bypass -File shims/windows/build_smoke.ps1` + `smoke_shims.exe` against real `VideoMicrotrailer.mp4` and `https://api.github.com/zen`.
+- Windows (`pc-alberto`, Session 1): `powershell -ExecutionPolicy Bypass -File core/winhost/shims/build_smoke.ps1` + `smoke_shims.exe` against real `VideoMicrotrailer.mp4` and `https://api.github.com/zen`.
 
 ### `G-IMPORTER-TEST` (C# LiteDB Importer unit & reconciliation — status: `verified` 25/25)
 - Windows (`pc-alberto`): `dotnet test importer/PlayCaddy.Import.Tests/PlayCaddy.Import.Tests.csproj`

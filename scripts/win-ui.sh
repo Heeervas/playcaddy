@@ -23,7 +23,7 @@ put() { scp -q -o ControlPath="$sock" -o BatchMode=yes "$1" "$host:$2"; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 if [ "$mode" != again ]; then
-  (cd "$root" && git ls-files -co --exclude-standard -- core ui shims themes plugins tests workspace.blood package.lock package.blood \
+  (cd "$root" && git ls-files -co --exclude-standard -- core ui themes plugins tests workspace.blood package.lock package.blood \
     | while read -r f; do [ -e "$f" ] && printf '%s\n' "$f"; done | tar -cf "$tmp/src.tar" -T -)
   cat > "$tmp/build.ps1" <<PS
 \$ErrorActionPreference = 'Stop'

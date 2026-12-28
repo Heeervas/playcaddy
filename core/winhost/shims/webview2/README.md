@@ -6,7 +6,7 @@ in `win_webview2.h`, and `playcaddy.winshim` (`core/winshim/webview.blood`) is i
 
 ## Build
 
-Add this to `shims/windows/build_smoke.ps1` and to the app's `ffi` block:
+Add this to `core/winhost/shims/build_smoke.ps1` and to the app's `ffi` block:
 
 - Source: `webview2\win_webview2.c`. It needs `platform\win_platform.c` for the shared helpers.
 - Libraries: none beyond the ones already listed (`kernel32`, `user32`, `ole32`).
