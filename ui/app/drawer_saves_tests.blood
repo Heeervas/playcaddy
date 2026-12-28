@@ -1,0 +1,376 @@
+/// What must not be lost between his hands and the database: each test works on a real library in a folder of its own.
+namespace playcaddy.gui
+
+priv fn seed_library(root: str) -> playcaddy.app.AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { playcaddy.app.AppError, playcaddy.db.DbError } {
+    let app = playcaddy.app.AppRuntime.open(root, playcaddy.app.Startup {}, "ui/locales")?
+    {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        for (id, name) in [(2i64, "Alba"), (3i64, "Nova")] {
+            let _ = playcaddy.db.upsert_game(mut db, playcaddy.model.GameRecord { id, legacy_guid: "", name: name.clone(), sorting_name: "", description: "", notes: "", install_directory: "",
+                is_installed: true, is_hidden: false, is_favorite: false, imported_playtime_s: 3600, imported_play_count: 0, native_playtime_s: 0, adjustment_playtime_s: 0, last_activity: "", added: "",
+                modified: "", release_date: "", user_score: .None, critic_score: .None, community_score: .None, install_size: .None, primary_source: "", cover_path: "", background_path: "", logo_path: "", microtrailer_path: "" })?
+        }
+        for name in ["Con amigos", "Pendientes"] { let _ = playcaddy.db.upsert_term(mut db, playcaddy.db.TermRecord { id: 0, kind: "category", legacy_guid: .None, name: name.clone(), raw_json: "" })? }
+    }
+    playcaddy.app.AppRuntime.open(root, playcaddy.app.Startup {}, "ui/locales")?
+}
+
+priv fn stored(app: playcaddy.app.AppRuntime, id: i64) -> playcaddy.model.GameForm needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError, playcaddy.db.DbError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.db.load_game_form(mut db, id)?
+}
+
+/// Someone else, a play session or a plugin, changes the game behind his back.
+priv fn change_behind(app: playcaddy.app.AppRuntime, id: i64, change: |mut playcaddy.model.GameForm|) needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError, playcaddy.db.DbError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let before = playcaddy.db.load_game_form(mut db, id)?
+    let after = before.clone()
+    change(mut after)
+    playcaddy.db.save_game_form(mut db, before, after, [])?
+}
+
+priv fn open_editor(mut live: Live, mut app: playcaddy.app.AppRuntime, id: i64) needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost } fails { playcaddy.app.AppError } {
+    let _ = live.desktop.select_game(id)
+    project(mut live)
+    open_panel(mut live, 1)
+    project(mut live)
+    serve(mut live, mut app)?
+}
+
+/// Chooses one line of the open game menu by its words.
+priv fn choose_line(mut live: Live, words: str) {
+    let at = live.state.chrome.drawer.menu.items.find_index({ i => i.label == words }) ?? 99
+    dispatch_click(mut live, .Drawer(.Menu(at)), 5)
+}
+
+priv fn menu_on(mut live: Live, mut app: playcaddy.app.AppRuntime, id: i64) needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost } fails { playcaddy.app.AppError } {
+    live.desktop.overlay = .None
+    project(mut live)
+    dispatch_click(mut live, .Context(id), 4)
+    serve(mut live, mut app)?
+}
+
+/// Two pictures of one point.
+priv const DARK_PNG: str = "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63e064600000001f000a93a9a3f90000000049454e44ae426082"
+priv const RED_PNG: str = "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6338c1c00000025c00c943c812460000000049454e44ae426082"
+
+@tag("gui_native")
+test "notes left unsaved never take back the time of a session played meanwhile" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-saves")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = seed_library(temp.path())?
+        let live = shell_fixture()?
+        open_editor(mut live, mut app, 3)?
+        dispatch_click(mut live, .Drawer(.Text(.Notes, "Voy por el segundo acto")), 2)
+        change_behind(app, 3, { mut f => f.hours = "5" })?
+        // A change from the menu answers with the game as it is now.
+        menu_on(mut live, mut app, 3)?
+        choose_line(mut live, "Categorías")
+        choose_line(mut live, "Con amigos")
+        serve(mut live, mut app)?
+        open_editor(mut live, mut app, 3)?
+        assert live.state.chrome.drawer.draft.form.hours == "5" && live.state.chrome.drawer.draft.form.notes == "Voy por el segundo acto"
+        dispatch_click(mut live, .Drawer(.Save), 6)
+        serve(mut live, mut app)?
+        let now = stored(app, 3)?
+        assert now.hours == "5" && now.notes == "Voy por el segundo acto" && now.names("category") == ["Con amigos"]
+    }
+}
+
+@tag("gui_native")
+test "a save answered while he looks at another game does not leave the first one stuck" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-saves")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = seed_library(temp.path())?
+        for refused in [false, true] {
+            let live = shell_fixture()?
+            open_editor(mut live, mut app, 3)?
+            dispatch_click(mut live, .Drawer(.Text(.Version, if refused { "2" } else { "1" })), 2)
+            dispatch_click(mut live, .Drawer(.Save), 3)
+            let _ = live.desktop.select_game(2)
+            project(mut live)
+            app.read_only = refused
+            serve(mut live, mut app)?
+            app.read_only = false
+            assert live.state.chrome.drawer.draft.form.game_id == 2 && live.state.chrome.drawer.waiting.len() == if refused { 1 } else { 0 }
+            open_editor(mut live, mut app, 3)?
+            dispatch_click(mut live, .Drawer(.Text(.Version, if refused { "2.1" } else { "1.1" })), 4)
+            dispatch_click(mut live, .Drawer(.Save), 5)
+            serve(mut live, mut app)?
+            assert stored(app, 3)?.version == if refused { "2.1" } else { "1.1" } && !live.state.chrome.drawer.draft.changed()
+        }
+    }
+}
+
+@tag("gui_native")
+test "what he changes while the last save travels is still his to save" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-saves")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = seed_library(temp.path())?
+        let one = std.path.join(temp.path(), "one.png")
+        let two = std.path.join(temp.path(), "two.png")
+        for (path, hex) in [(one.clone(), DARK_PNG), (two.clone(), RED_PNG)] { std.sys.Fs.write_atomic(path, std.enc.hex_decode_vec(hex)?)? }
+        let live = shell_fixture()?
+        open_editor(mut live, mut app, 3)?
+        dispatch_click(mut live, .Drawer(.Text(.Name, "Nova II")), 2)
+        dispatch_click(mut live, .Drawer(.Text(.Picture(0), one)), 2)
+        dispatch_click(mut live, .Drawer(.Save), 3)
+        // Back to the old name, and a better picture, before the answer.
+        dispatch_click(mut live, .Drawer(.Text(.Name, "Nova")), 4)
+        dispatch_click(mut live, .Drawer(.Text(.Picture(0), two.clone())), 4)
+        serve(mut live, mut app)?
+        let d = live.state.chrome.drawer.draft
+        assert d.form.name == "Nova" && d.saved.name == "Nova II" && d.pictures[0].path == two && d.changed()
+        dispatch_click(mut live, .Drawer(.Save), 5)
+        serve(mut live, mut app)?
+        assert stored(app, 3)?.name == "Nova" && !live.state.chrome.drawer.draft.changed()
+    }
+}
+
+@tag("gui_native")
+test "a category from the menu joins those of the draft, and a refused one leaves no trace" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-saves")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = seed_library(temp.path())?
+        for refused in [true, false] {
+            let live = shell_fixture()?
+            open_editor(mut live, mut app, 3)?
+            live.state.chrome.drawer.draft.form.set_names("category", ["Pendientes"])
+            menu_on(mut live, mut app, 3)?
+            choose_line(mut live, "Categorías")
+            // Another hand adds one after the menu was read.
+            if !refused { change_behind(app, 3, { mut f => f.set_names("category", ["Clásicos"]) })? }
+            choose_line(mut live, "Con amigos")
+            app.read_only = refused
+            serve(mut live, mut app)?
+            app.read_only = false
+            open_editor(mut live, mut app, 3)?
+            let mine = live.state.chrome.drawer.draft.form.names("category")
+            if refused {
+                assert mine == ["Pendientes"] && stored(app, 3)?.names("category").is_empty()
+                continue
+            }
+            assert mine.len() == 3 && mine.contains("Pendientes") && mine.contains("Con amigos") && stored(app, 3)?.names("category") == ["Clásicos", "Con amigos"]
+            dispatch_click(mut live, .Drawer(.Save), 6)
+            serve(mut live, mut app)?
+            assert stored(app, 3)?.names("category").len() == 3
+        }
+    }
+}
+
+@tag("gui_native")
+test "closing waits for a save on its way and stops once for changes nobody saved" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-saves")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = seed_library(temp.path())?
+        let live = shell_fixture()?
+        open_editor(mut live, mut app, 3)?
+        dispatch_click(mut live, .Drawer(.Text(.Version, "1")), 2)
+        dispatch_click(mut live, .Drawer(.Close), 3)
+        key_press(mut live, .Char('q'), ui.Mods { cmd: true }, 4)
+        assert !live.quit && live.message.contains("Nova") && live.message.contains("se pierden")
+        open_editor(mut live, mut app, 3)?
+        dispatch_click(mut live, .Drawer(.Text(.Version, "2")), 5)
+        dispatch_click(mut live, .Drawer(.Save), 6)
+        // The save is on its way: not yet. Refused, it is an unsaved change like any other.
+        key_press(mut live, .Char('q'), ui.Mods { cmd: true }, 7)
+        assert !live.quit
+        app.read_only = true
+        serve(mut live, mut app)?
+        leave_when_ready(mut live, 8)
+        assert !live.quit && live.state.chrome.drawer.note.text.contains("se pierden")
+        app.read_only = false
+        dispatch_click(mut live, .Drawer(.Save), 8)
+        key_press(mut live, .Char('q'), ui.Mods { cmd: true }, 9)
+        assert !live.quit
+        serve(mut live, mut app)?
+        leave_when_ready(mut live, 10)
+        assert live.quit && stored(app, 3)?.version == "2"
+    }
+}
+
+test "a second attempt closes, a new change asks again, and Windows shutting down never waits" {
+    let live = editor_fixture()?
+    let close = ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0u32, a: 0, b: 0, t_ns: 0 }
+    dispatch_click(mut live, .Drawer(.Text(.Name, "Nova 2")), 1)
+    assert window_input(mut live, close, 2) && !live.quit
+    dispatch_click(mut live, .Drawer(.Text(.Name, "Nova 3")), 3)
+    assert window_input(mut live, close, 4) && !live.quit
+    let again = live.quit
+    let _ = window_input(mut live, close, 5)
+    assert live.quit && !again
+    live.quit = false
+    dispatch_click(mut live, .Drawer(.Text(.Name, "Nova 4")), 6)
+    let _ = window_input(mut live, ui.engine.HostEvent { mods: 1u32, ..close }, 7)
+    assert live.quit
+    // Nothing unsaved: it closes at once.
+    let clean = editor_fixture()?
+    let _ = window_input(mut clean, close, 1)
+    assert clean.quit
+}
+
+test "nothing can be chosen in the menu before it is on screen" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .Context(3), 1)
+    live.pending.clear()
+    for key in [ui.KeyIn.Up, .Enter, .Down, .Enter] { key_press(mut live, key, ui.Mods {}, 2) }
+    assert live.pending.is_empty() && live.drawer.menu.level == .Root && live.desktop.overlay == .Some(.ContextActions(3))
+}
+
+@tag("gui_native")
+test "a refused setting goes back alone, and the ones saved after it stay" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-saves")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = seed_library(temp.path())?
+        let live = shell_fixture()?
+        dispatch_click(mut live, .Settings, 1)
+        live.pending.clear()
+        dispatch_click(mut live, .Drawer(.Put("appearance.high_contrast", 1.0)), 2)
+        dispatch_click(mut live, .Drawer(.Put("appearance.reduced_motion", 1.0)), 3)
+        let asks = std.mem.take(mut live.pending)
+        app.read_only = true
+        for work in asks {
+            if work is .Drawer(ask) { drawer_update(mut live, drawer_work(mut app, ask)?) }
+            app.read_only = false
+        }
+        let s = live.settings.saved()
+        assert s.reduced_motion && !s.high_contrast
+        let again = shell_fixture()?
+        settings_load(mut again, app.settings()?)
+        assert again.settings.saved().reduced_motion && !again.settings.saved().high_contrast
+    }
+}
+
+@tag("gui_native")
+test "an imported theme never writes into a folder that is already there" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-saves")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = seed_library(temp.path())?
+        let place = std.path.join(std.path.join(temp.path(), "themes"), "noche")
+        std.sys.Fs.make_dir_all(place)?
+        let file = std.path.join(place, "theme.toml")
+        std.sys.Fs.write_atomic(file, std.bytes.of_str("not a theme of ours"))?
+        let live = shell_fixture()?
+        drawer_update(mut live, drawer_work(mut app, .Start)?)
+        dispatch_click(mut live, .Theme, 1)
+        let doc = live.base.clone()
+        doc.meta.name = "Noche"
+        drawer_update(mut live, .Imported(doc.clone()))
+        serve(mut live, mut app)?
+        assert std.sys.Fs.read_text(file)? == "not a theme of ours" && live.state.chrome.drawer.studio.current == "noche-2"
+        assert read_themes(app).len() == 1
+        // One that appeared since then is not touched either: the save says so.
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(temp.path(), "themes"), "noche-3"))?
+        drawer_update(mut live, .Imported(doc))
+        serve(mut live, mut app)?
+        assert !std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(temp.path(), "themes"), "noche-3"), "theme.toml"))? && live.state.chrome.drawer.note.bad
+    }
+}
+
+/// One press of the controller and what the window does with it.
+priv fn pad_press(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>, mut sh: ui.Window, button: u64) needs { ui.WindowHost } {
+    tap(mut live, button)
+    drawer_host(mut live, mut scene, mut sh, 1)
+    live.state.frame.mark_dirty()
+    present_live(mut live, mut scene, mut sh, 1, 0.01)
+}
+
+@tag("gui_native")
+test "the controller walks the same controls as the keyboard in the settings, the editor and the menu" {
+    provide { ui.WindowHost } {
+        let live = shell_fixture()?
+        live.drawer.ready = true
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(2048, 1600.0, 900.0)
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width: 1600.0, height: 900.0 })
+        gamepad_input(mut live, 0, 1)
+        key_press(mut live, .Char(','), ui.Mods { cmd: true }, 1)
+        for _ in 0..4 { pad_press(mut live, mut scene, mut sh, 0) }
+        let search = scene.focused()
+        assert search == playcaddy.renderer.settings_search_id()
+        // Down is Tab, Up is Shift+Tab; right and left move a slider.
+        pad_press(mut live, mut scene, mut sh, 2)
+        let first = scene.focused()
+        pad_press(mut live, mut scene, mut sh, 2)
+        assert first != search && scene.focused() != first && live.state.nav.zone == .Grid
+        pad_press(mut live, mut scene, mut sh, 1)
+        assert scene.focused() == first
+        for _ in 0..12 { if live.settings.saved().font_scale == 1.0 {
+            pad_press(mut live, mut scene, mut sh, 8)
+        } }
+        assert live.settings.saved().font_scale == 1.05
+        pad_press(mut live, mut scene, mut sh, 4)
+        assert live.settings.saved().font_scale == 1.0
+        // A presses the switch it stands on.
+        for _ in 0..4 { if !live.settings.saved().reduced_motion {
+            pad_press(mut live, mut scene, mut sh, 2)
+            pad_press(mut live, mut scene, mut sh, 4096)
+        } }
+        assert live.settings.saved().reduced_motion
+        // The shoulders change tab, B closes.
+        pad_press(mut live, mut scene, mut sh, 512)
+        assert live.state.chrome.drawer.tab == 1 && live.pending.find_index({ w => w is .Drawer(.Load(3)) }).is_some()
+        drawer_update(mut live, .Loaded { id: 3, form: .Some(sample_form(3)), terms: sample_terms() })
+        dispatch_click(mut live, .Drawer(.TermOpen(1)), 2)
+        for _ in 0..4 { pad_press(mut live, mut scene, mut sh, 0) }
+        pad_press(mut live, mut scene, mut sh, 2)
+        pad_press(mut live, mut scene, mut sh, 4096)
+        assert live.state.chrome.drawer.draft.form.names("genre") == ["Rol", "Estrategia"] || live.state.chrome.drawer.draft.form.names("genre") == ["Rol", "Rol táctico"]
+        pad_press(mut live, mut scene, mut sh, 8192)
+        assert live.state.chrome.drawer.open && live.state.chrome.drawer.draft.seek.role.is_none()
+        // Y and X belong to the game behind and stay out of its way.
+        live.pending.clear()
+        pad_press(mut live, mut scene, mut sh, 32768)
+        assert live.pending.is_empty()
+        pad_press(mut live, mut scene, mut sh, 8192)
+        assert !live.state.chrome.drawer.open
+        dispatch_click(mut live, .Context(3), 3)
+        drawer_update(mut live, .Facts { id: 3, form: .Some(sample_form(3)), terms: sample_terms(), folder: false })
+        live.drawer.menu.cursor = 0
+        pad_press(mut live, mut scene, mut sh, 2)
+        assert live.drawer.menu.cursor == 1
+        pad_press(mut live, mut scene, mut sh, 512)
+        pad_press(mut live, mut scene, mut sh, 256)
+        assert live.drawer.menu.cursor == 1
+        while live.state.chrome.drawer.menu.items[live.drawer.menu.cursor].label != "Estado" { pad_press(mut live, mut scene, mut sh, 2) }
+        pad_press(mut live, mut scene, mut sh, 4096)
+        assert live.drawer.menu.level == .Status
+        pad_press(mut live, mut scene, mut sh, 8192)
+        assert live.drawer.menu.level == .Root && live.desktop.overlay.is_some()
+    }
+}
+
+test "undoing the first cover size gives back the size there was" {
+    let live = shell_fixture()?
+    live.state.chrome.posters.size = 132
+    dispatch_click(mut live, .Theme, 1)
+    dispatch_click(mut live, .Drawer(.Token(COVER_SIZE, 180.0)), 2)
+    assert live.state.chrome.posters.size == 180
+    dispatch_click(mut live, .Drawer(.Undo), 3)
+    assert live.state.chrome.posters.size == 132
+    dispatch_click(mut live, .Drawer(.Redo), 4)
+    assert live.state.chrome.posters.size == 180
+}
+
+test "a game that cannot be read is asked for once, until he opens it again" {
+    let live = shell_fixture()?
+    key_press(mut live, .F(3), ui.Mods {}, 1)
+    live.pending.clear()
+    drawer_update(mut live, .Loaded { id: 3, form: .None, terms: [] })
+    project(mut live)
+    assert live.pending.is_empty() && live.state.chrome.drawer.note.bad
+    key_press(mut live, .F(3), ui.Mods {}, 2)
+    key_press(mut live, .F(3), ui.Mods {}, 3)
+    assert live.pending.len() == 1 && live.pending[0] is .Drawer(.Load(3))
+}

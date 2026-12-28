@@ -3,57 +3,101 @@ namespace playcaddy.gui
 /// Shows the chosen game's draft; another game's changes step aside and wait.
 priv fn draft_follow(mut live: Live) {
     let .Some(id) = live.desktop.focused_game() else { return }
+    // Read again on opening: a play session or another panel may have changed the game.
+    let again = live.drawer.reload == .Some(id)
+    if again {
+        live.drawer.reload = .None
+        live.drawer.unread = .None
+    }
     let d = live.state.chrome.drawer.draft
-    if d.form.game_id == id {
-        // Read again on opening: a play session or another panel may have changed the game.
-        if live.drawer.reload == .Some(id) && !d.changed() {
-            live.drawer.reload = .None
-            drawer_ask(mut live, .Load(id))
-        }
-        return
+    if d.form.game_id != id {
+        if d.form.game_id != 0 && (d.changed() || d.saving()) { live.drawer.drafts.insert(d.form.game_id, d.clone()) }
+        live.state.chrome.drawer.draft = if live.drawer.drafts.remove(id) is .Some(kept) { kept.clone() } else { playcaddy.renderer.DraftView { page: d.page } }
+        again = again || live.state.chrome.drawer.draft.form.game_id != id
     }
-    draft_park(mut live)
-    if live.drawer.drafts.remove(id) is .Some(kept) {
-        live.state.chrome.drawer.draft = kept.clone()
-        return
-    }
-    let page = live.state.chrome.drawer.draft.page
-    live.state.chrome.drawer.draft = playcaddy.renderer.DraftView { page }
-    if live.drawer.loading != .Some(id) {
+    // One read at a time, and none after a failure until he opens the game again.
+    if again && live.drawer.loading != .Some(id) && live.drawer.unread != .Some(id) {
         live.drawer.loading = .Some(id)
         drawer_ask(mut live, .Load(id))
     }
 }
 
-priv fn draft_park(mut live: Live) {
+/// The draft of a game, in front of him or waiting.
+priv fn draft_of(live: Live, id: i64) -> Option<playcaddy.renderer.DraftView> {
     let d = live.state.chrome.drawer.draft
-    if d.form.game_id != 0 && d.changed() { live.drawer.drafts.insert(d.form.game_id, d.clone()) }
+    if d.form.game_id == id { return .Some(d.clone()) }
+    if live.drawer.drafts.lookup(id) is .Some(kept) { .Some(kept.clone()) } else { .None }
+}
+
+priv fn draft_put(mut live: Live, move d: playcaddy.renderer.DraftView) {
+    let id = d.form.game_id
+    if live.state.chrome.drawer.draft.form.game_id == id { live.state.chrome.drawer.draft = move d }
+    else if d.changed() || d.saving() { live.drawer.drafts.insert(id, move d) }
+    else { let _ = live.drawer.drafts.remove(id) }
+}
+
+/// Every draft there is, the one in front of him first.
+priv fn all_drafts(live: Live) -> Vec<playcaddy.renderer.DraftView> {
+    let d = live.state.chrome.drawer.draft
+    let out: Vec<playcaddy.renderer.DraftView> = []
+    if d.form.game_id != 0 { out.push(d.clone()) }
+    for other in live.drawer.drafts.values_view() { if other.form.game_id != d.form.game_id { out.push(other.clone()) } }
+    out
 }
 
 /// Every game with changes he has not saved, except the one in front of him.
 priv fn draft_waiting(live: Live) -> Vec<(i64, str)> {
-    let out: Vec<(i64, str)> = []
-    let d = live.state.chrome.drawer.draft
-    if live.state.chrome.drawer.tab != 1 && d.form.game_id != 0 && d.changed() { out.push((d.form.game_id, d.form.name.clone())) }
-    for other in live.drawer.drafts.values_view() {
-        if other.form.game_id != d.form.game_id { out.push((other.form.game_id, other.form.name.clone())) }
-    }
-    out
+    let front = live.state.chrome.drawer.draft.form.game_id
+    [(d.form.game_id, d.form.name.clone()) for d in all_drafts(live) if d.changed() && (live.state.chrome.drawer.tab != 1 || d.form.game_id != front)]
 }
 
 priv fn draft_loaded(mut live: Live, id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList>) {
     if live.drawer.loading == .Some(id) { live.drawer.loading = .None }
     if !terms.is_empty() { live.drawer.terms = terms.clone() }
-    let d = live.state.chrome.drawer.draft
-    if live.desktop.focused_game() != .Some(id) || (d.form.game_id == id && d.changed()) { return }
-    if form is .Some(read) {
-        live.state.chrome.drawer.draft.form = read.clone()
-        live.state.chrome.drawer.draft.saved = read.clone()
-        if live.drawer.seek is .Some(role) {
-            live.drawer.seek = .None
-            draft_seek(mut live, role)
-        }
-    } else { drawer_note(mut live, "No se pudieron leer los datos del juego.", true) }
+    let .Some(read) = form else {
+        if live.desktop.focused_game() != .Some(id) { return }
+        live.drawer.unread = .Some(id)
+        return drawer_note(mut live, "No se pudieron leer los datos del juego. Cierra el editor y vuelve a abrirlo para probar otra vez.", true)
+    }
+    if draft_of(live, id) is .Some(kept) {
+        let d = kept.clone()
+        d.follow(read)
+        return draft_put(mut live, move d)
+    }
+    if live.desktop.focused_game() != .Some(id) { return }
+    live.state.chrome.drawer.draft.form = read.clone()
+    live.state.chrome.drawer.draft.saved = read.clone()
+    if live.drawer.seek is .Some(role) {
+        live.drawer.seek = .None
+        draft_seek(mut live, role)
+    }
+}
+
+/// Closes when every save on its way has been answered. Changes nobody has saved stop it once.
+priv fn leave_when_ready(mut live: Live, now: u64) {
+    if !live.drawer.leaving { return }
+    let drafts = all_drafts(live)
+    if drafts.find_index({ d => d.saving() }).is_some() { return }
+    live.drawer.leaving = false
+    let left = [d.form.clone() for d in drafts if d.changed()]
+    if left.find_index({ f => !live.drawer.warned.contains(f.game_id) }).is_none() {
+        live.quit = true
+        return
+    }
+    live.drawer.warned = [f.game_id for f in left]
+    let more = match left.len() { 1 => "", 2 => " y de otro juego", n => " y de otros ${n - 1} juegos" }
+    // The console menu had already put itself away.
+    if fullscreen(live) { live.full.enter_fullscreen(now) }
+    drawer_note(mut live, "Los cambios de ${left[0].name}$more siguen sin guardar. Si cierras otra vez, se pierden.", true)
+}
+
+priv fn want_quit(mut live: Live, now: u64) {
+    if live.offscreen {
+        live.quit = true
+        return
+    }
+    live.drawer.leaving = true
+    leave_when_ready(mut live, now)
 }
 
 /// Brings a game in front of him even when the current search or scope hides it.
@@ -76,6 +120,8 @@ priv fn draft_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
     }
     let id = live.state.chrome.drawer.draft.form.game_id
     if id == 0 { return }
+    // Something new to lose, so closing asks again.
+    if !(msg is .Page(_) | .Save) { live.drawer.warned = [] }
     match msg {
         .Page(i) if i < 7 => {
             live.state.chrome.drawer.draft.page = i
@@ -112,8 +158,10 @@ priv fn draft_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
         .PictureBack(slot) if slot < 3 => draft_picture(mut live, id, slot, ""),
         .Save => draft_save(mut live),
         .Discard => {
-            let saved = live.state.chrome.drawer.draft.saved.clone()
-            live.state.chrome.drawer.draft = playcaddy.renderer.DraftView { form: saved.clone(), saved, page: live.state.chrome.drawer.draft.page }
+            // What has already been sent cannot be called back; only what came after it goes.
+            let d = live.state.chrome.drawer.draft.clone()
+            let form = if d.sent is .Some(s) { s.form.clone() } else { d.saved.clone() }
+            live.state.chrome.drawer.draft = playcaddy.renderer.DraftView { form, saved: d.saved.clone(), sent: d.sent.clone(), page: d.page }
         },
         _ => {},
     }
@@ -214,8 +262,9 @@ priv fn draft_area(mut live: Live, field: playcaddy.renderer.DraftField, edit: p
 }
 
 priv fn draft_save(mut live: Live) {
+    live.state.chrome.drawer.draft.form.tidy()
     let d = live.state.chrome.drawer.draft.clone()
-    if d.saving || !d.changed() { return }
+    if d.saving() || !d.changed() { return }
     if d.form.problem() is .Some(problem) {
         live.state.chrome.drawer.draft.page = playcaddy.renderer.problem_page(problem)
         return
@@ -230,31 +279,37 @@ priv fn draft_save(mut live: Live) {
         }
         pictures.push((playcaddy.renderer.PICTURE_ROLES[slot].clone(), d.pictures[slot].path.clone()))
     }
-    live.state.chrome.drawer.draft.saving = true
+    live.state.chrome.drawer.draft.sent = .Some(playcaddy.renderer.SentDraft { form: d.form.clone(), pictures: [p.path.clone() for p in d.pictures] })
     live.state.chrome.drawer.draft.failed = false
     drawer_ask(mut live, .Save { before: d.saved.clone(), after: d.form.clone(), pictures, quiet: false })
 }
 
-priv fn draft_saved(mut live: Live, sent: playcaddy.model.GameForm, now: playcaddy.model.GameForm, placed: Vec<(str, str)>, terms: Vec<playcaddy.model.TermList>, quiet: bool) {
+priv fn draft_saved(mut live: Live, now: playcaddy.model.GameForm, placed: Vec<(str, str)>, terms: Vec<playcaddy.model.TermList>, quiet: bool) {
     let id = now.game_id
     live.drawer.terms = terms.clone()
     if live.drawer.menu.game == id { live.drawer.menu.form = now.clone() }
     if live.state.nav.selected_id == .Some(id) { live.requested = .None }
-    let d = live.state.chrome.drawer.draft.clone()
-    if d.form.game_id == id {
-        // What he typed while it was being saved is still a change.
-        if d.form == sent || !d.changed() { live.state.chrome.drawer.draft.form = now.clone() }
-        live.state.chrome.drawer.draft.saved = now.clone()
-        live.state.chrome.drawer.draft.saving = false
-        live.state.chrome.drawer.draft.failed = false
-        for slot in 0u64..3 {
-            for done in placed {
-                if done.0 == playcaddy.renderer.PICTURE_ROLES[slot] { live.state.chrome.drawer.draft.pictures[slot] = playcaddy.renderer.NewPictureView {} }
-            }
-        }
+    if draft_of(live, id) is .Some(kept) {
+        let d = kept.clone()
+        if quiet { d.follow(now) } else { d.arrived(now) }
+        draft_put(mut live, move d)
     }
     if !quiet { drawer_note(mut live, "Guardado.", false) }
     for done in placed { picture_changed(mut live, id, done.0, done.1) }
+}
+
+priv fn draft_refused(mut live: Live, id: i64, text: str, quiet: bool) {
+    // The menu showed the change already: back to what is stored.
+    if quiet && live.drawer.menu.game == id { drawer_ask(mut live, .Facts(id)) }
+    let whose = ""
+    if !quiet && draft_of(live, id) is .Some(kept) {
+        let d = kept.clone()
+        d.sent = .None
+        d.failed = true
+        if live.state.chrome.drawer.draft.form.game_id != id { whose = "${d.form.name}: " }
+        draft_put(mut live, move d)
+    }
+    drawer_note(mut live, "$whose$text", true)
 }
 
 /// Every copy of the old picture goes, in memory and on the graphics card.
