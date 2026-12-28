@@ -45,8 +45,13 @@ extern uint32_t blood_win_set_titlebar(void *hwnd, float height, uint32_t flags,
 uint32_t pc_gui_route_f11(uint64_t host)
 {
     const uint32_t no_f11 = 0x4u; // BLOOD_WIN_TITLEBAR_NO_F11
-    const float actions[] = {88.0f, 0.0f, 16384.0f, 36.0f};
-    return blood_win_set_titlebar(blood_win_hwnd_for_host(host), 36.0f, no_f11, actions, 1);
+    // Exclude the full-height left rail (0..56) and right toolbar controls (144..)
+    // from HTCAPTION so the brand gap (56..144) stays draggable while rail buttons click.
+    const float actions[] = {
+        0.0f, 0.0f, 56.0f, 36.0f,
+        144.0f, 0.0f, 16384.0f, 36.0f,
+    };
+    return blood_win_set_titlebar(blood_win_hwnd_for_host(host), 36.0f, no_f11, actions, 2);
 }
 
 // Keep pkg/ui's own fullscreen flag in sync: it controls non-client hit tests,
