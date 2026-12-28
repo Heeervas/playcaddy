@@ -1,116 +1,250 @@
--- Append to src/main.lua and run as a single sandbox chunk.
-local request = '{"steam_app_id":42,"region":"es"}'
-local details = '{"slot":"details.details","steam_app_id":42}'
-local fixture = [[{"status_code":200,"body":{"success":true,"data":{"42":{"url":"https://gg.deals/game/sample/","prices":{"currentRetail":"14.99","currentKeyshops":11.5,"historicalRetail":"10.00","historicalKeyshops":"9.99","currency":"EUR"}},"77":null}}}]]
-local passed, cache, requests, writes, reply, reject = 0
-function host_call(method, raw)
-    local p = decode(raw)
-    if method == reject then error('denied') end
-    if method == 'auth.request' and p.provider == 'gg-deals' then return '{"handle":"ticket"}' end
-    if method == 'games.query' then return '{"games":[{"id":9,"steam_app_id":"42"}]}' end
-    if method == 'http.request' then
-        requests[#requests + 1] = p
-        return reply
-    end
-    if method == 'kv.set' then
-        writes[#writes + 1] = p
-        cache[p.key] = p.value
-        return '{"ok":true,"error":null}'
-    end
-    if method == 'kv.get' then return encode({value = cache[p.key]}) end
-    error(method)
+-- Tests: cat src/main.lua tests/test_gg_deals.lua | lua5.1 -
+-- ==== A stand-in for the app, with the shapes of docs/contracts/plugin-v1.md. The metadata plugins carry these
+-- ==== same lines. Every answer below is invented.
+
+local NOW_S = 1767225600 -- 1 January 2026
+local WRITES = { ['games.propose'] = true, ['media.import'] = true, ['kv.set'] = true, ['achievements.upsert'] = true,
+    ['media.transform'] = true, ['hltb.upsert'] = true, ['jobs.enqueue'] = true }
+local row, media, kv, web, keys, by_hand, asked, imported, written, said_line
+
+-- A game as `games.query` gives it, and what the app knows around it.
+local function library(game, pictures)
+    row, media, kv, web, keys, by_hand = game, pictures or {}, {}, {}, {}, {}
+    asked, imported, written, said_line = {}, {}, {}, nil
 end
 
-local function test(name, fn)
-    cache, requests, writes, reply, reject = {}, {}, {}, fixture, nil
-    fn()
-    passed = passed + 1
-    print('ok - ' .. name)
+-- The recorded answer to every address that starts so.
+local function on(start, body, status, extra)
+    web[#web + 1] = { start = start, body = body, status = status or 200, extra = extra }
 end
 
-test('lifecycle, offline slots and unknown action', function()
-    assert(decode(initialize('{}')).protocol == 1 and decode(shutdown('{}')).ok)
-    assert(library_sync('{}') == 'null' and ui_resolve(details) == 'null')
-    assert(decode(ui_resolve('{"slot":"game.context_actions"}')).payload.actions[1].id == 'gg-deals.refresh')
-    assert(decode(ui_resolve('{"slot":"settings.gg-deals"}')).component == 'metadata-rows')
-    assert(not decode(action_invoke('{"action":"unknown"}')).ok and #requests == 0)
-end)
+local function copy(value)
+    return json_decode(json_encode(value))
+end
 
-test('resolve from library, compare in cents and read back without a request', function()
-    reply = fixture:gsub('/game/sample/', '/es/game/portal-2/')
-    local result = decode(action_invoke('{"action":"gg-deals.refresh","game_id":9,"steam_app_id":null}'))
-    assert(result.cached == 1 and requests[1].auth_handle == 'ticket')
-    assert(requests[1].url == 'https://api.gg.deals/v1/prices/by-steam-app-id/?ids=42&region=es')
-    local rows = decode(ui_resolve(details)).payload.rows
-    assert(rows[1].value == '€14.99' and rows[2].value == '€11.50' and rows[3].value == '€9.99')
-    assert(rows[4].value == 'https://gg.deals/es/game/portal-2/')
-    local badge = decode(ui_resolve('{"slot":"game.badges","steam_app_id":42}'))
-    assert(badge.payload.badges[1].label == '€14.99 · Low €9.99' and #requests == 1)
-    assert(ui_resolve('{"slot":"game.badges","steam_app_id":42,"region":"us"}') == 'null')
-end)
-
-test('batch up to 100, correlate by ID, reject 101 and invalid input before HTTP', function()
-    reply = fixture:gsub('/game/sample/', '/dlc/test/')
-    local ids = {}
-    for i = 1, 100 do ids[i] = i end
-    local res = decode(job_run(encode({steam_app_ids = ids, region = 'eu'})))
-    assert(res.cached == 1 and res.skipped == 99 and #writes == 1)
-    assert(writes[1].value.url == 'https://gg.deals/dlc/test/')
-    assert(requests[1].url:find('ids=' .. table.concat(ids, ',') .. '&region=eu', 1, true))
-    ids[101] = 101
-    assert(not decode(job_run(encode({steam_app_ids = ids}))).ok)
-    assert(not decode(metadata_resolve('{"steam_app_id":"42&key=bad"}')).ok)
-    assert(not decode(metadata_resolve('{"steam_app_id":42,"region":"uk"}')).ok and #requests == 1)
-end)
-
-test('free price, absent fields and regional currency', function()
-    reply = [[{"status":200,"body":"{\"success\":true,\"data\":{\"42\":{\"prices\":{\"currentRetail\":null,\"currentKeyshops\":0}}}}"}]]
-    assert(decode(job_run('{"steam_app_id":"42","region":"us"}')).cached == 1)
-    local ui = decode(ui_resolve('{"slot":"game.badges","steam_app_id":42,"region":"us"}'))
-    assert(ui.payload.badges[1].label == '$0.00')
-end)
-
-test('hostile offer links cannot reach cache or UI', function()
-    for _, url in ipairs({'http://gg.deals/game/x/', 'https://gg.deals.evil.org/game/x/', 'https://gg.deals@evil.org/game/x/'}) do
-        reply = fixture:gsub('https://gg%.deals/game/sample/', url)
-        assert(decode(job_run(request)).ok and not writes[#writes].value.url)
+-- What the app does with a proposal in `metadata`: names are added, texts replaced, his own fields kept.
+local function apply(fields)
+    for name, value in pairs(fields) do
+        if by_hand[name] then
+            written.refused = name
+        elseif type(value) == 'table' then
+            local list, known = row[name] or json_array(), {}
+            for _, item in ipairs(list) do
+                known[type(item) == 'table' and item.url or item:lower()] = true
+            end
+            for _, item in ipairs(value) do
+                if not known[type(item) == 'table' and item.url or item:lower()] then
+                    list[#list + 1] = item
+                end
+            end
+            row[name] = list
+        else
+            row[name] = value
+        end
     end
-    cache[writes[1].key].url = 'https://gg.deals/game/../evil'
-    assert(#decode(ui_resolve(details)).payload.rows == 3)
+end
+
+local METHODS = {
+    ['games.query'] = function(p)
+        local found = copy(row)
+        for _, name in ipairs(p.fields or {}) do
+            if name == 'media' then
+                found = { id = row.id, media = json_array(copy(media)) }
+            end
+        end
+        return { games = json_array(p.game_id == row.id and { found } or {}), has_more = false, total = 1 }
+    end,
+    ['games.propose'] = function(p)
+        assert(p.game_id == row.id and type(p.metadata) == 'table', 'a proposal needs game_id and metadata')
+        apply(p.metadata)
+        return { ok = true, accepted = true, game_id = row.id }
+    end,
+    ['media.import'] = function(p)
+        assert(({ cover = 1, background = 1, logo = 1, icon = 1, trailer = 1 })[p.role], 'unknown role')
+        assert(tostring(p.url):find('^https://[%w%.%-]+/[^/]'), 'a picture needs its address')
+        imported[p.role] = p.url
+        media[#media + 1] = { id = #media + 1, role = p.role }
+        return { ok = true, accepted = true, imported = true, media_id = #media }
+    end,
+    ['achievements.upsert'] = function(p)
+        written.achievements = p
+        return { ok = true, accepted = true }
+    end,
+    ['kv.get'] = function(p)
+        return { value = kv[p.key] }
+    end,
+    ['kv.set'] = function(p)
+        kv[p.key] = p.value
+        return { ok = true, accepted = true, stored = true }
+    end,
+    ['jobs.progress'] = function(p)
+        said_line = p.status
+        return { ok = true, accepted = true }
+    end,
+    ['auth.request'] = function(p)
+        assert(p.interactive == false, 'nothing may open a window')
+        if keys[p.provider] then
+            return { ok = true, handle = 'handle-' .. p.provider }
+        end
+        return { ok = false, missing = true }
+    end,
+    ['http.request'] = function(p)
+        assert(p.url:find('^https://[%w%.%-]+/[%w%p]*$') and not p.url:find('[#\\]'), 'the app refuses this address: ' .. p.url)
+        assert(not p.url:find('key=', 1, true) and not p.headers, 'a plugin never sends a key itself')
+        assert((p.method or 'GET') == 'GET' or p.method == 'POST' and #p.body <= 8192, 'only GET or a short POST')
+        assert(p.timeout_ms <= 10000 and p.max_response_bytes <= 900000, 'over the app\'s limits')
+        asked[#asked + 1] = p
+        for _, reply in ipairs(web) do
+            if p.url:sub(1, #reply.start) == reply.start then
+                local out = { status_code = reply.status, body = reply.body }
+                for name, value in pairs(reply.extra or {}) do
+                    out[name] = value
+                end
+                return out
+            end
+        end
+        error('the server did not answer')
+    end,
+}
+
+function host_call(method, params)
+    assert(not params:find('[\r\n]'), 'one line')
+    local p = assert(json_decode(params))
+    assert(not WRITES[method] or type(p.idempotency_key) == 'string' and #p.idempotency_key <= 512, 'a write needs its key')
+    return json_encode((METHODS[method] or error('not supported: ' .. method))(p))
+end
+
+-- He presses an action on the game's page.
+local function press(action)
+    return json_decode(action_invoke(json_encode({
+        job_id = 7, request_id = 'r7', kind = 'action.invoke', now_s = NOW_S, generated_at = '2026-01-01T00:00:00Z',
+        action_id = action, game_id = row.id, game = copy(row),
+    })))
+end
+
+-- A job that the plugin queued: only its own kind and payload.
+local function queued(kind)
+    return json_decode(job_run(json_encode({
+        job_id = 8, request_id = 'r8', kind = kind, now_s = NOW_S, generated_at = '2026-01-01T00:00:00Z',
+        game_id = row.id, payload = { game_id = row.id },
+    })))
+end
+
+local function view(slot)
+    return json_decode(ui_resolve(json_encode({ slot = slot, now_s = NOW_S, game_id = row.id, game = copy(row) })))
+end
+
+local function same(got, wanted, what)
+    got = type(got) == 'table' and json_encode(got) or tostring(got)
+    wanted = type(wanted) == 'table' and json_encode(wanted) or tostring(wanted)
+    if got ~= wanted then
+        error((what or 'different') .. ': expected ' .. wanted .. ', got ' .. got, 2)
+    end
+end
+
+local function fails(result, sentence)
+    same(result.ok, false, 'it had to fail')
+    same(result.error, sentence)
+end
+
+local failures = {}
+local function test(name, body)
+    local ok, err = pcall(body)
+    if not ok then
+        failures[#failures + 1] = name .. ': ' .. tostring(err)
+    end
+end
+
+-- A provider that is busy is left alone until the time it asked for.
+local function test_pause(action, prepare, service)
+    test('waits when the provider asks for it', function()
+        prepare()
+        web = {}
+        on('https://', 'busy', 429, { retry_after_ms = 600000 })
+        fails(press(action), service .. ' ha pedido una pausa; prueba dentro de 10 minutos')
+        local before = #asked
+        fails(press(action), service .. ' ha pedido una pausa; prueba dentro de 10 minutos')
+        same(#asked, before, 'no request while it waits')
+    end)
+end
+
+local function test_silence(action, prepare, service)
+    test('says that there is no answer', function()
+        prepare()
+        web = {}
+        fails(press(action), 'no se ha podido hablar con ' .. service .. '; prueba más tarde')
+    end)
+end
+
+local function test_key(action, prepare, service)
+    test('asks for the key it needs', function()
+        prepare()
+        keys = {}
+        fails(press(action), 'falta la clave de ' .. service .. '; se pone en los ajustes de este complemento')
+        same(#asked, 0, 'no request without a key')
+    end)
+    test('says that the key was refused', function()
+        prepare()
+        web = {}
+        on('https://', '{}', 401)
+        fails(press(action), service .. ' no ha aceptado la clave que hay en los ajustes')
+    end)
+end
+
+local function finish_tests()
+    if #failures > 0 then
+        error(#failures .. ' failed\n' .. table.concat(failures, '\n'), 0)
+    end
+end
+
+-- ==== End of the shared lines
+
+local ACTION = 'gg-deals.refresh'
+local function answer_with(prices)
+    return '{"success":true,"data":{"990001":' .. prices .. '}}'
+end
+
+local function bought(prices)
+    library({ id = 7, name = 'Moonlit Harbor 2', sources = json_array({ { game_id = 7, plugin_id = 'steam-library', store_game_id = '990001' } }) })
+    keys['gg-deals'] = true
+    on('https://api.gg.deals/v1/prices/by-steam-app-id/?region=es&ids=990001', answer_with(prices or '{"title":"Moonlit Harbor 2",'
+        .. '"url":"https://gg.deals/game/moonlit-harbor-2/","prices":{"currentRetail":"1019.99","currentKeyshops":"7.05",'
+        .. '"historicalRetail":"0.00","historicalKeyshops":null,"currency":"EUR"}}'))
+end
+
+test('keeps the prices of the Steam game', function()
+    bought()
+    same(press(ACTION).message, 'GG.deals: cuesta 1.019,99 €')
+    same(asked[1].auth_handle, 'handle-gg-deals')
+    same(view('game.badges').payload.badges, json_array({ { label = '1.019,99 €' } }))
+    same(view('details.details').payload.rows, json_array({
+        { label = 'Precio en tiendas oficiales', value = '1.019,99 €' }, { label = 'El más bajo en tiendas oficiales', value = 'Gratis' },
+        { label = 'Precio en tiendas de claves', value = '7,05 €' }, { label = 'Precios del', value = '1/1/2026' },
+    }))
 end)
 
-test('retry keys are compact, deterministic and content sensitive', function()
-    local offer = [[{"status":200,"body":{"success":true,"data":{"42":{"url":"https://gg.deals/game/sample/","prices":{"currentRetail":1}}}}}]]
-    reply = offer
-    job_run(request)
-    job_run(request)
-    reply = offer:gsub('Retail":1', 'Retail":2')
-    job_run(request)
-    reply = offer:gsub('/game/', '/pack/')
-    job_run(request)
-    local key = writes[1].idempotency_key
-    assert(#key == 16 and key == writes[2].idempotency_key and key ~= writes[3].idempotency_key)
-    assert(writes[1].value.url == 'https://gg.deals/game/sample/')
-    assert(writes[4].value.url == 'https://gg.deals/pack/sample/' and key ~= writes[4].idempotency_key)
+test('a game without prices', function()
+    bought('null')
+    fails(press(ACTION), 'GG.deals no sigue el precio de este juego')
+    bought('{"prices":{"currentRetail":null,"currentKeyshops":null,"historicalRetail":null,"historicalKeyshops":null,"currency":"EUR"}}')
+    fails(press(ACTION), 'GG.deals no tiene ahora ningún precio de este juego')
+    same(view('game.badges'), nil)
 end)
 
-test('auth, quota, service and cache failures are not successful refreshes', function()
-    reject = 'auth.request'
-    assert(decode(job_run(request)).error == 'auth_required' and #requests == 0)
-    reject, reply = nil, '{"status_code":429}'
-    assert(decode(job_run(request)).error == 'rate_limited')
-    reply = '{"status_code":503}'
-    assert(decode(job_run(request)).status_code == 503 and #requests == 2 and #writes == 0)
-    reject, reply = 'kv.set', fixture
-    assert(decode(job_run(request)).error == 'cache_failed')
+test('a game of another store', function()
+    bought()
+    row.sources[1].plugin_id = 'xbox-library'
+    same(view('game.context_actions'), nil)
+    fails(press(ACTION), 'este juego no es de tu biblioteca de Steam')
 end)
 
-test('duplicate, malformed or negative prices preserve last good data', function()
-    assert(decode(job_run(request)).ok)
-    reply = fixture:gsub('"currentRetail":', '"currentRetail":null,"currentRetail":')
-    assert(not decode(job_run(request)).ok)
-    reply = fixture:gsub('14%.99', '-1')
-    assert(not decode(job_run(request)).ok and #writes == 1)
+test('what he sees', function()
+    bought()
+    same(view('game.context_actions').payload.actions[1].label, 'Mirar cuánto cuesta en GG.deals')
+    same(view('settings.gg-deals').payload.rows[1].value, 'Todavía ninguna')
 end)
 
-return passed
+test_key(ACTION, bought, 'GG.deals')
+test_pause(ACTION, bought, 'GG.deals')
+test_silence(ACTION, bought, 'GG.deals')
+finish_tests()

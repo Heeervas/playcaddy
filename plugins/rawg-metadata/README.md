@@ -1,54 +1,24 @@
-# RAWG Metadata
+# RAWG metadata
 
-PlayCaddy Protocol v1 Lua provider. Data supplied by [RAWG](https://rawg.io/).
-Use **Refresh RAWG metadata** from a game or send `metadata.resolve` or
-`job.run`:
+`rawg-metadata.refresh` completes a game from RAWG (https://rawg.io): description, date, both scores, genres, studio, publisher,
+link and background.
 
-```json
-{"game_id":7,"title":"Example"}
-```
+The app adds his key (of RAWG) to each request; the plugin only has a word that stands for it.
 
-`action.invoke` adds `"action":"rawg-metadata.refresh"`. A nested `game` with
-`id` and `name` works too. An omitted title is queried by local ID.
+## Which game it is
+The page in its only RAWG link, also when the page has moved. Otherwise it searches the title: only the same title counts (without case, accents, spaces and signs), of the same
+platform and at most a year apart when both sides say them. If more than one is left, it says so and changes nothing.
+A link that leads to a game with another title changes nothing either.
 
-## Broker and matching
+## What it changes
+Texts, the date and the critics' score follow the provider when he presses the button. Lists (genres, studio, publisher,
+features, series) and pictures only fill what the game does not have, because every provider has its own words and he chose
+his pictures. The app keeps whatever he wrote by hand. A date is never replaced by a less precise one.
 
-`auth.request` uses `provider:"rawg-metadata"` and `interactive:false`. With a
-`{handle}` result the broker must inject `key` on GETs using `auth_handle`.
-If it instead supplies `{api_key}`, the plugin percent-encodes it only on the
-fixed API origin. Redact query strings in the broker. Never put keys in KV or
-plugin settings.
+## Limits
+One request, two when it has to search. After an answer 429 it asks nothing until the time that the provider gave, or for a minute.
 
-GET `https://api.rawg.io/api/games` with a precise search and up to three
-rows. Require a unique exact title (ASCII case-insensitive). When descriptions
-are absent, fetch `/api/games/{id}` and check its ID before any proposals.
-Prefer `description_raw` to stripped markup. Preserve fractional RAWG scores,
-Metacritic, genres, tags, platforms and release date. Only HTTPS background
-images and screenshots on `media.rawg.io` are eligible. The background and
-synthetic screenshot ID -1 are excluded from the screenshot list.
-
-After acknowledged proposals, `kv.set` saves only `{title,rawg_id}` under
-`rawg:<game_id>`. `mapping_failed` means proposals succeeded but the local
-mapping was not confirmed. No automatic retries.
-
-## Protocol and offline verification
-
-`library.sync` is an explicit skipped success. `ui.resolve` supports only
-`game.context_actions` and `settings.rawg-metadata`. HTTP replies need
-`status_code` (or `status`) and `body` (compact JSON text or object or byte vector).
-Non-200 responses, including 429 and 5xx, return `ok:false` with the status.
-Use small responses: the local JSON reader caps inputs at 64 KiB and depth 16;
-the host's 500,000-step / 16 MiB limits can bind earlier, especially for byte
-vectors. The host owns transport, deadlines, credentials and redaction.
-
-`games.propose` sends `game_id`, `provider`, `external_id` and nonempty
-`fields`; `media.import` sends the same identity plus `kind` and `url` (up to
-12 distinct pairs). Writes require `ok:true`. Keys include the operation, canonical
-payload length and two 32-bit hashes, not the payload itself. Identical retries
-reuse the key; a later failure does not roll back earlier acknowledged proposals.
-
-For each `tests/test_*.lua`, concatenate `src/main.lua` and that file in a
-separate Blood `pkg/lua` evaluation (500,000 steps, 16 MiB). The HTTP and
-write tests exercise 8 KiB inputs. Tests use synthetic broker replies,
-not live provider sessions. Core authorization checks permissions, not the
-availability of the host adapters described above. [MIT](LICENSE).
+## Tests
+`tests/` has a stand-in for the app with the shapes of `docs/contracts/plugin-v1.md` and invented answers:
+`cat src/main.lua tests/test_rawg_metadata.lua | lua5.1 -`. The shared lines at the top of `src/main.lua` and of the tests are the same in
+the other metadata plugins, since a plugin may not read another's files. Change them in all of them.

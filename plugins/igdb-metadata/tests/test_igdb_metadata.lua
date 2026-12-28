@@ -1,137 +1,262 @@
-local request = '{"game_id":7,"igdb_id":42}'
-local small = '{"status":200,"body":[{"id":42,"name":"Portal 2"}]}'
--- Concatenate with src/main.lua. The fixture broker handles JSON strings only.
-local cases = {}
-local calls, replies, cache, denied, auth_reply, settings
-local function test(name, fn)
-    cases[#cases + 1] = {name = name, run = fn}
+-- Tests: cat src/main.lua tests/test_igdb_metadata.lua | lua5.1 -
+-- ==== A stand-in for the app, with the shapes of docs/contracts/plugin-v1.md. The metadata plugins carry these
+-- ==== same lines. Every answer below is invented.
+
+local NOW_S = 1767225600 -- 1 January 2026
+local WRITES = { ['games.propose'] = true, ['media.import'] = true, ['kv.set'] = true, ['achievements.upsert'] = true,
+    ['media.transform'] = true, ['hltb.upsert'] = true, ['jobs.enqueue'] = true }
+local row, media, kv, web, keys, by_hand, asked, imported, written, said_line
+
+-- A game as `games.query` gives it, and what the app knows around it.
+local function library(game, pictures)
+    row, media, kv, web, keys, by_hand = game, pictures or {}, {}, {}, {}, {}
+    asked, imported, written, said_line = {}, {}, {}, nil
 end
 
--- Blood gives each invocation its own instruction budget.
-function run_case(i)
-    calls, replies, cache, denied, settings = {}, {}, nil, nil, nil
-    auth_reply = '{"client_id":"example","access_token":"synthetic"}'
-    cases[i].run()
-    print('ok - ' .. cases[i].name)
+-- The recorded answer to every address that starts so.
+local function on(start, body, status, extra)
+    web[#web + 1] = { start = start, body = body, status = status or 200, extra = extra }
 end
 
-function host_call(method, raw)
-    calls[method] = calls[method] or {}
-    local list = calls[method]
-    list[#list + 1] = raw
-    if denied == method then error('denied') end
-    if method == 'http.request' then return replies[#list] end
-    if method == 'games.query' then return '{"games":[{"id":9,"name":"Other"},{"id":7,"name":"Portal 2"}]}' end
-    if method == 'auth.request' then return auth_reply end
-    if method == 'kv.set' then cache = decode(raw).value end
-    if method == 'kv.get' then return encode({value = settings or cache}) end
-    return '{"ok":true,"error":null}'
+local function copy(value)
+    return json_decode(json_encode(value))
 end
 
-local function call(method, index) return decode(calls[method][index or 1]) end
-local function rejected(reason, input)
-    local result = decode(metadata_resolve(input or request))
-    assert(result.ok == false and result.error == reason, result.error or 'unexpected success')
-    assert(not calls['games.propose'] and not calls['media.import'] and not calls['kv.set'])
-end
-
-test('protocol lifecycle, passive UI and unknown actions', function()
-    assert(decode(initialize('{}')).protocol == 1 and decode(shutdown('{}')).ok)
-    local sync = decode(library_sync('{}'))
-    assert(sync.ok and sync.skipped)
-    local item = decode(ui_resolve('{"slot":"game.context_actions"}')).payload.actions[1]
-    assert(item.id == 'igdb-metadata.refresh' and item.label == 'Refresh IGDB metadata')
-    assert(decode(ui_resolve('{"slot":"settings.igdb-metadata"}')).component == 'metadata-rows')
-    assert(ui_resolve('{"slot":"other"}') == 'null')
-    assert(not decode(action_invoke('{"action":"unknown"}')).ok and not next(calls))
-end)
-
-test('reject mismatched library identity and unsafe provider IDs before network access', function()
-    rejected('invalid_game', '{"game_id":7,"game":{"id":2}}')
-    rejected('invalid_id', '{"game_id":7,"igdb_id":"1;limit 500"}')
-    assert(not next(calls))
-end)
-
-test('report rate limits and outages without retries or writes', function()
-    replies = {'{"status_code":429,"error":"slow"}', '{"status":503,"body":null}'}
-    rejected('rate_limited')
-    rejected('server_error')
-    assert(#calls['http.request'] == 2 and call('jobs.progress', 4).status == 'server_error')
-end)
-
-test('reject duplicate object keys even after null and Unicode escapes', function()
-    assert(not pcall(decode, [[{"id":null,"\u0069d":42}]]))
-    replies = {[[{"status":200,"body":"{\"id\":null,\"\\u0069d\":42}"}]]}
-    rejected('invalid_response')
-end)
-
-test('denied proposals cannot populate caches or import artwork', function()
-    denied, replies = 'games.propose', {small}
-    assert(decode(metadata_resolve(request)).error == 'proposal_failed')
-    assert(not calls['kv.set'] and not calls['media.import'])
-end)
-
-test('same write replays the same key; changed metadata produces a different key', function()
-    replies = {small, small, (small:gsub('Portal 2', 'Portal 3'))}
-    for i = 1, 3 do assert(decode(metadata_resolve(request)).ok) end
-    local first = call('games.propose').idempotency_key
-    local hex = first:match('^igdb%-metadata:games%.propose:%d+:(%x+)$')
-    assert(hex and #hex == 16)
-    assert(first == call('games.propose', 2).idempotency_key)
-    assert(first ~= call('games.propose', 3).idempotency_key and first ~= call('kv.set').idempotency_key)
-end)
-
-test('client credentials, ID lookup, fractional scores, company roles and image IDs', function()
-    replies = {[[{"status":200,"body":[{"id":42,"name":"Portal 2","summary":"Short","storyline":"Story","aggregated_rating":91.25,"total_rating":92.5,"first_release_date":1234567890,"genres":[{"name":"Puzzle"}],"themes":[{"name":"Sci-fi"}],"platforms":[{"name":"PC"}],"involved_companies":[{"developer":true,"company":{"name":"Dev"}},{"publisher":true,"company":{"name":"Pub"}}],"cover":{"image_id":"co1"},"artworks":[{"image_id":"ar2"}],"screenshots":[null,{"image_id":"sc3"},{"image_id":"../x"},{"url":"https://evil.com/x"}]}]}]]}
-    local result = decode(job_run(request))
-    assert(result.cached and result.imported == 3)
-    local auth = call('auth.request')
-    assert(auth.provider == 'twitch' and auth.grant_type == 'client_credentials' and auth.interactive == false)
-    local post = call('http.request')
-    assert(post.url == 'https://api.igdb.com/v4/games' and post.method == 'POST')
-    assert(post.headers['Client-ID'] == 'example' and post.headers.Authorization == 'Bearer synthetic')
-    assert(post.body:find('where id = 42;', 1, true))
-    local data = call('games.propose').metadata
-    assert(data.summary == 'Short' and data.storyline == 'Story' and data.first_release_date == 1234567890)
-    assert(data.aggregated_rating == 91.25 and data.total_rating == 92.5)
-    assert(data.developers[1] == 'Dev' and data.publishers[1] == 'Pub')
-    assert(data.genres[1] == 'Puzzle' and data.platforms[1] == 'PC' and data.themes[1] == 'Sci-fi')
-    assert(call('media.import').url == 'https://images.igdb.com/igdb/image/upload/t_cover_big/co1.jpg')
-    assert(call('media.import', 2).url:find('/t_1080p/ar2.jpg', 1, true) and call('media.import', 3).kind == 'screenshot')
-    for _, method in ipairs({'kv.set', 'games.propose', 'jobs.progress', 'media.import'}) do
-        for _, raw in ipairs(calls[method]) do assert(not raw:find('synthetic')) end
+-- What the app does with a proposal in `metadata`: names are added, texts replaced, his own fields kept.
+local function apply(fields)
+    for name, value in pairs(fields) do
+        if by_hand[name] then
+            written.refused = name
+        elseif type(value) == 'table' then
+            local list, known = row[name] or json_array(), {}
+            for _, item in ipairs(list) do
+                known[type(item) == 'table' and item.url or item:lower()] = true
+            end
+            for _, item in ipairs(value) do
+                if not known[type(item) == 'table' and item.url or item:lower()] then
+                    list[#list + 1] = item
+                end
+            end
+            row[name] = list
+        else
+            row[name] = value
+        end
     end
-end)
-
-test('user token mode escapes quotes and backslashes and removes query controls', function()
-    settings = {grant_type = 'user_token', client_id = 'client1'}
-    auth_reply = '{"token":"synthetic"}'
-    replies = {[[{"status":200,"body":[{"id":42,"name":"A B C"}]}]]}
-    local result = decode(action_invoke([[{"game_id":7,"action":"igdb-metadata.refresh","title":"A\";B\\\nC"}]]))
-    assert(result.ok and call('auth.request').grant_type == 'user_token')
-    local post = call('http.request')
-    assert(post.headers['Client-ID'] == 'client1')
-    assert(post.body:find([[search "A\";B\\ C"; limit 5;]], 1, true))
-end)
-
-test('missing or unsafe credentials never enter an HTTP header', function()
-    denied = 'auth.request'
-    rejected('auth_required')
-    denied = nil
-    auth_reply = [[{"access_token":"bad\r\nInjected: value","client_id":"example"}]]
-    rejected('auth_required')
-    assert(not calls['http.request'])
-end)
-
-test('null title falls back to library, ambiguous or different IDs never win', function()
-    replies = {[[{"status":200,"body":[{"id":1,"name":"Portal 2"},{"id":42,"name":"Portal 2"}]}]], small}
-    rejected('no_match', '{"game_id":7,"title":null}')
-    assert(call('games.query').game_id == 7)
-    rejected('no_match', '{"game_id":7,"igdb_id":1}')
-end)
-
-if not sandbox_runner then
-    for i = 1, #cases do run_case(i) end
-    print('igdb-metadata: ' .. #cases .. ' passed')
 end
-return #cases
+
+local METHODS = {
+    ['games.query'] = function(p)
+        local found = copy(row)
+        for _, name in ipairs(p.fields or {}) do
+            if name == 'media' then
+                found = { id = row.id, media = json_array(copy(media)) }
+            end
+        end
+        return { games = json_array(p.game_id == row.id and { found } or {}), has_more = false, total = 1 }
+    end,
+    ['games.propose'] = function(p)
+        assert(p.game_id == row.id and type(p.metadata) == 'table', 'a proposal needs game_id and metadata')
+        apply(p.metadata)
+        return { ok = true, accepted = true, game_id = row.id }
+    end,
+    ['media.import'] = function(p)
+        assert(({ cover = 1, background = 1, logo = 1, icon = 1, trailer = 1 })[p.role], 'unknown role')
+        assert(tostring(p.url):find('^https://[%w%.%-]+/[^/]'), 'a picture needs its address')
+        imported[p.role] = p.url
+        media[#media + 1] = { id = #media + 1, role = p.role }
+        return { ok = true, accepted = true, imported = true, media_id = #media }
+    end,
+    ['achievements.upsert'] = function(p)
+        written.achievements = p
+        return { ok = true, accepted = true }
+    end,
+    ['kv.get'] = function(p)
+        return { value = kv[p.key] }
+    end,
+    ['kv.set'] = function(p)
+        kv[p.key] = p.value
+        return { ok = true, accepted = true, stored = true }
+    end,
+    ['jobs.progress'] = function(p)
+        said_line = p.status
+        return { ok = true, accepted = true }
+    end,
+    ['auth.request'] = function(p)
+        assert(p.interactive == false, 'nothing may open a window')
+        if keys[p.provider] then
+            return { ok = true, handle = 'handle-' .. p.provider }
+        end
+        return { ok = false, missing = true }
+    end,
+    ['http.request'] = function(p)
+        assert(p.url:find('^https://[%w%.%-]+/[%w%p]*$') and not p.url:find('[#\\]'), 'the app refuses this address: ' .. p.url)
+        assert(not p.url:find('key=', 1, true) and not p.headers, 'a plugin never sends a key itself')
+        assert((p.method or 'GET') == 'GET' or p.method == 'POST' and #p.body <= 8192, 'only GET or a short POST')
+        assert(p.timeout_ms <= 10000 and p.max_response_bytes <= 900000, 'over the app\'s limits')
+        asked[#asked + 1] = p
+        for _, reply in ipairs(web) do
+            if p.url:sub(1, #reply.start) == reply.start then
+                local out = { status_code = reply.status, body = reply.body }
+                for name, value in pairs(reply.extra or {}) do
+                    out[name] = value
+                end
+                return out
+            end
+        end
+        error('the server did not answer')
+    end,
+}
+
+function host_call(method, params)
+    assert(not params:find('[\r\n]'), 'one line')
+    local p = assert(json_decode(params))
+    assert(not WRITES[method] or type(p.idempotency_key) == 'string' and #p.idempotency_key <= 512, 'a write needs its key')
+    return json_encode((METHODS[method] or error('not supported: ' .. method))(p))
+end
+
+-- He presses an action on the game's page.
+local function press(action)
+    return json_decode(action_invoke(json_encode({
+        job_id = 7, request_id = 'r7', kind = 'action.invoke', now_s = NOW_S, generated_at = '2026-01-01T00:00:00Z',
+        action_id = action, game_id = row.id, game = copy(row),
+    })))
+end
+
+-- A job that the plugin queued: only its own kind and payload.
+local function queued(kind)
+    return json_decode(job_run(json_encode({
+        job_id = 8, request_id = 'r8', kind = kind, now_s = NOW_S, generated_at = '2026-01-01T00:00:00Z',
+        game_id = row.id, payload = { game_id = row.id },
+    })))
+end
+
+local function view(slot)
+    return json_decode(ui_resolve(json_encode({ slot = slot, now_s = NOW_S, game_id = row.id, game = copy(row) })))
+end
+
+local function same(got, wanted, what)
+    got = type(got) == 'table' and json_encode(got) or tostring(got)
+    wanted = type(wanted) == 'table' and json_encode(wanted) or tostring(wanted)
+    if got ~= wanted then
+        error((what or 'different') .. ': expected ' .. wanted .. ', got ' .. got, 2)
+    end
+end
+
+local function fails(result, sentence)
+    same(result.ok, false, 'it had to fail')
+    same(result.error, sentence)
+end
+
+local failures = {}
+local function test(name, body)
+    local ok, err = pcall(body)
+    if not ok then
+        failures[#failures + 1] = name .. ': ' .. tostring(err)
+    end
+end
+
+-- A provider that is busy is left alone until the time it asked for.
+local function test_pause(action, prepare, service)
+    test('waits when the provider asks for it', function()
+        prepare()
+        web = {}
+        on('https://', 'busy', 429, { retry_after_ms = 600000 })
+        fails(press(action), service .. ' ha pedido una pausa; prueba dentro de 10 minutos')
+        local before = #asked
+        fails(press(action), service .. ' ha pedido una pausa; prueba dentro de 10 minutos')
+        same(#asked, before, 'no request while it waits')
+    end)
+end
+
+local function test_silence(action, prepare, service)
+    test('says that there is no answer', function()
+        prepare()
+        web = {}
+        fails(press(action), 'no se ha podido hablar con ' .. service .. '; prueba más tarde')
+    end)
+end
+
+local function test_key(action, prepare, service)
+    test('asks for the key it needs', function()
+        prepare()
+        keys = {}
+        fails(press(action), 'falta la clave de ' .. service .. '; se pone en los ajustes de este complemento')
+        same(#asked, 0, 'no request without a key')
+    end)
+    test('says that the key was refused', function()
+        prepare()
+        web = {}
+        on('https://', '{}', 401)
+        fails(press(action), service .. ' no ha aceptado la clave que hay en los ajustes')
+    end)
+end
+
+local function finish_tests()
+    if #failures > 0 then
+        error(#failures .. ' failed\n' .. table.concat(failures, '\n'), 0)
+    end
+end
+
+-- ==== End of the shared lines
+
+local ACTION = 'igdb-metadata.refresh'
+local function record(name, year, platform)
+    return '{"id":1,"name":"' .. name .. '","url":"https://www.igdb.com/games/moonlit-harbor-2","summary":"Two harbors.",'
+        .. '"first_release_date":' .. (year == 2021 and 1617840000 or 915235200) .. ',"aggregated_rating":87.6,"total_rating":80.2,'
+        .. '"cover":{"id":5,"image_id":"co1abc"},"artworks":[{"id":6,"image_id":"ar2def"}],"genres":[{"id":8,"name":"Adventure"}],'
+        .. '"franchises":[{"id":9,"name":"Moonlit Harbor"}],"platforms":[{"id":6,"name":"' .. platform .. '"}],"release_dates":[{"id":3,"y":' .. year .. '}],'
+        .. '"involved_companies":[{"id":1,"company":{"id":2,"name":"Studio Faro"},"developer":true,"publisher":false},'
+        .. '{"id":2,"company":{"id":3,"name":"Casa Faro"},"developer":false,"publisher":true}]}'
+end
+
+local function linked_game()
+    library({ id = 7, name = 'Moonlit Harbor 2', links = json_array({ { name = 'IGDB', url = 'https://www.igdb.com/games/moonlit-harbor-2' } }) })
+    keys.twitch = true
+    on('https://api.igdb.com/v4/games', '[' .. record('Moonlit Harbor 2', 2021, 'PC (Microsoft Windows)') .. ']')
+end
+
+test('fills the game its link names, with a key it never sees', function()
+    linked_game()
+    same(press(ACTION).ok, true)
+    same(asked[1].method, 'POST')
+    same(asked[1].auth_handle, 'handle-twitch')
+    same(asked[1].body:find('where slug = "moonlit-harbor-2";', 1, true) ~= nil, true)
+    same(row.description, 'Two harbors.')
+    same(row.release_date, '2021-04-08')
+    same(row.critic_score, 88)
+    same(row.community_score, 80)
+    same(row.developers, json_array({ 'Studio Faro' }))
+    same(row.publishers, json_array({ 'Casa Faro' }))
+    same(row.series, json_array({ 'Moonlit Harbor' }))
+    same(imported.cover, 'https://images.igdb.com/igdb/image/upload/t_cover_big_2x/co1abc.jpg')
+    same(imported.background, 'https://images.igdb.com/igdb/image/upload/t_1080p/ar2def.jpg')
+    same(press(ACTION).message, 'IGDB: no había nada nuevo para este juego')
+end)
+
+test('uses the platform and the year between games of one name', function()
+    library({ id = 7, name = 'Moonlit "Harbor" 2', platforms = json_array({ '1. PC (Windows)' }), release_date = '2021-04-08' })
+    keys.twitch = true
+    on('https://api.igdb.com/v4/games', '[' .. record('Moonlit Harbor 2', 1999, 'PC (Microsoft Windows)') .. ','
+        .. record('Moonlit Harbor 2', 2021, 'PC (Microsoft Windows)') .. ',' .. record('Moonlit Harbor 2', 2021, 'Nintendo Switch') .. ']')
+    same(press(ACTION).ok, true)
+    same(asked[1].body:find('search "Moonlit  Harbor  2";', 1, true) ~= nil, true)
+    same(row.release_date, '2021-04-08')
+end)
+
+test('nothing found', function()
+    linked_game()
+    row.links, web = nil, {}
+    on('https://api.igdb.com/', '[]')
+    fails(press(ACTION), 'IGDB no tiene ningún juego que se llame exactamente así')
+end)
+
+test('what he sees', function()
+    linked_game()
+    same(view('game.context_actions').payload.actions[1].label, 'Traer los datos de IGDB')
+    same(view('settings.igdb-metadata').payload.rows[1].value, 'Todavía ninguna')
+end)
+
+test_key(ACTION, linked_game, 'IGDB')
+test_pause(ACTION, linked_game, 'IGDB')
+test_silence(ACTION, linked_game, 'IGDB')
+finish_tests()
