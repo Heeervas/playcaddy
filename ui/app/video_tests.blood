@@ -88,3 +88,61 @@ test "the preview on the screen shows its frames, leaves at once with the game, 
         }
     }
 }
+
+/// Loses the graphics card the first time a video is opened, as when Windows changes its driver.
+priv layer LosesCard(count: view Mutex<(u64, u64, u64)>): playcaddy.winshim.PlatformHost needs { playcaddy.winshim.PlatformHost } {
+    fn video_context_create(allow_hardware: bool) -> playcaddy.winshim.VideoContextHandle fails { playcaddy.winshim.HostError } {
+        count.with { c => c.0 += 1 }
+        playcaddy.winshim.PlatformHost.video_context_create(allow_hardware)?
+    }
+    fn video_context_destroy(context: playcaddy.winshim.VideoContextHandle) fails { playcaddy.winshim.HostError } {
+        count.with { c => c.1 += 1 }
+        playcaddy.winshim.PlatformHost.video_context_destroy(context)?
+    }
+    fn video_open(context: playcaddy.winshim.VideoContextHandle, spec: playcaddy.winshim.VideoOpenSpec) -> playcaddy.winshim.OpenVideo fails { playcaddy.winshim.HostError } {
+        let time = count.with { c =>
+            c.2 += 1
+            c.2
+        }
+        if time == 1 { fail playcaddy.winshim.HostError { status: .DeviceLost } }
+        playcaddy.winshim.PlatformHost.video_open(context, spec)?
+    }
+    ..
+}
+
+@tag("gui_native")
+test "after the graphics card is lost everything is made again for the next video, and only then" {
+    provide { std.sys.Clock.Test } {
+        let jobs = std.sync.Channel.new<VideoJob>(8)
+        defer std.sync.Channel.release(move jobs)
+        let desk = Shared.new_mutex(VideoDesk { wanted: 1 })
+        defer Shared.release_mutex(move desk)
+        let count = Mutex.new((0u64, 0u64, 0u64))
+        defer { let _ = Mutex.into_inner(move count) }
+        for _ in 0..3 { assert jobs.try_send(VideoJob { ticket: 1, path: "C:/data/v.mp4", shape: 1.8 }).is_ok() }
+        jobs.close()
+        provide { playcaddy.winshim.PlatformHost.Mock(.Decodes { frame: .None, pixel_bytes: 0 }), LosesCard(count) } { serve_video(jobs, desk) }
+        // Made, lost and given back; made again, used for the other two, and given back at the end.
+        assert count.with({ c => c.0 == 2 && c.1 == 2 && c.2 == 3 })
+    }
+}
+
+test "a preview that plays draws nothing until its next frame, and one that stops arriving goes away" {
+    let live = shell_fixture()?
+    navigate(mut live, .Fullscreen, .Some(3), false, 10)
+    let start = 10_000 * MILLISECOND
+    for i in 0..200u64 { let _ = live.state.tick_animations(start + i * 7 * MILLISECOND, 0.1) }
+    let playing = start + 2000 * MILLISECOND
+    live.state.microtrailer = playcaddy.renderer.MicrotrailerSlot { active_game_id: .Some(3), has_frame: true, decoder_attached: true, last_frame_ns: playing,
+        frame_image: ui.ImageId { raw: 2 }, ..playcaddy.renderer.MicrotrailerSlot.new() }
+    live.state.frame.dirty = false
+    for ms in [0u64, 7, 33, 1499] {
+        let _ = live.state.tick_animations(playing + ms * MILLISECOND, 0.007)
+        assert !live.state.frame.should_present() && live.state.frame.wants_timer_wake()
+    }
+    let _ = live.state.tick_animations(playing + 1500 * MILLISECOND, 0.007)
+    assert live.state.frame.should_present() && !live.state.microtrailer.is_active_for(3)
+    live.state.frame.dirty = false
+    let _ = live.state.tick_animations(playing + 1507 * MILLISECOND, 0.007)
+    assert !live.state.frame.wants_timer_wake()
+}
