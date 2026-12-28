@@ -1,0 +1,120 @@
+namespace playcaddy.app
+
+test "refresh_pref codec keeps choices and rejects unknown providers" {
+    let p = default_refresh_prefs()
+    assert p.missing_only && p.fields.len() == 19
+    assert decode_refresh_prefs("not json") == p
+    p.missing_only = false
+    apply_preset_images_only(mut p)
+    apply_source_to_all(mut p, "gog-metadata")
+    assert decode_refresh_prefs(std.json.encode(p)) == p
+    let broken = p.clone()
+    broken.fields[0].sources.push("untrusted")
+    broken.fields[2].sources.push("gog-metadata")
+    assert decode_refresh_prefs(std.json.encode(broken)) == p
+}
+
+test "refresh_pref empty selection never expands and images use the strict guard" {
+    let p = default_refresh_prefs()
+    apply_preset_select_none(mut p)
+    assert !p.fields.any({ f => f.enabled })
+    assert requested(build_refresh_request(p, .AllLibrary)).fields.is_empty()
+    apply_preset_images_only(mut p)
+    let .ImagesOnly { scope: .Game(9), roles, mode: .MissingOnly, .. } = build_refresh_request(p, .Game(9)) else { fail NotFound {} }
+    assert roles == ["cover", "background", "logo", "icon", "trailer", "microtrailer"]
+    apply_preset_select_all(mut p)
+    p.missing_only = false
+    let .Metadata { fields, mode: .RefreshEligible, .. } = build_refresh_request(p, .AllLibrary) else { fail NotFound {} }
+    assert fields.len() == 20 && fields.contains("age_rating") && fields.contains("cover") && fields.contains("microtrailer")
+}
+
+test "refresh_pref trailer selection reaches steam-trailers with microtrailer" {
+    let p = default_refresh_prefs()
+    apply_preset_select_none(mut p)
+    let .Some(i) = p.fields.find_index({ f => f.field_key == "trailer" }) else { fail NotFound {} }
+    p.fields[i].enabled = true
+    let req = build_refresh_request(p, .Game(7))
+    let .ImagesOnly { roles, providers, priority, .. } = req else { fail NotFound {} }
+    assert roles == ["trailer", "microtrailer"] && providers == ["steam-trailers", "extra-metadata"]
+    let wanted = requested(req)
+    assert wanted.roles == ["trailer", "microtrailer"]
+    let visits = refresh_visits(priority, ["steam-trailers", "extra-metadata"], wanted)?
+    assert visits.len() == 2
+    assert visits[0].provider == "steam-trailers" && visits[0].roles.contains("microtrailer")
+    assert visits[1].provider == "extra-metadata" && visits[1].roles.contains("trailer") && visits[1].roles.contains("microtrailer")
+}
+
+test "refresh_pref global promotion is stable and conflicting priorities survive scheduling" {
+    let p = default_refresh_prefs()
+    apply_source_to_all(mut p, "igdb-metadata")
+    assert p.fields[0].sources[0] == "igdb-metadata" && p.fields[4].sources[0] == "steam-trailers"
+    let a = build_refresh_request(p, .AllLibrary)
+    move_field_source(mut p, "cover", 0, -1)
+    move_field_source(mut p, "cover", 99, 1)
+    assert refresh_key(a) == refresh_key(build_refresh_request(p, .AllLibrary))
+    move_field_source(mut p, "logo", 1, -1)
+    assert p.fields[2].sources[0] == "steamgriddb" && p.fields[0].sources[0] == "igdb-metadata"
+    let b = build_refresh_request(p, .AllLibrary)
+    assert refresh_key(a) != refresh_key(b)
+    let visits = refresh_visits(p.fields, ["igdb-metadata", "steamgriddb"], requested(b))?
+    assert [v.provider.clone() for v in visits if v.roles.contains("logo")] == ["steamgriddb", "igdb-metadata"]
+    assert [v.provider.clone() for v in visits if v.roles.contains("cover")] == ["igdb-metadata", "steamgriddb"]
+    move_field_source(mut p, "logo", 0, 1)
+    assert refresh_key(a) == refresh_key(build_refresh_request(p, .AllLibrary))
+}
+
+test "refresh_pref shared source chains run once and never expand the host projection" {
+    let p = default_refresh_prefs()
+    let req = build_refresh_request(p, .Game(7))
+    let .Metadata { providers, priority, .. } = req else { fail NotFound {} }
+    let visits = refresh_visits(priority, providers, requested(req))?
+    assert visits.len() == providers.len()
+    for field in priority {
+        let key = field.field_key
+        let actual = [v.provider.clone() for v in visits if v.fields.contains(key) || v.roles.contains(key)]
+        if refresh_supported(key) { assert actual == field.sources } else { assert actual.is_empty() }
+    }
+    let art = refresh_visits(priority, providers, RefreshProposal { roles: ["cover"] })?
+    assert art.len() == p.fields[0].sources.len()
+    for v in art { assert v.fields.is_empty() && v.roles == ["cover"] }
+}
+
+test "refresh_pref batches from before field priorities keep their original provider order" {
+    let status = RefreshBatchStatus { batch_id: "old", kind_label: "Metadatos", total: 1 }
+    let old = "{\"status\":${std.json.encode(status)},\"providers\":[\"steam-metadata\"],\"at\":0,\"job\":7,\"changed\":false,\"trouble\":false,\"first_job\":7}"
+    let cursor = std.json.decode<RefreshCursor>(old)?
+    assert cursor.job == 7 && cursor.visits.is_empty() && cursor.providers == ["steam-metadata"]
+}
+
+@tag("db_native")
+test "refresh defaults persist across SQLite connections and enqueue only the chosen fields" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = refresh_profile()?
+        let p = default_refresh_prefs()
+        apply_preset_select_none(mut p)
+        p.fields[7].enabled = true
+        p.missing_only = false
+        apply_source_to_all(mut p, "gog-metadata")
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert load_refresh_prefs(mut db) == default_refresh_prefs()
+            playcaddy.db.set_setting(mut db, REFRESH_DEFAULTS_KEY, "{}")?
+            assert load_refresh_prefs(mut db) == default_refresh_prefs()
+            save_refresh_prefs(mut db, p)?
+        }
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert load_refresh_prefs(mut db) == p
+        }
+        let req = build_refresh_request(p, .Game(7))
+        let first = app.enqueue_refresh_batch(req)?
+        assert !first.batch_id.is_empty() && app.enqueue_refresh_batch(req)?.duplicate
+        assert app.refresh_batch_status(first.batch_id)?.current_provider == "steam-metadata"
+        let raw = raw_connection(app.root)?
+        defer bsqlite.Database.close(move raw)
+        let cursor = cursor_for(mut raw, first.batch_id)?
+        assert cursor.visits.len() == 1 && cursor.visits[0].fields == ["release_date"] && cursor.visits[0].roles.is_empty()
+    }
+}
