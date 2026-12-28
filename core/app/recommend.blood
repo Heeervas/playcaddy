@@ -1,0 +1,1085 @@
+/// PlayNext and Choose Game share one immutable library snapshot. A weight
+/// change, a question or a Volver never opens the database.
+namespace playcaddy.app
+
+priv const PLAYNEXT_KEY: str = "recommend.playnext_v1"
+
+@derive(Copy, Eq, std.Json)
+pub enum LengthPref { Any, Short, Medium, Long }
+
+@derive(Copy, Eq)
+pub enum PlayNextPreset { Equilibrado, JoyasOcultas, CortosHoy, FavoritosPorGenero, InstaladosAhora }
+
+@derive(Copy, Eq, std.Json)
+pub enum EnergyMood { Any, Unwind, QuickAction, Immerse, Think, Challenge }
+
+@derive(Copy, Eq, std.Json)
+pub enum FeedbackKind { NotTonight, Snooze14d, NotForMe }
+
+@derive(Copy, Eq, std.Json)
+pub struct RecommendFeedback {
+    pub game_id: i64, pub kind: FeedbackKind, pub until_day: i64 = 0,
+}
+
+/// UTC day, exclusive expiry. Replacing or removing a decision also undoes
+/// its taste effect: no learned state exists outside the current query.
+pub fn PlayNextWeights.forget(mut w: PlayNextWeights, game_id: i64) {
+    w.feedback.retain { f => f.game_id != game_id }
+}
+
+pub fn PlayNextWeights.dismiss(mut w: PlayNextWeights, game_id: i64, kind: FeedbackKind, today: i64) {
+    w.forget(game_id)
+    let until_day = match kind { .NotTonight => today + 1, .Snooze14d => today + 14, .NotForMe => 0 }
+    w.feedback.push(RecommendFeedback { game_id, kind, until_day })
+}
+
+@derive(std.Json)
+pub struct PlayNextWeights {
+    pub genre_weight: f64 = 25.0,
+    pub tag_weight: f64 = 20.0,
+    pub developer_weight: f64 = 15.0,
+    pub feature_weight: f64 = 10.0,
+    pub critic_weight: f64 = 15.0,
+    pub community_weight: f64 = 10.0,
+    pub recency_weight: f64 = 12.0,
+    pub unplayed_bonus: f64 = 8.0,
+    pub installed_bonus: f64 = 10.0,
+    pub plan_to_play_bonus: f64 = 14.0,
+    pub length_pref: LengthPref = .Any,
+    pub only_installed: bool = false,
+    pub max_played_minutes: i64 = 120,
+    pub include_completed: bool = false,
+    pub mood: EnergyMood = .Any,
+    pub feedback: Vec<RecommendFeedback> = [],
+}
+
+/// Pass the current feedback when changing presets to keep dismissals.
+pub fn playnext_preset(preset: PlayNextPreset, feedback: [RecommendFeedback] = []) -> PlayNextWeights {
+    let w = match preset {
+        .Equilibrado => PlayNextWeights {},
+        .JoyasOcultas => PlayNextWeights { tag_weight: 35.0, community_weight: 28.0, critic_weight: 4.0, unplayed_bonus: 20.0, installed_bonus: 0.0 },
+        .CortosHoy => PlayNextWeights { length_pref: .Short, installed_bonus: 16.0 },
+        .FavoritosPorGenero => PlayNextWeights { genre_weight: 60.0, tag_weight: 30.0, recency_weight: 24.0 },
+        .InstaladosAhora => PlayNextWeights { only_installed: true, installed_bonus: 0.0 },
+    }
+    w.feedback = [f for f in feedback]
+    w
+}
+
+priv fn safe_weight(value: f64) -> f64 {
+    if value.is_finite() { std.num.clamp(value, 0.0, 100.0) } else { 0.0 }
+}
+
+priv fn bounded_weights(move w: PlayNextWeights) -> PlayNextWeights {
+    w.genre_weight = safe_weight(w.genre_weight)
+    w.tag_weight = safe_weight(w.tag_weight)
+    w.developer_weight = safe_weight(w.developer_weight)
+    w.feature_weight = safe_weight(w.feature_weight)
+    w.critic_weight = safe_weight(w.critic_weight)
+    w.community_weight = safe_weight(w.community_weight)
+    w.recency_weight = safe_weight(w.recency_weight)
+    w.unplayed_bonus = safe_weight(w.unplayed_bonus)
+    w.installed_bonus = safe_weight(w.installed_bonus)
+    w.plan_to_play_bonus = safe_weight(w.plan_to_play_bonus)
+    w.max_played_minutes = std.num.clamp(w.max_played_minutes, 1, 525_600)
+    w.feedback.retain { f => f.game_id > 0 }
+    w
+}
+
+pub fn encode_playnext_weights(w: PlayNextWeights) -> str { std.json.encode(bounded_weights(w.clone())) }
+
+priv fn preference<T: std.Json>(c: std.json.Cursor, key: str, move fallback: T) -> T {
+    let .Ok(field) = try c.field(key) else { return fallback }
+    field.decode<T>() ?? fallback
+}
+
+/// An unfamiliar duration from a future version must not undo dismissals
+/// or an installed-only filter. Fall back per field, not per document.
+pub fn decode_playnext_weights(json: str) -> PlayNextWeights {
+    let c = std.json.Cursor.new(json)
+    let w = PlayNextWeights {}
+    w.genre_weight = preference(c, "genre_weight", w.genre_weight)
+    w.tag_weight = preference(c, "tag_weight", w.tag_weight)
+    w.developer_weight = preference(c, "developer_weight", w.developer_weight)
+    w.feature_weight = preference(c, "feature_weight", w.feature_weight)
+    w.critic_weight = preference(c, "critic_weight", w.critic_weight)
+    w.community_weight = preference(c, "community_weight", w.community_weight)
+    w.recency_weight = preference(c, "recency_weight", w.recency_weight)
+    w.unplayed_bonus = preference(c, "unplayed_bonus", w.unplayed_bonus)
+    w.installed_bonus = preference(c, "installed_bonus", w.installed_bonus)
+    w.plan_to_play_bonus = preference(c, "plan_to_play_bonus", w.plan_to_play_bonus)
+    w.length_pref = preference(c, "length_pref", w.length_pref)
+    w.only_installed = preference(c, "only_installed", w.only_installed)
+    w.max_played_minutes = preference(c, "max_played_minutes", w.max_played_minutes)
+    w.include_completed = preference(c, "include_completed", w.include_completed)
+    w.mood = preference(c, "mood", w.mood)
+    if (try c.field("feedback")) is .Ok(field) {
+        let list = field
+        // A future FeedbackKind invalidates only its own decision.
+        while (list.next_elem() ?? .None) is .Some(item) {
+            if (try item.decode<RecommendFeedback>()) is .Ok(f) { w.feedback.push(f) }
+        }
+    } else {
+        // Legacy dismissals had no timestamp. Preserve until undone, without
+        // silently turning an old snooze into negative taste evidence.
+        let ids: Vec<i64> = preference(c, "snoozed_ids", [])
+        for id in ids { w.feedback.push(RecommendFeedback { game_id: id, kind: .Snooze14d, until_day: std.i64.MAX }) }
+    }
+    bounded_weights(w)
+}
+
+pub fn load_playnext_weights(mut db: playcaddy.db.Database) -> PlayNextWeights needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    decode_playnext_weights(playcaddy.db.get_setting(mut db, PLAYNEXT_KEY)? ?? "{}")
+}
+
+pub fn save_playnext_weights(mut db: playcaddy.db.Database, w: PlayNextWeights) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    playcaddy.db.set_setting(mut db, PLAYNEXT_KEY, encode_playnext_weights(w))?
+}
+
+// PlayNext -------------------------------------------------------------------
+
+/// Contributions in points, after weighting. Recency acts on the evidence,
+/// not as a bonus for recommending something already played.
+pub struct RecommendBreakdown {
+    pub genre: f64, pub tag: f64, pub developer: f64, pub feature: f64,
+    pub critic: f64, pub community: f64, pub length: f64,
+    pub unplayed: f64, pub installed: f64, pub plan_to_play: f64,
+    pub series: f64, pub energy: f64,
+}
+
+priv fn RecommendBreakdown.total(b: RecommendBreakdown) -> f64 {
+    b.genre + b.tag + b.developer + b.feature + b.critic + b.community + b.length + b.unplayed + b.installed + b.plan_to_play + b.series + b.energy
+}
+
+@derive(Copy, Eq)
+pub enum SlotRole { SafeBet, Contrast, EasyStart, SeriesOrResume, WildCard }
+
+pub fn RecommendPick.label(p: RecommendPick) -> str {
+    match p.role {
+        .SafeBet => "Apuesta segura", .Contrast => "Otra motivación", .EasyStart => "Fácil de empezar",
+        .SeriesOrResume => p.entry_frame.clone(), .WildCard => "Comodín",
+    }
+}
+
+pub struct RecommendShelf {
+    pub hero: Option<RecommendPick> = .None,
+    pub contrasts: Vec<RecommendPick> = [],
+    pub more: Vec<RecommendPick> = [],
+}
+
+pub struct RecommendPick {
+    pub game_id: i64, pub score: f64, pub role: SlotRole, pub entry_frame: str,
+    pub breakdown: RecommendBreakdown, pub reasons: Vec<str>,
+}
+
+priv fn length_bucket(seconds: i64) -> LengthPref {
+    if seconds <= 0 { return .Any }
+    if seconds <= 28_800 { return .Short }
+    if seconds <= 90_000 { .Medium } else { .Long }
+}
+
+priv fn eligible(g: playcaddy.db.RecommendGame, w: PlayNextWeights, excluded: Map<i64, FeedbackKind>) -> bool {
+    if g.is_hidden || g.secondary || (w.only_installed && !g.is_installed) || excluded.contains(g.game_id) { return false }
+    if g.effective_playtime_s / 60 >= w.max_played_minutes { return false }
+    w.include_completed || !(g.status() is .Finished | .Abandoned)
+}
+
+priv fn dismissed(w: PlayNextWeights, today: i64) -> Map<i64, FeedbackKind> {
+    let ids: Map<i64, FeedbackKind> = []
+    for f in w.feedback {
+        if f.kind == .NotForMe || today < f.until_day { ids.insert(f.game_id, f.kind) }
+    }
+    ids
+}
+
+// One bit per binary motivation, mood and exclusion. Classify dictionary
+// entries once, not strings on every game or on every MMR comparison.
+priv const ACTION: u64 = 1
+priv const SOCIAL: u64 = 2
+priv const MASTERY: u64 = 4
+priv const ACHIEVEMENT: u64 = 8
+priv const IMMERSION: u64 = 16
+priv const CREATIVITY: u64 = 32
+priv const MOTIVATIONS: u64 = 63
+priv const RELAX: u64 = 64
+priv const QUICK: u64 = 128
+priv const STORY: u64 = 256
+priv const THINK: u64 = 512
+priv const HARD: u64 = 1024
+priv const STRESS: u64 = 2048
+priv const READING: u64 = 4096
+priv const GRIND: u64 = 8192
+priv const ONLINE: u64 = 16384
+priv const OPEN_WORLD: u64 = 32768
+priv const HAS_GENRE: u64 = 65536
+
+/// Normalize only for cue lookup. Keep original spellings in questions and
+/// explanations, and punctuation inside Steam and IGDB names (Co-op, (RPG)).
+priv fn cue_label(name: str) -> str {
+    let label = ""
+    for ch in name.lower().chars() {
+        if label.is_empty() && !std.text.is_alphanumeric(ch) { continue }
+        if ch >= 0x0300 && ch <= 0x036f { continue } // decomposed accents
+        match ch {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => label.push("a"),
+            'é' | 'è' | 'ê' | 'ë' => label.push("e"),
+            'í' | 'ì' | 'î' | 'ï' => label.push("i"),
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => label.push("o"),
+            'ú' | 'ù' | 'û' | 'ü' => label.push("u"),
+            'ñ' => label.push("n"),
+            'ç' => label.push("c"),
+            '‐' | '‑' | '–' => label.push("-"),
+            _ => label.push_char(ch),
+        }
+    }
+    label.trim()
+}
+
+priv fn cues(t: playcaddy.db.RecommendTerm) -> u64 {
+    if !(t.role is .Genre | .Tag | .Feature) { return 0 }
+    match cue_label(t.name) {
+        "cozy" | "acogedor" | "relaxing" | "relajante" | "casual" | "walking simulator" | "simulador de caminar" |
+        "hidden object" | "objetos ocultos" | "puzzle-lite" => RELAX,
+        "arcade" | "racing" | "carreras" | "beat 'em up" | "beat ’em up" | "hack and slash/beat 'em up" |
+        "arena shooter" | "rhythm" | "ritmo" | "fast-paced" | "ritmo rapido" | "fighting" | "lucha" | "peleas" |
+        "platform" | "platformer" | "plataformas" => QUICK | ACTION,
+        "action roguelike" | "roguelike de accion" => QUICK | ACTION | HARD | MASTERY,
+        "story rich" | "historia rica" | "buena trama" | "cinematic" | "cinematografico" | "visual novel" |
+        "novela visual" | "narrative" | "narrativo" | "text-based" | "basado en texto" => STORY | IMMERSION | READING,
+        "atmospheric" | "atmosferico" | "ambientacion" | "adventure" | "aventura" | "aventuras" | "action-adventure" |
+        "rpg" | "rol" | "juego de rol" | "role-playing" | "role-playing (rpg)" => STORY | IMMERSION,
+        "strategy" | "estrategia" | "turn-based strategy" | "turn-based strategy (tbs)" | "estrategia por turnos" |
+        "real time strategy (rts)" | "estrategia en tiempo real" | "puzzle" | "puzzles" | "rompecabezas" | "management" |
+        "gestion" | "4x" | "grand strategy" | "gran estrategia" | "deckbuilder" | "construccion de mazos" => THINK | MASTERY,
+        "simulation" | "simulator" | "simulacion" | "simulador" => THINK | CREATIVITY,
+        "resource management" | "gestion de recursos" => STRESS | THINK | MASTERY,
+        "complex" | "complejo" => STRESS | MASTERY,
+        "tactical" | "tactico" | "tactica" => THINK | HARD | MASTERY,
+        "souls-like" | "soulslike" | "difficult" | "dificil" | "precision platformer" | "plataformas de precision" |
+        "bullet hell" | "survival" | "supervivencia" => STRESS | HARD | MASTERY,
+        "roguelike" | "roguelite" | "metroidvania" => HARD | MASTERY,
+        "horror" | "terror" | "survival horror" | "psychological horror" | "terror psicologico" => STRESS | IMMERSION,
+        "competitive" | "competitivo" | "pvp" | "online pvp" | "lan pvp" | "local pvp" | "shared/split screen pvp" |
+        "jcj" | "jcj en linea" | "pvp en linea" | "jvj" | "jvj en linea" => STRESS | SOCIAL | ONLINE,
+        "co-op" | "coop" | "cooperative" | "online co-op" | "local co-op" | "lan co-op" | "shared/split screen co-op" |
+        "cooperativo" | "cooperativo en linea" | "cooperativo online" | "cooperativo local" | "cooperativo en lan" |
+        "multiplayer" | "multi-player" | "online multiplayer" | "local multiplayer" | "multijugador" | "multijugador en linea" |
+        "multijugador local" | "massively multiplayer" | "multijugador masivo" | "mmo" | "mmorpg" | "party game" => ONLINE | SOCIAL,
+        "grinding" | "grindy" | "grind" | "grindeo" | "farmeo" | "loot" | "botin" => GRIND | ACHIEVEMENT,
+        "open world" | "mundo abierto" => OPEN_WORLD | IMMERSION,
+        "collectathon" | "completionist" | "completista" | "achievements" | "logros" | "steam achievements" | "logros de steam" => ACHIEVEMENT,
+        "shooter" | "disparos" | "action" | "accion" | "destruction" | "destruccion" | "fps" | "disparos en primera persona" => ACTION,
+        "fantasy" | "fantasia" | "single-player" | "single player" | "singleplayer" | "un jugador" | "para un jugador" => IMMERSION,
+        "sandbox" | "building" | "construccion" | "city builder" | "construccion de ciudades" | "crafting" | "fabricacion" |
+        "character customization" | "personalizacion de personajes" => CREATIVITY,
+        _ => 0,
+    }
+}
+
+priv fn mood_name(mood: EnergyMood) -> str {
+    match mood {
+        .Unwind => "Desconectar", .QuickAction => "Acción rápida", .Immerse => "Sumergirme",
+        .Think => "Pensar", .Challenge => "Superarme", .Any => "Me da igual",
+    }
+}
+
+// Centered on unknown (0). The full negative-to-positive span is one.
+// Total story length is evidence of commitment, not session length.
+priv fn energy_fit(bits: u64, seconds: i64, mood: EnergyMood) -> f64 {
+    let cue = match mood {
+        .Any => return 0.0,
+        .Unwind => RELAX, .QuickAction => QUICK, .Immerse => STORY, .Think => THINK, .Challenge => HARD,
+    }
+    let fit = if bits & cue != 0 { 0.4 } else { 0.0 }
+    if (mood == .Unwind && seconds > 0 && seconds <= 28_800) || (mood == .Immerse && seconds >= 28_800) { fit += 0.1 }
+    if mood == .Unwind && bits & STRESS != 0 { return -0.5 + fit * 0.5 }
+    fit
+}
+
+priv fn iso_day(iso: str) -> Option<i64> {
+    if iso.len() < 10 || !iso.is_char_boundary(10) { return .None }
+    let .Ok(date) = try std.time.parse_date(iso[..10]) else { return .None }
+    .Some(std.time.days_from_civil(date))
+}
+
+priv fn recommendation_day(snapshot: playcaddy.db.RecommendSnapshot, today_iso: str) -> i64 {
+    iso_day(today_iso) ?? snapshot.today
+}
+
+priv fn taste_signal(g: playcaddy.db.RecommendGame, today: i64, recency: f64) -> f64 {
+    // Ratings override contradictory implicit evidence, however many hours.
+    if g.user_score is .Some(n) && n < 60 { return -5.0 }
+    let t = g.effective_playtime_s
+    let status = g.status()
+    let signal = 0.0
+    if t > 1200 {
+        let age = iso_day(g.last_activity).map { move day => std.num.max(0, today - day) }
+        if g.hltb_main_s > 0 && t >= g.hltb_main_s - g.hltb_main_s / 4 {
+            signal = 4.0
+        } else if t < 7200 && g.hltb_main_s >= 54_000 && (status == .Abandoned || (age ?? 0) >= 45) {
+            signal = -0.5
+        } else if status != .Abandoned {
+            signal = std.num.min(3.0, (1.0 + t.to_f64() / 3600.0).log2())
+        }
+        // Bounded recent component with a 60-day half-life.
+        if age is .Some(days) && signal > 0.0 && recency > 0.0 {
+            signal += std.num.min(1.0, recency / 24.0) * (-days.to_f64() / 60.0).exp2()
+        }
+    }
+    if g.is_favorite { signal = std.num.max(0.0, signal) + 3.0 }
+    if status == .Finished { signal = std.num.max(0.0, signal) + 2.0 }
+    if g.user_score is .Some(n) {
+        if n >= 80 { return 6.0 + (std.num.min(n, 100) - 80).to_f64() / 5.0 + signal * 0.25 }
+        return std.num.max(if g.is_favorite { 3.0 } else { 0.0 }, (n.to_f64() - 60.0) / 10.0)
+    }
+    signal
+}
+
+@derive(Copy)
+priv struct Anchor { strength: f64 = 0.0, at: u64 = 0 }
+
+priv struct TermTaste {
+    df: u64 = 0, signal: f64 = 0.0, mild: f64 = 0.0, scale: f64 = 0.0,
+    role: playcaddy.db.RecommendRole, bits: u64, overlap: u64 = 0, value: f64 = 0.0,
+    first_loved: u64 = std.u64.MAX, last_loved: u64 = std.u64.MAX,
+    first: Anchor = Anchor {}, second: Anchor = Anchor {},
+}
+
+priv struct TasteProfile { terms: Vec<TermTaste>, signals: Vec<f64> }
+
+/// The two best anchors per term suffice for leave-one-out explanations,
+/// even when a favorite is itself eligible. Snoozes never change the sample.
+priv fn taste_profile(s: playcaddy.db.RecommendSnapshot, w: PlayNextWeights, today: i64, excluded: Map<i64, FeedbackKind>) -> TasteProfile {
+    let terms = [TermTaste { role: t.role, bits: cues(t) } for t in s.terms]
+    let signals: Vec<f64> = Vec.with_capacity(s.games.len())
+    let n: u64 = 0
+    for g in s.games.values_view() {
+        if g.is_hidden || g.secondary {
+            signals.push(0.0)
+            continue
+        }
+        n += 1
+        let signal = if !excluded.is_empty() && excluded.lookup(g.game_id) == .Some(.NotForMe) { -0.75 } else { taste_signal(g, today, w.recency_weight) }
+        let anchor = Anchor { at: signals.len(), strength: signal }
+        let finished_or_rated = g.status() == .Finished || (g.user_score ?? 0) >= 80
+        let named = signal >= 3.0 && (g.effective_playtime_s > 1200 || finished_or_rated) && !g.name.is_empty()
+        let loved = signal >= 0.0 && (g.is_favorite || finished_or_rated || signal >= 4.0)
+        signals.push(signal)
+        for i in g.terms {
+            terms[i].df += 1
+            if signal < 0.0 && signal > -1.0 { terms[i].mild += signal } else { terms[i].signal += signal }
+            if loved && terms[i].role == .Series {
+                if terms[i].first_loved == std.u64.MAX { terms[i].first_loved = anchor.at }
+                terms[i].last_loved = anchor.at
+            }
+            if !named { continue }
+            if signal > terms[i].first.strength {
+                let previous = terms[i].first
+                terms[i].second = previous
+                terms[i].first = anchor
+            } else if signal > terms[i].second.strength { terms[i].second = anchor }
+        }
+    }
+    let index: u64 = 0
+    for t in mut terms {
+        if t.role is .Genre | .Series { t.overlap = 1u64 << (index % 64) }
+        if t.role == .Genre { t.bits |= HAS_GENRE }
+        index += 1
+        let count = 1.0 + t.df.to_f64()
+        let idf = (1.0 + n.to_f64() / count).ln()
+        t.scale = idf / count
+        t.value = term_value(t, 0.0)
+    }
+    TasteProfile { terms, signals }
+}
+
+@derive(Copy)
+priv struct Matches { first: f64 = 0.0, second: f64 = 0.0, third: f64 = 0.0, best: u64 = 0, penalty: f64 = 0.0 }
+
+priv fn Matches.consider(mut m: Matches, index: u64, value: f64) {
+    if value < m.penalty { m.penalty = value }
+    if value > m.first {
+        m.third = m.second
+        m.second = m.first
+        m.first = value
+        m.best = index
+    } else if value > m.second {
+        m.third = m.second
+        m.second = value
+    } else if value > m.third { m.third = value }
+}
+
+priv fn Matches.points(m: Matches, weight: f64) -> f64 {
+    weight * (m.first + m.penalty + m.second * 0.5 + m.third * 0.25) / 1.75
+}
+
+priv struct TasteMatches {
+    genre: Matches = Matches {}, tag: Matches = Matches {}, developer: Matches = Matches {}, feature: Matches = Matches {},
+    bits: u64 = 0, overlap: u64 = 0, continues: bool = false, series_penalty: f64 = 0.0,
+}
+
+// Most candidates have no history. Cache that case once per term and
+// recompute only where leave-one-out actually subtracts a signal.
+priv fn term_value(t: TermTaste, own: f64) -> f64 {
+    let mild = if own < 0.0 && own > -1.0 { own } else { 0.0 }
+    let strong = t.signal - (own - mild)
+    let evidence = (strong + std.num.max(-1.0, t.mild - mild)) * t.scale
+    let raw = evidence / (evidence.abs() + 1.0)
+    if strong >= 0.0 { std.num.max(-0.2, raw) } else { raw }
+}
+
+priv fn matches_for(s: playcaddy.db.RecommendSnapshot, profile: TasteProfile, at: u64) -> TasteMatches {
+    let m = TasteMatches {}
+    let own = profile.signals[at]
+    for i in s.games.values_view()[at].terms {
+        let t: view TermTaste = profile.terms[i]
+        m.bits |= t.bits
+        m.overlap |= t.overlap
+        let value = if own == 0.0 { t.value } else { term_value(t, own) }
+        match t.role {
+            .Genre => m.genre.consider(i, value),
+            .Tag => m.tag.consider(i, value),
+            .Developer => m.developer.consider(i, value),
+            .Feature => m.feature.consider(i, value),
+            .Series => {
+                if t.first_loved != std.u64.MAX && (t.first_loved != at || t.last_loved != at) { m.continues = true }
+                m.series_penalty = std.num.min(m.series_penalty, value)
+            },
+        }
+    }
+    m
+}
+
+/// The rarest positively matched trait has highest IDF. Only examine
+/// winners, and never cite a game for a disabled or negative signal.
+priv fn anchor_name(s: playcaddy.db.RecommendSnapshot, profile: TasteProfile, at: u64, b: RecommendBreakdown) -> str {
+    let best = Anchor {}
+    let df = std.u64.MAX
+    for i in s.games.values_view()[at].terms {
+        let t: view TermTaste = profile.terms[i]
+        if t.df > df || term_value(t, profile.signals[at]) <= 0.0 { continue }
+        let points = match t.role { .Tag => b.tag, .Genre => b.genre, .Series => b.series, _ => continue }
+        if points <= 0.0 { continue }
+        let anchor = if t.first.at == at { t.second } else { t.first }
+        if anchor.strength > 0.0 && (t.df < df || anchor.strength > best.strength) {
+            df = t.df
+            best = anchor
+        }
+    }
+    if best.strength == 0.0 { return "" }
+    s.games.values_view()[best.at].name.trim()
+}
+
+priv const SERIES_BONUS: f64 = 16.0
+priv const LENGTH_BONUS: f64 = 15.0
+
+@derive(Copy)
+priv struct ContextScore { mood: EnergyMood, ceiling: f64, energy_weight: f64 }
+
+// Keep the original point units for breakdowns. Adding 3/7 of the base
+// range gives energy exactly 30% of the combined range, for every preset.
+priv fn context_score(w: PlayNextWeights, mood: EnergyMood) -> ContextScore {
+    let base = w.genre_weight + w.tag_weight + w.developer_weight + w.feature_weight + w.critic_weight + w.community_weight
+        + w.unplayed_bonus + w.installed_bonus + w.plan_to_play_bonus + SERIES_BONUS + (if w.length_pref == .Any { 0.0 } else { LENGTH_BONUS })
+    let energy_weight = if mood == .Any { 0.0 } else { base * 3.0 / 7.0 }
+    ContextScore { mood, ceiling: base + energy_weight, energy_weight }
+}
+
+priv fn score_parts(g: playcaddy.db.RecommendGame, m: TasteMatches, w: PlayNextWeights, context: ContextScore) -> RecommendBreakdown {
+    let status = g.status()
+    let no_progress = status is .Other | .Planned
+    let unplayed = no_progress && g.effective_playtime_s == 0 && g.last_activity.is_empty()
+    // A settings check does not forfeit discovery points, but it isn't
+    // proof that the game has never been opened or is an unplayed sequel.
+    let setup = no_progress && g.effective_playtime_s > 0 && g.effective_playtime_s <= 1200
+    RecommendBreakdown {
+        series: if unplayed && m.continues { SERIES_BONUS } else { SERIES_BONUS * m.series_penalty },
+        energy: context.energy_weight * energy_fit(m.bits, g.hltb_main_s, context.mood),
+        genre: m.genre.points(w.genre_weight), tag: m.tag.points(w.tag_weight),
+        developer: m.developer.points(w.developer_weight), feature: m.feature.points(w.feature_weight),
+        critic: w.critic_weight * std.num.clamp(g.critic_score ?? 0, 0, 100).to_f64() / 100.0,
+        community: w.community_weight * std.num.clamp(g.community_score ?? 0, 0, 100).to_f64() / 100.0,
+        length: if w.length_pref != .Any && w.length_pref == length_bucket(g.hltb_main_s) { LENGTH_BONUS } else { 0.0 },
+        unplayed: if unplayed || setup { w.unplayed_bonus } else { 0.0 },
+        installed: if g.is_installed { w.installed_bonus } else { 0.0 },
+        plan_to_play: if status == .Planned { w.plan_to_play_bonus } else { 0.0 },
+    }
+}
+
+priv fn explain(s: playcaddy.db.RecommendSnapshot, g: playcaddy.db.RecommendGame, m: TasteMatches, b: RecommendBreakdown, mood: EnergyMood, anchor: str) -> Vec<str> {
+    let facts: Vec<str> = []
+    if b.series > 0.0 { facts.push("Continúa la saga") }
+    if !anchor.is_empty() { facts.push("Porque disfrutaste de $anchor") }
+    if b.energy > 0.0 { facts.push("Encaja con ${mood_name(mood)}") }
+    let traits = [(b.genre, m.genre.best), (b.tag, m.tag.best), (b.developer, m.developer.best), (b.feature, m.feature.best)]
+    let names: Vec<str> = []
+    let reasons: Vec<(f64, str)> = []
+    traits.sort_by { a, other => other.0.cmp(a.0) }
+    for (points, index) in traits {
+        if !anchor.is_empty() || points <= 0.0 || names.len() == 2 { break }
+        let name = s.terms[index].name.trim()
+        if !name.is_empty() && !names.contains(name) { names.push(name) }
+    }
+    if !names.is_empty() { reasons.push((b.genre + b.tag + b.developer + b.feature, "Afinidad con ${std.text.join(names, " y ")}")) }
+    if b.plan_to_play > 0.0 { reasons.push((b.plan_to_play, "En Plan para jugar")) }
+    if b.critic > 0.0 { reasons.push((b.critic, "Crítica ${g.critic_score ?? 0}")) }
+    if b.community > 0.0 { reasons.push((b.community, "Comunidad ${g.community_score ?? 0}")) }
+    if g.hltb_main_s > 0 {
+        let hours = (g.hltb_main_s.to_f64() / 3600.0 + 0.5).to_i64()
+        reasons.push((std.num.max(b.length, 9.0), if hours == 0 { "HLTB <1 h" } else { "HLTB $hours h" }))
+    }
+    if b.installed > 0.0 { reasons.push((b.installed, "Instalado")) }
+    if b.unplayed > 0.0 && g.effective_playtime_s == 0 { reasons.push((b.unplayed, "Sin empezar")) }
+    if facts.is_empty() && reasons.is_empty() { return ["En tu biblioteca"] }
+    reasons.sort_by { a, other => other.0.cmp(a.0) }
+    for (_, reason) in move reasons {
+        if facts.len() == 3 { break }
+        facts.push(reason)
+    }
+    facts
+}
+
+@derive(Copy)
+priv struct RankedGame { at: u64, game_id: i64, score: f64, bits: u64, overlap: u64, continuity: bool, similarity: f64 = 0.0, used: bool = false }
+
+priv fn ahead(a: RankedGame, b: RankedGame) -> bool {
+    a.score > b.score || (a.score == b.score && a.game_id < b.game_id)
+}
+
+/// Test every series and co-developer before charging any of their quotas.
+priv fn admit(s: playcaddy.db.RecommendSnapshot, at: u64, mut counts: Vec<u64>) -> bool {
+    let terms = s.games.values_view()[at].terms.view_of()
+    for i in terms {
+        if s.terms[i].role == .Series && counts[i] >= 1 { return false }
+        if s.terms[i].role == .Developer && counts[i] >= 2 { return false }
+    }
+    for i in terms { counts[i] += 1 }
+    true
+}
+
+priv fn diversify(s: playcaddy.db.RecommendSnapshot, ranked: [RankedGame], limit: u64) -> Vec<RankedGame> {
+    let counts = Vec.filled<u64>(s.terms.len(), 0)
+    let picks: Vec<RankedGame> = []
+    let deferred: Vec<RankedGame> = []
+    for candidate in ranked {
+        if admit(s, candidate.at, mut counts) {
+            picks.push(candidate)
+            if picks.len() == limit { return picks }
+        } else { deferred.push(candidate) }
+    }
+    for candidate in deferred {
+        if picks.len() == limit { break }
+        picks.push(candidate)
+    }
+    picks
+}
+
+/// PlayNext keeps its bounded top-k. Shelf mode needs the full pool: the
+/// first 60 by relevance might all be in the same genre or series.
+priv fn rank_pool(s: playcaddy.db.RecommendSnapshot, w: PlayNextWeights, profile: TasteProfile, context: ContextScore,
+    excluded: Map<i64, FeedbackKind>, pool: Option<view Set<i64>>, bounded: bool) -> Vec<RankedGame> {
+    let games = s.games.values_view()
+    let ranked: Vec<RankedGame> = Vec.with_capacity(if bounded { 60 } else { games.len() })
+    for at in 0..games.len() {
+        let g: view playcaddy.db.RecommendGame = games[at]
+        if pool is .Some(ids) && !ids.contains(g.game_id) { continue }
+        if !eligible(g, w, excluded) { continue }
+        let m = matches_for(s, profile, at)
+        let b = score_parts(g, m, w, context)
+        let item = RankedGame { at, game_id: g.game_id, score: b.total(), bits: m.bits, overlap: m.overlap, continuity: b.series > 0.0 || g.effective_playtime_s > 1200 }
+        if bounded { ranked.insert_top_k(item, 60, ahead) } else { ranked.push(item) }
+    }
+    ranked
+}
+
+priv fn as_pick(s: playcaddy.db.RecommendSnapshot, w: PlayNextWeights, profile: TasteProfile, context: ContextScore, r: RankedGame, role: SlotRole) -> RecommendPick {
+    let g: view playcaddy.db.RecommendGame = s.games.values_view()[r.at]
+    let m = matches_for(s, profile, r.at)
+    let breakdown = score_parts(g, m, w, context)
+    let reasons = explain(s, g, m, breakdown, context.mood, anchor_name(s, profile, r.at, breakdown))
+    let entry_frame = if breakdown.series > 0.0 { "Sigue la saga" }
+        else if r.continuity { "Retoma donde lo dejaste" }
+        else if g.is_installed || g.effective_playtime_s > 0 || length_bucket(g.hltb_main_s) == .Short { "Prueba 15 min" }
+        else { "Empieza algo nuevo" }
+    RecommendPick { game_id: r.game_id, score: r.score, role, entry_frame, breakdown, reasons }
+}
+
+priv fn ranked_picks(s: playcaddy.db.RecommendSnapshot, weights: PlayNextWeights, limit: u64, pool: Option<view Set<i64>>, mood: EnergyMood, today: i64) -> Vec<RecommendPick> {
+    if limit == 0 || s.games.is_empty() { return [] }
+    let w = bounded_weights(weights.clone())
+    let excluded = dismissed(w, today)
+    let profile = taste_profile(s, w, today, excluded)
+    let context = context_score(w, mood)
+    let ranked = rank_pool(s, w, profile, context, excluded, pool, limit <= 60)
+    if limit > 60 {
+        ranked.sort_by { a, b => if a.score == b.score { a.game_id.cmp(b.game_id) } else { b.score.cmp(a.score) } }
+    }
+    if pool.is_some() { ranked.truncate(limit) } else { ranked = diversify(s, ranked, limit) }
+    let picks: Vec<RecommendPick> = []
+    for r in ranked {
+        let role = if picks.is_empty() { SlotRole.SafeBet } else { SlotRole.Contrast }
+        picks.push(as_pick(s, w, profile, context, r, role))
+    }
+    picks
+}
+
+/// On cached snapshots pass the same UTC date to the list, shelf and chooser.
+pub fn playnext(snapshot: playcaddy.db.RecommendSnapshot, weights: PlayNextWeights, limit: u64 = 12, today_iso: str = "") -> Vec<RecommendPick> {
+    ranked_picks(snapshot, weights, limit, .None, weights.mood, recommendation_day(snapshot, today_iso))
+}
+
+// Contrasting shelf ---------------------------------------------------------
+
+priv fn top_genre(s: playcaddy.db.RecommendSnapshot, profile: TasteProfile, hero: RankedGame) -> Option<u64> {
+    let best = 0.0
+    let genre: Option<u64> = .None
+    for i in 0..s.terms.len() {
+        if s.terms[i].role != .Genre { continue }
+        let affinity = profile.terms[i].signal * profile.terms[i].scale
+        if affinity > best {
+            best = affinity
+            genre = .Some(i)
+        }
+    }
+    if genre.is_some() { return genre }
+    for i in s.games.values_view()[hero.at].terms {
+        if s.terms[i].role == .Genre { return .Some(i) }
+    }
+    .None
+}
+
+/// One new comparison per candidate per round. Dense term marks avoid
+/// pairwise term scans. A shared series is the strongest possible overlap.
+priv fn shelf_similarity(s: playcaddy.db.RecommendSnapshot, marks: [u64], stamp: u64, prior: RankedGame, candidate: RankedGame) -> f64 {
+    let shared = (prior.bits & candidate.bits & MOTIVATIONS).popcount()
+    let union = ((prior.bits | candidate.bits) & MOTIVATIONS).popcount()
+    let sim = if union == 0 { 0.0 } else { shared.to_f64() / union.to_f64() }
+    // The mask only rules out overlap. Verify collisions by exact index.
+    if prior.overlap & candidate.overlap == 0 { return sim * 0.6 }
+    let same_genre = false
+    for i in s.games.values_view()[candidate.at].terms {
+        if marks[i] != stamp { continue }
+        if s.terms[i].role == .Series { return 1.0 }
+        if s.terms[i].role == .Genre { same_genre = true }
+    }
+    if same_genre { 0.65 + 0.35 * sim } else { sim * 0.6 }
+}
+
+priv fn fits_slot(g: playcaddy.db.RecommendGame, r: RankedGame, role: SlotRole, mood: EnergyMood, genre: Option<u64>) -> bool {
+    match role {
+        .EasyStart => g.is_installed && length_bucket(g.hltb_main_s) == .Short,
+        .SeriesOrResume => r.continuity,
+        .WildCard => (well_rated(g) || (g.community_score ?? 0) >= 80) &&
+            (mood == .Any || energy_fit(r.bits, g.hltb_main_s, mood) > 0.0) &&
+            r.bits & HAS_GENRE != 0 && genre is .Some(i) && !g.terms.contains(i),
+        .Contrast | .SafeBet => true,
+    }
+}
+
+/// Maximal marginal relevance within the requested role, falling back to
+/// an honest contrast when there is no such card. Keep clones in Ver más.
+priv fn contrast_index(s: playcaddy.db.RecommendSnapshot, mut ranked: Vec<RankedGame>, context: ContextScore,
+    prior: RankedGame, mut marks: Vec<u64>, stamp: u64, role: SlotRole, genre: Option<u64>) -> Option<(u64, SlotRole)> {
+    let games = s.games.values_view()
+    for i in games[prior.at].terms { marks[i] = stamp }
+    let best: Option<(u64, SlotRole)> = .None
+    let high = -10.0
+    let matched = false
+    let best_id = std.i64.MAX
+    for i in 0..ranked.len() {
+        if ranked[i].used { continue }
+        let sim = shelf_similarity(s, marks, stamp, prior, ranked[i])
+        ranked[i].similarity = std.num.max(ranked[i].similarity, sim)
+        let r: view RankedGame = ranked[i]
+        if r.similarity >= 1.0 { continue }
+        let fits = fits_slot(games[r.at], r, role, context.mood, genre)
+        if matched && !fits { continue }
+        let mmr = 0.75 * r.score / context.ceiling - 0.25 * r.similarity
+        if (fits && !matched) || mmr > high || (mmr == high && r.game_id < best_id) {
+            best = .Some((i, if fits { role } else { SlotRole.Contrast }))
+            high = mmr
+            matched = fits
+            best_id = r.game_id
+        }
+    }
+    best
+}
+
+priv fn shelf_for(s: playcaddy.db.RecommendSnapshot, weights: PlayNextWeights, mood: EnergyMood, today: i64, limit: u64,
+    pool: Option<view Set<i64>>) -> RecommendShelf {
+    let w = bounded_weights(weights.clone())
+    let excluded = dismissed(w, today)
+    let context = context_score(w, mood)
+    let profile = taste_profile(s, w, today, excluded)
+    let ranked = rank_pool(s, w, profile, context, excluded, pool, false)
+    let shelf = RecommendShelf {}
+    if ranked.is_empty() { return shelf }
+    let index: u64 = 0
+    for i in 1..ranked.len() {
+        if ahead(ranked[i], ranked[index]) { index = i }
+    }
+    let genre = top_genre(s, profile, ranked[index])
+    let marks = Vec.filled<u64>(s.terms.len(), 0)
+    shelf.hero = .Some(as_pick(s, w, profile, context, ranked[index], .SafeBet))
+    ranked[index].used = true
+    for slot in [SlotRole.Contrast, .EasyStart, .SeriesOrResume, .WildCard] {
+        let prior = ranked[index]
+        let stamp = shelf.contrasts.len() + 1
+        let .Some((next, role)) = contrast_index(s, mut ranked, context, prior, mut marks, stamp, slot, genre) else { break }
+        index = next
+        ranked[index].used = true
+        shelf.contrasts.push(as_pick(s, w, profile, context, ranked[index], role))
+    }
+    if limit > 0 {
+        let extra: Vec<RankedGame> = []
+        for r in ranked {
+            if !r.used { extra.insert_top_k(r, std.num.min(limit, 12), ahead) }
+        }
+        for r in extra { shelf.more.push(as_pick(s, w, profile, context, r, .Contrast)) }
+    }
+    shelf
+}
+
+/// A fresh ISO date advances temporary feedback even on a cached snapshot.
+/// Pass limit 0 for just the first screen. Any inherits the preset mood.
+pub fn recommend_shelf(snapshot: playcaddy.db.RecommendSnapshot, weights: PlayNextWeights, mood: EnergyMood, today_iso: str, limit: u64 = 12) -> RecommendShelf {
+    let selected = if mood == .Any { weights.mood } else { mood }
+    shelf_for(snapshot, weights, selected, recommendation_day(snapshot, today_iso), limit, .None)
+}
+
+// Choose Game ---------------------------------------------------------------
+
+@derive(Eq)
+pub enum ChooseAxis { Avoid, Mood, Installed, Length, Genre(str), Tag(str), Quality, Era, Feature(str) }
+
+@derive(Copy, Eq)
+pub enum ChooseAnswer { Yes, Exclude, Skip, Short, Medium, Long, Recent, Classic, Stress, Reading, Grind, Competitive, Mood(EnergyMood) }
+
+@derive(Eq)
+pub struct ChooseOption { pub answer: ChooseAnswer, pub label: str, pub count: u64 }
+
+@derive(Eq)
+pub struct ChooseQuestion {
+    pub axis: ChooseAxis, pub prompt: str, pub options: Vec<ChooseOption>,
+    /// Trait membership uses the same dense index as the preview counts.
+    priv term: Option<u64> = .None,
+}
+
+pub struct ChooseStep {
+    pub candidates: Vec<i64>, pub question: ChooseQuestion, pub answer: ChooseAnswer,
+}
+
+pub struct ChooseSession {
+    // Freeze feedback and recency at the day used to form the candidate pool.
+    priv today: i64,
+    pub candidates: Vec<i64> = [], pub history: Vec<ChooseStep> = [],
+    pub asked: Vec<ChooseAxis> = [], pub next_question: Option<ChooseQuestion> = .None,
+}
+
+pub fn start_choose_session(snapshot: playcaddy.db.RecommendSnapshot, weights: PlayNextWeights, today_iso: str = "") -> ChooseSession {
+    let today = recommendation_day(snapshot, today_iso)
+    let w = bounded_weights(weights.clone())
+    let excluded = dismissed(w, today)
+    let session = ChooseSession { today, candidates: [g.game_id for g in snapshot.games.values_view() if eligible(g, w, excluded)] }
+    session.next_question = pick_next_question(session, snapshot)
+    session
+}
+
+/// Unknown dates and lengths participate only in Skip, never in Classic or Short.
+priv fn era_answer(date: str) -> Option<ChooseAnswer> {
+    if date.len() < 4 || !date.is_char_boundary(4) { return .None }
+    let year = std.num.parse_i64(date[..4]) ?? 0
+    if year < 1 { return .None }
+    if year >= 2020 { .Some(.Recent) } else { .Some(.Classic) }
+}
+
+priv fn duration_answer(seconds: i64) -> Option<ChooseAnswer> {
+    match length_bucket(seconds) {
+        .Short => .Some(.Short), .Medium => .Some(.Medium), .Long => .Some(.Long), .Any => .None,
+    }
+}
+
+priv fn well_rated(g: playcaddy.db.RecommendGame) -> bool { (g.critic_score ?? 0) >= 80 }
+
+priv struct Counts {
+    installed: u64 = 0, quality: u64 = 0, recent: u64 = 0, classic: u64 = 0,
+    short: u64 = 0, medium: u64 = 0, long: u64 = 0, terms: Vec<u64>,
+}
+
+priv fn count_choices(session: ChooseSession, snapshot: playcaddy.db.RecommendSnapshot) -> Counts {
+    let c = Counts { terms: Vec.filled(snapshot.terms.len(), 0) }
+    for id in session.candidates {
+        let .Some(g) = snapshot.games.get_view(id) else { continue }
+        if g.is_installed { c.installed += 1 }
+        if well_rated(g) { c.quality += 1 }
+        match era_answer(g.release_date) {
+            .Some(.Recent) => c.recent += 1, .Some(.Classic) => c.classic += 1, _ => (),
+        }
+        match duration_answer(g.hltb_main_s) {
+            .Some(.Short) => c.short += 1, .Some(.Medium) => c.medium += 1, .Some(.Long) => c.long += 1, _ => (),
+        }
+        for i in g.terms { c.terms[i] += 1 }
+    }
+    c
+}
+
+/// Entropy in bits, discounted by known coverage. Skip does not partition
+/// the pool. Demand at least a 10% minority, including for sparse HLTB data.
+priv fn split_gain(n: u64, a: u64, b: u64, c: u64 = 0) -> f64 {
+    let known = a + b + c
+    let largest = std.num.max(a, std.num.max(b, c))
+    if known == 0 || (known - largest) * 10 < n { return 0.0 }
+    let gain = 0.0
+    for count in [a, b, c] {
+        if count == 0 { continue }
+        let p = count.to_f64() / known.to_f64()
+        gain -= p * p.log2()
+    }
+    gain * known.to_f64() / n.to_f64()
+}
+
+priv fn option(answer: ChooseAnswer, label: str, count: u64) -> ChooseOption {
+    ChooseOption { answer, label: label.clone(), count }
+}
+
+priv fn yes_question(axis: ChooseAxis, prompt: str, count: u64, n: u64) -> ChooseQuestion {
+    ChooseQuestion { axis: axis.clone(), prompt: prompt.clone(), options: [option(.Yes, "Sí", count), option(.Skip, "No importa", n)] }
+}
+
+priv fn exclusions(g: playcaddy.db.RecommendGame, dictionary: [u64]) -> u64 {
+    let bits: u64 = 0
+    for i in g.terms { bits |= dictionary[i] }
+    if bits & STORY != 0 && g.hltb_main_s > 90_000 { bits |= READING }
+    if bits & OPEN_WORLD != 0 && length_bucket(g.hltb_main_s) != .Short { bits |= GRIND }
+    bits
+}
+
+priv fn avoid_mask(answer: ChooseAnswer) -> u64 {
+    match answer {
+        .Stress => STRESS | HARD, .Reading => READING, .Grind => GRIND, .Competitive => ONLINE, _ => 0,
+    }
+}
+
+priv fn avoid_question(session: ChooseSession, snapshot: playcaddy.db.RecommendSnapshot) -> ChooseQuestion {
+    let dictionary = [cues(t) for t in snapshot.terms]
+    let n = session.candidates.len()
+    let options: Vec<ChooseOption> = [option(.Stress, "Estrés / difícil", n), option(.Reading, "Mucha lectura / historia larga", n),
+        option(.Grind, "Grindeo / mundo abierto largo", n), option(.Competitive, "Competitivo / multijugador", n)]
+    for id in session.candidates {
+        let .Some(g) = snapshot.games.get_view(id) else { continue }
+        let bits = exclusions(g, dictionary)
+        for o in mut options {
+            if bits & avoid_mask(o.answer) != 0 { o.count -= 1 }
+        }
+    }
+    options.push(option(.Skip, "Nada en concreto", n))
+    ChooseQuestion { axis: .Avoid, prompt: "¿Qué NO te apetece hoy?", options }
+}
+
+priv fn mood_question(n: u64) -> ChooseQuestion {
+    let options: Vec<ChooseOption> = []
+    for mood in [EnergyMood.Unwind, .QuickAction, .Immerse, .Think, .Challenge] {
+        options.push(option(.Mood(mood), mood_name(mood), n))
+    }
+    options.push(option(.Skip, mood_name(.Any), n))
+    ChooseQuestion { axis: .Mood, prompt: "¿Qué te pide el cuerpo hoy?", options }
+}
+
+/// Scan the current pool and its dictionary once. Only the winning trait
+/// needs a name, prompt and options; asked traits are keyed by term index.
+pub fn pick_next_question(session: ChooseSession, snapshot: playcaddy.db.RecommendSnapshot) -> Option<ChooseQuestion> {
+    let n = session.candidates.len()
+    if n <= 5 || session.history.len() >= 5 { return .None }
+    if session.history.is_empty() { return .Some(avoid_question(session, snapshot)) }
+    if session.history.len() == 1 { return .Some(mood_question(n)) }
+    let c = count_choices(session, snapshot)
+    let asked: Set<u64> = []
+    for step in session.history {
+        if step.question.term is .Some(i) { let _ = asked.insert(i) }
+    }
+    let best = 0.0
+    let question: Option<ChooseQuestion> = .None
+    if !session.asked.contains(.Installed) {
+        best = split_gain(n, c.installed, n - c.installed) * 1.06
+        if best > 0.0 { question = .Some(yes_question(.Installed, "¿Solo juegos instalados en este PC?", c.installed, n)) }
+    }
+    let length = split_gain(n, c.short, c.medium, c.long) * 1.05
+    if length > best && !session.asked.contains(.Length) {
+        best = length
+        question = .Some(ChooseQuestion { axis: .Length, prompt: "¿Cuánto tiempo tienes?", options: [
+            option(.Short, "Corta ≤8 h", c.short), option(.Medium, "Media 8–25 h", c.medium),
+            option(.Long, "Larga >25 h", c.long), option(.Skip, "Me da igual", n)] })
+    }
+    let quality = split_gain(n, c.quality, n - c.quality) * 1.02
+    if quality > best && !session.asked.contains(.Quality) {
+        best = quality
+        question = .Some(yes_question(.Quality, "¿Solo muy bien valorados (80+)?", c.quality, n))
+    }
+    let era = split_gain(n, c.recent, c.classic) * 1.01
+    if era > best && !session.asked.contains(.Era) {
+        best = era
+        question = .Some(ChooseQuestion { axis: .Era, prompt: "¿Prefieres algo reciente (2020+)?", options: [
+            option(.Recent, "Reciente", c.recent), option(.Classic, "Clásico <2020", c.classic), option(.Skip, "Me da igual", n)] })
+    }
+    let winner: Option<u64> = .None
+    for i in 0..c.terms.len() {
+        let count = c.terms[i]
+        if count == 0 || count == n || asked.contains(i) { continue }
+        let priority = match snapshot.terms[i].role {
+            .Genre => 1.04, .Tag => 1.03, .Feature => 1.0, _ => continue,
+        }
+        let gain = split_gain(n, count, n - count) * priority
+        if gain > best {
+            winner = .Some(i)
+            best = gain
+        }
+    }
+    let .Some(i) = winner else { return question }
+    let name = snapshot.terms[i].name.clone()
+    let (axis, prompt) = match snapshot.terms[i].role {
+        .Genre => (ChooseAxis.Genre(name.clone()), "¿Te apetece $name?"),
+        .Tag => (ChooseAxis.Tag(name.clone()), "¿Con toque de $name?"),
+        .Feature => (ChooseAxis.Feature(name.clone()), "¿Buscas $name?"),
+        _ => return question,
+    }
+    .Some(ChooseQuestion { axis, prompt, term: .Some(i), options: [option(.Yes, "Sí", c.terms[i]),
+        option(.Exclude, "Descartar", n - c.terms[i]), option(.Skip, "Saltar", n)] })
+}
+
+priv fn keeps(g: playcaddy.db.RecommendGame, q: ChooseQuestion, answer: ChooseAnswer, dictionary: [u64]) -> bool {
+    if answer == .Skip { return true }
+    match q.axis {
+        .Avoid => exclusions(g, dictionary) & avoid_mask(answer) == 0,
+        .Mood => true,
+        .Installed => g.is_installed,
+        .Quality => well_rated(g),
+        .Length => duration_answer(g.hltb_main_s) == .Some(answer),
+        .Era => era_answer(g.release_date) == .Some(answer),
+        .Genre(_) | .Tag(_) | .Feature(_) => q.term is .Some(i) && g.terms.contains(i) == (answer == .Yes),
+    }
+}
+
+/// Use the same snapshot throughout a session. Invalid and empty options
+/// cannot consume a step or strand the user with no finalists.
+pub fn apply_choose_answer(mut session: ChooseSession, snapshot: playcaddy.db.RecommendSnapshot, answer: ChooseAnswer) -> bool {
+    let .Some(q) = session.next_question else { return false }
+    let .Some(i) = q.options.find_index({ o => o.answer == answer && o.count > 0 }) else { return false }
+    let dictionary: Vec<u64> = if q.axis == .Avoid { [cues(t) for t in snapshot.terms] } else { [] }
+    let remaining: Vec<i64> = Vec.with_capacity(q.options[i].count)
+    for id in session.candidates {
+        if snapshot.games.get_view(id) is .Some(g) && keeps(g, q, answer, dictionary) { remaining.push(id) }
+    }
+    if remaining.len() != q.options[i].count { return false }
+    let candidates = std.mem.replace(mut session.candidates, remaining)
+    session.asked.push(q.axis.clone())
+    session.history.push(ChooseStep { candidates, question: q.clone(), answer })
+    session.next_question = pick_next_question(session, snapshot)
+    true
+}
+
+pub fn undo_choose_answer(mut session: ChooseSession) -> bool {
+    let .Ok(step) = try session.history.pop() else { return false }
+    session.candidates = step.candidates
+    session.next_question = .Some(step.question)
+    session.asked.truncate(session.history.len())
+    true
+}
+
+priv fn chosen_mood(session: ChooseSession, weights: PlayNextWeights) -> EnergyMood {
+    for step in session.history {
+        if step.answer is .Mood(mood) { return mood }
+    }
+    weights.mood
+}
+
+priv fn finalist_ids(session: ChooseSession) -> Set<i64> {
+    let ids: Set<i64> = []
+    for id in session.candidates { let _ = ids.insert(id) }
+    ids
+}
+
+/// Strict score order for list view. Duels instead draw from the MMR shelf.
+pub fn choose_finalists(session: ChooseSession, snapshot: playcaddy.db.RecommendSnapshot, weights: PlayNextWeights, limit: u64 = 5) -> Vec<RecommendPick> {
+    let ids = finalist_ids(session)
+    ranked_picks(snapshot, weights, limit, .Some(ids), chosen_mood(session, weights), session.today)
+}
+
+// A bracket is a queue of at most four indices. The winner goes to the
+// back; neither advances nobody. Undo restores one queue, never feedback.
+@derive(Copy, Eq)
+pub enum DuelState { FirstSemi, SecondSemi, Final, Won, Neither }
+
+pub struct DuelSession {
+    priv finalists: Vec<RecommendPick>, priv queue: Vec<u64>, priv history: Vec<Vec<u64>> = [],
+}
+
+pub fn start_duel(finalists: Vec<RecommendPick>) -> DuelSession {
+    let unique: Vec<RecommendPick> = []
+    for p in finalists {
+        if !unique.any({ other => other.game_id == p.game_id }) { unique.push(p.clone()) }
+        if unique.len() == 4 { break }
+    }
+    let queue = [i for i in 0u64..unique.len()]
+    DuelSession { finalists: unique, queue }
+}
+
+pub fn DuelSession.state(d: DuelSession) -> DuelState {
+    match d.queue.len() {
+        0 => .Neither, 1 => .Won, 2 => .Final, 3 => .SecondSemi, _ => .FirstSemi,
+    }
+}
+
+pub fn DuelSession.pair(d: DuelSession) -> Option<(RecommendPick, RecommendPick)> {
+    if d.queue.len() < 2 { return .None }
+    .Some((d.finalists[d.queue[0]].clone(), d.finalists[d.queue[1]].clone()))
+}
+
+priv fn DuelSession.advance(mut d: DuelSession, side: Option<u64>) -> bool {
+    if d.queue.len() < 2 { return false }
+    let rest = d.queue.slice(2, d.queue.len())
+    if side is .Some(i) { rest.push(d.queue[i]) }
+    let previous = std.mem.replace(mut d.queue, rest)
+    d.history.push(previous)
+    true
+}
+
+pub fn DuelSession.pick_left(mut d: DuelSession) -> bool { d.advance(.Some(0)) }
+pub fn DuelSession.pick_right(mut d: DuelSession) -> bool { d.advance(.Some(1)) }
+pub fn DuelSession.neither(mut d: DuelSession) -> bool { d.advance(.None) }
+
+pub fn DuelSession.undo(mut d: DuelSession) -> bool {
+    let .Ok(previous) = try d.history.pop() else { return false }
+    d.queue = previous
+    true
+}
+
+pub fn DuelSession.winner(d: DuelSession) -> Option<RecommendPick> {
+    if d.queue.len() != 1 { return .None }
+    .Some(d.finalists[d.queue[0]].clone())
+}
+
+priv fn shelf_duel(shelf: RecommendShelf) -> Option<DuelSession> {
+    let .Some(hero) = shelf.hero else { return .None }
+    let finalists: Vec<RecommendPick> = [hero.clone()]
+    for p in shelf.contrasts {
+        if finalists.len() == 4 { break }
+        finalists.push(p.clone())
+    }
+    for p in shelf.more {
+        if finalists.len() == 4 { break }
+        finalists.push(p.clone())
+    }
+    if finalists.len() < 2 { return .None }
+    .Some(start_duel(finalists))
+}
+
+pub fn choose_duel(session: ChooseSession, snapshot: playcaddy.db.RecommendSnapshot, weights: PlayNextWeights) -> Option<DuelSession> {
+    if session.next_question.is_some() { return .None }
+    let ids = finalist_ids(session)
+    shelf_duel(shelf_for(snapshot, weights, chosen_mood(session, weights), session.today, 3, .Some(ids)))
+}
+
+pub fn reroll_duel(shelf: RecommendShelf, consecutive_rerolls: u64) -> Option<DuelSession> {
+    if consecutive_rerolls < 2 { return .None }
+    shelf_duel(shelf)
+}

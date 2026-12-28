@@ -23,6 +23,7 @@ Coordinators copy the applicable rules into every worker brief; builders check t
   - **SP-05 Never collapse distinct DB fields in UI projections:** when SQLite already holds multiple user-relevant fields (`critic_score`, `community_score`, `user_score`), project all of them into view structs instead of silently dropping two and hardcoding a single fallback.
   - **SP-14 Things that move under a pointer at rest are not the pointer moving:** judge a press by what the last frame showed under the pointer, never by distance, and do not let a layout change dismiss what he opened.
   - **SP-12 Never act on renumbered keys or unloaded data:** "not read yet" is not "read and empty", and a key that a write renumbers is stale from the moment the write is sent, not from its answer.
+  - **SP-15 Count games, not store copies:** merge duplicate history before filtering the recommendation pool. A hidden copy can hold the only playtime or completion record.
 - **D. Plugin runtime, defaults & write boundaries**
   - **SP-07 Activation policy must match user intent and separate local discovery from cloud auth:** never leave all migrated/local plugins silently disabled behind an empty `[]` default; persist a versioned, reversible first-run activation policy in SQLite that never overwrites explicit user toggles, and never block local installed-game scanning when cloud API keys/login are missing.
   - **SP-08 Enforce write-scope guards at the host boundary, not only inside Lua helpers:** `ImagesOnly`, `MissingOnly`, and manual-edit protection must be enforced in Core (`core/app/runner.blood` + transactional guards in `core/db/plugin_writes.blood`), because plugin calls can bypass helper wrappers.
@@ -92,3 +93,7 @@ Coordinators copy the applicable rules into every worker brief; builders check t
 - **Bad pattern:** a hidden Play button accepted a press after the wall scrolled beneath a still mouse, and a 24 px proximity check meant to stop that also refused good clicks. A menu that grew when a plugin answered late closed the submenu he had open.
 - **Traps:** the toolkit picks the hover again after its own scrolls, not after a list the app moves, and not on a press. `Scene.scroll_of` changes with the wheel event, but `rect_of` only with the next frame, so never compare the two.
 - **Fix (PR-16A):** note `Scene.hovered()` before the events of a turn, without reading hover in `draw` (SP-11), and treat an unseen button as the cover it lies on, so that a double click still works. Reread an open menu only for pointer movement or a scroll measured from the same frame as its lines.
+
+### SP-15 · A game recommended because you enjoyed another copy of itself
+- **Bad pattern:** filtering hidden games at load time lost progress, while excluding visible secondaries only at ranking time still let them inflate trait counts and supply explanations.
+- **Fix (PR-17A+, [`merge_recommend_copies`](../core/db/recommend.blood)):** fold history and distinct traits into the launchable primary. Use that same identity for taste, document frequency, candidate selection and anchor exclusion.
