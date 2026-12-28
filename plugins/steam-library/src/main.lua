@@ -1126,8 +1126,9 @@ local function prepare_game(appid, game, loc, scan_clean, known, force)
     if name == '' then
         name = 'Steam App ' .. appid
     end
-    -- Assert install fields only when a manifest or a clean full scan backs them.
-    local preserve_local = loc == nil and not scan_clean
+    -- Only an installed manifest or a complete scan says where a game stands: a leftover
+    -- manifest may belong to a game moved to a drive that is unplugged now.
+    local preserve_local = not scan_clean and not (loc and loc.is_installed)
     local installed, directory, size, updated = '', '', '', ''
     if not preserve_local then
         installed = loc and loc.is_installed and 'true' or 'false'

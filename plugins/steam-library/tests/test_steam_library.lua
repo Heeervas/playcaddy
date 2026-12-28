@@ -1007,6 +1007,11 @@ run_test("only_a_complete_scan_reports_uninstalls", function()
             f["c:/steam/steamapps/libraryfolders.vdf"] = '"libraryfolders" { "0" { "path" "C:\\\\Steam" } "1" { "label" "D" } }'
         end,
         ["an unplugged drive"] = function(f) f[other .. "appmanifest_400.acf"] = nil end,
+        -- Moved to the unplugged drive: only the leftover manifest can be read.
+        ["a leftover of a moved game"] = function(f)
+            f[ROOT .. "appmanifest_400.acf"] = manifest(400, 0)
+            f[other .. "appmanifest_400.acf"] = nil
+        end,
         ["a manifest that is gone"] = function(f)
             f["c:/steam/steamapps/libraryfolders.vdf"] = libraries({ "C:\\Steam", "620 220" }, { "D:\\Games", "400" })
         end,
