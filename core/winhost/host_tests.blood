@@ -1,0 +1,49 @@
+/// Against real Windows processes, so only `scripts/win-ui.sh test playcaddy.winhost` runs these.
+namespace playcaddy.winhost
+
+/// Repeats every line it reads: a child that needs nothing but Windows itself.
+priv fn echo_child() -> playcaddy.winshim.WorkerSpawnSpec {
+    playcaddy.winshim.WorkerSpawnSpec { exe_path: "C:\\Windows\\System32\\findstr.exe", arguments: ["^"], working_directory: .Some("C:\\Windows") }
+}
+
+@tag("plugin_native")
+test "a contained child answers and ends when its input closes" {
+    provide { Windows } {
+        let info = playcaddy.winshim.spawn_contained_worker(echo_child())?
+        defer { let _ = try playcaddy.winshim.close_worker(info.handle) }
+        assert info.ui_limits_applied && info.process_id != 0
+        let sent = "one\ntwo\n"
+        assert playcaddy.winshim.write_worker(info.handle, std.bytes.of_str(sent))? == 8
+        // Two run side by side.
+        let other = playcaddy.winshim.spawn_contained_worker(echo_child())?
+        playcaddy.winshim.close_worker(other.handle)?
+        playcaddy.winshim.close_worker_stdin(info.handle)?
+        assert playcaddy.winshim.poll_worker(info.handle, 5000)? == .Exited { code: 0 }
+        let playcaddy.winshim.WorkerOutput.Data(bytes) = playcaddy.winshim.read_worker(info.handle, .Stdout, 100)? else { assert false }
+        assert bytes.to_str()? == "one\ntwo\n"
+    }
+}
+
+@tag("plugin_native")
+test "a child that stops reading never blocks us and can be killed" {
+    provide { Windows } {
+        let info = playcaddy.winshim.spawn_contained_worker(echo_child())?
+        defer { let _ = try playcaddy.winshim.close_worker(info.handle) }
+        // Nobody reads what it repeats, so its output fills, then its input.
+        let block = std.bytes.of_str("0123456789abcde\n".repeat(4096))
+        let sent: u64 = 0
+        let idle: u64 = 0
+        while idle < 20 && sent < 16_000_000 {
+            let taken = playcaddy.winshim.write_worker(info.handle, block)?
+            sent += taken.to_u64()
+            if taken == 0 {
+                idle += 1
+                let _ = playcaddy.winshim.poll_worker(info.handle, 10)?
+            }
+        }
+        assert idle == 20 && sent > 100_000 && sent < 2_000_000
+        assert playcaddy.winshim.poll_worker(info.handle, 0)? == .Running
+        playcaddy.winshim.kill_worker(info.handle, 9)?
+        assert playcaddy.winshim.poll_worker(info.handle, 5000)? == .Exited { code: 9 }
+    }
+}

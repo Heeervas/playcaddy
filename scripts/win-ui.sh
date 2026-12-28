@@ -4,6 +4,7 @@
 #   scripts/win-ui.sh build                 check + release build only
 #   scripts/win-ui.sh shot SCENES OUTDIR    build, replay SCENES, fetch PNGs
 #   scripts/win-ui.sh again SCENES OUTDIR   replay on the last build
+#   scripts/win-ui.sh test PACKAGE          run its native tests tagged plugin_native, without a window
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 host=${PLAYCADDY_WIN:-Alberto@pc-alberto}
@@ -11,7 +12,8 @@ sock=${PLAYCADDY_WIN_SOCK:-/run/user/$(id -u)/playcaddy-win.sock}
 base='C:\Users\Alberto\playcaddy-build'
 fbase='C:/Users/Alberto/playcaddy-build'
 data=${PLAYCADDY_WIN_DATA:-'C:\Users\Alberto\playcaddy-spike0\real-import-test'}
-mode=${1:?build|shot|again}
+mode=${1:?build|shot|again|test}
+package=; [ "$mode" != test ] || package=${2:?package}
 profile=${PLAYCADDY_UI_PROFILE:-release}   # dev builds faster; judge speed and memory on release only
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/playcaddy-win-ui.lock"
 flock -w 5400 9 || { echo "Windows build slot busy for 90 min" >&2; exit 75; }
@@ -33,6 +35,11 @@ tar -xf '$base\src.tar' -C '$base\repo'
 Set-Location '$base\repo'
 \$ErrorActionPreference = 'Continue'
 \$t = Get-Date
+if ('$package') {
+  & \$blood --db '$base\blood-store' test '$package' --frozen --engine native --tag plugin_native 2>&1 | Out-String -Width 220 | Write-Output
+  if (\$LASTEXITCODE -eq 0) { Write-Output 'BUILD_OK tests' }
+  exit \$LASTEXITCODE
+}
 Remove-Item '$base\playcaddy-ui.exe' -Force -ErrorAction SilentlyContinue
 & \$blood --db '$base\blood-store' build --frozen --$profile playcaddy.gui.main -o '$base\playcaddy-ui.exe' 2>&1 | Out-String -Width 220 | Write-Output
 if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
@@ -42,7 +49,7 @@ PS
   run "$base\\ui-build.ps1" | tee "$tmp/build.log"
   grep -q '^BUILD_OK' "$tmp/build.log" || exit 1
 fi
-[ "$mode" = build ] && exit 0
+[[ "$mode" == build || "$mode" == test ]] && exit 0
 
 scenes=${2:?scenes file}; out=${3:?output folder}; mkdir -p "$out"
 cat > "$tmp/shot.ps1" <<PS

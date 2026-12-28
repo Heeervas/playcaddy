@@ -17,7 +17,12 @@
 #define HTTP_INITIAL_CAPACITY (16u * 1024u)
 #define HTTP_READ_CHUNK (1024u * 1024u)
 
-#define WORKER_DESKTOP_NAME L"PlayCaddyWorkers"
+/* One hidden desktop per process: Windows can refuse to open one that another process made. */
+#define WORKER_DESKTOP_NAME_SIZE 40
+static void worker_desktop_name(wchar_t name[WORKER_DESKTOP_NAME_SIZE])
+{
+    StringCchPrintfW(name, WORKER_DESKTOP_NAME_SIZE, L"PlayCaddyWorkers-%lu", GetCurrentProcessId());
+}
 
 #define URI_SCHEME_MAX 64
 #define URI_KEY_CAPACITY 160
@@ -671,7 +676,6 @@ struct pc_worker {
     HANDLE stdin_write;
     HANDLE stdout_read;
     HANDLE stderr_read;
-    HDESK desktop; /* Keeps the hidden desktop alive while the worker uses it. */
 };
 
 typedef struct child_handles {
@@ -779,10 +783,13 @@ static bool is_batch_file(const wchar_t *path)
 }
 
 /* Only the child's end is inheritable; otherwise the child would hold its own pipe open. */
+/* Room for a typical message, so neither side has to wait for the other every 4 KB. */
+#define WORKER_PIPE_BYTES 262144
+
 static bool create_pipe(HANDLE *read_end, HANDLE *write_end, bool child_reads)
 {
     SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), NULL, TRUE};
-    if (!CreatePipe(read_end, write_end, &inheritable, 0)) {
+    if (!CreatePipe(read_end, write_end, &inheritable, WORKER_PIPE_BYTES)) {
         return false;
     }
     HANDLE parent_end = child_reads ? *write_end : *read_end;
@@ -825,7 +832,8 @@ static pc_status launch_suspended(const wchar_t *exe, wchar_t *command_line, con
                                   PROCESS_INFORMATION *process, uint32_t *os_error)
 {
     HANDLE inherited[] = {child->stdin_read, child->stdout_write, child->stderr_write};
-    wchar_t desktop_name[] = WORKER_DESKTOP_NAME;
+    wchar_t desktop_name[WORKER_DESKTOP_NAME_SIZE];
+    worker_desktop_name(desktop_name);
 
     SIZE_T size = 0;
     InitializeProcThreadAttributeList(NULL, 1, 0, &size); /* Always fails; reports the size. */
@@ -891,6 +899,32 @@ static pc_status contain_process(pc_worker *worker, uint64_t memory_limit, bool 
     return fail_with(os_error, error);
 }
 
+/*
+ * The hidden desktop, made for the first worker and kept until the process ends. Windows can refuse
+ * to open it a second time by name (it does under sshd), so every worker shares this one handle.
+ */
+static bool ensure_worker_desktop(void)
+{
+    static HDESK shared;
+    if (InterlockedCompareExchangePointer((PVOID volatile *)&shared, NULL, NULL) != NULL) {
+        return true;
+    }
+    wchar_t name[WORKER_DESKTOP_NAME_SIZE];
+    worker_desktop_name(name);
+    HDESK created = CreateDesktopW(name, NULL, NULL, 0, GENERIC_ALL, NULL);
+    if (created == NULL) {
+        /* Another thread may have made it in between. */
+        DWORD error = GetLastError();
+        bool ready = InterlockedCompareExchangePointer((PVOID volatile *)&shared, NULL, NULL) != NULL;
+        SetLastError(error);
+        return ready;
+    }
+    if (InterlockedCompareExchangePointer((PVOID volatile *)&shared, created, NULL) != NULL) {
+        CloseDesktop(created);
+    }
+    return true;
+}
+
 static pc_status start_worker(pc_worker *worker, const pc_worker_options *options,
                               const wchar_t *exe, wchar_t *command_line, const wchar_t *cwd,
                               pc_worker_info *info, uint32_t *os_error)
@@ -899,12 +933,8 @@ static pc_status start_worker(pc_worker *worker, const pc_worker_options *option
     PROCESS_INFORMATION process = {0};
     pc_status status = PC_OK;
 
-    if (!options->share_user_desktop) {
-        /* Opens the desktop if another worker already created it. */
-        worker->desktop = CreateDesktopW(WORKER_DESKTOP_NAME, NULL, NULL, 0, GENERIC_ALL, NULL);
-        if (worker->desktop == NULL) {
-            return fail_with(os_error, GetLastError());
-        }
+    if (!options->share_user_desktop && !ensure_worker_desktop()) {
+        return fail_with(os_error, GetLastError());
     }
     if (!create_pipe(&child.stdin_read, &worker->stdin_write, true) ||
         !create_pipe(&worker->stdout_read, &child.stdout_write, false) ||
@@ -913,7 +943,7 @@ static pc_status start_worker(pc_worker *worker, const pc_worker_options *option
         goto cleanup;
     }
 
-    status = launch_suspended(exe, command_line, cwd, &child, worker->desktop != NULL, &process,
+    status = launch_suspended(exe, command_line, cwd, &child, !options->share_user_desktop, &process,
                               os_error);
     if (status != PC_OK) {
         goto cleanup;
@@ -1089,9 +1119,6 @@ void pc_worker_close(pc_worker *worker)
     close_handle(&worker->stdin_write);
     close_handle(&worker->stdout_read);
     close_handle(&worker->stderr_read);
-    if (worker->desktop != NULL) {
-        CloseDesktop(worker->desktop);
-    }
     pc_free(worker);
 }
 
