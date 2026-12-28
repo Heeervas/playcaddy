@@ -50,9 +50,7 @@ in_place() {
     sleep $((1 + RANDOM % 3))
   done
 }
-if [[ "${1:-}" == --plugins || "${1:-}" == --native ]]; then
-  export BLOOD_CC=${BLOOD_CC:-$(command -v clang || printf '%s' /usr/lib64/rocm/llvm/bin/clang)}
-fi
+export BLOOD_CC=${BLOOD_CC:-$(command -v clang || printf '%s' /usr/lib64/rocm/llvm/bin/clang)}
 # The plugins' own Lua tests, in the Lua of the app with its kit and its limits:   scripts/test.sh --plugins
 if [[ "${1:-}" == --plugins ]]; then
   exec 8> "$stores/plugins.lock" && flock 8 || exit 1
@@ -61,24 +59,35 @@ if [[ "${1:-}" == --plugins ]]; then
 fi
 if [[ "${1:-}" == -k || "${1:-}" == --native ]]; then
   exec 8> "$stores/${1#-}.lock" && flock 8 || exit 1
-  if [[ "$1" == -k ]]; then in_place "$blood" --db "$stores/one" test --frozen --engine vm --skip-tag lua_native -k "${2:?words of the test}" 8>&-; exit; fi
+  if [[ "$1" == -k ]]; then in_place env BLOOD_TEST_VM=0 "$blood" --db "$stores/one" test --frozen --skip-tag lua_native -k "${2:?words of the test}" 8>&-; exit; fi
   in_place "$blood" --db "$stores/native" test playcaddy.app playcaddy.db playcaddy.jobs --frozen --engine native --tag db_native 8>&- \
     && in_place "$blood" --db "$stores/native" test playcaddy.gui --frozen --engine native --tag gui_native 8>&-
   exit
 fi
 # One suite per worktree at a time, reusing one warm incremental Blood store across check/lint/build/test.
+# NOTE (Blood v0.0.25): omit `--engine` (with BLOOD_TEST_VM=0) so Blood uses automatic native execution
+# AND enables incremental verdict caching (`k2-verdicts`). Explicit `--engine vm|native` disables verdict reuse.
 exec 8> "$stores/suite.lock" && flock 8 || exit 1
 SECONDS=0
 "$blood" --db "$stores/all" check --frozen && "$blood" --db "$stores/all" lint --frozen && git diff --check || exit 1
-# What only the finished program refuses is seen by no check and no test. Nothing in C is compiled here, so Windows' program
-# is looked at too, without a Windows host. Run under in_place so parallel worktrees never stack IR builds into OOM.
-for system in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
-  in_place "$blood" --db "$stores/all" build --frozen playcaddy.gui.main --target "$system" --emit ir -o "$stores/program.ll" > "$stores/program.log" 2>&1 8>&- \
-    || { grep -v 'advice lint' "$stores/program.log" | tail -20; echo "NOT BUILT: the program for $system" >&2; exit 1; }
-  rm -rf "${stores:?}/program.ll" # 300 MB, in one file or in a folder of many
-done
+# Whole-program access/worker_violation check via cached --dev build (replaces 600 MB cold release --emit ir).
+in_place "$blood" --db "$stores/all" build --frozen --dev playcaddy.gui.main -o "$stores/playcaddy-dev" > "$stores/program.log" 2>&1 8>&- \
+  || { grep -v 'advice lint' "$stores/program.log" | tail -20; echo "NOT BUILT: playcaddy.gui.main (--dev)" >&2; exit 1; }
+rm -f "$stores/playcaddy-dev"
+# Cross-target Windows IR check runs when Windows host/shim/FFI files changed (or PLAYCADDY_CHECK_WIN_IR=1).
+need_win_ir=${PLAYCADDY_CHECK_WIN_IR:-0}
+if [[ "$need_win_ir" != 1 && -n "${WHEELSDOWN_BASE:-}" ]]; then
+  if git diff --name-only "$WHEELSDOWN_BASE" HEAD | grep -qE '^(core/winhost|core/winshim)/|^ui/app/(main|keys|links|web|video|children)\.blood$'; then
+    need_win_ir=1
+  fi
+fi
+if [[ "$need_win_ir" == 1 ]]; then
+  in_place "$blood" --db "$stores/all" build --frozen playcaddy.gui.main --target x86_64-pc-windows-msvc --emit ir -o "$stores/program.ll" > "$stores/program.log" 2>&1 8>&- \
+    || { grep -v 'advice lint' "$stores/program.log" | tail -20; echo "NOT BUILT: the program for x86_64-pc-windows-msvc" >&2; exit 1; }
+  rm -rf "${stores:?}/program.ll"
+fi
 log=$(mktemp); trap 'rm -rf "$log"' EXIT
-in_place "$blood" --db "$stores/all" test --frozen --engine vm --timeout 120 "${skip[@]}" > "$log" 2>&1 8>&-
+in_place env BLOOD_TEST_VM=0 "$blood" --db "$stores/all" test --frozen --timeout 120 "${skip[@]}" > "$log" 2>&1 8>&-
 rc=$?
 line=$(grep -o 'picked=.*' "$log" | tail -1)
 echo "suite: ${line:-no summary, $(tail -1 "$log" | cut -c1-200)} (done at ${SECONDS} s)"

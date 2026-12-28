@@ -1,0 +1,102 @@
+/* Non-Windows unsupported stubs so `blood build --dev playcaddy.gui.main` links incrementally on Linux. */
+#include <stddef.h>
+#include <stdint.h>
+
+enum { PC_ERR_UNSUPPORTED = 11 };
+
+int32_t pc_host_spawn(const uint8_t *exe, const uint8_t *arguments, size_t arguments_size,
+                      const uint8_t *directory, uint64_t memory, uint32_t ui_limits, uint64_t *out) {
+    (void)exe; (void)arguments; (void)arguments_size; (void)directory; (void)memory; (void)ui_limits; (void)out;
+    return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_poll(uint64_t worker, uint32_t wait_ms, uint64_t *out) {
+    (void)worker; (void)wait_ms; (void)out; return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_read(uint64_t worker, uint32_t stream, uint8_t *buffer, size_t capacity, uint64_t *out) {
+    (void)worker; (void)stream; (void)buffer; (void)capacity; (void)out; return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_offer(uint64_t worker, const uint8_t *data, size_t size, uint64_t *out) {
+    (void)worker; (void)data; (void)size; (void)out; return PC_ERR_UNSUPPORTED;
+}
+void pc_host_close_stdin(uint64_t worker) { (void)worker; }
+int32_t pc_host_kill(uint64_t worker, uint32_t exit_code, uint64_t *out) {
+    (void)worker; (void)exit_code; (void)out; return PC_ERR_UNSUPPORTED;
+}
+void pc_host_close(uint64_t worker) { (void)worker; }
+int32_t pc_host_http(const uint8_t *method, const uint8_t *url, const uint8_t *user_agent,
+                     const uint8_t *headers, size_t headers_size, const uint8_t *body, size_t body_size,
+                     uint32_t timeout_ms, uint32_t max_bytes, uint32_t allow_private, uint64_t *out) {
+    (void)method; (void)url; (void)user_agent; (void)headers; (void)headers_size;
+    (void)body; (void)body_size; (void)timeout_ms; (void)max_bytes; (void)allow_private; (void)out;
+    return PC_ERR_UNSUPPORTED;
+}
+void pc_host_http_take(uint64_t id, uint8_t *headers, size_t headers_size, uint8_t *body, size_t body_size) {
+    (void)id; (void)headers; (void)headers_size; (void)body; (void)body_size;
+}
+int32_t pc_host_dpapi(uint32_t seal, const uint8_t *input, size_t input_size,
+                      const uint8_t *entropy, size_t entropy_size,
+                      uint8_t *output, size_t capacity, uint64_t *out) {
+    (void)seal; (void)input; (void)input_size; (void)entropy; (void)entropy_size;
+    (void)output; (void)capacity; (void)out;
+    return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_scheme_command(const uint8_t *scheme, uint8_t *output, size_t capacity, uint64_t *out) {
+    (void)scheme; (void)output; (void)capacity; (void)out; return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_register_scheme(const uint8_t *scheme, const uint8_t *exe, uint64_t *out) {
+    (void)scheme; (void)exe; (void)out; return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_unregister_scheme(const uint8_t *scheme, uint64_t *out) {
+    (void)scheme; (void)out; return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_desktop(uint8_t *output, size_t capacity, uint64_t *out) {
+    (void)output; (void)capacity; (void)out; return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_programs(uint8_t *output, size_t capacity, uint64_t *out) {
+    (void)output; (void)capacity; (void)out; return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_package(const uint8_t *family, uint8_t *output, size_t capacity, uint64_t *out) {
+    (void)family; (void)output; (void)capacity; (void)out; return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_registry(uint32_t for_all, uint32_t inside, const uint8_t *key, const uint8_t *value,
+                         uint8_t *output, size_t capacity, uint64_t *out) {
+    (void)for_all; (void)inside; (void)key; (void)value; (void)output; (void)capacity; (void)out;
+    return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_video_start(uint32_t allow_hardware, uint64_t *out) {
+    (void)allow_hardware; (void)out; return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_video_stop(uint64_t context) { (void)context; return PC_ERR_UNSUPPORTED; }
+int32_t pc_host_video_open(uint64_t context, const uint8_t *path, uint32_t loop, uint64_t *out) {
+    (void)context; (void)path; (void)loop; (void)out; return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_video_next(uint64_t video, uint64_t *out) {
+    (void)video; (void)out; return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_video_pixels(uint64_t video, uint8_t *output, size_t capacity) {
+    (void)video; (void)output; (void)capacity; return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_video_seek(uint64_t video, int64_t position, uint64_t *out) {
+    (void)video; (void)position; (void)out; return PC_ERR_UNSUPPORTED;
+}
+void pc_host_video_close(uint64_t video) { (void)video; }
+int32_t pc_host_webview_available(void) { return 0; }
+int32_t pc_host_webview_cancel(void) { return PC_ERR_UNSUPPORTED; }
+void pc_host_wipe(uint8_t *buffer, size_t size) {
+    volatile uint8_t *p = (volatile uint8_t *)buffer;
+    if (p == NULL) return;
+    for (size_t i = 0; i < size; ++i) p[i] = 0;
+}
+uint32_t pc_host_desktop_auth(uint32_t provider, uint8_t *buffer, size_t capacity) {
+    (void)provider; (void)buffer; (void)capacity; return 0;
+}
+int32_t pc_host_webview_run(const uint8_t *start, const uint8_t *callback, const uint8_t *title,
+                            uint32_t width, uint32_t height, uint32_t timeout_ms,
+                            uint32_t capture_body, uint8_t *output, size_t capacity, uint64_t *out) {
+    (void)start; (void)callback; (void)title; (void)width; (void)height; (void)timeout_ms;
+    (void)capture_body; (void)output; (void)capacity; (void)out;
+    return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_pkce(uint8_t *output, size_t capacity) {
+    (void)output; (void)capacity; return PC_ERR_UNSUPPORTED;
+}
