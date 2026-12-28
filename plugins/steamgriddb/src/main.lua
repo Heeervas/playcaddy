@@ -389,7 +389,7 @@ local function rpc(method, params_json)
     elseif raw == nil or raw == '' then
         return nil
     elseif raw == '{"ok":true}' then
-        return { ok = true } -- The usual reply, once per title.
+        return true -- The usual reply to a write, once per title.
     end
     return json_decode(raw)
 end
@@ -399,12 +399,62 @@ local function call(method, params)
     return rpc(method, json_encode(params))
 end
 
--- The reason a broker call did not take effect, or nil.
-local function rejected(reply, err)
-    if not err and type(reply) == 'table' and (reply.ok == false or reply.error ~= nil) then
-        return tostring(reply.error or 'rejected')
+-- What confirms each write besides `true`, `ok` or `success`: a flag or a record's id.
+local CONFIRMED_BY = {
+    ['games.propose'] = { accepted = 'flag', game_id = 'id', id = 'id' },
+    ['media.import'] = { accepted = 'flag', imported = 'flag', media_id = 'id', id = 'id', handle = 'id' },
+    ['kv.set'] = { stored = 'flag', saved = 'flag' },
+    ['launch.request'] = { accepted = 'flag' },
+}
+local FLAGS = { 'ok', 'success', 'accepted', 'imported', 'stored', 'saved', 'queued' }
+
+local function is_record_id(value)
+    return type(value) == 'number' and value > 0 or type(value) == 'string' and value ~= ''
+end
+
+-- The reason a write did not take effect, or nil once the host has confirmed it.
+local function refused(method, reply, err)
+    if err then
+        return err
+    elseif reply == true then
+        return nil
+    elseif type(reply) ~= 'table' then
+        return 'not confirmed by the host'
+    elseif reply.error ~= nil then
+        return tostring(reply.error)
     end
-    return err
+    for _, flag in ipairs(FLAGS) do
+        if reply[flag] == false then
+            return 'refused by the host'
+        end
+    end
+    local status = tonumber(reply.status_code or reply.status)
+    if status and (status < 200 or status >= 300) then
+        return 'HTTP ' .. status
+    end
+    if status or reply.ok == true or reply.success == true then
+        return nil
+    end
+    for field, kind in pairs(CONFIRMED_BY[method] or {}) do
+        if reply[field] == true and kind == 'flag' or kind == 'id' and is_record_id(reply[field]) then
+            return nil
+        end
+    end
+    return 'not confirmed by the host'
+end
+
+-- The library's record of a game, which names the stores it came from.
+local function library_game(id)
+    if type(id) ~= 'number' then
+        return nil
+    end
+    local reply = call('games.query', { game_id = id, include_hidden = true, hide_secondary_duplicates = false })
+    for _, game in ipairs(type(reply) == 'table' and type(reply.games) == 'table' and reply.games or {}) do
+        if type(game) == 'table' and game.id == id then
+            return game
+        end
+    end
+    return nil
 end
 
 local function report_progress(job_id, current, total, status, message, error_code)
@@ -562,11 +612,19 @@ local function sgdb_get(path, api_key, keep)
     return reply.body
 end
 
+-- Every id a Steam game can carry: the store, this plugin, and Playnite's Steam
+-- library, which the importer copies for each migrated game.
+local STEAM_SOURCES = {
+    ['steam'] = true,
+    ['steam-library'] = true,
+    ['cb91dfc9-b977-43bf-8e70-55f46e410fab'] = true,
+}
+
 local function is_steam_source_id(val)
-    return val == "steam" or val == "steam-library"
+    return STEAM_SOURCES[val] == true
 end
 
---- Consistent Steam store provenance: accept "steam" or "steam-library", and reject
+--- Consistent Steam store provenance: accept every Steam id, and reject
 --- stray steam_appid whenever game.sources is non-empty with only non-Steam sources.
 local function resolve_steam_appid(game)
     if type(game) ~= "table" then return "" end
@@ -695,7 +753,7 @@ end
 
 local function import_asset(asset, role, game_id, game_key)
     local asset_id = tostring(asset.id or "0")
-    local err = rejected(call("media.import", {
+    local err = refused("media.import", call("media.import", {
         idempotency_key = "steamgriddb:media:" .. game_key .. ":" .. role .. ":" .. asset_id,
         game_id = game_id,
         role = role,
@@ -733,12 +791,8 @@ local function fetch_artwork_for_game(params)
     end
 
     local game = type(params.game) == "table" and params.game or params
-    if trim(tostring(game.name or "")) == "" and game.steam_appid == nil and params.game_id ~= nil then
-        local found = call("games.query", { game_id = params.game_id })
-        if type(found) == "table" then
-            found = found.game or (type(found.games) == "table" and found.games[1])
-            game = type(found) == "table" and found or game
-        end
+    if trim(tostring(game.name or "")) == "" and game.steam_appid == nil then
+        game = library_game(params.game_id) or game
     end
 
     -- An explicit per-request allow_nsfw=false wins over the stored setting.
@@ -868,7 +922,7 @@ function action_invoke(params_json)
     if err or type(params) ~= "table" then
         return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
     end
-    local action = tostring(params.action or "")
+    local action = tostring(params.action or params.action_id or "")
     if action == "steamgriddb.fetch_artwork" then
         return json_encode(fetch_artwork_for_game(params))
     end
@@ -941,54 +995,33 @@ function job_run(params_json)
     return json_encode({ ok = false, error = "unknown job kind: " .. kind })
 end
 
+local function ui(slot, component, payload)
+    return json_encode({ slot = slot, component = component, payload = payload })
+end
+
 function ui_resolve(params_json)
     local params, err = json_decode(params_json or "{}")
     if err or type(params) ~= "table" then
         return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
     end
-    local slot = tostring(params.slot or "")
-    local game = type(params.game) == "table" and params.game or params
-
-    if slot == "game.context_actions" then
-        local actions = json_array()
-        local title = trim(tostring(game.name or game.title or ""))
-        local steam_appid = resolve_steam_appid(game)
-        if title ~= "" or is_digits(steam_appid) or game.id ~= nil then
-            actions[#actions + 1] = {
-                id = "steamgriddb.fetch_artwork",
-                label = "Fetch Artwork (SteamGridDB)",
-                action = "steamgriddb.fetch_artwork",
-                params = {
-                    game_id = game.id or game.game_id,
-                    name = title,
-                    steam_appid = is_digits(steam_appid) and steam_appid or nil,
-                },
-                enabled = true,
-            }
+    local slot = params.slot
+    if slot == 'game.context_actions' then
+        -- The app sends back only the game's id, so without one there is nothing to fetch.
+        if type(params.game_id or type(params.game) == 'table' and params.game.id) ~= 'number' then
+            return 'null'
         end
-        return json_encode({
-            slot = "game.context_actions",
-            component = "actions",
-            items = actions,
-        })
-    elseif slot == "settings.steamgriddb" then
-        local rows = json_array({
-            { label = "API Key", value = STATE.has_api_key and "Configured (DPAPI)" or "Not configured" },
-            { label = "Cover Aspect Preference", value = "3:4 / 2:3 vertical (600x900)" },
-            { label = "NSFW Filter", value = STATE.allow_nsfw and "Allowed" or "Filtered (Safe)" },
-            { label = "Last Fetched", value = STATE.last_fetched_game ~= "" and STATE.last_fetched_game or "None" },
-        })
-        return json_encode({
-            slot = "settings.steamgriddb",
-            component = "metadata-rows",
-            rows = rows,
-        })
+        return ui(slot, 'actions', { actions = json_array({
+            { id = 'steamgriddb.fetch_artwork', label = 'Fetch Artwork (SteamGridDB)' },
+        }) })
+    elseif slot == 'settings.steamgriddb' then
+        return ui(slot, 'metadata-rows', { rows = json_array({
+            { label = 'API Key', value = STATE.has_api_key and 'Configured (DPAPI)' or 'Not configured' },
+            { label = 'Cover Aspect Preference', value = '3:4 / 2:3 vertical (600x900)' },
+            { label = 'NSFW Filter', value = STATE.allow_nsfw and 'Allowed' or 'Filtered (Safe)' },
+            { label = 'Last Fetched', value = STATE.last_fetched_game ~= '' and STATE.last_fetched_game or 'None' },
+        }) })
     end
-
-    return json_encode({
-        slot = slot,
-        items = json_array(),
-    })
+    return 'null'
 end
 
 -- Export pure helpers for unit tests without polluting Protocol v1 globals.

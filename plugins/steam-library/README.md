@@ -13,9 +13,19 @@ First-party PlayCaddy pilot plugin implementing local Steam library discovery an
 - `initialize`, `cancel`, `shutdown`
 - `library.sync` — Parses local VDF/ACF manifests + optional `IPlayerService/GetOwnedGames/v1/`, merges by numeric AppID, deduplicates unchanged titles via `kv.own`, and emits idempotent `games.propose` payloads with `steam://run/<appid>` play actions.
 - `metadata.resolve` — Queries `store.steampowered.com/api/appdetails` and normalizes genres, developers, publishers, release date, Metacritic score, and optional URL-handle `media.import`.
-- `action.invoke` — Supports `steam.sync`, `steam.scan_local`, `steam.open_store`, and `steam.verify_files`.
+- `action.invoke` — Takes what the app sends, `action_id` and `game_id`, and finds the AppID through `games.query`. Supports `steam.sync`, `steam.scan_local`, `steam.open_store`, and `steam.verify_files`.
 - `job.run` — Supports `steam.sync`, `steam.scan_local`, and `steam.metadata_refresh`.
 - `ui.resolve` — Contributes declarative UI to `game.badges`, `game.context_actions`, and `settings.steam-library`.
+
+## Rules
+- **Steam games** are those whose source is `steam`, `steam-library` or Playnite's Steam
+  library (`cb91dfc9-b977-43bf-8e70-55f46e410fab`, every migrated game).
+- **Uninstalled** is reported only after a complete scan: `libraryfolders.vdf` read, every
+  library listed, and every manifest valid (with `StateFlags`, and the AppID of its file name).
+  Otherwise the install fields are left out, `local_scan_clean` is false and `warnings` says why.
+- **A write counts** only when the host confirms it (`true`, `ok`, `accepted`, a new id...).
+  A proposal it does not confirm keeps no fingerprint, so the next sync sends it again.
+- **A library too large to sync** proposes and stores nothing.
 
 ## Limits
 A sync is one call: it scans the manifests once, reads the owned games once and
@@ -23,16 +33,19 @@ proposes every changed title. The host allows 10,000,000 Lua steps and 16 MiB pe
 
 | Installed + owned | Reply | Steps | Memory |
 | --- | --- | --- | --- |
-| 20 + 68 | 28 KB | 1.12 million | 1.0 MB |
-| 100 + 1,000 | 416 KB | 9.34 million | 8.1 MB |
-| 0 + 1,670 | 697 KB | 9.57 million | 9.7 MB |
-| 270 + 0 | - | 9.39 million | 5.4 MB |
+| 20 + 68 | 28 KB | 1.13 million | 1.0 MB |
+| 100 + 1,000 | 416 KB | 9.41 million | 8.2 MB |
+| 0 + 1,670 | 697 KB | 9.81 million | 10.2 MB |
+| 270 + 0 | - | 9.54 million | 5.5 MB |
 
-- Steps set the limit, not the 1 MiB message or the memory: a sync may read 9.8
-  million steps' worth, at 35 steps per manifest byte and 14 per byte of the owned
-  games. That is 700,000 bytes of owned games (about 1,670) with nothing installed,
-  or about 1,070 beside 100 installed ones. A larger library is refused with an
-  error. Titles in the table are long and quoted; ordinary ones cost a quarter less.
+- Steps set the limit, not the 1 MiB message or the memory. A sync may use 9.8 million:
+  9,500 per manifest plus 26 per byte of it, and for the owned games 14 per byte or
+  4,300 per title, whichever is more. That is 700,000 bytes of owned games (about 1,670)
+  with nothing installed, or about 1,060 beside 100 installed ones. A larger library is
+  refused with an error. Titles in the table are long and quoted; ordinary ones cost a
+  fifth less.
+- Every request is prepared before the first is sent, so a sync the host stops for its
+  steps has proposed nothing.
 - `games.propose` requests are written out by hand because of memory: through
   `json_encode` they need about 20 KB per title.
 
@@ -40,4 +53,6 @@ proposes every changed title. The host allows 10,000,000 Lua steps and 16 MiB pe
 `tests/test_steam_library.lua` holds the unit tests and `tests/stress.lua` the largest
 cases. From the repository root, `python3 tasks/wave-7/plugin_lua_tests.py` runs both
 natively under the host's limits (set `BLOOD_CC` to a clang), and `--measure` prints
-the numbers above.
+the numbers above. It also runs both plugins inside the app: the worker's own click
+payload, the plugin host with its capability checks, and the slot renderer
+(`tasks/wave-7/steam_host_tests.blood`).

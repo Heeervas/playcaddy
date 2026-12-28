@@ -4,13 +4,15 @@
     python3 tasks/wave-7/plugin_lua_tests.py            unit tests and largest cases
     python3 tasks/wave-7/plugin_lua_tests.py --measure  what each case needs, as failed asserts
 
-Runs natively: these cases are too large for Blood's own VM engine. Works on a temporary
+The largest cases and the plugins' own tests run in core/plugins; steam_host_tests.blood
+runs both plugins inside the app (tests/integration). Runs natively: these cases are too large for Blood's own VM engine. Works on a temporary
 copy, because pkg/lua is only reachable from core/plugins, and takes the
 shared suite lock, so only one `blood` runs at a time.
 """
 import fcntl
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -89,6 +91,18 @@ def case(name, measure):
     return test("limits " + name, plugin, "stress.lua", body)
 
 
+def host_tests():
+    """steam_host_tests.blood with the plugins and the importer's own Steam id filled in."""
+    text = pathlib.Path(__file__).with_name("steam_host_tests.blood").read_text()
+    importer = (ROOT / "importer/PlayCaddy.Import.Tests/SyntheticPlaynite.cs").read_text()
+    text = text.replace("@GUID@", re.search(r'SteamPlugin = Guid.Parse\("([^"]+)"\)', importer).group(1))
+    for name, plugin in (("STEAM", "steam-library"), ("SGDB", "steamgriddb")):
+        path = ROOT / "plugins" / plugin
+        text = text.replace(f"@{name}_MANIFEST@", lua((path / "plugin.toml").read_text()))
+        text = text.replace(f"@{name}_SOURCE@", lua((path / "src/main.lua").read_text()))
+    return text
+
+
 def main():
     measure = "--measure" in sys.argv
     tests = [case(name, measure) for name in CASES]
@@ -104,10 +118,14 @@ def main():
         for name in ("workspace.blood", "package.lock"):
             shutil.copy(ROOT / name, copy)
         pathlib.Path(copy, "core/plugins/steam_lua_tests.blood").write_text(HELPERS + "".join(tests))
+        packages = ["core/plugins"]
+        if not measure:
+            pathlib.Path(copy, "tests/integration/steam_host_tests.blood").write_text(host_tests())
+            packages.append("tests/integration")
         fcntl.flock(lock, fcntl.LOCK_EX)
         return subprocess.run(
             [os.path.expanduser("~/.local/blood/blood"), "--db", str(STORES / "steam-lua-native"), "test",
-             "core/plugins", "-k", "steam ", "--engine", "native", "--timeout", "280"],
+             *packages, "-k", "steam ", "--engine", "native", "--timeout", "280"],
             cwd=copy).returncode
 
 

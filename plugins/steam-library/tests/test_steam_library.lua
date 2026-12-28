@@ -70,6 +70,42 @@ local function make_mock_broker(handlers)
     return calls, kv_store
 end
 
+-- Steam's own folders. `files` maps a path to its text; a folder lists the files in it.
+local function steam_disk(files)
+    return function(p)
+        if p.op == "read_file" then
+            return files[p.path] and { content = files[p.path] } or { ok = false, error = "ENOENT" }
+        end
+        local names = {}
+        for path in pairs(files) do
+            if string.sub(path, 1, #p.path) == p.path then
+                names[#names + 1] = string.sub(path, #p.path + 2)
+            end
+        end
+        if #names == 0 then
+            return { ok = false, error = "ENOENT" }
+        end
+        return M.json_encode({ entries = names })
+    end
+end
+
+local function libraries(...)
+    local text = '"libraryfolders"\n{\n'
+    for i, folder in ipairs({ ... }) do
+        text = text .. '"' .. i - 1 .. '" { "path" "' .. string.gsub(folder[1], "\\", "\\\\") .. '" "apps" { '
+            .. string.gsub(folder[2] or "", "%d+", '"%0" "1"') .. ' } }\n'
+    end
+    return text .. "}\n"
+end
+
+local function manifest(appid, flags)
+    return '"AppState" { "appid" "' .. appid .. '" "name" "Game ' .. appid .. '" "installdir" "Game' .. appid .. '" '
+        .. (flags and '"StateFlags" "' .. flags .. '"' or "") .. " }"
+end
+
+local ROOT = "C:\\Steam\\steamapps\\"
+local KEYS = ',"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef"}'
+
 -- ============================================================================
 -- Test 1: VDF Parser (escaped quotes, comments, nested blocks, error cases)
 -- ============================================================================
@@ -164,6 +200,9 @@ run_test("acf_parser_fields_and_stateflags", function()
     check(g2.is_installed == false, "StateFlags=1026 must NOT be marked installed")
     check(g2.install_size == nil, "missing SizeOnDisk should be nil")
 
+    local _, no_flags = M.parse_appmanifest_acf('"AppState" { "appid" "400" "installdir" "Portal" }', "D:\\SteamLibrary")
+    check(no_flags ~= nil, "a manifest without StateFlags says nothing about the install")
+
     -- Missing appid fails cleanly
     local _, err3 = M.parse_appmanifest_acf('"AppState" { "name" "NoId" }', "C:\\Steam")
     check(err3 ~= nil, "missing appid must fail")
@@ -200,7 +239,10 @@ do
         proposals = {}
         make_mock_broker({
             ["http.request"] = function() return { status = 200, body = body } end,
-            ["games.propose"] = function(p) proposals[#proposals + 1] = p end,
+            ["games.propose"] = function(p)
+                proposals[#proposals + 1] = p
+                return { ok = true }
+            end,
         })
         return M.json_decode(library_sync(
             '{"scan_local":false,"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef"}'))
@@ -243,14 +285,32 @@ do
             local res = sync(body)
             check(#proposals == 0 and #res.warnings == 1, "a malformed reply proposes nothing: " .. body)
         end
-        for method, message in pairs({ ["http.request"] = "too large to sync", ["fs.read"] = "too many installed" }) do
-            host_call = function(called)
-                check(called ~= "games.propose", "a library beyond the limit proposes nothing")
-                return called == method and '{"content":"' .. string.rep("x", 700001) .. '"}' or "null"
+        -- One valid installed game beside the refusal: not even that one is written.
+        for case, message in pairs({ web = "too large to sync", thin = "too many games", installed = "too many installed" }) do
+            local disk = { [ROOT .. "libraryfolders.vdf"] = libraries({ "C:\\Steam" }),
+                [ROOT .. "appmanifest_620.acf"] = manifest(620, 4) }
+            local reply = '{"response":{"games":[]}}'
+            if case == "web" then
+                reply = string.rep("x", 700001)
+            elseif case == "thin" then
+                reply = {}
+                for id = 1, 5000 do
+                    reply[id] = '{"appid":' .. id .. "}"
+                end
+                reply = '{"response":{"games":[' .. table.concat(reply, ",") .. "]}}"
+            else
+                disk[ROOT .. "appmanifest_7.acf"] = manifest(7, 4) .. string.rep(" ", 400000)
             end
-            local res = M.json_decode(library_sync('{"steam_id":"76561198000000001","api_key":"0123456789abcdef0123456789abcdef",'
-                .. '"libraryfolders_vdf":"\\"libraryfolders\\" { \\"0\\" { \\"path\\" \\"C:\\" \\"apps\\" { \\"1\\" \\"1\\" } } }"}'))
-            check(res.ok == false and string.find(res.errors[1], message, 1, true), "a library beyond the limit is a visible error")
+            local read = steam_disk(disk)
+            local calls = make_mock_broker({
+                ["fs.read"] = read,
+                ["http.request"] = function() return { status = 200, body = reply } end,
+            })
+            local res = M.json_decode(library_sync('{"steam_root":"C:\\\\Steam"' .. KEYS))
+            check(res.ok == false and string.find(res.errors[1], message, 1, true), case .. ": a visible error")
+            for _, called in ipairs(calls) do
+                check(called.method ~= "games.propose" and called.method ~= "kv.set", case .. ": nothing is written")
+            end
         end
     end)
 end
@@ -293,14 +353,7 @@ run_test("library_sync_merge_and_idempotency", function()
 
     local proposed_records = {}
     local calls = make_mock_broker({
-        ["fs.read"] = function(p)
-            if string.find(p.path, "libraryfolders.vdf", 1, true) then
-                return { content = vdf }
-            elseif string.find(p.path, "appmanifest_620.acf", 1, true) then
-                return { content = acf620 }
-            end
-            error("unexpected path: " .. tostring(p.path))
-        end,
+        ["fs.read"] = steam_disk({ [ROOT .. "libraryfolders.vdf"] = vdf, [ROOT .. "appmanifest_620.acf"] = acf620 }),
         ["http.request"] = function(p)
             check(string.find(p.url, "^https://api%.steampowered%.com/IPlayerService/GetOwnedGames/v1/%?") ~= nil,
                 "must call api.steampowered.com HTTPS endpoint")
@@ -408,20 +461,20 @@ run_test("metadata_actions_ui_and_errors", function()
         slot = "game.badges",
         game = { primary_source = "steam", store_game_id = "620", is_installed = true, install_size = 12884901888 },
     })))
-    check(ui_badges.component == "badges" and #ui_badges.items == 2, "badges slot returns Steam + Installed")
-    check(ui_badges.items[1].label == "Steam", "Steam badge label")
-    check(string.find(ui_badges.items[2].label, "12.0 GB", 1, true) ~= nil, "size formatted in badge")
+    check(ui_badges.component == "badges" and #ui_badges.payload.badges == 2, "badges slot returns Steam + Installed")
+    check(ui_badges.payload.badges[1].label == "Steam", "Steam badge label")
+    check(string.find(ui_badges.payload.badges[2].label, "12.0 GB", 1, true) ~= nil, "size formatted in badge")
 
     local ui_actions = M.json_decode(ui_resolve(M.json_encode({
         slot = "game.context_actions",
         game = { primary_source = "steam", store_game_id = "620", is_installed = true },
     })))
-    check(ui_actions.component == "actions" and #ui_actions.items == 2, "context actions count")
-    check(ui_actions.items[1].label == "Open Steam Store", "open store action")
-    check(ui_actions.items[2].label == "Verify Files" and ui_actions.items[2].enabled == true, "verify files action")
+    check(ui_actions.component == "actions" and #ui_actions.payload.actions == 2, "context actions count")
+    check(ui_actions.payload.actions[1].label == "Open Steam Store", "open store action")
+    check(ui_actions.payload.actions[2].label == "Verify Files", "verify files action")
 
     local ui_settings = M.json_decode(ui_resolve(M.json_encode({ slot = "settings.steam-library" })))
-    check(ui_settings.component == "metadata-rows" and #ui_settings.rows == 4, "settings rows")
+    check(ui_settings.component == "metadata-rows" and #ui_settings.payload.rows == 4, "settings rows")
 
     -- shutdown
     local stop_res = M.json_decode(shutdown("{}"))
@@ -726,24 +779,24 @@ run_test("strict_steam_store_provenance", function()
     make_mock_broker({})
 
     -- Non-Steam (GOG) game with a numeric store_game_id MUST NOT get Steam badges or actions
-    local gog_badges = M.json_decode(ui_resolve(M.json_encode({
+    local gog_badges = ui_resolve(M.json_encode({
         slot = "game.badges",
         game = { primary_source = "gog", store_game_id = "1207658924", is_installed = true },
-    })))
-    check(#gog_badges.items == 0, "GOG game with numeric store_game_id must get 0 Steam badges")
+    }))
+    check(gog_badges == "null", "GOG game with numeric store_game_id must get 0 Steam badges")
 
-    local gog_actions = M.json_decode(ui_resolve(M.json_encode({
+    local gog_actions = ui_resolve(M.json_encode({
         slot = "game.context_actions",
         game = { primary_source = "gog", store_game_id = "1207658924", is_installed = true },
-    })))
-    check(#gog_actions.items == 0, "GOG game with numeric store_game_id must get 0 Steam context actions")
+    }))
+    check(gog_actions == "null", "GOG game with numeric store_game_id must get 0 Steam context actions")
 
     -- Unsourced numeric store_game_id alone must NOT be assumed Steam
-    local unknown_badges = M.json_decode(ui_resolve(M.json_encode({
+    local unknown_badges = ui_resolve(M.json_encode({
         slot = "game.badges",
         game = { store_game_id = "620", is_installed = true },
-    })))
-    check(#unknown_badges.items == 0, "unsourced numeric store_game_id must not be assumed Steam")
+    }))
+    check(unknown_badges == "null", "unsourced numeric store_game_id must not be assumed Steam")
 
     -- Explicit Steam source entry in sources[] MUST resolve Steam badges & actions
     local multi_actions = M.json_decode(ui_resolve(M.json_encode({
@@ -755,7 +808,7 @@ run_test("strict_steam_store_provenance", function()
             is_installed = true,
         },
     })))
-    check(#multi_actions.items == 2 and multi_actions.items[1].params.appid == "620",
+    check(#multi_actions.payload.actions == 2,
         "explicit Steam source entry resolves Steam context actions")
 
     -- Canonical plugin_id primary_source = "steam-library" MUST resolve Steam badges & actions
@@ -763,25 +816,25 @@ run_test("strict_steam_store_provenance", function()
         slot = "game.badges",
         game = { primary_source = "steam-library", store_game_id = "620", is_installed = true },
     })))
-    check(#plugin_src_badges.items == 2, "primary_source='steam-library' must emit Steam badges")
+    check(#plugin_src_badges.payload.badges == 2, "primary_source='steam-library' must emit Steam badges")
 
     local plugin_src_actions = M.json_decode(ui_resolve(M.json_encode({
         slot = "game.context_actions",
         game = { primary_source = "steam-library", store_game_id = "620", is_installed = true },
     })))
-    check(#plugin_src_actions.items == 2 and plugin_src_actions.items[1].params.appid == "620",
+    check(#plugin_src_actions.payload.actions == 2,
         "primary_source='steam-library' must emit Steam context actions")
 
     -- Non-empty non-Steam sources[] MUST reject even when a stray steam_appid field is present
-    local stray_badges = M.json_decode(ui_resolve(M.json_encode({
+    local stray_badges = ui_resolve(M.json_encode({
         slot = "game.badges",
         game = {
             steam_appid = "620",
             sources = { { plugin_id = "gog-library", store_game_id = "1207658924" } },
             is_installed = true,
         },
-    })))
-    check(#stray_badges.items == 0, "non-empty non-Steam sources[] must reject stray steam_appid")
+    }))
+    check(stray_badges == "null", "non-empty non-Steam sources[] must reject stray steam_appid")
 end)
 
 -- ============================================================================
@@ -901,6 +954,132 @@ run_test("spaced_playtime_float_fallback_and_absent_last_played", function()
     check(proposed_by_id["40001"].name == 'Spaced "Game" 1', "escaped name preserved with spaced JSON")
     check(proposed_by_id["40002"] ~= nil and proposed_by_id["40002"].playtime_baseline_s == 750,
         "float playtime_forever: 12.5 must fall back accurately to 750s instead of coercing to 0, got " .. tostring(proposed_by_id["40002"] and proposed_by_id["40002"].playtime_baseline_s))
+end)
+
+-- ============================================================================
+-- Test 17: Only a complete scan may say that a game is not installed
+-- ============================================================================
+
+run_test("only_a_complete_scan_reports_uninstalls", function()
+    local both = libraries({ "C:\\Steam", "620" }, { "D:\\Games", "400" })
+    local other = "D:\\Games\\steamapps\\"
+    local function scan(files)
+        local proposals = {}
+        make_mock_broker({
+            ["fs.read"] = steam_disk(files),
+            ["games.propose"] = function(p)
+                proposals[p.store_game_id] = p
+                return { ok = true }
+            end,
+        })
+        local res = M.json_decode(library_sync('{"force":true,"steam_root":"c:/steam/","owned_games_json":'
+            .. '"{\\"response\\":{\\"games\\":[{\\"appid\\":400},{\\"appid\\":620},{\\"appid\\":220}]}}"}'))
+        return res, proposals
+    end
+    local function complete()
+        return {
+            ["c:/steam/steamapps/libraryfolders.vdf"] = both,
+            [ROOT .. "appmanifest_620.acf"] = manifest(620, 4),
+            [other .. "appmanifest_400.acf"] = manifest(400, 4),
+        }
+    end
+
+    local res, proposals = scan(complete())
+    check(res.local_scan_clean == true and res.local_installed == 2, "both libraries read")
+    check(proposals["220"].is_installed == false, "a complete scan reports what is not installed")
+
+    -- The apps map lists one game; the folder holds a second one.
+    local files = complete()
+    files[ROOT .. "appmanifest_220.acf"] = manifest(220, 4)
+    res, proposals = scan(files)
+    check(res.local_scan_clean == true and proposals["220"].is_installed == true, "every manifest in the folder counts")
+
+    -- A leftover manifest never hides the real install in another library.
+    files[other .. "appmanifest_620.acf"] = manifest(620, 0)
+    res, proposals = scan(files)
+    check(res.local_scan_clean == true and proposals["620"].is_installed == true
+        and proposals["620"].install_directory == "C:\\Steam\\steamapps\\common\\Game620", "the installed copy wins")
+
+    local broken = {
+        ["an empty folder list"] = function(f) f["c:/steam/steamapps/libraryfolders.vdf"] = "" end,
+        ["a list without folders"] = function(f) f["c:/steam/steamapps/libraryfolders.vdf"] = '"libraryfolders" { }' end,
+        ["a folder without a path"] = function(f)
+            f["c:/steam/steamapps/libraryfolders.vdf"] = '"libraryfolders" { "0" { "path" "C:\\\\Steam" } "1" { "label" "D" } }'
+        end,
+        ["an unplugged drive"] = function(f) f[other .. "appmanifest_400.acf"] = nil end,
+        ["a manifest that is gone"] = function(f)
+            f["c:/steam/steamapps/libraryfolders.vdf"] = libraries({ "C:\\Steam", "620 220" }, { "D:\\Games", "400" })
+        end,
+        ["a manifest without StateFlags"] = function(f) f[other .. "appmanifest_400.acf"] = manifest(400) end,
+        ["a manifest of another app"] = function(f) f[other .. "appmanifest_400.acf"] = manifest(500, 4) end,
+        ["a truncated manifest"] = function(f) f[other .. "appmanifest_400.acf"] = '"AppState" { "appid" "400"' end,
+    }
+    for name, spoil in pairs(broken) do
+        files = complete()
+        spoil(files)
+        res, proposals = scan(files)
+        check(res.local_scan_clean == false and #res.warnings > 0, name .. " must leave the scan incomplete")
+        for _, id in ipairs({ "220", "400" }) do
+            local p = proposals[id]
+            check(p.is_installed ~= false and (p.is_installed or p.preserve_local_install_state == true),
+                name .. " must not report " .. id .. " as uninstalled")
+        end
+        check(proposals["500"] == nil, name .. " must not install another app")
+    end
+
+    -- Old Steam versions list only the libraries outside the Steam folder.
+    files = complete()
+    files["c:/steam/steamapps/libraryfolders.vdf"] = '"LibraryFolders" { "1" "D:\\\\Games" }'
+    files["c:/steam/steamapps/appmanifest_620.acf"] = manifest(620, 4)
+    res = scan(files)
+    check(res.local_scan_clean == true and res.local_installed == 2, "the Steam folder itself is always read")
+end)
+
+-- ============================================================================
+-- Test 18: A write counts only when the host confirms it
+-- ============================================================================
+
+run_test("writes_need_a_confirmation", function()
+    local answers = {}
+    local function sync()
+        local saved
+        host_call = function(method, params_json)
+            if method == "kv.set" then
+                saved = M.json_decode(params_json).value
+            end
+            return answers[method] or (method == "kv.get" and '{"found":false}' or '{"ok":true}')
+        end
+        local res = M.json_decode(library_sync(
+            '{"scan_local":false,"owned_games_json":"{\\"response\\":{\\"games\\":[{\\"appid\\":620}]}}"}'))
+        return res, saved
+    end
+    local refusals = { "false", "null", "{}", "[]", '"ok"', '{"accepted":false}', '{"ok":true,"error":"full"}',
+        '{"ok":true,"queued":false}', '{"status":500}', '{"game_id":0}' }
+    for _, raw in ipairs(refusals) do
+        answers = { ["games.propose"] = raw }
+        local res, saved = sync()
+        check(res.ok == false and res.proposed == 0 and saved == nil, raw .. " must not store a fingerprint")
+        answers = { ["kv.set"] = raw }
+        check(#sync().warnings == 1, raw .. " must report the fingerprints as unsaved")
+    end
+    for _, raw in ipairs({ "true", '{"ok":true}', '{"success":true}', '{"accepted":true}', '{"game_id":7}', '{"status":200}' }) do
+        answers = { ["games.propose"] = raw }
+        local res, saved = sync()
+        check(res.ok == true and saved["620"] ~= nil, raw .. " confirms a proposal")
+    end
+
+    local media = '{"appid":"620","game_id":7,"import_media":true,"appdetails_json":"{\\"620\\":{\\"success\\":true,'
+        .. '\\"data\\":{\\"name\\":\\"P\\",\\"background\\":\\"https://cdn.akamai.steamstatic.com/a.jpg\\"}}}"}'
+    for _, raw in ipairs(refusals) do
+        answers = { ["media.import"] = raw }
+        sync()
+        local res = M.json_decode(metadata_resolve(media))
+        check(#res.imported_media == 0 and #res.warnings == 1, raw .. " must not count as an import")
+        answers = { ["launch.request"] = raw }
+        sync()
+        res = M.json_decode(action_invoke('{"action":"steam.open_store","appid":"620"}'))
+        check(res.ok == false, raw .. " must not count as a launch")
+    end
 end)
 
 print("steam-library tests passed: " .. tostring(passed) .. "/" .. tostring(passed))

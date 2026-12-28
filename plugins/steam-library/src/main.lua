@@ -5,10 +5,11 @@ local PLUGIN_ID = "steam-library"
 local MAX_VDF_DEPTH = 32
 -- One sync is one call, and the host allows it 10 million Lua steps. A library that
 -- needs more is refused with an error instead of aborting halfway. The rates are
--- measured (README, Limits): steps per byte read, for everything done with a title.
+-- measured (README, Limits) and cover everything done with a title.
 local SYNC_STEPS = 9800000
-local MANIFEST_STEPS = 35
-local OWNED_STEPS = 14
+local MANIFEST_STEPS, MANIFEST_BYTE_STEPS = 9500, 26
+-- Per byte of the reply, and per title for replies that hold little about each.
+local OWNED_BYTE_STEPS, OWNED_TITLE_STEPS = 14, 4300
 
 local ALLOWED_MEDIA_HOSTS = {
     ["store.steampowered.com"] = true,
@@ -434,7 +435,7 @@ local function rpc(method, params_json)
     elseif raw == nil or raw == '' then
         return nil
     elseif raw == '{"ok":true}' then
-        return { ok = true } -- The usual reply, once per title.
+        return true -- The usual reply to a write, once per title.
     end
     return json_decode(raw)
 end
@@ -444,12 +445,62 @@ local function call(method, params)
     return rpc(method, json_encode(params))
 end
 
--- The reason a broker call did not take effect, or nil.
-local function rejected(reply, err)
-    if not err and type(reply) == 'table' and (reply.ok == false or reply.error ~= nil) then
-        return tostring(reply.error or 'rejected')
+-- What confirms each write besides `true`, `ok` or `success`: a flag or a record's id.
+local CONFIRMED_BY = {
+    ['games.propose'] = { accepted = 'flag', game_id = 'id', id = 'id' },
+    ['media.import'] = { accepted = 'flag', imported = 'flag', media_id = 'id', id = 'id', handle = 'id' },
+    ['kv.set'] = { stored = 'flag', saved = 'flag' },
+    ['launch.request'] = { accepted = 'flag' },
+}
+local FLAGS = { 'ok', 'success', 'accepted', 'imported', 'stored', 'saved', 'queued' }
+
+local function is_record_id(value)
+    return type(value) == 'number' and value > 0 or type(value) == 'string' and value ~= ''
+end
+
+-- The reason a write did not take effect, or nil once the host has confirmed it.
+local function refused(method, reply, err)
+    if err then
+        return err
+    elseif reply == true then
+        return nil
+    elseif type(reply) ~= 'table' then
+        return 'not confirmed by the host'
+    elseif reply.error ~= nil then
+        return tostring(reply.error)
     end
-    return err
+    for _, flag in ipairs(FLAGS) do
+        if reply[flag] == false then
+            return 'refused by the host'
+        end
+    end
+    local status = tonumber(reply.status_code or reply.status)
+    if status and (status < 200 or status >= 300) then
+        return 'HTTP ' .. status
+    end
+    if status or reply.ok == true or reply.success == true then
+        return nil
+    end
+    for field, kind in pairs(CONFIRMED_BY[method] or {}) do
+        if reply[field] == true and kind == 'flag' or kind == 'id' and is_record_id(reply[field]) then
+            return nil
+        end
+    end
+    return 'not confirmed by the host'
+end
+
+-- The library's record of a game, which names the stores it came from.
+local function library_game(id)
+    if type(id) ~= 'number' then
+        return nil
+    end
+    local reply = call('games.query', { game_id = id, include_hidden = true, hide_secondary_duplicates = false })
+    for _, game in ipairs(type(reply) == 'table' and type(reply.games) == 'table' and reply.games or {}) do
+        if type(game) == 'table' and game.id == id then
+            return game
+        end
+    end
+    return nil
 end
 
 -- GET a JSON document; `keep` names the members the caller reads.
@@ -458,7 +509,7 @@ local function http_get(url, keep, max_bytes)
     if not ok or type(raw) ~= 'string' then
         return nil, tostring(raw or 'empty response')
     elseif max_bytes and #raw > max_bytes then
-        return nil, 'the reply is too large to sync (' .. #raw .. ' bytes, limit ' .. max_bytes .. ')'
+        return nil, 'the reply is too large to sync (' .. #raw .. ' bytes, limit ' .. max_bytes .. ')', true
     end
     local reply, err = decode_http(raw, keep)
     if not reply then
@@ -668,10 +719,11 @@ local function parse_libraryfolders_vdf(vdf_text)
     end
     table.sort(keys, function(a, b) return tonumber(a) < tonumber(b) end)
 
-    local folders = {}
+    local folders, bad = {}, nil
     for i = 1, #keys do
         local idx = keys[i]
         local entry = section[idx]
+        local known = #folders
         if type(entry) == "table" then
             local raw_path = vdf_get(entry, "path")
             if type(raw_path) == "string" and trim(raw_path) ~= "" then
@@ -701,8 +753,11 @@ local function parse_libraryfolders_vdf(vdf_text)
                 apps = {},
             }
         end
+        if #folders == known then
+            bad = "library " .. idx .. " has no path"
+        end
     end
-    return folders, nil
+    return folders, #folders == 0 and "no libraries listed" or bad
 end
 
 local function parse_appmanifest_acf(acf_text, library_path)
@@ -721,7 +776,10 @@ local function parse_appmanifest_acf(acf_text, library_path)
     local name = trim(tostring(vdf_get(app, "name") or ""))
     local installdir = trim(tostring(vdf_get(app, "installdir") or ""))
     local size_on_disk = tonumber(vdf_get(app, "SizeOnDisk"))
-    local state_flags = tonumber(vdf_get(app, "StateFlags")) or 0
+    local state_flags = tonumber(vdf_get(app, "StateFlags"))
+    if not state_flags then
+        return nil, "missing or invalid StateFlags"
+    end
     local last_updated = tonumber(vdf_get(app, "LastUpdated"))
 
     -- Steam StateFlags: bit 4 (StateFullyInstalled) marks a ready installation.
@@ -860,11 +918,11 @@ end
 
 -- `revision` must differ whenever `value` does.
 local function save_kv(key, value, revision)
-    return call('kv.set', {
+    return refused('kv.set', call('kv.set', {
         key = key,
         value = value,
         idempotency_key = 'steam-library:kv:' .. key .. ':' .. revision,
-    })
+    }))
 end
 
 local function resolve_config(params)
@@ -887,166 +945,115 @@ local function resolve_config(params)
     }
 end
 
-local function collect_local_games(params, cfg, warnings)
-    local by_appid = {}
-    local folders = {}
-    local had_local_source = false
-    local had_local_error = false
-    local steps_left = SYNC_STEPS
-
-    -- Allow direct VDF payload in params (useful for snapshots/tests) or read via fs.read:steam
-    local vdf_text = params.libraryfolders_vdf
-    if type(vdf_text) ~= "string" and cfg.steam_root ~= "" then
-        local vdf_path = join_path(cfg.steam_root, "steamapps\\libraryfolders.vdf")
-        local res, err = call("fs.read", {
-            scope = "steam",
-            op = "read_file",
-            path = vdf_path,
-        })
-        if err or type(res) ~= "table" or res.ok == false or res.error ~= nil or type(res.content) ~= "string" then
-            had_local_error = true
-            warnings[#warnings + 1] = "libraryfolders.vdf read failed: " .. tostring(err or (type(res) == "table" and res.error) or "empty content")
-        else
-            vdf_text = res.content
-        end
+-- One member of an fs.read reply, or nil and the reason.
+local function read_steam(op, path, member)
+    local reply, err = call('fs.read', { scope = 'steam', op = op, path = path })
+    if err then
+        return nil, err
+    elseif type(reply) ~= 'table' or reply.ok == false or reply.error ~= nil or reply[member] == nil then
+        return nil, tostring(type(reply) == 'table' and reply.error or 'empty reply')
     end
-
-    if type(vdf_text) == "string" and vdf_text ~= "" then
-        local parsed_folders, perr = parse_libraryfolders_vdf(vdf_text)
-        if perr then
-            had_local_error = true
-            warnings[#warnings + 1] = "libraryfolders.vdf parse failed: " .. perr
-        else
-            had_local_source = true
-            folders = parsed_folders
-        end
-    elseif cfg.steam_root ~= "" and not had_local_error then
-        folders = { { index = "0", path = cfg.steam_root, label = "Default", apps = {} } }
-    end
-
-    -- Inline appmanifests table (array of { library_path, content }) supported for deterministic sync
-    if type(params.appmanifests) == "table" then
-        had_local_source = true
-        for i = 1, #params.appmanifests do
-            local item = params.appmanifests[i]
-            if type(item) == "table" and type(item.content) == "string" then
-                local parsed, perr = parse_appmanifest_acf(item.content, item.library_path or cfg.steam_root)
-                if perr then
-                    had_local_error = true
-                    warnings[#warnings + 1] = "appmanifest parse failed: " .. perr
-                else
-                    by_appid[parsed.appid] = parsed
-                end
-            end
-        end
-    end
-
-    for i = 1, #folders do
-        if STATE.cancelled then
-            had_local_error = true
-            break
-        end
-        local folder = folders[i]
-        local steamapps_dir = join_path(folder.path, "steamapps")
-        local appids_to_read = {}
-        local seen = {}
-
-        -- Prefer explicit app IDs listed in libraryfolders.vdf
-        for appid, _ in pairs(folder.apps) do
-            if not seen[appid] then
-                seen[appid] = true
-                appids_to_read[#appids_to_read + 1] = appid
-            end
-        end
-        table.sort(appids_to_read, function(a, b) return tonumber(a) < tonumber(b) end)
-
-        -- Also list steamapps directory if fs.read supports list_dir
-        if #appids_to_read == 0 and type(params.appmanifests) ~= "table" then
-            local dir_res, derr = call("fs.read", {
-                scope = "steam",
-                op = "list_dir",
-                path = steamapps_dir,
-            })
-            local entries_valid = (not derr)
-                and type(dir_res) == "table"
-                and dir_res.ok ~= false
-                and dir_res.error == nil
-                and is_json_array(dir_res.entries)
-            if entries_valid then
-                local entries = dir_res.entries
-                local count = 0
-                for k, v in pairs(entries) do
-                    if type(k) ~= "number" or k < 1 or floor(k) ~= k or type(v) ~= "string" or v == "" then
-                        entries_valid = false
-                        break
-                    end
-                    count = count + 1
-                end
-                if entries_valid and count ~= #entries then
-                    entries_valid = false
-                end
-            end
-            if not entries_valid then
-                had_local_error = true
-                warnings[#warnings + 1] = "steamapps list_dir failed: " .. tostring(derr or (type(dir_res) == "table" and dir_res.error) or "invalid entries")
-            else
-                had_local_source = true
-                for j = 1, #dir_res.entries do
-                    local fname = dir_res.entries[j]
-                    local matched_id = match(fname, "^appmanifest_(%d+)%.acf$")
-                    if matched_id and not seen[matched_id] then
-                        seen[matched_id] = true
-                        appids_to_read[#appids_to_read + 1] = matched_id
-                    end
-                end
-                table.sort(appids_to_read, function(a, b) return tonumber(a) < tonumber(b) end)
-            end
-        end
-
-        for j = 1, #appids_to_read do
-            if STATE.cancelled or steps_left < 0 then
-                had_local_error = true
-                break
-            end
-            local appid = appids_to_read[j]
-            if by_appid[appid] == nil then
-                local acf_path = join_path(steamapps_dir, "appmanifest_" .. appid .. ".acf")
-                local res, rerr = call("fs.read", {
-                        scope = "steam",
-                    op = "read_file",
-                    path = acf_path,
-                })
-                if rerr or type(res) ~= "table" or res.ok == false or res.error ~= nil or type(res.content) ~= "string" then
-                    had_local_error = true
-                    warnings[#warnings + 1] = "appmanifest_" .. appid .. ".acf read failed: " .. tostring(rerr or (type(res) == "table" and res.error) or "empty content")
-                else
-                    steps_left = steps_left - #res.content * MANIFEST_STEPS
-                    local parsed, perr = parse_appmanifest_acf(res.content, folder.path)
-                    if perr then
-                        had_local_error = true
-                        warnings[#warnings + 1] = "appmanifest_" .. appid .. ".acf parse failed: " .. perr
-                    else
-                        by_appid[parsed.appid] = parsed
-                    end
-                end
-            end
-        end
-    end
-
-    local local_scan_clean = had_local_source and (not had_local_error) and (not STATE.cancelled)
-    return by_appid, local_scan_clean, steps_left
+    return reply[member]
 end
 
+local function same_folder(a, b)
+    return a:gsub('/', '\\'):lower() == b:gsub('/', '\\'):lower()
+end
+
+-- Read every manifest of every Steam library: the installed games by appid, and
+-- whether the scan was complete. Only a complete scan may say that a game is not
+-- installed, so whatever is missing, unreadable or odd makes it incomplete.
+local function scan_libraries(steam_root, warnings)
+    local by_appid, complete, steps_left = {}, true, SYNC_STEPS
+    local function incomplete(what, reason)
+        complete = false
+        warnings[#warnings + 1] = what .. ': ' .. tostring(reason)
+    end
+
+    local folders, err
+    local text, unread = read_steam('read_file', join_path(steam_root, 'steamapps\\libraryfolders.vdf'), 'content')
+    if type(text) == 'string' then
+        folders, err = parse_libraryfolders_vdf(text)
+    else
+        err = unread or 'invalid content'
+    end
+    if err then
+        incomplete('libraryfolders.vdf', err)
+        folders = folders or {}
+    end
+    -- Old Steam versions list only the libraries outside the Steam folder.
+    local has_root = false
+    for _, folder in ipairs(folders) do
+        has_root = has_root or same_folder(folder.path, normalize_path(steam_root))
+    end
+    if not has_root then
+        folders[#folders + 1] = { path = steam_root, apps = {} }
+    end
+
+    for _, folder in ipairs(folders) do
+        local steamapps = join_path(folder.path, 'steamapps')
+        local entries, unlisted = read_steam('list_dir', steamapps, 'entries')
+        if not is_json_array(entries) then
+            incomplete(steamapps, unlisted or 'invalid listing')
+            entries = {}
+        end
+        local listed = {}
+        for _, entry in ipairs(entries) do
+            if type(entry) ~= 'string' then
+                incomplete(steamapps, 'invalid listing')
+                break
+            end
+            local appid = match(entry, '^appmanifest_(%d+)%.acf$')
+            if appid then
+                listed[appid] = true
+            end
+        end
+        for appid in pairs(folder.apps) do
+            if not listed[appid] then
+                incomplete(steamapps, 'no manifest for app ' .. appid)
+                break
+            end
+        end
+        for appid in pairs(listed) do
+            if STATE.cancelled or steps_left < 0 then
+                return by_appid, false, steps_left
+            end
+            -- A game moved between libraries can leave an old manifest behind.
+            if not (by_appid[appid] and by_appid[appid].is_installed) then
+                local file = 'appmanifest_' .. appid .. '.acf'
+                local acf, reason = read_steam('read_file', join_path(steamapps, file), 'content')
+                local game
+                if type(acf) == 'string' then
+                    steps_left = steps_left - MANIFEST_STEPS - #acf * MANIFEST_BYTE_STEPS
+                    game, reason = parse_appmanifest_acf(acf, folder.path)
+                end
+                if game and game.appid ~= appid then
+                    game, reason = nil, 'it describes app ' .. game.appid
+                end
+                if game then
+                    by_appid[appid] = game
+                else
+                    incomplete(file, reason or 'invalid content')
+                end
+            end
+        end
+    end
+    return by_appid, complete, steps_left
+end
+
+-- The owned games, or none and the reason when the library is too large to sync.
 local function collect_web_games(params, cfg, steps_left, warnings, errors)
     local doc, err
     if type(params.owned_games_json) == 'string' then
         doc, err = json_decode(params.owned_games_json, OWNED_KEEP)
     elseif is_valid_api_key(cfg.api_key) and is_digits(cfg.steam_id) then
-        local reply
-        reply, err = http_get('https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key=' .. cfg.api_key
+        local reply, too_large
+        reply, err, too_large = http_get('https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key=' .. cfg.api_key
             .. '&steamid=' .. cfg.steam_id .. '&include_appinfo=1&include_played_free_games='
-            .. (cfg.include_free_games and '1' or '0') .. '&format=json', OWNED_KEEP, floor(steps_left / OWNED_STEPS))
-        if not reply then
+            .. (cfg.include_free_games and '1' or '0') .. '&format=json', OWNED_KEEP, floor(steps_left / OWNED_BYTE_STEPS))
+        if too_large then
+            return {}, err
+        elseif not reply then
             errors[#errors + 1] = 'Steam Web API request failed: ' .. err
             return {}
         end
@@ -1106,9 +1113,8 @@ local function proposal_json(appid, name, fields, preserve_local, fingerprint)
     return concat(parts)
 end
 
--- Propose one game unless its fingerprint is unchanged.
--- Returns the fingerprint, whether it was proposed, and an error.
-local function sync_game(appid, game, loc, scan_clean, known, force)
+-- A game's fingerprint, and its games.propose request unless that is unchanged.
+local function prepare_game(appid, game, loc, scan_clean, known, force)
     local name = loc and loc.name or trim(game.name)
     if name == '' then
         name = 'Steam App ' .. appid
@@ -1131,20 +1137,16 @@ local function sync_game(appid, game, loc, scan_clean, known, force)
     local fingerprint = stable_hash_hex(concat(
         { appid, name, installed, directory, size, playtime, updated, played }, '|'))
     if known == fingerprint and not force then
-        return fingerprint, false
+        return fingerprint
     end
-    local err = rejected(rpc('games.propose', proposal_json(appid, name, {
+    return fingerprint, proposal_json(appid, name, {
         ',"is_installed":', installed,
         ',"install_directory":', directory,
         ',"install_size":', size,
         ',"last_updated":', updated,
         ',"playtime_baseline_s":', playtime,
         ',"last_activity_unix":', played,
-    }, preserve_local, fingerprint)))
-    if err then
-        return nil, false, 'games.propose failed for appid ' .. appid .. ': ' .. err
-    end
-    return fingerprint, true
+    }, preserve_local, fingerprint)
 end
 
 local function run_sync(params)
@@ -1154,19 +1156,25 @@ local function run_sync(params)
     report_progress(0, 100, 'running', 'Starting Steam library sync')
 
     local by_appid, scan_clean, steps_left = {}, false, SYNC_STEPS
-    if cfg.scan_local then
-        by_appid, scan_clean, steps_left = collect_local_games(params, cfg, warnings)
-        if steps_left < 0 then
-            errors[#errors + 1] = 'too many installed games to sync'
-            by_appid = {}
+    if cfg.scan_local and cfg.steam_root ~= '' then
+        by_appid, scan_clean, steps_left = scan_libraries(cfg.steam_root, warnings)
+    end
+    local games, refusal = {}, nil
+    if steps_left < 0 then
+        refusal = 'too many installed games to sync'
+    elseif cfg.sync_web_api and not STATE.cancelled then
+        report_progress(30, 100, 'running', 'Fetching Steam Web API owned games')
+        games, refusal = collect_web_games(params, cfg, steps_left, warnings, errors)
+        if #games * OWNED_TITLE_STEPS > steps_left then
+            refusal = 'too many games to sync (' .. #games .. ')'
         end
     end
-    local web = {}
-    if cfg.sync_web_api and steps_left >= 0 and not STATE.cancelled then
-        report_progress(30, 100, 'running', 'Fetching Steam Web API owned games')
-        web = collect_web_games(params, cfg, steps_left, warnings, errors)
+    if refusal then
+        -- Half a library would look like a whole one: propose and store nothing.
+        errors[#errors + 1] = refusal
+        games, by_appid = {}, {}
     end
-    local games = merge_games(web, by_appid)
+    games = merge_games(games, by_appid)
 
     -- One entry per title; titles this sync did not see keep theirs.
     local fingerprints = load_kv('sync_fingerprints')
@@ -1185,10 +1193,10 @@ local function run_sync(params)
         warnings = warnings,
         errors = errors,
     }
+    -- Prepare every request before sending the first: preparing is what costs, so a
+    -- call the host stops for its steps has proposed nothing.
+    local pending = {}
     for i = 1, #games do
-        if STATE.cancelled then
-            break
-        end
         local game = games[i]
         local appid = string.format('%.0f', game.appid)
         local loc = by_appid[appid]
@@ -1198,22 +1206,38 @@ local function run_sync(params)
         if not game.local_only then
             summary.web_owned = summary.web_owned + 1
         end
-        local fingerprint, proposed, err = sync_game(appid, game, loc, scan_clean, fingerprints[appid], cfg.force)
-        fingerprints[appid] = fingerprint
-        if err then
-            errors[#errors + 1] = err
-        elseif proposed then
-            summary.proposed = summary.proposed + 1
+        local fingerprint, request = prepare_game(appid, game, loc, scan_clean, fingerprints[appid], cfg.force)
+        if request then
+            pending[#pending + 1] = { appid = appid, fingerprint = fingerprint, request = request }
         else
             summary.skipped_unchanged = summary.skipped_unchanged + 1
         end
     end
-    if summary.proposed > 0 then
+    local changed = false
+    for i = 1, #pending do
+        if STATE.cancelled then
+            break
+        end
+        local title = pending[i]
+        local err = refused('games.propose', rpc('games.propose', title.request))
+        if err then
+            errors[#errors + 1] = 'games.propose failed for appid ' .. title.appid .. ': ' .. err
+            title.fingerprint = nil
+        else
+            summary.proposed = summary.proposed + 1
+        end
+        changed = changed or fingerprints[title.appid] ~= title.fingerprint
+        fingerprints[title.appid] = title.fingerprint
+    end
+    if changed then
         local all = {}
         for _, fingerprint in pairs(fingerprints) do
             all[#all + 1] = fingerprint
         end
-        save_kv('sync_fingerprints', fingerprints, stable_hash_hex(concat(all)))
+        local unsaved = save_kv('sync_fingerprints', fingerprints, stable_hash_hex(concat(all)))
+        if unsaved then
+            warnings[#warnings + 1] = 'the next sync proposes these games again: ' .. unsaved
+        end
     end
     if STATE.cancelled then
         summary.cancelled, summary.ok = true, false
@@ -1226,6 +1250,72 @@ local function run_sync(params)
     report_progress(100, 100, summary.ok and 'succeeded' or 'failed',
         'Steam sync: ' .. summary.proposed .. ' updated, ' .. summary.skipped_unchanged .. ' unchanged')
     return summary
+end
+
+-- Every id a Steam game can carry: the store, this plugin, and Playnite's Steam
+-- library, which the importer copies for each migrated game.
+local STEAM_SOURCES = {
+    ['steam'] = true,
+    ['steam-library'] = true,
+    ['cb91dfc9-b977-43bf-8e70-55f46e410fab'] = true,
+}
+
+local function is_steam_source_id(val)
+    return STEAM_SOURCES[val] == true
+end
+
+--- Require explicit Steam store provenance; never treat
+--- arbitrary numeric store IDs from GOG/Epic/IGDB/etc. as Steam AppIDs, and reject
+--- non-empty non-Steam sources[] even if a stray steam_appid field is present.
+local function resolve_steam_provenance(game)
+    if type(game) ~= "table" then return false, "" end
+    local src = string.lower(trim(tostring(game.primary_source or game.source or "")))
+    local pid = string.lower(trim(tostring(game.plugin_id or "")))
+
+    -- If game.sources is non-empty, require an explicit Steam source entry inside it.
+    if type(game.sources) == "table" and #game.sources > 0 then
+        for i = 1, #game.sources do
+            local entry = game.sources[i]
+            if type(entry) == "table" then
+                local esrc = string.lower(trim(tostring(entry.source or entry.provider or "")))
+                local epid = string.lower(trim(tostring(entry.plugin_id or "")))
+                if is_steam_source_id(esrc) or is_steam_source_id(epid) then
+                    local candidate = trim(tostring(entry.store_game_id or entry.appid or ""))
+                    return true, is_digits(candidate) and candidate or ""
+                end
+            end
+        end
+        return false, ""
+    end
+
+    if is_steam_source_id(src) or is_steam_source_id(pid) then
+        local candidate = trim(tostring(game.steam_appid or game.store_game_id or game.appid or ""))
+        return true, is_digits(candidate) and candidate or ""
+    end
+
+    -- Allow explicit steam_appid only when no conflicting non-Steam source is declared
+    local explicit_steam_id = trim(tostring(game.steam_appid or ""))
+    if src == "" and pid == "" and is_digits(explicit_steam_id) then
+        return true, explicit_steam_id
+    end
+
+    return false, ""
+end
+
+-- The AppID of the game a call is about. The app sends only the game's own id.
+local function steam_game(params)
+    params.plugin_id = nil -- Names the plugin the call is for, not the game's store.
+    local game = type(params.game) == 'table' and params.game or library_game(params.game_id) or params
+    local is_steam, appid = resolve_steam_provenance(game)
+    return game, is_steam, appid
+end
+
+local function requested_appid(params)
+    if params.appid ~= nil then
+        return trim(tostring(params.appid))
+    end
+    local _, _, appid = steam_game(params)
+    return appid
 end
 
 -- ============================================================================
@@ -1274,7 +1364,7 @@ function metadata_resolve(params_json)
     if err or type(params) ~= "table" then
         return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
     end
-    local appid = trim(tostring(params.store_game_id or params.appid or ""))
+    local appid = trim(tostring(params.store_game_id or requested_appid(params)))
     if not is_digits(appid) then
         return json_encode({ ok = false, error = "missing or non-numeric Steam appid" })
     end
@@ -1310,7 +1400,7 @@ function metadata_resolve(params_json)
         if not is_allowed_media_https_url(meta.background) then
             warnings[1] = "rejected undeclared media URL for background"
         else
-            local merr = rejected(call("media.import", {
+            local merr = refused("media.import", call("media.import", {
                 idempotency_key = "steam-library:media:" .. target_game .. ":" .. appid .. ":background:" .. stable_hash_hex(meta.background),
                 game_id = params.game_id,
                 external_id = params.external_id,
@@ -1345,11 +1435,7 @@ local function next_persisted_launch_token(params)
     local cur = STATE.launch_seq
     if persisted > cur then cur = persisted end
     local next_seq = floor(cur) + 1
-    local sres, serr = save_kv("launch_seq", next_seq, next_seq)
-    -- Require affirmative persistence acknowledgement; reject false, null, {}, nil, or any error.
-    local ack_ok = (not serr)
-        and (sres == true or (type(sres) == "table" and sres.ok == true and sres.error == nil))
-    if not ack_ok then
+    if save_kv("launch_seq", next_seq, next_seq) then
         return nil, "launch_seq_persist_failed"
     end
     STATE.launch_seq = next_seq
@@ -1365,7 +1451,7 @@ function action_invoke(params_json)
     if err or type(params) ~= "table" then
         return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
     end
-    local action = tostring(params.action or "")
+    local action = tostring(params.action or params.action_id or "")
     if action == "steam.sync" then
         return json_encode(run_sync(params))
     elseif action == "steam.scan_local" then
@@ -1373,9 +1459,9 @@ function action_invoke(params_json)
         params.sync_web_api = false
         return json_encode(run_sync(params))
     elseif action == "steam.open_store" or action == "steam.verify_files" then
-        local appid = trim(tostring(params.appid or params.store_game_id or ""))
+        local appid = requested_appid(params)
         if not is_digits(appid) then
-            return json_encode({ ok = false, action = action, error = "missing or invalid Steam appid" })
+            return json_encode({ ok = false, action = action, error = "not a Steam game" })
         end
         local uri = action == "steam.open_store"
             and ("steam://store/" .. appid)
@@ -1384,7 +1470,7 @@ function action_invoke(params_json)
         if tok_err or not req_token then
             return json_encode({ ok = false, action = action, appid = appid, error = tok_err or "launch_seq_persist_failed" })
         end
-        local lerr = rejected(call("launch.request", {
+        local lerr = refused("launch.request", call("launch.request", {
             idempotency_key = "steam-library:action:" .. action .. ":" .. appid .. ":" .. stable_hash_hex(req_token),
             action_type = "url",
             path = uri,
@@ -1428,46 +1514,8 @@ local function format_bytes_gb(bytes)
     return tostring(floor(bytes)) .. " B"
 end
 
-local function is_steam_source_id(val)
-    return val == "steam" or val == PLUGIN_ID
-end
-
---- Require explicit Steam store provenance ("steam" or "steam-library"); never treat
---- arbitrary numeric store IDs from GOG/Epic/IGDB/etc. as Steam AppIDs, and reject
---- non-empty non-Steam sources[] even if a stray steam_appid field is present.
-local function resolve_steam_provenance(game)
-    if type(game) ~= "table" then return false, "" end
-    local src = string.lower(trim(tostring(game.primary_source or game.source or "")))
-    local pid = string.lower(trim(tostring(game.plugin_id or "")))
-
-    -- If game.sources is non-empty, require an explicit Steam source entry inside it.
-    if type(game.sources) == "table" and #game.sources > 0 then
-        for i = 1, #game.sources do
-            local entry = game.sources[i]
-            if type(entry) == "table" then
-                local esrc = string.lower(trim(tostring(entry.source or entry.provider or "")))
-                local epid = string.lower(trim(tostring(entry.plugin_id or "")))
-                if is_steam_source_id(esrc) or is_steam_source_id(epid) then
-                    local candidate = trim(tostring(entry.store_game_id or entry.appid or ""))
-                    return true, is_digits(candidate) and candidate or ""
-                end
-            end
-        end
-        return false, ""
-    end
-
-    if is_steam_source_id(src) or is_steam_source_id(pid) then
-        local candidate = trim(tostring(game.steam_appid or game.store_game_id or game.appid or ""))
-        return true, is_digits(candidate) and candidate or ""
-    end
-
-    -- Allow explicit steam_appid only when no conflicting non-Steam source is declared
-    local explicit_steam_id = trim(tostring(game.steam_appid or ""))
-    if src == "" and pid == "" and is_digits(explicit_steam_id) then
-        return true, explicit_steam_id
-    end
-
-    return false, ""
+local function ui(slot, component, payload)
+    return json_encode({ slot = slot, component = component, payload = payload })
 end
 
 function ui_resolve(params_json)
@@ -1475,74 +1523,40 @@ function ui_resolve(params_json)
     if err or type(params) ~= "table" then
         return json_encode({ ok = false, error = "invalid params: " .. tostring(err) })
     end
-    local slot = tostring(params.slot or "")
-    local game = type(params.game) == "table" and params.game or params
-    local is_steam, appid = resolve_steam_provenance(game)
-
-    if slot == "game.badges" then
-        local badges = json_array({})
-        if is_steam then
-            badges[#badges + 1] = { id = "steam-store", label = "Steam", tone = "brand-steam" }
-            if game.is_installed == true then
-                local size_label = format_bytes_gb(tonumber(game.install_size))
-                badges[#badges + 1] = {
-                    id = "steam-installed",
-                    label = size_label and ("Installed (" .. size_label .. ")") or "Installed",
-                    tone = "positive",
-                }
-            end
-        end
-        return json_encode({
-            slot = "game.badges",
-            component = "badges",
-            items = badges,
-        })
-    elseif slot == "game.context_actions" then
-        local actions = json_array({})
-        if is_steam and is_digits(appid) then
-            actions[#actions + 1] = {
-                id = "steam.open_store",
-                label = "Open Steam Store",
-                action = "steam.open_store",
-                params = { appid = appid },
-                enabled = true,
-            }
-            actions[#actions + 1] = {
-                id = "steam.verify_files",
-                label = "Verify Files",
-                action = "steam.verify_files",
-                params = { appid = appid },
-                enabled = game.is_installed == true,
-            }
-        end
-        return json_encode({
-            slot = "game.context_actions",
-            component = "actions",
-            items = actions,
-        })
-    elseif slot == "settings.steam-library" then
-        local rows = json_array({
-            { label = "Steam Root", value = STATE.steam_root ~= "" and STATE.steam_root or "Auto-detect" },
-            { label = "SteamID64", value = STATE.steam_id ~= "" and STATE.steam_id or "Not configured" },
-            { label = "Web API Key", value = STATE.has_api_key and "Configured (DPAPI)" or "Not configured" },
+    local slot = params.slot
+    if slot == 'settings.steam-library' then
+        local last = STATE.last_sync_summary
+        return ui(slot, 'metadata-rows', { rows = json_array({
+            { label = 'Steam Root', value = STATE.steam_root ~= '' and STATE.steam_root or 'Not configured' },
+            { label = 'SteamID64', value = STATE.steam_id ~= '' and STATE.steam_id or 'Not configured' },
+            { label = 'Web API Key', value = STATE.has_api_key and 'Configured (DPAPI)' or 'Not configured' },
             {
-                label = "Last Sync",
-                value = STATE.last_sync_summary
-                    and (tostring(STATE.last_sync_summary.total_discovered or 0) .. " games (" .. tostring(STATE.last_sync_summary.local_installed or 0) .. " installed)")
-                    or "Never",
+                label = 'Last Sync',
+                value = last and last.total_discovered .. ' games (' .. last.local_installed .. ' installed)' or 'Never',
             },
-        })
-        return json_encode({
-            slot = "settings.steam-library",
-            component = "metadata-rows",
-            rows = rows,
-        })
+        }) })
+    elseif slot ~= 'game.badges' and slot ~= 'game.context_actions' then
+        return 'null'
     end
 
-    return json_encode({
-        slot = slot,
-        items = json_array({}),
-    })
+    local game, is_steam, appid = steam_game(params)
+    if not is_steam then
+        return 'null'
+    elseif slot == 'game.badges' then
+        local badges = json_array({ { label = 'Steam', tone = 'accent' } })
+        if game.is_installed == true then
+            local size = format_bytes_gb(tonumber(game.install_size))
+            badges[2] = { label = size and 'Installed (' .. size .. ')' or 'Installed', tone = 'success' }
+        end
+        return ui(slot, 'badges', { badges = badges })
+    elseif appid == '' then
+        return 'null'
+    end
+    local actions = json_array({ { id = 'steam.open_store', label = 'Open Steam Store' } })
+    if game.is_installed == true then
+        actions[2] = { id = 'steam.verify_files', label = 'Verify Files' }
+    end
+    return ui(slot, 'actions', { actions = actions })
 end
 
 -- Export pure helpers for unit tests without polluting Protocol v1 globals.

@@ -269,12 +269,12 @@ run_test("ui_resolve_and_shutdown", function()
         slot = "game.context_actions",
         game = { id = 42, name = "Portal 2", primary_source = "steam", store_game_id = "620" },
     })))
-    check(ui_actions.component == "actions" and #ui_actions.items == 1, "context action present")
-    check(ui_actions.items[1].action == "steamgriddb.fetch_artwork", "action id")
-    check(ui_actions.items[1].params.steam_appid == "620", "steam_appid passed through")
+    check(ui_actions.component == "actions" and #ui_actions.payload.actions == 1, "context action present")
+    check(ui_actions.payload.actions[1].id == "steamgriddb.fetch_artwork", "action id")
+    check(ui_resolve('{"slot":"game.context_actions"}') == "null", "nothing to fetch without a game")
 
     local ui_settings = M.json_decode(ui_resolve(M.json_encode({ slot = "settings.steamgriddb" })))
-    check(ui_settings.component == "metadata-rows" and #ui_settings.rows == 4, "settings rows present")
+    check(ui_settings.component == "metadata-rows" and #ui_settings.payload.rows == 4, "settings rows present")
 
     local stop_res = M.json_decode(shutdown("{}"))
     check(stop_res.ok == true, "shutdown ok")
@@ -458,6 +458,18 @@ run_test("structured_import_rejection_partial_batch_and_429_lookup", function()
     check(r_rej.ok == false and r_rej.status == "failed", "structured media.import ok=false must fail")
     check(#r_rej.imported == 0, "rejected media.import must NOT be counted as imported")
 
+    -- Any reply that does not confirm the import counts as a refusal too.
+    local broker, answer = host_call, nil
+    host_call = function(method, params_json)
+        return method == "media.import" and answer or broker(method, params_json)
+    end
+    for raw, count in pairs({ ["false"] = 0, ["null"] = 0, ["{}"] = 0, ['{"accepted":false}'] = 0,
+        ["true"] = 1, ['{"media_id":9}'] = 1, ['{"imported":true}'] = 1 }) do
+        answer = raw
+        local res = M.json_decode(metadata_resolve('{"api_key":"sgdb_key","game_id":10,"steam_appid":"620"}'))
+        check(#res.imported == count and res.ok == (count == 1), raw .. " imports " .. count)
+    end
+
     -- Case B: Batch where all items are 'partial' (cover ok, heroes HTTP 500) -> batch status 'partial', NOT 'succeeded'
     make_mock_broker({
         ["http.request"] = function(p)
@@ -523,12 +535,6 @@ run_test("consistent_steam_provenance", function()
     })))
     check(r_sl.ok == true and r_sl.sgdb_game.matched_by == "steam_appid", "primary_source='steam-library' resolves via /games/steam/620")
 
-    local ui_sl = M.json_decode(ui_resolve(M.json_encode({
-        slot = "game.context_actions",
-        game = { id = 1, source = "steam-library", store_game_id = "620", name = "Portal 2" },
-    })))
-    check(#ui_sl.items == 1 and ui_sl.items[1].params.steam_appid == "620", "ui_resolve passes steam_appid for source='steam-library'")
-
     -- 2. Non-empty non-Steam sources[] MUST reject stray steam_appid and fall back to title search
     requested_urls = {}
     local r_gog = M.json_decode(metadata_resolve(M.json_encode({
@@ -545,18 +551,6 @@ run_test("consistent_steam_provenance", function()
         "non-Steam sources[] with stray steam_appid must fall back to title_search")
     check(string.find(requested_urls[1], "/search/autocomplete/", 1, true) ~= nil,
         "must NOT request /games/steam/620 when sources[] contains only non-Steam entries")
-
-    local ui_gog = M.json_decode(ui_resolve(M.json_encode({
-        slot = "game.context_actions",
-        game = {
-            id = 2,
-            name = "The Witcher 3",
-            steam_appid = "620",
-            sources = { { plugin_id = "gog-library", store_game_id = "1207658924" } },
-        },
-    })))
-    check(#ui_gog.items == 1 and ui_gog.items[1].params.steam_appid == nil,
-        "ui_resolve must omit stray steam_appid when sources[] contains only non-Steam entries")
 end)
 
 -- ============================================================================

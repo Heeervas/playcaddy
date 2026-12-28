@@ -25,16 +25,18 @@ local ESCAPE = { ['\n'] = '\\n', ['\t'] = '\\t', ['"'] = '\\"', ['\\'] = '\\\\' 
 OWNED, MANIFEST = OWNED:gsub('[%c"\\]', ESCAPE), MANIFEST:gsub('[%c"\\]', ESCAPE)
 
 function stress_prepare(installed, owned)
-    local apps, games, known = {}, {}, {}
+    local apps, games, known, names = {}, {}, {}, {}
     files, total = {}, installed + owned
     for i = 1, installed do
         local id = 100000 + i
         apps[i] = '\\"' .. id .. '\\" \\"1\\"'
         files['appmanifest_' .. id] = '{"content":"' .. string.format(MANIFEST, id, id, id) .. '"}'
+        names[i] = '"appmanifest_' .. id .. '.acf"'
         known[i] = '"' .. id .. '":"0123456789abcdef"'
     end
     files.libraryfolders = '{"content":"\\"libraryfolders\\" { \\"0\\" { \\"path\\" \\"C:\\\\\\\\Steam\\" \\"apps\\" { '
         .. table.concat(apps, ' ') .. ' } } }"}'
+    files.listing = '{"ok":true,"entries":[' .. table.concat(names, ',') .. ']}'
     for i = 1, owned do
         games[i] = string.format(OWNED, 200000 + i, i, i, i)
         known[#known + 1] = '"' .. 200000 + i .. '":"0123456789abcdef"'
@@ -50,7 +52,7 @@ function host_call(method, params)
     if method == 'http.request' then
         return reply
     elseif method == 'fs.read' then
-        return files[params:match('(%w+)%.vdf') or params:match('(appmanifest_%d+)')]
+        return files[params:match('(%w+)%.vdf') or params:match('(appmanifest_%d+)') or 'listing']
     elseif method == 'kv.get' then
         return params:find('"sync_fingerprints"', 1, true) and stored or '{"found":false}'
     elseif method == 'games.propose' then
@@ -63,7 +65,8 @@ function stress_run()
     proposed = 0
     local result = library_sync('{"steam_root":"C:\\\\Steam","steam_id":"76561198000000001",'
         .. '"api_key":"0123456789abcdef0123456789abcdef"}')
-    assert(proposed == total and result:find('"ok":true', 1, true), result:sub(1, 300))
+    assert(proposed == total and result:find('"ok":true', 1, true) and result:find('"local_scan_clean":true', 1, true),
+        result:sub(1, 300))
 end
 
 function stress_endless()
