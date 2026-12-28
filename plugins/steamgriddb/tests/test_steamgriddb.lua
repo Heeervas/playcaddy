@@ -120,9 +120,12 @@ run_test("artwork_ranking_and_nsfw_filter", function()
 
     local logos = {
         { id = 40, url = "https://cdn2.steamgriddb.com/logo/l1.webp", width = 800, height = 300, score = 3, nsfw = false, mime = "image/webp" },
-        { id = 41, url = "https://cdn2.steamgriddb.com/logo/l2.png", width = 800, height = 300, score = 3, nsfw = false, mime = "image/png" },
+        { id = 41, url = "https://cdn2.steamgriddb.com/logo/l2.png", width = 800, height = 300, score = 3, nsfw = false, mime = "image/png", style = "white" },
+        { id = 42, url = "https://cdn2.steamgriddb.com/logo/l3.jpg", width = 800, height = 300, score = 50, nsfw = false, mime = "image/jpeg", style = "white" },
+        { id = 43, url = "https://cdn2.steamgriddb.com/logo/l4.png", width = 800, height = 300, score = 20, nsfw = false, mime = "image/png", style = "black" },
+        { id = 44, url = "https://cdn2.steamgriddb.com/logo/l5.png", width = 400, height = 400, score = 20, nsfw = false, mime = "image/png", style = "white" },
     }
-    check(order(logos, "logo") == "41,40", "transparent PNG logo preferred over webp on equal score")
+    check(order(logos, "logo") == "41,43,44,40", "landscape white PNG logo beats black, square, webp, and rejects opaque jpeg")
 end)
 
 -- ============================================================================
@@ -321,7 +324,7 @@ run_test("expanded_search_and_clean_art", function()
         },
         ["/logos/game/6?"] = {
             asset(13, 30, 800, 300, { mime = "image/webp" }), asset(14, 1, 800, 300, { style = "official" }),
-            asset(15, 20, 800, 300, { style = "white_logo" }),
+            asset(15, 20, 800, 300, { style = "white" }),
         },
     }
     local _, kv = make_mock_broker({
@@ -340,7 +343,7 @@ run_test("expanded_search_and_clean_art", function()
     local result = M.json_decode(metadata_resolve('{"game_id":1,"name":"GTA VI","allow_nsfw":true,"allow_humor":true,"allow_epilepsy":true}'))
     check(result.ok and result.sgdb_game.id == 6 and #result.imported == 3, "expanded match, all three clean roles")
     check(#urls == 5 and urls[1]:find("/GTA%20VI", 1, true) and urls[3]:find("dimensions=600x900&", 1, true), "original first, vertical grids")
-    for i, id in ipairs({ 8, 12, 15 }) do
+    for i, id in ipairs({ 8, 11, 15 }) do
         check(urls[i + 2]:find("nsfw=false&humor=false&epilepsy=false", 1, true), "always request safe artwork")
         check(result.imported[i].asset_id == tostring(id), "expected clean asset " .. id)
     end

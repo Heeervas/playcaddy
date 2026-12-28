@@ -462,17 +462,26 @@ end
 -- Artwork filtering and ranking
 -- ============================================================================
 
-local STYLE = { alternate = 2, white_logo = 2, official = 2, material = 0, blurred = 0, no_logo = 0 }
+local STYLE = { alternate = 2, white_logo = 2, white = 2, official = 2, black = 0, material = 0, blurred = 0, no_logo = 0 }
 
--- A banner is never a cover, even if it's the only result. Keep less common aspect ratios as fallbacks.
+-- A banner is never a cover, even if it's the only result. Prefer exact PlayCaddy slot ratios:
+-- 600x900 vertical covers, 16:9..2.5:1 widescreen heroes, and landscape transparent PNG logos.
 local function shape_rank(kind, w, h)
     if kind == "logo" then
+        if w > 0 and h > 0 then
+            local r = w / h
+            if r >= 1.4 and r <= 4.5 then
+                return 3
+            end
+            return w > h and 2 or 1
+        end
         return 1
     elseif w <= 0 or h <= 0 then
         return nil
     elseif kind == "hero" then
         if w > h then
-            return w * 9 >= h * 16 and 2 or 1
+            local r = w / h
+            return (r >= 1.55 and r <= 2.5) and 2 or 1
         end
     elseif w < h then
         if w == 600 and h == 900 then
@@ -490,7 +499,11 @@ local function score_asset(item, kind)
         return nil
     end
     local mime = string.lower(tostring(item.mime or ""))
-    local still = item.animated ~= true and item.type ~= "animated" and (mime == "image/png" or mime == "image/jpeg")
+    if kind == "logo" and (mime == "image/jpeg" or mime == "image/jpg") then
+        return nil
+    end
+    local format_ok = kind == "logo" and mime == "image/png" or (mime == "image/png" or mime == "image/jpeg")
+    local still = item.animated ~= true and item.type ~= "animated" and format_ok
     local votes = tonumber(item.upvotes)
     if votes then
         votes = votes - (tonumber(item.downvotes) or 0)

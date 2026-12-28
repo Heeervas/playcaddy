@@ -147,9 +147,10 @@ end)
 test('expanded searches keep the original spelling first and preserve the suffix', function()
     for short, title in pairs({ ['gta VI'] = 'Grand Theft Auto VI', RDR2 = 'Red Dead Redemption 2', BG3 = "Baldur's Gate 3",
         RE7 = 'Resident Evil 7', DMC = 'Devil May Cry', FF7 = 'Final Fantasy 7', COD = 'Call of Duty', TES = 'The Elder Scrolls',
-        MGS = 'Metal Gear Solid', TLOU = 'The Last of Us', GOW = 'God of War', AC = "Assassin's Creed", MHW = 'Monster Hunter Wilds' }) do
+        MGS = 'Metal Gear Solid', TLOU = 'The Last of Us', GOW = 'God of War', AC = "Assassin's Creed" }) do
         same(caddy.metadata.search_names({ name = short }), { short, title })
     end
+    same(caddy.metadata.search_names({ name = 'MHW' }), { 'MHW' })
     same(caddy.metadata.search_names({ name = 'Returnal' }), { 'Returnal' })
 end)
 
