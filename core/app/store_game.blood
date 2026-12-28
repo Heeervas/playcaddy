@@ -24,6 +24,8 @@ priv const GAME_GONE: u64 = 30 * SECOND
 priv struct StoreGame {
     plan: playcaddy.launch.LaunchPlan,
     folders: Vec<str>,
+    idle_steam: Option<str> = .None,
+    dispatched_ns: i64,
     /// Programs that ran before he asked are not this game starting.
     since_ns: i64,
     asked: u64,
@@ -71,13 +73,19 @@ priv fn own_folders(mut db: playcaddy.db.Database, id: i64) -> Vec<str> needs { 
 priv fn begin_store_game(mut app: AppRuntime, mut db: playcaddy.db.Database, plan: playcaddy.launch.LaunchPlan)
     needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
     let folders = own_folders(mut db, plan.game_id)?
+    let idle_steam: Option<str> = if folders.is_empty() { .None } else { idle_client(plan, auto_close(mut db)) }
     let since_ns = std.time.wall_ns()
-    if app.store_game is .Some(before) && before.plan.game_id == plan.game_id { since_ns = before.since_ns }
     GameHost.start(plan)?
+    let dispatched_ns = std.time.wall_ns()
+    if app.store_game is .Some(before) && before.plan.game_id == plan.game_id {
+        since_ns = before.since_ns
+        dispatched_ns = before.dispatched_ns
+        idle_steam = if before.plan.target == plan.target { before.idle_steam.clone() } else { .None }
+    }
     let asked = std.sys.Clock.now()
     app.store_game = .None
     if !folders.is_empty() {
-        app.store_game = .Some(StoreGame { plan: plan.clone(), folders, since_ns, asked, next_look: asked + 2 * SECOND, seen: asked })
+        app.store_game = .Some(StoreGame { plan: plan.clone(), folders, idle_steam, since_ns, dispatched_ns, asked, next_look: asked + 2 * SECOND, seen: asked })
     }
 }
 
@@ -85,15 +93,20 @@ priv fn begin_store_game(mut app: AppRuntime, mut db: playcaddy.db.Database, pla
 priv fn waits_for_store(app: AppRuntime) -> bool { app.store_game.is_some() }
 
 /// Looks, when it is time, whether the store's game has started or ended.
-pub fn AppRuntime.follow_store(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock, Programs } fails { AppError } {
+pub fn AppRuntime.follow_store(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock, Programs, GameHost } fails { AppError } {
     let .Some(game) = app.store_game.clone() else { return }
     if app.stopped_s.is_some() || std.sys.Clock.now() < game.next_look { return }
     let looked = (try Programs.running()).ok()
     let now = std.sys.Clock.now()
     let first: Option<i64> = .None
+    let steam: Option<RunningProgram> = .None
     for p in looked ?? [] {
-        if p.started_ns < game.since_ns || p.started_ns >= (first ?? std.i64.MAX) { continue }
+        if p.started_ns < game.since_ns || p.started_ns > (first ?? std.i64.MAX) { continue }
         let path = plain_path(p.path)
+        if path.ends_with("\\steam.exe") {
+            if game.idle_steam is .Some(exe) && path == plain_path(exe) { steam = .Some(p.clone()) }
+            continue
+        }
         if game.folders.any({ f => within(path, f) }) { first = .Some(p.started_ns) }
     }
     let playing = app.active.is_some()
@@ -105,6 +118,7 @@ pub fn AppRuntime.follow_store(mut app: AppRuntime) needs { std.sys.Fs, std.sys.
             app.store_game = .None
             let running = std.num.max(std.time.wall_ns() - started_ns, 0).to_u64()
             begin_session(mut app, game.plan, started_ns, now - std.num.min(running, now))?
+            app.woke_store = woken_client(steam, game.since_ns, std.num.min(started_ns, game.dispatched_ns))
         }
     } else if playing {
         // A look that Windows does not answer says nothing about the game.

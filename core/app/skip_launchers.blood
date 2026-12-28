@@ -1,0 +1,215 @@
+namespace playcaddy.app
+
+pub const SKIP_LAUNCHERS: str = "launch.skip_store_launchers"
+pub const AUTO_CLOSE: str = "launch.auto_close_clients"
+
+priv fn skip_launchers(mut db: playcaddy.db.Database) -> bool needs { std.sys.Fs } {
+    let value = playcaddy.db.get_setting(mut db, SKIP_LAUNCHERS) ?? return false
+    skip_setting(value)
+}
+
+priv fn skip_setting(value: Option<str>) -> bool {
+    std.json.decode<bool>(value ?? "true") ?? false
+}
+
+priv fn auto_close(mut db: playcaddy.db.Database) -> bool needs { std.sys.Fs } {
+    (playcaddy.db.get_setting(mut db, AUTO_CLOSE) ?? .None) == .Some("true")
+}
+
+/// Imported and plugin actions precede store_plan. Upgrade only a plain play link for the same installed game.
+priv fn preferred_action(mut db: playcaddy.db.Database, plan: playcaddy.launch.LaunchPlan) -> playcaddy.launch.LaunchPlan needs { std.sys.Fs } {
+    if plan.target is .UriScheme { scheme, uri } && (scheme is "steam" | "goggalaxy") && skip_launchers(mut db) {
+        let store = if scheme == "steam" { "Steam" } else { "GOG" }
+        for source in playcaddy.db.list_game_sources(mut db, plan.game_id) ?? [] {
+            if playcaddy.components.store_banner_label(source.plugin_id) != store || !starts_game(store, source.store_game_id, uri) { continue }
+            let game = playcaddy.db.get_game(mut db, plan.game_id) ?? break
+            if game.is_installed { return prefer_direct(plan, store, source.store_game_id, game.install_directory) }
+        }
+    }
+    package_plan(plan)
+}
+
+/// One read-only boundary for the local installation. A missing file, an unresolved path or a link is not a match.
+priv service InstallFiles {
+    fn root(directory: str) -> Option<str> from {};
+    fn info(path: str) -> Option<str> from {};
+    fn resolve(root: str, name: str, file: bool) -> Option<str> from {};
+}
+
+priv fn prefer_direct(plan: playcaddy.launch.LaunchPlan, store: str, appid: str, directory: str) -> playcaddy.launch.LaunchPlan needs { std.sys.Fs } {
+    provide { InstallFiles.Local } { bypass(plan.game_id, store, appid, directory) ?? plan.clone() }
+}
+
+/// Only the three known installations have a safe alternative to Steam. Other games keep Steam's DRM and game tracking.
+priv fn bypass(id: i64, store: str, appid: str, directory: str) -> Option<playcaddy.launch.LaunchPlan> needs { InstallFiles } {
+    if !digits(appid, 20) { return .None }
+    if store == "GOG" { return gog_plan(id, appid, InstallFiles.root(directory)?) }
+    if store != "Steam" { return .None }
+    let paths: Vec<str> = match appid {
+        "1086940" => ["bin/bg3_dx11.exe", "bin/bg3.exe"],
+        "1091500" => ["bin/x64/Cyberpunk2077.exe"],
+        "292030" => ["bin/x64_dx12/witcher3.exe", "bin/x64/witcher3.exe"],
+        _ => [],
+    }
+    if !paths.is_empty() && InstallFiles.root(directory) is .Some(root) {
+        let flag = if appid == "1086940" { "--skip-launcher" } else { "--launcher-skip" }
+        for path in paths {
+            let task = FileTask { path: path.clone(), arguments: flag.clone(), working_dir: std.path.parent(path) ?? "" }
+            if direct_plan(id, store, root, task) is .Some(plan) { return .Some(plan) }
+        }
+    }
+    .Some(link_plan(id, store, "steam-silent:$appid"))
+}
+
+priv struct FileTask { path: str, arguments: str, working_dir: str }
+
+priv fn primary_task(json: str) -> Option<FileTask> fails { std.json.Bad } {
+    let info = std.json.Cursor.new(json)
+    if info.raw()?.len() != json.len() { return .None }
+    let tasks = info.field("playTasks")?
+    let game: Option<FileTask> = .None
+    while tasks.next_elem()? is .Some(task) {
+        if task.str_or("type", "")? != "FileTask" { continue }
+        let primary = task.bool_or("isPrimary", false)?
+        if !primary && (game.is_some() || task.str_or("category", "")? != "game") { continue }
+        game = .Some(FileTask { path: task.str_or("path", "")?, arguments: task.str_or("arguments", "")?, working_dir: task.str_or("workingDir", "")? })
+        if primary { break }
+    }
+    game
+}
+
+priv fn gog_plan(id: i64, appid: str, root: str) -> Option<playcaddy.launch.LaunchPlan> needs { InstallFiles } {
+    let info = std.path.join(root, "goggame-$appid.info")
+    let text = InstallFiles.info(info)?
+    let start: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let task = primary_task(text[start..].trim()) ?? return .None
+    direct_plan(id, "GOG", root, task?)
+}
+
+priv layer InstallFiles.Local: InstallFiles needs { std.sys.Fs } {
+    fn info(path: str) -> Option<str> {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1024 * 1024) ?? return .None
+        (try bytes.to_str()).ok()
+    }
+
+    /// local_dir checks every component without following links, including the installation itself.
+    fn root(directory: str) -> Option<str> {
+        if directory.len() > 4096 || !std.path.OsPath.from_str(directory).is_absolute() || !names_folder(plain_path(directory)) { return .None }
+        let components = directory.replace("\\", "/").split("/")
+        for i in 1..components.len() {
+            if !components[i].is_empty() && !plain_name(components[i]) { return .None }
+        }
+        let root = local_dir(directory)?
+        (try std.sys.Fs.resolve(root)).ok()
+    }
+
+    fn resolve(root: str, name: str, file: bool) -> Option<str> {
+        let path = root.clone()
+        let parts = name.split("/")
+        for i in 0..parts.len() {
+            let part = parts[i]
+            if part == "." || part.is_empty() { continue }
+            path = std.path.join(path, part)
+            let stat = std.sys.Fs.lstat(path) ?? return .None
+            if stat.kind != (if file && i + 1 == parts.len() { .File } else { .Dir }) { return .None }
+        }
+        if file && !(std.sys.Fs.exists(path) ?? false) { return .None }
+        (try std.sys.Fs.resolve(path)).ok()
+    }
+}
+
+/// Check components before joining: no drive, UNC, ADS, short-name aliases or Win32 dot/space normalization.
+priv fn installed_path(root: str, relative: str, file: bool) -> Option<str> needs { InstallFiles } {
+    let name = relative.replace("\\", "/")
+    if name.len() > 4096 || name.starts_with("/") || name.contains("~") || has_control(name) { return .None }
+    for part in name.split("/") {
+        if !part.is_empty() && part != "." && !plain_name(part) { return .None }
+    }
+    let real = InstallFiles.resolve(root, name, file)?
+    if real == root && !file { return .Some(real) }
+    if !real.starts_with("$root/") && !real.starts_with("$root\\") { return .None }
+    .Some(real)
+}
+
+priv fn direct_plan(id: i64, store: str, root: str, task: FileTask) -> Option<playcaddy.launch.LaunchPlan> needs { InstallFiles } {
+    if task.arguments.len() > 32767 || !task.path.ascii_lower_str().ends_with(".exe") || playcaddy.launch.is_disallowed_interpreter(task.path) { return .None }
+    let program = installed_path(root, task.path, true)?
+    let cwd = installed_path(root, task.working_dir, false)?
+    if !program.ascii_lower_str().ends_with(".exe") || plain_path(program).ends_with("\\steam.exe") { return .None }
+    let action = playcaddy.model.LaunchAction { ordinal: 0, name: store.clone(), action_type: "File", path: program.clone(),
+        arguments: task.arguments.clone(), working_dir: cwd.clone(), is_play_action: true }
+    // This is a manifest, not an action template. Leave {InstallDir} substitutions disabled.
+    let plan = playcaddy.launch.plan_action(id, action, "") ?? return .None
+    // No template expansion or trimming may change the validated paths.
+    if plan.target is .Executable { program: exe, working_dir, .. } && exe == program && working_dir == cwd { return .Some(plan) }
+    .None
+}
+
+priv fn silent_appid(uri: str) -> Option<str> {
+    if !uri.starts_with("steam-silent:") { return .None }
+    let id = uri["steam-silent:".len()..].clone()
+    if digits(id, 20) { .Some(id) } else { .None }
+}
+
+priv fn steam_path(path: str) -> bool {
+    std.path.OsPath.from_str(path).is_absolute() && local_path(path).is_some() && !path.contains("\"")
+        && (std.path.file_name(path) ?? "").ascii_lower_str() == "steam.exe"
+}
+
+/// The process snapshot belongs to the service thread (or the headless loop), not the window's spawn bridge.
+pub layer GameHost.WithSteam: GameHost needs { GameHost, Programs, Packages } {
+    fn steam_status() -> Option<(str, Option<i64>)> {
+        let exe = Packages.steam_exe()?
+        let running = Programs.running() ?? return .None
+        let started: Option<i64> = .None
+        for p in running {
+            let path = plain_path(p.path)
+            if !path.ends_with("\\steam.exe") { continue }
+            if started.is_some() || path != plain_path(exe) { return .None }
+            started = .Some(p.started_ns)
+        }
+        .Some((exe, started))
+    }
+    ..
+}
+
+priv fn idle_client(plan: playcaddy.launch.LaunchPlan, enabled: bool) -> Option<str> needs { GameHost } {
+    if !enabled { return .None }
+    let .UriScheme { scheme, uri } = plan.target else { return .None }
+    if scheme == "steam" {
+        let parts = uri.split("/")
+        let id = parts.get_cloned(3)?
+        if !starts_game("Steam", id, uri) { return .None }
+    } else if scheme != "steam-silent" || silent_appid(uri).is_none() { return .None }
+    let (path, started) = GameHost.steam_status()?
+    if started.is_none() { .Some(path) } else { .None }
+}
+
+/// Only claim the process created during dispatch. A late start (including an asynchronous URI) is not proof of ownership.
+priv fn woken_client(steam: Option<RunningProgram>, asked: i64, dispatched: i64) -> Option<RunningProgram> {
+    let p = steam.clone()?
+    if p.started_ns <= 0 || p.started_ns < asked || p.started_ns > dispatched { return .None }
+    .Some(p)
+}
+
+/// This is a detached maintenance command, never the target of a game session.
+pub fn shutdown_store_client_plan(store: str, steam_exe: Option<str>) -> Option<playcaddy.launch.LaunchPlan> {
+    let exe = steam_exe.clone()?
+    if store != "Steam" || !steam_path(exe) { return .None }
+    .Some(playcaddy.launch.LaunchPlan { game_id: 0, action_origin: "playcaddy", action_name: "Cerrar Steam", action_ordinal: 0,
+        target: .Executable { program: exe, args: ["-shutdown"], working_dir: "" }, suppress_focus_steal: true })
+}
+
+priv fn shutdown_if_owned(woke: RunningProgram, enabled: bool) -> Option<playcaddy.launch.LaunchPlan> needs { GameHost } {
+    if !enabled { return .None }
+    let (exe, started) = GameHost.steam_status()?
+    if started != .Some(woke.started_ns) || plain_path(exe) != plain_path(woke.path) { return .None }
+    shutdown_store_client_plan("Steam", .Some(exe))
+}
+
+priv fn close_woken_store(mut app: AppRuntime, mut db: playcaddy.db.Database) needs { std.sys.Fs, GameHost } {
+    let .Some(woke) = std.mem.take(mut app.woke_store) else { return }
+    if shutdown_if_owned(woke, auto_close(mut db)) is .Some(plan) {
+        if (try GameHost.start(plan)).is_err() { app.said = .Some("No se pudo cerrar Steam.") }
+    }
+}
