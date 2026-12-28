@@ -70,16 +70,34 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
 | `sessions.query` `{"year"}` | `{"sessions":[{"game_id","year","month","duration_s"}],"has_more":false}` |
 | `kv.get` | `{"value":...}`, `null` when nothing is stored |
 | Every write | `{"ok":true,"accepted":true}`, only after its commit. `games.propose` adds `game_id`, or `game_ids` for a list. `kv.set` adds `stored`. A `null` value deletes the key. |
+| `achievements.upsert` | An empty `description`, `unlocked_icon` or `locked_icon` keeps the stored one. |
 | `jobs.enqueue` | `{"ok":true,"accepted":true,"queued":true,"job_id"}`. At most 200 wait for one plugin. |
 | `http.request` | `{"status_code","body"}`, whatever the status. `body` is text, or a list of bytes when it is not UTF-8. `retry_after_ms` and `headers` (`retry-after`, `x-rl-*`) only when the server sent them; cookies never. Asks: `url`, `headers` (`Accept`, `Authorization`), `timeout_ms` (1 to 10 seconds), `max_response_bytes` (at most 900,000). |
 | `media.import` | `{"ok":true,"accepted":true,"imported":true,"media_id"}`, or `"kept":true` when the picture he has stays; then nothing is downloaded. Asks: `game_id`, `role`, `url`, `idempotency_key`. |
-| `auth.request` (agreed, not built yet) | `{"ok":true,"handle":"..."}`, or `{"ok":false,"missing":true}` when a field of that provider is empty. Asks: `provider`, `"interactive":false`; `kind` is optional. Until the stores' own sign-in exists, `flow = "system_browser"` answers `not supported`. |
+| `auth.request` (agreed, not built yet) | `{"ok":true,"handle":"..."}`, or `{"ok":false,"missing":true}` when a field of that provider is empty. Asks: `provider`, `"interactive":false`; `kind` is optional. Until the stores' own sign-in exists, `flow = "system_browser"` answers `unsupported`. |
 
 - **Handles (agreed, not built yet):** a handle is a word that means something only for that plugin and in that job. `http.request` with it in `auth_handle` gets the stored values added by the app, after checking the host against their `hosts`; never after a redirect to another host. They are in no log, error, reply or stored job, and a reply that repeats one has it blanked. If a job fails after `"missing":true`, he reads the app's own sentence, which names the field and where to fill it in, and the job is not tried again.
 - **Web:** only GET over HTTPS, only to hosts in `network`. Up to 3 redirects; each new address is checked the same way, and `Authorization` is dropped when the host changes.
 - **Pictures:** the bytes decide what a file is, not its address nor its `mime`. PNG, JPEG and WebP up to 16 MB; MP4 and WebM for `trailer`, `microtrailer` and `video` up to 64 MB. A new picture is a new file, never written over the old one. Screenshots are added; every other role has one.
 - `media` rows have `id`, `role`, `storage`, `origin` and `mime`. The size in pixels is not known.
-- A refusal is a JSON-RPC error with a plain reason. A method that is not ready yet answers `not supported`.
+- **Refusals:** a JSON-RPC error with code -32001 whose `message` is one of the words below and nothing else. The same for Lua and for the workers. In Lua the call fails with that word: `local ok, reason = pcall(host_call, method, params)`. The words stay the same; new ones may come, so treat an unknown one as `failed`.
+
+| Word | Meaning |
+| --- | --- |
+| `permission_denied` | The manifest does not have the permission |
+| `host_not_allowed` | The address, or the one it redirects to, is not in `network` |
+| `invalid_params` | Something in the request is missing or wrong |
+| `not_found` | There is no such game, group or address |
+| `unsupported` | The method, or this use of it, does not exist or is not ready yet |
+| `too_large` | The request or its answer does not fit |
+| `bad_media` | The bytes are not a picture or a video that PlayCaddy can show |
+| `rate_limited`, `server_error` | Only for `media.import`: the server said to wait, or answered with an error. `http.request` gives the status instead |
+| `offline` | The server did not answer |
+| `busy` | Too many jobs of this plugin are waiting |
+| `not_now` | Not while the plugin is asked what it shows |
+| `cancelled` | He cancelled the job or turned the plugin off |
+| `failed` | The app could not do it |
+
 - One write is one transaction. The same `idempotency_key` again from the same job gets the first answer and changes nothing.
 - **What he wrote wins.** A field he edited by hand is never changed by a plugin, even when he left it empty. A plugin fills empty fields and updates the ones it filled itself. What came from Playnite or another plugin changes only through an action he pressed.
 - A game he removed is not added again by a sync. When several imported copies have the title of a new one, nothing is added either; both are answered without a `game_id`.
