@@ -1,15 +1,29 @@
 namespace playcaddy.gui
 
-priv layer Native(work: view std.sync.Channel<Work>, updates: view std.sync.Channel<Update>,
+// Only the GUI consumes this switch. All other arguments, including worker
+// and deep-link validation, still go through the core parser and instance lock.
+priv layer GuiArgs(args: view Vec<str>): std.sys.Env needs { std.sys.Env } {
+    fn arg(index: u64) -> Option<str> { args.get_cloned(index) }
+    ..
+}
+
+priv fn take_mem_trace(mut args: Vec<str>) -> bool {
+    let .Some(index) = args.find_index({ arg => arg == "--mem-trace" }) else { return false }
+    (try args.remove(index)).is_ok()
+}
+
+priv layer Native(trace: bool, work: view std.sync.Channel<Work>, updates: view std.sync.Channel<Update>,
     bridge: view Shared<Mutex<Bridge>>, videos: view std.sync.Channel<VideoJob>, screen: view Shared<Mutex<VideoDesk>>): playcaddy.app.Frontend needs {
-    ui.WindowHost, Feedback, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost,
+    ui.WindowHost, Feedback, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost,
 } {
     fn run(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup) -> u8 {
-        desktop(mut app, request, work, updates, bridge, videos, screen)
+        desktop(mut app, request, trace, work, updates, bridge, videos, screen)
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let args = std.os.args()
+    let trace = take_mem_trace(mut args)
     let work = std.sync.Channel.new<Work>(64)
     let updates = std.sync.Channel.new<Update>(32)
     let bridge = Shared.new_mutex(Bridge {})
@@ -49,8 +63,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
             let result = provide { playcaddy.winhost.Bridge } {
                 provide { playcaddy.winhost.Windows } {
                     provide { WindowsPackages } {
-                        provide { ui.WindowHost, Feedback, playcaddy.app.GameHost.Live, WindowsPrograms, Native(work, updates, bridge, videos, screen) } {
-                            playcaddy.app.run()
+                        provide { ui.WindowHost, Feedback, MemoryProbe, playcaddy.app.GameHost.Live, WindowsPrograms, Native(trace, work, updates, bridge, videos, screen) } {
+                            if trace { provide { GuiArgs(args) } { playcaddy.app.run() } }
+                            else { playcaddy.app.run() }
                         }
                     }
                 }
@@ -71,13 +86,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
 
 priv const WARMUP: u64 = 15
 
-priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup,
+priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup, trace: bool,
     work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>,
     videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) -> u8
-    needs { ui.WindowHost, Feedback, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
+    needs { ui.WindowHost, Feedback, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
     let vp = playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 }
     let measured = request.capture.is_some()
     if measured { memory_at("library read", 0) }
+    if trace { memory_checkpoint("after_db", 0, 0, 0, false) }
     if std.os.target() is .Windows { let _ = Feedback.plain_letters() }
     let sh = if request.headless {
         ui.Window.headless(.Dark)
@@ -97,14 +113,15 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
         return 2
     }
     if measured { memory_at("window open", 0) }
+    if trace { memory_checkpoint("after_window", 0, 0, 0, false) }
     let state = playcaddy.renderer.RendererState.new(app.theme, playcaddy.theme_engine.TokenSet.new(),
-        playcaddy.theme_engine.DisplayConstraints {}, vp, app.games.clone())
+        playcaddy.theme_engine.DisplayConstraints {}, vp, if request.bench == 0 { [] } else { app.games.clone() })
     state.game_backdrops = std.mem.take(mut app.backdrops)
     state.game_microtrailers = std.mem.take(mut app.trailers)
     state.game_full_trailers = std.mem.take(mut app.full_trailers)
     state.game_logos = std.mem.take(mut app.logos)
     if request.bench == 0 {
-        let live = bootstrap(move state, app.locale, app.catalog) catch { playcaddy.theme_engine.ThemeError { .. } => return 2 }
+        let live = library_shell(move state, app.games, app.locale, app.catalog) catch { playcaddy.theme_engine.ThemeError { .. } => return 2 }
         if measured { memory_at("shells built", 0) }
         live.editor = playcaddy.theme_editor.VisualThemeEditor.new(live.base, playcaddy.theme_engine.TokenSet.new(), live.settings.saved().display_constraints())
         defer {
@@ -114,7 +131,7 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
             app.logos = std.mem.take(mut live.state.game_logos)
             release_art(mut sh, mut live.state)
         }
-        return interactive(mut app, mut sh, mut live, request.capture, work, updates, bridge, videos, screen)
+        return interactive(mut app, mut sh, mut live, request.capture, trace, work, updates, bridge, videos, screen)
     }
     defer {
         app.backdrops = std.mem.take(mut state.game_backdrops)
@@ -130,7 +147,7 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
     let loop_stats = playcaddy.diagnostics.Recorder.new(request.bench, 0)
     // Steady-state scroll traverses a bounded warm working set, one upload
     // per warmup tick. The full library stays in the renderer and navigator.
-    let warm_covers = std.num.min(COVER_LIMIT, state.games.len())
+    let warm_covers = std.num.min(std.num.min(COVER_LIMIT, art_budget(state) / texture_bytes(state.texture_key(1))), state.games.len())
     let warmup = warm_covers + WARMUP
     let frames: u64 = 0
     let previous = std.perf.now_ns()
@@ -194,10 +211,10 @@ priv fn report(s: playcaddy.diagnostics.FrameStats, loop_p99: u64, headless: boo
     if std.num.max(s.p99_us, loop_p99) > playcaddy.renderer.FRAME_BUDGET_144HZ_US { 4 } else { 0 }
 }
 
-priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut live: Live, shots: Option<str>,
+priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut live: Live, shots: Option<str>, trace: bool,
     work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, bridge: Shared<Mutex<Bridge>>,
     videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) -> u8
-    needs { ui.WindowHost, Feedback, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
+    needs { ui.WindowHost, Feedback, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
     let now = std.perf.now_ns() / 1_000_000
     // Without them his unsaved changes and his settings would be taken for none, and written over.
     let settings = try app.settings()
@@ -212,6 +229,7 @@ priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut li
     }
     first_screen(mut live, known, app.theme.meta.mode, app.selection, app.details, now)
     playing_changed(mut live, app.tracker.active_game_id, now)
+    if trace { trace_live(live, "after_shell") }
     if fullscreen(live) && shots.is_none() { set_window_mode(mut live, mut sh, true) }
     app.selection = .None
     let rows = std.mem.take(mut app.games)
@@ -221,6 +239,8 @@ priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut li
     let status: u8 = 0
     if shots is .Some(dir) {
         if !capture(mut live, mut sh, dir, work, updates, bridge, videos, screen) { status = 1 }
+    } else if trace {
+        traced_window(mut live, mut sh, work, updates, bridge, videos, screen)
     } else { run_window(mut live, mut sh, work, updates, bridge, videos, screen) }
     // Finish accepted actions without stranding a blocked producer.
     let sent = false
@@ -246,6 +266,7 @@ priv fn first_screen(mut live: Live, settings: Vec<(str, str)>, mode: playcaddy.
     settings_load(mut live, settings)
     live.state.chrome.view = first_view(live)
     live.pending.push(.Drawer(.Start))
+    if mode == .Fullscreen { load_strip(mut live) }
     navigate(mut live, mode, if asked.is_some() { asked } else { last_game(live) }, details, now)
     tell_restored(mut live)
 }

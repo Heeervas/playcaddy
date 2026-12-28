@@ -109,6 +109,11 @@ struct pc_video {
     uint32_t width;
     uint32_t height;
 
+    /* The reader can refuse scaling or change format mid-stream. Never stage
+       a second, source-sized image just to decimate it in the bridge. */
+    uint32_t max_width;
+    uint32_t output_width;
+    uint32_t output_height;
     uint8_t *pixels;
     size_t pixels_size;
 };
@@ -346,8 +351,31 @@ static void read_visible_area(pc_video *video, IMFMediaType *type)
     }
 }
 
+/* Fit previews into 960x540, retaining the uncapped API for other callers.
+   Round scaled sizes down to even dimensions for MF where possible. */
+static void output_size(pc_video *video)
+{
+    uint32_t w = video->width;
+    uint32_t h = video->height;
+    const uint32_t limit = video->max_width;
+    const uint32_t max_height = limit == 960u ? 540u : MAX_DIMENSION;
+    if (limit != 0 && (w > limit || h > max_height)) {
+        if ((uint64_t)w * max_height > (uint64_t)h * limit) {
+            h = (uint32_t)((uint64_t)h * limit / w);
+            w = limit;
+        } else {
+            w = (uint32_t)((uint64_t)w * max_height / h);
+            h = max_height;
+        }
+        w = w < 2 ? 1 : w & ~1u;
+        h = h < 2 ? 1 : h & ~1u;
+    }
+    video->output_width = w;
+    video->output_height = h;
+}
+
 /*
- * Reads the current output format and resizes the frame buffer to match. A video that asks to be
+ * Reads the current format without allocating until the first actual sample. A video that asks to be
  * turned (MF_MT_VIDEO_ROTATION) is shown as it is stored: the short videos of the stores never do.
  */
 static HRESULT update_format(pc_video *video, pc_video_info *info)
@@ -385,6 +413,7 @@ static HRESULT update_format(pc_video *video, pc_video_info *info)
         video->coded_stride = (LONG)(video->coded_width * BYTES_PER_PIXEL);
     }
     read_visible_area(video, type);
+    output_size(video);
 
     if (info != NULL) {
         UINT64 rate = 0;
@@ -392,20 +421,8 @@ static HRESULT update_format(pc_video *video, pc_video_info *info)
             info->fps_numerator = (uint32_t)(rate >> 32);
             info->fps_denominator = (uint32_t)rate;
         }
-        info->width = video->width;
-        info->height = video->height;
-    }
-
-    size_t needed = (size_t)video->width * video->height * BYTES_PER_PIXEL;
-    if (needed != video->pixels_size) {
-        pc_free(video->pixels);
-        video->pixels_size = 0;
-        video->pixels = pc_internal_alloc(needed);
-        if (video->pixels == NULL) {
-            hr = E_OUTOFMEMORY;
-            goto cleanup;
-        }
-        video->pixels_size = needed;
+        info->width = video->output_width;
+        info->height = video->output_height;
     }
 
 cleanup:
@@ -414,15 +431,13 @@ cleanup:
 }
 
 /* Asks for smaller frames, so that they cost less from here on. Without them it goes on with those it has. */
-static HRESULT limit_width(pc_video *video, uint32_t max_width, pc_video_info *info)
+static HRESULT limit_output(pc_video *video, pc_video_info *info)
 {
-    if (max_width == 0 || video->width <= max_width) {
+    if (video->width == video->output_width && video->height == video->output_height) {
         return S_OK;
     }
-    /* Even, as decoders have it. */
-    uint32_t height = (uint32_t)((uint64_t)video->height * max_width / video->width) & ~1u;
     IMFMediaType *type = NULL;
-    HRESULT hr = height == 0 ? MF_E_INVALIDMEDIATYPE : media.create_media_type(&type);
+    HRESULT hr = media.create_media_type(&type);
     if (FAILED(hr)) {
         return S_OK;
     }
@@ -431,7 +446,7 @@ static HRESULT limit_width(pc_video *video, uint32_t max_width, pc_video_info *i
         hr = IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
     }
     if (SUCCEEDED(hr)) {
-        hr = IMFMediaType_SetUINT64(type, &MF_MT_FRAME_SIZE, ((UINT64)max_width << 32) | height);
+        hr = IMFMediaType_SetUINT64(type, &MF_MT_FRAME_SIZE, ((UINT64)video->output_width << 32) | video->output_height);
     }
     if (SUCCEEDED(hr)) {
         hr = IMFSourceReader_SetCurrentMediaType(video->reader, VIDEO_STREAM, NULL, type);
@@ -486,6 +501,7 @@ pc_status pc_video_open(pc_video_context *context, const char *path, bool loop, 
     }
     video->context = context;
     video->loop = loop;
+    video->max_width = max_width;
     InterlockedIncrement(&context->open_videos);
 
     HRESULT hr = E_FAIL;
@@ -502,7 +518,7 @@ pc_status pc_video_open(pc_video_context *context, const char *path, bool loop, 
         hr = update_format(video, info);
     }
     if (SUCCEEDED(hr)) {
-        hr = limit_width(video, max_width, info);
+        hr = limit_output(video, info);
     }
     if (FAILED(hr)) {
         hr = first_cause(context, hr);
@@ -521,14 +537,26 @@ pc_status pc_video_open(pc_video_context *context, const char *path, bool loop, 
 /* Copies the visible rows, top row first. RGB32 leaves alpha undefined, so it is set here. */
 static void copy_visible_rows(pc_video *video, const BYTE *top_row, LONG stride)
 {
-    size_t row_size = (size_t)video->width * BYTES_PER_PIXEL;
-    for (uint32_t y = 0; y < video->height; y++) {
-        const BYTE *source = top_row + (ptrdiff_t)stride * (ptrdiff_t)(y + video->crop_y) +
+    const uint32_t w = video->output_width;
+    const uint32_t h = video->output_height;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint32_t sy = video->crop_y + y * video->height / h;
+        const BYTE *source = top_row + (ptrdiff_t)stride * sy +
                              (size_t)video->crop_x * BYTES_PER_PIXEL;
-        uint32_t *target = (uint32_t *)(void *)(video->pixels + y * row_size);
-        memcpy(target, source, row_size);
-        for (uint32_t x = 0; x < video->width; x++) {
-            target[x] |= 0xFF000000u;
+        uint32_t *target = (uint32_t *)(void *)video->pixels + (size_t)y * w;
+        if (w == video->width) {
+            memcpy(target, source, (size_t)w * BYTES_PER_PIXEL);
+            for (uint32_t x = 0; x < w; ++x) {
+                target[x] |= 0xFF000000u;
+            }
+        } else {
+            /* Dimensions are bounded by MAX_DIMENSION, including on format changes. */
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint32_t sx = x * video->width / w;
+                uint32_t pixel;
+                memcpy(&pixel, source + sx * BYTES_PER_PIXEL, sizeof(pixel));
+                target[x] = pixel | 0xFF000000u;
+            }
         }
     }
 }
@@ -562,6 +590,14 @@ static HRESULT copy_linear_buffer(pc_video *video, IMFMediaBuffer *buffer)
 
 static HRESULT copy_sample(pc_video *video, IMFSample *sample)
 {
+    size_t needed = (size_t)video->output_width * video->output_height * BYTES_PER_PIXEL;
+    if (needed != video->pixels_size) {
+        pc_free(video->pixels);
+        video->pixels_size = 0;
+        video->pixels = pc_internal_alloc(needed);
+        if (video->pixels == NULL) { return E_OUTOFMEMORY; }
+        video->pixels_size = needed;
+    }
     IMFMediaBuffer *buffer = NULL;
     HRESULT hr = IMFSample_ConvertToContiguousBuffer(sample, &buffer);
     if (FAILED(hr)) {
@@ -652,9 +688,9 @@ pc_status pc_video_next_frame(pc_video *video, pc_video_frame *frame, uint32_t *
         if (got_frame) {
             video->has_frame_since_start = true;
             frame->pixels = video->pixels;
-            frame->width = video->width;
-            frame->height = video->height;
-            frame->stride = video->width * BYTES_PER_PIXEL;
+            frame->width = video->output_width;
+            frame->height = video->output_height;
+            frame->stride = video->output_width * BYTES_PER_PIXEL;
             frame->timestamp = timestamp;
             frame->loop_index = video->loop_index;
             return PC_OK;
@@ -678,6 +714,7 @@ void pc_video_close(pc_video *video)
     if (video == NULL) {
         return;
     }
+    pc_free(video->pixels);
     if (video->reader != NULL) {
         /* Drops queued samples while the decoder still exists. Closing continues if it fails. */
         if (!video->broken) {
@@ -690,6 +727,5 @@ void pc_video_close(pc_video *video)
         ID3D11DeviceContext_Flush(video->context->immediate);
     }
     InterlockedDecrement(&video->context->open_videos);
-    pc_free(video->pixels);
     pc_free(video);
 }
