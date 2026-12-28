@@ -51,7 +51,7 @@ local function refresh(p)
         if not caddy.metadata.on_pc(game) then
             caddy.stop('GOG solo tiene juegos de PC, y este es de otra plataforma')
         end
-        local row = caddy.metadata.choose(game, catalog(game.name))
+        local row = caddy.metadata.choose(game, catalog)
         id, item = row.id, row.item
     end
     local product = caddy.fetch({ url = 'https://api.gog.com/products/' .. (id or link) .. '?expand=description&locale=en-US' }, PRODUCT_KEEP)

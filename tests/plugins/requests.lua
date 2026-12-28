@@ -105,6 +105,54 @@ test('the same game has the same title, but for the name of an edition', functio
     same(check('', ''), false)
 end)
 
+test('search and detail pages must agree on initials and every sequel number', function()
+    local function expect(ours, theirs, matches)
+        library({ id = 7, name = ours })
+        for _, search in ipairs({ true, false }) do
+            work = function(request)
+                if search then
+                    return { ok = caddy.metadata.choose(request.game, { { name = theirs } }).name == theirs }
+                end
+                caddy.metadata.check_title(request.game, theirs)
+                return { ok = true }
+            end
+            same(press('x').ok, matches, ours .. ' / ' .. theirs)
+        end
+    end
+    for _, title in ipairs({ 'Grand Theft Auto VI', 'Grand Theft Auto 6', 'GTA6' }) do
+        expect('GTA VI', title, true)
+        expect(title, 'GTA VI', true)
+    end
+    for _, title in ipairs({ 'Grand Theft Auto V', 'Grand Theft Auto IV', 'Grand Theft Auto III', 'Grand Theft Auto',
+        'GTA V Mod', 'GTA VI Mod', 'Grand Theft Auto VI Remastered', 'GTA 16', 'GTA VI 2', 'GTA V I' }) do
+        expect('GTA VI', title, false)
+    end
+    for short, title in pairs({ BG3 = "Baldur's Gate 3", RDR2 = 'Red Dead Redemption 2', TLOU = 'The Last of Us',
+        FF7 = 'Final Fantasy VII', RE7 = 'Resident Evil VII', ['DMC V'] = 'Devil May Cry 5', ['GTA6'] = 'Grand Theft Auto VI',
+        ['MGS 3'] = 'Metal Gear Solid III', ['LOU'] = 'The Last of Us', ['GW'] = 'God of War', ['ABC II'] = 'Alpha Bravo Charlie 2',
+        ['COD 4'] = 'Call of Duty IV', ['TES V'] = 'The Elder Scrolls 5', ['Final Fantasy VII'] = 'Final Fantasy 7' }) do
+        expect(short, title, true)
+    end
+    for i, roman in ipairs({ 'I','II','III','IV','V','VI','VII','VIII','IX','X','XI','XII','XIII','XIV','XV','XVI','XVII','XVIII','XIX','XX' }) do
+        expect('Faro ' .. i, 'Faro ' .. roman, true)
+    end
+    local base = { name = 'Grand Theft Auto 6' }
+    local edition = { name = 'Grand Theft Auto VI Deluxe Edition' }
+    same(caddy.metadata.choose({ name = 'GTA VI' }, { edition, base }).name, base.name)
+    same(caddy.metadata.choose({ name = 'BG3' }, { { name = "Baldur's Gate 3" }, { name = "Baldur's Gate III" } }, true), nil)
+    expect('Faro 21', 'Faro XXI', false)
+    expect('Grand Theft Auto', 'GTA VI', false)
+end)
+
+test('expanded searches keep the original spelling first and preserve the suffix', function()
+    for short, title in pairs({ ['gta VI'] = 'Grand Theft Auto VI', RDR2 = 'Red Dead Redemption 2', BG3 = "Baldur's Gate 3",
+        RE7 = 'Resident Evil 7', DMC = 'Devil May Cry', FF7 = 'Final Fantasy 7', COD = 'Call of Duty', TES = 'The Elder Scrolls',
+        MGS = 'Metal Gear Solid', TLOU = 'The Last of Us', GOW = 'God of War', AC = "Assassin's Creed", MHW = 'Monster Hunter Wilds' }) do
+        same(caddy.metadata.search_names({ name = short }), { short, title })
+    end
+    same(caddy.metadata.search_names({ name = 'Returnal' }), { 'Returnal' })
+end)
+
 test('between an edition and the game itself it takes the one with his title', function()
     library({ id = 7, name = 'Faro Mar' })
     work = function(request)

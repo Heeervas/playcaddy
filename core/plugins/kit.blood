@@ -845,37 +845,128 @@ local EDITIONS = {
     ' standard edition', ' deluxe edition', ' gold edition', ' premium edition', ' ultimate edition', ' complete edition',
 }
 
--- A title without the name of its edition, as `title_key` gives it.
-local function plain_title(name)
+local ROMAN = {
+    i = '1', ii = '2', iii = '3', iv = '4', v = '5', vi = '6', vii = '7', viii = '8', ix = '9', x = '10',
+    xi = '11', xii = '12', xiii = '13', xiv = '14', xv = '15', xvi = '16', xvii = '17', xviii = '18', xix = '19', xx = '20',
+}
+local OPTIONAL = { the = true, of = true, ['and'] = true, a = true }
+local FRANCHISE = {
+    gta = 'Grand Theft Auto', rdr = 'Red Dead Redemption', bg = "Baldur's Gate", re = 'Resident Evil',
+    dmc = 'Devil May Cry', ff = 'Final Fantasy', cod = 'Call of Duty', tes = 'The Elder Scrolls',
+    mgs = 'Metal Gear Solid', tlou = 'The Last of Us', gow = 'God of War', ac = "Assassin's Creed", mhw = 'Monster Hunter Wilds',
+}
+
+-- Keep the user's spelling first. Only the leading word changes, even for BG3 or GTA6.
+local function search_names(game)
+    local name = game.name or ''
+    local first, rest = match(name, '^%s*([A-Za-z]+)%s*(.*)$')
+    local full = first and FRANCHISE[lower(first)]
+    if full then
+        return { name, rest == '' and full or full .. ' ' .. rest }
+    end
+    return { name }
+end
+
+-- Keep number boundaries even for the old space-insensitive comparison: 'V I' is not 'VI'.
+local function title_parts(name)
     local words = title_words(name)
+    local whole, suffix = gsub(words, ' ', ''), ''
     for _, edition in ipairs(EDITIONS) do
         if #words > #edition and sub(words, -#edition) == edition then
-            words = sub(words, 1, -#edition - 1)
+            words, suffix = sub(words, 1, -#edition - 1), edition
             break
         end
     end
-    return (gsub(words, ' ', ''))
+    local parts, numbers = {}, {}
+    for token in gmatch(gsub(words, '([a-z])(%d)', '%1 %2'), '%S+') do
+        token = ROMAN[token] or token
+        parts[#parts + 1] = token
+        for number in gmatch(token, '%d+') do
+            numbers[#numbers + 1] = number
+        end
+    end
+    return { whole = whole, suffix = suffix, words = parts, numbers = concat(numbers, ' ') }
+end
+
+-- Every possible end of one initialism. An optional word may also supply a letter (TLOU).
+local function initials(short, words, start, ends)
+    if #short < 2 or #short > 5 or not match(short, '^[a-z]+$') then
+        return
+    end
+    local positions = { [1] = true }
+    for i = start, #words do
+        local word = words[i]
+        if not match(word, '^[a-z]+$') then
+            return
+        end
+        local following = {}
+        for pos in pairs(positions) do
+            if OPTIONAL[word] then
+                following[pos] = true
+            end
+            if byte(word, 1) == byte(short, pos) then
+                if pos == #short then
+                    ends[i + 1] = true
+                else
+                    following[pos + 1] = true
+                end
+            end
+        end
+        if not next(following) then
+            return
+        end
+        positions = following
+    end
+end
+
+-- Match complete titles, never a prefix, substring or just the first word of a mod.
+local function abbreviated(short, long)
+    if #short >= #long then
+        return false
+    end
+    local starts = { [1] = true }
+    for _, token in ipairs(short) do
+        local ends = {}
+        for i in pairs(starts) do
+            if long[i] == token then
+                ends[i + 1] = true
+            end
+            initials(token, long, i, ends)
+        end
+        if not next(ends) then
+            return false
+        end
+        starts = ends
+    end
+    return starts[#long + 1] == true
 end
 
 local function same_title(ours, theirs)
-    local key = title_key(ours)
-    return key ~= '' and (key == title_key(theirs) or plain_title(ours) == plain_title(theirs))
+    if ours.whole == '' or ours.numbers ~= theirs.numbers then
+        return false
+    end
+    return concat(ours.words) == concat(theirs.words) or abbreviated(ours.words, theirs.words) or abbreviated(theirs.words, ours.words)
 end
 
--- The one row that is this game: the same title and, when both sides say them, the platform and the year.
--- Rows have `name` and maybe `platforms` and `dates`. A title without its edition counts when none is the same whole.
--- When it is not clear, the owner is told and nothing changes.
-local function choose(game, rows)
-    local key, year = title_key(game.name), year_of(game.release_date)
-    local named, fits = {}, {}
+-- Prefer a whole title to an equivalent spelling or edition. Never use result order to resolve a tie.
+local function chosen(game, rows)
+    local ours = title_parts(game.name)
+    local named, fits, best = {}, {}, 0
     for _, row in ipairs(rows) do
-        if key ~= '' and title_key(row.name) == key then
-            named[#named + 1] = row
-        end
-    end
-    for _, row in ipairs(#named == 0 and rows or {}) do
-        if same_title(game.name, row.name) then
-            named[#named + 1] = row
+        local theirs = title_parts(row.name)
+        if same_title(ours, theirs) then
+            local rank = 1
+            if ours.whole == theirs.whole then
+                rank = 3
+            elseif ours.suffix == theirs.suffix then
+                rank = 2
+            end
+            if rank > best then
+                named, best = {}, rank
+            end
+            if rank == best then
+                named[#named + 1] = row
+            end
         end
     end
     for _, row in ipairs(named) do
@@ -884,16 +975,35 @@ local function choose(game, rows)
         end
     end
     if #fits > 1 then
-        fits = same_year(year, first_platform(game, fits))
+        fits = same_year(year_of(game.release_date), first_platform(game, fits))
     end
     if #fits == 1 then
         return fits[1]
     elseif #named == 0 then
-        stop(service .. ' no tiene ningún juego que se llame exactamente así')
+        return nil, service .. ' no tiene ningún juego que se llame exactamente así'
     elseif #fits == 0 then
-        stop(service .. ' tiene un juego con ese nombre, pero de otro año o de otra plataforma')
+        return nil, service .. ' tiene un juego con ese nombre, pero de otro año o de otra plataforma'
     end
-    stop(service .. ' tiene ' .. #fits .. ' juegos con ese nombre y no está claro cuál es el tuyo')
+    return nil, service .. ' tiene ' .. #fits .. ' juegos con ese nombre y no está claro cuál es el tuyo'
+end
+
+-- A provider can give rows directly or fetch them lazily. Do not catch broker or rate-limit errors.
+local function choose(game, rows, optional)
+    local found, reason
+    if type(rows) == 'function' then
+        for _, name in ipairs(search_names(game)) do
+            found, reason = chosen(game, rows(name))
+            if found then
+                return found
+            end
+        end
+    else
+        found, reason = chosen(game, rows)
+    end
+    if not found and not optional then
+        stop(reason)
+    end
+    return found
 end
 
 -- Whether a record is of this game, however it was found: a link in the library may be wrong, and an address may lead
@@ -902,7 +1012,7 @@ end
 local function check_title(game, theirs, searched)
     local row = type(theirs) == 'table' and theirs or { name = theirs }
     local name = type(row.name) == 'string' and row.name or nil
-    if not name or not same_title(game.name, name) then
+    if not name or not same_title(title_parts(game.name), title_parts(name)) then
         stop((searched and service .. ' ha contestado con otro juego' or 'el enlace a ' .. service .. ' de este juego lleva a otro')
             .. (name and ' que se llama «' .. name .. '»' or ''))
     elseif not same_release(game, row) then
@@ -1584,7 +1694,8 @@ local caddy = frozen({
     game = game_of, find_game = find_game, remember = remember, recall = recall, store_id = store_id, linked = linked,
     url_encode = url_encode, utf8 = utf8, unaccent = unaccent, thousands = thousands, day = day,
     metadata = frozen({
-        title_key = title_key, date = plain_date, on_pc = on_pc, choose = choose, check_title = check_title, complete = complete,
+        title_key = title_key, date = plain_date, on_pc = on_pc, search_names = search_names,
+        choose = choose, check_title = check_title, complete = complete,
     }, 'caddy.metadata'),
     is_list = is_list, is_object = is_object, page = page, games = games_of, plain = shown_text,
     library = frozen(library, 'caddy.library'), chain = frozen(chain, 'caddy.chain'),

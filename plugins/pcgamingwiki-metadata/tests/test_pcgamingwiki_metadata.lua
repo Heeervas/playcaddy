@@ -88,6 +88,25 @@ test('finds the page by its exact title and year', function()
     fails(press(ACTION), 'PCGamingWiki tiene un juego con ese nombre, pero de otro año o de otra plataforma')
 end)
 
+test('search by initials, follow the expanded redirect, and reject a different sequel', function()
+    local api = 'https://www.pcgamingwiki.com/w/api.php?format=json&action='
+    local search = api .. 'query&list=search&srnamespace=0&srlimit=10&srprop=&srsearch='
+    local function refresh(title)
+        library({ id = 7, name = 'GTA VI' })
+        on(search .. 'GTA%20VI', '{"query":{"search":[{"title":"Grand Theft Auto V"}]}}')
+        on(search .. 'Grand%20Theft%20Auto%20VI', '{"query":{"search":[{"title":"Grand Theft Auto 6"}]}}')
+        on(api .. 'parse&prop=wikitext&redirects=1&page=Grand%20Theft%20Auto%206', parsed(title, PAGE))
+        return press(ACTION)
+    end
+    same(refresh('Grand Theft Auto VI').ok, true)
+    same(#asked, 3)
+    same(row.links[1].url, 'https://www.pcgamingwiki.com/wiki/Grand_Theft_Auto_VI')
+    for _, wrong in ipairs({ 'Grand Theft Auto IV', 'Grand Theft Auto', 'GTA V Mod' }) do
+        fails(refresh(wrong), 'PCGamingWiki ha contestado con otro juego que se llama «' .. wrong .. '»')
+        same(row.links, nil)
+    end
+end)
+
 test('a link with escaped letters stays one page', function()
     linked_game()
     row.links[1].url = 'https://www.pcgamingwiki.com/wiki/Faro_%26_Mar'

@@ -46,6 +46,17 @@ test('uses the year between two games of one name', function()
     fails(press(ACTION), 'GOG tiene un juego con ese nombre, pero de otro año o de otra plataforma')
 end)
 
+test('tries the expanded name after an empty catalogue', function()
+    library({ id = 7, name = 'BG3' })
+    local search = 'https://catalog.gog.com/v1/catalog?limit=10&page=1&productType=in:game,pack&query=like:'
+    on(search .. 'BG3', '{"products":[]}')
+    on(search .. 'Baldur%27s%20Gate%203', json_encode({ products = { { id = '123', title = "Baldur's Gate 3" } } }))
+    on('https://api.gog.com/products/123?', json_encode({ id = 123, title = "Baldur's Gate III", description = { full = 'A journey' } }))
+    same(press(ACTION).ok, true)
+    same(row.description, 'A journey')
+    same(#asked, 3)
+end)
+
 test('a game that GOG no longer has', function()
     bought()
     web = {}

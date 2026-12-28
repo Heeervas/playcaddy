@@ -38,6 +38,17 @@ test('takes the game of his first platform', function()
     same(#asked, 1, 'the link saves the search')
 end)
 
+test('expands a search that returned the wrong sequel', function()
+    library({ id = 7, name = 'RDR2' })
+    local site = 'https://gamesdb.launchbox-app.com/games/'
+    on(site .. 'results/RDR2', card('11', 'Red Dead Redemption', 'Windows', ''))
+    on(site .. 'results/Red%20Dead%20Redemption%202', card('12', 'Red Dead Redemption II', 'Windows', ''))
+    on(site .. 'details/12', (DETAILS:gsub('Moonlit Harbor 2', 'Red Dead Redemption 2')))
+    same(press(ACTION).ok, true)
+    same(row.links[1].url, site .. 'details/12')
+    same(#asked, 3)
+end)
+
 test('does not choose without a platform', function()
     owned()
     row.platforms = nil

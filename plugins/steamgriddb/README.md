@@ -9,10 +9,9 @@ First-party PlayCaddy pilot plugin for fetching high-resolution vertical covers,
 - **Zero Modal Dialogs:** Missing API keys, rate limits, and lookup progress are reported passively via `jobs.progress`.
 
 ## Artwork Selection & Ranking
-1. **Game Resolution:** Direct lookup via `/api/v2/games/steam/<appid>` with automatic fallback to strict RFC 3986 percent-encoded `/api/v2/search/autocomplete/<query>`.
-2. **Vertical Covers (`/grids`):** Excludes NSFW/epilepsy/humor by default, strongly prefers 3:4 and 2:3 (`600x900`) vertical covers over landscape banners, and ranks by community score.
-3. **Hero Backdrops (`/heroes`):** Prefers high-resolution (`>=1920px`) landscape heroes ranked by community score.
-4. **Transparent Logos (`/logos`):** Prefers transparent PNG logos over WebP ranked by community score.
+Look up the Steam AppID first when available. Autocomplete must match the complete title through the public `caddy.metadata` kit. If the original search yields no unique match, try the expanded franchise name once. Never use a different sequel or a partial match.
+
+Ask SteamGridDB to exclude NSFW, humor and epilepsy-flagged images for all three roles, and reject any that still arrive. Covers must be vertical (request `600x900`, prefer 2:3), backgrounds must be landscape (prefer 16:9 or wider), and logos have no aspect restriction. Prefer static PNG/JPEG, the target shape, and official, alternate or white-logo styles. Within each tier the highest net votes (or score) win, then resolution and lowest ID. Flags and style labels come from SteamGridDB, not an inspection of the image.
 
 ## Protocol v1 Handlers
 - `initialize`, `cancel`, `shutdown`
@@ -25,12 +24,7 @@ An import counts only when the host confirms it. Games migrated from Playnite's 
 library are looked up by AppID like any other Steam game.
 
 ## Limits
-The host allows 10,000,000 Lua steps per call. A game with three full lists of 50
-artworks costs about 632,000, key handle included. A
-`steamgriddb.fetch_batch` job holds at most 12 games (7.5 million steps) and refuses more.
+The host allows 10,000,000 Lua steps per call. A `steamgriddb.fetch_batch` job holds at most 12 games and refuses more.
 
 ## Tests
-From the repository root, run `lua5.1 plugins/steamgriddb/tests/test_steamgriddb.lua`
-for the standalone unit tests. See [tests/stress.lua](tests/stress.lua) for the
-separate stress cases and [Contributing](../../CONTRIBUTING.md) for the shared
-plugin test workflow.
+From the repository root, run `scripts/test.sh --plugins` to test with the app's Lua and public kit. See [tests/stress.lua](tests/stress.lua) for the separate stress cases and [Contributing](../../CONTRIBUTING.md) for the shared plugin test workflow.

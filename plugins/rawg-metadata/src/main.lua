@@ -41,12 +41,14 @@ local function refresh(p)
         data = details(handle, slug)
         caddy.metadata.check_title(game, row_of(data))
     else
-        local body = caddy.fetch({ url = API .. '?page_size=20&search_precise=true&search=' .. caddy.url_encode(game.name), auth_handle = handle }, KEEP)
-        local rows = {}
-        for _, item in ipairs(body and type(body.results) == 'table' and body.results or {}) do
-            rows[#rows + 1] = row_of(item)
-        end
-        local item = caddy.metadata.choose(game, rows).item
+        local item = caddy.metadata.choose(game, function(name)
+            local body = caddy.fetch({ url = API .. '?page_size=20&search_precise=true&search=' .. caddy.url_encode(name), auth_handle = handle }, KEEP)
+            local rows = {}
+            for _, result in ipairs(body and type(body.results) == 'table' and body.results or {}) do
+                rows[#rows + 1] = row_of(result)
+            end
+            return rows
+        end).item
         slug = string.match(tostring(item.slug), '^[%w-]+$') or caddy.stop('RAWG ha contestado algo que no se entiende')
         data = details(handle, slug)
         if data.id ~= item.id then

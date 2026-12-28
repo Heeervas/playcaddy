@@ -27,11 +27,8 @@ local function details(app)
     return record.data
 end
 
-local function search(game)
-    if not caddy.metadata.on_pc(game) then
-        caddy.stop('Steam solo tiene juegos de PC, y este es de otra plataforma')
-    end
-    local body = caddy.fetch({ url = STORE .. 'storesearch/?l=english&cc=US&term=' .. caddy.url_encode(game.name) },
+local function search(name)
+    local body = caddy.fetch({ url = STORE .. 'storesearch/?l=english&cc=US&term=' .. caddy.url_encode(name) },
         { items = true, type = true, name = true, id = true })
     local rows = {}
     for _, item in ipairs(body and type(body.items) == 'table' and body.items or {}) do
@@ -39,7 +36,7 @@ local function search(game)
             rows[#rows + 1] = { name = item.name, id = string.format('%d', item.id) }
         end
     end
-    return caddy.metadata.choose(game, rows).id
+    return rows
 end
 
 local function names(list)
@@ -58,7 +55,10 @@ local function refresh(p)
     local game = caddy.game(p)
     local app = caddy.store_id(game, 'steam-library')
     local link = not app and linked_app(game)
-    local found = not app and not link and search(game)
+    if not app and not link and not caddy.metadata.on_pc(game) then
+        caddy.stop('Steam solo tiene juegos de PC, y este es de otra plataforma')
+    end
+    local found = not app and not link and caddy.metadata.choose(game, search).id
     local data = details(app or link or found)
     local released = data.release_date or {}
     if not app then

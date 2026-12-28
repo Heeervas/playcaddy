@@ -371,13 +371,6 @@ local function is_allowed_https_url(url)
         and not find(url, "\\", 1, true)
 end
 
-local function normalize_title(s)
-    s = string.lower(trim(tostring(s or "")))
-    s = string.gsub(s, "[^%w%s]", " ")
-    s = string.gsub(s, "%s+", " ")
-    return trim(s)
-end
-
 -- ============================================================================
 -- Broker calls
 -- ============================================================================
@@ -465,71 +458,68 @@ local function report_progress(job_id, current, total, status, message, error_co
     })
 end
 
-local function load_kv(key)
-    local reply = call("kv.get", { key = key })
-    if type(reply) == "table" and reply.found ~= false then
-        return reply.value
-    end
-    return nil
-end
-
 -- ============================================================================
 -- Artwork filtering and ranking
 -- ============================================================================
 
-local MIME_POINTS = {
-    grid = { ["image/png"] = 20, ["image/jpeg"] = 20, ["image/webp"] = 10 },
-    hero = { ["image/png"] = 15, ["image/jpeg"] = 15, ["image/webp"] = 10 },
-    logo = { ["image/png"] = 100, ["image/webp"] = 60 },
-}
+local STYLE = { alternate = 2, white_logo = 2, official = 2, material = 0, blurred = 0, no_logo = 0 }
 
--- The shape tier outranks the community score, which outranks size and format.
-local function score_asset(item, kind)
-    local w, h = tonumber(item.width) or 0, tonumber(item.height) or 0
-    local votes = tonumber(item.score) or (tonumber(item.upvotes) or 0) - (tonumber(item.downvotes) or 0)
-    local format_points = MIME_POINTS[kind][string.lower(tostring(item.mime or ""))]
+-- A banner is never a cover, even if it's the only result. Keep less common aspect ratios as fallbacks.
+local function shape_rank(kind, w, h)
     if kind == "logo" then
-        return (format_points or -100) + (w >= 400 and 30 or 0) + votes * 50
-    end
-
-    local points = (format_points or 0) + math.max(-4000, math.min(4000, votes)) * 100
-    if w <= 0 or h <= 0 then
-        return points
+        return 1
+    elseif w <= 0 or h <= 0 then
+        return nil
     elseif kind == "hero" then
-        points = points + (w > h and 1000000 or 0)
-        return points + (w >= 1920 and 80 or w >= 1280 and 40 or 0)
-    end
-
-    -- Vertical covers always beat horizontal banners: 3:4, then 600x900, then near ratios.
-    if w < h then
-        local ratio = w / h
-        if math.abs(ratio - 0.75) <= 0.03 then
-            points = points + 1000030
-        elseif w == 600 and h == 900 then
-            points = points + 1000020
-        elseif ratio >= 0.62 and ratio <= 0.78 then
-            points = points + 1000000
-        else
-            points = points + 500000
+        if w > h then
+            return w * 9 >= h * 16 and 2 or 1
         end
+    elseif w < h then
+        if w == 600 and h == 900 then
+            return 3
+        end
+        return w * 3 == h * 2 and 2 or 1
     end
-    return points + (w >= 600 and 40 or w >= 342 and 15 or 0)
 end
 
--- The best permitted asset; the lowest id wins a tie.
-local function pick_best_asset(items, kind, opts)
-    local best, best_score, best_id
-    for i = 1, type(items) == "table" and #items or 0 do
-        local item = items[i]
-        if type(item) == "table"
-            and (opts.allow_nsfw or item.nsfw ~= true)
-            and (opts.allow_epilepsy or item.epilepsy ~= true)
-            and (opts.allow_humor or item.humor ~= true)
-        then
-            local score, id = score_asset(item, kind), tonumber(item.id) or 0
-            local better = not best or score > best_score or (score == best_score and id < best_id)
-            if better and is_allowed_https_url(item.url) then
-                best, best_score, best_id = item, score, id
+-- Compare tiers, not weighted sums: even thousands of votes cannot buy a better format or shape.
+local function score_asset(item, kind)
+    local w, h = tonumber(item.width) or 0, tonumber(item.height) or 0
+    local shape = shape_rank(kind, w, h)
+    if not shape then
+        return nil
+    end
+    local mime = string.lower(tostring(item.mime or ""))
+    local still = item.animated ~= true and item.type ~= "animated" and (mime == "image/png" or mime == "image/jpeg")
+    local votes = tonumber(item.upvotes)
+    if votes then
+        votes = votes - (tonumber(item.downvotes) or 0)
+    else
+        votes = tonumber(item.score) or 0
+    end
+    return { still and 1 or 0, shape, STYLE[item.style] or 1, votes, w * h, -(tonumber(item.id) or 0) }
+end
+
+local function better(score, best)
+    if not best then
+        return true
+    end
+    for i, value in ipairs(score) do
+        if value ~= best[i] then
+            return value > best[i]
+        end
+    end
+    return false
+end
+
+-- Only the winner is needed, so keep the maximum in one pass rather than sorting the whole response.
+local function pick_best_asset(items, kind)
+    local best, best_score
+    for _, item in ipairs(type(items) == "table" and items or {}) do
+        if type(item) == "table" and item.nsfw ~= true and item.epilepsy ~= true and item.humor ~= true then
+            local score = score_asset(item, kind)
+            if score and better(score, best_score) and is_allowed_https_url(item.url) then
+                best, best_score = item, score
             end
         end
     end
@@ -537,37 +527,14 @@ local function pick_best_asset(items, kind, opts)
 end
 
 local function pick_autocomplete_match(candidates, query_title)
-    if type(candidates) ~= "table" or #candidates == 0 then return nil end
-    local exact_target = string.lower(trim(query_title))
-    local norm_target = normalize_title(query_title)
-
-    local best = nil
-    local best_score = -1
-
-    for i = 1, #candidates do
-        local c = candidates[i]
-        if type(c) == "table" and tonumber(c.id) ~= nil then
-            local cname = trim(tostring(c.name or ""))
-            local score = 0
-            if string.lower(cname) == exact_target then
-                score = score + 1000
-            elseif normalize_title(cname) == norm_target and norm_target ~= "" then
-                score = score + 700
-            elseif norm_target ~= "" and find(normalize_title(cname), norm_target, 1, true) then
-                score = score + 300
-            end
-            if c.verified == true then
-                score = score + 50
-            end
-            -- Prefer earlier API match on ties
-            score = score - i
-            if score > best_score then
-                best_score = score
-                best = c
-            end
+    local rows = {}
+    for _, candidate in ipairs(type(candidates) == "table" and candidates or {}) do
+        local id = type(candidate) == "table" and tonumber(candidate.id)
+        if id and id > 0 and id == floor(id) and type(candidate.name) == "string" then
+            rows[#rows + 1] = candidate
         end
     end
-    return best
+    return caddy.metadata.choose({ name = query_title }, rows, true)
 end
 
 -- ============================================================================
@@ -575,9 +542,10 @@ end
 -- ============================================================================
 
 -- The only members read from game lookups and from artwork lists.
-local GAME_KEEP = { success = true, data = true, id = true, name = true, verified = true }
+local GAME_KEEP = { success = true, data = true, id = true, name = true }
 local ASSET_KEEP = {
     success = true, data = true, id = true, url = true, mime = true, width = true, height = true,
+    style = true, animated = true, type = true,
     score = true, upvotes = true, downvotes = true, nsfw = true, epilepsy = true, humor = true,
 }
 
@@ -694,16 +662,16 @@ local function resolve_sgdb_game(game, handle)
     if title == "" then
         return nil, "not_found", "el juego no tiene nombre"
     end
-    local doc, err = sgdb_get("/search/autocomplete/" .. url_encode(title), handle, GAME_KEEP)
-    if err then
-        return nil, "failed", err
-    end
-    if doc and doc.success == true and type(doc.data) == "table" then
-        local matched = pick_autocomplete_match(doc.data, title)
+    for _, query in ipairs(caddy.metadata.search_names({ name = title })) do
+        local doc, err = sgdb_get("/search/autocomplete/" .. url_encode(query), handle, GAME_KEEP)
+        if err then
+            return nil, "failed", err
+        end
+        local matched = doc.success == true and pick_autocomplete_match(doc.data, title)
         if matched then
             return {
-                id = floor(tonumber(matched.id)),
-                name = tostring(matched.name or title),
+                id = tonumber(matched.id),
+                name = matched.name,
                 matched_by = "title_search",
             }, "ok", nil
         end
@@ -716,25 +684,13 @@ end
 -- Plugin State & Core Artwork Workflow
 -- ============================================================================
 
--- A game with three full artwork lists costs about 630,000 of the 10 million Lua
--- steps the host allows per call.
+-- Bound the three artwork lists per game to fit the host call budget.
 local MAX_BATCH = 12
 
 local STATE = {
     initialized = false,
     cancelled = false,
-    allow_nsfw = false,
 }
-
-local function load_config()
-    -- Always reset to safe default before reading persisted config so missing/deleted/invalid
-    -- config can never leave stale allow_nsfw=true active from a prior call.
-    STATE.allow_nsfw = false
-    local cfg = load_kv("config")
-    if type(cfg) == "table" then
-        STATE.allow_nsfw = (cfg.allow_nsfw == true)
-    end
-end
 
 -- The word that stands for his key in this job, or nothing when he has not filled it in.
 local function key_handle()
@@ -746,7 +702,7 @@ local function key_handle()
 end
 
 local ARTWORK = {
-    { role = "cover", kind = "grid", list = "grids", label = "portadas", dimensions = "dimensions=600x900,342x482,660x930&" },
+    { role = "cover", kind = "grid", list = "grids", label = "portadas", dimensions = "dimensions=600x900&" },
     { role = "background", kind = "hero", list = "heroes", label = "fondos", dimensions = "" },
     { role = "logo", kind = "logo", list = "logos", label = "logotipos", dimensions = "" },
 }
@@ -785,7 +741,6 @@ end
 local function fetch_artwork_for_game(params)
     STATE.cancelled = false
     local job_id = tostring(params.job_id or "steamgriddb.fetch_artwork")
-    load_config()
     local handle = key_handle()
 
     -- Passive error reporting when API key is missing (ZERO modal dialogs!)
@@ -798,16 +753,6 @@ local function fetch_artwork_for_game(params)
     local game = type(params.game) == "table" and params.game or params
     if trim(tostring(game.name or "")) == "" and game.steam_appid == nil then
         game = library_game(params.game_id) or game
-    end
-
-    -- An explicit per-request allow_nsfw=false wins over the stored setting.
-    local opts = {
-        allow_nsfw = STATE.allow_nsfw,
-        allow_epilepsy = params.allow_epilepsy == true,
-        allow_humor = params.allow_humor == true,
-    }
-    if params.allow_nsfw ~= nil then
-        opts.allow_nsfw = params.allow_nsfw == true
     end
 
     report_progress(job_id, 1, 5, "running", "Buscando el juego en SteamGridDB")
@@ -826,12 +771,12 @@ local function fetch_artwork_for_game(params)
         end
         report_progress(job_id, i + 1, 5, "running", "Buscando " .. art.label .. " de " .. sgdb_game.name)
         local doc, err = sgdb_get("/" .. art.list .. "/game/" .. sgdb_game.id .. "?" .. art.dimensions
-            .. "nsfw=" .. (opts.allow_nsfw and "any" or "false") .. "&humor=false&epilepsy=false", handle, ASSET_KEEP)
+            .. "nsfw=false&humor=false&epilepsy=false", handle, ASSET_KEEP)
         if err then
             fetch_failures = fetch_failures + 1
             errors[#errors + 1] = "no se pudieron pedir " .. art.label .. ": " .. err
         elseif doc.success == true then
-            selected[art.role] = pick_best_asset(doc.data, art.kind, opts)
+            selected[art.role] = pick_best_asset(doc.data, art.kind)
         end
     end
 
@@ -881,13 +826,9 @@ end
 -- Global Protocol v1 Entrypoints (called by core/plugins/host.blood)
 -- ============================================================================
 
-function initialize(params_json)
-    local params = json_decode(params_json or "{}") or {}
+function initialize(_params_json)
     STATE.initialized = true
     STATE.cancelled = false
-    if params.allow_nsfw ~= nil then
-        STATE.allow_nsfw = (params.allow_nsfw == true)
-    end
     return json_encode({
         ok = true,
         plugin_id = PLUGIN_ID,
@@ -960,7 +901,6 @@ function job_run(params_json)
             local item = params.games[i]
             if type(item) == "table" then
                 local sub = {
-                    allow_nsfw = params.allow_nsfw,
                     apply = params.apply,
                     game_id = item.game_id or item.id,
                     game = item,

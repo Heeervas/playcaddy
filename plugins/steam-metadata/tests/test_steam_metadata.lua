@@ -67,6 +67,21 @@ test('finds by name only the same title of the same year', function()
     same(row.critic_score, nil)
 end)
 
+test('expands the search but never retries a rate limit', function()
+    local search = 'https://store.steampowered.com/api/storesearch/?l=english&cc=US&term='
+    library({ id = 7, name = 'GTA VI' })
+    on(search .. 'GTA%20VI', '{}', 429)
+    same(press(ACTION).ok, false)
+    same(#asked, 1)
+    library({ id = 7, name = 'GTA VI' })
+    on(search .. 'GTA%20VI', '{"items":[{"type":"app","name":"GTA V","id":1}]}')
+    on(search .. 'Grand%20Theft%20Auto%20VI', '{"items":[{"type":"app","name":"Grand Theft Auto VI","id":990001}]}')
+    on(DETAILS, (RECORD:gsub('Moonlit Harbor 2', 'Grand Theft Auto 6')))
+    same(press(ACTION).ok, true)
+    same(row.critic_score, 88)
+    same(#asked, 3)
+end)
+
 test('does not choose between two games of one name', function()
     library({ id = 7, name = 'Moonlit Harbor 2' })
     on('https://store.steampowered.com/api/storesearch/', '{"items":[{"type":"app","name":"Moonlit Harbor 2","id":1},'

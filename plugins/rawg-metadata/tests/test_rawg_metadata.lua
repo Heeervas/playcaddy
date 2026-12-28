@@ -42,6 +42,26 @@ test('uses the platform and the year between games of one name', function()
     same(row.release_date, '2021-04-08')
 end)
 
+test('only retry a miss and verify the full title on the returned record', function()
+    local api = 'https://api.rawg.io/api/games'
+    local search = api .. '?page_size=20&search_precise=true&search='
+    for short, title in pairs({ ['GTA VI'] = 'Grand Theft Auto 6', BG3 = "Baldur's Gate 3", RDR2 = 'Red Dead Redemption 2', TLOU = 'The Last of Us' }) do
+        library({ id = 7, name = short })
+        keys.rawg = true
+        local found = json_encode({ results = { { id = 8, slug = 'correct', name = title } } })
+        if short == 'GTA VI' then
+            on(search .. 'GTA%20VI', '{"results":[{"name":"GTA V Mod"},{"name":"Grand Theft Auto IV"},{"name":"Grand Theft Auto"}]}')
+            on(search .. 'Grand%20Theft%20Auto%20VI', found)
+        else
+            on(search .. short, found)
+        end
+        on(api .. '/correct', json_encode({ id = 8, name = title, metacritic = 91 }))
+        same(press(ACTION).ok, true, short)
+        same(row.critic_score, 91)
+        same(#asked, short == 'GTA VI' and 3 or 2)
+    end
+end)
+
 test('what he sees', function()
     linked_game()
     same(view('game.context_actions').payload.actions[1].label, 'Traer los datos de RAWG')

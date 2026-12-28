@@ -27,14 +27,14 @@ local function page_text(title)
     return page.title, text
 end
 
-local function search(game)
-    local body = caddy.fetch({ url = API .. 'query&list=search&srnamespace=0&srlimit=10&srprop=&srsearch=' .. caddy.url_encode(game.name) },
+local function search(name)
+    local body = caddy.fetch({ url = API .. 'query&list=search&srnamespace=0&srlimit=10&srprop=&srsearch=' .. caddy.url_encode(name) },
         { query = true, search = true, title = true })
     local rows = {}
     for _, item in ipairs(body and type(body.query) == 'table' and body.query.search or {}) do
         rows[#rows + 1] = { name = item.title }
     end
-    return caddy.url_encode(caddy.metadata.choose(game, rows).name)
+    return rows
 end
 
 -- `|name = value`, one on each line. The first one that says something wins.
@@ -99,7 +99,7 @@ local function refresh(p)
     local link = caddy.linked(game, '^https?://www%.pcgamingwiki%.com/wiki/([^?#]+)$')
     local title, text = page_text(link and caddy.url_encode((link:gsub('%%(%x%x)', function(hex)
         return string.char(tonumber(hex, 16))
-    end))) or search(game))
+    end))) or caddy.url_encode(caddy.metadata.choose(game, search).name))
     -- Everything about the game itself comes before the first heading.
     local box = string.sub(text, 1, (string.find(text, '\n==', 1, true) or #text + 1) - 1)
     check(game, title, box, link ~= nil)

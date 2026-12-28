@@ -1,12 +1,4 @@
--- Unit tests for plugins/steamgriddb (pure Lua 5.1, compatible with Blood pkg/lua & standard Lua 5.1)
-
-if type(_STEAMGRIDDB) ~= "table" and type(dofile) == "function" then
-    local ok = pcall(dofile, "plugins/steamgriddb/src/main.lua")
-    if not ok then
-        dofile("src/main.lua")
-    end
-end
-
+-- Run with the host's public caddy kit via scripts/test.sh --plugins.
 local M = assert(_STEAMGRIDDB, "steamgriddb module must be loaded")
 local passed = 0
 
@@ -100,7 +92,7 @@ run_test("artwork_ranking_and_nsfw_filter", function()
     local function order(items, kind)
         local ids = {}
         while true do
-            local best = M.pick_best_asset(items, kind, { allow_nsfw = false })
+            local best = M.pick_best_asset(items, kind)
             if not best then
                 return table.concat(ids, ",")
             end
@@ -108,15 +100,17 @@ run_test("artwork_ranking_and_nsfw_filter", function()
             best.url = nil
         end
     end
-    check(order(grids, "grid") == "13,12,11", "vertical covers by score, then the banner; NSFW and foreign hosts never")
+    check(order(grids, "grid") == "13,12", "vertical covers by score; no banners, NSFW or foreign hosts")
 
-    -- 3:4 vertical cover (600x800) preferred on equal score
+    -- Prefer the 600x900 box over 3:4.
     local ratio_test = {
         { id = 20, url = "https://cdn2.steamgriddb.com/grid/2x3.png", width = 600, height = 900, score = 5, nsfw = false, mime = "image/png" },
         { id = 21, url = "https://cdn2.steamgriddb.com/grid/3x4.png", width = 600, height = 800, score = 5, nsfw = false, mime = "image/png" },
     }
-    check(order(ratio_test, "grid") == "21,20", "exact 3:4 vertical cover wins tie over 2:3")
+    check(order(ratio_test, "grid") == "20,21", "exact 2:3 vertical cover wins tie over 3:4")
 
+    check(not M.pick_best_asset({ { url = "https://cdn2.steamgriddb.com/a.png", width = 600, height = 900 } }, "hero"),
+        "a portrait is not a hero even if it is the only result")
     local heroes = {
         { id = 30, url = "https://cdn2.steamgriddb.com/hero/h1.png", width = 1920, height = 620, score = 4, nsfw = false, mime = "image/png" },
         { id = 31, url = "https://cdn2.steamgriddb.com/hero/h2.png", width = 3840, height = 1240, score = 10, nsfw = false, mime = "image/png" },
@@ -280,71 +274,76 @@ run_test("ui_resolve_and_shutdown", function()
 end)
 
 -- ============================================================================
--- Test 8: Respect Explicit allow_nsfw = false & Config Reload Reset
+-- Test 8: Search fallback and strict artwork selection, including legacy opt-ins.
 -- ============================================================================
 
-run_test("explicit_allow_nsfw_false_and_config_reset", function()
-    local seen_urls = {}
-    local _, kv = make_mock_broker({
-        ["http.request"] = function(p)
-            seen_urls[#seen_urls + 1] = p.url
-            if string.find(p.url, "/games/steam/620", 1, true) then
-                return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
-            elseif string.find(p.url, "/grids/game/5242", 1, true) then
-                return { status_code = 200, body = '{"success":true,"data":[{"id":901,"url":"https://cdn2.steamgriddb.com/grid/nsfw_only.png","width":600,"height":900,"score":50,"nsfw":true,"mime":"image/png"}]}' }
-            end
-            return { status_code = 200, body = '{"success":true,"data":[]}' }
+run_test("only_complete_titles_match", function()
+    for query, title in pairs({ ["GTA VI"] = "Grand Theft Auto VI", BG3 = "Baldur's Gate 3", RDR2 = "Red Dead Redemption 2", TLOU = "The Last of Us" }) do
+        check(M.pick_autocomplete_match({ { name = title, id = 6 } }, query).id == 6, query)
+    end
+    local wrong = { { id = 5, name = "Grand Theft Auto V", verified = true }, { id = 4, name = "Grand Theft Auto IV" },
+        { id = 3, name = "Grand Theft Auto" }, { id = 2, name = "GTA V Mod" }, { id = 1, name = "GTA VI Mod", verified = true } }
+    local calls = make_mock_broker({
+        ["http.request"] = function()
+            return { status = 200, body = M.json_encode({ success = true, data = wrong }) }
         end,
     })
-
-    -- 1. Enable allow_nsfw in kv config & initialize
-    kv.config = { allow_nsfw = true }
-    initialize(M.json_encode({ protocol = 1, allow_nsfw = true }))
-    local r1 = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
-    check(r1.ok == true and r1.selected.cover ~= nil and r1.selected.cover.id == 901, "NSFW allowed when enabled")
-
-    -- 2. Explicit per-request allow_nsfw = false MUST override STATE.allow_nsfw = true
-    seen_urls = {}
-    local r2 = M.json_decode(metadata_resolve(M.json_encode({
-        game_id = 1,
-        steam_appid = "620",
-        allow_nsfw = false,
-        apply = false,
-    })))
-    check(r2.ok == true and r2.selected.cover == nil, "explicit allow_nsfw=false MUST filter NSFW assets")
-    check(string.find(seen_urls[2], "nsfw=false", 1, true) ~= nil, "grids URL must request nsfw=false")
-
-    -- 3. Disabling allow_nsfw in persisted kv config MUST reset STATE.allow_nsfw to false
-    kv.config = { allow_nsfw = false }
-    seen_urls = {}
-    local r3 = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
-    check(r3.ok == true and r3.selected.cover == nil, "kv config allow_nsfw=false must restore NSFW filtering")
-    check(string.find(seen_urls[2], "nsfw=false", 1, true) ~= nil, "grids URL must request nsfw=false after config reset")
+    local result = M.json_decode(metadata_resolve('{"game_id":1,"name":"GTA VI"}'))
+    check(result.status == "not_found" and #result.imported == 0, "no artwork from a wrong game")
+    for _, call in ipairs(calls) do
+        check(call.method ~= "http.request" or call.params.url:find("/autocomplete/", 1, true), "never ask for wrong artwork")
+    end
 end)
 
-run_test("omitted_allow_nsfw_resets_to_false", function()
-    local seen_urls = {}
+run_test("expanded_search_and_clean_art", function()
+    local urls = {}
+    local function asset(id, score, w, h, extra)
+        local item = extra or {}
+        item.id, item.score, item.width, item.height = id, score, w, h
+        item.style = item.style or "alternate"
+        item.mime = item.mime or "image/png"
+        item.url = "https://cdn2.steamgriddb.com/" .. id .. ".png"
+        return item
+    end
+    local replies = {
+        ["/autocomplete/GTA%20VI"] = { { id = 5, name = "Grand Theft Auto V", verified = true } },
+        ["/autocomplete/Grand%20Theft%20Auto%20VI"] = { { id = 6, name = "Grand Theft Auto 6" } },
+        ["/grids/game/6?"] = {
+            asset(1, 900, 600, 900, { humor = true }), asset(2, 800, 600, 900, { nsfw = true }),
+            asset(3, 700, 600, 900, { epilepsy = true }), asset(4, 600, 900, 600),
+            asset(5, 500, 600, 900, { animated = true }), asset(6, 400, 600, 900, { style = "material" }),
+            asset(7, 300, 600, 900, { style = "official", upvotes = 50, downvotes = 48 }),
+            asset(8, 10, 600, 900, { style = "alternate", upvotes = 15, downvotes = 5 }),
+        },
+        ["/heroes/game/6?"] = {
+            asset(9, 300, 600, 900), asset(10, 200, 1920, 620, { style = "blurred" }),
+            asset(11, 1, 1920, 1080), asset(12, 12, 1920, 620, { mime = "image/jpeg" }),
+        },
+        ["/logos/game/6?"] = {
+            asset(13, 30, 800, 300, { mime = "image/webp" }), asset(14, 1, 800, 300, { style = "official" }),
+            asset(15, 20, 800, 300, { style = "white_logo" }),
+        },
+    }
     local _, kv = make_mock_broker({
         ["http.request"] = function(p)
-            seen_urls[#seen_urls + 1] = p.url
-            if string.find(p.url, "/games/steam/620", 1, true) then
-                return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
-            elseif string.find(p.url, "/grids/game/5242", 1, true) then
-                return { status_code = 200, body = '{"success":true,"data":[{"id":901,"url":"https://cdn2.steamgriddb.com/grid/nsfw_only.png","width":600,"height":900,"score":50,"nsfw":true,"mime":"image/png"}]}' }
+            urls[#urls + 1] = p.url
+            for path, data in pairs(replies) do
+                if p.url:find(path, 1, true) then
+                    return { status = 200, body = M.json_encode({ success = true, data = data }) }
+                end
             end
-            return { status_code = 200, body = '{"success":true,"data":[]}' }
+            error(p.url)
         end,
     })
-
-    -- 4. Persisted kv config OMITTING allow_nsfw MUST also reset STATE.allow_nsfw to safe default (false)
     kv.config = { allow_nsfw = true }
-    local r4a = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
-    check(r4a.ok == true and r4a.selected.cover ~= nil, "re-enabled allow_nsfw=true")
-    kv.config = {}
-    seen_urls = {}
-    local r4b = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
-    check(r4b.ok == true and r4b.selected.cover == nil, "omitting allow_nsfw in kv config must reset to false")
-    check(string.find(seen_urls[2], "nsfw=false", 1, true) ~= nil, "grids URL must request nsfw=false when omitted")
+    initialize('{"allow_nsfw":true}')
+    local result = M.json_decode(metadata_resolve('{"game_id":1,"name":"GTA VI","allow_nsfw":true,"allow_humor":true,"allow_epilepsy":true}'))
+    check(result.ok and result.sgdb_game.id == 6 and #result.imported == 3, "expanded match, all three clean roles")
+    check(#urls == 5 and urls[1]:find("/GTA%20VI", 1, true) and urls[3]:find("dimensions=600x900&", 1, true), "original first, vertical grids")
+    for i, id in ipairs({ 8, 12, 15 }) do
+        check(urls[i + 2]:find("nsfw=false&humor=false&epilepsy=false", 1, true), "always request safe artwork")
+        check(result.imported[i].asset_id == tostring(id), "expected clean asset " .. id)
+    end
 end)
 
 -- ============================================================================
@@ -542,52 +541,6 @@ run_test("consistent_steam_provenance", function()
         "non-Steam sources[] with stray steam_appid must fall back to title_search")
     check(string.find(requested_urls[1], "/search/autocomplete/", 1, true) ~= nil,
         "must NOT request /games/steam/620 when sources[] contains only non-Steam entries")
-end)
-
--- ============================================================================
--- Test 14: Deleted or Invalid kv.config Unconditionally Resets STATE.allow_nsfw
--- ============================================================================
-
-run_test("deleted_or_invalid_config_resets_allow_nsfw", function()
-    local seen_urls = {}
-    local _, kv = make_mock_broker({
-        ["http.request"] = function(p)
-            seen_urls[#seen_urls + 1] = p.url
-            if string.find(p.url, "/games/steam/620", 1, true) then
-                return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
-            elseif string.find(p.url, "/grids/game/5242", 1, true) then
-                return { status_code = 200, body = '{"success":true,"data":[{"id":901,"url":"https://cdn2.steamgriddb.com/grid/nsfw_only.png","width":600,"height":900,"score":50,"nsfw":true,"mime":"image/png"}]}' }
-            end
-            return { status_code = 200, body = '{"success":true,"data":[]}' }
-        end,
-    })
-
-    -- Enable allow_nsfw via persisted config, then delete kv.config (found=false)
-    kv.config = { allow_nsfw = true }
-    local r1 = M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
-    check(r1.ok == true and r1.selected.cover ~= nil, "allow_nsfw=true active before config deletion")
-
-    kv.config = nil
-    seen_urls = {}
-    local r2 = M.json_decode(metadata_resolve(M.json_encode({
-        game_id = 1,
-        steam_appid = "620",
-        apply = false,
-    })))
-    check(r2.ok == true and r2.selected.cover == nil, "deleted kv config (found=false) must unconditionally reset allow_nsfw=false")
-    check(string.find(seen_urls[2], "nsfw=false", 1, true) ~= nil, "grids URL must request nsfw=false when kv config is missing")
-
-    -- Re-enable, then replace kv.config with invalid non-table value
-    kv.config = { allow_nsfw = true }
-    M.json_decode(metadata_resolve(M.json_encode({ game_id = 1, steam_appid = "620", apply = false })))
-    kv.config = "corrupted-non-table"
-    seen_urls = {}
-    local r3 = M.json_decode(metadata_resolve(M.json_encode({
-        game_id = 1,
-        steam_appid = "620",
-        apply = false,
-    })))
-    check(r3.ok == true and r3.selected.cover == nil, "invalid non-table kv config must unconditionally reset allow_nsfw=false")
 end)
 
 -- ============================================================================

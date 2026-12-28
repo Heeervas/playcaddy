@@ -79,7 +79,9 @@ end
 local function refresh(p)
     local game = caddy.game(p)
     local link = caddy.linked(game, '^https?://gamesdb%.launchbox%-app%.com/games/details/(%d[%w%-]*)$')
-    local id = link or caddy.metadata.choose(game, cards(caddy.fetch({ url = SITE .. 'results/' .. caddy.url_encode(game.name) }) or '')).id
+    local id = link or caddy.metadata.choose(game, function(name)
+        return cards(caddy.fetch({ url = SITE .. 'results/' .. caddy.url_encode(name) }) or '')
+    end).id
     local page = caddy.fetch({ url = SITE .. 'details/' .. id }) or caddy.stop('LaunchBox ya no tiene ficha de este juego')
     local title = title_of(page)
     local description, rest = overview(page)
