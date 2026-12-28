@@ -133,6 +133,98 @@ pub fn AppRuntime.open_folder(app: AppRuntime, id: i64) needs { std.sys.Fs, std.
     app.hand_over(id, "folder", dir)?
 }
 
+/// Opens the folder where PlayCaddy keeps this game's pictures.
+pub fn AppRuntime.open_pictures(app: AppRuntime, id: i64) needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let .Some(dir) = app.pictures_folder(id)? else { fail AppError.InvalidAction }
+    app.hand_over(id, "folder", dir)?
+}
+
+/// The folder with this game's pictures, none when it is not there or cannot be looked at.
+pub fn AppRuntime.pictures_folder(app: AppRuntime, id: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let location = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.first_picture(mut db, id) catch { _ => fail AppError.Database }
+    }
+    let .Some(place) = location else { return .None }
+    let .Ok(path) = (try playcaddy.media.resolve_media(app.root, place)) else { return .None }
+    let .Ok(dir) = (try std.path.parent(path)) else { return .None }
+    let .Ok(info) = (try std.sys.Fs.lstat(dir)) else { return .None }
+    if info.kind == .Dir && std.path.OsPath.from_str(dir).is_absolute() { .Some(dir) } else { .None }
+}
+
+pub fn AppRuntime.playlisted(app: AppRuntime, id: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.db.in_playlist(mut db, id) catch { _ => fail AppError.Database }
+}
+
+pub fn AppRuntime.set_playlisted(mut app: AppRuntime, id: i64, listed: bool) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let _ = game_index(app, "$id")?
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.db.set_in_playlist(mut db, id, listed) catch { _ => fail AppError.Database }
+}
+
+/// A measuring in progress. A big game has tens of thousands of files, so it goes on a few at a time and nothing else waits.
+pub struct FolderWalk {
+    pub game_id: i64,
+    pub bytes: u64 = 0,
+    /// Places that could not be read: the total is then the least it takes.
+    pub missed: u64 = 0,
+    folders: Vec<str>,
+    files: Vec<str> = [],
+}
+
+pub fn AppRuntime.measure(app: AppRuntime, id: i64) -> FolderWalk needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let dir = app.metadata(id)?.game.install_directory
+    let info = std.sys.Fs.lstat(dir) catch { _ => fail AppError.InvalidAction }
+    if info.kind != .Dir { fail AppError.InvalidAction }
+    FolderWalk { game_id: id, folders: [dir] }
+}
+
+/// Looks at up to `steps` more entries. Says whether there is anything left. Links are not followed: what they
+/// point at is elsewhere, and a loop would never end.
+pub fn FolderWalk.go_on(mut w: FolderWalk, steps: u64) -> bool needs { std.sys.Fs } {
+    for _ in 0..steps {
+        if (try w.files.pop()).ok() is .Some(path) {
+            match try std.sys.Fs.lstat(path) {
+                .Ok(info) => if info.kind == .File { w.bytes += info.len },
+                .Err(_) => w.missed += 1,
+            }
+        } else if (try w.folders.pop()).ok() is .Some(dir) {
+            match try std.sys.Fs.list(dir) {
+                .Ok(entries) => for e in entries {
+                    if e.kind == .Dir { w.folders.push(std.path.join(dir, e.name)) } else if e.kind == .File { w.files.push(std.path.join(dir, e.name)) }
+                },
+                .Err(_) => w.missed += 1,
+            }
+        } else { return false }
+    }
+    !w.files.is_empty() || !w.folders.is_empty()
+}
+
+pub fn AppRuntime.save_size(mut app: AppRuntime, id: i64, bytes: u64) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.db.set_install_size(mut db, id, bytes.to_i64()) catch { _ => fail AppError.Database }
+}
+
+/// The store's own uninstaller when it has an address for it; otherwise the list of apps of Windows. Never deletes anything itself.
+pub fn AppRuntime.open_uninstall(app: AppRuntime, id: i64, address: Option<str>) needs { GameHost } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let index = game_index(app, "$id")?
+    if !app.games[index].is_installed { fail AppError.InvalidAction }
+    if app.tracker.active_game_id == .Some(id) { fail AppError.Busy }
+    match address {
+        .Some(uri) => app.hand_over(id, "steam", uri)?,
+        .None => app.hand_over(id, "ms-settings", "ms-settings:appsfeatures")?,
+    }
+}
+
 /// Opens one of the game's own web links in his browser.
 pub fn AppRuntime.open_link(app: AppRuntime, id: i64, url: str) needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
     if app.read_only { fail AppError.InvalidAction }

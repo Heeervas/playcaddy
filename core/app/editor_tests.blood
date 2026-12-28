@@ -122,3 +122,57 @@ test "when he hides the copy that is shown, the other one appears in the library
         assert app.games.any { g => g.id == 7 && !g.is_hidden }
     }
 }
+
+/// Remembers the last thing handed to Windows.
+priv layer HandedOver: GameHost needs { std.sys.Fs } {
+    fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError } {
+        let .UriScheme { scheme, uri } = plan.target else { fail AppError.Launch }
+        std.sys.write_text("/handed", "$scheme $uri") catch { _ => fail AppError.Launch }
+    }
+    fn exited() -> bool { false }
+}
+
+@tag("db_native")
+test "his list, the pictures, the size and the uninstaller touch only the game he chose" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } { provide { HandedOver } {
+        editor_profile()?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        assert !app.playlisted(7)?
+        app.set_playlisted(7, true)?
+        app.set_playlisted(8, true)?
+        app.set_playlisted(7, true)?
+        assert app.playlisted(7)? && app.playlisted(8)?
+        app.set_playlisted(7, false)?
+        assert !app.playlisted(7)? && app.playlisted(8)?
+        assert (try app.set_playlisted(99, true)).err() == .Some(.InvalidAction)
+        // No picture, no folder to open.
+        assert app.pictures_folder(7)?.is_none() && (try app.open_pictures(7)).err() == .Some(.InvalidAction)
+        let form = { let db = app.database()?; defer playcaddy.db.Database.close(move db); playcaddy.db.load_game_form(mut db, 7)? }
+        let _ = app.save_game(form, form, [NewPicture { role: "cover", extension: "png", bytes: std.bytes.Bytes.from_vec(std.bytes.of_str("new picture")) }])?
+        app.open_pictures(7)?
+        assert std.sys.Fs.read_text("/handed")? == "folder /profile/media/library/aaaaaaaa-0000-4000-8000-000000000001"
+        // Every file in it, a few at a time, and stopping changes nothing.
+        std.sys.Fs.make_dir_all("/profile/nova/data/deep")?
+        for (name, size) in [("nova.exe", 10u64), ("data/a.pak", 1000), ("data/b.pak", 200), ("data/deep/c.pak", 5)] {
+            std.sys.Fs.write("/profile/nova/$name", [0u8 for _ in 0..size])?
+        }
+        let walk = app.measure(7)?
+        let turns = 1u64
+        while walk.go_on(2) { turns += 1 }
+        assert walk.bytes == 1215 && walk.missed == 0 && turns > 2
+        app.save_size(7, walk.bytes)?
+        assert app.metadata(7)?.game.install_size == .Some(1215)
+        assert (try app.measure(8)).err() == .Some(.InvalidAction)
+        // Only what is installed can go, and never by our own hand.
+        assert (try app.open_uninstall(7, .None)).err() == .Some(.InvalidAction)
+        let .Some(at) = app.games.find_index({ g => g.id == 7 }) else { fail NotFound {} }
+        app.games[at].is_installed = true
+        app.open_uninstall(7, .None)?
+        assert std.sys.Fs.read_text("/handed")? == "ms-settings ms-settings:appsfeatures"
+        app.open_uninstall(7, .Some("steam://uninstall/440"))?
+        assert std.sys.Fs.read_text("/handed")? == "steam steam://uninstall/440" && std.sys.Fs.exists("/profile/nova/nova.exe")?
+        let shown = AppRuntime.open("/profile", Startup { capture: .Some("x"), chosen: true }, "locales")?
+        assert (try shown.set_playlisted(7, true)).err() == .Some(.InvalidAction) && (try shown.open_pictures(7)).err() == .Some(.InvalidAction)
+        assert (try shown.save_size(7, 1)).err() == .Some(.InvalidAction) && (try shown.open_uninstall(7, .None)).err() == .Some(.InvalidAction)
+    } }
+}
