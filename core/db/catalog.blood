@@ -544,11 +544,8 @@ pub fn list_duplicate_groups(mut db: Database) -> Vec<DuplicateGroupRecord> need
 }
 
 pub fn delete_duplicate_group(mut db: Database, group_id: i64) needs { std.sys.Fs } fails { DbError } {
-    let params: Vec<bsqlite.OwnedVal> = [val_i64(group_id)]
-    let affected = db_exec_params(mut db, "DELETE FROM duplicate_groups WHERE id = ?", params.view_of(), "delete_duplicate_group")?
-    if affected == 0i64 {
-        fail .NotFound { entity: "duplicate_group id=$group_id" }
-    }
+    let _ = get_duplicate_group(mut db, group_id)?
+    drop_group(mut db, group_id)?
 }
 
 pub fn upsert_duplicate_member(mut db: Database, member: DuplicateMemberRecord) needs { std.sys.Fs } fails { DbError } {
@@ -614,8 +611,7 @@ pub fn set_primary_duplicate_member(
 }
 
 /// Removes `game_id` from `group_id` and repairs the group atomically:
-/// promotes the lowest surviving `game_id` to primary if the primary was removed,
-/// or dissolves the group if `<= 1` member remains.
+/// another copy is shown if the shown one was removed, or the group goes (see `plan_duplicate_group`).
 pub fn delete_duplicate_member(mut db: Database, group_id: i64, game_id: i64) needs { std.sys.Fs } fails { DbError } {
     db.in_or_new_transaction({ mut tx: Database =>
         let params: Vec<bsqlite.OwnedVal> = [val_i64(group_id), val_i64(game_id)]
@@ -629,12 +625,28 @@ pub fn delete_duplicate_member(mut db: Database, group_id: i64, game_id: i64) ne
     })?
 }
 
-/// After a copy has left: exactly one of the others is shown, or the group goes when one is left alone.
+/// Exactly one copy of a group is shown, or the group goes.
 pub fn repair_duplicate_group(mut db: Database, group_id: i64) needs { std.sys.Fs } fails { DbError } {
-    let remaining = list_duplicate_members(mut db, group_id)?
-    match plan_duplicate_group_after_delete(remaining.view_of()) {
-        .DeleteGroup => { let _ = db_exec_params(mut db, "DELETE FROM duplicate_groups WHERE id = ?", [val_i64(group_id)], "dissolve degenerate duplicate group")? },
+    let rows = db_query_params(mut db, "SELECT m.game_id, m.is_primary, g.is_hidden, g.is_installed FROM duplicate_members m JOIN games g ON g.id = m.game_id WHERE m.group_id = ?",
+        [val_i64(group_id)], "copies of a group")?
+    match plan_duplicate_group([GroupCopy { game_id: col_i64(r, 0), is_primary: col_bool(r, 1), hidden: col_bool(r, 2), installed: col_bool(r, 3) } for r in rows.rows]) {
+        .DeleteGroup => drop_group(mut db, group_id)?,
         .PromotePrimary { game_id } => set_primary_duplicate_member(mut db, group_id, game_id)?,
         .KeepAsIs => (),
     }
+}
+
+/// He hid this game: another copy of it takes its place.
+priv fn repair_groups_of(mut db: Database, game_id: i64) needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, "SELECT group_id FROM duplicate_members WHERE game_id = ?", [val_i64(game_id)], "groups of a game")?
+    for row in rows.rows { repair_duplicate_group(mut db, col_i64(row, 0))? }
+}
+
+/// Who made each group, by its key. No plugin can read or write under this name.
+priv const GROUP_MAKERS: str = "playcaddy/groups"
+
+/// The group and who made it. Its games are all shown again.
+priv fn drop_group(mut db: Database, group_id: i64) needs { std.sys.Fs } fails { DbError } {
+    let _ = db_exec_params(mut db, "DELETE FROM plugin_kv WHERE plugin_id = ? AND key = (SELECT group_key FROM duplicate_groups WHERE id = ?)", [val_text(GROUP_MAKERS), val_i64(group_id)], "forget who made a group")?
+    let _ = db_exec_params(mut db, "DELETE FROM duplicate_groups WHERE id = ?", [val_i64(group_id)], "dissolve a group")?
 }
