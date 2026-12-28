@@ -54,6 +54,54 @@ uint32_t pc_gui_route_f11(uint64_t host)
     return blood_win_set_titlebar(blood_win_hwnd_for_host(host), 36.0f, no_f11, actions, 2);
 }
 
+#include "icons/icons.h"
+
+// The picture of that style nearest to the size asked for, from above if there is one.
+static HICON pc_gui_icon(uint32_t icon, int width, int height)
+{
+    const size_t sizes = sizeof brand_icons[0] / sizeof brand_icons[0][0];
+    size_t i = 0;
+    while (i + 1 < sizes && brand_icons[icon - 1][i].side < width) ++i;
+    return CreateIconFromResourceEx((PBYTE)brand_icons[icon - 1][i].words, brand_icons[icon - 1][i].bytes,
+                                    TRUE, 0x00030000, width, height, LR_DEFAULTCOLOR);
+}
+
+// Called every turn, and does nothing until the style, the window or its scale changes. pkg/ui puts
+// the program's icon back when the scale changes, so that is one of the moments. The pictures are
+// constants of 32-bit pixels: nothing is read from a file or unpacked. Only handles made here are destroyed, never the toolkit's.
+int32_t pc_gui_window_icon(uint64_t host, uint32_t icon)
+{
+    static HWND dressed;
+    static uint32_t worn;
+    static UINT scale;
+    static HICON held[2];
+    HWND window = blood_win_hwnd_for_host(host);
+    if (!window || !icon || icon > sizeof brand_icons / sizeof brand_icons[0]) return 0;
+    const UINT dpi = GetDpiForWindow(window);
+    if (window == dressed && icon == worn && dpi == scale) return 1;
+    // Remembered even if it fails below: a missing icon must not be looked for in every frame.
+    dressed = window;
+    worn = icon;
+    scale = dpi;
+    const int width[2] = { SM_CXSMICON, SM_CXICON }, height[2] = { SM_CYSMICON, SM_CYICON };
+    const WPARAM place[2] = { ICON_SMALL, ICON_BIG };
+    HICON next[2];
+    for (int i = 0; i < 2; ++i) {
+        next[i] = pc_gui_icon(icon, GetSystemMetricsForDpi(width[i], dpi), GetSystemMetricsForDpi(height[i], dpi));
+    }
+    if (!next[0] || !next[1]) {
+        for (int i = 0; i < 2; ++i) if (next[i]) DestroyIcon(next[i]);
+        return 0;
+    }
+    for (int i = 0; i < 2; ++i) {
+        SendMessageW(window, WM_SETICON, place[i], (LPARAM)next[i]);
+        // The window has let go of it by now.
+        if (held[i]) DestroyIcon(held[i]);
+        held[i] = next[i];
+    }
+    return 1;
+}
+
 // Keep pkg/ui's own fullscreen flag in sync: it controls non-client hit tests,
 // caption painting, rounded corners and restoration of the saved placement.
 extern uint64_t blood_ui_toggle_fullscreen(uint64_t host);

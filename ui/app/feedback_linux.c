@@ -14,4 +14,5 @@ void pc_gui_memory_bytes(uint64_t *out, size_t count) {
 }
 uint64_t pc_gui_memory_kb(uint32_t what) { (void)what; return 0; }
 int32_t pc_gui_plain_letters(void) { return 0; }
+int32_t pc_gui_window_icon(uint64_t host, uint32_t icon) { (void)host; (void)icon; return 0; }
 int32_t pc_gui_give_back(void) { return 0; }
