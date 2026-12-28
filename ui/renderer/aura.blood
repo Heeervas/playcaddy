@@ -96,7 +96,7 @@ pub struct AuraView {
     pub cursor: u64 = 0,
     pub tab: u64 = 0,
     /// The controller spoke last, so prompts show its buttons instead of keys.
-    pub pad: bool = true,
+    pub pad: bool = false,
     /// Controller buttons held at the last poll.
     pub held: u64 = 0,
     pub zoom: f32 = 1.0,
@@ -238,9 +238,12 @@ priv fn brightest_glass(surface: playcaddy.theme_engine.Ink) -> playcaddy.theme_
 priv fn plain_ground(t: playcaddy.theme_engine.ResolvedTheme) -> bool { t.palette.surface == t.palette.surface_raised }
 
 /// The theme as this game wears it: solid tinted ground, its own accent, and type for the sofa.
+/// Body text: 24 units, larger for whoever asked for larger text.
+priv fn aura_size(theme: playcaddy.theme_engine.ResolvedTheme, u: f32, zoom: f32) -> f32 { std.f32.max(14.0, 24.0 * u) * std.f32.max(zoom, theme.fonts.size / 18.0) }
+
 priv fn aura_theme(theme: playcaddy.theme_engine.ResolvedTheme, tint: playcaddy.theme_engine.Ink, u: f32, zoom: f32) -> playcaddy.theme_engine.ResolvedTheme {
     let t = theme.clone()
-    t.fonts.size = std.f32.max(14.0, 24.0 * u) * std.f32.max(zoom, theme.fonts.size / 18.0)
+    t.fonts.size = aura_size(theme, u, zoom)
     t.radii.cover = std.f32.max(5.0, t.radii.cover * u * 1.35)
     t.radii.panel = std.f32.max(5.0, t.radii.panel * u * 1.35)
     t.radii.control = std.f32.max(5.0, t.radii.control * u * 1.35)
@@ -391,8 +394,13 @@ priv fn draw_prompt(g: Stage, pad: bool, b: AuraButton, label: str, mut v: ui.Vi
     }
 }
 
-priv fn draw_prompts(g: Stage, a: AuraView, mut v: ui.View<RendererMsg>) {
+/// While the chosen game runs, going back to it is all there is to do.
+priv fn draw_prompts(g: Stage, a: AuraView, running: bool, mut v: ui.View<RendererMsg>) {
     let (left, right) = aura_prompts(a)
+    if running {
+        left = []
+        right = [(.A, "Volver al juego")]
+    }
     at(mut v, "prompts", 0.0, g.h - FOOTER * g.u) { v =>
         v.row("line", ui.Box { h: .Fixed(FOOTER * g.u), align: .Center, gap: 10.0 * g.u, pad: ui.Insets.xy((EDGE_X - 8.0) * g.u, 0.0) }) { v =>
             for item in left { draw_prompt(g, a.pad, item.0, item.1, mut v) }
@@ -418,6 +426,8 @@ priv fn draw_header(g: Stage, a: AuraView, mut v: ui.View<RendererMsg>) {
 /// The selected game's art. The one before it stays underneath until the new one has faded in, so
 /// changing game never passes through black.
 priv fn draw_art(s: RendererState, g: Stage, mut v: ui.View<RendererMsg>) {
+    // With no game chosen, the last one's art has no business here.
+    if s.games.is_empty() { return draw_wash(g, 0.95, mut v) }
     let all = ui.Size { w: g.w, h: g.h }
     if !s.art.past.is_none() { v.image("art-past", all, s.art.past) }
     if !s.art.hero.is_none() {
@@ -443,54 +453,71 @@ priv fn draw_wash(g: Stage, night: f32, mut v: ui.View<RendererMsg>) {
 /// A blurred cover arrives a few pixels wide; blurred again, it is the trace `draw_wash` dims.
 pub fn calm_art(art: Picture) -> Picture { Picture { w: art.w, h: art.h, rgba: preblur_rgba(art.rgba.clone(), art.w.to_u64(), art.h.to_u64(), 8) } }
 
-/// How bright the art is, 0 to 1: on average at the left and the right, and at worst behind the
-/// top corners and the list's name. Dark art needs no more shade than it always gets; a white sky
-/// or a yellow poster would swallow white words.
+/// The most light that may stay behind grey words for them to keep 4.5 to 1 over the ground's own.
+priv const WORD_LIGHT: f32 = 0.09
+/// How dark the extra shade beside the text gets at most.
+priv const SHELF: f32 = 0.9
+priv const RISE: f32 = 0.96
+
+/// How much of the art's light the shades of every page let through: `x` counts from the text's
+/// side of the screen and `y` from the top, both from 0 to 1.
+priv fn side_light(x: f32) -> f32 { (1.0 - 0.8 * std.f32.max(0.0, 1.0 - x / 0.46)) * (1.0 - 0.8 * std.f32.max(0.0, 1.0 - x / 0.66)) }
+
+priv fn foot_light(y: f32) -> f32 { (1.0 - 0.86 * std.f32.max(0.0, (y - 0.6) / 0.4)) * (1.0 - 0.86 * std.f32.max(0.0, (y - 0.38) / 0.62)) }
+
+priv fn extra_shade(light: f32, most: f32) -> f32 { std.f32.clamp((1.0 - WORD_LIGHT / std.f32.max(0.001, light)) / most, 0.0, 1.0) }
+
+/// How much more shade the words need, 0 to 1: at the left, at the right, along the top and behind
+/// the list's name. The brightest spot behind them decides; dark art gets no more than it always has.
 pub fn glare_of(mist: Picture) -> [f32; 4] {
-    let glare = [0.0f32, 0.0, 0.0, 0.0]
-    let seen = [0.0f32, 0.0]
+    // The art's own light for each value of the dimmed mist.
+    let linear: Vec<f32> = [ui.Color.srgb(std.f32.min(255.0, v.to_f32() / MIST_LIGHT).to_u8(), 0, 0, 1.0).r for v in 0..256u64]
+    let most = [0.0f32, 0.0, 0.0, 0.0]
     for i in 0..mist.rgba.len() / 4 {
         let x = (i % mist.w.to_u64()).to_f32() / mist.w.to_f32()
         let y = (i / mist.w.to_u64()).to_f32() / mist.h.to_f32()
-        let light = (0.21 * mist.rgba[i * 4].to_f32() + 0.72 * mist.rgba[i * 4 + 1].to_f32() + 0.07 * mist.rgba[i * 4 + 2].to_f32()) / 255.0 / MIST_LIGHT
-        let there = [x < 0.45, x > 0.6]
-        for k in 0..2u64 {
-            if !there[k] { continue }
-            glare[k] += light
-            seen[k] += 1.0
-        }
-        if y < 0.08 && (x < 0.12 || x > 0.92) { glare[2] = std.f32.max(glare[2], light) }
-        if x < 0.13 && y > 0.56 && y < 0.7 { glare[3] = std.f32.max(glare[3], light) }
+        let light = 0.2126 * linear[mist.rgba[i * 4].to_u64()] + 0.7152 * linear[mist.rgba[i * 4 + 1].to_u64()] + 0.0722 * linear[mist.rgba[i * 4 + 2].to_u64()]
+        if x < 0.47 && y > 0.12 && y < 0.94 { most[0] = std.f32.max(most[0], light * side_light(x) * foot_light(y)) }
+        if x > 0.63 && y > 0.1 && y < 0.63 { most[1] = std.f32.max(most[1], light * side_light(1.0 - x) * foot_light(y)) }
+        if y < 0.08 && (x < 0.12 || x > 0.92) { most[2] = std.f32.max(most[2], light) }
+        if x < 0.32 && y > 0.56 && y < 0.72 { most[3] = std.f32.max(most[3], light * foot_light(y)) }
     }
-    for k in 0..2u64 { glare[k] /= std.f32.max(1.0, seen[k]) }
-    for k in 0..4u64 { glare[k] = std.f32.clamp((glare[k] - 0.35) / 0.3, 0.0, 1.0) }
-    glare
+    [extra_shade(most[0], SHELF), extra_shade(most[1], SHELF), std.f32.clamp(most[2] * 4.33 - 1.0, 0.0, 1.0), extra_shade(most[3], RISE)]
 }
 
-/// Darkness only where text sits: one side, the foot, and a band at the top edge.
-priv fn draw_veils(g: Stage, side: AuraSide, mut v: ui.View<RendererMsg>) {
+/// Darkness only where text sits: one side as far as the text reaches, the foot, and a band at the top edge.
+priv fn draw_veils(g: Stage, side: AuraSide, reach: f32, mut v: ui.View<RendererMsg>) {
     let ground = ink_to_ui_color(g.t.palette.surface)
     let clear = ground.with_alpha(0.0)
     let right = side == .Right
-    let glare = g.glare[if right { 1 } else { 0 }]
-    let dark = ground.with_alpha(0.8 + 0.14 * glare)
+    let dark = ground.with_alpha(0.8)
     let flank = if right { ramp(mut v, clear, dark, false) } else { ramp(mut v, dark, clear, false) }
     let foot = ramp(mut v, clear, ground.with_alpha(0.86), true)
-    // The left side carries whole paragraphs, so bright art gives way further there.
-    let wide = g.w * (1.0 + (if right { 0.25 } else { 0.6 }) * glare) * (if g.w < 1200.0 { 1.4 } else { 1.0 })
+    let wide = g.w * (if g.w < 1200.0 { 1.4 } else { 1.0 })
     // Two linear ramps multiply into the soft shoulder that one ramp cannot give in linear light.
     for (key, share, low) in [("a", 0.46f32, 0.4f32), ("b", 0.66, 0.62)] {
         v.row("flank-$key", ui.Box { h: .Fill, justify: if right { .End } else { .Start } }) { v => v.rect("veil", ui.Box { w: .Fixed(std.f32.min(g.w, wide * share)), h: .Fill, style: flank }) }
         v.col("foot-$key", ui.Box { h: .Fill, justify: .End }) { v => v.rect("veil", ui.Box { h: .Fixed(g.h * low), style: foot }) }
     }
+    let glare = g.glare[if right { 1 } else { 0 }]
+    if glare > 0.0 {
+        let shade = ground.with_alpha(SHELF * glare)
+        let full = ramp(mut v, shade, shade, false)
+        let fade = if right { ramp(mut v, clear, shade, false) } else { ramp(mut v, shade, clear, false) }
+        v.row("shelf", ui.Box { h: .Fill, justify: if right { .End } else { .Start } }) { v =>
+            if right { v.rect("fade", ui.Box { w: .Fixed(std.f32.round(g.w * 0.3)), h: .Fill, style: fade }) }
+            v.rect("full", ui.Box { w: .Fixed(std.f32.round(reach)), h: .Fill, style: full })
+            if !right { v.rect("fade", ui.Box { w: .Fixed(std.f32.round(g.w * 0.3)), h: .Fill, style: fade }) }
+        }
+    }
     v.rect("brow", ui.Box { h: .Fixed(170.0 * g.u), style: ramp(mut v, ground.with_alpha(0.62 + 0.32 * g.glare[2]), clear, true) })
     if g.glare[2] > 0.0 { v.rect("band", ui.Box { h: .Fixed(260.0 * g.u), style: ramp(mut v, ground.with_alpha(0.96 * g.glare[2]), clear, true) }) }
 }
 
-/// Bright art behind the list's name: a band across the whole window, rising from the strip.
+/// Bright art behind the list's name: a band across the whole window, solid from `top` down.
 priv fn draw_rise(g: Stage, top: f32, mut v: ui.View<RendererMsg>) {
     if g.glare[3] <= 0.0 { return }
-    let dark = ink_to_ui_color(g.t.palette.surface).with_alpha(0.96 * g.glare[3])
+    let dark = ink_to_ui_color(g.t.palette.surface).with_alpha(RISE * g.glare[3])
     let solid = v.style(ui.Style { bg: .Some(dark) })
     v.col("rise", ui.Box { h: .Fill, justify: .End }) { v =>
         v.rect("fade", ui.Box { h: .Fixed(260.0 * g.u), style: ramp(mut v, dark.with_alpha(0.0), dark, true) })
@@ -590,7 +617,7 @@ priv fn draw_aura(s: RendererState, theme: playcaddy.theme_engine.ResolvedTheme,
     let tint = if game is .Some(g) { a.tints.lookup(g.id) ?? focus_ink(theme.palette.accent) } else { focus_ink(theme.palette.accent) }
     let t = aura_theme(theme, tint, u, a.zoom)
     let look = make_look(t, mut v)
-    let g = Stage { look, u, c: a.prefs.covers, w: vp.width, h: vp.height, mist: if plain_ground(theme) { ui.ImageId.none() } else { s.art.mist }, glare: s.art.glare, motion: t.effects.motion, t }
+    let g = Stage { look, u, c: a.prefs.covers, w: vp.width, h: vp.height, mist: if plain_ground(theme) || s.games.is_empty() { ui.ImageId.none() } else { s.art.mist }, glare: if s.games.is_empty() { [0.0, 0.0, 0.0, 0.0] } else { s.art.glare }, motion: t.effects.motion, t }
     v.stack("aura", ui.Box { h: .Fill }) { v =>
         draw_art(s, g, mut v)
         match a.base {
@@ -599,21 +626,26 @@ priv fn draw_aura(s: RendererState, theme: playcaddy.theme_engine.ResolvedTheme,
             .Detail => draw_aura_detail(s, g, mut v),
         }
         draw_header(g, a, mut v)
-        if a.panel is .Some(panel) { draw_panel(g, panel, a.layer, mut v) }
-        draw_prompts(g, a, mut v)
+        // An open layer takes every click: nothing behind it reacts.
+        let cover = v.style(ui.Style { overlay: a.panel.is_some() || a.layer == .Presets, blocks_input: true })
+        v.stack("layer", ui.Box { h: .Fill, style: cover }) { v =>
+            if a.panel is .Some(panel) { draw_panel(g, panel, a.layer, mut v) }
+            else if a.layer == .Presets { draw_presets(s, g, g.h - (FOOTER + 72.0) * u, mut v) }
+            draw_prompts(g, a, game is .Some(x) && s.playing_game_id == .Some(x.id), mut v)
+        }
     }
 }
 
 priv fn draw_strip(s: RendererState, g: Stage, mut v: ui.View<RendererMsg>) {
     let u = g.u
     let a = s.chrome.aura
-    draw_veils(g, .Right, mut v)
+    draw_veils(g, .Right, (EDGE_X + 8.0) * u + std.f32.min(g.w * 0.4, 860.0 * u), mut v)
     let open = a.layer == .Presets
     let bar: f32 = if open { 84.0 * u } else { 0.0 }
     let lift = if g.motion { v.spring("lift", bar, motion.SETTLE) } else { bar }
     let top = g.h - FOOTER * u - strip_height(g) - lift
     let caption = top - g.t.fonts.size * 2.1
-    draw_rise(g, top, mut v)
+    draw_rise(g, caption - 12.0 * u, mut v)
     if a.prefs.place {
         let name = tracked(if a.preset is .Some(i) && s.chrome.presets.get_view(i) is .Some(row) { row.label.clone() } else { "Selección" })
         let font = type_font(g.t, 0.86, FACE_STRONG)
@@ -627,7 +659,6 @@ priv fn draw_strip(s: RendererState, g: Stage, mut v: ui.View<RendererMsg>) {
     }
     if s.games.is_empty() { draw_nothing(g, top, mut v) }
     else { draw_shelf(s, g, s.games, 0, s.games.len(), s.nav.selected_index, !open, top, mut v) }
-    if open { draw_presets(s, g, g.h - (FOOTER + 72.0) * u, mut v) }
     let .Some(game) = s.games.get_view(s.nav.selected_index) else { return }
     if a.prefs.facts { draw_pills(s, g, game, caption, mut v) }
     draw_title(s, g, game, caption - 46.0 * u, mut v)
@@ -825,13 +856,26 @@ test "every filter chip can be reached, however many stores there are" {
     assert chips_first(widths, 14, 10.0, 20.0) == 14
 }
 
-test "the shade grows only on the side where the art is bright" {
-    let art = Picture { w: 100, h: 100, rgba: Vec.filled<u8>(40000, 20) }
-    for i in 0..10000u64 { if i % 100 < 50 { for c in 0..3u64 { art.rgba[i * 4 + c] = 250 } } }
-    let glare = glare_of(mist_of(art, 100))
-    assert glare[0] == 1.0 && glare[1] == 0.0 && glare[2] == 1.0 && glare[3] == 1.0
+test "words read over the brightest spot of any art, and dark art gets no more shade" {
+    let calm = Picture { w: 48, h: 27, rgba: Vec.filled<u8>(48 * 27 * 4, 25) }
+    assert glare_of(calm) == [0.0f32, 0.0, 0.0, 0.0]
+    // Dark everywhere but for one white cloud behind the text at the left: no average would notice it.
+    for y in 8..11u64 { for x in 17..21u64 { for c in 0..3u64 { calm.rgba[(y * 48 + x) * 4 + c] = 107 } } }
+    let seen = glare_of(calm)
+    assert seen[0] > 0.8 && seen[1] == 0.0 && seen[2] == 0.0
+    for level in [90u8, 130, 170, 210, 235, 255] {
+        let glare = glare_of(Picture { w: 48, h: 27, rgba: Vec.filled<u8>(48 * 27 * 4, (level.to_f32() * MIST_LIGHT).to_u8()) })
+        let light = light_of(playcaddy.theme_engine.Ink { r: level, g: level, b: level, a: 255 }).to_f32()
+        for (x, y) in [(0.03f32, 0.4f32), (0.2, 0.3), (0.3, 0.5), (0.46, 0.35), (0.46, 0.7), (0.1, 0.9)] {
+            let left = light * side_light(x) * foot_light(y) * (1.0 - SHELF * glare[0]) + light_of(NIGHT).to_f32()
+            assert (light_of(QUIET).to_f32() + 0.05) / (left + 0.05) >= 4.5
+        }
+        // The clock and the brand sit within 75 units of the top, behind the brow and the band.
+        let top = light * (1.0 - (0.62 + 0.32 * glare[2]) * (1.0 - 75.0 / 170.0)) * (1.0 - 0.96 * glare[2] * (1.0 - 75.0 / 260.0)) + light_of(NIGHT).to_f32()
+        assert (light_of(PAPER).to_f32() + 0.05) / (top + 0.05) >= 4.5
+    }
     // A game without art, and a blurred cover, have no brightness of their own.
-    assert mist_of(Picture { w: 2560, h: 1440, rgba: [] }, 2560).rgba.is_empty() && mist_of(art, 2560).rgba.is_empty() && glare_of(mist_of(art, 2560))[0] == 0.0
+    assert mist_of(Picture { w: 2560, h: 1440, rgba: [] }, 2560).rgba.is_empty() && mist_of(calm, 9999).rgba.is_empty() && glare_of(mist_of(calm, 9999))[0] == 0.0
 }
 
 test "words read on the light of any cover, and a dark cover keeps its colours" {
@@ -843,7 +887,7 @@ test "words read on the light of any cover, and a dark cover keeps its colours" 
     }
     // Small art is still art, and is not laid under night.
     let strip = Picture { w: 81, h: 20, rgba: Vec.filled<u8>(81 * 20 * 4, 250) }
-    assert mist_of(strip, 1280).w == 96 && glare_of(mist_of(strip, 1280))[0] == 1.0
+    assert mist_of(strip, 1280).w == 96 && glare_of(mist_of(strip, 1280))[0] > 0.9
     assert !only_a_trace(Picture { w: 460, h: 193, rgba: [1] }, 3440) && only_a_trace(Picture { w: 143, h: 60, rgba: [1] }, 3440)
 }
 
