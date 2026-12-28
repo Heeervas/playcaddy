@@ -1,21 +1,20 @@
 /// Reads only the lounge needs. Private query helpers live in the other files of this namespace.
 namespace playcaddy.db
 
-/// What one game was played on one day.
-pub struct GameDay { pub game_id: i64, pub date: str, pub duration_s: i64, pub sessions: i64 }
+/// One recorded stretch of play. `started_at` is UTC: the reader decides which days it fell on.
+pub struct PlaySession { pub id: i64, pub game_id: i64, pub started_at: str, pub duration_s: i64 }
 
-/// Play from `from` up to, not including, `to`, oldest day first.
-pub fn load_game_days(mut db: Database, from: str, to: str, include_hidden: bool) -> Vec<GameDay> needs { std.sys.Fs } fails { DbError } {
-    let rows = db_query_params(mut db, """
-        SELECT s.game_id, substr(s.started_at,1,10) AS day, SUM(s.duration_s), COUNT(*) FROM sessions s JOIN games g ON g.id = s.game_id
-        WHERE (? OR g.is_hidden = 0) AND s.started_at >= ? AND s.started_at < ? GROUP BY day, s.game_id ORDER BY day, s.game_id
-        """, [val_bool(include_hidden), val_text(from), val_text(to)], "game days")?
-    [GameDay { game_id: col_i64(r, 0), date: col_str(r, 1), duration_s: col_i64(r, 2), sessions: col_i64(r, 3) } for r in rows.rows]
+pub fn load_play_sessions(mut db: Database) -> Vec<PlaySession> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, "SELECT id, game_id, started_at, duration_s FROM sessions ORDER BY started_at, id", [], "play sessions")?
+    [PlaySession { id: col_i64(r, 0), game_id: col_i64(r, 1), started_at: col_str(r, 2), duration_s: col_i64(r, 3) } for r in rows.rows]
 }
 
-/// What a suggestion is decided on, beyond the library summary the app already holds.
+/// What the library summary the app already holds does not say about a game, hidden ones included.
 pub struct PickRow {
     pub game_id: i64,
+    pub name: str = "",
+    /// The store's plugin id, or "Playnite" for a game added by hand.
+    pub store: str = "",
     pub added: str = "",
     pub critic: i64 = 0,
     pub status: str = "",
@@ -27,9 +26,9 @@ pub fn load_pick_rows(mut db: Database) -> Vec<PickRow> needs { std.sys.Fs } fai
     let status = completion_links(mut db)?
     let genres = term_names(mut db, "genre")?
     let platforms = term_names(mut db, "platform")?
-    let rows = db_query_params(mut db, "SELECT id, added, COALESCE(critic_score,0) FROM games WHERE is_hidden = ? ORDER BY id",
-        [val_bool(false)], "pick games")?
-    [PickRow { game_id: col_i64(r, 0), added: col_str(r, 1), critic: col_i64(r, 2),
+    let stores = primary_stores(mut db)?
+    let rows = db_query_params(mut db, "SELECT id, added, COALESCE(critic_score,0), name FROM games ORDER BY id", [], "pick games")?
+    [PickRow { game_id: col_i64(r, 0), added: col_str(r, 1), critic: col_i64(r, 2), name: col_str(r, 3), store: store_label(stores.take_or(col_i64(r, 0), "")),
         status: status.take_or(col_i64(r, 0), "").trim(), genres: genres.take_or(col_i64(r, 0), []), platforms: platforms.take_or(col_i64(r, 0), []) } for r in rows.rows]
 }
 
@@ -47,22 +46,16 @@ priv fn term_names(mut db: Database, role: str) -> Map<i64, Vec<str>> needs { st
     found
 }
 
-/// The year's unlocks: how many, and the ones fewest players have. Rarities of 0 and 100 are unknown.
-pub fn load_year_unlocks(mut db: Database, year: i64, limit: i64) -> (i64, Vec<RecentAchievementItem>) needs { std.sys.Fs } fails { DbError } {
-    let span = [val_text("$year-01-01"), val_text("${year + 1}-01-01")]
-    let count = db_query_params(mut db, """
-        SELECT COUNT(*) FROM achievements a JOIN games g ON g.id = a.game_id
-        WHERE a.is_unlocked = 1 AND g.is_hidden = 0 AND a.unlocked_at >= ? AND a.unlocked_at < ?
-        """, span, "year unlock count")?
+/// Unlocks from `from` up to, not including, `to`, the ones fewest players have first.
+pub fn load_unlocks_between(mut db: Database, from: str, to: str) -> Vec<RecentAchievementItem> needs { std.sys.Fs } fails { DbError } {
     let rows = db_query_params(mut db, """
         SELECT g.id, g.name, a.name, a.unlocked_at, CAST(a.rarity_percent AS REAL)
         FROM achievements a JOIN games g ON g.id = a.game_id
-        WHERE a.is_unlocked = 1 AND g.is_hidden = 0 AND a.unlocked_at >= ? AND a.unlocked_at < ? AND a.rarity_percent > 0 AND a.rarity_percent < 100
-        ORDER BY a.rarity_percent, a.unlocked_at, a.achievement_key LIMIT ?
-        """, [val_text("$year-01-01"), val_text("${year + 1}-01-01"), val_i64(limit)], "rare unlocks")?
-    let total = if count.rows.get_view(0) is .Some(r) { col_i64(r, 0) } else { 0 }
-    (total, [RecentAchievementItem { game_id: col_i64(r, 0), game_name: col_str(r, 1), achievement_name: col_str(r, 2), description: "",
-        unlocked_at: col_str(r, 3), rarity_percent: col_opt_f64(r, 4), icon_path: "" } for r in rows.rows])
+        WHERE a.is_unlocked = 1 AND a.unlocked_at >= ? AND a.unlocked_at < ?
+        ORDER BY a.rarity_percent, a.unlocked_at, a.achievement_key
+        """, [val_text(from), val_text(to)], "unlocks between")?
+    [RecentAchievementItem { game_id: col_i64(r, 0), game_name: col_str(r, 1), achievement_name: col_str(r, 2), description: "",
+        unlocked_at: col_str(r, 3), rarity_percent: col_opt_f64(r, 4), icon_path: "" } for r in rows.rows]
 }
 
 /// Unlocked and total achievements of every game that has any.
