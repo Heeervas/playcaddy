@@ -81,6 +81,12 @@ For a screen `X` (`hub`, `posters`, `aura`, `drawer`, `facets`):
 ## Checks
 `scripts/test.sh`, then `scripts/local-ui.sh` for layout, text and focus on this machine (no Windows fonts, icons or artwork), then `scripts/win-ui.sh shot SCENES OUTDIR` for the final look, speed and memory. Look at every photo. The capture prints frame times, layout and contrast findings. Photographs prove looks only: borderless, controller and sustained frame time need the real window, which opens on his PC only with his OK.
 
+## Written, not proven on Windows (plugin runner)
+The web and the sealing of keys go through `core/winhost/bridge.c`, which only the Windows PC can compile. Its new functions were checked on Linux against stand-ins for the shim, nothing more. First things to run there, with `scripts/win-ui.sh test playcaddy.winhost` and a temporary data folder, never his library:
+1. One real request to a public page, without any of his data.
+2. One test value sealed for a plugin: it opens for that plugin and for no other.
+3. Closing the app while a server does not answer: gone in under half a second. On Linux, with a request stuck on purpose: 0.01 s, and 28.8 s when it still waited for the thread.
+
 ## Checkpoint
 - 2026-12-27: base, capture tool and Editorial Cinema built on real data; seams above compile.
 - 2026-12-27: Astra XHigh review of `f02f7ca..e400fe2`: FAIL, 12 findings, all valid. Fixed here: read-only capture, safe photo names, filter panel width, keys on the lounge, rail position, honest suite exit, picture budget, late art, prose limit, native journey test, inspector tabs and platforms. Suite 639/639, native 15 database and 6 window tests. Second round on `5adbe0a`: FAIL, 8 fixed, 4 partly.

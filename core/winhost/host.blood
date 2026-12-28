@@ -11,6 +11,9 @@ pub shareable extern service Bridge {
     fn close_stdin(worker: u64) = "pc_host_close_stdin";
     fn kill(worker: u64, exit_code: u32, @ptr mut out: [u64]) -> i32 = "pc_host_kill";
     fn close(worker: u64) = "pc_host_close";
+    fn http(@ptr method: [u8], @ptr url: [u8], @ptr user_agent: [u8], headers: [u8], body: [u8], timeout_ms: u32, max_bytes: u32, allow_private: u32, @ptr mut out: [u64]) -> i32 = "pc_host_http";
+    fn http_take(reply: u64, mut headers: [u8], mut body: [u8]) = "pc_host_http_take";
+    fn dpapi(seal: u32, input: [u8], entropy: [u8], mut output: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_dpapi";
 }
 
 priv const UNSUPPORTED: playcaddy.winshim.HostError = playcaddy.winshim.HostError { status: .Unsupported }
@@ -24,6 +27,17 @@ priv fn terminated(text: str) -> Vec<u8> {
     let bytes = std.bytes.of_str(text)
     bytes.push(0)
     bytes
+}
+
+/// What Windows adds to a secret when it seals it is a few hundred bytes.
+priv const DPAPI_ROOM: u64 = 16_384
+
+priv fn dpapi(seal: u32, input: [u8], entropy: [u8], capacity: u64) -> Vec<u8> needs { Bridge } fails { playcaddy.winshim.HostError } {
+    let output = Vec.filled<u8>(capacity, 0u8)
+    let out: Vec<u64> = [0, 0]
+    let code = Bridge.dpapi(seal, input, entropy, mut output, mut out)
+    checked(code, out[1])?
+    output[..out[0]].to_vec()
 }
 
 pub layer Windows: playcaddy.winshim.PlatformHost needs { Bridge } {
@@ -67,9 +81,30 @@ pub layer Windows: playcaddy.winshim.PlatformHost needs { Bridge } {
     }
     fn worker_close(worker: playcaddy.winshim.WorkerHandle) { Bridge.close(worker.id) }
 
-    fn http_request(_request: playcaddy.winshim.HttpRequest) -> playcaddy.winshim.HttpResponse fails { playcaddy.winshim.HostError } { fail UNSUPPORTED }
-    fn dpapi_protect(_secret: std.Redacted<Vec<u8>>, _entropy: std.Redacted<Vec<u8>>) -> Vec<u8> fails { playcaddy.winshim.HostError } { fail UNSUPPORTED }
-    fn dpapi_unprotect(_sealed: Vec<u8>, _entropy: std.Redacted<Vec<u8>>) -> std.Redacted<Vec<u8>> fails { playcaddy.winshim.HostError } { fail UNSUPPORTED }
+    /// Waits for the server, so never on a thread that somebody waits for.
+    fn http_request(request: playcaddy.winshim.HttpRequest) -> playcaddy.winshim.HttpResponse fails { playcaddy.winshim.HostError } {
+        let lines: Vec<u8> = []
+        for header in request.headers {
+            for byte in terminated(header.to_line().expose()) { lines.push(byte) }
+        }
+        let out: Vec<u64> = [0, 0, 0, 0, 0]
+        let code = Bridge.http(terminated(request.method), terminated(request.url), terminated(request.user_agent), lines, request.body, request.timeout_ms,
+            request.max_response_bytes, if request.allow_private_addresses { 1 } else { 0 }, mut out)
+        checked(code, out[4])?
+        let headers = Vec.filled<u8>(out[2], 0u8)
+        let body = Vec.filled<u8>(out[3], 0u8)
+        Bridge.http_take(out[0], mut headers, mut body)
+        playcaddy.winshim.HttpResponse { status_code: out[1].to_u32(), headers: std.text.from_utf8_lossy(headers), body }
+    }
+    fn dpapi_protect(secret: std.Redacted<Vec<u8>>, entropy: std.Redacted<Vec<u8>>) -> Vec<u8> fails { playcaddy.winshim.HostError } {
+        let plain: view Vec<u8> = secret.expose()
+        let salt: view Vec<u8> = entropy.expose()
+        dpapi(1, plain[..], salt[..], plain.len() + DPAPI_ROOM)?
+    }
+    fn dpapi_unprotect(sealed: Vec<u8>, entropy: std.Redacted<Vec<u8>>) -> std.Redacted<Vec<u8>> fails { playcaddy.winshim.HostError } {
+        let salt: view Vec<u8> = entropy.expose()
+        std.Redacted.new(dpapi(0, sealed, salt[..], sealed.len())?)
+    }
     fn hardlink_file(_request: playcaddy.winshim.HardlinkRequest) fails { playcaddy.winshim.HostError } { fail UNSUPPORTED }
     fn foreground_pid() -> u32 { 0 }
     fn register_uri_scheme(_spec: playcaddy.winshim.UriSchemeSpec) fails { playcaddy.winshim.HostError } { fail UNSUPPORTED }
