@@ -15,7 +15,7 @@ Sole authority for executable validation commands, smoke checks, and performance
 
 ### `G-BLOOD-CHECK` (Blood compile, typecheck & test — status: `verified`)
 - Windows (`pc-alberto`): `blood check` && `blood test`
-- Linux, every commit: `scripts/test.sh` (check, lint, compiled-in themes match the shipped ones, whole VM suite in parallel groups). It skips tests tagged `db_native`, `gui_native`, `plugin_native` and `lua_native`, which need a native build.
+- Linux, every commit: `scripts/test.sh` (check, lint, the whole program for Linux and for Windows without its C, compiled-in themes match the shipped ones, whole VM suite in parallel groups). It skips tests tagged `db_native`, `gui_native`, `plugin_native` and `lua_native`, which need a native build.
 - After changing a plugin or its kit: `scripts/test.sh --plugins` (each plugin's own `tests/*.lua`, in the app's Lua, with a stand-in for the app).
 
 ### `G-UI-PHOTO` (every UI screen, on the PC — status: `verified`)
