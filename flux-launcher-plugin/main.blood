@@ -1,0 +1,437 @@
+namespace playcaddy_flux
+
+@derive(std.Json)
+priv struct Settings {
+    projection_path: str = "",
+    playcaddy_exe: str = "PlayCaddy.exe",
+    data_dir: str = "",
+}
+
+priv fn settings() -> Option<Settings> needs { std.sys.Fs, std.sys.Env } {
+    let path = "settings.json"
+    let config = Settings {}
+    if std.sys.Fs.exists(path) ?? true {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? { return .None }
+        config = std.json.decode_bytes<Settings>(bytes) ?? { return .None }
+    }
+    if config.projection_path.is_empty() {
+        let root = config.data_dir.clone()
+        if root.is_empty() {
+            let local = std.sys.Env.var("LOCALAPPDATA")?
+            if local.is_empty() { return .None }
+            root = std.path.join(local, "PlayCaddy")
+        }
+        config.projection_path = std.path.join(root, "flow.json")
+    }
+    .Some(move config)
+}
+
+// Read only the fields needed from Core's v1 projection, never SQLite.
+@derive(std.Json)
+priv struct Projection { version: u64, games: Vec<Game> }
+
+@derive(std.Json)
+priv struct Game {
+    id: i64,
+    name: str,
+    sorting_name: str = "",
+    primary_source: str = "",
+    is_installed: bool = false,
+    is_favorite: bool = false,
+    effective_playtime_s: i64 = 0,
+    hltb_main_s: Option<i64> = .None,
+    hltb_extra_s: Option<i64> = .None,
+}
+
+priv fn unescape(text: str) -> str {
+    // Decode ampersands last so &amp;lt; is decoded only once.
+    if !text.contains("&") { return text.clone() }
+    text.replace("&gt;", ">").replace("&lt;", "<").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+priv fn store_name(source: str) -> str {
+    let label = source.trim()
+    let key = label.ascii_lower_str().replace("-library", "")
+    match key {
+        "cb91dfc9-b977-43bf-8e70-55f46e410fab" | "steam" => "Steam",
+        "7e4fbb5e-2ae3-48d4-8ba0-6b30e7a4e287" | "xbox" => "Xbox",
+        "00000002-dbd1-46c6-b5d0-b1ba559d10e4" | "epic" => "Epic",
+        "aebe8b7c-6dc3-4a66-af31-e7375c6b5e9e" | "gog" => "GOG",
+        "85dd7072-2f20-4e76-a007-41035e390724" | "ea" => "EA",
+        "e3c26a3d-d695-4cb7-a769-5ff7612c7edd" | "battlenet" | "battle-net" => "Battle.net",
+        "e4ac81cb-1b1a-4ec9-8639-9a9633989a71" | "playstation" => "PlayStation",
+        "c2f038e5-8b92-4877-91f1-da9094155fc5" | "ubisoft" => "Ubisoft",
+        "5befaf7a-a0af-4ce2-992c-bc048d94e71b" | "xbox-cloud" => "Xbox Cloud",
+        "402674cd-4af6-4886-b6ec-0e695bfa0688" | "amazon" => "Amazon",
+        "77346dd6-b0cc-4f7d-80f0-c1d138ccae58" | "oculus" => "Oculus",
+        _ => if key.len() == 36 && key.byte(8) == '-' { "" } else { unescape(label) },
+    }
+}
+
+priv fn duration(seconds: i64) -> str {
+    if seconds < 3600 { return "${std.num.max(1, seconds / 60)} min" }
+    "${seconds / 3600} h"
+}
+
+priv fn subtitle(game: Game) -> str {
+    let fields: Vec<str> = []
+    if game.is_favorite { fields.push("★") }
+    if game.is_installed { fields.push("Instalado") }
+    let store = store_name(game.primary_source)
+    if !store.is_empty() { fields.push(move store) }
+    if game.effective_playtime_s > 0 { fields.push(duration(game.effective_playtime_s)) }
+    let times: Vec<str> = []
+    for seconds in [game.hltb_main_s, game.hltb_extra_s] {
+        if seconds is .Some(n) && n > 0 { times.push(duration(n)) }
+    }
+    if !times.is_empty() { fields.push("HLTB ${std.text.join(times, " / ")}") }
+    std.text.join(fields, " · ")
+}
+
+// Preserve non-Latin letters; punctuation divides words rather than joining them.
+priv fn folded(text: str) -> str {
+    let out = ""
+    for scalar in text.chars() {
+        let c = std.text.fold_char(scalar)
+        if c >= 0x300 && c <= 0x36f { continue }
+        match c {
+            0xe0 | 0xe1 | 0xe2 | 0xe3 | 0xe4 | 0xe5 => out.push("a"),
+            0xe7 => out.push("c"),
+            0xe8 | 0xe9 | 0xea | 0xeb => out.push("e"),
+            0xec | 0xed | 0xee | 0xef => out.push("i"),
+            0xf1 => out.push("n"),
+            0xf2 | 0xf3 | 0xf4 | 0xf5 | 0xf6 | 0xf8 => out.push("o"),
+            0xf9 | 0xfa | 0xfb | 0xfc => out.push("u"),
+            0xfd | 0xff => out.push("y"),
+            _ => if std.text.is_alphanumeric(c) { out.push_char(c) }
+                 else if !out.is_empty() && !out.ends_with(" ") { out.push(" ") },
+        }
+    }
+    out.trim()
+}
+
+priv struct Query {
+    favorites: bool = false,
+    installed: bool = false,
+    verb: str = "launch",
+    text: str = "",
+    terms: Vec<str> = [],
+}
+
+priv fn parse_query(search: str) -> Query {
+    let q = Query {}
+    let words: Vec<str> = []
+    for word in move search.split_whitespace() {
+        match word.ascii_lower_str() {
+            "!fav" | "!favoritos" => q.favorites = true,
+            "!installed" | "!instalados" | "!inst" => q.installed = true,
+            "!open" | "!details" | "!detalles" => q.verb = "game",
+            "!fs" | "!fullscreen" => q.verb = "fullscreen",
+            _ => words.push(move word),
+        }
+    }
+    q.text = folded(std.text.join(words, " "))
+    q.terms = q.text.split_whitespace()
+    q
+}
+
+priv fn subsequence(needle: str, title: str) -> bool {
+    if needle.is_empty() { return true }
+    let at: u64 = 0
+    for c in title.chars() {
+        let next = std.text.decode_char(needle, at)
+        if c == next.c {
+            at += next.len
+            if at == needle.len() { return true }
+        }
+    }
+    false
+}
+
+priv fn rank(q: Query, title: str) -> u64 {
+    if q.text.is_empty() { return 100 }
+    let key = folded(title)
+    if key == q.text { return 600 }
+    if key.starts_with(q.text) { return 500 }
+    let words = key.words_views()
+    if q.terms.all({ term => words.any { word => word.starts_with(term) } }) { return 400 }
+    if q.terms.len() != 1 { return 0 }
+    let initials = ""
+    for word in words { initials.push_char(std.text.decode_char(word, 0).c) }
+    if initials.starts_with(q.text) { return 300 }
+    if subsequence(q.text, key) { 200 } else { 0 }
+}
+
+@derive(std.Json)
+priv struct Action { method: str = "launch", parameters: Vec<str> }
+
+@derive(std.Json)
+priv struct Row { Title: str, SubTitle: str, Score: u64, JsonRPCAction: Action }
+
+@derive(Copy)
+priv struct Hit { index: u64, score: u64 }
+
+priv fn search(games: Vec<Game>, q: Query) -> Vec<Row> {
+    let hits = Vec.with_capacity<Hit>(16)
+    for i in 0..games.len() {
+        let game = games[i]
+        if game.id <= 0 || game.name.trim_view().is_empty() { continue }
+        if (q.installed && !game.is_installed) || (q.favorites && !game.is_favorite) { continue }
+        let score = rank(q, unescape(game.name))
+        if !game.sorting_name.is_empty() && game.sorting_name != game.name {
+            score = std.num.max(score, rank(q, unescape(game.sorting_name)))
+        }
+        if score == 0 { continue }
+        if game.is_favorite { score += 2 }
+        if game.is_installed { score += 1 }
+        hits.insert_top_k(Hit { index: i, score }, 16) { a, b => a.score > b.score }
+    }
+    let results: Vec<Row> = []
+    for hit in hits {
+        let game = games[hit.index]
+        let action = Action { parameters: ["playcaddy://${q.verb}/${game.id}"] }
+        results.push(Row { Title: unescape(game.name), SubTitle: subtitle(game), Score: hit.score, JsonRPCAction: move action })
+    }
+    results
+}
+
+priv fn query(path: str, text: str) -> Vec<Row> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 33_554_432) ?? { return [] }
+    let doc = std.json.decode_bytes<Projection>(bytes) ?? { return [] }
+    if doc.version != 1 { return [] }
+    search(doc.games, parse_query(text))
+}
+
+priv fn valid_uri(uri: str) -> bool {
+    if uri.len() > 64 { return false }
+    for verb in ["launch", "game", "fullscreen", "favorite"] {
+        let prefix = "playcaddy://$verb/"
+        if !uri.starts_with(prefix) || uri.len() == prefix.len() { continue }
+        for i in prefix.len()..uri.len() {
+            if uri.byte(i) < '0' || uri.byte(i) > '9' { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn launch_command(config: Settings, uri: str) -> Option<std.sys.Command> {
+    if !valid_uri(uri) { return .None }
+    let cmd = std.sys.command(config.playcaddy_exe)
+    if !config.data_dir.is_empty() {
+        cmd.args.push("--data-dir")
+        cmd.args.push(config.data_dir.clone())
+    }
+    cmd.args.push("--uri")
+    // Flux calls it game; the current PlayCaddy CLI spells this verb details.
+    cmd.args.push(uri.replace("//game/", "//details/"))
+    .Some(move cmd)
+}
+
+priv fn launch(command: std.sys.Command) -> bool needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null,
+        own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(command, options) catch { std.sys.IoError { .. } => return false }
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => true,
+        .Err(err) => {
+            let std.sys.IoDetachError { child: owned, error: _ } = move err
+            std.sys.IoChild.abort(move owned)
+            false
+        },
+    }
+}
+
+priv fn field(value: std.json.Value, key: str) -> Option<str> {
+    value.get_view(key)?.as_str()
+}
+
+// Executable_V2 passes [query, settings] and wraps action parameters in one argument.
+priv fn argument(params: view std.json.Value, is_query: bool) -> Option<str> {
+    if !params.is_array() && !params.is_object() { return .None }
+    if !is_query && params.is_array() && params.len() != 1 { return .None }
+    let value = if params.is_array() { params.at_view(0)? } else { params }
+    if value.is_str() { return value.as_str() }
+    if is_query {
+        for key in ["search", "Search", "query"] {
+            if value.get_view(key) is .Some(text) { return text.as_str() }
+        }
+        return .None
+    }
+    if value.is_array() && value.len() == 1 { return value.at_view(0)?.as_str() }
+    field(value, "uri")
+}
+
+priv fn rpc_error(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn handle(line: [u8], config: Settings) -> str needs { std.sys.Fs, std.sys.Process } {
+    let request = std.json.Value.parse_bytes(line) ?? { return rpc_error("null", -32700, "Parse error") }
+    let method = field(request, "method") ?? ""
+    if field(request, "jsonrpc") != .Some("2.0") || method.is_empty() {
+        return rpc_error("null", -32600, "Invalid Request")
+    }
+    if request.get_view("id") is .Some(token) {
+        if !(token.is_number() || token.is_str() || token.is_null()) { return rpc_error("null", -32600, "Invalid id") }
+        return dispatch(request, method, token.encode(), config)
+    }
+    // Notifications use the same validation, but never produce a reply.
+    let _ = dispatch(request, method, "null", config)
+    ""
+}
+
+priv fn dispatch(request: std.json.Value, method: str, id: str, config: Settings) -> str needs { std.sys.Fs, std.sys.Process } {
+    let result = match method {
+        "initialize" | "reload_data" | "close" => "null",
+        "context_menu" => r#"{"result":[]}"#,
+        "query" | "launch" | "execute" => {
+            let params = request.get_view("params") ?? { return rpc_error(id, -32602, "Missing params") }
+            let arg = argument(params, method == "query") ?? { return rpc_error(id, -32602, "Invalid params") }
+            if method == "query" {
+                let rows = query(config.projection_path, arg)
+                "{\"result\":${std.json.encode(rows)}}"
+            } else {
+                let cmd = launch_command(config, arg) ?? { return rpc_error(id, -32602, "Invalid URI") }
+                if !launch(cmd) { return rpc_error(id, -32000, "Could not start PlayCaddy") }
+                r#"{"hide":true}"#
+            }
+        },
+        _ => return rpc_error(id, -32601, "Method not found"),
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn serve(config: Settings) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let limit: u64 = 1_048_576
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for byte in chunk.view_of() {
+            if byte == '\n' {
+                let reply = if line.len() > limit { rpc_error("null", -32600, "Line too long") } else { handle(line, config) }
+                if !reply.is_empty() { std.sys.Stdio.write_out("$reply\n")? }
+                line.clear()
+            } else if line.len() <= limit { line.push_byte(byte) }
+        }
+        chunk.clear()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(config) = settings() else { return 2 }
+        serve(config) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}
+
+test "query modifiers compose in either language without swallowing titles" {
+    for input in ["!FAV Café !installed !details", "!instalados !detalles !favoritos café", "!open !inst\t!fav Cafe"] {
+        let q = parse_query(input)
+        assert q.favorites && q.installed && q.verb == "game" && q.terms == ["cafe"]
+    }
+    for flag in ["!fs", "!fullscreen"] { assert parse_query(flag).verb == "fullscreen" }
+    assert parse_query("pc building").text == "pc building"
+    assert parse_query("").verb == "launch"
+}
+
+test "only short decimal game links become process arguments" {
+    let config = Settings { data_dir: "test profile" }
+    for verb in ["launch", "fullscreen", "favorite"] {
+        let uri = "playcaddy://$verb/12"
+        let .Some(cmd) = launch_command(config, uri) else { fail NotFound {} }
+        assert cmd.args == ["--data-dir", "test profile", "--uri", uri]
+    }
+    let .Some(details) = launch_command(Settings {}, "playcaddy://game/7") else { fail NotFound {} }
+    assert details.args == ["--uri", "playcaddy://details/7"]
+    let bound = "playcaddy://game/12345678901234567890123456789012345678901234567"
+    assert bound.len() == 64 && valid_uri(bound)
+    for uri in ["${bound}8", "playcaddy://launch/", "playcaddy://launch/1?of=2", "playcaddy://game/-1",
+        "playcaddy://fullscreen/１", "playcaddy://favorite/2\n", "playcaddy://auth/9", "playcaddy://details/1",
+        "file://launch/2", "playcaddy://launch/1 --help", "playcaddy://launch/1\0"] {
+        assert launch_command(config, uri).is_none()
+    }
+}
+
+test "entities decode once and empty subtitle fields disappear" {
+    assert unescape("&lt;&quot;A&amp;B&#39;&gt; &amp;lt;") == "<\"A&B'> &lt;"
+    let game = Game { id: 1, name: "One" }
+    assert subtitle(game).is_empty()
+    assert subtitle(Game { hltb_extra_s: .Some(900), ..game }) == "HLTB 15 min"
+    assert store_name("7E4FBB5E-2AE3-48D4-8BA0-6B30E7A4E287") == "Xbox"
+    assert store_name("5befaf7a-a0af-4ce2-992c-bc048d94e71b") == "Xbox Cloud"
+    assert store_name("battlenet-library") == "Battle.net"
+    assert store_name("00000000-0000-0000-0000-000000000000").is_empty()
+}
+
+test "ranking prefers title then prefix then initials then subsequence, bounded to sixteen" {
+    let q = parse_query("gta")
+    let initial = rank(q, "Grand Theft Auto")
+    assert rank(q, "GTA") > rank(q, "GTA V") && rank(q, "GTA V") > rank(q, "New GTA")
+    assert rank(q, "New GTA") > initial && initial > rank(q, "Agatha") && rank(q, "Agatha") > 0
+    assert rank(parse_query("pók mon"), "Pokémon: Monster") > 0
+    assert rank(parse_query("grd th"), "Grand Theft") == 0
+    assert rank(parse_query("東京"), "東の京") > 0
+    let games: Vec<Game> = []
+    for i in 1..21 { games.push(Game { id: i.to_i64(), name: "Agatha $i" }) }
+    games.push(Game { id: 21, name: "Alias", sorting_name: "GTA" })
+    let rows = search(games, q)
+    assert rows.len() == 16 && rows[0].Title == "Alias" && rows[1].Title == "Agatha 1"
+}
+
+test "Executable_V2 query over stdio reads the projection and returns an actionable row" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.write_text("settings.json", r#"{"projection_path":"index.json"}"#)?
+        let .Some(config) = settings() else { fail NotFound {} }
+        std.sys.write_text("index.json", """
+            {"version":1,"games":[
+              {"id":9,"name":"Café &amp; Té","sorting_name":"","legacy_guid":"ref","cover_path":"","last_activity":"",
+               "is_favorite":true,"is_installed":true,"primary_source":"cb91dfc9-b977-43bf-8e70-55f46e410fab",
+               "effective_playtime_s":151200,"hltb_main_s":212400,"hltb_extra_s":363600,"hltb_completionist_s":null},
+              {"id":10,"name":"Cafe","is_favorite":true}, {"id":11,"name":"Cafe","is_installed":true}]}
+            """)?
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"initialize\"}\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","method":"query","id":"q","params":[{"search":"!inst cafe !fav !fs"},{}]}"#)
+        std.sys.Stdio.Capture.feed_text("\r\n")
+        serve(config)?
+        let reply = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert field(reply, "jsonrpc") == .Some("2.0") && field(reply, "id") == .Some("q")
+        let rows = reply.get("result")?.get("result")?
+        assert rows.len() == 1
+        let row = rows.at(0)?
+        assert field(row, "Title") == .Some("Café & Té")
+        assert field(row, "SubTitle") == .Some("★ · Instalado · Steam · 42 h · HLTB 59 h / 101 h")
+        let action = row.get("JsonRPCAction")?
+        assert field(action, "method") == .Some("launch")
+        assert action.get("parameters")?.at(0)?.as_str() == .Some("playcaddy://fullscreen/9")
+    }
+}
+
+test "RPC distinguishes malformed requests, invalid action arguments and spawn failure" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let config = Settings {}
+        for (request, code) in [
+            ("{", -32700i64),
+            (r#"{"id":1,"method":"query"}"#, -32600),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"unknown"}"#, -32601),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"launch","params":["playcaddy://launch/1","--help"]}"#, -32602),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"launch","params":[["playcaddy://game/1?bad"]]}"#, -32602),
+            // Process.Test denies native spawn. A valid action must reach that boundary.
+            (r#"{"jsonrpc":"2.0","id":1,"method":"execute","params":[["playcaddy://game/1"]]}"#, -32000),
+        ] {
+            let response = std.json.Value.parse(handle(request, config))?
+            assert response.get("error")?.get("code")?.as_i64() == .Some(code)
+        }
+    }
+}
+
+test "default path and missing index" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("LOCALAPPDATA", "Local")
+        let .Some(config) = settings() else { fail NotFound {} }
+        assert config.projection_path == std.path.join(std.path.join("Local", "PlayCaddy"), "flow.json")
+        let empty = handle(r#"{"jsonrpc":"2.0","id":1,"method":"query","params":[""]}"#, config)
+        assert std.json.Value.parse(empty)?.get("result")?.get("result")?.len() == 0
+    }
+}

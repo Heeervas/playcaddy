@@ -18,6 +18,19 @@ Sole authority for executable validation commands, smoke checks, and performance
 - Linux, every commit: `scripts/test.sh` (check, lint, the whole program for Linux and for Windows without its C, compiled-in themes match the shipped ones, whole VM suite in parallel groups). It skips tests tagged `db_native`, `gui_native`, `plugin_native` and `lua_native`, which need a native build.
 - After changing a plugin or its kit: `scripts/test.sh --plugins` (each plugin's own `tests/*.lua`, in the app's Lua, with a stand-in for the app).
 
+### Windows Pre-Deploy E2E Smoke (mandatory before deployment; Windows verification pending)
+
+Run from the checkout root in 64-bit Windows PowerShell against the **staged release**. Set `$stage`, `$build` and `$copy` to the package directory, build output and a **disposable, populated copy of a closed profile**. Never use the live profile or link its database. Mark only the copy:
+
+```powershell
+New-Item -ItemType File -Path (Join-Path $copy '.playcaddy-bench')
+powershell -NoProfile -File .\scripts\win-e2e-smoke.ps1 -InstallDir $stage -BenchDataDir $copy -BuildDir $build -RepoDir . -Interactive
+```
+
+Require exit 0. The script checks the signed x64 loader and actual runtime, help, stray executables (`-BuildDir`), and native WebView contracts and on-disk WAL refresh (`-RepoDir`, frozen Blood dependencies). Both optional directories should be supplied for release evidence. Blood 0.0.25 may match no `webview` titles; only then the script selects the test file directly.
+
+Use `-Interactive` on an approved 2560×1440 @ 144 Hz desktop for the windowed benchmark. Omitting it measures headless work only, **not GPU presentation**. Both require 60 frames, frame and loop p99 ≤ 6,900 µs and sampled private working set ≤ 120 MiB. This smoke does not replace sustained `G-PERF-FINAL`.
+
 ### `G-UI-PHOTO` (every UI screen, on Windows — status: `verified`)
 - `scripts/win-ui.sh shot SCENES OUTDIR`: builds a release on `PLAYCADDY_WIN_HOST`, replays the scenes offscreen using the test profile in `PLAYCADDY_WIN_DATA`, and returns the pictures with layout and contrast findings, frame times and private memory. It opens no window. Open every picture: it proves looks, not borderless, controller or sustained frame time.
 
