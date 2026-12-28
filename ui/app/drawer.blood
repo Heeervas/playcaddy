@@ -54,6 +54,10 @@ priv struct DrawerState {
     tries: u64 = 0,
     /// Where the keyboard was in the last frame.
     held: ui.Id = ui.Id.none(),
+    /// Where that was, whether Tab has been pressed since, and the way Tab is making over a stretch without stops.
+    side: PageSide = .Off,
+    tabbed: bool = false,
+    leap: Option<Leap> = .None,
     /// Which way Tab was going, and, going round the panel, the frames spent and where the page had got to.
     backwards: bool = false,
     round: u64 = 0,
@@ -343,8 +347,11 @@ priv fn drawer_host(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rende
     }
     for key in std.mem.take(mut live.drawer.presses) { pad_key(mut live, mut scene, key) }
     menu_follow(mut live, mut scene)
-    skip_sheets(mut live, mut scene)
-    focus_follow(mut live, mut scene)
+    if !leap_over(mut live, mut scene) {
+        skip_sheets(mut live, mut scene)
+        // Coming in at the end, there may be nothing to stop on there either.
+        if !leap_over(mut live, mut scene) { focus_follow(mut live, mut scene) }
+    }
     ring_follow(mut live, scene)
     draft_check_pictures(mut live)
     if live.drawer.theme_at is .Some(at) && (live.quit || now / 1_000_000 >= at + 400) { theme_save(mut live) }
@@ -384,7 +391,81 @@ priv fn pad_key(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererM
     if !(key is .Up | .Down) || seeking { scene.input_with(mut live, .Key { key, mods: ui.Mods {} }, draw_live, live_message) }
     if key == .Enter || live.drawer.heard { return }
     live.drawer.backwards = key is .Up | .Left
+    live.drawer.tabbed = true
     scene.input_with(mut live, .Key { key: .Tab, mods: ui.Mods { shift: key is .Up | .Left } }, draw_live, live_message)
+}
+
+/// Where a control is beside what scrolls. `Off` is nowhere, or what only listens for clicks.
+@derive(Copy, Eq)
+priv enum PageSide { Off, Before, Inside, After }
+
+/// Where Tab went when it left the page, the last place in the page's own height, and how far the page has got.
+@derive(Copy)
+priv struct Leap { to: ui.Id, edge: Option<f32>, at: f32, turns: u64 = 0 }
+
+priv fn page_side(live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>, id: ui.Id) -> PageSide {
+    if playcaddy.renderer.is_sheet(id) { return .Off }
+    let .Some(page) = scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) else { return .Off }
+    let .Some(at) = scene.rect_of(id) else { return .Off }
+    if at.y + at.h <= page.y || at.x + at.w <= page.x { .Before } else if at.y >= page.y + page.h { .After } else { .Inside }
+}
+
+/// Tab only finds what is in sight. When it leaves the page, or passes over it, the page goes on that way, most
+/// of its height at a time, until there is a control to stop on or the page ends. True while it goes.
+priv fn leap_over(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>) -> bool {
+    let id = scene.focused()
+    let back = live.drawer.backwards
+    let scroller = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)
+    let page = scene.rect_of(scroller)
+    if page.is_none() || !live.state.chrome.drawer.open || live.drawer.pointed {
+        live.drawer.leap = .None
+        return false
+    }
+    let area = page ?? return false
+    let now = scene.scroll_of(scroller)
+    if live.drawer.leap is .Some(leap) {
+        if now != leap.at && leap.turns < 60 {
+            for _ in 0..64 {
+                scene.input_with(mut live, .Key { key: .Tab, mods: ui.Mods { shift: back } }, draw_live, live_message)
+                let here = scene.focused()
+                if here == id { break }
+                if page_side(live, scene, here) != .Inside { continue }
+                let at = scene.rect_of(here) ?? continue
+                let beyond = match leap.edge {
+                    .None => true,
+                    .Some(edge) => if back { at.y + at.h + now <= edge + 2.0 } else { at.y + now >= edge - 2.0 },
+                }
+                if beyond {
+                    live.drawer.leap = .None
+                    return false
+                }
+            }
+        } else {
+            // The page has ended: it was right to leave.
+            scene.input_with(mut live, .Focus { id: leap.to }, draw_live, live_message)
+            live.drawer.leap = .None
+            return false
+        }
+        live.drawer.leap = .Some(Leap { to: leap.to, edge: leap.edge, at: now, turns: leap.turns + 1 })
+    } else {
+        if id == live.drawer.held || !live.drawer.tabbed { return false }
+        live.drawer.tabbed = false
+        let side = page_side(live, scene, id)
+        let passed = match live.drawer.side {
+            .Inside => side != .Inside,
+            .Before => !back && side is .After | .Off,
+            .After => back && side is .Before | .Off,
+            .Off => side == if back { PageSide.Before } else { PageSide.After },
+        }
+        if !passed { return false }
+        let edge: Option<f32> = .None
+        if live.drawer.side == .Inside && scene.rect_of(live.drawer.held) is .Some(at) { edge = .Some(if back { at.y + now } else { at.y + at.h + now }) }
+        live.drawer.leap = .Some(Leap { to: id, edge, at: now })
+    }
+    let dy = area.h * if back { -0.8 } else { 0.8 }
+    scene.input_with(mut live, .Wheel { x: area.x + area.w * 0.5, y: area.y + 4.0, dy, precise: true }, draw_live, live_message)
+    live.state.frame.mark_dirty()
+    true
 }
 
 /// Tab goes on past what only listens for clicks, the way it was going, so it goes round the panel and never
@@ -410,6 +491,7 @@ priv fn skip_sheets(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rende
     }
     for _ in 0..3 {
         if !playcaddy.renderer.is_sheet(scene.focused()) { return }
+        live.drawer.tabbed = true
         scene.input_with(mut live, .Key { key: .Tab, mods: ui.Mods { shift: live.drawer.backwards } }, draw_live, live_message)
     }
 }
@@ -420,7 +502,7 @@ priv fn ring_follow(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererM
     let ring: Option<ui.Rect> = .None
     let was = live.drawer.ring_at
     live.drawer.ring_at = scene.rect_of(id)
-    if live.state.chrome.drawer.open && !live.drawer.pointed && live.drawer.focus.is_none() && scene.focus_visible() && scene.field_route(id).is_none() && !playcaddy.renderer.is_sheet(id)
+    if live.state.chrome.drawer.open && !live.drawer.pointed && live.drawer.focus.is_none() && live.drawer.leap.is_none() && scene.focus_visible() && scene.field_route(id).is_none() && !playcaddy.renderer.is_sheet(id)
         && live.drawer.ring_at is .Some(at) && scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) is .Some(page) {
         let foot = page.y + page.h
         if live.drawer.ringed != id {
@@ -437,19 +519,18 @@ priv fn ring_follow(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererM
     live.state.frame.mark_dirty()
 }
 
-/// Tab only reaches what is in sight, so the page keeps the focused control away from its edges.
+/// Tab only reaches what is in sight, so the page keeps the focused control, and the one after it, in view.
 priv fn focus_follow(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>) {
     let id = scene.focused()
     if id == live.drawer.held { return }
     live.drawer.held = id
+    live.drawer.side = page_side(live, scene, id)
     if !live.state.chrome.drawer.open || !scene.focus_visible() { return }
     let .Some(page) = scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) else { return }
     let .Some(at) = scene.rect_of(id) else { return }
     if at.y + at.h < page.y { return }
-    // The permissions of a plugin, and what it says of itself, can be long and have nothing to stop on.
-    let room = std.f32.max(120.0, page.h * 0.4)
-    let below = at.y + at.h + room - page.y - page.h
-    let above = page.y + room - at.y
+    let below = at.y + at.h + 120.0 - page.y - page.h
+    let above = page.y + 80.0 - at.y
     let dy = if below > 0.0 { std.f32.min(below, at.y - page.y) } else if above > 0.0 { -above } else { 0.0 }
     if dy != 0.0 {
         scene.input_with(mut live, .Wheel { x: page.x + page.w * 0.5, y: page.y + 4.0, dy, precise: true }, draw_live, live_message)
