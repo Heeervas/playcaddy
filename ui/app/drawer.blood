@@ -41,6 +41,13 @@ priv struct DrawerState {
     aside: str = "[]",
     keep_at: u64 = 0,
     forget: bool = false,
+    /// Questions to put them aside without an answer yet, and how often a closing window has asked again.
+    keeping: u64 = 0,
+    last_tries: u64 = 0,
+    /// The number of the last save. None is used twice, not even by another window later.
+    ticket: u64 = 0,
+    /// Games with unsaved changes that are no longer in the library.
+    gone: Vec<i64> = [],
     /// Settings on their way to the library, oldest first, and what is stored of each until they arrive.
     sending: Vec<Vec<(str, str)>> = [],
     kept: Map<str, str> = [],
@@ -80,7 +87,8 @@ priv enum DrawerAsk {
     Start,
     Load(i64),
     Facts(i64),
-    Save { before: playcaddy.model.GameForm, after: playcaddy.model.GameForm, pictures: Vec<(str, str)>, quiet: bool },
+    /// Without a number it is a change from the menu, which says nothing about the editor's draft.
+    Save { before: playcaddy.model.GameForm, after: playcaddy.model.GameForm, pictures: Vec<(str, str)>, ticket: u64, aside: str },
     Hide(i64, bool),
     Remove(i64),
     Folder(i64),
@@ -88,7 +96,7 @@ priv enum DrawerAsk {
     Listed(i64, bool),
     /// The size of what is installed, a piece at a time.
     Measure(i64),
-    MeasureOn(playcaddy.app.FolderWalk),
+    MeasureOn(i64),
     Uninstall(i64),
     Web(i64, str),
     Settings(Vec<(str, str)>),
@@ -107,8 +115,7 @@ priv enum DrawerData {
     Loaded { id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList> },
     Facts { id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList>, can: MenuCan },
     Listed(i64, bool),
-    Measuring(playcaddy.app.FolderWalk),
-    Measured { id: i64, bytes: u64, whole: bool },
+    Measured(i64, playcaddy.app.Measure),
     Saved { now: playcaddy.model.GameForm, placed: Vec<(str, str)>, terms: Vec<playcaddy.model.TermList>, quiet: bool },
     SaveFailed { id: i64, text: str, quiet: bool },
     SettingsDone(bool),
@@ -116,6 +123,8 @@ priv enum DrawerData {
     Found(i64, bool),
     Imported(playcaddy.theme_engine.ThemeDocument),
     /// A line to tell him, good or bad.
+    Hidden(bool),
+    Removed(i64),
     Told(str, bool),
     Done,
 }
@@ -155,6 +164,7 @@ priv fn drawer_shortcut(live: Live, key: ui.KeyIn, mods: ui.Mods) -> bool {
 
 /// `about` is the game he has named. Without it, from the lounge the editor is about the card he is on.
 priv fn open_panel(mut live: Live, tab: u64, about: Option<i64> = .None) {
+    live.drawer.seek = .None
     if tab == 1 {
         let on = if about.is_none() && live.state.chrome.page == .Hub { hub_focused(live) } else { about }
         // The library may be hiding it.
@@ -185,6 +195,7 @@ priv fn drawer_sync(mut live: Live) {
     if tab == .Some(1) { draft_follow(mut live) }
     if now != was && tab.is_some() { want_focus(mut live, playcaddy.renderer.drawer_first_id(live.state.chrome.drawer, live.desktop.focused_game() ?? 0)) }
     live.state.chrome.drawer.waiting = draft_waiting(live)
+    live.state.chrome.drawer.gone = live.drawer.gone.clone()
     if tab == .Some(0) { settings_view(mut live) }
     if tab == .Some(2) { studio_view(mut live) }
     menu_view(mut live)
@@ -275,20 +286,38 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
             drawer_note(mut live, if listed { "Añadido a tu lista." } else { "Quitado de tu lista." }, false)
             read_again(mut live)
         },
-        .Measuring(walk) => drawer_ask(mut live, .MeasureOn(walk.clone())),
-        .Measured { id, bytes, whole } => {
-            let name = if live.rows.get_view(id) is .Some(row) { row.name.clone() } else { "" }
-            drawer_note(mut live, if whole { "$name ocupa ${playcaddy.renderer.file_size(bytes.to_i64())}." } else { "$name ocupa al menos ${playcaddy.renderer.file_size(bytes.to_i64())}. Hay carpetas que no se pueden leer." }, false)
+        .Measured(id, .Going) => drawer_ask(mut live, .MeasureOn(id)),
+        .Measured(id, result) => if live.rows.get_view(id) is .Some(row) {
+            let name = row.name.clone()
+            match result {
+                .Whole(bytes) => drawer_note(mut live, "$name ocupa ${playcaddy.renderer.file_size(bytes.to_i64())}.", false),
+                .AtLeast(bytes) => drawer_note(mut live, "$name ocupa al menos ${playcaddy.renderer.file_size(bytes.to_i64())}. Hay carpetas que no se pueden leer, así que no se ha guardado.", true),
+                _ => drawer_note(mut live, "La carpeta o el tamaño de $name han cambiado mientras se calculaba. Se queda lo nuevo.", true),
+            }
             if live.state.nav.selected_id == .Some(id) { live.requested = .None }
             read_again(mut live)
         },
         .Saved { now, placed, terms, quiet } => draft_saved(mut live, now, placed, terms, quiet),
         .SaveFailed { id, text, quiet } => draft_refused(mut live, id, text, quiet),
         .SettingsDone(ok) => settings_answer(mut live, ok),
-        // Not stored: the next look tries again.
-        .Kept(ok) => if !ok { live.drawer.aside = "" },
+        .Kept(ok) => draft_kept(mut live, ok),
         .Found(id, there) => draft_found(mut live, id, there),
         .Imported(doc) => theme_arrived(mut live, doc),
+        // The lounge and the filters may still show it.
+        .Hidden(hidden) => {
+            drawer_note(mut live, if hidden { "Oculto. Lo tienes en Ocultos." } else { "De vuelta en la biblioteca." }, false)
+            read_again(mut live)
+        },
+        // Changes to a game he has just removed are nothing he can save. Its number may go to another game one day.
+        .Removed(id) => {
+            draft_forget(mut live, id)
+            if live.hub.backdrop == .Some(id) {
+                live.hub.backdrop = .None
+                settings_send(mut live, [(BACKDROP.clone(), "0")], [(BACKDROP.clone(), "$id")])
+            }
+            drawer_note(mut live, "Eliminado de la biblioteca.", false)
+            read_again(mut live)
+        },
         .Told(text, bad) => drawer_note(mut live, text, bad),
         .Done => {},
     }
@@ -388,6 +417,7 @@ priv fn pad_key(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererM
     // In a long text Enter would write a line.
     if key == .Enter && writing && d.area.field.is_some() && !seeking { return }
     live.drawer.heard = false
+    he_moves(mut live)
     if !(key is .Up | .Down) || seeking { scene.input_with(mut live, .Key { key, mods: ui.Mods {} }, draw_live, live_message) }
     if key == .Enter || live.drawer.heard { return }
     live.drawer.backwards = key is .Up | .Left
@@ -503,7 +533,9 @@ priv fn ring_follow(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererM
     let was = live.drawer.ring_at
     live.drawer.ring_at = scene.rect_of(id)
     if live.state.chrome.drawer.open && !live.drawer.pointed && live.drawer.focus.is_none() && live.drawer.leap.is_none() && scene.focus_visible() && scene.field_route(id).is_none() && !playcaddy.renderer.is_sheet(id)
-        && live.drawer.ring_at is .Some(at) && scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) is .Some(page) {
+        && live.drawer.ring_at is .Some(at) {
+        // An editor without a game has nothing that scrolls.
+        let page = scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
         let foot = page.y + page.h
         if live.drawer.ringed != id {
             live.drawer.ringed = id

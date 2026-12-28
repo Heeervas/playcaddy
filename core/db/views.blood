@@ -729,14 +729,15 @@ pub struct PlaylistRow {
     pub collection_id: i64,
 }
 
-/// The virtual Plan to Play list uses collection_id 0 and zero-based ordinals.
+/// Without a list of his own he sees the games he plans to play, with collection_id 0 and zero-based ordinals.
+/// A list he has emptied, or whose games this library does not have, stays empty.
 pub fn load_playlist_rows(mut db: Database) -> Vec<PlaylistRow> needs { std.sys.Fs } fails { DbError } {
     let rows = db_query_params(mut db, """
         SELECT g.id, g.name, $PLAYTIME, ci.ordinal, c.id
         FROM collections c JOIN collection_items ci ON ci.collection_id = c.id JOIN games g ON g.id = ci.game_id
         $PLAYTIME_JOINS WHERE c.kind = ? ORDER BY ci.ordinal, c.id
         """, [val_text("playlist")], "playlist items")?
-    let fallback = rows.is_empty()
+    let fallback = rows.is_empty() && list_collections(mut db, "playlist")?.is_empty()
     if fallback {
         rows = db_query_params(mut db, """
             SELECT g.id, g.name, $PLAYTIME, 0, 0 FROM games g $PLAYTIME_JOINS
@@ -770,10 +771,8 @@ pub fn set_in_playlist(mut db: Database, game_id: i64, listed: bool) needs { std
         let rows = load_playlist_rows(mut tx)?
         if rows.find_index({ r => r.game_id == game_id }).is_some() == listed { return }
         let own = list_collections(mut tx, "playlist")?
-        if own.is_empty() || rows.get_view(0) is .Some(first) && first.collection_id == 0 {
-            let id = if own.get_view(0) is .Some(list) { list.id } else {
-                upsert_collection(mut tx, CollectionRecord { id: 0, kind: "playlist", external_key: .None, name: "Lista", rules_json: "", origin: "playcaddy" })?
-            }
+        if own.is_empty() {
+            let id = upsert_collection(mut tx, CollectionRecord { id: 0, kind: "playlist", external_key: .None, name: "Lista", rules_json: "", origin: "playcaddy" })?
             let games = [r.game_id for r in rows if r.game_id != game_id]
             if listed { games.push(game_id) }
             replace_collection_items(mut tx, id, games)?
@@ -783,17 +782,18 @@ pub fn set_in_playlist(mut db: Database, game_id: i64, listed: bool) needs { std
             let end = if last.get(0) is .Some(r) { col_i64(r, 0) } else { -1 }
             upsert_collection_item(mut tx, CollectionItemRecord { collection_id: list, ordinal: end + 1, game_id: .Some(game_id), legacy_guid: "" })?
         } else {
-            for list in own { remove_collection_game(mut tx, list.id, game_id)? }
+            // He sees them all as one list, so it leaves each one that has it, and the others are not written.
+            for list in own { if rows.find_index({ r => r.game_id == game_id && r.collection_id == list.id }).is_some() { remove_collection_game(mut tx, list.id, game_id)? } }
         }
     })?
 }
 
-/// What the installed files take, measured on the disk.
-pub fn set_install_size(mut db: Database, game_id: i64, bytes: i64) needs { std.sys.Fs } fails { DbError } {
+/// What the files in `dir` take, measured on the disk. False, and nothing written, when the game has another folder
+/// or another size than when the measuring began: that is newer.
+pub fn set_install_size(mut db: Database, game_id: i64, dir: str, was: Option<i64>, bytes: i64) -> bool needs { std.sys.Fs } fails { DbError } {
     if bytes < 0 { fail .InvalidArgument { detail: "a size below zero" } }
-    if db_exec_params(mut db, "UPDATE games SET install_size = ? WHERE id = ?", [val_i64(bytes), val_i64(game_id)], "save size")? == 0 {
-        fail .NotFound { entity: "game id=$game_id" }
-    }
+    db_exec_params(mut db, "UPDATE games SET install_size = ? WHERE id = ? AND install_directory = ? AND install_size IS ?",
+        [val_i64(bytes), val_i64(game_id), val_text(dir), val_opt_i64(was)], "save size")? == 1
 }
 
 /// Where one of the game's own pictures is stored, if it has any.

@@ -7,7 +7,7 @@ pub struct NewPicture { pub role: str, pub extension: str, pub bytes: std.bytes.
 
 /// Saves the draft and everything derived from it. When anything fails, the library, its files and
 /// the draft's own copy of what is stored stay exactly as they were. Returns where each new picture is.
-pub fn AppRuntime.save_game(mut app: AppRuntime, before: playcaddy.model.GameForm, after: playcaddy.model.GameForm, pictures: Vec<NewPicture>)
+pub fn AppRuntime.save_game(mut app: AppRuntime, before: playcaddy.model.GameForm, after: playcaddy.model.GameForm, pictures: Vec<NewPicture>, ticket: u64 = 0, aside: str = "")
     -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if app.read_only { fail AppError.InvalidAction }
     let index = game_index(app, "${after.game_id}")?
@@ -32,10 +32,30 @@ pub fn AppRuntime.save_game(mut app: AppRuntime, before: playcaddy.model.GameFor
     {
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
-        playcaddy.db.save_game_form(mut db, before, after, changes) catch { _ => fail AppError.Database }
+        playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
+            playcaddy.db.save_game_form(mut tx, before, after, changes)?
+            if ticket > 0 { note_save(mut tx, ticket)? }
+            // What is put aside must know this number, or the next window would offer again what is stored here.
+            if !aside.is_empty() { playcaddy.db.set_setting(mut tx, DRAFTS_KEY, aside)? }
+        }) catch { _ => fail AppError.Database }
     }
     reload_library(mut app)
     placed
+}
+
+/// The numbers of the last saves that reached the library. Each is written together with its game, so whoever comes
+/// back after a crash knows whether a save was stored.
+pub const SAVES_KEY: str = "editor.saves"
+priv const SAVES_KEPT: u64 = 64
+
+/// His unsaved changes, as the editor puts them aside.
+pub const DRAFTS_KEY: str = "editor.drafts"
+
+priv fn note_save(mut db: playcaddy.db.Database, ticket: u64) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let done = std.json.decode<Vec<u64>>(playcaddy.db.get_setting(mut db, SAVES_KEY)? ?? "[]") ?? []
+    done.push(ticket)
+    if done.len() > SAVES_KEPT { done = done[done.len() - SAVES_KEPT..].to_vec() }
+    playcaddy.db.set_setting(mut db, SAVES_KEY, std.json.encode(done))?
 }
 
 priv fn picture_location(guid: str, id: i64, picture: NewPicture) -> str {
@@ -169,25 +189,57 @@ pub fn AppRuntime.set_playlisted(mut app: AppRuntime, id: i64, listed: bool) nee
 }
 
 /// A measuring in progress. A big game has tens of thousands of files, so it goes on a few at a time and nothing else waits.
-pub struct FolderWalk {
-    pub game_id: i64,
-    pub bytes: u64 = 0,
+priv struct FolderWalk {
+    game_id: i64,
+    dir: str,
+    /// The size on record when it began.
+    was: Option<i64>,
+    bytes: u64 = 0,
     /// Places that could not be read: the total is then the least it takes.
-    pub missed: u64 = 0,
+    missed: u64 = 0,
     folders: Vec<str>,
     files: Vec<str> = [],
 }
 
-pub fn AppRuntime.measure(app: AppRuntime, id: i64) -> FolderWalk needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    let dir = app.metadata(id)?.game.install_directory
-    let info = std.sys.Fs.lstat(dir) catch { _ => fail AppError.InvalidAction }
+pub enum Measure {
+    Going,
+    /// Everything was read, and it is stored.
+    Whole(u64),
+    /// Something could not be read. What was on record stays.
+    AtLeast(u64),
+    /// The game got another folder or another size meanwhile, which stay.
+    Changed,
+}
+
+/// Starts measuring what the game takes. False when that is already going on.
+pub fn AppRuntime.measure(mut app: AppRuntime, id: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    if app.walks.any({ w => w.game_id == id }) { return false }
+    let game = app.metadata(id)?.game
+    let info = std.sys.Fs.lstat(game.install_directory) catch { _ => fail AppError.InvalidAction }
     if info.kind != .Dir { fail AppError.InvalidAction }
-    FolderWalk { game_id: id, folders: [dir] }
+    app.walks.push(FolderWalk { game_id: id, dir: game.install_directory.clone(), was: game.install_size, folders: [game.install_directory.clone()] })
+    true
+}
+
+/// The window that would have gone on with them has closed.
+pub fn AppRuntime.stop_measuring(mut app: AppRuntime) { app.walks.clear() }
+
+/// Goes on for up to `steps` files, and stores the size once it has them all.
+pub fn AppRuntime.measure_on(mut app: AppRuntime, id: i64, steps: u64) -> Measure needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let .Some(at) = app.walks.find_index({ w => w.game_id == id }) else { fail AppError.InvalidAction }
+    if app.walks[at].go_on(steps) { return .Going }
+    let .Ok(walk) = move (try app.walks.remove(at)) else { fail AppError.InvalidAction }
+    if walk.missed > 0 { return .AtLeast(walk.bytes) }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let stored = playcaddy.db.set_install_size(mut db, id, walk.dir, walk.was, walk.bytes.to_i64()) catch { _ => fail AppError.Database }
+    if stored { .Whole(walk.bytes) } else { .Changed }
 }
 
 /// Looks at up to `steps` more entries. Says whether there is anything left. Links are not followed: what they
 /// point at is elsewhere, and a loop would never end.
-pub fn FolderWalk.go_on(mut w: FolderWalk, steps: u64) -> bool needs { std.sys.Fs } {
+priv fn FolderWalk.go_on(mut w: FolderWalk, steps: u64) -> bool needs { std.sys.Fs } {
     for _ in 0..steps {
         if (try w.files.pop()).ok() is .Some(path) {
             match try std.sys.Fs.lstat(path) {
@@ -204,13 +256,6 @@ pub fn FolderWalk.go_on(mut w: FolderWalk, steps: u64) -> bool needs { std.sys.F
         } else { return false }
     }
     !w.files.is_empty() || !w.folders.is_empty()
-}
-
-pub fn AppRuntime.save_size(mut app: AppRuntime, id: i64, bytes: u64) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    if app.read_only { fail AppError.InvalidAction }
-    let db = app.database()?
-    defer playcaddy.db.Database.close(move db)
-    playcaddy.db.set_install_size(mut db, id, bytes.to_i64()) catch { _ => fail AppError.Database }
 }
 
 /// The store's own uninstaller when it has an address for it; otherwise the list of apps of Windows. Never deletes anything itself.
