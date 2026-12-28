@@ -2,7 +2,7 @@
 namespace playcaddy.db
 
 /// Who writes: a plugin, inside one job. `interactive` means that he pressed the action himself.
-pub struct PluginWriter { pub plugin: str, pub job: i64 = 0, pub interactive: bool = false }
+pub struct PluginWriter { pub plugin: str, pub job: i64 = 0, pub attempt: i64 = 0, pub interactive: bool = false }
 
 /// Marks a field he set himself in `settings` "game/<id>/owners", beside the plugins that filled others.
 priv const BY_HAND: str = "hand"
@@ -158,9 +158,16 @@ priv fn raw_of(c: std.json.Cursor) -> str {
 
 priv const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 
+/// A moment in seconds, if it can be the date of a game or of playing one: from 1950 to 2100.
+priv fn moment_of(c: std.json.Cursor, key: str) -> str {
+    let .Some(s) = number_of(c, [key.clone()]) else { return "" }
+    if s < -631152000.0 || s > 4102444800.0 { return "" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: s.to_i64() * 1_000_000_000 })
+}
+
 /// "2024-05-01T..", "2024-05", "2024" and the stores' "14 Nov, 2023" or "Nov 14, 2023". Otherwise empty.
 priv fn plain_date(text: str) -> str {
-    if text.len() >= 10 && (try std.time.parse_date(text[..10])).is_ok() { return text[..10].clone() }
+    if text.len() >= 10 && text.is_char_boundary(10) && (try std.time.parse_date(text[..10])).is_ok() { return text[..10].clone() }
     let year = ""
     let month: u64 = 0
     let day = ""
@@ -215,14 +222,27 @@ priv fn actions_of(c: std.json.Cursor) -> Vec<ProposedAction> {
     out
 }
 
+/// What each proposed way to start a game would open, read exactly as it would be stored.
+pub fn proposed_targets(params: str) -> Vec<(str, str)> {
+    let top = std.json.Cursor.new(params)
+    let out = [(a.kind.clone(), a.path.clone()) for a in actions_of(top)]
+    let .Some(list) = field_of(top, "games") else { return out }
+    loop {
+        let next = (try list.next_elem()).ok() ?? .None
+        let .Some(item) = next else { break }
+        for a in actions_of(item) { out.push((a.kind.clone(), a.path.clone())) }
+    }
+    out
+}
+
 /// Metadata may come wrapped in `metadata` or `fields`; then it completes the game instead of defining it.
 priv fn read_patch(top: std.json.Cursor) -> GamePatch {
     let wrapped = field_of(top, "metadata")
     if wrapped.is_none() { wrapped = field_of(top, "fields") }
     let c = wrapped ?? top
     let released = whole(number_of(c, ["release_year"]), 9999)
-    let stamp = number_of(c, ["first_release_date"])
-    let release_date = if stamp is .Some(s) { std.time.format_rfc3339(std.time.Timestamp { ns: s.to_i64() * 1_000_000_000 })[..10].clone() }
+    let stamp = moment_of(c, "first_release_date")
+    let release_date = if !stamp.is_empty() { stamp[..10].clone() }
         else if released is .Some(year) { "$year" } else { plain_date(text_of(c, ["release_date"], 64)) }
     let patch = GamePatch {
         name: text_of(top, ["name", "title"], 512), description: text_of(c, ["description", "summary"], MAX_DESCRIPTION), release_date,
@@ -233,9 +253,7 @@ priv fn read_patch(top: std.json.Cursor) -> GamePatch {
         size: whole(number_of(top, ["install_size"]), std.i64.MAX), playtime_s: whole(number_of(top, ["playtime_baseline_s"]), 3_153_600_000),
         last_activity: text_of(top, ["last_activity"], 40),
     }
-    if number_of(top, ["last_activity_unix"]) is .Some(s) && s > 0.0 {
-        patch.last_activity = std.time.format_rfc3339(std.time.Timestamp { ns: s.to_i64() * 1_000_000_000 })
-    }
+    if number_of(top, ["last_activity_unix"]) is .Some(s) && s > 0.0 { patch.last_activity = moment_of(top, "last_activity_unix") }
     if top.bool_or("preserve_local_install_state", false) ?? false {
         patch.installed = .None
         patch.directory = .None
@@ -374,30 +392,29 @@ priv fn title_key(name: str) -> str {
     out
 }
 
-/// The game that already is this copy: the same store under either of its names and one of the ids, or the
-/// only game of that store with this title. Playnite sometimes kept another of a store's several ids.
-priv fn find_copy(mut db: Database, plugin: str, patch: GamePatch) -> Option<i64> needs { std.sys.Fs } fails { DbError } {
+/// The game that already is this copy: the same store under either of its names and one of the ids.
+priv fn known_copy(mut db: Database, plugin: str, patch: GamePatch) -> Option<i64> needs { std.sys.Fs } fails { DbError } {
     let imported = imported_library(plugin)
     for id in patch.store_ids {
         let rows = db_query_params(mut db, "SELECT game_id FROM game_sources WHERE store_game_id = ? COLLATE NOCASE AND plugin_id IN (?, ?) ORDER BY game_id LIMIT 1",
             [val_text(id), val_text(plugin), val_text(imported)], "known copy")?
         if rows.get(0) is .Some(row) { return .Some(col_i64(row, 0)) }
     }
+    .None
+}
+
+/// The imported games of that store with this title. Playnite sometimes kept another of a store's several ids.
+priv fn same_title(mut db: Database, plugin: str, patch: GamePatch) -> Vec<i64> needs { std.sys.Fs } fails { DbError } {
+    let imported = imported_library(plugin)
     // Steam and GOG use one product id everywhere, so an equal title under another id is another game.
-    if imported == plugin || plugin == "steam-library" || plugin == "gog-library" { return .None }
+    if imported == plugin || plugin == "steam-library" || plugin == "gog-library" { return [] }
     let wanted = title_key(patch.name)
-    if wanted.is_empty() { return .None }
+    if wanted.is_empty() { return [] }
     let rows = db_query_params(mut db, """
         SELECT s.game_id, g.name FROM game_sources s JOIN games g ON g.id = s.game_id WHERE s.plugin_id = ?
         AND NOT EXISTS (SELECT 1 FROM game_sources o WHERE o.game_id = s.game_id AND o.plugin_id = ?)
         """, [val_text(imported), val_text(plugin)], "imported copies")?
-    let found: Option<i64> = .None
-    for row in rows.rows {
-        if title_key(col_str(row, 1)) != wanted { continue }
-        if found.is_some() { return .None }
-        found = .Some(col_i64(row, 0))
-    }
-    found
+    [col_i64(row, 0) for row in rows.rows if title_key(col_str(row, 1)) == wanted]
 }
 
 priv fn removed_key(plugin: str, store_id: str) -> str { "library/removed/$plugin/${store_id.ascii_lower_str()}" }
@@ -434,7 +451,8 @@ priv fn new_game(name: str) -> playcaddy.model.GameRecord {
 }
 
 /// One proposal: about a known game (`game_id`), or about a store's copy that may be new. Returns the game,
-/// or nothing when he removed that copy before. Call it inside `plugin_write`.
+/// or nothing when he removed that copy before or when nobody can say which of several it is. Call it inside
+/// `plugin_write`.
 priv fn propose_one(mut db: Database, w: PluginWriter, item: std.json.Cursor, insert_only: bool) -> Option<i64> needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     let patch = read_patch(item)
     let direct = whole(number_of(item, ["game_id", "id"]), std.i64.MAX)
@@ -443,13 +461,19 @@ priv fn propose_one(mut db: Database, w: PluginWriter, item: std.json.Cursor, in
         return .Some(id)
     }
     if patch.store_ids.is_empty() { fail .InvalidArgument { detail: "a proposal names a game_id or a store_game_id" } }
-    if find_copy(mut db, w.plugin, patch)? is .Some(id) {
-        let known = db_query_params(mut db, "SELECT 1 FROM game_sources WHERE game_id = ? AND store_game_id = ? COLLATE NOCASE", [val_i64(id), val_text(patch.store_ids[0])], "known id")?
-        if known.is_empty() { upsert_game_source(mut db, GameSource { game_id: id, plugin_id: w.plugin.clone(), store_game_id: patch.store_ids[0].clone(), origin: w.plugin.clone() })? }
+    let known = known_copy(mut db, w.plugin, patch)?
+    if known.is_none() {
+        if was_removed(mut db, w.plugin, patch.store_ids)? { return .None }
+        let alike = same_title(mut db, w.plugin, patch)?
+        if alike.len() > 1 { return .None }
+        if alike.len() == 1 { known = .Some(alike[0]) }
+    }
+    if known is .Some(id) {
+        let filed = db_query_params(mut db, "SELECT 1 FROM game_sources WHERE game_id = ? AND store_game_id = ? COLLATE NOCASE", [val_i64(id), val_text(patch.store_ids[0])], "known id")?
+        if filed.is_empty() { upsert_game_source(mut db, GameSource { game_id: id, plugin_id: w.plugin.clone(), store_game_id: patch.store_ids[0].clone(), origin: w.plugin.clone() })? }
         if !insert_only { apply_patch(mut db, w, id, patch, true)? }
         return .Some(id)
     }
-    if was_removed(mut db, w.plugin, patch.store_ids)? { return .None }
     if patch.name.is_empty() { fail .InvalidArgument { detail: "a new game needs a name" } }
     let id = insert_game(mut db, new_game(patch.name))?
     upsert_game_source(mut db, GameSource { game_id: id, plugin_id: w.plugin.clone(), store_game_id: patch.store_ids[0].clone(), origin: w.plugin.clone() })?
@@ -508,6 +532,7 @@ pub fn propose_duplicates(mut db: Database, _w: PluginWriter, params: str) needs
     for id in p.member_game_ids { if !game_exists(mut db, id)? { fail .NotFound { entity: "game id=$id" } } }
     let marks = std.text.join(["?" for _ in p.member_game_ids], ",")
     let ids = [val_i64(id) for id in p.member_game_ids]
+    let left = db_query_params(mut db, "SELECT DISTINCT group_id FROM duplicate_members WHERE game_id IN ($marks)", ids, "old groups")?
     // A game is in one group only.
     let _ = db_exec_params(mut db, "DELETE FROM duplicate_members WHERE game_id IN ($marks)", ids, "leave old groups")?
     let _ = db_exec_params(mut db, "INSERT INTO duplicate_groups(group_key, created_at) VALUES (?, ?) ON CONFLICT(group_key) DO NOTHING",
@@ -517,7 +542,7 @@ pub fn propose_duplicates(mut db: Database, _w: PluginWriter, params: str) needs
     let group_id = col_i64(row, 0)
     let _ = db_exec_params(mut db, "DELETE FROM duplicate_members WHERE group_id = ?", [val_i64(group_id)], "replace copies")?
     for id in p.member_game_ids { upsert_duplicate_member(mut db, DuplicateMemberRecord { group_id, game_id: id, is_primary: id == p.primary_game_id })? }
-    db_exec(mut db, "DELETE FROM duplicate_groups WHERE id NOT IN (SELECT group_id FROM duplicate_members GROUP BY group_id HAVING COUNT(*) > 1)", "empty groups")?
+    for old in left.rows { repair_duplicate_group(mut db, col_i64(old, 0))? }
 }
 
 @derive(std.Json)
@@ -552,4 +577,35 @@ pub fn propose_collection(mut db: Database, w: PluginWriter, params: str) needs 
     if p.key.trim().is_empty() || p.key.len() > 256 || p.name.len() > MAX_NAME || p.game_ids.len() > 10_000 { fail .InvalidArgument { detail: "collection too large" } }
     let id = upsert_collection(mut db, CollectionRecord { id: 0, kind: "playlist", external_key: .Some("${w.plugin}/${p.key}"), name: p.name.clone(), rules_json: "", origin: w.plugin.clone() })?
     replace_collection_items(mut db, id, p.game_ids)?
+}
+
+// ---- Pictures ----
+
+/// Whether a picture of this plugin would be used: his own is never replaced, and what Playnite or another
+/// plugin put there only by an action he pressed.
+pub fn may_place_media(mut db: Database, w: PluginWriter, game_id: i64, role: str) -> bool needs { std.sys.Fs } fails { DbError } {
+    let _ = get_game(mut db, game_id)?
+    let kept = db_query_params(mut db, "SELECT 1 FROM media WHERE game_id = ? AND role = ? LIMIT 1", [val_i64(game_id), val_text(role)], "stored picture")?
+    // Screenshots stand side by side.
+    may_write(load_owners(mut db, game_id)?, w, "media/$role", kept.is_empty() || role == "screenshot")
+}
+
+/// Puts a file that is already in the profile in its place. Call it inside `plugin_write`.
+pub fn place_media(mut db: Database, w: PluginWriter, game_id: i64, change: MediaChange) -> str needs { std.sys.Fs } fails { DbError } {
+    if !may_place_media(mut db, w, game_id, change.role)? { return "{\"ok\":true,\"accepted\":true,\"kept\":true}" }
+    let guid = get_game(mut db, game_id)?.legacy_guid
+    if change.role != "screenshot" {
+        let _ = db_exec_params(mut db, "DELETE FROM media WHERE game_id = ? AND role = ?", [val_i64(game_id), val_text(change.role)], "replace picture")?
+    }
+    let id = upsert_media(mut db, MediaRecord { id: 0, game_id: .Some(game_id), owner_guid: if guid.is_empty() { "game-$game_id" } else { guid },
+        role: change.role.clone(), storage: "file", location: change.location.clone(), byte_size: .Some(change.byte_size), origin: w.plugin.clone() })?
+    let owners = load_owners(mut db, game_id)?
+    owners.insert("media/${change.role}", w.plugin.clone())
+    set_setting(mut db, owners_key(game_id), std.json.encode(owners))?
+    "{\"ok\":true,\"accepted\":true,\"imported\":true,\"media_id\":$id}"
+}
+
+/// Whether this very attempt of a job is still at work.
+pub fn job_running(mut db: Database, job: i64, attempt: i64) -> bool needs { std.sys.Fs } fails { DbError } {
+    !db_query_params(mut db, "SELECT 1 FROM jobs WHERE id = ? AND attempts = ? AND status = 'Running'", [val_i64(job), val_i64(attempt)], "running job")?.is_empty()
 }

@@ -1,0 +1,199 @@
+/// What plugins get from the web. The app asks for them, only at the hosts of their manifest, and the
+/// thread that owns the library goes on meanwhile: a child waits for its answer, nothing else does.
+namespace playcaddy.app
+
+priv const MAX_REPLY_BODY: i64 = 900_000
+priv const MAX_PICTURE_BYTES: u32 = 16_777_216
+priv const MAX_VIDEO_BYTES: u32 = 67_108_864
+/// Also the longest that closing the app can take because of a server that does not answer.
+priv const MAX_WEB_MS: i64 = 10_000
+priv const MAX_REDIRECTS: u64 = 3
+
+/// One GET. The address was checked against the manifest.
+pub struct WebRequest {
+    pub url: str,
+    pub accept: str = "",
+    pub authorization: Option<std.Redacted<str>> = .None,
+    pub timeout_ms: u32 = 10_000,
+    pub max_bytes: u32 = 900_000,
+}
+
+pub enum WebReply {
+    /// `headers` has only `location`, `retry-after` and the quota ones, in lower case.
+    Answer { status: u32, headers: Vec<(str, str)>, body: Vec<u8> },
+    TooLarge,
+    NoAnswer,
+}
+
+/// The threads that wait for servers. No operation here waits.
+pub service PluginWeb {
+    fn ask(request: WebRequest) -> u64;
+    /// None while it is on its way. An answer is given once.
+    fn answer(ticket: u64) -> Option<WebReply>;
+    fn forget(ticket: u64);
+}
+
+priv struct MediaAsk { game_id: i64, role: str, key: str }
+
+priv enum WebUse { Text, Media(MediaAsk) }
+
+priv struct WebWait { ticket: u64, id: jsonrpc.Id, request: WebRequest, wanted: WebUse, redirects: u64 = 0 }
+
+priv fn host_of(url: str) -> str { url[8..url.find_from("/", 8) ?? url.len()].clone() }
+
+priv fn field_of(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { (try c.opt_field(key)).ok() ?? .None }
+
+/// The refusal that the plugin hears, or none when the request is on its way.
+priv fn begin_web(mut run: PluginRun, id: jsonrpc.Id, params: str, wanted: WebUse) -> Option<str> needs { PluginWeb } {
+    let c = std.json.Cursor.new(params)
+    let url = c.str_or("url", "") ?? ""
+    if playcaddy.plugins.authorize_https(run.manifest, url).is_none() {
+        run.refused = "http.request"
+        return .Some("this address is not in the manifest")
+    }
+    if (c.str_or("method", "GET") ?? "") != "GET" { return .Some("only GET is supported") }
+    if json_field(c, "auth_handle") != "null" { return .Some("not signed in") }
+    let wanted_ms = std.num.clamp(c.i64_or("timeout_ms", MAX_WEB_MS) ?? MAX_WEB_MS, 1000, MAX_WEB_MS)
+    let max_bytes = match wanted {
+        .Text => std.num.clamp(c.i64_or("max_response_bytes", MAX_REPLY_BODY) ?? MAX_REPLY_BODY, 1, MAX_REPLY_BODY).to_u32(),
+        .Media(m) => if moving(m.role) { MAX_VIDEO_BYTES } else { MAX_PICTURE_BYTES },
+    }
+    let request = WebRequest { url, timeout_ms: wanted_ms.to_u32(), max_bytes }
+    if field_of(c, "headers") is .Some(object) {
+        let headers = object
+        loop {
+            let .Ok(next) = (try headers.next_field()) else { return .Some("headers is an object") }
+            let .Some(field) = next else { break }
+            let name = (field.key_str() ?? "").ascii_lower_str()
+            let value = field.value.as_str() ?? ""
+            match name {
+                "accept" => request.accept = value,
+                "authorization" => request.authorization = .Some(std.Redacted.new(value)),
+                _ => return .Some("only the headers Accept and Authorization are supported"),
+            }
+        }
+    }
+    run.web = .Some(WebWait { ticket: PluginWeb.ask(request), id: id.clone(), request, wanted: wanted.clone() })
+    .None
+}
+
+/// Takes the answer, if it has arrived, to the plugin or to its place in the library.
+priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) needs { std.sys.Fs, std.sys.Clock, PluginWeb } fails { AppError } {
+    let .Some(wait) = std.mem.take(mut run.web) else { return }
+    let .Some(reply) = PluginWeb.answer(wait.ticket) else {
+        run.web = .Some(wait)
+        return
+    }
+    match reply {
+        .NoAnswer => run.talk.refuse(wait.id, "the server did not answer"),
+        .TooLarge => run.talk.refuse(wait.id, "the response is too large"),
+        .Answer { status, headers, body } => {
+            if status is 301 | 302 | 303 | 307 | 308 {
+                if !follow(mut run, wait, headers) { run.talk.refuse(wait.id, "the server sent the request somewhere else") }
+                return
+            }
+            match wait.wanted {
+                .Text => run.talk.reply(wait.id, web_text(status, headers, body)),
+                .Media(ask) => {
+                    if status != 200 { return run.talk.refuse(wait.id, "the server answered $status") }
+                    match store_media(app, run, mut runner, ask, body)? {
+                        .Reply(result) => run.talk.reply(wait.id, result),
+                        .Refuse(reason) => run.talk.refuse(wait.id, reason),
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// A new address has to be in the manifest too, and what identifies him never goes to another host.
+priv fn follow(mut run: PluginRun, wait: WebWait, headers: Vec<(str, str)>) -> bool needs { PluginWeb } {
+    let .Some(at) = headers.find_index({ h => h.0 == "location" }) else { return false }
+    let next = wait.clone()
+    let place = headers[at].1.clone()
+    let host = host_of(wait.request.url)
+    next.request.url = if place.starts_with("/") && !place.starts_with("//") { "https://$host$place" } else { place }
+    next.redirects += 1
+    if next.redirects > MAX_REDIRECTS || playcaddy.plugins.authorize_https(run.manifest, next.request.url).is_none() { return false }
+    if host_of(next.request.url) != host { next.request.authorization = .None }
+    next.ticket = PluginWeb.ask(next.request)
+    run.web = .Some(next)
+    true
+}
+
+/// The body is text when it is UTF-8 and a list of bytes when it is not.
+priv fn web_text(status: u32, headers: Vec<(str, str)>, body: Vec<u8>) -> str {
+    let text = try std.text.from_utf8_slice(body)
+    let out = "{\"status_code\":$status,\"body\":${if text is .Ok(plain) { std.json.encode(plain) } else { std.json.encode(body) }}"
+    let quota: Vec<str> = []
+    for (name, value) in headers {
+        if name == "retry-after" && (try std.num.parse_i64(value)).ok() is .Some(s) && s >= 0 && s < 1_000_000 { out.push(",\"retry_after_ms\":${s * 1000}") }
+        if name != "location" { quota.push("${std.json.encode(name)}:${std.json.encode(value)}") }
+    }
+    if !quota.is_empty() { out.push(",\"headers\":{${std.text.join(quota, ",")}}") }
+    "$out}"
+}
+
+// ---- Pictures and videos ----
+
+priv fn moving(role: str) -> bool { role is "trailer" | "microtrailer" | "video" }
+
+/// `media.import`: from a web address now; from a folder or a `media.transform` when those exist.
+priv fn import_media(app: AppRuntime, mut run: PluginRun, w: playcaddy.db.PluginWriter, id: jsonrpc.Id, params: str) -> Option<HostAnswer>
+    needs { std.sys.Fs, std.sys.Clock, PluginWeb } fails { AppError } {
+    let c = std.json.Cursor.new(params)
+    let ask = MediaAsk { game_id: c.i64_or("game_id", 0) ?? 0, role: c.str_or("role", "") ?? "", key: c.str_or("idempotency_key", "") ?? "" }
+    if !(ask.role is "cover" | "background" | "logo" | "icon" | "screenshot" | "trailer" | "microtrailer" | "video") { return .Some(.Refuse("not supported: this role")) }
+    if ask.key.len() > MAX_KEY { return .Some(.Refuse("the idempotency_key is too long")) }
+    {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        // Asked before the download: his own picture stays, and nobody waits for one that is not used.
+        let .Ok(free) = (try playcaddy.db.may_place_media(mut db, w, ask.game_id, ask.role)) else { return .Some(.Refuse("not found: game")) }
+        if !free { return .Some(.Reply("{\"ok\":true,\"accepted\":true,\"kept\":true}")) }
+    }
+    if (c.str_or("url", "") ?? "").is_empty() { return .Some(.Refuse("not supported: only from a web address")) }
+    if begin_web(mut run, id, params, .Media(ask)) is .Some(reason) { return .Some(.Refuse(reason)) }
+    .None
+}
+
+/// What the bytes really are decides the name, never the address nor what the plugin says.
+priv fn media_extension(role: str, body: Vec<u8>) -> Option<str> {
+    if !moving(role) { return playcaddy.media.picture_extension(body) }
+    if body.len() > 12 && body[4..8].to_vec() == [102, 116, 121, 112] { return .Some("mp4") }
+    if body.len() > 4 && body[0..4].to_vec() == [26, 69, 223, 163] { .Some("webm") } else { .None }
+}
+
+priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, ask: MediaAsk, body: Vec<u8>) -> HostAnswer needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let .Job(job) = run.purpose else { return .Refuse("not now") }
+    let .Some(extension) = media_extension(ask.role, body) else { return .Refuse("this is not a picture or a video that PlayCaddy can show") }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let .Ok(game) = (try playcaddy.db.get_game(mut db, ask.game_id)) else { return .Refuse("not found: game") }
+    let picture = NewPicture { role: ask.role.clone(), extension, bytes: std.bytes.Bytes.from_vec(body.clone()) }
+    let location = picture_location(game.legacy_guid, ask.game_id, picture)
+    let .Ok(path) = (try playcaddy.media.resolve_media(app.root, location)) else { return .Refuse("the picture could not be kept") }
+    // The name comes from the content, so a file with this name already holds these bytes.
+    let made = !(std.sys.Fs.exists(path) ?? false)
+    if made {
+        let written: Option<bool> = try {
+            playcaddy.media.replace_media_atomic(app.root, location, picture.bytes)?
+            true
+        }
+        if written.is_none() { return .Refuse("the picture could not be kept") }
+    }
+    let w = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone(), job: job.id, attempt: job.attempts, interactive: job.priority == .Interactive }
+    let target = "media.import/${ask.role}/${ask.game_id}${if ask.role == "screenshot" { "/${ask.key}" } else { "" }}"
+    let done = try playcaddy.db.plugin_write(mut db, w, target, ask.key, { mut tx: playcaddy.db.Database =>
+        let reply = playcaddy.db.place_media(mut tx, w, ask.game_id, playcaddy.db.MediaChange { role: ask.role.clone(), location: location.clone(), byte_size: body.len().to_i64() })?
+        last_look(mut tx, run.manifest, w)?
+        reply
+    })
+    let .Ok(result) = done else {
+        if made { let _ = try std.sys.Fs.remove(path) }
+        return .Refuse("the library could not be read or written")
+    }
+    runner.stale = true
+    runner.pictures.push((ask.game_id, ask.role.clone(), path))
+    .Reply(result)
+}

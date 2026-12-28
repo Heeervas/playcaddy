@@ -1,94 +1,73 @@
-local fixture = [[{"status_code":200,"body":{"games":[null,{"title":"Other"},{"game_id":42,"title":"A & B",
-"description":"<p>Text</p>","moby_score":8.25,"genres":[{"genre_category":"Basic Genres","genre_name":"RPG"},
-{"genre_category":"Perspective","genre_name":"Side view"}],"platforms":[{"platform_name":"PC","first_release_date":"2001"},
-{"platform_name":"Mac","first_release_date":"1998"}],"sample_cover":{"image":"https://cdn.mobygames.com/a.jpg"},
-"sample_screenshots":[{"image":"https://cdn.mobygames.com@evil.org/a"},{"image":"https://cdn.mobygames.com/s.jpg"}] }]}}]]
-local function request(ms)
-    return encode({game_id = 7, now_ms = ms, action = 'mobygames-metadata.refresh'})
-end
--- Concatenate after src/main.lua. The fixture peer uses only the v1 JSON boundary.
-local passed = 0
-local calls, response, denied, state, auth
-function host_call(method, raw)
-    local args = decode(raw)
-    local list = calls[method] or {}
-    list[#list + 1] = args
-    calls[method] = list
-    if denied == method then return '{"ok":false,"error":"denied"}' end
-    if method == 'http.request' then return response end
-    if method == 'games.query' then return '{"games":[{"id":7,"name":"A & B"}]}' end
-    if method == 'auth.request' then return auth end
-    if method == 'kv.set' then state = args.value end
-    if method == 'kv.get' then return encode({value = state}) end
-    return '{"ok":true,"error":null}'
+local ACTION = 'mobygames-metadata.refresh'
+local function record(id, year)
+    return '{"game_id":' .. id .. ',"title":"Moonlit Harbor 2","description":"Two <a href=\\"https://www.mobygames.com/x\\">harbors</a>.","moby_score":8.1,'
+        .. '"moby_url":"https://www.mobygames.com/game/' .. id .. '/moonlit-harbor-2/","genres":[{"genre_category":"Basic Genres","genre_name":"Adventure"},'
+        .. '{"genre_category":"Perspective","genre_name":"Side view"}],"platforms":[{"platform_id":3,"platform_name":"Windows","first_release_date":"'
+        .. year .. '-04-08"},{"platform_id":4,"platform_name":"Nintendo Switch","first_release_date":"' .. year .. '-12-01"}],'
+        .. '"sample_cover":{"height":900,"image":"https://cdn.mobygames.com/covers/' .. id .. '.jpg","width":600}}'
 end
 
-local function test(name, fn)
-    calls, denied = {}, nil
-    response, auth = fixture, '{"handle":"ticket"}'
-    fn()
-    passed = passed + 1
-    print('ok - ' .. name)
+local function linked_game()
+    library({ id = 7, name = 'Moonlit Harbor 2', links = json_array({ { name = 'MobyGames', url = 'https://www.mobygames.com/game/90001' } }) })
+    keys.mobygames = true
+    on('https://api.mobygames.com/v1/games?format=normal&id=90001', '{"games":[' .. record(90001, 2021) .. ']}')
 end
 
-test('v1 lifecycle, inert sync and declarative slots', function()
-    assert(decode(initialize('{}')).protocol == 1)
-    local sync = decode(library_sync('{}'))
-    assert(sync.ok and sync.skipped and decode(shutdown('{}')).ok)
-    local menu = decode(ui_resolve('{"slot":"game.context_actions"}'))
-    assert(menu.component == 'actions' and menu.payload.actions[1].id == provider .. '.refresh')
-    local panel = decode(ui_resolve(encode({slot = 'settings.' .. provider})))
-    assert(panel.component == 'metadata-rows' and panel.payload.rows[1].value)
-    assert(ui_resolve('{"slot":"settings.other"}') == 'null' and not next(calls))
+test('fills the game its link names, with a key it never sees', function()
+    linked_game()
+    same(press(ACTION).ok, true)
+    same(asked[1].auth_handle, 'handle-mobygames')
+    same(row.release_date, '2021-04-08')
+    same(row.genres, json_array({ 'Adventure' }))
+    same(row.community_score, 81)
+    same(imported.cover, 'https://cdn.mobygames.com/covers/90001.jpg')
+    local before = json_encode(row)
+    same(press(ACTION).message, 'MobyGames: no había nada nuevo para este juego')
+    same(json_encode(row), before)
 end)
 
-test('reject mismatched IDs and unknown actions before broker access', function()
-    assert(decode(job_run('{"game_id":2,"game":{"id":3}}')).error == 'invalid_game')
-    assert(decode(action_invoke('{"action":"other"}')).error == 'unknown_action')
-    assert(not next(calls))
+test('uses the year between two games of one name, or says that it is not clear', function()
+    local function by_name(year)
+        library({ id = 7, name = 'Moonlit Harbor 2', release_date = year })
+        keys.mobygames = true
+        on('https://api.mobygames.com/v1/games?format=normal&limit=10&title=Moonlit%20Harbor%202',
+            '{"games":[' .. record(1, 1999) .. ',' .. record(2, 2021) .. ']}')
+    end
+    by_name('2021')
+    same(press(ACTION).ok, true)
+    same(imported.cover, 'https://cdn.mobygames.com/covers/2.jpg')
+    by_name(nil)
+    fails(press(ACTION), 'MobyGames tiene 2 juegos con ese nombre y no está claro cuál es el tuyo')
+    same(row.description, nil)
 end)
 
-test('key stays with HTTPS broker and Moby v1 fields retain precision', function()
-    auth = '{"api_key":"test &"}'
-    local r = decode(metadata_resolve(request(1000)))
-    assert(r.ok and r.media_count == 2)
-    assert(calls['auth.request'][1].provider == 'mobygames-metadata')
-    assert(calls['http.request'][1].url == 'https://api.mobygames.com/v1/games?format=normal&limit=3&title=A%20%26%20B&api_key=test%20%26')
-    local f = calls['games.propose'][1].fields
-    assert(f.description:find('Text') and not f.description:find('<') and f.moby_score == 8.25)
-    assert(f.genres[1] == 'RPG' and f.perspectives[1] == 'Side view')
-    assert(f.platforms[2] == 'Mac' and f.release_date == '1998')
-    assert(calls['media.import'][1].kind == 'cover' and calls['media.import'][2].kind == 'screenshot')
-    assert(calls['kv.set'][1].value == 2000)
+test('what he sees', function()
+    linked_game()
+    same(view('game.context_actions').payload.actions[1].label, 'Traer los datos de MobyGames')
+    same(view('settings.mobygames-metadata').payload.rows[1].value, 'Todavía ninguna')
 end)
 
-test('all entry points share 1s reservation and 429 backoff', function()
-    state = 2000
-    response = '{"status":429,"retry_after_ms":5000,"ok":false}'
-    assert(decode(action_invoke(request(1999))).retry_after_ms == 1 and not calls['http.request'])
-    local r = decode(job_run(request(2000)))
-    assert(not r.ok and r.status_code == 429 and state == 7000)
-    assert(decode(metadata_resolve(request(6999))).error == 'rate_limited')
-    response = '{"status_code":502}'
-    assert(decode(action_invoke(request(7000))).status_code == 502 and #calls['http.request'] == 2)
-    assert(not calls['games.propose'] and not calls['media.import'])
+test('a link to the game before it, or a record of another game, changes nothing', function()
+    linked_game()
+    row.name = 'Moonlit Harbor'
+    same(press(ACTION).ok, false)
+    same(row.description, nil)
+    linked_game()
+    web = {}
+    on('https://api.mobygames.com/', '{"games":[' .. record(90007, 2021) .. ']}')
+    same(press(ACTION).ok, false)
+    same(row.description, nil)
 end)
 
-test('persisted cooldown, missing clock, credentials and failed reservation fail closed', function()
-    state = 12000
-    assert(decode(job_run(request(9000))).retry_after_ms == 3000)
-    assert(decode(job_run(request(nil))).error == 'clock_required')
-    denied = 'kv.set'
-    assert(decode(job_run(request(12000))).error == 'rate_state_unavailable')
-    denied = 'auth.request'
-    assert(decode(job_run(request(14000))).error == 'auth_required' and not calls['http.request'])
+test('leaves time between two games', function()
+    linked_game()
+    press(ACTION)
+    local reply = press(ACTION, 1)
+    same(#asked, 1, 'one request')
+    same(reply.ok, false)
+    same(reply.retry_after_s, 9)
+    same(press(ACTION, 9).ok, true)
 end)
 
-test('ambiguous matches and rejected proposals never import media', function()
-    response = '{"status":200,"body":{"games":[{"title":"A & B"},{"title":"a & b"}]}}'
-    assert(decode(job_run(request(15000))).error == 'no_match' and not calls['games.propose'])
-    response, denied = fixture, 'games.propose'
-    assert(decode(job_run(request(16000))).error == 'proposal_failed' and not calls['media.import'])
-end)
-
-return passed
+test_key(ACTION, linked_game, 'MobyGames')
+finish_tests()

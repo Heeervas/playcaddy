@@ -131,6 +131,70 @@ test "a plugin reads the library page by page with one source for each store" {
         assert known.contains("[{\"id\":4}]")
         let full = query_games(mut db, GameQuery.parse(r#"{"game_id":1}"#))?
         assert full.contains(r#""sources":[{"game_id":1,"plugin_id":"epic-library","store_game_id":"NovaApp"}]"#) && full.contains(r#""description":"Lo de Playnite""#)
+        let _ = upsert_media(mut db, MediaRecord { id: 0, game_id: .Some(1), owner_guid: "aaaaaaaa-0000-4000-8000-000000000001", role: "cover", storage: "file", location: "media/nova.jpg", byte_size: .None, origin: "playnite" })?
+        let pictures = query_games(mut db, GameQuery.parse(r#"{"game_id":1,"fields":["id"],"include_media":true}"#))?
+        assert pictures.contains(r#""role":"cover","storage":"file","origin":"playnite","mime":"image/jpeg"}]"#)
         assert query_sessions(mut db, r#"{"year":2024}"#)? == r#"{"sessions":[{"game_id":1,"year":2024,"month":3,"duration_s":90}],"has_more":false}"#
+    }
+}
+
+@tag("db_native")
+test "a copy that moves to another group never leaves the rest hidden" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_imported(mut db)?
+        let w = PluginWriter { plugin: "duplicate-finder" }
+        let lonely = "SELECT COUNT(*) FROM duplicate_groups g WHERE (SELECT COUNT(*) FROM duplicate_members m WHERE m.group_id = g.id AND m.is_primary = 1) <> 1"
+        propose_duplicates(mut db, w, r#"{"group_key":"old","primary_game_id":4,"member_game_ids":[1,3,4]}"#)?
+        // The one that was shown leaves two behind; one of them is shown now.
+        propose_duplicates(mut db, w, r#"{"group_key":"new","primary_game_id":4,"member_game_ids":[2,4]}"#)?
+        assert count_of(mut db, lonely)? == 0 && count_of(mut db, "SELECT COUNT(*) FROM duplicate_groups")? == 2
+        // The last pair is broken up: what stays alone is no copy of anything.
+        propose_duplicates(mut db, w, r#"{"group_key":"third","primary_game_id":1,"member_game_ids":[1,2]}"#)?
+        assert count_of(mut db, lonely)? == 0 && count_of(mut db, "SELECT COUNT(*) FROM duplicate_groups")? == 1
+        assert count_of(mut db, "SELECT COUNT(*) FROM games WHERE id IN (3, 4) AND id IN (SELECT game_id FROM duplicate_members)")? == 0
+    }
+}
+
+@tag("db_native")
+test "a copy he removed stays out, and a title that fits several copies adds nothing" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_imported(mut db)?
+        db_exec(mut db, """
+            INSERT INTO games(id,legacy_guid,name) VALUES (5,'aaaaaaaa-0000-4000-8000-000000000005','Nova');
+            INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES (5,'00000002-dbd1-46c6-b5d0-b1ba559d10e4','NovaOld','playnite')
+            """, "second copy")?
+        rebuild_fts(mut db)?
+        let epic = PluginWriter { plugin: "epic-library" }
+        // Which of the two it means nobody can say.
+        assert propose_games(mut db, epic, r#"{"store_game_id":"unknown","name":"Nova"}"#)?.is_empty()
+        assert count_of(mut db, "SELECT COUNT(*) FROM games")? == 5
+        remove_game(mut db, 5)?
+        assert propose_games(mut db, epic, r#"{"store_game_id":"NovaOld","name":"Nova"}"#)?.is_empty()
+        assert count_of(mut db, "SELECT COUNT(*) FROM game_sources WHERE game_id = 1")? == 1
+    }
+}
+
+@tag("db_native")
+test "no date from a plugin can stop the app" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_imported(mut db)?
+        let w = PluginWriter { plugin: "igdb-metadata" }
+        for (field, value) in [("release_date", "\"123456789é23\""), ("release_date", "\"áéíóúáéíóú\""), ("first_release_date", "9007199254740991"), ("first_release_date", "-62135596800"), ("first_release_date", "1e300")] {
+            assert propose_games(mut db, w, "{\"game_id\":1,\"fields\":{\"$field\":$value}}")? == [1]
+            assert get_game(mut db, 1)?.release_date == ""
+        }
+        let _ = propose_games(mut db, PluginWriter { plugin: "steam-library" }, r#"{"store_game_id":"100","name":"Nova","last_activity_unix":9007199254740991}"#)?
+        assert get_game(mut db, 4)?.last_activity == ""
+        let _ = propose_games(mut db, w, r#"{"game_id":1,"fields":{"first_release_date":1699920000}}"#)?
+        assert get_game(mut db, 1)?.release_date == "2023-11-14"
+        for limits in ["1e300", "9007199254740991", "-5"] {
+            let _ = query_games(mut db, GameQuery.parse("{\"limit\":$limits,\"offset\":$limits,\"after_id\":$limits,\"game_id\":$limits}"))?
+        }
     }
 }

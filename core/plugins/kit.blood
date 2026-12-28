@@ -1,0 +1,1104 @@
+/// The Lua that every plugin finds loaded, as the table `caddy` (docs/contracts/plugin-v1.md, section 5).
+/// The host runs it before the plugin. It is part of the program and never read from the plugins folder.
+namespace playcaddy.plugins
+
+priv const KIT: str = r###"-- The kit that every plugin finds loaded, as the table `caddy`: docs/contracts/plugin-v1.md, section 5.
+-- Everything here goes through `host_call`, like anything a plugin writes itself.
+
+-- Taken now, so that nothing a plugin does later to these names reaches the kit.
+local host_call, pcall, error, assert, type, tostring, tonumber = host_call, pcall, error, assert, type, tostring, tonumber
+local pairs, ipairs, next, setmetatable, getmetatable, plain_rawset = pairs, ipairs, next, setmetatable, getmetatable, rawset
+local find, match, sub, byte, char, gsub = string.find, string.match, string.sub, string.byte, string.char, string.gsub
+local gmatch, lower, reverse, format = string.gmatch, string.lower, string.reverse, string.format
+local floor, ceil, abs, max, min, HUGE = math.floor, math.ceil, math.abs, math.max, math.min, math.huge
+local concat, sort = table.concat, table.sort
+local globals = _G
+
+-- A table that can be read and never changed.
+local locked = {}
+local function frozen(members, name)
+    local seen = setmetatable({}, {
+        __index = members,
+        __newindex = function()
+            error(name .. ' cannot be changed', 0)
+        end,
+        __metatable = name,
+    })
+    locked[seen] = name
+    return seen
+end
+
+-- Lua 5.1 has no array type: decoded arrays carry a marker, so [] stays an array.
+-- The marker's metatable cannot be reached, so nobody can add to it.
+local ARRAY = { __metatable = 'caddy.list' }
+local JSON_NULL = frozen({}, 'caddy.null')
+
+local function json_array(items)
+    if getmetatable(items) == 'caddy.list' then
+        return items
+    end
+    return setmetatable(items or {}, ARRAY)
+end
+
+local function utf8(code)
+    if code < 128 then
+        return char(code)
+    elseif code < 2048 then
+        return char(192 + floor(code / 64), 128 + code % 64)
+    elseif code < 65536 then
+        return char(224 + floor(code / 4096), 128 + floor(code / 64) % 64, 128 + code % 64)
+    end
+    return char(240 + floor(code / 262144), 128 + floor(code / 4096) % 64,
+        128 + floor(code / 64) % 64, 128 + code % 64)
+end
+
+local UNESCAPE = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+setmetatable(UNESCAPE, { __index = function() error('bad escape') end })
+
+-- Undo one level of JSON string escaping.
+local function unescape(raw)
+    local slash = find(raw, '\\', 1, true)
+    if not slash then
+        return raw
+    end
+    -- Few texts have \u: it is cheaper to run into one than to look for it first.
+    local ok, plain = pcall(gsub, raw, '\\(.)', UNESCAPE)
+    if ok then
+        return plain
+    end
+    local parts, from = {}, 1
+    while slash do
+        parts[#parts + 1] = sub(raw, from, slash - 1)
+        local kind = sub(raw, slash + 1, slash + 1)
+        from = slash + 2
+        if kind == 'u' then
+            local code = tonumber(assert(match(raw, '^%x%x%x%x', from), 'bad unicode escape'), 16)
+            from = from + 4
+            if code >= 55296 and code <= 57343 then
+                local low = tonumber(match(raw, '^\\u([dD][c-fC-F]%x%x)', from) or '0', 16)
+                if code < 56320 and low > 0 then
+                    code = 65536 + (code - 55296) * 1024 + low - 56320
+                    from = from + 6
+                else
+                    code = 65533
+                end
+            end
+            parts[#parts + 1] = utf8(code)
+        else
+            parts[#parts + 1] = UNESCAPE[kind]
+        end
+        slash = find(raw, '\\', from, true)
+    end
+    parts[#parts + 1] = sub(raw, from)
+    return concat(parts)
+end
+
+local LITERALS = { [116] = { 'true', true }, [102] = { 'false', false }, [110] = { 'null', JSON_NULL } }
+
+-- Parse one JSON value of `s` at `pos` in a single forward pass; return it and
+-- the position after it. `embedded` reads JSON that is itself inside a JSON
+-- string (a broker HTTP body): a quote is \" and a newline between tokens is \n,
+-- so a large body needs no separate unescape pass. With `keep`, members under
+-- other names are skipped, never copied. With `body_keep`, a string member
+-- "body" of the outer object is itself parsed as embedded JSON.
+local function parse(s, pos, embedded, keep, body_keep)
+    local quote = embedded and 92 or 34
+    local width = embedded and 2 or 1
+    -- Sibling objects repeat their member names, so remember which member text
+    -- followed which (the depth stands for an object's start) and try that first:
+    -- comparing it is cheaper than parsing it.
+    local follows, names = {}, {}
+    local value
+
+    -- Next token: its position and first byte.
+    local function token(p)
+        while true do
+            local b = byte(s, p) or 0
+            if b == 92 and embedded then
+                local escape = byte(s, p + 1)
+                if escape == 34 then
+                    return p, b
+                end
+                assert(escape == 110 or escape == 114 or escape == 116, 'unexpected escape')
+                p = p + 2
+            elseif b > 32 or b == 0 then
+                return p, b
+            else
+                p = assert(match(s, '^%s+()', p), 'control character')
+            end
+        end
+    end
+
+    -- Read or skip the string whose opening quote is at `p`.
+    local function text(p, wanted)
+        local from = p + width
+        local stop = find(s, '"', from, true)
+        while byte(s, stop - width) == 92 do
+            -- The quote is escaped unless the backslashes before it pair up.
+            if byte(s, stop - 2 * width) == 92 then
+                local slash = stop - width
+                while slash > from and byte(s, slash - 1) == 92 do
+                    slash = slash - 1
+                end
+                if (stop - slash) % (2 * width) == width - 1 then
+                    break
+                end
+            end
+            stop = find(s, '"', stop + 1, true)
+        end
+        assert(not embedded or byte(s, stop - 1) == 92, 'unterminated string')
+        if not wanted then
+            return nil, stop + 1
+        end
+        local raw = sub(s, from, stop - width)
+        if embedded then
+            raw = unescape(raw)
+        end
+        return unescape(raw), stop + 1
+    end
+
+    local function object(p, depth)
+        local result, last = {}, depth
+        while true do
+            local lead = follows[last]
+            local after = p + (lead and #lead or 0)
+            local key, nested
+            if lead and sub(s, p, after - 1) == lead then
+                key, p = names[lead], after
+            else
+                local from, b = p, nil
+                p, b = token(p)
+                if b == 125 then
+                    return result, p + 1
+                end
+                if last ~= depth then
+                    assert(b == 44, 'expected a comma')
+                    p, b = token(p + 1)
+                end
+                assert(b == quote, 'expected a member name')
+                key, p = text(p, true)
+                p, b = token(p)
+                assert(b == 58, 'expected a colon')
+                p = match(s, '^ *()', p + 1)
+                lead = sub(s, from, p - 1)
+                nested = body_keep and depth == 1 and key == 'body' and byte(s, p) == 34
+                key = (not keep or keep[key]) and key
+                follows[last], names[lead] = lead, key
+            end
+            last = lead
+
+            -- Most members are short; one pattern reads or skips them.
+            local digits, stop
+            if key then
+                digits, stop = match(s, '^(%d+)()[,}]', p)
+            else
+                stop = match(s, '^%w+()[,}]', p) or match(s, '^%[[%w,]*%]()', p)
+            end
+            if stop then
+                if key then
+                    result[key] = tonumber(digits)
+                end
+                p = stop
+            else
+                local member
+                member, p = value(p, key, depth, nested)
+                if key and member ~= JSON_NULL then
+                    result[key] = member
+                end
+            end
+        end
+    end
+
+    local function list(p, wanted, depth)
+        local result, n = json_array(), 0
+        local start, b = token(p)
+        if b == 93 then
+            return result, start + 1
+        end
+        while true do
+            n = n + 1
+            result[n], p = value(p, wanted, depth)
+            p, b = token(p)
+            if b == 93 then
+                return result, p + 1
+            end
+            assert(b == 44, 'expected a comma')
+            p = p + 1
+        end
+    end
+
+    -- `nested`: the string at `p` holds a JSON document of its own.
+    function value(p, wanted, depth, nested)
+        local b, after = byte(s, p, p + 1)
+        if b == 92 and after == 34 and embedded then
+            -- With no escape inside, the next backslash closes the string.
+            local slash = find(s, '\\', p + 2, true)
+            if byte(s, slash + 1) == 34 then
+                return wanted and sub(s, p + 2, slash - 1), slash + 2
+            end
+            return text(p, wanted)
+        elseif nested then
+            local document, stop = parse(s, p + 1, true, body_keep)
+            assert(byte(s, stop) == 34, 'trailing text in body')
+            return document, stop + 1
+        elseif b ~= 123 and b ~= 34 then
+            p, b = token(p)
+        end
+        if b == quote then
+            return text(p, wanted)
+        elseif b == 123 or b == 91 then
+            assert(depth < 32, 'json is nested too deeply')
+            if b == 123 then
+                return object(p + 1, depth + 1)
+            end
+            return list(p + 1, wanted, depth + 1)
+        end
+        local literal = LITERALS[b]
+        if literal then
+            local stop = p + #literal[1]
+            assert(sub(s, p, stop - 1) == literal[1], 'bad literal')
+            return literal[2], stop
+        end
+        local _, stop = find(s, '^-?%d+[,}]', p)
+        if stop then
+            stop = stop - 1
+        else
+            _, stop = find(s, '^-?%d+%.?%d*[eE]?[+-]?%d*', p)
+            assert(stop, 'unexpected token')
+        end
+        return assert(tonumber(sub(s, p, stop)), 'bad number'), stop + 1
+    end
+
+    value, pos = value(pos, true, 0)
+    return value, (token(pos))
+end
+
+-- Decode a whole document; return the value, or nil and an error.
+local function json_decode(text, keep, body_keep)
+    if type(text) ~= 'string' then
+        return nil, 'json input must be a string'
+    end
+    local ok, value, pos = pcall(parse, text, 1, false, keep, body_keep)
+    if not ok then
+        return nil, tostring(value)
+    elseif pos <= #text then
+        return nil, 'trailing characters after json'
+    elseif value == JSON_NULL then
+        return nil
+    end
+    return value
+end
+
+local ESCAPE = { ['"'] = '\\"', ['\\'] = '\\\\', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
+setmetatable(ESCAPE, { __index = function(_, c) return format('\\u%04x', byte(c)) end })
+
+local function json_string(text)
+    if not find(text, '^[^"\\%c]*$') then
+        text = gsub(text, '["\\%c]', ESCAPE)
+    end
+    return '"' .. text .. '"'
+end
+
+-- Encode on one line with sorted keys, so equal values give equal text.
+local function json_encode(value)
+    local kind = type(value)
+    if kind == 'string' then
+        return json_string(value)
+    elseif kind == 'number' then
+        assert(value == value and value > -HUGE and value < HUGE, 'number is not finite')
+        return value == floor(value) and format('%.0f', value) or tostring(value)
+    elseif kind ~= 'table' or value == JSON_NULL then
+        return kind == 'boolean' and tostring(value) or 'null'
+    end
+    local parts = {}
+    if getmetatable(value) == 'caddy.list' or value[1] ~= nil then
+        for i = 1, #value do
+            parts[i] = json_encode(value[i])
+        end
+        return '[' .. concat(parts, ',') .. ']'
+    end
+    for key in pairs(value) do
+        parts[#parts + 1] = key
+    end
+    sort(parts)
+    for i, key in ipairs(parts) do
+        parts[i] = json_string(key) .. ':' .. json_encode(value[key])
+    end
+    return '{' .. concat(parts, ',') .. '}'
+end
+
+-- ---- Talking to the app ----
+
+-- What the request in hand says: Lua has no clock.
+local now, job = 0, nil
+-- The name of the provider in the sentences he reads, and the seconds it wants between two requests.
+local service, every = 'este complemento', 0
+-- The sentence that ended the request, the app's word when a refusal was the cause, and the seconds after which
+-- it is worth trying again when all it takes is to wait.
+local said, cause, later
+-- When the next request may leave, once this one has looked.
+local turn
+
+local function stop(sentence, reason)
+    said, cause = sentence, reason
+    error(sentence, 0)
+end
+
+local WORDS = {
+    permission_denied = 'a este complemento le falta un permiso; mira si hay una versión más nueva',
+    host_not_allowed = 'este complemento no tiene permiso para entrar en esa página; mira si hay una versión más nueva',
+    invalid_params = 'este complemento ha pedido algo mal; mira si hay una versión más nueva',
+    not_found = 'lo que buscaba este complemento ya no existe',
+    unsupported = 'PlayCaddy todavía no sabe hacer eso; mira si hay una versión más nueva',
+    too_large = 'es demasiado grande para PlayCaddy',
+    bad_media = 'ese archivo no es una imagen ni un vídeo que PlayCaddy pueda mostrar',
+    rate_limited = 'hay que esperar antes de pedir más; prueba dentro de unos minutos',
+    server_error = 'el servidor tiene un problema en este momento; prueba más tarde',
+    offline = 'el servidor no contesta; mira si tienes conexión a internet y prueba otra vez',
+    busy = 'este complemento ya tiene demasiadas tareas en espera; prueba cuando terminen',
+    not_now = 'eso solo se puede hacer cuando lo pides tú',
+    cancelled = 'esta tarea está cancelada',
+}
+
+-- The sentence for him. `otherwise` is the plugin's own, for when the app gave no particular reason.
+local function explain(reason, otherwise)
+    return WORDS[reason] or otherwise or 'PlayCaddy no ha podido hacerlo; prueba otra vez'
+end
+
+-- The answer as the text it came in, or nothing and one word of the contract.
+local function exchange(method, params)
+    local ok, raw = pcall(host_call, method, type(params) == 'string' and params or json_encode(params))
+    if ok then
+        return raw
+    end
+    return nil, WORDS[raw] and raw or 'failed'
+end
+
+local function call(method, params)
+    local raw, reason = exchange(method, params)
+    if not raw then
+        return nil, reason
+    end
+    local reply = json_decode(raw)
+    if type(reply) ~= 'table' then
+        return nil, 'failed'
+    end
+    return reply
+end
+
+-- Names a write by its content, so that a repeated job is answered and not applied twice.
+local function digest(text)
+    local a, b = 5381, 52711
+    local padded = text .. '\0\0\0\0\0'
+    for i = 1, #text, 6 do
+        local u, v, w, x, y, z = byte(padded, i, i + 5)
+        local word = ((((u * 256 + v) * 256 + w) * 256 + x) * 256 + y) * 256 + z
+        a = (a * 65599 + word) % 2147483647
+        b = (b * 65537 + word) % 2147483629
+    end
+    return format('%d-%08x%08x', #text, a, b)
+end
+
+local function write(method, params)
+    local sent = {}
+    for name, value in pairs(params) do
+        sent[name] = value
+    end
+    sent.idempotency_key = nil
+    -- The key goes into the text that it was made from: a long description is written only once.
+    local body = json_encode(sent)
+    local reply, reason = call(method, sub(body, 1, -2) .. (body == '{}' and '' or ',') .. '"idempotency_key":'
+        .. json_string(method .. ':' .. digest(body)) .. '}')
+    if reply and reply.ok == true then
+        return reply
+    end
+    return nil, reason or 'failed'
+end
+
+local function load(key)
+    local reply, reason = call('kv.get', { key = key })
+    if not reply then
+        return nil, reason
+    end
+    return reply.value
+end
+
+local function store(key, value)
+    local reply, reason = write('kv.set', { key = key, value = value })
+    if not reply then
+        stop(explain(reason, 'PlayCaddy no ha podido guardar el resultado'), reason)
+    end
+end
+
+-- The app adds his key to a request that carries this word. The key itself never comes here.
+local function key(provider)
+    local reply, reason = call('auth.request', { provider = provider, interactive = false })
+    if reply and reply.ok == true and type(reply.handle) == 'string' then
+        return reply.handle
+    end
+    stop(explain(reason, 'falta la clave de ' .. service .. '; se pone en los ajustes de este complemento'), reason)
+end
+
+local function url_encode(text)
+    return (gsub(tostring(text or ''), '[^%w%-%._~]', function(c)
+        return format('%%%02X', byte(c))
+    end))
+end
+
+local function pause_text(seconds)
+    if seconds <= 90 then
+        return 'un minuto'
+    elseif seconds < 5400 then
+        return ceil(seconds / 60) .. ' minutos'
+    end
+    return ceil(seconds / 3600) .. ' horas'
+end
+
+local function wait(seconds, sentence)
+    later = ceil(seconds)
+    stop(service .. sentence .. '; prueba dentro de ' .. pause_text(later))
+end
+
+-- Keeps the pace of the provider. A request has one time, the one it came with, so its own requests go together
+-- and the next one waits for all of them.
+local function take_turn()
+    if not turn then
+        local kept, reason = load('next_request')
+        if reason then
+            stop(explain(reason, 'PlayCaddy no ha podido mirar si ya se puede preguntar a ' .. service), reason)
+        end
+        turn = type(kept) == 'table' and type(kept.at) == 'number' and kept or { at = 0 }
+        local left = turn.at - now
+        -- More than a day is a clock that was moved back.
+        if left > 0 and left <= 86400 then
+            wait(left, turn.asked and ' ha pedido una pausa' or ' no deja preguntar tan seguido')
+        end
+    end
+    if every > 0 then
+        turn = { at = max(turn.at <= now + 86400 and turn.at or 0, now) + every }
+        store('next_request', turn)
+    end
+end
+
+-- One request to the provider. `keep` names the members of its JSON that are read; without it the body
+-- comes as text. Nothing for "not found"; anything else that is not an answer ends the request.
+local function fetch(request, keep)
+    take_turn()
+    local sent = { timeout_ms = 10000, max_response_bytes = 900000 }
+    for name, value in pairs(request) do
+        sent[name] = value
+    end
+    local raw, reason = exchange('http.request', sent)
+    if not raw then
+        later = reason == 'rate_limited' and 60 or nil
+        stop(explain(reason, 'no se ha podido hablar con ' .. service .. '; prueba más tarde'), reason)
+    end
+    -- A page of HTML in place of the JSON still has its status.
+    local reply = keep and json_decode(raw, nil, keep) or json_decode(raw)
+    if type(reply) ~= 'table' then
+        stop(service .. ' ha contestado algo que no se entiende')
+    end
+    local status = tonumber(reply.status_code) or 0
+    local after = ceil((tonumber(reply.retry_after_ms) or 0) / 1000)
+    -- 430 and 431 are ScreenScraper's words for a day's quota that is spent.
+    local spent = status == 430 or status == 431
+    if status == 429 or spent or status == 503 and after > 0 then
+        after = min(after > 0 and after or spent and 3600 or 60, 86400)
+        write('kv.set', { key = 'next_request', value = { at = now + after, asked = true } })
+        wait(after, ' ha pedido una pausa')
+    elseif status == 401 or status == 403 then
+        stop(request.auth_handle and service .. ' no ha aceptado la clave que hay en los ajustes'
+            or service .. ' no deja que PlayCaddy le pregunte en este momento')
+    elseif status == 404 then
+        return nil
+    elseif status ~= 200 then
+        stop(service .. ' tiene un problema en este momento (respuesta ' .. floor(status) .. '); prueba más tarde')
+    elseif type(reply.body) ~= (keep and 'table' or 'string') then
+        stop(service .. ' ha contestado algo que no se entiende')
+    end
+    return reply.body
+end
+
+-- ---- Games ----
+
+local function find_game(id, fields)
+    local reply, reason = call('games.query', { game_id = id, include_hidden = true, fields = fields })
+    if not reply then
+        return nil, reason
+    end
+    local row = type(reply.games) == 'table' and reply.games[1]
+    if type(row) ~= 'table' or row.id ~= id then
+        return nil, 'not_found'
+    end
+    return row
+end
+
+-- The app sends the row with the request; a queued job has only its id.
+local function game_of(request)
+    if type(request.game) == 'table' and request.game.id then
+        return request.game
+    elseif type(request.game_id) ~= 'number' then
+        stop('hace falta un juego; ábrelo y pruébalo desde su ficha')
+    end
+    local row, reason = find_game(request.game_id)
+    return row or stop('ese juego ya no está en la biblioteca', reason)
+end
+
+-- The game's number in a store, from the library plugin that brought it.
+local function store_id(game, library)
+    for _, source in ipairs(type(game.sources) == 'table' and game.sources or {}) do
+        if source.plugin_id == library then
+            return match(tostring(source.store_game_id or ''), '^%d+$')
+        end
+    end
+    return nil
+end
+
+-- What the one link of the game that fits `pattern` captures. Two different ones say nothing.
+local function linked(game, pattern)
+    local found
+    for _, link in ipairs(type(game.links) == 'table' and game.links or {}) do
+        local id = match(tostring(link.url or ''), pattern)
+        if id and found and found ~= id then
+            return nil
+        end
+        found = found or id
+    end
+    return found
+end
+
+local FOLD = {}
+for plain, letters in pairs({
+    a = 'àáâãäåÀÁÂÃÄÅ', c = 'çÇ', e = 'èéêëÈÉÊË', i = 'ìíîïÌÍÎÏ',
+    n = 'ñÑ', o = 'òóôõöøÒÓÔÕÖØ', u = 'ùúûüÙÚÛÜ', y = 'ýÿÝ',
+}) do
+    for letter in gmatch(letters, '\195[\128-\191]') do
+        FOLD[letter] = plain
+    end
+end
+
+local function unaccent(text)
+    return (gsub(text, '\195[\128-\191]', FOLD))
+end
+
+-- The words of a title in small letters, without signs or accents.
+local function title_words(name)
+    name = gsub(gsub(unaccent(tostring(name or '')), '\226\132\162', ''), '\194[\169\174]', '')
+    name = lower((gsub(gsub(name, '\226\128[\144-\191]', ''), '&', ' and ')))
+    return (gsub(gsub(gsub(name, "'", ''), '[%s%p%c]+', ' '), '^ ?(.-) ?$', '%1'))
+end
+
+-- Letters and digits only: "Nova™: II" and "nova ii" are one title.
+local function title_key(name)
+    return (gsub(title_words(name), ' ', ''))
+end
+
+local function year_of(date)
+    return tonumber(match(tostring(date or ''), '^%d%d%d%d'))
+end
+
+-- ---- What a plugin remembers about a game ----
+
+-- The number of a game that he deletes goes to another one later, so what is kept says whose it is.
+local function owner_of(game)
+    local sources = json_array()
+    for _, source in ipairs(type(game.sources) == 'table' and game.sources or {}) do
+        sources[#sources + 1] = tostring(source.plugin_id) .. ':' .. tostring(source.store_game_id)
+    end
+    return { sources = sources, name = title_key(game.name), year = year_of(game.release_date) }
+end
+
+-- By a copy in a store that both have. Without copies, by the name, and the year when both know it.
+local function same_owner(a, b)
+    if #a.sources == 0 or #b.sources == 0 then
+        return a.name == b.name and (not a.year or not b.year or a.year == b.year)
+    end
+    local known = {}
+    for _, source in ipairs(a.sources) do
+        known[source] = true
+    end
+    for _, source in ipairs(b.sources) do
+        if known[source] then
+            return true
+        end
+    end
+    return false
+end
+
+local function remember(game, name, value)
+    store(name .. ':' .. json_encode(game.id), { of = owner_of(game), value = value })
+end
+
+local function recall(game, name)
+    if not game.id then
+        return nil
+    end
+    local kept, reason = load(name .. ':' .. json_encode(game.id))
+    if type(kept) == 'table' and type(kept.of) == 'table' and same_owner(kept.of, owner_of(game)) then
+        return kept.value
+    end
+    return nil, reason
+end
+
+-- ---- What he sees ----
+
+local function thousands(n)
+    return (gsub(reverse((gsub(reverse(format('%d', floor(n))), '(%d%d%d)', '%1.'))), '^%.', ''))
+end
+
+-- Seconds since 1970 to "28/12/2026".
+local function day(seconds)
+    local z = floor(seconds / 86400) + 719468
+    local era = floor(z / 146097)
+    local doe = z - era * 146097
+    local yoe = floor((doe - floor(doe / 1460) + floor(doe / 36524) - floor(doe / 146096)) / 365)
+    local doy = doe - (365 * yoe + floor(yoe / 4) - floor(yoe / 100))
+    local mp = floor((5 * doy + 2) / 153)
+    local month = mp < 10 and mp + 3 or mp - 9
+    return format('%d/%d/%d', doy - floor((153 * mp + 2) / 5) + 1, month, yoe + era * 400 + (month <= 2 and 1 or 0))
+end
+
+-- Closes a request that went well: counts the game once and leaves a line in the activity list.
+local function finish(game, line)
+    local totals, reason = load('totals')
+    if not reason then
+        totals = type(totals) == 'table' and totals or { games = 0 }
+        if not recall(game, 'seen') then
+            remember(game, 'seen', true)
+            totals.games = (totals.games or 0) + 1
+        end
+        totals.at = now
+        store('totals', totals)
+    end
+    call('jobs.progress', { job_id = job, percent = 100, status = line })
+    return { ok = true, message = line }
+end
+
+local function totals()
+    local kept = load('totals')
+    local rows = { { label = 'Última consulta', value = 'Todavía ninguna' } }
+    if type(kept) == 'table' and type(kept.at) == 'number' then
+        rows = {
+            { label = 'Última consulta', value = day(kept.at) },
+            { label = 'Juegos consultados', value = thousands(kept.games or 0) },
+        }
+    end
+    return 'metadata-rows', { rows = rows }
+end
+
+local function button(id, label)
+    return 'actions', { actions = { { id = id, label = label } } }
+end
+
+-- Runs one request and turns whatever ended it into an answer.
+local function answer(raw, work)
+    said, cause, later, turn = nil, nil, nil, nil
+    local ok, result = pcall(function()
+        local request = json_decode(raw)
+        request = type(request) == 'table' and request or {}
+        now, job = tonumber(request.now_s) or 0, request.job_id
+        return work(request)
+    end)
+    if ok then
+        return json_encode(result)
+    elseif said then
+        return json_encode({ ok = false, error = said, detail = cause, retry_after_s = later })
+    end
+    return json_encode({ ok = false, error = 'el complemento ' .. service .. ' ha fallado por dentro', detail = tostring(result) })
+end
+
+-- `slots` has a function for each slot: it takes the game and answers a component and its payload, or nothing.
+local function show(raw, slots)
+    local shown = 'null'
+    answer(raw, function(request)
+        local slot = slots[request.slot]
+        local component, payload
+        if slot then
+            component, payload = slot(type(request.game) == 'table' and request.game or {})
+        end
+        if component then
+            shown = json_encode({ slot = request.slot, component = component, payload = payload })
+        end
+    end)
+    return shown
+end
+
+-- ---- Completing a game's data from a provider: `caddy.metadata` ----
+
+-- The same machine under the names that the library and the providers give it.
+local function platform_key(name)
+    name = gsub(gsub(lower(tostring(name or '')), '^%s*%d+%.%s*', ''), '[^a-z0-9]', '')
+    name = gsub(gsub(gsub(gsub(name, '^sony', ''), '^microsoft', ''), '^nintendo(%w)', '%1'), '^sega', '')
+    if name == 'pc' or find(name, 'windows', 1, true) then
+        return 'windows'
+    elseif find(name, '^xboxseries') then
+        return 'xboxseries'
+    elseif find(name, '^mac') or find(name, '^applemac') then
+        return 'mac'
+    elseif name == 'playstationportable' then
+        return 'psp'
+    end
+    return name
+end
+
+local function shares_platform(ours, theirs)
+    if type(ours) ~= 'table' or #ours == 0 or type(theirs) ~= 'table' or #theirs == 0 then
+        return true
+    end
+    local known = {}
+    for _, name in ipairs(ours) do
+        known[platform_key(name)] = true
+    end
+    for _, name in ipairs(theirs) do
+        if known[platform_key(name)] then
+            return true
+        end
+    end
+    return false
+end
+
+-- Without a platform it may be one.
+local function on_pc(game)
+    for _, name in ipairs({ 'PC (Windows)', 'PC (DOS)', 'PC (Linux)', 'Macintosh' }) do
+        if shares_platform(game.platforms, { name }) then
+            return true
+        end
+    end
+    return false
+end
+
+local MONTHS = { jan = 1, feb = 2, mar = 3, apr = 4, may = 5, jun = 6, jul = 7, aug = 8, sep = 9, oct = 10, nov = 11, dec = 12 }
+
+-- "2011-04-18", "2011-04" or "2011" from any way the providers write a date; nothing from "soon".
+local function plain_date(text)
+    text = tostring(text or '')
+    local year, month, day = match(text, '^(%d%d%d%d)[-./](%d%d?)[-./](%d%d?)')
+    if not year then
+        year, month = match(text, '^(%d%d%d%d)[-./](%d%d?)$')
+    end
+    if not year then
+        year = match(text, '%f[%d](%d%d%d%d)%f[%D]')
+        month = MONTHS[lower(match(text, '(%a%a%a)') or '')]
+        day = month and match(text, '%f[%d](%d%d?)%f[%D]')
+    end
+    month, day = tonumber(month), tonumber(day)
+    if not year or tonumber(year) < 1950 or not month or month < 1 or month > 12 then
+        return year and tonumber(year) >= 1950 and year or nil
+    elseif not day or day < 1 or day > 31 then
+        return format('%s-%02d', year, month)
+    end
+    return format('%s-%02d-%02d', year, month, day)
+end
+
+-- Whether a game of ours and one of theirs can be from the same release: a year apart still is.
+local function near(year, dates)
+    if not year or type(dates) ~= 'table' or #dates == 0 then
+        return true
+    end
+    for _, date in ipairs(dates) do
+        local theirs = year_of(date)
+        if not theirs or abs(theirs - year) <= 1 then
+            return true
+        end
+    end
+    return false
+end
+
+-- Of rows that differ in the machine, the ones for the first machine that the owner lists.
+local function first_platform(game, rows)
+    for _, name in ipairs(type(game.platforms) == 'table' and game.platforms or {}) do
+        local some = {}
+        for _, row in ipairs(rows) do
+            if type(row.platforms) == 'table' and #row.platforms > 0 and shares_platform({ name }, row.platforms) then
+                some[#some + 1] = row
+            end
+        end
+        if #some > 0 then
+            return some
+        end
+    end
+    return rows
+end
+
+local function same_year(year, rows)
+    local some = {}
+    for _, row in ipairs(rows) do
+        for _, date in ipairs(row.dates or {}) do
+            if year and year_of(date) == year then
+                some[#some + 1] = row
+                break
+            end
+        end
+    end
+    return #some > 0 and some or rows
+end
+
+-- Editions of one game. A remaster, a remake or a number is another game, and so may be a lone "Gold" or "Deluxe".
+local EDITIONS = {
+    ' game of the year edition', ' goty edition', ' game of the year', ' goty', ' digital deluxe edition', ' digital deluxe',
+    ' standard edition', ' deluxe edition', ' gold edition', ' premium edition', ' ultimate edition', ' complete edition',
+}
+
+-- A title without the name of its edition, as `title_key` gives it.
+local function plain_title(name)
+    local words = title_words(name)
+    for _, edition in ipairs(EDITIONS) do
+        if #words > #edition and sub(words, -#edition) == edition then
+            words = sub(words, 1, -#edition - 1)
+            break
+        end
+    end
+    return (gsub(words, ' ', ''))
+end
+
+local function same_title(ours, theirs)
+    local key = title_key(ours)
+    return key ~= '' and (key == title_key(theirs) or plain_title(ours) == plain_title(theirs))
+end
+
+-- The one row that is this game: the same title and, when both sides say them, the platform and the year.
+-- Rows have `name` and maybe `platforms` and `dates`. A title without its edition counts when none is the same whole.
+-- When it is not clear, the owner is told and nothing changes.
+local function choose(game, rows)
+    local key, year = title_key(game.name), year_of(game.release_date)
+    local named, fits = {}, {}
+    for _, row in ipairs(rows) do
+        if key ~= '' and title_key(row.name) == key then
+            named[#named + 1] = row
+        end
+    end
+    for _, row in ipairs(#named == 0 and rows or {}) do
+        if same_title(game.name, row.name) then
+            named[#named + 1] = row
+        end
+    end
+    for _, row in ipairs(named) do
+        if shares_platform(game.platforms, row.platforms) and near(year, row.dates) then
+            fits[#fits + 1] = row
+        end
+    end
+    if #fits > 1 then
+        fits = same_year(year, first_platform(game, fits))
+    end
+    if #fits == 1 then
+        return fits[1]
+    elseif #named == 0 then
+        stop(service .. ' no tiene ningún juego que se llame exactamente así')
+    elseif #fits == 0 then
+        stop(service .. ' tiene un juego con ese nombre, pero de otro año o de otra plataforma')
+    end
+    stop(service .. ' tiene ' .. #fits .. ' juegos con ese nombre y no está claro cuál es el tuyo')
+end
+
+-- A link in the library may be wrong, and an address may lead to another game now. `searched` when the plugin
+-- found it by itself, so there is no link to blame.
+local function check_title(game, name, searched)
+    if type(name) ~= 'string' or not same_title(game.name, name) then
+        stop((searched and service .. ' ha contestado con otro juego' or 'el enlace a ' .. service .. ' de este juego lleva a otro')
+            .. (type(name) == 'string' and ' que se llama «' .. name .. '»' or ''))
+    end
+end
+
+-- ---- Completing a game ----
+
+local LISTS = { 'genres', 'developers', 'publishers', 'features', 'tags', 'series' }
+local SAID = {
+    description = 'la descripción', release_date = 'la fecha', critic_score = 'la nota de la crítica',
+    community_score = 'la nota de los jugadores', genres = 'los géneros', developers = 'el estudio',
+    publishers = 'la editora', features = 'las características', tags = 'las etiquetas', series = 'la saga',
+    links = 'un enlace', cover = 'la portada', background = 'el fondo', logo = 'el logotipo',
+}
+
+local function enumerate(names)
+    if #names < 2 then
+        return names[1]
+    end
+    return concat(names, ', ', 1, #names - 1) .. ' y ' .. names[#names]
+end
+
+local function address(url)
+    return (gsub(gsub(gsub(lower(tostring(url)), '^https?://', ''), '^www%.', ''), '/$', ''))
+end
+
+-- Whether there is something to read once the marks are gone.
+local function readable(text)
+    if type(text) ~= 'string' then
+        return false
+    end
+    text = gsub(gsub(gsub(text, '<[^>]*>', ''), '&nbsp;', ''), '&#?%w+;', 'x')
+    return find(gsub(gsub(text, '\194\160', ''), '\226\128[\128-\191]', ''), '[%w\128-\255]') ~= nil
+end
+
+local function first_readable(texts)
+    for _, text in ipairs(type(texts) == 'table' and texts or { texts }) do
+        if readable(text) then
+            return text
+        end
+    end
+    return nil
+end
+
+-- Sends what a provider knows. Texts, dates and scores follow the provider; lists only fill a gap, since every
+-- provider has its own words for them; a date never loses precision. The app keeps what he wrote by hand.
+-- Answers what really changed and what the app left as it was.
+local function propose(game, facts)
+    local fields = {}
+    for name, value in pairs({ description = first_readable(facts.description), critic_score = facts.critic_score }) do
+        if value ~= game[name] then
+            fields[name] = value
+        end
+    end
+    if not game.community_score then
+        fields.community_score = facts.community_score
+    end
+    local before = sub(tostring(game.release_date or ''), 1, 10)
+    if facts.release_date and facts.release_date ~= before and #facts.release_date >= #before then
+        fields.release_date = facts.release_date
+    end
+    for _, name in ipairs(LISTS) do
+        local list = facts[name]
+        if list and #list > 0 and (type(game[name]) ~= 'table' or #game[name] == 0) then
+            fields[name] = json_array(list)
+        end
+    end
+    -- Plain facts, unlike a genre, are added to the ones the game already has.
+    local has = {}
+    for _, name in ipairs(type(game.features) == 'table' and game.features or {}) do
+        has[lower(name)] = true
+    end
+    for _, name in ipairs(facts.more_features or {}) do
+        if not has[lower(name)] then
+            fields.features = fields.features or json_array()
+            fields.features[#fields.features + 1] = name
+        end
+    end
+    local known, links = {}, json_array()
+    for _, link in ipairs(type(game.links) == 'table' and game.links or {}) do
+        known[address(link.url)] = true
+    end
+    for _, link in ipairs(facts.links or {}) do
+        if not known[address(link.url)] then
+            links[#links + 1] = link
+        end
+    end
+    fields.links = #links > 0 and links or nil
+    if next(fields) == nil then
+        return {}, {}
+    end
+    local reply, reason = write('games.propose', { game_id = game.id, metadata = fields })
+    if not reply then
+        stop(explain(reason, 'PlayCaddy no ha podido guardar los datos'), reason)
+    end
+    local names = json_array({ 'id' })
+    for name in pairs(fields) do
+        names[#names + 1] = name
+    end
+    local after, why = find_game(game.id, names)
+    if not after then
+        stop('PlayCaddy no ha podido comprobar qué datos se han guardado; mira la ficha del juego', why)
+    end
+    local changed, kept = {}, {}
+    for _, name in ipairs({ 'description', 'release_date', 'critic_score', 'community_score', 'genres', 'developers',
+        'publishers', 'features', 'tags', 'series', 'links' }) do
+        local now_has, had = after[name], game[name]
+        if type(now_has) == 'table' then
+            now_has, had = json_encode(now_has), json_encode(had)
+        end
+        if fields[name] and now_has ~= had then
+            changed[#changed + 1] = SAID[name]
+        elseif fields[name] then
+            kept[#kept + 1] = name == 'links' and 'los enlaces' or SAID[name]
+        end
+    end
+    return changed, kept
+end
+
+-- Brings a picture only where the game has none of that kind: the ones he has were chosen.
+-- Answers the ones that could not be brought and why.
+local function add_pictures(game, pictures, changed, kept)
+    local failed = {}
+    if next(pictures) == nil then
+        return failed
+    end
+    local row, reason = find_game(game.id, { 'id', 'media' })
+    local has = {}
+    for _, media in ipairs(row and type(row.media) == 'table' and row.media or {}) do
+        has[media.role] = true
+    end
+    for _, role in ipairs({ 'cover', 'background', 'logo' }) do
+        local url = pictures[role]
+        if url and not has[role] then
+            local reply, why
+            if row then
+                reply, why = write('media.import', { game_id = game.id, role = role, url = url })
+            end
+            if reply then
+                local list = reply.kept and kept or changed
+                list[#list + 1] = SAID[role]
+            else
+                failed[#failed + 1], reason = SAID[role], why or reason
+            end
+        end
+    end
+    return failed, reason
+end
+
+-- Gives the game everything that a provider knows about it and tells him what changed, what stayed as he had it
+-- and what could not be done.
+local function complete(game, facts)
+    local changed, kept = propose(game, facts)
+    local failed, reason = add_pictures(game, facts.pictures or {}, changed, kept)
+    local line = #changed > 0 and service .. ' ha puesto ' .. enumerate(changed) or nil
+    if #kept > 0 then
+        line = (line and line .. '; ' or service .. ': ') .. 'se queda lo que ya tenías en ' .. enumerate(kept)
+    end
+    if #failed > 0 then
+        local trouble = ' no ha podido traer ' .. enumerate(failed) .. ': ' .. explain(reason, 'prueba otra vez')
+        if not line then
+            stop(service .. trouble, reason)
+        end
+        line = line .. ';' .. trouble
+    end
+    return finish(game, line or service .. ': no había nada nuevo para este juego')
+end
+
+-- ---- What a plugin finds ----
+
+local caddy = frozen({
+    null = JSON_NULL, list = json_array, decode = function(text, keep)
+        return json_decode(text, keep)
+    end, encode = json_encode,
+    call = call, write = write, explain = explain, load = load, store = store, key = key, fetch = fetch,
+    service = function(name, seconds)
+        service, every = name, seconds or 0
+    end,
+    now = function()
+        return now
+    end,
+    stop = stop, answer = answer, show = show, button = button, finish = finish, totals = totals,
+    game = game_of, find_game = find_game, remember = remember, recall = recall, store_id = store_id, linked = linked,
+    url_encode = url_encode, utf8 = utf8, unaccent = unaccent, thousands = thousands, day = day,
+    metadata = frozen({
+        title_key = title_key, date = plain_date, on_pc = on_pc, choose = choose, check_title = check_title, complete = complete,
+    }, 'caddy.metadata'),
+}, 'caddy')
+
+-- The name itself stays too: it is not in the table of globals, where a plugin could write over it.
+setmetatable(globals, {
+    __index = { caddy = caddy },
+    __newindex = function(where, name, value)
+        if name == 'caddy' then
+            error('caddy cannot be changed', 0)
+        end
+        plain_rawset(where, name, value)
+    end,
+    __metatable = false,
+})
+
+function rawset(where, name, value)
+    if locked[where] or where == globals and name == 'caddy' then
+        error((locked[where] or 'caddy') .. ' cannot be changed', 0)
+    end
+    return plain_rawset(where, name, value)
+end
+"###

@@ -10,6 +10,8 @@ priv struct Script {
     open: Vec<u64> = [],
     started: u64 = 0,
     most: u64 = 0,
+    /// After this many messages, what it said stays in its pipe.
+    held_at: u64 = 99,
 }
 
 priv layer Scripted(script: view Mutex<Script>): PluginChildren {
@@ -26,6 +28,7 @@ priv layer Scripted(script: view Mutex<Script>): PluginChildren {
     fn read(_child: u64, errors: bool) -> Option<Vec<u8>> {
         if errors { return .Some([]) }
         script.with { s =>
+            if s.told.len() == s.held_at { return .Some([]) }
             let bytes = std.mem.take(mut s.output)
             if bytes.is_empty() && s.told.len() >= s.dies_after { .None } else { .Some(bytes) }
         }
@@ -58,7 +61,7 @@ priv fn runner_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sy
     app
 }
 
-priv fn turns(mut app: AppRuntime, mut runner: PluginRunner, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren } fails { AppError } {
+priv fn turns(mut app: AppRuntime, mut runner: PluginRunner, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren, PluginWeb } fails { AppError } {
     for _ in 0..count {
         app.run_plugins(mut runner)?
         std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
@@ -87,7 +90,7 @@ priv fn run_script(says: Vec<str>, dies_after: u64) -> (str, str) fails { AppErr
         defer { let _ = Mutex.into_inner(move script) }
         let runner = PluginRunner {}
         app.invoke("lootlog", "lootlog.add", .Some(7))?
-        provide { Scripted(script) } { turns(mut app, mut runner, 12)? }
+        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 12)? }
         if runner.busy() || script.with({ s => !s.open.is_empty() }) { fail std.NotFound {} }
         newest(app)?
     }
@@ -103,9 +106,9 @@ test "a queued action runs in a child, changes the library once and leaves no ch
         defer { let _ = Mutex.into_inner(move script) }
         let runner = PluginRunner {}
         app.invoke("lootlog", "lootlog.add", .Some(7))?
-        provide { Scripted(script) } { turns(mut app, mut runner, 10)? }
+        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 10)? }
         assert newest(app)? == ("Succeeded", "") && !runner.busy() && app.metadata(8)?.game.description == "Nueva"
-        assert runner.take_change() && !runner.take_change()
+        assert runner.take_change().is_some() && runner.take_change().is_none()
         let told = script.with { s => s.told.clone() }
         assert told[1].contains("\"method\":\"action.invoke\"") && told[1].contains("\"action_id\":\"lootlog.add\"") && told[1].contains("\"game\":{\"id\":7,\"name\":\"Nova\"")
         assert told[2] == told[3] && told[2].contains("\"game_id\":8") && told[4].contains("shutdown")
@@ -130,7 +133,7 @@ test "a child that never answers is ended at its deadline, and one he cancels at
         defer { let _ = Mutex.into_inner(move script) }
         let runner = PluginRunner {}
         app.invoke("lootlog", "lootlog.add", .Some(7))?
-        provide { Scripted(script) } {
+        provide { Scripted(script), NoWeb } {
             turns(mut app, mut runner, 4)?
             assert runner.busy() && newest(app)?.0 == "Running"
             std.sys.Clock.sleep(std.time.Duration { ns: JOB_TIME.to_i64() })
@@ -154,7 +157,7 @@ test "a plugin turned off while its job waits never starts, and closing the app 
         let script = Mutex.new(Script { says: [READY] })
         defer { let _ = Mutex.into_inner(move script) }
         let runner = PluginRunner {}
-        provide { Scripted(script) } {
+        provide { Scripted(script), NoWeb } {
             app.invoke("lootlog", "lootlog.add", .Some(7))?
             app.save_settings([("plugins.enabled_plugins", "[]")])?
             turns(mut app, mut runner, 3)?
@@ -191,7 +194,7 @@ test "while he plays, a background job waits and his own action goes on" {
             read_jobs(mut app, mut db)?
         }
         app.queue.pause_background_for_game()
-        provide { Scripted(script) } {
+        provide { Scripted(script), NoWeb } {
             turns(mut app, mut runner, 4)?
             assert script.with({ s => s.started }) == 0
             app.queue.resume_background_after_game()
@@ -208,4 +211,229 @@ test "while he plays, a background job waits and his own action goes on" {
         }
         assert newest(app)? == ("Succeeded", "") && stored(app, "a")? == "[1]"
     }
+}
+
+/// Servers made of a list. The first questions about an answer find it on its way.
+priv struct WebScript { replies: Vec<WebReply>, slow: u64 = 0, asked: Vec<str> = [], secrets: Vec<bool> = [], forgotten: u64 = 0 }
+
+priv layer Served(web: view Mutex<WebScript>): PluginWeb {
+    fn ask(request: WebRequest) -> u64 {
+        web.with { w =>
+            w.asked.push(request.url.clone())
+            w.secrets.push(request.authorization.is_some())
+            w.asked.len()
+        }
+    }
+    fn answer(ticket: u64) -> Option<WebReply> {
+        web.with { w =>
+            if w.slow > 0 {
+                w.slow -= 1
+                return .None
+            }
+            .Some(w.replies[ticket - 1].clone())
+        }
+    }
+    fn forget(_ticket: u64) { web.with { w => w.forgotten += 1 } }
+}
+
+priv layer NoWeb: PluginWeb {
+    fn ask(_request: WebRequest) -> u64 { 0 }
+    fn answer(_ticket: u64) -> Option<WebReply> { .Some(.NoAnswer) }
+    fn forget(_ticket: u64) {}
+}
+
+priv fn ask_page(url: str) -> str { call("http.request", "{\"url\":\"$url\",\"headers\":{\"Authorization\":\"Bearer s3cret\"}}") }
+
+priv fn bring(role: str, key: str) -> str { call("media.import", "{\"game_id\":7,\"role\":\"$role\",\"url\":\"https://one.example/p\",\"idempotency_key\":\"$key\"}") }
+
+priv fn page(status: u32, headers: Vec<(str, str)>, text: str) -> WebReply { .Answer { status, headers: headers.clone(), body: std.bytes.of_str(text) } }
+
+/// The same plugin, now allowed to look at two hosts and to bring pictures.
+priv fn web_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, std.sys.IoError, bsqlite.Error } {
+    let app = runner_profile()?
+    let path = "/plugins/lootlog/plugin.toml"
+    let text = (std.sys.Fs.read_text(path) ?? "").replace("\"games.propose\"]", "\"games.propose\", \"media.import\", \"net:https\"]").replace("network = []", "network = [\"one.example\", \"two.example\"]")
+    std.sys.write_text(path, text)?
+    app
+}
+
+/// What the child was told after its call, for one call and these answers of the web.
+priv fn asked_web(app_call: str, web: WebScript) -> (str, WebScript) fails { AppError, std.sys.IoError, bsqlite.Error } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = web_profile()?
+        let script = Mutex.new(Script { says: [READY, app_call.clone(), WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let served = Mutex.new(web.clone())
+        defer { let _ = Mutex.into_inner(move served) }
+        let runner = PluginRunner {}
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        provide { Scripted(script), Served(served) } { turns(mut app, mut runner, 12)? }
+        let told = script.with { s => if s.told.len() > 2 { s.told[2].clone() } else { "" } }
+        (told, served.with { w => w.clone() })
+    }
+}
+
+@tag("db_native")
+test "a plugin gets a page as text, with the quota but without cookies, only from the hosts it named" {
+    let (told, web) = asked_web(ask_page("https://one.example/a?b=1"), WebScript { slow: 2, replies: [page(200, [("x-rl-daily-remaining", "9"), ("retry-after", "2")], "{\"ñ\":1}")] })?
+    assert told.contains(r#""result":{"status_code":200,"body":"{\"ñ\":1}","retry_after_ms":2000,"headers":{"x-rl-daily-remaining":"9","retry-after":"2"}}"#)
+    assert web.asked == ["https://one.example/a?b=1"] && web.secrets == [true]
+    let (refused, none) = asked_web(ask_page("https://three.example/"), WebScript { replies: [] })?
+    assert refused.contains("CAPABILITY_DENIED") && none.asked.is_empty()
+    // A redirect is a new question: another host has to be allowed too, and never learns the key.
+    let (moved, twice) = asked_web(ask_page("https://one.example/a"), WebScript { replies: [page(302, [("location", "https://two.example/b")], ""), page(200, [], "hola")] })?
+    assert moved.contains("\"body\":\"hola\"") && twice.asked == ["https://one.example/a", "https://two.example/b"] && twice.secrets == [true, false]
+    let (lost, once) = asked_web(ask_page("https://one.example/a"), WebScript { replies: [page(302, [("location", "https://three.example/b")], "")] })?
+    assert lost.contains("the server sent the request somewhere else") && once.asked.len() == 1
+    let (silent, _) = asked_web(ask_page("https://one.example/a"), WebScript { replies: [.NoAnswer] })?
+    assert silent.contains("the server did not answer") && !silent.contains("s3cret")
+}
+
+@tag("db_native")
+test "a cancelled plugin leaves its web answer behind" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = web_profile()?
+        let script = Mutex.new(Script { says: [READY, call("http.request", "{\"url\":\"https://one.example/\"}")] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let served = Mutex.new(WebScript { slow: 99, replies: [] })
+        defer { let _ = Mutex.into_inner(move served) }
+        let runner = PluginRunner {}
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        provide { Scripted(script), Served(served) } {
+            turns(mut app, mut runner, 6)?
+            assert runner.busy() && served.with({ w => w.asked.len() == 1 && w.forgotten == 0 })
+            app.stop_plugins(mut runner)
+        }
+        assert served.with({ w => w.forgotten }) == 1 && script.with({ s => s.open.is_empty() }) && newest(app)?.0 == "Queued"
+    }
+}
+
+/// One job that makes one call: what the child was told, how many downloads there were and what changed.
+priv fn brought(mut app: AppRuntime, line: str, body: Vec<u8>, urgent: bool) -> (str, u64, Option<PluginChange>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+    let script = Mutex.new(Script { says: [READY, line.clone(), WORKED] })
+    defer { let _ = Mutex.into_inner(move script) }
+    let served = Mutex.new(WebScript { replies: [.Answer { status: 200, headers: [], body: body.clone() }] })
+    defer { let _ = Mutex.into_inner(move served) }
+    let runner = PluginRunner {}
+    app.queue_work(playcaddy.jobs.Request { plugin_id: "lootlog", kind: "lootlog.scan", priority: if urgent { .Interactive } else { .Background } })?
+    provide { Scripted(script), Served(served) } { turns(mut app, mut runner, 12)? }
+    let told = script.with { s => if s.told.len() > 2 { s.told[2].clone() } else { "" } }
+    (told, served.with({ w => w.asked.len() }), runner.take_change())
+}
+
+@tag("db_native")
+test "a picture from the web is a new file that never takes the place of his own" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = web_profile()?
+        let png = std.enc.hex_decode_vec("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082") ?? []
+        let (told, _, change) = brought(mut app, bring("cover", "a"), png, false)?
+        assert told.contains("\"imported\":true") && change is .Some(c) && c.pictures.len() == 1 && c.pictures[0].1 == "cover"
+        let .Some(at) = app.games.find_index({ g => g.id == 7 }) else { fail NotFound {} }
+        let first = app.games[at].cover_path.clone()
+        assert first.ends_with(".png") && std.sys.Fs.read(first)? == png
+        // Not a picture, whatever the address says.
+        assert brought(mut app, bring("logo", "b"), std.bytes.of_str("<html>"), false)?.0.contains("this is not a picture")
+        // His own picture: nothing is downloaded and nothing changes, also when he presses the action.
+        let before = { let db = app.database()?; defer playcaddy.db.Database.close(move db); playcaddy.db.load_game_form(mut db, 7) catch { _ => fail AppError.Database } }
+        let _ = app.save_game(before, before, [NewPicture { role: "cover", extension: "png", bytes: std.bytes.Bytes.from_vec(std.bytes.of_str("mine")) }])?
+        let (kept, downloads, _) = brought(mut app, bring("cover", "c"), png, true)?
+        assert kept.contains("\"kept\":true") && downloads == 0
+        assert std.sys.Fs.read(app.games[at].cover_path)? == std.bytes.of_str("mine") && std.sys.Fs.exists(first)?
+    }
+}
+
+/// The same plugin with other permissions.
+priv fn permit(capabilities: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/plugins/lootlog/plugin.toml"
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let from = text.find("capabilities = [") ?? 0
+    let to = text.find_from("]", from) ?? from
+    std.sys.write_text(path, "${text[..from]}capabilities = [$capabilities${text[to..]}")?
+}
+
+/// One call from a plugin with these permissions: the work it was given and what it was told.
+priv fn told_with(capabilities: str, line: str) -> (str, str) fails { AppError, std.sys.IoError, bsqlite.Error } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        permit(capabilities)?
+        let script = Mutex.new(Script { says: [READY, line.clone(), WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 12)? }
+        script.with { s => (if s.told.len() > 1 { s.told[1].clone() } else { "" }, if s.told.len() > 2 { s.told[2].clone() } else { "" }) }
+    }
+}
+
+@tag("db_native")
+test "a plugin that may not read the library is told only which game" {
+    let (work, _) = told_with("\"kv.own\"", WORKED)?
+    assert work.contains("\"game_id\":7") && !work.contains("Nova") && !work.contains("\"game\":")
+    let (full, _) = told_with("\"games.read\"", WORKED)?
+    assert full.contains("\"game\":{") && full.contains("Nova")
+}
+
+@tag("db_native")
+test "only a plugin with its own permission can add a game that opens a program" {
+    let file = call("games.propose", r#"{"store_game_id":"x1","name":"Otro","idempotency_key":"a","actions":[{"action_type":"FILE","path":"C:/x.exe"}]}"#)
+    let batch = call("games.propose", r#"{"idempotency_key":"a","games":[{"store_game_id":"x1","name":"Otro","actions":[{"action_type":"url","path":"steam://run/1"},{"action_type":"file","path":"C:/x.exe"}]}]}"#)
+    let web = call("games.propose", r#"{"store_game_id":"x1","name":"Otro","idempotency_key":"a","actions":[{"action_type":"url","path":"file:///C:/x.exe"}]}"#)
+    let store = call("games.propose", r#"{"store_game_id":"x1","name":"Otro","idempotency_key":"a","actions":[{"action_type":"url","path":"steam://run/1"}]}"#)
+    for refused in [file, batch.clone()] { assert told_with("\"games.propose\"", refused)?.1.contains("launch.propose") }
+    assert told_with("\"games.propose\"", web)?.1.contains("\"error\"")
+    assert told_with("\"games.propose\"", store)?.1.contains("\"accepted\":true")
+    assert told_with("\"games.propose\", \"launch.propose\"", batch)?.1.contains("\"accepted\":true")
+}
+
+@tag("db_native")
+test "nothing is written after he cancels or turns the plugin off, however soon the write comes" {
+    for off in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+            let app = runner_profile()?
+            let script = Mutex.new(Script { says: [READY, call("kv.set", "{\"key\":\"n\",\"value\":1,\"idempotency_key\":\"a\"}"), WORKED], held_at: 2 })
+            defer { let _ = Mutex.into_inner(move script) }
+            let runner = PluginRunner {}
+            app.invoke("lootlog", "lootlog.add", .Some(7))?
+            provide { Scripted(script), NoWeb } {
+                // No time passes, so the look every quarter of a second does not come round.
+                for _ in 0..20 {
+                    if script.with({ s => s.told.len() == 2 }) { break }
+                    app.run_plugins(mut runner)?
+                }
+                assert script.with({ s => s.told.len() }) == 2
+                if off { app.save_settings([("plugins.enabled_plugins", "[]")])? } else { app.change_job(newest_id(app)?, false)? }
+                script.with { s => s.held_at = 99 }
+                app.run_plugins(mut runner)?
+            }
+            assert stored(app, "n")? == "" && !script.with({ s => s.told.len() > 2 && s.told[2].contains("accepted") })
+        }
+    }
+}
+
+@tag("db_native")
+test "a job behind hundreds of newer finished ones still gets its turn" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        let script = Mutex.new(Script { says: [READY, WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        app.invoke("lootlog", "lootlog.add", .Some(7))?
+        {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            for _ in 0..501 {
+                let _ = db.exec("INSERT INTO jobs(kind,payload_json,status,attempts,created_at,updated_at) VALUES ('x','{\"version\":1,\"plugin\":\"p\",\"priority\":2,\"body\":\"{}\"}','Succeeded',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")?
+            }
+            read_jobs(mut app, mut db)?
+        }
+        provide { Scripted(script), NoWeb } { turns(mut app, mut runner, 12)? }
+        assert script.with({ s => s.started }) == 1
+    }
+}
+
+priv fn newest_id(app: AppRuntime) -> i64 needs { std.sys.Fs } fails { AppError, bsqlite.Error } {
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT MAX(id) FROM jobs")?
+    if rows.rows[0].vals[0] is .Int(id) { id } else { 0 }
 }

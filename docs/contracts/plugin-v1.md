@@ -27,6 +27,24 @@ slot = "details.hltb"
 component = "duration-summary"
 ```
 
+### Settings and keys (read and checked; the fields and the handles are not built yet)
+What a plugin needs from him is a field in its card in the settings:
+
+```toml
+[[settings]]
+key = "api_key"
+label = "Clave de GG.deals"
+kind = "secret"            # "secret" | "text" | "file" | "folder"
+provider = "gg-deals"      # the rest only for what the app adds to requests
+hosts = ["api.gg.deals"]   # each one also in `network`
+send = "query:key"         # "query:NAME" | "header:NAME" | "bearer"
+```
+
+- A `secret` always has `provider`, `hosts` and `send`, and `auth:<provider>` among its capabilities. It is sealed for his Windows user and the plugin never receives it. The card shows only whether there is one, and lets him replace or remove it. Where there is no such sealing, it is not stored at all.
+- A `text` may have them too, when a provider wants a value that is not secret, such as a user name. It is stored and shown as he typed it.
+- `send = "twitch"` is for a `client_id` (`text`) and a `client_secret` (`secret`) with which the app itself gets a token.
+- Several fields with the same `provider` are all added by its one handle.
+
 ## 2. Execution & Trust Classes
 - **`lua` (42 default shareable plugins):** Runs out-of-process via `playcaddy.exe --plugin-host`, spawned on demand and terminated after idle timeout (`0` idle processes). Restricted Lua environment (no raw `io`, `os`, FFI, sockets, or shell) + host-enforced capability broker + Windows Job Object + headless/hidden desktop containment.
 - **`trusted-worker` (4 explicit external workers: `play-state`, `xbox-library`, `ludusavi`, `sunshine`):** Same JSON-RPC 2.0/stdio contract, explicitly labeled **"full access / trusted"** (Job Object provides cleanup/resource bounds, never mislabeled as a security sandbox).
@@ -39,11 +57,11 @@ component = "duration-summary"
 
 ### What a plugin is asked
 - Every request is one JSON object. It carries `now_s` and `generated_at` (the time, because Lua has no clock), `request_id`, `job_id` and `kind`.
-- `action.invoke`: `action_id` and, when he pressed it on a game, `game_id` and `game`, the row `games.query` gives for it.
+- `action.invoke`: `action_id` and, when he pressed it on a game, `game_id`. With the permission `games.read` also `game`, the row `games.query` gives for it.
 - `library.sync` and `metadata.resolve`: the same, without an action.
 - `job.run`: a job the plugin queued itself. `kind` is its own name for it and `payload` what it stored.
-- `ui.resolve`: `slot` and, for the slots about a game, `game_id` and `game`. The answer is `{"slot","component","payload"}` or `null` for nothing to show. Only `games.query`, `sessions.query` and `kv.get` are answered meanwhile: to show something is only to look.
-- The answer to work is any JSON. `{"ok":false,"error":"..."}` is a failed job, and `error` is shown to him.
+- `ui.resolve`: `slot` and, for the slots about a game, `game_id` and `game` in the same way. The answer is `{"slot","component","payload"}` or `null` for nothing to show. Only `games.query`, `sessions.query` and `kv.get` are answered meanwhile: to show something is only to look.
+- The answer to work is any JSON. `{"ok":false,"error":"..."}` is a failed job, and `error` is shown to him. With `"retry_after_s":N` as well, all it takes is to wait: the app asks again after that time and it does not count as a failure (agreed, not built yet).
 
 ### What the app answers
 | Method | Answer |
@@ -53,11 +71,21 @@ component = "duration-summary"
 | `kv.get` | `{"value":...}`, `null` when nothing is stored |
 | Every write | `{"ok":true,"accepted":true}`, only after its commit. `games.propose` adds `game_id`, or `game_ids` for a list. `kv.set` adds `stored`. A `null` value deletes the key. |
 | `jobs.enqueue` | `{"ok":true,"accepted":true,"queued":true,"job_id"}`. At most 200 wait for one plugin. |
+| `http.request` | `{"status_code","body"}`, whatever the status. `body` is text, or a list of bytes when it is not UTF-8. `retry_after_ms` and `headers` (`retry-after`, `x-rl-*`) only when the server sent them; cookies never. Asks: `url`, `headers` (`Accept`, `Authorization`), `timeout_ms` (1 to 10 seconds), `max_response_bytes` (at most 900,000). |
+| `media.import` | `{"ok":true,"accepted":true,"imported":true,"media_id"}`, or `"kept":true` when the picture he has stays; then nothing is downloaded. Asks: `game_id`, `role`, `url`, `idempotency_key`. |
+| `auth.request` (agreed, not built yet) | `{"ok":true,"handle":"..."}`, or `{"ok":false,"missing":true}` when a field of that provider is empty. Asks: `provider`, `"interactive":false`; `kind` is optional. Until the stores' own sign-in exists, `flow = "system_browser"` answers `not supported`. |
 
+- **Handles (agreed, not built yet):** a handle is a word that means something only for that plugin and in that job. `http.request` with it in `auth_handle` gets the stored values added by the app, after checking the host against their `hosts`; never after a redirect to another host. They are in no log, error, reply or stored job, and a reply that repeats one has it blanked. If a job fails after `"missing":true`, he reads the app's own sentence, which names the field and where to fill it in, and the job is not tried again.
+- **Web:** only GET over HTTPS, only to hosts in `network`. Up to 3 redirects; each new address is checked the same way, and `Authorization` is dropped when the host changes.
+- **Pictures:** the bytes decide what a file is, not its address nor its `mime`. PNG, JPEG and WebP up to 16 MB; MP4 and WebM for `trailer`, `microtrailer` and `video` up to 64 MB. A new picture is a new file, never written over the old one. Screenshots are added; every other role has one.
+- `media` rows have `id`, `role`, `storage`, `origin` and `mime`. The size in pixels is not known.
 - A refusal is a JSON-RPC error with a plain reason. A method that is not ready yet answers `not supported`.
 - One write is one transaction. The same `idempotency_key` again from the same job gets the first answer and changes nothing.
 - **What he wrote wins.** A field he edited by hand is never changed by a plugin, even when he left it empty. A plugin fills empty fields and updates the ones it filled itself. What came from Playnite or another plugin changes only through an action he pressed.
-- A game he removed is not added again by a sync.
+- A game he removed is not added again by a sync. When several imported copies have the title of a new one, nothing is added either; both are answered without a `game_id`.
+- **What a proposed game opens:** an `actions` entry of type `url` opens an address of a known store (`steam:`, `com.epicgames.launcher:` and the others the app itself can start). One of type `file` opens a program of his PC and needs the permission `launch.propose`.
+- Dates in seconds count from 1950 to 2100; any other is left out.
+- A write that arrives after he cancelled the job or turned the plugin off is refused and changes nothing.
 
 ### How long it lives
 At most two children at once; the second is only for what he asks himself. A job has 180 seconds, `ui.resolve` has 10, and a call has 10 million Lua steps, so longer work is a chain of jobs. While a game runs, everything but his own actions waits. A child is told `shutdown` when its work is done and is ended after one second. Cancelling, turning the plugin off or closing the app ends it at once; closing gives the job back to the queue.
@@ -66,3 +94,84 @@ At most two children at once; the second is only for what he asks himself. A job
 - Slots: `home.sections`, `sidebar.items`, `details.<section>`, `game.context_actions`, `game.badges`, `search.filters`, `settings.<plugin>`, `activity.entries`, `fullscreen.home`, `fullscreen.game`.
 - Components: `text`, `metadata-rows`, `badges`, `list`, `cards`, `gallery`, `progress`, `duration-summary`, `table`, `actions`.
 - **Hard ban:** No plugin-created windows, no modal dialogs, no HTML injection, no executable UI callbacks, and **no private APIs for first-party plugins**.
+
+## 5. The kit: `caddy`
+Before a Lua plugin's own source, the app loads one table, `caddy`, into its Lua. It is part of the app (`core/plugins/kit.blood`), so a plugin copies nothing and asks for nothing. It is there to save work and gives no extra power: everything in it goes through `host_call`, with the same permissions as a call the plugin writes itself. It cannot be changed; trying to is an error.
+
+This is a whole plugin. It asks a web page about a game when he presses a button and keeps the answer:
+
+```lua
+caddy.service('Ejemplo') -- the provider's name, for the sentences he reads
+
+local function look(request)
+    local game = caddy.game(request)
+    local address = 'https://api.example.org/players?title=' .. caddy.url_encode(game.name)
+    local body = caddy.fetch({ url = address }, { players = true }) or caddy.stop('Ejemplo no conoce este juego')
+    caddy.store('players', body.players)
+    return caddy.finish(game, 'Ejemplo: ' .. caddy.thousands(body.players) .. ' jugadores')
+end
+
+function action_invoke(raw) return caddy.answer(raw, look) end
+function ui_resolve(raw)
+    return caddy.show(raw, { ['game.context_actions'] = function() return caddy.button('example.look', 'Mirar cuánta gente juega') end })
+end
+```
+
+Its `plugin.toml` asks for `games.read`, `network`, `kv` and `jobs` and names `api.example.org` in `network`. A plugin defines only the functions it needs: `action_invoke`, `job_run`, `metadata_resolve`, `library_sync`, `ui_resolve`. Each takes one line of JSON and returns one.
+
+**When the app refuses.** `host_call` raises one word: `permission_denied`, `host_not_allowed`, `invalid_params`, `not_found`, `unsupported`, `too_large`, `bad_media`, `rate_limited`, `server_error`, `offline`, `busy`, `not_now`, `cancelled` or `failed`. The functions below either return `nil` and that word, or **end the request**: the work stops there and he reads a sentence in Spanish. Each one says which.
+
+**What it costs.** Loading the kit costs a call nothing. Reading a full page of 900 KB of `games.query` takes about two thirds of the steps of a call, so ask for the `fields` you need.
+
+### Requests and answers
+| Function | What it does |
+| --- | --- |
+| `caddy.service(name, seconds)` | Sets the name that the kit's sentences use and the seconds the provider wants between two requests. Once, at the top. Write next to it where that limit is published. |
+| `caddy.answer(raw, work)` | Reads the request, calls `work(request)` and returns what it answers as JSON. Whatever ends the request becomes `{"ok":false,"error":"..."}`, with the app's word in `detail` and `retry_after_s` when all it takes is to wait. |
+| `caddy.show(raw, slots)` | For `ui_resolve`. `slots` has one function for each slot; it takes the game and returns a component and its payload, or nothing. An error inside shows nothing. |
+| `caddy.button(id, label)` | A component and its payload: one button that calls `action_invoke` with that `action_id`. |
+| `caddy.stop(sentence, word)` | Ends the request with that sentence. Never returns. |
+| `caddy.explain(word, otherwise)` | The sentence for him about a refusal: what happened and what he can do. `otherwise` is used when the word is `failed` or missing. |
+| `caddy.finish(game, line)` | Counts the game, writes `line` in the activity list and returns the answer of a request that went well. |
+| `caddy.totals()` | A component and its payload with the date of the last request and how many games were asked about. For `settings.<plugin>`. |
+| `caddy.now()` | The time of the request in seconds since 1970. |
+
+### Talking to the app and the web
+| Function | What it does |
+| --- | --- |
+| `caddy.call(method, params)` | Any method of section 3. Returns the answer, or `nil` and the word. |
+| `caddy.write(method, params)` | The same for a write. It adds the `idempotency_key`, so the same write twice in a job happens once. Returns the answer when it says `ok`, else `nil` and the word. |
+| `caddy.load(key)` | What the plugin stored under `key`; `nil` when there is nothing, `nil` and the word when the app refuses. |
+| `caddy.store(key, value)` | Stores it; `nil` deletes it. A refusal ends the request. |
+| `caddy.remember(game, name, value)` | Stores something about a game, with the stores and the name it had. A refusal ends the request. |
+| `caddy.recall(game, name)` | What was remembered; `nil` when there is nothing or it was about another game that had the same number, `nil` and the word when the app refuses. |
+| `caddy.key(provider)` | The handle for the key he gave for that provider, for `auth_handle` below. Without a key the request ends and he is told where to put it. |
+| `caddy.fetch(request, keep)` | `http.request`, with 10 seconds and 900,000 bytes unless `request` says otherwise. With `keep`, a table such as `{ name = true }`, the reply is read as JSON and only members with those names are kept, at any depth: much cheaper on a large reply. Without it the body comes as text. A 404 is `nil`; no answer, another status or a reply that is not JSON ends the request. It keeps the pace given to `caddy.service`: the requests of one job go together and the next job waits for all of them. After a 429 nothing is asked until the time the server gave, or a minute. Either wait ends the request with `retry_after_s`. |
+
+### Games
+| Function | What it does |
+| --- | --- |
+| `caddy.game(request)` | The game of a request or of a queued job. Without one, the request ends. |
+| `caddy.find_game(id, fields)` | The game as it is now, or `nil` and the word. `fields` is optional. |
+| `caddy.store_id(game, plugin)` | Its number in the store of that library plugin, as text, or `nil`. |
+| `caddy.linked(game, pattern)` | What `pattern` captures in the game's links, or `nil` when none fits or two different ones do. |
+
+### Values and text
+| Function | What it does |
+| --- | --- |
+| `caddy.decode(text, keep)` | Reads JSON up to 32 levels deep. Returns the value, or `nil` and why it could not. A `null` member is left out; inside a list it is `caddy.null`. `keep` works as in `fetch`. |
+| `caddy.encode(value)` | Writes JSON on one line, with the names in order. A number that JSON cannot hold is an error. |
+| `caddy.list(items)` | Marks a table as a list, so that an empty one is written `[]` and not `{}`. |
+| `caddy.null` | Writes `null`. |
+| `caddy.url_encode(text)`, `caddy.utf8(code)`, `caddy.unaccent(text)` | Text for an address, the character with that number, and text with its Latin accents taken off. |
+| `caddy.thousands(n)`, `caddy.day(seconds)` | `1.234.567` and `28/12/2026`. |
+
+### Completing a game's data: `caddy.metadata`
+| Function | What it does |
+| --- | --- |
+| `title_key(name)` | A title without spaces, signs, accents or capitals, to compare two of them. |
+| `date(text)` | `2011-04-18`, `2011-04` or `2011` from the ways providers write a date, else `nil`. |
+| `on_pc(game)` | Whether the game can be one for PC. |
+| `choose(game, rows)` | The one row that is this game: the same title, or the same without the name of an edition (Standard, Deluxe, Digital Deluxe, Gold, Premium, Ultimate, Complete, Game of the Year). A number, a remaster or a remake is another game. Rows have `name` and, when known, `platforms` and `dates`. When none is, or it is not clear, the request ends. |
+| `check_title(game, name, searched)` | Ends the request when `name` is not the title of this game, by the same rule. The sentence blames the link, unless `searched` is true. A plugin asks this about the record it is going to write, not about the one that led to it. A copy that he owns in that store needs no title: its number is enough. |
+| `complete(game, facts)` | Proposes what a provider knows and returns the answer of the request: what was saved, what stayed as he had it and what could not be done. `facts` can have `description` (a text, or several: the first with something to read is used), `release_date`, `critic_score`, `community_score`, the lists `genres`, `developers`, `publishers`, `features`, `tags` and `series`, `links`, `more_features` (added to the ones it has) and `pictures` (`cover`, `background`, `logo`: addresses). Lists and pictures only fill a gap. |

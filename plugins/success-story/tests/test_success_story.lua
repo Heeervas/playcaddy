@@ -1,199 +1,98 @@
--- Concatenate after src/main.lua. The VM runner can select one case per call.
-local request = '{"game_id":7,"provider":"steam","store_game_id":"220"}'
-local action = '{"game_id":7,"action":"success-story.refresh"}'
-local steam = [[{"status_code":200,"body":{"playerstats":{"success":true,"achievements":[
-    {"apiname":"A","achieved":1,"unlocktime":100,"percent":3},
-    {"apiname":"B","achieved":1,"unlocktime":300,"percent":10},
-    {"apiname":"C","achieved":1,"unlocktime":200,"percent":10.1},
-    {"apiname":"D","achieved":0,"unlocktime":0}]}}}]]
-local http, rates, cache, writes, urls, deny, status, provider, queried
-function host_call(method, raw)
-    local p = decode(raw)
-    if method == deny then return '{"ok":false}' end
-    if method == 'auth.request' then
-        provider = p.provider
-        return '{"user_id":"123","error":null}'
-    end
-    if method == 'games.query' then
-        queried = true
-        return '{"games":[{"id":7,"sources":[{"plugin_id":"steam","store_game_id":"220"}]}]}'
-    end
-    if method == 'http.request' then
-        urls[#urls + 1] = p.url
-        if p.url:find('GlobalAchievement', 1, true) then return rates end
-        return http
-    end
-    if method == 'kv.set' then
-        writes[#writes + 1] = p
-        cache = p.value
-    end
-    if method == 'kv.get' then return encode({value = cache}) end
-    if method == 'jobs.progress' then status = p.status end
-    return '{"ok":true}'
-end
-local count, passed = 0, 0
-local function test(name, fn)
-    count = count + 1
-    if only_case and only_case ~= count then return end
-    http, rates, cache, writes, urls, deny, status, provider = steam, nil, nil, {}, {}, nil, nil, nil
-    queried = false
-    fn()
-    passed = passed + 1
-    print('ok - ' .. name)
-end
-local function view(slot, component)
-    return ui_resolve(encode({slot = slot, component = component, game_id = 7}))
+local ACTION = 'success-story.refresh'
+local API = 'https://api.steampowered.com/ISteamUserStats/'
+
+local function bought()
+    library({ id = 7, name = 'Moonlit Harbor 2', sources = json_array({ { game_id = 7, plugin_id = 'steam-library', store_game_id = '990001' } }) })
+    keys.steam = true
+    on(API .. 'GetSchemaForGame/v2/?l=spanish&appid=990001', '{"game":{"gameName":"x","availableGameStats":{"stats":[{"name":"s"}],"achievements":['
+        .. '{"name":"FIRST","defaultvalue":0,"displayName":"Primer puerto","hidden":0,"description":"Llega","icon":"https://i.test/a.jpg","icongray":"https://i.test/b.jpg"},'
+        .. '{"name":"LAST","displayName":"Última luna","hidden":1,"icon":"https://i.test/c.jpg","icongray":"https://i.test/d.jpg"}]}}}')
+    on(API .. 'GetPlayerAchievements/v1/?appid=990001', '{"playerstats":{"steamID":"1","success":true,"achievements":['
+        .. '{"apiname":"FIRST","achieved":1,"unlocktime":1617883384},{"apiname":"LAST","achieved":0,"unlocktime":0}]}}')
+    on(API .. 'GetGlobalAchievementPercentagesForApp/v2/?gameid=990001',
+        '{"achievementpercentages":{"achievements":[{"name":"FIRST","percent":"54.5"},{"name":"LAST","percent":2.1}]}}')
 end
 
-test('protocol lifecycle and static declarations are offline', function()
-    local sync = decode(library_sync('{}'))
-    assert(decode(initialize('{}')).protocol == 1 and sync.ok and sync.skipped and decode(shutdown('{}')).ok)
-    assert(decode(view('game.context_actions')).payload.actions[1].id == 'success-story.refresh')
-    assert(decode(view('settings.success-story')).component == 'metadata-rows')
-    assert(not decode(action_invoke(request)).ok and #urls == 0)
+test('writes the achievements into the game, under the name the others have', function()
+    bought()
+    same(press(ACTION).message, 'Steam: 1 de 2 logros conseguidos')
+    same(asked[1].auth_handle, 'handle-steam')
+    same(written.achievements.provider, 'successstory')
+    same(written.achievements.achievements, json_array({
+        { key = 'FIRST', name = 'Primer puerto', description = 'Llega', unlocked_icon = 'https://i.test/a.jpg', locked_icon = 'https://i.test/b.jpg',
+            unlocked = true, unlocked_at = '2021-04-08T12:03:04Z', hidden = false, rarity_percent = 54.5 },
+        { key = 'LAST', name = 'Última luna', unlocked_icon = 'https://i.test/c.jpg', locked_icon = 'https://i.test/d.jpg',
+            unlocked = false, hidden = true, rarity_percent = 2.1 },
+    }))
+    same(view('game.badges').payload.badges, json_array({ { label = '1 de 2 logros' } }))
+    same(view('details.success-story').payload, { label = 'Logros a 1/1/2026', current = 1, total = 2, unit = 'logros' })
+    same(view('fullscreen.game').payload.cards, json_array({ { title = 'Logros', subtitle = '1 de 2', badge = '50 %' } }))
 end)
 
-test('Steam progress, exact rarity boundaries, recent and rarest unlocks', function()
-    assert(decode(metadata_resolve(request)).cached and provider == 'steam')
-    assert(urls[1] == 'https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/?appid=220&steamid=123&l=english')
-    assert(cache.unlocked == 3 and cache.total == 4 and cache.percentage == 75 and not cache.platinum)
-    assert(cache.tiers.common == 1 and cache.tiers.rare == 1 and cache.tiers['ultra-rare'] == 1)
-    assert(cache.recent[1].title == 'B' and cache.recent[1].unlocked_at == 300 and cache.rarest[1].title == 'A')
+test('a private profile changes nothing', function()
+    bought()
+    table.remove(web, 2)
+    on(API .. 'GetPlayerAchievements/', '{"playerstats":{"error":"Profile is not public","success":false}}')
+    fails(press(ACTION), 'Steam no enseña tus logros de este juego; mira si tu perfil es público')
+    same(written.achievements, nil)
 end)
 
-test('Steam global percentages join by API name, not position', function()
-    http = [[{"status_code":200,"body":"{\"playerstats\":{\"achievements\":[{\"apiname\":\"A\",\"achieved\":1,\"percent\":\"\"},{\"apiname\":\"B\",\"achieved\":1,\"percent\":null}]}}"}]]
-    rates = [[{"status_code":200,"body":{"achievementpercentages":{"achievements":[{"name":"B","percent":95},{"name":"A","percent":1.5}]}}}]]
-    assert(decode(job_run(request)).ok and #urls == 2)
-    assert(cache.rarest[1].title == 'A' and cache.rarest[1].tier == 'ultra-rare' and cache.rarest[1].rarity_bp == 150)
-    assert(cache.rarest[2].title == 'B' and cache.rarest[2].rarity_bp == 9500)
+test('a game without achievements, and one of another store', function()
+    bought()
+    web = {}
+    on(API .. 'GetSchemaForGame/', '{"game":{}}')
+    fails(press(ACTION), 'este juego no tiene logros en Steam')
+    row.sources[1].plugin_id = 'gog-library'
+    fails(press(ACTION), 'este juego no es de tu biblioteca de Steam')
+    same(view('game.context_actions'), nil)
 end)
 
-test('GOG timestamps and null locked dates', function()
-    http = [[{"status_code":200,"body":{"items":[{"name":"First","date_unlocked":"2025-01-01T10:20:30Z"},{"name":"Second","date_unlocked":null}]}}]]
-    assert(decode(job_run('{"game_id":7,"provider":"gog","client_id":"99"}')).ok)
-    assert(urls[1] == 'https://gameplay.gog.com/clients/99/users/123/achievements' and provider == 'gog')
-    assert(cache.recent[1].unlocked_at == '2025-01-01T10:20:30Z' and cache.unlocked == 1 and cache.total == 2)
+test('what he sees', function()
+    bought()
+    same(view('game.context_actions').payload.actions[1].label, 'Actualizar los logros de Steam')
+    same(view('game.badges'), nil)
+    same(view('settings.success-story').payload.rows[1].value, 'Todavía ninguna')
 end)
 
-test('Epic completion and fullscreen card', function()
-    http = [[{"status_code":200,"body":{"achievements":[{"achievementId":"Winner","progress":100,"unlockTime":25}]}}]]
-    assert(decode(job_run('{"game":{"id":7,"provider":"epic","deployment_id":"test-1"}}')).ok)
-    assert(provider == 'epic' and urls[1] == 'https://api.epicgames.dev/achievements/v1/test-1/users/123/achievements')
-    assert(cache.platinum and cache.percentage == 100 and decode(view('game.badges')).payload.badges[1].label == '100%')
-    local card = decode(view('fullscreen.game')).payload.cards[1]
-    assert(card.subtitle == '1/1 unlocked' and card.badge == '100%')
+local function answers(list)
+    bought()
+    table.remove(web, 2)
+    on(API .. 'GetPlayerAchievements/', '{"playerstats":{"success":true,"achievements":[' .. list .. ']}}')
+end
+
+test('what Steam leaves out is never locked again', function()
+    answers('')
+    same(press(ACTION).ok, false)
+    same(written.achievements, nil)
+    answers('{"apiname":"FIRST","achieved":1,"unlocktime":1617883384}')
+    same(press(ACTION).ok, true)
+    same(#written.achievements.achievements, 1, 'only the one in the answer')
+    same(said_line, 'Steam solo ha contestado con 1 de 2 logros; los demás se quedan como estaban')
+    same(view('game.badges'), nil, 'a part is not a count')
+    answers('{"apiname":"FIRST","achieved":1,"unlocktime":1617883384},{"apiname":"LAST","achieved":0},{"apiname":"LAST","achieved":1}')
+    same(press(ACTION).ok, true)
+    same(#written.achievements.achievements, 1, 'two answers about one say nothing')
 end)
 
-test('RetroAchievements keyed results and computed global rarity', function()
-    http = [[{"status_code":200,"body":{"NumDistinctPlayersCasual":100,"Achievements":{"2":{"Title":"Two","NumAwarded":2,"DateEarned":"2025-01-03 12:00:00"},"3":{"Title":"Three","DateEarned":"","DateEarnedHardcore":"2025-01-04 12:00:00"}}}}]]
-    assert(decode(job_run('{"game_id":7,"provider":"retroachievements","ra_game_id":3}')).ok)
-    assert(urls[1] == 'https://retroachievements.org/API/API_GetGameInfoAndUserProgress.php?g=3&u=123')
-    assert(cache.unlocked == 2 and cache.total == 2 and cache.rarest[1].tier == 'ultra-rare')
-    assert(cache.recent[1].unlocked_at == '2025-01-04 12:00:00')
-end)
-
-test('refresh lookup, cache-only progress and renderer list', function()
-    assert(decode(action_invoke(action)).ok)
-    local bar = decode(view('game.section'))
-    assert(bar.slot == 'details.success-story' and bar.payload.current == 3 and bar.payload.total == 4)
-    local list = decode(view('details.success-story', 'list'))
-    assert(list.component == 'list' and list.payload.items[1].title == 'B' and list.payload.items[4].title == 'A')
-    assert(decode(view('game.badges')).payload.badges[1].label == '3/4' and #urls == 1)
-    assert(ui_resolve('{"slot":"game.badges","game_id":9}') == 'null')
-end)
-
-test('empty achievements invalidate old progress and never award platinum', function()
-    assert(view('game.section') == 'null')
-    job_run(request)
-    http = '{"status_code":200,"body":{"playerstats":{"achievements":[]}}}'
-    assert(decode(job_run(request)).ok and not cache.platinum)
-    assert(view('game.section') == 'null' and view('game.badges') == 'null' and view('fullscreen.game') == 'null')
-end)
-
-test('identical writes replay but a changed timestamp changes identity', function()
-    metadata_resolve(request)
-    action_invoke(action)
-    assert(#writes[1].idempotency_key <= 64)
-    assert(writes[1].idempotency_key == writes[2].idempotency_key)
-    http = steam:gsub('300', '301')
-    job_run(request)
-    assert(writes[3].idempotency_key ~= writes[2].idempotency_key)
-end)
-
-test('unsupported source, unsafe ID and mismatched local game never reach HTTP', function()
-    assert(decode(job_run('{"game_id":7,"provider":"foreign","store_game_id":"1"}')).skipped)
-    assert(decode(job_run('{"game_id":7,"provider":"epic","store_game_id":"../test"}')).skipped)
-    for field, store in pairs({client_id = 'gog', deployment_id = 'epic', ra_game_id = 'retroachievements', appid = 'steam'}) do
-        assert(decode(job_run(encode({game_id = 7, provider = store, [field] = '../bad'}))).skipped)
+test('a date or a rarity that cannot be is left out', function()
+    for _, moment in ipairs({ '0', '1', '1617883384000', '"x"' }) do
+        answers('{"apiname":"FIRST","achieved":1,"unlocktime":' .. moment .. '},{"apiname":"LAST","achieved":0,"unlocktime":0}')
+        table.remove(web, 2)
+        on(API .. 'GetGlobal', '{"achievementpercentages":{"achievements":[{"name":"FIRST","percent":"154.5"}]}}')
+        same(press(ACTION).ok, true)
+        local first = written.achievements.achievements[1]
+        same(first.unlocked, true)
+        same(first.unlocked_at, nil, moment)
     end
-    assert(not queried and not provider and #urls == 0)
-    assert(not decode(job_run('{"game_id":7,"game":{"id":9}}')).ok)
+    same(written.achievements.achievements[1].rarity_percent, nil)
 end)
 
-test('auth and cache denials do not manufacture success', function()
-    deny = 'auth.request'
-    assert(decode(job_run(request)).error == 'auth_required' and #urls == 0)
-    deny = 'kv.set'
-    assert(decode(job_run(request)).error == 'cache_failed' and not cache)
+test('what it remembers of a game that he deleted is not shown on another', function()
+    bought()
+    press(ACTION)
+    another_game()
+    same(view('game.badges'), nil)
 end)
 
-test('partial and over-budget collections cannot award false platinum', function()
-    http = '{"status_code":200,"body":{"total_count":2,"items":[{"name":"One","unlocked":true}]}}'
-    assert(decode(job_run('{"game_id":7,"provider":"gog","client_id":"99"}')).error == 'invalid_response')
-    http = '{"status_code":200,"body":{"playerstats":{"achievements":['
-        .. string.rep('{"achieved":0,"name":"Locked"},', 400) .. '{"achieved":1,"name":"Final"}]}}}'
-    assert(decode(job_run(request)).error == 'response_too_large' and not cache)
-end)
-
-test('429, 5xx and malformed achievements fail without writes', function()
-    for _, case in ipairs({{'{"status_code":429}', 'rate_limited'}, {'{"status":502}', 'http_error'},
-        {'{"status":200,"body":{"playerstats":{"success":false}}}', 'invalid_response'},
-        {encode({status = 200, body = '{"playerstats":{"achievements":[{"apiname":"A","achieved":1,"unlocktime":02}]}}'}), 'invalid_response'},
-        {'{"status":200,"body":{"playerstats":{"achievements":[null]}}}', 'invalid_response'}}) do
-        http = case[1]
-        local result = decode(job_run(request))
-        assert(not result.ok and result.error == case[2] and status == case[2])
-    end
-    assert(#urls == 5 and #writes == 0)
-end)
-
-test('destination plugin ID does not mask an explicit Steam ID', function()
-    assert(decode(job_run('{"game_id":7,"plugin_id":"success-story","steam_appid":220}')).cached)
-    assert(not queried and cache.store_game_id == '220')
-end)
-
-test('provider aliases select the matching library source', function()
-    for _, alias in ipairs({'Steam', 'steam-library'}) do
-        assert(decode(job_run(encode({game_id = 7, provider = alias}))).cached)
-    end
-    assert(#urls == 2 and cache.provider == 'steam')
-end)
-
-test('highlight titles cannot trip the slot script guard', function()
-    http = [[{"status_code":200,"body":{"items":[{"name":"First JaVaScRiPt:VBSCRIPT: data:Text/HTML \"Win\"","date_unlocked":12}]}}]]
-    assert(decode(job_run('{"game_id":7,"provider":"gog","client_id":"99"}')).cached)
-    assert(cache.recent[1].title == 'First "Win"')
-    assert(decode(view('game.section', 'list')).payload.items[1].title == 'First "Win"')
-end)
-
-test('empty broker vector is an invalid body, not a transport failure', function()
-    http = '{"status_code":200,"body":[]}'
-    assert(decode(job_run(request)).error == 'invalid_response' and not cache)
-end)
-
-test('150 Steam achievements and global rates fit one refresh', function()
-    local rows, percentages = {}, {}
-    for i = 1, 150 do
-        rows[i] = string.format('{"apiname":"ACH_WIN_%d","achieved":1,"unlocktime":%d,'
-            .. '"name":"Win %d","description":"Complete the game"}', i, 1700000000 + i, i)
-        percentages[i] = string.format('{"name":"ACH_WIN_%d","percent":12.5}', i)
-    end
-    http = '{"status_code":200,"body":{"playerstats":{"success":true,"achievements":[' .. table.concat(rows, ',') .. ']}}}'
-    rates = '{"status_code":200,"body":{"achievementpercentages":{"achievements":[' .. table.concat(percentages, ',') .. ']}}}'
-    assert(decode(job_run(request)).cached and cache.total == 150 and cache.tiers.common == 150)
-    assert(cache.recent[1].title == 'Win 150' and cache.rarest[1].rarity_bp == 1250)
-end)
-
-print('success-story: ' .. passed .. ' passed')
-return tostring(passed)
+test_key(ACTION, bought, 'Steam')
+finish_tests()

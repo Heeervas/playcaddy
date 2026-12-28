@@ -1,0 +1,76 @@
+namespace playcaddy.gui
+
+/// Requests of plugins, done by two threads because at most two plugins run. Nobody waits for them:
+/// what a plugin no longer needs is dropped when it arrives.
+priv struct WebDesk { next: u64 = 1, wanted: Vec<u64> = [], done: Vec<(u64, playcaddy.app.WebReply)> = [] }
+
+priv struct WebJob { ticket: u64, request: playcaddy.app.WebRequest }
+
+priv layer WebDoor(jobs: view std.sync.Channel<WebJob>, desk: view Shared<Mutex<WebDesk>>): playcaddy.app.PluginWeb {
+    fn ask(request: playcaddy.app.WebRequest) -> u64 {
+        let ticket = desk.with_mutex { d =>
+            d.next += 1
+            d.wanted.push(d.next)
+            d.next
+        }
+        if jobs.try_send(WebJob { ticket, request: request.clone() }) is .Err(_) { desk.with_mutex { d => d.done.push((ticket, .NoAnswer)) } }
+        ticket
+    }
+    fn answer(ticket: u64) -> Option<playcaddy.app.WebReply> {
+        desk.with_mutex { d =>
+            let .Some(i) = d.done.find_index({ r => r.0 == ticket }) else { return .None }
+            d.wanted.retain { t => t != ticket }
+            let taken = try d.done.remove(i)
+            if taken is .Ok(found) { .Some(found.1.clone()) } else { .None }
+        }
+    }
+    fn forget(ticket: u64) {
+        desk.with_mutex { d =>
+            d.wanted.retain { t => t != ticket }
+            d.done.retain { r => r.0 != ticket }
+        }
+    }
+}
+
+/// The background service with the web at hand. The layer is made here, in the thread that uses it.
+priv fn serve_with_web(work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, jobs: std.sync.Channel<WebJob>, desk: Shared<Mutex<WebDesk>>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren } {
+    provide { WebDoor(jobs, desk) } { serve_windows(work, updates) }
+}
+
+priv fn serve_web(jobs: std.sync.Channel<WebJob>, desk: Shared<Mutex<WebDesk>>) needs { playcaddy.winshim.PlatformHost } {
+    while (try jobs.recv()).ok() is .Some(job) {
+        if !desk.with_mutex({ d => d.wanted.contains(job.ticket) }) { continue }
+        let reply = fetch(job.request)
+        desk.with_mutex { d => if d.wanted.contains(job.ticket) { d.done.push((job.ticket, reply.clone())) } }
+    }
+}
+
+priv fn fetch(r: playcaddy.app.WebRequest) -> playcaddy.app.WebReply needs { playcaddy.winshim.PlatformHost } {
+    let headers: Vec<playcaddy.winshim.HttpHeader> = []
+    if !r.accept.is_empty() { headers.push(playcaddy.winshim.HttpHeader { name: "Accept", value: std.Redacted.new(r.accept.clone()) }) }
+    if r.authorization is .Some(secret) { headers.push(playcaddy.winshim.HttpHeader { name: "Authorization", value: secret.clone() }) }
+    let asked = try playcaddy.winshim.https_request(playcaddy.winshim.HttpRequest { url: r.url.clone(), headers, timeout_ms: r.timeout_ms, max_response_bytes: r.max_bytes })
+    match asked {
+        .Ok(response) => .Answer { status: response.status_code, headers: told_headers(response), body: response.body.clone() },
+        .Err(.Contract(.ResponseTooLarge)) => .TooLarge,
+        .Err(.Host(e)) if e.status == .TooLarge => .TooLarge,
+        .Err(_) => .NoAnswer,
+    }
+}
+
+/// Never cookies nor anything else that says who he is.
+priv fn told_headers(response: playcaddy.winshim.HttpResponse) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for name in ["location", "retry-after", "x-rl-daily-remaining", "x-rl-daily-reset", "x-rl-hourly-remaining", "x-rl-hourly-reset"] {
+        if response.header(name) is .Some(value) { out.push((name.clone(), value.clone())) }
+    }
+    out
+}
+
+/// Where there is no web.
+priv layer NoWeb: playcaddy.app.PluginWeb {
+    fn ask(_request: playcaddy.app.WebRequest) -> u64 { 0 }
+    fn answer(_ticket: u64) -> Option<playcaddy.app.WebReply> { .Some(.NoAnswer) }
+    fn forget(_ticket: u64) {}
+}

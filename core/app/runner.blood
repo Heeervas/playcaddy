@@ -40,11 +40,16 @@ priv struct PluginRun {
     /// The last call it was refused, to explain a failure.
     refused: str = "",
     errors: str = "",
+    /// The web address whose answer the child is waiting for.
+    web: Option<WebWait> = .None,
     /// What it has shown so far, when that is its work.
     parts: Vec<ViewPart> = [],
     /// Its work is over; only the child's own end is left.
     ended: bool = false,
 }
+
+/// What plugins changed that somebody may be looking at.
+pub struct PluginChange { pub pictures: Vec<(i64, str, str)> }
 
 pub struct PluginRunner {
     priv runs: Vec<PluginRun> = [],
@@ -54,8 +59,9 @@ pub struct PluginRunner {
     /// A plugin changed the library since the rows were last read.
     priv stale: bool = false,
     priv next_reload: u64 = 0,
-    /// What he looks at may show something a plugin has changed since.
-    priv changed: bool = false,
+    /// Pictures put in place since `take_change`: the game, the role and the file.
+    priv pictures: Vec<(i64, str, str)> = [],
+    priv change: Option<PluginChange> = .None,
 }
 
 pub fn PluginRunner.new() -> PluginRunner { PluginRunner {} }
@@ -63,8 +69,8 @@ pub fn PluginRunner.new() -> PluginRunner { PluginRunner {} }
 /// Whether a child is alive and its messages should not wait.
 pub fn PluginRunner.busy(r: PluginRunner) -> bool { !r.runs.is_empty() || !r.asks.is_empty() }
 
-/// True once after a plugin has changed the library and `app.games` has the new rows.
-pub fn PluginRunner.take_change(mut r: PluginRunner) -> bool { std.mem.replace(mut r.changed, false) }
+/// Given once after plugins have changed the library, when `app.games` has the new rows.
+pub fn PluginRunner.take_change(mut r: PluginRunner) -> Option<PluginChange> { std.mem.take(mut r.change) }
 
 /// Asks a plugin what it shows. The answer comes later in `take_views`, also when the plugin fails.
 pub fn PluginRunner.ask(mut r: PluginRunner, ask: ViewAsk) {
@@ -78,7 +84,7 @@ pub fn PluginRunner.take_views(mut r: PluginRunner) -> Vec<PluginView> { std.mem
 
 /// One step for every child, and the next work if there is room for it.
 pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren, PluginWeb } fails { AppError } {
     let now = std.sys.Clock.now()
     let problem: Option<AppError> = .None
     let runs = std.mem.take(mut runner.runs)
@@ -89,13 +95,13 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
             problem = .Some(e)
             true
         } }
-        if alive { runner.runs.push(move next) } else { PluginChildren.close(next.child) }
+        if alive { runner.runs.push(move next) } else { end_child(next) }
     }
     if problem is .Some(e) { fail e }
     if runner.stale && now >= runner.next_reload && runner.runs.find_index({ r => !r.ended && r.purpose is .Job(_) }).is_none() {
         runner.stale = false
         runner.next_reload = now + RELOAD_EVERY
-        runner.changed = true
+        runner.change = .Some(PluginChange { pictures: std.mem.take(mut runner.pictures) })
         reload_library(mut app)
     }
     while runner.runs.len() < MAX_CHILDREN && !runner.asks.is_empty() {
@@ -111,10 +117,15 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
     }
 }
 
+priv fn end_child(run: PluginRun) needs { PluginChildren, PluginWeb } {
+    PluginChildren.close(run.child)
+    if run.web is .Some(wait) { PluginWeb.forget(wait.ticket) }
+}
+
 /// Ends every child now and gives its job back to the queue.
-pub fn AppRuntime.stop_plugins(mut app: AppRuntime, mut runner: PluginRunner) needs { std.sys.Fs, std.sys.Clock, PluginChildren } {
+pub fn AppRuntime.stop_plugins(mut app: AppRuntime, mut runner: PluginRunner) needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginWeb } {
     if runner.runs.is_empty() { return }
-    for run in runner.runs { PluginChildren.close(run.child) }
+    for run in runner.runs { end_child(run) }
     let _ = try {
         let db = raw_connection(app.root)?
         defer bsqlite.Database.close(move db)
@@ -129,7 +140,7 @@ pub fn AppRuntime.stop_plugins(mut app: AppRuntime, mut runner: PluginRunner) ne
 
 /// One child is always left for what he asks himself.
 priv fn claim_job(mut app: AppRuntime, mut runner: PluginRunner, now: u64) needs { std.sys.Fs, std.sys.Clock, PluginChildren } fails { AppError } {
-    if app.drawer.header().queued == 0 { return }
+    if app.waiting == 0 { return }
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
     let wall = std.time.wall_ns()
@@ -146,28 +157,38 @@ priv fn claim_job(mut app: AppRuntime, mut runner: PluginRunner, now: u64) needs
 priv enum StartResult { Started(PluginRun), Impossible(str) }
 
 priv fn start_job(app: AppRuntime, claim: playcaddy.jobs.Claim, now: u64) -> StartResult needs { std.sys.Fs, std.sys.Clock, PluginChildren } {
-    let .Ok(work) = (try work_for(app, claim.job)) else { return .Impossible("El juego ya no está en la biblioteca") }
-    start_child(app, claim.plugin_id, .Job(claim.job.clone()), [work], now + JOB_TIME)
+    let manifest = match installed(app, claim.plugin_id) { .Ready(m) => m.clone(), .Not(reason) => return .Impossible(reason) }
+    let .Ok(work) = (try work_for(app, manifest, claim.job)) else { return .Impossible("El juego ya no está en la biblioteca") }
+    start_child(manifest, app.plugins_dir, .Job(claim.job.clone()), [work], now + JOB_TIME)
 }
 
 priv fn start_view(app: AppRuntime, ask: ViewAsk, now: u64) -> StartResult needs { std.sys.Fs, std.sys.Clock, PluginChildren } {
-    let .Ok(about) = (try subject(app, ask.game_id)) else { return .Impossible("") }
+    let manifest = match installed(app, ask.plugin) { .Ready(m) => m.clone(), .Not(reason) => return .Impossible(reason) }
+    let .Ok(about) = (try subject(app, manifest, ask.game_id)) else { return .Impossible("") }
     let works = [playcaddy.plugins.PluginWork { method: "ui.resolve", params: "{\"slot\":${std.json.encode(slot)},\"now_s\":${std.time.wall_ns() / 1_000_000_000}$about}" } for slot in ask.slots]
-    start_child(app, ask.plugin, .View(ask.clone()), works, now + VIEW_TIME)
+    start_child(manifest, app.plugins_dir, .View(ask.clone()), works, now + VIEW_TIME)
 }
 
-priv fn start_child(app: AppRuntime, plugin: str, move purpose: Purpose, works: Vec<playcaddy.plugins.PluginWork>, deadline: u64) -> StartResult
-    needs { std.sys.Fs, std.sys.Clock, PluginChildren } {
+priv enum Installed { Ready(playcaddy.model.PluginManifest), Not(str) }
+
+/// The plugin as it is on the disk now, if it may run.
+priv fn installed(app: AppRuntime, plugin: str) -> Installed needs { std.sys.Fs, std.sys.Clock } {
     let gone = "El complemento ya no está"
-    if !valid_id(plugin, true) { return .Impossible(gone) }
+    if !valid_id(plugin, true) { return .Not(gone) }
     let dir = std.path.join(app.plugins_dir, plugin)
-    let .Ok(manifest) = (try manifest_at(dir)) else { return .Impossible(gone) }
-    if manifest.id != plugin { return .Impossible(gone) }
-    if !(plugin_allowed(app, manifest) ?? false) { return .Impossible("${manifest.name} está apagado") }
-    if !installed_entry(dir, manifest) { return .Impossible("Necesita un programa que no está instalado") }
+    let .Ok(manifest) = (try manifest_at(dir)) else { return .Not(gone) }
+    if manifest.id != plugin { return .Not(gone) }
+    if !(plugin_allowed(app, manifest) ?? false) { return .Not("${manifest.name} está apagado") }
+    if !installed_entry(dir, manifest) { return .Not("Necesita un programa que no está instalado") }
+    .Ready(manifest)
+}
+
+priv fn start_child(manifest: playcaddy.model.PluginManifest, plugins_dir: str, move purpose: Purpose, works: Vec<playcaddy.plugins.PluginWork>, deadline: u64) -> StartResult
+    needs { std.sys.Clock, PluginChildren } {
+    let dir = std.path.join(plugins_dir, manifest.id)
     let .Ok(child) = (try PluginChildren.start(manifest, dir)) else { return .Impossible("Windows no dejó arrancar ${manifest.name}") }
     let talk = playcaddy.plugins.Conversation.open(manifest, works)
-    .Started(PluginRun { purpose, manifest, child, talk, deadline, seen: std.sys.Clock.now() })
+    .Started(PluginRun { purpose, manifest: manifest.clone(), child, talk, deadline, seen: std.sys.Clock.now() })
 }
 
 priv fn installed_entry(dir: str, manifest: playcaddy.model.PluginManifest) -> bool needs { std.sys.Fs } {
@@ -175,17 +196,17 @@ priv fn installed_entry(dir: str, manifest: playcaddy.model.PluginManifest) -> b
     stat.kind == .File
 }
 
-/// The game a request is about, as more members of its parameters.
-priv fn subject(app: AppRuntime, game_id: i64) -> str needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+/// The game a request is about, as more members of its parameters. Its row is for those who may read the library.
+priv fn subject(app: AppRuntime, manifest: playcaddy.model.PluginManifest, game_id: i64) -> str needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if game_id <= 0 { return "" }
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
     let game = playcaddy.db.plugin_game(mut db, game_id) catch { _ => fail AppError.InvalidAction }
-    ",\"game_id\":$game_id,\"game\":$game"
+    if manifest.capabilities.contains("games.read") { ",\"game_id\":$game_id,\"game\":$game" } else { ",\"game_id\":$game_id" }
 }
 
 /// What the child is asked to do. Every request carries the job, the time, and the game it is about.
-priv fn work_for(app: AppRuntime, job: playcaddy.model.JobRecord) -> playcaddy.plugins.PluginWork needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+priv fn work_for(app: AppRuntime, manifest: playcaddy.model.PluginManifest, job: playcaddy.model.JobRecord) -> playcaddy.plugins.PluginWork needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let wall = std.time.wall_ns() / 1_000_000_000
     let params = "{\"job_id\":${job.id},\"request_id\":\"job-${job.id}\",\"now_s\":$wall,\"kind\":${std.json.encode(job.kind)}"
     let body = std.json.Cursor.new(job.payload_json)
@@ -193,7 +214,7 @@ priv fn work_for(app: AppRuntime, job: playcaddy.model.JobRecord) -> playcaddy.p
     let own = job.kind is "action.invoke" | "library.sync" | "metadata.resolve"
     let taken: Vec<str> = ["job_id", "request_id", "now_s", "kind", "payload"]
     if own {
-        params.push(subject(app, body.i64_or("game_id", 0) ?? 0)?)
+        params.push(subject(app, manifest, body.i64_or("game_id", 0) ?? 0)?)
         taken.push("game_id")
         taken.push("game")
     }
@@ -214,7 +235,7 @@ priv fn work_for(app: AppRuntime, job: playcaddy.model.JobRecord) -> playcaddy.p
 
 /// Moves the bytes that are ready and answers what the child asked. False once it can be closed.
 priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, now: u64) -> bool
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PluginChildren, PluginWeb } fails { AppError } {
     if run.paused { run.deadline += now - run.seen }
     run.seen = now
     if run.ended {
@@ -228,6 +249,7 @@ priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: Plu
     // A child whose calls are not answered does nothing: that is the pause.
     if run.paused { return true }
     if now >= run.deadline { return fail_run(mut app, mut run, mut runner, "Tardó demasiado")? }
+    take_web(app, mut run, mut runner)?
     // Read first whether it has ended, so that its last words are never lost.
     let ended = PluginChildren.ended(run.child)
     read_errors(mut run)
@@ -286,15 +308,26 @@ priv fn read_errors(mut run: PluginRun) needs { PluginChildren } {
 }
 
 priv fn take_call(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, id: jsonrpc.Id, method: str, params: str)
-    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, PluginWeb } fails { AppError } {
     let .Job(job) = run.purpose else {
         // To show something is only to look.
         if !(method is "games.query" | "sessions.query" | "kv.get") { return run.talk.refuse(id, "only reads are answered while the plugin is asked what it shows") }
         let viewer = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone() }
-        return match answer_call(app, viewer, method, params)? { .Reply(result) => run.talk.reply(id, result), .Refuse(reason) => run.talk.refuse(id, reason) }
+        return match answer_call(app, run.manifest, viewer, method, params)? { .Reply(result) => run.talk.reply(id, result), .Refuse(reason) => run.talk.refuse(id, reason) }
     }
-    let writer = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone(), job: job.id, interactive: job.priority == .Interactive }
-    let answer = if method is "jobs.enqueue" | "jobs.progress" { answer_job(app, writer, job, method, params)? } else { answer_call(app, writer, method, params)? }
+    let writer = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone(), job: job.id, attempt: job.attempts, interactive: job.priority == .Interactive }
+    if method is "http.request" | "media.import" {
+        let now: Option<HostAnswer> = .None
+        if method == "media.import" { now = import_media(app, mut run, writer, id, params)? }
+        else if begin_web(mut run, id, params, .Text) is .Some(reason) { now = .Some(.Refuse(reason)) }
+        match now {
+            .Some(.Reply(result)) => run.talk.reply(id, result),
+            .Some(.Refuse(reason)) => run.talk.refuse(id, reason),
+            .None => (),
+        }
+        return
+    }
+    let answer = if method is "jobs.enqueue" | "jobs.progress" { answer_job(app, run.manifest, writer, job, method, params)? } else { answer_call(app, run.manifest, writer, method, params)? }
     match answer {
         .Reply(result) => {
             if method is "games.propose" | "hltb.upsert" | "duplicates.propose" | "achievements.upsert" | "collections.update" { runner.stale = true }

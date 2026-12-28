@@ -5,7 +5,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 blood=${BLOOD:-$HOME/.local/blood/blood}
 stores=${XDG_CACHE_HOME:-$HOME/.cache}/playcaddy-test-stores/$(pwd | sha1sum | cut -c1-10)
-skip=(--skip-tag db_native --skip-tag gui_native --skip-tag plugin_native)
+skip=(--skip-tag db_native --skip-tag gui_native --skip-tag plugin_native --skip-tag lua_native)
 groups=(
   "playcaddy.gui playcaddy.renderer playcaddy.components playcaddy.navigation"
   "playcaddy.fullscreen playcaddy.settings playcaddy.theme_editor"
@@ -59,9 +59,16 @@ in_place() {
     sleep $((1 + RANDOM % 3))
   done
 }
+# The plugins' own Lua tests, in the Lua of the app with its kit and its limits:   scripts/test.sh --plugins
+if [[ "${1:-}" == --plugins ]]; then
+  export BLOOD_CC=${BLOOD_CC:-/usr/lib64/rocm/llvm/bin/clang}
+  exec 8> "$stores/plugins.lock" && flock 8 || exit 1
+  in_place "$blood" --db "$stores/plugins" test playcaddy.plugins --frozen --engine native --tag lua_native --timeout 280 8>&-
+  exit
+fi
 if [[ "${1:-}" == -k || "${1:-}" == --native ]]; then
   exec 8> "$stores/${1#-}.lock" && flock 8 || exit 1
-  if [[ "$1" == -k ]]; then in_place "$blood" --db "$stores/one" test --frozen --engine vm -k "${2:?words of the test}" 8>&-; exit; fi
+  if [[ "$1" == -k ]]; then in_place "$blood" --db "$stores/one" test --frozen --engine vm --skip-tag lua_native -k "${2:?words of the test}" 8>&-; exit; fi
   export BLOOD_CC=${BLOOD_CC:-/usr/lib64/rocm/llvm/bin/clang}
   in_place "$blood" --db "$stores/native" test playcaddy.app playcaddy.db --frozen --engine native --tag db_native 8>&- \
     && in_place "$blood" --db "$stores/native" test playcaddy.gui --frozen --engine native --tag gui_native 8>&-

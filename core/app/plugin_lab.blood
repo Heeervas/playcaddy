@@ -3,6 +3,7 @@
 ///   LAB_ROOT     a profile folder with a playcaddy.sqlite that may be written
 ///   LAB_PLUGINS  the plugins folder
 ///   LAB_CHILD    this program built for Linux, which serves `--plugin-host`
+///   LAB_WEB      a file of recorded answers: start of an address, a tab, the status, a tab, a file. Nothing here uses the network.
 ///   LAB_ASKS     a file of lines: plugin, a tab, "action.invoke", "library.sync", a job kind or "view", a tab, JSON
 namespace playcaddy.plugin_lab
 
@@ -74,6 +75,46 @@ priv layer LabChildren(lab: view Mutex<Lab>, exe: str): playcaddy.app.PluginChil
     }
 }
 
+/// Recorded answers. An address that is not among them gets none, and is written down.
+priv struct LabWeb { rows: Vec<(str, u32, Vec<u8>)>, next: u64 = 0, done: Vec<(u64, playcaddy.app.WebReply)> = [] }
+
+priv layer Recorded(web: view Mutex<LabWeb>): playcaddy.app.PluginWeb needs { std.sys.Stdio } {
+    fn ask(request: playcaddy.app.WebRequest) -> u64 {
+        web.with { w =>
+            w.next += 1
+            let reply = playcaddy.app.WebReply.NoAnswer
+            for (start, status, body) in w.rows {
+                if request.url.starts_with(start) {
+                    reply = if body.len() > request.max_bytes.to_u64() { .TooLarge } else { .Answer { status, headers: [], body: body.clone() } }
+                    break
+                }
+            }
+            say("LABWEB\t${if reply is .NoAnswer { "missing" } else { "recorded" }}\t${request.url}")
+            w.done.push((w.next, move reply))
+            w.next
+        }
+    }
+    fn answer(ticket: u64) -> Option<playcaddy.app.WebReply> {
+        web.with { w =>
+            let .Some(i) = w.done.find_index({ r => r.0 == ticket }) else { return .None }
+            let taken = try w.done.remove(i)
+            if taken is .Ok(found) { .Some(found.1.clone()) } else { .None }
+        }
+    }
+    fn forget(_ticket: u64) {}
+}
+
+priv fn recorded(path: str) -> Vec<(str, u32, Vec<u8>)> needs { std.sys.Fs } {
+    let out: Vec<(str, u32, Vec<u8>)> = []
+    for line in (std.sys.Fs.read_text(path) ?? "").lines() {
+        let parts = line.split("\t")
+        if parts.len() < 3 { continue }
+        let body = std.sys.Fs.read(parts[2]) ?? []
+        out.push((parts[0].clone(), (std.num.parse_i64(parts[1]) ?? 0).to_u32(), move body))
+    }
+    out
+}
+
 priv layer NoGame: playcaddy.app.GameHost {
     fn start(_plan: playcaddy.launch.LaunchPlan) fails { playcaddy.app.AppError } { fail playcaddy.app.AppError.Launch }
     fn exited() -> bool { false }
@@ -95,7 +136,9 @@ priv fn lab_run() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock,
         let lab = Mutex.new(Lab {})
         defer end_lab(Mutex.into_inner(move lab))
         let runner = playcaddy.app.PluginRunner.new()
-                provide { LabChildren(lab, std.sys.Env.var("LAB_CHILD") ?? "") } {
+        let web = Mutex.new(LabWeb { rows: recorded(std.sys.Env.var("LAB_WEB") ?? "") })
+        defer { let _ = Mutex.into_inner(move web) }
+        provide { LabChildren(lab, std.sys.Env.var("LAB_CHILD") ?? ""), Recorded(web) } {
             for line in asks.lines() {
                 let parts = line.split("\t")
                 if parts.len() < 3 { continue }
