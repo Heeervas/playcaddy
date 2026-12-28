@@ -13,9 +13,9 @@ Read order on entry:
 1. `AGENTS.md` (this file — durable rules & read routes; never put mutable status here)
 2. `STATE.md` (current snapshot: authority, active wave, blockers, latest evidence)
 3. `.agents/validation.md` (sole executable validation & performance gate command owner)
-4. Active task record: `tasks/<task-id>/task.md` (sole plan, checkpoint, and evidence owner)
+4. Active task record, when present: `tasks/<task-id>/task.md` (sole plan, checkpoint, and evidence owner). `tasks/` is local-only, gitignored and held by the task owner. Keep public instructions and tests independent of it.
 5. Contracts: `docs/contracts/{plugin,theme,import,flow}-v1.md`
-6. Spotted patterns / lessons: `tasks/SPOTTED-PATTERNS.md` (read before planning, building, or reviewing; add new repeatable anti-patterns with fix commits; global preferences live in `samsk` outside this repo)
+6. Spotted patterns / lessons: [docs/SPOTTED-PATTERNS.md](docs/SPOTTED-PATTERNS.md) (read before planning, building, or reviewing; add new repeatable anti-patterns with fix commits; global preferences live in `samsk` outside this repo)
 
 ## Non-Negotiable Engineering Invariants
 1. **Zero focus theft & zero modal plugin dialogs:** Plugins have NO window/modal dialog API. All background work reports to the passive Activity Drawer. Worker/child processes run under Windows Job Objects + headless/hidden desktop containment.
@@ -27,7 +27,7 @@ Read order on entry:
 7. **Never commit personal data, media, credentials, Playnite binaries/code, or proprietary theme assets.**
 
 ## Orchestration & Review Policy
-- Follow global ROSTER (`samsk` card `m-34c932715fff2a8f`): build, plan, and review ONLY with **Opus**, **Astra**, or **Neon**. Independent reviewer MUST be a different model family from the builder. **Hydrogen** only for scoped visual critique alongside Neon. **Terra/Sonnet** only for read-only scouts.
+- Follow the global model roster: build, plan, and review ONLY with **Opus**, **Astra**, or **Neon**. Independent reviewer MUST be a different model family from the builder. **Hydrogen** only for scoped visual critique alongside Neon. **Terra/Sonnet** only for read-only scouts.
 - Swarming WIP cap: max 4 concurrent disjoint writers (5 for fully independent `/plugins/<slug>/` packages), each in its own worktree. Coordinator owns root manifests, contracts, and serialized integration.
 - **Landing queue (`wheelsdown`):** Land ALL parallel worktree branches onto `main` via `wheelsdown land <branch> --json` (never merge or reset `main` by hand; commit on the branch first; use `--check --json` for pre-review evidence).
 - Git author/committer: `eve-ai-dev <eve.ai.ahh@gmail.com>`. Never push or create remotes without explicit authorization.

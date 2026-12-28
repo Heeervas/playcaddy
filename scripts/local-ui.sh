@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Photograph this worktree's UI offscreen on this Linux machine: layout, text and data without the
-# Windows PC. Windows fonts, icons and the owner's artwork are missing, so looks are judged with win-ui.sh.
+# Windows host. Use win-ui.sh for Windows fonts, icons and artwork.
 #   scripts/local-ui.sh shot SCENES OUTDIR DATADIR    build, replay SCENES on a copy of DATADIR's library
 #   scripts/local-ui.sh again SCENES OUTDIR DATADIR   replay on the last build
 # Needs the official wgpu-native v29 release unpacked in ~/.local/wgpu-native, and bubblewrap.
@@ -15,7 +15,8 @@ exec 9> "$state/lock"; flock 9
 view() { bwrap --dev-bind / / --ro-bind "$wgpu/include" /usr/local/include --ro-bind "$wgpu/lib" /usr/local/lib --ro-bind "$wgpu/lib" /usr/local/lib64 "$@"; }
 
 if [ "$mode" != again ]; then
-  (cd "$root" && view env BLOOD_CC="${BLOOD_CC:-/usr/lib64/rocm/llvm/bin/clang}" "${BLOOD:-$HOME/.local/blood/blood}" --db "$state/store" \
+  blood=${BLOOD:-$(command -v blood || printf '%s' "$HOME/.local/blood/blood")}
+  (cd "$root" && view env BLOOD_CC="${BLOOD_CC:-$(command -v clang || printf '%s' /usr/lib64/rocm/llvm/bin/clang)}" "$blood" --db "$state/store" \
     build --frozen playcaddy.gui.main -o "$state/playcaddy-ui" 2>&1 | { grep -v 'advice lint' || true; } | tail -20)
 fi
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT

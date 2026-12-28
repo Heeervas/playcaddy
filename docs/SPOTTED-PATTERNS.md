@@ -2,7 +2,7 @@
 
 Recurring design, architecture, UX, Windows-shim, and verification anti-patterns caught in real use and cross-family reviews on PlayCaddy. Read before planning, building, or reviewing a PR so we stop paying twice for the same mistakes as the repo grows.
 
-Complements [STATE.md](../STATE.md) (live status & open gaps) and [tasks/wave-7/task.md](wave-7/task.md) (active UI design rules). Add a new entry whenever a fix exposes a repeatable pattern; keep each entry short, concrete, and linked to its fix commit.
+Complements [STATE.md](../STATE.md) (live status & open gaps). Add a new entry whenever a fix exposes a repeatable pattern; keep each entry short, concrete, and linked to its fix commit.
 
 ## Start-of-work checklist (read before planning, building or reviewing)
 
@@ -11,7 +11,7 @@ Coordinators copy the applicable rules into every worker brief; builders check t
 - **A. Windows native hit-testing & C shims**
   - **SP-01 Titlebar `HTCAPTION` exclusions follow top-edge layout changes:** whenever any clickable control moves into `y < 36` (rail, toolbar, brand area), update `pc_gui_route_f11` (`ui/app/feedback.c`) `actions[]` rects so clicks hit `HTCLIENT` instead of dragging/maximizing the window. Linux scene tests and offscreen captures never run Win32 `WM_NCHITTEST`.
 - **B. Build/test load & `wheelsdown` hygiene**
-  - **SP-02 Never run full Blood suites or `blood build --emit ir` across parallel worktrees:** `blood test` (~2.6 GB/group) and dual-target `blood build --emit ir` (~300 MB IR/target) will OOM-crash a 28 GB Linux host when launched concurrently. Parallel builders run only `blood check --frozen`, `blood lint --frozen`, and targeted `scripts/test.sh -k "<words>"`; full `scripts/test.sh` runs serialized inside `wheelsdown.toml`, and Windows release builds offload to `pc-alberto` via `scripts/win-ui.sh build`.
+  - **SP-02 Never run full Blood suites or `blood build --emit ir` across parallel worktrees:** `blood test` (~2.6 GB/group) and dual-target `blood build --emit ir` (~300 MB IR/target) can exhaust host memory when launched concurrently. Parallel builders run only `blood check --frozen`, `blood lint --frozen`, and targeted `scripts/test.sh -k "<words>"`; full `scripts/test.sh` runs serialized inside `wheelsdown.toml`, and Windows release builds offload to the configured Windows build host via `scripts/win-ui.sh build`.
   - **SP-06 Blood repos do not use Python `.agents/quality.yaml` preflights:** launch Pi Astra workers with `--no-skills --skill .agents/skills/blood/SKILL.md` and validate against `.agents/validation.md` (`blood check`, zero *new* lint findings in touched files, targeted `-k` / serialized `wheelsdown`).
 - **C. Desktop & Fullscreen UX / muscle memory**
   - **SP-03 No passive `v.decorative()` scrollbars:** every visible scrollbar in a scrollable view (Details list, Dossier, Grid, List) must be genuinely interactive (`v.on_drag` + track click, 12–14 pt hit zone, bypassing `glide_list()` during drag so the thumb tracks the pointer with zero lag).
@@ -31,9 +31,9 @@ Coordinators copy the applicable rules into every worker brief; builders check t
 - **Fix (`d0807a6`):** split `actions[]` into `{0, 0, 56, 36}` (rail) and `{144, 0, 16384, 36}` (toolbar controls), leaving only the `56..144` brand gap draggable.
 
 ### SP-02 · Parallel full `scripts/test.sh` + unguarded `blood build --emit ir` OOM-crashes Linux host
-- **Bad pattern:** launching 3 parallel Astra worktrees that each invoked full `./scripts/test.sh` caused multiple concurrent `blood build --emit ir` (unguarded by `in_place`) + 3 concurrent `blood test` processes (~2.6 GB each) to exhaust 28 GB RAM and crash the host (2026-12-28).
+- **Bad pattern:** launching 3 parallel Astra worktrees that each invoked full `./scripts/test.sh` caused multiple concurrent `blood build --emit ir` (unguarded by `in_place`) + 3 concurrent `blood test` processes (~2.6 GB each) to exhaust RAM and crash the host (2026-12-28).
 - **Root cause:** `wheelsdown.toml` only ran `playcaddy-hygiene` (so builders ran the full suite themselves), and `scripts/test.sh` left `blood build --emit ir` outside its `in_place` memory semaphore with a 3-slot cap.
-- **Rule:** builders run targeted `blood check --frozen` + `scripts/test.sh -k "<pattern>"` only; `wheelsdown.toml` runs serialized `scripts/test.sh` one branch at a time; `scripts/test.sh` guards `blood build --emit ir` inside `in_place` with a 2-slot cap; Windows release builds offload to `pc-alberto`. See `wheelsdown` skill `references/blood.md`.
+- **Rule:** builders run targeted `blood check --frozen` + `scripts/test.sh -k "<pattern>"` only; `wheelsdown.toml` runs serialized `scripts/test.sh` one branch at a time; `scripts/test.sh` guards `blood build --emit ir` inside `in_place` with a 2-slot cap; Windows release builds offload to the configured Windows build host. See `wheelsdown` skill `references/blood.md`.
 
 ### SP-03 · Decorative-only scrollbar indicator (`cinema.blood` `position_mark`)
 - **Bad pattern:** `cinema.blood:246-256` drew a 3 px `v.decorative()` rectangle as a scroll position mark without `on_drag` or track clicks, and `dossier.blood` had no draggable thumb at all.
