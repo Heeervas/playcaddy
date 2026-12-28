@@ -1,0 +1,58 @@
+/// Playnite keeps an emulator game as "this emulator, with this file" and knows by itself which program that is. Here
+/// it becomes an action like any other, with its program and arguments, which he can see and change in the editor.
+namespace playcaddy.db
+
+/// The program and arguments of the emulators that Playnite has built in: `*` is the game's file.
+priv const EMULATORS: [(str, str, str); 2] = [("yuzu", "yuzu.exe", "-f -g \"*\""), ("cemu", "Cemu.exe", "-f -g \"*\"")]
+
+/// Fills in the emulator actions that came without a program. What is not known here stays as it was.
+pub fn adopt_emulators(mut db: Database) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let rows = db_query(mut db, """
+        SELECT a.game_id, a.origin, a.ordinal, a.raw_json, g.roms_json FROM game_actions a JOIN games g ON g.id = a.game_id
+        WHERE a.type = 'Emulator' AND coalesce(a.path, '') = ''
+        """, "emulator actions")?
+    for row in rows.rows {
+        let action = std.json.Cursor.new(col_str(row, 3))
+        let id = action.str_or("EmulatorId", "") ?? ""
+        // Arguments of his own are read by Playnite in ways that are not followed here.
+        if id.is_empty() || (action.bool_or("OverrideDefaultArgs", false) ?? true) { continue }
+        let .Some(kept) = get_setting(mut db, "playnite/emulators/items/$id")? else { continue }
+        let emulator = std.json.Cursor.new(kept)
+        let folder = emulator.str_or("InstallDir", "") ?? ""
+        while folder.ends_with("\\") { folder = folder[..folder.len() - 1].clone() }
+        let kind = emulator.str_or("BuiltInConfigId", "") ?? ""
+        let roms = named_targets(col_str(row, 4), "Path") ?? []
+        // With several files, the first is the game and the others its updates.
+        if folder.is_empty() || roms.is_empty() || roms[0].target.is_empty() || roms[0].target.contains("\"") { continue }
+        for known in EMULATORS {
+            if known.0 != kind { continue }
+            let _ = db_exec_params(mut db, "UPDATE game_actions SET type = 'File', path = ?, arguments = ?, working_dir = ? WHERE game_id = ? AND origin = ? AND ordinal = ?",
+                [val_text("$folder\\${known.1}"), val_text(known.2.replace("*", roms[0].target)), val_text(folder), val_i64(col_i64(row, 0)), val_text(col_str(row, 1)), val_i64(col_i64(row, 2))], "emulator action")?
+        }
+    }
+}
+
+@tag("db_native")
+test "an emulator game gets the program and the file it starts with, and the unknown ones stay as they are" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        db_exec(mut db, """
+            INSERT INTO games(id, legacy_guid, name, install_directory, roms_json) VALUES
+                (1, 'g1', 'Uno', 'D:\\Juegos\\Uno\\', '[{"Name":"a","Path":"{InstallDir}\\\\Uno [v0].nsp"},{"Name":"b","Path":"{InstallDir}\\\\Uno [v2].nsp"}]'),
+                (2, 'g2', 'Dos', '', '[{"Name":"a","Path":"E:\\\\Dos.rpx"}]'), (3, 'g3', 'Tres', '', '[]'), (4, 'g4', 'Cuatro', '', '[{"Name":"a","Path":"E:\\\\4.iso"}]');
+            INSERT INTO settings(key, value_json) VALUES ('playnite/emulators/items/y', '{"BuiltInConfigId":"yuzu","InstallDir":"C:\\\\yuzu\\\\"}'),
+                ('playnite/emulators/items/c', '{"BuiltInConfigId":"cemu","InstallDir":"C:\\\\Cemu 2"}'), ('playnite/emulators/items/o', '{"BuiltInConfigId":"otro","InstallDir":"C:\\\\Otro"}');
+            INSERT INTO game_actions VALUES (1, 'playnite', 0, 'Uno', 'Emulator', NULL, NULL, NULL, 1, '{"EmulatorId":"y"}'),
+                (2, 'playnite', 0, 'Dos', 'Emulator', NULL, NULL, NULL, 1, '{"EmulatorId":"c","OverrideDefaultArgs":false}'),
+                (2, 'playnite', 1, 'Propio', 'Emulator', NULL, NULL, NULL, 0, '{"EmulatorId":"c","OverrideDefaultArgs":true,"Arguments":"-x"}'),
+                (3, 'playnite', 0, 'Tres', 'Emulator', NULL, NULL, NULL, 1, '{"EmulatorId":"y"}'), (4, 'playnite', 0, 'Cuatro', 'Emulator', NULL, NULL, NULL, 1, '{"EmulatorId":"o"}');
+            """, "seed emulators")?
+        for _ in 0..2 {
+            adopt_emulators(mut db)?
+            let rows = db_query(mut db, "SELECT type || '|' || coalesce(path, '') || '|' || coalesce(arguments, '') || '|' || coalesce(working_dir, '') FROM game_actions ORDER BY game_id, ordinal", "read")?
+            assert [col_str(r, 0) for r in rows.rows] == ["File|C:\\yuzu\\yuzu.exe|-f -g \"{InstallDir}\\Uno [v0].nsp\"|C:\\yuzu", "File|C:\\Cemu 2\\Cemu.exe|-f -g \"E:\\Dos.rpx\"|C:\\Cemu 2",
+                "Emulator|||", "Emulator|||", "Emulator|||"]
+        }
+    }
+}
