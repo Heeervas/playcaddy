@@ -463,7 +463,8 @@ end
 
 local MOST = 256 -- copies of one game that the app accepts
 
--- The groups that the copies of one title make, added to `wanted`. A title has no '#'.
+-- The groups that the copies of one title make, added to `wanted`. One that he has hidden whole has nothing to show,
+-- and the app does not keep it. A title has no '#'.
 local function add_groups(wanted, title, sets, chosen)
     for _, set in ipairs(sets) do
         if #set > 1 and #set <= MOST then
@@ -472,7 +473,9 @@ local function add_groups(wanted, title, sets, chosen)
                 member.chosen, ids[i] = chosen[member.id], member.id
                 if not first or preferred(member, first) then first = member end
             end
-            wanted[#wanted + 1] = {group_key = title .. '#' .. encode(set[1].id), primary_game_id = first.id, member_game_ids = ids}
+            if not first.hidden then
+                wanted[#wanted + 1] = {group_key = title .. '#' .. encode(set[1].id), primary_game_id = first.id, member_game_ids = ids}
+            end
         end
     end
 end
@@ -704,7 +707,8 @@ end
 -- A click only brings back an id that is in the manifest, so the ids name a copy by its place.
 local PLACES = 8
 local function buttons(it)
-    local out, members = {}, it.mine
+    local out, members, seen = {}, it.mine, false
+    for _, item in ipairs(members) do seen = seen or not item.hidden end
     for place = 1, #members > 1 and math.min(PLACES, #members) or 0 do
         local item = members[place]
         if item.installed and item.id ~= it.id then
@@ -729,7 +733,7 @@ local function buttons(it)
             end
         end
     end
-    if not it.shown and #it.sets == 1 then
+    if not it.shown and #it.sets == 1 and seen then
         out[#out + 1] = {id = 'duplicates.recompute', label = 'Agrupar las copias de toda la biblioteca'}
     end
     return out

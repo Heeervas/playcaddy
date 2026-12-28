@@ -15,6 +15,7 @@ The same title is not always the same game, so the years decide which copies go 
 
 - equal or one apart, or not known: together. A year outside 1950 to 2100 is a placeholder and not known;
 - two or more apart: never, and he sees both. With 2009, 2009 and 2025 there is a group of two and one game alone;
+- all of them hidden by him: no group, there is nothing to show;
 - a copy without a year stays alone when there are two games of that title, because it could be either.
 
 He has the last word, kept in `said` as pairs of ids: **Es el mismo juego que el de 2018 (Steam)** and **No es el mismo

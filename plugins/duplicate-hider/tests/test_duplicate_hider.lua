@@ -191,6 +191,8 @@ test('a copy he hid never goes first and cannot be put first', function()
     assert(together() == '2,5,9>9')
     assert(offered(9) == 'play.1 play.2 split' and click('duplicates.show.1', 9).code == 'hidden_copy')
     assert(resolve('details.game-relations', 9).rows[1].value == 'Instalada, la ocultaste')
+    library[5].is_hidden = true
+    assert(regroup_all().ok and together() == '' and offered(9) == 'play.1 play.2')
 end)
 
 test('the buttons are in the manifest, name each copy and leave out what cannot be done', function()
