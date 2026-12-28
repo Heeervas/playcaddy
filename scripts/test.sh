@@ -70,7 +70,7 @@ if [[ "${1:-}" == -k || "${1:-}" == --native ]]; then
   exec 8> "$stores/${1#-}.lock" && flock 8 || exit 1
   if [[ "$1" == -k ]]; then in_place "$blood" --db "$stores/one" test --frozen --engine vm --skip-tag lua_native -k "${2:?words of the test}" 8>&-; exit; fi
   export BLOOD_CC=${BLOOD_CC:-/usr/lib64/rocm/llvm/bin/clang}
-  in_place "$blood" --db "$stores/native" test playcaddy.app playcaddy.db --frozen --engine native --tag db_native 8>&- \
+  in_place "$blood" --db "$stores/native" test playcaddy.app playcaddy.db playcaddy.jobs --frozen --engine native --tag db_native 8>&- \
     && in_place "$blood" --db "$stores/native" test playcaddy.gui --frozen --engine native --tag gui_native 8>&-
   exit
 fi
