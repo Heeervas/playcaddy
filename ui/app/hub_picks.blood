@@ -1,0 +1,152 @@
+/// Chooses what to suggest and says why. Every reason is built from the fields below, never from a guess.
+namespace playcaddy.gui
+
+/// A game that could be suggested: visible, unfinished and with a known length.
+priv struct HubCandidate {
+    id: i64,
+    /// Bit `i` is set when the game answers to `HUB_MOODS[i]`.
+    moods: u64 = 0,
+    installed: bool = false,
+    planned: bool = false,
+    played_s: i64 = 0,
+    main_s: i64,
+    critic: i64 = 0,
+    /// Whole days since it joined the library.
+    days_here: i64 = 0,
+    store: str = "",
+}
+
+/// Statuses that mean the game is behind him, in the words his library uses.
+priv fn finished_status(name: str) -> bool {
+    match name.ascii_lower_str() {
+        "completed" | "beaten" | "100%ed" | "main story" | "main + sides" | "completed long ago" | "rushed" => true,
+        _ => false,
+    }
+}
+
+/// Finished, dropped, or without an end to reach.
+priv fn settled_status(name: str) -> bool {
+    finished_status(name) || match name.ascii_lower_str() {
+        "abandoned" | "not my type" | "endless / yearly" => true,
+        _ => false,
+    }
+}
+
+priv fn mood_bits(genres: Vec<str>) -> u64 {
+    let words: [[str]; 10] = [[], ["action", "acción", "hack and slash", "fighting"], ["adventure", "aventura", "point-and-click"], ["rpg", "role-playing"],
+        ["strategy", "estrategia", "tactical", "real-time strategy"], ["shooter"], ["platformer"], ["puzzle"], ["sports", "racing"], ["casual", "simulat", "visual novel"]]
+    let bits: u64 = 1
+    for genre in genres {
+        let name = std.text.lower(playcaddy.renderer.word_label(genre))
+        for i in 1..words.len() {
+            for word in words[i] { if name.starts_with(word) { bits |= 1u64 << i } }
+        }
+    }
+    bits
+}
+
+priv fn time_left(c: HubCandidate) -> i64 { std.num.max(3600, c.main_s - c.played_s) }
+
+priv fn hub_fits(c: HubCandidate, answers: [u64; 3]) -> bool {
+    let hours = (time_left(c) + 1800) / 3600
+    let time = match answers[1] {
+        1 => hours <= 5,
+        2 => hours > 5 && hours <= 12,
+        3 => hours > 12 && hours <= 30,
+        4 => hours > 30,
+        _ => true,
+    }
+    time && c.moods & (1u64 << answers[0]) != 0 && (answers[2] == 0 || c.installed)
+}
+
+/// Better games, games he chose and games he can start now come first; the day moves equals around.
+priv fn hub_weight(c: HubCandidate, day: i64) -> i64 {
+    let weight = if c.critic > 0 { c.critic } else { 60 }
+    if c.planned { weight += 12 }
+    if c.installed { weight += 6 }
+    if c.played_s > 1800 && c.played_s < c.main_s { weight += 8 }
+    weight + (c.id * 7919 + day * 104729) % 17
+}
+
+/// The ids of one round, and how many games fit the answers. Rounds run through all of them and start over.
+priv fn hub_round(candidates: Vec<HubCandidate>, answers: [u64; 3], round: u64, day: i64) -> (Vec<u64>, u64) {
+    let fits: Vec<(i64, u64)> = []
+    for i in 0..candidates.len() {
+        if hub_fits(candidates[i], answers) { fits.push((hub_weight(candidates[i], day), i)) }
+    }
+    fits.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    if fits.is_empty() { return ([], 0) }
+    let rounds = (fits.len() + 2) / 3
+    let from = round % rounds * 3
+    ([fits[i].1 for i in from..std.num.min(from + 3, fits.len())], fits.len())
+}
+
+/// One or two sentences, strongest fact first.
+priv fn hub_reason(c: HubCandidate) -> str {
+    let length = playcaddy.renderer.short_duration(c.main_s)
+    if c.played_s > 1800 && c.played_s + 1800 < c.main_s {
+        return "Ya llevas ${playcaddy.renderer.short_duration(c.played_s)}. Te quedan unas ${playcaddy.renderer.short_duration(c.main_s - c.played_s)} para acabar la historia."
+    }
+    let fresh = if c.played_s <= 0 { " y no lo has empezado" } else { "" }
+    if c.days_here >= 365 {
+        let years = c.days_here / 365
+        let place = if c.planned { "lista" } else { "biblioteca" }
+        return "Lleva ${if years == 1 { "un año" } else { "$years años" }} en tu $place y dura $length."
+    }
+    if c.critic >= 85 { return "La crítica le da un ${c.critic} de 100. Dura $length$fresh." }
+    if c.planned { return "Lo apuntaste en tu lista. Dura $length$fresh." }
+    "Dura $length$fresh."
+}
+
+priv fn hub_facts(c: HubCandidate) -> str {
+    let score = if c.critic > 0 { "Crítica ${c.critic}" } else { "" }
+    if score.is_empty() { c.store.clone() } else if c.store.is_empty() { score } else { "$score · ${c.store}" }
+}
+
+priv fn hub_deal(mut live: Live) {
+    let picks = live.state.chrome.hub.picks
+    let day = playcaddy.renderer.day_number(live.hub.today) ?? 0
+    let (chosen, matches) = hub_round(live.hub.candidates, picks.answers, picks.round, day)
+    let offers: Vec<playcaddy.renderer.HubOffer> = []
+    for i in chosen {
+        let c = live.hub.candidates[i]
+        let .Some(game) = live.rows.get_view(c.id) else { continue }
+        offers.push(playcaddy.renderer.HubOffer { tile: playcaddy.renderer.HubTile { game: game.to_owned() }, reason: hub_reason(c), facts: hub_facts(c) })
+    }
+    live.state.chrome.hub.picks.matches = matches
+    live.state.chrome.hub.picks.offers = move offers
+}
+
+priv fn pick_fixture(id: i64, hours: i64, critic: i64) -> HubCandidate { HubCandidate { id, moods: 3, main_s: hours * 3600, critic } }
+
+test "suggestions fit every answer, rank chosen and praised games first, and rounds come back around" {
+    let all: Vec<HubCandidate> = [pick_fixture(1, 4, 90), pick_fixture(2, 10, 50), pick_fixture(3, 20, 50), pick_fixture(4, 60, 50), pick_fixture(5, 5, 50)]
+    all[4].installed = true
+    all[0].moods = 5
+    let (first, matches) = hub_round(all, [0, 0, 0], 0, 20000)
+    assert matches == 5 && first.len() == 3 && first[0] == 0
+    assert hub_round(all, [0, 0, 0], 1, 20000).0.len() == 2 && hub_round(all, [0, 0, 0], 2, 20000).0 == first
+    assert hub_round(all, [0, 1, 0], 0, 20000).1 == 2 && hub_round(all, [0, 2, 0], 0, 20000).0 == [1u64] && hub_round(all, [0, 4, 0], 0, 20000).0 == [3u64]
+    assert hub_round(all, [1, 0, 0], 0, 20000).1 == 4 && hub_round(all, [2, 0, 0], 0, 20000).0 == [0u64]
+    assert hub_round(all, [0, 0, 1], 0, 20000).0 == [4u64] && hub_round(all, [5, 0, 0], 0, 20000).1 == 0
+    all[1].played_s = 6 * 3600
+    assert hub_round(all, [0, 1, 0], 0, 20000).1 == 3
+}
+
+test "a reason only says what the library knows" {
+    let c = HubCandidate { id: 1, main_s: 8 * 3600, days_here: 800, planned: true }
+    assert hub_reason(c) == "Lleva 2 años en tu lista y dura 8 h."
+    c.planned = false
+    c.days_here = 364
+    assert hub_reason(c) == "Dura 8 h y no lo has empezado."
+    c.critic = 91
+    assert hub_reason(c) == "La crítica le da un 91 de 100. Dura 8 h y no lo has empezado."
+    c.played_s = 5 * 3600
+    c.days_here = 800
+    assert hub_reason(c) == "Ya llevas 5 h. Te quedan unas 3 h para acabar la historia."
+}
+
+test "moods read his genre names, emoji and Spanish included" {
+    assert mood_bits([]) == 1 && mood_bits(["🤠 Adventure"]) == 5 && mood_bits(["Acción", "Role-playing (RPG)"]) == 11 && mood_bits(["Simulator"]) == 513
+    assert finished_status("Main + Sides") && !finished_status("Plan to Play") && settled_status("Abandoned") && !settled_status("Playing")
+}
