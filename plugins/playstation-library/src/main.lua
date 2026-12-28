@@ -62,7 +62,7 @@ local function played_at(value)
     if zone == 'Z' or zone:match('^[+-]%d%d:%d%d$') then return value end
 end
 
--- Reading an answer costs steps for each byte, and one call has steps for about this many.
+-- Reading an answer costs steps for each byte, and one call has steps for about this many: some 200 games.
 local READABLE = 900000
 
 -- One of the two lists, `whole` only when it has as many different games as PlayStation announced. `key` is the field

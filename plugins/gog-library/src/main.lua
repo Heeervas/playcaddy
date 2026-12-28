@@ -28,8 +28,8 @@ end
 
 local function count(value) return type(value) == 'number' and value > 0 and value % 1 == 0 and value end
 
--- Reading an answer costs steps for each byte, and one call has steps for about this many.
-local READABLE = 900000
+-- Reading an answer and proposing its games costs steps, and one call has them for some 600 games: about this many bytes.
+local READABLE = 550000
 
 -- The list of his games, `whole` only when every page came and has as many different games as GOG announced. A page
 -- without a new game, or another total than before, ends it: pages that move while they are read leave games out.
