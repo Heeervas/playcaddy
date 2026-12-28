@@ -4,6 +4,8 @@ namespace playcaddy.app
 /// report exit. No shell, pipe buffers or foreground activation requests.
 pub service GameHost {
     fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError };
+    // A host without detached dispatch must never fall back to the tracked slot.
+    fn start_helper(_plan: playcaddy.launch.LaunchPlan) fails { AppError } { fail AppError.Launch }
     fn exited() -> bool fails { AppError };
 }
 
@@ -64,6 +66,9 @@ pub layer GameHost.Live: GameHost needs { std.sys.Process, std.sys.Env, std.sys.
         let result = slot.with { child => try spawn(mut child, cmd, detached) }
         match result { .Ok(value) => value, .Err(e) => fail e }
     }
+    fn start_helper(plan: playcaddy.launch.LaunchPlan) fails { AppError } {
+        spawn_detached(game_command(plan)?)?
+    }
     fn exited() -> bool fails { AppError } {
         let result = slot.with { child => try poll(mut child) }
         match result { .Ok(value) => value, .Err(e) => fail e }
@@ -72,20 +77,28 @@ pub layer GameHost.Live: GameHost needs { std.sys.Process, std.sys.Env, std.sys.
 
 priv fn spawn(mut child: Option<std.sys.IoChild>, cmd: std.sys.Command, detached: bool) needs { std.sys.Process } fails { AppError } {
     if child.is_some() { fail AppError.Busy }
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached }
-    let process = std.sys.spawn_io(cmd, options) catch { _ => fail AppError.Launch }
-    if detached {
-        match move std.sys.IoChild.detach(move process) {
-            .Ok(_) => return,
-            .Err(err) => {
-                let std.sys.IoDetachError { child: owned, error: _ } = move err
-                reap(.Some(move owned))?
-                fail AppError.Launch
-            },
-        }
-    }
+    if detached { return spawn_detached(cmd)? }
+    let process = start_process(cmd, false)?
     let old = std.mem.replace(mut child, .Some(move process))
     reap(move old)?
+}
+
+priv fn start_process(cmd: std.sys.Command, detached: bool) -> std.sys.IoChild needs { std.sys.Process } fails { AppError } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached }
+    std.sys.spawn_io(cmd, options) catch { _ => fail AppError.Launch }
+}
+
+priv fn spawn_detached(cmd: std.sys.Command) needs { std.sys.Process } fails { AppError } {
+    let process = start_process(cmd, true)?
+    match move std.sys.IoChild.detach(move process) {
+        .Ok(_) => return,
+        .Err(err) => {
+            // Detach returned ownership. Abort rather than wait for a utility on the GUI thread.
+            let std.sys.IoDetachError { child: owned, error: _ } = move err
+            std.sys.IoChild.abort(move owned)
+            fail AppError.Launch
+        },
+    }
 }
 
 priv fn poll(mut child: Option<std.sys.IoChild>) -> bool needs { std.sys.Process } fails { AppError } {

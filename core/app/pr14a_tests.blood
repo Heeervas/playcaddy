@@ -1,0 +1,204 @@
+namespace playcaddy.app
+
+test "pr14a: rebasing an exact second action keeps both copies and later additions" {
+    let a = playcaddy.model.ActionForm { name: "Bogdy", path: "C:/Games/start.exe", is_play: true }
+    let base = playcaddy.model.GameForm { actions: [a.clone()] }
+    let mine = base.clone()
+    mine.actions.push(a.clone())
+    let now = base.clone()
+    now.actions.push(playcaddy.model.ActionForm { name: "Extra", path: "C:/Games/tool.exe" })
+    assert mine.follow(base, base).actions == mine.actions
+    assert [item.name.clone() for item in mine.follow(base, now).actions] == ["Bogdy", "Bogdy", "Extra"]
+}
+
+test "pr14a: both action classes reject scripts, interpreters, relative programs and web addresses" {
+    for play in [true, false] {
+        let a = playcaddy.model.LaunchAction { ordinal: 4, name: "", action_type: "File", path: "C:/Games/start.exe",
+            arguments: "--safe", working_dir: "", is_play_action: play }
+        assert (try playcaddy.launch.plan_action_with_origin(7, "playnite", a, "")).is_ok()
+        for path in ["C:/Games/test.ps1", "C:/Games/test.bat", "C:/Games/test.cmd", "C:/Games/CMD.EXE", "C:/Games/powershell.exe",
+            "start.exe", "https://example.org"] {
+            a.path = path.clone()
+            assert (try playcaddy.launch.plan_action_with_origin(7, "playnite", a, "")).is_err()
+        }
+        a.path = "C:/Games/start.exe"
+        a.arguments = "--safe & cmd"
+        assert (try playcaddy.launch.plan_action_with_origin(7, "playnite", a, "")).is_err()
+    }
+}
+
+@tag("db_native")
+test "pr14a: read-only rejects the choice before looking for a database" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, InboxProbe } {
+        let app = auth_app()?
+        app.read_only = true
+        assert (try app.launch_game_action(1, "playcaddy", 4)).err() == .Some(.InvalidAction)
+    }
+}
+
+test "pr14a: choices preserve mixed keys, order play first and mark only the actual default" {
+    let form = playcaddy.model.GameForm { actions: [
+        playcaddy.model.ActionForm { ordinal: 1 },
+        playcaddy.model.ActionForm { origin: "playnite", ordinal: 4, name: "Bogdy", is_play: true },
+        playcaddy.model.ActionForm { ordinal: 4, name: " ", is_play: true },
+    ] }
+    let choices = form.action_choices()
+    assert choices.len() == 3 && choices[0].is_default && choices[0].origin == "playcaddy" && choices[0].ordinal == 4
+    assert choices[0].name == "Iniciar" && choices[1].name == "Bogdy" && choices[1].origin == "playnite" && !choices[1].is_default
+    assert !choices[2].is_play_action && !choices[2].is_default && choices[2].ordinal == 1 && choices[2].name == "Ejecutable 3"
+    form.actions[1].ordinal = 3
+    assert form.action_choices()[0].origin == "playnite"
+}
+
+test "pr14a: duplicate suggests unused names and moving retains opaque data on the original only" {
+    let original = playcaddy.model.ActionForm { origin: "playnite", ordinal: 4, name: "Bogdy", is_play: true,
+        path: "C:/Games/start.exe", arguments: "--safe", raw_json: r#"{"EmulatorProfileId":"legacy"}"# }
+    let form = playcaddy.model.GameForm { actions: [original.clone()] }
+    assert form.duplicate_action(0) == .Some(1) && form.duplicate_action(0) == .Some(1)
+    assert form.actions[1].name == "Bogdy (copia 2)" && form.actions[2].name == "Bogdy (copia)"
+    assert form.actions[1].origin == "playcaddy" && form.actions[1].raw_json.is_empty() && form.actions[1].arguments == "--safe"
+    assert form.move_action(0, 2) && form.actions[2] == original
+    assert form.move_action(2, -1) && form.actions[1] == original
+    assert !form.move_action(0, -1) && !form.move_action(1, std.i64.MAX) && form.duplicate_action(3).is_none()
+    assert form.actions.len() == 3 && form.actions[1] == original
+}
+
+priv struct ActionCalls { tracked: Vec<playcaddy.launch.LaunchPlan> = [], helpers: Vec<playcaddy.launch.LaunchPlan> = [] }
+
+priv layer ActionHost(calls: view Mutex<ActionCalls>): GameHost {
+    fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError } {
+        if calls.with({ c => !c.tracked.is_empty() }) { fail AppError.Busy }
+        calls.with { c => c.tracked.push(plan.clone()) }
+    }
+    fn start_helper(plan: playcaddy.launch.LaunchPlan) { calls.with { c => c.helpers.push(plan.clone()) } }
+    fn exited() -> bool { false }
+}
+
+priv fn action_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, bsqlite.Error, std.sys.IoError, playcaddy.jobs.Error } {
+    let app = store_profile()?
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("""
+        INSERT INTO game_actions VALUES
+            (1,'playnite',1,'Config','File','C:/Games/tool.exe','','',0,'{}'),
+            (1,'playnite',4,'Bogdy','File','{InstallDir}alt.exe','--safe','',1,'{"EmulatorProfileId":"legacy"}'),
+            (1,'playcaddy',4,'Original','File','C:/Games/start.exe','','',1,'{}'),
+            (1,'playcaddy',6,'Store','URL','steam://run/621','','',1,'{}'),
+            (1,'playcaddy',7,'Utility','URL','steam://open/settings','','',0,'{}')
+        """)?
+    let _ = playcaddy.jobs.enqueue(mut db, playcaddy.jobs.Request { plugin_id: "demo", kind: "fetch", priority: .Background }, 0)?
+    app
+}
+
+priv fn background_status(app: AppRuntime) -> playcaddy.model.JobStatus needs { std.sys.Fs } fails { AppError, bsqlite.Error, playcaddy.jobs.Error } {
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let jobs = app.queue.snapshot(mut db, 0)?
+    for job in jobs { if job.kind == "fetch" { return job.status } }
+    fail AppError.Jobs
+}
+
+@tag("db_native")
+test "pr14a: stale keys never dispatch and the deep link still selects the native nonzero default" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = action_profile()?
+        let calls = Mutex.new(ActionCalls {})
+        defer { let _ = Mutex.into_inner(move calls) }
+        provide { ActionHost(calls) } {
+            for (origin, ordinal) in [("missing", 4i64), ("playnite", 6), ("playcaddy", 99)] {
+                assert (try app.launch_game_action(1, origin, ordinal)).err() == .Some(.Launch)
+                assert app.take_said() == .Some("Esa acción ya no existe. Actualiza la ficha.")
+            }
+            assert calls.with({ c => c.tracked.is_empty() && c.helpers.is_empty() }) && app.active.is_none()
+            handle_deep_link(mut app, .LaunchGame("1"))?
+            let play = calls.with { c => c.tracked[0].clone() }
+            assert play.action_origin == "playcaddy" && play.action_ordinal == 4 && play.action_name == "Original"
+        }
+    }
+}
+
+@tag("db_native")
+test "pr14a: detached helpers leave the slot and queue free; exact play tracks the chosen executable and blocks helpers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = action_profile()?
+        let calls = Mutex.new(ActionCalls {})
+        defer { let _ = Mutex.into_inner(move calls) }
+        provide { ActionHost(calls) } {
+            app.launch_game_action(1, "playnite", 1)?
+            app.launch_game_action(1, "playcaddy", 7)?
+            assert calls.with({ c => c.tracked.is_empty() && c.helpers.len() == 2 && c.helpers[0].action_name == "Config" })
+            assert app.active.is_none() && !waits_for_store(app) && app.tracker.state == .Idle && background_status(app)? == .Queued
+            app.launch_game_action(1, "playnite", 4)?
+            let play = calls.with { c => c.tracked[0].clone() }
+            assert play.action_origin == "playnite" && play.action_ordinal == 4
+            assert play.target is .Executable { program, args, .. } && program == r"C:\Games\Doom\alt.exe" && args == ["--safe"]
+            assert app.active.is_some() && app.tracker.state == .Running && background_status(app)? == .Paused
+            assert (try app.launch_game_action(1, "playnite", 1)).err() == .Some(.Busy)
+            assert app.take_said() == .Some("Cierra el juego abierto antes de lanzar una acción auxiliar.")
+            assert calls.with({ c => c.helpers.len() == 2 })
+        }
+    }
+}
+
+@tag("db_native")
+test "pr14a: store detection blocks a helper even before a session exists" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, HandedOver } {
+        let app = action_profile()?
+        app.launch_game_action(1, "playcaddy", 6)?
+        assert waits_for_store(app) && app.active.is_none() && std.sys.Fs.read_text("/handed")? == "steam steam://run/621"
+        assert (try app.launch_game_action(1, "playnite", 1)).err() == .Some(.Busy)
+        assert app.take_said() == .Some("Cierra el juego abierto antes de lanzar una acción auxiliar.")
+    }
+}
+
+@tag("db_native")
+test "pr14a: failed play spawn rolls back the timer, tracker and pause" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, InboxProbe } {
+        let app = action_profile()?
+        assert (try app.launch_game_action(1, "playcaddy", 4)).err() == .Some(.Launch)
+        assert app.active.is_none() && app.tracker.state == .Idle && app.tracker.active_game_id.is_none()
+        assert played(app)?.is_empty() && background_status(app)? == .Queued
+    }
+}
+
+@tag("db_native")
+test "pr14a: save and reload retain order, exact repeats, imported ownership and the new default" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = action_profile()?
+        let before = app.metadata(1)?.actions
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let base = playcaddy.db.load_game_form(mut db, 1)?
+        assert base.action_choices() == before && before[0].is_default && before[0].ordinal == 4
+        let draft = base.clone()
+        assert draft.duplicate_action(2) == .Some(3) && draft.move_action(3, -3)
+        draft.actions.push(base.actions[1].clone())
+        playcaddy.db.save_game_form(mut db, base, draft, [])?
+        let saved = playcaddy.db.load_game_form(mut db, 1)?
+        assert [a.name.clone() for a in saved.actions] == ["Bogdy (copia)", "Config", "Original", "Bogdy", "Store", "Utility", "Original"]
+        assert saved.actions[0].origin == "playcaddy" && saved.actions[0].raw_json.is_empty()
+        assert saved.actions[0].path == saved.actions[3].path && saved.actions[0].arguments == saved.actions[3].arguments
+        assert saved.actions[3].origin == "playnite" && saved.actions[3].raw_json == r#"{"EmulatorProfileId":"legacy"}"#
+        let chosen = playcaddy.launch.resolve_stored_play_action(mut db, 1, .None, .None)?
+        assert chosen.name == "Bogdy (copia)" && chosen.ordinal == 0
+    }
+}
+
+test "pr14a: explicit selection plans the stored origin, refuses missing keys and protects pending store detection" {
+    let app = auth_app()?
+    let native = playcaddy.db.GameActionRecord { game_id: 1, origin: "playcaddy", ordinal: 4, name: "Original", action_type: "File",
+        path: "C:/Games/start.exe", arguments: "", working_dir: "", is_play_action: true, raw_json: "{}" }
+    let imported = playcaddy.db.GameActionRecord { origin: "playnite", path: "{InstallDir}/alt.exe", arguments: "--safe", ..native.clone() }
+    let records = [native, imported].to_vec()
+    let rec = playcaddy.launch.select_stored_play_action(1, records.view_of(), .Some("playnite"), .Some(4))?
+    let plan = plan_choice(mut app, rec, "Nova", "C:/Games")?
+    assert plan.action_ordinal == 4 && plan.action_origin == "playnite"
+    assert plan.target is .Executable { program, args, .. } && program == "C:/Games/alt.exe" && args == ["--safe"]
+    assert (try playcaddy.launch.select_stored_play_action(1, records.view_of(), .Some("gone"), .Some(4))).err() is .Some(.ActionNotFound { .. })
+    let helper = playcaddy.db.GameActionRecord { is_play_action: false, path: "steam://open/settings", arguments: "", ..rec }
+    let uri = plan_choice(mut app, helper, "Nova", "")?
+    assert uri.target is .UriScheme { scheme, .. } && scheme == "steam"
+    app.store_game = .Some(StoreGame { plan: uri, folders: ["C:/Games"], since_ns: 0, asked: 0, next_look: 1, seen: 0 })
+    assert (try plan_choice(mut app, helper, "Nova", "")).err() == .Some(.Busy)
+    assert app.take_said() == .Some("Cierra el juego abierto antes de lanzar una acción auxiliar.")
+}

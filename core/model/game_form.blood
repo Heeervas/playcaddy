@@ -15,8 +15,44 @@ pub struct NamedTarget {
 @derive(Eq, std.Json)
 pub struct TermList { pub role: str, pub names: Vec<str> = [] }
 
+/// Display only. The launch request carries the two keys, never a command or a classification.
+@derive(Eq, std.Json)
+pub struct GameActionChoice {
+    pub origin: str,
+    pub ordinal: i64,
+    pub name: str,
+    pub is_play_action: bool,
+    pub is_default: bool = false,
+}
+
+/// Shared by the launch selector and the menus, including ties between imported sources.
+pub fn compare_action_keys(origin: str, ordinal: i64, other: str, other_ordinal: i64) -> Ordering {
+    if ordinal != other_ordinal { return ordinal.cmp(other_ordinal) }
+    if origin == other { return .Equal }
+    if origin == "playcaddy" { return .Less }
+    if other == "playcaddy" { return .Greater }
+    std.text.cmp(origin, other)
+}
+
+pub fn ordered_action_choices(move choices: Vec<GameActionChoice>) -> Vec<GameActionChoice> {
+    choices.sort_by { a, b =>
+        if a.is_play_action == b.is_play_action { compare_action_keys(a.origin, a.ordinal, b.origin, b.ordinal) }
+        else if a.is_play_action { .Less } else { .Greater }
+    }
+    for i in 0..choices.len() {
+        choices[i].is_default = i == 0 && choices[i].is_play_action
+        if choices[i].name.trim().is_empty() {
+            choices[i].name = if choices[i].is_default { "Iniciar" } else { "Ejecutable ${i + 1}" }
+        }
+    }
+    move choices
+}
+
 @derive(Eq, std.Json)
 pub struct ActionForm {
+    /// Original keys, not indices in the editable list. A new row has no stored ordinal.
+    pub origin: str = "playcaddy",
+    pub ordinal: i64 = -1,
     pub name: str = "",
     /// "File", "URL" or "Emulator", as Playnite named them.
     pub kind: str = "File",
@@ -57,6 +93,41 @@ pub struct GameForm {
     pub roms: Vec<NamedTarget> = [],
     pub actions: Vec<ActionForm> = [],
     pub scripts: ScriptForm = ScriptForm {},
+}
+
+/// For the context menu's stored facts, not an unsaved draft.
+pub fn GameForm.action_choices(f: GameForm) -> Vec<GameActionChoice> {
+    ordered_action_choices([GameActionChoice { origin: a.origin.clone(), ordinal: a.ordinal, name: a.name.clone(),
+        is_play_action: a.is_play } for a in f.actions])
+}
+
+pub fn GameForm.move_action(mut f: GameForm, index: u64, delta: i64) -> bool {
+    if index >= f.actions.len() || delta == 0 { return false }
+    if delta < -index.to_i64() || delta >= (f.actions.len() - index).to_i64() { return false }
+    let target = (index.to_i64() + delta).to_u64()
+    let at = index
+    while at != target {
+        let next = if at < target { at + 1 } else { at - 1 }
+        f.actions.swap(at, next)
+        at = next
+    }
+    true
+}
+
+pub fn GameForm.duplicate_action(mut f: GameForm, index: u64) -> Option<u64> {
+    let .Some(copy) = f.actions.get_cloned(index) else { return .None }
+    copy.origin = "playcaddy"
+    copy.ordinal = -1
+    copy.raw_json = ""
+    let base = if copy.name.trim().is_empty() { "Ejecutable" } else { copy.name.trim() }
+    copy.name = "$base (copia)"
+    let n: u64 = 2
+    while f.actions.any({ a => a.name.trim() == copy.name }) {
+        copy.name = "$base (copia $n)"
+        n += 1
+    }
+    f.actions.insert(index + 1, move copy) catch { NotFound => return .None }
+    .Some(index + 1)
 }
 
 /// What stops a draft from being saved.
@@ -120,7 +191,7 @@ pub fn GameForm.follow(mine: GameForm, base: GameForm, now: GameForm) -> GameFor
         install_size: follow_value(mine.install_size, base.install_size, now.install_size),
         links: follow_targets(mine.links, base.links, now.links),
         roms: follow_targets(mine.roms, base.roms, now.roms),
-        actions: follow_list(mine.actions, base.actions, now.actions, { a, b => a == b }),
+        actions: follow_actions(mine.actions, base.actions, now.actions),
         scripts: ScriptForm {
             before: follow_value(mine.scripts.before, base.scripts.before, now.scripts.before),
             started: follow_value(mine.scripts.started, base.scripts.started, now.scripts.started),
@@ -142,23 +213,40 @@ pub fn follow_targets(mine: Vec<NamedTarget>, base: Vec<NamedTarget>, now: Vec<N
     follow_list(mine, base, now, { a, b => a.name == b.name && a.target == b.target })
 }
 
+/// A save renumbers actions; the saved ordinal must follow the row, not make it a new one.
+pub fn follow_actions(mine: Vec<ActionForm>, base: Vec<ActionForm>, now: Vec<ActionForm>) -> Vec<ActionForm> {
+    if mine == base { return now.clone() }
+    if now == base { return mine.clone() }
+    follow_list(mine, base, now, { a, b =>
+        a.origin == b.origin && a.raw_json == b.raw_json && a.name == b.name && a.kind == b.kind && a.path == b.path
+            && a.arguments == b.arguments && a.working_dir == b.working_dir && a.is_play == b.is_play
+    })
+}
+
+/// Match occurrences, not membership: one old row cannot account for two equal copies.
+priv fn claim_row<T>(rows: Vec<T>, mut used: Vec<bool>, item: T, same: |T, T| -> bool) -> Option<u64> {
+    for i in 0..rows.len() {
+        if !used[i] && same(rows[i], item) {
+            used[i] = true
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 pub fn follow_list<T: std.Clone>(mine: Vec<T>, base: Vec<T>, now: Vec<T>, same: |T, T| -> bool) -> Vec<T> {
     let out: Vec<T> = []
+    let old = Vec.filled<bool>(base.len(), false)
     let used = Vec.filled<bool>(now.len(), false)
     for item in mine {
-        let found: Option<u64> = .None
-        for i in 0..now.len() { if found.is_none() && !used[i] && same(now[i], item) { found = .Some(i) } }
-        if found is .Some(i) {
-            used[i] = true
+        let existed = claim_row(base, mut old, item, same).is_some()
+        if claim_row(now, mut used, item, same) is .Some(i) {
             out.push(now[i].clone())
-        } else if base.find_index({ b => same(b, item) }).is_none() { out.push(item.clone()) }
+        } else if !existed { out.push(item.clone()) }
     }
-    // What the record has gained since. What was there before and he does not have, he took away.
-    let known = Vec.filled<bool>(base.len(), false)
+    // Unmatched old rows were removed in the draft. Only append genuinely new arrivals.
     for i in 0..now.len() {
-        let old: Option<u64> = .None
-        for j in 0..base.len() { if old.is_none() && !known[j] && same(base[j], now[i]) { old = .Some(j) } }
-        if old is .Some(j) { known[j] = true } else if !used[i] { out.push(now[i].clone()) }
+        if !used[i] && claim_row(base, mut old, now[i], same).is_none() { out.push(now[i].clone()) }
     }
     out
 }
