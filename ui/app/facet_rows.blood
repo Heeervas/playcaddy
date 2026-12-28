@@ -94,7 +94,8 @@ priv fn empty_note(mut live: Live) -> playcaddy.renderer.EmptyNote {
         .Favorites => "Estás viendo solo tus favoritos.",
         .Hidden => "Estás viendo solo los juegos ocultos.",
         .Store(name) => "Estás viendo solo los juegos de $name.",
-        _ => "Estás viendo solo tus partidas recientes.",
+        .FilterPreset(1) => "Estás viendo solo tus partidas recientes.",
+        _ => "Estás viendo solo una parte de tu biblioteca.",
     }
     let title = if narrowed && !query.is_empty() { "Ningún juego cumple los filtros y la búsqueda" }
         else if narrowed { "Ningún juego cumple todos los filtros" }
@@ -183,10 +184,12 @@ priv fn FacetRows.heading(mut out: FacetRows, panel: FacetsPanel, section: Facet
 }
 
 priv fn build_facets(mut live: Live) {
+    let empty = if live.desktop.nav.item_ids.is_empty() { empty_note(mut live) } else { playcaddy.renderer.EmptyNote {} }
     let model = live.desktop.facets
-    let view = playcaddy.renderer.FacetsView { loaded: model.is_loaded(), scroll: live.state.chrome.facets.scroll, empty: live.state.chrome.facets.empty.clone() }
+    let view = playcaddy.renderer.FacetsView { loaded: model.is_loaded(), failed: live.facets.failed, scroll: live.state.chrome.facets.scroll, empty }
     for pick in model.picks {
         view.chips.push(if model.index.find(pick.facet, pick.key) is .Some(value) { chip_words(model.index.values[value.to_u64()]) } else { "${facet_title(pick.facet)} que ya no existe" })
+        if pick.facet == .Store && model.index.find(pick.facet, pick.key) is .Some(value) { view.stores.push(value_words(model.index.values[value.to_u64()])) }
     }
     if live.facets.active is .Some(shown) { view.skipped = shown.unapplied.len() }
     let out = FacetRows {}
@@ -209,11 +212,46 @@ priv fn build_facets(mut live: Live) {
         } }
     }
     live.facets.stale = false
+    live.facets_seen = live.desktop.facets.revision
+    let was = cursor_place(live)
     live.facets.acts = std.mem.replace(mut out.acts, [])
     view.rows = std.mem.replace(mut out.rows, [])
-    let foot = playcaddy.renderer.facets_foot(live.state.chrome, live.state.last_viewport.width).len()
-    live.facets.cursor = std.num.min(live.facets.cursor, (view.rows.len() + foot).saturating_sub(1))
     live.state.chrome.facets = move view
+    settle_cursor(mut live, was)
+}
+
+/// What the cursor is on, told so that it can be found again among other rows.
+priv struct CursorPlace { key: str = "", box_of: FacetAct = .Nothing, button: Option<playcaddy.renderer.FacetsMsg> = .None }
+
+priv fn cursor_place(live: Live) -> CursorPlace {
+    let rows = live.state.chrome.facets.rows
+    let at = live.facets.cursor
+    if rows.get_view(at) is .Some(row) {
+        let act = act_at(live.facets.acts, at)
+        return CursorPlace { key: row.key.clone(), box_of: if act is .Type(_) { act } else { .Nothing } }
+    }
+    let foot = playcaddy.renderer.facets_foot(live.state.chrome, live.state.last_viewport.width)
+    CursorPlace { button: if foot.get_view(at - rows.len()) is .Some(b) { .Some(b.1) } else { .None } }
+}
+
+/// Back on the same row or button, else on the nearest one that does something.
+priv fn settle_cursor(mut live: Live, was: CursorPlace) {
+    let acts = live.facets.acts
+    let rows = live.state.chrome.facets.rows
+    let foot = playcaddy.renderer.facets_foot(live.state.chrome, live.state.last_viewport.width)
+    let count = acts.len() + foot.len()
+    let same: Option<u64> = if live.facets.typing != .Nothing { acts.find_index({ a => a == .Type(live.facets.typing) }) } else { .None }
+    // The box left with its section.
+    if same.is_none() { live.facets.typing = .Nothing }
+    if same.is_none() && !was.key.is_empty() { same = rows.find_index({ r => r.key == was.key }) }
+    if same.is_none() && was.box_of != .Nothing { same = acts.find_index({ a => a == was.box_of }) }
+    if same.is_none() && was.button is .Some(msg) && foot.find_index({ b => b.1 == msg }) is .Some(i) { same = .Some(acts.len() + i) }
+    let at = same ?? std.num.min(live.facets.cursor, count.saturating_sub(1))
+    if at < acts.len() && acts[at] == .Nothing {
+        at = next_stop(acts, count, at, true)
+        if at < acts.len() && acts[at] == .Nothing { at = next_stop(acts, count, at, false) }
+    }
+    live.facets.cursor = at
 }
 
 priv fn chosen_words(model: playcaddy.desktop.FacetModel, facets: [playcaddy.desktop.Facet]) -> str {
@@ -226,7 +264,8 @@ priv fn chosen_words(model: playcaddy.desktop.FacetModel, facets: [playcaddy.des
 }
 
 priv fn value_row(model: playcaddy.desktop.FacetModel, value: u32, mut out: FacetRows) {
-    out.add(.Value(value), playcaddy.renderer.FacetRow { kind: .Value, key: "value-$value", label: value_words(model.index.values[value.to_u64()]),
+    let of = model.index.values[value.to_u64()]
+    out.add(.Value(value), playcaddy.renderer.FacetRow { kind: .Value, key: "value-${playcaddy.desktop.facet_setting(of.facet)}-${of.key}", label: value_words(of),
         count: .Some(model.counts[value.to_u64()].to_u64()), on: model.has(value) })
 }
 
@@ -278,7 +317,10 @@ priv fn preset_rows(live: Live, mut out: FacetRows) {
         if !open { continue }
         if !p.is_own { out.add(.Hide(listed[n]), playcaddy.renderer.FacetRow { kind: .Action, key: "hide", label: if p.is_hidden { "Volver a mostrar este filtro" } else { "Ocultar este filtro" } }) }
         else {
-            if panel.typing == .Rename(p.id) { out.add(.Type(panel.typing), playcaddy.renderer.FacetRow { kind: .Name, key: "rename-box", label: panel.name.clone(), note: "Nombre nuevo" }) }
+            if panel.typing == .Rename(p.id) {
+                out.add(.Type(panel.typing), playcaddy.renderer.FacetRow { kind: .Name, key: "rename-box", label: panel.name.clone(), note: "Nombre nuevo" })
+                refused_row(panel, mut out)
+            }
             else { out.add(.Type(.Rename(p.id)), playcaddy.renderer.FacetRow { kind: .Action, key: "rename", label: "Cambiar el nombre" }) }
             out.add(.Delete(p.id), playcaddy.renderer.FacetRow { kind: .Action, key: "delete", label: if panel.asks_delete { "Pulsa otra vez para borrarlo" } else { "Borrar este filtro" } })
         }
@@ -286,5 +328,12 @@ priv fn preset_rows(live: Live, mut out: FacetRows) {
     if !open { return }
     if listed.len() > FIRST_PRESETS + 2 { out.add(.ShowAll(.Presets), playcaddy.renderer.FacetRow { kind: .Action, key: "all-presets", label: if whole { "Ver menos" } else { "Ver los ${listed.len()}" } }) }
     if hidden > 0 { out.add(.ShowHidden, playcaddy.renderer.FacetRow { kind: .Action, key: "hidden", label: if panel.shows_hidden { "No mostrar los ocultos" } else if hidden == 1 { "Mostrar el oculto" } else { "Mostrar los $hidden ocultos" } }) }
-    if panel.typing == .Save { out.add(.Type(.Save), playcaddy.renderer.FacetRow { kind: .Name, key: "save-box", label: panel.name.clone(), note: "Nombre del filtro" }) }
+    if panel.typing == .Save {
+        out.add(.Type(.Save), playcaddy.renderer.FacetRow { kind: .Name, key: "save-box", label: panel.name.clone(), note: "Nombre del filtro" })
+        refused_row(panel, mut out)
+    }
+}
+
+priv fn refused_row(panel: FacetsPanel, mut out: FacetRows) {
+    if panel.refused { out.add(.Nothing, playcaddy.renderer.FacetRow { kind: .Note, key: "refused", label: "Ya tienes un filtro con ese nombre." }) }
 }
