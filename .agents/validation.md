@@ -24,10 +24,10 @@ Run from the checkout root in 64-bit Windows PowerShell against the **staged rel
 
 ```powershell
 New-Item -ItemType File -Path (Join-Path $copy '.playcaddy-bench')
-powershell -NoProfile -File .\scripts\win-e2e-smoke.ps1 -InstallDir $stage -BenchDataDir $copy -BuildDir $build -RepoDir . -Interactive
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\win-e2e-smoke.ps1 -InstallDir $stage -BenchDataDir $copy -BuildDir $build -RepoDir . -Interactive
 ```
 
-Require exit 0. The script checks the signed x64 loader and actual runtime, help, stray executables (`-BuildDir`), and native WebView contracts and on-disk WAL refresh (`-RepoDir`, frozen Blood dependencies). Both optional directories should be supplied for release evidence. Blood 0.0.25 may match no `webview` titles; only then the script selects the test file directly.
+Require exit 0. The script checks the Microsoft-signed x64 loader and actual runtime, help, stray `PlayCaddy*.exe` duplicates under `-BuildDir` (excluding `$stage\PlayCaddy.exe`), and native WebView contracts and on-disk WAL refresh (`-RepoDir`, frozen Blood dependencies). Both optional directories should be supplied for release evidence. Blood 0.0.25 may match no `webview` titles; only then the script selects the test file directly.
 
 Use `-Interactive` on an approved 2560×1440 @ 144 Hz desktop for the windowed benchmark. Omitting it measures headless work only, **not GPU presentation**. Both require 60 frames, frame and loop p99 ≤ 6,900 µs and sampled private working set ≤ 120 MiB. This smoke does not replace sustained `G-PERF-FINAL`.
 

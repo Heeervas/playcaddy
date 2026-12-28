@@ -42,7 +42,11 @@ function Assert-BenchCopy([string]$Path) {
 
 function Assert-Loader([string]$Path) {
     if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'Missing WebView2Loader.dll' }
-    if ((Get-AuthenticodeSignature -LiteralPath $Path).Status -ne 'Valid') { throw 'Invalid loader signature' }
+    $sig = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($sig.Status -ne 'Valid' -or !$sig.SignerCertificate -or
+        $sig.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+        throw 'Invalid or non-Microsoft loader signature'
+    }
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
     try {
         if ($reader.ReadUInt16() -ne 0x5A4D) { throw 'Missing MZ header' }

@@ -125,7 +125,7 @@ priv fn parse_query(search: str) -> Query {
         match word.ascii_lower_str() {
             "!fav" | "!favoritos" => q.favorites = true,
             "!installed" | "!instalados" | "!inst" => q.installed = true,
-            "!open" | "!details" | "!detalles" => q.verb = "game",
+            "!open" | "!details" | "!detalles" => q.verb = "details",
             "!fs" | "!fullscreen" => q.verb = "fullscreen",
             _ => words.push(move word),
         }
@@ -204,7 +204,7 @@ priv fn query(path: str, text: str) -> Vec<Row> needs { std.sys.Fs } {
 
 priv fn valid_uri(uri: str) -> bool {
     if uri.len() > 64 { return false }
-    for verb in ["launch", "game", "fullscreen", "favorite"] {
+    for verb in ["launch", "details", "fullscreen", "favorite"] {
         let prefix = "playcaddy://$verb/"
         if !uri.starts_with(prefix) || uri.len() == prefix.len() { continue }
         for i in prefix.len()..uri.len() {
@@ -223,8 +223,7 @@ priv fn launch_command(config: Settings, uri: str) -> Option<std.sys.Command> {
         cmd.args.push(config.data_dir.clone())
     }
     cmd.args.push("--uri")
-    // Flux calls it game; the current PlayCaddy CLI spells this verb details.
-    cmd.args.push(uri.replace("//game/", "//details/"))
+    cmd.args.push(uri.clone())
     .Some(move cmd)
 }
 
@@ -266,24 +265,34 @@ priv fn rpc_error(id: str, code: i64, message: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
 }
 
-priv fn handle(line: [u8], config: Settings) -> str needs { std.sys.Fs, std.sys.Process } {
-    let request = std.json.Value.parse_bytes(line) ?? { return rpc_error("null", -32700, "Parse error") }
+priv struct Step {
+    reply: str = "",
+    stop: bool = false,
+}
+
+priv fn handle(line: [u8], config: Settings) -> Step needs { std.sys.Fs, std.sys.Process } {
+    let request = std.json.Value.parse_bytes(line) ?? { return Step { reply: rpc_error("null", -32700, "Parse error") } }
     let method = field(request, "method") ?? ""
     if field(request, "jsonrpc") != .Some("2.0") || method.is_empty() {
-        return rpc_error("null", -32600, "Invalid Request")
+        return Step { reply: rpc_error("null", -32600, "Invalid Request") }
+    }
+    // Exit immediately on close/reload_data so Flux does not escalate to Process.Kill(true)
+    // and accidentally terminate a recently launched PlayCaddy child.
+    if method == "close" || method == "reload_data" {
+        return Step { stop: true }
     }
     if request.get_view("id") is .Some(token) {
-        if !(token.is_number() || token.is_str() || token.is_null()) { return rpc_error("null", -32600, "Invalid id") }
-        return dispatch(request, method, token.encode(), config)
+        if !(token.is_number() || token.is_str() || token.is_null()) { return Step { reply: rpc_error("null", -32600, "Invalid id") } }
+        return Step { reply: dispatch(request, method, token.encode(), config) }
     }
     // Notifications use the same validation, but never produce a reply.
     let _ = dispatch(request, method, "null", config)
-    ""
+    Step {}
 }
 
 priv fn dispatch(request: std.json.Value, method: str, id: str, config: Settings) -> str needs { std.sys.Fs, std.sys.Process } {
     let result = match method {
-        "initialize" | "reload_data" | "close" => "null",
+        "initialize" => "null",
         "context_menu" => r#"{"result":[]}"#,
         "query" | "launch" | "execute" => {
             let params = request.get_view("params") ?? { return rpc_error(id, -32602, "Missing params") }
@@ -309,9 +318,14 @@ priv fn serve(config: Settings) needs { std.sys.Stdio, std.sys.Fs, std.sys.Proce
     while std.sys.Stdio.read_in(mut chunk)? > 0 {
         for byte in chunk.view_of() {
             if byte == '\n' {
-                let reply = if line.len() > limit { rpc_error("null", -32600, "Line too long") } else { handle(line, config) }
-                if !reply.is_empty() { std.sys.Stdio.write_out("$reply\n")? }
+                let step = if line.len() > limit {
+                    Step { reply: rpc_error("null", -32600, "Line too long") }
+                } else {
+                    handle(line, config)
+                }
+                if !step.reply.is_empty() { std.sys.Stdio.write_out("${step.reply}\n")? }
                 line.clear()
+                if step.stop { return }
             } else if line.len() <= limit { line.push_byte(byte) }
         }
         chunk.clear()
@@ -329,7 +343,7 @@ pub fn main() -> u8 {
 test "query modifiers compose in either language without swallowing titles" {
     for input in ["!FAV Café !installed !details", "!instalados !detalles !favoritos café", "!open !inst\t!fav Cafe"] {
         let q = parse_query(input)
-        assert q.favorites && q.installed && q.verb == "game" && q.terms == ["cafe"]
+        assert q.favorites && q.installed && q.verb == "details" && q.terms == ["cafe"]
     }
     for flag in ["!fs", "!fullscreen"] { assert parse_query(flag).verb == "fullscreen" }
     assert parse_query("pc building").text == "pc building"
@@ -338,17 +352,17 @@ test "query modifiers compose in either language without swallowing titles" {
 
 test "only short decimal game links become process arguments" {
     let config = Settings { data_dir: "test profile" }
-    for verb in ["launch", "fullscreen", "favorite"] {
+    for verb in ["launch", "details", "fullscreen", "favorite"] {
         let uri = "playcaddy://$verb/12"
         let .Some(cmd) = launch_command(config, uri) else { fail NotFound {} }
         assert cmd.args == ["--data-dir", "test profile", "--uri", uri]
     }
-    let .Some(details) = launch_command(Settings {}, "playcaddy://game/7") else { fail NotFound {} }
+    let .Some(details) = launch_command(Settings {}, "playcaddy://details/7") else { fail NotFound {} }
     assert details.args == ["--uri", "playcaddy://details/7"]
-    let bound = "playcaddy://game/12345678901234567890123456789012345678901234567"
+    let bound = "playcaddy://details/12345678901234567890123456789012345678901234"
     assert bound.len() == 64 && valid_uri(bound)
-    for uri in ["${bound}8", "playcaddy://launch/", "playcaddy://launch/1?of=2", "playcaddy://game/-1",
-        "playcaddy://fullscreen/１", "playcaddy://favorite/2\n", "playcaddy://auth/9", "playcaddy://details/1",
+    for uri in ["${bound}8", "playcaddy://launch/", "playcaddy://launch/1?of=2", "playcaddy://details/-1",
+        "playcaddy://fullscreen/１", "playcaddy://favorite/2\n", "playcaddy://auth/9", "playcaddy://game/1",
         "file://launch/2", "playcaddy://launch/1 --help", "playcaddy://launch/1\0"] {
         assert launch_command(config, uri).is_none()
     }
@@ -416,12 +430,26 @@ test "RPC distinguishes malformed requests, invalid action arguments and spawn f
             (r#"{"id":1,"method":"query"}"#, -32600),
             (r#"{"jsonrpc":"2.0","id":1,"method":"unknown"}"#, -32601),
             (r#"{"jsonrpc":"2.0","id":1,"method":"launch","params":["playcaddy://launch/1","--help"]}"#, -32602),
-            (r#"{"jsonrpc":"2.0","id":1,"method":"launch","params":[["playcaddy://game/1?bad"]]}"#, -32602),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"launch","params":[["playcaddy://details/1?bad"]]}"#, -32602),
             // Process.Test denies native spawn. A valid action must reach that boundary.
-            (r#"{"jsonrpc":"2.0","id":1,"method":"execute","params":[["playcaddy://game/1"]]}"#, -32000),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"execute","params":[["playcaddy://details/1"]]}"#, -32000),
         ] {
-            let response = std.json.Value.parse(handle(request, config))?
+            let step = handle(request, config)
+            assert !step.stop
+            let response = std.json.Value.parse(step.reply)?
             assert response.get("error")?.get("code")?.as_i64() == .Some(code)
+        }
+    }
+}
+
+test "close and reload_data exit serve cleanly without replying" {
+    for method in ["close", "reload_data"] {
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+            let config = Settings {}
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\"}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"query\",\"params\":[\"\"]}\n")
+            serve(config)?
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
         }
     }
 }
@@ -432,6 +460,6 @@ test "default path and missing index" {
         let .Some(config) = settings() else { fail NotFound {} }
         assert config.projection_path == std.path.join(std.path.join("Local", "PlayCaddy"), "flow.json")
         let empty = handle(r#"{"jsonrpc":"2.0","id":1,"method":"query","params":[""]}"#, config)
-        assert std.json.Value.parse(empty)?.get("result")?.get("result")?.len() == 0
+        assert !empty.stop && std.json.Value.parse(empty.reply)?.get("result")?.get("result")?.len() == 0
     }
 }
