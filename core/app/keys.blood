@@ -10,6 +10,8 @@ priv const MAX_VALUE: u64 = 1024
 pub service PluginKeys {
     fn seal(binding: str, secret: std.Redacted<str>) -> Option<Vec<u8>>;
     fn open(binding: str, sealed: Vec<u8>) -> Option<std.Redacted<str>>;
+    fn pkce() -> Option<SignInProof> { .None }
+    fn webview(provider: str, url: str, callback: str, title: str) -> SignInWindow { .Unsupported }
 }
 
 /// One field as his card shows it. `value` is empty for a secret, of which only `stored` is known.
@@ -142,6 +144,13 @@ priv fn give_handle(app: AppRuntime, mut run: PluginRun, params: str) -> HostAns
     let c = std.json.Cursor.new(params)
     let provider = c.str_or("provider", "") ?? ""
     let signs_in = json_field(c, "flow") != "null" || (c.bool_or("interactive", false) ?? false)
+    if playcaddy.auth.store_auth_spec(provider) is .Some(spec) {
+        if !owns_session(run.manifest, spec, provider) { return .Refuse(.PermissionDenied) }
+        // A passive account probe must not override errors or retries of the local scan.
+        let status = app.store_auth_status(provider)
+        if signs_in && !(status is .Connected(_)) { run.excuse = signin_message(spec) }
+        return give_store_handle(mut run, spec, provider, app.keys_changed, status)
+    }
     let found: Keys = if signs_in { .NoField } else { keys_of(app, run.manifest, provider)? }
     match found {
         .NoField => {
@@ -175,8 +184,12 @@ priv enum Added {
 /// Adds the provider's keys to a request whose host is already checked against the manifest.
 priv fn add_keys(app: AppRuntime, runner: PluginRunner, m: playcaddy.model.PluginManifest, bare: WebRequest, provider: str) -> Added
     needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    if provider.is_empty() { return .Whole { request: bare.clone(), secrets: [] } }
+    if provider.starts_with("auth_session:") {
+        let .Some(spec) = session_for_slot(m, provider, app.keys_changed) else { return .Not(.PermissionDenied) }
+        return add_session(m, bare, spec, read_session(app, spec))
+    }
     let request = bare.clone()
-    if provider.is_empty() { return .Whole { request, secrets: [] } }
     let values = match keys_of(app, m, provider)? { .Ready(v) => v.clone(), _ => return .Not(.PermissionDenied) }
     let host = host_of(request.url)
     let secrets: Vec<std.Redacted<str>> = []
@@ -294,7 +307,13 @@ priv fn blanked(body: Vec<u8>, forms: Vec<str>) -> Vec<u8> {
 
 priv fn begins(body: Vec<u8>, at: u64, form: Vec<u8>) -> bool {
     if at + form.len() > body.len() { return false }
-    for i in 0..form.len() { if body[at + i] != form[i] { return false } }
+    for i in 0..form.len() {
+        if body[at + i] == form[i] { continue }
+        // A server can use either case for each percent escape without changing
+        // the case of the token's letters. Do not fold the token itself.
+        let escaped = (i >= 1 && form[i - 1] == '%') || (i >= 2 && form[i - 2] == '%')
+        if !escaped || std.text.ascii_lower(body[at + i]) != std.text.ascii_lower(form[i]) { return false }
+    }
     true
 }
 
@@ -314,4 +333,185 @@ priv fn percent_text(text: str) -> str {
     let out = ""
     std.enc.push_percent_decode(mut out, text) catch { std.Malformed { .. } => return text.clone() }
     out
+}
+
+// ---- Store accounts ----
+
+@derive(Eq)
+pub enum StoreAuthStatus { Connected { updated_at: str }, NotConnected, Expired }
+
+priv enum StoreSession { Active { token: std.Redacted<str>, updated_at: str }, Missing, Expired }
+
+/// The profile lock serializes changes. Never use a plugin-controlled path for these files.
+priv fn session_path(app: AppRuntime, spec: playcaddy.auth.StoreAuthSpec) -> str {
+    std.path.join(app.root, "auth-${spec.provider}.dpapi")
+}
+
+priv const MAX_SEALED_SESSION: u64 = 65_536
+
+priv fn valid_session_token(spec: playcaddy.auth.StoreAuthSpec, value: std.Redacted<str>) -> bool {
+    let text: view str = value.expose()
+    if text.len() < MIN_SECRET || text.len() > 8192 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b >= 127 { return false }
+    }
+    if spec.header == .XboxLive {
+        let .Ok(separator) = (try text.find(";")) else { return false }
+        if separator == 0 || text.len() - separator - 1 < MIN_SECRET || text[separator + 1..].contains(";") { return false }
+    }
+    true
+}
+
+/// Seal both timestamps with the token so editing a date cannot prolong a session.
+/// Neither RFC 3339 nor a credential can contain the line separator.
+priv fn seal_session(spec: playcaddy.auth.StoreAuthSpec, token: std.Redacted<str>, expires_at: str, now: std.time.Timestamp) -> Vec<u8>
+    needs { PluginKeys } fails { AppError } {
+    if !valid_session_token(spec, token) || expires_at.len() > 64 { fail AppError.InvalidAction }
+    if !expires_at.is_empty() && (try std.time.parse_rfc3339(expires_at)).is_err() { fail AppError.InvalidAction }
+    let data = std.Redacted.new("${std.time.format_rfc3339(now)}\n$expires_at\n${token.expose()}")
+    let .Some(sealed) = PluginKeys.seal(spec.binding, data) else { fail AppError.Auth }
+    if sealed.is_empty() || sealed.len() > MAX_SEALED_SESSION { fail AppError.Auth }
+    sealed.clone()
+}
+
+priv fn open_session(spec: playcaddy.auth.StoreAuthSpec, sealed: Vec<u8>, now: std.time.Timestamp) -> StoreSession needs { PluginKeys } {
+    if sealed.is_empty() || sealed.len() > MAX_SEALED_SESSION { return .Missing }
+    let .Some(data) = PluginKeys.open(spec.binding, sealed) else { return .Missing }
+    let fields = data.expose().to_owned().split("\n")
+    if fields.len() != 3 || (try std.time.parse_rfc3339(fields[0])).is_err() { return .Missing }
+    let token = std.Redacted.new(fields[2].clone())
+    if !valid_session_token(spec, token) { return .Missing }
+    if !fields[1].is_empty() {
+        let .Ok(expiry) = (try std.time.parse_rfc3339(fields[1])) else { return .Missing }
+        if expiry.ns <= now.ns { return .Expired }
+    }
+    .Active { token, updated_at: fields[0].clone() }
+}
+
+priv fn read_session(app: AppRuntime, spec: playcaddy.auth.StoreAuthSpec) -> StoreSession needs { std.sys.Fs, std.sys.Clock, PluginKeys } {
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(session_path(app, spec), MAX_SEALED_SESSION)) else { return .Missing }
+    open_session(spec, std.bytes.Bytes.into_vec(move bytes), std.sys.Clock.wall())
+}
+
+pub fn AppRuntime.store_auth_status(app: AppRuntime, provider: str) -> StoreAuthStatus needs { std.sys.Fs, std.sys.Clock, PluginKeys } {
+    let .Some(spec) = playcaddy.auth.store_auth_spec(provider) else { return .NotConnected }
+    match read_session(app, spec) {
+        .Active { updated_at, .. } => .Connected(updated_at.clone()),
+        .Missing => .NotConnected,
+        .Expired => .Expired,
+    }
+}
+
+/// `expires_at` is RFC 3339, or empty when the provider gives no expiry.
+pub fn AppRuntime.save_store_session(mut app: AppRuntime, provider: str, token: std.Redacted<str>, expires_at: str)
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let .Some(spec) = playcaddy.auth.store_auth_spec(provider) else { fail AppError.InvalidAction }
+    let sealed = seal_session(spec, token, expires_at, std.sys.Clock.wall())?
+    commit_session(mut app, spec, .Some(sealed))?
+}
+
+pub fn AppRuntime.clear_store_session(mut app: AppRuntime, provider: str) needs { std.sys.Fs } fails { AppError } {
+    let .Some(spec) = playcaddy.auth.store_auth_spec(provider) else { fail AppError.InvalidAction }
+    commit_session(mut app, spec, .None)?
+}
+
+/// Invalidate issued slots only after the new profile state is durable.
+priv fn commit_session(mut app: AppRuntime, spec: playcaddy.auth.StoreAuthSpec, sealed: Option<Vec<u8>>) needs { std.sys.Fs } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let path = session_path(app, spec)
+    if sealed is .Some(bytes) {
+        std.sys.Fs.write_atomic(path, bytes) catch { _ => fail AppError.Auth }
+    } else {
+        std.sys.Fs.remove(path) catch { e => if e.kind != .NotFound { fail AppError.Auth } }
+    }
+    app.keys_changed += 1
+}
+
+priv fn owns_session(m: playcaddy.model.PluginManifest, spec: playcaddy.auth.StoreAuthSpec, scope: str) -> bool {
+    m.id == "${spec.provider}-library" && playcaddy.plugins.allows(m, "auth.request", scope)
+}
+
+priv fn session_for_slot(m: playcaddy.model.PluginManifest, slot: str, generation: u64) -> Option<playcaddy.auth.StoreAuthSpec> {
+    let fields = slot.split(":")
+    if fields.len() != 3 || fields[0] != "auth_session" || fields[2] != "$generation" { return .None }
+    let spec = playcaddy.auth.store_auth_spec(fields[1])?
+    if !owns_session(m, spec, fields[1]) { return .None }
+    .Some(spec)
+}
+
+priv fn signin_message(spec: playcaddy.auth.StoreAuthSpec) -> str {
+    "Inicia sesión en ${spec.display_name} desde Ajustes para sincronizar tu biblioteca en la nube"
+}
+
+/// No webview in a plugin job, even when it asks for an interactive login. Settings owns that action.
+priv fn give_store_handle(mut run: PluginRun, spec: playcaddy.auth.StoreAuthSpec, scope: str, generation: u64, status: StoreAuthStatus) -> HostAnswer {
+    if !(status is .Connected(_)) {
+        return .Reply("{\"ok\":false,\"needs_signin\":true,\"provider\":\"${spec.provider}\",\"message\":${std.json.encode(signin_message(spec))}}")
+    }
+    // The v1 HTTP broker accepts only key-N. Its run-local slot holds no secret and
+    // cannot acquire another account after a sign-out or replacement.
+    let slot = "auth_session:$scope:$generation"
+    if !run.handles.contains(slot) { run.handles.push(slot.clone()) }
+    .Reply("{\"ok\":true,\"handle\":\"key-${run.handles.find_index({ h => h == slot }) ?? 0}\"}")
+}
+
+priv fn add_session(m: playcaddy.model.PluginManifest, bare: WebRequest, spec: playcaddy.auth.StoreAuthSpec, session: StoreSession) -> Added {
+    if playcaddy.plugins.authorize_https(m, bare.url).is_none() || !spec.api_hosts.contains(host_of(bare.url)) { return .Not(.HostNotAllowed) }
+    let .Active { token, .. } = session else { return .Not(.PermissionDenied) }
+    let request = bare.clone()
+    request.headers.push(("Authorization", spec.authorization(token)))
+    let secrets: Vec<std.Redacted<str>> = [token.clone()]
+    if spec.header == .XboxLive {
+        // XBL3.0 carries the user hash and the ticket. Also redact the ticket alone.
+        let credential: view str = token.expose()
+        let .Ok(separator) = (try credential.find(";")) else { return .Not(.PermissionDenied) }
+        secrets.push(std.Redacted.new(credential[separator + 1..].clone()))
+    }
+    .Whole { request, secrets }
+}
+
+pub struct SignInProof { pub state: str, pub challenge: str, pub verifier: std.Redacted<str> }
+pub enum SignInWindow { Callback(std.Redacted<str>), Cancelled, TimedOut, Unsupported, CleanupFailed, Failed }
+/// A code is for the provider's token exchange only. Never persist one as an API session.
+pub enum SignInResult { Exchange(playcaddy.auth.Exchange), Cancelled, TimedOut, Unsupported, NotConfigured, CleanupFailed, Failed }
+
+/// Explicit Settings action, on a worker thread only. Public app registrations belong to
+/// the distribution, not the plugin. No private client secret belongs in a desktop app.
+pub fn begin_store_webview_signin(provider: str) -> SignInResult needs { PluginKeys, std.sys.Env, std.sys.Clock } {
+    let .Some(spec) = playcaddy.auth.store_auth_spec(provider) else { return .Unsupported }
+    let .Some(proof) = PluginKeys.pkce() else { return .Unsupported }
+    let client = std.sys.Env.var("PLAYCADDY_${std.text.upper(spec.provider)}_CLIENT_ID") ?? ""
+    if client.is_empty() || client.len() > 256 { return .NotConfigured }
+    let broker = playcaddy.auth.Broker.new()
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let .Some(url) = start_store_login(mut broker, spec, proof, client, now) else { return .Failed }
+    let result = PluginKeys.webview(spec.provider, url, spec.callback_prefix, "PlayCaddy — ${spec.display_name}")
+    finish_store_login(mut broker, result, std.sys.Clock.wall().ns / 1_000_000_000)
+}
+
+priv fn start_store_login(mut broker: playcaddy.auth.Broker, spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, client: str, now: i64) -> Option<str> {
+    let login = playcaddy.auth.Login { provider: spec.provider.clone(), flow: .WebView2Fallback, state: proof.state.clone(),
+        challenge: proof.challenge.clone(), verifier: proof.verifier.clone(), expires_at_s: now + 300 }
+    if !spec.start_url.starts_with("https://") || !spec.auth_hosts.contains(host_of(spec.start_url)) { return .None }
+    if (try broker.begin(move login, now)).is_err() { return .None }
+    let url = "${spec.start_url}?response_type=code&client_id=${percent(client)}&redirect_uri=${percent(spec.callback_prefix)}"
+    url.push("&state=${proof.state}&code_challenge=${proof.challenge}&code_challenge_method=S256")
+    .Some(url)
+}
+
+priv fn finish_store_login(mut broker: playcaddy.auth.Broker, result: SignInWindow, now: i64) -> SignInResult {
+    defer broker.cancel()
+    match result {
+        .Callback(callback) => {
+            let .Ok(exchange) = (try broker.consume(callback.expose(), now)) else { return .Failed }
+            .Exchange(exchange.clone())
+        },
+        .Cancelled => .Cancelled,
+        .TimedOut => .TimedOut,
+        .Unsupported => .Unsupported,
+        .CleanupFailed => .CleanupFailed,
+        .Failed => .Failed,
+    }
 }
