@@ -1,0 +1,288 @@
+/// What a plugin may read of the library, as the JSON it receives.
+namespace playcaddy.db
+
+/// A reply travels as one line of at most 1 MiB. Past this size the page ends and says there is more.
+priv const MAX_REPLY: u64 = 900_000
+
+/// Which rows a plugin asked for, and which parts of each.
+@derive(Eq)
+pub struct GameQuery {
+    pub game_id: i64 = 0,
+    pub game_ids: Vec<i64> = [],
+    pub product_id: str = "",
+    pub after_id: i64 = 0,
+    pub offset: i64 = 0,
+    /// Zero is every game that fits in one reply.
+    pub limit: i64 = 0,
+    pub include_hidden: bool = false,
+    pub hide_secondary_duplicates: bool = false,
+    pub include_duplicates: bool = false,
+    pub include_media: bool = false,
+    /// Empty is every field except `media`, `links` and `description`, which one game or a request by name gets.
+    pub fields: Vec<str> = [],
+}
+
+pub fn GameQuery.parse(params: str) -> GameQuery {
+    let c = std.json.Cursor.new(params)
+    let ids: Vec<i64> = []
+    if field_of(c, "game_ids") is .Some(list) { ids = std.json.decode<Vec<i64>>(raw_of(list)) ?? [] }
+    let q = GameQuery {
+        game_id: whole(number_of(c, ["game_id"]), std.i64.MAX) ?? 0, game_ids: ids, product_id: text_of(c, ["product_id", "store_game_id"], 256),
+        after_id: whole(number_of(c, ["after_id", "cursor"]), std.i64.MAX) ?? 0, offset: whole(number_of(c, ["offset"]), std.i64.MAX) ?? 0,
+        limit: whole(number_of(c, ["limit"]), 100_000) ?? 0, include_hidden: c.bool_or("include_hidden", false) ?? false,
+        hide_secondary_duplicates: c.bool_or("hide_secondary_duplicates", false) ?? false, include_duplicates: c.bool_or("include_duplicates", false) ?? false,
+        include_media: c.bool_or("include_media", false) ?? false, fields: names_of(c, ["fields"]),
+    }
+    if (c.bool_or("include_links", false) ?? false) && !q.fields.is_empty() { q.fields.push("links") }
+    q
+}
+
+priv fn GameQuery.wants(q: GameQuery, field: str) -> bool {
+    match field {
+        "media" => q.include_media || q.fields.contains(field),
+        "links" | "description" => q.fields.contains(field) || (q.fields.is_empty() && q.game_id > 0),
+        _ => q.fields.is_empty() || q.fields.contains(field),
+    }
+}
+
+/// Fields of one JSON object. Empty values are left out: for a plugin absent means unknown.
+priv struct RowText { text: str = "{" }
+
+priv fn RowText.raw(mut o: RowText, key: str, value: str) {
+    if o.text.len() > 1 { o.text.push(",") }
+    o.text.push("\"$key\":")
+    o.text.push(value)
+}
+
+priv fn RowText.string(mut o: RowText, key: str, value: str) { if !value.is_empty() { o.raw(key, std.json.encode(value)) } }
+
+priv fn RowText.number(mut o: RowText, key: str, value: Option<i64>) { if value is .Some(n) { o.raw(key, "$n") } }
+
+priv fn RowText.finish(o: RowText) -> str { "${o.text}}" }
+
+/// His own list of states has several that mean the game is behind him.
+priv fn finished_state(name: str) -> bool {
+    let low = name.trim().ascii_lower_str()
+    for start in ["completed", "beaten", "100%", "main story", "main +"] { if low.starts_with(start) { return true } }
+    false
+}
+
+priv const TERM_FIELDS: [(str, str); 10] = [("genre", "genres"), ("developer", "developers"), ("publisher", "publishers"), ("platform", "platforms"),
+    ("tag", "tags"), ("category", "categories"), ("feature", "features"), ("series", "series"), ("region", "regions"), ("age_rating", "age_ratings")]
+
+/// The games of one page as JSON fragments for each game, from one ordered read of a table.
+priv struct PageParts { sources: Map<i64, Vec<GameSource>>, terms: Map<i64, Map<str, Vec<str>>>, media: Map<i64, Vec<str>> }
+
+/// Pages run in id order, so everything about them is between the first and the last id.
+priv fn page_parts(mut db: Database, q: GameQuery, first: i64, last: i64) -> PageParts needs { std.sys.Fs } fails { DbError } {
+    let span: Vec<bsqlite.OwnedVal> = [val_i64(first), val_i64(last)]
+    let parts = PageParts { sources: Map.new(), terms: Map.new(), media: Map.new() }
+    let sources = db_query_params(mut db, "SELECT game_id, plugin_id, store_game_id, origin FROM game_sources WHERE game_id BETWEEN ? AND ? ORDER BY game_id, plugin_id, store_game_id",
+        span, "page sources")?
+    for r in sources.rows {
+        let source = GameSource { game_id: col_i64(r, 0), plugin_id: col_str(r, 1), store_game_id: col_str(r, 2), origin: col_str(r, 3) }
+        let i = parts.sources.ensure(source.game_id, [])
+        parts.sources.with_value_mut(i, { mut list => list.push(source.clone()) })
+    }
+    let roles = [role.clone() for (role, field) in TERM_FIELDS if q.wants(field)]
+    if q.wants("completion_status") || q.wants("completed") { roles.push("completion_status") }
+    if !roles.is_empty() {
+        let marks = std.text.join(["?" for _ in roles], ",")
+        let params = span.clone()
+        for role in roles { params.push(val_text(role)) }
+        let terms = db_query_params(mut db, """
+            SELECT gt.game_id, gt.role, t.name FROM game_terms gt JOIN terms t ON t.id = gt.term_id
+            WHERE gt.game_id BETWEEN ? AND ? AND gt.role IN ($marks) ORDER BY gt.game_id, gt.role, gt.ordinal, gt.term_id
+            """, params, "page terms")?
+        for r in terms.rows {
+            let role = col_str(r, 1)
+            let name = col_str(r, 2).trim().clone()
+            let i = parts.terms.ensure(col_i64(r, 0), Map.new())
+            parts.terms.with_value_mut(i, { mut lists =>
+                let at = lists.ensure(role.clone(), [])
+                lists.with_value_mut(at, { mut names => names.push(name.clone()) })
+            })
+        }
+    }
+    if q.wants("media") {
+        let media = db_query_params(mut db, "SELECT game_id, id, role, storage, origin, mime, width, height FROM media WHERE game_id BETWEEN ? AND ? ORDER BY game_id, id", span, "page media")?
+        for r in media.rows {
+            let one = RowText {}
+            one.number("id", .Some(col_i64(r, 1)))
+            one.string("role", col_str(r, 2))
+            one.string("storage", col_str(r, 3))
+            one.string("origin", col_str(r, 4))
+            one.string("mime", col_str(r, 5))
+            one.number("width", col_opt_i64(r, 6))
+            one.number("height", col_opt_i64(r, 7))
+            let i = parts.media.ensure(col_i64(r, 0), [])
+            parts.media.with_value_mut(i, { mut list => list.push(one.finish()) })
+        }
+    }
+    parts
+}
+
+/// One source for each store. A game may be filed under Playnite's id and the library plugin's: the plugin's wins.
+priv fn stores_of(sources: Vec<GameSource>) -> Vec<GameSource> {
+    let out: Vec<GameSource> = []
+    for source in sources {
+        if source.plugin_id == MANUAL { continue }
+        let one = source.clone()
+        one.plugin_id = library_plugin(source.plugin_id)
+        match out.find_index({ s => s.plugin_id == one.plugin_id }) {
+            .Some(i) => if source.plugin_id == one.plugin_id { out[i] = one },
+            .None => out.push(one),
+        }
+    }
+    out
+}
+
+/// The store without the word that says it is a plugin, "steam" for "steam-library".
+priv fn store_slug(plugin: str) -> str { if plugin.ends_with("-library") { plugin[..plugin.len() - 8].clone() } else { plugin.clone() } }
+
+priv fn put_sources(mut o: RowText, q: GameQuery, game_id: i64, sources: Vec<GameSource>) {
+    let stores = stores_of(sources)
+    if stores.get_view(0) is .Some(main) {
+        if q.wants("primary_source") { o.string("primary_source", main.plugin_id) }
+        if q.wants("store") { o.string("store", store_slug(main.plugin_id)) }
+        if q.wants("plugin_id") { o.string("plugin_id", main.plugin_id) }
+        if q.wants("store_game_id") { o.string("store_game_id", main.store_game_id) }
+    }
+    if q.wants("sources") {
+        let list: Vec<str> = []
+        for s in stores {
+            let one = RowText {}
+            one.number("game_id", .Some(game_id))
+            one.string("plugin_id", s.plugin_id)
+            one.string("store_game_id", s.store_game_id)
+            list.push(one.finish())
+        }
+        o.raw("sources", "[${std.text.join(list, ",")}]")
+    }
+}
+
+/// `games.query`: the library as rows, ordered by id, one page at a time.
+pub fn query_games(mut db: Database, q: GameQuery) -> str needs { std.sys.Fs } fails { DbError } {
+    let wanted = "1 = 1"
+    let params: Vec<bsqlite.OwnedVal> = [val_bool(q.include_hidden), val_bool(!q.hide_secondary_duplicates)]
+    let primary: Option<i64> = .None
+    if q.game_id > 0 {
+        let ids: Vec<i64> = [q.game_id]
+        if q.include_duplicates {
+            let (copies, shown) = copies_of(mut db, q.game_id)?
+            ids = copies
+            primary = shown
+        }
+        wanted = "g.id IN (${std.text.join(["?" for _ in ids], ",")})"
+        for id in ids { params.push(val_i64(id)) }
+    } else if !q.game_ids.is_empty() {
+        if q.game_ids.len() > 1000 { fail .InvalidArgument { detail: "at most 1000 game_ids" } }
+        wanted = "g.id IN (${std.text.join(["?" for _ in q.game_ids], ",")})"
+        for id in q.game_ids { params.push(val_i64(id)) }
+    } else if !q.product_id.is_empty() {
+        wanted = "EXISTS (SELECT 1 FROM game_sources s WHERE s.game_id = g.id AND s.store_game_id COLLATE NOCASE IN (?, ?))"
+        params.push(val_text(q.product_id))
+        // What Playnite called the same product in Xbox's cloud library.
+        params.push(val_text("XCloudGame__${q.product_id}"))
+    }
+    let filter = "(? OR g.is_hidden = 0) AND (? OR NOT EXISTS (SELECT 1 FROM duplicate_members d WHERE d.game_id = g.id AND d.is_primary = 0)) AND $wanted"
+    let counted = db_query_params(mut db, "SELECT COUNT(*), COALESCE(MAX(g.id), 0) FROM games g WHERE $filter", params, "count games")?
+    let .Some(count) = counted.get(0) else { fail .NotFound { entity: "game count" } }
+    let total = col_i64(count, 0)
+    params.push(val_i64(q.after_id))
+    params.push(val_i64(if q.limit > 0 { q.limit + 1 } else { -1 }))
+    params.push(val_i64(q.offset))
+    let rows = db_query_params(mut db, """
+        SELECT g.id, g.name, g.sorting_name, g.legacy_guid, g.is_installed, g.is_hidden, g.is_favorite, $PLAYTIME, g.last_activity, g.added, g.release_date,
+               g.user_score, g.critic_score, g.community_score, g.install_size, h.main_story_s, h.main_extra_s, h.completionist_s, g.links_json,
+               (SELECT location FROM media WHERE game_id = g.id AND role = 'cover' $ART_ORDER LIMIT 1), g.description
+        FROM games g $PLAYTIME_JOINS LEFT JOIN hltb h ON h.game_id = g.id WHERE $filter AND g.id > ? ORDER BY g.id LIMIT ? OFFSET ?
+        """, params, "query games")?
+    let out = "{\"games\":["
+    let sent: u64 = 0
+    if !rows.is_empty() {
+        let parts = page_parts(mut db, q, col_i64(rows.rows[0], 0), col_i64(rows.rows[rows.len() - 1], 0))?
+        for r in rows.rows {
+            if q.limit > 0 && sent == q.limit.to_u64() { break }
+            let row = game_row(q, r, parts)
+            if sent > 0 && out.len() + row.len() > MAX_REPLY { break }
+            if sent > 0 { out.push(",") }
+            out.push(row)
+            sent += 1
+        }
+    }
+    let more = sent < rows.len()
+    out.push("],\"has_more\":$more,\"total\":$total,\"revision\":\"$total-${col_i64(count, 1)}\"")
+    if primary is .Some(id) { out.push(",\"primary_game_id\":$id") }
+    out.push("}")
+    out
+}
+
+priv fn game_row(q: GameQuery, r: bsqlite.OutRow, parts: PageParts) -> str {
+    let id = col_i64(r, 0)
+    let o = RowText {}
+    o.number("id", .Some(id))
+    for (field, column) in [("name", 1u64), ("sorting_name", 2u64), ("legacy_guid", 3u64), ("last_activity", 8u64), ("added", 9u64), ("release_date", 10u64),
+        ("cover_path", 19u64), ("description", 20u64)] {
+        if q.wants(field) { o.string(field, col_str(r, column)) }
+    }
+    for (field, column) in [("is_installed", 4u64), ("is_hidden", 5u64), ("is_favorite", 6u64)] {
+        if q.wants(field) { o.raw(field, if col_bool(r, column) { "true" } else { "false" }) }
+    }
+    for (field, column) in [("effective_playtime_s", 7u64), ("user_score", 11u64), ("critic_score", 12u64), ("community_score", 13u64), ("install_size", 14u64),
+        ("hltb_main_s", 15u64), ("hltb_extra_s", 16u64), ("hltb_completionist_s", 17u64)] {
+        if q.wants(field) { o.number(field, col_opt_i64(r, column)) }
+    }
+    put_sources(mut o, q, id, parts.sources.get(id) ?? [])
+    let terms = parts.terms.get(id) ?? Map.new()
+    for (role, field) in TERM_FIELDS {
+        if q.wants(field) && terms.lookup(role) is .Some(names) { o.raw(field, std.json.encode(names)) }
+    }
+    if terms.lookup("completion_status") is .Some(names) {
+        if q.wants("completion_status") { o.string("completion_status", names[0]) }
+        if q.wants("completed") { o.raw("completed", if finished_state(names[0]) { "true" } else { "false" }) }
+    }
+    if q.wants("links") {
+        let links = [LinkOut { name: l.name.clone(), url: l.target.clone() } for l in named_targets(col_str(r, 18), "Url") ?? []]
+        o.raw("links", std.json.encode(links))
+    }
+    if q.wants("media") { o.raw("media", "[${std.text.join(parts.media.get(id) ?? [], ",")}]") }
+    o.finish()
+}
+
+@derive(std.Json)
+priv struct LinkOut { name: str, url: str }
+
+/// A game with its other copies: those already grouped with it and those with the same title. Then the copy that is shown.
+priv fn copies_of(mut db: Database, game_id: i64) -> (Vec<i64>, Option<i64>) needs { std.sys.Fs } fails { DbError } {
+    let ids: Vec<i64> = [game_id]
+    let primary: Option<i64> = .None
+    let grouped = db_query_params(mut db, "SELECT game_id, is_primary FROM duplicate_members WHERE group_id IN (SELECT group_id FROM duplicate_members WHERE game_id = ?)",
+        [val_i64(game_id)], "grouped copies")?
+    for r in grouped.rows {
+        if col_bool(r, 1) { primary = .Some(col_i64(r, 0)) }
+        if !ids.contains(col_i64(r, 0)) { ids.push(col_i64(r, 0)) }
+    }
+    let names = db_query(mut db, "SELECT id, name FROM games", "titles")?
+    let title = ""
+    for r in names.rows { if col_i64(r, 0) == game_id { title = title_key(col_str(r, 1)) } }
+    for r in names.rows {
+        if !title.is_empty() && ids.len() < 256 && title_key(col_str(r, 1)) == title && !ids.contains(col_i64(r, 0)) { ids.push(col_i64(r, 0)) }
+    }
+    (ids, primary)
+}
+
+@derive(std.Json)
+priv struct SessionMonth { game_id: i64, year: i64, month: i64, duration_s: i64 }
+
+/// `sessions.query {year}`: what he played each month of a year, game by game, from both histories.
+pub fn query_sessions(mut db: Database, params: str) -> str needs { std.sys.Fs } fails { DbError } {
+    let c = std.json.Cursor.new(params)
+    let .Some(year) = whole(number_of(c, ["year"]), 9999) else { fail .InvalidArgument { detail: "a year is needed" } }
+    let rows = db_query_params(mut db, """
+        SELECT game_id, CAST(substr(started_at, 6, 2) AS INTEGER) AS month, SUM(duration_s) FROM sessions
+        WHERE substr(started_at, 1, 4) = ? GROUP BY game_id, month HAVING month BETWEEN 1 AND 12 ORDER BY game_id, month
+        """, [val_text("$year")], "sessions by month")?
+    let months = [SessionMonth { game_id: col_i64(r, 0), year, month: col_i64(r, 1), duration_s: col_i64(r, 2) } for r in rows.rows]
+    "{\"sessions\":${std.json.encode(months)},\"has_more\":false}"
+}

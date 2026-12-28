@@ -1,0 +1,136 @@
+namespace playcaddy.db
+
+priv fn count_of(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { DbError } { col_i64(db_query(mut db, sql, "count")?.rows[0], 0) }
+
+/// A library as the importer leaves it: every game filed under Playnite's id for its store.
+priv fn seed_imported(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    db_exec(mut db, """
+        INSERT INTO games(id,legacy_guid,name,description,imported_playtime_s,is_installed) VALUES
+            (1,'aaaaaaaa-0000-4000-8000-000000000001','Nova','Lo de Playnite',3600,0),
+            (2,'aaaaaaaa-0000-4000-8000-000000000002','Tundra™: Deep','',0,0),
+            (3,'aaaaaaaa-0000-4000-8000-000000000003','A mano','',0,0),
+            (4,'aaaaaaaa-0000-4000-8000-000000000004','Nova','',0,0);
+        INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES
+            (1,'00000002-dbd1-46c6-b5d0-b1ba559d10e4','NovaApp','playnite'),
+            (2,'7e4fbb5e-2ae3-48d4-8ba0-6b30e7a4e287','Tundra.Deep_abc','playnite'),
+            (3,'00000000-0000-0000-0000-000000000000','aaaaaaaa-0000-4000-8000-000000000003','playnite'),
+            (4,'cb91dfc9-b977-43bf-8e70-55f46e410fab','100','playnite');
+        INSERT INTO terms(id,kind,legacy_guid,name) VALUES (10,'genre','g1','Acción');
+        INSERT INTO game_terms VALUES (1,10,'genre',0,'playnite');
+        """, "seed imported library")?
+    rebuild_fts(mut db)?
+}
+
+@tag("db_native")
+test "a sync of an imported library ends with the same number of games, however often it runs" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_imported(mut db)?
+        let epic = r#"{"store_game_id":"a1b2","app_name":"novaapp","name":"Nova","is_installed":true,"install_directory":"D:/Nova","playtime_baseline_s":7200,
+            "actions":[{"name":"Jugar","action_type":"url","path":"com.epicgames.launcher://apps/x","is_play_action":true}]}"#
+        let xbox = r#"{"games":[{"product_id":"9TUNDRA","name":"Tundra: Deep"}]}"#
+        let steam = r#"{"store_game_id":"100","name":"Nova (Steam)"}"#
+        for job in [1i64, 2] {
+            assert propose_games(mut db, PluginWriter { plugin: "epic-library", job }, epic)? == [1]
+            assert propose_games(mut db, PluginWriter { plugin: "xbox-library", job }, xbox)? == [2]
+            assert propose_games(mut db, PluginWriter { plugin: "steam-library", job }, steam)? == [4]
+        }
+        assert count_of(mut db, "SELECT COUNT(*) FROM games")? == 4
+        let nova = get_game(mut db, 1)?
+        // The name stays as Playnite had it; what is installed is the store's word.
+        assert nova.name == "Nova" && nova.is_installed && nova.install_directory == "D:/Nova" && nova.imported_playtime_s == 7200
+        assert list_game_actions(mut db, 1)?.len() == 1 && get_game(mut db, 4)?.name == "Nova"
+        // Steam's ids are exact: an equal title under another id is a new game, and is added once.
+        let other = r#"{"store_game_id":"200","name":"Nova"}"#
+        let added = propose_games(mut db, PluginWriter { plugin: "steam-library" }, other)?
+        assert added == propose_games(mut db, PluginWriter { plugin: "steam-library" }, other)? && added == [5]
+        // A copy he takes out does not come back with the next sync.
+        remove_game(mut db, 4)?
+        assert propose_games(mut db, PluginWriter { plugin: "steam-library" }, steam)?.is_empty()
+        assert count_of(mut db, "SELECT COUNT(*) FROM games")? == 4
+    }
+}
+
+@tag("db_native")
+test "a plugin fills what is empty and never what he wrote, even what he emptied" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_imported(mut db)?
+        let quiet = PluginWriter { plugin: "igdb-metadata" }
+        let asked = PluginWriter { plugin: "igdb-metadata", interactive: true }
+        let found = r#"{"game_id":1,"metadata":{"description":"Lo de IGDB","release_date":"14 Nov, 2023","critic_score":81.6,"genres":["acción","Rol"],"developers":["Studio"]}}"#
+        let _ = propose_games(mut db, quiet, found)?
+        let g = get_game(mut db, 1)?
+        assert g.description == "Lo de Playnite" && g.release_date == "2023-11-14" && g.critic_score == .Some(82)
+        let form = load_game_form(mut db, 1)?
+        assert form.names("genre") == ["Acción"] && form.names("developer") == ["Studio"]
+        // He pressed the action: now it may replace what Playnite had.
+        let _ = propose_games(mut db, asked, found)?
+        assert get_game(mut db, 1)?.description == "Lo de IGDB" && load_game_form(mut db, 1)?.names("genre") == ["Acción", "Rol"]
+        let before = load_game_form(mut db, 1)?
+        let after = before.clone()
+        after.description = ""
+        after.set_names("genre", [])
+        after.release_date = "2020"
+        save_game_form(mut db, before, after, [])?
+        let _ = propose_games(mut db, asked, found)?
+        let mine = get_game(mut db, 1)?
+        assert mine.description == "" && mine.release_date == "2020" && load_game_form(mut db, 1)?.names("genre").is_empty()
+        // Another plugin does not take over what this one wrote.
+        let _ = propose_games(mut db, PluginWriter { plugin: "rawg-metadata" }, r#"{"game_id":1,"fields":{"metacritic":10}}"#)?
+        assert get_game(mut db, 1)?.critic_score == .Some(82)
+        assert (try propose_games(mut db, quiet, r#"{"game_id":99,"fields":{"metacritic":10}}"#)).is_err()
+    }
+}
+
+@tag("db_native")
+test "one write with the same key happens once, and a failed one leaves nothing" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let w = PluginWriter { plugin: "lootlog", job: 7 }
+        let runs: i64 = 0
+        for _ in 0..2 {
+            let reply = plugin_write(mut db, w, "kv/n", "k1", { mut tx: Database =>
+                runs += 1
+                let _ = set_plugin_kv(mut tx, w.plugin, "n", "$runs")?
+                "{\"ok\":true,\"n\":$runs}"
+            })?
+            assert reply == "{\"ok\":true,\"n\":1}"
+        }
+        let failed: Result<str, DbError> = try plugin_write(mut db, w, "kv/n", "k2", { mut tx: Database =>
+            let _ = set_plugin_kv(mut tx, w.plugin, "n", "99")?
+            fail DbError.InvalidArgument { detail: "half way" }
+        })
+        assert failed.is_err() && runs == 1
+        let stored = get_plugin_kv(mut db, "lootlog", "n")?
+        assert stored is .Some(row) && row.value_json == "1"
+        // Another job with the same content means it again.
+        let again = plugin_write(mut db, PluginWriter { plugin: "lootlog", job: 8 }, "kv/n", "k1", { mut _tx: Database => "{\"ok\":true}" })?
+        assert again == "{\"ok\":true}"
+    }
+}
+
+@tag("db_native")
+test "a plugin reads the library page by page with one source for each store" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_imported(mut db)?
+        db_exec(mut db, "UPDATE games SET is_hidden = 1 WHERE id = 2; INSERT INTO sessions(game_id,started_at,duration_s,origin) VALUES (1,'2024-03-02T10:00:00Z',60,'gameactivity'),(1,'2024-03-09T10:00:00Z',30,'playcaddy')", "seed more")?
+        propose_duplicates(mut db, PluginWriter { plugin: "duplicate-finder" }, r#"{"group_key":"nova","primary_game_id":4,"member_game_ids":[1,4]}"#)?
+        let first = query_games(mut db, GameQuery.parse(r#"{"limit":1,"fields":["id","name","primary_source"],"include_hidden":true}"#))?
+        assert first == r#"{"games":[{"id":1,"name":"Nova","primary_source":"epic-library"}],"has_more":true,"total":4,"revision":"4-4"}"#
+        let rest = query_games(mut db, GameQuery.parse(r#"{"after_id":1,"fields":["name"],"hide_secondary_duplicates":true}"#))?
+        assert rest == r#"{"games":[{"id":3,"name":"A mano"},{"id":4,"name":"Nova"}],"has_more":false,"total":2,"revision":"2-4"}"#
+        let copies = query_games(mut db, GameQuery.parse(r#"{"game_id":1,"include_duplicates":true,"include_hidden":true,"fields":["id"]}"#))?
+        assert copies == r#"{"games":[{"id":1},{"id":4}],"has_more":false,"total":2,"revision":"2-4","primary_game_id":4}"#
+        let known = query_games(mut db, GameQuery.parse(r#"{"product_id":"100","fields":["id"]}"#))?
+        assert known.contains("[{\"id\":4}]")
+        let full = query_games(mut db, GameQuery.parse(r#"{"game_id":1}"#))?
+        assert full.contains(r#""sources":[{"game_id":1,"plugin_id":"epic-library","store_game_id":"NovaApp"}]"#) && full.contains(r#""description":"Lo de Playnite""#)
+        assert query_sessions(mut db, r#"{"year":2024}"#)? == r#"{"sessions":[{"game_id":1,"year":2024,"month":3,"duration_s":90}],"has_more":false}"#
+    }
+}
