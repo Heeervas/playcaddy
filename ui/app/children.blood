@@ -3,14 +3,45 @@ namespace playcaddy.gui
 priv const MAX_READ: u32 = 65_536
 priv const LUA_MEMORY: u64 = 134_217_728
 
+/// Normalizes Windows extended-length paths (`\\?\C:\...` and `\\?\UNC\...`) to standard
+/// absolute paths accepted by `winshim.WorkerSpawnSpec.validate()`.
+priv fn normalize_win_path(path: str) -> str {
+    if path.starts_with("\\\\?\\UNC\\") { return "\\\\${path[8..]}" }
+    if path.starts_with("\\\\?\\") { return path[4..].clone() }
+    path.clone()
+}
+
+priv fn is_win_abs(path: str) -> bool {
+    path.starts_with("\\\\") || (path.len() >= 3 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' && (path.byte(2) == '\\' || path.byte(2) == '/'))
+}
+
+priv fn resolve_win_path(path: str) -> str needs { std.sys.Fs } {
+    let clean = normalize_win_path(path)
+    if is_win_abs(clean) { return clean }
+    let resolved = std.sys.Fs.resolve(clean) catch { std.sys.IoError { .. } => return clean }
+    normalize_win_path(resolved)
+}
+
+priv fn worker_spawn_spec(exe: str, plugin: playcaddy.model.PluginManifest, dir: str) -> playcaddy.winshim.WorkerSpawnSpec needs { std.sys.Fs } {
+    let lua = plugin.runtime == .Lua
+    let abs_dir = resolve_win_path(dir)
+    let raw_exe = if lua { exe.clone() } else { std.path.join(abs_dir, plugin.entry) }
+    let abs_exe = resolve_win_path(raw_exe)
+    // Try Job Object UI limits first, but allow fallback to kill-on-close Job Object + memory limit
+    // + hidden desktop when Windows Explorer or a launcher already hosts PlayCaddy in a parent job.
+    playcaddy.winshim.WorkerSpawnSpec {
+        exe_path: abs_exe,
+        arguments: if lua { ["--plugin-host"] } else { [] },
+        working_directory: .Some(abs_dir),
+        memory_limit_bytes: if lua { LUA_MEMORY } else { 536_870_912 },
+        require_ui_limits: false,
+    }
+}
+
 /// `exe` is this same program, which runs a plugin's Lua with `--plugin-host`.
-priv layer WindowsChildren(exe: str): playcaddy.app.PluginChildren needs { playcaddy.winshim.PlatformHost } {
+priv layer WindowsChildren(exe: str): playcaddy.app.PluginChildren needs { playcaddy.winshim.PlatformHost, std.sys.Fs } {
     fn start(plugin: playcaddy.model.PluginManifest, dir: str) -> u64 fails { playcaddy.app.AppError } {
-        let lua = plugin.runtime == .Lua
-        let spec = playcaddy.winshim.WorkerSpawnSpec {
-            exe_path: if lua { exe.clone() } else { std.path.join(dir, plugin.entry) }, arguments: if lua { ["--plugin-host"] } else { [] },
-            working_directory: .Some(dir.clone()), memory_limit_bytes: if lua { LUA_MEMORY } else { 536_870_912 },
-        }
+        let spec = worker_spawn_spec(exe, plugin, dir)
         let info = playcaddy.winshim.spawn_contained_worker(spec) catch { _ => fail playcaddy.app.AppError.Plugin }
         info.handle.id
     }
