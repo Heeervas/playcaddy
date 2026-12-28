@@ -6,6 +6,7 @@ namespace playcaddy.gui
 //
 //   size 2560 1440 | mode fullscreen | view details | game Elden Ring
 //   scroll 600 | tab 2 | key Down | open settings | shot details-elden
+//   video 20      (seconds of the chosen game's preview on the big screen, and what they cost)
 //   memory grid   (what the app holds after use, and once it has come to rest)
 priv const SETTLE_LIMIT: u64 = 15_000_000_000
 priv const QUIET_FRAMES: u64 = 24
@@ -132,8 +133,35 @@ priv fn audit(scene: ui.Scene<playcaddy.renderer.RendererMsg>, shot: str) needs 
     }
 }
 
+/// The value that `share` percent of the sorted ones do not go over.
+priv fn at_share(sorted: [u64], share: u64) -> u64 { if sorted.is_empty() { 0 } else { sorted[(sorted.len() - 1) * share / 100] } }
+
+/// Lets the preview play as in the window, and tells how long each of its frames took to go up and to be drawn with it.
+priv fn measure_preview(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, seconds: str, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>,
+    bridge: Shared<Mutex<Bridge>>, videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) needs { ui.WindowHost, Feedback, std.sys.Stdio, playcaddy.app.GameHost } {
+    let end = std.perf.now_ns() + (std.num.parse_u64(seconds) ?? 10) * 1000 * MILLISECOND
+    let preview = Preview {}
+    let (up, drawn): (Vec<u64>, Vec<u64>) = ([], [])
+    let (asked, first) = (0u64, 0u64)
+    while std.perf.now_ns() < end {
+        let before = live.state.frame.frames_presented
+        turn_with_preview(mut live, mut sh, mut window, 7, mut preview, work, updates, bridge, videos, screen)
+        if asked == 0 && preview.game.is_some() { asked = std.perf.now_ns() }
+        if window.uploading > 0 {
+            if first == 0 { first = std.perf.now_ns() - asked }
+            up.push(window.uploading / 1000)
+            if live.state.frame.frames_presented != before { drawn.push(live.state.frame.last_frame_us) }
+        }
+    }
+    window.uploading = 0
+    leave_preview(screen)
+    up.sort()
+    drawn.sort()
+    std.sys.Stdio.eprintln("VIDEO asked=${asked > 0} frames=${up.len()} first_ms=${first / MILLISECOND} upload_us median=${at_share(up, 50)} p99=${at_share(up, 99)} frame_us median=${at_share(drawn, 50)} p99=${at_share(drawn, 99)}")
+}
+
 priv fn capture(mut live: Live, mut sh: ui.Window, dir: str, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>,
-    bridge: Shared<Mutex<Bridge>>) -> bool needs { ui.WindowHost, Feedback, std.sys.Fs, std.sys.Stdio, playcaddy.app.GameHost } {
+    bridge: Shared<Mutex<Bridge>>, videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) -> bool needs { ui.WindowHost, Feedback, std.sys.Fs, std.sys.Stdio, playcaddy.app.GameHost } {
     let script = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, "scenes.txt"), 65536) catch { std.sys.IoError { .. } => return false }
     live.offscreen = true
     let window = open_loop(mut live)
@@ -178,6 +206,8 @@ priv fn capture(mut live: Live, mut sh: ui.Window, dir: str, work: std.sync.Chan
             memory_line(live, "$arg after use")
             while !live.art.rested && std.perf.now_ns() - now < SETTLE_LIMIT { step_loop(mut live, mut sh, mut window, 8, work, updates, bridge) }
             memory_line(live, "$arg at rest")
+        } else if pair.before == "video" {
+            measure_preview(mut live, mut sh, mut window, arg, work, updates, bridge, videos, screen)
         } else if pair.before == "paint" {
             // Plain art of one grey, 0 to 255, in place of the chosen game's: 250 shows how words fare over white.
             let grey = std.num.min(255, std.num.parse_u32(arg) ?? 250).to_u8()
