@@ -18,14 +18,10 @@ About ten jobs for 2,600 games:
    The last job shows the new result and deletes the parts.
 
 The page of a game reads only the buckets of its companies. What it shows stays whole until the new result is complete.
-See the block `chain` in the source.
+`caddy.chain` of the kit keeps the work going from job to job.
 
 ## Tests
 
-Evaluate `src/main.lua` and `tests/test_company_companion.lua` as one Lua 5.1 chunk:
-
-```sh
-cat src/main.lua tests/test_company_companion.lua | lua5.1 -
-```
+From the root of the repository: `scripts/test.sh --plugins`.
 
 MIT; see [LICENSE](LICENSE).

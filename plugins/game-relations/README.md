@@ -21,14 +21,10 @@ One call has 10 million steps, so the work is a chain of jobs, about forty for 2
 
 Past some 5,000 visible games the index alone takes most of a call, and the plugin says so and stops.
 
-The earlier relations stay whole until the new ones are complete. See the block `chain` in the source.
+The earlier relations stay whole until the new ones are complete. `caddy.chain` of the kit keeps the work going from job to job.
 
 ## Tests
 
-Evaluate `src/main.lua` and `tests/test_game_relations.lua` as one Lua 5.1 chunk:
-
-```sh
-cat src/main.lua tests/test_game_relations.lua | lua5.1 -
-```
+From the root of the repository: `scripts/test.sh --plugins`.
 
 MIT; see [LICENSE](LICENSE).

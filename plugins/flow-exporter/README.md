@@ -65,14 +65,10 @@ not be written. The `parts` form is a proposal of this plugin, not in the contra
 - Run one call at a time, and run a job again if its worker dies.
 - Core also writes `flow.json` itself (`AppRuntime.publish`). Both writers are
   atomic and use the same format; the host should pick one owner.
-- Every failure has a plain sentence in `error` and its name in `code`.
+- Every failure has a plain sentence in `error`.
 
 ## Tests
 
-From this directory, concatenate the entry and test chunk so no loader is needed:
-
-```sh
-cat src/main.lua tests/test_flow_exporter.lua | lua5.1 -
-```
+From the root of the repository: `scripts/test.sh --plugins`.
 
 MIT; see [LICENSE](LICENSE).

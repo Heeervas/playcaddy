@@ -23,10 +23,6 @@ unfinished file and puts it in its place only with `final:true`.
 
 ## Tests
 
-Evaluate `src/main.lua` and `tests/test_library_exporter.lua` as one Lua 5.1 chunk:
-
-```sh
-cat src/main.lua tests/test_library_exporter.lua | lua5.1 -
-```
+From the root of the repository: `scripts/test.sh --plugins`.
 
 MIT; see [LICENSE](LICENSE).

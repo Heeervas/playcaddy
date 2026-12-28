@@ -6,7 +6,7 @@ hides, deletes and changes no game: it proposes groups through `duplicates.propo
 ## Grouping
 
 `library.sync` and **Agrupar las copias de toda la biblioteca** (`duplicates.recompute`) read the library 1,000 games
-per job and group everything in a last job: five for 3,400 games. See the block `chain` in the source.
+per job and group everything in a last job: five for 3,400 games. `caddy.chain` of the kit keeps the work going from job to job.
 
 Titles compare without ASCII case, trademarks, punctuation and repeated spaces, and with Roman numerals as
 numbers (I to XVI after the first word, except X: Mega Man X is not Mega Man 10). Editions and subtitles count.
@@ -44,10 +44,6 @@ The copy shown is the first by:
 
 ## Tests
 
-Evaluate `src/main.lua` and `tests/test_duplicate_hider.lua` as one Lua 5.1 chunk:
-
-```sh
-cat src/main.lua tests/test_duplicate_hider.lua | lua5.1 -
-```
+From the root of the repository: `scripts/test.sh --plugins`.
 
 MIT; see [LICENSE](LICENSE).

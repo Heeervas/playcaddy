@@ -20,14 +20,10 @@ Blank or >256-byte titles are skipped. These are hints, not proof that releases 
 
 `games.query` gives 1,000 titles at a time. Each page is one job, and the groups found so far wait for the next one, so
 the search stays inside the 10 million steps of a call. The result is `clusters` (`title`, `game_ids` and reason flags)
-and `undecided` (`game_ids`), and changes only when the last page is done. See the block `chain` in the source.
+and `undecided` (`game_ids`), and changes only when the last page is done. `caddy.chain` of the kit keeps the work going from job to job.
 
 ## Tests
 
-Evaluate `src/main.lua` and `tests/test_duplicate_finder.lua` as one Lua 5.1 chunk:
-
-```sh
-cat src/main.lua tests/test_duplicate_finder.lua | lua5.1 -
-```
+From the root of the repository: `scripts/test.sh --plugins`.
 
 MIT; see [LICENSE](LICENSE).

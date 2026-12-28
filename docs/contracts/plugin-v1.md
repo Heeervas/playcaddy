@@ -162,7 +162,7 @@ Its `plugin.toml` asks for `games.read`, `network`, `kv` and `jobs` and names `a
 ### Talking to the app and the web
 | Function | What it does |
 | --- | --- |
-| `caddy.call(method, params)` | Any method of section 3. Returns the answer, or `nil` and the word. |
+| `caddy.call(method, params)` | Any method of section 3. Returns the answer, or `nil` and the word. `params` may be text that is JSON already. |
 | `caddy.write(method, params)` | The same for a write. It adds the `idempotency_key`, so the same write twice in a job happens once. Returns the answer when it says `ok`, else `nil` and the word. |
 | `caddy.load(key)` | What the plugin stored under `key`; `nil` when there is nothing, `nil` and the word when the app refuses. |
 | `caddy.store(key, value)` | Stores it; `nil` deletes it. A refusal ends the request. |
@@ -244,6 +244,63 @@ It needs `games.read`, `kv.own` and `jobs.schedule`. `start` belongs in the acti
 | `live()` | The `summary` on show and a function that gives a value of its result by name; `nil` when there is none yet. |
 
 It stores under `work`, `names`, `live` and `<run>/<name>`: a plugin uses other keys for what it keeps by itself. `state` travels in a job and is stored for each piece, so keep it small and `put` what is large.
+
+### Bringing the games of a store: `caddy.library`
+Every plugin of a store does the same: it reads what the store's program left on this PC and what his account has, proposes the games, opens one, and shows the same badge and settings. All that is in `caddy.library.plugin`; a plugin writes only what is its own. This is a whole one:
+
+```lua
+local library = caddy.library
+
+local shop = {
+    plugin = 'example-library', store = 'example', name = 'Ejemplo', launcher = 'el programa de Ejemplo', play = 'Jugar en Ejemplo',
+    files = { 'installed/*.json' }, -- what `fs.read` gives of its program
+}
+
+-- The number of a game in the store, or nothing when it is not one.
+function shop.id(value)
+    if type(value) == 'string' and value:match('^%d+$') then return value end
+end
+
+function shop.address(id) return 'steam://rungameid/' .. id end
+
+-- Adds the games of one file to `found`, by their number. True when it understood the file.
+function shop.read(file, found)
+    local game = caddy.decode(file.content)
+    local id = caddy.is_object(game) and shop.id(game.id)
+    if not id then return false end
+    found[id] = library.installed(game.name, game.folder, game.size)
+    return true
+end
+
+-- The games of his account by their number, or nothing when the store does not give them.
+function shop.games(handle)
+    local page = library.fetch('https://api.example.org/games', handle, { games = true, id = true, name = true })
+    if not page or not caddy.is_list(page.games) then return nil end
+    local found = {}
+    for _, game in ipairs(page.games) do
+        local id = caddy.is_object(game) and shop.id(game.id)
+        if id then found[id] = { name = library.text(game.name) } end
+    end
+    return found
+end
+
+library_sync, action_invoke, ui_resolve = library.plugin(shop)
+```
+
+It needs `games.read`, `games.propose`, `kv.own`, `launch.request`, `fs.read:example`, `auth:example-library` and `net:https`, and names the actions `example.sync`, `example.auth` and `example.play`. It stores when it last worked and whether there was an account under `last`. A game that is not in a file or in the account is never reported as gone.
+
+| Name | What it is |
+| --- | --- |
+| `shop.always` | True when the address opens something also for a game that is not on this PC. |
+| `shop.games(handle)` | It may return a second value: the sentence about what is missing from the list. What came is saved and he reads that sentence. |
+| `shop.button(id)` | Instead of the button that opens the game: a component and its payload, or nothing. |
+| `shop.actions` | More actions by their name after the dot, each a function of the request. |
+| `library.plugin(shop)` | The functions for `library_sync`, `action_invoke` and `ui_resolve`. |
+| `library.fetch(url, handle, keep, most)` | One answer of the store with his session: the members in `keep`, as in `caddy.fetch`, and its size. `nil` when it is not a good one or has more than `most` bytes. It ends nothing, so what is on this PC is saved all the same. |
+| `library.propose(found)` | Proposes games by their number: how many were sent, and the app's word when it refused some. |
+| `library.installed(name, folder, size)` | What `found` has for a game on this PC. |
+| `library.account(shop)`, `library.own_id(shop, game)` | The handle of his session, or `nil`; and the number that this store gave to a game. |
+| `library.text(value)`, `library.folder(path)`, `library.file_name(path)` | A line of text or `nil`; a folder of this PC or `nil`, never one of the network or with a step up in it; and the name of a file in small letters. |
 
 ### Completing a game's data: `caddy.metadata`
 | Function | What it does |

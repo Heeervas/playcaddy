@@ -1118,6 +1118,256 @@ local function shown_text(text)
     return text
 end
 
+-- ---- Bringing the games of a store: `caddy.library` ----
+
+local library = {}
+
+-- A line of text with something to read in it, or nothing.
+local function line_of(value)
+    if type(value) == 'string' and #value <= 1024 and find(value, '%S') and not find(value, '%c') then
+        return value
+    end
+end
+library.text = line_of
+
+-- A folder of this PC as it is written, but never one of the network, of a device or with a step up in it.
+local function folder(path)
+    if not line_of(path) or find(path, '[|&;`$<>^"]') or find(path, '^ ') or find(path, '^[/\\][/\\]') then
+        return nil
+    end
+    -- A colon is only good after the letter of a drive.
+    local start = match(path, '^[a-zA-Z]:[/\\]') and 3 or 1
+    if find(path, ':', start, true) or find('/' .. path .. '/', '[/\\]%.%. *[/\\]') then
+        return nil
+    end
+    return path
+end
+library.folder = folder
+
+function library.file_name(path)
+    return lower(match(path, '^.*[/\\](.*)$') or path)
+end
+
+-- A game that is on this PC.
+function library.installed(name, directory, size)
+    return { name = line_of(name), is_installed = true, install_directory = folder(directory),
+        install_size = type(size) == 'number' and size > 0 and size % 1 == 0 and size or nil }
+end
+
+-- The word that stands for his session with this store, or nothing. The session itself never comes here.
+local function account(shop)
+    local reply = call('auth.request', { provider = shop.plugin, interactive = false })
+    local handle = reply and reply.ok == true and line_of(reply.handle)
+    if not handle then
+        local last = load('last')
+        if last and last.account then
+            store('last', { at = last.at, account = false })
+        end
+    end
+    return handle
+end
+library.account = account
+
+-- One answer of the store with his session, of which only the members in `keep` are read, and its size. Nothing when
+-- it is not a good one or has more than `most` bytes: what is on this PC has to be saved first, so nothing ends here.
+function library.fetch(url, handle, keep, most)
+    local raw = exchange('http.request', { url = url, auth_handle = handle, timeout_ms = 10000, max_response_bytes = min(most or 900000, 900000) })
+    local reply = raw and json_decode(raw, nil, keep)
+    if is_object(reply) and reply.status_code == 200 and type(reply.body) == 'table' then
+        return reply.body, #raw
+    end
+end
+
+-- Proposes the games of `found`, by their number in the store and in that order. A store does not always give a name:
+-- such a game can only be one that is already here, and goes alone because the app refuses it otherwise.
+local BATCH = 50
+local function propose(found)
+    local ids, batch, sent, refusal = {}, json_array(), 0, nil
+    for id in pairs(found) do
+        ids[#ids + 1] = id
+    end
+    sort(ids)
+    local function send()
+        if #batch > 0 then
+            local done, reason = write('games.propose', { games = batch })
+            refusal = refusal or not done and reason
+            sent, batch = sent + #batch, json_array()
+        end
+    end
+    for _, id in ipairs(ids) do
+        local game = found[id]
+        game.store_game_id = id
+        if game.name then
+            batch[#batch + 1] = game
+            if #batch == BATCH then
+                send()
+            end
+        elseif write('games.propose', game) then
+            sent = sent + 1
+        end
+    end
+    send()
+    return sent, refusal
+end
+library.propose = propose
+
+-- Everything only adds: what is missing, unreadable or refused never means that a game is not installed.
+local function bring(shop, request, pressed)
+    local found, broken, understood = {}, 0, 0
+    local reply = shop.files and call('fs.read', { scope = shop.store, patterns = json_array(shop.files) })
+    local files = reply and is_list(reply.files) and reply.files
+    for _, file in ipairs(files or {}) do
+        if is_object(file) and line_of(file.path) and type(file.content) == 'string'
+            and shop.read({ path = file.path, content = (gsub(file.content, '^\239\187\191', '')) }, found) then
+            understood = understood + 1
+        else
+            broken = broken + 1
+        end
+    end
+    local handle = account(shop)
+    if handle or shop.files then
+        call('jobs.progress', { job_id = job, status = 'Buscando tus juegos de ' .. shop.name })
+    end
+    local online, missing
+    if handle then
+        online, missing = shop.games(handle)
+        if not online then
+            missing = shop.name .. ' no dio la lista de tus juegos, inténtalo más tarde'
+        end
+    end
+    for id, game in pairs(online or {}) do
+        if found[id] then
+            found[id].name = found[id].name or game.name
+        else
+            found[id] = game
+        end
+    end
+    for id, game in pairs(found) do
+        local address = shop.address and shop.address(id)
+        game.actions = address and { { ordinal = 0, name = shop.play, action_type = 'url', path = address, is_play_action = true } } or nil
+    end
+    local sent, refusal = propose(found)
+    if refusal then
+        stop('No se pudieron guardar tus juegos de ' .. shop.name, refusal)
+    elseif missing then
+        stop(missing)
+    elseif broken > 0 and understood == 0 then
+        stop('No se entendieron los archivos de ' .. shop.launcher .. ' en este PC')
+    elseif pressed and not handle and sent == 0 then
+        stop('Conecta primero tu cuenta de ' .. shop.name .. ' para traer tus juegos')
+    end
+    if handle or files then
+        store('last', { at = request.generated_at, account = handle and true or false })
+    end
+    return { ok = true, proposed = sent, unreadable_files = broken }
+end
+
+-- The number that this store gave to the game, from the row that the app sends.
+local function own_id(shop, game)
+    for _, source in ipairs(is_object(game) and game.sources or {}) do
+        if source.plugin_id == shop.plugin then
+            return shop.id(source.store_game_id)
+        end
+    end
+end
+
+library.own_id = own_id
+
+local function play(shop, request)
+    local id = own_id(shop, request.game)
+    local address = id and shop.address(id)
+    if not address then
+        stop('Este juego no es de ' .. shop.name)
+    elseif not shop.always and not request.game.is_installed then
+        stop('Este juego no está instalado en este PC')
+    end
+    local done, reason = write('launch.request', { game_id = request.game_id, action_type = 'url', path = address })
+    if not done then
+        stop('No se pudo abrir ' .. shop.launcher, reason)
+    end
+    return { ok = true }
+end
+
+local function sign_in(shop)
+    local reply, reason = call('auth.request', { provider = shop.plugin, flow = 'system_browser' })
+    if not reply or reply.ok == false then
+        stop('PlayCaddy no pudo abrir el inicio de sesión de ' .. shop.name, reason)
+    end
+    return { ok = true }
+end
+
+local function shop_rows(shop)
+    local last, games, ready, after = load('last') or {}, 0, 0, 0
+    while after do
+        local rows
+        rows, after = page({ after_id = after, limit = 1500, fields = { 'store', 'is_installed' }, include_hidden = true })
+        for _, game in ipairs(rows) do
+            if game.store == shop.store then
+                games, ready = games + 1, ready + (game.is_installed and 1 or 0)
+            end
+        end
+    end
+    local rows = { { label = 'Cuenta de ' .. shop.name, value = last.account and 'Conectada' or 'Sin conectar' },
+        { label = 'Última sincronización', value = day(last.at or '') or 'Nunca' },
+        { label = 'Juegos en tu biblioteca, con los ocultos', value = format('%d', games) } }
+    if shop.files then
+        rows[4] = { label = 'De ellos, instalados en este PC', value = format('%d', ready) }
+    end
+    return 'metadata-rows', { rows = rows }
+end
+
+-- The three functions of a plugin that brings the games of `shop`, ready to be called by the app.
+function library.plugin(shop)
+    service = shop.name
+    local actions = {
+        sync = function(request)
+            return bring(shop, request, true)
+        end,
+        auth = function()
+            return sign_in(shop)
+        end,
+        play = shop.address and function(request)
+            return play(shop, request)
+        end,
+    }
+    for name, work in pairs(shop.actions or {}) do
+        actions[name] = work
+    end
+    local function sync(raw)
+        return answer(raw, function(request)
+            return bring(shop, request)
+        end)
+    end
+    local function act(raw)
+        return answer(raw, function(request)
+            local name = match(tostring(request.action_id), '^' .. shop.store .. '%.(%a+)$')
+            local work = actions[name] or stop(shop.name .. ' no conoce esa acción')
+            return work(request)
+        end)
+    end
+    local function view(raw)
+        return show(raw, {
+            ['settings.' .. shop.plugin] = function()
+                return shop_rows(shop)
+            end,
+            ['game.badges'] = function(game)
+                if own_id(shop, game) then
+                    return 'badges', { badges = { { label = shop.name, tone = 'muted' } } }
+                end
+            end,
+            ['game.context_actions'] = function(game)
+                local id = own_id(shop, game)
+                if id and shop.button then
+                    return shop.button(id)
+                elseif id and shop.address and shop.address(id) and (shop.always or game.is_installed) then
+                    return button(shop.store .. '.play', shop.play)
+                end
+            end,
+        })
+    end
+    return sync, act, view
+end
+
 -- ---- Work that is too long for one job: `caddy.chain` ----
 
 -- A chain of jobs, one after another. It keeps how far the work got, so that a job that is cut at any point can be
@@ -1301,7 +1551,7 @@ local caddy = frozen({
         title_key = title_key, date = plain_date, on_pc = on_pc, choose = choose, check_title = check_title, complete = complete,
     }, 'caddy.metadata'),
     is_list = is_list, is_object = is_object, page = page, games = games_of, plain = shown_text,
-    chain = frozen(chain, 'caddy.chain'),
+    library = frozen(library, 'caddy.library'), chain = frozen(chain, 'caddy.chain'),
 }, 'caddy')
 
 -- The name itself stays too: it is not in the table of globals, where a plugin could write over it.

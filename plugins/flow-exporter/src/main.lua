@@ -1,14 +1,15 @@
+caddy.service('Flow Launcher Exporter')
+
 -- Publishes the Flow Launcher search projection (flow.json, version 1).
--- Protocol v1 passes JSON strings, and the sandbox has no modules, clock or files.
 -- A library rarely fits one 1 MiB message or one instruction budget, so a rebuild
 -- exports one bounded page per job into content-addressed, generation-specific
 -- immutable partitions and publishes only after the last clean page is staged.
 -- Sized for the 10 million steps of a call: his 2,567 visible games take seven jobs.
+local KIND = 'Escribir el índice de Flow Launcher'
 local PAGE_SIZE = 400                 -- caps initial row count per page
 local MAX_PARTITION_BYTES = 262144    -- hard ceiling per staged partition and single row
 local MAX_PAGE_BYTES = 262144         -- multi-row packing target
 local MAX_PAGE_INPUT_BYTES = 400000   -- raw query reply cap checked BEFORE decode
-local MAX_REQUEST = 1000000           -- host lines stop at 1 MiB, envelope included
 local MAX_PROJECTION_BYTES = 33554432 -- 32 MiB; matches MAX_BYTES in core/ipc/projection.blood
 local MAX_ID = 9007199254740991
 local MAX_WAITING = 25                -- events without a page of progress before starting over
@@ -18,49 +19,7 @@ local SCOPE, TARGET, STATE_KEY, DIRTY_KEY = 'flow', 'flow.json', 'projection', '
 -- up the redundant durable KV markers (DIRTY_KEY and STATE_KEY).
 local INVALIDATED_GEN = 0
 
-local null = {}
-local ARRAY_MT, OBJECT_MT = {}, {}
-local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
-
-local function is_array(v) return type(v) == 'table' and getmetatable(v) == ARRAY_MT end
-local function is_object(v) return type(v) == 'table' and getmetatable(v) == OBJECT_MT end
-
-local function utf8(n)
-    local function tail(x) return 128 + math.floor(x) % 64 end
-    if n < 128 then return string.char(n) end
-    if n < 2048 then return string.char(192 + math.floor(n / 64), tail(n)) end
-    if n < 65536 then return string.char(224 + math.floor(n / 4096), tail(n / 64), tail(n)) end
-    return string.char(240 + math.floor(n / 262144), tail(n / 4096), tail(n / 64), tail(n))
-end
-
-local function unescape(chunk)
-    if not chunk:find('\\', 1, true) then return chunk end
-    local parts, pos = {}, 1
-    while true do
-        local slash = chunk:find('\\', pos, true)
-        if not slash then
-            parts[#parts + 1] = chunk:sub(pos)
-            return table.concat(parts)
-        end
-        parts[#parts + 1] = chunk:sub(pos, slash - 1)
-        local esc = chunk:sub(slash + 1, slash + 1)
-        pos = slash + 2
-        if esc == 'u' then
-            local n = tonumber(assert(chunk:match('^%x%x%x%x', pos)), 16)
-            pos = pos + 4
-            if n >= 55296 and n <= 56319 then
-                local low = tonumber(assert(chunk:match('^\\u(%x%x%x%x)', pos)), 16)
-                assert(low >= 56320 and low <= 57343)
-                pos = pos + 6
-                n = 65536 + (n - 55296) * 1024 + low - 56320
-            end
-            assert(n < 55296 or n > 57343)
-            parts[#parts + 1] = utf8(n)
-        else
-            parts[#parts + 1] = assert(escapes[esc])
-        end
-    end
-end
+local is_list, is_object = caddy.is_list, caddy.is_object
 
 -- Strictly byte-order-sensitive 64-bit hex digest in pure Lua 5.1 (no bitwise ops).
 -- Rolls two independent prime-modulus hashes sequentially over every 4-byte
@@ -96,12 +55,9 @@ local function digest16(s)
         math.floor(h2 / 65536), h2 % 65536)
 end
 
--- The VM charges every byte a search visits, so this decoder looks at each byte
--- about once and trusts the host, which already parsed the line, for plain text.
--- With `raw`, string values keep their JSON escapes: exported text is copied,
--- never decoded and encoded again. Arrays and objects keep distinct metatables.
-local function decode(s, raw)
-    assert(type(s) == 'string')
+-- A page as it came, with its strings still as JSON text without the quotes: what is exported is copied, never decoded
+-- and encoded again, which would cost more than one call has. That is why this is not the reader of the kit.
+local function read_raw(s)
     local pos = 1
     local function peek()
         local b = s:byte(pos)
@@ -126,30 +82,19 @@ local function decode(s, raw)
     local function value(depth)
         assert(depth <= 16)
         local c = peek()
-        if c == 34 then return raw and quoted() or unescape(quoted()) end
+        if c == 34 then return quoted() end
         if c == 123 or c == 91 then
-            local result, close = {}, c + 2
-            setmetatable(result, c == 91 and ARRAY_MT or OBJECT_MT)
+            local result, close = c == 91 and caddy.list() or {}, c + 2
             pos = pos + 1
             if peek() ~= close then
                 while true do
-                    local key, after
-                    if c == 91 then
-                        key = #result + 1
-                    else
+                    local key, after = #result + 1, nil
+                    if c == 123 then
                         key, after = s:match('^%s*"([%w_]+)"%s*:%s*()', pos)
-                        if key then
-                            pos = after
-                        else
-                            assert(peek() == 34)
-                            key = unescape(quoted())
-                            assert(peek() == 58)
-                            pos = pos + 1
-                        end
-                        assert(result[key] == nil)
+                        pos = assert(after)
                     end
                     local item = value(depth + 1)
-                    if item ~= null or c == 91 then result[key] = item end
+                    if item ~= caddy.null or c == 91 then result[key] = item end
                     local separator = peek()
                     if separator == close then break end
                     assert(separator == 44)
@@ -161,7 +106,7 @@ local function decode(s, raw)
         end
         if c == 116 then pos = pos + 4 return true end
         if c == 102 then pos = pos + 5 return false end
-        if c == 110 then pos = pos + 4 return null end
+        if c == 110 then pos = pos + 4 return caddy.null end
         local token = assert(s:match('^[%d%.%+%-eE]+', pos))
         pos = pos + #token
         return assert(tonumber(token))
@@ -170,51 +115,6 @@ local function decode(s, raw)
     assert(peek() == nil)
     return result
 end
-
-local function quote(s)
-    if s:find('["\\%c]') then
-        s = s:gsub('["\\%c]', function(c)
-            if c == '"' or c == '\\' then return '\\' .. c end
-            return string.format('\\u%04x', c:byte())
-        end)
-    end
-    return '"' .. s .. '"'
-end
-
--- Encodes objects, lists, strings, booleans and integers.
-local function encode(v)
-    if v == nil or v == null then return 'null' end
-    if type(v) == 'number' then return string.format('%.0f', v) end
-    if type(v) == 'boolean' then return tostring(v) end
-    if type(v) == 'string' then return quote(v) end
-    local out = {}
-    local mt = getmetatable(v)
-    if mt == ARRAY_MT or (mt ~= OBJECT_MT and v[1] ~= nil) then
-        for i = 1, #v do out[i] = encode(v[i]) end
-        return '[' .. table.concat(out, ',') .. ']'
-    end
-    for k, item in pairs(v) do out[#out + 1] = quote(k) .. ':' .. encode(item) end
-    return '{' .. table.concat(out, ',') .. '}'
-end
-
-local function call_raw(method, body)
-    if #body > MAX_REQUEST then return nil end
-    local ok, reply = pcall(host_call, method, body)
-    if not ok or type(reply) ~= 'string' then return nil end
-    return reply
-end
-
--- `body` is already JSON. Anything but a plain success becomes nil.
-local function call(method, body, raw)
-    local reply = call_raw(method, body)
-    if not reply then return nil end
-    local parsed, result = pcall(decode, reply, raw)
-    if not parsed or result == false then return nil end
-    if type(result) == 'table' and (result.error or result.ok == false) then return nil end
-    return result
-end
-
-local function rpc(method, params) return call(method, encode(params)) end
 
 local function integer(n, minimum)
     return type(n) == 'number' and n >= minimum and n <= MAX_ID and n % 1 == 0
@@ -259,7 +159,7 @@ local STORES = {['steam-library'] = 'Steam', ['epic-library'] = 'Epic', ['gog-li
     ['ubisoft-library'] = 'Ubisoft', ['battlenet-library'] = 'Battle.net', ['xbox-library'] = 'Xbox',
     ['xbox-cloud'] = 'Xbox Cloud', ['playstation-library'] = 'PlayStation', amazon = 'Amazon', oculus = 'Oculus'}
 
--- `g` was decoded with `raw`: its strings are JSON text without the quotes. Core
+-- `g` comes from `read_raw`: its strings are JSON text without the quotes. Core
 -- rejects the whole file for one bad row, so such a row is skipped and counted.
 local function encode_row(g)
     -- The app leaves out what it does not know.
@@ -287,14 +187,14 @@ end
 local FIELDS = {'name', 'legacy_guid', 'sorting_name', 'primary_source', 'is_installed', 'is_favorite', 'effective_playtime_s',
     'last_activity', 'cover_path', 'hltb_main_s', 'hltb_extra_s', 'hltb_completionist_s'}
 
--- Check raw reply byte size BEFORE calling decode() so huge rows (e.g. CJK/emoji
+-- Check raw reply byte size BEFORE reading it so huge rows (e.g. CJK/emoji
 -- or 60k-char titles) shrink the query batch instead of exhausting the steps of the call.
 local function query(after, limit)
     local batch = integer(limit, 1) and math.min(limit, PAGE_SIZE) or PAGE_SIZE
     while batch >= 1 do
-        local raw_reply = call_raw('games.query', encode({after_id = after, limit = batch, fields = FIELDS,
+        local answered, raw_reply = pcall(host_call, 'games.query', caddy.encode({after_id = after, limit = batch, fields = FIELDS,
             include_hidden = false, hide_secondary_duplicates = true}))
-        if not raw_reply then return nil, 'query_failed' end
+        if not answered then return nil, 'query_failed' end
         if #raw_reply > MAX_PAGE_INPUT_BYTES then
             if batch > 1 then
                 batch = math.max(1, math.floor(batch / 2))
@@ -302,12 +202,9 @@ local function query(after, limit)
                 return nil, 'row_too_large'
             end
         else
-            local parsed, reply = pcall(decode, raw_reply, true)
-            if not parsed or reply == false or not is_object(reply) or reply.error or reply.ok == false then
-                return nil, 'query_failed'
-            end
-            if not is_array(reply.games) then return nil, 'malformed_page' end
-            if reply.has_more ~= nil and type(reply.has_more) ~= 'boolean' then return nil, 'malformed_page' end
+            local parsed, reply = pcall(read_raw, raw_reply)
+            if not parsed or not is_object(reply) then return nil, 'query_failed' end
+            if not is_list(reply.games) or type(reply.has_more) ~= 'boolean' then return nil, 'malformed_page' end
             return reply, nil, batch
         end
     end
@@ -319,7 +216,7 @@ end
 local function read_page(after, upto, limit)
     local reply, err, batch = query(after, limit)
     if not reply then return nil, err end
-    if #reply.games == 0 and reply.has_more == true then return nil, 'malformed_page' end
+    if #reply.games == 0 and reply.has_more then return nil, 'malformed_page' end
     local rows, page_bytes, skipped, last = {}, 0, 0, after
     local complete, truncated = false, false
     for i = 1, #reply.games do
@@ -351,22 +248,7 @@ local function read_page(after, upto, limit)
         more = true
         next_limit = math.max(1, math.min(batch, #rows))
     elseif not complete and #reply.games > 0 then
-        more = reply.has_more
-        if type(more) ~= 'boolean' then
-            local probe, perr = query(last, 1)
-            if not probe then return nil, perr end
-            if #probe.games == 0 and probe.has_more == true then return nil, 'malformed_page' end
-            if #probe.games > 0 then
-                if not is_object(probe.games[1]) or not integer(probe.games[1].id, last + 1) then
-                    return nil, 'unordered_page'
-                end
-                more = probe.games[1].id <= upto
-            else
-                more = false
-            end
-        else
-            more = more and last < upto
-        end
+        more = reply.has_more and last < upto
         if page_bytes <= math.floor(MAX_PAGE_BYTES / 2) and batch < PAGE_SIZE then
             next_limit = math.min(PAGE_SIZE, batch * 2)
         end
@@ -395,8 +277,9 @@ end
 -- `content` is JSON text, which has no raw control characters: %q then escapes
 -- quotes and backslashes for a fraction of what gsub costs.
 local function write_file(path, content, key)
-    local options = encode({scope = SCOPE, path = path, atomic = true, idempotency_key = key})
-    return call('fs.write', options:sub(1, -2) .. ',"content":' .. string.format('%q', content) .. '}')
+    local options = caddy.encode({scope = SCOPE, path = path, atomic = true, idempotency_key = key})
+    local reply = caddy.call('fs.write', options:sub(1, -2) .. ',"content":' .. string.format('%q', content) .. '}')
+    return reply and reply.ok == true
 end
 
 -- Monotonic + content-addressed staging: persisted part_seq + digest16 make
@@ -419,7 +302,7 @@ end
 -- Fail closed on ANY incompatible, malformed, or legacy shard entry or missing/mismatched
 -- manifest.count so a partial or corrupted manifest cleanly triggers a full rebuild.
 local function shard_list(manifest)
-    if type(manifest) ~= 'table' or is_array(manifest) or type(manifest.shards) ~= 'string' then return nil end
+    if not is_object(manifest) or type(manifest.shards) ~= 'string' then return nil end
     if not integer(manifest.count, 0) then return nil end
     local list = {}
     for token in manifest.shards:gmatch('%S+') do
@@ -451,18 +334,16 @@ local function publish(gen, pub_seq, stamp, shards, total_games)
         end
     end
     local mhash = digest16(table.concat(sig, '|'))
-    local options = encode({scope = SCOPE, path = TARGET, atomic = true,
+    local options = caddy.encode({scope = SCOPE, path = TARGET, atomic = true,
         idempotency_key = op_key('pub', gen, string.format('%.0f:%s', pub_seq, mhash))})
-    local ok = call('fs.write', table.concat({options:sub(1, -2), ',"parts":[', encode({text = header(stamp)}), ',',
+    local reply = caddy.call('fs.write', table.concat({options:sub(1, -2), ',"parts":[', caddy.encode({text = header(stamp)}), ',',
         table.concat(parts, ',{"text":","},'), #parts > 0 and ',' or '', '{"text":"]}"}]}'}))
-    if not ok then return nil end
-    return mhash
+    return reply and reply.ok == true
 end
 
 local function load_state()
-    local reply = rpc('kv.get', {key = STATE_KEY})
-    if not is_object(reply) then return nil end
-    local state = reply.value
+    local state, why = caddy.load(STATE_KEY)
+    if why then return nil end
     if not is_object(state) or not integer(state.seq, 0) then
         return {seq = 0, pub_seq = 0, part_seq = 0, status = 'new'}
     end
@@ -474,10 +355,9 @@ end
 -- Dedicated durable dirty marker: survives even if kv.set(STATE_KEY) fails on a
 -- mutation event and the worker restarts before the continuation runs.
 local function load_dirty_marker()
-    local reply = rpc('kv.get', {key = DIRTY_KEY})
-    if not is_object(reply) then return nil end
-    local v = reply.value
-    if v == nil or v == null then return 0, '' end
+    local v, why = caddy.load(DIRTY_KEY)
+    if why then return nil end
+    if v == nil then return 0, '' end
     if is_object(v) and integer(v.gen, 0) then
         if v.gen > INVALIDATED_GEN then INVALIDATED_GEN = v.gen end
         return v.gen, text(v.stamp)
@@ -485,29 +365,27 @@ local function load_dirty_marker()
     return nil
 end
 
-local function save_state(state, gen, step)
-    return rpc('kv.set', {key = STATE_KEY, value = state, idempotency_key = op_key('state', gen, step)})
-end
+local function save_state(state) return caddy.write('kv.set', {key = STATE_KEY, value = state}) end
 
 -- Persist a strictly monotonic part_seq BEFORE every partition write so even
 -- repeated continuation retries can never collide on a partition path or key.
-local function reserve_part_seq(state, gen)
+local function reserve_part_seq(state)
     local next_part = (integer(state.part_seq, 0) and state.part_seq or 0) + 1
     state.part_seq = next_part
-    if not save_state(state, gen, string.format('partseq:%.0f', next_part)) then return nil end
+    if not save_state(state) then return nil end
     return next_part
 end
 
 -- Persist a strictly monotonic pub_seq BEFORE every publication attempt so even
 -- repeated A -> B -> A failed final commits never reuse a publish idempotency key.
-local function reserve_pub_seq(state, gen)
+local function reserve_pub_seq(state)
     local next_pub = (integer(state.pub_seq, 0) and state.pub_seq or 0) + 1
     state.pub_seq = next_pub
-    if not save_state(state, gen, string.format('pubseq:%.0f', next_pub)) then return nil end
+    if not save_state(state) then return nil end
     return next_pub
 end
 
--- What he reads when something fails. `code` is for the tests and whoever looks at the job.
+-- What he reads when something fails.
 local NOT_READ, NOT_KEPT = 'No se pudo leer tu biblioteca', 'No se pudo guardar por dónde iba el índice de Flow Launcher'
 local said = {
     query_failed = NOT_READ,
@@ -520,10 +398,9 @@ local said = {
     state_failed = NOT_KEPT,
     dirty_persist_failed = NOT_KEPT,
     enqueue_failed = 'El índice de Flow Launcher se quedó a medias, vuelve a intentarlo',
-    invalid_params = 'Flow Launcher Exporter no entendió lo que se le pidió',
-    unknown_action = 'Flow Launcher Exporter no conoce esa acción',
 }
-local function failure(code) return encode({ok = false, code = code, error = said[code]}) end
+-- Ends the request with that sentence.
+local function failure(code) caddy.stop(said[code]) end
 
 local function check_invalidated(active)
     local dgen, dstamp = load_dirty_marker()
@@ -539,18 +416,15 @@ end
 
 -- Give up the active generation while keeping seq, pub_seq, and last committed manifest intact.
 local function abandon(state, reason)
-    local active = state.active
-    local gen = type(active) == 'table' and integer(active.gen, 1) and active.gen or state.seq
-    local step = type(active) == 'table' and string.format('abandon:%.0f', active.count or 0) or 'abandon'
     state.status = 'failed'
     state.active = nil
-    save_state(state, gen, step)
+    save_state(state)
     return failure(reason)
 end
 
 local function progress(p, games, status)
     if p.job_id ~= nil then
-        rpc('jobs.progress', {job_id = p.job_id, current = games, status = status})
+        caddy.call('jobs.progress', {job_id = p.job_id, current = games, status = status})
     end
 end
 
@@ -575,14 +449,12 @@ local function start_generation(state, stamp)
         after = 0, waiting = 0, limit = PAGE_SIZE,
         shards = '', count = 0, games = 0, skipped = 0, bytes = 0, nonempty = 0,
     }
-    if not save_state(state, gen, 'begin') then return false, 'state_failed' end
+    if not save_state(state) then return false, 'state_failed' end
     return true
 end
 
 local function enqueue(active)
-    return rpc('jobs.enqueue', {kind = 'flow.export_page',
-        payload = {generation = active.gen, after = active.after},
-        idempotency_key = op_key('flow-exporter', active.gen, string.format('%.0f', active.after))})
+    return caddy.write('jobs.enqueue', {kind = KIND, payload = {generation = active.gen, after = active.after}})
 end
 
 local function restart_dirty(state, p, stamp)
@@ -590,10 +462,10 @@ local function restart_dirty(state, p, stamp)
     if not ok then return failure(err) end
     if not enqueue(state.active) then return abandon(state, 'enqueue_failed') end
     progress(p, 0, 'Preparando el índice de Flow Launcher')
-    return encode({ok = true, published = false, restarted = true})
+    return {ok = true, published = false, restarted = true}
 end
 
-local function commit_active(state, p, pub_seq, pub_hash)
+local function commit_active(state, p)
     local active = state.active
     local games, skipped, stamp, gen = active.games, active.skipped, active.stamp, active.gen
     state.status = 'ready'
@@ -604,10 +476,10 @@ local function commit_active(state, p, pub_seq, pub_hash)
     state.active = nil
     state.last = {games = games, skipped = skipped, generated_at = stamp}
     progress(p, games, 'El índice de Flow Launcher está al día')
-    if not save_state(state, gen, string.format('commit:%.0f:%s', pub_seq, pub_hash)) then
+    if not save_state(state) then
         return failure('state_failed')
     end
-    return encode({ok = true, published = true, games = games, skipped = skipped})
+    return {ok = true, published = true, games = games, skipped = skipped}
 end
 
 local rebuild -- forward declaration for fail-closed legacy shard recovery
@@ -633,7 +505,7 @@ local function export_page(state, p)
         local inv2, ts2 = check_invalidated(active)
         if inv2 == nil then return failure(ts2) end
         if inv2 then return restart_dirty(state, p, ts2) end
-        local pub_seq = reserve_pub_seq(state, active.gen)
+        local pub_seq = reserve_pub_seq(state)
         if not pub_seq then return failure('state_failed') end
         local payload = header(active.stamp) .. page.content .. ']}'
         local phash = digest16(payload)
@@ -647,10 +519,10 @@ local function export_page(state, p)
         active.bytes = new_bytes
         active.nonempty = new_nonempty
         active.limit = page.next_limit
-        return commit_active(state, p, pub_seq, phash)
+        return commit_active(state, p)
     end
     if page.games > 0 then
-        part_seq = reserve_part_seq(state, active.gen)
+        part_seq = reserve_part_seq(state)
         if not part_seq then return failure('state_failed') end
         part_hash = stage(active.gen, idx, part_seq, page)
         if not part_hash then return abandon(state, 'write_failed') end
@@ -661,7 +533,7 @@ local function export_page(state, p)
         if inv2 then return restart_dirty(state, p, ts2) end
         -- Persist monotonic pub_seq BEFORE mutating active or publishing so a failed
         -- commit keeps active at the previous cursor while advancing pub_seq on retry.
-        local pub_seq = reserve_pub_seq(state, active.gen)
+        local pub_seq = reserve_pub_seq(state)
         if not pub_seq then return failure('state_failed') end
         active.count = idx
         active.shards = active.shards .. shard_entry(active.after, active.gen, idx, part_seq, part_hash, page.games, page.skipped, page.bytes)
@@ -674,9 +546,8 @@ local function export_page(state, p)
         if not shards then
             return rebuild(state, {generated_at = text(active.stamp), job_id = p.job_id})
         end
-        local mhash = publish(active.gen, pub_seq, active.stamp, shards, active.games)
-        if not mhash then return abandon(state, 'write_failed') end
-        return commit_active(state, p, pub_seq, mhash)
+        if not publish(active.gen, pub_seq, active.stamp, shards, active.games) then return abandon(state, 'write_failed') end
+        return commit_active(state, p)
     end
     active.count = idx
     active.shards = active.shards .. shard_entry(active.after, active.gen, idx, part_seq, part_hash, page.games, page.skipped, page.bytes)
@@ -686,12 +557,12 @@ local function export_page(state, p)
     active.nonempty = new_nonempty
     active.limit = page.next_limit
     active.after, active.waiting = page.last, 0
-    if not save_state(state, active.gen, string.format('page:%.0f:%.0f:%s', idx, part_seq, part_hash)) then
+    if not save_state(state) then
         return abandon(state, 'state_failed')
     end
     if not enqueue(active) then return abandon(state, 'enqueue_failed') end
     progress(p, active.games, 'Preparando el índice de Flow Launcher')
-    return encode({ok = true, published = false, games = active.games})
+    return {ok = true, published = false, games = active.games}
 end
 
 rebuild = function(state, p)
@@ -726,7 +597,7 @@ local function refresh_game(state, p)
     state.pub_seq = (integer(state.pub_seq, 0) and state.pub_seq or 0) + 1
     local gen, part_seq, pub_seq = state.seq, state.part_seq, state.pub_seq
     state.status = 'refreshing'
-    if not save_state(state, gen, 'reserve') then return failure('state_failed') end
+    if not save_state(state) then return failure('state_failed') end
     local part_hash = '0000000000000000'
     if page.games > 0 then
         part_hash = stage(gen, index, part_seq, page)
@@ -743,8 +614,7 @@ local function refresh_game(state, p)
     end
     local new_games = committed.games + page.games - shard.games
     local new_skipped = committed.skipped + page.skipped - shard.skipped
-    local mhash = publish(gen, pub_seq, stamp, updated, new_games)
-    if not mhash then return abandon(state, 'write_failed') end
+    if not publish(gen, pub_seq, stamp, updated, new_games) then return abandon(state, 'write_failed') end
     local entries = {}
     for i, item in ipairs(updated) do
         entries[i] = shard_entry(item.after, item.gen, item.idx, item.seq, item.hash, item.games, item.skipped, item.bytes)
@@ -756,17 +626,17 @@ local function refresh_game(state, p)
     }
     state.last = {games = new_games, skipped = new_skipped, generated_at = stamp}
     progress(p, new_games, 'El índice de Flow Launcher está al día')
-    if not save_state(state, gen, string.format('commit:%.0f:%s', pub_seq, mhash)) then
+    if not save_state(state) then
         return failure('state_failed')
     end
-    return encode({ok = true, published = true, games = new_games, skipped = new_skipped})
+    return {ok = true, published = true, games = new_games, skipped = new_skipped}
 end
 
 -- A worker can die after saving its cursor and before queueing the next page.
 -- Queueing the current page again is harmless: its idempotency key is the same.
 local function keep_running(active)
     if not enqueue(active) then return failure('enqueue_failed') end
-    return encode({ok = true, published = false, coalesced = true})
+    return {ok = true, published = false, coalesced = true}
 end
 
 local function changed(p)
@@ -782,19 +652,12 @@ local function changed(p)
         local ts = timestamp(p)
         if ts ~= '' then active.dirty_stamp = ts end
         if active.waiting > MAX_WAITING then return rebuild(state, p) end
-        local dirty_ok = rpc('kv.set', {
-            key = DIRTY_KEY,
-            value = {gen = active.gen, stamp = active.dirty_stamp},
-            idempotency_key = op_key('dirty', active.gen, string.format('%.0f', active.waiting)),
-        })
-        local state_ok = save_state(state, active.gen, string.format('wait:%.0f', active.waiting))
+        local dirty_ok = caddy.write('kv.set', {key = DIRTY_KEY, value = {gen = active.gen, stamp = active.dirty_stamp}})
+        local state_ok = save_state(state)
         if not dirty_ok and not state_ok then
             -- Both KV writes failed: schedule a clean rebuild job as fallback and report failure.
-            rpc('jobs.enqueue', {
-                kind = 'flow.rebuild_index',
-                payload = {rebuild = true, generated_at = active.dirty_stamp ~= '' and active.dirty_stamp or text(active.stamp)},
-                idempotency_key = op_key('dirty-rebuild', active.gen, string.format('%.0f', active.waiting)),
-            })
+            caddy.write('jobs.enqueue', {kind = KIND, payload = {rebuild = true, generation = active.gen,
+                generated_at = active.dirty_stamp ~= '' and active.dirty_stamp or text(active.stamp)}})
             return failure('dirty_persist_failed')
         end
         return keep_running(active)
@@ -811,7 +674,7 @@ local function resume(p)
     local state = load_state()
     if not state then return failure('state_unavailable') end
     if state.status ~= 'running' or not is_object(state.active) then
-        return encode({ok = true, published = false, superseded = true})
+        return {ok = true, published = false, superseded = true}
     end
     local active = state.active
     local invalidated, dirty_ts = check_invalidated(active)
@@ -826,62 +689,40 @@ local function resume(p)
     return export_page(state, p)
 end
 
-local function parameters(raw)
-    local ok, p = pcall(decode, raw)
-    if not ok or not is_object(p) then return nil end
-    return p
-end
-
-function initialize() return '{"protocol":1}' end
-function shutdown() return '{"ok":true}' end
-
 -- Neither a store nor a metadata provider.
 function library_sync() return '{"ok":true}' end
-function metadata_resolve() return 'null' end
 
 function action_invoke(raw)
-    local p = parameters(raw)
-    if not p then return failure('invalid_params') end
-    if p.action_id ~= 'flow.rebuild_index' then return failure('unknown_action') end
-    local state = load_state()
-    if not state then return failure('state_unavailable') end
-    return rebuild(state, p)
+    return caddy.answer(raw, function(request)
+        if request.action_id ~= 'flow.rebuild_index' then caddy.stop('Flow Launcher Exporter no conoce esa acción') end
+        return rebuild(load_state() or failure('state_unavailable'), request)
+    end)
 end
 
 -- Activation events and this plugin's own continuation jobs both arrive here.
-function job_run(raw)
-    local p = parameters(raw)
-    if not p then return failure('invalid_params') end
-    local payload = p.payload
-    if is_object(payload) then
-        payload.job_id = p.job_id
-        payload.generated_at = payload.generated_at or p.generated_at
-        p = payload
+local function work(request)
+    local p = request
+    if is_object(request.payload) then
+        p = request.payload
+        p.job_id, p.generated_at = request.job_id, p.generated_at or request.generated_at
     end
-    if p.rebuild == true then
-        local state = load_state()
-        if not state then return failure('state_unavailable') end
-        return rebuild(state, p)
-    end
+    if p.rebuild == true then return rebuild(load_state() or failure('state_unavailable'), p) end
     if p.generation ~= nil then return resume(p) end
     return changed(p)
 end
+function job_run(raw) return caddy.answer(raw, work) end
 
 local SHOWN = {running = 'Se está escribiendo', refreshing = 'Se está escribiendo', ready = 'Al día',
     failed = 'La última vez no se pudo escribir'}
-local function day(at)
-    local year, month, date = at:match('^(%d+)%-(%d+)%-(%d+)')
-    return year and date .. '/' .. month .. '/' .. year or 'Nunca'
-end
 
-function ui_resolve(raw)
-    local p = parameters(raw)
-    if not p or p.slot ~= 'settings.flow-exporter' then return 'null' end
+local function settings()
     local state = load_state() or {}
     local last = is_object(state.last) and state.last or {}
     local rows = {{label = 'Índice de Flow Launcher', value = SHOWN[state.status] or 'Sin escribir'},
-        {label = 'Última vez que se escribió', value = day(text(last.generated_at))}}
-    if last.games then rows[3] = {label = 'Juegos en el índice', value = encode(last.games)} end
-    if (last.skipped or 0) > 0 then rows[4] = {label = 'Juegos que se quedaron fuera por datos raros', value = encode(last.skipped)} end
-    return encode({slot = p.slot, component = 'metadata-rows', payload = {rows = rows}})
+        {label = 'Última vez que se escribió', value = caddy.day(text(last.generated_at)) or 'Nunca'}}
+    if last.games then rows[3] = {label = 'Juegos en el índice', value = tostring(last.games)} end
+    if (last.skipped or 0) > 0 then rows[4] = {label = 'Juegos que se quedaron fuera por datos raros', value = tostring(last.skipped)} end
+    return 'metadata-rows', {rows = rows}
 end
+
+function ui_resolve(raw) return caddy.show(raw, {['settings.flow-exporter'] = settings}) end

@@ -21,10 +21,6 @@ how many games it has.
 
 ## Tests
 
-Evaluate `src/main.lua` and `tests/test_gamepass_catalog.lua` as one Lua 5.1 chunk:
-
-```sh
-cat src/main.lua tests/test_gamepass_catalog.lua | lua5.1 -
-```
+From the root of the repository: `scripts/test.sh --plugins`.
 
 MIT; see [LICENSE](LICENSE).

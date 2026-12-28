@@ -61,20 +61,11 @@ checkpoint (`offset`, counters, and compact `seen` digest set) in plugin KV befo
 queueing the next page, and bind continuations to a byte-order-sensitive 64-bit content
 digest (`digest16`) of the source file. If a continuation enqueue fails, retrying the job
 resumes from the persisted checkpoint without double-counting already-committed rows, and
-the checkpoint is cleared only after the final summary is saved. Every failure has a plain sentence in `error` and its
-name in `code`. The final result and the settings page give the proposed, duplicate, rejected and failed counts. The result also
-names the row and reason of the first 10 rejections. If Core refuses a whole batch (or
-returns `null`, non-2xx, or contradictory/unconfirmed replies), the job fails without
-moving on, so a retry repeats it with the same compact idempotency keys. A malformed file
+the checkpoint is cleared only after the final summary is saved. Every failure has a plain sentence in `error`. The final result and the settings page give the proposed, duplicate, rejected and failed counts. The result also
+names the row and reason of the first 10 rejections. If Core refuses a whole batch, the job fails without
+moving on, so a retry repeats it with the same idempotency keys. A malformed file
 stops there and keeps the rows already accepted.
 
 ## Tests
 
-From this directory:
-
-```sh
-cat src/main.lua tests/test_simple_game_import.lua | lua5.1 -
-```
-
-In the sandbox, load both files as one chunk and call `run_test(1)`, `run_test(2)`
-and so on, so each test gets its own step budget. MIT; see [LICENSE](LICENSE).
+From the root of the repository: `scripts/test.sh --plugins`. MIT; see [LICENSE](LICENSE).

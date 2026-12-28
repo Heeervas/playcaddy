@@ -1,332 +1,18 @@
--- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local MAX_JSON = 1048576 -- one message of the host
-local null, array = {}, {}
-local function list() return setmetatable({}, array) end
-local function is_list(v) return getmetatable(v) == array end
-local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+caddy.service('Duplicate Hider')
 
-local function utf8(n)
-    local function tail(x) return 128 + math.floor(x) % 64 end
-    if n < 128 then return string.char(n) end
-    if n < 2048 then return string.char(192 + math.floor(n / 64), tail(n)) end
-    if n < 65536 then return string.char(224 + math.floor(n / 4096), tail(n / 64), tail(n)) end
-    return string.char(240 + math.floor(n / 262144), tail(n / 4096), tail(n / 64), tail(n))
-end
-
-local function decode(s)
-    assert(type(s) == 'string' and #s <= MAX_JSON)
-    local pos, sub, find = 1, string.sub, string.find
-    local function peek()
-        local c = sub(s, pos, pos)
-        if c > ' ' then return c end
-        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
-        return sub(s, pos, pos)
-    end
-    local function hex()
-        local h = s:match('^%x%x%x%x', pos)
-        pos = pos + 4
-        return tonumber(assert(h), 16)
-    end
-    local function quoted()
-        local parts
-        pos = pos + 1
-        while true do
-            local stop = assert(find(s, '["\\%c]', pos))
-            local text, c = sub(s, pos, stop - 1), sub(s, stop, stop)
-            pos = stop + 1
-            if not parts and c == '"' then return text end
-            parts = parts or {}
-            parts[#parts + 1] = text
-            if c == '"' then return table.concat(parts) end
-            assert(c == '\\')
-            local esc = s:sub(pos, pos)
-            pos = pos + 1
-            if esc == 'u' then
-                local n = hex()
-                if n >= 55296 and n <= 56319 then
-                    assert(s:sub(pos, pos + 1) == '\\u')
-                    pos = pos + 2
-                    local low = hex()
-                    assert(low >= 56320 and low <= 57343)
-                    n = 65536 + (n - 55296) * 1024 + low - 56320
-                end
-                assert(n < 55296 or n > 57343)
-                parts[#parts + 1] = utf8(n)
-            else
-                parts[#parts + 1] = assert(escapes[esc])
-            end
-        end
-    end
-    local function value(depth)
-        assert(depth <= 16)
-        local c = peek()
-        if c == '"' then return quoted() end
-        if c == '{' or c == '[' then
-            local result, close = {}, c == '{' and '}' or ']'
-            pos = pos + 1
-            if peek() ~= close then
-                local seen = c == '{' and {}
-                while true do
-                    if seen then
-                        assert(peek() == '"')
-                        local key = quoted()
-                        assert(not seen[key] and peek() == ':')
-                        seen[key] = true
-                        pos = pos + 1
-                        local v = value(depth + 1)
-                        if v ~= null then result[key] = v end
-                    else
-                        -- Keep null array slots so ipairs reaches later elements.
-                        result[#result + 1] = value(depth + 1)
-                    end
-                    local delimiter = peek()
-                    if delimiter == close then break end
-                    assert(delimiter == ',')
-                    pos = pos + 1
-                end
-            end
-            pos = pos + 1
-            if c == '[' then setmetatable(result, array) end
-            return result
-        end
-        local token = assert(s:match('^[%w%.%+%-]+', pos))
-        pos = pos + #token
-        if token == 'null' then return null end
-        if token == 'true' then return true end
-        if token == 'false' then return false end
-        if #token <= 16 and token:match('^[1-9]%d*$') then return tonumber(token) end
-        local mantissa = token:gsub('[eE][+-]?%d+$', '')
-        assert(not mantissa:match('^%-?0%d'))
-        assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
-        local number = assert(tonumber(token))
-        assert(math.abs(number) < math.huge)
-        return number
-    end
-    local result = value(0)
-    assert(peek() == '')
-    return result
-end
-
-local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
-    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
-for i = 0, 31 do
-    local c = string.char(i)
-    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
-end
-
--- Only encode locally built objects, lists, strings, booleans and integers.
-local encoded_fields = {}
-local function encode(v)
-    if v == null or v == nil then return 'null' end
-    if type(v) == 'number' then return string.format('%.0f', v) end
-    if type(v) == 'boolean' then return tostring(v) end
-    if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
-    end
-    local out = {}
-    if #v > 0 or is_list(v) then
-        for i, item in ipairs(v) do out[i] = encode(item) end
-        return '[' .. table.concat(out, ',') .. ']'
-    end
-    for k, item in pairs(v) do
-        -- Object keys are the plugin's fixed vocabulary, not user data.
-        encoded_fields[k] = encoded_fields[k] or encode(k) .. ':'
-        out[#out + 1] = encoded_fields[k] .. encode(item)
-    end
-    table.sort(out) -- Stable field order for write identities (fixed-size objects).
-    return '{' .. table.concat(out, ',') .. '}'
-end
-
--- `once` names a write, so that the same one repeated by a job changes nothing.
-local function rpc(method, args, once)
-    if once then args.idempotency_key = 'duplicate-hider:' .. once end
-    local ok, raw = pcall(host_call, method, encode(args))
-    if not ok then return nil, tostring(raw) end
-    local parsed, result = pcall(decode, raw)
-    if not parsed or type(result) ~= 'table' or result == null or result.ok == false then return nil end
-    return result
-end
-
-local function valid_id(id)
-    return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
-end
-
--- What he reads when something fails. `code` is for the tests and whoever looks at the job.
-local said = {
-    library_unavailable = 'No se pudo leer tu biblioteca',
-    not_read = 'No se pudo leer qué copias van juntas',
-    not_saved = 'No se pudo guardar qué copias van juntas',
-    not_apart = 'Hay copias que no se pudieron separar, se intentará otra vez al agrupar',
-    not_queued = 'Las copias se quedaron a medio agrupar, vuelve a intentarlo',
-    no_copy = 'Esa copia ya no está entre las de este juego',
-    hidden_copy = 'Esa copia la ocultaste tú, muéstrala antes de ponerla delante',
-    not_installed = 'Esa copia no está instalada en este PC',
-    not_launched = 'No se pudo abrir esa copia',
-    unknown_action = 'Duplicate Hider no conoce esa acción',
-}
-local function failure(code)
-    return encode({ok = false, code = code, error = said[code]})
-end
-
-function initialize() return '{"protocol":1}' end
-function shutdown() return '{"ok":true}' end
-function metadata_resolve() return 'null' end
-
--- What a piece of the work gives, for the app.
-local function answer(result, code)
-    if result then return encode(result) end
-    return failure(code)
-end
-
--- ---- chain ----
--- Work too long for one job, as a chain of jobs. The same block in every plugin that has such work; it needs only
--- `rpc`, `encode` and `null`. It keeps where the work goes, so a job cut at any point is done again or passed on,
--- and it builds the new result beside the one he sees, which changes all at once at the end.
---
---   chain.start(p, state)      queues a new run that starts from `state`. It writes nothing: the job of a button may be
---                              at work at the same time as a piece, while the pieces always follow each other.
---   chain.run(p, step)         does the piece that the job `p` is for: `step(state)`, which ends in `chain.next` or
---                              `chain.publish`.
---   chain.put(values, result)  keeps values by name for the later pieces, or as part of the result.
---   chain.get(name)            one of them, or nil and why. One that is not there is an error too.
---   chain.key(name)            the key where it is stored, for a plugin that reads it by itself.
---   chain.next(state)          remembers `state` and queues the next piece.
---   chain.publish(summary)     shows the result of this run in place of the last one, which goes away.
---   chain.live()               the summary on show and the function that gets its values by name, or nil.
---
--- What fails gives nil and `not_read`, `not_saved` or `not_queued`. `start`, `run`, `next` and `publish` give
--- the answer for the app. A newer run takes the place of one that is half done and cleans what that one left.
-local chain = {}
-do
-    local run, number, work, names, live, stamp, writes -- of the job being done
-
-    local function read(key)
-        local reply = rpc('kv.get', {key = key})
-        if not reply then return nil, 'not_read' end
-        return reply.value
-    end
-
-    -- Writing a value again does no harm and a repeated job must be able to change it, so each has its own name.
-    local function write(key, value)
-        writes = writes + 1
-        return rpc('kv.set', {key = key, value = value}, key .. ':' .. stamp .. ':' .. encode(writes)) ~= nil
-    end
-
-    local function drop(owner, list)
-        for name in list:gmatch('[^|]+') do
-            if not write(owner .. '/' .. name, null) then return false end
-        end
-        return true
-    end
-
-    -- Everything of this run that is not the result on show, and with `all`, when it takes the place of another, also
-    -- what that one left. A late retry of a finished run must not touch the newer one that is at work by then. The
-    -- names go last, so that a cut here can be taken up again.
-    local function clean(all)
-        local mine = names and (all or names.run == run)
-        if mine and not drop(names.run, names.work) then return false end
-        if mine and not (live and live.run == names.run) and not drop(names.run, names.result) then return false end
-        if live and live.before then
-            if not drop(live.before.run, live.before.result) then return false end
-            live.before = nil
-            if not write('live', live) then return false end
-        end
-        if mine and not write('names', null) then return false end
-        return not (work and (all or work.run == run)) or write('work', null)
-    end
-
-    -- The app names a job by the start of its kind: this one is "Actualizar la biblioteca". It queues a key only once.
-    local function queue(state)
-        local payload = {run = run, number = number, state = state}
-        if not rpc('jobs.enqueue', {kind = 'library.step', payload = payload}, 'chain:' .. run .. ':' .. encode(number)) then
-            return nil, 'not_queued'
-        end
-        return {ok = true, pending = true}
-    end
-
-    function chain.start(p, state)
-        run, number = encode(p.job_id or 0) .. '-' .. encode(p.now_s or 0), 0
-        return queue(state)
-    end
-
-    function chain.run(p, step)
-        local asked, problem = p.payload, nil
-        run, stamp, writes = asked.run, encode(p.now_s or 0), 0
-        work, problem = read('work')
-        if not problem then names, problem = read('names') end
-        if not problem then live, problem = read('live') end
-        if problem then return nil, problem end
-        if live and live.run == run then
-            clean()
-            return {ok = true}
-        end
-        if work and work.run == run then
-            number = work.number
-            if number > asked.number then return queue() end -- It was cut between remembering the next piece and queueing it.
-            return step(work.state)
-        end
-        if not asked.state then return {ok = true, superseded = true} end
-        if (names or work or live and live.before) and not clean(true) then return nil, 'not_saved' end
-        number, names = 0, {run = run, work = '|', result = '|'}
-        if not write('names', names) then return nil, 'not_saved' end
-        return step(asked.state)
-    end
-
-    function chain.key(name) return run .. '/' .. name end
-
-    -- The names are written before the values: whatever is stored can always be found and cleaned.
-    function chain.put(values, result)
-        local list, known = result and 'result' or 'work', #names.work + #names.result
-        for name in pairs(values) do
-            if not names[list]:find('|' .. name .. '|', 1, true) then names[list] = names[list] .. name .. '|' end
-        end
-        if #names.work + #names.result > known and not write('names', names) then return nil, 'not_saved' end
-        for name, value in pairs(values) do
-            if not write(chain.key(name), value) then return nil, 'not_saved' end
-        end
-        return true
-    end
-
-    function chain.get(name)
-        local value, problem = read(chain.key(name))
-        if value == nil then return nil, problem or 'not_read' end
-        return value
-    end
-
-    function chain.next(state)
-        number = number + 1
-        if not write('work', {run = run, number = number, state = state}) then return nil, 'not_saved' end
-        return queue()
-    end
-
-    function chain.publish(summary)
-        local before = live and {run = live.run, result = live.result} or nil
-        local now = {run = run, result = names.result, summary = summary, before = before}
-        if not write('live', now) then return nil, 'not_saved' end
-        live = now
-        clean() -- What is left if this is cut goes with the next run.
-        return {ok = true}
-    end
-
-    function chain.live()
-        local shown = read('live')
-        if not shown then return nil end
-        return shown.summary, function(name) return (read(shown.run .. '/' .. name)) end
-    end
-end
--- ---- end of chain ----
+local KIND = 'Agrupar las copias de toda la biblioteca'
 
 -- What outlives a run: `choices`, the copies he put first; `said`, which games he said are the same or not; and
 -- `made`, the groups of this plugin.
 local function load(key)
-    local reply = rpc('kv.get', {key = key})
-    if not reply then return nil, 'not_read' end
-    return reply.value
+    local value, why = caddy.load(key)
+    if why then caddy.stop('No se pudo leer qué copias van juntas', why) end
+    return value
 end
 
--- `step` is different each time that a job is done.
-local function save(key, value, step)
-    return rpc('kv.set', {key = key, value = value}, key .. ':' .. step)
+local function save(key, value)
+    local saved, why = caddy.write('kv.set', {key = key, value = value})
+    if not saved then caddy.stop('No se pudo guardar qué copias van juntas', why) end
 end
 
 local romans = {i = '1', ii = '2', iii = '3', iv = '4', v = '5', vi = '6', vii = '7',
@@ -378,11 +64,10 @@ local function preferred(a, b)
 end
 
 -- What he said about two games, as `|3:7|12:40|` for the same and for not the same.
-local function pair(a, b) return a < b and encode(a) .. ':' .. encode(b) or encode(b) .. ':' .. encode(a) end
+local function pair(a, b) return a < b and a .. ':' .. b or b .. ':' .. a end
 
 local function read_said()
-    local value, problem = load('said')
-    if problem then return nil, problem end
+    local value = load('said')
     local answers = {same = {}, other = {}}
     for kind, found in pairs(answers) do
         for two in (value and value[kind] or ''):gmatch('%d+:%d+') do found[two] = true end
@@ -481,58 +166,52 @@ local MOST = 256 -- copies of one game that the app accepts
 local function add_groups(wanted, title, sets, chosen)
     for _, set in ipairs(sets) do
         if #set > 1 and #set <= MOST then
-            local first, ids = nil, list()
+            local first, ids = nil, caddy.list()
             for i, member in ipairs(set) do
                 member.chosen, ids[i] = chosen[member.id], member.id
                 if not first or preferred(member, first) then first = member end
             end
             if not first.hidden then
-                wanted[#wanted + 1] = {group_key = title .. '#' .. encode(set[1].id), primary_game_id = first.id, member_game_ids = ids}
+                wanted[#wanted + 1] = {group_key = title .. '#' .. set[1].id, primary_game_id = first.id, member_game_ids = ids}
             end
         end
     end
 end
 
-local function propose(group, step)
-    local done, why = rpc('duplicates.propose', group, 'copies:' .. group.group_key .. ':' .. step)
+local function propose(group)
+    local done, why = caddy.write('duplicates.propose', group)
     -- A game he has removed since, or a group that the app has already undone: nothing is left to do.
-    return done or tostring(why):find('not_found', 1, true) ~= nil
+    return done or why == 'not_found', why
 end
 
 -- Makes `wanted` be all the groups of this plugin. `made` has every group there may be before the app is asked for
 -- it, and loses it only once it is gone.
-local function commit(wanted, step)
-    local made, problem = load('made')
-    if problem then return nil, problem end
+local function commit(wanted)
     local now, all, kept, old = {}, {}, {}, {}
     for i, group in ipairs(wanted) do now[group.group_key], all[i], kept[i] = true, group.group_key, group.group_key end
-    for name in tostring(made or ''):gmatch('[^|]+') do
+    for name in tostring(load('made') or ''):gmatch('[^|]+') do
         if not now[name] then all[#all + 1], old[#old + 1] = name, name end
     end
-    if not save('made', table.concat(all, '|'), 'more:' .. step) then return nil, 'not_saved' end
+    save('made', table.concat(all, '|'))
     for _, group in ipairs(wanted) do
-        if not propose(group, step) then return nil, 'not_saved' end
+        local done, why = propose(group)
+        if not done then caddy.stop('No se pudo guardar qué copias van juntas', why) end
     end
     for _, name in ipairs(old) do
-        if not propose({group_key = name, primary_game_id = 0, member_game_ids = list()}, step) then kept[#kept + 1] = name end
+        if not propose({group_key = name, primary_game_id = 0, member_game_ids = caddy.list()}) then kept[#kept + 1] = name end
     end
-    if not save('made', table.concat(kept, '|'), 'done:' .. step) then return nil, 'not_saved' end
-    if #kept > #wanted then return nil, 'not_apart' end
-    return true
+    save('made', table.concat(kept, '|'))
+    if #kept > #wanted then caddy.stop('Hay copias que no se pudieron separar, se intentará otra vez al agrupar') end
 end
 
 local function read_choices()
-    local value, problem = load('choices')
-    if problem then return nil, problem end
-    local chosen = {}
-    for _, id in ipairs(is_list(value) and value or {}) do chosen[id] = true end
+    local value, chosen = load('choices'), {}
+    for _, id in ipairs(caddy.is_list(value) and value or {}) do chosen[id] = true end
     return chosen
 end
 
 -- The whole library is read a page for each job, and the last job groups it. Normalized titles have no ASCII
 -- punctuation, so the pages are plain text, much cheaper to read back than JSON.
-local PAGE = 1000
-
 local function pack(games)
     local out = {}
     for _, game in ipairs(games) do
@@ -540,8 +219,7 @@ local function pack(games)
         if key ~= '' then
             local item = copy(game)
             local marks = (item.installed and 'i' or '') .. (item.hidden and 'h' or '') .. (item.favorite and 'f' or '')
-            out[#out + 1] = key .. '|' .. marks .. '|' .. encode(item.id) .. ',' .. encode(item.rank) .. ',' .. encode(item.seconds)
-                .. ',' .. encode(item.year or 0)
+            out[#out + 1] = key .. '|' .. marks .. '|' .. item.id .. ',' .. item.rank .. ',' .. item.seconds .. ',' .. (item.year or 0)
         end
     end
     return table.concat(out, '/')
@@ -561,17 +239,10 @@ local function add_page(titles, text)
     end
 end
 
-local function group_all(work, step)
+local function group_all(work)
     local titles, wanted = {}, {}
-    for n = 1, work.pages do
-        local text, problem = chain.get('page:' .. encode(n))
-        if not text then return nil, problem end
-        add_page(titles, text)
-    end
-    local answers, problem = read_said()
-    if not answers then return nil, problem end
-    local chosen, unread = read_choices()
-    if not chosen then return nil, unread end
+    for n = 1, work.pages do add_page(titles, caddy.chain.get('page:' .. n)) end
+    local answers, chosen = read_said(), read_choices()
     -- `apart` has the copies of each title that is more than one game, for `look`.
     local apart = {}
     for _, title in ipairs(titles) do
@@ -579,77 +250,65 @@ local function group_all(work, step)
         add_groups(wanted, title, sets, chosen)
         if #sets > 1 then
             local ids = {}
-            for i, member in ipairs(titles[title]) do ids[i] = encode(member.id) end
+            for i, member in ipairs(titles[title]) do ids[i] = member.id end
             apart[#apart + 1] = table.concat(ids, ',')
         end
     end
-    local saved, unsaved = chain.put({apart = table.concat(apart, '|')}, true)
-    if not saved then return nil, unsaved end
-    local done, why = commit(wanted, step)
-    if not done then return nil, why end
-    return chain.publish({games = work.games, grouped = #wanted, at = work.at})
+    caddy.chain.put({apart = table.concat(apart, '|')}, true)
+    commit(wanted)
+    return caddy.chain.publish({games = work.games, grouped = #wanted, at = work.at})
 end
 
-local function read_page(work)
-    local page = rpc('games.query', {after_id = work.after, limit = PAGE, fields = FIELDS, include_hidden = true,
+local function step(work)
+    if work.read then return group_all(work) end
+    local games, after = caddy.page({after_id = work.after, limit = 1000, fields = FIELDS, include_hidden = true,
         hide_secondary_duplicates = false})
-    if not page or not is_list(page.games) or (page.has_more and #page.games == 0) then return nil, 'library_unavailable' end
-    for _, game in ipairs(page.games) do
-        if not valid_id(game.id) or game.id <= work.after then return nil, 'library_unavailable' end
-        work.after = game.id
-    end
-    work.games, work.pages, work.read = work.games + #page.games, work.pages + 1, not page.has_more
-    local saved, problem = chain.put({['page:' .. encode(work.pages)] = pack(page.games)})
-    if not saved then return nil, problem end
-    return chain.next(work)
+    work.after, work.games, work.pages, work.read = after, work.games + #games, work.pages + 1, not after
+    caddy.chain.put({['page:' .. work.pages] = pack(games)})
+    return caddy.chain.next(work)
 end
 
-local function time_of(p) return encode(p.job_id or 0) .. ':' .. encode(p.now_s or 0) end
+local function regroup(request)
+    return caddy.chain.start(KIND, {after = 0, games = 0, pages = 0, at = request.generated_at or ''})
+end
 
-local function regroup(p) return answer(chain.start(p, {after = 0, games = 0, pages = 0, at = p.generated_at or ''})) end
-
-function library_sync(raw) return regroup(decode(raw)) end
+function library_sync(raw) return caddy.answer(raw, regroup) end
 function job_run(raw)
-    local p = decode(raw)
-    return answer(chain.run(p, function(work)
-        if work.read then return group_all(work, time_of(p)) end
-        return read_page(work)
-    end))
+    return caddy.answer(raw, function(request) return caddy.chain.run(request, step) end)
 end
 
 -- The app finds the copies of a game by its group and by the letters of its title, for which Quest II is not Quest 2.
 -- The last round knows the rest of those that are not grouped.
 local function add_apart(id, games)
-    local _, get = chain.live()
-    local ids, known = list(), {}
+    local _, get = caddy.chain.live()
+    local ids, known = {}, {}
     for _, game in ipairs(games) do known[game.id] = true end
     for copies in tostring(get and get('apart') or ''):gmatch('[^|]+') do
-        if (',' .. copies .. ','):find(',' .. encode(id) .. ',', 1, true) then
+        if (',' .. copies .. ','):find(',' .. id .. ',', 1, true) then
             for other in copies:gmatch('%d+') do
                 if not known[tonumber(other)] then ids[#ids + 1] = tonumber(other) end
             end
         end
     end
-    if #ids == 0 then return end
-    local reply = rpc('games.query', {game_ids = ids, include_hidden = true, hide_secondary_duplicates = false, fields = FIELDS})
-    for _, game in ipairs(reply and reply.games or {}) do games[#games + 1] = game end
+    local found = caddy.games(ids, {include_hidden = true, hide_secondary_duplicates = false, fields = FIELDS})
+    for _, game in pairs(found) do games[#games + 1] = game end
 end
+
+local NO_COPY = 'Esa copia ya no está entre las de este juego'
 
 -- The game with this id as it is now: `title`; `all`, the games with that title by id; `sets`, those that are the
 -- same game; `mine`, the set it is in; and `shown`, which of that set the library shows, if they are grouped.
 local function look(id)
-    if not valid_id(id) then return nil, 'no_copy' end
-    local reply = rpc('games.query', {game_id = id, include_duplicates = true, include_hidden = true,
+    local reply, why = caddy.call('games.query', {game_id = id, include_duplicates = true, include_hidden = true,
         hide_secondary_duplicates = false, fields = FIELDS})
-    if not reply or not is_list(reply.games) then return nil, 'library_unavailable' end
+    if not reply or not caddy.is_list(reply.games) then caddy.stop('No se pudo leer tu biblioteca', why) end
     add_apart(id, reply.games)
-    local answers, problem = read_said()
-    if not answers then return nil, problem end
+    local answers = read_said()
     local it = {id = id, all = {}, answers = answers}
     for _, game in ipairs(reply.games) do
         if game.id == id then it.title = normalize(game.name) end
     end
-    if not it.title or it.title == '' then return nil, 'no_copy' end
+    if not it.title or it.title == '' then caddy.stop(NO_COPY) end
     for _, game in ipairs(reply.games) do
         if normalize(game.name) == it.title then it.all[#it.all + 1] = copy(game) end
     end
@@ -664,37 +323,33 @@ local function look(id)
     for _, item in ipairs(it.mine) do
         local store = labels[stores[item.rank]]
         seen[store] = (seen[store] or 0) + 1
-        item.label = seen[store] > 1 and store .. ' (' .. encode(seen[store]) .. ')' or store
+        item.label = seen[store] > 1 and store .. ' (' .. seen[store] .. ')' or store
         if item.id == reply.primary_game_id and #it.mine > 1 then it.shown = item.id end
     end
     return it
 end
 
-local function show(p, place)
-    local it, problem = look(p.game_id)
-    if not it then return failure(problem) end
-    local target = #it.mine > 1 and it.mine[place]
-    if not target then return failure('no_copy') end
-    if target.hidden then return failure('hidden_copy') end
+local function show(request, place)
+    local it = look(request.game_id)
+    local target = #it.mine > 1 and it.mine[place] or caddy.stop(NO_COPY)
+    if target.hidden then caddy.stop('Esa copia la ocultaste tú, muéstrala antes de ponerla delante') end
     -- His choice is kept, so that grouping everything again does not undo it.
-    local chosen, why = read_choices()
-    if not chosen then return failure(why) end
+    local chosen, choices = read_choices(), caddy.list()
     for _, item in ipairs(it.mine) do chosen[item.id] = nil end
     chosen[target.id] = true
-    local choices = list()
     for id in pairs(chosen) do choices[#choices + 1] = id end
     table.sort(choices)
-    if not save('choices', choices, time_of(p)) then return failure('not_saved') end
+    save('choices', choices)
     if it.shown then -- At once. Grouping again after that makes sure, also when a round is at work.
         local groups = {}
         add_groups(groups, it.title, {it.mine}, chosen)
-        propose(groups[1], time_of(p))
+        propose(groups[1])
     end
-    return regroup(p)
+    return regroup(request)
 end
 
 -- Remembers whether each game of one list is the same as each of the other. His last word on two games wins.
-local function remember(p, it, some, others, same)
+local function remember(request, it, some, others, same)
     local yes, no = it.answers.same, it.answers.other
     if not same then yes, no = no, yes end
     for _, a in ipairs(some) do
@@ -702,48 +357,43 @@ local function remember(p, it, some, others, same)
             if a.id ~= b.id then yes[pair(a.id, b.id)], no[pair(a.id, b.id)] = true, nil end
         end
     end
-    if not save('said', said_text(it.answers), time_of(p)) then return failure('not_saved') end
-    return regroup(p)
+    save('said', said_text(it.answers))
+    return regroup(request)
 end
 
-local function same_game(p, place)
-    local it, problem = look(p.game_id)
-    if not it then return failure(problem) end
-    local target = it.all[place]
-    if not target then return failure('no_copy') end
+local function same_game(request, place)
+    local it = look(request.game_id)
+    local target = it.all[place] or caddy.stop(NO_COPY)
     for _, set in ipairs(it.sets) do
         for _, item in ipairs(set) do
-            if item == target then return remember(p, it, it.mine, set, true) end
+            if item == target then return remember(request, it, it.mine, set, true) end
         end
     end
 end
 
-local function other_game(p)
-    local it, problem = look(p.game_id)
-    if not it then return failure(problem) end
-    return remember(p, it, {{id = p.game_id}}, it.mine, false)
+local function other_game(request)
+    local it = look(request.game_id)
+    return remember(request, it, {{id = request.game_id}}, it.mine, false)
 end
 
-local function play(p, place)
-    local it, problem = look(p.game_id)
-    if not it then return failure(problem) end
-    local target = #it.mine > 1 and it.mine[place]
-    if not target then return failure('no_copy') end
-    if not target.installed then return failure('not_installed') end
-    local step = 'launch:' .. encode(target.id) .. ':' .. (p.request_id or encode(p.job_id or 0))
-    if not rpc('launch.request', {game_id = target.id}, step) then return failure('not_launched') end
-    return encode({ok = true, game_id = target.id})
+local function play(request, place)
+    local it = look(request.game_id)
+    local target = #it.mine > 1 and it.mine[place] or caddy.stop(NO_COPY)
+    if not target.installed then caddy.stop('Esa copia no está instalada en este PC') end
+    local opened, why = caddy.write('launch.request', {game_id = target.id})
+    if not opened then caddy.stop('No se pudo abrir esa copia', why) end
+    return {ok = true, game_id = target.id}
 end
+
+local ACTIONS = {['duplicates.recompute'] = regroup, ['duplicates.split'] = other_game, ['duplicates.show'] = show,
+    ['duplicates.same'] = same_game, ['duplicates.play'] = play}
 
 function action_invoke(raw)
-    local p = decode(raw)
-    if p.action_id == 'duplicates.recompute' then return regroup(p) end
-    local verb, place = tostring(p.action_id):match('^duplicates%.(%a+)%.(%d)$')
-    if verb == 'show' then return show(p, tonumber(place)) end
-    if verb == 'same' then return same_game(p, tonumber(place)) end
-    if p.action_id == 'duplicates.split' then return other_game(p) end
-    if verb == 'play' then return play(p, tonumber(place)) end
-    return failure('unknown_action')
+    return caddy.answer(raw, function(request)
+        local action, place = tostring(request.action_id):match('^(duplicates%.%a+)%.?(%d?)$')
+        if not ACTIONS[action] then caddy.stop('Duplicate Hider no conoce esa acción') end
+        return ACTIONS[action](request, tonumber(place))
+    end)
 end
 
 -- A click only brings back an id that is in the manifest, so the ids name a copy by its place.
@@ -754,13 +404,13 @@ local function buttons(it)
     for place = 1, #members > 1 and math.min(PLACES, #members) or 0 do
         local item = members[place]
         if item.installed and item.id ~= it.id then
-            out[#out + 1] = {id = 'duplicates.play.' .. encode(place), label = 'Jugar la copia: ' .. item.label}
+            out[#out + 1] = {id = 'duplicates.play.' .. place, label = 'Jugar la copia: ' .. item.label}
         end
     end
     for place = 1, #members > 1 and math.min(PLACES, #members) or 0 do
         local item = members[place]
         if not item.hidden and item.id ~= it.shown then
-            out[#out + 1] = {id = 'duplicates.show.' .. encode(place), label = 'Mostrar en la biblioteca la copia: ' .. item.label}
+            out[#out + 1] = {id = 'duplicates.show.' .. place, label = 'Mostrar en la biblioteca la copia: ' .. item.label}
         end
     end
     if it.shown then out[#out + 1] = {id = 'duplicates.split', label = 'No es el mismo juego'} end
@@ -770,8 +420,8 @@ local function buttons(it)
         for _, set in ipairs(it.sets) do
             if set ~= it.mine and set[1] == item then
                 local store = item.rank ~= ranks.other and ' (' .. labels[stores[item.rank]] .. ')' or ''
-                out[#out + 1] = {id = 'duplicates.same.' .. encode(place), label = 'Es el mismo juego que '
-                    .. (item.year and 'el de ' .. encode(item.year) or 'la copia sin año') .. store}
+                out[#out + 1] = {id = 'duplicates.same.' .. place, label = 'Es el mismo juego que '
+                    .. (item.year and 'el de ' .. item.year or 'la copia sin año') .. store}
             end
         end
     end
@@ -801,19 +451,22 @@ local function status(item, shown)
     return table.concat(out, ', ')
 end
 
+-- What there is to show, or nothing. Only a game with copies has more than buttons.
+local function shown_as(component, field, items)
+    if #items > 0 then return component, {[field] = items} end
+end
+
 function ui_resolve(raw)
-    local p = decode(raw)
-    local component, field, items
-    local it = look(p.game_id)
-    local members = it and #it.mine > 1 and it.mine
-    if p.slot == 'game.context_actions' and it then
-        component, field, items = 'actions', 'actions', buttons(it)
-    elseif members and p.slot == 'game.badges' then
-        component, field, items = 'badges', 'badges', store_badges(members, it.shown)
-    elseif members and p.slot == 'details.game-relations' then
-        component, field, items = 'metadata-rows', 'rows', {}
-        for i, item in ipairs(members) do items[i] = {label = item.label, value = status(item, it.shown)} end
-    end
-    if not items or #items == 0 then return 'null' end
-    return encode({slot = p.slot, component = component, payload = {[field] = items}})
+    return caddy.show(raw, {
+        ['game.context_actions'] = function(game) return shown_as('actions', 'actions', buttons(look(game.id))) end,
+        ['game.badges'] = function(game)
+            local it = look(game.id)
+            return shown_as('badges', 'badges', #it.mine > 1 and store_badges(it.mine, it.shown) or {})
+        end,
+        ['details.game-relations'] = function(game)
+            local it, rows = look(game.id), {}
+            for i, item in ipairs(#it.mine > 1 and it.mine or {}) do rows[i] = {label = item.label, value = status(item, it.shown)} end
+            return shown_as('metadata-rows', 'rows', rows)
+        end,
+    })
 end

@@ -51,11 +51,4 @@ reads only the plugin's own index.
 
 ## Tests
 
-From this directory:
-
-```sh
-cat src/main.lua tests/test_extra_metadata.lua | lua5.1 -
-```
-
-In the sandbox, load both files as one chunk and call `run_test(1)`, `run_test(2)`
-and so on, so each test gets its own step budget. MIT; see [LICENSE](LICENSE).
+From the root of the repository: `scripts/test.sh --plugins`. MIT; see [LICENSE](LICENSE).

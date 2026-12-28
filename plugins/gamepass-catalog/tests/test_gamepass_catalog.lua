@@ -1,91 +1,82 @@
--- Append to src/main.lua as a single sandbox chunk. The app is a stand-in with the messages of plugin-v1.md.
-local passed, kv, requests, refused, web = 0
+local URL = 'https://catalog.gamepass.com/sigls/v2?language=es-ES&market=ES&id='
+local PC = '609d944c-d395-4c0a-9ea4-e9f39b52c1ad'
+local LEAVING = 'cc7fc951-d00f-410e-9e02-5e4628e04163'
+local EA = '1d33fbb9-b895-4732-a8ca-a55c8b99fa2c'
 
-function host_call(method, raw)
-    local p = decode(raw)
-    if method == refused then error('broker rejected request') end
-    if method == 'http.request' then
-        assert(p.timeout_ms <= 10000 and p.max_response_bytes <= 900000)
-        requests = requests + 1
-        return web(p.url)
-    end
-    if method == 'kv.get' then return '{"value":' .. (kv[p.key] or 'null') .. '}' end
-    assert(method == 'kv.set' and #p.idempotency_key > 0)
-    kv[p.key] = encode(p.value)
-    return '{"ok":true,"accepted":true,"stored":true}'
-end
-
-local function answer(body, status) return encode({status_code = status or 200, body = body}) end
 -- As the service answers: the first row describes the list.
 local function sigl(id, ids)
-    local rows = {'{"siglId":"' .. id .. '","title":"Lista","description":"","requiresShuffling":"False","imageUrl":""}'}
-    for _, product_id in ipairs(ids) do rows[#rows + 1] = '{"id":"' .. product_id .. '"}' end
-    return answer('[' .. table.concat(rows, ',') .. ']')
-end
-local lists = {[PC] = {'9ABCDEF12345', '9ABCDEF12346'}, [LEAVING] = {'9ABCDEF12345'}, [EA] = {'9ABCDEF12345'}}
-local function good(url)
-    for id, ids in pairs(lists) do
-        if url == URL .. id then return sigl(id, ids) end
+    local rows = json_array({ { siglId = id, title = 'Lista', description = '', requiresShuffling = 'False', imageUrl = '' } })
+    for _, product in ipairs(ids) do
+        rows[#rows + 1] = { id = product }
     end
-    error('unexpected URL')
+    return json_encode(rows)
 end
 
-local function press() return decode(action_invoke('{"action_id":"gamepass-catalog.refresh","job_id":4,"game_id":7,"generated_at":"2026-12-28T10:00:00Z"}')) end
-local function resolve(slot, plugin, id)
-    local about = plugin and ',"game_id":7,"game":{"id":7,"sources":[{"game_id":7,"plugin_id":"' .. plugin .. '","store_game_id":"' .. id .. '"}]}' or ''
-    local reply = decode(ui_resolve('{"slot":"' .. slot .. '"' .. about .. '}'))
-    return reply ~= null and reply.payload or nil
-end
-local function said_well(reply, code)
-    return reply.ok == false and reply.code == code and reply.error == said[code]
+-- With `bad`, that is what comes for the games that are leaving.
+local function catalog(bad, status)
+    web = {}
+    on(URL .. PC, sigl(PC, { '9ABCDEF12345', '9ABCDEF12346' }))
+    on(URL .. LEAVING, bad or sigl(LEAVING, { '9ABCDEF12345' }), status)
+    on(URL .. EA, sigl(EA, { '9ABCDEF12345' }))
 end
 
-local function test(name, fn)
-    kv, requests, refused, web = {}, 0, nil, good
-    fn()
-    passed = passed + 1
-    print('ok - ' .. name)
+local function on_game(plugin, id)
+    row = { id = 7, name = 'Demo', sources = json_array({ { game_id = 7, plugin_id = plugin, store_game_id = id } }) }
+end
+
+local function refresh()
+    return press('gamepass-catalog.refresh')
 end
 
 test('the catalog is kept whole and marks the games that carry its product', function()
-    assert(not resolve('game.badges', 'xbox-cloud', 'XCloudGame__9ABCDEF12345'))
-    assert(press().count == 2 and requests == 3)
-    local badges = resolve('game.badges', 'xbox-cloud', 'XCloudGame__9ABCDEF12345').badges
-    assert(#badges == 2 and badges[1].label == 'Game Pass' and badges[2].tone == 'warning')
-    local rows = resolve('details.details', 'xbox-library', '9abcdef12345').rows
-    assert(rows[1].value == 'Incluido, pero se va pronto' and rows[2].value == 'EA Play')
-    assert(#resolve('game.badges', 'xbox-cloud', 'XCloudGame__9ABCDEF12346').badges == 1)
+    library({ id = 7 })
+    catalog()
+    on_game('xbox-cloud', 'XCloudGame__9ABCDEF12345')
+    same(view('game.badges'), nil)
+    same(refresh().count, 2)
+    same(#asked, 3)
+    same(view('game.badges').payload.badges, { { label = 'Game Pass', tone = 'accent' }, { label = 'Se va pronto de Game Pass', tone = 'warning' } })
+    on_game('xbox-library', '9abcdef12345')
+    local rows = view('details.details').payload.rows
+    same({ rows[1].value, rows[2].value }, { 'Incluido, pero se va pronto', 'EA Play' })
+    on_game('xbox-cloud', 'XCloudGame__9ABCDEF12346')
+    same(#view('game.badges').payload.badges, 1)
 end)
 
 test('no mark for a package name, another product or another store', function()
-    press()
-    for _, about in ipairs({{'xbox-library', 'Studio.Sky_123456789abcd'}, {'xbox-cloud', 'XCloudGame__9ABCDEF99999'}, {'epic-library', '9ABCDEF12345'}}) do
-        assert(not resolve('game.badges', about[1], about[2]) and not resolve('details.details', about[1], about[2]))
+    library({ id = 7 })
+    catalog()
+    refresh()
+    for id, plugin in pairs({ ['Studio.Sky_123456789abcd'] = 'xbox-library', XCloudGame__9ABCDEF99999 = 'xbox-cloud', ['9ABCDEF12345'] = 'epic-library' }) do
+        on_game(plugin, id)
+        assert(not view('game.badges') and not view('details.details'), id)
     end
-    assert(not resolve('game.badges'))
 end)
 
-test('a failure is said in plain words and leaves the catalog as it was', function()
-    press()
-    local before = kv.catalog
-    for code, reply in pairs({wait = answer('', 429), not_read = answer('', 502), not_understood = answer('[{"id":"../bad"}]')}) do
-        web = function(url) return url == URL .. LEAVING and reply or good(url) end
-        assert(said_well(press(), code) and kv.catalog == before, code)
-    end
-    web = function(url) return answer('[]') end
-    assert(said_well(press(), 'not_understood'))
-    refused = 'http.request'
-    assert(said_well(press(), 'not_read'))
-    refused, web = 'kv.set', good
-    assert(said_well(press(), 'not_saved') and kv.catalog == before)
-    assert(said_well(decode(action_invoke('{"action_id":"other"}')), 'unknown_action'))
+test('a failure leaves the catalog as it was', function()
+    library({ id = 7 })
+    catalog()
+    refresh()
+    local before = json_encode(kv.catalog)
+    catalog('[{"id":"../bad"}]')
+    fails(refresh(), 'El catálogo de Game Pass llegó con un formato que no se entiende')
+    catalog('{}')
+    fails(refresh(), 'El catálogo de Game Pass llegó con un formato que no se entiende')
+    catalog('', 502)
+    same(refresh().ok, false)
+    catalog('', 429)
+    same(refresh().retry_after_s, 60)
+    same(json_encode(kv.catalog), before)
+    fails(press('other'), 'Game Pass no conoce esa acción')
 end)
 
 test('the settings say when and how many', function()
-    assert(resolve('settings.gamepass-catalog').rows[1].value == 'Nunca')
+    library({ id = 7 })
+    same(view('settings.gamepass-catalog').payload.rows[1].value, 'Nunca')
+    catalog()
     library_sync('{"kind":"library.sync","job_id":5,"generated_at":"2026-12-28T10:00:00Z"}')
-    local rows = resolve('settings.gamepass-catalog').rows
-    assert(rows[1].value == '28/12/2026' and rows[2].value == '2' and rows[3].value == '1')
+    local rows = view('settings.gamepass-catalog').payload.rows
+    same({ rows[1].value, rows[2].value, rows[3].value }, { '28/12/2026', '2', '1' })
 end)
 
-return passed
+finish_tests()

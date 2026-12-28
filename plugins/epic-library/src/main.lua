@@ -1,408 +1,53 @@
--- Protocol v1 passes JSON strings. Keep the codec local: the sandbox has no modules.
-local MAX_JSON = 1048576 -- one message of the host
-local null, array = {}, {}
-local function list() return setmetatable({}, array) end
-local function is_list(v) return getmetatable(v) == array end
-local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+local library, is_list, is_object = caddy.library, caddy.is_list, caddy.is_object
 
-local function utf8(n)
-    local function tail(x) return 128 + math.floor(x) % 64 end
-    if n < 128 then return string.char(n) end
-    if n < 2048 then return string.char(192 + math.floor(n / 64), tail(n)) end
-    if n < 65536 then return string.char(224 + math.floor(n / 4096), tail(n / 64), tail(n)) end
-    return string.char(240 + math.floor(n / 262144), tail(n / 4096), tail(n / 64), tail(n))
-end
-
-local function decode(s)
-    assert(type(s) == 'string' and #s <= MAX_JSON)
-    local pos, sub, find = 1, string.sub, string.find
-    local function peek()
-        local c = sub(s, pos, pos)
-        if c > ' ' then return c end
-        pos = find(s, '[^ \r\n\t]', pos) or #s + 1
-        return sub(s, pos, pos)
-    end
-    local function hex()
-        local h = s:match('^%x%x%x%x', pos)
-        pos = pos + 4
-        return tonumber(assert(h), 16)
-    end
-    local function quoted()
-        local parts
-        pos = pos + 1
-        while true do
-            local stop = assert(find(s, '["\\%c]', pos))
-            local text, c = sub(s, pos, stop - 1), sub(s, stop, stop)
-            pos = stop + 1
-            if not parts and c == '"' then return text end
-            parts = parts or {}
-            parts[#parts + 1] = text
-            if c == '"' then return table.concat(parts) end
-            assert(c == '\\')
-            local esc = s:sub(pos, pos)
-            pos = pos + 1
-            if esc == 'u' then
-                local n = hex()
-                if n >= 55296 and n <= 56319 then
-                    assert(s:sub(pos, pos + 1) == '\\u')
-                    pos = pos + 2
-                    local low = hex()
-                    assert(low >= 56320 and low <= 57343)
-                    n = 65536 + (n - 55296) * 1024 + low - 56320
-                end
-                assert(n < 55296 or n > 57343)
-                parts[#parts + 1] = utf8(n)
-            else
-                parts[#parts + 1] = assert(escapes[esc])
-            end
-        end
-    end
-    local function value(depth)
-        assert(depth <= 16)
-        local c = peek()
-        if c == '"' then return quoted() end
-        if c == '{' or c == '[' then
-            local result, close = {}, c == '{' and '}' or ']'
-            pos = pos + 1
-            if peek() ~= close then
-                local seen = c == '{' and {}
-                while true do
-                    if seen then
-                        assert(peek() == '"')
-                        local key = quoted()
-                        assert(not seen[key] and peek() == ':')
-                        seen[key] = true
-                        pos = pos + 1
-                        local v = value(depth + 1)
-                        if v ~= null then result[key] = v end
-                    else
-                        -- Keep null array slots so ipairs reaches later elements.
-                        result[#result + 1] = value(depth + 1)
-                    end
-                    local delimiter = peek()
-                    if delimiter == close then break end
-                    assert(delimiter == ',')
-                    pos = pos + 1
-                end
-            end
-            pos = pos + 1
-            if c == '[' then setmetatable(result, array) end
-            return result
-        end
-        local token = assert(s:match('^[%w%.%+%-]+', pos))
-        pos = pos + #token
-        if token == 'null' then return null end
-        if token == 'true' then return true end
-        if token == 'false' then return false end
-        if #token <= 16 and token:match('^[1-9]%d*$') then return tonumber(token) end
-        local mantissa = token:gsub('[eE][+-]?%d+$', '')
-        assert(not mantissa:match('^%-?0%d'))
-        assert(mantissa:match('^%-?%d+$') or mantissa:match('^%-?%d+%.%d+$'))
-        local number = assert(tonumber(token))
-        assert(math.abs(number) < math.huge)
-        return number
-    end
-    local result = value(0)
-    assert(peek() == '')
-    return result
-end
-
-local ESC_MAP = {['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f',
-    ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t', [string.char(127)] = '\\u007f'}
-for i = 0, 31 do
-    local c = string.char(i)
-    ESC_MAP[c] = ESC_MAP[c] or string.format('\\u%04x', i)
-end
-
--- Only encode locally built objects, lists, strings, booleans and integers.
-local encoded_fields = {}
-local function encode(v)
-    if v == null or v == nil then return 'null' end
-    if type(v) == 'number' then return string.format('%.0f', v) end
-    if type(v) == 'boolean' then return tostring(v) end
-    if type(v) == 'string' then
-        return '"' .. v:gsub('["\\%c]', ESC_MAP) .. '"'
-    end
-    local out = {}
-    if #v > 0 or is_list(v) then
-        for i, item in ipairs(v) do out[i] = encode(item) end
-        return '[' .. table.concat(out, ',') .. ']'
-    end
-    for k, item in pairs(v) do
-        -- Object keys are the plugin's fixed vocabulary, not user data.
-        encoded_fields[k] = encoded_fields[k] or encode(k) .. ':'
-        out[#out + 1] = encoded_fields[k] .. encode(item)
-    end
-    table.sort(out) -- Stable field order for write identities (fixed-size objects).
-    return '{' .. table.concat(out, ',') .. '}'
-end
-
--- `once` names a write, so that the same one repeated by a job changes nothing.
-local function rpc(method, args, once)
-    if once then args.idempotency_key = 'epic-library:' .. once end
-    local ok, raw = pcall(host_call, method, encode(args))
-    if not ok then return nil end
-    local parsed, result = pcall(decode, raw)
-    if not parsed or type(result) ~= 'table' or result == null or result.ok == false then return nil end
-    return result
-end
-
-local function valid_id(id)
-    return type(id) == 'number' and id > 0 and id <= 9007199254740991 and id % 1 == 0
-end
-
-local function record(v)
-    return type(v) == 'table' and v ~= null and not is_list(v)
-end
-
-local function text(v)
-    if type(v) == 'string' and #v <= 1024 and v:find('%S') and not v:find('%c') then return v end
-end
-
-local store, plugin, label = 'epic', 'epic-library', 'Epic Games'
--- What he reads when something fails. `code` is for the tests and whoever looks at the job.
-local said = {
-    no_account = 'Conecta primero tu cuenta de Epic Games para traer tus juegos',
-    auth_failed = 'PlayCaddy no pudo abrir el inicio de sesión de Epic Games',
-    web_failed = 'Epic Games no dio la lista de tus juegos, inténtalo más tarde',
-    unreadable = 'No se entendieron los archivos de Epic Games Launcher en este PC',
-    not_launched = 'No se pudo abrir Epic Games Launcher',
-    not_installed = 'Este juego no está instalado en este PC',
-    not_saved = 'No se pudieron guardar tus juegos de Epic Games',
-    not_here = 'Este juego no es de Epic Games',
-    unknown_action = 'Epic Games no conoce esa acción',
+local epic = {
+    plugin = 'epic-library', store = 'epic', name = 'Epic Games', launcher = 'Epic Games Launcher', play = 'Jugar en Epic Games',
+    files = { '*.item', 'LauncherInstalled.dat' },
 }
-local function failure(code)
-    return encode({ok = false, code = code, error = said[code]})
-end
 
-local function document(v)
-    if type(v) ~= 'string' then return nil end
-    local ok, parsed = pcall(decode, (v:gsub('^\239\187\191', '')))
-    if ok then return parsed end
-end
-
--- Allow local install roots, but never UNC/device paths or parent segments.
-local function safe_dir(v)
-    if not text(v) or v:find('[|&;`$<>^"]') or v:find('^ ') or v:find('^[/\\][/\\]') then return nil end
-    -- A colon is valid only in a rooted drive prefix.
-    local start = v:match('^[a-zA-Z]:[/\\]') and 3 or 1
-    if v:find(':', start, true) or ('/' .. v .. '/'):find('[/\\]%.%. *[/\\]') then return nil end
-    return v
-end
-
-local function game(id, name)
-    return {store_game_id = id, name = text(name)}
-end
-
-local function installed(row, directory, size)
-    row.is_installed = true
-    row.install_directory = directory
-    if valid_id(size) then row.install_size = size end
-    return row
-end
-
-local patterns = {'*.item', 'LauncherInstalled.dat'}
-local endpoint = 'https://library-service.live.use1a.on.epicgames.com/library/api/public/items?includeMetadata=true'
+local ENDPOINT = 'https://library-service.live.use1a.on.epicgames.com/library/api/public/items?includeMetadata=true'
+local KEEP = { records = true, appName = true, title = true, metadata = true }
 
 -- The AppName: what the launcher opens, and the id Playnite filed the same games under.
-local function store_id(v)
-    if type(v) == 'string' and #v <= 128 and v:match('^[a-zA-Z0-9][a-zA-Z0-9_.%-]*$') then return v end
+function epic.id(value)
+    if type(value) == 'string' and #value <= 128 and value:match('^[a-zA-Z0-9][a-zA-Z0-9_.%-]*$') then return value end
 end
 
-local function play_uri(id) return 'com.epicgames.launcher://apps/' .. id .. '?action=launch&silent=true' end
+function epic.address(id) return 'com.epicgames.launcher://apps/' .. id .. '?action=launch&silent=true' end
 
-local function filename(path)
-    return (path:match('^.*[/\\](.*)$') or path):lower()
-end
-
-local function scan_file(file, rows)
-    local item, name = document(file.content), filename(file.path)
-    if not record(item) then return false end
+function epic.read(file, found)
+    local item, name = caddy.decode(file.content), library.file_name(file.path)
+    if not is_object(item) then return false end
     if name == 'launcherinstalled.dat' then
         if not is_list(item.InstallationList) then return false end
         for _, entry in ipairs(item.InstallationList) do
-            local id = record(entry) and (store_id(entry.AppName) or store_id(entry.ArtifactId))
-            local directory = id and safe_dir(entry.InstallLocation)
+            local id = is_object(entry) and (epic.id(entry.AppName) or epic.id(entry.ArtifactId))
             -- A .item file knows more about the same game.
-            if directory and not rows[id] then rows[id] = installed(game(id, entry.DisplayName), directory, entry.InstallSize) end
+            if id and library.folder(entry.InstallLocation) and not found[id] then
+                found[id] = library.installed(entry.DisplayName, entry.InstallLocation, entry.InstallSize)
+            end
         end
         return true
     end
-    local id, main = store_id(item.AppName), text(item.MainGameAppName)
+    local id, main = epic.id(item.AppName), library.text(item.MainGameAppName)
     if name:sub(-5) ~= '.item' or not id then return false end
     if item.bIsIncompleteInstall == true or (main and main ~= id) then return true end
-    local directory = safe_dir(item.InstallLocation)
-    if not directory then return false end
-    rows[id] = installed(game(id, item.DisplayName), directory, item.InstallSize)
+    if not library.folder(item.InstallLocation) then return false end
+    found[id] = library.installed(item.DisplayName, item.InstallLocation, item.InstallSize)
     return true
 end
 
-local function web_games(page)
-    local items = record(page) and page.records
+function epic.games(handle)
+    local page = library.fetch(ENDPOINT, handle, KEEP)
+    local items = is_object(page) and page.records
     if not is_list(items) then return nil end
-    local rows = {}
+    local found = {}
     for _, item in ipairs(items) do
-        local id = record(item) and store_id(item.appName)
-        local meta = id and record(item.metadata) and item.metadata or {}
-        if id then rows[id] = game(id, text(item.title) or text(meta.title)) end
+        local id = is_object(item) and epic.id(item.appName)
+        local meta = id and is_object(item.metadata) and item.metadata or {}
+        if id then found[id] = { name = library.text(item.title) or library.text(meta.title) } end
     end
-    return rows
+    return found
 end
 
-local PLAY = 'Jugar en Epic Games'
-
--- The app keeps his session and adds it to the request; here it is only a word that names it.
-local function account()
-    local reply = rpc('auth.request', {provider = plugin, interactive = false})
-    return reply and text(reply.handle)
-end
-
-local function fetch(url, handle)
-    local reply = rpc('http.request', {url = url, auth_handle = handle, timeout_ms = 10000, max_response_bytes = 900000})
-    if reply and reply.status_code == 200 then return document(reply.body) end
-end
-
-local function save(key, value, step)
-    return rpc('kv.set', {key = key, value = value}, key .. ':' .. step)
-end
-
-local function load(key)
-    local reply = rpc('kv.get', {key = key})
-    return reply and record(reply.value) and reply.value or nil
-end
-
--- The games of `rows` in batches, in the order of their ids. The store does not always give a name: such a
--- row can only be about a game that is already here, and is sent alone because the app refuses it otherwise.
-local BATCH = 50
-local function propose(rows, step)
-    local ids, batch, sent, failed = {}, list(), 0, false
-    for id in pairs(rows) do ids[#ids + 1] = id end
-    table.sort(ids)
-    local function send()
-        if #batch == 0 then return end
-        if not rpc('games.propose', {games = batch}, 'games:' .. step .. ':' .. batch[1].store_game_id) then failed = true end
-        sent, batch = sent + #batch, list()
-    end
-    for _, id in ipairs(ids) do
-        local row = rows[id]
-        if row.name then
-            batch[#batch + 1] = row
-            if #batch == BATCH then send() end
-        elseif rpc('games.propose', row, 'game:' .. step .. ':' .. id) then
-            sent = sent + 1
-        end
-    end
-    send()
-    return not failed, sent
-end
-
--- Everything only adds: what is missing, unreadable or refused never means that a game is not installed.
-local function sync(p, pressed)
-    local rows, broken, understood = {}, 0, 0
-    rpc('jobs.progress', {job_id = p.job_id, status = 'Buscando tus juegos de ' .. label})
-    local reply = rpc('fs.read', {scope = store, patterns = patterns})
-    local files = reply and is_list(reply.files) and reply.files
-    for _, file in ipairs(files or {}) do
-        if record(file) and text(file.path) and scan_file(file, rows) then
-            understood = understood + 1
-        else
-            broken = broken + 1
-        end
-    end
-    local handle = account()
-    local online = handle and web_games(fetch(endpoint, handle))
-    for id, row in pairs(online or {}) do
-        if rows[id] then
-            rows[id].name = rows[id].name or row.name
-        else
-            rows[id] = row
-        end
-    end
-    local step = encode(p.job_id or 0)
-    for id, row in pairs(rows) do
-        row.actions = play_uri(id) and {{ordinal = 0, name = PLAY, action_type = 'url', path = play_uri(id), is_play_action = true}} or nil
-    end
-    local saved, sent = propose(rows, step)
-    if not saved then return failure('not_saved') end
-    if handle and not online then return failure('web_failed') end
-    if broken > 0 and understood == 0 then return failure('unreadable') end
-    if pressed and not handle and sent == 0 then return failure('no_account') end
-    if handle or files then save('last', {at = p.generated_at, account = handle ~= nil}, step) end
-    return encode({ok = true, proposed = sent, unreadable_files = broken})
-end
-
-function library_sync(raw) return sync(decode(raw)) end
-function initialize() return '{"protocol":1}' end
-function shutdown() return '{"ok":true}' end
-function metadata_resolve() return 'null' end
-function job_run() return failure('unknown_action') end
-
--- The id this store gave to the game, from the row the app sends.
-local function owned(p)
-    for _, source in ipairs(record(p.game) and is_list(p.game.sources) and p.game.sources or {}) do
-        if source.plugin_id == plugin then return store_id(source.store_game_id) end
-    end
-end
-
-local function sign_in()
-    if not rpc('auth.request', {provider = plugin, flow = 'system_browser'}) then return failure('auth_failed') end
-    return '{"ok":true}'
-end
-
-local function play(p)
-    local id = owned(p)
-    local uri = id and play_uri(id)
-    if not uri then return failure('not_here') end
-    if not p.game.is_installed then return failure('not_installed') end
-    local request = {game_id = p.game_id, action_type = 'url', path = uri}
-    if not rpc('launch.request', request, 'play:' .. (p.request_id or encode(p.job_id or 0))) then return failure('not_launched') end
-    return '{"ok":true}'
-end
-
-function action_invoke(raw)
-    local p = decode(raw)
-    if p.action_id == store .. '.sync' then return sync(p, true) end
-    if p.action_id == store .. '.auth' then return sign_in() end
-    if p.action_id == store .. '.play' then return play(p) end
-    return failure('unknown_action')
-end
-
-local function day(at)
-    local year, month, date = tostring(at):match('^(%d+)%-(%d+)%-(%d+)')
-    return year and date .. '/' .. month .. '/' .. year or 'Nunca'
-end
-
-local function settings()
-    local last, after, games, ready = load('last') or {}, 0, 0, 0
-    while true do
-        local page = rpc('games.query', {after_id = after, limit = 1500, fields = {'store', 'is_installed'}, include_hidden = true})
-        if not page or not is_list(page.games) or #page.games == 0 then break end
-        for _, row in ipairs(page.games) do
-            if row.store == store then
-                games = games + 1
-                if row.is_installed then ready = ready + 1 end
-            end
-        end
-        if not page.has_more then break end
-        after = page.games[#page.games].id
-    end
-    return {rows = {{label = 'Cuenta de ' .. label, value = last.account and 'Conectada' or 'Sin conectar'},
-        {label = 'Última sincronización', value = day(last.at)},
-        {label = 'Juegos en tu biblioteca, con los ocultos', value = encode(games)},
-        {label = 'De ellos, instalados en este PC', value = encode(ready)}}}
-end
-
-function ui_resolve(raw)
-    local p = decode(raw)
-    local component, payload
-    if p.slot == 'settings.' .. plugin then
-        component, payload = 'metadata-rows', settings()
-    elseif p.slot == 'game.badges' and owned(p) then
-        component, payload = 'badges', {badges = {{label = label, tone = 'muted'}}}
-    elseif p.slot == 'game.context_actions' and owned(p) and play_uri(owned(p)) and p.game.is_installed then
-        component, payload = 'actions', {actions = {{id = store .. '.play', label = PLAY}}}
-    end
-    if not payload then return 'null' end
-    return encode({slot = p.slot, component = component, payload = payload})
-end
+library_sync, action_invoke, ui_resolve = library.plugin(epic)
