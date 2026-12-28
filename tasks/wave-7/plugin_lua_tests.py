@@ -25,7 +25,7 @@ UNIT = {"steam-library": "test_steam_library.lua", "steamgriddb": "test_steamgri
 CASES = {
     "20 installed and 68 owned": ("steam-library", "20, 68"),
     "100 installed and 1000 owned": ("steam-library", "100, 1000"),
-    "1670 owned": ("steam-library", "0, 1670"),
+    "1620 owned": ("steam-library", "0, 1620"),
     "270 installed": ("steam-library", "270, 0"),
     "three full artwork lists": ("steamgriddb", "1"),
     "batch of 12 games": ("steamgriddb", "12"),

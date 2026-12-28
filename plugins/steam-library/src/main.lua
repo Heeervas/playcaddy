@@ -9,7 +9,7 @@ local MAX_VDF_DEPTH = 32
 local SYNC_STEPS = 9800000
 local MANIFEST_STEPS, MANIFEST_BYTE_STEPS = 9500, 26
 -- Per byte of the reply, and per title for replies that hold little about each.
-local OWNED_BYTE_STEPS, OWNED_TITLE_STEPS = 14, 4300
+local OWNED_BYTE_STEPS, OWNED_TITLE_STEPS = 14.5, 4300
 
 local ALLOWED_MEDIA_HOSTS = {
     ["store.steampowered.com"] = true,
@@ -428,16 +428,19 @@ end
 -- Broker calls
 -- ============================================================================
 
-local function rpc(method, params_json)
-    local ok, raw = pcall(host_call, method, params_json)
+local function decode_reply(ok, raw)
     if not ok then
         return nil, tostring(raw)
     elseif raw == nil or raw == '' then
         return nil
     elseif raw == '{"ok":true}' then
-        return true -- The usual reply to a write, once per title.
+        return true
     end
     return json_decode(raw)
+end
+
+local function rpc(method, params_json)
+    return decode_reply(pcall(host_call, method, params_json))
 end
 
 local function call(method, params)
@@ -1044,13 +1047,17 @@ end
 -- The owned games, or none and the reason when the library is too large to sync.
 local function collect_web_games(params, cfg, steps_left, warnings, errors)
     local doc, err
+    local max_bytes = floor(steps_left / OWNED_BYTE_STEPS)
     if type(params.owned_games_json) == 'string' then
+        if #params.owned_games_json > max_bytes then
+            return {}, 'the owned games are too large to sync'
+        end
         doc, err = json_decode(params.owned_games_json, OWNED_KEEP)
     elseif is_valid_api_key(cfg.api_key) and is_digits(cfg.steam_id) then
         local reply, too_large
         reply, err, too_large = http_get('https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key=' .. cfg.api_key
             .. '&steamid=' .. cfg.steam_id .. '&include_appinfo=1&include_played_free_games='
-            .. (cfg.include_free_games and '1' or '0') .. '&format=json', OWNED_KEEP, floor(steps_left / OWNED_BYTE_STEPS))
+            .. (cfg.include_free_games and '1' or '0') .. '&format=json', OWNED_KEEP, max_bytes)
         if too_large then
             return {}, err
         elseif not reply then
@@ -1149,6 +1156,23 @@ local function prepare_game(appid, game, loc, scan_clean, known, force)
     }, preserve_local, fingerprint)
 end
 
+-- Send one proposal; returns why the host did not take it, or nil. Decoding every
+-- reply would cost a sixth of the sync, and the replies differ only in the new record's
+-- id. So a reply equal to the last confirmed one except for its first number, when that
+-- is positive and no status, is a confirmation too.
+local function propose(request, confirmed)
+    local ok, raw = pcall(host_call, 'games.propose', request)
+    local head, number, tail = match(ok and type(raw) == 'string' and raw or '', '^(%D*)(%d+)(.*)$')
+    if head and head == confirmed.head and tail == confirmed.tail and tonumber(number) > 0 then
+        return nil
+    end
+    local err = refused('games.propose', decode_reply(ok, raw))
+    if head and not err and not find(head, 'status', 1, true) then
+        confirmed.head, confirmed.tail = head, tail
+    end
+    return err
+end
+
 local function run_sync(params)
     STATE.cancelled = false
     local cfg = resolve_config(params)
@@ -1193,8 +1217,8 @@ local function run_sync(params)
         warnings = warnings,
         errors = errors,
     }
-    -- Prepare every request before sending the first: preparing is what costs, so a
-    -- call the host stops for its steps has proposed nothing.
+    -- Prepare every request before sending the first: preparing is nearly all of the
+    -- cost, so a call the host stops for its steps has not proposed half a library.
     local pending = {}
     for i = 1, #games do
         local game = games[i]
@@ -1213,13 +1237,13 @@ local function run_sync(params)
             summary.skipped_unchanged = summary.skipped_unchanged + 1
         end
     end
-    local changed = false
+    local changed, confirmed = false, {}
     for i = 1, #pending do
         if STATE.cancelled then
             break
         end
         local title = pending[i]
-        local err = refused('games.propose', rpc('games.propose', title.request))
+        local err = propose(title.request, confirmed)
         if err then
             errors[#errors + 1] = 'games.propose failed for appid ' .. title.appid .. ': ' .. err
             title.fingerprint = nil

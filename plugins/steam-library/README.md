@@ -33,21 +33,23 @@ proposes every changed title. The host allows 10,000,000 Lua steps and 16 MiB pe
 
 | Installed + owned | Reply | Steps | Memory |
 | --- | --- | --- | --- |
-| 20 + 68 | 28 KB | 1.13 million | 1.0 MB |
-| 100 + 1,000 | 416 KB | 9.41 million | 8.2 MB |
-| 0 + 1,670 | 697 KB | 9.81 million | 10.2 MB |
-| 270 + 0 | - | 9.54 million | 5.5 MB |
+| 20 + 68 | 28 KB | 1.14 million | 1.0 MB |
+| 100 + 1,000 | 416 KB | 9.49 million | 8.4 MB |
+| 0 + 1,620 | 676 KB | 9.74 million | 10.4 MB |
+| 270 + 0 | - | 9.51 million | 5.5 MB |
 
 - Steps set the limit, not the 1 MiB message or the memory. A sync may use 9.8 million:
-  9,500 per manifest plus 26 per byte of it, and for the owned games 14 per byte or
-  4,300 per title, whichever is more. That is 700,000 bytes of owned games (about 1,670)
-  with nothing installed, or about 1,060 beside 100 installed ones. A larger library is
+  9,500 per manifest plus 26 per byte of it, and for the owned games 14.5 per byte or
+  4,300 per title, whichever is more. That is 675,000 bytes of owned games (about 1,620)
+  with nothing installed, or about 1,020 beside 100 installed ones. A larger library is
   refused with an error. Titles in the table are long and quoted; ordinary ones cost a
   fifth less.
-- Every request is prepared before the first is sent, so a sync the host stops for its
-  steps has proposed nothing.
+- Every request is prepared before the first is sent. Preparing is nearly all of the
+  cost, so a sync the host does stop for its steps has, in practice, proposed nothing.
 - `games.propose` requests are written out by hand because of memory: through
   `json_encode` they need about 20 KB per title.
+- The host's replies to them may differ in one number, the new record's id. Any other
+  difference costs up to 1,600 steps per title and can stop a sync near the limit.
 
 ## Tests
 `tests/test_steam_library.lua` holds the unit tests and `tests/stress.lua` the largest

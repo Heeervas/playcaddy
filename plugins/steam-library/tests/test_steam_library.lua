@@ -1068,6 +1068,25 @@ run_test("writes_need_a_confirmation", function()
         check(res.ok == true and saved["620"] ~= nil, raw .. " confirms a proposal")
     end
 
+    -- Many proposals: each reply counts for itself, also when it resembles the last one.
+    for _, case in ipairs({
+        { '{"game_id":5}', '{"game_id":6}', '{"game_id":0}', '{"game_id":7}', proposed = 3 },
+        { '{"accepted":true,"id":1}', '{"accepted":false,"id":2}', '{"accepted":true,"id":3}', '{"error":"full","id":4}', proposed = 2 },
+        { '{"status":200}', '{"status":500}', '{"status":200}', '{"status":404}', proposed = 2 },
+    }) do
+        local sent = 0
+        host_call = function(method)
+            if method == "games.propose" then
+                sent = sent + 1
+                return case[sent]
+            end
+            return method == "kv.get" and '{"found":false}' or '{"ok":true}'
+        end
+        local res = M.json_decode(library_sync('{"scan_local":false,"owned_games_json":'
+            .. '"{\\"response\\":{\\"games\\":[{\\"appid\\":1},{\\"appid\\":2},{\\"appid\\":3},{\\"appid\\":4}]}}"}'))
+        check(res.proposed == case.proposed and #res.errors == 4 - case.proposed, case[2] .. " is judged on its own")
+    end
+
     local media = '{"appid":"620","game_id":7,"import_media":true,"appdetails_json":"{\\"620\\":{\\"success\\":true,'
         .. '\\"data\\":{\\"name\\":\\"P\\",\\"background\\":\\"https://cdn.akamai.steamstatic.com/a.jpg\\"}}}"}'
     for _, raw in ipairs(refusals) do

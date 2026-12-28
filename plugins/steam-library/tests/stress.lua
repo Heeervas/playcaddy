@@ -57,6 +57,7 @@ function host_call(method, params)
         return params:find('"sync_fingerprints"', 1, true) and stored or '{"found":false}'
     elseif method == 'games.propose' then
         proposed = proposed + 1
+        return '{"accepted": true, "game_id": ' .. 100000 + proposed .. '}' -- Not the reply that needs no decoding.
     end
     return '{"ok":true}'
 end
