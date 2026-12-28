@@ -36,6 +36,7 @@ priv struct DrawerState {
     echoes: Vec<playcaddy.theme_engine.TokenSet> = [],
     menu: MenuState = MenuState {},
     refresh: RefreshState = RefreshState {},
+    library: LibraryToolState = LibraryToolState {},
     /// The editor's errands: a read on its way, one to repeat, and a box to open when it arrives.
     loading: Option<i64> = .None,
     reload: Option<i64> = .None,
@@ -130,7 +131,8 @@ priv enum DrawerAsk {
 }
 
 priv enum DrawerData {
-    Started { manifests: Option<Vec<playcaddy.model.PluginManifest>>, empty: Vec<str>, themes: Vec<playcaddy.theme_engine.ThemeDocument>, taken: Vec<str>, own: playcaddy.theme_engine.TokenSet, fields: Vec<playcaddy.app.PluginField> },
+    Library(LibraryAnswer),
+    Started { destination: str, manifests: Option<Vec<playcaddy.model.PluginManifest>>, empty: Vec<str>, themes: Vec<playcaddy.theme_engine.ThemeDocument>, taken: Vec<str>, own: playcaddy.theme_engine.TokenSet, fields: Vec<playcaddy.app.PluginField> },
     Loaded { id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList> },
     Facts { id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList>, can: MenuCan },
     Listed(i64, bool),
@@ -166,6 +168,7 @@ priv fn drawer_tab(live: Live) -> Option<u64> {
         .Some(.Settings) => .Some(0),
         .Some(.GameEditor) => .Some(1),
         .Some(.ThemeEditor) => .Some(2),
+        .Some(.Refresh) if live.drawer.refresh.tools => .Some(4),
         .Some(.Refresh) => .Some(3),
         _ => .None,
     }
@@ -215,6 +218,10 @@ priv fn drawer_sync(mut live: Live) {
             live.drawer.tabbed = false
             live.drawer.leap = .None
         }
+        if was == .Some(.Refresh) && live.drawer.refresh.tools {
+            live.drawer.refresh.tools = false
+            if live.drawer.paste == .Some(.ImportList) { live.drawer.paste = .None }
+        }
         if was == .Some(.Settings) { forget_secrets(mut live) }
         live.state.chrome.drawer.note = playcaddy.renderer.DrawerNote {}
         live.state.chrome.drawer.draft.seek = playcaddy.renderer.SeekView {}
@@ -228,6 +235,7 @@ priv fn drawer_sync(mut live: Live) {
     if now != was && tab.is_some() {
         let fields = tab == .Some(0) && was == .Some(.ThemeEditor) && live.state.chrome.drawer.settings.query == playcaddy.renderer.FIELDS_TITLE
         let target = if fields { playcaddy.renderer.field_view_id(live.state.chrome.view) }
+            else if tab == .Some(4) { playcaddy.renderer.library_first(live.state.chrome.drawer.tools.tool) }
             else { playcaddy.renderer.drawer_first_id(live.state.chrome.drawer, live.desktop.focused_game() ?? 0) }
         want_focus(mut live, target)
     }
@@ -247,6 +255,8 @@ priv fn want_focus(mut live: Live, id: ui.Id) {
 priv fn drawer_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u64) {
     if !(msg is .Token(_, _) | .Area(_, _) | .MenuOver(_)) { live.state.chrome.drawer.note = playcaddy.renderer.DrawerNote {} }
     match msg {
+        .Library(action) => library_message(mut live, action),
+        .Area(.ImportList, edit) => import_area(mut live, edit),
         .Tab(i) => open_panel(mut live, i),
         .Close if live.desktop.overlay == .Some(.Refresh) => refresh_cancel(mut live),
         .Close => { live.desktop.overlay = .None },
@@ -317,7 +327,9 @@ priv fn drawer_key(mut live: Live, key: ui.KeyIn, now: u64) -> bool {
 
 priv fn drawer_update(mut live: Live, data: DrawerData) {
     match data {
-        .Started { manifests, empty, themes, taken, own, fields } => {
+        .Library(answer) => library_answer(mut live, answer),
+        .Started { destination, manifests, empty, themes, taken, own, fields } => {
+            library_destination(mut live, destination)
             live.drawer.fields = fields.clone()
             // An unreadable folder is said in the settings; it is not the same as having no plugins.
             live.drawer.plugins_lost = manifests.is_none()
@@ -327,7 +339,7 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
             live.drawer.taken = taken.clone()
             live.drawer.own_tokens = own.clone()
             live.drawer.ready = true
-            if live.desktop.overlay == .Some(.Refresh) { refresh_rows(mut live) }
+            if drawer_tab(live) == .Some(3) { refresh_rows(mut live) }
             settings_plugins(mut live)
         },
         .Loaded { id, form, terms } => draft_loaded(mut live, id, form, terms),
@@ -389,7 +401,7 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
 
 /// The pictures this screen is about to draw, most important first.
 priv fn drawer_art(live: Live, mut wants: Vec<ArtWant>) {
-    if drawer_tab(live) is .None | .Some(3) { return }
+    if drawer_tab(live) is .None | .Some(3) | .Some(4) { return }
     let .Some(id) = live.desktop.focused_game() else { return }
     let .Some(row) = live.rows.get_view(id) else { return }
     let d = live.state.chrome.drawer.draft
@@ -426,7 +438,7 @@ priv fn drawer_host(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rende
     if std.mem.take(mut live.drawer.copy) is .Some(text) { let _ = sh.clipboard_write(text) }
     if std.mem.take(mut live.drawer.paste) is .Some(field) {
         if sh.clipboard_read() is .Some(text) {
-            draft_message(mut live, .Area(field, .Put(text)))
+            drawer_message(mut live, .Area(field, .Put(text)), now)
             project(mut live)
         }
     }
@@ -482,6 +494,7 @@ priv fn pad_key(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererM
     let seeking = writing && d.seek.role is .Some(role) && scene.focused() == playcaddy.renderer.seek_id(d.form.game_id, role, live.state.last_viewport.width)
     // In a long text Enter would write a line.
     if key == .Enter && writing && d.area.field.is_some() && !seeking { return }
+    if key == .Enter && drawer_tab(live) == .Some(4) && live.state.chrome.drawer.tools.area.field.is_some() { return }
     live.drawer.heard = false
     he_moves(mut live)
     if !(key is .Up | .Down) || seeking { scene.input_with(mut live, .Key { key, mods: ui.Mods {} }, draw_live, live_message) }
@@ -499,9 +512,14 @@ priv enum PageSide { Off, Before, Inside, After }
 @derive(Copy)
 priv struct Leap { to: ui.Id, edge: Option<f32>, at: f32, turns: u64 = 0 }
 
+priv fn panel_scroll(live: Live) -> ui.Id {
+    let d = live.state.chrome.drawer
+    if d.tab == 4 { playcaddy.renderer.library_scroll(d.tools.tool) } else { playcaddy.renderer.drawer_scroll_id(d) }
+}
+
 priv fn page_side(live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>, id: ui.Id) -> PageSide {
     if playcaddy.renderer.is_sheet(id) { return .Off }
-    let .Some(page) = scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) else { return .Off }
+    let .Some(page) = scene.rect_of(panel_scroll(live)) else { return .Off }
     let .Some(at) = scene.rect_of(id) else { return .Off }
     if at.y + at.h <= page.y || at.x + at.w <= page.x { .Before } else if at.y >= page.y + page.h { .After } else { .Inside }
 }
@@ -511,7 +529,7 @@ priv fn page_side(live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>, i
 priv fn leap_over(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>) -> bool {
     let id = scene.focused()
     let back = live.drawer.backwards
-    let scroller = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)
+    let scroller = panel_scroll(live)
     let page = scene.rect_of(scroller)
     if page.is_none() || !live.state.chrome.drawer.open || live.drawer.pointed {
         live.drawer.leap = .None
@@ -574,7 +592,7 @@ priv fn skip_sheets(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rende
         return
     }
     live.state.frame.mark_dirty()
-    let scroller = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)
+    let scroller = panel_scroll(live)
     let now = scene.scroll_of(scroller)
     if live.drawer.round < 12 && now != live.drawer.round_at {
         live.drawer.round += 1
@@ -600,9 +618,10 @@ priv fn ring_follow(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererM
     live.drawer.ring_at = scene.rect_of(id)
     if live.state.chrome.drawer.open && !live.drawer.pointed && live.drawer.focus.is_none() && live.drawer.leap.is_none() && scene.focus_visible() && scene.field_route(id).is_none() && !playcaddy.renderer.is_sheet(id)
         && !(live.state.chrome.drawer.tab == 1 && live.state.chrome.drawer.draft.area.field.is_some())
+        && !(live.state.chrome.drawer.tab == 4 && live.state.chrome.drawer.tools.area.field.is_some())
         && live.drawer.ring_at is .Some(at) {
         // An editor without a game has nothing that scrolls.
-        let page = scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let page = scene.rect_of(panel_scroll(live)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
         let foot = page.y + page.h
         if live.drawer.ringed != id {
             live.drawer.ringed = id
@@ -625,7 +644,7 @@ priv fn focus_follow(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rend
     live.drawer.held = id
     live.drawer.side = page_side(live, scene, id)
     if !live.state.chrome.drawer.open || !scene.focus_visible() { return }
-    let .Some(page) = scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) else { return }
+    let .Some(page) = scene.rect_of(panel_scroll(live)) else { return }
     let .Some(at) = scene.rect_of(id) else { return }
     if at.y + at.h < page.y { return }
     let below = at.y + at.h + 120.0 - page.y - page.h

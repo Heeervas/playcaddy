@@ -1,0 +1,198 @@
+namespace playcaddy.gui
+
+priv fn tool_click(mut live: Live, msg: playcaddy.renderer.LibraryMsg) {
+    dispatch_click(mut live, .Drawer(.Library(msg.clone())), 1)
+}
+
+priv fn tool_menu(mut live: Live, index: u64) {
+    dispatch_click(mut live, .Refresh(.Menu), 1)
+    dispatch_click(mut live, .Refresh(.Choose(index)), 2)
+}
+
+test "pr9b: Actualizar opens each tool by keyboard and Escape returns to the library" {
+    let live = shell_fixture()?
+    let stops = playcaddy.renderer.toolbar_actions(live.state.chrome)
+    let _ = live.desktop.nav.dispatch(.Focus(.Toolbar))
+    live.desktop.nav.toolbar_index = stops.find_index({ m => m == .Refresh(.Menu) }) ?? 999
+    let tools = [playcaddy.renderer.LibraryTool.Export, .Import, .Manual]
+    for i in 0..tools.len() {
+        key_press(mut live, .Enter, ui.Mods {}, 1)
+        assert live.state.chrome.drawer.refresh.menu
+        for _ in 0..i + 1 { key_press(mut live, .Tab, ui.Mods { shift: true }, 2) }
+        key_press(mut live, .Enter, ui.Mods {}, 3)
+        assert live.state.chrome.drawer.open && live.state.chrome.drawer.tools.tool == tools[i]
+        assert !live.state.chrome.drawer.refresh.menu && drawer_takes_keys(live)
+        assert live.drawer.focus == .Some(playcaddy.renderer.library_first(tools[i]))
+        assert !drawer_shortcut(live, .Tab, ui.Mods {})
+        key_press(mut live, .Escape, ui.Mods {}, 4)
+        assert live.desktop.overlay.is_none() && !live.state.chrome.drawer.open && live.drawer.focus.is_none()
+    }
+    assert live.pending.is_empty() && live.desktop.focused_game() == .Some(3)
+}
+
+test "pr9b: PC validation, worker rejection, single submission and selection outside a filter" {
+    let live = shell_fixture()?
+    live.desktop.set_query("Alpha")
+    tool_menu(mut live, 5)
+    tool_click(mut live, .Submit)
+    assert live.pending.is_empty() && live.state.chrome.drawer.tools.result.bad
+    assert live.state.chrome.drawer.tools.result.text.contains("nombre")
+    tool_click(mut live, .Edit(.Name, " Orbit "))
+    tool_click(mut live, .Favorite)
+    tool_click(mut live, .Edit(.Platforms, "PC, Linux"))
+    tool_click(mut live, .Edit(.Folder, r"D:\Games"))
+    tool_click(mut live, .Edit(.Arguments, "-fullscreen"))
+    tool_click(mut live, .Submit)
+    assert live.state.chrome.drawer.tools.result.bad && live.pending.is_empty()
+    tool_click(mut live, .Edit(.Program, r"D:\Games\Orbit.exe"))
+    tool_click(mut live, .Submit)
+    tool_click(mut live, .Submit)
+    assert live.pending.len() == 1
+    let .Library(.Create(game)) = live.pending[0] else { fail NotFound {} }
+    assert game.name == "Orbit" && game.source == "Manual" && game.favorite
+    assert game.install_directory == r"D:\Games" && game.arguments == "-fullscreen" && game.emulator_path.is_empty()
+    assert game.platforms.len() == 2
+    drawer_update(mut live, .Library(.Failed("Revisa el ejecutable.")))
+    assert live.state.chrome.drawer.tools.result.bad && live.state.chrome.drawer.tools.value(.Name) == " Orbit "
+    tool_click(mut live, .Submit)
+    let rows = live.state.games.clone()
+    rows.push(playcaddy.model.GameSummary { id: 8, name: "Orbit", ..rows[0].clone() })
+    replace_library(mut live, rows)
+    drawer_update(mut live, .Library(.Created(8, "Juego añadido: Orbit.")))
+    assert !live.state.chrome.drawer.open && !live.state.nav.activity_open
+    assert live.desktop.focused_game() == .Some(8) && live.state.chrome.drawer.refresh_report.contains("Orbit")
+}
+
+test "pr9b: emulator requires both files and isolates PC launch fields" {
+    let live = shell_fixture()?
+    tool_menu(mut live, 5)
+    tool_click(mut live, .Edit(.Name, "Nova"))
+    tool_click(mut live, .Edit(.Program, r"D:\Games\Nova.exe"))
+    tool_click(mut live, .Edit(.Working, r"D:\Games"))
+    tool_click(mut live, .Emulate(true))
+    tool_click(mut live, .Edit(.Emulator, r"D:\Player.exe"))
+    tool_click(mut live, .Submit)
+    assert live.pending.is_empty() && live.state.chrome.drawer.tools.result.text.contains("ROM")
+    tool_click(mut live, .Edit(.Rom, r"D:\Games\Nova.iso"))
+    tool_click(mut live, .Submit)
+    let .Library(.Create(game)) = live.pending[0] else { fail NotFound {} }
+    assert game.executable_path.is_empty() && game.working_dir.is_empty()
+    assert game.emulator_path == r"D:\Player.exe" && game.rom_path == r"D:\Games\Nova.iso"
+    assert game.emulator_args_template == "-f -g {ImagePath}"
+    key_press(mut live, .Escape, ui.Mods {}, 3)
+    tool_menu(mut live, 7)
+    drawer_update(mut live, .Library(.Created(2, "Juego añadido.")))
+    assert live.state.chrome.drawer.open && live.state.chrome.drawer.tools.tool == .Export
+    assert live.desktop.focused_game() == .Some(3)
+}
+
+test "pr9b: multiline paste previews real exact and fuzzy matches and chains only committed games" {
+    let live = shell_fixture()?
+    tool_menu(mut live, 6)
+    dispatch_click(mut live, .Drawer(.Area(.ImportList, .Paste)), 1)
+    assert live.drawer.paste == .Some(.ImportList)
+    let paste = "Alpha\r\nGame 5\r\nOrbit | PC | Manual | Solo, RPG"
+    dispatch_click(mut live, .Drawer(.Area(.ImportList, .Put(paste))), 2)
+    tool_click(mut live, .Submit)
+    assert live.pending.len() == 1 && live.state.chrome.drawer.tools.preview.loading
+    let .Library(.Preview(version, raw)) = live.pending[0] else { fail NotFound {} }
+    assert raw.lines().len() == 3 && !raw.contains("\r")
+    let rows = playcaddy.app.preview_simple_list(live.state.games, raw)
+    assert rows[2].entry.tags == ["Solo", "RPG"]
+    drawer_update(mut live, .Library(library_preview(version, rows)))
+    let preview = live.state.chrome.drawer.tools.preview
+    assert preview.fresh == 1 && preview.exact == 1 && preview.similar.len() == 1
+    assert preview.similar[0].name == "Game 5" && preview.similar[0].existing.starts_with("Game ") && preview.similar[0].percent == 83
+    tool_click(mut live, .Edit(.DefaultPlatform, "Consola"))
+    tool_click(mut live, .Edit(.DefaultSource, "Colección"))
+    tool_click(mut live, .Edit(.DefaultTags, "RPG,Retro"))
+    tool_click(mut live, .Submit)
+    let .Library(.Import(text, options)) = live.pending[1] else { fail NotFound {} }
+    assert text == "Alpha\nGame 5\nOrbit | PC | Manual | Solo, RPG" && options.skip_duplicates && options.auto_enrich
+    assert options.default_source == "Colección" && options.default_platform == "Consola" && options.default_tags == ["RPG", "Retro"]
+    let report = playcaddy.app.SimpleImportReport { created_ids: [7, 9], skipped_duplicates: 1, similar_matches: [rows[1].clone()],
+        enrichment: [.Metadata { scope: .Games([7, 9]), mode: .MissingOnly, fields: [], providers: [] }] }
+    let queued: Vec<playcaddy.app.RefreshKind> = []
+    let answer = import_result(report) { req =>
+        queued.push(req.clone())
+        .Ok(playcaddy.app.RefreshBatchHandle { batch_id: "batch", duplicate: false, skipped: [] })
+    }
+    assert queued.len() == 1 && queued[0] is .Metadata { scope: .Games(ids), mode: .MissingOnly, .. } && ids == [7, 9]
+    drawer_update(mut live, .Library(answer))
+    assert live.state.chrome.drawer.tools.result.text.contains("2 añadidos, 1 duplicado omitido, 1 similar")
+    assert live.state.chrome.drawer.tools.raw.is_empty() && !live.state.nav.activity_open
+    assert live.state.chrome.drawer.refresh_report.contains("enviada")
+}
+
+test "pr9b: stale preview cannot authorize a different paste and disabled enrichment starts nothing" {
+    let live = shell_fixture()?
+    tool_menu(mut live, 6)
+    dispatch_click(mut live, .Drawer(.Area(.ImportList, .Put("Alpha"))), 1)
+    dispatch_click(mut live, .Drawer(.Area(.ImportList, .Put("\nOrbit"))), 2)
+    let .Library(.Preview(old, _)) = live.pending[0] else { fail NotFound {} }
+    assert live.pending.len() == 1
+    drawer_update(mut live, .Library(.Preview(old, playcaddy.renderer.ListPreview { exact: 1 })))
+    assert live.state.chrome.drawer.tools.preview.loading && live.state.chrome.drawer.tools.preview.exact == 0
+    let .Library(.Preview(current, raw)) = live.pending[1] else { fail NotFound {} }
+    assert raw == "Alpha\nOrbit"
+    drawer_update(mut live, .Library(library_preview(current, playcaddy.app.preview_simple_list(live.state.games, raw))))
+    tool_click(mut live, .Skip)
+    tool_click(mut live, .Enrich)
+    tool_click(mut live, .Submit)
+    assert live.pending[2] is .Library(.Import(_, options)) && !options.auto_enrich && !options.skip_duplicates
+    let called = false
+    let answer = import_result(playcaddy.app.SimpleImportReport { created_ids: [7] }) { _ =>
+        called = true
+        .Err(.Jobs)
+    }
+    assert !called && answer is .Imported(_)
+}
+
+test "pr9b: a list over the line limit is never submitted as a partial import" {
+    let live = shell_fixture()?
+    tool_menu(mut live, 6)
+    let raw = std.text.join(["Título $i" for i in 0..501], "\n")
+    dispatch_click(mut live, .Drawer(.Area(.ImportList, .Put(raw))), 2)
+    assert live.state.chrome.drawer.tools.result.bad && live.state.chrome.drawer.tools.result.text.contains("500")
+    tool_click(mut live, .Submit)
+    assert live.pending.is_empty() && live.state.chrome.drawer.tools.raw.lines().len() == 501
+}
+
+test "pr9b: refresh failure does not turn a committed import into a failed write" {
+    let report = playcaddy.app.SimpleImportReport { created_ids: [8], invalid_lines: [2],
+        enrichment: [.Metadata { scope: .Games([8]), mode: .MissingOnly, fields: [], providers: [] }] }
+    let .Imported(summary) = import_result(report, { _ => .Err(.Jobs) }) else { fail NotFound {} }
+    assert summary.contains("1 añadido") && summary.contains("Líneas no válidas: 1")
+    assert summary.contains("sin repetir la importación")
+}
+
+test "pr9b: export preserves destination stem, private defaults and snapshots the filtered IDs" {
+    let live = shell_fixture()?
+    live.desktop.set_query("Alpha")
+    library_destination(mut live, r"D:\Perfil\exports\library-export.csv")
+    tool_menu(mut live, 7)
+    assert live.state.chrome.drawer.tools.value(.Destination) == r"D:\Perfil\exports\library-export.csv"
+    tool_click(mut live, .Submit)
+    let .Library(.Export { format: .Csv, scope: .All, options, .. }) = live.pending[0] else { fail NotFound {} }
+    assert !options.include_hidden && !options.include_paths
+    drawer_update(mut live, .Library(.Failed("No se pudo guardar.")))
+    assert live.state.chrome.drawer.tools.result.bad && live.state.chrome.drawer.refresh_report.contains("guardar")
+    tool_click(mut live, .Edit(.Destination, r"D:\Datos.2\Colección"))
+    tool_click(mut live, .Format(1))
+    assert live.state.chrome.drawer.tools.value(.Destination) == r"D:\Datos.2\Colección.json"
+    tool_click(mut live, .Format(2))
+    tool_click(mut live, .Filtered(true))
+    tool_click(mut live, .Hidden)
+    tool_click(mut live, .Paths)
+    tool_click(mut live, .Submit)
+    let .Library(.Export { path, format: .Markdown, scope: .Ids(ids), options: opted }) = live.pending[1] else { fail NotFound {} }
+    assert path == r"D:\Datos.2\Colección.md" && ids == [2] && opted.include_hidden && opted.include_paths
+    let path = path.clone()
+    drawer_update(mut live, .Library(.Exported("Biblioteca exportada a $path")))
+    assert live.state.chrome.drawer.tools.result.text.contains(path) && !live.state.chrome.drawer.tools.result.bad
+    assert live.state.chrome.drawer.refresh_report.contains(path) && !live.state.nav.activity_open
+    live.desktop.set_query("Ningún resultado")
+    tool_click(mut live, .Format(0))
+    tool_click(mut live, .Submit)
+    assert live.pending[2] is .Library(.Export { scope: .Ids(empty), format: .Csv, .. }) && empty.is_empty()
+}

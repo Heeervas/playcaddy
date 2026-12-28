@@ -1,0 +1,298 @@
+namespace playcaddy.gui
+
+priv struct LibraryToolState {
+    destination: str = "",
+    // Only one comparison in flight. New keystrokes replace the pending text.
+    comparing: bool = false,
+    writing: bool = false,
+    version: u64 = 0,
+}
+
+priv enum LibraryAsk {
+    Preview(u64, str),
+    Create(playcaddy.app.ManualGameInput),
+    Import(str, playcaddy.app.SimpleImportOptions),
+    Export { path: str, format: playcaddy.app.ExportFormat, scope: playcaddy.app.ExportScope, options: playcaddy.app.ExportOptions },
+}
+
+priv enum LibraryAnswer {
+    Preview(u64, playcaddy.renderer.ListPreview),
+    Created(i64, str),
+    Imported(str),
+    Exported(str),
+    Failed(str),
+}
+
+priv fn open_library_tool(mut live: Live, tool: playcaddy.renderer.LibraryTool) {
+    let d = playcaddy.renderer.LibraryTools { tool }
+    match tool {
+        .Manual => {
+            d.fields.insert(.Source, "Manual")
+            d.fields.insert(.Template, "-f -g {ImagePath}")
+        },
+        .Import => d.fields.insert(.DefaultSource, "Manual"),
+        .Export => d.fields.insert(.Destination, live.drawer.library.destination.clone()),
+    }
+    live.drawer.library.version += 1
+    live.state.chrome.drawer.tools = move d
+    live.drawer.refresh.tools = true
+    live.drawer.refresh.editor = false
+    live.desktop.overlay = .Some(.Refresh)
+    live.desktop.toolbar.search_focused = false
+    live.message = ""
+}
+
+priv fn library_destination(mut live: Live, path: str) {
+    live.drawer.library.destination = path.clone()
+    // The menu can open before profile initialization finishes. Keep a typed path.
+    let d = live.state.chrome.drawer.tools
+    if drawer_tab(live) != .Some(4) || d.tool != .Export || !d.value(.Destination).is_empty() { return }
+    let format = d.format
+    live.state.chrome.drawer.tools.fields.insert(.Destination, path.clone())
+    change_format(mut live.state.chrome.drawer.tools, format)
+}
+
+priv fn manual_input(d: playcaddy.renderer.LibraryTools) -> playcaddy.app.ManualGameInput {
+    let input = playcaddy.app.ManualGameInput {
+        name: d.value(.Name).trim(), source: d.value(.Source).trim(), favorite: d.favorite,
+        platforms: d.value(.Platforms).split(","), genres: d.value(.Genres).split(","), tags: d.value(.Tags).split(","),
+    }
+    // Preserve both drafts while switching, but never send the inactive launch fields.
+    if d.emulated {
+        input.emulator_path = d.value(.Emulator).trim()
+        input.emulator_args_template = d.value(.Template).trim()
+        input.rom_path = d.value(.Rom).trim()
+    } else {
+        input.install_directory = d.value(.Folder).trim()
+        input.executable_path = d.value(.Program).trim()
+        input.arguments = d.value(.Arguments).trim()
+        input.working_dir = d.value(.Working).trim()
+    }
+    input
+}
+
+priv fn manual_problem(input: playcaddy.app.ManualGameInput, emulated: bool) -> str {
+    if input.name.is_empty() { return "Escribe el nombre del juego." }
+    if input.name.char_count() > 256 { return "El nombre no puede superar los 256 caracteres." }
+    if emulated && (input.emulator_path.is_empty() || input.rom_path.is_empty()) {
+        return "Indica el ejecutable del emulador y el archivo ROM."
+    }
+    let program = if emulated { input.emulator_path.clone() } else { input.executable_path.clone() }
+    if !program.is_empty() && !program.ascii_lower_str().ends_with(".exe") { return "Elige un ejecutable con extensión .exe." }
+    if program.is_empty() && (!input.arguments.is_empty() || !input.working_dir.is_empty()) {
+        return "Para usar argumentos o un directorio de trabajo, indica el ejecutable."
+    }
+    ""
+}
+
+priv fn library_error(text: str) -> playcaddy.renderer.DrawerNote {
+    playcaddy.renderer.DrawerNote { text: text.clone(), bad: true }
+}
+
+priv const EXPORT_FORMATS: [playcaddy.app.ExportFormat; 3] = [.Csv, .Json, .Markdown]
+priv const EXPORT_SUFFIXES: [str; 3] = [".csv", ".json", ".md"]
+
+priv fn change_format(mut d: playcaddy.renderer.LibraryTools, index: u64) {
+    if index >= EXPORT_FORMATS.len() { return }
+    d.format = index
+    let path = d.value(.Destination).trim()
+    if path.is_empty() { return }
+    let leaf = if (try path.replace("\\", "/").rfind("/")) is .Ok(at) { at + 1 } else { 0u64 }
+    let dot = path.rfind(".") ?? path.len()
+    let end = if dot > leaf { dot } else { path.len() }
+    d.fields.insert(.Destination, "${path[..end]}${EXPORT_SUFFIXES[index]}")
+}
+
+priv fn library_message(mut live: Live, msg: playcaddy.renderer.LibraryMsg) {
+    if drawer_tab(live) != .Some(4) || live.state.chrome.drawer.tools.busy { return }
+    if msg == .Submit { return submit_library(mut live) }
+    change_library_form(mut live.state.chrome.drawer.tools, msg)
+}
+
+priv fn change_library_form(mut d: playcaddy.renderer.LibraryTools, msg: playcaddy.renderer.LibraryMsg) {
+    d.result = playcaddy.renderer.DrawerNote {}
+    match msg {
+        .Edit(field, text) => d.fields.insert(field, text.clone()),
+        .Emulate(on) => { d.emulated = on },
+        .Favorite => { d.favorite = !d.favorite },
+        .Skip => { d.skip = !d.skip },
+        .Enrich => { d.enrich = !d.enrich },
+        .MoreMatches => {
+            let next = d.preview.first + playcaddy.renderer.MATCH_PAGE
+            d.preview.first = if next < d.preview.similar.len() { next } else { 0 }
+        },
+        .Format(i) => change_format(mut d, i),
+        .Filtered(on) => { d.filtered = on },
+        .Hidden => { d.hidden = !d.hidden },
+        .Paths => { d.paths = !d.paths },
+        .Submit => {},
+    }
+}
+
+priv fn preview_request(mut live: Live) {
+    let d = live.state.chrome.drawer.tools
+    if live.drawer.library.comparing || !d.preview.loading { return }
+    live.drawer.library.comparing = true
+    live.pending.push(.Library(.Preview(live.drawer.library.version, d.raw.clone())))
+}
+
+priv fn import_area(mut live: Live, edit: playcaddy.renderer.AreaEdit) {
+    if live.offscreen || drawer_tab(live) != .Some(4) || live.state.chrome.drawer.tools.tool != .Import || live.state.chrome.drawer.tools.busy { return }
+    if edit == .Copy || edit == .Cut {
+        let d = live.state.chrome.drawer.tools
+        let chosen = d.area.selected(d.raw)
+        if !chosen.is_empty() { live.drawer.copy = .Some(chosen) }
+    }
+    if edit == .Paste { live.drawer.paste = .Some(.ImportList) }
+    if !(edit is .Leave | .Roll(_) | .Release) { live.state.chrome.drawer.tools.area.field = .Some(.ImportList) }
+    let (from, to) = live.state.chrome.drawer.tools.area.selection()
+    if edit is .Put(text) && text.len() + live.state.chrome.drawer.tools.raw.len() - (to - from) > 65_536 {
+        live.state.chrome.drawer.tools.result = library_error("No se ha pegado la lista. El máximo es de 65 536 bytes.")
+        return
+    }
+    let .Some(raw) = live.state.chrome.drawer.tools.area.edit(live.state.chrome.drawer.tools.raw, edit) else { return }
+    live.drawer.library.version += 1
+    let over = raw.lines().len() > 500
+    live.state.chrome.drawer.tools.preview = playcaddy.renderer.ListPreview { loading: !over && !raw.trim().is_empty() }
+    live.state.chrome.drawer.tools.result = if over { library_error("Reduce la lista a 500 líneas y 65 536 bytes como máximo.") } else { playcaddy.renderer.DrawerNote {} }
+    live.state.chrome.drawer.tools.raw = move raw
+    preview_request(mut live)
+}
+
+priv fn library_preview(version: u64, rows: Vec<playcaddy.app.SimpleImportPreview>) -> LibraryAnswer {
+    let preview = playcaddy.renderer.ListPreview {}
+    for row in rows {
+        match row.kind {
+            .New => { preview.fresh += 1 },
+            .ExactDuplicate { .. } => { preview.exact += 1 },
+            .SimilarExisting { existing_name, score_pct, .. } => {
+                preview.similar.push(playcaddy.renderer.TitleMatch { name: row.entry.name.clone(), existing: existing_name.clone(), percent: score_pct })
+            },
+        }
+    }
+    .Preview(version, preview)
+}
+
+priv fn submit_library(mut live: Live) {
+    let d = live.state.chrome.drawer.tools
+    if live.offscreen || d.preview.loading { return }
+    if live.drawer.library.writing {
+        live.state.chrome.drawer.tools.result = library_error("Espera a que termine la operación anterior.")
+        return
+    }
+    let ask: LibraryAsk = match d.tool {
+        .Manual => {
+            let input = manual_input(d)
+            let problem = manual_problem(input, d.emulated)
+            if !problem.is_empty() {
+                live.state.chrome.drawer.tools.result = library_error(problem)
+                return
+            }
+            .Create(input)
+        },
+        .Import => {
+            if d.preview.fresh == 0 && d.preview.exact == 0 && d.preview.similar.is_empty() {
+                live.state.chrome.drawer.tools.result = library_error("Pega al menos un título válido. Máximo: 500 líneas y 65 536 bytes.")
+                return
+            }
+            .Import(d.raw.clone(), playcaddy.app.SimpleImportOptions {
+                default_platform: d.value(.DefaultPlatform).trim(), default_source: d.value(.DefaultSource).trim(),
+                default_tags: d.value(.DefaultTags).split(","), skip_duplicates: d.skip, auto_enrich: d.enrich,
+            })
+        },
+        .Export => {
+            let path = d.value(.Destination).trim()
+            if !path.ascii_lower_str().ends_with(EXPORT_SUFFIXES[d.format]) {
+                live.state.chrome.drawer.tools.result = library_error("Indica un archivo con extensión ${EXPORT_SUFFIXES[d.format]}.")
+                return
+            }
+            let scope: playcaddy.app.ExportScope = if d.filtered { .Ids(live.desktop.nav.item_ids.clone()) } else { .All }
+            .Export { path, format: EXPORT_FORMATS[d.format], scope, options: playcaddy.app.ExportOptions { include_hidden: d.hidden, include_paths: d.paths } }
+        },
+    }
+    live.state.chrome.drawer.tools.result = playcaddy.renderer.DrawerNote {}
+    live.state.chrome.drawer.tools.busy = true
+    live.drawer.library.writing = true
+    live.pending.push(.Library(move ask))
+}
+
+/// The insert has already committed. Never report a queue failure as an import failure.
+priv fn import_result(report: playcaddy.app.SimpleImportReport,
+    enqueue: playcaddy.app.RefreshKind -> Result<playcaddy.app.RefreshBatchHandle, playcaddy.app.AppError>) -> LibraryAnswer {
+    let added = if report.created_ids.len() == 1 { "1 añadido" } else { "${report.created_ids.len()} añadidos" }
+    let skipped = if report.skipped_duplicates == 1 { "1 duplicado omitido" } else { "${report.skipped_duplicates} duplicados omitidos" }
+    let similar = if report.similar_matches.len() == 1 { "1 similar" } else { "${report.similar_matches.len()} similares" }
+    let text = "$added, $skipped, $similar."
+    if !report.invalid_lines.is_empty() { text.push(" Líneas no válidas: ${report.invalid_lines.len()}.") }
+    for request in report.enrichment {
+        match enqueue(request) {
+            .Ok(handle) => text.push(" ${refresh_result(handle)}"),
+            .Err(_) => text.push(" No se pudo iniciar la descarga. Vuelve a intentarlo desde Actualizar, sin repetir la importación."),
+        }
+    }
+    .Imported(text)
+}
+
+priv fn library_work(mut app: playcaddy.app.AppRuntime, ask: LibraryAsk) -> LibraryAnswer
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.PluginKeys } {
+    match ask {
+        .Preview(version, raw) => library_preview(version, app.preview_simple_list(raw)),
+        .Create(_) | .Import(_, _) if app.read_only => .Failed("La biblioteca está en modo de solo lectura."),
+        .Create(input) => match try app.create_manual_game(input) {
+            .Ok(id) => .Created(id, "Juego añadido: ${input.name}."),
+            .Err(.InvalidAction) if !input.emulator_path.is_empty() => .Failed("Revisa las rutas completas del emulador y la ROM. Usa {ImagePath} o * una sola vez, separado por espacios."),
+            .Err(.InvalidAction) => .Failed("Revisa el nombre, las rutas completas y el programa .exe. No se admiten intérpretes de comandos."),
+            .Err(_) => .Failed("No se pudo guardar el juego en la biblioteca."),
+        },
+        .Import(raw, options) => match try app.import_simple_list(raw, options) {
+            .Err(.InvalidAction) => .Failed("Revisa la lista y los valores por defecto."),
+            .Err(_) => .Failed("No se pudo guardar la lista en la biblioteca."),
+            .Ok(report) => import_result(report, { request => try app.enqueue_refresh_batch(request) }),
+        },
+        .Export { path, format, scope, options } => {
+            let folder = std.path.join(app.root, "exports")
+            if (std.path.parent(path) ?? "") == folder && (try std.sys.Fs.make_dir_all(folder)).is_err() {
+                return .Failed("No se pudo preparar la carpeta de exportación.")
+            }
+            match try app.export_library_to_file(path, format, scope, options) {
+                .Ok(_) => .Exported("Biblioteca exportada a $path"),
+                .Err(.InvalidAction) => .Failed("Elige una carpeta local existente y un nombre de archivo válido para el formato."),
+                .Err(.Database) => .Failed("No se pudo leer la biblioteca."),
+                .Err(_) => .Failed("No se pudo guardar el archivo. Revisa los permisos y el espacio disponible."),
+            }
+        },
+    }
+}
+
+priv fn library_answer(mut live: Live, answer: LibraryAnswer) {
+    let open = drawer_tab(live) == .Some(4)
+    if answer is .Preview(version, preview) {
+        live.drawer.library.comparing = false
+        if !open || live.state.chrome.drawer.tools.tool != .Import { return }
+        if version != live.drawer.library.version { return preview_request(mut live) }
+        live.state.chrome.drawer.tools.preview = preview.clone()
+        return
+    }
+    live.drawer.library.writing = false
+    let here = open && live.state.chrome.drawer.tools.busy
+    let message = match answer {
+        .Created(_, text) | .Imported(text) | .Exported(text) | .Failed(text) => text.clone(),
+        .Preview(_, _) => return,
+    }
+    live.state.chrome.drawer.refresh_report = message.clone()
+    if answer is .Created(_, _) | .Imported(_) { read_again(mut live) }
+    if !here {
+        if !live.state.chrome.drawer.open { live.message = message }
+        return
+    }
+    live.state.chrome.drawer.tools.busy = false
+    if answer is .Created(id, _) {
+        live.desktop.overlay = .None
+        go(mut live, .Library)
+        let _ = reveal(mut live, id)
+        live.message = message
+        return
+    }
+    if answer is .Imported(_) { live.state.chrome.drawer.tools.clear_list() }
+    live.state.chrome.drawer.tools.result = playcaddy.renderer.DrawerNote { text: message, bad: answer is .Failed(_) }
+}
