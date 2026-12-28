@@ -1,0 +1,160 @@
+namespace playcaddy.app
+
+priv const LOGIN_STATE: str = "0123456789abcdefghijklm"
+priv const TEST_EXPIRY: str = "1970-01-01T01:00:00Z"
+
+@derive(Copy, Eq)
+priv enum BrowserPlan { Success, Cancelled, TimedOut, Unsupported, CleanupFailed, WrongState }
+
+priv layer LoginWindow(move result: BrowserPlan): PluginKeys needs { PluginKeys } {
+    fn pkce() -> Option<SignInProof> {
+        .Some(SignInProof { state: LOGIN_STATE.clone(), challenge: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+            verifier: std.Redacted.new("verifier-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ") })
+    }
+    fn store_client(_id: str) -> str { "public-id" }
+    fn webview(id: str, url: str, callback: str, _title: str) -> SignInWindow {
+        assert callback == "playcaddy://auth/$id" && url.starts_with("https://")
+        assert url.contains("&state=$LOGIN_STATE") && url.contains("client_id=public-id&") && !url.contains("verifier")
+        if id is "xbox" | "ea" { assert url.contains("response_type=token&") }
+        else { assert url.contains("response_type=code&") && url.contains("code_challenge_method=S256") }
+        match result {
+            .Success => login_callback(id),
+            .Cancelled => .Cancelled,
+            .TimedOut => .TimedOut,
+            .Unsupported => .Unsupported,
+            .CleanupFailed => .CleanupFailed,
+            .WrongState => login_callback(id, "wrong"),
+        }
+    }
+    ..
+}
+
+priv layer LoginWeb: PluginWeb {
+    fn ask(request: WebRequest) -> u64 {
+        assert allowed_store_post(request)
+        assert request.method == "POST" && request.accept == "application/json" && request.max_bytes == 65_536
+        assert request.query.is_empty() && !request.url.contains("?")
+        let body: view str = request.body.expose()
+        if request.kind == "application/json" {
+            assert request.headers.len() == 1 && request.headers[0].0 == "x-xbl-contract-version" && request.headers[0].1.expose() == "1"
+            if request.url == "https://user.auth.xboxlive.com/user/authenticate" && body.contains(r#""RpsTicket":"d=access+ticket""#) { return 1 }
+            if request.url == "https://xsts.auth.xboxlive.com/xsts/authorize" && body.contains(r#""UserTokens":["user-ticket"]"#) { return 2 }
+            return 0
+        }
+        assert request.kind == "application/x-www-form-urlencoded" && request.headers.is_empty()
+        assert body.contains("&code=code%2B%26&code_verifier=verifier-") && !body.contains("client_secret")
+        match request.url {
+            "https://auth.gog.com/token" => 3,
+            "https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token" if body.contains("token_type=eg1") => 4,
+            "https://ca.account.sony.com/api/authz/v3/oauth/token" if body.contains("token_format=jwt") => 5,
+            _ => 0,
+        }
+    }
+    fn answer(ticket: u64) -> Option<WebReply> {
+        .Some(page(200, [], match ticket {
+            1 => r#"{"Token":"user-ticket","DisplayClaims":{"xui":[{"uhs":"1234"}]}}"#,
+            2 => r#"{"Token":"xsts-ticket","DisplayClaims":{"xui":[{"uhs":"1234"}]},"NotAfter":"1970-01-01T01:00:00Z"}"#,
+            3 => r#"{"access_token":"gog-ticket","expires_in":3600}"#,
+            4 => r#"{"access_token":"epic-ticket","expires_at":"1970-01-01T01:00:00Z"}"#,
+            5 => r#"{"access_token":"ps-ticket","expires_in":3600}"#,
+            _ => "{}",
+        }))
+    }
+    fn forget(_ticket: u64) {}
+}
+
+priv fn login_callback(id: str, state: str = LOGIN_STATE) -> SignInWindow {
+    let answer = if id is "xbox" | "ea" { "#access_token=access%2Bticket&expires_in=3600" } else { "?code=code%2B%26" }
+    .Callback(std.Redacted.new("playcaddy://auth/$id$answer&state=$state"))
+}
+
+/// The VM cannot run Fs. Exercise the production grant and envelope, not a fake file system.
+priv fn check_login(id: str, expected: str) fails { AppError, StoreSignInOutcome } {
+    let .Some(spec) = playcaddy.auth.store_auth_spec(id) else { fail AppError.Auth }
+    provide { TestKeys, LoginWindow(.Success), LoginWeb, std.sys.Clock.Fixed } {
+        let result = authorize_store(spec)?
+        let bytes = seal_session(spec, result.token, result.expires_at, EPOCH)?
+        assert !std.text.from_utf8_lossy(bytes).contains(expected)
+        let .Active { token, .. } = open_session(spec, bytes, EPOCH) else { fail AppError.Auth }
+        assert token.expose() == expected && result.expires_at == TEST_EXPIRY
+        assert open_session(spec, bytes, std.time.Timestamp { ns: 3_600_000_000_000 }) is .Expired
+    }
+}
+
+test "pr7c: Xbox fragment to XBL to XSTS, hash and NotAfter" { check_login("xbox", "1234;xsts-ticket")? }
+test "pr7c: GOG registered code and relative expiry" { check_login("gog", "gog-ticket")? }
+test "pr7c: Epic registered code and absolute expiry" { check_login("epic", "epic-ticket")? }
+test "pr7c: EA fragment and relative expiry" { check_login("ea", "access+ticket")? }
+test "pr7c: PlayStation registered code and relative expiry" { check_login("playstation", "ps-ticket")? }
+
+priv layer RefusedExchange(move scenario: u32): PluginWeb {
+    fn ask(_request: WebRequest) -> u64 {
+        assert scenario != 0
+        1
+    }
+    fn answer(_ticket: u64) -> Option<WebReply> {
+        let good = r#"{"access_token":"fixture","expires_in":3600}"#
+        let body = match scenario {
+            1 => good.clone(),
+            2 => "$good trailing",
+            3 => "{}",
+            4 => good.replace("3600", "0"),
+            5 => good.replace("3600", "18446744073709551615"),
+            6 => good.replace("fixture", "bad token"),
+            7 => r#"{"access_token":"first","access_token":"second","expires_in":60}"#,
+            _ => r#"{"error":"fixture","access_token":"second","expires_in":60}"#,
+        }
+        .Some(page(if scenario == 1 { 302 } else { 200 }, [("location", "https://invalid.example/")], body))
+    }
+    fn forget(_ticket: u64) {}
+}
+
+test "pr7c: cancellation, timeout, cleanup failure and wrong state never reach HTTP" {
+    for id in ["xbox", "gog"] {
+        let .Some(spec) = playcaddy.auth.store_auth_spec(id) else { fail AppError.Auth }
+        let cases: Vec<(BrowserPlan, StoreSignInOutcome)> = [(.Cancelled, .Cancelled), (.TimedOut, .TimedOut), (.Unsupported, .Unsupported),
+            (.CleanupFailed, .CleanupFailed), (.WrongState, .Failed)]
+        for (window, reason) in cases {
+            provide { NoSeal, LoginWindow(window), RefusedExchange(0), std.sys.Clock.Fixed } {
+                assert (try authorize_store(spec)).err() == .Some(reason)
+            }
+        }
+    }
+}
+
+test "pr7c: redirects, bad JSON, invalid credentials and impossible expiry return only a category" {
+    let .Some(spec) = playcaddy.auth.store_auth_spec("gog") else { fail AppError.Auth }
+    for scenario in 1u32..=8 {
+        provide { NoSeal, LoginWindow(.Success), RefusedExchange(scenario), std.sys.Clock.Fixed } {
+            assert (try authorize_store(spec)).err() == .Some(.Failed)
+        }
+    }
+}
+
+test "pr7c: no registration or exchange policy means no network, not an open session" {
+    provide { NoSeal, RefusedExchange(0), std.sys.Clock.Fixed } {
+        for id in ["ubisoft", "battlenet", "epic"] {
+            let .Some(spec) = playcaddy.auth.store_auth_spec(id) else { fail AppError.Auth }
+            let expected: StoreSignInOutcome = if id == "epic" { .NotConfigured } else { .Manual }
+            assert (try authorize_store(spec)).err() == .Some(expected)
+        }
+    }
+    for url in ["https://auth.gog.com.evil.example/token", "https://auth.gog.com/token?next=x", "http://auth.gog.com/token"] {
+        assert !allowed_store_post(WebRequest { url: url.clone(), method: "POST", max_bytes: 65_536 })
+    }
+}
+
+@tag("db_native")
+test "pr7c: runtime writes a sealed profile only on success" {
+    let app = auth_app()?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, TestKeys, LoginWeb } {
+        std.sys.Fs.make_dir_all(app.root)?
+        for id in ["ea", "gog", "epic", "playstation", "xbox"] {
+            provide { LoginWindow(.Success) } { assert app.run_store_signin(id) == .Connected }
+            assert app.store_auth_status(id) is .Connected(_)
+            let before = app.keys_changed
+            provide { LoginWindow(.CleanupFailed) } { assert app.run_store_signin(id) == .CleanupFailed }
+            assert app.keys_changed == before && app.store_auth_status(id) is .Connected(_)
+        }
+    }
+}
