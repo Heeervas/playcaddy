@@ -93,7 +93,7 @@ struct wv_controller {
 typedef struct wv_webview_vtbl {
     UNKNOWN_METHODS(wv_webview);
     HRESULT(STDMETHODCALLTYPE *get_Settings)(wv_webview *, wv_settings **);
-    UNUSED_SLOTS(4, 4);
+    HRESULT(STDMETHODCALLTYPE *get_Source)(wv_webview *, LPWSTR *);
     HRESULT(STDMETHODCALLTYPE *Navigate)(wv_webview *, LPCWSTR);
     UNUSED_SLOTS(6, 6);
     wv_add_handler add_NavigationStarting;
@@ -105,7 +105,9 @@ typedef struct wv_webview_vtbl {
     wv_add_handler add_PermissionRequested;
     UNUSED_SLOTS(24, 24);
     wv_add_handler add_ProcessFailed;
-    UNUSED_SLOTS(26, 36);
+    UNUSED_SLOTS(26, 28); /* remove_ProcessFailed, Add/RemoveScriptToExecuteOnDocumentCreated */
+    HRESULT(STDMETHODCALLTYPE *ExecuteScript)(wv_webview *, LPCWSTR, auth_handler *);
+    UNUSED_SLOTS(30, 36);
     HRESULT(STDMETHODCALLTYPE *get_BrowserProcessId)(wv_webview *, UINT32 *);
     UNUSED_SLOTS(38, 43);
     wv_add_handler add_NewWindowRequested;
@@ -116,6 +118,7 @@ typedef struct wv_webview_vtbl {
     /* Only on a pointer that was queried as ICoreWebView2_18. */
     wv_add_handler add_LaunchingExternalUriScheme;
 } wv_webview_vtbl;
+_Static_assert(offsetof(wv_webview_vtbl, ExecuteScript) == 29 * sizeof(void *), "WebView2 ABI");
 struct wv_webview {
     const wv_webview_vtbl *vtbl;
 };
@@ -144,6 +147,7 @@ typedef struct wv_navigation_args_vtbl {
     HRESULT(STDMETHODCALLTYPE *get_Uri)(wv_navigation_args *, LPWSTR *);
     UNUSED_SLOTS(4, 7);
     HRESULT(STDMETHODCALLTYPE *put_Cancel)(wv_navigation_args *, BOOL);
+    HRESULT(STDMETHODCALLTYPE *get_NavigationId)(wv_navigation_args *, UINT64 *);
 } wv_navigation_args_vtbl;
 struct wv_navigation_args {
     const wv_navigation_args_vtbl *vtbl;
@@ -151,8 +155,9 @@ struct wv_navigation_args {
 
 typedef struct wv_navigated_args_vtbl {
     UNKNOWN_METHODS(wv_navigated_args);
-    UNUSED_SLOTS(3, 3);
+    HRESULT(STDMETHODCALLTYPE *get_IsSuccess)(wv_navigated_args *, BOOL *);
     HRESULT(STDMETHODCALLTYPE *get_WebErrorStatus)(wv_navigated_args *, int *);
+    HRESULT(STDMETHODCALLTYPE *get_NavigationId)(wv_navigated_args *, UINT64 *);
 } wv_navigated_args_vtbl;
 struct wv_navigated_args {
     const wv_navigated_args_vtbl *vtbl;
@@ -238,10 +243,13 @@ typedef enum handler_kind {
     ON_PROCESS_FAILED,
     ON_DOWNLOAD,
     ON_EXTERNAL_SCHEME,
+    ON_SCRIPT,
     HANDLER_KINDS
 } handler_kind;
 
 static const IID HANDLER_IIDS[HANDLER_KINDS] = {
+    [ON_SCRIPT] =
+        {0x49511172, 0xCC67, 0x4BCA, {0x99, 0x23, 0x13, 0x71, 0x12, 0xF4, 0xC4, 0xCC}},
     [ON_ENVIRONMENT_CREATED] =
         {0x4E8A3389, 0xC9D8, 0x4BD2, {0xB6, 0xB5, 0x12, 0x4F, 0xEE, 0x6C, 0xC1, 0x4D}},
     [ON_CONTROLLER_CREATED] =
@@ -302,6 +310,9 @@ typedef struct auth_session {
     tracked_process tracked[MAX_TRACKED];
     size_t tracked_count;
 
+    bool pending_body;
+    UINT64 body_navigation;
+    bool reading;
     bool finished;
     pc_status status;
 } auth_session;
@@ -491,6 +502,10 @@ static bool options_are_valid(const pc_webview_auth_options *options)
     return options != NULL && options->start_url != NULL && options->callback_prefix != NULL &&
            https_url_is_valid(options->start_url) &&
            callback_prefix_is_valid(options->callback_prefix) &&
+           (!options->capture_body ||
+            (strcmp(options->callback_prefix, "https://www.epicgames.com/id/api/redirect") == 0 &&
+             strncmp(options->start_url, "https://www.epicgames.com/id/login?",
+                     sizeof("https://www.epicgames.com/id/login?") - 1) == 0)) &&
            window_size_is_valid(options->width) && window_size_is_valid(options->height) &&
            options->timeout_ms <= MAX_TIMEOUT_MS;
 }
@@ -711,6 +726,11 @@ typedef struct completed_vtbl {
     HRESULT(STDMETHODCALLTYPE *Invoke)(auth_handler *, HRESULT, void *created);
 } completed_vtbl;
 
+typedef struct script_vtbl {
+    UNKNOWN_METHODS(auth_handler);
+    HRESULT(STDMETHODCALLTYPE *Invoke)(auth_handler *, HRESULT, LPCWSTR);
+} script_vtbl;
+
 typedef struct event_vtbl {
     UNKNOWN_METHODS(auth_handler);
     HRESULT(STDMETHODCALLTYPE *Invoke)(auth_handler *, void *sender, void *args);
@@ -721,6 +741,7 @@ struct auth_handler {
     union {
         const completed_vtbl *completed;
         const event_vtbl *event;
+        const script_vtbl *script;
     } vtbl;
     volatile LONG references;
     handler_kind kind;
@@ -764,7 +785,7 @@ static void free_com_string(wchar_t *text)
     }
 }
 
-/* Only after WebView2 confirmed that the URL is not going to be requested. */
+/* Only for a cancelled callback URL or a verified code response. */
 static void capture_callback(auth_session *session, const wchar_t *url)
 {
     if (sign_in_ended(session)) {
@@ -789,6 +810,84 @@ static void capture_callback(auth_session *session, const wchar_t *url)
     finish(session, PC_OK, 0);
 }
 
+/* Invoke lends us a JSON string literal, not a mutable or caller-owned COM string.
+ * Decode to bounded UTF-16. WideCharToMultiByte rejects unpaired surrogates. */
+static bool script_text(const wchar_t *json, wchar_t *text)
+{
+    if (json == NULL || *json++ != L'"') {
+        return false;
+    }
+    size_t count = 0;
+    while (*json != L'"') {
+        wchar_t c = *json++;
+        if (c < 0x20 || count == MAX_URL) {
+            return false;
+        }
+        if (c == L'\\') {
+            c = *json++;
+            switch (c) {
+            case L'"': case L'/': case L'\\': break;
+            case L'b': c = L'\b'; break;
+            case L'f': c = L'\f'; break;
+            case L'n': c = L'\n'; break;
+            case L'r': c = L'\r'; break;
+            case L't': c = L'\t'; break;
+            case L'u': {
+                unsigned value = 0;
+                for (int i = 0; i < 4; ++i) {
+                    wchar_t digit = *json++;
+                    value *= 16;
+                    if (digit >= L'0' && digit <= L'9') {
+                        value += (unsigned)(digit - L'0');
+                    } else if (digit >= L'a' && digit <= L'f') {
+                        value += (unsigned)(digit - L'a') + 10;
+                    } else if (digit >= L'A' && digit <= L'F') {
+                        value += (unsigned)(digit - L'A') + 10;
+                    } else {
+                        return false;
+                    }
+                }
+                if (value == 0) {
+                    return false;
+                }
+                c = (wchar_t)value;
+                break;
+            }
+            default: return false;
+            }
+        }
+        text[count++] = c;
+    }
+    text[count] = 0;
+    return count != 0 && json[1] == 0;
+}
+
+static bool on_code_page(auth_session *session)
+{
+    wchar_t *source = NULL;
+    wv_webview *webview = session->webview;
+    HRESULT hr = webview->vtbl->get_Source(webview, &source);
+    bool matches = SUCCEEDED(hr) && source != NULL && url_is_callback(session->callback_prefix, source);
+    free_com_string(source);
+    return matches;
+}
+
+static HRESULT STDMETHODCALLTYPE on_script(auth_handler *handler, HRESULT hr, LPCWSTR json)
+{
+    auth_session *session = handler->session;
+    if (session == NULL || session->closing || sign_in_ended(session)) {
+        return S_OK;
+    }
+    wchar_t text[MAX_URL + 1];
+    if (SUCCEEDED(hr) && session->reading && on_code_page(session) && script_text(json, text)) {
+        capture_callback(session, text);
+    } else {
+        finish(session, PC_ERR_DENIED, 0);
+    }
+    SecureZeroMemory(text, sizeof(text));
+    return S_OK;
+}
+
 static bool is_allowed_page(const wchar_t *uri, bool is_frame)
 {
     return starts_with(uri, L"https://") || wcscmp(uri, L"about:blank") == 0 ||
@@ -797,7 +896,7 @@ static bool is_allowed_page(const wchar_t *uri, bool is_frame)
 }
 
 /*
- * The callback is cancelled in every frame: its code must reach this process and nobody else. It
+ * URL callbacks are cancelled everywhere. Body callbacks load only at top level. A result
  * is only captured from a navigation of the top-level page, because a frame can be third-party
  * content, which must not be able to end the sign-in with a code of its own.
  */
@@ -808,11 +907,28 @@ static void on_navigation_starting(auth_session *session, wv_navigation_args *ar
     bool known = SUCCEEDED(hr) && uri != NULL;
     bool is_callback = known && url_is_callback(session->callback_prefix, uri);
     bool ended = sign_in_ended(session); /* Nothing loads any more after the end. */
-    if (ended || !known || is_callback || !is_allowed_page(uri, is_frame)) {
+    bool body = session->options->capture_body != 0;
+    if (!ended && body && !is_frame) {
+        if (session->reading || (session->pending_body && !is_callback)) {
+            finish(session, PC_ERR_DENIED, 0);
+            ended = true;
+        } else if (is_callback) {
+            UINT64 id = 0;
+            hr = args->vtbl->get_NavigationId(args, &id);
+            if (FAILED(hr) || (session->pending_body && session->body_navigation != id)) {
+                finish(session, PC_ERR_DENIED, 0);
+                ended = true;
+            } else {
+                session->body_navigation = id;
+                session->pending_body = true;
+            }
+        }
+    }
+    if (ended || !known || (is_callback && (is_frame || !body)) || !is_allowed_page(uri, is_frame)) {
         hr = args->vtbl->put_Cancel(args, TRUE);
         if (FAILED(hr)) {
             finish_hresult(session, hr); /* The code may have left, so it is not used. */
-        } else if (is_callback && !is_frame) {
+        } else if (is_callback && !is_frame && !body) {
             capture_callback(session, uri);
         }
     }
@@ -826,6 +942,29 @@ static void on_navigation_completed(auth_session *session, wv_navigated_args *ar
     if (SUCCEEDED(args->vtbl->get_WebErrorStatus(args, &error)) &&
         error >= WV_ERROR_CERTIFICATE_FIRST && error <= WV_ERROR_CERTIFICATE_LAST) {
         finish(session, PC_ERR_TLS, 0);
+    }
+    if (session->closing || sign_in_ended(session) || !session->pending_body || session->reading) {
+        return;
+    }
+    UINT64 id = 0;
+    HRESULT hr = args->vtbl->get_NavigationId(args, &id);
+    if (FAILED(hr)) {
+        finish_hresult(session, hr);
+        return;
+    }
+    if (id != session->body_navigation) {
+        return; /* An older document completed while the callback was loading. */
+    }
+    BOOL success = FALSE;
+    if (FAILED(args->vtbl->get_IsSuccess(args, &success)) || !success || !on_code_page(session)) {
+        finish(session, PC_ERR_DENIED, 0);
+        return;
+    }
+    session->reading = true;
+    hr = session->webview->vtbl->ExecuteScript(session->webview,
+        L"document.body ? document.body.innerText : \"\"", session->handlers[ON_SCRIPT]);
+    if (FAILED(hr)) {
+        finish_hresult(session, hr);
     }
 }
 
@@ -841,8 +980,8 @@ static void on_new_window(auth_session *session, wv_new_window_args *args)
         finish_hresult(session, hr);
         return;
     }
-    if (sign_in_ended(session)) {
-        return; /* During teardown there is no page left to navigate. */
+    if (sign_in_ended(session) || session->options->capture_body) {
+        return; /* Never promote a popup to a top-level body response. */
     }
     wchar_t *uri = NULL;
     if (SUCCEEDED(args->vtbl->get_Uri(args, &uri)) && uri != NULL) {
@@ -911,6 +1050,8 @@ static HRESULT STDMETHODCALLTYPE handler_on_completed(auth_handler *handler, HRE
 
 static const completed_vtbl COMPLETED_VTBL = {handler_query_interface, handler_add_ref,
                                               handler_release, handler_on_completed};
+static const script_vtbl SCRIPT_VTBL = {handler_query_interface, handler_add_ref,
+                                        handler_release, on_script};
 static const event_vtbl EVENT_VTBL = {handler_query_interface, handler_add_ref, handler_release,
                                       handler_on_event};
 
@@ -923,6 +1064,8 @@ static bool create_handlers(auth_session *session)
         }
         if (kind == ON_ENVIRONMENT_CREATED || kind == ON_CONTROLLER_CREATED) {
             handler->vtbl.completed = &COMPLETED_VTBL;
+        } else if (kind == ON_SCRIPT) {
+            handler->vtbl.script = &SCRIPT_VTBL;
         } else {
             handler->vtbl.event = &EVENT_VTBL;
         }
