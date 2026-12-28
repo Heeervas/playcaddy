@@ -39,6 +39,8 @@ priv struct FacetsPanel {
     find_in: Option<playcaddy.desktop.Facet> = .None,
     find: str = "",
     name: str = "",
+    /// The typed name is taken.
+    refused: bool = false,
     asks_delete: bool = false,
     shows_hidden: bool = false,
     acts: Vec<FacetAct> = [],
@@ -52,6 +54,11 @@ priv struct FacetsPanel {
     returns: bool = false,
     asked_at: Option<u64> = .None,
     stale: bool = true,
+    /// Scroll to the cursor once the rows are drawn anew.
+    reveal: bool = false,
+    /// The last reading of the library failed.
+    failed: bool = false,
+    retry: bool = false,
 }
 
 /// What this screen asks the background service for, and what comes back.
@@ -60,7 +67,7 @@ priv enum FacetsAsk { Load, Save { name: str, rules: str }, Rename { id: i64, na
 priv struct StoredPreset { id: i64, key: str, name: str, rules: str, is_own: bool, is_hidden: bool }
 
 /// `index` comes only with a full load.
-priv struct FacetsData { index: Option<playcaddy.desktop.FacetIndex> = .None, presets: Vec<StoredPreset> = [] }
+priv struct FacetsData { index: Option<playcaddy.desktop.FacetIndex> = .None, presets: Vec<StoredPreset> = [], failed: bool = false }
 
 priv const OWN_KIND: str = "saved_filter"
 priv const HIDDEN_KEY: str = "filters.hidden_presets"
@@ -74,6 +81,15 @@ priv fn facets_work(app: playcaddy.app.AppRuntime, ask: FacetsAsk) -> FacetsData
     facets_stored(mut db, ask) catch { _ => fail playcaddy.app.AppError.Database }
 }
 
+/// A reading that fails is told in the panel, which asks again; anything else fails aloud.
+priv fn facets_answer(app: playcaddy.app.AppRuntime, ask: FacetsAsk) -> FacetsData
+    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
+    facets_work(app, ask) catch {
+        playcaddy.app.AppError.Database if ask is .Load => FacetsData { failed: true },
+        e => fail e,
+    }
+}
+
 priv fn facets_stored(mut db: playcaddy.db.Database, ask: FacetsAsk) -> FacetsData
     needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
     let data = FacetsData {}
@@ -83,16 +99,16 @@ priv fn facets_stored(mut db: playcaddy.db.Database, ask: FacetsAsk) -> FacetsDa
         .Save { name, rules } => {
             // The same name again means the same filter, changed.
             let same: Option<i64> = .None
-            for row in playcaddy.db.list_collections(mut db, OWN_KIND)? { if row.name == name { same = .Some(row.id) } }
+            for row in playcaddy.db.list_collections(mut db, OWN_KIND)? { if same_name(row.name, name) { same = .Some(row.id) } }
             if same is .Some(id) { playcaddy.db.update_collection(mut db, id, name, rules)? }
             else {
-                let key = "$name ${playcaddy.db.now_rfc3339()}"
-                let _ = playcaddy.db.upsert_collection(mut db, playcaddy.db.CollectionRecord { id: 0, kind: OWN_KIND.clone(), external_key: .Some(key), name: name.clone(), rules_json: rules.clone(), origin: "playcaddy" })?
+                let _ = playcaddy.db.upsert_collection(mut db, playcaddy.db.CollectionRecord { id: 0, kind: OWN_KIND.clone(), external_key: .None, name: name.clone(), rules_json: rules.clone(), origin: "playcaddy" })?
             }
         },
         .Rename { id, name } => {
             let row = playcaddy.db.get_collection(mut db, id)?
-            if row.kind == OWN_KIND { playcaddy.db.update_collection(mut db, id, name, row.rules_json)? }
+            let taken = playcaddy.db.list_collections(mut db, OWN_KIND)?.any({ r => r.id != id && same_name(r.name, name) })
+            if row.kind == OWN_KIND && !taken { playcaddy.db.update_collection(mut db, id, name, row.rules_json)? }
         },
         .Delete(id) => {
             // An imported preset stays in the library whatever is asked.
@@ -114,6 +130,8 @@ priv fn facets_stored(mut db: playcaddy.db.Database, ask: FacetsAsk) -> FacetsDa
     data
 }
 
+priv fn same_name(a: str, b: str) -> bool { std.text.lower(a.trim()) == std.text.lower(b.trim()) }
+
 // Kept apart from the presets themselves: a new import writes those again.
 priv fn hidden_presets(mut db: playcaddy.db.Database) -> Vec<str> needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     let text = playcaddy.db.get_setting(mut db, HIDDEN_KEY)? ?? "[]"
@@ -127,10 +145,11 @@ priv fn load_index(mut db: playcaddy.db.Database) -> playcaddy.desktop.FacetInde
     let source = playcaddy.desktop.FacetSource { now: playcaddy.db.now_rfc3339(), stores: move rows.stores }
     for g in rows.games {
         source.games.push(playcaddy.desktop.FacetGame { id: g.id, added: g.added.clone(), release_date: g.release_date.clone(), user_score: g.user_score,
-            critic_score: g.critic_score, community_score: g.community_score, install_size: g.install_size })
+            critic_score: g.critic_score, community_score: g.community_score, install_size: g.install_size, awards: g.awards.to_u64() })
     }
     for t in rows.terms { source.terms.push(playcaddy.desktop.FacetTerm { id: t.id, guid: t.guid.clone(), name: playcaddy.renderer.unescape_html_text(t.name) }) }
     for i in 0..named.len() { source.links.push((named[i], rows.links[i].1.clone())) }
+    if named.find_index({ f => f == playcaddy.desktop.Facet.Genre }) is .Some(at) { line_up(mut source.terms, [link.1 for link in rows.links[at].1]) }
     playcaddy.desktop.FacetIndex.build(move source)
 }
 
@@ -139,10 +158,13 @@ priv const FIRST_VALUES: u64 = 8
 priv const FIRST_PRESETS: u64 = 6
 // Time bands are cut by the clock, so a day-old index would call yesterday "today".
 priv const REFRESH_MS: u64 = 3_600_000
+priv const RETRY_MS: u64 = 5000
 
 priv const MAIN_FACETS: [playcaddy.desktop.Facet; 5] = [.Store, .Platform, .Genre, .Completion, .Year]
-priv const MORE_FACETS: [playcaddy.desktop.Facet; 16] = [.Playtime, .LastPlayed, .Added, .UserScore, .Critic, .Community, .InstallSize, .Category, .Tag,
-    .Feature, .Developer, .Publisher, .Series, .Source, .AgeRating, .Region]
+priv const MORE_FACETS: [playcaddy.desktop.Facet; 16] = [.Playtime, .LastPlayed, .Added, .UserScore, .Critic, .Community, .Category, .Tag,
+    .Feature, .Developer, .Publisher, .Series, .AgeRating, .Region, .InstallSize, .Source]
+/// A caption stands above the facet it names.
+priv const MORE_CAPTIONS: [(playcaddy.desktop.Facet, str); 3] = [(.Playtime, "Tu historial"), (.Critic, "Sobre el juego"), (.InstallSize, "Archivos y origen")]
 
 priv fn facets_message(mut live: Live, msg: playcaddy.renderer.FacetsMsg, now: u64) {
     live.facets.stale = true
@@ -153,6 +175,14 @@ priv fn facets_message(mut live: Live, msg: playcaddy.renderer.FacetsMsg, now: u
             live.facets.active = .None
         },
         .Close => close_facets(mut live),
+        .WholeLibrary => choose_filter(mut live, 0),
+        .ClearQuery => live.desktop.set_query(""),
+        .Everything => {
+            set_picks(mut live, [])
+            live.facets.active = .None
+            live.desktop.set_query("")
+            choose_filter(mut live, 0)
+        },
         .Save => {
             live.state.chrome.filters_open = true
             if !live.facets.open.contains(FacetSection.Presets) { live.facets.open.push(.Presets) }
@@ -164,10 +194,7 @@ priv fn facets_message(mut live: Live, msg: playcaddy.renderer.FacetsMsg, now: u
             live.facets.cursor = i
             let act = act_at(live.facets.acts, i)
             facet_act(mut live, act)
-            if act is .Open(_) {
-                build_facets(mut live)
-                show_cursor(mut live)
-            }
+            if act is .Open(_) { live.facets.reveal = true }
         },
         .Chip(i) => {
             let picks = live.desktop.facets.picks
@@ -199,21 +226,29 @@ priv fn facets_return(mut live: Live) {
     live.desktop.nav.toolbar_index = home
 }
 
-priv fn covers_library(live: Live) -> bool { live.state.last_viewport.width < playcaddy.renderer.FILTERS_BESIDE }
+priv fn covers_library(live: Live) -> bool { playcaddy.renderer.panel_covers(live.state.chrome, live.state.last_viewport.width) }
 
 priv fn set_picks(mut live: Live, picks: Vec<playcaddy.desktop.FacetPick>) { live.desktop.set_facets(picks, live.desktop.facets.all) }
 
 priv fn start_typing(mut live: Live, typing: FacetTyping, text: str) {
     live.facets.typing = typing
     live.facets.name = text.clone()
+    live.facets.refused = false
     live.facets.focused = true
     build_facets(mut live)
     // The box may have just appeared, so the cursor looks for it.
     live.facets.cursor = live.facets.acts.find_index({ a => a == .Type(typing) }) ?? live.facets.cursor
-    show_cursor(mut live)
+    live.facets.reveal = true
+}
+
+priv fn stop_typing(mut live: Live) {
+    if live.facets.typing == .Nothing { return }
+    live.facets.typing = .Nothing
+    live.facets.stale = true
 }
 
 priv fn facet_act(mut live: Live, act: FacetAct) {
+    live.facets.stale = true
     if !(act is .Delete(_)) { live.facets.asks_delete = false }
     if live.facets.typing != .Nothing && act != .Type(live.facets.typing) { live.facets.typing = .Nothing }
     match act {
@@ -261,7 +296,9 @@ priv fn facet_act(mut live: Live, act: FacetAct) {
         .Preset(i) => {
             let .Some(row) = live.facets.presets.get_cloned(i) else { return }
             if live.facets.active is .Some(shown) && shown.id == row.id {
+                let scoped = !shown.view.is_empty()
                 live.facets.active = .None
+                if scoped { let _ = live.desktop.select_sidebar(.AllGames) }
                 live.desktop.set_facets([], false)
                 return
             }
@@ -303,12 +340,19 @@ priv fn facets_write(mut live: Live, move ask: FacetsAsk) {
 /// The box is done: a name is stored, a search simply stays.
 priv fn finish_typing(mut live: Live) {
     let typing = live.facets.typing
-    live.facets.typing = .Nothing
     let name = live.facets.name.trim()
+    // Saving over a filter of his own changes that one; any other name has to be free.
+    let own: Option<i64> = if typing is .Rename(id) { .Some(id) } else { .None }
+    if typing is .Save | .Rename(_) && live.facets.presets.any({ p => same_name(p.name, name) && own != .Some(p.id) && !(own.is_none() && p.is_own) }) {
+        live.facets.refused = true
+        live.facets.stale = true
+        return
+    }
+    stop_typing(mut live)
     if typing is .Find(_) || typing == .Nothing || name.is_empty() { return }
     if typing is .Rename(id) { return facets_write(mut live, .Rename { id, name }) }
     let bar = live.desktop.toolbar
-    let rules = playcaddy.desktop.facet_rules(live.desktop.facets.picks, live.desktop.facets.all, bar.query, live.desktop.facet_sort(), bar.sort_dir)
+    let rules = playcaddy.desktop.facet_rules(live.desktop.facets.picks, live.desktop.facets.all, bar.query, live.desktop.sidebar.active, live.desktop.facet_sort(), bar.sort_dir)
     facets_write(mut live, .Save { name, rules })
 }
 
@@ -317,12 +361,11 @@ priv fn finish_typing(mut live: Live) {
 priv fn facets_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bool {
     live.facets.keys = true
     if !live.state.chrome.filters_open || live.state.chrome.page != .Library || live.desktop.overlay.is_some() || live.desktop.nav.activity_open
-        || live.desktop.toolbar.search_focused || mods.ctrl || mods.cmd || key == .F(11) { return false }
-    live.facets.stale = true
+        || live.desktop.toolbar.search_focused || ((mods.ctrl || mods.cmd) && !mods.opt) || key == .F(11) { return false }
     if key == .Escape {
         if !live.facets.focused || live.facets.typing == .Nothing { close_facets(mut live) }
         else {
-            live.facets.typing = .Nothing
+            stop_typing(mut live)
             live.facets.asks_delete = false
         }
         return true
@@ -340,12 +383,14 @@ priv fn facets_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bo
     // Over the library there is nowhere else to go: Tab walks the panel.
     if key == .Tab && !covers_library(live) {
         live.facets.focused = false
-        live.facets.typing = .Nothing
+        stop_typing(mut live)
         let _ = live.desktop.nav.dispatch(.Focus(if mods.shift { .Grid } else { .Toolbar }))
         return true
     }
     let count = live.facets.acts.len()
     let foot = playcaddy.renderer.facets_foot(live.state.chrome, live.state.last_viewport.width)
+    // Nothing to walk while the library is being read.
+    if count + foot.len() == 0 { return true }
     let at = std.num.min(live.facets.cursor, count + foot.len() - 1)
     let act = act_at(live.facets.acts, at)
     if live.facets.typing != .Nothing && key is .Char(_) | .Backspace | .Space {
@@ -354,16 +399,16 @@ priv fn facets_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bo
     }
     match key {
         .Up | .Down | .Tab => {
-            live.facets.typing = .Nothing
+            stop_typing(mut live)
             live.facets.cursor = next_stop(live.facets.acts, count + foot.len(), at, key == .Down || (key == .Tab && !mods.shift))
         },
         .PageUp | .PageDown | .Home | .End => {
-            live.facets.typing = .Nothing
+            stop_typing(mut live)
             let to = match key {
                 .PageUp => at.saturating_sub(10),
-                .PageDown => std.num.min(at + 10, count - 1),
+                .PageDown => std.num.min(at + 10, count.saturating_sub(1)),
                 .Home => 0,
-                _ => count - 1,
+                _ => count.saturating_sub(1),
             }
             live.facets.cursor = if act_at(live.facets.acts, to) == .Nothing { next_stop(live.facets.acts, count + foot.len(), to, true) } else { to }
         },
@@ -372,7 +417,7 @@ priv fn facets_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bo
             let head = at
             while head > 0 && !(act_at(live.facets.acts, head) is .Open(_)) { head -= 1 }
             if act_at(live.facets.acts, head) is .Open(section) {
-                live.facets.typing = .Nothing
+                stop_typing(mut live)
                 live.facets.cursor = head
                 if live.facets.open.contains(section) == (key == .Left) { facet_act(mut live, .Open(section)) }
             }
@@ -394,12 +439,13 @@ priv fn facets_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bo
         // The game behind must not react to a key meant for the panel.
         _ => return true,
     }
-    build_facets(mut live)
-    show_cursor(mut live)
+    live.facets.reveal = true
     true
 }
 
 priv fn type_facet(mut live: Live, key: ui.KeyIn) {
+    live.facets.refused = false
+    live.facets.stale = true
     if live.facets.typing is .Find(_) { live.facets.find = search_text(live.facets.find, key) } else { live.facets.name = search_text(live.facets.name, key) }
 }
 
@@ -426,11 +472,11 @@ priv fn show_cursor(mut live: Live) {
     // An open section and a search box are of no use without what follows them.
     if rows[live.facets.cursor].kind == .Find || (rows[live.facets.cursor].kind == .Section && rows[live.facets.cursor].on) {
         for i in live.facets.cursor + 1..rows.len() {
-            if rows[i].kind is .Section | .Group | .Switch { break }
+            if playcaddy.renderer.starts_block(rows[i].kind) { break }
             end += playcaddy.renderer.facet_row_height(rows[i].kind)
         }
     }
-    let room = playcaddy.renderer.facets_room(live.state.last_viewport)
+    let room = playcaddy.renderer.facets_room(live.state.chrome, live.state.last_viewport)
     let above = if rows[live.facets.cursor].kind == .Section { 0.0 } else { 46.0f32 }
     let scroll = live.state.chrome.facets.scroll
     if end > scroll + room { scroll = end - room }
@@ -443,7 +489,7 @@ priv fn facets_wheel(mut live: Live, forward: bool) -> bool {
     if !live.state.chrome.filters_open || live.state.chrome.page != .Library { return false }
     let window = live.state.last_viewport.width
     // On a narrow window the library behind the panel must not move either.
-    if live.pointer_x < window - playcaddy.renderer.facets_width(window) { return window < playcaddy.renderer.FILTERS_BESIDE }
+    if live.pointer_x < window - playcaddy.renderer.facets_width(live.state.chrome, window) { return covers_library(live) }
     live.state.chrome.facets.scroll += if forward { 108.0f32 } else { -108.0 }
     clamp_scroll(mut live)
     live.state.frame.mark_dirty()
@@ -453,19 +499,28 @@ priv fn facets_wheel(mut live: Live, forward: bool) -> bool {
 priv fn clamp_scroll(mut live: Live) {
     let whole: f32 = 0.0
     for row in live.state.chrome.facets.rows { whole += playcaddy.renderer.facet_row_height(row.kind) }
-    let most = std.f32.max(0.0, whole - playcaddy.renderer.facets_room(live.state.last_viewport))
+    let most = std.f32.max(0.0, whole - playcaddy.renderer.facets_room(live.state.chrome, live.state.last_viewport))
     live.state.chrome.facets.scroll = std.f32.max(0.0, std.f32.min(most, live.state.chrome.facets.scroll))
 }
 
 /// The first frame of the library asks for everything, so that opening the panel finds it ready.
 priv fn facets_ask(mut live: Live, now_ms: u64) {
-    let old = live.facets.asked_at is .Some(at) && now_ms > at + REFRESH_MS && live.state.chrome.filters_open
-    if live.facets.asked_at.is_some() && !old { return }
+    if live.facets.asked_at is .Some(at) {
+        let due = if live.facets.retry { now_ms > at + RETRY_MS } else { now_ms > at + REFRESH_MS && live.state.chrome.filters_open }
+        if !due { return }
+    }
+    live.facets.retry = false
     live.facets.asked_at = .Some(now_ms)
     live.pending.push(.Facets(.Load))
 }
 
 priv fn facets_update(mut live: Live, data: FacetsData) {
+    if data.failed {
+        live.facets.failed = true
+        live.facets.retry = true
+        return project(mut live)
+    }
+    live.facets.failed = false
     if data.index is .Some(index) { live.desktop.set_facet_index(index.clone()) }
     live.facets.presets = [p.clone() for p in data.presets]
     live.facets.stale = true
@@ -506,11 +561,16 @@ priv fn facets_sync(mut live: Live) {
     else if open && covers_library(live) { live.facets.focused = true }
     live.state.chrome.posters.sort_shown = live.desktop.facets.order.is_none()
     live.state.chrome.posters.beside = live.state.last_viewport.width >= playcaddy.renderer.FILTERS_BESIDE
-    if live.facets.stale || live.facets_seen != live.desktop.facets.revision {
-        live.facets_seen = live.desktop.facets.revision
+    // Without an index nothing counts the changes, and there is little to draw.
+    if live.facets.stale || live.facets_seen != live.desktop.facets.revision || !live.state.chrome.facets.loaded {
         build_facets(mut live)
         clamp_scroll(mut live)
     }
+    if live.facets.reveal {
+        live.facets.reveal = false
+        show_cursor(mut live)
+    }
+    live.state.chrome.facets.from_more = open && live.facets.opener == .Posters(.More)
     live.state.chrome.facets.typing = live.facets.typing != .Nothing
     live.state.chrome.facets.cursor = if live.facets.focused && (live.facets.keys || live.facets.typing != .Nothing) { .Some(live.facets.cursor) } else { .None }
 }
