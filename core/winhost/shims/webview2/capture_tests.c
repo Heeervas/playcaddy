@@ -413,14 +413,50 @@ static void test_battlenet(void)
     handler.session = NULL;
     CHECK(on_cookies(&handler, S_OK, &fake.list) == S_OK);
 
-    begin_rule(PC_WEBVIEW_CAPTURE_BATTLENET); /* A lookalike, and a runtime without cookies. */
+    begin_rule(PC_WEBVIEW_CAPTURE_BATTLENET); /* A lookalike is blocked at navigation; runtime without cookies fails. */
     fake.cookies_supported = false;
-    CHECK(go(L"https://account.battle.net.evil.example/overview", 1, false));
-    done(1, TRUE);
+    CHECK(!go(L"https://account.battle.net.evil.example/overview", 1, false));
     CHECK(!session.finished && !session.reading);
     CHECK(go(L"https://account.battle.net/overview", 2, false));
     done(2, TRUE);
     CHECK(session.finished && session.status != PC_OK);
+}
+
+static void test_nav_host_allowlist(void)
+{
+    /* Xbox allows Microsoft IdP domains, rejects lookalikes and unrelated hosts. */
+    begin(PC_WEBVIEW_CAPTURE_URL, "https://login.live.com/oauth20_authorize.srf?client_id=x",
+          "https://login.live.com/oauth20_desktop.srf");
+    CHECK(go(L"https://login.microsoftonline.com/common/oauth2/authorize", 1, false));
+    CHECK(!go(L"https://login.live.com.evil.example/phish", 2, false));
+    CHECK(!go(L"https://evil.example/login", 3, false));
+    CHECK(!go(L"https://user@login.live.com/phish", 4, false));
+    /* Subframes (e.g. captcha) remain allowed while callbacks in frames stay blocked. */
+    CHECK(go(L"https://challenges.cloudflare.com/cdn-cgi/challenge", 5, true));
+
+    /* PlayStation stays strictly on Sony/PlayStation hosts. */
+    begin_rule(PC_WEBVIEW_CAPTURE_PLAYSTATION);
+    CHECK(go(L"https://id.sonyentertainmentnetwork.com/signin/", 1, false));
+    CHECK(!go(L"https://sony.com.evil.example/signin", 2, false));
+    CHECK(!go(L"https://accounts.google.com/signin", 3, false));
+
+    /* Epic allows federated IdP redirects, rejects lookalikes. */
+    begin_rule(PC_WEBVIEW_CAPTURE_EPIC);
+    CHECK(go(L"https://accounts.google.com/o/oauth2/v2/auth", 1, false));
+    CHECK(go(L"https://steamcommunity.com/openid/login", 2, false));
+    CHECK(!go(L"https://epicgames.com.evil.example/id/login", 3, false));
+
+    /* Ubisoft allows Ubisoft + federated IdP, rejects lookalikes. */
+    begin_rule(PC_WEBVIEW_CAPTURE_UBISOFT);
+    CHECK(go(L"https://account.ubisoft.com/en-US/login", 1, false));
+    CHECK(go(L"https://id.twitch.tv/oauth2/authorize", 2, false));
+    CHECK(!go(L"https://connect.ubisoft.com.evil.example/ready", 3, false));
+
+    /* Battle.net allows Blizzard + federated IdP, rejects lookalikes. */
+    begin_rule(PC_WEBVIEW_CAPTURE_BATTLENET);
+    CHECK(go(L"https://eu.account.battle.net/login/es/", 1, false));
+    CHECK(go(L"https://www.blizzard.com/login", 2, false));
+    CHECK(!go(L"https://battle.net.evil.example/login", 3, false));
 }
 
 static void test_options(void)
@@ -451,6 +487,7 @@ int main(void)
     test_playstation();
     test_ubisoft();
     test_battlenet();
+    test_nav_host_allowlist();
     test_options();
     pc_free(result.callback_url);
     printf("%s, %d failed\n", failures == 0 ? "PASS" : "FAIL", failures);

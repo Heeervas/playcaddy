@@ -39,6 +39,11 @@ priv layer LoginWeb: PluginWeb {
             assert request.headers[0].1.expose() == "npsso=$NPSSO"
             return 6
         }
+        if request.url == playcaddy.auth.BATTLENET_VERIFY {
+            assert request.method == "GET" && request.accept == "application/json" && request.headers.len() == 1
+            assert request.headers[0].0 == "Cookie" && request.headers[0].1.expose() == COOKIES
+            return 7
+        }
         assert request.accept == "application/json"
         if request.method == "GET" {
             assert request.url == "https://auth.gog.com/token" && request.headers.is_empty()
@@ -82,6 +87,7 @@ priv layer LoginWeb: PluginWeb {
             3 => r#"{"access_token":"gog-ticket","expires_in":3600}"#,
             4 => r#"{"access_token":"epic-ticket","expires_at":"1970-01-01T01:00:00Z"}"#,
             5 => r#"{"access_token":"ps-ticket","expires_in":3600}"#,
+            7 => r#"{"authenticated":true}"#,
             _ => "{}",
         }))
     }
@@ -368,13 +374,21 @@ test "pr21: store sign-in refuses a page without a complete session" {
         assert refused_capture("ubisoft", text)?
     }
     for text in ["", "SESSION", "=value", "SESSION=x;", "SESSION=x; ", "SESSION=x;; b=1", "SESSION=two words", "SESSION=x\r\nHost: evil.example", "SESSION=ñandú",
-        "SESSION=${"x".repeat(8192)}", "https://account.battle.net/overview?a=b", r#"{"a":"b=c"}"#] {
+        "SESSION=${"x".repeat(8192)}", "https://account.battle.net/overview?a=b", r#"{"a":"b=c"}"#,
+        "region=eu", "SESSION=", "region=eu; SESSION=", "locale=es-ES; empty="] {
         assert refused_capture("battlenet", text)?
+    }
+    // Valid-looking Battle.net cookies must still be rejected if the pinned account endpoint rejects them.
+    let .Some(bnet) = playcaddy.auth.store_auth_spec("battlenet") else { fail AppError.Auth }
+    for status in [302u32, 401u32, 403u32] {
+        provide { NoSeal, BuiltIn("battlenet", COOKIES.clone()), PsnAnswers(status, ""), std.sys.Clock.Fixed } {
+            assert (try authorize_store(bnet)).err() == .Some(.Failed)
+        }
     }
 }
 
 test "pr21: Ubisoft store sign-in reads its dates as UTC and lasts a day without one" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, RefusedExchange(0) } {
         for (written, until) in [("", "1970-01-02T00:00:00Z"), (r#","expiration":null"#, "1970-01-02T00:00:00Z"),
             (r#","expiration":"1970-01-01T01:00:00""#, TEST_EXPIRY), (r#","expiration":"1970-01-01T03:00:00+02:00""#, TEST_EXPIRY)] {
             let session = captured_session("ubisoft", std.Redacted.new("{\"ticket\":\"ubi-ticket\"$written}"))?
@@ -394,6 +408,7 @@ test "pr21: PlayStation store sign-in takes a code only from the redirect of Son
     let good = "${playcaddy.auth.PSN_REDIRECT}?code=example"
     let cases: Vec<(u32, str)> = [(200, good.clone()), (301, good.clone()), (403, good.clone()), (302, ""), (302, "https://my.account.sony.com/signin?code=example"),
         (302, "${playcaddy.auth.PSN_REDIRECT}.evil?code=example"), (302, "${playcaddy.auth.PSN_REDIRECT}?cid=1"), (302, "$good&code=other"),
+        (302, "${playcaddy.auth.PSN_REDIRECT}?code=&code=example"), (302, "${playcaddy.auth.PSN_REDIRECT}?code="),
         (302, "$good&error=login_required"), (302, "$good#x"), (302, "${playcaddy.auth.PSN_REDIRECT}?code=a%0Ab%0Ac")]
     provide { std.sys.Clock.Fixed } {
         provide { PsnAnswers(302, good.clone()) } { assert psn_code(reply)?.expose() == "example" }
@@ -429,7 +444,7 @@ test "pr21: Xbox store sign-in accepts Microsoft's language number and nothing e
         for text in ["$callback#access_token=fixture", "$callback?lc=1033#access_token=fixture"] {
             assert parse_fragment("xbox", std.Redacted.new(text.clone()), callback, "")?.token.expose() == "fixture"
         }
-        for text in ["$callback?lc=1033&x=1#access_token=fixture", "$callback?code=1#access_token=fixture", "$callback?lc=1033", "$callback?error=access_denied&lc=1033",
+        for text in ["$callback?lc=1033&x=1#access_token=fixture", "$callback?lc=#access_token=fixture", "$callback?code=1#access_token=fixture", "$callback?lc=1033", "$callback?error=access_denied&lc=1033",
             "$callback#error=access_denied&error_description=x", "${callback}x#access_token=fixture"] {
             assert (try parse_fragment("xbox", std.Redacted.new(text.clone()), callback, "")).is_err()
         }
@@ -445,13 +460,15 @@ priv fn store_request(id: str, url: str, session: str) -> Added fails { AppError
 }
 
 test "pr21: a Battle.net store request carries its cookies, no Authorization, and none comes back" {
-    let .Whole { request, secrets } = store_request("battlenet", "https://account.battle.net/api/games", COOKIES)? else { fail AppError.Auth }
-    assert request.headers.len() == 1 && request.headers[0].0 == "Cookie" && request.headers[0].1.expose() == COOKIES
+    let cookies = "SESSION=fixture-session-value; XSRF-TOKEN=42; region=eu; empty="
+    let .Whole { request, secrets } = store_request("battlenet", "https://account.battle.net/api/games", cookies)? else { fail AppError.Auth }
+    assert request.headers.len() == 1 && request.headers[0].0 == "Cookie" && request.headers[0].1.expose() == cookies
     let forms = secret_forms(secrets)
-    assert std.text.from_utf8_lossy(blanked(std.bytes.of_str("eu fixture-session-value $COOKIES"), forms)) == "eu *** ***"
-    // The sign-in host is not an API host, and an older bearer token is not a Cookie header.
+    assert std.text.from_utf8_lossy(blanked(std.bytes.of_str("eu 42 fixture-session-value $cookies"), forms)) == "eu *** *** ***"
+    // The sign-in host is not an API host, and an older bearer token or non-secret-only cookies are refused.
     assert store_request("battlenet", "https://oauth.battle.net/api", COOKIES)? is .Not(.HostNotAllowed)
     assert store_request("battlenet", "https://account.battle.net/api/games", "bearer-token")? is .Not(.PermissionDenied)
+    assert store_request("battlenet", "https://account.battle.net/api/games", "region=eu; locale=es-ES")? is .Not(.PermissionDenied)
 }
 
 test "pr21: an Ubisoft store request carries the ticket and the application it belongs to" {

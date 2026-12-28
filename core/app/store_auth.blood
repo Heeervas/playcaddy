@@ -107,9 +107,15 @@ priv fn gog_code(reply: std.Redacted<str>) -> std.Redacted<str> fails { StoreSig
 }
 
 /// What the window read is already the session: Ubisoft's login record or Battle.net's cookies.
-priv fn captured_session(provider: str, reply: std.Redacted<str>) -> StoreCredential needs { std.sys.Clock } fails { StoreSignInOutcome } {
-    // The cookies do not say how long the site accepts them. After a month he signs in again.
-    if provider == "battlenet" { return StoreCredential { token: reply.clone(), expires_at: relative_expiry(30 * 86_400)? } }
+priv fn captured_session(provider: str, reply: std.Redacted<str>) -> StoreCredential needs { PluginWeb, std.sys.Clock } fails { StoreSignInOutcome } {
+    // Verify Battle.net cookies against the pinned account endpoint before saving for 30 days.
+    if provider == "battlenet" {
+        if !has_auth_cookie(reply) { fail .Failed }
+        let check = WebRequest { url: playcaddy.auth.BATTLENET_VERIFY.clone(), accept: "application/json", max_bytes: 65_536,
+            headers: [("Cookie", reply.clone())] }
+        let .Answer { status: 200, .. } = store_reply(check)? else { fail .Failed }
+        return StoreCredential { token: reply.clone(), expires_at: relative_expiry(30 * 86_400)? }
+    }
     if provider != "ubisoft" || !valid_exchange(reply) { fail .Failed }
     let json = std.json.Cursor.new(reply.expose().trim_view())
     let token = std.Redacted.new(json.str_or("ticket", "") ?? "")
@@ -145,6 +151,7 @@ priv fn psn_redirect_code(location: std.Redacted<str>) -> std.Redacted<str> fail
     let prefix = "${playcaddy.auth.PSN_REDIRECT}?"
     if text.len() > 8192 || !text.starts_with(prefix) || text.contains("#") { fail .Failed }
     let code = std.Redacted.new("")
+    let saw_code = false
     let start = prefix.len()
     while start < text.len() {
         let end = text.find_from("&", start) ?? text.len()
@@ -152,7 +159,8 @@ priv fn psn_redirect_code(location: std.Redacted<str>) -> std.Redacted<str> fail
         start = end + 1
         if part.starts_with("error") { fail .Failed }
         if !part.starts_with("code=") { continue }
-        if !code.expose().is_empty() { fail .Failed }
+        if saw_code || part.len() == 5 { fail .Failed }
+        saw_code = true
         let decoded = ""
         std.enc.push_percent_decode_form(mut decoded, part[5..]) catch { _ => fail StoreSignInOutcome.Failed }
         code = std.Redacted.new(move decoded)
@@ -213,7 +221,9 @@ priv fn parse_fragment(provider: str, callback: std.Redacted<str>, redirect: str
     // Microsoft can put the number of the page's language before the fragment.
     if provider == "xbox" && text[start..].starts_with("?lc=") {
         start += 4
+        let digits_start = start
         while start < text.len() && std.text.is_ascii_digit(text.byte(start)) { start += 1 }
+        if start == digits_start { fail .Failed }
     }
     if !text[start..].starts_with("#") || text[start + 1..].contains("#") { fail .Failed }
     start += 1
@@ -295,6 +305,11 @@ pub fn allowed_store_request(request: WebRequest) -> bool {
         if !request.query.is_empty() || !request.body.expose().is_empty() || !request.kind.is_empty() || request.headers.len() != 1 { return false }
         let value: view str = request.headers[0].1.expose()
         return request.headers[0].0 == "Cookie" && value.starts_with("npsso=") && is_npsso(value[6..])
+    }
+    if request.method == "GET" && request.url == playcaddy.auth.BATTLENET_VERIFY {
+        if !request.query.is_empty() || !request.body.expose().is_empty() || !request.kind.is_empty() ||
+            request.accept != "application/json" || request.headers.len() != 1 { return false }
+        return request.headers[0].0 == "Cookie" && has_auth_cookie(request.headers[0].1)
     }
     if request.method == "GET" {
         let .Code(endpoint) = playcaddy.auth.store_grant("gog") else { return false }

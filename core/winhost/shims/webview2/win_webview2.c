@@ -902,16 +902,20 @@ typedef struct completed_vtbl {
     UNKNOWN_METHODS(auth_handler);
     HRESULT(STDMETHODCALLTYPE *Invoke)(auth_handler *, HRESULT, void *created);
 } completed_vtbl;
+_Static_assert(offsetof(completed_vtbl, Invoke) == 3 * sizeof(void *),
+               "completed_vtbl.Invoke slot 3");
 
 typedef struct script_vtbl {
     UNKNOWN_METHODS(auth_handler);
     HRESULT(STDMETHODCALLTYPE *Invoke)(auth_handler *, HRESULT, LPCWSTR);
 } script_vtbl;
+_Static_assert(offsetof(script_vtbl, Invoke) == 3 * sizeof(void *), "script_vtbl.Invoke slot 3");
 
 typedef struct event_vtbl {
     UNKNOWN_METHODS(auth_handler);
     HRESULT(STDMETHODCALLTYPE *Invoke)(auth_handler *, void *sender, void *args);
 } event_vtbl;
+_Static_assert(offsetof(event_vtbl, Invoke) == 3 * sizeof(void *), "event_vtbl.Invoke slot 3");
 
 /* Outlives the session if WebView2 keeps a reference; `session` is then NULL. */
 struct auth_handler {
@@ -1164,11 +1168,242 @@ static HRESULT STDMETHODCALLTYPE on_cookies(auth_handler *handler, HRESULT hr, v
     return S_OK;
 }
 
-static bool is_allowed_page(const wchar_t *uri, bool is_frame)
+static bool extract_https_host(const wchar_t *uri, wchar_t *host, size_t cap)
 {
-    return starts_with(uri, L"https://") || wcscmp(uri, L"about:blank") == 0 ||
-           (is_frame && (starts_with(uri, L"about:") || starts_with(uri, L"data:") ||
-                         starts_with(uri, L"blob:")));
+    if (!starts_with(uri, L"https://")) {
+        return false;
+    }
+    const wchar_t *p = uri + 8;
+    size_t len = 0;
+    while (*p != L'\0' && *p != L'/' && *p != L'?' && *p != L'#' && *p != L':') {
+        wchar_t c = *p++;
+        if (c == L'@' || c <= L' ' || c >= 0x7f || len + 1 >= cap) {
+            return false;
+        }
+        if (c >= L'A' && c <= L'Z') {
+            c = (wchar_t)(c - L'A' + L'a');
+        }
+        host[len++] = c;
+    }
+    if (len == 0 || host[0] == L'.' || host[len - 1] == L'.') {
+        return false;
+    }
+    if (*p == L':') {
+        p++;
+        if (*p < L'0' || *p > L'9') {
+            return false;
+        }
+        while (*p >= L'0' && *p <= L'9') {
+            p++;
+        }
+        if (*p != L'\0' && *p != L'/' && *p != L'?' && *p != L'#') {
+            return false;
+        }
+    }
+    host[len] = L'\0';
+    return true;
+}
+
+static bool extract_https_host_ascii(const char *uri, wchar_t *host, size_t cap)
+{
+    if (uri == NULL || strncmp(uri, "https://", 8) != 0) {
+        return false;
+    }
+    const char *p = uri + 8;
+    size_t len = 0;
+    while (*p != '\0' && *p != '/' && *p != '?' && *p != '#' && *p != ':') {
+        unsigned char c = (unsigned char)*p++;
+        if (c == '@' || c <= ' ' || c >= 0x7f || len + 1 >= cap) {
+            return false;
+        }
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c - 'A' + 'a');
+        }
+        host[len++] = (wchar_t)c;
+    }
+    if (len == 0 || host[0] == L'.' || host[len - 1] == L'.') {
+        return false;
+    }
+    host[len] = L'\0';
+    return true;
+}
+
+static bool host_matches_domain(const wchar_t *host, const wchar_t *domain)
+{
+    size_t hlen = wcslen(host);
+    size_t dlen = wcslen(domain);
+    if (hlen == dlen) {
+        return wcscmp(host, domain) == 0;
+    }
+    return hlen > dlen && host[hlen - dlen - 1] == L'.' && wcscmp(host + hlen - dlen, domain) == 0;
+}
+
+static bool host_in_list(const wchar_t *host, const wchar_t *const *domains)
+{
+    for (size_t i = 0; domains[i] != NULL; i++) {
+        if (host_matches_domain(host, domains[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Provider-specific top-level navigation allowlists, including legitimate federated IdPs. */
+static const wchar_t *const NAV_XBOX[] = {
+    L"live.com",          L"microsoftonline.com", L"microsoft.com", L"msauth.net",
+    L"msftauth.net",      L"xbox.com",            L"xboxlive.com",  NULL,
+};
+static const wchar_t *const NAV_EA[] = {
+    L"ea.com",
+    L"origin.com",
+    L"steampowered.com",
+    L"steamcommunity.com",
+    L"live.com",
+    L"microsoftonline.com",
+    L"microsoft.com",
+    L"msauth.net",
+    L"msftauth.net",
+    L"sony.com",
+    L"playstation.com",
+    L"sonyentertainmentnetwork.com",
+    L"accounts.google.com",
+    L"appleid.apple.com",
+    L"facebook.com",
+    NULL,
+};
+static const wchar_t *const NAV_GOG[] = {
+    L"gog.com", L"gog-statics.com", L"facebook.com", L"accounts.google.com", L"appleid.apple.com",
+    NULL,
+};
+static const wchar_t *const NAV_EPIC[] = {
+    L"epicgames.com",
+    L"unrealengine.com",
+    L"live.com",
+    L"microsoftonline.com",
+    L"microsoft.com",
+    L"msauth.net",
+    L"msftauth.net",
+    L"sony.com",
+    L"playstation.com",
+    L"sonyentertainmentnetwork.com",
+    L"nintendo.com",
+    L"nintendo.net",
+    L"steamcommunity.com",
+    L"steampowered.com",
+    L"accounts.google.com",
+    L"appleid.apple.com",
+    L"facebook.com",
+    L"lego.com",
+    L"my.disney.com",
+    L"registerdisney.go.com",
+    NULL,
+};
+static const wchar_t *const NAV_PLAYSTATION[] = {
+    L"playstation.com", L"sony.com", L"sonyentertainmentnetwork.com", L"playstation.net", NULL,
+};
+static const wchar_t *const NAV_UBISOFT[] = {
+    L"ubisoft.com",
+    L"ubi.com",
+    L"live.com",
+    L"microsoftonline.com",
+    L"microsoft.com",
+    L"msauth.net",
+    L"msftauth.net",
+    L"sony.com",
+    L"playstation.com",
+    L"sonyentertainmentnetwork.com",
+    L"facebook.com",
+    L"twitch.tv",
+    NULL,
+};
+static const wchar_t *const NAV_BATTLENET[] = {
+    L"battle.net",
+    L"blizzard.com",
+    L"accounts.google.com",
+    L"facebook.com",
+    L"appleid.apple.com",
+    L"live.com",
+    L"microsoftonline.com",
+    L"microsoft.com",
+    L"msauth.net",
+    L"msftauth.net",
+    L"sony.com",
+    L"playstation.com",
+    L"sonyentertainmentnetwork.com",
+    L"nintendo.com",
+    L"nintendo.net",
+    L"steamcommunity.com",
+    L"steampowered.com",
+    NULL,
+};
+
+static bool is_allowed_nav_host(const auth_session *session, const wchar_t *uri)
+{
+    wchar_t host[256];
+    if (!extract_https_host(uri, host, ARRAYSIZE(host))) {
+        return false;
+    }
+    if (session->options != NULL) {
+        switch (session->options->capture) {
+        case PC_WEBVIEW_CAPTURE_EPIC:
+            return host_in_list(host, NAV_EPIC);
+        case PC_WEBVIEW_CAPTURE_PLAYSTATION:
+            return host_in_list(host, NAV_PLAYSTATION);
+        case PC_WEBVIEW_CAPTURE_UBISOFT:
+            return host_in_list(host, NAV_UBISOFT);
+        case PC_WEBVIEW_CAPTURE_BATTLENET:
+            return host_in_list(host, NAV_BATTLENET);
+        case PC_WEBVIEW_CAPTURE_URL:
+            break;
+        }
+        wchar_t start_host[256];
+        if (extract_https_host_ascii(session->options->start_url, start_host,
+                                     ARRAYSIZE(start_host))) {
+            if (host_matches_domain(start_host, L"live.com")) {
+                return host_in_list(host, NAV_XBOX);
+            }
+            if (host_matches_domain(start_host, L"ea.com")) {
+                return host_in_list(host, NAV_EA);
+            }
+            if (host_matches_domain(start_host, L"gog.com")) {
+                return host_in_list(host, NAV_GOG);
+            }
+            if (host_matches_domain(start_host, L"epicgames.com")) {
+                return host_in_list(host, NAV_EPIC);
+            }
+            if (host_matches_domain(start_host, L"sony.com") ||
+                host_matches_domain(start_host, L"playstation.com")) {
+                return host_in_list(host, NAV_PLAYSTATION);
+            }
+            if (host_matches_domain(start_host, L"ubisoft.com")) {
+                return host_in_list(host, NAV_UBISOFT);
+            }
+            if (host_matches_domain(start_host, L"battle.net")) {
+                return host_in_list(host, NAV_BATTLENET);
+            }
+            if (wcscmp(host, start_host) == 0) {
+                return true;
+            }
+        }
+    }
+    wchar_t cb_host[256];
+    if (session->callback_prefix != NULL &&
+        extract_https_host(session->callback_prefix, cb_host, ARRAYSIZE(cb_host))) {
+        return wcscmp(host, cb_host) == 0;
+    }
+    return false;
+}
+
+static bool is_allowed_page(const auth_session *session, const wchar_t *uri, bool is_frame)
+{
+    if (wcscmp(uri, L"about:blank") == 0) {
+        return true;
+    }
+    if (is_frame) {
+        return starts_with(uri, L"https://") || starts_with(uri, L"about:") ||
+               starts_with(uri, L"data:") || starts_with(uri, L"blob:");
+    }
+    return is_allowed_nav_host(session, uri);
 }
 
 static bool is_sony_account_page(const wchar_t *uri)
@@ -1228,7 +1463,7 @@ static void on_navigation_starting(auth_session *session, wv_navigation_args *ar
     bool is_callback = known && url_is_callback(session->callback_prefix, uri);
     bool is_result = is_callback && !is_frame && session->rule == NULL;
     bool allowed = !sign_in_ended(session) && /* Nothing loads any more after the end. */
-                   known && is_allowed_page(uri, is_frame) && !is_result &&
+                   known && is_allowed_page(session, uri, is_frame) && !is_result &&
                    !(is_callback && is_frame);
     if (allowed && !is_frame && session->rule != NULL) {
         allowed = follow_capture(session, args, uri);
@@ -1327,7 +1562,8 @@ static void on_new_window(auth_session *session, wv_new_window_args *args)
     }
     wchar_t *uri = NULL;
     if (SUCCEEDED(args->vtbl->get_Uri(args, &uri)) && uri != NULL) {
-        if (!url_is_callback(session->callback_prefix, uri) && starts_with(uri, L"https://")) {
+        if (!url_is_callback(session->callback_prefix, uri) &&
+            is_allowed_page(session, uri, false)) {
             session->webview->vtbl->Navigate(session->webview, uri);
         }
     }
