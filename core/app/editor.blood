@@ -99,7 +99,7 @@ priv fn AppRuntime.touch(mut app: AppRuntime) needs { std.sys.Fs } {
     app.revision += 1
     app.projection_dirty = true
     // Not written now? The next pump tries again.
-    let _ = try app.publish()
+    if (try app.publish()).is_err() { app.projection_dirty = true }
 }
 
 pub fn AppRuntime.settings(app: AppRuntime) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
@@ -115,7 +115,10 @@ pub fn AppRuntime.save_settings(mut app: AppRuntime, entries: Vec<(str, str)>) n
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
     playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
-        for entry in entries { playcaddy.db.set_setting(mut tx, entry.0, entry.1)? }
+        for entry in entries {
+            if entry.0 == CONSENTS { update_grants(mut tx, app.plugins_dir, entry.1)? }
+            playcaddy.db.set_setting(mut tx, entry.0, entry.1)?
+        }
     }) catch { _ => fail AppError.Database }
     if entries.find_index({ e => e.0 == "library.hide_secondary_duplicates" }).is_some() { reload_library(mut app) }
 }
@@ -139,9 +142,14 @@ priv fn plugin_allowed(app: AppRuntime, manifest: playcaddy.model.PluginManifest
 }
 
 priv fn switched_on(mut db: playcaddy.db.Database, manifest: playcaddy.model.PluginManifest) -> bool needs { std.sys.Fs } fails { playcaddy.db.DbError } {
-    let enabled = std.json.decode<Vec<str>>(playcaddy.db.get_setting(mut db, "plugins.enabled_plugins")? ?? "[]") ?? []
-    let trusted = std.json.decode<Vec<str>>(playcaddy.db.get_setting(mut db, "plugins.trusted_worker_consents")? ?? "[]") ?? []
-    enabled.contains(manifest.id) && playcaddy.plugins.can_start(manifest, trusted.contains(manifest.id))
+    let enabled = std.json.decode<Vec<str>>(playcaddy.db.get_setting(mut db, ENABLED)? ?? "[]") ?? []
+    if !enabled.contains(manifest.id) { return false }
+    if playcaddy.db.get_setting(mut db, BUNDLED_WORKERS)? is .Some(raw) {
+        let bundled = std.json.decode<Vec<str>>(raw) ?? return false
+        if needs_new_consent(manifest, bundled) { return false }
+    }
+    let trusted = std.json.decode<Vec<str>>(playcaddy.db.get_setting(mut db, CONSENTS)? ?? "[]") ?? []
+    playcaddy.plugins.can_start(manifest, trusted.contains(manifest.id))
 }
 
 /// Opens the game's own folder in Explorer. A folder is never run, and a file is refused.
@@ -201,6 +209,7 @@ priv struct FolderWalk {
     files: Vec<str> = [],
 }
 
+@derive(Copy)
 pub enum Measure {
     Going,
     /// Everything was read, and it is stored.

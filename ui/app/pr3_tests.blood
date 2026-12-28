@@ -1,0 +1,278 @@
+namespace playcaddy.gui
+
+@tag("gui_native")
+test "PR3 the first startup seeds precisely the shipped offline set and survives an empty selection" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "plugin-defaults")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup { chosen: true }, "ui/locales")?
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_setting(mut db, "plugins.defaults_version")? == .Some("1")
+        }
+        let saved = playcaddy.settings.AppSettings.from_settings_entries(app.settings()?)?
+        let workers: Vec<str> = ["xbox-library", "play-state", "ludusavi", "sunshine"]
+        let waiting: Vec<str> = ["steamgriddb", "success-story", "igdb-metadata", "rawg-metadata", "mobygames-metadata", "gg-deals", "nexus-mods", "twitch-links", "screenscraper-metadata", "playstation-library", "ubisoft-library", "battlenet-library"]
+        let all = app.plugins()?
+        assert all.len() == 46 && saved.enabled_plugins.len() == 34 && saved.trusted_worker_consents.len() == 4
+        for m in all {
+            assert saved.enabled_plugins.contains(m.id) == !waiting.contains(m.id)
+            assert saved.trusted_worker_consents.contains(m.id) == workers.contains(m.id)
+            assert (m.runtime == .TrustedWorker) == workers.contains(m.id)
+            assert !playcaddy.app.needs_new_consent(m, workers)
+        }
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_setting(mut db, "plugins.enabled_plugins")? == .Some(std.json.encode(saved.enabled_plugins))
+            assert playcaddy.db.get_setting(mut db, "plugins.trusted_worker_consents")? == .Some(std.json.encode(saved.trusted_worker_consents))
+        }
+        for choice in ["[\"hltb\"]", "[]"] {
+            app.save_settings([("plugins.enabled_plugins", choice.clone()), ("plugins.trusted_worker_consents", "[]")])?
+            app = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup {}, "ui/locales")?
+            assert app.settings()?.contains(("plugins.enabled_plugins", choice.clone()))
+            assert app.settings()?.contains(("plugins.trusted_worker_consents", "[]"))
+        }
+    }
+}
+
+@tag("gui_native")
+test "PR3 capture is read only and only an untouched legacy selection gets defaults" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+        for choice in ["[]", "[\"lootlog\"]", "broken"] {
+            let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "legacy-plugins")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            {
+                let db = playcaddy.db.Database.open_file(std.path.join(temp.path(), "playcaddy.sqlite"))?
+                defer playcaddy.db.Database.close(move db)
+                playcaddy.db.set_setting(mut db, "plugins.enabled_plugins", choice)?
+            }
+            let photo = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup { capture: .Some("shots") }, "ui/locales")?
+            assert !photo.settings()?.any({ e => e.0 == "plugins.defaults_version" })
+            let app = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup {}, "ui/locales")?
+            let rows = app.settings()?
+            assert rows.contains(("plugins.defaults_version", "1"))
+            if choice == "[]" {
+                assert playcaddy.settings.AppSettings.from_settings_entries(rows)?.enabled_plugins.len() == 34
+            } else {
+                assert rows.contains(("plugins.enabled_plugins", choice.clone())) && !rows.any({ e => e.0 == "plugins.trusted_worker_consents" })
+                app.save_settings([("plugins.enabled_plugins", "[]")])?
+                assert app.settings()?.contains(("plugins.enabled_plugins", "[]"))
+            }
+        }
+    }
+}
+
+priv fn badge(live: Live, id: str) -> str fails { NotFound } {
+    for group in live.state.chrome.drawer.settings.plugins {
+        for line in group.lines { if line.id == id { return line.status.clone() } }
+    }
+    fail NotFound {}
+}
+
+test "PR3 a switch is not proof of a connection and unsaved credentials never count" {
+    let live = shell_fixture()?
+    let key = playcaddy.model.PluginSetting { key: "api_key", label: "Clave", kind: .Secret, provider: "steam" }
+    live.drawer.manifests = [
+        plugin_fixture("hltb"), plugin_fixture("gog-library"), plugin_fixture("ubisoft-library"),
+        playcaddy.model.PluginManifest { settings: [key.clone()], ..plugin_fixture("steamgriddb") },
+        playcaddy.model.PluginManifest { settings: [key.clone()], ..plugin_fixture("success-story") },
+        playcaddy.model.PluginManifest { settings: [key.clone()], ..plugin_fixture("steam-library") },
+        playcaddy.model.PluginManifest { runtime: .TrustedWorker, settings: [playcaddy.model.PluginSetting { key: "cli_path", label: "Ruta", kind: .File }], ..plugin_fixture("ludusavi") },
+    ]
+    live.drawer.fields = [playcaddy.app.PluginField { plugin: "steamgriddb", key: "api_key", kind: .Secret, label: "Clave" }]
+    settings_load(mut live, [("plugins.enabled_plugins", r#"["hltb","steam-library","gog-library","ludusavi"]"#), ("plugins.trusted_worker_consents", "[\"ludusavi\"]")])
+    dispatch_click(mut live, .Settings, 1)
+    assert badge(live, "hltb")? == "Activo" && badge(live, "gog-library")? == "Solo local"
+    assert badge(live, "ludusavi")? == "Ruta externa" && badge(live, "ubisoft-library")? == "Falta iniciar sesión"
+    assert badge(live, "steamgriddb")? == "Falta clave API" && badge(live, "steam-library")? == "Solo local"
+    assert [p.0.clone() for p in live.state.chrome.drawer.settings.pending] == ["steam-library", "success-story", "steamgriddb", "ludusavi"]
+    dispatch_click(mut live, .Drawer(.PluginConnect("steamgriddb")), 2)
+    assert live.drawer.kinds.contains(1) && live.drawer.focus == .Some(playcaddy.renderer.plugin_field_id(1, "steamgriddb", "api_key"))
+    dispatch_click(mut live, .Drawer(.Plugin("steamgriddb")), 2)
+    dispatch_click(mut live, .Drawer(.FieldText("steamgriddb", "api_key", "test")), 3)
+    dispatch_click(mut live, .Drawer(.PluginConnect("steamgriddb")), 3)
+    assert live.drawer.opened == .Some("steamgriddb") && live.drawer.typed.contains("steamgriddb/api_key")
+    assert badge(live, "steamgriddb")? == "Falta clave API"
+    dispatch_click(mut live, .Drawer(.Plugin("steamgriddb")), 4)
+    let entries = live.settings.saved().to_settings_entries()
+    settings_load(mut live, entries)
+    settings_view(mut live)
+    assert badge(live, "steamgriddb")? == "Desactivado"
+}
+
+test "PR3 a replacement worker needs confirmation and keeps unrelated grants intact" {
+    let live = shell_fixture()?
+    let workers = r#"["xbox-library","ludusavi"]"#
+    settings_load(mut live, [("plugins.enabled_plugins", workers.clone()), ("plugins.trusted_worker_consents", workers.clone()), (playcaddy.app.BUNDLED_WORKERS.clone(), workers)])
+    live.drawer.manifests = [playcaddy.model.PluginManifest { runtime: .TrustedWorker, entry: "other.exe", ..plugin_fixture("ludusavi") }]
+    settings_plugins(mut live)
+    dispatch_click(mut live, .Settings, 1)
+    assert badge(live, "ludusavi")? == "Desactivado"
+    dispatch_click(mut live, .Drawer(.Plugin("ludusavi")), 2)
+    assert live.settings.saved().enabled_plugins == ["xbox-library"] && live.drawer.sending.is_empty()
+    dispatch_click(mut live, .Drawer(.Trust("ludusavi", true)), 3)
+    assert live.settings.saved().trusted_worker_consents == ["xbox-library", "ludusavi"]
+    assert live.settings.saved().enabled_plugins == ["xbox-library", "ludusavi"]
+}
+
+/// Test-only sealing: a fixed token stands for a synthetic key. Nothing reaches Windows or a provider.
+priv layer FixtureKeys: playcaddy.app.PluginKeys {
+    fn seal(_binding: str, secret: std.Redacted<str>) -> Option<Vec<u8>> {
+        if secret.expose() == "sample" { .Some([42]) } else { .None }
+    }
+    fn open(_binding: str, sealed: Vec<u8>) -> Option<std.Redacted<str>> {
+        if sealed == [42] { .Some(std.Redacted.new("sample")) } else { .None }
+    }
+}
+
+@tag("gui_native")
+test "PR3 the last required field activates only its provider and confirms the settings write" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames, NoLinks, FixtureKeys } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "provider")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup {}, "ui/locales")?
+        let live = shell_fixture()?
+        settings_load(mut live, app.settings()?)
+        drawer_update(mut live, drawer_work(mut app, .Start)?)
+        dispatch_click(mut live, .Settings, 1)
+        dispatch_click(mut live, .Drawer(.PluginMore("success-story")), 2)
+        live.pending.clear()
+        for (key, value) in [("api_key", "bad"), ("api_key", "sample"), ("steam_id", "76561198000000000")] {
+            dispatch_click(mut live, .Drawer(.FieldText("success-story", key.clone(), value.clone())), 3)
+            dispatch_click(mut live, .Drawer(.FieldSave("success-story", key.clone())), 4)
+            serve(mut live, mut app)?
+            assert live.settings.saved().enabled_plugins.contains("success-story") == (key == "steam_id")
+        }
+        assert !live.state.chrome.drawer.note.text.contains("activado")
+        serve(mut live, mut app)?
+        settings_view(mut live)
+        assert live.state.chrome.drawer.note.text == "Clave guardada y plugin activado"
+        assert badge(live, "success-story")? == "Activo" && badge(live, "steam-library")? == "Solo local"
+        let saved = playcaddy.settings.AppSettings.from_settings_entries(app.settings()?)?
+        assert saved.enabled_plugins.len() == 35 && saved.enabled_plugins.contains("success-story")
+        assert !live.drawer.fields.any({ f => f.kind == .Secret && !f.value.is_empty() })
+    }
+}
+
+@tag("gui_native")
+test "PR3 local stores wait ten seconds and a game, then skip stores already scanned today" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "local-stores")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup {}, "ui/locales")?
+        let stores: Vec<str> = ["steam-library", "epic-library", "ea-library", "gog-library", "xbox-library"]
+        // Use the shipped declarations with stand-in entries. This test queues work but never launches it.
+        for m in app.plugins()? {
+            if !stores.contains(m.id) { continue }
+            let folder = std.path.join(temp.path(), m.id)
+            let program = std.path.join(folder, m.entry)
+            std.sys.Fs.make_dir_all(std.path.parent(program)?)?
+            std.sys.write_text(program, "")?
+            std.sys.write_text(std.path.join(folder, "plugin.toml"), std.sys.Fs.read_text("plugins/${m.id}/plugin.toml")?)?
+        }
+        app.plugins_dir = temp.path().clone()
+        let now = std.time.wall_ns() / 1_000_000_000
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let _ = playcaddy.db.set_plugin_kv(mut db, "gog-library/app", "synced", "$now")?
+        }
+        app.daily_sync()?
+        std.sys.Clock.sleep(std.time.Duration { ns: 9_999_999_999 })
+        app.daily_sync()?
+        assert app.waiting == 0
+        app.tracker.active_game_id = .Some(1)
+        std.sys.Clock.sleep(std.time.Duration { ns: 1 })
+        app.daily_sync()?
+        assert app.waiting == 0
+        app.tracker.active_game_id = .None
+        app.daily_sync()?
+        assert app.waiting == 4 && app.drawer.under_way("steam-library").is_some() && app.drawer.under_way("xbox-library").is_some()
+        assert app.drawer.under_way("gog-library").is_none()
+        std.sys.Clock.sleep(std.time.Duration { ns: 86_400_000_000_000 })
+        app.daily_sync()?
+        assert app.waiting == 5 && app.drawer.under_way("gog-library").is_some()
+    }
+}
+
+@tag("gui_native")
+test "PR3 a connection shortcut opens a closed group and puts the first missing field in sight" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames, NoLinks, NoKeys } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "shortcuts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup {}, "ui/locales")?
+        for width in [860.0f32, 1280.0, 1920.0, 2560.0, 3440.0] {
+            let live = shell_fixture()?
+            settings_load(mut live, app.settings()?)
+            drawer_update(mut live, drawer_work(mut app, .Start)?)
+            let sh = ui.Window.headless(.Dark)
+            defer sh.close()
+            let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, width, 720.0)
+            resize_live(mut live, playcaddy.theme_engine.Viewport { width, height: 720.0 })
+            dispatch_click(mut live, .Settings, 1)
+            settle(mut live, mut scene, mut sh, 40)
+            let scroll = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)
+            let .Some(page) = scene.rect_of(scroll) else { fail NotFound {} }
+            scene.input_with(mut live, .Wheel { x: page.x + 60.0, y: page.y + 40.0, dy: 5000.0, precise: true }, draw_live, live_message)
+            settle(mut live, mut scene, mut sh, 20)
+            let shortcuts = scroll.child("page").child("group-plugins").child("pending")
+            let .Some(button) = scene.rect_of(shortcuts.child("row-0").child("success-story")) else { fail NotFound {} }
+            scene.input_with(mut live, .Down { x: button.x + 6.0, y: button.y + 8.0 }, draw_live, live_message)
+            scene.input_with(mut live, .Up { x: button.x + 6.0, y: button.y + 8.0 }, draw_live, live_message)
+            settle(mut live, mut scene, mut sh, 20)
+            assert live.drawer.opened == .Some("success-story")
+            let field = playcaddy.renderer.plugin_field_id(2, "success-story", "api_key")
+            assert scene.focused() == field
+            let .Some(rect) = scene.rect_of(field) else { fail NotFound {} }
+            assert rect.y >= page.y && rect.y + rect.h <= page.y + page.h
+        }
+    }
+}
+
+test "PR3 a delayed key save cannot undo a later switch off" {
+    let live = shell_fixture()?
+    let id = "steamgriddb"
+    let key = playcaddy.model.PluginSetting { key: "api_key", label: "Clave", kind: .Secret, provider: id.clone() }
+    let field = playcaddy.app.PluginField { plugin: id.clone(), key: key.key.clone(), kind: key.kind, label: key.label.clone() }
+    live.drawer.manifests = [playcaddy.model.PluginManifest { settings: [key], ..plugin_fixture(id) }]
+    live.drawer.fields = [field.clone()]
+    settings_load(mut live, [("plugins.enabled_plugins", "[\"steamgriddb\"]")])
+    dispatch_click(mut live, .Settings, 1)
+    dispatch_click(mut live, .Drawer(.FieldText(id.clone(), "api_key", "sample")), 2)
+    dispatch_click(mut live, .Drawer(.FieldSave(id.clone(), "api_key")), 3)
+    dispatch_click(mut live, .Drawer(.Plugin(id.clone())), 4)
+    field.stored = true
+    drawer_update(mut live, .Field { plugin: id.clone(), key: "api_key", typed: std.Redacted.new("sample"), result: .Some(.Stored), fields: [field] })
+    assert !live.settings.saved().enabled_plugins.contains(id)
+    assert live.drawer.sending.len() == 1
+}
+
+test "PR3 a provider needs all saved fields and a rejected activation restores the switch" {
+    let live = shell_fixture()?
+    let id = "success-story"
+    let specs: Vec<playcaddy.model.PluginSetting> = [playcaddy.model.PluginSetting { key: "api_key", label: "Clave", kind: .Secret, provider: "steam" },
+        playcaddy.model.PluginSetting { key: "steam_id", label: "Número", kind: .Text, provider: "steam" }]
+    live.drawer.manifests = [playcaddy.model.PluginManifest { settings: specs.clone(), ..plugin_fixture(id) }]
+    live.drawer.fields = [playcaddy.app.PluginField { plugin: id.clone(), key: s.key.clone(), kind: s.kind, label: s.label.clone() } for s in specs]
+    // A package temporarily missing from discovery must survive another plugin's activation.
+    settings_load(mut live, [("plugins.enabled_plugins", "[\"hltb\"]")])
+    dispatch_click(mut live, .Settings, 1)
+    for i in 0..specs.len() {
+        let key = specs[i].key.clone()
+        let value = if i == 0 { "sample" } else { "76561198000000000" }
+        dispatch_click(mut live, .Drawer(.FieldText(id.clone(), key.clone(), value.clone())), 2)
+        dispatch_click(mut live, .Drawer(.FieldSave(id.clone(), key.clone())), 3)
+        let fields = live.drawer.fields.clone()
+        fields[i].stored = true
+        drawer_update(mut live, .Field { plugin: id.clone(), key, typed: std.Redacted.new(value), result: .Some(.Stored), fields })
+        assert live.settings.saved().enabled_plugins.contains(id) == (i == 1)
+        assert live.settings.saved().enabled_plugins.contains("hltb")
+    }
+    assert live.drawer.sending.len() == 1
+    drawer_update(mut live, .SettingsDone(false))
+    settings_view(mut live)
+    assert badge(live, id)? == "Desactivado" && live.state.chrome.drawer.note.bad
+    assert live.drawer.fields.all({ f => f.stored }) && live.state.chrome.drawer.settings.pending.is_empty()
+}

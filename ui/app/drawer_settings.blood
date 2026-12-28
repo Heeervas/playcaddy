@@ -20,6 +20,10 @@ priv fn settings_load(mut live: Live, entries: Vec<(str, str)>) {
             saves = std.json.decode<Vec<u64>>(entry.1) ?? []
             continue
         }
+        if entry.0 == playcaddy.app.BUNDLED_WORKERS {
+            live.drawer.bundled_workers = std.json.decode<Vec<str>>(entry.1) ?? []
+            continue
+        }
         if entry.0 == START_VIEW { live.drawer.start_view = std.num.min(2u64, std.json.decode<u64>(entry.1) ?? 1) }
         if entry.0 == LINKS { live.drawer.links = entry.1 == "true" }
         if entry.0 == BACKDROP {
@@ -27,7 +31,7 @@ priv fn settings_load(mut live: Live, entries: Vec<(str, str)>) {
             live.hub.backdrop = if id > 0 { .Some(id) } else { .None }
         }
         good.push(entry.clone())
-        if (try playcaddy.settings.AppSettings.from_settings_entries(good)).is_err() { let _ = try good.pop() }
+        if (try playcaddy.settings.AppSettings.from_settings_entries(good)).is_err() { good.truncate(good.len() - 1) }
     }
     restore_drafts(mut live, drafts, saves)
     live.drawer.together = []
@@ -35,6 +39,18 @@ priv fn settings_load(mut live: Live, entries: Vec<(str, str)>) {
     let saved = playcaddy.settings.AppSettings.from_settings_entries(good) ?? playcaddy.settings.AppSettings.default()
     live.settings = playcaddy.settings.SettingsState.new(saved, live.drawer.manifests, .None)
     settings_effects(mut live)
+}
+
+/// Only now are the manifests available. Do not read plugin files on the startup thread.
+priv fn settings_plugins(mut live: Live) {
+    let saved = live.settings.saved().to_owned()
+    for m in live.drawer.manifests {
+        if playcaddy.app.needs_new_consent(m, live.drawer.bundled_workers) {
+            saved.enabled_plugins.retain { id => id != m.id }
+            saved.trusted_worker_consents.retain { id => id != m.id }
+        }
+    }
+    live.settings = playcaddy.settings.SettingsState.new(saved, live.drawer.manifests, .None)
 }
 
 /// Makes what is saved true on screen.
@@ -102,6 +118,20 @@ priv fn work_line(live: Live, plugin: str) -> str {
     "En marcha$what$done"
 }
 
+/// Use the manifest, not the contents of the edit boxes. A partial read is never proof of a connection.
+priv fn missing_field(m: playcaddy.model.PluginManifest, fields: Vec<playcaddy.app.PluginField>) -> Option<str> {
+    for spec in m.settings {
+        if playcaddy.settings.connection_field(spec) && !fields.any({ f => f.plugin == m.id && f.key == spec.key && f.kind == spec.kind && f.stored }) {
+            return .Some(spec.key.clone())
+        }
+    }
+    .None
+}
+
+priv fn connection_order(id: str) -> u64 {
+    match id { "steam-library" => 0, "success-story" => 1, "steamgriddb" => 2, _ => 3 }
+}
+
 priv fn settings_view(mut live: Live) {
     let page = live.state.chrome.drawer.settings
     let query = page.query.clone()
@@ -119,15 +149,23 @@ priv fn settings_view(mut live: Live) {
         kinds.push(playcaddy.renderer.PluginGroup { kind: i, title: playcaddy.settings.PLUGIN_KINDS[i].clone(), open: !query.is_empty() || live.drawer.kinds.contains(i), lines: [] })
     }
     let enabled: u64 = 0
+    let pending: Vec<(str, str)> = []
     for row in live.settings.view().plugins.rows {
         if row.enabled { enabled += 1 }
         let .Some(at) = live.drawer.manifests.find_index({ m => m.id == row.id }) else { continue }
         let empty = live.drawer.empty.contains(row.id)
         let about = "${playcaddy.settings.plugin_about(row.id)}${if empty { " Necesita un programa que no está instalado." } else { "" }}"
         let kind = playcaddy.settings.plugin_kind(row.id)
-        if !playcaddy.settings.found(query, "plugins ${kinds[kind].title} ${row.name} ${row.id} $about") { continue }
+        let missing = missing_field(live.drawer.manifests[at], live.drawer.fields).is_some()
+        let disabled = live.settings.saved().disabled_plugins.contains(row.id)
+        let status = playcaddy.settings.plugin_status(row, live.settings.saved(), playcaddy.settings.PluginReadiness { missing, no_program: empty })
+        let short = playcaddy.settings.connection_name(row.id, row.name)
+        if !playcaddy.settings.found(query, "plugins ${kinds[kind].title} ${row.name} $short ${row.id} $about $status") { continue }
+        if query.is_empty() && missing && !disabled && (row.enabled || playcaddy.settings.key_provider(row.id)) {
+            pending.push((row.id.clone(), short))
+        }
         if row.enabled { kinds[kind].enabled += 1 }
-        kinds[kind].lines.push(playcaddy.renderer.PluginLine { id: row.id.clone(), name: row.name.clone(), about, on: row.enabled, asking: row.pending_consent_confirmation,
+        kinds[kind].lines.push(playcaddy.renderer.PluginLine { id: row.id.clone(), name: row.name.clone(), about, status, on: row.enabled, asking: row.pending_consent_confirmation,
             open: live.drawer.opened == .Some(row.id.clone()), grants: playcaddy.settings.permission_sentence(live.drawer.manifests[at]), fields: field_lines(live, row.id),
             syncs: row.enabled && !empty && live.drawer.manifests[at].activation_events.contains("library.sync_requested"), files: row.enabled && playcaddy.app.has_own_folder(live.drawer.manifests[at]),
             work: if row.enabled && live.drawer.opened == .Some(row.id.clone()) { work_line(live, row.id) } else { "" },
@@ -135,14 +173,16 @@ priv fn settings_view(mut live: Live) {
     }
     let plugins: Vec<playcaddy.renderer.PluginGroup> = []
     for group in kinds { if !group.lines.is_empty() { plugins.push(group.clone()) } }
-    live.state.chrome.drawer.settings = playcaddy.renderer.SettingsPage { query, groups, plugins, enabled, loaded: live.drawer.ready, plugins_lost: live.drawer.plugins_lost,
+    pending.sort_by { a, b => connection_order(a.0).cmp(connection_order(b.0)) }
+    live.state.chrome.drawer.settings = playcaddy.renderer.SettingsPage { query, groups, plugins, enabled, pending, loaded: live.drawer.ready, plugins_lost: live.drawer.plugins_lost,
         plain: if live.drawer.together.is_empty() { plain_plugins(live).len() } else { 0 }, together: !live.drawer.together.is_empty() }
 }
 
 /// The plugins that are off and can work as soon as they are on: no key, no program outside PlayCaddy, nothing still to be made.
 priv fn plain_plugins(live: Live) -> Vec<str> {
     [r.id.clone() for r in live.settings.view().plugins.rows
-        if !r.enabled && r.runtime == .Lua && !playcaddy.settings.cannot_yet(r.id) && !live.drawer.fields.any({ f => f.plugin == r.id && f.kind != .Text && !f.stored })]
+        if !r.enabled && r.runtime == .Lua && !playcaddy.settings.cannot_yet(r.id) && !live.drawer.empty.contains(r.id)
+            && !live.drawer.fields.any({ f => f.plugin == r.id && !f.stored && (f.kind != .Text || playcaddy.settings.key_provider(r.id)) })]
 }
 
 priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
@@ -161,9 +201,14 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
                 for line in entry.lines { let _ = setting_back(mut live, mut next, base, line.key) }
             }
         },
-        .PluginMore(id) => {
-            live.drawer.opened = if live.drawer.opened == .Some(id.clone()) { .None } else { .Some(id.clone()) }
-            forget_secrets(mut live)
+        .PluginMore(id) | .PluginConnect(id) => {
+            let same = live.drawer.opened == .Some(id.clone())
+            if !same || msg is .PluginMore(_) { forget_secrets(mut live) }
+            if same && msg is .PluginMore(_) { live.drawer.opened = .None }
+            else {
+                live.drawer.opened = .Some(id.clone())
+                open_connection(mut live, id)
+            }
             return
         },
         .FieldText(plugin, key, text) => {
@@ -186,7 +231,7 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
             let back = !live.drawer.together.is_empty()
             let ids = if back { std.mem.take(mut live.drawer.together) } else { plain_plugins(live) }
             if ids.is_empty() { return }
-            for id in ids { let _ = live.settings.toggle_plugin(id) }
+            for id in ids { toggle_plugin(mut live, id) }
             if !back { live.drawer.together = ids.clone() }
             settings_save(mut live, before)
             looks_show(mut live)
@@ -195,7 +240,7 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
         .Plugin(id) => {
             live.drawer.together = []
             let before = live.settings.saved().to_settings_entries()
-            let _ = live.settings.toggle_plugin(id)
+            toggle_plugin(mut live, id)
             settings_save(mut live, before)
             card_asks(mut live, id)
             looks_show(mut live)
@@ -223,6 +268,30 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
     settings_effects(mut live)
 }
 
+priv fn toggle_plugin(mut live: Live, id: str) {
+    for waiting in mut live.drawer.enable_after_save {
+        if waiting == id { waiting = "" }
+    }
+    let _ = live.settings.toggle_plugin(id)
+}
+
+/// Only a deliberate press on the card or its shortcut moves the caret, never a service answer.
+priv fn open_connection(mut live: Live, id: str) {
+    let .Some(at) = live.drawer.manifests.find_index({ m => m.id == id }) else { return }
+    let .Some(key) = missing_field(live.drawer.manifests[at], live.drawer.fields) else { return }
+    let kind = playcaddy.settings.plugin_kind(id)
+    if !live.drawer.kinds.contains(kind) { live.drawer.kinds.push(kind) }
+    want_focus(mut live, playcaddy.renderer.plugin_field_id(kind, id, key))
+}
+
+priv fn reveal_field(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>, id: ui.Id) {
+    let .Some(page) = scene.rect_of(playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)) else { return }
+    let .Some(at) = scene.rect_of(id) else { return }
+    if at.y < page.y + 48.0 || at.y + at.h > page.y + page.h - 80.0 {
+        scene.input_with(mut live, .Wheel { x: page.x + page.w * 0.5, y: page.y + 4.0, dy: at.y - page.y - 150.0, precise: true }, draw_live, live_message)
+    }
+}
+
 /// What a plugin needs from him is asked where he turned it on.
 priv fn card_asks(mut live: Live, id: str) {
     if !live.settings.saved().enabled_plugins.contains(id) || live.drawer.opened == .Some(id.clone()) || !field_lines(live, id).any({ f => !f.stored }) { return }
@@ -243,7 +312,8 @@ priv fn field_lines(live: Live, plugin: str) -> Vec<playcaddy.renderer.PluginFie
             .Folder => "Pega aquí la ruta de la carpeta",
         }
         let changed = value != f.value
-        out.push(playcaddy.renderer.PluginFieldLine { key: f.key.clone(), label: f.label.clone(), hint, value, stored: f.stored, changed, problem: live.drawer.problems.lookup(name) ?? "" })
+        let save = match f.kind { .Secret => "Guardar clave", .File | .Folder => "Guardar ruta", .Text => "Guardar" }
+        out.push(playcaddy.renderer.PluginFieldLine { key: f.key.clone(), save, label: f.label.clone(), hint, value, stored: f.stored, changed, problem: live.drawer.problems.lookup(name) ?? "" })
     }
     out
 }
@@ -258,12 +328,41 @@ priv fn forget_secrets(mut live: Live) {
 }
 
 priv fn field_send(mut live: Live, plugin: str, key: str, text: str) {
+    if key == "steam_id" && !text.is_empty() && plugin is "success-story" | "steam-library" {
+        let number = text.trim()
+        let digits = true
+        for c in number.chars() { if c < '0' || c > '9' { digits = false } }
+        if number.len() != 17 || !digits {
+            live.drawer.problems.insert("$plugin/$key", "Escribe las 17 cifras de tu número de Steam.")
+            return
+        }
+    }
     let secret = live.drawer.fields.any({ f => f.plugin == plugin && f.key == key && f.kind == .Secret })
-    if !live.offscreen { drawer_ask(mut live, .Field { plugin: plugin.clone(), key: key.clone(), typed: std.Redacted.new(text.clone()), secret }) }
+    if live.offscreen { return }
+    live.drawer.enable_after_save.push(plugin.clone())
+    drawer_ask(mut live, .Field { plugin: plugin.clone(), key: key.clone(), typed: std.Redacted.new(text.clone()), secret })
+}
+
+priv fn activate_provider(mut live: Live, plugin: str, fields: Vec<playcaddy.app.PluginField>) -> bool {
+    if live.offscreen || !playcaddy.settings.key_provider(plugin) || live.settings.saved().enabled_plugins.contains(plugin) { return false }
+    let .Some(at) = live.drawer.manifests.find_index({ m => m.id == plugin }) else { return false }
+    let m = live.drawer.manifests[at]
+    if m.runtime != .Lua || !m.settings.any({ f => f.kind == .Secret }) || missing_field(m, fields).is_some() { return false }
+    let before = live.settings.saved().to_settings_entries()
+    if live.settings.toggle_plugin(plugin) != .Enabled { return false }
+    let .Ok(entries) = (try live.settings.apply()) else {
+        live.settings.revert()
+        return false
+    }
+    live.drawer.together = []
+    settings_send(mut live, entries, before, plugin)
+    looks_show(mut live)
+    true
 }
 
 /// Stored, the box shows what is stored. Otherwise what he typed stays, with the reason below.
 priv fn field_answer(mut live: Live, name: str, typed: std.Redacted<str>, result: Option<playcaddy.app.FieldResult>, fields: Vec<playcaddy.app.PluginField>) {
+    let activate = live.drawer.enable_after_save.remove(0) ?? ""
     let problem = match result {
         .Some(.Stored) => {
             if !fields.is_empty() { live.drawer.fields = fields.clone() }
@@ -271,8 +370,11 @@ priv fn field_answer(mut live: Live, name: str, typed: std.Redacted<str>, result
             if live.drawer.typed.lookup(name) == .Some(typed.expose().to_owned()) || typed.expose().is_empty() { let _ = live.drawer.typed.remove(name) }
             let _ = live.drawer.problems.remove(name)
             // What the plugin said without it is no longer true.
-            looks_old(mut live, [], [(name.split("/")[0].clone(), 0)])
-            return drawer_note(mut live, if typed.expose().trim().is_empty() { "Quitado." } else { "Guardado." }, false)
+            let plugin = name.split("/")[0].clone()
+            looks_old(mut live, [], [(plugin.clone(), 0)])
+            if typed.expose().trim().is_empty() { return drawer_note(mut live, "Quitado.", false) }
+            if activate == plugin && activate_provider(mut live, plugin, fields) { return drawer_note(mut live, "Clave guardada. Activando el plugin…", false) }
+            return drawer_note(mut live, "Guardado.", false)
         },
         .Some(.TooShort) => "Tiene que tener al menos 4 caracteres.",
         .Some(.Unusable) => "Tiene signos que no puede llevar, o es demasiado largo.",
@@ -337,21 +439,27 @@ priv fn setting_back(mut live: Live, mut s: playcaddy.settings.AppSettings, base
 /// Applied at once; the library follows.
 priv fn settings_save(mut live: Live, before: Vec<(str, str)>) { settings_send(mut live, live.settings.apply() ?? [], before) }
 
-priv fn settings_send(mut live: Live, entries: Vec<(str, str)>, before: Vec<(str, str)>) {
+priv struct SettingsWrite { entries: Vec<(str, str)>, activating: str }
+
+priv fn settings_send(mut live: Live, entries: Vec<(str, str)>, before: Vec<(str, str)>, activating: str = "") {
     if entries.is_empty() || live.offscreen { return }
     for entry in entries {
         if live.drawer.kept.lookup(entry.0).is_some() { continue }
         for old in before { if old.0 == entry.0 { live.drawer.kept.insert(old.0.clone(), old.1.clone()) } }
     }
-    live.drawer.sending.push(entries.clone())
+    live.drawer.sending.push(SettingsWrite { entries: entries.clone(), activating: activating.clone() })
     drawer_ask(mut live, .Settings(entries.clone()))
 }
 
 /// Answers come in the order of the questions. A refused one goes back to what is stored, except where
 /// a later change is still on its way.
 priv fn settings_answer(mut live: Live, ok: bool) {
-    let entries = live.drawer.sending.remove(0) ?? { return }
+    let write = live.drawer.sending.remove(0) ?? { return }
+    let entries = write.entries
     if ok {
+        if !write.activating.is_empty() && live.settings.saved().enabled_plugins.contains(write.activating) {
+            drawer_note(mut live, "Clave guardada y plugin activado", false)
+        }
         for entry in entries { live.drawer.kept.insert(entry.0.clone(), entry.1.clone()) }
     } else {
         let shown = live.settings.saved().to_settings_entries()
@@ -359,12 +467,12 @@ priv fn settings_answer(mut live: Live, ok: bool) {
         shown.push((BACKDROP.clone(), "${live.hub.backdrop ?? 0}"))
         shown.push((LINKS.clone(), "${live.drawer.links}"))
         for entry in entries {
-            if live.drawer.sending.find_index({ s => s.find_index({ e => e.0 == entry.0 }).is_some() }).is_some() { continue }
+            if live.drawer.sending.find_index({ s => s.entries.find_index({ e => e.0 == entry.0 }).is_some() }).is_some() { continue }
             for line in mut shown { if line.0 == entry.0 { line.1 = live.drawer.kept.lookup(entry.0) ?? line.1.clone() } }
         }
         settings_load(mut live, shown)
         looks_show(mut live)
-        drawer_note(mut live, "No se pudo guardar el ajuste. Sigue como estaba.", true)
+        drawer_note(mut live, if write.activating.is_empty() { "No se pudo guardar el ajuste. Sigue como estaba." } else { "Clave guardada. No se pudo activar el plugin. Vuelve a intentarlo." }, true)
     }
     if live.drawer.sending.is_empty() { live.drawer.kept.clear() }
 }
