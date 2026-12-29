@@ -35,6 +35,58 @@ public sealed class ImportTests : IDisposable
     }
 
     [Fact]
+    public void Import_seeds_v2_exclusions_and_preserves_a_v1_backup_outside_staging()
+    {
+        playnite.Upsert("importexclusions", "ImportExclusionItem", new BsonDocument
+        {
+            ["_id"] = Guid.NewGuid(), ["LibraryId"] = SyntheticPlaynite.SteamPlugin,
+            ["GameId"] = "Excluded", ["GameName"] = "Skipped",
+        });
+        playnite.Import();
+        Assert.Equal(2L, playnite.Query("PRAGMA user_version"));
+        const string imported = "SELECT game_name FROM import_exclusions "
+            + "WHERE plugin_id = 'steam-library' AND store_game_id = 'excluded'";
+        Assert.Equal("Skipped", playnite.Query(imported));
+
+        using (SqliteConnection connection = PlayCaddyWriter.Open(playnite.DatabasePath))
+        using (SqliteCommand downgrade = connection.CreateCommand())
+        {
+            downgrade.CommandText = """
+                DROP TABLE import_exclusions;
+                DROP TABLE volume_mounts;
+                ALTER TABLE games DROP COLUMN volume_guid;
+                ALTER TABLE sessions DROP COLUMN sync_id;
+                ALTER TABLE sessions DROP COLUMN updated_at;
+                ALTER TABLE sessions DROP COLUMN deleted_at;
+                INSERT INTO settings VALUES ('library/removed/epic-library/pack/a', 'true');
+                PRAGMA user_version = 1;
+                """;
+            downgrade.ExecuteNonQuery();
+        }
+        playnite.Import();
+        Assert.Equal(2L, playnite.Query("PRAGMA user_version"));
+        Assert.Equal("Skipped", playnite.Query(imported));
+        Assert.Equal(1L, playnite.Query("SELECT count(*) FROM import_exclusions "
+            + "WHERE plugin_id = 'epic-library' AND store_game_id = 'pack/a'"));
+        Assert.Equal(3L, playnite.Query("SELECT count(*) FROM sessions "
+            + "WHERE sync_id IS NULL AND updated_at IS NULL AND deleted_at IS NULL"));
+        Assert.Equal(2L, playnite.Query("SELECT count(*) FROM games WHERE volume_guid IS NULL"));
+        Assert.Equal(0L, playnite.Query("SELECT count(*) FROM volume_mounts"));
+
+        using var backup = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(playnite.Destination, "playcaddy.v1.bak.sqlite"),
+            Mode = SqliteOpenMode.ReadOnly, Pooling = false,
+        }.ToString());
+        backup.Open();
+        using SqliteCommand check = backup.CreateCommand();
+        check.CommandText = "PRAGMA user_version";
+        Assert.Equal(1L, check.ExecuteScalar());
+        check.CommandText = "SELECT count(*) FROM game_fts WHERE game_fts MATCH 'Portal'";
+        Assert.Equal(1L, check.ExecuteScalar());
+    }
+
+    [Fact]
     public void Import_maps_game_fields_and_relations()
     {
         playnite.Import();

@@ -35,9 +35,9 @@ internal sealed partial class Library(SqliteConnection connection, SqliteTransac
             db.Open();
             using var command = db.CreateCommand();
             command.CommandText = "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA user_version;";
-            if (command.ExecuteScalar() is not 1L)
+            if (command.ExecuteScalar() is not (1L or 2L))
             {
-                throw new ToolException("Expected PlayCaddy schema v1. Open a compatible library with --data-dir.");
+                throw new ToolException("Expected PlayCaddy schema v1 or v2. Open a compatible library with --data-dir.");
             }
             return db;
         }

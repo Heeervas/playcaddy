@@ -91,13 +91,41 @@ pub fn open_raw_ready(path: str, read_only: bool = false) -> bsqlite.Database ne
     retry_open("open_ready", { => try bsqlite.Database.open_rw_trusted(path) })?
 }
 
-/// Opens (or creates) a file-backed `bsqlite` database at `path` and ensures schema v1 is initialized.
-pub fn Database.open_file(path: str) -> Database needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+priv fn open_checked(path: str) -> Database needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     if path.trim().is_empty() {
         fail .InvalidArgument { detail: "database path must not be empty" }
     }
     let raw = retry_open("open_file", { => try bsqlite.Database.open_rw(path) })?
-    let db = Database { inner: move raw }
+    Database { inner: move raw }
+}
+
+priv fn migration_backup(mut db: Database, path: str) -> Option<str> needs { std.sys.Fs } fails { DbError } {
+    if check_schema_version(db.schema_version()?)? != .UpgradeV1 { return .None }
+    let backup = std.path.join(std.path.parent(path) ?? "", "playcaddy.v1.bak.sqlite")
+    if std.path.normalize(path).ascii_lower_str() == std.path.normalize(backup).ascii_lower_str() {
+        fail .InvalidArgument("open the migration backup read-only")
+    }
+    let existing = std.sys.Fs.lstat(backup) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Some(backup),
+        _ => fail .Sql("check migration backup"),
+    }
+    if existing.kind != .File || existing.len == 0 { fail .InvalidArgument("invalid migration backup") }
+    .None
+}
+
+/// First open is serialized by the profile owner, before handing work to the library service.
+pub fn Database.open_file(path: str) -> Database needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    let db = open_checked(path)?
+    let backup = migration_backup(mut db, path) catch { e => {
+        Database.close(move db)
+        fail e
+    } }
+    if backup is .Some(target) {
+        Database.close(move db)
+        let receipt = snapshot_database(path, target)?
+        if receipt.schema_version != 1 { fail .TransactionFailed("migration source changed") }
+        db = open_checked(path)?
+    }
     errdefer Database.close(move db)
     db.sync_clock()
     init_schema_internal(mut db, true)?

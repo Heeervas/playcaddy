@@ -77,6 +77,11 @@ priv fn edited_by_hand(owners: Map<str, str>, field: str) -> bool {
     owners.lookup(field) is .Some(owner) && (owner == BY_HAND || owner == "manual")
 }
 
+/// Permanent protection, independent of temporary refresh-batch claims.
+pub fn is_field_locked(mut db: Database, game_id: i64, field: str) -> bool needs { std.sys.Fs } fails { DbError } {
+    edited_by_hand(load_owners(mut db, game_id)?, field)
+}
+
 /// Unlike permanent ownership, priority lasts only for this game in this batch.
 /// Keep it beside the cursor so retries and restarts see even a partial write.
 pub fn refresh_claims(mut db: Database, batch: str, game_id: i64) -> Map<str, str> needs { std.sys.Fs } fails { DbError } {
@@ -570,25 +575,95 @@ priv fn same_title(mut db: Database, plugin: str, patch: GamePatch) -> TitleMatc
 
 priv fn removed_key(plugin: str, store_id: str) -> str { "library/removed/$plugin/${store_id.ascii_lower_str()}" }
 
-/// He took this copy out of the library, here or in Playnite. A sync must not bring it back.
+pub struct ImportExclusion {
+    pub plugin_id: str,
+    pub store_game_id: str,
+    pub game_name: str,
+    pub excluded_at: str = "",
+}
+
+// Keep the same case-insensitive identity as library/removed, including store IDs containing '/'.
+priv fn legacy_exclusion(key: str, raw: str) -> Option<ImportExclusion> {
+    let prefix = "library/removed/"
+    let plugin = ""
+    let id = ""
+    let name = ""
+    if key.starts_with(prefix) {
+        let .Ok(split) = (try key.find_from("/", prefix.len())) else { return .None }
+        plugin = key[prefix.len()..split].clone()
+        id = key[split + 1..].clone()
+    } else if key.starts_with("playnite/importexclusions/items/") {
+        let item = std.json.Cursor.new(raw)
+        plugin = text_of(item, ["LibraryId", "PluginId"], raw.len())
+        id = text_of(item, ["GameId"], raw.len())
+        name = text_of(item, ["GameName", "Name"], raw.len())
+    }
+    let clean_plugin = plugin.trim()
+    let clean_id = id.trim()
+    if clean_plugin.is_empty() || clean_id.is_empty() { return .None }
+    .Some(ImportExclusion { plugin_id: library_plugin(clean_plugin.ascii_lower_str()), store_game_id: clean_id.ascii_lower_str(), game_name: name })
+}
+
+priv fn legacy_exclusions(mut db: Database) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
+    db_query(mut db, "SELECT key, value_json FROM settings WHERE key LIKE 'library/removed/%' OR key LIKE 'playnite/importexclusions/items/%' ORDER BY key DESC", "legacy exclusions")?
+}
+
+priv fn seed_exclusions(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    let rows = legacy_exclusions(mut db)?
+    for row in rows.rows {
+        if legacy_exclusion(col_str(row, 0), col_str(row, 1)) is .Some(item) {
+            add_exclusion(mut db, item.plugin_id, item.store_game_id, item.game_name)?
+        }
+    }
+}
+
+pub fn is_excluded(mut db: Database, plugin_id: str, store_game_id: str) -> bool needs { std.sys.Fs } fails { DbError } {
+    let plugin = library_plugin(plugin_id.ascii_lower_str())
+    let rows = db_query_params(mut db, "SELECT 1 FROM import_exclusions WHERE plugin_id = ? AND store_game_id = ?",
+        [val_text(plugin), val_text(store_game_id.ascii_lower_str())], "check exclusion")?
+    !rows.rows.is_empty() || get_setting(mut db, removed_key(plugin, store_game_id))?.is_some()
+}
+
+pub fn add_exclusion(mut db: Database, plugin_id: str, store_game_id: str, game_name: str) needs { std.sys.Fs } fails { DbError } {
+    if plugin_id.trim().is_empty() || store_game_id.trim().is_empty() { fail .InvalidArgument("missing exclusion identity") }
+    let plugin = library_plugin(plugin_id.ascii_lower_str())
+    let _ = db_exec_params(mut db, "INSERT OR IGNORE INTO import_exclusions (plugin_id, store_game_id, game_name, excluded_at) VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        [val_text(plugin), val_text(store_game_id.ascii_lower_str()), val_text(game_name)], "add exclusion")?
+}
+
+pub fn remove_exclusion(mut db: Database, plugin_id: str, store_game_id: str) needs { std.sys.Fs } fails { DbError } {
+    let plugin = library_plugin(plugin_id.ascii_lower_str())
+    let id = store_game_id.ascii_lower_str()
+    db.in_or_new_transaction({ mut tx: Database =>
+        let rows = legacy_exclusions(mut tx)?
+        for row in rows.rows {
+            let key = col_str(row, 0)
+            if legacy_exclusion(key, col_str(row, 1)) is .Some(item) && item.plugin_id == plugin && item.store_game_id == id {
+                delete_setting(mut tx, key)?
+            }
+        }
+        let _ = db_exec_params(mut tx, "DELETE FROM import_exclusions WHERE plugin_id = ? AND store_game_id = ?",
+            [val_text(plugin), val_text(id)], "remove exclusion")?
+    })?
+}
+
+pub fn list_exclusions(mut db: Database) -> Vec<ImportExclusion> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(mut db, "SELECT plugin_id, store_game_id, game_name, excluded_at FROM import_exclusions ORDER BY plugin_id, store_game_id", "list exclusions")?
+    [ImportExclusion { plugin_id: col_str(row, 0), store_game_id: col_str(row, 1), game_name: col_str(row, 2), excluded_at: col_str(row, 3) } for row in rows.rows]
+}
+
 priv fn was_removed(mut db: Database, plugin: str, store_ids: Vec<str>) -> bool needs { std.sys.Fs } fails { DbError } {
     for id in store_ids {
-        if get_setting(mut db, removed_key(plugin, id))?.is_some() { return true }
-    }
-    let imported = imported_library(plugin)
-    let rows = db_query(mut db, "SELECT value_json FROM settings WHERE key LIKE 'playnite/importexclusions/items/%'", "imported exclusions")?
-    for row in rows.rows {
-        let raw = col_str(row, 0)
-        let item = std.json.Cursor.new(raw)
-        if text_of(item, ["LibraryId"], 64) == imported && store_ids.contains(text_of(item, ["GameId"], 256)) { return true }
+        if is_excluded(mut db, plugin, id)? { return true }
     }
     false
 }
 
-/// Remembers the store copies of a game he is about to remove.
 priv fn remember_removed(mut db: Database, game_id: i64) needs { std.sys.Fs } fails { DbError } {
+    let name = get_game(mut db, game_id)?.name
     for source in list_game_sources(mut db, game_id)? {
-        set_setting(mut db, removed_key(library_plugin(source.plugin_id), source.store_game_id), "true")?
+        if source.plugin_id.trim().is_empty() || source.store_game_id.trim().is_empty() { continue }
+        add_exclusion(mut db, source.plugin_id, source.store_game_id, name)?
     }
 }
 

@@ -1,0 +1,106 @@
+namespace playcaddy.db
+
+@derive(Copy, Eq)
+pub struct SnapshotReceipt {
+    pub schema_version: i64,
+    pub game_count: i64,
+}
+
+priv fn snapshot_info(mut db: Database) -> SnapshotReceipt needs { std.sys.Fs } fails { DbError } {
+    let version = db.schema_version()?
+    let action = check_schema_version(version)?
+    if action == .InitializeV2 { fail .InvalidArgument("uninitialized snapshot source") }
+    let counts = db_query(mut db, "SELECT count(*) FROM games", "snapshot games")?
+    if counts.rows.len() == 1 && col_opt_i64(counts.rows[0], 0) is .Some(n) && n >= 0 {
+        return SnapshotReceipt { schema_version: version, game_count: n }
+    }
+    fail .Sql("missing snapshot game count")
+}
+
+priv fn checkpoint_complete(busy: Option<i64>, wal_bytes: u64) -> bool {
+    // Never rely on a close-time checkpoint alone: close cannot report I/O errors.
+    busy == .Some(0) && wal_bytes == 0
+}
+
+priv fn checkpoint_source(path: str) -> (SnapshotReceipt, Option<i64>) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let db = open_checked(path)?
+    defer Database.close(move db)
+    let info = snapshot_info(mut db)?
+    let result = db_query(mut db, "PRAGMA wal_checkpoint(TRUNCATE)", "snapshot checkpoint")?
+    if result.rows.len() != 1 { fail .Sql("missing checkpoint status") }
+    (info, col_opt_i64(result.rows[0], 0))
+}
+
+priv fn wal_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat("$path-wal") catch {
+        std.sys.IoError { kind: .NotFound, .. } => return 0,
+        _ => ?,
+    }
+    if st.kind != .File { fail std.sys.io(.Invalid, "snapshot WAL") }
+    st.len
+}
+
+// Create exclusively so even a stale hard link at the staging name cannot truncate the live file.
+priv fn copy_snapshot(source: str, target: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open(source, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let size = std.sys.Fs.stat_fd(input)?.len
+    let chunk = std.bytes.Bytes.new()
+    let offset = 0u64
+    while offset < size {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(input, offset, std.num.min(size - offset, 262144), mut chunk)?
+        if n == 0 { fail std.sys.io(.Invalid, "short snapshot read") }
+        let at = 0u64
+        while at < n {
+            let wrote = std.sys.Fs.write_at(target, offset + at, chunk.view_of()[at..])?
+            if wrote == 0 { fail std.sys.io(.Invalid, "short snapshot write") }
+            at += wrote
+        }
+        offset += n
+    }
+    std.sys.Fs.sync(target, .Stable)?
+}
+
+priv fn verify_snapshot(path: str, expected: SnapshotReceipt) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let db = Database.open_readonly(path)?
+    defer Database.close(move db)
+    if snapshot_info(mut db)? != expected { fail .Sql("snapshot contents changed") }
+    // Pinned bsqlite has integrity_check, not quick_check.
+    let checks = db_query(mut db, "PRAGMA integrity_check", "snapshot integrity")?
+    if checks.rows.len() != 1 || col_str(checks.rows[0], 0) != "ok" { fail .Sql("snapshot integrity failed") }
+}
+
+/// The caller owns the profile writer gate for this entire call, including publication.
+/// Close all database handles first; neither path may be in use until this returns.
+pub fn snapshot_database(source_path: str, dest_path: str) -> SnapshotReceipt
+    needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let source = std.path.normalize(source_path).ascii_lower_str()
+    let dest = std.path.normalize(dest_path).ascii_lower_str()
+    if source_path.trim().is_empty() || dest_path.trim().is_empty() || source == dest || source == "$dest.tmp"
+        || dest == "$source-wal" || dest == "$source-shm" || dest == "$source-journal" {
+        fail .InvalidArgument("snapshot requires distinct database paths")
+    }
+    let stage = "$dest_path.tmp"
+    try {
+        if std.sys.Fs.lstat(source_path)?.kind != .File { fail DbError.InvalidArgument("snapshot source is not a file") }
+        for path in [stage.clone(), dest_path.clone()] {
+            if std.sys.Fs.exists("$path-wal")? || std.sys.Fs.exists("$path-shm")? || std.sys.Fs.exists("$path-journal")? {
+                fail DbError.TransactionFailed("snapshot destination has SQLite sidecars")
+            }
+        }
+        let (info, busy) = checkpoint_source(source_path)?
+        if !checkpoint_complete(busy, wal_size(source_path)?) { fail DbError.TransactionFailed("snapshot WAL still outstanding") }
+        let fd = std.sys.Fs.open(stage, .ReadWriteCreateNew)?
+        errdefer { let _ = try std.sys.Fs.remove(stage) }
+        let copied = try copy_snapshot(source_path, fd)
+        std.sys.Fs.close(move fd)?
+        if copied is .Err(e) { fail e }
+        verify_snapshot(stage, info)?
+        std.sys.Fs.rename(stage, dest_path)?
+        info
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Sql("snapshot I/O: $kind"),
+        _ => ?,
+    }
+}

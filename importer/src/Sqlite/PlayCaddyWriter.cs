@@ -7,7 +7,8 @@ namespace PlayCaddy.Import;
 public sealed class PlayCaddyWriter
 {
     public const string Origin = "playnite";
-    private const long SchemaVersion = 1;
+    private const long SchemaVersion = 2;
+    internal const string MigrationBackup = "playcaddy.v1.bak.sqlite";
 
     /// <summary>The number for a new game: one that no game ever had, not even a removed one (`new_game_id` in core/db/games.blood).</summary>
     private const string NewGameId =
@@ -50,13 +51,19 @@ public sealed class PlayCaddyWriter
 
     public static SqliteConnection Open(string databasePath)
     {
+        return Open(databasePath, Path.GetDirectoryName(Path.GetFullPath(databasePath))!);
+    }
+
+    // The pipeline upgrades a staging copy. Keep its recovery file in the actual profile.
+    internal static SqliteConnection Open(string databasePath, string backupDirectory)
+    {
         SqliteConnection connection = Connect(databasePath);
 
         try
         {
             connection.Open();
+            EnsureSchema(connection, backupDirectory);
             Execute(connection, "PRAGMA journal_mode = WAL");
-            EnsureSchema(connection);
             return connection;
         }
         catch
@@ -104,28 +111,145 @@ public sealed class PlayCaddyWriter
         return new SqliteConnection(settings.ToString());
     }
 
-    private static void EnsureSchema(SqliteConnection connection)
+    private static void EnsureSchema(SqliteConnection connection, string backupDirectory)
     {
         long version = (long)Execute(connection, "PRAGMA user_version")!;
-        if (version == SchemaVersion)
-        {
-            return;
-        }
-
-        if (version != 0)
+        if (version is < 0 or > SchemaVersion)
         {
             throw new ImportException(
                 $"The destination database uses schema version {version}; this importer supports {SchemaVersion}.");
         }
 
-        using Stream resource = typeof(PlayCaddyWriter).Assembly.GetManifestResourceStream("schema_v1.sql")!;
-        using var reader = new StreamReader(resource);
-        Execute(connection, $"BEGIN; {reader.ReadToEnd()} PRAGMA user_version = {SchemaVersion}; COMMIT;");
+        if (version == SchemaVersion)
+        {
+            Execute(connection, "CREATE VIRTUAL TABLE IF NOT EXISTS game_fts USING fts5(title, sort_title)");
+            return;
+        }
+        if (version == 1)
+        {
+            BackupV1(connection, Path.Combine(backupDirectory, MigrationBackup));
+        }
+
+        using SqliteTransaction migration = connection.BeginTransaction();
+        if (version == 0)
+        {
+            using Stream resource = typeof(PlayCaddyWriter).Assembly.GetManifestResourceStream("schema_v1.sql")!;
+            using var reader = new StreamReader(resource);
+            Execute(connection, reader.ReadToEnd(), migration);
+        }
+        Execute(connection, """
+            CREATE TABLE IF NOT EXISTS import_exclusions (
+                plugin_id TEXT NOT NULL, store_game_id TEXT NOT NULL,
+                game_name TEXT NOT NULL, excluded_at TEXT NOT NULL,
+                PRIMARY KEY (plugin_id, store_game_id));
+            CREATE TABLE IF NOT EXISTS volume_mounts (
+                volume_guid TEXT PRIMARY KEY, mount_point TEXT NOT NULL, label TEXT, last_seen_at TEXT NOT NULL);
+            """, migration);
+        AddColumns("games", ["volume_guid"]);
+        AddColumns("sessions", ["sync_id", "updated_at", "deleted_at"]);
+        if (version == 1)
+        {
+            SeedExclusions(connection, migration);
+        }
+        Execute(connection, $"PRAGMA user_version = {SchemaVersion}", migration);
+        migration.Commit();
+
+        void AddColumns(string table, string[] columns)
+        {
+            foreach (string column in columns)
+            {
+                string exists = $"SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}' COLLATE NOCASE";
+                if (Execute(connection, exists, migration) is null)
+                {
+                    Execute(connection, $"ALTER TABLE {table} ADD COLUMN {column} TEXT", migration);
+                }
+            }
+        }
     }
 
-    private static object? Execute(SqliteConnection connection, string sql)
+    private static void BackupV1(SqliteConnection source, string path)
+    {
+        if (string.Equals(source.DataSource, path, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ImportException("Open the migration backup read-only.");
+        }
+        if (File.Exists(path))
+        {
+            if (new FileInfo(path).Length == 0)
+            {
+                throw new ImportException("Empty migration backup; refusing to overwrite it.");
+            }
+            return;
+        }
+        if (Execute(source, "PRAGMA wal_checkpoint(TRUNCATE)") is not 0L)
+        {
+            throw new ImportException("The database is busy; cannot back up schema v1.");
+        }
+
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (SqliteConnection backup = Connect(temporary))
+            {
+                backup.Open();
+                source.BackupDatabase(backup);
+                if (Execute(backup, "PRAGMA user_version") is not 1L || Execute(backup, "PRAGMA quick_check") is not "ok"
+                    || Execute(backup, "PRAGMA wal_checkpoint(TRUNCATE)") is not 0L)
+                {
+                    throw new ImportException("Cannot verify the schema v1 backup.");
+                }
+            }
+            File.Move(temporary, path);
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
+    }
+
+    // Same store names and ASCII case folding as core/db/plugin_writes.blood. Prefer a named
+    // Playnite item over a bare removal marker, without replacing an existing exclusion.
+    private static void SeedExclusions(SqliteConnection connection, SqliteTransaction transaction)
+    {
+        Execute(connection, """
+            WITH removed AS (
+                SELECT substr(key, length('library/removed/') + 1) AS tail
+                FROM settings WHERE key GLOB 'library/removed/*/*'
+            ), imported AS (
+                SELECT CASE WHEN json_valid(value_json) THEN value_json ELSE '{}' END AS item
+                FROM settings WHERE key GLOB 'playnite/importexclusions/items/*'
+            ), raw(plugin, game, name) AS (
+                SELECT lower(coalesce(nullif(trim(item ->> 'LibraryId'), ''), nullif(trim(item ->> 'PluginId'), ''))),
+                       lower(nullif(trim(item ->> 'GameId'), '')),
+                       coalesce(nullif(trim(item ->> 'GameName'), ''), nullif(trim(item ->> 'Name'), ''), '')
+                FROM imported
+                UNION ALL
+                SELECT lower(substr(tail, 1, instr(tail, '/') - 1)), lower(substr(tail, instr(tail, '/') + 1)), ''
+                FROM removed
+            )
+            INSERT OR IGNORE INTO import_exclusions(plugin_id, store_game_id, game_name, excluded_at)
+            SELECT CASE plugin
+                    WHEN 'cb91dfc9-b977-43bf-8e70-55f46e410fab' THEN 'steam-library'
+                    WHEN '00000002-dbd1-46c6-b5d0-b1ba559d10e4' THEN 'epic-library'
+                    WHEN 'aebe8b7c-6dc3-4a66-af31-e7375c6b5e9e' THEN 'gog-library'
+                    WHEN '85dd7072-2f20-4e76-a007-41035e390724' THEN 'ea-library'
+                    WHEN '7e4fbb5e-2ae3-48d4-8ba0-6b30e7a4e287' THEN 'xbox-library'
+                    WHEN 'e3c26a3d-d695-4cb7-a769-5ff7612c7edd' THEN 'battlenet-library'
+                    WHEN 'e4ac81cb-1b1a-4ec9-8639-9a9633989a71' THEN 'playstation-library'
+                    WHEN 'c2f038e5-8b92-4877-91f1-da9094155fc5' THEN 'ubisoft-library'
+                    WHEN '5befaf7a-a0af-4ce2-992c-bc048d94e71b' THEN 'xbox-cloud'
+                    WHEN '402674cd-4af6-4886-b6ec-0e695bfa0688' THEN 'amazon'
+                    WHEN '77346dd6-b0cc-4f7d-80f0-c1d138ccae58' THEN 'oculus'
+                    ELSE plugin END,
+                game, name, strftime('%Y-%m-%dT%H:%M:%SZ','now')
+            FROM raw WHERE plugin <> '' AND game <> '' ORDER BY name <> '' DESC;
+            """, transaction);
+    }
+
+    private static object? Execute(SqliteConnection connection, string sql, SqliteTransaction? transaction = null)
     {
         using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = sql;
         return command.ExecuteScalar();
     }
@@ -133,6 +257,7 @@ public sealed class PlayCaddyWriter
     private void WriteAll()
     {
         WriteSourceItems();
+        SeedExclusions(connection, transaction);
         Dictionary<(string Database, string Guid), long> termIds = WriteTerms();
         Dictionary<string, long> gameIds = WriteGames(termIds);
         WriteCollections(gameIds);
