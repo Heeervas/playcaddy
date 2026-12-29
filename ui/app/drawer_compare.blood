@@ -1,0 +1,272 @@
+namespace playcaddy.gui
+
+@derive(Copy, Eq, Hash)
+priv struct Sample { game: i64, tab: playcaddy.renderer.CompareTab }
+
+priv struct CompareSnapshot { results: Vec<playcaddy.app.CompareAnswer> = [] }
+
+priv struct CompareState {
+    origin: u64 = 0,
+    history: Vec<Sample> = [],
+    cache: Map<Sample, CompareSnapshot> = [],
+    // Ordinary picker handles always have a nonzero generation in the high word.
+    serial: u64 = 0,
+    pending: bool = false,
+    years: Map<i64, str> = [],
+    decoding: Set<u64> = [],
+    wanted: Vec<u64> = [],
+    pixels: Map<u64, playcaddy.renderer.Picture> = [],
+}
+
+priv fn sample_now(live: Live) -> Sample {
+    let c = live.state.chrome.drawer.compare
+    Sample { game: c.game, tab: c.tab }
+}
+
+priv fn initial_sample(live: Live) -> i64 {
+    let chosen = if drawer_tab(live) == .Some(3) { live.drawer.refresh.target }
+        else if live.state.chrome.page == .Hub { hub_focused(live) } else { live.desktop.focused_game() }
+    if chosen is .Some(id) && live.rows.contains(id) { return id }
+    let best: i64 = 0
+    for row in live.rows.values_view() {
+        if playcaddy.components.store_banner_label(row.primary_source) == "Steam" { return row.id }
+        if best == 0 || !row.cover_path.is_empty() || row.hltb_main_s.is_some() { best = row.id }
+    }
+    best
+}
+
+priv fn close_compare(mut live: Live) {
+    if live.drawer.compare.pending { drawer_ask(mut live, .Compare(.None)) }
+    let returning = drawer_tab(live) == .Some(live.drawer.compare.origin)
+    live.drawer.compare = CompareState { serial: live.drawer.compare.serial }
+    live.state.chrome.drawer.compare = playcaddy.renderer.DrawerCompare {}
+    live.drawer.focus = .None
+    if returning { want_focus(mut live, playcaddy.renderer.drawer_first_id(live.state.chrome.drawer, 0)) }
+}
+
+priv fn compare_search(mut live: Live, query: str) {
+    let hits: Vec<(i64, str)> = []
+    let needle = playcaddy.settings.folded(query.trim())
+    if !needle.is_empty() {
+        for row in live.rows.values_view() {
+            let name = playcaddy.settings.folded(row.name)
+            if !name.contains(needle) { continue }
+            let store = playcaddy.components.store_banner_label(row.primary_source)
+            let label = if store.is_empty() { row.name.clone() } else { "${row.name} · $store" }
+            if name == needle { hits.insert(0, (row.id, label)) catch { NotFound {} => return } }
+            else if hits.len() < 30 { hits.push((row.id, label)) }
+        }
+    }
+    live.state.chrome.drawer.compare.query = query.clone()
+    live.state.chrome.drawer.compare.hits = move hits
+}
+
+priv fn compare_message(mut live: Live, msg: playcaddy.renderer.CompareMsg) {
+    let before = sample_now(live)
+    let next = before
+    if msg == .Open {
+        let .Some(origin) = drawer_tab(live) else { return }
+        if !(origin is 0 | 3) || live.state.chrome.drawer.picker.generation != 0 || live.state.chrome.drawer.compare.open { return }
+        live.drawer.compare.origin = origin
+        live.state.chrome.drawer.compare.open = true
+        next.game = initial_sample(live)
+    } else if !live.state.chrome.drawer.compare.open { return }
+    match msg {
+        .Open => {},
+        .Tab(tab) => next.tab = tab,
+        .Search(query) => return compare_search(mut live, query),
+        .First(group, source) => return compare_promote(mut live, group, source),
+        .Jump(id) => {
+            if !live.rows.contains(id) { return }
+            next.game = id
+        },
+        .Previous => {
+            while (try live.drawer.compare.history.pop()).ok() is .Some(prior) {
+                if live.rows.contains(prior.game) && prior.game != before.game {
+                    next = prior
+                    break
+                }
+            }
+        },
+        .Another => {
+            let ids = live.rows.keys_view()
+            if ids.len() < 2 { return }
+            let pos = ids.find_index({ id => id == before.game }) ?? 0
+            next.game = ids[(pos + 1) % ids.len()]
+        },
+    }
+    if msg != .Previous && before.game > 0 && before.game != next.game { live.drawer.compare.history.push(before) }
+    compare_search(mut live, "")
+    live.state.chrome.drawer.compare.game = next.game
+    if msg == .Open { want_focus(mut live, playcaddy.renderer.drawer_first_id(live.state.chrome.drawer, 0)) }
+    live.state.chrome.drawer.compare.tab = next.tab
+    live.state.chrome.drawer.compare.previous = !live.drawer.compare.history.is_empty()
+    live.state.chrome.drawer.compare.another = live.rows.len() > 1
+    if live.rows.get_view(next.game) is .Some(row) {
+        live.state.chrome.drawer.compare.title = row.name.clone()
+    }
+    if !live.drawer.compare.cache.contains(next) { live.drawer.compare.cache.insert(next, CompareSnapshot {}) }
+    compare_show(mut live)
+}
+
+priv fn compare_keys(group: str) -> Vec<str> {
+    match group {
+        "scores" => ["critic_score", "community_score"],
+        "studio" => ["release_date", "developers", "publishers"],
+        _ => [group.clone()],
+    }
+}
+
+priv fn compare_groups(tab: playcaddy.renderer.CompareTab) -> Vec<str> {
+    if tab == .Art { ["cover", "background", "logo", "icon"] }
+    else { ["description", "genres", "scores", "studio", "features"] }
+}
+
+// A source can occupy different positions in the chains for a grouped card.
+// Keep those ranks, including gaps for sources that don't offer previews.
+priv fn compare_cards(prefs: playcaddy.app.RefreshDefaults, group: str, art: bool) -> Vec<playcaddy.renderer.CompareCard> {
+    let chains: Vec<Vec<str>> = []
+    let ids: Vec<str> = []
+    for key in compare_keys(group) {
+        let .Some(i) = prefs.fields.find_index({ f => f.field_key == key }) else { continue }
+        let chain = prefs.fields[i].sources
+        chains.push(chain.clone())
+        for id in chain {
+            let included = if art { playcaddy.app.COMPARE_ART.any({ p => p == id }) } else { playcaddy.app.COMPARE_DATA.any({ p => p == id }) }
+            if included && !ids.contains(id) { ids.push(id.clone()) }
+        }
+    }
+    let cards: Vec<playcaddy.renderer.CompareCard> = []
+    for id in ids {
+        let ranks: Vec<str> = []
+        for chain in chains {
+            if chain.find_index({ p => p == id }) is .Some(at) {
+                let rank = "#${at + 1}"
+                if !ranks.contains(rank) { ranks.push(rank) }
+            }
+        }
+        cards.push(playcaddy.renderer.CompareCard { source: id.clone(), rank: std.text.join(ranks, "/"), first: ranks == ["#1"] })
+    }
+    cards
+}
+
+priv fn compare_content(mut card: playcaddy.renderer.CompareCard, group: str, answer: playcaddy.app.CompareAnswer, words: playcaddy.renderer.Words) {
+    card.status = match answer.status { .Disabled => "compare.disabled", .Key => "compare.key", .Missing => "compare.none", .Found => "" }
+    if answer.status != .Found { return }
+    if !answer.request.role.is_empty() {
+        card.token = answer.request.token
+        card.text = answer.caption.clone()
+        return
+    }
+    let parts: Vec<str> = []
+    for key in compare_keys(group) {
+        if answer.fields.lookup(key) is .Some(text) {
+            if group == "scores" { parts.push(words.fill("compare.$key", "value", text)) }
+            else if !parts.contains(text) { parts.push(playcaddy.renderer.unescape_html_text(text)) }
+        }
+    }
+    card.text = std.text.join(parts, " · ")
+    if parts.is_empty() { card.status = "compare.none" }
+}
+
+// One outstanding lookup across the entire session. A late reply fills only
+// its original snapshot; the next request always belongs to the visible tab.
+priv fn compare_show(mut live: Live) {
+    let sample = sample_now(live)
+    let .Some(snapshot) = live.drawer.compare.cache.get_view(sample) else { return }
+    if sample.game == 0 { return }
+    let prefs = if live.drawer.compare.origin == 3 { live.drawer.refresh.prefs.clone() } else { rules_now(live) }
+    if live.rows.get_view(sample.game) is .Some(row) {
+        let badge = playcaddy.components.store_banner_label(row.primary_source)
+        let year = live.drawer.compare.years.lookup(sample.game) ?? ""
+        if !year.is_empty() {
+            if !badge.is_empty() { badge.push(" · ") }
+            badge.push(year)
+        }
+        live.state.chrome.drawer.compare.store = badge
+    }
+    let art = sample.tab == .Art
+    let groups: Vec<playcaddy.renderer.CompareGroup> = []
+    let ask: Option<playcaddy.app.CompareRequest> = .None
+    for key in compare_groups(sample.tab) {
+        let role = if art { key.clone() } else { "" }
+        let cards = compare_cards(prefs, key, art)
+        for card in mut cards {
+            if snapshot.results.find_index({ a => a.request.source == card.source && a.request.role == role }) is .Some(i) {
+                compare_content(mut card, key, snapshot.results[i], live.state.chrome.words)
+                if card.token != 0 && live.drawer.compare.pixels.get_view(card.token) is .Some(pic) && pic.rgba.is_empty() {
+                    card.status = "compare.none"
+                }
+            } else if ask.is_none() && !live.drawer.compare.pending && !live.offscreen {
+                ask = .Some(playcaddy.app.CompareRequest { game_id: sample.game, header: !live.drawer.compare.years.contains(sample.game),
+                    token: live.drawer.compare.serial + 1, source: card.source.clone(), role: role.clone() })
+            }
+        }
+        groups.push(playcaddy.renderer.CompareGroup { key: key.clone(), cards })
+    }
+    live.drawer.compare.wanted.clear()
+    for group in groups {
+        for card in group.cards {
+            if card.token != 0 && card.status.is_empty() { live.drawer.compare.wanted.push(card.token) }
+        }
+    }
+    live.state.chrome.drawer.compare.groups = move groups
+    if ask.is_some() {
+        live.drawer.compare.serial += 1
+        live.drawer.compare.pending = true
+        if art { let _ = live.drawer.compare.decoding.insert(live.drawer.compare.serial) }
+        drawer_ask(mut live, .Compare(move ask))
+    }
+}
+
+priv fn compare_answer(mut live: Live, answer: playcaddy.app.CompareAnswer) {
+    let req = answer.request
+    if !live.drawer.compare.pending || live.drawer.compare.serial != req.token { return }
+    if req.header { live.drawer.compare.years.insert(req.game_id, answer.year.clone()) }
+    live.drawer.compare.pending = false
+    if req.role.is_empty() || answer.status != .Found { let _ = live.drawer.compare.decoding.remove(req.token) }
+    let key = Sample { game: req.game_id, tab: if req.role.is_empty() { .Data } else { .Art } }
+    let .Some(snapshot) = move live.drawer.compare.cache.remove(key) else { return }
+    snapshot.results.push(answer.clone())
+    live.drawer.compare.cache.insert(key, move snapshot)
+    compare_show(mut live)
+}
+
+priv fn compare_promote(mut live: Live, group: str, source: str) {
+    if live.offscreen { return }
+    let groups = live.state.chrome.drawer.compare.groups
+    if !groups.any({ g => g.key == group && g.cards.any({ c => c.source == source && !c.first }) }) { return }
+    let keys = compare_keys(group)
+    let prefs = rules_now(live)
+    playcaddy.app.promote_source(mut prefs, keys, source)
+    live.quiet.rules = .Some(move prefs)
+    if live.drawer.compare.origin == 3 {
+        playcaddy.app.promote_source(mut live.drawer.refresh.prefs, keys, source)
+        refresh_rows(mut live)
+    }
+    drawer_ask(mut live, .Promote(keys, source.clone()))
+    compare_show(mut live)
+}
+
+// Re-read at the point of saving. In particular, never persist the refresh
+// drawer's unsaved scope, selections, other priorities or missing-only toggle.
+priv fn save_promotion(app: playcaddy.app.AppRuntime, keys: Vec<str>, source: str) -> playcaddy.app.RefreshDefaults
+    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
+    if app.read_only { fail playcaddy.app.AppError.InvalidAction }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let raw = playcaddy.db.get_setting(mut db, playcaddy.app.REFRESH_DEFAULTS_KEY) catch { _ => fail playcaddy.app.AppError.Database }
+    let prefs = playcaddy.app.decode_refresh_prefs(raw ?? "")
+    playcaddy.app.promote_source(mut prefs, keys, source)
+    playcaddy.app.save_refresh_prefs(mut db, prefs) catch { _ => fail playcaddy.app.AppError.Database }
+    prefs
+}
+
+priv fn compare_saved(mut live: Live, result: Option<playcaddy.app.RefreshDefaults>) {
+    if result is .Some(saved) { live.drawer.refresh.saved = saved.clone() }
+    else {
+        live.quiet.rules = .None
+        drawer_note(mut live, live.state.chrome.words.say("compare.failed"), false)
+    }
+    if live.state.chrome.drawer.compare.open { compare_show(mut live) }
+}

@@ -1,0 +1,193 @@
+namespace playcaddy.gui
+
+priv fn compare_click(mut live: Live, move action: playcaddy.renderer.CompareMsg) {
+    dispatch_click(mut live, .Drawer(.Compare(move action)), 1)
+}
+
+// Drain the same one-at-a-time requests as service_loop, including misses.
+// A duplicate fetch, even for an unavailable source, fails this test.
+priv fn compare_drain(mut live: Live, tab: playcaddy.renderer.CompareTab) -> u64 {
+    let seen: Set<str> = []
+    while live.drawer.compare.pending {
+        let count = seen.len()
+        for work in move std.mem.take(mut live.pending) {
+            if move work is .Drawer(.Compare(.Some(req))) {
+                assert req.role.is_empty() == (tab == .Data) && req.game_id == sample_now(live).game
+                assert seen.insert("${req.source}/${req.role}")
+                let answer = playcaddy.app.CompareAnswer { request: req }
+                if tab == .Data {
+                    answer.status = .Found
+                    answer.fields.insert("description", "Sample text")
+                    answer.fields.insert("genres", "Action")
+                }
+                drawer_update(mut live, .Compared(move answer))
+            }
+        }
+        assert seen.len() > count
+    }
+    seen.len()
+}
+
+test "compare drawer_settings: real sample, cached tabs and history, exact search and repeatable cycling" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .Settings, 1)
+    compare_click(mut live, .Open)
+    assert live.state.chrome.drawer.compare.open && sample_now(live).game == 3
+    assert compare_drain(mut live, .Art) == 16
+    compare_click(mut live, .Tab(.Data))
+    assert compare_drain(mut live, .Data) == 7
+    assert live.state.chrome.drawer.compare.groups[0].cards[0].text == "Sample text"
+    compare_click(mut live, .Tab(.Art))
+    assert compare_drain(mut live, .Art) == 0
+    compare_click(mut live, .Search("alpha"))
+    let first = live.state.chrome.drawer.compare.hits[0].0
+    assert first == 2 && !live.drawer.compare.pending
+    compare_click(mut live, .Jump(first))
+    assert sample_now(live).game == 2 && live.state.chrome.drawer.compare.title == "Alpha"
+    assert compare_drain(mut live, .Art) == 16
+    compare_click(mut live, .Previous)
+    assert sample_now(live).game == 3 && compare_drain(mut live, .Art) == 0
+    assert !live.pending.any({ w => w is .Drawer(.Compare(_)) })
+    let games: Set<i64> = []
+    for _ in 0..10 {
+        let last = sample_now(live).game
+        compare_click(mut live, .Another)
+        assert sample_now(live).game != last
+        let _ = games.insert(sample_now(live).game)
+    }
+    assert games.len() == 4
+    key_press(mut live, .Escape, ui.Mods {}, 2)
+    assert !live.state.chrome.drawer.compare.open && live.desktop.overlay == .Some(.Settings)
+    assert live.drawer.compare.cache.is_empty()
+}
+
+test "compare drawer_refresh: late artwork cannot populate data, promotion updates draft and grouped defaults" {
+    let live = shell_fixture()?
+    update_click(mut live, .Menu)
+    update_click(mut live, .Choose(2))
+    update_click(mut live, .Missing)
+    compare_click(mut live, .Open)
+    let .Drawer(.Compare(.Some(first))) = live.pending.pop()? else { fail NotFound {} }
+    assert !first.role.is_empty()
+    compare_click(mut live, .Tab(.Data))
+    drawer_update(mut live, .Compared(playcaddy.app.CompareAnswer { request: first }))
+    assert compare_drain(mut live, .Data) == 7 && live.state.chrome.drawer.compare.groups.len() == 5
+    compare_click(mut live, .First("scores", "rawg-metadata"))
+    let .Drawer(.Promote(keys, source)) = live.pending.pop()? else { fail NotFound {} }
+    assert keys == ["critic_score", "community_score"] && source == "rawg-metadata"
+    let kept = live.drawer.refresh.saved.clone()
+    playcaddy.app.promote_source(mut kept, keys, source)
+    drawer_update(mut live, .Promoted(.Some(kept)))
+    for field in live.drawer.refresh.prefs.fields {
+        if keys.contains(field.field_key) { assert field.sources[0] == source }
+    }
+    assert live.drawer.refresh.saved.missing_only && !live.drawer.refresh.prefs.missing_only
+    dispatch_click(mut live, .Drawer(.Close), 2)
+    assert live.desktop.overlay == .Some(.Refresh) && !live.state.chrome.drawer.compare.open
+}
+
+@tag("gui_native")
+test "compare drawer_settings and drawer_refresh buttons open an opaque fast_hover sheet" {
+    for settings in [true, false] {
+        let live = shell_fixture()?
+        settings_load(mut live, [("appearance.reduced_motion", "true")])
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+        let col = ui.key("live").child("root").child("drawer").child("slide").child("panel").child("body").child("column")
+        if settings {
+            dispatch_click(mut live, .Settings, 1)
+            dispatch_click(mut live, .Drawer(.Query("Metadatos")), 1)
+            click_node(mut live, mut scene, col.child("settings").child("page").child("group-metadata").child("line-metadata.card").child("compare"))?
+        } else {
+            update_click(mut live, .Menu)
+            update_click(mut live, .Choose(2))
+            click_node(mut live, mut scene, col.child("compare-entry").child("compare"))?
+        }
+        assert live.state.chrome.drawer.compare.open
+        let probe = PanelProbe {}
+        scene.invalidate()
+        let _ = scene.step_with(live, mut probe, ui.OutlineText {}, draw_live)
+        assert probe.base == .Some(playcaddy.renderer.ink_to_ui_color(live.state.editor.current().palette.surface.opaque()))
+        let nav = col.child("sample").child("navigation")
+        sweep(mut live, mut scene, [nav.child("art"), nav.child("data"), nav.child("another")])?
+        let first = panel_scroll(live).child("groups").child("cover").child("row-0").child("steam-metadata").child("action").child("first")
+        click_node(mut live, mut scene, first)?
+        assert live.state.chrome.drawer.compare.groups[0].cards[0].source == "steam-metadata"
+        assert live.pending.any({ w => w is .Drawer(.Promote(keys, id)) && keys == ["cover"] && id == "steam-metadata" })
+        click_node(mut live, mut scene, nav.child("data"))?
+        assert sample_now(live).tab == .Data
+    }
+}
+
+test "compare: sparse originals get dimensions from bytes and bounded art worker output" {
+    provide { std.sys.MemFs } {
+        let bytes = std.enc.hex_decode_vec(RED_PNG)?
+        let answer = playcaddy.app.CompareAnswer { request: playcaddy.app.CompareRequest { game_id: 7, token: 1, source: "steam-metadata", role: "cover" } }
+        compare_dimensions(mut answer, bytes)
+        assert answer.caption == "1×1 · PNG"
+        let preview = playcaddy.app.PickerPreview { token: 1, role: "cover", bytes }
+        let pic = decode_picker(preview, "")?
+        assert pic.w == 78 && pic.h == 104 && pic.rgba.len() == 78 * 104 * 4
+    }
+}
+
+@tag("gui_native")
+test "compare drawer_refresh: worker persists only the winning role, never temporary refresh switches" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames, NoLinks, NoKeys, playcaddy.app.NoDiscordIpc } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "compare-drawer")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = seed_library(temp.path())?
+        let live = shell_fixture()?
+        let saved = playcaddy.app.default_refresh_prefs()
+        playcaddy.app.toggle_field_lock(mut saved, "logo")
+        let _ = drawer_work(mut app, .MetadataRules(.Some(saved.clone())))?
+        settings_load(mut live, app.settings()?)
+        update_click(mut live, .Menu)
+        update_click(mut live, .Choose(3))
+        update_click(mut live, .Missing)
+        compare_click(mut live, .Open)
+        compare_click(mut live, .First("cover", "steam-metadata"))
+        let .Drawer(ask) = live.pending.pop()? else { fail NotFound {} }
+        drawer_update(mut live, drawer_work(mut app, ask)?)
+        playcaddy.app.promote_source(mut saved, ["cover"], "steam-metadata")
+        assert live.drawer.refresh.saved == saved && !live.drawer.refresh.prefs.missing_only
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        assert playcaddy.app.load_refresh_prefs(mut db) == saved
+    }
+}
+
+@tag("gui_native")
+test "compare: decoded art survives another sample, GPU retirement and Back without a new request" {
+    provide { ui.WindowHost, std.sys.MemFs } {
+        let live = shell_fixture()?
+        let sh = ui.Window.headless(.Dark)
+        dispatch_click(mut live, .Settings, 1)
+        compare_click(mut live, .Open)
+        let .Drawer(.Compare(.Some(req))) = live.pending.pop()? else { fail NotFound {} }
+        let token = req.token
+        let preview = playcaddy.app.PickerPreview { token, role: req.role.clone(), bytes: std.enc.hex_decode_vec(RED_PNG)? }
+        // Decode and service replies can arrive in either order.
+        receive_picker(mut live, token, decode_picker(preview, "")?, mut sh)
+        drawer_update(mut live, .Compared(playcaddy.app.CompareAnswer { request: req, status: .Found }))
+        assert compare_drain(mut live, .Art) == 15
+        // Window.headless has no GPU host and always returns ImageId.none().
+        let .Some(slot) = ui.ExternalSlot.new(1) else { fail NotFound {} }
+        upload_compare(mut live) { pic =>
+            assert pic.rgba.len() == 78 * 104 * 4
+            ui.ImageId.external(slot)
+        }
+        assert live.state.chrome.drawer.picker_images.contains(token)
+        compare_click(mut live, .Another)
+        follow_compare(mut live, mut sh)
+        assert live.state.chrome.drawer.picker_images.is_empty()
+        let count = live.pending.len()
+        compare_click(mut live, .Previous)
+        upload_compare(mut live) { pic =>
+            assert pic.rgba.len() == 78 * 104 * 4
+            ui.ImageId.external(slot)
+        }
+        assert live.state.chrome.drawer.picker_images.contains(token) && live.pending.len() == count
+        release_art(mut sh, mut live.state, mut live.art)
+    }
+}
