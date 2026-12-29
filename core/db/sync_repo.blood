@@ -1,0 +1,644 @@
+/// No settings dump or database backup crosses this boundary. Notes and journal
+/// Markdown are user content, synced verbatim: do not put credentials in them.
+namespace playcaddy.db
+
+// Revision numbers alone cannot distinguish the two children of a fork. Keep
+// the actual parent operation, and both parents for an explicit resolution.
+@derive(Eq, std.Json)
+pub struct FolderDelta {
+    pub schema_version: u64 = 1,
+    pub origin_device_id: str,
+    pub mutation_seq: i64,
+    pub base_rev: i64,
+    pub parent: str = "",
+    pub merge: str = "",
+    pub entity_kind: str,
+    pub entity_key: str,
+    pub payload_json: str,
+    pub deleted: bool,
+}
+
+@derive(std.Json)
+priv struct Removal { deleted: bool, sync_id: str, deleted_at: str }
+@derive(Copy, std.Json)
+priv struct Membership { listed: bool }
+@derive(std.Json)
+priv struct PresetWire { schema_version: u64, preset_key: str, kind: str, name: str, rules_json: str }
+@derive(std.Json)
+pub struct PortableTheme { pub schema_version: u64, pub theme_id: str, pub generation: u64, pub overrides_toml: str }
+
+priv fn operation(d: FolderDelta) -> str { "${d.origin_device_id}:${d.mutation_seq}" }
+
+priv fn valid_device(id: str) -> bool {
+    if id.len() != 36 || !id.starts_with("dev-") { return false }
+    for i in 4..id.len() {
+        let c = id.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn marker(id: str) -> bool {
+    let parts = id.split(":")
+    if parts.len() != 2 || !valid_device(parts[0]) { return false }
+    let seq = std.num.parse_i64(parts[1]) ?? 0
+    seq > 0 && seq < std.i64.MAX && parts[1] == "$seq"
+}
+
+priv fn segment(s: str) -> bool {
+    if !is_valid_sync_id_segment(s) || s.trim() != s { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c is '-' | '_' | '.') { return false }
+    }
+    true
+}
+
+priv fn game_key(key: str) -> bool {
+    let parts = key.split(":")
+    (parts.len() == 2 && parts[0] == "guid" && segment(parts[1])) ||
+    (parts.len() == 3 && parts[0] == "store" && segment(parts[1]) && segment(parts[2]))
+}
+
+priv fn portable_label(s: str) -> bool {
+    s.len() <= 512 && portable_display_text(s)
+}
+
+/// Display punctuation is not an identifier separator. Still exclude machine-local
+/// references, including drive paths and paired environment variable delimiters.
+pub fn portable_display_text(s: str) -> bool {
+    if s.trim_view().starts_with("/") || s.contains("\\") || s.contains("://") { return false }
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    let percent: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '%' {
+            if percent is .Some(start) && i > start+1 && s.byte(start+1) != ' ' && s.byte(i-1) != ' ' { return false }
+            percent = .Some(i)
+        }
+        if i >= 2 && s.byte(i) == '/' && s.byte(i-1) == ':' && std.text.is_ascii_alpha(s.byte(i-2)) { return false }
+    }
+    true
+}
+
+/// Windows package directories and portable theme IDs must agree before staging.
+pub fn portable_package_id(id: str) -> bool {
+    if id.len() > 63 || id.ends_with("-") || !is_valid_portable_theme_id(id) { return false }
+    !reserved_device_name(id)
+}
+
+pub fn reserved_device_name(stem: str) -> bool {
+    stem is "con" | "aux" | "prn" | "nul" ||
+        (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && std.text.is_ascii_digit(stem.byte(3)))
+}
+
+priv fn portable_rules(raw: str) -> bool fails { std.json.Bad } {
+    if raw.len() > 32768 { return false }
+    let doc = std.json.Cursor.new(raw)
+    let seen: Set<str> = []
+    while doc.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if !seen.insert(key.clone()) { return false }
+        if key is "View" | "SortingOrder" | "SortingOrderDirection" {
+            if !portable_label(field.value.as_str()?) { return false }
+            continue
+        }
+        if key != "Settings" { return false }
+        let settings = field.value
+        while settings.next_field()? is .Some(f) {
+            let name = f.key_str()?
+            if !seen.insert(name.clone()) { return false }
+            match name {
+                "UseAndFilteringStyle" | "IsInstalled" | "IsUnInstalled" | "Hidden" | "Favorite" => { let _ = f.value.as_bool()? },
+                "Name" => if !portable_label(f.value.as_str()?) { return false },
+                "Library" | "Platform" | "Genre" | "CompletionStatuses" | "ReleaseYear" | "Source" | "Developer" | "Publisher" |
+                "Category" | "Tag" | "Feature" | "Series" | "Region" | "AgeRating" | "PlayTime" | "LastActivity" | "Added" |
+                "CriticScore" | "CommunityScore" | "UserScore" | "InstallSize" => {
+                    let ids = f.value
+                    let .Some(list) = ids.next_field()? else { return false }
+                    if list.key_str()? != "Ids" || ids.next_field()?.is_some() { return false }
+                    let values = list.value
+                    while values.next_elem()? is .Some(item) {
+                        if !portable_label(item.as_str()?) { return false }
+                    }
+                },
+                _ => return false,
+            }
+        }
+    }
+    if raw_of(std.json.Cursor.new(raw)) != raw { return false }
+    true
+}
+
+priv fn timestamp(s: str) -> bool { s.len() <= 40 && (try std.time.parse_rfc3339(s)).is_ok() }
+
+priv fn setting_body(key: str, raw: str) -> Option<str> {
+    let prefix = "{\"schema_version\":1,\"key\":${std.json.encode(key)},\"value\":"
+    if !raw.starts_with(prefix) || !raw.ends_with("}") { return .None }
+    let value = raw[prefix.len()..raw.len()-1].clone()
+    if validate_portable_setting_json(key, value)? != value { return .None }
+    if key is "appearance.desktop_theme_id" | "appearance.fullscreen_theme_id" {
+        if !portable_package_id(std.json.decode<str>(value) ?? "") { return .None }
+    }
+    .Some(value)
+}
+
+// v1 uses canonical JSON. Re-encoding rejects ignored/duplicate members,
+// including those in nested settings; never pass a permissive decode through.
+priv fn allowed_body(d: FolderDelta) -> bool fails { std.json.Bad } {
+    let raw = d.payload_json
+    let key = d.entity_key
+    if raw.len() > 262144 { return false }
+    if d.deleted {
+        let t = std.json.decode<Removal>(raw)?
+        if !t.deleted || t.sync_id != key || !timestamp(t.deleted_at) || std.json.encode(t) != raw { return false }
+        return match d.entity_kind {
+            "session" | "journal_entry" | "playtime_adjustment" | "filter_preset" => segment(key),
+            "game_override" => game_key(key),
+            "setting_portable" => is_portable_setting_key(key),
+            _ => false,
+        }
+    }
+    match d.entity_kind {
+        "journal_entry" => {
+            let j = std.json.decode<playcaddy.model.SyncJournalDto>(raw)?
+            segment(key) && j.schema_version == 1 && j.entry_id == key && game_key(j.game_sync_key) && j.deleted_at.is_none() &&
+                j.revision > 0 && j.revision < std.i64.MAX && timestamp(j.updated_at) && std.json.encode(j) == raw
+        },
+        "session" => {
+            let s = std.json.decode<playcaddy.model.SyncSessionDto>(raw)?
+            segment(key) && s.schema_version == 1 && s.sync_id == key && game_key(s.game_sync_key) && s.deleted_at.is_none() &&
+                s.duration_s >= 0 && s.duration_s <= 315576000 && (s.origin is "playcaddy" | "gameactivity") &&
+                timestamp(s.started_at) && timestamp(s.updated_at) && std.json.encode(s) == raw
+        },
+        "playtime_adjustment" => {
+            let a = std.json.decode<playcaddy.model.SyncAdjustmentDto>(raw)?
+            segment(key) && a.schema_version == 1 && a.sync_id == key && game_key(a.game_sync_key) && a.deleted_at.is_none() &&
+                a.delta_s >= -3155760000 && a.delta_s <= 3155760000 && portable_label(a.reason) &&
+                timestamp(a.created_at) && timestamp(a.updated_at) && std.json.encode(a) == raw
+        },
+        "game_override" => {
+            let g = std.json.decode<playcaddy.model.SyncGameOverrideDto>(raw)?
+            if g.user_score is .Some(score) && (score < 0 || score > 100) { return false }
+            if g.name is .Some(title) && title.trim().is_empty() { return false }
+            game_key(key) && g.schema_version == 1 && g.game_sync_key == key && portable_label(g.name ?? "") &&
+                portable_label(g.sorting_name ?? "") && portable_label(g.completion_status ?? "") && portable_label(g.release_date ?? "") &&
+                g.tags.len() <= 256 && g.categories.len() <= 256 && !g.tags.any({ t => !portable_label(t) }) &&
+                !g.categories.any({ t => !portable_label(t) }) && std.json.encode(g) == raw
+        },
+        "filter_preset" => {
+            let p = std.json.decode<PresetWire>(raw)?
+            segment(key) && p.schema_version == 1 && p.preset_key == key && is_syncable_preset_kind(p.kind) &&
+                portable_label(p.name) && portable_rules(p.rules_json)? && std.json.encode(p) == raw
+        },
+        "collection" => key.starts_with("playlist:") && game_key(key[9..]) && std.json.encode(std.json.decode<Membership>(raw)?) == raw,
+        "setting_portable" => setting_body(key, raw).is_some(),
+        "theme_override" => {
+            let t = std.json.decode<PortableTheme>(raw)?
+            t.schema_version == 1 && portable_package_id(t.theme_id) && key == "desktop:${t.theme_id}" &&
+                t.generation > 0 && t.generation < std.i64.MAX.to_u64() && t.overrides_toml.len() <= 65536 && std.json.encode(t) == raw
+        },
+        _ => false,
+    }
+}
+
+priv fn valid_delta(d: FolderDelta) -> bool {
+    d.schema_version == 1 && marker(operation(d)) && d.base_rev >= 0 && d.base_rev < 1000000000 &&
+        ((d.base_rev == 0 && d.parent.is_empty()) || (d.base_rev > 0 && marker(d.parent))) &&
+        (d.merge.is_empty() || marker(d.merge)) && d.parent != operation(d) && d.merge != operation(d) &&
+        (allowed_body(d) ?? false)
+}
+
+priv fn state_value(mut db: Database, key: str) -> str needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, "SELECT value_json FROM sync_state WHERE key=?", [val_text(key)], "sync state")?
+    if rows.get(0) is .Some(row) { col_str(row,0) } else { "" }
+}
+
+priv fn put_state(mut db: Database, key: str, value: str) needs { std.sys.Fs } fails { DbError } {
+    let _ = db_exec_params(mut db, "INSERT INTO sync_state(key,value_json) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        [val_text(key),val_text(value)], "sync checkpoint")?
+}
+
+priv fn head_key(kind: str, key: str) -> str { "head:$kind:$key" }
+
+priv fn entity_game(mut db: Database, key: str) -> Option<i64> needs { std.sys.Fs } fails { DbError } {
+    if !game_key(key) { return .None }
+    let parts = key.split(":")
+    let rows = if parts[0] == "guid" {
+        db_query_params(mut db, "SELECT id FROM games WHERE legacy_guid=?", [val_text(parts[1])], "game by GUID")?
+    } else {
+        db_query_params(mut db, "SELECT DISTINCT game_id FROM game_sources WHERE plugin_id=? AND store_game_id=? LIMIT 2", [val_text(parts[1]), val_text(parts[2])], "game by store")?
+    }
+    if rows.rows.len() == 1 { .Some(col_i64(rows.rows[0],0)) } else { .None }
+}
+
+priv fn has_history(mut db: Database,kind: str,key: str) -> bool needs { std.sys.Fs } fails { DbError } {
+    if !state_value(mut db,head_key(kind,key))?.is_empty() { return true }
+    let rows = db_query_params(mut db,"SELECT 1 FROM sync_outbox WHERE entity_kind=? AND entity_key=? LIMIT 1",
+        [val_text(kind),val_text(key)],"existing sync history")?
+    !rows.rows.is_empty()
+}
+
+// Include pre-opt-in entries as well as future transactional changes. Keep
+// local paging cursors out of wire payloads, even for imported v2 records.
+priv fn seed_notes_and_adjustments(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    let after = std.json.decode<str>(state_value(mut db,"notes_after")?) ?? ""
+    let notes = db_query_params(mut db,"""
+        SELECT entry_id,game_sync_key,body_md,revision,updated_at,deleted_at FROM journal_entries
+        WHERE entry_id>? ORDER BY entry_id LIMIT 32
+        """,[val_text(after)],"existing journal")?
+    for r in notes.rows {
+        let id = col_str(r,0)
+        let key = col_str(r,1)
+        if !segment(id) || !game_key(key) || has_history(mut db,"journal_entry",id)? { continue }
+        if col_opt_str(r,5) is .Some(at) {
+            record_sync_tombstone_if_enabled(mut db,SyncTombstoneInput { entity_kind: "journal_entry",entity_key: id.clone(),sync_id: id,now_iso: at.clone() })?
+        } else {
+            let j = playcaddy.model.SyncJournalDto { entry_id: id.clone(),game_sync_key: key,body_md: col_str(r,2),revision: col_i64(r,3),updated_at: col_str(r,4) }
+            record_sync_outbox_if_enabled(mut db,"journal_entry",id,.None,std.json.encode(j))?
+        }
+    }
+    let last = if notes.rows.len() == 32 { col_str(notes.rows[31],0) } else { "" }
+    put_state(mut db,"notes_after",std.json.encode(last))?
+    let cursor = std.num.parse_i64(state_value(mut db,"adjustments_after")?) ?? 0
+    let rows = db_query_params(mut db,"""
+        SELECT id,game_id,sync_id,delta_s,created_at,updated_at,deleted_at,reason FROM playtime_adjustments
+        WHERE id>? ORDER BY id LIMIT 64
+        """,[val_i64(cursor)],"existing adjustments")?
+    for row in rows.rows {
+        let id = col_i64(row,0)
+        let gid = col_i64(row,1)
+        let sid = col_str(row,2)
+        if !sid.is_empty() && has_history(mut db,"playtime_adjustment",sid)? { continue }
+        let .Some(key) = resolve_game_sync_key(mut db,gid)? else { continue }
+        if entity_game(mut db,key)? != .Some(gid) { continue }
+        if sid.is_empty() {
+            sid = random_hex_16(mut db)
+            let _ = db_exec_params(mut db,"UPDATE playtime_adjustments SET sync_id=? WHERE id=?",[val_text(sid),val_i64(id)],"adjustment identity")?
+        }
+        if col_opt_str(row,6) is .Some(at) {
+            record_sync_tombstone_if_enabled(mut db,SyncTombstoneInput { entity_kind: "playtime_adjustment",entity_key: sid.clone(),sync_id: sid,now_iso: at.clone() })?
+        } else {
+            let at = col_str(row,4)
+            if !timestamp(at) || !portable_label(col_str(row,7)) { continue }
+            let updated = col_str(row,5)
+            let a = playcaddy.model.SyncAdjustmentDto { sync_id: sid.clone(),game_sync_key: key,delta_s: col_i64(row,3),created_at: at.clone(),
+                updated_at: if timestamp(updated) { updated } else { at },reason: col_str(row,7) }
+            record_sync_outbox_if_enabled(mut db,"playtime_adjustment",sid,.None,std.json.encode(a))?
+        }
+    }
+    let end = if rows.rows.len() == 64 { col_i64(rows.rows[63],0) } else { 0i64 }
+    put_state(mut db,"adjustments_after","$end")?
+}
+
+// Import keys may themselves contain private data. Only a domain-separated
+// digest leaves the device. Never guess at a match from duration or title.
+priv fn seed_sessions(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    let cursor = std.num.parse_i64(state_value(mut db,"sessions_after")?) ?? 0
+    let rows = db_query_params(mut db, """
+        SELECT id,game_id,external_key,started_at,duration_s,origin,updated_at,sync_id FROM sessions
+        WHERE deleted_at IS NULL AND id>? AND (origin='playcaddy' OR origin='gameactivity') ORDER BY id LIMIT 128
+        """, [val_i64(cursor)], "session backfill")?
+    let last = if rows.rows.len() == 128 { col_i64(rows.rows[127],0) } else { 0i64 }
+    put_state(mut db,"sessions_after","$last")?
+    for row in rows.rows {
+        let id = col_i64(row,0)
+        if col_str(row,5) == "gameactivity" && col_str(row,2).trim().is_empty() { continue }
+        if !col_str(row,7).is_empty() && has_history(mut db,"session",col_str(row,7))? { continue }
+        let gid = col_i64(row,1)
+        let .Some(key) = resolve_game_sync_key(mut db,gid)? else { continue }
+        if entity_game(mut db,key)? != .Some(gid) { continue }
+        let external = col_str(row,2)
+        let sid = col_str(row,7)
+        if sid.is_empty() {
+            sid = if external.is_empty() { random_hex_16(mut db) } else { std.enc.hex_32(std.crypto.sha256("session:v1:$key:$external")) }
+            let taken = db_query_params(mut db, "SELECT 1 FROM sessions WHERE sync_id=? LIMIT 1", [val_text(sid)], "session ambiguity")?
+            if !taken.rows.is_empty() { continue }
+            let _ = db_exec_params(mut db,"UPDATE sessions SET sync_id=? WHERE id=?",[val_text(sid),val_i64(id)],"session identity")?
+        }
+        let at = col_str(row,3)
+        let updated = col_str(row,6)
+        if !timestamp(at) { continue }
+        let dto = playcaddy.model.SyncSessionDto { sync_id: sid.clone(), game_sync_key: key, started_at: at.clone(),
+            duration_s: col_i64(row,4), origin: col_str(row,5), updated_at: if timestamp(updated) { updated } else { at } }
+        record_sync_outbox_if_enabled(mut db,"session",sid,.None,std.json.encode(dto))?
+    }
+}
+
+priv fn remember_head(mut db: Database,d: FolderDelta) needs { std.sys.Fs } fails { DbError } {
+    put_state(mut db,head_key(d.entity_kind,d.entity_key),std.json.encode(d))?
+    write_entity_rev(mut db,d.entity_kind,d.entity_key,d.base_rev+1)?
+}
+
+/// Freeze local parents in the same transaction as the checkpoint. A retry
+/// after rename but before acknowledgement recreates byte-identical content.
+pub fn pending_deltas(mut db: Database, themes: bool) -> Vec<FolderDelta> needs { std.sys.Fs } fails { DbError } {
+    db.with_transaction({ mut tx: Database =>
+        if !sync_enabled(mut tx)? { fail DbError.InvalidArgument("sync off") }
+        seed_sessions(mut tx)?
+        seed_notes_and_adjustments(mut tx)?
+        let rows = db_query_params(mut tx,"SELECT mutation_id,entity_kind,entity_key,payload_json FROM sync_outbox WHERE flushed_at IS NULL AND (? OR entity_kind!='theme_override') ORDER BY rowid LIMIT 128",[val_bool(themes)],"sync queue")?
+        let out: Vec<FolderDelta> = []
+        for r in rows.rows {
+            let id = col_str(r,0)
+            if !marker(id) { fail DbError.InvalidArgument("bad operation") }
+            let frozen = state_value(mut tx,"wire:$id")?
+            if !frozen.is_empty() {
+                let d = std.json.decode<FolderDelta>(frozen) catch { _ => fail DbError.InvalidArgument("bad checkpoint") }
+                if !valid_delta(d) || operation(d) != id { fail DbError.InvalidArgument("bad frozen delta") }
+                out.push(d)
+                continue
+            }
+            let parts = id.split(":")
+            let kind = col_str(r,1)
+            if kind == "game" { kind = "game_override" }
+            let key = col_str(r,2)
+            let raw = col_str(r,3)
+            let previous = state_value(mut tx,head_key(kind,key))?
+            let parent = ""
+            let rev: i64 = 0
+            if !previous.is_empty() {
+                let h = std.json.decode<FolderDelta>(previous) catch { _ => fail DbError.InvalidArgument("bad parent") }
+                parent = operation(h)
+                rev = h.base_rev + 1
+            }
+            let d = FolderDelta { origin_device_id: parts[0].clone(), mutation_seq: std.num.parse_i64(parts[1]) ?? 0,
+                entity_kind: kind, entity_key: key, parent, base_rev: rev, payload_json: raw.clone(), deleted: raw.starts_with("{\"deleted\":true,") }
+            if !valid_delta(d) { fail DbError.InvalidArgument("non-portable change") }
+            put_state(mut tx,"wire:$id",std.json.encode(d))?
+            remember_head(mut tx,d)?
+            out.push(d)
+        }
+        out
+    })?
+}
+
+pub fn acknowledge_delta(mut db: Database,d: FolderDelta) needs { std.sys.Fs } fails { DbError } {
+    let id = operation(d)
+    let at = db_now_iso(mut db)?
+    let _ = db_exec_params(mut db,"UPDATE sync_outbox SET flushed_at=? WHERE mutation_id=? AND flushed_at IS NULL",[val_text(at),val_text(id)],"published delta")?
+}
+
+priv fn store_fields(mut db: Database,g: playcaddy.model.SyncGameOverrideDto) needs { std.sys.Fs } fails { DbError } {
+    let .Some(id) = entity_game(mut db,g.game_sync_key)? else { fail DbError.NotFound("game") }
+    let old = get_game(mut db,id)?
+    let name = g.name ?? old.name.clone()
+    let sort = g.sorting_name ?? old.sorting_name.clone()
+    let _ = db_exec_params(mut db,"""
+        UPDATE games SET name=?,sorting_name=?,description=?,notes=?,release_date=?,user_score=?,is_favorite=?,is_hidden=? WHERE id=?
+        """,[val_text(name),val_text(sort),val_text(g.description ?? old.description.clone()),val_text(g.notes ?? old.notes.clone()),
+        val_text(g.release_date ?? old.release_date.clone()),val_opt_i64(if g.name.is_some() { g.user_score } else { old.user_score }),
+        val_bool(g.is_favorite ?? old.is_favorite),val_bool(g.is_hidden ?? old.is_hidden),val_i64(id)],"apply portable game fields")?
+    if name != old.name || sort != old.sorting_name { sync_fts_row(mut db,id,name,sort)? }
+    if g.is_hidden == .Some(true) { repair_groups_of(mut db,id)? }
+    // A remote change can tighten but never relax local sharing policy.
+    if g.discord_suppress == .Some(true) { set_setting(mut db,"discord.suppress/$id","true")? }
+    if g.completion_status is .Some(status) {
+        let form = load_game_form(mut db,id)?
+        save_terms(mut db,id,"completion_status",form.names("completion_status"),if status.is_empty() { [] } else { [status.clone()] })?
+        if g.name.is_none() {
+            save_terms(mut db,id,"tag",form.names("tag"),g.tags)?
+            save_terms(mut db,id,"category",form.names("category"),g.categories)?
+        }
+    }
+}
+
+priv fn apply_removal(mut db: Database,d: FolderDelta) needs { std.sys.Fs } fails { DbError } {
+    let key = d.entity_key
+    let t = std.json.decode<Removal>(d.payload_json) ?? fail DbError.InvalidArgument("removal")
+    let sql = match d.entity_kind {
+        "journal_entry" => "UPDATE journal_entries SET deleted_at=?1,updated_at=?1,revision=revision+1 WHERE entry_id=?2",
+        "session" => "UPDATE sessions SET deleted_at=?1,updated_at=?1,duration_s=0 WHERE sync_id=?2",
+        "playtime_adjustment" => "UPDATE playtime_adjustments SET deleted_at=?1,updated_at=?1 WHERE sync_id=?2",
+        "filter_preset" => "DELETE FROM collections WHERE ?1 IS NOT NULL AND external_key=?2 AND kind IN ('saved_filter','filter_preset')",
+        "setting_portable" => "DELETE FROM settings WHERE ?1 IS NOT NULL AND key=?2",
+        "game_override" => "",
+        _ => fail DbError.InvalidArgument("removal kind"),
+    }
+    if !sql.is_empty() {
+        let _ = db_exec_params(mut db,sql,[val_text(t.deleted_at),val_text(key)],"apply tombstone")?
+    } else if entity_game(mut db,key)? is .Some(gid) {
+        delete_game(mut db,gid)?
+    }
+    let _ = db_exec_params(mut db,"""
+        INSERT INTO sync_tombstones(entity_kind,entity_key,sync_id,deleted_at,device_id,seq) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(entity_kind,entity_key) DO UPDATE SET deleted_at=excluded.deleted_at,device_id=excluded.device_id,seq=excluded.seq
+        """,[val_text(if d.entity_kind == "game_override" { "game" } else { d.entity_kind.clone() }),val_text(key),val_text(key),val_text(t.deleted_at),val_text(d.origin_device_id),val_i64(d.mutation_seq)],"retain tombstone")?
+}
+
+priv fn stage_theme(mut db: Database,raw: str) needs { std.sys.Fs } fails { DbError } {
+    if get_setting(mut db,"sync.theme_pending")?.is_some() { fail DbError.Constraint("pending theme") }
+    let generation = get_setting(mut db,"appearance.theme_commit_generation")? ?? "0"
+    set_setting(mut db,"sync.theme_pending",std.json.encode<Vec<str>>([generation,raw.clone()]))?
+}
+
+// A generation race is between active themes, not necessarily two mutations
+// of the same package. Preserve the actual portable documents for local review.
+pub fn recover_theme_conflict(mut db: Database,pending: str,expected: u64,remote: str) needs { std.sys.Fs } fails { DbError } {
+    db.with_transaction({ mut tx: Database =>
+        if get_setting(mut tx,"sync.theme_pending")? != .Some(pending.clone()) { fail DbError.Constraint("pending theme changed") }
+        let current = get_setting(mut tx,"appearance.theme_commit_generation")? ?? "0"
+        let generation = std.json.decode<u64>(current) ?? fail DbError.Constraint("bad generation")
+        // Never consume a retryable filesystem or DB failure as a conflict.
+        if generation == expected { fail DbError.Constraint("theme not committed") }
+        let t = std.json.decode<PortableTheme>(remote) ?? fail DbError.Constraint("bad theme")
+        let latest = db_query(mut tx,"SELECT payload_json FROM sync_outbox WHERE entity_kind='theme_override' ORDER BY rowid DESC LIMIT 1","local theme")?
+        let active = get_setting(mut tx,"appearance.desktop_theme_id")? ?? ""
+        let local = PortableTheme { schema_version: 1,theme_id: std.json.decode<str>(active) ?? "",generation,overrides_toml: "" }
+        if latest.get(0) is .Some(row) {
+            let saved = std.json.decode<PortableTheme>(col_str(row,0)) ?? fail DbError.Constraint("bad local theme")
+            if saved.generation == generation { local = saved }
+        }
+        let at = db_now_iso(mut tx)?
+        let _ = db_exec_params(mut tx,"INSERT INTO sync_conflicts(conflict_id,entity_kind,entity_key,local_json,remote_json,detected_at) VALUES(?,'theme_override',?,?,?,?)",
+            [val_text("theme-generation:$generation"),val_text("desktop:${t.theme_id}"),val_text(std.json.encode(local)),val_text(remote),val_text(at)],"theme generation conflict")?
+        delete_setting(mut tx,"sync.theme_pending")?
+    })?
+}
+
+priv fn store_payload(mut db: Database,d: FolderDelta) needs { std.sys.Fs } fails { DbError } {
+    if d.deleted { apply_removal(mut db,d)?; return }
+    let key = d.entity_key
+    let raw = d.payload_json
+    let invalid = DbError.InvalidArgument("invalid delta")
+    match d.entity_kind {
+        "journal_entry" => {
+            let j = std.json.decode<playcaddy.model.SyncJournalDto>(raw) ?? fail invalid
+            let gid = entity_game(mut db,j.game_sync_key)?
+            let changed = db_exec_params(mut db,"""
+                INSERT INTO journal_entries(entry_id,game_id,game_sync_key,body_md,revision,updated_at) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(entry_id) DO UPDATE SET body_md=excluded.body_md,revision=journal_entries.revision+1,
+                updated_at=excluded.updated_at,deleted_at=NULL WHERE journal_entries.game_sync_key=excluded.game_sync_key
+                """,[val_text(key),val_opt_i64(gid),val_text(j.game_sync_key),val_text(j.body_md),val_i64(j.revision),val_text(j.updated_at)],"apply journal")?
+            if changed != 1 { fail DbError.Constraint("journal identity") }
+        },
+        "session" => {
+            let s = std.json.decode<playcaddy.model.SyncSessionDto>(raw) ?? fail invalid
+            let .Some(gid) = entity_game(mut db,s.game_sync_key)? else { fail DbError.NotFound("game") }
+            let changed = db_exec_params(mut db,"""
+                INSERT INTO sessions(sync_id,game_id,started_at,duration_s,origin,updated_at) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(sync_id) WHERE sync_id IS NOT NULL DO UPDATE SET started_at=excluded.started_at,duration_s=excluded.duration_s,
+                updated_at=excluded.updated_at,deleted_at=NULL WHERE sessions.game_id=excluded.game_id AND sessions.origin=excluded.origin
+                """,[val_text(key),val_i64(gid),val_text(s.started_at),val_i64(s.duration_s),val_text(s.origin),val_text(s.updated_at)],"apply session")?
+            if changed != 1 { fail DbError.Constraint("session identity") }
+        },
+        "playtime_adjustment" => {
+            let a = std.json.decode<playcaddy.model.SyncAdjustmentDto>(raw) ?? fail invalid
+            let .Some(gid) = entity_game(mut db,a.game_sync_key)? else { fail DbError.NotFound("game") }
+            let changed = db_exec_params(mut db,"""
+                INSERT INTO playtime_adjustments(sync_id,game_id,delta_s,reason,created_at,updated_at) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(sync_id) WHERE sync_id IS NOT NULL DO UPDATE SET delta_s=excluded.delta_s,reason=excluded.reason,
+                updated_at=excluded.updated_at,deleted_at=NULL WHERE playtime_adjustments.game_id=excluded.game_id
+                """,[val_text(key),val_i64(gid),val_i64(a.delta_s),val_text(a.reason),val_text(a.created_at),val_text(a.updated_at)],"apply adjustment")?
+            if changed != 1 { fail DbError.Constraint("adjustment identity") }
+        },
+        "game_override" => store_fields(mut db,std.json.decode<playcaddy.model.SyncGameOverrideDto>(raw) ?? fail invalid)?,
+        "filter_preset" => {
+            let p = std.json.decode<PresetWire>(raw) ?? fail invalid
+            let _ = upsert_collection(mut db,CollectionRecord { id: 0,external_key: .Some(key.clone()),kind: p.kind,name: p.name,rules_json: p.rules_json,origin: "playcaddy" })?
+        },
+        "collection" => {
+            let .Some(gid) = entity_game(mut db,key[9..])? else { fail DbError.NotFound("game") }
+            let m = std.json.decode<Membership>(raw) ?? fail invalid
+            set_in_playlist(mut db,gid,m.listed)?
+        },
+        "setting_portable" => {
+            let .Some(body) = setting_body(key,raw) else { fail invalid }
+            set_setting(mut db,key,body)?
+        },
+        "theme_override" => stage_theme(mut db,raw)?,
+        _ => fail invalid,
+    }
+}
+
+// Disable the local hooks only inside the same write transaction. Other
+// readers never see this state and an error rolls the entire operation back.
+priv fn install_remote(mut db: Database,d: FolderDelta) needs { std.sys.Fs } fails { DbError } {
+    set_setting(mut db,"sync.enabled","false")?
+    store_payload(mut db,d)?
+    set_setting(mut db,"sync.enabled","true")?
+    remember_head(mut db,d)?
+}
+
+priv fn known(mut db: Database,id: str) -> bool needs { std.sys.Fs } fails { DbError } {
+    if !db_query_params(mut db,"SELECT 1 FROM sync_outbox WHERE mutation_id=?",[val_text(id)],"local operation")?.rows.is_empty() { return true }
+    let rows = db_query_params(mut db,"SELECT 1 FROM sync_applied_ops WHERE mutation_id=?",[val_text(id)],"deduplicate delta")?
+    !rows.rows.is_empty()
+}
+
+priv fn unsealed(mut db: Database,d: FolderDelta) -> bool needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db,"SELECT mutation_id FROM sync_outbox WHERE flushed_at IS NULL AND (entity_kind=? OR entity_kind=?) AND entity_key=?",
+        [val_text(d.entity_kind),val_text(if d.entity_kind == "game_override" { "game" } else { d.entity_kind.clone() }),val_text(d.entity_key)],"local changes")?
+    for r in rows.rows {
+        if state_value(mut db,"wire:${col_str(r,0)}")?.is_empty() { return true }
+    }
+    false
+}
+
+/// Returns false for a replay. Missing ancestors or ambiguous games stay
+/// unacknowledged in the immutable folder for a later pass, including restart.
+pub fn receive_delta(mut db: Database,d: FolderDelta) -> bool needs { std.sys.Fs } fails { DbError } {
+    if !valid_delta(d) { fail DbError.InvalidArgument("bad delta") }
+    db.with_transaction({ mut tx: Database =>
+        let id = operation(d)
+        if known(mut tx,id)? {
+            if state_value(mut tx,"wire:$id")? != std.json.encode(d) { fail DbError.Constraint("operation id reused") }
+            return false
+        }
+        if !sync_enabled(mut tx)? || unsealed(mut tx,d)? { fail DbError.Constraint("local change pending") }
+        for parent in [d.parent.clone(),d.merge.clone()] {
+            if parent.is_empty() { continue }
+            let raw = state_value(mut tx,"wire:$parent")?
+            let p = std.json.decode<FolderDelta>(raw) ?? fail DbError.NotFound("parent")
+            if p.entity_key != d.entity_key || p.entity_kind != d.entity_kind ||
+                (parent == d.parent && p.base_rev+1 != d.base_rev) { fail DbError.Constraint("unrelated parent") }
+        }
+        let current = state_value(mut tx,head_key(d.entity_kind,d.entity_key))?
+        let at = db_now_iso(mut tx)?
+        let local = ""
+        let rev: i64 = 0
+        let same = false
+        if !current.is_empty() {
+            let h = std.json.decode<FolderDelta>(current) ?? fail DbError.Constraint("bad head")
+            local = operation(h)
+            rev = h.base_rev + 1
+            same = h.payload_json == d.payload_json
+        }
+        if (d.parent == local && d.base_rev == rev) || (!d.merge.is_empty() && d.merge == local) {
+            install_remote(mut tx,d)?
+            if !d.merge.is_empty() {
+                let _ = db_exec_params(mut tx,"UPDATE sync_conflicts SET resolved_at=? WHERE conflict_id IN (?,?) AND entity_kind=? AND entity_key=? AND resolved_at IS NULL",
+                    [val_text(at),val_text(d.merge),val_text(d.parent),val_text(d.entity_kind),val_text(d.entity_key)],"ack merge")?
+            }
+        } else if same {
+            remember_head(mut tx,d)?
+        } else {
+            let _ = db_exec_params(mut tx,"INSERT INTO sync_conflicts(conflict_id,entity_kind,entity_key,local_json,remote_json,detected_at) VALUES(?,?,?,?,?,?)",
+                [val_text(id),val_text(d.entity_kind),val_text(d.entity_key),val_text(current),val_text(std.json.encode(d)),val_text(at)],"preserve fork")?
+        }
+        put_state(mut tx,"wire:$id",std.json.encode(d))?
+        let _ = db_exec_params(mut tx,"INSERT INTO sync_applied_ops(mutation_id,source_device_id,applied_at) VALUES(?,?,?)",[val_text(id),val_text(d.origin_device_id),val_text(at)],"ack delta")?
+        true
+    })?
+}
+
+pub fn unresolved_deltas(mut db: Database) -> Vec<playcaddy.model.SyncConflict> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(mut db,"SELECT conflict_id,entity_kind,entity_key,local_json,remote_json,detected_at FROM sync_conflicts WHERE resolved_at IS NULL ORDER BY detected_at,conflict_id LIMIT 128","forks")?
+    [playcaddy.model.SyncConflict { conflict_id: col_str(r,0),entity_kind: col_str(r,1),entity_key: col_str(r,2),local_json: col_str(r,3),remote_json: col_str(r,4),detected_at: col_str(r,5) } for r in rows.rows]
+}
+
+pub fn resolve_delta(mut db: Database,id: str,choice: playcaddy.model.SyncConflictResolution,dismiss: bool = false) needs { std.sys.Fs } fails { DbError } {
+    db.with_transaction({ mut tx: Database =>
+        let rows = db_query_params(mut tx,"SELECT local_json,remote_json FROM sync_conflicts WHERE conflict_id=? AND resolved_at IS NULL",[val_text(id)],"reviewed fork")?
+        let .Some(r) = rows.get(0) else { fail DbError.NotFound("fork") }
+        if id.starts_with("theme-generation:") {
+            if !sync_enabled(mut tx)? { fail DbError.Constraint("sync off") }
+            if !dismiss && choice == .KeepRemote {
+                let gen = get_setting(mut tx,"appearance.theme_commit_generation")? ?? "0"
+                if id != "theme-generation:$gen" { fail DbError.Constraint("stale resolution") }
+                stage_theme(mut tx,col_str(r,1))?
+            }
+            let now = db_now_iso(mut tx)?
+            let _ = db_exec_params(mut tx,"UPDATE sync_conflicts SET resolved_at=? WHERE conflict_id=?",[val_text(now),val_text(id)],"close theme conflict")?
+            return
+        }
+        let local = std.json.decode<FolderDelta>(col_str(r,0)) ?? fail DbError.Constraint("missing local head")
+        let remote = std.json.decode<FolderDelta>(col_str(r,1)) ?? fail DbError.Constraint("missing remote head")
+        if !sync_enabled(mut tx)? || !valid_delta(local) || !valid_delta(remote) || unsealed(mut tx,local)? ||
+            state_value(mut tx,head_key(local.entity_kind,local.entity_key))? != col_str(r,0) { fail DbError.Constraint("stale resolution") }
+        if dismiss {
+            // Dismiss is strictly local: archive the pair without generating a
+            // winner on other devices or erasing either version from history.
+            let now = db_now_iso(mut tx)?
+            let _ = db_exec_params(mut tx,"UPDATE sync_conflicts SET resolved_at=? WHERE conflict_id=? AND resolved_at IS NULL",[val_text(now),val_text(id)],"dismiss fork")?
+            return
+        }
+        let (device,seq,at) = next_sync_marker(mut tx,"")?
+        let picked = if choice == .KeepLocal { local.clone() } else { remote.clone() }
+        picked.parent = operation(local)
+        picked.merge = operation(remote)
+        picked.origin_device_id = device
+        picked.mutation_seq = seq
+        picked.base_rev = local.base_rev+1
+        if choice == .KeepRemote { install_remote(mut tx,picked)? } else { remember_head(mut tx,picked)? }
+        put_state(mut tx,"wire:${operation(picked)}",std.json.encode(picked))?
+        let _ = db_exec_params(mut tx,"INSERT INTO sync_outbox(mutation_id,entity_kind,entity_key,base_rev,payload_json,created_at) VALUES(?,?,?,?,?,?)",
+            [val_text(operation(picked)),val_text(picked.entity_kind),val_text(picked.entity_key),val_i64(picked.base_rev),val_text(picked.payload_json),val_text(at)],"publish merge")?
+        let _ = db_exec_params(mut tx,"UPDATE sync_conflicts SET resolved_at=? WHERE conflict_id=?",[val_text(at),val_text(id)],"close fork")?
+    })?
+}
+
+pub fn folder_status(mut db: Database) -> playcaddy.model.SyncStatus needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(mut db,"SELECT (SELECT count(*) FROM sync_outbox WHERE flushed_at IS NULL),(SELECT count(*) FROM sync_conflicts WHERE resolved_at IS NULL)","sync counts")?
+    let .Some(r) = rows.get(0) else { fail DbError.Sql("missing sync counts") }
+    let forks = col_i64(r,1).to_u64()
+    playcaddy.model.SyncStatus { health: if !sync_enabled(mut db)? { .Disabled } else if forks > 0 { .ConflictPending } else { .Idle },
+        pending_outbox: col_i64(r,0).to_u64(), unresolved_conflicts: forks,device_id: std.json.decode<str>(state_value(mut db,"device_id")?) ?? "",
+        last_sync_at: std.json.decode<str>(state_value(mut db,"last_sync_at")?) ?? "" }
+}
+
+pub fn finish_folder_pass(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    let at = db_now_iso(mut db)?
+    put_state(mut db,"last_sync_at",std.json.encode(at))?
+}

@@ -1,0 +1,190 @@
+namespace playcaddy.db
+
+priv fn sync_fixture(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    set_setting(mut db,"sync.enabled","true")?
+}
+
+test "sync game titles keep punctuation and hiding a primary promotes its duplicate" {
+    provide { std.sys.MemFs,std.sys.Clock.Test } {
+        let source = Database.open_memory()?
+        defer Database.close(move source)
+        sync_fixture(mut source)?
+        let id = insert_game(mut source,sample_game("Old","abc"))?
+        update_game_editor_fields(mut source,GameEditorPatch {
+            game_id: id, name: "The Witcher 3: Wild Hunt", sorting_name: "Fate/stay night",
+            description: "", notes: "", install_directory: "", release_date: "", links_json: "",
+            user_score: .None, critic_score: .None, community_score: .None,
+            is_installed: false, is_favorite: true, is_hidden: true,
+        })?
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        sync_fixture(mut db)?
+        let first = insert_game(mut db,sample_game("Old","abc"))?
+        let second = insert_game(mut db,sample_game("Other","def"))?
+        let group = insert_duplicate_group(mut db,"pair")?
+        upsert_duplicate_member(mut db,DuplicateMemberRecord { group_id: group.id,game_id: first,is_primary: true })?
+        upsert_duplicate_member(mut db,DuplicateMemberRecord { group_id: group.id,game_id: second,is_primary: false })?
+        assert receive_delta(mut db,pending_deltas(mut source,true)?[0])?
+        let game = get_game(mut db,first)?
+        assert game.name == "The Witcher 3: Wild Hunt" && game.sorting_name == "Fate/stay night" && game.is_hidden
+        assert list_duplicate_members(mut db,group.id)?[0].game_id == second
+    }
+}
+
+test "sync reordered deltas wait for their parent; duplicate delivery and clock skew cannot rewind" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let source = Database.open_memory()?
+        defer Database.close(move source)
+        sync_fixture(mut source)?
+        set_setting(mut source,"general.start_view","1")?
+        set_setting(mut source,"general.start_view","3")?
+        db_exec(mut source,"UPDATE sync_outbox SET created_at='1900' WHERE base_rev=1","skew")?
+        let out = pending_deltas(mut source,true)?
+        assert out.len() == 2 && out[1].parent == operation(out[0])
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        sync_fixture(mut db)?
+        assert (try receive_delta(mut db,out[1])).is_err()
+        set_setting(mut db,"general.start_view","1")?
+        let local = pending_deltas(mut db,true)?[0].clone()
+        acknowledge_delta(mut db,local)?
+        assert receive_delta(mut db,out[0])? && receive_delta(mut db,out[1])?
+        assert !receive_delta(mut db,out[0])? && get_setting(mut db,"general.start_view")? == .Some("3")
+        assert unresolved_deltas(mut db)?.is_empty() && folder_status(mut db)?.pending_outbox == 0
+        assert count_of(mut db,"SELECT count(*) FROM sync_outbox")? == 1
+        assert count_of(mut db,"SELECT count(*) FROM sync_applied_ops")? == 2
+    }
+}
+
+test "sync concurrent journal edit vs delete retains both, refuses stale resolution and survives restart" {
+    provide { std.sys.MemFs,std.sys.Clock.Test } {
+        let a = Database.open_memory()?
+        defer Database.close(move a)
+        sync_fixture(mut a)?
+        let _ = save_journal_entry(mut a,"note",.None,"guid:abc","first",0)?
+        let first = pending_deltas(mut a,true)?[0].clone()
+        acknowledge_delta(mut a,first)?
+        let _ = delete_journal_entry(mut a,"note",1)?
+        let deletion = pending_deltas(mut a,true)?[0].clone()
+        {
+            let b = Database.open_file("/sync.db")?
+            defer Database.close(move b)
+            sync_fixture(mut b)?
+            assert receive_delta(mut b,first)?
+            let _ = save_journal_entry(mut b,"note",.None,"guid:abc","edited",1)?
+            let _ = pending_deltas(mut b,true)?
+            assert receive_delta(mut b,deletion)?
+        }
+        let b = Database.open_ready("/sync.db")?
+        defer Database.close(move b)
+        sync_fixture(mut b)?
+        assert !receive_delta(mut b,deletion)?
+        let forks = unresolved_deltas(mut b)?
+        assert forks.len() == 1 && forks[0].local_json.contains("edited") && forks[0].remote_json.contains("deleted_at")
+        resolve_delta(mut b,forks[0].conflict_id,.KeepRemote)?
+        assert (try resolve_delta(mut b,forks[0].conflict_id,.KeepLocal)).is_err()
+        assert count_of(mut b,"SELECT count(*) FROM journal_entries WHERE deleted_at IS NOT NULL")? == 1
+        assert count_of(mut b,"SELECT count(*) FROM sync_tombstones")? == 1
+    }
+}
+
+test "sync session identity ignores local ID, historical sessions never count as native and missing keys stay local" {
+    provide { std.sys.MemFs,std.sys.Clock.Test } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        sync_fixture(mut db)?
+        let id = insert_game(mut db,sample_game("Game","abc"))?
+        db_exec(mut db,"INSERT INTO sessions(game_id,external_key,started_at,duration_s,origin) VALUES($id,'external-secret','2024-01-02T03:04:05Z',30,'gameactivity'),($id,NULL,'2024-01-02T03:04:05Z',30,'gameactivity')","history")?
+        let out = pending_deltas(mut db,true)?
+        assert out.len() == 1 && !std.json.encode(out).contains("external-secret")
+        let other = Database.open_memory()?
+        defer Database.close(move other)
+        sync_fixture(mut other)?
+        let _ = insert_game(mut other,sample_game("Other","def"))?
+        let gid = insert_game(mut other,sample_game("Game","abc"))?
+        assert gid != id && receive_delta(mut other,out[0])?
+        assert sum_active_imported_sessions_playtime_s(mut other,gid)? == 30
+        assert sum_active_native_playtime_s(mut other,gid)? == 0
+    }
+}
+
+test "sync denies raw settings, trusted grants, executable hooks, DPAPI, local paths and unknown nested fields" {
+    provide { std.sys.MemFs,std.sys.Clock.Test } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        sync_fixture(mut db)?
+        for key in ["sync.folder_path","plugins.trusted_worker_consents","dpapi","game/7/extra","captures","roms","hostname"] {
+            set_setting(mut db,key,std.json.encode("C:/private/secret.ps1"))?
+        }
+        set_setting(mut db,"general.start_view","1")?
+        let out = pending_deltas(mut db,true)?
+        assert out.len() == 1 && !std.json.encode(out).contains("private")
+        let bad = out[0].clone()
+        bad.entity_kind = "script"
+        assert !valid_delta(bad)
+        bad.entity_kind = "game_override"
+        bad.entity_key = "guid:abc"
+        bad.payload_json = r#"{"game_sync_key":"guid:abc","script":"secret"}"#
+        assert !valid_delta(bad) && !game_key("local:1") && !game_key("store:app:C:/secret")
+        assert !portable_rules(r#"{"Settings":{"Tag":{"Ids":["a"],"script":"secret"}}}"#)?
+        for s in ["C:/secret","D:\\Games","/etc/file","https://site","%APPDATA%","tag\nline"] {
+            assert !portable_label(s)
+        }
+        assert portable_label("Half-Life 2: Episode One") && portable_label("50% / 100%")
+        assert !portable_rules(r#"{"Settings":{"Name":"C:/secret"}}"#)?
+        for id in ["theme-","con","lpt1","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+            let t = PortableTheme { schema_version: 1,theme_id: id.clone(),generation: 1,overrides_toml: "" }
+            bad.entity_kind = "theme_override"
+            bad.entity_key = "desktop:$id"
+            bad.payload_json = std.json.encode(t)
+            assert !valid_delta(bad)
+        }
+    }
+}
+
+test "sync native session, adjustment, favorite and preset apply transactionally without echo or paths" {
+    provide { std.sys.MemFs,std.sys.Clock.Test } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        sync_fixture(mut db)?
+        let id = insert_game(mut db,sample_game("Game","abc"))?
+        set_game_favorite(mut db,id,true)?
+        let _ = insert_tracked_session(mut db,id,"2026-01-02T03:04:05Z",42,"playcaddy")?
+        let _ = insert_playtime_adjustment(mut db,id,7,"manual")?
+        let _ = upsert_collection(mut db,CollectionRecord { id: 0,kind: "saved_filter",external_key: .None,name: "Favorites",rules_json: r#"{"Settings":{"Favorite":true}}"#,origin: "playcaddy" })?
+        let changes = pending_deltas(mut db,true)?
+        assert changes.len() == 4 && !std.json.encode(changes).contains("Games")
+        let other = Database.open_memory()?
+        defer Database.close(move other)
+        sync_fixture(mut other)?
+        let gid = insert_game(mut other,sample_game("Game","abc"))?
+        db_exec(mut other,"CREATE TRIGGER reject_op BEFORE INSERT ON sync_applied_ops BEGIN SELECT RAISE(ABORT,'fail'); END;","injection")?
+        assert (try receive_delta(mut other,changes[0])).is_err() && !get_game(mut other,gid)?.is_favorite
+        db_exec(mut other,"DROP TRIGGER reject_op","restore")?
+        for d in changes { assert receive_delta(mut other,d)? }
+        assert get_game(mut other,gid)?.is_favorite && sum_active_native_playtime_s(mut other,gid)? == 42
+        assert sum_playtime_adjustments_s(mut other,gid)? == 7 && list_collections(mut other,"saved_filter")?.len() == 1
+        assert pending_deltas(mut other,true)?.is_empty()
+    }
+}
+
+test "sync resolution cannot overwrite a newer local edit; dismiss archives both versions without publishing" {
+    provide { std.sys.MemFs,std.sys.Clock.Test } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        sync_fixture(mut db)?
+        set_setting(mut db,"general.start_view","1")?
+        let out = pending_deltas(mut db,true)?
+        let fork = out[0].clone()
+        fork.origin_device_id = "dev-0123456789abcdef0123456789abcdef"
+        fork.payload_json = r#"{"schema_version":1,"key":"general.start_view","value":2}"#
+        assert receive_delta(mut db,fork)?
+        resolve_delta(mut db,operation(fork),.KeepLocal,true)?
+        assert unresolved_deltas(mut db)?.is_empty() && pending_deltas(mut db,true)?.len() == 1
+        fork.mutation_seq = 2
+        assert receive_delta(mut db,fork)?
+        set_setting(mut db,"general.start_view","3")?
+        assert (try resolve_delta(mut db,operation(fork),.KeepRemote)).is_err()
+        assert get_setting(mut db,"general.start_view")? == .Some("3")
+    }
+}

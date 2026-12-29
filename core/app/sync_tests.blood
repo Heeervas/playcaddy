@@ -1,0 +1,137 @@
+namespace playcaddy.app
+
+test "sync offline and interrupted publication keeps frozen bytes and resumes without replacing a collision" {
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        let app = AppRuntime.open("/profile",Startup {},"locales")?
+        let (_,err) = configure_sync(app,playcaddy.model.SyncConfig { enabled: true,folder_path: "/shared" })
+        assert err.is_none()
+        let d = {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            playcaddy.db.set_setting(mut db,"general.start_view","2")?
+            playcaddy.db.pending_deltas(mut db,true)?[0].clone()
+        }
+        assert run_sync_pass(app,false).status.pending_outbox == 1
+        std.sys.Fs.make_dir_all("/shared")?
+        let path = std.path.join("/shared",delta_name(d))
+        std.sys.write_text("$path.tmp","partial")?
+        std.sys.write_text(path,"collision")?
+        assert run_sync_pass(app,false).error.is_some() && std.sys.Fs.read_text(path)? == "collision"
+        std.sys.Fs.remove(path)?
+        publish_delta("/shared",d)?
+        // Simulate process loss after atomic rename, before the DB ack.
+        let done = run_sync_pass(app,false)
+        assert done.error.is_none() && done.status.pending_outbox == 0 && std.sys.Fs.read_text(path)? == std.json.encode(d)
+        assert run_sync_pass(app,true).cancelled
+    }
+}
+
+test "sync two profiles round trip 12 sequential edits in one pass without echo or replay invalidation" {
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.Fs.make_dir_all("/exchange")?
+        let a = AppRuntime.open("/a",Startup {},"locales")?
+        let b = AppRuntime.open("/b",Startup {},"locales")?
+        let config = playcaddy.model.SyncConfig { enabled: true,folder_path: "/exchange" }
+        let (one,_) = configure_sync(a,config)
+        let (two,_) = configure_sync(b,config)
+        assert !one.device_id.is_empty() && one.device_id != two.device_id
+        {
+            let db = a.database()?
+            defer playcaddy.db.Database.close(move db)
+            for i in 0..12u64 {
+                playcaddy.db.set_setting(mut db,"general.start_view",std.json.encode(i%4))?
+            }
+        }
+        assert run_sync_pass(a,false).error.is_none()
+        let received = run_sync_pass(b,false)
+        assert received.error.is_none() && received.invalidate && received.status.pending_outbox == 0
+        assert received.progress == 12 && received.total == 12 && received.status.unresolved_conflicts == 0
+        assert !run_sync_pass(b,false).invalidate
+        let db = b.database()?
+        defer playcaddy.db.Database.close(move db)
+        assert playcaddy.db.get_setting(mut db,"general.start_view")? == .Some("3")
+    }
+}
+
+priv const SYNC_A: str = "dev-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const SYNC_B: str = "dev-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+test "sync retries alternating devices in one pass and holds the cursor on a missing parent" {
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        std.sys.Fs.make_dir_all("/shared")?
+        let app = AppRuntime.open("/profile",Startup {},"locales")?
+        let (_,err) = configure_sync(app,playcaddy.model.SyncConfig { enabled: true,folder_path: "/shared" })
+        assert err.is_none()
+        let parent = ""
+        for i in 0..6i64 {
+            let device = if i%2 == 0 { SYNC_A.clone() } else { SYNC_B.clone() }
+            let seq = i/2+1
+            let d = playcaddy.db.FolderDelta { origin_device_id: device.clone(),mutation_seq: seq,base_rev: i,
+                parent,entity_kind: "setting_portable",entity_key: "general.start_view",deleted: false,
+                payload_json: "{\"schema_version\":1,\"key\":\"general.start_view\",\"value\":${i%4}}" }
+            publish_delta("/shared",d)?
+            parent = "$device:$seq"
+        }
+        let first = "/shared/${SYNC_A}-1.pcdelta"
+        let bytes = std.sys.Fs.read_text(first)?
+        std.sys.Fs.remove(first)?
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            playcaddy.db.set_setting(mut db,"sync.after",std.json.encode("dev-0"))?
+        }
+        assert run_sync_pass(app,false).error.is_some()
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_setting(mut db,"sync.after")? == .Some(std.json.encode("dev-0"))
+        }
+        std.sys.write_text(first,bytes)?
+        let done = run_sync_pass(app,false)
+        assert done.error.is_none() && done.progress == 6 && done.status.unresolved_conflicts == 0
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        assert playcaddy.db.get_setting(mut db,"general.start_view")? == .Some("1")
+    }
+}
+
+test "sync preserves a concurrent theme commit and can apply a remote override from another base" {
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        std.sys.Fs.make_dir_all("/shared")?
+        let app = AppRuntime.open("/profile",Startup {},"locales")?
+        let (_,err) = configure_sync(app,playcaddy.model.SyncConfig { enabled: true,folder_path: "/shared" })
+        assert err.is_none() && app.theme.meta.id != "remote"
+        let text = "base = \"remote\"\n\n[tokens.effects]\nmotion = true\n"
+        let t = playcaddy.db.PortableTheme { schema_version: 1,theme_id: "remote",generation: 1,overrides_toml: text.clone() }
+        let d = playcaddy.db.FolderDelta { origin_device_id: SYNC_A.clone(),mutation_seq: 1,base_rev: 0,
+            entity_kind: "theme_override",entity_key: "desktop:remote",payload_json: std.json.encode(t),deleted: false }
+        assert !canonical_theme(playcaddy.db.PortableTheme { overrides_toml: "$text# local annotation",..t.clone() })
+        assert !canonical_theme(playcaddy.db.PortableTheme { theme_id: "mismatch",..t.clone() })
+        publish_delta("/shared",d)?
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.receive_delta(mut db,d)?
+        }
+        let local = ThemeCommitRequest { source: .ThemeEditor,theme_id: "local",expected_generation: 0,update_desktop_theme_id: true }
+        assert commit_theme_overrides(app,local).is_ok()
+        let done = run_sync_pass(app,false)
+        assert done.error.is_none() && done.status.unresolved_conflicts == 1 && read_theme_commit_generation(app) == 1
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_setting(mut db,"sync.theme_pending")?.is_none()
+            assert playcaddy.db.get_setting(mut db,"appearance.desktop_theme_id")? == .Some(std.json.encode("local"))
+        }
+        let (forks,_) = list_sync_conflicts(app)
+        assert forks[0].local_json.contains("local") && forks[0].remote_json.contains("remote")
+        assert resolve_sync_conflict(app,forks[0].conflict_id,.KeepRemote).is_none()
+        assert std.sys.Fs.read_text("/profile/customnovax.overrides.toml")? == text
+        assert run_sync_pass(app,false).status.unresolved_conflicts == 0 && read_theme_commit_generation(app) == 2
+    }
+}

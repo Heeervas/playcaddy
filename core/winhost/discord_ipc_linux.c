@@ -1,4 +1,5 @@
-/* Non-Windows unsupported stub for Discord IPC so Linux builds link cleanly.
+#ifndef _WIN32
+/* Non-Windows unsupported implementation for Discord IPC so Linux builds link cleanly.
  * Status codes: 0 = Ok, 1 = NotRunning, 2 = Unsupported, 3 = Busy, -1 = Error.
  */
 #include <stddef.h>
@@ -25,3 +26,4 @@ int32_t pc_discord_clear_activity(uint32_t timeout_ms) {
 void pc_discord_close(void) {
     /* No-op */
 }
+#endif

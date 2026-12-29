@@ -1,28 +1,198 @@
-/* Wave 2.5 compilable Windows stub for native zero-DLL Discord IPC (`\\.\pipe\discord-ipc-0..9`).
- * Track 3B replaces this stub with overlapped Win32 named-pipe I/O + CancelIoEx + frame codec.
- * Status codes: 0 = Ok, 1 = NotRunning, 2 = Unsupported, 3 = Busy, -1 = Error.
- */
-#include <stddef.h>
+/* One connection per dedicated worker. No SDK, DLL, callbacks or borrowed
+ * buffers retained across a call. A probe and its command share one budget. */
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
 
-int32_t pc_discord_probe(const uint8_t *client_id, uint32_t timeout_ms) {
-    (void)client_id;
-    (void)timeout_ms;
-    return 2; /* Unsupported until Track 3B implements Win32 overlapped named pipe IPC */
+#ifndef PC_DISCORD_PIPE
+#define PC_DISCORD_PIPE "\\\\.\\pipe\\discord-ipc-%u"
+#endif
+
+enum { HANDSHAKE, FRAME, CLOSE_FRAME, PING, PONG, MAX_FRAME = 65536 };
+static _Thread_local HANDLE channel;
+static _Thread_local ULONGLONG deadline;
+static _Thread_local unsigned serial;
+
+void pc_discord_close(void) {
+    if (channel) { CloseHandle(channel); }
+    channel = NULL;
+    deadline = 0;
 }
 
-int32_t pc_discord_set_activity(const uint8_t *payload_json, size_t payload_len, uint32_t timeout_ms) {
-    (void)payload_json;
-    (void)payload_len;
-    (void)timeout_ms;
-    return 2;
+static DWORD remaining(void) {
+    ULONGLONG now = GetTickCount64();
+    return now >= deadline ? 0 : (DWORD)(deadline - now);
+}
+
+static int transfer(int writing, void *memory, DWORD size) {
+    BYTE *cursor = memory;
+    OVERLAPPED io = {0};
+    io.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!io.hEvent) { return 0; }
+    while (size && remaining()) {
+        DWORD done = 0;
+        ResetEvent(io.hEvent);
+        BOOL ok = writing ? WriteFile(channel, cursor, size, &done, &io)
+                          : ReadFile(channel, cursor, size, &done, &io);
+        if (!ok) {
+            if (GetLastError() != ERROR_IO_PENDING) { break; }
+            if (WaitForSingleObject(io.hEvent, remaining()) != WAIT_OBJECT_0) {
+                /* Cancellation can race with completion. Even ERROR_NOT_FOUND
+                 * isn't permission to release the event, stack or buffer. */
+                CancelIoEx(channel, &io);
+                GetOverlappedResult(channel, &io, &done, TRUE);
+                break;
+            }
+            if (!GetOverlappedResult(channel, &io, &done, FALSE)) { break; }
+        }
+        if (!done || done > size) { break; }
+        cursor += done;
+        size -= done;
+    }
+    CloseHandle(io.hEvent);
+    return size == 0 && remaining() != 0;
+}
+
+/* Windows targets are little endian; read exactly one header and body, so
+ * coalesced frames stay queued and short reads don't lose the frame boundary. */
+static int send_frame(uint32_t op, void *body, uint32_t len) {
+    uint32_t header[2] = {op, len};
+    return len <= MAX_FRAME && transfer(1, header, 8) && transfer(1, body, len);
+}
+
+/* Parse only top-level RPC selectors. A nested error message or user name
+ * containing e.g. "READY" must never satisfy the handshake. */
+static char *space(char *p) {
+    while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') { ++p; }
+    return p;
+}
+static char *quoted(char *p) {
+    if (*p++ != '"') { return NULL; }
+    while (*p != '"') {
+        if (*p == '\\') { ++p; }
+        if ((unsigned char)*p < 32) { return NULL; }
+        ++p;
+    }
+    return p + 1;
+}
+static int matches(const char *begin, const char *end, const char *value) {
+    size_t n = strlen(value);
+    return end - begin == (ptrdiff_t)(n + 2) && *begin == '"' && end[-1] == '"' && !memcmp(begin + 1, value, n);
+}
+static int acknowledged(char *p, const char *nonce) {
+    int cmd = 0, evt = 0, seen = 0;
+    p = space(p);
+    if (*p++ != '{') { return 0; }
+    for (;;) {
+        char *key = space(p), *end = quoted(key);
+        if (!end || *(p = space(end)) != ':') { return 0; }
+        char *start = space(p + 1);
+        p = start;
+        unsigned depth = 0;
+        while (*p) {
+            if (*p == '"') {
+                p = quoted(p);
+                if (!p) { return 0; }
+                continue;
+            }
+            if (!depth && (*p == ',' || *p == '}')) { break; }
+            if (*p == '[' || *p == '{') { ++depth; }
+            if (*p == ']' || *p == '}') {
+                if (!depth) { return 0; }
+                --depth;
+            }
+            ++p;
+        }
+        if (!*p || start == p) { return 0; }
+        char *stop = p;
+        while (stop > start && (unsigned char)stop[-1] <= ' ') { --stop; }
+        if (matches(key,end,"cmd")) {
+            if (++cmd != 1 || !matches(start,stop,nonce ? "SET_ACTIVITY" : "DISPATCH")) { return 0; }
+        } else if (matches(key,end,"evt")) {
+            if (++evt != 1) { return 0; }
+            if (nonce ? (stop-start != 4 || memcmp(start,"null",4)) : !matches(start,stop,"READY")) { return 0; }
+        } else if (nonce && matches(key,end,"nonce")) {
+            if (++seen != 1 || !matches(start,stop,nonce)) { return 0; }
+        }
+        if (*p++ == '}') { break; }
+    }
+    return !*space(p) && cmd && (nonce ? seen : evt);
+}
+
+static int receive_reply(const char *nonce) {
+    for (unsigned count = 0; count < 32; ++count) {
+        uint32_t h[2];
+        if (!transfer(0, h, 8) || h[1] > MAX_FRAME ||
+            (h[0] != FRAME && h[0] != PING && h[0] != PONG)) { return 0; }
+        char *body = HeapAlloc(GetProcessHeap(), 0, h[1] + 1);
+        if (!body) { return 0; }
+        body[h[1]] = 0;
+        int ok = transfer(0, body, h[1]);
+        if (ok && h[0] == PING) { ok = send_frame(PONG, body, h[1]); }
+        if (ok && h[0] == FRAME) { ok = !memchr(body, 0, h[1]) && acknowledged(body, nonce); }
+        HeapFree(GetProcessHeap(), 0, body);
+        if (!ok || h[0] == FRAME) { return ok; }
+    }
+    return 0;
+}
+
+int32_t pc_discord_probe(const uint8_t *client_id, uint32_t timeout_ms) {
+    deadline = GetTickCount64() + timeout_ms;
+    if (!client_id || !timeout_ms) { return -1; }
+    if (channel) { return 0; }
+    char path[128], hello[80], configured[24];
+    const char *id = (const char *)client_id;
+    /* The deployment supplies its registered, public Discord snowflake. */
+    if (!strcmp(id, "playcaddy")) {
+        DWORD n = GetEnvironmentVariableA("PLAYCADDY_DISCORD_APP_ID", configured, sizeof configured);
+        if (!n || n >= sizeof configured) { return 2; }
+        id = configured;
+    }
+    if (!*id || strlen(id) > 20 || strspn(id, "0123456789") != strlen(id)) { return -1; }
+    int len = snprintf(hello, sizeof hello, "{\"v\":1,\"client_id\":\"%s\"}", id);
+    int result = 1;
+    for (unsigned i = 0; i < 10 && remaining(); ++i) {
+        snprintf(path, sizeof path, PC_DISCORD_PIPE, i);
+        HANDLE pipe = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, NULL);
+        if (pipe == INVALID_HANDLE_VALUE) { continue; }
+        channel = pipe;
+        if (send_frame(HANDSHAKE, hello, (uint32_t)len) && receive_reply(NULL)) { return 0; }
+        /* Drop only this pipe, not the shared probe deadline. */
+        CloseHandle(channel);
+        channel = NULL;
+        result = -1;
+    }
+    return result;
+}
+
+int32_t pc_discord_set_activity(const uint8_t *payload, size_t size, uint32_t timeout_ms) {
+    if (!channel) { return 1; }
+    ULONGLONG limit = GetTickCount64() + timeout_ms;
+    if (!deadline || deadline > limit) { deadline = limit; }
+    char nonce[32], command[8192];
+    if (payload && size && size <= sizeof command - 128 && !memchr(payload, 0, size)) {
+        snprintf(nonce, sizeof nonce, "%u", ++serial);
+        int n = snprintf(command, sizeof command,
+            "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":%.*s},\"nonce\":\"%s\"}",
+            (unsigned long)GetCurrentProcessId(), (int)size, (const char *)payload, nonce);
+        if (n > 0 && n < (int)sizeof command && send_frame(FRAME, command, (uint32_t)n) && receive_reply(nonce)) {
+            deadline = 0;
+            return 0;
+        }
+    }
+    pc_discord_close();
+    return -1;
 }
 
 int32_t pc_discord_clear_activity(uint32_t timeout_ms) {
-    (void)timeout_ms;
-    return 2;
+    return pc_discord_set_activity((const uint8_t *)"null", 4, timeout_ms);
 }
-
-void pc_discord_close(void) {
-    /* No-op in stub */
-}
+#endif

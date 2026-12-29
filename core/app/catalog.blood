@@ -1,6 +1,4 @@
-/// Replaceable Track 3B backend seam for Signed Plugin & Theme Catalog (P2.7)
-/// and the single authoritative generation-checked theme-override commit path shared by
-/// Theme Editor, Catalog theme accept, and Sync.
+/// Signed registry and the generation-checked theme commit shared with Sync.
 namespace playcaddy.app
 
 priv const THEME_COMMIT_GEN_KEY: str = "appearance.theme_commit_generation"
@@ -44,7 +42,10 @@ pub fn read_theme_commit_generation(app: AppRuntime) -> u64 needs { std.sys.Fs, 
 
 priv fn read_theme_commit_generation_db(mut db: playcaddy.db.Database) -> u64 needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     let raw = playcaddy.db.get_setting(mut db, THEME_COMMIT_GEN_KEY)?
-    if raw is .Some(text) { std.json.decode<u64>(text) ?? 0u64 } else { 0u64 }
+    let .Some(text) = raw else { return 0 }
+    let generation = std.json.decode<u64>(text) ?? fail playcaddy.db.DbError.Constraint("invalid theme generation")
+    if generation >= std.i64.MAX.to_u64() { fail playcaddy.db.DbError.Constraint("theme generation limit") }
+    generation
 }
 
 priv fn real_theme_folder(path: str) -> bool needs { std.sys.Fs } {
@@ -63,14 +64,18 @@ priv fn existing_desktop_theme(folder: str, id: str) -> bool needs { std.sys.Fs 
 pub fn preview_theme_overrides(
     app: AppRuntime,
     theme_id: str,
-    _tokens: playcaddy.theme_engine.TokenSet,
+    tokens: playcaddy.theme_engine.TokenSet,
 ) -> playcaddy.model.ThemeCommitGeneration needs { std.sys.Fs, std.sys.Clock } {
     let current = read_theme_commit_generation(app)
+    let theme = app.theme.clone()
+    theme.meta.id = theme_id.clone()
+    let preview = playcaddy.theme_engine.ThemeEditorState.new(theme,tokens,playcaddy.theme_engine.DisplayConstraints {})
+    let checked = try playcaddy.theme_engine.parse_overrides(preview.export_diff())
     playcaddy.model.ThemeCommitGeneration {
         generation: current,
         theme_id: theme_id.clone(),
         source: .CatalogPreview,
-        is_preview: true,
+        is_preview: checked is .Ok(doc) && doc.tokens == tokens,
     }
 }
 
@@ -102,7 +107,11 @@ pub fn commit_theme_overrides(
 ) -> Result<playcaddy.model.ThemeCommitGeneration, str> needs { std.sys.Fs, std.sys.Clock } {
     if app.read_only { return .Err("Perfil en solo lectura.") }
     let tid = req.theme_id.trim()
-    if tid.is_empty() { return .Err("Identificador de tema no válido.") }
+    if !package_id(tid) { return .Err("Identificador de tema no válido.") }
+    if req.theme_document is .Some((doc_id,doc_text)) {
+        let .Ok(doc) = (try playcaddy.theme_engine.parse_theme(doc_text)) else { return .Err("Tema no válido.") }
+        if !package_id(doc_id) || doc.meta.id != doc_id { return .Err("Identificador de tema no válido.") }
+    }
     if req.active_overrides_toml is .Some(active_toml) {
         if (try playcaddy.theme_engine.parse_overrides(active_toml)).is_err() {
             return .Err("Los ajustes del tema no son válidos.")
@@ -148,8 +157,18 @@ pub fn commit_theme_overrides(
                 }
             }
             playcaddy.db.set_setting(mut tx, THEME_COMMIT_GEN_KEY, std.json.encode(next_gen))?
+            // Remote application must not echo the portable setting through
+            // its ordinary transactional local-change hook.
+            if req.source == .Sync {
+                if playcaddy.db.get_setting(mut tx,"sync.enabled")? != .Some("true") { fail playcaddy.db.DbError.Constraint("sync disabled") }
+                playcaddy.db.set_setting(mut tx,"sync.enabled","false")?
+            }
             if req.update_desktop_theme_id {
                 playcaddy.db.set_setting(mut tx, "appearance.desktop_theme_id", std.json.encode(tid))?
+            }
+            if req.source == .Sync {
+                playcaddy.db.delete_setting(mut tx,"sync.theme_pending")?
+                playcaddy.db.set_setting(mut tx,"sync.enabled","true")?
             }
             if req.source != .Sync {
                 playcaddy.db.record_theme_override_outbox(mut tx, tid, current, next_gen, req.active_overrides_toml ?? "")?
@@ -173,62 +192,373 @@ pub fn commit_theme_overrides(
     }
 }
 
-/// Fail-closed Wave 2.5 signature gate: Track 3B replaces this with pinned Ed25519/trust-root verification.
-priv fn catalog_signature_verified(_entry_id: str, _version: str, _entry_sha256: str) -> bool {
-    false
+// The deployment owns this pin, alongside the shipped packages. It is never
+// populated by a registry response, staged archive, plugin setting or Sync.
+@derive(std.Json)
+priv struct CatalogRoot { key_id: str, public_key_hex: str, revoked: Vec<str> }
+priv const PACKAGE_LIMIT: u64 = 8388608
+
+priv fn safe_catalog_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 200 { return false }
+    let parts = path.split("/")
+    if parts.len() > 8 { return false }
+    for part in parts {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".") || part.len() > 96 { return false }
+        // A single portable ASCII spelling. Also excludes ADS, devices, UNC,
+        // trailing spaces, 8.3 aliases, NULs, slash lookalikes and drive names.
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !std.text.is_ascii_alnum(c) && !(c is '-' | '_' | '.') { return false }
+        }
+        let stem = part.split(".")[0].ascii_lower_str()
+        if playcaddy.db.reserved_device_name(stem) { return false }
+    }
+    true
 }
 
-/// Fetches the signed plugin & theme catalog (fail-closed stub until Track 3B).
-pub fn fetch_signed_catalog(
-    _app: AppRuntime,
-    cancel: bool,
-) -> CatalogFetchReply {
-    CatalogFetchReply {
-        cancelled: cancel,
-        error: if cancel { .None } else { .Some("El catálogo firmado aún no está disponible.") },
+priv fn package_id(id: str) -> bool { playcaddy.db.portable_package_id(id) }
+
+priv fn catalog_hex(value: str, width: u64) -> bool {
+    value.len() == width && hex_digits(value) && value == value.ascii_lower_str()
+}
+
+priv fn catalog_message(e: playcaddy.model.CatalogEntry) -> str {
+    // Canonical JSON strings are length unambiguous. Cover the archive and
+    // separately the reviewed entry point, plus every displayed identity.
+    std.json.encode<Vec<str>>(["playcaddy.catalog.v1",e.key_id.clone(),e.id.clone(),std.json.encode(e.kind),e.publisher.clone(),
+        e.version.clone(),e.archive_sha256.clone(),e.entry_sha256.clone(),e.name.clone(),e.summary.clone(),e.download_url.clone()])
+}
+
+priv fn verify_catalog(root: CatalogRoot,e: playcaddy.model.CatalogEntry) -> playcaddy.model.CatalogVerificationState {
+    if root.revoked.contains(e.key_id) { return .Revoked }
+    if e.signature_hex.is_empty() { return .HashOnlyRejected }
+    if e.key_id.is_empty() || root.key_id != e.key_id || !package_id(e.id) || !update_url(e.download_url) ||
+        e.publisher.trim().is_empty() || e.name.trim().is_empty() || !catalog_hex(e.signature_hex,128) || !catalog_hex(root.public_key_hex,64) ||
+        !catalog_hex(e.archive_sha256,64) || !catalog_hex(e.entry_sha256,64) ||
+        (try update_semver(e.version)).is_err() { return .Unverified }
+    if e.installed_version is .Some(old) && (compare_versions(old,e.version) ?? .Greater) == .Greater { return .Unverified }
+    let raw = std.enc.hex_decode_vec(root.public_key_hex) ?? return .Unverified
+    let signature = std.enc.hex_decode_vec(e.signature_hex) ?? return .Unverified
+    if raw.len() != 32 || signature.len() != 64 { return .Unverified }
+    let key: [u8;32] = [0;32]
+    for i in 0..32 { key[i] = raw[i] }
+    if std.crypto.ed25519_verify_bytes(key,catalog_message(e),signature) == .Valid { .Verified } else { .Unverified }
+}
+
+priv fn registry_dir(app: AppRuntime,kind: playcaddy.model.CatalogItemKind) -> str {
+    if kind == .Plugin { app.plugins_dir.clone() } else { std.path.join(app.root,"themes") }
+}
+
+priv fn registry_file(path: str,limit: u64) -> str needs { std.sys.Fs } fails { AppError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,limit) catch { _ => fail AppError.Plugin }
+    bytes.to_str() catch { _ => fail AppError.Plugin }
+}
+
+priv fn installed_version(app: AppRuntime,e: playcaddy.model.CatalogEntry) -> Option<str> needs { std.sys.Fs } fails { AppError } {
+    let dir = registry_dir(app,e.kind)
+    let target = std.path.join(dir,e.id)
+    if !real_theme_folder(dir) {
+        if e.kind == .Theme && !(std.sys.Fs.exists(dir) ?? true) { return .None }
+        fail AppError.Plugin
+    }
+    match try std.sys.Fs.lstat(target) {
+        .Err(err) => if err.kind == .NotFound { return .None } else { fail AppError.Plugin },
+        .Ok(info) => if info.kind != .Dir { fail AppError.Plugin },
+    }
+    if e.kind == .Plugin {
+        let m = manifest_at(target)?
+        if m.id != e.id { fail AppError.Plugin }
+        return .Some(m.version)
+    }
+    let raw = registry_file(std.path.join(target,"theme.toml"),65536)?
+    let doc = playcaddy.theme_engine.parse_theme(raw) catch { _ => fail AppError.Theme }
+    if doc.meta.id != e.id { fail AppError.Theme }
+    .Some(doc.meta.version)
+}
+
+priv fn catalog_root(app: AppRuntime) -> CatalogRoot needs { std.sys.Fs } fails { AppError } {
+    if !real_theme_folder(app.plugins_dir) { fail AppError.Plugin }
+    let text = registry_file(std.path.join(app.plugins_dir,"catalog-root.json"),16384)?
+    std.json.decode<CatalogRoot>(text) ?? fail AppError.Plugin
+}
+
+priv fn catalog_list(app: AppRuntime) -> Vec<playcaddy.model.CatalogEntry> needs { std.sys.Fs } fails { AppError } {
+    let root = catalog_root(app)?
+    let dir = std.path.join(app.root,"catalog")
+    if !real_theme_folder(dir) { fail AppError.Plugin }
+    let raw = registry_file(std.path.join(dir,"index.json"),524288)?
+    let entries = std.json.decode<Vec<playcaddy.model.CatalogEntry>>(raw) ?? fail AppError.Plugin
+    if entries.len() > 256 { fail AppError.Plugin }
+    let ids: Set<str> = []
+    for e in mut entries {
+        if !package_id(e.id) || !ids.insert(e.id.clone()) { fail AppError.Plugin }
+        e.installed_version = installed_version(app,e)?
+        e.verification = verify_catalog(root,e)
+    }
+    entries
+}
+
+pub fn fetch_signed_catalog(app: AppRuntime,cancel: bool) -> CatalogFetchReply needs { std.sys.Fs } {
+    if cancel { return CatalogFetchReply { cancelled: true } }
+    match try catalog_list(app) {
+        .Ok(entries) => CatalogFetchReply { progress: entries.len(),total: entries.len(),entries: entries.clone() },
+        .Err(_) => CatalogFetchReply { error: .Some("No se pudo abrir el catálogo firmado o su clave de confianza.") },
     }
 }
 
-/// Inspects the full capability diff of a catalog entry (fail-closed stub until Track 3B).
-pub fn inspect_catalog_diff(
-    _app: AppRuntime,
-    _entry_id: str,
-) -> (Option<playcaddy.model.CapabilityDiff>, Option<str>) {
-    (.None, .Some("La inspección del catálogo aún no está disponible."))
+// A deliberately narrow POSIX ustar profile: uncompressed, regular files
+// only. No expansion (ratio exactly 1), PAX path overrides, links or sparse
+// files. Validate the entire inventory before touching a staging directory.
+priv struct PackageFile { name: str, start: u64, size: u64 }
+
+priv fn octal(bytes: [u8]) -> u64 fails { AppError } {
+    let n: u64 = 0
+    let end = false
+    for b in bytes {
+        if b == 0 || b == ' ' { end = true; continue }
+        if end || b < '0' || b > '7' { fail AppError.Plugin }
+        n = n*8 + (b-'0').to_u64()
+    }
+    n
 }
 
-/// Verifies signature + SHA-256 and records digest-bound worker consent (fail-closed until Track 3B).
-pub fn authorize_catalog_install(
-    app: AppRuntime,
-    entry_id: str,
-    version: str,
-    entry_sha256: str,
-    cancel: bool,
-) -> CatalogInstallReply needs { std.sys.Fs, std.sys.Clock } {
-    if cancel {
-        return CatalogInstallReply { cancelled: true }
+priv fn archive_inventory(bytes: [u8]) -> Vec<PackageFile> fails { AppError } {
+    if bytes.len() > PACKAGE_LIMIT || bytes.len()%512 != 0 { fail AppError.Plugin }
+    let files: Vec<PackageFile> = []
+    let pos: u64 = 0
+    while pos+512 <= bytes.len() {
+        let h = bytes[pos..pos+512]
+        if h[0] == 0 {
+            if files.is_empty() || bytes.len()-pos < 1024 { fail AppError.Plugin }
+            for i in pos..bytes.len() { if bytes[i] != 0 { fail AppError.Plugin } }
+            return files
+        }
+        if files.len() >= 128 || h[156] != '0' || (h[257..263].to_str() ?? "") != "ustar\0" { fail AppError.Plugin }
+        for i in 157..257 { if h[i] != 0 { fail AppError.Plugin } }
+        for i in 345..512 { if h[i] != 0 { fail AppError.Plugin } }
+        let sum: u64 = 0
+        for i in 0..512 { sum += if i >= 148 && i < 156 { 32u64 } else { h[i].to_u64() } }
+        if sum != octal(h[148..156])? { fail AppError.Plugin }
+        let len: u64 = 0
+        while len < 100 && h[len] != 0 { len += 1 }
+        for i in len..100 { if h[i] != 0 { fail AppError.Plugin } }
+        let name = h[..len].to_str() ?? fail AppError.Plugin
+        if !safe_catalog_path(name) { fail AppError.Plugin }
+        let canonical = name.ascii_lower_str()
+        for f in files {
+            let other = f.name.ascii_lower_str()
+            if other == canonical || other.starts_with("$canonical/") || canonical.starts_with("$other/") { fail AppError.Plugin }
+        }
+        let size = octal(h[124..136])?
+        pos += 512
+        if size > bytes.len()-pos { fail AppError.Plugin }
+        files.push(PackageFile { name, start: pos, size })
+        pos += ((size+511)/512)*512
     }
-    if app.read_only || entry_id.trim().is_empty() || version.trim().is_empty() || entry_sha256.trim().len() != 64 {
-        return CatalogInstallReply {
-            error: .Some("Se requiere versión y huella SHA-256 verificada para instalar."),
+    fail AppError.Plugin
+}
+
+priv fn review_surface(m: playcaddy.model.PluginManifest,digest: str) -> Vec<str> {
+    let rows = m.capabilities.clone()
+    rows.push("runtime:${std.json.encode(m.runtime)}")
+    rows.push("entry:${m.entry}")
+    rows.push("sha256:$digest")
+    for event in m.activation_events { rows.push("event:$event") }
+    for action in m.activation_actions { rows.push("action:$action") }
+    for s in m.settings {
+        if s.kind == .Secret {
+            let binding = playcaddy.model.CatalogSecretBinding { key: s.key.clone(),provider: s.provider.clone(),hosts: s.hosts.clone(),send: s.send.clone() }
+            rows.push("secret:${std.json.encode(binding)}")
         }
     }
-    if catalog_signature_verified(entry_id, version, entry_sha256) {
-        let granted = try {
-            let db = app.database()?
-            defer playcaddy.db.Database.close(move db)
-            record_worker_consent_digest(mut db, playcaddy.model.WorkerConsentRecord {
-                plugin_id: entry_id.clone(),
-                version: version.clone(),
-                entry_sha256: entry_sha256.clone(),
-                granted_at: playcaddy.db.now_rfc3339(),
-            }) catch { _ => fail AppError.Database }
-        }
-        if granted.is_err() {
-            return CatalogInstallReply { error: .Some("No se pudo registrar el consentimiento del complemento.") }
+    rows
+}
+
+priv fn capability_diff(old: Option<playcaddy.model.PluginManifest>,old_digest: str,m: playcaddy.model.PluginManifest,digest: str) -> playcaddy.model.CapabilityDiff {
+    let before = if old is .Some(was) { review_surface(was,old_digest) } else { [] }
+    let hosts = if old is .Some(was) { was.network_hosts.clone() } else { [] }
+    let after = review_surface(m,digest)
+    let added = [v.clone() for v in after if !before.contains(v)]
+    let bindings: Vec<playcaddy.model.CatalogSecretBinding> = []
+    for s in m.settings {
+        if s.kind == .Secret {
+            bindings.push(playcaddy.model.CatalogSecretBinding { key: s.key.clone(),provider: s.provider.clone(),hosts: s.hosts.clone(),send: s.send.clone() })
         }
     }
-    CatalogInstallReply {
-        error: .Some("La instalación desde el catálogo firmado aún no está disponible."),
+    playcaddy.model.CapabilityDiff { runtime: m.runtime,entry_point: m.entry.clone(),executable_sha256: digest.clone(),
+        added_fs_scopes: [v.clone() for v in added if v.starts_with("fs.")],
+        auth_providers: [v[5..].clone() for v in m.capabilities if v.starts_with("auth:")],
+        activation_events: m.activation_events.clone(),secret_bindings: bindings,requires_trusted_consent: m.runtime == .TrustedWorker,
+        added_capabilities: added,removed_capabilities: [v.clone() for v in before if !after.contains(v)],
+        added_network_hosts: [h.clone() for h in m.network_hosts if !hosts.contains(h)],
+        removed_network_hosts: [h.clone() for h in hosts if !m.network_hosts.contains(h)] }
+}
+
+priv struct Candidate {
+    entry: playcaddy.model.CatalogEntry,
+    files: Vec<PackageFile>,
+    bytes: std.bytes.Bytes,
+    diff: playcaddy.model.CapabilityDiff,
+    receipt: str,
+    plugin: Option<playcaddy.model.PluginManifest> = .None,
+}
+
+priv fn catalog_candidate(app: AppRuntime,id: str) -> Candidate needs { std.sys.Fs } fails { AppError } {
+    let entries = catalog_list(app)?
+    let .Some(at) = entries.find_index({ e => e.id == id }) else { fail AppError.Plugin }
+    let e = entries[at].clone()
+    if e.verification != .Verified { fail AppError.Plugin }
+    let file = std.path.join(app.root,"catalog/${e.archive_sha256}.tar")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,PACKAGE_LIMIT) catch { _ => fail AppError.Plugin }
+    if std.enc.hex_32(std.crypto.sha256(bytes)) != e.archive_sha256 { fail AppError.Plugin }
+    let files = archive_inventory(bytes)?
+    let manifest = if e.kind == .Plugin { "plugin.toml" } else { "theme.toml" }
+    let .Some(index) = files.find_index({ f => f.name == manifest }) else { fail AppError.Plugin }
+    let header = files[index]
+    if header.size > 65536 { fail AppError.Plugin }
+    let raw = bytes.view_of()[header.start..header.start+header.size].to_str() ?? fail AppError.Plugin
+    let diff = playcaddy.model.CapabilityDiff {}
+    let plugin: Option<playcaddy.model.PluginManifest> = .None
+    if e.kind == .Plugin {
+        let m = playcaddy.plugins.parse_manifest(raw) catch { _ => fail AppError.Plugin }
+        if m.id != id || m.version != e.version || m.name != e.name { fail AppError.Plugin }
+        let .Some(i) = files.find_index({ f => f.name == m.entry }) else { fail AppError.Plugin }
+        let f = files[i]
+        if f.size == 0 || std.enc.hex_32(std.crypto.sha256(bytes.view_of()[f.start..f.start+f.size])) != e.entry_sha256 { fail AppError.Plugin }
+        let old_dir = std.path.join(app.plugins_dir,id)
+        let old: Option<playcaddy.model.PluginManifest> = if e.installed_version.is_some() { .Some(manifest_at(old_dir)?) } else { .None }
+        let digest = if old is .Some(was) { entry_file_sha256(old_dir,was) ?? fail AppError.Plugin } else { "" }
+        diff = capability_diff(old,digest,m,e.entry_sha256)
+        plugin = .Some(m)
+    } else {
+        let doc = playcaddy.theme_engine.parse_theme(raw) catch { _ => fail AppError.Theme }
+        if files.len() != 1 || doc.meta.id != id || doc.meta.version != e.version || doc.meta.author != e.publisher || doc.meta.name != e.name ||
+            std.enc.hex_32(std.crypto.sha256(raw)) != e.entry_sha256 { fail AppError.Theme }
     }
+    let receipt = std.enc.hex_32(std.crypto.sha256("${catalog_message(e)}:${std.json.encode(e.installed_version)}:${std.json.encode(diff)}"))
+    Candidate { entry: e,files,bytes,diff,receipt,plugin }
+}
+
+priv fn catalog_key(e: playcaddy.model.CatalogEntry) -> str { "catalog.${std.json.encode(e.kind)}.${e.id}" }
+
+priv fn check_receipt(mut db: playcaddy.db.Database,c: Candidate,save: bool) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let key = catalog_key(c.entry)
+    if playcaddy.db.get_setting(mut db,"$key.version")? is .Some(raw) {
+        let previous = std.json.decode<str>(raw) ?? fail playcaddy.db.DbError.Constraint("bad version")
+        if (compare_versions(previous,c.entry.version) ?? .Greater) == .Greater { fail playcaddy.db.DbError.Constraint("rollback") }
+    }
+    if save {
+        playcaddy.db.set_setting(mut db,"$key.review",std.json.encode(c.receipt))?
+    } else if playcaddy.db.get_setting(mut db,"$key.review")? != .Some(std.json.encode(c.receipt)) {
+        fail playcaddy.db.DbError.Constraint("catalog changed after review")
+    }
+}
+
+pub fn inspect_catalog_diff(app: AppRuntime,entry_id: str) -> (Option<playcaddy.model.CapabilityDiff>,Option<str>) needs { std.sys.Fs,std.sys.Clock } {
+    let inspected: Option<playcaddy.model.CapabilityDiff> = try {
+        let c = catalog_candidate(app,entry_id)?
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        check_receipt(mut db,c,true)?
+        c.diff
+    }
+    if inspected.is_none() { return (.None,.Some("No se pudo verificar el paquete o su versión.")) }
+    (inspected,.None)
+}
+
+priv fn extract_candidate(stage: str,c: Candidate) needs { std.sys.Fs } fails { std.sys.IoError,AppError } {
+    for f in c.files {
+        let parts = f.name.split("/")
+        let dir = stage.clone()
+        for i in 0..parts.len()-1 {
+            dir = std.path.join(dir,parts[i])
+            std.sys.Fs.create_dir_mode(dir,0o700) catch {
+                std.sys.IoError { kind: .Exists,.. } => if !real_theme_folder(dir) { fail AppError.Plugin },
+                _ => ?,
+            }
+        }
+        let path = std.path.join(stage,f.name)
+        let block = c.bytes.view_of()[f.start..f.start+f.size]
+        std.sys.Fs.write_durable(path,block,.Stable)?
+        let check = std.sys.Fs.read_regular_bounded_nofollow(path,f.size)?
+        if std.enc.hex_32(std.crypto.sha256(check)) != std.enc.hex_32(std.crypto.sha256(block)) { fail AppError.Plugin }
+    }
+    if c.plugin is .Some(m) {
+        if manifest_at(stage)? != m || entry_file_sha256(stage,m) != .Some(c.entry.entry_sha256.clone()) { fail AppError.Plugin }
+    } else {
+        let raw = registry_file(std.path.join(stage,"theme.toml"),65536)?
+        let doc = playcaddy.theme_engine.parse_theme(raw) catch { _ => fail AppError.Theme }
+        if doc.meta.id != c.entry.id || doc.meta.version != c.entry.version || doc.meta.author != c.entry.publisher { fail AppError.Theme }
+    }
+}
+
+priv fn record_install(app: AppRuntime,c: Candidate) needs { std.sys.Fs,std.sys.Clock } fails { AppError,playcaddy.db.DbError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let at = playcaddy.db.now_rfc3339()
+    playcaddy.db.Database.with_transaction(mut db,{ mut tx: playcaddy.db.Database =>
+        check_receipt(mut tx,c,false)?
+        if c.plugin is .Some(m) && m.runtime == .TrustedWorker {
+            record_worker_consent_digest(mut tx,playcaddy.model.WorkerConsentRecord { plugin_id: m.id.clone(),version: m.version.clone(),entry_sha256: c.entry.entry_sha256.clone(),granted_at: at.clone() })?
+            if !check_worker_consent_admission(mut tx,m,.Some(c.entry.entry_sha256.clone()),true)? { fail playcaddy.db.DbError.Constraint("worker denied") }
+        }
+        let key = catalog_key(c.entry)
+        playcaddy.db.set_setting(mut tx,"$key.version",std.json.encode(c.entry.version))?
+        playcaddy.db.delete_setting(mut tx,"$key.review")?
+    })?
+}
+
+priv fn install_package(app: AppRuntime,c: Candidate) needs { std.sys.Fs,std.sys.Clock }
+    fails { AppError,playcaddy.db.DbError,std.sys.IoError,bsqlite.Error } {
+    let e = c.entry
+    {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        check_receipt(mut db,c,false)?
+        if c.plugin.is_some() {
+            let enabled = std.json.decode<Vec<str>>(playcaddy.db.get_setting(mut db,ENABLED)? ?? "[]") ?? fail AppError.Plugin
+            if enabled.contains(e.id) { fail AppError.Busy }
+        }
+    }
+    // The library writer serializes installation with admission. Refuse an
+    // active worker rather than changing files underneath a running job.
+    if c.plugin.is_some() {
+        let raw = raw_connection(app.root,true)?
+        defer bsqlite.Database.close(move raw)
+        if !raw.query("SELECT 1 FROM jobs WHERE status='Running' LIMIT 1")?.rows.is_empty() { fail AppError.Busy }
+    }
+    let dir = registry_dir(app,e.kind)
+    if e.kind == .Theme { std.sys.Fs.make_dir_all(dir)? }
+    if !real_theme_folder(dir) { fail AppError.Plugin }
+    let shelf = std.path.join(dir,".catalog")
+    std.sys.Fs.create_dir_mode(shelf,0o700) catch {
+        std.sys.IoError { kind: .Exists,.. } => if !real_theme_folder(shelf) { fail AppError.Plugin },
+        _ => ?,
+    }
+    let (_,seed) = std.sys.Fs.temp_seed(e.id)
+    let stage = std.path.join(shelf,"stage-$seed")
+    let previous = std.path.join(shelf,"${e.id}-$seed.previous")
+    let target = std.path.join(dir,e.id)
+    std.sys.Fs.create_dir_mode(stage,0o700)?
+    errdefer { let _ = try std.sys.Fs.remove_tree(stage) }
+    extract_candidate(stage,c)?
+    if installed_version(app,e)? != e.installed_version || verify_catalog(catalog_root(app)?,e) != .Verified { fail AppError.Plugin }
+    let moved = e.installed_version.is_some()
+    if moved { std.sys.Fs.rename(target,previous)? }
+    errdefer { if moved { let _ = try std.sys.Fs.rename(previous,target) } }
+    std.sys.Fs.rename(stage,target)?
+    errdefer { let _ = try std.sys.Fs.rename(target,stage) }
+    record_install(app,c)?
+}
+
+pub fn authorize_catalog_install(app: AppRuntime,entry_id: str,version: str,entry_sha256: str,cancel: bool)
+    -> CatalogInstallReply needs { std.sys.Fs,std.sys.Clock } {
+    if cancel { return CatalogInstallReply { cancelled: true } }
+    let refused = CatalogInstallReply { error: .Some("No se pudo instalar. Verifica los permisos, la firma y la versión; desactiva el complemento antes de actualizar.") }
+    if app.read_only || !is_valid_sha256_hex(entry_sha256) { return refused }
+    let .Ok(c) = (try catalog_candidate(app,entry_id)) else { return refused }
+    if version != c.entry.version || entry_sha256 != c.entry.entry_sha256 { return refused }
+    let saved: Option<()> = try install_package(app,c)
+    if saved.is_none() { return refused }
+    CatalogInstallReply { progress: c.bytes.len(),total: c.bytes.len() }
 }

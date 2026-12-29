@@ -1,0 +1,65 @@
+namespace playcaddy.app
+
+test "discord wire is only the sanitized preview, not internal game IDs, paths or state" {
+    assert discord_title("C:\\Games\\game.exe") == "PlayCaddy" && discord_title("/opt/game") == "PlayCaddy"
+    assert discord_title("The Witcher 3: Wild Hunt") == "The Witcher 3: Wild Hunt"
+    assert discord_title("100% Orange Juice!") == "100% Orange Juice!"
+    assert discord_title("C:private.exe") == "PlayCaddy" && discord_title("Fate/stay night") == "PlayCaddy"
+    assert discord_store("ubisoft-library") == "Ubisoft Connect" && discord_store("Riot-Library") == "Riot Games"
+    assert discord_store("e4ac81cb-1b1a-4ec9-8639-9a9633989a71") == "PlayStation" && discord_store("private").is_empty()
+    assert discord_title("%LOCALAPPDATA%") == "PlayCaddy" && discord_title("https://site") == "PlayCaddy"
+    let p = playcaddy.model.DiscordPresenceState { game_id: .Some(87654),game_title: "private",details: discord_title("Game"),state_line: "Steam",started_epoch_s: .Some(1234) }
+    assert discord_payload(p) == r#"{"details":"Game","state":"Steam","timestamps":{"start":1234}}"#
+}
+
+test "discord closed and stale slots discard queued disclosure and missing authoritative consent clears" {
+    provide { std.sys.MemFs,std.sys.Clock.Test } {
+        let log = Shared.new_mutex(DiscordProbeLog {})
+        defer Shared.release_mutex(move log)
+        let slot = Shared.new_mutex(DiscordSlot {})
+        defer Shared.release_mutex(move slot)
+        let item = DiscordWorkItem { root: "/missing",generation: 2,config: playcaddy.model.DiscordConfig { enabled: true },
+            presence: .Some(playcaddy.model.DiscordPresenceState { game_id: .Some(1),game_title: "private" }) }
+        enqueue_discord_update(slot,item)
+        enqueue_discord_clear(slot,"/missing")
+        enqueue_discord_update(slot,item)
+        assert slot.with_mutex { s => s.pending is .Some(work) && work.clear_only }
+        close_discord_slot(slot,"/missing")
+        provide { MockDiscordIpc(log) } {
+            let (state,_) = apply_discord_presence(item)
+            assert state.state == .Disabled
+            run_discord_worker(slot)
+        }
+        assert log.with_mutex { l => l.clear_calls == 2 && l.set_calls.is_empty() }
+    }
+}
+
+test "discord authoritative title alone reaches both preview and IPC; hiding a game clears activity" {
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        let app = AppRuntime.open("/profile",Startup {},"locales")?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("INSERT INTO games(id,name,install_directory) VALUES(7,'Allowed','/private')")?
+            let _ = raw.exec("INSERT INTO settings(key,value_json) VALUES('discord.enabled','true')")?
+        }
+        let log = Shared.new_mutex(DiscordProbeLog {})
+        defer Shared.release_mutex(move log)
+        provide { MockDiscordIpc(log) } {
+            let item = DiscordWorkItem { root: app.root.clone(),generation: 2,config: playcaddy.model.DiscordConfig { enabled: true,suppress_hidden_games: false },
+                presence: .Some(playcaddy.model.DiscordPresenceState { game_id: .Some(7),game_title: "not authoritative",details: "/secret" }) }
+            let (preview,err) = apply_discord_presence(item)
+            assert err.is_none() && preview.details == "Allowed"
+            assert log.with_mutex { l => l.set_calls.len() == 1 && l.set_calls[0] == discord_payload(preview) }
+            {
+                let db = app.database()?
+                defer playcaddy.db.Database.close(move db)
+                playcaddy.db.set_game_hidden(mut db,7,true)?
+            }
+            let (hidden,_) = apply_discord_presence(item)
+            assert hidden.details.is_empty() && hidden.state == .Suppressed
+            assert log.with_mutex { l => l.set_calls.len() == 1 && l.clear_calls == 1 }
+        }
+    }
+}

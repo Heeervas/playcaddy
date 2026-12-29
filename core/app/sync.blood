@@ -1,50 +1,245 @@
-/// Replaceable Track 3B backend seam for Conflict-Safe Multi-Device Sync (P2.4).
-/// Track 3B replaces the bodies inside this file without touching `ui/app/drawer_work.blood`.
 namespace playcaddy.app
 
 pub struct SyncProgressReply {
     pub progress: u64 = 0,
     pub total: u64 = 0,
     pub cancelled: bool = false,
+    pub invalidate: bool = false,
     pub status: playcaddy.model.SyncStatus = playcaddy.model.SyncStatus {},
     pub error: Option<str> = .None,
 }
 
-/// Configures multi-device folder sync settings (fail-closed stub until Track 3B).
-pub fn configure_sync(
-    _app: AppRuntime,
-    _config: playcaddy.model.SyncConfig,
-) -> (playcaddy.model.SyncStatus, Option<str>) {
-    (
-        playcaddy.model.SyncStatus { health: .Disabled, detail: "Sincronización aún no disponible." },
-        .Some("La sincronización aún no está disponible."),
-    )
+priv fn sync_error() -> playcaddy.model.SyncStatus {
+    playcaddy.model.SyncStatus { health: .Error, detail: "No se pudo leer el estado de sincronización." }
 }
 
-/// Executes or cancels a bounded sync pass (fail-closed stub until Track 3B).
-pub fn run_sync_pass(
-    _app: AppRuntime,
-    cancel: bool,
-) -> SyncProgressReply {
-    SyncProgressReply {
-        cancelled: cancel,
-        status: playcaddy.model.SyncStatus { health: .Disabled },
-        error: if cancel { .None } else { .Some("La sincronización aún no está disponible.") },
+pub fn configure_sync(app: AppRuntime, config: playcaddy.model.SyncConfig)
+    -> (playcaddy.model.SyncStatus, Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only || (config.enabled && (config.folder_path.trim().is_empty() || config.folder_path == app.root ||
+        config.auto_sync_interval_s < 30 || config.auto_sync_interval_s > 86400)) {
+        return (sync_error(), .Some("Comprueba la carpeta de sincronización y los permisos del perfil."))
+    }
+    let saved: Option<playcaddy.model.SyncStatus> = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.Database.with_transaction(mut db,{ mut tx: playcaddy.db.Database =>
+            playcaddy.db.set_setting(mut tx,"sync.folder_path",std.json.encode(config.folder_path))?
+            playcaddy.db.set_setting(mut tx,"sync.auto_sync_interval_s",std.json.encode(config.auto_sync_interval_s))?
+            playcaddy.db.set_setting(mut tx,"sync.include_theme_overrides",std.json.encode(config.include_theme_overrides))?
+            playcaddy.db.set_setting(mut tx,"sync.enabled",std.json.encode(config.enabled))?
+            if config.enabled {
+                // The GUI seeds this from OS randomness on startup. Reuse it across reopens.
+                let (_,entropy) = std.sys.Fs.temp_seed("sync")
+                let _ = playcaddy.db.ensure_sync_device_id(mut tx,std.bytes.of_str("$entropy"))?
+            }
+            playcaddy.db.folder_status(mut tx)?
+        })?
+    }
+    let .Some(status) = saved else { return (sync_error(),.Some("No se pudo guardar la configuración.")) }
+    (status,.None)
+}
+
+priv const DELTA_LIMIT: u64 = 1048576
+
+priv fn delta_name(d: playcaddy.db.FolderDelta) -> str {
+    "${d.origin_device_id}-${d.mutation_seq}.pcdelta"
+}
+
+// Keep existing immutable names and cursors. Within a fixed-width device prefix,
+// canonical positive decimal sequences sort by digit count, then lexically.
+priv fn delta_order(a: str, b: str) -> Ordering {
+    for i in 0..std.num.min(37u64,std.num.min(a.len(),b.len())) {
+        if a.byte(i) != b.byte(i) { return a.byte(i).cmp(b.byte(i)) }
+    }
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    std.text.cmp(a,b)
+}
+
+priv fn canonical_theme(t: playcaddy.db.PortableTheme) -> bool {
+    if !package_id(t.theme_id) { return false }
+    if t.overrides_toml.is_empty() { return true }
+    let .Ok(doc) = (try playcaddy.theme_engine.parse_overrides(t.overrides_toml)) else { return false }
+    if doc.base != t.theme_id { return false }
+    // Serialize only the parsed sparse layer, never the receiver's active theme.
+    let base = playcaddy.theme_engine.ThemeDocument {
+        meta: playcaddy.theme_engine.ThemeMeta { id: doc.base, name: "", version: "", mode: .Desktop, author: "" },
+        tokens: playcaddy.theme_engine.TokenSet.new(),
+    }
+    let editor = playcaddy.theme_engine.ThemeEditorState.new(base,doc.tokens,playcaddy.theme_engine.DisplayConstraints {})
+    editor.export_diff() == t.overrides_toml
+}
+
+priv fn sync_theme_safe(d: playcaddy.db.FolderDelta) -> bool {
+    if d.entity_kind != "theme_override" { return true }
+    let t = std.json.decode<playcaddy.db.PortableTheme>(d.payload_json) ?? return false
+    canonical_theme(t)
+}
+
+priv fn publish_delta(folder: str,d: playcaddy.db.FolderDelta) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(folder,delta_name(d))
+    let raw = std.json.encode(d)
+    if raw.len() > DELTA_LIMIT { fail std.sys.io(.Invalid,"delta") }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(info) => {
+            if info.kind != .File || (std.sys.Fs.read_regular_bounded_nofollow(path,DELTA_LIMIT)?.to_str() ?? "") != raw {
+                fail std.sys.io(.Exists,"different delta")
+            }
+        },
+        .Err(e) => {
+            if e.kind != .NotFound { fail e }
+            // Exclusive sibling temp, stable flush, close, rename and directory flush.
+            // This is local publication, not a distributed lock on a cloud folder.
+            std.sys.Fs.write_durable(path,raw,.Stable)?
+        },
     }
 }
 
-/// Lists unresolved sync conflicts (fail-closed stub until Track 3B).
-pub fn list_sync_conflicts(
-    _app: AppRuntime,
-) -> (Vec<playcaddy.model.SyncConflict>, Option<str>) {
-    ([], .Some("La sincronización aún no está disponible."))
+priv fn commit_pending_theme(app: AppRuntime) needs { std.sys.Fs, std.sys.Clock } fails { AppError, playcaddy.db.DbError } {
+    let pending = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.get_setting(mut db,"sync.theme_pending")?
+    }
+    let .Some(raw) = pending else { return }
+    let pair = std.json.decode<Vec<str>>(raw) ?? fail AppError.Theme
+    if pair.len() != 2 { fail AppError.Theme }
+    let t = std.json.decode<playcaddy.db.PortableTheme>(pair[1]) ?? fail AppError.Theme
+    if !canonical_theme(t) { fail AppError.Theme }
+    let gen = std.json.decode<u64>(pair[0]) ?? fail AppError.Theme
+    let request = ThemeCommitRequest { source: .Sync, expected_generation: gen, theme_id: t.theme_id,
+        active_overrides_toml: if t.overrides_toml.is_empty() { .None } else { .Some(t.overrides_toml) },update_desktop_theme_id: true }
+    if commit_theme_overrides(app,request).is_err() {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.recover_theme_conflict(mut db,raw,gen,pair[1])?
+    }
 }
 
-/// Resolves a single sync conflict (fail-closed stub until Track 3B).
-pub fn resolve_sync_conflict(
-    _app: AppRuntime,
-    _conflict_id: str,
-    _resolution: playcaddy.model.SyncConflictResolution,
-) -> Option<str> {
-    .Some("La resolución de conflictos aún no está disponible.")
+// Only a missing ancestor can be supplied by another operation on the page.
+// Keep those deltas for retry; all other failures leave progress short of total.
+priv fn receive_incoming(app: AppRuntime,move d: playcaddy.db.FolderDelta,mut reply: SyncProgressReply,
+    mut waiting: Vec<playcaddy.db.FolderDelta>) needs { std.sys.Fs,std.sys.Clock } fails { AppError,playcaddy.db.DbError } {
+    let applied = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        try playcaddy.db.receive_delta(mut db,d)
+    }
+    match applied {
+        .Err(.NotFound("parent")) => waiting.push(d),
+        .Err(_) => return,
+        .Ok(changed) => {
+            if changed {
+                reply.invalidate = true
+                if d.entity_kind == "theme_override" { commit_pending_theme(app)? }
+            }
+            reply.progress += 1
+        },
+    }
+}
+
+priv fn deliver_folder(app: AppRuntime,mut reply: SyncProgressReply) needs { std.sys.Fs,std.sys.Clock }
+    fails { AppError,playcaddy.db.DbError,std.sys.IoError } {
+    let (path,themes,out,cursor) = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        reply.status = playcaddy.db.folder_status(mut db)?
+        if reply.status.health == .Disabled { return }
+        let folder = std.json.decode<str>(playcaddy.db.get_setting(mut db,"sync.folder_path")? ?? "") ?? fail AppError.Database
+        let include = playcaddy.db.get_setting(mut db,"sync.include_theme_overrides")? == .Some("true")
+        let after = std.json.decode<str>(playcaddy.db.get_setting(mut db,"sync.after")? ?? "") ?? ""
+        (folder,include,playcaddy.db.pending_deltas(mut db,include)?,after)
+    }
+    if path.trim().is_empty() || std.sys.Fs.lstat(path)?.kind != .Dir { fail AppError.InvalidAction }
+    if themes { commit_pending_theme(app)? }
+    reply.total = out.len()
+    for delta in out {
+        if !sync_theme_safe(delta) { fail AppError.Theme }
+        publish_delta(path,delta)?
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.acknowledge_delta(mut db,delta)?
+        reply.progress += 1
+    }
+    let names: Vec<str> = []
+    for f in std.sys.Fs.list(path)? {
+        if !reply.status.device_id.is_empty() && f.name.starts_with("${reply.status.device_id}-") { continue }
+        if f.kind == .File && f.name.ends_with(".pcdelta") && f.name.len() <= 72 && delta_order(f.name,cursor) == .Greater {
+            names.push(f.name.clone())
+        }
+    }
+    names.sort_by { a,b => delta_order(a,b) }
+    let more = names.len() > 128
+    if more { names.truncate(128) }
+    reply.total += names.len()
+    let waiting: Vec<playcaddy.db.FolderDelta> = []
+    let before = reply.progress
+    for name in names {
+        let file = std.path.join(path,name)
+        let content: Option<str> = try { std.sys.Fs.read_regular_bounded_nofollow(file,DELTA_LIMIT)?.to_str()? }
+        let .Some(raw) = content else { continue }
+        let .Ok(d) = (try std.json.decode<playcaddy.db.FolderDelta>(raw)) else { continue }
+        if delta_name(d) != name || raw != std.json.encode(d) || !sync_theme_safe(d) { continue }
+        if d.entity_kind == "theme_override" && !themes {
+            reply.progress += 1
+            continue
+        }
+        receive_incoming(app,move d,mut reply,mut waiting)?
+    }
+    // Each productive round removes at least one operation (at most 128).
+    while !waiting.is_empty() && reply.progress > before {
+        before = reply.progress
+        let batch = std.mem.take(mut waiting)
+        for d in move batch { receive_incoming(app,move d,mut reply,mut waiting)? }
+    }
+    // Any unreadable, rejected or still orphaned file pins the original cursor.
+    if reply.progress != reply.total { fail AppError.Database }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let after = if more { names[names.len()-1].clone() } else { "" }
+    playcaddy.db.set_setting(mut db,"sync.after",std.json.encode(after))?
+    if !more && playcaddy.db.folder_status(mut db)?.pending_outbox == 0 { playcaddy.db.finish_folder_pass(mut db)? }
+    reply.status = playcaddy.db.folder_status(mut db)?
+    if more { reply.status.health = .Syncing }
+}
+
+pub fn run_sync_pass(app: AppRuntime,cancel: bool) -> SyncProgressReply needs { std.sys.Fs,std.sys.Clock } {
+    let result = SyncProgressReply { cancelled: cancel }
+    if cancel { return result }
+    let ok: Option<()> = if app.read_only { .None } else { try deliver_folder(app,mut result) }
+    if ok.is_none() {
+        let status: Option<playcaddy.model.SyncStatus> = try {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            playcaddy.db.folder_status(mut db)?
+        }
+        result.status = status ?? sync_error()
+        result.status.health = .Error
+        result.status.detail = "Cambios pendientes. Comprueba la carpeta y vuelve a intentarlo."
+        result.error = .Some(result.status.detail.clone())
+    }
+    result
+}
+
+pub fn list_sync_conflicts(app: AppRuntime) -> (Vec<playcaddy.model.SyncConflict>,Option<str>) needs { std.sys.Fs,std.sys.Clock } {
+    let conflicts: Option<Vec<playcaddy.model.SyncConflict>> = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.unresolved_deltas(mut db)?
+    }
+    if conflicts is .Some(rows) { (rows.clone(),.None) } else { ([],.Some("No se pudieron leer los conflictos.")) }
+}
+
+pub fn resolve_sync_conflict(app: AppRuntime,conflict_id: str,resolution: playcaddy.model.SyncConflictResolution,dismiss: bool = false)
+    -> Option<str> needs { std.sys.Fs,std.sys.Clock } {
+    if app.read_only { return .Some("Perfil en solo lectura.") }
+    let resolved: Option<bool> = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.resolve_delta(mut db,conflict_id,resolution,dismiss)?
+        true
+    }
+    if resolved.is_none() { return .Some("El conflicto ha cambiado. Vuelve a revisarlo.") }
+    let applied: Option<()> = try commit_pending_theme(app)
+    if applied.is_none() { return .Some("El conflicto ha cambiado. Vuelve a revisarlo.") }
+    .None
 }

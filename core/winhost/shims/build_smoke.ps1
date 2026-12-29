@@ -71,9 +71,16 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 Write-Output "Built $exe"
+$discord = Join-Path $buildDir "discord_ipc_smoke.exe"
+$discordArgs = $compileArgs + @("-fuse-ld=lld", "-o", $discord, (Join-Path $PSScriptRoot "discord_ipc_smoke.c"), "-lkernel32")
+& $Clang $discordArgs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($BuildOnly) {
     exit 0
 }
+
+& $discord
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $smokeArgs = @("--url", $Url, "--iterations", "$Iterations")
 if ($Mp4) {

@@ -1,0 +1,141 @@
+namespace playcaddy.app
+
+priv fn catalog_test_root() -> CatalogRoot {
+    let seed: [u8;32] = [7;32]
+    CatalogRoot { key_id: "release", public_key_hex: std.enc.hex_str(std.crypto.ed25519_public(seed)), revoked: [] }
+}
+
+priv fn catalog_test_entry(archive: str,digest: str) -> playcaddy.model.CatalogEntry {
+    let seed: [u8;32] = [7;32]
+    let e = playcaddy.model.CatalogEntry { id: "sample",name: "Sample",kind: .Plugin,publisher: "Studio",version: "1.1.0",
+        archive_sha256: archive.clone(),entry_sha256: digest.clone(),key_id: "release",download_url: "https://github.com/Heeervas/playcaddy/releases/download/catalog/sample.tar" }
+    e.signature_hex = std.enc.hex_str(std.crypto.ed25519_sign_bytes(seed,catalog_message(e)))
+    e
+}
+
+test "catalog verifies the signed identity not a hash, rejects substitution, rollback and revocation" {
+    let root = catalog_test_root()
+    let e = catalog_test_entry(ABC_HASH,ABC_HASH)
+    assert verify_catalog(root,e) == .Verified
+    assert verify_catalog(root,catalog_test_entry(ABC_HASH.ascii_upper_str(),ABC_HASH)) == .Unverified
+    assert verify_catalog(root,catalog_test_entry(ABC_HASH,ABC_HASH.ascii_upper_str())) == .Unverified
+    assert verify_catalog(root,playcaddy.model.CatalogEntry { signature_hex: e.signature_hex.ascii_upper_str(),..e.clone() }) == .Unverified
+    assert verify_catalog(CatalogRoot { public_key_hex: root.public_key_hex.ascii_upper_str(),..root.clone() },e) == .Unverified
+    assert verify_catalog(root,playcaddy.model.CatalogEntry { signature_hex: "",..e.clone() }) == .HashOnlyRejected
+    for bad in [playcaddy.model.CatalogEntry { kind: .Theme,..e.clone() },
+        playcaddy.model.CatalogEntry { publisher: "Else",..e.clone() },playcaddy.model.CatalogEntry { version: "2.0.0",..e.clone() },
+        playcaddy.model.CatalogEntry { installed_version: .Some("1.2.0"),..e.clone() },playcaddy.model.CatalogEntry { id: "other",..e.clone() },
+        playcaddy.model.CatalogEntry { archive_sha256: std.enc.hex_32(std.crypto.sha256("other")),..e.clone() }] {
+        assert verify_catalog(root,bad) == .Unverified
+    }
+    root.revoked.push("release")
+    assert verify_catalog(root,e) == .Revoked
+}
+
+test "catalog capability review includes removed and changed authorities and exact binary" {
+    let old = store_plugin("sample")
+    let m = playcaddy.model.PluginManifest { runtime: .TrustedWorker,entry: "bin/worker.exe",network_hosts: ["new.example"],
+        capabilities: ["net:https","fs.read:steam","auth:example"],activation_events: ["game.started"],
+        settings: [playcaddy.model.PluginSetting { kind: .Secret,key: "token",label: "API",provider: "example",hosts: ["new.example"],send: "bearer" }],..old.clone() }
+    let diff = capability_diff(.Some(old),"previous",m,ABC_HASH)
+    assert diff.executable_sha256 == ABC_HASH && diff.requires_trusted_consent && diff.entry_point == "bin/worker.exe"
+    assert diff.removed_capabilities.contains("sha256:previous") && diff.added_network_hosts.contains("new.example")
+    assert diff.added_fs_scopes.contains("fs.read:steam") && diff.auth_providers.contains("example")
+    assert diff.secret_bindings[0].send == "bearer" && diff.activation_events.contains("game.started")
+}
+
+priv fn tar_octal(mut header: Vec<u8>,pos: u64,size: u64,value: u64) {
+    let number = value
+    for i in 0..size {
+        header[pos+size-1-i] = '0'+(number%8).to_u8()
+        number /= 8
+    }
+}
+
+priv fn tar_entry(mut b: std.bytes.Bytes,name: str,body: str,kind: u8) {
+    let h = Vec.filled<u8>(512,0)
+    for i in 0..name.len() { h[i] = name.byte(i) }
+    for i in 0..5 { h[257+i] = "ustar".byte(i) }
+    h[156] = kind
+    tar_octal(mut h,124,11,body.len())
+    let sum: u64 = 256
+    for c in h { sum += c.to_u64() }
+    tar_octal(mut h,148,6,sum)
+    b.push_bytes(h)
+    b.push_str(body)
+    while b.len()%512 != 0 { b.push_byte(0) }
+}
+
+test "catalog archive rejects links, ambiguous Windows targets and duplicate or case-colliding files" {
+    for path in ["/abs","../up","x/../y","C:foo","C:/foo","//device","\\\\?\\path","a:b","con.txt","PRN","AUX","nul","LPT9.x","com1","a.","X ","x//y","a/b/c/d/e/f/g/h/i"] {
+        assert !safe_catalog_path(path)
+    }
+    let kinds: Vec<u8> = ['0','1','2','5','x']
+    for kind in kinds {
+        let b = std.bytes.Bytes.new()
+        tar_entry(mut b,"plugin.toml","a",'0')
+        tar_entry(mut b,if kind == '0' { "PLUGIN.toml" } else { "link" },"b",kind)
+        b.push_bytes(Vec.filled<u8>(1024,0))
+        assert (try archive_inventory(b)).is_err()
+    }
+}
+
+test "catalog installs only after review; archive replacement cannot inherit executable consent" {
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile/catalog")?
+        std.sys.Fs.make_dir_all("/plugins")?
+        let app = AppRuntime.open("/profile",Startup {},"locales")?
+        app.plugins_dir = "/plugins"
+        let bytes = std.bytes.Bytes.new()
+        tar_entry(mut bytes,"plugin.toml","""
+            [plugin]
+            id = "sample"
+            name = "Sample"
+            version = "1.1.0"
+            protocol = 1
+            runtime = "trusted-worker"
+            entry = "bin/sample.exe"
+            [permissions]
+            capabilities = []
+            network = []
+            [activation]
+            events = []
+            actions = []
+            """,'0')
+        tar_entry(mut bytes,"bin/sample.exe","abc",'0')
+        bytes.push_bytes(Vec.filled<u8>(1024,0))
+        let e = catalog_test_entry(std.enc.hex_32(std.crypto.sha256(bytes)),ABC_HASH)
+        std.sys.write_text("/plugins/catalog-root.json",std.json.encode(catalog_test_root()))?
+        std.sys.write_text("/profile/catalog/index.json",std.json.encode<Vec<playcaddy.model.CatalogEntry>>([e.clone()]))?
+        let path = "/profile/catalog/${e.archive_sha256}.tar"
+        std.sys.Fs.write_atomic(path,bytes)?
+        assert fetch_signed_catalog(app,false).entries[0].verification == .Verified
+        assert authorize_catalog_install(app,e.id,e.version,e.entry_sha256,false).error.is_some()
+        let (diff,err) = inspect_catalog_diff(app,e.id)
+        assert err.is_none() && diff.is_some()
+        std.sys.write_text(path,"replacement")?
+        assert authorize_catalog_install(app,e.id,e.version,e.entry_sha256,false).error.is_some()
+        std.sys.Fs.write_atomic(path,bytes)?
+        assert authorize_catalog_install(app,e.id,e.version,e.entry_sha256,false).error.is_none()
+        let m = manifest_at("/plugins/sample")?
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        assert check_worker_consent_admission(mut db,m,.Some(ABC_HASH.clone()),true)?
+        assert !check_worker_consent_admission(mut db,m,.Some(std.enc.hex_32(std.crypto.sha256("other"))),true)?
+    }
+}
+
+test "catalog preview is reversible and a stale theme acceptance cannot overwrite a later generation" {
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        let app = AppRuntime.open("/profile",Startup {},"locales")?
+        let preview = preview_theme_overrides(app,"sample",playcaddy.theme_engine.TokenSet.new())
+        assert preview.is_preview && preview.generation == 0
+        assert revert_theme_preview(app,preview.generation).is_ok()
+        assert !std.sys.Fs.exists("/profile/customnovax.overrides.toml")?
+        let req = ThemeCommitRequest { expected_generation: 0,theme_id: "sample",source: .CatalogAccept,update_desktop_theme_id: true }
+        assert commit_theme_overrides(app,req).is_ok()
+        assert commit_theme_overrides(app,req).is_err() && revert_theme_preview(app,0).is_err()
+        assert read_theme_commit_generation(app) == 1
+    }
+}
