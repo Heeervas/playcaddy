@@ -631,7 +631,7 @@ local function sgdb_get(path, handle, keep)
         return { success = false }
     elseif code < 200 or code >= 300 then
         return nil, http_reason(code)
-    elseif type(reply.body) ~= "table" then
+    elseif type(reply.body) ~= "table" or reply.body.success ~= true or type(reply.body.data) ~= "table" then
         return nil, "la respuesta de SteamGridDB no se entiende"
     end
     return reply.body
@@ -693,9 +693,13 @@ local function resolve_sgdb_game(game, handle)
         if err then
             return nil, "failed", err, reason
         end
-        if doc and doc.success == true and type(doc.data) == "table" and tonumber(doc.data.id) ~= nil then
+        if doc.success then
+            local id = tonumber(doc.data.id)
+            if not id or id <= 0 or id ~= floor(id) then
+                return nil, "failed", "la respuesta de SteamGridDB no se entiende"
+            end
             return {
-                id = floor(tonumber(doc.data.id)),
+                id = floor(id),
                 name = tostring(doc.data.name or game.name or ""),
                 matched_by = "steam_appid",
             }, "ok", nil
@@ -711,6 +715,9 @@ local function resolve_sgdb_game(game, handle)
         local doc, err, reason = sgdb_get("/search/autocomplete/" .. url_encode(query), handle, GAME_KEEP)
         if err then
             return nil, "failed", err, reason
+        end
+        if doc.success and not is_json_array(doc.data) then
+            return nil, "failed", "la respuesta de SteamGridDB no se entiende"
         end
         local matched = doc.success == true and pick_autocomplete_match(doc.data, title)
         if matched then
@@ -815,20 +822,27 @@ local function fetch_artwork_for_game(params)
     end
 
     local game = type(params.game) == "table" and params.game or params
-    if trim(tostring(game.name or "")) == "" and game.steam_appid == nil then
-        game = library_game(params.game_id) or game
+    if trim(tostring(game.name or game.title or "")) == "" and resolve_steam_appid(game) == "" then
+        game = library_game(params.game_id)
+        if not game then
+            return { ok = false, status = "failed", error = "No se pudo leer el juego de la biblioteca", imported = json_array() }
+        end
     end
 
     report_progress(job_id, 1, 5, "running", "Buscando el juego en SteamGridDB")
     local sgdb_game, lookup_status, lookup_err, lookup_reason = resolve_sgdb_game(game, handle)
     if not sgdb_game then
-        report_progress(job_id, 5, 5, "failed", "No se encontraron imágenes: " .. lookup_err,
-            lookup_status == "not_found" and "NOT_FOUND" or "LOOKUP_FAILED")
+        if lookup_status == "not_found" then
+            local message = "No se encontraron imágenes: " .. lookup_err
+            report_progress(job_id, 5, 5, "skipped", message)
+            return { ok = true, status = "skipped", reason = "no_match", message = message, imported = json_array() }
+        end
+        report_progress(job_id, 5, 5, "failed", lookup_err, "LOOKUP_FAILED")
         return { ok = false, status = lookup_status, error = lookup_err, reason = lookup_reason, imported = json_array() }
     end
 
     local errors, candidates, selected = json_array(), {}, {}
-    local fetch_failures, stopped = 0, nil
+    local stopped
     for i, art in ipairs(ARTWORK) do
         if STATE.cancelled then
             report_progress(job_id, i, 5, "cancelled", "Cancelado")
@@ -838,7 +852,6 @@ local function fetch_artwork_for_game(params)
         local doc, err, reason = sgdb_get("/" .. art.list .. "/game/" .. sgdb_game.id .. "?" .. art.dimensions
             .. "types=static&nsfw=false&humor=false&epilepsy=false", handle, ASSET_KEEP)
         if err then
-            fetch_failures = fetch_failures + 1
             errors[#errors + 1] = "no se pudieron pedir " .. art.label .. ": " .. err
             if STOP[reason] then
                 stopped = reason
@@ -863,6 +876,8 @@ local function fetch_artwork_for_game(params)
                     selected[role] = asset
                     local list = outcome == "kept" and kept or imported
                     list[#list + 1] = receipt(asset, role)
+                elseif outcome == "not_found" then
+                    selected[role] = nil
                 else
                     errors[#errors + 1] = "no se pudo guardar una imagen: " .. outcome
                     if STOP[outcome] then stopped = outcome end
@@ -894,9 +909,14 @@ local function fetch_artwork_for_game(params)
         result.ok, result.status, result.error = false, "failed", errors[#errors]
         report_progress(job_id, 5, 5, "failed", result.error)
         return result
-    elseif fetch_failures == #ARTWORK then
+    elseif not next(selected) and #errors == 0 then
+        result.status, result.reason = "skipped", "no_asset"
+        result.message = "SteamGridDB no tiene imágenes para " .. sgdb_game.name
+        report_progress(job_id, 5, 5, result.status, result.message)
+        return result
+    elseif not next(selected) then
         failure, code = "SteamGridDB no dio imágenes de ", "ARTWORK_FETCH_FAILED"
-    elseif params.apply ~= false and next(selected) and #errors > 0 and #imported == 0 then
+    elseif params.apply ~= false and #errors > 0 and #imported == 0 then
         failure, code = "No se pudo guardar ninguna imagen de ", "MEDIA_IMPORT_FAILED"
     end
     if failure then
@@ -979,7 +999,7 @@ function job_run(params_json)
             return json_encode({ ok = false, error = "son demasiados juegos de una vez (como mucho " .. MAX_BATCH .. ")" })
         end
         local results = json_array()
-        local succeeded_count = 0
+        local succeeded_count, skipped_count = 0, 0
         local partial_count = 0
         local failed_count = 0
         for i = 1, #params.games do
@@ -998,6 +1018,8 @@ function job_run(params_json)
                 results[#results + 1] = res
                 if res.ok ~= true then
                     failed_count = failed_count + 1
+                elseif res.status == "skipped" then
+                    skipped_count = skipped_count + 1
                 elseif res.status == "partial" then
                     partial_count = partial_count + 1
                 else
@@ -1006,10 +1028,12 @@ function job_run(params_json)
                 if STOP[res.reason] or res.cancelled then break end
             end
         end
-        local all_failed = (#results > 0) and (succeeded_count == 0) and (partial_count == 0)
+        local all_failed = failed_count > 0 and failed_count == #results
         local status
         if all_failed then
             status = "failed"
+        elseif skipped_count > 0 and skipped_count == #results then
+            status = "skipped"
         elseif failed_count > 0 or partial_count > 0 then
             status = "partial"
         else
@@ -1018,8 +1042,11 @@ function job_run(params_json)
         return json_encode({
             ok = not all_failed,
             status = status,
+            message = status == "skipped" and "SteamGridDB no encontró imágenes para estos juegos" or nil,
+            reason = status == "skipped" and "no_asset" or nil,
             processed = #results,
             succeeded = succeeded_count,
+            skipped = skipped_count,
             partial = partial_count,
             failed = failed_count,
             results = results,

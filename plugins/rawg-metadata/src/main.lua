@@ -29,7 +29,7 @@ local function details(handle, slug)
     if data and data.redirect == true and string.match(tostring(data.slug), '^[%w-]+$') and data.slug ~= slug then
         data = caddy.fetch({ url = API .. '/' .. data.slug, auth_handle = handle }, KEEP)
     end
-    return data or caddy.stop('RAWG ya no tiene ficha de este juego')
+    return data or caddy.skip('no_match', 'RAWG ya no tiene ficha de este juego')
 end
 
 local function refresh(p)
@@ -44,7 +44,10 @@ local function refresh(p)
         local item = caddy.metadata.choose(game, function(name)
             local body = caddy.fetch({ url = API .. '?page_size=20&search_precise=true&search=' .. caddy.url_encode(name), auth_handle = handle }, KEEP)
             local rows = {}
-            for _, result in ipairs(body and type(body.results) == 'table' and body.results or {}) do
+            if body and not caddy.is_list(body.results) then
+                caddy.stop('RAWG ha contestado algo que no se entiende')
+            end
+            for _, result in ipairs(body and body.results or {}) do
                 rows[#rows + 1] = row_of(result)
             end
             return rows

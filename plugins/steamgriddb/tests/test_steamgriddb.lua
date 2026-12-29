@@ -287,7 +287,9 @@ run_test("only_complete_titles_match", function()
         end,
     })
     local result = M.json_decode(metadata_resolve('{"game_id":1,"name":"GTA VI"}'))
-    check(result.status == "not_found" and #result.imported == 0, "no artwork from a wrong game")
+    check(result.ok and result.status == "skipped" and result.reason == "no_match" and #result.imported == 0, "no artwork from a wrong game")
+    local batch = M.json_decode(job_run('{"kind":"steamgriddb.fetch_batch","games":[{"id":1,"name":"GTA VI"}]}'))
+    check(batch.ok and batch.status == "skipped" and batch.skipped == 1 and batch.failed == 0 and batch.succeeded == 0, "all misses")
     for _, call in ipairs(calls) do
         check(call.method ~= "http.request" or call.params.url:find("/autocomplete/", 1, true), "never ask for wrong artwork")
     end
@@ -397,6 +399,8 @@ run_test("bounded_runner_ups_and_kept_are_not_imports", function()
     end
     local result, ids = fetch()
     check(result.ok and ids == "4,3" and result.selected.cover.id == 3 and result.imported[1].asset_id == "3", "runner-up wins")
+    result, ids = fetch("not_found")
+    check(result.ok and result.status == "skipped" and result.reason == "no_asset" and ids == "4,3,2", "missing files are not storage failures")
     result, ids = fetch("bad_media")
     check(not result.ok and ids == "4,3,2", "three qualified attempts at most")
     result, ids = fetch("kept")
@@ -425,6 +429,10 @@ end)
 -- ============================================================================
 
 run_test("honest_failure_reporting_429_import_and_batch", function()
+    make_mock_broker({ ["games.query"] = function() error("failed", 0) end })
+    local unreadable = M.json_decode(metadata_resolve('{"game_id":10}'))
+    check(not unreadable.ok and unreadable.status == "failed", "a failed library read is not a provider miss")
+
     -- Case A: stop at the first 429 instead of asking for more lists.
     local progress_a, limited = {}, 0
     make_mock_broker({
