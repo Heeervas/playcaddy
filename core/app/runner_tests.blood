@@ -68,8 +68,15 @@ priv fn turns(mut app: AppRuntime, mut runner: PluginRunner, count: u64) needs {
     }
 }
 
+/// Release the fixture's writer before exercising a runtime operation (SP-13).
+priv fn fixture_sql(app: AppRuntime, sql: str) needs { std.sys.Fs, std.sys.Clock } fails { AppError, bsqlite.Error } {
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
 /// The state and the message of the newest job.
-priv fn newest(app: AppRuntime) -> (str, str) needs { std.sys.Fs } fails { AppError, bsqlite.Error } {
+priv fn newest(app: AppRuntime) -> (str, str) needs { std.sys.Fs, std.sys.Clock } fails { AppError, bsqlite.Error } {
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
     let rows = db.query("SELECT status, COALESCE(last_error, '') FROM jobs ORDER BY id DESC LIMIT 1")?
@@ -562,7 +569,7 @@ test "what a job wrote is remembered only until the job ends" {
     }
 }
 
-priv fn newest_id(app: AppRuntime) -> i64 needs { std.sys.Fs } fails { AppError, bsqlite.Error } {
+priv fn newest_id(app: AppRuntime) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { AppError, bsqlite.Error } {
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
     let rows = db.query("SELECT MAX(id) FROM jobs")?
@@ -684,7 +691,7 @@ test "jobs go on while he runs through the library with many plugins on, and an 
     }
 }
 
-priv fn attempts(app: AppRuntime) -> i64 needs { std.sys.Fs } fails { AppError, bsqlite.Error } {
+priv fn attempts(app: AppRuntime) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { AppError, bsqlite.Error } {
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
     db.query("SELECT attempts FROM jobs ORDER BY id DESC LIMIT 1")?.rows[0].vals[0].as_i64() ?? -1
@@ -716,9 +723,7 @@ test "a job that asks for later waits without losing an attempt, also after a re
             std.sys.Clock.sleep(std.time.Duration { ns: (120 * SECOND).to_i64() })
         }
         assert newest(app)? == ("Failed", "Loot Log lleva un día pidiendo esperar")
-        let db = raw_connection(app.root)?
-        defer bsqlite.Database.close(move db)
-        app.change_job(db.query("SELECT MAX(id) FROM jobs")?.rows[0].vals[0].as_i64() ?? 0, true)?
+        app.change_job(newest_id(app)?, true)?
         let script = Mutex.new(Script { says: [READY, later.clone()] })
         defer { let _ = Mutex.into_inner(move script) }
         provide { Scripted(script), NoWeb, TestKeys, NoPlaces } { turns(mut app, mut runner, 10)? }
@@ -753,11 +758,11 @@ priv fn his_actions(plugins: Vec<str>, first: str) -> (Vec<str>, i64, bool) fail
         let started: Vec<str> = []
         let most: i64 = 0
         let twice = false
-        let db = raw_connection(app.root)?
-        defer bsqlite.Database.close(move db)
         provide { Answering(crowd), NoWeb, TestKeys, NoPlaces } {
             for _ in 0..60 {
                 app.run_plugins(mut runner)?
+                let db = raw_connection(app.root)?
+                defer bsqlite.Database.close(move db)
                 let now = db.query("SELECT kind, json_extract(payload_json, '$.plugin') FROM jobs WHERE status='Running' ORDER BY id")?
                 most = std.num.max(most, now.rows.len().to_i64())
                 let whose: Set<str> = []
@@ -888,13 +893,11 @@ test "the button of a store's card gives the plugin one job to look at the store
             turns(mut app, mut runner, 6)?
             assert script.with({ s => s.started }) == 1 && newest(app)?.0 == "Queued"
             // Not before what he played is written down, or it would count twice.
-            let raw = raw_connection(app.root)?
-            defer bsqlite.Database.close(move raw)
-            let _ = raw.exec("CREATE TRIGGER locked BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'no'); END")?
+            fixture_sql(app, "CREATE TRIGGER locked BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'no'); END")?
             assert (try app.finish_game()).is_err()
             turns(mut app, mut runner, 6)?
             assert script.with({ s => s.started }) == 1
-            let _ = raw.exec("DROP TRIGGER locked")?
+            fixture_sql(app, "DROP TRIGGER locked")?
             app.finish_game()?
             turns(mut app, mut runner, 30)?
             assert script.with({ s => s.started }) == 2 && newest(app)?.0 == "Succeeded"
@@ -909,13 +912,17 @@ test "the activity list shows the sentence of a plugin, and its one word only wh
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe, NoWeb, TestKeys } {
         let app = runner_profile()?
         app.invoke("lootlog", "lootlog.add", .Some(7))?
-        let db = raw_connection(app.root)?
-        defer bsqlite.Database.close(move db)
-        let .Some(claim) = app.queue.claim(mut db, 0, 0)? else { fail NotFound {} }
+        let .Some(claim) = {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            app.queue.claim(mut db, 0, 0)?
+        } else { fail NotFound {} }
         let w = playcaddy.db.PluginWriter { plugin: "lootlog", job: claim.job.id, attempt: claim.job.attempts }
         let .Ready(manifest) = installed(app, "lootlog") else { fail NotFound {} }
         for (params, expected) in [(r#"{"current":1,"total":2,"status":"running","message":"Pidiendo tus juegos"}"#, "Pidiendo tus juegos"), (r#"{"current":1,"total":2,"status":"Casi"}"#, "Casi")] {
             assert answer_job(app, manifest, w, claim.job, "jobs.progress", params)? is .Reply(_)
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
             assert app.queue.snapshot(mut db, 0)?[0].message == expected
         }
     }

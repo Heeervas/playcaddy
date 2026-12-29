@@ -1,6 +1,66 @@
 /// Comprehensive VM tests for `playcaddy.db`.
 namespace playcaddy.db
 
+// Fail the engine's lock request, not the repository wrapper. bsqlite maps WouldBlock to Busy.
+priv layer BriefContention: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if std.sys.Clock.now() < 7_000_000 { fail std.sys.io(.WouldBlock, "lock") }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "database open retries transient Busy and returns the first successful handle" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_file("/library.db")?
+        Database.close(move db)
+        provide { BriefContention } {
+            let ready = Database.open_ready("/library.db")?
+            defer Database.close(move ready)
+            assert std.sys.Clock.now() == 7_000_000
+            assert get_setting(mut ready, "missing")?.is_none()
+        }
+    }
+}
+
+test "database open never sleeps or retries on non-Busy errors" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        for error in [bsqlite.Error.Io, .Corrupt, .InvalidHeader] {
+            let attempts = 0u64
+            match try retry_open("open_file", { =>
+                attempts += 1
+                .Err(error)
+            }) {
+                .Err(.Sql { message }) => assert message.ends_with(bsqlite.error_text(error)),
+                .Err(_) => fail NotFound {},
+                .Ok(db) => {
+                    bsqlite.Database.close(move db)
+                    fail NotFound {}
+                },
+            }
+            assert attempts == 1 && std.sys.Clock.now() == 0
+        }
+    }
+}
+
+test "database open stops persistent Busy at the two second budget" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let attempts = 0u64
+        match try retry_open("open_ready", { =>
+            attempts += 1
+            .Err(.Busy)
+        }) {
+            .Err(.Sql { message }) => assert message.contains("Busy") && message.ends_with(": database is locked"),
+            .Err(_) => fail NotFound {},
+            .Ok(db) => {
+                bsqlite.Database.close(move db)
+                fail NotFound {}
+            },
+        }
+        assert attempts == 44 && std.sys.Clock.now() == 2_000_000_000
+    }
+}
+
 priv fn sample_game(name: str, guid: str) -> playcaddy.model.GameRecord {
     playcaddy.model.GameRecord {
         id: 0i64,

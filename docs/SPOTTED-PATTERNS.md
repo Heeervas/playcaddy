@@ -83,6 +83,7 @@ Coordinators copy the applicable rules into every worker brief; builders check t
 ### SP-13 · Nested `raw_connection` + `app.database()` breaks Windows metadata refresh
 - **Bad pattern:** `core/app/runner.blood:claim_job` held `raw_connection(app.root)` open while calling `prepare_refresh` and `start_job`, both of which opened `app.database()` (`bsqlite.Database.open_rw_trusted`). Linux tolerated two handles; Windows rejected the second open, failing every metadata refresh job with `"No se pudo comprobar la actualización"`.
 - **Fix (`0837526`):** split DB work into strictly disjoint `next_claim` → `prepare_refresh` / `start_job` → `finish_claim` connection lifetimes.
+- **Cross-thread contention:** On Windows retry only `bsqlite.Error.Busy` at file open (stepped sleeps, 2 s budget). Never replay SQL or use retries to mask a same-thread nested open.
 
 ### SP-12 · Choices offered from details not yet read, or by numbers a save was changing
 - **Bad pattern:** the big screen took missing `Details` for "one way to start" and skipped the chooser. Open menus kept action ordinals while a save was reordering them, so a press could start another program.

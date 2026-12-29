@@ -56,14 +56,47 @@ pub fn Database.open_memory() -> Database needs { std.sys.Clock, std.sys.Fs } fa
     db
 }
 
+// Retry acquisition only: replaying a statement or a transaction could repeat writes.
+// Start timing at the first Busy, so an uncontended open never even reads the clock.
+priv const OPEN_BUDGET_NS: u64 = 2_000_000_000
+priv const OPEN_STEPS_MS: [u64; 6] = [2, 5, 10, 20, 40, 50]
+
+priv fn retry_open(context: str, attempt: () -> Result<bsqlite.Database, bsqlite.Error>) -> bsqlite.Database
+    needs { std.sys.Clock } fails { DbError } {
+    let started = 0u64
+    let slept = 0u64
+    loop (step: u64 = 0) {
+        match attempt() {
+            .Ok(db) => return db,
+            .Err(.Busy) => {},
+            .Err(e) => fail map_bsqlite_error(e, context),
+        }
+        let now = std.sys.Clock.now()
+        if slept == 0 { started = now }
+        // Count scheduled sleep as well, even with a fixed test clock.
+        let elapsed = std.num.max(slept, now - started)
+        if elapsed >= OPEN_BUDGET_NS { break }
+        let delay = std.num.min(OPEN_STEPS_MS[step] * 1_000_000, OPEN_BUDGET_NS - elapsed)
+        std.sys.Clock.sleep(std.time.Duration { ns: delay.to_i64() })
+        slept += delay
+        if slept >= OPEN_BUDGET_NS || std.sys.Clock.now() - started >= OPEN_BUDGET_NS { break }
+        continue(std.num.min(step + 1, OPEN_STEPS_MS.len() - 1))
+    }
+    fail map_bsqlite_error(.Busy, "$context Busy")
+}
+
+/// Raw jobs handle for an already validated profile. Captures must never open a writer.
+pub fn open_raw_ready(path: str, read_only: bool = false) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    if read_only { return retry_open("open_readonly", { => try bsqlite.Database.open(path) })? }
+    retry_open("open_ready", { => try bsqlite.Database.open_rw_trusted(path) })?
+}
+
 /// Opens (or creates) a file-backed `bsqlite` database at `path` and ensures schema v1 is initialized.
 pub fn Database.open_file(path: str) -> Database needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     if path.trim().is_empty() {
         fail .InvalidArgument { detail: "database path must not be empty" }
     }
-    let raw = bsqlite.Database.open_rw(path) catch {
-        e => fail map_bsqlite_error(e, "open_file")
-    }
+    let raw = retry_open("open_file", { => try bsqlite.Database.open_rw(path) })?
     let db = Database { inner: move raw }
     errdefer Database.close(move db)
     db.sync_clock()
@@ -74,7 +107,7 @@ pub fn Database.open_file(path: str) -> Database needs { std.sys.Clock, std.sys.
 /// Opens a database this process already opened once with `open_file`, which looked through the whole file
 /// and its schema. That look costs 45 ms for a library of 3,400 games, so it is not repeated for each read.
 pub fn Database.open_ready(path: str) -> Database needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
-    let raw = bsqlite.Database.open_rw_trusted(path) catch { e => fail map_bsqlite_error(e, "open_ready") }
+    let raw = open_raw_ready(path)?
     let db = Database { inner: move raw }
     errdefer Database.close(move db)
     db.sync_clock()
@@ -83,8 +116,8 @@ pub fn Database.open_ready(path: str) -> Database needs { std.sys.Clock, std.sys
 }
 
 /// Opens an initialized database for reading only; every write fails.
-pub fn Database.open_readonly(path: str) -> Database needs { std.sys.Fs } fails { DbError } {
-    let raw = bsqlite.Database.open(path) catch { e => fail map_bsqlite_error(e, "open_readonly") }
+pub fn Database.open_readonly(path: str) -> Database needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let raw = open_raw_ready(path, true)?
     Database { inner: move raw }
 }
 
