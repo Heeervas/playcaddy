@@ -55,14 +55,40 @@ local function parent_dir(path)
     return clean_dir(path:match('^(.*)[/\\][^/\\]+$'))
 end
 
+local function canonical_parts(path)
+    local s = trim(path)
+    if not s or #s > 1024 or s:find('[|&;`$<>^"%c]') then return nil end
+    local drive, rest = s:match('^([a-zA-Z]):[/\\](.*)$')
+    if not drive or rest:find(':', 1, true) then return nil end
+    local segs = {}
+    for seg in rest:gmatch('[^/\\]+') do
+        if seg == '.' or seg == '..' or seg:match('^%.+%s*$') then return nil end
+        segs[#segs + 1] = seg
+    end
+    return drive:lower(), segs
+end
+
+local function is_strictly_inside(base_dir, candidate_path)
+    local bd, bsegs = canonical_parts(base_dir)
+    local cd, csegs = canonical_parts(candidate_path)
+    if not bd or not cd or bd ~= cd or #csegs <= #bsegs then return false end
+    for i = 1, #bsegs do
+        if csegs[i]:lower() ~= bsegs[i]:lower() then return false end
+    end
+    return true
+end
+
 local function safe_rel_path(value)
     local s = trim(value)
     if not s or #s > 512 or s:find('[|&;`$<>^"%c]') or s:find(':', 1, true) then return nil end
     if s:sub(1, 1) == '/' or s:sub(1, 1) == '\\' then return nil end
-    local norm = s:gsub('\\', '/')
-    if ('/' .. norm .. '/'):find('/../', 1, true) or ('/' .. norm .. '/'):find('/./', 1, true)
-        or ('/' .. norm .. '/'):find('/%.%. */') then return nil end
-    return norm
+    local segs = {}
+    for seg in s:gmatch('[^/\\]+') do
+        if seg == '.' or seg == '..' or seg:match('^%.+%s*$') then return nil end
+        segs[#segs + 1] = seg
+    end
+    if #segs == 0 then return nil end
+    return table.concat(segs, '/')
 end
 
 local function join_path(base, rel)
@@ -72,21 +98,35 @@ local function join_path(base, rel)
     local clean_rel = safe_rel_path(rel)
     if not clean_rel then return nil end
     if sep == '\\' then clean_rel = clean_rel:gsub('/', '\\') end
-    return clean_base .. sep .. clean_rel
+    local joined = clean_base .. sep .. clean_rel
+    if not is_strictly_inside(clean_base, joined) then return nil end
+    return joined
 end
 
 local function resolve_exe(install_dir, raw_exe)
     local s = trim(raw_exe)
-    if not s or s:find('[|&;`$<>^"%c]') then return nil end
-    local direct = folder(s)
-    if direct then return direct end
-    return join_path(install_dir, s)
+    if not s or #s > 1024 or s:find('[|&;`$<>^"%c]') or s:match('[/\\]$') then return nil end
+    local candidate
+    if s:match('^[a-zA-Z]:[/\\]') then
+        candidate = folder(s)
+    elseif s:sub(1, 1) == '/' or s:sub(1, 1) == '\\' or s:find(':', 1, true) then
+        return nil
+    else
+        candidate = join_path(install_dir, s)
+    end
+    if not candidate or not is_strictly_inside(install_dir, candidate) then return nil end
+    return candidate
 end
 
 local function valid_launcher_exe(path)
-    local p = folder(trim(path))
+    local s = trim(path)
+    if not s or s:match('[/\\]$') then return nil end
+    local p = folder(s)
     if not p then return nil end
-    if p:lower():match('launcher%.exe$') or p:lower():match('launcherpatcher%.exe$') then return p end
+    local _, segs = canonical_parts(p)
+    if not segs or #segs == 0 then return nil end
+    local base = segs[#segs]:lower()
+    if base == 'launcher.exe' or base == 'launcherpatcher.exe' then return p end
 end
 
 local function make_actions(id, install_dir, exe_path, args, launcher_exe)
@@ -212,18 +252,38 @@ local function parse_dat_sections(content, found)
     return understood
 end
 
+local function is_known_manifest_file(fname)
+    return fname == 'titles.dat' or fname == 'launcher_config.json' or fname == 'launcher_config.dat'
+end
+
+local function looks_like_rockstar_obj(item)
+    if not is_object(item) then return false end
+    if item.titleName ~= nil or item.TitleName ~= nil or item.installFolder ~= nil or item.InstallFolder ~= nil
+        or item.installDirectory ~= nil or item.install_directory ~= nil or item.installPath ~= nil
+        or item.launcherExe ~= nil or item.launcherPath ~= nil or item.LauncherExe ~= nil or item.LauncherPath ~= nil
+        or item.titles ~= nil or item.Titles ~= nil or item.games ~= nil then
+        return true
+    end
+    return (item.id ~= nil or item.Id ~= nil)
+        and (item.path ~= nil or item.launchExe ~= nil or item.LaunchExe ~= nil)
+end
+
 function rockstar.read(file, found)
+    local fname = library.file_name(file.path)
+    local known_file = is_known_manifest_file(fname)
     local doc = caddy.decode(file.content)
     if doc then
         if is_list(doc) then
             if #doc == 0 then return true end
-            local any_ok = false
+            local any_ok, any_manifest = false, false
             for _, item in ipairs(doc) do
+                if looks_like_rockstar_obj(item) then any_manifest = true end
                 if parse_title_object(item, found) then any_ok = true end
             end
-            return any_ok
+            if any_ok then return true end
+            return not known_file and not any_manifest
         end
-        if not is_object(doc) then return false end
+        if not is_object(doc) then return not known_file end
 
         local understood = false
         local lex = valid_launcher_exe(doc.launcherExe or doc.launcherPath or doc.LauncherExe or doc.LauncherPath)
@@ -255,11 +315,11 @@ function rockstar.read(file, found)
         end
 
         if parse_title_object(doc, found) then understood = true end
-        return understood
+        if understood then return true end
+        return not known_file and not looks_like_rockstar_obj(doc)
     end
 
     -- Non-JSON text `titles.dat` / `launcher_config.dat`
-    local fname = library.file_name(file.path)
     if fname:match('%.dat$') or fname:match('%.ini$') or fname:match('%.cfg$') then
         return parse_dat_sections(file.content, found)
     end

@@ -30,14 +30,40 @@ local function parent_dir(path)
     return folder(dir)
 end
 
+local function canonical_parts(path)
+    local s = trim(path)
+    if not s or #s > 1024 or s:find('[|&;`$<>^"%c]') then return nil end
+    local drive, rest = s:match('^([a-zA-Z]):[/\\](.*)$')
+    if not drive or rest:find(':', 1, true) then return nil end
+    local segs = {}
+    for seg in rest:gmatch('[^/\\]+') do
+        if seg == '.' or seg == '..' or seg:match('^%.+%s*$') then return nil end
+        segs[#segs + 1] = seg
+    end
+    return drive:lower(), segs
+end
+
+local function is_strictly_inside(base_dir, candidate_path)
+    local bd, bsegs = canonical_parts(base_dir)
+    local cd, csegs = canonical_parts(candidate_path)
+    if not bd or not cd or bd ~= cd or #csegs <= #bsegs then return false end
+    for i = 1, #bsegs do
+        if csegs[i]:lower() ~= bsegs[i]:lower() then return false end
+    end
+    return true
+end
+
 local function safe_rel_path(value)
     local s = trim(value)
     if not s or #s > 512 or s:find('[|&;`$<>^"%c]') or s:find(':', 1, true) then return nil end
     if s:sub(1, 1) == '/' or s:sub(1, 1) == '\\' then return nil end
-    local norm = s:gsub('\\', '/')
-    if ('/' .. norm .. '/'):find('/../', 1, true) or ('/' .. norm .. '/'):find('/./', 1, true)
-        or ('/' .. norm .. '/'):find('/%.%. */') then return nil end
-    return norm
+    local segs = {}
+    for seg in s:gmatch('[^/\\]+') do
+        if seg == '.' or seg == '..' or seg:match('^%.+%s*$') then return nil end
+        segs[#segs + 1] = seg
+    end
+    if #segs == 0 then return nil end
+    return table.concat(segs, '/')
 end
 
 local function join_path(base, rel)
@@ -48,15 +74,26 @@ local function join_path(base, rel)
     local clean_rel = safe_rel_path(rel)
     if not clean_rel then return nil end
     if sep == '\\' then clean_rel = clean_rel:gsub('/', '\\') end
-    return clean_base .. sep .. clean_rel
+    local joined = clean_base .. sep .. clean_rel
+    if not is_strictly_inside(base, joined) then return nil end
+    return joined
 end
 
 local function resolve_exe(install_dir, command)
     local raw = trim(command)
-    if not raw or raw:find('[|&;`$<>^"%c]') then return nil end
-    local direct = folder(raw)
-    if direct then return direct end
-    return join_path(install_dir, raw)
+    if not raw or #raw > 1024 or raw:find('[|&;`$<>^"%c]') or raw:match('[/\\]$') then return nil end
+    local candidate
+    if raw:match('^[a-zA-Z]:[/\\]') then
+        candidate = folder(raw)
+    elseif raw:sub(1, 1) == '/' or raw:sub(1, 1) == '\\' or raw:find(':', 1, true) then
+        return nil
+    else
+        candidate = join_path(install_dir, raw)
+    end
+    if not candidate or not is_strictly_inside(install_dir, candidate) then return nil end
+    local low = candidate:lower()
+    if low:match('%.bat$') or low:match('%.cmd$') then return nil end
+    return candidate
 end
 
 local function format_args(args)
@@ -140,22 +177,41 @@ local function parse_manifest_entry(item, fallback_dir, found)
     return record_game(found, id, title, dir, size, command, args, work_subdir), true
 end
 
+local function is_known_manifest_file(fname)
+    return fname == 'fuel.json' or fname == 'installed.json' or fname == 'gameinstallinfo.json'
+end
+
+local function looks_like_manifest_obj(item)
+    if not is_object(item) then return false end
+    if item.ProductId ~= nil or item.productId ~= nil or item.ProductSku ~= nil
+        or item.InstallDirectory ~= nil or item.installDirectory ~= nil or item.InstallPath ~= nil
+        or item.install_directory ~= nil or item.Main ~= nil or item.GameInstallInfo ~= nil
+        or item.installed ~= nil or item.games ~= nil then
+        return true
+    end
+    return (item.id ~= nil or item.Id ~= nil)
+        and (item.path ~= nil or item.title ~= nil or item.Title ~= nil or item.ProductTitle ~= nil)
+end
+
 function amazon.read(file, found)
     local doc, fname = caddy.decode(file.content), library.file_name(file.path)
     if not doc then return false end
+    local known_file = is_known_manifest_file(fname)
 
     -- nile `installed.json` (JSON array) or wrapped `{ installed = [...] }` / `{ games = [...] }`
     if is_list(doc) then
         if #doc == 0 then return true end
-        local any_ok = false
+        local any_ok, any_manifest = false, false
         for _, item in ipairs(doc) do
+            if looks_like_manifest_obj(item) then any_manifest = true end
             local ok = parse_manifest_entry(item, nil, found)
             if ok then any_ok = true end
         end
-        return any_ok
+        if any_ok then return true end
+        return not known_file and not any_manifest
     end
 
-    if not is_object(doc) then return false end
+    if not is_object(doc) then return not known_file end
 
     local list = is_list(doc.installed) and doc.installed
         or is_list(doc.games) and doc.games
@@ -173,7 +229,8 @@ function amazon.read(file, found)
     -- Fuel.json or single-game Amazon manifest JSON
     local fallback_dir = (fname == 'fuel.json' or fname:sub(-5) == '.json') and parent_dir(file.path) or nil
     local ok = parse_manifest_entry(doc, fallback_dir, found)
-    return ok
+    if ok then return true end
+    return not known_file and not looks_like_manifest_obj(doc)
 end
 
 function amazon.games()

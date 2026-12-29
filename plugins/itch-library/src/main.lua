@@ -30,14 +30,40 @@ local function clean_dir(path)
     return d
 end
 
+local function canonical_parts(path)
+    local s = trim(path)
+    if not s or #s > 1024 or s:find('[|&;`$<>^"%c]') then return nil end
+    local drive, rest = s:match('^([a-zA-Z]):[/\\](.*)$')
+    if not drive or rest:find(':', 1, true) then return nil end
+    local segs = {}
+    for seg in rest:gmatch('[^/\\]+') do
+        if seg == '.' or seg == '..' or seg:match('^%.+%s*$') then return nil end
+        segs[#segs + 1] = seg
+    end
+    return drive:lower(), segs
+end
+
+local function is_strictly_inside(base_dir, candidate_path)
+    local bd, bsegs = canonical_parts(base_dir)
+    local cd, csegs = canonical_parts(candidate_path)
+    if not bd or not cd or bd ~= cd or #csegs <= #bsegs then return false end
+    for i = 1, #bsegs do
+        if csegs[i]:lower() ~= bsegs[i]:lower() then return false end
+    end
+    return true
+end
+
 local function safe_rel_path(value)
     local s = trim(value)
     if not s or #s > 512 or s:find('[|&;`$<>^"%c]') or s:find(':', 1, true) then return nil end
     if s:sub(1, 1) == '/' or s:sub(1, 1) == '\\' then return nil end
-    local norm = s:gsub('\\', '/')
-    if ('/' .. norm .. '/'):find('/../', 1, true) or ('/' .. norm .. '/'):find('/./', 1, true)
-        or ('/' .. norm .. '/'):find('/%.%. */') then return nil end
-    return norm
+    local segs = {}
+    for seg in s:gmatch('[^/\\]+') do
+        if seg == '.' or seg == '..' or seg:match('^%.+%s*$') then return nil end
+        segs[#segs + 1] = seg
+    end
+    if #segs == 0 then return nil end
+    return table.concat(segs, '/')
 end
 
 local function join_path(base, rel)
@@ -47,7 +73,24 @@ local function join_path(base, rel)
     local clean_rel = safe_rel_path(rel)
     if not clean_rel then return nil end
     if sep == '\\' then clean_rel = clean_rel:gsub('/', '\\') end
-    return clean_base .. sep .. clean_rel
+    local joined = clean_base .. sep .. clean_rel
+    if not is_strictly_inside(clean_base, joined) then return nil end
+    return joined
+end
+
+local function resolve_exe(install_dir, raw_exe)
+    local s = trim(raw_exe)
+    if not s or #s > 1024 or s:find('[|&;`$<>^"%c]') or s:match('[/\\]$') then return nil end
+    local candidate
+    if s:match('^[a-zA-Z]:[/\\]') then
+        candidate = folder(s)
+    elseif s:sub(1, 1) == '/' or s:sub(1, 1) == '\\' or s:find(':', 1, true) then
+        return nil
+    else
+        candidate = join_path(install_dir, s)
+    end
+    if not candidate or not is_strictly_inside(install_dir, candidate) then return nil end
+    return candidate
 end
 
 local function install_dir_from_receipt_path(path)
@@ -71,7 +114,7 @@ end
 
 local function pick_candidate_exe(install_dir, explicit, verdict, file_list)
     if explicit then
-        local direct = folder(trim(explicit)) or join_path(install_dir, explicit)
+        local direct = resolve_exe(install_dir, explicit)
         if direct then return direct end
     end
     if is_object(verdict) and is_list(verdict.candidates) then
@@ -82,7 +125,7 @@ local function pick_candidate_exe(install_dir, explicit, verdict, file_list)
                 local is_win = (not flavor or flavor == 'windows' or flavor == 'exe')
                     and not is_ignored_exe(cand.path)
                 if is_win then
-                    local joined = join_path(install_dir, cand.path)
+                    local joined = resolve_exe(install_dir, cand.path)
                     local depth = type(cand.depth) == 'number' and cand.depth or 10
                     local size = type(cand.size) == 'number' and cand.size or 0
                     if joined and (depth < best_depth or (depth == best_depth and size > best_size)) then
@@ -150,20 +193,36 @@ local function parse_receipt_entry(item, fallback_dir, found)
     return true
 end
 
+local function is_known_manifest_file(fname)
+    return fname == 'receipt.json' or fname:match('%.receipt%.json$') ~= nil or fname == 'installed.json'
+end
+
+local function looks_like_itch_obj(item)
+    if not is_object(item) then return false end
+    return item.game ~= nil or item.gameId ~= nil or item.game_id ~= nil
+        or item.installInfo ~= nil or item.verdict ~= nil
+        or item.caves ~= nil or item.installs ~= nil or item.receipts ~= nil or item.games ~= nil
+        or item.installFolder ~= nil or item.installDirectory ~= nil or item.install_directory ~= nil
+end
+
 function itch.read(file, found)
+    local fname = library.file_name(file.path)
+    local known_file = is_known_manifest_file(fname)
     local doc = caddy.decode(file.content)
     if not doc then return false end
 
     if is_list(doc) then
         if #doc == 0 then return true end
-        local any_ok = false
+        local any_ok, any_manifest = false, false
         for _, item in ipairs(doc) do
+            if looks_like_itch_obj(item) then any_manifest = true end
             if parse_receipt_entry(item, nil, found) then any_ok = true end
         end
-        return any_ok
+        if any_ok then return true end
+        return not known_file and not any_manifest
     end
 
-    if not is_object(doc) then return false end
+    if not is_object(doc) then return not known_file end
 
     local list = is_list(doc.caves) and doc.caves
         or is_list(doc.installs) and doc.installs
@@ -179,7 +238,8 @@ function itch.read(file, found)
     end
 
     local fallback_dir = install_dir_from_receipt_path(file.path)
-    return parse_receipt_entry(doc, fallback_dir, found)
+    if parse_receipt_entry(doc, fallback_dir, found) then return true end
+    return not known_file and not looks_like_itch_obj(doc)
 end
 
 function itch.games()

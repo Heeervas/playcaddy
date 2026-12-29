@@ -92,6 +92,40 @@ test('rejects malformed manifests and traversal launchFile paths', function()
     same(app.actions, nil)
 end)
 
+test('rejects absolute external/UNC launchFile and synthesizes readable title when displayName is missing', function()
+    store_with({
+        {
+            path = 'D:/Oculus/Manifests/superhot-team-superhot-vr.json.mini',
+            content = [[{"canonicalName":"superhot-team-superhot-vr","packageType":"APP","launchFile":"C:/Windows/System32/rundll32.exe"}]],
+        },
+        {
+            path = 'D:/Oculus/Manifests/unc-vr-app.json',
+            content = [[{"canonicalName":"unc-vr-app","packageType":"APP","launchFile":"\\\\server\\share\\evil.exe"}]],
+        },
+        {
+            path = 'D:/Oculus/Manifests/beat-games-beat-saber.json.mini',
+            content = [[{"canonicalName":"beat-games-beat-saber","packageType":"APP","launchFile":"D:/Oculus/Software/beat-games-beat-saber/Beat Saber.exe"}]],
+        },
+        BEAT_SABER_FULL,
+    })
+    same(sync().ok, true)
+    local found, count = proposed()
+    same(count, 3)
+
+    local sh = found['superhot-team-superhot-vr']
+    same(sh.name, 'Superhot Team Superhot VR')
+    same(sh.actions, nil)
+
+    local unc = found['unc-vr-app']
+    same(unc.name, 'Unc VR App')
+    same(unc.actions, nil)
+
+    -- Explicit displayName from full .json upgrades synthesized name from .json.mini.
+    local bs = found['beat-games-beat-saber']
+    same(bs.name, 'Beat Saber')
+    same(bs.actions[1].path, 'D:/Oculus/Software/beat-games-beat-saber/Beat Saber.exe')
+end)
+
 test('context action, badge, settings and oculus.play work for installed VR games', function()
     store_with()
     on_copy('oculus-library', 'beat-games-beat-saber', true)

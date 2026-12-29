@@ -115,6 +115,35 @@ test('rejects malformed receipts and traversal candidate paths', function()
     same(g.actions, nil)
 end)
 
+test('rejects absolute external, UNC and drive-relative executables and skips unrelated JSON', function()
+    store_with({
+        { path = 'C:/ProgramData/itch/preferences.json', content = '{"lang":"en","closeToTray":true}' },
+        {
+            path = 'D:/Games/itch/ext/.itch/receipt.json',
+            content = [[{"game":{"id":101,"title":"Ext Abs"},"executable":"C:/Windows/System32/rundll32.exe"}]],
+        },
+        {
+            path = 'D:/Games/itch/unc/.itch/receipt.json',
+            content = [[{"game":{"id":102,"title":"Unc Path"},"executable":"\\\\server\\share\\evil.exe"}]],
+        },
+        {
+            path = 'D:/Games/itch/cand/.itch/receipt.json',
+            content = [[{"game":{"id":103,"title":"Ext Cand"},"verdict":{"candidates":[{"path":"C:/Windows/System32/rundll32.exe","flavor":"windows","depth":1}]}}]],
+        },
+        {
+            path = 'D:/Games/itch/inside/.itch/receipt.json',
+            content = [[{"game":{"id":104,"title":"Inside Abs"},"executable":"d:/games/itch/inside/bin/Play.exe"}]],
+        },
+    })
+    same(sync().ok, true)
+    local found, count = proposed()
+    same(count, 4)
+    same(found['101'].actions, nil)
+    same(found['102'].actions, nil)
+    same(found['103'].actions, nil)
+    same(found['104'].actions[1].path, 'd:/games/itch/inside/bin/Play.exe')
+end)
+
 test('context action, badge and itch.play work for installed games only', function()
     store_with()
     on_copy('itch-library', '123456', true)

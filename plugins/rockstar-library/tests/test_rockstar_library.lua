@@ -110,6 +110,57 @@ test('rejects malformed input and blocks path traversal executables', function()
     same(found.lanoire.actions, nil)
 end)
 
+test('rejects external absolute/UNC launchExe, lookalike evillauncher.exe, and skips unrelated JSON', function()
+    store_with({
+        {
+            path = 'C:/ProgramData/Rockstar Games/Launcher/launcher_config.json',
+            content = [[{"launcherExe":"C:/Program Files/Rockstar Games/Launcher/evillauncher.exe"}]],
+        },
+        {
+            path = 'C:/ProgramData/Rockstar Games/Launcher/socialclub_prefs.json',
+            content = [[{"language":"en","autoSignIn":true}]],
+        },
+        {
+            path = 'C:/ProgramData/Rockstar Games/Launcher/titles.dat',
+            content = [[{
+                "titles": [
+                    {"titleName":"gta5","installFolder":"D:/Games/Rockstar/GTAV","launchExe":"C:/Windows/System32/rundll32.exe","installed":true},
+                    {"titleName":"rdr2","installFolder":"D:/Games/Rockstar/RDR2","launchExe":"\\\\server\\share\\evil.exe","installed":true},
+                    {"titleName":"mp3","installFolder":"D:/Games/Rockstar/MP3","launchExe":"d:/games/rockstar/mp3/MaxPayne3.exe","installed":true}
+                ]
+            }]],
+        },
+    })
+    -- Rejects evillauncher.exe in launcher_config.json (returns false -> partial warning if invalid known config),
+    -- so test separately: first verify standalone evil launcher_config.json fails cleanly.
+    fails(sync(), 'Puede faltar algún juego: no se pudieron leer todos los archivos de Rockstar Games Launcher')
+
+    -- Now verify with valid games + unrelated JSON + external/UNC/inside launchExe + evil launcher in titles.dat.
+    store_with({
+        {
+            path = 'C:/ProgramData/Rockstar Games/Launcher/socialclub_prefs.json',
+            content = [[{"language":"en","autoSignIn":true}]],
+        },
+        {
+            path = 'C:/ProgramData/Rockstar Games/Launcher/titles.dat',
+            content = [[{
+                "launcherExe": "C:/Program Files/Rockstar Games/Launcher/evillauncher.exe",
+                "titles": [
+                    {"titleName":"gta5","installFolder":"D:/Games/Rockstar/GTAV","launchExe":"C:/Windows/System32/rundll32.exe","installed":true},
+                    {"titleName":"rdr2","installFolder":"D:/Games/Rockstar/RDR2","launchExe":"\\\\server\\share\\evil.exe","installed":true},
+                    {"titleName":"mp3","installFolder":"D:/Games/Rockstar/MP3","launchExe":"d:/games/rockstar/mp3/MaxPayne3.exe","installed":true}
+                ]
+            }]],
+        },
+    })
+    same(sync().ok, true)
+    local found, count = proposed()
+    same(count, 3)
+    same(found.gta5.actions, nil)
+    same(found.rdr2.actions, nil)
+    same(found.mp3.actions[1].path, 'd:/games/rockstar/mp3/MaxPayne3.exe')
+end)
+
 test('context action, badge and rockstar.play work cleanly', function()
     store_with()
     on_copy('rockstar-library', 'gta5', true)

@@ -11,6 +11,12 @@ pub struct WatchedFolderConfig {
     pub max_depth: u64 = 4,
     /// Minimum score lead required between the #1 and #2 executables to auto-match cleanly.
     pub ambiguity_margin: i64 = 15,
+    /// Maximum directory entries inspected across the scan before truncating cleanly.
+    pub max_entries: u64 = 5000,
+    /// Maximum surviving `.exe` candidates retained per game folder.
+    pub max_candidates_per_folder: u64 = 16,
+    /// Maximum top-level result entries returned before emitting a truncation notice.
+    pub max_results: u64 = 500,
 }
 
 /// One surviving `.exe` candidate discovered inside a watched game folder.
@@ -47,20 +53,22 @@ priv const EXCLUDED_PREFIXES: [str; 22] = [
     "easyanticheat", "battleye",
 ]
 
-priv const EXCLUDED_CONTAINS: [str; 16] = [
-    "unitycrashhandler", "crashreporter", "crashpad", "crashhandler", "crashsender", "crashdump",
-    "ue4prereq", "ueprereq", "ue5prereq", "bugsplat", "bsndrpt",
-    "vcredist", "vc_redist", "dxsetup", "easyanticheat", "battleye",
+priv const EXCLUDED_CONTAINS: [str; 26] = [
+    "unitycrashhandler", "crashreportclient", "crashreporter", "crashpad", "crashhandler", "crashsender",
+    "crashdump", "ue4prereq", "ueprereq", "ue5prereq", "bugsplat", "bssndrpt",
+    "vcredist", "vc_redist", "redist", "dxsetup", "dxwebsetup", "directx", "physx",
+    "unrealcefsubprocess", "installer", "setup", "uninstall", "eac_", "easyanticheat", "battleye",
 ]
 
-priv const EXCLUDED_SUFFIXES: [str; 14] = [
-    "uninstall", "uninstaller", "_setup", "-setup", "setup_x64", "setup_x86", "setup64", "setup32",
+priv const EXCLUDED_SUFFIXES: [str; 18] = [
+    "uninstall", "uninstaller", "_setup", "-setup", " setup", "setup_x64",
+    "setup_x86", "setup64", "setup32", "_install", "-install", " install",
     "_updater", "-updater", "_config", "-config", "_settings", "-settings",
 ]
 
-priv const EXCLUDED_EXACT: [str; 11] = [
+priv const EXCLUDED_EXACT: [str; 13] = [
     "werfault", "breakpad", "oalinst", "physx", "xnafx", "openal", "vulkanrt",
-    "autoupdate", "autoupdater", "patcher", "configtool",
+    "autoupdate", "autoupdater", "patcher", "configtool", "install", "remove",
 ]
 
 priv const STRIP_SUFFIXES: [str; 14] = [
@@ -148,7 +156,7 @@ priv fn ascii_slug(text: str) -> str {
 }
 
 priv fn ascii_tokens(text: str) -> Vec<str> {
-    let lower = text.lower()
+    let lower = text.replace("'", "").replace("’", "").lower()
     let tokens: Vec<str> = []
     let in_tok = false
     let start: u64 = 0
@@ -207,47 +215,59 @@ priv fn in_shallow_bin(rel_lower: str, depth: u64) -> bool {
     false
 }
 
-priv fn score_candidate(folder_name: str, rel_path: str, file_name: str, depth: u64, size_bytes: u64) -> (i64, str) {
-    let folded = file_name.lower()
-    let raw_stem = folded[..folded.len() - 4].clone()
-    let stripped_stem = strip_build_suffixes(raw_stem)
+priv fn score_name_match(folder_name: str, raw_stem: str, stripped_stem: str) -> (i64, Option<str>) {
     let folder_slug = ascii_slug(folder_name)
     let raw_slug = ascii_slug(raw_stem)
     let stem_slug = ascii_slug(stripped_stem)
     let folder_tokens = ascii_tokens(folder_name)
     let stem_tokens = ascii_tokens(stripped_stem)
+
+    if !folder_slug.is_empty() && (raw_slug == folder_slug || stem_slug == folder_slug) {
+        return (60, .Some("coincide con el nombre de la carpeta"))
+    }
+    let acronym = acronym_of(folder_tokens)
+    if acronym.len() >= 2 && (raw_slug == acronym || stem_slug == acronym) {
+        return (45, .Some("coincide con las iniciales de la carpeta"))
+    }
+    if !folder_slug.is_empty() && !stem_slug.is_empty()
+        && ((stem_slug.len() >= 4 && folder_slug.contains(stem_slug))
+            || (folder_slug.len() >= 4 && stem_slug.contains(folder_slug))) {
+        return (35, .Some("coincide parcialmente con la carpeta"))
+    }
+    let shared: u64 = 0
+    for ft in folder_tokens {
+        if ft.len() >= 3 && stem_tokens.contains(ft) { shared += 1 }
+    }
+    if shared > 0 && shared * 2 >= folder_tokens.len() {
+        return (25, .Some("comparte palabras clave con la carpeta"))
+    }
+    if shared > 0 {
+        return (15, .Some("comparte una palabra con la carpeta"))
+    }
+    (0, .None)
+}
+
+priv fn has_folder_name_match(folder_name: str, file_name: str) -> bool {
+    let folded = file_name.lower()
+    if !folded.ends_with(".exe") || folded.len() <= 4 { return false }
+    let raw_stem = folded[..folded.len() - 4].clone()
+    let stripped_stem = strip_build_suffixes(raw_stem)
+    let (match_score, _) = score_name_match(folder_name, raw_stem, stripped_stem)
+    match_score > 0
+}
+
+priv fn score_candidate(folder_name: str, rel_path: str, file_name: str, depth: u64, size_bytes: u64) -> (i64, str) {
+    let folded = file_name.lower()
+    let raw_stem = folded[..folded.len() - 4].clone()
+    let stripped_stem = strip_build_suffixes(raw_stem)
+    let raw_slug = ascii_slug(raw_stem)
     let rel_lower = rel_path.replace("\\", "/").lower()
 
-    let score: i64 = 0
+    let (name_score, name_reason) = score_name_match(folder_name, raw_stem, stripped_stem)
+    let score: i64 = name_score
     let reasons: Vec<str> = []
-
-    // 1. Folder-name match signal
-    if !folder_slug.is_empty() && (raw_slug == folder_slug || stem_slug == folder_slug) {
-        score += 60
-        reasons.push("coincide con el nombre de la carpeta")
-    } else {
-        let acronym = acronym_of(folder_tokens)
-        if acronym.len() >= 2 && (raw_slug == acronym || stem_slug == acronym) {
-            score += 45
-            reasons.push("coincide con las iniciales de la carpeta")
-        } else if !folder_slug.is_empty() && !stem_slug.is_empty()
-            && ((stem_slug.len() >= 4 && folder_slug.contains(stem_slug))
-                || (folder_slug.len() >= 4 && stem_slug.contains(folder_slug))) {
-            score += 35
-            reasons.push("coincide parcialmente con la carpeta")
-        } else {
-            let shared: u64 = 0
-            for ft in folder_tokens {
-                if ft.len() >= 3 && stem_tokens.contains(ft) { shared += 1 }
-            }
-            if shared > 0 && shared * 2 >= folder_tokens.len() {
-                score += 25
-                reasons.push("comparte palabras clave con la carpeta")
-            } else if shared > 0 {
-                score += 15
-                reasons.push("comparte una palabra con la carpeta")
-            }
-        }
+    if name_reason is .Some(r) {
+        reasons.push(r)
     }
 
     // 2. Location & shipping binary signal
@@ -292,23 +312,53 @@ priv fn compare_candidates(a: LocalExeCandidate, b: LocalExeCandidate) -> Orderi
     a.relative_path.lower().cmp(b.relative_path.lower())
 }
 
+priv fn insert_bounded_candidate(
+    mut candidates: Vec<LocalExeCandidate>,
+    move candidate: LocalExeCandidate,
+    max_candidates: u64,
+) -> bool {
+    if candidates.len() < max_candidates {
+        candidates.push(move candidate)
+        return false
+    }
+    let worst_idx: u64 = 0
+    for i in 1..candidates.len() {
+        if compare_candidates(candidates[i], candidates[worst_idx]) == .Greater {
+            worst_idx = i
+        }
+    }
+    if compare_candidates(candidate, candidates[worst_idx]) == .Less {
+        let _ = (try candidates.replace(worst_idx, move candidate)).ok()
+    }
+    true
+}
+
 priv fn scan_game_folder(
     config: WatchedFolderConfig,
     game_dir: str,
     folder_name: str,
+    entries_visited: u64,
     list: str -> Vec<std.sys.DirEntry> fails E,
     stat: str -> std.sys.Stat fails E,
-) -> FolderScanEntry fails E {
+) -> (FolderScanEntry, u64, bool) fails E {
     let pending: Vec<(str, u64)> = [("", 0)]
     let candidates: Vec<LocalExeCandidate> = []
     let total_exes: u64 = 0
+    let visited = entries_visited
+    let entries_truncated = false
+    let candidates_capped = false
 
-    while (try pending.pop()).ok() is .Some(item) {
+    while !entries_truncated && (try pending.pop()).ok() is .Some(item) {
         let cur_rel = item.0
         let depth = item.1
         let cur_dir = std.path.join(game_dir, cur_rel)
         if stat(cur_dir)?.kind != .Dir { continue }
         for entry in list(cur_dir)? {
+            if visited >= config.max_entries {
+                entries_truncated = true
+                break
+            }
+            visited += 1
             let folded = entry.name.lower()
             if folded is "." | ".." || folded.contains("/") || folded.contains("\\") || folded.contains(":") { continue }
             let rel = if cur_rel.is_empty() { entry.name.clone() } else { std.path.join(cur_rel, entry.name) }
@@ -324,17 +374,33 @@ priv fn scan_game_folder(
                 total_exes += 1
                 if is_excluded_exe(folded) { continue }
                 let (score, reason) = score_candidate(folder_name, rel, entry.name, depth, info.len)
-                candidates.push(LocalExeCandidate {
-                    path: full_path,
-                    relative_path: rel,
-                    file_name: entry.name.clone(),
-                    score,
-                    size_bytes: info.len,
-                    depth,
-                    reason,
-                })
+                let capped = insert_bounded_candidate(
+                    mut candidates,
+                    move LocalExeCandidate {
+                        path: full_path,
+                        relative_path: rel,
+                        file_name: entry.name.clone(),
+                        score,
+                        size_bytes: info.len,
+                        depth,
+                        reason,
+                    },
+                    config.max_candidates_per_folder,
+                )
+                if capped { candidates_capped = true }
             }
         }
+    }
+
+    if entries_truncated {
+        return (
+            .Skipped {
+                folder: game_dir.clone(),
+                reason: "Escaneo truncado: se alcanzó el límite máximo de entradas (${config.max_entries})",
+            },
+            visited,
+            true,
+        )
     }
 
     if candidates.is_empty() {
@@ -343,24 +409,30 @@ priv fn scan_game_folder(
         } else {
             "Solo se encontraron ejecutables auxiliares excluidos (instaladores, redistribuibles o reportes de fallos)"
         }
-        return .Skipped { folder: game_dir.clone(), reason: reason.clone() }
+        return (.Skipped { folder: game_dir.clone(), reason: reason.clone() }, visited, false)
     }
 
     candidates.sort_by(compare_candidates)
 
-    if candidates.len() == 1 || candidates[0].score - candidates[1].score >= config.ambiguity_margin {
-        let winner = candidates[0]
-        return .Matched(ScannedGameProposal {
-            source_key: "local:${winner.path.lower()}",
-            name: folder_name.trim().clone(),
-            platform: config.platform.clone(),
-            emulator: "",
-            path: winner.path.clone(),
-            install_directory: game_dir.clone(),
-        })
+    let winner = candidates[0]
+    let matched_name = has_folder_name_match(folder_name, winner.file_name)
+    let clear_lead = candidates.len() == 1 || candidates[0].score - candidates[1].score >= config.ambiguity_margin
+    if matched_name && clear_lead && !candidates_capped {
+        return (
+            .Matched(ScannedGameProposal {
+                source_key: "local:${winner.path.lower()}",
+                name: folder_name.trim().clone(),
+                platform: config.platform.clone(),
+                emulator: "",
+                path: winner.path.clone(),
+                install_directory: game_dir.clone(),
+            }),
+            visited,
+            false,
+        )
     }
 
-    .Ambiguous { folder: game_dir.clone(), candidates }
+    (.Ambiguous { folder: game_dir.clone(), candidates }, visited, false)
 }
 
 priv fn walk_local_folder(
@@ -369,6 +441,9 @@ priv fn walk_local_folder(
     stat: str -> std.sys.Stat fails E,
 ) -> Vec<FolderScanEntry> fails { E, ConfigError } {
     if config.max_depth > 64 { fail .InvalidDepth }
+    if config.max_entries == 0 || config.max_candidates_per_folder == 0 || config.max_results == 0 {
+        fail .BadField
+    }
     let root = normalized_root(config.root)?
     let entries = list(root)?
     entries.sort_by { a, b =>
@@ -378,7 +453,16 @@ priv fn walk_local_folder(
     }
 
     let results: Vec<FolderScanEntry> = []
+    let entries_visited: u64 = 0
     for entry in entries {
+        if entries_visited >= config.max_entries {
+            results.push(.Skipped {
+                folder: root.clone(),
+                reason: "Escaneo truncado: se alcanzó el límite máximo de entradas (${config.max_entries})",
+            })
+            break
+        }
+        entries_visited += 1
         let folded = entry.name.lower()
         if folded is "." | ".." || folded.contains("/") || folded.contains("\\") || folded.contains(":") { continue }
         if matches_exclude(config.exclude, entry.name, folded) { continue }
@@ -386,13 +470,37 @@ priv fn walk_local_folder(
             if is_excluded_subdir(folded) { continue }
             let game_dir = std.path.join(root, entry.name)
             if stat(game_dir)?.kind != .Dir { continue }
-            results.push(scan_game_folder(config, game_dir, entry.name, list, stat)?)
+            if results.len() >= config.max_results {
+                results.push(.Skipped {
+                    folder: root.clone(),
+                    reason: "Escaneo truncado: se alcanzó el límite máximo de resultados (${config.max_results})",
+                })
+                break
+            }
+            let (outcome, next_visited, truncated) = scan_game_folder(
+                config,
+                game_dir,
+                entry.name,
+                entries_visited,
+                list,
+                stat,
+            )?
+            entries_visited = next_visited
+            results.push(outcome)
+            if truncated { break }
         } else if entry.kind == .File && folded.ends_with(".exe") {
             if is_excluded_exe(folded) { continue }
             let full_path = std.path.join(root, entry.name)
             if stat(full_path)?.kind != .File { continue }
             let title = entry.name[..entry.name.len() - 4].trim().clone()
             if title.is_empty() { continue }
+            if results.len() >= config.max_results {
+                results.push(.Skipped {
+                    folder: root.clone(),
+                    reason: "Escaneo truncado: se alcanzó el límite máximo de resultados (${config.max_results})",
+                })
+                break
+            }
             results.push(.Matched(ScannedGameProposal {
                 source_key: "local:${full_path.lower()}",
                 name: title,

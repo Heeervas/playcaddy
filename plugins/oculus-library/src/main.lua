@@ -41,14 +41,58 @@ local function parent_dir(path)
     return clean_dir(path:match('^(.*)[/\\][^/\\]+$'))
 end
 
+local sync_state = { explicit_names = {} }
+
+local function reset_sync_state()
+    sync_state = { explicit_names = {} }
+end
+
+local function humanize_canonical(canonical)
+    local words = {}
+    for w in canonical:gmatch('[^_%-%.]+') do
+        if w:lower() == 'vr' then
+            words[#words + 1] = 'VR'
+        else
+            words[#words + 1] = w:sub(1, 1):upper() .. w:sub(2)
+        end
+    end
+    return #words > 0 and table.concat(words, ' ') or canonical
+end
+
+local function canonical_parts(path)
+    local s = trim(path)
+    if not s or #s > 1024 or s:find('[|&;`$<>^"%c]') then return nil end
+    local drive, rest = s:match('^([a-zA-Z]):[/\\](.*)$')
+    if not drive or rest:find(':', 1, true) then return nil end
+    local segs = {}
+    for seg in rest:gmatch('[^/\\]+') do
+        if seg == '.' or seg == '..' or seg:match('^%.+%s*$') then return nil end
+        segs[#segs + 1] = seg
+    end
+    return drive:lower(), segs
+end
+
+local function is_strictly_inside(base_dir, candidate_path)
+    local bd, bsegs = canonical_parts(base_dir)
+    local cd, csegs = canonical_parts(candidate_path)
+    if not bd or not cd or bd ~= cd or #csegs <= #bsegs then return false end
+    for i = 1, #bsegs do
+        if csegs[i]:lower() ~= bsegs[i]:lower() then return false end
+    end
+    return true
+end
+
 local function safe_rel_path(value)
     local s = trim(value)
     if not s or #s > 512 or s:find('[|&;`$<>^"%c]') or s:find(':', 1, true) then return nil end
     if s:sub(1, 1) == '/' or s:sub(1, 1) == '\\' then return nil end
-    local norm = s:gsub('\\', '/')
-    if ('/' .. norm .. '/'):find('/../', 1, true) or ('/' .. norm .. '/'):find('/./', 1, true)
-        or ('/' .. norm .. '/'):find('/%.%. */') then return nil end
-    return norm
+    local segs = {}
+    for seg in s:gmatch('[^/\\]+') do
+        if seg == '.' or seg == '..' or seg:match('^%.+%s*$') then return nil end
+        segs[#segs + 1] = seg
+    end
+    if #segs == 0 then return nil end
+    return table.concat(segs, '/')
 end
 
 local function join_path(base, rel)
@@ -58,7 +102,24 @@ local function join_path(base, rel)
     local clean_rel = safe_rel_path(rel)
     if not clean_rel then return nil end
     if sep == '\\' then clean_rel = clean_rel:gsub('/', '\\') end
-    return clean_base .. sep .. clean_rel
+    local joined = clean_base .. sep .. clean_rel
+    if not is_strictly_inside(clean_base, joined) then return nil end
+    return joined
+end
+
+local function resolve_exe(install_dir, raw_exe)
+    local s = trim(raw_exe)
+    if not s or #s > 1024 or s:find('[|&;`$<>^"%c]') or s:match('[/\\]$') then return nil end
+    local candidate
+    if s:match('^[a-zA-Z]:[/\\]') then
+        candidate = folder(s)
+    elseif s:sub(1, 1) == '/' or s:sub(1, 1) == '\\' or s:find(':', 1, true) then
+        return nil
+    else
+        candidate = join_path(install_dir, s)
+    end
+    if not candidate or not is_strictly_inside(install_dir, candidate) then return nil end
+    return candidate
 end
 
 local function infer_software_dir(manifest_path, canonical_name)
@@ -86,9 +147,7 @@ local function files_total_size(files_map)
 end
 
 local function resolve_launch_action(install_dir, launch_file, launch_params)
-    local rel = trim(launch_file)
-    if not rel then return nil end
-    local exe = folder(rel) or join_path(install_dir, rel)
+    local exe = resolve_exe(install_dir, launch_file)
     if not exe then return nil end
     local action = {
         name = oculus.play,
@@ -122,7 +181,8 @@ function oculus.read(file, found)
     local dir = clean_dir(doc.installDirectory or doc.installPath) or infer_software_dir(file.path, canonical)
     if not dir then return false end
 
-    local display_name = trim(doc.displayName or doc.name)
+    local explicit_name = trim(doc.displayName or doc.name)
+    local display_name = explicit_name or humanize_canonical(canonical)
     local size = (type(doc.installSize) == 'number' and doc.installSize > 0 and doc.installSize)
         or (type(doc.size) == 'number' and doc.size > 0 and doc.size)
         or files_total_size(doc.files)
@@ -136,7 +196,12 @@ function oculus.read(file, found)
 
     local existing = found[canonical]
     if existing then
-        existing.name = existing.name or entry.name
+        if explicit_name then
+            existing.name = explicit_name
+            sync_state.explicit_names[canonical] = true
+        elseif not existing.name then
+            existing.name = entry.name
+        end
         existing.install_size = existing.install_size or entry.install_size
         existing.product_id = existing.product_id or entry.product_id
         if entry.actions then
@@ -146,6 +211,7 @@ function oculus.read(file, found)
             end
         end
     else
+        if explicit_name then sync_state.explicit_names[canonical] = true end
         found[canonical] = entry
     end
     return true
@@ -172,7 +238,16 @@ oculus.actions = {
 }
 
 local base_sync, base_action, base_ui = library.plugin(oculus)
-library_sync, action_invoke = base_sync, base_action
+
+function library_sync(raw)
+    reset_sync_state()
+    return base_sync(raw)
+end
+
+function action_invoke(raw)
+    reset_sync_state()
+    return base_action(raw)
+end
 
 function ui_resolve(raw)
     local req = caddy.decode(raw)

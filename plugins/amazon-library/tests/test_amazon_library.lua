@@ -115,6 +115,41 @@ test('rejects malformed JSON, traversal commands and unsafe directories', functi
     fails(sync(), 'No se entendieron los archivos de Amazon Games en este PC')
 end)
 
+test('rejects absolute external, UNC, drive-relative, batch and shell-metachar commands and skips unrelated JSON', function()
+    local cases = {
+        { id = 'amzn1.adg.product.ext', cmd = 'C:/Windows/System32/rundll32.exe' },
+        { id = 'amzn1.adg.product.unc', cmd = '\\\\server\\share\\evil.exe' },
+        { id = 'amzn1.adg.product.drv', cmd = 'D:relative.exe' },
+        { id = 'amzn1.adg.product.bat', cmd = 'Bin/Launch.bat' },
+        { id = 'amzn1.adg.product.cmd', cmd = 'Run.CMD' },
+        { id = 'amzn1.adg.product.semi', cmd = 'Game.exe; calc.exe' },
+        { id = 'amzn1.adg.product.amp', cmd = 'Game.exe & whoami' },
+        { id = 'amzn1.adg.product.pipe', cmd = 'Game.exe | findstr x' },
+    }
+    local files = {
+        { path = 'C:/ProgramData/Amazon/user_settings.json', content = '{"theme":"dark","telemetry":false}' },
+        {
+            path = 'D:/Games/Amazon/InsideAbs/Fuel.json',
+            content = [[{"ProductId":"amzn1.adg.product.inside","ProductTitle":"Inside Abs","Main":{"Command":"d:\\games\\amazon\\insideabs\\Bin\\Game.exe"}}]],
+        },
+    }
+    for _, c in ipairs(cases) do
+        files[#files + 1] = {
+            path = 'D:/Games/Amazon/' .. c.id .. '/Fuel.json',
+            content = '{"ProductId":"' .. c.id .. '","ProductTitle":"Test","Main":{"Command":"' .. c.cmd:gsub('\\', '\\\\') .. '"}}',
+        }
+    end
+    store_with(files)
+    same(sync().ok, true)
+    local found = proposed()
+    for _, c in ipairs(cases) do
+        same(found[c.id].actions[1].action_type, 'url')
+        same(found[c.id].actions[1].path, 'amazon-games://play/' .. c.id)
+    end
+    same(found['amzn1.adg.product.inside'].actions[1].action_type, 'file')
+    same(found['amzn1.adg.product.inside'].actions[1].path, 'd:\\games\\amazon\\insideabs\\Bin\\Game.exe')
+end)
+
 test('context action, badge, settings and amazon.play launch URI work', function()
     store_with()
     on_copy('amazon-library', 'amzn1.adg.product.111', true)

@@ -12,12 +12,14 @@ test "local_folder excludes uninstallers, crash handlers, redistributables, upda
     fs.make_dir_all("games/EmptyFolder")?
 
     for junk in [
-        "unins000.exe", "uninstall.exe", "setup_x64.exe",
-        "UnityCrashHandler64.exe", "CrashReporter.exe", "crashpad_handler.exe",
+        "unins000.exe", "uninstall.exe", "setup_x64.exe", "Install.exe", "MyGame Setup.exe", "remove.exe",
+        "UnityCrashHandler64.exe", "CrashReporter.exe", "CrashReportClient.exe", "CrashHandler64.exe",
+        "crashpad_handler.exe", "BsSndRpt.exe", "BugSplat.exe", "UnrealCEFSubProcess.exe",
         "UE4PrereqSetup_x64.exe", "UEPrereqSetup.exe",
-        "vcredist_x64.exe", "vc_redist.x64.exe", "DXSETUP.exe", "dotnet-runtime.exe", "DirectX_Web.exe",
+        "vcredist_x64.exe", "vc_redist.x64.exe", "DXSETUP.exe", "dxwebsetup.exe",
+        "dotnet-runtime.exe", "DirectX_Web.exe", "PhysX-9.19.exe",
         "updater.exe", "launcher_update.exe", "config.exe", "settings.exe",
-        "EasyAntiCheat_EOS_Setup.exe", "BattlEye_Install.exe",
+        "EAC_Launch.exe", "EasyAntiCheat_EOS_Setup.exe", "BattlEye_Install.exe",
         "EasyAntiCheat/EasyAntiCheat_Setup.exe", "_CommonRedist/vcredist/vc_redist.x64.exe",
     ] {
         fs.write("games/Hollow Knight/$junk", filled_bytes(2048))?
@@ -175,4 +177,75 @@ test "local_folder size tie-breaker separates large main binaries from tiny stub
     let results = walk_local_folder(WatchedFolderConfig { root: "games" }, { d => fs.list(d)? }, { p => fs.stat(p)? })?
     assert results.len() == 1
     assert results[0] is .Matched(g) && g.name == "PortableGame" && g.path == "games/PortableGame.exe" && g.install_directory == "games"
+}
+
+test "local_folder sends a lone unrelated exe with zero folder-name match to Ambiguous" {
+    let fs = std.r#test.MemFs.new()
+    fs.make_dir_all("games/CyberQuest")?
+    fs.write("games/CyberQuest/CrashReportClient.exe", filled_bytes(4096))?
+    fs.write("games/CyberQuest/BsSndRpt.exe", filled_bytes(4096))?
+    fs.write("games/CyberQuest/dxwebsetup.exe", filled_bytes(4096))?
+    fs.write("games/CyberQuest/Install.exe", filled_bytes(4096))?
+    fs.write("games/CyberQuest/MyGame Setup.exe", filled_bytes(4096))?
+    fs.write("games/CyberQuest/UnrealCEFSubProcess.exe", filled_bytes(4096))?
+    fs.write("games/CyberQuest/remove.exe", filled_bytes(4096))?
+    fs.write("games/CyberQuest/random_binary.exe", filled_bytes(32_768))?
+
+    let results = walk_local_folder(WatchedFolderConfig { root: "games" }, { d => fs.list(d)? }, { p => fs.stat(p)? })?
+    assert results.len() == 1
+    assert results[0] is .Ambiguous { folder, candidates }
+        && folder == "games/CyberQuest"
+        && candidates.len() == 1
+        && candidates[0].file_name == "random_binary.exe"
+}
+
+test "local_folder enforces max_entries, max_candidates_per_folder and max_results caps cleanly" {
+    // 1. max_entries cap truncates oversized folder cleanly as .Skipped and stops traversal
+    let fs = std.r#test.MemFs.new()
+    fs.make_dir_all("games/HugePack")?
+    fs.make_dir_all("games/ZetaGame")?
+    for i in 0..25 {
+        fs.write("games/HugePack/tool_$i.exe", filled_bytes(2048))?
+    }
+    fs.write("games/ZetaGame/ZetaGame.exe", filled_bytes(8192))?
+
+    let capped_entries = walk_local_folder(
+        WatchedFolderConfig { root: "games", max_entries: 10 },
+        { d => fs.list(d)? },
+        { p => fs.stat(p)? },
+    )?
+    assert capped_entries.len() == 1
+    assert capped_entries[0] is .Skipped { folder, reason }
+        && folder == "games/HugePack"
+        && reason.contains("truncado")
+
+    // 2. max_candidates_per_folder bounds candidates returned for noisy folders
+    let capped_cands = walk_local_folder(
+        WatchedFolderConfig { root: "games", max_entries: 500, max_candidates_per_folder: 4 },
+        { d => fs.list(d)? },
+        { p => fs.stat(p)? },
+    )?
+    assert capped_cands.len() == 2
+    assert capped_cands[0] is .Ambiguous { folder, candidates }
+        && folder == "games/HugePack"
+        && candidates.len() == 4
+    assert capped_cands[1] is .Matched(g) && g.name == "ZetaGame"
+
+    // 3. max_results cap stops and emits a clean Skipped truncation notice
+    let fs_many = std.r#test.MemFs.new()
+    for name in ["Alpha", "Beta", "Gamma", "Delta"] {
+        fs_many.make_dir_all("games/$name")?
+        fs_many.write("games/$name/$name.exe", filled_bytes(4096))?
+    }
+    let capped_results = walk_local_folder(
+        WatchedFolderConfig { root: "games", max_results: 2 },
+        { d => fs_many.list(d)? },
+        { p => fs_many.stat(p)? },
+    )?
+    assert capped_results.len() == 3
+    assert capped_results[0] is .Matched(a) && a.name == "Alpha"
+    assert capped_results[1] is .Matched(b) && b.name == "Beta"
+    assert capped_results[2] is .Skipped { folder, reason }
+        && folder == "games"
+        && reason.contains("truncado")
 }
