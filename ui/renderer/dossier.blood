@@ -22,7 +22,7 @@ pub fn Chrome.shows_part(c: Chrome, id: str) -> bool { !c.parts.any({ part => pa
 /// The tabs that have something left to show. The first one always stays.
 pub fn Chrome.dossier_tabs(c: Chrome) -> Vec<u64> {
     let tabs: Vec<u64> = [0]
-    if c.shows_part("overview") { tabs.push(1) }
+    if c.shows_part("journal") || c.shows_part("captures") || c.shows_part("activity") { tabs.push(1) }
     if c.shows_part("achievements") { tabs.push(2) }
     if c.shows_part("activity") { tabs.push(3) }
     tabs
@@ -56,10 +56,11 @@ priv fn draw_dossier(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, 
 }
 
 priv fn dossier_body(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
-    ribbon(s, t, look, g, d, width, mut v)
+    let compact = s.dossier_compact
+    if !compact { ribbon(s, t, look, g, d, width, mut v) }
     v.col("tabs", ui.Box { pad: ui.Insets.xy(GUTTER, 0.0) }) { v =>
         let tabs = s.chrome.dossier_tabs()
-        let names = ["Detalles", "Descripción", "Logros", s.chrome.words.say("details.sessions")]
+        let names = ["Detalles", "Mi partida", "Logros", s.chrome.words.say("details.sessions")]
         underline_tabs(mut v, t, look, "tabs", [names[i].clone() for i in tabs], tabs.find_index({ i => i == s.chrome.tab }) ?? 0, s.nav.zone == .Details, { i => RendererMsg.Tab(tabs[i]) })
     }
     let page = v.style(ui.Style { scroll_fade_top: 18u8 })
@@ -68,10 +69,14 @@ priv fn dossier_body(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, 
             // Nothing has loaded yet: an empty page for a few frames, never a false "no data".
             if d.game_id == 0 { return }
             let inner = width - 2.0 * GUTTER
-            v.col("page", ui.Box { pad: ui.Insets { left: GUTTER, top: 26.0, right: GUTTER, bottom: 40.0 + if s.chrome.bulk.active { BULK_ROOM } else { 0.0 } } }) { v =>
+            // The first 90 points fold the hero. Keep that much travel even if the enlarged
+            // viewport fits the entire page, or native clamping would immediately unfold it.
+            let fold = if compact { COLLAPSE_AT + 1.0 } else { 0.0 }
+            let minimum = if compact { v.height() - 2.0 * BAR - COMPACT_HEIGHT - 48.0 + fold } else { 0.0 }
+            v.col("page", ui.Box { min_h: minimum, pad: ui.Insets { left: GUTTER, top: 26.0 + fold, right: GUTTER, bottom: 40.0 + if s.chrome.bulk.active { BULK_ROOM } else { 0.0 } } }) { v =>
                 match s.chrome.tab {
                     0 => facts_page(s, t, look, g, d, inner, mut v),
-                    1 => prose_page(t, look, d, inner, mut v),
+                    1 => personal_page(s, t, look, d, inner, mut v),
                     2 => awards_page(t, look, d, inner, mut v),
                     _ => activity_page(s, t, look, g, d, inner, mut v),
                 }
@@ -228,21 +233,15 @@ priv fn section(mut v: ui.View<RendererMsg>, look: Look, mut first: bool, key: s
 priv fn facts_columns(s: RendererState, d: Details, width: f32) -> u64 {
     let f = s.chrome.fields
     let c = s.chrome
-    let personal = (c.shows_part("captures") && c.captures.game == d.game_id && !c.captures.cells.is_empty())
-        || (c.shows_part("journal") && c.journal.game == d.game_id && (!c.journal.notes.is_empty() || c.journal.editor.is_some()))
-    let middle = personal || (f.hltb && c.shows_part("hltb") && (d.main_s.is_some() || d.extra_s.is_some() || d.complete_s.is_some()))
-        || (f.time && c.shows_part("activity") && d.activity.len() > 2) || (c.shows_part("overview") && !d.prose.is_empty())
+    let middle = (f.hltb && c.shows_part("hltb") && (d.main_s.is_some() || d.extra_s.is_some() || d.complete_s.is_some()))
+        || (f.time && c.shows_part("activity") && d.activity.len() > 2) || (c.shows_part("overview") && (!d.prose.is_empty() || !d.tags.is_empty()))
     if width >= 1240.0 && middle { 3 } else if width >= 720.0 { 2 } else { 1 }
 }
 
-/// Where the parts of the middle column are, whichever column they are in now.
-priv fn facts_place(s: RendererState, game: i64) -> ui.Id {
-    let cols = facts_columns(s, s.metadata, s.nav.layout.details_width - 2.0 * GUTTER)
-    dossier_id(game, 0).child("page").child("columns").child(if cols > 1 { "measures" } else { "editorial" })
-}
+/// Keep the same keys for the host when the columns stack on a narrow page.
+priv fn personal_place(game: i64) -> ui.Id { dossier_id(game, 1).child("page").child("memories") }
 
-/// The gallery on the page, to know whether it is in sight.
-pub fn captures_id(s: RendererState, game: i64) -> ui.Id { facts_place(s, game).child("captures") }
+pub fn captures_id(_s: RendererState, game: i64) -> ui.Id { personal_place(game).child("gallery").child("captures") }
 
 priv fn facts_page(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
     let f = s.chrome.fields
@@ -308,32 +307,38 @@ priv fn page_parts(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, lo
     let f = s.chrome.fields
     for id in parts {
         match id {
-            "overview" if middle => about_part(t, look, d, f, width, mut first, mut v),
+            "overview" if middle => about_part(t, look, d, s.chrome.aura.dossier, width, mut first, mut v),
             "activity" if middle => if f.time && d.activity.len() > 2 {
                 section(mut v, look, mut first, "recent", "Cuándo has jugado") { v => activity_chart(mut v, t, look, d, width, 104.0) }
             },
             "hltb" if middle => if f.hltb && (d.main_s.is_some() || d.extra_s.is_some() || d.complete_s.is_some()) {
                 section(mut v, look, mut first, "hltb", "Cuánto dura") { v => length_track(t, look, g, d, width, mut v, f.time) }
             },
-            "captures" if middle => captures_part(s, t, look, g.id, width, mut first, mut v),
-            "journal" if middle => journal_part(s, t, look, g.id, width, mut first, mut v),
-            "details" if last => shelf(t, look, g, d, f, width, mut first, mut v, s.chrome.words),
+            "details" if last => shelf(t, look, g, d, f, width, mut first, mut v, s.chrome.words, true),
             "links" if last => links_part(t, look, d, width, mut first, mut v),
             _ => {},
         }
     }
 }
 
-priv fn about_part(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, f: ShownFields, width: f32, mut first: bool, mut v: ui.View<RendererMsg>) {
-    if !f.time || d.activity.len() <= 2 {
-        // Nothing played yet: what the game is about matters more than numbers about it.
-        let blocks = synopsis(d.prose)
-        if !blocks.is_empty() {
-            section(mut v, look, mut first, "about", "De qué va") { v =>
-                v.col("prose", ui.Box { gap: 14.0 }) { v => prose_blocks(t, look, blocks, std.f32.min(width, t.layout.reading_width), false, mut v) }
-            }
+priv fn about_part(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, view: DossierView, width: f32, mut first: bool, mut v: ui.View<RendererMsg>) {
+    if d.prose.is_empty() && d.tags.is_empty() { return }
+    let expanded = view.game == d.game_id && view.expanded
+    if !d.prose.is_empty() { section(mut v, look, mut first, "about", "De qué va") { v =>
+        let excerpt = synopsis(d.prose)
+        let opening = if excerpt.is_empty() { whole_sentences(d.prose[0].text, 700) } else { "" }
+        let more = if excerpt.is_empty() {
+            d.prose.len() > 1 || d.prose[0].kind != .Body || opening != d.prose[0].text
+        } else { excerpt.len() != d.prose.len() || excerpt[0].text != d.prose[0].text }
+        v.col("prose", ui.Box { gap: 14.0 }) { v =>
+            let measure = std.f32.min(width, t.layout.reading_width)
+            if expanded { prose_blocks(t, look, d.prose, measure, true, mut v) }
+            else if !excerpt.is_empty() { prose_blocks(t, look, excerpt, measure, false, mut v) }
+            else { v.text_box("opening", opening, .Fill, .Hug, look.body) }
+            if more { word_button(mut v, t, look, "expand", if expanded { "Mostrar menos" } else { "Leer descripción completa" }, tool_put("dossier.description:${d.game_id}"), true) }
         }
-    }
+    } }
+    if !d.tags.is_empty() { section(mut v, look, mut first, "tags", "Etiquetas") { v => tag_flow(mut v, t, look, "flow", d.tags, width, 28) } }
 }
 
 /// Your time against the three usual lengths on one track, each named under its own notch.
@@ -418,14 +423,25 @@ priv fn length_note(played: i64, marks: Vec<(str, i64)>) -> str {
     "Llevas ${short_duration(played)}, más de lo que suele durar al completo."
 }
 
-priv fn shelf(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, f: ShownFields, width: f32, mut first: bool, mut v: ui.View<RendererMsg>, w: Words = Words {}) {
+priv fn shelf(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, f: ShownFields, width: f32, mut first: bool, mut v: ui.View<RendererMsg>, w: Words = Words {}, manage_space: bool = false) {
     if f.status {
         let state = if d.completion == "Not Played" { "" } else { d.completion.clone() }
         let value = if !g.is_favorite { state } else if state.is_empty() { "Favorito" } else { "$state · Favorito" }
         fact(mut v, look, mut first, "completion", Fact { label: w.say("desktop.progress"), value, note: if d.play_count > 1 { "${d.play_count} partidas" } else { "" } })
     }
     let since = if d.added.is_empty() { "" } else { "En tu biblioteca desde el ${d.added}" }
-    if f.status && g.is_installed { fact(mut v, look, mut first, "size", Fact { label: "Instalado en este PC", value: if !d.size.is_empty() { d.size.clone() } else if d.directory.is_empty() { "Listo para jugar" } else { w.say("storage.not_measured") }, note: d.directory.clone(), figure: true }) }
+    if f.status && g.is_installed {
+        let size = if !d.size.is_empty() { d.size.clone() } else if d.directory.is_empty() { "Listo para jugar" } else { w.say("storage.not_measured") }
+        if !manage_space {
+            fact(mut v, look, mut first, "size", Fact { label: "Instalado en este PC", value: size, note: d.directory.clone(), figure: true })
+        } else { section(mut v, look, mut first, "size", "Instalado en este PC") { v =>
+            v.row("disk", ui.Box { align: .Center, gap: 8.0 }) { v =>
+                v.text_box("value", size, .Fill, .Hug, look.value)
+                word_button(mut v, t, look, "storage", "Gestionar espacio", tool_put("dossier.move"))
+            }
+            if !d.directory.is_empty() { v.text_box("note", d.directory, .Fill, .Hug, look.note) }
+        } }
+    }
     if !d.features.is_empty() { section(mut v, look, mut first, "features", "Características") { v => tag_flow(mut v, t, look, "flow", d.features, width, 14) } }
     if !d.notes.is_empty() { section(mut v, look, mut first, "notes", "Tus notas") { v => v.text_box("text", d.notes, .Fill, .Hug, look.body) } }
     if !since.is_empty() {
@@ -435,9 +451,74 @@ priv fn shelf(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.
     }
 }
 
+/// Compare web addresses without changing what is sent to Core. Paths, queries and fragments
+/// can be case-sensitive; the scheme and host are not.
+priv fn link_key(raw: str) -> str {
+    let url = raw.trim()
+    let start = (url.find("://") ?? { return "" }) + 3
+    let end = url.len()
+    for mark in ["/", "?", "#"] { end = std.num.min(end, url.find_from(mark, start) ?? end) }
+    let scheme = std.text.lower(url[..start])
+    let host = std.text.lower(url[start..end])
+    let site = host.strip_prefix("www.") ?? host.clone()
+    if site.is_empty() || (scheme != "https://" && scheme != "http://") { return "" }
+    let head = "$scheme$site"
+    let tail: view str = url[end..]
+    if tail.contains("?") || tail.contains("#") { return "$head$tail" }
+    "$head${tail.strip_suffix("/") ?? tail.clone()}"
+}
+
+priv const LINK_GROUPS: [str; 3] = ["Guías y Wiki", "Tiendas y precios", "Comunidad e info"]
+
+priv fn grouped_links(links: [WebLink]) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = [[], [], []]
+    let seen: Set<str> = []
+    for i in 0..links.len() {
+        let link = links[i]
+        let key = link_key(link.url)
+        if key.is_empty() || !seen.insert(move key) { continue }
+        let site = std.text.lower("${link.name} ${host_name(link.url)}")
+        let group: u64 = if ["guía", "guia", "guide", "wiki", "gamefaqs", "walkthrough"].any({ word => site.contains(word) }) { 0 }
+            else if ["gg.deals", "isthereanydeal", "tienda", "store", "precio", "steam", "gog", "epic games", "xbox", "humble"].any({ word => site.contains(word) }) { 1 }
+            else { 2 }
+        groups[group].push(i)
+    }
+    groups
+}
+
 priv fn links_part(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, width: f32, mut first: bool, mut v: ui.View<RendererMsg>) {
     if d.links.is_empty() { return }
-    section(mut v, look, mut first, "links", "Enlaces") { v => tag_flow(mut v, t, look, "flow", [link_label(l) for l in d.links], width, 14) }
+    let groups = grouped_links(d.links)
+    if !groups.any({ g => !g.is_empty() }) { return }
+    let cols: u64 = if width >= 320.0 { 2 } else { 1 }
+    let slot = width / cols.to_f32()
+    section(mut v, look, mut first, "links", "Enlaces") { v =>
+        v.col("groups", ui.Box { gap: 14.0 }) { v =>
+            for i in 0..groups.len() {
+                let links = groups[i]
+                if links.is_empty() { continue }
+                link_group(t, look, d, i, links, cols, slot, mut v)
+            }
+        }
+    }
+}
+
+priv fn link_group(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, group: u64, links: [u64], cols: u64, slot: f32, mut v: ui.View<RendererMsg>) {
+    let font = type_font(t, 0.88, ui.FACE_USER)
+    v.col("group-$group", ui.Box { gap: 4.0 }) { v =>
+        v.text("heading", LINK_GROUPS[group], look.strong)
+        for row in 0..(links.len() + cols - 1) / cols {
+            v.row("row-$row", ui.Box {}) { v =>
+                for j in row * cols..std.num.min((row + 1) * cols, links.len()) {
+                    let link = d.links[links[j]]
+                    let label = one_line(mut v, link_label(link), font, slot - 20.0)
+                    v.col("link-${links[j]}", ui.Box { w: .Fixed(slot) }) { v =>
+                        word_button(mut v, t, look, "open", label, tool_put("dossier.web:${d.game_id}:${link.url}"), true)
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A copy of his saves that he is about to put back.
@@ -475,7 +556,7 @@ pub struct ManageView {
 }
 
 @derive(Eq)
-pub struct DossierView { pub game: i64 = 0, pub manage: ManageView = ManageView {}, pub saves: Option<SavesView> = .None }
+pub struct DossierView { pub game: i64 = 0, pub expanded: bool = false, pub manage: ManageView = ManageView {}, pub saves: Option<SavesView> = .None }
 
 /// The page of the game in its own store, among the links it came with. Never an address made up here.
 pub fn store_page(store: str, links: [WebLink]) -> Option<str> {
@@ -633,21 +714,39 @@ pub fn host_name(url: str) -> str {
     host.strip_prefix("www.") ?? host.clone()
 }
 
-priv fn prose_page(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
-    let split = width >= 980.0 && !d.tags.is_empty()
-    let measure = std.f32.min(if split { width * 0.58 } else { width }, t.layout.reading_width)
-    let aside = std.f32.min(width - measure - 72.0, 640.0)
-    v.row("spread", ui.Box { gap: 72.0 }) { v =>
-        v.col("prose", ui.Box { w: .Fixed(measure), gap: 16.0 }) { v =>
-            if d.prose.is_empty() { v.text("empty", "Este juego todavía no tiene descripción.", look.muted) }
-            prose_blocks(t, look, d.prose, measure, true, mut v)
-            let first = false
-            if !split && !d.tags.is_empty() { section(mut v, look, mut first, "tags", "Etiquetas") { v => tag_flow(mut v, t, look, "flow", d.tags, measure, 20) } }
+priv fn personal_page(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
+    let diary = s.chrome.shows_part("journal")
+    let pictures = s.chrome.shows_part("captures")
+    let sessions = s.chrome.shows_part("activity")
+    let split = width >= 940.0 && diary && (pictures || sessions)
+    let room = if split { (width - 40.0) * 0.5 } else { std.f32.min(width, 900.0) }
+    if split {
+        v.row("memories", ui.Box { gap: 40.0 }) { v => personal_columns(s, t, look, d, room, mut v) }
+    } else {
+        v.col("memories", ui.Box {}) { v => personal_columns(s, t, look, d, room, mut v) }
+    }
+}
+
+priv fn personal_columns(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
+    if s.chrome.shows_part("journal") {
+        v.col("notes", ui.Box { w: .Fixed(width) }) { v =>
+            let first = true
+            journal_part(s, t, look, d.game_id, width, mut first, mut v)
         }
-        if split {
-            v.col("aside", ui.Box { w: .Fixed(aside) }) { v =>
-                let first = true
-                section(mut v, look, mut first, "tags", "Etiquetas") { v => tag_flow(mut v, t, look, "flow", d.tags, aside, 28) }
+    }
+    v.col("gallery", ui.Box { w: .Fixed(width) }) { v =>
+        let first = true
+        if s.chrome.shows_part("captures") { captures_part(s, t, look, d.game_id, width, mut first, mut v) }
+        if s.chrome.shows_part("activity") {
+            section(mut v, look, mut first, "recent", "Sesiones recientes") { v =>
+                if d.days.is_empty() { v.text_box("empty", "Aún no hay sesiones con fecha.", .Fill, .Hug, look.muted) }
+                else { v.text("days", "Últimos días jugados", look.note) }
+                for i in 0..std.num.min(3, d.days.len()) {
+                    let day = d.days[d.days.len() - 1 - i]
+                    let time = if s.chrome.fields.time { " · ${duration(day.seconds)}" } else { "" }
+                    v.text_box("day-$i", "${short_date(day.date)}$time", .Fill, .Fixed(28.0), look.body)
+                }
+                word_button(mut v, t, look, "all", "Ver todas las sesiones", .Tab(3), true)
             }
         }
     }
