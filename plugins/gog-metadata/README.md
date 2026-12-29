@@ -3,6 +3,10 @@
 `gog-metadata.refresh` completes a game from GOG: description, date, link and background from its product page; studio,
 publisher and genres from the catalogue, when it lists the game. It needs no key.
 
+`gog-metadata.dlc` compares the public DLC listing to the last successful check, not to the DLC you own.
+This action requires a GOG library ID. It runs only on request, never during metadata or artwork refresh.
+The first check starts a new baseline; other plugins’ private caches are not read.
+
 ## Which game it is
 The product number that `gog-library` gave, or the one in its only GOGDB link.
 A saved link must match the title, even if the year or platform differs. A title search also checks that the

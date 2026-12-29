@@ -172,4 +172,64 @@ test('search joins by product ID and keeps both distinct background sources', fu
     same(search_art({ 'logo' }).ok, false)
 end)
 
+local DLC = 'gog-metadata.dlc'
+local EXTRA = '{"id":1200000001,"dlcs":{"products":[{"id":1200000002}]}}'
+
+test('GOG DLC compares public listings, not ownership, without any catalogue or metadata writes', function()
+    bought()
+    web = {}
+    on('https://api.gog.com/products/1200000001?locale=en-US', EXTRA)
+    same(view('game.context_actions').payload.actions[2].id, DLC)
+    same(press(DLC).message, 'GOG vende 1 extra')
+    same(#asked, 1)
+    same(asked[1].auth_handle, nil)
+    same(view('game.badges'), nil)
+    web[1].body = EXTRA:gsub('1200000002', '1200000003')
+    same(press(DLC).message, 'GOG vende 1 extra, 1 nuevo')
+    same(view('game.badges').payload.badges[1].label, '1 extra nuevo')
+    same(view('details.check-dlc').payload.rows[2].value, '1')
+    web[1].body = '{"id":1200000001,"dlcs":[]}'
+    same(press(DLC).message, 'GOG no vende extras de este juego')
+    same(view('game.badges'), nil)
+    same(view('details.check-dlc').payload.rows[1].value, 'Ninguno')
+    same(#asked, 3)
+    same(row.description, nil)
+    same(next(imported), nil)
+end)
+
+test('GOG preserves its list on wrong game, malformed DLC, or failed cache read', function()
+    bought()
+    web[1].body = EXTRA
+    same(press(DLC).ok, true)
+    for _, body in ipairs({ '{"id":5,"dlcs":[]}', '{"id":1200000001}', '{"id":1200000001,"dlcs":{"products":{}}}',
+        '{"id":1200000001,"dlcs":{"products":[{}]}}' }) do
+        web[1].body = body
+        same(press(DLC).ok, false, body)
+        same(view('details.check-dlc').payload.rows[1].value, '1')
+    end
+    web[1].body = '{"id":1200000001,"dlcs":[]}'
+    refused['kv.get'] = function(p) return p.key == 'extras:7' and 'failed' end
+    same(press(DLC).ok, false)
+    same(kv['extras:7'].ids, json_array({ '1200000002' }))
+end)
+
+test('a GOGDB link alone offers metadata, never a GOG DLC check', function()
+    linked_game('Moonlit Harbor 2 Remastered')
+    same(#view('game.context_actions').payload.actions, 1)
+    same(press(DLC).ok, false)
+    same(#asked, 0)
+end)
+
+test('a different GOG product on the same row starts a fresh baseline, including wide IDs', function()
+    bought()
+    web[1].body = EXTRA
+    same(press(DLC).ok, true)
+    row.sources[1].store_game_id = '5000000001'
+    same(view('details.check-dlc'), nil)
+    on('https://api.gog.com/products/5000000001?', '{"id":5000000001,"dlcs":{"products":[{"id":5000000002}]}}')
+    same(press(DLC).message, 'GOG vende 1 extra')
+    same(kv['extras:7'].ids, json_array({ '5000000002' }))
+    same(view('game.badges'), nil)
+end)
+
 finish_tests()

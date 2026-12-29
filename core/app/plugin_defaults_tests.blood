@@ -4,7 +4,7 @@ test "plugin defaults grant only the three bundled worker entries, never a repla
     let (enabled, workers) = initial_plugins()
     let retired = playcaddy.model.PluginManifest { runtime: .TrustedWorker, entry: "dist/play-state/play-state.exe", ..store_plugin("play-state") }
     assert !playcaddy.plugins.can_start(retired, true) && needs_new_consent(retired, ["play-state"])
-    assert enabled.len() == 28 && workers.len() == 3
+    assert enabled.len() == 26 && workers.len() == 3
     let seen: Set<str> = []
     for id in enabled { assert seen.insert(id.clone()) }
     for id in ["xbox-library", "ludusavi", "sunshine"] {
@@ -35,34 +35,68 @@ test "plugin defaults: connecting a library preserves unrelated choices and work
     }
 }
 
+priv fn install_local_plugin(id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/plugins/$id/src")?
+    std.sys.write_text("/plugins/$id/plugin.toml", "[plugin]\nid = \"$id\"\nname = \"Local\"\nversion = \"1.0.0\"\nprotocol = 1\nruntime = \"lua\"\nentry = \"src/main.lua\"\n[permissions]\ncapabilities = [\"games.read\"]\nnetwork = []\n[activation]\nevents = []\nactions = []\n")?
+}
+
 @tag("db_native")
-test "plugin defaults v1 to v2 prunes archived ghost IDs and play-state grant without reseeding" {
+test "plugin defaults v2 to v3 prunes only missing merged plugins and preserves explicit choices" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
         std.sys.Fs.make_dir_all("/profile")?
-        std.sys.Fs.make_dir_all("/plugins/hltb/src")?
-        std.sys.write_text("/plugins/hltb/plugin.toml", "[plugin]\nid = \"hltb\"\nname = \"HLTB\"\nversion = \"1.0.0\"\nprotocol = 1\nruntime = \"lua\"\nentry = \"src/main.lua\"\n[permissions]\ncapabilities = [\"games.read\"]\nnetwork = []\n[activation]\nevents = []\nactions = []\n")?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.set_setting(mut db, DISABLED, r#"["steam-metadata","gog-metadata"]"#)?
+        playcaddy.db.set_setting(mut db, CONSENTS, "[]")?
+        for choice in ["[]", r#"["check-dlc","steam-reviews"]"#] {
+            playcaddy.db.set_setting(mut db, DEFAULTS_VERSION, "2")?
+            playcaddy.db.set_setting(mut db, ENABLED, choice)?
+            seed_plugins(mut db, "/plugins")?
+            assert playcaddy.db.get_setting(mut db, DEFAULTS_VERSION)? == .Some("3")
+            assert playcaddy.db.get_setting(mut db, ENABLED)? == .Some("[]")
+        }
+        install_local_plugin("steam-reviews")?
+        playcaddy.db.set_setting(mut db, DEFAULTS_VERSION, "2")?
+        playcaddy.db.set_setting(mut db, ENABLED, r#"["other","check-dlc","steam-reviews","hltb"]"#)?
+        seed_plugins(mut db, "/plugins")?
+        assert playcaddy.db.get_setting(mut db, ENABLED)? == .Some(r#"["other","steam-reviews","hltb"]"#)
+        assert playcaddy.db.get_setting(mut db, DISABLED)? == .Some(r#"["steam-metadata","gog-metadata"]"#)
+        assert playcaddy.db.get_setting(mut db, CONSENTS)? == .Some("[]")
+        // A later explicit edit must not be pruned on every startup.
+        playcaddy.db.set_setting(mut db, ENABLED, r#"["check-dlc"]"#)?
+        seed_plugins(mut db, "/plugins")?
+        assert playcaddy.db.get_setting(mut db, ENABLED)? == .Some(r#"["check-dlc"]"#)
+    }
+}
+
+@tag("db_native")
+test "plugin defaults v1 to v3 prunes archived ghost IDs and play-state grant without reseeding" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        install_local_plugin("hltb")?
         let app = AppRuntime.open("/profile", Startup {}, "locales")?
         {
             let db = app.database()?
             defer playcaddy.db.Database.close(move db)
             playcaddy.db.set_setting(mut db, DEFAULTS_VERSION, "1")?
-            playcaddy.db.set_setting(mut db, ENABLED, r#"["steam-library","flow-exporter","hltb","play-state","rawg-metadata"]"#)?
+            playcaddy.db.set_setting(mut db, ENABLED, r#"["steam-library","flow-exporter","hltb","play-state","rawg-metadata","check-dlc","steam-reviews","library-exporter","play-next","twitch-links","launchbox-metadata"]"#)?
             playcaddy.db.set_setting(mut db, CONSENTS, r#"["xbox-library","play-state","ludusavi"]"#)?
             playcaddy.db.set_setting(mut db, BUNDLED_WORKERS, r#"["xbox-library","play-state","ludusavi"]"#)?
             seed_plugins(mut db, "/plugins")?
-            assert playcaddy.db.get_setting(mut db, DEFAULTS_VERSION)? == .Some("2")
+            assert playcaddy.db.get_setting(mut db, DEFAULTS_VERSION)? == .Some("3")
             // hltb stays because it is installed on disk; ghost archived IDs are pruned.
             assert playcaddy.db.get_setting(mut db, ENABLED)? == .Some(r#"["steam-library","hltb"]"#)
             assert playcaddy.db.get_setting(mut db, CONSENTS)? == .Some(r#"["xbox-library","ludusavi"]"#)
             assert playcaddy.db.get_setting(mut db, BUNDLED_WORKERS)? == .Some(r#"["xbox-library","ludusavi"]"#)
 
-            // Explicit empty user choice [] on v1 upgrades to v2 without reseeding.
+            // Explicit empty user choice [] on v1 upgrades to v3 without reseeding.
             playcaddy.db.set_setting(mut db, DEFAULTS_VERSION, "1")?
             playcaddy.db.set_setting(mut db, ENABLED, "[]")?
             playcaddy.db.set_setting(mut db, CONSENTS, "[]")?
             playcaddy.db.set_setting(mut db, BUNDLED_WORKERS, "[]")?
             seed_plugins(mut db, "/plugins")?
-            assert playcaddy.db.get_setting(mut db, DEFAULTS_VERSION)? == .Some("2")
+            assert playcaddy.db.get_setting(mut db, DEFAULTS_VERSION)? == .Some("3")
             assert playcaddy.db.get_setting(mut db, ENABLED)? == .Some("[]")
         }
     }
@@ -262,5 +296,63 @@ test "digest-bound coalescing discord worker drops superseded updates and clears
             assert err.is_none() && state.state == .Suppressed && state.discord_suppress
             assert log.with_mutex { l => l.set_calls.is_empty() && l.clear_calls == 1 }
         }
+    }
+}
+
+@tag("plugin_native")
+test "plugin defaults: public store menus offer only declared actions through the real Lua host" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        for store in ["steam", "gog"] {
+            let dir = "plugins/$store-metadata"
+            let m = manifest_at(dir)?
+            assert m.settings.is_empty() && !m.capabilities.any({ cap => cap.starts_with("auth:") })
+            let input = """
+                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1}}
+                {"jsonrpc":"2.0","id":2,"method":"ui.resolve","params":{"slot":"game.context_actions","game_id":7,"game":{"id":7,"name":"Faro","sources":[{"plugin_id":"$store-library","store_game_id":"123"}]}}}
+
+                """
+            let line = child_says(m, std.sys.Fs.read_text("$dir/src/main.lua")?, input, 2)
+            let parts = shown_parts(m, "game.context_actions", json_field(std.json.Cursor.new(line), "result"))
+            assert parts.len() == 1 && parts[0].component == "actions"
+            let actions = std.json.Cursor.new(parts[0].payload).field("actions")?
+            let offered: Vec<str> = []
+            while actions.next_elem()? is .Some(action) { offered.push(action.str_or("id", "")?) }
+            assert offered == m.activation_actions && offered.contains("$store-metadata.dlc")
+            assert offered.contains("steam-metadata.reviews") == (store == "steam")
+        }
+    }
+}
+
+@tag("plugin_native")
+test "plugin defaults: long Steam reviews reach the cache write and feed the details slot" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        let manifest = manifest_at("plugins/steam-metadata")?
+        let source = std.sys.Fs.read_text("plugins/steam-metadata/src/main.lua")?
+        let game = r#"{"id":7,"name":"Faro","sources":[{"plugin_id":"steam-library","store_game_id":"123"}]}"#
+        let long = "x".repeat(10_000)
+        let reviews: Vec<str> = []
+        for _ in 0..10 { reviews.push("{\"review\":\"$long\",\"voted_up\":true}") }
+        let body = "{\"query_summary\":{\"total_positive\":10,\"total_negative\":0},\"reviews\":[${std.text.join(reviews, ",")}]}"
+        let input = """
+            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1}}
+            {"jsonrpc":"2.0","id":2,"method":"action.invoke","params":{"action_id":"steam-metadata.reviews","now_s":100,"game_id":7,"game":$game}}
+            {"jsonrpc":"2.0","id":"plugin:1","result":{}}
+            {"jsonrpc":"2.0","id":"plugin:2","result":{"ok":true}}
+            {"jsonrpc":"2.0","id":"plugin:3","result":{"status_code":200,"body":${std.json.encode(body)}}}
+
+            """
+        let write = child_says(manifest, source, input, 5)
+        let params = std.json.Cursor.new(write).field("params")?
+        assert std.json.Cursor.new(write).str_or("method", "")? == "kv.set" && params.str_or("key", "")? == "reviews:123"
+        let cache = json_field(params, "value")
+        let read = """
+            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1}}
+            {"jsonrpc":"2.0","id":2,"method":"ui.resolve","params":{"slot":"details.review-viewer","game_id":7,"game":$game}}
+            {"jsonrpc":"2.0","id":"plugin:1","result":{"value":$cache}}
+
+            """
+        let line = child_says(manifest, source, read, 3)
+        let parts = shown_parts(manifest, "details.review-viewer", json_field(std.json.Cursor.new(line), "result"))
+        assert parts.len() == 1 && parts[0].component == "list" && parts[0].payload.contains("100 % positivas") && parts[0].payload.contains("…")
     }
 }

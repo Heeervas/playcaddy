@@ -3,6 +3,11 @@
 `steam-metadata.refresh` completes a game from the public record of the Steam store: description, date, critics' score, studio,
 publisher, genres, features, link and background. It needs no key.
 
+`steam-metadata.reviews` requests the public Steam review summary and caches up to three excerpts for the game page.
+`steam-metadata.dlc` compares the public DLC listing to the last successful check, not to the DLC you own.
+These actions require a Steam library ID. They run only on request, never during metadata or artwork refresh.
+The first check starts a new baseline; other plugins’ private caches are not read.
+
 ## Which game it is
 The app number that `steam-library` gave, or the one in its only Steam link.
 A saved link must match the title, even if the year or platform differs. A title search also checks that the
