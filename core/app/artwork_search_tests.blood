@@ -19,8 +19,7 @@ test "pr24 artwork search refuses job authority, only paces its provider and app
             call("kv.set", r#"{"idempotency_key":"attempt","key":"next_request","value":{"at":30,"extra":42}}"#),
             call("kv.set", "{\"key\":\"next_request\",\"value\":{\"at\":$at},\"idempotency_key\":\"turn\"}"), call("kv.get", r#"{"key":"next_request"}"#), answer] })
         defer { let _ = Mutex.into_inner(move script) }
-        // 128 square RGBA pixels with a single white pixel on transparent black.
-        let icon = std.enc.hex_decode_vec("89504e470d0a1a0a0000000d4948445200000080000000800806000000c33e61cb000000584944415478daedc1310100000c0220fb97d6b5d803a427000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f06b307b03fd3c65a4200000000049454e44ae426082")?
+        let icon = picker_icon()?
         assert playcaddy.media.validate_artwork_bytes("icon", icon).is_some()
         let web = Mutex.new(WebScript { replies: [page(302, [("location", "https://bad.example/x")], ""), page(200, [], "broken"), .Answer { status: 200, headers: [], body: icon.clone() },
             .Answer { status: 200, headers: [], body: icon.clone() }, .Answer { status: 200, headers: [], body: icon.clone() }] })
@@ -78,6 +77,52 @@ test "pr24 artwork search refuses job authority, only paces its provider and app
     }
 }
 
+// 128 square RGBA pixels with a single white pixel on transparent black.
+priv fn picker_icon() -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec("89504e470d0a1a0a0000000d4948445200000080000000800806000000c33e61cb000000584944415478daedc1310100000c0220fb97d6b5d803a427000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f06b307b03fd3c65a4200000000049454e44ae426082")? }
+
+@tag("db_native")
+test "batch artwork offers protected previews for explicit replacement but not automatic refresh" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = web_profile()?
+        let path = "/plugins/lootlog/plugin.toml"
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, text.replace("events = []", "events = [\"media.search_requested.icon\"]"))?
+        let row = art_row("17").replace("cdn.example", "one.example").replace("cover", "icon").replace("600", "128").replace("900", "128")
+        for origin in ["manual", "playcaddy"] {
+            {
+                let db = raw_connection(app.root)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("DELETE FROM media WHERE game_id=7 AND role='icon'")?
+                let _ = db.exec("INSERT INTO media(game_id,owner_guid,role,storage,location,origin) VALUES(7,'g','icon','file','library/old.png','$origin')")?
+            }
+            let prefs = default_refresh_prefs()
+            apply_preset_select_none(mut prefs)
+            prefs.fields[3].enabled = true
+            prefs.missing_only = false
+            let (roles, _) = split_picker(prefs)
+            assert roles == ["icon"]
+            let session = PickerSession.start(.Batch { game_ids: [7], roles, missing_only: prefs.missing_only }, 1)
+            let p = PickerWork { session, prefs, providers: [] }
+            let .Some(step) = p.session.current() else { fail NotFound {} }
+            let .Some(page) = prepare_picker(app, mut p, step)? else { fail NotFound {} }
+            assert page.current == playcaddy.media.resolve_media(app.root, "library/old.png")?
+            assert p.session.add_search_result(step, "lootlog", "Loot Log", art_reply([row.clone()]))
+            let token = p.session.candidates()[0].token
+            let icon = picker_icon()?
+            let saved = apply_picked_artwork(app, p, token, icon)?
+            assert saved != page.current && std.sys.Fs.read(saved)? == icon
+            assert (try apply_picked_artwork(app, p, token, icon)) is .Err(.Database)
+            p.session.missing_only = true
+            assert prepare_picker(app, mut p, step)?.is_none()
+            assert p.stamp.origin == "playcaddy" && p.stamp.owner == "hand"
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let writer = playcaddy.db.PluginWriter { plugin: "steamgriddb", refresh_batch: "auto" }
+            assert !playcaddy.db.may_place_media(mut db, writer, 7, "icon")?
+        }
+    }
+}
+
 @tag("db_native")
 test "pr24 manual artwork splits facts and videos and persists a single masked continuation" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
@@ -107,18 +152,26 @@ test "pr24 manual artwork splits facts and videos and persists a single masked c
             assert app.waiting == 1
             r.picker_command(mut app, .Auto(second.key))
             assert app.waiting == 2 && r.picker.is_none()
-            let db = raw_connection(app.root)?
-            defer bsqlite.Database.close(move db)
-            let rows = db.query("SELECT payload_json FROM jobs WHERE kind='metadata.resolve' ORDER BY id")?
             let steps: Vec<RefreshStep> = []
-            for row in rows.rows {
-                let body = std.json.Cursor.new(row.vals[0].as_str() ?? "").str_or("body", "")?
-                steps.push(std.json.decode<RefreshStep>(body)?)
+            {
+                let db = raw_connection(app.root)?
+                defer bsqlite.Database.close(move db)
+                let rows = db.query("SELECT payload_json FROM jobs WHERE kind='metadata.resolve' ORDER BY id")?
+                for row in rows.rows {
+                    let body = std.json.Cursor.new(row.vals[0].as_str() ?? "").str_or("body", "")?
+                    steps.push(std.json.decode<RefreshStep>(body)?)
+                }
+                assert steps.len() == 2 && steps[0].fields == ["description"] && steps[0].roles.is_empty()
+                assert steps[1].game_id == 7 && steps[1].roles == ["logo"] && steps[1].fields.is_empty()
+                let cursor = cursor_for(mut db, steps[1].refresh_batch)?
+                assert cursor.status.total == 2 && cursor.first_roles == ["logo"] && cursor.visits[0].roles == ["cover", "logo"]
+                let _ = db.exec("INSERT INTO media(game_id,owner_guid,role,storage,location,origin) VALUES(7,'g','logo','file','library/mine.png','manual'),(8,'h','cover','file','library/chosen.png','playcaddy')")?
             }
-            assert steps.len() == 2 && steps[0].fields == ["description"] && steps[0].roles.is_empty()
-            assert steps[1].game_id == 7 && steps[1].roles == ["logo"] && steps[1].fields.is_empty()
-            let cursor = cursor_for(mut db, steps[1].refresh_batch)?
-            assert cursor.status.total == 2 && cursor.first_roles == ["logo"] && cursor.visits[0].roles == ["cover", "logo"]
+            // Even with missing-only off, the worker must exclude both protected origins.
+            assert steps[1].refresh_eligible && !steps[1].missing_only
+            assert available_refresh(app, steps[1], "steam-metadata")?.roles.is_empty()
+            let next = RefreshStep { game_id: 8, roles: ["cover", "logo"], ..steps[1].clone() }
+            assert available_refresh(app, next, "steam-metadata")?.roles == ["logo"]
         }
     }
 }
