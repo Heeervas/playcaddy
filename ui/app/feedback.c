@@ -44,6 +44,12 @@ extern void *blood_win_hwnd_for_host(uint64_t host);
 extern uint32_t blood_win_set_titlebar(void *hwnd, float height, uint32_t flags,
                                        const float *rects, uint32_t count);
 
+void pc_gui_hide(uint64_t host)
+{
+    HWND hwnd = blood_win_hwnd_for_host(host);
+    if (hwnd != NULL && IsWindow(hwnd)) { ShowWindow(hwnd, SW_HIDE); }
+}
+
 uint32_t pc_gui_route_f11(uint64_t host)
 {
     const uint32_t no_f11 = 0x4u; // BLOOD_WIN_TITLEBAR_NO_F11
@@ -535,8 +541,10 @@ int32_t pc_gui_restore_safe(void)
     return pid == GetCurrentProcessId();
 }
 
+// Window visibility: hide (-1), restore (0), or show without activation (1).
 void pc_gui_restore(uint64_t host, int32_t passive)
 {
+    if (passive == -1) { pc_gui_hide(host); return; }
     HWND hwnd = blood_win_hwnd_for_host(host);
     if (!hwnd) { return; }
     if (passive) { ShowWindow(hwnd, SW_SHOWNOACTIVATE); }

@@ -2,7 +2,7 @@
 /// thread that owns the library goes on meanwhile: a child waits for its answer, nothing else does.
 namespace playcaddy.app
 
-priv const MAX_REPLY_BODY: i64 = 900_000
+priv const MAX_REPLY_BODY: u32 = 4_194_304
 priv const MAX_PICTURE_BYTES: u32 = 16_777_216
 /// The largest thing taken from the web. In memory once, but on Windows twice for a moment: the C side hands
 /// over its buffer by copying. So the peak while it arrives is about 130 MB, and nothing stays afterwards.
@@ -23,7 +23,7 @@ pub struct WebRequest {
     pub body: std.Redacted<str> = std.Redacted.new(""),
     pub kind: str = "",
     pub timeout_ms: u32 = 10_000,
-    pub max_bytes: u32 = 900_000,
+    pub max_bytes: u32 = MAX_REPLY_BODY,
 }
 
 /// Only here, on its way out, do the address and his keys meet.
@@ -60,6 +60,7 @@ priv struct WebWait {
     provider: str = "", secrets: Vec<std.Redacted<str>> = [],
     /// This answer brings a token, and whether one has been renewed already for this request.
     token: bool = false, renewed: bool = false,
+    renewable: bool = false, grant: Option<GrantStep> = .None, original: Vec<u8> = [],
     /// His values were these when the token was asked for.
     since: u64 = 0,
 }
@@ -91,8 +92,9 @@ priv fn begin_web(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, id:
         if provider.is_empty() { return .Some(.InvalidParams) }
     }
     let wanted_ms = std.num.clamp(c.i64_or("timeout_ms", MAX_WEB_MS) ?? MAX_WEB_MS, 1000, MAX_WEB_MS)
+    let limit = MAX_REPLY_BODY.to_i64()
     let max_bytes = match wanted {
-        .Text => std.num.clamp(c.i64_or("max_response_bytes", MAX_REPLY_BODY) ?? MAX_REPLY_BODY, 1, MAX_REPLY_BODY).to_u32(),
+        .Text => std.num.clamp(c.i64_or("max_response_bytes", limit) ?? limit, 1, limit).to_u32(),
         .Media(m) => if moving(m.role) { MAX_VIDEO_BYTES } else { MAX_PICTURE_BYTES },
     }
     let request = WebRequest { url, method, body: std.Redacted.new(sent), kind: if post { "text/plain" } else { "" }, timeout_ms: wanted_ms.to_u32(), max_bytes }
@@ -117,10 +119,28 @@ priv fn begin_web(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, id:
 }
 
 /// Sends what `wait` is about, with his keys if they belong there, or first asks for the token it needs.
-priv fn send_web(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, wait: WebWait) -> Option<playcaddy.plugins.Refusal>
+priv fn send_web(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, wait: WebWait, unauthorized: bool = false) -> Option<playcaddy.plugins.Refusal>
     needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
     let next = wait.clone()
-    match add_keys(app, runner, run.manifest, wait.request, wait.provider)? {
+    let added = if wait.provider.starts_with("auth_session:") {
+        let .Some(spec) = session_for_slot(run.manifest, wait.provider, app.keys_changed) else { return .Some(.PermissionDenied) }
+        let session = read_session(app, spec)
+        let .Active { refresh, due, sealed, .. } = session else { return .Some(.PermissionDenied) }
+        let resource = add_session(run.manifest, wait.request, spec, session)
+        if resource is .Not(reason) { return .Some(reason) }
+        next.renewable = !app.read_only && !refresh.expose().is_empty()
+        if !wait.renewed && (due || unauthorized) {
+            if !next.renewable { return .Some(.PermissionDenied) }
+            let .Ok(request) = provide { StoreTrace(app.root.clone(), spec.provider.clone()) } {
+                try refresh_request(spec.provider, refresh)
+            } else { return .Some(.PermissionDenied) }
+            next.original = sealed.clone()
+            next.renewed = true
+            return send_grant(mut run, next, request, .Refresh)
+        }
+        resource
+    } else { add_keys(app, runner, run.manifest, wait.request, wait.provider)? }
+    match added {
         .Not(reason) => return .Some(reason),
         .Whole { request, secrets } => {
             next.ticket = PluginWeb.ask(request)
@@ -188,6 +208,13 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
     if reply is .TooLarge { return refuse_web(app, mut run, wait, .TooLarge) }
     // Taken apart by moving it: a `match` would copy the whole video.
     let .Answer { status, headers, body } = move reply else { return }
+    if wait.grant is .Some(step) {
+        if take_grant(app, mut run, runner, wait, step, status, body)? is .Some(reason) { refuse_web(app, mut run, wait, reason) }
+        return
+    }
+    if !wait.token && wait.wanted is .Text && body.len() > wait.request.max_bytes.to_u64() {
+        return refuse_web(app, mut run, wait, .TooLarge)
+    }
     if status < 200 || status >= 300 {
         let label = if status == 429 { " RateLimited" } else { "" }
         web_event(app, run, wait.wanted, wait.request.url, "status=$status$label token_exchange=${wait.token}", status >= 400)
@@ -195,6 +222,10 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
     if wait.token { return take_token(app, mut run, mut runner, wait, status, body)? }
     if status is 301 | 302 | 303 | 307 | 308 {
         if follow(app, mut run, runner, wait, headers)? is .Some(reason) { refuse_web(app, mut run, wait, reason) }
+        return
+    }
+    if status == 401 && !wait.renewed && wait.renewable && wait.provider.starts_with("auth_session:") {
+        if send_web(app, mut run, runner, wait, true)? is .Some(reason) { refuse_web(app, mut run, wait, reason) }
         return
     }
     if status == 401 && !wait.renewed && runner.tokens.any({ t => t.plugin == run.manifest.id && t.provider == wait.provider }) && by_token(run.manifest, wait.provider) {
@@ -220,6 +251,49 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
             }
         },
     }
+}
+
+priv fn send_grant(mut run: PluginRun, wait: WebWait, request: WebRequest, step: GrantStep) -> Option<playcaddy.plugins.Refusal>
+    needs { PluginWeb } {
+    if !allowed_store_request(request) { return .Some(.PermissionDenied) }
+    run.web = .Some(WebWait { ticket: PluginWeb.ask(request), grant: .Some(step.clone()), ..wait.clone() })
+    .None
+}
+
+/// The profile service is the single writer. Check both the slot generation and the exact
+/// sealed file on each completion. Rotation for the same account keeps its run-local slot.
+priv fn take_grant(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, wait: WebWait, step: GrantStep, status: u32, body: Vec<u8>)
+    -> Option<playcaddy.plugins.Refusal> needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
+    let .Some(spec) = session_for_slot(run.manifest, wait.provider, app.keys_changed) else { return .Some(.PermissionDenied) }
+    let .Active { sealed, token, refresh, account, .. } = read_session(app, spec) else { return .Some(.PermissionDenied) }
+    if app.read_only || sealed != wait.original { return .Some(.PermissionDenied) }
+    let now = std.sys.Clock.wall()
+    if status != 200 {
+        diag(app.root, "auth", "provider=${spec.provider} refresh status=$status", true)
+        if status == 429 { return .Some(.RateLimited) }
+        if step is .Refresh && (status is 400 | 401) && body.len() <= 65_536 {
+            let json = std.json.Cursor.new(body)
+            if (json.str_or("error", "") ?? "") == "invalid_grant" || (spec.provider == "ubisoft" && status == 401) {
+                // Stop retrying a revoked grant. Keep the profile and cached library intact.
+                let expired = StoreCredential { token: token.clone(), expires_at: std.time.format_rfc3339(now) }
+                if !replace_grant(app, spec, expired, now) { return .Some(.Failed) }
+            }
+            return .Some(.PermissionDenied)
+        }
+        return .Some(.ServerError)
+    }
+    let .Ok(result) = provide { StoreTrace(app.root.clone(), spec.provider.clone()) } {
+        try advance_grant(spec.provider, step, body)
+    } else { return .Some(.ServerError) }
+    if result is .More(request, next) { return send_grant(mut run, wait, request, next) }
+    let .Complete(session) = result else { return .Some(.Failed) }
+    if !account.is_empty() && !session.account.is_empty() && account != session.account { return .Some(.PermissionDenied) }
+    let .Ok(expiry) = (try std.time.parse_rfc3339(session.expires_at)) else { return .Some(.ServerError) }
+    if expiry.ns <= now.ns { return .Some(.ServerError) }
+    if session.refresh.expose().is_empty() { session.refresh = refresh.clone() }
+    if session.account.is_empty() { session.account = account.clone() }
+    if !replace_grant(app, spec, session, now) { return .Some(.Failed) }
+    send_web(app, mut run, runner, WebWait { grant: .None, original: [], ..wait.clone() })?
 }
 
 priv fn by_token(m: playcaddy.model.PluginManifest, provider: str) -> bool { m.settings.any { s => s.provider == provider && s.send == "twitch" } }
