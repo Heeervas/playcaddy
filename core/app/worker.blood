@@ -68,23 +68,70 @@ priv fn read_jobs(mut app: AppRuntime, mut db: bsqlite.Database) needs { std.sys
     let drawer = playcaddy.activity_drawer.ActivityDrawerState.new()
     // An older lane can outlive every sibling. Project the committed cursor once
     // per batch, not the count captured when this particular step was queued.
-    let counts: Map<str, u64> = []
-    for job in move jobs {
-        if job.status is .Running | .Paused | .Queued && !job.idempotency_key.is_empty() && refresh_step(job) is .Some(step) {
-            let done = if counts.lookup(step.refresh_batch) is .Some(n) { n } else {
-                let raw = get_refresh(mut db, step.refresh_batch, "cursor") catch { _ => fail AppError.Jobs }
-                let n = (try { std.json.Cursor.new(raw).field("status")?.field("completed")?.as_u64()? }).ok() ?? { fail AppError.Jobs }
-                counts.insert(step.refresh_batch.clone(), n)
+    let live_counts: Map<str, u64> = []
+    for job in mut jobs {
+        if job.status is .Running | .Paused | .Queued && refresh_step(job) is .Some(step) {
+            let done = if live_counts.lookup(step.refresh_batch) is .Some(n) { n } else {
+                let n = live_refresh_count(mut db, step)?
+                live_counts.insert(step.refresh_batch.clone(), n)
                 n
             }
             if !job.held { job.message = step.label.replace("(${step.completed}/${step.total})", "($done/${step.total})") }
             job.progress_current = done.to_i64()
             job.progress_total = step.total.to_i64()
         }
-        drawer.update(move job)
+    }
+    // Snapshot order is descending id. Only the newest finished step can
+    // represent its batch, and even an older live lane takes precedence.
+    let summarized: Set<str> = []
+    for job in move jobs {
+        if job.status is .Succeeded | .Cancelled && refresh_step(job) is .Some(step) {
+            if live_counts.contains(step.refresh_batch) || !summarized.insert(step.refresh_batch.clone()) { continue }
+            let title = batch_summary(mut db, mut job, step)?
+            drawer.update(move job, move title)
+        } else {
+            drawer.update(move job)
+        }
     }
     app.drawer = move drawer
     app.next_progress = std.sys.Clock.now() + 1_000_000_000
+}
+
+priv fn live_refresh_count(mut db: bsqlite.Database, step: RefreshStep) -> u64 needs { std.sys.Fs } fails { AppError } {
+    let raw = get_refresh(mut db, step.refresh_batch, "cursor") catch {
+        // A manual retry can outlive its cursor. Keep the step's original count in that case.
+        AppError.InvalidAction => return step.completed,
+        _ => fail AppError.Jobs,
+    }
+    (try { std.json.Cursor.new(raw).field("status")?.field("completed")?.as_u64()? }).ok() ?? { fail AppError.Jobs }
+}
+
+/// The summary borrows a terminal job's id, so clearing history removes it too.
+priv fn batch_summary(mut db: bsqlite.Database, mut job: playcaddy.model.JobRecord, step: RefreshStep) -> str
+    needs { std.sys.Fs } fails { AppError } {
+    job.kind = "batch.summary"
+    job.plugin = "playcaddy"
+    let cursor = cursor_for(mut db, step.refresh_batch) catch {
+        AppError.InvalidAction | AppError.Jobs => {
+            // Never guess game counts from provider steps if the historical cursor is missing or unreadable.
+            job.message = if job.status == .Cancelled { "Cancelado" } else { "Terminado" }
+            let parts = std.text.split_once(step.label, " (") catch { NotFound {} => return "Actualización" }
+            return parts.before
+        },
+        _ => fail AppError.Jobs,
+    }
+    job.status = if cursor.status.cancelled { .Cancelled } else { .Succeeded }
+    job.message = batch_detail(cursor.status)
+    cursor.status.kind_label
+}
+
+priv fn batch_detail(status: RefreshBatchStatus) -> str {
+    if status.cancelled { return "Cancelado · ${status.completed} de ${status.total}" }
+    let parts: Vec<str> = []
+    if status.updated > 0 { parts.push(if status.updated == 1 { "1 actualizado" } else { "${status.updated} actualizados" }) }
+    if status.skipped > 0 { parts.push(if status.skipped == 1 { "1 omitido" } else { "${status.skipped} omitidos" }) }
+    if status.failed > 0 { parts.push(if status.failed == 1 { "1 con error" } else { "${status.failed} con errores" }) }
+    if parts.is_empty() { "Sin cambios" } else { std.text.join(parts, " · ") }
 }
 
 /// The renderer never polls SQL. Refresh outstanding claims at most once per
