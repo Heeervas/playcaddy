@@ -55,6 +55,18 @@ int32_t pc_host_desktop(uint8_t *output, size_t capacity, uint64_t *out) {
 int32_t pc_host_programs(uint8_t *output, size_t capacity, uint64_t *out) {
     (void)output; (void)capacity; (void)out; return PC_ERR_UNSUPPORTED;
 }
+int32_t pc_host_process_io(uint32_t pid, uint64_t started_100ns, const uint8_t *expected_path,
+                           uint32_t include_children, uint64_t *out) {
+    (void)pid; (void)started_100ns; (void)expected_path; (void)include_children;
+    out[0] = out[1] = out[2] = out[3] = out[4] = 0;
+    return PC_ERR_UNSUPPORTED;
+}
+int32_t pc_host_stop_process(uint32_t pid, uint64_t started_100ns, const uint8_t *expected_path,
+                             uint32_t force, uint64_t *out) {
+    (void)pid; (void)started_100ns; (void)expected_path; (void)force;
+    out[0] = out[1] = 0;
+    return PC_ERR_UNSUPPORTED;
+}
 int32_t pc_host_package(const uint8_t *family, uint8_t *output, size_t capacity, uint64_t *out) {
     (void)family; (void)output; (void)capacity; (void)out; return PC_ERR_UNSUPPORTED;
 }

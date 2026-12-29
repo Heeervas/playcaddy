@@ -18,7 +18,50 @@ pub fn module_version() -> str {
 pub enum SessionError {
     Db { detail: str },
     GameNotFound { game_id: i64 },
+    SessionNotFound { session_id: i64 },
     InvalidDuration { detail: str },
+    InvalidTimestamp { detail: str },
+    NotEditable { session_id: i64, origin: str },
+}
+
+/// Non-deleted play session row with Schema v2 sync metadata.
+@derive(Eq)
+pub struct SessionInfo {
+    pub id: i64,
+    pub game_id: i64,
+    pub started_at: str,
+    pub duration_s: i64,
+    pub origin: str,
+    pub sync_id: str,
+    pub updated_at: str,
+    pub editable: bool,
+}
+
+priv fn to_session_info(entry: playcaddy.db.SessionEntry) -> SessionInfo {
+    SessionInfo {
+        id: entry.id,
+        game_id: entry.game_id,
+        started_at: entry.started_at.clone(),
+        duration_s: entry.duration_s,
+        editable: entry.origin == "playcaddy",
+        origin: entry.origin.clone(),
+        sync_id: entry.sync_id.clone(),
+        updated_at: entry.updated_at.clone(),
+    }
+}
+
+priv fn validate_session_timestamp(raw: str) -> str fails { SessionError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .InvalidTimestamp { detail: "session started_at must not be empty" }
+    }
+    if (try std.time.parse_rfc3339(trimmed)).is_ok() {
+        return trimmed
+    }
+    if trimmed.len() == 10 && (try std.time.parse_date(trimmed)).is_ok() {
+        return "${trimmed}T00:00:00Z"
+    }
+    fail .InvalidTimestamp { detail: "session started_at must be ISO-8601 / RFC-3339" }
 }
 
 @derive(Eq)
@@ -164,16 +207,22 @@ pub fn finish_session_with_duration(
     }
 
     db.with_transaction({ mut tx: playcaddy.db.Database =>
-        let inserted = playcaddy.db.insert_session(mut tx, playcaddy.model.SessionRecord {
-            id: 0i64,
-            game_id: session.game_id,
-            external_key: "",
-            started_at: session.started_at.clone(),
-            duration_s: duration_s,
-            origin: "playcaddy",
-        })?
+        let entry = playcaddy.db.insert_tracked_session(
+            mut tx,
+            session.game_id,
+            session.started_at.clone(),
+            duration_s,
+            "playcaddy",
+        )?
         playcaddy.db.update_game_last_activity(mut tx, session.game_id, activity_ts)?
-        inserted
+        playcaddy.model.SessionRecord {
+            id: entry.id,
+            game_id: entry.game_id,
+            external_key: "",
+            started_at: entry.started_at,
+            duration_s: entry.duration_s,
+            origin: entry.origin,
+        }
     }) catch {
         e => fail map_db_err(e, "finish_session tx")
     }
@@ -246,13 +295,16 @@ pub fn game_playtime_breakdown(
     let g = playcaddy.db.get_game(mut db, game_id) catch {
         e => fail map_db_err(e, "breakdown get_game")
     }
-    let imported_hist = playcaddy.db.sum_imported_sessions_playtime_s(mut db, game_id) catch {
+    let native_s = playcaddy.db.sum_active_native_playtime_s(mut db, game_id) catch {
+        e => fail map_db_err(e, "breakdown native_s")
+    }
+    let imported_hist = playcaddy.db.sum_active_imported_sessions_playtime_s(mut db, game_id) catch {
         e => fail map_db_err(e, "breakdown imported_hist")
     }
-    let native_count = playcaddy.db.count_game_sessions(mut db, game_id, true) catch {
+    let native_count = playcaddy.db.count_active_game_sessions(mut db, game_id, true) catch {
         e => fail map_db_err(e, "breakdown native_count")
     }
-    let imported_count = playcaddy.db.count_game_sessions(mut db, game_id, false) catch {
+    let imported_count = playcaddy.db.count_active_game_sessions(mut db, game_id, false) catch {
         e => fail map_db_err(e, "breakdown imported_count")
     }
     let adjs = playcaddy.db.list_playtime_adjustments(mut db, game_id) catch {
@@ -263,7 +315,7 @@ pub fn game_playtime_breakdown(
         game_id,
         g.imported_playtime_s,
         imported_hist,
-        g.native_playtime_s,
+        native_s,
         g.adjustment_playtime_s,
         native_count,
         imported_count,
@@ -299,13 +351,127 @@ pub fn recent_sessions(
     }
 }
 
-/// Returns the most recent play sessions for a specific game.
+/// Returns up to `limit` most recent non-deleted play sessions for a specific game,
+/// preserving imported `external_key` and applying `deleted_at IS NULL` + `LIMIT` in SQL.
 pub fn game_sessions(
     mut db: playcaddy.db.Database,
     game_id: i64,
     limit: u64,
 ) -> Vec<playcaddy.model.SessionRecord> needs { std.sys.Fs } fails { SessionError } {
-    playcaddy.db.list_game_sessions(mut db, game_id, limit) catch {
+    playcaddy.db.list_active_game_session_records(mut db, game_id, limit) catch {
         e => fail map_db_err(e, "game_sessions")
     }
+}
+
+/// Lists all non-deleted sessions for `game_id` with sync metadata (`id, started_at, duration_s, origin, sync_id, updated_at`).
+pub fn list_game_sessions(
+    mut db: playcaddy.db.Database,
+    game_id: i64,
+) -> Vec<SessionInfo> needs { std.sys.Fs } fails { SessionError } {
+    let exists = playcaddy.db.game_exists(mut db, game_id) catch {
+        e => fail map_db_err(e, "list_game_sessions exists")
+    }
+    if !exists {
+        fail .GameNotFound { game_id: game_id }
+    }
+    let entries = playcaddy.db.list_active_game_sessions(mut db, game_id) catch {
+        e => fail map_db_err(e, "list_game_sessions")
+    }
+    [to_session_info(entry) for entry in entries]
+}
+
+/// Adds a manual native play session (`origin = 'playcaddy'`) with populated `sync_id` and `updated_at`.
+pub fn add_manual_session(
+    mut db: playcaddy.db.Database,
+    game_id: i64,
+    started_at: str,
+    duration_s: i64,
+) -> SessionInfo needs { std.sys.Clock, std.sys.Fs } fails { SessionError } {
+    if duration_s < 0i64 {
+        fail .InvalidDuration { detail: "session duration_s must be non-negative" }
+    }
+    let ts = validate_session_timestamp(started_at)?
+    let exists = playcaddy.db.game_exists(mut db, game_id) catch {
+        e => fail map_db_err(e, "add_manual_session exists")
+    }
+    if !exists {
+        fail .GameNotFound { game_id: game_id }
+    }
+    let entry = db.with_transaction({ mut tx: playcaddy.db.Database =>
+        let created = playcaddy.db.insert_tracked_session(mut tx, game_id, ts.clone(), duration_s, "playcaddy")?
+        playcaddy.db.update_game_last_activity(mut tx, game_id, ts)?
+        created
+    }) catch {
+        e => fail map_db_err(e, "add_manual_session tx")
+    }
+    to_session_info(entry)
+}
+
+/// Updates `started_at` and `duration_s` on an editable (`origin = 'playcaddy'`) non-deleted session,
+/// preserving its `origin` and updating `updated_at` (plus backfilling `sync_id` if missing).
+pub fn update_session(
+    mut db: playcaddy.db.Database,
+    session_id: i64,
+    started_at: str,
+    duration_s: i64,
+) -> SessionInfo needs { std.sys.Clock, std.sys.Fs } fails { SessionError } {
+    if duration_s < 0i64 {
+        fail .InvalidDuration { detail: "session duration_s must be non-negative" }
+    }
+    let ts = validate_session_timestamp(started_at)?
+    let existing = playcaddy.db.get_session_entry(mut db, session_id) catch {
+        playcaddy.db.DbError.NotFound { .. } => fail .SessionNotFound { session_id: session_id },
+        e => fail map_db_err(e, "update_session lookup"),
+    }
+    if existing.deleted_at.is_some() {
+        fail .SessionNotFound { session_id: session_id }
+    }
+    if existing.origin != "playcaddy" {
+        fail .NotEditable { session_id: session_id, origin: existing.origin }
+    }
+    let updated = db.with_transaction({ mut tx: playcaddy.db.Database =>
+        let entry = playcaddy.db.update_session_entry(mut tx, session_id, ts.clone(), duration_s)?
+        playcaddy.db.update_game_last_activity(mut tx, entry.game_id, ts)?
+        entry
+    }) catch {
+        e => fail map_db_err(e, "update_session tx")
+    }
+    to_session_info(updated)
+}
+
+/// Soft-deletes a session by setting `deleted_at` and `updated_at` (sync tombstone for P2.4).
+pub fn delete_session(
+    mut db: playcaddy.db.Database,
+    session_id: i64,
+) needs { std.sys.Clock, std.sys.Fs } fails { SessionError } {
+    let existing = playcaddy.db.get_session_entry(mut db, session_id) catch {
+        playcaddy.db.DbError.NotFound { .. } => fail .SessionNotFound { session_id: session_id },
+        e => fail map_db_err(e, "delete_session lookup"),
+    }
+    if existing.deleted_at.is_some() {
+        fail .SessionNotFound { session_id: session_id }
+    }
+    let _ = playcaddy.db.soft_delete_session_entry(mut db, session_id) catch {
+        e => fail map_db_err(e, "delete_session")
+    }
+}
+
+/// Appends a `playtime_adjustments` delta and returns the game's updated effective playtime in seconds.
+pub fn adjust_playtime(
+    mut db: playcaddy.db.Database,
+    game_id: i64,
+    delta_s: i64,
+    reason: str,
+) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { SessionError } {
+    let exists = playcaddy.db.game_exists(mut db, game_id) catch {
+        e => fail map_db_err(e, "adjust_playtime exists")
+    }
+    if !exists {
+        fail .GameNotFound { game_id: game_id }
+    }
+    let adj_reason = if reason.trim().is_empty() { "Ajuste manual" } else { reason.trim() }
+    let _ = playcaddy.db.insert_playtime_adjustment(mut db, game_id, delta_s, adj_reason) catch {
+        e => fail map_db_err(e, "adjust_playtime insert")
+    }
+    game_playtime_breakdown(mut db, game_id)?.effective_playtime_s
 }

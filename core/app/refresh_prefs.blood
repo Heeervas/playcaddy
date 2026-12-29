@@ -9,8 +9,13 @@ pub struct RefreshFieldPref {
     pub sources: Vec<str>,
 }
 
+@derive(Copy, Eq, std.Json)
+pub enum RefreshPreset { Balanced, TextKeepArt, Custom }
+
 @derive(Eq, std.Json)
 pub struct RefreshDefaults {
+    pub locked_fields: Vec<str> = [],
+    pub preset: RefreshPreset = .Balanced,
     pub missing_only: bool = true,
     pub fields: Vec<RefreshFieldPref>,
 }
@@ -69,7 +74,12 @@ pub fn decode_refresh_prefs(text: str) -> RefreshDefaults {
     let prefs = default_refresh_prefs()
     if text.len() > 32768 { return prefs }
     let .Ok(saved) = (try std.json.decode<RefreshDefaults>(text)) else { return prefs }
+    if saved.preset == .TextKeepArt { apply_preset_text_keep_art(mut prefs) }
     prefs.missing_only = saved.missing_only
+    for key in saved.locked_fields {
+        if !prefs.locked_fields.contains(key) { toggle_field_lock(mut prefs, key) }
+    }
+    prefs.preset = saved.preset
     for field in mut prefs.fields {
         let .Some(i) = saved.fields.find_index({ f => f.field_key == field.field_key }) else { continue }
         field.enabled = saved.fields[i].enabled
@@ -92,21 +102,50 @@ pub fn save_refresh_prefs(mut db: playcaddy.db.Database, prefs: RefreshDefaults)
     playcaddy.db.set_setting(mut db, REFRESH_DEFAULTS_KEY, std.json.encode(prefs))?
 }
 
+pub fn apply_preset_balanced(mut prefs: RefreshDefaults) {
+    let locked = std.mem.take(mut prefs.locked_fields)
+    prefs = default_refresh_prefs()
+    prefs.locked_fields = move locked
+}
+
+pub fn apply_preset_text_keep_art(mut prefs: RefreshDefaults) {
+    apply_preset_balanced(mut prefs)
+    prefs.preset = .TextKeepArt
+    prefs.missing_only = false
+    for field in mut prefs.fields {
+        if refresh_media(field.field_key) {
+            field.enabled = false
+            if !prefs.locked_fields.contains(field.field_key) { prefs.locked_fields.push(field.field_key.clone()) }
+        }
+    }
+}
+
+pub fn toggle_field_lock(mut prefs: RefreshDefaults, field_key: str) {
+    if !prefs.fields.any({ f => f.field_key == field_key }) { return }
+    prefs.preset = .Custom
+    if prefs.locked_fields.contains(field_key) { prefs.locked_fields.retain { k => k != field_key } }
+    else { prefs.locked_fields.push(field_key.clone()) }
+}
+
 pub fn apply_preset_images_only(mut prefs: RefreshDefaults) {
+    prefs.preset = .Custom
     for field in mut prefs.fields { field.enabled = refresh_media(field.field_key) }
 }
 
 pub fn apply_preset_select_all(mut prefs: RefreshDefaults) {
+    prefs.preset = .Custom
     for field in mut prefs.fields { field.enabled = true }
 }
 
 pub fn apply_preset_select_none(mut prefs: RefreshDefaults) {
+    prefs.preset = .Custom
     for field in mut prefs.fields { field.enabled = false }
 }
 
 pub fn apply_source_to_all(mut prefs: RefreshDefaults, source_id: str) {
     for field in mut prefs.fields {
         if field.sources.contains(source_id) {
+            prefs.preset = .Custom
             let rest = std.mem.take(mut field.sources)
             rest.retain { id => id != source_id }
             field.sources = [source_id.clone()]
@@ -121,6 +160,7 @@ pub fn move_field_source(mut prefs: RefreshDefaults, field_key: str, source_idx:
     if delta < 0 && source_idx == 0 { return }
     let to = (source_idx.to_i64() + delta).to_u64()
     if to >= prefs.fields[i].sources.len() { return }
+    prefs.preset = .Custom
     let id = prefs.fields[i].sources[source_idx].clone()
     prefs.fields[i].sources[source_idx] = prefs.fields[i].sources[to].clone()
     prefs.fields[i].sources[to] = move id
@@ -129,7 +169,7 @@ pub fn move_field_source(mut prefs: RefreshDefaults, field_key: str, source_idx:
 /// RefreshKind is the request type accepted by both the planner and worker.
 /// Empty selection must never become Metadata { fields: [] } (all fields).
 pub fn build_refresh_request(prefs: RefreshDefaults, scope: RefreshScope) -> RefreshKind {
-    let priority = [f.clone() for f in prefs.fields if f.enabled]
+    let priority = [f.clone() for f in prefs.fields if f.enabled && !prefs.locked_fields.contains(f.field_key)]
     let keys: Vec<str> = []
     for f in mut priority {
         let key = f.field_key.clone()

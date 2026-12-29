@@ -1,0 +1,212 @@
+namespace playcaddy.app
+
+test "library event warm-up is only for first local scans and daily sync includes the exact day boundary" {
+    for id in ["steam-library", "epic-library", "gog-library", "ea-library", "xbox-library"] { assert local_store(id) }
+    assert !local_store("ubisoft-library") && !local_store("steam-metadata")
+    assert sync_due(.None, 100_000, true) && !sync_due(.Some(1), 100_000, true)
+    assert !sync_due(.Some(10), 86_409, false) && sync_due(.Some(10), 86_410, false)
+    assert sync_due(.Some(100), 99, false)
+}
+
+priv fn write_duplicate_hider_manifest() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/plugins/duplicate-hider/src")?
+    std.sys.write_text("/plugins/duplicate-hider/plugin.toml", """
+[plugin]
+id = "duplicate-hider"
+name = "Duplicate Hider"
+version = "1.0.0"
+protocol = 1
+runtime = "lua"
+entry = "src/main.lua"
+
+[permissions]
+capabilities = ["games.read", "duplicates.propose", "kv.own", "ui.contribute", "launch.request", "jobs.schedule"]
+network = []
+
+[activation]
+events = ["game.imported", "game.metadata_changed", "library.sync_completed"]
+actions = ["duplicates.recompute", "duplicates.show", "duplicates.play", "duplicates.split", "duplicates.same"]
+""")?
+    std.sys.write_text("/plugins/duplicate-hider/src/main.lua", "-- stub entry")?
+}
+
+priv fn write_steam_library_manifest() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/plugins/steam-library/src")?
+    std.sys.write_text("/plugins/steam-library/plugin.toml", """
+[plugin]
+id = "steam-library"
+name = "Steam"
+version = "1.0.0"
+protocol = 1
+runtime = "lua"
+entry = "src/main.lua"
+
+[permissions]
+capabilities = ["games.read", "games.propose"]
+network = []
+
+[activation]
+events = ["library.sync_requested"]
+actions = []
+""")?
+    std.sys.write_text("/plugins/steam-library/src/main.lua", "-- stub entry")?
+}
+
+priv fn saved_duplicate_fp(app: AppRuntime) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { AppError, playcaddy.db.DbError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    if playcaddy.db.get_plugin_kv(mut db, "duplicate-hider/app", DUPLICATE_FP_KEY)? is .Some(row) {
+        .Some(row.value_json.clone())
+    } else {
+        .None
+    }
+}
+
+@tag("db_native")
+test "duplicate auto-grouping runs after library sync, persists fingerprint only on success, retries failed/cancelled jobs, and hashes name+primary_source" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        write_duplicate_hider_manifest()?
+        write_steam_library_manifest()?
+
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        app.plugins_dir = "/plugins"
+
+        // Empty library (<2 games): never queues recompute.
+        assert !app.maybe_recompute_duplicates()?
+
+        // Populate 2 games with distinct names/sources (row counts stay 2 later when renamed/re-sourced).
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("INSERT INTO games(id,name,is_installed) VALUES (1,'Hades',1),(2,'Hades',0)")?
+            let _ = raw.exec("INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES (1,'steam-library','1145360','x'),(2,'epic-library','hades','x')")?
+        }
+
+        // First startup / daily_sync arms FIRST_SCAN, then after 15s queues steam-library sync FIRST,
+        // and MUST NOT queue duplicates.recompute while library.sync is still queued/running!
+        app.daily_sync()?
+        assert app.waiting == 0
+        std.sys.Clock.sleep(std.time.Duration { ns: 15_000_000_000 })
+        app.daily_sync()?
+        assert app.waiting == 1
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let queued = raw.query("SELECT kind FROM jobs WHERE status='Queued'")?
+            assert queued.rows.len() == 1
+            assert queued.rows[0].vals[0].as_str() == .Some("library.sync")
+        }
+        assert !app.maybe_recompute_duplicates()?
+        assert saved_duplicate_fp(app)?.is_none()
+
+        // Complete the library.sync job -> NOW duplicates.recompute is scheduled!
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE jobs SET status='Succeeded' WHERE kind='library.sync'")?
+        }
+        assert app.maybe_recompute_duplicates()?
+        // Fingerprint MUST NOT be persisted before the recompute job succeeds!
+        assert saved_duplicate_fp(app)?.is_none()
+
+        // Second call while already queued coalesces (zero duplicate jobs).
+        assert !app.maybe_recompute_duplicates()?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let queued = raw.query("SELECT kind, payload_json FROM jobs WHERE status='Queued'")?
+            assert queued.rows.len() == 1
+            assert queued.rows[0].vals[0].as_str() == .Some("action.invoke")
+            assert (queued.rows[0].vals[1].as_str() ?? "").contains("duplicates.recompute")
+        }
+
+        // If the job FAILS, fingerprint is NOT persisted and the next call automatically retries!
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE jobs SET status='Failed' WHERE status='Queued'")?
+        }
+        assert app.maybe_recompute_duplicates()?
+        assert saved_duplicate_fp(app)?.is_none()
+
+        // If the retry is CANCELLED, fingerprint is STILL NOT persisted and the next call retries again!
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE jobs SET status='Cancelled' WHERE status='Queued'")?
+        }
+        assert app.maybe_recompute_duplicates()?
+        assert saved_duplicate_fp(app)?.is_none()
+
+        // Mark job Succeeded -> next check persists the acknowledged fingerprint and does NOT re-queue!
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE jobs SET status='Succeeded' WHERE status='Queued'")?
+        }
+        assert !app.maybe_recompute_duplicates()?
+        let fp1 = saved_duplicate_fp(app)?
+        assert fp1.is_some()
+
+        // Renaming a game WITHOUT changing row counts MUST change the fingerprint and schedule recompute!
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE games SET name='Hades II' WHERE id=2")?
+        }
+        assert app.maybe_recompute_duplicates()?
+        // Saved fingerprint stays fp1 until the new job succeeds.
+        assert saved_duplicate_fp(app)? == fp1
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE jobs SET status='Succeeded' WHERE status='Queued'")?
+        }
+        assert !app.maybe_recompute_duplicates()?
+        let fp2 = saved_duplicate_fp(app)?
+        assert fp2.is_some() && fp2 != fp1
+
+        // Changing a game's primary_source WITHOUT changing row counts MUST also trigger recompute!
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE game_sources SET plugin_id='gog-library' WHERE game_id=2")?
+        }
+        assert app.maybe_recompute_duplicates()?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE jobs SET status='Succeeded' WHERE status='Queued'")?
+        }
+        assert !app.maybe_recompute_duplicates()?
+        let fp3 = saved_duplicate_fp(app)?
+        assert fp3.is_some() && fp3 != fp2
+
+        // Pressing sync_now queues library.sync and MUST NOT prematurely queue duplicates.recompute!
+        assert app.sync_now("steam-library")? == .Started
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("INSERT INTO games(id,name,is_installed) VALUES (3,'Celeste',1)")?
+            let queued = raw.query("SELECT kind FROM jobs WHERE status='Queued'")?
+            assert queued.rows.len() == 1 && queued.rows[0].vals[0].as_str() == .Some("library.sync")
+        }
+        assert !app.maybe_recompute_duplicates()?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE jobs SET status='Succeeded' WHERE kind='library.sync'")?
+        }
+
+        // Verify explicit disable via plugins.disabled_plugins OR library.auto_group_duplicates = false blocks auto-grouping.
+        app.save_settings([("plugins.disabled_plugins", "[\"duplicate-hider\"]")])?
+        assert !app.maybe_recompute_duplicates()?
+
+        app.save_settings([("plugins.disabled_plugins", "[]"), ("library.auto_group_duplicates", "false")])?
+        assert !app.maybe_recompute_duplicates()?
+
+        app.save_settings([("library.auto_group_duplicates", "true")])?
+        assert app.maybe_recompute_duplicates()?
+    }
+}

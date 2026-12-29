@@ -1,5 +1,6 @@
 // Window-thread effects only. No plugin can request focus or supply audio bytes.
 #include <windows.h>
+#include <shellapi.h>
 #include <mmsystem.h>
 #include <psapi.h>
 #include <stdint.h>
@@ -17,13 +18,14 @@ int32_t pc_gui_cue(const uint8_t *wav, size_t length)
     return PlaySoundA(buffer, NULL, SND_ASYNC | SND_MEMORY | SND_NODEFAULT);
 }
 
-// Explicit Resume only. GameHost tracks the active session, not a window
-// handle: yield our own window instead of activating an unverified process.
+// The GUI thread owns this HWND. Never minimize an unrelated active window
+// (or take focus back from a game that won the race to the foreground).
+static HWND gui_window;
 int32_t pc_gui_yield(void)
 {
-    HWND window = GetActiveWindow();
-    if (!window || window != GetForegroundWindow()) return 0;
-    return ShowWindowAsync(window, SW_MINIMIZE);
+    if (!gui_window || !IsWindow(gui_window)) { return 0; }
+    ShowWindow(gui_window, gui_window == GetForegroundWindow() ? SW_MINIMIZE : SW_SHOWMINNOACTIVE);
+    return IsIconic(gui_window);
 }
 
 // Windows counts the calls, so each change is made exactly once. Only our own windows are affected.
@@ -51,7 +53,8 @@ uint32_t pc_gui_route_f11(uint64_t host)
         0.0f, 0.0f, 56.0f, 36.0f,
         144.0f, 0.0f, 16384.0f, 36.0f,
     };
-    return blood_win_set_titlebar(blood_win_hwnd_for_host(host), 36.0f, no_f11, actions, 2);
+    gui_window = blood_win_hwnd_for_host(host);
+    return blood_win_set_titlebar(gui_window, 36.0f, no_f11, actions, 2);
 }
 
 #include "icons/icons.h"
@@ -81,6 +84,7 @@ int32_t pc_gui_window_icon(uint64_t host, uint32_t icon)
     static UINT failed_scale;
 
     if (icon == 0) {
+        gui_window = NULL;
         if (dressed && IsWindow(dressed)) {
             SendMessageW(dressed, WM_SETICON, ICON_SMALL, 0);
             SendMessageW(dressed, WM_SETICON, ICON_BIG, 0);
@@ -296,4 +300,246 @@ int32_t pc_gui_give_back(void)
 {
     HEAP_OPTIMIZE_RESOURCES_INFORMATION info = { HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0 };
     return HeapSetInformation(NULL, HeapOptimizeResources, &info, sizeof(info));
+}
+
+
+int32_t pc_gui_trim_memory(int32_t trim)
+{
+    int32_t ok = pc_gui_give_back();
+    if (trim && !SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0)) { return 0; }
+    return ok;
+}
+
+// Only a settings delta reaches this worker, never startup, capture or a preview.
+int32_t pc_gui_set_start_on_boot(int32_t enable)
+{
+    static const WCHAR key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    HKEY run;
+    if (!enable) {
+        LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE, &run);
+        if (status == ERROR_FILE_NOT_FOUND) { return 1; }
+        if (status != ERROR_SUCCESS) { return 0; }
+        status = RegDeleteValueW(run, L"PlayCaddy");
+        RegCloseKey(run);
+        return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND;
+    }
+    // Run commands have a 260-character limit, including quotes.
+    WCHAR path[261] = {L'"'};
+    DWORD n = GetModuleFileNameW(NULL, path + 1, 259);
+    if (!n || n >= 259) { return 0; }
+    path[n + 1] = L'"';
+    path[n + 2] = 0;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_SET_VALUE, NULL, &run, NULL) != ERROR_SUCCESS) { return 0; }
+    LSTATUS status = RegSetValueExW(run, L"PlayCaddy", 0, REG_SZ, (const BYTE *)path, (n + 3) * sizeof(WCHAR));
+    RegCloseKey(run);
+    return status == ERROR_SUCCESS;
+}
+
+// The menu has its own message loop. Even if it stays open the GUI thread
+// must keep replying to GameHost. No Blood pointers cross this boundary.
+#define PC_TRAY (WM_APP + 0x42)
+#define PC_STYLE (WM_APP + 0x43)
+#define PC_STOP (WM_APP + 0x44)
+enum { PC_OPEN = 1, PC_FULL, PC_EXIT, PC_FIRST_GAME = 10, PC_GAMES = 8 };
+typedef struct { int64_t id; WCHAR title[193]; } QuickGame;
+static struct {
+    HANDLE thread, started;
+    HWND host;
+    UINT taskbar, style;
+    NOTIFYICONDATAW icon;
+    BOOL menu;
+    volatile LONG ready;
+    volatile LONG64 command;
+    SRWLOCK lock;
+    QuickGame games[PC_GAMES];
+} tray;
+
+static void tray_icon(void)
+{
+    NOTIFYICONDATAW *icon = &tray.icon;
+    HICON next = pc_gui_icon(tray.style, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+    if (next) {
+        if (icon->hIcon) { DestroyIcon(icon->hIcon); }
+        icon->hIcon = next;
+    }
+    BOOL ok = icon->hIcon && Shell_NotifyIconW(NIM_MODIFY, icon);
+    if (!ok && icon->hIcon && Shell_NotifyIconW(NIM_ADD, icon)) {
+        icon->uVersion = NOTIFYICON_VERSION_4;
+        ok = Shell_NotifyIconW(NIM_SETVERSION, icon);
+        if (!ok) { Shell_NotifyIconW(NIM_DELETE, icon); }
+    }
+    InterlockedExchange(&tray.ready, ok);
+    if (ok) { KillTimer(tray.host, 1); }
+    else { SetTimer(tray.host, 1, 2000, NULL); }
+}
+
+// Positive commands carry the actual game id, not a mutable menu ordinal.
+static void tray_command(LONG64 value)
+{
+    if (value == -PC_EXIT) { InterlockedExchange64(&tray.command, value); }
+    else { InterlockedCompareExchange64(&tray.command, value, 0); }
+}
+
+static void tray_menu(HWND hwnd)
+{
+    if (tray.menu) { return; }
+    QuickGame games[PC_GAMES];
+    AcquireSRWLockShared(&tray.lock);
+    memcpy(games, tray.games, sizeof(games));
+    ReleaseSRWLockShared(&tray.lock);
+    HMENU menu = CreatePopupMenu(), quick = CreatePopupMenu();
+    if (!menu || !quick) {
+        if (menu) { DestroyMenu(menu); }
+        if (quick) { DestroyMenu(quick); }
+        return;
+    }
+    for (UINT i = 0; i < PC_GAMES && games[i].id; ++i) {
+        AppendMenuW(quick, MF_STRING, PC_FIRST_GAME + i, games[i].title);
+    }
+    AppendMenuW(menu, MF_STRING, PC_OPEN, L"Abrir PlayCaddy");
+    AppendMenuW(menu, MF_STRING, PC_FULL, L"Pantalla completa");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    if (!AppendMenuW(menu, MF_POPUP | (games[0].id ? 0 : MF_GRAYED), (UINT_PTR)quick, L"Inicio r\u00e1pido")) {
+        DestroyMenu(quick);
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, PC_EXIT, L"Salir");
+    POINT p = {0};
+    GetCursorPos(&p);
+    tray.menu = TRUE;
+    SetForegroundWindow(hwnd);
+    UINT pick = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, hwnd, NULL);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    tray.menu = FALSE;
+    DestroyMenu(menu);
+    if (pick >= PC_FIRST_GAME && pick < PC_FIRST_GAME + PC_GAMES) { tray_command(games[pick - PC_FIRST_GAME].id); }
+    else if (pick) { tray_command(-(LONG64)pick); }
+}
+
+static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == PC_TRAY) {
+        switch (LOWORD(lp)) {
+        case NIN_SELECT: case NIN_KEYSELECT: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+            tray_command(-PC_OPEN);
+            break;
+        case WM_CONTEXTMENU: tray_menu(hwnd); break;
+        }
+        return 0;
+    }
+    if ((tray.taskbar && msg == tray.taskbar) || msg == WM_TIMER || msg == PC_STYLE) {
+        if (msg == PC_STYLE && wp && wp <= sizeof brand_icons / sizeof brand_icons[0]) { tray.style = (UINT)wp; }
+        if (tray.host) { tray_icon(); }
+        return 0;
+    }
+    if (msg == WM_ENDSESSION && wp) { tray_command(-PC_EXIT); }
+    if (msg == WM_CLOSE) { return 0; }
+    if (msg == PC_STOP) {
+        if (tray.menu) { EndMenu(); }
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static DWORD WINAPI tray_thread(void *unused)
+{
+    (void)unused;
+    WNDCLASSW cls = {0};
+    cls.lpfnWndProc = tray_proc;
+    cls.hInstance = GetModuleHandleW(NULL);
+    cls.lpszClassName = L"PlayCaddy.Tray";
+    if (RegisterClassW(&cls)) {
+        // A hidden top-level window receives TaskbarCreated and WM_ENDSESSION;
+        // HWND_MESSAGE is excluded from both broadcasts.
+        tray.taskbar = RegisterWindowMessageW(L"TaskbarCreated");
+        tray.host = CreateWindowExW(WS_EX_TOOLWINDOW, cls.lpszClassName, L"PlayCaddy", WS_POPUP,
+                                    0, 0, 0, 0, NULL, NULL, cls.hInstance, NULL);
+    }
+    if (tray.host) {
+        tray.icon.cbSize = sizeof(tray.icon);
+        tray.icon.hWnd = tray.host;
+        tray.icon.uID = 1;
+        tray.icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        tray.icon.uCallbackMessage = PC_TRAY;
+        memcpy(tray.icon.szTip, L"PlayCaddy", sizeof(L"PlayCaddy"));
+        tray_icon();
+    }
+    SetEvent(tray.started);
+    if (tray.host) {
+        MSG msg;
+        while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        InterlockedExchange(&tray.ready, 0);
+        Shell_NotifyIconW(NIM_DELETE, &tray.icon);
+        if (tray.icon.hIcon) { DestroyIcon(tray.icon.hIcon); }
+        DestroyWindow(tray.host);
+    }
+    UnregisterClassW(cls.lpszClassName, cls.hInstance);
+    return 0;
+}
+
+void pc_gui_tray_start(uint32_t style)
+{
+    if (!style || style > sizeof brand_icons / sizeof brand_icons[0]) { return; }
+    tray.style = style;
+    tray.started = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!tray.started) { return; }
+    tray.thread = CreateThread(NULL, 0, tray_thread, NULL, 0, NULL);
+    if (tray.thread) { WaitForSingleObject(tray.started, INFINITE); }
+    CloseHandle(tray.started);
+}
+
+void pc_gui_tray_stop(void)
+{
+    if (tray.thread) {
+        if (tray.host) { PostMessageW(tray.host, PC_STOP, 0, 0); }
+        WaitForSingleObject(tray.thread, INFINITE);
+        CloseHandle(tray.thread);
+    }
+    memset(&tray, 0, sizeof(tray));
+}
+
+void pc_gui_tray_style(uint32_t style)
+{
+    if (tray.host) { PostMessageW(tray.host, PC_STYLE, style, 0); }
+}
+
+void pc_gui_tray_game(uint32_t slot, int64_t id, const uint8_t *title, size_t len)
+{
+    if (slot >= PC_GAMES || len > 192) { return; }
+    QuickGame game = {0};
+    if (id > 0 && len && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)title, (int)len, game.title, 192)) {
+        game.id = id;
+    }
+    AcquireSRWLockExclusive(&tray.lock);
+    tray.games[slot] = game;
+    ReleaseSRWLockExclusive(&tray.lock);
+}
+
+int64_t pc_gui_tray_poll(void) { return InterlockedExchange64(&tray.command, 0); }
+int32_t pc_gui_tray_ready(void) { return InterlockedCompareExchange(&tray.ready, 0, 0); }
+int32_t pc_gui_minimized(uint64_t host) { return IsIconic(blood_win_hwnd_for_host(host)); }
+
+// No inference from a game's title or PID. Unknown foreground owners veto a
+// passive restore; an explicit click or navigation request is a separate path.
+int32_t pc_gui_restore_safe(void)
+{
+    HWND front = GetForegroundWindow();
+    if (!front) { return 0; }
+    if (front == GetDesktopWindow() || front == GetShellWindow() || front == tray.host) { return 1; }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(front, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+void pc_gui_restore(uint64_t host, int32_t passive)
+{
+    HWND hwnd = blood_win_hwnd_for_host(host);
+    if (!hwnd) { return; }
+    if (passive) { ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+    else if (IsIconic(hwnd)) { ShowWindow(hwnd, SW_RESTORE); }
+    if (!passive) { SetForegroundWindow(hwnd); }
 }

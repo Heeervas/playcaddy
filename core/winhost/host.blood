@@ -23,6 +23,8 @@ pub shareable extern service Bridge {
     fn scheme_command(@ptr scheme: [u8], mut output: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_scheme_command";
     fn desktop(mut output: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_desktop";
     fn programs(mut output: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_programs";
+    fn process_io(pid: u32, started_100ns: u64, @ptr expected_path: [u8], include_children: u32, @ptr mut out: [u64]) -> i32 = "pc_host_process_io";
+    fn stop_process(pid: u32, started_100ns: u64, @ptr expected_path: [u8], force: u32, @ptr mut out: [u64]) -> i32 = "pc_host_stop_process";
     fn package(@ptr family: [u8], mut output: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_package";
     fn registry(for_all: u32, inside: u32, @ptr key: [u8], @ptr value: [u8], mut output: [u8], @ptr mut out: [u64]) -> i32 = "pc_host_registry";
     fn video_start(allow_hardware: u32, @ptr mut out: [u64]) -> i32 = "pc_host_video_start";
@@ -55,16 +57,90 @@ priv const COMMAND_ROOM: u64 = 131_072
 /// Some hundred programs at about a hundred bytes each; the C side refuses more than fits.
 priv const PROGRAMS_ROOM: u64 = 1_048_576
 
-/// One line for each: when it started, in tenths of a microsecond since 1601, a tab, and its path.
-priv fn read_programs(text: str) -> Vec<playcaddy.winshim.ProgramInfo> {
-    let out: Vec<playcaddy.winshim.ProgramInfo> = []
+/// Detailed running process record parsed from `pc_host_programs`.
+@derive(Eq)
+pub struct HostProgram {
+    pub path: str,
+    pub started_ns: i64,
+    pub pid: u32 = 0,
+    pub parent_pid: u32 = 0,
+}
+
+/// Cumulative process I/O transfer counters (`GetProcessIoCounters`).
+@derive(Copy, Eq)
+pub struct HostIoCounters {
+    pub read_bytes: u64 = 0,
+    pub write_bytes: u64 = 0,
+    pub other_bytes: u64 = 0,
+    pub children_sampled: u64 = 0,
+}
+
+/// Converts Unix nanoseconds since 1970 to Win32 FILETIME 100 ns ticks since 1601.
+pub fn ns_to_filetime_100ns(started_ns: i64) -> u64 {
+    if started_ns <= 0 { return 0 }
+    (started_ns / 100).to_u64() + 116_444_736_000_000_000u64
+}
+
+/// Parses `pc_host_programs` lines in either `<ticks>\t<path>` or `<ticks>\t<pid>\t<ppid>\t<path>` format.
+pub fn read_program_details(text: str) -> Vec<HostProgram> {
+    let out: Vec<HostProgram> = []
     for line in text.lines() {
         let .Ok(tab) = (try line.find("\t")) else { continue }
         let parsed: Option<i64> = try std.num.parse_i64(line[..tab])
         let .Some(ticks) = parsed else { continue }
-        out.push(playcaddy.winshim.ProgramInfo { path: line[tab + 1..].clone(), started_ns: std.num.max(ticks - 116_444_736_000_000_000, 0) * 100 })
+        let started_ns = std.num.max(ticks - 116_444_736_000_000_000, 0) * 100
+        let rest = line[tab + 1..].clone()
+        let pid: u32 = 0
+        let parent_pid: u32 = 0
+        if (try rest.find("\t")).ok() is .Some(t2) {
+            let after_pid = rest[t2 + 1..].clone()
+            if (try after_pid.find("\t")).ok() is .Some(t3) {
+                let p1: Option<u64> = try std.num.parse_u64(rest[..t2])
+                let p2: Option<u64> = try std.num.parse_u64(after_pid[..t3])
+                if p1 is .Some(v1) && p2 is .Some(v2) && v1 <= std.u32.MAX.to_u64() && v2 <= std.u32.MAX.to_u64() {
+                    pid = v1.to_u32()
+                    parent_pid = v2.to_u32()
+                    rest = after_pid[t3 + 1..].clone()
+                }
+            }
+        }
+        out.push(HostProgram { path: rest, started_ns, pid, parent_pid })
     }
     out
+}
+
+/// One line for each: when it started, in tenths of a microsecond since 1601, optional pid/ppid, and its path.
+priv fn read_programs(text: str) -> Vec<playcaddy.winshim.ProgramInfo> {
+    [playcaddy.winshim.ProgramInfo { path: p.path.clone(), started_ns: p.started_ns } for p in read_program_details(text)]
+}
+
+/// Reads detailed running processes (including PID and parent PID) through `Bridge.programs`.
+pub fn query_running_program_details() -> Vec<HostProgram> needs { Bridge } fails { playcaddy.winshim.HostError } {
+    let output = Vec.filled<u8>(PROGRAMS_ROOM, 0u8)
+    let out: Vec<u64> = [0, 0]
+    let code = Bridge.programs(mut output, mut out)
+    checked(code, out[1])?
+    read_program_details(std.text.from_utf8_lossy(output[..out[0]]))
+}
+
+/// Samples cumulative I/O transfer counters for `pid` (optionally including its direct child tree).
+pub fn query_process_io(pid: u32, started_ns: i64, expected_path: str, include_children: bool) -> HostIoCounters
+    needs { Bridge } fails { playcaddy.winshim.HostError } {
+    let path = terminated(expected_path)
+    let out: Vec<u64> = [0, 0, 0, 0, 0]
+    let code = Bridge.process_io(pid, ns_to_filetime_100ns(started_ns), path, if include_children { 1u32 } else { 0u32 }, mut out)
+    checked(code, out[4])?
+    HostIoCounters { read_bytes: out[0], write_bytes: out[1], other_bytes: out[2], children_sampled: out[3] }
+}
+
+/// Requests graceful `WM_CLOSE` (or forced stop when `force` is true) on a verified `(pid, started_ns, expected_path)`.
+pub fn stop_verified_process(pid: u32, started_ns: i64, expected_path: str, force: bool) -> bool
+    needs { Bridge } fails { playcaddy.winshim.HostError } {
+    let path = terminated(expected_path)
+    let out: Vec<u64> = [0, 0]
+    let code = Bridge.stop_process(pid, ns_to_filetime_100ns(started_ns), path, if force { 1u32 } else { 0u32 }, mut out)
+    checked(code, out[1])?
+    out[0] != 0
 }
 
 /// What Windows adds to a secret when it seals it is a few hundred bytes.

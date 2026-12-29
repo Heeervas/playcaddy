@@ -1,0 +1,92 @@
+namespace playcaddy.app
+
+@tag("db_native")
+test "exclusions: remove without exclusion allows re-import, while remove with exclusion blocks it until allow_reimport" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        let steam = playcaddy.db.PluginWriter { plugin: "steam-library" }
+        let gog = playcaddy.db.PluginWriter { plugin: "gog-library" }
+
+        // Import two store games via propose_games.
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let ids1 = playcaddy.db.propose_games(mut db, steam, r#"{"store_game_id":"620","name":"Portal 2"}"#)?
+            let ids2 = playcaddy.db.propose_games(mut db, gog, r#"{"store_game_id":"1456460669","name":"BG3"}"#)?
+            assert ids1.len() == 1 && ids2.len() == 1
+        }
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        assert app.games.len() == 2
+        let p2_id = app.games[app.games.find_index({ g => g.name == "Portal 2" }) ?? 0].id
+        let bg3_id = app.games[app.games.find_index({ g => g.name == "BG3" }) ?? 0].id
+
+        // Remove Portal 2 WITHOUT exclude_future: deleted cleanly, NO exclusion added, re-importable!
+        app.remove_game_with_exclusion(p2_id, false)?
+        assert app.games.len() == 1
+        assert list_exclusions(app)?.is_empty()
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert !playcaddy.db.is_excluded(mut db, "steam-library", "620")?
+            let reimported = playcaddy.db.propose_games(mut db, steam, r#"{"store_game_id":"620","name":"Portal 2"}"#)?
+            assert reimported.len() == 1
+        }
+
+        // Remove BG3 WITH exclude_future = true: deleted AND added to import_exclusions!
+        app.remove_game_with_exclusion(bg3_id, true)?
+        let ex = list_exclusions(app)?
+        assert ex.len() == 1 && ex[0].plugin_id == "gog-library" && ex[0].store_game_id == "1456460669" && ex[0].game_name == "BG3"
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.is_excluded(mut db, "gog-library", "1456460669")?
+            assert playcaddy.db.propose_games(mut db, gog, r#"{"store_game_id":"1456460669","name":"BG3"}"#)?.is_empty()
+        }
+
+        // allow_reimport clears import_exclusions + legacy library/removed/* + playnite/importexclusions/items/*
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            playcaddy.db.set_setting(mut db, "library/removed/gog-library/1456460669", "true")?
+            playcaddy.db.set_setting(mut db, "playnite/importexclusions/items/legacy-bg3", r#"{"LibraryId":"aebe8b7c-6dc3-4a66-af31-e7375c6b5e9e","GameId":"1456460669","GameName":"BG3"}"#)?
+        }
+        allow_reimport(app, "gog-library", "1456460669")?
+        assert list_exclusions(app)?.is_empty()
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert !playcaddy.db.is_excluded(mut db, "gog-library", "1456460669")?
+            assert playcaddy.db.get_setting(mut db, "library/removed/gog-library/1456460669")?.is_none()
+            assert playcaddy.db.get_setting(mut db, "playnite/importexclusions/items/legacy-bg3")?.is_none()
+            let back = playcaddy.db.propose_games(mut db, gog, r#"{"store_game_id":"1456460669","name":"BG3"}"#)?
+            assert back.len() == 1
+        }
+    }
+}
+
+@tag("db_native")
+test "exclusions: exclude_game_sources records every store source and read-only profiles refuse mutations" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let gid = playcaddy.db.propose_games(mut db, playcaddy.db.PluginWriter { plugin: "epic-library" }, r#"{"store_game_id":"cat-1","app_name":"HadesEpic","name":"Hades"}"#)?
+            assert gid.len() == 1
+        }
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        let gid = app.games[0].id
+        assert exclude_game_sources(app, gid)? == 2
+        let ex = list_exclusions(app)?
+        assert ex.len() == 2
+
+        // Read-only session rejects exclusion mutations cleanly.
+        let ro = AppRuntime.open("/profile", Startup { capture: .Some("shots") }, "locales")?
+        assert (try exclude_game_sources(ro, gid)).err() == .Some(.InvalidAction)
+        assert (try allow_reimport(ro, "epic-library", "cat-1")).err() == .Some(.InvalidAction)
+        assert (try ro.remove_game_with_exclusion(gid, false)).err() == .Some(.InvalidAction)
+        assert list_exclusions(ro)?.len() == 2
+    }
+}

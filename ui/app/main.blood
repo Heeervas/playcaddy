@@ -15,7 +15,7 @@ priv fn take_mem_trace(mut args: Vec<str>) -> bool {
 priv layer Native(trace: bool, work: view std.sync.Channel<Work>, updates: view std.sync.Channel<Update>,
     art_work: view std.sync.Channel<ArtJob>, art_done: view std.sync.Channel<ArtResult>,
     bridge: view Shared<Mutex<Bridge>>, videos: view std.sync.Channel<VideoJob>, screen: view Shared<Mutex<VideoDesk>>): playcaddy.app.Frontend needs {
-    ui.WindowHost, Feedback, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost,
+    ui.WindowHost, Feedback, Tray, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost,
 } {
     fn run(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup) -> u8 {
         desktop(mut app, request, trace, work, updates, art_work, art_done, bridge, videos, screen)
@@ -65,13 +65,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
             let first = fork { provide { playcaddy.winhost.Bridge } { serve_web_here(web, desk) } }
             let second = fork { provide { playcaddy.winhost.Bridge } { serve_web_here(web, desk) } }
             let third = fork { provide { playcaddy.winhost.Bridge } { serve_video_here(videos, screen) } }
-            let art_one = fork { serve_art(art_work, art_done) }
-            let art_two = fork { serve_art(art_work, art_done) }
+            let art_one = fork { provide { RunKey } { io_worker(art_work, art_done) } }
+            let art_two = fork { provide { RunKey } { io_worker(art_work, art_done) } }
             // Programs are asked for on this thread only when the window has closed and a game goes on.
             let result = provide { playcaddy.winhost.Bridge } {
                 provide { playcaddy.winhost.Windows } {
                     provide { WindowsPackages } {
-                        provide { ui.WindowHost, Feedback, MemoryProbe, playcaddy.app.GameHost.Live, WindowsPrograms, playcaddy.app.GameHost.WithSteam, Native(trace, work, updates, art_work, art_done, bridge, videos, screen) } {
+                        provide { ui.WindowHost, Feedback, Tray, MemoryProbe, playcaddy.app.GameHost.Live, WindowsPrograms, playcaddy.app.GameHost.WithSteam, Native(trace, work, updates, art_work, art_done, bridge, videos, screen) } {
                             if std.os.target() is .Windows {
                                 provide { WindowsKeys(store_clients) } {
                                     if trace { provide { GuiArgs(args) } { playcaddy.app.run_with_keys() } }
@@ -111,7 +111,7 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
     work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>,
     art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>, bridge: Shared<Mutex<Bridge>>,
     videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) -> u8
-    needs { ui.WindowHost, Feedback, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
+    needs { ui.WindowHost, Feedback, Tray, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
     let vp = playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 }
     let measured = request.capture.is_some()
     if measured { memory_at("library read", 0) }
@@ -129,7 +129,7 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
         std.sys.Stdio.eprintln("PlayCaddy: unable to open GPU window.")
         return 2
     }
-    defer sh.close()
+    defer { if sh.is_open() { sh.close() } }
     if request.bench == 0 { let _ = sh.set_min_size(760.0, 560.0) }
     if std.os.target() is .Windows && request.bench == 0 && request.capture.is_none() && Feedback.route_f11(sh.core.host_handle()) == 0 {
         if !app.read_only { playcaddy.app.diag(app.root, "startup", "shortcut_failed", true) }
@@ -156,16 +156,17 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
             app.trailers = std.mem.take(mut live.state.game_microtrailers)
             app.full_trailers = std.mem.take(mut live.state.game_full_trailers)
             app.logos = std.mem.take(mut live.state.game_logos)
-            release_art(mut sh, mut live.state)
+            if sh.is_open() { release_art(mut sh, mut live.state, mut live.art) }
         }
         return interactive(mut app, mut sh, mut live, request.capture, trace, work, updates, art_work, art_done, bridge, videos, screen)
     }
+    let art = ArtState {}
     defer {
         app.backdrops = std.mem.take(mut state.game_backdrops)
         app.trailers = std.mem.take(mut state.game_microtrailers)
         app.full_trailers = std.mem.take(mut state.game_full_trailers)
         app.logos = std.mem.take(mut state.game_logos)
-        release_art(mut sh, mut state)
+        release_art(mut sh, mut state, mut art)
     }
     let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(2048, vp.width, vp.height)
     let text = ui.OutlineText { advance: 8.5 }
@@ -178,7 +179,6 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
     let warmup = warm_covers + WARMUP
     let frames: u64 = 0
     let previous = std.perf.now_ns()
-    let art = ArtState {}
     if app.theme.meta.mode == .Fullscreen && !request.headless { sh.core.toggle_fullscreen() }
     scene.input_with(mut state, .Tick { now_ns: previous }, playcaddy.renderer.draw_scene, playcaddy.renderer.handle_msg)
     loop {
@@ -242,7 +242,7 @@ priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut li
     work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>,
     art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>, bridge: Shared<Mutex<Bridge>>,
     videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) -> u8
-    needs { ui.WindowHost, Feedback, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
+    needs { ui.WindowHost, Feedback, Tray, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
     let now = std.perf.now_ns() / 1_000_000
     // Without them his unsaved changes and his settings would be taken for none, and written over.
     let settings = try app.settings()
@@ -266,24 +266,30 @@ priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut li
     owned.games = move rows
     let _ = work.send(.Begin(Box.new(move owned)))
     let status: u8 = 0
+    let life = Lifecycle { style: live.state.chrome.brand.index().to_u32() + 1u32,
+        boot: BootWrite { saved: live.settings.saved().start_on_boot } }
     if shots is .Some(dir) {
         if !capture(mut live, mut sh, dir, work, updates, art_work, art_done, bridge, videos, screen) { status = 1 }
-    } else if trace {
-        traced_window(mut live, mut sh, work, updates, art_work, art_done, bridge, videos, screen)
-    } else { run_window(mut live, mut sh, work, updates, art_work, art_done, bridge, videos, screen) }
+    } else {
+        life.action = game_action(.None, live.state.playing_game_id, live.settings.saved())
+        run_window(mut live, mut sh, mut life, trace, work, updates, art_work, art_done, bridge, videos, screen)
+    }
     for update in std.mem.take(mut live.deferred) {
         if update is .Drawer(.Kept(ok)) { draft_kept(mut live, ok) }
+        if update is .Drawer(.SettingsDone(ok)) { settings_written(mut live, mut life.boot, ok) }
     }
     // Finish accepted actions without stranding a blocked producer.
     let sent = false
     loop {
         // Nothing he did is left behind because the line was full.
-        if !live.offscreen { flush_commands(mut live, work) }
+        discard_pixels(mut live, mut life.boot, art_done)
+        if !live.offscreen { flush_commands(mut live, work, mut life.boot, art_work) }
         // The last word on his unsaved changes is waited for: it may have to be said again.
-        if !sent && (live.offscreen || live.pending.is_empty() && live.drawer.keeping == 0) { sent = work.try_send(.Finish).is_ok() }
+        if !sent && (live.offscreen || live.pending.is_empty() && live.drawer.keeping == 0 && !life.boot.saving && life.boot.phase == .Idle) { sent = work.try_send(.Finish).is_ok() }
         answer_process(bridge)
         match updates.recv_timeout(1_000_000) {
             .Ok(.Drawer(.Kept(ok))) => draft_kept(mut live, ok),
+            .Ok(.Drawer(.SettingsDone(ok))) => settings_written(mut live, mut life.boot, ok),
             .Ok(.Finished(session)) => {
                 // The next window can request the same key from another library.
                 for _ in 0..flight_count(live.art) {
@@ -309,6 +315,11 @@ priv fn first_screen(mut live: Live, settings: Vec<(str, str)>, mode: playcaddy.
 
 priv fn answer_process(bridge: Shared<Mutex<Bridge>>) needs { playcaddy.app.GameHost } {
     let request = bridge.with_mutex { slot => std.mem.take(mut slot.request) }
+    if request is .Some(.Stop(force)) {
+        let outcome = playcaddy.app.GameHost.stop_active(force)
+        bridge.with_mutex { slot => slot.stop_reply = .Some(move outcome) }
+        return
+    }
     let result = match request {
         .Some(.Start(plan)) => try {
             playcaddy.app.GameHost.start(plan)?
@@ -322,4 +333,66 @@ priv fn answer_process(bridge: Shared<Mutex<Bridge>>) needs { playcaddy.app.Game
         _ => return,
     }
     bridge.with_mutex { slot => slot.reply = .Some(result) }
+}
+
+priv fn run_window(mut live: Live, mut sh: ui.Window, mut life: Lifecycle, trace: bool,
+    work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>,
+    bridge: Shared<Mutex<Bridge>>, videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>)
+    needs { Tray, ui.WindowHost, Feedback, MemoryProbe, std.sys.Stdio, std.sys.Clock, playcaddy.app.GameHost } {
+    if std.os.target() is .Windows {
+        Tray.start(life.style)
+        life.ready = Tray.ready() != 0
+    }
+    defer { if std.os.target() is .Windows { Tray.stop() } }
+    let restored = false
+    while !live.quit {
+        visible_window(mut live, mut sh, mut life, trace, restored, work, updates, art_work, art_done, bridge, videos, screen)
+        if live.quit { break }
+        keep_now(mut live)
+        flush_commands(mut live, work, mut life.boot, art_work)
+        live.focused = false
+        live.full.set_window_focused(false, std.perf.now_ns() / MILLISECOND)
+        live.state.grip = .None
+        live.pressed_over = .None
+        live.last_click = .None
+        live.pointer = .None
+        live.pointer_rest = .None
+        live.resume = false
+        sh.set_visible(false)
+        release_art(mut sh, mut live.state, mut live.art)
+        if trace { trace_live(live, "after_art_release") }
+        sh.close()
+        if sh.is_open() {
+            sh.set_visible(true)
+            live.state.frame.mark_dirty()
+            continue
+        }
+        sh = ui.Window.headless(.Dark)
+        if trace { trace_live(live, "after_window_close") }
+        let _ = Tray.trim_memory(1)
+        if trace { trace_live(live, "tray_idle") }
+        let since = std.perf.now_ns()
+        let sampled = false
+        while !live.quit {
+            let now = std.perf.now_ns()
+            answer_process(bridge)
+            take_updates(mut live, updates, mut sh, now / MILLISECOND, mut life)
+            discard_pixels(mut live, mut life.boot, art_done)
+            tray_commands(mut live, mut life)
+            keep_drafts(mut live, now / MILLISECOND)
+            flush_commands(mut live, work, mut life.boot, art_work)
+            if live.quit { break }
+            let action = std.mem.replace(mut life.action, .Stay)
+            if (action == .Open || action == .Restore) && reopen(mut live, mut sh, action == .Restore) {
+                restored = true
+                life.yielded = false
+                break
+            }
+            if trace && !sampled && now - since >= 60_000 * MILLISECOND {
+                trace_live(live, "tray_60s")
+                sampled = true
+            }
+            if live.deferred.is_empty() { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }
+        }
+    }
 }
