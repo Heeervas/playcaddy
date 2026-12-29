@@ -12,6 +12,7 @@
 #include <psapi.h>
 #include <shlobj.h>
 #include <stdlib.h>
+#include <tlhelp32.h>
 #include <wchar.h>
 
 #define MAX_ARGUMENTS 256
@@ -324,10 +325,47 @@ int32_t pc_host_desktop(uint8_t *output, size_t capacity, uint64_t *out)
 
 #define MAX_PROGRAMS 8192
 #define PROGRAM_PATH_CAPACITY 32768
-#define PROGRAM_TIME_CAPACITY 24
+#define PROGRAM_TIME_CAPACITY 64
+
+typedef struct program_parent {
+    DWORD pid;
+    DWORD ppid;
+} program_parent;
+
+static DWORD find_parent_pid(const program_parent *parents, size_t count, DWORD pid)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (parents[i].pid == pid) {
+            return parents[i].ppid;
+        }
+    }
+    return 0;
+}
+
+static size_t collect_parent_pids(program_parent *parents, size_t capacity)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    PROCESSENTRY32W entry;
+    entry.dwSize = sizeof(entry);
+    size_t count = 0;
+    if (Process32FirstW(snap, &entry)) {
+        do {
+            if (count < capacity) {
+                parents[count].pid = entry.th32ProcessID;
+                parents[count].ppid = entry.th32ParentProcessID;
+                count++;
+            }
+        } while (Process32NextW(snap, &entry));
+    }
+    CloseHandle(snap);
+    return count;
+}
 
 /* The line of one program at `output`, which has room for it. 0 when Windows does not tell. */
-static size_t write_program(DWORD id, wchar_t *path, uint8_t *output)
+static size_t write_program(DWORD id, DWORD ppid, wchar_t *path, uint8_t *output)
 {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
     if (process == NULL) {
@@ -345,7 +383,8 @@ static size_t write_program(DWORD id, wchar_t *path, uint8_t *output)
     ticks.LowPart = started.dwLowDateTime;
     ticks.HighPart = started.dwHighDateTime;
     char *line = (char *)output;
-    if (FAILED(StringCchPrintfA(line, PROGRAM_TIME_CAPACITY, "%I64u\t", ticks.QuadPart))) {
+    if (FAILED(StringCchPrintfA(line, PROGRAM_TIME_CAPACITY, "%I64u\t%lu\t%lu\t",
+                                ticks.QuadPart, (unsigned long)id, (unsigned long)ppid))) {
         return 0;
     }
     size_t used = strlen(line);
@@ -360,8 +399,9 @@ static size_t write_program(DWORD id, wchar_t *path, uint8_t *output)
 }
 
 /*
- * One line for each program that runs: when it started (100 ns since 1601), a tab, its path. Asks
- * with the least access there is, and leaves out the ones that refuse. out: bytes written, error.
+ * One line for each program that runs: when it started (100 ns since 1601), pid, parent pid, and
+ * its path, separated by tabs. Asks with the least access there is, and leaves out those that refuse.
+ * out: bytes written, error.
  */
 int32_t pc_host_programs(uint8_t *output, size_t capacity, uint64_t *out)
 {
@@ -369,27 +409,270 @@ int32_t pc_host_programs(uint8_t *output, size_t capacity, uint64_t *out)
     const size_t longest = PROGRAM_TIME_CAPACITY + PROGRAM_PATH_CAPACITY * 3 + 1;
     DWORD *ids = malloc(MAX_PROGRAMS * sizeof(*ids));
     wchar_t *path = malloc(PROGRAM_PATH_CAPACITY * sizeof(*path));
+    program_parent *parents = malloc(MAX_PROGRAMS * sizeof(*parents));
     pc_status status = PC_OK;
     uint32_t os_error = 0;
     DWORD size = 0;
     size_t used = 0;
-    if (ids == NULL || path == NULL) {
+    size_t parent_count = 0;
+    if (ids == NULL || path == NULL || parents == NULL) {
         status = PC_ERR_OUT_OF_MEMORY;
     } else if (!EnumProcesses(ids, MAX_PROGRAMS * sizeof(*ids), &size)) {
         status = fail_with(&os_error, GetLastError());
+    } else {
+        parent_count = collect_parent_pids(parents, MAX_PROGRAMS);
     }
     for (DWORD i = 0; status == PC_OK && i < size / sizeof(*ids); i++) {
         if (capacity - used < longest) {
             status = PC_ERR_TOO_LARGE;
         } else {
-            used += write_program(ids[i], path, output + used);
+            DWORD ppid = find_parent_pid(parents, parent_count, ids[i]);
+            used += write_program(ids[i], ppid, path, output + used);
         }
     }
+    free(parents);
     free(ids);
     free(path);
     out[0] = used;
     out[1] = os_error;
     return status;
+}
+
+static void normalize_wide_path(wchar_t *path)
+{
+    for (wchar_t *p = path; *p != L'\0'; p++) {
+        if (*p == L'/') {
+            *p = L'\\';
+        }
+    }
+    if (_wcsnicmp(path, L"\\\\?\\UNC\\", 8) == 0) {
+        size_t rest = wcslen(path + 8);
+        path[0] = L'\\';
+        path[1] = L'\\';
+        memmove(path + 2, path + 8, (rest + 1) * sizeof(wchar_t));
+    } else if (wcsncmp(path, L"\\\\?\\", 4) == 0) {
+        size_t rest = wcslen(path + 4);
+        memmove(path, path + 4, (rest + 1) * sizeof(wchar_t));
+    }
+    size_t len = wcslen(path);
+    while (len > 0 && path[len - 1] == L'\\') {
+        path[--len] = L'\0';
+    }
+}
+
+static bool verify_process_identity(HANDLE process, uint64_t expected_started_100ns,
+                                    const char *expected_path)
+{
+    FILETIME started, ended, kernel, user;
+    if (!GetProcessTimes(process, &started, &ended, &kernel, &user)) {
+        return false;
+    }
+    if (expected_started_100ns != 0) {
+        ULARGE_INTEGER ticks;
+        ticks.LowPart = started.dwLowDateTime;
+        ticks.HighPart = started.dwHighDateTime;
+        if (ticks.QuadPart != expected_started_100ns) {
+            return false;
+        }
+    }
+    if (expected_path != NULL && expected_path[0] != '\0') {
+        wchar_t *actual = malloc(PROGRAM_PATH_CAPACITY * sizeof(*actual));
+        wchar_t *wanted = NULL;
+        bool matched = false;
+        if (actual != NULL) {
+            DWORD length = PROGRAM_PATH_CAPACITY;
+            if (QueryFullProcessImageNameW(process, 0, actual, &length) && length > 0 &&
+                pc_internal_utf8_to_wide(expected_path, &wanted) == PC_OK) {
+                normalize_wide_path(actual);
+                normalize_wide_path(wanted);
+                matched = _wcsicmp(actual, wanted) == 0;
+            }
+        }
+        pc_free(wanted);
+        free(actual);
+        if (!matched) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Samples cumulative I/O transfer counters (`GetProcessIoCounters`) for a verified process
+ * `(pid, started_100ns, expected_path)` and optionally its direct child processes.
+ * Fails closed (`PC_ERR_NOT_FOUND` on identity mismatch, `PC_ERR_DENIED`/`PC_ERR_OS` when I/O
+ * on the root process or ANY matching child process or Toolhelp snapshot cannot be verified).
+ * out: read_bytes, write_bytes, other_bytes, children_sampled, os_error.
+ */
+int32_t pc_host_process_io(uint32_t pid, uint64_t started_100ns, const uint8_t *expected_path,
+                           uint32_t include_children, uint64_t *out)
+{
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    out[4] = 0;
+    if (pid == 0) {
+        return PC_ERR_INVALID_ARG;
+    }
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (process == NULL) {
+        DWORD err = GetLastError();
+        uint32_t os_error = 0;
+        pc_status status = err == ERROR_ACCESS_DENIED ? PC_ERR_DENIED : fail_with(&os_error, err);
+        out[4] = err;
+        return status < 0 ? status : PC_ERR_OS;
+    }
+    if (!verify_process_identity(process, started_100ns, (const char *)expected_path)) {
+        CloseHandle(process);
+        return PC_ERR_NOT_FOUND;
+    }
+    IO_COUNTERS io;
+    if (!GetProcessIoCounters(process, &io)) {
+        DWORD err = GetLastError();
+        uint32_t os_error = 0;
+        pc_status status = err == ERROR_ACCESS_DENIED ? PC_ERR_DENIED : fail_with(&os_error, err);
+        CloseHandle(process);
+        out[4] = err;
+        return status < 0 ? status : PC_ERR_OS;
+    }
+    CloseHandle(process);
+
+    uint64_t read_bytes = io.ReadTransferCount;
+    uint64_t write_bytes = io.WriteTransferCount;
+    uint64_t other_bytes = io.OtherTransferCount;
+    uint64_t children = 0;
+
+    if (include_children != 0) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            uint32_t os_error = 0;
+            pc_status status = err == ERROR_ACCESS_DENIED ? PC_ERR_DENIED : fail_with(&os_error, err);
+            out[4] = err;
+            return status < 0 ? status : PC_ERR_OS;
+        }
+        PROCESSENTRY32W entry;
+        entry.dwSize = sizeof(entry);
+        if (!Process32FirstW(snap, &entry)) {
+            DWORD err = GetLastError();
+            uint32_t os_error = 0;
+            pc_status status = err == ERROR_ACCESS_DENIED ? PC_ERR_DENIED : fail_with(&os_error, err);
+            CloseHandle(snap);
+            out[4] = err;
+            return status < 0 ? status : PC_ERR_OS;
+        }
+        do {
+            if (entry.th32ParentProcessID != (DWORD)pid || entry.th32ProcessID == (DWORD)pid) {
+                continue;
+            }
+            HANDLE child = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                       entry.th32ProcessID);
+            if (child == NULL) {
+                DWORD err = GetLastError();
+                uint32_t os_error = 0;
+                pc_status status =
+                    err == ERROR_ACCESS_DENIED ? PC_ERR_DENIED : fail_with(&os_error, err);
+                CloseHandle(snap);
+                out[4] = err;
+                return status < 0 ? status : PC_ERR_OS;
+            }
+            IO_COUNTERS child_io;
+            if (!GetProcessIoCounters(child, &child_io)) {
+                DWORD err = GetLastError();
+                uint32_t os_error = 0;
+                pc_status status =
+                    err == ERROR_ACCESS_DENIED ? PC_ERR_DENIED : fail_with(&os_error, err);
+                CloseHandle(child);
+                CloseHandle(snap);
+                out[4] = err;
+                return status < 0 ? status : PC_ERR_OS;
+            }
+            CloseHandle(child);
+            read_bytes += child_io.ReadTransferCount;
+            write_bytes += child_io.WriteTransferCount;
+            other_bytes += child_io.OtherTransferCount;
+            children++;
+        } while (Process32NextW(snap, &entry));
+        DWORD end_err = GetLastError();
+        CloseHandle(snap);
+        if (end_err != ERROR_NO_MORE_FILES) {
+            uint32_t os_error = 0;
+            pc_status status = fail_with(&os_error, end_err);
+            out[4] = end_err;
+            return status < 0 ? status : PC_ERR_OS;
+        }
+    }
+
+    out[0] = read_bytes;
+    out[1] = write_bytes;
+    out[2] = other_bytes;
+    out[3] = children;
+    out[4] = 0;
+    return PC_OK;
+}
+
+typedef struct close_windows_ctx {
+    DWORD pid;
+    uint64_t posted;
+} close_windows_ctx;
+
+static BOOL CALLBACK close_process_window_cb(HWND hwnd, LPARAM lparam)
+{
+    close_windows_ctx *ctx = (close_windows_ctx *)lparam;
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hwnd, &wpid);
+    if (wpid == ctx->pid && GetWindow(hwnd, GW_OWNER) == NULL) {
+        if (PostMessageW(hwnd, WM_CLOSE, 0, 0)) {
+            ctx->posted++;
+        }
+    }
+    return TRUE;
+}
+
+/*
+ * Stops a verified process `(pid, started_100ns, expected_path)`.
+ * When `force == 0`, sends graceful `WM_CLOSE` to top-level owned windows of `pid` (never kills).
+ * When `force != 0` (owned child fallback ONLY), terminates the verified process cleanly.
+ * out: closed_windows_or_terminated, os_error.
+ */
+int32_t pc_host_stop_process(uint32_t pid, uint64_t started_100ns, const uint8_t *expected_path,
+                             uint32_t force, uint64_t *out)
+{
+    out[0] = 0;
+    out[1] = 0;
+    if (pid == 0) {
+        return PC_ERR_INVALID_ARG;
+    }
+    DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | (force != 0 ? PROCESS_TERMINATE : 0);
+    HANDLE process = OpenProcess(access, FALSE, (DWORD)pid);
+    if (process == NULL) {
+        uint32_t os_error = 0;
+        pc_status status = fail_with(&os_error, GetLastError());
+        out[1] = os_error;
+        return status;
+    }
+    if (!verify_process_identity(process, started_100ns, (const char *)expected_path)) {
+        CloseHandle(process);
+        return PC_ERR_NOT_FOUND;
+    }
+    if (force == 0) {
+        close_windows_ctx ctx = {(DWORD)pid, 0};
+        EnumWindows(close_process_window_cb, (LPARAM)&ctx);
+        CloseHandle(process);
+        out[0] = ctx.posted;
+        return PC_OK;
+    }
+    if (!TerminateProcess(process, 1)) {
+        uint32_t os_error = 0;
+        pc_status status = fail_with(&os_error, GetLastError());
+        CloseHandle(process);
+        out[1] = os_error;
+        return status;
+    }
+    CloseHandle(process);
+    out[0] = 1;
+    return PC_OK;
 }
 
 /* ---- Packages of the Microsoft Store ------------------------------------------------------ */

@@ -203,3 +203,119 @@ test "a window closed before the store opens the game still times it, and withou
         } } }
     }
 }
+
+priv layer StopOwnedHost: GameHost needs { std.sys.Fs } {
+    fn start(_plan: playcaddy.launch.LaunchPlan) fails { AppError } {
+        std.sys.write_text("/owned", "running") catch { _ => fail AppError.Launch }
+    }
+    fn exited() -> bool {
+        (std.sys.Fs.read_text("/owned") ?? "") == "stopped"
+    }
+    fn active_child_info() -> Option<(u32, str)> {
+        if (std.sys.Fs.read_text("/owned") ?? "") == "stopped" { .None } else { .Some((777, "/games/owned.exe")) }
+    }
+    fn stop_active(force: bool) -> StopOutcome {
+        let state = std.sys.Fs.read_text("/owned") ?? ""
+        if state.is_empty() || state == "stopped" { return .NotRunning }
+        if force || state == "closing" {
+            let _ = try std.sys.write_text("/owned", "stopped")
+            return .Stopped
+        }
+        let _ = try std.sys.write_text("/owned", "closing")
+        .Closing
+    }
+}
+
+priv layer StopDesk: Programs needs { std.sys.Fs } {
+    fn running() -> Vec<RunningProgram> fails { AppError } {
+        let text = std.sys.Fs.read_text("/running") catch { _ => fail AppError.Session }
+        let out: Vec<RunningProgram> = []
+        for line in text.lines() {
+            if line.trim().is_empty() { continue }
+            let parts = line.split("|")
+            if parts.len() >= 3 {
+                out.push(RunningProgram {
+                    started_ns: (std.num.parse_i64(parts[0]) ?? 0) * 1_000_000_000,
+                    pid: (std.num.parse_u64(parts[1]) ?? 0).to_u32(),
+                    path: parts[2].clone(),
+                })
+            }
+        }
+        out
+    }
+    fn close_window(pid: u32, started_ns: i64, path: str) -> bool {
+        (try std.sys.write_text("/closed_win", "$pid|$started_ns|$path")).is_ok()
+    }
+}
+
+@tag("db_native")
+test "p0.4: stop_active_game uses graceful WM_CLOSE then termination for owned children and records session" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, StopOwnedHost, StopDesk } {
+        let app = store_profile()?
+        assert app.stop_active_game(false)? == .NotRunning
+        let session = {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            playcaddy.sessions.start_session(mut db, 1)?
+        }
+        let plan = playcaddy.launch.LaunchPlan {
+            game_id: 1, action_origin: "playcaddy", action_name: "Jugar", action_ordinal: 0,
+            target: .Executable { program: "/games/owned.exe", args: [], working_dir: "/games" }, suppress_focus_steal: true,
+        }
+        launch_child(mut app, plan, move session, [], 1_000_000_000)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000_000 })
+        // First non-forced stop sends graceful WM_CLOSE and returns Closing.
+        assert app.stop_active_game(false)? == .Closing
+        assert std.sys.Fs.read_text("/closed_win")? == "777|0|/games/owned.exe"
+        assert app.active.is_some()
+        // Second call (or force=true) terminates owned child and records the 30s session cleanly.
+        assert app.stop_active_game(true)? == .Stopped
+        assert app.active.is_none()
+        let found = played(app)?
+        assert found.len() == 1 && found[0].0 == 1 && found[0].2 == 30
+    }
+}
+
+@tag("db_native")
+test "p0.4: stop_active_game ignores helper exes, sends graceful WM_CLOSE only to verified game exe, and waits for normal exit polling" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, HandedOver, StopDesk } {
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000_000 })
+        let app = store_profile()?
+        handle_deep_link(mut app, .LaunchGame("1"))?
+        // Before game process appears -> NotOwned.
+        assert app.stop_active_game(false)? == .NotOwned
+        // A crash-handler/updater/anti-cheat helper starts earlier in the same folder alongside doom.exe.
+        std.sys.write_text(
+            "/running",
+            "101|555|C:\\Steam\\steam.exe\n101|700|C:\\Games\\Doom\\CrashHandler64.exe\n101|701|C:\\Games\\Doom\\EasyAntiCheat_EOS.exe\n102|888|C:\\Games\\Doom\\doom.exe\n",
+        )?
+        pass(mut app, 3)?
+        assert app.tracker.active_game_id == .Some(1)
+        // Even with force=true, observed store games ONLY receive graceful WM_CLOSE on the real game executable
+        // (ignoring CrashHandler64.exe / EasyAntiCheat_EOS.exe) and return Closing.
+        assert app.stop_active_game(true)? == .Closing
+        assert std.sys.Fs.read_text("/closed_win")? == "888|102000000000|C:\\Games\\Doom\\doom.exe"
+        assert app.active.is_some() && played(app)?.is_empty()
+
+        // If doom.exe exits while a successor process (doom_real.exe) is still running, session MUST stay active
+        // and stop_active_game targets the successor instead of finishing early!
+        std.sys.Fs.remove("/closed_win")?
+        std.sys.write_text("/running", "101|555|C:\\Steam\\steam.exe\n105|889|C:\\Games\\Doom\\doom_real.exe\n")?
+        assert app.stop_active_game(false)? == .Closing
+        assert std.sys.Fs.read_text("/closed_win")? == "889|105000000000|C:\\Games\\Doom\\doom_real.exe"
+        assert app.active.is_some() && played(app)?.is_empty()
+
+        // Once ALL game processes exit (even if another unrelated process reuses PID 889),
+        // stop_active_game NEVER signals the new process AND does NOT prematurely finish the session;
+        // normal follow_store exit polling confirms all processes exited before recording session end!
+        std.sys.Fs.remove("/closed_win")?
+        std.sys.write_text("/running", "101|555|C:\\Steam\\steam.exe\n120|889|C:\\Windows\\notepad.exe\n")?
+        assert app.stop_active_game(false)? == .Closing
+        assert !std.sys.Fs.exists("/closed_win")?
+        assert app.active.is_some() && played(app)?.is_empty()
+
+        // Normal GAME_GONE polling confirms every process of the game exited and records the session cleanly.
+        pass(mut app, 35)?
+        assert app.active.is_none() && played(app)?.len() == 1
+    }
+}

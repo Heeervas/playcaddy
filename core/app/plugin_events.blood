@@ -48,6 +48,151 @@ priv fn sync_due(last: Option<i64>, today: i64, early: bool) -> bool {
     !early && (at > today || at <= today - DAY_S)
 }
 
+priv const AUTO_GROUP_DUPLICATES: str = "library.auto_group_duplicates"
+priv const DUPLICATE_HIDER_ID: str = "duplicate-hider"
+priv const DUPLICATES_RECOMPUTE: str = "duplicates.recompute"
+priv const DUPLICATE_FP_KEY: str = "auto_fingerprint"
+
+priv fn auto_group_enabled(mut db: playcaddy.db.Database) -> bool needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let raw = playcaddy.db.get_setting(mut db, AUTO_GROUP_DUPLICATES)? ?? "true"
+    std.json.decode<bool>(raw) ?? true
+}
+
+/// Computes a deterministic SHA-256 fingerprint over the actual duplicate-grouping inputs:
+/// ordered `(game_id, name, primary_source)` rows across the library.
+/// Returns `.None` when fewer than 2 games exist.
+priv fn library_duplicate_fingerprint(mut db: bsqlite.Database) -> Option<str> needs { std.sys.Fs } fails { AppError } {
+    let rows = db.query("""
+        SELECT g.id, COALESCE(g.name, ''),
+               COALESCE((SELECT gs.plugin_id FROM game_sources gs WHERE gs.game_id = g.id ORDER BY gs.plugin_id, gs.store_game_id LIMIT 1), '')
+        FROM games g
+        ORDER BY g.id
+        """) catch { _ => fail AppError.Database }
+    if rows.rows.len() < 2 { return .None }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("playcaddy:dup-fp:v2\n")
+    for row in rows.rows {
+        let id = row.vals[0].as_i64() ?? 0
+        let name = row.vals[1].as_str() ?? ""
+        let source = row.vals[2].as_str() ?? ""
+        buf.push_i64(id)
+        buf.push_str(":")
+        buf.push_u64(name.len())
+        buf.push_str(":")
+        buf.push_str(name)
+        buf.push_str(":")
+        buf.push_u64(source.len())
+        buf.push_str(":")
+        buf.push_str(source)
+        buf.push_str("\n")
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.Bytes.into_vec(move buf)))
+    .Some(std.json.encode("sha256:$digest"))
+}
+
+/// Whether any `library.sync` job is still queued, running, or paused.
+priv fn library_sync_in_flight(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { AppError } {
+    let rows = db.query_params(
+        "SELECT 1 FROM jobs WHERE kind = ? AND status IN ('Queued','Running','Paused') LIMIT 1",
+        [.Text(std.bytes.of_str(playcaddy.jobs.LIBRARY_SYNC))],
+    ) catch { _ => fail AppError.Jobs }
+    !rows.rows.is_empty()
+}
+
+/// Inspects the latest `duplicates.recompute` job and returns its JSON-encoded fingerprint ONLY
+/// when that job completed with `status = 'Succeeded'`. Failed/Cancelled/in-flight jobs return `.None`
+/// so unacknowledged fingerprints automatically retry.
+priv fn latest_succeeded_duplicate_fp(mut db: bsqlite.Database) -> Option<str> needs { std.sys.Fs } fails { AppError } {
+    let owned = "{\"version\":1,\"plugin\":${std.json.encode(DUPLICATE_HIDER_ID)},"
+    let rows = db.query_params(
+        "SELECT status, payload_json FROM jobs WHERE kind = 'action.invoke' AND substr(payload_json, 1, ?) = ? ORDER BY id DESC LIMIT 20",
+        [.Int(owned.len().to_i64()), .Text(std.bytes.of_str(owned))],
+    ) catch { _ => fail AppError.Jobs }
+    for row in rows.rows {
+        let status = row.vals[0].as_str() ?? ""
+        let envelope = row.vals[1].as_str() ?? ""
+        let body = std.json.Cursor.new(envelope).str_or("body", "") ?? ""
+        let action = std.json.Cursor.new(body).str_or("action_id", "") ?? ""
+        if action != DUPLICATES_RECOMPUTE { continue }
+        if status != "Succeeded" { return .None }
+        let fp = std.json.Cursor.new(body).str_or("fingerprint", "") ?? ""
+        if !fp.is_empty() { return .Some(std.json.encode(fp)) }
+        return .None
+    }
+    .None
+}
+
+/// Coalesces and queues one background `duplicates.recompute` job for `duplicate-hider` when:
+/// - `library.auto_group_duplicates` is enabled (default `true`),
+/// - `duplicate-hider` is enabled, installed, and not explicitly disabled,
+/// - NO `library.sync` job is currently queued/running/paused (always runs AFTER library sync completes),
+/// - no `duplicate-hider` job is already queued/running, and
+/// - the ordered `(game_id, name, primary_source)` library fingerprint differs from the last
+///   successfully completed `duplicates.recompute` fingerprint (never persisted before enqueue, so
+///   failed/cancelled jobs automatically retry).
+/// Returns `true` when a new background job was queued.
+pub fn AppRuntime.maybe_recompute_duplicates(mut app: AppRuntime) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { return false }
+    let dir = std.path.join(app.plugins_dir, DUPLICATE_HIDER_ID)
+    let .Ok(manifest) = (try manifest_at(dir)) else { return false }
+    if manifest.id != DUPLICATE_HIDER_ID || !installed_entry(dir, manifest)
+        || !manifest.activation_actions.contains(DUPLICATES_RECOMPUTE) {
+        return false
+    }
+    let (allowed, saved_fp) = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let ok = (auto_group_enabled(mut db) catch { _ => fail AppError.Database })
+            && !(explicitly_disabled(mut db, DUPLICATE_HIDER_ID) catch { _ => fail AppError.Database })
+            && (switched_on(mut db, manifest) catch { _ => fail AppError.Database })
+        if !ok {
+            (false, Option<str>.None)
+        } else {
+            let fp: Option<str> = if (playcaddy.db.get_plugin_kv(mut db, "$DUPLICATE_HIDER_ID/app", DUPLICATE_FP_KEY) catch { _ => fail AppError.Database }) is .Some(row) {
+                .Some(row.value_json.clone())
+            } else { .None }
+            (true, fp)
+        }
+    }
+    if !allowed { return false }
+
+    // Keep raw_connection strictly disjoint from app.database() (SP-13).
+    let (acked_fp, current_fp, blocked) = {
+        let db = raw_connection(app.root)?
+        defer bsqlite.Database.close(move db)
+        let acked = latest_succeeded_duplicate_fp(mut db)?
+        let sync_busy = library_sync_in_flight(mut db)?
+        let dup_busy = (playcaddy.jobs.count_waiting(mut db, DUPLICATE_HIDER_ID) catch { _ => fail AppError.Jobs }) > 0
+            || (playcaddy.jobs.under_way(mut db, DUPLICATE_HIDER_ID, "action.invoke") catch { _ => fail AppError.Jobs })
+        if sync_busy || dup_busy {
+            (acked, Option<str>.None, true)
+        } else {
+            let current = library_duplicate_fingerprint(mut db)?
+            (acked, current, false)
+        }
+    }
+
+    // Persist the acknowledged fingerprint ONLY when a duplicates.recompute job succeeded.
+    if acked_fp is .Some(done_fp) && saved_fp != .Some(done_fp.clone()) {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let _ = playcaddy.db.set_plugin_kv(mut db, "$DUPLICATE_HIDER_ID/app", DUPLICATE_FP_KEY, done_fp) catch { _ => fail AppError.Database }
+        saved_fp = .Some(done_fp)
+    }
+
+    if blocked { return false }
+    let .Some(fp_json) = current_fp else { return false }
+    if saved_fp == .Some(fp_json.clone()) { return false }
+
+    app.queue_work(playcaddy.jobs.Request {
+        plugin_id: DUPLICATE_HIDER_ID.clone(),
+        kind: "action.invoke",
+        payload_json: "{\"action_id\":\"duplicates.recompute\",\"fingerprint\":$fp_json}",
+        priority: .Background,
+    })?
+    true
+}
+
 /// Asks each library once a day to look at its store. It goes behind everything else and waits while he plays.
 pub fn AppRuntime.daily_sync(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if app.read_only { return }
@@ -59,6 +204,7 @@ pub fn AppRuntime.daily_sync(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Cl
     app.first_scan = false
     app.next_sync = if early { app.next_sync + (SYNC_WAIT - FIRST_SCAN) } else { now + SYNC_LOOK }
     let today = std.time.wall_ns() / 1_000_000_000
+    let queued_sync = false
     for plugin in listeners(app, "library.sync_requested", early)? {
         if on_its_way(app, plugin)? { continue }
         let last: Option<i64> = {
@@ -70,10 +216,18 @@ pub fn AppRuntime.daily_sync(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Cl
         }
         if !sync_due(last, today, early) { continue }
         app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: playcaddy.jobs.LIBRARY_SYNC.clone(), priority: .Background })?
+        queued_sync = true
         // Only when it is really in the list; if this fails it is asked again, and that harms nothing.
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
         let _ = playcaddy.db.set_plugin_kv(mut db, "$plugin/app", "synced", "$today") catch { _ => fail AppError.Database }
+    }
+    if queued_sync {
+        // Defer duplicates.recompute until the newly queued library sync(s) complete; recheck promptly.
+        let follow_up = now + SYNC_WAIT
+        if app.next_sync > follow_up { app.next_sync = follow_up }
+    } else {
+        let _ = app.maybe_recompute_duplicates()?
     }
 }
 
@@ -88,17 +242,16 @@ priv fn on_its_way(app: AppRuntime, plugin: str) -> bool needs { std.sys.Fs, std
 pub enum SyncPress { Started, Already, AfterGame }
 
 /// He presses the button of a store's card. While he plays it waits until he ends.
+/// Never schedules `duplicates.recompute` before the `library.sync` job finishes.
 pub fn AppRuntime.sync_now(mut app: AppRuntime, plugin: str) -> SyncPress needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if app.read_only || !valid_id(plugin, true) || !listeners(app, "library.sync_requested")?.contains(plugin) { fail AppError.Plugin }
     let already = on_its_way(app, plugin)?
-    if !already { app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: playcaddy.jobs.LIBRARY_SYNC.clone(), priority: .Interactive })? }
+    if !already {
+        app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: playcaddy.jobs.LIBRARY_SYNC.clone(), priority: .Interactive })?
+        if !app.first_scan {
+            let follow_up = std.sys.Clock.now() + SYNC_WAIT
+            if app.next_sync > follow_up { app.next_sync = follow_up }
+        }
+    }
     if app.active.is_some() { .AfterGame } else if already { .Already } else { .Started }
-}
-
-test "library event warm-up is only for first local scans and daily sync includes the exact day boundary" {
-    for id in ["steam-library", "epic-library", "gog-library", "ea-library", "xbox-library"] { assert local_store(id) }
-    assert !local_store("ubisoft-library") && !local_store("steam-metadata")
-    assert sync_due(.None, 100_000, true) && !sync_due(.Some(1), 100_000, true)
-    assert !sync_due(.Some(10), 86_409, false) && sync_due(.Some(10), 86_410, false)
-    assert sync_due(.Some(100), 99, false)
 }

@@ -111,6 +111,7 @@ priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bo
 }
 
 priv struct WindowLoop {
+    life: Lifecycle = Lifecycle {},
     scene: ui.Scene<playcaddy.renderer.RendererMsg>,
     text: ui.OutlineText = ui.OutlineText { advance: 8.5 },
     /// What putting up the preview's frame took in this turn, which counts as part of drawing it.
@@ -126,22 +127,6 @@ priv fn open_loop(mut live: Live) -> WindowLoop {
     scene.input_with(mut live, .Tick(previous), draw_live, live_message)
     WindowLoop { scene: move scene, previous,
         events: Vec.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }) }
-}
-
-priv fn run_window(mut live: Live, mut sh: ui.Window, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>,
-    art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>,
-    bridge: Shared<Mutex<Bridge>>, videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
-    defer silence()
-    defer brand_icon_clear(sh.core.host_handle())
-    let window = open_loop(mut live)
-    let preview = Preview {}
-    while !live.quit {
-        let wait: u64 = if live.state.frame.should_present() { 0 }
-            else if art_busy(live.art) || live.state.frame.wants_timer_wake() || live.full.microtrailer.phase is .Armed { .. } { 7 }
-            else if live.focused { 16 } else { 40 }
-        turn_with_preview(mut live, mut sh, mut window, wait, mut preview, work, updates, art_work, art_done, bridge, videos, screen)
-    }
-    leave_preview(screen)
 }
 
 priv fn turn_with_preview(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, wait: u64, mut preview: Preview, work: std.sync.Channel<Work>,
@@ -178,12 +163,16 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
     answer_process(bridge)
     // A real window receives frame ticks from its host; an offscreen one has to be told the time.
     if live.offscreen { window.scene.input_with(mut live, .Tick(now), draw_live, live_message) }
-    take_updates(mut live, updates, mut sh, ms)
+    take_updates(mut live, updates, mut sh, ms, mut window.life)
     leave_when_ready(mut live, ms)
     // Before the events of this turn move it: he has not seen that yet.
     live.hover_shown = window.scene.hovered()
     for i in 0..n {
         let event = window.events[i]
+        if event.kind == ui.engine.EV_QUIT && event.mods & 1 == 0 && window.life.ready && live.settings.saved().close_to_tray {
+            window.life.action = .Hide
+            continue
+        }
         if window_input(mut live, event, now) { continue }
         // The native scroll containers consume dy; adapt horizontal wheels too.
         if event.kind == ui.engine.EV_SCROLL && event.b == 0 { event.b = event.a }
@@ -213,8 +202,8 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
     // Photographs may read, never launch or write.
     if live.offscreen { live.pending.retain { w => w is .Hub(_) | .Posters(_) | .Drawer(_) | .Aura(_) | .Facets(_) } }
     follow_picker(mut live, mut window.scene, mut sh, art_work)
-    flush_commands(mut live, work)
-    if live.quit { return }
+    flush_commands(mut live, work, mut window.life.boot, art_work)
+    if live.quit || (std.os.windows() && window.life.action == .Hide) { return }
     if !live.offscreen {
         flush_media(mut live)
         brand_icon(live, sh.core.host_handle())
@@ -230,7 +219,8 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
     let started = std.perf.now_ns()
     for _ in 0..COVER_FLIGHTS {
         let .Ok(result) = art_done.try_recv() else { break }
-        receive_art(mut live, result, mut sh, now)
+        if result is .Startup(ok) { boot_result(mut live, mut window.life.boot, ok) }
+        else { receive_art(mut live, result, mut sh, now) }
         if std.perf.now_ns() - started >= 1_500_000 { break }
     }
     let art_time = std.perf.now_ns() - started
@@ -245,27 +235,45 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
 
 // Preserve FIFO on backpressure, including an optimistic favorite or a
 // Quick Menu exit that already deactivated the fullscreen shell.
-priv fn flush_commands(mut live: Live, work: std.sync.Channel<Work>) {
+priv fn flush_commands(mut live: Live, work: std.sync.Channel<Work>, mut boot: BootWrite, jobs: std.sync.Channel<ArtJob>) {
+    if boot.phase == .Undo && jobs.try_send(.Startup(boot.saved)).is_ok() { boot.phase = .Undoing }
     live.pending.reverse()
     while (try live.pending.pop()).ok() is .Some(command) {
+        let setting = command is .Drawer(.Settings(_))
+        if setting {
+            if boot.phase == .Failed {
+                boot.phase = .Idle
+                live.pending.reverse()
+                settings_written(mut live, mut boot, false)
+                return
+            }
+            if !boot.saving && boot.phase == .Idle && command is .Drawer(.Settings(entries)) && startup_delta(entries, boot.saved) {
+                if jobs.try_send(.Startup(!boot.saved)).is_ok() { boot.phase = .Applying }
+                live.pending.push(move command)
+                break
+            }
+            if boot.saving || (boot.phase != .Idle && boot.phase != .Applied) {
+                live.pending.push(move command)
+                break
+            }
+        }
         if work.try_send(move command) is .Err(.Full(item)) {
             live.pending.push(move item)
             break
         }
+        if setting { boot.saving = true }
     }
     live.pending.reverse()
 }
 
 priv fn receive_art(mut live: Live, result: ArtResult, mut sh: ui.Window, now: u64) needs { ui.WindowHost } {
     match result {
+        .Startup(_) => {},
         .Picker(token, picture) => receive_picker(mut live, token, picture, mut sh),
         .Cover { id, pixels } => {
             if cover_arrived(mut live.art, id) {
                 aura_tint(mut live, id, pixels)
-                // Background Grid uploads have no visible effect on Details or List.
-                let repaint = !live.state.shows_thumbs() || live.state.chrome.page != .Library
-                    || !live.art.last_grid_keys.any({ want => want.key == id })
-                upload_cover(mut live.state, mut live.art, id, pixels, mut sh, now, repaint)
+                upload_cover(mut live.state, mut live.art, id, pixels, mut sh, now)
             }
         },
         .Hero { id, frame, picture } => {
@@ -289,7 +297,7 @@ priv fn receive_art(mut live: Live, result: ArtResult, mut sh: ui.Window, now: u
 
 // A turn snapshots at most the service channel capacity. Preserve FIFO up to
 // the last critical message even when its prerequisite rows cost the deadline.
-priv fn take_updates(mut live: Live, updates: std.sync.Channel<Update>, mut sh: ui.Window, ms: u64) needs { ui.WindowHost, Feedback } {
+priv fn take_updates(mut live: Live, updates: std.sync.Channel<Update>, mut sh: ui.Window, ms: u64, mut life: Lifecycle) needs { ui.WindowHost, Feedback } {
     let start = std.perf.now_ns()
     let batch = std.mem.take(mut live.deferred)
     let through: u64 = 0
@@ -302,10 +310,26 @@ priv fn take_updates(mut live: Live, updates: std.sync.Channel<Update>, mut sh: 
     while !batch.is_empty() {
         let taken = total - batch.len()
         if taken > 0 && taken >= through && std.perf.now_ns() - start >= 2_000_000 { break }
-        if batch[batch.len() - 1] is .Row(_) { take_rows(mut live, mut batch) }
+        if batch[batch.len() - 1] is .Row(_) {
+            take_rows(mut live, mut batch)
+            life.refresh = true
+        }
         // Handed over whole: it can carry a copy of the library.
         else if batch[batch.len() - 1] is .Hub(_) { if (try batch.pop()).ok() is .Some(.Hub(answer)) { hub_update(mut live, move answer, ms) } }
-        else if (try batch.pop()).ok() is .Some(update) { receive(mut live, update, mut sh, ms) }
+        else if (try batch.pop()).ok() is .Some(update) {
+            if update is .Drawer(.SettingsDone(ok)) {
+                settings_written(mut live, mut life.boot, ok)
+                continue
+            }
+            if update is .Library(_) { life.refresh = true }
+            if update is .Navigate { .. } { life.action = .Open }
+            if update is .Playing(id) {
+                let action = game_action(live.state.playing_game_id, id, live.settings.saved())
+                if action != .Stay { life.action = action }
+            }
+            receive(mut live, update, mut sh, ms)
+            if update is .Playing(_) && life.action != .Stay { live.resume = false }
+        }
     }
     batch.reverse()
     live.deferred = move batch
@@ -326,7 +350,7 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
         .Navigate { mode, id, details } => {
             let switch = mode != live.state.editor.current().meta.mode
             navigate(mut live, mode, id, details, now)
-            if switch { set_window_mode(mut live, mut sh, mode == .Fullscreen) }
+            if switch && sh.is_open() { set_window_mode(mut live, mut sh, mode == .Fullscreen) }
         },
         .Metadata { id, data } => accept_details(mut live, id, data),
         .Row(row) => update_row(mut live, row),
@@ -542,4 +566,33 @@ priv fn resize_live(mut live: Live, viewport: playcaddy.theme_engine.Viewport) {
     live.desktop.resize(viewport)
     live.full.resize(viewport)
     project(mut live)
+}
+
+// Own the scene only for this GPU window. On return even the scene's cached
+// draw list (and its image ids) is gone. Live owns the page, drafts and selection.
+priv fn visible_window(mut live: Live, mut sh: ui.Window, mut life: Lifecycle, trace: bool, restored: bool,
+    work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>,
+    bridge: Shared<Mutex<Bridge>>, videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>)
+    needs { Tray, ui.WindowHost, Feedback, MemoryProbe, std.sys.Stdio, playcaddy.app.GameHost } {
+    let window = open_loop(mut live)
+    window.life = life
+    let preview = Preview {}
+    let frames = FrameTrace { baseline: live.state.frame.frames_presented, restored }
+    while !live.quit {
+        let wait: u64 = if live.state.frame.should_present() { 0 }
+            else if art_busy(live.art) || live.state.frame.wants_timer_wake() || live.full.microtrailer.phase is .Armed { .. } { 7 }
+            else if live.focused { 16 } else { 40 }
+        let before = (live.state.nav.selected_id, live.state.list_offset, live.pointer)
+        turn_with_preview(mut live, mut sh, mut window, wait, mut preview, work, updates, art_work, art_done, bridge, videos, screen)
+        if trace { trace_frame(mut frames, live, before != (live.state.nav.selected_id, live.state.list_offset, live.pointer)) }
+        if std.os.target() is .Windows && !live.quit {
+            tray_commands(mut live, mut window.life)
+            if window_action(mut live, sh, mut window.life) { break }
+        }
+    }
+    life = window.life
+    leave_preview(screen)
+    silence()
+    brand_icon_clear(sh.core.host_handle())
+    if std.os.target() is .Windows { let _ = Feedback.pointer(1) }
 }

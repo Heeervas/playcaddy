@@ -1,5 +1,15 @@
 namespace playcaddy.app
 
+/// Outcome of a safe stop request for the currently active game process.
+@derive(Eq, Show)
+pub enum StopOutcome {
+    Stopped,
+    Closing,
+    NotOwned,
+    NotRunning,
+    Failed(str),
+}
+
 /// The session timer belongs to the controller; only the process owner can
 /// report exit. No shell, pipe buffers or foreground activation requests.
 pub service GameHost {
@@ -7,8 +17,21 @@ pub service GameHost {
     // A host without detached dispatch must never fall back to the tracked slot.
     fn start_helper(_plan: playcaddy.launch.LaunchPlan) fails { AppError } { fail AppError.Launch }
     fn exited() -> bool fails { AppError };
+    /// Stops the currently owned child process (`force = false` requests graceful close first;
+    /// `force = true` or a repeated call terminates the owned child). Never kills unowned processes.
+    fn stop_active(_force: bool) -> StopOutcome { .NotOwned }
+    /// Returns `(pid, program_path)` of the currently owned child process, if any.
+    fn active_child_info() -> Option<(u32, str)> { .None }
     /// None means unknown, not stopped. The inner value identifies the running instance by creation time.
     fn steam_status() -> Option<(str, Option<i64>)> { .None }
+    /// None means unknown, not stopped. Inner `.None` means no client instance is running for `store_id`.
+    fn store_client_status(store_id: str) -> Option<Option<RunningProgram>> {
+        if store_id == "steam" {
+            let (exe, started) = GameHost.steam_status()?
+            return .Some(if started is .Some(ns) { .Some(RunningProgram { path: exe, started_ns: ns }) } else { .None })
+        }
+        .None
+    }
 }
 
 priv fn game_command(plan: playcaddy.launch.LaunchPlan, system_root: Option<str>) -> std.sys.Command needs { Packages } fails { AppError } {
@@ -66,8 +89,15 @@ priv fn release_slot(move slot: Mutex<Option<std.sys.IoChild>>) needs { std.sys.
     reap(Mutex.into_inner(move slot)) catch { e => std.sys.Stdio.eprintln("Game wait failed: $e.") }
 }
 
+priv struct ChildMeta {
+    pid: u32,
+    program: str,
+    close_requested: bool = false,
+}
+
 pub layer GameHost.Live: GameHost needs { std.sys.Process, std.sys.Env, std.sys.Stdio, Packages } {
     let slot: Mutex<Option<std.sys.IoChild>> = Mutex.new(.None)
+    let meta: Mutex<Option<ChildMeta>> = Mutex.new(.None)
     defer release_slot(move slot)
 
     fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError } {
@@ -75,7 +105,10 @@ pub layer GameHost.Live: GameHost needs { std.sys.Process, std.sys.Env, std.sys.
         if !std.os.windows() && plan.target is .UriScheme { .. } { fail AppError.Launch }
         let detached = plan.target is .UriScheme { .. } || (plan.game_id == 0 && cmd.args == ["-shutdown"] && steam_path(cmd.program))
         let result = slot.with { child => try spawn(mut child, cmd, detached) }
-        match result { .Ok(value) => value, .Err(e) => fail e }
+        let spawned_pid = match result { .Ok(value) => value, .Err(e) => fail e }
+        if spawned_pid is .Some(pid) {
+            meta.with { m => m = .Some(ChildMeta { pid, program: cmd.program.clone() }) }
+        }
     }
     fn start_helper(plan: playcaddy.launch.LaunchPlan) fails { AppError } {
         if !std.os.windows() && plan.target is .UriScheme { .. } { fail AppError.Launch }
@@ -83,16 +116,57 @@ pub layer GameHost.Live: GameHost needs { std.sys.Process, std.sys.Env, std.sys.
     }
     fn exited() -> bool fails { AppError } {
         let result = slot.with { child => try poll(mut child) }
-        match result { .Ok(value) => value, .Err(e) => fail e }
+        let done = match result { .Ok(value) => value, .Err(e) => fail e }
+        if done { meta.with { m => m = .None } }
+        done
+    }
+    fn active_child_info() -> Option<(u32, str)> {
+        meta.with { m => if m is .Some(info) { .Some((info.pid, info.program.clone())) } else { .None } }
+    }
+    fn stop_active(force: bool) -> StopOutcome {
+        let already_closing = meta.with { m => if m is .Some(info) { info.close_requested } else { false } }
+        let outcome = slot.with { child => stop_owned_child(mut child, force || already_closing) }
+        match outcome {
+            .Stopped | .NotRunning => meta.with { m => m = .None },
+            .Closing => meta.with { m => if m is .Some(info) { m = .Some(ChildMeta { close_requested: true, ..info.clone() }) } },
+            _ => (),
+        }
+        outcome
     }
 }
 
-priv fn spawn(mut child: Option<std.sys.IoChild>, cmd: std.sys.Command, detached: bool) needs { std.sys.Process } fails { AppError } {
+priv fn spawn(mut child: Option<std.sys.IoChild>, cmd: std.sys.Command, detached: bool) -> Option<u32> needs { std.sys.Process } fails { AppError } {
     if child.is_some() { fail AppError.Busy }
-    if detached { return spawn_detached(cmd)? }
+    if detached {
+        spawn_detached(cmd)?
+        return .None
+    }
     let process = start_process(cmd, false)?
+    let pid = process.pid()
     let old = std.mem.replace(mut child, .Some(move process))
     reap(move old)?
+    .Some(pid)
+}
+
+priv fn stop_owned_child(mut child: Option<std.sys.IoChild>, terminate: bool) -> StopOutcome needs { std.sys.Process } {
+    let .Some(process) = std.mem.replace(mut child, .None) else { return .NotRunning }
+    let waited = try process.try_wait()
+    if waited is .Ok(.Some(_)) {
+        reap(.Some(move process)) catch { e => return .Failed("No se pudo liberar el proceso ($e)") }
+        return .Stopped
+    }
+    if waited.is_err() {
+        let old = std.mem.replace(mut child, .Some(move process))
+        reap(move old) catch { e => return .Failed("No se pudo comprobar el estado del proceso ($e)") }
+        return .Failed("No se pudo comprobar el estado del proceso")
+    }
+    if terminate {
+        std.sys.IoChild.abort(move process)
+        return .Stopped
+    }
+    let old = std.mem.replace(mut child, .Some(move process))
+    reap(move old) catch { e => return .Failed("No se pudo restaurar el proceso ($e)") }
+    .Closing
 }
 
 priv fn start_process(cmd: std.sys.Command, detached: bool) -> std.sys.IoChild needs { std.sys.Process } fails { AppError } {
