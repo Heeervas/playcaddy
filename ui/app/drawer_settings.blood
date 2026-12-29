@@ -38,6 +38,15 @@ priv struct QuietSettings {
     seek: str = "",
     list_note: str = "",
     allowing: bool = false,
+    storage: StorageTool = StorageTool {},
+    scan: ScanTool = ScanTool {},
+    /// The rules for metadata he has just changed, until the service says they are kept.
+    rules: Option<playcaddy.app.RefreshDefaults> = .None,
+    rule_open: str = "",
+    recipes: RecipeDesk = RecipeDesk {},
+    dossier: DossierTool = DossierTool {},
+    /// The work on an installation that is out: the service does one at a time.
+    managing: Option<ManageTrip> = .None,
 }
 
 /// Reads his saved settings. One bad value never throws away the rest.
@@ -225,6 +234,9 @@ priv fn quiet_groups(live: Live, s: playcaddy.settings.AppSettings) -> Vec<playc
             playcaddy.renderer.SettingLine { key: "general.start_on_boot", name: w.say("settings.start_on_boot"), deep: true, changed: s.start_on_boot != base.start_on_boot, control: .Switch(s.start_on_boot) },
         ] },
         playcaddy.renderer.SettingGroup { key: "closing", title: w.say("settings.stores_close"), lines: move closing },
+        playcaddy.renderer.SettingGroup { key: "metadata", title: w.say("metadata.title"), lines: [
+            playcaddy.renderer.SettingLine { key: "metadata.card", name: w.say("metadata.card"), control: .Rules(rules_shown(live)) },
+        ] },
         playcaddy.renderer.SettingGroup { key: "backup", title: w.say("settings.backup"), lines: [
             playcaddy.renderer.SettingLine { key: "backup.card", name: w.say("settings.backup_card"), note: w.say("settings.backup_card_note"),
                 control: .Backups(playcaddy.renderer.BackupCard { verified: moment_text(q.verified), busy: q.copy_busy.clone(), note: q.copy_note.clone(), open: q.copies_open,
@@ -261,6 +273,81 @@ priv fn all_groups(live: Live, s: playcaddy.settings.AppSettings) -> Vec<playcad
     out
 }
 
+// Metadata: what is downloaded for his games, and from where
+
+priv const RULE_PRESETS: [playcaddy.app.RefreshPreset; 3] = [.Balanced, .TextKeepArt, .Custom]
+
+priv fn rules_now(live: Live) -> playcaddy.app.RefreshDefaults { if live.quiet.rules is .Some(changed) { changed.clone() } else { live.drawer.refresh.saved.clone() } }
+
+priv fn rules_shown(live: Live) -> playcaddy.renderer.RulesCard {
+    let rules = rules_now(live)
+    playcaddy.renderer.RulesCard { preset: RULE_PRESETS.find_index({ p => p == rules.preset }) ?? 0, missing_only: rules.missing_only,
+        fields: [playcaddy.renderer.RuleField { key: f.field_key.clone(), on: f.enabled, locked: rules.locked_fields.contains(f.field_key), supported: playcaddy.app.refresh_supported(f.field_key),
+            sources: f.sources.clone(), open: live.quiet.rule_open == f.field_key } for f in rules.fields] }
+}
+
+/// The three ways. Going back to "Equilibrado" takes off the locks that "Solo texto" had put on the pictures, or they
+/// would stay closed unseen. The ones he put on himself stay, whichever way he comes through.
+priv fn rules_preset(mut rules: playcaddy.app.RefreshDefaults, preset: playcaddy.app.RefreshPreset) {
+    if rules.preset == preset { return }
+    match preset {
+        .Balanced => {
+            playcaddy.app.release_preset_locks(mut rules)
+            playcaddy.app.apply_preset_balanced(mut rules)
+        },
+        .TextKeepArt => playcaddy.app.apply_preset_text_keep_art(mut rules),
+        // It starts from what was in force, so choosing it changes nothing by itself.
+        .Custom => { rules.preset = .Custom },
+    }
+}
+
+priv fn rules_put(mut live: Live, key: str, value: f32) {
+    let rules = rules_now(live)
+    let before = rules.clone()
+    let parts = key.split(":")
+    let field = if parts.len() > 1 { parts[1].clone() } else { "" }
+    match parts[0] {
+        "meta.preset" => {
+            if value.to_u64() >= RULE_PRESETS.len() { return }
+            rules_preset(mut rules, RULE_PRESETS[value.to_u64()])
+        },
+        "meta.open" => {
+            live.quiet.rule_open = if live.quiet.rule_open == field { "" } else { field }
+            return
+        },
+        "meta.missing" => {
+            rules.preset = .Custom
+            rules.missing_only = !rules.missing_only
+        },
+        "meta.unlock" => {
+            rules.locked_fields.clear()
+            rules.preset_locks.clear()
+        },
+        "meta.lock" => playcaddy.app.toggle_field_lock(mut rules, field),
+        "meta.on" => {
+            let .Some(at) = rules.fields.find_index({ f => f.field_key == field }) else { return }
+            rules.preset = .Custom
+            rules.fields[at].enabled = !rules.fields[at].enabled
+        },
+        "meta.move" if parts.len() == 3 => {
+            let from = std.num.parse_u64(parts[2]) ?? 0
+            let down = value > 0.0
+            playcaddy.app.move_field_source(mut rules, field, from, if down { 1 } else { -1 })
+            if rules == before { return }
+            if !live.drawer.pointed && rules.fields.find({ f => f.field_key == field }) is .Some(f) {
+                let to = if down { from + 1 } else { from - 1 }
+                want_focus(mut live, playcaddy.renderer.rule_move_id(field, to, if down { to + 1 < f.sources.len() } else { to == 0 }))
+            }
+        },
+        _ => return,
+    }
+    // The service only keeps what it would read back the same.
+    let sound = playcaddy.app.decode_refresh_prefs(std.json.encode(rules))
+    if sound == before || live.offscreen { return }
+    live.quiet.rules = .Some(sound.clone())
+    drawer_ask(mut live, .MetadataRules(.Some(sound)))
+}
+
 /// The games that later imports leave out, and which of them his search leaves.
 priv fn exclusions_shown(live: Live) -> playcaddy.renderer.ExclusionsCard {
     let q = live.quiet
@@ -281,7 +368,12 @@ priv fn exclusions_shown(live: Live) -> playcaddy.renderer.ExclusionsCard {
 /// Ajustes shows them, so Ajustes asks for them, whatever the library was showing. What could not be read is asked for again
 /// with its button or the next time he opens it, never by itself.
 priv fn exclusions_follow(mut live: Live) {
+    shelf_tools_follow(mut live)
+    dossier_follow(mut live)
+    if live.quiet.rules == .Some(live.drawer.refresh.saved.clone()) { live.quiet.rules = .None }
     if drawer_tab(live) != .Some(0) {
+        // What was never confirmed is not what will be used: next time he sees what is stored.
+        live.quiet.rules = .None
         live.quiet.lost = false
         return
     }
@@ -319,6 +411,26 @@ priv fn quiet_put(mut live: Live, key: str, value: f32) -> bool {
     if key.starts_with("more:") {
         let group = key[5..].clone()
         if live.quiet.open.contains(group) { live.quiet.open.retain { g => g != group } } else { live.quiet.open.push(group) }
+        return true
+    }
+    if key.starts_with("storage.") {
+        storage_put(mut live, key)
+        return true
+    }
+    if key.starts_with("scan.") {
+        scan_put(mut live, key, value)
+        return true
+    }
+    if key.starts_with("dossier.") {
+        dossier_put(mut live, key)
+        return true
+    }
+    if key.starts_with("recipe.") {
+        recipe_put(mut live, key)
+        return true
+    }
+    if key.starts_with("meta.") {
+        rules_put(mut live, key, value)
         return true
     }
     if key == "exclusions.open" {
@@ -491,6 +603,7 @@ priv fn settings_view(mut live: Live) {
                 .Choice { names, .. } => std.text.join(names, " "),
                 .Styles(_) => "logo icono colores ${std.text.join([style.name() for style in playcaddy.theme_engine.BRAND_STYLES], " ")}",
                 .Backups(_) => "respaldar ahora restaurar backup",
+                .Rules(card) => "${std.text.join([live.state.chrome.words.say(word) for word in ["metadata.balanced", "metadata.text", "metadata.custom", "metadata.missing"]], " ")} ${card.names()}",
                 .Exclusions(_) => "ver exclusiones excluidos permitir importar",
                 .Fields => std.text.join([label.clone() for (_, label, _) in live.state.chrome.fields.switches()], " "),
                 _ => "",
@@ -706,6 +819,17 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
         },
         .FieldText("playcaddy", "exclusions.seek", text) => {
             live.quiet.seek = text.clone()
+            return
+        },
+        .FieldText("playcaddy", "dossier.target", text) => {
+            live.quiet.dossier.target = text.clone()
+            return dossier_show(mut live)
+        },
+        .FieldText("playcaddy", "storage.path", text) => return storage_path(mut live, text),
+        .FieldText("playcaddy", key, text) if key.starts_with("recipe.") => return recipe_text(mut live, key, text),
+        .FieldText("playcaddy", key, text) if key.starts_with("scan.") => {
+            live.quiet.scan.fields.insert(key["scan.".len()..].clone(), text.clone())
+            live.quiet.scan.note = ""
             return
         },
         .FieldSave("playcaddy", "backup.dir") => {
@@ -1007,7 +1131,7 @@ priv fn setting_back(mut live: Live, mut s: playcaddy.settings.AppSettings, base
             let _ = live.drawer.typed.remove("playcaddy/backup.dir")
             copies_close(mut live)
         },
-        "backup.card" | "exclusions.card" => return true,
+        "backup.card" | "exclusions.card" | "metadata.card" => return true,
         "appearance.font_scale" => { s.font_scale = base.font_scale },
         "appearance.brand_style" => { s.brand_style = base.brand_style },
         "appearance.reduced_motion" => { s.reduced_motion = base.reduced_motion },

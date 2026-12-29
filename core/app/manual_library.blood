@@ -1,5 +1,10 @@
 namespace playcaddy.app
 
+/// One way to start an emulated game, with its arguments already told apart. The scanner resolves them for each
+/// emulator, and some have no place for a ROM that a template could mark.
+@derive(Eq)
+pub struct ManualLaunch { pub name: str, pub arguments: Vec<str> }
+
 pub struct ManualGameInput {
     pub name: str,
     pub source: str = "Manual",
@@ -13,6 +18,8 @@ pub struct ManualGameInput {
     pub emulator_path: str = "",
     pub emulator_args_template: str = "",
     pub rom_path: str = "",
+    /// When there are any they are used instead of the template. The first is the one that plays.
+    pub launches: Vec<ManualLaunch> = [],
     pub installed: bool = false,
     pub favorite: bool = false,
 }
@@ -68,6 +75,22 @@ priv fn rom_arguments(template: str, rom: str) -> str fails { AppError } {
     args.replace("*", "\"$rom\"")
 }
 
+priv const MAX_LAUNCHES: u64 = 40
+
+/// The line that reads back as exactly these arguments. One that cannot be written so is refused, never adjusted.
+priv fn argument_line(arguments: Vec<str>) -> str fails { AppError } {
+    if arguments.is_empty() || arguments.len() > 64 { fail AppError.InvalidAction }
+    let parts: Vec<str> = []
+    for arg in arguments {
+        // Braces would be expanded again when the game starts.
+        if has_control(arg) || arg.contains("\"") || arg.contains("{") || arg.contains("}") { fail AppError.InvalidAction }
+        parts.push(if arg.starts_with("-") && only(arg, { c => letter_or_digit(c) || c is '-' | '_' }) { arg.clone() } else { "\"$arg\"" })
+    }
+    let line = std.text.join(parts, " ")
+    if line.len() > 8192 || (playcaddy.launch.parse_safe_arguments(line) catch { _ => fail AppError.InvalidAction }) != arguments { fail AppError.InvalidAction }
+    line
+}
+
 priv fn title_allowed(name: str) -> bool {
     !name.is_empty() && !has_control(name) && name.char_count() <= 256
 }
@@ -94,7 +117,7 @@ priv fn manual_form(input: ManualGameInput) -> playcaddy.model.GameForm fails { 
     let rom = launch_path(input.rom_path, false, true)?
     let emulated = !rom.is_empty()
     if emulated != !input.emulator_path.is_empty() || (emulated && (!input.executable_path.is_empty() || !input.arguments.is_empty()))
-        || (!emulated && !input.emulator_args_template.is_empty()) { fail AppError.InvalidAction }
+        || (!emulated && (!input.emulator_args_template.is_empty() || !input.launches.is_empty())) || input.launches.len() > MAX_LAUNCHES { fail AppError.InvalidAction }
     let program = launch_path(if emulated { input.emulator_path.clone() } else { input.executable_path.clone() }, false)?
     let form = playcaddy.model.GameForm {
         name, is_favorite: input.favorite, install_directory: install.clone(),
@@ -114,11 +137,19 @@ priv fn manual_form(input: ManualGameInput) -> playcaddy.model.GameForm fails { 
         let sep = program.rfind("\\") ?? 2
         work = program[..std.num.max(3u64, sep)].clone()
     }
-    let arguments = if emulated { rom_arguments(input.emulator_args_template, rom)? } else { input.arguments.trim() }
-    let action = playcaddy.model.LaunchAction { ordinal: 0, name: "Play", action_type: "File", path: program.clone(),
-        arguments: arguments.clone(), working_dir: work.clone(), is_play_action: true }
-    let _ = playcaddy.launch.plan_action(0, action, install) catch { _ => fail AppError.InvalidAction }
-    form.actions.push(playcaddy.model.ActionForm { name: "Play", path: program, arguments, working_dir: work, is_play: true })
+    let ways: Vec<(str, str)> = []
+    for way in input.launches {
+        if !title_allowed(way.name.trim()) { fail AppError.InvalidAction }
+        ways.push((if ways.is_empty() { "Play" } else { way.name.trim() }, argument_line(way.arguments)?))
+    }
+    if ways.is_empty() { ways.push(("Play", if emulated { rom_arguments(input.emulator_args_template, rom)? } else { input.arguments.trim() })) }
+    for i in 0..ways.len() {
+        let (called, arguments) = ways[i]
+        let action = playcaddy.model.LaunchAction { ordinal: i.to_i64(), name: called.clone(), action_type: "File", path: program.clone(),
+            arguments: arguments.clone(), working_dir: work.clone(), is_play_action: i == 0 }
+        let _ = playcaddy.launch.plan_action(0, action, install) catch { _ => fail AppError.InvalidAction }
+        form.actions.push(playcaddy.model.ActionForm { name: called.clone(), path: program.clone(), arguments: arguments.clone(), working_dir: work.clone(), is_play: i == 0 })
+    }
     if emulated { form.roms.push(playcaddy.model.NamedTarget { name: form.name.clone(), target: rom }) }
     form
 }

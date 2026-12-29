@@ -189,6 +189,25 @@ int pc_gui_set_borderless(void *host_handle, int enable)
 
 #include <xinput.h>
 
+// The documented XInputGetState leaves out the Guide button (0x0400). Its twin with the button is exported by
+// ordinal 100 alone, from XInput 1.4, and its state may carry one more word at the end. Looked for once, in System32
+// only; without it everything else works as before.
+typedef DWORD (WINAPI *pad_reader)(DWORD slot, XINPUT_STATE *state);
+static DWORD read_pad(DWORD slot, XINPUT_STATE *state)
+{
+    static pad_reader with_guide;
+    static int looked;
+    if (!looked) {
+        looked = 1;
+        HMODULE library = LoadLibraryExW(L"xinput1_4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (library) { with_guide = (pad_reader)(void *)GetProcAddress(library, (LPCSTR)(uintptr_t)100); }
+    }
+    union { XINPUT_STATE state; uint8_t room[64]; } raw = {0};
+    const DWORD result = with_guide ? with_guide(slot, &raw.state) : XInputGetState(slot, &raw.state);
+    *state = raw.state;
+    return result;
+}
+
 // Return the digital XInput mask plus the left stick in a single sample.
 uint64_t pc_gui_pad(void)
 {
@@ -198,7 +217,7 @@ uint64_t pc_gui_pad(void)
     if (now < retry) return 0;
     for (DWORD i = 0; i < XUSER_MAX_COUNT; ++i) {
         XINPUT_STATE state;
-        if (XInputGetState(slot, &state) == ERROR_SUCCESS) {
+        if (read_pad(slot, &state) == ERROR_SUCCESS) {
             return (1ULL << 48) | state.Gamepad.wButtons | ((uint64_t)(uint16_t)state.Gamepad.sThumbLX << 16)
                  | ((uint64_t)(uint16_t)state.Gamepad.sThumbLY << 32);
         }

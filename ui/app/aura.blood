@@ -39,6 +39,29 @@ priv fn aura_key(mut live: Live, key: ui.KeyIn, mods: playcaddy.navigation.KeyMo
     true
 }
 
+// The Guide button brings PlayCaddy back in front from the sofa, where there is no keyboard to do it with.
+
+priv const GUIDE: u64 = 0x0400
+
+/// Whether the controller is listened to behind another window. Never with a game running, which owns the button and the screen.
+priv fn guide_watched(live: Live) -> bool {
+    !live.focused && !live.offscreen && !live.quit && fullscreen(live) && live.state.playing_game_id.is_none() && live.launching.is_none()
+}
+
+/// True on the press. One held since before the window went behind is not a press, and no other button is looked at.
+priv fn guide_returns(mut live: Live, bits: u64) -> bool {
+    if !guide_watched(live) {
+        live.guide_down = .None
+        return false
+    }
+    let down = bits & GUIDE != 0
+    let pressed = down && live.guide_down == .Some(false)
+    live.guide_down = .Some(down)
+    // What is still held on arrival does nothing there.
+    if pressed { live.wait_neutral = true }
+    pressed
+}
+
 /// The other keys that mean something on the sofa. Everything else the shell knows is for screens it no longer draws.
 priv fn shell_key(key: ui.KeyIn, ctrl: bool) -> bool {
     match key {
@@ -61,7 +84,9 @@ priv fn aura_pad(mut live: Live, actions: Vec<playcaddy.navigation.NavigationAct
         let button: Option<playcaddy.renderer.AuraButton> = match action {
             .Move(dir) => .Some(match dir { .Up => .Up, .Down => .Down, .Left => .Left, .Right => .Right }),
             .Activate => .Some(.A), .Back => .Some(.B), .ContextMenu => .Some(.X), .ToggleFavorite => .Some(.Y),
-            .ShoulderPrev => .Some(.Lb), .ShoulderNext => .Some(.Rb), .ToggleDetails | .Guide => .Some(.Menu), _ => .None,
+            .ShoulderPrev => .Some(.Lb), .ShoulderNext => .Some(.Rb), .ToggleDetails => .Some(.Menu),
+            // It only brings the window back (`guide_returns`), and here it is already in front.
+            .Guide => continue, _ => .None,
         }
         if button is .Some(b) { aura_press(mut live, b, now, action is .Move { .. } && live.pad.is_repeating()) }
         else if live.state.chrome.aura.layer == .None {
@@ -112,6 +137,20 @@ priv fn aura_use(mut live: Live, button: playcaddy.renderer.AuraButton, repeated
             use_settings(mut live, button, repeated)
             return true
         },
+        .Filters | .Audio | .Power => {
+            if button == .Menu {
+                // The same button that opened the menu closes all of it, back to the game he was on.
+                live.state.chrome.aura.layer = .None
+                live.full.dispatch_action(.Back, now)
+                return true
+            }
+            match live.state.chrome.aura.layer {
+                .Filters => use_filters(mut live, button, now),
+                .Audio => use_audio(mut live, button, repeated),
+                _ => use_power(mut live, button, now),
+            }
+            return true
+        },
     }
     let reading = screen == .GameDetail && live.full.game_detail_model() is .Some(model) && model.achievements_expanded
     match button {
@@ -120,6 +159,11 @@ priv fn aura_use(mut live: Live, button: playcaddy.renderer.AuraButton, repeated
         .B if !reading && screen == .HomeHub && live.full.home_hub_model().focus_on_hero => live.full.open_library_strip(now),
         .B | .Menu => return false,
         _ if reading => {},
+        .A if screen == .QuickMenu => {
+            live.full.dispatch_action(.Activate, now)
+            open_menu_entry(mut live)
+        },
+        .X if screen == .LibraryStrip && !live.state.chrome.aura.filter.is_empty() => live.full.apply_filter(preset_filter(live, 0)),
         .Down if screen == .LibraryStrip => {
             if repeated { return true }
             live.state.chrome.aura.cursor = live.state.chrome.aura.preset ?? 0
@@ -146,16 +190,33 @@ priv fn open_layer(mut live: Live, layer: playcaddy.renderer.AuraLayer) {
     live.state.chrome.aura.tab = 0
 }
 
+/// The three entries of the menu that open over it. It stays on the entry, so going back lands there.
+priv fn open_menu_entry(mut live: Live) {
+    if live.full.screen != .QuickMenu { return }
+    match live.full.quick_menu_model().selected_item {
+        .Filters => {
+            open_layer(mut live, .Filters)
+            live.state.chrome.aura.cursor = filter_rows(live).find_index({ row => row.0 == .Preset(live.state.chrome.aura.preset ?? 0) }) ?? 0
+        },
+        .Audio => open_layer(mut live, .Audio),
+        .Power => {
+            open_layer(mut live, .Power)
+            live.state.chrome.aura.power = playcaddy.renderer.AuraPower {}
+            power_probe(mut live, 0)
+        },
+        _ => {},
+    }
+}
+
 priv fn use_presets(mut live: Live, button: playcaddy.renderer.AuraButton, repeated: bool) {
-    // "Ocultos" closes the list and has no place in the living room.
-    let count = live.state.chrome.presets.len() - (if live.state.chrome.presets.any({ p => p.label == "Ocultos" }) { 1 } else { 0 })
+    let count = live.state.chrome.aura.presets.len()
     let at = live.state.chrome.aura.cursor
     match button {
         .Left | .Lb => { live.state.chrome.aura.cursor = at.saturating_sub(1) },
-        .Right | .Rb => { live.state.chrome.aura.cursor = std.num.min(at + 1, count - 1) },
+        .Right | .Rb => { live.state.chrome.aura.cursor = std.num.min(at + 1, count.saturating_sub(1)) },
         .A => {
             live.state.chrome.aura.layer = .None
-            live.full.apply_filter(preset_filter(live, at))
+            choose_room_filter(mut live, at)
         },
         .Up | .B if !repeated => { live.state.chrome.aura.layer = .None },
         _ => {},
@@ -163,9 +224,320 @@ priv fn use_presets(mut live: Live, button: playcaddy.renderer.AuraButton, repea
 }
 
 priv fn preset_filter(live: Live, i: u64) -> playcaddy.fullscreen.FullscreenFilter {
-    let filter = playcaddy.fullscreen.FullscreenFilter { installed_only: i == 1, favorites_only: i == 2, played_only: i == 3 }
+    // His order is not part of a filter: it stays when one is applied or taken away.
+    let filter = playcaddy.fullscreen.FullscreenFilter { installed_only: i == 1, favorites_only: i == 2, played_only: i == 3, sort_by: live.full.filter.sort_by, sort_dir: live.full.filter.sort_dir }
     if i > 3 && live.state.chrome.presets.get_view(i) is .Some(preset) { filter.source_plugin = preset.label.clone() }
     filter
+}
+
+// The menu's own panels: filters, audio and power
+
+@derive(Copy, Eq)
+priv enum FilterPick { Preset(u64), More }
+
+// The filters he saved or brought, among the app's own views. `live.facets.saved` keeps them already read.
+
+priv const ROOM_VIEWS: [str; 4] = ["fullscreen.view_all", "fullscreen.view_installed", "fullscreen.view_favorites", "fullscreen.view_recent"]
+
+/// Everything the library can be narrowed to from the sofa: the four views, his filters and the stores.
+priv fn room_filters(live: Live) -> Vec<playcaddy.renderer.AuraFilter> {
+    let w = live.state.chrome.words
+    let own = live.state.chrome.presets
+    let rows: Vec<playcaddy.renderer.AuraFilter> = []
+    for i in 0..own.len() {
+        if i == ROOM_VIEWS.len() {
+            for saved in live.facets.saved {
+                rows.push(playcaddy.renderer.AuraFilter { id: saved.preset.id, label: saved.preset.name.clone(), missing: saved.preset.unapplied.len(),
+                    count: if saved.count is .Some(n) { playcaddy.renderer.grouped(n) } else { "" } })
+            }
+        }
+        // It closes the list and has no place in the living room.
+        if own[i].label == "Ocultos" { continue }
+        rows.push(playcaddy.renderer.AuraFilter { at: i, label: if i < ROOM_VIEWS.len() { w.say(ROOM_VIEWS[i]) } else { own[i].label.clone() }, count: playcaddy.renderer.grouped(own[i].count) })
+    }
+    rows
+}
+
+priv fn room_filter(live: Live, row: playcaddy.renderer.AuraFilter) -> playcaddy.fullscreen.FullscreenFilter {
+    if row.id == 0 { return preset_filter(live, row.at) }
+    playcaddy.fullscreen.FullscreenFilter { preset_id: row.id, sort_by: live.full.filter.sort_by, sort_dir: live.full.filter.sort_dir }
+}
+
+/// Applies the row he sees at that place. A saved filter is found again by its number, not by where it stood.
+priv fn choose_room_filter(mut live: Live, i: u64) {
+    let .Some(row) = live.state.chrome.aura.presets.get_cloned(i) else { return }
+    if row.id == 0 { return live.full.apply_filter(preset_filter(live, row.at)) }
+    let .Some(at) = live.facets.saved.find_index({ s => s.preset.id == row.id }) else { return }
+    let games = live.desktop.preset_games(live.facets.saved[at].preset)
+    live.facets.saved[at].count = .Some(games.len())
+    live.full.apply_preset(row.id, games)
+}
+
+/// They have arrived or changed. One that cannot be read would show everything, and the hidden games stay out of the living room.
+priv fn saved_filters_read(mut live: Live) {
+    let saved: Vec<SavedFilter> = []
+    if live.desktop.facets.is_loaded() {
+        for row in live.facets.presets {
+            if row.is_hidden { continue }
+            let preset = live.desktop.facets.index.read_preset(row.id, row.name, row.is_own, row.rules)
+            if preset.view == "hidden" || preset.unapplied.contains(playcaddy.desktop.Unapplied.Unreadable) || preset.picks.any({ p => p.facet == .Hidden }) { continue }
+            saved.push(SavedFilter { preset })
+        }
+    }
+    live.facets.saved = move saved
+    saved_filters_renew(mut live)
+}
+
+/// The library changed: the counts are old, and the filter in force is followed again.
+priv fn saved_filters_renew(mut live: Live) {
+    for saved in mut live.facets.saved { saved.count = .None }
+    let id = live.full.filter.preset_id
+    if id == 0 { return }
+    if live.facets.saved.find_index({ s => s.preset.id == id }) is .Some(at) {
+        let games = live.desktop.preset_games(live.facets.saved[at].preset)
+        live.facets.saved[at].count = .Some(games.len())
+        live.full.renew_preset(games)
+    } else {
+        // It was deleted or hidden: the whole library, in the order he had.
+        live.full.filter = playcaddy.fullscreen.FullscreenFilter { sort_by: live.full.filter.sort_by, sort_dir: live.full.filter.sort_dir }
+        live.full.renew_preset([])
+    }
+}
+
+/// One count a frame, and only while the list is in sight.
+priv fn saved_filters_count(mut live: Live) {
+    if !(live.state.chrome.aura.layer is .Presets | .Filters) { return }
+    let .Some(at) = live.facets.saved.find_index({ s => s.count.is_none() }) else { return }
+    live.facets.saved[at].count = .Some(live.desktop.preset_games(live.facets.saved[at].preset).len())
+    aura_sync(mut live)
+    live.state.frame.mark_dirty()
+}
+
+/// Puts the rows on show. The cursor stays on the filter it was on, wherever that is now.
+priv fn room_filters_show(mut live: Live) {
+    let rows = room_filters(live)
+    let old = std.mem.take(mut live.state.chrome.aura.presets)
+    let cursor = live.state.chrome.aura.cursor
+    if live.state.chrome.aura.layer is .Presets | .Filters {
+        if old.get_view(cursor) is .Some(on) {
+            live.state.chrome.aura.cursor = rows.find_index({ r => r.id == on.id && (r.id != 0 || r.label == on.label) }) ?? 0
+        } else if !old.is_empty() { live.state.chrome.aura.cursor = rows.len() }
+    }
+    live.state.chrome.aura.presets = move rows
+}
+
+/// Every saved filter with its games, the one in force marked. The first row is the way out of it.
+priv fn filter_rows(live: Live) -> Vec<(FilterPick, playcaddy.renderer.AuraRow)> {
+    let w = live.state.chrome.words
+    let here = live.state.chrome.aura.preset
+    let clear = !live.state.chrome.aura.filter.is_empty()
+    let icons = [playcaddy.renderer.ICON_LIBRARY, playcaddy.renderer.ICON_INSTALLED, playcaddy.renderer.ICON_STAR, playcaddy.renderer.ICON_CLOCK]
+    let rows: Vec<(FilterPick, playcaddy.renderer.AuraRow)> = []
+    let own = live.state.chrome.aura.presets
+    for i in 0..own.len() {
+        let facts: Vec<str> = []
+        if here == .Some(i) && clear { facts.push(w.say("fullscreen.filter_active")) }
+        if !own[i].count.is_empty() { facts.push(own[i].count.clone()) }
+        if own[i].missing > 0 { facts.push(w.fill("fullscreen.filter_partly", "count", "${own[i].missing}")) }
+        rows.push((.Preset(i), playcaddy.renderer.AuraRow {
+            icon: if i == 0 && clear { playcaddy.renderer.ICON_CLOSE } else if own[i].id != 0 { playcaddy.renderer.ICON_FILTER } else if own[i].at < icons.len() { icons[own[i].at].clone() } else { "\u{E719}" },
+            label: if i == 0 && clear { w.say("fullscreen.filter_clear") } else { own[i].label.clone() },
+            note: std.text.join(facts, " · ") }))
+    }
+    rows.push((.More, playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_FILTER, label: w.say("fullscreen.filter_more") }))
+    rows
+}
+
+priv fn use_filters(mut live: Live, button: playcaddy.renderer.AuraButton, now: u64) {
+    let rows = filter_rows(live)
+    let at = live.state.chrome.aura.cursor
+    match button {
+        .Up | .Down => { live.state.chrome.aura.cursor = (at + (if button == .Up { rows.len() - 1 } else { 1 })) % rows.len() },
+        .B => { live.state.chrome.aura.layer = .None },
+        .A if at < rows.len() => {
+            live.state.chrome.aura.layer = .None
+            // Filters are about the library, whatever screen the menu was opened from.
+            live.full.open_library_strip(now)
+            match rows[at].0 {
+                .Preset(i) => choose_room_filter(mut live, i),
+                .More => live.full.open_filter_drawer(),
+            }
+        },
+        _ => {},
+    }
+}
+
+@derive(Copy, Eq)
+priv enum AudioRow { Effects, Music, Trailers, Background, Mute }
+
+priv const AUDIO_ROWS: [AudioRow; 5] = [.Effects, .Music, .Trailers, .Background, .Mute]
+
+priv fn audio_rows(live: Live) -> Vec<playcaddy.renderer.AuraRow> {
+    let w = live.state.chrome.words
+    let s = live.settings.saved()
+    [match row {
+        .Effects => playcaddy.renderer.AuraRow { label: w.say("fullscreen.audio_effects"), value: .Level(s.sfx_volume) },
+        .Music => playcaddy.renderer.AuraRow { label: w.say("fullscreen.audio_music"), note: w.say("fullscreen.audio_music_none"), value: .Level(s.ost_volume) },
+        .Trailers => playcaddy.renderer.AuraRow { label: w.say("fullscreen.audio_trailers"), note: w.say("fullscreen.audio_trailers_none"), value: .Level(s.trailer_volume) },
+        .Background => playcaddy.renderer.AuraRow { label: w.say("fullscreen.audio_background"), value: .Flag(s.mute_in_background) },
+        .Mute => playcaddy.renderer.AuraRow { label: w.say("fullscreen.audio_mute"), value: .Flag(live.full.audio.muted) },
+    } for row in AUDIO_ROWS]
+}
+
+/// One step of a level, in percent, without leaving its range.
+priv fn level_step(now: u64, up: bool) -> u64 { if up { std.num.min(100, now + playcaddy.renderer.LEVEL_STEP) } else { now.saturating_sub(playcaddy.renderer.LEVEL_STEP) } }
+
+priv fn use_audio(mut live: Live, button: playcaddy.renderer.AuraButton, repeated: bool) {
+    let at = live.state.chrome.aura.cursor
+    match button {
+        .Up | .Down => { live.state.chrome.aura.cursor = (at + (if button == .Up { AUDIO_ROWS.len() - 1 } else { 1 })) % AUDIO_ROWS.len() },
+        .B => { live.state.chrome.aura.layer = .None },
+        .Left | .Right | .A => {
+            let s = live.settings.saved()
+            let row = AUDIO_ROWS[at]
+            let level: Option<u64> = match row { .Effects => .Some(s.sfx_volume), .Music => .Some(s.ost_volume), .Trailers => .Some(s.trailer_volume), _ => .None }
+            if level is .Some(n) { if button != .A { set_level(mut live, row, level_step(n, button == .Right)) } }
+            else if repeated { }
+            else if row == .Mute { live.full.toggle_audio_mute() }
+            else { set_background(mut live, !s.mute_in_background) }
+        },
+        _ => {},
+    }
+}
+
+/// The levels are his settings and outlive every theme.
+priv fn set_level(mut live: Live, row: AudioRow, percent: u64) {
+    let next = live.settings.saved().to_owned()
+    let to = std.num.min(100, percent)
+    match row {
+        .Effects => { next.sfx_volume = to },
+        .Music => { next.ost_volume = to },
+        .Trailers => { next.trailer_volume = to },
+        _ => return,
+    }
+    audio_save(mut live, move next)
+}
+
+priv fn set_background(mut live: Live, on: bool) {
+    let next = live.settings.saved().to_owned()
+    next.mute_in_background = on
+    audio_save(mut live, move next)
+}
+
+priv fn audio_save(mut live: Live, move next: playcaddy.settings.AppSettings) {
+    let before = live.settings.saved().to_settings_entries()
+    if (try live.settings.update_draft(move next)).is_ok() { settings_save(mut live, before) } else { live.message = "Ajuste no válido" }
+}
+
+// Power
+
+priv const POWER_ROWS: [playcaddy.model.FullscreenPowerAction; 5] = [.Sleep, .Hibernate, .Restart, .Shutdown, .Minimize]
+/// How long the PC may take to say whether it can.
+priv const POWER_WAIT_MS: u64 = 3_000
+
+/// These end everything he has open, so a second panel asks first.
+priv fn power_asks(action: playcaddy.model.FullscreenPowerAction) -> bool { action is .Restart | .Shutdown }
+
+priv fn power_panel(live: Live) -> playcaddy.renderer.AuraPanel {
+    let w = live.state.chrome.words
+    let view = live.state.chrome.aura
+    if view.power.asking is .Some(i) {
+        let off = POWER_ROWS[i] == .Shutdown
+        return playcaddy.renderer.AuraPanel { title: w.say(if off { "fullscreen.power_shutdown_ask" } else { "fullscreen.power_restart_ask" }), note: w.say("fullscreen.power_ask_note"), cursor: view.cursor,
+            rows: [playcaddy.renderer.AuraRow { icon: "\u{E72B}", label: w.say("fullscreen.power_no") },
+                playcaddy.renderer.AuraRow { icon: power_icon(POWER_ROWS[i]), label: w.say(if off { "fullscreen.power_shutdown_yes" } else { "fullscreen.power_restart_yes" }) }] }
+    }
+    let rows: Vec<playcaddy.renderer.AuraRow> = []
+    for i in 0..POWER_ROWS.len() {
+        let off = view.power.known[i] == .Some(false)
+        rows.push(playcaddy.renderer.AuraRow { icon: power_icon(POWER_ROWS[i]), off, label: w.say(match POWER_ROWS[i] {
+            .Sleep => "fullscreen.power_sleep", .Hibernate => "fullscreen.power_hibernate", .Restart => "fullscreen.power_restart", .Shutdown => "fullscreen.power_shutdown", .Minimize => "fullscreen.power_minimize" }),
+            note: if off { w.say("fullscreen.power_none") } else if view.power.go == .Some(i) { w.say("fullscreen.power_wait") } else { "" } })
+    }
+    playcaddy.renderer.AuraPanel { title: w.say("fullscreen.power"), rows, cursor: view.cursor }
+}
+
+priv fn power_icon(action: playcaddy.model.FullscreenPowerAction) -> str {
+    match action { .Sleep => "\u{E708}", .Hibernate => "\u{E7B8}", .Restart => "\u{E72C}", .Shutdown => "\u{E7E8}", .Minimize => "\u{E921}" }
+}
+
+/// Asks the PC whether it can. Nothing happens yet.
+priv fn power_probe(mut live: Live, i: u64) {
+    live.drawer.power = .None
+    live.state.chrome.aura.power.probing = .Some(i)
+    live.state.chrome.aura.power.since = 0
+    drawer_ask(mut live, .FullscreenPower(POWER_ROWS[i], false))
+}
+
+priv fn use_power(mut live: Live, button: playcaddy.renderer.AuraButton, now: u64) {
+    let power = live.state.chrome.aura.power
+    let at = live.state.chrome.aura.cursor
+    let count: u64 = if power.asking.is_some() { 2 } else { POWER_ROWS.len() }
+    match button {
+        .Up | .Down => { live.state.chrome.aura.cursor = (at + (if button == .Up { count - 1 } else { 1 })) % count },
+        .B => {
+            live.state.chrome.aura.power.go = .None
+            if power.asking is .Some(i) { power_list(mut live, i) } else { live.state.chrome.aura.layer = .None }
+        },
+        .A if power.go.is_none() => {
+            if power.asking is .Some(i) {
+                power_list(mut live, i)
+                if at == 1 { power_go(mut live, i) }
+            } else if power.known[at] == .Some(false) { }
+            else if power_asks(POWER_ROWS[at]) {
+                live.state.chrome.aura.power.asking = .Some(at)
+                // On "No": a second press by habit turns nothing off.
+                live.state.chrome.aura.cursor = 0
+            } else { power_go(mut live, at) }
+        },
+        _ => {},
+    }
+}
+
+priv fn power_list(mut live: Live, at: u64) {
+    live.state.chrome.aura.power.asking = .None
+    live.state.chrome.aura.cursor = at
+}
+
+/// He pressed it. The answer to a fresh question lets it through; an older one never does.
+priv fn power_go(mut live: Live, i: u64) {
+    live.state.chrome.aura.power.go = .Some(i)
+    power_probe(mut live, i)
+}
+
+/// Takes in the PC's answers one by one. True when the panel says something new.
+priv fn power_follow(mut live: Live, now: u64) -> bool {
+    let power = live.state.chrome.aura.power
+    // Closed, or another window in front: what he pressed no longer counts.
+    if live.state.chrome.aura.layer != .Power || !live.focused || !live.full.accepts_input() {
+        live.state.chrome.aura.power.probing = .None
+        live.state.chrome.aura.power.go = .None
+        return power.go.is_some()
+    }
+    let .Some(i) = power.probing else { return false }
+    let answer: Option<bool> = if live.drawer.power is .Some((action, ok)) && action == POWER_ROWS[i] { .Some(ok) } else { .None }
+    if answer.is_none() {
+        if power.since == 0 {
+            live.state.chrome.aura.power.since = now
+            return false
+        }
+        if now - power.since < POWER_WAIT_MS { return false }
+    }
+    live.state.chrome.aura.power.probing = .None
+    live.state.chrome.aura.power.go = .None
+    if answer is .Some(ok) { live.state.chrome.aura.power.known[i] = .Some(ok) }
+    if power.go == .Some(i) {
+        if answer == .Some(true) {
+            drawer_ask(mut live, .FullscreenPower(POWER_ROWS[i], true))
+            // Whatever he wakes up to is the game he left, not this panel.
+            live.state.chrome.aura.layer = .None
+            live.full.dispatch_action(.Back, now)
+        } else if answer.is_none() { live.message = live.state.chrome.words.say("fullscreen.power_lost") }
+        return true
+    }
+    // The first round goes through all of them, one question at a time.
+    if i + 1 < POWER_ROWS.len() { power_probe(mut live, i + 1) }
+    answer == .Some(false)
 }
 
 @derive(Copy, Eq)
@@ -265,7 +637,7 @@ priv fn setting_rows(live: Live, tab: u64) -> Vec<(AuraSetting, playcaddy.render
     let own = live.state.chrome.aura.prefs
     match tab {
         0 => [(.Sfx, playcaddy.renderer.AuraRow { label: "Efectos de sonido", value: .Flag(m.sfx) }),
-            (.Volume, playcaddy.renderer.AuraRow { label: "Volumen", value: .Share(m.sfx_volume) }),
+            (.Volume, playcaddy.renderer.AuraRow { label: "Volumen", value: .Level(s.sfx_volume) }),
             (.MoveSound, playcaddy.renderer.AuraRow { label: "Sonido al moverte", value: .Flag(m.sfx_navigation) }),
             (.PickSound, playcaddy.renderer.AuraRow { label: "Sonido al elegir", value: .Flag(m.sfx_activation) })],
         1 => [(.Motion, playcaddy.renderer.AuraRow { label: "Animaciones", value: .Flag(!s.reduced_motion) }),
@@ -294,7 +666,7 @@ priv fn use_settings(mut live: Live, button: playcaddy.renderer.AuraButton, repe
         .B | .Menu => { live.state.chrome.aura.layer = .None },
         .Left | .Right | .A => {
             let row = setting_rows(live, view.tab)[view.cursor].clone()
-            if repeated && !(row.1.value is .Share(_)) { return }
+            if repeated && !(row.1.value is .Share(_) | .Level(_)) { return }
             let applied: Option<()> = try adjust_aura(mut live, move row, if button == .Left { -1.0 } else { 1.0 })
             if applied.is_none() { live.message = "Ajuste no válido" }
         },
@@ -325,11 +697,12 @@ priv fn adjust_aura(mut live: Live, move row: (AuraSetting, playcaddy.renderer.A
             settings_save(mut live, before)
             live.editor.set_accessibility(access)
         },
-        .Sfx | .Volume | .MoveSound | .PickSound | .Home => {
-            let path = match row.0 { .Sfx => "media.sfx.enabled", .Volume => "media.sfx.volume", .MoveSound => "media.sfx.navigation", .PickSound => "media.sfx.activation", _ => "layout.home.home_hub" }
+        // The same level as in the menu.
+        .Volume => { if row.1.value is .Level(n) { set_level(mut live, .Effects, level_step(n, way > 0.0)) } },
+        .Sfx | .MoveSound | .PickSound | .Home => {
+            let path = match row.0 { .Sfx => "media.sfx.enabled", .MoveSound => "media.sfx.navigation", .PickSound => "media.sfx.activation", _ => "layout.home.home_hub" }
             live.console_tokens.put(path, match row.1.value {
                 .Flag(on) => .Flag(!on),
-                .Share(n) => .Number(playcaddy.renderer.stepped(n + way * 0.1, 0.0, 1.0, 0.1).to_f64()),
                 _ => return,
             })
         },
@@ -348,19 +721,27 @@ priv fn aura_message(mut live: Live, msg: playcaddy.renderer.AuraMsg, now: u64) 
     }
     let layer = live.state.chrome.aura.layer
     let own = msg is .Press(_) || match layer {
-        .Presets => msg is .Preset(_), .Options | .Actions => msg is .Row(_) | .Step(_, _), .Settings => msg is .Row(_) | .Step(_, _) | .Tab(_),
+        .Presets => msg is .Preset(_), .Options | .Actions | .Filters | .Power => msg is .Row(_) | .Step(_, _), .Audio => msg is .Row(_) | .Level(_, _),
+        .Settings => msg is .Row(_) | .Step(_, _) | .Tab(_) | .Level(_, _),
         .None => !(live.full.screen is .QuickMenu | .FilterDrawer) || msg is .Row(_) | .Step(_, _),
     }
     if !own { return }
     match msg {
         .Press(button) => aura_press(mut live, button, now),
         .Step(i, up) if live.full.screen == .FilterDrawer => live.full.step_filter_row(i, !up),
-        .Row(i) | .Step(i, _) if layer is .Options | .Actions | .Settings => {
+        .Level(i, percent) => {
+            let volume = layer == .Settings && live.state.chrome.aura.tab == 0 && i == 1
+            if !volume && (layer != .Audio || i >= AUDIO_ROWS.len()) { return }
+            live.state.chrome.aura.cursor = i
+            set_level(mut live, if volume { .Effects } else { AUDIO_ROWS[i] }, percent)
+        },
+        .Row(i) | .Step(i, _) if layer is .Options | .Actions | .Settings | .Filters | .Audio | .Power => {
             live.state.chrome.aura.cursor = i
             aura_press(mut live, if msg is .Step(_, false) { .Left } else { .A }, now)
         },
         .Row(i) | .Step(i, _) | .Action(i) if live.full.screen is .QuickMenu | .FilterDrawer | .GameDetail => {
             panel_click(mut live, .PanelRow(i), now)
+            open_menu_entry(mut live)
         },
         .Action(_) => { if live.full.focused_game_id() is .Some(id) { live.full.activate_game_primary(id) } },
         .Tab(i) => {
@@ -369,7 +750,7 @@ priv fn aura_message(mut live: Live, msg: playcaddy.renderer.AuraMsg, now: u64) 
         },
         .Preset(i) => {
             live.state.chrome.aura.layer = .None
-            live.full.apply_filter(preset_filter(live, i))
+            choose_room_filter(mut live, i)
         },
         .Shelf(i) => live.full.point_home(i, 0),
         .Card(i) => {
@@ -403,18 +784,25 @@ priv fn aura_sync(mut live: Live) {
     launch_follow(mut live)
     // Its game has gone, no longer has several ways to start, or has them replaced.
     if live.state.chrome.aura.layer == .Actions && !(live.full.focused_game_id() is .Some(id) && offers_choice(live, id)) { live.state.chrome.aura.layer = .None }
-    let panel = aura_panel(live)
-    let preset: Option<u64> = .None
-    for i in 0..live.state.chrome.presets.len() {
-        if preset.is_none() && preset_filter(live, i) == live.full.filter { preset = .Some(i) }
+    let saved = live.settings.saved()
+    live.full.set_user_audio(saved.sfx_volume.to_f32() / 100.0, saved.ost_volume.to_f32() / 100.0, saved.mute_in_background)
+    room_filters_show(mut live)
+    let preset = live.state.chrome.aura.presets.find_index({ row => room_filter(live, row) == live.full.filter })
+    live.state.chrome.aura.preset = preset
+    live.state.chrome.aura.filter = match preset {
+        .Some(0) => "",
+        .Some(i) => live.state.chrome.aura.presets[i].label.clone(),
+        .None => if live.full.filter.query.is_empty() { live.state.chrome.words.say("fullscreen.filter_own") } else { "“${live.full.filter.query}”" },
     }
+    live.state.chrome.aura.glyphs = live.pad.glyphs
+    // It shows the filter in force, so it comes after it.
+    let panel = aura_panel(live)
     live.state.chrome.aura.base = base
     live.state.chrome.aura.shelf = move shelf
     live.state.chrome.aura.actions = move actions
     live.state.chrome.aura.action = action
     live.state.chrome.aura.awards_open = reading
     live.state.chrome.aura.panel = move panel
-    live.state.chrome.aura.preset = preset
     live.state.chrome.aura.zoom = live.settings.saved().font_scale.to_f32()
 }
 
@@ -463,6 +851,9 @@ priv fn aura_panel(live: Live) -> Option<playcaddy.renderer.AuraPanel> {
         let name = if live.rows.get_view(live.state.metadata.game_id) is .Some(game) { game.name.clone() } else { "" }
         return .Some(playcaddy.renderer.AuraPanel { title: "Iniciar con", note: name, rows: [row.1.clone() for row in action_rows(live)], cursor: view.cursor })
     }
+    if view.layer == .Filters { return .Some(playcaddy.renderer.AuraPanel { title: live.state.chrome.words.say("fullscreen.filters"), rows: [row.1.clone() for row in filter_rows(live)], cursor: view.cursor }) }
+    if view.layer == .Audio { return .Some(playcaddy.renderer.AuraPanel { title: live.state.chrome.words.say("fullscreen.audio"), note: live.state.chrome.words.say("fullscreen.audio_note"), rows: audio_rows(live), cursor: view.cursor }) }
+    if view.layer == .Power { return .Some(power_panel(live)) }
     if view.layer == .Options {
         let .Some(id) = live.full.focused_game_id() else { return .None }
         let .Some(game) = live.rows.get_view(id) else { return .None }
@@ -477,7 +868,9 @@ priv fn aura_panel(live: Live) -> Option<playcaddy.renderer.AuraPanel> {
                 rows.push(match entry.item {
                     .SwitchToDesktop => playcaddy.renderer.AuraRow { icon: "\u{E7F4}", label: "Modo escritorio" },
                     .ToggleActivityDrawer => playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_ACTIVITY, label: "Actividad" },
-                    .ToggleAudioMute => playcaddy.renderer.AuraRow { icon: "\u{E767}", label: "Sonido", value: .Flag(!menu.is_muted) },
+                    .Filters => playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_FILTER, label: live.state.chrome.words.say("fullscreen.filters"), note: view.filter.clone() },
+                    .Audio => playcaddy.renderer.AuraRow { icon: if menu.is_muted { "\u{E74F}" } else { "\u{E767}" }, label: live.state.chrome.words.say("fullscreen.audio"), note: if menu.is_muted { live.state.chrome.words.say("fullscreen.audio_muted") } else { "" } },
+                    .Power => playcaddy.renderer.AuraRow { icon: "\u{E945}", label: live.state.chrome.words.say("fullscreen.power") },
                     .GoHomeHub => playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_HOME, label: "Inicio" },
                     .GoLibraryStrip => playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_LIBRARY, label: "Biblioteca" },
                     .OpenSettings => playcaddy.renderer.AuraRow { icon: playcaddy.renderer.ICON_SETTINGS, label: "Ajustes" },
@@ -576,6 +969,12 @@ priv fn aura_tick(mut live: Live, mut sh: ui.Window, now: u64) needs { ui.Window
         live.clock_due = now + CLOCK_MS
         live.pending.push(.Aura(.Clock))
     }
+    if live.state.chrome.aura.glyphs != live.pad.glyphs {
+        live.state.chrome.aura.glyphs = live.pad.glyphs
+        if fullscreen(live) { live.state.frame.mark_dirty() }
+    }
+    if fullscreen(live) && power_follow(mut live, now) { project(mut live) }
+    dossier_tick(mut live, now)
     if live.state.art.past.is_none() { live.past_until = 0 }
     else if live.past_until == 0 { live.past_until = now + FADE_MS }
     else if now >= live.past_until {

@@ -225,7 +225,8 @@ priv fn facts_page(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, lo
             }
             if cols == 1 { measures(t, look, g, d, f, mid, mut first, mut v) }
             if cols < 3 {
-                shelf(t, look, g, d, f, side, mut first, mut v)
+                shelf(t, look, g, d, f, side, mut first, mut v, s.chrome.words)
+                manage_parts(s, t, look, g, d, side, mut first, mut v)
                 plugin_sections(s, t, look, g.id, side, mut first, mut v)
             }
         }
@@ -238,7 +239,8 @@ priv fn facts_page(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, lo
         if cols > 2 {
             v.col("shelf", ui.Box { w: .Fixed(side) }) { v =>
                 let first = true
-                shelf(t, look, g, d, f, side, mut first, mut v)
+                shelf(t, look, g, d, f, side, mut first, mut v, s.chrome.words)
+                manage_parts(s, t, look, g, d, side, mut first, mut v)
                 plugin_sections(s, t, look, g.id, side, mut first, mut v)
             }
         }
@@ -345,14 +347,14 @@ priv fn length_note(played: i64, marks: Vec<(str, i64)>) -> str {
     "Llevas ${short_duration(played)}, más de lo que suele durar al completo."
 }
 
-priv fn shelf(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, f: ShownFields, width: f32, mut first: bool, mut v: ui.View<RendererMsg>) {
+priv fn shelf(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, f: ShownFields, width: f32, mut first: bool, mut v: ui.View<RendererMsg>, w: Words = Words {}) {
     if f.status {
         let state = if d.completion == "Not Played" { "" } else { d.completion.clone() }
         let value = if !g.is_favorite { state } else if state.is_empty() { "Favorito" } else { "$state · Favorito" }
         fact(mut v, look, mut first, "completion", Fact { label: "Estado", value, note: if d.play_count > 1 { "${d.play_count} partidas" } else { "" } })
     }
     let since = if d.added.is_empty() { "" } else { "En tu biblioteca desde el ${d.added}" }
-    if f.status && g.is_installed { fact(mut v, look, mut first, "size", Fact { label: "Instalado en este PC", value: if d.size.is_empty() { "Listo para jugar" } else { d.size.clone() }, note: d.directory.clone(), figure: true }) }
+    if f.status && g.is_installed { fact(mut v, look, mut first, "size", Fact { label: "Instalado en este PC", value: if !d.size.is_empty() { d.size.clone() } else if d.directory.is_empty() { "Listo para jugar" } else { w.say("storage.not_measured") }, note: d.directory.clone(), figure: true }) }
     if !d.features.is_empty() { section(mut v, look, mut first, "features", "Características") { v => tag_flow(mut v, t, look, "flow", d.features, width, 14) } }
     if !d.links.is_empty() {
         section(mut v, look, mut first, "links", "Enlaces") { v =>
@@ -364,6 +366,178 @@ priv fn shelf(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.
         v.text("since", since, look.note)
         // What plugins show may come after it.
         v.spacer("since-end", .Fill, .Fixed(26.0))
+    }
+}
+
+/// A copy of his saves that he is about to put back.
+@derive(Eq)
+pub struct RestoreReview {
+    /// Its day; empty when the copy does not say.
+    pub date: str = "",
+    pub files: Vec<str> = [],
+    pub all: bool = false,
+}
+
+/// `busy`: something of this is on its way. `good`: there is a copy and nothing newer to keep.
+@derive(Eq)
+pub struct SavesView {
+    pub text: str = "",
+    pub note: str = "",
+    pub good: bool = false,
+    pub busy: bool = false,
+    pub setup: bool = false,
+    pub restore: bool = false,
+    pub review: Option<RestoreReview> = .None,
+}
+
+@derive(Eq)
+pub struct ManageView {
+    pub open: bool = false,
+    /// "epic", "gog" or "amazon" when PlayCaddy can do it here; empty when it is done in the store.
+    pub direct: str = "",
+    pub busy: bool = false,
+    pub said: str = "",
+    /// It could not be done here, and `said` tells where it is done.
+    pub offer: bool = false,
+    pub moving: bool = false,
+    pub target: str = "",
+}
+
+@derive(Eq)
+pub struct DossierView { pub game: i64 = 0, pub manage: ManageView = ManageView {}, pub saves: Option<SavesView> = .None }
+
+/// The page of the game in its own store, among the links it came with. Never an address made up here.
+pub fn store_page(store: str, links: [WebLink]) -> Option<str> {
+    let hosts: Vec<str> = match store {
+        "Steam" => ["store.steampowered.com"], "Epic" => ["epicgames.com"], "GOG" => ["gog.com"], "Xbox" => ["xbox.com", "microsoft.com"],
+        "Ubisoft" => ["ubisoft.com", "ubi.com"], "EA" => ["ea.com"], "Battle.net" => ["battle.net", "blizzard.com"], "PlayStation" => ["playstation.com"], _ => [],
+    }
+    for link in links {
+        if !link.url.starts_with("https://") { continue }
+        let host = std.text.lower(host_name(link.url))
+        if hosts.any({ h => host == h || host.ends_with(".$h") }) { return .Some(link.url.clone()) }
+    }
+    .None
+}
+
+priv const REVIEW_FILES: u64 = 5
+priv const REVIEW_ALL: u64 = 200
+
+/// Under the facts: his saves, and what can be done with the installation.
+priv fn manage_parts(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut first: bool, mut v: ui.View<RendererMsg>) {
+    let own = s.chrome.aura.dossier
+    if own.game != g.id { return }
+    let w = s.chrome.words
+    if own.saves is .Some(saves) { section(mut v, look, mut first, "saves", w.say("saves.title")) { v => saves_part(t, look, w, saves, width, mut v) } }
+    if g.is_installed { section(mut v, look, mut first, "manage", w.say("manage.title")) { v => manage_part(t, look, w, g, d, own.manage, width, mut v) } }
+}
+
+priv fn saves_part(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, x: SavesView, width: f32, mut v: ui.View<RendererMsg>) {
+    let pill = v.style(ui.Style { bg: .Some(if x.good { look.pick } else { look.track }), radius: 13.0 })
+    v.col("body", ui.Box { gap: 10.0 }) { v =>
+        v.row("state", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(11.0, 0.0), style: pill }) { v =>
+            if x.good { v.text("mark", ICON_CHECK, look.icon) }
+            v.text("text", x.text, look.strong)
+        }
+        if !x.note.is_empty() { v.text_box("note", x.note, .Fill, .Hug, look.note) }
+        if x.review is .Some(r) { return review_part(t, look, w, r, width, mut v) }
+        v.row("actions", ui.Box { min_h: 36.0, align: .Center, gap: 10.0 }) { v =>
+            if x.busy { return }
+            if x.setup { return ghost_button(mut v, t, look, "setup", "", w.say("saves.setup"), Spot {}, tool_put("dossier.setup")) }
+            ghost_button(mut v, t, look, "backup", "", w.say("saves.backup"), Spot {}, tool_put("dossier.backup"))
+            if x.restore { word_button(mut v, t, look, "restore", w.say("saves.restore"), tool_put("dossier.check")) }
+        }
+    }
+}
+
+/// Everything he has to know before his saves are written over, in the page itself.
+priv fn review_part(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, r: RestoreReview, width: f32, mut v: ui.View<RendererMsg>) {
+    let ground = v.style(ui.Style { radius: t.radii.control, border_w: 1.0, border: .Some(ink_to_ui_color(t.palette.border)) })
+    v.col("review", ui.Box { gap: 8.0, pad: ui.Insets.all(14.0), style: ground }) { v =>
+        v.text_box("which", if r.date.is_empty() { w.say("saves.copy_latest") } else { w.fill("saves.copy_of", "date", r.date) }, .Fill, .Hug, look.strong)
+        v.text_box("warning", w.say("saves.overwrites"), .Fill, .Hug, look.body)
+        v.text_box("count", if r.files.len() == 1 { w.say("saves.file_one") } else { w.fill("saves.files", "count", grouped(r.files.len())) }, .Fill, .Hug, look.note)
+        let most = std.num.min(r.files.len(), if r.all { REVIEW_ALL } else { REVIEW_FILES })
+        for i in 0..most { v.text_box("file-$i", one_line(mut v, r.files[i], type_font(t, 0.88, ui.FACE_USER), width - 30.0), .Fill, .Hug, look.note) }
+        if r.files.len() > most { v.text_box("rest", "+ ${grouped(r.files.len() - most)}", .Fill, .Hug, look.note) }
+        if r.all { v.text_box("older", w.say("saves.older"), .Fill, .Hug, look.note) }
+        word_button(mut v, t, look, "copies", w.say(if r.all { "saves.copies_hide" } else { "saves.copies" }), tool_put("dossier.more"), true)
+        v.row("answers", ui.Box { min_h: 38.0, align: .Center, gap: 10.0 }) { v =>
+            ghost_button(mut v, t, look, "back", "", w.say("saves.back"), Spot {}, tool_put("dossier.back"))
+            danger_button(mut v, t, look, "restore", w.say("saves.confirm"), false, tool_put("dossier.restore"))
+        }
+    }
+}
+
+priv fn manage_part(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, g: playcaddy.model.GameSummary, d: Details, m: ManageView, width: f32, mut v: ui.View<RendererMsg>) {
+    let open = m.open
+    let fold = v.style(ui.Style { radius: t.radii.control, hover_bg: .Some(look.hover), pressed_bg: .Some(look.pick_hover) })
+    let store = g.primary_source
+    let page = store_page(store, d.links).is_some()
+    v.col("body", ui.Box { gap: 4.0 }) { v =>
+        v.row("fold", ui.Box { min_h: 40.0, align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0), style: fold }) { v =>
+            v.on_click(tool_put("dossier.manage"))
+            v.describe_label(w.say("manage.title"))
+            v.text("mark", if open { "\u{E70D}" } else { "\u{E76C}" }, look.icon_muted)
+            v.text_box("name", "${w.say("manage.update")}, ${std.text.lower(w.say("manage.repair"))}, ${std.text.lower(w.say("manage.move"))}…", .Fill, .Hug, look.body)
+        }
+        if !open { return }
+        if !m.direct.is_empty() { return manage_here(t, look, w, m, store, page, width, mut v) }
+        if !store.is_empty() {
+            for key in ["update", "repair", "dlc", "cloud"] {
+                manage_row(mut v, t, look, w, key, if page { w.fill("manage.open_in", "store", store) } else { "" })
+            }
+        }
+        manage_row(mut v, t, look, w, "move", w.say("manage.move_go"))
+        v.text_box("honest", if store.is_empty() { w.say("manage.no_store") } else { w.fill(if page { "manage.handoff" } else { "manage.no_page" }, "store", store) }, .Fill, .Hug, look.note)
+    }
+}
+
+/// What PlayCaddy asks the store's own tool to do. When that cannot be, the button says where it goes before it opens anything.
+priv fn manage_here(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, m: ManageView, store: str, page: bool, width: f32, mut v: ui.View<RendererMsg>) {
+    // Beside the text there is no room for two answers in a narrow column.
+    let below = width < 480.0
+    for key in ["update", "repair", "dlc", "cloud"] {
+        let goes: Vec<(str, str)> = if m.busy { [] } else if key == "dlc" && m.direct == "gog" { [("dlc_add", w.say("manage.dlc_add")), ("dlc_drop", w.say("manage.dlc_drop"))] } else { [(key.clone(), w.say("manage.go"))] }
+        manage_line(mut v, look, w, key, below) { v =>
+            for (what, name) in goes { word_button(mut v, t, look, "go-$what", name, tool_put("dossier.do:$what")) }
+        }
+    }
+    let asks = m.direct == "epic"
+    manage_line(mut v, look, w, "move", below) { v =>
+        word_button(mut v, t, look, "room", w.say("manage.move_go"), tool_put("dossier.move"))
+        if !m.busy { word_button(mut v, t, look, "go-move", w.say(if asks { "manage.move_here" } else { "manage.go" }), tool_put(if asks { "dossier.moving" } else { "dossier.do:move" })) }
+    }
+    if asks && m.moving {
+        let room = std.f32.min(width - 16.0, 560.0)
+        v.col("target", ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0, 4.0) }) { v =>
+            tool_field(mut v, t, look, ToolField { key: "target", label: w.say("manage.move_to"), hint: w.say("manage.move_hint"), value: m.target.clone(), target: "dossier.target" }, room)
+            if !m.busy && !m.target.trim().is_empty() { primary_button(mut v, t, "go", "", w.say("manage.move"), 34.0, t.radii.control, tool_put("dossier.do:move")) }
+        }
+    }
+    if !m.said.is_empty() { v.text_box("said", m.said, .Fill, .Hug, look.body) }
+    if m.offer {
+        if page { word_button(mut v, t, look, "store", w.fill("manage.open_in", "store", store), tool_put("dossier.store"), true) }
+        else { v.text_box("no-page", w.fill("manage.no_page", "store", store), .Fill, .Hug, look.note) }
+    }
+    v.text_box("honest", w.fill("manage.direct", "store", store), .Fill, .Hug, look.note)
+}
+
+priv fn manage_line(mut v: ui.View<RendererMsg>, look: Look, w: Words, key: str, below: bool, answers: |mut ui.View<RendererMsg>| -> ()) {
+    v.row("do-$key", ui.Box { min_h: 48.0, align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0, 0.0) }) { v =>
+        v.col("copy", ui.Box { gap: 1.0 }) { v =>
+            v.text_box("name", w.say("manage.$key"), .Fill, .Hug, look.body)
+            v.text_box("what", w.say("manage.${key}_what"), .Fill, .Hug, look.note)
+            if below { v.col("answers", ui.Box { gap: 2.0 }) { v => answers(mut v) } }
+        }
+        if !below { answers(mut v) }
+    }
+}
+
+/// `go` names its button; without it the line only says what there is.
+priv fn manage_row(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, key: str, go: str) {
+    manage_line(mut v, look, w, key, false) { v =>
+        if !go.is_empty() { word_button(mut v, t, look, "go", go, tool_put(if key == "move" { "dossier.move" } else { "dossier.store" })) }
     }
 }
 

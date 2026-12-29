@@ -12,6 +12,8 @@ pub enum AuraMsg {
     /// Choose a row of the open panel, or move it one step back or forward.
     Row(u64),
     Step(u64, bool),
+    /// Put a level of the audio panel at this many percent.
+    Level(u64, u64),
     Tab(u64),
     Preset(u64),
     /// Lounge: a cover of the shelf shown, or another shelf.
@@ -23,14 +25,16 @@ pub enum AuraMsg {
 
 /// Surfaces the shell has no model for; the shell stays where it was underneath.
 @derive(Copy, Eq)
-pub enum AuraLayer { None, Presets, Options, Actions, Settings }
+pub enum AuraLayer { None, Presets, Options, Actions, Settings, Filters, Audio, Power }
 
 @derive(Copy, Eq)
 pub enum AuraBase { Strip, Home, Detail }
 
-pub enum AuraValue { Go, Flag(bool), Share(f32), Word(str) }
+/// `Level` is a wide bar in percent, for amounts he sets from the sofa.
+pub enum AuraValue { Go, Flag(bool), Share(f32), Word(str), Level(u64) }
 
-pub struct AuraRow { pub icon: str = "", pub label: str, pub note: str = "", pub value: AuraValue = .Go }
+/// `off` is a row that cannot be used now; its note says why.
+pub struct AuraRow { pub icon: str = "", pub label: str, pub note: str = "", pub value: AuraValue = .Go, pub off: bool = false }
 
 @derive(Copy, Eq)
 pub enum AuraSide { Left, Right }
@@ -90,6 +94,24 @@ pub struct AuraPrefs {
     pub hide_pointer: bool = true,
 }
 
+/// What the PC lets PlayCaddy do about its power, asked again every time the panel opens.
+@derive(Copy)
+pub struct AuraPower {
+    /// One answer for each action of the panel, in its order.
+    pub known: [Option<bool>; 5] = [.None, .None, .None, .None, .None],
+    /// The question that is out, and when it left.
+    pub probing: Option<u64> = .None,
+    pub since: u64 = 0,
+    /// The action he pressed. It goes ahead once the PC has said again that it can.
+    pub go: Option<u64> = .None,
+    /// Restart or shut down, waiting for his yes.
+    pub asking: Option<u64> = .None,
+}
+
+/// A way to look at the library: one of the app's own (`at` is its place in `Chrome.presets`) or a filter he saved.
+@derive(Eq)
+pub struct AuraFilter { pub id: i64 = 0, pub at: u64 = 0, pub label: str, pub count: str = "", pub missing: u64 = 0 }
+
 /// What fullscreen shows. The host fills it from the shell after every change.
 pub struct AuraView {
     pub layer: AuraLayer = .None,
@@ -105,12 +127,21 @@ pub struct AuraView {
     pub tints: Map<i64, playcaddy.theme_engine.Ink> = [],
     pub base: AuraBase = .Strip,
     pub panel: Option<AuraPanel> = .None,
+    /// The filters on offer, and the place among them of the one in force.
+    pub presets: Vec<AuraFilter> = [],
     pub preset: Option<u64> = .None,
+    /// Name of the filter in force; empty with the whole library in view.
+    pub filter: str = "",
+    pub power: AuraPower = AuraPower {},
+    /// Whose buttons the prompts show.
+    pub glyphs: playcaddy.model.ControllerGlyphFamily = .Generic,
     pub actions: Vec<(str, str)> = [],
     pub action: u64 = 0,
     pub awards_open: bool = false,
     pub home: Option<AuraHome> = .None,
     pub shelf: AuraShelf = AuraShelf {},
+    /// What the page of the chosen game offers besides its facts.
+    pub dossier: DossierView = DossierView {},
 }
 
 /// Everything a fullscreen surface needs to draw: the theme turned towards this game, and the scale.
@@ -371,10 +402,32 @@ priv fn focus_ring(mut v: ui.View<RendererMsg>, g: Stage, w: f32, h: f32, radius
     let _ = v.paint_rect(ui.PaintRect { at: grown(w, h, by), fill: ink_to_ui_color(g.t.palette.surface), radius: radius + by, border_w: std.f32.max(2.0, 4.0 * g.u), border_color: ink })
 }
 
-priv fn button_glyph(b: AuraButton) -> str {
+/// How a controller prints one of its buttons.
+@derive(Eq)
+pub enum PromptMark {
+    /// A glyph of the icon font, which has the Xbox buttons ready-made.
+    Icon(str),
+    /// A letter or a shape in a round button.
+    Round(str),
+    /// The name of a shoulder button, a stick or a key, in its own outline.
+    Cap(str),
+    /// Four dots with one of them filled, for a controller whose letters nobody knows.
+    Dots(AuraButton),
+}
+
+/// The mark of a button by where it is: `A` is always the lower one, which confirms.
+pub fn prompt_mark(family: playcaddy.model.ControllerGlyphFamily, b: AuraButton) -> PromptMark {
     match b {
-        .A => "\u{F093}", .B => "\u{F094}", .X => "\u{F096}", .Y => "\u{F095}", .Lb => "\u{F10C}", .Rb => "\u{F10D}",
-        .Rs => "", .Menu => "\u{E700}", .Up | .Down | .Left | .Right => "\u{F10E}",
+        .Up | .Down | .Left | .Right => return .Icon("\u{F10E}"),
+        .Menu => return if family == .Nintendo { .Round("+") } else { .Icon("\u{E700}") },
+        .Rs => return .Cap(if family == .PlayStation { "R3" } else { "RS" }),
+        _ => {},
+    }
+    match family {
+        .Xbox => .Icon(match b { .A => "\u{F093}", .B => "\u{F094}", .X => "\u{F096}", .Y => "\u{F095}", .Lb => "\u{F10C}", _ => "\u{F10D}" }),
+        .PlayStation => match b { .A => .Round("✕"), .B => .Round("○"), .X => .Round("□"), .Y => .Round("△"), .Lb => .Cap("L1"), _ => .Cap("R1") },
+        .Nintendo => match b { .A => .Round("B"), .B => .Round("A"), .X => .Round("Y"), .Y => .Round("X"), .Lb => .Cap("L"), _ => .Cap("R") },
+        .Generic => match b { .Lb => .Cap("L"), .Rb => .Cap("R"), _ => .Dots(b) },
     }
 }
 
@@ -386,7 +439,10 @@ priv fn button_key(b: AuraButton) -> str {
 }
 
 /// What each button does right now, left group and right group.
-priv fn aura_prompts(a: AuraView) -> (Vec<(AuraButton, str)>, Vec<(AuraButton, str)>) {
+priv fn aura_prompts(a: AuraView, w: Words) -> (Vec<(AuraButton, str)>, Vec<(AuraButton, str)>) {
+    if a.layer == .Audio { return ([(.Left, ""), (.Right, w.say("fullscreen.prompt_adjust"))], [(.A, w.say("fullscreen.prompt_change")), (.B, w.say("fullscreen.prompt_back"))]) }
+    if a.layer == .Filters { return ([], [(.A, w.say("fullscreen.prompt_apply")), (.B, w.say("fullscreen.prompt_back"))]) }
+    if a.layer == .Power { return ([], [(.A, w.say("fullscreen.prompt_choose")), (.B, w.say("fullscreen.prompt_back"))]) }
     if a.layer == .Settings { return ([(.Lb, ""), (.Rb, "Sección")], [(.Left, "Ajustar"), (.A, "Cambiar"), (.B, "Cerrar")]) }
     if a.layer == .Presets { return ([(.Up, "Ocultar filtros")], [(.A, "Aplicar"), (.B, "Volver")]) }
     if a.layer == .Actions { return ([], [(.A, "Iniciar"), (.B, "Volver")]) }
@@ -395,48 +451,81 @@ priv fn aura_prompts(a: AuraView) -> (Vec<(AuraButton, str)>, Vec<(AuraButton, s
         return ([], [(.A, "Elegir"), (.B, "Cerrar")])
     }
     match a.base {
-        .Strip => ([(.Down, "Filtros rápidos")], [(.A, "Detalles"), (.Y, "Opciones"), (.Rs, "Filtrar"), (.B, "Inicio"), (.Menu, "Menú")]),
+        .Strip => (if a.filter.is_empty() { [(.Down, "Filtros rápidos")] } else { [(.Down, "Filtros rápidos"), (.X, w.say("fullscreen.filter_clear"))] }, [(.A, "Detalles"), (.Y, "Opciones"), (.Rs, "Filtrar"), (.B, "Inicio"), (.Menu, "Menú")]),
         .Home => ([(.Lb, ""), (.Rb, "Cambiar de fila")], [(.A, if a.shelf.on_hero { a.shelf.lead.clone() } else { "Detalles" }), (.Y, "Opciones"), (.B, if a.shelf.on_hero { "Biblioteca" } else { "Subir" }), (.Menu, "Menú")]),
         .Detail => if a.awards_open { ([(.Down, "Desplazar")], [(.B, "Cerrar logros")]) }
             else { ([], [(.A, "Elegir"), (.X, "Favorito"), (.Y, "Opciones"), (.B, "Volver"), (.Menu, "Menú")]) },
     }
 }
 
-/// One prompt: the controller's glyph or the key, and what it does now.
-priv fn draw_prompt(g: Stage, pad: bool, b: AuraButton, label: str, mut v: ui.View<RendererMsg>) {
+/// One prompt: the controller's own mark or the key, and what it does now.
+priv fn draw_prompt(g: Stage, pad: bool, family: playcaddy.model.ControllerGlyphFamily, b: AuraButton, label: str, mut v: ui.View<RendererMsg>) {
     let p = g.t.palette
     let size = g.t.fonts.size
     let side = size * 1.5
     let hit = v.style(ui.Style { radius: g.t.radii.control, hover_bg: .Some(ink_to_ui_color(p.surface_raised)) })
     v.row("press-${button_key(b)}", ui.Box { w: .Hug, h: .Fixed(side * 1.4), gap: size * 0.42, align: .Center, pad: ui.Insets.xy(size * 0.45, 0.0), style: hit }) { v =>
         v.on_click(.Aura(.Press(b)))
-        // Segoe's own right-stick symbol is a smudge from the sofa, so it gets an outline and its name.
-        let stick = pad && b == .Rs
-        if pad && !stick { v.text("glyph", button_glyph(b), ink_text(mut v, ink_to_ui_color(p.text), type_font(g.t, 1.3, FACE_ICONS))) }
+        if pad { draw_mark_of(g, prompt_mark(family, b), mut v) }
         else {
-            let ink = ink_to_ui_color(p.text)
-            let cap = v.style(if stick { ui.Style { radius: size * 0.36, border_w: std.f32.max(1.5, 2.0 * g.u), border: .Some(ink) } }
-                else { ui.Style { radius: g.t.radii.control * 0.55, border_w: 1.0, border: .Some(ink_to_ui_color(p.border)), bg: .Some(ink_to_ui_color(p.surface_raised)) } })
-            v.row("cap", ui.Box { w: .Hug, h: .Fixed(if stick { size * 1.05 } else { side }), min_w: side, align: .Center, justify: .Center, pad: ui.Insets.xy(side * (if stick { 0.0 } else { 0.26 }), 0.0), style: cap }) { v =>
-                v.text("key", if stick { "RS" } else { button_key(b) }, ink_text(mut v, ink_to_ui_color(p.text), type_font(g.t, if stick { 0.62 } else { 0.8 }, FACE_STRONG)))
+            let cap = v.style(ui.Style { radius: g.t.radii.control * 0.55, border_w: 1.0, border: .Some(ink_to_ui_color(p.border)), bg: .Some(ink_to_ui_color(p.surface_raised)) })
+            v.row("cap", ui.Box { w: .Hug, h: .Fixed(side), min_w: side, align: .Center, justify: .Center, pad: ui.Insets.xy(side * 0.26, 0.0), style: cap }) { v =>
+                v.text("key", button_key(b), ink_text(mut v, ink_to_ui_color(p.text), type_font(g.t, 0.8, FACE_STRONG)))
             }
         }
         if label.is_empty() { v.describe_label("Sección anterior") } else { v.text("label", label, g.look.body) }
     }
 }
 
+priv fn draw_mark_of(g: Stage, mark: PromptMark, mut v: ui.View<RendererMsg>) {
+    let ink = ink_to_ui_color(g.t.palette.text)
+    let size = g.t.fonts.size
+    let line = std.f32.max(1.5, 2.0 * g.u)
+    match mark {
+        .Icon(glyph) => v.text("glyph", glyph, ink_text(mut v, ink, type_font(g.t, 1.3, FACE_ICONS))),
+        .Round(sign) => {
+            let side = std.f32.round(size * 1.36)
+            let letter = "ABXY+".contains(sign)
+            let ring = v.style(ui.Style { radius: side * 0.5, border_w: line, border: .Some(ink) })
+            v.row("round", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: ring }) { v =>
+                v.text("sign", sign, ink_text(mut v, ink, type_font(g.t, 0.72, if letter { FACE_STRONG } else { FACE_SYMBOL })))
+            }
+        },
+        .Cap(name) => {
+            let cap = v.style(ui.Style { radius: size * 0.36, border_w: line, border: .Some(ink) })
+            v.row("cap", ui.Box { w: .Hug, h: .Fixed(size * 1.05), min_w: size * 1.5, align: .Center, justify: .Center, style: cap }) { v =>
+                v.text("key", name, ink_text(mut v, ink, type_font(g.t, 0.62, FACE_STRONG)))
+            }
+        },
+        .Dots(b) => {
+            let dot = std.f32.round(size * 0.42)
+            let full = v.style(ui.Style { radius: dot * 0.5, bg: .Some(ink) })
+            let hollow = v.style(ui.Style { radius: dot * 0.5, border_w: std.f32.max(1.0, line * 0.6), border: .Some(ink) })
+            v.col("dots", ui.Box { w: .Fixed(dot * 3.0), h: .Fixed(dot * 3.0), align: .Center }) { v =>
+                v.rect("up", ui.Box { w: .Fixed(dot), h: .Fixed(dot), style: if b == .Y { full } else { hollow } })
+                v.row("middle", ui.Box { w: .Fixed(dot * 3.0), h: .Fixed(dot) }) { v =>
+                    v.rect("left", ui.Box { w: .Fixed(dot), h: .Fixed(dot), style: if b == .X { full } else { hollow } })
+                    v.spacer("gap", .Fixed(dot), .Fixed(1.0))
+                    v.rect("right", ui.Box { w: .Fixed(dot), h: .Fixed(dot), style: if b == .B { full } else { hollow } })
+                }
+                v.rect("down", ui.Box { w: .Fixed(dot), h: .Fixed(dot), style: if b == .A { full } else { hollow } })
+            }
+        },
+    }
+}
+
 /// While the chosen game runs, going back to it is all there is to do.
-priv fn draw_prompts(g: Stage, a: AuraView, running: bool, mut v: ui.View<RendererMsg>) {
-    let (left, right) = aura_prompts(a)
+priv fn draw_prompts(g: Stage, a: AuraView, w: Words, running: bool, mut v: ui.View<RendererMsg>) {
+    let (left, right) = aura_prompts(a, w)
     if running {
         left = []
         right = [(.A, "Volver al juego")]
     }
     at(mut v, "prompts", 0.0, g.h - FOOTER * g.u) { v =>
         v.row("line", ui.Box { h: .Fixed(FOOTER * g.u), align: .Center, gap: 10.0 * g.u, pad: ui.Insets.xy((EDGE_X - 8.0) * g.u, 0.0) }) { v =>
-            for item in left { draw_prompt(g, a.pad, item.0, item.1, mut v) }
+            for item in left { draw_prompt(g, a.pad, a.glyphs, item.0, item.1, mut v) }
             v.spacer("push", .Fill, .Fixed(1.0))
-            for item in right { draw_prompt(g, a.pad, item.0, item.1, mut v) }
+            for item in right { draw_prompt(g, a.pad, a.glyphs, item.0, item.1, mut v) }
         }
     }
 }
@@ -669,9 +758,9 @@ priv fn draw_aura(s: RendererState, theme: playcaddy.theme_engine.ResolvedTheme,
         // An open layer takes every click: nothing behind it reacts.
         let cover = v.style(ui.Style { overlay: a.panel.is_some() || a.layer == .Presets, blocks_input: true })
         v.stack("layer", ui.Box { h: .Fill, style: cover }) { v =>
-            if a.panel is .Some(panel) { draw_panel(g, panel, a.layer, mut v) }
+            if a.panel is .Some(panel) { draw_panel(g, panel, mut v) }
             else if a.layer == .Presets { draw_presets(s, g, g.h - (FOOTER + 72.0) * u, mut v) }
-            draw_prompts(g, a, game is .Some(x) && s.playing_game_id == .Some(x.id), mut v)
+            draw_prompts(g, a, s.chrome.words, game is .Some(x) && s.playing_game_id == .Some(x.id), mut v)
         }
     }
 }
@@ -686,8 +775,9 @@ priv fn draw_strip(s: RendererState, g: Stage, mut v: ui.View<RendererMsg>) {
     let top = g.h - FOOTER * u - strip_height(g) - lift
     let caption = top - g.t.fonts.size * 2.1
     draw_rise(g, caption - 12.0 * u, mut v)
-    if a.prefs.place {
-        let name = tracked(if a.preset is .Some(i) && s.chrome.presets.get_view(i) is .Some(row) { row.label.clone() } else { "Selección" })
+    if !a.filter.is_empty() { draw_filter_pill(s, g, caption, mut v) }
+    else if a.prefs.place {
+        let name = tracked(if a.preset is .Some(i) && a.presets.get_view(i) is .Some(row) { row.label.clone() } else { s.chrome.words.say("fullscreen.filter_own") })
         let font = type_font(g.t, 0.86, FACE_STRONG)
         let place = if s.games.is_empty() { "" } else { "${grouped(s.nav.selected_index + 1)} / ${grouped(s.games.len())}" }
         at(mut v, "caption", (EDGE_X + 8.0) * u, caption) { v =>
@@ -702,6 +792,35 @@ priv fn draw_strip(s: RendererState, g: Stage, mut v: ui.View<RendererMsg>) {
     let .Some(game) = s.games.get_view(s.nav.selected_index) else { return }
     if a.prefs.facts { draw_pills(s, g, game, caption, mut v) }
     draw_title(s, g, game, caption - 46.0 * u, mut v)
+}
+
+/// The filter in force and the way out of it, where the name of the list usually is.
+priv fn draw_filter_pill(s: RendererState, g: Stage, caption: f32, mut v: ui.View<RendererMsg>) {
+    let u = g.u
+    let a = s.chrome.aura
+    let p = g.t.palette
+    let size = g.t.fonts.size
+    let h = std.f32.max(26.0, std.f32.round(size * 1.6))
+    let font = type_font(g.t, 0.86, FACE_STRONG)
+    let ink = ink_to_ui_color(p.accent_text)
+    let place = if !a.prefs.place || s.games.is_empty() { "" } else { "${grouped(s.nav.selected_index + 1)} / ${grouped(s.games.len())}" }
+    let clear = s.chrome.words.say("fullscreen.filter_clear")
+    let pill = v.style(ui.Style { radius: h * 0.5, bg: .Some(ink_to_ui_color(p.accent)) })
+    let out = v.style(ui.Style { radius: h * 0.5, bg: .Some(ink_to_ui_color(p.surface_raised)), hover_bg: .Some(ink_to_ui_color(p.border)) })
+    let name = one_line(mut v, s.chrome.words.fill("fullscreen.filter_on", "name", a.filter), font, g.w * 0.4)
+    at(mut v, "caption", EDGE_X * u, caption - (h - size * 1.2) * 0.5) { v =>
+        v.row("line", ui.Box { gap: 12.0 * u, align: .Center }) { v =>
+            v.row("filter", ui.Box { w: .Hug, h: .Fixed(h), align: .Center, gap: size * 0.45, pad: ui.Insets.xy(size * 0.8, 0.0), style: pill }) { v =>
+                v.text("icon", ICON_FILTER, ink_text(mut v, ink, type_font(g.t, 0.86, FACE_ICONS)))
+                v.text("name", name, ink_text(mut v, ink, font))
+            }
+            v.row("clear", ui.Box { w: .Hug, h: .Fixed(h), align: .Center, pad: ui.Insets.xy(size * 0.8, 0.0), style: out }) { v =>
+                v.on_click(.Aura(.Preset(0)))
+                v.text("name", clear, ink_text(mut v, ink_to_ui_color(p.text), font))
+            }
+            if !place.is_empty() { v.text("place", place, g.look.body) }
+        }
+    }
 }
 
 priv fn draw_nothing(g: Stage, top: f32, mut v: ui.View<RendererMsg>) {
@@ -829,7 +948,7 @@ pub fn chips_first(widths: Vec<f32>, cursor: u64, gap: f32, room: f32) -> u64 {
 priv fn draw_presets(s: RendererState, g: Stage, top: f32, mut v: ui.View<RendererMsg>) {
     let p = g.t.palette
     let h = std.f32.max(64.0 * g.u, g.t.fonts.size * 2.3)
-    let presets = s.chrome.presets
+    let presets = s.chrome.aura.presets
     let icons = [ICON_LIBRARY, ICON_INSTALLED, ICON_STAR, ICON_CLOCK]
     let font = type_font(g.t, 0.92, FACE_STRONG)
     let small = type_font(g.t, 0.8, ui.FACE_USER)
@@ -837,15 +956,12 @@ priv fn draw_presets(s: RendererState, g: Stage, top: f32, mut v: ui.View<Render
     let gap = 6.0 * g.u
     let pad = 15.0 * g.u
     let inner = 10.0 * g.u
-    let words: Vec<(str, str)> = []
     let widths: Vec<f32> = []
-    for i in 0..presets.len() {
-        if presets[i].label == "Ocultos" { continue }
-        let label = if i == 3 { "Recientes" } else { presets[i].label.clone() }
-        let count = grouped(presets[i].count)
-        let icon = if i < icons.len() { mark + 8.0 * g.u } else { 0.0 }
-        widths.push(std.f32.ceil(v.measure_text(label, font)) + std.f32.ceil(v.measure_text(count, small)) + icon + 8.0 * g.u + 2.0 * pad + 6.0)
-        words.push((label, count))
+    for row in presets {
+        let icon = if row.id != 0 || row.at < icons.len() { mark + 8.0 * g.u } else { 0.0 }
+        // A long name of his must not push the rest off the screen.
+        let label = std.f32.min(std.f32.ceil(v.measure_text(row.label, font)), 420.0 * g.u)
+        widths.push(label + std.f32.ceil(v.measure_text(row.count, small)) + icon + 8.0 * g.u + 2.0 * pad + 6.0)
     }
     let cursor = s.chrome.aura.cursor
     let room = g.w - 2.0 * EDGE_X * g.u - 2.0 * inner
@@ -860,7 +976,7 @@ priv fn draw_presets(s: RendererState, g: Stage, top: f32, mut v: ui.View<Render
             let used: f32 = 0.0
             let next = first
             if arrow > 0.0 { v.row("before", ui.Box { w: .Fixed(mark), justify: .Center }) { v => if first > 0 { v.text("arrow", "\u{E76B}", hint) } } }
-            for i in first..words.len() {
+            for i in first..presets.len() {
                 // Whole chips only; the rest come into view as the cursor moves on.
                 if used + widths[i] > room - 2.0 * arrow { break }
                 next = i + 1
@@ -872,13 +988,14 @@ priv fn draw_presets(s: RendererState, g: Stage, top: f32, mut v: ui.View<Render
                 let ink = ink_to_ui_color(if on { p.accent_text } else { p.text })
                 v.row("preset-$i", ui.Box { w: .Fixed(widths[i]), h: .Fixed(h * 0.74), align: .Center, justify: .Center, gap: 8.0 * g.u, style: fill }) { v =>
                     v.on_click(.Aura(.Preset(i)))
-                    v.describe_label(words[i].0)
-                    if i < icons.len() { v.text("icon", icons[i], ink_text(mut v, ink, type_font(g.t, 0.92, FACE_ICONS))) }
-                    v.text("label", words[i].0, ink_text(mut v, ink, font))
-                    v.text("count", words[i].1, ink_text(mut v, if on { ink } else { ink_to_ui_color(p.text_muted) }, small))
+                    let row = presets[i]
+                    v.describe_label(row.label)
+                    if row.id != 0 || row.at < icons.len() { v.text("icon", if row.id != 0 { ICON_FILTER } else { icons[row.at] }, ink_text(mut v, ink, type_font(g.t, 0.92, FACE_ICONS))) }
+                    v.text("label", one_line(mut v, row.label, font, 420.0 * g.u), ink_text(mut v, ink, font))
+                    v.text("count", row.count, ink_text(mut v, if on { ink } else { ink_to_ui_color(p.text_muted) }, small))
                 }
             }
-            if next < words.len() {
+            if next < presets.len() {
                 v.spacer("push", .Fill, .Fixed(1.0))
                 v.row("after", ui.Box { w: .Fixed(mark), justify: .Center }) { v => v.text("arrow", "\u{E76C}", hint) }
             }

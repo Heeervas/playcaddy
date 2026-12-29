@@ -60,7 +60,9 @@ priv fn manual_input(d: playcaddy.renderer.LibraryTools) -> playcaddy.app.Manual
     // Preserve both drafts while switching, but never send the inactive launch fields.
     if d.emulated {
         input.emulator_path = d.value(.Emulator).trim()
-        input.emulator_args_template = d.value(.Template).trim()
+        // What the scanner resolved says more than a template can.
+        if d.launches.is_empty() { input.emulator_args_template = d.value(.Template).trim() }
+        else { input.launches = [playcaddy.app.ManualLaunch { name: l.name.clone(), arguments: l.arguments.clone() } for l in d.launches] }
         input.rom_path = d.value(.Rom).trim()
     } else {
         input.install_directory = d.value(.Folder).trim()
@@ -112,7 +114,10 @@ priv fn library_message(mut live: Live, msg: playcaddy.renderer.LibraryMsg) {
 priv fn change_library_form(mut d: playcaddy.renderer.LibraryTools, msg: playcaddy.renderer.LibraryMsg) {
     d.result = playcaddy.renderer.DrawerNote {}
     match msg {
-        .Edit(field, text) => d.fields.insert(field, text.clone()),
+        .Edit(field, text) => {
+            if (field == .Rom || field == .Template) && d.value(field) != text { d.launches = [] }
+            d.fields.insert(field, text.clone())
+        },
         .Emulate(on) => { d.emulated = on },
         .Favorite => { d.favorite = !d.favorite },
         .Skip => { d.skip = !d.skip },
@@ -295,4 +300,928 @@ priv fn library_answer(mut live: Live, answer: LibraryAnswer) {
     }
     if answer is .Imported(_) { live.state.chrome.drawer.tools.clear_list() }
     live.state.chrome.drawer.tools.result = playcaddy.renderer.DrawerNote { text: message, bad: answer is .Failed(_) }
+}
+
+// Storage: what fills each drive, and where each game is
+
+@derive(Copy, Eq)
+priv enum StorageWait { Report, Fit, Link }
+
+/// What he is doing to one game, and the size its row had when he asked to measure it.
+priv struct StorageForm { id: i64, relink: bool, path: str = "", fits: Option<playcaddy.app.MovePreview> = .None, note: str = "", measuring: bool = false, link: Option<StorageLink> = .None }
+
+/// What a link would change, on show until he confirms it. What is sent is this, not what is there by then.
+priv struct StorageLink { guid: str = "", from: str, to: str, games: u64 }
+
+priv struct StorageTool {
+    wait: Option<StorageWait> = .None,
+    /// Read again as soon as the answer that is out arrives.
+    again: bool = false,
+    report: Option<playcaddy.app.StorageReport> = .None,
+    lost: bool = false,
+    note: str = "",
+    open: Vec<str> = [],
+    shown: u64 = STORAGE_PAGE,
+    form: Option<StorageForm> = .None,
+    /// A drive that came back under another letter, and he is looking at what linking it would do.
+    remap: Option<StorageLink> = .None,
+    /// The game he came for from its page.
+    seek: i64 = 0,
+}
+
+priv const STORAGE_PAGE: u64 = 40
+/// What the panel says when the drives cannot be read. It is the only sign that a question was refused.
+priv const STORAGE_REFUSED: str = "No se pudo comprobar el almacenamiento."
+
+priv fn open_shelf_tool(mut live: Live, tool: playcaddy.renderer.RefreshTool) {
+    live.drawer.refresh.tools = false
+    live.drawer.refresh.editor = false
+    live.desktop.overlay = .Some(.Refresh)
+    live.desktop.toolbar.search_focused = false
+    live.message = ""
+    live.state.chrome.drawer.refresh = playcaddy.renderer.RefreshView { tool, words: live.state.chrome.words.clone() }
+    if tool == .Storage {
+        live.quiet.storage = StorageTool {}
+        storage_ask(mut live, .Report, .Analyze)
+    } else {
+        // A search that was going on when he left is still his; what it found too.
+        live.quiet.scan.note = ""
+    }
+}
+
+priv fn storage_ask(mut live: Live, wait: StorageWait, move command: playcaddy.app.StorageCommand) {
+    if live.offscreen { return }
+    if live.quiet.storage.wait.is_some() {
+        live.quiet.storage.again = live.quiet.storage.again || wait == .Report
+        return
+    }
+    live.drawer.storage = .None
+    live.quiet.storage.wait = .Some(wait)
+    live.quiet.storage.lost = false
+    drawer_ask(mut live, .Storage(move command))
+}
+
+priv fn storage_game(live: Live, id: i64) -> Option<playcaddy.db.StoredInstallation> {
+    let .Some(report) = live.quiet.storage.report else { return .None }
+    for volume in report.volumes { if volume.games.find({ g => g.game_id == id }) is .Some(game) { return .Some(game.clone()) } }
+    if report.unassigned.find({ g => g.game_id == id }) is .Some(game) { .Some(game.clone()) } else { .None }
+}
+
+/// The number after the colon of a key like `storage.move:12`.
+priv fn key_id(key: str) -> i64 {
+    let .Some(at) = (try key.find(":")).ok() else { return 0 }
+    std.num.parse_i64(key[at + 1..]) ?? 0
+}
+
+priv fn storage_put(mut live: Live, key: str) {
+    let form = live.quiet.storage.form
+    if key.starts_with("storage.open:") {
+        let guid = key["storage.open:".len()..].clone()
+        if live.quiet.storage.open.contains(guid) { live.quiet.storage.open.retain { g => g != guid } } else { live.quiet.storage.open.push(guid) }
+        return
+    }
+    if key.starts_with("storage.move:") || key.starts_with("storage.relink:") {
+        let id = key_id(key)
+        if storage_game(live, id).is_some() { live.quiet.storage.form = .Some(StorageForm { id, relink: key.starts_with("storage.relink:") }) }
+        return
+    }
+    if key.starts_with("storage.remap:") {
+        let guid = key["storage.remap:".len()..].clone()
+        if live.quiet.storage.wait.is_some() { return }
+        if live.quiet.storage.report is .Some(report) && report.volumes.find({ d => d.volume_guid == guid }) is .Some(disk) && disk.status == .Remapped {
+            live.quiet.storage.remap = .Some(StorageLink { guid, from: disk.previous_mount_point.clone(), to: disk.mount_point.clone(), games: disk.games.len() })
+        }
+        return
+    }
+    match key {
+        "storage.read" => {
+            live.quiet.storage.note = ""
+            storage_ask(mut live, .Report, .Analyze)
+        },
+        "storage.more" => { live.quiet.storage.shown += STORAGE_PAGE },
+        "storage.cancel" => { live.quiet.storage.form = .None },
+        "storage.keep" => {
+            live.quiet.storage.remap = .None
+            storage_form(mut live, { mut open => open.link = .None })
+        },
+        "storage.link_drive" => {
+            if live.quiet.storage.wait.is_some() || live.offscreen { return }
+            let .Some(link) = std.mem.take(mut live.quiet.storage.remap) else { return }
+            storage_ask(mut live, .Link, .RelinkVolume(link.guid, link.to))
+        },
+        "storage.link_game" => {
+            let .Some(f) = form else { return }
+            let .Some(link) = f.link else { return }
+            if live.quiet.storage.wait.is_some() || live.offscreen { return }
+            storage_ask(mut live, .Link, .RelinkGame(f.id, link.to.clone()))
+            storage_form(mut live, { mut open => open.link = .None })
+        },
+        "storage.check" => {
+            let .Some(f) = form else { return }
+            let path = f.path.trim()
+            if path.is_empty() || live.quiet.storage.wait.is_some() { return }
+            let link: Option<StorageLink> = .None
+            if f.relink {
+                let .Some(game) = storage_game(live, f.id) else { return }
+                link = .Some(StorageLink { from: game.install_directory.clone(), to: path, games: 1 })
+            }
+            else if storage_measured(live, f.id) { storage_ask(mut live, .Fit, .PreviewMove(f.id, path)) }
+            storage_form(mut live, { mut open =>
+                open.note = ""
+                open.link = link.clone()
+            })
+        },
+        "storage.moved" => storage_form(mut live, { mut open =>
+            open.relink = true
+            open.fits = .None
+            open.note = ""
+        }),
+        "storage.measure" => {
+            let .Some(f) = form else { return }
+            if f.measuring || live.offscreen { return }
+            drawer_ask(mut live, .Measure(f.id))
+            storage_form(mut live, { mut open => open.measuring = true })
+        },
+        _ => {},
+    }
+}
+
+priv fn storage_form(mut live: Live, change: |mut StorageForm| -> ()) {
+    let .Some(form) = live.quiet.storage.form else { return }
+    let next = form.clone()
+    change(mut next)
+    live.quiet.storage.form = .Some(move next)
+}
+
+/// Without a size nothing can say whether it fits.
+priv fn storage_measured(live: Live, id: i64) -> bool { storage_game(live, id) is .Some(game) && game.install_size is .Some(bytes) && bytes > 0 }
+
+priv fn storage_path(mut live: Live, path: str) {
+    storage_form(mut live, { mut form =>
+        form.path = path.clone()
+        // What was said was about another folder.
+        form.fits = .None
+        form.note = ""
+        form.link = .None
+    })
+}
+
+/// Takes in what has arrived. Called on every change, and does nothing while the tool is closed and nothing is out.
+priv fn storage_follow(mut live: Live) {
+    let w = live.state.chrome.words.clone()
+    if live.quiet.storage.wait is .Some(wait) {
+        let reply = std.mem.take(mut live.drawer.storage)
+        let refused = reply.is_none() && live.state.chrome.drawer.note.bad && live.state.chrome.drawer.note.text == STORAGE_REFUSED
+        if reply.is_none() && !refused { return }
+        live.quiet.storage.wait = .None
+        if refused {
+            live.state.chrome.drawer.note = playcaddy.renderer.DrawerNote {}
+            if wait == .Report { live.quiet.storage.lost = true }
+            else if live.quiet.storage.form.is_some() { storage_form(mut live, { mut form => form.note = w.say("storage.refused") }) }
+            else { live.quiet.storage.note = w.say("storage.refused") }
+        }
+        match reply {
+            .Some(.Report(report)) => {
+                let read = report.clone()
+                storage_came_for(mut live, mut read)
+                live.quiet.storage.report = .Some(move read)
+                // What he was looking at was about the drives as they were.
+                live.quiet.storage.remap = .None
+                storage_form(mut live, { mut form => form.link = .None })
+            },
+            .Some(.Move(fit)) => storage_form(mut live, { mut form => if fit.game_id == form.id && fit.destination == form.path.trim() { form.fits = .Some(fit.clone()) } }),
+            .Some(.Relinked(count)) => storage_linked(mut live, w.fill("storage.relinked", "games", w.games(count))),
+            .Some(.Partial { changed, missing }) => storage_linked(mut live, w.fill_both("storage.partial", ("games", w.games(changed)), ("missing", w.games(missing.len())))),
+            .None => {},
+        }
+        if live.quiet.storage.again {
+            live.quiet.storage.again = false
+            storage_ask(mut live, .Report, .Analyze)
+        }
+    }
+    // The size comes with a note of the panel, which this tool shows in its own place.
+    if live.quiet.storage.form is .Some(form) && form.measuring && !live.state.chrome.drawer.note.text.is_empty() {
+        let said = std.mem.replace(mut live.state.chrome.drawer.note, playcaddy.renderer.DrawerNote {})
+        storage_form(mut live, { mut open =>
+            open.measuring = false
+            open.note = said.text.clone()
+        })
+        if !said.bad { storage_ask(mut live, .Report, .Analyze) }
+    }
+}
+
+/// He came to move one game: its drive opens, and the game stands first in it.
+priv fn storage_came_for(mut live: Live, mut report: playcaddy.app.StorageReport) {
+    let id = live.quiet.storage.seek
+    if id == 0 { return }
+    live.quiet.storage.seek = 0
+    for n in 0..report.volumes.len() {
+        let games = report.volumes[n].games.clone()
+        if !games.any({ g => g.game_id == id }) { continue }
+        let rows = [g.clone() for g in games if g.game_id == id]
+        rows.append_move([g.clone() for g in games if g.game_id != id])
+        report.volumes[n].games = move rows
+        live.quiet.storage.open.push(report.volumes[n].volume_guid.clone())
+    }
+    if storage_in(report, id) { live.quiet.storage.form = .Some(StorageForm { id, relink: false }) }
+}
+
+priv fn storage_in(report: playcaddy.app.StorageReport, id: i64) -> bool {
+    report.volumes.any({ d => d.games.any({ g => g.game_id == id }) }) || report.unassigned.any({ g => g.game_id == id })
+}
+
+priv fn storage_linked(mut live: Live, note: str) {
+    live.quiet.storage.form = .None
+    live.quiet.storage.note = note.clone()
+    live.quiet.storage.again = true
+    read_again(mut live)
+}
+
+priv fn stored_line(game: playcaddy.db.StoredInstallation, w: playcaddy.renderer.Words) -> playcaddy.renderer.StorageGame {
+    playcaddy.renderer.StorageGame { id: game.game_id, name: game.name.clone(), store: playcaddy.settings.account_name(game.store), size: playcaddy.renderer.install_size_text(game.install_size, w) }
+}
+
+/// The report as the renderer draws it: names instead of identifiers, and only the games that are in view.
+priv fn link_line(link: Option<StorageLink>, w: playcaddy.renderer.Words) -> Option<playcaddy.renderer.StorageChange> {
+    let .Some(l) = link else { return .None }
+    let from = if l.from.is_empty() { w.say("storage.link_none") } else { l.from.clone() }
+    .Some(playcaddy.renderer.StorageChange { from: w.fill("storage.link_from", "path", from), to: w.fill("storage.link_to", "path", l.to), what: w.fill("storage.link_what", "games", w.games(l.games)) })
+}
+
+priv fn storage_view(tool: StorageTool, w: playcaddy.renderer.Words) -> playcaddy.renderer.StorageView {
+    let view = playcaddy.renderer.StorageView { reading: tool.wait == .Some(.Report), lost: tool.lost, known: tool.report.is_some(), note: tool.note.clone() }
+    if tool.form is .Some(form) {
+        let measured = false
+        let edit = playcaddy.renderer.StorageEdit { id: form.id, relink: form.relink, path: form.path.clone(), note: form.note.clone(),
+            busy: if form.measuring { w.say("storage.measuring") } else if tool.wait is .Some(wait) && wait != .Report { w.say("storage.checking") } else { "" } }
+        if tool.report is .Some(report) {
+            for volume in report.volumes { if volume.games.find({ g => g.game_id == form.id }) is .Some(game) { measured = game.install_size is .Some(bytes) && bytes > 0 } }
+            if report.unassigned.find({ g => g.game_id == form.id }) is .Some(game) { measured = game.install_size is .Some(bytes) && bytes > 0 }
+        }
+        edit.measured = measured
+        edit.link = link_line(form.link, w)
+        if !measured && !form.relink && edit.note.is_empty() { edit.note = w.say("storage.measure_first") }
+        if form.fits is .Some(fit) {
+            edit.fits = .Some(fit.enough_space)
+            edit.note = w.fill_both(if fit.enough_space { "storage.fits" } else { "storage.no_room" }, ("need", playcaddy.renderer.bytes_text(fit.required_bytes)), ("free", playcaddy.renderer.bytes_text(fit.free_bytes)))
+        }
+        view.edit = .Some(move edit)
+    }
+    let .Some(report) = tool.report else { return view }
+    for disk in report.volumes {
+        let mount = disk.mount_point.replace("\\", "")
+        let line = playcaddy.renderer.VolumeLine { guid: disk.volume_guid.clone(), name: if !mount.is_empty() { mount } else if !disk.label.is_empty() { disk.label.clone() } else { w.say("storage.offline") },
+            label: disk.label.clone(), online: disk.is_online, seen: if disk.is_online { "" } else { playcaddy.renderer.day_text(disk.last_seen_at) },
+            other: disk.other_used_bytes, free: disk.free_bytes, total: disk.total_bytes, known: disk.games_bytes, count: disk.games.len(), open: tool.open.contains(disk.volume_guid) }
+        if disk.status == .Remapped { line.moved = w.fill_both("storage.remapped", ("drive", line.name.clone()), ("before", disk.previous_mount_point.replace("\\", ""))) }
+        if tool.remap is .Some(link) && link.guid == disk.volume_guid { line.link = link_line(tool.remap, w) }
+        for store in disk.by_store.keys() { line.stores.push((playcaddy.settings.account_name(store), disk.by_store.lookup(store) ?? 0)) }
+        line.stores.sort_by { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { std.text.cmp(a.0, b.0) } }
+        for game in disk.games { if !(game.install_size is .Some(bytes) && bytes > 0) { line.unmeasured += 1 } }
+        if line.open { line.games = [stored_line(game, w) for game in disk.games.slice(0, std.num.min(tool.shown, disk.games.len()))] }
+        view.volumes.push(move line)
+    }
+    view.loose_count = report.unassigned.len()
+    view.loose = [stored_line(game, w) for game in report.unassigned.slice(0, std.num.min(tool.shown, report.unassigned.len()))]
+    view
+}
+
+// Scanners: one folder at a time, and nothing goes in without his own press
+
+/// All that the scanner says of a game it recognised.
+priv struct ScanMatch { game: playcaddy.model.ScannerProposal, member: str = "", choices: Vec<playcaddy.scanners.LaunchChoice> = [], saves: Vec<str> = [] }
+
+/// A folder of PC games first, and then every emulator the scanner knows, in its own order.
+priv fn scan_systems(w: playcaddy.renderer.Words) -> Vec<playcaddy.renderer.ScanSystem> {
+    let out = [playcaddy.renderer.ScanSystem { name: w.say("scanners.pc") }]
+    for p in playcaddy.scanners.emulator_profiles() { out.push(playcaddy.renderer.ScanSystem { name: p.name.clone(), platform: p.platform.clone(), executable: p.executable.clone(), arguments: p.arguments.clone() }) }
+    out
+}
+
+priv fn scan_profile(at: u64) -> str {
+    let all = playcaddy.scanners.emulator_profiles()
+    if at == 0 || at > all.len() { "pc" } else { all[at - 1].id.clone() }
+}
+
+priv struct ScanTool {
+    profile: u64 = 0,
+    fields: Map<str, str> = [],
+    details: bool = false,
+    running: bool = false,
+    note: str = "",
+    found: Option<Vec<ScanMatch>> = .None,
+    /// The emulator that was found with them, by its whole path; empty when it was not there.
+    program: str = "",
+    choosing: bool = false,
+    /// What cannot be added from here: where it is, and why.
+    left: Vec<(str, str)> = [],
+    /// Which system the findings are of; he may have chosen another one since.
+    of: u64 = 0,
+    shown: u64 = STORAGE_PAGE,
+}
+
+priv fn ScanTool.value(tool: ScanTool, key: str) -> str { (tool.fields.lookup(key) ?? "").trim().clone() }
+
+/// What the scanner reads, or the word that says what is missing.
+priv fn scan_config(tool: ScanTool) -> Result<str, str> {
+    let root = tool.value("root").replace("\\", "/")
+    if !playcaddy.renderer.full_folder(root) { return .Err("scanners.need_folder") }
+    let out = "[[scanner]]\nprofile = ${std.json.encode(scan_profile(tool.profile))}\nroot = ${std.json.encode(root)}\n"
+    if tool.profile > 0 && !tool.value("emulator").is_empty() { out.push("emulator = ${std.json.encode(tool.value("emulator").replace("\\", "/"))}\n") }
+    let extensions: Vec<str> = []
+    for part in tool.value("extensions").split(",") {
+        let ext = part.trim().lower()
+        if ext.is_empty() { continue }
+        let plain = if ext.starts_with(".") { ext[1..].clone() } else { ext.clone() }
+        if plain.is_empty() { return .Err("scanners.need_extension") }
+        for i in 0..plain.len() { if !std.text.is_ascii_alnum(plain.byte(i)) { return .Err("scanners.need_extension") } }
+        extensions.push(".$plain")
+    }
+    if !extensions.is_empty() { out.push("extensions = ${std.json.encode(extensions)}\n") }
+    let skip = [part.trim().clone() for part in tool.value("exclude").split(",") if !part.trim().is_empty()]
+    if !skip.is_empty() { out.push("exclude = ${std.json.encode(skip)}\n") }
+    let depth = tool.value("depth")
+    if !depth.is_empty() {
+        let .Some(levels) = (try std.num.parse_u64(depth)).ok() else { return .Err("scanners.need_depth") }
+        if levels > 64 { return .Err("scanners.need_depth") }
+        out.push("max_depth = $levels\n")
+    }
+    .Ok(out)
+}
+
+priv fn scan_put(mut live: Live, key: str, value: f32) {
+    let w = live.state.chrome.words.clone()
+    if key.starts_with("scan.add:") { return scan_add(mut live, key_id(key)) }
+    match key {
+        "scan.profile" => {
+            let at = value.to_u64()
+            if at <= playcaddy.scanners.emulator_profiles().len() && !live.quiet.scan.running {
+                // The program and the arguments he wrote were for the other one.
+                if at != live.quiet.scan.profile { for key in ["emulator", "args", "extensions"] { let _ = live.quiet.scan.fields.remove(key) } }
+                live.quiet.scan.profile = at
+                live.quiet.scan.choosing = false
+            }
+        },
+        "scan.systems" => { live.quiet.scan.choosing = !live.quiet.scan.choosing && !live.quiet.scan.running },
+        "scan.details" => { live.quiet.scan.details = !live.quiet.scan.details },
+        "scan.more" => { live.quiet.scan.shown += STORAGE_PAGE },
+        "scan.stop" => if live.quiet.scan.running { drawer_ask(mut live, .Scanners(.Cancel)) },
+        "scan.start" => {
+            if live.quiet.scan.running || live.offscreen { return }
+            match scan_config(live.quiet.scan) {
+                .Err(why) => {
+                    live.quiet.scan.note = w.say(why)
+                    // The box that is wrong may be folded away.
+                    if why != "scanners.need_folder" { live.quiet.scan.details = true }
+                },
+                .Ok(text) => {
+                    live.drawer.scanner = .None
+                    live.quiet.scan.note = ""
+                    live.quiet.scan.found = .None
+                    live.quiet.scan.of = live.quiet.scan.profile
+                    live.quiet.scan.shown = STORAGE_PAGE
+                    live.quiet.scan.running = true
+                    live.quiet.scan.choosing = false
+                    drawer_ask(mut live, .Scanners(.Start(text)))
+                },
+            }
+        },
+        _ => {},
+    }
+}
+
+/// The scanner writes paths with "/". Windows programs get theirs, also behind an option such as `--state=`.
+priv fn windows_argument(arg: str) -> str {
+    let from: u64 = if arg.starts_with("--") { (arg.find("=") ?? 0u64) + 1 } else { 0 }
+    if from >= arg.len() { return arg.clone() }
+    let path = arg[from..].clone()
+    if path.len() >= 3 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == 58 && path.byte(2) == 47 { "${arg[..from]}${path.replace("/", "\\")}" } else { arg.clone() }
+}
+
+/// Every way to start it, as the scanner resolved them. `scanners.play` is the first one.
+priv fn scan_launches(found: ScanMatch, w: playcaddy.renderer.Words) -> Vec<playcaddy.renderer.ScannedLaunch> {
+    let out: Vec<playcaddy.renderer.ScannedLaunch> = []
+    for choice in found.choices {
+        if choice.arguments.is_empty() { continue }
+        let arguments = [windows_argument(arg) for arg in choice.arguments]
+        let state = std.path.file_name(choice.state.replace("\\", "/")) ?? ""
+        out.push(playcaddy.renderer.ScannedLaunch { name: if state.is_empty() { w.say("scanners.play") } else { w.fill("scanners.resume", "name", state) }, line: std.text.join(arguments, " "), arguments })
+    }
+    out
+}
+
+/// Opens the form for a game with what was found already in it. Saving it is up to him.
+priv fn scan_add(mut live: Live, at: i64) {
+    let .Some(found) = live.quiet.scan.found else { return }
+    if at < 0 || at.to_u64() >= found.len() { return }
+    let match_of = found[at.to_u64()].clone()
+    let row = match_of.game.clone()
+    let w = live.state.chrome.words.clone()
+    let emulated = live.quiet.scan.of > 0
+    // What he wrote belongs to the system on show, which may no longer be the one these games are of.
+    let same = live.quiet.scan.of == live.quiet.scan.profile
+    let typed = if same { live.quiet.scan.value("emulator") } else { "" }
+    let program = if live.quiet.scan.program.is_empty() { typed } else { live.quiet.scan.program.clone() }
+    let args = if same { live.quiet.scan.value("args") } else { "" }
+    open_library_tool(mut live, .Manual)
+    live.state.chrome.drawer.tools.emulated = emulated
+    let fields: Vec<(playcaddy.renderer.LibraryField, str)> = [(.Name, row.name.clone()), (.Platforms, row.platform.clone())]
+    if emulated {
+        fields.push((.Rom, row.path.replace("/", "\\")))
+        fields.push((.Emulator, program.replace("/", "\\")))
+        // The usual arguments as a template, for when he changes the ROM; some emulators have none that says it.
+        let usual = scan_systems(w)[live.quiet.scan.of].arguments.replace("{rom}", "{ImagePath}")
+        let marks = usual.split("{")
+        if marks.len() != 2 || !usual.contains("{ImagePath}") { usual = "" }
+        fields.push((.Template, if args.is_empty() { usual } else { args.clone() }))
+        if args.is_empty() {
+            live.state.chrome.drawer.tools.launches = scan_launches(match_of, w)
+            live.state.chrome.drawer.tools.launches_title = w.say("scanners.starts")
+            live.state.chrome.drawer.tools.launches_note = w.say("scanners.starts_note")
+        }
+    } else {
+        fields.push((.Program, row.path.replace("/", "\\")))
+        fields.push((.Folder, row.install_directory.replace("/", "\\")))
+    }
+    for (field, text) in fields { live.state.chrome.drawer.tools.fields.insert(field, text.clone()) }
+}
+
+priv fn scan_follow(mut live: Live) {
+    let .Some(reply) = move std.mem.take(mut live.drawer.scanner) else { return }
+    if !live.quiet.scan.running { return }
+    match reply {
+        .Started => return,
+        .Cancelled => { live.quiet.scan.note = live.state.chrome.words.say("scanners.stopped") },
+        .Failed => { live.quiet.scan.note = live.state.chrome.words.say("scanners.failed") },
+        .Preview(preview) => {
+            let rows: Vec<ScanMatch> = []
+            live.quiet.scan.program = if preview.detected { preview.executable.clone() } else { "" }
+            live.quiet.scan.left = []
+            for entry in preview.entries {
+                match entry {
+                    .Matched { game, member, choices, saves } => rows.push(ScanMatch { game: game.clone(), member: member.clone(), choices: choices.clone(), saves: saves.clone() }),
+                    .Ambiguous { folder, candidates, reason } => live.quiet.scan.left.push((folder.clone(), "$reason: ${std.text.join(candidates, ", ")}")),
+                    .Skipped { path, reason } => live.quiet.scan.left.push((path.clone(), reason.clone())),
+                }
+            }
+            live.quiet.scan.found = .Some(rows)
+        },
+    }
+    live.quiet.scan.running = false
+}
+
+/// Sorts what was found: ready to add, with a doubt he has to settle, or already his.
+priv fn scan_found(rows: Vec<ScanMatch>, names: Set<str>, shown: u64, w: playcaddy.renderer.Words) -> playcaddy.renderer.ScanFound {
+    let times: Map<str, u64> = []
+    for row in rows {
+        let name = playcaddy.settings.folded(row.game.name)
+        times.insert(name.clone(), (times.lookup(name) ?? 0) + 1)
+    }
+    let found = playcaddy.renderer.ScanFound {}
+    for at in 0..rows.len() {
+        let row = rows[at].game
+        let name = playcaddy.settings.folded(row.name)
+        let facts: Vec<str> = if row.platform.is_empty() { [row.path.clone()] } else { [row.platform.clone(), row.path.clone()] }
+        if !rows[at].member.is_empty() { facts.push(w.fill("scanners.member", "name", rows[at].member)) }
+        if !rows[at].saves.is_empty() { facts.push(if rows[at].saves.len() == 1 { w.say("scanners.save_one") } else { w.fill("scanners.saves", "count", "${rows[at].saves.len()}") }) }
+        let line = playcaddy.renderer.ScanRow { at, name: row.name.clone(), detail: std.text.join(facts, ", ") }
+        if names.contains(name) {
+            found.counts[2] += 1
+            line.why = w.say("scanners.why_known")
+            if found.known.len() < shown { found.known.push(move line) }
+        } else if (times.lookup(name) ?? 0) > 1 {
+            found.counts[1] += 1
+            line.why = w.fill("scanners.why_twice", "path", row.path)
+            if found.doubtful.len() < shown { found.doubtful.push(move line) }
+        } else {
+            found.counts[0] += 1
+            if found.matches.len() < shown { found.matches.push(move line) }
+        }
+    }
+    found
+}
+
+priv fn scan_view(live: Live) -> playcaddy.renderer.ScanView {
+    let tool = live.quiet.scan
+    let systems = scan_systems(live.state.chrome.words)
+    let view = playcaddy.renderer.ScanView { profile: tool.profile, choosing: tool.choosing, root: tool.fields.lookup("root") ?? "", emulator: tool.fields.lookup("emulator") ?? "", extensions: tool.fields.lookup("extensions") ?? "",
+        exclude: tool.fields.lookup("exclude") ?? "", depth: tool.fields.lookup("depth") ?? "", args: tool.fields.lookup("args") ?? "", details: tool.details, running: tool.running, note: tool.note.clone() }
+    if tool.found is .Some(rows) {
+        let names: Set<str> = []
+        for row in live.rows.values_view() { let _ = names.insert(playcaddy.settings.folded(row.name)) }
+        let found = scan_found(rows, names, tool.shown, live.state.chrome.words)
+        for i in 0..tool.left.len() {
+            found.counts[2] += 1
+            if found.known.len() < tool.shown { found.known.push(playcaddy.renderer.ScanRow { at: rows.len() + i, name: tool.left[i].0.clone(), detail: "", why: tool.left[i].1.clone() }) }
+        }
+        if tool.of > 0 {
+            let w = live.state.chrome.words
+            found.program = if tool.program.is_empty() { w.fill("scanners.no_program", "name", systems[tool.of].executable) } else { w.fill("scanners.program", "path", tool.program) }
+        }
+        view.found = .Some(found)
+    }
+    view.systems = move systems
+    view
+}
+
+/// After every change: takes in the answers and, with a tool open, draws it again.
+priv fn shelf_tools_follow(mut live: Live) {
+    storage_follow(mut live)
+    scan_follow(mut live)
+    if live.desktop.overlay != .Some(.Refresh) || live.drawer.refresh.tools { return }
+    match live.state.chrome.drawer.refresh.tool {
+        .None => {},
+        .Storage => { live.state.chrome.drawer.refresh.storage = storage_view(live.quiet.storage, live.state.chrome.words) },
+        .Scanners => { live.state.chrome.drawer.refresh.scan = scan_view(live) },
+    }
+}
+
+// The page of a game: his saves with Ludusavi, and the ways to manage what is installed
+
+@derive(Copy, Eq)
+priv enum SaveWork { Backup, Check, Restore }
+
+/// `after`: the newest job there was. `job`: the one that is this errand, once it has turned up after it.
+@derive(Copy)
+priv struct SaveErrand { game: i64, work: SaveWork, after: i64, job: i64 = 0, settle: u64 = 0 }
+
+priv struct DossierTool {
+    game: i64 = 0,
+    open: bool = false,
+    errand: Option<SaveErrand> = .None,
+    /// The copy he has just made of this game.
+    fresh: bool = false,
+    /// What was known of the copy when the last attempt failed: anything newer says more than that.
+    failed: Option<str> = .None,
+    note: str = "",
+    review: Option<playcaddy.model.RestorePreview> = .None,
+    review_until: u64 = 0,
+    all: bool = false,
+    next_look: u64 = 0,
+    stamp: [u64; 3] = [0, 0, 0],
+    /// How the last work on the installation went, and whether it is left for its store.
+    said: str = "",
+    offer: bool = false,
+    moving: bool = false,
+    target: str = "",
+}
+
+@derive(Copy)
+priv struct ManageTrip { game: i64, action: playcaddy.model.ClientlessAction }
+
+@derive(std.Json)
+priv struct ManageOptions { store: str, target: str = "", dlc: Option<bool> = .None }
+
+/// The stores whose games PlayCaddy can look after by itself. The others are taken to their own page.
+priv fn manage_store(source: str) -> str {
+    let key = playcaddy.desktop.store_key(source)
+    if key is "epic" | "gog" | "amazon" { key } else { "" }
+}
+
+priv fn manage_name(action: playcaddy.model.ClientlessAction, w: playcaddy.renderer.Words) -> str {
+    w.say(match action { .Install | .Update => "manage.update", .Repair => "manage.repair", .Move => "manage.move", .ToggleDlc => "manage.dlc", .SyncCloudSaves => "manage.cloud" })
+}
+
+priv fn manage_put(mut live: Live, id: i64, what: str) {
+    let .Some(row) = live.rows.get_view(id) else { return }
+    let store = manage_store(row.primary_source)
+    if store.is_empty() || !row.is_installed || live.quiet.managing.is_some() || live.offscreen { return }
+    let options = ManageOptions { store: store.clone() }
+    let action: playcaddy.model.ClientlessAction = match what {
+        "update" => .Update,
+        "repair" => .Repair,
+        "cloud" => .SyncCloudSaves,
+        "dlc" => .ToggleDlc,
+        "dlc_add" | "dlc_drop" => {
+            options.dlc = .Some(what == "dlc_add")
+            .ToggleDlc
+        },
+        "move" => {
+            // Only Epic's tool moves games, so only then is there a folder to ask for.
+            let target = live.quiet.dossier.target.trim()
+            if store == "epic" {
+                if target.is_empty() { return }
+                options.target = target
+            }
+            .Move
+        },
+        _ => return,
+    }
+    live.quiet.managing = .Some(ManageTrip { game: id, action })
+    live.quiet.dossier.said = ""
+    live.quiet.dossier.offer = false
+    drawer_ask(mut live, .Clientless(id, action, std.json.encode(options)))
+}
+
+priv fn manage_answer(mut live: Live, id: i64, action: playcaddy.model.ClientlessAction, result: Result<playcaddy.app.ClientlessState, playcaddy.app.AppError>) {
+    live.quiet.managing = .None
+    let .Some(row) = live.rows.get_view(id) else { return }
+    let w = live.state.chrome.words.clone()
+    let game = row.name.clone()
+    let store = row.primary_source.clone()
+    let name = manage_name(action, w)
+    let offer = result is .Ok(.FallbackStore(_))
+    let said = match result {
+        .Ok(.Completed) => w.fill("manage.done", "name", name),
+        .Ok(.Paused) => w.say("manage.paused"),
+        .Ok(.Queued) | .Ok(.Running { .. }) => w.fill("manage.working", "name", name),
+        .Ok(.Failed(why)) => w.fill_both("manage.failed", ("name", name), ("why", playcaddy.settings.small_first(why))),
+        .Ok(.FallbackStore(_)) => w.fill_both("manage.fallback", ("name", name), ("store", store)),
+        .Err(_) => if action == .Move { w.say("manage.refused_move") } else { w.fill("manage.refused", "name", name) },
+    }
+    if result is .Ok(.Completed) { read_again(mut live) }
+    if live.quiet.dossier.game != id {
+        // He is looking at something else, so it says whose it is.
+        live.message = "$game. $said"
+        return
+    }
+    live.quiet.dossier.said = said
+    live.quiet.dossier.offer = offer
+    if action == .Move && result is .Ok(.Completed) {
+        live.quiet.dossier.moving = false
+        live.quiet.dossier.target = ""
+    }
+    dossier_show(mut live)
+}
+
+priv fn manage_view(live: Live, id: i64) -> playcaddy.renderer.ManageView {
+    let tool = live.quiet.dossier
+    let w = live.state.chrome.words
+    let view = playcaddy.renderer.ManageView { open: tool.open, said: tool.said.clone(), offer: tool.offer, moving: tool.moving, target: tool.target.clone() }
+    if live.rows.get_view(id) is .Some(row) { view.direct = manage_store(row.primary_source) }
+    if live.quiet.managing is .Some(trip) {
+        view.busy = true
+        if trip.game == id { view.said = w.fill("manage.working", "name", manage_name(trip.action, w)) }
+    }
+    view
+}
+
+priv const SAVES: str = "ludusavi"
+/// The service forgets a review after two minutes; it goes from the page a little before.
+priv const REVIEW_MS: u64 = 115_000
+priv const SAVE_LOOK_MS: u64 = 250
+/// A finished review with nothing to show was not accepted.
+priv const SETTLE_MS: u64 = 3_000
+
+priv fn save_action(work: SaveWork) -> str {
+    match work { .Backup => "ludusavi.backup", .Check => "ludusavi.restore.preview", .Restore => "ludusavi.restore.confirm" }
+}
+
+priv fn save_start(mut live: Live, game: i64, work: SaveWork) {
+    live.quiet.dossier.errand = .Some(SaveErrand { game, work, after: live.desktop.activity.last_id() })
+    live.quiet.dossier.next_look = 0
+    live.quiet.dossier.note = ""
+    live.quiet.dossier.review = .None
+    live.quiet.dossier.fresh = false
+    live.message = ""
+}
+
+priv fn dossier_put(mut live: Live, key: str) {
+    let .Some(id) = live.state.nav.selected_id else { return }
+    if fullscreen(live) || live.quiet.dossier.game != id { return }
+    let idle = live.quiet.dossier.errand.is_none() && !live.offscreen
+    if key.starts_with("dossier.do:") { return manage_put(mut live, id, key["dossier.do:".len()..]) }
+    match key {
+        "dossier.manage" => { live.quiet.dossier.open = !live.quiet.dossier.open },
+        "dossier.move" => {
+            open_shelf_tool(mut live, .Storage)
+            live.quiet.storage.seek = id
+        },
+        "dossier.store" => {
+            if live.state.metadata.game_id != id { return }
+            let .Some(row) = live.rows.get_view(id) else { return }
+            if playcaddy.renderer.store_page(row.primary_source, live.state.metadata.links) is .Some(url) { drawer_ask(mut live, .Web(id, url)) }
+        },
+        "dossier.moving" => { live.quiet.dossier.moving = !live.quiet.dossier.moving },
+        "dossier.setup" => {
+            open_panel(mut live, 0)
+            live.state.chrome.drawer.settings.query = "Ludusavi"
+            settings_message(mut live, .PluginConnect(SAVES))
+        },
+        "dossier.backup" if idle => {
+            save_start(mut live, id, .Backup)
+            live.quiet.dossier.failed = .None
+            plugin_act(mut live, SAVES, "ludusavi.backup", .Some(id))
+        },
+        "dossier.check" if idle && saves_restore(live) => {
+            save_start(mut live, id, .Check)
+            live.drawer.restore = .None
+            // The plugin answers with the copy this turns out to be, and only that one can be put back.
+            drawer_ask(mut live, .LudusaviPreview(.Preview(id, "latest")))
+        },
+        "dossier.more" => { live.quiet.dossier.all = !live.quiet.dossier.all },
+        "dossier.back" => { live.quiet.dossier.review = .None },
+        "dossier.restore" if idle && saves_restore(live) => {
+            let .Some(kept) = live.quiet.dossier.review else { return }
+            let review = kept.clone()
+            if review.game_id != id { return }
+            save_start(mut live, id, .Restore)
+            drawer_ask(mut live, .LudusaviPreview(.Confirm(review)))
+        },
+        _ => {},
+    }
+}
+
+priv fn saves_plugin(live: Live) -> Option<playcaddy.model.PluginManifest> {
+    if !live.settings.saved().enabled_plugins.contains(SAVES) { return .None }
+    if live.drawer.manifests.find({ m => m.id == SAVES }) is .Some(m) { .Some(m.clone()) } else { .None }
+}
+
+/// Whether his Ludusavi plugin can show a copy before writing it, with no game in the way.
+priv fn saves_restore(live: Live) -> bool {
+    saves_plugin(live) is .Some(m) && m.activation_actions.contains("ludusavi.restore.preview") && m.activation_actions.contains("ludusavi.restore.confirm")
+        && live.state.playing_game_id.is_none()
+}
+
+/// Another game has its own page: what was open or said here stays with the one before.
+priv fn dossier_follow(mut live: Live) {
+    let id = live.state.nav.selected_id ?? 0
+    if fullscreen(live) { return }
+    if live.quiet.dossier.game != id {
+        // The work goes on in Actividad, and so does its result.
+        live.quiet.dossier = DossierTool { game: id }
+    }
+    dossier_show(mut live)
+}
+
+priv fn dossier_show(mut live: Live) {
+    let id = live.quiet.dossier.game
+    let view = playcaddy.renderer.DossierView { game: id, manage: manage_view(live, id), saves: if id == 0 { .None } else { saves_view(live, id) } }
+    if view == live.state.chrome.aura.dossier { return }
+    live.state.chrome.aura.dossier = move view
+    live.state.frame.mark_dirty()
+}
+
+/// Every frame, and nothing is looked at again until something has arrived.
+priv fn dossier_tick(mut live: Live, now: u64) {
+    if fullscreen(live) || live.quiet.dossier.game == 0 { return }
+    let stamp = [live.looks.kept.len(), live.looks.waiting.len(), if live.looks.again { 1u64 } else { 0 }]
+    let changed = save_follow(mut live, now)
+    if !changed && stamp == live.quiet.dossier.stamp { return }
+    live.quiet.dossier.stamp = stamp
+    dossier_show(mut live)
+}
+
+/// True when what he sees has to change.
+priv fn save_follow(mut live: Live, now: u64) -> bool {
+    if live.quiet.dossier.review.is_some() && now >= live.quiet.dossier.review_until {
+        live.quiet.dossier.review = .None
+        live.quiet.dossier.note = "saves.expired"
+        return true
+    }
+    let .Some(errand) = live.quiet.dossier.errand else { return false }
+    if errand.work == .Check && live.drawer.restore.is_some() {
+        let .Some(preview) = std.mem.take(mut live.drawer.restore) else { return false }
+        // What another game's review found is no answer to this one.
+        if preview.game_id != errand.game { return false }
+        live.quiet.dossier.errand = .None
+        live.quiet.dossier.review = .Some(move preview)
+        live.quiet.dossier.review_until = now + REVIEW_MS
+        live.quiet.dossier.all = false
+        return true
+    }
+    // Before anything that looks at the jobs: this runs on every frame, and there may be hundreds of them.
+    if now < live.quiet.dossier.next_look { return false }
+    live.quiet.dossier.next_look = now + SAVE_LOOK_MS
+    if errand.job == 0 {
+        errand.job = live.desktop.activity.asked_after(SAVES, save_action(errand.work), errand.game, errand.after) ?? 0
+        if errand.job != 0 { live.quiet.dossier.errand = .Some(errand) }
+    }
+    // Refused before it became a job: the only sign is the line the window shows.
+    let refused = errand.job == 0 && live.message.starts_with("PlayCaddy: ")
+    if errand.job == 0 && !refused { return false }
+    let ended: Option<playcaddy.model.JobStatus> = if live.desktop.activity.job(errand.job) is .Some(line) { .Some(line.status) } else { .None }
+    if ended is .Some(status) && status is .Queued | .Running | .Paused { return false }
+    if ended.is_none() && !refused {
+        // It has left the list, and nobody can say any more how it ended.
+        live.quiet.dossier.errand = .None
+        return true
+    }
+    if ended == .Some(.Succeeded) && errand.work == .Check {
+        // What it found comes in a message of its own.
+        if errand.settle == 0 { live.quiet.dossier.errand = .Some(SaveErrand { settle: now + SETTLE_MS, ..errand }) }
+        if errand.settle == 0 || now < errand.settle { return false }
+    }
+    live.quiet.dossier.errand = .None
+    if ended == .Some(.Cancelled) { return true }
+    let good = ended == .Some(.Succeeded)
+    match errand.work {
+        .Backup => {
+            live.quiet.dossier.fresh = good
+            if !good { live.quiet.dossier.failed = .Some(saves_said(live, errand.game).0) }
+        },
+        .Check => { live.quiet.dossier.note = "saves.restore_failed" },
+        // Once it has begun nobody can say that nothing was written.
+        .Restore => { live.quiet.dossier.note = if good { "saves.restored" } else if refused { "saves.restore_failed" } else { "saves.restore_unsure" } },
+    }
+    true
+}
+
+/// What the plugin says about the last copy, and whether it is there to be asked. `known` is false until it answers.
+priv fn saves_said(live: Live, id: i64) -> (str, bool, bool) {
+    let .Some(m) = saves_plugin(live) else { return ("", false, false) }
+    let .Some(answer) = live.looks.kept.find({ a => a.plugin == SAVES && a.game == id }) else { return ("", false, false) }
+    let text = ""
+    for part in answer.parts {
+        if part.slot != "details.details" { continue }
+        if checked_part(m, part) is .Some(good) && good.component is .MetadataRows { rows } && !rows.is_empty() { text = rows[0].value.clone() }
+    }
+    (text, answer.parts.any({ p => p.slot == "game.context_actions" }), true)
+}
+
+/// "12,3 MB, del 29/12/2026" is a size and a day.
+priv fn copy_day(said: str) -> Option<(str, str)> {
+    let .Some(cut) = (try std.text.split_once(said, ", del ")).ok() else { return .None }
+    let parts = cut.after.split("/")
+    if parts.len() != 3 { return .None }
+    let day = std.num.parse_i64(parts[0]) ?? 0
+    let month = std.num.parse_i64(parts[1]) ?? 0
+    let iso = "${parts[2]}-${pad2(month)}-${pad2(day)}"
+    if playcaddy.renderer.day_number(iso).is_none() { return .None }
+    .Some((cut.before.clone(), iso))
+}
+
+/// The day in the name Ludusavi gives a copy, "backup-20261229T101500Z". Others say nothing.
+priv fn snapshot_day(name: str) -> str {
+    let digits = name.strip_prefix("backup-") ?? ""
+    if digits.len() < 9 || digits.byte(8) != 84 { return "" }
+    for i in 0..8u64 { if !std.text.is_ascii_digit(digits.byte(i)) { return "" } }
+    let iso = "${digits[..4]}-${digits[4..6]}-${digits[6..8]}"
+    if playcaddy.renderer.day_number(iso).is_some() { playcaddy.renderer.day_text(iso) } else { "" }
+}
+
+priv fn saves_view(live: Live, id: i64) -> Option<playcaddy.renderer.SavesView> {
+    let _ = saves_plugin(live)?
+    let w = live.state.chrome.words
+    let tool = live.quiet.dossier
+    let (said, there, known) = saves_said(live, id)
+    // While he plays plugins are not asked, and what is not known is not shown as if it were being looked at.
+    if !known && live.state.playing_game_id.is_some() { return .None }
+    let view = playcaddy.renderer.SavesView {}
+    let copy = !said.is_empty()
+    if !known { view.text = w.say("saves.checking") }
+    else if !copy && !there {
+        view.text = w.say("saves.unknown")
+        view.note = w.say("saves.unknown_note")
+        view.setup = true
+    }
+    else if !copy {
+        view.text = w.say("saves.none")
+        view.note = w.say("saves.none_note")
+    }
+    else if copy_day(said) is .Some((size, iso)) {
+        let date = playcaddy.renderer.day_text(iso)
+        let then = playcaddy.renderer.day_number(iso) ?? 0
+        let played = if live.rows.get_view(id) is .Some(row) { playcaddy.renderer.day_number(row.last_activity) ?? 0 } else { 0 }
+        if played > then {
+            view.text = w.say("saves.pending")
+            view.note = w.fill("saves.after_play", "date", date)
+        } else {
+            let gap = (playcaddy.renderer.day_number(live.state.chrome.posters.today) ?? then + 99) - then
+            view.text = match gap { 0 => w.say("saves.today"), 1 => w.say("saves.yesterday"), n if n > 1 && n < 30 => w.fill("saves.days", "days", "$n"), _ => w.fill("saves.on", "date", date) }
+            view.note = w.fill("saves.size", "size", size)
+            view.good = true
+        }
+    }
+    else {
+        // It already says it in words: "Guardado hace 2 h · 12,3 MB", "Pendiente", "No se pudo respaldar".
+        let cut = std.text.split_once(said, " · ") ?? std.text.Pair { before: said.clone(), after: "" }
+        view.good = cut.before.starts_with("Guardado")
+        view.text = if cut.before == "Pendiente" { w.say("saves.pending") } else if cut.before == "No se pudo respaldar" { w.say("saves.failed") } else { cut.before.clone() }
+        if !cut.after.is_empty() { view.note = w.fill("saves.size", "size", cut.after) }
+        if cut.before == "No se pudo respaldar" { view.note = w.say("saves.failed_note") }
+    }
+    if tool.fresh {
+        view.text = w.say("saves.now")
+        view.note = ""
+        view.good = true
+        view.setup = false
+    }
+    if tool.failed is .Some(before) && before == said {
+        view.text = w.say("saves.failed")
+        view.note = w.say("saves.failed_note")
+        view.good = false
+    }
+    let able = saves_plugin(live) is .Some(m) && m.activation_actions.contains("ludusavi.restore.preview")
+    let had = copy || tool.fresh
+    view.restore = had && saves_restore(live)
+    if had && !view.restore { view.note = if view.note.is_empty() { w.say(if able { "saves.playing" } else { "saves.elsewhere" }) } else { "${view.note} ${w.say(if able { "saves.playing" } else { "saves.elsewhere" })}" } }
+    if !tool.note.is_empty() { view.note = w.say(tool.note) }
+    if tool.errand is .Some(errand) {
+        view.busy = true
+        view.setup = false
+        match errand.work {
+            .Backup => {
+                view.text = w.say("saves.pending")
+                view.good = false
+                view.note = w.say("saves.working")
+            },
+            .Check => { view.note = w.say("saves.reviewing") },
+            .Restore => { view.note = w.say("saves.restoring") },
+        }
+    }
+    if tool.review is .Some(review) {
+        view.review = .Some(playcaddy.renderer.RestoreReview { date: snapshot_day(review.snapshot_id), files: review.changes.clone(), all: tool.all })
+    }
+    .Some(view)
 }

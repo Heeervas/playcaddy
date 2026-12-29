@@ -1,0 +1,278 @@
+/// Biblioteca → Almacenamiento: what fills each drive, and the games on it.
+namespace playcaddy.renderer
+
+pub struct StorageGame {
+    pub id: i64,
+    pub name: str,
+    pub store: str,
+    /// "Sin medir" when nobody has measured it; never a zero.
+    pub size: str,
+}
+
+/// Where PlayCaddy looks now, where it would look, and for how many games. Nothing changes until he confirms it.
+pub struct StorageChange { pub from: str, pub to: str, pub what: str }
+
+pub struct VolumeLine {
+    pub guid: str,
+    /// "C:", or the name of a drive that has no letter now.
+    pub name: str,
+    pub label: str = "",
+    pub online: bool = false,
+    /// It came back under another letter, and this is what to say about it.
+    pub moved: str = "",
+    pub link: Option<StorageChange> = .None,
+    pub seen: str = "",
+    /// Installed games by store, the largest first.
+    pub stores: Vec<(str, u64)> = [],
+    pub other: u64 = 0,
+    pub free: u64 = 0,
+    pub total: u64 = 0,
+    pub known: u64 = 0,
+    pub count: u64 = 0,
+    pub unmeasured: u64 = 0,
+    pub open: bool = false,
+    pub games: Vec<StorageGame> = [],
+}
+
+/// The one game he is moving or pointing somewhere else.
+pub struct StorageEdit {
+    pub id: i64,
+    pub relink: bool = false,
+    pub path: str = "",
+    pub busy: str = "",
+    pub note: str = "",
+    /// Whether it fits, once it has been checked for this very path.
+    pub fits: Option<bool> = .None,
+    pub measured: bool = true,
+    pub link: Option<StorageChange> = .None,
+}
+
+pub struct StorageView {
+    pub reading: bool = false,
+    pub lost: bool = false,
+    pub known: bool = false,
+    pub note: str = "",
+    pub volumes: Vec<VolumeLine> = [],
+    pub loose: Vec<StorageGame> = [],
+    pub loose_count: u64 = 0,
+    pub edit: Option<StorageEdit> = .None,
+}
+
+/// The size of an installation in words. Not knowing it is not the same as nothing.
+pub fn install_size_text(size: Option<i64>, w: Words) -> str {
+    if size is .Some(bytes) && bytes > 0 { file_size(bytes) } else { w.say("storage.not_measured") }
+}
+
+pub enum StoragePart { Store(str), MoreStores, Other, Free }
+
+priv const STORE_PARTS: u64 = 4
+
+/// What the bar shows, in order. The small stores share one piece, so that every piece has its name.
+pub fn storage_parts(d: VolumeLine) -> Vec<(StoragePart, u64)> {
+    let parts: Vec<(StoragePart, u64)> = []
+    let rest: u64 = 0
+    for i in 0..d.stores.len() {
+        if d.stores[i].1 == 0 { continue }
+        if i < STORE_PARTS || d.stores.len() == STORE_PARTS + 1 { parts.push((.Store(d.stores[i].0.clone()), d.stores[i].1)) } else { rest += d.stores[i].1 }
+    }
+    if rest > 0 { parts.push((.MoreStores, rest)) }
+    if d.other > 0 { parts.push((.Other, d.other)) }
+    if d.free > 0 { parts.push((.Free, d.free)) }
+    parts
+}
+
+/// Widths of the pieces, which fill the bar exactly. A small piece is still one he can see.
+pub fn storage_widths(parts: Vec<u64>, width: f32) -> Vec<f32> {
+    let least: f32 = 4.0
+    let whole: f64 = 0.0
+    for part in parts { whole += part.to_f64() }
+    if whole <= 0.0 { return [0.0 for _ in parts] }
+    let out = [std.f32.max(least, (part.to_f64() / whole).to_f32() * width) for part in parts]
+    let used: f32 = 0.0
+    let widest: u64 = 0
+    for i in 0..out.len() {
+        used += out[i]
+        if out[i] > out[widest] { widest = i }
+    }
+    out[widest] = std.f32.max(least, out[widest] + width - used)
+    out
+}
+
+priv fn part_ink(t: playcaddy.theme_engine.ResolvedTheme, look: Look, part: StoragePart, i: u64) -> ui.Color {
+    let base = t.palette.surface
+    match part {
+        .Store(_) | .MoreStores => tone(base, ink_to_ui_color(t.palette.accent), std.f32.max(0.3, 1.0 - 0.18 * i.to_f32())),
+        .Other => tone(base, ink_to_ui_color(t.palette.text), 0.42),
+        .Free => look.fill,
+    }
+}
+
+priv fn tool_put(key: str, value: f32 = 0.0) -> RendererMsg { .Drawer(.Put(key.clone(), value)) }
+
+/// Title, scrolling page and nothing else: both tools of the library start alike.
+priv fn draw_tool_page(t: playcaddy.theme_engine.ResolvedTheme, look: Look, title: str, about: str, body: |mut ui.View<RendererMsg>| -> (), mut v: ui.View<RendererMsg>) {
+    v.row("title", ui.Box { h: .Fixed(76.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(DRAWER_PAD, 0.0) }) { v =>
+        v.text_box("label", title, .Fill, .Hug, look.serif)
+        icon_button(mut v, t, look, "close", ICON_CLOSE, "Cerrar", 36.0, Spot {}, .Refresh(.Cancel))
+    }
+    v.scroll("refresh-tool", ui.Box { h: .Fill }) { v =>
+        v.col("page", ui.Box { gap: 14.0, pad: ui.Insets { left: DRAWER_PAD, top: 0.0, right: DRAWER_PAD, bottom: 28.0 } }) { v =>
+            v.text_box("about", about, .Fill, .Hug, look.muted)
+            body(mut v)
+        }
+    }
+}
+
+priv fn draw_storage(d: StorageView, w: Words, t: playcaddy.theme_engine.ResolvedTheme, look: Look, inner: f32, mut v: ui.View<RendererMsg>) {
+    v.row("again", ui.Box { min_h: 30.0, align: .Center, gap: 10.0 }) { v =>
+        v.text_box("note", if d.reading { w.say("storage.reading") } else if d.lost { w.say("storage.lost") } else { d.note.clone() }, .Fill, .Hug, if d.lost { look.body } else { look.note })
+        if !d.reading { word_button(mut v, t, look, "refresh", w.say(if d.lost { "storage.retry" } else { "storage.refresh" }), tool_put("storage.read")) }
+    }
+    if d.known && d.volumes.is_empty() && d.loose_count == 0 { v.text_box("none", w.say("storage.none"), .Fill, .Hug, look.body) }
+    for line in d.volumes { draw_volume(d, line, w, t, look, inner, mut v) }
+    if d.loose_count > 0 {
+        v.col("loose", ui.Box { gap: 4.0 }) { v =>
+            hair_line(mut v, "rule", look)
+            v.spacer("air", .Fill, .Fixed(8.0))
+            group_head(mut v, look, "head", w.say("storage.loose"), w.say("storage.loose_note"))
+            storage_games(d, d.loose, d.loose_count, w, t, look, inner, mut v)
+        }
+    }
+}
+
+priv fn draw_volume(d: StorageView, line: VolumeLine, w: Words, t: playcaddy.theme_engine.ResolvedTheme, look: Look, inner: f32, mut v: ui.View<RendererMsg>) {
+    let name = if line.label.is_empty() || line.label == line.name { line.name.clone() } else { "${line.name}  ${line.label}" }
+    let head = v.style(ui.Style { radius: t.radii.control, hover_bg: .Some(look.hover), pressed_bg: .Some(look.pick_hover) })
+    v.col("volume-${line.guid}", ui.Box { gap: 8.0 }) { v =>
+        hair_line(mut v, "rule", look)
+        v.row("head", ui.Box { min_h: 48.0, align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0, 4.0), style: head }) { v =>
+            v.on_click(tool_put("storage.open:${line.guid}"))
+            v.describe_label(w.fill(if line.open { "storage.close" } else { "storage.open" }, "name", line.name))
+            v.text("mark", if line.open { "\u{E70D}" } else { "\u{E76C}" }, look.icon_muted)
+            v.text_box("name", name, .Fill, .Hug, look.strong)
+            v.text("side", if !line.online { w.say("storage.offline") } else if line.total > 0 { w.fill_both("storage.of_total", ("free", bytes_text(line.free)), ("total", bytes_text(line.total))) } else { "" }, if line.online { look.body } else { look.strong })
+        }
+        if line.online && line.total > 0 { volume_bar(line, w, t, look, inner, mut v) }
+        else {
+            let what = if line.known > 0 { "${bytes_text(line.known)}, ${w.games(line.count)}" } else { w.games(line.count) }
+            v.text_box("last", w.fill("storage.last_known", "what", what), .Fill, .Hug, look.body)
+            if !line.seen.is_empty() { v.text_box("seen", w.fill("storage.seen", "day", line.seen), .Fill, .Hug, look.note) }
+        }
+        if line.unmeasured > 0 { v.text_box("unmeasured", w.fill("storage.unmeasured", "games", w.games(line.unmeasured)), .Fill, .Hug, look.note) }
+        if line.link is .Some(change) { storage_change(change, "storage.link_drive", w, t, look, inner, mut v) }
+        else if !line.moved.is_empty() {
+            v.row("moved", ui.Box { align: .Center, gap: 10.0 }) { v =>
+                v.text_box("what", line.moved, .Fill, .Hug, look.body)
+                ghost_button(mut v, t, look, "remap", "", w.say("storage.remap"), Spot {}, tool_put("storage.remap:${line.guid}"))
+            }
+        }
+        if line.open {
+            if line.count == 0 { v.text_box("empty", w.say("storage.no_games"), .Fill, .Hug, look.note) }
+            storage_games(d, line.games, line.count, w, t, look, inner, mut v)
+        }
+    }
+}
+
+pub fn bytes_text(bytes: u64) -> str { if bytes == 0 { "0 GB" } else { file_size(bytes.to_i64()) } }
+
+/// The bar, and under it every piece by its name and size: the colours only help to find them.
+priv fn volume_bar(line: VolumeLine, w: Words, t: playcaddy.theme_engine.ResolvedTheme, look: Look, inner: f32, mut v: ui.View<RendererMsg>) {
+    let parts = storage_parts(line)
+    let gap: f32 = 2.0
+    let widths = storage_widths([p.1 for p in parts], inner - gap * parts.len().saturating_sub(1).to_f32())
+    v.row("bar", ui.Box { h: .Fixed(12.0), gap }) { v =>
+        for i in 0..parts.len() {
+            let fill = v.style(ui.Style { radius: 3.0, bg: .Some(part_ink(t, look, parts[i].0, i)), border_w: if parts[i].0 is .Free { 1.0 } else { 0.0 }, border: .Some(ink_to_ui_color(t.palette.border)) })
+            v.rect("part-$i", ui.Box { w: .Fixed(widths[i]), h: .Fill, style: fill })
+        }
+    }
+    let font = type_font(t, 0.88, ui.FACE_USER)
+    let names = ["${match parts[i].0 { .Store(name) => name.clone(), .MoreStores => w.say("storage.more_stores"), .Other => w.say("storage.other"), .Free => w.say("storage.free") }}  ${bytes_text(parts[i].1)}" for i in 0..parts.len()]
+    let at: u64 = 0
+    while at < names.len() {
+        let used: f32 = 0.0
+        let end = at
+        while end < names.len() {
+            let wide = std.f32.ceil(v.measure_text(names[end], font)) + 34.0
+            if end > at && used + wide > inner { break }
+            used += wide
+            end += 1
+        }
+        v.row("names-$at", ui.Box { gap: 16.0, align: .Center }) { v =>
+            for i in at..end {
+                let dot = v.style(ui.Style { radius: 2.0, bg: .Some(part_ink(t, look, parts[i].0, i)), border_w: if parts[i].0 is .Free { 1.0 } else { 0.0 }, border: .Some(ink_to_ui_color(t.palette.border)) })
+                v.row("name-$i", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { v =>
+                    v.rect("dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot })
+                    v.text("text", names[i], look.note)
+                }
+            }
+        }
+        at = end
+    }
+}
+
+priv fn storage_games(d: StorageView, games: Vec<StorageGame>, count: u64, w: Words, t: playcaddy.theme_engine.ResolvedTheme, look: Look, inner: f32, mut v: ui.View<RendererMsg>) {
+    v.col("games", ui.Box { gap: 2.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
+        for game in games {
+            let editing = d.edit is .Some(edit) && edit.id == game.id
+            v.row("game-${game.id}", ui.Box { min_h: 44.0, align: .Center, gap: 10.0 }) { v =>
+                v.col("copy", ui.Box { gap: 1.0 }) { v =>
+                    v.text_box("name", game.name, .Fill, .Hug, look.body)
+                    v.text_box("facts", if game.store.is_empty() { game.size.clone() } else { "${game.size}, ${game.store}" }, .Fill, .Hug, look.note)
+                }
+                if !editing {
+                    word_button(mut v, t, look, "move", w.say("storage.move"), tool_put("storage.move:${game.id}"))
+                    word_button(mut v, t, look, "relink", w.say("storage.relink"), tool_put("storage.relink:${game.id}"))
+                }
+            }
+            if editing && d.edit is .Some(edit) { storage_edit(edit, w, t, look, inner - 8.0, mut v) }
+        }
+        if count > games.len() { word_button(mut v, t, look, "more", w.say("storage.show_more"), tool_put("storage.more"), true) }
+    }
+}
+
+priv fn storage_change(c: StorageChange, yes: str, w: Words, t: playcaddy.theme_engine.ResolvedTheme, look: Look, width: f32, mut v: ui.View<RendererMsg>) {
+    v.col("change", ui.Box { gap: 6.0 }) { v =>
+        v.text_box("from", c.from, .Fixed(width), .Hug, look.muted)
+        v.text_box("to", c.to, .Fixed(width), .Hug, look.strong)
+        v.text_box("what", c.what, .Fixed(width), .Hug, look.note)
+        v.row("answers", ui.Box { h: .Fixed(36.0), gap: 10.0, align: .Center }) { v =>
+            primary_button(mut v, t, "yes", "", w.say("storage.link_yes"), 34.0, t.radii.control, tool_put(yes))
+            word_button(mut v, t, look, "no", w.say("storage.cancel"), tool_put("storage.keep"))
+        }
+    }
+}
+
+priv fn storage_edit(edit: StorageEdit, w: Words, t: playcaddy.theme_engine.ResolvedTheme, look: Look, inner: f32, mut v: ui.View<RendererMsg>) {
+    let ground = v.style(ui.Style { bg: .Some(look.fill), radius: t.radii.control })
+    let pad: f32 = 14.0
+    let room = inner - 2.0 * pad
+    v.col("edit", ui.Box { gap: 10.0, pad: ui.Insets.all(pad), style: ground }) { v =>
+        field_label(mut v, look, w.say("storage.move_to"))
+        v.col("box", ui.Box {}) { v =>
+            v.field("path", field_hint(w.say("storage.move_hint")), edit.path, field_spec(mut v, t, .Fixed(room), 36.0, edit.path.is_empty())) { move text => RendererMsg.Drawer(.FieldText("playcaddy", "storage.path", move text)) }
+            v.on_key(.Enter, ui.Mods {}, tool_put("storage.check"))
+        }
+        v.text_box("what", if !edit.note.is_empty() { edit.note.clone() } else { w.say(if edit.relink { "storage.relink_note" } else { "storage.move_note" }) }, .Fixed(room), .Hug, if edit.note.is_empty() { look.note } else { look.body })
+        if edit.link is .Some(change) && edit.busy.is_empty() { return storage_change(change, "storage.link_game", w, t, look, room, mut v) }
+        if edit.fits == .Some(true) { v.text_box("by-hand", w.say("storage.by_hand"), .Fixed(room), .Hug, look.note) }
+        v.row("answers", ui.Box { h: .Fixed(36.0), gap: 10.0, align: .Center }) { v =>
+            if !edit.busy.is_empty() { v.text_box("busy", edit.busy, .Fill, .Hug, look.muted) }
+            else if !edit.measured && !edit.relink { primary_button(mut v, t, "measure", "", w.say("storage.measure"), 34.0, t.radii.control, tool_put("storage.measure")) }
+            else if edit.fits == .Some(true) { primary_button(mut v, t, "moved", "", w.say("storage.moved"), 34.0, t.radii.control, tool_put("storage.moved")) }
+            else if !edit.path.trim().is_empty() { primary_button(mut v, t, "check", "", w.say(if edit.relink { "storage.relink_go" } else { "storage.check" }), 34.0, t.radii.control, tool_put("storage.check")) }
+            word_button(mut v, t, look, "cancel", w.say("storage.cancel"), tool_put("storage.cancel"))
+        }
+    }
+}
+
+/// One box to type in, of a tool or a recipe. `target` is the key its text travels with.
+priv struct ToolField { key: str, label: str, hint: str, value: str, target: str }
+
+priv fn tool_field(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, f: ToolField, width: f32, enter: str = "") {
+    v.col("field-${f.key}", ui.Box { w: .Fixed(width), gap: 6.0 }) { v =>
+        field_label(mut v, look, f.label)
+        v.field("box", field_hint(f.hint), f.value, field_spec(mut v, t, .Fixed(width), 36.0, f.value.is_empty())) { move text => RendererMsg.Drawer(.FieldText("playcaddy", f.target.clone(), move text)) }
+        if !enter.is_empty() { v.on_key(.Enter, ui.Mods {}, tool_put(enter)) }
+    }
+}

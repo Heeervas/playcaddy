@@ -1,0 +1,186 @@
+/// Editor → Acciones → Recetas de inicio: what else would open with one game, and in which order.
+/// What is on show is a draft of the recipe the service keeps; the head says which of the two is in force.
+namespace playcaddy.renderer
+
+/// Word key, whether it opens once the game is on screen, and the program people usually pick.
+pub const RECIPE_CARDS: [(str, bool, str); 6] = [
+    ("mods", false, "Vortex.exe"), ("lossless", true, "LosslessScaling.exe"), ("rtss", false, "RTSS.exe"),
+    ("hdr", false, "HDRTray.exe"), ("sunshine", false, "sunshine.exe"), ("companion", true, "app.exe"),
+]
+
+/// `directory` has no box: it belongs to the program it was saved with, and is kept as it was.
+pub struct RecipeCard { pub on: bool = false, pub open: bool = false, pub path: str = "", pub args: str = "", pub wait: str = "30", pub directory: str = "" }
+
+/// Antes, Al iniciar, Al salir.
+pub struct RecipeScript { pub path: str = "", pub wait: str = "30", pub directory: str = "" }
+
+/// Nothing can be changed before it has been read, or saving would throw away what was there.
+@derive(Copy, Eq)
+pub enum RecipeState { Unread, Ready, Failed, Saving }
+
+pub struct RecipePlan {
+    pub state: RecipeState = .Unread,
+    pub cards: Vec<RecipeCard> = [RecipeCard {}, RecipeCard {}, RecipeCard {}, RecipeCard {}, RecipeCard {}, RecipeCard {}],
+    pub scripts: Vec<RecipeScript> = [RecipeScript {}, RecipeScript {}, RecipeScript {}],
+    pub scripts_open: bool = false,
+    pub allowed: bool = false,
+    /// Stored steps with no place in the cards. They stay in the recipe as they are.
+    pub rest: Vec<playcaddy.model.RecipeStep> = [],
+    /// It is not what the service keeps.
+    pub changed: bool = false,
+    /// What the service keeps has steps, and whether it may run them.
+    pub kept: bool = false,
+    pub in_force: bool = false,
+    /// Word keys: why it cannot be saved, and how the last save went.
+    pub problem: str = "",
+    pub note: str = "",
+}
+
+@derive(Copy)
+pub enum RecipeFrom { Card(u64), Script(u64), Rest(u64) }
+
+/// `phase`: 0 before the game, 1 with it on screen, 2 after it.
+@derive(Copy)
+pub struct RecipeLine { pub phase: u64, pub from: RecipeFrom }
+
+/// A program by its whole path; whether it is there is only known when it is opened.
+pub fn program_path(path: str) -> bool {
+    let plain = path.trim().lower()
+    let parts = plain.replace("\\", "/")
+    full_folder(parts) && !parts.starts_with("//") && !parts.contains("/../") && plain.ends_with(".exe") && plain.len() > 7
+}
+
+/// Seconds, or nothing when it is not a wait he can ask for.
+pub fn recipe_wait(text: str) -> Option<u32> {
+    let n = std.num.parse_u64(text.trim()) ?? 0
+    if n >= 1 && n <= 300 { .Some(n.to_u32()) } else { .None }
+}
+
+pub fn recipe_phase(step: playcaddy.model.RecipeStep) -> u64 { match step.phase { .BeforeLaunch => 0, .Started => 1, .SessionEnded => 2 } }
+
+/// What would happen, in order. What still lacks its program is not in it.
+pub fn RecipePlan.lines(p: RecipePlan) -> Vec<RecipeLine> {
+    let out: Vec<RecipeLine> = []
+    for phase in 0..3u64 {
+        for i in 0..p.cards.len() {
+            let late = if RECIPE_CARDS[i].1 { 1u64 } else { 0 }
+            if late == phase && p.cards[i].on && program_path(p.cards[i].path) { out.push(RecipeLine { phase, from: .Card(i) }) }
+        }
+        if program_path(p.scripts[phase].path) { out.push(RecipeLine { phase, from: .Script(phase) }) }
+        for i in 0..p.rest.len() { if recipe_phase(p.rest[i]) == phase { out.push(RecipeLine { phase, from: .Rest(i) }) } }
+    }
+    out
+}
+
+pub fn RecipePlan.empty(p: RecipePlan) -> bool {
+    !p.allowed && p.rest.is_empty() && !p.cards.any({ c => c.on || !c.path.is_empty() || !c.args.is_empty() }) && !p.scripts.any({ s => !s.path.is_empty() })
+}
+
+priv fn draw_recipes(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, p: RecipePlan, inner: f32, mut v: ui.View<RendererMsg>) {
+    v.col("recipes", ui.Box { gap: 12.0 }) { v =>
+        hair_line(mut v, "rule", look)
+        v.row("head", ui.Box { min_h: 32.0, align: .Center, gap: 12.0 }) { v =>
+            v.text_box("title", w.say("recipes.title"), .Fill, .Hug, look.strong)
+            v.text("normal", w.say(if p.in_force { "recipes.in_force" } else if p.kept { "recipes.off" } else { "recipes.normal" }), look.note)
+        }
+        if p.state == .Unread { return v.text_box("reading", w.say("recipes.reading"), .Fill, .Hug, look.muted) }
+        if p.state == .Failed {
+            v.row("failed", ui.Box { min_h: 38.0, align: .Center, gap: 12.0 }) { v =>
+                v.text_box("why", w.say("recipes.unread"), .Fill, .Hug, look.body)
+                word_button(mut v, t, look, "retry", w.say("recipes.retry"), tool_put("recipe.retry"))
+            }
+            return
+        }
+        v.text_box("about", w.say("recipes.about"), .Fill, .Hug, look.note)
+        for i in 0..p.cards.len() { recipe_card(t, look, w, i, p.cards[i], inner, mut v) }
+        recipe_scripts(t, look, w, p, inner, mut v)
+        let lines = p.lines()
+        if !lines.is_empty() { recipe_order(look, w, p, lines, mut v) }
+        if !lines.is_empty() || p.allowed { switch_row(mut v, t, look, "allow", w.say("recipes.allow"), w.say("recipes.allow_note"), p.allowed, false, tool_put("recipe.allow")) }
+        if p.empty() && !p.changed && p.note.is_empty() { return }
+        v.row("answers", ui.Box { min_h: 38.0, align: .Center, gap: 12.0 }) { v =>
+            let said = if p.state == .Saving { "recipes.saving" } else if !p.problem.is_empty() { p.problem.clone() } else if !p.note.is_empty() { p.note.clone() } else if p.changed { "recipes.unsaved" } else { "" }
+            v.text_box("said", if said.is_empty() { "" } else { w.say(said) }, .Fill, .Hug, look.body)
+            if p.state == .Saving { return }
+            if !p.empty() { word_button(mut v, t, look, "clear", w.say("recipes.clear"), tool_put("recipe.clear")) }
+            if p.changed && p.problem.is_empty() { primary_button(mut v, t, "save", "", w.say("recipes.save"), 34.0, t.radii.control, tool_put("recipe.save")) }
+        }
+    }
+}
+
+priv fn recipe_card(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, i: u64, c: RecipeCard, inner: f32, mut v: ui.View<RendererMsg>) {
+    let key = RECIPE_CARDS[i].0
+    let name = w.say("recipes.$key")
+    let ready = program_path(c.path)
+    let ground = v.style(ui.Style { radius: t.radii.control, border_w: 1.0, border: .Some(ink_to_ui_color(t.palette.border)) })
+    let inside = inner - 28.0
+    v.col("card-$key", ui.Box { gap: 10.0, pad: ui.Insets.xy(14.0, 10.0), style: ground }) { v =>
+        v.row("line", ui.Box { min_h: 44.0, align: .Center, gap: 12.0 }) { v =>
+            v.col("copy", ui.Box { gap: 2.0 }) { v =>
+                v.text_box("name", name, .Fill, .Hug, if c.on { look.strong } else { look.body })
+                v.text_box("what", w.say("recipes.${key}_what"), .Fill, .Hug, look.note)
+            }
+            word_button(mut v, t, look, "setup", if ready { w.say("recipes.program") } else { w.say("recipes.setup") }, tool_put("recipe.open:$i"), !ready)
+            switch_button(mut v, t, "switch", name, c.on, tool_put("recipe.on:$i"))
+        }
+        if c.on && !ready { v.text_box("missing", w.say("recipes.missing"), .Fill, .Hug, look.body) }
+        if c.open {
+            tool_field(mut v, t, look, ToolField { key: "path", label: w.say("recipes.program"), hint: w.fill("recipes.program_hint", "name", RECIPE_CARDS[i].2), value: c.path.clone(), target: "recipe.path:$i" }, inside)
+            if !c.path.trim().is_empty() && !ready { v.text_box("bad", w.say("recipes.need_program"), .Fill, .Hug, look.strong) }
+            tool_field(mut v, t, look, ToolField { key: "args", label: w.say("recipes.arguments"), hint: w.say("recipes.none"), value: c.args.clone(), target: "recipe.args:$i" }, inside)
+            recipe_wait_field(mut v, t, look, w, c.wait, "recipe.cardwait:$i", inside)
+        }
+    }
+}
+
+priv fn recipe_wait_field(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, wait: str, target: str, width: f32) {
+    tool_field(mut v, t, look, ToolField { key: "wait", label: w.say("recipes.wait"), hint: "30", value: wait.clone(), target: target.clone() }, width)
+    if recipe_wait(wait).is_none() { v.text_box("bad-wait", w.say("recipes.wait_bad"), .Fill, .Hug, look.strong) }
+}
+
+priv fn phase_name(phase: u64, w: Words) -> str { w.say(match phase { 0 => "recipes.before", 1 => "recipes.started", _ => "recipes.after" }) }
+
+priv fn recipe_scripts(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, p: RecipePlan, inner: f32, mut v: ui.View<RendererMsg>) {
+    let fold = v.style(ui.Style { radius: t.radii.control, hover_bg: .Some(look.hover), pressed_bg: .Some(look.pick_hover) })
+    v.row("scripts", ui.Box { min_h: 44.0, align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0), style: fold }) { v =>
+        v.on_click(tool_put("recipe.scripts"))
+        v.describe_label(w.say("recipes.scripts"))
+        v.text("mark", if p.scripts_open { "\u{E70D}" } else { "\u{E76C}" }, look.icon_muted)
+        v.text_box("name", w.say("recipes.scripts"), .Fill, .Hug, look.body)
+    }
+    if !p.scripts_open { return }
+    v.col("scripts-body", ui.Box { gap: 14.0, pad: ui.Insets { left: 34.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { v =>
+        let width = inner - 34.0
+        v.text_box("warning", w.say("recipes.scripts_warning"), .Fill, .Hug, look.body)
+        v.text_box("imported", w.say("recipes.scripts_imported"), .Fill, .Hug, look.note)
+        for i in 0..p.scripts.len() {
+            let s = p.scripts[i]
+            v.col("script-$i", ui.Box { gap: 10.0 }) { v =>
+                tool_field(mut v, t, look, ToolField { key: "path", label: phase_name(i, w), hint: w.fill("recipes.program_hint", "name", "tool.exe"), value: s.path.clone(), target: "recipe.script:$i" }, width)
+                if s.path.trim().is_empty() { return }
+                if !program_path(s.path) { v.text_box("bad", w.say("recipes.need_program"), .Fill, .Hug, look.strong) }
+                recipe_wait_field(mut v, t, look, w, s.wait, "recipe.wait:$i", width)
+            }
+        }
+    }
+}
+
+priv fn recipe_order(look: Look, w: Words, p: RecipePlan, lines: Vec<RecipeLine>, mut v: ui.View<RendererMsg>) {
+    v.col("order", ui.Box { gap: 6.0 }) { v =>
+        v.text_box("title", w.say("recipes.order"), .Fill, .Hug, look.strong)
+        let n: u64 = 0
+        let game = false
+        for line in lines {
+            if !game && line.phase > 0 {
+                n += 1
+                v.text_box("game", "$n. ${w.say("recipes.game")}", .Fill, .Hug, look.body)
+                game = true
+            }
+            n += 1
+            let what = match line.from { .Card(i) => w.say("recipes.${RECIPE_CARDS[i].0}"), .Script(_) => w.say("recipes.script"), .Rest(i) => w.fill("recipes.extra", "name", std.path.file_name(p.rest[i].executable.replace("\\", "/")) ?? p.rest[i].executable.clone()) }
+            let said = w.fill("recipes.step", "name", what).replace("{phase}", phase_name(line.phase, w))
+            v.text_box("step-$n", "$n. $said", .Fill, .Hug, look.body)
+        }
+        if !game { v.text_box("game", "${n + 1}. ${w.say("recipes.game")}", .Fill, .Hug, look.body) }
+    }
+}

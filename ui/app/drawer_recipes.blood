@@ -1,0 +1,228 @@
+// Editor → Acciones → Recetas de inicio: the draft of what runs with one game, and the recipe the service keeps.
+namespace playcaddy.gui
+
+/// The question that is out. An answer that failed does not say whose it was, so there is only one at a time.
+@derive(Copy)
+priv struct RecipeTrip { game: i64, save: bool, again: bool = false }
+
+priv struct RecipeDesk {
+    /// Drafts by game, while PlayCaddy is open.
+    plans: Map<i64, playcaddy.renderer.RecipePlan> = [],
+    /// What the service said it keeps of each of them.
+    kept: Map<i64, playcaddy.model.LaunchRecipe> = [],
+    trip: Option<RecipeTrip> = .None,
+}
+
+priv const RECIPE_PHASES: [playcaddy.model.LaunchPhase; 3] = [.BeforeLaunch, .Started, .SessionEnded]
+priv const RECIPE_STEPS: u64 = 16
+priv const RECIPE_PAGE: u64 = 5
+
+priv fn recipe_of(live: Live, id: i64) -> playcaddy.renderer.RecipePlan {
+    if live.quiet.recipes.plans.lookup(id) is .Some(plan) { plan.clone() } else { playcaddy.renderer.RecipePlan {} }
+}
+
+priv fn recipe_store(mut live: Live, id: i64, move p: playcaddy.renderer.RecipePlan) {
+    if live.state.chrome.drawer.draft.form.game_id == id { live.state.chrome.drawer.draft.recipe = p.clone() }
+    live.quiet.recipes.plans.insert(id, move p)
+}
+
+/// Shows the draft of the game and asks for its recipe the first time its page is open. One that could not be read is
+/// asked for again when he opens the editor again (`retry`).
+priv fn recipe_follow(mut live: Live, id: i64, retry: bool) {
+    let d = live.state.chrome.drawer.draft
+    if d.form.game_id != id { return }
+    let page = d.page
+    let p = recipe_of(live, id)
+    if retry && p.state == .Failed { p.state = .Unread }
+    if page == RECIPE_PAGE && p.state == .Unread && live.quiet.recipes.trip.is_none() && !live.offscreen {
+        live.quiet.recipes.trip = .Some(RecipeTrip { game: id, save: false })
+        drawer_ask(mut live, .Recipes(playcaddy.model.LaunchRecipe { game_id: -id }))
+    }
+    if p.state == .Unread { live.state.chrome.drawer.draft.recipe = move p } else { recipe_store(mut live, id, move p) }
+}
+
+/// One line that reads back as these arguments, or nothing when no line does.
+priv fn recipe_args_line(args: Vec<str>) -> Option<str> {
+    let parts: Vec<str> = []
+    for arg in args {
+        let plain = !arg.is_empty()
+        for c in arg.chars() { if c <= 32 || c is '|' | '&' | ';' | '`' | '$' | '<' | '>' | '^' { plain = false } }
+        parts.push(if plain { arg.clone() } else { "\"$arg\"" })
+    }
+    let line = std.text.join(parts, " ")
+    if (try playcaddy.launch.parse_safe_arguments(line)).ok() == .Some(args.clone()) { .Some(line) } else { .None }
+}
+
+/// The card a stored step belongs to. The recipe does not say, so it goes by the program and by when it runs.
+priv fn recipe_card_of(step: playcaddy.model.RecipeStep) -> Option<u64> {
+    let name = (std.path.file_name(step.executable.replace("\\", "/")) ?? "").lower()
+    let phase = playcaddy.renderer.recipe_phase(step)
+    let cards = playcaddy.renderer.RECIPE_CARDS
+    for i in 0..cards.len() {
+        if phase != (if cards[i].1 { 1u64 } else { 0 }) { continue }
+        if name == cards[i].2.lower() || (cards[i].0 == "mods" && name == "modorganizer.exe") { return .Some(i) }
+    }
+    // Any other program that runs with the game on screen is a companion.
+    if phase == 1 { .Some(cards.len() - 1) } else { .None }
+}
+
+/// The stored recipe as cards. What does not fit one exactly, or would change its turn, stays apart untouched.
+priv fn recipe_plan(recipe: playcaddy.model.LaunchRecipe) -> playcaddy.renderer.RecipePlan {
+    let p = playcaddy.renderer.RecipePlan { state: .Ready, allowed: recipe.consent.opted_in }
+    let own = p.cards.len()
+    // The next free turn of each phase: the cards in their order, the program of his own, the rest.
+    let next: [u64; 3] = [0, 0, 0]
+    for step in recipe.steps {
+        let phase = playcaddy.renderer.recipe_phase(step)
+        let wait = "${step.timeout_ms / 1000}"
+        let line = recipe_args_line(step.arguments)
+        let fits = step.timeout_ms % 1000 == 0 && playcaddy.renderer.recipe_wait(wait).is_some() && step.executable == step.executable.trim() && playcaddy.renderer.program_path(step.executable)
+        if fits && line is .Some(args) {
+            if recipe_card_of(step) is .Some(i) && i >= next[phase] {
+                p.cards[i] = playcaddy.renderer.RecipeCard { on: true, path: step.executable.clone(), args, wait, directory: step.directory.clone() }
+                next[phase] = i + 1
+                continue
+            }
+            if step.arguments.is_empty() && next[phase] <= own {
+                p.scripts[phase] = playcaddy.renderer.RecipeScript { path: step.executable.clone(), wait, directory: step.directory.clone() }
+                next[phase] = own + 1
+                continue
+            }
+        }
+        p.rest.push(step.clone())
+        next[phase] = own + 1
+    }
+    p
+}
+
+priv fn recipe_step(phase: u64, path: str, args: str, wait: str, directory: str) -> playcaddy.model.RecipeStep {
+    playcaddy.model.RecipeStep { phase: RECIPE_PHASES[phase], executable: path.trim(), arguments: playcaddy.launch.parse_safe_arguments(args) ?? [],
+        directory: directory.clone(), timeout_ms: (playcaddy.renderer.recipe_wait(wait) ?? 0u32) * 1000 }
+}
+
+/// The recipe as it would be sent, in the order it would run.
+priv fn recipe_steps(p: playcaddy.renderer.RecipePlan) -> Vec<playcaddy.model.RecipeStep> {
+    let out: Vec<playcaddy.model.RecipeStep> = []
+    for phase in 0..3u64 {
+        for i in 0..p.cards.len() {
+            let c = p.cards[i]
+            if c.on && phase == (if playcaddy.renderer.RECIPE_CARDS[i].1 { 1u64 } else { 0 }) { out.push(recipe_step(phase, c.path, c.args, c.wait, c.directory)) }
+        }
+        let s = p.scripts[phase]
+        if !s.path.trim().is_empty() { out.push(recipe_step(phase, s.path, "", s.wait, s.directory)) }
+        for step in p.rest { if playcaddy.renderer.recipe_phase(step) == phase { out.push(step.clone()) } }
+    }
+    out
+}
+
+/// Why it cannot be saved, as a word key; empty when it can.
+priv fn recipe_problem(p: playcaddy.renderer.RecipePlan, steps: Vec<playcaddy.model.RecipeStep>) -> str {
+    for c in p.cards {
+        if !c.on { continue }
+        if !playcaddy.renderer.program_path(c.path) { return "recipes.missing" }
+        if (try playcaddy.launch.parse_safe_arguments(c.args)).is_err() { return "recipes.bad_arguments" }
+        if playcaddy.renderer.recipe_wait(c.wait).is_none() { return "recipes.wait_bad" }
+    }
+    for s in p.scripts {
+        if s.path.trim().is_empty() { continue }
+        if !playcaddy.renderer.program_path(s.path) { return "recipes.need_program" }
+        if playcaddy.renderer.recipe_wait(s.wait).is_none() { return "recipes.wait_bad" }
+    }
+    if steps.len() > RECIPE_STEPS { return "recipes.too_many" }
+    if steps.any({ step => playcaddy.app.validate_recipe_step(step).is_err() }) { "recipes.refused" } else { "" }
+}
+
+/// Compares the draft with what is kept, and leaves it on show.
+priv fn recipe_settle(mut live: Live, id: i64, move p: playcaddy.renderer.RecipePlan) {
+    let kept = live.quiet.recipes.kept.lookup(id) ?? playcaddy.model.LaunchRecipe { game_id: id }
+    let steps = recipe_steps(p)
+    if steps.is_empty() { p.allowed = false }
+    p.problem = recipe_problem(p, steps)
+    // The stored order only matters inside each phase.
+    let stored: Vec<playcaddy.model.RecipeStep> = []
+    for phase in 0..3u64 { for step in kept.steps { if playcaddy.renderer.recipe_phase(step) == phase { stored.push(step.clone()) } } }
+    p.changed = steps != stored || p.allowed != kept.consent.opted_in
+    p.kept = !kept.steps.is_empty()
+    p.in_force = p.kept && kept.consent.opted_in
+    recipe_store(mut live, id, move p)
+}
+
+/// The one way to change a draft. His permission was for the steps he had read: with others it is asked for again.
+priv fn recipe_change(mut live: Live, change: |mut playcaddy.renderer.RecipePlan| -> ()) {
+    let id = live.state.chrome.drawer.draft.form.game_id
+    let p = recipe_of(live, id)
+    if id == 0 || p.state != .Ready { return }
+    let before = recipe_steps(p)
+    change(mut p)
+    if recipe_steps(p) != before { p.allowed = false }
+    p.note = ""
+    recipe_settle(mut live, id, move p)
+}
+
+priv fn recipe_put(mut live: Live, key: str) {
+    let id = live.state.chrome.drawer.draft.form.game_id
+    let at = std.num.max(0i64, key_id(key)).to_u64()
+    if key == "recipe.retry" { return recipe_follow(mut live, id, true) }
+    if key == "recipe.save" { return recipe_save(mut live, id) }
+    recipe_change(mut live, { mut p =>
+        if key.starts_with("recipe.open:") && at < p.cards.len() { p.cards[at].open = !p.cards[at].open }
+        else if key.starts_with("recipe.on:") && at < p.cards.len() {
+            p.cards[at].on = !p.cards[at].on
+            if p.cards[at].on && !playcaddy.renderer.program_path(p.cards[at].path) { p.cards[at].open = true }
+        }
+        else if key == "recipe.scripts" { p.scripts_open = !p.scripts_open }
+        else if key == "recipe.allow" { p.allowed = !p.allowed }
+        else if key == "recipe.clear" { p = playcaddy.renderer.RecipePlan { state: .Ready } }
+    })
+}
+
+priv fn recipe_text(mut live: Live, key: str, text: str) {
+    let at = std.num.max(0i64, key_id(key)).to_u64()
+    recipe_change(mut live, { mut p =>
+        if at >= p.cards.len() { return }
+        if key.starts_with("recipe.path:") {
+            p.cards[at].path = text.clone()
+            p.cards[at].directory = ""
+        }
+        else if key.starts_with("recipe.args:") { p.cards[at].args = text.clone() }
+        else if key.starts_with("recipe.cardwait:") { p.cards[at].wait = text.clone() }
+        else if at < p.scripts.len() {
+            if key.starts_with("recipe.script:") {
+                p.scripts[at].path = text.clone()
+                p.scripts[at].directory = ""
+            } else { p.scripts[at].wait = text.clone() }
+        }
+    })
+}
+
+priv fn recipe_save(mut live: Live, id: i64) {
+    let p = recipe_of(live, id)
+    if p.state != .Ready || !p.changed || !p.problem.is_empty() || live.quiet.recipes.trip.is_some() || live.offscreen { return }
+    recipe_send(mut live, id, p, false)
+}
+
+priv fn recipe_send(mut live: Live, id: i64, p: playcaddy.renderer.RecipePlan, again: bool) {
+    live.quiet.recipes.trip = .Some(RecipeTrip { game: id, save: true, again })
+    drawer_ask(mut live, .Recipes(playcaddy.model.LaunchRecipe { game_id: id, steps: recipe_steps(p), consent: playcaddy.model.ScriptConsent { opted_in: p.allowed } }))
+    recipe_store(mut live, id, playcaddy.renderer.RecipePlan { state: .Saving, note: "", ..p.clone() })
+}
+
+priv fn recipe_answer(mut live: Live, result: Result<playcaddy.model.LaunchRecipe, playcaddy.app.AppError>) {
+    let .Some(trip) = std.mem.take(mut live.quiet.recipes.trip) else { return }
+    let id = trip.game
+    let p = recipe_of(live, id)
+    let answer = result.clone().ok()
+    if answer is .Some(kept) && kept.game_id == id {
+        live.quiet.recipes.kept.insert(id, kept.clone())
+        // A draft that was saved keeps its cards: the recipe does not say which card each step came from.
+        if !trip.save { return recipe_settle(mut live, id, recipe_plan(kept)) }
+        // With other steps the service takes back the permission he gave to the old ones. This one is for the new.
+        if p.allowed && !kept.consent.opted_in && !trip.again { return recipe_send(mut live, id, p, true) }
+        p.allowed = kept.consent.opted_in
+        p.note = if kept.steps.is_empty() || kept.consent.opted_in { "recipes.saved" } else { "recipes.saved_off" }
+    }
+    else if trip.save { p.note = "recipes.save_failed" }
+    else { return recipe_store(mut live, id, playcaddy.renderer.RecipePlan { state: .Failed }) }
+    p.state = .Ready
+    recipe_settle(mut live, id, move p)
+}
