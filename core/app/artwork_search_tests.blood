@@ -8,7 +8,10 @@ test "pr24 artwork search refuses job authority, only paces its provider and app
         let text = std.sys.Fs.read_text(path)?
         std.sys.write_text(path, text.replace("events = []", "events = [\"media.search_requested.icon\"]").replace("\"games.propose\"", "\"games.propose\", \"launch.request\", \"jobs.schedule\""))?
         let row = art_row("17").replace("cdn.example", "one.example").replace("cover", "icon").replace("600", "128").replace("900", "128").replace("\n", "")
-        let result = art_reply([row, art_row("18").replace("cover", "icon").replace("600", "128").replace("900", "128").replace("\n", "")])
+        let unknown = row.replace("\"width\":128,\"height\":128,", "")
+        let mismatch = row.replace("17", "19").replace("128", "256")
+        let unauthorized = row.replace("17", "18").replace("one.example", "cdn.example")
+        let result = art_reply([unknown, mismatch, unauthorized])
         let answer = "{\"jsonrpc\":\"2.0\",\"id\":\"work-0\",\"result\":$result}\n"
         let at = std.time.wall_ns() / 1_000_000_000 + 30
         let script = Mutex.new(Script { says: [READY, bring("icon", "raw"), call("games.propose", r#"{"idempotency_key":"attempt","game_id":7,"fields":{"description":"no"}}"#),
@@ -19,7 +22,7 @@ test "pr24 artwork search refuses job authority, only paces its provider and app
         // 128 square RGBA pixels with a single white pixel on transparent black.
         let icon = std.enc.hex_decode_vec("89504e470d0a1a0a0000000d4948445200000080000000800806000000c33e61cb000000584944415478daedc1310100000c0220fb97d6b5d803a427000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f06b307b03fd3c65a4200000000049454e44ae426082")?
         assert playcaddy.media.validate_artwork_bytes("icon", icon).is_some()
-        let web = Mutex.new(WebScript { replies: [page(302, [("location", "https://bad.example/x")], ""), page(200, [], "broken"),
+        let web = Mutex.new(WebScript { replies: [page(302, [("location", "https://bad.example/x")], ""), page(200, [], "broken"), .Answer { status: 200, headers: [], body: icon.clone() },
             .Answer { status: 200, headers: [], body: icon.clone() }, .Answer { status: 200, headers: [], body: icon.clone() }] })
         defer { let _ = Mutex.into_inner(move web) }
         let r = PluginRunner.new()
@@ -32,14 +35,18 @@ test "pr24 artwork search refuses job authority, only paces its provider and app
             assert told[8].contains("accepted") && told[9].contains("asked") && stored(app, "other")?.is_empty()
             assert app.metadata(7)?.game.description.is_empty() && web.with({ w => w.asked.is_empty() })
             let .Page(grid) = r.picker_events.get(1)? else { fail NotFound {} }
-            assert grid.tiles.len() == 1 && grid.tiles[0].caption == "128×128 · Loot Log"
-            let token = grid.tiles[0].token
+            assert grid.tiles.len() == 2 && grid.tiles[0].caption == "256×256 · Loot Log" && grid.tiles[1].caption == "Loot Log"
+            let token = grid.tiles[1].token
             r.picker_command(mut app, .Preview(token))
             turns(mut app, mut r, 1)?
             assert r.preview is .Some(preview) && preview.bytes.is_empty()
             r.picker_command(mut app, .Pick(token))
             turns(mut app, mut r, 1)?
             assert r.picker_events[2] is .Error(1, _) && r.take_change().is_none()
+            // The same bytes must fail when the provider promised a different size.
+            r.picker_command(mut app, .Pick(grid.tiles[0].token))
+            turns(mut app, mut r, 1)?
+            assert r.picker_events[3] is .Error(1, _) && r.take_change().is_none()
             {
                 let db = raw_connection(app.root)?
                 defer bsqlite.Database.close(move db)
@@ -47,7 +54,7 @@ test "pr24 artwork search refuses job authority, only paces its provider and app
             }
             r.picker_command(mut app, .Pick(token))
             turns(mut app, mut r, 1)?
-            assert r.picker_events[3] is .Error(1, _) && r.take_change().is_none()
+            assert r.picker_events[4] is .Error(1, _) && r.take_change().is_none()
             assert std.sys.Fs.list("/profile/media/library/aaaaaaaa-0000-4000-8000-000000000001")?.is_empty()
             {
                 let db = raw_connection(app.root)?
@@ -57,9 +64,10 @@ test "pr24 artwork search refuses job authority, only paces its provider and app
             r.picker_command(mut app, .Pick(token))
             r.picker_command(mut app, .Pick(token))
             turns(mut app, mut r, 2)?
-            assert r.picker_events[4] is .Done(1, counts) && counts.chosen == 1 && counts.failed == 2
+            assert r.picker_events[5] is .Done(1, counts) && counts.chosen == 1 && counts.failed == 3
             r.picker_command(mut app, .Pick(token))
-            assert web.with({ w => w.sent.clone() }) == ["https://one.example/s.png", "https://one.example/17.png", "https://one.example/17.png", "https://one.example/17.png"]
+            assert web.with({ w => w.sent.clone() }) == ["https://one.example/s.png", "https://one.example/17.png",
+                "https://one.example/19.png", "https://one.example/17.png", "https://one.example/17.png"]
             let .Some(change) = r.take_change() else { fail NotFound {} }
             assert change.pictures.len() == 1 && change.pictures[0].1 == "icon" && std.sys.Fs.read(change.pictures[0].2)? == icon
             let db = app.database()?
@@ -112,5 +120,83 @@ test "pr24 manual artwork splits facts and videos and persists a single masked c
             let cursor = cursor_for(mut db, steps[1].refresh_batch)?
             assert cursor.status.total == 2 && cursor.first_roles == ["logo"] && cursor.visits[0].roles == ["cover", "logo"]
         }
+    }
+}
+
+// Feed only broker answers. The shipped manifest, Lua entry point, kit and
+// child JSON-RPC serializer must agree with the picker on the actual wire row.
+priv fn artwork_reply(m: playcaddy.model.PluginManifest, role: str, replies: [str]) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let input = """
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1}}
+        {"jsonrpc":"2.0","id":2,"method":"media.search","params":{"now_s":100,"game_id":7,"roles":["$role"],"game":{"id":7,"name":"Faro","sources":[{"plugin_id":"steam-library","store_game_id":"123"}],"links":[{"url":"https://gamesdb.launchbox-app.com/games/details/12"},{"url":"https://rawg.io/games/faro"}]}}}
+
+        """
+    for i in 0..replies.len() {
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":\"plugin:${i + 1}\",\"result\":${replies[i]}}\n")
+    }
+    let source = std.sys.Fs.read_text("plugins/${m.id}/src/main.lua")?
+    let line = child_says(m, source, input, replies.len() + 2)
+    json_field(std.json.Cursor.new(line), "result")
+}
+
+priv fn artwork_http(body: str) -> str { "{\"status_code\":200,\"body\":${std.json.encode(body)}}" }
+
+test "artwork search renders all six Lua providers even when a peer fails" {
+    provide { std.sys.Clock.Test, std.sys.SystemFs } {
+        let auth = r#"{"ok":true,"handle":"test"}"#
+        let paced = r#"{"ok":true}"#
+        let details = r#"<h1>Faro</h1><h2 id="overview"></h2><script id="__NUXT_DATA__">[{"imageTypeName":1,"fullGameImageFileName":2,"fullGameImageWidth":3,"fullGameImageHeight":4},"Box - Front","front.jpg",1440,2160]</script>"#
+        // Provider, requested role, broker responses in call order, caption prefix, fit badge.
+        let cases: Vec<(str, str, Vec<str>, str, str)> = [
+            ("launchbox-metadata", "cover", ["{}", paced.clone(), artwork_http(details)], "1440×2160 · ", "2:3 · recorte 11 %"),
+            ("steam-metadata", "cover", ["{}", paced.clone(), artwork_http(r#"{"123":{"success":true,"data":{"steam_appid":123}}}"#)], "", "Oficial"),
+            ("gog-metadata", "cover", ["{}", paced.clone(), artwork_http(r#"{"products":[{"id":42,"title":"Faro","coverVertical":"https://images.gog-statics.com/front.jpg"}]}"#),
+                paced.clone(), artwork_http(r#"{"id":42,"title":"Faro"}"#)], "", "Oficial"),
+            ("igdb-metadata", "cover", [auth.clone(), "{}", paced.clone(), artwork_http(r#"[{"name":"Faro","cover":{"image_id":"co12"}}]"#)], "", "Sin medidas"),
+            ("rawg-metadata", "background", [auth.clone(), "{}", paced.clone(), artwork_http(r#"{"name":"Faro","background_image":"https://media.rawg.io/back.jpg"}"#)], "", "Sin medidas"),
+            ("steamgriddb", "cover", [auth.clone(), "{}", artwork_http(r#"{"success":true,"data":{"id":12}}"#),
+                artwork_http(r#"{"success":true,"data":[{"id":9,"width":600,"height":800,"mime":"image/png","style":"official","score":2,"url":"https://cdn2.steamgriddb.com/a.png","thumb":"https://cdn2.steamgriddb.com/s.jpg"}]}"#)], "600×800 · ", "Exacta 3:4"),
+        ]
+        for (id, role, replies, prefix, fit) in cases {
+            let m = playcaddy.plugins.parse_manifest(std.sys.Fs.read_text("plugins/$id/plugin.toml")?)?
+            let result = artwork_reply(m, role, replies)?
+            let session = PickerSession.start(.Single { game_id: 7, role: role.clone() }, 1)
+            let .Some(step) = session.current() else { fail NotFound {} }
+            if !session.add_search_result(step, id, m.name, result, .Some(m.clone())) || session.candidates().len() != 1 {
+                std.r#test.fail_msg("$id: $result")
+            }
+            provide { std.sys.MemFs, NoWeb, TestKeys } {
+                let app = auth_app()?
+                let page = PickerPage { key: 1, game_id: 7, role: role.clone(), title: "Faro", progress: "", current: "" }
+                let r = PluginRunner.new()
+                r.picker = .Some(PickerWork { session, providers: [], prefs: default_refresh_prefs(), page: .Some(page) })
+                let peer = m.clone()
+                peer.id = "missing"
+                accept_search(app, mut r, step, peer, art_reply([]))
+                assert r.picker is .Some(active) && active.issue.is_empty()
+                peer.id = "peer"
+                accept_search(app, mut r, step, peer, r#"{"ok":false,"retry_after_s":30,"error":"private body"}"#)
+                let log = std.sys.Fs.read_text("profile/logs/playcaddy.log")?
+                assert log.contains("[media] picker_search plugin_id=peer rejected") && !log.contains("private body")
+                assert r.picker is .Some(work) && work.issue.starts_with("La fuente pide una pausa")
+                let script = Mutex.new(Script { says: [] })
+                defer { let _ = Mutex.into_inner(move script) }
+                provide { Scripted(script) } { tick_picker(mut app, mut r, 0) }
+                let .Page(grid) = r.picker_events.get(0)? else { fail NotFound {} }
+                assert grid.issue.is_empty() && grid.tiles.len() == 1
+                assert grid.tiles[0].caption == "$prefix${m.name}" && grid.tiles[0].fit == fit
+            }
+        }
+    }
+}
+
+test "artwork search treats a real Steam no_match as an empty page, not a provider failure" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let m = playcaddy.plugins.parse_manifest(std.sys.Fs.read_text("plugins/steam-metadata/plugin.toml")?)?
+        let result = artwork_reply(m, "cover", ["{}", r#"{"ok":true}"#, r#"{"status_code":404}"#])?
+        let session = PickerSession.start(.Single { game_id: 7, role: "cover" }, 1)
+        let .Some(step) = session.current() else { fail NotFound {} }
+        assert session.add_search_result(step, m.id, m.name, result) && session.candidates().is_empty()
     }
 }

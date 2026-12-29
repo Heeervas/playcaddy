@@ -79,7 +79,10 @@ Request additions to the usual job envelope and matched `game`, then a sample re
 ```
 
 - **Read only**, including raw calls. Allow only brokered HTTP for lookup and noninteractive scoped auth, with host-managed pacing. No `media.import`, `games.propose`, KV writes, scheduling, launch, file access or other mutations. Only Core may apply a choice later. Reserve this method against `jobs.enqueue`.
-- Result ≤128 KiB UTF-8; ≤18 candidates per role before filtering and after merging sources. An empty list is valid. No extra, duplicate or null fields. Require the requested role, stable `asset_id` (1–128 ASCII letters/digits or `._-`), original `url`, positive integer original dimensions and four boolean safety flags. Only return vetted stills with all flags false. The manifest supplies identity; optional `source` must agree.
+- Result ≤128 KiB UTF-8; ≤18 candidates per role before filtering and after merging sources. No extra, duplicate or null fields. Require the requested role, stable `asset_id` (1–128 ASCII letters/digits or `._-`) and original `url`. The manifest supplies identity; optional `source` must agree.
+- Supply `width` and `height` together as positive integers, or omit both if unknown until download. Core validates the decoded original before saving and checks any advertised dimensions against it.
+- Only return vetted stills. The optional boolean flags `nsfw`, `humor`, `epilepsy` and `animated` each default to `false`; any `true` excludes that candidate.
+- In `caddy.media_search`, a normal `caddy.skip` returns `{"ok":true,"candidates":[]}`, not a skipped job. Failures still return `ok:false`, with `retry_after_s` when applicable.
 - Optional: `thumb_url`, `mime` (`image/png`, `image/jpeg`, `image/webp`), `style` (`official`, `alternate`, `white`, `white_logo`, `clean`, `original`, `custom`) and signed integer `score` (provider-local). Omit unknown optional fields.
 - **URL handles only**: public HTTPS CDN paths (≤2048 bytes each; ASCII letters/digits, `._~-/` and `%20` for spaces), no userinfo, query or fragment. Never include keys, headers, local paths, binary or base64. Recheck both hosts and every redirect against `network` at fetch time; download without credentials. Core verifies original bytes and issues volatile selection tokens, not URL-based commands.
 

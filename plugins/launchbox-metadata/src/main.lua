@@ -62,7 +62,10 @@ end
 
 local IMAGES, R2 = 'images.launchbox-app.com', 'gamesdb-images.launchbox-app.com'
 local FORMATS = { jpg = true, jpeg = true, png = true, webp = true }
-local ROLES = { ['Box - Front'] = 'cover', ['Fanart - Background'] = 'background', ['Clear Logo'] = 'logo' }
+local ROLES = {
+    ['Box - Front'] = 'cover', ['Fanart - Box - Front'] = 'cover', ['Box - Front - Reconstructed'] = 'cover',
+    ['Fanart - Background'] = 'background', ['Clear Logo'] = 'logo',
+}
 
 local function image_url(host, file)
     if host ~= IMAGES and host ~= R2 then return nil end
@@ -116,7 +119,10 @@ local function file_url(file)
     end
 end
 
-local function consider(data, item, role, best, pictures, emit)
+local function consider(data, item, wanted, best, pictures, emit)
+    local kind = scalar(data, item.imageTypeName, 'string')
+    local role = ROLES[kind]
+    if not role or wanted and not wanted[role] then return end
     local file = scalar(data, item.fullGameImageFileName, 'string')
     local url = file_url(file)
     if not url then return end
@@ -124,11 +130,16 @@ local function consider(data, item, role, best, pictures, emit)
     local h = scalar(data, item.fullGameImageHeight, 'number')
     local rank = quality(role, w, h, file)
     if not rank then return end
+    local official = kind == 'Box - Front'
     if emit then
-        emit({ role = role, asset_id = file, source = 'launchbox-metadata', url = url,
+        local style
+        if role == 'cover' then style = official and 'official' or 'alternate' end
+        emit({ role = role, asset_id = file, source = 'launchbox-metadata', url = url, style = style,
             thumb_url = file_url(scalar(data, item.imageFileName, 'string')), width = w, height = h })
         return
     end
+    -- Automatic refresh prefers any eligible official front over alternate ranks 1–3.
+    if official then rank = rank + 3 end
     local region = scalar(data, item.regionName, 'string')
     local world = not region or region == '' or region == 'World'
     local prev, area = best[role], w * h
@@ -154,10 +165,7 @@ local function pictures(page, wanted, emit)
     if caddy.is_list(data) then
         for _, item in ipairs(data) do
             if type(item) == 'table' and item.imageTypeName then
-                local role = ROLES[scalar(data, item.imageTypeName, 'string')]
-                if role and (not wanted or wanted[role]) then
-                    consider(data, item, role, best, out, emit)
-                end
+                consider(data, item, wanted, best, out, emit)
             end
         end
     end

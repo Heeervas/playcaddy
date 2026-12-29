@@ -102,7 +102,8 @@ function media_search(raw)
             emit({ role = role, url = url, source = 'steam-metadata', style = 'official' })
         end
         offer('cover', art.cover)
-        offer('background', art.background)
+        -- Search handles are query-free. Steam appends a cache timestamp to the public path.
+        offer('background', art.background:gsub('%?t=%d+$', ''))
         offer('background', hero)
         offer('logo', art.logo)
     end)

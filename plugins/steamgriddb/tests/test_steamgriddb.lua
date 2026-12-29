@@ -850,12 +850,15 @@ run_test('search_filters_before_truncating_and_keeps_each_role_separate', functi
     icons[#icons + 1] = gif
     icons[#icons + 1] = moving
     on(SGDB .. 'icons/game/12' .. SAFE, json_encode({ success = true, data = icons }))
-    on(SGDB .. 'heroes/game/12' .. SAFE, json_encode({ success = true, data = { art(7, 1920, 1080), art(99, 3840, 1240) } }))
+    local hero = art(7, 1920, 1080)
+    hero.thumb = CDN .. 'preview.jpg?token=private'
+    on(SGDB .. 'heroes/game/12' .. SAFE, json_encode({ success = true, data = { hero, art(99, 3840, 1240) } }))
     on(SGDB .. 'logos/game/12' .. SAFE, json_encode({ success = true, data = { art(8, 900, 300, 'white'), art(100, 900, 300, 'black') } }))
     local found = search_art({ 'background', 'logo', 'icon' }).candidates
     same(#asked, 4)
     same(#found, 3)
     same(found[1].asset_id, '7')
+    same(found[1].thumb_url, nil)
     same(found[2].asset_id, '8')
     same(found[3].role, 'icon')
     same(found[3].asset_id, '1')
@@ -866,7 +869,7 @@ run_test('search_uses_strict_title_and_stops_on_a_rate_limit', function()
     prepare_art()
     row.sources = nil
     on(SGDB .. 'search/autocomplete/Moonlit%20Harbor%202', '{"success":true,"data":[{"id":11,"name":"Moonlit Harbor"}]}')
-    same(search_art({ 'icon' }).reason, 'no_match')
+    same(search_art({ 'icon' }), { ok = true, candidates = json_array() })
     same(#asked, 1)
     web[2].body = '{"success":true,"data":[{"id":12,"name":"Moonlit Harbor II"}]}'
     on(SGDB .. 'icons/game/12' .. SAFE, '{}', 429, { retry_after_ms = 17000 })

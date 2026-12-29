@@ -227,11 +227,15 @@ test('search offers official originals and a validated raw alternative without i
     local found = search_art({ 'cover', 'background', 'logo' }).candidates
     same(#found, 4)
     same(found[1].url, base .. 'library_600x900_2x.jpg')
-    same(found[2].url, 'https://store.akamai.steamstatic.com/images/bg.jpg?t=1')
+    same(found[2].url, 'https://store.akamai.steamstatic.com/images/bg.jpg')
     same(found[3].url, base .. 'library_hero.jpg')
     same(found[4].url, base .. 'logo.png')
     same(found[4].source, 'steam-metadata')
     same(#search_art({ 'background', 'background' }, 1).candidates, 1)
+    web[1].body = RECORD:gsub('%?t=1', '?token=private')
+    local public = search_art({ 'background' }).candidates
+    same(#public, 1)
+    same(public[1].url, base .. 'library_hero.jpg')
     web[1].body = RECORD:gsub('steamstatic%.com', 'steamstatic.com.evil.test')
     local fallback = search_art({ 'background' }).candidates
     same(#fallback, 1)

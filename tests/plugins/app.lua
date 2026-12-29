@@ -171,7 +171,7 @@ local function search_art(roles, limit)
     assert(ok, raw)
     same(attempted, nil, 'unexpected broker call')
     local result = assert(json_decode(raw))
-    if result.ok and not result.status then
+    if result.ok then
         assert(caddy.is_list(result.candidates), 'candidates must be a list')
     end
     return result

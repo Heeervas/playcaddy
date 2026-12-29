@@ -156,7 +156,26 @@ test('search collects Nuxt originals only, with independent preview paths and pe
     same(found[19].asset_id, 'front17.jpg')
     same(#search_art({ 'cover', 'background' }, 1).candidates, 2)
     row.platforms = nil
-    same(search_art({ 'cover' }).reason, 'ambiguous')
+    same(search_art({ 'cover' }), { ok = true, candidates = json_array() })
+end)
+
+test('search offers alternate fronts but refresh prefers the official box over larger alternatives', function()
+    owned()
+    web[2].body = DETAILS .. [[<script id="__NUXT_DATA__">[
+        {"imageTypeName":1,"fullGameImageFileName":2,"fullGameImageWidth":3,"fullGameImageHeight":4},
+        "Fanart - Box - Front","fan.jpg",2160,2700,
+        {"imageTypeName":6,"fullGameImageFileName":7,"fullGameImageWidth":8,"fullGameImageHeight":3},
+        "Box - Front","official.jpg",1440,
+        {"imageTypeName":10,"fullGameImageFileName":11,"fullGameImageWidth":3,"fullGameImageHeight":4},
+        "Box - Front - Reconstructed","restored.jpg"
+    ]</script>]]
+    local found = search_art({ 'cover' }).candidates
+    same(#found, 3)
+    local styles = {}
+    for _, item in ipairs(found) do styles[item.asset_id] = item.style end
+    same(styles, { ['fan.jpg'] = 'alternate', ['official.jpg'] = 'official', ['restored.jpg'] = 'alternate' })
+    same(press(ACTION).ok, true)
+    same(imported.cover, 'https://images.launchbox-app.com/official.jpg')
 end)
 
 finish_tests()

@@ -25,6 +25,7 @@ Coordinators copy the applicable rules into every worker brief; builders check t
   - **SP-12 Never act on renumbered keys or unloaded data:** "not read yet" is not "read and empty", and a key that a write renumbers is stale from the moment the write is sent, not from its answer.
   - **SP-15 Count games, not store copies:** merge duplicate history before filtering the recommendation pool. A hidden copy can hold the only playtime or completion record.
 - **D. Plugin runtime, defaults & write boundaries**
+  - **SP-16 Test plugin replies through their Core consumer:** a Lua test can accept a sparse candidate or skipped-job envelope that rejects an entire picker page. Feed real host replies, including misses, into the picker (PR-31, [artwork search tests](../core/app/artwork_search_tests.blood)).
   - **SP-07 Activation policy must match user intent and separate local discovery from cloud auth:** never leave all migrated/local plugins silently disabled behind an empty `[]` default; persist a versioned, reversible first-run activation policy in SQLite that never overwrites explicit user toggles, and never block local installed-game scanning when cloud API keys/login are missing.
   - **SP-08 Enforce write-scope guards at the host boundary, not only inside Lua helpers:** `ImagesOnly`, `MissingOnly`, and manual-edit protection must be enforced in Core (`core/app/runner.blood` + transactional guards in `core/db/plugin_writes.blood`), because plugin calls can bypass helper wrappers.
 
