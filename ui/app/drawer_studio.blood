@@ -33,14 +33,18 @@ priv fn theme_name(live: Live, id: str) -> str {
     live.base.meta.name.clone()
 }
 
-/// What a whole theme changes over PlayCaddy's own.
-priv fn theme_difference(base: playcaddy.theme_engine.ThemeDocument, doc: playcaddy.theme_engine.ThemeDocument) -> playcaddy.theme_engine.TokenSet {
-    let out = playcaddy.theme_engine.TokenSet.new()
-    for spec in playcaddy.theme_engine.token_specs() {
-        let wanted = doc.tokens.get(spec.path) ?? spec.default.clone()
-        if wanted != (base.tokens.get(spec.path) ?? spec.default.clone()) { out.put(spec.path, move wanted) }
-    }
-    out
+/// PlayCaddy's own theme is the one he uses, not only the one on screen while his is missing.
+priv fn his_own(live: Live) -> bool { live.settings.saved().desktop_theme_id == BUILT_IN }
+
+/// The theme he uses is not his to change: it is the catalog's, or another PC's and not on this one.
+priv fn theme_held(live: Live) -> bool {
+    let id = live.settings.saved().desktop_theme_id
+    live.drawer.ready && id != BUILT_IN && (live.drawer.signed.contains(id) || !live.drawer.themes.any({ d => d.meta.id == id }))
+}
+
+/// His overrides, without those of a theme he is only trying.
+priv fn theme_before(live: Live) -> playcaddy.theme_engine.TokenSet {
+    if live.store_desk.trying is .Some(now) { now.before.clone() } else { live.editor.overrides().to_owned() }
 }
 
 priv fn studio_view(mut live: Live) {
@@ -163,6 +167,7 @@ priv fn studio_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u
             let id = current_theme(live)
             let name = live.state.chrome.drawer.studio.rename.trim().clone()
             if id == BUILT_IN || name.is_empty() || name.len() > 128 { return }
+            if theme_held(live) { return theme_add(mut live, name, THEME_COPIED) }
             for doc in mut live.drawer.themes { if doc.meta.id == id { doc.meta.name = name.clone() } }
             theme_write(mut live, .None, "Nombre cambiado.")
         },
@@ -198,34 +203,41 @@ priv fn studio_changed(mut live: Live, now: u64) {
 priv fn theme_save(mut live: Live) {
     live.drawer.theme_at = .None
     live.editor.end_slider_drag()
-    theme_write(mut live, .None, "")
+    if theme_held(live) { theme_add(mut live, "${theme_name(live, current_theme(live))} copia", THEME_COPIED) } else { theme_write(mut live, .None, "") }
 }
+
+priv const THEME_COPIED: str = "Tus cambios están en una copia tuya. El tema original sigue igual."
 
 priv fn theme_text(live: Live, id: str, name: str) -> Option<str> { (try live.editor.export_full_theme_toml(id, name, "PlayCaddy")).ok() }
 
 priv fn theme_write(mut live: Live, current: Option<str>, told: str, fresh: bool = false) {
     if live.offscreen { return }
     live.drawer.theme_at = .None
-    let active = live.editor.export_overrides_toml()
-    let echo = (try playcaddy.theme_engine.parse_overrides(active)).ok()
-    if echo is .Some(doc) {
-        if live.drawer.echoes.len() >= 32 { live.drawer.echoes = live.drawer.echoes.slice(1, 32) }
-        live.drawer.echoes.push(doc.tokens.clone())
-    }
     let id = current_theme(live)
+    let signed = live.drawer.signed.contains(id)
+    // The files of a signed theme are its publisher's: only which one he uses is written, under its own name.
+    let active = if signed { playcaddy.theme_engine.based_overrides(id, live.editor.overrides()) } else { live.editor.export_overrides_toml() }
+    let echo = (try playcaddy.theme_engine.parse_overrides(active)).ok()
+    if echo is .Some(doc) { theme_echoed(mut live, doc.tokens) }
     let expected_generation = live.drawer.theme_commit.generation
     live.drawer.theme_commit = playcaddy.settings.next_theme_commit_generation(expected_generation, id, .ThemeEditor, false)
     let files = ThemeFiles { active: active.clone(), current: current.clone(), theme_id: id.clone(), expected_generation, told: told.clone(), fresh }
     if id == BUILT_IN {
         live.drawer.own_tokens = live.editor.overrides().to_owned()
         files.own = .Some(active)
-    } else if theme_text(live, id, theme_name(live, id)) is .Some(text) {
+    } else if !signed && theme_text(live, id, theme_name(live, id)) is .Some(text) {
         if (try playcaddy.theme_engine.parse_theme(text)).ok() is .Some(doc) {
             for held in mut live.drawer.themes { if held.meta.id == id { held = doc.clone() } }
         }
         files.document = .Some((id, text))
     }
     drawer_ask(mut live, .Theme(files))
+}
+
+/// These will be read back from disk: they are this window's own.
+priv fn theme_echoed(mut live: Live, tokens: playcaddy.theme_engine.TokenSet) {
+    if live.drawer.echoes.len() >= 32 { live.drawer.echoes = live.drawer.echoes.slice(1, 32) }
+    live.drawer.echoes.push(tokens.clone())
 }
 
 /// True when these overrides are this window's own, read back from disk.
@@ -247,16 +259,17 @@ priv fn theme_load(mut live: Live, tokens: playcaddy.theme_engine.TokenSet) {
     live.state.chrome.drawer.studio.typed.clear()
     live.editor = playcaddy.theme_editor.VisualThemeEditor.new(styled(live, live.base), tokens, live.settings.saved().display_constraints())
     cover_size_follow(mut live)
-    set_profile(mut live, .Desktop)
+    // The big screen wears its own; the desktop puts this on when he comes back to it.
+    if !fullscreen(live) { set_profile(mut live, .Desktop) }
 }
 
 priv fn theme_use(mut live: Live, id: str) {
-    if id == current_theme(live) { return }
+    if id == current_theme(live) && (id != BUILT_IN || his_own(live)) { return }
     // What he just moved belongs to the theme he is leaving.
     if live.drawer.theme_at.is_some() { theme_save(mut live) }
-    if current_theme(live) == BUILT_IN { live.drawer.own_tokens = live.editor.overrides().to_owned() }
+    if his_own(live) { live.drawer.own_tokens = live.editor.overrides().to_owned() }
     let tokens = live.drawer.own_tokens.clone()
-    for doc in live.drawer.themes { if doc.meta.id == id { tokens = theme_difference(live.base, doc) } }
+    for doc in live.drawer.themes { if doc.meta.id == id { tokens = playcaddy.theme_engine.theme_difference(live.base, doc) } }
     set_current_theme(mut live, id)
     theme_load(mut live, tokens)
     theme_write(mut live, .Some(id.clone()), "")
@@ -265,7 +278,7 @@ priv fn theme_use(mut live: Live, id: str) {
 /// Keeps the look on screen as a new theme of his, and moves to it.
 priv fn theme_add(mut live: Live, name: str, told: str) {
     if live.drawer.theme_at.is_some() { theme_save(mut live) }
-    if current_theme(live) == BUILT_IN { live.drawer.own_tokens = live.editor.overrides().to_owned() }
+    if his_own(live) { live.drawer.own_tokens = live.editor.overrides().to_owned() }
     let id = theme_free_id(live, name)
     let .Some(text) = theme_text(live, id, name) else { return }
     let .Some(doc) = (try playcaddy.theme_engine.parse_theme(text)).ok() else { return }
@@ -273,19 +286,19 @@ priv fn theme_add(mut live: Live, name: str, told: str) {
     let dressed = live.state.chrome.dressed
     set_current_theme(mut live, id)
     // The copy keeps the colours on screen as its own: they no longer come from the style.
-    if dressed { theme_load(mut live, theme_difference(live.base, doc)) }
+    if dressed { theme_load(mut live, playcaddy.theme_engine.theme_difference(live.base, doc)) }
     theme_write(mut live, .Some(id.clone()), told, true)
     drawer_note(mut live, told, false)
 }
 
 priv fn theme_arrived(mut live: Live, doc: playcaddy.theme_engine.ThemeDocument) {
     if live.drawer.theme_at.is_some() { theme_save(mut live) }
-    if current_theme(live) == BUILT_IN { live.drawer.own_tokens = live.editor.overrides().to_owned() }
+    if his_own(live) { live.drawer.own_tokens = live.editor.overrides().to_owned() }
     // From here it is a copy of his, whatever file it came from.
     let id = theme_free_id(live, doc.meta.name)
     live.drawer.themes.push(playcaddy.theme_engine.ThemeDocument { meta: playcaddy.theme_engine.ThemeMeta { id: id.clone(), ..doc.meta.clone() }, tokens: doc.tokens.clone() })
     set_current_theme(mut live, id)
-    theme_load(mut live, theme_difference(live.base, doc))
+    theme_load(mut live, playcaddy.theme_engine.theme_difference(live.base, doc))
     live.state.chrome.drawer.studio.path = ""
     theme_write(mut live, .Some(id.clone()), "", true)
     drawer_note(mut live, "Ya tienes ${doc.meta.name} y lo estás usando.", false)
@@ -313,4 +326,311 @@ priv fn theme_free_id(live: Live, name: str) -> str {
     let n: u64 = 2
     while theme_taken(live, "$slug-$n") { n += 1 }
     "$slug-$n"
+}
+
+// ---------------------------------------------------------------------------
+// The signed catalog
+// ---------------------------------------------------------------------------
+
+/// A theme put on only in memory: what was on before, and the saved generation it was tried over.
+priv struct ThemeTry { id: str, name: str, version: str = "", entry_sha256: str = "", doc: playcaddy.theme_engine.ThemeDocument, before: playcaddy.theme_engine.TokenSet, generation: u64, keeping: bool = false }
+
+/// The theme inside a package whose signature and digests were checked, and which package that was.
+priv struct CatalogCandidate { id: str, version: str, entry_sha256: str, doc: playcaddy.theme_engine.ThemeDocument }
+
+priv struct CatalogDesk {
+    open: bool = false,
+    themes: bool = false,
+    /// Answers to an older question say nothing about what is on screen.
+    generation: u64 = 0,
+    loading: bool = false,
+    read: bool = false,
+    lost: str = "",
+    picked: str = "",
+    reading: bool = false,
+    asks: bool = false,
+    installing: str = "",
+    /// What the last try to install one of them said.
+    told: Option<(str, str)> = .None,
+    note: str = "",
+    trying: Option<ThemeTry> = .None,
+    candidate: Option<CatalogCandidate> = .None,
+    /// He asked to try it before it had been read.
+    try_next: bool = false,
+}
+
+priv fn catalog_open(mut live: Live, themes: bool) {
+    if live.desktop.overlay != .Some(.Settings) { open_panel(mut live, 0) }
+    forget_secrets(mut live)
+    live.store_desk.open = true
+    live.store_desk.themes = themes
+    live.store_desk.picked = ""
+    live.store_desk.asks = false
+    live.store_desk.note = ""
+    if !live.store_desk.read { catalog_fetch(mut live) }
+    want_focus(mut live, playcaddy.renderer.catalog_back_id())
+}
+
+/// Back to the settings. A theme he was only trying goes with it.
+priv fn catalog_close(mut live: Live) {
+    if !live.store_desk.open { return }
+    catalog_undo(mut live)
+    live.store_desk.open = false
+    live.store_desk.try_next = false
+    if live.store_desk.loading {
+        live.store_desk.loading = false
+        live.store_desk.generation += 1
+        if !live.offscreen { drawer_ask(mut live, .CatalogFetch { generation: live.store_desk.generation, cancel: true }) }
+    }
+    if live.desktop.overlay == .Some(.Settings) { want_focus(mut live, playcaddy.renderer.settings_search_id()) }
+}
+
+/// The panel was closed or changed for another one while the catalog was in it.
+priv fn catalog_sync(mut live: Live) { if live.store_desk.open && (fullscreen(live) || live.desktop.overlay != .Some(.Settings)) { catalog_close(mut live) } }
+
+priv fn catalog_fetch(mut live: Live) {
+    if live.offscreen || live.store_desk.loading { return }
+    live.store_desk.generation += 1
+    live.store_desk.loading = true
+    live.store_desk.lost = ""
+    drawer_ask(mut live, .CatalogFetch { generation: live.store_desk.generation, cancel: false })
+}
+
+priv fn catalog_put(mut live: Live, key: str, at: u64) {
+    match key {
+        "catalog.open" => return catalog_open(mut live, at == 1),
+        "catalog.close" => return catalog_close(mut live),
+        "catalog.retry" => return catalog_fetch(mut live),
+        "catalog.keep" => return catalog_keep(mut live),
+        "catalog.undo" => return catalog_undo(mut live),
+        _ => {},
+    }
+    let .Some(entry) = live.drawer.catalog_entries.get_cloned(at) else { return }
+    if !live.store_desk.installing.is_empty() { return }
+    match key {
+        "catalog.inspect" => {
+            let same = live.store_desk.picked == entry.id
+            catalog_inspect(mut live, if same { "" } else { entry.id })
+        },
+        "catalog.try" => catalog_try(mut live, entry),
+        "catalog.distrust" => live.store_desk.asks = false,
+        "catalog.install" | "catalog.trust" if live.store_desk.picked == entry.id && entry.verification == .Verified && live.drawer.catalog_diff.is_some() => {
+            // Leaving the limits of the other plugins is a question of its own, asked every time.
+            let outside = live.drawer.catalog_diff is .Some(diff) && (diff.requires_trusted_consent || diff.runtime == .TrustedWorker)
+            if outside && !(key == "catalog.trust" && live.store_desk.asks) {
+                live.store_desk.asks = true
+                return
+            }
+            live.store_desk.asks = false
+            live.store_desk.told = .None
+            if live.offscreen { return }
+            live.store_desk.installing = entry.id.clone()
+            live.store_desk.generation += 1
+            drawer_ask(mut live, .CatalogAuthorizeInstall { generation: live.store_desk.generation, entry_id: entry.id, version: entry.version, entry_sha256: entry.entry_sha256, cancel: false })
+        },
+        _ => {},
+    }
+}
+
+/// Opens an entry and reads what is in its package. None closes the one that was open.
+priv fn catalog_inspect(mut live: Live, id: str, try_next: bool = false) {
+    live.store_desk.picked = id.clone()
+    live.store_desk.asks = false
+    live.store_desk.told = .None
+    live.store_desk.try_next = try_next
+    live.drawer.catalog_diff = .None
+    live.store_desk.reading = !id.is_empty() && !live.offscreen
+    if !live.store_desk.reading { return }
+    live.store_desk.generation += 1
+    drawer_ask(mut live, .CatalogInspectDiff { generation: live.store_desk.generation, entry_id: id.clone() })
+}
+
+/// The theme of this very entry, once its package has been checked. Never the copy that is installed.
+priv fn catalog_candidate(live: Live, entry: playcaddy.model.CatalogEntry) -> Option<playcaddy.theme_engine.ThemeDocument> {
+    let .Some(c) = live.store_desk.candidate else { return .None }
+    if entry.kind == .Theme && entry.verification == .Verified && c.id == entry.id && c.version == entry.version && c.entry_sha256 == entry.entry_sha256 { .Some(c.doc.clone()) } else { .None }
+}
+
+/// Puts a theme on without writing anything: not its files, not which theme is his.
+priv fn catalog_try(mut live: Live, entry: playcaddy.model.CatalogEntry) {
+    if entry.kind != .Theme || entry.verification != .Verified { return }
+    if live.store_desk.trying is .Some(now) && now.keeping { return }
+    let .Some(doc) = catalog_candidate(live, entry) else {
+        if !live.store_desk.reading || live.store_desk.picked != entry.id { catalog_inspect(mut live, entry.id, true) } else { live.store_desk.try_next = true }
+        return
+    }
+    // What he moved in the editor is his; it is kept before anything is put over it.
+    if live.drawer.theme_at.is_some() { theme_save(mut live) }
+    let before = if live.store_desk.trying is .Some(now) { now.before.clone() } else { live.editor.overrides().to_owned() }
+    live.store_desk.trying = .Some(ThemeTry { id: entry.id.clone(), name: entry.name.clone(), version: entry.version.clone(), entry_sha256: entry.entry_sha256.clone(), doc: doc.clone(), before, generation: live.drawer.theme_commit.generation })
+    live.store_desk.note = ""
+    // Over the colours of his style too, which a theme of its own does not wear.
+    let tokens = playcaddy.theme_engine.theme_difference(styled(live, live.base), doc)
+    theme_load(mut live, tokens)
+    if live.offscreen { return }
+    live.store_desk.generation += 1
+    drawer_ask(mut live, .CatalogPreviewTheme { generation: live.store_desk.generation, theme_id: entry.id.clone(), tokens })
+}
+
+priv fn catalog_undo(mut live: Live) {
+    // Once he keeps it, only the answer decides, wherever he is by then.
+    if live.store_desk.trying is .Some(now) && now.keeping { return }
+    let .Some(was) = std.mem.take(mut live.store_desk.trying) else { return }
+    theme_load(mut live, was.before)
+    if live.offscreen { return }
+    live.store_desk.generation += 1
+    drawer_ask(mut live, .CatalogRevertTheme { generation: live.store_desk.generation, expected_generation: was.generation })
+}
+
+priv fn catalog_keep(mut live: Live) {
+    if live.offscreen { return }
+    let .Some(now) = live.store_desk.trying.clone() else { return }
+    if now.keeping { return }
+    live.store_desk.trying = .Some(ThemeTry { keeping: true, ..now.clone() })
+    live.store_desk.generation += 1
+    let own: Option<str> = if his_own(live) { .Some(playcaddy.theme_engine.based_overrides(BUILT_IN, now.before)) } else { .None }
+    drawer_ask(mut live, .CatalogAcceptTheme { generation: live.store_desk.generation, expected_generation: now.generation, theme_id: now.id.clone(), version: now.version.clone(), entry_sha256: now.entry_sha256.clone(), own })
+}
+
+/// Kept, unless the theme was changed by something else in the meantime: then his own comes back and he is told.
+priv fn catalog_kept(mut live: Live, commit: playcaddy.model.ThemeCommitGeneration, error: Option<str>) {
+    let tried = std.mem.take(mut live.store_desk.trying)
+    live.drawer.theme_commit = commit.clone()
+    let .Some(now) = tried else { return }
+    if error is .Some(why) {
+        theme_load(mut live, now.before)
+        // Its package may have been installed before the theme was refused.
+        drawer_ask(mut live, .Inventory)
+        if live.store_desk.open { live.store_desk.note = why.clone() } else { drawer_note(mut live, why, true) }
+        return
+    }
+    if his_own(live) { live.drawer.own_tokens = now.before.clone() }
+    // Its package, its id and its overrides were stored together. There is nothing left to write.
+    live.drawer.themes.retain { d => d.meta.id != now.id }
+    live.drawer.themes.push(now.doc.clone())
+    if !live.drawer.signed.contains(now.id) { live.drawer.signed.push(now.id.clone()) }
+    for entry in mut live.drawer.catalog_entries { if entry.id == now.id && entry.version == now.version { entry.installed_version = .Some(entry.version.clone()) } }
+    set_current_theme(mut live, now.id)
+    let tokens = playcaddy.theme_engine.theme_difference(live.base, now.doc)
+    theme_echoed(mut live, tokens)
+    theme_load(mut live, tokens)
+    drawer_ask(mut live, .Inventory)
+}
+
+/// Another PC or the editor's file has changed the theme under the one he is trying: it is what he goes back to.
+priv fn catalog_under(mut live: Live, tokens: playcaddy.theme_engine.TokenSet) -> bool {
+    let .Some(now) = live.store_desk.trying else { return false }
+    live.store_desk.trying = .Some(ThemeTry { before: tokens.clone(), ..now.clone() })
+    true
+}
+
+priv fn catalog_fetched(mut live: Live, generation: u64, done: bool, entries: Vec<playcaddy.model.CatalogEntry>, error: Option<str>) {
+    if generation != live.store_desk.generation { return }
+    if !done { return }
+    live.store_desk.loading = false
+    live.store_desk.lost = said(error)
+    if error.is_some() { return }
+    live.store_desk.read = true
+    live.drawer.catalog_entries = entries.clone()
+}
+
+priv fn catalog_inspected(mut live: Live, generation: u64, id: str, diff: Option<playcaddy.model.CapabilityDiff>, candidate: Option<CatalogCandidate>, error: Option<str>) {
+    if generation != live.store_desk.generation || live.store_desk.picked != id { return }
+    live.store_desk.reading = false
+    live.drawer.catalog_diff = diff.clone()
+    live.store_desk.candidate = candidate.clone()
+    let try_next = std.mem.take(mut live.store_desk.try_next)
+    if error is .Some(why) { live.store_desk.told = .Some((id.clone(), why.clone())) }
+    else if try_next && live.drawer.catalog_entries.find_index({ e => e.id == id }) is .Some(at) {
+        let entry = live.drawer.catalog_entries[at].clone()
+        if catalog_candidate(live, entry).is_some() { catalog_try(mut live, entry) }
+    }
+}
+
+/// What is installed, after the catalog has changed it. A theme he made meanwhile and is not on disk yet stays.
+priv fn inventory_read(mut live: Live, manifests: Option<Vec<playcaddy.model.PluginManifest>>, fields: Vec<playcaddy.app.PluginField>, themes: Vec<playcaddy.theme_engine.ThemeDocument>, taken: Vec<str>, signed: Vec<str>) {
+    live.drawer.fields = fields.clone()
+    live.drawer.plugins_lost = manifests.is_none()
+    if manifests is .Some(all) {
+        live.drawer.manifests = all.clone()
+        settings_plugins(mut live)
+    }
+    live.drawer.signed = signed.clone()
+    for name in taken { if !live.drawer.taken.contains(name) { live.drawer.taken.push(name.clone()) } }
+    let id = current_theme(live)
+    let renewed: Option<playcaddy.theme_engine.ThemeDocument> = .None
+    for doc in themes {
+        let .Some(at) = live.drawer.themes.find_index({ d => d.meta.id == doc.meta.id }) else {
+            live.drawer.themes.push(doc.clone())
+            continue
+        }
+        // What he moves in his own themes is newer here than on disk.
+        if !signed.contains(doc.meta.id) || live.drawer.themes[at] == doc { continue }
+        live.drawer.themes[at] = doc.clone()
+        if doc.meta.id == id { renewed = .Some(doc.clone()) }
+    }
+    // The one he uses has a new version: it is put on, unless he is moving or trying something over it.
+    let .Some(doc) = renewed else { return }
+    if live.drawer.theme_at.is_some() { return }
+    let tokens = playcaddy.theme_engine.theme_difference(live.base, doc)
+    if catalog_under(mut live, tokens) { return }
+    theme_load(mut live, tokens)
+    theme_write(mut live, .None, "")
+}
+
+priv fn catalog_installed(mut live: Live, id: str, done: bool, cancelled: bool, error: Option<str>) {
+    if live.store_desk.installing != id || !done { return }
+    live.store_desk.installing = ""
+    if error is .Some(why) {
+        live.store_desk.told = .Some((id.clone(), why.clone()))
+        return
+    }
+    if cancelled { return }
+    for entry in mut live.drawer.catalog_entries { if entry.id == id { entry.installed_version = .Some(entry.version.clone()) } }
+    live.store_desk.told = .Some((id.clone(), live.state.chrome.words.say("catalog.done")))
+    drawer_ask(mut live, .Inventory)
+}
+
+/// 1.10 comes after 1.9. What is not a number counts as nothing.
+priv fn newer_version(than: str, version: str) -> bool {
+    let (old, new) = (than.split("."), version.split("."))
+    for i in 0..std.num.max(old.len(), new.len()) {
+        let a = if i < old.len() { std.num.parse_u64(old[i]) ?? 0 } else { 0 }
+        let b = if i < new.len() { std.num.parse_u64(new[i]) ?? 0 } else { 0 }
+        if a != b { return b > a }
+    }
+    false
+}
+
+/// What a plugin would gain or lose, in the words the settings already use for permissions.
+priv fn catalog_change_view(live: Live, diff: playcaddy.model.CapabilityDiff) -> playcaddy.renderer.CatalogChange {
+    let w = live.state.chrome.words
+    let added = [playcaddy.settings.permission_text(c) for c in diff.added_capabilities]
+    for host in diff.added_network_hosts { added.push(w.fill("catalog.connect", "name", host)) }
+    for scope in diff.added_fs_scopes { added.push(w.fill("catalog.files", "name", scope)) }
+    for provider in diff.auth_providers { added.push(playcaddy.settings.permission_text("auth:$provider")) }
+    // Only what the key is for. Its value is not part of the catalog.
+    for secret in diff.secret_bindings { added.push(w.fill("catalog.secret", "name", playcaddy.settings.account_name(if secret.provider.is_empty() { secret.key } else { secret.provider }))) }
+    let removed = [playcaddy.settings.permission_text(c) for c in diff.removed_capabilities]
+    for host in diff.removed_network_hosts { removed.push(w.fill("catalog.connect", "name", host)) }
+    let print = diff.executable_sha256
+    playcaddy.renderer.CatalogChange { worker: diff.requires_trusted_consent || diff.runtime == .TrustedWorker, fingerprint: if print.len() > 16 { "${print[..16]}…" } else { print.clone() }, added, removed }
+}
+
+priv fn catalog_view(live: Live) -> playcaddy.renderer.CatalogView {
+    let w = live.state.chrome.words
+    let c = live.store_desk
+    let cards: Vec<playcaddy.renderer.CatalogCard> = []
+    for i in 0..live.drawer.catalog_entries.len() {
+        let e = live.drawer.catalog_entries[i]
+        if (e.kind == .Theme) != c.themes { continue }
+        let open = c.picked == e.id
+        cards.push(playcaddy.renderer.CatalogCard { at: i, id: e.id.clone(), name: e.name.clone(), by: w.fill_both("catalog.by", ("name", e.publisher.clone()), ("version", e.version.clone())), summary: clipped(e.summary, 400),
+            trust: match e.verification { .Verified => .Verified, .Unverified => .Unverified, .Revoked => .Revoked, .HashOnlyRejected => .Rejected },
+            installed: said(e.installed_version), newer: e.installed_version is .Some(own) && newer_version(own, e.version), open, reading: open && c.reading,
+            change: if open && live.drawer.catalog_diff is .Some(diff) { .Some(catalog_change_view(live, diff)) } else { .None }, asks: open && c.asks, busy: c.installing == e.id,
+            note: if c.told is .Some((id, text)) && id == e.id { text.clone() } else { "" },
+            can_try: c.themes && e.verification == .Verified && !(c.trying is .Some(now) && now.id == e.id) })
+    }
+    playcaddy.renderer.CatalogView { themes: c.themes, loading: c.loading, lost: c.lost.clone(), cards, trying: if c.trying is .Some(now) { now.name.clone() } else { "" }, keeping: c.trying is .Some(now) && now.keeping, note: c.note.clone() }
 }

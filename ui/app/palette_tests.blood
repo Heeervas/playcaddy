@@ -1,0 +1,209 @@
+namespace playcaddy.gui
+
+priv fn ctrl(mut live: Live, ch: u32, now: u64) { key_press(mut live, .Char(ch), ui.Mods { ctrl: true }, now) }
+
+priv fn write(mut live: Live, text: str) { for c in text.chars() { key_press(mut live, if c == ' ' { .Space } else { .Char(c) }, ui.Mods {}, 9) } }
+
+priv fn chosen(live: Live) -> str {
+    let p = live.state.chrome.palette
+    if p.lines.is_empty() { "" } else { p.lines[p.cursor].key.clone() }
+}
+
+/// The library as facets leave it, with the store's plugin and one saved filter to go to.
+priv fn palette_live() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = facets_fixture()?
+    dispatch_click(mut live, .View(.Grid), 1)
+    live.drawer.ready = true
+    live.pending.clear()
+    live
+}
+
+test "palette: it opens over the page, finds by typing and goes to the game without starting it" {
+    let live = palette_live()?
+    ctrl(mut live, 107, 2)
+    assert live.desktop.overlay == .Some(.Palette) && live.state.chrome.palette.open && live.state.chrome.palette.lines[0].head
+    assert live.state.chrome.palette.cursor == 1 && chosen(live).starts_with("palette.games-")
+    let name = live.rows.get(2)?.name.clone()
+    write(mut live, name)
+    assert live.state.chrome.palette.query == name && chosen(live) == "palette.games-2"
+    key_press(mut live, .Enter, ui.Mods {}, 3)
+    assert live.desktop.overlay.is_none() && !live.state.chrome.palette.open && live.palette.items.is_empty()
+    assert live.state.nav.selected_id == .Some(2) && !live.pending.any({ w => w is .Link(_) | .LaunchAction { .. } })
+}
+
+test "palette: escape gives back the zone, the button, the game and the place in the list" {
+    let live = palette_live()?
+    let _ = live.desktop.select_game(3)
+    let _ = live.desktop.nav.dispatch(.Focus(.Toolbar))
+    live.desktop.nav.toolbar_index = 2
+    live.desktop.nav.layout.grid_height = 90.0
+    live.desktop.nav.set_scroll_px(40.0)
+    project(mut live)
+    let scroll = live.desktop.nav.scroll_offset_px
+    live.palette.native = ui.key("live").child("there")
+    ctrl(mut live, 107, 2)
+    write(mut live, "zz")
+    assert live.state.chrome.palette.lines.is_empty()
+    key_press(mut live, .Enter, ui.Mods {}, 3)
+    assert live.desktop.overlay == .Some(.Palette)
+    key_press(mut live, .Escape, ui.Mods {}, 4)
+    let nav = live.desktop.nav
+    assert live.desktop.overlay.is_none() && nav.zone == .Toolbar && nav.toolbar_index == 2 && nav.selected_id == .Some(3) && nav.scroll_offset_px == scroll
+    assert live.palette.returns == .Some(ui.key("live").child("there"))
+}
+
+test "palette: while it is open neither the wheel, a click nor the controller reaches the page" {
+    let live = palette_live()?
+    ctrl(mut live, 107, 2)
+    let (game, scroll, view) = (live.desktop.nav.selected_id, live.desktop.nav.scroll_offset_px, live.state.chrome.view)
+    assert wheel(mut live, true, 3) && !library_wheel(mut live, true)
+    assert live.state.chrome.palette.cursor == 2
+    for msg in [playcaddy.renderer.RendererMsg.SelectGame(4), .View(.List), .Posters(.Play(4)), .Settings, .Nav(.Back), .Explorer(.Toggle)] { dispatch_click(mut live, msg, 4) }
+    assert live.desktop.overlay == .Some(.Palette) && live.desktop.nav.selected_id == game && live.desktop.nav.scroll_offset_px == scroll && live.state.chrome.view == view
+    key_press(mut live, .F(11), ui.Mods {}, 5)
+    key_press(mut live, .Tab, ui.Mods {}, 5)
+    assert live.desktop.overlay == .Some(.Palette) && !fullscreen(live) && live.pending.is_empty()
+    live.wait_neutral = false
+    for bits in [0u64, 2, 0] { gamepad_input(mut live, bits, 1000 + bits) }
+    assert live.state.chrome.palette.cursor == 3
+    for bits in [0u64, 8192, 0] { gamepad_input(mut live, bits, 2000 + bits) }
+    assert live.desktop.overlay.is_none() && live.pending.is_empty()
+}
+
+test "palette: neither shortcut does anything while he writes, is asked something or has something open" {
+    for case in 0..9u64 {
+        let live = palette_live()?
+        match case {
+            0 => live.desktop.focus_search(),
+            1 => { live.facets.typing = .Save },
+            2 => { live.desktop.overlay = .Some(.Settings) },
+            3 => { live.desktop.overlay = .Some(.RefreshMenu) },
+            4 => { live.focused = false },
+            5 => { live.facets.asks_delete = true },
+            6 => { live.state.chrome.journal.asks = "note" },
+            7 => { live.state.chrome.sessions.form = .Add },
+            _ => navigate(mut live, .Fullscreen, .None, false, 3),
+        }
+        // What a key usually sweeps away stays as it was too.
+        live.message = "as it was"
+        live.last_click = .Some((1, 1))
+        live.pending.clear()
+        let (overlay, dirty) = (live.desktop.overlay, live.state.frame.should_present())
+        for key in [107u32, 75, 101, 69] { ctrl(mut live, key, 4) }
+        assert live.desktop.overlay == overlay && !live.state.chrome.palette.open && !live.state.chrome.explorer.open
+        assert live.message == "as it was" && live.last_click == .Some((1, 1)) && live.pending.is_empty() && live.state.frame.should_present() == dirty
+    }
+}
+
+/// Ctrl and a letter, as the window hands it over.
+priv fn ctrl_event(ch: i32) -> ui.engine.HostEvent { ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: ui.engine.mac_mod_bits(ui.Mods { cmd: true }), a: ch, b: 0, t_ns: 0 } }
+
+test "palette: on a game's page an open note, the folder it moves to and the question before a restore keep both shortcuts out, and nothing is touched" {
+    for case in 0..4u64 {
+        let live = managed_fixture("Epic")?
+        dispatch_click(mut live, .View(.Details), 1)
+        live.state.chrome.tab = 0
+        project(mut live)
+        // Without any of them it opens.
+        let free = live.clone()
+        assert window_input(mut free, ctrl_event(107), 900) && free.desktop.overlay == .Some(.Palette)
+        match case {
+            0 => put(mut live, "dossier.moving"),
+            1 => {
+                live.quiet.dossier.review = .Some(playcaddy.model.RestorePreview { game_id: 3, snapshot_id: "b", token: "t", changes: ["C:/Saves/a.sav"] })
+                live.quiet.dossier.review_until = 1_000_000
+            },
+            // The keyboard is on one of its buttons, not in the text.
+            2 => { live.state.chrome.journal.editor = .Some(playcaddy.renderer.JournalEditor { text: "A medias" }) },
+            _ => { live.palette.field = true },
+        }
+        live.message = "as it was"
+        live.last_click = .Some((1, 1))
+        live.pointer = .Some((40.0, 50.0))
+        live.pointer_rest = .Some((41.0, 50.0))
+        live.drawer.pointed = true
+        live.art.last_interaction_ns = 7
+        live.pending.clear()
+        for ch in [107i32, 75, 101, 69] { assert window_input(mut live, ctrl_event(ch), 900) }
+        assert live.desktop.overlay.is_none() && !live.state.chrome.palette.open && !live.state.chrome.explorer.open && live.pending.is_empty()
+        assert live.message == "as it was" && live.last_click == .Some((1, 1)) && live.pointer_rest == .Some((41.0, 50.0)) && live.drawer.pointed && live.art.last_interaction_ns == 7
+        assert live.quiet.dossier.moving == (case == 0) && live.quiet.dossier.review.is_some() == (case == 1) && live.state.chrome.journal.editor.is_some() == (case == 2)
+        // Away from that page there is nothing left to protect.
+        if case < 2 {
+            go(mut live, .Hub)
+            project(mut live)
+            assert shortcut_ready(live)
+        }
+    }
+}
+
+@tag("gui_native")
+test "palette: the folder a game moves to takes the letters typed in it and lets neither shortcut through" {
+    provide { ui.WindowHost } {
+        let live = managed_fixture("Epic")?
+        dispatch_click(mut live, .View(.Details), 1)
+        live.state.metadata = playcaddy.renderer.Details { game_id: 3 }
+        put(mut live, "dossier.moving")
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 2560.0, 1440.0)
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 })
+        settle(mut live, mut scene, mut sh, 4)
+        for column in ["measures", "editorial"] {
+            let id = playcaddy.renderer.dossier_id(3, 0).child("page").child("columns").child(column).child("manage").child("body").child("target").child("field-target").child("box")
+            if scene.rect_of(id).is_some() { scene.input_with(mut live, .Focus { id }, draw_live, live_message) }
+        }
+        settle(mut live, mut scene, mut sh, 2)
+        let field = scene.focused()
+        assert scene.field_route(field).is_some()
+        window_event(mut live, mut scene, mut sh, ui.engine.EV_KEY, 107, ui.engine.mac_mod_bits(ui.Mods { cmd: true }))
+        window_event(mut live, mut scene, mut sh, ui.engine.EV_KEY, 101, ui.engine.mac_mod_bits(ui.Mods { cmd: true }))
+        assert live.desktop.overlay.is_none() && !live.state.chrome.explorer.open && scene.focused() == field
+        assert keys_are_native(live, .Char('x'), ui.Mods {}) && live.quiet.dossier.moving
+    }
+}
+
+test "palette: ctrl+e opens and closes the explorer through the same guard" {
+    let live = palette_live()?
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: 1600.0, height: 900.0 })
+    ctrl(mut live, 101, 2)
+    assert live.state.chrome.explorer.open
+    ctrl(mut live, 101, 3)
+    assert !live.state.chrome.explorer.open
+}
+
+test "palette: filters, styles and pages are carried out by their own messages" {
+    let live = palette_live()?
+    ctrl(mut live, 107, 2)
+    write(mut live, "mine")
+    assert chosen(live) == "palette.presets-7"
+    key_press(mut live, .Enter, ui.Mods {}, 3)
+    assert live.facets.active is .Some(shown) && shown.id == 7
+    // Asked for again it stays on.
+    ctrl(mut live, 107, 4)
+    write(mut live, "mine")
+    key_press(mut live, .Enter, ui.Mods {}, 5)
+    assert live.facets.active.is_some()
+    ctrl(mut live, 107, 6)
+    write(mut live, "copias")
+    key_press(mut live, .Enter, ui.Mods {}, 7)
+    assert live.desktop.overlay == .Some(.Settings) && live.state.chrome.drawer.settings.query == live.state.chrome.words.say("settings.backup") && !live.state.chrome.drawer.settings.groups.is_empty()
+    key_press(mut live, .Escape, ui.Mods {}, 8)
+    key_press(mut live, .Escape, ui.Mods {}, 8)
+    ctrl(mut live, 107, 9)
+    write(mut live, "almacenamiento")
+    key_press(mut live, .Enter, ui.Mods {}, 10)
+    assert live.desktop.overlay == .Some(.Refresh) && live.state.chrome.drawer.refresh.tool == .Storage
+}
+
+test "palette: what it can find never says where things are, what he wrote or his keys" {
+    let live = palette_live()?
+    live.quiet.copies = .Some([BackupCopy { path: "D:/Private/copy.zip", timestamp: "2026-12-01T00:00:00Z", games: 1, sessions: 1 }])
+    live.drawer.typed.insert("steam-library/api_key", "topsecretkey")
+    live.state.chrome.journal.notes = [playcaddy.renderer.JournalNote { id: "n", revision: 1, date: "", body: "a private thought" }]
+    ctrl(mut live, 107, 2)
+    for text in ["private", "topsecretkey", "thought", "copy.zip"] {
+        palette_find(mut live, text)
+        assert live.state.chrome.palette.lines.is_empty()
+    }
+}

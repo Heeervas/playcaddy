@@ -1,0 +1,137 @@
+namespace playcaddy.app
+
+priv const CAPTURE_HOME: str = "/user/AppData/Local/PlayCaddy"
+
+/// Every file is on this PC, but for those whose name says otherwise.
+priv layer AllHere: LinkHost {
+    fn own_exe() -> str { "" }
+    fn opener() -> Option<str> fails { AppError } { .None }
+    fn register(_exe: str) fails { AppError } {}
+    fn unregister() fails { AppError } {}
+    fn desktop() -> str fails { AppError } { fail AppError.Links }
+    fn is_here(path: str) -> bool { !path.contains("cloud") }
+}
+
+priv fn capture_open(app: AppRuntime, item: playcaddy.model.CaptureItem) -> Option<str> needs { std.sys.Fs, std.sys.Clock, LinkHost } {
+    open_game_capture(app, item.game_id, item.path, item.byte_size, item.modified_ns)
+}
+
+priv fn capture_png() -> Vec<u8> { [0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 0] }
+
+priv fn capture_mp4() -> Vec<u8> { [0, 0, 0, 24, 'f', 't', 'y', 'p', 'm', 'p', '4', '2'] }
+
+priv fn capture_put(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn capture_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all(CAPTURE_HOME)?
+    let app = AppRuntime.open(CAPTURE_HOME, Startup {}, "locales")?
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("""
+        INSERT INTO games(id,name,install_directory,release_date) VALUES(7,'Nova: Eclipse™','/games/steamapps/common/Nova','2020-01-01'),(8,'Nova',NULL,'2010-01-01'),(9,'Prey',NULL,'2006-07-11'),(10,'Prey',NULL,'2017-05-05');
+        INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES(7,'steam-library','620','steam'),(8,'gog-library','99','gog');
+        """)?
+    app
+}
+
+@tag("db_native")
+test "captures come from Steam's own number and from whole names, never from a name that only looks like it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, AllHere } {
+        let app = capture_profile()?
+        capture_put("/games/userdata/123/760/remote/620/screenshots/20250101_1.jpg", capture_png())?
+        capture_put("/games/userdata/123/760/remote/620/screenshots/thumbnails/20250101_1.jpg", capture_png())?
+        capture_put("/games/userdata/123/760/remote/621/screenshots/other.jpg", capture_png())?
+        capture_put("/games/userdata/names/760/remote/620/screenshots/other.jpg", capture_png())?
+        capture_put("/user/Videos/Captures/Nova_ Eclipse 12_31_2025 4_05_06 PM.png", capture_png())?
+        capture_put("/user/Videos/Captures/Nova 2025-12-31 16-05-06.mp4", capture_mp4())?
+        capture_put("/user/Videos/Captures/Holiday 2025-12-31 16-05-06.mp4", capture_mp4())?
+        capture_put("/user/Videos/NVIDIA/Nova Eclipse/Nova Eclipse 2025.12.31 - 16.05.06.07.DVR.mp4", capture_mp4())?
+        capture_put("/user/Videos/Radeon ReLive/Nova Eclipse/Nova Eclipse_2025.12.31-16.05.mp4", capture_mp4())?
+        // A folder of his own with the name of a game.
+        capture_put("/user/Videos/Nova/birthday.mp4", capture_mp4())?
+        let found = scan_game_captures(app, 7, false)
+        assert found.error.is_none() && found.items.len() == 4 && !found.cancelled
+        assert found.items.count({ c => c.kind == .Clip }) == 2 && found.items[0].id == "1" && found.items[0].game_id == 7
+        assert !found.items.any({ c => c.path.contains("thumbnails") || c.path.contains("Holiday") || c.path.contains("/621/") })
+        let other = scan_game_captures(app, 8, false).items
+        assert other.len() == 1 && other[0].path.ends_with("Nova 2025-12-31 16-05-06.mp4")
+        assert scan_game_captures(app, 7, true).cancelled && scan_game_captures(app, 99, false).error.is_some()
+    }
+}
+
+@tag("db_native")
+test "captures of two different games with one name are not given to either" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, AllHere } {
+        let app = capture_profile()?
+        capture_put("/user/Videos/Captures/Prey 2025-12-31 16-05-06.mp4", capture_mp4())?
+        assert scan_game_captures(app, 9, false).items.is_empty() && scan_game_captures(app, 10, false).items.is_empty()
+        // The same year, or no year at all, does not make them one game.
+        for year in ["'2017-05-05'", "NULL"] {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE games SET release_date=$year WHERE id IN (9,10)")?
+            assert scan_game_captures(app, 9, false).items.is_empty() && scan_game_captures(app, 10, false).items.is_empty()
+        }
+    }
+}
+
+@tag("db_native")
+test "captures behind links are neither listed nor opened, and what is opened is looked at again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, AllHere } {
+        let app = capture_profile()?
+        let shots = "/games/userdata/123/760/remote/620/screenshots"
+        capture_put("$shots/a.png", capture_png())?
+        capture_put("$shots/fake.png", std.bytes.of_str("not a picture at all"))?
+        capture_put("/away/secret.png", capture_png())?
+        std.sys.Fs.symlink("/away/secret.png", "$shots/link.png")?
+        std.sys.Fs.symlink("/away", "/user/Videos")?
+        let listed = scan_game_captures(app, 7, false).items
+        let .Some(good) = listed.find({ c => c.path.ends_with("a.png") }) else { fail std.sys.io(.Invalid, "a.png") }
+        let .Some(fake) = listed.find({ c => c.path.ends_with("fake.png") }) else { fail std.sys.io(.Invalid, "fake.png") }
+        assert listed.len() == 2 && good.byte_size == 12
+        assert capture_open(app, good).is_none() && capture_open(app, fake).is_some()
+        for path in ["$shots/link.png", "/away/secret.png", "$shots/../screenshots/a.png"] { assert capture_open(app, playcaddy.model.CaptureItem { path: path.clone(), ..good.clone() }).is_some() }
+        // Another picture with the same name, or the same one written again, is not the one that was listed.
+        assert capture_open(app, playcaddy.model.CaptureItem { modified_ns: good.modified_ns - 1, ..good.clone() }).is_some()
+        std.sys.Fs.write("$shots/a.png", [0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 0, 0])?
+        assert capture_open(app, good).is_some()
+        // Replaced since the list was drawn.
+        std.sys.Fs.remove("$shots/a.png")?
+        std.sys.Fs.symlink("/away/secret.png", "$shots/a.png")?
+        assert capture_open(app, good).is_some()
+    }
+}
+
+test "captures stop at their limits and keep the newest" {
+    provide { std.sys.MemFs, AllHere } {
+        for i in 0..9u64 { capture_put("/s/userdata/1/760/remote/5/screenshots/$i.png", capture_png())? }
+        let scope = CaptureScope { appid: "5", steam: ["/s"] }
+        assert find_captures(scope, CaptureLimits { kept: 4 }).items.len() == 4
+        assert find_captures(scope, CaptureLimits { visited: 5 }).visited == 5
+        assert find_captures(scope, CaptureLimits { budget_ns: 0 }).items.is_empty()
+        // The time spent on the library before looking at the disk counts too.
+        assert find_captures(CaptureScope { since: 1, ..scope.clone() }, CaptureLimits {}).visited == 0
+    }
+}
+
+test "captures that are only in the cloud are left there" {
+    provide { std.sys.MemFs, AllHere } {
+        for name in ["here", "cloud-1", "cloud-2"] { capture_put("/s/userdata/1/760/remote/5/screenshots/$name.png", capture_png())? }
+        let found = find_captures(CaptureScope { appid: "5", steam: ["/s"] }, CaptureLimits { kept: 1 }).items
+        assert found.len() == 1 && found[0].path.ends_with("here.png") && found[0].id == "1"
+    }
+}
+
+test "captures: a date is told from the figures of a name" {
+    assert names_capture("Fallout 76 2024.01.02 - 10.11.12.13.DVR.mp4", "fallout 76")
+    assert !names_capture("Fallout 76 2024.01.02 - 10.11.12.13.DVR.mp4", "fallout")
+    assert names_capture("Cyberpunk 2077 1_2_2025 4_05_06 PM.png", "cyberpunk 2077")
+    assert names_capture("Nova Screenshot 2025.12.31 - 16.05.06.07.png", "nova")
+    assert !names_capture("Nova.png", "nova") && !names_capture("Nova 7.png", "nova")
+    assert user_home("D:\\Profiles\\Ana\\AppData\\Local\\PlayCaddy") == .Some("D:/Profiles/Ana") || !std.os.windows()
+    assert user_home("/srv/profile").is_none()
+    assert steam_homes("D:\\Profile\\PlayCaddy", ["D:\\Games\\steamapps\\common\\Nova", "D:\\Games\\SteamApps\\common\\Otra"]) == ["D:/Program Files (x86)/Steam", "D:/Program Files/Steam", "D:/Games"]
+}

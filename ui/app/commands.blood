@@ -49,6 +49,14 @@ priv struct Live {
     past_until: u64 = 0,
     facets: FacetsPanel = FacetsPanel {},
     facets_seen: u64 = 0,
+    explorer: ExplorerPanel = ExplorerPanel {},
+    last_view: LastView = LastView {},
+    palette: PaletteDesk = PaletteDesk {},
+    store_desk: CatalogDesk = CatalogDesk {},
+    /// The time the service said it was, in seconds, and what this window's own clock said then.
+    wall: Option<(i64, u64)> = .None,
+    /// The heading he is pulling: its column, where he took it and how wide it was.
+    pull: Option<(playcaddy.renderer.Column, f32, f32)> = .None,
     looks: PluginLooks = PluginLooks {},
     /// The actions of the page on show may have been replaced since they were read.
     actions_old: bool = false,
@@ -319,6 +327,8 @@ priv fn project(mut live: Live) {
     live.art.demand = .None
     let view = if fullscreen(live) { playcaddy.renderer.LibraryView.Details } else { live.state.chrome.view }
     live.state.chrome.fields = shown_fields(live.settings.saved().visible_fields, view)
+    live.state.chrome.parts = [playcaddy.renderer.DossierPart { id: p.id.clone(), visible: p.visible } for p in live.settings.saved().dossier_sections]
+    if !live.state.chrome.dossier_tabs().contains(live.state.chrome.tab) { live.state.chrome.tab = 0 }
     sync_workspace(mut live)
     let current = if fullscreen(live) { live.full.nav.clone() } else { live.desktop.nav.clone() }
     let selection = if !fullscreen(live) { live.desktop.focused_game() }
@@ -348,16 +358,20 @@ priv fn project(mut live: Live) {
     }
     live.state.nav = move current
     // One focus mark on screen: while the filter panel has it, the bar shows none.
-    if live.facets.focused && !fullscreen(live) { live.state.nav.zone = .Grid }
+    if (live.facets.focused || live.explorer.focused) && !fullscreen(live) { live.state.nav.zone = .Grid }
     if fullscreen(live) { live.state.nav.activity_open = live.full.activity.is_open() }
     live.state.contributions.retain { c => c.slot != "activity.entries" }
     if live.state.nav.activity_open { live.state.contributions.append_cloned(live.activity) }
     groups_follow(mut live)
     sessions_follow(mut live)
     copies_follow(mut live)
+    journal_follow(mut live)
     exclusions_follow(mut live)
     bulk_view(mut live)
+    catalog_sync(mut live)
+    discord_follow(mut live)
     drawer_sync(mut live)
+    palette_sync(mut live)
     aura_sync(mut live)
     live.state.frame.mark_dirty()
 }
@@ -610,4 +624,244 @@ priv fn collect_intents(mut live: Live, now_ns: u64) {
     for intent in move live.full.drain_intents() { fullscreen_intent(mut live, intent, now_ns) }
     stop_wait(mut live, now_ns)
     bulk_follow(mut live, now_ns)
+}
+
+// ---------------------------------------------------------------------------
+// The shortcuts that open something, and the palette
+// ---------------------------------------------------------------------------
+
+/// Whether `Ctrl+K` and `Ctrl+E` may do anything now. It only looks: when the answer is no, nothing at all has changed.
+/// Not while he writes, while something asks him a question, or while anything lies over the page.
+priv fn shortcut_ready(live: Live) -> bool {
+    let c = live.state.chrome
+    let shown = live.focused && !live.quit && !live.drawer.leaving && !fullscreen(live) && !c.trailer_player.open
+    let clear = live.desktop.overlay.is_none() && !live.desktop.nav.activity_open && !c.drawer.open && !c.drawer.menu.open && !c.drawer.refresh.menu
+        && c.drawer.picker.generation == 0 && live.bulk.pane == .None && !live.facets.asks_delete && c.journal.asks.is_empty()
+    let writing = live.palette.field || live.desktop.toolbar.search_focused || live.facets.typing != .Nothing || c.journal.typing() || c.sessions.form != .None
+    // On the page of a game: a note that is open, wherever the keyboard is in it, the folder a game moves to, and the
+    // question before saves are put back.
+    let tool = live.quiet.dossier
+    let page = facts_shown(live) && (c.journal.editor.is_some() || (tool.game == (live.state.nav.selected_id ?? 0) && (tool.review.is_some() || (tool.open && tool.moving))))
+    shown && clear && !writing && !page
+}
+
+/// `Ctrl+K` or `Ctrl+E`.
+priv fn shortcut_asked(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    (mods.cmd || mods.ctrl) && !mods.opt && !mods.shift && key is .Char('k') | .Char('K') | .Char('e') | .Char('E')
+}
+
+/// True when the key was one of those two, whether or not it could be used now. Runs before anything else looks at it.
+priv fn shortcut_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !shortcut_asked(key, mods) { return false }
+    if !shortcut_ready(live) { return true }
+    if key is .Char('k') | .Char('K') { palette_open(mut live) } else { explorer_message(mut live, .Toggle) }
+    project(mut live)
+    true
+}
+
+/// Where he was: what had the keyboard, the game, and how far the list had been moved.
+priv struct PaletteBack { zone: playcaddy.navigation.FocusZone, toolbar: u64, sidebar: u64, game: Option<i64>, scroll: f32, native: ui.Id }
+
+priv struct PaletteDesk {
+    items: Vec<playcaddy.desktop.PaletteItem> = [],
+    /// The item of each drawn line; none for a heading.
+    at: Vec<Option<u64>> = [],
+    back: Option<PaletteBack> = .None,
+    /// The control that has the keyboard, as the last turn left it, and the one that gets it back.
+    native: ui.Id = ui.Id.none(),
+    /// A box to write in has the keyboard now.
+    field: bool = false,
+    returns: Option<ui.Id> = .None,
+}
+
+priv fn palette_on(live: Live) -> bool { live.desktop.overlay == .Some(.Palette) && !fullscreen(live) }
+
+priv fn palette_open(mut live: Live) {
+    let nav = live.desktop.nav
+    live.palette.back = .Some(PaletteBack { zone: nav.zone, toolbar: nav.toolbar_index, sidebar: nav.sidebar_index, game: nav.selected_id, scroll: nav.scroll_offset_px, native: live.palette.native })
+    live.palette.returns = .None
+    live.palette.items = palette_items(live)
+    live.state.chrome.palette = playcaddy.renderer.PaletteView { open: true }
+    live.desktop.overlay = .Some(.Palette)
+    palette_find(mut live, "")
+}
+
+/// Everything it can reach, by its public name. Never a key, a note, or where something is on the disk.
+priv fn palette_items(live: Live) -> Vec<playcaddy.desktop.PaletteItem> {
+    let w = live.state.chrome.words
+    let out = live.desktop.palette_games()
+    for p in live.facets.presets {
+        if !p.is_hidden { out.push(playcaddy.desktop.palette_item(.Preset, "${p.id}", w.fill("palette.use_preset", "name", p.name))) }
+    }
+    for i in 0..playcaddy.theme_engine.BRAND_STYLES.len() {
+        out.push(playcaddy.desktop.palette_item(.Style, "$i", w.fill("palette.use_style", "name", playcaddy.theme_engine.BRAND_STYLES[i].name()), "apariencia color"))
+    }
+    out.push(playcaddy.desktop.palette_item(.Backup, "backups", w.say("palette.open_backups"), "backup restaurar"))
+    out.push(playcaddy.desktop.palette_item(.Sync, "sync", w.say("palette.open_sync"), "sync conflictos"))
+    if live.settings.saved().sync.enabled { out.push(playcaddy.desktop.palette_item(.Sync, "sync.now", w.say("palette.sync_now"), "sync")) }
+    out.push(playcaddy.desktop.palette_item(.Storage, "storage", w.say("palette.open_storage"), "disco espacio disk"))
+    for (key, word) in [("catalog.0", "palette.browse_plugins"), ("catalog.1", "palette.browse_themes"), ("discord", "palette.open_discord")] { out.push(playcaddy.desktop.palette_item(.Plugin, key, w.say(word))) }
+    for m in live.drawer.manifests { out.push(playcaddy.desktop.palette_item(.Plugin, m.id, w.fill("palette.open_plugin", "name", playcaddy.settings.connection_name(m.id, m.name)))) }
+    out
+}
+
+priv fn palette_words(kind: playcaddy.desktop.PaletteKind) -> (str, str) {
+    match kind {
+        .Game => ("palette.games", playcaddy.renderer.ICON_LIBRARY),
+        .Preset => ("palette.presets", playcaddy.renderer.ICON_FILTER),
+        .Style => ("palette.styles", playcaddy.renderer.ICON_THEME),
+        .Backup => ("palette.backups", playcaddy.renderer.ICON_CLOCK),
+        .Sync => ("palette.sync", playcaddy.renderer.ICON_ACTIVITY),
+        .Storage => ("palette.storage", playcaddy.renderer.ICON_INSTALLED),
+        .Plugin => ("palette.plugins", playcaddy.renderer.ICON_SETTINGS),
+    }
+}
+
+/// Ranks what was read when it opened. Only a change of the words comes here: moving through the lines does not.
+priv fn palette_find(mut live: Live, query: str) {
+    let lines: Vec<playcaddy.renderer.PaletteLine> = []
+    let at: Vec<Option<u64>> = []
+    let last: Option<playcaddy.desktop.PaletteKind> = .None
+    for i in playcaddy.desktop.palette_rank(live.palette.items, query) {
+        let item = live.palette.items[i]
+        let (head, icon) = palette_words(item.kind)
+        if last != .Some(item.kind) {
+            last = .Some(item.kind)
+            lines.push(playcaddy.renderer.PaletteLine { key: head.clone(), label: live.state.chrome.words.say(head), head: true })
+            at.push(.None)
+        }
+        lines.push(playcaddy.renderer.PaletteLine { key: "$head-${item.key}", label: item.label.clone(), icon })
+        at.push(.Some(i))
+    }
+    live.palette.at = move at
+    live.state.chrome.palette = playcaddy.renderer.PaletteView { open: true, query: query.clone(), cursor: if lines.is_empty() { 0 } else { 1 }, lines: move lines }
+    live.state.frame.mark_dirty()
+}
+
+/// To the next line that can be done, `steps` of them away. It stops at either end.
+priv fn palette_move(mut live: Live, down: bool, steps: u64) {
+    let p = live.state.chrome.palette
+    let (at, left) = (p.cursor, steps)
+    while left > 0 {
+        let to = at
+        while true {
+            if (down && to + 1 >= p.lines.len()) || (!down && to == 0) { to = at; break }
+            to = if down { to + 1 } else { to - 1 }
+            if !p.lines[to].head { break }
+        }
+        if to == at { break }
+        at = to
+        left -= 1
+    }
+    if at == p.cursor { return }
+    let room = playcaddy.renderer.palette_rows(live.state.last_viewport.height)
+    // The heading of the first one comes into sight with it.
+    let from = if at > 0 && p.lines[at - 1].head { at - 1 } else { at }
+    let top = if from < p.top { from } else if at >= p.top + room { at + 1 - room } else { p.top }
+    live.state.chrome.palette.cursor = at
+    live.state.chrome.palette.top = top
+    live.state.frame.mark_dirty()
+}
+
+/// While it is open every key is its own, also those it has no use for.
+priv fn palette_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods) {
+    if mods.cmd || mods.ctrl || mods.opt {
+        if key is .Char('k') | .Char('K') && !mods.opt { palette_leave(mut live) }
+        return
+    }
+    match key {
+        .Escape => palette_leave(mut live),
+        .Enter => palette_pick(mut live, live.state.chrome.palette.cursor),
+        .Down => palette_move(mut live, true, 1),
+        .Up => palette_move(mut live, false, 1),
+        .PageDown => palette_move(mut live, true, 8),
+        .PageUp => palette_move(mut live, false, 8),
+        .Home => palette_move(mut live, false, playcaddy.desktop.PALETTE_MOST),
+        .End => palette_move(mut live, true, playcaddy.desktop.PALETTE_MOST),
+        _ => {
+            let query = live.state.chrome.palette.query.clone()
+            let next = search_text(query, key)
+            if next != query && next.len() <= playcaddy.desktop.PALETTE_QUERY { palette_find(mut live, next) }
+        },
+    }
+}
+
+/// Puts it away and leaves him where he was: nothing of the page has moved, unless the library changed meanwhile.
+priv fn palette_leave(mut live: Live) {
+    if live.desktop.overlay == .Some(.Palette) { live.desktop.overlay = .None }
+    if std.mem.take(mut live.palette.back) is .Some(back) {
+        if back.game is .Some(id) && live.desktop.nav.selected_id != back.game { let _ = live.desktop.select_game(id) }
+        if live.desktop.nav.scroll_offset_px != back.scroll { live.desktop.scroll_list(back.scroll) }
+        if live.desktop.nav.zone != back.zone { let _ = live.desktop.nav.dispatch(.Focus(back.zone)) }
+        live.desktop.nav.toolbar_index = back.toolbar
+        live.desktop.nav.sidebar_index = back.sidebar
+        if !back.native.is_none() { live.palette.returns = .Some(back.native) }
+    }
+    project(mut live)
+}
+
+/// Does what the line says with the same messages as its own button, so whatever that asks first is still asked.
+priv fn palette_pick(mut live: Live, line: u64) {
+    let .Some(.Some(i)) = live.palette.at.get_cloned(line) else { return }
+    let kind = live.palette.items[i].kind
+    let key = live.palette.items[i].key.clone()
+    let number = std.num.parse_u64(key) ?? 0
+    palette_leave(mut live)
+    match kind {
+        .Game => {
+            // Shows the game; starting it is for its own button.
+            go(mut live, .Library)
+            let _ = reveal(mut live, number.to_i64())
+        },
+        .Preset => {
+            go(mut live, .Library)
+            let on = live.facets.active is .Some(shown) && shown.id == number.to_i64()
+            // Pressing the one in use would take it off.
+            if !on && live.facets.presets.find_index({ p => p.id == number.to_i64() }) is .Some(at) { facet_act(mut live, .Preset(at)) }
+        },
+        .Style => drawer_message(mut live, .Put("appearance.brand_style", number.to_f32()), 0),
+        .Backup => palette_settings(mut live, live.state.chrome.words.say("settings.backup")),
+        .Sync if key == "sync.now" => drawer_message(mut live, .Put("sync.now", 1.0), 0),
+        .Sync => palette_settings(mut live, live.state.chrome.words.say("sync.title")),
+        .Storage => open_shelf_tool(mut live, .Storage),
+        .Plugin if key == "catalog.0" || key == "catalog.1" => catalog_open(mut live, key == "catalog.1"),
+        .Plugin if key == "discord" => palette_settings(mut live, live.state.chrome.words.say("discord.title")),
+        .Plugin => {
+            let .Some(at) = live.drawer.manifests.find_index({ m => m.id == key }) else { return }
+            palette_settings(mut live, live.drawer.manifests[at].name.clone())
+            if live.drawer.opened != .Some(key.clone()) { drawer_message(mut live, .PluginMore(key), 0) }
+        },
+    }
+    project(mut live)
+}
+
+priv fn palette_settings(mut live: Live, title: str) {
+    drawer_message(mut live, .Tab(0), 0)
+    drawer_message(mut live, .Query(title.clone()), 0)
+}
+
+priv fn palette_message(mut live: Live, msg: playcaddy.renderer.PaletteMsg) {
+    match msg {
+        .Close => palette_leave(mut live),
+        .Pick(i) => palette_pick(mut live, i),
+    }
+}
+
+/// Put away by something else, such as a link from outside: what it had read goes with it.
+priv fn palette_sync(mut live: Live) {
+    let on = palette_on(live)
+    if on || (!live.state.chrome.palette.open && live.palette.items.is_empty()) { return }
+    live.palette.items = []
+    live.palette.at = []
+    live.palette.back = .None
+    live.state.chrome.palette = playcaddy.renderer.PaletteView {}
+}
+
+/// Gives the keyboard back to the control that had it, if it is still there.
+priv fn palette_follow(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>) {
+    if palette_on(live) { return }
+    if std.mem.take(mut live.palette.returns) is .Some(id) {
+        if scene.focused() != id && scene.rect_of(id).is_some() && live.drawer.focus.is_none() { scene.input_with(mut live, .Focus { id }, draw_live, live_message) }
+    }
+    live.palette.native = scene.focused()
 }

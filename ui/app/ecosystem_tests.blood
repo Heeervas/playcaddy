@@ -1,0 +1,625 @@
+namespace playcaddy.gui
+
+/// The library of the facet tests with the settings open, and nothing asked yet.
+priv fn quiet_live() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = facets_fixture()?
+    live.drawer.ready = true
+    dispatch_click(mut live, .Settings, 1)
+    live.pending.clear()
+    live
+}
+
+priv fn set_put(mut live: Live, key: str, value: f32 = 0.0) { dispatch_click(mut live, .Drawer(.Put(key.clone(), value)), 2) }
+
+priv fn shared_folder(mut live: Live) {
+    settings_fixture(mut live, { mut s: playcaddy.settings.AppSettings => s.sync = playcaddy.model.SyncConfig { enabled: true, folder_path: "D:/Sync/PlayCaddy" } })
+}
+
+priv fn discord_on(mut live: Live) {
+    settings_fixture(mut live, { mut s: playcaddy.settings.AppSettings => s.discord.enabled = true })
+}
+
+priv fn sync_card(live: Live) -> Option<playcaddy.renderer.SyncCard> {
+    for g in live.state.chrome.drawer.settings.groups { for l in g.lines { if l.control is .Sync(card) { return .Some(card.clone()) } } }
+    .None
+}
+
+priv fn sync_conflict(id: str) -> playcaddy.model.SyncConflict {
+    playcaddy.model.SyncConflict { conflict_id: id.clone(), entity_kind: "GameOverride", entity_key: "example", detected_at: "2026-12-28T10:00:00Z",
+        local_json: "{\"name\":\"Ejemplo\",\"revision\":1,\"user_score\":80}", remote_json: "{\"name\":\"Ejemplo\",\"revision\":2,\"user_score\":92}" }
+}
+
+/// The theme in the package of the catalog: PlayCaddy's own without motion.
+priv fn example_theme(live: Live) -> playcaddy.theme_engine.ThemeDocument {
+    let doc = live.base.clone()
+    doc.meta = playcaddy.theme_engine.ThemeMeta { id: "example-theme", name: "Tema de ejemplo", version: "1.0.0", author: "Taller Ejemplo", ..doc.meta }
+    doc.tokens.put("tokens.effects.motion", .Flag(false))
+    doc
+}
+
+/// The catalog open with the invented entries, the package of one of its themes already checked.
+priv fn store_live(themes: bool) -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = quiet_live()?
+    set_put(mut live, "catalog.open", if themes { 1.0 } else { 0.0 })
+    let generation = live.store_desk.generation
+    live.store_desk.candidate = .Some(CatalogCandidate { id: "example-theme", version: "1.0.0", entry_sha256: "", doc: example_theme(live) })
+    drawer_update(mut live, .CatalogFetched { generation, progress: 1, total: 1, cancelled: false, entries: catalog_fixture(), error: .None })
+    live.pending.clear()
+    live
+}
+
+test "settings: sync and Discord are off until he turns them on, and going back leaves them off" {
+    let live = quiet_live()?
+    sync_tick(mut live, 1_000_000)
+    discord_tick(mut live)
+    assert !live.settings.saved().sync.enabled && !live.settings.saved().discord.enabled && live.pending.is_empty() && sync_card(live).is_none()
+    set_put(mut live, "sync.enabled", 1.0)
+    set_put(mut live, "discord.enabled", 1.0)
+    assert live.settings.saved().sync.enabled && live.settings.saved().discord.enabled
+    dispatch_click(mut live, .Drawer(.PutBack("sync.enabled")), 3)
+    dispatch_click(mut live, .Drawer(.PutBack("discord.enabled")), 4)
+    assert !live.settings.saved().sync.enabled && !live.settings.saved().discord.enabled
+}
+
+test "settings: sync says what waits here, never that it is already somewhere else" {
+    let live = quiet_live()?
+    set_put(mut live, "sync.enabled", 1.0)
+    let w = live.state.chrome.words.clone()
+    assert sync_line(live) == w.say("sync.no_folder") && !sync_ready(live)
+    shared_folder(mut live)
+    live.pending.clear()
+    sync_tick(mut live, 1_000)
+    let generation = live.quiet.sync.generation
+    assert live.pending.count({ p => p is .Drawer(.SyncConfigure { .. }) }) == 1 && sync_line(live) == w.say("sync.busy")
+    // An answer to an older configuration changes nothing.
+    drawer_update(mut live, .SyncConfigured { generation: generation - 1, status: playcaddy.model.SyncStatus { health: .Idle }, error: .None })
+    assert live.quiet.sync.busy
+    drawer_update(mut live, .SyncConfigured { generation, status: playcaddy.model.SyncStatus { health: .Error, pending_outbox: 3 }, error: .Some("La carpeta no responde.") })
+    assert sync_line(live) == w.say("sync.offline_pending")
+    let .Some(card) = sync_card(live) else { assert false; return }
+    assert card.failed && !card.busy && card.notes[0] == "La carpeta no responde."
+    // It is among the work, where it can be tried again.
+    assert sync_jobs(live).len() == 1 && sync_jobs(live)[0].retry
+    live.pending.clear()
+    sync_now(mut live)
+    sync_now(mut live)
+    assert live.pending.count({ p => p is .Drawer(.SyncNow { .. }) }) == 1 && sync_jobs(live).is_empty()
+}
+
+test "settings: sync asks again only when it is time" {
+    let live = quiet_live()?
+    shared_folder(mut live)
+    sync_tick(mut live, 1_000)
+    drawer_update(mut live, .SyncConfigured { generation: live.quiet.sync.generation, status: playcaddy.model.SyncStatus { health: .Idle }, error: .None })
+    live.pending.clear()
+    sync_tick(mut live, 300_999)
+    assert live.pending.is_empty()
+    sync_tick(mut live, 301_000)
+    sync_tick(mut live, 301_001)
+    assert live.pending.count({ p => p is .Drawer(.SyncNow { .. }) }) == 1
+}
+
+test "settings: a sync conflict shows only what differs, and is kept, taken or left for later" {
+    let live = quiet_live()?
+    shared_folder(mut live)
+    sync_tick(mut live, 1_000)
+    let generation = live.quiet.sync.generation
+    drawer_update(mut live, .SyncConfigured { generation, status: playcaddy.model.SyncStatus { health: .ConflictPending, unresolved_conflicts: 3 }, error: .None })
+    drawer_update(mut live, .SyncConflictsListed { generation, conflicts: [sync_conflict("a"), sync_conflict("b"), sync_conflict("c")], error: .None })
+    set_put(mut live, "sync.review")
+    let .Some(card) = sync_card(live) else { assert false; return }
+    let .Some(lines) = card.lines else { assert false; return }
+    assert card.open && lines.len() == 3 && lines[0].here.contains("80") && lines[0].there.contains("92") && !lines[0].here.contains("Ejemplo")
+    live.pending.clear()
+    set_put(mut live, "sync.later", 2.0)
+    assert live.pending.is_empty() && sync_open(live) == [0, 1]
+    set_put(mut live, "sync.keep_here", 0.0)
+    set_put(mut live, "sync.keep_here", 0.0)
+    set_put(mut live, "sync.keep_there", 1.0)
+    assert live.pending.count({ p => p is .Drawer(.SyncResolveConflict { .. }) }) == 2
+    assert live.pending.any({ p => p is .Drawer(.SyncResolveConflict { conflict_id: "a", resolution: .KeepLocal, .. }) }) && live.pending.any({ p => p is .Drawer(.SyncResolveConflict { conflict_id: "b", resolution: .KeepRemote, .. }) })
+    drawer_update(mut live, .SyncConflictResolved { generation, conflict_id: "a", error: .None })
+    drawer_update(mut live, .SyncConflictResolved { generation, conflict_id: "b", error: .Some("No se ha podido.") })
+    assert [c.conflict_id.clone() for c in live.drawer.sync_conflicts] == ["b", "c"] && live.quiet.sync.settling.is_empty() && live.quiet.sync.told == "No se ha podido."
+}
+
+/// What `core/db/sync_repo` stores on each side of a conflict: the whole envelope, with its payload inside.
+priv fn sync_side(kind: str, key: str, payload: str, device: str, seq: i64, deleted: bool = false) -> str {
+    std.json.encode(playcaddy.db.FolderDelta { origin_device_id: "dev-$device", mutation_seq: seq, base_rev: seq, parent: "dev-$device:${seq + 40}", entity_kind: kind.clone(), entity_key: key.clone(), payload_json: payload.clone(), deleted })
+}
+
+priv fn sync_shown(kind: str, local: str, remote: str) -> playcaddy.renderer.ConflictLine fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = quiet_live()?
+    live.drawer.sync_conflicts = [playcaddy.model.SyncConflict { conflict_id: "c", entity_kind: kind.clone(), entity_key: "k", detected_at: "2026-12-28T10:00:00Z", local_json: local.clone(), remote_json: remote.clone() }]
+    conflict_line(live, 0)
+}
+
+test "ecosystem: a sync conflict shows what changed inside the envelope, never the envelope" {
+    let game = playcaddy.model.SyncGameOverrideDto { game_sync_key: "guid:abc", name: .Some("Ejemplo"), user_score: .Some(80), tags: ["Uno", "Dos"] }
+    let other = playcaddy.model.SyncGameOverrideDto { user_score: .Some(92), tags: ["Uno"], ..game.clone() }
+    let line = sync_shown("game_override", sync_side("game_override", "guid:abc", std.json.encode(game), "salon", 3), sync_side("game_override", "guid:abc", std.json.encode(other), "torre", 9))?
+    assert line.what.ends_with("Ejemplo") && line.here == "Mi puntuación: 80 · Etiquetas: Uno, Dos" && line.there == "Mi puntuación: 92 · Etiquetas: Uno"
+    for text in [line.what, line.here, line.there] { for inner in ["dev-", "salon", "torre", "mutation", "payload", "guid:"] { assert !text.contains(inner) } }
+    // One PC removed the note that the other one changed.
+    let note = playcaddy.model.SyncJournalDto { entry_id: "n", game_sync_key: "guid:abc", body_md: "La llave de cobre", revision: 2, updated_at: "2026-12-28T10:00:00Z" }
+    let gone = sync_side("journal_entry", "n", "{\"deleted\":true,\"sync_id\":\"n\",\"deleted_at\":\"2026-12-28T11:00:00Z\"}", "torre", 4, true)
+    line = sync_shown("journal_entry", sync_side("journal_entry", "n", std.json.encode(note), "salon", 3), gone)?
+    assert line.here == "Nota: La llave de cobre" && line.there == "Eliminado"
+    line = sync_shown("collection", sync_side("collection", "playlist:guid:abc", "{\"listed\":true}", "salon", 1), sync_side("collection", "playlist:guid:abc", "{\"listed\":false}", "torre", 1))?
+    assert line.here.starts_with("En la lista: ") && line.there.starts_with("En la lista: ") && line.here != line.there
+    line = sync_shown("setting_portable", sync_side("setting_portable", "general.start_view", "{\"schema_version\":1,\"key\":\"general.start_view\",\"value\":1}", "salon", 1), sync_side("setting_portable", "general.start_view", "{\"schema_version\":1,\"key\":\"general.start_view\",\"value\":3}", "torre", 1))?
+    assert line.what.contains("general.start_view") && line.here == "Valor: 1" && line.there == "Valor: 3"
+    // Two whole themes met: they have no envelope, and their numbers are not his concern.
+    let mine = playcaddy.db.PortableTheme { schema_version: 1, theme_id: "mio", generation: 4, overrides_toml: "base = \"mio\"\n\n[tokens.effects]\nmotion = true\n" }
+    let theirs = playcaddy.db.PortableTheme { theme_id: "suyo", generation: 7, overrides_toml: "", ..mine.clone() }
+    line = sync_shown("theme_override", std.json.encode(mine), std.json.encode(theirs))?
+    assert line.here.starts_with("Tema: mio · Cambios: effects.motion ") && line.there == "Tema: suyo · Cambios: —"
+    line = sync_shown("game_override", "", "no es json")?
+    assert line.here == "No se puede mostrar este cambio" && line.there == line.here
+}
+
+test "ecosystem: conflicts written by the sync repository itself are readable" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let a = playcaddy.db.Database.open_memory()?
+        defer playcaddy.db.Database.close(move a)
+        let b = playcaddy.db.Database.open_memory()?
+        defer playcaddy.db.Database.close(move b)
+        playcaddy.db.set_setting(mut a, "sync.enabled", "true")?
+        playcaddy.db.set_setting(mut b, "sync.enabled", "true")?
+        for id in ["edited", "removed"] {
+            let _ = playcaddy.db.save_journal_entry(mut a, id, .None, "guid:abc", "Primera", 0)?
+            let first = playcaddy.db.pending_deltas(mut a, true)?[0].clone()
+            playcaddy.db.acknowledge_delta(mut a, first)?
+            assert playcaddy.db.receive_delta(mut b, first)?
+            let _ = playcaddy.db.save_journal_entry(mut b, id, .None, "guid:abc", "Aquí", 1)?
+            if id == "edited" { let _ = playcaddy.db.save_journal_entry(mut a, id, .None, "guid:abc", "Allí", 1)? }
+            else { let _ = playcaddy.db.delete_journal_entry(mut a, id, 1)? }
+            let _ = playcaddy.db.pending_deltas(mut b, true)?
+            let second = playcaddy.db.pending_deltas(mut a, true)?[0].clone()
+            playcaddy.db.acknowledge_delta(mut a, second)?
+            assert playcaddy.db.receive_delta(mut b, second)?
+        }
+        let live = quiet_live()?
+        live.drawer.sync_conflicts = playcaddy.db.unresolved_deltas(mut b)?
+        assert live.drawer.sync_conflicts.len() == 2
+        let lines = [conflict_line(live, i) for i in 0..2]
+        assert lines.any({ l => l.here == "Nota: Aquí" && l.there == "Nota: Allí" }) && lines.any({ l => l.here == "Nota: Aquí" && l.there == "Eliminado" })
+    }
+}
+
+priv fn sync_pc(root: str, folder: str) -> playcaddy.app.AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { playcaddy.app.AppError, playcaddy.db.DbError } {
+    let app = playcaddy.app.AppRuntime.open(root, playcaddy.app.Startup {}, "ui/locales")?
+    {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let _ = playcaddy.db.upsert_game(mut db, playcaddy.model.GameRecord { id: 2, legacy_guid: "abc", name: "Alba", sorting_name: "", description: "", notes: "", install_directory: "",
+            is_installed: true, is_hidden: false, is_favorite: false, imported_playtime_s: 3600, imported_play_count: 0, native_playtime_s: 0, adjustment_playtime_s: 0, last_activity: "", added: "",
+            modified: "", release_date: "", user_score: .None, critic_score: .None, community_score: .None, install_size: .None, primary_source: "", cover_path: "", background_path: "", logo_path: "", microtrailer_path: "" })?
+    }
+    assert playcaddy.app.configure_sync(app, playcaddy.model.SyncConfig { enabled: true, folder_path: folder.clone() }).1.is_none()
+    playcaddy.app.AppRuntime.open(root, playcaddy.app.Startup {}, "ui/locales")?
+}
+
+@tag("gui_native")
+test "ecosystem: what another PC changed reaches the window after its rows, through the service itself" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for name in ["a", "b", "shared"] { std.sys.Fs.make_dir_all(std.path.join(temp.path(), name))? }
+        let shared = std.path.join(temp.path(), "shared")
+        let far = sync_pc(std.path.join(temp.path(), "a"), shared)?
+        {
+            let db = far.database()?
+            defer playcaddy.db.Database.close(move db)
+            playcaddy.db.update_game_editor_fields(mut db, playcaddy.db.GameEditorPatch { game_id: 2, name: "Alba nueva", sorting_name: "", description: "", notes: "", install_directory: "", release_date: "", links_json: "",
+                user_score: .None, critic_score: .None, community_score: .None, is_installed: true, is_favorite: true, is_hidden: false })?
+            playcaddy.db.set_setting(mut db, "general.start_view", "3")?
+        }
+        assert playcaddy.app.commit_theme_overrides(far, playcaddy.app.ThemeCommitRequest { expected_generation: 0, theme_id: "lejano", source: .ThemeEditor, update_desktop_theme_id: true,
+            active_overrides_toml: .Some("base = \"customnovax\"\n\n[tokens.effects]\nmotion = false\n") }).is_ok()
+        let sent = playcaddy.app.run_sync_pass(far, false)
+        assert sent.error.is_none() && !sent.invalidate
+        let app = sync_pc(std.path.join(temp.path(), "b"), shared)?
+        assert app.games[0].name == "Alba"
+        let work = std.sync.Channel.new<Work>(4)
+        let updates = std.sync.Channel.new<Update>(40)
+        let art_work = std.sync.Channel.new<ArtJob>(1)
+        defer std.sync.Channel.release(move art_work)
+        let bridge = Shared.new_mutex(Bridge {})
+        let discord_slot = Shared.new_mutex(playcaddy.app.DiscordSlot {})
+        defer std.sync.Channel.release(move work)
+        defer Shared.release_mutex(move bridge)
+        defer Shared.release_mutex(move discord_slot)
+        let _ = work.send(.Begin(Box.new(move app)))
+        let _ = work.send(.Drawer(.SyncNow { generation: 5, cancel: false }))
+        let _ = work.send(.Finish)
+        work.close()
+        scope {
+            let task = fork {
+                provide { ProcessBridge(bridge.share()), NoChildren, NoWeb, NoLinks, NoKeys, playcaddy.app.NoPrograms, playcaddy.app.NoDiscordIpc, playcaddy.app.NoPlaces } { serve_windows(work, updates, art_work, discord_slot) }
+            }
+            std.tasks.Task.join_ok(move task)
+        }
+        let events = std.sync.Channel.into_vec(move updates)
+        let row = events.find_index({ e => e is .Row(g) && g.id == 2 && g.name == "Alba nueva" && g.is_favorite })
+        let answer = events.find_index({ e => e is .Drawer(.SyncProgressed { generation: 5, invalidate: true, error: .None, .. }) })
+        let theme = events.find_index({ e => e is .ThemeCommitUpdated(commit) && commit.generation == 1 && commit.theme_id == "lejano" && commit.source == .Sync })
+        let told = events.find_index({ e => e is .SyncInvalidated { settings } && settings.contains(("general.start_view", "3")) && settings.contains(("appearance.desktop_theme_id", "\"lejano\"")) && !settings.any({ s => s.0.starts_with("sync.") }) })
+        let .Some(first) = row else { fail NotFound {} }
+        let .Some(last) = told else { fail NotFound {} }
+        assert answer.is_some() && theme.is_some() && first < (answer ?? 0) && (theme ?? 99) < last
+        // The other PC's theme is not here, and its look arrives all the same.
+        assert events.any({ e => e is .Overrides { mode: .Desktop, tokens } && tokens.get("tokens.effects.motion") == .Some(.Flag(false)) })
+    }
+}
+
+priv fn renamed(app: playcaddy.app.AppRuntime, name: str) needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError, playcaddy.db.DbError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.db.update_game_editor_fields(mut db, playcaddy.db.GameEditorPatch { game_id: 2, name: name.clone(), sorting_name: "", description: "", notes: "", install_directory: "", release_date: "", links_json: "",
+        user_score: .None, critic_score: .None, community_score: .None, is_installed: true, is_favorite: false, is_hidden: false })?
+}
+
+test "ecosystem: taking the other PC's version of a conflict reads the library again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoLinks, playcaddy.app.NoDiscordIpc } {
+        for name in ["/a", "/b", "/shared"] { std.sys.Fs.make_dir_all(name)? }
+        let far = sync_pc("/a", "/shared")?
+        let app = sync_pc("/b", "/shared")?
+        renamed(far, "Allí")?
+        renamed(app, "Aquí")?
+        app.reload_games()
+        assert playcaddy.app.run_sync_pass(far, false).error.is_none()
+        let pass = sync_work(mut app, .SyncNow { generation: 1, cancel: false })
+        assert pass.answer is .SyncProgressed { status, error: .None, .. } && status.unresolved_conflicts == 1 && app.games[0].name == "Aquí"
+        let (forks, _) = playcaddy.app.list_sync_conflicts(app)
+        let conflict = forks[0].conflict_id.clone()
+        let live = quiet_live()?
+        live.drawer.sync_conflicts = forks.clone()
+        let line = conflict_line(live, 0)
+        assert line.here.contains("Aquí") && line.there.contains("Allí") && !line.here.contains("dev-")
+        let taken = sync_work(mut app, .SyncResolveConflict { generation: 2, conflict_id: conflict, resolution: .KeepRemote })
+        assert taken.answer is .SyncConflictResolved { error: .None, .. } && taken.settings.is_some() && taken.theme.is_none() && app.games[0].name == "Allí"
+        let quiet = sync_work(mut app, .SyncNow { generation: 3, cancel: true })
+        assert quiet.settings.is_none()
+    }
+}
+
+test "ecosystem: after another PC's changes nothing read before is trusted, and what he changes meanwhile stays" {
+    let live = quiet_live()?
+    discord_on(mut live)
+    live.quiet.discord.unshared.insert(2, false)
+    live.quiet.discord.asked.push(2)
+    live.drawer.journal_asked = .Some(2)
+    live.sessions_asked = .Some(2)
+    live.state.chrome.posters.asked = true
+    live.facets.asked_at = .Some(1)
+    let next = live.settings.saved().to_owned()
+    next.font_scale = 1.25
+    live.settings.update_draft(move next)?
+    settings_save(mut live, [("appearance.font_scale", "1.0")])
+    let kept = live.settings.saved().to_settings_entries().find_index({ e => e.0 == "appearance.font_scale" }) ?? 0
+    let mine = live.settings.saved().to_settings_entries()[kept].1.clone()
+    let changes = live.quiet.discord.changes
+    sync_arrived(mut live, [("general.start_view", "3"), ("appearance.high_contrast", "true"), ("appearance.font_scale", "0.9")])
+    assert live.quiet.discord.changes > changes
+    // The switch is read again, and only that answer replaces what was known.
+    live.pending.clear()
+    discord_ask(mut live, 2)
+    discord_ask(mut live, 2)
+    assert live.pending.count({ p => p is .Posters(.Unshared(2)) }) == 1 && discord_projection(live, 2).state != .Suppressed
+    discord_known(mut live, 2, .Some(true))
+    assert discord_projection(live, 2).state == .Suppressed
+    discord_known(mut live, 2, .Some(false))
+    assert discord_projection(live, 2).state == .Suppressed
+    assert live.drawer.journal_asked != .Some(2) && live.sessions_asked.is_none() && !live.state.chrome.posters.asked && live.facets.asked_at.is_none()
+    assert live.drawer.start_view == 3 && live.settings.saved().high_contrast && live.settings.saved().to_settings_entries()[kept].1 == mine
+}
+
+test "ecosystem: the Discord preview says no more than what would be sent" {
+    let live = quiet_live()?
+    discord_on(mut live)
+    settings_fixture(mut live, { mut s: playcaddy.settings.AppSettings => s.discord.show_store_badge = true; s.discord.suppress_hidden_games = false })
+    discord_known(mut live, 2, .Some(false))
+    let row = live.rows.get(2)?
+    live.rows.insert(2, playcaddy.model.GameSummary { name: "D:\\Juegos\\secreto.exe", primary_source: "Mi tienda privada", ..row.clone() })
+    let shown = discord_projection(live, 2)
+    assert !shown.details.contains("secreto") && !shown.details.contains("\\") && !shown.state_line.contains("privada") && shown.state_line.is_empty()
+    let view = discord_card_view(live)
+    assert !view.lines.any({ l => l.contains("secreto") || l.contains("privada") })
+    live.rows.insert(2, playcaddy.model.GameSummary { is_hidden: true, ..row.clone() })
+    assert discord_projection(live, 2).state == .Suppressed && discord_projection(live, 2).game_title.is_empty() && discord_projection(live, 2).details.is_empty()
+}
+
+test "settings: Discord gets exactly what the preview shows, and nothing of a game he does not share" {
+    let live = quiet_live()?
+    discord_on(mut live)
+    live.wall = .Some((1_798_000_000, std.perf.now_ns()))
+    live.state.playing_game_id = .Some(2)
+    live.pending.clear()
+    // Until it is known whether he shares it, it is not shared.
+    assert discord_projection(live, 2).state == .Suppressed
+    discord_tick(mut live)
+    assert live.pending.any({ p => p is .Posters(.Unshared(2)) }) && live.pending.any({ p => p is .Drawer(.DiscordUpdate { presence: .Some(q), .. }) && q.state == .Suppressed && q.game_title.is_empty() })
+    live.pending.clear()
+    discord_known(mut live, 2, .Some(false))
+    discord_tick(mut live)
+    let wanted = discord_projection(live, 2)
+    assert wanted.details.contains(live.rows.get(2)?.name) && wanted.started_epoch_s.is_some()
+    assert live.pending.any({ p => p is .Drawer(.DiscordUpdate { presence: .Some(q), .. }) && q == wanted })
+    assert discord_card_view(live).lines[0] == wanted.details
+    live.pending.clear()
+    discord_tick(mut live)
+    assert live.pending.is_empty()
+    live.quiet.discord.unshared.insert(2, true)
+    assert discord_projection(live, 2).game_title.is_empty() && discord_projection(live, 2).discord_suppress && discord_card_view(live).lines == [live.state.chrome.words.say("discord.quiet")]
+}
+
+test "settings: Discord turned off is told once, and its late answers are ignored" {
+    let live = quiet_live()?
+    discord_on(mut live)
+    discord_tick(mut live)
+    let old = live.quiet.discord.generation
+    set_put(mut live, "discord.enabled", 0.0)
+    live.pending.clear()
+    discord_tick(mut live)
+    live.quiet.discord.changes += 1
+    discord_tick(mut live)
+    assert live.pending.count({ p => p is .Drawer(.DiscordUpdate { .. }) }) == 1
+    assert live.pending.any({ p => p is .Drawer(.DiscordUpdate { config, presence, .. }) && !config.enabled && presence.is_none() })
+    drawer_update(mut live, .DiscordUpdated { generation: old, state: playcaddy.model.DiscordPresenceState { state: .Connected }, error: .None })
+    assert live.drawer.discord_state.state == .Disabled
+}
+
+test "settings: not sharing a game on Discord is its own switch, and a failure puts it back" {
+    let live = quiet_live()?
+    discord_on(mut live)
+    live.desktop.overlay = .None
+    dispatch_click(mut live, .SelectGame { game_id: 2 }, 2)
+    dispatch_click(mut live, .View(.Details), 3)
+    assert live.state.chrome.unshared.is_none()
+    discord_known(mut live, 2, .Some(false))
+    project(mut live)
+    assert live.state.chrome.unshared == .Some((2, false))
+    live.pending.clear()
+    set_put(mut live, "discord.unshare", 1.0)
+    assert live.state.chrome.unshared == .Some((2, true)) && live.pending.any({ p => p is .Drawer(.DiscordSetGameSuppress { game_id: 2, suppress: true, .. }) })
+    drawer_update(mut live, .DiscordGameSuppressUpdated { generation: live.quiet.discord.generation, game_id: 2, suppressed: true, error: .Some("No se ha guardado.") })
+    assert live.state.chrome.unshared == .Some((2, false)) && live.message == "No se ha guardado."
+}
+
+test "settings: only a verified plugin installs, and one with its own program is asked about first" {
+    let live = store_live(false)?
+    let .Some(view) = live.state.chrome.drawer.settings.catalog else { assert false; return }
+    assert [c.id.clone() for c in view.cards] == ["example-notes", "example-worker", "example-old"] && view.cards[0].newer
+    set_put(mut live, "catalog.inspect", 2.0)
+    drawer_update(mut live, .CatalogDiffInspected { generation: live.store_desk.generation, entry_id: "example-old", diff: .Some(playcaddy.model.CapabilityDiff {}), error: .None })
+    set_put(mut live, "catalog.install", 2.0)
+    assert !live.pending.any({ p => p is .Drawer(.CatalogAuthorizeInstall { .. }) })
+    set_put(mut live, "catalog.inspect", 1.0)
+    let generation = live.store_desk.generation
+    // Nothing installs before what it changes has been read.
+    set_put(mut live, "catalog.install", 1.0)
+    assert !live.pending.any({ p => p is .Drawer(.CatalogAuthorizeInstall { .. }) })
+    let diff = playcaddy.model.CapabilityDiff { runtime: .TrustedWorker, added_capabilities: ["games.read"], requires_trusted_consent: true }
+    drawer_update(mut live, .CatalogDiffInspected { generation: generation - 1, entry_id: "example-worker", diff: .Some(diff.clone()), error: .None })
+    assert live.drawer.catalog_diff.is_none()
+    drawer_update(mut live, .CatalogDiffInspected { generation, entry_id: "example-worker", diff: .Some(diff), error: .None })
+    // Straight to trusting it, without the question, does nothing but ask.
+    set_put(mut live, "catalog.trust", 1.0)
+    assert live.store_desk.asks && !live.pending.any({ p => p is .Drawer(.CatalogAuthorizeInstall { .. }) })
+    key_press(mut live, .Escape, ui.Mods {}, 5)
+    assert live.store_desk.open && !live.store_desk.asks
+    set_put(mut live, "catalog.install", 1.0)
+    set_put(mut live, "catalog.trust", 1.0)
+    set_put(mut live, "catalog.trust", 1.0)
+    assert live.pending.count({ p => p is .Drawer(.CatalogAuthorizeInstall { entry_id: "example-worker", version: "2.0.0", .. }) }) == 1
+    drawer_update(mut live, .CatalogInstallProgressed { generation: live.store_desk.generation, entry_id: "example-worker", progress: 0, total: 1, cancelled: false, error: .Some("Sin firma.") })
+    assert live.store_desk.installing.is_empty() && live.drawer.catalog_entries[1].installed_version.is_none()
+    key_press(mut live, .Escape, ui.Mods {}, 6)
+    assert !live.store_desk.open && live.desktop.overlay == .Some(.Settings)
+}
+
+test "settings: a theme from the catalog is tried without writing, and leaving puts his own back" {
+    let live = store_live(true)?
+    let (before, theme) = (live.editor.overrides().to_owned(), current_theme(live))
+    set_put(mut live, "catalog.try", 3.0)
+    assert live.store_desk.trying is .Some(now) && now.id == "example-theme"
+    assert !live.pending.any({ p => p is .Drawer(.Settings(_)) | .Drawer(.CatalogAcceptTheme { .. }) }) && current_theme(live) == theme
+    set_put(mut live, "catalog.undo")
+    assert live.store_desk.trying.is_none() && live.editor.overrides() == before && live.pending.any({ p => p is .Drawer(.CatalogRevertTheme { .. }) })
+    set_put(mut live, "catalog.try", 3.0)
+    dispatch_click(mut live, .Drawer(.Close), 8)
+    assert live.store_desk.trying.is_none() && !live.store_desk.open && live.editor.overrides() == before && current_theme(live) == theme
+}
+
+test "settings: a theme that changed meanwhile is not kept over it" {
+    let live = store_live(true)?
+    let (before, theme) = (live.editor.overrides().to_owned(), current_theme(live))
+    set_put(mut live, "catalog.try", 3.0)
+    set_put(mut live, "catalog.keep")
+    set_put(mut live, "catalog.keep")
+    assert live.pending.count({ p => p is .Drawer(.CatalogAcceptTheme { .. }) }) == 1
+    drawer_update(mut live, .CatalogThemeAccepted { generation: live.store_desk.generation, commit: playcaddy.model.ThemeCommitGeneration { generation: 9 }, error: .Some("El tema ha cambiado.") })
+    assert live.store_desk.note == "El tema ha cambiado." && live.pending.any({ p => p is .Drawer(.Inventory) }) && live.editor.overrides() == before && current_theme(live) == theme && live.drawer.theme_commit.generation == 9
+    set_put(mut live, "catalog.try", 3.0)
+    set_put(mut live, "catalog.keep")
+    drawer_update(mut live, .CatalogThemeAccepted { generation: live.store_desk.generation, commit: playcaddy.model.ThemeCommitGeneration { generation: 10, theme_id: "example-theme" }, error: .None })
+    assert current_theme(live) == "example-theme" && live.store_desk.trying.is_none()
+}
+
+test "settings: a theme he keeps from the catalog stays kept when he leaves before the answer" {
+    let live = store_live(true)?
+    set_put(mut live, "catalog.try", 3.0)
+    set_put(mut live, "catalog.keep")
+    dispatch_click(mut live, .Drawer(.Close), 8)
+    assert !live.store_desk.open && !live.pending.any({ p => p is .Drawer(.CatalogRevertTheme { .. }) })
+    drawer_update(mut live, .CatalogThemeAccepted { generation: live.store_desk.generation, commit: playcaddy.model.ThemeCommitGeneration { generation: 10, theme_id: "example-theme" }, error: .None })
+    assert current_theme(live) == "example-theme" && live.store_desk.trying.is_none()
+    // Refused after he has left: his own is back, and he is told where he is now.
+    let other = store_live(true)?
+    let before = other.editor.overrides().to_owned()
+    set_put(mut other, "catalog.try", 3.0)
+    set_put(mut other, "catalog.keep")
+    dispatch_click(mut other, .Drawer(.Close), 8)
+    drawer_update(mut other, .CatalogThemeAccepted { generation: other.store_desk.generation, commit: playcaddy.model.ThemeCommitGeneration { generation: 9 }, error: .Some("El tema ha cambiado.") })
+    assert other.editor.overrides() == before && other.message == "El tema ha cambiado." && current_theme(other) != "example-theme"
+}
+
+test "ecosystem: trying a theme reads its package first, and never the copy that is installed" {
+    let live = store_live(true)?
+    live.store_desk.candidate = .None
+    let stale = example_theme(live)
+    stale.tokens = playcaddy.theme_engine.TokenSet.new()
+    live.drawer.themes.push(stale)
+    let before = live.editor.overrides().to_owned()
+    set_put(mut live, "catalog.try", 3.0)
+    let generation = live.store_desk.generation
+    assert live.store_desk.trying.is_none() && live.store_desk.reading && live.pending.count({ p => p is .Drawer(.CatalogInspectDiff { entry_id: "example-theme", .. }) }) == 1
+    // The package of another version is not this one.
+    let wrong = store_live(true)?
+    wrong.store_desk.candidate = .None
+    set_put(mut wrong, "catalog.try", 3.0)
+    drawer_update(mut wrong, .CatalogDiffInspected { generation: wrong.store_desk.generation, entry_id: "example-theme", diff: .Some(playcaddy.model.CapabilityDiff {}), error: .None, version: "0.9.0", entry_sha256: "", theme: .Some(example_theme(live)) })
+    assert wrong.store_desk.trying.is_none()
+    drawer_update(mut live, .CatalogDiffInspected { generation: generation - 1, entry_id: "example-theme", diff: .Some(playcaddy.model.CapabilityDiff {}), error: .None, version: "1.0.0", entry_sha256: "", theme: .Some(example_theme(live)) })
+    assert live.store_desk.trying.is_none()
+    drawer_update(mut live, .CatalogDiffInspected { generation, entry_id: "example-theme", diff: .Some(playcaddy.model.CapabilityDiff {}), error: .None, version: "1.0.0", entry_sha256: "", theme: .Some(example_theme(live)) })
+    assert live.store_desk.trying.is_some() && live.editor.overrides().get("tokens.effects.motion") == .Some(.Flag(false))
+    set_put(mut live, "catalog.undo")
+    assert live.editor.overrides() == before
+    // Without a verified signature there is nothing to try, whatever was read.
+    live.store_desk.candidate = .Some(CatalogCandidate { id: "example-plain", version: "1.0.0", entry_sha256: "", doc: example_theme(live) })
+    live.pending.clear()
+    set_put(mut live, "catalog.try", 4.0)
+    assert live.store_desk.trying.is_none() && live.pending.is_empty()
+    let .Some(view) = live.state.chrome.drawer.settings.catalog else { assert false; return }
+    assert [c.id.clone() for c in view.cards if c.can_try] == ["example-theme"]
+}
+
+test "ecosystem: keeping a signed theme is one request, and changing it afterwards makes a copy of his" {
+    let live = store_live(true)?
+    set_put(mut live, "catalog.try", 3.0)
+    set_put(mut live, "catalog.keep")
+    assert live.pending.any({ p => p is .Drawer(.CatalogAcceptTheme { theme_id: "example-theme", version: "1.0.0", own: .Some(_), .. }) })
+    live.pending.clear()
+    drawer_update(mut live, .CatalogThemeAccepted { generation: live.store_desk.generation, commit: playcaddy.model.ThemeCommitGeneration { generation: 1, theme_id: "example-theme" }, error: .None })
+    assert !live.pending.any({ p => p is .Drawer(.Theme(_)) | .Drawer(.Settings(_)) }) && live.pending.any({ p => p is .Drawer(.Inventory) })
+    assert live.drawer.signed == ["example-theme"] && live.drawer.catalog_entries[3].installed_version == .Some("1.0.0")
+    // Read back from disk, it is nothing new.
+    let tokens = live.editor.overrides().to_owned()
+    assert theme_echo(mut live, tokens)
+    let signed = live.drawer.themes.clone()
+    live.pending.clear()
+    dispatch_click(mut live, .Drawer(.Token("radius", 9.0)), 20)
+    theme_save(mut live)
+    assert current_theme(live) == "tema-de-ejemplo-copia" && live.drawer.themes[..signed.len()] == signed.view_of()
+    assert live.pending.any({ p => p is .Drawer(.Theme(files)) && files.fresh && files.document is .Some((id, _)) && id == "tema-de-ejemplo-copia" })
+    assert !live.pending.any({ p => p is .Drawer(.Theme(files)) && files.document is .Some((id, _)) && id == "example-theme" })
+    // Going back to it writes which one he uses, under its own name, and leaves its files alone.
+    live.pending.clear()
+    dispatch_click(mut live, .Drawer(.ThemeUse("example-theme")), 21)
+    assert live.pending.any({ p => p is .Drawer(.Theme(files)) && files.document.is_none() && files.active.starts_with("base = \"example-theme\"") && files.current == .Some("example-theme") })
+    assert live.editor.overrides() == tokens
+}
+
+test "ecosystem: an installation reads again what is on this PC, and keeps what he has just made" {
+    let live = store_live(true)?
+    live.store_desk.installing = "example-theme"
+    drawer_update(mut live, .CatalogInstallProgressed { generation: live.store_desk.generation, entry_id: "example-theme", progress: 1, total: 1, cancelled: false, error: .None })
+    assert live.pending.any({ p => p is .Drawer(.Inventory) })
+    let his = example_theme(live)
+    his.meta.id = "mio"
+    live.drawer.themes.push(his)
+    drawer_update(mut live, .Inventory { manifests: .Some([]), fields: [], themes: [example_theme(live)], taken: ["example-theme"], signed: ["example-theme"] })
+    assert [d.meta.id.clone() for d in live.drawer.themes] == ["mio", "example-theme"] && live.drawer.signed == ["example-theme"] && theme_taken(live, "example-theme")
+}
+
+test "settings: going to the big screen while trying a theme takes it off and leaves the big screen its own" {
+    let live = store_live(true)?
+    let before = live.editor.overrides().to_owned()
+    set_put(mut live, "catalog.try", 3.0)
+    navigate(mut live, .Fullscreen, .None, false, 9)
+    assert fullscreen(live) && live.store_desk.trying.is_none() && live.editor.overrides() == before
+    assert live.state.editor.current().meta.mode == .Fullscreen
+}
+
+test "captures harness: Ctrl shortcuts are read, and do nothing while a box has the keyboard" {
+    assert scene_chord("Ctrl+K") is .Some((.Char(107), mods)) && mods.cmd && !mods.shift && !mods.opt
+    assert scene_chord("Ctrl+Shift+Down") is .Some((.Down, mods)) && mods.cmd && mods.shift
+    assert scene_chord("K") is .Some((.Char(75), mods)) && !mods.cmd && scene_chord("Ctrl+").is_none() && scene_chord("Meta+K").is_none()
+    let live = palette_live()?
+    assert play_scene(mut live, "key", "Ctrl+E", 2) && live.state.chrome.explorer.open
+    assert play_scene(mut live, "key", "Ctrl+K", 3) && palette_on(live) && play_scene(mut live, "key", "Escape", 4) && !palette_on(live)
+    dispatch_click(mut live, .Settings, 5)
+    assert play_scene(mut live, "key", "Ctrl+K", 6) && !palette_on(live) && live.desktop.overlay == .Some(.Settings)
+}
+
+test "captures harness: the invented data is refused in a real window and asks for nothing" {
+    let live = palette_live()?
+    assert !scene_fixture(mut live, "sync") && live.pending.is_empty()
+    live.offscreen = true
+    dispatch_click(mut live, .SelectGame { game_id: 2 }, 2)
+    dispatch_click(mut live, .View(.Details), 3)
+    live.pending.clear()
+    for name in ["captures", "journal", "explorer", "sync", "discord", "catalog", "themes"] { assert scene_fixture(mut live, name) }
+    assert !scene_fixture(mut live, "otra") && live.state.chrome.captures.cells.len() == 6 && live.state.chrome.journal.notes.len() == 2
+    assert live.state.chrome.drawer.settings.catalog.is_some() && !live.pending.any({ p => p is .Drawer(.SyncConfigure { .. }) | .Drawer(.SyncNow { .. }) | .Drawer(.DiscordUpdate { .. }) | .Drawer(.CatalogFetch { .. }) | .Drawer(.Settings(_)) })
+}
+
+/// Lays out and draws the window until nothing is left to follow.
+priv fn draw_fixture(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>) {
+    let fake = ui.FakeShell {}
+    for _ in 0..4 {
+        scene.invalidate()
+        let _ = scene.step_with(live, mut fake, ui.OutlineText { advance: 8.5 }, draw_live)
+    }
+}
+
+/// It has a size, and its sides are inside the window.
+priv fn fits(scene: ui.Scene<playcaddy.renderer.RendererMsg>, id: ui.Id) -> bool {
+    let .Some(r) = scene.rect_of(id) else { return false }
+    r.w > 40.0 && r.h > 20.0 && r.x >= 0.0 && r.x + r.w <= scene.vp().w + 0.5
+}
+
+@tag("gui_native")
+test "captures harness: every new page is drawn inside the window at each width" {
+    for (width, height) in [(820.0f32, 620.0f32), (1280.0, 720.0), (2560.0, 1440.0)] {
+        let live = palette_live()?
+        live.offscreen = true
+        // Without its slide the panel is in its place from the first frame.
+        settings_fixture(mut live, { mut s: playcaddy.settings.AppSettings => s.reduced_motion = true })
+        set_profile(mut live, .Desktop)
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width, height })
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(8192, width, height)
+        let root = ui.key("live").child("root")
+        let column = root.child("drawer").child("slide").child("panel").child("body").child("column")
+        assert scene_fixture(mut live, "explorer")
+        draw_fixture(mut live, mut scene)
+        let line = root.child("shell").child("workspace").child("explorer")
+        assert fits(scene, line) || fits(scene, root.child("explorer-over").child("line").child("explorer"))
+        assert play_scene(mut live, "key", "Ctrl+K", 3)
+        draw_fixture(mut live, mut scene)
+        assert fits(scene, root.child("palette").child("place").child("card"))
+        assert play_scene(mut live, "key", "Escape", 4) && scene_fixture(mut live, "explorer")
+        dispatch_click(mut live, .SelectGame { game_id: 2 }, 5)
+        dispatch_click(mut live, .View(.Details), 6)
+        live.state.metadata = playcaddy.renderer.Details { game_id: 2 }
+        assert scene_fixture(mut live, "captures") && scene_fixture(mut live, "journal")
+        draw_fixture(mut live, mut scene)
+        assert fits(scene, playcaddy.renderer.captures_id(live.state, 2))
+        dispatch_click(mut live, .Settings, 7)
+        assert scene_fixture(mut live, "sync") && scene_fixture(mut live, "discord")
+        draw_fixture(mut live, mut scene)
+        let page = column.child("settings").child("page")
+        assert fits(scene, page.child("group-sync").child("line-sync.card").child("differ-c1")) && fits(scene, page.child("group-integrations").child("line-discord.card").child("shown"))
+        assert scene_fixture(mut live, "catalog")
+        draw_fixture(mut live, mut scene)
+        let entries = column.child("catalog").child("page")
+        assert fits(scene, entries.child("entry-example-notes")) && fits(scene, entries.child("entry-example-worker").child("change").child("worker"))
+        assert scene_fixture(mut live, "themes")
+        catalog_put(mut live, "catalog.try", 3)
+        project(mut live)
+        draw_fixture(mut live, mut scene)
+        assert fits(scene, column.child("trying")) && fits(scene, entries.child("entry-example-theme"))
+    }
+}

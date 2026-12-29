@@ -38,6 +38,8 @@ priv struct DrawerState {
     themes: Vec<playcaddy.theme_engine.ThemeDocument> = [],
     /// Names in the themes folder, also of what is no theme of his.
     taken: Vec<str> = [],
+    /// Themes of the signed catalog: a change to one of them makes a copy of his.
+    signed: Vec<str> = [],
     /// What he had changed in PlayCaddy's own theme, kept while another is in use.
     own_tokens: playcaddy.theme_engine.TokenSet = playcaddy.theme_engine.TokenSet.new(),
     theme_at: Option<u64> = .None,
@@ -129,6 +131,24 @@ priv struct DrawerState {
     captures_generation: u64 = 0,
     captures_game_id: Option<i64> = .None,
     captures: Vec<playcaddy.model.CaptureItem> = [],
+    /// Whose journal and captures have been asked for.
+    journal_asked: Option<i64> = .None,
+    captures_asked: Option<i64> = .None,
+    /// The draft last sent to be stored, and since when there is a newer one.
+    journal_sent: Option<playcaddy.model.JournalDraft> = .None,
+    journal_edited: bool = false,
+    /// The last number given to a change or a save of a note. None is used twice, so an answer says what it is of.
+    journal_ticket: u64 = 0,
+    /// Notes on their way to the library, oldest first, and whether the one he is writing goes after them (as a new one).
+    journal_saving: Vec<JournalSending> = [],
+    journal_waits: Option<bool> = .None,
+    journal_keep_at: u64 = 0,
+    /// Whether the gallery is in sight, the capture being checked, and the one that may now be opened.
+    captures_seen: bool = false,
+    /// What that was worked out for.
+    captures_at: Option<CapturesAt> = .None,
+    capture_checked: Option<str> = .None,
+    capture_launch: Option<str> = .None,
     sync_status: playcaddy.model.SyncStatus = playcaddy.model.SyncStatus {},
     sync_conflicts: Vec<playcaddy.model.SyncConflict> = [],
     discord_state: playcaddy.model.DiscordPresenceState = playcaddy.model.DiscordPresenceState {},
@@ -136,6 +156,11 @@ priv struct DrawerState {
     catalog_diff: Option<playcaddy.model.CapabilityDiff> = .None,
     theme_commit: playcaddy.model.ThemeCommitGeneration = playcaddy.model.ThemeCommitGeneration {},
 }
+
+/// A note on its way to the library: the change of his that it holds, whether what he writes now goes on from it, and
+/// whether a draft was put aside after it.
+@derive(Copy)
+priv struct JournalSending { ticket: u64, version: u64, game: i64, follow: bool = true, late: bool = false }
 
 /// What the drawer asks the background service for.
 priv enum DrawerAsk {
@@ -186,9 +211,9 @@ priv enum DrawerAsk {
     Job(i64, bool),
     // Frozen Wave 3 request dispatch seam (with generation, game_id, cancel).
     CapturesScan { generation: u64, game_id: i64, cancel: bool = false },
-    CaptureOpen { generation: u64, game_id: i64, path: str },
+    CaptureOpen { generation: u64, game_id: i64, item: playcaddy.model.CaptureItem },
     JournalLoad { generation: u64, game_id: i64 },
-    JournalSave { generation: u64, entry_id: str, game_id: i64, game_sync_key: str, body_md: str, expected_revision: i64 },
+    JournalSave { generation: u64, entry_id: str, game_id: i64, game_sync_key: str, body_md: str, expected_revision: i64, ticket: u64 = 0, version: u64 = 0 },
     JournalDelete { generation: u64, game_id: i64, entry_id: str, expected_revision: i64 },
     JournalDraftSave { generation: u64, draft: playcaddy.model.JournalDraft },
     JournalDraftRecover { generation: u64, game_id: i64 },
@@ -202,7 +227,10 @@ priv enum DrawerAsk {
     CatalogInspectDiff { generation: u64, entry_id: str },
     CatalogAuthorizeInstall { generation: u64, entry_id: str, version: str, entry_sha256: str, cancel: bool = false },
     CatalogPreviewTheme { generation: u64, theme_id: str, tokens: playcaddy.theme_engine.TokenSet },
-    CatalogAcceptTheme { generation: u64, expected_generation: u64, theme_id: str },
+    /// The package he tried, by its version and digest; `own` is his own theme, which the one he keeps takes the place of.
+    CatalogAcceptTheme { generation: u64, expected_generation: u64, theme_id: str, version: str = "", entry_sha256: str = "", own: Option<str> = .None },
+    /// What is installed, read again after something else than the editor has changed it.
+    Inventory,
     CatalogRevertTheme { generation: u64, expected_generation: u64 },
 }
 
@@ -221,7 +249,7 @@ priv enum DrawerData {
     Stores(Map<str, playcaddy.app.StoreAuthStatus>),
     Store { provider: str, status: playcaddy.app.StoreAuthStatus, manual: bool, note: str, bad: bool },
     Library(LibraryAnswer),
-    Started { destination: str, manifests: Option<Vec<playcaddy.model.PluginManifest>>, empty: Vec<str>, themes: Vec<playcaddy.theme_engine.ThemeDocument>, taken: Vec<str>, own: playcaddy.theme_engine.TokenSet, fields: Vec<playcaddy.app.PluginField>, theme_commit: playcaddy.model.ThemeCommitGeneration },
+    Started { destination: str, manifests: Option<Vec<playcaddy.model.PluginManifest>>, empty: Vec<str>, themes: Vec<playcaddy.theme_engine.ThemeDocument>, taken: Vec<str>, own: playcaddy.theme_engine.TokenSet, fields: Vec<playcaddy.app.PluginField>, theme_commit: playcaddy.model.ThemeCommitGeneration, signed: Vec<str> = [] },
     Loaded { id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList> },
     Facts { id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList>, can: MenuCan },
     Listed(i64, bool),
@@ -246,18 +274,19 @@ priv enum DrawerData {
     CapturesScanned { generation: u64, game_id: i64, progress: u64, total: u64, cancelled: bool, items: Vec<playcaddy.model.CaptureItem>, error: Option<str> },
     CaptureOpened { generation: u64, game_id: i64, error: Option<str> },
     JournalLoaded { generation: u64, game_id: i64, entries: Vec<playcaddy.model.JournalEntry>, error: Option<str> },
-    JournalSaved { generation: u64, game_id: i64, entry: Option<playcaddy.model.JournalEntry>, error: Option<str> },
+    JournalSaved { generation: u64, game_id: i64, ticket: u64, entry: Option<playcaddy.model.JournalEntry>, error: Option<str> },
     JournalDeleted { generation: u64, game_id: i64, entry_id: str, error: Option<str> },
-    JournalDraftSaved { generation: u64, game_id: i64, ok: bool, error: Option<str> },
+    JournalDraftSaved { generation: u64, game_id: i64, version: u64, ok: bool, error: Option<str> },
     JournalDraftRecovered { generation: u64, game_id: i64, draft: Option<playcaddy.model.JournalDraft>, error: Option<str> },
     SyncConfigured { generation: u64, status: playcaddy.model.SyncStatus, error: Option<str> },
-    SyncProgressed { generation: u64, progress: u64, total: u64, cancelled: bool, status: playcaddy.model.SyncStatus, error: Option<str> },
+    SyncProgressed { generation: u64, progress: u64, total: u64, cancelled: bool, status: playcaddy.model.SyncStatus, error: Option<str>, invalidate: bool = false },
     SyncConflictsListed { generation: u64, conflicts: Vec<playcaddy.model.SyncConflict>, error: Option<str> },
     SyncConflictResolved { generation: u64, conflict_id: str, error: Option<str> },
     DiscordUpdated { generation: u64, state: playcaddy.model.DiscordPresenceState, error: Option<str> },
     DiscordGameSuppressUpdated { generation: u64, game_id: i64, suppressed: bool, error: Option<str> },
     CatalogFetched { generation: u64, progress: u64, total: u64, cancelled: bool, entries: Vec<playcaddy.model.CatalogEntry>, error: Option<str> },
-    CatalogDiffInspected { generation: u64, entry_id: str, diff: Option<playcaddy.model.CapabilityDiff>, error: Option<str> },
+    CatalogDiffInspected { generation: u64, entry_id: str, diff: Option<playcaddy.model.CapabilityDiff>, error: Option<str>, version: str = "", entry_sha256: str = "", theme: Option<playcaddy.theme_engine.ThemeDocument> = .None },
+    Inventory { manifests: Option<Vec<playcaddy.model.PluginManifest>>, fields: Vec<playcaddy.app.PluginField>, themes: Vec<playcaddy.theme_engine.ThemeDocument>, taken: Vec<str>, signed: Vec<str> },
     CatalogInstallProgressed { generation: u64, entry_id: str, progress: u64, total: u64, cancelled: bool, error: Option<str> },
     CatalogThemePreviewed { generation: u64, commit: playcaddy.model.ThemeCommitGeneration, error: Option<str> },
     CatalogThemeAccepted { generation: u64, commit: playcaddy.model.ThemeCommitGeneration, error: Option<str> },
@@ -272,6 +301,8 @@ priv fn drawer_ask(mut live: Live, move ask: DrawerAsk) {
             if generation > live.drawer.journal_generation { live.drawer.journal_generation = generation }
             live.drawer.journal_game_id = .Some(draft.game_id)
             live.drawer.journal_pending_draft = if draft.body_md.is_empty() { .None } else { .Some(draft.clone()) }
+            live.drawer.journal_sent = live.drawer.journal_pending_draft.clone()
+            for i in 0..live.drawer.journal_saving.len() { if live.drawer.journal_saving[i].game == draft.game_id { live.drawer.journal_saving[i].late = true } }
         },
         .JournalLoad { generation, game_id }
             | .JournalSave { generation, game_id, .. }
@@ -296,19 +327,17 @@ priv fn drain_journal_draft_on_shutdown(mut live: Live) {
     live.drawer.journal_generation += 1
     live.drawer.journal_drafts_keeping += 1
     live.drawer.journal_pending_draft = .Some(draft.clone())
+    live.drawer.journal_sent = .Some(draft.clone())
     live.pending.push(.DrainJournalDraft { generation: live.drawer.journal_generation, draft })
 }
 
 /// Processes a journal draft persistence acknowledgement (`JournalDraftSaved` or `JournalDraftDrained`),
 /// decrementing the in-flight shutdown counter and verifying `ok` before clearing the local recovery buffer.
-priv fn journal_draft_acked(mut live: Live, generation: u64, game_id: i64, ok: bool, error: Option<str> = .None) {
+/// Only the version that was stored is let go: what he has written since is not stored yet.
+priv fn journal_draft_acked(mut live: Live, game_id: i64, version: u64, ok: bool, error: Option<str> = .None) {
     if live.drawer.journal_drafts_keeping > 0 { live.drawer.journal_drafts_keeping -= 1 }
     if ok {
-        if live.drawer.journal_pending_draft is .Some(pending)
-            && pending.game_id == game_id
-            && generation >= live.drawer.journal_generation {
-            live.drawer.journal_pending_draft = .None
-        }
+        if live.drawer.journal_pending_draft is .Some(pending) && pending.game_id == game_id && pending.version == version { live.drawer.journal_pending_draft = .None }
     } else {
         let msg = error ?? "No se pudo guardar el borrador del diario."
         drawer_note(mut live, msg, true)
@@ -419,6 +448,7 @@ priv fn drawer_sync(mut live: Live) {
     if now != was && tab.is_some() {
         let fields = tab == .Some(0) && was == .Some(.ThemeEditor) && live.state.chrome.drawer.settings.query == playcaddy.renderer.FIELDS_TITLE
         let target = if fields { playcaddy.renderer.field_view_id(live.state.chrome.view) }
+            else if tab == .Some(0) && live.store_desk.open { playcaddy.renderer.catalog_back_id() }
             else if tab == .Some(4) { playcaddy.renderer.library_first(live.state.chrome.drawer.tools.tool) }
             else { playcaddy.renderer.drawer_first_id(live.state.chrome.drawer, live.desktop.focused_game() ?? 0) }
         want_focus(mut live, target)
@@ -430,6 +460,7 @@ priv fn drawer_sync(mut live: Live) {
     menu_view(mut live)
     if live.state.nav.activity_open {
         let jobs = update_activity(live.drawer.updater)
+        jobs.append_move(sync_jobs(live))
         jobs.append_move(job_rows(live))
         live.state.chrome.drawer.jobs = move jobs
     }
@@ -450,6 +481,7 @@ priv fn drawer_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u
     match msg {
         .Library(action) => library_message(mut live, action),
         .Area(.ImportList, edit) => import_area(mut live, edit),
+        .Area(.Journal, edit) => journal_area(mut live, edit),
         .Tab(i) => open_panel(mut live, i),
         .Close if live.desktop.overlay == .Some(.Refresh) => refresh_cancel(mut live),
         .Close => { live.desktop.overlay = .None },
@@ -471,6 +503,7 @@ priv fn drawer_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u
         .Menu(i) => menu_pick(mut live, i, now),
         .MenuPress(pane, id) => menu_press(mut live, pane, id, now),
         .MenuBack => menu_back(mut live),
+        .Job(SYNC_JOB, _) => sync_now(mut live),
         .Job(id, retry) => drawer_ask(mut live, .Job(id, retry)),
         .PluginAct(plugin, action) => {
             // Its card says how it goes.
@@ -502,6 +535,10 @@ priv fn drawer_escape(mut live: Live) -> bool {
         return true
     }
     if live.desktop.overlay == .Some(.Settings) {
+        if live.store_desk.open {
+            if live.store_desk.asks { live.store_desk.asks = false } else { catalog_close(mut live) }
+            return true
+        }
         if !live.drawer.store_editor.is_empty() {
             forget_secrets(mut live)
             return true
@@ -548,7 +585,7 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
             if live.drawer.updater is .Some(current) && current.ticket != view.ticket { return }
             live.drawer.updater = .Some(view.clone())
         },
-        .Started { destination, manifests, empty, themes, taken, own, fields, theme_commit } => {
+        .Started { destination, manifests, empty, themes, taken, own, fields, theme_commit, signed } => {
             library_destination(mut live, destination)
             live.drawer.fields = fields.clone()
             // An unreadable folder is said in the settings; it is not the same as having no plugins.
@@ -557,6 +594,7 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
             live.drawer.empty = empty.clone()
             live.drawer.themes = themes.clone()
             live.drawer.taken = taken.clone()
+            live.drawer.signed = signed.clone()
             live.drawer.own_tokens = own.clone()
             live.drawer.theme_commit = theme_commit.clone()
             live.drawer.ready = true
@@ -642,94 +680,80 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
         },
         .Told(text, bad) => drawer_note(mut live, text, bad),
         .Done => {},
-        .CapturesScanned { generation, game_id, items, error, .. } => {
+        .CapturesScanned { generation, game_id, items, cancelled, error, .. } => {
             if !captures_response_current(live, generation, game_id) { return }
             live.drawer.captures_generation = generation
             live.drawer.captures_game_id = .Some(game_id)
+            if cancelled { return }
             live.drawer.captures = items.clone()
-            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+            captures_read(mut live, game_id, error.is_some())
         },
         .CaptureOpened { generation, game_id, error } => {
+            let checked = std.mem.take(mut live.drawer.capture_checked)
             if !captures_response_current(live, generation, game_id) { return }
-            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+            if error is .Some(msg) { drawer_note(mut live, msg, true) } else { live.drawer.capture_launch = checked }
         },
         .JournalLoaded { generation, game_id, entries, error } => {
             if !journal_response_current(live, generation, game_id) { return }
             live.drawer.journal_generation = generation
             live.drawer.journal_game_id = .Some(game_id)
-            live.drawer.journal_entries = entries.clone()
-            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+            if error.is_none() { live.drawer.journal_entries = entries.clone() }
+            journal_read(mut live, game_id, error.is_some())
         },
-        .JournalSaved { generation, game_id, entry, error } => {
-            if !journal_response_current(live, generation, game_id) { return }
-            live.drawer.journal_generation = generation
-            live.drawer.journal_game_id = .Some(game_id)
-            if entry is .Some(saved) {
-                live.drawer.journal_entries.retain { e => e.entry_id != saved.entry_id }
-                live.drawer.journal_entries.push(saved.clone())
-                if live.drawer.journal_pending_draft is .Some(p) && p.game_id == game_id {
-                    live.drawer.journal_pending_draft = .None
-                }
-            }
-            if error is .Some(msg) { drawer_note(mut live, msg, true) }
-        },
+        .JournalSaved { game_id, ticket, entry, error, .. } => journal_answer(mut live, game_id, ticket, entry, error),
         .JournalDeleted { generation, game_id, entry_id, error } => {
             if !journal_response_current(live, generation, game_id) { return }
             live.drawer.journal_generation = generation
             live.drawer.journal_game_id = .Some(game_id)
-            if error.is_none() { live.drawer.journal_entries.retain { e => e.entry_id != entry_id } }
-            else if error is .Some(msg) { drawer_note(mut live, msg, true) }
+            if error is .Some(msg) {
+                drawer_note(mut live, msg, true)
+                live.drawer.journal_asked = .None
+            } else {
+                live.drawer.journal_entries.retain { e => e.entry_id != entry_id }
+                live.state.chrome.journal.told = live.state.chrome.words.say("journal.deleted")
+            }
+            if live.state.chrome.journal.game == game_id { journal_view(mut live) }
         },
-        .JournalDraftSaved { generation, game_id, ok, error } => {
-            journal_draft_acked(mut live, generation, game_id, ok, error)
-        },
+        .JournalDraftSaved { game_id, version, ok, error, .. } => journal_draft_acked(mut live, game_id, version, ok, error),
         .JournalDraftRecovered { generation, game_id, draft, error } => {
             if !journal_response_current(live, generation, game_id) { return }
             live.drawer.journal_generation = generation
             live.drawer.journal_game_id = .Some(game_id)
-            live.drawer.journal_recovered_draft = draft.clone()
+            let found = draft.clone()
+            // What was put aside after this was asked is newer than what was read.
+            if live.drawer.journal_sent is .Some(sent) && sent.game_id == game_id && draft is .Some(read) && sent.version > read.version { found = .Some(sent.clone()) }
+            if found is .Some(left) && left.version > live.drawer.journal_ticket { live.drawer.journal_ticket = left.version }
+            live.state.chrome.journal.draft = found is .Some(left) && !left.body_md.is_empty()
+            live.drawer.journal_recovered_draft = move found
             if error is .Some(msg) { drawer_note(mut live, msg, true) }
         },
-        .SyncConfigured { status, error, .. } | .SyncProgressed { status, error, .. } => {
-            live.drawer.sync_status = status.clone()
-            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        .SyncConfigured { generation, status, error } => sync_answered(mut live, generation, status, true, error),
+        .SyncProgressed { generation, progress, total, cancelled, status, error, .. } => sync_answered(mut live, generation, status, cancelled || error.is_some() || progress >= total, error),
+        .SyncConflictsListed { generation, conflicts, error } => sync_listed(mut live, generation, conflicts, error),
+        .SyncConflictResolved { conflict_id, error, .. } => sync_settled(mut live, conflict_id, error),
+        .DiscordUpdated { generation, state, error } => discord_answered(mut live, generation, state, error),
+        .DiscordGameSuppressUpdated { game_id, suppressed, error, .. } => discord_unshared(mut live, game_id, suppressed, error),
+        .CatalogFetched { generation, progress, total, cancelled, entries, error } => catalog_fetched(mut live, generation, cancelled || error.is_some() || progress >= total, entries, error),
+        .CatalogDiffInspected { generation, entry_id, diff, error, version, entry_sha256, theme } => {
+            let candidate: Option<CatalogCandidate> = if theme is .Some(doc) { .Some(CatalogCandidate { id: entry_id.clone(), version: version.clone(), entry_sha256: entry_sha256.clone(), doc: doc.clone() }) } else { .None }
+            catalog_inspected(mut live, generation, entry_id, diff, candidate, error)
         },
-        .SyncConflictsListed { conflicts, error, .. } => {
-            live.drawer.sync_conflicts = conflicts.clone()
-            if error is .Some(msg) { drawer_note(mut live, msg, true) }
-        },
-        .SyncConflictResolved { conflict_id, error, .. } => {
-            if error.is_none() { live.drawer.sync_conflicts.retain { c => c.conflict_id != conflict_id } }
-            else if error is .Some(msg) { drawer_note(mut live, msg, true) }
-        },
-        .DiscordUpdated { state, error, .. } => {
-            live.drawer.discord_state = state.clone()
-            if error is .Some(msg) { drawer_note(mut live, msg, true) }
-        },
-        .DiscordGameSuppressUpdated { game_id, suppressed, error, .. } => {
-            if error.is_none() && live.drawer.discord_state.game_id == .Some(game_id) {
-                live.drawer.discord_state.discord_suppress = suppressed
-            }
-            if error is .Some(msg) { drawer_note(mut live, msg, true) }
-        },
-        .CatalogFetched { entries, error, .. } => {
-            live.drawer.catalog_entries = entries.clone()
-            if error is .Some(msg) { drawer_note(mut live, msg, true) }
-        },
-        .CatalogDiffInspected { diff, error, .. } => {
-            live.drawer.catalog_diff = diff.clone()
-            if error is .Some(msg) { drawer_note(mut live, msg, true) }
-        },
-        .CatalogInstallProgressed { error, .. } => if error is .Some(msg) { drawer_note(mut live, msg, true) },
+        .Inventory { manifests, fields, themes, taken, signed } => inventory_read(mut live, manifests, fields, themes, taken, signed),
+        .CatalogInstallProgressed { entry_id, progress, total, cancelled, error, .. } => catalog_installed(mut live, entry_id, cancelled || error.is_some() || progress >= total, cancelled, error),
         .CatalogThemePreviewed { commit, error, .. } => {
-            if error.is_none() && playcaddy.settings.can_commit_theme_generation(live.drawer.theme_commit.generation, commit.generation) {
-                live.drawer.theme_commit = commit.clone()
-            } else if error is .Some(msg) { drawer_note(mut live, msg, true) }
+            // Only what is being tried now counts, and only over the theme it was tried on.
+            if live.store_desk.trying is .Some(now) && now.id == commit.theme_id {
+                if error.is_none() && commit.generation != now.generation { live.store_desk.trying = .Some(ThemeTry { generation: commit.generation, ..now.clone() }) }
+                else if error is .Some(why) {
+                    catalog_undo(mut live)
+                    live.store_desk.note = why.clone()
+                }
+            }
         },
-        .CatalogThemeAccepted { commit, error, .. }
-            | .CatalogThemeReverted { commit, error, .. } => {
-            if error.is_none() { live.drawer.theme_commit = commit.clone() }
-            else if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        .CatalogThemeAccepted { commit, error, .. } => catalog_kept(mut live, commit, error),
+        // His theme is on again already. The number is taken only when nothing newer is known here.
+        .CatalogThemeReverted { commit, error, .. } => {
+            if error.is_none() && playcaddy.settings.can_commit_theme_generation(live.drawer.theme_commit.generation, commit.generation) { live.drawer.theme_commit = commit.clone() }
         },
         .ThemeCommitted { commit, told } => {
             live.drawer.theme_commit = commit.clone()
@@ -1008,4 +1032,446 @@ priv fn focus_follow(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rend
         scene.input_with(mut live, .Wheel { x: page.x + page.w * 0.5, y: page.y + 4.0, dy, precise: true }, draw_live, live_message)
         live.state.frame.mark_dirty()
     }
+}
+
+// ---------------------------------------------------------------------------
+// The captures and the journal of the game on show
+// ---------------------------------------------------------------------------
+
+/// The first tab of a game's page, where both live.
+priv fn facts_shown(live: Live) -> bool {
+    !fullscreen(live) && live.state.chrome.page == .Library && live.state.chrome.view == .Details && live.state.chrome.tab == 0
+}
+
+/// Reads the journal of the game on show, once. Leaving a game puts away what he had not saved.
+priv fn journal_follow(mut live: Live) {
+    let id = live.state.nav.selected_id ?? 0
+    let shown = facts_shown(live) && live.state.chrome.shows_part("journal")
+    let has = live.drawer.journal_asked ?? 0
+    if has != 0 && has != id {
+        journal_leave(mut live)
+        live.state.chrome.journal = playcaddy.renderer.JournalView {}
+        live.drawer.journal_entries = []
+        live.drawer.journal_recovered_draft = .None
+        live.drawer.journal_asked = .None
+    }
+    if !shown || id == 0 || live.drawer.journal_asked == .Some(id) || live.state.chrome.journal.lost == id { return }
+    live.drawer.journal_asked = .Some(id)
+    let generation = live.drawer.journal_generation + 1
+    // The draft first: once the notes are there he may write, and he has to know about it by then.
+    if live.state.chrome.journal.editor.is_none() { drawer_ask(mut live, .JournalDraftRecover { generation, game_id: id }) }
+    drawer_ask(mut live, .JournalLoad { generation, game_id: id })
+}
+
+priv fn journal_view(mut live: Live) {
+    live.state.chrome.journal.notes = [playcaddy.renderer.JournalNote { id: e.entry_id.clone(), revision: e.revision, date: playcaddy.renderer.short_date(e.updated_at),
+        body: e.body_md.clone(), blocks: playcaddy.renderer.markdown_blocks(e.body_md) } for e in live.drawer.journal_entries]
+}
+
+priv fn journal_read(mut live: Live, game: i64, failed: bool) {
+    if failed {
+        live.state.chrome.journal.lost = game
+        live.drawer.journal_asked = .None
+        return
+    }
+    live.state.chrome.journal.lost = 0
+    live.state.chrome.journal.game = game
+    journal_view(mut live)
+    // The note he is changing may be another one by now.
+    let .Some(e) = live.state.chrome.journal.editor else { return }
+    if e.id.is_empty() || e.busy { return }
+    let same = live.drawer.journal_entries.any({ entry => entry.entry_id == e.id && entry.revision == e.revision })
+    let next = playcaddy.renderer.JournalEditor { conflict: !same, note: if same { e.note.clone() } else { live.state.chrome.words.say("journal.conflict") }, ..e.clone() }
+    live.state.chrome.journal.editor = .Some(next)
+}
+
+/// The answer to a note that was sent, and to that one only. He may have closed the editor, taken his text up again and
+/// written more, or left the game: whatever is newer than what was sent stays, and goes on from the note now stored.
+priv fn journal_answer(mut live: Live, game: i64, ticket: u64, entry: Option<playcaddy.model.JournalEntry>, error: Option<str>) {
+    let .Some(at) = live.drawer.journal_saving.find_index({ s => s.ticket == ticket && s.game == game }) else { return }
+    let sent = live.drawer.journal_saving.remove(at) ?? { return }
+    let page = live.state.chrome.journal.game == game && live.state.nav.selected_id == .Some(game)
+    let waits = std.mem.take(mut live.drawer.journal_waits)
+    let .Some(saved) = entry else {
+        journal_refused(mut live, game, page, waits, error ?? "No se pudo guardar la nota del diario.")
+        return
+    }
+    if page {
+        live.drawer.journal_entries.retain { e => e.entry_id != saved.entry_id }
+        let older = std.mem.replace(mut live.drawer.journal_entries, [saved.clone()])
+        live.drawer.journal_entries.append_move(move older)
+        live.state.chrome.journal.told = live.state.chrome.words.say("journal.saved")
+    }
+    let writing = false
+    if page && live.state.chrome.journal.editor is .Some(e) {
+        if e.busy && waits.is_none() {
+            live.state.chrome.journal.editor = .None
+            live.drawer.journal_edited = false
+        } else if sent.follow {
+            live.drawer.journal_ticket += 1
+            let next = playcaddy.renderer.JournalEditor { id: saved.entry_id.clone(), revision: saved.revision, from: saved.body_md.clone(), conflict: false, note: "", busy: false,
+                version: live.drawer.journal_ticket, ..e.clone() }
+            writing = next.changed()
+            live.state.chrome.journal.editor = .Some(next)
+            // Put aside again, now as a change to that note.
+            live.drawer.journal_edited = writing
+            if writing { live.drawer.journal_pending_draft = journal_draft(live) }
+        } else { writing = true }
+    }
+    if page { journal_read(mut live, game, false) }
+    let offered = live.drawer.journal_recovered_draft
+    if page && offered is .Some(d) && d.game_id == game && d.version <= sent.version {
+        live.drawer.journal_recovered_draft = .None
+        live.state.chrome.journal.draft = false
+    }
+    if !writing { journal_drafts_follow(mut live, sent, saved, page) }
+    if sent.late { journal_forget(mut live, game, sent.version) }
+    if waits is .Some(fresh) && live.state.chrome.journal.editor.is_some() { journal_send(mut live, game, fresh) }
+}
+
+/// The draft of the game a note was stored for, with no editor open: the note takes it with it, or it becomes a change to it.
+priv fn journal_drafts_follow(mut live: Live, sent: JournalSending, saved: playcaddy.model.JournalEntry, page: bool) {
+    let left: Option<playcaddy.model.JournalDraft> = .None
+    for held in [live.drawer.journal_sent.clone(), live.drawer.journal_pending_draft.clone(), if page { live.drawer.journal_recovered_draft.clone() } else { .None }] {
+        if held is .Some(d) && d.game_id == sent.game && !d.body_md.is_empty() && d.version > sent.version && !(left is .Some(l) && l.version > d.version) { left = .Some(d.clone()) }
+    }
+    if live.drawer.journal_pending_draft is .Some(d) && d.game_id == sent.game && d.version <= sent.version { live.drawer.journal_pending_draft = .None }
+    let .Some(newer) = left else { return }
+    if !sent.follow || live.offscreen { return }
+    live.drawer.journal_ticket += 1
+    let next = playcaddy.model.JournalDraft { entry_id: saved.entry_id.clone(), base_revision: saved.revision, version: live.drawer.journal_ticket, ..newer.clone() }
+    if page && live.drawer.journal_recovered_draft.is_some() { live.drawer.journal_recovered_draft = .Some(next.clone()) }
+    drawer_ask(mut live, .JournalDraftSave { generation: live.drawer.journal_generation, draft: next })
+}
+
+/// His text stays, here and put aside, and the notes are read again to know what happened to this one.
+priv fn journal_refused(mut live: Live, game: i64, page: bool, waits: Option<bool>, why: str) {
+    let .Some(e) = live.state.chrome.journal.editor else { return drawer_note(mut live, why, true) }
+    if !page || !e.busy { return drawer_note(mut live, why, true) }
+    let changed = !e.id.is_empty()
+    let next = playcaddy.renderer.JournalEditor { busy: false, note: why.clone(), ..e.clone() }
+    live.state.chrome.journal.editor = .Some(next)
+    // What waited for that note holds what he wrote since: it is tried now.
+    if waits is .Some(fresh) { return journal_send(mut live, game, fresh) }
+    journal_keep(mut live)
+    if changed { drawer_ask(mut live, .JournalLoad { generation: live.drawer.journal_generation + 1, game_id: game }) }
+}
+
+/// The answers about his notes that a closing window still waits for.
+priv fn journal_settled(mut live: Live, update: Update) {
+    match update {
+        .Drawer(.JournalSaved { game_id, ticket, entry, error, .. }) => journal_answer(mut live, game_id, ticket, entry, error),
+        .Drawer(.JournalDraftSaved { game_id, version, ok, error, .. }) => journal_draft_acked(mut live, game_id, version, ok, error),
+        .JournalDraftDrained { game_id, version, ok } => journal_draft_acked(mut live, game_id, version, ok),
+        _ => {},
+    }
+}
+
+/// What he has written and not saved, as it is put aside.
+priv fn journal_draft(live: Live) -> Option<playcaddy.model.JournalDraft> {
+    let .Some(e) = live.state.chrome.journal.editor else { return .None }
+    if !e.changed() || e.text.trim().is_empty() || live.state.chrome.journal.game == 0 { return .None }
+    .Some(playcaddy.model.JournalDraft { game_id: live.state.chrome.journal.game, entry_id: e.id.clone(), body_md: e.text.clone(), base_revision: e.revision, version: e.version })
+}
+
+priv fn journal_keep(mut live: Live) {
+    live.drawer.journal_edited = false
+    if live.offscreen { return }
+    let .Some(draft) = journal_draft(live) else { return }
+    if live.drawer.journal_drafts_keeping > 0 && live.drawer.journal_sent == .Some(draft.clone()) { return }
+    drawer_ask(mut live, .JournalDraftSave { generation: live.drawer.journal_generation, draft })
+}
+
+/// One write a second while he types, and never two on their way.
+priv fn journal_tick(mut live: Live, now: u64) {
+    if !live.drawer.journal_edited || now < live.drawer.journal_keep_at || live.drawer.journal_drafts_keeping > 0 { return }
+    live.drawer.journal_keep_at = now + 1000
+    journal_keep(mut live)
+}
+
+/// Lets go of the draft stored for a game, unless it holds a later change than `version`.
+priv fn journal_forget(mut live: Live, game: i64, version: u64) {
+    if live.drawer.journal_pending_draft is .Some(left) && left.game_id == game && left.version <= version { live.drawer.journal_pending_draft = .None }
+    if live.offscreen { return }
+    live.drawer.journal_drafts_keeping += 1
+    live.pending.push(.Drawer(.JournalDraftSave { generation: live.drawer.journal_generation, draft: playcaddy.model.JournalDraft { game_id: game, version } }))
+}
+
+priv fn journal_leave(mut live: Live) {
+    journal_keep(mut live)
+    live.state.chrome.journal.editor = .None
+    live.drawer.journal_waits = .None
+}
+
+/// Puts the editor away. What it still had is offered again on the same page.
+priv fn journal_close(mut live: Live) {
+    let left = journal_draft(live)
+    journal_leave(mut live)
+    if left.is_none() { return }
+    live.drawer.journal_recovered_draft = left
+    live.state.chrome.journal.draft = true
+    live.state.chrome.journal.told = live.state.chrome.words.say("journal.draft_kept")
+}
+
+priv fn journal_open(mut live: Live, move editor: playcaddy.renderer.JournalEditor) {
+    live.state.chrome.journal.editor = .Some(move editor)
+    live.desktop.toolbar.search_focused = false
+    if live.state.chrome.journal.game > 0 { want_focus(mut live, playcaddy.renderer.journal_area_id(live.state, live.state.chrome.journal.game)) }
+}
+
+priv fn journal_message(mut live: Live, msg: playcaddy.renderer.JournalMsg) {
+    if msg == .Retry {
+        live.state.chrome.journal.lost = 0
+        live.drawer.journal_asked = .None
+        return
+    }
+    let game = live.state.chrome.journal.game
+    if game == 0 || live.state.nav.selected_id != .Some(game) { return }
+    let words = live.state.chrome.words
+    live.state.chrome.journal.told = ""
+    match msg {
+        // What he left half written is the new note.
+        .New => if live.state.chrome.journal.editor.is_some() { return } else if live.state.chrome.journal.draft { journal_message(mut live, .Recover) } else { journal_open(mut live, playcaddy.renderer.JournalEditor {}) },
+        .Edit(id) => {
+            if live.state.chrome.journal.editor.is_some() { return }
+            if live.state.chrome.journal.draft {
+                live.state.chrome.journal.told = words.say("journal.draft")
+                return
+            }
+            let .Some(e) = live.drawer.journal_entries.find({ entry => entry.entry_id == id }) else { return }
+            live.state.chrome.journal.asks = ""
+            journal_open(mut live, playcaddy.renderer.JournalEditor { id: e.entry_id.clone(), revision: e.revision, text: e.body_md.clone(), from: e.body_md.clone() })
+        },
+        .Preview => {
+            let .Some(e) = live.state.chrome.journal.editor else { return }
+            let next = playcaddy.renderer.JournalEditor { preview: !e.preview, ..e.clone() }
+            if e.preview { journal_open(mut live, next) } else { live.state.chrome.journal.editor = .Some(next) }
+        },
+        .Save | .SaveNew => journal_send(mut live, game, msg == .SaveNew),
+        .Close => journal_close(mut live),
+        .AskDelete(id) => live.state.chrome.journal.asks = id.clone(),
+        .Keep => live.state.chrome.journal.asks = "",
+        .Delete(id) => {
+            if live.offscreen || live.state.chrome.journal.asks != id { return }
+            live.state.chrome.journal.asks = ""
+            let .Some(e) = live.drawer.journal_entries.find({ entry => entry.entry_id == id }) else { return }
+            drawer_ask(mut live, .JournalDelete { generation: live.drawer.journal_generation + 1, game_id: game, entry_id: id.clone(), expected_revision: e.revision })
+        },
+        .Recover => {
+            let .Some(left) = live.drawer.journal_recovered_draft.clone() else { return }
+            live.state.chrome.journal.draft = false
+            if left.version == 0 { live.drawer.journal_ticket += 1 }
+            let version = if left.version == 0 { live.drawer.journal_ticket } else { left.version }
+            let stored = live.drawer.journal_entries.find({ entry => entry.entry_id == left.entry_id })
+            let same = left.entry_id.is_empty() || (stored is .Some(e) && e.revision == left.base_revision)
+            journal_open(mut live, playcaddy.renderer.JournalEditor { id: left.entry_id.clone(), revision: left.base_revision, text: left.body_md.clone(), version,
+                from: if stored is .Some(e) { e.body_md.clone() } else { "" }, conflict: !same, note: if same { "" } else { words.say("journal.conflict") } })
+        },
+        .DropDraft => {
+            live.drawer.journal_recovered_draft = .None
+            live.drawer.journal_sent = .None
+            live.state.chrome.journal.draft = false
+            // A note still on its way is another one from here on.
+            for i in 0..live.drawer.journal_saving.len() { if live.drawer.journal_saving[i].game == game { live.drawer.journal_saving[i].follow = false } }
+            live.drawer.journal_ticket += 1
+            journal_forget(mut live, game, live.drawer.journal_ticket)
+        },
+        .All => live.state.chrome.journal.all = !live.state.chrome.journal.all,
+        .Retry => {},
+    }
+}
+
+priv fn journal_send(mut live: Live, game: i64, fresh: bool) {
+    let .Some(e) = live.state.chrome.journal.editor else { return }
+    if e.busy || live.offscreen { return }
+    let next = e.clone()
+    if e.text.trim().is_empty() { next.note = live.state.chrome.words.say("journal.empty_note") }
+    else if !e.changed() && !fresh {
+        live.state.chrome.journal.editor = .None
+        return
+    } else if e.conflict && !fresh { return }
+    else if live.drawer.journal_saving.any({ s => s.game == game && s.follow }) {
+        // The one before this has no answer yet, and this one goes on from it.
+        next.busy = true
+        next.note = ""
+        live.drawer.journal_waits = .Some(fresh)
+    } else {
+        next.busy = true
+        next.note = ""
+        live.drawer.journal_ticket += 1
+        let ticket = live.drawer.journal_ticket
+        if next.version == 0 { next.version = ticket }
+        live.drawer.journal_saving.push(JournalSending { ticket, version: next.version, game })
+        if fresh {
+            next.id = ""
+            next.revision = 0
+            next.conflict = false
+        }
+        drawer_ask(mut live, .JournalSave { generation: live.drawer.journal_generation + 1, entry_id: next.id.clone(), game_id: game, game_sync_key: "",
+            body_md: next.text.clone(), expected_revision: next.revision, ticket, version: next.version })
+    }
+    live.state.chrome.journal.editor = .Some(move next)
+}
+
+priv fn journal_area(mut live: Live, edit: playcaddy.renderer.AreaEdit) {
+    let .Some(e) = live.state.chrome.journal.editor else { return }
+    if e.busy || live.desktop.overlay.is_some() { return }
+    let next = e.clone()
+    if edit is .Copy | .Cut {
+        let chosen = next.area.selected(next.text)
+        if !chosen.is_empty() { live.drawer.copy = .Some(chosen) }
+    }
+    if edit == .Paste { live.drawer.paste = .Some(.Journal) }
+    if !(edit is .Leave | .Roll(_) | .Release) { next.area.field = .Some(.Journal) }
+    let (from, to) = next.area.selection()
+    if edit is .Put(text) && text.len() + next.text.len() - std.num.min(next.text.len(), to - from) > playcaddy.renderer.NOTE_BYTES {
+        next.note = live.state.chrome.words.say("journal.too_long")
+        live.state.chrome.journal.editor = .Some(move next)
+        return
+    }
+    if next.area.edit(next.text, edit) is .Some(text) {
+        next.text = text
+        live.drawer.journal_ticket += 1
+        next.version = live.drawer.journal_ticket
+        if !next.conflict { next.note = "" }
+        live.drawer.journal_edited = true
+    }
+    live.state.chrome.journal.editor = .Some(move next)
+    // The window that closes keeps whatever is newest, not what was last on its way.
+    if live.drawer.journal_edited && !live.offscreen { live.drawer.journal_pending_draft = journal_draft(live) }
+}
+
+/// Escape and Ctrl+S while he writes a note.
+priv fn journal_key(mut live: Live, key: ui.KeyIn, ctrl: bool) -> bool {
+    if live.state.chrome.journal.editor.is_none() || !facts_shown(live) || live.desktop.overlay.is_some() || live.desktop.nav.activity_open { return false }
+    if key == .Escape { journal_close(mut live) }
+    else if ctrl && key is .Char('s') | .Char('S') { journal_message(mut live, .Save) }
+    else { return false }
+    true
+}
+
+/// How long the page of a game stays before its captures are looked for: going down the list looks for none.
+/// Where things are changes only with a new frame, and that comes after the scroll that asked for it. A turn in which
+/// nothing was drawn has the same answer as the one before.
+@derive(Copy, Eq)
+priv struct CapturesAt { game: i64, generation: u64, cells: u64, scroll: f32, frame: u64, w: f32, h: f32 }
+
+priv const CAPTURES_AFTER: u64 = 350_000_000
+
+/// Looks for the captures of the game on show once he stays on it, and lets go of them as soon as he leaves.
+priv fn captures_follow(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>, now: u64) {
+    let id = live.state.nav.selected_id ?? 0
+    let shown = facts_shown(live) && id != 0 && live.state.chrome.shows_part("captures")
+    if (live.drawer.captures_asked is .Some(asked) && (asked != id || !shown)) || (live.state.chrome.captures.lost != 0 && live.state.chrome.captures.lost != id) { captures_drop(mut live) }
+    if !shown { return }
+    let has = live.state.chrome.captures.game == id && !live.state.chrome.captures.cells.is_empty()
+    if !has { live.drawer.captures_seen = false; live.drawer.captures_at = .None }
+    else {
+        let port = scene.vp()
+        let at = CapturesAt { game: id, generation: live.drawer.captures_generation, cells: live.state.chrome.captures.cells.len(),
+            scroll: scene.scroll_of(playcaddy.renderer.dossier_id(id, 0)), frame: live.state.frame.frames_presented, w: port.w, h: port.h }
+        if live.drawer.captures_at != .Some(at) {
+            live.drawer.captures_at = .Some(at)
+            live.drawer.captures_seen = captures_in_view(live, scene, id)
+        }
+    }
+    if live.offscreen || live.drawer.captures_asked.is_some() || live.state.chrome.captures.lost == id { return }
+    if live.art.selection != .Some(id) || now - std.num.min(now, live.art.selected_at) < CAPTURES_AFTER { return }
+    live.drawer.captures_asked = .Some(id)
+    drawer_ask(mut live, .CapturesScan { generation: live.drawer.captures_generation + 1, game_id: id })
+}
+
+priv fn captures_in_view(live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>, id: i64) -> bool {
+    let .Some(at) = scene.rect_of(playcaddy.renderer.captures_id(live.state, id)) else { return false }
+    let .Some(page) = scene.rect_of(playcaddy.renderer.dossier_id(id, 0)) else { return false }
+    at.y < page.y + page.h && at.y + at.h > page.y
+}
+
+priv fn captures_read(mut live: Live, game: i64, failed: bool) {
+    captures_stale(mut live)
+    live.drawer.captures_asked = .Some(game)
+    if failed {
+        live.state.chrome.captures = playcaddy.renderer.CapturesView { lost: game }
+        return
+    }
+    let generation = live.drawer.captures_generation
+    let cells: Vec<playcaddy.renderer.CaptureCell> = []
+    for i in 0..live.drawer.captures.len() {
+        let c = live.drawer.captures[i]
+        let clip = c.kind == .Clip
+        cells.push(playcaddy.renderer.CaptureCell { key: if clip { 0 } else { playcaddy.renderer.capture_key(generation, i) },
+            name: file_name(c.path), date: playcaddy.renderer.short_date(c.captured_at), clip })
+    }
+    live.state.chrome.captures = playcaddy.renderer.CapturesView { game, cells: move cells }
+}
+
+priv fn file_name(path: str) -> str {
+    let plain = path.replace("\\", "/")
+    let .Ok(at) = (try plain.rfind("/")) else { return plain }
+    plain[at + 1..].clone()
+}
+
+/// The thumbnails of the page on show are not wanted any more, whether they are here or on their way.
+priv fn captures_stale(mut live: Live) {
+    let (from, end) = live.state.chrome.captures.window()
+    for i in from..end {
+        let key = live.state.chrome.captures.cells[i].key
+        if key != 0 { live.drawer.stale.push(key) }
+    }
+    live.art.demand = .None
+}
+
+priv fn captures_drop(mut live: Live) {
+    captures_stale(mut live)
+    live.state.chrome.captures = playcaddy.renderer.CapturesView {}
+    live.drawer.captures = []
+    live.drawer.captures_asked = .None
+    live.drawer.captures_at = .None
+    live.drawer.captures_seen = false
+    live.drawer.capture_checked = .None
+    live.drawer.capture_launch = .None
+    // An answer to the last look comes too late from here on.
+    live.drawer.captures_generation += 1
+}
+
+priv fn capture_message(mut live: Live, msg: playcaddy.renderer.CaptureMsg) {
+    match msg {
+        .Retry => {
+            live.state.chrome.captures.lost = 0
+            live.drawer.captures_asked = .None
+        },
+        .Page(older) => {
+            captures_stale(mut live)
+            live.state.chrome.captures.turn(older)
+        },
+        // Checked on the way: the file may have become something else since it was found.
+        .Open(i) => {
+            let game = live.state.chrome.captures.game
+            if live.offscreen || game == 0 || live.state.nav.selected_id != .Some(game) || live.drawer.capture_checked.is_some() { return }
+            let .Some(item) = live.drawer.captures.get_view(i) else { return }
+            live.drawer.capture_checked = .Some(item.path.clone())
+            drawer_ask(mut live, .CaptureOpen { generation: live.drawer.captures_generation, game_id: game, item: item.to_owned() })
+        },
+    }
+}
+
+/// The thumbnails in sight. A video never reaches the decoder.
+priv fn captures_art(live: Live, mut wants: Vec<ArtWant>) {
+    if !live.drawer.captures_seen || live.desktop.overlay.is_some() { return }
+    let (from, end) = live.state.chrome.captures.window()
+    for i in from..end {
+        let key = live.state.chrome.captures.cells[i].key
+        if key != 0 && live.drawer.captures.get_view(i) is .Some(item) { wants.push(ArtWant { key, path: item.path.clone() }) }
+    }
+}
+
+/// Hands a capture that has just been checked to the program he opens such files with.
+priv fn capture_launch(mut live: Live) needs { playcaddy.app.GameHost } {
+    let .Some(path) = std.mem.take(mut live.drawer.capture_launch) else { return }
+    if live.offscreen { return }
+    let opened = try playcaddy.app.GameHost.start_helper(playcaddy.launch.LaunchPlan {
+        game_id: 0, action_origin: "playcaddy", action_name: "Abrir", action_ordinal: 0,
+        target: .UriScheme { scheme: "file", uri: if std.os.windows() { path.replace("/", "\\") } else { path.clone() } }, suppress_focus_steal: false,
+    })
+    if opened.is_err() { drawer_note(mut live, live.state.chrome.words.say("captures.open_failed"), true) }
 }

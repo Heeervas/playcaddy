@@ -1,0 +1,228 @@
+/// The journal of the game on show: his dated notes, read as Markdown and written in place.
+/// Markdown is drawn with the renderer's own blocks. HTML stays as the letters he typed, a picture is only its
+/// name, and a link is only its address: nothing here is fetched or can be pressed.
+namespace playcaddy.renderer
+
+@derive(Eq)
+pub enum JournalMsg {
+    New,
+    Edit(str),
+    Preview,
+    Save,
+    /// Saves what he wrote as another note, when the one he was changing is no longer the same.
+    SaveNew,
+    /// Puts the editor away; what is unsaved stays as a draft.
+    Close,
+    AskDelete(str),
+    Keep,
+    Delete(str),
+    Recover,
+    DropDraft,
+    All,
+    Retry,
+}
+
+/// A note as it is read. `revision` goes back with every change.
+pub struct JournalNote { pub id: str, pub revision: i64, pub date: str, pub body: str, pub blocks: Vec<Prose> = [] }
+
+pub struct JournalEditor {
+    /// Empty for a new note.
+    pub id: str = "",
+    pub revision: i64 = 0,
+    pub text: str = "",
+    /// What it said when he began, to know whether anything would be lost.
+    pub from: str = "",
+    pub area: AreaState = AreaState {},
+    /// Which of his changes the text holds: every one of them gets a higher number.
+    pub version: u64 = 0,
+    pub preview: bool = false,
+    pub busy: bool = false,
+    pub note: str = "",
+    /// The stored note is no longer the one he began with.
+    pub conflict: bool = false,
+}
+
+pub fn JournalEditor.changed(e: JournalEditor) -> bool { e.text != e.from }
+
+pub struct JournalView {
+    /// Whose it is; 0 until it has been read.
+    pub game: i64 = 0,
+    /// The game whose journal could not be read; 0 when none.
+    pub lost: i64 = 0,
+    pub notes: Vec<JournalNote> = [],
+    pub editor: Option<JournalEditor> = .None,
+    pub asks: str = "",
+    /// There is an unsaved note from another time.
+    pub draft: bool = false,
+    pub all: bool = false,
+    pub told: str = "",
+}
+
+/// The most a note holds, in bytes.
+pub const NOTE_BYTES: u64 = 65_536
+priv const NOTE_BLOCKS: u64 = 160
+priv const NOTES_SHOWN: u64 = 3
+
+/// The letters are going into the note.
+pub fn JournalView.typing(j: JournalView) -> bool { if j.editor is .Some(e) { !e.preview && !e.busy && e.area.field == .Some(.Journal) } else { false } }
+
+/// Headings, lists and paragraphs, up to a bounded number of them.
+pub fn markdown_blocks(text: str) -> Vec<Prose> {
+    let blocks: Vec<Prose> = []
+    let body = ""
+    let code = false
+    for raw in note_text(text).split("\n") {
+        if blocks.len() >= NOTE_BLOCKS { break }
+        let line = raw.trim()
+        if line.starts_with("```") {
+            code = !code
+            push_note(mut blocks, .Body, mut body)
+            continue
+        }
+        if code {
+            push_note(mut blocks, .Body, mut body)
+            if !line.is_empty() { blocks.push(Prose { kind: .Body, text: raw.replace("\t", "    ") }) }
+            continue
+        }
+        if line.is_empty() {
+            push_note(mut blocks, .Body, mut body)
+            continue
+        }
+        let marks: u64 = 0
+        while marks < line.len() && line.byte(marks) == '#' { marks += 1 }
+        if marks > 0 && marks <= 6 && marks < line.len() && line.byte(marks) == ' ' {
+            push_note(mut blocks, .Body, mut body)
+            blocks.push(Prose { kind: .Heading, text: plain_marks(line[marks..].trim()) })
+            continue
+        }
+        let item = list_item(line)
+        if !item.is_empty() {
+            push_note(mut blocks, .Body, mut body)
+            blocks.push(Prose { kind: .Bullet, text: plain_marks(item) })
+            continue
+        }
+        if !body.is_empty() { body.push(" ") }
+        body.push(line)
+    }
+    if blocks.len() < NOTE_BLOCKS { push_note(mut blocks, .Body, mut body) }
+    blocks
+}
+
+priv fn note_text(text: str) -> str { text[..text.floor_char_boundary(std.num.min(text.len(), NOTE_BYTES))].clone().replace("\r", "") }
+
+priv fn push_note(mut blocks: Vec<Prose>, kind: ProseKind, mut text: str) {
+    if text.is_empty() { return }
+    blocks.push(Prose { kind, text: plain_marks(text) })
+    text = ""
+}
+
+/// What follows the mark of a list, or nothing when the line is not of one.
+priv fn list_item(line: str) -> str {
+    for mark in ["- ", "* ", "+ "] { if line.starts_with(mark) { return line[mark.len()..].trim() } }
+    ""
+}
+
+/// Without the marks of bold and code. A picture leaves its name and a link its words with the address behind them.
+priv fn plain_marks(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("[", at) ?? text.len()
+        let close = text.find_from("](", open) ?? text.len()
+        let end = text.find_from(")", close) ?? text.len()
+        if open == text.len() || close == text.len() || end == text.len() { break }
+        let picture = open > at && text.byte(open - 1) == '!'
+        out.push(text[at..if picture { open - 1 } else { open }])
+        out.push(text[open + 1..close])
+        if !picture { out.push(" (${text[close + 2..end]})") }
+        at = end + 1
+    }
+    out.push(text[at..])
+    out.replace("**", "").replace("__", "").replace("`", "")
+}
+
+priv fn journal_part(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, game: i64, width: f32, mut first: bool, mut v: ui.View<RendererMsg>) {
+    let j = s.chrome.journal
+    let w = s.chrome.words
+    // Confirmed empty leaves only the way to begin one.
+    if j.game == game && j.notes.is_empty() && j.editor.is_none() && !j.draft && j.told.is_empty() {
+        v.row("journal", ui.Box { h: .Fixed(40.0), align: .Center }) { v => word_button(mut v, t, look, "add", w.say("journal.add"), .Journal(.New), true) }
+        first = false
+        return
+    }
+    section(mut v, look, mut first, "journal", w.say("journal.title")) { v =>
+        if j.lost == game {
+            v.row("lost", ui.Box { gap: 8.0, align: .Center }) { v =>
+                v.text("text", w.say("journal.lost"), look.note)
+                word_button(mut v, t, look, "retry", w.say("desktop.retry"), .Journal(.Retry), true)
+            }
+            return
+        }
+        if j.game != game { return v.text("wait", w.say("journal.loading"), look.note) }
+        if j.draft && j.editor.is_none() {
+            v.row("draft", ui.Box { min_h: 36.0, gap: 8.0, align: .Center }) { v =>
+                v.text("text", w.say("journal.draft"), look.body)
+                word_button(mut v, t, look, "open", w.say("journal.draft_open"), .Journal(.Recover))
+                word_button(mut v, t, look, "drop", w.say("journal.draft_drop"), .Journal(.DropDraft))
+            }
+        }
+        let fresh = if j.editor is .Some(e) { e.id.is_empty() || !j.notes.any({ n => n.id == e.id }) } else { false }
+        if fresh { journal_editor(t, look, w, j, width, mut v) }
+        let count = if j.all { j.notes.len() } else { std.num.min(NOTES_SHOWN, j.notes.len()) }
+        // The notes that are put away cost nothing, but for the one he is writing.
+        let written: Option<u64> = if j.editor is .Some(e) && !fresh { j.notes.find_index({ n => n.id == e.id }) } else { .None }
+        for i in 0..count {
+            let note = j.notes[i]
+            if written == .Some(i) { journal_editor(t, look, w, j, width, mut v) }
+            else { journal_note(t, look, w, note, j.asks == note.id, j.editor.is_none(), width, mut v) }
+        }
+        if written is .Some(at) && at >= count { journal_editor(t, look, w, j, width, mut v) }
+        v.row("tools", ui.Box { min_h: 36.0, gap: 8.0, align: .Center }) { v =>
+            if j.editor.is_none() { word_button(mut v, t, look, "add", w.say("journal.add"), .Journal(.New), true) }
+            if j.notes.len() > NOTES_SHOWN { word_button(mut v, t, look, "all", if j.all { w.say("journal.less") } else { w.fill("journal.more", "count", "${j.notes.len()}") }, .Journal(.All)) }
+            if !j.told.is_empty() { v.text("told", j.told, look.note) }
+        }
+    }
+}
+
+priv fn journal_note(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, note: JournalNote, asks: bool, open: bool, width: f32, mut v: ui.View<RendererMsg>) {
+    v.col("note-${note.id}", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 18.0 } }) { v =>
+        v.row("head", ui.Box { min_h: 28.0, gap: 8.0, align: .Center }) { v =>
+            v.text("date", note.date, look.strong)
+            if asks {
+                v.text("ask", w.say("journal.delete_ask"), look.body)
+                word_button(mut v, t, look, "keep", w.say("journal.keep"), .Journal(.Keep))
+                word_button(mut v, t, look, "go", w.say("journal.delete_go"), .Journal(.Delete(note.id.clone())))
+            } else if open {
+                word_button(mut v, t, look, "edit", w.say("journal.edit"), .Journal(.Edit(note.id.clone())))
+                word_button(mut v, t, look, "delete", w.say("journal.delete"), .Journal(.AskDelete(note.id.clone())))
+            }
+        }
+        v.col("text", ui.Box { gap: 10.0 }) { v => prose_blocks(t, look, note.blocks, std.f32.min(width, t.layout.reading_width), false, mut v) }
+    }
+}
+
+priv fn journal_editor(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, j: JournalView, width: f32, mut v: ui.View<RendererMsg>) {
+    let .Some(e) = j.editor else { return }
+    v.col("editor", ui.Box { gap: 10.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 18.0 } }) { v =>
+        if e.preview { v.col("read", ui.Box { gap: 10.0 }) { v => prose_blocks(t, look, markdown_blocks(e.text), std.f32.min(width, t.layout.reading_width), false, mut v) } }
+        else {
+            v.col("write", ui.Box { gap: 6.0 }) { v =>
+                text_area(mut v, t, look, "text", .Journal, w.say("journal.area"), e.text, e.area, width, 8, false)
+            }
+        }
+        v.text_box("hint", if !e.note.is_empty() { e.note.clone() } else { w.say("journal.hint") }, .Fill, .Hug, if e.note.is_empty() { look.note } else { look.body })
+        v.row("answers", ui.Box { min_h: 36.0, gap: 10.0, align: .Center }) { v =>
+            if e.busy { return v.text("busy", w.say("journal.saving"), look.note) }
+            if e.conflict { ghost_button(mut v, t, look, "save-new", "", w.say("journal.save_new"), Spot {}, .Journal(.SaveNew)) }
+            else { ghost_button(mut v, t, look, "save", "", w.say("journal.save"), Spot { on: e.changed() }, .Journal(.Save)) }
+            word_button(mut v, t, look, "preview", w.say(if e.preview { "journal.write" } else { "journal.preview" }), .Journal(.Preview))
+            word_button(mut v, t, look, "close", w.say("journal.close"), .Journal(.Close))
+        }
+    }
+}
+
+/// The box he writes in, for the keyboard.
+pub fn journal_area_id(s: RendererState, game: i64) -> ui.Id {
+    facts_place(s, game).child("journal").child("editor").child("write").child("text")
+}

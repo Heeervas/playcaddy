@@ -1,5 +1,6 @@
-/// Replaceable Track 3A backend seam for Captures (Screenshots & Clips).
-/// Track 3A replaces the bodies inside this file without touching `ui/app/drawer_work.blood`.
+/// Screenshots and clips of one game, found where Steam, Xbox Game Bar, NVIDIA and AMD leave them. Every folder is named
+/// here, never searched for; links are not followed, and a file that cannot be shown to be of this game is left out.
+/// Paths go to the window that asked and nowhere else: not to sync, diagnostics or plugins.
 namespace playcaddy.app
 
 pub struct CapturesScanReply {
@@ -10,25 +11,254 @@ pub struct CapturesScanReply {
     pub error: Option<str> = .None,
 }
 
-/// Scans screenshots & clips for `game_id` off the UI thread.
-/// Wave 2.5 fail-closed stub; Track 3A replaces with bounded folder scanning & thumbnail generation.
-pub fn scan_game_captures(
-    _app: AppRuntime,
-    _game_id: i64,
-    cancel: bool,
-) -> CapturesScanReply {
-    CapturesScanReply {
-        cancelled: cancel,
-        error: if cancel { .None } else { .Some("La exploración de capturas aún no está disponible.") },
-    }
+@derive(Copy)
+priv struct CaptureLimits {
+    /// Folders below the one of the game.
+    depth: u64 = 1,
+    /// Names looked at, and captures kept, the newest first.
+    visited: u64 = 8_000,
+    kept: u64 = 120,
+    budget_ns: u64 = 1_500_000_000,
 }
 
-/// Opens a validated capture file path in the host viewer.
-/// Wave 2.5 fail-closed stub; Track 3A replaces with verified path containment + host launch.
-pub fn open_game_capture(
-    _app: AppRuntime,
-    _game_id: i64,
-    _path: str,
-) -> Option<str> {
-    .Some("La apertura de capturas aún no está disponible.")
+/// What says that a capture is of this game: its number in Steam, or its whole name when no other game shares it.
+priv struct CaptureScope {
+    game: i64 = 0,
+    /// When looking for them began: reading the library counts too. Zero for now.
+    since: u64 = 0,
+    appid: str = "",
+    title: str = "",
+    steam: Vec<str> = [],
+    videos: Vec<str> = [],
+}
+
+priv struct CaptureWalk {
+    game: i64,
+    limits: CaptureLimits,
+    until: u64,
+    visited: u64 = 0,
+    items: Vec<playcaddy.model.CaptureItem> = [],
+}
+
+priv const CAPTURES_LOST: str = "No se pudieron buscar las capturas."
+priv const CAPTURE_GONE: str = "Esa captura ya no está donde estaba o no es una imagen ni un vídeo."
+
+pub fn scan_game_captures(app: AppRuntime, game_id: i64, cancel: bool) -> CapturesScanReply needs { std.sys.Fs, std.sys.Clock, LinkHost } {
+    if cancel { return CapturesScanReply { cancelled: true } }
+    let .Ok(scope) = (try capture_scope(app, game_id)) else { return CapturesScanReply { error: .Some(CAPTURES_LOST.clone()) } }
+    let walk = find_captures(scope, CaptureLimits {})
+    CapturesScanReply { progress: walk.visited, total: walk.visited, items: walk.items }
+}
+
+/// None when the file may be opened: it is still one of this game's captures, the same plain file that was listed, and its
+/// contents are what its name says. The window hands it to Windows; nothing here starts a program.
+pub fn open_game_capture(app: AppRuntime, game_id: i64, path: str, byte_size: u64, modified_ns: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, LinkHost } {
+    if app.read_only { return .Some("Perfil en solo lectura.") }
+    let .Ok(scope) = (try capture_scope(app, game_id)) else { return .Some(CAPTURES_LOST.clone()) }
+    let known = find_captures(scope, CaptureLimits {}).items.any { c => c.path == path && c.byte_size == byte_size && c.modified_ns == modified_ns }
+    if known && capture_is_media(path, byte_size, modified_ns) { .None } else { .Some(CAPTURE_GONE.clone()) }
+}
+
+priv fn capture_scope(app: AppRuntime, game_id: i64) -> CaptureScope needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let limits = CaptureLimits {}
+    let scope = CaptureScope { game: game_id, since: std.perf.now_ns() }
+    let db = raw_connection(app.root, true)?
+    defer bsqlite.Database.close(move db)
+    let named = db.query_params("SELECT name FROM games WHERE id=?", [.Int(game_id)]) catch { _ => fail AppError.Database }
+    let .Some(first) = named.rows.get_view(0) else { fail AppError.InvalidAction }
+    let title = capture_title(first.vals[0].as_str() ?? "")
+    let sources = db.query_params("SELECT plugin_id,store_game_id FROM game_sources WHERE game_id=?", [.Int(game_id)]) catch { _ => fail AppError.Database }
+    for row in sources.rows {
+        let id = row.vals[1].as_str() ?? ""
+        if playcaddy.components.store_banner_label(row.vals[0].as_str() ?? "") == "Steam" && digits(id, 20) { scope.appid = id }
+    }
+    // Another game of the same name: the name alone does not say which one it was. Not all of them looked at? Then it
+    // is not known to be the only one either.
+    let games = db.query_params("SELECT name FROM games WHERE id<>?", [.Int(game_id)]) catch { _ => fail AppError.Database }
+    let only = true
+    for row in games.rows {
+        if std.perf.now_ns() >= scope.since + limits.budget_ns || capture_title(row.vals[0].as_str() ?? "") == title {
+            only = false
+            break
+        }
+    }
+    if only { scope.title = title }
+    let places = db.query("SELECT DISTINCT install_directory FROM games WHERE install_directory LIKE '%steamapps%' LIMIT 4000") catch { _ => fail AppError.Database }
+    scope.steam = steam_homes(app.root, [(row.vals[0].as_str() ?? "").clone() for row in places.rows])
+    if user_home(app.root) is .Some(home) { scope.videos = [std.path.join(home, "Videos")] }
+    scope
+}
+
+/// The profile lives in `<user>/AppData/Local/PlayCaddy`; anywhere else it says nothing about his folders.
+priv fn user_home(root: str) -> Option<str> {
+    let path = root.replace("\\", "/")
+    let small = path.ascii_lower_str()
+    let .Ok(at) = (try small.find_from("/appdata/local/", 0)) else { return .None }
+    if at == 0 || !on_a_drive(root) { return .None }
+    .Some(path[..at].clone())
+}
+
+/// Steam keeps `userdata` beside its programs: where it installs by default, or above a library that shares its folder.
+priv fn steam_homes(root: str, installs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let path = root.replace("\\", "/")
+    if path.len() > 2 && path.byte(1) == ':' {
+        for folder in ["Program Files (x86)/Steam", "Program Files/Steam"] { out.push("${path[..2]}/$folder") }
+    }
+    for dir in installs {
+        let plain = dir.replace("\\", "/")
+        let .Ok(at) = (try plain.ascii_lower_str().find_from("/steamapps/", 0)) else { continue }
+        let home = plain[..at].clone()
+        if at > 0 && !out.any({ o => o.ascii_lower_str() == home.ascii_lower_str() }) && out.len() < 16 { out.push(home) }
+    }
+    out
+}
+
+priv fn find_captures(scope: CaptureScope, limits: CaptureLimits) -> CaptureWalk needs { std.sys.Fs, LinkHost } {
+    let since = if scope.since == 0 { std.perf.now_ns() } else { scope.since }
+    let walk = CaptureWalk { game: scope.game, limits, until: since + limits.budget_ns }
+    if !scope.appid.is_empty() {
+        for home in scope.steam {
+            let users = std.path.join(home, "userdata")
+            for user in capture_folders(mut walk, users) {
+                if !digits(user, 20) { continue }
+                walk_captures(mut walk, std.path.join(users, "$user/760/remote/${scope.appid}/screenshots"), "", 0)
+            }
+        }
+    }
+    if !scope.title.is_empty() {
+        for videos in scope.videos {
+            // Game Bar keeps those of every game together.
+            walk_captures(mut walk, std.path.join(videos, "Captures"), scope.title, 0)
+            for place in [videos.clone(), std.path.join(videos, "NVIDIA"), std.path.join(videos, "Radeon ReLive")] {
+                for folder in capture_folders(mut walk, place) {
+                    if capture_title(folder) == scope.title && folder != "Captures" { walk_captures(mut walk, std.path.join(place, folder), scope.title, limits.depth) }
+                }
+            }
+        }
+    }
+    walk.items.sort_by { a, b => if a.captured_at == b.captured_at { a.path.cmp(b.path) } else { b.captured_at.cmp(a.captured_at) } }
+    // Those that are only in his cloud are left there: a thumbnail would download them.
+    let kept: Vec<playcaddy.model.CaptureItem> = []
+    for item in std.mem.take(mut walk.items) {
+        if kept.len() >= limits.kept || std.perf.now_ns() >= walk.until { break }
+        if LinkHost.is_here(item.path) { kept.push(item.clone()) }
+    }
+    walk.items = move kept
+    for i in 0..walk.items.len() { walk.items[i].id = "${i + 1}" }
+    walk
+}
+
+priv fn CaptureWalk.spent(w: CaptureWalk) -> bool { w.visited >= w.limits.visited || std.perf.now_ns() >= w.until }
+
+priv fn capture_folders(mut w: CaptureWalk, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if w.spent() || !safe_game_directory(dir) { return out }
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if w.spent() { break }
+        w.visited += 1
+        if entry.kind == .Dir { out.push(entry.name.clone()) }
+    }
+    out
+}
+
+/// `title` is what each file has to say before its date; empty where the folder is of this game only.
+priv fn walk_captures(mut w: CaptureWalk, dir: str, title: str, depth: u64) needs { std.sys.Fs } {
+    if w.spent() || !safe_game_directory(dir) { return }
+    let below: Vec<str> = []
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if w.spent() { return }
+        w.visited += 1
+        if entry.kind == .Dir {
+            if depth > 0 { below.push(std.path.join(dir, entry.name)) }
+            continue
+        }
+        if entry.kind != .File { continue }
+        let .Some(kind) = capture_kind(entry.name) else { continue }
+        if !title.is_empty() && !names_capture(entry.name, title) { continue }
+        let path = std.path.join(dir, entry.name)
+        let .Ok(info) = (try std.sys.Fs.lstat(path)) else { continue }
+        if info.kind != .File || info.len == 0 { continue }
+        w.items.push(playcaddy.model.CaptureItem { id: "", game_id: w.game, path, kind, byte_size: info.len, modified_ns: info.modified.ns,
+            captured_at: std.time.format_rfc3339(std.time.Timestamp { ns: info.modified.ns }), width: 0, height: 0 })
+    }
+    for folder in below { walk_captures(mut w, folder, title, depth - 1) }
+}
+
+priv fn capture_kind(name: str) -> Option<playcaddy.model.CaptureMediaKind> {
+    let small = name.ascii_lower_str()
+    if small.ends_with(".png") || small.ends_with(".jpg") || small.ends_with(".jpeg") { return .Some(.Screenshot) }
+    if small.ends_with(".mp4") || small.ends_with(".mkv") { .Some(.Clip) } else { .None }
+}
+
+/// A name as the capture programs write it: Windows has no `:` or `?`, and none of them keeps a trade mark.
+priv fn capture_title(name: str) -> str {
+    let out = ""
+    let gap = false
+    for c in std.text.lower(name).chars() {
+        if c is '™' | '®' | '©' { continue }
+        if !std.text.is_alphanumeric(c) {
+            gap = !out.is_empty()
+            continue
+        }
+        if gap { out.push(" ") }
+        gap = false
+        out.push_char(c)
+    }
+    out
+}
+
+/// "Nova 12_31_2025 4_05_06 PM.png", "Nova 2025.12.31 - 16.05.06.07.DVR.mp4", "Nova Screenshot 2025.12.31 - 16.05.png".
+priv fn names_capture(file: str, title: str) -> bool {
+    let end = file.len()
+    for i in 0..file.len() { if file.byte(i) == '.' { end = i } }
+    for i in 1..end {
+        if !(file.byte(i - 1) is ' ' | '_' | '-') || file.byte(i) < '0' || file.byte(i) > '9' { continue }
+        if !capture_stamp(file[i..end].clone()) { continue }
+        let said = capture_title(file[..i].clone())
+        return said == title || said == "$title screenshot"
+    }
+    false
+}
+
+/// A whole date and then only figures: "76 2024.01.02" is the end of a name, not the start of a date.
+priv fn capture_stamp(text: str) -> bool {
+    let numbers: Vec<u64> = []
+    for part in capture_title(text).split(" ") {
+        if part is "am" | "pm" | "a" | "p" | "m" | "dvr" { continue }
+        let n: Option<u64> = try std.num.parse_u64(part)
+        let .Some(number) = n else { return false }
+        numbers.push(number)
+    }
+    if numbers.len() < 3 || numbers.len() > 8 { return false }
+    // "2077 1_2_2025" is the end of a name too, before the date.
+    capture_date(numbers, 0) && !capture_date(numbers, 1)
+}
+
+priv fn capture_date(n: Vec<u64>, at: u64) -> bool {
+    if n.len() < at + 3 { return false }
+    let year: fn(u64) -> bool = { y => y >= 2000 && y <= 2099 }
+    let day: fn(u64) -> bool = { d => d >= 1 && d <= 31 }
+    (year(n[at]) && day(n[at + 1]) && day(n[at + 2])) || (day(n[at]) && day(n[at + 1]) && year(n[at + 2]))
+}
+
+/// The first bytes of the file that was listed, read through a handle that refuses links.
+priv fn capture_is_media(path: str, byte_size: u64, modified_ns: i64) -> bool needs { std.sys.Fs } {
+    let .Some(kind) = capture_kind(path) else { return false }
+    let read: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let info = std.sys.Fs.stat_fd(fd)?
+        if info.kind != .File || info.len != byte_size || info.modified.ns != modified_ns { fail std.sys.io(.Invalid, path) }
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, 12, mut head)?
+        head
+    }
+    let .Ok(bytes) = read else { return false }
+    let b = std.bytes.Bytes.into_vec(bytes.clone())
+    if b.len() < 12 { return false }
+    match kind {
+        .Screenshot => (b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') || (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF),
+        .Clip => (b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p') || (b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3),
+    }
 }

@@ -10,6 +10,8 @@ priv enum PostersAsk {
     Exclusions,
     /// The other copies of one game.
     Copies(i64),
+    /// Whether he keeps one game out of Discord.
+    Unshared(i64),
 }
 
 /// What came back. Only the table concerns every game; what could not be read says so instead of never answering.
@@ -19,6 +21,7 @@ priv enum PostersAnswer {
     Forms(Vec<playcaddy.model.GameForm>, Vec<playcaddy.model.TermList>),
     Exclusions(Option<Vec<playcaddy.db.ImportExclusion>>),
     Copies(playcaddy.renderer.CopiesView),
+    Unshared(i64, Option<bool>),
 }
 
 /// The table's own columns for every game, and today's date for "Hace 3 días".
@@ -125,6 +128,7 @@ priv fn posters_sync(mut live: Live, sol: playcaddy.theme_engine.LayoutSolution)
     let sort = live.desktop.facet_sort()
     live.state.chrome.posters.sort_by = TABLE_SORTS.find_index({ pair => pair.1 == sort }).map({ move i => TABLE_SORTS[i].0 })
     live.state.chrome.posters.sort_dir = live.desktop.toolbar.sort_dir
+    columns_sync(mut live)
     if live.desktop.nav.zone == .Details && sol.details == .Hidden { let _ = live.desktop.nav.dispatch(.Focus(.Grid)) }
 }
 
@@ -153,6 +157,7 @@ priv fn posters_unread(ask: PostersAsk, today: str) -> PostersData fails { playc
         .Exclusions => .Exclusions(.None),
         .Forms(_) => .Forms([], []),
         .Copies(id) => .Copies(playcaddy.renderer.CopiesView { game: id }),
+        .Unshared(id) => .Unshared(id, .None),
     }
     PostersData { today: today.clone(), cells: [], answer }
 }
@@ -167,6 +172,7 @@ priv fn posters_work(app: playcaddy.app.AppRuntime, ask: PostersAsk) -> PostersD
         .Sessions(id) => return PostersData { cells: [], answer: .Sessions(id, (try read_sessions(mut db, id, today)).ok()), today },
         .Exclusions => return PostersData { today, cells: [], answer: .Exclusions((try playcaddy.db.list_exclusions(mut db)).ok()) },
         .Copies(id) => return PostersData { today, cells: [], answer: .Copies(playcaddy.renderer.CopiesView { game: id, rows: read_copies(mut db, id) ?? [] }) },
+        .Unshared(id) => return PostersData { today, cells: [], answer: .Unshared(id, (try playcaddy.db.get_game_discord_suppress(mut db, id)).ok()) },
         .Forms(ids) => {
             let forms = [form for id in ids if (try playcaddy.db.load_game_form(mut db, id)).ok() is .Some(form)]
             return PostersData { today, cells: [], answer: .Forms(move forms, playcaddy.db.list_term_names(mut db) ?? []) }
@@ -224,8 +230,13 @@ priv fn table_cells(row: playcaddy.db.GameTableRow, awards: Option<(i64, i64)>) 
 }
 
 priv fn posters_update(mut live: Live, data: PostersData) {
+    if moment_seconds(data.today) is .Some(at) { live.wall = .Some((at, std.perf.now_ns())) }
     match data.answer {
         .Table => {},
+        .Unshared(id, on) => {
+            discord_known(mut live, id, on)
+            return project(mut live)
+        },
         .Sessions(id, read) => {
             sessions_read(mut live, id, read)
             return project(mut live)
@@ -406,6 +417,180 @@ priv fn group_menu_key(mut live: Live, key: ui.KeyIn, back: bool) {
         .Home => live.state.chrome.groups.cursor = 0,
         .End => live.state.chrome.groups.cursor = picks.len() - 1,
         .Enter | .Space => group_message(mut live, .Choose(picks[at].0)),
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The columns of the list
+// ---------------------------------------------------------------------------
+
+/// How he has arranged them, or nothing while the table is the usual one. A column that his list does not name, because it
+/// came from another version, follows the visible fields.
+priv fn own_columns(s: playcaddy.settings.AppSettings) -> Vec<playcaddy.renderer.ColumnSpec> {
+    if s.list_columns == playcaddy.settings.default_list_columns() { return [] }
+    let fields = shown_fields(s.visible_fields, .List)
+    let out: Vec<playcaddy.renderer.ColumnSpec> = []
+    for spec in s.list_columns {
+        let .Some(at) = playcaddy.renderer.COLUMNS.find_index({ c => c.0.id() == spec.id }) else { continue }
+        out.push(playcaddy.renderer.ColumnSpec { column: playcaddy.renderer.COLUMNS[at].0, visible: spec.visible, width: spec.width.to_f32() })
+    }
+    for (column, width) in playcaddy.renderer.COLUMNS {
+        if !out.any({ c => c.column == column }) { out.push(playcaddy.renderer.ColumnSpec { column, visible: playcaddy.renderer.column_field(column, fields), width: width.to_f32() }) }
+    }
+    out
+}
+
+/// The same, with the usual table written out: what he starts from when he first changes something.
+priv fn columns_now(s: playcaddy.settings.AppSettings) -> Vec<playcaddy.renderer.ColumnSpec> {
+    let own = own_columns(s)
+    if !own.is_empty() { return own }
+    let fields = shown_fields(s.visible_fields, .List)
+    [playcaddy.renderer.ColumnSpec { column, visible: playcaddy.renderer.column_field(column, fields), width: width.to_f32() } for (column, width) in playcaddy.renderer.COLUMNS]
+}
+
+/// Puts an arrangement in the settings. The visible fields of the list say the same, so the two never contradict each other.
+priv fn put_columns(mut s: playcaddy.settings.AppSettings, columns: Vec<playcaddy.renderer.ColumnSpec>) {
+    let name = columns.find_index({ c => c.column == .Name }) ?? 0
+    let order: Vec<u64> = [name]
+    for i in 0..columns.len() { if i != name { order.push(i) } }
+    // Ids of another version stay stored, at the end.
+    let foreign = [c.clone() for c in s.list_columns if !playcaddy.renderer.COLUMNS.any({ known => known.0.id() == c.id })]
+    s.list_columns = [playcaddy.settings.ListColumnSpec { id: columns[i].column.id(), visible: columns[i].visible || i == name,
+        width: std.f32.max(playcaddy.renderer.COLUMN_MIN, std.f32.min(playcaddy.renderer.COLUMN_MAX, columns[i].width)).to_u64() } for i in order]
+    s.list_columns.append_move(move foreign)
+    s.visible_fields.list = playcaddy.settings.ViewFields { critic: column_on(columns, .Critic), community: column_on(columns, .Community), mine: column_on(columns, .Mine),
+        time: column_on(columns, .Time) || column_on(columns, .Last), hltb: column_on(columns, .Hltb), awards: column_on(columns, .Awards), store: column_on(columns, .Store), status: column_on(columns, .Completion) }
+}
+
+priv fn column_on(columns: Vec<playcaddy.renderer.ColumnSpec>, column: playcaddy.renderer.Column) -> bool { columns.any({ c => c.column == column && c.visible }) }
+
+/// A visible field of the list was switched: the columns he arranged follow.
+priv fn columns_follow_field(mut s: playcaddy.settings.AppSettings, key: str, on: bool) {
+    let own = own_columns(s)
+    if own.is_empty() { return }
+    for c in mut own {
+        let of = match c.column {
+            .Critic => "field.critic", .Community => "field.community", .Mine => "field.mine", .Time | .Last => "field.time",
+            .Hltb => "field.hltb", .Awards => "field.awards", .Store => "field.store", .Completion => "field.status", _ => "",
+        }
+        if of == key { c.visible = on }
+    }
+    put_columns(mut s, own)
+}
+
+priv fn columns_sync(mut live: Live) {
+    let menu = !fullscreen(live) && live.desktop.overlay == .Some(.ColumnMenu)
+    live.state.chrome.columns.menu = menu
+    if live.pull.is_none() { live.state.chrome.columns.own = own_columns(live.settings.saved()) }
+    live.state.chrome.columns.lines = if menu { columns_now(live.settings.saved()) } else { [] }
+}
+
+priv fn columns_message(mut live: Live, msg: playcaddy.renderer.ColumnsMsg) {
+    let open = live.desktop.overlay == .Some(.ColumnMenu)
+    if msg is .Pull(column, ev) { return column_pull(mut live, column, ev) }
+    if msg == .Menu {
+        if (live.desktop.overlay.is_some() && !open) || live.state.chrome.view != .List { return }
+        live.desktop.overlay = if open { .None } else { .Some(.ColumnMenu) }
+        live.desktop.toolbar.search_focused = false
+        live.state.chrome.columns.cursor = 0
+        return
+    }
+    if !open { return }
+    if msg == .Close {
+        live.desktop.overlay = .None
+        return
+    }
+    let next = live.settings.saved().to_owned()
+    let columns = columns_now(next)
+    match msg {
+        .Line(at) => {
+            if at >= columns.len() { return }
+            live.state.chrome.columns.cursor = at
+            // The name always stays.
+            if columns[at].column == .Name { return }
+            columns[at].visible = !columns[at].visible
+        },
+        .Move { at, down } => {
+            let to = if down { at + 1 } else { at.saturating_sub(1) }
+            if at >= columns.len() || to >= columns.len() || at == to || columns[at].column == .Name || columns[to].column == .Name { return }
+            let moved = columns[at]
+            columns[at] = columns[to]
+            columns[to] = moved
+            live.state.chrome.columns.cursor = to
+        },
+        .Widen { at, more } => {
+            if at >= columns.len() { return }
+            live.state.chrome.columns.cursor = at
+            let step = if more { playcaddy.renderer.COLUMN_STEP } else { -playcaddy.renderer.COLUMN_STEP }
+            columns[at].width = std.f32.max(playcaddy.renderer.COLUMN_MIN, std.f32.min(playcaddy.renderer.COLUMN_MAX, columns[at].width + step))
+        },
+        .Usual => {
+            let base = playcaddy.settings.AppSettings.default()
+            next.list_columns = base.list_columns.clone()
+            next.visible_fields.list = base.visible_fields.list
+            live.state.chrome.columns.cursor = 0
+            return settings_quietly(mut live, move next)
+        },
+        _ => return,
+    }
+    put_columns(mut next, columns)
+    settings_quietly(mut live, move next)
+}
+
+/// He pulls the edge of a heading. Only the drawing follows him; it is kept once, when he lets go.
+priv fn column_pull(mut live: Live, column: playcaddy.renderer.Column, ev: ui.DragEvent) {
+    if live.desktop.overlay.is_some() { return }
+    if ev.kind == .Cancel {
+        live.pull = .None
+        return
+    }
+    if ev.kind == .Start {
+        let shown = playcaddy.renderer.table_columns(live.state.nav.layout.grid_width, live.state.chrome.fields, live.state.chrome.columns.own)
+        let .Some(at) = shown.find_index({ c => c.0 == column }) else { return }
+        // The rest keep the width that is stored: a narrow window draws some of them narrower, and only for now. In the
+        // usual table nothing is stored yet, and the name starts where he sees it.
+        let own = columns_now(live.settings.saved())
+        if own_columns(live.settings.saved()).is_empty() {
+            for c in mut own { if c.column == .Name { c.width = std.f32.min(playcaddy.renderer.COLUMN_MAX, std.f32.max(c.width, shown[0].1)) } }
+        }
+        live.state.chrome.columns.own = move own
+        live.pull = .Some((column, ev.x, shown[at].1))
+        return
+    }
+    let .Some((held, from, width)) = live.pull else { return }
+    if held != column { return }
+    // Let go where it was taken: it has no new width.
+    if ev.kind == .End && std.f32.abs(ev.x - from) < 1.0 {
+        live.pull = .None
+        columns_sync(mut live)
+        return live.state.frame.mark_dirty()
+    }
+    for c in mut live.state.chrome.columns.own {
+        if c.column == column { c.width = std.f32.max(playcaddy.renderer.COLUMN_MIN, std.f32.min(playcaddy.renderer.COLUMN_MAX, width + ev.x - from)) }
+    }
+    live.state.frame.mark_dirty()
+    if ev.kind != .End { return }
+    live.pull = .None
+    let next = live.settings.saved().to_owned()
+    put_columns(mut next, live.state.chrome.columns.own)
+    settings_quietly(mut live, move next)
+}
+
+priv fn column_menu_key(mut live: Live, key: ui.KeyIn, shift: bool) {
+    let count = live.state.chrome.columns.lines.len()
+    let at = std.num.min(live.state.chrome.columns.cursor, count)
+    match key {
+        .Escape => { live.desktop.overlay = .None },
+        .Up | .Down if shift => columns_message(mut live, .Move { at, down: key == .Down }),
+        .Down | .Up | .Tab => {
+            let prev = key == .Up || (key == .Tab && shift)
+            live.state.chrome.columns.cursor = (at + if prev { count } else { 1 }) % (count + 1)
+        },
+        .Home => live.state.chrome.columns.cursor = 0,
+        .End => live.state.chrome.columns.cursor = count,
+        .Left | .Right => columns_message(mut live, .Widen { at, more: key == .Right }),
+        .Enter | .Space => columns_message(mut live, if at == count { .Usual } else { .Line(at) }),
         _ => {},
     }
 }

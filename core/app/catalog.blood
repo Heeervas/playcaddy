@@ -97,6 +97,60 @@ pub fn revert_theme_preview(
     })
 }
 
+/// The desktop theme that is saved as his, whether or not it is on this PC.
+pub fn desktop_theme(app: AppRuntime) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let saved: Option<str> = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        std.json.decode<str>(playcaddy.db.get_setting(mut db, "appearance.desktop_theme_id")? ?? "")?
+    }
+    saved ?? "customnovax"
+}
+
+/// Themes that came from the signed catalog. Their files are the publisher's: nothing here rewrites them.
+pub fn signed_themes(app: AppRuntime) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let (head, tail) = (signed_key(.Theme, ""), ".version")
+    let out: Vec<str> = []
+    for (key, _) in app.settings() ?? [] {
+        if key.starts_with(head) && key.ends_with(tail) { out.push(key[head.len()..key.len() - tail.len()].clone()) }
+    }
+    out
+}
+
+/// What a theme shows, as overrides of its own id. They hold every value in which it differs from PlayCaddy's
+/// theme, so they look the same on a PC that does not have it.
+priv fn theme_layer(theme: playcaddy.theme_engine.ThemeDocument) -> str fails { AppError } {
+    let plain = playcaddy.theme_engine.builtin_theme(.Desktop) catch { _ => fail AppError.Theme }
+    playcaddy.theme_engine.based_overrides(theme.meta.id, playcaddy.theme_engine.theme_difference(plain, theme))
+}
+
+priv fn installed_theme(app: AppRuntime, id: str) -> Option<playcaddy.theme_engine.ThemeDocument> needs { std.sys.Fs } {
+    let read = try registry_file(std.path.join(app.root, "themes/$id/theme.toml"), 65536)
+    let .Ok(raw) = read else { return .None }
+    let .Ok(doc) = (try playcaddy.theme_engine.parse_theme(raw)) else { return .None }
+    if doc.meta.id == id && doc.meta.mode == .Desktop { .Some(doc) } else { .None }
+}
+
+/// Keeps a theme of the signed catalog: the package that was reviewed, on this PC, and its id and overrides in one
+/// checked commit. `own` is his own theme as it was before he tried this one.
+pub fn accept_catalog_theme(app: AppRuntime, expected_generation: u64, entry_id: str, version: str, entry_sha256: str, own: Option<str>)
+    -> Result<playcaddy.model.ThemeCommitGeneration, str> needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only { return .Err("Perfil en solo lectura.") }
+    if read_theme_commit_generation(app) != expected_generation { return .Err(THEME_MOVED.clone()) }
+    let refused = "No se pudo verificar el tema. Vuelve a probarlo."
+    let .Ok(c) = (try catalog_candidate(app, entry_id)) else { return .Err(refused) }
+    let .Some(theme) = c.theme else { return .Err(refused) }
+    if version != c.entry.version || entry_sha256 != c.entry.entry_sha256 { return .Err(refused) }
+    let .Ok(layer) = (try theme_layer(theme)) else { return .Err(refused) }
+    if installed_theme(app, entry_id) != .Some(theme.clone()) || !signed_themes(app).contains(entry_id) {
+        if authorize_catalog_install(app, entry_id, version, entry_sha256, false).error is .Some(why) { return .Err(why) }
+    }
+    commit_theme_overrides(app, ThemeCommitRequest { expected_generation, theme_id: entry_id.clone(), source: .CatalogAccept,
+        active_overrides_toml: .Some(layer), own_overrides_toml: own.clone(), update_desktop_theme_id: true })
+}
+
+priv const THEME_MOVED: str = "El tema cambió mientras se previsualizaba. Vuelve a intentarlo."
+
 /// Single authoritative generation-checked compare-and-commit helper shared by Theme Editor,
 /// Catalog theme accept, and Sync. Atomically validates overrides, persists theme files +
 /// monotonic generation + optional `appearance.desktop_theme_id`, and records a transactional
@@ -112,10 +166,16 @@ pub fn commit_theme_overrides(
         let .Ok(doc) = (try playcaddy.theme_engine.parse_theme(doc_text)) else { return .Err("Tema no válido.") }
         if !package_id(doc_id) || doc.meta.id != doc_id { return .Err("Identificador de tema no válido.") }
     }
-    if req.active_overrides_toml is .Some(active_toml) {
-        if (try playcaddy.theme_engine.parse_overrides(active_toml)).is_err() {
-            return .Err("Los ajustes del tema no son válidos.")
-        }
+    let active = req.active_overrides_toml.clone()
+    // Moving to a theme never leaves the values of the one before under its name.
+    if active.is_none() && req.update_desktop_theme_id && req.source is .CatalogAccept | .Sync {
+        active = if installed_theme(app, tid) is .Some(doc) { (try theme_layer(doc)).ok() } else { .Some(playcaddy.theme_engine.based_overrides(tid, playcaddy.theme_engine.TokenSet.new())) }
+    }
+    // Other PCs take only overrides that name the theme they are for.
+    let shared = ""
+    if active is .Some(text) {
+        let .Ok(doc) = (try playcaddy.theme_engine.parse_overrides(text)) else { return .Err("Los ajustes del tema no son válidos.") }
+        shared = playcaddy.theme_engine.based_overrides(tid, doc.tokens)
     }
     let committed: Result<playcaddy.model.ThemeCommitGeneration, AppError> = try {
         let db = app.database()?
@@ -130,7 +190,10 @@ pub fn commit_theme_overrides(
             errdefer {
                 if made_dir is .Some(p) { let _ = try std.sys.Fs.remove(p) }
             }
-            if req.active_overrides_toml.is_some() || req.own_overrides_toml.is_some() || req.theme_document.is_some() {
+            if req.theme_document is .Some((doc_id, _)) && playcaddy.db.get_setting(mut tx, "${signed_key(.Theme, doc_id)}.version")?.is_some() {
+                fail playcaddy.db.DbError.InvalidArgument { detail: "signed theme package" }
+            }
+            if active.is_some() || req.own_overrides_toml.is_some() || req.theme_document.is_some() {
                 let folder = std.path.join(app.root, "themes")
                 std.sys.Fs.make_dir_all(folder) catch { _ => fail playcaddy.db.DbError.Sql("theme folder io") }
                 if !real_theme_folder(folder) { fail playcaddy.db.DbError.InvalidArgument { detail: "invalid themes folder" } }
@@ -150,7 +213,7 @@ pub fn commit_theme_overrides(
                         _ => fail playcaddy.db.DbError.Sql("write theme doc io")
                     }
                 }
-                if req.active_overrides_toml is .Some(active_text) {
+                if active is .Some(active_text) {
                     std.sys.Fs.write_atomic(std.path.join(app.root, "customnovax.overrides.toml"), std.bytes.of_str(active_text)) catch {
                         _ => fail playcaddy.db.DbError.Sql("write active overrides io")
                     }
@@ -171,7 +234,7 @@ pub fn commit_theme_overrides(
                 playcaddy.db.set_setting(mut tx,"sync.enabled","true")?
             }
             if req.source != .Sync {
-                playcaddy.db.record_theme_override_outbox(mut tx, tid, current, next_gen, req.active_overrides_toml ?? "")?
+                playcaddy.db.record_theme_override_outbox(mut tx, tid, current, next_gen, shared)?
             }
             made_dir = .None
             playcaddy.model.ThemeCommitGeneration {
@@ -187,7 +250,7 @@ pub fn commit_theme_overrides(
     }
     match committed {
         .Ok(commit) => .Ok(commit.clone()),
-        .Err(.Busy) => .Err("El tema cambió mientras se previsualizaba. Vuelve a intentarlo."),
+        .Err(.Busy) => .Err(THEME_MOVED.clone()),
         .Err(_) => .Err("No se pudo guardar el tema. Se pierde al cerrar PlayCaddy."),
     }
 }
@@ -401,6 +464,7 @@ priv struct Candidate {
     diff: playcaddy.model.CapabilityDiff,
     receipt: str,
     plugin: Option<playcaddy.model.PluginManifest> = .None,
+    theme: Option<playcaddy.theme_engine.ThemeDocument> = .None,
 }
 
 priv fn catalog_candidate(app: AppRuntime,id: str) -> Candidate needs { std.sys.Fs } fails { AppError } {
@@ -419,6 +483,7 @@ priv fn catalog_candidate(app: AppRuntime,id: str) -> Candidate needs { std.sys.
     let raw = bytes.view_of()[header.start..header.start+header.size].to_str() ?? fail AppError.Plugin
     let diff = playcaddy.model.CapabilityDiff {}
     let plugin: Option<playcaddy.model.PluginManifest> = .None
+    let theme: Option<playcaddy.theme_engine.ThemeDocument> = .None
     if e.kind == .Plugin {
         let m = playcaddy.plugins.parse_manifest(raw) catch { _ => fail AppError.Plugin }
         if m.id != id || m.version != e.version || m.name != e.name { fail AppError.Plugin }
@@ -434,12 +499,14 @@ priv fn catalog_candidate(app: AppRuntime,id: str) -> Candidate needs { std.sys.
         let doc = playcaddy.theme_engine.parse_theme(raw) catch { _ => fail AppError.Theme }
         if files.len() != 1 || doc.meta.id != id || doc.meta.version != e.version || doc.meta.author != e.publisher || doc.meta.name != e.name ||
             std.enc.hex_32(std.crypto.sha256(raw)) != e.entry_sha256 { fail AppError.Theme }
+        if doc.meta.mode == .Desktop { theme = .Some(doc) }
     }
     let receipt = std.enc.hex_32(std.crypto.sha256("${catalog_message(e)}:${std.json.encode(e.installed_version)}:${std.json.encode(diff)}"))
-    Candidate { entry: e,files,bytes,diff,receipt,plugin }
+    Candidate { entry: e,files,bytes,diff,receipt,plugin,theme }
 }
 
-priv fn catalog_key(e: playcaddy.model.CatalogEntry) -> str { "catalog.${std.json.encode(e.kind)}.${e.id}" }
+priv fn signed_key(kind: playcaddy.model.CatalogItemKind,id: str) -> str { "catalog.${std.json.encode(kind)}.$id" }
+priv fn catalog_key(e: playcaddy.model.CatalogEntry) -> str { signed_key(e.kind,e.id) }
 
 priv fn check_receipt(mut db: playcaddy.db.Database,c: Candidate,save: bool) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     let key = catalog_key(c.entry)
@@ -454,16 +521,24 @@ priv fn check_receipt(mut db: playcaddy.db.Database,c: Candidate,save: bool) nee
     }
 }
 
-pub fn inspect_catalog_diff(app: AppRuntime,entry_id: str) -> (Option<playcaddy.model.CapabilityDiff>,Option<str>) needs { std.sys.Fs,std.sys.Clock } {
-    let inspected: Option<playcaddy.model.CapabilityDiff> = try {
+/// What was read inside a verified package. The theme is the one in it, not the one on this PC.
+pub struct CatalogInspection {
+    pub version: str = "",
+    pub entry_sha256: str = "",
+    pub diff: Option<playcaddy.model.CapabilityDiff> = .None,
+    pub theme: Option<playcaddy.theme_engine.ThemeDocument> = .None,
+    pub error: Option<str> = .None,
+}
+
+pub fn inspect_catalog_diff(app: AppRuntime,entry_id: str) -> CatalogInspection needs { std.sys.Fs,std.sys.Clock } {
+    let inspected: Option<CatalogInspection> = try {
         let c = catalog_candidate(app,entry_id)?
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
         check_receipt(mut db,c,true)?
-        c.diff
+        CatalogInspection { version: c.entry.version.clone(),entry_sha256: c.entry.entry_sha256.clone(),diff: .Some(c.diff.clone()),theme: c.theme.clone() }
     }
-    if inspected.is_none() { return (.None,.Some("No se pudo verificar el paquete o su versión.")) }
-    (inspected,.None)
+    inspected ?? CatalogInspection { error: .Some("No se pudo verificar el paquete o su versión.") }
 }
 
 priv fn extract_candidate(stage: str,c: Candidate) needs { std.sys.Fs } fails { std.sys.IoError,AppError } {

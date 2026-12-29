@@ -20,7 +20,13 @@ pub fn load_game_journal(
     }
 }
 
+priv const JOURNAL_CHANGED: str = "Esta nota ha cambiado mientras la editabas."
+/// The most a note may hold. The editor stops there too.
+priv const JOURNAL_BYTES: u64 = 65_536
+
 /// Creates or updates a journal entry with optimistic revision locking (`expected_revision`).
+/// Without `entry_id` it is a new entry. `version` is the change of his that it holds: once stored, the game's local
+/// recovery draft goes away, unless it holds a later one. Without a version it always goes.
 pub fn save_game_journal_entry(
     app: AppRuntime,
     entry_id: str,
@@ -28,16 +34,32 @@ pub fn save_game_journal_entry(
     game_sync_key: str,
     body_md: str,
     expected_revision: i64,
+    version: u64 = 0,
 ) -> Result<playcaddy.model.JournalEntry, str> needs { std.sys.Fs, std.sys.Clock } {
     if app.read_only { return .Err("Perfil en solo lectura.") }
+    if body_md.trim().is_empty() || body_md.len() > JOURNAL_BYTES { return .Err("La nota está vacía o pasa de 64 KB.") }
+    let conflict = false
     let saved = try {
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
         let gid: Option<i64> = if game_id > 0 { .Some(game_id) } else { .None }
-        playcaddy.db.save_journal_entry(mut db, entry_id, gid, game_sync_key, body_md, expected_revision) catch { _ => fail AppError.Database }
+        let id = if entry_id.trim().is_empty() && expected_revision == 0 { playcaddy.db.new_journal_entry_id(mut db) } else { entry_id.clone() }
+        let entry = playcaddy.db.save_journal_entry(mut db, id, gid, game_sync_key, body_md, expected_revision) catch {
+            playcaddy.db.DbError.Constraint { .. } | playcaddy.db.DbError.NotFound { .. } => {
+                conflict = true
+                fail AppError.Database
+            },
+            _ => fail AppError.Database,
+        }
+        entry
     }
     match saved {
-        .Ok(entry) => .Ok(entry),
+        .Ok(entry) => {
+            // The note is stored either way: a draft that outlives it is offered again, so nothing is lost here.
+            let _ = save_journal_recovery_draft(app, playcaddy.model.JournalDraft { game_id, version })
+            .Ok(entry)
+        },
+        .Err(_) if conflict => .Err(JOURNAL_CHANGED.clone()),
         .Err(_) => .Err("No se pudo guardar la nota del diario."),
     }
 }
@@ -57,7 +79,8 @@ pub fn delete_game_journal_entry(
     if deleted.is_ok() { .None } else { .Some("No se pudo eliminar la nota del diario.") }
 }
 
-/// Persists or clears a local-only journal recovery draft (NEVER enters `sync_outbox`).
+/// Persists or clears a local-only journal recovery draft (NEVER enters `sync_outbox`). Clearing one, which is to
+/// store no text, leaves a draft that holds a later change than `draft.version`.
 pub fn save_journal_recovery_draft(
     app: AppRuntime,
     draft: playcaddy.model.JournalDraft,
@@ -67,7 +90,10 @@ pub fn save_journal_recovery_draft(
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
         if draft.body_md.is_empty() {
-            playcaddy.db.delete_setting(mut db, journal_draft_setting_key(draft.game_id)) catch { _ => fail AppError.Database }
+            let raw = playcaddy.db.get_setting(mut db, journal_draft_setting_key(draft.game_id)) catch { _ => fail AppError.Database }
+            let stored: Option<playcaddy.model.JournalDraft> = if raw is .Some(text) { (try std.json.decode<playcaddy.model.JournalDraft>(text)).ok() } else { .None }
+            let newer = stored is .Some(d) && draft.version != 0 && d.version > draft.version
+            if !newer { playcaddy.db.delete_setting(mut db, journal_draft_setting_key(draft.game_id)) catch { _ => fail AppError.Database } }
         } else {
             playcaddy.db.set_setting(mut db, journal_draft_setting_key(draft.game_id), std.json.encode(draft)) catch { _ => fail AppError.Database }
         }

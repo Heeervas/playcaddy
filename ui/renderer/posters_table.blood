@@ -21,20 +21,83 @@ priv fn column_sort(c: Column) -> Option<TableSort> {
     }
 }
 
-priv fn column_label(c: Column) -> str {
+priv fn column_label(w: Words, c: Column) -> str { w.say("columns.${c.id()}") }
+
+/// What is stored of a column. It never changes, whatever its heading says.
+pub fn Column.id(c: Column) -> str {
     match c {
-        .Name => "Nombre",
-        .Store => "Tienda o consola",
-        .Time => "Tiempo",
-        .Last => "Última vez",
-        .Critic => "Crítica",
-        .Community => "Comunidad",
-        .Mine => "Mi puntuación",
-        .Hltb => "HLTB",
-        .Awards => "Logros",
-        .Genre => "Género",
-        .Completion => "Estado",
+        .Name => "name",
+        .Store => "store",
+        .Time => "playtime",
+        .Last => "last_activity",
+        .Critic => "critic_score",
+        .Community => "community_score",
+        .Mine => "user_score",
+        .Hltb => "hltb",
+        .Awards => "awards",
+        .Completion => "status",
+        .Genre => "genre",
     }
+}
+
+/// Every column in the order of a table he has not arranged, with the width each needs.
+pub const COLUMNS: [(Column, u64); 11] = [(.Name, 280), (.Critic, 84), (.Community, 106), (.Mine, 130), (.Time, 96), (.Hltb, 110),
+    (.Awards, 90), (.Store, 136), (.Completion, 128), (.Last, 124), (.Genre, 176)]
+
+/// Whether the visible fields of the list show this column.
+pub fn column_field(c: Column, fields: ShownFields) -> bool {
+    match c {
+        .Name | .Genre => true,
+        .Store => fields.store,
+        .Time | .Last => fields.time,
+        .Critic => fields.critic,
+        .Community => fields.community,
+        .Mine => fields.mine,
+        .Hltb => fields.hltb,
+        .Awards => fields.awards,
+        .Completion => fields.status,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ColumnSpec { pub column: Column, pub visible: bool = true, pub width: f32 = 120.0 }
+
+/// The menu of the table's heading. A line is a column by its place in `ColumnsView.lines`; the one after the last puts
+/// back the usual table.
+@derive(Copy, Eq)
+pub enum ColumnsMsg { Menu, Close, Line(u64), Move { at: u64, down: bool }, Widen { at: u64, more: bool }, Usual, Pull(Column, ui.DragEvent) }
+
+pub struct ColumnsView {
+    /// How he has arranged them. Empty leaves it to the width of the window, as before he touched anything.
+    pub own: Vec<ColumnSpec> = [],
+    pub menu: bool = false,
+    pub cursor: u64 = 0,
+    /// What the menu lists; filled only while it is open.
+    pub lines: Vec<ColumnSpec> = [],
+}
+
+pub const COLUMN_MIN: f32 = 60.0
+pub const COLUMN_MAX: f32 = 900.0
+pub const COLUMN_STEP: f32 = 10.0
+
+/// His own order and widths. The name stays first; when they do not all fit the last ones wait, and what is stored does
+/// not change.
+priv fn own_columns(inner: f32, own: Vec<ColumnSpec>) -> Vec<(Column, f32)> {
+    let kept: Vec<(Column, f32)> = [(c.column, std.f32.max(COLUMN_MIN, c.width)) for c in own if c.visible && c.column != .Name]
+    let used: f32 = 0.0
+    for (_, w) in kept { used += w }
+    while !kept.is_empty() && used + NAME_MIN > inner {
+        used -= kept[kept.len() - 1].1
+        kept.truncate(kept.len() - 1)
+    }
+    if kept.is_empty() { return [(.Name, inner)] }
+    let asked = if own.find({ c => c.column == .Name }) is .Some(c) { std.f32.max(NAME_MIN, c.width) } else { NAME_GOOD }
+    let name = std.f32.min(asked, inner - used)
+    let out: Vec<(Column, f32)> = [(.Name, name)]
+    out.append_move(move kept)
+    // The last one takes what is left, so the rows have no hole at their end.
+    out[out.len() - 1].1 += inner - name - used
+    out
 }
 
 priv const NAME_MIN: f32 = 208.0
@@ -44,8 +107,10 @@ priv const NAME_MAX: f32 = 480.0
 
 /// Columns in reading order with their widths. The least useful leave first as the table narrows,
 /// and the last one takes what is left, so a wide table has no hole in the middle of its rows.
-pub fn table_columns(width: f32, fields: ShownFields = ShownFields { critic: true, time: true }) -> Vec<(Column, f32)> {
+/// Headings, cells, sorting and the stops of the keyboard all read this one answer.
+pub fn table_columns(width: f32, fields: ShownFields = ShownFields { critic: true, time: true }, own: Vec<ColumnSpec> = []) -> Vec<(Column, f32)> {
     let inner = std.f32.max(NAME_MIN, width - 2.0 * EDGE)
+    if !own.is_empty() { return own_columns(inner, own) }
     let kept: Vec<(Column, f32)> = []
     let used: f32 = 0.0
     // Reserve room for the three ratings together before spending it on a wider title.
@@ -74,7 +139,7 @@ pub fn table_columns(width: f32, fields: ShownFields = ShownFields { critic: tru
 }
 
 priv fn draw_table(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, sol: playcaddy.theme_engine.LayoutSolution, mut v: ui.View<RendererMsg>) {
-    let columns = table_columns(sol.grid_width, s.chrome.fields)
+    let columns = table_columns(sol.grid_width, s.chrome.fields, s.chrome.columns.own)
     let g = s.chrome.groups
     let (first, end) = if g.on { g.window(s.list_offset, sol.grid_height) } else { posters_window(sol, s.games.len(), s.list_offset) }
     let at = if g.on { ui.ListAt { first, end, anchor: first, top: g.lines[first].top - s.list_offset, sticky: group_pin(g, s.list_offset), count: g.lines.len() } }
@@ -106,21 +171,36 @@ priv fn table_head(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, lo
     let active = ink_text(mut v, ink_to_ui_color(p.accent), title)
     let arrow = v.style(ui.Style { color: .Some(ink_to_ui_color(p.accent)), font: type_font(t, 0.7, FACE_ICONS) })
     v.col("head", ui.Box { h: .Fixed(TABLE_HEAD) }) { v =>
+        v.stack("line", ui.Box { h: .Fill }) { v =>
         v.row("labels", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(EDGE, 0.0) }) { v =>
+            v.on_right_click(.Columns(.Menu))
             for (column, width) in columns {
                 let by = column_sort(column)
                 let on = by.is_some() && by == c.sort_by
-                let key = "head-${column_label(column)}"
+                let key = "head-${column.id()}"
                 let focus = by is .Some(f) && stop_focused(s, .Posters(.Sort(f)))
                 let style = v.style(ui.Style { radius: t.radii.control, hover_bg: if by.is_some() { .Some(look.hover) } else { .None }, border: .Some(ink_to_ui_color(p.focus)), border_w: if focus { 2.0 } else { 0.0 } })
                 v.row(key, ui.Box { w: .Fixed(width), h: .Fixed(TABLE_HEAD - 6.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(CELL, 0.0), style }) { v =>
                     if by is .Some(f) { v.on_click(.Posters(.Sort(f))) }
-                    let room = width - 2.0 * CELL - (if on { t.fonts.size + 7.0 } else { 0.0 })
-                    let label = one_line(mut v, column_label(column), if on { title } else { type_font(t, 0.88, ui.FACE_USER) }, room)
+                    v.on_right_click(.Columns(.Menu))
+                    let room = width - 2.0 * CELL - 15.0 - (if on { t.fonts.size + 7.0 } else { 0.0 })
+                    let label = one_line(mut v, column_label(s.chrome.words, column), if on { title } else { type_font(t, 0.88, ui.FACE_USER) }, room)
                     v.text("label", label, if on { active } else { look.note })
                     if on { v.text("arrow", if c.sort_dir == .Asc { "\u{E70E}" } else { "\u{E70D}" }, arrow) }
+                    v.spacer("push", .Fill, .Fixed(1.0))
+                    // The edge of a column is pulled; the menu does the same with the keyboard.
+                    if column != columns[columns.len() - 1].0 {
+                        v.col("edge", ui.Box { w: .Fixed(8.0), h: .Fixed(22.0), align: .Center, style: v.style(ui.Style { radius: 3.0, hover_bg: .Some(look.track) }) }) { v =>
+                            v.on_drag { ev => .Some(.Columns(.Pull(column, ev))) }
+                            v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: look.hair })
+                        }
+                    }
                 }
             }
+        }
+        v.row("menu", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(2.0, 0.0) }) { v =>
+            icon_button(mut v, t, look, "columns", ICON_MORE, s.chrome.words.say("columns.open"), 28.0, Spot { on: s.chrome.columns.menu, focus: stop_focused(s, .Columns(.Menu)), flip: true }, .Columns(.Menu))
+        }
         }
         hair_line(mut v, "rule", look)
     }
@@ -141,7 +221,7 @@ priv fn table_row(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, loo
             v.on_click(.SelectGame(g.id))
             v.on_right_click(.Context(g.id))
             for (column, width) in columns {
-                v.row(column_label(column), ui.Box { w: .Fixed(width), h: .Fill, align: .Center, pad: ui.Insets.xy(CELL, 0.0) }) { v =>
+                v.row(column.id(), ui.Box { w: .Fixed(width), h: .Fill, align: .Center, pad: ui.Insets.xy(CELL, 0.0) }) { v =>
                     if column == .Name { name_cell(s, t, look, g, width - 2.0 * CELL, on, mut v) }
                     else {
                         let strong = column is .Critic | .Community | .Mine | .Time | .Hltb | .Awards
@@ -217,5 +297,54 @@ priv fn table_button(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.Reso
         let mark = if gold { v.style(ui.Style { text_align: .Some(.Center), text_trim: .Cap, color: .Some(ink_to_ui_color(t.palette.favorite)), font: type_font(t, 0.95, FACE_ICONS) }) } else { ink }
         v.text_box("glyph", glyph, .Fill, .Fill, mark)
         v.decorative()
+    }
+}
+
+/// `Columnas…`: which are shown, their order and their width. Everything in it also has a key.
+priv fn draw_columns_menu(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
+    let c = s.chrome
+    let lines = c.columns.lines
+    let w = c.words
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true })
+    let card = v.style(ui.Style { bg: .Some(ink_to_ui_color(t.palette.surface_raised.opaque())), radius: 12.0, shadow_blur: 24.0, shadow_alpha: 0.32, shadow_dy: 6.0 })
+    let width = std.f32.min(400.0, v.width() - 16.0)
+    let top = DRAWER_TOP + BAR + chips_height(c) + TABLE_HEAD - 4.0
+    let end = std.f32.min(v.width() - 8.0, RAIL + c.posters.aside + s.nav.layout.grid_width - 4.0)
+    let high = std.f32.max(26.0, std.f32.min(36.0, (v.height() - top - 84.0) / (lines.len() + 1).to_f32()))
+    let small = type_font(t, 0.88, ui.FACE_USER)
+    v.stack("columns-menu", ui.Box { h: .Fill, style: cover }) { v =>
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_input_masked(ui.InputMask.of(.Down), { move _e => ui.Reply.Send(RendererMsg.Columns(.Close)) })
+        v.col("place", ui.Box { pad: ui.Insets { left: std.f32.max(8.0, end - width), top, bottom: 0.0, right: 0.0 } }) { v =>
+            v.col("lines", ui.Box { w: .Fixed(width), style: card, pad: ui.Insets.all(6.0) }) { v =>
+                v.row("title", ui.Box { h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { v => v.text("text", w.say("columns.title"), look.note) }
+                for i in 0..lines.len() {
+                    let line = lines[i]
+                    let lit = c.columns.cursor == i
+                    let fixed = line.column == .Name
+                    let label = column_label(w, line.column)
+                    v.row("line-${line.column.id()}", ui.Box { h: .Fixed(high), align: .Center, gap: 4.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: v.style(menu_line_style(look, lit)) }) { v =>
+                        v.row("pick", ui.Box { h: .Fill, align: .Center, gap: 10.0 }) { v =>
+                            v.on_click(.Columns(.Line(i)))
+                            v.describe_label(label)
+                            v.row("mark", ui.Box { w: .Fixed(18.0), align: .Center }) { v => if line.visible { v.text("check", if fixed { ICON_LOCK } else { ICON_CHECK }, if fixed { look.icon_muted } else { look.icon_accent }) } }
+                            v.text("label", one_line(mut v, label, type_font(t, 1.0, FACE_STRONG), width - 230.0), if line.visible { look.body } else { look.muted })
+                        }
+                        icon_button(mut v, t, look, "less", "\u{E738}", w.fill("columns.narrower", "name", label), 26.0, Spot { flip: true }, .Columns(.Widen { at: i, more: false }))
+                        v.row("width", ui.Box { w: .Fixed(34.0), justify: .Center }) { v => v.text("text", "${line.width.to_u64()}", v.style(ui.Style { color: .Some(ink_to_ui_color(t.palette.text_muted)), font: small })) }
+                        icon_button(mut v, t, look, "more", "\u{E710}", w.fill("columns.wider", "name", label), 26.0, Spot { flip: true }, .Columns(.Widen { at: i, more: true }))
+                        v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
+                        if fixed { v.spacer("still", .Fixed(56.0), .Fixed(1.0)) }
+                        else {
+                            icon_button(mut v, t, look, "up", "\u{E70E}", w.fill("columns.earlier", "name", label), 26.0, Spot { flip: true }, .Columns(.Move { at: i, down: false }))
+                            icon_button(mut v, t, look, "down", "\u{E70D}", w.fill("columns.later", "name", label), 26.0, Spot { flip: true }, .Columns(.Move { at: i, down: true }))
+                        }
+                    }
+                }
+                hair_line(mut v, "rule", look)
+                menu_choice(mut v, look, "usual", w.say("columns.usual"), false, c.columns.cursor == lines.len(), high, .Columns(.Usual))
+                v.row("keys", ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { v => v.text("text", one_line(mut v, w.say("columns.keys"), small, width - 36.0), look.note) }
+            }
+        }
     }
 }

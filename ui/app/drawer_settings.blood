@@ -2,6 +2,8 @@ namespace playcaddy.gui
 
 priv const OPTIMIZE_MEDIA: str = playcaddy.app.OPTIMIZE_MEDIA
 priv const START_VIEW: str = "general.start_view"
+/// "Última vista": the library opens as he left it.
+priv const START_LAST: u64 = 3
 /// Logo, icon and colours.
 priv const BRAND: str = "appearance.brand_style"
 priv const LINKS: str = "general.game_links"
@@ -39,6 +41,8 @@ priv struct QuietSettings {
     list_note: str = "",
     allowing: bool = false,
     storage: StorageTool = StorageTool {},
+    sync: SyncDesk = SyncDesk {},
+    discord: DiscordDesk = DiscordDesk {},
     scan: ScanTool = ScanTool {},
     /// The rules for metadata he has just changed, until the service says they are kept.
     rules: Option<playcaddy.app.RefreshDefaults> = .None,
@@ -84,7 +88,7 @@ priv fn settings_load(mut live: Live, entries: Vec<(str, str)>) {
             live.quiet.verified = std.json.decode<str>(entry.1) ?? ""
             continue
         }
-        if entry.0 == START_VIEW { live.drawer.start_view = std.num.min(2u64, std.json.decode<u64>(entry.1) ?? 1) }
+        if entry.0 == START_VIEW { live.drawer.start_view = std.num.min(START_LAST, std.json.decode<u64>(entry.1) ?? 1) }
         if entry.0 == LINKS { live.drawer.links = entry.1 == "true" }
         if entry.0 == BACKDROP {
             let id = std.json.decode<i64>(entry.1) ?? 0
@@ -126,15 +130,91 @@ priv fn settings_effects(mut live: Live) {
     // Only when it is this that changed: the order he chose in the table stays.
     let order = (s.default_sort_field, s.default_sort_dir)
     if live.drawer.order != .Some(order) {
+        let first = live.drawer.order.is_none()
         live.drawer.order = .Some(order)
         live.desktop.set_sort(order.0, order.1)
+        if first { last_view_order(mut live) }
     }
     let mode = live.state.editor.current().meta.mode
     set_profile(mut live, mode)
 }
 
 priv fn first_view(live: Live) -> playcaddy.renderer.LibraryView {
-    match live.drawer.start_view { 0 => .Details, 2 => .List, _ => .Grid }
+    match if live.drawer.start_view == START_LAST { live.settings.saved().last_view_state.view } else { live.drawer.start_view } { 0 => .Details, 2 => .List, _ => .Grid }
+}
+
+// ---------------------------------------------------------------------------
+// The last view
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct ViewSpot { view: playcaddy.renderer.LibraryView, game: Option<i64>, by: playcaddy.model.SortField, dir: playcaddy.model.SortDir }
+
+/// Where he was when last looked at, and when that is worth writing. Arrowing through a hundred games writes once.
+priv struct LastView { seen: Option<ViewSpot> = .None, due: u64 = 0 }
+
+priv const LAST_VIEW_MS: u64 = 3000
+/// The names stored for `FIELDS`, in the same order.
+priv const FIELD_NAMES: [str; 7] = ["name", "playtime", "last_activity", "added", "release_date", "critic_score", "hltb_main"]
+
+priv fn last_view_tick(mut live: Live, now: u64) {
+    if live.drawer.start_view != START_LAST || live.offscreen || fullscreen(live) { return }
+    let here = ViewSpot { view: live.state.chrome.view, game: live.state.nav.selected_id, by: live.desktop.toolbar.sort_by, dir: live.desktop.toolbar.sort_dir }
+    if live.last_view.seen != .Some(here) {
+        live.last_view = LastView { seen: .Some(here), due: now + LAST_VIEW_MS }
+        return
+    }
+    if live.last_view.due == 0 || now < live.last_view.due || !live.drawer.sending.is_empty() { return }
+    last_view_keep(mut live)
+}
+
+/// Writes it if it is not what is stored already.
+priv fn last_view_keep(mut live: Live) {
+    live.last_view.due = 0
+    if live.drawer.start_view != START_LAST || live.offscreen || fullscreen(live) { return }
+    let next = live.settings.saved().to_owned()
+    next.last_view_state = playcaddy.settings.LastViewState { view: match live.state.chrome.view { .Details => 0, .Grid => 1, .List => 2 }, selected_game_id: live.state.nav.selected_id,
+        sort_field: FIELD_NAMES[FIELDS.find_index({ f => f == live.desktop.toolbar.sort_by }) ?? 0].clone(), sort_dir: if live.desktop.toolbar.sort_dir == .Desc { "desc" } else { "asc" } }
+    if next.last_view_state != live.settings.saved().last_view_state { settings_quietly(mut live, move next) }
+}
+
+/// Puts back the order he left, once, before the first frame.
+priv fn last_view_order(mut live: Live) {
+    if live.drawer.start_view != START_LAST { return }
+    let last = live.settings.saved().last_view_state.clone()
+    if FIELD_NAMES.find_index({ name => name == last.sort_field }) is .Some(at) {
+        live.desktop.set_sort(FIELDS[at], if last.sort_dir == "desc" { .Desc } else { .Asc })
+    }
+}
+
+/// The game he was on, if it can be seen now. A link names its own game and never asks; the big screen starts with what he
+/// played last.
+priv fn last_view_game(live: Live) -> Option<i64> {
+    if live.drawer.start_view != START_LAST || live.settings.saved().startup_mode == .Fullscreen { return .None }
+    let .Some(id) = live.settings.saved().last_view_state.selected_game_id else { return .None }
+    if live.rows.get_view(id) is .Some(row) && !row.is_hidden && live.desktop.nav.item_ids.contains(id) { .Some(id) } else { .None }
+}
+
+/// The parts of a game's page after one was shown, hidden or moved. A part that another theme or plugin named keeps its place.
+priv fn put_section(mut sections: Vec<playcaddy.settings.DossierSectionSpec>, words: playcaddy.renderer.Words, key: str, on: bool) {
+    let rest = key["section.".len()..].clone()
+    let at_dot = rest.find(".") ?? return
+    let id = rest[at_dot + 1..].clone()
+    let .Some(at) = sections.find_index({ p => p.id == id }) else { return }
+    if rest.starts_with("show.") {
+        sections[at].visible = on
+        return
+    }
+    let down = rest.starts_with("down.")
+    let to = at
+    loop {
+        if (down && to + 1 >= sections.len()) || (!down && to == 0) { return }
+        to = if down { to + 1 } else { to - 1 }
+        if words.has("sections.${sections[to].id}") { break }
+    }
+    let moved = sections[at].clone()
+    sections[at] = sections[to].clone()
+    sections[to] = move moved
 }
 
 priv fn shown_fields(fields: playcaddy.settings.VisibleFields, view: playcaddy.renderer.LibraryView) -> playcaddy.renderer.ShownFields {
@@ -157,7 +237,7 @@ priv fn put_field(mut fields: playcaddy.settings.ViewFields, key: str, on: bool)
     }
 }
 
-priv fn setting_groups(s: playcaddy.settings.AppSettings, start: u64, links: bool, launch: LaunchSettings) -> Vec<playcaddy.renderer.SettingGroup> {
+priv fn setting_groups(s: playcaddy.settings.AppSettings, start: u64, links: bool, launch: LaunchSettings, words: playcaddy.renderer.Words) -> Vec<playcaddy.renderer.SettingGroup> {
     let base = playcaddy.settings.AppSettings.default()
     let percent = (s.font_scale * 100.0 + 0.5).to_u64()
     [
@@ -169,8 +249,9 @@ priv fn setting_groups(s: playcaddy.settings.AppSettings, start: u64, links: boo
             playcaddy.renderer.SettingLine { key: "appearance.high_contrast", name: "Alto contraste", changed: s.high_contrast != base.high_contrast, control: .Switch(s.high_contrast) },
             playcaddy.renderer.SettingLine { key: "appearance.use_acrylic_backdrop", name: "Panel translúcido",
                 changed: s.use_acrylic_backdrop != base.use_acrylic_backdrop, control: .Switch(s.use_acrylic_backdrop) },
+            playcaddy.renderer.SettingLine { key: "catalog.themes", name: words.say("catalog.themes_line"), note: words.say("catalog.themes_note"), control: .Browse(1) },
             playcaddy.renderer.SettingLine { key: "appearance.visible_fields", name: playcaddy.renderer.FIELDS_TITLE.clone(), control: .Fields,
-                changed: s.visible_fields != base.visible_fields },
+                changed: s.visible_fields != base.visible_fields || s.dossier_sections != base.dossier_sections },
         ] },
         playcaddy.renderer.SettingGroup { key: "library", title: "Biblioteca", lines: [
             playcaddy.renderer.SettingLine { key: "library.default_sort_field", name: "Ordenar por", changed: s.default_sort_field != base.default_sort_field,
@@ -187,7 +268,7 @@ priv fn setting_groups(s: playcaddy.settings.AppSettings, start: u64, links: boo
             playcaddy.renderer.SettingLine { key: "general.startup_mode", name: "Empezar en", changed: s.startup_mode != base.startup_mode,
                 control: .Choice { names: ["Escritorio", "Pantalla completa"], current: if s.startup_mode == .Fullscreen { 1 } else { 0 } } },
             playcaddy.renderer.SettingLine { key: START_VIEW, name: "Vista de la biblioteca", changed: start != 1,
-                control: .Choice { names: ["Detalles", "Cuadrícula", "Lista"], current: start } },
+                control: .Choice { names: ["Detalles", "Cuadrícula", "Lista", words.say("settings.last_view")], current: start } },
         ] },
         playcaddy.renderer.SettingGroup { key: "launch", title: "Lanzamiento", lines: [
             playcaddy.renderer.SettingLine { key: playcaddy.app.SKIP_LAUNCHERS, name: "Saltarse launchers siempre que sea posible",
@@ -251,6 +332,8 @@ priv fn quiet_groups(live: Live, s: playcaddy.settings.AppSettings) -> Vec<playc
             playcaddy.renderer.SettingLine { key: "backup.include_media_list", name: w.say("settings.backup_media"), note: w.say("settings.backup_media_note"), deep: true,
                 changed: s.backup_include_media_list != base.backup_include_media_list, control: .Switch(s.backup_include_media_list) },
         ] },
+        sync_group(live, s, base),
+        discord_group(live, s, base),
         playcaddy.renderer.SettingGroup { key: "exclusions", title: w.say("settings.excluded"), lines: [
             playcaddy.renderer.SettingLine { key: "exclusions.card", name: w.say("settings.excluded_card"), control: .Exclusions(exclusions_shown(live)) },
         ] },
@@ -266,7 +349,7 @@ priv fn moment_text(iso: str) -> str {
 /// All of them in the order of the page.
 priv fn all_groups(live: Live, s: playcaddy.settings.AppSettings) -> Vec<playcaddy.renderer.SettingGroup> {
     let out: Vec<playcaddy.renderer.SettingGroup> = []
-    for group in move setting_groups(s, live.drawer.start_view, live.drawer.links, live.drawer.launch) {
+    for group in move setting_groups(s, live.drawer.start_view, live.drawer.links, live.drawer.launch, live.state.chrome.words) {
         if group.key == "diagnostics" { for quiet in move quiet_groups(live, s) { out.push(move quiet) } }
         out.push(move group)
     }
@@ -452,6 +535,18 @@ priv fn quiet_put(mut live: Live, key: str, value: f32) -> bool {
         host_ask(mut live, move ask)
         return true
     }
+    if key.starts_with("catalog.") {
+        catalog_put(mut live, key, value.to_u64())
+        return true
+    }
+    if key == "discord.unshare" {
+        discord_unshare(mut live, value > 0.5)
+        return true
+    }
+    if key is "sync.now" | "sync.review" | "sync.keep_here" | "sync.keep_there" | "sync.later" {
+        sync_put(mut live, key, value.to_u64())
+        return true
+    }
     if !(key is "backup.now" | "backup.open" | "backup.pick" | "backup.restore") { return false }
     if !live.quiet.copy_busy.is_empty() || live.offscreen { return true }
     if key == "backup.open" && (live.quiet.copies_open || value < 0.5) {
@@ -605,6 +700,9 @@ priv fn settings_view(mut live: Live) {
                 .Backups(_) => "respaldar ahora restaurar backup",
                 .Rules(card) => "${std.text.join([live.state.chrome.words.say(word) for word in ["metadata.balanced", "metadata.text", "metadata.custom", "metadata.missing", "compare.open"]], " ")} ${card.names()}",
                 .Exclusions(_) => "ver exclusiones excluidos permitir importar",
+                .Sync(_) => "sync conflictos pendientes",
+                .Discord(_) => "vista previa presencia",
+                .Browse(_) => "catálogo explorar firmados",
                 .Fields => std.text.join([label.clone() for (_, label, _) in live.state.chrome.fields.switches()], " "),
                 _ => "",
             }
@@ -653,6 +751,7 @@ priv fn settings_view(mut live: Live) {
     for group in kinds { if !group.lines.is_empty() { plugins.push(group.clone()) } }
     pending.sort_by { a, b => connection_order(a.0).cmp(connection_order(b.0)) }
     live.state.chrome.drawer.settings = playcaddy.renderer.SettingsPage { stores, steam_fields, query, groups, plugins, enabled, pending, loaded: live.drawer.ready, plugins_lost: live.drawer.plugins_lost,
+        catalog: if live.store_desk.open { .Some(catalog_view(live)) } else { .None },
         plain: if live.drawer.together.is_empty() { plain_plugins(live).len() } else { 0 }, together: !live.drawer.together.is_empty() }
 }
 
@@ -838,6 +937,9 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
             copies_close(mut live)
             live.quiet.copy_note = ""
         },
+        .FieldSave("playcaddy", "sync.folder_path") => {
+            next.sync.folder_path = (live.drawer.typed.remove("playcaddy/sync.folder_path") ?? next.sync.folder_path.clone()).replace("\"", "").trim().clone()
+        },
         .FieldText("steam-library", "api_key", _) => return,
         .FieldText(plugin, key, text) => {
             live.drawer.typed.insert("$plugin/$key", text.clone())
@@ -903,10 +1005,10 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
     if (try live.settings.update_draft(move next)).is_err() { return }
     settings_save(mut live, before)
     // Field visibility is projected on every draw request. Don't reload fonts or relayout the theme.
-    if msg is .Put(key, _) && key.starts_with("field.") { return }
+    if msg is .Put(key, _) && (key.starts_with("field.") || key.starts_with("section.")) { return }
     if msg is .PutBack("appearance.visible_fields") { return }
     // None of these is on screen anywhere else.
-    if msg is .Put(key, _) && (key.starts_with("launch.") || key.starts_with("backup.")) { return }
+    if msg is .Put(key, _) && (key.starts_with("launch.") || key.starts_with("backup.") || key.starts_with("sync.") || key.starts_with("discord.")) { return }
     settings_effects(mut live)
 }
 
@@ -1060,7 +1162,23 @@ priv fn setting_put(mut live: Live, mut s: playcaddy.settings.AppSettings, key: 
         match live.state.chrome.view {
             .Details => put_field(mut s.visible_fields.details, key, on),
             .Grid => put_field(mut s.visible_fields.grid, key, on),
-            .List => put_field(mut s.visible_fields.list, key, on),
+            .List => {
+                put_field(mut s.visible_fields.list, key, on)
+                columns_follow_field(mut s, key, on)
+            },
+        }
+        return false
+    }
+    if key.starts_with("section.") {
+        let words = live.state.chrome.words.clone()
+        put_section(mut s.dossier_sections, words, key, on)
+        // The keyboard goes with the part it moved, or to its other button at either end.
+        if !live.drawer.pointed && !key.starts_with("section.show.") {
+            let down = key.starts_with("section.down.")
+            let id = key[(if down { "section.down." } else { "section.up." }).len()..].clone()
+            let known = [p.id.clone() for p in s.dossier_sections if words.has("sections.${p.id}")]
+            let at = known.find_index({ k => k == id }) ?? 0
+            want_focus(mut live, playcaddy.renderer.section_move_id(id, if at == 0 { true } else if at + 1 == known.len() { false } else { down }))
         }
         return false
     }
@@ -1082,6 +1200,14 @@ priv fn setting_put(mut live: Live, mut s: playcaddy.settings.AppSettings, key: 
         "backup.schedule" => { s.backup_schedule = match value.to_u64() { 1 => .Daily, 2 => .Weekly, 3 => .OnClose, _ => .Off } },
         "backup.keep_count" => { s.backup_keep_count = std.num.clamp(value.to_u64(), 1, 50) },
         "backup.include_media_list" => { s.backup_include_media_list = on },
+        "sync.enabled" => { s.sync.enabled = on },
+        "sync.auto_sync_interval_s" => { s.sync.auto_sync_interval_s = SYNC_EVERY[std.num.min(SYNC_EVERY.len() - 1, value.to_u64())] },
+        "sync.include_theme_overrides" => { s.sync.include_theme_overrides = on },
+        "discord.enabled" => { s.discord.enabled = on },
+        "discord.show_game_title" => { s.discord.show_game_title = on },
+        "discord.show_elapsed_time" => { s.discord.show_elapsed_time = on },
+        "discord.show_store_badge" => { s.discord.show_store_badge = on },
+        "discord.suppress_hidden_games" => { s.discord.suppress_hidden_games = on },
         "appearance.font_scale" => { s.font_scale = std.f64.round(value.to_f64()) / 100.0 },
         "appearance.brand_style" => {
             let i = value.to_u64()
@@ -1098,7 +1224,9 @@ priv fn setting_put(mut live: Live, mut s: playcaddy.settings.AppSettings, key: 
         "general.startup_mode" => { s.startup_mode = if on { .Fullscreen } else { .Desktop } },
         "general.start_view" => {
             let old = live.drawer.start_view
-            live.drawer.start_view = std.num.min(2u64, value.to_u64())
+            live.drawer.start_view = std.num.min(START_LAST, value.to_u64())
+            // From now on where he leaves the library is worth keeping.
+            live.last_view.seen = .None
             settings_send(mut live, [(START_VIEW.clone(), "${live.drawer.start_view}")], [(START_VIEW.clone(), "$old")])
             return true
         },
@@ -1131,13 +1259,30 @@ priv fn setting_back(mut live: Live, mut s: playcaddy.settings.AppSettings, base
             let _ = live.drawer.typed.remove("playcaddy/backup.dir")
             copies_close(mut live)
         },
-        "backup.card" | "exclusions.card" | "metadata.card" => return true,
+        // Off is how both begin; giving a setting back never turns one of them on.
+        "sync.enabled" => { s.sync.enabled = base.sync.enabled },
+        "sync.folder_path" => {
+            s.sync.folder_path = base.sync.folder_path.clone()
+            let _ = live.drawer.typed.remove("playcaddy/sync.folder_path")
+        },
+        "sync.auto_sync_interval_s" => { s.sync.auto_sync_interval_s = base.sync.auto_sync_interval_s },
+        "sync.include_theme_overrides" => { s.sync.include_theme_overrides = base.sync.include_theme_overrides },
+        "discord.enabled" => { s.discord.enabled = base.discord.enabled },
+        "discord.show_game_title" => { s.discord.show_game_title = base.discord.show_game_title },
+        "discord.show_elapsed_time" => { s.discord.show_elapsed_time = base.discord.show_elapsed_time },
+        "discord.show_store_badge" => { s.discord.show_store_badge = base.discord.show_store_badge },
+        "discord.suppress_hidden_games" => { s.discord.suppress_hidden_games = base.discord.suppress_hidden_games },
+        "backup.card" | "exclusions.card" | "metadata.card" | "sync.card" | "discord.card" | "catalog.themes" => return true,
         "appearance.font_scale" => { s.font_scale = base.font_scale },
         "appearance.brand_style" => { s.brand_style = base.brand_style },
         "appearance.reduced_motion" => { s.reduced_motion = base.reduced_motion },
         "appearance.high_contrast" => { s.high_contrast = base.high_contrast },
         "appearance.use_acrylic_backdrop" => { s.use_acrylic_backdrop = base.use_acrylic_backdrop },
-        "appearance.visible_fields" => { s.visible_fields = base.visible_fields },
+        "appearance.visible_fields" => {
+            s.visible_fields = base.visible_fields
+            s.list_columns = base.list_columns.clone()
+            s.dossier_sections = base.dossier_sections.clone()
+        },
         "library.default_sort_field" => { s.default_sort_field = base.default_sort_field },
         "library.default_sort_dir" => { s.default_sort_dir = base.default_sort_dir },
         "library.hide_secondary_duplicates" => { s.hide_secondary_duplicates = base.hide_secondary_duplicates },
@@ -1175,12 +1320,7 @@ priv fn settings_answer(mut live: Live, ok: bool) {
         }
         for entry in entries { live.drawer.kept.insert(entry.0.clone(), entry.1.clone()) }
     } else {
-        let shown = live.settings.saved().to_settings_entries()
-        shown.push((playcaddy.app.SKIP_LAUNCHERS.clone(), "${live.drawer.launch.skip}"))
-        shown.push((playcaddy.app.AUTO_CLOSE.clone(), "${live.drawer.launch.close}"))
-        shown.push((START_VIEW.clone(), "${live.drawer.start_view}"))
-        shown.push((BACKDROP.clone(), "${live.hub.backdrop ?? 0}"))
-        shown.push((LINKS.clone(), "${live.drawer.links}"))
+        let shown = settings_shown(live)
         for entry in entries {
             if live.drawer.sending.find_index({ s => s.entries.find_index({ e => e.0 == entry.0 }).is_some() }).is_some() { continue }
             for line in mut shown { if line.0 == entry.0 { line.1 = live.drawer.kept.lookup(entry.0) ?? line.1.clone() } }
@@ -1201,4 +1341,495 @@ priv fn settings_stop_asking(mut live: Live) -> bool {
         }
     }
     stopped
+}
+
+// ---------------------------------------------------------------------------
+// Sync between his PCs
+// ---------------------------------------------------------------------------
+
+priv const SYNC_EVERY: [u64; 4] = [60, 300, 900, 3600]
+/// The row of a failed sync in `Actividad`, beside the numbers of the real jobs.
+priv const SYNC_JOB: i64 = -24
+
+/// What the window knows of syncing besides what the service last said of it.
+priv struct SyncDesk {
+    /// Answers to anything older are of a configuration or a try that no longer counts.
+    generation: u64 = 0,
+    busy: bool = false,
+    failed: bool = false,
+    told: str = "",
+    /// The configuration the service was last given, and when it is time for another pass, in milliseconds.
+    sent: Option<playcaddy.model.SyncConfig> = .None,
+    due: u64 = 0,
+    open: bool = false,
+    /// The conflicts have been asked for, and have come.
+    asked: bool = false,
+    read: bool = false,
+    settling: Vec<str> = [],
+    /// Those he left for later, until PlayCaddy closes.
+    later: Vec<str> = [],
+}
+
+/// The seconds of the real clock, once the service has said what time it was.
+priv fn wall_now(live: Live) -> Option<i64> {
+    let .Some((seconds, at)) = live.wall else { return .None }
+    .Some(seconds + (std.perf.now_ns().saturating_sub(at) / 1_000_000_000).to_i64())
+}
+
+/// Why something could not be done, or nothing.
+priv fn said(error: Option<str>) -> str { if error is .Some(why) { why.clone() } else { "" } }
+
+priv fn moment_seconds(iso: str) -> Option<i64> { if (try std.time.parse_rfc3339(iso)) is .Ok(moment) { .Some(moment.ns / 1_000_000_000) } else { .None } }
+
+/// "hace 5 min"; the day itself while nobody has said what time it is.
+priv fn since_text(live: Live, iso: str) -> str {
+    let w = live.state.chrome.words
+    if wall_now(live) is .Some(now) && moment_seconds(iso) is .Some(at) {
+        let gap = std.num.max(0, now - at)
+        if gap < 60 { return w.say("sync.just_now") }
+        if gap < 3600 { return w.fill("sync.minutes", "count", "${gap / 60}") }
+        if gap < 86_400 { return w.fill("sync.hours", "count", "${gap / 3600}") }
+        if gap < 172_800 * 15 { return w.fill("sync.days", "count", "${std.num.max(1, gap / 86_400)}") }
+    }
+    playcaddy.renderer.day_text(iso)
+}
+
+priv fn sync_ready(live: Live) -> bool {
+    let c = live.settings.saved().sync
+    c.enabled && !c.folder_path.trim().is_empty()
+}
+
+/// One line that says how it is. What waits here is never told as if it were already somewhere else.
+priv fn sync_line(live: Live) -> str {
+    let w = live.state.chrome.words
+    let c = live.settings.saved().sync
+    let s = live.drawer.sync_status
+    let desk = live.quiet.sync
+    if !c.enabled { return w.say("sync.off") }
+    if c.folder_path.trim().is_empty() { return w.say("sync.no_folder") }
+    if desk.busy || s.health == .Syncing { return w.say("sync.busy") }
+    if desk.failed || s.health == .Error { return w.say(if s.pending_outbox > 0 { "sync.offline_pending" } else { "sync.offline" }) }
+    if s.last_sync_at.is_empty() { w.say("sync.never") } else { w.fill("sync.done", "when", since_text(live, s.last_sync_at)) }
+}
+
+/// Those that are still open, without the ones he left for later.
+priv fn sync_open(live: Live) -> Vec<u64> {
+    [i for i in 0..live.drawer.sync_conflicts.len() if live.drawer.sync_conflicts[i].resolved_at.is_none() && !live.quiet.sync.later.contains(live.drawer.sync_conflicts[i].conflict_id)]
+}
+
+priv fn sync_card_view(live: Live) -> playcaddy.renderer.SyncCard {
+    let w = live.state.chrome.words
+    let s = live.drawer.sync_status
+    let desk = live.quiet.sync
+    let notes: Vec<str> = []
+    if !desk.told.is_empty() { notes.push(desk.told.clone()) } else if s.health == .Error && !s.detail.is_empty() { notes.push(s.detail.clone()) }
+    if s.pending_outbox > 0 { notes.push(if s.pending_outbox == 1 { w.say("sync.waiting_one") } else { w.fill("sync.waiting", "count", playcaddy.renderer.grouped(s.pending_outbox)) }) }
+    if !s.device_id.is_empty() { notes.push(w.fill("sync.device", "name", s.device_id)) }
+    let open = sync_open(live)
+    let lines = [conflict_line(live, i) for i in open]
+    playcaddy.renderer.SyncCard { status: sync_line(live), notes, busy: desk.busy, ready: sync_ready(live), failed: desk.failed || s.health == .Error,
+        conflicts: if desk.read { open.len() } else { s.unresolved_conflicts }, open: desk.open, lines: if desk.read { .Some(move lines) } else { .None } }
+}
+
+/// The kind of thing, and the two versions of only what differs between them.
+priv fn conflict_line(live: Live, at: u64) -> playcaddy.renderer.ConflictLine {
+    let w = live.state.chrome.words
+    let c = live.drawer.sync_conflicts[at]
+    let kind = match std.text.lower(c.entity_kind).replace("_", "") {
+        "gameoverride" => "sync.kind_game", "session" => "sync.kind_session", "playtimeadjustment" => "sync.kind_time", "journalentry" => "sync.kind_note",
+        "collection" => "sync.kind_list", "filterpreset" => "sync.kind_filter", "themeoverride" => "sync.kind_theme", _ => "sync.kind_setting",
+    }
+    let (here, there) = (conflict_side(c.local_json), conflict_side(c.remote_json))
+    let name = conflict_name(here)
+    if name.is_empty() { name = conflict_name(there) }
+    let (ours, theirs) = conflict_sides(w, here, there)
+    playcaddy.renderer.ConflictLine { at, key: c.conflict_id.clone(), what: if name.is_empty() { w.say(kind) } else { "${w.say(kind)} · $name" }, here: ours, there: theirs, busy: live.quiet.sync.settling.contains(c.conflict_id) }
+}
+
+/// One version of what changed: what the sync envelope carries, never the envelope itself.
+priv struct ConflictSide { body: Option<std.json.Value> = .None, deleted: bool = false, setting: str = "" }
+
+priv fn conflict_side(json: str) -> ConflictSide {
+    // Two whole themes that met have no envelope around them.
+    let .Ok(delta) = (try std.json.decode<playcaddy.db.FolderDelta>(json)) else { return ConflictSide { body: (try std.json.decode<std.json.Value>(json)).ok() } }
+    let body = (try std.json.decode<std.json.Value>(delta.payload_json)).ok()
+    ConflictSide { body, deleted: delta.deleted, setting: if delta.entity_kind == "setting_portable" { delta.entity_key.clone() } else { "" } }
+}
+
+priv fn conflict_name(side: ConflictSide) -> str {
+    if !side.setting.is_empty() { return side.setting.clone() }
+    let .Some(doc) = side.body else { return "" }
+    let .Some(name) = doc.get_view("name") else { return "" }
+    clipped(name.as_str() ?? "", 80)
+}
+
+priv fn clipped(text: str, most: u64) -> str {
+    let line = text.replace("\n", " ").trim().clone()
+    if line.len() <= most { line } else { "${line[..line.floor_char_boundary(most)]}…" }
+}
+
+/// What the two PCs use to keep themselves in order says nothing to him.
+priv fn conflict_field(key: str) -> bool {
+    !(key is "schema_version" | "game_sync_key" | "sync_id" | "entry_id" | "revision" | "updated_at" | "created_at" | "deleted_at" | "deleted" | "origin" | "key" | "preset_key" | "kind" | "external_key" | "generation")
+}
+
+priv fn conflict_sides(w: playcaddy.renderer.Words, mine: ConflictSide, theirs: ConflictSide) -> (str, str) {
+    let (here, there): (Vec<str>, Vec<str>) = ([], [])
+    let keys: Vec<str> = []
+    for side in [mine.clone(), theirs.clone()] {
+        if !side.deleted && side.body is .Some(.Object { keys: names, .. }) { for name in names.view_of() { if conflict_field(name) && !keys.contains(name) { keys.push(name.clone()) } } }
+    }
+    for key in keys {
+        let a = conflict_value(w, mine, key)
+        let b = conflict_value(w, theirs, key)
+        // Of a thing that one PC removed, what the other one still has.
+        if a == b || here.len() >= 4 || ((mine.deleted || theirs.deleted) && conflict_empty(mine, key) && conflict_empty(theirs, key)) { continue }
+        here.push(a)
+        there.push(b)
+    }
+    (conflict_told(w, mine, here), conflict_told(w, theirs, there))
+}
+
+priv fn conflict_told(w: playcaddy.renderer.Words, side: ConflictSide, parts: Vec<str>) -> str {
+    if side.deleted { w.say("sync.deleted") } else if side.body.is_none() || parts.is_empty() { w.say("sync.unread") } else { std.text.join(parts, " · ") }
+}
+
+priv fn conflict_raw(side: ConflictSide, key: str) -> str {
+    if side.deleted { return "" }
+    let raw = ""
+    if side.body is .Some(doc) && doc.get_view(key) is .Some(value) {
+        raw = value.as_str() ?? std.json.encode(value)
+        if raw.starts_with("[") && (try std.json.decode<Vec<str>>(raw)).ok() is .Some(names) { raw = std.text.join(names, ", ") }
+    }
+    if raw == "null" || raw == "[]" { "" } else { raw }
+}
+
+priv fn conflict_empty(side: ConflictSide, key: str) -> bool { conflict_raw(side, key).is_empty() }
+
+priv fn conflict_value(w: playcaddy.renderer.Words, side: ConflictSide, key: str) -> str {
+    let raw = conflict_raw(side, key)
+    let shown = match raw {
+        "" => "—",
+        "true" => toggle_text(true),
+        "false" => toggle_text(false),
+        _ => if key is "duration_s" | "delta_s" { playcaddy.renderer.span_text(std.num.parse_i64(raw) ?? 0) } else if key == "overrides_toml" { theme_told(raw) } else { clipped(raw, 160) },
+    }
+    if w.has("sync.f_$key") { "${w.say("sync.f_$key")}: $shown" } else { shown }
+}
+
+/// The changes of a theme, one after another, without the lines that every such file has.
+priv fn theme_told(text: str) -> str {
+    let .Ok(doc) = (try playcaddy.theme_engine.parse_overrides(text)) else { return clipped(text, 160) }
+    let out: Vec<str> = []
+    for spec in playcaddy.theme_engine.token_specs() {
+        if doc.tokens.get(spec.path) is .Some(value) {
+            let said = match value { .Color(ink) => playcaddy.renderer.ink_hex(ink), .Number(n) => "$n", .Flag(on) => toggle_text(on), .Text(t) => t.clone(), .Sections(_) => "" }
+            out.push("${spec.path.replace("tokens.", "")} $said".trim().clone())
+        }
+    }
+    clipped(std.text.join(out, ", "), 160)
+}
+
+priv fn sync_group(live: Live, s: playcaddy.settings.AppSettings, base: playcaddy.settings.AppSettings) -> playcaddy.renderer.SettingGroup {
+    let w = live.state.chrome.words
+    let lines: Vec<playcaddy.renderer.SettingLine> = [playcaddy.renderer.SettingLine { key: "sync.enabled", name: w.say("sync.switch"), note: w.say("sync.excludes"), changed: s.sync.enabled != base.sync.enabled, control: .Switch(s.sync.enabled) }]
+    // Off, there is nothing else to say about it.
+    if s.sync.enabled {
+        let folder = live.drawer.typed.lookup("playcaddy/sync.folder_path") ?? s.sync.folder_path.clone()
+        lines.push(playcaddy.renderer.SettingLine { key: "sync.folder_path", name: w.say("sync.folder"), note: w.say("sync.folder_note"), changed: s.sync.folder_path != base.sync.folder_path,
+            control: .Text { changed: folder.trim() != s.sync.folder_path, value: folder, hint: w.say("sync.folder_hint") } })
+        lines.push(playcaddy.renderer.SettingLine { key: "sync.card", name: w.say("sync.card"), control: .Sync(sync_card_view(live)) })
+        let every = SYNC_EVERY.find_index({ n => n >= s.sync.auto_sync_interval_s }) ?? SYNC_EVERY.len() - 1
+        lines.push(playcaddy.renderer.SettingLine { key: "sync.auto_sync_interval_s", name: w.say("sync.interval"), deep: true, changed: s.sync.auto_sync_interval_s != base.sync.auto_sync_interval_s,
+            control: .Choice { names: ["1 min", "5 min", "15 min", "1 h"], current: every } })
+        lines.push(playcaddy.renderer.SettingLine { key: "sync.include_theme_overrides", name: w.say("sync.themes"), deep: true, changed: s.sync.include_theme_overrides != base.sync.include_theme_overrides, control: .Switch(s.sync.include_theme_overrides) })
+    }
+    playcaddy.renderer.SettingGroup { key: "sync", title: w.say("sync.title"), lines }
+}
+
+/// Follows the saved configuration, and asks for a pass when it is time. The service does the work; nothing is read here.
+priv fn sync_tick(mut live: Live, now: u64) {
+    if live.offscreen || !live.drawer.ready || live.quit { return }
+    let config = live.settings.saved().sync.clone()
+    let every = config.auto_sync_interval_s * 1000
+    if live.quiet.sync.sent != .Some(config.clone()) {
+        // Never turned on: the service has nothing to undo.
+        let quiet = live.quiet.sync.sent.is_none() && !config.enabled
+        live.quiet.sync = SyncDesk { generation: live.quiet.sync.generation + 1, sent: .Some(config.clone()), due: now + every, later: live.quiet.sync.later.clone() }
+        if quiet { return }
+        live.quiet.sync.busy = config.enabled && !config.folder_path.trim().is_empty()
+        drawer_ask(mut live, .SyncConfigure { generation: live.quiet.sync.generation, config })
+        project(mut live)
+        return
+    }
+    if sync_ready(live) && !live.quiet.sync.busy && now >= live.quiet.sync.due {
+        live.quiet.sync.due = now + every
+        sync_now(mut live)
+        project(mut live)
+    }
+}
+
+priv fn sync_now(mut live: Live) {
+    if live.offscreen || !sync_ready(live) || live.quiet.sync.busy { return }
+    live.quiet.sync.generation += 1
+    live.quiet.sync.busy = true
+    drawer_ask(mut live, .SyncNow { generation: live.quiet.sync.generation, cancel: false })
+}
+
+priv fn sync_ask_conflicts(mut live: Live) {
+    if live.offscreen || live.quiet.sync.asked { return }
+    live.quiet.sync.asked = true
+    drawer_ask(mut live, .SyncListConflicts { generation: live.quiet.sync.generation })
+}
+
+priv fn sync_put(mut live: Live, key: str, at: u64) {
+    match key {
+        "sync.now" => return sync_now(mut live),
+        "sync.review" => {
+            live.quiet.sync.open = !live.quiet.sync.open
+            if live.quiet.sync.open && !live.quiet.sync.read { sync_ask_conflicts(mut live) }
+            return
+        },
+        _ => {},
+    }
+    let .Some(conflict) = live.drawer.sync_conflicts.get_cloned(at) else { return }
+    let id = conflict.conflict_id
+    if live.quiet.sync.settling.contains(id) { return }
+    // Leaving it for later changes nothing on either PC.
+    if key == "sync.later" { return live.quiet.sync.later.push(id) }
+    if live.offscreen { return }
+    live.quiet.sync.settling.push(id.clone())
+    drawer_ask(mut live, .SyncResolveConflict { generation: live.quiet.sync.generation, conflict_id: id, resolution: if key == "sync.keep_here" { .KeepLocal } else { .KeepRemote } })
+}
+
+/// `done` is false while a pass only says how far it has got.
+priv fn sync_answered(mut live: Live, generation: u64, status: playcaddy.model.SyncStatus, done: bool, error: Option<str>) {
+    if generation != live.quiet.sync.generation { return }
+    live.drawer.sync_status = status.clone()
+    if !done { return }
+    live.quiet.sync.busy = false
+    live.quiet.sync.failed = error.is_some()
+    live.quiet.sync.told = said(error)
+    // What they are may have changed with it.
+    live.quiet.sync.asked = false
+    live.quiet.sync.read = false
+    if status.unresolved_conflicts > 0 { sync_ask_conflicts(mut live) }
+}
+
+/// Another PC has changed what is stored here. The rows are in already; the rest is read again, each part when it is on show.
+priv fn sync_arrived(mut live: Live, stored: Vec<(str, str)>) {
+    // Whether a game is shared travels too. What was known is read again, and meanwhile the stored switch decides what
+    // is sent, so Discord does not lose the game he is playing for a moment.
+    live.quiet.discord.stale = [id for id in live.quiet.discord.unshared.keys()]
+    live.quiet.discord.asked = []
+    live.quiet.discord.changes += 1
+    live.drawer.journal_asked = .None
+    live.state.chrome.journal.lost = 0
+    live.sessions_asked = .None
+    live.requested = .None
+    if live.drawer.menu.game != 0 { actions_read_again(mut live, live.drawer.menu.game) }
+    let was = live.settings.saved().desktop_theme_id.clone()
+    let shown = settings_shown(live)
+    let moved = false
+    for (key, value) in stored {
+        // What he has changed meanwhile is newer, and on its way.
+        if live.drawer.sending.any({ s => s.entries.any({ e => e.0 == key }) }) { continue }
+        for line in mut shown { if line.0 == key && line.1 != value { line.1 = value.clone(); moved = true } }
+        if live.drawer.kept.contains(key) { live.drawer.kept.insert(key.clone(), value.clone()) }
+    }
+    if moved {
+        // The button that takes back what he has just turned on stays.
+        let together = live.drawer.together.clone()
+        settings_load(mut live, shown)
+        live.drawer.together = together
+        // His own theme waits as he left it while another one is on.
+        if was == BUILT_IN && live.settings.saved().desktop_theme_id != was { live.drawer.own_tokens = theme_before(live) }
+        looks_show(mut live)
+    }
+    read_again(mut live)
+    live.state.frame.mark_dirty()
+}
+
+/// Every setting as it is on screen, those that are kept apart included.
+priv fn settings_shown(live: Live) -> Vec<(str, str)> {
+    let shown = live.settings.saved().to_settings_entries()
+    shown.push((playcaddy.app.SKIP_LAUNCHERS.clone(), "${live.drawer.launch.skip}"))
+    shown.push((playcaddy.app.AUTO_CLOSE.clone(), "${live.drawer.launch.close}"))
+    shown.push((START_VIEW.clone(), "${live.drawer.start_view}"))
+    shown.push((BACKDROP.clone(), "${live.hub.backdrop ?? 0}"))
+    shown.push((LINKS.clone(), "${live.drawer.links}"))
+    shown
+}
+
+priv fn sync_listed(mut live: Live, generation: u64, conflicts: Vec<playcaddy.model.SyncConflict>, error: Option<str>) {
+    if generation != live.quiet.sync.generation { return }
+    live.quiet.sync.asked = false
+    if error is .Some(why) {
+        live.quiet.sync.told = why.clone()
+        live.quiet.sync.open = false
+        return
+    }
+    live.quiet.sync.read = true
+    live.quiet.sync.settling = []
+    live.drawer.sync_conflicts = conflicts.clone()
+}
+
+priv fn sync_settled(mut live: Live, id: str, error: Option<str>) {
+    live.quiet.sync.settling.retain { held => held != id }
+    if error is .Some(why) {
+        live.quiet.sync.told = why.clone()
+        return
+    }
+    live.drawer.sync_conflicts.retain { c => c.conflict_id != id }
+    live.drawer.sync_status.unresolved_conflicts = live.drawer.sync_status.unresolved_conflicts.saturating_sub(1)
+}
+
+/// A pass that failed is told with the other work, where he can try it again.
+priv fn sync_jobs(live: Live) -> Vec<playcaddy.renderer.JobRow> {
+    if !sync_ready(live) || !live.quiet.sync.failed || live.quiet.sync.busy { return [] }
+    [playcaddy.renderer.JobRow { id: SYNC_JOB, title: live.state.chrome.words.say("sync.title"), detail: live.quiet.sync.told.clone(), state: 3, retry: true }]
+}
+
+// ---------------------------------------------------------------------------
+// Discord
+// ---------------------------------------------------------------------------
+
+priv struct DiscordDesk {
+    /// Known from before another PC changed something: used until it has been read again.
+    stale: Vec<i64> = [],
+    generation: u64 = 0,
+    /// What was last sent: the configuration, the game, and how many times a game was shared or not.
+    sent: Option<(playcaddy.model.DiscordConfig, Option<i64>, u64)> = .None,
+    changes: u64 = 0,
+    told: str = "",
+    /// Games whose own switch is known, and those it has been asked of.
+    unshared: Map<i64, bool> = [],
+    asked: Vec<i64> = [],
+    /// The game he is in and when it began.
+    since: Option<(i64, i64)> = .None,
+}
+
+/// What the service would send of a game: the preview shows it and the service gets it, so they cannot differ.
+/// While it is not known whether he shares a game, it is not shared.
+priv fn discord_projection(live: Live, id: i64) -> playcaddy.model.DiscordPresenceState {
+    let c = live.settings.saved().discord
+    if !c.enabled { return playcaddy.model.DiscordPresenceState {} }
+    let row = live.rows.get_view(id)
+    let hidden = if row is .Some(r) { r.is_hidden } else { true }
+    let quiet = hidden || (live.quiet.discord.unshared.lookup(id) ?? true)
+    let since: Option<i64> = if live.quiet.discord.since is .Some((game, at)) && game == id { .Some(at) } else { .None }
+    let (name, store) = if row is .Some(r) { (r.name.clone(), r.primary_source.clone()) } else { ("", "") }
+    let p = playcaddy.app.discord_card(c, id, name, store, quiet, since)
+    if p.state == .Connected { p.state = .Connecting }
+    p
+}
+
+priv fn discord_card_view(live: Live) -> playcaddy.renderer.DiscordCard {
+    let w = live.state.chrome.words
+    let playing = live.state.playing_game_id
+    let subject = if playing.is_some() { playing } else { live.desktop.focused_game() }
+    let status = if !live.quiet.discord.told.is_empty() { live.quiet.discord.told.clone() } else {
+        match live.drawer.discord_state.state { .Connected => w.say("discord.connected"), .NotRunning => w.say("discord.not_open"), .Connecting => w.say("discord.connecting"), .Error => w.say("discord.lost"), .Disabled | .Suppressed => "" }
+    }
+    let lines: Vec<str> = []
+    if subject is .Some(id) {
+        let p = discord_projection(live, id)
+        if p.state == .Suppressed { lines.push(w.say("discord.quiet")) }
+        else {
+            lines.push(p.details.clone())
+            if !p.state_line.is_empty() { lines.push(p.state_line.clone()) }
+            if live.settings.saved().discord.show_elapsed_time { lines.push(w.say("discord.elapsed")) }
+        }
+    } else { lines.push(w.say("discord.nothing")) }
+    playcaddy.renderer.DiscordCard { status, title: w.say(if playing.is_some() { "discord.now" } else { "discord.would" }), lines }
+}
+
+priv fn discord_group(live: Live, s: playcaddy.settings.AppSettings, base: playcaddy.settings.AppSettings) -> playcaddy.renderer.SettingGroup {
+    let w = live.state.chrome.words
+    let (d, b) = (s.discord, base.discord)
+    let lines: Vec<playcaddy.renderer.SettingLine> = [playcaddy.renderer.SettingLine { key: "discord.enabled", name: w.say("discord.switch"), note: w.say("discord.note"), changed: d.enabled != b.enabled, control: .Switch(d.enabled) }]
+    if d.enabled {
+        lines.push(playcaddy.renderer.SettingLine { key: "discord.card", name: w.say("discord.title"), control: .Discord(discord_card_view(live)) })
+        for (key, word, on, usual) in [("discord.show_game_title", "discord.show_title", d.show_game_title, b.show_game_title), ("discord.show_elapsed_time", "discord.show_time", d.show_elapsed_time, b.show_elapsed_time),
+            ("discord.show_store_badge", "discord.show_store", d.show_store_badge, b.show_store_badge), ("discord.suppress_hidden_games", "discord.hide_hidden", d.suppress_hidden_games, b.suppress_hidden_games)] {
+            lines.push(playcaddy.renderer.SettingLine { key: key.clone(), name: w.say(word), deep: true, changed: on != usual, control: .Switch(on) })
+        }
+    }
+    playcaddy.renderer.SettingGroup { key: "integrations", title: "${w.say("discord.integrations")} · ${w.say("discord.title")}", lines }
+}
+
+/// Reads whether a game is shared, once for each, and only while it matters.
+priv fn discord_ask(mut live: Live, id: i64) {
+    let d = live.quiet.discord
+    if live.offscreen || (d.unshared.contains(id) && !d.stale.contains(id)) || d.asked.contains(id) { return }
+    live.quiet.discord.asked.push(id)
+    live.pending.push(.Posters(.Unshared(id)))
+}
+
+priv fn discord_known(mut live: Live, id: i64, on: Option<bool>) {
+    if on is .Some(value) {
+        live.quiet.discord.asked.retain { held => held != id }
+        // What he has changed meanwhile is newer than what was read.
+        if !live.quiet.discord.unshared.contains(id) || live.quiet.discord.stale.contains(id) { live.quiet.discord.unshared.insert(id, value) }
+        live.quiet.discord.stale.retain { held => held != id }
+        live.quiet.discord.changes += 1
+    }
+}
+
+/// The switch on a game's page. Off, Discord leaves no trace on it.
+priv fn discord_follow(mut live: Live) {
+    live.state.chrome.unshared = .None
+    if !live.settings.saved().discord.enabled || fullscreen(live) { return }
+    let page = live.state.chrome.page == .Library && live.state.chrome.view == .Details
+    if !page && live.desktop.overlay != .Some(.Settings) { return }
+    let .Some(id) = live.state.nav.selected_id else { return }
+    if live.quiet.discord.unshared.lookup(id) is .Some(on) { live.state.chrome.unshared = .Some((id, on)) }
+    discord_ask(mut live, id)
+}
+
+priv fn discord_unshare(mut live: Live, on: bool) {
+    let .Some((id, was)) = live.state.chrome.unshared else { return }
+    if was == on || live.offscreen { return }
+    live.quiet.discord.unshared.insert(id, on)
+    live.quiet.discord.stale.retain { held => held != id }
+    live.quiet.discord.changes += 1
+    live.quiet.discord.generation += 1
+    drawer_ask(mut live, .DiscordSetGameSuppress { generation: live.quiet.discord.generation, game_id: id, suppress: on })
+}
+
+/// Tells Discord when the game, the configuration or a game's own switch changes, and at no other time.
+priv fn discord_tick(mut live: Live) {
+    if live.offscreen || !live.drawer.ready || live.quit { return }
+    let config = live.settings.saved().discord
+    let playing = live.state.playing_game_id
+    if playing is .Some(id) {
+        if !(live.quiet.discord.since is .Some((game, _)) && game == id) && wall_now(live) is .Some(at) { live.quiet.discord.since = .Some((id, at)) }
+        if config.enabled { discord_ask(mut live, id) }
+    } else { live.quiet.discord.since = .None }
+    let now = (config, playing, live.quiet.discord.changes)
+    if live.quiet.discord.sent == .Some(now) { return }
+    // Off, a game or its switch is nothing Discord has to hear about.
+    let was_on = live.quiet.discord.sent is .Some((before, _, _)) && before.enabled
+    live.quiet.discord.sent = .Some(now)
+    if !config.enabled && !was_on { return }
+    live.quiet.discord.generation += 1
+    live.quiet.discord.told = ""
+    let presence: Option<playcaddy.model.DiscordPresenceState> = if config.enabled && playing is .Some(id) { .Some(discord_projection(live, id)) } else { .None }
+    drawer_ask(mut live, .DiscordUpdate { generation: live.quiet.discord.generation, config, presence })
+}
+
+priv fn discord_answered(mut live: Live, generation: u64, state: playcaddy.model.DiscordPresenceState, error: Option<str>) {
+    if generation != live.quiet.discord.generation { return }
+    live.drawer.discord_state = state.clone()
+    live.quiet.discord.told = said(error)
+}
+
+/// What could not be kept goes back to what it was, on screen too.
+priv fn discord_unshared(mut live: Live, id: i64, on: bool, error: Option<str>) {
+    if error is .Some(why) {
+        live.quiet.discord.unshared.insert(id, !on)
+        live.quiet.discord.changes += 1
+        return drawer_note(mut live, why, true)
+    }
+    if live.drawer.discord_state.game_id == .Some(id) { live.drawer.discord_state.discord_suppress = on }
 }

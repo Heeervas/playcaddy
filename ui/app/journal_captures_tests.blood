@@ -1,0 +1,261 @@
+namespace playcaddy.gui
+
+priv fn page_live() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = sample_live()?
+    live.state.last_viewport = playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 }
+    choose_view(mut live, .Details)
+    live.state.metadata = playcaddy.renderer.Details { game_id: 3 }
+    project(mut live)
+    live
+}
+
+/// How much has been asked for besides what a game's page reads of its own when it opens: its notes and its captures.
+priv fn asked_beyond_page(live: Live) -> u64 {
+    live.pending.count({ w => !(w is .Drawer(.JournalLoad { .. }) | .Drawer(.JournalDraftRecover { .. }) | .Drawer(.CapturesScan { .. })) })
+}
+
+priv fn journal_ready(mut live: Live, move entries: Vec<playcaddy.model.JournalEntry>) {
+    let generation = live.drawer.journal_generation
+    drawer_update(mut live, .JournalDraftRecovered { generation, game_id: 3, draft: .None, error: .None })
+    drawer_update(mut live, .JournalLoaded { generation, game_id: 3, entries, error: .None })
+}
+
+priv fn journal_entry(id: str, body: str, revision: i64 = 1) -> playcaddy.model.JournalEntry {
+    playcaddy.model.JournalEntry { entry_id: id.clone(), game_id: .Some(3), body_md: body.clone(), revision, updated_at: "2026-12-29T10:00:00Z" }
+}
+
+/// The library's answer to the note sent first.
+priv fn journal_reply(mut live: Live, entry: Option<playcaddy.model.JournalEntry>, error: Option<str> = .None) {
+    let ticket = if live.drawer.journal_saving.get_view(0) is .Some(s) { s.ticket } else { 0 }
+    drawer_update(mut live, .JournalSaved { generation: live.drawer.journal_generation, game_id: 3, ticket, entry: entry.clone(), error: error.clone() })
+}
+
+test "journal is read once for the game on show and a new note goes first" {
+    let live = page_live()?
+    let asks = live.pending.count({ w => w is .Drawer(.JournalLoad { game_id: 3, .. }) })
+    assert asks == 1 && live.state.chrome.journal.game == 0
+    project(mut live)
+    assert live.pending.count({ w => w is .Drawer(.JournalLoad { .. }) }) == 1
+    journal_ready(mut live, [journal_entry("a", "# Uno")])
+    assert live.state.chrome.journal.game == 3 && live.state.chrome.journal.notes[0].blocks[0].kind == .Heading
+    live.pending.clear()
+    dispatch_click(mut live, .Journal(.New), 1)
+    assert live.state.chrome.journal.editor.is_some() && live.drawer.focus.is_some()
+    drawer_message(mut live, .Area(.Journal, .Put("Dos")), 2)
+    assert live.state.chrome.journal.typing()
+    key_press(mut live, .Char('s'), ui.Mods { cmd: true }, 3)
+    let .Some(at) = live.pending.find_index({ w => w is .Drawer(.JournalSave { entry_id: "", expected_revision: 0, body_md: "Dos", .. }) }) else { fail NotFound {} }
+    assert live.state.chrome.journal.editor is .Some(e) && e.busy && at < live.pending.len()
+    // While it is on its way nothing else is typed into it.
+    drawer_message(mut live, .Area(.Journal, .Put("!")), 4)
+    journal_reply(mut live, .Some(journal_entry("b", "Dos")))
+    assert [n.id.clone() for n in live.state.chrome.journal.notes] == ["b", "a"] && live.state.chrome.journal.editor.is_none()
+    assert live.drawer.journal_pending_draft.is_none() && !live.drawer.journal_edited
+}
+
+test "journal text that was not saved is put aside on a refusal, on leaving the game and on closing" {
+    let live = page_live()?
+    journal_ready(mut live, [journal_entry("a", "Uno")])
+    dispatch_click(mut live, .Journal(.Edit("a")), 1)
+    drawer_message(mut live, .Area(.Journal, .All), 2)
+    drawer_message(mut live, .Area(.Journal, .Put("Cambiado")), 3)
+    live.pending.clear()
+    // One write a second, and only one on its way.
+    journal_tick(mut live, 5000)
+    drawer_message(mut live, .Area(.Journal, .Put(" más")), 4)
+    journal_tick(mut live, 9000)
+    assert live.pending.count({ w => w is .Drawer(.JournalDraftSave { .. }) }) == 1 && live.drawer.journal_drafts_keeping == 1
+    let .Some(put) = live.drawer.journal_sent.clone() else { fail NotFound {} }
+    drawer_update(mut live, .JournalDraftSaved { generation: live.drawer.journal_generation, game_id: 3, version: put.version, ok: true, error: .None })
+    assert live.drawer.journal_pending_draft is .Some(left) && left.body_md == "Cambiado más"
+    dispatch_click(mut live, .Journal(.Save), 5)
+    journal_reply(mut live, .None, .Some("No"))
+    assert live.state.chrome.journal.editor is .Some(e) && !e.busy && e.text == "Cambiado más" && e.note == "No"
+    // The refusal put it aside at once, and leaving does not write the same again.
+    assert live.pending.any({ w => w is .Drawer(.JournalDraftSave { draft, .. }) && draft.game_id == 3 && draft.body_md == "Cambiado más" })
+    // The note is another one by now: his text can only become a new note.
+    drawer_update(mut live, .JournalLoaded { generation: live.drawer.journal_generation, game_id: 3, entries: [journal_entry("a", "De otro PC", 2)], error: .None })
+    assert live.state.chrome.journal.editor is .Some(e) && e.conflict
+    live.pending.clear()
+    dispatch_click(mut live, .Journal(.Save), 6)
+    assert live.pending.is_empty()
+    dispatch_click(mut live, .SelectGame(4), 7)
+    assert live.state.chrome.journal.editor.is_none() && live.state.nav.selected_id == .Some(4)
+    assert live.pending.any({ w => w is .Drawer(.JournalLoad { game_id: 4, .. }) }) && !live.pending.any({ w => w is .Drawer(.JournalDraftSave { .. }) })
+    drain_journal_draft_on_shutdown(mut live)
+    assert live.pending.any({ w => w is .DrainJournalDraft { draft, .. } && draft.game_id == 3 })
+}
+
+priv fn journal_type(mut live: Live, text: str, now: u64) { drawer_message(mut live, .Area(.Journal, .Put(text.clone())), now) }
+
+priv fn journal_writing() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = page_live()?
+    journal_ready(mut live, [])
+    dispatch_click(mut live, .Journal(.New), 1)
+    journal_type(mut live, "Uno", 2)
+    live.pending.clear()
+    live
+}
+
+test "journal: a late answer to a save never takes what he wrote after Escape and taking his text up again" {
+    let live = journal_writing()?
+    dispatch_click(mut live, .Journal(.Save), 3)
+    key_press(mut live, .Escape, ui.Mods {}, 4)
+    assert live.state.chrome.journal.editor.is_none() && live.state.chrome.journal.draft
+    dispatch_click(mut live, .Journal(.Recover), 5)
+    journal_type(mut live, "dos y ", 6)
+    let .Some(typed) = live.state.chrome.journal.editor.clone() else { fail NotFound {} }
+    let written = typed.text
+    assert written.contains("dos") && written != "Uno"
+    journal_reply(mut live, .Some(journal_entry("b", "Uno")))
+    // The text is there, and is a change to the note that was stored rather than another note.
+    let .Some(e) = live.state.chrome.journal.editor.clone() else { fail NotFound {} }
+    assert e.text == written && e.id == "b" && e.revision == 1 && !e.busy && !e.conflict && live.state.chrome.journal.notes.len() == 1
+    assert live.drawer.journal_pending_draft is .Some(d) && d.body_md == written && d.entry_id == "b" && live.drawer.journal_edited
+    // Its own draft goes, but only up to what the note holds.
+    assert live.pending.any({ w => w is .Drawer(.JournalDraftSave { draft, .. }) && draft.body_md.is_empty() && draft.version != 0 && draft.version < e.version })
+    live.pending.clear()
+    dispatch_click(mut live, .Journal(.Save), 7)
+    assert live.pending.any({ w => w is .Drawer(.JournalSave { entry_id: "b", expected_revision: 1, .. }) })
+    journal_reply(mut live, .Some(journal_entry("b", written, 2)))
+    assert live.state.chrome.journal.editor.is_none() && live.drawer.journal_pending_draft.is_none() && live.state.chrome.journal.notes.len() == 1
+    // An answer that was already counted is nobody's.
+    dispatch_click(mut live, .Journal(.New), 8)
+    drawer_update(mut live, .JournalSaved { generation: 99, game_id: 3, ticket: 1, entry: .Some(journal_entry("z", "Otra")), error: .None })
+    assert live.state.chrome.journal.editor.is_some() && live.state.chrome.journal.notes.len() == 1
+}
+
+test "journal: Escape before the answer leaves no draft of a note that was stored, and a dropped one starts apart" {
+    let live = journal_writing()?
+    dispatch_click(mut live, .Journal(.Save), 3)
+    key_press(mut live, .Escape, ui.Mods {}, 4)
+    live.pending.clear()
+    journal_reply(mut live, .Some(journal_entry("b", "Uno")))
+    assert !live.state.chrome.journal.draft && live.drawer.journal_recovered_draft.is_none() && live.drawer.journal_pending_draft.is_none()
+    assert live.pending.any({ w => w is .Drawer(.JournalDraftSave { draft, .. }) && draft.body_md.is_empty() })
+    let other = journal_writing()?
+    dispatch_click(mut other, .Journal(.Save), 3)
+    key_press(mut other, .Escape, ui.Mods {}, 4)
+    dispatch_click(mut other, .Journal(.DropDraft), 5)
+    dispatch_click(mut other, .Journal(.New), 6)
+    journal_type(mut other, "Aparte", 7)
+    journal_reply(mut other, .Some(journal_entry("b", "Uno")))
+    assert other.state.chrome.journal.editor is .Some(e) && e.id.is_empty() && e.text == "Aparte"
+}
+
+test "journal: a second save waits for the first, and leaving the game keeps the newer text as a change to it" {
+    let live = journal_writing()?
+    dispatch_click(mut live, .Journal(.Save), 3)
+    key_press(mut live, .Escape, ui.Mods {}, 4)
+    dispatch_click(mut live, .Journal(.Recover), 5)
+    journal_type(mut live, "Más ", 6)
+    live.pending.clear()
+    dispatch_click(mut live, .Journal(.Save), 7)
+    assert !live.pending.any({ w => w is .Drawer(.JournalSave { .. }) }) && live.state.chrome.journal.editor is .Some(e) && e.busy
+    journal_reply(mut live, .Some(journal_entry("b", "Uno")))
+    assert live.pending.count({ w => w is .Drawer(.JournalSave { entry_id: "b", expected_revision: 1, .. }) }) == 1 && live.drawer.journal_saving.len() == 1
+    let away = journal_writing()?
+    dispatch_click(mut away, .Journal(.Save), 3)
+    key_press(mut away, .Escape, ui.Mods {}, 4)
+    dispatch_click(mut away, .Journal(.Recover), 5)
+    journal_type(mut away, "Más ", 6)
+    dispatch_click(mut away, .SelectGame(4), 7)
+    away.pending.clear()
+    journal_reply(mut away, .Some(journal_entry("b", "Uno")))
+    assert away.pending.any({ w => w is .Drawer(.JournalDraftSave { draft, .. }) && draft.entry_id == "b" && draft.base_revision == 1 && draft.body_md.contains("Más") })
+}
+
+test "journal: a closing window waits for the note on its way before it puts anything aside" {
+    let live = journal_writing()?
+    dispatch_click(mut live, .Journal(.Save), 3)
+    let ticket = live.drawer.journal_saving[0].ticket
+    // The answer had already arrived when the window closed.
+    live.deferred.push(.Drawer(.JournalSaved { generation: 1, game_id: 3, ticket, entry: .Some(journal_entry("b", "Uno")), error: .None }))
+    for update in std.mem.take(mut live.deferred) { journal_settled(mut live, update) }
+    live.pending.clear()
+    drain_journal_draft_on_shutdown(mut live)
+    assert live.drawer.journal_saving.is_empty() && live.pending.is_empty() && live.drawer.journal_pending_draft.is_none()
+}
+
+test "journal drafts come back as an offer, and Escape keeps what he wrote" {
+    let live = page_live()?
+    let generation = live.drawer.journal_generation
+    drawer_update(mut live, .JournalDraftRecovered { generation, game_id: 3, draft: .Some(playcaddy.model.JournalDraft { game_id: 3, body_md: "A medias" }), error: .None })
+    drawer_update(mut live, .JournalLoaded { generation, game_id: 3, entries: [], error: .None })
+    assert live.state.chrome.journal.draft && live.state.chrome.journal.editor.is_none()
+    dispatch_click(mut live, .Journal(.New), 1)
+    assert live.state.chrome.journal.editor is .Some(e) && e.text == "A medias"
+    key_press(mut live, .Escape, ui.Mods {}, 2)
+    assert live.state.chrome.journal.editor.is_none() && live.state.chrome.journal.draft && live.state.chrome.view == .Details
+    live.pending.clear()
+    dispatch_click(mut live, .Journal(.DropDraft), 3)
+    assert !live.state.chrome.journal.draft && live.pending[0] is .Drawer(.JournalDraftSave { draft, .. }) && draft.body_md.is_empty()
+}
+
+test "captures belong to one look: leaving the game, its page or the window drops their thumbnails" {
+    let live = page_live()?
+    live.drawer.captures_asked = .Some(3)
+    drawer_ask(mut live, .CapturesScan { generation: 4, game_id: 3 })
+    let items = [playcaddy.model.CaptureItem { id: "$i", game_id: 3, path: "D:/Captures/Nova/$i.${if i == 1 { "mp4" } else { "png" }}", kind: if i == 1 { .Clip } else { .Screenshot } } for i in 0..8]
+    drawer_update(mut live, .CapturesScanned { generation: 4, game_id: 3, progress: 8, total: 8, cancelled: false, items, error: .None })
+    let view = live.state.chrome.captures
+    assert view.game == 3 && view.cells.len() == 8 && view.cells[0].name == "0.png" && view.cells[1].clip && view.cells[1].key == 0
+    // Out of sight they cost nothing; in sight only the page does, and never a video.
+    let wants: Vec<ArtWant> = []
+    captures_art(live, mut wants)
+    assert wants.is_empty()
+    live.drawer.captures_seen = true
+    captures_art(live, mut wants)
+    assert wants.len() == 5 && !wants.any({ w => w.path.ends_with(".mp4") })
+    let old = wants[0].key
+    let _ = live.art.in_flight.insert(old)
+    captures_drop(mut live)
+    assert live.drawer.stale.contains(old) && live.state.chrome.captures.game == 0 && live.drawer.captures.is_empty()
+    // Its pixels are refused when they arrive, and so is a late answer to the look itself.
+    let _ = live.art.outdated.insert(old)
+    assert !cover_arrived(mut live.art, old)
+    drawer_update(mut live, .CapturesScanned { generation: 4, game_id: 3, progress: 8, total: 8, cancelled: false, items: [], error: .None })
+    assert live.state.chrome.captures.game == 0
+}
+
+test "captures open only after the check says so, and never from a photo session" {
+    let live = page_live()?
+    live.drawer.captures_asked = .Some(3)
+    drawer_ask(mut live, .CapturesScan { generation: 1, game_id: 3 })
+    drawer_update(mut live, .CapturesScanned { generation: 1, game_id: 3, progress: 1, total: 1, cancelled: false,
+        items: [playcaddy.model.CaptureItem { id: "1", game_id: 3, path: "D:/Captures/a.mp4", kind: .Clip }], error: .None })
+    live.pending.clear()
+    dispatch_click(mut live, .Capture(.Open(0)), 1)
+    dispatch_click(mut live, .Capture(.Open(0)), 2)
+    assert live.pending.len() == 1 && live.drawer.capture_launch.is_none()
+    drawer_update(mut live, .CaptureOpened { generation: live.drawer.captures_generation, game_id: 3, error: .Some("Ya no es la misma.") })
+    assert live.drawer.capture_launch.is_none() && live.message == "Ya no es la misma."
+    dispatch_click(mut live, .Capture(.Open(0)), 3)
+    drawer_update(mut live, .CaptureOpened { generation: live.drawer.captures_generation, game_id: 3, error: .None })
+    assert live.drawer.capture_launch == .Some("D:/Captures/a.mp4")
+    live.offscreen = true
+    live.pending.clear()
+    dispatch_click(mut live, .Capture(.Open(0)), 4)
+    assert live.pending.is_empty()
+}
+
+test "captures in sight are worked out again only after a new frame or another look, not on every turn" {
+    let live = page_live()?
+    live.drawer.captures_asked = .Some(3)
+    drawer_ask(mut live, .CapturesScan { generation: 4, game_id: 3 })
+    drawer_update(mut live, .CapturesScanned { generation: 4, game_id: 3, progress: 1, total: 1, cancelled: false,
+        items: [playcaddy.model.CaptureItem { id: "1", game_id: 3, path: "D:/Captures/a.png", kind: .Screenshot }], error: .None })
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(64, 1280.0, 720.0)
+    captures_follow(mut live, scene, 1)
+    let first = live.drawer.captures_at
+    assert first.is_some() && !live.drawer.captures_seen
+    // Nothing was drawn since: what was worked out stands.
+    live.drawer.captures_seen = true
+    captures_follow(mut live, scene, 2)
+    assert live.drawer.captures_seen && live.drawer.captures_at == first
+    live.state.frame.record_presented(1_000)
+    captures_follow(mut live, scene, 3)
+    assert !live.drawer.captures_seen && live.drawer.captures_at != first
+    captures_drop(mut live)
+    assert live.drawer.captures_at.is_none()
+}

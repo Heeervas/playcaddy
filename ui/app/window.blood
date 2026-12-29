@@ -22,8 +22,10 @@ priv fn window_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, repeated: bool,
 /// A notch over the library's list moves the list and nothing else: the filters, the panels and the games stay as they
 /// are, so none of that is worked out again. False for every other place, which `wheel` knows.
 priv fn library_wheel(mut live: Live, forward: bool) -> bool {
-    if fullscreen(live) || live.state.nav.activity_open || live.desktop.overlay.is_some() || live.state.chrome.page != .Library || live.state.chrome.filters_open { return false }
+    if fullscreen(live) || live.state.nav.activity_open || live.desktop.overlay.is_some() || live.state.chrome.page != .Library || live.state.chrome.filters_open
+        || (live.state.chrome.explorer.open && explorer_covers(live)) { return false }
     let sol = live.state.nav.layout
+    // The tree beside the games is part of what lies to their left, and scrolls by itself.
     if live.pointer_x < sol.sidebar_width || live.pointer_x >= sol.sidebar_width + sol.grid_width || sol.details == .Dedicated { return false }
     live.last_click = .None
     let lines: f32 = if live.desktop.nav.collection_layout == .List { 3.0 } else { 1.0 }
@@ -36,9 +38,21 @@ priv fn library_wheel(mut live: Live, forward: bool) -> bool {
     true
 }
 
+/// The key belongs to the box or the panel that has the keyboard, not to the shell.
+priv fn keys_are_native(live: Live, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let field = live.palette.field && live.desktop.overlay.is_none() && !fullscreen(live)
+    (drawer_takes_keys(live) || live.state.chrome.journal.typing() || field) && !drawer_shortcut(live, key, mods)
+}
+
+/// Whether the control with the keyboard is a box to write in. Asked before each event: the one before may have moved it.
+priv fn field_follow(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>) { live.palette.field = scene.field_route(scene.focused()).is_some() }
+
 // Focus and key releases also need to reach the scene, even under backpressure.
 priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bool {
     let ms = now / 1_000_000
+    // Ctrl+K and Ctrl+E while he writes or is asked something: nothing at all changes, not even where the pointer rests.
+    if (event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT) && event.input(0.0, 0.0) is .Some(.Key { key, mods })
+        && shortcut_asked(key, mods) && !palette_on(live) && !shortcut_ready(live) { return true }
     if event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_SCROLL || event.kind == ui.engine.EV_KEY {
         live.art.last_interaction_ns = now
     }
@@ -114,7 +128,7 @@ priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bo
             he_moves(mut live)
         }
         // The controls of an open drawer read the keyboard themselves.
-        if drawer_takes_keys(live) && !drawer_shortcut(live, key, mods) { return false }
+        if keys_are_native(live, key, mods) { return false }
         if live.pending.len() < 64 {
             window_key(mut live, key, mods, (event.mods & ui.engine.MOD_REPEAT) != 0, ms)
             collect_intents(mut live, now)
@@ -232,6 +246,7 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
             window.life.action = .Hide
             continue
         }
+        field_follow(mut live, window.scene)
         if window_input(mut live, event, now) { continue }
         // The native scroll containers consume dy; adapt horizontal wheels too.
         if event.kind == ui.engine.EV_SCROLL && event.b == 0 { event.b = event.a }
@@ -262,7 +277,10 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
         window.scene.input_with(mut live, .Wheel { x, y, dy }, draw_live, live_message)
     }
     if fullscreen(live) { tick_shell(mut live, ms) }
+    captures_follow(mut live, window.scene, now)
     drawer_host(mut live, mut window.scene, mut sh, now)
+    palette_follow(mut live, mut window.scene)
+    capture_launch(mut live)
     aura_tick(mut live, mut sh, ms)
     collect_intents(mut live, now)
     keep_drafts(mut live, ms)
@@ -534,14 +552,10 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
             live.state.frame.mark_dirty()
         },
         .Finished(_) => {},
-        .JournalDraftDrained { generation, game_id, ok } => {
-            journal_draft_acked(mut live, generation, game_id, ok)
+        .JournalDraftDrained { game_id, version, ok } => {
+            journal_draft_acked(mut live, game_id, version, ok)
         },
-        .SyncInvalidated { .. } => {
-            read_again(mut live)
-            live.requested = .None
-            live.state.frame.mark_dirty()
-        },
+        .SyncInvalidated { settings } => sync_arrived(mut live, settings),
         .ThemeCommitUpdated(commit) => {
             live.drawer.theme_commit = commit.clone()
             live.state.frame.mark_dirty()
@@ -551,7 +565,7 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
 
 priv fn apply_overrides(mut live: Live, mode: playcaddy.model.ThemeMode, tokens: playcaddy.theme_engine.TokenSet) {
     if mode == .Desktop {
-        if theme_echo(mut live, tokens) { return }
+        if theme_echo(mut live, tokens) || catalog_under(mut live, tokens) { return }
         live.editor = playcaddy.theme_editor.VisualThemeEditor.new(styled(live, live.base), tokens, live.settings.saved().display_constraints())
         cover_size_follow(mut live)
     } else { live.console_tokens = tokens.clone() }
@@ -719,6 +733,7 @@ priv fn visible_window(mut live: Live, mut sh: ui.Window, mut life: Lifecycle, t
         }
     }
     leave_preview(screen)
+    captures_drop(mut live)
     if window.player_borderless { set_window_mode(mut live, mut sh, false) }
     reset_trailer(mut live)
     if std.os.target() is .Windows { Feedback.hide(sh.core.host_handle()) }

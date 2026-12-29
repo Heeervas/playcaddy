@@ -59,8 +59,9 @@ priv enum Update {
     /// These plugins finished a job, so what they show may have changed.
     PluginsWorked(Vec<(str, i64)>),
     /// Wave 3 lifecycle responses.
-    JournalDraftDrained { generation: u64, game_id: i64, ok: bool },
-    SyncInvalidated { generation: u64 },
+    JournalDraftDrained { game_id: i64, version: u64, ok: bool },
+    /// Another PC changed what is stored here: the rows went first, and these are the settings that travel.
+    SyncInvalidated { settings: Vec<(str, str)> },
     ThemeCommitUpdated(playcaddy.model.ThemeCommitGeneration),
 }
 
@@ -106,6 +107,27 @@ priv fn process_request(bridge: Shared<Mutex<Bridge>>, request: ProcessRequest) 
 priv fn service_error(app: playcaddy.app.AppRuntime, operation: str, error: playcaddy.app.AppError)
     needs { std.sys.Fs, std.sys.Clock } {
     if !app.read_only { playcaddy.app.diag(app.root, "service", "operation=$operation error=$error", true) }
+}
+
+/// What a pass or a decision about a conflict leaves to publish, once the rows it changed are out.
+priv struct SyncOutcome { answer: DrawerData, settings: Option<Vec<(str, str)>> = .None, theme: Option<playcaddy.model.ThemeCommitGeneration> = .None }
+
+priv fn sync_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> SyncOutcome
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.LinkHost, playcaddy.app.DiscordIpc } {
+    let before = playcaddy.app.read_theme_commit_generation(app)
+    let answer = wave3_drawer_work(app, ask)
+    // A pass that failed half way has still written what it had received.
+    let changed = match answer {
+        .SyncProgressed { invalidate, .. } => invalidate,
+        .SyncConflictResolved { error, .. } => error.is_none() || ask is .SyncResolveConflict { resolution: .KeepRemote, .. },
+        _ => false,
+    }
+    if !changed { return SyncOutcome { answer } }
+    app.reload_games()
+    let generation = playcaddy.app.read_theme_commit_generation(app)
+    let theme: Option<playcaddy.model.ThemeCommitGeneration> = if generation == before { .None }
+        else { .Some(playcaddy.model.ThemeCommitGeneration { generation, theme_id: playcaddy.app.desktop_theme(app), source: .Sync, is_preview: false }) }
+    SyncOutcome { answer, theme, settings: .Some([e.clone() for e in app.settings() ?? [] if playcaddy.db.is_portable_setting_key(e.0)]) }
 }
 
 priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: std.sync.Channel<Update>, clients: std.sys.EnvMap)
@@ -163,9 +185,9 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
             let answer = provide { std.sys.Env.Fixed(clients.clone()) } { store_work(mut app, ask) }
             let _ = updates.send(.Drawer(move answer))
         },
-        .DrainJournalDraft { generation, draft } => {
+        .DrainJournalDraft { draft, .. } => {
             let ok = playcaddy.app.save_journal_recovery_draft(app, draft).is_none()
-            let _ = updates.send(.JournalDraftDrained { generation, game_id: draft.game_id, ok })
+            let _ = updates.send(.JournalDraftDrained { game_id: draft.game_id, version: draft.version, ok })
         },
         .DiscordClear => {
             let _ = playcaddy.app.DiscordIpc.clear_activity(250)
@@ -403,6 +425,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
         }
         let reconcile_favorite: Option<i64> = .None
         let library_result: Option<LibraryAnswer> = .None
+        let sync_result: Option<SyncOutcome> = .None
         if now >= next_poll {
             if poll_update(mut updater, mut app) { report_update(updater, updates) }
             app.daily_sync() catch { e => {
@@ -446,6 +469,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                 .Ok(.Picker(command)) => runner.picker_command(mut app, command),
                 .Ok(.Look(wanted)) => runner.look(wanted, std.sys.Clock.now()),
                 .Ok(.Library(ask)) => { library_result = .Some(library_work(mut app, ask)) },
+                .Ok(.Drawer(ask)) if ask is .SyncNow { .. } | .SyncResolveConflict { .. } => { sync_result = .Some(sync_work(mut app, ask)) },
                 .Ok(.Drawer(.DiscordUpdate { generation, config, presence })) => {
                     // Non-blocking enqueue into the dedicated coalescing Discord worker slot.
                     playcaddy.app.enqueue_discord_update(discord_slot, playcaddy.app.DiscordWorkItem {
@@ -507,6 +531,15 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
         // Publish the new rows first: the drawer can now reveal the created ID, but
         // only if the user hasn't moved away while waiting for the worker.
         if library_result is .Some(answer) { let _ = updates.send(.Drawer(.Library(answer.clone()))) }
+        if move sync_result is .Some(outcome) {
+            let _ = updates.send(.Drawer(move outcome.answer))
+            if outcome.theme is .Some(commit) {
+                let _ = updates.send(.ThemeCommitUpdated(commit.clone()))
+                // Its look is read from the file right after this, not at the next look at it.
+                next_check = 0
+            }
+            if outcome.settings is .Some(settings) { let _ = updates.send(.SyncInvalidated { settings: settings.clone() }) }
+        }
         let views = runner.take_views()
         if !views.is_empty() { let _ = updates.send(.Looks(views)) }
         let worked = runner.take_worked()
@@ -579,7 +612,10 @@ priv fn read_overrides(app: playcaddy.app.AppRuntime, mut stamp: Option<i64>, up
     stamp = .Some(info.modified.ns)
     let text = bytes.to_str() catch { _ => fail playcaddy.app.AppError.Theme }
     let doc = playcaddy.theme_engine.parse_overrides(text) catch { _ => fail playcaddy.app.AppError.Theme }
-    if doc.base != app.theme.meta.id { fail playcaddy.app.AppError.Theme }
+    // The desktop layer names the theme it was written for. It holds all that theme changes, so it goes over PlayCaddy's
+    // own whichever is saved as his by now.
+    let named = app.theme.meta.mode == .Desktop && playcaddy.db.portable_package_id(doc.base)
+    if doc.base != app.theme.meta.id && !named { fail playcaddy.app.AppError.Theme }
     let _ = updates.send(.Overrides { mode: app.theme.meta.mode, tokens: doc.tokens })
 }
 

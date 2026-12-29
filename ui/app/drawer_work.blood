@@ -55,7 +55,12 @@ priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Drawer
                 source: .ThemeEditor,
                 is_preview: false,
             }
-            DrawerData.Started { manifests, empty, destination, themes: read_themes(app), taken: taken_names(app), own: read_own_theme(app), fields, theme_commit }
+            DrawerData.Started { manifests, empty, destination, themes: read_themes(app), taken: taken_names(app), own: read_own_theme(app), fields, theme_commit, signed: playcaddy.app.signed_themes(app) }
+        },
+        .Inventory => {
+            let manifests = (try app.plugins()).ok()
+            let fields = current_fields(app, manifests ?? [])?
+            .Inventory { manifests, fields, themes: read_themes(app), taken: taken_names(app), signed: playcaddy.app.signed_themes(app) }
         },
         .Refresh(req, save) => refresh_work(mut app, req, save),
         .Load(id) => {
@@ -200,7 +205,7 @@ priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Drawer
 /// Delegates directly to the replaceable Track 3A (`core/app/{captures,journal}.blood`) and
 /// Track 3B (`core/app/{sync,discord,catalog}.blood`) backend files.
 priv fn wave3_drawer_work(app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> DrawerData
-    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.DiscordIpc } {
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.LinkHost, playcaddy.app.DiscordIpc } {
     match ask {
         .CapturesScan { generation, game_id, cancel } => {
             let reply = playcaddy.app.scan_game_captures(app, game_id, cancel)
@@ -214,19 +219,19 @@ priv fn wave3_drawer_work(app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Draw
                 error: reply.error,
             }
         },
-        .CaptureOpen { generation, game_id, path } => .CaptureOpened {
+        .CaptureOpen { generation, game_id, item } => .CaptureOpened {
             generation,
             game_id,
-            error: playcaddy.app.open_game_capture(app, game_id, path),
+            error: playcaddy.app.open_game_capture(app, game_id, item.path, item.byte_size, item.modified_ns),
         },
         .JournalLoad { generation, game_id } => match playcaddy.app.load_game_journal(app, game_id) {
             .Ok(entries) => .JournalLoaded { generation, game_id, entries, error: .None },
             .Err(msg) => .JournalLoaded { generation, game_id, entries: [], error: .Some(msg) },
         },
-        .JournalSave { generation, entry_id, game_id, game_sync_key, body_md, expected_revision } => {
-            match playcaddy.app.save_game_journal_entry(app, entry_id, game_id, game_sync_key, body_md, expected_revision) {
-                .Ok(entry) => .JournalSaved { generation, game_id, entry: .Some(entry), error: .None },
-                .Err(msg) => .JournalSaved { generation, game_id, entry: .None, error: .Some(msg) },
+        .JournalSave { generation, entry_id, game_id, game_sync_key, body_md, expected_revision, ticket, version } => {
+            match playcaddy.app.save_game_journal_entry(app, entry_id, game_id, game_sync_key, body_md, expected_revision, version) {
+                .Ok(entry) => .JournalSaved { generation, game_id, ticket, entry: .Some(entry), error: .None },
+                .Err(msg) => .JournalSaved { generation, game_id, ticket, entry: .None, error: .Some(msg) },
             }
         },
         .JournalDelete { generation, game_id, entry_id, expected_revision } => .JournalDeleted {
@@ -237,7 +242,7 @@ priv fn wave3_drawer_work(app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Draw
         },
         .JournalDraftSave { generation, draft } => {
             let err = playcaddy.app.save_journal_recovery_draft(app, draft)
-            .JournalDraftSaved { generation, game_id: draft.game_id, ok: err.is_none(), error: err }
+            .JournalDraftSaved { generation, game_id: draft.game_id, version: draft.version, ok: err.is_none(), error: err }
         },
         .JournalDraftRecover { generation, game_id } => match playcaddy.app.recover_journal_draft(app, game_id) {
             .Ok(draft) => .JournalDraftRecovered { generation, game_id, draft, error: .None },
@@ -256,6 +261,7 @@ priv fn wave3_drawer_work(app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Draw
                 cancelled: reply.cancelled,
                 status: reply.status,
                 error: reply.error,
+                invalidate: reply.invalidate,
             }
         },
         .SyncListConflicts { generation } => {
@@ -296,8 +302,8 @@ priv fn wave3_drawer_work(app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Draw
             }
         },
         .CatalogInspectDiff { generation, entry_id } => {
-            let (diff, error) = playcaddy.app.inspect_catalog_diff(app, entry_id)
-            .CatalogDiffInspected { generation, entry_id: entry_id.clone(), diff, error }
+            let seen = playcaddy.app.inspect_catalog_diff(app, entry_id)
+            .CatalogDiffInspected { generation, entry_id: entry_id.clone(), diff: seen.diff, error: seen.error, version: seen.version, entry_sha256: seen.entry_sha256, theme: seen.theme }
         },
         .CatalogAuthorizeInstall { generation, entry_id, version, entry_sha256, cancel } => {
             let reply = playcaddy.app.authorize_catalog_install(app, entry_id, version, entry_sha256, cancel)
@@ -314,14 +320,8 @@ priv fn wave3_drawer_work(app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Draw
             let commit = playcaddy.app.preview_theme_overrides(app, theme_id, tokens)
             .CatalogThemePreviewed { generation, commit, error: .None }
         },
-        .CatalogAcceptTheme { generation, expected_generation, theme_id } => {
-            let req = playcaddy.app.ThemeCommitRequest {
-                expected_generation,
-                theme_id: theme_id.clone(),
-                source: .CatalogAccept,
-                update_desktop_theme_id: true,
-            }
-            match playcaddy.app.commit_theme_overrides(app, req) {
+        .CatalogAcceptTheme { generation, expected_generation, theme_id, version, entry_sha256, own } => {
+            match playcaddy.app.accept_catalog_theme(app, expected_generation, theme_id, version, entry_sha256, own) {
                 .Ok(commit) => .CatalogThemeAccepted { generation, commit, error: .None },
                 .Err(msg) => .CatalogThemeAccepted {
                     generation,

@@ -228,6 +228,7 @@ priv fn facets_clicked(mut live: Live, msg: playcaddy.renderer.RendererMsg) {
     if msg is .Filters | .Posters(.More) {
         if !live.state.chrome.filters_open { live.facets.opener = msg.clone() }
     } else if !(msg is .Facets(_) | .Nav(_)) { live.facets.focused = false }
+    if !(msg is .Explorer(_) | .Nav(_)) { live.explorer.focused = false }
 }
 
 /// Runs once the bar knows its buttons again, because an open panel leaves room for fewer.
@@ -599,3 +600,223 @@ priv fn facets_sync(mut live: Live) {
 
 /// The pictures this screen is about to draw, most important first.
 priv fn facets_art(live: Live, mut wants: Vec<ArtWant>) {}
+
+// ---------------------------------------------------------------------------
+// The Explorer
+// ---------------------------------------------------------------------------
+
+/// Off until he asks for it. What is chosen lives in the shell, as in the filter panel; this only knows which branches are
+/// open and where the keyboard is.
+priv struct ExplorerPanel {
+    nodes: Vec<playcaddy.desktop.ExplorerRow> = [],
+    seen: u64 = 0,
+    stale: bool = true,
+    focused: bool = false,
+    /// The cursor shows once the keyboard was used.
+    keys: bool = false,
+    cursor: u64 = 0,
+    reveal: bool = false,
+    /// Whether it lay over the library: it never opens by itself on top of the games.
+    covered: bool = true,
+    /// Where the keyboard was when it opened.
+    back: Option<(playcaddy.navigation.FocusZone, u64)> = .None,
+}
+
+priv fn explorer_word(b: playcaddy.desktop.ExplorerBranch) -> str {
+    match b {
+        .Genre => "explorer.genre",
+        .Series => "explorer.series",
+        .Company => "explorer.company",
+        .Developer => "explorer.developer",
+        .Publisher => "explorer.publisher",
+        .Platform => "explorer.platform",
+        .Category => "explorer.category",
+        .Tag => "explorer.tag",
+        .Status => "explorer.status",
+    }
+}
+
+/// One setting changed by using the library, not by the settings page: it is kept, and nothing on screen is worked out again.
+priv fn settings_quietly(mut live: Live, move next: playcaddy.settings.AppSettings) {
+    let before = live.settings.saved().to_settings_entries()
+    if (try live.settings.update_draft(move next)).is_ok() { settings_save(mut live, before) }
+}
+
+priv fn explorer_keep(mut live: Live, open: bool, expanded: Vec<str>) {
+    let saved = live.settings.saved().to_owned()
+    if saved.explorer_open == open && saved.explorer_expanded_keys == expanded { return }
+    settings_quietly(mut live, playcaddy.settings.AppSettings { explorer_open: open, explorer_expanded_keys: expanded.clone(), ..saved })
+}
+
+priv fn explorer_covers(live: Live) -> bool { playcaddy.renderer.explorer_covers(live.state.chrome, live.state.last_viewport.width) }
+
+priv fn explorer_open(mut live: Live) {
+    if live.state.chrome.page != .Library { go(mut live, .Library) }
+    let nav = live.desktop.nav
+    live.explorer.back = .Some((nav.zone, nav.toolbar_index))
+    live.state.chrome.explorer.open = true
+    live.explorer.focused = true
+    live.explorer.stale = true
+    live.explorer.reveal = true
+    live.facets.focused = false
+    stop_typing(mut live)
+    if explorer_covers(live) { close_facets(mut live) }
+    let expanded = live.settings.saved().explorer_expanded_keys.clone()
+    explorer_keep(mut live, true, expanded)
+}
+
+/// Putting away what lies over the games says nothing about wanting it beside them.
+priv fn explorer_close(mut live: Live) {
+    if !live.state.chrome.explorer.open { return }
+    live.state.chrome.explorer.open = false
+    if live.explorer.focused && live.explorer.back is .Some((zone, at)) {
+        let _ = live.desktop.nav.dispatch(.Focus(zone))
+        if zone == .Toolbar { live.desktop.nav.toolbar_index = at }
+    }
+    live.explorer.focused = false
+    live.explorer.back = .None
+    if !explorer_covers(live) {
+        let expanded = live.settings.saved().explorer_expanded_keys.clone()
+        explorer_keep(mut live, false, expanded)
+    }
+}
+
+priv fn explorer_message(mut live: Live, msg: playcaddy.renderer.ExplorerMsg) {
+    match msg {
+        .Toggle => if live.state.chrome.explorer.open { explorer_close(mut live) } else { explorer_open(mut live) },
+        .Close => explorer_close(mut live),
+        // Only the values: the view he is in, the store and what he searches stay.
+        .Clear => {
+            live.facets.active = .None
+            live.facets.stale = true
+            set_picks(mut live, [])
+        },
+        .Row(i) => {
+            live.explorer.focused = true
+            live.explorer.keys = false
+            live.explorer.cursor = i
+            explorer_press(mut live, i)
+        },
+    }
+}
+
+priv fn explorer_press(mut live: Live, i: u64) {
+    let .Some(row) = live.explorer.nodes.get_cloned(i) else { return }
+    match row.node {
+        .Branch(b) => {
+            let expanded = playcaddy.desktop.explorer_toggled(live.settings.saved().explorer_expanded_keys, b)
+            live.explorer.stale = true
+            explorer_keep(mut live, true, expanded)
+        },
+        // Never through the sidebar: that would let go of the store he has chosen.
+        .Value(value) => facet_act(mut live, .Value(value)),
+    }
+}
+
+/// True when the tree used the key. Escape puts away what lies over the games, and gives the keyboard back when it stands
+/// beside them.
+priv fn explorer_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !live.state.chrome.explorer.open || !live.explorer.focused || live.state.chrome.page != .Library || live.desktop.overlay.is_some() || live.desktop.nav.activity_open
+        || live.desktop.toolbar.search_focused || mods.ctrl || mods.cmd || mods.opt || key is .F(_) { return false }
+    live.explorer.keys = true
+    let covers = explorer_covers(live)
+    if key == .Escape && covers {
+        explorer_close(mut live)
+        return true
+    }
+    if key == .Escape || (key == .Tab && !covers) {
+        live.explorer.focused = false
+        let _ = live.desktop.nav.dispatch(.Focus(if key == .Tab && mods.shift { .Sidebar } else { .Grid }))
+        return true
+    }
+    let count = live.explorer.nodes.len()
+    if count == 0 { return true }
+    // `Limpiar` is the stop after the last line.
+    let last = if live.desktop.facets.picks.is_empty() { count - 1 } else { count }
+    let at = std.num.min(live.explorer.cursor, last)
+    let node: Option<playcaddy.desktop.ExplorerRow> = live.explorer.nodes.get_cloned(at)
+    let page = (playcaddy.renderer.explorer_room(live.state.last_viewport.height) / playcaddy.renderer.EXPLORER_ROW).to_u64()
+    live.explorer.reveal = true
+    match key {
+        .Down | .Tab if key == .Down || !mods.shift => live.explorer.cursor = std.num.min(at + 1, last),
+        .Up | .Tab => live.explorer.cursor = at.saturating_sub(1),
+        .PageDown => live.explorer.cursor = std.num.min(at + page, count - 1),
+        .PageUp => live.explorer.cursor = at.saturating_sub(page),
+        .Home => live.explorer.cursor = 0,
+        .End => live.explorer.cursor = count - 1,
+        .Right => if node is .Some(row) && row.node is .Branch(_) {
+            if row.open { live.explorer.cursor = std.num.min(at + 1, count - 1) } else { explorer_press(mut live, at) }
+        },
+        .Left => if node is .Some(row) {
+            if row.open { explorer_press(mut live, at) } else { live.explorer.cursor = playcaddy.desktop.explorer_parent(live.explorer.nodes, at) }
+        },
+        .Enter | .Space => if at == count { explorer_message(mut live, .Clear) } else { explorer_press(mut live, at) },
+        // The game behind must not react to a key meant for the tree.
+        _ => {},
+    }
+    true
+}
+
+/// The wheel over the tree moves its lines. True when the pointer is there, or when it covers the games.
+priv fn explorer_wheel(mut live: Live, forward: bool) -> bool {
+    if !live.state.chrome.explorer.open || live.state.chrome.page != .Library { return false }
+    let left = live.state.nav.layout.sidebar_width - live.state.chrome.posters.aside
+    if live.pointer_x < left || live.pointer_x >= left + playcaddy.renderer.EXPLORER { return explorer_covers(live) }
+    let most = playcaddy.renderer.explorer_most(live.state.chrome, live.state.last_viewport.height)
+    let step: f32 = playcaddy.renderer.EXPLORER_ROW * 3.0
+    let to = std.f32.max(0.0, std.f32.min(most, live.state.chrome.explorer.scroll + if forward { step } else { -step }))
+    if to != live.state.chrome.explorer.scroll {
+        live.state.chrome.explorer.scroll = to
+        live.state.frame.mark_dirty()
+    }
+    true
+}
+
+/// Keeps the tree in step with the shell. Closed, it costs nothing. Runs before the layout is solved.
+priv fn explorer_sync(mut live: Live) {
+    let covers = explorer_covers(live)
+    if covers != live.explorer.covered {
+        // Room for it again: it comes back if he left it open. No room: it steps aside instead of covering the games.
+        live.explorer.covered = covers
+        live.state.chrome.explorer.open = !covers && live.settings.saved().explorer_open
+        live.explorer.focused = false
+        live.explorer.stale = true
+    }
+    let open = live.state.chrome.explorer.open
+    live.state.chrome.posters.aside = if open && !covers && live.state.chrome.page == .Library { playcaddy.renderer.EXPLORER } else { 0.0 }
+    if live.desktop.toolbar.search_focused || live.state.chrome.page != .Library || live.facets.focused { live.explorer.focused = false }
+    if !open {
+        if !live.explorer.nodes.is_empty() {
+            live.explorer.nodes = []
+            live.state.chrome.explorer.lines = []
+            live.explorer.stale = true
+        }
+        return
+    }
+    let facets = live.desktop.facets
+    if live.explorer.stale || live.explorer.seen != facets.revision || !live.state.chrome.explorer.loaded {
+        live.explorer.stale = false
+        live.explorer.seen = facets.revision
+        let rows = playcaddy.desktop.explorer_rows(facets, live.settings.saved().explorer_expanded_keys)
+        // The keyboard stays on its line when others come or go above it.
+        let held = live.explorer.nodes.get_cloned(live.explorer.cursor)
+        if held is .Some(was) && rows.find_index({ r => r.node == was.node }) is .Some(at) { live.explorer.cursor = at }
+        let words = live.state.chrome.words
+        live.state.chrome.explorer.lines = [match r.node {
+            .Branch(b) => playcaddy.renderer.ExplorerLine { key: "branch-${b.key()}", label: words.say(explorer_word(b)), count: r.count, depth: r.depth, branch: true, open: r.open },
+            .Value(value) => playcaddy.renderer.ExplorerLine { key: "value-$value", label: value_words(facets.index.values[value.to_u64()]), count: r.count, depth: r.depth, on: r.on },
+        } for r in rows]
+        live.explorer.nodes = move rows
+        live.state.chrome.explorer.chosen = facets.picks.len()
+    }
+    live.state.chrome.explorer.loaded = live.desktop.facets.is_loaded()
+    live.state.chrome.explorer.failed = live.facets.failed
+    let room = playcaddy.renderer.explorer_room(live.state.last_viewport.height)
+    let scroll = live.state.chrome.explorer.scroll
+    if std.mem.replace(mut live.explorer.reveal, false) && live.explorer.cursor < live.explorer.nodes.len() {
+        let top = live.explorer.cursor.to_f32() * playcaddy.renderer.EXPLORER_ROW
+        scroll = std.f32.max(top + playcaddy.renderer.EXPLORER_ROW + 12.0 - room, std.f32.min(scroll, top))
+    }
+    live.state.chrome.explorer.scroll = std.f32.max(0.0, std.f32.min(playcaddy.renderer.explorer_most(live.state.chrome, live.state.last_viewport.height), scroll))
+    live.state.chrome.explorer.cursor = if live.explorer.focused && live.explorer.keys { .Some(live.explorer.cursor) } else { .None }
+}

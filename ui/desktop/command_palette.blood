@@ -1,0 +1,123 @@
+/// What `Ctrl+K` can reach and how a few letters find it. The names are folded once, when it opens; typing only ranks them.
+namespace playcaddy.desktop
+
+@derive(Copy, Eq)
+pub enum PaletteKind { Game, Preset, Style, Backup, Sync, Storage, Plugin }
+
+/// The order of the sections while nothing has been typed.
+pub const PALETTE_KINDS: [PaletteKind; 7] = [.Game, .Preset, .Style, .Backup, .Sync, .Storage, .Plugin]
+
+pub struct PaletteItem {
+    pub kind: PaletteKind,
+    /// Names the item while others come and go around it: the game's id, the filter's, a command.
+    pub key: str,
+    pub label: str,
+    priv name: str,
+    /// Other words that find it, worth less than its name.
+    priv also: str,
+}
+
+/// The most lines on offer, the most of one kind, and how much of what he types is looked at.
+pub const PALETTE_MOST: u64 = 40
+priv const PALETTE_KIND_MOST: u64 = 8
+priv const PALETTE_IDLE_MOST: u64 = 5
+priv const PALETTE_WORDS: u64 = 6
+pub const PALETTE_QUERY: u64 = 80
+
+/// `also` holds public words only: whatever is put here can be found by typing.
+pub fn palette_item(kind: PaletteKind, key: str, label: str, also: str = "") -> PaletteItem {
+    PaletteItem { kind, key: key.clone(), label: label.clone(), name: fold_text(label), also: fold_text(also) }
+}
+
+/// His games by name, the ones he played last first. Hidden ones and repeated copies stay out.
+pub fn DesktopShell.palette_games(s: DesktopShell) -> Vec<PaletteItem> {
+    let lib = s.library
+    let recent: Vec<u64> = []
+    for i in 0..lib.games.len() {
+        let g = lib.games[i].summary
+        if g.is_hidden || lib.games[i].is_secondary_duplicate || g.last_activity.is_empty() { continue }
+        let at = recent.len()
+        while at > 0 && lib.games[recent[at - 1]].summary.last_activity.cmp(g.last_activity) is .Less { at -= 1 }
+        if at >= PALETTE_IDLE_MOST { continue }
+        let _ = try recent.insert(at, i)
+        recent.truncate(PALETTE_IDLE_MOST)
+    }
+    let out: Vec<PaletteItem> = [game_item(lib, i) for i in recent]
+    for i in 0..lib.games.len() {
+        if lib.games[i].summary.is_hidden || lib.games[i].is_secondary_duplicate || recent.contains(i) { continue }
+        out.push(game_item(lib, i))
+    }
+    out
+}
+
+priv fn game_item(lib: DesktopLibrary, i: u64) -> PaletteItem {
+    let g = lib.games[i].summary
+    PaletteItem { kind: .Game, key: "${g.id}", label: g.name.clone(), name: lib.keys[i].name.clone(), also: "" }
+}
+
+/// How well `word` names something inside `text`, both folded: 0 is not at all.
+priv fn word_score(word: str, text: str) -> u64 {
+    if word.is_empty() || text.len() < word.len() { return 0 }
+    if text == word { return 100 }
+    if text.starts_with(word) { return 90 }
+    if text.contains(" $word") { return 75 }
+    if text.contains(word) { return 50 }
+    // Letters in order, from the start of a word and close together: `gta` for `Grand Theft Auto`.
+    if word.len() < 2 { return 0 }
+    let best: u64 = 0
+    for from in 0..text.len() {
+        if text.byte(from) != word.byte(0) || (from > 0 && is_word_byte(text.byte(from - 1))) { continue }
+        let (at, seen, starts) = (from + 1, 1u64, 1u64)
+        while at < text.len() && seen < word.len() {
+            if text.byte(at) == word.byte(seen) {
+                if !is_word_byte(text.byte(at - 1)) { starts += 1 }
+                seen += 1
+            }
+            at += 1
+        }
+        if seen < word.len() { break }
+        let gaps = at - from - word.len()
+        let score = if starts == word.len() { 45 } else if gaps <= word.len() + 1 { 30 - std.num.min(20, gaps) } else { 0 }
+        best = std.num.max(best, score)
+    }
+    best
+}
+
+/// Every word he typed has to be there. Short names win over long ones with the same words.
+priv fn palette_score(words: Vec<str>, item: PaletteItem) -> u64 {
+    let total: u64 = 0
+    for word in words {
+        let score = std.num.max(word_score(word, item.name) * 2, word_score(word, item.also))
+        if score == 0 { return 0 }
+        total += score
+    }
+    total * 64 + 63 - std.num.min(63, item.name.len())
+}
+
+/// Positions in `items`, a kind at a time: the kind with the best match first, and in each the best first.
+pub fn palette_rank(items: Vec<PaletteItem>, query: str) -> Vec<u64> {
+    let words = [w.clone() for w in std.text.split_whitespace(fold_text(query[..query.floor_char_boundary(PALETTE_QUERY)]))]
+    words.truncate(PALETTE_WORDS)
+    let idle = words.is_empty()
+    let room = if idle { PALETTE_IDLE_MOST } else { PALETTE_KIND_MOST }
+    // One short sorted list per kind: a library of thousands is never sorted for eight lines.
+    let best: Vec<Vec<(u64, u64)>> = [[] for _ in PALETTE_KINDS]
+    for i in 0..items.len() {
+        let score = if idle { 1 } else { palette_score(words, items[i]) }
+        if score == 0 { continue }
+        let kind = PALETTE_KINDS.find_index({ k => k == items[i].kind }) ?? 0
+        let row = std.mem.take(mut best[kind])
+        let at = row.len()
+        while at > 0 && row[at - 1].0 < score { at -= 1 }
+        if at < room {
+            let _ = try row.insert(at, (score, i))
+            row.truncate(room)
+        }
+        best[kind] = move row
+    }
+    let order: Vec<u64> = [k for k in 0..PALETTE_KINDS.len() if !best[k].is_empty()]
+    order.sort_by { a, b => best[b][0].0.cmp(best[a][0].0) }
+    let out: Vec<u64> = []
+    for kind in order { for found in best[kind] { if out.len() < PALETTE_MOST { out.push(found.1) } } }
+    out
+}
