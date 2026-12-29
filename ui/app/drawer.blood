@@ -118,6 +118,17 @@ priv struct DrawerState {
     stamp: i64 = 0,
     x: f32 = 0.0,
     y: f32 = 0.0,
+    /// Wave 3 seam state (Captures, Journal + recovery drafts, Sync, Discord, Catalog, Theme generation).
+    journal_drafts_keeping: u64 = 0,
+    journal_entries: Vec<playcaddy.model.JournalEntry> = [],
+    journal_recovered_draft: Option<playcaddy.model.JournalDraft> = .None,
+    captures: Vec<playcaddy.model.CaptureItem> = [],
+    sync_status: playcaddy.model.SyncStatus = playcaddy.model.SyncStatus {},
+    sync_conflicts: Vec<playcaddy.model.SyncConflict> = [],
+    discord_state: playcaddy.model.DiscordPresenceState = playcaddy.model.DiscordPresenceState {},
+    catalog_entries: Vec<playcaddy.model.CatalogEntry> = [],
+    catalog_diff: Option<playcaddy.model.CapabilityDiff> = .None,
+    theme_commit: playcaddy.model.ThemeCommitGeneration = playcaddy.model.ThemeCommitGeneration {},
 }
 
 /// What the drawer asks the background service for.
@@ -165,6 +176,26 @@ priv enum DrawerAsk {
     Export { name: str, text: str },
     Import(str),
     Job(i64, bool),
+    // Frozen Wave 3 request dispatch seam (with generation, game_id, cancel).
+    CapturesScan { generation: u64, game_id: i64, cancel: bool = false },
+    CaptureOpen { generation: u64, game_id: i64, path: str },
+    JournalLoad { generation: u64, game_id: i64 },
+    JournalSave { generation: u64, entry_id: str, game_id: i64, game_sync_key: str, body_md: str, expected_revision: i64 },
+    JournalDelete { generation: u64, game_id: i64, entry_id: str, expected_revision: i64 },
+    JournalDraftSave { generation: u64, draft: playcaddy.model.JournalDraft },
+    JournalDraftRecover { generation: u64, game_id: i64 },
+    SyncConfigure { generation: u64, config: playcaddy.model.SyncConfig },
+    SyncNow { generation: u64, cancel: bool = false },
+    SyncListConflicts { generation: u64 },
+    SyncResolveConflict { generation: u64, conflict_id: str, resolution: playcaddy.model.SyncConflictResolution },
+    DiscordUpdate { generation: u64, config: playcaddy.model.DiscordConfig, presence: Option<playcaddy.model.DiscordPresenceState> = .None },
+    DiscordSetGameSuppress { generation: u64, game_id: i64, suppress: bool },
+    CatalogFetch { generation: u64, cancel: bool = false },
+    CatalogInspectDiff { generation: u64, entry_id: str },
+    CatalogAuthorizeInstall { generation: u64, entry_id: str, version: str, entry_sha256: str, cancel: bool = false },
+    CatalogPreviewTheme { generation: u64, theme_id: str, tokens: playcaddy.theme_engine.TokenSet },
+    CatalogAcceptTheme { generation: u64, expected_generation: u64, theme_id: str },
+    CatalogRevertTheme { generation: u64, expected_generation: u64 },
 }
 
 priv enum DrawerData {
@@ -201,6 +232,26 @@ priv enum DrawerData {
     Exclusions(Vec<playcaddy.db.ImportExclusion>),
     Told(str, bool),
     Done,
+    // Frozen Wave 3 response dispatch seam (with generation, game_id, progress, cancelled, error).
+    CapturesScanned { generation: u64, game_id: i64, progress: u64, total: u64, cancelled: bool, items: Vec<playcaddy.model.CaptureItem>, error: Option<str> },
+    CaptureOpened { generation: u64, game_id: i64, error: Option<str> },
+    JournalLoaded { generation: u64, game_id: i64, entries: Vec<playcaddy.model.JournalEntry>, error: Option<str> },
+    JournalSaved { generation: u64, game_id: i64, entry: Option<playcaddy.model.JournalEntry>, error: Option<str> },
+    JournalDeleted { generation: u64, game_id: i64, entry_id: str, error: Option<str> },
+    JournalDraftSaved { generation: u64, game_id: i64, ok: bool, error: Option<str> },
+    JournalDraftRecovered { generation: u64, game_id: i64, draft: Option<playcaddy.model.JournalDraft>, error: Option<str> },
+    SyncConfigured { generation: u64, status: playcaddy.model.SyncStatus, error: Option<str> },
+    SyncProgressed { generation: u64, progress: u64, total: u64, cancelled: bool, status: playcaddy.model.SyncStatus, error: Option<str> },
+    SyncConflictsListed { generation: u64, conflicts: Vec<playcaddy.model.SyncConflict>, error: Option<str> },
+    SyncConflictResolved { generation: u64, conflict_id: str, error: Option<str> },
+    DiscordUpdated { generation: u64, state: playcaddy.model.DiscordPresenceState, error: Option<str> },
+    DiscordGameSuppressUpdated { generation: u64, game_id: i64, suppressed: bool, error: Option<str> },
+    CatalogFetched { generation: u64, progress: u64, total: u64, cancelled: bool, entries: Vec<playcaddy.model.CatalogEntry>, error: Option<str> },
+    CatalogDiffInspected { generation: u64, entry_id: str, diff: Option<playcaddy.model.CapabilityDiff>, error: Option<str> },
+    CatalogInstallProgressed { generation: u64, entry_id: str, progress: u64, total: u64, cancelled: bool, error: Option<str> },
+    CatalogThemePreviewed { generation: u64, commit: playcaddy.model.ThemeCommitGeneration, error: Option<str> },
+    CatalogThemeAccepted { generation: u64, commit: playcaddy.model.ThemeCommitGeneration, error: Option<str> },
+    CatalogThemeReverted { generation: u64, commit: playcaddy.model.ThemeCommitGeneration, error: Option<str> },
 }
 
 priv fn drawer_ask(mut live: Live, move ask: DrawerAsk) { live.pending.push(.Drawer(move ask)) }
@@ -504,6 +555,71 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
         },
         .Told(text, bad) => drawer_note(mut live, text, bad),
         .Done => {},
+        .CapturesScanned { items, error, .. } => {
+            live.drawer.captures = items.clone()
+            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .CaptureOpened { error, .. } => if error is .Some(msg) { drawer_note(mut live, msg, true) },
+        .JournalLoaded { entries, error, .. } => {
+            live.drawer.journal_entries = entries.clone()
+            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .JournalSaved { entry, error, .. } => {
+            if entry is .Some(saved) {
+                live.drawer.journal_entries.retain { e => e.entry_id != saved.entry_id }
+                live.drawer.journal_entries.push(saved.clone())
+            }
+            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .JournalDeleted { entry_id, error, .. } => {
+            if error.is_none() { live.drawer.journal_entries.retain { e => e.entry_id != entry_id } }
+            else if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .JournalDraftSaved { error, .. } => {
+            if live.drawer.journal_drafts_keeping > 0 { live.drawer.journal_drafts_keeping -= 1 }
+            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .JournalDraftRecovered { draft, error, .. } => {
+            live.drawer.journal_recovered_draft = draft.clone()
+            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .SyncConfigured { status, error, .. } | .SyncProgressed { status, error, .. } => {
+            live.drawer.sync_status = status.clone()
+            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .SyncConflictsListed { conflicts, error, .. } => {
+            live.drawer.sync_conflicts = conflicts.clone()
+            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .SyncConflictResolved { conflict_id, error, .. } => {
+            if error.is_none() { live.drawer.sync_conflicts.retain { c => c.conflict_id != conflict_id } }
+            else if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .DiscordUpdated { state, error, .. } => {
+            live.drawer.discord_state = state.clone()
+            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .DiscordGameSuppressUpdated { game_id, suppressed, error, .. } => {
+            if error.is_none() && live.drawer.discord_state.game_id == .Some(game_id) {
+                live.drawer.discord_state.discord_suppress = suppressed
+            }
+            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .CatalogFetched { entries, error, .. } => {
+            live.drawer.catalog_entries = entries.clone()
+            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .CatalogDiffInspected { diff, error, .. } => {
+            live.drawer.catalog_diff = diff.clone()
+            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .CatalogInstallProgressed { error, .. } => if error is .Some(msg) { drawer_note(mut live, msg, true) },
+        .CatalogThemePreviewed { commit, error, .. }
+            | .CatalogThemeAccepted { commit, error, .. }
+            | .CatalogThemeReverted { commit, error, .. } => {
+            if error.is_none() { live.drawer.theme_commit = commit.clone() }
+            else if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
     }
     project(mut live)
 }

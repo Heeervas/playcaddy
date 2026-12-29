@@ -136,22 +136,29 @@ pub fn AppRuntime.plugins(app: AppRuntime) -> Vec<playcaddy.model.PluginManifest
     out
 }
 
-/// A plugin works only while its switch is on, and an external program only once he trusts it.
+/// A plugin works only while its switch is on, and an external program only once he trusts it
+/// (including digest-bound version + entry SHA-256 verification when a consent record exists).
+/// Computes the on-disk file hash BEFORE opening SQLite (SP-13).
 priv fn plugin_allowed(app: AppRuntime, manifest: playcaddy.model.PluginManifest) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let actual_sha256: Option<str> = if manifest.runtime == .TrustedWorker {
+        entry_file_sha256(std.path.join(app.plugins_dir, manifest.id), manifest)
+    } else {
+        .None
+    }
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
-    switched_on(mut db, manifest) catch { _ => fail AppError.Database }
+    switched_on(mut db, manifest, actual_sha256, true) catch { _ => fail AppError.Database }
 }
 
-priv fn switched_on(mut db: playcaddy.db.Database, manifest: playcaddy.model.PluginManifest) -> bool needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+priv fn switched_on(
+    mut db: playcaddy.db.Database,
+    manifest: playcaddy.model.PluginManifest,
+    actual_sha256: Option<str> = .None,
+    verify_digest: bool = false,
+) -> bool needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     let enabled = std.json.decode<Vec<str>>(playcaddy.db.get_setting(mut db, ENABLED)? ?? "[]") ?? []
     if !enabled.contains(manifest.id) { return false }
-    if playcaddy.db.get_setting(mut db, BUNDLED_WORKERS)? is .Some(raw) {
-        let bundled = std.json.decode<Vec<str>>(raw) ?? return false
-        if needs_new_consent(manifest, bundled) { return false }
-    }
-    let trusted = std.json.decode<Vec<str>>(playcaddy.db.get_setting(mut db, CONSENTS)? ?? "[]") ?? []
-    playcaddy.plugins.can_start(manifest, trusted.contains(manifest.id))
+    check_worker_consent_admission(mut db, manifest, actual_sha256, verify_digest)?
 }
 
 /// Opens the game's own folder in Explorer. A folder is never run, and a file is refused.

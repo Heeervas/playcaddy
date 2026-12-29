@@ -286,6 +286,19 @@ pub fn count_game_sessions(mut db: Database, game_id: i64, native_only: bool) ->
 // playtime_adjustments
 // ---------------------------------------------------------------------------
 
+priv fn make_adjustment_sync_id(
+    id: i64,
+    game_id: i64,
+    delta_s: i64,
+    created_at: str,
+    wall_ns: i64,
+    mono_ns: u64,
+) -> str {
+    let seed = "playcaddy:adjustment:v3:$id:$game_id:$delta_s:$created_at:$wall_ns:$mono_ns"
+    let hex = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(seed)))
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+}
+
 pub fn insert_playtime_adjustment(
     mut db: Database,
     game_id: i64,
@@ -294,25 +307,49 @@ pub fn insert_playtime_adjustment(
 ) -> PlaytimeAdjustmentRecord needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     db.sync_clock()
     let created_at = now_rfc3339()
-    let params: Vec<bsqlite.OwnedVal> = [
-        val_i64(game_id),
-        val_i64(delta_s),
-        val_opt_text_nonempty(reason),
-        val_text(created_at),
-    ]
-    let _ = db_exec_params(
-        mut db,
-        "INSERT INTO playtime_adjustments(game_id, delta_s, reason, created_at) VALUES (?, ?, ?, ?)",
-        params.view_of(),
-        "insert_playtime_adjustment",
-    )?
-    PlaytimeAdjustmentRecord {
-        id: db_last_insert_rowid(db),
-        game_id: game_id,
-        delta_s: delta_s,
-        reason: reason.clone(),
-        created_at: created_at,
-    }
+    let wall_ns = std.time.wall_ns()
+    let mono_ns = std.sys.Clock.now()
+    db.in_or_new_transaction({ mut tx: Database =>
+        let params: Vec<bsqlite.OwnedVal> = [
+            val_i64(game_id),
+            val_i64(delta_s),
+            val_opt_text_nonempty(reason),
+            val_text(created_at),
+            val_text(created_at),
+        ]
+        let _ = db_exec_params(
+            mut tx,
+            "INSERT INTO playtime_adjustments(game_id, delta_s, reason, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            params.view_of(),
+            "insert_playtime_adjustment",
+        )?
+        let id = db_last_insert_rowid(tx)
+        let sync_id = make_adjustment_sync_id(id, game_id, delta_s, created_at, wall_ns, mono_ns)
+        let _ = db_exec_params(
+            mut tx,
+            "UPDATE playtime_adjustments SET sync_id = ? WHERE id = ?",
+            [val_text(sync_id), val_i64(id)],
+            "stamp adjustment sync_id",
+        )?
+        let game_key = resolve_game_sync_key(mut tx, game_id)?
+        let dto = playcaddy.model.SyncAdjustmentDto {
+            sync_id: sync_id.clone(),
+            game_sync_key: game_key,
+            delta_s,
+            reason: reason.clone(),
+            created_at: created_at.clone(),
+            updated_at: created_at.clone(),
+            deleted_at: .None,
+        }
+        record_sync_outbox_if_enabled(mut tx, "playtime_adjustment", sync_id, 0, std.json.encode(dto), created_at)?
+        PlaytimeAdjustmentRecord {
+            id,
+            game_id,
+            delta_s,
+            reason: reason.clone(),
+            created_at: created_at.clone(),
+        }
+    })?
 }
 
 pub fn list_playtime_adjustments(
@@ -322,7 +359,7 @@ pub fn list_playtime_adjustments(
     let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
     let rows = db_query_params(
         mut db,
-        "SELECT id, game_id, delta_s, reason, created_at FROM playtime_adjustments WHERE game_id = ? ORDER BY created_at DESC, id DESC",
+        "SELECT id, game_id, delta_s, reason, created_at FROM playtime_adjustments WHERE game_id = ? AND deleted_at IS NULL ORDER BY created_at DESC, id DESC",
         params.view_of(),
         "list_playtime_adjustments",
     )?
@@ -343,22 +380,59 @@ pub fn sum_playtime_adjustments_s(mut db: Database, game_id: i64) -> i64 needs {
     let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
     let rows = db_query_params(
         mut db,
-        "SELECT COALESCE(SUM(delta_s), 0) FROM playtime_adjustments WHERE game_id = ?",
+        "SELECT COALESCE(SUM(delta_s), 0) FROM playtime_adjustments WHERE game_id = ? AND deleted_at IS NULL",
         params.view_of(),
         "sum_playtime_adjustments_s",
-    )?
+    ) catch { e => {
+        // Pre-migration v1/v2 snapshots remain readable after rollback; never retry v3 unfiltered.
+        if !(e is .NotFound(_)) || db.schema_version()? >= 3 { fail e }
+        db_query_params(
+            mut db,
+            "SELECT COALESCE(SUM(delta_s), 0) FROM playtime_adjustments WHERE game_id = ?",
+            params.view_of(),
+            "pre-v3 snapshot adjustments",
+        )?
+    } }
     match rows.get(0u64) {
         .Some(r) => col_i64(r, 0u64),
         .None => 0i64,
     }
 }
 
+/// Soft-deletes a playtime adjustment (sets `deleted_at` + `updated_at`) and records a sync tombstone
+/// when Sync is enabled, preserving tombstones across devices instead of physical deletion.
 pub fn delete_playtime_adjustment(mut db: Database, adjustment_id: i64) needs { std.sys.Fs } fails { DbError } {
-    let params: Vec<bsqlite.OwnedVal> = [val_i64(adjustment_id)]
-    let affected = db_exec_params(mut db, "DELETE FROM playtime_adjustments WHERE id = ?", params.view_of(), "delete_playtime_adjustment")?
-    if affected == 0i64 {
-        fail .NotFound { entity: "playtime_adjustment id=$adjustment_id" }
-    }
+    db.in_or_new_transaction({ mut tx: Database =>
+        let rows = db_query_params(
+            mut tx,
+            "SELECT game_id, delta_s, created_at, sync_id FROM playtime_adjustments WHERE id = ? AND deleted_at IS NULL",
+            [val_i64(adjustment_id)],
+            "lookup playtime_adjustment",
+        )?
+        let .Some(row) = rows.get(0u64) else {
+            fail DbError.NotFound { entity: "playtime_adjustment id=$adjustment_id" }
+        }
+        let game_id = col_i64(row, 0u64)
+        let delta_s = col_i64(row, 1u64)
+        let created_at = col_str(row, 2u64)
+        let existing_sync_id = col_str(row, 3u64)
+        let now = db_now_iso(mut tx)?
+        let sync_id = if existing_sync_id.is_empty() {
+            make_adjustment_sync_id(adjustment_id, game_id, delta_s, created_at, 0, 0)
+        } else {
+            existing_sync_id
+        }
+        let affected = db_exec_params(
+            mut tx,
+            "UPDATE playtime_adjustments SET sync_id = ?, updated_at = ?, deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+            [val_text(sync_id), val_text(now), val_text(now), val_i64(adjustment_id)],
+            "delete_playtime_adjustment",
+        )?
+        if affected == 0i64 {
+            fail DbError.NotFound { entity: "playtime_adjustment id=$adjustment_id" }
+        }
+        record_sync_tombstone_if_enabled(mut tx, SyncTombstoneInput { entity_kind: "playtime_adjustment", entity_key: sync_id.clone(), sync_id, now_iso: now })?
+    })?
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +605,9 @@ pub fn set_setting(mut db: Database, key: str, value_json: str) needs { std.sys.
         params.view_of(),
         "set_setting",
     )?
+    if is_portable_setting_key(key) {
+        record_sync_outbox_if_enabled(mut db, "setting_portable", key, 0, value_json)?
+    }
 }
 
 pub fn get_setting(mut db: Database, key: str) -> Option<str> needs { std.sys.Fs } fails { DbError } {
@@ -557,4 +634,166 @@ pub fn list_settings(mut db: Database) -> Vec<SettingRecord> needs { std.sys.Fs 
 pub fn delete_setting(mut db: Database, key: str) needs { std.sys.Fs } fails { DbError } {
     let params: Vec<bsqlite.OwnedVal> = [val_text(key)]
     let _ = db_exec_params(mut db, "DELETE FROM settings WHERE key = ?", params.view_of(), "delete_setting")?
+}
+
+// ---------------------------------------------------------------------------
+// Transactional Sync Outbox & Tombstone Hooks (Schema v3)
+// ---------------------------------------------------------------------------
+
+priv fn db_now_iso(mut db: Database) -> str needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(mut db, "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')", "current db utc timestamp")?
+    if rows.get(0u64) is .Some(r) {
+        let s = col_str(r, 0u64)
+        if !s.is_empty() { return s }
+    }
+    "1970-01-01T00:00:00Z"
+}
+
+priv fn sync_enabled(mut db: Database) -> bool needs { std.sys.Fs } fails { DbError } {
+    get_setting(mut db, "sync.enabled")? == .Some("true")
+}
+
+/// Strictly positive allowlist of portable setting keys that may enter `sync_outbox`.
+/// NEVER allows secrets, tokens, scripts, local paths, trusted-worker consents, or sync.* keys.
+priv fn is_portable_setting_key(key: str) -> bool {
+    if key.starts_with("discord.suppress/") { return true }
+    key is "general.start_view"
+        | "appearance.desktop_theme_id"
+        | "appearance.fullscreen_theme_id"
+        | "appearance.brand_style"
+        | "appearance.visible_fields"
+        | "appearance.list_columns"
+        | "appearance.dossier_sections"
+        | "appearance.reduced_motion"
+        | "appearance.high_contrast"
+        | "appearance.font_scale"
+        | "appearance.use_acrylic_backdrop"
+        | "library.hide_secondary_duplicates"
+        | "library.default_sort_field"
+        | "library.default_sort_dir"
+}
+
+/// Resolves a stable cross-device game identity (legacy GUID or canonical store identity).
+/// Falls back to `local:<id>` only when neither GUID nor store source exists yet.
+priv fn resolve_game_sync_key(mut db: Database, game_id: i64) -> str needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut db, "SELECT legacy_guid FROM games WHERE id = ?", [val_i64(game_id)], "resolve game guid")?
+    if rows.get(0u64) is .Some(r) {
+        let guid = col_str(r, 0u64).trim()
+        if !guid.is_empty() { return "guid:$guid" }
+    }
+    let src = db_query_params(
+        mut db,
+        "SELECT plugin_id, store_game_id FROM game_sources WHERE game_id = ? ORDER BY plugin_id, store_game_id LIMIT 1",
+        [val_i64(game_id)],
+        "resolve game source key",
+    )?
+    if src.get(0u64) is .Some(r) {
+        let p = col_str(r, 0u64).trim()
+        let sid = col_str(r, 1u64).trim()
+        if !p.is_empty() && !sid.is_empty() { return "store:$p:$sid" }
+    }
+    "local:$game_id"
+}
+
+/// Allocates the next monotonic `(device_id, seq, timestamp)` causal marker in `sync_state`.
+/// Device ID is an opaque SHA-256-derived identifier — NEVER OS hostname or hardware serial.
+priv fn next_sync_marker(mut db: Database, now_iso: str) -> (str, i64, str) needs { std.sys.Fs } fails { DbError } {
+    let now = if now_iso.trim().is_empty() { db_now_iso(mut db)? } else { now_iso.trim().clone() }
+    let dev_rows = db_query_params(mut db, "SELECT value_json FROM sync_state WHERE key = ?", [val_text("device_id")], "read sync device_id")?
+    let device_id = if dev_rows.get(0u64) is .Some(r) {
+        std.json.decode<str>(col_str(r, 0u64)) ?? ""
+    } else { "" }
+    if device_id.is_empty() {
+        let hex = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("playcaddy:device:v3:$now:${db_last_insert_rowid(db)}")))
+        device_id = "dev-${hex[0..16]}"
+        let _ = db_exec_params(
+            mut db,
+            "INSERT INTO sync_state(key, value_json) VALUES ('device_id', ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            [val_text(std.json.encode(device_id))],
+            "persist sync device_id",
+        )?
+    }
+    let seq_rows = db_query_params(mut db, "SELECT value_json FROM sync_state WHERE key = ?", [val_text("mutation_seq")], "read sync mutation_seq")?
+    let seq = if seq_rows.get(0u64) is .Some(r) {
+        (std.json.decode<i64>(col_str(r, 0u64)) ?? 0i64) + 1i64
+    } else { 1i64 }
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO sync_state(key, value_json) VALUES ('mutation_seq', ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        [val_text(std.json.encode(seq))],
+        "advance sync mutation_seq",
+    )?
+    (device_id, seq, now)
+}
+
+/// Records an entry in `sync_outbox` inside the caller's transaction when `sync.enabled` is true.
+/// Zero-cost no-op when Sync is disabled.
+priv fn record_sync_outbox_if_enabled(
+    mut db: Database,
+    entity_kind: str,
+    entity_key: str,
+    base_rev: i64,
+    payload_json: str,
+    now_iso: str = "",
+) needs { std.sys.Fs } fails { DbError } {
+    if !sync_enabled(mut db)? { return }
+    let (device_id, seq, now) = next_sync_marker(mut db, now_iso)?
+    let mutation_id = "$device_id:$seq"
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO sync_outbox(mutation_id, entity_kind, entity_key, base_rev, payload_json, created_at, flushed_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+        [
+            val_text(mutation_id),
+            val_text(entity_kind),
+            val_text(entity_key),
+            val_i64(base_rev),
+            val_text(payload_json),
+            val_text(now),
+        ],
+        "record_sync_outbox",
+    )?
+}
+
+priv struct SyncTombstoneInput {
+    entity_kind: str,
+    entity_key: str,
+    sync_id: str,
+    now_iso: str = "",
+}
+
+/// Records an independent tombstone in `sync_tombstones` AND an outbox deletion entry when `sync.enabled` is true.
+/// Independent of `ON DELETE CASCADE` on `games`/`sessions`.
+priv fn record_sync_tombstone_if_enabled(
+    mut db: Database,
+    tombstone: SyncTombstoneInput,
+) needs { std.sys.Fs } fails { DbError } {
+    if !sync_enabled(mut db)? { return }
+    let (device_id, seq, now) = next_sync_marker(mut db, tombstone.now_iso)?
+    let mutation_id = "$device_id:$seq"
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO sync_tombstones(entity_kind, entity_key, sync_id, deleted_at, device_id, seq) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(entity_kind, entity_key) DO UPDATE SET sync_id = excluded.sync_id, deleted_at = excluded.deleted_at, device_id = excluded.device_id, seq = excluded.seq",
+        [
+            val_text(tombstone.entity_kind),
+            val_text(tombstone.entity_key),
+            val_text(tombstone.sync_id),
+            val_text(now),
+            val_text(device_id),
+            val_i64(seq),
+        ],
+        "record_sync_tombstone",
+    )?
+    let payload = "{\"deleted\":true,\"sync_id\":${std.json.encode(tombstone.sync_id)},\"deleted_at\":${std.json.encode(now)}}"
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO sync_outbox(mutation_id, entity_kind, entity_key, base_rev, payload_json, created_at, flushed_at) VALUES (?, ?, ?, 0, ?, ?, NULL)",
+        [
+            val_text(mutation_id),
+            val_text(tombstone.entity_kind),
+            val_text(tombstone.entity_key),
+            val_text(payload),
+            val_text(now),
+        ],
+        "record_sync_tombstone_outbox",
+    )?
 }

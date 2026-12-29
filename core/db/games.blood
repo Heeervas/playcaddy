@@ -399,6 +399,7 @@ pub fn list_games(mut db: Database) -> Vec<playcaddy.model.GameRecord> needs { s
 pub fn delete_game(mut db: Database, game_id: i64) needs { std.sys.Fs } fails { DbError } {
     db.in_or_new_transaction({ mut tx: Database =>
         let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
+        let sync_key = resolve_game_sync_key(mut tx, game_id)?
         // Record duplicate groups containing this game before CASCADE deletes its membership rows.
         let grp_rows = db_query_params(
             mut tx,
@@ -418,6 +419,7 @@ pub fn delete_game(mut db: Database, game_id: i64) needs { std.sys.Fs } fails { 
             fail .NotFound { entity: "game id=$game_id" }
         }
         if game_id > last_removed(mut tx)? { set_setting(mut tx, LAST_REMOVED, "$game_id")? }
+        record_sync_tombstone_if_enabled(mut tx, SyncTombstoneInput { entity_kind: "game", entity_key: sync_key.clone(), sync_id: sync_key })?
 
         // Repair any affected duplicate groups so surviving games never vanish as orphaned secondaries.
         for group_id in affected_groups {
@@ -429,32 +431,48 @@ pub fn delete_game(mut db: Database, game_id: i64) needs { std.sys.Fs } fails { 
 pub fn set_game_favorite(mut db: Database, game_id: i64, is_favorite: bool) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     db.sync_clock()
     let now = now_rfc3339()
-    let params: Vec<bsqlite.OwnedVal> = [val_bool(is_favorite), val_text(now), val_i64(game_id)]
-    let affected = db_exec_params(
-        mut db,
-        "UPDATE games SET is_favorite = ?, modified = ? WHERE id = ?",
-        params.view_of(),
-        "set_game_favorite",
-    )?
-    if affected == 0i64 {
-        fail .NotFound { entity: "game id=$game_id" }
-    }
+    db.in_or_new_transaction({ mut tx: Database =>
+        let params: Vec<bsqlite.OwnedVal> = [val_bool(is_favorite), val_text(now), val_i64(game_id)]
+        let affected = db_exec_params(
+            mut tx,
+            "UPDATE games SET is_favorite = ?, modified = ? WHERE id = ?",
+            params.view_of(),
+            "set_game_favorite",
+        )?
+        if affected == 0i64 {
+            fail DbError.NotFound { entity: "game id=$game_id" }
+        }
+        let sync_key = resolve_game_sync_key(mut tx, game_id)?
+        let dto = playcaddy.model.SyncGameOverrideDto {
+            game_sync_key: sync_key.clone(),
+            is_favorite: .Some(is_favorite),
+        }
+        record_sync_outbox_if_enabled(mut tx, "game_override", sync_key, 0, std.json.encode(dto), now)?
+    })?
 }
 
 pub fn set_game_hidden(mut db: Database, game_id: i64, is_hidden: bool) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     db.sync_clock()
     let now = now_rfc3339()
-    let params: Vec<bsqlite.OwnedVal> = [val_bool(is_hidden), val_text(now), val_i64(game_id)]
-    let affected = db_exec_params(
-        mut db,
-        "UPDATE games SET is_hidden = ?, modified = ? WHERE id = ?",
-        params.view_of(),
-        "set_game_hidden",
-    )?
-    if affected == 0i64 {
-        fail .NotFound { entity: "game id=$game_id" }
-    }
-    if is_hidden { repair_groups_of(mut db, game_id)? }
+    db.in_or_new_transaction({ mut tx: Database =>
+        let params: Vec<bsqlite.OwnedVal> = [val_bool(is_hidden), val_text(now), val_i64(game_id)]
+        let affected = db_exec_params(
+            mut tx,
+            "UPDATE games SET is_hidden = ?, modified = ? WHERE id = ?",
+            params.view_of(),
+            "set_game_hidden",
+        )?
+        if affected == 0i64 {
+            fail DbError.NotFound { entity: "game id=$game_id" }
+        }
+        if is_hidden { repair_groups_of(mut tx, game_id)? }
+        let sync_key = resolve_game_sync_key(mut tx, game_id)?
+        let dto = playcaddy.model.SyncGameOverrideDto {
+            game_sync_key: sync_key.clone(),
+            is_hidden: .Some(is_hidden),
+        }
+        record_sync_outbox_if_enabled(mut tx, "game_override", sync_key, 0, std.json.encode(dto), now)?
+    })?
 }
 
 /// Updates `games.last_activity` (advancing only if `last_activity_iso` is newer or current value is empty).
@@ -584,7 +602,7 @@ pub fn list_game_candidates(
     let adj_map: Map<i64, i64> = Map.new()
     let adj_rows = db_query(
         mut db,
-        "SELECT game_id, COALESCE(SUM(delta_s), 0) FROM playtime_adjustments GROUP BY game_id",
+        "SELECT game_id, COALESCE(SUM(delta_s), 0) FROM playtime_adjustments WHERE deleted_at IS NULL GROUP BY game_id",
         "agg playtime adjustments",
     )?
     for r in adj_rows.rows {

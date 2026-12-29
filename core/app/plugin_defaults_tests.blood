@@ -32,3 +32,65 @@ test "plugin defaults: connecting a library preserves unrelated choices and work
         assert (try app.enable_store_library("unknown")).err() == .Some(.InvalidAction)
     }
 }
+
+@tag("db_native")
+test "digest-bound worker consent rejects replaced binary or changed version and clears on revocation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        std.sys.Fs.make_dir_all("/plugins/ludusavi/dist")?
+        std.sys.write_text("/plugins/ludusavi/dist/ludusavi-worker.exe", "v1-binary-bytes")?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        app.plugins_dir = "/plugins"
+        let manifest = playcaddy.model.PluginManifest {
+            id: "ludusavi",
+            name: "Ludusavi",
+            version: "1.0.0",
+            protocol: 1,
+            runtime: .TrustedWorker,
+            entry: "dist/ludusavi-worker.exe",
+            capabilities: ["games.read"],
+            network_hosts: [],
+            activation_events: [],
+            activation_actions: [],
+            ui_bindings: [],
+        }
+        let .Some(digest_v1) = entry_file_sha256("/plugins/ludusavi", manifest) else { assert false; return }
+        assert digest_v1.len() == 64
+
+        // Malformed digest is rejected fail-closed.
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert (try record_worker_consent_digest(mut db, playcaddy.model.WorkerConsentRecord {
+                plugin_id: "ludusavi", version: "1.0.0", entry_sha256: "short",
+            })).is_err()
+            record_worker_consent_digest(mut db, playcaddy.model.WorkerConsentRecord {
+                plugin_id: "ludusavi", version: "1.0.0", entry_sha256: digest_v1.clone(), granted_at: "2026-12-29T00:00:00Z",
+            })?
+            playcaddy.db.set_setting(mut db, ENABLED, r#"["ludusavi"]"#)?
+        }
+
+        // Exact matching binary + version is admitted.
+        assert plugin_allowed(app, manifest)?
+
+        // Changing version fails closed.
+        let v2 = manifest.clone()
+        v2.version = "2.0.0"
+        assert !plugin_allowed(app, v2)?
+
+        // Replacing binary bytes on disk fails closed immediately (never inherits old grant).
+        std.sys.write_text("/plugins/ludusavi/dist/ludusavi-worker.exe", "tampered-binary-bytes")?
+        assert !plugin_allowed(app, manifest)?
+
+        // Restoring original bytes re-admits, then revoking CONSENTS prunes WORKER_CONSENT_RECORDS.
+        std.sys.write_text("/plugins/ludusavi/dist/ludusavi-worker.exe", "v1-binary-bytes")?
+        assert plugin_allowed(app, manifest)?
+        app.save_settings([(CONSENTS.clone(), "[]")])?
+        assert !plugin_allowed(app, manifest)?
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_setting(mut db, WORKER_CONSENT_RECORDS)? == .Some("[]")
+        }
+    }
+}

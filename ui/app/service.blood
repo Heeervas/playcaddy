@@ -27,6 +27,9 @@ priv enum Work {
     Facets(FacetsAsk),
     /// Instead of anything asked before.
     Look(playcaddy.app.Look),
+    /// Wave 3 shutdown & lifecycle seam requests (in addition to `Work.Drawer(DrawerAsk)`).
+    DrainJournalDraft { generation: u64, draft: playcaddy.model.JournalDraft },
+    DiscordClear,
 }
 
 priv enum Update {
@@ -55,6 +58,10 @@ priv enum Update {
     Looks(Vec<playcaddy.app.PluginView>),
     /// These plugins finished a job, so what they show may have changed.
     PluginsWorked(Vec<(str, i64)>),
+    /// Wave 3 lifecycle responses.
+    JournalDraftDrained { generation: u64, game_id: i64, ok: bool },
+    SyncInvalidated { generation: u64 },
+    ThemeCommitUpdated(playcaddy.model.ThemeCommitGeneration),
 }
 
 priv enum ProcessRequest { Start(playcaddy.launch.LaunchPlan), Helper(playcaddy.launch.LaunchPlan), Poll, Stop(bool) }
@@ -102,7 +109,7 @@ priv fn service_error(app: playcaddy.app.AppRuntime, operation: str, error: play
 }
 
 priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: std.sync.Channel<Update>, clients: std.sys.EnvMap)
-    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs } fails { playcaddy.app.AppError } {
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.DiscordIpc } fails { playcaddy.app.AppError } {
     match work {
         .Begin(_) | .Finish | .Picker(_) | .Look(_) | .Library(_) | .Updater(_, _) => fail playcaddy.app.AppError.InvalidAction,
         .Install(_) | .Invoke { .. } if app.read_only => fail playcaddy.app.AppError.InvalidAction,
@@ -150,6 +157,14 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
         .Store(ask) => {
             let answer = provide { std.sys.Env.Fixed(clients.clone()) } { store_work(mut app, ask) }
             let _ = updates.send(.Drawer(move answer))
+        },
+        .DrainJournalDraft { generation, draft } => {
+            let ok = (try save_journal_draft_db(mut app, draft)).is_ok()
+            let _ = updates.send(.JournalDraftDrained { generation, game_id: draft.game_id, ok })
+        },
+        .DiscordClear => {
+            let _ = playcaddy.app.DiscordIpc.clear_activity(250)
+            playcaddy.app.DiscordIpc.disconnect()
         },
     }
 }
@@ -317,7 +332,7 @@ priv fn decode_logo(path: str) -> playcaddy.renderer.Picture needs { std.sys.Fs 
 /// Only startup can read the process environment. Pass the public PLAYCADDY_*_CLIENT_ID
 /// entries here; an unregistered distribution uses the browser and manual token entry.
 priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, art_work: std.sync.Channel<ArtJob>, clients: std.sys.EnvMap = std.sys.EnvMap.empty())
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.StorePlaces } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.DiscordIpc, playcaddy.app.StorePlaces } {
     loop {
         let .Some(.Begin(session)) = (try work.recv()).ok() else { break }
         let owned = session.take()
@@ -331,7 +346,7 @@ priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Up
 priv const PLUGIN_TURN: u64 = 2_000_000
 
 priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, art_work: std.sync.Channel<ArtJob>, clients: std.sys.EnvMap)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.StorePlaces } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.DiscordIpc, playcaddy.app.StorePlaces } {
     let scanner = playcaddy.app.ScannerService.new()
     let runner = playcaddy.app.PluginRunner.new()
     let updater = new_updater(playcaddy.app.LinkHost.own_exe())
@@ -473,6 +488,8 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
     }
     cancel_update(mut updater)
     app.stop_plugins(mut runner)
+    let _ = playcaddy.app.DiscordIpc.clear_activity(250)
+    playcaddy.app.DiscordIpc.disconnect()
 }
 
 // Only the ordered IDs and a change detector are needed between revisions.

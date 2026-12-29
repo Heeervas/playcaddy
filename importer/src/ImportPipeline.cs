@@ -24,7 +24,8 @@ public static class ImportPipeline
     private static readonly string[] OwnedPaths =
     [
         DatabaseFile, DatabaseFile + "-wal", DatabaseFile + "-shm", MediaFolder, RawExtensionsFolder,
-        ReportFile, FailedReportFile, StagingFolder, SnapshotFolder, PlayCaddyWriter.MigrationBackup,
+        ReportFile, FailedReportFile, StagingFolder, SnapshotFolder,
+        PlayCaddyWriter.MigrationBackup, PlayCaddyWriter.MigrationBackupV2,
     ];
 
     /// <summary>Returns null for a snapshot-only run, which has nothing to reconcile.</summary>

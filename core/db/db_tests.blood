@@ -450,18 +450,19 @@ test "db schema_v1 DDL matches contract invariants" {
 
 test "db pure regression checks: schema versions, session origin guard, playlist preservation, duplicate repair" {
     // 1. Schema version gate refuses newer/negative versions instead of downgrading
-    assert check_schema_version(0i64)? == .InitializeV2
+    assert check_schema_version(0i64)? == .InitializeV3
     assert check_schema_version(1i64)? == .UpgradeV1
-    assert check_schema_version(2)? == .EnsureFtsOnly
-    match (try check_schema_version(3i64)) {
+    assert check_schema_version(2i64)? == .UpgradeV2
+    assert check_schema_version(3i64)? == .EnsureFtsOnly
+    match (try check_schema_version(4i64)) {
         .Err(.UnsupportedSchemaVersion { found, supported }) => {
-            assert found == 3 && supported == 2
+            assert found == 4 && supported == 3
         }
         _ => assert false,
     }
     match (try check_schema_version(-1i64)) {
         .Err(.UnsupportedSchemaVersion { found, supported }) => {
-            assert found == -1 && supported == 2
+            assert found == -1 && supported == 3
         }
         _ => assert false,
     }
@@ -686,11 +687,13 @@ test "schema migration backs up v1, seeds both exclusion formats and keeps FTS a
         {
             let db = Database.open_file(path)?
             defer Database.close(move db)
-            assert db.schema_version()? == 2
+            assert db.schema_version()? == 3
             assert search_fts_game_ids(mut db, "Faro")? == [1]
             assert count_of(mut db, "SELECT count(*) FROM sessions WHERE sync_id IS NULL AND updated_at IS NULL AND deleted_at IS NULL")? == 1
             assert count_of(mut db, "SELECT count(*) FROM games WHERE volume_guid IS NULL")? == 1
             assert count_of(mut db, "SELECT count(*) FROM volume_mounts")? == 0
+            assert count_of(mut db, "SELECT count(*) FROM journal_entries")? == 0
+            assert count_of(mut db, "SELECT count(*) FROM sync_outbox")? == 0
             let items = list_exclusions(mut db)?
             assert items.len() == 3 && items[2].game_name == "Portal" && !items[2].excluded_at.is_empty()
             assert is_excluded(mut db, "epic-library", "Pack/A")? && is_excluded(mut db, "gog-library", "123")?
@@ -751,7 +754,7 @@ test "schema migration rolls back all additive DDL on a late seed failure and re
         }
         let db = Database.open_file(path)?
         defer Database.close(move db)
-        assert db.schema_version()? == 2 && list_exclusions(mut db)?.len() == 3
+        assert db.schema_version()? == 3 && list_exclusions(mut db)?.len() == 3
         assert std.sys.Fs.read("/playcaddy.v1.bak.sqlite")? == backup
     }
 }
@@ -775,5 +778,152 @@ test "schema migration refuses a blocked backup without modifying the v1 databas
         defer Database.close(move db)
         assert_v1_intact(mut db)?
         assert db_query(mut db, "PRAGMA table_info(import_exclusions)", "exclusions")?.rows.is_empty()
+    }
+}
+
+priv fn seed_v2(path: str) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let db = open_checked(path)?
+    defer Database.close(move db)
+    db.sync_clock()
+    db_exec(mut db, "PRAGMA journal_mode = WAL", "fixture v2 WAL")?
+    install_v2_tables(mut db, true)?
+    db_exec(mut db, "PRAGMA user_version = 2", "fixture v2 version")?
+    let _ = insert_game(mut db, sample_game("V2 Game", "guid-v2"))?
+    db_exec(mut db, "INSERT INTO sessions(game_id,started_at,duration_s,origin,sync_id) VALUES(1,'2026-02-01',120,'playcaddy',NULL)", "v2 session null1")?
+    db_exec(mut db, "INSERT INTO sessions(game_id,started_at,duration_s,origin,sync_id) VALUES(1,'2026-02-02',60,'playcaddy',NULL)", "v2 session null2")?
+    db_exec(mut db, "INSERT INTO playtime_adjustments(game_id,delta_s,reason,created_at) VALUES(1,300,'manual','2026-02-01')", "v2 adj")?
+}
+
+priv fn assert_v2_intact(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    assert db.schema_version()? == 2
+    assert db_query(mut db, "PRAGMA table_info(journal_entries)", "v2 no journal")?.rows.is_empty()
+    assert db_query(mut db, "PRAGMA table_info(sync_outbox)", "v2 no outbox")?.rows.is_empty()
+    assert !db_query(mut db, "PRAGMA table_info(playtime_adjustments)", "v2 adj cols")?.rows.any({ row => col_str(row, 1) == "deleted_at" })
+    assert get_game_by_guid(mut db, "guid-v2")?.name == "V2 Game"
+    assert count_of(mut db, "SELECT count(*) FROM playtime_adjustments")? == 1
+}
+
+@tag("db_native")
+test "schema v2 to v3 upgrade creates playcaddy.v2.bak.sqlite, adds v3 tables, unique partial index, and rolls back on failure" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let path = "/library_v2.sqlite"
+        seed_v2(path)?
+        {
+            // Inject duplicate non-NULL sessions.sync_id so idx_sessions_sync_id fails inside the v2->v3 transaction.
+            let db = open_checked(path)?
+            defer Database.close(move db)
+            db_exec(mut db, "INSERT INTO sessions(game_id,started_at,duration_s,origin,sync_id) VALUES(1,'2026-02-03',10,'playcaddy','dup-sync-id')", "dup1")?
+            db_exec(mut db, "INSERT INTO sessions(game_id,started_at,duration_s,origin,sync_id) VALUES(1,'2026-02-04',20,'playcaddy','dup-sync-id')", "dup2")?
+        }
+        match try Database.open_file(path) {
+            .Err(.Constraint { .. }) | .Err(.Sql { .. }) => {},
+            .Err(e) => fail e,
+            .Ok(db) => {
+                Database.close(move db)
+                assert false
+            },
+        }
+        // Backup playcaddy.v2.bak.sqlite was created and v2 DB rolled back cleanly with zero partial v3 DDL.
+        let bak_bytes = std.sys.Fs.read("/playcaddy.v2.bak.sqlite")?
+        assert !bak_bytes.is_empty()
+        {
+            let bak = Database.open_readonly("/playcaddy.v2.bak.sqlite")?
+            defer Database.close(move bak)
+            assert_v2_intact(mut bak)?
+        }
+        {
+            let db = open_checked(path)?
+            defer Database.close(move db)
+            assert_v2_intact(mut db)?
+            // Fix the injected duplicate sync_id and retry v2->v3 upgrade.
+            db_exec(mut db, "DELETE FROM sessions WHERE sync_id = 'dup-sync-id'", "repair dup sync_id")?
+        }
+        let db = Database.open_file(path)?
+        defer Database.close(move db)
+        assert db.schema_version()? == 3
+        assert std.sys.Fs.read("/playcaddy.v2.bak.sqlite")? == bak_bytes
+        // Multiple NULL sync_ids allowed; duplicate non-NULL sync_id rejected by unique partial index.
+        assert count_of(mut db, "SELECT count(*) FROM sessions WHERE sync_id IS NULL")? == 2
+        db_exec(mut db, "INSERT INTO sessions(game_id,started_at,duration_s,origin,sync_id) VALUES(1,'2026-02-05',30,'playcaddy','unique-1')", "u1")?
+        assert (try db_exec(mut db, "INSERT INTO sessions(game_id,started_at,duration_s,origin,sync_id) VALUES(1,'2026-02-06',30,'playcaddy','unique-1')", "u2")).is_err()
+        assert count_of(mut db, "SELECT count(*) FROM journal_entries")? == 0
+        assert count_of(mut db, "SELECT count(*) FROM sync_state")? == 0
+        assert count_of(mut db, "SELECT count(*) FROM sync_outbox")? == 0
+        assert count_of(mut db, "SELECT count(*) FROM sync_applied_ops")? == 0
+        assert count_of(mut db, "SELECT count(*) FROM sync_tombstones")? == 0
+        assert count_of(mut db, "SELECT count(*) FROM sync_conflicts")? == 0
+        assert sum_playtime_adjustments_s(mut db, 1)? == 300
+    }
+}
+
+@tag("db_native")
+test "playtime adjustments soft-delete and filter deleted_at IS NULL across runtime, games, and views" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let gid = insert_game(mut db, sample_game("Adjustments", "guid-adj"))?
+        let a1 = insert_playtime_adjustment(mut db, gid, 600, "bonus")?
+        let a2 = insert_playtime_adjustment(mut db, gid, 1200, "extra")?
+        assert list_playtime_adjustments(mut db, gid)?.len() == 2
+        assert sum_playtime_adjustments_s(mut db, gid)? == 1800
+
+        delete_playtime_adjustment(mut db, a2.id)?
+        // Row still exists in DB as a tombstone, excluded from all reads.
+        assert count_of(mut db, "SELECT count(*) FROM playtime_adjustments WHERE deleted_at IS NOT NULL")? == 1
+        assert list_playtime_adjustments(mut db, gid)?.len() == 1
+        assert list_playtime_adjustments(mut db, gid)?[0].id == a1.id
+        assert sum_playtime_adjustments_s(mut db, gid)? == 600
+        let cands = list_game_candidates(mut db, CandidateQuery.all())?
+        assert cands.len() == 1 && cands[0].summary.effective_playtime_s == 3600 + 600
+        let stats = load_library_stats(mut db, true, "2026-01")?
+        assert stats.total_playtime_s == 3600 + 600
+        // Double delete fails NotFound.
+        assert (try delete_playtime_adjustment(mut db, a2.id)) is .Err(.NotFound { .. })
+    }
+}
+
+@tag("db_native")
+test "journal repo CRUD, optimistic revision lock, tombstone survival on game delete, and transactional sync outbox" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let gid = insert_game(mut db, sample_game("Journal Game", "guid-journal-1"))?
+
+        // With sync disabled, mutations write zero outbox/tombstone rows.
+        set_game_favorite(mut db, gid, true)?
+        assert count_of(mut db, "SELECT count(*) FROM sync_outbox")? == 0
+
+        // Enable sync: mutations transactionally record outbox and tombstones.
+        set_setting(mut db, "sync.enabled", "true")?
+        // Non-portable secrets/paths must NEVER enter sync_outbox.
+        set_setting(mut db, "steam/secret", "\"top-secret\"")?
+        assert count_of(mut db, "SELECT count(*) FROM sync_outbox")? == 0
+
+        // Portable setting enters sync_outbox.
+        set_setting(mut db, "general.start_view", "3")?
+        assert count_of(mut db, "SELECT count(*) FROM sync_outbox WHERE entity_kind = 'setting_portable'")? == 1
+
+        // Favorite toggle enters sync_outbox.
+        set_game_favorite(mut db, gid, false)?
+        assert count_of(mut db, "SELECT count(*) FROM sync_outbox WHERE entity_kind = 'game_override'")? == 1
+
+        // Journal save + revision lock + list + delete.
+        let j1 = save_journal_entry(mut db, "entry-1", .Some(gid), "", "# First note", 0)?
+        assert j1.revision == 1 && j1.game_sync_key == "guid:guid-journal-1"
+        assert (try save_journal_entry(mut db, "entry-1", .Some(gid), "", "stale", 0)) is .Err(.Constraint { .. })
+        let j2 = save_journal_entry(mut db, "entry-1", .Some(gid), "", "# Updated", 1)?
+        assert j2.revision == 2 && list_journal_entries(mut db, gid)?.len() == 1
+        assert count_of(mut db, "SELECT count(*) FROM sync_outbox WHERE entity_kind = 'journal_entry'")? == 2
+
+        let del = delete_journal_entry(mut db, "entry-1", 2)?
+        assert del.revision == 3 && del.deleted_at.is_some()
+        assert list_journal_entries(mut db, gid)?.is_empty()
+        assert list_journal_entries(mut db, gid, true)?.len() == 1
+        assert count_of(mut db, "SELECT count(*) FROM sync_tombstones WHERE entity_kind = 'journal_entry'")? == 1
+
+        // Journal entry & tombstone survive local game deletion (ON DELETE SET NULL).
+        delete_game(mut db, gid)?
+        assert count_of(mut db, "SELECT count(*) FROM journal_entries WHERE entry_id = 'entry-1' AND game_id IS NULL AND game_sync_key = 'guid:guid-journal-1'")? == 1
+        assert count_of(mut db, "SELECT count(*) FROM sync_tombstones WHERE entity_kind = 'game' AND entity_key = 'guid:guid-journal-1'")? == 1
     }
 }
