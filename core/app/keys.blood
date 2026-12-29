@@ -396,13 +396,27 @@ priv fn cookie_pairs(header: std.Redacted<str>) -> Option<Vec<(str, std.Redacted
     .Some(pairs)
 }
 
+priv fn account_number(text: str) -> bool {
+    text.len() <= 20 && only(text, { c => std.text.is_ascii_digit(c) })
+}
+
+priv fn valid_ubi_id(text: str) -> bool {
+    text.len() <= 256 && only(text, { c => std.text.is_ascii_alnum(c) || c is '-' | '_' | '.' | '~' })
+}
+
 priv fn valid_session_token(spec: playcaddy.auth.StoreAuthSpec, value: std.Redacted<str>) -> bool {
     if spec.header == .Cookie { return has_auth_cookie(value) }
     if !valid_access_token(value) { return false }
+    let parts = spec.session_parts(value)
+    let credential: view str = parts.credential.expose()
+    if credential.len() < MIN_SECRET { return false }
     if spec.header == .XboxLive {
-        let text: view str = value.expose()
-        let .Ok(separator) = (try text.find(";")) else { return false }
-        if separator == 0 || text.len() - separator - 1 < MIN_SECRET || text[separator + 1..].contains(";") { return false }
+        let .Ok(separator) = (try credential.find(";")) else { return false }
+        if separator == 0 || credential.len() - separator - 1 < MIN_SECRET { return false }
+    }
+    if credential.len() != value.expose().len() {
+        if spec.header == .UbisoftTicket { return valid_ubi_id(parts.extra.expose()) }
+        return account_number(parts.extra.expose())
     }
     true
 }
@@ -510,18 +524,29 @@ priv fn give_store_handle(mut run: PluginRun, spec: playcaddy.auth.StoreAuthSpec
 priv fn add_session(m: playcaddy.model.PluginManifest, bare: WebRequest, spec: playcaddy.auth.StoreAuthSpec, session: StoreSession) -> Added {
     if playcaddy.plugins.authorize_https(m, bare.url).is_none() || !spec.api_hosts.contains(host_of(bare.url)) { return .Not(.HostNotAllowed) }
     let .Active { token, .. } = session else { return .Not(.PermissionDenied) }
+    if !valid_session_token(spec, token) { return .Not(.PermissionDenied) }
     let request = bare.clone()
-    for header in spec.session_headers(token) { request.headers.push(header.clone()) }
+    let parts = spec.session_parts(token)
     let secrets: Vec<std.Redacted<str>> = [token.clone()]
+    let extra: view str = parts.extra.expose()
+    if !extra.is_empty() {
+        secrets.push(parts.credential.clone())
+        secrets.push(parts.extra.clone())
+        if spec.header == .XboxLive && bare.url == "https://titlehub.xboxlive.com/users/me/titles/titlehistory/decoration/detail" {
+            request.url = "https://titlehub.xboxlive.com/users/xuid($extra)/titles/titlehistory/decoration/detail"
+        }
+        if spec.provider == "gog" && bare.url == "https://galaxy-library.gog.com/users/me/releases" {
+            request.url = "https://galaxy-library.gog.com/users/$extra/releases"
+        }
+    }
     if spec.header == .XboxLive {
-        // XBL3.0 carries the user hash and the ticket. Also redact the ticket alone.
-        let credential: view str = token.expose()
+        let credential: view str = parts.credential.expose()
         let .Ok(separator) = (try credential.find(";")) else { return .Not(.PermissionDenied) }
         secrets.push(std.Redacted.new(credential[separator + 1..].clone()))
     }
+    for header in spec.session_headers(token) { request.headers.push(header.clone()) }
     if spec.header == .Cookie {
         let .Some(pairs) = cookie_pairs(token) else { return .Not(.PermissionDenied) }
-        if !has_auth_cookie(token) { return .Not(.PermissionDenied) }
         // Redact every credential-bearing cookie regardless of length; exempt only known preference cookies.
         for (name, value) in pairs {
             if !value.expose().is_empty() && !is_nonsecret_cookie(name) { secrets.push(value.clone()) }

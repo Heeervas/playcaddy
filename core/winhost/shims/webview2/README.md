@@ -62,12 +62,15 @@ stays on disk until the next sign-in deletes it.
   third-party frame can open one. A popup to another `https://` page is still loaded, and a redirect
   from that page to the callback does count. The caller must therefore check the `state` value.
 - A callback navigation is cancelled first, and its URL is returned only if WebView2 confirms that.
-- A capture (`CAPTURE_RULES`) loads its page at top level and reads it once, when that navigation
-  completed and the page is still the source: a fixed script for Epic, PlayStation and Ubisoft, and
-  the cookie manager for Battle.net. Popups are dropped. Cookies that cannot be written in a header
+- Epic requires the exact launcher start address and a successful launcher user-agent override.
+  The localhost callback is cancelled, never a permitted destination. Store rules drop popups.
+- Other captures load their page at top level and read it once, when that navigation
+  completed and the page is still the source: a fixed script for EA, PlayStation and Ubisoft, and
+  the cookie manager for Battle.net. Cookies that cannot be written in a header
   are left out, and none at all is a failure.
-- PlayStation needs two pages. Its landing page is cancelled, and Sony's session page is opened from
-  the message loop, only after Sony's sign-in was shown.
+- PlayStation and EA need two pages. After the store's account page, the landing navigation is
+  cancelled. The message loop opens the session page in the same profile. EA's silent grant
+  must match the full pinned query; the interactive landing token is not used.
 - A callback in a frame is cancelled but not returned: a frame can be third-party content. A store
   that ends its sign-in inside a frame therefore times out.
 - A cancelled sign-in never returns a callback, even if it was already captured.

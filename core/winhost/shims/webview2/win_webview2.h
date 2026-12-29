@@ -22,20 +22,22 @@ extern "C" {
  */
 typedef enum pc_webview_capture {
     PC_WEBVIEW_CAPTURE_URL = 0,         /* The callback URL. Its page is never loaded. */
-    PC_WEBVIEW_CAPTURE_EPIC = 1,        /* The text of the page with the authorization code. */
+    PC_WEBVIEW_CAPTURE_EPIC = 1,        /* Launcher UA and cancelled localhost callback. */
     PC_WEBVIEW_CAPTURE_PLAYSTATION = 2, /* The text of Sony's session page, opened after sign-in. */
     PC_WEBVIEW_CAPTURE_UBISOFT = 3,     /* The login record in the page's local storage. */
-    PC_WEBVIEW_CAPTURE_BATTLENET = 4    /* The account site's cookies, as a Cookie header value. */
+    PC_WEBVIEW_CAPTURE_BATTLENET = 4,   /* The account site's cookies, as a Cookie header value. */
+    PC_WEBVIEW_CAPTURE_EA = 5           /* Silent token page opened after the interactive landing. */
 } pc_webview_capture;
 
 typedef struct pc_webview_auth_options {
     const char *start_url; /* Required, percent-encoded, https:// only, no user info or fragment. */
     /*
      * Required. Either playcaddy://auth/<provider>, or an https:// redirect URI with a path. No
-     * query or fragment, no "." or ".." segment and no %2e. The host and port must be written as
-     * Chromium reports them: lowercase, no final dot, no :443, no leading zeros, and no IPv6. It
-     * matches a whole URL up to its query or fragment. By default matching navigations are
-     * cancelled before making a request. Only the top-level page can complete sign-in.
+     * query (except the fixed EA token page) or fragment, no "." or ".." segment and no %2e.
+     * Write the host and port as Chromium reports them: lowercase, no final dot, no :443,
+     * no leading zeros, and no IPv6. Match up to the query or fragment, except EA which matches the entire URL.
+     * By default matching navigations are cancelled before making a request. Only the top-level
+     * page can complete sign-in.
      */
     const char *callback_prefix;
     const char *window_title; /* NULL means "PlayCaddy". */

@@ -95,7 +95,7 @@ test "deep link callbacks belong to their own provider" {
 }
 
 test "https callbacks must be exact enough to match a normalized URL" {
-    for prefix in ["https://localhost/launcher/authorized", "https://embed.gog.com/on_login_success", "https://example.com:8443/cb", "https://example.com/"] {
+    for prefix in ["https://localhost/other", "https://embed.gog.com/on_login_success", "https://example.com:8443/cb", "https://example.com/"] {
         assert callback_refusal(prefix) == AUTH_REACHED_HOST
     }
     for prefix in ["https://example.com", "https://Example.com/cb", "https://example.com:443/cb", "https://example.com/cb?x=1", "https://example.com/cb#x",
@@ -151,23 +151,24 @@ test "cancelling when nothing runs is harmless" {
     }
 }
 
-priv fn epic_body() -> WebViewAuthRequest {
-    WebViewAuthRequest { provider: "epic", start_url: "https://www.epicgames.com/id/login?redirectUrl=fixture",
+priv fn epic_redirect() -> WebViewAuthRequest {
+    WebViewAuthRequest { provider: "epic", start_url: "https://www.epicgames.com/id/login?responseType=code",
         callback_prefix: EPIC_CODE_PAGE.clone(), capture: .EpicCode }
 }
 
-test "pr7d: webview body capture is opt-in and limited to the Epic code document" {
-    let r = epic_body()
+test "pr7d: webview launcher mode accepts only the pinned Epic callback" {
+    let r = epic_redirect()
     assert auth_refusal(r) == AUTH_REACHED_HOST
-    for bad in [WebViewAuthRequest { provider: "other", ..epic_body() },
-        WebViewAuthRequest { start_url: "https://example.com/id/login?x", ..epic_body() },
-        WebViewAuthRequest { callback_prefix: "$EPIC_CODE_PAGE/other", ..epic_body() },
+    for bad in [WebViewAuthRequest { provider: "other", ..epic_redirect() },
+        WebViewAuthRequest { capture: .CallbackUrl, ..epic_redirect() },
+        WebViewAuthRequest { start_url: "https://example.com/id/login?x", ..epic_redirect() },
+        WebViewAuthRequest { callback_prefix: "$EPIC_CODE_PAGE/other", ..epic_redirect() },
         WebViewAuthRequest { capture: .EpicCode, ..sign_in() }] {
         assert auth_refusal(bad) == .Some(.Rejected(.InvalidCallback))
     }
-    let body = "{\n  \"authorizationCode\": \"example\"\n}"
-    assert valid_capture(r, body) && !valid_capture(sign_in(), body)
-    for bad in ["", "null", "$body trailing", "$EPIC_CODE_PAGE?code=example", " ".repeat(8192)] {
+    assert valid_capture(r, "https://localhost/launcher/authorized?code=example")
+    for bad in ["", "null", r#"{"authorizationCode":"example"}"#, "$EPIC_CODE_PAGE/other?code=example",
+        "https://localhost:443/launcher/authorized?code=example", "https://localhost.evil.example/launcher/authorized?code=example"] {
         assert !valid_capture(r, bad)
     }
     provide { PlatformHost.Mock(.SignIn { status: .Ok, callback: .Expected, residual_processes: 0, profile_deleted: false }) } {
@@ -175,7 +176,7 @@ test "pr7d: webview body capture is opt-in and limited to the Epic code document
     }
 }
 
-priv const CAPTURES: Vec<AuthCapture> = [.EpicCode, .PlayStationSession, .UbisoftLogin, .BattleNetCookies]
+priv const CAPTURES: Vec<AuthCapture> = [.EpicCode, .PlayStationSession, .UbisoftLogin, .BattleNetCookies, .EaToken]
 
 priv fn capturing(capture: AuthCapture) -> WebViewAuthRequest fails { Error } {
     let .Some(page) = capture_page(capture) else { fail Error.Rejected(.InvalidCallback) }
@@ -188,7 +189,7 @@ test "pr21: webview capture follows from the store and its page" {
         assert auth_capture(r.provider, r.callback_prefix) == capture && auth_refusal(r) == AUTH_REACHED_HOST
         assert auth_capture(r.provider, "${r.callback_prefix}/x") == .CallbackUrl && auth_capture("other", r.callback_prefix) == .CallbackUrl
     }
-    assert [c.to_u32() for c in CAPTURES] == [1u32, 2, 3, 4] && AuthCapture.CallbackUrl.to_u32() == 0
+    assert [c.to_u32() for c in CAPTURES] == [1u32, 2, 3, 4, 5] && AuthCapture.CallbackUrl.to_u32() == 0
     for (provider, callback) in [("xbox", "https://login.live.com/oauth20_desktop.srf"), ("ea", "https://www.ea.com/"), ("gog", "https://embed.gog.com/on_login_success"), ("ubisoft", "playcaddy://auth/ubisoft")] {
         assert auth_capture(provider, callback) == .CallbackUrl
     }
@@ -203,10 +204,9 @@ test "pr21: webview capture works only from start to end in its own store" {
         for other in CAPTURES {
             if other != capture { assert auth_refusal(WebViewAuthRequest { capture: other, ..capturing(capture)? }) == .Some(.Rejected(.InvalidCallback)) }
         }
-        // Only Epic's address has a part that can change.
         let longer = capturing(capture)?
         longer.start_url.push("&x=1")
-        assert (auth_refusal(longer) == AUTH_REACHED_HOST) == (capture == .EpicCode)
+        assert auth_refusal(longer) == .Some(.Rejected(.InvalidCallback))
     }
 }
 
@@ -223,7 +223,7 @@ test "pr21: webview capture returns what was read, and nothing when a browser or
         provide { PlatformHost.Mock(.SignIn { status: .Ok, callback: .Captured, residual_processes: 0, profile_deleted: false }) } {
             assert (try run_ondemand_auth_webview(r)).err() == .Some(.Contract(.RetainedAuthProfile))
         }
-        // The address of the page is never the answer.
+        if capture == .EpicCode { continue } // Only Epic returns the cancelled address.
         provide { PlatformHost.Mock(.SignIn { status: .Ok, callback: .Expected, residual_processes: 0, profile_deleted: true }) } {
             assert (try run_ondemand_auth_webview(r)).err() == .Some(.Contract(.InvalidAuthCallback))
         }
@@ -236,7 +236,7 @@ test "pr21: webview cookies have to be one header line" {
     for text in ["", "SESSION", "=x", "a=1;b=2", "a=1; ", "a=1; b", "a=1\r\nHost: x=y", "a=two words", "a=ñ", "{\"a\":\"b=c\"}; x", "a=${"x".repeat(8192)}"] {
         assert !valid_capture(r, text)
     }
-    for capture in [AuthCapture.PlayStationSession, .UbisoftLogin] {
+    for capture in [AuthCapture.PlayStationSession, .UbisoftLogin, .EaToken] {
         for text in ["", "null", "[]", "SESSION=x", "{\"a\":1} trailing"] { assert !valid_capture(capturing(capture)?, text) }
         assert valid_capture(capturing(capture)?, "{\"a\":1}")
     }

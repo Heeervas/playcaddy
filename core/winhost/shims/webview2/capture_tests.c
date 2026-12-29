@@ -39,6 +39,9 @@ static struct {
     int web_error;
     int references; /* Of the interfaces that were asked for. */
     bool cookies_supported;
+    bool fail_agent;
+    bool fail_cancel;
+    bool popup_handled;
 } fake;
 
 static HRESULT copy_text(const wchar_t *text, LPWSTR *out)
@@ -111,6 +114,9 @@ static HRESULT STDMETHODCALLTYPE settings_put(wv_settings *self, BOOL on) { (voi
 static HRESULT STDMETHODCALLTYPE settings_agent(wv_settings *self, LPCWSTR agent)
 {
     (void)self;
+    if (fake.fail_agent) {
+        return E_FAIL;
+    }
     fake.user_agent = agent;
     return S_OK;
 }
@@ -158,7 +164,21 @@ typedef struct fake_navigation {
 } fake_navigation;
 
 static HRESULT STDMETHODCALLTYPE nav_uri(wv_navigation_args *self, LPWSTR *out) { return copy_text(((fake_navigation *)self)->uri, out); }
-static HRESULT STDMETHODCALLTYPE nav_cancel(wv_navigation_args *self, BOOL on) { ((fake_navigation *)self)->cancelled = on; return S_OK; }
+static HRESULT STDMETHODCALLTYPE nav_cancel(wv_navigation_args *self, BOOL on)
+{
+    if (fake.fail_cancel) {
+        return E_FAIL;
+    }
+    ((fake_navigation *)self)->cancelled = on;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE popup_handled(wv_new_window_args *self, BOOL on)
+{
+    (void)self;
+    fake.popup_handled = on;
+    return S_OK;
+}
+static const wv_new_window_args_vtbl POPUP = {.put_Handled = popup_handled};
 static HRESULT STDMETHODCALLTYPE nav_id(wv_navigation_args *self, UINT64 *out) { *out = ((fake_navigation *)self)->id; return S_OK; }
 static const wv_navigation_args_vtbl NAVIGATION = {.get_Uri = nav_uri, .put_Cancel = nav_cancel, .get_NavigationId = nav_id};
 
@@ -239,9 +259,7 @@ static bool denied(void)
 
 static void begin_rule(pc_webview_capture capture)
 {
-    begin(capture, capture == PC_WEBVIEW_CAPTURE_EPIC ? "https://www.epicgames.com/id/login?redirectUrl=x"
-                                                      : CAPTURE_RULES[capture].start,
-          CAPTURE_RULES[capture].callback);
+    begin(capture, CAPTURE_RULES[capture].start, CAPTURE_RULES[capture].callback);
 }
 
 static void test_callback_url(void)
@@ -252,11 +270,11 @@ static void test_callback_url(void)
     CHECK(go(L"https://login.live.com/oauth20_authorize.srf?client_id=x", 1, false));
     CHECK(go(L"https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize?x=1", 1, false));
     CHECK(go(L"https://login.live.com/ppsecure/post.srf", 2, false));
-    CHECK(!go(L"https://login.live.com/oauth20_desktop.srf#access_token=frame", 3, true));
+    CHECK(!go(L"https://login.live.com/oauth20_desktop.srf?code=frame", 3, true));
     CHECK(!session.finished);
     CHECK(!go(L"http://login.live.com/", 4, false));
-    CHECK(!go(L"https://login.live.com/oauth20_desktop.srf?lc=1033#access_token=x", 5, false));
-    CHECK(captured("https://login.live.com/oauth20_desktop.srf?lc=1033#access_token=x"));
+    CHECK(!go(L"https://login.live.com/oauth20_desktop.srf?lc=1033&code=example", 5, false));
+    CHECK(captured("https://login.live.com/oauth20_desktop.srf?lc=1033&code=example"));
     CHECK(!go(L"https://login.live.com/", 6, false)); /* Nothing loads after the end. */
     CHECK(strcmp(result.detail, "callback_received") == 0);
 
@@ -269,24 +287,75 @@ static void test_callback_url(void)
 
 static void test_epic(void)
 {
+    const wchar_t *callback = L"https://localhost/launcher/authorized?code=example";
     begin_rule(PC_WEBVIEW_CAPTURE_EPIC);
+    CHECK(strcmp(options.start_url, "https://www.epicgames.com/id/login?responseType=code") == 0);
     CHECK(SUCCEEDED(restrict_settings(&fake.webview, session.rule)));
-    CHECK(fake.user_agent != NULL && wcsstr(fake.user_agent, L"EpicGamesLauncher") != NULL);
+    CHECK(fake.user_agent != NULL && wcscmp(fake.user_agent,
+          L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) EpicGamesLauncher") == 0);
     CHECK(fake.references == 0);
-    CHECK(go(L"https://www.epicgames.com/id/login?redirectUrl=x", 1, false));
+    CHECK(go(L"https://www.epicgames.com/id/login?responseType=code", 1, false));
     done(1, TRUE);
-    CHECK(fake.script == NULL);
-    CHECK(go(L"https://www.epicgames.com/id/api/redirect?clientId=x", 2, false));
-    done(1, TRUE); /* An older document. */
-    CHECK(fake.script == NULL && !session.finished);
-    done(2, TRUE);
-    CHECK(fake.script != NULL);
-    on_script(&handler, S_OK, L"\"{\\\"authorizationCode\\\":\\\"abc\\\"}\"");
-    CHECK(captured("{\"authorizationCode\":\"abc\"}"));
+    CHECK(!is_allowed_nav_host(&session, callback));
+    CHECK(!go(callback, 2, true));
+    CHECK(!go(L"https://localhost/launcher/authorized/other?code=bad", 3, false));
+    CHECK(!go(L"https://localhost:443/launcher/authorized?code=bad", 4, false));
+    CHECK(!go(L"https://localhost.evil.example/launcher/authorized?code=bad", 5, false));
+    wv_new_window_args popup = {&POPUP};
+    on_new_window(&session, &popup);
+    CHECK(fake.popup_handled && fake.navigations == 0 && !session.finished);
+    CHECK(!go(callback, 6, false));
+    CHECK(captured("https://localhost/launcher/authorized?code=example"));
+    CHECK(fake.script == NULL && fake.cookie_url == NULL && !session.pending_page);
+    CHECK(!go(L"https://localhost/launcher/authorized?code=late", 7, false));
+    CHECK(captured("https://localhost/launcher/authorized?code=example"));
 
     begin_rule(PC_WEBVIEW_CAPTURE_EPIC);
-    CHECK(go(L"https://www.epicgames.com/id/api/redirect", 2, false));
-    CHECK(!go(L"https://www.epicgames.com/id/other", 3, false));
+    fake.fail_cancel = true;
+    go(callback, 1, false);
+    CHECK(session.finished && session.status != PC_OK && result.callback_url == NULL);
+
+    begin_rule(PC_WEBVIEW_CAPTURE_EPIC);
+    fake.fail_agent = true;
+    CHECK(FAILED(restrict_settings(&fake.webview, session.rule)) && fake.references == 0);
+    options.capture = PC_WEBVIEW_CAPTURE_URL;
+    CHECK(!options_are_valid(&options));
+    options.capture = PC_WEBVIEW_CAPTURE_EPIC;
+    options.start_url = "https://www.epicgames.com/id/login?responseType=code&extra=1";
+    CHECK(!options_are_valid(&options));
+}
+
+static void test_ea(void)
+{
+    const wchar_t *landing = L"https://www.ea.com/static-pages/auth.html#access_token=unused";
+    const wchar_t *silent = L"https://accounts.ea.com/connect/auth?client_id=ORIGIN_JS_SDK"
+                            L"&response_type=token&redirect_uri=nucleus:rest&prompt=none";
+    begin_rule(PC_WEBVIEW_CAPTURE_EA);
+    CHECK(!go(silent, 1, false));
+    CHECK(go(landing, 2, false) && session.landing == LANDING_AHEAD);
+    CHECK(go(L"https://signin.ea.com/login", 3, false));
+    CHECK(go(landing, 4, true) && session.landing == LANDING_AHEAD);
+    CHECK(go(L"https://www.ea.com/static-pages/auth.html.evil", 5, false));
+    CHECK(session.landing == LANDING_AHEAD && !go(landing, 6, false));
+    CHECK(session.landing == LANDING_REACHED && fake.navigations == 0);
+    open_capture_page(&session);
+    CHECK(fake.navigations == 1 && wcscmp(fake.opened, silent) == 0);
+    CHECK(!go(silent, 7, true));
+    CHECK(!go(L"https://accounts.ea.com/connect/auth?prompt=none", 8, false));
+    CHECK(go(silent, 9, false));
+    done(6, FALSE);
+    CHECK(fake.script == NULL && !session.finished);
+    done(9, TRUE);
+    CHECK(fake.script != NULL && wcscmp(fake.script, PAGE_TEXT) == 0);
+    on_script(&handler, S_OK, L"\"{\\\"access_token\\\":\\\"fixture\\\"}\"");
+    CHECK(captured("{\"access_token\":\"fixture\"}"));
+
+    begin_rule(PC_WEBVIEW_CAPTURE_EA);
+    CHECK(go(L"https://accounts.ea.com/connect/auth", 1, false));
+    CHECK(!go(landing, 2, false));
+    open_capture_page(&session);
+    CHECK(go(silent, 3, false));
+    CHECK(!go(L"https://accounts.ea.com/other", 4, false));
     CHECK(denied());
 }
 
@@ -475,20 +544,20 @@ static void test_nav_host_allowlist(void)
 
 static void test_options(void)
 {
-    for (int capture = PC_WEBVIEW_CAPTURE_EPIC; capture <= PC_WEBVIEW_CAPTURE_BATTLENET; capture++) {
+    for (int capture = PC_WEBVIEW_CAPTURE_EPIC; capture <= PC_WEBVIEW_CAPTURE_EA; capture++) {
         begin_rule((pc_webview_capture)capture);
         options.callback_prefix = "https://evil.example/cb";
         CHECK(!options_are_valid(&options));
         begin_rule((pc_webview_capture)capture);
         options.start_url = "https://evil.example/login?x";
         CHECK(!options_are_valid(&options));
-        for (int other = PC_WEBVIEW_CAPTURE_EPIC; other <= PC_WEBVIEW_CAPTURE_BATTLENET; other++) {
+        for (int other = PC_WEBVIEW_CAPTURE_EPIC; other <= PC_WEBVIEW_CAPTURE_EA; other++) {
             options.start_url = CAPTURE_RULES[capture].start;
             options.capture = (pc_webview_capture)other;
             CHECK(options_are_valid(&options) == (other == capture));
         }
     }
-    options.capture = (pc_webview_capture)5;
+    options.capture = (pc_webview_capture)6;
     CHECK(!options_are_valid(&options));
     options.capture = (pc_webview_capture)-1;
     CHECK(!options_are_valid(&options));
@@ -498,6 +567,7 @@ int main(void)
 {
     test_callback_url();
     test_epic();
+    test_ea();
     test_playstation();
     test_ubisoft();
     test_battlenet();
