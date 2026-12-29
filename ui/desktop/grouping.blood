@@ -1,7 +1,20 @@
+/// Collapsible grouping of the library. It only arranges what the current view, filters and store pills
+/// already let through, and it is the one place that knows where every line of a grouped library stands:
+/// drawing, keyboard, range selection, art requests and the scrollbar all read the same lines.
 namespace playcaddy.desktop
 
 @derive(Copy, Eq)
 pub enum GroupBy { None, Store, Completion, Platform, Category, CriticBand, ReleaseYear, Drive }
+
+/// In the order `Agrupar` offers them.
+pub const GROUPINGS: [GroupBy; 8] = [.None, .Store, .Completion, .Platform, .Category, .CriticBand, .ReleaseYear, .Drive]
+
+pub fn group_name(by: GroupBy) -> str {
+    match by {
+        .None => "none", .Store => "store", .Completion => "completion", .Platform => "platform",
+        .Category => "category", .CriticBand => "critic", .ReleaseYear => "year", .Drive => "drive",
+    }
+}
 
 @derive(Eq)
 pub struct GroupHeader {
@@ -14,9 +27,519 @@ pub struct GroupHeader {
 @derive(Eq)
 pub enum VisibleRow { Header(GroupHeader), Game(i64) }
 
+/// One drawn line: a heading, or the covers `first..end` of `ordered_game_ids`.
+@derive(Copy, Eq)
+pub struct GroupLine {
+    pub top: f32,
+    /// Its place in `rows`: the heading itself, or the first game of the line.
+    pub row: u64,
+    pub first: u64,
+    pub end: u64,
+}
+
+pub fn GroupLine.is_header(line: GroupLine) -> bool { line.first == line.end }
+
 @derive(Eq)
 pub struct GroupedViewport {
     pub group_by: GroupBy = .None,
     pub rows: Vec<VisibleRow> = [],
+    /// Games that can be seen, in the order they are drawn. Never one of a collapsed group.
     pub ordered_game_ids: Vec<i64> = [],
+    pub lines: Vec<GroupLine> = [],
+    /// Of all lines together.
+    pub height: f32 = 0.0,
+    pub cols: u64 = 1,
+    pub pitch: f32 = 1.0,
+    /// The heading that has the keyboard, while no game does.
+    pub cursor: Option<str> = .None,
+    /// Games of every group, open or not.
+    pub total: u64 = 0,
+    /// Grows with every change, so a copy knows when it is old.
+    pub revision: u64 = 0,
+}
+
+pub const GROUP_HEAD: f32 = 44.0
+
+/// Where one game belongs. Lower `rank` first, then by name; a group for "nothing known" ranks last.
+@derive(Eq)
+pub struct GroupTag { pub key: str, pub label: str, pub rank: i64 = 0 }
+
+/// What the shell's own rows do not say of a game, already in the words he reads.
+@derive(Eq)
+pub struct GroupFacts {
+    pub completion: str = "",
+    pub platform: str = "",
+    pub category: str = "",
+    /// "C:", or empty for a game without a folder.
+    pub drive: str = "",
+}
+
+priv const LAST: i64 = 1_000_000
+
+priv fn named_tag(name: str, missing: str) -> GroupTag {
+    let label = name.trim()
+    if label.is_empty() { GroupTag { key: "", label: missing.clone(), rank: LAST } }
+    else { GroupTag { key: std.text.lower(label), label } }
+}
+
+/// The drive of a Windows path, or nothing for a path without one.
+pub fn drive_of(path: str) -> str {
+    let text = path.trim()
+    if text.len() < 2 || text.byte(1) != ':' { return "" }
+    let letter = std.text.upper(text[..1])
+    if letter.byte(0) >= 'A' && letter.byte(0) <= 'Z' { "$letter:" } else { "" }
+}
+
+/// `date` is ISO. Newest year first.
+priv fn year_tag(date: str, missing: str) -> GroupTag {
+    let year = if date.len() >= 4 && date.is_char_boundary(4) { std.text.parse_i64(date[..4]) ?? 0 } else { 0 }
+    if year > 0 {
+        return GroupTag { key: "$year", label: "$year", rank: -year }
+    }
+    GroupTag { key: "", label: missing.clone(), rank: LAST }
+}
+
+/// Best scores first, in the same bands of ten as the filter panel.
+priv fn critic_tag(score: Option<i64>, words: DesktopLabels) -> GroupTag {
+    let band = score_band(score)
+    if band > 9 { return GroupTag { key: "", label: words.no_score.clone(), rank: LAST } }
+    GroupTag { key: "$band", label: if band == 9 { words.best_scores.clone() } else { "${band * 10}–${band * 10 + 9}" }, rank: 9 - band.to_i64() }
+}
+
+/// What a group is remembered by: the same key means something else in another grouping.
+priv fn fold_key(by: GroupBy, key: str) -> str { "${group_name(by)}=$key" }
+
+/// `tags` is parallel to `ids`. The order inside a group is the order of `ids`.
+pub fn arrange(by: GroupBy, ids: [i64], tags: [GroupTag], folded: Set<str>) -> GroupedViewport {
+    let at: Map<str, u64> = []
+    let heads: Vec<GroupTag> = []
+    let members: Vec<Vec<i64>> = []
+    for i in 0..ids.len() {
+        let key = tags[i].key
+        if at.lookup(key) is .Some(group) {
+            members[group].push(ids[i])
+            continue
+        }
+        at.insert(key.clone(), heads.len())
+        heads.push(tags[i].clone())
+        members.push([ids[i]])
+    }
+    let order = [i for i in 0..heads.len()]
+    order.sort_by { a, b => if heads[a].rank != heads[b].rank { heads[a].rank.cmp(heads[b].rank) } else { std.text.cmp(std.text.lower(heads[a].label), std.text.lower(heads[b].label)) } }
+    let out = GroupedViewport { group_by: by, total: ids.len() }
+    for group in order {
+        let head = heads[group]
+        let collapsed = folded.contains(fold_key(by, head.key))
+        out.rows.push(.Header(GroupHeader { key: head.key.clone(), label: head.label.clone(), count: members[group].len(), collapsed }))
+        if collapsed { continue }
+        for id in members[group] {
+            out.rows.push(.Game(id))
+            out.ordered_game_ids.push(id)
+        }
+    }
+    out
+}
+
+/// Breaks the rows into lines of `cols` covers. Every group starts on a line of its own.
+pub fn GroupedViewport.lay_out(mut g: GroupedViewport, cols: u64, pitch: f32) {
+    g.cols = std.num.max(1, cols)
+    g.pitch = std.f32.max(1.0, pitch)
+    g.lines.clear()
+    let top: f32 = 0.0
+    let game: u64 = 0
+    let room: u64 = 0
+    for row in 0..g.rows.len() {
+        if g.rows[row] is .Header(_) {
+            g.lines.push(GroupLine { top, row, first: game, end: game })
+            top += GROUP_HEAD
+            room = 0
+            continue
+        }
+        if room == 0 {
+            g.lines.push(GroupLine { top, row, first: game, end: game })
+            top += g.pitch
+            room = g.cols
+        }
+        game += 1
+        room -= 1
+        g.lines[g.lines.len() - 1].end = game
+    }
+    g.height = top
+}
+
+pub fn GroupedViewport.is_on(g: GroupedViewport) -> bool { g.group_by != .None }
+
+pub fn GroupedViewport.line_height(g: GroupedViewport, line: u64) -> f32 { if g.lines[line].is_header() { GROUP_HEAD } else { g.pitch } }
+
+pub fn GroupedViewport.header(g: GroupedViewport, line: u64) -> Option<view GroupHeader> {
+    if line >= g.lines.len() { return .None }
+    let at = g.lines[line]
+    if g.rows[at.row] is .Header(head) { .Some(head) } else { .None }
+}
+
+/// The line at a height, by halves: a library of thousands is asked this on every frame of a scroll.
+pub fn GroupedViewport.line_at(g: GroupedViewport, y: f32) -> u64 {
+    let (low, high): (u64, u64) = (0, g.lines.len())
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if g.lines[middle].top <= y { low = middle } else { high = middle }
+    }
+    low
+}
+
+pub fn GroupedViewport.line_of_game(g: GroupedViewport, index: u64) -> Option<u64> {
+    if index >= g.ordered_game_ids.len() { return .None }
+    let (low, high): (u64, u64) = (0, g.lines.len())
+    // A heading counts as before the games that follow it.
+    while low < high {
+        let middle = (low + high) / 2
+        if g.lines[middle].end <= index { low = middle + 1 } else { high = middle }
+    }
+    .Some(low)
+}
+
+pub fn GroupedViewport.line_of_header(g: GroupedViewport, key: str) -> Option<u64> {
+    for i in 0..g.lines.len() { if g.header(i) is .Some(head) && head.key == key { return .Some(i) } }
+    .None
+}
+
+/// The navigator, the wheel and the scrollbar only know equal lines of equal covers. This is the layout
+/// of such a list that is exactly as tall as the grouped one, so every end of a scroll is the true one.
+/// Only the drawing needs the real columns, and it takes them from `cols` and `pitch`.
+pub fn GroupedViewport.stand_in(g: GroupedViewport, real: playcaddy.theme_engine.LayoutSolution, list: bool) -> playcaddy.theme_engine.LayoutSolution {
+    let count = g.ordered_game_ids.len()
+    if count == 0 || g.height <= 0.0 { return real }
+    let sol = real
+    if list {
+        sol.row_pitch = g.height / count.to_f32()
+        sol.gap = sol.row_pitch - playcaddy.navigation.LIST_ROW_BASE_HEIGHT
+        return sol
+    }
+    let lines = std.num.clamp(std.f32.round(g.height / g.pitch).to_u64(), 1, count)
+    sol.cols = (count + lines - 1) / lines
+    sol.row_pitch = g.height / ((count + sol.cols - 1) / sol.cols).to_f32()
+    sol
+}
+
+// ---------------------------------------------------------------------------
+// The shell's side
+// ---------------------------------------------------------------------------
+
+/// The choice of grouping and what he has collapsed. `shown` is what it makes of the current results.
+pub struct GroupingState {
+    pub by: GroupBy = .None,
+    pub shown: GroupedViewport = GroupedViewport {},
+    pub facts: Map<i64, GroupFacts> = [],
+    priv folded: Set<str> = [],
+    /// The view on show draws headings. A page without its list cannot, so there every game stays in sight.
+    priv headed: bool = true,
+    priv layout: Option<playcaddy.theme_engine.LayoutSolution> = .None,
+}
+
+/// The navigator solves a layout of its own on a resize and when the view changes. With groups its scroll
+/// means nothing until the lines are laid out again.
+priv fn relayout_nav(mut s: DesktopShell) {
+    let before = s.nav.scroll_offset_px
+    s.nav.relayout(s.theme, s.viewport, s.panes)
+    if is_headed(s) { s.nav.scroll_offset_px = before }
+}
+
+priv fn set_collection(mut s: DesktopShell, layout: playcaddy.navigation.CollectionLayout) {
+    if !is_headed(s) || s.nav.collection_layout == layout { return s.nav.set_collection_layout(layout) }
+    let hold = s.hold_scroll()
+    s.nav.set_collection_layout(layout)
+    s.fit_groups()
+    s.grouping.shown.revision += 1
+    s.release_scroll(hold)
+}
+
+/// What stays in place while the lines around it change.
+priv struct ScrollHold { head: str = "", game: Option<i64> = .None, delta: f32 = 0.0, chosen: bool = false, offset: f32 = 0.0 }
+
+priv fn DesktopShell.group_tag(s: DesktopShell, id: i64) -> GroupTag {
+    let .Some(game) = s.library.find(id) else { return GroupTag { key: "", label: "" } }
+    let facts = s.grouping.facts.get_view(id)
+    let words = s.labels
+    match s.grouping.by {
+        .Store => {
+            let store = game.summary.primary_source.trim()
+            let key = store_key(store)
+            if key.is_empty() || !is_store(store) { named_tag("", words.no_store) } else { GroupTag { key, label: s.library.store_label(store) } }
+        },
+        .Completion => named_tag(if facts is .Some(f) { f.completion.clone() } else { "" }, words.no_status),
+        .Platform => named_tag(if facts is .Some(f) { f.platform.clone() } else { "" }, words.no_platform),
+        .Category => named_tag(if facts is .Some(f) { f.category.clone() } else { "" }, words.no_category),
+        .CriticBand => critic_tag(s.facets.index.critic_score(game), words),
+        .ReleaseYear => year_tag(s.facets.index.release_date(game), words.no_year),
+        .Drive => named_tag(if game.summary.is_installed && facts is .Some(f) { f.drive.clone() } else { "" }, words.no_drive),
+        .None => GroupTag { key: "", label: "" },
+    }
+}
+
+/// Whether headings are on screen, or would be with games to show.
+pub fn DesktopShell.is_grouped(s: DesktopShell) -> bool { s.grouping.shown.is_on() }
+
+/// Another language: what is named here is named again.
+pub fn DesktopShell.set_labels(mut s: DesktopShell, labels: DesktopLabels) {
+    s.labels = labels.clone()
+    s.sidebar.reindex(s.library, s.labels)
+    s.start_page = build_start_page(s.library, s.start_config, s.labels)
+    if s.is_grouped() { renew_results(mut s) }
+}
+
+/// Whether this view has a list of games. The page of a game alone, on a narrow window, does not.
+pub fn DesktopShell.has_list(s: DesktopShell) -> bool { s.grouping.headed }
+
+/// Whether they are on this view, so that what scrolls is lines of groups and not equal rows.
+pub fn DesktopShell.shows_groups(s: DesktopShell) -> bool { s.is_grouped() && s.grouping.headed && !at_start_page(s) }
+
+priv fn is_headed(s: DesktopShell) -> bool { s.shows_groups() }
+
+/// Puts the games the filters let through in groups and gives the navigator the ones that can be seen.
+priv fn show_results(mut s: DesktopShell, move ids: Vec<i64>) {
+    if s.grouping.by == .None {
+        if s.is_grouped() {
+            s.grouping.shown = GroupedViewport { revision: s.grouping.shown.revision + 1 }
+            if s.grouping.layout is .Some(real) { s.nav.layout = real }
+        }
+        return s.nav.set_items(move ids)
+    }
+    let hold = s.hold_scroll()
+    let tags = [s.group_tag(id) for id in ids]
+    let open: Set<str> = []
+    let next = arrange(s.grouping.by, ids, tags, if s.grouping.headed { s.grouping.folded } else { open })
+    next.cursor = s.grouping.shown.cursor.clone()
+    if next.cursor is .Some(key) && next.line_of_header_row(key).is_none() { next.cursor = .None }
+    next.revision = s.grouping.shown.revision + 1
+    s.grouping.shown = move next
+    let games = s.grouping.shown.ordered_game_ids.clone()
+    if s.grouping.headed { s.fit_groups() }
+    s.nav.set_items(move games)
+    if s.grouping.headed { s.release_scroll(hold) }
+}
+
+priv fn GroupedViewport.line_of_header_row(g: GroupedViewport, key: str) -> Option<u64> {
+    g.rows.find_index({ row => row is .Header(head) && head.key == key })
+}
+
+/// Lays the lines out for the layout on screen and hands the navigator its stand-in.
+priv fn DesktopShell.fit_groups(mut s: DesktopShell) {
+    // Kept, so that it can be put back when the groups go.
+    if s.grouping.layout.is_none() { s.grouping.layout = .Some(s.nav.layout) }
+    let real = s.grouping.layout ?? s.nav.layout
+    let list = s.nav.collection_layout == .List
+    s.grouping.shown.lay_out(if list { 1 } else { real.cols }, if list { playcaddy.navigation.LIST_ROW_BASE_HEIGHT + real.gap } else { real.row_pitch })
+    s.nav.layout = s.grouping.shown.stand_in(real, list)
+}
+
+/// The window's real layout, of any view. Without groups the navigator takes it as it is.
+pub fn DesktopShell.adopt_layout(mut s: DesktopShell, real: playcaddy.theme_engine.LayoutSolution, headed: bool) {
+    let changed = s.grouping.layout != .Some(real)
+    s.grouping.layout = .Some(real)
+    if !s.is_grouped() {
+        s.grouping.headed = headed
+        return s.nav.set_layout(real)
+    }
+    if headed != s.grouping.headed {
+        s.grouping.headed = headed
+        if !headed { s.nav.set_layout(real) }
+        renew_results(mut s)
+        return
+    }
+    if !headed { return s.nav.set_layout(real) }
+    let list = s.nav.collection_layout == .List
+    let shown = s.grouping.shown
+    if !changed && s.nav.layout == shown.stand_in(real, list) && shown.cols == (if list { 1 } else { std.num.max(1, real.cols) }) { return }
+    let hold = s.hold_scroll()
+    s.fit_groups()
+    s.grouping.shown.revision += 1
+    s.release_scroll(hold)
+}
+
+priv fn DesktopShell.hold_scroll(s: DesktopShell) -> ScrollHold {
+    let g = s.grouping.shown
+    let offset = s.nav.scroll_offset_px
+    if g.lines.is_empty() { return ScrollHold { offset, chosen: true } }
+    let line = g.line_at(offset)
+    let at = g.lines[line]
+    let hold = ScrollHold { offset, delta: offset - at.top, chosen: s.sees_choice() }
+    if g.header(line) is .Some(head) { hold.head = head.key.clone() }
+    else { hold.game = .Some(g.ordered_game_ids[at.first]) }
+    hold
+}
+
+priv fn DesktopShell.sees_choice(s: DesktopShell) -> bool {
+    let g = s.grouping.shown
+    if s.nav.selected_id.is_none() { return false }
+    let .Some(line) = g.line_of_game(s.nav.selected_index) else { return false }
+    let top = g.lines[line].top
+    top + g.pitch > s.nav.scroll_offset_px && top < s.nav.scroll_offset_px + s.nav.viewport_extent()
+}
+
+/// Puts what was at the top back there, and the chosen game back in sight if it was.
+priv fn DesktopShell.release_scroll(mut s: DesktopShell, hold: ScrollHold) {
+    let g = s.grouping.shown
+    let line: Option<u64> = if hold.game is .Some(id) { if g.ordered_game_ids.find_index({ x => x == id }) is .Some(i) { g.line_of_game(i) } else { .None } }
+        else if g.lines.is_empty() { .None } else { g.line_of_header(hold.head) }
+    s.scroll_groups(if line is .Some(at) { g.lines[at].top + std.f32.min(hold.delta, g.line_height(at) - 1.0) } else { hold.offset })
+    if hold.chosen && s.grouping.shown.cursor.is_none() { s.reveal_choice() }
+}
+
+/// Scrolls the list of games, grouped or not.
+pub fn DesktopShell.scroll_list(mut s: DesktopShell, px: f32) { if s.shows_groups() { s.scroll_groups(px) } else { s.nav.set_scroll_px(px) } }
+
+/// The height of a line of games. The navigator's own is an average while there are groups.
+pub fn DesktopShell.list_pitch(s: DesktopShell) -> f32 { if s.shows_groups() { s.grouping.shown.pitch } else { s.nav.line_pitch() } }
+
+/// Any height of a grouped list, also one with no game in sight, which the navigator alone would not scroll.
+pub fn DesktopShell.scroll_groups(mut s: DesktopShell, px: f32) {
+    let most = std.f32.max(0.0, s.grouping.shown.height - s.nav.viewport_extent())
+    s.nav.scroll_offset_px = std.f32.max(0.0, std.f32.min(px, most))
+}
+
+/// Scrolls as little as shows the whole line, below the heading pinned over it.
+priv fn DesktopShell.reveal_line(mut s: DesktopShell, line: u64) {
+    let g = s.grouping.shown
+    let top = g.lines[line].top
+    // The first covers of a group come with their heading.
+    let from = if g.lines[line].is_header() { top } else { top - GROUP_HEAD }
+    let end = top + g.line_height(line)
+    let extent = s.nav.viewport_extent()
+    let at = s.nav.scroll_offset_px
+    if from < at { s.scroll_groups(from) } else if end > at + extent { s.scroll_groups(std.f32.min(from, end - extent)) }
+}
+
+priv fn DesktopShell.reveal_choice(mut s: DesktopShell) {
+    if s.nav.selected_id.is_none() { return }
+    if s.grouping.shown.line_of_game(s.nav.selected_index) is .Some(line) { s.reveal_line(line) }
+}
+
+/// Every selection of the shell goes through these two: the navigator scrolls by equal lines, so with
+/// groups its scroll is put back and the true line is shown instead.
+priv fn choose_id(mut s: DesktopShell, id: i64) -> bool {
+    let at = s.nav.scroll_offset_px
+    let found = s.nav.select_id(id)
+    if found { s.settle_choice(at) }
+    found
+}
+
+priv fn choose_index(mut s: DesktopShell, index: u64) -> bool {
+    let at = s.nav.scroll_offset_px
+    let moved = s.nav.select_index(index)
+    s.settle_choice(at)
+    moved
+}
+
+priv fn DesktopShell.settle_choice(mut s: DesktopShell, before: f32) {
+    if !is_headed(s) { return }
+    s.set_header_cursor(.None)
+    s.scroll_groups(before)
+    s.reveal_choice()
+}
+
+priv fn DesktopShell.set_header_cursor(mut s: DesktopShell, key: Option<str>) {
+    if s.grouping.shown.cursor == key { return }
+    s.grouping.shown.cursor = key.clone()
+    s.grouping.shown.revision += 1
+}
+
+/// `Agrupar`. The game he was on stays in sight; filters, sorting and the store pill are left alone.
+pub fn DesktopShell.set_grouping(mut s: DesktopShell, by: GroupBy) {
+    if s.grouping.by == by { return }
+    s.grouping.by = by
+    s.set_header_cursor(.None)
+    renew_results(mut s)
+    if is_headed(s) { s.reveal_choice() }
+}
+
+pub fn DesktopShell.set_group_facts(mut s: DesktopShell, move facts: Map<i64, GroupFacts>) { s.grouping.facts = move facts }
+
+pub fn DesktopShell.is_folded(s: DesktopShell, key: str) -> bool { s.grouping.folded.contains(fold_key(s.grouping.by, key)) }
+
+/// Opens or closes a group. Its heading stays under the pointer; one that was pinned moves to the top.
+pub fn DesktopShell.toggle_fold(mut s: DesktopShell, key: str) {
+    let g = s.grouping.shown
+    let .Some(line) = g.line_of_header(key) else { return }
+    let above = std.f32.max(0.0, g.lines[line].top - s.nav.scroll_offset_px)
+    let name = fold_key(s.grouping.by, key)
+    if !s.grouping.folded.remove(name) { let _ = s.grouping.folded.insert(name) }
+    renew_results(mut s)
+    if s.grouping.shown.line_of_header(key) is .Some(now) { s.scroll_groups(s.grouping.shown.lines[now].top - above) }
+}
+
+/// Opens or closes every group at once.
+pub fn DesktopShell.fold_all(mut s: DesktopShell, closed: bool) {
+    for row in s.grouping.shown.rows {
+        if row is .Header(head) {
+            let name = fold_key(s.grouping.by, head.key)
+            if closed { let _ = s.grouping.folded.insert(name) } else { let _ = s.grouping.folded.remove(name) }
+        }
+    }
+    renew_results(mut s)
+}
+
+/// Arrows, pages and Enter over a grouped list, where a heading is a stop like any line of covers.
+/// False for what means the same without groups.
+priv fn move_in_groups(mut s: DesktopShell, action: playcaddy.navigation.NavigationAction) -> bool {
+    let g = s.grouping.shown
+    if g.lines.is_empty() { return false }
+    let last = g.lines.len() - 1
+    // Where the keyboard is: a heading, or the line and column of the chosen game.
+    let (line, column): (Option<u64>, u64) = if g.cursor is .Some(key) { (g.line_of_header(key), 0) }
+        else if s.nav.selected_id.is_some() && g.line_of_game(s.nav.selected_index) is .Some(at) { (.Some(at), s.nav.selected_index - g.lines[at].first) }
+        else { (.None, 0) }
+    let .Some(at) = line else {
+        // Nothing has the keyboard yet: every group is closed.
+        if action is .Move(.Down) | .Home | .PageDown | .Activate {
+            s.stop_at(g.line_at(s.nav.scroll_offset_px), 0)
+            return true
+        }
+        return false
+    }
+    let page = std.num.max(1, (s.nav.viewport_extent() / g.pitch).to_u64())
+    match action {
+        .Move(.Up) if at == 0 => { let _ = s.nav.dispatch(.Focus(.Toolbar)) },
+        .Move(.Up) => s.stop_at(at - 1, column),
+        .Move(.Down) => { if at < last { s.stop_at(at + 1, column) } },
+        .Move(.Left) | .Move(.Right) if g.cursor is .Some(_) => {
+            // As in any tree: Right opens and Left closes. Otherwise they leave for the next zone.
+            let right = action == .Move(.Right)
+            let .Some(head) = g.header(at) else { return false }
+            if head.collapsed == right { s.toggle_fold(head.key.clone()) }
+            else { let _ = s.nav.dispatch(.Focus(if right { .Details } else { .Sidebar })) }
+        },
+        .Move(.Left) => {
+            if column > 0 { let _ = choose_index(mut s, s.nav.selected_index - 1) } else { let _ = s.nav.dispatch(.Focus(.Sidebar)) }
+        },
+        .Move(.Right) => {
+            if s.nav.selected_index + 1 < g.lines[at].end { let _ = choose_index(mut s, s.nav.selected_index + 1) }
+            else if s.nav.layout.details is .Pane { let _ = s.nav.dispatch(.Focus(.Details)) }
+        },
+        .Home => s.stop_at(0, 0),
+        .End => s.stop_at(last, std.u64.MAX),
+        .PageUp => s.stop_at(at.saturating_sub(page), column),
+        .PageDown => s.stop_at(std.num.min(last, at + page), column),
+        .Activate => {
+            let .Some(head) = g.header(at) else { return false }
+            s.toggle_fold(head.key.clone())
+        },
+        // On a heading these have no game to act on.
+        .ContextMenu | .ToggleFavorite => return g.cursor.is_some(),
+        _ => return false,
+    }
+    if s.grouping.shown.cursor.is_none() { if s.nav.selected_id.is_some() { s.chosen_id = s.nav.selected_id } }
+    settle_focus(mut s)
+    true
+}
+
+/// Moves the keyboard to a line: onto its heading, or its cover nearest to `column`.
+priv fn DesktopShell.stop_at(mut s: DesktopShell, line: u64, column: u64) {
+    let g = s.grouping.shown
+    if g.header(line) is .Some(head) {
+        s.set_header_cursor(.Some(head.key.clone()))
+        s.reveal_line(line)
+        return
+    }
+    let at = g.lines[line]
+    let _ = choose_index(mut s, at.first + std.num.min(column, at.end - at.first - 1))
 }

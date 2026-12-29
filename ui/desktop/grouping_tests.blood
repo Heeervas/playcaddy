@@ -1,0 +1,258 @@
+/// Grouping: what goes where, what collapsing hides, and that scrolling and the keyboard follow the drawn lines.
+namespace playcaddy.desktop
+
+priv fn plain_game(id: i64, name: str, source: str, year: str) -> DesktopGame {
+    let game = sample_game(id, name, source, 0, "")
+    game.release_date = year.clone()
+    game
+}
+
+/// `count` games over `years` years, 1990 onwards, in a window of its own size.
+priv fn wide_shell(count: i64, years: i64) -> DesktopShell {
+    let games: Vec<DesktopGame> = []
+    for i in 1i64..count + 1 { games.push(plain_game(i, "Game ${1000 + i}", if i % 3 == 0 { "gog" } else { "steam" }, "${1990 + i % years}-01-01")) }
+    let s = DesktopShell.new(novax(), sized(1706.0), DesktopLibrary.new(move games, [], []), StartPageConfig {}, DesktopLabels {})
+    s.set_view(.LibraryGrid)
+    s.adopt_layout(real_layout(s, 5, 200.0, 800.0), true)
+    let _ = s.drain_intents()
+    s
+}
+
+priv fn real_layout(s: DesktopShell, cols: u64, pitch: f32, height: f32) -> playcaddy.theme_engine.LayoutSolution {
+    let sol = s.nav.layout
+    sol.cols = cols
+    sol.row_pitch = pitch
+    sol.grid_height = height
+    sol.grid_padding = 10.0
+    sol
+}
+
+priv fn headings(s: DesktopShell) -> Vec<(str, u64, bool)> {
+    let out: Vec<(str, u64, bool)> = []
+    for row in s.grouping.shown.rows { if row is .Header(h) { out.push((h.label.clone(), h.count, h.collapsed)) } }
+    out
+}
+
+/// The navigator's own end of the scroll must be the end of what is drawn.
+priv fn assert_true_end(mut s: DesktopShell) {
+    s.nav.set_scroll_px(10_000_000.0)
+    let g = s.grouping.shown
+    let most = std.f32.max(0.0, g.height - s.nav.viewport_extent())
+    assert std.f32.abs(s.nav.scroll_offset_px - most) < 0.5
+    let whole = s.nav.visible_range(0).total_lines.to_f32() * s.nav.line_pitch()
+    assert std.f32.abs(whole - g.height) < 0.5
+    assert g.line_at(s.nav.scroll_offset_px + s.nav.viewport_extent()) == g.lines.len() - 1
+}
+
+test "grouping starts at none and leaves the library exactly as it was" {
+    let s = grid_shell(1706.0)
+    let ids = s.nav.item_ids.clone()
+    let layout = s.nav.layout
+    assert !s.is_grouped() && s.grouping.by == .None
+    s.set_grouping(.Store)
+    assert s.is_grouped()
+    s.set_grouping(.None)
+    assert s.nav.item_ids == ids && s.nav.layout == layout && !s.is_grouped()
+}
+
+test "grouping by store names every group, keeps the sort inside and puts the storeless last" {
+    let s = grid_shell(1706.0)
+    s.set_grouping(.Store)
+    let found = headings(s)
+    assert found.len() == 4 && found[found.len() - 1] == ("No store", 1, false)
+    let steam = found.find_index({ h => h.0 == "Steam" })
+    assert steam is .Some(i) && found[i].1 == 2
+    assert s.grouping.shown.total == 5 && s.nav.item_ids.len() == 5
+}
+
+test "grouping by year and critic bands go from the best and newest down" {
+    let s = grid_shell(1706.0)
+    s.set_grouping(.ReleaseYear)
+    assert [h.0.clone() for h in headings(s)] == ["2016", "2007", "2004", "No year"]
+    s.set_grouping(.CriticBand)
+    assert [h.0.clone() for h in headings(s)] == ["90 or more", "80–89", "No score"]
+}
+
+test "grouping by status, platform, category and drive reads the facts it was given" {
+    let s = grid_shell(1706.0)
+    let facts: Map<i64, GroupFacts> = []
+    facts.insert(1, GroupFacts { completion: "Completado", platform: "PC (Windows)", category: "Pendientes", drive: "D:" })
+    facts.insert(3, GroupFacts { completion: "Completado", drive: "C:" })
+    s.set_group_facts(move facts)
+    s.set_grouping(.Completion)
+    assert headings(s) == [("Completado", 2, false), ("No status", 3, false)]
+    s.set_grouping(.Platform)
+    assert headings(s)[0] == ("PC (Windows)", 1, false)
+    s.set_grouping(.Category)
+    assert headings(s)[0] == ("Pendientes", 1, false)
+    // Half-Life 2 is not installed, so its old folder says nothing.
+    s.set_grouping(.Drive)
+    assert headings(s) == [("D:", 1, false), ("No drive", 4, false)]
+    assert drive_of("d:\\Juegos\\Portal") == "D:" && drive_of("\\\\nas\\juegos").is_empty() && drive_of("").is_empty() && drive_of("ñ:").is_empty()
+}
+
+test "a grouping that is collapsed keeps its count, leaves the keyboard's list and is remembered by mode" {
+    let s = grid_shell(1706.0)
+    s.set_grouping(.Store)
+    s.toggle_fold("steam")
+    assert headings(s).contains(("Steam", 2, true)) && s.nav.item_ids.len() == 3
+    assert !s.nav.item_ids.contains(1) && !s.nav.item_ids.contains(3)
+    s.set_grouping(.ReleaseYear)
+    assert s.nav.item_ids.len() == 5
+    s.set_grouping(.Store)
+    assert s.is_folded("steam") && s.nav.item_ids.len() == 3
+    s.toggle_fold("steam")
+    assert s.nav.item_ids.len() == 5
+}
+
+test "grouping is apart from the search, the store pill and the sidebar" {
+    let s = grid_shell(1706.0)
+    s.set_grouping(.Store)
+    s.set_store_badge(.Some("steam"))
+    assert headings(s) == [("Steam", 2, false)]
+    s.set_store_badge(.None)
+    s.set_query("doom")
+    assert headings(s).len() == 1 && s.nav.item_ids == [2]
+    s.set_query("")
+    let _ = s.select_sidebar(.Installed)
+    assert s.grouping.by == .Store && s.nav.item_ids.len() == 2
+}
+
+test "grouping scrolls to its true end whatever the size of the groups, in covers and in rows" {
+    for (count, years) in [(12i64, 12i64), (30, 30), (500, 7), (3, 1), (3400, 35)] {
+        let s = wide_shell(count, years)
+        s.set_grouping(.ReleaseYear)
+        assert_true_end(mut s)
+        s.set_view(.LibraryList)
+        assert_true_end(mut s)
+        // Closing all but one group still ends where the headings end.
+        s.set_view(.LibraryGrid)
+        s.fold_all(true)
+        s.toggle_fold("1990")
+        if !s.nav.item_ids.is_empty() { assert_true_end(mut s) }
+    }
+}
+
+test "grouping lines cover every visible game once and are found by game and by height" {
+    let s = wide_shell(137, 9)
+    s.set_grouping(.ReleaseYear)
+    let g = s.grouping.shown
+    let (next, top): (u64, f32) = (0, 0.0)
+    for i in 0..g.lines.len() {
+        let line = g.lines[i]
+        assert line.first == next && line.top == top && line.end - line.first <= 5
+        assert g.line_at(line.top + 1.0) == i
+        for game in line.first..line.end { assert g.line_of_game(game) == .Some(i) }
+        next = line.end
+        top += g.line_height(i)
+    }
+    assert next == s.nav.item_ids.len() && next == 137 && top == g.height
+}
+
+test "grouping lets the arrows stop on headings, and Enter, Left and Right open and close them" {
+    let s = grid_shell(1706.0)
+    s.adopt_layout(real_layout(s, 5, 200.0, 800.0), true)
+    s.set_grouping(.Store)
+    press(mut s, .Home)
+    let first = s.grouping.shown.cursor.clone()
+    assert first.is_some()
+    let before = s.nav.item_ids.len()
+    press(mut s, .Left)
+    assert s.nav.item_ids.len() < before && s.grouping.shown.cursor == first
+    press(mut s, .Right)
+    assert s.nav.item_ids.len() == before
+    press(mut s, .Enter)
+    assert s.nav.item_ids.len() < before && s.drain_intents().filter({ i => i is .LaunchGame(_) }).is_empty()
+    press(mut s, .Enter)
+    press(mut s, .Down)
+    assert s.grouping.shown.cursor.is_none() && s.nav.selected_index == 0
+    press(mut s, .Down)
+    assert s.grouping.shown.cursor.is_some()
+    press(mut s, .Home)
+    press(mut s, .Up)
+    assert s.nav.zone == .Toolbar
+}
+
+test "grouping with everything closed can still be opened from the keyboard" {
+    let s = grid_shell(1706.0)
+    s.set_grouping(.Store)
+    s.fold_all(true)
+    assert s.nav.item_ids.is_empty() && s.focused_game().is_none()
+    press(mut s, .Down)
+    press(mut s, .Enter)
+    assert !s.nav.item_ids.is_empty()
+    s.fold_all(false)
+    assert s.nav.item_ids.len() == 5
+}
+
+test "grouping keeps the clicked heading where it was, and brings one he scrolled past to the top" {
+    let s = wide_shell(500, 5)
+    s.set_grouping(.ReleaseYear)
+    s.nav.set_scroll_px(1500.0)
+    let g = s.grouping.shown
+    let head = g.line_at(1500.0)
+    while !g.lines[head].is_header() { head -= 1 }
+    let key = if g.header(head) is .Some(h) { h.key.clone() } else { "" }
+    s.toggle_fold(key)
+    let now = s.grouping.shown
+    assert now.line_of_header(key) is .Some(line) && std.f32.abs(now.lines[line].top - s.nav.scroll_offset_px) < 0.5
+    // The last heading on screen stays under the pointer.
+    s.nav.set_scroll_px(0.0)
+    let top = s.grouping.shown
+    let next = [i for i in 0..top.lines.len() if top.lines[i].is_header()][1]
+    let y = top.lines[next].top - s.nav.scroll_offset_px
+    let other = if top.header(next) is .Some(h) { h.key.clone() } else { "" }
+    s.toggle_fold(other)
+    assert s.grouping.shown.line_of_header(other) is .Some(line) && std.f32.abs(s.grouping.shown.lines[line].top - s.nav.scroll_offset_px - y) < 0.5
+}
+
+test "grouping keeps the game at the top in place when the covers change size" {
+    let s = wide_shell(500, 5)
+    s.set_grouping(.ReleaseYear)
+    s.nav.set_scroll_px(3000.0)
+    let g = s.grouping.shown
+    let id = g.ordered_game_ids[g.lines[g.line_at(3000.0)].first]
+    s.adopt_layout(real_layout(s, 8, 130.0, 800.0), true)
+    let now = s.grouping.shown
+    let line = now.line_of_game(now.ordered_game_ids.find_index({ x => x == id }) ?? 0) ?? 0
+    assert now.cols == 8 && now.line_at(s.nav.scroll_offset_px) == line
+    assert_true_end(mut s)
+}
+
+test "grouping beside the page of a game keeps headings, folds and the fast scroll" {
+    let s = wide_shell(500, 50)
+    s.set_grouping(.ReleaseYear)
+    s.set_view(.LibraryList)
+    let real = real_layout(s, 1, 58.0, 800.0)
+    real.gap = 58.0 - playcaddy.navigation.LIST_ROW_BASE_HEIGHT
+    s.adopt_layout(real, true)
+    let g = s.grouping.shown
+    assert s.shows_groups() && s.list_pitch() == 58.0 && g.cols == 1 && g.lines.len() == 550
+    s.fold_all(true)
+    // Not one game in sight, and still a list as high as its headings.
+    assert s.nav.item_ids.is_empty() && s.grouping.shown.height == 50.0 * GROUP_HEAD
+    s.scroll_list(400.0)
+    assert s.nav.scroll_offset_px == 400.0
+    s.scroll_list(1.0e9)
+    assert s.nav.scroll_offset_px == s.grouping.shown.height - s.nav.viewport_extent()
+}
+
+test "grouping in another language names its groups again" {
+    let s = grid_shell(1706.0)
+    s.set_grouping(.Store)
+    s.set_labels(DesktopLabels { no_store: "Sin tienda" })
+    let found = headings(s)
+    assert found[found.len() - 1].0 == "Sin tienda" && s.nav.item_ids.len() == 5
+}
+
+test "grouping only orders a page without a list, so nothing is hidden there" {
+    let s = grid_shell(1706.0)
+    let real = real_layout(s, 5, 200.0, 800.0)
+    s.adopt_layout(real, true)
+    s.set_grouping(.Store)
+    s.fold_all(true)
+    s.adopt_layout(real, false)
+    assert s.nav.item_ids.len() == 5 && s.nav.layout == real
+    s.adopt_layout(real, true)
+    assert s.nav.item_ids.is_empty()
+}

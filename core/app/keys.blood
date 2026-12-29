@@ -190,10 +190,6 @@ priv enum Added {
 priv fn add_keys(app: AppRuntime, runner: PluginRunner, m: playcaddy.model.PluginManifest, bare: WebRequest, provider: str) -> Added
     needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     if provider.is_empty() { return .Whole { request: bare.clone(), secrets: [] } }
-    if provider.starts_with("auth_session:") {
-        let .Some(spec) = session_for_slot(m, provider, app.keys_changed) else { return .Not(.PermissionDenied) }
-        return add_session(m, bare, spec, read_session(app, spec))
-    }
     let request = bare.clone()
     let values = match keys_of(app, m, provider)? { .Ready(v) => v.clone(), _ => return .Not(.PermissionDenied) }
     let host = host_of(request.url)
@@ -345,7 +341,11 @@ priv fn percent_text(text: str) -> str {
 @derive(Eq)
 pub enum StoreAuthStatus { Connected { updated_at: str }, NotConnected, Expired }
 
-priv enum StoreSession { Active { token: std.Redacted<str>, updated_at: str }, Missing, Expired }
+priv enum StoreSession {
+    Active { token: std.Redacted<str>, updated_at: str, account: str = "", refresh: std.Redacted<str> = std.Redacted.new(""),
+        due: bool = false, sealed: Vec<u8> = [] },
+    Missing, Expired,
+}
 
 /// The profile lock serializes changes. Never use a plugin-controlled path for these files.
 priv fn session_path(app: AppRuntime, spec: playcaddy.auth.StoreAuthSpec) -> str {
@@ -421,14 +421,30 @@ priv fn valid_session_token(spec: playcaddy.auth.StoreAuthSpec, value: std.Redac
     true
 }
 
-/// Seal both timestamps with the token so editing a date cannot prolong a session.
-/// Neither RFC 3339 nor a credential can contain the line separator.
-priv fn seal_session(spec: playcaddy.auth.StoreAuthSpec, token: std.Redacted<str>, expires_at: str, now: std.time.Timestamp) -> Vec<u8>
+priv fn valid_account(provider: str, account: str) -> bool {
+    if account.is_empty() { return true }
+    match provider {
+        "gog" | "xbox" => account_number(account),
+        "epic" | "ubisoft" => epic_name(account),
+        _ => false,
+    }
+}
+
+priv fn valid_renewal(provider: str, refresh: std.Redacted<str>) -> bool {
+    refresh.expose().is_empty() || ((provider is "xbox" | "gog" | "epic" | "playstation" | "ubisoft") && valid_access_token(refresh))
+}
+
+/// The first three fields are the v1 envelope. Never put renewal material in the resource credential.
+priv fn seal_session(spec: playcaddy.auth.StoreAuthSpec, token: std.Redacted<str>, expires_at: str, now: std.time.Timestamp,
+    refresh: std.Redacted<str> = std.Redacted.new(""), account: str = "") -> Vec<u8>
     needs { PluginKeys } fails { AppError } {
     if !valid_session_token(spec, token) || expires_at.len() > 64 { fail AppError.InvalidAction }
+    if !valid_renewal(spec.provider, refresh) || !valid_account(spec.provider, account) { fail AppError.InvalidAction }
     if !expires_at.is_empty() && (try std.time.parse_rfc3339(expires_at)).is_err() { fail AppError.InvalidAction }
-    let data = std.Redacted.new("${std.time.format_rfc3339(now)}\n$expires_at\n${token.expose()}")
-    let .Some(sealed) = PluginKeys.seal(spec.binding, data) else { fail AppError.Auth }
+    let fields = "${std.time.format_rfc3339(now)}\n$expires_at\n${token.expose()}"
+    if !refresh.expose().is_empty() || !account.is_empty() { fields.push("\n${refresh.expose()}") }
+    if !account.is_empty() { fields.push("\n$account") }
+    let .Some(sealed) = PluginKeys.seal(spec.binding, std.Redacted.new(move fields)) else { fail AppError.Auth }
     if sealed.is_empty() || sealed.len() > MAX_SEALED_SESSION { fail AppError.Auth }
     sealed.clone()
 }
@@ -437,14 +453,18 @@ priv fn open_session(spec: playcaddy.auth.StoreAuthSpec, sealed: Vec<u8>, now: s
     if sealed.is_empty() || sealed.len() > MAX_SEALED_SESSION { return .Missing }
     let .Some(data) = PluginKeys.open(spec.binding, sealed) else { return .Missing }
     let fields = data.expose().to_owned().split("\n")
-    if fields.len() != 3 || (try std.time.parse_rfc3339(fields[0])).is_err() { return .Missing }
+    if fields.len() < 3 || fields.len() > 5 || (try std.time.parse_rfc3339(fields[0])).is_err() { return .Missing }
     let token = std.Redacted.new(fields[2].clone())
-    if !valid_session_token(spec, token) { return .Missing }
+    let refresh = std.Redacted.new(fields.get_cloned(3) ?? "")
+    let account = fields.get_cloned(4) ?? ""
+    if !valid_session_token(spec, token) || !valid_renewal(spec.provider, refresh) || !valid_account(spec.provider, account) { return .Missing }
+    let due = false
     if !fields[1].is_empty() {
         let .Ok(expiry) = (try std.time.parse_rfc3339(fields[1])) else { return .Missing }
-        if expiry.ns <= now.ns { return .Expired }
+        if refresh.expose().is_empty() && expiry.ns <= now.ns { return .Expired }
+        due = !refresh.expose().is_empty() && expiry.ns <= std.num.min(now.ns, std.i64.MAX - 60_000_000_000) + 60_000_000_000
     }
-    .Active { token, updated_at: fields[0].clone() }
+    .Active { token, updated_at: fields[0].clone(), account, refresh, due, sealed: sealed.clone() }
 }
 
 priv fn read_session(app: AppRuntime, spec: playcaddy.auth.StoreAuthSpec) -> StoreSession needs { std.sys.Fs, std.sys.Clock, PluginKeys } {
@@ -466,7 +486,13 @@ pub fn AppRuntime.save_store_session(mut app: AppRuntime, provider: str, token: 
     needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     if app.read_only { fail AppError.InvalidAction }
     let .Some(spec) = playcaddy.auth.store_auth_spec(provider) else { fail AppError.InvalidAction }
-    let sealed = seal_session(spec, token, expires_at, std.sys.Clock.wall()) catch { e => {
+    save_credential(mut app, spec, StoreCredential { token: token.clone(), expires_at: expires_at.clone() })?
+}
+
+priv fn save_credential(mut app: AppRuntime, spec: playcaddy.auth.StoreAuthSpec, session: StoreCredential)
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    let provider = spec.provider.clone()
+    let sealed = seal_session(spec, session.token, session.expires_at, std.sys.Clock.wall(), session.refresh, session.account) catch { e => {
         diag(app.root, "auth", "provider=$provider seal_session error=$e", true)
         fail e
     } }
@@ -474,6 +500,20 @@ pub fn AppRuntime.save_store_session(mut app: AppRuntime, provider: str, token: 
         diag(app.root, "auth", "provider=$provider write_session error=$e", true)
         fail e
     } }
+}
+
+/// Only the same-account grant completion uses this path; interactive saves invalidate slots instead.
+priv fn replace_grant(app: AppRuntime, spec: playcaddy.auth.StoreAuthSpec, session: StoreCredential, now: std.time.Timestamp) -> bool
+    needs { PluginKeys, std.sys.Fs, std.sys.Clock } {
+    let .Ok(bytes) = (try seal_session(spec, session.token, session.expires_at, now, session.refresh, session.account)) else {
+        diag(app.root, "auth", "provider=${spec.provider} refresh seal_failed", true)
+        return false
+    }
+    if (try std.sys.Fs.write_atomic(session_path(app, spec), bytes)).is_err() {
+        diag(app.root, "auth", "provider=${spec.provider} refresh write_failed", true)
+        return false
+    }
+    true
 }
 
 pub fn AppRuntime.clear_store_session(mut app: AppRuntime, provider: str) needs { std.sys.Fs } fails { AppError } {
@@ -521,9 +561,33 @@ priv fn give_store_handle(mut run: PluginRun, spec: playcaddy.auth.StoreAuthSpec
     .Reply("{\"ok\":true,\"handle\":\"key-${run.handles.find_index({ h => h == slot }) ?? 0}\"}")
 }
 
+/// Only rewrite path segments, never an opaque query cursor or another host.
+priv fn bind_account(mut request: WebRequest, provider: str, id: str) {
+    let host = host_of(request.url)
+    let end = request.url.find("?") ?? request.url.len()
+    let path = request.url[..end].clone()
+    let query = request.url[end..].clone()
+    if provider == "xbox" && host == "userstats.xboxlive.com" && request.method == "POST" && path == "https://userstats.xboxlive.com/batch" {
+        request.kind = "application/json"
+        if !id.is_empty() {
+            request.body = std.Redacted.new(request.body.expose().to_owned().replace(r#""xuids":["me"]"#, "\"xuids\":[\"$id\"]"))
+        }
+        return
+    }
+    if id.is_empty() { return }
+    let bound = match provider {
+        "xbox" if host is "titlehub.xboxlive.com" | "achievements.xboxlive.com" => path.replace("/users/me/", "/users/xuid($id)/"),
+        "gog" if host is "galaxy-library.gog.com" | "gameplay.gog.com" => path.replace("/users/me/", "/users/$id/"),
+        "epic" => path.replace("/account/me/", "/account/$id/").replace("/accounts/me/", "/accounts/$id/"),
+        "ubisoft" => path.replace("/profiles/me/", "/profiles/$id/"),
+        _ => return,
+    }
+    request.url = "$bound$query"
+}
+
 priv fn add_session(m: playcaddy.model.PluginManifest, bare: WebRequest, spec: playcaddy.auth.StoreAuthSpec, session: StoreSession) -> Added {
     if playcaddy.plugins.authorize_https(m, bare.url).is_none() || !spec.api_hosts.contains(host_of(bare.url)) { return .Not(.HostNotAllowed) }
-    let .Active { token, .. } = session else { return .Not(.PermissionDenied) }
+    let .Active { token, account, refresh, .. } = session else { return .Not(.PermissionDenied) }
     if !valid_session_token(spec, token) { return .Not(.PermissionDenied) }
     let request = bare.clone()
     let parts = spec.session_parts(token)
@@ -532,14 +596,15 @@ priv fn add_session(m: playcaddy.model.PluginManifest, bare: WebRequest, spec: p
     if !extra.is_empty() {
         secrets.push(parts.credential.clone())
         secrets.push(parts.extra.clone())
-        if spec.header == .XboxLive && bare.url == "https://titlehub.xboxlive.com/users/me/titles/titlehistory/decoration/detail" {
-            request.url = "https://titlehub.xboxlive.com/users/xuid($extra)/titles/titlehistory/decoration/detail"
-        }
-        let gog_releases = "https://galaxy-library.gog.com/users/me/releases"
-        if spec.provider == "gog" && (bare.url == gog_releases || bare.url.starts_with("$gog_releases?")) {
-            request.url = "https://galaxy-library.gog.com/users/$extra/releases${bare.url[gog_releases.len()..]}"
-        }
     }
+    // Older Xbox and GOG sessions carried their account on the third line.
+    let id = if account.is_empty() && (spec.provider is "xbox" | "gog") { extra.to_owned() } else { account.clone() }
+    if !valid_account(spec.provider, id) { return .Not(.PermissionDenied) }
+    if !account.is_empty() { secrets.push(std.Redacted.new(account.clone())) }
+    if !refresh.expose().is_empty() { secrets.push(refresh.clone()) }
+    bind_account(mut request, spec.provider, id)
+    if request.body.expose().len() > MAX_BODY { return .Not(.TooLarge) }
+    if playcaddy.plugins.authorize_https(m, request.url).is_none() { return .Not(.HostNotAllowed) }
     if spec.header == .XboxLive {
         let credential: view str = parts.credential.expose()
         let .Ok(separator) = (try credential.find(";")) else { return .Not(.PermissionDenied) }

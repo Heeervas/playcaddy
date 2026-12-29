@@ -12,6 +12,34 @@ priv const FIELDS: [playcaddy.model.SortField; 7] = [.Name, .Playtime, .LastActi
 @derive(Copy)
 priv struct LaunchSettings { skip: bool = true, close: bool = false }
 
+priv const CLOSE_TRAY: str = "general.close_to_tray"
+priv const CLOSE_STORE: str = "launch.auto_close_stores:"
+priv const LAST_COPY: str = "backup.last_verified_at"
+
+/// What the quiet groups of Ajustes know besides the settings themselves.
+priv struct QuietSettings {
+    /// Groups whose `Avanzado` he has opened.
+    open: Vec<str> = [],
+    /// When a copy was last read back and found good. "" when none is known.
+    verified: str = "",
+    copy_busy: str = "",
+    copy_note: str = "",
+    copies_open: bool = false,
+    copies: Option<Vec<BackupCopy>> = .None,
+    picked: Option<u64> = .None,
+    preview: Vec<str> = [],
+    ready: bool = false,
+    excluded: Option<Vec<playcaddy.db.ImportExclusion>> = .None,
+    lost: bool = false,
+    asked: bool = false,
+    /// Games have gone since the list was read, or it could not be read.
+    stale: bool = false,
+    list_open: bool = false,
+    seek: str = "",
+    list_note: str = "",
+    allowing: bool = false,
+}
+
 /// Reads his saved settings. One bad value never throws away the rest.
 priv fn settings_load(mut live: Live, entries: Vec<(str, str)>) {
     let good: Vec<(str, str)> = []
@@ -41,6 +69,10 @@ priv fn settings_load(mut live: Live, entries: Vec<(str, str)>) {
         }
         if entry.0 == playcaddy.app.AUTO_CLOSE {
             live.drawer.launch.close = entry.1 == "true"
+            continue
+        }
+        if entry.0 == LAST_COPY {
+            live.quiet.verified = std.json.decode<str>(entry.1) ?? ""
             continue
         }
         if entry.0 == START_VIEW { live.drawer.start_view = std.num.min(2u64, std.json.decode<u64>(entry.1) ?? 1) }
@@ -75,6 +107,7 @@ priv fn settings_plugins(mut live: Live) {
 /// Makes what is saved true on screen.
 priv fn settings_effects(mut live: Live) {
     let s = live.settings.saved().to_owned()
+    words_follow(mut live)
     live.editor.set_accessibility(playcaddy.theme_editor.AccessibilityInput { reduced_motion: s.reduced_motion, high_contrast: s.high_contrast, font_scale: s.font_scale })
     live.state.chrome.drawer.glass = s.use_acrylic_backdrop && !s.high_contrast
     // Only when it is this that changed: the order he chose in the table stays.
@@ -146,9 +179,6 @@ priv fn setting_groups(s: playcaddy.settings.AppSettings, start: u64, links: boo
         playcaddy.renderer.SettingGroup { key: "launch", title: "Lanzamiento", lines: [
             playcaddy.renderer.SettingLine { key: playcaddy.app.SKIP_LAUNCHERS, name: "Saltarse launchers siempre que sea posible",
                 changed: !launch.skip, control: .Switch(launch.skip) },
-            playcaddy.renderer.SettingLine { key: playcaddy.app.AUTO_CLOSE, name: "Cerrar tiendas automáticamente al salir del juego",
-                note: "Solo si PlayCaddy abrió Steam; puede interrumpir descargas.",
-                changed: launch.close, control: .Switch(launch.close) },
         ] },
         playcaddy.renderer.SettingGroup { key: "diagnostics", title: "Diagnóstico", lines: [
             playcaddy.renderer.SettingLine { key: "logs", name: "Abrir carpeta de logs", control: .LogFolder },
@@ -158,6 +188,233 @@ priv fn setting_groups(s: playcaddy.settings.AppSettings, start: u64, links: boo
                 changed: links, control: .Switch(links) },
         ] },
     ]
+}
+
+/// Four things that work by themselves, each with one plain choice and the rest behind `Avanzado`.
+priv fn quiet_groups(live: Live, s: playcaddy.settings.AppSettings) -> Vec<playcaddy.renderer.SettingGroup> {
+    let base = playcaddy.settings.AppSettings.default()
+    let q = live.quiet
+    let w = live.state.chrome.words
+    let close = live.drawer.launch.close
+    let x = if s.close_to_tray { w.say("settings.x_hides") } else { w.say("settings.x_closes") }
+    let small = if s.minimize_to_tray { w.say("settings.small_tray") } else { w.say("settings.small_bar") }
+    let stores: Vec<playcaddy.renderer.SettingLine> = [playcaddy.renderer.SettingLine { key: "$CLOSE_STORE$id", name: playcaddy.settings.account_name(id), deep: true,
+        changed: s.auto_close_stores.contains(id) != base.auto_close_stores.contains(id), control: .Switch(s.auto_close_stores.contains(id)) } for id in base.auto_close_stores]
+    stores.push(playcaddy.renderer.SettingLine { key: "launch.auto_close_grace_s", name: w.say("settings.stores_grace"), note: w.say("settings.stores_grace_note"), deep: true,
+        changed: s.auto_close_grace_s != base.auto_close_grace_s, control: .Slide { value: s.auto_close_grace_s.to_f32(), lo: 0.0, hi: 300.0, step: 15.0, text: "${s.auto_close_grace_s} s" } })
+    stores.push(playcaddy.renderer.SettingLine { key: "launch.auto_close_min_session_s", name: w.say("settings.stores_min_session"), note: w.say("settings.stores_min_note"), deep: true,
+        changed: s.auto_close_min_session_s != base.auto_close_min_session_s, control: .Slide { value: s.auto_close_min_session_s.to_f32(), lo: 0.0, hi: 600.0, step: 30.0, text: "${s.auto_close_min_session_s} s" } })
+    let closing: Vec<playcaddy.renderer.SettingLine> = [playcaddy.renderer.SettingLine { key: playcaddy.app.AUTO_CLOSE, name: w.say("settings.stores_after"), note: w.say("settings.stores_note"),
+        changed: close, control: .Choice { names: [w.say("settings.stores_keep"), w.say("settings.stores_ours")], current: if close { 1 } else { 0 } } }]
+    closing.append_move(move stores)
+    let folder = live.drawer.typed.lookup("playcaddy/backup.dir") ?? s.backup_dir.clone()
+    [
+        playcaddy.renderer.SettingGroup { key: "window", title: w.say("settings.window"), lines: [
+            playcaddy.renderer.SettingLine { key: "general.window_preset", name: w.say("settings.window_close"), note: "$x $small", changed: s.close_to_tray != base.close_to_tray,
+                control: .Choice { names: [w.say("settings.window_normal"), w.say("settings.window_background")], current: if s.close_to_tray { 1 } else { 0 } } },
+            playcaddy.renderer.SettingLine { key: "general.minimize_to_tray", name: w.say("settings.minimize_to_tray"), deep: true, changed: s.minimize_to_tray != base.minimize_to_tray, control: .Switch(s.minimize_to_tray) },
+            playcaddy.renderer.SettingLine { key: CLOSE_TRAY, name: w.say("settings.close_to_tray"), deep: true, changed: s.close_to_tray != base.close_to_tray, control: .Switch(s.close_to_tray) },
+            playcaddy.renderer.SettingLine { key: "launch.after_launch", name: w.say("settings.after_launch"), deep: true, changed: s.after_launch != base.after_launch,
+                control: .Choice { names: [w.say("settings.do_nothing"), w.say("settings.do_minimize"), w.say("settings.do_tray")], current: match s.after_launch { .None => 0, .Minimize => 1, .Tray => 2 } } },
+            playcaddy.renderer.SettingLine { key: "launch.after_game_close", name: w.say("settings.after_game_close"), note: w.say("settings.after_game_note"), deep: true, changed: s.after_game_close != base.after_game_close,
+                control: .Choice { names: [w.say("settings.do_nothing"), w.say("settings.do_restore")], current: if s.after_game_close == .Restore { 1 } else { 0 } } },
+            playcaddy.renderer.SettingLine { key: "general.start_on_boot", name: w.say("settings.start_on_boot"), deep: true, changed: s.start_on_boot != base.start_on_boot, control: .Switch(s.start_on_boot) },
+        ] },
+        playcaddy.renderer.SettingGroup { key: "closing", title: w.say("settings.stores_close"), lines: move closing },
+        playcaddy.renderer.SettingGroup { key: "backup", title: w.say("settings.backup"), lines: [
+            playcaddy.renderer.SettingLine { key: "backup.card", name: w.say("settings.backup_card"), note: w.say("settings.backup_card_note"),
+                control: .Backups(playcaddy.renderer.BackupCard { verified: moment_text(q.verified), busy: q.copy_busy.clone(), note: q.copy_note.clone(), open: q.copies_open,
+                    copies: if q.copies is .Some(list) { .Some([(moment_text(c.timestamp), w.games(c.games.to_u64())) for c in list]) } else { .None },
+                    picked: q.picked, preview: q.preview.clone(), ready: q.ready }) },
+            playcaddy.renderer.SettingLine { key: "backup.schedule", name: w.say("settings.backup_schedule"), changed: s.backup_schedule != base.backup_schedule,
+                control: .Choice { names: [w.say("settings.backup_off"), w.say("settings.backup_daily"), w.say("settings.backup_weekly"), w.say("settings.backup_on_close")], current: match s.backup_schedule { .Off => 0, .Daily => 1, .Weekly => 2, .OnClose => 3 } } },
+            playcaddy.renderer.SettingLine { key: "backup.dir", name: w.say("settings.backup_folder"), note: w.say("settings.backup_folder_note"), deep: true, changed: s.backup_dir != base.backup_dir,
+                control: .Text { changed: folder.trim() != s.backup_dir, value: folder, hint: w.say("settings.backup_folder_hint") } },
+            playcaddy.renderer.SettingLine { key: "backup.keep_count", name: w.say("settings.backup_keep"), deep: true, changed: s.backup_keep_count != base.backup_keep_count,
+                control: .Slide { value: s.backup_keep_count.to_f32(), lo: 1.0, hi: 50.0, step: 1.0, text: "${s.backup_keep_count}" } },
+            playcaddy.renderer.SettingLine { key: "backup.include_media_list", name: w.say("settings.backup_media"), note: w.say("settings.backup_media_note"), deep: true,
+                changed: s.backup_include_media_list != base.backup_include_media_list, control: .Switch(s.backup_include_media_list) },
+        ] },
+        playcaddy.renderer.SettingGroup { key: "exclusions", title: w.say("settings.excluded"), lines: [
+            playcaddy.renderer.SettingLine { key: "exclusions.card", name: w.say("settings.excluded_card"), control: .Exclusions(exclusions_shown(live)) },
+        ] },
+    ]
+}
+
+/// The day and the time as they are stored, and saying so: the clock of the PC may be hours away.
+priv fn moment_text(iso: str) -> str {
+    if iso.len() < 16 || !iso.is_char_boundary(11) || !iso.is_char_boundary(16) { return playcaddy.renderer.day_text(iso) }
+    "${playcaddy.renderer.day_text(iso)}, ${iso[11..16]} UTC"
+}
+
+/// All of them in the order of the page.
+priv fn all_groups(live: Live, s: playcaddy.settings.AppSettings) -> Vec<playcaddy.renderer.SettingGroup> {
+    let out: Vec<playcaddy.renderer.SettingGroup> = []
+    for group in move setting_groups(s, live.drawer.start_view, live.drawer.links, live.drawer.launch) {
+        if group.key == "diagnostics" { for quiet in move quiet_groups(live, s) { out.push(move quiet) } }
+        out.push(move group)
+    }
+    out
+}
+
+/// The games that later imports leave out, and which of them his search leaves.
+priv fn exclusions_shown(live: Live) -> playcaddy.renderer.ExclusionsCard {
+    let q = live.quiet
+    let card = playcaddy.renderer.ExclusionsCard { lost: q.lost, open: q.list_open, seek: q.seek.clone(), note: q.list_note.clone() }
+    let .Some(list) = q.excluded else { return card }
+    card.count = .Some(list.len())
+    if !q.list_open { return card }
+    for i in 0..list.len() {
+        let store = playcaddy.settings.account_name(list[i].plugin_id)
+        if !playcaddy.settings.found(q.seek, "${list[i].game_name} $store") { continue }
+        card.found += 1
+        let name = if list[i].game_name.is_empty() { list[i].store_game_id.clone() } else { list[i].game_name.clone() }
+        if card.lines.len() < 30 { card.lines.push(playcaddy.renderer.ExcludedLine { at: i, name, store }) }
+    }
+    card
+}
+
+/// Ajustes shows them, so Ajustes asks for them, whatever the library was showing. What could not be read is asked for again
+/// with its button or the next time he opens it, never by itself.
+priv fn exclusions_follow(mut live: Live) {
+    if drawer_tab(live) != .Some(0) {
+        live.quiet.lost = false
+        return
+    }
+    if live.quiet.asked || live.quiet.lost || (live.quiet.excluded.is_some() && !live.quiet.stale) { return }
+    live.quiet.asked = true
+    live.quiet.stale = false
+    live.pending.push(.Posters(.Exclusions))
+}
+
+priv fn exclusions_read(mut live: Live, read: Option<Vec<playcaddy.db.ImportExclusion>>) {
+    live.quiet.asked = false
+    live.quiet.lost = read.is_none()
+    live.quiet.stale = live.quiet.stale || live.quiet.lost
+    if read is .Some(list) { live.quiet.excluded = .Some(list.clone()) }
+}
+
+priv fn exclusion_answer(mut live: Live, plugin: str, game: str, problem: str) {
+    live.quiet.allowing = false
+    let .Some(list) = live.quiet.excluded else { return }
+    let .Some(at) = list.find_index({ e => e.plugin_id == plugin && e.store_game_id == game }) else { return }
+    let words = live.state.chrome.words
+    let name = if list[at].game_name.is_empty() { words.say("settings.excluded_unnamed") } else { list[at].game_name.clone() }
+    if !problem.is_empty() {
+        live.quiet.list_note = "${words.fill("settings.excluded_still", "name", name)} $problem"
+        return
+    }
+    let left = [e.clone() for e in list if !(e.plugin_id == plugin && e.store_game_id == game)]
+    live.quiet.excluded = .Some(move left)
+    // Allowed is not back: that is for the next synchronisation to say.
+    live.quiet.list_note = words.fill("settings.excluded_allowed", "name", name)
+}
+
+/// The buttons of the quiet groups that keep no setting. True when it was one of them.
+priv fn quiet_put(mut live: Live, key: str, value: f32) -> bool {
+    if key.starts_with("more:") {
+        let group = key[5..].clone()
+        if live.quiet.open.contains(group) { live.quiet.open.retain { g => g != group } } else { live.quiet.open.push(group) }
+        return true
+    }
+    if key == "exclusions.open" {
+        live.quiet.list_open = !live.quiet.list_open
+        live.quiet.seek = ""
+        live.quiet.list_note = ""
+        return true
+    }
+    if key == "exclusions.retry" {
+        live.quiet.lost = false
+        return true
+    }
+    if key == "exclusions.allow" {
+        let at = value.to_u64()
+        let .Some(list) = live.quiet.excluded else { return true }
+        if live.quiet.allowing || at >= list.len() { return true }
+        let ask: playcaddy.desktop.DesktopIntent = .AllowReimport { plugin_id: list[at].plugin_id.clone(), store_game_id: list[at].store_game_id.clone() }
+        live.quiet.allowing = true
+        host_ask(mut live, move ask)
+        return true
+    }
+    if !(key is "backup.now" | "backup.open" | "backup.pick" | "backup.restore") { return false }
+    if !live.quiet.copy_busy.is_empty() || live.offscreen { return true }
+    if key == "backup.open" && (live.quiet.copies_open || value < 0.5) {
+        copies_close(mut live)
+        return true
+    }
+    live.quiet.copy_note = ""
+    if key is "backup.now" | "backup.open" && live.settings.saved().backup_dir.trim().is_empty() {
+        live.quiet.copy_note = live.state.chrome.words.say("settings.backup_folder_first")
+        if !live.quiet.open.contains("backup") { live.quiet.open.push("backup") }
+        return true
+    }
+    match key {
+        "backup.now" => copy_ask(mut live, .Create, "settings.backup_making"),
+        "backup.open" => {
+            live.quiet.copies_open = true
+            copy_ask(mut live, .List, "settings.backup_looking")
+        },
+        _ => {
+            let at = if key == "backup.pick" { value.to_u64() } else { live.quiet.picked ?? 0 }
+            let .Some(list) = live.quiet.copies else { return true }
+            if at >= list.len() { return true }
+            let path = list[at].path.clone()
+            if key == "backup.pick" {
+                live.quiet.picked = .Some(at)
+                live.quiet.preview = []
+                live.quiet.ready = false
+                copy_ask(mut live, .Preview(path), "settings.backup_checking")
+            } else if live.quiet.ready { copy_ask(mut live, .Restore(path), "settings.backup_restoring") }
+        },
+    }
+    true
+}
+
+priv fn copies_close(mut live: Live) {
+    live.quiet.copies_open = false
+    live.quiet.copies = .None
+    live.quiet.picked = .None
+    live.quiet.preview = []
+    live.quiet.ready = false
+}
+
+priv fn copy_ask(mut live: Live, move ask: playcaddy.desktop.BackupRequest, busy: str) {
+    live.quiet.copy_busy = live.state.chrome.words.say(busy)
+    host_ask(mut live, .Backup(move ask))
+}
+
+priv fn backup_answer(mut live: Live, result: BackupResult) {
+    live.quiet.copy_busy = ""
+    let words = live.state.chrome.words.clone()
+    match result {
+        .Created(at) => {
+            live.quiet.verified = at.clone()
+            live.quiet.copy_note = words.say("settings.backup_made")
+            copies_close(mut live)
+        },
+        .Copies(list) => if live.quiet.copies_open { live.quiet.copies = .Some(list.clone()) },
+        .Preview { path, timestamp, backup_games, current_games, backup_sessions, current_sessions, errors } => {
+            let same = live.quiet.copies is .Some(list) && live.quiet.picked is .Some(at) && at < list.len() && list[at].path == path
+            if !same { return }
+            live.quiet.ready = errors.is_empty()
+            if !errors.is_empty() {
+                live.quiet.preview = [words.say("settings.backup_bad")]
+                for e in errors { live.quiet.preview.push(e.clone()) }
+                return
+            }
+            live.quiet.preview = [words.fill("settings.backup_back_to", "date", moment_text(timestamp)),
+                words.fill_both("settings.backup_games", ("then", grouped_count(backup_games.to_u64())), ("now", grouped_count(current_games.to_u64()))),
+                words.fill_both("settings.backup_sessions", ("then", grouped_count(backup_sessions.to_u64())), ("now", grouped_count(current_sessions.to_u64()))), words.say("settings.backup_loses")]
+        },
+        .Restored => {
+            copies_close(mut live)
+            live.quiet.copy_note = words.say("settings.backup_restored")
+        },
+        .Failed(why) => {
+            if live.quiet.copies.is_none() { copies_close(mut live) }
+            live.quiet.copy_note = why.clone()
+        },
+    }
 }
 
 /// What a plugin is doing, from his press until it is done. "" when it does nothing.
@@ -223,18 +480,22 @@ priv fn settings_view(mut live: Live) {
     }
     let steam_fields = if live.drawer.store_editor == "steam" { field_lines(live, "steam-library") } else { [] }
     let groups: Vec<playcaddy.renderer.SettingGroup> = []
-    for group in setting_groups(live.settings.saved(), live.drawer.start_view, live.drawer.links, live.drawer.launch) {
+    for group in all_groups(live, live.settings.saved()) {
         let kept: Vec<playcaddy.renderer.SettingLine> = []
         for line in group.lines {
             let extra = match line.control {
                 .Choice { names, .. } => std.text.join(names, " "),
                 .Styles(_) => "logo icono colores ${std.text.join([style.name() for style in playcaddy.theme_engine.BRAND_STYLES], " ")}",
+                .Backups(_) => "respaldar ahora restaurar backup",
+                .Exclusions(_) => "ver exclusiones excluidos permitir importar",
                 .Fields => std.text.join([label.clone() for (_, label, _) in live.state.chrome.fields.switches()], " "),
                 _ => "",
             }
             if playcaddy.settings.found(query, "${group.title} ${line.name} ${line.note} $extra") { kept.push(line.clone()) }
         }
-        if !kept.is_empty() { groups.push(playcaddy.renderer.SettingGroup { key: group.key.clone(), title: group.title.clone(), lines: kept }) }
+        // What he looks for is never left behind a closed `Avanzado`.
+        let open = !query.is_empty() || live.quiet.open.contains(group.key)
+        if !kept.is_empty() { groups.push(playcaddy.renderer.SettingGroup { key: group.key.clone(), title: group.title.clone(), lines: kept, open }) }
     }
     // Keep the channel, its status and its actions together, also in search results.
     if live.drawer.updater is .Some(view) && playcaddy.settings.found(query,
@@ -392,7 +653,7 @@ priv fn store_sync(mut live: Live, id: str) {
     let .Some(at) = live.drawer.manifests.find_index({ m => m.id == plugin }) else {
         return drawer_note(mut live, "No se encontró el plugin de la tienda.", true)
     }
-    let m = live.drawer.manifests[at]
+    let m = live.drawer.manifests[at].clone()
     if live.drawer.empty.contains(plugin) { return drawer_note(mut live, "Falta instalar el programa de ${m.name}.", true) }
     // The three account-only Lua stores ship off. A manual sync opts in, but never
     // reverses an explicit disable or grants trust to an external worker.
@@ -413,7 +674,7 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
     let next = live.settings.saved().to_owned()
     let base = playcaddy.settings.AppSettings.default()
     match msg {
-        .Put(key, value) => { if setting_put(mut live, mut next, key, value) { return } },
+        .Put(key, value) => { if quiet_put(mut live, key, value) || setting_put(mut live, mut next, key, value) { return } },
         .PutBack(key) => { if setting_back(mut live, mut next, base, key) { return } },
         .PluginKind(kind) => {
             if live.drawer.kinds.contains(kind) {
@@ -423,7 +684,7 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
             return
         },
         .PutBackGroup(group) => {
-            for entry in setting_groups(next, live.drawer.start_view, live.drawer.links, live.drawer.launch) {
+            for entry in all_groups(live, next) {
                 if entry.key != group { continue }
                 for line in entry.lines { let _ = setting_back(mut live, mut next, base, line.key) }
                 if group == "launch" { return }
@@ -438,6 +699,16 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
                 open_connection(mut live, id)
             }
             return
+        },
+        .FieldText("playcaddy", "exclusions.seek", text) => {
+            live.quiet.seek = text.clone()
+            return
+        },
+        .FieldSave("playcaddy", "backup.dir") => {
+            next.backup_dir = (live.drawer.typed.remove("playcaddy/backup.dir") ?? next.backup_dir.clone()).trim().clone()
+            // The copies on show are of the other folder.
+            copies_close(mut live)
+            live.quiet.copy_note = ""
         },
         .FieldText("steam-library", "api_key", _) => return,
         .FieldText(plugin, key, text) => {
@@ -506,6 +777,8 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
     // Field visibility is projected on every draw request. Don't reload fonts or relayout the theme.
     if msg is .Put(key, _) && key.starts_with("field.") { return }
     if msg is .PutBack("appearance.visible_fields") { return }
+    // None of these is on screen anywhere else.
+    if msg is .Put(key, _) && (key.starts_with("launch.") || key.starts_with("backup.")) { return }
     settings_effects(mut live)
 }
 
@@ -663,7 +936,24 @@ priv fn setting_put(mut live: Live, mut s: playcaddy.settings.AppSettings, key: 
         }
         return false
     }
+    if key.starts_with(CLOSE_STORE) {
+        let id = key[CLOSE_STORE.len()..].clone()
+        s.auto_close_stores.retain { store => store != id }
+        if on { s.auto_close_stores.push(id) }
+        return false
+    }
     match key {
+        // It moves only what the X does: what he chose for minimising stays.
+        "general.window_preset" | "general.close_to_tray" => { s.close_to_tray = on },
+        "general.minimize_to_tray" => { s.minimize_to_tray = on },
+        "general.start_on_boot" => { s.start_on_boot = on },
+        "launch.after_launch" => { s.after_launch = match value.to_u64() { 1 => .Minimize, 2 => .Tray, _ => .None } },
+        "launch.after_game_close" => { s.after_game_close = if on { .Restore } else { .None } },
+        "launch.auto_close_grace_s" => { s.auto_close_grace_s = value.to_u64() },
+        "launch.auto_close_min_session_s" => { s.auto_close_min_session_s = value.to_u64() },
+        "backup.schedule" => { s.backup_schedule = match value.to_u64() { 1 => .Daily, 2 => .Weekly, 3 => .OnClose, _ => .Off } },
+        "backup.keep_count" => { s.backup_keep_count = std.num.clamp(value.to_u64(), 1, 50) },
+        "backup.include_media_list" => { s.backup_include_media_list = on },
         "appearance.font_scale" => { s.font_scale = std.f64.round(value.to_f64()) / 100.0 },
         "appearance.brand_style" => {
             let i = value.to_u64()
@@ -696,7 +986,24 @@ priv fn setting_put(mut live: Live, mut s: playcaddy.settings.AppSettings, key: 
 }
 
 priv fn setting_back(mut live: Live, mut s: playcaddy.settings.AppSettings, base: playcaddy.settings.AppSettings, key: str) -> bool {
+    if key.starts_with(CLOSE_STORE) { return setting_put(mut live, mut s, key, if base.auto_close_stores.contains(key[CLOSE_STORE.len()..]) { 1.0 } else { 0.0 }) }
     match key {
+        "general.window_preset" | "general.close_to_tray" => { s.close_to_tray = base.close_to_tray },
+        "general.minimize_to_tray" => { s.minimize_to_tray = base.minimize_to_tray },
+        "general.start_on_boot" => { s.start_on_boot = base.start_on_boot },
+        "launch.after_launch" => { s.after_launch = base.after_launch },
+        "launch.after_game_close" => { s.after_game_close = base.after_game_close },
+        "launch.auto_close_grace_s" => { s.auto_close_grace_s = base.auto_close_grace_s },
+        "launch.auto_close_min_session_s" => { s.auto_close_min_session_s = base.auto_close_min_session_s },
+        "backup.schedule" => { s.backup_schedule = base.backup_schedule },
+        "backup.keep_count" => { s.backup_keep_count = base.backup_keep_count },
+        "backup.include_media_list" => { s.backup_include_media_list = base.backup_include_media_list },
+        "backup.dir" => {
+            s.backup_dir = base.backup_dir.clone()
+            let _ = live.drawer.typed.remove("playcaddy/backup.dir")
+            copies_close(mut live)
+        },
+        "backup.card" | "exclusions.card" => return true,
         "appearance.font_scale" => { s.font_scale = base.font_scale },
         "appearance.brand_style" => { s.brand_style = base.brand_style },
         "appearance.reduced_motion" => { s.reduced_motion = base.reduced_motion },
