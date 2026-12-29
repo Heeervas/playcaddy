@@ -3,7 +3,7 @@
 **Frozen v1** following Wave 1–6 implementation verification. Provider-scoped `auth:<provider>` grants authorize `auth.request` only for that provider; `details.<section>` targets a known theme section.
 
 ## 1. Manifest (`plugins/<slug>/plugin.toml`)
-Every plugin lives in its own self-contained package under `/plugins/<slug>/` with zero imports of Core internals or sibling plugins. Auto-discovered via `plugin.toml`.
+The catalog targets **51 packages** (46 existing plus five optional local store packages). Missing packages are not registered or granted permissions. Every plugin lives in its own self-contained package under `/plugins/<slug>/` with zero imports of Core internals or sibling plugins. Auto-discovered via `plugin.toml`.
 
 ```toml
 [plugin]
@@ -151,10 +151,15 @@ A plugin names a word, its `scope`, and never a folder on the local PC. It needs
 | `gog` | `goggame-*.info` in the folder of each installed game | the same |
 | `ea` | `__Installer/installerdata.xml` of each installed game | the same |
 | `steam` | `libraryfolders.vdf` and `appmanifest_<number>.acf` in each library of Steam | `op` and `path`. A path that starts with `steamapps\` is in Steam's own folder; the answer has the full `path` |
+| `amazon`, `itch` | installed title JSON, or a read-only projection of the known local install database as `installed.json` (`id`, `title`, `path`); no account columns, caller SQL or database bytes | same envelope as `epic` |
+| `riot` | `RiotClientInstalls.json`, product settings YAML in the Metadata folders | same envelope as `epic` |
+| `rockstar` | `titles.dat`, launcher config and install manifests in registered folders | same envelope as `epic` |
+| `oculus` | `*.json` and `*.json.mini` under registered library Manifests | same envelope as `epic` |
 | `battlenet`, `ubisoft` | nothing: their files are not text | `unsupported` |
 | any other word | the plugin's own folder, which the user opens from its card | `op` and `path`, from that folder; up to 8 folders deep |
 
-- These places are open to any plugin with the permission; they are only for reading, except the plugin's own folder.
+- The five optional scopes above also require the matching `<scope>-library` package. No `path` or `op` is accepted; `patterns` never widens the host allowlist. Source identity and exclusions use `amazon`, `riot`, `rockstar`, `itch`, `oculus` even for package-suffixed IDs or known Playnite GUIDs. These names do not identify a different copy.
+- Other places are open to any plugin with the permission; they are only for reading, except the plugin's own folder.
 - `"op":"read_file"`: `{"path","content"}`. `"op":"list_dir"`: `{"exists","entries":[{"name","is_dir","size","modified"}]}`. A folder that is not there has `"exists":false`.
 - A file is UTF-8 text of up to 256 KB. All the files of a store together are up to 700 KB; `has_more` says that some did not fit, and `unreadable` how many could not be read. `library.plugin` brings the rest and then ends the job saying that a game may be missing.
 - `fs.write` asks `path` (one name ending in `json`, `csv`, `md`, `txt` or `xml`; letters without accents, digits, `.`, `-` and `_`) and `content`. Whoever reads the file finds the old one or the new one, never half. Up to 2,000 files.
@@ -168,11 +173,17 @@ A plugin that names one of these in `events`, and is on, is told by itself:
 | Event | What it gets |
 | --- | --- |
 | `game.started` | `job.run` with `kind` and `event` = `game.started`, and `game_id` (with `games.read` also `game`) |
-| `game.session_ended` | the same, with `duration_s`, the session length in seconds |
+| `game.session_ended` | the same, with `duration_s` in seconds and `session_id`, the native session’s stable, opaque sync ID |
 | `library.sync_requested` | `library.sync`: once a day, not before one minute after opening the app and never during gameplay |
 
-- The first two arrive also during gameplay, so they must be short. These are not user actions. If the app closes first, `game.session_ended` arrives when it opens again, perhaps a second time, so what is written for it needs the same key both times; `game.started` is not told late.
+- The first two arrive also during gameplay, so they must be short. These are not user actions. An ordinary notification can be redelivered after a crash. Deduplicate by `session_id`, never duration, game or job attempt. Core claims a session before invoking end hooks: at most once, not guaranteed delivery. `game.started` is not told late.
 - The start and end of a game of a store are seen by the program that runs in the folder of the game. A game without a known folder has no time and tells nothing.
+
+### Ludusavi actions (optional v1 extension)
+
+- Only an enabled, consented worker declaring `game.session_ended` receives automatic backup work. Core requests `action.invoke` with `action_id: "ludusavi.backup"` if declared, otherwise `job.run` with `kind: "game.session_ended"`. Both carry `event`, `game_id`, `duration_s`, `session_id`. Never send both. The worker must also persist a receipt by `session_id` **before** invoking the backup CLI. No replay or automatic job may restore.
+- Restore is a separate explicit user journey. The worker must declare both `ludusavi.restore.preview` and `ludusavi.restore.confirm`. Preview receives `game_id` and `snapshot_id` and returns `{"ok":true,"preview":{"game_id":7,"snapshot_id":"snapshot-3","token":"opaque-version","changes":["save.dat"]}}`. No writes. The token must bind both the selected snapshot and the live save state.
+- Only explicit confirmation of that exact preview can queue `action.invoke` for `ludusavi.restore.confirm` with `game_id`, `snapshot_id`, `token`. The host checks the idle state at request and dispatch, expires the preview after 120 seconds and invalidates it on launch, replacement, consumption or restart. The worker must recheck that the game is stopped and the snapshot and live state still match immediately before writing. Unknown, changed, expired or reused: refuse and request a new preview. Never substitute the newest copy. Generic invocation and plugin scheduling cannot issue confirmation.
 
 ### How long it lives
 At most two children at once; the second is reserved for user actions. **User actions for one plugin run one at a time, in submission order**, so an action may read a value, change it and store it. One that waits to be tried again does not hold back the next. Actions of different plugins run side by side, and so may an action and a background job of the same plugin. A job has 180 seconds, `ui.resolve` has 10, and a call has 10 million Lua steps, so longer work is a chain of jobs. While a game runs, everything but user actions waits. A child is told `shutdown` when its work is done and is ended after one second. Cancelling, turning the plugin off or closing the app ends it at once; closing gives the job back to the queue.

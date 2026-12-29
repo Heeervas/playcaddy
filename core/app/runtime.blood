@@ -40,6 +40,8 @@ pub struct AppRuntime {
     pub queue: playcaddy.jobs.Queue,
     /// Folders being measured, one per game.
     priv walks: Vec<FolderWalk> = [],
+    priv restore: RestoreGate = RestoreGate {},
+    priv restoring: bool = false,
     priv active: Option<playcaddy.sessions.ActiveSession> = .None,
     priv store_game: Option<StoreGame> = .None,
     priv woke_store: Option<RunningProgram> = .None,
@@ -133,7 +135,7 @@ priv fn AppRuntime.prepare_profile(mut app: AppRuntime) needs { std.sys.Fs, std.
     defer playcaddy.db.Database.close(move db)
     let optimize = playcaddy.db.get_setting(mut db, OPTIMIZE_MEDIA) catch { _ => fail AppError.Database }
     if optimize is .Some(raw) { app.optimize_downloaded_media = std.json.decode<bool>(raw) ?? true }
-    seed_plugins(mut db) catch { _ => fail AppError.Database }
+    seed_plugins(mut db, app.plugins_dir) catch { _ => fail AppError.Database }
     playcaddy.db.adopt_emulators(mut db) catch { _ => fail AppError.Database }
 }
 
@@ -226,10 +228,11 @@ pub fn AppRuntime.launch_game_action(mut app: AppRuntime, game_id: i64, origin: 
         }
         let game = playcaddy.db.get_game(mut db, game_id) catch { _ => fail AppError.Database }
         let plan = plan_choice(mut app, rec, name, game.install_directory)?
+        if app.restoring { fail AppError.Busy }
         if !rec.is_play_action { return GameHost.start_helper(plan)? }
         start_planned_game(mut app, mut db, plan, name)?
     }
-    if started { tell_of_game(mut app, "game.started", game_id, .None) }
+    if started { on_started(mut app, game_id) }
 }
 
 priv fn plan_choice(mut app: AppRuntime, rec: playcaddy.db.GameActionRecord, name: str, directory: str)
@@ -270,13 +273,14 @@ priv fn start_game(mut app: AppRuntime, id: i64, name: str) needs { std.sys.Fs, 
         let plan = plan_for(mut app, mut db, id, name)?
         start_planned_game(mut app, mut db, plan, name)?
     }
-    if started { tell_of_game(mut app, "game.started", id, .None) }
+    if started { on_started(mut app, id) }
 }
 
 /// Only a child starts a session immediately. Notify plugins after the caller closes db.
 priv fn start_planned_game(mut app: AppRuntime, mut db: playcaddy.db.Database, plan: playcaddy.launch.LaunchPlan, name: str)
     -> bool needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
     let id = plan.game_id
+    before_launch(mut app, mut db, plan)?
     // A store only says that it took the link; timing that would invent a session.
     if plan.target is .UriScheme { uri, scheme } {
         begin_store_game(mut app, mut db, plan) catch { e => {
@@ -350,10 +354,12 @@ pub fn AppRuntime.finish_game(mut app: AppRuntime) needs { std.sys.Clock, std.sy
     let ended = freeze_session(mut app, session, clock)?
     let now = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() - (clock - ended).to_i64() })
     let duration = app.stopped_s ?? 0
+    let session_id = ""
     let game = {
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
-        let _ = playcaddy.sessions.finish_session_with_duration(mut db, session, duration, now) catch { _ => fail AppError.Session }
+        let saved = playcaddy.sessions.finish_session_with_duration(mut db, session, duration, now) catch { _ => fail AppError.Session }
+        if (try playcaddy.db.get_session_entry(mut db, saved.id)) is .Ok(entry) { session_id = entry.sync_id.clone() }
         close_woken_store(mut app, mut db)
         // A store is looked at only when what he played is written down, or it would count twice.
         app.queue.resume_background_after_game()
@@ -372,6 +378,31 @@ pub fn AppRuntime.finish_game(mut app: AppRuntime) needs { std.sys.Clock, std.sy
     }
     app.revision += 1
     app.projection_dirty = true
-    tell_of_game(mut app, "game.session_ended", session.game_id, .Some(duration))
+    on_session_ended(mut app, session.game_id, session_id, duration)
     app.publish()?
+}
+
+pub enum SessionCommand { List, Add(str, i64), Edit(i64, str, i64), Delete(i64) }
+
+/// Bind edits to the selected game, not a row number in a moving list.
+pub fn AppRuntime.sessions(mut app: AppRuntime, game_id: i64, cmd: SessionCommand) -> Vec<playcaddy.db.SessionEntry>
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if !(cmd is .List) && !restore_idle(app) { fail AppError.Busy }
+    let rows = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        if cmd is .Edit(id, _, _) | .Delete(id) {
+            let row = playcaddy.db.get_session_entry(mut db, id) catch { _ => fail AppError.Session }
+            if row.game_id != game_id || row.deleted_at.is_some() { fail AppError.InvalidAction }
+        }
+        match cmd {
+            .List => (),
+            .Add(at, seconds) => { let _ = playcaddy.sessions.add_manual_session(mut db, game_id, at, seconds) catch { _ => fail AppError.Session } },
+            .Edit(id, at, seconds) => { let _ = playcaddy.sessions.update_session(mut db, id, at, seconds) catch { _ => fail AppError.Session } },
+            .Delete(id) => { let _ = playcaddy.sessions.delete_session(mut db, id) catch { _ => fail AppError.Session } },
+        }
+        playcaddy.db.list_active_game_sessions(mut db, game_id) catch { _ => fail AppError.Database }
+    }
+    if !(cmd is .List) { reload_library(mut app) }
+    rows
 }

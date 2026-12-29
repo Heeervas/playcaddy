@@ -35,6 +35,7 @@ priv struct Invocation { action_id: str, game_id: Option<i64> }
 pub fn AppRuntime.invoke(mut app: AppRuntime, plugin: str, action: str, game_id: Option<i64>)
     needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if !valid_id(plugin, true) { fail AppError.Plugin }
+    if plugin == "ludusavi" && action.starts_with("ludusavi.restore") { fail AppError.InvalidAction }
     let manifest = manifest_at(std.path.join(app.plugins_dir, plugin))?
     if manifest.id != plugin || !plugin_allowed(app, manifest)? || !declares(manifest, action) { fail AppError.Plugin }
     app.queue_work(playcaddy.jobs.Request {
@@ -48,11 +49,16 @@ priv fn declares(m: playcaddy.model.PluginManifest, action: str) -> bool { m.act
 
 /// Whether the plugin may run is looked at when its turn comes, not here.
 pub fn AppRuntime.queue_work(mut app: AppRuntime, request: playcaddy.jobs.Request) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let _ = enqueue_work(mut app, request)?
+}
+
+priv fn enqueue_work(mut app: AppRuntime, request: playcaddy.jobs.Request) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if app.read_only { fail AppError.InvalidAction }
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
-    let _ = playcaddy.jobs.enqueue(mut db, request, std.time.wall_ns()) catch { _ => fail AppError.Jobs }
+    let id = playcaddy.jobs.enqueue(mut db, request, std.time.wall_ns()) catch { _ => fail AppError.Jobs }
     read_jobs(mut app, mut db)?
+    id
 }
 
 priv fn read_jobs(mut app: AppRuntime, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
@@ -125,4 +131,54 @@ priv fn run_refresh_command(mut app: AppRuntime, cmd: RefreshCommand) -> Refresh
             .Status(app.refresh_batch_status(id)?)
         },
     }
+}
+
+/// The destructive grant exists only in this process and only for one exact job.
+/// In particular a queued job left on disk by a crash carries no authority.
+priv struct RestoreGate {
+    preview_job: i64 = 0,
+    preview: Option<playcaddy.model.RestorePreview> = .None,
+    confirmed_job: i64 = 0,
+    payload: str = "",
+    expires: u64 = 0,
+}
+
+pub enum LudusaviCommand {
+    Preview(i64, str),
+    Confirm(playcaddy.model.RestorePreview),
+}
+
+priv fn restore_idle(app: AppRuntime) -> bool {
+    !app.read_only && !app.restoring && app.active.is_none() && app.store_game.is_none() && app.tracker.active_game_id.is_none()
+}
+
+pub fn AppRuntime.ludusavi(mut app: AppRuntime, command: LudusaviCommand) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if !restore_idle(app) { fail AppError.Busy }
+    let manifest = manifest_at(std.path.join(app.plugins_dir, "ludusavi"))?
+    let (game, snapshot, action, grant) = match command {
+        .Preview(game, snapshot) => (game, snapshot.clone(), "ludusavi.restore.preview", ""),
+        .Confirm(preview) => {
+            if app.restore.preview != .Some(preview.clone()) || std.sys.Clock.now() >= app.restore.expires { fail AppError.InvalidAction }
+            (preview.game_id, preview.snapshot_id.clone(), "ludusavi.restore.confirm", ",\"token\":${std.json.encode(preview.token)}")
+        },
+    }
+    if game <= 0 || snapshot.trim().is_empty() || snapshot.len() > 512 { fail AppError.InvalidAction }
+    if manifest.id != "ludusavi" || manifest.runtime != .TrustedWorker || !manifest.activation_actions.contains("ludusavi.restore.preview")
+        || !manifest.activation_actions.contains("ludusavi.restore.confirm") || !plugin_allowed(app, manifest)? { fail AppError.Plugin }
+    let payload = "{\"action_id\":\"$action\",\"game_id\":$game,\"snapshot_id\":${std.json.encode(snapshot)}$grant}"
+    let id = enqueue_work(mut app, playcaddy.jobs.Request {
+        plugin_id: "ludusavi", kind: "action.invoke", priority: .Interactive, payload_json: payload.clone(),
+    })?
+    if command is .Preview(_, _) { app.restore = RestoreGate { preview_job: id, payload } }
+    else { app.restore = RestoreGate { confirmed_job: id, payload, expires: app.restore.expires } }
+}
+
+priv fn accept_restore_preview(mut app: AppRuntime, job: playcaddy.model.JobRecord, reply: std.json.Cursor) needs { std.sys.Clock } {
+    if !restore_idle(app) || app.restore.preview_job != job.id { return }
+    app.restore = RestoreGate {}
+    let .Ok(preview) = (try std.json.decode<playcaddy.model.RestorePreview>(json_field(reply, "preview"))) else { return }
+    let request = std.json.Cursor.new(job.payload_json)
+    if (request.i64_or("game_id", 0) ?? 0) != preview.game_id || (request.str_or("snapshot_id", "") ?? "") != preview.snapshot_id
+        || preview.token.trim().is_empty() || preview.token.len() > 512 || preview.changes.len() > 4096 { return }
+    app.restore = RestoreGate { preview: .Some(preview), expires: std.sys.Clock.now() + 120 * SECOND }
 }

@@ -1101,3 +1101,60 @@ int32_t pc_host_pkce(uint8_t *output, size_t capacity)
     }
     return status;
 }
+
+/* A single recipe slot. A positive, never reused request ID is also the
+ * cancellation capability. The waiting thread alone owns all handles. */
+static volatile LONG64 contained_id;
+
+int32_t pc_host_cancel_contained(int64_t id)
+{
+    return id > 0 && InterlockedCompareExchange64(&contained_id, -id, id) == id;
+}
+
+/* 0: exit code returned, 1: timeout, 2: cancelled, -1: failed. */
+int32_t pc_host_run_contained(const uint8_t *exe, const uint8_t *args, size_t length,
+                              const uint8_t *cwd, uint32_t timeout_ms, int64_t id, uint32_t *code)
+{
+    if (!timeout_ms || timeout_ms > 300000 || id <= 0 || !code || !exe || !cwd ||
+        length > 131072 || (length && (!args || args[length - 1])) ||
+        InterlockedCompareExchange64(&contained_id, id, 0) != 0) {
+        return -1;
+    }
+    uint64_t out[4] = {0};
+    int32_t result = -1;
+    /* pc_host_spawn uses pc_worker_spawn: private desktop, suspended until
+     * assigned to a kill-on-close Job, no inherited console or shell. */
+    if (pc_host_spawn(exe, args, length, cwd, 512ULL << 20, 1, out) == PC_OK) {
+        pc_worker *worker = worker_of(out[0]);
+        pc_worker_close_stdin(worker);
+        ULONGLONG start = GetTickCount64();
+        uint32_t error = 0;
+        for (;;) {
+            if (InterlockedCompareExchange64(&contained_id, 0, 0) != id) {
+                result = 2;
+                break;
+            }
+            ULONGLONG elapsed = GetTickCount64() - start;
+            if (elapsed >= timeout_ms) {
+                result = 1;
+                break;
+            }
+            bool running;
+            DWORD left = timeout_ms - (DWORD)elapsed;
+            if (pc_worker_poll(worker, left < 10 ? left : 10, &running, code, &error) != PC_OK) { break; }
+            if (!running) {
+                result = 0;
+                break;
+            }
+            /* Drain both streams fairly. A noisy child cannot starve the deadline. */
+            uint8_t discard[16384];
+            uint32_t received;
+            pc_worker_read(worker, PC_WORKER_STDOUT, discard, sizeof(discard), &received, &error);
+            pc_worker_read(worker, PC_WORKER_STDERR, discard, sizeof(discard), &received, &error);
+        }
+        if (result != 0) { pc_worker_kill(worker, ERROR_CANCELLED, &error); }
+        pc_worker_close(worker);
+    }
+    InterlockedExchange64(&contained_id, 0);
+    return result;
+}

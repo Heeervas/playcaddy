@@ -255,3 +255,114 @@ test "a plugin that wants to know is told when his game starts and ends, and eac
         }
     } }
 }
+
+test "plugin_files reserves the five local stores without widening own-folder access" {
+    for scope in EXTRA_STORES {
+        assert a_store(scope) && local_store("$scope-library")
+        assert playcaddy.db.library_plugin("$scope-library") == scope
+        assert !store_file(scope, "C:\\Games", "passwords.txt")
+    }
+    assert store_file("riot", "C:\\Riot Games", "RiotClientInstalls.json")
+    assert !store_file("riot", "C:\\Riot Games", "accounts.json")
+    assert playcaddy.db.library_plugin("402674cd-4af6-4886-b6ec-0e695bfa0688") == "amazon"
+    assert playcaddy.db.library_plugin("77346dd6-b0cc-4f7d-80f0-c1d138ccae58") == "oculus"
+    assert playcaddy.launch.validate_uri(play_link("itch.io", "42") ?? "")? == "itch"
+    assert (try playcaddy.launch.validate_uri("itch://games/42/../install")).is_err()
+}
+
+@tag("db_native")
+test "plugin_files session replay after worker completion does not enqueue a second notification" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, HandedOver } {
+        let app = runner_profile()?
+        allow("\"launch.request\"", "\"game.session_ended\"")?
+        on_session_ended(mut app, 7, "session-key", 90)
+        assert app.waiting == 1
+        fixture_sql(app, "UPDATE jobs SET status='Succeeded', idempotency_key=NULL WHERE kind='game.session_ended'")?
+        let reopened = AppRuntime.open("/profile", Startup {}, "locales")?
+        reopened.plugins_dir = "/plugins"
+        on_session_ended(mut reopened, 7, "session-key", 90)
+        assert reopened.waiting == 0
+        let db = raw_connection(app.root)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT payload_json FROM jobs WHERE kind='game.session_ended'")?
+        assert rows.len() == 1 && (rows.rows[0].vals[0].as_str() ?? "").contains("session-key")
+    }
+}
+
+@tag("db_native")
+test "plugin_files backup dispatch is once per session and restore requires an idle matching preview" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = runner_profile()?
+        std.sys.Fs.make_dir_all("/plugins/ludusavi/dist")?
+        std.sys.write_text("/plugins/ludusavi/dist/ludusavi-worker.exe", "fixture")?
+        std.sys.write_text("/plugins/ludusavi/plugin.toml", """
+[plugin]
+id = "ludusavi"
+name = "Ludusavi"
+version = "1.0.0"
+protocol = 1
+runtime = "trusted-worker"
+entry = "dist/ludusavi-worker.exe"
+[permissions]
+capabilities = ["games.read"]
+network = []
+[activation]
+events = ["game.session_ended"]
+actions = ["ludusavi.backup", "ludusavi.restore.preview", "ludusavi.restore.confirm"]
+""")?
+        app.save_settings([("plugins.enabled_plugins", "[\"ludusavi\"]"), ("plugins.trusted_worker_consents", "[\"ludusavi\"]")])?
+        let script = Mutex.new(Script { says: [READY, WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        provide { Scripted(script), NoWeb, TestKeys, NoPlaces } {
+            on_session_ended(mut app, 7, "stable", 67)
+            turns(mut app, mut runner, 12)?
+            assert script.with({ s => s.started == 1 && s.told[1].contains("ludusavi.backup") && s.told[1].contains("stable") })
+            tell_of_game(mut app, "game.session_ended", 7, .Some(67), "stable")
+            turns(mut app, mut runner, 12)?
+            assert script.with({ s => s.started == 1 })
+            assert (try app.invoke("ludusavi", "ludusavi.restore.confirm", .Some(7))).is_err()
+            let preview = playcaddy.model.RestorePreview { game_id: 7, snapshot_id: "old", token: "token-1", changes: ["save.dat"] }
+            script.with { s => s.says = [READY, WORKED.replace("\"ok\":true", "\"ok\":true,\"preview\":${std.json.encode(preview)}")] }
+            app.ludusavi(.Preview(7, "old"))?
+            turns(mut app, mut runner, 12)?
+            assert runner.restore_preview == .Some(preview.clone())
+            let stale = preview.clone()
+            stale.snapshot_id = "new"
+            assert (try app.ludusavi(.Confirm(stale))).is_err()
+            app.restoring = true
+            assert (try app.ludusavi(.Confirm(preview.clone()))).err() == .Some(.Busy)
+            app.restoring = false
+            app.ludusavi(.Confirm(preview.clone()))?
+            assert (try app.ludusavi(.Confirm(preview.clone()))).is_err()
+            turns(mut app, mut runner, 12)?
+            assert script.with({ s => s.started == 3 && s.told[1].contains("ludusavi.restore.confirm") && s.told[1].contains("token-1") })
+        }
+    }
+}
+
+@tag("db_native")
+test "plugin_files store aliases match imported copies and exclusions before any new insert" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = runner_profile()?
+        fixture_sql(app, """
+            INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES(7,'402674cd-4af6-4886-b6ec-0e695bfa0688','amzn1.adg.product.42','import');
+            UPDATE games SET volume_guid='old-disk', is_installed=1 WHERE id=7;
+            """)?
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let writer = playcaddy.db.PluginWriter { plugin: "amazon-library" }
+        let proposal = r#"{"store_game_id":"amzn1.adg.product.42","name":"Nova"}"#
+        assert playcaddy.db.propose_games(mut db, writer, proposal)? == [7]
+        assert playcaddy.db.installed_games(mut db)?.any({ g => g.game_id == 7 && g.volume_guid == "old-disk" })
+        let relocated = r#"{"store_game_id":"amzn1.adg.product.42","install_directory":"D:/Games/Nova"}"#
+        assert playcaddy.db.propose_games(mut db, writer, relocated)? == [7]
+        assert playcaddy.db.installed_games(mut db)?.any({ g => g.game_id == 7 && g.volume_guid.is_empty() })
+        for scope in EXTRA_STORES {
+            playcaddy.db.add_exclusion(mut db, scope, "MixedCase", "Nova")?
+            assert playcaddy.db.is_excluded(mut db, "$scope-library", "mixedcase")?
+            playcaddy.db.remove_exclusion(mut db, "$scope-library", "mixedcase")?
+            assert !playcaddy.db.is_excluded(mut db, scope, "mixedcase")?
+        }
+    }
+}
