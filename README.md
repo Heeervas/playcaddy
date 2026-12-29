@@ -13,7 +13,7 @@ PlayCaddy is a local-first game library and launcher for Windows x64. Browse a c
 
 ## Native tools
 
-- **OBS:** In **Ajustes → Datos y privacidad → Integraciones**, enable **Archivo de juego en curso (OBS)**. Point a text source at `<data_dir>/plugins/now-playing/now-playing.txt`. The file is empty for hidden games and after play. Profiles that enabled the old plugin and already have this file keep the output unless they opted out. If OBS reads from `plugin-files/` instead, enable the switch and update the source path; the old file is not moved.
+- **OBS:** In **Ajustes → Datos y privacidad → Integraciones**, enable **Archivo de juego en curso (OBS)**. Point a text source at `<data_dir>/plugin-files/now-playing/now-playing.txt` (the same path used by the archived plugin). The file is empty for hidden games and after play. Profiles that enabled the old plugin and already have this file keep the output automatically unless they opted out or kept a local `now-playing` plugin package.
 - **Links:** **F3 → Enlaces → Ordenar enlaces** previews repairs in the draft. Choose **Guardar** or **Descartar**.
 - **Hub → Resumen del año:** See your most played genres and stores. First plays appear only when earlier history exists.
 
