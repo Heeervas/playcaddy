@@ -7,8 +7,9 @@ namespace PlayCaddy.Import;
 public sealed class PlayCaddyWriter
 {
     public const string Origin = "playnite";
-    private const long SchemaVersion = 2;
+    private const long SchemaVersion = 3;
     internal const string MigrationBackup = "playcaddy.v1.bak.sqlite";
+    internal const string MigrationBackupV2 = "playcaddy.v2.bak.sqlite";
 
     /// <summary>The number for a new game: one that no game ever had, not even a removed one (`new_game_id` in core/db/games.blood).</summary>
     private const string NewGameId =
@@ -127,7 +128,11 @@ public sealed class PlayCaddyWriter
         }
         if (version == 1)
         {
-            BackupV1(connection, Path.Combine(backupDirectory, MigrationBackup));
+            BackupBeforeUpgrade(connection, Path.Combine(backupDirectory, MigrationBackup), expectedVersion: 1L);
+        }
+        else if (version == 2)
+        {
+            BackupBeforeUpgrade(connection, Path.Combine(backupDirectory, MigrationBackupV2), expectedVersion: 2L);
         }
 
         using SqliteTransaction migration = connection.BeginTransaction();
@@ -137,20 +142,72 @@ public sealed class PlayCaddyWriter
             using var reader = new StreamReader(resource);
             Execute(connection, reader.ReadToEnd(), migration);
         }
-        Execute(connection, """
-            CREATE TABLE IF NOT EXISTS import_exclusions (
-                plugin_id TEXT NOT NULL, store_game_id TEXT NOT NULL,
-                game_name TEXT NOT NULL, excluded_at TEXT NOT NULL,
-                PRIMARY KEY (plugin_id, store_game_id));
-            CREATE TABLE IF NOT EXISTS volume_mounts (
-                volume_guid TEXT PRIMARY KEY, mount_point TEXT NOT NULL, label TEXT, last_seen_at TEXT NOT NULL);
-            """, migration);
-        AddColumns("games", ["volume_guid"]);
-        AddColumns("sessions", ["sync_id", "updated_at", "deleted_at"]);
-        if (version == 1)
+        if (version is 0 or 1)
         {
-            SeedExclusions(connection, migration);
+            Execute(connection, """
+                CREATE TABLE IF NOT EXISTS import_exclusions (
+                    plugin_id TEXT NOT NULL, store_game_id TEXT NOT NULL,
+                    game_name TEXT NOT NULL, excluded_at TEXT NOT NULL,
+                    PRIMARY KEY (plugin_id, store_game_id));
+                CREATE TABLE IF NOT EXISTS volume_mounts (
+                    volume_guid TEXT PRIMARY KEY, mount_point TEXT NOT NULL, label TEXT, last_seen_at TEXT NOT NULL);
+                """, migration);
+            AddColumns("games", ["volume_guid"]);
+            AddColumns("sessions", ["sync_id", "updated_at", "deleted_at"]);
+            if (version == 1)
+            {
+                SeedExclusions(connection, migration);
+            }
         }
+        Execute(connection, """
+            CREATE TABLE IF NOT EXISTS journal_entries (
+                entry_id TEXT PRIMARY KEY,
+                game_id INTEGER REFERENCES games(id) ON DELETE SET NULL,
+                game_sync_key TEXT NOT NULL,
+                body_md TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT);
+            CREATE INDEX IF NOT EXISTS idx_journal_entries_game ON journal_entries(game_id, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_journal_entries_sync_key ON journal_entries(game_sync_key, updated_at);
+            CREATE TABLE IF NOT EXISTS sync_state (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS sync_outbox (
+                mutation_id TEXT PRIMARY KEY,
+                entity_kind TEXT NOT NULL,
+                entity_key TEXT NOT NULL,
+                base_rev INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                flushed_at TEXT);
+            CREATE TABLE IF NOT EXISTS sync_applied_ops (
+                mutation_id TEXT PRIMARY KEY,
+                source_device_id TEXT NOT NULL,
+                applied_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS sync_tombstones (
+                entity_kind TEXT NOT NULL,
+                entity_key TEXT NOT NULL,
+                sync_id TEXT NOT NULL,
+                deleted_at TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                PRIMARY KEY (entity_kind, entity_key));
+            CREATE TABLE IF NOT EXISTS sync_conflicts (
+                conflict_id TEXT PRIMARY KEY,
+                entity_kind TEXT NOT NULL,
+                entity_key TEXT NOT NULL,
+                local_json TEXT NOT NULL,
+                remote_json TEXT NOT NULL,
+                detected_at TEXT NOT NULL,
+                resolved_at TEXT);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_sync_id ON sessions(sync_id) WHERE sync_id IS NOT NULL;
+            """, migration);
+        AddColumns("playtime_adjustments", ["sync_id", "updated_at", "deleted_at"]);
+        Execute(
+            connection,
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_playtime_adjustments_sync_id ON playtime_adjustments(sync_id) WHERE sync_id IS NOT NULL",
+            migration);
         Execute(connection, $"PRAGMA user_version = {SchemaVersion}", migration);
         migration.Commit();
 
@@ -167,7 +224,7 @@ public sealed class PlayCaddyWriter
         }
     }
 
-    private static void BackupV1(SqliteConnection source, string path)
+    private static void BackupBeforeUpgrade(SqliteConnection source, string path, long expectedVersion)
     {
         if (string.Equals(source.DataSource, path, StringComparison.OrdinalIgnoreCase))
         {
@@ -183,7 +240,7 @@ public sealed class PlayCaddyWriter
         }
         if (Execute(source, "PRAGMA wal_checkpoint(TRUNCATE)") is not 0L)
         {
-            throw new ImportException("The database is busy; cannot back up schema v1.");
+            throw new ImportException($"The database is busy; cannot back up schema v{expectedVersion}.");
         }
 
         string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -193,10 +250,11 @@ public sealed class PlayCaddyWriter
             {
                 backup.Open();
                 source.BackupDatabase(backup);
-                if (Execute(backup, "PRAGMA user_version") is not 1L || Execute(backup, "PRAGMA quick_check") is not "ok"
+                if (Execute(backup, "PRAGMA user_version") is not long backedUp || backedUp != expectedVersion
+                    || Execute(backup, "PRAGMA quick_check") is not "ok"
                     || Execute(backup, "PRAGMA wal_checkpoint(TRUNCATE)") is not 0L)
                 {
-                    throw new ImportException("Cannot verify the schema v1 backup.");
+                    throw new ImportException($"Cannot verify the schema v{expectedVersion} backup.");
                 }
             }
             File.Move(temporary, path);

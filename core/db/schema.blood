@@ -1,13 +1,14 @@
-/// Schema v2: the original importer DDL plus one additive migration.
+/// Schema v3: the original importer DDL plus additive v2 and v3 migrations.
 /// Sets WAL mode (for file DBs), foreign keys ON, and creates all tables, indexes, and FTS5.
 namespace playcaddy.db
 
-pub const SCHEMA_VERSION: i64 = 2
+pub const SCHEMA_VERSION: i64 = 3
 
 @derive(Copy, Eq)
 pub enum SchemaInitAction {
-    InitializeV2,
+    InitializeV3,
     UpgradeV1,
+    UpgradeV2,
     EnsureFtsOnly,
 }
 
@@ -15,9 +16,11 @@ pub enum SchemaInitAction {
 /// Refuses incompatible newer (or negative) versions instead of downgrading.
 pub fn check_schema_version(found: i64) -> SchemaInitAction fails { DbError } {
     if found == 0i64 {
-        .InitializeV2
+        .InitializeV3
     } else if found == 1 {
         .UpgradeV1
+    } else if found == 2 {
+        .UpgradeV2
     } else if found == SCHEMA_VERSION {
         .EnsureFtsOnly
     } else {
@@ -253,7 +256,7 @@ priv fn add_text_columns(mut db: Database, table: str, names: [str]) needs { std
     }
 }
 
-priv fn install_v2(mut db: Database, fresh: bool) needs { std.sys.Fs } fails { DbError } {
+priv fn install_v2_tables(mut db: Database, fresh: bool) needs { std.sys.Fs } fails { DbError } {
     if fresh { db_exec(mut db, schema_v1_ddl(), "create base schema")? }
     db_exec(mut db, """
 CREATE TABLE IF NOT EXISTS import_exclusions (
@@ -273,7 +276,67 @@ CREATE TABLE IF NOT EXISTS volume_mounts (
     add_text_columns(mut db, "games", ["volume_guid"])?
     add_text_columns(mut db, "sessions", ["sync_id", "updated_at", "deleted_at"])?
     if !fresh { seed_exclusions(mut db)? }
-    db_exec(mut db, "PRAGMA user_version = $SCHEMA_VERSION", "set schema version")?
+}
+
+priv fn install_v3_tables(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    db_exec(mut db, """
+CREATE TABLE IF NOT EXISTS journal_entries (
+    entry_id       TEXT PRIMARY KEY,
+    game_id        INTEGER REFERENCES games(id) ON DELETE SET NULL,
+    game_sync_key  TEXT NOT NULL,
+    body_md        TEXT NOT NULL,
+    revision       INTEGER NOT NULL,
+    updated_at     TEXT NOT NULL,
+    deleted_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_journal_entries_game ON journal_entries(game_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_journal_entries_sync_key ON journal_entries(game_sync_key, updated_at);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    key         TEXT PRIMARY KEY,
+    value_json  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_outbox (
+    mutation_id   TEXT PRIMARY KEY,
+    entity_kind   TEXT NOT NULL,
+    entity_key    TEXT NOT NULL,
+    base_rev      INTEGER NOT NULL,
+    payload_json  TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    flushed_at    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sync_applied_ops (
+    mutation_id       TEXT PRIMARY KEY,
+    source_device_id  TEXT NOT NULL,
+    applied_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_tombstones (
+    entity_kind  TEXT NOT NULL,
+    entity_key   TEXT NOT NULL,
+    sync_id      TEXT NOT NULL,
+    deleted_at   TEXT NOT NULL,
+    device_id    TEXT NOT NULL,
+    seq          INTEGER NOT NULL,
+    PRIMARY KEY (entity_kind, entity_key)
+);
+
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+    conflict_id  TEXT PRIMARY KEY,
+    entity_kind  TEXT NOT NULL,
+    entity_key   TEXT NOT NULL,
+    local_json   TEXT NOT NULL,
+    remote_json  TEXT NOT NULL,
+    detected_at  TEXT NOT NULL,
+    resolved_at  TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_sync_id ON sessions(sync_id) WHERE sync_id IS NOT NULL;
+""", "create v3 tables")?
+    add_text_columns(mut db, "playtime_adjustments", ["sync_id", "updated_at", "deleted_at"])?
+    db_exec(mut db, "CREATE UNIQUE INDEX IF NOT EXISTS idx_playtime_adjustments_sync_id ON playtime_adjustments(sync_id) WHERE sync_id IS NOT NULL;", "create playtime_adjustments sync_id index")?
 }
 
 priv fn init_schema_internal(mut db: Database, enable_wal: bool) needs { std.sys.Fs } fails { DbError } {
@@ -281,7 +344,7 @@ priv fn init_schema_internal(mut db: Database, enable_wal: bool) needs { std.sys
     let action = check_schema_version(db.schema_version()?)?
     if enable_wal {
         db_exec(mut db, "PRAGMA journal_mode = WAL;", "enable WAL")?
-    } else if action == .UpgradeV1 {
+    } else if action == .UpgradeV1 || action == .UpgradeV2 {
         // init_schema cannot release a borrowed handle to take a file snapshot.
         let files = db_query(mut db, "PRAGMA database_list", "check migration target")?
         if files.rows.len() != 1 || col_opt_str(files.rows[0], 2) != .Some("") {
@@ -292,5 +355,16 @@ priv fn init_schema_internal(mut db: Database, enable_wal: bool) needs { std.sys
         db_exec(mut db, "CREATE VIRTUAL TABLE IF NOT EXISTS game_fts USING fts5(title, sort_title);", "ensure game_fts")?
         return
     }
-    db.with_transaction({ mut tx: Database => install_v2(mut tx, action == .InitializeV2)? })?
+    db.with_transaction({ mut tx: Database =>
+        if action == .InitializeV3 {
+            install_v2_tables(mut tx, true)?
+            install_v3_tables(mut tx)?
+        } else if action == .UpgradeV1 {
+            install_v2_tables(mut tx, false)?
+            install_v3_tables(mut tx)?
+        } else {
+            install_v3_tables(mut tx)?
+        }
+        db_exec(mut tx, "PRAGMA user_version = $SCHEMA_VERSION", "set schema version")?
+    })?
 }

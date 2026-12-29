@@ -9,7 +9,7 @@ internal sealed partial class Library
     {
         (string, object?) hidden = ("$hidden", args.Flagged("include_hidden"));
         string month = args.Text("month_prefix") ?? DateTime.UtcNow.ToString("yyyy-MM", CultureInfo.InvariantCulture);
-        const string scoped = LibraryCte + ", scope AS (SELECT * FROM library WHERE $hidden OR NOT is_hidden)";
+        string scoped = LibraryCte + ", scope AS (SELECT * FROM library WHERE $hidden OR NOT is_hidden)";
         var stats = Rows($"""
             {scoped}
             SELECT COUNT(*) total_games, COUNT(*) FILTER(WHERE is_installed) installed_count,
@@ -18,9 +18,9 @@ internal sealed partial class Library
                    COALESCE(SUM(install_size),0) total_install_size_bytes FROM scope
             """, hidden).Single();
         stats["month_prefix"] = month;
-        var activity = Rows("""
+        var activity = Rows($"""
             SELECT COALESCE(SUM(s.duration_s),0) monthly_playtime_s, COUNT(DISTINCT s.game_id) played_this_month_count
-            FROM sessions s JOIN games g ON g.id=s.game_id WHERE ($hidden OR NOT g.is_hidden) AND substr(s.started_at,1,7)=$month
+            FROM sessions s JOIN games g ON g.id=s.game_id WHERE ($hidden OR NOT g.is_hidden){SessionSActiveAnd} AND substr(s.started_at,1,7)=$month
             """, hidden, ("$month", month)).Single();
         var achievements = Rows("""
             SELECT COUNT(*) total_achievements, COUNT(*) FILTER(WHERE a.is_unlocked) total_unlocked_achievements
@@ -62,18 +62,18 @@ internal sealed partial class Library
     internal object Wrapped(int year)
     {
         (string, object?) selected = ("$year", year);
-        var result = Rows("""
+        var result = Rows($"""
             SELECT COALESCE(SUM(duration_s),0) total_playtime_s, COUNT(*) total_sessions,
-                   COUNT(DISTINCT game_id) games_played_count FROM sessions WHERE substr(started_at,1,5)=printf('%04d-',$year)
+                   COUNT(DISTINCT game_id) games_played_count FROM sessions WHERE {SessionActiveWhere}substr(started_at,1,5)=printf('%04d-',$year)
             """, selected).Single();
         result["year"] = year;
-        result["available_years"] = Rows("""
+        result["available_years"] = Rows($"""
             SELECT DISTINCT CAST(substr(started_at,1,4) AS INTEGER) year FROM sessions
-            WHERE started_at GLOB '[0-9][0-9][0-9][0-9]-*' ORDER BY year DESC LIMIT 100
+            WHERE {SessionActiveWhere}started_at GLOB '[0-9][0-9][0-9][0-9]-*' ORDER BY year DESC LIMIT 100
             """).Select(row => row["year"]);
-        result["top_games"] = Rows("""
+        result["top_games"] = Rows($"""
             SELECT s.game_id,substr(g.name,1,256) name,SUM(s.duration_s) playtime_s,COUNT(*) sessions
-            FROM sessions s JOIN games g ON s.game_id=g.id WHERE substr(s.started_at,1,5)=printf('%04d-',$year)
+            FROM sessions s JOIN games g ON s.game_id=g.id WHERE substr(s.started_at,1,5)=printf('%04d-',$year){SessionSActiveAnd}
             GROUP BY s.game_id ORDER BY playtime_s DESC,s.game_id LIMIT 9
             """, selected);
         return result;

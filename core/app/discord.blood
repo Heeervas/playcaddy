@@ -1,0 +1,191 @@
+/// Replaceable Track 3B backend seam for Native Zero-DLL Discord Rich Presence (P2.5).
+/// Owns a bounded latest-state coalescing worker slot so `ui/app/service.blood` NEVER blocks on
+/// synchronous IPC pipe calls, and always re-reads authoritative consent + persisted per-game
+/// `discord_suppress` + generation before sending.
+namespace playcaddy.app
+
+pub struct DiscordWorkItem {
+    pub generation: u64,
+    pub root: str,
+    pub config: playcaddy.model.DiscordConfig,
+    pub presence: Option<playcaddy.model.DiscordPresenceState> = .None,
+    pub clear_only: bool = false,
+}
+
+/// Strictly bounded (capacity-1) latest-state coalescing mailbox between `service_loop`
+/// and the dedicated Discord IPC background worker thread.
+pub struct DiscordSlot {
+    pub pending: Option<DiscordWorkItem> = .None,
+    pub reply: Option<(u64, playcaddy.model.DiscordPresenceState, Option<str>)> = .None,
+    pub latest_generation: u64 = 0,
+    pub closed: bool = false,
+}
+
+/// Non-blocking latest-state enqueue. Supersedes any stale queued item immediately.
+pub fn enqueue_discord_update(slot: Shared<Mutex<DiscordSlot>>, item: DiscordWorkItem) {
+    slot.with_mutex { s =>
+        if s.closed { return }
+        if item.generation >= s.latest_generation {
+            s.latest_generation = item.generation
+            s.pending = .Some(item.clone())
+        }
+    }
+}
+
+/// Non-blocking clear enqueue (for suppression, disable, or shutdown teardown).
+pub fn enqueue_discord_clear(slot: Shared<Mutex<DiscordSlot>>, root: str) {
+    slot.with_mutex { s =>
+        s.latest_generation += 1
+        let gen = s.latest_generation
+        s.pending = .Some(DiscordWorkItem {
+            generation: gen,
+            root: root.clone(),
+            config: playcaddy.model.DiscordConfig { enabled: false },
+            presence: .None,
+            clear_only: true,
+        })
+    }
+}
+
+/// Signals the dedicated Discord worker thread to drain a final clear and exit cleanly.
+pub fn close_discord_slot(slot: Shared<Mutex<DiscordSlot>>, root: str) {
+    slot.with_mutex { s =>
+        s.latest_generation += 1
+        let gen = s.latest_generation
+        s.pending = .Some(DiscordWorkItem {
+            generation: gen,
+            root: root.clone(),
+            config: playcaddy.model.DiscordConfig { enabled: false },
+            presence: .None,
+            clear_only: true,
+        })
+        s.closed = true
+    }
+}
+
+/// Non-blocking poll for the latest Discord worker reply.
+pub fn take_discord_reply(slot: Shared<Mutex<DiscordSlot>>) -> Option<(u64, playcaddy.model.DiscordPresenceState, Option<str>)> {
+    slot.with_mutex { s => std.mem.take(mut s.reply) }
+}
+
+/// Dedicated background worker loop (forked in `ui/app/main.blood`).
+/// Drains coalesced latest-state updates off `service_loop` so named-pipe I/O can never stall UI/DB work.
+pub fn run_discord_worker(slot: Shared<Mutex<DiscordSlot>>) needs { std.sys.Fs, std.sys.Clock, DiscordIpc } {
+    loop {
+        let (next, closed) = slot.with_mutex { s => (std.mem.take(mut s.pending), s.closed) }
+        if next is .Some(item) {
+            let (state, err) = apply_discord_presence_slot(item.clone(), slot)
+            slot.with_mutex { s =>
+                if !item.clear_only && item.generation >= s.latest_generation {
+                    s.reply = .Some((item.generation, state.clone(), err.clone()))
+                }
+            }
+            continue
+        }
+        if closed { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+}
+
+/// Re-reads authoritative persisted Discord sharing consent & per-game suppression from SQLite.
+priv fn read_authoritative_discord_policy(root: str, config: playcaddy.model.DiscordConfig, game_id: Option<i64>) -> (bool, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let enabled = config.enabled
+    let suppressed = false
+    if root.trim().is_empty() { return (enabled, suppressed) }
+    let db_path = std.path.join(root, "playcaddy.sqlite")
+    let loaded: Option<(bool, bool)> = try {
+        let db = playcaddy.db.Database.open_readonly(db_path)?
+        defer playcaddy.db.Database.close(move db)
+        let eff_enabled = match playcaddy.db.get_setting(mut db, "discord.enabled")? {
+            .Some(raw) => (std.json.decode<bool>(raw) ?? false) && config.enabled,
+            .None => config.enabled,
+        }
+        let eff_suppressed = if game_id is .Some(gid) && gid > 0 {
+            let flag = playcaddy.db.get_game_discord_suppress(mut db, gid)?
+            if flag { true }
+            else if config.suppress_hidden_games {
+                match try playcaddy.db.get_game(mut db, gid) {
+                    .Ok(g) => g.is_hidden,
+                    .Err(_) => false,
+                }
+            } else { false }
+        } else { false }
+        (eff_enabled, eff_suppressed)
+    }
+    loaded ?? (enabled, suppressed)
+}
+
+priv fn apply_discord_presence_slot(
+    item: DiscordWorkItem,
+    slot: Shared<Mutex<DiscordSlot>>,
+) -> (playcaddy.model.DiscordPresenceState, Option<str>) needs { std.sys.Fs, std.sys.Clock, DiscordIpc } {
+    let stale_before = slot.with_mutex { st => !item.clear_only && item.generation < st.latest_generation }
+    if stale_before {
+        return (playcaddy.model.DiscordPresenceState { state: .Connecting, generation: item.generation }, .None)
+    }
+    let gid: Option<i64> = if item.presence is .Some(p) { p.game_id } else { .None }
+    let (enabled, db_suppressed) = read_authoritative_discord_policy(item.root, item.config, gid)
+    if item.clear_only || !enabled {
+        let _ = DiscordIpc.clear_activity(250)
+        DiscordIpc.disconnect()
+        return (playcaddy.model.DiscordPresenceState { state: .Disabled, generation: item.generation }, .None)
+    }
+    if item.presence is .Some(p) && (p.discord_suppress || db_suppressed) {
+        let _ = DiscordIpc.clear_activity(250)
+        return (
+            playcaddy.model.DiscordPresenceState {
+                state: .Suppressed,
+                game_id: p.game_id,
+                game_title: "",
+                details: "",
+                state_line: "",
+                started_epoch_s: .None,
+                discord_suppress: true,
+                generation: item.generation,
+            },
+            .None,
+        )
+    }
+    let status = DiscordIpc.probe_or_connect("playcaddy", 250)
+    let state = match status {
+        .Ok => {
+            let stale_now = slot.with_mutex { st => item.generation < st.latest_generation }
+            if !stale_now {
+                if item.presence is .Some(p) {
+                    let _ = DiscordIpc.set_activity(std.json.encode(p), 250)
+                } else {
+                    let _ = DiscordIpc.clear_activity(250)
+                }
+            }
+            playcaddy.model.DiscordPresenceState { state: .Connected, game_id: gid, generation: item.generation }
+        },
+        .NotRunning => playcaddy.model.DiscordPresenceState { state: .NotRunning, generation: item.generation },
+        _ => playcaddy.model.DiscordPresenceState { state: .Disabled, generation: item.generation },
+    }
+    let err: Option<str> = if status == .Unsupported {
+        .Some("Discord IPC aún no está disponible en este sistema.")
+    } else { .None }
+    (state, err)
+}
+
+/// Authoritative synchronous entrypoint (used by direct tests and fallback when no worker slot is attached).
+pub fn apply_discord_presence(item: DiscordWorkItem) -> (playcaddy.model.DiscordPresenceState, Option<str>) needs { std.sys.Fs, std.sys.Clock, DiscordIpc } {
+    let local = Shared.new_mutex(DiscordSlot { latest_generation: item.generation })
+    defer Shared.release_mutex(move local)
+    apply_discord_presence_slot(item, local)
+}
+
+/// Persists per-game `discord_suppress` locally + canonical `SyncGameOverrideDto` outbox by `game_sync_key`.
+pub fn set_game_discord_suppress_app(
+    app: AppRuntime,
+    game_id: i64,
+    suppress: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only || game_id <= 0 { return .Some("Perfil en solo lectura.") }
+    let saved = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.set_game_discord_suppress(mut db, game_id, suppress) catch { _ => fail AppError.Database }
+    }
+    if saved.is_ok() { .None } else { .Some("No se pudo guardar la preferencia de Discord.") }
+}

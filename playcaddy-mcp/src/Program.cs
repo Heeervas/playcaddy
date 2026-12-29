@@ -178,7 +178,7 @@ internal sealed class Server(string? directory)
         }
         catch (SqliteException)
         {
-            return ToolError(id, "Cannot read the library. Check access and schema v1/v2, then retry.");
+            return ToolError(id, "Cannot read the library. Check access and schema v1/v2/v3, then retry.");
         }
         catch (Exception)
         {

@@ -32,3 +32,200 @@ test "plugin defaults: connecting a library preserves unrelated choices and work
         assert (try app.enable_store_library("unknown")).err() == .Some(.InvalidAction)
     }
 }
+
+@tag("db_native")
+test "digest-bound worker consent rejects replaced binary or changed version and clears on revocation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        std.sys.Fs.make_dir_all("/plugins/ludusavi/dist")?
+        std.sys.write_text("/plugins/ludusavi/dist/ludusavi-worker.exe", "v1-binary-bytes")?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        app.plugins_dir = "/plugins"
+        let manifest = playcaddy.model.PluginManifest {
+            id: "ludusavi",
+            name: "Ludusavi",
+            version: "1.0.0",
+            protocol: 1,
+            runtime: .TrustedWorker,
+            entry: "dist/ludusavi-worker.exe",
+            capabilities: ["games.read"],
+            network_hosts: [],
+            activation_events: [],
+            activation_actions: [],
+            ui_bindings: [],
+        }
+        let .Some(digest_v1) = entry_file_sha256("/plugins/ludusavi", manifest) else { assert false; return }
+        assert digest_v1.len() == 64
+
+        // Malformed digest is rejected fail-closed.
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert (try record_worker_consent_digest(mut db, playcaddy.model.WorkerConsentRecord {
+                plugin_id: "ludusavi", version: "1.0.0", entry_sha256: "short",
+            })).is_err()
+            record_worker_consent_digest(mut db, playcaddy.model.WorkerConsentRecord {
+                plugin_id: "ludusavi", version: "1.0.0", entry_sha256: digest_v1.clone(), granted_at: "2026-12-29T00:00:00Z",
+            })?
+            playcaddy.db.set_setting(mut db, ENABLED, r#"["ludusavi"]"#)?
+        }
+
+        // Exact matching binary + version is admitted.
+        assert plugin_allowed(app, manifest)?
+
+        // Changing version fails closed.
+        let v2 = manifest.clone()
+        v2.version = "2.0.0"
+        assert !plugin_allowed(app, v2)?
+
+        // Replacing binary bytes on disk fails closed immediately (never inherits old grant).
+        std.sys.write_text("/plugins/ludusavi/dist/ludusavi-worker.exe", "tampered-binary-bytes")?
+        assert !plugin_allowed(app, manifest)?
+
+        // Restoring original bytes re-admits, then revoking CONSENTS prunes WORKER_CONSENT_RECORDS.
+        std.sys.write_text("/plugins/ludusavi/dist/ludusavi-worker.exe", "v1-binary-bytes")?
+        assert plugin_allowed(app, manifest)?
+        app.save_settings([(CONSENTS.clone(), "[]")])?
+        assert !plugin_allowed(app, manifest)?
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_setting(mut db, WORKER_CONSENT_RECORDS)? == .Some("[]")
+        }
+
+        // Catalog-managed (non-bundled) worker without a digest record MUST fail closed even if listed in CONSENTS.
+        std.sys.Fs.make_dir_all("/plugins/custom-worker/dist")?
+        std.sys.write_text("/plugins/custom-worker/dist/worker.exe", "custom-bytes")?
+        let custom = playcaddy.model.PluginManifest {
+            id: "custom-worker",
+            name: "Custom",
+            version: "1.0.0",
+            protocol: 1,
+            runtime: .TrustedWorker,
+            entry: "dist/worker.exe",
+            capabilities: ["games.read"],
+            network_hosts: [],
+            activation_events: [],
+            activation_actions: [],
+            ui_bindings: [],
+        }
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            playcaddy.db.set_setting(mut db, ENABLED, r#"["custom-worker"]"#)?
+            playcaddy.db.set_setting(mut db, CONSENTS, r#"["custom-worker"]"#)?
+            playcaddy.db.set_setting(mut db, WORKER_CONSENT_RECORDS, "[]")?
+        }
+        assert !plugin_allowed(app, custom)?
+
+        // Empty version or empty entry_sha256 in WORKER_CONSENT_RECORDS MUST fail closed.
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            playcaddy.db.set_setting(mut db, WORKER_CONSENT_RECORDS, r#"[{"plugin_id":"custom-worker","version":"","entry_sha256":"","granted_at":""}]"#)?
+        }
+        assert !plugin_allowed(app, custom)?
+        assert !plugin_allowed_state(app, custom)?
+
+        // Complete matching record admits at launch-time AND active polling checks state without re-hashing disk.
+        let .Some(custom_digest) = entry_file_sha256("/plugins/custom-worker", custom) else { assert false; return }
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            playcaddy.db.set_setting(mut db, WORKER_CONSENT_RECORDS, "[]")?
+            record_worker_consent_digest(mut db, playcaddy.model.WorkerConsentRecord {
+                plugin_id: "custom-worker", version: "1.0.0", entry_sha256: custom_digest, granted_at: "2026-12-29T00:00:00Z",
+            })?
+        }
+        assert plugin_allowed_for_launch(app, custom, "/plugins/custom-worker")?
+        // Deleting the binary on disk causes launch-time check to fail closed while DB-only state polling does not re-hash disk.
+        std.sys.Fs.remove("/plugins/custom-worker/dist/worker.exe")?
+        assert plugin_allowed_state(app, custom)?
+        assert !plugin_allowed_for_launch(app, custom, "/plugins/custom-worker")?
+
+        // Malformed existing WORKER_CONSENT_RECORDS MUST error and preserve corrupted data (never wipe to []).
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            playcaddy.db.set_setting(mut db, WORKER_CONSENT_RECORDS, "{corrupt-json")?
+            assert (try record_worker_consent_digest(mut db, playcaddy.model.WorkerConsentRecord {
+                plugin_id: "ludusavi", version: "1.0.0", entry_sha256: digest_v1.clone(), granted_at: "2026-12-29T00:00:00Z",
+            })).is_err()
+            assert playcaddy.db.get_setting(mut db, WORKER_CONSENT_RECORDS)? == .Some("{corrupt-json")
+        }
+        assert (try app.save_settings([(CONSENTS.clone(), "[]")])).is_err()
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_setting(mut db, WORKER_CONSENT_RECORDS)? == .Some("{corrupt-json")
+        }
+    }
+}
+
+priv struct DiscordProbeLog {
+    set_calls: Vec<str> = [],
+    clear_calls: u64 = 0,
+    disconnect_calls: u64 = 0,
+}
+
+priv layer MockDiscordIpc(log: view Shared<Mutex<DiscordProbeLog>>): DiscordIpc {
+    fn probe_or_connect(_client_id: str, _timeout_ms: u32) -> DiscordIpcStatus { .Ok }
+    fn set_activity(payload_json: str, _timeout_ms: u32) -> DiscordIpcStatus {
+        log.with_mutex { l => l.set_calls.push(payload_json.clone()) }
+        .Ok
+    }
+    fn clear_activity(_timeout_ms: u32) -> DiscordIpcStatus {
+        log.with_mutex { l => l.clear_calls += 1 }
+        .Ok
+    }
+    fn disconnect() {
+        log.with_mutex { l => l.disconnect_calls += 1 }
+    }
+}
+
+@tag("db_native")
+test "digest-bound coalescing discord worker drops superseded updates and clears suppressed games" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let gid = playcaddy.db.insert_game(mut db, playcaddy.model.GameRecord {
+                id: 0, legacy_guid: "guid-d-1", name: "Secret Game", sorting_name: "", description: "", notes: "", install_directory: "",
+                is_installed: true, is_hidden: false, is_favorite: false, imported_playtime_s: 0, imported_play_count: 0,
+                native_playtime_s: 0, adjustment_playtime_s: 0, last_activity: "", added: "", modified: "", release_date: "",
+                user_score: .None, critic_score: .None, community_score: .None, install_size: .None, primary_source: "",
+                cover_path: "", background_path: "", logo_path: "", microtrailer_path: "",
+            })?
+            assert gid == 1
+            playcaddy.db.set_setting(mut db, "discord.enabled", "true")?
+            playcaddy.db.set_game_discord_suppress(mut db, 1, true)?
+        }
+        let log = Shared.new_mutex(DiscordProbeLog {})
+        defer Shared.release_mutex(move log)
+        provide { MockDiscordIpc(log) } {
+            // Coalescing slot keeps only the latest generation before worker runs.
+            let slot = Shared.new_mutex(DiscordSlot {})
+            defer Shared.release_mutex(move slot)
+            enqueue_discord_update(slot, DiscordWorkItem {
+                generation: 1, root: "/profile", config: playcaddy.model.DiscordConfig { enabled: true },
+                presence: .Some(playcaddy.model.DiscordPresenceState { game_id: .Some(99), game_title: "Old", generation: 1 }),
+            })
+            enqueue_discord_update(slot, DiscordWorkItem {
+                generation: 2, root: "/profile", config: playcaddy.model.DiscordConfig { enabled: true },
+                presence: .Some(playcaddy.model.DiscordPresenceState { game_id: .Some(1), game_title: "Secret Game", generation: 2 }),
+            })
+            let latest = slot.with_mutex { s => std.mem.take(mut s.pending) }
+            assert latest is .Some(item) && item.generation == 2
+
+            // Authoritative persisted discord_suppress triggers explicit clear_activity and never set_activity.
+            let (state, err) = apply_discord_presence(DiscordWorkItem {
+                generation: 2, root: "/profile", config: playcaddy.model.DiscordConfig { enabled: true },
+                presence: .Some(playcaddy.model.DiscordPresenceState { game_id: .Some(1), game_title: "Secret Game", discord_suppress: false, generation: 2 }),
+            })
+            assert err.is_none() && state.state == .Suppressed && state.discord_suppress
+            assert log.with_mutex { l => l.set_calls.is_empty() && l.clear_calls == 1 }
+        }
+    }
+}

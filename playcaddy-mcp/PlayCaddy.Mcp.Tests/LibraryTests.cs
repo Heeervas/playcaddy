@@ -261,23 +261,49 @@ public sealed class LibraryTests : IDisposable
     }
 
     [Fact]
-    public void Accepts_schema_v2_libraries_and_rejects_future_versions()
+    public void Accepts_schema_v2_and_v3_libraries_with_version_gated_tombstones_and_rejects_future_versions()
     {
         using (var rw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Database, Pooling = false }.ToString()))
         {
             rw.Open();
             using var cmd = rw.CreateCommand();
-            cmd.CommandText = "PRAGMA user_version = 2;";
+            cmd.CommandText = """
+                ALTER TABLE sessions ADD COLUMN sync_id TEXT;
+                ALTER TABLE sessions ADD COLUMN updated_at TEXT;
+                ALTER TABLE sessions ADD COLUMN deleted_at TEXT;
+                INSERT INTO sessions(game_id,started_at,duration_s,origin,deleted_at) VALUES (1,'2025-01-03',999,'playcaddy','2025-01-04');
+                PRAGMA user_version = 2;
+                """;
             cmd.ExecuteNonQuery();
         }
-        var stats = Call("library_stats", new { });
-        Assert.True(stats.GetProperty("total_games").GetInt32() >= 4);
+        var statsV2 = Call("library_stats", new { month_prefix = "2025-01" });
+        Assert.True(statsV2.GetProperty("total_games").GetInt32() >= 4);
+        // Soft-deleted v2 session (999s) must be excluded from lifetime and monthly playtime.
+        Assert.Equal(6900, statsV2.GetProperty("total_playtime_s").GetInt32());
+        Assert.Equal(200, statsV2.GetProperty("monthly_playtime_s").GetInt32());
 
         using (var rw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Database, Pooling = false }.ToString()))
         {
             rw.Open();
             using var cmd = rw.CreateCommand();
-            cmd.CommandText = "PRAGMA user_version = 3;";
+            cmd.CommandText = """
+                ALTER TABLE playtime_adjustments ADD COLUMN sync_id TEXT;
+                ALTER TABLE playtime_adjustments ADD COLUMN updated_at TEXT;
+                ALTER TABLE playtime_adjustments ADD COLUMN deleted_at TEXT;
+                INSERT INTO playtime_adjustments(game_id,delta_s,created_at,deleted_at) VALUES (1,5000,'2025','2025-01-05');
+                PRAGMA user_version = 3;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        var statsV3 = Call("library_stats", new { month_prefix = "2025-01" });
+        // Soft-deleted v3 playtime adjustment (+5000s) must be excluded from lifetime playtime.
+        Assert.Equal(6900, statsV3.GetProperty("total_playtime_s").GetInt32());
+
+        using (var rw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Database, Pooling = false }.ToString()))
+        {
+            rw.Open();
+            using var cmd = rw.CreateCommand();
+            cmd.CommandText = "PRAGMA user_version = 4;";
             cmd.ExecuteNonQuery();
         }
         var rejected = Exchange(Request("library_stats", new { })).Single().GetProperty("result");

@@ -10,7 +10,7 @@ priv const PLAYING_IT: str = "Estás jugando a este juego. Ciérralo primero."
 /// Everything the drawer does with the database and the disk, away from drawing. What goes wrong comes
 /// back as an answer, so that his changes are still there and he can read why.
 priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> DrawerData
-    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.LinkHost, playcaddy.app.PluginKeys } fails { playcaddy.app.AppError } {
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.DiscordIpc } fails { playcaddy.app.AppError } {
     match ask {
         .Sessions(id, cmd) => .Sessions(id, app.sessions(id, cmd)?),
         .Backup(_) | .Storage(_) | .Clientless(_, _, _) => fail playcaddy.app.AppError.InvalidAction,
@@ -47,7 +47,13 @@ priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Drawer
             let fields = current_fields(app, manifests ?? [])?
             let empty = app.without_program(manifests ?? [])
             let destination = std.path.join(std.path.join(app.root, "exports"), "library-export.csv")
-            DrawerData.Started { manifests, empty, destination, themes: read_themes(app), taken: taken_names(app), own: read_own_theme(app), fields }
+            let theme_commit = playcaddy.model.ThemeCommitGeneration {
+                generation: playcaddy.app.read_theme_commit_generation(app),
+                theme_id: "",
+                source: .ThemeEditor,
+                is_preview: false,
+            }
+            DrawerData.Started { manifests, empty, destination, themes: read_themes(app), taken: taken_names(app), own: read_own_theme(app), fields, theme_commit }
         },
         .Refresh(req, save) => refresh_work(mut app, req, save),
         .Load(id) => {
@@ -153,9 +159,21 @@ priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Drawer
         .PluginFolder(id) => if (try app.open_plugin_folder(id)).is_ok() { .Done } else { .Told("No se pudo abrir la carpeta.", true) },
         .Settings(entries) => .SettingsDone((try save_all(mut app, entries)).is_ok()),
         .Theme(files) => {
-            let done: Option<()> = try write_theme(mut app, files)
-            if done.is_none() { .Told("No se pudo guardar el tema. Se pierde al cerrar PlayCaddy.", true) }
-            else if files.told.is_empty() { .Done } else { .Told(files.told.clone(), false) }
+            let tid = files.current.clone() ?? files.theme_id.clone()
+            let req = playcaddy.app.ThemeCommitRequest {
+                expected_generation: files.expected_generation,
+                theme_id: tid,
+                source: .ThemeEditor,
+                active_overrides_toml: .Some(files.active.clone()),
+                own_overrides_toml: files.own.clone(),
+                theme_document: files.document.clone(),
+                fresh_document: files.fresh,
+                update_desktop_theme_id: files.current.is_some(),
+            }
+            match playcaddy.app.commit_theme_overrides(app, req) {
+                .Ok(commit) => .ThemeCommitted { commit, told: files.told.clone() },
+                .Err(msg) => .Told(msg, true),
+            }
         },
         .Export { name, text } => {
             let done: Option<str> = try export_theme(app, name, text)
@@ -173,6 +191,165 @@ priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Drawer
             let done = try app.change_job(id, retry)
             if done.is_ok() { .Done } else { .Told(if retry { "La tarea ya no se puede reintentar." } else { "La tarea ya no se puede cancelar." }, true) }
         },
+        _ => wave3_drawer_work(app, ask),
+    }
+}
+
+/// Fail-closed dispatch seam for all 19 Wave 3 operations.
+/// Delegates directly to the replaceable Track 3A (`core/app/{captures,journal}.blood`) and
+/// Track 3B (`core/app/{sync,discord,catalog}.blood`) backend files.
+priv fn wave3_drawer_work(app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> DrawerData
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.DiscordIpc } {
+    match ask {
+        .CapturesScan { generation, game_id, cancel } => {
+            let reply = playcaddy.app.scan_game_captures(app, game_id, cancel)
+            .CapturesScanned {
+                generation,
+                game_id,
+                progress: reply.progress,
+                total: reply.total,
+                cancelled: reply.cancelled,
+                items: reply.items,
+                error: reply.error,
+            }
+        },
+        .CaptureOpen { generation, game_id, path } => .CaptureOpened {
+            generation,
+            game_id,
+            error: playcaddy.app.open_game_capture(app, game_id, path),
+        },
+        .JournalLoad { generation, game_id } => match playcaddy.app.load_game_journal(app, game_id) {
+            .Ok(entries) => .JournalLoaded { generation, game_id, entries, error: .None },
+            .Err(msg) => .JournalLoaded { generation, game_id, entries: [], error: .Some(msg) },
+        },
+        .JournalSave { generation, entry_id, game_id, game_sync_key, body_md, expected_revision } => {
+            match playcaddy.app.save_game_journal_entry(app, entry_id, game_id, game_sync_key, body_md, expected_revision) {
+                .Ok(entry) => .JournalSaved { generation, game_id, entry: .Some(entry), error: .None },
+                .Err(msg) => .JournalSaved { generation, game_id, entry: .None, error: .Some(msg) },
+            }
+        },
+        .JournalDelete { generation, game_id, entry_id, expected_revision } => .JournalDeleted {
+            generation,
+            game_id,
+            entry_id: entry_id.clone(),
+            error: playcaddy.app.delete_game_journal_entry(app, entry_id, expected_revision),
+        },
+        .JournalDraftSave { generation, draft } => {
+            let err = playcaddy.app.save_journal_recovery_draft(app, draft)
+            .JournalDraftSaved { generation, game_id: draft.game_id, ok: err.is_none(), error: err }
+        },
+        .JournalDraftRecover { generation, game_id } => match playcaddy.app.recover_journal_draft(app, game_id) {
+            .Ok(draft) => .JournalDraftRecovered { generation, game_id, draft, error: .None },
+            .Err(msg) => .JournalDraftRecovered { generation, game_id, draft: .None, error: .Some(msg) },
+        },
+        .SyncConfigure { generation, config } => {
+            let (status, error) = playcaddy.app.configure_sync(app, config)
+            .SyncConfigured { generation, status, error }
+        },
+        .SyncNow { generation, cancel } => {
+            let reply = playcaddy.app.run_sync_pass(app, cancel)
+            .SyncProgressed {
+                generation,
+                progress: reply.progress,
+                total: reply.total,
+                cancelled: reply.cancelled,
+                status: reply.status,
+                error: reply.error,
+            }
+        },
+        .SyncListConflicts { generation } => {
+            let (conflicts, error) = playcaddy.app.list_sync_conflicts(app)
+            .SyncConflictsListed { generation, conflicts, error }
+        },
+        .SyncResolveConflict { generation, conflict_id, resolution } => .SyncConflictResolved {
+            generation,
+            conflict_id: conflict_id.clone(),
+            error: playcaddy.app.resolve_sync_conflict(app, conflict_id, resolution),
+        },
+        .DiscordUpdate { generation, config, presence } => {
+            let item = playcaddy.app.DiscordWorkItem {
+                generation,
+                root: app.root.clone(),
+                config,
+                presence: presence.clone(),
+            }
+            let (state, error) = playcaddy.app.apply_discord_presence(item)
+            .DiscordUpdated { generation, state, error }
+        },
+        .DiscordSetGameSuppress { generation, game_id, suppress } => {
+            let err = playcaddy.app.set_game_discord_suppress_app(app, game_id, suppress)
+            if err.is_none() && suppress {
+                let _ = playcaddy.app.DiscordIpc.clear_activity(250)
+            }
+            .DiscordGameSuppressUpdated { generation, game_id, suppressed: suppress, error: err }
+        },
+        .CatalogFetch { generation, cancel } => {
+            let reply = playcaddy.app.fetch_signed_catalog(app, cancel)
+            .CatalogFetched {
+                generation,
+                progress: reply.progress,
+                total: reply.total,
+                cancelled: reply.cancelled,
+                entries: reply.entries,
+                error: reply.error,
+            }
+        },
+        .CatalogInspectDiff { generation, entry_id } => {
+            let (diff, error) = playcaddy.app.inspect_catalog_diff(app, entry_id)
+            .CatalogDiffInspected { generation, entry_id: entry_id.clone(), diff, error }
+        },
+        .CatalogAuthorizeInstall { generation, entry_id, version, entry_sha256, cancel } => {
+            let reply = playcaddy.app.authorize_catalog_install(app, entry_id, version, entry_sha256, cancel)
+            .CatalogInstallProgressed {
+                generation,
+                entry_id: entry_id.clone(),
+                progress: reply.progress,
+                total: reply.total,
+                cancelled: reply.cancelled,
+                error: reply.error,
+            }
+        },
+        .CatalogPreviewTheme { generation, theme_id, tokens } => {
+            let commit = playcaddy.app.preview_theme_overrides(app, theme_id, tokens)
+            .CatalogThemePreviewed { generation, commit, error: .None }
+        },
+        .CatalogAcceptTheme { generation, expected_generation, theme_id } => {
+            let req = playcaddy.app.ThemeCommitRequest {
+                expected_generation,
+                theme_id: theme_id.clone(),
+                source: .CatalogAccept,
+                update_desktop_theme_id: true,
+            }
+            match playcaddy.app.commit_theme_overrides(app, req) {
+                .Ok(commit) => .CatalogThemeAccepted { generation, commit, error: .None },
+                .Err(msg) => .CatalogThemeAccepted {
+                    generation,
+                    commit: playcaddy.model.ThemeCommitGeneration {
+                        generation: playcaddy.app.read_theme_commit_generation(app),
+                        theme_id: theme_id.clone(),
+                        source: .CatalogAccept,
+                        is_preview: false,
+                    },
+                    error: .Some(msg),
+                },
+            }
+        },
+        .CatalogRevertTheme { generation, expected_generation } => {
+            match playcaddy.app.revert_theme_preview(app, expected_generation) {
+                .Ok(commit) => .CatalogThemeReverted { generation, commit, error: .None },
+                .Err(msg) => .CatalogThemeReverted {
+                    generation,
+                    commit: playcaddy.model.ThemeCommitGeneration {
+                        generation: playcaddy.app.read_theme_commit_generation(app),
+                        theme_id: "",
+                        source: .CatalogRevert,
+                        is_preview: false,
+                    },
+                    error: .Some(msg),
+                },
+            }
+        },
+        _ => .Done,
     }
 }
 
@@ -233,12 +410,6 @@ priv fn read_picture(role: str, path: str) -> playcaddy.app.NewPicture needs { s
 
 priv fn themes_folder(app: playcaddy.app.AppRuntime) -> str { std.path.join(app.root, "themes") }
 
-/// A folder itself, not a link to another place.
-priv fn real_folder(path: str) -> bool needs { std.sys.Fs } {
-    let info = try std.sys.Fs.lstat(path)
-    if info is .Ok(found) { found.kind == .Dir } else { false }
-}
-
 priv fn read_theme(folder: str, id: str) -> Option<playcaddy.theme_engine.ThemeDocument> needs { std.sys.Fs } {
     let read = try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(std.path.join(folder, id), "theme.toml"), THEME_BYTES)
     let .Ok(bytes) = read else { return .None }
@@ -265,24 +436,6 @@ priv fn read_themes(app: playcaddy.app.AppRuntime) -> Vec<playcaddy.theme_engine
 priv fn read_own_theme(app: playcaddy.app.AppRuntime) -> playcaddy.theme_engine.TokenSet needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(themes_folder(app), "customnovax.toml"), THEME_BYTES) ?? std.bytes.Bytes.new()
     if (try playcaddy.theme_engine.parse_overrides(bytes.to_str() ?? "")).ok() is .Some(doc) { doc.tokens.clone() } else { playcaddy.theme_engine.TokenSet.new() }
-}
-
-priv fn write_theme(mut app: playcaddy.app.AppRuntime, files: ThemeFiles) needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError, std.sys.IoError } {
-    if app.read_only { fail playcaddy.app.AppError.InvalidAction }
-    let folder = themes_folder(app)
-    std.sys.Fs.make_dir_all(folder)?
-    if !real_folder(folder) { fail playcaddy.app.AppError.InvalidAction }
-    if files.own is .Some(text) { std.sys.Fs.write_atomic(std.path.join(folder, "customnovax.toml"), std.bytes.of_str(text))? }
-    if files.document is .Some((id, text)) {
-        let place = std.path.join(folder, id)
-        // Only a theme of his that is already there is written again; a new one makes its own folder or fails.
-        let his = !files.fresh && real_folder(place) && read_theme(folder, id).is_some()
-        if !his { std.sys.Fs.create_dir(place)? }
-        errdefer { if !his { let _ = try std.sys.Fs.remove(place) } }
-        std.sys.Fs.write_atomic(std.path.join(place, "theme.toml"), std.bytes.of_str(text))?
-    }
-    std.sys.Fs.write_atomic(std.path.join(app.root, "customnovax.overrides.toml"), std.bytes.of_str(files.active))?
-    if files.current is .Some(id) { app.save_settings([("appearance.desktop_theme_id", std.json.encode(id))])? }
 }
 
 /// A new file every time: an export never replaces another.

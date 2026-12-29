@@ -35,9 +35,9 @@ internal sealed partial class Library(SqliteConnection connection, SqliteTransac
             db.Open();
             using var command = db.CreateCommand();
             command.CommandText = "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA user_version;";
-            if (command.ExecuteScalar() is not (1L or 2L))
+            if (command.ExecuteScalar() is not (1L or 2L or 3L))
             {
-                throw new ToolException("Expected PlayCaddy schema v1 or v2. Open a compatible library with --data-dir.");
+                throw new ToolException("Expected PlayCaddy schema v1, v2 or v3. Open a compatible library with --data-dir.");
             }
             return db;
         }
@@ -86,9 +86,24 @@ internal sealed partial class Library(SqliteConnection connection, SqliteTransac
         text.Contains("file:/", StringComparison.OrdinalIgnoreCase) || text.Contains(@"\\") ||
         text.Contains(@":\") || text.StartsWith('/') || Path.IsPathFullyQualified(text);
 
+    private readonly long schemaVersion = ReadSchemaVersion(connection, snapshot);
+
+    private static long ReadSchemaVersion(SqliteConnection connection, SqliteTransaction snapshot)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = snapshot;
+        command.CommandText = "PRAGMA user_version;";
+        return command.ExecuteScalar() is long v ? v : 1L;
+    }
+
+    private string SessionActiveAnd => schemaVersion >= 2 ? " AND deleted_at IS NULL" : "";
+    private string SessionSActiveAnd => schemaVersion >= 2 ? " AND s.deleted_at IS NULL" : "";
+    private string SessionActiveWhere => schemaVersion >= 2 ? "deleted_at IS NULL AND " : "";
+    private string AdjActiveWhere => schemaVersion >= 3 ? " WHERE deleted_at IS NULL" : "";
+
     // Imported history is already included in the baseline. Aggregate the two independent
     // children before joining so multiple adjustments never multiply native sessions.
-    private const string LibraryCte = """
+    private string LibraryCte => $"""
         WITH library AS (
             SELECT g.id game_id, substr(g.name,1,256) name, g.is_installed, g.is_favorite, g.is_hidden,
                    g.critic_score, g.community_score, g.user_score, g.install_size,
@@ -99,8 +114,8 @@ internal sealed partial class Library(SqliteConnection connection, SqliteTransac
                    (SELECT substr(MIN(plugin_id),1,128) FROM game_sources WHERE game_id=g.id) store
             FROM games g LEFT JOIN hltb h ON h.game_id=g.id
             LEFT JOIN (SELECT game_id,SUM(duration_s) seconds FROM sessions
-                       WHERE origin='playcaddy' GROUP BY game_id) s ON s.game_id=g.id
-            LEFT JOIN (SELECT game_id,SUM(delta_s) delta FROM playtime_adjustments GROUP BY game_id) a ON a.game_id=g.id
+                       WHERE origin='playcaddy'{SessionActiveAnd} GROUP BY game_id) s ON s.game_id=g.id
+            LEFT JOIN (SELECT game_id,SUM(delta_s) delta FROM playtime_adjustments{AdjActiveWhere} GROUP BY game_id) a ON a.game_id=g.id
         )
         """;
 

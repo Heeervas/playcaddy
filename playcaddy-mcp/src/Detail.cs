@@ -36,8 +36,8 @@ internal sealed partial class Library
         game["media_roles"] = Rows("""
             SELECT DISTINCT substr(role,1,64) role FROM media WHERE game_id=$id AND location<>'' ORDER BY role LIMIT 32
             """, id).Select(row => row["role"]);
-        game["recent_sessions"] = Rows("""
-            SELECT substr(started_at,1,64) started_at,duration_s FROM sessions WHERE game_id=$id ORDER BY started_at DESC,id DESC LIMIT 10
+        game["recent_sessions"] = Rows($"""
+            SELECT substr(started_at,1,64) started_at,duration_s FROM sessions WHERE game_id=$id{SessionActiveAnd} ORDER BY started_at DESC,id DESC LIMIT 10
             """, id);
         var achievements = Rows("""
             SELECT COUNT(*) total, COUNT(*) FILTER(WHERE is_unlocked) unlocked,
