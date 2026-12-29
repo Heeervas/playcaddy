@@ -216,9 +216,421 @@ priv fn sync_workspace(mut live: Live) {
     let count = playcaddy.renderer.toolbar_actions(live.state.chrome).len()
     live.desktop.nav.toolbar_count = count
     live.desktop.nav.toolbar_index = std.num.min(live.desktop.nav.toolbar_index, count - 1)
-    live.desktop.nav.set_layout(sol)
+    // While the pill is there the list ends above it, so its last games can be reached. Nothing else moves.
+    if live.desktop.bulk.active && live.state.chrome.view != .Details { sol.grid_height -= playcaddy.renderer.BULK_ROOM }
+    let before = live.desktop.nav.scroll_offset_px
+    live.desktop.adopt_layout(sol, live.state.chrome.view != .Details)
+    if live.desktop.bulk.active != live.state.chrome.bulk.active {
+        if live.desktop.is_grouped() { live.desktop.scroll_groups(before) } else { live.desktop.nav.set_scroll_px(before) }
+    }
     // Rows of another height start from where they belong instead of gliding there.
     if live.state.nav.line_pitch() != live.desktop.nav.line_pitch() { live.state.list_offset = live.desktop.nav.scroll_offset_px }
+}
+
+// ---------------------------------------------------------------------------
+// Several games at once
+// ---------------------------------------------------------------------------
+
+/// One change to one game. A save keeps what it was, so that it can be taken back.
+priv enum BulkStep { Save(playcaddy.model.GameForm, playcaddy.model.GameForm), Star(i64, bool), Hide(i64, bool), Remove(i64) }
+
+priv fn BulkStep.game(s: BulkStep) -> i64 { match s { .Save(before, _) => before.game_id, .Star(id, _) | .Hide(id, _) | .Remove(id) => id } }
+
+priv struct BulkWork {
+    pane: playcaddy.renderer.BulkPane = .None,
+    whole: bool = false,
+    cursor: Option<u64> = .None,
+    top: u64 = 0,
+    seek: str = "",
+    exclude: bool = false,
+    /// Names in the library by kind, and what is stored of the chosen games.
+    terms: Option<Vec<playcaddy.model.TermList>> = .None,
+    forms: Map<i64, playcaddy.model.GameForm> = [],
+    /// What has been asked for and not answered, and what could not be read.
+    asked: Vec<i64> = [],
+    unread: Set<i64> = [],
+    /// Changes still to be sent, those on their way, and what each game should be afterwards.
+    queue: Vec<BulkStep> = [],
+    sent: Vec<BulkStep> = [],
+    done: u64 = 0,
+    failed: u64 = 0,
+    /// The service has said no to the whole question.
+    refused: bool = false,
+    /// "con «RPG»": what the finished line says of the games.
+    words: str = "",
+    back: Vec<BulkStep> = [],
+    undo: Vec<BulkStep> = [],
+    undoing: bool = false,
+    note: str = "",
+    /// When something last came back, so that a lost answer does not leave it waiting for ever.
+    moved: u64 = 0,
+}
+
+priv const BULK_FLIGHT: u64 = 12
+priv const BULK_WAIT: u64 = 20_000_000_000
+priv const BULK_READ: u64 = 60
+
+priv fn bulk_busy(live: Live) -> bool { !live.bulk.queue.is_empty() || !live.bulk.sent.is_empty() }
+
+/// The kind of name the open list is about.
+priv fn pane_role(pane: playcaddy.renderer.BulkPane) -> Option<str> {
+    match pane { .Tags => .Some("tag"), .Status => .Some("completion_status"), .Categories => .Some("category"), _ => .None }
+}
+
+priv fn bulk_open(mut live: Live, pane: playcaddy.renderer.BulkPane, whole: bool = false) {
+    let same = live.bulk.pane == pane && pane != .None
+    live.bulk.pane = if same { .None } else { pane }
+    live.bulk.whole = whole
+    live.bulk.top = 0
+    live.bulk.seek = ""
+    live.bulk.exclude = false
+    // The safe answer first.
+    live.bulk.cursor = match pane { .Remove => .Some(1), .Uninstall => .Some(0), _ => if live.drawer.pointed { .None } else { .Some(0) } }
+    live.desktop.overlay = if live.bulk.pane == .None { .None } else { .Some(.BulkMenu) }
+    if pane_role(pane).is_some() {
+        live.bulk.forms.clear()
+        live.bulk.unread.clear()
+    }
+}
+
+priv fn bulk_leave(mut live: Live) {
+    live.desktop.bulk.clear()
+    if live.desktop.overlay == .Some(.BulkMenu) { live.desktop.overlay = .None }
+    // What is on its way still arrives; only the pill goes.
+    live.bulk.pane = .None
+    live.bulk.note = ""
+    live.bulk.undo = []
+}
+
+priv fn bulk_start(mut live: Live, first: Option<i64>) {
+    go(mut live, .Library)
+    if live.state.chrome.view == .Details { choose_view(mut live, .Grid) }
+    live.desktop.toolbar.search_focused = false
+    let _ = live.desktop.nav.dispatch(.Focus(.Grid))
+    live.desktop.start_bulk(first)
+}
+
+priv fn bulk_toggle(mut live: Live, id: i64, how: playcaddy.desktop.BulkPress) {
+    // As in Explorer: a range without a start begins at the game he was on.
+    if how == .Range && live.desktop.bulk.anchor.is_none() && live.desktop.nav.selected_id is .Some(from) { live.desktop.bulk.anchor = .Some(from) }
+    let ids = live.desktop.nav.item_ids.clone()
+    live.desktop.bulk.press(id, how, ids)
+    live.bulk.note = ""
+    live.bulk.undo = []
+    let _ = live.desktop.select_game(id)
+}
+
+priv fn bulk_message(mut live: Live, msg: playcaddy.renderer.BulkMsg) {
+    match msg {
+        .Press(id, range) => {
+            if live.desktop.overlay == .Some(.BulkMenu) { bulk_open(mut live, .None) }
+            if live.desktop.overlay.is_some() || live.state.chrome.page != .Library || live.state.chrome.view == .Details { return }
+            bulk_toggle(mut live, id, if range { .Range } else { .Toggle })
+        },
+        .Leave => bulk_leave(mut live),
+        .Pane(pane) => if !bulk_busy(live) { bulk_open(mut live, pane, live.bulk.whole && pane == .More) },
+        .Over(i) => live.bulk.cursor = .Some(i),
+        .Exclude => live.bulk.exclude = !live.bulk.exclude,
+        .Undo => {
+            let steps = std.mem.take(mut live.bulk.undo)
+            live.bulk.undoing = true
+            bulk_run(mut live, move steps, "")
+        },
+        _ => if !bulk_busy(live) { bulk_act(mut live, msg) },
+    }
+}
+
+priv fn bulk_act(mut live: Live, msg: playcaddy.renderer.BulkMsg) {
+    let ids = live.desktop.bulk_ids()
+    if ids.is_empty() { return }
+    let rows = [row.to_owned() for id in ids if live.rows.get_view(id) is .Some(row)]
+    let steps: Vec<BulkStep> = []
+    let words = ""
+    let lost: u64 = 0
+    match msg {
+        .Name(name) => {
+            let .Some(role) = pane_role(live.bulk.pane) else { return }
+            // Without what is stored of every one of them nothing is written over.
+            if live.state.chrome.bulk.busy { return }
+            lost = ids.count({ id => live.bulk.unread.contains(id) })
+            let all = !ids.any({ id => live.bulk.forms.get_view(id) is .Some(f) && !f.names(role).contains(name) })
+            for id in ids {
+                let .Some(form) = live.bulk.forms.get_view(id) else { continue }
+                let names = form.names(role)
+                if names.contains(name) != all { continue }
+                if all { names.retain { n => n != name } } else if role == "completion_status" { names = [name.clone()] } else { names.push(name.clone()) }
+                let after = form.to_owned()
+                after.set_names(role, move names)
+                steps.push(.Save(form.to_owned(), move after))
+            }
+            words = if all { "sin «$name»" } else { "con «$name»" }
+        },
+        .Favorite => {
+            let on = rows.any({ r => !r.is_favorite })
+            for r in rows { if r.is_favorite != on { steps.push(.Star(r.id, on)) } }
+            words = if on { "en favoritos" } else { "fuera de favoritos" }
+        },
+        .Hide => {
+            let on = rows.any({ r => !r.is_hidden })
+            for r in rows { if r.is_hidden != on { steps.push(.Hide(r.id, on)) } }
+            words = if on { "ocultos" } else { "de vuelta en la biblioteca" }
+        },
+        .Refresh => {
+            drawer_ask(mut live, .Refresh(playcaddy.app.build_refresh_request(live.drawer.refresh.saved, .Games(ids.clone())), .None))
+            bulk_open(mut live, .None)
+            live.bulk.note = "Actualizando ${playcaddy.renderer.games_text(ids.len())}. Puedes seguirlo en Actividad."
+            return
+        },
+        .Remove => {
+            let playing = live.state.playing_game_id
+            let going = [id for id in ids if playing != .Some(id)]
+            if going.is_empty() {
+                bulk_open(mut live, .None)
+                live.bulk.note = PLAYING_IT.clone()
+                return
+            }
+            for id in going { steps.push(.Remove(id)) }
+            words = "fuera de la biblioteca"
+            if live.host.wired {
+                // One question for all of them; each one counts as done when it has gone.
+                let exclude_future = live.bulk.exclude
+                bulk_run(mut live, move steps, words)
+                live.bulk.sent = std.mem.take(mut live.bulk.queue)
+                return host_ask(mut live, .RemoveGames { game_ids: move going, exclude_future })
+            }
+        },
+        .Uninstall => {
+            let count: u64 = 0
+            for r in rows {
+                if !r.is_installed || live.state.playing_game_id == .Some(r.id) { continue }
+                drawer_ask(mut live, .Uninstall(r.id))
+                count += 1
+            }
+            bulk_open(mut live, .None)
+            live.bulk.note = "Sigue en su tienda para desinstalar ${playcaddy.renderer.games_text(count)}."
+            return
+        },
+        _ => return,
+    }
+    bulk_run(mut live, move steps, words)
+    if bulk_busy(live) { live.bulk.failed = lost }
+}
+
+priv fn bulk_run(mut live: Live, move steps: Vec<BulkStep>, words: str) {
+    if live.offscreen || steps.is_empty() { return }
+    if live.bulk.pane != .None { bulk_open(mut live, .None) }
+    live.bulk.queue = move steps
+    live.bulk.sent = []
+    live.bulk.back = []
+    live.bulk.undo = []
+    live.bulk.done = 0
+    live.bulk.failed = 0
+    live.bulk.refused = false
+    live.bulk.moved = 0
+    live.bulk.words = words.clone()
+    live.bulk.note = ""
+}
+
+/// Whether what was asked is what there is. None while that is not known yet.
+priv fn bulk_settled(live: Live, step: BulkStep) -> Option<bool> {
+    match step {
+        .Star(id, on) => if live.rows.get_view(id) is .Some(r) && r.is_favorite == on { .Some(true) } else { .None },
+        .Hide(id, on) => if live.rows.get_view(id) is .Some(r) && r.is_hidden == on { .Some(true) } else { .None },
+        .Remove(id) => if !live.rows.contains(id) { .Some(true) } else if live.bulk.refused { .Some(false) } else { .None },
+        // What the editor stores is read again once it has answered.
+        .Save(_, after) => {
+            if live.drawer.saving.contains(after.game_id) { return .None }
+            if live.bulk.unread.contains(after.game_id) { return .Some(false) }
+            let .Some(now) = live.bulk.forms.get_view(after.game_id) else { return .None }
+            .Some(!["tag", "completion_status", "category"].any({ role => !same_names(now.names(role), after.names(role)) }))
+        },
+    }
+}
+
+priv fn same_names(a: Vec<str>, b: Vec<str>) -> bool { a.len() == b.len() && !a.any({ n => !b.contains(n) }) }
+
+/// Sends a few at a time, counts what has really changed, and says so in the pill.
+priv fn bulk_follow(mut live: Live, now: u64) {
+    bulk_read(mut live)
+    if !bulk_busy(live) { return }
+    if live.bulk.moved == 0 { live.bulk.moved = now }
+    let late = now - std.num.min(now, live.bulk.moved) >= BULK_WAIT
+    let waiting: Vec<BulkStep> = []
+    let before = live.bulk.done + live.bulk.failed
+    for step in move std.mem.take(mut live.bulk.sent) {
+        let settled = bulk_settled(live, step)
+        if settled.is_none() && !late {
+            waiting.push(move step)
+            continue
+        }
+        if settled != .Some(true) {
+            live.bulk.failed += 1
+            continue
+        }
+        live.bulk.done += 1
+        match step {
+            .Save(was, after) => live.bulk.back.push(.Save(after, was)),
+            .Star(id, on) => live.bulk.back.push(.Star(id, !on)),
+            .Hide(id, on) => live.bulk.back.push(.Hide(id, !on)),
+            .Remove(_) => {},
+        }
+    }
+    live.bulk.sent = move waiting
+    let room = BULK_FLIGHT - std.num.min(BULK_FLIGHT, live.bulk.sent.len())
+    let later: Vec<BulkStep> = []
+    for step in move std.mem.take(mut live.bulk.queue) {
+        if room == 0 {
+            later.push(move step)
+            continue
+        }
+        room -= 1
+        match step {
+            .Save(was, after) => {
+                let _ = live.bulk.forms.remove(after.game_id)
+                let _ = live.bulk.unread.remove(after.game_id)
+                save_starts(mut live, after.game_id)
+                drawer_ask(mut live, .Save { before: was.clone(), after: after.clone(), pictures: [], ticket: 0, aside: "" })
+            },
+            .Star(id, _) => live.pending.push(.Link(.ToggleFavorite("$id"))),
+            .Hide(id, on) => drawer_ask(mut live, .Hide(id, on)),
+            .Remove(id) => drawer_ask(mut live, .Remove(id)),
+        }
+        live.bulk.sent.push(move step)
+        live.bulk.moved = now
+    }
+    live.bulk.queue = move later
+    if live.bulk.done + live.bulk.failed != before { live.bulk.moved = now }
+    if bulk_busy(live) { return }
+    let changed = playcaddy.renderer.games_text(live.bulk.done)
+    let kept = live.bulk.failed
+    live.bulk.note = if live.bulk.undoing { "Deshecho en $changed" } else { "$changed ${live.bulk.words}" }
+    if kept > 0 { live.bulk.note = "${live.bulk.note}. ${if kept == 1 { "1 sigue" } else { "$kept siguen" }} como antes" }
+    live.bulk.undo = if live.bulk.undoing { [] } else { std.mem.take(mut live.bulk.back) }
+    live.bulk.undoing = false
+    // Each game had a line of its own on the way; the pill has the whole.
+    live.message = if live.desktop.bulk.active { "" } else { live.bulk.note.clone() }
+    project(mut live)
+}
+
+/// Asks for what is stored of the games that a list or a finished save needs, a part at a time.
+priv fn bulk_read(mut live: Live) {
+    if !live.bulk.asked.is_empty() { return }
+    let need: Vec<i64> = []
+    if pane_role(live.bulk.pane).is_some() { need = live.desktop.bulk_ids() }
+    for step in live.bulk.sent { if step is .Save(_, after) && !live.drawer.saving.contains(after.game_id) { need.push(after.game_id) } }
+    let missing = [id for id in need if !live.bulk.forms.contains(id) && !live.bulk.unread.contains(id)]
+    if missing.is_empty() { return }
+    missing.truncate(BULK_READ)
+    live.bulk.asked = missing.clone()
+    live.pending.push(.Posters(.Forms(move missing)))
+}
+
+priv fn bulk_forms(mut live: Live, forms: Vec<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList>) {
+    for f in forms { live.bulk.forms.insert(f.game_id, f.clone()) }
+    // Asking again for what cannot be read would never end.
+    for id in move std.mem.take(mut live.bulk.asked) { if !live.bulk.forms.contains(id) { let _ = live.bulk.unread.insert(id) } }
+    live.bulk.terms = .Some(terms.clone())
+}
+
+priv fn bulk_view(mut live: Live) {
+    let shell = live.desktop.bulk
+    let on = shell.active && !fullscreen(live) && live.state.chrome.page == .Library
+    if !on {
+        live.state.chrome.bulk = playcaddy.renderer.BulkView { active: shell.active && !fullscreen(live) && live.state.chrome.page == .Library }
+        return
+    }
+    let ids = live.desktop.bulk_ids()
+    if ids.is_empty() && live.bulk.pane != .None { bulk_open(mut live, .None) }
+    let b = playcaddy.renderer.BulkView { active: true, ids: shell.ids.clone(), count: ids.len(), pane: live.bulk.pane, seek: live.bulk.seek.clone(), top: live.bulk.top,
+        cursor: live.bulk.cursor, favorite: true, hidden: true, exclude: live.bulk.exclude, whole: live.bulk.whole, note: live.bulk.note.clone(), undo: !live.bulk.undo.is_empty(),
+        busy: bulk_busy(live), raised: !live.message.is_empty() }
+    if b.busy { b.note = "Cambiando ${grouped_count(live.bulk.done)} de ${grouped_count(live.bulk.done + live.bulk.failed + live.bulk.sent.len() + live.bulk.queue.len())}…" }
+    for id in ids {
+        let .Some(row) = live.rows.get_view(id) else { continue }
+        b.favorite = b.favorite && row.is_favorite
+        b.hidden = b.hidden && row.is_hidden
+        if row.is_installed && live.state.playing_game_id != .Some(id) { b.installed += 1 }
+    }
+    if pane_role(b.pane) is .Some(role) {
+        // Until all of them have been read a mark would be a guess.
+        b.busy = live.bulk.terms.is_none() || ids.any({ id => !live.bulk.forms.contains(id) && !live.bulk.unread.contains(id) })
+        if !b.busy {
+            let uses: Map<str, u64> = []
+            for id in ids {
+                if live.bulk.forms.get_view(id) is .Some(f) { for name in f.names(role) { uses.insert(name.clone(), (uses.lookup(name) ?? 0) + 1) } }
+            }
+            let wanted = playcaddy.settings.folded(b.seek.trim())
+            let exact = false
+            for list in live.bulk.terms ?? [] {
+                if list.role != role { continue }
+                for name in list.names {
+                    let plain = playcaddy.settings.folded(name)
+                    exact = exact || plain == wanted
+                    if plain.contains(wanted) { b.names.push((name.clone(), uses.lookup(name) == .Some(ids.len()))) }
+                }
+            }
+            if role != "completion_status" && !exact && !wanted.is_empty() { b.create = b.seek.trim().clone() }
+        }
+    }
+    live.state.chrome.bulk = move b
+    let count = live.state.chrome.bulk_lines().len()
+    if live.bulk.cursor is .Some(at) && at >= count { live.state.chrome.bulk.cursor = if count == 0 { .None } else { .Some(count - 1) } }
+}
+
+priv fn grouped_count(n: u64) -> str { playcaddy.renderer.grouped(n) }
+
+/// The open pane has the keyboard: arrows, Enter, Escape, and letters where there are names to look for.
+priv fn bulk_menu_key(mut live: Live, key: ui.KeyIn, back: bool) {
+    let lines = live.state.chrome.bulk_lines()
+    let count = lines.len()
+    let at = live.bulk.cursor ?? (if key == .Up { 0 } else { count.saturating_sub(1) })
+    match key {
+        .Escape => {
+            if live.bulk.pane is .More { bulk_open(mut live, .None) }
+            else if live.bulk.seek.is_empty() { bulk_open(mut live, .More, true) }
+            else { live.bulk.seek = "" }
+        },
+        .Down | .Up | .Tab | .Left | .Right if count > 0 => {
+            let prev = key is .Up | .Left || (key == .Tab && back)
+            live.bulk.cursor = .Some((at + if prev { count - 1 } else { 1 }) % count)
+            bulk_show(mut live)
+        },
+        .Enter => { if at < count { bulk_message(mut live, lines[at].msg.clone()) } },
+        .Space if pane_role(live.bulk.pane).is_none() => { if at < count { bulk_message(mut live, lines[at].msg.clone()) } },
+        .Char(_) | .Space | .Backspace if pane_role(live.bulk.pane).is_some() => {
+            live.bulk.seek = search_text(live.bulk.seek, key)
+            live.bulk.cursor = .Some(0)
+            live.bulk.top = 0
+        },
+        _ => {},
+    }
+}
+
+priv fn bulk_show(mut live: Live) {
+    let at = live.bulk.cursor ?? 0
+    if at < live.bulk.top { live.bulk.top = at }
+    if at >= live.bulk.top + playcaddy.renderer.BULK_LINES { live.bulk.top = at + 1 - playcaddy.renderer.BULK_LINES }
+}
+
+/// True when the choosing of several games used the key.
+priv fn bulk_key(mut live: Live, key: ui.KeyIn, ctrl: bool) -> bool {
+    if !live.desktop.bulk.active || live.desktop.overlay.is_some() || live.desktop.nav.activity_open || live.desktop.toolbar.search_focused
+        || live.state.chrome.page != .Library { return false }
+    if key == .Escape {
+        bulk_leave(mut live)
+        return true
+    }
+    if live.state.chrome.view == .Details || live.desktop.nav.zone != .Grid { return false }
+    if ctrl && key is .Char('a') | .Char('A') {
+        let ids = live.desktop.nav.item_ids.clone()
+        live.desktop.bulk.select_all(ids)
+        return true
+    }
+    if key is .Enter | .Space && live.desktop.grouping.shown.cursor.is_none() && live.desktop.nav.selected_id is .Some(id) {
+        bulk_toggle(mut live, id, .Toggle)
+        return true
+    }
+    false
 }
 
 /// True for software: it belongs in the library, but not in "Seguir jugando" or a recommendation.
@@ -243,4 +655,86 @@ test "software is told from games by its genres or its name" {
     assert only_a_tool("A", ["Utilidades"]) && !only_a_tool("A", ["Utilidades", "Action"]) && !only_a_tool("A", [])
     assert only_a_tool("Lossless Scaling", ["Casual", "Simulation"]) && only_a_tool("Whirligig VR Media Player", []) && only_a_tool("SteamVR", [])
     assert !only_a_tool("Driver", ["Racing"]) && !only_a_tool("Space Engineers", ["Simulation"]) && !only_a_tool("Turnip Boy Robs a Bank", [])
+}
+
+test "bulk choosing is invisible until asked for, and Escape puts everything back" {
+    let live = shell_fixture()?
+    let ids = live.state.nav.item_ids.clone()
+    dispatch_click(mut live, .SelectGame(ids[1]), 1)
+    assert !live.state.chrome.bulk.active && live.state.nav.selected_id == .Some(ids[1])
+    let tall = live.state.nav.layout.grid_height
+    dispatch_click(mut live, .Bulk(.Press(ids[0], false)), 2)
+    assert live.state.chrome.bulk.active && live.state.chrome.bulk.count == 1 && live.state.nav.layout.grid_height == tall - playcaddy.renderer.BULK_ROOM
+    dispatch_click(mut live, .Bulk(.Press(ids[2], true)), 3)
+    assert live.desktop.bulk_ids() == [ids[0], ids[1], ids[2]]
+    // In the mode a plain click chooses, and never starts a game.
+    dispatch_click(mut live, .SelectGame(ids[1]), 4)
+    dispatch_click(mut live, .SelectGame(ids[1]), 5)
+    collect_intents(mut live, 5_000_000)
+    assert live.state.chrome.bulk.count == 3 && live.pending.is_empty()
+    key_press(mut live, .Char('a'), ui.Mods { cmd: true }, 6)
+    assert live.state.chrome.bulk.count == 4
+    live.desktop.set_query("Alpha")
+    project(mut live)
+    assert live.state.chrome.bulk.count == 1
+    live.desktop.set_query("")
+    key_press(mut live, .Escape, ui.Mods {}, 7)
+    assert !live.state.chrome.bulk.active && live.state.nav.layout.grid_height == tall && !fullscreen(live)
+}
+
+test "bulk names are written only when every game has been read, and what failed is counted apart" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .Bulk(.Press(1, false)), 1)
+    dispatch_click(mut live, .Bulk(.Press(2, false)), 2)
+    dispatch_click(mut live, .Bulk(.Pane(.Tags)), 3)
+    collect_intents(mut live, 3)
+    assert live.state.chrome.bulk.busy && live.pending.len() == 1 && live.pending[0] is .Posters(.Forms(_))
+    dispatch_click(mut live, .Bulk(.Name("RPG")), 4)
+    assert !bulk_busy(live)
+    live.pending.clear()
+    let plain = playcaddy.model.GameForm { game_id: 1 }
+    let tagged = playcaddy.model.GameForm { game_id: 1 }
+    tagged.set_names("tag", ["RPG"])
+    let other = playcaddy.model.GameForm { game_id: 2, ..tagged.clone() }
+    let read = PostersData { today: "", cells: [], answer: .Forms([plain, other], [playcaddy.model.TermList { role: "tag", names: ["RPG"] }]) }
+    posters_update(mut live, read)
+    let again = PostersData { today: "", cells: [], answer: .Forms([tagged], [playcaddy.model.TermList { role: "tag", names: ["RPG"] }]) }
+    assert !live.state.chrome.bulk.busy && live.state.chrome.bulk.names == [("RPG", false)]
+    dispatch_click(mut live, .Bulk(.Name("RPG")), 5)
+    collect_intents(mut live, 5)
+    // The one that already had it is left alone.
+    assert live.pending.len() == 1 && live.pending[0] is .Drawer(.Save { .. }) && live.state.chrome.bulk.busy
+    live.pending.clear()
+    live.drawer.saving = []
+    collect_intents(mut live, 6)
+    assert live.pending.len() == 1 && live.pending[0] is .Posters(.Forms(_))
+    posters_update(mut live, again)
+    collect_intents(mut live, 7)
+    assert live.state.chrome.bulk.note == "1 juego con «RPG»" && live.state.chrome.bulk.undo && !live.state.chrome.bulk.busy
+    live.pending.clear()
+    dispatch_click(mut live, .Bulk(.Undo), 8)
+    collect_intents(mut live, 8)
+    live.drawer.saving = []
+    live.pending.clear()
+    // Its answer never comes back changed: it is not counted as undone.
+    collect_intents(mut live, 9)
+    posters_update(mut live, again)
+    collect_intents(mut live, 10)
+    collect_intents(mut live, 10 + BULK_WAIT * 2)
+    assert !live.state.chrome.bulk.busy && live.state.chrome.bulk.note.contains("1 sigue como antes")
+}
+
+test "bulk removal asks first, leaves out the running game and offers one question to the service" {
+    let live = shell_fixture()?
+    live.host.wired = true
+    playing_changed(mut live, .Some(2), 0)
+    for id in [1i64, 2, 3] { dispatch_click(mut live, .Bulk(.Press(id, false)), 1) }
+    dispatch_click(mut live, .Bulk(.Pane(.Remove)), 2)
+    assert live.host.asks.is_empty() && live.state.chrome.bulk.pane is .Remove && !live.state.chrome.bulk.exclude
+    dispatch_click(mut live, .Bulk(.Exclude), 3)
+    dispatch_click(mut live, .Bulk(.Remove), 4)
+    assert live.host.asks == [.RemoveGames { game_ids: [1, 3], exclude_future: true }]
+    host_answer(mut live, .Removed { game_ids: [1, 3], problem: "Está ocupado." })
+    collect_intents(mut live, 5)
+    assert live.state.chrome.bulk.note.contains("2 siguen como antes") && live.rows.contains(1)
 }

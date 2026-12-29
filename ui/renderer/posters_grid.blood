@@ -2,6 +2,7 @@
 namespace playcaddy.renderer
 
 priv fn draw_grid(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, sol: playcaddy.theme_engine.LayoutSolution, mut v: ui.View<RendererMsg>) {
+    if s.chrome.groups.on { return draw_group_grid(s, t, look, sol, mut v) }
     let (first, end) = posters_window(sol, s.games.len(), s.list_offset)
     let total = (s.games.len() + sol.cols - 1) / sol.cols
     let top = sol.grid_padding + first.to_f32() * sol.row_pitch - s.list_offset
@@ -19,21 +20,97 @@ priv fn draw_grid(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, loo
     }
 }
 
+/// The same wall with a heading over each group. The heading of the group he is in stays at the top.
+priv fn draw_group_grid(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, sol: playcaddy.theme_engine.LayoutSolution, mut v: ui.View<RendererMsg>) {
+    let g = s.chrome.groups
+    let offset = s.list_offset - sol.grid_padding
+    let (first, end) = g.window(offset, sol.grid_height)
+    let cell = (sol.grid_width - 2.0 * sol.grid_padding) / g.cols.to_f32()
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("grid", ui.Box { w: .Fixed(sol.grid_width), h: .Fill, style: clip }) { v =>
+        v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: g.lines[first].top - offset, sticky: group_pin(g, offset), count: g.lines.len() }) { v =>
+            for line in first..end {
+                if g.lines[line].head is .Some(head) {
+                    group_heading(t, look, g, head, sol.grid_width, false, mut v)
+                    continue
+                }
+                v.row("line-$line", ui.Box { h: .Fixed(g.pitch), pad: ui.Insets.xy(sol.grid_padding, 0.0) }) { v =>
+                    for i in g.lines[line].first..std.num.min(g.lines[line].end, s.games.len()) { poster(s, t, sol, s.games[i], cell, mut v) }
+                }
+            }
+            draw_pinned(t, look, g, offset, sol.grid_width, mut v)
+        }
+        scrollbar(s, t, .Games, mut v)
+    }
+}
+
+priv fn group_pin(g: GroupsView, offset: f32) -> Option<ui.Sticky> {
+    if g.pinned(offset) is .Some((row, y)) { .Some(ui.Sticky { row, y }) } else { .None }
+}
+
+// The list takes its last child as the pinned heading.
+priv fn draw_pinned(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: GroupsView, offset: f32, width: f32, mut v: ui.View<RendererMsg>) {
+    if g.pinned(offset) is .Some((line, _)) && g.lines[line].head is .Some(head) { group_heading(t, look, g, head, width, true, mut v) }
+}
+
+/// The whole width opens or closes the group. The count is of the games in it, also while it is closed.
+priv fn group_heading(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: GroupsView, at: u64, width: f32, pinned: bool, mut v: ui.View<RendererMsg>) {
+    let head = g.heads[at]
+    let p = t.palette
+    let lit = g.lit == .Some(at)
+    let ground = v.style(ui.Style { bg: if pinned { .Some(ink_to_ui_color(p.background.opaque())) } else { .None } })
+    let line = v.style(ui.Style { radius: t.radii.control, hover_bg: .Some(look.hover), pressed_bg: .Some(look.pick_hover),
+        border: .Some(if lit { ink_to_ui_color(p.focus) } else { ui.Color.clear() }), border_w: 2.0 })
+    let mark = v.style(ui.Style { color: .Some(ink_to_ui_color(p.text_muted)), font: type_font(t, 0.76, FACE_ICONS) })
+    let count = grouped(head.count)
+    let room = width - 2.0 * EDGE - 60.0 - v.measure_text(count, type_font(t, 0.88, ui.FACE_USER))
+    v.row(if pinned { "pinned" } else { "group-${head.key}" }, ui.Box { h: .Fixed(g.head_height), pad: ui.Insets { left: EDGE - 8.0, top: 3.0, right: EDGE, bottom: 3.0 }, style: ground }) { v =>
+        v.row("line", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0), style: line }) { v =>
+            v.on_click(.Group(.Fold(head.key.clone())))
+            v.describe_label("${if head.collapsed { "Expandir" } else { "Contraer" }} ${head.label}: $count")
+            v.text("mark", if head.collapsed { "\u{E76C}" } else { "\u{E70D}" }, mark)
+            v.text("name", one_line(mut v, head.label, type_font(t, 1.0, FACE_STRONG), room), look.strong)
+            v.text("count", count, look.note)
+        }
+    }
+}
+
+/// Ctrl and Shift choose games without a click of their own; any other press goes on as it was.
+priv fn listen_for_bulk(mut v: ui.View<RendererMsg>, id: i64) {
+    v.on_input_masked(ui.InputMask.of(.Down), { move e =>
+        match e.kind {
+            .Down { button: .Left, .. } => if bulk_press(e.mods) is .Some(range) { ui.Reply.Send(RendererMsg.Bulk(.Press(id, range))) } else { ui.Reply.Pass },
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+/// What Ctrl (false) or Shift (true, a range) makes of a press; a plain one is none of this. AltGr is Ctrl and Alt.
+priv fn bulk_press(mods: ui.Mods) -> Option<bool> {
+    if mods.opt || !(mods.shift || mods.cmd || mods.ctrl) { .None } else { .Some(mods.shift) }
+}
+
 priv fn poster(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, sol: playcaddy.theme_engine.LayoutSolution, g: playcaddy.model.GameSummary, cell: f32, mut v: ui.View<RendererMsg>) {
     let p = t.palette
     let w = sol.card_width
     let h = sol.card_height
     let half = sol.gap * 0.5
-    let on = s.nav.selected_id == .Some(g.id)
+    let several = s.chrome.bulk.active
+    let picked = several && s.chrome.bulk.ids.contains(g.id)
+    // While he chooses several, the ring says which are in, not which one he was on.
+    let on = !several && s.nav.selected_id == .Some(g.id)
+    let marked = on || picked
+    let here = several && s.nav.selected_id == .Some(g.id) && s.nav.zone == .Grid
     let key = "game-${g.id}"
     // The pointer changes ink and nothing else: the wall is neither built nor laid out again as it crosses it.
-    let ring = v.style(ui.Style { radius: t.radii.cover + half, border_w: 2.0, border: .Some(if on { ink_to_ui_color(p.accent) } else { ui.Color.clear() }),
-        hover_border: .Some(if on { ink_to_ui_color(p.accent) } else { tone(p.background, ink_to_ui_color(p.text), 0.45) }) })
+    let ring = v.style(ui.Style { radius: t.radii.cover + half, border_w: 2.0, border: .Some(if marked { ink_to_ui_color(p.accent) } else if here { ink_to_ui_color(p.focus) } else { ui.Color.clear() }),
+        bg: if picked { .Some(look_pick(t)) } else { .None },
+        hover_border: .Some(if marked { ink_to_ui_color(p.accent) } else { tone(p.background, ink_to_ui_color(p.text), 0.45) }) })
     let card = v.style(ui.Style { radius: t.radii.cover, bg: .Some(ink_to_ui_color(p.surface_raised)), clip_children: true })
     v.col(key, ui.Box { w: .Fixed(w + sol.gap), h: .Fixed(h + sol.gap), pad: ui.Insets.all(half), style: ring }) { v =>
         v.on_click(.SelectGame(g.id))
         v.on_right_click(.Context(g.id))
-        v.describe_label(g.name)
+        v.describe_label(if picked { "${g.name}, seleccionado" } else { g.name.clone() })
         v.stack("card", ui.Box { w: .Fixed(w), h: .Fixed(h), style: card }) { v =>
             if poster_picture(s, sol, g.id) is .Some(art) { v.image("art", ui.Size { w, h }, art) }
             else if g.cover_path.is_empty() || s.missing_art.contains(art_key(poster_art(sol), g.id)) {
@@ -46,16 +123,35 @@ priv fn poster(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, sol: p
             // Only the chosen one can be started from here: a button on each of a hundred covers doubles the cost of
             // building the wall, which happens on every frame of a scroll.
             if on { poster_play(s, t, g, w, h, mut v) }
+            if picked { picked_mark(t, std.f32.min(34.0, w * 0.4), mut v) }
         }
     }
+    // On the node that takes the click: further in, it would keep a plain one from arriving.
+    listen_for_bulk(mut v, g.id)
     v.spacer("rest-${g.id}", .Fixed(cell - w - sol.gap), .Fixed(1.0))
+}
+
+priv fn look_pick(t: playcaddy.theme_engine.ResolvedTheme) -> ui.Color { tone(t.palette.background, ink_to_ui_color(t.palette.accent), 0.3) }
+
+/// Only a chosen cover carries it, in the middle where neither the store nor the scores are.
+priv fn picked_mark(t: playcaddy.theme_engine.ResolvedTheme, side: f32, mut v: ui.View<RendererMsg>) {
+    let veil = v.style(ui.Style { bg: .Some(ink_to_ui_color(t.palette.accent).with_alpha(0.22)) })
+    let disc = v.style(ui.Style { radius: side * 0.5, bg: .Some(ink_to_ui_color(t.palette.accent)) })
+    let check = ui.Font { size_pt: std.f32.round(side * 0.5), face: FACE_ICONS, line_height: std.f32.floor(side), trim_line_height: false }
+    v.col("picked", ui.Box { h: .Fill, align: .Center, justify: .Center, style: veil }) { v =>
+        v.decorative()
+        v.row("disc", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: disc }) { v =>
+            v.text("check", ICON_CHECK, ink_text(mut v, ink_to_ui_color(t.palette.accent_text), check))
+        }
+    }
 }
 
 /// Whether a control is the cover of that game or one of the buttons on it.
 pub fn on_cover(s: RendererState, control: ui.Id, id: i64) -> bool {
     let .Some(at) = s.games.find_index({ g => g.id == id }) else { return false }
     let rows = ui.key("live").child("root").child("shell").child("workspace").child("posters").child("body").child("grid").child("rows")
-    let cover = rows.child("line-${at / std.num.max(1, s.nav.layout.cols)}").child("game-$id")
+    let line = if s.chrome.groups.on { s.chrome.groups.line_of(at) } else { at / std.num.max(1, s.nav.layout.cols) }
+    let cover = rows.child("line-$line").child("game-$id")
     let card = cover.child("card")
     control == cover || control == card.child("quick").child("play-face").child("play") || control == card.child("corners").child("star-face").child("star")
 }

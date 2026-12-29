@@ -52,6 +52,114 @@ priv struct Live {
     actions_old: bool = false,
     /// Fullscreen: the game he started before it was known in how many ways it can start.
     launching: Option<i64> = .None,
+    host: HostDesk = HostDesk {},
+    bulk: BulkWork = BulkWork {},
+    quiet: QuietSettings = QuietSettings {},
+    /// Whose sessions have been asked for.
+    sessions_asked: Option<i64> = .None,
+}
+
+/// What the window asks of the background service with the shell's own typed intents. The service sends them on as they
+/// are and gives each one answer through `host_answer`. Until it does, `wired` is off and every question is answered
+/// here at once, so nothing on screen waits for somebody who is not there.
+priv struct HostDesk {
+    wired: bool = false,
+    asks: Vec<playcaddy.desktop.DesktopIntent> = [],
+    /// Since when a game has been closing, in nanoseconds; 0 until the clock has been read.
+    stop_from: u64 = 0,
+    /// Why the last game could not be stopped, for the menu of its button.
+    stop_note: Option<(i64, str)> = .None,
+}
+
+priv enum StopResult { Stopped, Closing, NotOwned, NotRunning, Failed(str) }
+
+priv struct BackupCopy { path: str, timestamp: str, games: i64, sessions: i64 }
+
+priv enum BackupResult {
+    /// Made and read back; the moment, in RFC 3339.
+    Created(str),
+    Copies(Vec<BackupCopy>),
+    Preview { path: str, timestamp: str, backup_games: i64, current_games: i64, backup_sessions: i64, current_sessions: i64, errors: Vec<str> },
+    Restored,
+    Failed(str),
+}
+
+/// One answer for every intent of `HostDesk.asks`. An empty `problem` means that it is done.
+priv enum HostAnswer {
+    Stop { game_id: i64, result: StopResult },
+    Sessions { game_id: i64, problem: str },
+    Removed { game_ids: Vec<i64>, problem: str },
+    Allowed { plugin_id: str, store_game_id: str, problem: str },
+    Backup(BackupResult),
+}
+
+priv const NOT_YET: str = "PlayCaddy todavía no puede hacerlo desde aquí."
+/// Longer than a game takes to close by itself after being asked nicely.
+priv const STOP_WAIT: u64 = 25_000_000_000
+
+priv fn host_ask(mut live: Live, move intent: playcaddy.desktop.DesktopIntent) {
+    if live.offscreen { return }
+    if live.host.wired { return live.host.asks.push(move intent) }
+    let answer: HostAnswer = match intent {
+        .StopGame(game_id) => .Stop { game_id, result: .Failed(NOT_YET.clone()) },
+        .AdjustPlaytime { game_id, .. } | .AddSession { game_id, .. } | .EditSession { game_id, .. } | .DeleteSession { game_id, .. } => .Sessions { game_id, problem: NOT_YET.clone() },
+        .RemoveGames { game_ids, .. } => .Removed { game_ids: game_ids.clone(), problem: NOT_YET.clone() },
+        .AllowReimport { plugin_id, store_game_id } => .Allowed { plugin_id: plugin_id.clone(), store_game_id: store_game_id.clone(), problem: NOT_YET.clone() },
+        .Backup(_) => .Backup(.Failed(NOT_YET.clone())),
+        _ => return,
+    }
+    host_answer(mut live, answer)
+}
+
+priv fn host_answer(mut live: Live, answer: HostAnswer) {
+    match answer {
+        .Stop { game_id, result } => {
+            if live.state.chrome.stopping != .Some(game_id) { return }
+            // Asked nicely is not closed: the button changes when the game has gone.
+            let why = match result {
+                .Stopped | .Closing => return,
+                .NotRunning => "ya no estaba abierto",
+                .NotOwned => "no lo abrió PlayCaddy, así que ciérralo desde el propio juego",
+                .Failed(text) => text.clone(),
+            }
+            stop_failed(mut live, game_id, why)
+        },
+        .Sessions { game_id, problem } => sessions_answer(mut live, game_id, problem),
+        .Removed { game_ids, problem } => {
+            if problem.is_empty() { for id in game_ids { drawer_update(mut live, .Removed(id)) } }
+            else { live.message = "No se ha quitado nada. $problem" }
+            live.bulk.refused = live.bulk.refused || !problem.is_empty()
+        },
+        .Allowed { plugin_id, store_game_id, problem } => exclusion_answer(mut live, plugin_id, store_game_id, problem),
+        .Backup(result) => backup_answer(mut live, result),
+    }
+    project(mut live)
+}
+
+/// Only from its own line in the menu: a plain press of the button never closes a game.
+priv fn stop_game(mut live: Live, id: i64) {
+    if live.state.chrome.stopping.is_some() || live.state.playing_game_id != .Some(id) { return }
+    live.state.chrome.stopping = .Some(id)
+    live.host.stop_from = 0
+    live.host.stop_note = .None
+    host_ask(mut live, .StopGame(id))
+}
+
+priv fn stop_failed(mut live: Live, id: i64, why: str) {
+    live.state.chrome.stopping = .None
+    live.host.stop_note = .Some((id, why.clone()))
+    let name = if live.rows.get_view(id) is .Some(row) { row.name.clone() } else { "el juego" }
+    live.message = "No se pudo cerrar $name: ${playcaddy.settings.small_first(why)}"
+    live.state.frame.mark_dirty()
+}
+
+priv fn stop_wait(mut live: Live, now: u64) {
+    let .Some(id) = live.state.chrome.stopping else { return }
+    if live.host.stop_from == 0 { live.host.stop_from = now }
+    if now - std.num.min(now, live.host.stop_from) >= STOP_WAIT {
+        stop_failed(mut live, id, "sigue abierto. Ciérralo desde el propio juego.")
+        project(mut live)
+    }
 }
 
 /// The video that the big screen shows behind a game, and whether it is a long one.
@@ -211,6 +319,9 @@ priv fn project(mut live: Live) {
     if fullscreen(live) { live.state.nav.activity_open = live.full.activity.is_open() }
     live.state.contributions.retain { c => c.slot != "activity.entries" }
     if live.state.nav.activity_open { live.state.contributions.append_cloned(live.activity) }
+    groups_follow(mut live)
+    sessions_follow(mut live)
+    bulk_view(mut live)
     drawer_sync(mut live)
     aura_sync(mut live)
     live.state.frame.mark_dirty()
@@ -230,6 +341,8 @@ priv fn update_rows(mut live: Live, move rows: Vec<playcaddy.model.GameSummary>)
         playcaddy.renderer.clean_summary(mut row)
         let id = row.id
         let _ = changed.insert(id)
+        // Its time may be another one now.
+        if live.sessions_asked == .Some(id) { live.sessions_asked = .None }
         if live.state.nav.selected_id == .Some(id) { live.requested = .None }
         if live.rows.get_view(id) is .Some(old) && old.cover_path != row.cover_path {
             invalidate_picture(mut live, id, false)
@@ -284,6 +397,8 @@ priv fn replace_library(mut live: Live, rows: Vec<playcaddy.model.GameSummary>) 
     live.state.games.clear()
     live.requested = .None
     looks_old(mut live, changed, [])
+    // One that went may be left out of later imports now.
+    if before.keys().any({ id => !live.rows.contains(id) }) { live.quiet.stale = true }
     count_presets(mut live)
     project(mut live)
     picks_library_changed(mut live)
@@ -293,6 +408,9 @@ priv fn playing_changed(mut live: Live, id: Option<i64>, now: u64) {
     live.desktop.playing_game_id = id
     live.full.set_playing_game(id, now)
     live.state.playing_game_id = id
+    live.state.chrome.stopping = .None
+    live.host.stop_note = .None
+    live.sessions_asked = .None
     if id.is_some() && fullscreen(live) && live.focused && live.state.chrome.aura.prefs.minimize { live.resume = true }
     if id.is_some() { live.state.microtrailer.reset_target() } else { hub_session_ended(mut live) }
     live.state.frame.mark_dirty()
@@ -314,9 +432,8 @@ priv fn desktop_intent(mut live: Live, intent: playcaddy.desktop.DesktopIntent) 
         .InstallGame(id) => install(mut live, id),
         .CancelJob(id) => drawer_ask(mut live, .Job(id, false)),
         .RetryJob(id) => drawer_ask(mut live, .Job(id, true)),
-        .StopGame(_) | .AdjustPlaytime { .. } => {
-            live.message = "PlayCaddy todavía no puede hacer eso."
-        },
+        .StopGame(id) => stop_game(mut live, id),
+        .AdjustPlaytime { .. } | .AddSession { .. } | .EditSession { .. } | .DeleteSession { .. } | .RemoveGames { .. } | .AllowReimport { .. } | .Backup(_) => host_ask(mut live, intent.clone()),
     }
 }
 
@@ -448,4 +565,6 @@ priv fn install(mut live: Live, id: i64) {
 priv fn collect_intents(mut live: Live, now_ns: u64) {
     for intent in move live.desktop.drain_intents() { desktop_intent(mut live, intent) }
     for intent in move live.full.drain_intents() { fullscreen_intent(mut live, intent, now_ns) }
+    stop_wait(mut live, now_ns)
+    bulk_follow(mut live, now_ns)
 }

@@ -6,6 +6,91 @@ namespace playcaddy.renderer
 @derive(Copy, Eq)
 pub enum PostersMsg { Inspector, More, Size(u64), Sort(TableSort), Play(i64), Star(i64) }
 
+/// `Agrupar` and its menu, and the headings it puts in the list.
+@derive(Eq)
+pub enum GroupMsg { Menu, Close, Over(u64), Choose(GroupPick), Fold(str) }
+
+/// One line of that menu.
+@derive(Copy, Eq)
+pub enum GroupPick { By(u64), Expand, Collapse, Several }
+
+/// In the order of `playcaddy.desktop.GROUPINGS`.
+pub const GROUP_NAMES: [str; 8] = ["Ninguno", "Tienda", "Estado", "Plataforma", "Categoría", "Crítica", "Año", "Unidad"]
+
+@derive(Eq)
+pub struct GroupHead { pub key: str, pub label: str, pub count: u64, pub collapsed: bool }
+
+/// One drawn line: a heading, by its place in `heads`, or the covers `first..end`.
+@derive(Copy, Eq)
+pub struct GroupRow { pub top: f32, pub first: u64, pub end: u64, pub head: Option<u64> = .None }
+
+/// The grouped library as it is drawn. `playcaddy.desktop` arranges it; this only finds what is on screen.
+pub struct GroupsView {
+    pub choice: u64 = 0,
+    pub menu: bool = false,
+    pub cursor: u64 = 0,
+    /// The view on show draws headings.
+    pub on: bool = false,
+    pub heads: Vec<GroupHead> = [],
+    pub lines: Vec<GroupRow> = [],
+    pub cols: u64 = 1,
+    pub pitch: f32 = 1.0,
+    pub head_height: f32 = 44.0,
+    /// The heading that has the keyboard.
+    pub lit: Option<u64> = .None,
+    pub total: u64 = 0,
+    pub revision: u64 = 0,
+}
+
+pub fn GroupsView.picks(g: GroupsView) -> Vec<(GroupPick, str)> {
+    let out: Vec<(GroupPick, str)> = [(GroupPick.By(i), GROUP_NAMES[i].clone()) for i in 0..GROUP_NAMES.len()]
+    if g.on {
+        if g.heads.any({ h => h.collapsed }) { out.push((.Expand, "Expandir todo")) }
+        if g.heads.any({ h => !h.collapsed }) { out.push((.Collapse, "Contraer todo")) }
+    }
+    out.push((.Several, "Seleccionar varios"))
+    out
+}
+
+/// The line at a height, by halves: a library of thousands is asked this on every frame of a scroll.
+pub fn GroupsView.line_at(g: GroupsView, y: f32) -> u64 {
+    let (low, high): (u64, u64) = (0, g.lines.len())
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if g.lines[middle].top <= y { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// First and last-plus-one line that can be seen; `offset` counts from the first line.
+pub fn GroupsView.window(g: GroupsView, offset: f32, extent: f32) -> (u64, u64) {
+    if g.lines.is_empty() { return (0, 0) }
+    (g.line_at(std.f32.max(0.0, offset)), g.line_at(std.f32.max(0.0, offset + extent)) + 1)
+}
+
+/// The line that a game stands on, by its place among those in sight.
+pub fn GroupsView.line_of(g: GroupsView, game: u64) -> u64 {
+    let (low, high): (u64, u64) = (0, g.lines.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if g.lines[middle].end <= game { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The heading pinned over the list and how far the next one has pushed it out (zero or less).
+/// None while the heading itself is in sight.
+pub fn GroupsView.pinned(g: GroupsView, offset: f32) -> Option<(u64, f32)> {
+    if g.lines.is_empty() || offset <= 0.0 { return .None }
+    let head = g.line_at(offset)
+    let next = head + 1
+    while head > 0 && g.lines[head].head.is_none() { head -= 1 }
+    if g.lines[head].top >= offset { return .None }
+    while next < g.lines.len() && g.lines[next].head.is_none() && g.lines[next].top < offset + g.head_height { next += 1 }
+    let push = if next < g.lines.len() && g.lines[next].head.is_some() { std.f32.min(0.0, g.lines[next].top - offset - g.head_height) } else { 0.0 }
+    .Some((head, push))
+}
+
 /// What the table shows that a game's summary does not carry.
 pub struct TableCells {
     pub critic: Option<i64> = .None,
@@ -47,6 +132,7 @@ priv const INSPECTOR_FROM: f32 = 900.0
 // The GPU holds 256 pictures. More covers than this on one screen would stay blank.
 priv const POSTER_BUDGET: u64 = 208
 priv const ICON_INSPECTOR: str = "\u{E90D}"
+priv const ICON_GROUP: str = "\u{F168}"
 
 priv fn inspector_width(p: PostersView, room: f32) -> f32 { if p.inspector && room >= INSPECTOR_FROM { INSPECTOR } else { 0.0 } }
 
@@ -120,7 +206,11 @@ priv fn bar_search(c: Chrome) -> f32 {
     if window >= top_search_from() { 0.0 } else { std.f32.round(std.f32.max(150.0, c.posters.room * 0.27)) }
 }
 
-priv fn bar_slider(room: f32) -> f32 { if room < 640.0 { 88.0 } else { 128.0 } }
+// On a narrow bar the slider gives up what `Agrupar` takes.
+priv fn bar_slider(room: f32) -> f32 { if room < 640.0 { 64.0 } else if room < INSPECTOR_FROM { 84.0 } else { 128.0 } }
+
+/// Room for `Agrupar`: a word where the bar also says how many games there are, elsewhere only its icon.
+priv fn group_room(room: f32) -> f32 { if room >= COUNT_FROM { 148.0 } else { 36.0 } }
 
 // From this width the bar also says how many games there are, in this much room.
 priv const COUNT_FROM: f32 = 1200.0
@@ -201,7 +291,7 @@ pub fn posters_stops(c: Chrome) -> Vec<RendererMsg> {
     let search = bar_search(c)
     let left = room - 2.0 * EDGE - (if search > 0.0 { search + 16.0 } else { 0.0 })
     if c.view == .Details { return badge_stops(c, left) }
-    left -= bar_slider(room) + (if room < 640.0 { 16.0 } else { 88.0 }) + (if wide { 44.0 } else { 0.0 }) + (if room >= COUNT_FROM { COUNT_ROOM } else { 0.0 })
+    left -= bar_slider(room) + (if room < 640.0 { 16.0 } else { 88.0 }) + (if wide { 44.0 } else { 0.0 }) + (if room >= COUNT_FROM { COUNT_ROOM } else { 0.0 }) + group_room(room) + 8.0
     let stops = badge_stops(c, left)
     stops.push(.Posters(.Size(c.posters.size)))
     if wide { stops.push(.Posters(.Inspector)) }
@@ -211,6 +301,11 @@ pub fn posters_stops(c: Chrome) -> Vec<RendererMsg> {
         }
     }
     stops
+}
+
+/// `Agrupar` comes after everything the bar had before it, so those keep their places.
+pub fn grouping_stops(c: Chrome) -> Vec<RendererMsg> {
+    if c.page == .Library && c.view != .Details { [.Group(.Menu)] } else { [] }
 }
 
 priv fn hidden_stores(c: Chrome, stops: Vec<RendererMsg>) -> u64 {
@@ -226,7 +321,8 @@ priv fn draw_posters(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, 
     v.col("posters", ui.Box { w: .Fixed(sol.grid_width + sol.details_width), h: .Fill }) { v =>
         draw_bar(s, t, look, sol, mut v)
         draw_chips(s, t, look, mut v)
-        if s.games.is_empty() { return nothing_found(s, t, look, mut v) }
+        // With every group closed there is no game in sight, but there is something to open.
+        if s.games.is_empty() && !(s.chrome.groups.on && !s.chrome.groups.lines.is_empty()) { return nothing_found(s, t, look, mut v) }
         v.row("body", ui.Box { h: .Fill }) { v =>
             if s.chrome.view == .List { draw_table(s, t, look, sol, mut v) } else { draw_grid(s, t, look, sol, mut v) }
             if sol.details_width > 0.0 { draw_inspector(s, t, look, sol, mut v) }
@@ -263,7 +359,8 @@ priv fn draw_bar(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look
                     .Posters(.Size(size)) => {
                         if room >= COUNT_FROM {
                             v.spacer("before-count", .Fixed(4.0), .Fixed(1.0))
-                            v.text("count", if s.games.len() == 1 { "1 juego" } else { "${grouped(s.games.len())} juegos" }, look.note)
+                            let count = if c.groups.on { c.groups.total } else { s.games.len() }
+                            v.text("count", if count == 1 { "1 juego" } else { "${grouped(count)} juegos" }, look.note)
                         }
                         v.spacer("push", .Fill, .Fixed(1.0))
                         size_slider(t, look, sol, c, size, focus, mut v)
@@ -272,9 +369,67 @@ priv fn draw_bar(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look
                     _ => {},
                 }
             }
+            if !grouping_stops(c).is_empty() { group_button(s, t, look, mut v) }
         }
         hair_line(mut v, "rule", look)
     }
+}
+
+/// It says what the library is grouped by, so nothing else on the bar has to.
+priv fn group_button(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
+    let c = s.chrome
+    let name = GROUP_NAMES[std.num.min(c.groups.choice, GROUP_NAMES.len() - 1)]
+    let spot = Spot { on: c.groups.choice > 0 || c.groups.menu, focus: stop_focused(s, .Group(.Menu)), flip: true }
+    let says = if c.groups.choice == 0 { "Agrupar" } else { "Agrupado por $name" }
+    let w = group_room(c.posters.room)
+    if w < 100.0 { return icon_button(mut v, t, look, "group", ICON_GROUP, says, w, spot, .Group(.Menu)) }
+    let style = v.style(chrome_style(t, look, spot))
+    v.row("group", ui.Box { w: .Fixed(w), h: .Fixed(36.0), align: .Center, justify: .Center, gap: 9.0, pad: ui.Insets.xy(8.0, 0.0), style }) { v =>
+        v.on_click(.Group(.Menu))
+        v.describe_label(says)
+        v.text("icon", ICON_GROUP, button_icon(mut v, look, spot, 34.0))
+        v.text("label", one_line(mut v, if c.groups.choice == 0 { "Agrupar" } else { name.clone() }, type_font(t, 1.0, FACE_STRONG), w - 52.0), if spot.on { look.accent } else { look.body })
+    }
+}
+
+/// The menu under it. What is chosen has a mark; the rest is quiet.
+priv fn draw_group_menu(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
+    let c = s.chrome
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true })
+    let card = v.style(ui.Style { bg: .Some(ink_to_ui_color(t.palette.surface_raised.opaque())), radius: 12.0, shadow_blur: 24.0, shadow_alpha: 0.32, shadow_dy: 6.0 })
+    let font = type_font(t, 1.0, FACE_STRONG)
+    let picks = c.groups.picks()
+    let width: f32 = 200.0
+    for (_, label) in picks { width = std.f32.max(width, v.measure_text(label, font) + 64.0) }
+    width = std.f32.min(width, v.width() - 16.0)
+    let end = std.f32.min(v.width() - 8.0, RAIL + c.posters.room - EDGE)
+    let line = std.f32.max(28.0, std.f32.min(38.0, (v.height() - DRAWER_TOP - BAR - 32.0) / picks.len().to_f32()))
+    v.stack("group-menu", ui.Box { h: .Fill, style: cover }) { v =>
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_input_masked(ui.InputMask.of(.Down), { move _e => ui.Reply.Send(RendererMsg.Group(.Close)) })
+        v.col("place", ui.Box { pad: ui.Insets { left: std.f32.max(8.0, end - width), top: DRAWER_TOP + BAR - 4.0, bottom: 0.0, right: 0.0 } }) { v =>
+            v.col("lines", ui.Box { w: .Fixed(width), style: card, pad: ui.Insets.all(6.0) }) { v =>
+                for i in 0..picks.len() {
+                    let (pick, label) = picks[i]
+                    if i == GROUP_NAMES.len() || (pick == .Several && i > GROUP_NAMES.len()) { hair_line(mut v, "rule-$i", look) }
+                    let on = pick == GroupPick.By(c.groups.choice)
+                    menu_choice(mut v, look, "line-$i", label, on, c.groups.cursor == i, line, .Group(.Choose(pick)), .Group(.Over(i)))
+                }
+            }
+        }
+    }
+}
+
+/// A line of the bar's own menus: the pointer moves the one light there is, as the arrows do.
+priv fn menu_choice(mut v: ui.View<RendererMsg>, look: Look, key: str, label: str, on: bool, lit: bool, h: f32, move press: RendererMsg, move over: RendererMsg) {
+    let style = v.style(ui.Style { radius: 8.0, bg: if lit { .Some(look.pick) } else { .None }, pressed_bg: .Some(look.pick_hover) })
+    v.row(key, ui.Box { h: .Fixed(h), align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0), style }) { v =>
+        v.on_click(move press)
+        v.describe_label(label)
+        v.row("mark", ui.Box { w: .Fixed(18.0), align: .Center }) { v => if on { v.text("check", ICON_CHECK, look.icon_accent) } }
+        v.text("label", label, if on { look.accent } else { look.body })
+    }
+    v.on_input_masked(ui.InputMask.of(.Move), { move _e => if lit { ui.Reply.Pass } else { ui.Reply.Send(over.clone()) } })
 }
 
 priv fn size_slider(t: playcaddy.theme_engine.ResolvedTheme, look: Look, sol: playcaddy.theme_engine.LayoutSolution, c: Chrome, size: u64, focus: bool, mut v: ui.View<RendererMsg>) {
@@ -318,4 +473,33 @@ priv fn nothing_found(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme,
             }
         }
     }
+}
+
+priv fn sample_groups() -> GroupsView {
+    // Two groups of three and four covers, three to a line, then a closed one.
+    GroupsView { on: true, choice: 1, cols: 3, pitch: 100.0, total: 9, heads: [GroupHead { key: name.clone(), label: name.clone(), count, collapsed } for (name, count, collapsed) in [("Steam", 3u64, false), ("GOG", 4, false), ("Epic", 2, true)]],
+        lines: [GroupRow { top: 0.0, first: 0, end: 0, head: .Some(0) }, GroupRow { top: 44.0, first: 0, end: 3 }, GroupRow { top: 144.0, first: 3, end: 3, head: .Some(1) },
+            GroupRow { top: 188.0, first: 3, end: 6 }, GroupRow { top: 288.0, first: 6, end: 7 }, GroupRow { top: 388.0, first: 7, end: 7, head: .Some(2) }] }
+}
+
+test "posters bulk presses need a modifier, and AltGr is not one" {
+    assert bulk_press(ui.Mods {}).is_none() && bulk_press(ui.Mods { cmd: true, opt: true }).is_none()
+    assert bulk_press(ui.Mods { cmd: true }) == .Some(false) && bulk_press(ui.Mods { ctrl: true }) == .Some(false) && bulk_press(ui.Mods { cmd: true, shift: true }) == .Some(true)
+}
+
+test "posters in groups: the window, the pinned heading and the line of a game agree" {
+    let g = sample_groups()
+    assert g.window(0.0, 150.0) == (0, 3) && g.window(200.0, 1000.0) == (3, 6)
+    assert g.line_of(0) == 1 && g.line_of(3) == 3 && g.line_of(6) == 4
+    assert g.pinned(0.0).is_none() && g.pinned(144.0).is_none()
+    assert g.pinned(60.0) == .Some((0, 0.0)) && g.pinned(120.0) == .Some((0, -20.0)) && g.pinned(300.0) == .Some((2, 0.0))
+}
+
+test "posters bar offers grouping last, says nothing of it in the details and fits it at any width" {
+    let c = Chrome { view: .Grid }
+    let all = toolbar_actions(c)
+    assert all[all.len() - 2] == .Group(.Menu) && all[all.len() - 1] == .Refresh(.Menu)
+    c.view = .Details
+    assert !toolbar_actions(c).contains(RendererMsg.Group(.Menu))
+    assert GroupsView {}.picks().len() == 9 && sample_groups().picks().len() == 11
 }
