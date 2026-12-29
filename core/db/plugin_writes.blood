@@ -136,6 +136,7 @@ priv struct GamePatch {
     store_ids: Vec<str> = [],
     /// Lists are the whole new value, not names to add.
     exact: bool = false,
+    additive_features: bool = false,
 }
 
 /// The first of `keys` that holds a text; anything else counts as absent.
@@ -345,6 +346,14 @@ priv fn read_patch(top: std.json.Cursor) -> GamePatch {
         ("platform", ["platforms", "platform"]), ("tag", ["tags", "tag"]), ("feature", ["features", "feature"]), ("series", ["series", "franchises"])]
     for (role, keys) in lists {
         let names = names_of(c, keys)
+        if role == "feature" {
+            let more = names_of(c, ["more_features"])
+            patch.additive_features = !more.is_empty() || (c.bool_or("additive_features", false) ?? false)
+            for name in move more {
+                if names.len() == MAX_NAMES { break }
+                names.push(move name)
+            }
+        }
         if !names.is_empty() { patch.terms.push(playcaddy.model.TermList { role: role.clone(), names }) }
     }
     patch.store_ids = store_ids_of(top)
@@ -377,7 +386,11 @@ priv fn apply_patch(mut db: Database, w: PluginWriter, game_id: i64, patch: Game
         }
     }
     let replace_terms = patch.exact || !w.refresh_batch.is_empty()
-    for list in patch.terms { apply_terms(mut db, w, game_id, list, replace_terms, mut access)? }
+    for list in patch.terms {
+        // The v1 kit folds PCGamingWiki's more_features into features without a marker.
+        let delta = list.role == "feature" && (patch.additive_features || w.plugin == "pcgamingwiki-metadata")
+        apply_terms(mut db, w, game_id, list, replace_terms && !delta, mut access)?
+    }
     if !patch.links.is_empty() { apply_links(mut db, w, game_id, patch, mut access)? }
     if from_store { apply_store_state(mut db, w, game, patch, mut access.owners)? }
     save_access(mut db, w, game_id, access, before)?
@@ -395,27 +408,34 @@ priv fn set_column(mut db: Database, game_id: i64, column: str, value: bsqlite.O
 priv fn apply_terms(mut db: Database, w: PluginWriter, game_id: i64, list: playcaddy.model.TermList, exact: bool, mut access: FieldAccess)
     needs { std.sys.Fs } fails { DbError } {
     let rows = db_query_params(mut db, """
-        SELECT t.name, gt.origin, gt.term_id FROM game_terms gt JOIN terms t ON t.id = gt.term_id WHERE gt.game_id = ? AND gt.role = ? ORDER BY gt.ordinal
+        SELECT t.name, gt.origin, gt.ordinal FROM game_terms gt JOIN terms t ON t.id = gt.term_id WHERE gt.game_id = ? AND gt.role = ?
         """, [val_i64(game_id), val_text(list.role)], "plugin terms")?
     let origins: Map<str, str> = Map.new()
+    let ordinal: i64 = -1
     for row in rows.rows {
         // A name he added in the editor.
         if col_str(row, 1) is "playcaddy" | "manual" { return }
-        origins.insert(col_str(row, 0).trim().ascii_lower_str(), col_str(row, 1))
+        origins.insert(col_str(row, 0).trim().lower(), col_str(row, 1))
+        if !exact { ordinal = std.num.max(ordinal, col_i64(row, 2)) }
     }
     if !may_write(access, w, list.role, rows.is_empty()) { return }
+    // A delta claims this batch, not permanent ownership of the existing list.
     if exact || rows.is_empty() { access.written(w, list.role) }
-    let ordinal = rows.len().to_i64()
+    else if !w.refresh_batch.is_empty() { access.claims.insert(list.role.clone(), w.plugin.clone()) }
     if exact {
-        ordinal = 0
         let _ = db_exec_params(mut db, "DELETE FROM game_terms WHERE game_id = ? AND role = ?", [val_i64(game_id), val_text(list.role)], "replace terms")?
     }
     for name in list.names {
-        let known = origins.lookup(name.ascii_lower_str())
-        if !exact && known.is_some() { continue }
+        let key = name.lower()
+        let known = origins.lookup(key)
+        if !exact {
+            if known.is_some() { continue }
+            origins.insert(key, w.plugin.clone())
+        }
+        if ordinal == std.i64.MAX { fail .InvalidArgument { detail: "term ordinal" } }
+        ordinal += 1
         let term_id = term_by_name(mut db, playcaddy.model.term_kind(list.role), name)?
         upsert_game_term(mut db, GameTermRecord { game_id, term_id, role: list.role.clone(), ordinal, origin: known ?? w.plugin })?
-        ordinal += 1
     }
 }
 
