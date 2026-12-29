@@ -53,7 +53,7 @@ priv fn answer_launch(mut app: AppRuntime, manifest: playcaddy.model.PluginManif
     if path.is_empty() { if id <= 0 { return .Refuse(.InvalidParams) } }
     else if (c.str_or("action_type", "") ?? "") != "url" || (try playcaddy.launch.validate_uri(path)).is_err() || path.clone().ascii_lower_str().starts_with("playcaddy:") { return .Refuse(.InvalidParams) }
     if id != 0 && (try game_index(app, "$id")).is_err() { return .Refuse(.NotFound) }
-    if app.active.is_some() { return .Refuse(.Busy) }
+    if app.active.is_some() || app.restoring { return .Refuse(.Busy) }
     let first = {
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
@@ -82,9 +82,16 @@ priv fn answer_launch(mut app: AppRuntime, manifest: playcaddy.model.PluginManif
 }
 
 priv fn begin_link(mut app: AppRuntime, id: i64, uri: str) needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
+    let plan = link_plan(id, "Abrir", uri)
+    let consent = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        launch_consent(mut app, mut db, id)?
+    }
+    GameHost.lifecycle(.BeforeLaunch(plan.clone(), consent))
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
-    begin_store_game(mut app, mut db, link_plan(id, "Abrir", uri))?
+    begin_store_game(mut app, mut db, plan)?
 }
 
 /// The last step of every write, inside its transaction: he has not cancelled the job nor turned the plugin off.
@@ -180,6 +187,12 @@ priv fn answer_job(app: AppRuntime, manifest: playcaddy.model.PluginManifest, w:
     }
     let kind = c.str_or("kind", "") ?? ""
     let key = c.str_or("idempotency_key", "") ?? ""
+    // A worker cannot mint a game event or replay interactive restore authority.
+    if w.plugin == "ludusavi" {
+        let payload = std.json.Cursor.new(json_field(c, "payload"))
+        if kind.starts_with("ludusavi.restore") || kind == "job.run" || field_of(payload, "action_id").is_some()
+            || field_of(payload, "event").is_some() || field_of(payload, "session_id").is_some() { return .Refuse(.InvalidParams) }
+    }
     if kind.trim().is_empty() || kind.len() > 128 || kind.trim().starts_with("note.") || kind is "action.invoke" | "library.sync" | "metadata.resolve" | "media.search" | "ui.resolve" || tells_of_game(kind) { return .Refuse(.InvalidParams) }
     // Check plugin permission before opening raw_connection (SP-13: never nest app.database() + raw_connection on Windows).
     if !plugin_allowed(app, manifest)? { return .Refuse(.Cancelled) }

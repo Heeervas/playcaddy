@@ -6,6 +6,7 @@ local epic = {
 }
 
 local ENDPOINT = 'https://library-service.live.use1a.on.epicgames.com/library/api/public/items?includeMetadata=true&platform=Windows'
+local PLAYTIME = 'https://library-service.live.use1a.on.epicgames.com/library/api/public/playtime/account/me/all'
 local CATALOG = 'https://catalog-public-service-prod06.ol.epicgames.com/catalog/api/shared/namespace/'
 local KEEP = { records = true, appName = true, title = true, metadata = true, responseMetadata = true, nextCursor = true,
     namespace = true, catalogItemId = true, sandboxType = true, buildVersion = true }
@@ -17,7 +18,10 @@ end
 
 function epic.address(id) return 'com.epicgames.launcher://apps/' .. id .. '?action=launch&silent=true' end
 
+-- The kit keeps installed rows instead of their online counterparts. Enrich the winning rows of this call.
+local installed
 function epic.read(file, found)
+    installed = found
     local item, name = caddy.decode(file.content), library.file_name(file.path)
     if not is_object(item) then return false end
     if name == 'launcherinstalled.dat' then
@@ -137,6 +141,20 @@ local function enrich(job, group, found)
     return complete
 end
 
+local function playtime(job, found)
+    if job.calls <= 0 or job.room <= 0 then return end
+    local stats = library.fetch(PLAYTIME, job.handle, { artifactId = true, totalTime = true }, job.room)
+    if not is_list(stats) then return end
+    for _, stat in ipairs(stats) do
+        local id = is_object(stat) and epic.id(stat.artifactId)
+        local game = id and (installed[id] or found[id])
+        local seconds = game and stat.totalTime
+        if type(seconds) == 'number' and seconds > 0 and seconds <= 3153600000 and seconds % 1 == 0 then
+            game.playtime_baseline_s = math.max(game.playtime_baseline_s or 0, seconds)
+        end
+    end
+end
+
 function epic.games(handle)
     local job = { handle = handle, room = 550000, calls = 100 }
     local groups, found = {}, {}
@@ -149,7 +167,18 @@ function epic.games(handle)
         if enriched == nil then break end
     end
     if not complete then return found, 'Puede faltar algún juego: Epic Games no dio la lista completa' end
+    playtime(job, found)
     return found
 end
 
-library_sync, action_invoke, ui_resolve = library.plugin(epic)
+local function with_inventory(run)
+    return function(raw)
+        installed = {}
+        local result = run(raw)
+        installed = nil
+        return result
+    end
+end
+
+local sync, act, view = library.plugin(epic)
+library_sync, action_invoke, ui_resolve = with_inventory(sync), with_inventory(act), view

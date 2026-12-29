@@ -29,3 +29,5 @@ int32_t pc_gui_tray_ready(void) { return 0; }
 int32_t pc_gui_minimized(uint64_t host) { (void)host; return 0; }
 int32_t pc_gui_restore_safe(void) { return 0; }
 void pc_gui_restore(uint64_t host, int32_t passive) { (void)host; (void)passive; }
+int32_t pc_gui_power(uint32_t action, uint32_t confirmed) { (void)action; (void)confirmed; return 0; }
+uint32_t pc_gui_pad_vendor(void) { return 0; }

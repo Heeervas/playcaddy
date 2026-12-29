@@ -264,7 +264,7 @@ do
         check(b.name == "a\\" and b.playtime_baseline_s == 3600, "nested members stay nested")
         check(c.name == '\195\169\240\159\152\128 / "q"' and c.playtime_baseline_s == 750 and c.last_activity_unix == nil,
             "escapes, fraction and null")
-        check(d.name == "Juego de Steam 4" and d.playtime_baseline_s == 0, "absent members use defaults")
+        check(d.name == "Juego de Steam 4" and d.playtime_baseline_s == nil, "missing playtime is unknown")
     end
 
     run_test("json_compact", function()
@@ -1171,6 +1171,26 @@ run_test("writes_need_a_confirmation", function()
         sync()
         res = M.json_decode(action_invoke('{"action":"steam.open_store","appid":"620"}'))
         check(res.ok == false, raw .. " must not count as a launch")
+    end
+end)
+
+run_test('recent_minutes_change_the_fingerprint_but_not_the_lifetime_total', function()
+    local recent, requests = 10, 0
+    local calls, kv = make_mock_broker({
+        ['http.request'] = function()
+            requests = requests + 1
+            return { status_code = 200, body = '{"response":{"games":[{"appid":42,"name":"Demo","playtime_forever":0,"playtime_2weeks":' .. recent .. '}]}}' }
+        end,
+    })
+    local function sync() return M.json_decode(library_sync('{"scan_local":false}')).proposed end
+    check(sync() == 1 and sync() == 0, 'unchanged recent minutes')
+    recent = 11
+    check(sync() == 1 and requests == 3, 'one owned-games call per sync')
+    check(kv.playtime_2weeks['42'] == 11, 'remember recent minutes outside the proposal')
+    for _, call in ipairs(calls) do
+        if call.method == 'games.propose' then
+            check(not call.params.playtime_baseline_s and not call.params.playtime_2weeks, 'no fabricated total or field')
+        end
     end
 end)
 

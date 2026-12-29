@@ -43,11 +43,11 @@ priv fn plugin_files(root: str) -> str { std.path.join(root, "plugin-files") }
 priv fn own_folder(root: str, plugin: str) -> str { std.path.join(plugin_files(root), plugin) }
 
 /// The words that mean the files of a store and not a folder of the plugin's.
-priv fn a_store(scope: str) -> bool { scope is "steam" | "epic" | "gog" | "ea" | "battlenet" | "ubisoft" }
+priv fn a_store(scope: str) -> bool { EXTRA_STORES.any({ id => id == scope }) || scope is "steam" | "epic" | "gog" | "ea" | "battlenet" | "ubisoft" }
 
 /// Whether its permissions let it use a folder of its own.
 pub fn has_own_folder(m: playcaddy.model.PluginManifest) -> bool {
-    m.capabilities.any { c => c.starts_with("fs.write:") || (c.starts_with("fs.read:") && !a_store(c["fs.read:".len()..])) }
+    m.capabilities.any { c => c.starts_with("fs.write:") || (c.starts_with("fs.read:") && !a_store(c["fs.read:".len()..].clone())) }
 }
 
 /// Opens it in Explorer, made if the plugin has not needed it yet, so that he can put or find files there.
@@ -79,6 +79,12 @@ priv fn show_folder(folder: str, passive: bool) needs { std.sys.Fs, GameHost } f
 priv fn store_file(store: str, folder: str, name: str) -> bool {
     let small = name.clone().ascii_lower_str()
     match store {
+        "amazon" => small is "fuel.json" | "installed.json" | "gameinstallinfo.json",
+        "itch" => small is "installed.json" | "receipt.json" || small.ends_with(".receipt.json"),
+        "riot" => small is "riotclientinstalls.json" | "product_settings.yaml"
+            || small.ends_with(".product_settings.yaml") || small.ends_with(".product_install_settings.yaml"),
+        "oculus" => !small.starts_with(".") && (small.ends_with(".json") || small.ends_with(".json.mini")),
+        "rockstar" => small is "titles.dat" | "launcher_config.json" | "launcher_config.dat" | "install.json" | "manifest.json",
         "epic" => if plain_path(folder).ends_with("\\manifests") { small.ends_with(".item") } else { small == "launcherinstalled.dat" },
         "gog" => small.starts_with("goggame-") && small.ends_with(".info"),
         "ea" => small == "installerdata.xml",
@@ -93,6 +99,10 @@ priv fn read_files(app: AppRuntime, manifest: playcaddy.model.PluginManifest, pa
     let op = c.str_or("op", "") ?? ""
     let path = c.str_or("path", "") ?? ""
     if path.len() > 1024 { return .Refuse(.InvalidParams) }
+    if EXTRA_STORES.any({ id => id == scope }) {
+        if manifest.id != "$scope-library" || !path.is_empty() || !op.is_empty() { return .Refuse(.InvalidParams) }
+        return store_files(scope)
+    }
     if scope is "epic" | "gog" | "ea" { return if op.is_empty() { store_files(scope) } else { .Refuse(.InvalidParams) } }
     if !(op is "read_file" | "list_dir") { return .Refuse(.InvalidParams) }
     if scope == "steam" { return steam_files(op, path) }
@@ -120,10 +130,41 @@ priv fn store_files(store: str) -> HostAnswer needs { std.sys.Fs, StorePlaces } 
     let size: u64 = 0
     let more = false
     let unreadable = 0u64
+    if store == "riot" {
+        let products: Vec<str> = []
+        for root in folders {
+            let metadata = std.path.join(root, "Metadata")
+            if !safe_game_directory(metadata) { continue }
+            for entry in std.sys.Fs.list(metadata) ?? [] {
+                if products.len() >= 256 {
+                    more = true
+                    break
+                }
+                if entry.kind == .Dir && plain_name(entry.name) { products.push(std.path.join(metadata, entry.name)) }
+            }
+        }
+        folders.append_move(move products)
+    }
     for base in folders {
         // EA keeps it in a folder of its own inside each game.
         let folder = if store == "ea" { std.path.join(base, "__Installer") } else { base.clone() }
         if !real_folder(folder) { continue }
+        if EXTRA_STORES.any({ id => id == store }) && !safe_game_directory(folder) { continue }
+        if store is "amazon" | "itch" {
+            match try local_catalog(store, folder) {
+                .Err(_) => unreadable += 1,
+                .Ok(.Some((text, partial))) => {
+                    size += text.len()
+                    if size > ALL_READ {
+                        more = true
+                        break
+                    }
+                    more = more || partial
+                    out.push("{\"path\":\"installed.json\",\"content\":${std.json.encode(text)}}")
+                },
+                .Ok(.None) => (),
+            }
+        }
         let .Ok(entries) = (try std.sys.Fs.list(folder)) else {
             unreadable += 1
             continue
@@ -317,4 +358,33 @@ priv fn put_own_file(root: str, plugin: str, name: str, bytes: Vec<u8>) -> str n
         .Ok(false) => fail .InvalidArgument { detail: "there are too many files" },
         .Err(_) => fail .TransactionFailed { detail: "the file could not be written" },
     }
+}
+
+/// These scopes expose a projection, never a path supplied by Lua, raw DB
+/// bytes, a connection, account fields or a query chosen by the plugin.
+priv fn local_catalog(scope: str, folder: str) -> Option<(str, bool)> needs { std.sys.Fs } fails { AppError } {
+    let (file, sql) = match scope {
+        "amazon" => ("GameInstallInfo.sqlite", "SELECT ProductId, ProductTitle, InstallDirectory FROM DbSet LIMIT 2001"),
+        "itch" => ("butler.db", "SELECT g.id, g.title, l.path || '/' || c.install_folder_name FROM caves c JOIN games g ON g.id=c.game_id JOIN install_locations l ON l.id=c.install_location_id LIMIT 2001"),
+        _ => fail AppError.InvalidAction,
+    }
+    let path = std.path.join(folder, file)
+    let .Ok(info) = (try std.sys.Fs.lstat(path)) else { return .None }
+    if info.kind != .File || info.len > PAGED_BYTES { fail AppError.Database }
+    let db = bsqlite.Database.open(path) catch { _ => fail AppError.Database }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql) catch { _ => fail AppError.Database }
+    let items: Vec<str> = []
+    let size = 2u64
+    for row in rows.rows {
+        let id = row.vals[0].as_str() ?? "${row.vals[0].as_i64() ?? 0}"
+        let title = row.vals[1].as_str() ?? ""
+        let dir = row.vals[2].as_str() ?? ""
+        if id == "0" || id.is_empty() || title.is_empty() || !on_a_drive(dir) { continue }
+        let item = "{\"id\":${std.json.encode(id)},\"title\":${std.json.encode(title)},\"path\":${std.json.encode(dir)}}"
+        size += item.len() + 1
+        if size > ONE_READ || items.len() >= OWN_FILES { break }
+        items.push(item)
+    }
+    .Some(("[${std.text.join(items, ",")}]", items.len() < rows.rows.len()))
 }

@@ -61,6 +61,7 @@ test('catalog chunks contain at most 25 ids and preserve app names', function()
     for i = 1, 26 do records[i] = { namespace = 'demo', catalogItemId = 'c' .. i, appName = 'App' .. i } end
     store_with({}, function(url)
         if url == ITEMS then return json_encode({ records = records }) end
+        if not url:find(BULK, 1, true) then return 'missing', 404 end
         local catalog, count = {}, 0
         for id in url:gmatch('id=(c%d+)') do
             count = count + 1
@@ -104,6 +105,26 @@ test('a repeated cursor or an oversized next page keeps the first results but no
         same(sync().ok, false)
         same({ calls, proposed().One.name }, { 2, 'Game' })
         same(kv.last, nil)
+    end
+end)
+
+test('one playtime request covers installed and online games by artifact, not catalog id', function()
+    for _, status in ipairs({ 200, 401, 404, 503 }) do
+        local calls = 0
+        store_with({ FILE }, function(url)
+            if url == ITEMS then return [[{"records":[{"appName":"Example"},{"appName":"A","title":"A"},{"appName":"B","title":"B"}]}]] end
+            if url == 'https://library-service.live.use1a.on.epicgames.com/library/api/public/playtime/account/me/all' then
+                calls = calls + 1
+                return [=[[{"artifactId":"A","totalTime":99},{"artifactId":"Example","totalTime":321},
+                    {"artifactId":"c1","totalTime":999},{"artifactId":"B","totalTime":0}]]=], status
+            end
+        end)
+        same(sync().ok, true)
+        local games, count = proposed()
+        same({ count, calls, games.Example.is_installed }, { 3, 1, true })
+        same(games.Example.playtime_baseline_s, status == 200 and 321 or nil)
+        same(games.A.playtime_baseline_s, status == 200 and 99 or nil)
+        same(games.B.playtime_baseline_s, nil)
     end
 end)
 

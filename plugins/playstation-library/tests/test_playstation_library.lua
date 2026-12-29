@@ -76,9 +76,9 @@ test('a list that is not whole is said as far as it got, and what came is kept',
     end
 end)
 
-test('one list that fails keeps what the other gave, and is a failure in plain words', function()
+test('trophies are optional, but saving games and reading played history are required', function()
     store_with({}, lists('{"titles":[{"titleId":"CUSA1","name":"One"}],"totalItemCount":1}', false))
-    fails(sync(), 'Tus juegos de PlayStation ya están, pero faltan las listas de trofeos')
+    same(sync().ok, true)
     assert(proposed().CUSA1)
     refused['games.propose'] = 'failed'
     fails(press('playstation.sync'), 'No se pudieron guardar tus juegos de PlayStation')
@@ -113,8 +113,8 @@ test('the button of a game writes only that game and its cover, and needs an acc
     assert(not view('game.context_actions'))
 end)
 
-test('durations: zero is not the same as missing or malformed', function()
-    for text, seconds in pairs({ PT0S = 0, PT123H = 442800, P1DT2H = 93600, P1D = 86400, P = false, PT = false, P1DT = false, pt1h = false,
+test('durations: omit zero, missing and malformed totals', function()
+    for text, seconds in pairs({ PT0S = false, PT123H = 442800, P1DT2H = 93600, P1D = 86400, P = false, PT = false, P1DT = false, pt1h = false,
         P1dT2H = false, ['P-1D'] = false, ['PT1.5S'] = false, PT1S2H = false, PT1Mfoo = false, PT9007199254740992S = false }) do
         store_with({}, lists('{"titles":[{"titleId":"CUSA1","name":"One","playDuration":"' .. text .. '"}],"totalItemCount":1}'))
         sync()
@@ -155,19 +155,71 @@ test('non-advancing offsets stop both lists even on a short page', function()
     fails(sync(), 'Se trajeron 1 de tus juegos de PlayStation, el resto sigue como estaba')
     assert(proposed().A)
     store_with({}, lists(page(0, ''), '{"trophyTitles":[{"npCommunicationId":"NP","trophyTitlePlatform":"PS3"}],"nextOffset":0}'))
-    fails(sync(), 'Se trajeron 1 de tus listas de trofeos de PlayStation, el resto sigue como estaba')
+    same(sync().ok, true)
     assert(proposed().NP)
 end)
 
-test('missing trophy links report partial sync without losing played games', function()
+test('missing trophy links do not fail played games', function()
     local web = lists(page(1, 'A'), '{"trophyTitles":[{"npCommunicationId":"NP","trophyTitlePlatform":"PS5"}]}')
     store_with({}, function(url)
         if url == LINKS .. 'A' then return 'refused', 429 end
         return web(url)
     end)
-    fails(sync(), 'No se pudieron relacionar todos tus juegos de PlayStation con sus trofeos')
+    same(sync().ok, true)
     same(proposed().A.name, 'A')
-    same(kv.last, nil)
+    same(kv.last.account, true)
+end)
+
+test('counts and Plus stay separate from ownership; PS5 progress joins by trophy id', function()
+    local root = 'https://m.np.playstation.com/api/trophy/v1/'
+    local path = 'npCommunicationIds/NP1/trophyGroups/all/trophies?npServiceName=trophy2'
+    for _, status in ipairs({ 200, 429 }) do
+        local replies = {
+            [PLAYED .. '0'] = [[{"titles":[{"titleId":"A","name":"Demo","playCount":7,"subscriptionService":"PS_PLUS",
+                "category":"ps5_native_game","npCommunicationId":"NP1"}]}]],
+            [TROPHIES .. '0'] = NO_TROPHIES,
+            [root .. path] = [[{"trophies":[{"trophyId":0,"trophyName":"First"},{"trophyId":1,"trophyName":"Second"}]}]],
+            [root .. 'users/me/' .. path] = [[{"trophies":[{"trophyId":1,"earned":true,"earnedDateTime":"2026-01-01T10:00:00Z",
+                "trophyEarnedRate":"4.2"},{"trophyId":0,"earned":false}]}]],
+        }
+        store_with({}, function(url) return replies[url], url == root .. 'users/me/' .. path and status or 200 end)
+        shelf[1].sources = { { plugin_id = 'playstation-library', store_game_id = 'A' } }
+        same(sync().ok, true)
+        same(proposed().A.more_features, { 'PS Plus' })
+        same(proposed().A.play_count, nil)
+        same(kv.play_count.A, 7)
+        run_queue()
+        if status == 200 then
+            local saved = written.achievements
+            same({ saved.game_id, saved.achievements[1].unlocked }, { 7, false })
+            same(saved.achievements[2], { key = 'NP1:1', name = 'Second', unlocked = true,
+                unlocked_at = '2026-01-01T10:00:00Z', rarity_percent = 4.2 })
+        else
+            same(written.achievements, nil)
+        end
+    end
+end)
+
+test('recent sets go first, one per job, with a hard cap and no trophy work for excluded copies', function()
+    local titles, calls = {}, {}
+    store_with({}, function(url)
+        if url == PLAYED .. '0' then return json_encode({ titles = titles }) end
+        if url == TROPHIES .. '0' then return NO_TROPHIES end
+        calls[#calls + 1] = url
+        return [[{"trophies":[{"trophyId":1,"earned":true}]}]]
+    end)
+    for i = 1, 18 do
+        titles[i] = { titleId = 'G' .. i, name = 'Demo', category = 'ps4_game', npCommunicationId = 'NP' .. i,
+            lastPlayedDateTime = ('2026-01-%02dT12:00:00Z'):format(i) }
+        if i ~= 17 then
+            shelf[#shelf + 1] = { id = i + 10, sources = { { plugin_id = 'playstation-library', store_game_id = 'G' .. i } } }
+        end
+    end
+    same(press('playstation.sync').ok, true)
+    local last, jobs = run_queue()
+    same({ last.ok, jobs, #calls }, { true, 15, 28 })
+    assert(calls[1]:find('/NP18/trophyGroups/all/trophies?npServiceName=trophy', 1, true))
+    same(written.achievements.game_id, 14)
 end)
 
 finish_tests()
