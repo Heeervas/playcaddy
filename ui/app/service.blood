@@ -12,6 +12,7 @@ priv enum Work {
     /// The one he picked, by its stored key; never the default in its place.
     LaunchAction { game_id: i64, origin: str, ordinal: i64 },
     StopActive(bool),
+    HostDesk(playcaddy.desktop.DesktopIntent),
     Link(playcaddy.model.DeepLinkAction),
     Mode(playcaddy.model.ThemeMode),
     Invoke { plugin: str, action: str, game: Option<i64> },
@@ -32,6 +33,7 @@ priv enum Update {
     Picker(playcaddy.app.PickerEvent),
     Finished(Box<playcaddy.app.AppRuntime>),
     Playing(Option<i64>),
+    HostDesk(HostAnswer),
     Navigate { mode: playcaddy.model.ThemeMode, id: Option<i64>, details: bool },
     Row(playcaddy.model.GameSummary),
     /// The whole library, when games were removed or changed places.
@@ -122,6 +124,10 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
                 .Failed(why) => why,
             }
             let _ = updates.send(.Said(note))
+        },
+        .HostDesk(intent) => {
+            let answer = host_desk_work(mut app, intent)
+            let _ = updates.send(.HostDesk(move answer))
         },
         .Mode(mode) => app.set_mode(mode)?,
         .Invoke { plugin, action, game } => app.invoke(plugin, action, game)?,
@@ -653,4 +659,99 @@ priv fn installable(app: playcaddy.app.AppRuntime) -> (Set<i64>, Set<i64>) needs
         if store == "Xbox Cloud" && playcaddy.app.play_link(store, product).is_some() { let _ = playable.insert(id) }
     }
     (able, playable)
+}
+
+priv fn backup_config_of(app: playcaddy.app.AppRuntime) -> playcaddy.app.BackupConfig needs { std.sys.Fs, std.sys.Clock } {
+    let entries = (try app.settings()).ok() ?? []
+    let saved = playcaddy.settings.AppSettings.from_settings_entries(entries) ?? playcaddy.settings.AppSettings.default()
+    playcaddy.app.BackupConfig {
+        dir: saved.backup_dir.trim().clone(),
+        schedule: match saved.backup_schedule {
+            .Off => .Off,
+            .Daily => .Daily,
+            .Weekly => .Weekly,
+            .OnClose => .OnClose,
+        },
+        keep_count: std.num.max(1, saved.backup_keep_count),
+        include_media_list: saved.backup_include_media_list,
+    }
+}
+
+priv fn host_desk_work(mut app: playcaddy.app.AppRuntime, intent: playcaddy.desktop.DesktopIntent) -> HostAnswer
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.Programs } {
+    match intent {
+        .StopGame(game_id) => {
+            if app.read_only { return .Stop { game_id, result: .Failed("Perfil en solo lectura.") } }
+            let result: StopResult = match try app.stop_active_game(false) {
+                .Ok(.Stopped) => .Stopped,
+                .Ok(.Closing) => .Closing,
+                .Ok(.NotRunning) => .NotRunning,
+                .Ok(.NotOwned) => .NotOwned,
+                .Ok(.Failed(why)) => .Failed(why),
+                .Err(e) => .Failed("$e"),
+            }
+            .Stop { game_id, result }
+        },
+        .AddSession { game_id, started_at, duration_s } => {
+            let problem = match try app.sessions(game_id, .Add(started_at.clone(), duration_s)) { .Ok(_) => "", .Err(e) => "$e" }
+            .Sessions { game_id, problem }
+        },
+        .EditSession { game_id, session_id, started_at, duration_s } => {
+            let problem = match try app.sessions(game_id, .Edit(session_id, started_at.clone(), duration_s)) { .Ok(_) => "", .Err(e) => "$e" }
+            .Sessions { game_id, problem }
+        },
+        .DeleteSession { game_id, session_id } => {
+            let problem = match try app.sessions(game_id, .Delete(session_id)) { .Ok(_) => "", .Err(e) => "$e" }
+            .Sessions { game_id, problem }
+        },
+        .AdjustPlaytime { game_id, delta_s } => {
+            if app.read_only { return .Sessions { game_id, problem: "Perfil en solo lectura." } }
+            let problem = match try {
+                let db = app.database()?
+                defer playcaddy.db.Database.close(move db)
+                let total = playcaddy.sessions.adjust_playtime(mut db, game_id, delta_s, "Ajuste manual") catch { _ => fail playcaddy.app.AppError.Session }
+                if app.games.find_index({ g => g.id == game_id }) is .Some(idx) {
+                    app.games[idx].effective_playtime_s = total
+                }
+                app.revision += 1
+            } { .Ok(_) => "", .Err(e) => "$e" }
+            .Sessions { game_id, problem }
+        },
+        .AllowReimport { plugin_id, store_game_id } => {
+            if app.read_only { return .Allowed { plugin_id: plugin_id.clone(), store_game_id: store_game_id.clone(), problem: "Perfil en solo lectura." } }
+            let problem = match try playcaddy.app.allow_reimport(app, plugin_id, store_game_id) { .Ok(_) => "", .Err(e) => "$e" }
+            .Allowed { plugin_id: plugin_id.clone(), store_game_id: store_game_id.clone(), problem }
+        },
+        .Backup(request) => {
+            let cfg = backup_config_of(app)
+            if request is .Create | .List && cfg.dir.is_empty() {
+                return .Backup(.Failed("Elige una carpeta de copias antes."))
+            }
+            let reply: BackupResult = match request {
+                .Create => if app.read_only { .Failed("Perfil en solo lectura.") } else {
+                    let out: Option<playcaddy.app.BackupReply> = try playcaddy.app.run_backup_command(app.root, .Create(cfg))
+                    if out is .Some(.Created(receipt)) { .Created(receipt.timestamp.clone()) }
+                    else { .Failed("No se pudo crear la copia.") }
+                },
+                .List => {
+                    let out: Option<playcaddy.app.BackupReply> = try playcaddy.app.run_backup_command(app.root, .List(cfg.dir))
+                    if out is .Some(.Copies(list)) { .Copies([BackupCopy { path: c.path.clone(), timestamp: c.timestamp.clone(), games: c.game_count, sessions: c.session_count } for c in list]) }
+                    else if out.is_some() { .Copies([]) }
+                    else { .Failed("No se pudieron leer las copias.") }
+                },
+                .Preview(path) => {
+                    let out: Option<playcaddy.app.BackupReply> = try playcaddy.app.run_backup_command(app.root, .Preview(path.clone()))
+                    if out is .Some(.Preview(p)) {
+                        .Preview {
+                            path: path.clone(), timestamp: p.timestamp.clone(), backup_games: p.backup_games, current_games: p.current_games,
+                            backup_sessions: p.backup_sessions, current_sessions: p.current_sessions, errors: p.errors.clone(),
+                        }
+                    } else { .Failed("No se pudo inspeccionar la copia.") }
+                },
+                .Restore(_) => .Failed("Cierra PlayCaddy y usa --restore para aplicar una copia sobre el perfil cerrado."),
+            }
+            .Backup(reply)
+        },
+        _ => .Backup(.Failed("Acción no soportada.")),
+    }
 }
