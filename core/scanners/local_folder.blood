@@ -1,0 +1,422 @@
+namespace playcaddy.scanners
+
+/// Configuration for scanning a watched PC game root folder (e.g. `D:/Games`).
+/// Each direct child folder is evaluated as one candidate game installation.
+@derive(Eq)
+pub struct WatchedFolderConfig {
+    pub root: str,
+    pub platform: str = "PC",
+    pub exclude: Vec<str> = [],
+    /// Maximum subfolder depth inspected inside each game folder (`4` covers `Game/Binaries/Win64`).
+    pub max_depth: u64 = 4,
+    /// Minimum score lead required between the #1 and #2 executables to auto-match cleanly.
+    pub ambiguity_margin: i64 = 15,
+}
+
+/// One surviving `.exe` candidate discovered inside a watched game folder.
+@derive(Eq)
+pub struct LocalExeCandidate {
+    pub path: str,
+    pub relative_path: str,
+    pub file_name: str,
+    pub score: i64,
+    pub size_bytes: u64,
+    pub depth: u64,
+    pub reason: str,
+}
+
+/// Read-only preview outcome for each entry discovered in a watched local folder.
+@derive(Eq)
+pub enum FolderScanEntry {
+    Matched(ScannedGameProposal),
+    Ambiguous { folder: str, candidates: Vec<LocalExeCandidate> },
+    Skipped { folder: str, reason: str },
+}
+
+priv const SKIPPED_SUBDIRS: [str; 16] = [
+    "_commonredist", "redist", "redistributables", "__installer", "directx", "vcredist",
+    "dotnet", "easyanticheat", "battleye", "crashpad", "crashreporter", "prerequisites",
+    "prereqs", "support", "$$recycle.bin", "system volume information",
+]
+
+priv const EXCLUDED_PREFIXES: [str; 22] = [
+    "unins", "uninstall", "setup", "isuninst", "msiexec",
+    "unitycrashhandler", "crashreporter", "crashpad", "ue4prereq", "ueprereq", "ue5prereq",
+    "vcredist", "dxsetup", "vc_redist", "dotnet", "directx",
+    "updater", "launcher_update", "config", "settings",
+    "easyanticheat", "battleye",
+]
+
+priv const EXCLUDED_CONTAINS: [str; 16] = [
+    "unitycrashhandler", "crashreporter", "crashpad", "crashhandler", "crashsender", "crashdump",
+    "ue4prereq", "ueprereq", "ue5prereq", "bugsplat", "bsndrpt",
+    "vcredist", "vc_redist", "dxsetup", "easyanticheat", "battleye",
+]
+
+priv const EXCLUDED_SUFFIXES: [str; 14] = [
+    "uninstall", "uninstaller", "_setup", "-setup", "setup_x64", "setup_x86", "setup64", "setup32",
+    "_updater", "-updater", "_config", "-config", "_settings", "-settings",
+]
+
+priv const EXCLUDED_EXACT: [str; 11] = [
+    "werfault", "breakpad", "oalinst", "physx", "xnafx", "openal", "vulkanrt",
+    "autoupdate", "autoupdater", "patcher", "configtool",
+]
+
+priv const STRIP_SUFFIXES: [str; 14] = [
+    "-win64-shipping", "-win32-shipping", "_win64_shipping", "_win32_shipping",
+    "-win64", "_win64", "-win32", "_win32", "-x64", "_x64", "-dx12", "_dx12", "-dx11", "_dx11",
+]
+
+priv const SHALLOW_BIN_DIRS: [str; 11] = [
+    "bin", "bin64", "binaries", "x64", "x64vk", "win64", "win32", "game", "release", "retail", "ship",
+]
+
+priv const GENERIC_LAUNCHERS: [str; 5] = [
+    "launcher", "start", "play", "bootstrap", "stub",
+]
+
+priv fn matches_exclude(rules: Vec<str>, relative: str, folded_name: str) -> bool {
+    let path = relative.lower()
+    for raw in rules {
+        let rule = raw.replace("\\", "/").lower()
+        if glob(rule, folded_name) || glob(rule, path) || (rule.starts_with("**/") && glob(rule[3..], path)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_excluded_subdir(folded_name: str) -> bool {
+    for name in SKIPPED_SUBDIRS {
+        if folded_name == name { return true }
+    }
+    false
+}
+
+/// Strictly excludes uninstallers, crash handlers, redistributables, updaters/config tools,
+/// and anti-cheat installers so they are never auto-selected as a game executable.
+priv fn is_excluded_exe(folded_name: str) -> bool {
+    if !folded_name.ends_with(".exe") || folded_name.len() <= 4 { return true }
+    let stem = folded_name[..folded_name.len() - 4]
+    for prefix in EXCLUDED_PREFIXES {
+        if stem.starts_with(prefix) { return true }
+    }
+    for sub in EXCLUDED_CONTAINS {
+        if stem.contains(sub) { return true }
+    }
+    for suffix in EXCLUDED_SUFFIXES {
+        if stem.ends_with(suffix) { return true }
+    }
+    for exact in EXCLUDED_EXACT {
+        if stem == exact { return true }
+    }
+    if stem.starts_with("eac_") || stem.starts_with("be_setup") || stem == "beservice" || stem.starts_with("punkbuster") || stem == "pbsvc" {
+        return true
+    }
+    false
+}
+
+priv fn strip_build_suffixes(stem: str) -> str {
+    let s = stem.clone()
+    let changed = true
+    while changed {
+        changed = false
+        for suffix in STRIP_SUFFIXES {
+            if s.len() > suffix.len() && s.ends_with(suffix) {
+                s = s[..s.len() - suffix.len()].clone()
+                changed = true
+            }
+        }
+        if s.len() > 3 && (s.ends_with("_vk") || s.ends_with("-vk")) {
+            s = s[..s.len() - 3].clone()
+            changed = true
+        }
+    }
+    s
+}
+
+priv fn ascii_slug(text: str) -> str {
+    let lower = text.lower()
+    let out = ""
+    for i in 0..lower.len() {
+        if std.text.is_ascii_alnum(lower.byte(i)) {
+            out.push(lower[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn ascii_tokens(text: str) -> Vec<str> {
+    let lower = text.lower()
+    let tokens: Vec<str> = []
+    let in_tok = false
+    let start: u64 = 0
+    for i in 0..lower.len() {
+        if std.text.is_ascii_alnum(lower.byte(i)) {
+            if !in_tok {
+                start = i
+                in_tok = true
+            }
+        } else if in_tok {
+            tokens.push(lower[start..i].clone())
+            in_tok = false
+        }
+    }
+    if in_tok {
+        tokens.push(lower[start..lower.len()].clone())
+    }
+    tokens
+}
+
+priv fn acronym_of(tokens: Vec<str>) -> str {
+    if tokens.len() < 2 { return "" }
+    let out = ""
+    for tok in tokens {
+        if !tok.is_empty() {
+            // Keep whole trailing number token ("Baldur's Gate 3" -> "bg3")
+            let all_digits = true
+            for i in 0..tok.len() {
+                if !std.text.is_ascii_digit(tok.byte(i)) { all_digits = false }
+            }
+            if all_digits {
+                out.push(tok)
+            } else {
+                out.push(tok[..1])
+            }
+        }
+    }
+    out
+}
+
+priv fn is_unreal_shipping(rel_lower: str, folded_name: str) -> bool {
+    let shipping_name = folded_name.ends_with("-win64-shipping.exe") || folded_name.ends_with("-win32-shipping.exe")
+        || folded_name.ends_with("_win64_shipping.exe") || folded_name.ends_with("_win32_shipping.exe")
+    let in_binaries = rel_lower.contains("binaries/win64/") || rel_lower.contains("binaries/win32/")
+    shipping_name && in_binaries
+}
+
+priv fn in_shallow_bin(rel_lower: str, depth: u64) -> bool {
+    if depth == 0 || depth > 2 { return false }
+    let parts = rel_lower.split("/")
+    for i in 0..parts.len() - 1 {
+        for dir in SHALLOW_BIN_DIRS {
+            if parts[i] == dir { return true }
+        }
+    }
+    false
+}
+
+priv fn score_candidate(folder_name: str, rel_path: str, file_name: str, depth: u64, size_bytes: u64) -> (i64, str) {
+    let folded = file_name.lower()
+    let raw_stem = folded[..folded.len() - 4].clone()
+    let stripped_stem = strip_build_suffixes(raw_stem)
+    let folder_slug = ascii_slug(folder_name)
+    let raw_slug = ascii_slug(raw_stem)
+    let stem_slug = ascii_slug(stripped_stem)
+    let folder_tokens = ascii_tokens(folder_name)
+    let stem_tokens = ascii_tokens(stripped_stem)
+    let rel_lower = rel_path.replace("\\", "/").lower()
+
+    let score: i64 = 0
+    let reasons: Vec<str> = []
+
+    // 1. Folder-name match signal
+    if !folder_slug.is_empty() && (raw_slug == folder_slug || stem_slug == folder_slug) {
+        score += 60
+        reasons.push("coincide con el nombre de la carpeta")
+    } else {
+        let acronym = acronym_of(folder_tokens)
+        if acronym.len() >= 2 && (raw_slug == acronym || stem_slug == acronym) {
+            score += 45
+            reasons.push("coincide con las iniciales de la carpeta")
+        } else if !folder_slug.is_empty() && !stem_slug.is_empty()
+            && ((stem_slug.len() >= 4 && folder_slug.contains(stem_slug))
+                || (folder_slug.len() >= 4 && stem_slug.contains(folder_slug))) {
+            score += 35
+            reasons.push("coincide parcialmente con la carpeta")
+        } else {
+            let shared: u64 = 0
+            for ft in folder_tokens {
+                if ft.len() >= 3 && stem_tokens.contains(ft) { shared += 1 }
+            }
+            if shared > 0 && shared * 2 >= folder_tokens.len() {
+                score += 25
+                reasons.push("comparte palabras clave con la carpeta")
+            } else if shared > 0 {
+                score += 15
+                reasons.push("comparte una palabra con la carpeta")
+            }
+        }
+    }
+
+    // 2. Location & shipping binary signal
+    if is_unreal_shipping(rel_lower, folded) {
+        score += 40
+        reasons.push("binario Shipping en Binaries/Win64")
+    } else if depth == 0 {
+        score += 20
+        reasons.push("ejecutable en la raíz")
+    } else if in_shallow_bin(rel_lower, depth) {
+        score += 10
+        reasons.push("en subcarpeta binaria")
+    } else if depth >= 3 {
+        score -= 10
+    }
+
+    for generic in GENERIC_LAUNCHERS {
+        if raw_slug == generic {
+            score -= 10
+            break
+        }
+    }
+
+    // 3. Bounded file-size tie-breaker
+    if size_bytes >= 50_000_000 {
+        score += 15
+        reasons.push("binario principal grande")
+    } else if size_bytes >= 5_000_000 {
+        score += 10
+    } else if size_bytes >= 500_000 {
+        score += 5
+    }
+
+    let reason = if reasons.is_empty() { "ejecutable candidato" } else { std.text.join(reasons, "; ") }
+    (score, reason)
+}
+
+priv fn compare_candidates(a: LocalExeCandidate, b: LocalExeCandidate) -> Ordering {
+    if a.score != b.score { return b.score.cmp(a.score) }
+    if a.size_bytes != b.size_bytes { return b.size_bytes.cmp(a.size_bytes) }
+    if a.depth != b.depth { return a.depth.cmp(b.depth) }
+    a.relative_path.lower().cmp(b.relative_path.lower())
+}
+
+priv fn scan_game_folder(
+    config: WatchedFolderConfig,
+    game_dir: str,
+    folder_name: str,
+    list: str -> Vec<std.sys.DirEntry> fails E,
+    stat: str -> std.sys.Stat fails E,
+) -> FolderScanEntry fails E {
+    let pending: Vec<(str, u64)> = [("", 0)]
+    let candidates: Vec<LocalExeCandidate> = []
+    let total_exes: u64 = 0
+
+    while (try pending.pop()).ok() is .Some(item) {
+        let cur_rel = item.0
+        let depth = item.1
+        let cur_dir = std.path.join(game_dir, cur_rel)
+        if stat(cur_dir)?.kind != .Dir { continue }
+        for entry in list(cur_dir)? {
+            let folded = entry.name.lower()
+            if folded is "." | ".." || folded.contains("/") || folded.contains("\\") || folded.contains(":") { continue }
+            let rel = if cur_rel.is_empty() { entry.name.clone() } else { std.path.join(cur_rel, entry.name) }
+            if matches_exclude(config.exclude, rel, folded) { continue }
+            if entry.kind == .Dir {
+                if depth < config.max_depth && !is_excluded_subdir(folded) {
+                    pending.push((rel, depth + 1))
+                }
+            } else if entry.kind == .File && folded.ends_with(".exe") {
+                let full_path = std.path.join(cur_dir, entry.name)
+                let info = stat(full_path)?
+                if info.kind != .File { continue }
+                total_exes += 1
+                if is_excluded_exe(folded) { continue }
+                let (score, reason) = score_candidate(folder_name, rel, entry.name, depth, info.len)
+                candidates.push(LocalExeCandidate {
+                    path: full_path,
+                    relative_path: rel,
+                    file_name: entry.name.clone(),
+                    score,
+                    size_bytes: info.len,
+                    depth,
+                    reason,
+                })
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        let reason = if total_exes == 0 {
+            "No se encontró ningún ejecutable (.exe) en la carpeta"
+        } else {
+            "Solo se encontraron ejecutables auxiliares excluidos (instaladores, redistribuibles o reportes de fallos)"
+        }
+        return .Skipped { folder: game_dir.clone(), reason: reason.clone() }
+    }
+
+    candidates.sort_by(compare_candidates)
+
+    if candidates.len() == 1 || candidates[0].score - candidates[1].score >= config.ambiguity_margin {
+        let winner = candidates[0]
+        return .Matched(ScannedGameProposal {
+            source_key: "local:${winner.path.lower()}",
+            name: folder_name.trim().clone(),
+            platform: config.platform.clone(),
+            emulator: "",
+            path: winner.path.clone(),
+            install_directory: game_dir.clone(),
+        })
+    }
+
+    .Ambiguous { folder: game_dir.clone(), candidates }
+}
+
+priv fn walk_local_folder(
+    config: WatchedFolderConfig,
+    list: str -> Vec<std.sys.DirEntry> fails E,
+    stat: str -> std.sys.Stat fails E,
+) -> Vec<FolderScanEntry> fails { E, ConfigError } {
+    if config.max_depth > 64 { fail .InvalidDepth }
+    let root = normalized_root(config.root)?
+    let entries = list(root)?
+    entries.sort_by { a, b =>
+        let al = a.name.lower()
+        let bl = b.name.lower()
+        if al == bl { a.name.cmp(b.name) } else { al.cmp(bl) }
+    }
+
+    let results: Vec<FolderScanEntry> = []
+    for entry in entries {
+        let folded = entry.name.lower()
+        if folded is "." | ".." || folded.contains("/") || folded.contains("\\") || folded.contains(":") { continue }
+        if matches_exclude(config.exclude, entry.name, folded) { continue }
+        if entry.kind == .Dir {
+            if is_excluded_subdir(folded) { continue }
+            let game_dir = std.path.join(root, entry.name)
+            if stat(game_dir)?.kind != .Dir { continue }
+            results.push(scan_game_folder(config, game_dir, entry.name, list, stat)?)
+        } else if entry.kind == .File && folded.ends_with(".exe") {
+            if is_excluded_exe(folded) { continue }
+            let full_path = std.path.join(root, entry.name)
+            if stat(full_path)?.kind != .File { continue }
+            let title = entry.name[..entry.name.len() - 4].trim().clone()
+            if title.is_empty() { continue }
+            results.push(.Matched(ScannedGameProposal {
+                source_key: "local:${full_path.lower()}",
+                name: title,
+                platform: config.platform.clone(),
+                emulator: "",
+                path: full_path,
+                install_directory: root.clone(),
+            }))
+        }
+    }
+    results
+}
+
+/// Scans a watched local PC games root folder read-only without following symlinks.
+/// Returns `.Matched` for clear main executables, `.Ambiguous` when top candidates tie
+/// for user review, and `.Skipped` with an explicit read-only reason when no valid exe exists.
+pub fn scan_local_folder(config: WatchedFolderConfig) -> Vec<FolderScanEntry>
+    needs { std.sys.Fs } fails { std.sys.IoError, ConfigError } {
+    walk_local_folder(
+        config,
+        { dir =>
+            if std.sys.Fs.lstat(dir)?.kind != .Dir { fail std.sys.io(.NotDir, dir) }
+            std.sys.Fs.list(dir)?
+        },
+        { path => std.sys.Fs.lstat(path)? },
+    )?
+}

@@ -1,0 +1,178 @@
+namespace playcaddy.scanners
+
+priv fn filled_bytes(n: u64) -> Vec<u8> {
+    Vec.filled<u8>(n, 1u8)
+}
+
+test "local_folder excludes uninstallers, crash handlers, redistributables, updaters and anticheat" {
+    let fs = std.r#test.MemFs.new()
+    fs.make_dir_all("games/Hollow Knight/EasyAntiCheat")?
+    fs.make_dir_all("games/Hollow Knight/_CommonRedist/vcredist")?
+    fs.make_dir_all("games/OnlyJunk")?
+    fs.make_dir_all("games/EmptyFolder")?
+
+    for junk in [
+        "unins000.exe", "uninstall.exe", "setup_x64.exe",
+        "UnityCrashHandler64.exe", "CrashReporter.exe", "crashpad_handler.exe",
+        "UE4PrereqSetup_x64.exe", "UEPrereqSetup.exe",
+        "vcredist_x64.exe", "vc_redist.x64.exe", "DXSETUP.exe", "dotnet-runtime.exe", "DirectX_Web.exe",
+        "updater.exe", "launcher_update.exe", "config.exe", "settings.exe",
+        "EasyAntiCheat_EOS_Setup.exe", "BattlEye_Install.exe",
+        "EasyAntiCheat/EasyAntiCheat_Setup.exe", "_CommonRedist/vcredist/vc_redist.x64.exe",
+    ] {
+        fs.write("games/Hollow Knight/$junk", filled_bytes(2048))?
+    }
+    fs.write("games/Hollow Knight/hollow_knight.exe", filled_bytes(16_384))?
+
+    fs.write("games/OnlyJunk/unins000.exe", filled_bytes(4096))?
+    fs.write("games/OnlyJunk/UnityCrashHandler64.exe", filled_bytes(4096))?
+    fs.write("games/OnlyJunk/vcredist_x64.exe", filled_bytes(4096))?
+
+    let config = WatchedFolderConfig { root: "games" }
+    let results = walk_local_folder(config, { d => fs.list(d)? }, { p => fs.stat(p)? })?
+    assert results.len() == 3
+
+    assert results[0] is .Skipped { folder, reason } && folder == "games/EmptyFolder" && reason.contains(".exe")
+    assert results[1] is .Matched(game)
+        && game.name == "Hollow Knight"
+        && game.path == "games/Hollow Knight/hollow_knight.exe"
+        && game.install_directory == "games/Hollow Knight"
+        && game.platform == "PC"
+        && game.emulator.is_empty()
+        && game.source_key == "local:games/hollow knight/hollow_knight.exe"
+    assert results[2] is .Skipped { folder, reason } && folder == "games/OnlyJunk" && reason.contains("excluidos")
+}
+
+test "local_folder prefers Unreal Binaries/Win64 Shipping binary over tiny root stub" {
+    let fs = std.r#test.MemFs.new()
+    fs.make_dir_all("games/StarRift/StarRift/Binaries/Win64")?
+    fs.make_dir_all("games/StarRift/Engine/Extras/Redist/en-us")?
+
+    fs.write("games/StarRift/StarRift.exe", filled_bytes(1024))?
+    fs.write("games/StarRift/StarRift/Binaries/Win64/StarRift-Win64-Shipping.exe", filled_bytes(64_000))?
+    fs.write("games/StarRift/Engine/Extras/Redist/en-us/UE4PrereqSetup_x64.exe", filled_bytes(4096))?
+
+    let config = WatchedFolderConfig { root: "games", max_depth: 4 }
+    let results = walk_local_folder(config, { d => fs.list(d)? }, { p => fs.stat(p)? })?
+    assert results.len() == 1
+    assert results[0] is .Matched(game)
+        && game.name == "StarRift"
+        && game.path == "games/StarRift/StarRift/Binaries/Win64/StarRift-Win64-Shipping.exe"
+}
+
+test "local_folder emits Ambiguous when multiple top executables tie for user review" {
+    let fs = std.r#test.MemFs.new()
+    fs.make_dir_all("games/Hades/x64")?
+    fs.make_dir_all("games/Hades/x64Vk")?
+    fs.write("games/Hades/x64/Hades.exe", filled_bytes(8192))?
+    fs.write("games/Hades/x64Vk/Hades.exe", filled_bytes(8192))?
+
+    fs.make_dir_all("games/ArcadePack")?
+    fs.write("games/ArcadePack/Alpha.exe", filled_bytes(8192))?
+    fs.write("games/ArcadePack/Beta.exe", filled_bytes(8192))?
+
+    let config = WatchedFolderConfig { root: "games" }
+    let results = walk_local_folder(config, { d => fs.list(d)? }, { p => fs.stat(p)? })?
+    assert results.len() == 2
+
+    assert results[0] is .Ambiguous { folder, candidates }
+        && folder == "games/ArcadePack"
+        && candidates.len() == 2
+        && candidates[0].file_name == "Alpha.exe"
+        && candidates[1].file_name == "Beta.exe"
+
+    assert results[1] is .Ambiguous { folder, candidates }
+        && folder == "games/Hades"
+        && candidates.len() == 2
+        && candidates[0].score == candidates[1].score
+}
+
+test "local_folder respects acronym match, custom excludes, depth bounds and never follows symlinks" {
+    let fs = std.r#test.MemFs.new()
+    fs.make_dir_all("games/Baldur's Gate 3/bin")?
+    fs.make_dir_all("games/DeepGame/a/b/c")?
+    fs.make_dir_all("games/RealTarget")?
+
+    fs.write("games/Baldur's Gate 3/bin/bg3_dx11.exe", filled_bytes(16_384))?
+    fs.write("games/Baldur's Gate 3/bin/helper_tool.exe", filled_bytes(1024))?
+    fs.write("games/DeepGame/a/b/c/DeepGame.exe", filled_bytes(8192))?
+    fs.write("games/RealTarget/RealTarget.exe", filled_bytes(8192))?
+    fs.symlink("games/LinkedGame", "RealTarget")?
+    fs.symlink("games/RealTarget/LinkedSub", "../DeepGame")?
+
+    let config = WatchedFolderConfig {
+        root: "games",
+        exclude: ["*helper*"],
+        max_depth: 1,
+    }
+    let results = walk_local_folder(config, { d => fs.list(d)? }, { p => fs.stat(p)? })?
+    // LinkedGame symlink is ignored; DeepGame exe is deeper than max_depth=1 -> Skipped
+    assert results.len() == 3
+    assert results[0] is .Matched(bg3) && bg3.name == "Baldur's Gate 3" && bg3.path == "games/Baldur's Gate 3/bin/bg3_dx11.exe"
+    assert results[1] is .Skipped { folder, .. } && folder == "games/DeepGame"
+    assert results[2] is .Matched(real) && real.name == "RealTarget" && real.path == "games/RealTarget/RealTarget.exe"
+}
+
+test "local_folder validates root path, max_depth and runs end-to-end through scan_local_folder" {
+    provide { std.sys.MemFs } {
+        let root = "/watched-games"
+        std.sys.Fs.make_dir_all("$root/Celeste")?
+        std.sys.Fs.write("$root/Celeste/Celeste.exe", filled_bytes(4096))?
+        std.sys.Fs.write("$root/Celeste/unins000.exe", filled_bytes(4096))?
+
+        let results = scan_local_folder(WatchedFolderConfig { root: root.clone() })?
+        assert results.len() == 1
+        assert results[0] is .Matched(game) && game.name == "Celeste" && game.path == "/watched-games/Celeste/Celeste.exe"
+
+        let bad_root = false
+        let _: Vec<FolderScanEntry> = scan_local_folder(WatchedFolderConfig { root: " " }) catch {
+            ConfigError.InvalidRoot => {
+                bad_root = true
+                []
+            },
+            ConfigError.BadToml | ConfigError.BadField | ConfigError.UnknownProfile | ConfigError.InvalidDepth | ConfigError.InvalidExtension => {
+                std.r#test.fail_msg("expected ConfigError.InvalidRoot")
+                []
+            },
+            std.sys.IoError { .. } => {
+                std.r#test.fail_msg("unexpected IoError for invalid root")
+                []
+            },
+        }
+        assert bad_root
+        let bad_depth = false
+        let _: Vec<FolderScanEntry> = scan_local_folder(WatchedFolderConfig { root: root.clone(), max_depth: 65 }) catch {
+            ConfigError.InvalidDepth => {
+                bad_depth = true
+                []
+            },
+            ConfigError.BadToml | ConfigError.BadField | ConfigError.UnknownProfile | ConfigError.InvalidRoot | ConfigError.InvalidExtension => {
+                std.r#test.fail_msg("expected ConfigError.InvalidDepth")
+                []
+            },
+            std.sys.IoError { .. } => {
+                std.r#test.fail_msg("unexpected IoError for invalid depth")
+                []
+            },
+        }
+        assert bad_depth
+    }
+}
+
+test "local_folder size tie-breaker separates large main binaries from tiny stubs and handles loose root exes" {
+    let (big_score, _) = score_candidate("MyFolder", "EngineMain.exe", "EngineMain.exe", 0, 60_000_000)
+    let (tiny_score, _) = score_candidate("MyFolder", "tiny_helper.exe", "tiny_helper.exe", 0, 32_768)
+    assert big_score - tiny_score >= 15
+
+    let (peer_a, _) = score_candidate("MyFolder", "Alpha.exe", "Alpha.exe", 0, 12_000_000)
+    let (peer_b, _) = score_candidate("MyFolder", "Beta.exe", "Beta.exe", 0, 18_000_000)
+    assert peer_a == peer_b
+
+    let fs = std.r#test.MemFs.new()
+    fs.make_dir_all("games")?
+    fs.write("games/PortableGame.exe", filled_bytes(4096))?
+    fs.write("games/setup.exe", filled_bytes(4096))?
+    let results = walk_local_folder(WatchedFolderConfig { root: "games" }, { d => fs.list(d)? }, { p => fs.stat(p)? })?
+    assert results.len() == 1
+    assert results[0] is .Matched(g) && g.name == "PortableGame" && g.path == "games/PortableGame.exe" && g.install_directory == "games"
+}
