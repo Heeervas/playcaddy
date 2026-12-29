@@ -162,6 +162,14 @@ priv struct DrawerState {
     diagnostics_pending: bool = false,
     diagnostics_sample: bool = false,
     performance: Performance = Performance {},
+    /// The tools have been looked at since Ajustes opened.
+    tools_asked: bool = false,
+    /// Flux Launcher is being told where this library is, and how that ended.
+    flux_busy: bool = false,
+    flux_told: Option<playcaddy.app.FluxSyncResult> = .None,
+    /// The library moves by itself to be measured, and why the last time says nothing.
+    scroll_test: Option<ScrollTest> = .None,
+    scroll_told: str = "",
     discord_state: playcaddy.model.DiscordPresenceState = playcaddy.model.DiscordPresenceState {},
     catalog_entries: Vec<playcaddy.model.CatalogEntry> = [],
     catalog_diff: Option<playcaddy.model.CapabilityDiff> = .None,
@@ -235,6 +243,8 @@ priv enum DrawerAsk {
     SyncResolveConflict { generation: u64, conflict_id: str, resolution: playcaddy.model.SyncConflictResolution },
     DiscordTest { generation: u64, app_id: str },
     OpenDiscordPortal,
+    /// Writes where this library is for the plugin of Flux Launcher.
+    FluxSync,
     DiagnosticsProbe { generation: u64, last: Option<playcaddy.model.DiscordProbeResult> = .None },
     DiscordUpdate { generation: u64, config: playcaddy.model.DiscordConfig, presence: Option<playcaddy.model.DiscordPresenceState> = .None },
     DiscordSetGameSuppress { generation: u64, game_id: i64, suppress: bool },
@@ -298,6 +308,7 @@ priv enum DrawerData {
     SyncConflictsListed { generation: u64, conflicts: Vec<playcaddy.model.SyncConflict>, error: Option<str> },
     SyncConflictResolved { generation: u64, conflict_id: str, error: Option<str> },
     DiscordTested { generation: u64, result: playcaddy.model.DiscordProbeResult },
+    FluxSynced(playcaddy.app.FluxSyncResult),
     Diagnostics { generation: u64, snapshot: playcaddy.model.DiagnosticsSnapshot },
     DiscordUpdated { generation: u64, state: playcaddy.model.DiscordPresenceState, error: Option<str> },
     DiscordGameSuppressUpdated { generation: u64, game_id: i64, suppressed: bool, error: Option<str> },
@@ -313,7 +324,7 @@ priv enum DrawerData {
 
 priv fn drawer_ask(mut live: Live, move ask: DrawerAsk) {
     match ask {
-        .OpenDiscordPortal | .DiscordTest { .. } | .DiagnosticsProbe { .. } if live.offscreen => return,
+        .OpenDiscordPortal | .DiscordTest { .. } | .DiagnosticsProbe { .. } | .FluxSync if live.offscreen => return,
         .DiscordTest { generation, .. } => {
             if generation <= live.drawer.discord_test_generation { return }
             live.drawer.discord_test_generation = generation
@@ -324,7 +335,6 @@ priv fn drawer_ask(mut live: Live, move ask: DrawerAsk) {
             if generation <= live.drawer.diagnostics_generation { return }
             live.drawer.diagnostics_generation = generation
             live.drawer.diagnostics_pending = true
-            live.drawer.performance.diagnostics_open = true
             live.pending.retain { w => !(w is .Drawer(.DiagnosticsProbe { .. })) }
         },
         .JournalDraftSave { generation, draft } => {
@@ -447,7 +457,8 @@ priv fn drawer_sync(mut live: Live) {
     live.state.chrome.drawer.refresh.menu = now == .Some(.RefreshMenu)
     if now != .Some(.Refresh) { detach_picker(mut live) }
     if tab == .Some(3) && live.state.chrome.drawer.picker.generation == 0 { refresh_scope_view(mut live) }
-    live.state.chrome.drawer.open = tab.is_some()
+    // The library is measured with nothing over it.
+    live.state.chrome.drawer.open = tab.is_some() && live.drawer.scroll_test.is_none()
     if tab is .Some(i) { live.state.chrome.drawer.tab = i }
     if now != was {
         if was == .Some(.Refresh) || was == .Some(.RefreshMenu) {
@@ -460,12 +471,11 @@ priv fn drawer_sync(mut live: Live) {
             if live.drawer.paste == .Some(.ImportList) { live.drawer.paste = .None }
         }
         if was == .Some(.Settings) {
-            live.drawer.performance.diagnostics_open = false
-            live.drawer.diagnostics_sample = false
+            diagnostics_show(mut live, false)
             live.drawer.diagnostics_pending = false
             live.drawer.diagnostics_generation += 1
-            live.drawer.performance.guide_down = .None
-            live.drawer.performance.guide_presses = 0
+            live.drawer.tools_asked = false
+            live.drawer.flux_told = .None
             forget_secrets(mut live)
             settings_view(mut live)
         }
@@ -492,6 +502,7 @@ priv fn drawer_sync(mut live: Live) {
     }
     live.state.chrome.drawer.waiting = draft_waiting(live)
     live.state.chrome.drawer.gone = live.drawer.gone.clone()
+    if tab == .Some(0) && live.drawer.ready && !live.offscreen && !live.drawer.tools_asked { tools_ask(mut live) }
     if tab == .Some(0) && !live.state.chrome.drawer.compare.open { settings_view(mut live) }
     if tab == .Some(2) { studio_view(mut live) }
     menu_view(mut live)
@@ -787,6 +798,9 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
             if generation != live.drawer.discord_test_generation { return }
             live.drawer.discord_testing = false
             live.drawer.discord_tested = .Some(result)
+            live.quiet.discord.by_test = true
+            // What is missing is typed in there.
+            if result is .NeedsAppId | .InvalidAppId && !live.quiet.open.contains("integrations") { live.quiet.open.push("integrations") }
         },
         .Diagnostics { generation, snapshot } => {
             if generation != live.drawer.diagnostics_generation { return }
@@ -794,8 +808,10 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
             live.drawer.diagnostics.tools = snapshot.tools.clone()
             live.drawer.diagnostics.sync = snapshot.sync.clone()
             live.drawer.diagnostics.discord = snapshot.discord
-            live.drawer.diagnostics_sample = true
+            // Ajustes also asks for the tools alone. Only an open diagnosis has anything to measure.
+            if live.drawer.performance.diagnostics_open { live.drawer.diagnostics_sample = true }
         },
+        .FluxSynced(result) => return flux_answered(mut live, result),
         .DiscordUpdated { generation, state, error } => discord_answered(mut live, generation, state, error),
         .DiscordGameSuppressUpdated { game_id, suppressed, error, .. } => discord_unshared(mut live, game_id, suppressed, error),
         .CatalogFetched { generation, progress, total, cancelled, entries, error } => catalog_fetched(mut live, generation, cancelled || error.is_some() || progress >= total, entries, error),

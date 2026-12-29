@@ -15,14 +15,121 @@ test "diagnostics reads local tools and backup status without touching remote Sy
         }
         let before = app.settings()?
         let snapshot = diagnostics_probe(app, .Some(.NotRunning))
-        assert snapshot.tools.len() == 6 && snapshot.sync is .Some(status) && status.health == .Disabled
+        assert snapshot.tools.len() == 7 && snapshot.sync is .Some(status) && status.health == .Disabled
         assert snapshot.tools[0].configured == .Yes && snapshot.tools[0].reachable == .No && snapshot.tools[0].installed == .Unknown
         assert snapshot.tools[1].configured == .Yes && snapshot.tools[1].installed == .Yes
         assert snapshot.tools[1].last_known.starts_with("failed ") && !snapshot.tools[1].last_known.contains("private")
         for i in 2u64..5 { assert snapshot.tools[i].installed == .Yes && snapshot.tools[i].reachable == .Unknown }
         assert snapshot.tools[5].configured == .No && snapshot.tools[5].reachable == .Unknown
+        // Without a place for his programs there is nothing to say about Flux Launcher.
+        assert snapshot.tools[6] == playcaddy.model.ToolHealthRow { tool: "Flux Launcher" }
         assert app.settings()? == before && !playcaddy.db.is_portable_setting_key("discord.app_id")
         assert binary_status("//shared/ludusavi.exe") == .Unknown
         assert binary_status("/tools/absent.exe") == .No
+    }
+}
+
+priv layer TestFluxLinks(exe: str, app_data: str): LinkHost {
+    fn own_exe() -> str { exe.clone() }
+    fn opener() -> Option<str> { .None }
+    fn register(_exe: str) fails { AppError } { fail AppError.Links }
+    fn unregister() fails { AppError } { fail AppError.Links }
+    fn desktop() -> str fails { AppError } { fail AppError.Links }
+    fn roaming_app_data() -> str { app_data.clone() }
+}
+
+priv const FLUX_HOME: str = "/roaming/FluxLauncher"
+priv const FLUX_OWN: str = "/roaming/FluxLauncher/Plugins/PlayCaddy"
+priv const FLUX_EXE: str = "/tools/PlayCaddy.exe"
+
+priv fn flux_row(app: AppRuntime) -> playcaddy.model.ToolHealthRow needs { std.sys.Fs, std.sys.Clock, LinkHost } { diagnostics_probe(app, .None).tools[6].clone() }
+
+/// Nothing of the sync is on the disk: neither the plugin's settings nor a newer list of games.
+priv fn flux_untouched() -> bool needs { std.sys.Fs } {
+    !(std.sys.Fs.exists("$FLUX_OWN/settings.json") ?? true) && (std.sys.Fs.read_text("/profile/flow.json") ?? "") == "old"
+}
+
+priv fn flux_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/profile")?
+    std.sys.Fs.make_dir_all("/roaming")?
+    let app = AppRuntime.open("/profile", Startup {}, "locales")?
+    std.sys.Fs.write("/profile/flow.json", std.bytes.of_str("old"))?
+    app
+}
+
+test "diagnostics: syncing Flux Launcher writes the list of games and then where it is, and the row says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestFluxLinks(FLUX_EXE, "/roaming") } {
+        let app = flux_profile()?
+        std.sys.Fs.make_dir_all(FLUX_HOME)?
+        assert flux_row(app).installed == .No && flux_row(app).configured == .No
+        // Asking how it is never creates anything.
+        assert !std.sys.Fs.exists("$FLUX_HOME/Plugins")?
+        assert sync_flux_plugin(mut app) == .NoPlugin
+        assert std.sys.Fs.read_text("/profile/flow.json")? != "old"
+        let saved = std.json.decode<FluxSettings>(std.sys.Fs.read_text("$FLUX_OWN/settings.json")?)?
+        assert saved.projection_path == "/profile/flow.json" && saved.playcaddy_exe == FLUX_EXE && saved.data_dir == "/profile"
+        assert flux_row(app).installed == .No && flux_row(app).configured == .Yes
+        for name in ["PlayCaddyFluxPlugin.exe", "plugin.json"] { std.sys.Fs.write("$FLUX_OWN/$name", [1])? }
+        assert flux_row(app).installed == .Yes && flux_row(app).configured == .Yes && sync_flux_plugin(mut app) == .Ready
+        // The PlayCaddy that was there before is not this one.
+        std.sys.Fs.write("$FLUX_OWN/settings.json", std.bytes.of_str(r#"{"projection_path":"/other/flow.json","playcaddy_exe":"/tools/PlayCaddy.exe","data_dir":"/other"}"#))?
+        assert flux_row(app).configured == .No
+        std.sys.Fs.write("$FLUX_OWN/settings.json", std.bytes.of_str("{"))?
+        assert flux_row(app).configured == .Error && flux_row(app).installed == .Yes
+        assert sync_flux_plugin(mut app) == .Ready && flux_row(app).configured == .Yes
+    }
+}
+
+test "diagnostics: without Flux Launcher a sync creates no folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestFluxLinks(FLUX_EXE, "/roaming") } {
+        let app = flux_profile()?
+        assert flux_row(app).installed == .No && flux_row(app).configured == .No
+        assert sync_flux_plugin(mut app) == .NoLauncher && !std.sys.Fs.exists(FLUX_HOME)? && flux_untouched()
+    }
+}
+
+test "diagnostics: Flux Launcher folders and settings that are links are refused and never followed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestFluxLinks(FLUX_EXE, "/roaming") } {
+        let app = flux_profile()?
+        std.sys.Fs.make_dir_all("/elsewhere/Plugins/PlayCaddy")?
+        std.sys.Fs.symlink("/elsewhere", FLUX_HOME)?
+        assert flux_row(app).installed == .Error && flux_row(app).configured == .Error
+        assert sync_flux_plugin(mut app) == .Unsafe && flux_untouched()
+        std.sys.Fs.remove(FLUX_HOME)?
+        std.sys.Fs.make_dir_all(FLUX_HOME)?
+        std.sys.Fs.symlink("/elsewhere/Plugins", "$FLUX_HOME/Plugins")?
+        assert flux_row(app).installed == .Error && sync_flux_plugin(mut app) == .Unsafe && flux_untouched()
+        assert std.sys.Fs.list("/elsewhere/Plugins/PlayCaddy")?.is_empty()
+        std.sys.Fs.remove("$FLUX_HOME/Plugins")?
+        std.sys.Fs.make_dir_all(FLUX_OWN)?
+        std.sys.Fs.write("/elsewhere/mine.json", std.bytes.of_str("mine"))?
+        std.sys.Fs.symlink("/elsewhere/mine.json", "$FLUX_OWN/settings.json")?
+        assert flux_row(app).configured == .Error && sync_flux_plugin(mut app) == .Unsafe
+        assert std.sys.Fs.read_text("/elsewhere/mine.json")? == "mine" && std.sys.Fs.read_text("/profile/flow.json")? == "old"
+        std.sys.Fs.symlink("/elsewhere/mine.json", "$FLUX_OWN/plugin.json")?
+        assert flux_row(app).installed == .Error
+    }
+}
+
+test "diagnostics: Flux Launcher is not told about a PlayCaddy whose place is unknown" {
+    for exe in ["", "PlayCaddy.exe", "tools/PlayCaddy.exe", "//share/PlayCaddy.exe"] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestFluxLinks(exe, "/roaming") } {
+            let app = flux_profile()?
+            std.sys.Fs.make_dir_all(FLUX_HOME)?
+            assert sync_flux_plugin(mut app) == .NoPlace && flux_untouched() && !std.sys.Fs.exists("$FLUX_HOME/Plugins")?
+        }
+    }
+}
+
+test "diagnostics: Flux Launcher keeps its settings when the list of games cannot be written, and in a session that only reads" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestFluxLinks(FLUX_EXE, "/roaming") } {
+        let app = flux_profile()?
+        std.sys.Fs.make_dir_all(FLUX_HOME)?
+        app.read_only = true
+        assert sync_flux_plugin(mut app) == .ReadOnly && flux_untouched() && !std.sys.Fs.exists("$FLUX_HOME/Plugins")?
+        app.read_only = false
+        std.sys.Fs.remove("/profile/flow.json")?
+        std.sys.Fs.make_dir_all("/profile/flow.json/busy")?
+        assert sync_flux_plugin(mut app) == .NoIndex && !std.sys.Fs.exists("$FLUX_OWN/settings.json")?
     }
 }
