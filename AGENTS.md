@@ -3,7 +3,7 @@
 Profile: product
 
 ## Product Intent & Architecture Authority
-- **Product:** Standalone, local-first, ultra-lightweight Windows game launcher replacing Playnite (Desktop `CustomNovaX`-inspired + Fullscreen `Aniki ReMake`-inspired) over ONE native GPU renderer, ONE SQLite/bsqlite DB, ONE declarative Theme Engine, and 46 independent `/plugins/<slug>/` mini-packages.
+- **Product:** Standalone, local-first, ultra-lightweight Windows game launcher replacing Playnite (Desktop `CustomNovaX`-inspired + Fullscreen `Aniki ReMake`-inspired) over ONE native GPU renderer, ONE SQLite/bsqlite DB, ONE declarative Theme Engine, and 51 independent `/plugins/<slug>/` mini-packages.
 - **Primary language/compiler:** Blood `v0.0.25` (`x86_64-pc-windows-msvc`), gated by Spike 0; **fallback:** Rust keeping the exact same contracts, SQLite schema, importer, Lua plugins, themes, Windows C shims, and Flow Launcher plugin.
 - **Canonical design brief:** [docs/change-brief.md](docs/change-brief.md).
 - **Blood skill (pinned repo reference):** [.agents/skills/blood/SKILL.md](.agents/skills/blood/SKILL.md) (plus `references/{language,errors,packages,traps}.md`). Read before writing or building any `.blood` code.
@@ -20,7 +20,7 @@ Read order on entry:
 ## Non-Negotiable Engineering Invariants
 0. **Speed & 144 Hz fluidity is Feature #1 — never trade it away:** Homepage, tab switches, filtering, and game scrolling must feel instantaneous (`p99 ≤ 6.9 ms` at 2560×1440 @ 144 Hz). Keep static screens 100% paint-only on hover (`fast_hover` — zero `v.hover_within`, zero `pressed_opacity`/`hover_opacity`, zero unconditional `Scene.invalidate()`/`mark_dirty()`), never run synchronous SQLite/disk I/O on the UI frame loop, and treat any perceived lag or hover/scroll rebuild regression as a P0 blocker.
 1. **Zero focus theft & zero modal plugin dialogs:** Plugins have NO window/modal dialog API. All background work reports to the passive Activity Drawer. Worker/child processes run under Windows Job Objects + headless/hidden desktop containment.
-2. **One plugin protocol, zero in-process third-party code:** All 46 plugins communicate via JSON-RPC 2.0 over stdio (`lua` sandboxed out-of-process via `playcaddy.exe --plugin-host`, or explicitly trusted external workers). First-party plugins use the exact same public API — zero private hooks.
+2. **One plugin protocol, zero in-process third-party code:** All 51 plugins communicate via JSON-RPC 2.0 over stdio (`lua` sandboxed out-of-process via `playcaddy.exe --plugin-host`, or explicitly trusted external workers). First-party plugins use the exact same public API — zero private hooks.
 3. **Zero permanent Chromium & zero unaudited TLS:** Use WinHTTP/Schannel + Windows DPAPI for HTTPS/credentials. Auth prefers system default browser + `playcaddy://auth/<provider>` deep links; on-demand WebView2 is destroyed immediately after token capture (`0` idle processes).
 4. **Never mutate Playnite's files:** Migration is one-way read-only from a snapshot. NTFS hardlinks are permitted ONLY for immutable media (`library\files`, `ExtraMetadata`), and any subsequent media replacement MUST write a new file + atomic rename. `ExtensionsData` is always deep-copied.
 5. **Responsive & DPI-aware from minute 1:** Logical viewport breakpoints (`<900`, `900–1439`, `1440–2099`, `≥2100`), fluid units, and 2560×1440 @ 144 Hz (`p99 ≤ 6.9 ms`).

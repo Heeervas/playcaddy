@@ -29,11 +29,20 @@ priv const MANUAL: str = "00000000-0000-0000-0000-000000000000"
 
 /// The library plugin for a stored source, whichever of its two names it was filed under.
 pub fn library_plugin(source: str) -> str {
+    if source is "amazon-library" | "oculus-library" | "riot-library" | "rockstar-library" | "itch-library" {
+        return source[..source.len() - "-library".len()].clone()
+    }
     for (plugin, imported) in PLAYNITE_LIBRARIES { if source == imported { return plugin.clone() } }
     source.clone()
 }
 
-priv fn imported_library(plugin: str) -> str {
+priv fn package_alias(source: str) -> str {
+    let store = library_plugin(source)
+    if store is "amazon" | "oculus" | "riot" | "rockstar" | "itch" { "$store-library" } else { store.clone() }
+}
+
+priv fn imported_library(source: str) -> str {
+    let plugin = library_plugin(source)
     for (known, imported) in PLAYNITE_LIBRARIES { if plugin == known { return imported.clone() } }
     plugin.clone()
 }
@@ -407,7 +416,8 @@ priv fn given_number(value: Option<i64>) -> Option<bsqlite.OwnedVal> { if value 
 
 /// `column` is always one of this file's own names, never text from a plugin.
 priv fn set_column(mut db: Database, game_id: i64, column: str, value: bsqlite.OwnedVal) needs { std.sys.Fs } fails { DbError } {
-    let _ = db_exec_params(mut db, "UPDATE games SET $column = ? WHERE id = ?", [value.clone(), val_i64(game_id)], "plugin field")?
+    let invalidate = if column == "install_directory" { ", volume_guid = CASE WHEN install_directory IS ?1 THEN volume_guid ELSE NULL END" } else { "" }
+    let _ = db_exec_params(mut db, "UPDATE games SET $column = ?$invalidate WHERE id = ?", [value.clone(), val_i64(game_id)], "plugin field")?
 }
 
 priv fn apply_terms(mut db: Database, w: PluginWriter, game_id: i64, list: playcaddy.model.TermList, exact: bool, mut access: FieldAccess)
@@ -506,8 +516,8 @@ priv fn known_copy(mut db: Database, plugin: str, patch: GamePatch) -> Option<i6
 }
 
 priv fn game_with_id(mut db: Database, plugin: str, id: str) -> Option<i64> needs { std.sys.Fs } fails { DbError } {
-    let rows = db_query_params(mut db, "SELECT game_id FROM game_sources WHERE store_game_id = ? COLLATE NOCASE AND plugin_id IN (?, ?) ORDER BY game_id LIMIT 1",
-        [val_text(id), val_text(plugin), val_text(imported_library(plugin))], "known copy")?
+    let rows = db_query_params(mut db, "SELECT game_id FROM game_sources WHERE store_game_id = ? COLLATE NOCASE AND plugin_id COLLATE NOCASE IN (?, ?, ?) ORDER BY game_id LIMIT 1",
+        [val_text(id), val_text(package_alias(plugin)), val_text(library_plugin(plugin)), val_text(imported_library(plugin))], "known copy")?
     if rows.get(0) is .Some(row) { .Some(col_i64(row, 0)) } else { .None }
 }
 
@@ -516,7 +526,7 @@ priv fn game_with_id(mut db: Database, plugin: str, id: str) -> Option<i64> need
 priv fn file_ids(mut db: Database, w: PluginWriter, game_id: i64, ids: Vec<str>) needs { std.sys.Fs } fails { DbError } {
     for id in ids {
         if game_with_id(mut db, w.plugin, id)?.is_some() || was_removed(mut db, w.plugin, [id.clone()])? { continue }
-        upsert_game_source(mut db, GameSource { game_id, plugin_id: w.plugin.clone(), store_game_id: id.clone(), origin: w.plugin.clone() })?
+        upsert_game_source(mut db, GameSource { game_id, plugin_id: library_plugin(w.plugin), store_game_id: id.clone(), origin: w.plugin.clone() })?
     }
 }
 
@@ -557,8 +567,8 @@ priv fn same_title(mut db: Database, plugin: str, patch: GamePatch) -> TitleMatc
     let forms = [id_form(plugin, id) for id in patch.store_ids if !id_form(plugin, id).is_empty()]
     let wanted = title_key(patch.name)
     if wanted.is_empty() || forms.is_empty() { return .Nobody }
-    let rows = db_query_params(mut db, "SELECT s.game_id, g.name, s.store_game_id FROM game_sources s JOIN games g ON g.id = s.game_id WHERE s.plugin_id IN (?, ?) ORDER BY s.game_id",
-        [val_text(imported_library(plugin)), val_text(plugin)], "stored copies")?
+    let rows = db_query_params(mut db, "SELECT s.game_id, g.name, s.store_game_id FROM game_sources s JOIN games g ON g.id = s.game_id WHERE s.plugin_id COLLATE NOCASE IN (?, ?, ?) ORDER BY s.game_id",
+        [val_text(imported_library(plugin)), val_text(package_alias(plugin)), val_text(library_plugin(plugin))], "stored copies")?
     let titled: Vec<i64> = []
     let others: Vec<i64> = []
     for row in rows.rows {
@@ -623,8 +633,8 @@ pub fn is_excluded(mut db: Database, plugin_id: str, store_game_id: str) -> bool
     if clean_plugin.is_empty() || clean_id.is_empty() { return false }
     let plugin = library_plugin(clean_plugin.ascii_lower_str())
     let id = clean_id.ascii_lower_str()
-    let rows = db_query_params(mut db, "SELECT 1 FROM import_exclusions WHERE plugin_id = ? AND store_game_id = ?",
-        [val_text(plugin), val_text(id)], "check exclusion")?
+    let rows = db_query_params(mut db, "SELECT 1 FROM import_exclusions WHERE plugin_id IN (?, ?, ?) AND store_game_id = ?",
+        [val_text(plugin), val_text(package_alias(plugin)), val_text(imported_library(plugin)), val_text(id)], "check exclusion")?
     !rows.rows.is_empty() || get_setting(mut db, removed_key(plugin, id))?.is_some()
 }
 
@@ -651,8 +661,8 @@ pub fn remove_exclusion(mut db: Database, plugin_id: str, store_game_id: str) ne
                 delete_setting(mut tx, key)?
             }
         }
-        let _ = db_exec_params(mut tx, "DELETE FROM import_exclusions WHERE plugin_id = ? AND store_game_id = ?",
-            [val_text(plugin), val_text(id)], "remove exclusion")?
+        let _ = db_exec_params(mut tx, "DELETE FROM import_exclusions WHERE plugin_id IN (?, ?, ?) AND store_game_id = ?",
+            [val_text(plugin), val_text(package_alias(plugin)), val_text(imported_library(plugin)), val_text(id)], "remove exclusion")?
     })?
 }
 

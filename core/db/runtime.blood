@@ -123,7 +123,7 @@ pub fn upsert_session(
         let lp: Vec<bsqlite.OwnedVal> = [val_text(session.external_key)]
         let existing_rows = db_query_params(
             mut tx,
-            "SELECT id, origin FROM sessions WHERE external_key = ?",
+            "SELECT id, origin FROM sessions WHERE external_key = ? AND deleted_at IS NULL",
             lp.view_of(),
             "lookup existing session by external_key",
         )?
@@ -142,14 +142,14 @@ pub fn upsert_session(
         // Never overwrite an existing row's origin on conflict (preserves historical vs native separation).
         let _ = db_exec_params(
             mut tx,
-            "INSERT INTO sessions(game_id, external_key, started_at, duration_s, origin) VALUES (?, ?, ?, ?, ?) ON CONFLICT(external_key) DO UPDATE SET game_id = excluded.game_id, started_at = excluded.started_at, duration_s = excluded.duration_s",
+            "INSERT INTO sessions(game_id, external_key, started_at, duration_s, origin) VALUES (?, ?, ?, ?, ?) ON CONFLICT(external_key) DO UPDATE SET game_id = excluded.game_id, started_at = excluded.started_at, duration_s = excluded.duration_s WHERE sessions.deleted_at IS NULL",
             params.view_of(),
             "upsert_session",
         )?
-        let r = db_query_params(mut tx, "SELECT id FROM sessions WHERE external_key = ?", lp.view_of(), "lookup session")?
+        let r = db_query_params(mut tx, "SELECT id FROM sessions WHERE external_key = ? AND deleted_at IS NULL", lp.view_of(), "lookup session")?
         let id = match r.get(0u64) {
             .Some(row) => col_i64(row, 0u64),
-            .None => db_last_insert_rowid(tx),
+            .None => fail DbError.InvalidArgument { detail: "session was deleted" },
         }
         playcaddy.model.SessionRecord {
             id: id,
@@ -173,7 +173,7 @@ pub fn list_game_sessions(
     let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id), val_i64(limit.to_i64())]
     let rows = db_query_params(
         mut db,
-        "SELECT id, game_id, external_key, started_at, duration_s, origin FROM sessions WHERE game_id = ? ORDER BY started_at DESC, id DESC LIMIT ?",
+        "SELECT id, game_id, external_key, started_at, duration_s, origin FROM sessions WHERE game_id = ? AND deleted_at IS NULL ORDER BY started_at DESC, id DESC LIMIT ?",
         params.view_of(),
         "list_game_sessions",
     )?
@@ -201,7 +201,7 @@ pub fn list_recent_sessions(
     let params: Vec<bsqlite.OwnedVal> = [val_i64(limit.to_i64())]
     let rows = db_query_params(
         mut db,
-        "SELECT s.id, s.game_id, s.external_key, s.started_at, s.duration_s, s.origin, g.name FROM sessions s JOIN games g ON g.id = s.game_id ORDER BY s.started_at DESC, s.id DESC LIMIT ?",
+        "SELECT s.id, s.game_id, s.external_key, s.started_at, s.duration_s, s.origin, g.name FROM sessions s JOIN games g ON g.id = s.game_id WHERE s.deleted_at IS NULL ORDER BY s.started_at DESC, s.id DESC LIMIT ?",
         params.view_of(),
         "list_recent_sessions",
     )?
@@ -236,10 +236,16 @@ pub fn sum_native_playtime_s(mut db: Database, game_id: i64) -> i64 needs { std.
     let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
     let rows = db_query_params(
         mut db,
-        "SELECT COALESCE(SUM(duration_s), 0) FROM sessions WHERE game_id = ? AND origin = 'playcaddy'",
+        "SELECT COALESCE(SUM(duration_s), 0) FROM sessions WHERE game_id = ? AND deleted_at IS NULL AND origin = 'playcaddy'",
         params.view_of(),
         "sum_native_playtime_s",
-    )?
+    ) catch { e => {
+        // Pre-migration v1 snapshots remain readable after rollback. Only
+        // that schema predates tombstones; never retry a v2 read unfiltered.
+        if !(e is .NotFound(_)) || db.schema_version()? != 1 { fail e }
+        db_query_params(mut db, "SELECT COALESCE(SUM(duration_s), 0) FROM sessions WHERE game_id = ? AND origin = 'playcaddy'",
+            params.view_of(), "v1 snapshot playtime")?
+    } }
     match rows.get(0u64) {
         .Some(r) => col_i64(r, 0u64),
         .None => 0i64,
@@ -252,7 +258,7 @@ pub fn sum_imported_sessions_playtime_s(mut db: Database, game_id: i64) -> i64 n
     let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
     let rows = db_query_params(
         mut db,
-        "SELECT COALESCE(SUM(duration_s), 0) FROM sessions WHERE game_id = ? AND origin != 'playcaddy'",
+        "SELECT COALESCE(SUM(duration_s), 0) FROM sessions WHERE game_id = ? AND deleted_at IS NULL AND origin != 'playcaddy'",
         params.view_of(),
         "sum_imported_sessions_playtime_s",
     )?
@@ -265,9 +271,9 @@ pub fn sum_imported_sessions_playtime_s(mut db: Database, game_id: i64) -> i64 n
 pub fn count_game_sessions(mut db: Database, game_id: i64, native_only: bool) -> i64 needs { std.sys.Fs } fails { DbError } {
     let params: Vec<bsqlite.OwnedVal> = [val_i64(game_id)]
     let sql = if native_only {
-        "SELECT COUNT(*) FROM sessions WHERE game_id = ? AND origin = 'playcaddy'"
+        "SELECT COUNT(*) FROM sessions WHERE game_id = ? AND deleted_at IS NULL AND origin = 'playcaddy'"
     } else {
-        "SELECT COUNT(*) FROM sessions WHERE game_id = ? AND origin != 'playcaddy'"
+        "SELECT COUNT(*) FROM sessions WHERE game_id = ? AND deleted_at IS NULL AND origin != 'playcaddy'"
     }
     let rows = db_query_params(mut db, sql, params.view_of(), "count_game_sessions")?
     match rows.get(0u64) {

@@ -13,6 +13,7 @@ pub enum StopOutcome {
 /// The session timer belongs to the controller; only the process owner can
 /// report exit. No shell, pipe buffers or foreground activation requests.
 pub service GameHost {
+    fn lifecycle(_event: LaunchEvent) {}
     fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError };
     // A host without detached dispatch must never fall back to the tracked slot.
     fn start_helper(_plan: playcaddy.launch.LaunchPlan) fails { AppError } { fail AppError.Launch }
@@ -198,4 +199,47 @@ priv fn poll(mut child: Option<std.sys.IoChild>) -> bool needs { std.sys.Process
     reap(move old)?
     if result.is_err() { fail AppError.Launch }
     false
+}
+
+/// The host is notified once at each transition, not on polling ticks. Script
+/// text is never an instruction. Lifecycle hooks run with the launch DB closed
+/// so they can open the same profile without nesting Windows handles (SP-13).
+pub enum LaunchEvent {
+    BeforeLaunch(playcaddy.launch.LaunchPlan, playcaddy.model.ScriptConsent),
+    Started(i64),
+    SessionEnded { game_id: i64, session_id: str, duration_s: i64 },
+}
+
+priv fn launch_consent(mut app: AppRuntime, mut db: playcaddy.db.Database, id: i64)
+    -> playcaddy.model.ScriptConsent needs { std.sys.Fs } fails { AppError } {
+    if app.restoring { fail AppError.Busy }
+    app.restore = RestoreGate {}
+    playcaddy.db.script_consent(mut db, id) catch { _ => fail AppError.Database }
+}
+
+priv fn on_started(mut app: AppRuntime, game_id: i64) needs { std.sys.Fs, std.sys.Clock, GameHost } {
+    GameHost.lifecycle(.Started(game_id))
+    tell_of_game(mut app, "game.started", game_id, .None)
+}
+
+priv fn on_session_ended(mut app: AppRuntime, game_id: i64, session_id: str, duration: i64)
+    needs { std.sys.Fs, std.sys.Clock, GameHost } {
+    // Persist the claim before any external side effect. A crash may lose a
+    // notification but can never justify replaying a script or a backup.
+    if !claim_session(app, "ended", session_id) { return }
+    GameHost.lifecycle(.SessionEnded { game_id, session_id: session_id.clone(), duration_s: duration })
+    tell_of_game(mut app, "game.session_ended", game_id, .Some(duration), session_id)
+}
+
+/// Queue idempotency keys expire on completion. Keep durable receipts in a
+/// host-only namespace, not in the settings loaded by every open drawer.
+priv fn claim_session(app: AppRuntime, stage: str, session_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only || session_id.is_empty() || session_id.len() > 256 { return false }
+    let .Ok(db) = (try raw_connection(app.root)) else { return false }
+    defer bsqlite.Database.close(move db)
+    let key = "$stage/$session_id"
+    let now = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let claimed = db.exec_params("INSERT OR IGNORE INTO plugin_kv(plugin_id,key,value_json,updated_at) VALUES ('core/sessions', ?, 'true', ?)",
+        [.Text(std.bytes.of_str(key)), .Text(std.bytes.of_str(now))]) ?? 0
+    claimed == 1
 }
