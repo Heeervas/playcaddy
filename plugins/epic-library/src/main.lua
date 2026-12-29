@@ -5,8 +5,10 @@ local epic = {
     files = { '*.item', 'LauncherInstalled.dat' },
 }
 
-local ENDPOINT = 'https://library-service.live.use1a.on.epicgames.com/library/api/public/items?includeMetadata=true'
-local KEEP = { records = true, appName = true, title = true, metadata = true }
+local ENDPOINT = 'https://library-service.live.use1a.on.epicgames.com/library/api/public/items?includeMetadata=true&platform=Windows'
+local CATALOG = 'https://catalog-public-service-prod06.ol.epicgames.com/catalog/api/shared/namespace/'
+local KEEP = { records = true, appName = true, title = true, metadata = true, responseMetadata = true, nextCursor = true,
+    namespace = true, catalogItemId = true, sandboxType = true, buildVersion = true }
 
 -- The AppName: what the launcher opens, and the id Playnite filed the same games under.
 function epic.id(value)
@@ -37,16 +39,116 @@ function epic.read(file, found)
     return true
 end
 
-function epic.games(handle)
-    local page = library.fetch(ENDPOINT, handle, KEEP)
-    local items = is_object(page) and page.records
-    if not is_list(items) then return nil end
-    local found = {}
-    for _, item in ipairs(items) do
-        local id = is_object(item) and epic.id(item.appName)
-        local meta = id and is_object(item.metadata) and item.metadata or {}
-        if id then found[id] = { name = library.text(item.title) or library.text(meta.title) } end
+local function clean_title(value)
+    if not library.text(value) then return nil end
+    local title = value:gsub('™', ''):gsub('®', ''):gsub('^%s+', ''):gsub('%s+$', '')
+    return library.text(title)
+end
+
+local function application(item)
+    if item.mainGameItem ~= nil or not is_list(item.categories) then return false end
+    local game = false
+    for _, category in ipairs(item.categories) do
+        local path = is_object(category) and category.path
+        if path == 'plugins' or path == 'plugins/engine' or path == 'digitalextras' then return false end
+        if path == 'games' or path == 'applications' then game = true end
     end
+    return game
+end
+
+-- Keep the id order across pages. Several app names can share one catalog entry.
+local function collect(item, groups, found)
+    local app = is_object(item) and epic.id(item.appName)
+    if not app then return end
+    local namespace, id = epic.id(item.namespace), epic.id(item.catalogItemId)
+    if namespace and namespace:lower() == 'ue' then return end
+    if type(item.sandboxType) == 'string' and item.sandboxType:upper() == 'PRIVATE' then return end
+    local meta = is_object(item.metadata) and item.metadata or {}
+    local name = clean_title(item.title) or clean_title(meta.title)
+    if not namespace or not id then
+        -- Older responses have only an app name and optional title.
+        found[app] = { name = name }
+        return
+    end
+    local group = groups[namespace]
+    if not group then
+        group = { namespace = namespace, ids = {}, apps = {} }
+        groups[namespace] = group
+        groups[#groups + 1] = group
+    end
+    if not group.apps[id] then
+        group.ids[#group.ids + 1] = id
+        group.apps[id] = {}
+    end
+    group.apps[id][app] = { name = name }
+end
+
+-- One Lua call has a step limit. Bound both the bytes read and the number of small responses.
+local function fetch(job, url, keep)
+    if job.room <= 0 or job.calls <= 0 then return nil end
+    job.calls = job.calls - 1
+    local page, size = library.fetch(url, job.handle, keep, job.room)
+    if not is_object(page) then return nil end
+    job.room = job.room - size
+    return page
+end
+
+local function pages(job, groups, found)
+    local seen, url = {}, ENDPOINT
+    while true do
+        local page = fetch(job, url, KEEP)
+        if not page or not is_list(page.records) then return false end
+        for _, item in ipairs(page.records) do collect(item, groups, found) end
+        local meta = page.responseMetadata
+        if meta == nil then return true end
+        if not is_object(meta) then return false end
+        local cursor = meta.nextCursor
+        if cursor == nil or cursor == '' then return true end
+        if not library.text(cursor) or seen[cursor] then return false end
+        seen[cursor] = true
+        url = ENDPOINT .. '&cursor=' .. caddy.url_encode(cursor)
+    end
+end
+
+local function enrich(job, group, found)
+    local base = CATALOG .. group.namespace .. '/bulk/items?id='
+    local complete = true
+    for first = 1, #group.ids, 25 do
+        local last = math.min(first + 24, #group.ids)
+        local keep = { title = true, categories = true, path = true, mainGameItem = true }
+        for i = first, last do keep[group.ids[i]] = true end
+        local ids = table.concat(group.ids, '&id=', first, last)
+        local items = fetch(job, base .. ids .. '&country=US&locale=en-US&includeMainGameDetails=true', keep)
+        if not items then return nil end
+        for i = first, last do
+            local id = group.ids[i]
+            local item = items[id]
+            if not is_object(item) then
+                complete = false
+            elseif application(item) then
+                local name = clean_title(item.title)
+                for app, row in pairs(group.apps[id]) do
+                    row.name = name or row.name
+                    found[app] = row
+                end
+            end
+        end
+    end
+    return complete
+end
+
+function epic.games(handle)
+    local job = { handle = handle, room = 550000, calls = 100 }
+    local groups, found = {}, {}
+    local complete = pages(job, groups, found)
+    if not complete and #groups == 0 and not next(found) then return nil end
+    for _, group in ipairs(groups) do
+        local enriched = enrich(job, group, found)
+        if not enriched then complete = false end
+        -- A missing item is local to its batch; a refused request stops further traffic.
+        if enriched == nil then break end
+    end
+    if not complete then return found, 'Puede faltar algún juego: Epic Games no dio la lista completa' end
     return found
 end
 

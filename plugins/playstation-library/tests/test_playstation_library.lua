@@ -129,4 +129,45 @@ test('the settings say how many games there are', function()
     same({ #rows, rows[2].value, rows[3].value }, { 3, '28/12/2026', '2' })
 end)
 
+local PLAYED = 'https://m.np.playstation.com/api/gamelist/v2/users/me/titles?categories=ps4_game,ps5_native_game&limit=100&offset='
+local TROPHIES = 'https://m.np.playstation.com/api/trophy/v1/users/me/trophyTitles?limit=100&offset='
+local LINKS = 'https://m.np.playstation.com/api/trophy/v1/users/me/titles/trophyTitles?npTitleIds='
+
+test('server offsets and five-id lookups link trophies to played games without a name join', function()
+    local replies = {
+        [PLAYED .. '0'] = [[{"titles":[{"titleId":"CUSA1","category":"ps5_native_game","concept":{"name":"} quoted brace"}},
+            {"titleId":"B","name":"Two"},{"titleId":"C","name":"Three"}],"nextOffset":10,"totalItemCount":6}]],
+        [PLAYED .. '10'] = page(6, 'D E F'),
+        [TROPHIES .. '0'] = [[{"trophyTitles":[{"npCommunicationId":"NP1","trophyTitleName":"One","trophyTitlePlatform":"PS3"}],"nextOffset":5}]],
+        [TROPHIES .. '5'] = [[{"trophyTitles":[{"npCommunicationId":"NP6","trophyTitlePlatform":"PSVITA"}],"nextOffset":null}]],
+        [LINKS .. 'CUSA1,B,C,D,E'] = [[{"titles":[{"npTitleId":"F","trophyTitles":[{"npCommunicationId":"NP1"}]},
+            {"npTitleId":"CUSA1","trophyTitles":[{"npCommunicationId":"NP0"},{"npCommunicationId":"NP1"}]}]}]],
+        [LINKS .. 'F'] = [[{"titles":[{"npTitleId":"F","trophyTitles":[{"npCommunicationId":"NP6"}]}]}]],
+    }
+    store_with({}, function(url) return replies[url] end)
+    same(sync().ok, true)
+    local found, count = proposed()
+    same({ count, found.CUSA1.name, found.CUSA1.platforms, found.F.platforms }, { 6, 'One', { 'PS5' }, { 'Vita' } })
+end)
+
+test('non-advancing offsets stop both lists even on a short page', function()
+    store_with({}, lists('{"titles":[{"titleId":"A","name":"A"}],"nextOffset":0}'))
+    fails(sync(), 'Se trajeron 1 de tus juegos de PlayStation, el resto sigue como estaba')
+    assert(proposed().A)
+    store_with({}, lists(page(0, ''), '{"trophyTitles":[{"npCommunicationId":"NP","trophyTitlePlatform":"PS3"}],"nextOffset":0}'))
+    fails(sync(), 'Se trajeron 1 de tus listas de trofeos de PlayStation, el resto sigue como estaba')
+    assert(proposed().NP)
+end)
+
+test('missing trophy links report partial sync without losing played games', function()
+    local web = lists(page(1, 'A'), '{"trophyTitles":[{"npCommunicationId":"NP","trophyTitlePlatform":"PS5"}]}')
+    store_with({}, function(url)
+        if url == LINKS .. 'A' then return 'refused', 429 end
+        return web(url)
+    end)
+    fails(sync(), 'No se pudieron relacionar todos tus juegos de PlayStation con sus trofeos')
+    same(proposed().A.name, 'A')
+    same(kv.last, nil)
+end)
+
 finish_tests()

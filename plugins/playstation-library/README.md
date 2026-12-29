@@ -7,19 +7,16 @@ handle that the app gives (`auth.request`) and adds to `http.request`.
 
 `library.sync` and `playstation.sync` read every page (100 at a time) of two lists:
 
-- **Played games** (`gamelist/v2`): the id is `titleId` (`CUSA12345_00`), with hours, last day and console.
+- **Played games** (`gamelist/v2`): PS4 and native PS5 games by `titleId` (`CUSA12345_00`), with hours, last day and console.
 - **Trophies** (`trophy/v1`): the id is `npCommunicationId` (`NPWR12345_00`). It only adds games of PS3 and Vita,
-  which are in no other list. The trophies of a PS4 or PS5 game do not say which game of the first list they are:
-  they complete it when that list names them and are left out otherwise, or the game would be there twice.
+  which are in no other list. To match trophies to played games, the plugin looks up missing links in groups of
+  five `npTitleIds`. Unmatched PS4 and PS5 trophies never create a second game.
 
 Titles are never compared: two versions of a game share it. Nothing is ever said to be installed or not. Without
-an account a sync does nothing. A list is finished
-only when as many different games came as PlayStation announced (`totalItemCount`). A page without a new one or with
-another total ends it. Otherwise what came is kept and he reads how many
-of his games that was. One call has steps for some 200 games with their trophies, without the parts of an answer that
-are not used, which are cut out before reading it.
+an account a sync does nothing. Both lists follow `nextOffset` and check `totalItemCount` when supplied. A stalled offset,
+changing total, failed lookup or exhausted request or byte budget reports a partial sync and keeps what came.
 
-**Not possible yet:** the app has no PlayStation sign-in, so none of this has been tried with a real account.
+**Not proved yet:** these mobile endpoints have not been tested with a real account. They do not list purchases.
 
 ## On a game
 

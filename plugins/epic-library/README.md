@@ -7,12 +7,15 @@ Finds his Epic Games games on this PC and opens them. It reads files only throug
 `library.sync` and `epic.sync` read:
 
 - `*.item` files and `LauncherInstalled.dat` of the Epic launcher, through `fs.read` with the scope `epic`;
-- the list of his account, the day `auth.request` gives a handle for `epic-library`. Today it never does: the app has no sign-in for the store.
+- the Windows library of his account when `auth.request` gives a handle for `epic-library`.
 
 A game is its **AppName**: what `com.epicgames.launcher://apps/<AppName>?action=launch&silent=true` opens and the id under which
-Playnite filed the same games. `CatalogItemId` is another id and is not used. An extra (`MainGameAppName` is another game) and a half install are left out.
+Playnite filed the same games. An extra (`MainGameAppName` is another game) and a half install are left out.
 
-A record of the account needs `appName`; its name comes from `title` or `metadata.title`.
+The account list follows `responseMetadata.nextCursor`. Catalog lookups use up to 25 `catalogItemId` values per namespace
+at a time to find titles and filter out add-ons, engine assets and other non-games. Records without a catalog reference
+use `title` or `metadata.title`. A repeated cursor, failed request or exhausted budget reports an incomplete sync
+without discarding verified games or local installs.
 
 Games go to `games.propose` 50 at a time. Without an account and without files a sync does nothing, which is no
 failure. Everything only adds: nothing missing, unreadable

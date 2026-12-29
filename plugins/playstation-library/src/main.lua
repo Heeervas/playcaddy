@@ -2,10 +2,12 @@ local library, is_list, is_object, text = caddy.library, caddy.is_list, caddy.is
 
 local playstation = { plugin = 'playstation-library', store = 'playstation', name = 'PlayStation' }
 
-local PLAYED = 'https://m.np.playstation.com/api/gamelist/v2/users/me/titles'
-local TROPHIES = 'https://m.np.playstation.com/api/trophy/v1/users/me/trophyTitles'
+local PLAYED = 'https://m.np.playstation.com/api/gamelist/v2/users/me/titles?categories=ps4_game,ps5_native_game&'
+local TROPHY_API = 'https://m.np.playstation.com/api/trophy/v1/users/me/'
+local TROPHIES = TROPHY_API .. 'trophyTitles?'
+local LINKS = TROPHY_API .. 'titles/trophyTitles?npTitleIds='
 local KEEP = { titles = true, trophyTitles = true, totalItemCount = true, titleId = true, name = true, titleName = true, platform = true,
-    category = true, lastPlayedDateTime = true, playDuration = true, imageUrl = true, npCommunicationId = true,
+    nextOffset = true, npTitleId = true, category = true, lastPlayedDateTime = true, playDuration = true, imageUrl = true, npCommunicationId = true,
     trophyTitlePlatform = true, trophyTitleName = true, trophyTitleIconUrl = true }
 
 function playstation.id(value)
@@ -34,7 +36,7 @@ local function duration(s)
     if pos == #s + 1 and total <= 9007199254740991 then return total end
 end
 
-local platform_names = {PS3 = 'PS3', PS4 = 'PS4', PS5 = 'PS5', PSVITA = 'Vita', VITA = 'Vita'}
+local platform_names = {PS3 = 'PS3', PS4 = 'PS4', PS5 = 'PS5', PS5_NATIVE = 'PS5', PSVITA = 'Vita', VITA = 'Vita'}
 local function platforms(value)
     if not text(value) then return nil end
     local result, seen = {}, {}
@@ -62,51 +64,34 @@ local function played_at(value)
     if zone == 'Z' or zone:match('^[+-]%d%d:%d%d$') then return value end
 end
 
--- The pictures and descriptions of each game are most of an answer, and reading them would take the steps that the
--- games need. So they are cut out before it is read, while the body is still text inside text; that is why this is not
--- the `fetch` of the kit. Gives the body and its size once cut, up to `room`.
-local UNREAD = { '\\"concept\\"', '\\"media\\"', '\\"definedTrophies\\"', '\\"earnedTrophies\\"' }
-local function fetch(url, handle, room)
-    local ok, answer = pcall(host_call, 'http.request', caddy.encode({ url = url, auth_handle = handle, timeout_ms = 10000, max_response_bytes = 900000 }))
-    if not ok then return nil end
-    for _, name in ipairs(UNREAD) do
-        local out, at = {}, 1
-        while true do
-            local _, colon = answer:find(name, at, true)
-            local open, close
-            if colon then open, close = answer:find('^%s*:%s*%b{}', colon + 1) end
-            if not open then break end
-            out[#out + 1] = answer:sub(at, colon) .. ':null'
-            at = close + 1
-        end
-        out[#out + 1] = answer:sub(at)
-        answer = table.concat(out)
-    end
-    local reply = #answer <= room and caddy.decode(answer)
-    if is_object(reply) and reply.status_code == 200 then return caddy.decode(reply.body, KEEP), #answer end
+-- The kit skips unwanted JSON fields structurally (a quoted brace in a description is not a delimiter).
+-- Both lists and the trophy links share the same per-call byte and request budgets.
+local function fetch(job, url)
+    if job.room <= 0 or job.calls <= 0 then return nil end
+    job.calls = job.calls - 1
+    local page, size = library.fetch(url, job.handle, KEEP, job.room)
+    if not is_object(page) then return nil end
+    job.room = job.room - size
+    return page
 end
 
--- A call has steps for about this many bytes: some 300 games.
-local READABLE = 230000
-
--- One of the two lists, `whole` only when it has as many different games as PlayStation announced. `key` is the field
--- of their id. A page without a new one, or another total than before, ends it: pages that move while they are read
--- leave games out.
 local PAGE = 100
-local function all_pages(url, field, key, handle, room)
-    local found, offset, first, seen, unreadable = { items = {}, room = room }, 0, nil, {}, 0
+local function all_pages(job, url, field, key)
+    local found, offset, seen, unreadable = { items = {} }, 0, {}, 0
     while true do
-        local page, size = fetch(url .. '?limit=' .. PAGE .. '&offset=' .. offset, handle, room)
-        if not is_object(page) then return found end
-        room = math.max(room - size, 1)
-        found.room = room
-        local items, total = page[field], type(page.totalItemCount) == 'number' and page.totalItemCount or 0
-        local moved, before = first and total ~= first, #found.items
-        first, found.total = first or total, math.max(total, found.total or 0)
+        local page = fetch(job, url .. 'limit=' .. PAGE .. '&offset=' .. offset)
+        if not page then return found end
+        local items, total = page[field], page.totalItemCount
+        local moved = found.total and total and total ~= found.total
+        if total ~= nil then
+            if type(total) ~= 'number' or total < 0 or total % 1 ~= 0 then return found end
+            found.total = math.max(total, found.total or 0)
+        end
         if not is_list(items) then
-            found.whole = page.totalItemCount == 0 and not moved
+            found.whole = items == nil and total == 0 and not moved and page.nextOffset == nil
             return found
         end
+        local before = #found.items
         for _, item in ipairs(items) do
             local id = is_object(item) and playstation.id(item[key])
             if not id then
@@ -116,18 +101,25 @@ local function all_pages(url, field, key, handle, room)
                 found.items[#found.items + 1] = item
             end
         end
-        offset = offset + #items
         if moved then return found end
-        if offset >= total and (total > 0 or #items < PAGE) then
-            found.whole = #found.items + unreadable >= total
-            return found
+        -- Offsets can jump past the number of records. Only infer one when the server omits it.
+        local following = page.nextOffset
+        if following ~= nil then
+            if type(following) ~= 'number' or following % 1 ~= 0 or following <= offset or following > 2147483647 then return found end
+            offset = following
+        else
+            offset = offset + #items
+            if (found.total and offset >= found.total) or (not found.total and #items < PAGE) then
+                found.whole = not found.total or #found.items + unreadable >= found.total
+                return found
+            end
         end
         if #found.items == before then return found end
     end
 end
 
 local function played_rows(played)
-    local rows, by_trophies = {}, {}
+    local rows, by_trophies, missing = {}, {}, {}
     for _, item in ipairs(played) do
         local id = is_object(item) and playstation.id(item.titleId)
         if id then
@@ -138,10 +130,35 @@ local function played_rows(played)
             row.cover_url = cover(item.imageUrl)
             rows[id] = row
             local np = playstation.id(item.npCommunicationId)
-            if np then by_trophies[np] = row end
+            if np then
+                by_trophies[np] = row
+            else
+                missing[#missing + 1] = id
+            end
         end
     end
-    return rows, by_trophies
+    return rows, by_trophies, missing
+end
+
+-- A played title may have several trophy sets. Only accept links for IDs in this request, not by position.
+local function link_trophies(job, rows, by_trophies, missing)
+    for first = 1, #missing, 5 do
+        local last = math.min(first + 4, #missing)
+        local page = fetch(job, LINKS .. table.concat(missing, ',', first, last))
+        if not page or not is_list(page.titles) then return false end
+        local requested = {}
+        for i = first, last do requested[missing[i]] = rows[missing[i]] end
+        for _, title in ipairs(page.titles) do
+            local row = is_object(title) and requested[playstation.id(title.npTitleId)]
+            if row and is_list(title.trophyTitles) then
+                for _, trophy in ipairs(title.trophyTitles) do
+                    local np = is_object(trophy) and playstation.id(trophy.npCommunicationId)
+                    if np then by_trophies[np] = row end
+                end
+            end
+        end
+    end
+    return true
 end
 
 -- The trophies of a PS4 or PS5 game do not say which game of the first list they are, so those only complete
@@ -166,9 +183,11 @@ end
 
 -- Both lists put together, and the picture of each game.
 local function read_all(handle)
-    local played = all_pages(PLAYED, 'titles', 'titleId', handle, READABLE)
-    local trophies = all_pages(TROPHIES, 'trophyTitles', 'npCommunicationId', handle, played.room)
-    local rows, by_trophies = played_rows(played.items)
+    local job = { handle = handle, room = 230000, calls = 100 }
+    local played = all_pages(job, PLAYED, 'titles', 'titleId')
+    local trophies = all_pages(job, TROPHIES, 'trophyTitles', 'npCommunicationId')
+    local rows, by_trophies, missing = played_rows(played.items)
+    trophies.linked = #trophies.items == 0 or link_trophies(job, rows, by_trophies, missing)
     add_trophies(rows, by_trophies, trophies.items)
     local covers = {}
     for id, row in pairs(rows) do
@@ -192,6 +211,7 @@ function playstation.games(handle)
     if not trophies.whole then
         return #played.items > 0 and rows or nil, 'Tus juegos de PlayStation ya están, pero faltan las listas de trofeos'
     end
+    if not trophies.linked then return rows, 'No se pudieron relacionar todos tus juegos de PlayStation con sus trofeos' end
     return rows
 end
 
@@ -202,7 +222,7 @@ local function refresh(request)
     caddy.call('jobs.progress', { job_id = request.job_id, status = 'Buscando tus juegos de PlayStation' })
     local rows, covers, played, trophies = read_all(handle)
     if not rows[id] then
-        caddy.stop(played.whole and trophies.whole and 'Tu cuenta de PlayStation no tiene datos de este juego'
+        caddy.stop(played.whole and trophies.whole and trophies.linked and 'Tu cuenta de PlayStation no tiene datos de este juego'
             or 'PlayStation no dio la lista de tus juegos, inténtalo más tarde')
     end
     local _, refusal = library.propose({ [id] = rows[id] })

@@ -8,10 +8,10 @@ Opens his Battle.net games. Their files on this PC are not text, so only his acc
 
 - the list of his account, when `auth.request` gives a handle for `battlenet-library`: after he signs in from Settings.
 
-A game is the **code** that `battlenet://<code>` opens, whatever its case. The known codes are in `codes`; another one is neither added
-nor offered, because the other files of Battle.net use other names for some games that may already be here.
-
-Records of `games`, `gameAccounts` or `products` with a known code.
+A game is the **code** that `battlenet://<code>` opens, whatever its case. The plugin maps `gameAccounts[].titleId` from
+`/api/games-and-subs` to known product codes. Multiple accounts for one product give one game. Only the code and title
+are proposed, never account numbers or license keys. Unknown IDs are skipped. A login page or a response without a
+`gameAccounts` array is a failed sync, not an empty library.
 
 Games go to `games.propose` 50 at a time. Without an account and without files a sync does nothing, which is no
 failure. Everything only adds: nothing missing, unreadable
