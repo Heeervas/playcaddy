@@ -110,8 +110,7 @@ def manifest_games(data, family, display_name='', config=None, registered=False)
     return games
 
 
-def last_played(details):
-    value = details.get('lastTimePlayed') if isinstance(details, dict) else None
+def utc_time(value):
     if not isinstance(value, str) or len(value) > 40:
         return None
     try:
@@ -139,7 +138,14 @@ def history(body):
             continue
         game = {'store': 'xbox-library', 'store_id': f'title:{tid}', 'title_id': tid,
                 'name': name, 'family': row['pfn']}
-        if played := last_played(row.get('titleHistory')):
+        game_pass = row.get('gamePass')
+        if isinstance(game_pass, dict) and game_pass.get('isGamePass') is True:
+            game['game_pass'] = True
+        scid = row.get('serviceConfigId') or row.get('scid')
+        if isinstance(scid, str) and re.fullmatch('[a-zA-Z0-9-]{1,64}', scid):
+            game['scid'] = scid
+        details = row.get('titleHistory')
+        if isinstance(details, dict) and (played := utc_time(details.get('lastTimePlayed'))):
             game['last_activity'] = played
         if valid(PRODUCT, row.get('productId')):
             game['product_id'] = row['productId'].upper()
@@ -166,6 +172,11 @@ def one_per_family(rows):
         # History dates are normalized to UTC, even when two titles share a family.
         if row.get('last_activity', '') > game.get('last_activity', ''):
             game['last_activity'] = row['last_activity']
+        if row.get('game_pass'):
+            game['more_features'] = ['Game Pass']
+        if seconds := row.get('playtime_baseline_s'):
+            # Two title ids can share a family. Their playtime can overlap.
+            game['playtime_baseline_s'] = max(game.get('playtime_baseline_s', 0), seconds)
         if row.get('installed'):
             game['is_installed'] = True
         if row.get('directory'):

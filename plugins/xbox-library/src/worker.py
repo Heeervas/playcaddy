@@ -4,12 +4,14 @@ import hashlib
 import json
 
 import windows
-from catalog import history, one_per_family
+from catalog import history, label, one_per_family, title_id, utc_time
 from rpc import Connection, Fault, Rejected, check_deadline, decode
 
 PLUGIN = 'xbox-library'
 SYNC = 'xbox-library.sync'
 HISTORY = 'https://titlehub.xboxlive.com/users/me/titles/titlehistory/decoration/detail'
+STATS = 'https://userstats.xboxlive.com/batch'
+ACHIEVEMENTS = 'https://achievements.xboxlive.com/users/me/achievements?titleId={}&maxItems=1000'
 BATCH = 50
 PAGE = 1500
 
@@ -40,7 +42,7 @@ def ask(call, method, params):
 
 
 def library(call):
-    """Every Xbox game of the library: its id in the store, in lower case, and whether it is installed."""
+    """Map each lower-case Xbox store id to (Core game id, installed)."""
     games = {}
     after = 0
     while True:
@@ -51,7 +53,7 @@ def library(call):
         for row in page['games']:
             after = row['id']
             if family := source_id(row):
-                games[family.lower()] = row.get('is_installed') is True
+                games[family.lower()] = (row['id'], row.get('is_installed') is True)
         if not page.get('has_more') or not page['games']:
             return games
 
@@ -67,24 +69,130 @@ def source_id(game):
 
 
 def played(call):
-    """What his account played: the games, or None without an account; ValueError when Xbox did not answer."""
+    """Return history and its job-scoped handle; ValueError when Xbox did not answer."""
     reply = ask(call, 'auth.request', {'provider': PLUGIN, 'interactive': False})
     if reply is None or not isinstance(reply.get('handle'), str):
-        return None
-    response = ask(call, 'http.request', {'url': HISTORY, 'auth_handle': reply['handle'],
-                                          'timeout_ms': 10000, 'max_response_bytes': 900000})
+        return None, None
+    request = {'auth_handle': reply['handle'], 'timeout_ms': 10000, 'max_response_bytes': 900000}
+    response = ask(call, 'http.request', dict(request, url=HISTORY + ',achievement,gamepass,scid'))
+    # The larger projection can exceed the broker frame or be unsupported. Don't retry a rate limit.
+    if response is None or response.get('status_code') in (400, 404, 413):
+        response = ask(call, 'http.request', dict(request, url=HISTORY))
     if response is None or response.get('status_code') != 200 or not isinstance(response.get('body'), str):
         raise ValueError('No history')
-    return history(decode(response['body']))
+    return history(decode(response['body'])), reply['handle']
 
 
-def propose(call, games, job):
+def optional(call, handle, url, **options):
+    reply = ask(call, 'http.request', {'url': url, 'auth_handle': handle, 'timeout_ms': 3000,
+                                       'max_response_bytes': 450000, **options})
+    if not reply or reply.get('status_code') != 200 or not isinstance(reply.get('body'), str):
+        return None
+    try:
+        body = decode(reply['body'])
+    except (ValueError, RecursionError):
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def records(items):
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                yield item
+
+
+def add_minutes(call, handle, games):
+    # At most ten small POSTs. Even a full batch of 64-character scids fits in 8 KiB.
+    titles = {game['title_id']: game for game in games}
+    ids = list(titles)[:500]
+    for start in range(0, len(ids), BATCH):
+        batch = ids[start:start + BATCH]
+        stats = []
+        for tid in batch:
+            stat = {'name': 'MinutesPlayed', 'titleid': tid}
+            if scid := titles[tid].get('scid'):
+                stat['scid'] = scid
+            stats.append(stat)
+        body = json.dumps({'arrangebyfield': 'xuid', 'xuids': ['me'], 'stats': stats}, separators=(',', ':'))
+        data = optional(call, handle, STATS, method='POST', body=body)
+        if not data:
+            break
+        for group in records(data.get('statlistscollection')):
+            for stat in records(group.get('stats')):
+                tid = title_id(stat.get('titleid'))
+                value = stat.get('value')
+                if tid not in batch or stat.get('name', 'MinutesPlayed') != 'MinutesPlayed':
+                    continue
+                if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 8:
+                    value = int(value)
+                if type(value) is int and 0 < value <= 52560000:
+                    titles[tid]['playtime_baseline_s'] = value * 60
+
+
+def achievement(tid, item):
+    key = item.get('id')
+    if type(key) not in (str, int) or not label(str(key)) or item.get('isRevoked') is True:
+        return None
+    unlocked = item.get('progressState') == 'Achieved'
+    row = {'key': f'{tid}:{key}', 'unlocked': unlocked}
+    if name := label(item.get('name')):
+        row['name'] = name
+    if type(item.get('isSecret')) is bool:
+        row['hidden'] = item['isSecret']
+    description = item.get('description') if unlocked else item.get('lockedDescription') or item.get('description')
+    if isinstance(description, str) and len(description) <= 2048:
+        row['description'] = description
+    progress = item.get('progression')
+    if unlocked and isinstance(progress, dict):
+        stamp = progress.get('timeUnlocked')
+        if utc_time(stamp) and stamp.startswith('20'):
+            row['unlocked_at'] = stamp
+    for asset in records(item.get('mediaAssets')):
+        url = asset.get('url')
+        if isinstance(url, str) and url.startswith('https://') and len(url) <= 2048:
+            row['unlocked_icon'] = url
+            break
+    return row
+
+
+def achievements(call, handle, remote, ids, job):
+    recent = sorted(remote, key=lambda game: game.get('last_activity', ''), reverse=True)
+    asked = set()
+    for game in recent:
+        tid = game['title_id']
+        game_id = ids.get(game['family'].lower())
+        if not game_id or tid in asked:
+            continue
+        if len(asked) >= 15:
+            break
+        asked.add(tid)
+        data = optional(call, handle, ACHIEVEMENTS.format(tid))
+        if data is None:
+            break
+        rows = [row for item in records(data.get('achievements')) if (row := achievement(tid, item))]
+        if rows:
+            params = {'game_id': game_id, 'provider': 'xbox', 'achievements': rows}
+            raw = json.dumps(params, sort_keys=True).encode('ascii')
+            if len(raw) < 900000 and len(rows) <= 2000:
+                params['idempotency_key'] = f'achievements:{job}:{hashlib.sha256(raw).hexdigest()}'
+                ask(call, 'achievements.upsert', params)
+
+
+def propose(call, games, job, ids):
     for start in range(0, len(games), BATCH):
         batch = games[start:start + BATCH]
         raw = json.dumps(batch, sort_keys=True).encode('ascii')
         key = f'{PLUGIN}:{job}:{hashlib.sha256(raw).hexdigest()}'
-        if ask(call, 'games.propose', {'games': batch, 'idempotency_key': key}) is None:
+        reply = ask(call, 'games.propose', {'games': batch, 'idempotency_key': key})
+        if reply is None:
             return False
+        # Core drops excluded games from the response, so a shorter list is not positional.
+        accepted = reply.get('game_ids', [reply.get('game_id')])
+        if isinstance(accepted, list) and len(accepted) == len(batch):
+            for game, game_id in zip(batch, accepted):
+                if type(game_id) is int and game_id > 0:
+                    ids[game['store_game_id'].lower()] = game_id
     return True
 
 
@@ -104,7 +212,7 @@ def settings(call):
     return {'rows': account + [
         {'label': 'Última actualización', 'value': day(last.get('at'))},
         {'label': 'Juegos en tu biblioteca, con los ocultos', 'value': str(len(games))},
-        {'label': 'De ellos, instalados en este PC', 'value': str(sum(games.values()))},
+        {'label': 'De ellos, instalados en este PC', 'value': str(sum(installed for _, installed in games.values()))},
     ]}
 
 
@@ -138,11 +246,14 @@ class XboxLibrary:
         ask(call, 'jobs.progress', {'job_id': job, 'status': 'Buscando tus juegos de Xbox'})
         installed, failures = self.scan()
         check_deadline(params)
-        remote, answered = None, True
-        try:
-            remote = played(call)
-        except (ValueError, RecursionError):
-            answered = False
+        remote, handle, answered = None, None, True
+        if params.get('sync_web_api') is not False:
+            try:
+                remote, handle = played(call)
+            except (ValueError, RecursionError):
+                answered = False
+        if remote:
+            add_minutes(call, handle, remote)
         found = one_per_family([*installed, *(remote or [])])
         if found:
             known = library(call)
@@ -157,8 +268,11 @@ class XboxLibrary:
                     continue
                 if len(game) > 1:
                     games.append(game)
-            if not propose(call, games, job):
+            ids = {family: game_id for family, (game_id, _) in known.items()}
+            if not propose(call, games, job, ids):
                 return failure('not_saved')
+            if remote:
+                achievements(call, handle, remote, ids, job)
         if not answered:
             return failure('history_failed')
         if failures and not installed:

@@ -3,11 +3,13 @@ local library, is_list, is_object, text = caddy.library, caddy.is_list, caddy.is
 local playstation = { plugin = 'playstation-library', store = 'playstation', name = 'PlayStation' }
 
 local PLAYED = 'https://m.np.playstation.com/api/gamelist/v2/users/me/titles?categories=ps4_game,ps5_native_game&'
-local TROPHY_API = 'https://m.np.playstation.com/api/trophy/v1/users/me/'
+local ROOT = 'https://m.np.playstation.com/api/trophy/v1/'
+local TROPHY_API = ROOT .. 'users/me/'
 local TROPHIES = TROPHY_API .. 'trophyTitles?'
 local LINKS = TROPHY_API .. 'titles/trophyTitles?npTitleIds='
 local KEEP = { titles = true, trophyTitles = true, totalItemCount = true, titleId = true, name = true, titleName = true, platform = true,
     nextOffset = true, npTitleId = true, category = true, lastPlayedDateTime = true, playDuration = true, imageUrl = true, npCommunicationId = true,
+    playCount = true, subscriptionService = true, subscription = true, service = true, npServiceName = true,
     trophyTitlePlatform = true, trophyTitleName = true, trophyTitleIconUrl = true }
 
 function playstation.id(value)
@@ -33,7 +35,7 @@ local function duration(s)
     elseif not days then
         return nil
     end
-    if pos == #s + 1 and total <= 9007199254740991 then return total end
+    if pos == #s + 1 and total > 0 and total <= 3153600000 then return total end
 end
 
 local platform_names = {PS3 = 'PS3', PS4 = 'PS4', PS5 = 'PS5', PS5_NATIVE = 'PS5', PSVITA = 'Vita', VITA = 'Vita'}
@@ -118,8 +120,17 @@ local function all_pages(job, url, field, key)
     end
 end
 
+local function link(sets, np, id, service)
+    local previous = sets[np]
+    if previous == false or (previous and previous.id ~= id) then
+        sets[np] = false -- ambiguous: never give one title another title's progress
+    else
+        sets[np] = { id = id, service = service or (previous and previous.service) }
+    end
+end
+
 local function played_rows(played)
-    local rows, by_trophies, missing = {}, {}, {}
+    local rows, by_trophies, missing, counts = {}, {}, {}, {}
     for _, item in ipairs(played) do
         local id = is_object(item) and playstation.id(item.titleId)
         if id then
@@ -128,32 +139,40 @@ local function played_rows(played)
             row.last_activity = played_at(item.lastPlayedDateTime)
             row.playtime_baseline_s = duration(item.playDuration)
             row.cover_url = cover(item.imageUrl)
+            if item.subscriptionService == 'PS_PLUS' or item.subscription == 'PS_PLUS' or item.service == 'PS_PLUS'
+                or (is_object(item.subscription) and item.subscription.service == 'PS_PLUS') then
+                row.more_features = { 'PS Plus' }
+            end
+            local count = item.playCount
+            if type(count) == 'number' and count > 0 and count <= 2147483647 and count % 1 == 0 then
+                counts[id] = count
+            end
             rows[id] = row
             local np = playstation.id(item.npCommunicationId)
             if np then
-                by_trophies[np] = row
+                link(by_trophies, np, id, item.npServiceName)
             else
                 missing[#missing + 1] = id
             end
         end
     end
-    return rows, by_trophies, missing
+    return rows, by_trophies, missing, counts
 end
 
 -- A played title may have several trophy sets. Only accept links for IDs in this request, not by position.
-local function link_trophies(job, rows, by_trophies, missing)
+local function link_trophies(job, by_trophies, missing)
     for first = 1, #missing, 5 do
         local last = math.min(first + 4, #missing)
         local page = fetch(job, LINKS .. table.concat(missing, ',', first, last))
         if not page or not is_list(page.titles) then return false end
         local requested = {}
-        for i = first, last do requested[missing[i]] = rows[missing[i]] end
+        for i = first, last do requested[missing[i]] = true end
         for _, title in ipairs(page.titles) do
-            local row = is_object(title) and requested[playstation.id(title.npTitleId)]
-            if row and is_list(title.trophyTitles) then
+            local id = is_object(title) and playstation.id(title.npTitleId)
+            if requested[id] and is_list(title.trophyTitles) then
                 for _, trophy in ipairs(title.trophyTitles) do
                     local np = is_object(trophy) and playstation.id(trophy.npCommunicationId)
-                    if np then by_trophies[np] = row end
+                    if np then link(by_trophies, np, id, trophy.npServiceName) end
                 end
             end
         end
@@ -167,12 +186,15 @@ local function add_trophies(rows, by_trophies, trophies)
     for _, item in ipairs(trophies) do
         local np = is_object(item) and playstation.id(item.npCommunicationId)
         if np then
-            local row, on = by_trophies[np], platforms(item.trophyTitlePlatform) or {}
-            if not row and on[1] and not table.concat(on, ' '):find('PS[45]') then
-                row = {}
-                rows[np] = row
+            local set, on = by_trophies[np], platforms(item.trophyTitlePlatform) or {}
+            if set == nil and on[1] and not table.concat(on, ' '):find('PS[45]') then
+                set = { id = np }
+                by_trophies[np], rows[np] = set, {}
             end
-            if row then
+            if set then
+                local row = rows[set.id]
+                set.service = item.npServiceName or set.service
+                set.platform = on[1]
                 row.name = row.name or text(item.trophyTitleName)
                 row.platforms = row.platforms or (on[1] and on) or nil
                 row.cover_url = row.cover_url or cover(item.trophyTitleIconUrl)
@@ -186,14 +208,14 @@ local function read_all(handle)
     local job = { handle = handle, room = 230000, calls = 100 }
     local played = all_pages(job, PLAYED, 'titles', 'titleId')
     local trophies = all_pages(job, TROPHIES, 'trophyTitles', 'npCommunicationId')
-    local rows, by_trophies, missing = played_rows(played.items)
-    trophies.linked = #trophies.items == 0 or link_trophies(job, rows, by_trophies, missing)
+    local rows, by_trophies, missing, counts = played_rows(played.items)
+    trophies.linked = #trophies.items == 0 or link_trophies(job, by_trophies, missing)
     add_trophies(rows, by_trophies, trophies.items)
     local covers = {}
     for id, row in pairs(rows) do
         covers[id], row.cover_url = row.cover_url, nil
     end
-    return rows, covers, played, trophies
+    return rows, covers, played, trophies, by_trophies, counts
 end
 
 -- The list ended before its end: he reads how far it got.
@@ -202,16 +224,31 @@ local function partial(list, what)
     return 'Se trajeron ' .. #list.items .. ' de tus ' .. total .. what .. ' de PlayStation, el resto sigue como estaba'
 end
 
--- What came, and the sentence about what did not.
+local KIND = 'Trofeos de PlayStation'
+local pending
 function playstation.games(handle)
-    local rows, _, played, trophies = read_all(handle)
-    if not played.whole and #played.items > 0 then return rows, partial(played, 'juegos') end
-    if not trophies.whole and #trophies.items > 0 then return rows, partial(trophies, 'listas de trofeos') end
-    if not played.whole then return nil end
-    if not trophies.whole then
-        return #played.items > 0 and rows or nil, 'Tus juegos de PlayStation ya están, pero faltan las listas de trofeos'
+    local rows, _, played, trophies, sets, counts = read_all(handle)
+    if not played.whole then
+        if #played.items > 0 or #trophies.items > 0 then return rows, partial(played, 'juegos') end
+        return nil
     end
-    if not trophies.linked then return rows, 'No se pudieron relacionar todos tus juegos de PlayStation con sus trofeos' end
+    -- These are Sony's counts, not local launches. There is no count field in a v1 proposal.
+    if next(counts) then caddy.write('kv.set', { key = 'play_count', value = counts }) end
+    if trophies.whole and trophies.linked then
+        for np, set in pairs(sets) do
+            if set then
+                local row = rows[set.id]
+                local platform = set.platform or (row.platforms and row.platforms[1])
+                local ps5 = set.service == 'trophy2' or (not set.service and platform == 'PS5')
+                pending[#pending + 1] = { id = set.id, np = np, service = ps5 and 'trophy2' or 'trophy' }
+            end
+        end
+        table.sort(pending, function(a, b)
+            local x, y = rows[a.id].last_activity or '', rows[b.id].last_activity or ''
+            return x > y or (x == y and a.np < b.np)
+        end)
+        for i = #pending, 16, -1 do pending[i] = nil end
+    end
     return rows
 end
 
@@ -242,4 +279,100 @@ function playstation.button()
     end
 end
 
-library_sync, action_invoke, ui_resolve = library.plugin(playstation)
+local TROPHY_FIELDS = { trophies = true, trophyId = true, trophyName = true, trophyDetail = true, trophyIconUrl = true,
+    trophyHidden = true, earned = true, earnedDateTime = true, trophyEarnedRate = true, nextOffset = true }
+
+local function trophy_id(item)
+    local id = is_object(item) and tonumber(item.trophyId)
+    if id and id >= 0 and id <= 2147483647 and id % 1 == 0 then return string.format('%.0f', id) end
+end
+
+local function trophy_pages(job, url)
+    local rows, offset = {}, 0
+    for _ = 1, 3 do
+        local suffix = offset == 0 and '' or '&offset=' .. offset
+        local page, size = library.fetch(url .. suffix, job.handle, TROPHY_FIELDS, job.room)
+        if not is_object(page) or not is_list(page.trophies) then return nil end
+        job.room = job.room - size
+        for _, item in ipairs(page.trophies) do
+            if trophy_id(item) then rows[#rows + 1] = item end
+        end
+        local after = page.nextOffset
+        if after == nil then return rows end
+        if type(after) ~= 'number' or after <= offset or after > 2147483647 or after % 1 ~= 0 or job.room <= 0 then return nil end
+        offset = after
+    end
+end
+
+local function save_trophies(handle, game_id, set)
+    local path = 'npCommunicationIds/' .. set.np .. '/trophyGroups/all/trophies?npServiceName=' .. set.service
+    local job = { handle = handle, room = 280000 }
+    local definitions = trophy_pages(job, ROOT .. path)
+    if not definitions or #definitions == 0 or job.room <= 0 then return false end
+    local progress = trophy_pages(job, TROPHY_API .. path)
+    if not progress then return false end
+    local by_id, rows = {}, caddy.list()
+    for _, item in ipairs(progress) do by_id[trophy_id(item)] = item end
+    for _, item in ipairs(definitions) do
+        local id = trophy_id(item)
+        local state = by_id[id]
+        if state and type(state.earned) == 'boolean' then
+            local rate = tonumber(state.trophyEarnedRate)
+            local row = { key = set.np .. ':' .. id, unlocked = state.earned,
+                unlocked_at = state.earned and played_at(state.earnedDateTime) or nil,
+                rarity_percent = rate and rate >= 0 and rate <= 100 and rate or nil }
+            if type(item.trophyHidden) == 'boolean' then row.hidden = item.trophyHidden end
+            if not row.hidden or state.earned then
+                row.name, row.description = text(item.trophyName), text(item.trophyDetail)
+                row.unlocked_icon = text(item.trophyIconUrl)
+            end
+            rows[#rows + 1] = row
+        end
+    end
+    if #rows > 0 then
+        return caddy.write('achievements.upsert', { game_id = game_id, provider = 'playstation', achievements = rows })
+    end
+    return true
+end
+
+-- A fresh Lua budget per set. Queue only the next step so a refusal or rate limit stops the run.
+local function enqueue(sets)
+    if #sets > 0 then
+        caddy.write('jobs.enqueue', { kind = KIND, payload = { sets = sets, at = caddy.now() } })
+    end
+end
+
+function job_run(raw)
+    return caddy.answer(raw, function(request)
+        local sets = request.kind == KIND and request.payload and request.payload.sets
+        if not is_list(sets) or #sets == 0 or #sets > 15 then return { ok = true } end
+        local set = table.remove(sets, 1)
+        if not playstation.id(set.np) or not playstation.id(set.id)
+            or (set.service ~= 'trophy' and set.service ~= 'trophy2') then return { ok = true } end
+        local handle = library.account(playstation)
+        if not handle then return { ok = true } end
+        local page = caddy.call('games.query', { store_game_id = set.id, fields = { 'sources' }, include_hidden = true })
+        for _, game in ipairs(page and page.games or {}) do
+            if library.own_id(playstation, game) == set.id then
+                if not save_trophies(handle, game.id, set) then return { ok = true } end
+                break
+            end
+        end
+        enqueue(sets)
+        return { ok = true }
+    end)
+end
+
+-- The kit proposes games in batches; excluded copies have no positional game_id. Resolve by source after commit.
+local function with_trophies(run)
+    return function(raw)
+        pending = {}
+        local result = run(raw)
+        if #pending > 0 and caddy.decode(result).ok then enqueue(pending) end
+        pending = nil
+        return result
+    end
+end
+
+local sync, act, view = library.plugin(playstation)
+library_sync, action_invoke, ui_resolve = with_trophies(sync), with_trophies(act), view
