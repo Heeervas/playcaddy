@@ -1,0 +1,167 @@
+namespace playcaddy.gui
+
+priv fn saved_pip(s: playcaddy.settings.AppSettings) -> playcaddy.renderer.Pip {
+    if !s.trailer_pip_pinned { return playcaddy.renderer.Pip {} }
+    playcaddy.renderer.Pip { custom: true, pinned: true, width: s.trailer_pip_width.to_f32(),
+        x: s.trailer_pip_x.to_f32() / 1000.0, y: s.trailer_pip_y.to_f32() / 1000.0 }
+}
+
+priv fn reset_trailer(mut live: Live) {
+    let saved = live.settings.saved()
+    live.state.chrome.trailer_player = playcaddy.renderer.TrailerPlayer { pip: saved_pip(saved), volume: saved.trailer_volume }
+}
+
+/// The existing settings queue serializes the write and restores the last accepted
+/// value on failure. During a drag only the player changes, never the database.
+priv fn save_player(mut live: Live) {
+    let player = live.state.chrome.trailer_player
+    let pip = if player.pip.pinned { player.pip } else { playcaddy.renderer.Pip {} }
+    let before = live.settings.saved().to_settings_entries()
+    let next = live.settings.saved().to_owned()
+    next.trailer_volume = player.volume
+    next.trailer_pip_pinned = pip.pinned
+    next.trailer_pip_x = std.f32.round(pip.x * 1000.0).to_u64()
+    next.trailer_pip_y = std.f32.round(pip.y * 1000.0).to_u64()
+    next.trailer_pip_width = std.f32.round(pip.width).to_u64()
+    if (try live.settings.update_draft(move next)).is_ok() { settings_save(mut live, before) }
+}
+
+priv fn seek_trailer(mut p: playcaddy.renderer.TrailerPlayer, to: i64) {
+    if p.duration_100ns <= 0 { return }
+    p.position_100ns = std.num.clamp(to, 0, p.duration_100ns)
+    p.seek_to_100ns = .Some(p.position_100ns)
+    p.ended = false
+}
+
+priv fn player_key(mut live: Live, key: ui.KeyIn, now: u64) {
+    let .Some(id) = live.state.nav.selected_id else { return }
+    live.state.chrome.trailer_player.wake_ms = now
+    let action: playcaddy.renderer.TrailerAction = match key {
+        .Enter | .Space | .Char(' ') => .Play,
+        .Escape => .Close,
+        .Left => .Skip(false), .Right => .Skip(true),
+        .Down => .Volume(false), .Up => .Volume(true),
+        .Char('m') | .Char('M') => .Mute,
+        .Char('f') | .Char('F') | .F(11) => .Borderless,
+        _ => return,
+    }
+    trailer_action(mut live, id, action, now)
+}
+
+priv fn trailer_action(mut live: Live, id: i64, action: playcaddy.renderer.TrailerAction, now: u64) {
+    if fullscreen(live) || live.offscreen || live.state.chrome.page != .Library || live.state.chrome.view != .Details
+        || live.state.nav.selected_id != .Some(id) || !live.state.has_trailer(id) || live.state.playing_game_id.is_some() { return }
+    let p = live.state.chrome.trailer_player.clone()
+    let pane = ui.Size { w: live.state.drawn_layout().details_width, h: live.state.last_viewport.height - 56.0 }
+    let save = false
+    if p.open { p.wake_ms = now }
+    match action {
+        .Drag(resize, ev) if !p.open => {
+            if ev.kind == .Start {
+                p.origin = .Some(p.pip)
+            } else if p.origin is .Some(origin) {
+                let tap = std.f32.abs(ev.dx) < 3.0 && std.f32.abs(ev.dy) < 3.0
+                if ev.kind == .Cancel || tap {
+                    p.pip = origin
+                    if !resize && ev.kind == .End {
+                        if p.last_tap is .Some(last) && now.saturating_sub(last) <= 420 {
+                            return trailer_action(mut live, id, .Expand, now)
+                        }
+                        p.last_tap = .Some(now)
+                    }
+                } else {
+                    p.last_tap = .None
+                    p.pip = origin.drag(pane, resize, ev.dx, ev.dy, ev.kind)
+                    save = p.pip.pinned && ev.kind == .End
+                }
+                if ev.kind != .Move { p.origin = .None }
+            }
+        },
+        .Pin if !p.open => {
+            p.pip = p.pip.drag(pane, false, 0.0, 0.0, .Move)
+            p.pip.pinned = true
+            save = true
+        },
+        .Reset if !p.open => {
+            save = p.pip.pinned
+            p.pip = playcaddy.renderer.Pip {}
+        },
+        .Hide | .Restore if !p.open => {
+            p = playcaddy.renderer.TrailerPlayer { pip: p.pip, hidden: action == .Hide, volume: p.volume }
+            live.state.microtrailer.reset_target()
+        },
+        .Expand if !p.open => {
+            p = playcaddy.renderer.TrailerPlayer { pip: p.pip, open: true, manual: true, muted: false, wake_ms: now,
+                prefer_full: live.state.game_full_trailers.contains(id), volume: live.settings.saved().trailer_volume }
+            live.state.microtrailer.reset_target()
+        },
+        .Close | .Return if p.open => {
+            p = playcaddy.renderer.TrailerPlayer { pip: p.pip, volume: p.volume, hidden: action == .Close }
+            live.state.microtrailer.reset_target()
+        },
+        .Source(full) if p.open => {
+            if p.prefer_full == full || !live.state.game_full_trailers.contains(id) || !live.state.game_microtrailers.contains(id) { return }
+            p = playcaddy.renderer.TrailerPlayer { pip: p.pip, open: true, manual: true, muted: p.muted, volume: p.volume,
+                borderless: p.borderless, prefer_full: full, wake_ms: now }
+            live.state.microtrailer.reset_target()
+        },
+        .Borderless if p.open => p.borderless = !p.borderless,
+        .Play => {
+            if p.failed {
+                p.failed = false
+                p.retry = true
+                p.paused = false
+                live.state.microtrailer.reset_target()
+            } else if p.ended {
+                p.position_100ns = 0
+                p.seek_to_100ns = .Some(0)
+                p.ended = false
+                p.paused = false
+            } else if !p.manual && !live.state.microtrailer.is_active_for(id) { p.paused = false }
+            else { p.paused = !p.paused }
+            p.manual = true
+        },
+        .Mute => {
+            if p.volume == 0 {
+                p.volume = 5
+                p.muted = false
+                save = true
+            } else { p.muted = !p.muted }
+            if !p.open {
+                p.manual = true
+                p.prefer_full = !p.muted
+                if p.failed {
+                    p.failed = false
+                    p.paused = false
+                    p.retry = true
+                    live.state.microtrailer.reset_target()
+                }
+            }
+        },
+        .Skip(forward) if p.open => {
+            let to = if forward { p.position_100ns.saturating_add(100_000_000) } else { p.position_100ns - 100_000_000 }
+            seek_trailer(mut p, to)
+        },
+        .Volume(up) if p.open => {
+            p.volume = if up { std.num.min(100, p.volume + 5) } else { p.volume.saturating_sub(5) }
+            p.muted = p.volume == 0
+            save = true
+        },
+        .Slide(volume, ev) if p.open => {
+            p.sliding = ev.kind is .Start | .Move
+            if ev.kind == .Cancel { p.volume = live.settings.saved().trailer_volume }
+            else if volume {
+                p.volume = std.f32.round(ev.ratio_x() * 100.0).to_u64()
+                p.muted = p.volume == 0
+                save = ev.kind == .End
+            } else {
+                let to = (ev.ratio_x().to_f64() * p.duration_100ns.to_f64()).to_i64()
+                seek_trailer(mut p, to)
+            }
+        },
+        _ => return,
+    }
+    live.state.chrome.trailer_player = move p
+    if save { save_player(mut live) }
+    live.state.frame.mark_dirty()
+}

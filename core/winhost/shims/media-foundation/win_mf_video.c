@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include <objbase.h>
+#include <mmsystem.h>
 
 #include <d3d11.h>
 #include <mfapi.h>
@@ -91,7 +92,27 @@ struct pc_video_context {
     volatile LONG open_videos;
 };
 
+#define AUDIO_STREAM ((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM)
+#define AUDIO_SLOTS 6u
+#define AUDIO_FRAMES 1920u /* 40 ms at 48 kHz */
+#define TICKS_PER_SEC 10000000LL
+
+typedef struct trailer_audio {
+    IMFSourceReader *reader;
+    HWAVEOUT device;
+    WAVEHDR headers[AUDIO_SLOTS];
+    int16_t pcm[AUDIO_SLOTS][AUDIO_FRAMES * 2];
+    DWORD rate;
+    unsigned slot, volume;
+    bool muted, paused, primed, eof;
+    int64_t until;
+    IMFMediaBuffer *pending;
+    int64_t sample_time;
+    DWORD consumed;
+} trailer_audio;
+
 struct pc_video {
+    trailer_audio audio;
     pc_video_context *context;
     IMFSourceReader *reader;
     bool loop;
@@ -358,7 +379,8 @@ static void output_size(pc_video *video)
     uint32_t w = video->width;
     uint32_t h = video->height;
     const uint32_t limit = video->max_width;
-    const uint32_t max_height = limit == 960u ? 540u : MAX_DIMENSION;
+    uint32_t max_height = MAX_DIMENSION;
+    if (limit == 960u || limit == 1920u) { max_height = limit * 9u / 16u; }
     if (limit != 0 && (w > limit || h > max_height)) {
         if ((uint64_t)w * max_height > (uint64_t)h * limit) {
             h = (uint32_t)((uint64_t)h * limit / w);
@@ -470,6 +492,192 @@ static int64_t read_duration(IMFSourceReader *reader)
     return duration;
 }
 
+/* An independent audio cursor can seek on unmute without disturbing the video decoder.
+   Never select video on this reader or audio on the D3D reader: unread streams can grow
+   an unbounded queue. Only the decoder thread touches this ring; no callback races. */
+static void reset_audio(trailer_audio *a)
+{
+    if (a->device && a->primed) { waveOutReset(a->device); }
+    if (a->pending) {
+        IMFMediaBuffer_Release(a->pending);
+        a->pending = NULL;
+    }
+    a->primed = false;
+    a->eof = false;
+}
+
+static void close_audio(trailer_audio *a)
+{
+    reset_audio(a);
+    if (a->device) {
+        for (unsigned i = 0; i < AUDIO_SLOTS; ++i) {
+            if (a->headers[i].dwFlags & WHDR_PREPARED) {
+                waveOutUnprepareHeader(a->device, &a->headers[i], sizeof(WAVEHDR));
+            }
+        }
+        waveOutClose(a->device);
+        a->device = NULL;
+    }
+    if (a->reader) {
+        IMFSourceReader_Release(a->reader);
+        a->reader = NULL;
+    }
+}
+
+static bool select_pcm(IMFSourceReader *reader, DWORD rate)
+{
+    IMFMediaType *type = NULL;
+    if (FAILED(media.create_media_type(&type))) { return false; }
+    bool ok = SUCCEEDED(IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio)) &&
+              SUCCEEDED(IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, &MFAudioFormat_PCM)) &&
+              SUCCEEDED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16)) &&
+              SUCCEEDED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_NUM_CHANNELS, 2)) &&
+              SUCCEEDED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)) &&
+              SUCCEEDED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)) &&
+              SUCCEEDED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * 4)) &&
+              SUCCEEDED(IMFSourceReader_SetCurrentMediaType(reader, AUDIO_STREAM, NULL, type));
+    IMFMediaType_Release(type);
+    return ok;
+}
+
+static bool open_audio(trailer_audio *a, const wchar_t *path)
+{
+    a->muted = true;
+    if (FAILED(media.create_reader(path, NULL, &a->reader)) ||
+        FAILED(IMFSourceReader_SetStreamSelection(a->reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE)) ||
+        FAILED(IMFSourceReader_SetStreamSelection(a->reader, AUDIO_STREAM, TRUE))) {
+        close_audio(a);
+        return false;
+    }
+    a->rate = 48000;
+    if (!select_pcm(a->reader, a->rate)) {
+        /* Some AAC and MP3 decoders only deliver their native rate. */
+        a->rate = 44100;
+        if (!select_pcm(a->reader, a->rate)) {
+            close_audio(a);
+            return false;
+        }
+    }
+    WAVEFORMATEX fmt = {WAVE_FORMAT_PCM, 2, a->rate, a->rate * 4, 4, 16, 0};
+    if (waveOutOpen(&a->device, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+        close_audio(a);
+        return false;
+    }
+    for (unsigned i = 0; i < AUDIO_SLOTS; ++i) {
+        WAVEHDR *h = &a->headers[i];
+        h->lpData = (LPSTR)a->pcm[i];
+        h->dwBufferLength = sizeof(a->pcm[i]);
+        if (waveOutPrepareHeader(a->device, h, sizeof(*h)) != MMSYSERR_NOERROR) {
+            close_audio(a);
+            return false;
+        }
+    }
+    return true;
+}
+
+void pc_video_set_audio(pc_video *video, bool muted, uint32_t volume_pct)
+{
+    trailer_audio *a = &video->audio;
+    a->muted = muted || volume_pct == 0;
+    a->volume = volume_pct > 100 ? 100 : volume_pct;
+    if (a->muted && a->primed) { reset_audio(a); }
+}
+
+void pc_video_set_paused(pc_video *video, bool paused)
+{
+    video->audio.paused = paused;
+    if (paused) { reset_audio(&video->audio); }
+}
+
+static bool read_pcm(trailer_audio *a)
+{
+    IMFSample *sample = NULL;
+    DWORD flags = 0;
+    LONGLONG time = 0;
+    HRESULT hr = IMFSourceReader_ReadSample(a->reader, AUDIO_STREAM, 0, NULL, &flags, &time, &sample);
+    a->eof = (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
+    if (sample) {
+        if (SUCCEEDED(hr)) { hr = IMFSample_ConvertToContiguousBuffer(sample, &a->pending); }
+        IMFSample_Release(sample);
+        a->sample_time = time;
+        a->consumed = 0;
+    }
+    return SUCCEEDED(hr) && !(flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED));
+}
+
+/* Trim preroll, preserve gaps, and split large samples without holding a buffer locked. */
+static bool queue_pcm(trailer_audio *a)
+{
+    BYTE *data = NULL;
+    DWORD size = 0;
+    if (FAILED(IMFMediaBuffer_Lock(a->pending, &data, NULL, &size))) { return false; }
+    /* Refuse out-of-range media times before signed arithmetic. */
+    if (a->sample_time < -TICKS_PER_SEC * 3600 || a->sample_time > INT64_MAX / 2) {
+        IMFMediaBuffer_Unlock(a->pending);
+        return false;
+    }
+    int64_t delta = a->until - a->sample_time;
+    DWORD frames = size / 4;
+    DWORD skip = 0;
+    if (delta > TICKS_PER_SEC * 3600) { skip = frames; }
+    else if (delta > 0) { skip = (DWORD)(delta * a->rate / TICKS_PER_SEC); }
+    if (skip > a->consumed) { a->consumed = skip; }
+    DWORD count = a->consumed < frames ? frames - a->consumed : 0;
+    if (count > AUDIO_FRAMES) { count = AUDIO_FRAMES; }
+    bool gap = delta < -10000;
+    int16_t *dst = a->pcm[a->slot];
+    if (gap) {
+        count = delta < -400000 ? AUDIO_FRAMES : (DWORD)(-delta * a->rate / TICKS_PER_SEC);
+        memset(dst, 0, count * 4);
+    } else if (count) {
+        const int16_t *src = (const int16_t *)(const void *)data + 2 * a->consumed;
+        for (DWORD i = 0; i < count * 2; ++i) {
+            dst[i] = (int16_t)(src[i] * (int)a->volume / 100);
+        }
+        a->consumed += count;
+    }
+    IMFMediaBuffer_Unlock(a->pending);
+    if (a->consumed >= frames) {
+        IMFMediaBuffer_Release(a->pending);
+        a->pending = NULL;
+    }
+    if (!count) { return true; }
+    WAVEHDR *h = &a->headers[a->slot];
+    h->dwBufferLength = count * 4;
+    if (waveOutWrite(a->device, h, sizeof(*h)) != MMSYSERR_NOERROR) { return false; }
+    a->until += count * TICKS_PER_SEC / a->rate;
+    a->slot = (a->slot + 1) % AUDIO_SLOTS;
+    return true;
+}
+
+void pc_video_pump_audio(pc_video *video, int64_t timestamp)
+{
+    trailer_audio *a = &video->audio;
+    if (!a->device || a->muted || a->paused || timestamp < 0 || timestamp > INT64_MAX / 2) { return; }
+    if (!a->primed) {
+        static const GUID units = {0};
+        PROPVARIANT pos;
+        PropVariantInit(&pos);
+        pos.vt = VT_I8;
+        pos.hVal.QuadPart = timestamp;
+        if (FAILED(IMFSourceReader_SetCurrentPosition(a->reader, &units, &pos))) {
+            close_audio(a);
+            return;
+        }
+        a->primed = true;
+        a->until = timestamp;
+    }
+    if (a->until < timestamp) { a->until = timestamp; }
+    for (unsigned n = 0; n < 32 && a->until - timestamp < 1200000; ++n) {
+        if (a->headers[a->slot].dwFlags & WHDR_INQUEUE) { break; }
+        if (!a->pending && a->eof) { break; }
+        if ((!a->pending && !read_pcm(a)) || (a->pending && !queue_pcm(a))) {
+            close_audio(a);
+            break;
+        }
+    }
+}
+
 pc_status pc_video_open(pc_video_context *context, const char *path, bool loop, uint32_t max_width,
                         pc_video **out_video, pc_video_info *info, uint32_t *os_error)
 {
@@ -513,13 +721,21 @@ pc_status pc_video_open(pc_video_context *context, const char *path, bool loop, 
     if (FAILED(hr) && hr != DXGI_ERROR_DEVICE_REMOVED) {
         hr = open_reader(wide_path, NULL, &video->reader);
     }
-    pc_free(wide_path);
     if (SUCCEEDED(hr)) {
         hr = update_format(video, info);
     }
     if (SUCCEEDED(hr)) {
         hr = limit_output(video, info);
     }
+    if (SUCCEEDED(hr)) {
+        /* Most short previews are silent. Probe without opening a second file. */
+        IMFMediaType *native = NULL;
+        if (SUCCEEDED(IMFSourceReader_GetNativeMediaType(video->reader, AUDIO_STREAM, 0, &native))) {
+            IMFMediaType_Release(native);
+            info->has_audio = open_audio(&video->audio, wide_path);
+        }
+    }
+    pc_free(wide_path);
     if (FAILED(hr)) {
         hr = first_cause(context, hr);
         pc_video_close(video);
@@ -627,6 +843,7 @@ static HRESULT copy_sample(pc_video *video, IMFSample *sample)
 
 static HRESULT seek_reader(pc_video *video, int64_t position)
 {
+    reset_audio(&video->audio);
     static const GUID time_in_100ns = {0}; /* GUID_NULL selects 100 ns units. */
     PROPVARIANT value;
     PropVariantInit(&value);
@@ -714,6 +931,7 @@ void pc_video_close(pc_video *video)
     if (video == NULL) {
         return;
     }
+    close_audio(&video->audio);
     pc_free(video->pixels);
     if (video->reader != NULL) {
         /* Drops queued samples while the decoder still exists. Closing continues if it fails. */

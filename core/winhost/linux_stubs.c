@@ -79,7 +79,8 @@ int32_t pc_host_video_start(uint32_t allow_hardware, uint64_t *out) {
     (void)allow_hardware; (void)out; return PC_ERR_UNSUPPORTED;
 }
 int32_t pc_host_video_stop(uint64_t context) { (void)context; return PC_ERR_UNSUPPORTED; }
-int32_t pc_host_video_open(uint64_t context, const uint8_t *path, uint32_t loop, uint64_t *out) {
+int32_t pc_host_video_open(uint64_t context, const uint8_t *path, uint32_t loop, uint32_t cinema, uint64_t *out) {
+    (void)cinema;
     (void)context; (void)path; (void)loop; (void)out; return PC_ERR_UNSUPPORTED;
 }
 int32_t pc_host_video_next(uint64_t video, uint64_t *out) {
@@ -91,6 +92,9 @@ int32_t pc_host_video_pixels(uint64_t video, uint8_t *output, size_t capacity) {
 int32_t pc_host_video_seek(uint64_t video, int64_t position, uint64_t *out) {
     (void)video; (void)position; (void)out; return PC_ERR_UNSUPPORTED;
 }
+void pc_host_video_audio(uint64_t video, uint32_t muted, uint32_t volume) { (void)video; (void)muted; (void)volume; }
+void pc_host_video_pause(uint64_t video, uint32_t paused) { (void)video; (void)paused; }
+void pc_host_video_pump(uint64_t video, int64_t timestamp) { (void)video; (void)timestamp; }
 void pc_host_video_close(uint64_t video) { (void)video; }
 int32_t pc_host_webview_available(void) { return 0; }
 int32_t pc_host_webview_cancel(void) { return PC_ERR_UNSUPPORTED; }

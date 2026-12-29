@@ -1,0 +1,291 @@
+namespace playcaddy.gui
+
+priv fn movie_fixture() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .View(.Details), 1)
+    live.state.game_full_trailers.insert(3, "full.mp4")
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    live
+}
+
+test "pr36: PiP drag travels below the hero, snaps on release and resizes around the opposite corner" {
+    let size = ui.Size { w: 920.0, h: 780.0 }
+    let base = playcaddy.renderer.Pip {}
+    let moved = base.drag(size, false, 0.0, 900.0, .Move)
+    assert moved.x < 1.0 && moved.y == 1.0
+    let snapped = base.drag(size, false, 0.0, 900.0, .End)
+    assert snapped.x == 1.0 && snapped.y == 1.0
+    let old = snapped.rect(size)
+    let big = snapped.drag(size, true, -416.0, -234.0, .End).rect(size)
+    assert big.w == 640.0 && big.h == 360.0 && big.x + big.w == old.x + old.w && big.y + big.h == old.y + old.h
+    let tiny = snapped.drag(size, true, 600.0, 400.0, .End).rect(size)
+    assert tiny.w == 180.0 && tiny.h == 101.25
+    let left = base.drag(size, false, -1000.0, 1000.0, .End)
+    let resized = left.drag(size, true, 160.0, -90.0, .Move).rect(size)
+    assert resized.x == 12.0 && resized.w == 384.0 && resized.y + resized.h == size.h - 12.0
+    let small = ui.Size { w: 400.0, h: 208.0 }
+    let clamped = left.drag(small, true, 800.0, -450.0, .End).rect(small)
+    assert clamped.h <= 176.0 && clamped.x >= 12.0 && clamped.y >= 12.0 && clamped.w <= 368.0
+}
+
+@tag("gui_native")
+test "pr36: fast_hover on live PiP, real drag, pin save on release, selection reset, hide and restore" {
+    let live = movie_fixture()?
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+    let corner = ui.key("live").child("root").child("corner")
+    let card = corner.child("trailer")
+    let head = card.child("head")
+    let grip = card.child("edge").child("grip")
+    try_drag_pip(mut live, mut scene, card, -250.0, 270.0)?
+    assert live.state.chrome.trailer_player.pip.custom && !live.settings.saved().trailer_pip_pinned
+    dispatch_click(mut live, .SelectGame(2), 5)
+    dispatch_click(mut live, .SelectGame(3), 6)
+    assert !live.state.chrome.trailer_player.pip.custom
+    sweep(mut live, mut scene, [head.child("pin"), head.child("hide"), grip, card.child("foot").child("controls").child("sound")])?
+    try_drag_pip(mut live, mut scene, card, -250.0, 270.0)?
+    click_node(mut live, mut scene, head.child("pin"))?
+    assert live.settings.saved().trailer_pip_pinned && live.settings.saved().trailer_pip_x < 1000
+    let saved = live.drawer.sending.len()
+    try_drag_pip(mut live, mut scene, grip, -160.0, -90.0)?
+    assert live.drawer.sending.len() == saved + 1 && live.settings.saved().trailer_pip_width == 384
+    dispatch_click(mut live, .SelectGame(2), 7)
+    dispatch_click(mut live, .SelectGame(3), 8)
+    assert live.state.chrome.trailer_player.pip == saved_pip(live.settings.saved())
+    click_node(mut live, mut scene, head.child("reset"))?
+    assert !live.settings.saved().trailer_pip_pinned && live.settings.saved().trailer_pip_width == 224
+    click_node(mut live, mut scene, head.child("hide"))?
+    assert live.state.chrome.trailer_player.hidden
+    click_node(mut live, mut scene, corner.child("restore"))?
+    assert !live.state.chrome.trailer_player.hidden
+}
+
+priv fn try_drag_pip(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>, id: ui.Id, dx: f32, dy: f32) fails { NotFound } {
+    settle_scene(live, mut scene)
+    let (x, y) = middle(scene, id)?
+    let saved = live.drawer.sending.len()
+    scene.input_with(mut live, .Down { x, y }, draw_live, live_message)
+    scene.input_with(mut live, .Move { x: x + dx, y: y + dy }, draw_live, live_message)
+    assert live.drawer.sending.len() == saved && live.state.chrome.trailer_player.origin.is_some()
+    scene.input_with(mut live, .Up { x: x + dx, y: y + dy }, draw_live, live_message)
+}
+
+@tag("gui_native")
+test "pr36: speaker has zero Explorer handoff, single video slot upgrades to full on unmute and shares live controls" {
+    let live = movie_fixture()?
+    live.state.microtrailer.active_game_id = .Some(3)
+    let jobs = std.sync.Channel.new<VideoJob>(8)
+    defer std.sync.Channel.release(move jobs)
+    let desk = Shared.new_mutex(VideoDesk {})
+    defer Shared.release_mutex(move desk)
+    let preview = Preview {}
+    let _ = next_picture(mut live, mut preview, jobs, desk, 0)
+    let .Ok(short) = jobs.try_recv() else { fail NotFound {} }
+    assert short.path == "preview.mp4" && desk.with_mutex({ d => d.controls.muted })
+    let before = live.pending.len()
+    dispatch_click(mut live, .Trailer(3, .Mute), 1)
+    assert live.pending.len() == before && !live.state.chrome.trailer_player.muted
+    let _ = next_picture(mut live, mut preview, jobs, desk, 2)
+    let .Ok(full) = jobs.try_recv() else { fail NotFound {} }
+    assert full.path == "full.mp4" && full.full && !full.long && !still_wanted(desk, short.ticket)
+    assert desk.with_mutex({ d => !d.controls.muted && d.wanted == full.ticket })
+    live.focused = false
+    let _ = next_picture(mut live, mut preview, jobs, desk, 3)
+    assert desk.with_mutex({ d => d.controls.muted }) == live.settings.saved().mute_in_background
+    live.focused = true
+    dispatch_click(mut live, .Trailer(3, .Expand), 4)
+    desktop_preview(mut live, 5)
+    let _ = next_picture(mut live, mut preview, jobs, desk, 6)
+    let .Ok(cinema) = jobs.try_recv() else { fail NotFound {} }
+    assert cinema.cinema && !cinema.long && cinema.full && !still_wanted(desk, full.ticket)
+    desk.with_mutex { d => d.report = VideoReport { playing_full: true, position_100ns: 75 * SECOND, duration_100ns: 80 * SECOND, has_audio: true } }
+    let _ = next_picture(mut live, mut preview, jobs, desk, 7)
+    assert live.state.chrome.trailer_player.has_audio
+    key_press(mut live, .Right, ui.Mods {}, 8)
+    assert live.state.chrome.trailer_player.position_100ns == 80 * SECOND
+    key_press(mut live, .Left, ui.Mods {}, 9)
+    let _ = next_picture(mut live, mut preview, jobs, desk, 10)
+    assert desk.with_mutex({ d => d.controls.seek_to_100ns == .Some(70 * SECOND) })
+    desk.with_mutex { d =>
+        d.controls.seek_to_100ns = .None
+        d.report.ended = true
+    }
+    let _ = next_picture(mut live, mut preview, jobs, desk, 11)
+    assert live.state.chrome.trailer_player.ended && live.state.chrome.trailer_player.paused
+    key_press(mut live, .Space, ui.Mods {}, 12)
+    let _ = next_picture(mut live, mut preview, jobs, desk, 13)
+    assert desk.with_mutex({ d => d.controls.seek_to_100ns == .Some(0) && !d.controls.paused && !d.report.ended })
+}
+
+@tag("gui_native")
+test "pr36: cinema modal controls, time, source switch, seek, volume persistence and return to muted PiP" {
+    let live = movie_fixture()?
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+    let zone = live.state.nav.zone
+    let scroll = live.state.nav.scroll_offset_px
+    key_press(mut live, .Enter, ui.Mods { ctrl: true }, 100)
+    let p = live.state.chrome.trailer_player
+    assert p.open && p.prefer_full && !p.muted && p.position_100ns == 0 && p.hud_visible(2599) && !p.hud_visible(2600)
+    assert playcaddy.renderer.trailer_time(75 * SECOND) == "01:15"
+    let player = ui.key("live").child("player")
+    click_node(mut live, mut scene, player.child("canvas"))?
+    assert live.state.chrome.trailer_player.paused
+    key_press(mut live, .Space, ui.Mods {}, 101)
+    assert !live.state.chrome.trailer_player.paused
+    key_press(mut live, .Char('m'), ui.Mods {}, 102)
+    assert live.state.chrome.trailer_player.muted
+    key_press(mut live, .Down, ui.Mods {}, 103)
+    assert live.settings.saved().trailer_volume == 95 && !live.state.chrome.trailer_player.muted
+    assert live.drawer.sending[live.drawer.sending.len() - 1].entries.contains(("audio.trailer_volume", "95"))
+    let dock = player.child("base").child("dock")
+    click_node(mut live, mut scene, dock.child("buttons").child("volume"))?
+    assert live.settings.saved().trailer_volume == 50
+    live.state.chrome.trailer_player.duration_100ns = 90 * SECOND
+    click_node(mut live, mut scene, dock.child("seek"))?
+    assert live.state.chrome.trailer_player.seek_to_100ns == .Some(45 * SECOND)
+    click_node(mut live, mut scene, player.child("head").child("micro"))?
+    assert !live.state.chrome.trailer_player.prefer_full && live.state.chrome.trailer_player.position_100ns == 0
+    key_press(mut live, .F(11), ui.Mods {}, 104)
+    assert live.state.chrome.trailer_player.borderless && !fullscreen(live)
+    click_node(mut live, mut scene, player.child("head").child("pip"))?
+    assert !live.state.chrome.trailer_player.open && !live.state.chrome.trailer_player.hidden && live.state.chrome.trailer_player.muted
+    assert live.state.nav.zone == zone && live.state.nav.scroll_offset_px == scroll
+}
+
+test "pr36: paused slot keeps the final image and skips timers beyond starvation; pad A resumes, B closes" {
+    let live = movie_fixture()?
+    dispatch_click(mut live, .Trailer(3, .Expand), 1)
+    desktop_preview(mut live, 2)
+    live.state.microtrailer.has_frame = true
+    live.state.microtrailer.frame_image = ui.ImageId { raw: 7 }
+    live.state.microtrailer.last_frame_ns = 3
+    gamepad_input(mut live, 0, 4)
+    gamepad_input(mut live, 4096, 5)
+    desktop_preview(mut live, 6)
+    let later = 10_000 * MILLISECOND
+    let _ = live.state.tick_animations(later, 0.01)
+    assert live.state.microtrailer.is_active_for(3) && !live.state.microtrailer.wants_timer_wake()
+    assert live.state.chrome.trailer_player.hud_visible(10_000)
+    gamepad_input(mut live, 0, 10_001)
+    gamepad_input(mut live, 4096, 10_002)
+    desktop_preview(mut live, later + 1)
+    let _ = live.state.tick_animations(later + 2, 0.01)
+    assert live.state.microtrailer.is_active_for(3) && live.state.microtrailer.wants_timer_wake()
+    gamepad_input(mut live, 8192, 10_003)
+    assert !live.state.chrome.trailer_player.open && live.state.chrome.trailer_player.muted
+}
+
+/// The second decoded picture is preroll after a paused seek. Only the first
+/// and fourth may be audible; the third must replace the held picture silently.
+priv layer PlayerProbe(desk: view Shared<Mutex<VideoDesk>>, trace: view Mutex<Vec<i64>>): playcaddy.winshim.PlatformHost needs { playcaddy.winshim.PlatformHost } {
+    fn video_audio(_video: playcaddy.winshim.VideoHandle, muted: bool, volume: u32) {
+        assert !muted && volume == 43
+        trace.with { t => t.push(-1) }
+    }
+    fn video_pause(_video: playcaddy.winshim.VideoHandle, paused: bool) {
+        trace.with { t => t.push(if paused { -2 } else { -3 }) }
+    }
+    fn video_seek(_video: playcaddy.winshim.VideoHandle, position: i64) fails { playcaddy.winshim.HostError } {
+        assert position == 10 * SECOND
+        trace.with { t => t.push(-4) }
+    }
+    fn video_pump(_video: playcaddy.winshim.VideoHandle, time: i64) {
+        trace.with { t => t.push(time / SECOND) }
+        desk.with_mutex { d =>
+            if time == 0 {
+                d.controls.paused = true
+                d.controls.seek_to_100ns = .Some(10 * SECOND)
+            } else { d.wanted = 0 }
+        }
+    }
+    fn video_next_frame(_video: playcaddy.winshim.VideoHandle, mut pixels: std.bytes.Bytes) -> Option<playcaddy.winshim.VideoFrameMeta> fails { playcaddy.winshim.HostError } {
+        let at = trace.with { t =>
+            let index = t.filter({ entry => entry >= 100 }).len()
+            t.push(100 + index.to_i64())
+            index
+        }
+        if at == 3 { assert desk.with_mutex({ d => d.report.position_100ns == 10 * SECOND && d.frame.is_some() }) }
+        pixels = std.bytes.Bytes.from_vec(Vec.filled<u8>(32, 1u8))
+        let times: Vec<i64> = [0, 9000, 10000, 11000]
+        .Some(frame_at(times[at]))
+    }
+    ..
+}
+
+@tag("gui_native")
+test "pr36: video worker sends gain, seeks past preroll, pauses audio and resumes on the same handle" {
+    let desk = Shared.new_mutex(VideoDesk { wanted: 1, controls: VideoControls { muted: false, volume_pct: 43 } })
+    defer Shared.release_mutex(move desk)
+    let trace: Mutex<Vec<i64>> = Mutex.new([])
+    defer { let _ = Mutex.into_inner(move trace) }
+    let info = playcaddy.winshim.VideoInfo { width: 4, height: 2, fps_numerator: 1, fps_denominator: 1, duration: 12 * SECOND, uses_d3d11: true, has_audio: true }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        scope {
+            let resume = fork {
+                for _ in 0..400u64 {
+                    if desk.with_mutex({ d => d.controls.paused && d.report.position_100ns == 10 * SECOND && d.frame.is_some() }) { break }
+                    a_moment()
+                }
+                desk.with_mutex { d => d.controls.paused = false }
+            }
+            provide { playcaddy.winshim.PlatformHost.Mock(.Opens(info)), PlayerProbe(desk, trace) } {
+                assert play_video(playcaddy.winshim.VideoContextHandle { id: 1 }, VideoJob { ticket: 1, cinema: true, full: true, path: "C:/media/full.mp4" }, desk)
+            }
+            std.tasks.Task.join_ok(move resume)
+        }
+    }
+    assert trace.with({ t => t.clone() }) == [-1, 100, 0, -4, -2, 101, 102, -3, 103, 11]
+}
+
+@tag("gui_native")
+test "pr36: cinema video end holds the last decoded frame until replay seeks to zero" {
+    let desk = Shared.new_mutex(VideoDesk { wanted: 1 })
+    defer Shared.release_mutex(move desk)
+    let told: Mutex<Vec<i64>> = Mutex.new([])
+    defer { let _ = Mutex.into_inner(move told) }
+    let at: Mutex<i64> = Mutex.new(0)
+    defer { let _ = Mutex.into_inner(move at) }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        scope {
+            let replay = fork {
+                for _ in 0..400u64 {
+                    if desk.with_mutex({ d => d.report.ended }) { break }
+                    a_moment()
+                }
+                desk.with_mutex { d =>
+                    assert d.report.ended && d.frame.is_some()
+                    publish_controls(mut d, VideoControls { seek_to_100ns: .Some(0) })
+                }
+                for _ in 0..400u64 {
+                    if desk.with_mutex({ d => d.report.ended }) { break }
+                    a_moment()
+                }
+                desk.with_mutex { d => d.wanted = 0 }
+            }
+            provide { playcaddy.winshim.PlatformHost.Mock(.Healthy), Trailer(told, at, desk, SECOND) } {
+                assert play_video(playcaddy.winshim.VideoContextHandle { id: 1 }, VideoJob { ticket: 1, cinema: true, full: true, path: "C:/media/full.mp4" }, desk)
+            }
+            std.tasks.Task.join_ok(move replay)
+        }
+    }
+    assert told.with({ t => t.clone() }) == [0, 0, 0]
+    assert desk.with_mutex({ d => d.report.ended && d.frame.is_some() })
+}
+
+@tag("gui_native")
+test "pr36: queued launch silences the trailer before Playing and retires the decoder ticket" {
+    let live = movie_fixture()?
+    dispatch_click(mut live, .Trailer(3, .Expand), 1)
+    desktop_preview(mut live, 2)
+    let preview = Preview { ticket: 1, game: .Some(3), cinema: true, full: true }
+    let desk = Shared.new_mutex(VideoDesk { wanted: 1, controls: VideoControls { muted: false } })
+    defer Shared.release_mutex(move desk)
+    let work = std.sync.Channel.new<Work>(16)
+    defer std.sync.Channel.release(move work)
+    let art = std.sync.Channel.new<ArtJob>(1)
+    defer std.sync.Channel.release(move art)
+    let boot = BootWrite {}
+    live.pending.push(.Link(.LaunchGame("3")))
+    flush_commands(mut live, work, mut boot, art)
+    send_player_input(mut live, mut preview, desk)
+    assert !still_wanted(desk, 1) && live.state.chrome.trailer_player.muted && !live.state.chrome.trailer_player.open
+}

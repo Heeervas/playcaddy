@@ -865,6 +865,7 @@ int32_t pc_host_registry(uint32_t for_all, uint32_t inside, const uint8_t *key, 
 typedef struct host_video {
     pc_video *video;
     pc_video_frame frame;
+    bool cinema;
     uint32_t step; /* One of every `step` pixels is kept, in both directions. */
 } host_video;
 
@@ -889,17 +890,18 @@ int32_t pc_host_video_stop(uint64_t context)
     return pc_video_context_destroy((pc_video_context *)(uintptr_t)context);
 }
 
-/* out: video, width, height, frames, per seconds, duration, decoded by the GPU, error. */
-int32_t pc_host_video_open(uint64_t context, const uint8_t *path, uint32_t loop, uint64_t *out)
+/* out: video, width, height, frames, per seconds, duration, decoded by the GPU, error, audio. */
+int32_t pc_host_video_open(uint64_t context, const uint8_t *path, uint32_t loop, uint32_t cinema, uint64_t *out)
 {
     host_video *opened = calloc(1, sizeof(*opened));
     if (opened == NULL) {
         return PC_ERR_OUT_OF_MEMORY;
     }
+    opened->cinema = cinema != 0;
     pc_video_info info = {0};
     uint32_t os_error = 0;
     pc_status status = pc_video_open((pc_video_context *)(uintptr_t)context, (const char *)path,
-                                     loop != 0, MAX_PREVIEW_WIDTH, &opened->video, &info, &os_error);
+                                     loop != 0, cinema ? 1920u : MAX_PREVIEW_WIDTH, &opened->video, &info, &os_error);
     if (status != PC_OK) {
         free(opened);
         opened = NULL;
@@ -911,6 +913,7 @@ int32_t pc_host_video_open(uint64_t context, const uint8_t *path, uint32_t loop,
     out[4] = info.fps_denominator;
     out[5] = (uint64_t)info.duration;
     out[6] = info.uses_d3d11;
+    out[8] = info.has_audio;
     out[7] = os_error;
     return status;
 }
@@ -922,8 +925,8 @@ int32_t pc_host_video_next(uint64_t video, uint64_t *out)
     uint32_t os_error = 0;
     pc_status status = pc_video_next_frame(opened->video, &opened->frame, &os_error);
     uint32_t step = 1;
-    while ((opened->frame.width + step - 1) / step > MAX_PREVIEW_WIDTH ||
-           (opened->frame.height + step - 1) / step > MAX_PREVIEW_HEIGHT) {
+    while (!opened->cinema && ((opened->frame.width + step - 1) / step > MAX_PREVIEW_WIDTH ||
+           (opened->frame.height + step - 1) / step > MAX_PREVIEW_HEIGHT)) {
         step++;
     }
     opened->step = step;
@@ -966,6 +969,21 @@ int32_t pc_host_video_seek(uint64_t video, int64_t position, uint64_t *out)
     pc_status status = pc_video_seek(video_of(video)->video, position, &os_error);
     out[0] = os_error;
     return status;
+}
+
+void pc_host_video_audio(uint64_t video, uint32_t muted, uint32_t volume)
+{
+    pc_video_set_audio(video_of(video)->video, muted != 0, volume);
+}
+
+void pc_host_video_pause(uint64_t video, uint32_t paused)
+{
+    pc_video_set_paused(video_of(video)->video, paused != 0);
+}
+
+void pc_host_video_pump(uint64_t video, int64_t timestamp)
+{
+    pc_video_pump_audio(video_of(video)->video, timestamp);
 }
 
 void pc_host_video_close(uint64_t video)

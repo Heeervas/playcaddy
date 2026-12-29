@@ -1,0 +1,149 @@
+namespace playcaddy.renderer
+
+@derive(Copy, Eq)
+pub enum TrailerAction {
+    Play, Mute, Expand, Close, Return, Borderless, Source(bool),
+    Pin, Reset, Hide, Restore, Drag(bool, ui.DragEvent),
+    Skip(bool), Volume(bool), Slide(bool, ui.DragEvent),
+}
+
+@derive(Eq)
+pub struct TrailerPlayer {
+    pub pip: Pip = Pip {},
+    pub origin: Option<Pip> = .None,
+    pub last_tap: Option<u64> = .None,
+    pub hidden: bool = false,
+    pub open: bool = false,
+    pub manual: bool = false,
+    pub paused: bool = false,
+    pub muted: bool = true,
+    pub volume: u64 = 100,
+    pub prefer_full: bool = false,
+    pub borderless: bool = false,
+    pub hud: bool = true,
+    pub wake_ms: u64 = 0,
+    pub sliding: bool = false,
+    pub seek_to_100ns: Option<i64> = .None,
+    pub position_100ns: i64 = 0,
+    pub duration_100ns: i64 = 0,
+    pub has_audio: bool = false,
+    pub playing_full: bool = false,
+    pub ended: bool = false,
+    pub failed: bool = false,
+    pub retry: bool = false,
+    pub aspect: f32 = TRAILER_SHAPE,
+}
+
+pub fn TrailerPlayer.hud_visible(p: TrailerPlayer, now: u64) -> bool {
+    p.paused || p.ended || p.sliding || p.failed || now.saturating_sub(p.wake_ms) < 2500
+}
+
+pub fn trailer_time(ticks: i64) -> str {
+    let seconds = std.num.max(0, ticks) / 10_000_000
+    let minutes = seconds / 60
+    let m = if minutes < 10 { "0$minutes" } else { "$minutes" }
+    let s = seconds % 60
+    if s < 10 { "$m:0$s" } else { "$m:$s" }
+}
+
+priv fn trailer_button(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, id: i64, key: str, glyph: str,
+    label: str, action: TrailerAction, width: f32 = 32.0, active: bool = false) {
+    let accent = ink_to_ui_color(t.palette.accent)
+    let bg = if active { accent } else { ui.Color.srgb(16, 17, 24, 0.8) }
+    let face = if width == 32.0 { FACE_ICONS } else { FACE_STRONG }
+    let contrast = ink_to_ui_color(t.palette.accent_text)
+    let fg = if active { contrast } else { ui.Color.srgb(245, 246, 252, 1.0) }
+    let style = v.style(ui.Style { radius: 16.0, bg: .Some(bg), hover_bg: .Some(accent) })
+    v.row(key, ui.Box { w: .Fixed(width), h: .Fixed(32.0), align: .Center, justify: .Center, style }) { v =>
+        v.on_click(.Trailer(id, action))
+        v.describe_label(label)
+        v.text("glyph", glyph, v.style(ui.Style { font: type_font(t, if width == 32.0 { 1.0 } else { 0.88 }, face),
+            color: .Some(fg), inherit_hover: true, hover_color: .Some(contrast) }))
+    }
+}
+
+priv fn trailer_play_button(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, id: i64, p: TrailerPlayer) {
+    trailer_button(mut v, t, id, "play", if p.paused { "\u{E768}" } else { "\u{E769}" },
+        if p.ended { "Repetir" } else if p.paused { "Reproducir" } else { "Pausa" }, .Play)
+}
+
+priv fn trailer_sound_button(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, id: i64, p: TrailerPlayer) {
+    let quiet = p.muted || p.volume == 0
+    trailer_button(mut v, t, id, "sound", if quiet { "\u{E74F}" } else { "\u{E767}" },
+        if quiet { "Activar sonido" } else { "Silenciar" }, .Mute)
+}
+
+priv fn trailer_track(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, id: i64, volume: bool, ratio: f32, width: f32) {
+    let share = std.f32.clamp(ratio, 0.0, 1.0)
+    let accent = ink_to_ui_color(t.palette.accent)
+    let dot = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), inherit_hover: true, hover_bg: .Some(accent) })
+    v.stack(if volume { "volume" } else { "seek" }, ui.Box { w: .Fixed(width), h: .Fixed(32.0) }) { v =>
+        v.describe_label(if volume { "Volumen" } else { "Posición" })
+        v.describe_range(share * 100.0, 0.0, 100.0, true, true)
+        v.on_drag { ev => .Some(.Trailer(id, .Slide(volume, ev))) }
+        v.col("line", ui.Box { h: .Fill, justify: .Center }) { v => meter(mut v, look, "track", share, width, 4.0, accent) }
+        v.row("grip", ui.Box { h: .Fill, align: .Center }) { v =>
+            v.spacer("before", .Fixed(share * (width - 12.0)), .Fixed(1.0))
+            v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot })
+        }
+    }
+}
+
+priv fn draw_trailer_player(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, mut v: ui.View<RendererMsg>) {
+    let .Some(g) = s.games.get_view(s.nav.selected_index) else { return }
+    let id = g.id
+    let p = s.chrome.trailer_player
+    let w = v.width()
+    let h = v.height()
+    let white = ui.Color.srgb(244, 246, 252, 1.0)
+    let dark = ui.Color.srgb(5, 5, 8, 0.96)
+    let style = v.style(ui.Style { bg: .Some(dark), overlay: true, blocks_input: true, clip_children: true })
+    v.stack("player", ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { v =>
+        v.row("canvas", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+            v.on_click(.Trailer(id, .Play))
+            v.describe_label("Reproducir o pausar")
+            if s.microtrailer.is_active_for(id) {
+                let width = std.f32.min(w, h * p.aspect)
+                v.image("video", ui.Size { w: width, h: width / p.aspect }, s.microtrailer.frame_image)
+            } else {
+                v.text("status", if p.failed { "No se pudo reproducir el vídeo" } else { "Cargando…" }, ink_text(mut v, white, type_font(t, 1.0, FACE_STRONG)))
+            }
+        }
+        if !p.hud { return }
+        let clear = dark.with_alpha(0.0)
+        let look = make_look(t, mut v)
+        let both = s.game_full_trailers.contains(id) && s.game_microtrailers.contains(id)
+        let font = type_font(t, 1.15, FACE_STRONG)
+        let side: f32 = if w < 660.0 { 12.0 } else { 36.0 }
+        v.row("head", ui.Box { h: .Fixed(112.0), align: .Center, gap: 8.0, pad: ui.Insets { left: side, right: side, top: 24.0 }, style: ramp(mut v, dark, clear, true) }) { v =>
+            let title = one_line(mut v, g.name, font, std.f32.max(1.0, w - side * 2.0 - (if both { 340.0 } else { 100.0 })))
+            v.text_box("title", title, .Fill, .Fixed(32.0), ink_text(mut v, white, font))
+            if both {
+                trailer_button(mut v, t, id, "full", "Tráiler", "Tráiler", .Source(true), 86.0, p.prefer_full)
+                trailer_button(mut v, t, id, "micro", "Microtráiler", "Microtráiler", .Source(false), 116.0, !p.prefer_full)
+            }
+            trailer_button(mut v, t, id, "pip", "\u{E73F}", "Volver a PiP", .Return)
+            trailer_button(mut v, t, id, "close", "\u{E711}", "Cerrar · Esc", .Close)
+        }
+        v.col("base", ui.Box { h: .Fill, justify: .End }) { v =>
+            v.col("dock", ui.Box { h: .Fixed(148.0), justify: .End, pad: ui.Insets.xy(side, 20.0), style: ramp(mut v, clear, dark, true) }) { v =>
+                let duration = if p.duration_100ns > 0 { trailer_time(p.duration_100ns) } else { "--:--" }
+                let time = "${trailer_time(p.position_100ns)} / $duration"
+                let share = if p.duration_100ns > 0 { p.position_100ns.to_f32() / p.duration_100ns.to_f32() } else { 0.0 }
+                let caption = if p.duration_100ns > 0 && !p.has_audio { "$time   ·   Sin audio" } else { time }
+                v.text("time", caption, ink_text(mut v, white, type_font(t, 0.9, FACE_STRONG)))
+                trailer_track(mut v, t, look, id, false, share, std.f32.max(16.0, w - side * 2.0))
+                v.row("buttons", ui.Box { align: .Center, gap: 8.0 }) { v =>
+                    trailer_play_button(mut v, t, id, p)
+                    trailer_button(mut v, t, id, "back", "−10 s", "Retroceder diez segundos", .Skip(false), 62.0)
+                    trailer_button(mut v, t, id, "ahead", "+10 s", "Avanzar diez segundos", .Skip(true), 62.0)
+                    v.spacer("space", .Fill, .Fixed(1.0))
+                    trailer_sound_button(mut v, t, id, p)
+                    trailer_track(mut v, t, look, id, true, p.volume.to_f32() / 100.0, std.f32.clamp(w * 0.17, 60.0, 156.0))
+                    if w > 500.0 { v.text("level", "${p.volume}%", ink_text(mut v, white, type_font(t, 0.9, FACE_STRONG))) }
+                    trailer_button(mut v, t, id, "screen", if p.borderless { "\u{E73F}" } else { "\u{E740}" }, "Pantalla completa · F11", .Borderless)
+                }
+            }
+        }
+    }
+}

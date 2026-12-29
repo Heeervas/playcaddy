@@ -42,6 +42,15 @@ priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bo
     if event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_SCROLL || event.kind == ui.engine.EV_KEY {
         live.art.last_interaction_ns = now
     }
+    if live.state.chrome.trailer_player.open {
+        if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN { live.state.chrome.trailer_player.wake_ms = ms }
+        if event.kind == ui.engine.EV_SCROLL {
+            let delta = if event.b != 0 { event.b } else { event.a }
+            if live.focused && delta != 0 && live.pending.len() < 64 { player_key(mut live, if delta < 0 { .Down } else { .Up }, ms) }
+            return true
+        }
+        if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN { return false }
+    }
     if event.kind == ui.engine.EV_QUIT {
         // With this mark Windows itself is closing: nothing may hold it.
         if event.mods & 1 != 0 { live.quit = true } else { want_quit(mut live, ms) }
@@ -86,7 +95,11 @@ priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bo
         live.launching = .None
         live.wait_neutral = true
         live.focused = event.kind == ui.engine.EV_FOCUS
-        if !live.focused { live.drawer.power = .None }
+        if !live.focused {
+            live.drawer.power = .None
+            live.state.chrome.trailer_player.origin = .None
+            live.state.chrome.trailer_player.sliding = false
+        }
         live.state.grip = .None
         live.full.set_window_focused(live.focused && fullscreen(live), ms)
     } else if event.kind == ui.engine.EV_KEY_UP && event.a > 0 {
@@ -117,6 +130,7 @@ priv struct WindowLoop {
     text: ui.OutlineText = ui.OutlineText { advance: 8.5 },
     /// What putting up the preview's frame took in this turn, which counts as part of drawing it.
     uploading: u64 = 0,
+    player_borderless: bool = false,
     events: Vec<ui.engine.HostEvent>,
     previous: u64,
 }
@@ -137,6 +151,7 @@ priv fn turn_with_preview(mut live: Live, mut sh: ui.Window, mut window: WindowL
     // Windows waits for the graphics card to put a picture up. Now it has finished the one before.
     window.uploading = follow_preview(mut live, mut sh, mut preview, videos, screen)
     take_turn(mut live, mut sh, mut window, n, work, updates, art_work, art_done, bridge)
+    send_player_input(mut live, mut preview, screen)
 }
 
 // One turn of the window: input, worker updates, media requests, present.
@@ -159,7 +174,32 @@ priv fn tick_shell(mut live: Live, ms: u64) {
 priv fn desktop_preview(mut live: Live, now: u64) {
     if fullscreen(live) { return }
     let s = live.state
-    let visible = live.focused && !live.offscreen && !preview_covered(live) && !s.nav.activity_open && s.playing_game_id.is_none()
+    let player = s.chrome.trailer_player
+    let details = s.chrome.view == .Details && s.chrome.page == .Library
+    if player.manual && details && !live.offscreen && !preview_covered(live) && !s.nav.activity_open && s.playing_game_id.is_none()
+        && (player.open || s.nav.layout.details_width >= playcaddy.renderer.TRAILER_FROM) && s.nav.selected_id is .Some(id) && s.has_trailer(id) {
+        if s.microtrailer.suppressed_game_id == .Some(id) {
+            if !player.failed {
+                live.state.chrome.trailer_player.failed = true
+                live.state.chrome.trailer_player.paused = true
+                live.state.frame.mark_dirty()
+            }
+            return
+        }
+        let held = player.paused && (s.microtrailer.has_frame || player.failed)
+        if s.microtrailer.active_game_id != .Some(id) {
+            live.state.microtrailer.reset_target()
+            live.state.microtrailer.active_game_id = .Some(id)
+            live.state.microtrailer.activated_at_ns = now
+        } else if s.microtrailer.held && !held {
+            // Paused time is not decoder starvation.
+            live.state.microtrailer.last_frame_ns = now
+        }
+        live.state.microtrailer.manual = true
+        live.state.microtrailer.held = held
+        return
+    }
+    let visible = !player.hidden && live.focused && !live.offscreen && !preview_covered(live) && !s.nav.activity_open && s.playing_game_id.is_none()
         && s.chrome.page == .Library && !s.chrome.bulk.active && ((s.chrome.view == .Grid && grid_preview_visible(s))
             || (s.chrome.view == .Details && s.nav.layout.details_width >= playcaddy.renderer.TRAILER_FROM))
     let target: Option<i64> = if visible { s.nav.selected_id } else { .None }
@@ -257,6 +297,16 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
     let dt = std.f32.min(0.1, (now - window.previous).to_f32() / 1_000_000_000.0)
     window.previous = now
     desktop_preview(mut live, now)
+    let borderless = live.state.chrome.trailer_player.borderless
+    let player = live.state.chrome.trailer_player
+    if player.open && player.hud != player.hud_visible(ms) {
+        live.state.chrome.trailer_player.hud = !player.hud
+        live.state.frame.mark_dirty()
+    }
+    if window.player_borderless != borderless {
+        if !fullscreen(live) { set_window_mode(mut live, mut sh, borderless) }
+        window.player_borderless = borderless
+    }
     present_live(mut live, mut window.scene, mut sh, now, dt, window.uploading + art_time)
 }
 
@@ -274,6 +324,11 @@ priv fn flush_commands(mut live: Live, work: std.sync.Channel<Work>, mut boot: B
     live.host.asks.reverse()
     live.pending.reverse()
     while (try live.pending.pop()).ok() is .Some(command) {
+        if command is .Link(.LaunchGame(_)) | .LaunchAction { .. } {
+            reset_trailer(mut live)
+            live.state.microtrailer.reset_target()
+            live.state.frame.mark_dirty()
+        }
         let setting = command is .Drawer(.Settings(_))
         if setting {
             if boot.phase == .Failed {
@@ -650,9 +705,11 @@ priv fn visible_window(mut live: Live, mut sh: ui.Window, mut life: Lifecycle, t
             if window_action(mut live, sh, mut window.life) { break }
         }
     }
+    leave_preview(screen)
+    if window.player_borderless { set_window_mode(mut live, mut sh, false) }
+    reset_trailer(mut live)
     if std.os.target() is .Windows { Feedback.hide(sh.core.host_handle()) }
     life = window.life
-    leave_preview(screen)
     silence()
     brand_icon_clear(sh.core.host_handle())
     if std.os.target() is .Windows { let _ = Feedback.pointer(1) }

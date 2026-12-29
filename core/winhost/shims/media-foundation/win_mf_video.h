@@ -1,5 +1,5 @@
 /*
- * Silent video decoding (MP4 with H.264, or HEVC when its codec is installed) through a Media
+ * Video and optional PCM audio decoding (MP4 with H.264, or HEVC when its codec is installed) through a Media
  * Foundation source reader. Frames are delivered in system memory as BGRA.
  */
 #ifndef PC_WIN_MF_VIDEO_H
@@ -31,6 +31,7 @@ typedef struct pc_video_info {
      * Windows can still choose a software decoder for a codec that the GPU does not support.
      */
     bool uses_d3d11;
+    bool has_audio;
 } pc_video_info;
 
 typedef struct pc_video_frame {
@@ -75,6 +76,11 @@ pc_status pc_video_next_frame(pc_video *video, pc_video_frame *frame, uint32_t *
 
 /* Seeks to the key frame at or before `position`. */
 pc_status pc_video_seek(pc_video *video, int64_t position, uint32_t *os_error);
+
+/* Worker-only. Pump at presentation time, not when decoding the next (future) frame. */
+void pc_video_set_audio(pc_video *video, bool muted, uint32_t volume_pct);
+void pc_video_set_paused(pc_video *video, bool paused);
+void pc_video_pump_audio(pc_video *video, int64_t timestamp);
 
 /* NULL is allowed. */
 void pc_video_close(pc_video *video);

@@ -99,10 +99,9 @@ priv fn draw_hero(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, w: 
     v.stack("hero", ui.Box { h: .Fixed(h), style: frame }) { v =>
         let .Some(g) = s.games.get_view(s.nav.selected_index) else { return }
         let trailer = w >= TRAILER_FROM && s.has_trailer(g.id)
-        let expanded = trailer && s.chrome.trailer_expanded && s.microtrailer.is_active_for(g.id)
         let _ = ambient(s, t, g.id, ui.Size { w, h }, 0.0, mut v)
         let sharp = if s.game_backdrops.contains(g.id) { hero_art_width(w, h) } else { w }
-        if !expanded && s.art.hero_for(g.id) is .Some(art) {
+        if s.art.hero_for(g.id) is .Some(art) {
             v.row("right", ui.Box { h: .Fill, justify: .End }) { v =>
                 v.stack("picture", ui.Box { w: .Fixed(sharp), h: .Fill }) { v =>
                     v.image_styled("art-${g.id}", ui.Size { w: sharp, h }, art, v.style(ui.Style { fade_enter: t.effects.motion }))
@@ -111,22 +110,16 @@ priv fn draw_hero(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, w: 
         }
         // A stronger scrim only where a full-bleed (unfeathered) photo runs behind the type.
         let clear = ground.with_alpha(0.0)
-        let wash = if sharp == w && !expanded { 0.88f32 } else { 0.45f32 }
+        let wash = if sharp == w { 0.88f32 } else { 0.45f32 }
         v.rect("side", ui.Box { w: .Fixed(w * 0.68), h: .Fill, style: ramp(mut v, ground.with_alpha(wash), clear, false) })
         v.rect("top", ui.Box { h: .Fixed(32.0), style: ramp(mut v, ground, clear, true) })
         v.col("floor", ui.Box { h: .Fill, justify: .End }) { v =>
             v.rect("shade", ui.Box { h: .Fixed(h * 0.43), style: ramp(mut v, clear, ink_to_ui_color(t.palette.surface_raised.opaque()), true) })
         }
-        if expanded {
-            let video = std.f32.min(w * 0.56, h * TRAILER_SHAPE)
-            v.row("expanded", ui.Box { h: .Fill, justify: .End, align: .Center }) { v =>
-                v.image_styled("video", ui.Size { w: video, h: video / TRAILER_SHAPE }, s.microtrailer.frame_image, v.style(ui.Style { radius: 10.0, fade_enter: t.effects.motion }))
-            }
-        }
         let bottom = std.f32.min(44.0, h * 0.08)
         v.col("copy", ui.Box { h: .Fill, justify: .End, gap: std.f32.min(26.0, h * 0.045), pad: ui.Insets { left: EDGE, top: bottom, right: 24.0, bottom } }) { v =>
             let info = s.hero_info(g)
-            if trailer && (w < 820.0 || (expanded && w < 1250.0)) { info.last = "" }
+            if trailer && w < 820.0 { info.last = "" }
             if !info.eyebrow.is_empty() {
                 let eyebrow = v.style(ui.Style { color: .Some(ui.Color.srgb(228, 230, 237, 1.0)), font: type_font(t, 0.8, FACE_STRONG) })
                 v.text("eyebrow", info.eyebrow, eyebrow)
@@ -135,7 +128,6 @@ priv fn draw_hero(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, w: 
             draw_logo(s, t, g, if alone { w * 0.84 } else { std.f32.min(w * 0.40, 640.0) }, h * (if alone { 0.60 } else { 0.42 }), mut v)
             draw_hero_actions(info, t, g, s.chrome.dressed, mut v)
         }
-        if trailer { trailer_corner(s, t, g, w, h, expanded, mut v) }
     }
 }
 
@@ -413,42 +405,111 @@ pub fn monogram(t: playcaddy.theme_engine.ResolvedTheme, name: str, size: f32, m
 pub const TRAILER_FROM: f32 = 720.0
 pub const TRAILER_SHAPE: f32 = 16.0 / 9.0
 
-/// Keep a still under the controls until the decoder has actually delivered a frame.
-priv fn trailer_corner(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, g: playcaddy.model.GameSummary, width: f32, height: f32, expanded: bool, mut v: ui.View<RendererMsg>) {
-    let w = std.f32.clamp(width * 0.21, 164.0, 224.0)
-    let h = if expanded { 40.0 } else { w / TRAILER_SHAPE }
+/// Coordinates are relative to the Details pane below the toolbar. Keep fractional
+/// travel until persistence so an anchored resize never accumulates rounding error.
+@derive(Copy, Eq)
+pub struct Pip {
+    pub custom: bool = false,
+    pub pinned: bool = false,
+    pub x: f32 = 1.0,
+    pub y: f32 = 1.0,
+    pub width: f32 = 224.0,
+}
+
+priv fn pip_limit(size: ui.Size) -> f32 {
+    std.f32.min(640.0, std.f32.min(size.w - 32.0, (size.h - 32.0) * TRAILER_SHAPE))
+}
+
+pub fn Pip.rect(p: Pip, size: ui.Size) -> ui.Rect {
+    let w = std.f32.min(p.width, pip_limit(size))
+    let h = w / TRAILER_SHAPE
+    let hero = hero_height(playcaddy.theme_engine.Viewport { width: size.w, height: size.h + 56.0 })
+    let x = if p.custom { 12.0 + (size.w - w - 24.0) * p.x } else { size.w - w - 16.0 }
+    let y = if p.custom { 12.0 + (size.h - h - 24.0) * p.y } else { BAR + hero - h - 16.0 }
+    ui.Rect { x, y: std.f32.clamp(y, 12.0, size.h - h - 12.0), w, h }
+}
+
+priv fn pip_axis(at: f32, travel: f32, snap: bool) -> f32 {
+    if snap && at <= 26.0 { return 0.0 }
+    if snap && at >= travel - 2.0 { return 1.0 }
+    std.f32.clamp((at - 12.0) / travel, 0.0, 1.0)
+}
+
+/// The pressed corner stays the same even when the centre crosses the midline.
+pub fn Pip.drag(p: Pip, size: ui.Size, resize: bool, dx: f32, dy: f32, phase: ui.DragKind) -> Pip {
+    if pip_limit(size) < 180.0 { return p }
+    let r = p.rect(size)
+    let (x, y, w) = (r.x + dx, r.y + dy, r.w)
+    if resize {
+        let left = r.x + r.w * 0.5 >= size.w * 0.5
+        let top = r.y > 32.0
+        let across = if left { r.x + r.w - 12.0 } else { size.w - r.x - 12.0 }
+        let down = if top { r.y + r.h - 12.0 } else { size.h - r.y - 12.0 }
+        let limit = std.f32.min(pip_limit(size), std.f32.min(across, down * TRAILER_SHAPE))
+        let delta = (if left { -dx } else { dx }) + (if top { -dy } else { dy }) / TRAILER_SHAPE
+        w = std.f32.clamp(r.w + delta / (1.0 + 1.0 / (TRAILER_SHAPE * TRAILER_SHAPE)), 180.0, limit)
+        x = if left { r.x + r.w - w } else { r.x }
+        y = if top { r.y + r.h - w / TRAILER_SHAPE } else { r.y }
+    }
+    let snap = phase == .End && !resize
+    Pip { custom: true, pinned: p.pinned, width: w, x: pip_axis(x, size.w - w - 24.0, snap),
+        y: pip_axis(y, size.h - w / TRAILER_SHAPE - 24.0, snap) }
+}
+
+priv fn draw_pip(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, sol: playcaddy.theme_engine.LayoutSolution, mut v: ui.View<RendererMsg>) {
+    let p = s.chrome.trailer_player
+    let size = ui.Size { w: sol.details_width, h: v.height() - 56.0 }
+    if p.open || size.w < TRAILER_FROM || pip_limit(size) < 180.0 { return }
+    let .Some(g) = s.games.get_view(s.nav.selected_index) else { return }
+    if !s.has_trailer(g.id) { return }
+    let id = g.id
+    let r = if p.hidden { Pip {}.rect(size) } else { p.pip.rect(size) }
+    let x = sol.sidebar_width + sol.grid_width + r.x
+    let y = 56.0 + r.y
     let accent = ink_to_ui_color(t.palette.accent)
     let white = ui.Color.srgb(255, 255, 255, 1.0)
-    let dark = ui.Color.srgb(9, 12, 19, 1.0)
-    let card = v.style(ui.Style { radius: 10.0, clip_children: true, gradient: .Some(cloth(t, g.id)),
+    let card = v.style(ui.Style { radius: 10.0, clip_children: true, gradient: .Some(cloth(t, id)),
         border_w: 1.0, border: .Some(white.with_alpha(0.35)), hover_border: .Some(accent),
         shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: 0.42 })
-    let sound = v.style(ui.Style { radius: 16.0, bg: .Some(dark.with_alpha(0.65)), hover_bg: .Some(accent) })
-    let speaker = v.style(ui.Style { font: type_font(t, 1.0, FACE_ICONS), color: .Some(white), inherit_hover: true, hover_color: .Some(ink_to_ui_color(t.palette.accent_text)) })
-    let label = if expanded { "Minimizar ↙" } else { "Tráiler ↗" }
-    v.row("corner", ui.Box { h: .Fixed(height), align: .End, justify: .End, pad: ui.Insets.all(16.0) }) { v =>
-        v.stack("trailer", ui.Box { w: .Fixed(w), h: .Fixed(h), style: card }) { v =>
-            v.on_click(.ToggleTrailer(g.id))
-            v.describe_label(label)
-            if !expanded {
-                let size = ui.Size { w, h }
-                let rounded = v.style(ui.Style { radius: 10.0 })
-                if s.microtrailer.is_active_for(g.id) { v.image_styled("video", size, s.microtrailer.frame_image, rounded) }
-                else if s.art.hero_for(g.id) is .Some(art) && s.game_backdrops.contains(g.id) { v.image_styled("still", size, art, rounded) }
-                else if s.picture(.Thumb, g.id) is .Some(cover) {
-                    v.row("still", ui.Box { h: .Fill, justify: .Center }) { v => v.image("cover", ui.Size { w: h * 0.75, h }, cover) }
-                } else { monogram(t, g.name, 32.0, mut v) }
+    if p.hidden {
+        v.row("corner", ui.Box { h: .Fill, pad: ui.Insets { left: x + r.w - 96.0, top: y + r.h - 32.0 } }) { v =>
+            trailer_button(mut v, t, id, "restore", "Tráiler", "Mostrar tráiler", .Restore, 96.0)
+        }
+        return
+    }
+    let origin = p.origin ?? p.pip
+    let anchor = origin.rect(size)
+    let left = anchor.x + anchor.w * 0.5 >= size.w * 0.5
+    let top = anchor.y > 32.0
+    v.row("corner", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { v =>
+        v.stack("trailer", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: card }) { v =>
+            v.on_click(.Trailer(id, .Expand))
+            v.on_drag { ev => .Some(.Trailer(id, .Drag(false, ev))) }
+            v.describe_label("Mover tráiler · Doble clic para ampliar")
+            let picture = ui.Size { w: r.w, h: r.h }
+            let rounded = v.style(ui.Style { radius: 10.0 })
+            if s.microtrailer.is_active_for(id) { v.image_styled("video", picture, s.microtrailer.frame_image, rounded) }
+            else if s.art.hero_for(id) is .Some(art) && s.game_backdrops.contains(id) { v.image_styled("still", picture, art, rounded) }
+            else { monogram(t, g.name, 32.0, mut v) }
+            v.row("head", ui.Box { justify: .End, gap: 3.0, pad: ui.Insets { top: 5.0, right: if !left && top { 28.0 } else { 5.0 } } }) { v =>
+                if p.pip.pinned || p.pip.custom { trailer_button(mut v, t, id, "reset", "\u{E72C}", "Por defecto", .Reset) }
+                trailer_button(mut v, t, id, "pin", "\u{E718}", "Fijar", .Pin, 32.0, p.pip.pinned)
+                trailer_button(mut v, t, id, "hide", "\u{E711}", "Ocultar", .Hide)
             }
-            let scrim = ui.Gradient { from: dark.with_alpha(if expanded { 0.7 } else { 0.0 }), to: dark.with_alpha(0.94), vertical: true }
-            v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 10.0, gradient: .Some(scrim) }) })
             v.col("foot", ui.Box { h: .Fill, justify: .End }) { v =>
-                v.row("controls", ui.Box { h: .Fixed(40.0), align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(9.0, 0.0) }) { v =>
-                    v.text("label", label, ink_text(mut v, white, type_font(t, 0.85, FACE_STRONG)))
-                    v.row("sound", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: sound }) { v =>
-                        v.on_click(.OpenTrailer(g.id))
-                        v.describe_label("Abrir con sonido")
-                        v.text("glyph", "\u{E767}", speaker)
-                    }
+                v.row("controls", ui.Box { h: .Fixed(42.0), align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(if top { 5.0 } else { 26.0 }, 0.0) }) { v =>
+                    trailer_play_button(mut v, t, id, p)
+                    trailer_sound_button(mut v, t, id, p)
+                    trailer_button(mut v, t, id, "expand", "\u{E740}", "Expandir · Ctrl+Enter", .Expand)
+                }
+            }
+            v.row("edge", ui.Box { h: .Fill, justify: if left { .Start } else { .End }, align: if top { .Start } else { .End } }) { v =>
+                let style = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.srgb(5, 5, 8, 0.55)), hover_bg: .Some(accent) })
+                v.row("grip", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style }) { v =>
+                    v.on_drag { ev => .Some(.Trailer(id, .Drag(true, ev))) }
+                    v.describe_label("Cambiar tamaño")
+                    let arrow = if top { if left { "↖" } else { "↗" } } else if left { "↙" } else { "↘" }
+                    v.text("mark", arrow, ink_text(mut v, white, type_font(t, 1.0, FACE_STRONG)))
                 }
             }
         }
