@@ -31,6 +31,10 @@ It looks for its own entry in `game.sources`. `game.badges` shows the store. `ga
 
 `settings.epic-library` shows the last sync and how many games there are.
 
+The read-only `epic.manage` action reports the selected store ID and adapter flags
+(`manage_installation`, `dlc`, `cloud_saves`). It grants no process permission and never starts a download.
+Core must check the optional legendary worker before offering control; otherwise show **Abrir en Epic**.
+
 ## Tests
 
 From the root of the repository: `scripts/test.sh --plugins`. What all the stores share is `caddy.library` of the kit.

@@ -128,4 +128,15 @@ test('one playtime request covers installed and online games by artifact, not ca
     end
 end)
 
+test('installation capabilities only describe the selected store copy and never launch a client', function()
+    store_with()
+    on_copy('epic-library', 'Example', false)
+    local reply = press('epic.manage')
+    same({ reply.ok, reply.store_game_id, reply.fallback }, { true, 'Example', 'Abrir en Epic' })
+    same(reply.capabilities, { manage_installation = true, dlc = false, cloud_saves = true })
+    on_copy('steam-library', 'Example', true)
+    same(press('epic.manage').ok, false)
+    same(sent.launched, nil)
+end)
+
 finish_tests()

@@ -193,5 +193,17 @@ local function with_clients(run)
     end
 end
 
+-- Core probes the worker. Flags describe the adapter, not an active download.
+gog.note = { label = 'Gestionar instalación', value = 'gogdl (opcional) · Abrir en GOG si no está disponible' }
+gog.actions = {
+    manage = function(request)
+        local id = library.own_id(gog, request.game)
+        if not id then return { ok = false, error = 'Este juego no es de GOG' } end
+        return { ok = true, store_game_id = id, fallback = 'Abrir en GOG',
+            capabilities = { manage_installation = true, dlc = true, cloud_saves = false },
+            message = 'Gestionar instalación: gogdl (opcional) · Abrir en GOG' }
+    end,
+}
+
 local sync, act, view = library.plugin(gog)
 library_sync, action_invoke, ui_resolve = with_clients(sync), with_clients(act), view

@@ -44,7 +44,7 @@ priv fn excluded(config: ScannerConfig, relative: str, name: str) -> bool {
 
 priv fn proposal(config: ScannerConfig, dir: str, name: str, folded: str) -> Option<playcaddy.model.ScannerProposal> {
     let extension = std.path.extension(name) catch { NotFound => return .None }
-    if !config.extensions.contains(".${extension.ascii_lower_str()}") { return .None }
+    if !config.extensions.contains(".${extension.ascii_lower_str()}") && !(config.profile != "pc" && archive_name(folded)) { return .None }
     let title = name[..name.len() - extension.len() - 1].trim()
     if config.profile == "rpcs3" && folded.ends_with(".bin") {
         if folded != "eboot.bin" { return .None }
@@ -61,16 +61,6 @@ priv fn proposal(config: ScannerConfig, dir: str, name: str, folded: str) -> Opt
     })
 }
 
-// One read-only listing capability keeps traversal identical for host and VM.
-priv fn walk(config: ScannerConfig, list: str -> Vec<std.sys.DirEntry> fails E) -> Vec<playcaddy.model.ScannerProposal> fails E {
-    let cursor = ScanCursor.new(config)
-    while !cursor.pending.is_empty() {
-        let dir = cursor.next_folder()
-        cursor.visit(list(dir)?)
-    }
-    finish_scan(std.mem.take(mut cursor.found))
-}
-
 priv fn finish_scan(move found: Vec<playcaddy.model.ScannerProposal>) -> Vec<playcaddy.model.ScannerProposal> {
     found.sort_by { a, b =>
         if a.source_key == b.source_key { a.path.cmp(b.path) } else { a.source_key.cmp(b.source_key) }
@@ -85,6 +75,11 @@ pub struct ScanCursor {
     priv pending: Vec<(str, u64)>,
     priv found: Vec<playcaddy.model.ScannerProposal> = [],
     priv checked: u64 = 0,
+    priv archive_names: u64 = 0,
+    priv visited: u64 = 0,
+    priv prepared: bool = false,
+    priv states: Map<str, Vec<str>> = [],
+    priv preview: ScanPreview = ScanPreview {},
 }
 
 pub fn ScanCursor.new(config: ScannerConfig) -> ScanCursor { ScanCursor { config: config.clone(), pending: [("", 0)] } }
@@ -98,52 +93,419 @@ priv fn ScanCursor.visit(mut cursor: ScanCursor, entries: Vec<std.sys.DirEntry>)
     let dir = std.path.join(cursor.config.root, item.0)
     for entry in entries {
         let name = entry.name.lower()
-        if name is "." | ".." || name.contains("/") || name.contains("\\") || name.contains(":") { continue }
+        if !member_name(name) || name.contains("/") { continue }
         let relative = std.path.join(item.0, entry.name)
-        if excluded(cursor.config, relative, name) { continue }
-        if entry.kind == .Dir && item.1 < cursor.config.max_depth {
-            cursor.pending.push((relative, item.1 + 1))
+        if excluded(cursor.config, relative, name) {
+            cursor.skip(std.path.join(dir, entry.name), "Excluido por el filtro de la carpeta")
+            continue
+        }
+        if entry.kind == .Dir {
+            if item.1 < cursor.config.max_depth { cursor.pending.push((relative, item.1 + 1)) }
+            else { cursor.skip(std.path.join(dir, entry.name), "Se alcanzó la profundidad máxima") }
         } else if entry.kind == .File {
             if proposal(cursor.config, dir, entry.name, name) is .Some(game) {
                 cursor.found.push(game)
+            } else if !cursor.index_state(dir, entry.name) && name != cursor.config.executable.lower() {
+                cursor.skip(std.path.join(dir, entry.name), "Formato no compatible con este perfil")
             }
         }
     }
 }
 
-/// First ZIP local header only. Never allocate from archive lengths, inflate,
-/// follow member paths or infer that an archive is safe to extract.
-priv fn zip_header(bytes: [u8]) -> bool {
-    if bytes.len() < 30 || bytes.len() > 4096 || bytes[0] != 80 || bytes[1] != 75 || bytes[2] != 3 || bytes[3] != 4 { return false }
-    let name = bytes[26].to_u64() + 256 * bytes[27].to_u64()
-    let extra = bytes[28].to_u64() + 256 * bytes[29].to_u64()
-    bytes[6] & 1 == 0 && name > 0 && 30 + name + extra <= bytes.len()
+// Read metadata only. Unsupported directories are not an invitation to try
+// extracting the archive. Bound both the read and the number of decoded names.
+priv const DIRECTORY_LIMIT: u64 = 524_288
+priv const MEMBER_LIMIT: u64 = 1024
+priv const NAME_LIMIT: u64 = 512
+
+priv fn le16(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() + data[at + 1].to_u64() * 256
 }
 
-pub fn ScanCursor.advance(mut cursor: ScanCursor) -> Option<Vec<playcaddy.model.ScannerProposal>>
-    needs { ScannerProvider } fails { std.sys.IoError } {
+priv fn le32(data: [u8], at: u64) -> u64 {
+    le16(data, at) + le16(data, at + 2) * 65536
+}
+
+priv fn member_name(name: str) -> bool {
+    if name.is_empty() || name.len() > NAME_LIMIT || name.contains(":") || name.contains("\\") { return false }
+    for ch in name.chars() { if ch < 32 || ch is '"' | '<' | '>' | '|' | '?' | '*' { return false } }
+    let end = if name.ends_with("/") { name.len() - 1 } else { name.len() }
+    for part in name[..end].clone().split("/") {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") { return false }
+    }
+    end > 0
+}
+
+priv fn zip_eocd(tail: [u8], size: u64) -> Option<(u64, u64, u64)> {
+    if tail.len() < 22 || tail.len() > size { return .None }
+    let at = tail.len() - 22
+    while le32(tail, at) != 0x06054b50 || at + 22 + le16(tail, at + 20) != tail.len() {
+        if at == 0 { return .None }
+        at -= 1
+    }
+    let entries = le16(tail, at + 10)
+    let bytes = le32(tail, at + 12)
+    let offset = le32(tail, at + 16)
+    if le32(tail, at + 4) != 0 || entries != le16(tail, at + 8) || entries > MEMBER_LIMIT
+        || bytes > DIRECTORY_LIMIT || bytes < entries * 46 || offset == 0xffffffff
+        || offset + bytes != size - tail.len() + at { return .None }
+    .Some((offset, bytes, entries))
+}
+
+priv fn zip_members(data: [u8], offset: u64, count: u64) -> Option<Vec<str>> {
+    let at: u64 = 0
+    let names: Vec<str> = []
+    for _ in 0..count {
+        if at + 46 > data.len() || le32(data, at) != 0x02014b50 { return .None }
+        let len = le16(data, at + 28)
+        let end = at + 46 + len
+        let next = end + le16(data, at + 30) + le16(data, at + 32)
+        if len == 0 || len > NAME_LIMIT || next > data.len() || le16(data, at + 34) != 0
+            || le16(data, at + 8) & 0x2041 != 0 || le16(data, at + 40) & 0xf000 == 0xa000
+            || le32(data, at + 24) == 0xffffffff
+            || le32(data, at + 42) + 30 + len + le32(data, at + 20) > offset { return .None }
+        let name = std.text.from_utf8_slice(data[at + 46..end]) ?? return .None
+        if !member_name(name) { return .None }
+        if !name.ends_with("/") { names.push(move name) }
+        at = next
+    }
+    if at != data.len() { return .None }
+    .Some(move names)
+}
+
+// 7z UINT64, with a byte limit even on corrupt continuation markers.
+priv fn seven_number(data: [u8], mut at: u64) -> Option<u64> {
+    if at >= data.len() { return .None }
+    let first = data[at].to_u64()
+    at += 1
+    let result: u64 = 0
+    for i in 0u64..8 {
+        let mask: u64 = 128 >> i
+        if first & mask == 0 { return .Some(result | ((first & (mask - 1)) << (8 * i))) }
+        if at >= data.len() { return .None }
+        result |= data[at].to_u64() << (8 * i)
+        at += 1
+    }
+    .Some(result)
+}
+
+priv fn seven_names(data: [u8], count: u64) -> Option<Vec<str>> {
+    if data.is_empty() || data[0] != 0 || data.len() % 2 != 1 { return .None }
+    let names: Vec<str> = []
+    let units: Vec<u16> = []
+    let at: u64 = 1
+    while at < data.len() {
+        let unit = le16(data, at).to_u16()
+        at += 2
+        if unit == 0 {
+            let name = std.sys.utf16_slice_to_utf8(units) ?? return .None
+            if !member_name(name) || names.len() >= count { return .None }
+            names.push(move name)
+            units.clear()
+        } else {
+            if units.len() >= NAME_LIMIT { return .None }
+            units.push(unit)
+        }
+    }
+    if !units.is_empty() || names.len() != count { return .None }
+    .Some(move names)
+}
+
+// Only inline names, no external streams or empty-file/directory bitmaps.
+priv fn seven_files(header: [u8], start: u64, streams: u64) -> Option<Vec<str>> {
+    let at = start + 1
+    let count = seven_number(header, mut at)?
+    if count != streams || count == 0 || count > MEMBER_LIMIT { return .None }
+    let names: Option<Vec<str>> = .None
+    for _ in 0..32 {
+        if at >= header.len() { return .None }
+        let kind = header[at]
+        at += 1
+        if kind == 0 {
+            if at + 1 != header.len() || header[at] != 0 { return .None }
+            return names
+        }
+        let len = seven_number(header, mut at)?
+        if len > header.len() - at { return .None }
+        if kind == 17 {
+            if names.is_some() { return .None }
+            names = .Some(seven_names(header[at..at + len], count)?)
+        } else if !(kind is 18 | 19 | 20 | 21 | 25) { return .None }
+        at += len
+    }
+    .None
+}
+
+// Headers written by 7-Zip with one packed stream and one Copy, LZMA or
+// LZMA2 coder. Follow the grammar, never search arbitrary data for a name tag.
+// Solid substreams share that coder. Encoded headers and AES are unsupported.
+priv fn seven_members(h: [u8], packed: u64) -> Option<Vec<str>> {
+    if h.len() < 24 || !h[..6].eq(b"\x01\x04\x06\x00\x01\x09") { return .None }
+    let at: u64 = 6
+    if seven_number(h, mut at)? != packed || at + 8 > h.len() { return .None }
+    if !h[at..at + 6].eq(b"\x00\x07\x0b\x01\x00\x01") { return .None }
+    at += 6
+    if le16(h, at) == 1 { at += 2 }
+    else if at + 4 <= h.len() && h[at..at + 3].eq(b"\x21\x21\x01") { at += 4 }
+    else if at + 10 <= h.len() && h[at..at + 5].eq(b"\x23\x03\x01\x01\x05") { at += 10 }
+    else { return .None }
+    if at >= h.len() || h[at] != 12 { return .None }
+    at += 1
+    let unpacked = seven_number(h, mut at)?
+    if at + 3 > h.len() || le16(h, at) != 0x0800 { return .None }
+    at += 2
+    let count: u64 = 1
+    if h[at] == 13 {
+        at += 1
+        count = seven_number(h, mut at)?
+        if count < 2 || count > MEMBER_LIMIT || at >= h.len() || h[at] != 9 { return .None }
+        at += 1
+        for _ in 1..count {
+            let size = seven_number(h, mut at)?
+            if size > unpacked { return .None }
+            unpacked -= size
+        }
+    }
+    if at + 2 > h.len() || le16(h, at) != 0x010a { return .None }
+    at += 2 + count * 4
+    if at + 3 > h.len() || le16(h, at) != 0 || h[at + 2] != 5 { return .None }
+    seven_files(h, at + 2, count)
+}
+
+priv fn archive_directory(path: str, size: u64, read: (u64, u64) -> Vec<u8> fails E)
+    -> Option<Vec<str>> fails E {
+    if path.ascii_lower_str().ends_with(".7z") {
+        if size < 32 { return .None }
+        let start = read(0, 32)?
+        if start.len() != 32 || le32(start, 0) != 0xafbc7a37 || le16(start, 4) != 0x1c27 || start[6] != 0
+            || std.hash.crc32(start[12..]) != le32(start, 8) || le32(start, 24) != 0 { return .None }
+        let len = le32(start, 20)
+        if len == 0 || len > DIRECTORY_LIMIT { return .None }
+        let offset = le32(start, 12) + (le32(start, 16) << 32)
+        if len > size - 32 || offset != size - 32 - len { return .None }
+        let header = read(32 + offset, len)?
+        if std.hash.crc32(header) != le32(start, 28) { return .None }
+        return seven_members(header, offset)
+    }
+    if size < 22 { return .None }
+    let bytes = std.num.min(size, 65_557)
+    let tail = read(size - bytes, bytes)?
+    let .Some((offset, len, count)) = zip_eocd(tail, size) else { return .None }
+    zip_members(read(offset, len)?, offset, count)
+}
+
+priv fn archive_name(name: str) -> bool { name.ends_with(".zip") || name.ends_with(".7z") }
+
+/// The default is always the first option. A save is never substituted for
+/// the ROM. Keep the member name separate from the real archive path.
+@derive(Eq)
+pub struct LaunchChoice {
+    pub label: str = "Jugar",
+    pub arguments: Vec<str> = [],
+    pub state: str = "",
+}
+
+@derive(Eq)
+pub enum ScanEntry {
+    Matched { game: playcaddy.model.ScannerProposal, member: str, choices: Vec<LaunchChoice>, saves: Vec<str> },
+    Ambiguous { folder: str, candidates: Vec<str>, reason: str },
+    Skipped { path: str, reason: str },
+}
+
+@derive(Eq)
+pub struct ScanPreview {
+    pub entries: Vec<ScanEntry> = [],
+    pub executable: str = "",
+    pub detected: bool = false,
+    pub platform_id: str = "pc",
+}
+
+priv fn ScanCursor.skip(mut cursor: ScanCursor, path: str, reason: str) {
+    cursor.preview.entries.push(.Skipped { path: path.clone(), reason: reason.clone() })
+}
+
+priv fn state_pattern(pattern: str, suffix: str) -> bool {
+    if pattern != ".[0-9][0-9][0-9]" { return glob(pattern, suffix) }
+    suffix.len() == 4 && std.text.is_ascii_digit(suffix.byte(1))
+        && std.text.is_ascii_digit(suffix.byte(2)) && std.text.is_ascii_digit(suffix.byte(3))
+}
+
+priv fn ScanCursor.index_state(mut cursor: ScanCursor, dir: str, name: str) -> bool {
+    let lower = name.lower()
+    let ext = std.path.extension(lower) ?? return false
+    let suffix = ".$ext"
+    let common = cursor.config.profile != "snes9x"
+        && (ext == "sav" || ext.starts_with("state") || ext.starts_with("ss") || glob("s??", ext))
+    if !common && !cursor.config.state_patterns.any({ p => state_pattern(p, suffix) }) { return false }
+    let title = lower[..lower.len() - suffix.len()].clone()
+    let parent = std.path.file_name(dir) ?? ""
+    let base = if parent.lower() == cursor.config.state_dir.lower() { std.path.parent(dir) ?? dir.clone() } else { dir.clone() }
+    let key = std.path.join(base.lower(), title)
+    let paths = cursor.states.remove(key) ?? []
+    if paths.len() < 32 { paths.push(std.path.join(dir, name)) }
+    cursor.states.insert(key, move paths)
+    true
+}
+
+priv fn ScanCursor.prepare(mut cursor: ScanCursor) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let config = cursor.config.clone()
+    let explicit = config.emulator != config.profile
+    let path = if explicit {
+        emulator_path(config.emulator) ?? fail std.sys.io(.Invalid, "emulator")
+    } else { std.path.join(config.root, config.executable) }
+    cursor.prepared = true
+    cursor.preview.platform_id = config.platform_id.clone()
+    cursor.preview.executable = config.executable.clone()
+    if (try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind == .File {
+        cursor.preview.detected = true
+        cursor.preview.executable = path.clone()
+        let parent = std.path.parent(path) ?? return
+        if parent != config.root {
+            let states = std.path.join(parent, config.state_dir)
+            if (try std.sys.Fs.lstat(states)) is .Ok(dir) && dir.kind == .Dir {
+                let entries = std.sys.Fs.list(states) ?? []
+                if entries.len() <= 5000 {
+                    for entry in entries {
+                        if !member_name(entry.name) || entry.name.contains("/") { continue }
+                        if entry.kind == .File { let _ = cursor.index_state(states, entry.name) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn expand_args(template: Vec<str>, game: playcaddy.model.ScannerProposal, state: str) -> Vec<str> {
+    let args: Vec<str> = []
+    for arg in template {
+        let value = match arg {
+            "{rom}" => game.path.clone(), "{state}" => state.clone(), "{folder}" => game.install_directory.clone(),
+            "--state={state}" => "--state=$state", "--path={folder}" => "--path=${game.install_directory}",
+            "{title_id}" => game.name.ascii_upper_str(), "{stem}" => game.name.clone(), _ => arg.clone(),
+        }
+        args.push(move value)
+    }
+    args
+}
+
+priv fn vita_title(id: str) -> bool {
+    if id.len() != 9 { return false }
+    for i in 0..4 { if !std.text.is_ascii_alpha(id.byte(i)) { return false } }
+    for i in 4..9 { if !std.text.is_ascii_digit(id.byte(i)) { return false } }
+    true
+}
+
+priv fn ScanCursor.match_game(mut cursor: ScanCursor, move game: playcaddy.model.ScannerProposal, member: str) {
+    let config = cursor.config
+    if config.profile == "mame" && game.name.starts_with("-") {
+        cursor.skip(game.path, "El nombre de la ROM no puede empezar por un guion en MAME")
+        return
+    }
+    if config.profile == "vita3k" && !vita_title(game.name) {
+        cursor.skip(game.path, "Se necesita el identificador de un título instalado de Vita3K")
+        return
+    }
+    let choices: Vec<LaunchChoice> = [LaunchChoice { arguments: expand_args(config.arguments, game, "") }]
+    let key = std.path.join(game.install_directory, game.name).lower()
+    let saves = cursor.states.lookup(key) ?? []
+    if cursor.preview.detected {
+        game.emulator = cursor.preview.executable.clone()
+        let base = std.path.parent(game.emulator) ?? ""
+        let other = std.path.join(base, game.name).lower()
+        if other != key { saves.append_move(cursor.states.lookup(other) ?? []) }
+    }
+    saves.sort()
+    for path in saves {
+        let ext = std.path.extension(path.lower()) ?? continue
+        if config.resume.is_empty() || !config.state_patterns.any({ p => state_pattern(p, ".$ext") }) { continue }
+        if ext == "sav" && config.profile != "duckstation" { continue }
+        if config.profile == "dolphin" && (ext.len() != 3 || !std.text.is_ascii_digit(ext.byte(1)) || !std.text.is_ascii_digit(ext.byte(2))) { continue }
+        choices.push(LaunchChoice { label: "Continuar desde un estado", state: path.clone(), arguments: expand_args(config.resume, game, path) })
+    }
+    cursor.preview.entries.push(.Matched { game, member: member.clone(), choices, saves })
+}
+
+priv fn ScanCursor.archive(mut cursor: ScanCursor, move game: playcaddy.model.ScannerProposal) needs { ScannerProvider } fails { std.sys.IoError } {
+    let result = ScannerProvider.members(game.path) catch { error => {
+        // A lone truncated input cannot be mistaken for an empty scan. A
+        // broken archive among other games should not erase the good rows.
+        if cursor.found.len() == 1 { fail error }
+        cursor.skip(game.path, "No se pudo leer el directorio del archivo")
+        return
+    } }
+    let .Some(names) = result else {
+        cursor.skip(game.path, "Archivo dañado, cifrado o fuera de los límites de lectura")
+        return
+    }
+    cursor.archive_names += names.len()
+    if cursor.archive_names > 32_768 { fail std.sys.io(.Invalid, "archive member limit") }
+    let matches: Vec<str> = []
+    for path in names {
+        let name = std.path.file_name(path) ?? continue
+        let ext = std.path.extension(name) ?? continue
+        if name.len() <= ext.len() + 1 || name[..name.len() - ext.len() - 1].trim().is_empty() { continue }
+        if !archive_name(name.lower()) && cursor.config.extensions.contains(".${ext.ascii_lower_str()}")
+            && !excluded(cursor.config, path, name.lower()) { matches.push(path.clone()) }
+    }
+    if matches.is_empty() {
+        cursor.skip(game.path, "No hay ROM compatibles en el archivo")
+    } else if cursor.config.profile is "mame" | "supermodel" {
+        cursor.match_game(move game, "")
+    } else if matches.len() > 1 {
+        cursor.preview.entries.push(.Ambiguous { folder: game.path, candidates: matches, reason: "Elige una ROM del archivo" })
+    } else {
+        let name = std.path.file_name(matches[0]) ?? ""
+        let ext = std.path.extension(name) ?? ""
+        game.name = name[..name.len() - ext.len() - 1].trim()
+        cursor.match_game(move game, matches[0])
+    }
+}
+
+pub fn ScanCursor.advance(mut cursor: ScanCursor) -> Option<ScanPreview>
+    needs { ScannerProvider, std.sys.Fs } fails { std.sys.IoError } {
+    if cursor.config.profile == "pc" { fail std.sys.io(.Invalid, "use scan_local_folder") }
+    if !cursor.prepared { cursor.prepare()? }
     if !cursor.pending.is_empty() {
         let entries = ScannerProvider.entries(cursor.next_folder())?
-        if entries.len() + cursor.pending.len() + cursor.found.len() > 100_000 { fail std.sys.io(.Invalid, "scan limit") }
+        cursor.visited += entries.len()
+        if cursor.visited > 100_000 { fail std.sys.io(.Invalid, "scan limit") }
         cursor.visit(entries)
+        if !cursor.pending.is_empty() { return .None }
+        cursor.found = finish_scan(std.mem.take(mut cursor.found))
     }
     let until = std.num.min(cursor.checked + 32, cursor.found.len())
     while cursor.checked < until {
-        let path = cursor.found[cursor.checked].path.clone()
-        if path.ascii_lower_str().ends_with(".zip") && !zip_header(ScannerProvider.header(path)?) {
-            fail std.sys.io(.Invalid, "unsupported ZIP header")
-        }
+        let game = cursor.found[cursor.checked].clone()
         cursor.checked += 1
+        if archive_name(game.path.ascii_lower_str()) {
+            cursor.archive(move game)?
+            break
+        }
+        cursor.match_game(move game, "")
     }
-    if !cursor.pending.is_empty() || cursor.checked < cursor.found.len() { return .None }
-    .Some(finish_scan(std.mem.take(mut cursor.found)))
+    if cursor.checked < cursor.found.len() { return .None }
+    .Some(std.mem.replace(mut cursor.preview, ScanPreview {}))
 }
 
-/// Depth zero includes files at root only. Do not follow symlink entries or
-/// return a partial snapshot on listing failure (it could trigger removals).
+/// Noninteractive consumers can only obtain unambiguous proposals.
 pub fn scan(config: ScannerConfig) -> Vec<playcaddy.model.ScannerProposal> needs { std.sys.Fs } fails { std.sys.IoError } {
-    walk(config) { dir =>
-        if std.sys.Fs.lstat(dir)?.kind != .Dir { fail std.sys.io(.NotDir, dir) }
-        std.sys.Fs.list(dir)?
-    }?
+    let games: Vec<playcaddy.model.ScannerProposal> = []
+    if config.profile == "pc" {
+        let local = WatchedFolderConfig {
+            root: config.root.clone(), exclude: config.exclude.clone(), platform: config.platform.clone(), max_depth: config.max_depth,
+        }
+        let entries = scan_local_folder(local) catch { _ => fail std.sys.io(.Invalid, "scanner") }
+        for entry in entries { if entry is .Matched(game) { games.push(game.clone()) } }
+        return finish_scan(move games)
+    }
+    let cursor = ScanCursor.new(config)
+    provide { LocalScanner } {
+        loop {
+            if cursor.advance()? is .Some(preview) {
+                for row in preview.entries { if row is .Matched { game, .. } { games.push(game.clone()) } }
+                break
+            }
+        }
+    }
+    games
 }

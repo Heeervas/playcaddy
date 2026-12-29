@@ -142,4 +142,15 @@ test('client metadata from the product survives the title cache and does not cro
     same({ products, written.achievements.achievements[1].key }, { 1, 'key' })
 end)
 
+test('installation capabilities only describe the selected store copy and never launch a client', function()
+    store_with()
+    on_copy('gog-library', '42', false)
+    local reply = press('gog.manage')
+    same({ reply.ok, reply.store_game_id, reply.fallback }, { true, '42', 'Abrir en GOG' })
+    same(reply.capabilities, { manage_installation = true, dlc = true, cloud_saves = false })
+    on_copy('steam-library', '42', true)
+    same(press('gog.manage').ok, false)
+    same(sent.launched, nil)
+end)
+
 finish_tests()

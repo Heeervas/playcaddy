@@ -180,5 +180,17 @@ local function with_inventory(run)
     end
 end
 
+-- Core probes the worker. Flags describe the adapter, not an active download.
+epic.note = { label = 'Gestionar instalación', value = 'legendary (opcional) · Abrir en Epic si no está disponible' }
+epic.actions = {
+    manage = function(request)
+        local id = library.own_id(epic, request.game)
+        if not id then return { ok = false, error = 'Este juego no es de Epic' } end
+        return { ok = true, store_game_id = id, fallback = 'Abrir en Epic',
+            capabilities = { manage_installation = true, dlc = false, cloud_saves = true },
+            message = 'Gestionar instalación: legendary (opcional) · Abrir en Epic' }
+    end,
+}
+
 local sync, act, view = library.plugin(epic)
 library_sync, action_invoke, ui_resolve = with_inventory(sync), with_inventory(act), view
