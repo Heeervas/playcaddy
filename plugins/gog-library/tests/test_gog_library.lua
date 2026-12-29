@@ -37,12 +37,13 @@ end)
 
 test('a repeated cursor, refusal or oversized page keeps earlier games without recording success', function()
     local first = [[{"items":[{"platform_id":"gog","external_id":"1","title":"One"}],"next_page_token":"again"}]]
-    for _, last in ipairs({ first, false, '{"items":[]}' .. (' '):rep(549950), '{"items":{}}' }) do
+    for _, last in ipairs({ first, 404, 503, '{"items":[]}' .. (' '):rep(900000), '{"items":{}}' }) do
         local requests = 0
         store_with({}, function(url)
             requests = requests + 1
             if url == RELEASES then return first end
-            return last or 'refused', last and 200 or 503
+            if type(last) == 'number' then return 'refused', last end
+            return last
         end)
         fails(sync(), PARTIAL)
         local found, count = proposed()
@@ -52,17 +53,40 @@ test('a repeated cursor, refusal or oversized page keeps earlier games without r
     end
 end)
 
-test('a delisted product does not block later titles or turn a partial sync into success', function()
+test('a delisted product is omitted from both proposals and achievement jobs', function()
     store_with({}, function(url)
         if url == RELEASES then
-            return [[{"items":[{"platform_id":"gog","external_id":"1"},{"platform_id":"gog","external_id":"2"}]}]]
+            return [[{"items":[{"platform_id":"gog","external_id":"1","client_id":"101"},{"platform_id":"gog","external_id":"2"}]}]]
         end
         if url == 'https://api.gog.com/products/1?locale=en-US' then return 'missing', 404 end
-        return '{"id":2,"title":"Two"}'
+        return '{"id":2,"title":"Two","client_id":"102"}'
     end)
-    fails(sync(), PARTIAL)
-    same(proposed()['2'].name, 'Two')
-    same(kv.last, nil)
+    same(sync().ok, true)
+    local found, count = proposed()
+    same({ count, found['2'].name }, { 1, 'Two' })
+    assert(kv.last)
+    same(#queue, 1)
+    same(queue[1].kind, 'Logros de GOG')
+    same(queue[1].payload.titles, { { id = '2', client = '102' } })
+end)
+
+test('product errors still warn and preserve named games', function()
+    for _, status in ipairs({ 500, 'offline', 200 }) do
+        store_with({}, function(url)
+            if url == RELEASES then
+                return [[{"items":[{"platform_id":"gog","external_id":"1"},
+                    {"platform_id":"gog","external_id":"2","title":"Two","client_id":"102"}]}]]
+            end
+            if status == 'offline' then error('offline', 0) end
+            if status == 500 then return '{"id":1,"title":"Ignored"}', status end
+            return 'invalid JSON', status
+        end)
+        fails(sync(), PARTIAL)
+        local found, count = proposed()
+        same({ count, found['2'].name }, { 1, 'Two' })
+        same(kv.last, nil)
+        same(#queue, 0)
+    end
 end)
 
 test('pages and product titles share a request budget; the next sync can finish', function()

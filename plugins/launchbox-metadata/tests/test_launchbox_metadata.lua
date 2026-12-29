@@ -116,7 +116,7 @@ test('a link to another game changes nothing', function()
     owned()
     row.name = 'Moonlit Harbor'
     row.links = json_array({ { name = 'LaunchBox', url = 'https://gamesdb.launchbox-app.com/games/details/12-moonlit-harbor-2' } })
-    same(press(ACTION).ok, false)
+    skips(press(ACTION), 'no_match', 'el enlace a LaunchBox de este juego lleva a otro que se llama «Moonlit Harbor 2»')
     same(row.description, nil)
 end)
 
