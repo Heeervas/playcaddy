@@ -85,21 +85,21 @@ priv fn requested(kind: RefreshKind) -> RefreshProposal {
 
 priv fn store_refresh(kind: RefreshKind) -> bool { kind is .InstalledScan | .LibrarySync }
 
+priv fn selected_source(kind: RefreshKind, id: str, key: str) -> bool {
+    if !refresh_supplies(id, key) { return false }
+    if kind is .Metadata { priority, .. } | .ImagesOnly { priority, .. } {
+        return priority.is_empty() || priority.any({ f => f.enabled && f.sources.contains(id) &&
+            (f.field_key == key || (f.field_key == "trailer" && key == "microtrailer")) })
+    }
+    false
+}
+
 priv fn refresh_provider(m: playcaddy.model.PluginManifest, kind: RefreshKind, wanted: RefreshProposal) -> bool {
     if store_refresh(kind) { return m.activation_events.contains("library.sync_requested") }
     let metadata = m.id.ends_with("-metadata") && m.activation_actions.contains("${m.id}.refresh")
-    if metadata && !wanted.fields.is_empty() && m.capabilities.contains("games.propose") { return true }
-    if !m.capabilities.contains("media.import") { return false }
-    for role in wanted.roles {
-        let supplies = match m.id {
-            "steamgriddb" => role is "cover" | "background" | "logo",
-            "steam-trailers" => role == "microtrailer",
-            "extra-metadata" => role is "logo" | "trailer" | "microtrailer",
-            _ => metadata && role is "cover" | "background" | "logo" | "icon",
-        }
-        if supplies { return true }
-    }
-    false
+    if metadata && m.capabilities.contains("games.propose") && wanted.fields.any({ key => selected_source(kind, m.id, key) }) { return true }
+    let media = metadata || m.id is "steamgriddb" | "steam-trailers" | "extra-metadata"
+    media && m.capabilities.contains("media.import") && wanted.roles.any({ role => selected_source(kind, m.id, role) })
 }
 
 /// Caller order wins. Otherwise local files first, then dedicated art sources,
@@ -219,7 +219,12 @@ pub fn AppRuntime.plan_refresh_batch(app: AppRuntime, req: RefreshKind) -> Refre
     let wanted = refresh_selection(req)?
     let providers = eligible_refresh_providers(app, req)?
     let game_ids: Vec<i64> = []
+    if providers.eligible.is_empty() { return RefreshBatchPlan { game_ids, providers: [], skipped: providers.skipped, total: 0 } }
     if req is .Metadata { scope, .. } | .ImagesOnly { scope, .. } {
+        if scope is .MissingArtOnly {
+            wanted.roles.retain { role => providers.eligible.any({ id => selected_source(req, id, role) }) }
+            if wanted.roles.is_empty() { return RefreshBatchPlan { game_ids, providers: [], skipped: providers.skipped, total: 0 } }
+        }
         let db = refresh_connection(app)?
         defer bsqlite.Database.close(move db)
         game_ids = refresh_targets(mut db, scope, wanted.roles) catch { _ => fail AppError.Database }
@@ -524,6 +529,11 @@ priv fn refresh_call(step: RefreshStep, method: str, params: str) -> RefreshCall
     for key in step.fields {
         let value = json_field(facts, key)
         if value != "null" { parts.push("${std.json.encode(key)}:$value") }
+        if key == "features" {
+            let more = json_field(facts, "more_features")
+            if more != "null" { parts.push("\"more_features\":$more") }
+            if value != "null" && (facts.bool_or("additive_features", false) ?? false) { parts.push("\"additive_features\":true") }
+        }
     }
     if parts.is_empty() { return .Keep }
     let key = std.json.encode(c.str_or("idempotency_key", "") ?? "")
@@ -541,6 +551,9 @@ priv fn prepare_refresh(app: AppRuntime, job: playcaddy.model.JobRecord) -> Opti
         return .Some(step)
     }
     if step.game_id <= 0 { fail AppError.Jobs }
+    // Unprioritized and already-queued batches can still carry the whole selection.
+    step.fields.retain { key => refresh_supplies(job.plugin, key) }
+    step.roles.retain { role => refresh_supplies(job.plugin, role) }
     let allowed = available_refresh(app, step, job.plugin)?
     step.fields = allowed.fields
     step.roles = allowed.roles

@@ -17,25 +17,48 @@ pub struct RefreshDefaults {
 
 pub fn refresh_media(key: str) -> bool { key is "cover" | "background" | "logo" | "icon" | "trailer" }
 
-/// The controls remember all fields, including those not yet writable through v1.
+// Keep compatible default chains in the same order so shared visits run once.
+priv const REFRESH_SOURCES: [str; 11] = [
+    "steamgriddb", "steam-trailers", "extra-metadata", "steam-metadata", "launchbox-metadata", "igdb-metadata",
+    "rawg-metadata", "pcgamingwiki-metadata", "gog-metadata", "mobygames-metadata", "screenscraper-metadata",
+]
+
+/// What each resolver actually emits, not everything its manifest lets it write.
+priv fn refresh_supplies(id: str, key: str) -> bool {
+    let art = key is "cover" | "background" | "logo"
+    let facts = key is "genres" | "release_date" | "developers" | "publishers" | "description"
+    match id {
+        "steamgriddb" => art,
+        "steam-trailers" => key == "microtrailer",
+        "extra-metadata" => key is "logo" | "trailer" | "microtrailer",
+        "steam-metadata" => facts || art || key is "links" | "features" | "critic_score",
+        "launchbox-metadata" | "gog-metadata" => facts || art || key == "links",
+        "igdb-metadata" => facts || key is "links" | "cover" | "background" | "critic_score" | "community_score" | "series",
+        "rawg-metadata" => facts || key is "links" | "background" | "critic_score" | "community_score",
+        "pcgamingwiki-metadata" => (facts && key != "description") || key is "links" | "features" | "critic_score" | "series",
+        "mobygames-metadata" => key is "description" | "release_date" | "genres" | "community_score" | "links" | "cover",
+        "screenscraper-metadata" => facts,
+        _ => false,
+    }
+}
+
+// The drawer groups both types of video under one preference.
+priv fn field_source(id: str, key: str) -> bool {
+    refresh_supplies(id, key) || (key == "trailer" && refresh_supplies(id, "microtrailer"))
+}
+
 pub fn refresh_supported(key: str) -> bool {
-    refresh_media(key) || FACTS.find_index({ k => k == key }).is_some()
+    REFRESH_SOURCES.find_index({ id => field_source(id, key) }).is_some()
 }
 
 pub fn default_refresh_prefs() -> RefreshDefaults {
-    let art: Vec<str> = ["steam-metadata", "igdb-metadata", "gog-metadata"]
-    let covers: Vec<str> = ["steamgriddb", "steam-metadata", "igdb-metadata", "gog-metadata"]
-    let logos: Vec<str> = ["steamgriddb", "extra-metadata", "steam-metadata", "igdb-metadata", "gog-metadata"]
-    let fields: Vec<RefreshFieldPref> = [
-        RefreshFieldPref { field_key: "cover", sources: covers.clone() },
-        RefreshFieldPref { field_key: "background", sources: covers },
-        RefreshFieldPref { field_key: "logo", sources: logos },
-        RefreshFieldPref { field_key: "icon", sources: art },
-        RefreshFieldPref { field_key: "trailer", sources: ["steam-trailers", "extra-metadata"] },
-    ]
-    for key in ["name", "genres", "release_date", "developers", "publishers", "features", "tags", "description", "links", "critic_score", "community_score", "age_rating", "series", "region"] {
-        fields.push(RefreshFieldPref { field_key: key.clone(), sources: ["steam-metadata", "rawg-metadata", "igdb-metadata", "mobygames-metadata",
-            "pcgamingwiki-metadata", "gog-metadata", "launchbox-metadata", "screenscraper-metadata"] })
+    let fields: Vec<RefreshFieldPref> = []
+    for key in ["cover", "background", "logo", "icon", "trailer", "name", "genres", "release_date", "developers", "publishers",
+        "features", "tags", "description", "links", "critic_score", "community_score", "age_rating", "series", "region"] {
+        let sources = [id.clone() for id in REFRESH_SOURCES if field_source(id, key)]
+        // The v1 drawer reads sources[0] even on unavailable rows. Never schedule this label.
+        if sources.is_empty() { sources.push("Sin fuente") }
+        fields.push(RefreshFieldPref { field_key: key.clone(), sources })
     }
     RefreshDefaults { fields }
 }
@@ -108,8 +131,10 @@ pub fn move_field_source(mut prefs: RefreshDefaults, field_key: str, source_idx:
 pub fn build_refresh_request(prefs: RefreshDefaults, scope: RefreshScope) -> RefreshKind {
     let priority = [f.clone() for f in prefs.fields if f.enabled]
     let keys: Vec<str> = []
-    for f in priority {
-        keys.push(f.field_key.clone())
+    for f in mut priority {
+        let key = f.field_key.clone()
+        f.sources.retain { id => field_source(id, key) }
+        keys.push(move key)
         if f.field_key == "trailer" { keys.push("microtrailer") }
     }
     let providers: Vec<str> = []
@@ -139,6 +164,8 @@ priv fn refresh_visits(priority: Vec<RefreshFieldPref>, eligible: Vec<str>, want
         let next: u64 = 0
         for id in field.sources {
             if !eligible.contains(id) { continue }
+            let roles = [r.clone() for r in role_keys if refresh_supplies(id, r)]
+            if roles.is_empty() && !(is_fact && refresh_supplies(id, key)) { continue }
             let at = next
             while at < visits.len() && visits[at].provider != id { at += 1 }
             if at == visits.len() {
@@ -148,7 +175,7 @@ priv fn refresh_visits(priority: Vec<RefreshFieldPref>, eligible: Vec<str>, want
             } else { next = at }
             if is_fact { visits[next].fields.push(key.clone()) }
             else {
-                for r in role_keys {
+                for r in roles {
                     if !visits[next].roles.contains(r) { visits[next].roles.push(r.clone()) }
                 }
             }

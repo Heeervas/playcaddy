@@ -31,6 +31,27 @@ test "refresh image host refuses alternate writes and unscoped jobs" {
     }
 }
 
+@tag("db_native")
+test "refresh projects additive features only with the feature grant" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = refresh_profile()?
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let step = RefreshStep { refresh_batch: "one", game_id: 7, images_only: false, missing_only: false,
+            fields: ["description"], roles: [], sync_web_api: false, refresh_eligible: true, label: "", completed: 0, total: 1 }
+        let w = playcaddy.db.PluginWriter { plugin: "steam-metadata", refresh_batch: step.refresh_batch.clone() }
+        let _ = playcaddy.db.propose_games(mut db, w, r#"{"game_id":7,"metadata":{"features":["Cloud Saves"]}}"#)?
+        for params in [r#"{"game_id":7,"metadata":{"features":["HDR"],"additive_features":true}}"#,
+            r#"{"game_id":7,"metadata":{"more_features":["120+ FPS"]}}"#] {
+            assert refresh_call(step, "games.propose", params) is .Keep
+            let allowed = RefreshStep { fields: ["features"], ..step.clone() }
+            let .Propose(body) = refresh_call(allowed, "games.propose", params) else { fail NotFound {} }
+            let _ = playcaddy.db.propose_games(mut db, w, body)?
+        }
+        assert playcaddy.db.load_game_form(mut db, 7)?.names("feature") == ["Cloud Saves", "HDR", "120+ FPS"]
+    }
+}
+
 priv fn refresh_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, std.sys.IoError, bsqlite.Error } {
     let app = web_profile()?
     let base = std.sys.Fs.read_text("/plugins/lootlog/plugin.toml") ?? ""
@@ -139,10 +160,16 @@ test "refresh planning uses stored ids, visible pages, any missing role and read
         let plan = app.plan_refresh_batch(.ImagesOnly { scope: .MissingArtOnly, mode: .MissingOnly, roles: ["cover", "logo"], providers: ["gog-metadata", "igdb-metadata", "steam-metadata"] })?
         assert plan.game_ids == [8] && plan.total == 1 && plan.providers == ["steam-metadata"]
         assert plan.skipped.len() == 2 && plan.skipped[0].detail.contains("apagado") && plan.skipped[1].detail.contains("api_key")
+        let icons = RefreshKind.ImagesOnly { scope: .AllLibrary, mode: .MissingOnly, roles: ["icon"], providers: [] }
+        assert app.plan_refresh_batch(icons)?.total == 0 && app.enqueue_refresh_batch(icons)?.batch_id.is_empty()
+        let gaps = RefreshKind.ImagesOnly { scope: .MissingArtOnly, mode: .MissingOnly, roles: ["cover", "icon"], providers: ["steam-metadata"] }
+        assert app.plan_refresh_batch(gaps)?.game_ids.is_empty()
         assert app.plan_refresh_batch(.InstalledScan)?.providers == ["steam-library"]
         assert app.plan_refresh_batch(.LibrarySync)?.total == 1
         app.save_settings([("plugins.enabled_plugins", r#"["steam-metadata","gog-metadata"]"#)])?
         assert app.plan_refresh_batch(.Metadata { scope: .Game(8), mode: .MissingOnly, fields: ["description"], providers: [] })?.providers == ["steam-metadata", "gog-metadata"]
+        let facts = RefreshKind.Metadata { scope: .Game(8), mode: .MissingOnly, fields: ["features", "tags"], providers: ["gog-metadata", "steam-metadata"] }
+        assert app.plan_refresh_batch(facts)?.providers == ["steam-metadata"]
         let custom = RefreshKind.Metadata { scope: .Games([8, 7, 7]), mode: .MissingOnly, fields: ["description"], providers: ["gog-metadata", "steam-metadata", "gog-metadata"] }
         assert app.plan_refresh_batch(custom)?.providers == ["gog-metadata", "steam-metadata"]
         let first = app.enqueue_refresh_batch(custom)?
@@ -221,11 +248,12 @@ priv fn refresh_png() -> Vec<u8> { std.enc.hex_decode_vec("89504e470d0a1a0a00000
 test "refresh eligible replaces Playnite facts and cover but keeps manual edits and blanks" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces } {
         let app = refresh_profile()?
+        assert app.set_plugin_field("igdb-metadata", "api_key", std.Redacted.new("mock-key"), true)? == .Stored
         {
             let db = raw_connection(app.root)?
             defer bsqlite.Database.close(move db)
             let _ = db.exec("UPDATE games SET description='Playnite', release_date='2020' WHERE id=7")?
-            let _ = db.exec("INSERT INTO media(game_id,owner_guid,role,storage,location,origin) VALUES(7,'g','cover','file','old.png','playnite'),(7,'g','logo','file','mine.png','manual')")?
+            let _ = db.exec("INSERT INTO media(game_id,owner_guid,role,storage,location,origin) VALUES(7,'g','cover','file','old.png','playnite'),(7,'g','background','file','mine.png','manual')")?
         }
         {
             let db = app.database()?
@@ -238,17 +266,17 @@ test "refresh eligible replaces Playnite facts and cover but keeps manual edits 
             playcaddy.db.save_game_form(mut db, before, edited, [])?
         }
         let script = Mutex.new(Script { says: [READY,
-            call("games.propose", r#"{"game_id":7,"metadata":{"description":"Steam","release_date":"2024","critic_score":10,"community_score":90},"idempotency_key":"facts"}"#),
-            bring("logo", "mine"), bring("cover", "new"), WORKED] })
+            call("games.propose", r#"{"game_id":7,"metadata":{"description":"IGDB","release_date":"2024","critic_score":10,"community_score":90},"idempotency_key":"facts"}"#),
+            bring("background", "mine"), bring("cover", "new"), WORKED] })
         defer { let _ = Mutex.into_inner(move script) }
         let served = Mutex.new(WebScript { slow: 2, replies: [.Answer { status: 200, headers: [], body: refresh_png() }] })
         defer { let _ = Mutex.into_inner(move served) }
         let runner = PluginRunner.new()
-        let handle = app.enqueue_refresh_batch(.Metadata { scope: .Game(7), mode: .RefreshEligible, fields: [], providers: ["steam-metadata"] })?
+        let handle = app.enqueue_refresh_batch(.Metadata { scope: .Game(7), mode: .RefreshEligible, fields: [], providers: ["igdb-metadata"] })?
         provide { Scripted(script), Served(served) } { turns(mut app, mut runner, 14)? }
         let game = app.metadata(7)?.game
-        assert game.description == "Steam" && game.community_score == .Some(90)
-        assert game.critic_score == .Some(75) && game.release_date.is_empty() && game.logo_path == "mine.png"
+        assert game.description == "IGDB" && game.community_score == .Some(90)
+        assert game.critic_score == .Some(75) && game.release_date.is_empty() && game.background_path == "mine.png"
         assert served.with({ w => w.asked.len() }) == 1 && game.cover_path != "old.png" && game.cover_path.ends_with(".png")
         assert app.refresh_batch_status(handle.batch_id)?.updated == 1
     }
@@ -322,7 +350,7 @@ test "refresh image host drops proposals, unrelated roles and cross-game imports
         defer { let _ = Mutex.into_inner(move served) }
         let runner = PluginRunner.new()
         provide { Scripted(script), Served(served) } {
-            let req = RefreshKind.ImagesOnly { scope: .Game(7), mode: .MissingOnly, roles: ["background"], providers: ["steam-metadata"] }
+            let req = RefreshKind.ImagesOnly { scope: .Game(7), mode: .MissingOnly, roles: ["background", "icon"], providers: ["steam-metadata"] }
             let first = app.enqueue_refresh_batch(req)?
             turns(mut app, mut runner, 12)?
             assert app.refresh_batch_status(first.batch_id)?.updated == 1
@@ -332,6 +360,8 @@ test "refresh image host drops proposals, unrelated roles and cross-game imports
             let second = app.enqueue_refresh_batch(req)?
             turns(mut app, mut runner, 12)?
             assert app.refresh_batch_status(second.batch_id)?.skipped == 1 && served.with({ w => w.asked.len() }) == 1
+            // No child for the remaining icon gap: Steam only supplied the background.
+            assert script.with({ s => s.started }) == 1
         }
     }
 }
