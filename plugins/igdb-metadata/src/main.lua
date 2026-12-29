@@ -2,12 +2,12 @@
 -- Four requests a second: https://api-docs.igdb.com/#rate-limits
 caddy.service('IGDB', 0.25)
 
-local FIELDS = 'fields name,slug,url,summary,first_release_date,aggregated_rating,rating,cover.image_id,artworks.image_id,'
+local FIELDS = 'fields name,slug,url,videos.video_id,summary,first_release_date,aggregated_rating,rating,cover.image_id,artworks.image_id,'
     .. 'artworks.width,artworks.height,genres.name,franchises.name,platforms.name,release_dates.y,'
     .. 'involved_companies.developer,involved_companies.publisher,involved_companies.company.name;'
 
 local KEEP = {
-    name = true, slug = true, url = true, summary = true, first_release_date = true, aggregated_rating = true, rating = true,
+    name = true, slug = true, url = true, videos = true, video_id = true, summary = true, first_release_date = true, aggregated_rating = true, rating = true,
     width = true, height = true, cover = true, artworks = true, image_id = true, genres = true, franchises = true, platforms = true,
     release_dates = true, y = true, involved_companies = true, developer = true, publisher = true, company = true,
 }
@@ -122,6 +122,17 @@ local function refresh(p)
     local found = lookup(game)
     local released = tonumber(found.first_release_date)
     local day, month, year = string.match(released and caddy.day(released) or '', '^(%d+)/(%d+)/(%d+)$')
+    local links = found.url and { { name = 'IGDB', url = found.url } } or {}
+    local video = caddy.is_list(found.videos) and found.videos[1]
+    local id = type(video) == 'table' and video.video_id
+    if type(id) == 'string' and #id == 11 and id:match('^[%w_%-]+$') then
+        local url = 'https://www.youtube.com/watch?v=' .. id
+        local known = false
+        for _, link in ipairs(game.links or {}) do
+            if link.url == url or link.url == 'https://youtu.be/' .. id or link.url == 'https://youtube.com/watch?v=' .. id then known = true end
+        end
+        if not known then links[#links + 1] = { name = 'YouTube', url = url } end
+    end
     return caddy.metadata.complete(game, {
         description = found.summary,
         release_date = year and string.format('%s-%02d-%02d', year, tonumber(month), tonumber(day)) or nil,
@@ -129,7 +140,7 @@ local function refresh(p)
         community_score = found.rating and math.floor(found.rating + 0.5) or nil,
         genres = names(found.genres), series = names(found.franchises),
         developers = names(found.involved_companies, 'developer'), publishers = names(found.involved_companies, 'publisher'),
-        links = found.url and { { name = 'IGDB', url = found.url } } or nil,
+        links = links,
         pictures = {
             cover = image(found.cover, 't_cover_big_2x'),
             background = background(found.artworks),

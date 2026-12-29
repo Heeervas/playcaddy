@@ -1,0 +1,180 @@
+namespace playcaddy.app
+
+priv const TRAILER_MASTER: str = "https://video.akamai.steamstatic.com/movies/master.m3u8?x=1"
+priv const TRAILER_LIST: str = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",URI="audio/index.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=640x360
+small.m3u8
+#EXT-X-STREAM-INF:CODECS="avc1.4d401f,mp4a.40.2",RESOLUTION=1280x720,AUDIO="sound"
+720.m3u8?x=2
+#EXT-X-STREAM-INF:RESOLUTION=1920x1080
+/1080.m3u8
+#EXT-X-STREAM-INF:RESOLUTION=3840x2160
+4k.m3u8"#
+
+priv fn trailer_manifest() -> playcaddy.model.PluginManifest needs { std.sys.Fs } fails { playcaddy.plugins.ManifestError, std.sys.IoError, std.Malformed } {
+    playcaddy.plugins.parse_manifest(std.sys.Fs.read_text("plugins/steam-trailers/plugin.toml")?)?
+}
+
+test "trailer_fetch steam-trailers selects bounded HLS tracks, including separate audio" {
+    provide { std.sys.SystemFs } {
+        let m = trailer_manifest()?
+        let .Some(hd) = trailer_variant(m, TRAILER_MASTER, TRAILER_LIST, 720) else { fail NotFound {} }
+        assert hd.video == "https://video.akamai.steamstatic.com/movies/720.m3u8?x=2"
+        assert hd.audio == "https://video.akamai.steamstatic.com/movies/audio/index.m3u8"
+        let args = trailer_args(hd, 720, "out.mp4")
+        assert args.contains(hd.video) && args.contains(hd.audio) && args.contains("1:a:0") && args.contains("copy")
+        let .Some(full) = trailer_variant(m, TRAILER_MASTER, TRAILER_LIST, 1080) else { fail NotFound {} }
+        assert full.video == "https://video.akamai.steamstatic.com/1080.m3u8" && full.audio.is_empty()
+        for bad in ["-i.m3u8", "//bad.example/a.m3u8", "https://video.akamai.steamstatic.com@evil.org/a.m3u8",
+            "https://api.gog.com/a.m3u8", "bad\".m3u8", "a b.m3u8", "a\tb.m3u8", "http://video.akamai.steamstatic.com/a.m3u8"] {
+            assert trailer_variant(m, TRAILER_MASTER, "#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\n$bad", 720).is_none()
+            assert !trailer_playlist(m, bad)
+        }
+        assert trailer_variant(m, TRAILER_MASTER, TRAILER_LIST, 240).is_none()
+    }
+}
+
+test "trailer_fetch strict YouTube IDs and fixed arguments" {
+    assert youtube_id("AbC_12-xy90")
+    for id in ["", "0123456789", "0123456789ab", "abc/1234567", "--exec evil", "abc12345678&list=X", "https://youtu.be/AbC_12-xy90"] {
+        assert !youtube_id(id)
+    }
+    let args = youtube_args("AbC_12-xy90", 1080, "/tools/ffmpeg", "/tmp/out.mp4")
+    assert args.contains("--ignore-config") && args.contains("--no-playlist") && args.contains("--no-exec")
+    assert args.contains("220M") && args.contains("/tools/ffmpeg") && args.contains("https://www.youtube.com/watch?v=AbC_12-xy90")
+    assert args.any { arg => arg.contains("height<=1080") }
+}
+
+test "trailer_fetch only installed regular files with the requested basename" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/My Tools/ffmpeg")?
+        for name in ["ffmpeg.exe", "yt-dlp.exe", "cmd.exe", "python.exe"] { std.sys.write_text("/My Tools/$name", "binary")? }
+        assert trailer_tool("/My Tools/ffmpeg.exe", "ffmpeg") && trailer_tool("/My Tools/yt-dlp.exe", "yt-dlp")
+        for path in ["ffmpeg.exe", "./ffmpeg.exe", "//server/share/ffmpeg.exe", "/My Tools/ffmpeg", "/My Tools/cmd.exe",
+            "/My Tools/python.exe", "/My Tools/yt-dlp.exe", "/My Tools/../My Tools/ffmpeg.exe", "/missing/ffmpeg.exe"] {
+            assert !trailer_tool(path, "ffmpeg")
+        }
+        assert !trailer_tool("/My Tools/ffmpeg.exe", "yt-dlp") && !trailer_tool("/My Tools/python.exe", "yt-dlp")
+    }
+}
+
+priv const FAKE_MP4: str = "\0\0\0\u{10}ftypisom0000"
+
+test "trailer_fetch caps both tiers, rejects empty, broken or non-mp4 outputs" {
+    provide { std.sys.MemFs } {
+        assert trailer_mib(720) == 120 && trailer_mib(1080) == 220
+        for bad in ["", "gone", "0000ftypisom0000", "0000not-an-mp400"] {
+            std.sys.write_text("/clip", bad)?
+            assert trailer_output("/clip", 16) is .Err(.BadMedia)
+        }
+        std.sys.write_text("/clip", FAKE_MP4)?
+        assert trailer_output("/clip", 15) is .Err(.TooLarge)
+        assert trailer_output("/clip", 16).is_ok()
+    }
+}
+
+/// Record the FD count with the existing hooks probe, then simulate both a
+/// completed file and the sidecar left by a downloader killed mid-merge.
+priv layer TrailerProbe: Programs needs { Programs, std.sys.Fs } {
+    fn run_contained(step: playcaddy.model.RecipeStep, id: i64) -> ContainedResult {
+        let result = Programs.run_contained(step, id)
+        if (try std.sys.write_text(std.path.join(step.directory, "VideoTrailer.mp4"), FAKE_MP4)).is_err() { return .Unavailable }
+        if (try std.sys.write_text(std.path.join(step.directory, "fragment.part"), "partial")).is_err() { return .Unavailable }
+        result
+    }
+    ..
+}
+
+@tag("db_native")
+test "trailer_fetch steam-trailers broker to contained job with no DB, atomic placement, locks and MissingOnly" {
+    let manifest = provide { std.sys.SystemFs } { std.sys.Fs.read_text("plugins/steam-trailers/plugin.toml")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe, TestKeys, NoPlaces } {
+        let app = runner_profile()?
+        std.sys.Fs.make_dir_all("/plugins/steam-trailers/src")?
+        std.sys.write_text("/plugins/steam-trailers/src/main.lua", "x = 1")?
+        std.sys.write_text("/plugins/steam-trailers/plugin.toml", manifest)?
+        app.save_settings([("plugins.enabled_plugins", "[\"steam-trailers\"]")])?
+        std.sys.Fs.make_dir_all("/tools")?
+        std.sys.write_text("/tools/ffmpeg.exe", "binary")?
+        let _ = app.set_plugin_field("steam-trailers", "ffmpeg_path", std.Redacted.new("/tools/ffmpeg.exe"), false)?
+        std.sys.write_text("/tools/yt-dlp.exe", "binary")?
+        let _ = app.set_plugin_field("steam-trailers", "ytdlp_path", std.Redacted.new("/tools/yt-dlp.exe"), false)?
+        let probe = Shared.new_mutex(HookProbeState { next_results: [.Timeout, .Exited(0), .Exited(0)] })
+        defer Shared.release_mutex(move probe)
+        let params = "{\"operation\":\"media.import_trailer\",\"game_id\":7,\"role\":\"trailer\",\"quality\":\"720p\",\"hls_url\":\"$TRAILER_MASTER\",\"idempotency_key\":\"test\"}"
+        let step = RefreshStep { refresh_batch: "one", game_id: 7, images_only: true, missing_only: true,
+            fields: [], roles: ["cover"], sync_web_api: false, refresh_eligible: false, label: "", completed: 0, total: 1 }
+        assert refresh_call(step, "media.import", params) is .Keep
+        step.game_id = 8
+        assert refresh_call(step, "media.import", params) is .Refuse
+        let yt = r#"{"operation":"media.import_trailer","game_id":7,"role":"trailer","quality":"1080p","youtube_id":"abc-XYZ_123","idempotency_key":"video"}"#
+        for attempt in 0..3 {
+            let request = if attempt == 2 { call("media.import", yt) } else { call("media.import", params) }
+            let script = Mutex.new(Script { says: [READY, request, WORKED] })
+            defer { let _ = Mutex.into_inner(move script) }
+            let web = Mutex.new(WebScript { replies: [page(200, [], TRAILER_LIST)] })
+            defer { let _ = Mutex.into_inner(move web) }
+            let runner = PluginRunner {}
+            app.invoke("steam-trailers", "steam-trailers.fetch", .Some(7))?
+            provide { HookFsTracker(probe.share()), HookPrograms(probe.share()), Scripted(script), Served(web) } {
+                provide { TrailerProbe } {
+                    for _ in 0..12 {
+                        app.run_plugins(mut runner)?
+                        std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
+                    }
+                }
+            }
+            assert probe.with_mutex({ s => s.calls.len() }) == attempt + 1
+            let record = probe.with_mutex { s => s.calls[attempt].clone() }
+            assert record.open_sqlite_fds == 0 && record.run_id > 0 && record.timeout_ms == 90_000
+            if attempt == 2 {
+                assert record.executable == "/tools/yt-dlp.exe" && record.arguments.contains("/tools/ffmpeg.exe")
+                assert record.arguments.contains("https://www.youtube.com/watch?v=abc-XYZ_123") && record.arguments.contains("220M")
+                assert web.with({ w => w.asked.is_empty() })
+            } else {
+                assert record.executable == "/tools/ffmpeg.exe" && record.arguments.contains("https://video.akamai.steamstatic.com/movies/720.m3u8?x=2")
+            }
+            assert !std.sys.Fs.list(app.root)?.any({ entry => entry.name.starts_with("trailer-") })
+            if attempt == 0 { assert runner.take_change().is_none() } else {
+                let .Some(change) = runner.take_change() else { fail NotFound {} }
+                let path = change.pictures[0].2
+                assert path.contains("/trailer-") && path.ends_with(".mp4") && std.sys.Fs.read_text(path)? == FAKE_MP4
+            }
+        }
+        let writer = playcaddy.db.PluginWriter { plugin: "steam-trailers", interactive: true, missing_only: true }
+        assert !trailer_allowed(app, writer, 7)?
+        writer.missing_only = false
+        assert trailer_allowed(app, writer, 7)?
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let prefs = default_refresh_prefs()
+            toggle_field_lock(mut prefs, "trailer")
+            save_refresh_prefs(mut db, prefs)?
+        }
+        assert !trailer_allowed(app, writer, 7)?
+    }
+}
+
+@tag("plugin_native")
+test "trailer_fetch steam-trailers native card actions use host file settings and only write on configure" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let manifest = trailer_manifest()?
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1,"settings":{"ffmpeg_path":"C:/Media Tools/ffmpeg.exe"}}}
+{"jsonrpc":"2.0","id":2,"method":"ui.resolve","params":{"slot":"settings.steam-trailers"}}
+{"jsonrpc":"2.0","id":"plugin:1","result":{}}
+{"jsonrpc":"2.0","id":"plugin:2","result":{}}
+{"jsonrpc":"2.0","id":3,"method":"action.invoke","params":{"action_id":"steam-trailers.configure.1080p"}}
+{"jsonrpc":"2.0","id":"plugin:3","result":{}}
+{"jsonrpc":"2.0","id":"plugin:4","result":{"ok":true}}
+{"jsonrpc":"2.0","id":4,"method":"shutdown"}
+"#)
+        playcaddy.plugins.run_plugin_host(manifest, std.sys.Fs.read_text("plugins/steam-trailers/src/main.lua")?)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("metadata-rows") && output.contains("steam-trailers.configure.micro_only")
+        assert output.contains("steam-trailers.configure.youtube") && output.contains("steam-trailers.all")
+        assert output.split("\"method\":\"kv.set\"").len() == 2 && output.contains("C:/Media Tools/ffmpeg.exe")
+        assert output.contains("Ajustes guardados: 1080p") && !output.contains("\"error\"")
+    }
+}

@@ -1,22 +1,22 @@
-# Steam trailers
+# Steam Trailers
 
-Brings the short silent clip that Steam shows when the pointer rests on a game: six seconds, 630 × 354, about 1.6 MB, in one
-file. It is what PlayCaddy moves in fullscreen when a game is chosen.
+**Ajustes → Plugins → Steam Trailers** offers 720p (default), 1080p and **Solo vídeo corto**. Choose the quality and whether to use YouTube with the tick buttons. Save paths with **Guardar ruta**; **Guardar ajustes** saves a snapshot of the four options in the plugin's own `config` KV entry. The host's file fields always take precedence, including when cleared. No tool is installed by PlayCaddy.
 
-- **One game:** "Traer el vídeo corto de Steam" in its menu, for his Steam games and for those of other stores whose links have
-  their page in Steam.
-- **The whole library:** the button on the card, for the games that have no video of any kind. It works in groups of 8 games, one
-  job after another, and goes on by itself when the app is opened again. If it stops for want of the web, another press goes on
-  with those that are missing.
+- **Traer vídeos y tráiler** on a game brings the Steam preview first (roughly 2 MB, six seconds, silent). Full trailers have their own `trailer` role. A failed optional download does not discard the preview.
+- **Traer los que faltan** scans in pages, then rechecks each game before filling missing roles. It can add full trailers to a library that already has previews, or previews to games with full trailers. Full downloads run one game per queued job. Run it again to pick up gaps.
+- The general metadata refresh has its own role selection. This version of Core grants Steam Trailers only `microtrailer` there. Use the plugin's own actions for full trailers.
 
-The clip that he already has is never replaced. The trailers themselves are not brought: Steam gives them only in pieces (HLS and
-DASH), which `media.import` cannot keep.
+## Sources and tools
 
-## Limits
-Two requests for each game: the list of its videos and the file. Between two jobs it leaves 1.5 seconds for each list. After an
-answer 429 it asks nothing until the time that the provider gave, or for a minute. The address of the clip is the one that the
-store's own page uses; it is not in any documentation of Steam.
+1. Steam store movie records, highlighted first. The plugin tries direct MP4 (`max`, then `480`) without external programs. These are provider renditions, not rescaled. Normal `media.import` limits apply (64 MiB per video).
+2. For Steam HLS, install **ffmpeg.exe**. The host selects the highest available H.264 variant at or below the chosen height and requires an audio track. It copies streams without re-encoding, up to 180 seconds.
+3. GOG product videos and RAWG movie links can supply direct MP4s. These need a GOG source/product link or RAWG game link. RAWG additionally needs its own optional key on this card; the host seals and adds it to API requests, never borrowing a different plugin's key.
+4. With YouTube enabled, **yt-dlp.exe** and **ffmpeg.exe** can fetch a linked video if no full trailer was obtained. IGDB Metadata adds the first valid `videos[1].video_id` as a YouTube link on metadata refresh. Steam Trailers also accepts `youtube.com/watch?v=…` and `youtu.be/…` links. There is no title search or verification of channel ownership. Only download videos you are entitled to keep.
+
+Use trusted local executables and absolute paths. Blank fields look for each program under `C:\Program Files\<tool>` and `C:\<tool>`, including `bin` subdirectories. The library service has no process PATH. If either program is elsewhere, save its full path here. Missing tools leave direct downloads available. Tool output is limited to 120 MiB (720p) or 220 MiB (1080p); typical sizes vary with duration and bitrate.
+
+The v1 broker carries `operation: "media.import_trailer"` on `media.import` with `game_id`, `role: "trailer"`, `quality`, `idempotency_key` and either `hls_url` or `youtube_id`. The host requires the corresponding `run:` and network permissions, resolves executable paths itself and builds fixed argument vectors. It uses `Programs.run_contained` on the library service, not the renderer; the service waits for each invocation (at most 90 seconds). Temporary files are discarded on exit. Verified MP4s go through the ordinary transactional, content-named media writer.
 
 ## Tests
-`scripts/test.sh --plugins` runs `tests/` against invented answers, with `tests/plugins/app.lua` as a stand-in for the app. What is
-common to the plugins is in the kit: `docs/contracts/plugin-v1.md`, section 5.
+
+`scripts/test.sh --plugins` exercises the plugin in the app's Lua with fixtures. `scripts/test.sh -k trailer_fetch` exercises the manifest, playlist parser, guards and contained-program probes. Neither contacts a live service or needs real executables.

@@ -113,4 +113,20 @@ test('search separates renditions, bounds each role and skips non-HD or unsafe a
     same(search_art({ 'cover' }).ok, false)
 end)
 
+test('exposes the first IGDB video as a canonical YouTube link exactly once', function()
+    for _, id in ipairs({ 'aB_23-67890', 'bad', '1234567890!', 'abcdefghijk&list=1' }) do
+        linked_game()
+        local data = json_decode(web[1].body)
+        data[1].videos = json_array({ { video_id = id } })
+        web[1].body = json_encode(data)
+        same(press(ACTION).ok, true)
+        assert(asked[1].body:find('videos.video_id', 1, true))
+        same(press(ACTION).ok, true)
+        if id == 'aB_23-67890' then
+            same(#row.links, 2)
+            same(row.links[2].url, 'https://www.youtube.com/watch?v=' .. id)
+        else same(#row.links, 1) end
+    end
+end)
+
 finish_tests()
