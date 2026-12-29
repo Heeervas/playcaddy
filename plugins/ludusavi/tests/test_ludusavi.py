@@ -1,5 +1,6 @@
 """The worker as a real child, with an executable of its own in the place of Ludusavi."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,16 +13,52 @@ sys.path.insert(0, str(ROOT / "src"))
 import main as ludusavi
 
 GAME = {"id": 7, "name": '--gui & echo "one"', "sources": [{"plugin_id": "steam-library", "store_game_id": "42"}]}
-NOW = 1767225600  # 1 January 2026
-# Answers as docs/schema/general-output.yaml of Ludusavi says, and records what it was asked.
+NOW = 1767225600  # 1 January 2026 00:00:00 UTC
+
+# Answers as docs/schema/{general,backups}-output.yaml of Ludusavi say, and records what it was asked.
 CLI = '''
-import json, sys
+import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 with Path(__file__).with_suffix('.args').open('a') as log: log.write(json.dumps(args) + '\\n')
 name = args[-1]
 if name == 'nadie': print('{"errors":{"unknownGames":["nadie"]},"games":{}}'); sys.exit(1)
 if 'find' in args: print(json.dumps({'games': {name.title(): {'score': 1.0}}})); sys.exit(0)
+if 'backups' in args:
+    when = os.environ.get('FAKE_SNAP_WHEN', '2026-01-01T00:00:00Z')
+    backups = [
+        {'name': 'backup-20251225T100000Z', 'when': '2025-12-25T10:00:00Z', 'os': 'windows', 'comment': None, 'locked': False},
+        {'name': 'snap-A', 'when': '2025-12-30T10:00:00Z', 'os': 'windows', 'comment': None, 'locked': False},
+        {'name': 'snap-expire', 'when': '2025-12-30T12:00:00Z', 'os': 'windows', 'comment': None, 'locked': False},
+        {'name': 'backup-20260101T000000Z', 'when': when, 'os': 'windows', 'comment': 'auto', 'locked': False},
+    ]
+    print(json.dumps({'errors': None, 'games': {name: {'backups': backups}}}))
+    sys.exit(0)
+if 'restore' in args:
+    save_file = os.environ.get('FAKE_SAVE_PATH', '/nonexistent/a.sav')
+    when = os.environ.get('FAKE_SNAP_WHEN', '2026-01-01T00:00:00Z')
+    reg_file = os.environ.get('FAKE_REG_STATE_PATH', '')
+    registry = {}
+    if reg_file and Path(reg_file).exists():
+        registry = json.loads(Path(reg_file).read_text())
+    if name == 'Restorebroken':
+        print('{"errors":{"someGamesFailed":true},"games":{}}')
+        sys.exit(1)
+    if name == 'Restoreempty':
+        print(json.dumps({'errors': None, 'games': {name: {'decision': 'Processed', 'failed': False, 'files': {}, 'registry': {}}}}))
+        sys.exit(0)
+    game = {
+        'decision': 'Processed',
+        'failed': False,
+        'when': when,
+        'files': {
+            save_file: {'bytes': 4096, 'failed': False, 'ignored': False, 'change': 'Different'},
+            'ignored.tmp': {'bytes': 12, 'failed': False, 'ignored': True, 'change': 'Same'},
+        },
+        'registry': registry,
+    }
+    print(json.dumps({'errors': None, 'games': {name: game}}))
+    sys.exit(0)
 if name == 'Large': print('x' * 5000000); sys.exit(0)
 if name == 'Invalid': print('bad'); sys.exit(0)
 if name == 'Empty': print('{"errors":{"someGamesFailed":null},"overall":{"totalGames":0},"games":{}}'); sys.exit(0)
@@ -38,14 +75,31 @@ class Worker(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.cli = Path(tmp.name).resolve() / "ludusavi"
+        self.tmpdir = Path(tmp.name).resolve()
+        self.cli = self.tmpdir / "ludusavi"
         self.cli.write_text(f"#!{sys.executable}\n" + CLI)
         self.cli.chmod(0o700)
+        self.save_file = self.tmpdir / "savegame.sav"
+        self.save_file.write_bytes(b"initial-save-data")
+        os.utime(self.save_file, (NOW - 300, NOW - 300))
+        self.reg_state = self.tmpdir / "reg.json"
         self.calls, self.cache, self.deny = [], {}, None
+        self.extra_env = {
+            "FAKE_SAVE_PATH": str(self.save_file),
+            "FAKE_SNAP_WHEN": "2026-01-01T00:00:00Z",
+            "FAKE_REG_STATE_PATH": str(self.reg_state),
+        }
         self.start(cli_path=str(self.cli))
 
     def start(self, **settings):
-        proc = subprocess.Popen([sys.executable, "-B", ROOT / "src/main.py"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        env = {**os.environ, **self.extra_env}
+        proc = subprocess.Popen(
+            [sys.executable, "-B", ROOT / "src/main.py"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
         self.addCleanup(lambda: (proc.communicate(), self.assertEqual(proc.returncode, 0)))
         self.proc = proc
         self.call("initialize", protocol=1, settings=settings)
@@ -66,14 +120,17 @@ class Worker(unittest.TestCase):
                 continue
             if name == "kv.set":
                 self.assertTrue(p["idempotency_key"])
-                self.cache[p["key"]] = p["value"]
+                if p["value"] is None:
+                    self.cache.pop(p["key"], None)
+                else:
+                    self.cache[p["key"]] = p["value"]
             self.send(id=message["id"], result={"value": self.cache.get(p.get("key"))} if name == "kv.get" else {"ok": True})
 
     def press(self, **game):
         return self.call("action.invoke", action_id="ludusavi.backup", now_s=NOW, game={**GAME, **game})
 
-    def shown(self, slot):
-        return self.call("ui.resolve", slot=slot, game=GAME, now_s=NOW)
+    def shown(self, slot, now_s=NOW):
+        return self.call("ui.resolve", slot=slot, game=GAME, now_s=now_s)
 
     def asked(self):
         log = self.cli.with_suffix(".args")
@@ -81,7 +138,10 @@ class Worker(unittest.TestCase):
 
     def test_a_copy_is_made_and_shown(self):
         self.assertIsNone(self.shown("details.details"))
-        self.assertEqual(self.press(), {"ok": True, "message": f"Copia de {GAME['name']} guardada, 12,0 MB"})
+        reply = self.press()
+        self.assertTrue(reply["ok"])
+        self.assertNotIn("snapshot_id", reply)
+        self.assertEqual(reply["message"], f"Copia de {GAME['name']} guardada, 12,0 MB")
         find, backup = self.asked()
         self.assertEqual(find, ["--no-interactive", "--no-manifest-update", "find", "--api", "--backup", "--normalized",
                                 "--steam-id", "42", "--", GAME["name"]])
@@ -89,6 +149,9 @@ class Worker(unittest.TestCase):
         self.assertEqual(backup, ["--no-interactive", "--no-manifest-update", "backup", "--api", "--force", "--no-cloud-sync",
                                   "--", GAME["name"].title()])
         self.assertEqual(self.shown("details.details")["payload"]["rows"], [{"label": "Copia de la partida", "value": "12,0 MB, del 1/1/2026"}])
+        # Two hours later, Dossier pill shows relative age.
+        later = self.shown("details.details", now_s=NOW + 7200)
+        self.assertEqual(later["payload"]["rows"], [{"label": "Copia de la partida", "value": "Guardado hace 2 h · 12,0 MB"}])
 
     def test_what_did_not_end_well_is_never_a_copy(self):
         failed = "Ludusavi no ha podido guardar la copia entera; ábrelo para ver qué ha pasado"
@@ -121,6 +184,396 @@ class Worker(unittest.TestCase):
         (link / "ludusavi").symlink_to(self.cli)
         self.start(cli_path=str(link / "ludusavi"))
         self.assertTrue(self.press()["ok"])
+
+    def test_session_ended_dedup_via_job_run_and_action_invoke(self):
+        first = self.call(
+            "job.run",
+            kind="game.session_ended",
+            event="game.session_ended",
+            session_id="sess-42",
+            game_id=GAME["id"],
+            game=GAME,
+            now_s=NOW,
+        )
+        self.assertTrue(first["ok"])
+        self.assertEqual(len(self.asked()), 2)
+
+        # Verify receipt was persisted BEFORE any CLI backup call happened.
+        kv_claim_idx = next(
+            i for i, (m, p) in enumerate(self.calls)
+            if m == "kv.set" and p.get("key") == "session:sess-42" and p.get("value", {}).get("status") == "claimed"
+        )
+        self.assertGreaterEqual(kv_claim_idx, 0)
+
+        # Replay via action.invoke with the same session_id must skip without calling Ludusavi again.
+        replay = self.call(
+            "action.invoke",
+            action_id="ludusavi.backup",
+            event="game.session_ended",
+            session_id="sess-42",
+            game_id=GAME["id"],
+            game=GAME,
+            now_s=NOW + 10,
+        )
+        self.assertTrue(replay["ok"])
+        self.assertEqual(replay["status"], "skipped")
+        self.assertEqual(len(self.asked()), 2)
+
+    def test_session_ended_kv_write_failure_aborts_fail_closed_with_zero_cli_calls(self):
+        self.deny = "kv.set"
+        res = self.call(
+            "job.run",
+            kind="game.session_ended",
+            event="game.session_ended",
+            session_id="sess-kv-fail",
+            game_id=GAME["id"],
+            game=GAME,
+            now_s=NOW,
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("registro de sesión", res["error"])
+        # CRITICAL: ZERO CLI invocations may occur when durable deduplication receipt fails!
+        self.assertEqual(self.asked(), [])
+
+    def test_session_ended_failure_records_dossier_error_without_forging_backup(self):
+        res = self.call(
+            "job.run",
+            kind="game.session_ended",
+            event="game.session_ended",
+            session_id="sess-fail-1",
+            game_id=GAME["id"],
+            game={**GAME, "name": "partial"},
+            now_s=NOW,
+        )
+        self.assertFalse(res["ok"])
+        self.assertNotIn(f"backup:{GAME['id']}", self.cache)
+        shown = self.shown("details.details")
+        self.assertEqual(shown["payload"]["rows"], [{"label": "Copia de la partida", "value": "No se pudo respaldar"}])
+
+        # Replay of the failed session_id still deduplicates automatically.
+        replay = self.call(
+            "job.run",
+            kind="game.session_ended",
+            event="game.session_ended",
+            session_id="sess-fail-1",
+            game_id=GAME["id"],
+            game={**GAME, "name": "partial"},
+            now_s=NOW + 5,
+        )
+        self.assertTrue(replay["ok"])
+        self.assertEqual(replay["status"], "skipped")
+
+    def test_dossier_pill_states(self):
+        self.assertEqual(ludusavi.format_save_pill(None, None, NOW), "Sin copia")
+        self.assertEqual(ludusavi.format_save_pill(None, {"status": "pending"}, NOW), "Pendiente")
+        self.assertEqual(ludusavi.format_save_pill(None, {"status": "failed"}, NOW), "No se pudo respaldar")
+        self.assertEqual(ludusavi.format_save_pill({"at": NOW - 7200, "bytes": 1000}, None, NOW), "Guardado hace 2 h")
+
+    def test_restore_preview_resolves_latest_to_concrete_backup_id_and_commits_with_explicit_backup_flag(self):
+        # Local save newer than snapshot triggers overwrites_newer warning.
+        os.utime(self.save_file, (NOW + 600, NOW + 600))
+        prev = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.preview",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="latest",
+            game_running=False,
+            now_s=NOW + 1000,
+        )
+        self.assertTrue(prev["ok"])
+        self.assertTrue(prev["overwrites_newer"])
+        self.assertEqual(prev["snapshot_timestamp"], "2026-01-01T00:00:00Z")
+        preview = prev["preview"]
+        self.assertEqual(set(preview.keys()), {"game_id", "snapshot_id", "token", "changes"})
+        self.assertEqual(preview["game_id"], GAME["id"])
+        # "latest" MUST be resolved to concrete Ludusavi backup ID, never kept as "latest"!
+        self.assertEqual(preview["snapshot_id"], "backup-20260101T000000Z")
+        self.assertTrue(len(preview["token"]) >= 32)
+        self.assertIn("sobrescribe partida más reciente", preview["changes"][0])
+
+        # Attempting confirm with literal "latest" MUST be rejected fail-closed!
+        rejected_latest = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.confirm",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="latest",
+            token=preview["token"],
+            game_running=False,
+            now_s=NOW + 1010,
+        )
+        self.assertFalse(rejected_latest["ok"])
+
+        # Commit succeeds with exact concrete resolved snapshot_id + explicit game_running=False.
+        committed = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.confirm",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="backup-20260101T000000Z",
+            token=preview["token"],
+            game_running=False,
+            now_s=NOW + 1020,
+        )
+        self.assertTrue(committed["ok"])
+        self.assertEqual(committed["snapshot_id"], "backup-20260101T000000Z")
+
+        # Verify CLI received explicit `--backup backup-20260101T000000Z` on restore --force.
+        force_calls = [argv for argv in self.asked() if "restore" in argv and "--force" in argv]
+        self.assertEqual(len(force_calls), 1)
+        idx = force_calls[0].index("--backup")
+        self.assertEqual(force_calls[0][idx + 1], "backup-20260101T000000Z")
+
+        # Single-use token: second commit with the same token MUST fail closed.
+        reused = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.confirm",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="backup-20260101T000000Z",
+            token=preview["token"],
+            game_running=False,
+            now_s=NOW + 1025,
+        )
+        self.assertFalse(reused["ok"])
+
+    def test_restore_rejects_content_modification_even_with_identical_size_and_mtime(self):
+        orig_bytes = b"initial-save-data"
+        orig_mtime = NOW - 300
+        self.save_file.write_bytes(orig_bytes)
+        os.utime(self.save_file, (orig_mtime, orig_mtime))
+
+        prev = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.preview",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="snap-A",
+            game_running=False,
+            now_s=NOW,
+        )
+        self.assertTrue(prev["ok"])
+        token = prev["preview"]["token"]
+
+        # Modify content while keeping IDENTICAL byte length (17) AND IDENTICAL mtime!
+        tampered = b"TAMPERED-save-dat"
+        self.assertEqual(len(tampered), len(orig_bytes))
+        self.save_file.write_bytes(tampered)
+        os.utime(self.save_file, (orig_mtime, orig_mtime))
+
+        drifted = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.confirm",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="snap-A",
+            token=token,
+            game_running=False,
+            now_s=NOW + 10,
+        )
+        self.assertFalse(drifted["ok"])
+        self.assertIn("cambiaron desde la vista previa", drifted["error"])
+        self.assertFalse(any("restore" in argv and "--force" in argv for argv in self.asked()))
+
+    def test_restore_rejects_registry_drift_between_preview_and_confirm(self):
+        self.reg_state.write_text(json.dumps({
+            "HKEY_CURRENT_USER/Software/TestGame": {"failed": False, "ignored": False, "change": "Different"}
+        }))
+        prev = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.preview",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="snap-A",
+            game_running=False,
+            now_s=NOW,
+        )
+        self.assertTrue(prev["ok"])
+        self.assertIn("registry:HKEY_CURRENT_USER/Software/TestGame", prev["preview"]["changes"])
+
+        # Registry changes before confirm -> must reject fail-closed.
+        self.reg_state.write_text(json.dumps({
+            "HKEY_CURRENT_USER/Software/TestGame": {"failed": False, "ignored": False, "change": "Different"},
+            "HKEY_CURRENT_USER/Software/TestGame/Extra": {"failed": False, "ignored": False, "change": "New"},
+        }))
+        drifted = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.confirm",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="snap-A",
+            token=prev["preview"]["token"],
+            game_running=False,
+            now_s=NOW + 10,
+        )
+        self.assertFalse(drifted["ok"])
+        self.assertIn("cambiaron desde la vista previa", drifted["error"])
+        self.assertFalse(any("restore" in argv and "--force" in argv for argv in self.asked()))
+
+    def test_restore_aborts_fail_closed_when_kv_token_consumption_fails(self):
+        prev = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.preview",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="snap-A",
+            game_running=False,
+            now_s=NOW,
+        )
+        self.assertTrue(prev["ok"])
+        token = prev["preview"]["token"]
+
+        # Fail kv.set when consuming the single-use preview token -> MUST abort and NEVER run restore --force!
+        self.deny = "kv.set"
+        blocked = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.confirm",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="snap-A",
+            token=token,
+            game_running=False,
+            now_s=NOW + 10,
+        )
+        self.assertFalse(blocked["ok"])
+        self.assertIn("consumir el token", blocked["error"])
+        self.assertFalse(any("restore" in argv and "--force" in argv for argv in self.asked()))
+
+    def test_restore_strict_authorization_rejects_job_run_aliases_and_missing_idle_flag(self):
+        prev = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.preview",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="snap-A",
+            game_running=False,
+            now_s=NOW,
+        )
+        self.assertTrue(prev["ok"])
+        token = prev["preview"]["token"]
+
+        # 1. Rejects destructive restore via job.run (both top-level and payload).
+        via_job = self.call(
+            "job.run",
+            kind="ludusavi.restore.confirm",
+            payload={"action_id": "ludusavi.restore.confirm", "snapshot_id": "snap-A", "token": token, "game_running": False},
+            game_id=GAME["id"],
+            game=GAME,
+            now_s=NOW + 5,
+        )
+        self.assertFalse(via_job["ok"])
+
+        # 2. Rejects restore preview via job.run too.
+        preview_via_job = self.call(
+            "job.run",
+            kind="ludusavi.restore.preview",
+            payload={"action_id": "ludusavi.restore.preview", "snapshot_id": "snap-A"},
+            game_id=GAME["id"],
+            game=GAME,
+            now_s=NOW + 5,
+        )
+        self.assertFalse(preview_via_job["ok"])
+
+        # 3. Rejects undeclared aliases on action.invoke.
+        for alias in ("restore_commit", "restore_preview"):
+            res = self.call(
+                "action.invoke",
+                action_id=alias,
+                game_id=GAME["id"],
+                game=GAME,
+                snapshot_id="snap-A",
+                token=token,
+                game_running=False,
+                now_s=NOW + 5,
+            )
+            self.assertFalse(res["ok"])
+
+        # 4. Rejects missing game_running assertion (fail-closed!).
+        missing_idle = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.confirm",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="snap-A",
+            token=token,
+            now_s=NOW + 5,
+        )
+        self.assertFalse(missing_idle["ok"])
+        self.assertIn("en ejecución", missing_idle["error"])
+
+        # 5. Rejects game_running=True and non-bool game_running=0.
+        for bad_flag in (True, 0, "false"):
+            res = self.call(
+                "action.invoke",
+                action_id="ludusavi.restore.confirm",
+                game_id=GAME["id"],
+                game=GAME,
+                snapshot_id="snap-A",
+                token=token,
+                game_running=bad_flag,
+                now_s=NOW + 5,
+            )
+            self.assertFalse(res["ok"])
+
+        # 6. Rejects mismatched snapshot_id, forged token, and CLI option injection.
+        self.assertFalse(self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.confirm",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="snap-B",
+            token=token,
+            game_running=False,
+            now_s=NOW + 10,
+        )["ok"])
+        self.assertFalse(self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.confirm",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="snap-A",
+            token="forged-token",
+            game_running=False,
+            now_s=NOW + 10,
+        )["ok"])
+        self.assertFalse(self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.preview",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="--force",
+            game_running=False,
+            now_s=NOW + 10,
+        )["ok"])
+
+        # Confirm Ludusavi was NEVER invoked with `restore --api --force` across all rejections.
+        self.assertFalse(any("restore" in argv and "--force" in argv for argv in self.asked()))
+
+    def test_restore_rejects_expired_preview(self):
+        prev = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.preview",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="snap-expire",
+            game_running=False,
+            now_s=NOW,
+        )
+        self.assertTrue(prev["ok"])
+        expired = self.call(
+            "action.invoke",
+            action_id="ludusavi.restore.confirm",
+            game_id=GAME["id"],
+            game=GAME,
+            snapshot_id="snap-expire",
+            token=prev["preview"]["token"],
+            game_running=False,
+            now_s=NOW + ludusavi.PREVIEW_TTL_SECONDS + 5,
+        )
+        self.assertFalse(expired["ok"])
+        self.assertIn("caducó", expired["error"])
+        self.assertFalse(any("restore" in argv and "--force" in argv for argv in self.asked()))
 
 
 if __name__ == "__main__":

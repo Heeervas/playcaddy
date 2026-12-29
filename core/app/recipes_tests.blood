@@ -1,0 +1,308 @@
+/// Tests for P1.1 Declarative Launch Recipes: persistence, normal-launch default,
+/// built-in template detection, ordered execution summary, and fail-closed validation.
+namespace playcaddy.app
+
+priv fn recipe_test_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all("/profile")?
+    std.sys.Fs.make_dir_all("/locales")?
+    std.sys.write_text("/locales/es_ES.toml", "app.title = \"PlayCaddy\"\n")?
+    std.sys.write_text("/locales/en_US.toml", "app.title = \"PlayCaddy\"\n")?
+    let _ = AppRuntime.open("/profile", Startup {}, "/locales")?
+    let raw = raw_connection("/profile")?
+    defer bsqlite.Database.close(move raw)
+    let _ = raw.exec("""
+        INSERT INTO games(id,legacy_guid,name,is_installed,install_directory)
+        VALUES(7,'guid-7','Skyrim',1,'/games/skyrim');
+        INSERT INTO game_actions(game_id,origin,ordinal,name,type,path,arguments,working_dir,is_play_action,raw_json)
+        VALUES(7,'playcaddy',0,'Jugar','File','/games/skyrim/skyrim.exe','','/games/skyrim',1,'{}');
+        """)?
+    AppRuntime.open("/profile", Startup {}, "/locales")?
+}
+
+test "recipe validation rejects .bat, .cmd, interpreters, shells, UNC, relative paths, and out-of-range timeouts fail-closed" {
+    for bad in [
+        "",
+        "   ",
+        "relative/tool.exe",
+        "tool.exe",
+        "\\\\server\\share\\tool.exe",
+        "//server/share/tool.exe",
+        "C:\\Tools\\..\\evil.exe",
+        "C:\\Tools\\launch.bat",
+        "C:\\Tools\\LAUNCH.CMD",
+        "C:\\Tools\\run.bat.",
+        "C:\\Tools\\run.cmd ",
+        "/opt/tools/helper.bat",
+        "/opt/tools/helper.cmd",
+        "C:\\Tools\\script.ps1",
+        "C:\\Tools\\script.vbs",
+        "C:\\Tools\\script.js",
+        "C:\\Tools\\script.hta",
+        "C:\\Tools\\legacy.com",
+        "C:\\Tools\\legacy.pif",
+        "C:\\Tools\\saver.scr",
+        "C:\\Windows\\System32\\cmd.exe",
+        "C:\\Windows\\System32\\cmd",
+        "C:\\Windows\\System32\\powershell.exe",
+        "C:\\Windows\\System32\\powershell",
+        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+        "/usr/bin/pwsh",
+        "C:\\Windows\\System32\\wscript.exe",
+        "C:\\Windows\\System32\\cscript.exe",
+        "C:\\Windows\\System32\\mshta.exe",
+        "C:\\Windows\\System32\\rundll32.exe",
+        "C:\\Windows\\System32\\regsvr32.exe",
+        "/bin/bash",
+        "/bin/sh",
+        "C:\\Windows\\System32\\bash.exe",
+        "C:\\Windows\\System32\\wsl.exe",
+        "/usr/bin/python",
+        "/usr/bin/python3",
+        "/usr/bin/python3.12",
+        "C:\\Python312\\python.exe",
+        "C:\\Python312\\pythonw.exe",
+        "/usr/bin/perl",
+        "/usr/bin/ruby",
+        "/usr/bin/node",
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\CON\\tool.exe",
+        "C:\\Tools\\NUL.exe",
+        "C:\\Tools\\bad\"quote.exe",
+        "C:\\Tools\\bad\nline.exe",
+    ] {
+        assert validate_executable_path(bad).is_err()
+    }
+    assert validate_executable_path("C:\\Program Files\\Vortex\\Vortex.exe").is_ok()
+    assert validate_executable_path("/opt/tools/vortex").is_ok()
+
+    let ok_step = playcaddy.model.RecipeStep {
+        phase: .BeforeLaunch,
+        executable: "/opt/tools/vortex",
+        arguments: ["--profile", "modded"],
+        directory: "/opt/tools",
+        timeout_ms: 15_000,
+    }
+    assert validate_recipe_step(ok_step).is_ok()
+
+    let bad_timeout_low = playcaddy.model.RecipeStep { timeout_ms: 500, ..ok_step.clone() }
+    assert validate_recipe_step(bad_timeout_low).is_err()
+    let bad_timeout_high = playcaddy.model.RecipeStep { timeout_ms: 300_001, ..ok_step.clone() }
+    assert validate_recipe_step(bad_timeout_high).is_err()
+    let bad_dir = playcaddy.model.RecipeStep { directory: "relative/dir", ..ok_step.clone() }
+    assert validate_recipe_step(bad_dir).is_err()
+    let bad_arg = playcaddy.model.RecipeStep { arguments: ["ok", "line\nbreak"], ..ok_step.clone() }
+    assert validate_recipe_step(bad_arg).is_err()
+}
+
+test "recipe template detection covers all 6 built-in templates, missing Configure state, and ordered summary" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tools")?
+        std.sys.write_text("/tools/vortex.exe", "bin")?
+        std.sys.write_text("/tools/rtss.exe", "bin")?
+        std.sys.write_text("/tools/companion.exe", "bin")?
+
+        let profile = RecipeProfile {
+            game_id: 7,
+            cards: [
+                RecipeCard {
+                    kind: .VortexMo2,
+                    enabled: true,
+                    tool_path: "/tools/vortex.exe",
+                    profile_name: "LoreRim",
+                    phase: .BeforeLaunch,
+                    failure_policy: .FallbackNormalLaunch,
+                },
+                RecipeCard {
+                    kind: .LosslessScaling,
+                    enabled: true,
+                    tool_path: "/tools/missing-lossless.exe",
+                    profile_name: "2x-FrameGen",
+                    phase: .Started,
+                    failure_policy: .ContinueOnError,
+                },
+                RecipeCard {
+                    kind: .RtssProfile,
+                    enabled: true,
+                    tool_path: "/tools/rtss.exe",
+                    profile_name: "141fps",
+                    phase: .BeforeLaunch,
+                    failure_policy: .ContinueOnError,
+                },
+                RecipeCard {
+                    kind: .AutoHdrRefresh,
+                    enabled: true,
+                    refresh_hz: 144,
+                    auto_hdr: true,
+                    restore_on_exit: true,
+                },
+                RecipeCard {
+                    kind: .SunshineMoonlight,
+                    enabled: true,
+                    tool_path: "/tools/missing-sunshine.exe",
+                    profile_name: "4K120",
+                    failure_policy: .AbortLaunch,
+                    restore_on_exit: true,
+                },
+                RecipeCard {
+                    kind: .CompanionApp,
+                    enabled: true,
+                    tool_path: "/tools/companion.exe",
+                    profile_name: "DS4Windows",
+                    phase: .SessionEnded,
+                    failure_policy: .ContinueOnError,
+                },
+            ],
+        }
+        let empty_recipe = playcaddy.model.LaunchRecipe { game_id: 7 }
+        let plan = build_recipe_plan(profile, empty_recipe)
+        assert !plan.is_normal_launch
+        assert plan.cards.len() == 6
+
+        // Missing tools report "Configurar".
+        let ls = plan.cards[plan.cards.find_index({ c => c.kind == .LosslessScaling }) ?? 0]
+        assert ls.dependency is .Missing(_) && ls.action_label == CONFIGURE_TOOL_LABEL && ls.normal_launch_available
+
+        // AbortLaunch on missing Sunshine marks normal_launch_available = false.
+        let sun = plan.cards[plan.cards.find_index({ c => c.kind == .SunshineMoonlight }) ?? 0]
+        assert sun.dependency is .Missing(_) && sun.action_label == CONFIGURE_TOOL_LABEL && !sun.normal_launch_available
+        assert !plan.normal_launch_available
+        assert plan.missing_tools.len() == 2
+
+        // Auto HDR is declarative.
+        let hdr = plan.cards[plan.cards.find_index({ c => c.kind == .AutoHdrRefresh }) ?? 0]
+        assert hdr.dependency is .Declarative(_)
+
+        // Execution order is strictly BeforeLaunch -> Started -> SessionEnded.
+        let prev_rank = 0u64
+        for s in plan.steps {
+            let r = phase_rank(s.step.phase)
+            assert r >= prev_rank
+            prev_rank = r
+        }
+        assert plan.summary_label.contains("Vortex / MO2 (LoreRim)")
+        assert plan.summary_label.contains("RTSS / RivaTuner (141fps)")
+        assert plan.summary_label.contains("Lossless Scaling (2x-FrameGen)")
+        assert plan.summary_label.contains("Restaurar pantalla al salir")
+    }
+}
+
+@tag("db_native")
+test "recipe persistence defaults to Inicio normal, roundtrips steps, and keeps ScriptConsent separate" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = recipe_test_profile()?
+
+        // Unconfigured game defaults to Inicio normal with no consent.
+        let loaded0 = app.handle_recipe_request(playcaddy.model.LaunchRecipe { game_id: -7 })?
+        assert loaded0.game_id == 7 && loaded0.steps.is_empty() && !loaded0.consent.opted_in
+        let plan0 = plan_launch_recipe(app, 7, loaded0)?
+        assert plan0.is_normal_launch && plan0.summary_label == NORMAL_LAUNCH_LABEL && plan0.normal_launch_available
+
+        // Save valid recipe with explicit opt-in via handle_recipe_request.
+        std.sys.Fs.make_dir_all("/tools")?
+        std.sys.write_text("/tools/prep.exe", "ok")?
+        let step = playcaddy.model.RecipeStep {
+            phase: .BeforeLaunch,
+            executable: "/tools/prep.exe",
+            arguments: ["--apply"],
+            directory: "/tools",
+            timeout_ms: 10_000,
+        }
+        let saved = app.handle_recipe_request(playcaddy.model.LaunchRecipe {
+            game_id: 7,
+            steps: [step.clone()],
+            consent: playcaddy.model.ScriptConsent { opted_in: true },
+        })?
+        assert saved.steps.len() == 1 && saved.consent.opted_in
+
+        // Reload after reopening profile persists both steps and consent.
+        let reopened = AppRuntime.open("/profile", Startup {}, "/locales")?
+        let loaded1 = load_launch_recipe(reopened, 7)?
+        assert loaded1.steps == [step.clone()] && loaded1.consent.opted_in
+
+        // Reject .bat step on save without clobbering existing valid recipe.
+        let bad = playcaddy.model.LaunchRecipe {
+            game_id: 7,
+            steps: [playcaddy.model.RecipeStep { phase: .BeforeLaunch, executable: "/tools/evil.bat" }],
+            consent: playcaddy.model.ScriptConsent { opted_in: true },
+        }
+        assert (try save_launch_recipe(mut reopened, bad)).err() == .Some(.InvalidAction)
+        assert load_launch_recipe(reopened, 7)?.steps == [step]
+
+        // Clearing steps returns to Inicio normal and revokes consent.
+        let cleared = save_launch_recipe(mut reopened, playcaddy.model.LaunchRecipe {
+            game_id: 7,
+            steps: [],
+            consent: playcaddy.model.ScriptConsent { opted_in: true },
+        })?
+        assert cleared.steps.is_empty() && !cleared.consent.opted_in
+    }
+}
+
+@tag("db_native")
+test "recipe import strips ScriptConsent even if payload claims opted_in=true" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = recipe_test_profile()?
+        let imported = import_untrusted_recipe(mut app, playcaddy.model.LaunchRecipe {
+            game_id: 7,
+            steps: [playcaddy.model.RecipeStep { phase: .BeforeLaunch, executable: "/tools/imported.exe" }],
+            consent: playcaddy.model.ScriptConsent { opted_in: true, config_hash: "forged-digest" },
+        })?
+        assert imported.steps.len() == 1 && !imported.consent.opted_in && imported.consent.config_hash.is_empty()
+        let reloaded = load_launch_recipe(app, 7)?
+        assert !reloaded.consent.opted_in && reloaded.consent.config_hash.is_empty()
+    }
+}
+
+@tag("db_native")
+test "recipe digest-bound consent covers executable template cards and revokes on any edit or import" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = recipe_test_profile()?
+        std.sys.Fs.make_dir_all("/tools")?
+        std.sys.write_text("/tools/vortex.exe", "bin")?
+        std.sys.write_text("/tools/other.exe", "bin")?
+
+        let card = RecipeCard {
+            kind: .VortexMo2,
+            enabled: true,
+            tool_path: "/tools/vortex.exe",
+            arguments: ["--profile", "safe"],
+            phase: .BeforeLaunch,
+            failure_policy: .AbortLaunch,
+        }
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, cards: [card.clone()] })?
+        let plan0 = plan_launch_recipe(app, 7, load_launch_recipe(app, 7)?)?
+        assert plan0.consent_required && !plan0.consent_granted && plan0.config_digest.len() == 64
+
+        // Explicit user approval binds ScriptConsent to the exact SHA-256 config digest.
+        let granted = set_script_consent(mut app, 7, true)?
+        assert granted.opted_in && granted.config_hash == plan0.config_digest
+        let plan1 = plan_launch_recipe(app, 7, load_launch_recipe(app, 7)?)?
+        assert plan1.consent_granted
+
+        // Editing the template card's arguments revokes consent automatically.
+        let edited_args = RecipeCard { arguments: ["--profile", "changed"], ..card.clone() }
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, cards: [edited_args.clone()] })?
+        let after_arg_edit = load_launch_recipe(app, 7)?
+        assert !after_arg_edit.consent.opted_in && after_arg_edit.consent.config_hash.is_empty()
+
+        // Re-approve, then edit the executable path -> consent revoked automatically.
+        let granted2 = set_script_consent(mut app, 7, true)?
+        assert granted2.opted_in && granted2.config_hash != granted.config_hash
+        let edited_exe = RecipeCard { tool_path: "/tools/other.exe", ..edited_args }
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, cards: [edited_exe] })?
+        assert !load_launch_recipe(app, 7)?.consent.opted_in
+
+        // Re-approve with an advanced script; mutating script args while passing old consent revokes consent.
+        let _ = save_launch_recipe(mut app, playcaddy.model.LaunchRecipe {
+            game_id: 7,
+            steps: [playcaddy.model.RecipeStep { phase: .Started, executable: "/tools/vortex.exe", arguments: ["--a"] }],
+            consent: playcaddy.model.ScriptConsent { opted_in: true },
+        })?
+        let current = load_launch_recipe(app, 7)?
+        assert current.consent.opted_in && current.consent.config_hash.len() == 64
+        let mutated = current.clone()
+        mutated.steps[0].arguments = ["--b"]
+        let saved_mutated = save_launch_recipe(mut app, mutated)?
+        assert !saved_mutated.consent.opted_in && saved_mutated.consent.config_hash.is_empty()
+    }
+}

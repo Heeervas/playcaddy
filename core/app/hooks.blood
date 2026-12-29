@@ -1,0 +1,300 @@
+/// P1.1 Safe Opt-In Hooks & Contained Recipe Execution + P1.6 Ludusavi Host Safeguards.
+/// Every executable step runs strictly through `Programs.run_contained` (`pc_host_run_contained`:
+/// hidden desktop, `CREATE_NO_WINDOW`, kill-on-close Job Object, explicit timeout).
+/// SQLite handles are NEVER held open across contained process execution (SP-13).
+namespace playcaddy.app
+
+/// Per-step execution result for recipes and opt-in hooks.
+@derive(Eq, std.Json)
+pub enum StepOutcome {
+    Succeeded,
+    SkippedDeclarative,
+    BlockedNoConsent,
+    RejectedUnsafe(str),
+    MissingTool(str),
+    FailedExit(u32),
+    TimedOut,
+    Cancelled,
+    HostUnavailable,
+}
+
+/// Record of one evaluated or executed step in a hook phase.
+@derive(Eq, std.Json)
+pub struct StepExecutionRecord {
+    pub phase: playcaddy.model.LaunchPhase,
+    pub label: str,
+    pub executable: str,
+    pub outcome: StepOutcome,
+    pub policy: StepFailurePolicy,
+}
+
+/// Aggregate result of running or preflighting a launch hook phase.
+@derive(Eq, std.Json)
+pub struct HookPhaseReport {
+    pub phase: playcaddy.model.LaunchPhase,
+    pub game_id: i64,
+    pub session_id: str = "",
+    pub skipped_duplicate: bool = false,
+    pub allow_launch: bool = true,
+    pub fallback_to_normal: bool = false,
+    pub records: Vec<StepExecutionRecord> = [],
+    pub error_summary: str = "",
+}
+
+/// P1.6 Dossier save-status pill states (never fabricates success before a verified backup).
+@derive(Copy, Eq, std.Json)
+pub enum LudusaviSaveStatus {
+    BackedUp,
+    Pending,
+    NoBackup,
+    Failed,
+}
+
+priv fn step_outcome_is_error(outcome: StepOutcome) -> bool {
+    !(outcome is .Succeeded | .SkippedDeclarative)
+}
+
+priv fn outcome_reason_es(outcome: StepOutcome) -> str {
+    match outcome {
+        .Succeeded => "Completado",
+        .SkippedDeclarative => "Paso declarativo aplicado",
+        .BlockedNoConsent => "Script bloqueado: requiere activación explícita del usuario",
+        .RejectedUnsafe(why) => "Paso rechazado por seguridad: $why",
+        .MissingTool(why) => "Herramienta no disponible: $why",
+        .FailedExit(code) => "El paso terminó con error (código $code)",
+        .TimedOut => "El paso agotó su tiempo límite y fue detenido",
+        .Cancelled => "El paso fue cancelado",
+        .HostUnavailable => "Ejecución contenida no disponible en este sistema",
+    }
+}
+
+/// Deterministic positive run ID for `Programs.run_contained` (matches `bridge.c` `id > 0` contract).
+priv fn contained_run_id(game_id: i64, phase: playcaddy.model.LaunchPhase, index: u64, now_ns: u64) -> i64 {
+    let base = (now_ns % 1_000_000_000).to_i64()
+    let mixed = (game_id * 1000) + (phase_rank(phase).to_i64() * 100) + index.to_i64() + 1
+    let id = base * 1000 + mixed
+    if id <= 0 { 1 } else { id }
+}
+
+/// Records a passive failure/notice into the Activity job channel without modal dialogs or focus theft.
+/// Opens and closes its own `raw_connection` cleanly (SP-13).
+priv fn record_hook_activity(mut app: AppRuntime, game_id: i64, phase: playcaddy.model.LaunchPhase, summary: str, can_fallback: bool)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let phase_tag = phase_name_es(phase)
+    let advice = if can_fallback {
+        "$summary. Puedes iniciar el juego sin receta."
+    } else {
+        summary.clone()
+    }
+    app.said = .Some(advice.clone())
+    if app.read_only { return }
+    diag(app.root, "recipes", "game_id=$game_id phase=$phase_tag error=$summary", true)
+    let recorded: Option<bool> = try {
+        let db = raw_connection(app.root)?
+        defer bsqlite.Database.close(move db)
+        let now = std.time.wall_ns()
+        playcaddy.jobs.note(mut db, "note.recipes", advice, now) catch { _ => fail AppError.Jobs }
+        read_jobs(mut app, mut db)?
+        true
+    }
+    if recorded.is_none() {
+        diag(app.root, "recipes", "game_id=$game_id could not record activity entry", true)
+    }
+}
+
+/// Checks whether a game has any imported Playnite scripts (`GameExtra`) that lack explicit consent.
+priv fn load_imported_scripts(app: AppRuntime, game_id: i64) -> playcaddy.model.ScriptForm
+    needs { std.sys.Fs, std.sys.Clock } {
+    let loaded: Option<playcaddy.model.ScriptForm> = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let form = (try playcaddy.db.load_game_form(mut db, game_id)).ok() ?? playcaddy.model.GameForm {}
+        form.scripts.clone()
+    }
+    loaded ?? playcaddy.model.ScriptForm {}
+}
+
+priv fn imported_script_for_phase(scripts: playcaddy.model.ScriptForm, phase: playcaddy.model.LaunchPhase) -> str {
+    match phase {
+        .BeforeLaunch => scripts.before.trim().clone(),
+        .Started => scripts.started.trim().clone(),
+        .SessionEnded => scripts.after.trim().clone(),
+    }
+}
+
+/// Evaluates whether a single step is permitted to execute before invoking `Programs.run_contained`.
+/// Safety validation (`.bat`/`.cmd`/interpreters/paths) runs FIRST, then digest-bound consent for EVERY
+/// non-declarative executable step (both template cards and advanced scripts), then dependency existence.
+priv fn gate_step(planned: PlannedRecipeStep, consent: playcaddy.model.ScriptConsent, expected_digest: str) -> Option<StepOutcome> {
+    if planned.declarative { return .Some(.SkippedDeclarative) }
+    if validate_recipe_step(planned.step) is .Err(reason) { return .Some(.RejectedUnsafe(reason)) }
+    if planned.requires_consent && !consent_matches_digest(consent, expected_digest) { return .Some(.BlockedNoConsent) }
+    if planned.dependency is .Missing(reason) { return .Some(.MissingTool(reason.clone())) }
+    .None
+}
+
+/// Executes all planned steps for a single `LaunchPhase` strictly through `Programs.run_contained`.
+/// Guarantee: ZERO SQLite handles are open while any step executes (SP-13).
+priv fn execute_planned_steps(
+    mut app: AppRuntime,
+    game_id: i64,
+    phase: playcaddy.model.LaunchPhase,
+    steps: Vec<PlannedRecipeStep>,
+    consent: playcaddy.model.ScriptConsent,
+    expected_digest: str,
+    session_id: str = "",
+) -> HookPhaseReport needs { std.sys.Fs, std.sys.Clock, Programs } {
+    let report = HookPhaseReport { phase, game_id, session_id: session_id.clone() }
+    let first_error = ""
+
+    for i in 0..steps.len() {
+        let planned = steps[i]
+        if planned.step.phase != phase { continue }
+        let outcome = if gate_step(planned, consent, expected_digest) is .Some(gated) {
+            gated
+        } else {
+            let run_id = contained_run_id(game_id, phase, i, std.sys.Clock.now())
+            match Programs.run_contained(planned.step, run_id) {
+                .Exited(0) => StepOutcome.Succeeded,
+                .Exited(code) => StepOutcome.FailedExit(code),
+                .Timeout => StepOutcome.TimedOut,
+                .Cancelled => StepOutcome.Cancelled,
+                .Unavailable => StepOutcome.HostUnavailable,
+            }
+        }
+        report.records.push(StepExecutionRecord {
+            phase,
+            label: planned.label.clone(),
+            executable: planned.step.executable.clone(),
+            outcome: outcome.clone(),
+            policy: planned.failure_policy,
+        })
+        if step_outcome_is_error(outcome) {
+            let detail = "${planned.label}: ${outcome_reason_es(outcome)}"
+            if first_error.is_empty() { first_error = detail.clone() }
+            match planned.failure_policy {
+                .AbortLaunch => {
+                    if phase == .BeforeLaunch { report.allow_launch = false }
+                    report.error_summary = first_error.clone()
+                    record_hook_activity(mut app, game_id, phase, first_error, phase == .BeforeLaunch)
+                    return report
+                },
+                .FallbackNormalLaunch => {
+                    report.fallback_to_normal = true
+                    report.allow_launch = true
+                    report.error_summary = first_error.clone()
+                    record_hook_activity(mut app, game_id, phase, first_error, phase == .BeforeLaunch)
+                    return report
+                },
+                .ContinueOnError => {
+                    report.error_summary = first_error.clone()
+                    record_hook_activity(mut app, game_id, phase, detail, phase == .BeforeLaunch)
+                },
+            }
+        }
+    }
+    report
+}
+
+/// Production-wired hook executor called on `BeforeLaunch`, `Started`, and `SessionEnded`.
+/// - Loads recipe, profile, and separate digest-bound `ScriptConsent` in a strictly closed DB lifetime (SP-13).
+/// - Zero-cost no-op for default `Inicio normal` games (no recipe steps, no cards, no scripts).
+/// - Enforces durable `session_id` deduplication for `SessionEnded` via `claim_session` BEFORE any external side effect.
+/// - Executes every permitted non-declarative step via `Programs.run_contained` with ZERO open SQLite handles.
+priv fn execute_hook_phase(mut app: AppRuntime, game_id: i64, phase: playcaddy.model.LaunchPhase, session_id: str = "")
+    -> HookPhaseReport needs { std.sys.Fs, std.sys.Clock, Programs } {
+    if game_id <= 0 {
+        return HookPhaseReport { phase, game_id, session_id: session_id.clone() }
+    }
+
+    // Read recipe, profile, and separate ScriptConsent in a strictly closed DB lifetime (SP-13).
+    let loaded: Option<(playcaddy.model.LaunchRecipe, RecipeProfile)> = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let recipe = load_launch_recipe_db(mut db, game_id)?
+        let profile = load_recipe_profile_db(mut db, game_id)?
+        (recipe, profile)
+    }
+    let .Some((recipe, profile)) = loaded else {
+        return HookPhaseReport { phase, game_id, session_id: session_id.clone() }
+    }
+
+    let plan = build_recipe_plan(profile, recipe)
+    let phase_steps = [s.clone() for s in plan.steps if s.step.phase == phase]
+    if phase_steps.is_empty() {
+        // Imported script text from Playnite (GameExtra) NEVER auto-runs without explicit ScriptConsent.
+        let imported = load_imported_scripts(app, game_id)
+        let imported_text = imported_script_for_phase(imported, phase)
+        if !imported_text.is_empty() && !recipe.consent.opted_in {
+            return HookPhaseReport {
+                phase,
+                game_id,
+                session_id: session_id.clone(),
+                records: [StepExecutionRecord {
+                    phase,
+                    label: "Script importado (${phase_name_es(phase)})",
+                    executable: "",
+                    outcome: .BlockedNoConsent,
+                    policy: .ContinueOnError,
+                }],
+            }
+        }
+        return HookPhaseReport { phase, game_id, session_id: session_id.clone() }
+    }
+
+    // Deduplicate on_session_ended via durable claim_session BEFORE any external side effect.
+    if phase == .SessionEnded {
+        if session_id.is_empty() || !claim_session(app, "hooks", session_id) {
+            return HookPhaseReport { phase, game_id, session_id: session_id.clone(), skipped_duplicate: true }
+        }
+    }
+
+    execute_planned_steps(mut app, game_id, phase, phase_steps, recipe.consent, plan.config_digest, session_id)
+}
+
+/// Requests cancellation of an in-flight contained recipe/hook execution by run ID.
+priv fn cancel_contained_hook(run_id: i64) -> bool needs { Programs } {
+    if run_id <= 0 { return false }
+    Programs.cancel_contained(run_id)
+}
+
+/// Validates a `LudusaviCommand` before queueing work: enforces game-not-running (`restore_idle`),
+/// safe snapshot IDs (no CLI option injection), and preview-bound token presence on confirm.
+pub fn verify_ludusavi_command(app: AppRuntime, command: LudusaviCommand) -> Result<(), AppError> {
+    if !restore_idle(app) { return .Err(.Busy) }
+    match command {
+        .Preview(game_id, snapshot_id) => {
+            let snap = snapshot_id.trim()
+            if game_id <= 0 || snap.is_empty() || snap.len() > 512 || snap.starts_with("-") || has_control_chars(snap) {
+                return .Err(.InvalidAction)
+            }
+        },
+        .Confirm(preview) => {
+            let snap = preview.snapshot_id.trim()
+            let tok = preview.token.trim()
+            if preview.game_id <= 0 || snap.is_empty() || snap.len() > 512 || snap.starts_with("-")
+                || has_control_chars(snap) || tok.is_empty() || tok.len() > 512 || has_control_chars(tok) {
+                return .Err(.InvalidAction)
+            }
+        },
+    }
+    .Ok(())
+}
+
+/// Formats the P1.6 Dossier save-status pill text in Spanish (`Guardado hace X`, `Pendiente`,
+/// `Sin copia`, `No se pudo respaldar`). Never claims success before a verified backup exists.
+priv fn format_ludusavi_pill(status: LudusaviSaveStatus, at_s: i64, now_s: i64) -> str {
+    match status {
+        .Pending => "Pendiente",
+        .NoBackup => "Sin copia",
+        .Failed => "No se pudo respaldar",
+        .BackedUp => {
+            if at_s <= 0 || now_s < at_s { return "Sin copia" }
+            let delta = now_s - at_s
+            if delta < 60 { "Guardado hace menos de 1 min" }
+            else if delta < 3600 { "Guardado hace ${delta / 60} min" }
+            else if delta < 86400 { "Guardado hace ${delta / 3600} h" }
+            else { "Guardado hace ${delta / 86400} d" }
+        },
+    }
+}
