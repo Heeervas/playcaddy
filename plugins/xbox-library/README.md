@@ -36,11 +36,12 @@ category, extension, Xbox Live protocol, configuration or Gaming Services entry;
   games filed as `CONSOLE_<title>`, have no family: they are left out, or they would be there twice.
 - The app receives `store_game_id`, `is_installed` and `install_directory`, 50 games at a time, and `name` only for a
   new game: the one he already sees stays. A new game without a real name is not added.
-- With an account (`auth.request` gives a handle) the TitleHub history adds the games he played that carry a family.
-  History never says what is installed.
+- With an account (`auth.request` gives a handle), TitleHub history adds played games with a valid package family.
+  When present, `type` must be `Game` and `devices` must include `PC`. The latest valid play time per family becomes
+  `last_activity`. History never says what is installed or purchased.
 - Everything only adds. What is missing or unreadable is never taken as "not installed".
 
-**Not possible or not tried yet:** the app has no Xbox sign-in. The inventory has not been run on Windows, the tests
+**Not tried yet:** live Xbox history and Windows inventory. The tests
 use synthetic packages. How to open an Xbox game (`shell:AppsFolder\<family>!<app>`) is read but not proposed: the
 app would need the permission to store actions that open a program.
 
