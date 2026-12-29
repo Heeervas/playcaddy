@@ -485,7 +485,9 @@ end
 -- A banner is never a cover, even if it's the only result. Prefer exact PlayCaddy slot ratios:
 -- 600x900 vertical covers, 16:9..2.5:1 widescreen heroes, and landscape transparent PNG logos.
 local function shape_rank(kind, w, h)
-    if kind == "logo" then
+    if kind == "icon" then
+        if w == h and w >= 64 and w <= 65535 and w == floor(w) then return math.min(w, 256) end
+    elseif kind == "logo" then
         if w > 0 and h > 0 then
             local r = w / h
             if r >= 1.4 and r <= 4.5 then
@@ -525,7 +527,14 @@ local function score_asset(item, kind)
     end
     local mime = string.lower(tostring(item.mime or ""))
     local url = item.url:lower()
-    local ext = match(url, "%.(%w+)%?") or match(url, "%.(%w+)$")
+    local ext = match(match(url, "^[^?]+"), "%.(%w+)$")
+    if kind == "icon" then
+        -- Prefer PNG: the host may reject ICO bytes and try the next candidate.
+        local png = ext == "png" and (mime == "" or mime == "image/png")
+        local ico = ext == "ico" and (mime == "" or mime == "image/x-icon" or mime == "image/vnd.microsoft.icon" or mime == "image/ico")
+        if not png and not ico then return nil end
+        return { png and 1 or 0, shape, STYLE[style] or 1, votes_of(item), -(tonumber(item.id) or 0) }
+    end
     if ext == "gif" or ext == "webm" or ext == "apng" or ext == "mp4" then return nil end
     if mime ~= "" and mime ~= "image/png" and mime ~= "image/jpeg" and mime ~= "image/jpg" and mime ~= "image/webp" then return nil end
     if kind == "logo" and (mime == "image/jpeg" or mime == "image/jpg" or ext == "jpg" or ext == "jpeg") then return nil end
@@ -821,7 +830,24 @@ local ARTWORK = {
     { role = "cover", kind = "grid", list = "grids", label = "portadas", dimensions = "dimensions=600x900&" },
     { role = "background", kind = "hero", list = "heroes", label = "fondos", dimensions = "" },
     { role = "logo", kind = "logo", list = "logos", label = "logotipos", dimensions = "" },
+    { role = "icon", kind = "icon", list = "icons", label = "iconos", dimensions = "" },
 }
+
+-- Core separates media roles from fact fields. Unscoped actions keep the original three lists.
+local function requested_artwork(params)
+    local filter = params.roles or params.fields
+    local wanted = {}
+    if filter == nil then
+        wanted = { cover = true, background = true, logo = true }
+    elseif is_json_array(filter) then
+        for _, role in ipairs(filter) do wanted[role] = true end
+    end
+    local artwork = {}
+    for _, art in ipairs(ARTWORK) do
+        if wanted[art.role] then artwork[#artwork + 1] = art end
+    end
+    return artwork
+end
 
 -- Use the kit's paced HTTP path for searches, including Retry-After and key errors.
 local function search_get(path, handle, keep)
@@ -833,8 +859,6 @@ local function search_get(path, handle, keep)
     return body
 end
 
-local SEARCH_ART = { unpack(ARTWORK) }
-SEARCH_ART[#SEARCH_ART + 1] = { role = "icon", kind = "icon", list = "icons" }
 local SAFE_FILTER = "types=static&nsfw=false&humor=false&epilepsy=false"
 
 function media_search(raw)
@@ -843,7 +867,7 @@ function media_search(raw)
         local game, status, message = resolve_sgdb_game(caddy.game(p), handle, search_get)
         if status == "not_found" then caddy.skip("no_match", message) end
         if not game then caddy.stop(message) end
-        for _, art in ipairs(SEARCH_ART) do
+        for _, art in ipairs(ARTWORK) do
             if wanted[art.role] then
                 local path = "/" .. art.list .. "/game/" .. game.id .. "?" .. SAFE_FILTER
                 local doc = search_get(path, handle, ASSET_KEEP)
@@ -914,6 +938,11 @@ end
 
 local function fetch_artwork_for_game(params)
     STATE.cancelled = false
+    local artwork = requested_artwork(params)
+    if #artwork == 0 then
+        return { ok = true, status = "skipped", reason = "not_applicable", imported = json_array() }
+    end
+    local total = #artwork + 2 -- Game lookup, requested lists, then import.
     local job_id = tostring(params.job_id or "steamgriddb.fetch_artwork")
     local handle = key_handle()
 
@@ -932,26 +961,26 @@ local function fetch_artwork_for_game(params)
         end
     end
 
-    report_progress(job_id, 1, 5, "running", "Buscando el juego en SteamGridDB")
+    report_progress(job_id, 1, total, "running", "Buscando el juego en SteamGridDB")
     local sgdb_game, lookup_status, lookup_err, lookup_reason = resolve_sgdb_game(game, handle)
     if not sgdb_game then
         if lookup_status == "not_found" then
             local message = "No se encontraron imágenes: " .. lookup_err
-            report_progress(job_id, 5, 5, "skipped", message)
+            report_progress(job_id, total, total, "skipped", message)
             return { ok = true, status = "skipped", reason = "no_match", message = message, imported = json_array() }
         end
-        report_progress(job_id, 5, 5, "failed", lookup_err, "LOOKUP_FAILED")
+        report_progress(job_id, total, total, "failed", lookup_err, "LOOKUP_FAILED")
         return { ok = false, status = lookup_status, error = lookup_err, reason = lookup_reason, imported = json_array() }
     end
 
     local errors, candidates, selected = json_array(), {}, {}
     local stopped
-    for i, art in ipairs(ARTWORK) do
+    for i, art in ipairs(artwork) do
         if STATE.cancelled then
-            report_progress(job_id, i, 5, "cancelled", "Cancelado")
+            report_progress(job_id, i, total, "cancelled", "Cancelado")
             return { ok = false, status = "cancelled", cancelled = true, imported = json_array() }
         end
-        report_progress(job_id, i + 1, 5, "running", "Buscando " .. art.label .. " de " .. sgdb_game.name)
+        report_progress(job_id, i + 1, total, "running", "Buscando " .. art.label .. " de " .. sgdb_game.name)
         local doc, err, reason = sgdb_get("/" .. art.list .. "/game/" .. sgdb_game.id .. "?" .. art.dimensions
             .. SAFE_FILTER, handle, ASSET_KEEP)
         if err then
@@ -967,7 +996,7 @@ local function fetch_artwork_for_game(params)
 
     local imported, kept = json_array(), json_array()
     local game_id = params.game_id or game.id
-    for _, art in ipairs(ARTWORK) do
+    for _, art in ipairs(artwork) do
         if stopped then break end
         local role = art.role
         local assets = candidates[role]
@@ -997,6 +1026,7 @@ local function fetch_artwork_for_game(params)
             cover = describe(selected.cover),
             background = describe(selected.background),
             logo = describe(selected.logo),
+            icon = describe(selected.icon),
         },
         imported = imported,
         kept = kept,
@@ -1010,12 +1040,12 @@ local function fetch_artwork_for_game(params)
         return result
     elseif stopped then
         result.ok, result.status, result.error = false, "failed", errors[#errors]
-        report_progress(job_id, 5, 5, "failed", result.error)
+        report_progress(job_id, total, total, "failed", result.error)
         return result
     elseif not next(selected) and #errors == 0 then
         result.status, result.reason = "skipped", "no_asset"
         result.message = "SteamGridDB no tiene imágenes para " .. sgdb_game.name
-        report_progress(job_id, 5, 5, result.status, result.message)
+        report_progress(job_id, total, total, result.status, result.message)
         return result
     elseif not next(selected) then
         failure, code = "SteamGridDB no dio imágenes de ", "ARTWORK_FETCH_FAILED"
@@ -1024,10 +1054,10 @@ local function fetch_artwork_for_game(params)
     end
     if failure then
         result.ok, result.status, result.error = false, "failed", failure .. sgdb_game.name
-        report_progress(job_id, 5, 5, "failed", result.error, code)
+        report_progress(job_id, total, total, "failed", result.error, code)
         return result
     end
-    report_progress(job_id, 5, 5, result.status,
+    report_progress(job_id, total, total, result.status,
         #imported == 0 and "Sin imágenes nuevas de " .. sgdb_game.name
             or (#imported == 1 and "1 imagen" or #imported .. " imágenes") .. " de " .. sgdb_game.name)
     return result

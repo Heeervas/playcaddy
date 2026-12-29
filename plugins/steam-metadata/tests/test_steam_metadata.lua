@@ -35,6 +35,15 @@ test('fills an empty Steam game from its own number', function()
         .. 'las características, un enlace, la portada, el fondo y el logotipo')
 end)
 
+test('pr37a: Steam skips an icon-only refresh without substituting store artwork', function()
+    bought()
+    local result = json_decode(metadata_resolve(json_encode({ game_id = row.id, game = row, now_s = NOW_S,
+        images_only = true, fields = json_array(), roles = { 'icon' } })))
+    same(result.status, 'skipped')
+    same(#asked, 0)
+    same(next(imported), nil)
+end)
+
 test('only an allowed raw background takes precedence over the library hero', function()
     bought()
     web[1].body = RECORD:gsub('store%.akamai%.steamstatic%.com', 'shared.fastly.steamstatic.com')

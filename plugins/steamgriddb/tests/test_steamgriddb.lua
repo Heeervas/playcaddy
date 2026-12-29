@@ -167,6 +167,7 @@ run_test("steam_appid_lookup_and_media_import", function()
     })))
     check(res.ok == true, "metadata_resolve ok")
     check(res.sgdb_game.id == 5242 and res.sgdb_game.matched_by == "steam_appid", "matched by Steam AppID")
+    same(#http_urls, 4, 'one lookup and three artwork lists, no icons by default')
     check(#imported_calls == 3, "3 media.import calls (cover, background, logo)")
 
     -- Verify URL handles only (NO base64 data) and atomic replace policy
@@ -808,6 +809,45 @@ local function art(id, w, h, style)
     return { id = id, width = w, height = h, style = style or 'official', mime = 'image/png',
         url = CDN .. id .. '.png', thumb = CDN .. id .. '-small.jpg', score = id }
 end
+
+run_test('pr37a: automatic artwork uses only requested lists and imports a safe square icon', function()
+    local urls, imports = {}, {}
+    local icons = { art(1, 256, 256), art(2, 256, 128), art(3, 32, 32), art(4, 512, 512) }
+    icons[4].url = CDN .. '4.gif'
+    for i, flag in ipairs({ 'nsfw', 'humor', 'epilepsy', 'animated' }) do
+        local bad = art(10 + i, 512, 512)
+        bad[flag] = true
+        icons[#icons + 1] = bad
+    end
+    local ico = art(20, 64, 64)
+    ico.mime, ico.url = 'image/x-icon', CDN .. '20.ico'
+    icons[#icons + 1] = ico
+    make_mock_broker({
+        ['http.request'] = function(p)
+            urls[#urls + 1] = p.url
+            local data = { id = 12 }
+            if p.url == SGDB .. 'icons/game/12' .. SAFE then data = icons end
+            if p.url == SGDB .. 'logos/game/12' .. SAFE then data = { art(5, 800, 200) } end
+            return { status = 200, body = M.json_encode({ success = true, data = data }) }
+        end,
+        ['media.import'] = function(p)
+            imports[#imports + 1] = p
+            return { ok = true, imported = true }
+        end,
+    })
+    local function refresh(filter)
+        return M.json_decode(metadata_resolve('{"game_id":42,"steam_appid":"620",' .. filter .. '}'))
+    end
+    same(refresh('"fields":[],"roles":["logo"]').selected.logo.id, 5)
+    same(#urls, 2, 'logo fallback does not ask for icons or other artwork')
+    local result = refresh('"fields":[],"roles":["icon"]')
+    same(result.selected.icon.id, 1)
+    same(result.imported[1].role, 'icon')
+    same(#urls, 4, 'icon only needs a lookup and the icon list')
+    same(imports[2].url, CDN .. '1.png')
+    icons = { ico }
+    same(refresh('"fields":["icon"]').imported[1].url, ico.url)
+end)
 
 local function prepare_art()
     library({ id = 42, name = 'Moonlit Harbor 2', sources = { { plugin_id = 'steam-library', store_game_id = '620' } } })

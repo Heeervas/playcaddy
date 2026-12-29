@@ -110,6 +110,12 @@ function media_search(raw)
 end
 
 local function refresh(p)
+    -- appdetails has wide capsules and achievement icons, not a square app icon.
+    local roles = p.roles or p.fields
+    if type(roles) == 'table' and #roles == 1 and roles[1] == 'icon'
+        and (not p.roles or not p.fields or #p.fields == 0) then
+        caddy.skip('no_asset', 'La tienda de Steam no ofrece el icono del juego')
+    end
     local game = caddy.game(p)
     local id, data, released = lookup(game)
     return caddy.metadata.complete(game, {
