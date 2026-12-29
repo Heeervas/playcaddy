@@ -1,0 +1,121 @@
+namespace playcaddy.gui
+
+priv struct PickerState {
+    serial: u32 = 0, retired: u64 = 0, scroll_to: Option<f32> = .None,
+    current: str = "", pending: Option<u64> = .None,
+    retry: Option<playcaddy.app.PickerCommand> = .None,
+}
+
+priv fn picker_conflict(live: Live, id: i64, slot: u64) -> bool {
+    if live.drawer.saving.contains(id) { return true }
+    let .Some(d) = draft_of(live, id) else { return false }
+    d.saving() || (slot < d.pictures.len() && !d.pictures[slot].path.is_empty())
+}
+
+priv fn choose_art(mut live: Live, id: i64, slot: u64, editor: bool) {
+    if slot >= playcaddy.renderer.PICKER_ROLES.len() || !live.rows.contains(id) { return }
+    if picker_conflict(live, id, slot) {
+        let note = "Guarda o descarta primero el cambio pendiente de esa imagen."
+        if editor { drawer_note(mut live, note, true) } else { live.message = note }
+        return
+    }
+    live.drawer.refresh = RefreshState { saved: live.drawer.refresh.saved.clone(), prefs: live.drawer.refresh.saved.clone(), editor, target: .Some(id) }
+    live.state.chrome.drawer.refresh = playcaddy.renderer.RefreshView {}
+    open_picker(mut live, .Game(id), playcaddy.renderer.PICKER_ROLES[slot], false)
+}
+
+priv fn open_picker(mut live: Live, move scope: playcaddy.app.RefreshScope, single: str, save: bool) {
+    let generation = live.drawer.picker.serial + 1
+    let slot = playcaddy.renderer.PICKER_ROLES.find_index({ role => role == single }) ?? 0
+    let id = if scope is .Game(game) { game } else { 0 }
+    let title = if live.rows.get_view(id) is .Some(row) { row.name.clone() } else { "" }
+    let command = playcaddy.app.PickerCommand.Open { generation, scope, single: single.clone(), prefs: live.drawer.refresh.prefs.clone(), save }
+    live.drawer.picker = PickerState { serial: generation, retry: .Some(command.clone()) }
+    live.state.chrome.drawer.picker = playcaddy.renderer.PickerView { generation, slot, title, game_id: id }
+    live.desktop.toolbar.search_focused = false
+    live.desktop.overlay = .Some(.Refresh)
+    live.pending.push(.Picker(move command))
+    want_focus(mut live, playcaddy.renderer.drawer_first_id(live.state.chrome.drawer, id))
+}
+
+priv fn detach_picker(mut live: Live) {
+    let generation = live.state.chrome.drawer.picker.generation
+    if generation == 0 { return }
+    live.pending.push(.Picker(.Close(generation)))
+    live.state.chrome.drawer.picker = playcaddy.renderer.PickerView {}
+    live.drawer.picker = PickerState { serial: live.drawer.picker.serial }
+    if live.state.grip is .Some(g) && g.pane == .Picker { live.state.grip = .None }
+    live.art.demand = .None
+}
+
+priv fn picker_message(mut live: Live, msg: playcaddy.renderer.RefreshMsg) {
+    let p = live.state.chrome.drawer.picker
+    if p.applying || p.generation == 0 { return }
+    let key = p.key
+    let batch = !p.progress.is_empty()
+    let command: playcaddy.app.PickerCommand = match msg {
+        .SkipArt(k) if batch && k == key => .Skip(k),
+        .SkipGame(k) if batch && k == key => .SkipGame(k),
+        .AutoArt(k) if batch && k == key => .Auto(k),
+        .RetryArt(0) if key == 0 => live.drawer.picker.retry.clone() ?? .Retry(0),
+        .RetryArt(k) if k == key && !p.searching => .Retry(k),
+        .PickArt(token) if !p.searching => {
+            if !p.cards.any({ c => c.token == token }) { return }
+            if picker_conflict(live, p.game_id, p.slot) {
+                live.state.chrome.drawer.picker.error = "Hay una imagen local pendiente de guardar."
+                return
+            }
+            .Pick(token)
+        },
+        _ => return,
+    }
+    if command is .Pick(_) | .Auto(_) {
+        live.state.chrome.drawer.picker.applying = true
+    } else {
+        live.drawer.picker.retired = key
+        live.state.chrome.drawer.picker = playcaddy.renderer.PickerView { generation: p.generation, slot: p.slot, title: p.title.clone() }
+    }
+    if !(command is .Auto(_)) { live.drawer.picker.pending = .None }
+    live.pending.push(.Picker(move command))
+}
+
+priv fn picker_event(mut live: Live, event: playcaddy.app.PickerEvent) {
+    if event is .Saved(prefs) {
+        live.drawer.refresh.saved = prefs.clone()
+        return
+    }
+    let active = live.state.chrome.drawer.picker.generation
+    if active == 0 || live.desktop.overlay != .Some(.Refresh) { return }
+    match event {
+        .Page(page) if page.key >> 32 == active.to_u64() && page.key > live.drawer.picker.retired => {
+            let .Some(slot) = playcaddy.renderer.PICKER_ROLES.find_index({ role => role == page.role }) else { return }
+            let old = live.state.chrome.drawer.picker.key
+            if old > page.key || (old == page.key && live.state.chrome.drawer.picker.applying) { return }
+            if page.key != old {
+                live.drawer.picker.current = page.current.clone()
+                live.drawer.picker.pending = .None
+                live.drawer.picker.scroll_to = .None
+                live.drawer.picker.retry = .None
+                live.state.chrome.drawer.picker = playcaddy.renderer.PickerView { generation: active, key: page.key,
+                    game_id: page.game_id, slot, title: page.title.clone(), progress: page.progress.clone() }
+                if page.current.is_empty() { let _ = live.state.chrome.drawer.picker.failed.insert(page.key) }
+            }
+            live.state.chrome.drawer.picker.cards = [playcaddy.renderer.PickerCard { token: tile.token, caption: tile.caption.clone(), fit: tile.fit.clone() } for tile in page.tiles]
+            live.state.chrome.drawer.picker.error = page.issue.clone()
+            live.state.chrome.drawer.picker.searching = page.searching
+        },
+        .Error(generation, text) if generation == active => {
+            live.state.chrome.drawer.picker.applying = false
+            live.state.chrome.drawer.picker.searching = false
+            live.state.chrome.drawer.picker.error = text.clone()
+        },
+        .Done(generation, counts) if generation == active => {
+            let batch = live.state.chrome.drawer.refresh.manual
+            refresh_cancel(mut live)
+            if batch { live.message = "Elegidas: ${counts.chosen} · Omitidas: ${counts.skipped} · Errores: ${counts.failed}" }
+            project(mut live)
+        },
+        _ => return,
+    }
+    live.state.frame.mark_dirty()
+}

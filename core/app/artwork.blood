@@ -229,12 +229,15 @@ priv fn merge_art_page(mut page: Vec<ArtCandidate>, move incoming: Vec<ArtCandid
     }
 }
 
-pub fn PickerSession.add_search_result(mut s: PickerSession, step: PickerStep, source: str, source_name: str, raw_json: [u8]) -> bool {
+pub fn PickerSession.add_search_result(mut s: PickerSession, step: PickerStep, source: str, source_name: str, raw_json: [u8],
+    manifest: Option<playcaddy.model.PluginManifest> = .None) -> bool {
     let .Some(active) = s.current() else { return false }
     if active != step { return false }
     let next = s.next_token
     let .Some(rows) = parse_search_candidates(source, source_name, step.role, raw_json, mut next) else { return false }
     if next >> 32 != s.generation.to_u64() { return false }
+    // A disallowed CDN cannot displace an accepted result in a full grid.
+    if manifest is .Some(m) { rows.retain { item => authorized_art(m, item) } }
     s.next_token = next
     merge_art_page(mut s.page, move rows)
     true
@@ -286,4 +289,79 @@ pub fn PickerSession.remaining_for_auto_rest(s: PickerSession) -> Vec<(i64, Vec<
         out.push((s.ids[i], s.roles.slice(first, s.roles.len())))
     }
     out
+}
+
+// Snapshot the slot, not the form. A background change to this slot during
+// selection invalidates the pick; unrelated edits are never read back into it.
+@derive(Eq)
+priv struct SlotStamp { id: i64 = 0, location: str = "", origin: str = "", owner: str = "", protected: bool = false }
+
+priv fn slot_stamp(mut db: playcaddy.db.Database, step: PickerStep) -> SlotStamp needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let owners = playcaddy.db.get_setting(mut db, "game/${step.game_id}/owners")? ?? "{}"
+    let map = std.json.decode<Map<str, str>>(owners) catch { _ => fail .InvalidArgument { detail: "invalid media owner" } }
+    let stamp = SlotStamp { owner: map.lookup("media/${step.role}") ?? "" }
+    for media in playcaddy.db.list_game_media(mut db, step.game_id)? {
+        if media.role != step.role { continue }
+        if media.origin is "manual" | "playcaddy" { stamp.protected = true }
+        if stamp.id == 0 || (stamp.location.is_empty() && media.storage == "file") {
+            stamp.id = media.id
+            if media.storage == "file" { stamp.location = media.location.clone() }
+            stamp.origin = media.origin.clone()
+        }
+    }
+    stamp
+}
+
+priv fn picker_progress(s: PickerSession) -> str {
+    if s.batch { "Juego ${s.game + 1} de ${s.ids.len()} · Imagen ${s.slot + 1} de ${s.roles.len()}" } else { "" }
+}
+
+priv fn prepare_picker(app: AppRuntime, mut p: PickerWork, step: PickerStep) -> Option<PickerPage>
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let game = playcaddy.db.get_game(mut db, step.game_id) catch {
+        playcaddy.db.DbError.NotFound { .. } => return .None,
+        _ => fail AppError.Database,
+    }
+    p.stamp = slot_stamp(mut db, step) catch { _ => fail AppError.Database }
+    let s = p.session
+    if s.batch && (p.stamp.owner is "hand" | "manual" || p.stamp.protected || (s.missing_only && p.stamp.id != 0)) { return .None }
+    let progress = picker_progress(s)
+    let current = if p.stamp.location.is_empty() { "" } else { playcaddy.media.resolve_media(app.root, p.stamp.location) ?? "" }
+    let key = s.next_token
+    if key >= ((step.generation.to_u64() << 32) + 4_294_967_295) { fail AppError.InvalidAction }
+    p.session.next_token += 1
+    .Some(PickerPage { key, game_id: step.game_id, role: step.role.clone(), title: game.name, progress, current })
+}
+
+priv fn apply_picked_artwork(app: AppRuntime, p: PickerWork, token: u64, bytes: Vec<u8>) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let .Some(step) = p.session.current() else { fail AppError.InvalidAction }
+    let .Some(item) = p.session.resolve_token(token) else { fail AppError.InvalidAction }
+    let .Ready(m) = installed(app, item.source) else { fail AppError.Plugin }
+    if !authorized_art(m, item) { fail AppError.Plugin }
+    let .Some((w, h, _)) = playcaddy.media.validate_artwork_bytes(step.role, bytes) else { fail AppError.InvalidAction }
+    if w != item.width || h != item.height { fail AppError.InvalidAction }
+    let .Some(opt) = playcaddy.media.optimize_for_role(step.role, bytes, app.optimize_downloaded_media) else { fail AppError.InvalidAction }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let id = step.game_id
+    let game = playcaddy.db.get_game(mut db, id) catch { _ => fail AppError.Database }
+    let picture = NewPicture { role: step.role.clone(), extension: opt.extension, bytes: std.bytes.Bytes.from_vec(move opt.bytes) }
+    let location = picture_location(game.legacy_guid, id, picture)
+    let path = playcaddy.media.resolve_media(app.root, location) catch { _ => fail AppError.Projection }
+    let made = !(std.sys.Fs.exists(path) catch { _ => fail AppError.Projection })
+    if made { playcaddy.media.replace_media_atomic(app.root, location, picture.bytes) catch { _ => fail AppError.Projection } }
+    let saved = db.with_transaction({ mut tx: playcaddy.db.Database =>
+        if !switched_on(mut tx, m)? || slot_stamp(mut tx, step)? != p.stamp { return false }
+        playcaddy.db.save_single_media(mut tx, id, step.role, location, picture.bytes.len().to_i64())?
+    }) ?? false
+    if !saved {
+        if made && (try std.sys.Fs.remove(path)).is_err() { diag(app.root, "media", "picker cleanup game_id=$id failed", true) }
+        fail AppError.Database
+    }
+    diag(app.root, "media", "picked game_id=$id role=${step.role} plugin_id=${m.id} size=${opt.width}x${opt.height}")
+    path
 }

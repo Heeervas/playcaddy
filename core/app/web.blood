@@ -382,3 +382,72 @@ priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, a
     runner.pictures.push((ask.game_id, ask.role.clone(), path))
     .Reply(result)
 }
+
+// A picker transfer never goes through add_keys or inherits lookup headers.
+// One outstanding image per session, on the same two web workers as plugins.
+priv struct ArtTransfer {
+    token: u64, apply: bool, url: str, max_bytes: u32, ticket: u64, redirects: u64 = 0,
+}
+
+priv fn authorized_art(m: playcaddy.model.PluginManifest, item: ArtCandidate) -> bool {
+    offers_search(m, item.role) && playcaddy.plugins.authorize_https(m, item.url).is_some()
+        && (item.thumb_url.is_empty() || playcaddy.plugins.authorize_https(m, item.thumb_url).is_some())
+}
+
+priv fn fetch_artwork(app: AppRuntime, session: PickerSession, token: u64, apply: bool) -> Option<ArtTransfer>
+    needs { std.sys.Fs, std.sys.Clock, PluginWeb } {
+    let item = session.resolve_token(token)?
+    let .Ready(m) = installed(app, item.source) else { return .None }
+    if !authorized_art(m, item) { return .None }
+    let small = !apply && !item.thumb_url.is_empty() && item.thumb_url != item.url
+    let url = if small { item.thumb_url } else { item.url }
+    let max_bytes = if small { 524288u32 } else { MAX_PICTURE_BYTES }
+    let ticket = PluginWeb.ask(WebRequest { url: url.clone(), max_bytes })
+    .Some(ArtTransfer { token, apply, url, max_bytes, ticket })
+}
+
+priv fn poll_artwork(mut app: AppRuntime, mut r: PluginRunner, mut p: PickerWork) needs { std.sys.Fs, std.sys.Clock, PluginWeb } {
+    let .Some(t) = std.mem.take(mut p.transfer) else { return }
+    let .Some(reply) = move PluginWeb.answer(t.ticket) else {
+        p.transfer = .Some(t)
+        return
+    }
+    let .Some(item) = p.session.resolve_token(t.token) else { return }
+    let .Some(step) = p.session.current() else { return }
+    let bytes: Vec<u8> = []
+    if move reply is .Answer { status, headers, body } && installed(app, item.source) is .Ready(m) && authorized_art(m, item)
+        && playcaddy.plugins.authorize_https(m, t.url).is_some() {
+        if status is 301 | 302 | 303 | 307 | 308 && t.redirects < MAX_REDIRECTS {
+            for (name, place) in headers {
+                if name != "location" { continue }
+                let url = if place.starts_with("/") && !place.starts_with("//") { "https://${host_of(t.url)}$place" } else { place.clone() }
+                if playcaddy.plugins.authorize_https(m, url).is_none() { break }
+                t.url = url
+                t.redirects += 1
+                t.ticket = PluginWeb.ask(WebRequest { url: t.url.clone(), max_bytes: t.max_bytes })
+                p.transfer = .Some(t)
+                return
+            }
+        }
+        if status == 200 && body.len() <= t.max_bytes.to_u64() { bytes = move body }
+    }
+    if !t.apply {
+        r.preview = .Some(PickerPreview { token: t.token, role: step.role, bytes })
+        return
+    }
+    let path = apply_picked_artwork(app, p, t.token, bytes) catch { e => {
+        diag(app.root, "media", "picker game_id=${step.game_id} role=${step.role} error=$e", true)
+        p.session.counts.failed += 1
+        let reason = "No se pudo guardar la imagen. Se conserva la anterior."
+        if p.detached { app.said = .Some(reason) } else { r.picker_events.push(.Error(step.generation, reason)) }
+        return
+    } }
+    r.pictures.push((step.game_id, step.role, path))
+    if !r.changed.contains(step.game_id) { r.changed.push(step.game_id) }
+    r.picked = true
+    r.about = .None
+    if p.detached { app.said = .Some("Imagen guardada.") }
+    p.session.advance_after_pick()
+    p.key = 0
+    p.searching = true
+}
