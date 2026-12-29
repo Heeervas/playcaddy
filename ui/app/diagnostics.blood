@@ -1,0 +1,312 @@
+/// `Diagnóstico y rendimiento`: when it measures, what it says, and the library moving by itself to be measured.
+namespace playcaddy.gui
+
+/// Opens it or puts it away. This is the only place that decides whether anything is measured.
+priv fn diagnostics_show(mut live: Live, on: bool) {
+    if on == live.drawer.performance.diagnostics_open { return }
+    live.drawer.performance.diagnostics_open = on
+    if !on {
+        scroll_test_restore(mut live, "")
+        live.drawer.scroll_told = ""
+        live.drawer.diagnostics_sample = false
+        live.drawer.performance.trimmed = .None
+        live.drawer.performance.test_stats = .None
+        live.drawer.performance.guide_down = .None
+        live.drawer.performance.guide_presses = 0
+        return
+    }
+    // What the window knows by itself does not wait for the tools.
+    live.drawer.diagnostics_sample = true
+    if live.drawer.diagnostics.tools.is_empty() { tools_ask(mut live) }
+}
+
+/// Looks at the tools again, unless that is on its way. It measures nothing.
+priv fn tools_ask(mut live: Live) {
+    live.drawer.tools_asked = true
+    if live.drawer.diagnostics_pending { return }
+    drawer_ask(mut live, .DiagnosticsProbe { generation: live.drawer.diagnostics_generation + 1, last: live.drawer.discord_tested })
+}
+
+// ---------------------------------------------------------------------------
+// Flux Launcher
+// ---------------------------------------------------------------------------
+
+priv fn flux_can(live: Live) -> bool { !live.offscreen && live.drawer.flux_told != .Some(.ReadOnly) }
+
+priv fn flux_ask(mut live: Live) {
+    if live.drawer.flux_busy || !flux_can(live) { return }
+    live.drawer.flux_busy = true
+    live.drawer.flux_told = .None
+    drawer_ask(mut live, .FluxSync)
+}
+
+/// Always retain the last sync outcome, but suppress reprobes and redraws when Ajustes is closed.
+priv fn flux_answered(mut live: Live, result: playcaddy.app.FluxSyncResult) {
+    live.drawer.flux_busy = false
+    live.drawer.flux_told = .Some(result)
+    if drawer_tab(live) != .Some(0) { return }
+    // An answer that is on its way was true before this.
+    drawer_ask(mut live, .DiagnosticsProbe { generation: live.drawer.diagnostics_generation + 1, last: live.drawer.discord_tested })
+    settings_view(mut live)
+    live.state.frame.mark_dirty()
+}
+
+priv fn flux_group(live: Live) -> playcaddy.renderer.SettingGroup {
+    let w = live.state.chrome.words
+    playcaddy.renderer.SettingGroup { key: "flux", title: "${w.say("discord.integrations")} · ${w.say("flux.title")}", lines: [
+        playcaddy.renderer.SettingLine { key: "flux.card", name: w.say("flux.title"), note: w.say("flux.note"), control: .Flux(flux_card_view(live)) },
+    ] }
+}
+
+priv fn flux_card_view(live: Live) -> playcaddy.renderer.FluxCard {
+    let w = live.state.chrome.words
+    let (word, mood): (str, playcaddy.renderer.Mood) = if live.drawer.diagnostics.tools.find({ t => t.tool == "Flux Launcher" }) is .Some(row) {
+        match (row.installed, row.configured) {
+            (.Error, _) | (_, .Error) => ("flux.unreadable", .Bad),
+            (.Yes, .Yes) => ("flux.aligned", .Good),
+            (.Yes, _) => ("flux.stale", .Warn),
+            (.No, .Yes) => ("flux.no_plugin", .Warn),
+            (.No, _) => ("flux.absent", .Plain),
+            (.Unknown, _) => ("flux.unknown", .Plain),
+        }
+    } else if live.drawer.diagnostics_pending { ("flux.checking", .Plain) } else { ("flux.unknown", .Plain) }
+    let told = if live.drawer.flux_told is .Some(result) {
+        match result {
+            .Ready => "flux.told_ready", .NoPlugin => "flux.told_no_plugin", .NoLauncher => "flux.told_no_launcher", .Unsafe => "flux.told_unsafe",
+            .NoPlace => "flux.told_no_place", .NoIndex => "flux.told_no_index", .NotWritten => "flux.told_not_written", .ReadOnly => "flux.told_read_only",
+        }
+    } else { "" }
+    playcaddy.renderer.FluxCard { status: w.say(word), mood, told: if told.is_empty() { "" } else { w.say(told) }, busy: live.drawer.flux_busy, can: flux_can(live) }
+}
+
+// ---------------------------------------------------------------------------
+// What it says
+// ---------------------------------------------------------------------------
+
+/// The most a frame may take at 144 Hz.
+priv const FRAME_LIMIT_US: u64 = 6_900
+
+priv fn frame_ms(w: playcaddy.renderer.Words, us: u64) -> str {
+    let rest = (us % 1000) / 10
+    "${us / 1000}${w.say("diagnostics.decimal")}${if rest < 10 { "0" } else { "" }}$rest ms"
+}
+
+/// Nothing measured is not the same as nothing used.
+priv fn memory_text(w: playcaddy.renderer.Words, kb: u64) -> str {
+    if kb == 0 { return w.say("diagnostics.unknown") }
+    size_text(w, kb)
+}
+
+priv fn size_text(w: playcaddy.renderer.Words, kb: u64) -> str {
+    let tenths = (kb * 10 + 512) / 1024
+    "${playcaddy.renderer.grouped(tenths / 10)}${w.say("diagnostics.decimal")}${tenths % 10} MB"
+}
+
+priv fn fact(w: playcaddy.renderer.Words, key: str, value: str, mood: Option<playcaddy.renderer.Mood> = .None) -> playcaddy.renderer.HealthFact {
+    playcaddy.renderer.HealthFact { key: key.clone(), name: w.say("diagnostics.$key"), value: value.clone(), mood }
+}
+
+priv fn over_text(w: playcaddy.renderer.Words, stats: playcaddy.diagnostics.FrameStats) -> str {
+    w.fill_both("diagnostics.over_of", ("over", playcaddy.renderer.grouped(stats.over_budget_6900us)), ("count", playcaddy.renderer.grouped(stats.count)))
+}
+
+priv fn health_view(live: Live) -> playcaddy.renderer.HealthCard {
+    let perf = live.drawer.performance
+    if !perf.diagnostics_open { return playcaddy.renderer.HealthCard {} }
+    let w = live.state.chrome.words
+    let d = live.drawer.diagnostics
+    let card = playcaddy.renderer.HealthCard { open: true, testing: live.drawer.scroll_test.is_some(), can: !live.offscreen, trimming: perf.trim_requested, checking: live.drawer.diagnostics_pending }
+    let r = perf.rolling
+    let none = w.say("diagnostics.no_frames")
+    card.screen = [fact(w, "monitor", if d.monitor_hz == 0 { w.say("diagnostics.unknown") } else { "${d.monitor_hz} Hz" }),
+        fact(w, "typical", if r.count == 0 { none.clone() } else { frame_ms(w, r.p50_us) }),
+        fact(w, "slow", if r.count == 0 { none.clone() } else { frame_ms(w, r.p99_us) }, if r.count == 0 { .None } else { .Some(if r.p99_us <= FRAME_LIMIT_US { .Good } else { .Warn }) }),
+        fact(w, "over", if r.count == 0 { none } else { over_text(w, r) })]
+    if card.testing { card.verdict = w.say("diagnostics.test_running") }
+    else if !live.drawer.scroll_told.is_empty() { card.verdict = w.say(live.drawer.scroll_told) }
+    else if perf.test_stats is .Some(stats) {
+        if stats.count == 0 { card.verdict = w.say("diagnostics.test_empty") }
+        else {
+            let smooth = stats.p99_us <= FRAME_LIMIT_US
+            card.verdict = w.say(if smooth { "diagnostics.test_smooth" } else { "diagnostics.test_rough" })
+            card.verdict_mood = if smooth { .Good } else { .Warn }
+            card.verdict_detail = "${w.fill_both("diagnostics.test_detail", ("typical", frame_ms(w, stats.p50_us)), ("slow", frame_ms(w, stats.p99_us)))} · ${w.say("diagnostics.over")}: ${over_text(w, stats)}"
+        }
+    }
+    let m = d.memory
+    let rest = if d.last_tray_ws_kb == 0 { w.say("diagnostics.tray_none") }
+        else { "${size_text(w, d.last_tray_ws_kb)} · ${gap_text(w, (std.perf.now_ns().saturating_sub(d.last_tray_at) / 1_000_000_000).to_i64())}" }
+    card.memory = [fact(w, "ram", memory_text(w, m.private_ws_kb)), fact(w, "commit", memory_text(w, m.commit_kb)),
+        fact(w, "heap", if m.heap_kept_kb == 0 { w.say("diagnostics.unknown") } else { w.fill_both("diagnostics.heap_of", ("used", size_text(w, m.heap_used_kb)), ("kept", size_text(w, m.heap_kept_kb))) }),
+        fact(w, "tray", rest)]
+    card.pictures = [fact(w, "covers", w.fill_both("diagnostics.covers_of", ("count", playcaddy.renderer.grouped(m.cover_count)), ("size", size_text(w, m.cover_bytes / 1024)))),
+        fact(w, "heroes", size_text(w, m.hero_bytes / 1024)), fact(w, "mist", size_text(w, m.mist_bytes / 1024)), fact(w, "logos", size_text(w, m.logo_bytes / 1024)),
+        fact(w, "captures", size_text(w, m.capture_bytes / 1024)), fact(w, "video", size_text(w, m.video_bytes / 1024))]
+    if perf.trimmed is .Some((before, after)) {
+        let (a, b) = (before.private_ws_kb, after.private_ws_kb)
+        let base = w.fill_both("diagnostics.trimmed", ("before", memory_text(w, a)), ("after", memory_text(w, b)))
+        card.trimmed = if a > 0 && b > 0 {
+            let change = if b <= a { "−${size_text(w, a - b)}" } else { "+${size_text(w, b - a)}" }
+            "$base ($change)"
+        } else { base }
+    }
+    let family = match live.pad.glyphs { .Xbox => "Xbox", .PlayStation => "PlayStation", .Nintendo => "Nintendo", .Generic => w.say("diagnostics.pad_generic") }
+    let presses = if !perf.guide_available { w.say("diagnostics.guide_missing") }
+        else if perf.guide_presses == 0 { w.say("diagnostics.guide_none") } else if perf.guide_presses == 1 { w.say("diagnostics.guide_one") }
+        else { w.fill("diagnostics.guide_many", "count", playcaddy.renderer.grouped(perf.guide_presses)) }
+    let (bar, bar_mood): (str, playcaddy.renderer.Mood) = match d.gamebar {
+        .DefaultOrEnabled => ("diagnostics.gamebar_on", .Warn), .Disabled => ("diagnostics.gamebar_off", .Good),
+        .Unsupported => ("diagnostics.gamebar_unsupported", .Plain), .Error => ("diagnostics.gamebar_error", .Plain),
+    }
+    card.pad = [fact(w, "pad_kind", family), fact(w, "guide", presses, if perf.guide_available && perf.guide_presses > 0 { .Some(.Good) } else { .None }), fact(w, "gamebar", w.say(bar), .Some(bar_mood))]
+    card.pad_notes = [w.say(if perf.guide_available { "diagnostics.guide_note" } else { "diagnostics.guide_missing_note" })]
+    if d.gamebar == .DefaultOrEnabled { card.pad_notes.push(w.say("diagnostics.gamebar_tip")) }
+    card.tools = [playcaddy.renderer.ToolLine { name: row.tool.clone(), installed: row.installed, configured: row.configured, reachable: row.reachable, last: tool_last(live, row) } for row in d.tools]
+    card
+}
+
+/// The last thing known of a tool. The service answers with a fixed word and a moment, which are said in his language here.
+priv fn tool_last(live: Live, row: playcaddy.model.ToolHealthRow) -> str {
+    let w = live.state.chrome.words
+    if row.tool == "Discord" {
+        let .Some(result) = live.drawer.diagnostics.discord else { return "" }
+        return w.say(match result {
+            .Connected => "discord.connected", .NotRunning => "discord.not_open", .NeedsAppId => "discord.badge_no_id", .InvalidAppId => "discord.badge_bad_id",
+            .Timeout => "discord.badge_timeout", .HandshakeRejected => "discord.badge_rejected", .Unsupported => "discord.badge_unsupported",
+        })
+    }
+    if row.last_known.is_empty() { return "" }
+    if row.tool == "Sync" { return "${w.say("diagnostics.synced")}, ${since_text(live, row.last_known)}" }
+    if row.tool != "Ludusavi" { return "" }
+    let at = row.last_known.find(" ") ?? row.last_known.len()
+    let word = match row.last_known[..at] { "ok" => "diagnostics.save_ok", "failed" => "diagnostics.save_failed", "pending" => "diagnostics.save_pending", _ => return "" }
+    let moment = row.last_known[at..].trim().clone()
+    if moment.is_empty() { w.say(word) } else { "${w.say(word)}, ${since_text(live, moment)}" }
+}
+
+// ---------------------------------------------------------------------------
+// The library moving by itself
+// ---------------------------------------------------------------------------
+
+priv const SCROLL_TEST_NS: u64 = 5_000_000_000
+/// As far as it goes, in heights of the list. It comes back the same way.
+priv const SCROLL_TEST_REACH: f32 = 4.0
+
+/// Where he was, to the point, and how far the list goes from there.
+@derive(Copy)
+priv struct ScrollTest {
+    /// When it began to move; 0 before its first turn.
+    started: u64 = 0,
+    from: f32,
+    drawn: f32,
+    anchor_id: Option<i64> = .None,
+    anchor_fraction: f32 = 0.0,
+    by: f32,
+    /// How far the list could go when it began. Another number is another list.
+    most: f32,
+    game: Option<i64>,
+    /// He was in the lounge.
+    hub: bool = false,
+    /// What was held on the controller, which only counts once it is let go.
+    pad: u64 = 0xFFFF,
+    /// Whether an analog stick was already deflected when the test began.
+    stick_held: bool = true,
+}
+
+/// Puts Ajustes aside and lets the library move. It needs a list that can.
+priv fn scroll_test_start(mut live: Live) {
+    let perf = live.drawer.performance
+    if live.offscreen || live.drawer.scroll_test.is_some() || !perf.diagnostics_open || perf.trim_requested || drawer_tab(live) != .Some(0) { return }
+    live.drawer.scroll_told = ""
+    live.drawer.performance.test_stats = .None
+    let from = live.desktop.nav.scroll_offset_px
+    let most = live.state.scroll_metrics(.Games).most
+    let room = std.f32.max(from, most - from)
+    let far = std.f32.min(room, live.state.nav.layout.grid_height * SCROLL_TEST_REACH)
+    // A game's page may be over the whole library.
+    let hidden = live.state.nav.layout.details == .Dedicated
+    if hidden || far < std.f32.max(1.0, live.desktop.list_pitch()) {
+        live.drawer.scroll_told = if hidden { "diagnostics.test_hidden" } else { "diagnostics.test_short" }
+        return
+    }
+    let hub = live.state.chrome.page == .Hub
+    live.drawer.scroll_test = .Some(ScrollTest {
+        from, drawn: live.state.list_offset,
+        anchor_id: live.desktop.nav.scroll_anchor_id,
+        anchor_fraction: live.desktop.nav.scroll_anchor_fraction,
+        by: if most - from >= from { far } else { -far }, most, game: live.desktop.nav.selected_id, hub,
+    })
+    live.drawer.performance.test_requested = true
+    // Straight there and back: the lounge is not opened again, so it stays as he left it.
+    if hub { live.state.chrome.page = .Library }
+    project(mut live)
+}
+
+/// One turn of it: out and back, slow at both ends. The list glides after it as it does after the wheel.
+priv fn scroll_test_step(mut live: Live, now: u64) {
+    let .Some(run) = live.drawer.scroll_test else { return }
+    if std.f32.abs(live.state.scroll_metrics(.Games).most - run.most) > 0.5 { return scroll_test_stop(mut live, "diagnostics.test_cancelled") }
+    if run.started == 0 {
+        run.started = now
+        live.drawer.scroll_test = .Some(run)
+    }
+    let share = std.num.min(SCROLL_TEST_NS, now.saturating_sub(run.started)).to_f32() / SCROLL_TEST_NS.to_f32()
+    let out = 1.0 - std.f32.abs(1.0 - 2.0 * share)
+    live.desktop.scroll_list(run.from + run.by * out * out * (3.0 - 2.0 * out))
+    live.state.nav.scroll_offset_px = live.desktop.nav.scroll_offset_px
+    live.state.frame.mark_dirty()
+}
+
+/// Everything back where it was, whatever the reason. Nothing moves afterwards.
+priv fn scroll_test_restore(mut live: Live, told: str) -> bool {
+    let .Some(run) = std.mem.take(mut live.drawer.scroll_test) else { return false }
+    live.drawer.performance.test_requested = false
+    live.drawer.scroll_told = told.clone()
+    if run.game is .Some(id) && live.desktop.nav.selected_id != run.game { let _ = live.desktop.select_game(id) }
+    live.desktop.scroll_list(run.from)
+    live.desktop.nav.scroll_anchor_id = run.anchor_id
+    live.desktop.nav.scroll_anchor_fraction = run.anchor_fraction
+    live.state.nav.scroll_offset_px = live.desktop.nav.scroll_offset_px
+    live.state.nav.scroll_anchor_id = run.anchor_id
+    live.state.nav.scroll_anchor_fraction = run.anchor_fraction
+    live.state.list_offset = if run.drawn == run.from { live.desktop.nav.scroll_offset_px } else { run.drawn }
+    live.state.note_window()
+    if run.hub { live.state.chrome.page = .Hub }
+    live.wait_neutral = true
+    true
+}
+
+/// `told` says why it says nothing about his PC; "" when it got to the end.
+priv fn scroll_test_stop(mut live: Live, told: str) {
+    if !scroll_test_restore(mut live, told) { return }
+    if drawer_tab(live) == .Some(0) { want_focus(mut live, playcaddy.renderer.scroll_test_id()) }
+    project(mut live)
+}
+
+/// Anything he does stops it, and does nothing else. True when it was for this. A key that is still held is the one
+/// that started it.
+priv fn scroll_test_heard(mut live: Live, event: ui.engine.HostEvent) -> bool {
+    let .Some(run) = live.drawer.scroll_test else { return false }
+    let key = event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT
+    if key && event.mods & ui.engine.MOD_REPEAT != 0 { return true }
+    // Ignore the immediate space/enter character emitted on the same activation turn before the test steps.
+    if event.kind == ui.engine.EV_TEXT && run.started == 0 && (event.b == 32 || event.b == 13 || event.b == 10) { return true }
+    if !key && event.kind != ui.engine.EV_DOWN && event.kind != ui.engine.EV_SCROLL && event.kind != ui.engine.EV_BLUR { return false }
+    scroll_test_stop(mut live, "diagnostics.test_cancelled")
+    event.kind != ui.engine.EV_BLUR
+}
+
+/// The controller stops it as well, with a button pressed or analog stick moved beyond the deadzone after it began.
+priv fn scroll_test_pad(mut live: Live, bits: u64) -> bool {
+    let .Some(run) = live.drawer.scroll_test else { return false }
+    let held = bits & 0xFFFF
+    let lx = (bits >> 16).to_i16().to_f32() / 32768.0
+    let ly = (bits >> 32).to_i16().to_f32() / 32768.0
+    let stick_active = std.f32.abs(lx) >= 0.3 || std.f32.abs(ly) >= 0.3
+    if (held & ~run.pad != 0) || (!run.stick_held && stick_active) {
+        scroll_test_stop(mut live, "diagnostics.test_cancelled")
+    } else {
+        live.drawer.scroll_test = .Some(ScrollTest { pad: held, stick_held: run.stick_held && stick_active, ..run })
+    }
+    true
+}

@@ -50,6 +50,7 @@ priv fn field_follow(mut live: Live, scene: ui.Scene<playcaddy.renderer.Renderer
 // Focus and key releases also need to reach the scene, even under backpressure.
 priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bool {
     let ms = now / 1_000_000
+    if scroll_test_heard(mut live, event) { return true }
     // Ctrl+K and Ctrl+E while he writes or is asked something: nothing at all changes, not even where the pointer rests.
     if (event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT) && event.input(0.0, 0.0) is .Some(.Key { key, mods })
         && shortcut_asked(key, mods) && !palette_on(live) && !shortcut_ready(live) { return true }
@@ -312,9 +313,9 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
     if std.os.target() is .Windows && live.focused && !live.offscreen && live.pending.len() < 64 {
         let bits = Feedback.pad()
         if live.drawer.performance.diagnostics_open {
-            let presses = live.drawer.performance.guide_presses
+            let (presses, had_guide) = (live.drawer.performance.guide_presses, live.drawer.performance.guide_available)
             observe_guide(mut live.drawer.performance, bits)
-            if presses != live.drawer.performance.guide_presses { refresh_settings_surface(mut live) }
+            if presses != live.drawer.performance.guide_presses || had_guide != live.drawer.performance.guide_available { refresh_settings_surface(mut live) }
         }
         let connected = bits >> 48 != 0
         let was_connected = live.pad.glyphs != .Generic
@@ -322,9 +323,10 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
             live.pad.glyphs = playcaddy.navigation.glyph_family(if connected { Feedback.pad_vendor() } else { 0 }, connected)
             live.state.frame.mark_dirty()
         }
-        gamepad_input(mut live, bits & 0xFFFF_FFFF_FFFF, ms)
+        if !scroll_test_pad(mut live, bits) { gamepad_input(mut live, bits & 0xFFFF_FFFF_FFFF, ms) }
     } else if live.drawer.performance.diagnostics_open { observe_guide(mut live.drawer.performance, 0) }
     if std.os.target() is .Windows && guide_returns(mut live, if guide_watched(live) { Feedback.pad() } else { 0 }) { window.life.action = .Open }
+    scroll_test_step(mut live, now)
     hub_follow(mut live, window.scene)
     if live.dossier_to.is_some() || live.scroll_details != 0.0 { follow_dossier(mut live, mut window.scene) }
     if live.scroll_details != 0.0 {
@@ -580,8 +582,11 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
         },
         .Aura(data) => aura_update(mut live, data),
         .Facets(data) => facets_update(mut live, data),
+        // Nothing is drawn again for the same answer.
+        .Installable(able, playable) if able == live.state.chrome.installable && playable == live.state.chrome.playable => {},
         .Installable(able, playable) => {
             live.state.chrome.playable = playable.clone()
+            live.desktop.set_playable(playable.clone())
             live.full.set_playable(playable.clone())
             live.state.chrome.installable = able.clone()
             live.full.set_installable(able.clone())
@@ -703,6 +708,7 @@ priv fn present_live(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rend
     } else {
         let _ = sh.present(mut scene, kind, live.state.frame.animating || scene.wants_frame())
         live.state.frame.record_presented((std.perf.now_ns() - start) / 1000)
+        if kind is .Rebuild { .. } { live.state.frame.frames_rebuilt += 1u64 }
         if kind is .Rebuild { .. } || scene.eph.scroll_clock != live.scroll_clock {
             live.scroll_clock = scene.eph.scroll_clock
             follow_dossier(mut live, mut scene)
@@ -771,6 +777,8 @@ priv fn set_window_mode(mut live: Live, mut sh: ui.Window, enabled: bool) needs 
 
 priv fn resize_live(mut live: Live, viewport: playcaddy.theme_engine.Viewport) {
     if viewport == live.state.last_viewport { return }
+    // First back to where he was, so that this is what the new size keeps in sight.
+    scroll_test_stop(mut live, "diagnostics.test_cancelled")
     live.state.sync_viewport(viewport)
     live.desktop.resize(viewport)
     live.full.resize(viewport)
@@ -789,6 +797,7 @@ priv fn visible_window(mut live: Live, mut sh: ui.Window, mut life: Lifecycle, t
     let frames = FrameTrace { baseline: live.state.frame.frames_presented, restored }
     let samples = frame_samples()
     let next_display: u64 = 0
+    let counted = live.state.frame.frames_rebuilt
     live.drawer.performance.rolling = playcaddy.diagnostics.FrameStats {}
     live.drawer.diagnostics.monitor_hz = 0
     if live.drawer.performance.diagnostics_open { live.drawer.diagnostics_sample = true }
@@ -802,17 +811,26 @@ priv fn visible_window(mut live: Live, mut sh: ui.Window, mut life: Lifecycle, t
         let duration: Option<u64> = if live.state.frame.frames_presented == presented { .None } else { .Some(live.state.frame.last_frame_us) }
         let was_testing = live.drawer.performance.test_requested
         observe_frame(mut samples, mut live.drawer.performance, window.previous, duration)
-        if was_testing && !live.drawer.performance.test_requested { refresh_settings_surface(mut live) }
-        if live.drawer.diagnostics_sample && !live.offscreen {
+        if was_testing && !live.drawer.performance.test_requested { scroll_test_stop(mut live, "") }
+        // While the library is being measured nothing else takes its time.
+        let measure = live.drawer.scroll_test.is_none() && !live.offscreen
+        if measure && live.drawer.diagnostics_sample {
             sample_diagnostics(mut live, sh.core.host_handle(), samples)
+            counted = live.state.frame.frames_rebuilt
             next_display = window.previous + 1_000_000_000
-        } else if live.drawer.performance.diagnostics_open && !live.offscreen && window.previous >= next_display {
+        } else if measure && live.drawer.performance.diagnostics_open && window.previous >= next_display {
             // A move between monitors need not resize the client area. Never
             // poll heap/registry data here or invalidate an unchanged view.
             next_display = window.previous + 1_000_000_000
             let hz = Feedback.monitor_hz(sh.core.host_handle())
-            if hz != live.drawer.diagnostics.monitor_hz {
+            // Only real scene rebuilds (never toolkit-only hover paints) and only when the diagnostics card is actually visible.
+            let card_visible = live.state.chrome.drawer.settings.groups.any({ g => g.key == "diagnostics" && g.lines.any({ l => l.control is .Health(_) }) })
+            let stats = samples.rolling.frame_stats()
+            let moved = card_visible && live.state.frame.frames_rebuilt - counted > 4 && stats != live.drawer.performance.rolling
+            if hz != live.drawer.diagnostics.monitor_hz || moved {
                 live.drawer.diagnostics.monitor_hz = hz
+                if moved { live.drawer.performance.rolling = stats }
+                counted = live.state.frame.frames_rebuilt
                 refresh_settings_surface(mut live)
             }
         }
@@ -833,6 +851,7 @@ priv fn visible_window(mut live: Live, mut sh: ui.Window, mut life: Lifecycle, t
     live.drawer.performance.trim_requested = false
     live.drawer.performance.trim_before = .None
     live.drawer.performance.test_requested = false
+    scroll_test_stop(mut live, "diagnostics.test_cancelled")
     leave_preview(screen)
     captures_drop(mut live)
     if window.player_borderless { set_window_mode(mut live, mut sh, false) }

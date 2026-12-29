@@ -279,7 +279,7 @@ priv fn setting_groups(s: playcaddy.settings.AppSettings, start: u64, links: boo
             playcaddy.renderer.SettingLine { key: playcaddy.app.SKIP_LAUNCHERS, name: "Saltarse launchers siempre que sea posible",
                 changed: !launch.skip, control: .Switch(launch.skip) },
         ] },
-        playcaddy.renderer.SettingGroup { key: "diagnostics", title: "Diagnóstico", lines: [
+        playcaddy.renderer.SettingGroup { key: "diagnostics", title: "${words.say("diagnostics.system")} · ${words.say("diagnostics.title")}", lines: [
             playcaddy.renderer.SettingLine { key: "logs", name: "Abrir carpeta de logs", control: .LogFolder },
         ] },
         playcaddy.renderer.SettingGroup { key: "outside", title: "Fuera de PlayCaddy", lines: [
@@ -333,7 +333,7 @@ priv fn quiet_groups(live: Live, s: playcaddy.settings.AppSettings) -> Vec<playc
             playcaddy.renderer.SettingLine { key: "backup.schedule", name: w.say("settings.backup_schedule"), changed: s.backup_schedule != base.backup_schedule,
                 control: .Choice { names: [w.say("settings.backup_off"), w.say("settings.backup_daily"), w.say("settings.backup_weekly"), w.say("settings.backup_on_close")], current: match s.backup_schedule { .Off => 0, .Daily => 1, .Weekly => 2, .OnClose => 3 } } },
             playcaddy.renderer.SettingLine { key: "backup.dir", name: w.say("settings.backup_folder"), note: w.say("settings.backup_folder_note"), deep: true, changed: s.backup_dir != base.backup_dir,
-                control: .Text { changed: folder.trim() != s.backup_dir, value: folder, hint: w.say("settings.backup_folder_hint") } },
+                control: .Text { changed: folder.trim() != s.backup_dir, value: folder, hint: w.say("settings.backup_folder_hint"), problem: "" } },
             playcaddy.renderer.SettingLine { key: "backup.keep_count", name: w.say("settings.backup_keep"), deep: true, changed: s.backup_keep_count != base.backup_keep_count,
                 control: .Slide { value: s.backup_keep_count.to_f32(), lo: 1.0, hi: 50.0, step: 1.0, text: "${s.backup_keep_count}" } },
             playcaddy.renderer.SettingLine { key: "backup.include_media_list", name: w.say("settings.backup_media"), note: w.say("settings.backup_media_note"), deep: true,
@@ -341,6 +341,7 @@ priv fn quiet_groups(live: Live, s: playcaddy.settings.AppSettings) -> Vec<playc
         ] },
         sync_group(live, s, base),
         discord_group(live, s, base),
+        flux_group(live),
         playcaddy.renderer.SettingGroup { key: "exclusions", title: w.say("settings.excluded"), lines: [
             playcaddy.renderer.SettingLine { key: "exclusions.card", name: w.say("settings.excluded_card"), control: .Exclusions(exclusions_shown(live)) },
         ] },
@@ -357,7 +358,10 @@ priv fn moment_text(iso: str) -> str {
 priv fn all_groups(live: Live, s: playcaddy.settings.AppSettings) -> Vec<playcaddy.renderer.SettingGroup> {
     let out: Vec<playcaddy.renderer.SettingGroup> = []
     for group in move setting_groups(s, live.drawer.start_view, live.drawer.links, live.drawer.launch, live.state.chrome.words) {
-        if group.key == "diagnostics" { for quiet in move quiet_groups(live, s) { out.push(move quiet) } }
+        if group.key == "diagnostics" {
+            for quiet in move quiet_groups(live, s) { out.push(move quiet) }
+            group.lines.push(playcaddy.renderer.SettingLine { key: "diagnostics.card", name: live.state.chrome.words.say("diagnostics.card"), note: live.state.chrome.words.say("diagnostics.about"), control: .Health(health_view(live)) })
+        }
         out.push(move group)
     }
     out
@@ -546,10 +550,16 @@ priv fn quiet_put(mut live: Live, key: str, value: f32) -> bool {
         catalog_put(mut live, key, value.to_u64())
         return true
     }
-    if key is "discord.portal" | "discord.test" | "diagnostics.refresh" | "diagnostics.trim" {
+    if key == "diagnostics.open" {
+        diagnostics_show(mut live, value > 0.5)
+        return true
+    }
+    if key is "discord.portal" | "discord.test" | "diagnostics.refresh" | "diagnostics.trim" | "diagnostics.test" | "flux.sync" {
         if live.offscreen { return true }
+        if key == "flux.sync" { flux_ask(mut live) }
+        if key == "diagnostics.test" { if value > 0.5 { scroll_test_start(mut live) } else { scroll_test_stop(mut live, "diagnostics.test_cancelled") } }
         if key == "discord.portal" { drawer_ask(mut live, .OpenDiscordPortal) }
-        if key == "discord.test" {
+        if key == "discord.test" && !live.drawer.discord_testing {
             drawer_ask(mut live, .DiscordTest { generation: live.drawer.discord_test_generation + 1, app_id: live.settings.saved().discord.app_id.clone() })
         }
         if key == "diagnostics.refresh" {
@@ -722,7 +732,9 @@ priv fn settings_view(mut live: Live) {
                 .Rules(card) => "actualizar update refresh metadatos metadata ${std.text.join([live.state.chrome.words.say(word) for word in ["metadata.menu_metadata", "metadata.balanced", "metadata.text", "metadata.custom", "metadata.missing", "compare.open"]], " ")} ${card.names()}",
                 .Exclusions(_) => "ver exclusiones excluidos permitir importar",
                 .Sync(_) => "sync conflictos pendientes",
-                .Discord(_) => "vista previa presencia",
+                .Discord(_) => "vista previa presencia probar conexión",
+                .Flux(_) => live.state.chrome.words.say("flux.sync"),
+                .Health(_) => "hz fps fluidez p99 ram memoria mando guía game bar herramientas liberar prueba",
                 .Browse(_) => "catálogo explorar firmados",
                 .Fields => "estado status progress progreso lista list actividad activity sesiones sessions ${std.text.join([label.clone() for (_, label, _) in live.state.chrome.fields.switches(live.state.chrome.words)], " ")}",
                 _ if line.key == "sync.enabled" => "sincronizar sincronización sync",
@@ -957,8 +969,10 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
         },
         .FieldSave("playcaddy", "discord.app_id") => {
             let .Some(value) = live.drawer.typed.lookup("playcaddy/discord.app_id") else { return }
+            value = value.trim().clone()
             if !playcaddy.settings.is_valid_discord_app_id(value) {
-                return drawer_note(mut live, "Discord: 17–20 dígitos (0–9).", true)
+                live.drawer.problems.insert("playcaddy/discord.app_id", live.state.chrome.words.say("discord.app_id_bad"))
+                return
             }
             next.discord.app_id = value
             let _ = live.drawer.typed.remove("playcaddy/discord.app_id")
@@ -1305,13 +1319,16 @@ priv fn setting_back(mut live: Live, mut s: playcaddy.settings.AppSettings, base
         "discord.app_id" => {
             s.discord.app_id = base.discord.app_id.clone()
             let _ = live.drawer.typed.remove("playcaddy/discord.app_id")
+            let _ = live.drawer.problems.remove("playcaddy/discord.app_id")
         },
         "discord.enabled" => { s.discord.enabled = base.discord.enabled },
         "discord.show_game_title" => { s.discord.show_game_title = base.discord.show_game_title },
         "discord.show_elapsed_time" => { s.discord.show_elapsed_time = base.discord.show_elapsed_time },
         "discord.show_store_badge" => { s.discord.show_store_badge = base.discord.show_store_badge },
         "discord.suppress_hidden_games" => { s.discord.suppress_hidden_games = base.discord.suppress_hidden_games },
-        "backup.card" | "exclusions.card" | "metadata.card" | "sync.card" | "discord.card" | "catalog.themes" => return true,
+        // What is only looked at or pressed has nothing to give back, and giving back a group presses none of it.
+        k if k.starts_with("diagnostics.") || k.starts_with("flux.") => return true,
+        "discord.portal" | "backup.card" | "exclusions.card" | "metadata.card" | "sync.card" | "discord.card" | "catalog.themes" => return true,
         "appearance.font_scale" => { s.font_scale = base.font_scale },
         "appearance.brand_style" => { s.brand_style = base.brand_style },
         "appearance.reduced_motion" => { s.reduced_motion = base.reduced_motion },
@@ -1423,15 +1440,18 @@ priv fn moment_seconds(iso: str) -> Option<i64> { if (try std.time.parse_rfc3339
 
 /// "hace 5 min"; the day itself while nobody has said what time it is.
 priv fn since_text(live: Live, iso: str) -> str {
-    let w = live.state.chrome.words
     if wall_now(live) is .Some(now) && moment_seconds(iso) is .Some(at) {
         let gap = std.num.max(0, now - at)
-        if gap < 60 { return w.say("sync.just_now") }
-        if gap < 3600 { return w.fill("sync.minutes", "count", "${gap / 60}") }
-        if gap < 86_400 { return w.fill("sync.hours", "count", "${gap / 3600}") }
-        if gap < 172_800 * 15 { return w.fill("sync.days", "count", "${std.num.max(1, gap / 86_400)}") }
+        if gap < 172_800 * 15 { return gap_text(live.state.chrome.words, gap) }
     }
     playcaddy.renderer.day_text(iso)
+}
+
+priv fn gap_text(w: playcaddy.renderer.Words, gap: i64) -> str {
+    if gap < 60 { return w.say("sync.just_now") }
+    if gap < 3600 { return w.fill("sync.minutes", "count", "${gap / 60}") }
+    if gap < 86_400 { return w.fill("sync.hours", "count", "${gap / 3600}") }
+    w.fill("sync.days", "count", "${gap / 86_400}")
 }
 
 priv fn sync_ready(live: Live) -> bool {
@@ -1577,7 +1597,7 @@ priv fn sync_group(live: Live, s: playcaddy.settings.AppSettings, base: playcadd
     if s.sync.enabled {
         let folder = live.drawer.typed.lookup("playcaddy/sync.folder_path") ?? s.sync.folder_path.clone()
         lines.push(playcaddy.renderer.SettingLine { key: "sync.folder_path", name: w.say("sync.folder"), note: w.say("sync.folder_note"), changed: s.sync.folder_path != base.sync.folder_path,
-            control: .Text { changed: folder.trim() != s.sync.folder_path, value: folder, hint: w.say("sync.folder_hint") } })
+            control: .Text { changed: folder.trim() != s.sync.folder_path, value: folder, hint: w.say("sync.folder_hint"), problem: "" } })
         lines.push(playcaddy.renderer.SettingLine { key: "sync.card", name: w.say("sync.card"), control: .Sync(sync_card_view(live)) })
         let every = SYNC_EVERY.find_index({ n => n >= s.sync.auto_sync_interval_s }) ?? SYNC_EVERY.len() - 1
         lines.push(playcaddy.renderer.SettingLine { key: "sync.auto_sync_interval_s", name: w.say("sync.interval"), deep: true, changed: s.sync.auto_sync_interval_s != base.sync.auto_sync_interval_s,
@@ -1752,6 +1772,8 @@ priv struct DiscordDesk {
     /// Games whose own switch is known, and those it has been asked of.
     unshared: Map<i64, bool> = [],
     asked: Vec<i64> = [],
+    /// The last thing heard is the answer to his test, not about what is being shared.
+    by_test: bool = false,
     /// The game he is in and when it began.
     since: Option<(i64, i64)> = .None,
 }
@@ -1775,9 +1797,7 @@ priv fn discord_card_view(live: Live) -> playcaddy.renderer.DiscordCard {
     let w = live.state.chrome.words
     let playing = live.state.playing_game_id
     let subject = if playing.is_some() { playing } else { live.desktop.focused_game() }
-    let status = if !live.quiet.discord.told.is_empty() { live.quiet.discord.told.clone() } else {
-        match live.drawer.discord_state.state { .Connected => w.say("discord.connected"), .NotRunning => w.say("discord.not_open"), .Connecting => w.say("discord.connecting"), .NeedsAppId => "Discord: Application ID", .Error => w.say("discord.lost"), .Disabled | .Suppressed => "" }
-    }
+    let (status, mood, help) = discord_badge(live)
     let lines: Vec<str> = []
     if subject is .Some(id) {
         let p = discord_projection(live, id)
@@ -1788,7 +1808,34 @@ priv fn discord_card_view(live: Live) -> playcaddy.renderer.DiscordCard {
             if live.settings.saved().discord.show_elapsed_time { lines.push(w.say("discord.elapsed")) }
         }
     } else { lines.push(w.say("discord.nothing")) }
-    playcaddy.renderer.DiscordCard { status, title: w.say(if playing.is_some() { "discord.now" } else { "discord.would" }), lines }
+    let live_now = playing.is_some() && live.drawer.discord_state.state == .Connected && live.drawer.discord_state.game_id == playing
+    playcaddy.renderer.DiscordCard { status, mood, help, busy: live.drawer.discord_testing, can: !live.offscreen, title: w.say(if live_now { "discord.now" } else { "discord.would" }), lines }
+}
+
+/// How it stands with Discord, how good that is, and what he can do about it.
+priv fn discord_badge(live: Live) -> (str, playcaddy.renderer.Mood, str) {
+    let w = live.state.chrome.words
+    if live.drawer.discord_testing { return (w.say("discord.testing"), .Plain, "") }
+    if live.quiet.discord.by_test && live.drawer.discord_tested is .Some(result) {
+        return match result {
+            .Connected => (w.say("discord.connected"), .Good, ""),
+            .NotRunning => (w.say("discord.not_open"), .Plain, w.say("discord.help_not_open")),
+            .NeedsAppId => (w.say("discord.badge_no_id"), .Warn, w.say("discord.help_no_id")),
+            .InvalidAppId => (w.say("discord.badge_bad_id"), .Bad, w.say("discord.help_bad_id")),
+            .Timeout => (w.say("discord.badge_timeout"), .Warn, w.say("discord.help_timeout")),
+            .HandshakeRejected => (w.say("discord.badge_rejected"), .Bad, w.say("discord.help_rejected")),
+            .Unsupported => (w.say("discord.badge_unsupported"), .Plain, w.say("discord.help_unsupported")),
+        }
+    }
+    if !live.quiet.discord.told.is_empty() { return (live.quiet.discord.told.clone(), .Warn, "") }
+    match live.drawer.discord_state.state {
+        .Connected => (w.say("discord.connected"), .Good, ""),
+        .NotRunning => (w.say("discord.not_open"), .Plain, w.say("discord.help_not_open")),
+        .Connecting => (w.say("discord.connecting"), .Plain, ""),
+        .NeedsAppId => (w.say("discord.badge_no_id"), .Warn, w.say("discord.help_no_id")),
+        .Error => (w.say("discord.lost"), .Bad, ""),
+        .Disabled | .Suppressed => (w.say("discord.badge_unknown"), .Plain, ""),
+    }
 }
 
 priv fn discord_group(live: Live, s: playcaddy.settings.AppSettings, base: playcaddy.settings.AppSettings) -> playcaddy.renderer.SettingGroup {
@@ -1802,6 +1849,10 @@ priv fn discord_group(live: Live, s: playcaddy.settings.AppSettings, base: playc
             ("discord.show_store_badge", "discord.show_store", d.show_store_badge, b.show_store_badge), ("discord.suppress_hidden_games", "discord.hide_hidden", d.suppress_hidden_games, b.suppress_hidden_games)] {
             lines.push(playcaddy.renderer.SettingLine { key: key.clone(), name: w.say(word), deep: true, changed: on != usual, control: .Switch(on) })
         }
+        let typed = live.drawer.typed.lookup("playcaddy/discord.app_id") ?? d.app_id.clone()
+        lines.push(playcaddy.renderer.SettingLine { key: "discord.app_id", name: w.say("discord.app_id"), note: w.say("discord.app_id_note"), deep: true, changed: d.app_id != b.app_id,
+            control: .Text { changed: typed.trim() != d.app_id, value: typed, hint: w.say("discord.app_id_hint"), problem: live.drawer.problems.lookup("playcaddy/discord.app_id") ?? "" } })
+        lines.push(playcaddy.renderer.SettingLine { key: "discord.portal", name: w.say("discord.portal_line"), note: w.say("discord.portal_note"), deep: true, control: .Press(w.say("discord.portal")) })
     }
     playcaddy.renderer.SettingGroup { key: "integrations", title: "${w.say("discord.integrations")} · ${w.say("discord.title")}", lines }
 }
@@ -1868,6 +1919,7 @@ priv fn discord_tick(mut live: Live) {
 priv fn discord_answered(mut live: Live, generation: u64, state: playcaddy.model.DiscordPresenceState, error: Option<str>) {
     if generation != live.quiet.discord.generation { return }
     live.drawer.discord_state = state.clone()
+    live.quiet.discord.by_test = false
     live.quiet.discord.told = said(error)
 }
 
