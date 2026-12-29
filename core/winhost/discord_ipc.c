@@ -16,13 +16,17 @@
 #endif
 
 enum { HANDSHAKE, FRAME, CLOSE_FRAME, PING, PONG, MAX_FRAME = 65536 };
+/* Keep in step with discord_ipc_status_from_code. */
+enum { ABSENT = 1, TIMED_OUT = 3, NEEDS_ID = 4, INVALID_ID = 5, REJECTED_HELLO = 6 };
 static _Thread_local HANDLE channel;
+static _Thread_local char bound_id[21];
 static _Thread_local ULONGLONG deadline;
 static _Thread_local unsigned serial;
 
 void pc_discord_close(void) {
     if (channel) { CloseHandle(channel); }
     channel = NULL;
+    bound_id[0] = 0;
     deadline = 0;
 }
 
@@ -143,33 +147,72 @@ static int receive_reply(const char *nonce) {
     return 0;
 }
 
-int32_t pc_discord_probe(const uint8_t *client_id, uint32_t timeout_ms) {
-    deadline = GetTickCount64() + timeout_ms;
-    if (!client_id || !timeout_ms) { return -1; }
-    if (channel) { return 0; }
-    char path[128], hello[80], configured[24];
-    const char *id = (const char *)client_id;
-    /* The deployment supplies its registered, public Discord snowflake. */
-    if (!strcmp(id, "playcaddy")) {
-        DWORD n = GetEnvironmentVariableA("PLAYCADDY_DISCORD_APP_ID", configured, sizeof configured);
-        if (!n || n >= sizeof configured) { return 2; }
-        id = configured;
+static int resolve_id(const uint8_t *input, char id[21]) {
+    if (!input) { return INVALID_ID; }
+    if (!*input) {
+        WCHAR env[21];
+        DWORD n = GetEnvironmentVariableW(L"PLAYCADDY_DISCORD_APP_ID", env, 21);
+        if (!n) { return NEEDS_ID; }
+        if (n < 17 || n > 20) { return INVALID_ID; }
+        for (DWORD i = 0; i < n; ++i) {
+            if (env[i] < L'0' || env[i] > L'9') { return INVALID_ID; }
+            id[i] = (char)env[i];
+        }
+        id[n] = 0;
+    } else {
+        size_t n = strspn((const char *)input, "0123456789");
+        if (n < 17 || n > 20 || input[n]) { return INVALID_ID; }
+        memcpy(id, input, n + 1);
     }
-    if (!*id || strlen(id) > 20 || strspn(id, "0123456789") != strlen(id)) { return -1; }
+    return 0;
+}
+
+int32_t pc_discord_probe(const uint8_t *client_id, uint32_t timeout_ms) {
+    char path[128], hello[80], id[21];
+    int status = resolve_id(client_id, id);
+    if (channel && (status || strcmp(bound_id, id))) { pc_discord_close(); }
+    if (status) { return status; }
+    deadline = GetTickCount64() + timeout_ms;
+    if (!timeout_ms) { return TIMED_OUT; }
+    if (channel) { return 0; }
     int len = snprintf(hello, sizeof hello, "{\"v\":1,\"client_id\":\"%s\"}", id);
-    int result = 1;
+    int result = ABSENT;
     for (unsigned i = 0; i < 10 && remaining(); ++i) {
         snprintf(path, sizeof path, PC_DISCORD_PIPE, i);
         HANDLE pipe = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, NULL);
-        if (pipe == INVALID_HANDLE_VALUE) { continue; }
+        if (pipe == INVALID_HANDLE_VALUE) {
+            DWORD error = GetLastError();
+            if (error == ERROR_PIPE_BUSY && result == ABSENT) { result = TIMED_OUT; }
+            else if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PIPE_BUSY) { result = REJECTED_HELLO; }
+            continue;
+        }
         channel = pipe;
-        if (send_frame(HANDSHAKE, hello, (uint32_t)len) && receive_reply(NULL)) { return 0; }
+        if (send_frame(HANDSHAKE, hello, (uint32_t)len) && receive_reply(NULL)) {
+            memcpy(bound_id, id, strlen(id) + 1);
+            return 0;
+        }
         /* Drop only this pipe, not the shared probe deadline. */
         CloseHandle(channel);
         channel = NULL;
-        result = -1;
+        result = REJECTED_HELLO;
     }
+    return remaining() ? result : TIMED_OUT;
+}
+
+/* Same worker, separate pipe. A test cannot consume the live command's
+ * deadline, nonce or channel, even on failure. Never send SET_ACTIVITY. */
+int32_t pc_discord_test(const uint8_t *client_id, uint32_t timeout_ms) {
+    HANDLE live = channel;
+    ULONGLONG limit = deadline;
+    char saved[sizeof bound_id];
+    memcpy(saved, bound_id, sizeof saved);
+    channel = NULL;
+    int result = pc_discord_probe(client_id, timeout_ms);
+    pc_discord_close();
+    channel = live;
+    deadline = limit;
+    memcpy(bound_id, saved, sizeof saved);
     return result;
 }
 

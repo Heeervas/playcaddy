@@ -539,6 +539,18 @@ priv fn quiet_put(mut live: Live, key: str, value: f32) -> bool {
         catalog_put(mut live, key, value.to_u64())
         return true
     }
+    if key is "discord.portal" | "discord.test" | "diagnostics.refresh" | "diagnostics.trim" {
+        if live.offscreen { return true }
+        if key == "discord.portal" { drawer_ask(mut live, .OpenDiscordPortal) }
+        if key == "discord.test" {
+            drawer_ask(mut live, .DiscordTest { generation: live.drawer.discord_test_generation + 1, app_id: live.settings.saved().discord.app_id.clone() })
+        }
+        if key == "diagnostics.refresh" {
+            drawer_ask(mut live, .DiagnosticsProbe { generation: live.drawer.diagnostics_generation + 1, last: live.drawer.discord_tested })
+        }
+        if key == "diagnostics.trim" { live.drawer.performance.trim_requested = true }
+        return true
+    }
     if key == "discord.unshare" {
         discord_unshare(mut live, value > 0.5)
         return true
@@ -931,6 +943,14 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
             live.quiet.scan.note = ""
             return
         },
+        .FieldSave("playcaddy", "discord.app_id") => {
+            let .Some(value) = live.drawer.typed.lookup("playcaddy/discord.app_id") else { return }
+            if !playcaddy.settings.is_valid_discord_app_id(value) {
+                return drawer_note(mut live, "Discord: 17–20 dígitos (0–9).", true)
+            }
+            next.discord.app_id = value
+            let _ = live.drawer.typed.remove("playcaddy/discord.app_id")
+        },
         .FieldSave("playcaddy", "backup.dir") => {
             next.backup_dir = (live.drawer.typed.remove("playcaddy/backup.dir") ?? next.backup_dir.clone()).trim().clone()
             // The copies on show are of the other folder.
@@ -1001,12 +1021,13 @@ priv fn settings_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg) {
         },
         _ => return,
     }
+    if next.discord.app_id != live.settings.saved().discord.app_id { forget_discord_test(mut live) }
     let before = live.settings.saved().to_settings_entries()
     if (try live.settings.update_draft(move next)).is_err() { return }
     settings_save(mut live, before)
     // Field visibility is projected on every draw request. Don't reload fonts or relayout the theme.
     if msg is .Put(key, _) && (key.starts_with("field.") || key.starts_with("section.")) { return }
-    if msg is .PutBack("appearance.visible_fields") { return }
+    if msg is .PutBack("appearance.visible_fields") | .FieldSave("playcaddy", "discord.app_id") | .PutBack("discord.app_id") { return }
     // None of these is on screen anywhere else.
     if msg is .Put(key, _) && (key.starts_with("launch.") || key.starts_with("backup.") || key.starts_with("sync.") || key.starts_with("discord.")) { return }
     settings_effects(mut live)
@@ -1267,6 +1288,10 @@ priv fn setting_back(mut live: Live, mut s: playcaddy.settings.AppSettings, base
         },
         "sync.auto_sync_interval_s" => { s.sync.auto_sync_interval_s = base.sync.auto_sync_interval_s },
         "sync.include_theme_overrides" => { s.sync.include_theme_overrides = base.sync.include_theme_overrides },
+        "discord.app_id" => {
+            s.discord.app_id = base.discord.app_id.clone()
+            let _ = live.drawer.typed.remove("playcaddy/discord.app_id")
+        },
         "discord.enabled" => { s.discord.enabled = base.discord.enabled },
         "discord.show_game_title" => { s.discord.show_game_title = base.discord.show_game_title },
         "discord.show_elapsed_time" => { s.discord.show_elapsed_time = base.discord.show_elapsed_time },
@@ -1325,6 +1350,7 @@ priv fn settings_answer(mut live: Live, ok: bool) {
             if live.drawer.sending.find_index({ s => s.entries.find_index({ e => e.0 == entry.0 }).is_some() }).is_some() { continue }
             for line in mut shown { if line.0 == entry.0 { line.1 = live.drawer.kept.lookup(entry.0) ?? line.1.clone() } }
         }
+        if entries.any({ e => e.0 == "discord.app_id" }) { forget_discord_test(mut live) }
         settings_load(mut live, shown)
         looks_show(mut live)
         drawer_note(mut live, if write.activating.is_empty() { "No se pudo guardar el ajuste. Sigue como estaba." } else { "Clave guardada. No se pudo activar el plugin. Vuelve a intentarlo." }, true)
@@ -1694,6 +1720,13 @@ priv fn sync_jobs(live: Live) -> Vec<playcaddy.renderer.JobRow> {
 // Discord
 // ---------------------------------------------------------------------------
 
+priv fn forget_discord_test(mut live: Live) {
+    live.drawer.discord_test_generation += 1
+    live.drawer.discord_testing = false
+    live.drawer.discord_tested = .None
+    live.pending.retain { w => !(w is .Drawer(.DiscordTest { .. })) }
+}
+
 priv struct DiscordDesk {
     /// Known from before another PC changed something: used until it has been read again.
     stale: Vec<i64> = [],
@@ -1729,7 +1762,7 @@ priv fn discord_card_view(live: Live) -> playcaddy.renderer.DiscordCard {
     let playing = live.state.playing_game_id
     let subject = if playing.is_some() { playing } else { live.desktop.focused_game() }
     let status = if !live.quiet.discord.told.is_empty() { live.quiet.discord.told.clone() } else {
-        match live.drawer.discord_state.state { .Connected => w.say("discord.connected"), .NotRunning => w.say("discord.not_open"), .Connecting => w.say("discord.connecting"), .Error => w.say("discord.lost"), .Disabled | .Suppressed => "" }
+        match live.drawer.discord_state.state { .Connected => w.say("discord.connected"), .NotRunning => w.say("discord.not_open"), .Connecting => w.say("discord.connecting"), .NeedsAppId => "Discord: Application ID", .Error => w.say("discord.lost"), .Disabled | .Suppressed => "" }
     }
     let lines: Vec<str> = []
     if subject is .Some(id) {
@@ -1746,7 +1779,8 @@ priv fn discord_card_view(live: Live) -> playcaddy.renderer.DiscordCard {
 
 priv fn discord_group(live: Live, s: playcaddy.settings.AppSettings, base: playcaddy.settings.AppSettings) -> playcaddy.renderer.SettingGroup {
     let w = live.state.chrome.words
-    let (d, b) = (s.discord, base.discord)
+    let d = s.discord
+    let b = base.discord
     let lines: Vec<playcaddy.renderer.SettingLine> = [playcaddy.renderer.SettingLine { key: "discord.enabled", name: w.say("discord.switch"), note: w.say("discord.note"), changed: d.enabled != b.enabled, control: .Switch(d.enabled) }]
     if d.enabled {
         lines.push(playcaddy.renderer.SettingLine { key: "discord.card", name: w.say("discord.title"), control: .Discord(discord_card_view(live)) })
@@ -1806,16 +1840,15 @@ priv fn discord_tick(mut live: Live) {
         if !(live.quiet.discord.since is .Some((game, _)) && game == id) && wall_now(live) is .Some(at) { live.quiet.discord.since = .Some((id, at)) }
         if config.enabled { discord_ask(mut live, id) }
     } else { live.quiet.discord.since = .None }
-    let now = (config, playing, live.quiet.discord.changes)
-    if live.quiet.discord.sent == .Some(now) { return }
+    if live.quiet.discord.sent is .Some((last, game, edits)) && last == config && game == playing && edits == live.quiet.discord.changes { return }
     // Off, a game or its switch is nothing Discord has to hear about.
     let was_on = live.quiet.discord.sent is .Some((before, _, _)) && before.enabled
-    live.quiet.discord.sent = .Some(now)
+    live.quiet.discord.sent = .Some((config.clone(), playing, live.quiet.discord.changes))
     if !config.enabled && !was_on { return }
     live.quiet.discord.generation += 1
     live.quiet.discord.told = ""
     let presence: Option<playcaddy.model.DiscordPresenceState> = if config.enabled && playing is .Some(id) { .Some(discord_projection(live, id)) } else { .None }
-    drawer_ask(mut live, .DiscordUpdate { generation: live.quiet.discord.generation, config, presence })
+    drawer_ask(mut live, .DiscordUpdate { generation: live.quiet.discord.generation, config: config.clone(), presence })
 }
 
 priv fn discord_answered(mut live: Live, generation: u64, state: playcaddy.model.DiscordPresenceState, error: Option<str>) {

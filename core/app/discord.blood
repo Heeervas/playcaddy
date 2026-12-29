@@ -14,6 +14,9 @@ pub struct DiscordWorkItem {
 pub struct DiscordSlot {
     pub pending: Option<DiscordWorkItem> = .None,
     pub reply: Option<(u64, playcaddy.model.DiscordPresenceState, Option<str>)> = .None,
+    pub probe_request: Option<(u64, str)> = .None,
+    pub probe_reply: Option<(u64, playcaddy.model.DiscordProbeResult)> = .None,
+    pub probe_generation: u64 = 0,
     pub latest_generation: u64 = 0,
     pub closed: bool = false,
 }
@@ -59,6 +62,8 @@ pub fn close_discord_slot(slot: Shared<Mutex<DiscordSlot>>, root: str) {
             presence: .None,
             clear_only: true,
         })
+        s.probe_request = .None
+        s.probe_reply = .None
         s.closed = true
     }
 }
@@ -66,6 +71,40 @@ pub fn close_discord_slot(slot: Shared<Mutex<DiscordSlot>>, root: str) {
 /// Non-blocking poll for the latest Discord worker reply.
 pub fn take_discord_reply(slot: Shared<Mutex<DiscordSlot>>) -> Option<(u64, playcaddy.model.DiscordPresenceState, Option<str>)> {
     slot.with_mutex { s => std.mem.take(mut s.reply) }
+}
+
+/// Independent sequence: neither an opt-out nor a test supersedes the other.
+pub fn enqueue_discord_probe(slot: Shared<Mutex<DiscordSlot>>, generation: u64, app_id: str) {
+    slot.with_mutex { s =>
+        if s.closed || generation <= s.probe_generation { return }
+        s.probe_generation = generation
+        s.probe_request = .None
+        s.probe_reply = .None
+        if playcaddy.model.is_valid_discord_app_id(app_id) {
+            s.probe_request = .Some((generation, app_id.clone()))
+        } else { s.probe_reply = .Some((generation, .InvalidAppId)) }
+    }
+}
+
+pub fn take_discord_probe(slot: Shared<Mutex<DiscordSlot>>) -> Option<(u64, playcaddy.model.DiscordProbeResult)> {
+    slot.with_mutex { s => std.mem.take(mut s.probe_reply) }
+}
+
+priv fn probe_once(slot: Shared<Mutex<DiscordSlot>>) -> bool needs { DiscordIpc } {
+    let request: Option<(u64, str)> = slot.with_mutex { s =>
+        if s.closed || s.pending.is_some() { return Option.None }
+        std.mem.take(mut s.probe_request)
+    }
+    let .Some((generation, id)) = request else { return false }
+    let result: playcaddy.model.DiscordProbeResult = match DiscordIpc.handshake(id, 250) {
+        .Ok => .Connected, .NotRunning => .NotRunning, .NeedsAppId => .NeedsAppId,
+        .InvalidAppId => .InvalidAppId, .Timeout => .Timeout, .Unsupported => .Unsupported,
+        .HandshakeRejected | .Error => .HandshakeRejected,
+    }
+    slot.with_mutex { s =>
+        if !s.closed && generation == s.probe_generation { s.probe_reply = .Some((generation, result)) }
+    }
+    true
 }
 
 /// Dedicated background worker loop (forked in `ui/app/main.blood`).
@@ -115,6 +154,7 @@ pub fn run_discord_worker(slot: Shared<Mutex<DiscordSlot>>) needs { std.sys.Fs, 
             continue
         }
         if closed { break }
+        if probe_once(slot) { continue }
         std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
     }
 }
@@ -185,13 +225,18 @@ priv fn discord_projection(item: DiscordWorkItem) -> playcaddy.model.DiscordPres
     let result: Option<playcaddy.model.DiscordPresenceState> = try {
         let db = playcaddy.db.Database.open_readonly(std.path.join(item.root, "playcaddy.sqlite"))?
         defer playcaddy.db.Database.close(move db)
+        // An optimistic edit may have been refused or superseded on disk.
+        // Never send the game over an application identity the profile did not save.
+        let saved = playcaddy.db.get_setting(mut db, "discord.app_id")? ?? "\"\""
+        if !playcaddy.model.is_valid_discord_app_id(item.config.app_id) ||
+            (std.json.decode<str>(saved) ?? "?") != item.config.app_id { return off }
         let game = playcaddy.db.get_game(mut db, id)?
         let flag = playcaddy.db.get_setting(mut db, "discord.suppress/$id")? ?? "false"
         // Both have to agree: what was asked for, and what is stored by now.
         let c = playcaddy.model.DiscordConfig { enabled: discord_allowed(mut db, "discord.enabled", false)?,
             show_game_title: item.config.show_game_title && discord_allowed(mut db, "discord.show_game_title", true)?,
             show_elapsed_time: item.config.show_elapsed_time && discord_allowed(mut db, "discord.show_elapsed_time", true)?,
-            show_store_badge: item.config.show_store_badge && discord_allowed(mut db, "discord.show_store_badge", false)?, ..item.config }
+            show_store_badge: item.config.show_store_badge && discord_allowed(mut db, "discord.show_store_badge", false)?, ..item.config.clone() }
         let quiet = game.is_hidden || p.discord_suppress || flag != "false"
         let state = discord_card(c, id, playcaddy.model.unescape_html_text(game.name), playcaddy.components.store_banner_label(game.primary_source), quiet, p.started_epoch_s)
         state.generation = item.generation
@@ -212,10 +257,14 @@ priv fn apply_discord_presence_slot(item: DiscordWorkItem, slot: Shared<Mutex<Di
     -> (playcaddy.model.DiscordPresenceState, Option<str>) needs { std.sys.Fs, std.sys.Clock, DiscordIpc } {
     let state = discord_projection(item)
     if state.state == .Connected {
-        let status = DiscordIpc.probe_or_connect("playcaddy", 250)
+        let status = DiscordIpc.probe_or_connect(item.config.app_id, 250)
         if status != .Ok {
             DiscordIpc.disconnect()
-            state.state = if status == .Unsupported { .Error } else { .NotRunning }
+            state.state = match status {
+                .NeedsAppId => .NeedsAppId,
+                .NotRunning | .Timeout => .NotRunning,
+                _ => .Error,
+            }
             return (state, if status == .Unsupported { .Some("Discord IPC no está configurado en este sistema.") } else { .None })
         }
         state = discord_projection(item)

@@ -44,6 +44,31 @@ extern void *blood_win_hwnd_for_host(uint64_t host);
 extern uint32_t blood_win_set_titlebar(void *hwnd, float height, uint32_t flags,
                                        const float *rects, uint32_t count);
 
+uint32_t pc_gui_monitor_hz(uint64_t host)
+{
+    HWND hwnd = host ? blood_win_hwnd_for_host(host) : NULL;
+    if (!hwnd || !IsWindow(hwnd)) return 0;
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+    MONITORINFOEXW info = {0};
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, (MONITORINFO *)&info)) return 0;
+    DEVMODEW mode = {0};
+    mode.dmSize = sizeof(mode);
+    if (!EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) ||
+        !(mode.dmFields & DM_DISPLAYFREQUENCY) || mode.dmDisplayFrequency <= 1) return 0;
+    return mode.dmDisplayFrequency;
+}
+
+int32_t pc_gui_gamebar_nexus(void)
+{
+    DWORD type = 0, value = 0, bytes = sizeof(value);
+    LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar",
+        L"UseNexusForGameBarEnabled", RRF_RT_REG_DWORD, &type, &value, &bytes);
+    if (result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND) return 1;
+    if (result != ERROR_SUCCESS || type != REG_DWORD || bytes != sizeof(value) || value > 1) return -2;
+    return value ? 1 : 0;
+}
+
 void pc_gui_hide(uint64_t host)
 {
     HWND hwnd = blood_win_hwnd_for_host(host);
@@ -193,9 +218,9 @@ int pc_gui_set_borderless(void *host_handle, int enable)
 // ordinal 100 alone, from XInput 1.4, and its state may carry one more word at the end. Looked for once, in System32
 // only; without it everything else works as before.
 typedef DWORD (WINAPI *pad_reader)(DWORD slot, XINPUT_STATE *state);
+static pad_reader with_guide;
 static DWORD read_pad(DWORD slot, XINPUT_STATE *state)
 {
-    static pad_reader with_guide;
     static int looked;
     if (!looked) {
         looked = 1;
@@ -218,7 +243,7 @@ uint64_t pc_gui_pad(void)
     for (DWORD i = 0; i < XUSER_MAX_COUNT; ++i) {
         XINPUT_STATE state;
         if (read_pad(slot, &state) == ERROR_SUCCESS) {
-            return (1ULL << 48) | state.Gamepad.wButtons | ((uint64_t)(uint16_t)state.Gamepad.sThumbLX << 16)
+            return (1ULL << 48) | ((uint64_t)(with_guide != NULL) << 49) | state.Gamepad.wButtons | ((uint64_t)(uint16_t)state.Gamepad.sThumbLX << 16)
                  | ((uint64_t)(uint16_t)state.Gamepad.sThumbLY << 32);
         }
         slot = (slot + 1) % XUSER_MAX_COUNT;
@@ -298,6 +323,7 @@ void pc_gui_memory_bytes(uint64_t *out, size_t count)
     out[1] = sample.private_working_set_bytes;
     out[2] = sample.private_commit_bytes;
     out[3] = sample.heap_allocated_bytes;
+    if (count >= 5) out[4] = sample.heap_committed_bytes;
 }
 
 // Keep the capture tool's selector order and units.

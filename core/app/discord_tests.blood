@@ -49,6 +49,9 @@ test "discord authoritative title alone reaches both preview and IPC; hiding a g
         provide { MockDiscordIpc(log) } {
             let item = DiscordWorkItem { root: app.root.clone(),generation: 2,config: playcaddy.model.DiscordConfig { enabled: true,suppress_hidden_games: false },
                 presence: .Some(playcaddy.model.DiscordPresenceState { game_id: .Some(7),game_title: "not authoritative",details: "/secret" }) }
+            let stale = item.clone()
+            stale.config.app_id = "123456789012345678"
+            assert discord_projection(stale).state == .Disabled
             let (preview,err) = apply_discord_presence(item)
             assert err.is_none() && preview.details == "Allowed"
             assert log.with_mutex { l => l.set_calls.len() == 1 && l.set_calls[0] == discord_payload(preview) }
@@ -77,10 +80,44 @@ test "discord card for the preview and the wire is the same one, made from the s
         }
         let c = playcaddy.model.DiscordConfig { enabled: true,show_store_badge: true }
         for (id,name,store) in [(7i64,"Tom & Jerry","Steam"),(8i64,"D:\\Juegos\\secreto.exe","Mi tienda privada")] {
-            let sent = discord_projection(DiscordWorkItem { root: app.root.clone(),generation: 1,config: c,presence: .Some(playcaddy.model.DiscordPresenceState { game_id: .Some(id) }) })
+            let sent = discord_projection(DiscordWorkItem { root: app.root.clone(),generation: 1,config: c.clone(),presence: .Some(playcaddy.model.DiscordPresenceState { game_id: .Some(id) }) })
             sent.generation = 0
             assert sent == discord_card(c,id,name,store,false,.None)
             assert !discord_payload(sent).contains("secreto") && !discord_payload(sent).contains("privada") && !discord_payload(sent).contains("&amp;")
         }
     }
+}
+
+priv layer HandshakeOnly(slot: view Shared<Mutex<DiscordSlot>>): DiscordIpc {
+    fn handshake(id: str, ms: u32) -> DiscordIpcStatus {
+        if id == "12345678901234567" { enqueue_discord_probe(slot, 3, "123456789012345678") }
+        if ms == 250 { .Ok } else { .Timeout }
+    }
+}
+
+test "discord test mailbox fences stale handshakes and gives clear priority without touching presence" {
+    let slot = Shared.new_mutex(DiscordSlot { latest_generation: 20 })
+    defer Shared.release_mutex(move slot)
+    provide { HandshakeOnly(slot) } {
+        enqueue_discord_probe(slot, 2, "12345678901234567")
+        enqueue_discord_probe(slot, 1, "bad")
+        assert probe_once(slot) && take_discord_probe(slot).is_none()
+        assert probe_once(slot) && take_discord_probe(slot) == .Some((3, .Connected))
+        assert slot.with_mutex { s => s.latest_generation == 20 && s.pending.is_none() && s.reply.is_none() }
+        enqueue_discord_probe(slot, 4, "bad")
+        assert !probe_once(slot) && take_discord_probe(slot) == .Some((4, .InvalidAppId))
+        enqueue_discord_clear(slot, "")
+        enqueue_discord_probe(slot, 5, "")
+        assert !probe_once(slot)
+        assert slot.with_mutex { s => s.pending is .Some(work) && work.clear_only && s.probe_request.is_some() }
+        close_discord_slot(slot, "")
+        enqueue_discord_probe(slot, 6, "")
+        assert slot.with_mutex { s => s.closed && s.probe_request.is_none() && s.probe_reply.is_none() }
+    }
+}
+
+test "discord native outcome codes distinguish missing config from offline and rejected connections" {
+    let expected = [DiscordIpcStatus.Ok, .NotRunning, .Unsupported, .Timeout, .NeedsAppId, .InvalidAppId, .HandshakeRejected]
+    for i in 0..expected.len() { assert discord_ipc_status_from_code(i.to_i32()) == expected[i] }
+    assert discord_ipc_status_from_code(-1) == .Error
 }

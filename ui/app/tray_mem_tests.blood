@@ -157,3 +157,78 @@ test "tray: closed renderer still handles game transitions and deep link handoff
         assert fullscreen(live) && live.state.nav.selected_id == .Some(2) && life.action == .Open
     }
 }
+
+test "tray diagnostics: last hide survives the next window; zero is unavailable" {
+    let live = shell_fixture()?
+    record_tray_sample(mut live.drawer.performance, 7123, 250)
+    live.art = ArtState {}
+    assert live.drawer.performance.last_tray_ws_kb == 7123 && live.drawer.performance.last_tray_at == 250
+    record_tray_sample(mut live.drawer.performance, 0, 360)
+    assert live.drawer.performance.last_tray_ws_kb == 0 && live.drawer.performance.last_tray_at == 0
+}
+
+test "diagnostics: 120 rolling presentations and five seconds of independent frame work exclude idle turns" {
+    let samples = frame_samples()
+    let perf = Performance { test_requested: true }
+    for i in 0u64..720 {
+        observe_frame(mut samples, mut perf, i * 6_944_444, .Some(if i < 10 { 6901 } else { 6900 }))
+    }
+    observe_frame(mut samples, mut perf, 5_000_000_000, .None)
+    let live = samples.rolling.frame_stats()
+    assert live.count == 120 && live.p99_us == 6900 && live.over_budget_6900us == 0
+    assert !perf.test_requested && perf.test_stats is .Some(all) && all.count == 720 && all.p99_us == 6901 && all.over_budget_6900us == 10
+    perf.test_requested = true
+    observe_frame(mut samples, mut perf, 6_000_000_000, .Some(1))
+    perf.test_requested = false
+    observe_frame(mut samples, mut perf, 12_000_000_000, .None)
+    assert perf.test_stats.is_none() && samples.until == 0
+}
+
+test "diagnostics: Guide requires ordinal support and a focused rising edge" {
+    let perf = Performance {}
+    let pad = 1u64 << 49
+    for bits in [GUIDE, pad | GUIDE, pad, pad | GUIDE, pad | GUIDE, 0, pad | GUIDE] { observe_guide(mut perf, bits) }
+    assert perf.guide_presses == 1 && perf.guide_available
+}
+
+test "drawer discord: only FieldSave commits the ID, edits fence answers, offscreen never sends portal or test" {
+    let live = shell_fixture()?
+    live.pending.clear()
+    settings_message(mut live, .FieldText("playcaddy", "discord.app_id", "bad"))
+    settings_message(mut live, .FieldSave("playcaddy", "discord.app_id"))
+    assert live.settings.saved().discord.app_id.is_empty() && live.pending.is_empty()
+    settings_message(mut live, .FieldText("playcaddy", "discord.app_id", "123456789012345678"))
+    assert live.settings.saved().discord.app_id.is_empty()
+    settings_message(mut live, .FieldSave("playcaddy", "discord.app_id"))
+    assert live.settings.saved().discord.app_id == "123456789012345678"
+    settings_message(mut live, .Put("discord.test", 1.0))
+    let gen = live.drawer.discord_test_generation
+    assert live.drawer.discord_testing && live.pending.any({ cmd => cmd is .Drawer(.DiscordTest { app_id: "123456789012345678", .. }) })
+    settings_message(mut live, .PutBack("discord.app_id"))
+    drawer_update(mut live, .DiscordTested { generation: gen, result: .Connected })
+    assert live.settings.saved().discord.app_id.is_empty() && live.drawer.discord_tested.is_none()
+    live.pending.clear()
+    live.offscreen = true
+    for key in ["discord.portal", "discord.test", "diagnostics.trim", "diagnostics.refresh"] { settings_message(mut live, .Put(key.clone(), 1.0)) }
+    assert live.pending.is_empty() && !live.drawer.performance.trim_requested
+}
+
+test "drawer diagnostics: coalesce refresh and never sample a stale answer or confuse a test with presence" {
+    let live = shell_fixture()?
+    live.pending.clear()
+    settings_message(mut live, .Put("discord.portal", 1.0))
+    assert live.pending.len() == 1 && live.pending[0] is .Drawer(.OpenDiscordPortal)
+    live.pending.clear()
+    settings_message(mut live, .Put("discord.test", 1.0))
+    drawer_update(mut live, .DiscordTested { generation: live.drawer.discord_test_generation, result: .Connected })
+    assert !live.drawer.discord_testing && live.drawer.discord_state.state == .Disabled
+    live.pending.clear()
+    settings_message(mut live, .Put("diagnostics.refresh", 1.0))
+    let old = live.drawer.diagnostics_generation
+    settings_message(mut live, .Put("diagnostics.refresh", 1.0))
+    assert live.pending.len() == 1 && live.pending[0] is .Drawer(.DiagnosticsProbe { last: .Some(.Connected), .. })
+    drawer_update(mut live, .Diagnostics { generation: old, snapshot: playcaddy.model.DiagnosticsSnapshot {} })
+    assert live.drawer.diagnostics_pending && !live.drawer.diagnostics_sample
+    drawer_update(mut live, .Diagnostics { generation: old + 1, snapshot: playcaddy.model.DiagnosticsSnapshot {} })
+    assert !live.drawer.diagnostics_pending && live.drawer.diagnostics_sample
+}

@@ -1,0 +1,86 @@
+/// Service-side only. No plugin activation, program search, Sync pass or directory listings.
+namespace playcaddy.app
+
+priv fn known(value: bool) -> playcaddy.model.ToolStatus { if value { .Yes } else { .No } }
+
+/// One named file, no UNC/device paths, traversal or symlinked parents.
+priv fn binary_status(path: str) -> playcaddy.model.ToolStatus needs { std.sys.Fs } {
+    if !on_a_drive(path) { return .Unknown }
+    let .Ok(dir) = (try std.path.parent(path.replace("\\", "/"))) else { return .Unknown }
+    match game_directory(dir) {
+        .Missing => return .No,
+        .Present => {},
+        _ => return .Unknown,
+    }
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .No,
+        std.sys.IoError { .. } => return .Error,
+    }
+    known(info.kind == .File)
+}
+
+/// Read the plugin's own receipts, not the unrelated library snapshot schedule.
+/// Return only a fixed status and timestamp, never a game, session or error payload.
+priv fn last_save_backup(root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { AppError, bsqlite.Error } {
+    let db = raw_connection(root, true)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT key, substr(value_json,1,4096), substr(updated_at,1,32) FROM plugin_kv WHERE plugin_id='ludusavi' AND (key GLOB 'backup:[0-9]*' OR key GLOB 'backup_status:[0-9]*') ORDER BY updated_at DESC, key DESC LIMIT 1")?
+    let .Some(row) = rows.get(0) else { return "" }
+    let key = row.vals[0].as_str() ?? ""
+    let at = row.vals[2].as_str() ?? ""
+    if key.starts_with("backup:") { return "ok $at" }
+    let receipt = std.json.decode<BackupStatusReceipt>(row.vals[1].as_str() ?? "") ?? BackupStatusReceipt {}
+    if receipt.status is "ok" | "pending" | "failed" { "${receipt.status} $at" } else { "" }
+}
+
+@derive(std.Json)
+priv struct BackupStatusReceipt { status: str = "" }
+
+priv fn tool_settings(root: str) -> (str, str, playcaddy.model.SyncStatus)
+    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    let db = playcaddy.db.Database.open_readonly(std.path.join(root, "playcaddy.sqlite"))?
+    defer playcaddy.db.Database.close(move db)
+    let id = playcaddy.db.get_setting(mut db, "discord.app_id")? ?? "\"\""
+    let path = playcaddy.db.get_plugin_kv(mut db, value_owner("ludusavi"), "cli_path")?
+    let cli = if path is .Some(row) { std.json.decode<str>(row.value_json) ?? "" } else { "" }
+    let sync = playcaddy.db.folder_status(mut db)?
+    sync.device_id = ""
+    (std.json.decode<str>(id) ?? "?", cli, sync)
+}
+
+pub fn diagnostics_probe(app: AppRuntime, last: Option<playcaddy.model.DiscordProbeResult>) -> playcaddy.model.DiagnosticsSnapshot
+    needs { std.sys.Fs, std.sys.Clock, LinkHost } {
+    let result = playcaddy.model.DiagnosticsSnapshot { discord: last }
+    let discord = playcaddy.model.ToolHealthRow { tool: "Discord" }
+    let saves = playcaddy.model.ToolHealthRow { tool: "Ludusavi", last_known: last_save_backup(app.root) ?? "" }
+    let sync = playcaddy.model.ToolHealthRow { tool: "Sync" }
+    let home = std.path.parent(LinkHost.own_exe().replace("\\", "/")) ?? ""
+    let workers = if home.is_empty() { "" } else { std.path.join(home, "workers") }
+    if (try tool_settings(app.root)) is .Ok((id, cli, status)) {
+        discord.configured = if playcaddy.model.is_valid_discord_app_id(id) { known(!id.is_empty()) } else { .Error }
+        saves.configured = known(!cli.is_empty())
+        if !cli.is_empty() {
+            let name = cli.replace("\\", "/").ascii_lower_str()
+            saves.installed = if name.ends_with("/ludusavi.exe") || (!std.os.windows() && name.ends_with("/ludusavi")) { binary_status(cli) } else { .Error }
+        } else if !workers.is_empty() { saves.installed = binary_status(std.path.join(workers, "ludusavi.exe")) }
+        sync.configured = known(status.health != .Disabled)
+        sync.last_known = status.last_sync_at.clone()
+        result.sync = .Some(status.clone())
+    }
+    if last is .Some(probe) {
+        discord.last_known = "$probe"
+        discord.reachable = match probe {
+            .Connected => .Yes, .NotRunning => .No, .Timeout | .HandshakeRejected => .Error, _ => .Unknown,
+        }
+        if probe == .Connected { discord.installed = .Yes }
+    }
+    result.tools.push(move discord)
+    result.tools.push(move saves)
+    for worker in [StoreWorker.Legendary, .Gogdl, .Nile] {
+        let tool = worker_file(worker)
+        let installed = if workers.is_empty() { playcaddy.model.ToolStatus.Unknown } else { binary_status(std.path.join(workers, tool)) }
+        result.tools.push(playcaddy.model.ToolHealthRow { tool, installed })
+    }
+    result.tools.push(move sync)
+    result
+}

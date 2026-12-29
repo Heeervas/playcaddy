@@ -138,6 +138,62 @@ priv fn window_input(mut live: Live, event: ui.engine.HostEvent, now: u64) -> bo
     false
 }
 
+priv struct Performance {
+    rolling: playcaddy.diagnostics.FrameStats = playcaddy.diagnostics.FrameStats {},
+    test_stats: Option<playcaddy.diagnostics.FrameStats> = .None,
+    test_requested: bool = false,
+    trim_requested: bool = false,
+    trim_before: Option<playcaddy.model.MemorySnapshot> = .None,
+    trimmed: Option<(playcaddy.model.MemorySnapshot, playcaddy.model.MemorySnapshot)> = .None,
+    diagnostics_open: bool = false,
+    guide_available: bool = false,
+    guide_down: Option<bool> = .None,
+    guide_presses: u64 = 0,
+    last_tray_ws_kb: u64 = 0,
+    last_tray_at: u64 = 0,
+}
+
+/// Only the live ring rolls. A timed run owns its complete five seconds,
+/// including slow frames; cancel by clearing test_requested.
+priv struct FrameSamples {
+    rolling: playcaddy.diagnostics.Recorder,
+    timed: playcaddy.diagnostics.Recorder,
+    until: u64 = 0,
+}
+
+priv fn frame_samples() -> FrameSamples {
+    FrameSamples { rolling: playcaddy.diagnostics.Recorder.new(playcaddy.renderer.LIVE_FRAME_WINDOW, 0), timed: playcaddy.diagnostics.Recorder.new(0, 0) }
+}
+
+priv fn observe_frame(mut samples: FrameSamples, mut perf: Performance, now: u64, duration: Option<u64>) {
+    if !perf.test_requested && samples.until != 0 {
+        samples.until = 0
+        samples.timed = playcaddy.diagnostics.Recorder.new(0, 0)
+    } else if perf.test_requested && samples.until == 0 {
+        samples.timed = playcaddy.diagnostics.Recorder.new(8192, 0)
+        samples.until = now + 5_000_000_000
+        perf.test_stats = .None
+    }
+    if duration is .Some(us) {
+        samples.rolling.frame(us)
+        if perf.test_requested { samples.timed.frame(us) }
+    }
+    if perf.test_requested && now >= samples.until {
+        perf.test_stats = .Some(samples.timed.frame_stats())
+        perf.test_requested = false
+        samples.until = 0
+        samples.timed = playcaddy.diagnostics.Recorder.new(0, 0)
+    }
+}
+
+priv fn observe_guide(mut perf: Performance, bits: u64) {
+    perf.guide_available = bits & (1u64 << 49) != 0
+    if !perf.guide_available { perf.guide_down = .None; return }
+    let down = bits & GUIDE != 0
+    if down && perf.guide_down == .Some(false) { perf.guide_presses += 1 }
+    perf.guide_down = .Some(down)
+}
+
 priv struct WindowLoop {
     life: Lifecycle = Lifecycle {},
     scene: ui.Scene<playcaddy.renderer.RendererMsg>,
@@ -233,6 +289,7 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
     art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>, bridge: Shared<Mutex<Bridge>>) needs { ui.WindowHost, Feedback, playcaddy.app.GameHost } {
     let now = std.perf.now_ns()
     let ms = now / 1_000_000
+    live.art.retired = 0
     answer_process(bridge)
     // A real window receives frame ticks from its host; an offscreen one has to be told the time.
     if live.offscreen { window.scene.input_with(mut live, .Tick(now), draw_live, live_message) }
@@ -254,6 +311,11 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
     }
     if std.os.target() is .Windows && live.focused && !live.offscreen && live.pending.len() < 64 {
         let bits = Feedback.pad()
+        if live.drawer.performance.diagnostics_open {
+            let presses = live.drawer.performance.guide_presses
+            observe_guide(mut live.drawer.performance, bits)
+            if presses != live.drawer.performance.guide_presses { live.state.frame.mark_dirty() }
+        }
         let connected = bits >> 48 != 0
         let was_connected = live.pad.glyphs != .Generic
         if connected != was_connected {
@@ -261,7 +323,7 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
             live.state.frame.mark_dirty()
         }
         gamepad_input(mut live, bits & 0xFFFF_FFFF_FFFF, ms)
-    }
+    } else if live.drawer.performance.diagnostics_open { observe_guide(mut live.drawer.performance, 0) }
     if std.os.target() is .Windows && guide_returns(mut live, if guide_watched(live) { Feedback.pad() } else { 0 }) { window.life.action = .Open }
     hub_follow(mut live, window.scene)
     if live.dossier_to.is_some() || live.scroll_details != 0.0 { follow_dossier(mut live, mut window.scene) }
@@ -300,6 +362,7 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
         if live.fetching { live.requested = .Some(id) }
     }
     looks_follow(mut live, work, now)
+    if live.drawer.performance.trim_requested && !live.offscreen { prepare_trim(mut live) }
     submit_art(mut live, art_work, now)
     let started = std.perf.now_ns()
     for _ in 0..COVER_FLIGHTS {
@@ -312,7 +375,7 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
     // Refill before sleeping for the next presentation, not a whole turn later.
     if live.art.demand.is_none() { submit_art(mut live, art_work, now) }
     hub_settle(mut live, window.scene)
-    rest(mut live, mut sh, now)
+    if !live.drawer.performance.trim_requested { rest(mut live, mut sh, now) }
     let dt = std.f32.min(0.1, (now - window.previous).to_f32() / 1_000_000_000.0)
     window.previous = now
     desktop_preview(mut live, now)
@@ -649,6 +712,8 @@ priv fn present_live(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rend
 priv fn Feedback.hide(host: u64) needs { Tray } { Tray.restore(host, -1) }
 
 priv extern service Feedback {
+    fn monitor_hz(host: u64) -> u32 = "pc_gui_monitor_hz";
+    fn gamebar_nexus() -> i32 = "pc_gui_gamebar_nexus";
     fn route_f11(host: u64) -> u32 = "pc_gui_route_f11";
     fn borderless(host: u64, enable: i32) -> i32 = "pc_gui_set_borderless";
     fn power(action: u32, confirmed: u32) -> i32 = "pc_gui_power";
@@ -720,18 +785,50 @@ priv fn visible_window(mut live: Live, mut sh: ui.Window, mut life: Lifecycle, t
     window.life = life
     let preview = Preview {}
     let frames = FrameTrace { baseline: live.state.frame.frames_presented, restored }
+    let samples = frame_samples()
+    let next_display: u64 = 0
+    live.drawer.performance.rolling = playcaddy.diagnostics.FrameStats {}
+    live.drawer.diagnostics.monitor_hz = 0
+    if live.drawer.performance.diagnostics_open { live.drawer.diagnostics_sample = true }
     while !live.quit {
         let wait: u64 = if live.state.frame.should_present() { 0 }
             else if art_busy(live.art) || live.state.frame.wants_timer_wake() || live.full.microtrailer.phase is .Armed { .. } { 7 }
             else if live.focused { 16 } else { 40 }
         let before = (live.state.nav.selected_id, live.state.list_offset, live.pointer)
+        let presented = live.state.frame.frames_presented
         turn_with_preview(mut live, mut sh, mut window, wait, mut preview, work, updates, art_work, art_done, bridge, videos, screen)
+        let duration: Option<u64> = if live.state.frame.frames_presented == presented { .None } else { .Some(live.state.frame.last_frame_us) }
+        observe_frame(mut samples, mut live.drawer.performance, window.previous, duration)
+        if live.drawer.diagnostics_sample && !live.offscreen {
+            sample_diagnostics(mut live, sh.core.host_handle(), samples)
+            next_display = window.previous + 1_000_000_000
+        } else if live.drawer.performance.diagnostics_open && !live.offscreen && window.previous >= next_display {
+            // A move between monitors need not resize the client area. Never
+            // poll heap/registry data here or invalidate an unchanged view.
+            next_display = window.previous + 1_000_000_000
+            let hz = Feedback.monitor_hz(sh.core.host_handle())
+            if hz != live.drawer.diagnostics.monitor_hz {
+                live.drawer.diagnostics.monitor_hz = hz
+                live.state.frame.mark_dirty()
+            }
+        }
+        if live.drawer.performance.trim_requested && !live.offscreen && !live.quit && window.life.action != .Hide {
+            if trim_memory_now(mut live, mut sh, window.previous) is .Some(pair) {
+                live.drawer.performance.trimmed = .Some(pair)
+                live.drawer.diagnostics.memory = pair.1
+                live.state.frame.mark_dirty()
+            }
+        }
         if trace { trace_frame(mut frames, live, before != (live.state.nav.selected_id, live.state.list_offset, live.pointer)) }
         if std.os.target() is .Windows && !live.quit {
             tray_commands(mut live, mut window.life)
             if window_action(mut live, sh, mut window.life) { break }
         }
     }
+    live.drawer.performance.guide_down = .None
+    live.drawer.performance.trim_requested = false
+    live.drawer.performance.trim_before = .None
+    live.drawer.performance.test_requested = false
     leave_preview(screen)
     captures_drop(mut live)
     if window.player_borderless { set_window_mode(mut live, mut sh, false) }
@@ -741,4 +838,47 @@ priv fn visible_window(mut live: Live, mut sh: ui.Window, mut life: Lifecycle, t
     silence()
     brand_icon_clear(sh.core.host_handle())
     if std.os.target() is .Windows { let _ = Feedback.pointer(1) }
+}
+
+/// One native process sample per request, not four separate heap walks.
+priv fn memory_snapshot(live: Live) -> playcaddy.model.MemorySnapshot needs { MemoryProbe } {
+    let bytes = [0u64, 0, 0, 0, 0]
+    MemoryProbe.sample(mut bytes[..])
+    playcaddy.model.MemorySnapshot { private_ws_kb: bytes[1] / 1024, commit_kb: bytes[2] / 1024,
+        heap_used_kb: bytes[3] / 1024, heap_kept_kb: bytes[4] / 1024, ..art_memory(live) }
+}
+
+priv fn sample_diagnostics(mut live: Live, host: u64, samples: FrameSamples) needs { Feedback, MemoryProbe } {
+    live.drawer.diagnostics_sample = false
+    live.drawer.performance.rolling = samples.rolling.frame_stats()
+    live.drawer.diagnostics.monitor_hz = Feedback.monitor_hz(host)
+    live.drawer.diagnostics.gamebar = match Feedback.gamebar_nexus() {
+        1 => .DefaultOrEnabled, 0 => .Disabled, -1 => .Unsupported, _ => .Error,
+    }
+    live.drawer.diagnostics.last_tray_ws_kb = live.drawer.performance.last_tray_ws_kb
+    live.drawer.diagnostics.last_tray_at = live.drawer.performance.last_tray_at
+    live.drawer.diagnostics.memory = memory_snapshot(live)
+    live.state.frame.mark_dirty()
+}
+
+/// One explicit request, possibly many window turns. Uploads and trim share
+/// the same retirement allowance. Recheck pins after every input/arrival.
+priv fn trim_memory_now(mut live: Live, mut sh: ui.Window, now: u64)
+    -> Option<(playcaddy.model.MemorySnapshot, playcaddy.model.MemorySnapshot)> needs { ui.WindowHost, Tray, MemoryProbe } {
+    if live.offscreen || !live.drawer.performance.trim_requested || live.art.turn > now { return .None }
+    if live.drawer.performance.trim_before.is_none() {
+        live.drawer.performance.trim_before = .Some(memory_snapshot(live))
+        live.drawer.performance.trimmed = .None
+    }
+    for _ in live.art.retired..REST_STEP {
+        let .Some(id) = oldest_cover(live.art, live.art.turn) else { break }
+        drop_cover(mut live.state, mut live.art, id, mut sh)
+    }
+    if oldest_cover(live.art, live.art.turn).is_some() || art_busy(live.art) { return .None }
+    let .Some(before) = std.mem.take(mut live.drawer.performance.trim_before) else { return .None }
+    live.drawer.performance.trim_requested = false
+    live.art.rested = true
+    live.art.last_grid_keys.clear()
+    let _ = Tray.trim_memory(1)
+    .Some((before, memory_snapshot(live)))
 }
