@@ -6,8 +6,9 @@ local gog = {
     always = true, -- the page of a game opens whether it is on this PC or not
 }
 
-local ENDPOINT = 'https://embed.gog.com/account/getFilteredProducts?mediaType=1&page='
-local KEEP = { products = true, id = true, title = true, totalPages = true, totalProducts = true }
+local RELEASES = 'https://galaxy-library.gog.com/users/me/releases'
+local PRODUCTS = 'https://api.gog.com/products/'
+local KEEP = { items = true, platform_id = true, external_id = true, title = true, next_page_token = true }
 
 function gog.id(value)
     if type(value) == 'number' and value > 0 and value <= 9007199254740991 and value % 1 == 0 then return ('%.0f'):format(value) end
@@ -26,46 +27,79 @@ function gog.read(file, found)
     return true
 end
 
-local function count(value) return type(value) == 'number' and value > 0 and value % 1 == 0 and value end
-
--- Reading an answer and proposing its games costs steps, and one call has them for some 600 games: about this many bytes.
-local READABLE = 550000
-
--- The list of his games, `whole` only when every page came and has as many different games as GOG announced. A page
--- without a new game, or another total than before, ends it: pages that move while they are read leave games out.
-local function web_games(handle)
-    local found, room = { items = {}, total = 0 }, READABLE
-    local number, pages, seen, unreadable = 0, nil, {}, 0
-    while number < (pages or 1) do
-        local page, size = library.fetch(ENDPOINT .. caddy.encode(number + 1), handle, KEEP, room)
-        if not is_object(page) or not is_list(page.products) then return found end
-        number, room = number + 1, math.max(room - size, 1)
-        local last, total = count(page.totalPages) or 1, count(page.totalProducts) or 0
-        local moved, before = pages and (last ~= pages or total ~= found.total), #found.items
-        pages, found.total = pages or last, math.max(total, found.total)
-        for _, item in ipairs(page.products) do
-            local id = is_object(item) and gog.id(item.id)
-            if not id then
-                unreadable = unreadable + 1
-            elseif not seen[id] then
-                seen[id] = true
-                found.items[#found.items + 1] = { id = id, name = library.text(item.title) }
-            end
-        end
-        if moved or pages > 1 and #found.items == before then return found end
+-- Count both release pages and product lookups against one Lua call's limits.
+local function fetch(job, url, keep)
+    if job.calls <= 0 or job.room <= 0 then return nil end
+    job.calls = job.calls - 1
+    -- Unlike library.fetch, keep the status: a delisted product must not block later titles.
+    local reply = caddy.call('http.request', { url = url, auth_handle = job.handle,
+        timeout_ms = 10000, max_response_bytes = job.room })
+    if not reply or type(reply.body) ~= 'string' then
+        job.room = 0
+        return nil
     end
-    found.whole = #found.items + unreadable >= found.total
-    return found
+    job.room = job.room - #reply.body
+    if reply.status_code == 404 then return nil end
+    if reply.status_code ~= 200 then
+        job.calls = 0
+        return nil
+    end
+    local page = caddy.decode(reply.body, keep)
+    if is_object(page) then return page end
 end
 
--- What came, and the sentence about what did not.
+-- A page can contain only games from linked accounts. Only the cursor decides whether to continue.
+local function releases(job, found, ids)
+    local url, seen = RELEASES, {}
+    while true do
+        local page = fetch(job, url, KEEP)
+        if not page or not is_list(page.items) then return false end
+        for _, item in ipairs(page.items) do
+            local id = is_object(item) and item.platform_id == 'gog' and gog.id(item.external_id)
+            if id then
+                if not found[id] then
+                    ids[#ids + 1] = id
+                    found[id] = {}
+                end
+                found[id].name = found[id].name or library.text(item.title)
+            end
+        end
+        local token = page.next_page_token
+        if token == nil or token == '' then return true end
+        if not library.text(token) or seen[token] then return false end
+        seen[token] = true
+        url = RELEASES .. '?page_token=' .. caddy.url_encode(token)
+    end
+end
+
+-- Cache only public product titles, not ownership or cursors. The next sync can spend its budget on new IDs.
+local function product_title(job, id)
+    local key = 'title.en-US.' .. id
+    local cached = library.text(caddy.load(key))
+    if cached then return cached end
+    local product = fetch(job, PRODUCTS .. id .. '?locale=en-US', { title = true, id = true })
+    if not product or (product.id ~= nil and gog.id(product.id) ~= id) then return nil end
+    local title = library.text(product.title)
+    if title then caddy.write('kv.set', { key = key, value = title }) end
+    return title
+end
+
 function gog.games(handle)
-    local online, found = web_games(handle), {}
-    if not online.whole and #online.items == 0 then return nil end
-    for _, item in ipairs(online.items) do found[item.id] = { name = item.name } end
-    if online.whole then return found end
-    local total = online.total > #online.items and caddy.encode(online.total) .. ' ' or ''
-    return found, 'Se trajeron ' .. #online.items .. ' de tus ' .. total .. 'juegos de GOG, el resto sigue como estaba'
+    local job = { handle = handle, room = 550000, calls = 100 }
+    local found, ids = {}, {}
+    local complete = releases(job, found, ids)
+    if not complete and #ids == 0 then return nil end
+    for _, id in ipairs(ids) do
+        local game = found[id]
+        game.name = game.name or product_title(job, id)
+        if not game.name then
+            -- No metadata to add, and a new game cannot be created without a name.
+            found[id] = nil
+            complete = false
+        end
+    end
+    if not complete then return found, 'Puede faltar algún juego: no se pudo completar la sincronización de GOG' end
+    return found
 end
 
 library_sync, action_invoke, ui_resolve = library.plugin(gog)

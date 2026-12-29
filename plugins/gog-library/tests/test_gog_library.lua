@@ -2,51 +2,85 @@ test_store({
     plugin = 'gog-library', store = 'gog', name = 'GOG', launcher = 'GOG Galaxy', play = 'Abrir en GOG Galaxy', always = true,
     id = '42', other = '43', address = 'goggalaxy://openGameView/42',
     file = { path = 'C:/Demo/goggame-42.info', content = [[{"gameId":"42","rootGameId":"42","name":"Demo"}]] },
-    web = [[{"products":[null,{"id":42,"title":"Online"},{"id":43,"title":"Online"},{"id":0,"title":"X"}]}]],
+    web = [[{"items":[{"platform_id":"gog","external_id":"42","title":"Online"},
+                     {"platform_id":"gog","external_id":43,"title":"Online"}]}]],
 })
 
-local function page(total, ids, pages)
-    local products = json_array()
-    for id in ids:gmatch('%d+') do
-        products[#products + 1] = { id = tonumber(id), title = 'G' }
-    end
-    return json_encode({ totalPages = pages or 3, totalProducts = total, products = products })
-end
+local RELEASES = 'https://galaxy-library.gog.com/users/me/releases'
+local PARTIAL = 'Puede faltar algún juego: no se pudo completar la sincronización de GOG'
 
--- A store that answers these pages, `false` for one it refuses.
-local function pages(bodies)
-    return function(url)
-        local body = bodies[tonumber(url:match('&page=(%d+)$'))]
-        return body or 'refused', body and 200 or 503
-    end
-end
-
-test('every page is read', function()
-    store_with({}, pages({ page(3, '1'), page(3, '2'), page(3, '3') }))
+test('follow encoded cursors through linked accounts and enrich each missing GOG title once', function()
+    local urls = {}
+    local replies = {
+        [RELEASES] = [[{"items":[null,{"platform_id":"steam","external_id":"1"},
+            {"platform_id":"epic","external_id":"2"},{"platform_id":"psn","external_id":"3"}],
+            "next_page_token":"a+/=&"}]],
+        [RELEASES .. '?page_token=a%2B%2F%3D%26'] = [[{"items":[{"id":"7","platform_id":"gog","external_id":"42"},
+            {"platform_id":"gog","external_id":"0"},{"platform_id":"gog","external_id":"bad/1"},
+            {"external_id":"5"}],"next_page_token":"last"}]],
+        [RELEASES .. '?page_token=last'] = [[{"items":[{"platform_id":"gog","external_id":42},
+            {"platform_id":"gog","external_id":"43","title":"Given"}],"next_page_token":null}]],
+        ['https://api.gog.com/products/42?locale=en-US'] = '{"title":"From product"}',
+    }
+    store_with({}, function(url)
+        urls[#urls + 1] = url
+        return replies[url] or 'unexpected'
+    end)
     same(sync().ok, true)
     local found, count = proposed()
-    same({ count, found['3'].name }, { 3, 'G' })
+    same({ count, found['42'].name, found['43'].name }, { 2, 'From product', 'Given' })
+    same({ #urls, urls[1], urls[4] }, { 4, RELEASES, 'https://api.gog.com/products/42?locale=en-US' })
+    sent = {}
+    same(sync().ok, true)
+    same({ #urls, proposed()['42'].name }, { 7, 'From product' })
 end)
 
-test('a list that stops before its end is said as far as it got, and nothing goes missing', function()
-    for _, last in ipairs({ false, page(3, ''), (' '):rep(890000), (' '):rep(900001) }) do
-        store_with({}, pages({ page(3, '1'), page(3, '2'), last }))
-        fails(sync(), 'Se trajeron 2 de tus 3 juegos de GOG, el resto sigue como estaba')
+test('a repeated cursor, refusal or oversized page keeps earlier games without recording success', function()
+    local first = [[{"items":[{"platform_id":"gog","external_id":"1","title":"One"}],"next_page_token":"again"}]]
+    for _, last in ipairs({ first, false, '{"items":[]}' .. (' '):rep(549950), '{"items":{}}' }) do
+        local requests = 0
+        store_with({}, function(url)
+            requests = requests + 1
+            if url == RELEASES then return first end
+            return last or 'refused', last and 200 or 503
+        end)
+        fails(sync(), PARTIAL)
         local found, count = proposed()
-        same({ count, found['1'].is_installed == nil, kv.last == nil }, { 2, true, true })
-    end
-end)
-
-test('a page sent twice, half repeated or with another total is not the whole list', function()
-    for bodies, count in pairs({
-        [{ page(3, '1'), page(3, '1'), page(3, '3') }] = '1 de tus 3 juegos',
-        [{ page(6, '1,2'), page(6, '2,3'), page(6, '4,5') }] = '5 de tus 6 juegos',
-        [{ page(3, '1'), page(4, '2'), page(4, '3') }] = '2 de tus 4 juegos',
-        [{ page(3, '1'), page(2, '2,3,4'), page(2, '5') }] = '4 de tus juegos' }) do
-        store_with({}, pages(bodies))
-        fails(sync(), 'Se trajeron ' .. count .. ' de GOG, el resto sigue como estaba')
+        same({ requests, count, found['1'].name }, { 2, 1, 'One' })
+        same(found['1'].is_installed, nil)
         same(kv.last, nil)
     end
+end)
+
+test('a delisted product does not block later titles or turn a partial sync into success', function()
+    store_with({}, function(url)
+        if url == RELEASES then
+            return [[{"items":[{"platform_id":"gog","external_id":"1"},{"platform_id":"gog","external_id":"2"}]}]]
+        end
+        if url == 'https://api.gog.com/products/1?locale=en-US' then return 'missing', 404 end
+        return '{"id":2,"title":"Two"}'
+    end)
+    fails(sync(), PARTIAL)
+    same(proposed()['2'].name, 'Two')
+    same(kv.last, nil)
+end)
+
+test('pages and product titles share a request budget; the next sync can finish', function()
+    local items, requests = json_array(), 0
+    for id = 1, 100 do items[id] = { platform_id = 'gog', external_id = id } end
+    store_with({}, function(url)
+        requests = requests + 1
+        if url == RELEASES then return json_encode({ items = items }) end
+        return '{"title":"Game"}'
+    end)
+    fails(sync(), PARTIAL)
+    same(requests, 100)
+    same(kv.last, nil)
+    same(select(2, proposed()), 99)
+    sent = {}
+    same(sync().ok, true)
+    same(requests, 102)
+    same(select(2, proposed()), 100)
 end)
 
 test('an extra is not a game, and a file must be about the game of its name', function()

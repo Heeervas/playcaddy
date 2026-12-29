@@ -1,5 +1,6 @@
 """Normalize source identities. Only local records may supply launch actions."""
 
+from datetime import datetime, timezone
 import re
 from xml.etree import ElementTree as ET
 
@@ -109,6 +110,19 @@ def manifest_games(data, family, display_name='', config=None, registered=False)
     return games
 
 
+def last_played(details):
+    value = details.get('lastTimePlayed') if isinstance(details, dict) else None
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    try:
+        played = datetime.fromisoformat(value)
+        if played.tzinfo is None:
+            return None
+        return played.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        return None
+
+
 def history(body):
     if not isinstance(body, dict) or not isinstance(body.get('titles'), list):
         raise ValueError('Invalid history')
@@ -116,13 +130,17 @@ def history(body):
     for row in body['titles']:
         if not isinstance(row, dict) or row.get('type', 'Game') != 'Game':
             continue
+        devices = row.get('devices')
+        if 'devices' in row and (not isinstance(devices, list) or 'PC' not in devices):
+            continue
         tid = title_id(row.get('titleId'))
         name = label(row.get('name'))
-        if not tid or not name:
+        if not tid or not name or not valid(FAMILY, row.get('pfn')):
             continue
-        game = {'store': 'xbox-library', 'store_id': f'title:{tid}', 'title_id': tid, 'name': name}
-        if valid(FAMILY, row.get('pfn')):
-            game['family'] = row['pfn']
+        game = {'store': 'xbox-library', 'store_id': f'title:{tid}', 'title_id': tid,
+                'name': name, 'family': row['pfn']}
+        if played := last_played(row.get('titleHistory')):
+            game['last_activity'] = played
         if valid(PRODUCT, row.get('productId')):
             game['product_id'] = row['productId'].upper()
         games.append(game)
@@ -145,6 +163,9 @@ def one_per_family(rows):
         name = row['name']
         if name != family.split('_')[0]:
             game.setdefault('name', name)
+        # History dates are normalized to UTC, even when two titles share a family.
+        if row.get('last_activity', '') > game.get('last_activity', ''):
+            game['last_activity'] = row['last_activity']
         if row.get('installed'):
             game['is_installed'] = True
         if row.get('directory'):

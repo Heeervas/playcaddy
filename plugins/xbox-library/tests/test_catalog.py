@@ -22,6 +22,7 @@ XML = b'''<Package xmlns="urn:test" xmlns:uap="urn:visual">
 </Applications></Package>'''
 CONFIG = b'<Game><TitleId>000000FF</TitleId><StoreId>9N0123456789</StoreId></Game>'
 WEB = {'titles': [{'name': 'Sky', 'type': 'Game', 'titleId': '255', 'pfn': FAMILY,
+                   'devices': ['XboxOne', 'PC'], 'titleHistory': {'lastTimePlayed': '2026-01-03T10:00:00Z'},
                    'installed': False, 'launch': {'program': 'evil.exe'}}]}
 REG = {'DisplayName': 'Sky', 'ApplicationUserModelId': FAMILY + '!Game', 'TitleId': 255}
 
@@ -109,15 +110,30 @@ class Catalog(unittest.TestCase):
         self.assertEqual(games[0]['store_id'], FAMILY + '!Game')
 
     def test_history_never_supplies_local_state_or_actions(self):
-        data = WEB['titles'] + [None, {'titleId': 1, 'name': 'App', 'type': 'App'},
-                                {'titleId': '1;2', 'name': 'bad'}]
+        data = WEB['titles'] + [None, {'titleId': '1;2', 'name': 'bad', 'pfn': FAMILY}]
         self.assertEqual(history({'titles': data}), [{'store': 'xbox-library', 'store_id': 'title:255',
-                                                      'title_id': '255', 'family': FAMILY, 'name': 'Sky'}])
+                                                      'title_id': '255', 'family': FAMILY, 'name': 'Sky',
+                                                      'last_activity': '2026-01-03T10:00:00+00:00'}])
+
+    def test_only_pc_games_with_a_valid_family_survive_titlehub_filters(self):
+        game = WEB['titles'][0]
+        for fields in ({'devices': ['XboxOne']}, {'devices': []}, {'devices': 'PC'}, {'devices': None},
+                       {'type': 'App'}, {'type': None}, {'pfn': 'invalid'}):
+            with self.subTest(fields=fields):
+                self.assertEqual(history({'titles': [game | fields]}), [])
+
+    def test_legacy_history_needs_neither_device_metadata_nor_a_timestamp(self):
+        game = {'titleId': 255, 'name': 'Sky', 'pfn': FAMILY}
+        for details in (None, {}, {'lastTimePlayed': 'invalid'}):
+            rows = history({'titles': [game | {'titleHistory': details}]})
+            self.assertEqual(one_per_family(rows)[FAMILY.lower()], {'store_game_id': FAMILY, 'name': 'Sky'})
 
     def test_every_app_and_source_of_a_family_is_one_game(self):
         two = [local_game('Sky', FAMILY.upper(), app) for app in ('One', 'Two')]
-        games = one_per_family([*two, *history(WEB)])
-        self.assertEqual(list(games.values()), [{'store_game_id': FAMILY.upper(), 'name': 'Sky', 'is_installed': True}])
+        older = WEB['titles'][0] | {'titleId': '256', 'titleHistory': {'lastTimePlayed': '2026-01-03T11:00:00+02:00'}}
+        games = one_per_family([*two, *history(WEB), *history({'titles': [older]})])
+        self.assertEqual(list(games.values()), [{'store_game_id': FAMILY.upper(), 'name': 'Sky', 'is_installed': True,
+                                                'last_activity': '2026-01-03T10:00:00+00:00'}])
         title_only = registry_game({'TitleId': 255, 'DisplayName': 'Sky'})
         self.assertEqual(one_per_family([title_only]), {})
 
@@ -189,7 +205,8 @@ class Sync(unittest.TestCase):
         app = App(web={'status_code': 200, 'body': json.dumps(WEB)})
         plugin = XboxLibrary(lambda: ([], 0))
         self.assertTrue(plugin.handle('library.sync', work(), app)['ok'])
-        self.assertEqual(app.proposed(), [{'store_game_id': FAMILY, 'name': 'Sky'}])
+        self.assertEqual(app.proposed(), [{'store_game_id': FAMILY, 'name': 'Sky',
+                                           'last_activity': '2026-01-03T10:00:00+00:00'}])
         self.assertTrue(app.kv['last']['account'])
 
     def test_failures_are_said_and_keep_what_was_found(self):

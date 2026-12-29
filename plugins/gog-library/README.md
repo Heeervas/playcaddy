@@ -7,12 +7,15 @@ Finds his GOG games on this PC and opens them. It reads files only through the a
 `library.sync` and `gog.sync` read:
 
 - `goggame-<id>.info` files of installed games, through `fs.read` with the scope `gog`;
-- the list of his account, the day `auth.request` gives a handle for `gog-library`. Today it never does: the app has no sign-in for the store.
+- the Galaxy releases for his account when `auth.request` gives a handle for `gog-library`.
 
 A game is its **product id**. The file must be about the id of its name, and one whose `rootGameId` is another is an extra and is left out.
 
-Every page of `getFilteredProducts`, up to `totalPages`. One call has steps to read some 300 games; when a page
-fails, brings no new game, has another total or does not fit, or fewer different games came than GOG announced, the games that came are kept and he reads how many of his games that was.
+The plugin follows Galaxy’s `next_page_token` and keeps only decimal `external_id`s on the `gog` platform, not games
+from linked stores. It reads release pages first, then looks up missing titles in the GOG product catalog. It caches
+public titles by product ID so later syncs can pick up where the title budget ran out. Pages and products share a
+limit of 100 HTTP calls and 550,000 response bytes per sync. A repeated cursor, failed request or unresolved title
+leaves the sync incomplete without discarding the games it could name or the local scan.
 
 Games go to `games.propose` 50 at a time. Without an account and without files a sync does nothing, which is no
 failure. Everything only adds: nothing missing, unreadable
