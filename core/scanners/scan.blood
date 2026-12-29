@@ -324,12 +324,19 @@ priv fn ScanCursor.skip(mut cursor: ScanCursor, path: str, reason: str) {
     cursor.preview.entries.push(.Skipped { path: path.clone(), reason: reason.clone() })
 }
 
+priv fn state_pattern(pattern: str, suffix: str) -> bool {
+    if pattern != ".[0-9][0-9][0-9]" { return glob(pattern, suffix) }
+    suffix.len() == 4 && std.text.is_ascii_digit(suffix.byte(1))
+        && std.text.is_ascii_digit(suffix.byte(2)) && std.text.is_ascii_digit(suffix.byte(3))
+}
+
 priv fn ScanCursor.index_state(mut cursor: ScanCursor, dir: str, name: str) -> bool {
     let lower = name.lower()
     let ext = std.path.extension(lower) ?? return false
     let suffix = ".$ext"
-    if !(ext == "sav" || ext.starts_with("state") || ext.starts_with("ss") || glob("s??", ext)
-        || cursor.config.state_patterns.any({ p => glob(p, suffix) })) { return false }
+    let common = cursor.config.profile != "snes9x"
+        && (ext == "sav" || ext.starts_with("state") || ext.starts_with("ss") || glob("s??", ext))
+    if !common && !cursor.config.state_patterns.any({ p => state_pattern(p, suffix) }) { return false }
     let title = lower[..lower.len() - suffix.len()].clone()
     let parent = std.path.file_name(dir) ?? ""
     let base = if parent.lower() == cursor.config.state_dir.lower() { std.path.parent(dir) ?? dir.clone() } else { dir.clone() }
@@ -340,12 +347,14 @@ priv fn ScanCursor.index_state(mut cursor: ScanCursor, dir: str, name: str) -> b
     true
 }
 
-priv fn ScanCursor.prepare(mut cursor: ScanCursor) needs { std.sys.Fs } {
-    cursor.prepared = true
-    cursor.preview.platform_id = cursor.config.platform_id.clone()
+priv fn ScanCursor.prepare(mut cursor: ScanCursor) needs { std.sys.Fs } fails { std.sys.IoError } {
     let config = cursor.config.clone()
     let explicit = config.emulator != config.profile
-    let path = if explicit { config.emulator.replace("\\", "/") } else { std.path.join(config.root, config.executable) }
+    let path = if explicit {
+        emulator_path(config.emulator) ?? fail std.sys.io(.Invalid, "emulator")
+    } else { std.path.join(config.root, config.executable) }
+    cursor.prepared = true
+    cursor.preview.platform_id = config.platform_id.clone()
     cursor.preview.executable = config.executable.clone()
     if (try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind == .File {
         cursor.preview.detected = true
@@ -357,6 +366,7 @@ priv fn ScanCursor.prepare(mut cursor: ScanCursor) needs { std.sys.Fs } {
                 let entries = std.sys.Fs.list(states) ?? []
                 if entries.len() <= 5000 {
                     for entry in entries {
+                        if !member_name(entry.name) || entry.name.contains("/") { continue }
                         if entry.kind == .File { let _ = cursor.index_state(states, entry.name) }
                     }
                 }
@@ -387,6 +397,10 @@ priv fn vita_title(id: str) -> bool {
 
 priv fn ScanCursor.match_game(mut cursor: ScanCursor, move game: playcaddy.model.ScannerProposal, member: str) {
     let config = cursor.config
+    if config.profile == "mame" && game.name.starts_with("-") {
+        cursor.skip(game.path, "El nombre de la ROM no puede empezar por un guion en MAME")
+        return
+    }
     if config.profile == "vita3k" && !vita_title(game.name) {
         cursor.skip(game.path, "Se necesita el identificador de un título instalado de Vita3K")
         return
@@ -403,7 +417,7 @@ priv fn ScanCursor.match_game(mut cursor: ScanCursor, move game: playcaddy.model
     saves.sort()
     for path in saves {
         let ext = std.path.extension(path.lower()) ?? continue
-        if config.resume.is_empty() || !config.state_patterns.any({ p => glob(p, ".$ext") }) { continue }
+        if config.resume.is_empty() || !config.state_patterns.any({ p => state_pattern(p, ".$ext") }) { continue }
         if ext == "sav" && config.profile != "duckstation" { continue }
         if config.profile == "dolphin" && (ext.len() != 3 || !std.text.is_ascii_digit(ext.byte(1)) || !std.text.is_ascii_digit(ext.byte(2))) { continue }
         choices.push(LaunchChoice { label: "Continuar desde un estado", state: path.clone(), arguments: expand_args(config.resume, game, path) })
@@ -450,7 +464,7 @@ priv fn ScanCursor.archive(mut cursor: ScanCursor, move game: playcaddy.model.Sc
 pub fn ScanCursor.advance(mut cursor: ScanCursor) -> Option<ScanPreview>
     needs { ScannerProvider, std.sys.Fs } fails { std.sys.IoError } {
     if cursor.config.profile == "pc" { fail std.sys.io(.Invalid, "use scan_local_folder") }
-    if !cursor.prepared { cursor.prepare() }
+    if !cursor.prepared { cursor.prepare()? }
     if !cursor.pending.is_empty() {
         let entries = ScannerProvider.entries(cursor.next_folder())?
         cursor.visited += entries.len()
