@@ -1,0 +1,298 @@
+/// Run on the library worker. Volume identity comes from the OS, never
+/// from the letter alone (which another disk can inherit while offline).
+namespace playcaddy.app
+
+pub struct MountedVolume {
+    pub volume_guid: str, pub mount_point: str, pub label: str,
+    pub total_bytes: u64, pub free_bytes: u64,
+}
+
+/// The platform adapter supplies one complete inventory per operation.
+/// Failure to enumerate is not evidence that every disk was unplugged.
+pub service StorageHost {
+    fn volumes() -> Vec<MountedVolume> fails { playcaddy.db.DbError };
+}
+
+@derive(Copy, Eq)
+pub enum DriveStatus { Online, Offline, Remapped }
+
+pub struct StorageVolume {
+    pub volume_guid: str, pub mount_point: str, pub label: str,
+    pub is_online: bool = false, pub status: DriveStatus = .Offline,
+    pub previous_mount_point: str = "", pub last_seen_at: str = "",
+    pub total_bytes: u64 = 0, pub free_bytes: u64 = 0,
+    pub games_bytes: u64 = 0, pub other_used_bytes: u64 = 0,
+    pub by_store: Map<str, u64> = [], pub games: Vec<playcaddy.db.StoredInstallation> = [],
+}
+
+pub struct StorageReport {
+    pub volumes: Vec<StorageVolume> = [],
+    /// No path, or a disk not yet seen online. Never guess its GUID.
+    pub unassigned: Vec<playcaddy.db.StoredInstallation> = [],
+}
+
+priv fn disk_path(path: str) -> str {
+    let normalized = path.replace("\\", "/").lower()
+    if normalized.ends_with("/") { normalized } else { "$normalized/" }
+}
+
+priv fn volume_for(volumes: Vec<MountedVolume>, dir: str) -> Option<u64> {
+    let path = disk_path(dir)
+    let best: Option<u64> = .None
+    let longest = 0u64
+    for i in 0..volumes.len() {
+        let prefix = disk_path(volumes[i].mount_point)
+        if prefix.len() > longest && path.starts_with(prefix) {
+            longest = prefix.len()
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Inspect every component, not only the leaf. Refuse UNC, device paths,
+/// aliases and ambiguous Win32 names before calling any path-normalizing API.
+priv fn safe_game_directory(dir: str) -> bool needs { std.sys.Fs } {
+    if !on_a_drive(dir) || !std.path.OsPath.from_str(dir).is_absolute() { return false }
+    let path = dir.replace("\\", "/")
+    let base: u64 = if std.os.windows() { 3 } else { 1 }
+    if path.len() <= base || !path.is_char_boundary(base) { return false }
+    let relative = path[base..].clone()
+    if relative.ends_with("/") { relative = relative[..relative.len() - 1].clone() }
+    if (try playcaddy.media.resolve_media(".", "library/$relative")).is_err() { return false }
+    let current = path[..base].clone()
+    for part in relative.split("/") {
+        if part.contains("~") { return false }
+        current = std.path.join(current, part)
+        if !real_folder(current) { return false }
+    }
+    true
+}
+
+priv fn volume_inventory() -> Vec<MountedVolume> needs { StorageHost } fails { playcaddy.db.DbError } {
+    let mounted = StorageHost.volumes()?
+    let ids: Set<str> = []
+    let paths: Set<str> = []
+    for v in mounted {
+        if v.volume_guid.is_empty() || v.mount_point.is_empty() || v.free_bytes > v.total_bytes ||
+            !ids.insert(v.volume_guid.clone()) || !paths.insert(disk_path(v.mount_point)) {
+            fail .InvalidArgument("invalid volume inventory")
+        }
+    }
+    mounted
+}
+
+priv fn remember_disk(mut db: playcaddy.db.Database, disk: MountedVolume, seen: str)
+    needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    playcaddy.db.record_volume(mut db, playcaddy.db.VolumeMount { volume_guid: disk.volume_guid.clone(),
+        mount_point: disk.mount_point.clone(), label: disk.label.clone(), last_seen_at: seen.clone() })?
+}
+
+pub fn analyze_storage(mut db: playcaddy.db.Database) -> StorageReport
+    needs { std.sys.Fs, std.sys.Clock, StorageHost } fails { playcaddy.db.DbError } {
+    let mounted = volume_inventory()?
+    let known = playcaddy.db.volume_mounts(mut db)?
+    let games = playcaddy.db.installed_games(mut db)?
+    let now = playcaddy.db.now_rfc3339()
+    let report = StorageReport {}
+    for disk in mounted {
+        report.volumes.push(StorageVolume { volume_guid: disk.volume_guid.clone(), mount_point: disk.mount_point.clone(), label: disk.label.clone(),
+            is_online: true, status: .Online, total_bytes: disk.total_bytes, free_bytes: disk.free_bytes, last_seen_at: now.clone() })
+    }
+    for old in known {
+        if !mounted.any({ d => d.volume_guid == old.volume_guid }) {
+            report.volumes.push(StorageVolume { volume_guid: old.volume_guid.clone(), mount_point: old.mount_point.clone(),
+                label: old.label.clone(), last_seen_at: old.last_seen_at.clone() })
+        }
+    }
+    let assignments: Vec<(u64, u64)> = []
+    for i in 0..games.len() {
+        let game = games[i].clone()
+        if game.volume_guid.is_empty() {
+            let .Some(at) = volume_for(mounted, game.install_directory) else {
+                report.unassigned.push(move game)
+                continue
+            }
+            assignments.push((i, at))
+            game.volume_guid = mounted[at].volume_guid.clone()
+        }
+        if !report.volumes.any({ v => v.volume_guid == game.volume_guid }) {
+            report.volumes.push(StorageVolume { volume_guid: game.volume_guid.clone(), mount_point: "", label: "" })
+        }
+        for v in mut report.volumes {
+            if v.volume_guid != game.volume_guid { continue }
+            if v.is_online && !disk_path(game.install_directory).starts_with(disk_path(v.mount_point)) {
+                v.status = .Remapped
+                v.previous_mount_point = drive_root(game.install_directory)
+            }
+            let bytes = std.num.max(game.install_size ?? 0, 0).to_u64()
+            if bytes > std.u64.MAX - v.games_bytes { fail .InvalidArgument("storage total overflow") }
+            v.games_bytes += bytes
+            let total = (v.by_store.lookup(game.store) ?? 0) + bytes
+            v.by_store.insert(game.store.clone(), total)
+            v.games.push(game.clone())
+            break
+        }
+    }
+    for v in mut report.volumes {
+        let used = v.total_bytes - v.free_bytes
+        if used > v.games_bytes { v.other_used_bytes = used - v.games_bytes }
+    }
+    db.with_transaction({ mut tx: playcaddy.db.Database =>
+        for disk in mounted { remember_disk(mut tx, disk, now)? }
+        for (i, at) in assignments {
+            playcaddy.db.relink_installation(mut tx, games[i], mounted[at].volume_guid, games[i].install_directory)?
+        }
+    })?
+    report
+}
+
+priv fn drive_root(dir: str) -> str {
+    if dir.len() >= 3 && std.text.is_ascii_alpha(dir.byte(0)) && dir.byte(1) == ':' && dir.byte(2) is '/' | '\\' {
+        return dir[..3].clone()
+    }
+    ""
+}
+
+/// Detect remaps from the paths themselves, so repeated reports do not lose
+/// the pending change when last_seen_at and the current mount are updated.
+pub fn relink_volume(mut db: playcaddy.db.Database, volume_guid: str, new_mount_point: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock, StorageHost } fails { playcaddy.db.DbError } {
+    let mounted = volume_inventory()?
+    let .Some(at) = mounted.find_index({ v => v.volume_guid == volume_guid && disk_path(v.mount_point) == disk_path(new_mount_point) })
+        else { fail .InvalidArgument("volume not mounted there") }
+    let disk = mounted[at]
+    let changes: Vec<(playcaddy.db.StoredInstallation, str)> = []
+    for game in playcaddy.db.installed_games(mut db)? {
+        if game.volume_guid != volume_guid || disk_path(game.install_directory).starts_with(disk_path(disk.mount_point)) { continue }
+        let old = drive_root(game.install_directory)
+        if old.is_empty() { fail .InvalidArgument("unknown previous mount") }
+        let suffix = game.install_directory[old.len()..].clone()
+        let target = std.path.join(disk.mount_point, suffix)
+        if !safe_game_directory(target) || volume_for(mounted, target) != .Some(at) { fail .InvalidArgument("unsafe remap") }
+        changes.push((game.clone(), target))
+    }
+    let now = playcaddy.db.now_rfc3339()
+    db.with_transaction({ mut tx: playcaddy.db.Database =>
+        for (game, path) in changes { playcaddy.db.relink_installation(mut tx, game, volume_guid, path)? }
+        remember_disk(mut tx, disk, now)?
+    })?
+    changes.len()
+}
+
+pub struct MovePreview {
+    pub game_id: i64, pub source: str, pub destination: str, pub volume_guid: str,
+    pub required_bytes: u64, pub free_bytes: u64, pub enough_space: bool,
+}
+
+@derive(Copy)
+priv enum FolderIntent { Preview, Relink }
+
+priv fn move_target(mut db: playcaddy.db.Database, game_id: i64, dir: str, intent: FolderIntent) -> (playcaddy.db.StoredInstallation, MountedVolume)
+    needs { std.sys.Fs, StorageHost } fails { playcaddy.db.DbError } {
+    let games = playcaddy.db.installed_games(mut db)?
+    let .Some(i) = games.find_index({ g => g.game_id == game_id }) else { fail .NotFound("installation") }
+    let from = disk_path(games[i].install_directory)
+    let to = disk_path(dir)
+    if from.starts_with(to) || to.starts_with(from) || !safe_game_directory(dir) { fail .InvalidArgument("unsafe or overlapping destination") }
+    let volumes = volume_inventory()?
+    if intent is .Preview {
+        let .Some(source) = volume_for(volumes, games[i].install_directory) else { fail .InvalidArgument("source offline") }
+        if !games[i].volume_guid.is_empty() && volumes[source].volume_guid != games[i].volume_guid {
+            fail .InvalidArgument("source volume changed")
+        }
+        if !safe_game_directory(games[i].install_directory) { fail .InvalidArgument("source unavailable") }
+    }
+    let .Some(at) = volume_for(volumes, dir) else { fail .InvalidArgument("destination offline") }
+    (games[i].clone(), volumes[at].clone())
+}
+
+pub fn preview_move_game(mut db: playcaddy.db.Database, game_id: i64, dest_dir: str) -> MovePreview
+    needs { std.sys.Fs, StorageHost } fails { playcaddy.db.DbError } {
+    let (game, disk) = move_target(mut db, game_id, dest_dir, .Preview)?
+    let .Some(bytes) = game.install_size else { fail .InvalidArgument("measure game first") }
+    if bytes < 0 { fail .InvalidArgument("invalid installation size") }
+    MovePreview { game_id, source: game.install_directory.clone(), destination: dest_dir.clone(), volume_guid: disk.volume_guid.clone(),
+        required_bytes: bytes.to_u64(), free_bytes: disk.free_bytes, enough_space: bytes.to_u64() <= disk.free_bytes }
+}
+
+/// Relinking points to files already there; do not require a second copy's
+/// worth of free space, or require the old drive to still be connected.
+pub fn relink_game_folder(mut db: playcaddy.db.Database, game_id: i64, new_dir: str)
+    needs { std.sys.Fs, std.sys.Clock, StorageHost } fails { playcaddy.db.DbError } {
+    let (game, disk) = move_target(mut db, game_id, new_dir, .Relink)?
+    let now = playcaddy.db.now_rfc3339()
+    db.with_transaction({ mut tx: playcaddy.db.Database =>
+        playcaddy.db.relink_installation(mut tx, game, disk.volume_guid, new_dir)?
+        remember_disk(mut tx, disk, now)?
+    })?
+}
+
+/// The service opens one handle per request and never holds it through
+/// reload_library. Relinking an active game's executable is not safe.
+pub enum StorageCommand { Analyze, PreviewMove(i64, str), RelinkGame(i64, str), RelinkVolume(str, str) }
+pub enum StorageReply { Report(StorageReport), Move(MovePreview), Relinked(u64) }
+
+pub fn AppRuntime.storage_command(mut app: AppRuntime, cmd: StorageCommand) -> StorageReply
+    needs { std.sys.Fs, std.sys.Clock, StorageHost } fails { AppError, playcaddy.db.DbError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let changed = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        if cmd is .Analyze { return .Report(analyze_storage(mut db)?) }
+        if cmd is .PreviewMove(id, dir) { return .Move(preview_move_game(mut db, id, dir)?) }
+        if app.active.is_some() || app.store_game.is_some() { fail AppError.Busy }
+        if cmd is .RelinkGame(id, dir) {
+            relink_game_folder(mut db, id, dir)?
+            1u64
+        } else if cmd is .RelinkVolume(guid, mount) { relink_volume(mut db, guid, mount)? }
+        else { fail AppError.InvalidAction }
+    }
+    if changed != 0 { reload_library(mut app) }
+    .Relinked(changed)
+}
+
+/// The trusted service samples the native volumes on the worker, not when
+/// drawing the screen. Each command consumes one fresh inventory.
+pub struct StorageRequest { pub command: StorageCommand, pub mounted: Vec<MountedVolume> }
+
+priv layer Inventory(disks: view Vec<MountedVolume>): StorageHost {
+    fn volumes() -> Vec<MountedVolume> fails { playcaddy.db.DbError } { disks.to_owned() }
+}
+
+priv fn service_storage(mut app: AppRuntime, request: StorageRequest) -> StorageReply
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    provide { Inventory(request.mounted) } {
+        app.storage_command(request.command) catch {
+            playcaddy.db.DbError.InvalidArgument { .. } => fail AppError.InvalidAction,
+            playcaddy.db.DbError.NotFound { .. } => fail AppError.InvalidAction,
+            playcaddy.db.DbError.Sql { .. } => fail AppError.Database,
+            playcaddy.db.DbError.Constraint { .. } => fail AppError.Database,
+            playcaddy.db.DbError.TransactionFailed { .. } => fail AppError.Database,
+            playcaddy.db.DbError.UnsupportedSchemaVersion { .. } => fail AppError.Database,
+            _ => ?,
+        }
+    }
+}
+
+/// The host supplies its pc_storage_volume binding (the last slice is
+/// @ptr). Keep FFI and the Windows package grant out of playcaddy.app.
+pub fn StorageRequest.sample(command: StorageCommand, probe: (u32, mut [u8], mut [u8], mut [u64]) -> i32)
+    -> StorageRequest fails { playcaddy.db.DbError } {
+    let mounted: Vec<MountedVolume> = []
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in 0..letters.len() {
+        let guid = Vec.filled<u8>(128, 0)
+        let label = Vec.filled<u8>(1024, 0)
+        let sizes: Vec<u64> = [0, 0]
+        let status = probe(i.to_u32(), mut guid, mut label, mut sizes)
+        if status == 0 { continue }
+        if status != 1 { fail .Sql("volume enumeration failed") }
+        let letter = letters[i..i + 1].clone()
+        let mount_point = if std.os.windows() { "$letter:\\" } else { "/" }
+        let volume_guid = std.text.from_utf8_lossy(guid[..guid.find_index({ b => b == 0 }) ?? 0])
+        let name = std.text.from_utf8_lossy(label[..label.find_index({ b => b == 0 }) ?? 0])
+        mounted.push(MountedVolume { volume_guid, mount_point, label: name, total_bytes: sizes[0], free_bytes: sizes[1] })
+    }
+    StorageRequest { command: command.clone(), mounted }
+}

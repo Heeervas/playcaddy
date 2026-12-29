@@ -1,0 +1,91 @@
+namespace playcaddy.app
+
+priv layer TestDisks: StorageHost {
+    fn volumes() -> Vec<MountedVolume> fails { playcaddy.db.DbError } {
+        [MountedVolume { volume_guid: "one", mount_point: "/games/", label: "SSD", total_bytes: 500, free_bytes: 150 },
+         MountedVolume { volume_guid: "two", mount_point: "/new/", label: "External", total_bytes: 250, free_bytes: 25 }]
+    }
+}
+
+priv fn disk_fixture() needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, bsqlite.Error, std.sys.IoError } {
+    editor_profile()?
+    for dir in ["/games/a/sub", "/games/b", "/new/moved", "/new/a"] { std.sys.Fs.make_dir_all(dir)? }
+    let raw = raw_connection("/profile")?
+    defer bsqlite.Database.close(move raw)
+    let _ = raw.exec("""
+        UPDATE games SET is_installed=1, install_directory='/games/a', install_size=70 WHERE id=7;
+        UPDATE games SET is_installed=1, install_directory='/games/b', install_size=120 WHERE id=8;
+        INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES(7,'steam-library','game','steam');
+        INSERT INTO games(id,name,is_installed,install_directory,install_size,volume_guid) VALUES(9,'Absent',1,'/games/old',80,'gone'),(10,'Moved',1,'E:/a',40,'two');
+        INSERT INTO volume_mounts VALUES('gone','/games/','Old','last'),('two','E:/','External','last');
+        """)?
+}
+
+@tag("db_native")
+test "storage tracks GUIDs, not reassigned letters, and preserves pending remaps across scans" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestDisks } {
+        disk_fixture()?
+        let db = playcaddy.db.Database.open_ready("/profile/playcaddy.sqlite")?
+        defer playcaddy.db.Database.close(move db)
+        let report = analyze_storage(mut db)?
+        assert report.volumes.len() == 3 && report.unassigned.is_empty()
+        let local = report.volumes[0]
+        assert local.games_bytes == 190 && local.other_used_bytes == 160 && local.games[0].game_id == 8
+        assert local.by_store.lookup("steam-library") == .Some(70) && local.by_store.lookup("manual") == .Some(120)
+        assert report.volumes[2].status == .Offline && report.volumes[2].games[0].game_id == 9
+        assert playcaddy.db.get_game(mut db, 9)?.is_installed
+        assert analyze_storage(mut db)?.volumes[1].status == .Remapped
+        assert (try relink_volume(mut db, "two", "/games/")).is_err()
+        assert relink_volume(mut db, "two", "/new/")? == 1
+        assert playcaddy.db.get_game(mut db, 10)?.install_directory == "/new/a"
+        assert analyze_storage(mut db)?.volumes[1].status == .Online
+        assert relink_volume(mut db, "two", "/new/")? == 0
+    }
+}
+
+@tag("db_native")
+test "storage move checks free space, overlap and linked parents before relinking" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestDisks } {
+        disk_fixture()?
+        let db = playcaddy.db.Database.open_ready("/profile/playcaddy.sqlite")?
+        defer playcaddy.db.Database.close(move db)
+        let _ = analyze_storage(mut db)?
+        assert !preview_move_game(mut db, 7, "/new/moved")?.enough_space
+        std.sys.Fs.symlink("/new", "/games/link")?
+        for bad in ["/games/a", "/games", "/games/a/sub", "/games/link/moved", "/games/../new/moved"] {
+            assert (try relink_game_folder(mut db, 7, bad)).is_err()
+        }
+        assert playcaddy.db.get_game(mut db, 7)?.install_directory == "/games/a"
+        relink_game_folder(mut db, 7, "/new/moved")?
+        assert analyze_storage(mut db)?.volumes[1].games[0].game_id == 7
+    }
+}
+
+@tag("db_native")
+test "refresh storage size scan is incremental, throttled and never overwrites a newer measurement" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        disk_fixture()?
+        {
+            let raw = raw_connection("/profile")?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE games SET install_size=NULL WHERE id IN (7,8)")?
+        }
+        std.sys.write_text("/games/a/sub/file", "abc")?
+        for i in 0..150 { std.sys.write_text("/games/b/$i", "x")? }
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        let scan = SizeScan { requested: true }
+        scan_missing_install_sizes(app, mut scan, 0)?
+        scan_missing_install_sizes(app, mut scan, SECOND)?
+        assert scan.current.is_some()
+        scan_missing_install_sizes(app, mut scan, SECOND + 1)?
+        assert scan.current.is_some()
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_game(mut db, 7)?.install_size == .Some(3)
+            assert playcaddy.db.set_install_size(mut db, 8, "/games/b", .None, 450)?
+        }
+        scan_missing_install_sizes(app, mut scan, SECOND * 2)?
+        assert scan.current.is_none() && app.metadata(8)?.game.install_size == .Some(450)
+    }
+}

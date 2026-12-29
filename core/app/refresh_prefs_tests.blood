@@ -139,3 +139,66 @@ test "refresh defaults persist across SQLite connections and enqueue only the ch
         assert cursor.visits.len() == 1 && cursor.visits[0].fields == ["release_date"] && cursor.visits[0].roles.is_empty()
     }
 }
+
+test "refresh locks round-trip independently from selection and provider order" {
+    let prefs = decode_refresh_prefs(r#"{"fields":[]}"#)
+    assert prefs.preset == .Balanced && prefs.locked_fields.is_empty()
+    apply_preset_text_keep_art(mut prefs)
+    assert prefs.preset == .TextKeepArt && !prefs.missing_only
+    assert prefs.locked_fields == ["cover", "background", "logo", "icon", "trailer"]
+    assert decode_refresh_prefs(std.json.encode(prefs)) == prefs
+    apply_preset_select_all(mut prefs)
+    assert requested(build_refresh_request(prefs, .AllLibrary)).roles.is_empty()
+    toggle_field_lock(mut prefs, "trailer")
+    assert prefs.preset == .Custom && requested(build_refresh_request(prefs, .AllLibrary)).roles == ["trailer", "microtrailer"]
+    apply_preset_balanced(mut prefs)
+    assert prefs == default_refresh_prefs()
+}
+
+@tag("db_native")
+test "refresh locked fields constrain existing jobs, unscoped batches and raw aliases" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = refresh_profile()?
+        let p = default_refresh_prefs()
+        apply_preset_text_keep_art(mut p)
+        toggle_field_lock(mut p, "features")
+        toggle_field_lock(mut p, "description")
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            save_refresh_prefs(mut db, p)?
+            let body = r#"{"games":[{"game_id":7,"fields":{"summary":"bad","more_features":["bad"],"genres":["ok"]}}]}"#
+            let locks = refresh_locks(mut db)?
+            let safe = unlocked_proposal(mut db, "steam-metadata", locks, std.json.Cursor.new(body), 0)?
+            assert !safe.contains("bad") && safe.contains("ok")
+            let _ = playcaddy.db.propose_games(mut db, playcaddy.db.PluginWriter { plugin: "steam-metadata" }, safe)?
+            assert playcaddy.db.load_game_form(mut db, 7)?.names("genre").contains("ok")
+        }
+        assert media_locked(app, 7, "microtrailer")?
+        let step = RefreshStep { refresh_batch: "one", game_id: 7, images_only: false, missing_only: false,
+            fields: ["description", "features"], roles: ["cover"], sync_web_api: false, refresh_eligible: true, label: "", completed: 0, total: 1 }
+        let allowed = available_refresh(app, step, "steam-metadata")?
+        assert allowed.fields.is_empty() && allowed.roles.is_empty()
+    }
+}
+
+@tag("db_native")
+test "refresh runner applies saved locks even to unscoped interactive RPCs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = web_profile()?
+        let prefs = default_refresh_prefs()
+        apply_preset_text_keep_art(mut prefs)
+        toggle_field_lock(mut prefs, "description")
+        app.save_settings([(REFRESH_DEFAULTS_KEY, std.json.encode(prefs))])?
+        let (kept, requests, _) = brought(mut app, bring("cover", "locked"), [], true)?
+        assert requests == 0 && kept.contains("\"kept\":true")
+        let body = r#"{"game_id":8,"fields":{"summary":"blocked","release_date":"2020"},"idempotency_key":"mixed"}"#
+        let _ = brought(mut app, call("games.propose", body), [], true)?
+        let game = app.metadata(8)?.game
+        assert game.description.is_empty() && game.release_date == "2020"
+        toggle_field_lock(mut prefs, "cover")
+        app.save_settings([(REFRESH_DEFAULTS_KEY, std.json.encode(prefs))])?
+        let (bad, count, _) = brought(mut app, bring("cover", "unlocked"), [1], true)?
+        assert count == 1 && bad.contains("bad_media")
+    }
+}

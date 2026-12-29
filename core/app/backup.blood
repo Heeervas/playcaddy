@@ -1,0 +1,439 @@
+/// Library worker only. As for snapshot_database, the caller owns the
+/// profile writer gate, with every SQLite handle closed, through publish.
+namespace playcaddy.app
+
+@derive(Copy, Eq)
+pub enum BackupSchedule { Off, Daily, Weekly, OnClose }
+
+pub struct BackupConfig {
+    pub dir: str, pub schedule: BackupSchedule = .Off, pub keep_count: u64 = 5, pub include_media_list: bool = false,
+}
+
+@derive(Eq, std.Json)
+pub struct BackupFile { pub name: str, pub byte_size: u64, pub sha256: str }
+
+@derive(Eq, std.Json)
+priv struct BackupManifest {
+    schema_version: i64, game_count: i64, session_count: i64, timestamp: str,
+    files: Vec<BackupFile>, @std.Json(omit_empty) media: Option<Vec<str>> = .None,
+}
+
+pub struct BackupSummary {
+    pub path: str, pub timestamp: str, pub game_count: i64, pub session_count: i64, pub schema_version: i64,
+}
+
+pub struct BackupReceipt {
+    pub path: str, pub timestamp: str, pub game_count: i64, pub session_count: i64, pub schema_version: i64,
+    pub rotated: u64 = 0,
+}
+
+pub struct RestorePreview {
+    pub timestamp: str = "", pub schema_version: i64 = 0,
+    pub backup_games: i64 = 0, pub current_games: i64 = 0,
+    pub backup_sessions: i64 = 0, pub current_sessions: i64 = 0, pub errors: Vec<str> = [],
+}
+
+priv const LIBRARY_FILE: str = "playcaddy.sqlite"
+priv const MANIFEST_FILE: str = "backup-manifest.json"
+priv const BACKUP_PREFIX: str = "PlayCaddyBackup-"
+priv const MAX_MANIFEST: u64 = 16_777_216
+priv const MAX_OVERRIDE: u64 = 1_048_576
+
+/// OnClose is evaluated at the close event, not by the periodic timer.
+pub fn is_backup_due(schedule: BackupSchedule, last_at: str, now: str) -> bool {
+    if schedule == .Off { return false }
+    let .Ok(current) = (try std.time.parse_rfc3339(now)) else { return false }
+    let .Ok(last) = (try std.time.parse_rfc3339(last_at)) else { return true }
+    if current.ns <= last.ns { return false }
+    if schedule == .OnClose { return true }
+    let interval = if schedule == .Weekly { 604_800_000_000_000i64 } else { 86_400_000_000_000i64 }
+    last.ns <= std.i64.MAX - interval && current.ns >= last.ns + interval
+}
+
+priv fn backup_name(timestamp: str) -> str fails { playcaddy.db.DbError } {
+    let instant = std.time.parse_rfc3339(timestamp) catch { _ => fail .InvalidArgument("invalid backup timestamp") }
+    let stamp = std.time.format_rfc3339(instant)
+    let date = stamp[..19].clone().replace("T", "-").replace(":", "-")
+    "$BACKUP_PREFIX$date"
+}
+
+priv fn require_absent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    fail std.sys.io(.Invalid, "path already in use")
+}
+
+priv fn override_name(name: str) -> bool {
+    name.ends_with(".overrides.toml") && !name.contains("/") && !name.contains("\\") &&
+        (try playcaddy.media.resolve_media(".", "library/$name")).is_ok()
+}
+
+priv fn override_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(root)? {
+        if !entry.name.ends_with(".overrides.toml") { continue }
+        if entry.kind != .File || !override_name(entry.name) || names.len() >= 128 {
+            fail std.sys.io(.Invalid, "invalid override entry")
+        }
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    names
+}
+
+// Hash the database in pages. The optional target is a new, private restore
+// file: validate those exact bytes again before replacing any live files.
+priv fn stream_backup(source: str, output: Option<view std.os.Fd>) -> (u64, str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(source)?.kind != .File { fail std.sys.io(.Invalid, "expected a regular file") }
+    let input = std.sys.Fs.open(source, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let size = std.sys.Fs.stat_fd(input)?.len
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.new()
+    let offset = 0u64
+    while offset < size {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(input, offset, std.num.min(size - offset, 262144), mut chunk)?
+        if n == 0 { fail std.sys.io(.Invalid, "short backup read") }
+        hash.update(chunk.view_of())
+        if output is .Some(target) {
+            let at = 0u64
+            while at < n {
+                let written = std.sys.Fs.write_at(target, offset + at, chunk.view_of()[at..])?
+                if written == 0 { fail std.sys.io(.Invalid, "short restore write") }
+                at += written
+            }
+        }
+        offset += n
+    }
+    (size, std.enc.hex_32(hash.finish()))
+}
+
+priv fn backup_scalar(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    let .Some(row) = rows.get(0) else { fail .NotFound }
+    row.vals[0].as_i64() ?? { fail .NotFound }
+}
+
+priv fn inspect_library(path: str, include_media: bool, portable: bool) -> BackupManifest
+    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError, bsqlite.Error } {
+    let db = playcaddy.db.open_raw_ready(path, true)?
+    defer bsqlite.Database.close(move db)
+    let version = backup_scalar(mut db, "PRAGMA user_version")?
+    if playcaddy.db.check_schema_version(version)? == .InitializeV2 { fail playcaddy.db.DbError.InvalidArgument("empty database") }
+    if portable {
+        let check = db.query("PRAGMA integrity_check")?
+        if check.rows.len() != 1 || (check.rows[0].vals[0].as_str() ?? "") != "ok" {
+            fail playcaddy.db.DbError.Sql("backup integrity check failed")
+        }
+        if backup_scalar(mut db, "SELECT count(*) FROM plugin_kv WHERE plugin_id LIKE '%/secret'")? != 0 {
+            fail playcaddy.db.DbError.InvalidArgument("backup contains credentials")
+        }
+    }
+    let sessions = if version == 1 { "SELECT count(*) FROM sessions" } else { "SELECT count(*) FROM sessions WHERE deleted_at IS NULL" }
+    let manifest = BackupManifest { schema_version: version, timestamp: "", files: [],
+        game_count: backup_scalar(mut db, "SELECT count(*) FROM games")?, session_count: backup_scalar(mut db, sessions)? }
+    if include_media {
+        let rows = db.query("SELECT DISTINCT location FROM media WHERE storage='file' ORDER BY location")?
+        let paths: Vec<str> = []
+        let size = 0u64
+        for row in rows.rows {
+            let location = (row.vals[0].as_str() ?? "").replace("\\", "/")
+            if (try playcaddy.media.resolve_media(".", location)).is_err() { continue }
+            size += std.json.encode(location).len() + 1
+            if size > MAX_MANIFEST { fail playcaddy.db.DbError.InvalidArgument("media list too large") }
+            paths.push(move location)
+        }
+        manifest.media = .Some(move paths)
+    }
+    manifest
+}
+
+/// The only permitted entries are the snapshot and plain override files.
+/// Never take a path from the manifest, even when deleting an old backup.
+priv fn inventory(dir: str, timestamp: str, media: bool) -> BackupManifest
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, playcaddy.db.DbError, bsqlite.Error } {
+    let files: Vec<BackupFile> = []
+    let names = override_files(dir)?
+    names.push(LIBRARY_FILE.clone())
+    for name in names {
+        let (byte_size, sha256) = stream_backup(std.path.join(dir, name), .None)?
+        if name != LIBRARY_FILE && byte_size > MAX_OVERRIDE { fail std.sys.io(.Invalid, "oversized override") }
+        files.push(BackupFile { name: name.clone(), byte_size, sha256 })
+    }
+    let manifest = inspect_library(std.path.join(dir, LIBRARY_FILE), media, true)?
+    manifest.timestamp = timestamp.clone()
+    manifest.files = move files
+    manifest
+}
+
+priv fn verified_backup(dir: str) -> BackupManifest
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, playcaddy.db.DbError, bsqlite.Error } {
+    if !real_folder(dir) { fail std.sys.io(.Invalid, "backup directory") }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != .File || !(entry.name == LIBRARY_FILE || entry.name == MANIFEST_FILE || override_name(entry.name)) {
+            fail std.sys.io(.Invalid, "unexpected backup entry")
+        }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, MANIFEST_FILE), MAX_MANIFEST)?
+    let saved = std.json.decode<BackupManifest>(bytes.to_str() ?? "") catch { _ => fail std.sys.io(.Invalid, "backup manifest") }
+    let _ = backup_name(saved.timestamp)?
+    if inventory(dir, saved.timestamp, saved.media.is_some())? != saved {
+        fail std.sys.io(.Invalid, "backup contents do not match manifest")
+    }
+    saved
+}
+
+pub fn list_backups(dir: str) -> Vec<BackupSummary> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let found: Vec<BackupSummary> = []
+    if !real_folder(dir) { fail std.sys.io(.Invalid, "backup directory") }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != .Dir || !entry.name.starts_with(BACKUP_PREFIX) || entry.name.len() != BACKUP_PREFIX.len() + 19 { continue }
+        let path = std.path.join(dir, entry.name)
+        let valid: Option<BackupManifest> = try verified_backup(path)
+        let .Some(m) = valid else { continue }
+        if (backup_name(m.timestamp) ?? "") != entry.name { continue }
+        found.push(BackupSummary { path, timestamp: m.timestamp.clone(), schema_version: m.schema_version,
+            game_count: m.game_count, session_count: m.session_count })
+    }
+    found.sort_by({ a, b => b.path.cmp(a.path) })
+    found
+}
+
+// Plugin credentials are rows, not just files. Never create an unredacted
+// copy in the export directory. Compact the private snapshot to remove even
+// previously deleted values from free pages before the second checkpoint.
+priv fn portable_snapshot(root: str, target: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, playcaddy.db.DbError, bsqlite.Error } {
+    let scratch = std.path.join(root, ".backup-private.tmp")
+    std.sys.Fs.create_dir(scratch)?
+    errdefer { let _ = try std.sys.Fs.remove_tree(scratch) }
+    let local = std.path.join(scratch, LIBRARY_FILE)
+    let info = playcaddy.db.snapshot_database(std.path.join(root, LIBRARY_FILE), local)?
+    {
+        let db = playcaddy.db.open_raw_ready(local)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DELETE FROM plugin_kv WHERE plugin_id LIKE '%/secret'")?
+        let _ = db.exec("VACUUM MAIN")?
+    }
+    if playcaddy.db.snapshot_database(local, target)? != info { fail std.sys.io(.Invalid, "backup count changed") }
+    std.sys.Fs.remove_tree(scratch)?
+}
+
+priv fn copy_overrides(source: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in override_files(source)? {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(source, name), MAX_OVERRIDE)?
+        std.sys.Fs.write_atomic(std.path.join(dest, name), bytes)?
+    }
+}
+
+pub fn create_backup(root: str, config: BackupConfig, now_rfc3339: str) -> BackupReceipt
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, playcaddy.db.DbError, bsqlite.Error } {
+    if config.dir.trim().is_empty() || config.keep_count < 1 || config.keep_count > 50 || !real_folder(root) {
+        fail std.sys.io(.Invalid, "backup settings")
+    }
+    let name = backup_name(now_rfc3339)?
+    let path = std.path.join(config.dir, name)
+    let stage = "$path.tmp"
+    std.sys.Fs.make_dir_all(config.dir)?
+    if !real_folder(config.dir) { fail std.sys.io(.Invalid, "backup destination") }
+    require_absent(path)?
+    std.sys.Fs.create_dir(stage)?
+    errdefer { let _ = try std.sys.Fs.remove_tree(stage) }
+    portable_snapshot(root, std.path.join(stage, LIBRARY_FILE))?
+    copy_overrides(root, stage)?
+    let manifest = inventory(stage, now_rfc3339, config.include_media_list)?
+    let json = std.json.encode(manifest)
+    if json.len() > MAX_MANIFEST { fail std.sys.io(.Invalid, "oversized backup manifest") }
+    std.sys.Fs.write_atomic(std.path.join(stage, MANIFEST_FILE), json)?
+    let _ = verified_backup(stage)?
+    std.sys.Fs.rename(stage, path)?
+    {
+        let db = playcaddy.db.Database.open_ready(std.path.join(root, LIBRARY_FILE))?
+        defer playcaddy.db.Database.close(move db)
+        db.with_transaction({ mut tx: playcaddy.db.Database =>
+            playcaddy.db.set_setting(mut tx, "backup.last_verified_at", std.json.encode(now_rfc3339))?
+            playcaddy.db.set_setting(mut tx, "backup.last_path", std.json.encode(path))?
+        })?
+    }
+    let result = BackupReceipt { path: path.clone(), timestamp: manifest.timestamp.clone(), game_count: manifest.game_count,
+        session_count: manifest.session_count, schema_version: manifest.schema_version }
+    let kept = 1u64
+    for old in list_backups(config.dir)? {
+        if old.path >= path { continue }
+        if kept < config.keep_count { kept += 1 }
+        else {
+            std.sys.Fs.remove_tree(old.path)?
+            result.rotated += 1
+        }
+    }
+    result
+}
+
+/// No writable handles, checkpoints or migration while previewing.
+pub fn preview_restore(backup_dir: str, live_root: str) -> RestorePreview needs { std.sys.Fs, std.sys.Clock } {
+    let preview = RestorePreview {}
+    let backup: Option<BackupManifest> = try verified_backup(backup_dir)
+    if backup is .Some(m) {
+        preview.timestamp = m.timestamp.clone()
+        preview.schema_version = m.schema_version
+        preview.backup_games = m.game_count
+        preview.backup_sessions = m.session_count
+    } else { preview.errors.push("Invalid backup manifest, checksums, schema or database") }
+    let current: Option<BackupManifest> = try inspect_library(std.path.join(live_root, LIBRARY_FILE), false, false)
+    if current is .Some(m) {
+        preview.current_games = m.game_count
+        preview.current_sessions = m.session_count
+    } else { preview.errors.push("Cannot read current library") }
+    preview
+}
+
+priv fn stage_restore(source: str, stage: str, manifest: BackupManifest)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, playcaddy.db.DbError, bsqlite.Error } {
+    let path = std.path.join(stage, LIBRARY_FILE)
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    let copied = try stream_backup(std.path.join(source, LIBRARY_FILE), .Some(fd))
+    if copied is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close(move fd)?
+    if synced is .Err(e) { fail e }
+    copy_overrides(source, stage)?
+    if inventory(stage, manifest.timestamp, manifest.media.is_some())? != manifest {
+        fail std.sys.io(.Invalid, "restore staging mismatch")
+    }
+}
+
+// The database rename is the commit point. Before it, keep every previous
+// override on the same filesystem for rollback. Never discard rollback
+// material if the OS refuses recovery (e.g. a locked theme file).
+priv fn publish_restore(stage: str, root: str, old: Vec<str>, incoming: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in old {
+        if !incoming.contains(name) { std.sys.Fs.remove(std.path.join(root, name))? }
+    }
+    for name in incoming {
+        std.sys.Fs.rename(std.path.join(stage, name), std.path.join(root, name))?
+    }
+    std.sys.Fs.rename(std.path.join(stage, LIBRARY_FILE), std.path.join(root, LIBRARY_FILE))?
+}
+
+pub fn apply_restore(backup_dir: str, live_root: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, playcaddy.db.DbError, bsqlite.Error } {
+    let manifest = verified_backup(backup_dir)?
+    if !real_folder(live_root) { fail std.sys.io(.Invalid, "live profile") }
+    let live = std.path.join(live_root, LIBRARY_FILE)
+    let stage = std.path.join(live_root, ".restore.tmp")
+    let previous = std.path.join(stage, "previous")
+    let old = override_files(live_root)?
+    std.sys.Fs.create_dir(stage)?
+    let retain = false
+    defer { if !retain { let _ = try std.sys.Fs.remove_tree(stage) } }
+    stage_restore(backup_dir, stage, manifest)?
+    let incoming = override_files(stage)?
+    std.sys.Fs.create_dir(previous)?
+    copy_overrides(live_root, previous)?
+    let _ = playcaddy.db.snapshot_database(live, std.path.join(live_root, "pre-restore.bak.sqlite"))?
+    // Never let a stale journal overlay the incoming main file.
+    for suffix in ["-wal", "-shm", "-journal"] { require_absent("$live$suffix")? }
+    if (try publish_restore(stage, live_root, old, incoming)) is .Err(error) {
+        retain = true
+        for name in incoming {
+            if !old.contains(name) && !std.sys.Fs.exists(std.path.join(stage, name))? {
+                std.sys.Fs.remove(std.path.join(live_root, name))?
+            }
+        }
+        for name in old {
+            let saved = std.path.join(previous, name)
+            if !incoming.contains(name) || !std.sys.Fs.exists(std.path.join(stage, name))? {
+                std.sys.Fs.rename(saved, std.path.join(live_root, name))?
+            }
+        }
+        retain = false
+        fail error
+    }
+}
+
+/// The library worker owns the profile gate. Apply is for a stopped profile:
+/// the next open rebuilds projections, jobs and settings from the new DB.
+pub enum BackupCommand {
+    Create(BackupConfig), Scheduled(BackupConfig), List(str), Preview(str), Apply(str),
+}
+
+pub enum BackupReply { Created(BackupReceipt), NotDue, Copies(Vec<BackupSummary>), Preview(RestorePreview), Restored }
+
+pub fn run_backup_command(root: str, cmd: BackupCommand) -> BackupReply
+    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError, std.sys.IoError, bsqlite.Error } {
+    match cmd {
+        .Create(config) | .Scheduled(config) => {
+            let now = playcaddy.db.now_rfc3339()
+            if cmd is .Scheduled(_) {
+                let db = playcaddy.db.Database.open_readonly(std.path.join(root, LIBRARY_FILE))?
+                defer playcaddy.db.Database.close(move db)
+                let raw = playcaddy.db.get_setting(mut db, "backup.last_verified_at")?
+                if !is_backup_due(config.schedule, std.json.decode<str>(raw ?? "") ?? "", now) { return .NotDue }
+            }
+            .Created(create_backup(root, config, now)?)
+        },
+        .List(dir) => .Copies(list_backups(dir)?),
+        .Preview(path) => .Preview(preview_restore(path, root)),
+        .Apply(path) => {
+            apply_restore(path, root)?
+            .Restored
+        },
+    }
+}
+
+priv fn service_backup(app: AppRuntime, mut runner: PluginRunner) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(cmd) = move std.mem.take(mut runner.backup) else { return }
+    if app.read_only || app.active.is_some() || app.store_game.is_some() {
+        runner.backup_reply = .Some(.Err(if app.read_only { .InvalidAction } else { .Busy }))
+        return
+    }
+    let reply: Option<BackupReply> = try run_backup_command(app.root, cmd)
+    if move reply is .Some(done) { runner.backup_reply = .Some(.Ok(move done)) }
+    else {
+        diag(app.root, "backup", "library backup or restore failed", true)
+        runner.backup_reply = .Some(.Err(.Database))
+    }
+}
+
+// Called from the service's idle turn, or once after the last child exits.
+// Never run a timer backup during gameplay or from a read-only capture.
+priv fn scheduled_backup(mut app: AppRuntime, closing: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only || app.active.is_some() || app.store_game.is_some() { return }
+    let settings = try scheduled_config(app)
+    let .Ok(config) = settings else {
+        diag(app.root, "backup", "cannot read schedule", true)
+        return
+    }
+    if config.schedule == .Off || closing != (config.schedule == .OnClose) { return }
+    if !on_a_drive(config.dir) || !std.path.OsPath.from_str(config.dir).is_absolute() {
+        diag(app.root, "backup", "invalid scheduled destination", true)
+        return
+    }
+    let reply: Option<BackupReply> = try run_backup_command(app.root, .Scheduled(config))
+    if reply.is_none() {
+        diag(app.root, "backup", "scheduled backup failed", true)
+        app.said = .Some("No se pudo guardar la copia de seguridad")
+    }
+}
+
+priv fn scheduled_config(app: AppRuntime) -> BackupConfig needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let raw = playcaddy.db.get_setting(mut db, "backup.schedule") catch { _ => fail AppError.Database }
+    let schedule: BackupSchedule = match std.json.decode<str>(raw ?? "") ?? "" {
+        "daily" => .Daily, "weekly" => .Weekly, "on_close" => .OnClose, _ => return BackupConfig { dir: "" },
+    }
+    let path = playcaddy.db.get_setting(mut db, "backup.dir") catch { _ => fail AppError.Database }
+    let count = playcaddy.db.get_setting(mut db, "backup.keep_count") catch { _ => fail AppError.Database }
+    let index = playcaddy.db.get_setting(mut db, "backup.include_media_list") catch { _ => fail AppError.Database }
+    BackupConfig { dir: std.json.decode<str>(path ?? "") ?? "", schedule,
+        keep_count: std.json.decode<u64>(count ?? "5") ?? 0, include_media_list: std.json.decode<bool>(index ?? "") ?? false }
+}
