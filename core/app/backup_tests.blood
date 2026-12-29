@@ -1,0 +1,225 @@
+namespace playcaddy.app
+
+test "backup schedule respects elapsed time across month and timezone boundaries" {
+    let last = "2028-02-29T02:00:00+02:00"
+    let now = "2028-03-01T00:00:00Z"
+    assert !is_backup_due(.Off, "", now) && is_backup_due(.OnClose, "", now)
+    assert is_backup_due(.Daily, last, now) && !is_backup_due(.Weekly, last, now)
+    assert !is_backup_due(.Daily, now, last) && is_backup_due(.Weekly, last, "2028-03-07T00:00:00Z")
+}
+
+priv fn backup_fixture() needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, bsqlite.Error, std.sys.IoError } {
+    editor_profile()?
+    std.sys.write_text("/profile/nova.overrides.toml", "scale = 1")?
+    std.sys.write_text("/profile/session.bin", "private")?
+    let db = raw_connection("/profile")?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("""
+        INSERT OR REPLACE INTO settings VALUES('legacy/secret','"old-private"'),('plugins.trusted_worker_consents','["revoked"]');
+        INSERT INTO plugin_kv VALUES('sample/secret','token','"sealed-marker"','now'),('sample/settings','lang','"en"','now');
+        INSERT INTO sessions(game_id,started_at,duration_s,origin) VALUES(7,'2026-01-01',10,'playcaddy');
+        INSERT INTO media(owner_guid,role,storage,location,origin) VALUES('a','logo','file','library/a/logo.png','manual'),
+            ('b','cover','external','/secret','manual'),('c','cover','file','library/../secret','manual');
+        """)?
+}
+
+@tag("db_native")
+test "backup exports a verified portable library, dry-runs and restores with a usable safety snapshot" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        backup_fixture()?
+        let config = BackupConfig { dir: "/copies", include_media_list: true }
+        let receipt = create_backup("/profile", config, "2028-01-01T01:02:03Z")?
+        let path = receipt.path
+        assert path == "/copies/PlayCaddyBackup-2028-01-01-01-02-03"
+        assert !std.sys.Fs.exists("$path.tmp")? && !std.sys.Fs.exists("$path/session.bin")?
+        let bytes = std.sys.Fs.read("$path/playcaddy.sqlite")?
+        let exported = std.text.from_utf8_lossy(bytes)
+        assert !exported.contains("sealed-marker") && !exported.contains("old-private")
+        let manifest = std.json.decode<BackupManifest>(std.sys.Fs.read_text("$path/backup-manifest.json")?)?
+        assert manifest.media == .Some(["library/a/logo.png"])
+        assert manifest.files[1].byte_size == bytes.len() && manifest.files[1].sha256 == std.enc.hex_32(std.crypto.sha256(bytes))
+        {
+            let raw = raw_connection("/profile")?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("""
+                INSERT INTO games(id,name) VALUES(12,'New'); DELETE FROM sessions;
+                UPDATE plugin_kv SET value_json='"new-seal"' WHERE plugin_id='sample/secret';
+                UPDATE settings SET value_json='"new-private"' WHERE key='legacy/secret';
+                UPDATE settings SET value_json='["ludusavi"]' WHERE key='plugins.trusted_worker_consents';
+                """)?
+        }
+        std.sys.write_text("/profile/nova.overrides.toml", "scale = 2")?
+        std.sys.write_text("/profile/extra.overrides.toml", "scale = 3")?
+        let preview = preview_restore(path, "/profile")
+        assert preview.errors.is_empty() && preview.backup_games == 2 && preview.current_games == 3
+        assert preview.current_sessions == 0 && preview.backup_sessions == 1 && preview.timestamp == receipt.timestamp
+        assert !std.sys.Fs.exists("/profile/pre-restore.bak.sqlite")?
+        apply_restore(path, "/profile")?
+        assert std.sys.Fs.read_text("/profile/nova.overrides.toml")? == "scale = 1" && !std.sys.Fs.exists("/profile/extra.overrides.toml")?
+        assert std.sys.Fs.read_text("/profile/session.bin")? == "private"
+        assert std.sys.Fs.read_text("/profile/pre-restore.bak.files/extra.overrides.toml")? == "scale = 3"
+        assert preview_restore(path, "/profile").current_games == 2
+        {
+            let db = playcaddy.db.Database.open_readonly("/profile/playcaddy.sqlite")?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_plugin_kv(mut db, "sample/settings", "lang")?.is_some()
+            let .Some(secret) = playcaddy.db.get_plugin_kv(mut db, "sample/secret", "token")? else { fail NotFound {} }
+            assert secret.value_json == std.json.encode("new-seal")
+            assert playcaddy.db.get_setting(mut db, "legacy/secret")? == .Some(std.json.encode("new-private"))
+            assert playcaddy.db.get_setting(mut db, CONSENTS)? == .Some(r#"["ludusavi"]"#)
+        }
+        let safety = playcaddy.db.Database.open_readonly("/profile/pre-restore.bak.sqlite")?
+        defer playcaddy.db.Database.close(move safety)
+        assert playcaddy.db.get_game(mut safety, 12)?.name == "New"
+        assert playcaddy.db.get_setting(mut safety, "backup.last_path")? == .Some(std.json.encode(path))
+    }
+}
+
+@tag("db_native")
+test "backup refuses tampering and collisions, rotates only verified older directories" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        backup_fixture()?
+        let config = BackupConfig { dir: "/copies", keep_count: 1 }
+        let first = create_backup("/profile", config, "2028-02-01T00:00:00Z")?
+        let collision: Option<BackupReceipt> = try create_backup("/profile", config, first.timestamp)
+        assert collision.is_none()
+        let foreign = std.path.join(first.path, "nova.overrides.toml")
+        std.sys.write_text(foreign, "scale = 9")?
+        let before = std.sys.Fs.read("/profile/playcaddy.sqlite")?
+        assert !preview_restore(first.path, "/profile").errors.is_empty()
+        let restored: Option<()> = try apply_restore(first.path, "/profile")
+        assert restored.is_none()
+        assert std.sys.Fs.read("/profile/playcaddy.sqlite")? == before && !std.sys.Fs.exists("/profile/pre-restore.bak.sqlite")?
+        let second = create_backup("/profile", config, "2028-02-02T00:00:00Z")?
+        let third = create_backup("/profile", config, "2028-02-03T00:00:00Z")?
+        assert third.rotated == 1 && !std.sys.Fs.exists(second.path)? && std.sys.Fs.exists(foreign)?
+        let listed = list_backups(config.dir)?
+        assert listed.len() == 1 && listed[0].path == third.path
+        std.sys.Fs.symlink("/profile/session.bin", "/profile/leak.overrides.toml")?
+        let invalid: Option<BackupReceipt> = try create_backup("/profile", config, "2028-02-04T00:00:00Z")
+        assert invalid.is_none()
+        assert !std.sys.Fs.exists("/copies/PlayCaddyBackup-2028-02-04-00-00-00.tmp")?
+        let db = playcaddy.db.Database.open_readonly("/profile/playcaddy.sqlite")?
+        defer playcaddy.db.Database.close(move db)
+        assert playcaddy.db.get_setting(mut db, "backup.last_verified_at")? == .Some(std.json.encode(third.timestamp))
+    }
+}
+
+@tag("db_native")
+test "backup retries interrupted private staging and recovers pre-commit overrides without following links" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        backup_fixture()?
+        let config = BackupConfig { dir: "/copies" }
+        let scratch = "/profile/.backup-private.tmp"
+        std.sys.Fs.create_dir(scratch)?
+        std.sys.write_text("$scratch/playcaddy.sqlite.tmp", "partial")?
+        let backup = create_backup("/profile", config, "2028-01-01T00:00:00Z")?
+        assert !std.sys.Fs.exists(scratch)?
+        let stage = "/profile/.restore.tmp"
+        std.sys.Fs.make_dir_all("$stage/previous")?
+        std.sys.write_text("$stage/previous/nova.overrides.toml", "before")?
+        std.sys.write_text("$stage/playcaddy.sqlite", "uncommitted")?
+        std.sys.write_text("/profile/pre-restore.bak.sqlite.tmp", "partial")?
+        apply_restore(backup.path, "/profile")?
+        assert std.sys.Fs.read_text("/profile/pre-restore.bak.files/nova.overrides.toml")? == "before"
+        assert !std.sys.Fs.exists(stage)?
+        std.sys.Fs.symlink("/profile", stage)?
+        let unsafe_stage: Option<()> = try apply_restore(backup.path, "/profile")
+        assert unsafe_stage.is_none()
+        std.sys.Fs.remove(stage)?
+        std.sys.Fs.symlink("/profile/session.bin", "/profile/pre-restore.bak.sqlite.tmp")?
+        let unsafe_temp: Option<()> = try apply_restore(backup.path, "/profile")
+        assert unsafe_temp.is_none()
+        std.sys.Fs.symlink("/profile", scratch)?
+        let refused: Option<BackupReceipt> = try create_backup("/profile", config, "2028-01-02T00:00:00Z")
+        assert refused.is_none() && std.sys.Fs.read_text("/profile/session.bin")? == "private"
+    }
+}
+
+@tag("db_native")
+test "backup restores over a corrupt or missing library and retains raw recovery files" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        backup_fixture()?
+        let backup = create_backup("/profile", BackupConfig { dir: "/copies" }, "2028-01-01T00:00:00Z")?
+        let live = "/profile/playcaddy.sqlite"
+        std.sys.write_text(live, "damaged")?
+        std.sys.write_text("$live-wal", "old journal")?
+        apply_restore(backup.path, "/profile")?
+        assert std.sys.Fs.read_text("/profile/pre-restore.bak.sqlite")? == "damaged"
+        assert std.sys.Fs.read_text("/profile/pre-restore.bak.files/playcaddy.sqlite-wal")? == "old journal"
+        assert !std.sys.Fs.exists("$live-wal")? && preview_restore(backup.path, "/profile").errors.is_empty()
+        std.sys.Fs.remove(live)?
+        apply_restore(backup.path, "/profile")?
+        assert preview_restore(backup.path, "/profile").current_games == 2
+    }
+}
+
+priv layer DenyOldRotation: std.sys.Fs needs { std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path == "/copies/PlayCaddyBackup-2028-01-01-00-00-00" { fail std.sys.io(.Denied, "locked backup") }
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
+}
+
+@tag("db_native")
+test "backup reports publication even when rotation cannot delete an older copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, DenyOldRotation } {
+        backup_fixture()?
+        let config = BackupConfig { dir: "/copies", keep_count: 1 }
+        let first = create_backup("/profile", config, "2028-01-01T00:00:00Z")?
+        let second = create_backup("/profile", config, "2028-01-02T00:00:00Z")?
+        assert second.rotated == 0 && std.sys.Fs.exists(first.path)?
+        assert preview_restore(second.path, "/profile").errors.is_empty()
+    }
+}
+
+priv layer DenyRestoreCommit: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to == "/profile/playcaddy.sqlite" { fail std.sys.io(.Denied, "locked database") }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+@tag("db_native")
+test "backup failed database replacement rolls back overrides without stranding a stage" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        backup_fixture()?
+        let backup = create_backup("/profile", BackupConfig { dir: "/copies" }, "2028-01-01T12:00:00Z")?
+        std.sys.write_text("/profile/nova.overrides.toml", "scale = 4")?
+        std.sys.write_text("/profile/new.overrides.toml", "scale = 5")?
+        provide { DenyRestoreCommit } {
+            let restored: Option<()> = try apply_restore(backup.path, "/profile")
+            assert restored.is_none()
+        }
+        assert std.sys.Fs.exists("/profile/pre-restore.bak.sqlite")? && !std.sys.Fs.exists("/profile/.restore.tmp")?
+        assert std.sys.Fs.read_text("/profile/nova.overrides.toml")? == "scale = 4"
+        assert std.sys.Fs.read_text("/profile/new.overrides.toml")? == "scale = 5"
+        let db = playcaddy.db.Database.open_readonly("/profile/playcaddy.sqlite")?
+        defer playcaddy.db.Database.close(move db)
+        assert playcaddy.db.get_setting(mut db, "backup.last_path")? == .Some(std.json.encode(backup.path))
+    }
+}
+
+@tag("db_native")
+test "backup worker checks the configured schedule and avoids a second daily copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        backup_fixture()?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        app.save_settings([("backup.schedule", std.json.encode("daily")), ("backup.dir", std.json.encode("/daily"))])?
+        let runner = PluginRunner.new()
+        let script = Mutex.new(Script { says: [] })
+        defer { let _ = Mutex.into_inner(move script) }
+        provide { Scripted(script), NoWeb, TestKeys, NoPlaces } {
+            turns(mut app, mut runner, 1)?
+            std.sys.Clock.sleep(std.time.Duration { ns: 61_000_000_000 })
+            turns(mut app, mut runner, 1)?
+            assert list_backups("/daily")?.len() == 1
+            assert run_backup_command(app.root, .Scheduled(scheduled_config(app)?))? is .NotDue
+            app.save_settings([("backup.schedule", std.json.encode("on_close")), ("backup.dir", std.json.encode("/exit")), ("backup.last_verified_at", std.json.encode(""))])?
+            app.stop_plugins(mut runner)
+            assert list_backups("/exit")?.len() == 1
+        }
+    }
+}

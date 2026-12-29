@@ -936,3 +936,58 @@ pub fn load_mindgame_candidates<T: InstallationFilter>(
     }
     pool
 }
+
+/// Resolve a store's existing copy before filtering a title. A new copy
+/// still requires its name for identity, even with title updates locked.
+pub fn proposed_copy(mut db: Database, plugin: str, item: std.json.Cursor) -> Option<i64> needs { std.sys.Fs } fails { DbError } {
+    let patch = read_patch(item)
+    if known_copy(mut db, plugin, patch)? is .Some(id) { return .Some(id) }
+    if same_title(mut db, plugin, patch)? is .One(id) { return .Some(id) }
+    .None
+}
+
+// One row per installation even for a game known by multiple store ids.
+pub struct StoredInstallation {
+    pub game_id: i64, pub name: str, pub store: str, pub install_directory: str,
+    pub install_size: Option<i64>, pub volume_guid: str,
+}
+
+pub struct VolumeMount {
+    pub volume_guid: str, pub mount_point: str, pub label: str, pub last_seen_at: str,
+}
+
+pub fn installed_games(mut db: Database) -> Vec<StoredInstallation> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(mut db, "SELECT id, name, install_directory, install_size, volume_guid FROM games WHERE is_installed = 1 ORDER BY install_size DESC, id", "storage installations")?
+    let stores = primary_stores(mut db)?
+    let games: Vec<StoredInstallation> = []
+    for r in rows.rows {
+        let game_id = col_i64(r, 0)
+        games.push(StoredInstallation { game_id, name: col_str(r, 1), store: library_plugin(stores.lookup(game_id) ?? "manual"),
+            install_directory: col_str(r, 2), install_size: col_opt_i64(r, 3), volume_guid: col_str(r, 4) })
+    }
+    games
+}
+
+pub fn missing_install_sizes(mut db: Database) -> Vec<(i64, str)> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(mut db, "SELECT id, install_directory FROM games WHERE is_installed = 1 AND install_size IS NULL AND install_directory <> '' ORDER BY id DESC", "unmeasured games")?
+    [(col_i64(r, 0), col_str(r, 1)) for r in rows.rows]
+}
+
+pub fn volume_mounts(mut db: Database) -> Vec<VolumeMount> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(mut db, "SELECT volume_guid, mount_point, label, last_seen_at FROM volume_mounts ORDER BY mount_point", "known volumes")?
+    [VolumeMount { volume_guid: col_str(r, 0), mount_point: col_str(r, 1), label: col_str(r, 2), last_seen_at: col_str(r, 3) } for r in rows.rows]
+}
+
+pub fn record_volume(mut db: Database, volume: VolumeMount) needs { std.sys.Fs } fails { DbError } {
+    let _ = db_exec_params(mut db, "INSERT OR REPLACE INTO volume_mounts(volume_guid,mount_point,label,last_seen_at) VALUES(?,?,?,?)",
+        [val_text(volume.volume_guid), val_text(volume.mount_point), val_text(volume.label), val_text(volume.last_seen_at)], "remember volume")?
+}
+
+/// The caller checks the mount and path before starting its transaction. A
+/// stale scan or move must never overwrite a later edit or reinstall.
+pub fn relink_installation(mut db: Database, game: StoredInstallation, guid: str, dir: str, manual: bool) needs { std.sys.Fs } fails { DbError } {
+    let changed = db_exec_params(mut db, "UPDATE games SET install_directory=?, volume_guid=? WHERE id=? AND is_installed=1 AND install_directory=? AND COALESCE(volume_guid,'')=?",
+        [val_text(dir), val_text(guid), val_i64(game.game_id), val_text(game.install_directory), val_text(game.volume_guid)], "relink installation")?
+    if changed != 1 { fail .TransactionFailed("installation changed") }
+    if manual && game.install_directory != dir { mark_by_hand(mut db, game.game_id, ["install_directory"])? }
+}
