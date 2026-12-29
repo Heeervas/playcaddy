@@ -1,5 +1,8 @@
 local ONE, ALL = 'steam-trailers.fetch', 'steam-trailers.all'
 local DETAILS = 'https://store.steampowered.com/api/appdetails?filters=movies&appids='
+local SAVE = 'steam-trailers.configure'
+local HLS = 'https://video.akamai.steamstatic.com/a/hls.m3u8'
+local MP4 = 'https://video.fastly.steamstatic.com/movie.mp4?token=2'
 local CLIP = 'https://video.akamai.steamstatic.com/store_trailers/%d/microtrailer.mp4'
 
 local function movies(app, ...)
@@ -16,6 +19,7 @@ end
 
 local function shown(body)
     library(owned(7, '990001'))
+    refused['media.import'] = function(p) if p.operation then return 'not_found' end end
     on(DETAILS .. '990001', body or movies('990001', -4, 5, 6))
 end
 
@@ -34,6 +38,7 @@ test('Cyberpunk: two highlighted clips are missing, the third works', function()
     on(DETAILS .. '1091500', movies('1091500', -1, 257474177, 257474177, 257472812, 257081132))
     local tried = {}
     refused['media.import'] = function(p)
+        if p.operation then return 'not_found' end
         tried[#tried + 1] = p.url
         if #tried < 3 then return 'not_found' end
     end
@@ -46,7 +51,8 @@ test('only clip-specific refusals try another movie and at most three', function
     for reason, count in pairs({ bad_media = 3, too_large = 3, offline = 1, cancelled = 1, rate_limited = 1, permission_denied = 1 }) do
         shown(movies('990001', 1, 2, -3, -4))
         local tried = 0
-        refused['media.import'] = function()
+        refused['media.import'] = function(p)
+            if p.operation then return 'not_found' end
             tried = tried + 1
             return reason
         end
@@ -58,7 +64,7 @@ end)
 test('a game of another store is found by the link to its page in Steam', function()
     library({ id = 7, name = 'Moonlit Harbor 2', links = json_array({ { name = 'Steam', url = 'https://store.steampowered.com/app/990001/Moonlit/' } }) })
     on(DETAILS .. '990001', movies('990001', 5))
-    same(view('game.context_actions').payload.actions[1].label, 'Traer el vídeo corto de Steam')
+    same(view('game.context_actions').payload.actions[1].label, 'Traer vídeos y tráiler')
     same(press(ONE).ok, true)
     same(imported.microtrailer, CLIP:format(5))
 end)
@@ -66,7 +72,7 @@ end)
 test('without a page in Steam there is no button, and a press says why', function()
     library({ id = 7, name = 'Moonlit Harbor 2' })
     same(view('game.context_actions'), nil)
-    skips(press(ONE), 'not_applicable', 'no se sabe qué juego de Steam es: no viene de Steam ni tiene un enlace a su página')
+    skips(press(ONE), 'not_applicable', 'No hay una fuente de vídeo pendiente para este juego')
 end)
 
 test('no video, no record, no clip, and the one he has stays', function()
@@ -98,6 +104,7 @@ local function shelve(count)
     games(rows, 7)
     brought = {}
     METHODS['media.import'] = function(p)
+        if p.operation then error('not_found', 0) end
         assert(p.role == 'microtrailer')
         brought[p.game_id] = p.url
         return { ok = true, accepted = true, imported = true, media_id = 1 }
@@ -129,17 +136,17 @@ local function rows_shown()
     return { rows[2].value, rows[3].value }
 end
 
-test('the button of the card brings one for each game that has no video at all', function()
+test('the card fills missing roles independently', function()
     local rows = shelve(20)
     rows[2].media = json_array({ { id = 1, role = 'trailer' } })
     rows[3].media = json_array({ { id = 1, role = 'microtrailer' } })
     rows[4].media = json_array({ { id = 1, role = 'cover' } })
     rows[5].sources = json_array()
-    assert(view('settings.steam-trailers').payload.text:find('2 MB', 1, true))
+    assert(view('settings.steam-trailers').more[1].payload.text:find('2 MB', 1, true))
     same(press(ALL).ok, true)
     same(work().ok, true)
-    same({ brought[1], brought[2], brought[3], brought[4], brought[5], brought[20] }, { CLIP:format(1), nil, nil, CLIP:format(4), nil, CLIP:format(20) })
-    same(rows_shown(), { '17', '0' })
+    same({ brought[1], brought[2], brought[3], brought[4], brought[5], brought[20] }, { CLIP:format(1), CLIP:format(2), nil, CLIP:format(4), nil, CLIP:format(20) })
+    same(rows_shown(), { '18', '1' })
 end)
 
 test('it keeps the pace of the store, and a game without a clip does not stop the others', function()
@@ -172,7 +179,7 @@ test('without the web it stops and says so, and another press goes on with those
     clock = clock + 60
     press(ALL)
     same(work().ok, true)
-    same(rows_shown(), { '3', '0' })
+    same(rows_shown(), { '3', '9' })
 end)
 
 test('the library uses runner-ups too and kept files are not new downloads', function()
@@ -195,6 +202,119 @@ test('nothing is missing', function()
     press(ALL)
     same(work().ok, true)
     same(rows_shown(), { '0', '0' })
+end)
+
+
+local function configure(values)
+    values.action_id = SAVE
+    return json_decode(action_invoke(json_encode(values)))
+end
+
+test('native path fields and quality actions persist atomically and reject bad input', function()
+    shown()
+    local card = view('settings.steam-trailers')
+    same(card.payload.rows[1].value, '720p')
+    same(card.more[2].payload.actions[1].on, true)
+    local values = { quality = '1080p', ffmpeg_path = 'C:\\Media Tools\\ffmpeg.exe', ytdlp_path = 'D:/yt-dlp.exe', youtube_fallback = false }
+    same(configure(copy(values)).ok, true)
+    same(kv.config, values)
+    for _, bad in ipairs({ { quality = '4k' }, { youtube_fallback = 1 }, { ffmpeg_path = 'ffmpeg.exe' },
+        { ffmpeg_path = 'C:/cmd.exe' }, { ytdlp_path = 'C:/../yt-dlp.exe' } }) do
+        same(configure(bad).ok, false)
+        same(kv.config, values)
+    end
+    initialize(json_encode({ settings = values }))
+    same(press(SAVE .. '.youtube').ok, true)
+    same(kv.config.youtube_fallback, true)
+    initialize('{"settings":{}}')
+    same(press(SAVE .. '.micro_only').ok, true)
+    same(kv.config.ffmpeg_path, '')
+    same(kv.config.ytdlp_path, '')
+    same(kv.config.quality, 'micro_only')
+end)
+
+local function track_imports(failure)
+    local calls = {}
+    refused['media.import'] = nil
+    METHODS['media.import'] = function(p)
+        calls[#calls + 1] = p
+        if p.operation then
+            same(p.operation, 'media.import_trailer')
+            same(p.role, 'trailer')
+            assert(not p.ffmpeg_path and not p.ytdlp_path)
+        end
+        if failure and failure(p) then error('not_found', 0) end
+        return { ok = true, imported = true }
+    end
+    return calls
+end
+
+test('clip before direct MP4 across movies, then bounded HLS, then official YouTube', function()
+    for _, quality in ipairs({ 'micro_only', '720p', '1080p' }) do
+        shown()
+        local data = json_decode(web[1].body)
+        data['990001'].data.movies[1].mp4 = { max = MP4 }
+        web[1].body = json_encode(data)
+        row.links = json_array({ { url = 'https://youtu.be/aB_23-67890' } })
+        press(SAVE .. '.' .. quality)
+        local calls = track_imports()
+        same(press(ONE).ok, true)
+        same(calls[1].role, 'microtrailer')
+        same(#calls, quality == 'micro_only' and 1 or 2)
+        if quality ~= 'micro_only' then
+            same(calls[2].url, MP4)
+            calls = track_imports(function(p) return p.url == MP4 end)
+            same(press(ONE).ok, true)
+            same(#calls, 3)
+            same(calls[3].hls_url, HLS)
+            same(calls[3].quality, quality)
+            calls = track_imports(function(p) return p.url == MP4 or p.hls_url end)
+            same(press(ONE).ok, true)
+            same(calls[4].youtube_id, 'aB_23-67890')
+        end
+    end
+end)
+
+test('missing tools keep the microtrailer and a non-Steam skip is calm', function()
+    shown()
+    local calls = track_imports(function(p) return p.operation end)
+    same(press(ONE).message, 'Steam ha puesto el vídeo corto')
+    same(calls[2].quality, '720p')
+    library({ id = 7, links = json_array({ { url = 'https://www.youtube.com/watch?v=aB_23-67890' } }) })
+    same(press(ONE).status, 'skipped')
+    same(calls[3].youtube_id, 'aB_23-67890')
+    assert(view('settings.steam-trailers').more[1].payload.text:find('Configura la ruta', 1, true))
+    press(SAVE .. '.youtube')
+    same(view('game.context_actions'), nil)
+    press(SAVE .. '.youtube')
+    row.links[1].url = row.links[1].url .. '&list=more'
+    same(view('game.context_actions'), nil)
+end)
+
+test('GOG and authenticated RAWG movies precede YouTube', function()
+    library({ id = 7, sources = json_array({ { plugin_id = 'gog-library', store_game_id = '43' } }),
+        links = json_array({ { url = 'https://rawg.io/games/faro' }, { url = 'https://youtu.be/aB_23-67890' } }) })
+    local calls = track_imports()
+    on('https://api.gog.com/products/43', '{"id":43,"videos":[{"url":"https://videos.gog-statics.com/43.mp4"}]}')
+    same(press(ONE).ok, true)
+    same(calls[1].url, 'https://videos.gog-statics.com/43.mp4')
+    web[1].body, keys.rawg = '{}', true
+    on('https://api.rawg.io/api/games/faro/movies', '{"results":[{"data":{"max":"https://media.rawg.io/43.mp4"}}]}')
+    same(press(ONE).ok, true)
+    same(asked[3].auth_handle, 'handle-rawg')
+    same(calls[2].url, 'https://media.rawg.io/43.mp4')
+end)
+
+test('batch downloads the full trailer for a game already holding a clip', function()
+    local rows = shelve(2)
+    rows[1].media = json_array({ { role = 'microtrailer' } })
+    rows[2].media = json_array({ { role = 'microtrailer' }, { role = 'trailer' } })
+    local calls = track_imports()
+    press(ALL)
+    same(work().ok, true)
+    same(#calls, 1)
+    same(calls[1].game_id, 1)
+    same(calls[1].hls_url, HLS)
 end)
 
 finish_tests()

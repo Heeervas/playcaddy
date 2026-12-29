@@ -1,0 +1,236 @@
+/// Protocol v1: media.import_trailer is an operation on media.import. It therefore
+/// goes through the broker, refresh scope, live locks and the normal media writer.
+namespace playcaddy.app
+
+priv struct TrailerWait {
+    ticket: u64, id: jsonrpc.Id, ask: MediaAsk, master: str, height: u64,
+}
+
+priv struct TrailerStreams { video: str, audio: str = "" }
+
+priv fn trailer_tool(path: str, name: str) -> bool needs { std.sys.Fs } {
+    if !(name is "ffmpeg" | "yt-dlp") || !on_a_drive(path) || !cli_path(path) { return false }
+    let .Ok(parent) = (try std.path.parent(path)) else { return false }
+    let leaf = path.replace("\\", "/").split("/")
+    let file = leaf[leaf.len() - 1].ascii_lower_str()
+    if file != "$name.exe" && file != name { return false }
+    safe_game_directory(parent) && (try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind == .File
+}
+
+/// The executable must come from the user's file field, not a path in plugin KV
+/// or a child-supplied argument. Never search the plugin's working directory.
+priv fn trailer_program(settings: std.json.Cursor, key: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = settings.str_or(key, "") ?? ""
+    if !path.is_empty() { return if trailer_tool(path, name) { .Some(path) } else { .None } }
+    for folder in ["C:/Program Files/$name/bin", "C:/Program Files/$name", "C:/$name/bin", "C:/$name"] {
+        let candidate = std.path.join(folder, "$name.exe")
+        if trailer_tool(candidate, name) { return .Some(candidate) }
+    }
+    .None
+}
+
+priv fn youtube_id(id: str) -> bool {
+    id.len() == 11 && only(id, { c => letter_or_digit(c) || c is '_' | '-' })
+}
+
+priv fn trailer_playlist(m: playcaddy.model.PluginManifest, url: str) -> bool {
+    if url.contains("\"") || playcaddy.plugins.authorize_https(m, url).is_none() { return false }
+    let host = host_of(url)
+    (host is "video.akamai.steamstatic.com" | "video.fastly.steamstatic.com" | "cdn.akamai.steamstatic.com" |
+        "cdn.cloudflare.steamstatic.com" | "videos.gog-statics.com" | "media.rawg.io") && url.split("?")[0].ends_with(".m3u8")
+}
+
+priv fn playlist_uri(m: playcaddy.model.PluginManifest, master: str, uri: str) -> Option<str> {
+    if uri.is_empty() || uri.starts_with("-") || uri.starts_with("//") { return .None }
+    let url = uri.clone()
+    if !uri.contains(":") {
+        let path = master.split("?")[0].clone()
+        let at = path.rfind("/") ?? 0
+        url = if uri.starts_with("/") { "https://${host_of(master)}$uri" } else { "${path[..at]}/$uri" }
+    }
+    if trailer_playlist(m, url) { .Some(url) } else { .None }
+}
+
+/// HLS attribute values can be quoted lists (notably CODECS).
+priv fn hls_attr(line: str, key: str) -> str {
+    let start = (line.find(":") ?? 0) + 1
+    let quoted = false
+    for i in start..=line.len() {
+        if i < line.len() && line.byte(i) == '"' { quoted = !quoted }
+        if quoted || (i < line.len() && line.byte(i) != ',') { continue }
+        let pair = line[start..i].trim()
+        if pair.starts_with("$key=") {
+            let value = pair[key.len() + 1..].clone()
+            if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") { return value[1..value.len() - 1].clone() }
+            return value
+        }
+        start = i + 1
+    }
+    ""
+}
+
+/// Pick the highest bounded H.264 rendition, retaining a separate audio group
+/// when the selected playlist doesn't carry the sound itself.
+priv fn trailer_variant(m: playcaddy.model.PluginManifest, master: str, body: str, cap: u64) -> Option<TrailerStreams> {
+    if !trailer_playlist(m, master) || body.len() > 131_072 || !body.starts_with("#EXTM3U") { return .None }
+    let lines = body.lines()
+    let best: u64 = 0
+    let group = ""
+    let video = ""
+    for i in 0..lines.len() - 1 {
+        let line = lines[i]
+        if !line.starts_with("#EXT-X-STREAM-INF:") { continue }
+        let size = hls_attr(line, "RESOLUTION").split("x")
+        if size.len() != 2 { continue }
+        let height = std.num.parse_u64(size[1]) ?? 0
+        let codecs = hls_attr(line, "CODECS")
+        if height <= best || height > cap || (!codecs.is_empty() && !codecs.contains("avc1")) { continue }
+        let .Some(url) = playlist_uri(m, master, lines[i + 1]) else { continue }
+        best = height
+        video = url
+        group = hls_attr(line, "AUDIO")
+    }
+    if best == 0 { return .None }
+    if group.is_empty() { return .Some(TrailerStreams { video }) }
+    for line in lines {
+        if line.starts_with("#EXT-X-MEDIA:") && hls_attr(line, "TYPE") == "AUDIO" && hls_attr(line, "GROUP-ID") == group {
+            let uri = hls_attr(line, "URI")
+            if uri.is_empty() { return .Some(TrailerStreams { video }) }
+            return .Some(TrailerStreams { video, audio: playlist_uri(m, master, uri)? })
+        }
+    }
+    .None
+}
+
+priv fn trailer_mib(height: u64) -> u64 { if height == 1080 { 220 } else { 120 } }
+
+priv fn trailer_args(streams: TrailerStreams, height: u64, output: str) -> Vec<str> {
+    let args: Vec<str> = ["-nostdin", "-y", "-loglevel", "error"]
+    for url in [streams.video.clone(), streams.audio.clone()] {
+        if url.is_empty() { continue }
+        args.append_cloned(["-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-f", "hls", "-i", url.clone()])
+    }
+    let audio = if streams.audio.is_empty() { "0:a:0" } else { "1:a:0" }
+    args.append_cloned(["-map", "0:v:0", "-map", audio, "-t", "180", "-fs", "${trailer_mib(height) * 1048576}",
+        "-c", "copy", "-movflags", "+faststart", output.clone()])
+    args
+}
+
+priv fn youtube_args(id: str, height: u64, ffmpeg: str, output: str) -> Vec<str> {
+    let format = "bestvideo[height<=$height][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=$height][ext=mp4]/best[height<=$height]"
+    ["--ignore-config", "--no-plugin-dirs", "--no-remote-components", "--no-playlist", "--no-exec", "--no-cache-dir", "--no-progress",
+        "--max-filesize", "${trailer_mib(height)}M", "-f", format, "--merge-output-format", "mp4",
+        "--ffmpeg-location", ffmpeg.clone(), "-o", output.replace("%", "%%"), "https://www.youtube.com/watch?v=$id"]
+}
+
+priv fn trailer_output(file: str, limit: u64) -> Result<Vec<u8>, playcaddy.plugins.Refusal> needs { std.sys.Fs } {
+    let .Ok(stat) = (try std.sys.Fs.lstat(file)) else { return .Err(.BadMedia) }
+    if stat.kind != .File || stat.len < 16 { return .Err(.BadMedia) }
+    if stat.len > limit { return .Err(.TooLarge) }
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(file, limit)) else { return .Err(.Failed) }
+    let body = std.bytes.Bytes.into_vec(move bytes)
+    if body.len() != stat.len || video_extension(body) != .Some("mp4") { return .Err(.BadMedia) }
+    let size = body[0].to_u64() * 16777216 + body[1].to_u64() * 65536 + body[2].to_u64() * 256 + body[3].to_u64()
+    if size < 16 || size > body.len() { return .Err(.BadMedia) }
+    .Ok(move body)
+}
+
+priv fn trailer_allowed(app: AppRuntime, w: playcaddy.db.PluginWriter, game: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only || media_locked(app, game, "trailer")? { return false }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.db.may_place_media(mut db, w, game, "trailer") catch { _ => fail AppError.Database }
+}
+
+/// No connection crosses this boundary. The fresh working directory also owns
+/// yt-dlp fragments and merge intermediates; a timeout discards the whole set.
+priv fn run_trailer(root: str, ffmpeg: str, downloader: str, streams: TrailerStreams, height: u64, job: i64, timeout: u32)
+    -> Result<Vec<u8>, playcaddy.plugins.Refusal> needs { std.sys.Fs, std.sys.Clock, Programs } {
+    let dir = std.path.join(root, "trailer-$job-${std.sys.Clock.now()}")
+    if !safe_game_directory(root) || (try std.sys.Fs.create_dir(dir)).is_err() { return .Err(.Failed) }
+    defer { if (try std.sys.Fs.remove_tree(dir)).is_err() { diag(root, "media", "trailer cleanup failed", true) } }
+    let output = std.path.join(dir, "VideoTrailer.mp4")
+    let step = playcaddy.model.RecipeStep {
+        phase: .BeforeLaunch, directory: dir.clone(), timeout_ms: timeout,
+        executable: if downloader.is_empty() { ffmpeg.clone() } else { downloader.clone() },
+        arguments: if downloader.is_empty() { trailer_args(streams, height, output) } else { youtube_args(streams.video, height, ffmpeg, output) },
+    }
+    match Programs.run_contained(step, job) {
+        .Exited(0) => trailer_output(output, trailer_mib(height) * 1048576),
+        .Cancelled => .Err(.Cancelled),
+        .Timeout | .Unavailable | .Exited(_) => .Err(.NotFound),
+    }
+}
+
+priv fn finish_trailer(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, ask: MediaAsk, height: u64, streams: TrailerStreams, youtube: bool)
+    -> HostAnswer needs { std.sys.Fs, std.sys.Clock, Programs, PluginKeys } fails { AppError } {
+    let .Job(job) = run.purpose else { return .Refuse(.NotNow) }
+    let writer = job_writer(app, run, job)
+    if !trailer_allowed(app, writer, ask.game_id)? { return .Reply(KEPT.clone()) }
+    let saved = told_settings(app, run.manifest)?
+    let settings = std.json.Cursor.new(saved)
+    let .Some(ffmpeg) = trailer_program(settings, "ffmpeg_path", "ffmpeg") else { return .Refuse(.NotFound) }
+    let downloader = ""
+    if youtube {
+        let .Some(path) = trailer_program(settings, "ytdlp_path", "yt-dlp") else { return .Refuse(.NotFound) }
+        downloader = path
+    }
+    let now = std.sys.Clock.now()
+    if now + SECOND >= run.deadline { return .Refuse(.NotNow) }
+    let ms = std.num.min(90_000, (run.deadline - now - SECOND) / 1_000_000).to_u32()
+    let result = run_trailer(app.root, ffmpeg, downloader, streams, height, job.id, ms)
+    let bytes = match move result { .Ok(data) => move data, .Err(reason) => return .Refuse(reason) }
+    if media_locked(app, ask.game_id, "trailer")? { return .Reply(KEPT.clone()) }
+    store_media(app, run, mut runner, ask, move bytes)?
+}
+
+priv fn import_trailer(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, w: playcaddy.db.PluginWriter, id: jsonrpc.Id, c: std.json.Cursor)
+    -> Option<HostAnswer> needs { std.sys.Fs, std.sys.Clock, Programs, PluginKeys, PluginWeb } fails { AppError } {
+    let ask = MediaAsk { game_id: c.i64_or("game_id", 0) ?? 0, role: c.str_or("role", "") ?? "", key: c.str_or("idempotency_key", "") ?? "" }
+    let quality = c.str_or("quality", "") ?? ""
+    let master = c.str_or("hls_url", "") ?? ""
+    let yt = c.str_or("youtube_id", "") ?? ""
+    if ask.role != "trailer" || ask.game_id <= 0 || ask.key.is_empty() || ask.key.len() > MAX_KEY || !(quality is "720p" | "1080p")
+        || master.is_empty() == yt.is_empty() || field_of(c, "ffmpeg_path").is_some() || field_of(c, "ytdlp_path").is_some() {
+        return .Some(.Refuse(.InvalidParams))
+    }
+    let height: u64 = if quality == "1080p" { 1080 } else { 720 }
+    let m = run.manifest
+    if !playcaddy.plugins.allows(m, "tool.run", "ffmpeg") || !m.settings.any({ f => f.key == "ffmpeg_path" && f.kind == .File }) {
+        return .Some(.Refuse(.PermissionDenied))
+    }
+    if !yt.is_empty() {
+        if !youtube_id(yt) { return .Some(.Refuse(.InvalidParams)) }
+        if !playcaddy.plugins.allows(m, "tool.run", "yt-dlp") || !playcaddy.plugins.allows(m, "http.request", "www.youtube.com")
+            || !m.settings.any({ f => f.key == "ytdlp_path" && f.kind == .File }) {
+            return .Some(.Refuse(.PermissionDenied))
+        }
+        return .Some(finish_trailer(app, run, mut runner, ask, height, TrailerStreams { video: yt }, true)?)
+    }
+    if !trailer_playlist(m, master) { return .Some(.Refuse(.HostNotAllowed)) }
+    if !trailer_allowed(app, w, ask.game_id)? { return .Some(.Reply(KEPT.clone())) }
+    // Don't request even the master when there is no usable program.
+    let saved = told_settings(app, m)?
+    if trailer_program(std.json.Cursor.new(saved), "ffmpeg_path", "ffmpeg").is_none() { return .Some(.Refuse(.NotFound)) }
+    let ticket = PluginWeb.ask(WebRequest { url: master.clone(), max_bytes: 131_072 })
+    run.trailer = .Some(TrailerWait { ticket, id: id.clone(), ask, master, height })
+    .None
+}
+
+priv fn poll_trailer(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner)
+    needs { std.sys.Fs, std.sys.Clock, Programs, PluginKeys, PluginWeb } {
+    let .Some(wait) = run.trailer else { return }
+    let .Some(reply) = PluginWeb.answer(wait.ticket) else { return }
+    let answer: HostAnswer = .Refuse(.NotFound)
+    if reply is .Answer { status: 200, body, .. } && body.len() <= 131_072 {
+        let text = std.text.from_utf8_slice(body) ?? ""
+        if trailer_variant(run.manifest, wait.master, text, wait.height) is .Some(streams) {
+            answer = finish_trailer(app, run, mut runner, wait.ask, wait.height, streams, false) ?? .Refuse(.Failed)
+        }
+    }
+    match answer {
+        .Reply(result) => run.talk.reply(wait.id, result),
+        .Refuse(reason) => run.talk.refuse(wait.id, reason),
+    }
+    run.trailer = .None
+}
