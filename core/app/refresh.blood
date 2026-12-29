@@ -99,7 +99,7 @@ priv fn refresh_provider(m: playcaddy.model.PluginManifest, kind: RefreshKind, w
     let metadata = m.id.ends_with("-metadata") && m.activation_actions.contains("${m.id}.refresh")
     if metadata && m.capabilities.contains("games.propose") && wanted.fields.any({ key => selected_source(kind, m.id, key) }) { return true }
     let media = metadata || m.id is "steamgriddb" | "steam-trailers" | "extra-metadata"
-    media && m.capabilities.contains("media.import") && wanted.roles.any({ role => selected_source(kind, m.id, role) })
+    media && m.capabilities.contains("media.import") && wanted.roles.any({ role => selected_source(kind, m.id, role) && (role != "icon" || offers_search(m, role)) })
 }
 
 /// Caller order wins. Otherwise local files first, then dedicated art sources,
@@ -251,6 +251,7 @@ priv fn refresh_step(job: playcaddy.model.JobRecord) -> Option<RefreshStep> {
 priv struct RefreshCursor {
     status: RefreshBatchStatus, providers: Vec<str>, at: u64 = 0, job: i64 = 0,
     visits: Vec<RefreshVisit> = [],
+    first_roles: Vec<str> = [],
     changed: bool = false, trouble: bool = false, first_job: i64 = 0,
 }
 
@@ -324,6 +325,11 @@ priv fn queue_refresh_step(mut db: bsqlite.Database, mut cursor: RefreshCursor, 
         step.fields = visit.fields.clone()
         step.roles = visit.roles.clone()
     }
+    // A continuation may start halfway through its first game. Later games
+    // always use the original visits, even after a restart.
+    if index == 0 && !cursor.first_roles.is_empty() {
+        step.roles.retain { role => cursor.first_roles.contains(role) }
+    }
     cursor.status.current_provider = provider.clone()
     step.completed = index
     step.label = "${cursor.status.kind_label} ($index/${step.total}) · ${cursor.status.current_game} $provider"
@@ -343,9 +349,12 @@ priv fn store_covered(mut db: bsqlite.Database, plugin: str, first_job: i64) -> 
         [.Int(first_job), sql_text(playcaddy.jobs.LIBRARY_SYNC), sql_text(plugin)])?.rows.is_empty()
 }
 
-priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshBatchPlan) -> RefreshBatchHandle
+priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshBatchPlan, first_roles: Vec<str> = []) -> RefreshBatchHandle
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, AppError } {
     let key = refresh_key(req)
+    if !first_roles.is_empty() {
+        key.push("/${plan.game_ids.get(0) ?? 0}/${std.json.encode(first_roles)}")
+    }
     let active = db.query_params("SELECT payload_json FROM jobs WHERE idempotency_key=?", [sql_text(key)])?
     if active.get(0) is .Some(row) {
         let body = std.json.Cursor.new(row.vals[0].as_str() ?? "").str_or("body", "") catch { _ => fail AppError.Jobs }
@@ -365,7 +374,7 @@ priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshB
     let next = db.query("SELECT COALESCE(MAX(id),0)+1 FROM jobs")?.rows[0].vals[0].as_i64() ?? { fail AppError.Jobs }
     let batch = "refresh-$next"
     let total = if store_refresh(req) { providers.len() } else { plan.total }
-    let cursor = RefreshCursor { status: RefreshBatchStatus { batch_id: batch.clone(), kind_label: refresh_label(req), total }, providers, first_job: next }
+    let cursor = RefreshCursor { status: RefreshBatchStatus { batch_id: batch.clone(), kind_label: refresh_label(req), total }, providers, first_job: next, first_roles: first_roles.clone() }
     let start: u64 = 0
     while start < plan.game_ids.len() {
         let end = std.num.min(start + PAGE_SIZE, plan.game_ids.len())
@@ -390,13 +399,20 @@ priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshB
 
 pub fn AppRuntime.enqueue_refresh_batch(mut app: AppRuntime, req: RefreshKind) -> RefreshBatchHandle
     needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    enqueue_refresh(mut app, req, [])?
+}
+
+priv fn enqueue_refresh(mut app: AppRuntime, req: RefreshKind, first_roles: Vec<str>) -> RefreshBatchHandle
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     if app.read_only { fail AppError.InvalidAction }
     let plan = app.plan_refresh_batch(req)?
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN") catch { _ => fail AppError.Jobs }
     errdefer { let _ = try db.exec("ROLLBACK") }
-    let handle = begin_refresh(mut db, req, plan) catch {
+    // A deleted first game must not shift its partial mask onto another game.
+    let apply_mask = req is .ImagesOnly { scope: .Games(ids), .. } && !ids.is_empty() && plan.game_ids.get_view(0) is .Some(first) && first == ids[0]
+    let handle = begin_refresh(mut db, req, plan, if apply_mask { first_roles } else { [] }) catch {
         AppError.InvalidAction => fail AppError.InvalidAction,
         _ => fail AppError.Jobs,
     }
@@ -554,6 +570,11 @@ priv fn prepare_refresh(app: AppRuntime, job: playcaddy.model.JobRecord) -> Opti
     // Unprioritized and already-queued batches can still carry the whole selection.
     step.fields.retain { key => refresh_supplies(job.plugin, key) }
     step.roles.retain { role => refresh_supplies(job.plugin, role) }
+    // Older versions supply the other three roles but have no icon support.
+    if step.roles.contains("icon") {
+        let capable = installed(app, job.plugin) is .Ready(m) && offers_search(m, "icon")
+        if !capable { step.roles.retain { role => role != "icon" } }
+    }
     let allowed = available_refresh(app, step, job.plugin)?
     step.fields = allowed.fields
     step.roles = allowed.roles

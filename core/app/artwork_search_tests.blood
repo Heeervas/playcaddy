@@ -1,0 +1,116 @@
+namespace playcaddy.app
+
+@tag("db_native")
+test "pr24 artwork search refuses job authority, only paces its provider and applies a verified original once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces } {
+        let app = web_profile()?
+        let path = "/plugins/lootlog/plugin.toml"
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, text.replace("events = []", "events = [\"media.search_requested.icon\"]").replace("\"games.propose\"", "\"games.propose\", \"launch.request\", \"jobs.schedule\""))?
+        let row = art_row("17").replace("cdn.example", "one.example").replace("cover", "icon").replace("600", "128").replace("900", "128").replace("\n", "")
+        let result = art_reply([row, art_row("18").replace("cover", "icon").replace("600", "128").replace("900", "128").replace("\n", "")])
+        let answer = "{\"jsonrpc\":\"2.0\",\"id\":\"work-0\",\"result\":$result}\n"
+        let at = std.time.wall_ns() / 1_000_000_000 + 30
+        let script = Mutex.new(Script { says: [READY, bring("icon", "raw"), call("games.propose", r#"{"idempotency_key":"attempt","game_id":7,"fields":{"description":"no"}}"#),
+            call("launch.request", r#"{"idempotency_key":"attempt","game_id":7}"#), call("jobs.enqueue", r#"{"idempotency_key":"attempt","kind":"other"}"#), call("kv.set", r#"{"idempotency_key":"attempt","key":"other","value":42}"#),
+            call("kv.set", r#"{"idempotency_key":"attempt","key":"next_request","value":{"at":30,"extra":42}}"#),
+            call("kv.set", "{\"key\":\"next_request\",\"value\":{\"at\":$at},\"idempotency_key\":\"turn\"}"), call("kv.get", r#"{"key":"next_request"}"#), answer] })
+        defer { let _ = Mutex.into_inner(move script) }
+        // 128 square RGBA pixels with a single white pixel on transparent black.
+        let icon = std.enc.hex_decode_vec("89504e470d0a1a0a0000000d4948445200000080000000800806000000c33e61cb000000584944415478daedc1310100000c0220fb97d6b5d803a427000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f06b307b03fd3c65a4200000000049454e44ae426082")?
+        assert playcaddy.media.validate_artwork_bytes("icon", icon).is_some()
+        let web = Mutex.new(WebScript { replies: [page(302, [("location", "https://bad.example/x")], ""), page(200, [], "broken"),
+            .Answer { status: 200, headers: [], body: icon.clone() }, .Answer { status: 200, headers: [], body: icon.clone() }] })
+        defer { let _ = Mutex.into_inner(move web) }
+        let r = PluginRunner.new()
+        provide { Scripted(script), Served(web) } {
+            r.picker_command(mut app, .Open { generation: 1, scope: .Game(7), single: "icon", prefs: default_refresh_prefs(), save: false })
+            turns(mut app, mut r, 22)?
+            let told = script.with { s => s.told.clone() }
+            assert !r.busy() && told.len() == 11 && told[1].contains("media.search") && told[1].contains("\"game_id\":7")
+            for i in 2u64..8 { assert told[i].contains("error") }
+            assert told[8].contains("accepted") && told[9].contains("asked") && stored(app, "other")?.is_empty()
+            assert app.metadata(7)?.game.description.is_empty() && web.with({ w => w.asked.is_empty() })
+            let .Page(grid) = r.picker_events.get(1)? else { fail NotFound {} }
+            assert grid.tiles.len() == 1 && grid.tiles[0].caption == "128×128 · Loot Log"
+            let token = grid.tiles[0].token
+            r.picker_command(mut app, .Preview(token))
+            turns(mut app, mut r, 1)?
+            assert r.preview is .Some(preview) && preview.bytes.is_empty()
+            r.picker_command(mut app, .Pick(token))
+            turns(mut app, mut r, 1)?
+            assert r.picker_events[2] is .Error(1, _) && r.take_change().is_none()
+            {
+                let db = raw_connection(app.root)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("CREATE TRIGGER no_icon BEFORE INSERT ON media BEGIN SELECT RAISE(ABORT, 'full'); END")?
+            }
+            r.picker_command(mut app, .Pick(token))
+            turns(mut app, mut r, 1)?
+            assert r.picker_events[3] is .Error(1, _) && r.take_change().is_none()
+            assert std.sys.Fs.list("/profile/media/library/aaaaaaaa-0000-4000-8000-000000000001")?.is_empty()
+            {
+                let db = raw_connection(app.root)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("DROP TRIGGER no_icon")?
+            }
+            r.picker_command(mut app, .Pick(token))
+            r.picker_command(mut app, .Pick(token))
+            turns(mut app, mut r, 2)?
+            assert r.picker_events[4] is .Done(1, counts) && counts.chosen == 1 && counts.failed == 2
+            r.picker_command(mut app, .Pick(token))
+            assert web.with({ w => w.sent.clone() }) == ["https://one.example/s.png", "https://one.example/17.png", "https://one.example/17.png", "https://one.example/17.png"]
+            let .Some(change) = r.take_change() else { fail NotFound {} }
+            assert change.pictures.len() == 1 && change.pictures[0].1 == "icon" && std.sys.Fs.read(change.pictures[0].2)? == icon
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let stamp = slot_stamp(mut db, PickerStep { generation: 1, game_id: 7, role: "icon" })?
+            assert stamp.origin == "playcaddy" && stamp.owner == "hand"
+        }
+    }
+}
+
+@tag("db_native")
+test "pr24 manual artwork splits facts and videos and persists a single masked continuation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = refresh_profile()?
+        let prefs = default_refresh_prefs()
+        prefs.missing_only = false
+        for f in mut prefs.fields { f.enabled = f.field_key is "cover" | "logo" | "description" | "trailer" }
+        let (roles, rest) = split_picker(prefs)
+        assert roles == ["cover", "logo"]
+        let background = requested(build_refresh_request(rest, .AllLibrary))
+        assert background.fields == ["description"] && background.roles == ["trailer", "microtrailer"]
+        let script = Mutex.new(Script { says: [READY, WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let r = PluginRunner.new()
+        provide { Scripted(script) } {
+            app.queue.pause_background_for_game()
+            r.picker_command(mut app, .Open { generation: 3, scope: .Games([7, 8]), single: "", prefs: prefs.clone(), save: true })
+            turns(mut app, mut r, 1)?
+            assert app.waiting == 1 && r.picker_events[0] is .Saved(saved) && saved == prefs
+            let .Page(first) = r.picker_events.get(1)? else { fail NotFound {} }
+            assert first.game_id == 7 && first.role == "cover"
+            r.picker_command(mut app, .Skip(first.key))
+            turns(mut app, mut r, 1)?
+            let .Page(second) = r.picker_events.get(3)? else { fail NotFound {} }
+            assert second.game_id == 7 && second.role == "logo"
+            r.picker_command(mut app, .Auto(first.key))
+            assert app.waiting == 1
+            r.picker_command(mut app, .Auto(second.key))
+            assert app.waiting == 2 && r.picker.is_none()
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            let rows = db.query("SELECT payload_json FROM jobs WHERE kind='metadata.resolve' ORDER BY id")?
+            let steps: Vec<RefreshStep> = []
+            for row in rows.rows {
+                let body = std.json.Cursor.new(row.vals[0].as_str() ?? "").str_or("body", "")?
+                steps.push(std.json.decode<RefreshStep>(body)?)
+            }
+            assert steps.len() == 2 && steps[0].fields == ["description"] && steps[0].roles.is_empty()
+            assert steps[1].game_id == 7 && steps[1].roles == ["logo"] && steps[1].fields.is_empty()
+            let cursor = cursor_for(mut db, steps[1].refresh_batch)?
+            assert cursor.status.total == 2 && cursor.first_roles == ["logo"] && cursor.visits[0].roles == ["cover", "logo"]
+        }
+    }
+}

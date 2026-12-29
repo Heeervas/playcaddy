@@ -1,0 +1,132 @@
+namespace playcaddy.renderer
+
+pub const PICKER_LIMIT: u64 = 12
+pub const PICKER_ROLES: [str; 4] = ["cover", "background", "logo", "icon"]
+pub const PICKER_LABELS: [str; 4] = ["Elegir portada", "Elegir fondo", "Elegir logo", "Elegir icono"]
+
+pub struct PickerCard { pub token: u64, pub caption: str, pub fit: str }
+pub struct PickerView {
+    pub generation: u32 = 0, pub key: u64 = 0, pub game_id: i64 = 0, pub slot: u64 = 0,
+    pub title: str = "", pub progress: str = "", pub cards: Vec<PickerCard> = [],
+    pub searching: bool = true, pub applying: bool = false, pub error: str = "",
+    pub scroll: ScrollMetrics = ScrollMetrics {}, pub failed: Set<u64> = [],
+}
+
+// The current image is a separate, pinned tile. On a tall screen give the
+// cards more room rather than promising more visible images than the cache.
+@derive(Copy)
+pub struct PickerGrid { pub columns: u64, pub pitch: f32, pub width: f32, pub height: f32 }
+
+pub fn picker_grid(window: ui.Size, slot: u64) -> PickerGrid {
+    let room = std.f32.max(1.0, drawer_width(window.w) - 1.0 - 2.0 * DRAWER_PAD - TRACK)
+    let wide = slot == 1 || slot == 2
+    let min: f32 = if wide { 236.0 } else { 160.0 }
+    let columns = std.num.clamp(((room + 12.0) / (min + 12.0)).to_u64(), 1u64, 4u64)
+    let ratio: f32 = if wide { 9.0 / 16.0 } else if slot == 0 { 4.0 / 3.0 } else { 1.0 }
+    // Account for a clipped row at each edge during a drag. Leave one
+    // texture for the current picture, including on tall portrait displays.
+    let viewport = std.f32.max(1.0, window.h - DRAWER_TOP - 72.0 - 108.0 - 52.0 - 48.0)
+    loop {
+        let width = std.f32.max(17.0, (room + 12.0) / columns.to_f32() - 12.0)
+        let height = (width - 16.0) * ratio
+        let pitch = height + 100.0
+        let complete = (PICKER_LIMIT - 1) / columns - 1
+        if columns == 1 || viewport <= complete.to_f32() * pitch {
+            return PickerGrid { columns, width, height, pitch: std.f32.max(pitch, viewport / complete.to_f32()) }
+        }
+        columns -= 1
+    }
+}
+
+priv fn picker_image(mut v: ui.View<RendererMsg>, d: DrawerView, key: u64, w: f32, h: f32, look: Look) {
+    let matte = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 26, 32, 1.0)), clip_children: true, radius: 5.0 })
+    v.row("matte", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, style: matte }) { v =>
+        if d.picker_images.lookup(key) is .Some(image) { v.image("preview", ui.Size { w, h }, image) }
+        else { v.text("pending", if d.picker.failed.contains(key) { "—" } else { "…" }, look.note) }
+    }
+}
+
+priv fn draw_picker(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: ui.View<RendererMsg>) {
+    let d = s.chrome.drawer
+    let p = d.picker
+    let grid = picker_grid(ui.Size { w: v.width(), h: v.height() }, p.slot)
+    let pad = ui.Insets.xy(DRAWER_PAD, 0.0)
+    let title = PICKER_LABELS[p.slot].clone()
+    v.row("picker-title", ui.Box { h: .Fixed(72.0), align: .Center, pad, gap: 12.0 }) { v =>
+        let room = drawer_width(v.width()) - 2.0 * DRAWER_PAD - 52.0
+        let label = if p.title.is_empty() { title } else { "$title · ${p.title}" }
+        v.text_box("title", one_line(mut v, label, type_font(t, 1.6, FACE_SERIF), room), .Fill, .Hug, look.serif)
+        icon_button(mut v, t, look, "close", ICON_CLOSE, "Cerrar", 36.0, Spot {}, .Refresh(.Cancel))
+    }
+    v.row("current", ui.Box { pad, h: .Fixed(108.0), gap: 18.0, align: .Center }) { v =>
+        let width: f32 = match p.slot { 0 => 66.0, 3 => 88.0, _ => 144.0 }
+        if p.key != 0 { picker_image(mut v, d, p.key, width, if p.slot == 1 || p.slot == 2 { 81.0 } else { 88.0 }, look) }
+        v.col("info", ui.Box { gap: 4.0 }) { v =>
+            if !p.progress.is_empty() { v.text("progress", p.progress, look.accent) }
+            v.text("now", if p.failed.contains(p.key) { "Sin imagen actual" } else { "Imagen actual" }, look.strong)
+            v.text_box("help", "Aplicar guarda solo esta imagen ahora", .Fill, .Hug, look.note)
+        }
+    }
+    hair_line(mut v, "top-rule", look)
+    let state = if p.applying { "Aplicando…" } else if !p.error.is_empty() { p.error.clone() }
+        else if p.searching { "Buscando imágenes…" } else if p.cards.is_empty() { "Sin imágenes válidas" }
+        else { "${p.cards.len()} imágenes · Elige una para aplicarla" }
+    v.row("status", ui.Box { h: .Fixed(52.0), align: .Center, pad }) { v =>
+        v.text_box("message", state, .Fill, .Hug, look.body)
+        if !p.searching && !p.applying && (!p.error.is_empty() || p.cards.is_empty() || p.cards.any({ c => p.failed.contains(c.token) })) {
+            word_button(mut v, t, look, "retry", "Reintentar", .Refresh(.RetryArt(p.key)))
+        }
+    }
+    v.stack("options", ui.Box { h: .Fill }) { v =>
+        v.scroll("picker-${p.key}", ui.Box { h: .Fill }) { v =>
+            v.col("grid", ui.Box { pad }) { v =>
+                let rows = (p.cards.len() + grid.columns - 1) / grid.columns
+                for row in 0..rows {
+                    v.row("row-$row", ui.Box { gap: 12.0, h: .Fixed(grid.pitch) }) { v =>
+                        let start = row * grid.columns
+                        for i in start..std.num.min(p.cards.len(), start + grid.columns) {
+                            picker_card(mut v, d, p.cards[i], grid, t, look)
+                        }
+                    }
+                }
+            }
+        }
+        scrollbar(s, t, .Picker, mut v)
+    }
+    hair_line(mut v, "bottom-rule", look)
+    v.col("footer", ui.Box { pad: ui.Insets.xy(DRAWER_PAD, 10.0), gap: 6.0 }) { v =>
+        let actions = !p.progress.is_empty() && !p.applying && p.key != 0
+        let wrap = v.width() < 640.0 || v.measure_text("Automática para el resto", type_font(t, 1.0, FACE_STRONG)) > 230.0
+        if actions && wrap { word_button(mut v, t, look, "auto", "Automática para el resto", .Refresh(.AutoArt(p.key))) }
+        v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { v =>
+            if actions {
+                word_button(mut v, t, look, "skip", "Saltar", .Refresh(.SkipArt(p.key)))
+                word_button(mut v, t, look, "game", "Saltar juego", .Refresh(.SkipGame(p.key)))
+                if !wrap { word_button(mut v, t, look, "auto", "Automática para el resto", .Refresh(.AutoArt(p.key))) }
+            }
+            v.spacer("rest", .Fill, .Fixed(1.0))
+            word_button(mut v, t, look, "cancel", "Cerrar", .Refresh(.Cancel))
+        }
+    }
+}
+
+priv fn picker_card(mut v: ui.View<RendererMsg>, d: DrawerView, card: PickerCard, grid: PickerGrid, t: playcaddy.theme_engine.ResolvedTheme, look: Look) {
+    let style = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(look.track), bg: .Some(look.fill),
+        hover_bg: .Some(look.hover), hover_border: .Some(ink_to_ui_color(t.palette.accent)), pressed_bg: .Some(look.pick) })
+    let badge = v.style(ui.Style { font: type_font(t, 0.84, FACE_STRONG), color: .Some(ink_to_ui_color(t.palette.text_muted)),
+        inherit_hover: true, hover_color: .Some(ink_to_ui_color(t.palette.text)) })
+    let width = grid.width - 16.0
+    v.col("art-${card.token}", ui.Box { w: .Fixed(grid.width), h: .Fixed(grid.pitch - 12.0), style, pad: ui.Insets.all(8.0), gap: 5.0 }) { v =>
+        if !d.picker.applying && d.picker_images.contains(card.token) {
+            v.on_click(.Refresh(.PickArt(card.token)))
+            v.describe_label("${card.caption} · ${card.fit}")
+        }
+        picker_image(mut v, d, card.token, width, grid.height, look)
+        let font = type_font(t, 0.88, ui.FACE_USER)
+        let lines = wrap_lines(mut v, card.caption, font, width)
+        for i in 0..std.num.min(2u64, lines.len()) {
+            v.text_box("caption-$i", one_line(mut v, lines[i], font, width), .Fill, .Hug, look.note)
+        }
+        v.text_box("fit", if d.picker.failed.contains(card.token) { "No disponible" } else { card.fit.clone() }, .Fill, .Hug, badge)
+    }
+}

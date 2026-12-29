@@ -1,0 +1,107 @@
+namespace playcaddy.media
+
+pub const ARTWORK_PIXELS: u64 = 3840 * 2160
+
+pub struct ArtFit {
+    pub accepted: bool,
+    pub exact: bool,
+    pub loss_pct: u32,
+    pub label: str,
+}
+
+priv fn no_fit() -> ArtFit {
+    ArtFit { accepted: false, exact: false, loss_pct: 100, label: "No encaja" }
+}
+
+// Compare cross products before rounding. For covers, an exact source family
+// (including 2:3) is distinct from the area lost in the actual 3:4 frame.
+priv fn cropped_fit(a: u64, b: u64, exact: bool, family: str) -> ArtFit {
+    let larger = std.num.max(a, b)
+    let loss_pct = ((100 * (larger - std.num.min(a, b)) + larger / 2) / larger).to_u32()
+    let label = if a == b { "Exacta $family" }
+        else if loss_pct == 0 { "$family · recorte <1 %" }
+        else { "$family · recorte $loss_pct %" }
+    ArtFit { accepted: true, exact, loss_pct, label }
+}
+
+// At the geometric mean of 2:3 and 3:4 both crops lose the same area.
+// Squares of u32 dimensions fit into u64; divide before comparing.
+priv fn tall_cover(w: u64, h: u64) -> bool { w * w <= h * h / 2 }
+
+priv fn within_eight_percent(a: u64, b: u64) -> bool {
+    100 * std.num.min(a, b) >= 92 * std.num.max(a, b)
+}
+
+pub fn evaluate_art_fit(role: str, width: u32, height: u32) -> ArtFit {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    match role {
+        "cover" if w >= 400 && h >= 600 => {
+            if !within_eight_percent(w * 4, h * 3) && !within_eight_percent(w * 3, h * 2) { return no_fit() }
+            let family = if tall_cover(w, h) { "2:3" } else { "3:4" }
+            cropped_fit(w * 4, h * 3, w * 4 == h * 3 || w * 3 == h * 2, family)
+        },
+        "background" if w >= 1280 && h >= 720 && 100 * w >= 155 * h && 2 * w <= 5 * h => {
+            cropped_fit(w * 9, h * 16, w * 9 == h * 16, "16:9")
+        },
+        "logo" if w >= 300 && h >= 80 && 5 * w >= 7 * h && 2 * w <= 9 * h => {
+            ArtFit { accepted: true, exact: true, loss_pct: 0, label: "Sin recorte" }
+        },
+        "icon" if w == h && w >= 128 => ArtFit { accepted: true, exact: true, loss_pct: 0, label: "Exacta 1:1" },
+        _ => no_fit(),
+    }
+}
+
+/// Use after admission, within a single source. Smaller stills remain usable.
+pub fn preferred_art_size(role: str, width: u32, height: u32) -> bool {
+    match role {
+        "cover" => width >= 600 && height >= 800 && (height >= 900 || !tall_cover(width.to_u64(), height.to_u64())),
+        "background" => width >= 1920 && height >= 1080,
+        "logo" => width >= 640,
+        "icon" => width >= 256,
+        _ => false,
+    }
+}
+
+// The decoder can return just the first frame. PNG animation control must
+// precede IDAT; inspect chunk names, not arbitrary compressed byte sequences.
+priv fn still_png(bytes: [u8]) -> bool {
+    let at: u64 = 8
+    while at + 12 <= bytes.len() {
+        let kind = bytes[at + 4..at + 8]
+        if kind.eq(b"acTL") { return false }
+        if kind.eq(b"IDAT") { return true }
+        at += 12 + std.bytes.load_u32_be(bytes, at).to_u64()
+    }
+    false
+}
+
+priv fn transparent_foreground(pixels: [u8]) -> bool {
+    let clear = false
+    let visible = false
+    for i in 0..pixels.len() / 4 {
+        let alpha = pixels[i * 4 + 3]
+        if alpha == 0 { clear = true }
+        if alpha >= 32 { visible = true }
+        if clear && visible { return true }
+    }
+    false
+}
+
+/// Worker only. Returns the decoded original's dimensions and file extension,
+/// never the plugin's suggested MIME type or a thumbnail's geometry.
+pub fn validate_artwork_bytes(role: str, bytes: [u8]) -> Option<(u32, u32, str)> {
+    if bytes.len() > 16 * 1024 * 1024 { return .None }
+    let caps = image.Caps { max_pixels: ARTWORK_PIXELS }
+    let header = image.probe(bytes, caps)?
+    let extension = picture_format_extension(header.format)?
+    if !evaluate_art_fit(role, header.w, header.h).accepted { return .None }
+    if extension == "png" && !still_png(bytes) { return .None }
+    if extension == "webp" && bytes.len() > 20 && bytes[12..16].eq(b"VP8X") && bytes[20] & 2 != 0 { return .None }
+    let needs_alpha = role is "logo" | "icon"
+    if needs_alpha && !header.has_alpha { return .None }
+    let original = (try image.decode(bytes, caps)).ok()?
+    if original.w != header.w || original.h != header.h { return .None }
+    if needs_alpha && !transparent_foreground(original.pixels) { return .None }
+    .Some((original.w, original.h, extension))
+}

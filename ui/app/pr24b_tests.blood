@@ -1,0 +1,176 @@
+namespace playcaddy.gui
+
+priv fn picker_fixture(key: u64, batch: bool = false) -> playcaddy.app.PickerPage {
+    playcaddy.app.PickerPage { key, game_id: 3, role: "cover", title: "Nova", current: "", searching: false,
+        progress: if batch { "Juego 1 de 2 · Imagen 1 de 3" } else { "" },
+        tiles: [playcaddy.app.PickerTile { token: key + i, caption: "600×900 · Fuente", fit: "2:3 · recorte 11 %" } for i in 1u64..19] }
+}
+
+priv const FIRST_PAGE: u64 = 4_294_967_297
+
+test "pr24 F3 Multimedia waits for acknowledgement, preserves the dirty draft and rejects stale presses" {
+    let live = editor_fixture()?
+    live.state.chrome.drawer.draft.page = 2
+    dispatch_click(mut live, .Drawer(.Text(.Name, "Sin guardar")), 2)
+    let before = live.state.chrome.drawer.draft.clone()
+    update_click(mut live, .ChooseArt(3, 0))
+    assert live.desktop.overlay == .Some(.Refresh) && live.pending.len() == 1
+    assert live.pending[0] is .Picker(.Open { generation: 1, scope: .Game(3), single: "cover", .. })
+    picker_event(mut live, .Page(picker_fixture(FIRST_PAGE)))
+    update_click(mut live, .PickArt(2))
+    assert live.pending.len() == 1
+    update_click(mut live, .PickArt(FIRST_PAGE + 1))
+    update_click(mut live, .PickArt(FIRST_PAGE + 2))
+    assert live.pending.len() == 2 && live.pending[1] is .Picker(.Pick(token)) && token == FIRST_PAGE + 1
+    assert live.state.chrome.drawer.picker.applying && live.state.chrome.drawer.draft.form == before.form
+    picker_event(mut live, .Done(1, playcaddy.app.PickerCounts { chosen: 1 }))
+    assert live.desktop.overlay == .Some(.GameEditor) && live.state.chrome.drawer.draft.page == 2
+    assert live.state.chrome.drawer.draft.form == before.form && live.state.chrome.drawer.draft.changed()
+    assert !live.pending.any({ w => w is .Drawer(.Save { .. }) })
+    update_click(mut live, .ChooseArt(3, 3))
+    picker_event(mut live, .Page(picker_fixture(FIRST_PAGE)))
+    picker_event(mut live, .Done(1, playcaddy.app.PickerCounts {}))
+    assert live.state.chrome.drawer.picker.generation == 2 && live.state.chrome.drawer.picker.cards.is_empty()
+    key_press(mut live, .Escape, ui.Mods {}, 4)
+    assert live.state.chrome.drawer.draft.form == before.form && live.desktop.overlay == .Some(.GameEditor)
+}
+
+test "pr24 menu binds every image action to its own game, not keyboard selection" {
+    for i in 0u64..4 {
+        let live = shell_fixture()?
+        assert live.desktop.focused_game() == .Some(3)
+        live.desktop.overlay = .Some(.ContextActions(2))
+        project(mut live)
+        drawer_update(mut live, .Facts { id: 2, form: .Some(sample_form(2)), terms: [], can: MenuCan {} })
+        menu_press(mut live, 0, "into-art", 1)
+        assert menu_items(live).len() == 4
+        live.pending.clear()
+        menu_press(mut live, 1, "choose-art-$i", 2)
+        assert live.pending[0] is .Picker(.Open { scope: .Game(2), single, .. }) && single == playcaddy.renderer.PICKER_ROLES[i]
+        assert live.desktop.focused_game() == .Some(3)
+        update_click(mut live, .Cancel)
+        assert live.desktop.overlay.is_none()
+    }
+}
+
+test "pr24 manual batch is per run, sends one snapshot, scopes skip and auto-rest to the page" {
+    let live = shell_fixture()?
+    update_click(mut live, .Menu)
+    update_click(mut live, .Choose(2))
+    assert !live.state.chrome.drawer.refresh.manual
+    update_click(mut live, .ManualArt)
+    update_click(mut live, .Next)
+    assert live.state.chrome.drawer.refresh.submit_label() == "Elegir imágenes"
+    update_click(mut live, .Submit)
+    assert live.pending.len() == 1 && live.pending[0] is .Picker(.Open { single: "", scope: .AllLibrary, .. })
+    assert !live.desktop.nav.activity_open
+    picker_event(mut live, .Page(picker_fixture(FIRST_PAGE, true)))
+    update_click(mut live, .SkipArt(FIRST_PAGE))
+    picker_event(mut live, .Page(picker_fixture(FIRST_PAGE, true)))
+    assert live.state.chrome.drawer.picker.cards.is_empty() && live.pending[1] is .Picker(.Skip(_))
+    picker_event(mut live, .Page(picker_fixture(FIRST_PAGE + 20, true)))
+    update_click(mut live, .SkipGame(FIRST_PAGE + 20))
+    picker_event(mut live, .Page(picker_fixture(FIRST_PAGE + 40, true)))
+    update_click(mut live, .AutoArt(FIRST_PAGE))
+    update_click(mut live, .AutoArt(FIRST_PAGE + 40))
+    update_click(mut live, .AutoArt(FIRST_PAGE + 40))
+    assert live.pending.len() == 4 && live.pending[2] is .Picker(.SkipGame(_)) && live.pending[3] is .Picker(.Auto(_))
+    picker_event(mut live, .Error(1, "Sin conexión"))
+    assert !live.state.chrome.drawer.picker.applying && live.state.chrome.drawer.picker.cards.len() == 18
+    key_press(mut live, .Escape, ui.Mods {}, 10)
+    assert live.pending.len() == 5 && live.pending[4] is .Picker(.Close(1))
+    update_click(mut live, .Menu)
+    update_click(mut live, .Choose(3))
+    assert !live.state.chrome.drawer.refresh.manual
+}
+
+test "pr24 picker thumbnails stay inside the shared budget and drain after close without touching library art" {
+    let live = editor_fixture()?
+    update_click(mut live, .ChooseArt(3, 0))
+    picker_event(mut live, .Page(picker_fixture(FIRST_PAGE)))
+    live.state.chrome.drawer.picker.scroll.height = 1440.0
+    let keys = picker_demand(live.state.chrome.drawer.picker, WIDE)
+    assert keys.len() <= 12 && keys.len() > REST_STEP && art_budget(live.state) == ART_BYTES - PICKER_BYTES
+    for role in playcaddy.renderer.PICKER_ROLES {
+        let (w, h) = playcaddy.renderer.picker_size(role)
+        assert w.to_u64() * h.to_u64() * 4 * PICKER_LIMIT <= 2 * 1024 * 1024
+    }
+    for i in 0..keys.len() { live.state.chrome.drawer.picker_images.insert(keys[i], ui.ImageId { raw: i.to_u32() + 1 }) }
+    let released: Vec<u32> = []
+    let kept = live.state.cover_textures.len()
+    live.drawer.picker.pending = .Some(FIRST_PAGE + 18)
+    update_click(mut live, .Cancel)
+    assert live.drawer.picker.pending.is_none() && picker_demand(live.state.chrome.drawer.picker, WIDE).is_empty()
+    for _ in 0..3 {
+        let before = released.len()
+        retire_picker(mut live.state.chrome.drawer, []) { id => released.push(id.raw) }
+        assert released.len() - before <= REST_STEP
+    }
+    assert released.len() == keys.len() && live.state.chrome.drawer.picker_images.is_empty()
+    assert live.state.cover_textures.len() == kept && art_budget(live.state) == ART_BYTES
+}
+
+test "pr24 SP-11 and SP-14: real picker tiles paint on hover and activate by immutable token" {
+    let live = editor_fixture()?
+    settings_load(mut live, [("appearance.reduced_motion", "true")])
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    live.state.chrome.drawer.draft.page = 2
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+    let choose = panel_scroll(live).child("body").child("slot-0").child("side").child("choose")
+    click_node(mut live, mut scene, choose)?
+    assert live.state.chrome.drawer.picker.generation == 1
+    picker_event(mut live, .Page(picker_fixture(FIRST_PAGE)))
+    for i in 1u64..4 { live.state.chrome.drawer.picker_images.insert(FIRST_PAGE + i, ui.ImageId { raw: i.to_u32() }) }
+    let row = panel_scroll(live).child("grid").child("row-0")
+    let nodes = [row.child("art-${FIRST_PAGE + i}") for i in 1u64..4]
+    sweep(mut live, mut scene, nodes)?
+    click_node(mut live, mut scene, nodes[1])?
+    assert live.pending.any({ w => w is .Picker(.Pick(token)) && token == FIRST_PAGE + 2 })
+}
+
+test "pr24 SP-03 picker track click, drag and release leave library scroll alone" {
+    let live = editor_fixture()?
+    update_click(mut live, .ChooseArt(3, 0))
+    picker_event(mut live, .Page(picker_fixture(FIRST_PAGE)))
+    live.state.chrome.drawer.picker.scroll = playcaddy.renderer.ScrollMetrics { height: 300.0, most: 1200.0, offset: 0.0 }
+    let library = live.desktop.nav.scroll_offset_px
+    dispatch_click(mut live, .Scrub(.Picker, drag_at(.Start, 150.0, 300.0)), 1)
+    assert live.drawer.picker.scroll_to == .Some(600.0) && live.state.grip is .Some(g) && g.pane == .Picker
+    dispatch_click(mut live, .Scrub(.Picker, drag_at(.Move, 280.0, 300.0)), 2)
+    assert live.drawer.picker.scroll_to == .Some(1200.0)
+    dispatch_click(mut live, .Scrub(.Picker, drag_at(.End, -20.0, 300.0)), 3)
+    assert live.drawer.picker.scroll_to == .Some(0.0) && live.state.grip.is_none() && live.desktop.nav.scroll_offset_px == library
+}
+
+@tag("gui_native")
+test "pr24 worker crops stills, contains logos and discards a late result before upload" {
+    provide { ui.WindowHost, std.sys.MemFs } {
+        let live = editor_fixture()?
+        let sh = ui.Window.headless(.Dark)
+        update_click(mut live, .ChooseArt(3, 0))
+        picker_event(mut live, .Page(picker_fixture(FIRST_PAGE)))
+        let jobs = std.sync.Channel.new<ArtJob>(4)
+        let done = std.sync.Channel.new<ArtResult>(4)
+        defer std.sync.Channel.release(move jobs)
+        defer std.sync.Channel.release(move done)
+        let pixels = Vec.filled<u8>(160 * 80 * 4, 255u8)
+        let bytes = image.png_encode(image.Image { w: 160, h: 80, pixels })?
+        for role in playcaddy.renderer.PICKER_ROLES {
+            let preview = playcaddy.app.PickerPreview { token: FIRST_PAGE + 1, role: role.clone(), bytes: bytes.clone() }
+            assert jobs.try_send(.Picker(move preview, "")).is_ok()
+        }
+        jobs.close()
+        serve_art(jobs, done)
+        live.drawer.picker.pending = .Some(FIRST_PAGE + 1)
+        update_click(mut live, .Cancel)
+        live.state.frame.dirty = false
+        for role in playcaddy.renderer.PICKER_ROLES {
+            let .Ok(.Picker(token, pic)) = done.try_recv() else { fail NotFound {} }
+            assert (pic.w, pic.h) == playcaddy.renderer.picker_size(role)
+            assert pic.rgba.len() == pic.w.to_u64() * pic.h.to_u64() * 4
+            assert (pic.rgba[3] == 0) == (role == "logo")
+            receive_picker(mut live, token, pic, mut sh)
+        }
+        assert !live.state.frame.should_present() && live.state.chrome.drawer.picker_images.is_empty()
+    }
+}

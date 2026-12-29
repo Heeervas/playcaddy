@@ -180,7 +180,7 @@ priv fn answer_job(app: AppRuntime, manifest: playcaddy.model.PluginManifest, w:
     }
     let kind = c.str_or("kind", "") ?? ""
     let key = c.str_or("idempotency_key", "") ?? ""
-    if kind.trim().is_empty() || kind.len() > 128 || kind.trim().starts_with("note.") || kind is "action.invoke" | "library.sync" | "metadata.resolve" | "ui.resolve" || tells_of_game(kind) { return .Refuse(.InvalidParams) }
+    if kind.trim().is_empty() || kind.len() > 128 || kind.trim().starts_with("note.") || kind is "action.invoke" | "library.sync" | "metadata.resolve" | "media.search" | "ui.resolve" || tells_of_game(kind) { return .Refuse(.InvalidParams) }
     // Check plugin permission before opening raw_connection (SP-13: never nest app.database() + raw_connection on Windows).
     if !plugin_allowed(app, manifest)? { return .Refuse(.Cancelled) }
     let db = raw_connection(app.root)?
@@ -206,4 +206,52 @@ priv fn plain_line(text: str) -> str {
         if std.text.is_whitespace(ch) { out.push(" ") } else { out.push_char(ch) }
     }
     out
+}
+
+// Search never borrows a job writer, even during initialize. The kit's only
+// writable state is a bounded provider deadline, shared with normal visits.
+priv fn search_call(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, id: jsonrpc.Id, method: str, raw: str)
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys, PluginWeb } fails { AppError } {
+    let c = std.json.Cursor.new(raw)
+    let passive = field_of(c, "flow").is_none() && !(c.bool_or("interactive", false) ?? true)
+    let pacing = (c.str_or("key", "") ?? "") == "next_request"
+    let answer: HostAnswer = match method {
+        "http.request" if run.web.is_none() => {
+            let .Some(reason) = begin_web(app, mut run, runner, id, raw, .Text)? else { return }
+            .Refuse(reason)
+        },
+        "auth.request" if passive => give_handle(app, mut run, raw)?,
+        "games.query" => answer_call(app, run.manifest, playcaddy.db.PluginWriter { plugin: run.manifest.id.clone() }, method, raw)?,
+        "kv.get" | "kv.set" if pacing => search_turn(app, run.manifest, method, c)?,
+        _ => .Refuse(.PermissionDenied),
+    }
+    match answer {
+        .Reply(result) => run.talk.reply(id, result),
+        .Refuse(reason) => run.talk.refuse(id, reason),
+    }
+}
+
+priv fn search_turn(app: AppRuntime, manifest: playcaddy.model.PluginManifest, method: str, c: std.json.Cursor) -> HostAnswer
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    if method == "kv.get" {
+        return .Reply(stored_value(mut db, manifest.id, "next_request") catch { _ => fail AppError.Database })
+    }
+    let .Some(value) = field_of(c, "value") else { return .Refuse(.InvalidParams) }
+    if app.read_only || !(closed_object(value, ["at", "asked"]) ?? false) { return .Refuse(.InvalidParams) }
+    let .Some(at) = value.opt_f64("at") ?? .None else { return .Refuse(.InvalidParams) }
+    let .Ok(asked) = (try value.bool_or("asked", false)) else { return .Refuse(.InvalidParams) }
+    let now = (std.time.wall_ns() / 1_000_000_000).to_f64()
+    if !(at >= now - 60.0 && at <= now + 86400.0) { return .Refuse(.InvalidParams) }
+    let ok = db.with_transaction({ mut tx: playcaddy.db.Database =>
+        if !switched_on(mut tx, manifest)? { return false }
+        if playcaddy.db.get_plugin_kv(mut tx, manifest.id, "next_request")? is .Some(row) {
+            let prior = std.json.Cursor.new(row.value_json).f64_or("at", 0.0) ?? 0.0
+            if prior > at && prior <= now + 86400.0 { return false }
+        }
+        let _ = playcaddy.db.set_plugin_kv(mut tx, manifest.id, "next_request", "{\"at\":$at,\"asked\":$asked}")?
+        true
+    }) catch { _ => fail AppError.Database }
+    if ok { .Reply(DONE.clone()) } else { .Refuse(.RateLimited) }
 }

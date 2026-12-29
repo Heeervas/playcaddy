@@ -1,6 +1,7 @@
 namespace playcaddy.gui
 
 priv fn release_art(mut sh: ui.Window, mut state: playcaddy.renderer.RendererState) needs { ui.WindowHost } {
+    for image in state.chrome.drawer.picker_images.values_view() { sh.release_image(image) }
     state.art.release(mut sh)
     for id in state.cover_textures.values_view() { sh.release_image(id) }
     state.microtrailer.release_gpu(mut sh)
@@ -8,20 +9,23 @@ priv fn release_art(mut sh: ui.Window, mut state: playcaddy.renderer.RendererSta
 
 // Only decoded pixels cross back. Workers never touch the DB, plugins or GPU.
 priv enum ArtJob {
+    Picker(playcaddy.app.PickerPreview, str),
     Cover { id: i64, path: str },
     Hero { id: i64, path: str, soft: bool, w: u32, h: u32, limit: u64 },
     Logo { id: i64, path: str },
 }
 
 priv enum ArtResult {
+    Picker(u64, playcaddy.renderer.Picture),
     Cover { id: i64, pixels: Vec<u8> },
     Hero { id: i64, frame: (u32, u32), picture: playcaddy.renderer.Picture },
     Logo { id: i64, picture: playcaddy.renderer.Picture },
 }
 
 priv fn serve_art(jobs: std.sync.Channel<ArtJob>, done: std.sync.Channel<ArtResult>) needs { std.sys.Fs } {
-    while (try jobs.recv()).ok() is .Some(job) {
+    while move (try jobs.recv()) is .Ok(job) {
         let result: ArtResult = match job {
+            .Picker(preview, path) => .Picker(preview.token, decode_picker(preview, path) ?? playcaddy.renderer.Picture { w: 0, h: 0, rgba: [] }),
             .Cover { id, path } => {
                 let (w, h) = playcaddy.renderer.texture_size(id)
                 let pixels = if playcaddy.renderer.is_light_key(id) { decode_light(path, w, h) ?? [] } else if playcaddy.renderer.is_logo_key(id) { decode_padded(path, w, h) ?? [] } else { playcaddy.renderer.art_light(id, decode_sized(path, w, h) ?? []) }
@@ -175,7 +179,10 @@ priv fn prepare_art(mut state: playcaddy.renderer.RendererState, mut sh: ui.Wind
 
 /// The entire art cache, including transition textures.
 priv fn art_budget(state: playcaddy.renderer.RendererState) -> u64 {
-    if state.editor.current().meta.mode == .Fullscreen { ART_BYTES / 2 } else { ART_BYTES }
+    let limit = if state.editor.current().meta.mode == .Fullscreen { ART_BYTES / 2 } else { ART_BYTES }
+    // Include pending uploads and handles being retired. This reservation
+    // comes out of the existing budget; it never increases that budget.
+    if state.chrome.drawer.picker.generation != 0 || !state.chrome.drawer.picker_images.is_empty() { limit - PICKER_BYTES } else { limit }
 }
 
 priv fn texture_bytes(key: i64) -> u64 {
@@ -497,4 +504,93 @@ priv fn upload_cover(mut state: playcaddy.renderer.RendererState, mut art: ArtSt
     state.cover_textures.insert(id, texture)
     art.last_used.insert(id, now)
     if repaint { state.frame.mark_dirty() }
+}
+
+priv const PICKER_BYTES: u64 = 2 * 1024 * 1024
+priv const PICKER_LIMIT: u64 = playcaddy.renderer.PICKER_LIMIT
+
+priv fn decode_picker(preview: playcaddy.app.PickerPreview, path: str) -> playcaddy.renderer.Picture
+    needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    let (w, h) = playcaddy.renderer.picker_size(preview.role)
+    let src = if !path.is_empty() { decode_art(path, w, h)? } else {
+        let caps = image.Caps { max_pixels: 3840 * 2160 }
+        if image.probe(preview.bytes, caps).is_none() { return playcaddy.renderer.Picture { w, h, rgba: [] } }
+        playcaddy.renderer.decode_near(preview.bytes, w, h)?
+    }
+    if preview.role == "logo" { return playcaddy.renderer.Picture { w, h, rgba: pad_logo(src, w, h)? } }
+    playcaddy.renderer.cover_fit(move src, w, h)?
+}
+
+priv fn picker_demand(p: playcaddy.renderer.PickerView, size: ui.Size) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if p.generation == 0 || p.key == 0 { return out }
+    if !p.failed.contains(p.key) { out.push(p.key) }
+    let grid = playcaddy.renderer.picker_grid(size, p.slot)
+    let first = (p.scroll.offset / grid.pitch).to_u64() * grid.columns
+    let viewport = if p.scroll.height > 0.0 { p.scroll.height } else { std.f32.max(1.0, size.h - 336.0) }
+    let end = (std.f32.ceil((p.scroll.offset + viewport) / grid.pitch).to_u64() + 1) * grid.columns
+    if first >= p.cards.len() { return out }
+    for i in first..std.num.min(end, p.cards.len()) {
+        if out.len() == PICKER_LIMIT { break }
+        if !p.failed.contains(p.cards[i].token) { out.push(p.cards[i].token) }
+    }
+    out
+}
+
+priv fn retire_picker(mut d: playcaddy.renderer.DrawerView, wanted: Vec<u64>, release: (ui.ImageId) -> ()) {
+    let old = [key for key in d.picker_images.keys_view() if !wanted.contains(key)]
+    for i in 0..std.num.min(old.len(), REST_STEP) {
+        if d.picker_images.remove(old[i]) is .Some(image) { release(image) }
+    }
+}
+
+priv fn follow_picker(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>, mut sh: ui.Window, jobs: std.sync.Channel<ArtJob>) needs { ui.WindowHost } {
+    let key = live.state.chrome.drawer.picker.key
+    if key == 0 && live.state.chrome.drawer.picker_images.is_empty() { return }
+    if key != 0 {
+        let id = panel_scroll(live)
+        if scene.scroll_range_for(id.bits) is .Some(range) {
+            if std.mem.take(mut live.drawer.picker.scroll_to) is .Some(to) {
+                let delta = to - scene.scroll_of(id)
+                let _ = scene.eph.scroll_by(id, delta, range.most, scene.now_ns)
+            }
+            let metrics = playcaddy.renderer.ScrollMetrics { height: range.height, most: range.most, offset: scene.scroll_of(id) }
+            if metrics != live.state.chrome.drawer.picker.scroll {
+                live.state.chrome.drawer.picker.scroll = metrics
+                live.state.frame.mark_dirty()
+            }
+        }
+    }
+    let wanted = picker_demand(live.state.chrome.drawer.picker, scene.vp())
+    retire_picker(mut live.state.chrome.drawer, wanted) { image => sh.release_image(image) }
+    if live.offscreen || key == 0 || live.drawer.picker.pending.is_some() || live.state.chrome.drawer.picker.applying
+        || live.state.chrome.drawer.picker_images.len() >= PICKER_LIMIT || live.art.large_game.is_some() { return }
+    for token in wanted {
+        if live.state.chrome.drawer.picker_images.contains(token) { continue }
+        if art_bytes(live.state) > art_budget(live.state) {
+            live.art.over_budget = true
+            return
+        }
+        if token == key {
+            let role = playcaddy.renderer.PICKER_ROLES[live.state.chrome.drawer.picker.slot].clone()
+            let preview = playcaddy.app.PickerPreview { token, role, bytes: [] }
+            if !jobs.try_send(.Picker(move preview, live.drawer.picker.current.clone())).is_ok() { return }
+        } else { live.pending.push(.Picker(.Preview(token))) }
+        live.drawer.picker.pending = .Some(token)
+        break
+    }
+}
+
+priv fn receive_picker(mut live: Live, token: u64, picture: playcaddy.renderer.Picture, mut sh: ui.Window) needs { ui.WindowHost } {
+    if live.drawer.picker.pending != .Some(token) { return }
+    live.drawer.picker.pending = .None
+    let p = live.state.chrome.drawer.picker
+    if p.generation == 0 || (token != p.key && !p.cards.any({ c => c.token == token })) { return }
+    if live.state.chrome.drawer.picker_images.len() >= PICKER_LIMIT || art_bytes(live.state) > art_budget(live.state) { return }
+    let (w, h) = playcaddy.renderer.picker_size(playcaddy.renderer.PICKER_ROLES[p.slot])
+    let valid = picture.w == w && picture.h == h && picture.rgba.len() == w.to_u64() * h.to_u64() * 4
+    let image = if valid { sh.upload_image(picture.rgba, w.to_u64(), h.to_u64()) } else { ui.ImageId.none() }
+    if image.is_none() { let _ = live.state.chrome.drawer.picker.failed.insert(token) }
+    else { live.state.chrome.drawer.picker_images.insert(token, image) }
+    live.state.frame.mark_dirty()
 }

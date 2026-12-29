@@ -54,7 +54,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer" | "twitch"
 ## 3. Wire Protocol (JSON-RPC 2.0 over stdio)
 - UTF-8 NDJSON (one message per line). `stdout` reserved for RPC; `stderr` for structured logs.
 - Version handshake, correlation IDs, deadlines, cancellation (`cancel`), bounded payload sizes, idempotency keys on writes, and broker-issued handles for large media (never base64 blobs).
-- **Host → Plugin:** `initialize`, `library.sync`, `metadata.resolve`, `action.invoke`, `job.run`, `ui.resolve`, `shutdown`.
+- **Host → Plugin:** `initialize`, `library.sync`, `metadata.resolve`, optional `media.search`, `action.invoke`, `job.run`, `ui.resolve`, `shutdown`.
 - **Plugin → Host:** `games.query`, `games.propose`, `collections.update`, `sessions.query`, `achievements.upsert`, `hltb.upsert`, `duplicates.propose`, `media.import`, `media.transform`, `http.request`, `auth.request`, `fs.read`, `fs.write`, `tool.run`, `kv.get`, `kv.set`, `jobs.enqueue`, `jobs.progress`, `ui.publish`, `launch.request`.
 
 ### What a plugin is asked
@@ -66,6 +66,22 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer" | "twitch"
 - `ui.resolve`: `slot` and, for the slots about a game, `game_id` and `game` in the same way. It is asked when the user stops on a game, opens its menu or opens the plugin's card in the settings (`settings.<plugin>`, without a game), and again after a job of the plugin ends or the library changes. An action it offers is one of `actions` in the manifest, or one of them with something added after a dot (`duplicates.switch_copy.launch.9`). The answer is `{"slot","component","payload"}` or `null` for nothing to show; `more` may add up to three pieces, each a `{"component","payload"}`, that the manifest declares for the same slot. The plugin of a store (its `id` ends in `-library` and it has `games.propose`) is asked only about games that come from it. Only `games.query`, `sessions.query` and `kv.get` are answered meanwhile: to show something is only to look.
 - The answer to work is any JSON. `{"ok":false,"error":"..."}` is a failed job, and `error` is shown to the user.
 - `{"ok":false,"retry_after_s":N}` asks for later: the job goes back to the queue for N seconds (1 to 3600; anything else is cut to that) and loses none of its attempts. The plugin's other background jobs wait with it, but not user-initiated actions, also after PlayCaddy is closed and opened; other plugins go on. The user reads one line for the plugin, "MobyGames pide esperar 40 s". A job put off for 24 hours fails.
+
+### Optional protocol-1 addendum: artwork search
+
+**Host → Plugin** `media.search` (Lua `media_search(raw)`) is opt-in. List supported roles under `[activation].events` as `media.search_requested.cover`, `media.search_requested.background`, `media.search_requested.logo` or `media.search_requested.icon`. Only enabled providers with the existing `games.read`, `net:https` and `media.import` grants qualify. No new capability or protocol bump. Do not emulate search with a write-capable job.
+
+Request additions to the usual job envelope and matched `game`, then a sample result (one role per request):
+
+```json
+{"game_id":42,"roles":["cover"],"limit_per_role":18,"targets":{"cover":["3:4","2:3"]}}
+{"ok":true,"candidates":[{"role":"cover","asset_id":"73","url":"https://cdn.example/73.png","width":600,"height":900,"nsfw":false,"humor":false,"epilepsy":false,"animated":false,"thumb_url":"https://cdn.example/s.png","mime":"image/png","style":"official","score":21}]}
+```
+
+- **Read only**, including raw calls. Allow only brokered HTTP for lookup and noninteractive scoped auth, with host-managed pacing. No `media.import`, `games.propose`, KV writes, scheduling, launch, file access or other mutations. Only Core may apply a choice later. Reserve this method against `jobs.enqueue`.
+- Result ≤128 KiB UTF-8; ≤18 candidates per role before filtering and after merging sources. An empty list is valid. No extra, duplicate or null fields. Require the requested role, stable `asset_id` (1–128 ASCII letters/digits or `._-`), original `url`, positive integer original dimensions and four boolean safety flags. Only return vetted stills with all flags false. The manifest supplies identity; optional `source` must agree.
+- Optional: `thumb_url`, `mime` (`image/png`, `image/jpeg`, `image/webp`), `style` (`official`, `alternate`, `white`, `white_logo`, `clean`, `original`, `custom`) and signed integer `score` (provider-local). Omit unknown optional fields.
+- **URL handles only**: public HTTPS CDN paths (≤2048 bytes each; ASCII letters/digits, `._~-/` and `%20` for spaces), no userinfo, query or fragment. Never include keys, headers, local paths, binary or base64. Recheck both hosts and every redirect against `network` at fetch time; download without credentials. Core verifies original bytes and issues volatile selection tokens, not URL-based commands.
 
 ### What the app answers
 | Method | Answer |
@@ -191,7 +207,7 @@ function ui_resolve(raw)
 end
 ```
 
-Its `plugin.toml` asks for `games.read`, `net:https`, `kv.own`, `jobs.schedule` and `ui.contribute` and names `api.example.org` in `network`. A plugin defines only the functions it needs: `action_invoke`, `job_run`, `metadata_resolve`, `library_sync`, `ui_resolve`. Each takes one line of JSON and returns one.
+Its `plugin.toml` asks for `games.read`, `net:https`, `kv.own`, `jobs.schedule` and `ui.contribute` and names `api.example.org` in `network`. A plugin defines only the functions it needs: `action_invoke`, `job_run`, `metadata_resolve`, `media_search`, `library_sync`, `ui_resolve`. Each takes one line of JSON and returns one.
 
 **When the app refuses.** `host_call` raises one word: `permission_denied`, `host_not_allowed`, `invalid_params`, `not_found`, `unsupported`, `too_large`, `bad_media`, `rate_limited`, `server_error`, `offline`, `busy`, `not_now`, `cancelled` or `failed`. The functions below either return `nil` and that word, or **end the request**: the work stops there and the user reads a sentence in Spanish. Each one says which.
 

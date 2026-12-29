@@ -202,3 +202,45 @@ test "the editor shows a description as text, and saving something else does not
         assert get_game(mut db, 7)?.description == html.replace("Fin", "Final &amp; más") && load_game_form(mut db, 7)?.description == after.description
     }
 }
+
+@tag("db_native")
+test "save_single_media replaces one slot across storage types, never the draft" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_editor(mut db)?
+        db_exec(mut db, """
+            INSERT INTO game_terms VALUES (1,14,'tag',0,'playnite');
+            INSERT INTO media(game_id,owner_guid,role,storage,location,origin) VALUES
+                (1,'one','cover','remote','https://cdn.example/old.jpg','provider'),
+                (1,'one','logo','file','library/a/logo.png','playnite');
+            """, "other pictures")?
+        let before = load_game_form(mut db, 1)?
+        let path = "library/a/chosen.png"
+        assert save_single_media(mut db, 1, "cover", path, 123)?
+        assert !db.is_in_transaction() && load_game_form(mut db, 1)? == before
+        let pictures = list_game_media(mut db, 1)?
+        assert pictures.len() == 2 && pictures[0].role == "cover" && pictures[0].location == path
+        assert pictures[0].origin == "playcaddy" && pictures[0].storage == "file" && pictures[0].byte_size == .Some(123)
+        assert pictures[1].role == "logo" && pictures[1].origin == "playnite" && pictures[1].location == "library/a/logo.png"
+        let owners = load_owners(mut db, 1)?
+        assert owners.len() == 1 && edited_by_hand(owners, "media/cover")
+        let writer = PluginWriter { plugin: "provider", interactive: true }
+        assert !may_place_media(mut db, writer, 1, "cover")? && may_place_media(mut db, writer, 1, "logo")?
+        assert !save_single_media(mut db, 99, "cover", path, 123)? && get_setting(mut db, owners_key(99))?.is_none()
+        assert (try save_single_media(mut db, 1, "trailer", path, 123)).is_err()
+    }
+}
+
+@tag("db_native")
+test "save_single_media rolls back replacement when ownership cannot be recorded" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_editor(mut db)?
+        db_exec(mut db, "CREATE TRIGGER no_owner BEFORE INSERT ON settings BEGIN SELECT RAISE(ABORT, 'full'); END;", "trigger")?
+        assert (try save_single_media(mut db, 1, "cover", "library/a/new.png", 9)).is_err()
+        assert !db.is_in_transaction() && get_game(mut db, 1)?.cover_path == "library/a/old.jpg"
+        assert get_setting(mut db, owners_key(1))?.is_none()
+    }
+}

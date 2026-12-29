@@ -1,0 +1,264 @@
+namespace playcaddy.app
+
+// A single volatile cursor on the library worker. Neither a URL nor a plugin's
+// choice of identity is ever accepted back from the window.
+pub enum PickerCommand {
+    Open { generation: u32, scope: RefreshScope, single: str, prefs: RefreshDefaults, save: bool },
+    Close(u32), Preview(u64), Pick(u64), Skip(u64), SkipGame(u64), Auto(u64), Retry(u64),
+}
+
+pub struct PickerTile { pub token: u64, pub caption: str, pub fit: str }
+pub struct PickerPage {
+    pub key: u64, pub game_id: i64, pub role: str, pub title: str, pub progress: str,
+    pub current: str, pub issue: str = "", pub tiles: Vec<PickerTile> = [], pub searching: bool = true,
+}
+pub enum PickerEvent {
+    Page(PickerPage), Error(u32, str), Done(u32, PickerCounts), Saved(RefreshDefaults),
+}
+pub struct PickerPreview { pub token: u64, pub role: str, pub bytes: Vec<u8> }
+
+priv struct PickerWork {
+    stamp: SlotStamp = SlotStamp {}, session: PickerSession, prefs: RefreshDefaults, providers: Vec<playcaddy.model.PluginManifest>,
+    issue: str = "", sources: Vec<str> = [], key: u64 = 0, page: Option<PickerPage> = .None,
+    searching: bool = true, transfer: Option<ArtTransfer> = .None, detached: bool = false,
+}
+
+priv fn picker_busy(r: PluginRunner) -> bool {
+    r.picker is .Some(p) && (p.searching || p.transfer.is_some())
+}
+
+priv fn cancel_picker(mut r: PluginRunner) needs { PluginChildren, PluginWeb } {
+    if r.picker is .Some(p) && p.transfer is .Some(t) { PluginWeb.forget(t.ticket) }
+    r.runs.retain { run =>
+        if run.purpose is .Search(_) {
+            end_child(run)
+            return false
+        }
+        true
+    }
+    r.preview = .None
+    r.picker = .None
+}
+
+priv fn offers_search(m: playcaddy.model.PluginManifest, role: str) -> bool {
+    m.activation_events.contains("media.search_requested.$role") && m.capabilities.contains("games.read")
+        && m.capabilities.contains("media.import") && m.capabilities.any({ cap => cap == "net:https" || cap.starts_with("net:https:") })
+}
+
+priv fn search_sources(p: PickerWork, role: str) -> Vec<str> {
+    let sources: Vec<str> = []
+    for field in p.prefs.fields {
+        if field.field_key != role { continue }
+        for id in field.sources {
+            if p.providers.any({ m => m.id == id && offers_search(m, role) }) && !sources.contains(id) { sources.push(id.clone()) }
+        }
+    }
+    // New opt-ins, including icon providers without a legacy resolver.
+    for m in p.providers {
+        if offers_search(m, role) && !sources.contains(m.id) { sources.push(m.id.clone()) }
+    }
+    sources.reverse()
+    sources
+}
+
+priv fn split_picker(prefs: RefreshDefaults) -> (Vec<str>, RefreshDefaults) {
+    let rest = prefs.clone()
+    let roles: Vec<str> = []
+    for field in mut rest.fields {
+        if field.enabled && picker_role(field.field_key) {
+            roles.push(field.field_key.clone())
+            field.enabled = false
+        }
+    }
+    (roles, rest)
+}
+
+priv fn start_picker(mut app: AppRuntime, mut r: PluginRunner, generation: u32, scope: RefreshScope, single: str, prefs: RefreshDefaults, save: bool)
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    if app.read_only || generation == 0 { fail AppError.InvalidAction }
+    let providers = app.plugins()?
+    let mode: PickerMode = if single.is_empty() {
+        let (roles, rest) = split_picker(prefs)
+        if roles.is_empty() { fail AppError.InvalidAction }
+        // Same immutable scope for facts/video and the interactive cursor. Do
+        // not gate it on the availability of legacy metadata.resolve providers.
+        let ids = {
+            let db = refresh_connection(app)?
+            defer bsqlite.Database.close(move db)
+            refresh_targets(mut db, scope, roles) catch { _ => fail AppError.Database }
+        }
+        if rest.fields.any({ f => f.enabled && refresh_supported(f.field_key) }) {
+            let handle = app.enqueue_refresh_batch(build_refresh_request(rest, .Games(ids.clone())))?
+            if handle.batch_id.is_empty() { app.said = .Some("No hay fuentes disponibles para los demás datos.") }
+        }
+        if save {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            if (try save_refresh_prefs(mut db, prefs)).is_ok() { r.picker_events.push(.Saved(prefs.clone())) }
+            else { app.said = .Some("No se guardaron las preferencias.") }
+        }
+        .Batch { game_ids: ids, roles, missing_only: prefs.missing_only }
+    } else {
+        let .Game(id) = scope else { fail AppError.InvalidAction }
+        .Single { game_id: id, role: single.clone() }
+    }
+    r.picker = .Some(PickerWork { session: PickerSession.start(mode, generation), prefs: prefs.clone(), providers })
+}
+
+priv fn auto_rest(mut app: AppRuntime, p: PickerWork) -> bool needs { std.sys.Fs, std.sys.Clock, PluginKeys } {
+    let left = p.session.remaining_for_auto_rest()
+    if left.is_empty() { return false }
+    let prefs = p.prefs.clone()
+    for field in mut prefs.fields { field.enabled = p.session.roles.contains(field.field_key) }
+    let req = build_refresh_request(prefs, .Games([row.0 for row in left]))
+    let .Ok(handle) = (try enqueue_refresh(mut app, req, left[0].1)) else { return false }
+    !handle.batch_id.is_empty()
+}
+
+pub fn PluginRunner.picker_command(mut r: PluginRunner, mut app: AppRuntime, command: PickerCommand)
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys, PluginChildren, PluginWeb } {
+    if command is .Open { generation, scope, single, prefs, save } {
+        if r.picker is .Some(old) && old.transfer is .Some(t) && t.apply {
+            r.picker_events.push(.Error(generation, "Todavía se está guardando otra imagen."))
+            return
+        }
+        cancel_picker(mut r)
+        start_picker(mut app, mut r, generation, scope, single, prefs, save) catch { e => {
+            diag(app.root, "media", "picker start error=$e", true)
+            r.picker_events.push(.Error(generation, "No se pudo abrir la biblioteca para elegir imágenes."))
+        } }
+        return
+    }
+    let .Some(p) = move std.mem.take(mut r.picker) else { return }
+    let generation = p.session.generation
+    if p.transfer is .Some(t) && t.apply {
+        if command is .Close(g) && g == generation { p.detached = true }
+        r.picker = .Some(move p)
+        return
+    }
+    if command is .Close(g) && g == generation {
+        r.picker = .Some(move p)
+        return cancel_picker(mut r)
+    }
+    let change = false
+    match command {
+        .Skip(key) if key != 0 && key == p.key && p.session.batch => {
+            p.session.skip_role()
+            change = true
+        },
+        .SkipGame(key) if key != 0 && key == p.key && p.session.batch => {
+            p.session.skip_game()
+            change = true
+        },
+        .Retry(key) if key == p.key && !p.searching => { change = true },
+        .Auto(key) if key != 0 && key == p.key && p.session.batch => {
+            if auto_rest(mut app, p) {
+                r.picker_events.push(.Done(generation, p.session.counts))
+                r.picker = .Some(move p)
+                return cancel_picker(mut r)
+            }
+            r.picker_events.push(.Error(generation, "No se pudo iniciar la descarga automática."))
+        },
+        .Pick(token) | .Preview(token) if !p.searching => {
+            let apply = command is .Pick(_)
+            if apply || p.transfer.is_none() {
+                if p.transfer is .Some(t) { PluginWeb.forget(t.ticket) }
+                r.preview = .None
+                p.transfer = fetch_artwork(app, p.session, token, apply)
+                if p.transfer.is_none() {
+                    if apply { r.picker_events.push(.Error(generation, "La imagen ya no está disponible.")) }
+                    else { r.preview = .Some(PickerPreview { token, role: "", bytes: [] }) }
+                }
+            }
+        },
+        _ => {},
+    }
+    if change {
+        if p.transfer is .Some(t) { PluginWeb.forget(t.ticket) }
+        cancel_picker(mut r)
+        p.transfer = .None
+        p.page = .None
+        p.session.page.clear()
+        p.searching = true
+        p.key = 0
+    }
+    r.picker = .Some(move p)
+}
+
+priv fn accept_search(mut r: PluginRunner, step: PickerStep, m: playcaddy.model.PluginManifest, result: str) {
+    let .Some(p) = move std.mem.take(mut r.picker) else { return }
+    if p.searching && !p.session.add_search_result(step, m.id, m.name, result, .Some(m.clone())) {
+        let reply = std.json.Cursor.new(result)
+        p.issue = if field_of(reply, "retry_after_s").is_some() { "La fuente pide una pausa. Inténtalo más tarde." }
+            else { "No se pudo consultar la fuente de imágenes." }
+    }
+    r.picker = .Some(move p)
+}
+
+priv fn start_search(app: AppRuntime, step: PickerStep, provider: str, key: u64, now: u64) -> StartResult
+    needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } {
+    let .Ready(m) = installed(app, provider) else { return .Impossible("") }
+    if !offers_search(m, step.role) { return .Impossible("") }
+    let .Ok(game) = (try subject(app, m, step.game_id)) else { return .Impossible("") }
+    let wall = std.time.wall_ns() / 1_000_000_000
+    let targets: Vec<str> = match step.role { "cover" => ["3:4", "2:3"], "icon" => ["1:1"], "background" => ["16:9"], _ => [] }
+    let params = "{\"job_id\":0,\"request_id\":\"art-$key\",\"now_s\":$wall,\"kind\":\"media.search\"$game,\"roles\":[\"${step.role}\"],\"limit_per_role\":$ART_PAGE,\"targets\":{\"${step.role}\":${std.json.encode(targets)}}}"
+    start_child(app, m, .Search(step.clone()), [playcaddy.plugins.PluginWork { method: "media.search", params }], now + 30 * SECOND)
+}
+
+// Release the child before waiting for user input. Publish a stable, merged
+// grid once, never reposition a target as a lower-priority source arrives.
+priv fn tick_picker(mut app: AppRuntime, mut r: PluginRunner, now: u64)
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys, PluginChildren, PluginWeb } {
+    if !picker_busy(r) || app.active.is_some() { return }
+    let .Some(p) = move std.mem.take(mut r.picker) else { return }
+    if p.transfer.is_some() { poll_artwork(mut app, mut r, mut p) }
+    if p.detached && p.transfer.is_none() { return }
+    let .Some(step) = p.session.current() else {
+        r.picker_events.push(.Done(p.session.generation, p.session.counts))
+        return
+    }
+    if p.searching && !r.runs.any({ run => run.purpose is .Search(_) && !run.ended }) {
+        if p.page.is_none() {
+            match move (try prepare_picker(app, mut p, step)) {
+                .Ok(.Some(page)) => {
+                    p.key = page.key
+                    p.sources = search_sources(p, step.role)
+                    p.issue = if p.sources.is_empty() { "Sin imágenes válidas. No hay fuentes compatibles." } else { "" }
+                    r.picker_events.push(.Page(page.clone()))
+                    p.page = .Some(move page)
+                },
+                .Ok(.None) => p.session.skip_role(),
+                .Err(e) => {
+                    diag(app.root, "media", "picker game_id=${step.game_id} error=$e", true)
+                    // Even a failed read owns a fresh page. Never re-enable
+                    // the previous game's tiles after saving its last role.
+                    p.key = p.session.next_token
+                    p.session.next_token += 1
+                    r.picker_events.push(.Page(PickerPage { key: p.key, game_id: step.game_id, role: step.role.clone(),
+                        title: "", progress: picker_progress(p.session), current: "", searching: false, issue: "No se pudo leer la imagen actual." }))
+                    p.searching = false
+                },
+            }
+        }
+        if p.page.is_some() && r.runs.len() < MAX_CHILDREN {
+            if (try p.sources.pop()).ok() is .Some(id) {
+                match move start_search(app, step, id, p.key, now) {
+                    .Started(run) => r.runs.push(move run),
+                    .Impossible(_) => {
+                        if p.issue.is_empty() { p.issue = "Sin imágenes válidas. Revisa las fuentes en Ajustes." }
+                    },
+                }
+            } else if std.mem.take(mut p.page) is .Some(page) {
+                p.searching = false
+                page.searching = false
+                for item in p.session.candidates() {
+                    page.tiles.push(PickerTile { token: item.token, caption: "${item.width}×${item.height} · ${item.source_name}", fit: item.fit_label.clone() })
+                }
+                if page.tiles.is_empty() { page.issue = p.issue.clone() }
+                r.picker_events.push(.Page(move page))
+            }
+        }
+    }
+    r.picker = .Some(move p)
+}
