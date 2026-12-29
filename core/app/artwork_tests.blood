@@ -1,0 +1,139 @@
+namespace playcaddy.app
+
+priv fn art_row(id: str) -> str {
+    """
+    {"role":"cover","asset_id":"$id","url":"https://cdn.example/$id.png","thumb_url":"https://cdn.example/s.png",
+    "width":600,"height":900,"mime":"image/png","style":"official","score":21,
+    "nsfw":false,"humor":false,"epilepsy":false,"animated":false}
+    """
+}
+
+priv fn art_reply(rows: Vec<str>) -> str {
+    "{\"ok\":true,\"candidates\":[${std.text.join(rows, ",")}]}"
+}
+
+test "artwork search validates the envelope, counts wire rows before dedupe and rejects trailing data" {
+    let next: u64 = 10
+    let rows = [art_row("$i") for i in 0u64..18]
+    let raw = art_reply(rows)
+    let .Some(page) = parse_search_candidates("one", "Uno", "cover", raw, mut next) else { fail NotFound {} }
+    assert page.len() == 18 && page[0].token == 10 && next == 28
+    assert page[0].source == "one" && page[0].source_name == "Uno" && page[0].fit_label == "2:3 · recorte 11 %"
+    rows.push(art_row("1"))
+    let padded = raw.clone()
+    while padded.len() < 131072 { padded.push(" ") }
+    for invalid in [art_reply(rows), "$padded ", "$raw{}", "{", "[]", raw.replace("true", "false"), raw.replace("600", "0.6"),
+        raw.replace("false", "0"), raw.replace("official", "meme"), raw.replace("image/png", "image/gif"),
+        raw.replace("600", "4294967896"), raw.replace("600", "\"600\""), raw.replace("false", "null"), raw.replace("cover", "logo"),
+        raw.replace("\"nsfw\":false", "\"nsfw\":true,\"nsfw\":false"), raw.replace("\"humor\":false,", "")] {
+        assert parse_search_candidates("one", "Uno", "cover", invalid, mut next).is_none()
+    }
+    assert next == 28 && parse_search_candidates("one", "Uno", "cover", padded, mut next).is_some()
+}
+
+test "artwork refuses embedded data, credentials, identity spoofing and unsafe original or thumbnail URLs" {
+    let next: u64 = 1
+    let row = art_row("73")
+    for url in ["file:///art.png", "http://cdn.example/73", "data:image/png;base64,AAAA", "https://name:pass@cdn.example/a",
+        "https://cdn.example/73?api_key=abc", "https://cdn.example/73#token", "https://127.0.0.1/a", "https://cdn.example/../a"] {
+        for field in ["73.png", "s.png"] {
+            let raw = art_reply([row.replace("https://cdn.example/$field", url)])
+            assert parse_search_candidates("one", "Uno", "cover", raw, mut next).is_none()
+        }
+    }
+    for key in ["base64", "bytes", "headers", "api_key", "token", "source"] {
+        let invalid = row.replace("{", "{\"$key\":\"other\",")
+        assert parse_search_candidates("one", "Uno", "cover", art_reply([invalid]), mut next).is_none()
+    }
+    assert parse_search_candidates("one", "Uno", "cover", art_reply([row]).replace("{", "{\"key\":1,"), mut next).is_none()
+    assert next == 1
+}
+
+test "artwork filters unsafe and unfit rows and ranks within a provider, not by votes alone" {
+    let next: u64 = 1
+    let row = art_row("bad")
+    let rows: Vec<str> = [art_row("small").replace("600", "400").replace("900", "600"), art_row("tall"),
+        art_row("front").replace("900", "800").replace("21", "-3"), row.replace("600", "187")]
+    for key in ["nsfw", "humor", "epilepsy", "animated"] {
+        rows.push(art_row(key).replace("\"$key\":false", "\"$key\":true"))
+    }
+    let .Some(page) = parse_search_candidates("one", "Uno", "cover", art_reply(rows), mut next) else { fail NotFound {} }
+    assert [item.asset_id.clone() for item in page] == ["front", "tall", "small"]
+    assert next == 4
+}
+
+test "artwork allows sparse safe results and ranks wide PNG logos first" {
+    let next: u64 = 1
+    let logo = """
+        {"role":"logo","asset_id":"wide","source":"one","url":"https://cdn.example/wide.png","width":640,"height":200,
+        "nsfw":false,"humor":false,"epilepsy":false,"animated":false,"mime":"image/png"}
+        """
+    let minimal = logo.replace(",\"mime\":\"image/png\"", "")
+    let small = logo.replace("wide", "small").replace("640", "400")
+    let jpeg = logo.replace("wide", "plate").replace("png", "jpeg")
+    let .Some(page) = parse_search_candidates("one", "Uno", "logo", art_reply([small, jpeg, logo]), mut next) else { fail NotFound {} }
+    assert page.len() == 2 && page[0].asset_id == "wide" && page[0].thumb_url.is_empty()
+    let .Some(fallback) = parse_search_candidates("one", "Uno", "logo", art_reply([minimal]), mut next) else { fail NotFound {} }
+    assert fallback.len() == 1 && fallback[0].mime.is_empty()
+}
+
+test "artwork dedupes provider IDs then canonical originals and keeps lower-priority sources represented" {
+    let picker = PickerSession.start(.Single { game_id: 7, role: "cover" }, 5)
+    assert !picker.batch && !picker.missing_only
+    let .Some(step) = picker.current() else { fail NotFound {} }
+    let rows: Vec<str> = [art_row("73"), art_row("73").replace("73.png", "74.png"), art_row("75").replace("cdn.example/75", "CDN.example:443/73")]
+    assert picker.add_search_result(step, "one", "Uno", art_reply(rows))
+    assert picker.candidates().len() == 1
+    let first = picker.candidates()[0].token
+    let more = [art_row("$i") for i in 0u64..18]
+    assert picker.add_search_result(step, "two", "Dos", art_reply(more))
+    let retired = picker.candidates()[17].token
+    assert picker.add_search_result(step, "three", "Tres", art_reply([art_row("0"), art_row("73").replace("73.png", "other.png")]))
+    let page = picker.candidates()
+    assert page.len() == 18 && page[0].token == first && page[1].source == "two"
+    assert page[17].source == "three" && page[17].asset_id == "73"
+    assert picker.resolve_token(retired).is_none()
+    assert picker.resolve_token(first) is .Some(item) && item.source == "one"
+    picker.advance_after_pick()
+    assert picker.current().is_none() && picker.resolve_token(first).is_none()
+}
+
+test "artwork scopes handles and late results to the active generation, game and role" {
+    let mode = PickerMode.Batch { game_ids: [7, 8], roles: ["cover"], missing_only: true }
+    let a = PickerSession.start(mode, 3)
+    let b = PickerSession.start(mode, 4)
+    let .Some(step) = a.current() else { fail NotFound {} }
+    let .Some(other) = b.current() else { fail NotFound {} }
+    let raw = art_reply([art_row("a")])
+    assert a.add_search_result(step, "one", "Uno", raw) && b.add_search_result(other, "one", "Uno", raw)
+    let token = a.candidates()[0].token
+    assert a.resolve_token(token).is_some() && b.resolve_token(token).is_none() && a.resolve_token(0).is_none()
+    a.skip_role()
+    assert !a.add_search_result(step, "one", "Uno", raw)
+    let .Some(now) = a.current() else { fail NotFound {} }
+    assert now.game_id == 8 && a.add_search_result(now, "one", "Uno", raw)
+    assert a.resolve_token(token).is_none() && a.resolve_token(a.candidates()[0].token).is_some()
+}
+
+test "artwork auto-rest starts at the undecided role and never replays choices or skips" {
+    let roles: Vec<str> = ["cover", "background", "logo"]
+    let picker = PickerSession.start(.Batch {
+        game_ids: [9, 2, 9, 5], roles: ["cover", "background", "logo", "cover", "trailer"], missing_only: true,
+    }, 12)
+    assert picker.batch && picker.missing_only
+    let .Some(step) = picker.current() else { fail NotFound {} }
+    assert picker.add_search_result(step, "one", "Uno", art_reply([art_row("a")]))
+    let token = picker.candidates()[0].token
+    picker.advance_after_pick()
+    assert picker.resolve_token(token).is_none() && !picker.add_search_result(step, "one", "Uno", art_reply([]))
+    picker.skip_role()
+    assert picker.remaining_for_auto_rest() == [(9, ["logo"]), (2, roles.clone()), (5, roles.clone())]
+    picker.skip_game()
+    picker.skip_game()
+    assert picker.remaining_for_auto_rest() == [(5, roles.clone())]
+    picker.skip_game()
+    picker.advance_after_pick()
+    picker.skip_role()
+    assert picker.current().is_none() && picker.remaining_for_auto_rest().is_empty()
+    assert picker.counts.chosen == 1 && picker.counts.skipped == 8
+}

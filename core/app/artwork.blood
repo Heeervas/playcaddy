@@ -1,0 +1,289 @@
+namespace playcaddy.app
+
+/// Worker-side only. A view gets the token and display metadata, not URLs.
+pub struct ArtCandidate {
+    pub token: u64,
+    pub role: str,
+    pub source: str,
+    pub source_name: str,
+    pub asset_id: str,
+    pub url: str,
+    pub thumb_url: str,
+    pub width: u32,
+    pub height: u32,
+    pub mime: str,
+    pub style: str,
+    pub fit_label: str,
+    pub score: i64,
+}
+
+pub enum PickerMode {
+    Single { game_id: i64, role: str },
+    Batch { game_ids: Vec<i64>, roles: Vec<str>, missing_only: bool },
+}
+
+@derive(Copy, Eq)
+pub struct PickerCounts {
+    pub chosen: u32 = 0,
+    pub skipped: u32 = 0,
+    pub unavailable: u32 = 0,
+    pub failed: u32 = 0,
+}
+
+priv const ART_PAGE: u64 = 18
+
+priv fn picker_role(role: str) -> bool { role is "cover" | "background" | "logo" | "icon" }
+
+@derive(std.Json)
+priv struct SearchRow {
+    role: str, asset_id: str, url: str, width: u32, height: u32,
+    nsfw: bool, humor: bool, epilepsy: bool, animated: bool,
+    thumb_url: str = "", mime: str = "", style: str = "", score: i64 = 0, source: Option<str> = .None,
+}
+
+// A typed decode checks the values but may ignore extra keys. Reject ambiguous
+// spellings and smuggled payloads at both levels, including escaped duplicates.
+priv fn closed_object(value: std.json.Cursor, allowed: [str]) -> bool fails { std.json.Bad } {
+    let object = value
+    let seen: Vec<str> = []
+    while object.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if !allowed.any({ name => name == key }) || seen.contains(key) || field.value.kind()? == .Null { return false }
+        seen.push(key)
+    }
+    true
+}
+
+priv fn artwork_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '-' | '_' | '.') { return false }
+    }
+    true
+}
+
+// A public CDN path, never a signed URL, local path, data URI or API call.
+// This is lexical validation; the broker still has to authorize every fetch.
+priv fn artwork_url(raw: str) -> Option<str> {
+    if raw.len() > 2048 || !raw.starts_with("https://") { return .None }
+    let url = (try std.url.parse(raw)).ok()?
+    if !url.userinfo.is_empty() || url.port.is_some() || url.query.is_some() || url.fragment.is_some() { return .None }
+    let labels = url.host.split(".")
+    if labels.len() < 2 || url.host.len() > 253 { return .None }
+    for label in labels {
+        if !artwork_id(label) || label.len() > 63 || label.contains("_") || label.starts_with("-") || label.ends_with("-") { return .None }
+    }
+    if !std.text.is_ascii_lower(labels[labels.len() - 1].byte(0)) { return .None }
+    let slash = (try raw.find_from("/", 8)).ok()?
+    let authority = raw[8..slash].clone().ascii_lower_str()
+    if authority != url.host && authority != "${url.host}:443" { return .None }
+    if url.path != raw[slash..] || url.path.ends_with("/") || url.path.contains("//") { return .None }
+    let path = url.path.replace("%20", " ")
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '/' | '-' | '_' | '.' | '~' | ' ') { return .None }
+    }
+    .Some(url.text)
+}
+
+priv fn parse_art_row(item: std.json.Cursor) -> Option<SearchRow> {
+    let keys = ["role", "asset_id", "url", "thumb_url", "width", "height", "mime", "style", "source", "score",
+        "nsfw", "humor", "epilepsy", "animated"]
+    if !(closed_object(item, keys) ?? false) { return .None }
+    let row = (try item.decode<SearchRow>()).ok()?
+    if !artwork_id(row.asset_id) || row.width == 0 || row.height == 0 { return .None }
+    if !(row.mime is "" | "image/png" | "image/jpeg" | "image/webp") { return .None }
+    if !(row.style is "" | "official" | "alternate" | "white" | "white_logo" | "clean" | "original" | "custom") { return .None }
+    row.url = artwork_url(row.url)?
+    if !row.thumb_url.is_empty() { row.thumb_url = artwork_url(row.thumb_url)? }
+    .Some(row)
+}
+
+priv struct RankedArt { item: ArtCandidate, exact: bool, preferred: bool, loss: u32 }
+
+priv fn compare_art(a: RankedArt, b: RankedArt) -> Ordering {
+    if a.exact != b.exact { return if a.exact { .Less } else { .Greater } }
+    if a.preferred != b.preferred { return if a.preferred { .Less } else { .Greater } }
+    if a.loss != b.loss { return a.loss.cmp(b.loss) }
+    if a.item.score != b.item.score { return b.item.score.cmp(a.item.score) }
+    a.item.asset_id.cmp(b.item.asset_id)
+}
+
+/// One provider, one role. None is a malformed result, Some([]) a valid
+/// result without usable artwork. A rejected page consumes no handles.
+pub fn parse_search_candidates(source: str, source_name: str, requested_role: str, raw_json: [u8], mut next_token: u64)
+    -> Option<Vec<ArtCandidate>> {
+    if raw_json.len() > 128 * 1024 || !artwork_id(source) || source_name.is_empty() || source_name.len() > 256 { return .None }
+    if !picker_role(requested_role) { return .None }
+    let stream = std.json.Cursor.new(raw_json)
+    let root = (stream.next_doc() ?? .None)?
+    if !stream.at_end() || !(closed_object(root, ["ok", "candidates"]) ?? false) { return .None }
+    if !(root.bool_or("ok", false) ?? false) { return .None }
+    let array = (try root.field("candidates")).ok()?
+    let ranked: Vec<RankedArt> = []
+    let count: u64 = 0
+    while (try array.next_elem()).ok()? is .Some(item) {
+        count += 1
+        if count > ART_PAGE { return .None }
+        let row = parse_art_row(item)?
+        if row.role != requested_role { return .None }
+        if row.source is .Some(claimed) && claimed != source { return .None }
+        if row.nsfw || row.humor || row.epilepsy || row.animated { continue }
+        if row.width.to_u64() * row.height.to_u64() > playcaddy.media.ARTWORK_PIXELS { continue }
+        if row.mime == "image/jpeg" && row.role is "logo" | "icon" { continue }
+        let fit = playcaddy.media.evaluate_art_fit(row.role, row.width, row.height)
+        if !fit.accepted { continue }
+        if ranked.any({ prior => prior.item.asset_id == row.asset_id || prior.item.url == row.url }) { continue }
+        let preferred = playcaddy.media.preferred_art_size(row.role, row.width, row.height)
+            && (row.role != "logo" || row.mime == "image/png")
+        let candidate = ArtCandidate {
+            token: 0, source: source.clone(), source_name: source_name.clone(), role: row.role, asset_id: row.asset_id,
+            url: row.url, thumb_url: row.thumb_url, width: row.width, height: row.height, mime: row.mime,
+            style: row.style, fit_label: fit.label, score: row.score,
+        }
+        ranked.push(RankedArt { item: candidate, exact: fit.exact, preferred, loss: fit.loss_pct })
+    }
+    if next_token == 0 || next_token > std.u64.MAX - ranked.len() { return .None }
+    ranked.sort_by(compare_art)
+    let page: Vec<ArtCandidate> = []
+    for entry in move ranked {
+        let candidate = entry.item
+        candidate.token = next_token
+        next_token += 1
+        page.push(candidate)
+    }
+    .Some(page)
+}
+
+@derive(Eq)
+pub struct PickerStep { pub generation: u32, pub game_id: i64, pub role: str }
+
+pub struct PickerSession {
+    pub counts: PickerCounts = PickerCounts {},
+    /// A one-game batch still respects manual ownership, unlike an explicit single pick.
+    pub batch: bool,
+    pub missing_only: bool,
+    priv generation: u32,
+    priv ids: Vec<i64>,
+    priv roles: Vec<str>,
+    priv game: u64 = 0,
+    priv slot: u64 = 0,
+    priv next_token: u64,
+    priv page: Vec<ArtCandidate> = [],
+}
+
+/// The runner assigns a fresh generation for every start (also on restart).
+/// Its high word never changes; the low word is never reused within a run.
+pub fn PickerSession.start(mode: PickerMode, generation: u32) -> PickerSession {
+    let session = PickerSession {
+        ids: [], roles: [], batch: mode is .Batch { .. }, missing_only: false,
+        generation, next_token: (generation.to_u64() << 32) + 1,
+    }
+    match mode {
+        .Single { game_id, role } => {
+            if game_id > 0 && picker_role(role) {
+                session.ids.push(game_id)
+                session.roles.push(role.clone())
+            }
+        },
+        .Batch { game_ids, roles, missing_only } => {
+            session.missing_only = missing_only
+            let games: Set<i64> = []
+            for id in game_ids {
+                if id > 0 && games.insert(id) { session.ids.push(id) }
+            }
+            for role in roles {
+                if picker_role(role) && !session.roles.contains(role) { session.roles.push(role.clone()) }
+            }
+        },
+    }
+    session
+}
+
+pub fn PickerSession.current(s: PickerSession) -> Option<PickerStep> {
+    if s.game >= s.ids.len() || s.slot >= s.roles.len() { return .None }
+    .Some(PickerStep { generation: s.generation, game_id: s.ids[s.game], role: s.roles[s.slot].clone() })
+}
+
+pub fn PickerSession.candidates(s: PickerSession) -> [ArtCandidate] { s.page.view_of() }
+
+/// Feed providers in configured priority order. When full, reserve a place
+/// for a new source by retiring the last non-unique source's lowest choice.
+/// Never reassign a retired token, or compare votes across sources.
+priv fn merge_art_page(mut page: Vec<ArtCandidate>, move incoming: Vec<ArtCandidate>) {
+    for item in move incoming {
+        if page.any({ old => (old.source == item.source && old.asset_id == item.asset_id) || old.url == item.url }) { continue }
+        if page.len() == ART_PAGE {
+            if page.any({ old => old.source == item.source }) { break }
+            for i in 0..page.len() {
+                let index = page.len() - i - 1
+                if page[..index].any({ old => old.source == page[index].source }) {
+                    let _ = page.remove(index) catch { NotFound {} => { return } }
+                    break
+                }
+            }
+        }
+        if page.len() == ART_PAGE { break }
+        page.push(item)
+    }
+}
+
+pub fn PickerSession.add_search_result(mut s: PickerSession, step: PickerStep, source: str, source_name: str, raw_json: [u8]) -> bool {
+    let .Some(active) = s.current() else { return false }
+    if active != step { return false }
+    let next = s.next_token
+    let .Some(rows) = parse_search_candidates(source, source_name, step.role, raw_json, mut next) else { return false }
+    if next >> 32 != s.generation.to_u64() { return false }
+    s.next_token = next
+    merge_art_page(mut s.page, move rows)
+    true
+}
+
+pub fn PickerSession.resolve_token(s: PickerSession, token: u64) -> Option<ArtCandidate> {
+    if token >> 32 != s.generation.to_u64() { return .None }
+    let step = s.current()?
+    for item in s.page {
+        if item.token == token && item.role == step.role { return .Some(item.clone()) }
+    }
+    .None
+}
+
+priv fn advance_picker(mut s: PickerSession, slots: u64) {
+    s.page.clear()
+    s.slot += slots
+    if s.slot == s.roles.len() {
+        s.game += 1
+        s.slot = 0
+    }
+}
+
+/// Only after a successful media-only commit.
+pub fn PickerSession.advance_after_pick(mut s: PickerSession) {
+    if s.current().is_none() { return }
+    s.counts.chosen += 1
+    advance_picker(mut s, 1)
+}
+
+pub fn PickerSession.skip_role(mut s: PickerSession) {
+    if s.current().is_none() { return }
+    s.counts.skipped += 1
+    advance_picker(mut s, 1)
+}
+
+pub fn PickerSession.skip_game(mut s: PickerSession) {
+    if s.current().is_none() { return }
+    let left = s.roles.len() - s.slot
+    s.counts.skipped += left.to_u32()
+    advance_picker(mut s, left)
+}
+
+pub fn PickerSession.remaining_for_auto_rest(s: PickerSession) -> Vec<(i64, Vec<str>)> {
+    let out: Vec<(i64, Vec<str>)> = []
+    if s.current().is_none() { return out }
+    for i in s.game..s.ids.len() {
+        let first = if i == s.game { s.slot } else { 0 }
+        out.push((s.ids[i], s.roles.slice(first, s.roles.len())))
+    }
+    out
+}
