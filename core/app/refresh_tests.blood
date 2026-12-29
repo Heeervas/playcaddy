@@ -236,6 +236,7 @@ test "refresh queues one background step, pauses, deduplicates and cancels witho
             turns(mut app, mut runner, 10)?
             let end = app.refresh_batch_status(handle.batch_id)?
             assert end.cancelled && end.completed == 1 && app.waiting == 0 && script.with({ s => s.started }) == 1
+            assert app.drawer.job(app.drawer.last_id()) is .Some(row) && row.status == .Cancelled && row.text == "Cancelado · 1 de 2" && row.action.is_none()
             assert app.metadata(7)?.game.description == "Guardado" && app.metadata(8)?.game.description.is_empty()
             assert !game_text(app, 7)?.contains("\"tags\"")
             assert app.enqueue_refresh_batch(request)?.batch_id != handle.batch_id
@@ -590,6 +591,37 @@ test "pr39b runner fills three refresh slots immediately, reserves an action and
 }
 
 @tag("db_native")
+test "pr41a refresh hides finished steps until eight provider visits become one result" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = refresh_profile()?
+        fixture_sql(app, "INSERT INTO games(id,name) VALUES(9,'Tres'),(10,'Cuatro')")?
+        let _ = app.clear_finished_jobs()?
+        app.save_settings([("plugins.enabled_plugins", r#"["steam-metadata","gog-metadata"]"#), ("metadata.concurrency", "1")])?
+        let batch = app.enqueue_refresh_batch(.Metadata { scope: .AllLibrary, mode: .RefreshEligible, fields: ["description"], providers: ["steam-metadata", "gog-metadata"] })?
+        let db = raw_connection(app.root)?
+        defer db.close()
+        let q = playcaddy.jobs.Queue.new(10, 10)?
+        let last: i64 = 0
+        for i in 0..8 {
+            let .Some(next) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+            last = next.job.id
+            end_job(mut db, next.plugin_id, next.job, i < 4, .Success, 1)?
+            if i == 3 {
+                read_jobs(mut app, mut db)?
+                let h = app.drawer.header()
+                assert h.completed == 0 && h.queued == 1 && h.refresh_progress == .Some(0.5)
+            }
+        }
+        read_jobs(mut app, mut db)?
+        assert app.drawer.header().completed == 1 && app.drawer.header().badge() == 0
+        assert app.drawer.job(last) is .Some(row) && row.batch_title == "Descargando metadatos" && row.text == "2 actualizados · 2 omitidos"
+        let _ = db.exec("DELETE FROM plugin_kv WHERE plugin_id='refresh/${batch.batch_id}'")?
+        read_jobs(mut app, mut db)?
+        assert app.drawer.header().completed == 1 && app.drawer.job(last) is .Some(old) && old.batch_title == "Descargando metadatos" && old.text == "Terminado"
+    }
+}
+
+@tag("db_native")
 test "pr39b refresh follows provider order per game even with out of order finishes and an idle first slot" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
         let app = refresh_profile()?
@@ -617,6 +649,7 @@ test "pr39b refresh follows provider order per game even with out of order finis
             }
             read_jobs(mut app, mut db)?
             assert app.drawer.header().progress == .Some(0.5)
+            assert app.drawer.header().active == 2 && app.drawer.header().completed == 0
             end_job(mut db, c.plugin_id, c.job, false, .Failure("offline"), 3)?
             end_job(mut db, b.plugin_id, b.job, false, .Success, 3)?
         }
@@ -631,6 +664,12 @@ test "pr39b refresh follows provider order per game even with out of order finis
                 assert last.plugin_id == "gog-metadata" && refresh_step(last.job) is .Some(s) && s.game_id == id
                 end_job(mut db, last.plugin_id, last.job, false, .Success, 3)?
             }
+            read_jobs(mut app, mut db)?
+            let rows = app.drawer.lines_for(.Completed)
+            assert rows.len() == 1 && rows[0].id == app.drawer.last_id()
+            assert rows[0].text == "2 actualizados · 1 omitido · 1 con error"
+            let errors = app.drawer.lines_for(.Failed)
+            assert errors.len() == 1 && errors[0].action == .Some(.Retry(errors[0].id))
         }
         let status = app.refresh_batch_status(batch.batch_id)?
         assert status.completed == 4 && status.updated == 2 && status.failed == 1 && status.skipped == 1

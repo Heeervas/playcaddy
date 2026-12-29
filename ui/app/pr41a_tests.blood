@@ -1,0 +1,48 @@
+namespace playcaddy.gui
+
+test "pr41a: only completed history stops at eight, newest first" {
+    let live = shell_fixture()?
+    // The worker feeds the drawer in descending job id order.
+    let states: Vec<playcaddy.model.JobStatus> = [.Succeeded, .Running, .Queued, .Failed]
+    for i in 0..40 {
+        live.desktop.activity.update(playcaddy.model.JobRecord { id: 40 - i.to_i64(), kind: "sync", status: states[i % 4], idempotency_key: "", payload_json: "{}",
+            priority: .Normal, attempts: 1, progress_current: 0, progress_total: 0, message: "", last_error: "", created_at: "", updated_at: "" })
+    }
+    let rows = job_rows(live)
+    assert rows.len() == 38
+    for state in [0u64, 1, 3] { assert rows.count({ r => r.state == state }) == 10 }
+    assert [r.id for r in rows if r.state == 2] == [40, 36, 32, 28, 24, 20, 16, 12]
+}
+
+@tag("gui_native")
+test "pr41a: Ctrl+J restores a batch and its retryable failure, Limpiar dismisses both" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoGames, NoLinks, NoKeys, playcaddy.app.NoDiscordIpc } {
+        let app = playcaddy.app.AppRuntime.open("/profile", playcaddy.app.Startup {}, "locales")?
+        {
+            let db = playcaddy.db.open_raw_ready("/profile/playcaddy.sqlite")?
+            defer db.close()
+            let body = r#"{"refresh_batch":"one","game_id":7,"images_only":false,"missing_only":true,"fields":["description"],"roles":[],"sync_web_api":false,"refresh_eligible":false,"label":"Descargando metadatos (0/1) · Nova","completed":0,"total":1}"#
+            for (provider, status) in [("steam-metadata", "Failed"), ("gog-metadata", "Succeeded")] {
+                let _ = db.exec("INSERT INTO jobs(kind,payload_json,status,created_at,updated_at) VALUES('metadata.resolve','{\"plugin\":\"$provider\",\"priority\":2,\"body\":${std.json.encode(body)}}','$status','','')")?
+            }
+            let _ = db.exec("""
+                INSERT INTO plugin_kv(plugin_id,key,value_json,updated_at) VALUES('refresh/one','cursor',
+                '{"status":{"batch_id":"one","kind_label":"Descargando metadatos","updated":1,"completed":1,"total":1},"providers":["steam-metadata","gog-metadata"]}','')
+                """)?
+        }
+        app = playcaddy.app.AppRuntime.open("/profile", playcaddy.app.Startup {}, "locales")?
+        let live = shell_fixture()?
+        live.desktop.activity = app.drawer.clone()
+        key_press(mut live, .Char('j'), ui.Mods { ctrl: true }, 1)
+        let rows = live.state.chrome.drawer.jobs
+        assert rows.len() == 2 && rows[0].state == 3 && rows[0].retry
+        assert rows[1].title == "Descargando metadatos" && rows[1].detail == "1 actualizado" && !rows[1].retry
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+        let clear = ui.key("live").child("root").child("activity").child("place").child("card").child("head").child("clear")
+        click_node(mut live, mut scene, clear)?
+        serve(mut live, mut app)?
+        live.desktop.activity = app.drawer.clone()
+        project(mut live)
+        assert live.state.chrome.drawer.jobs.is_empty()
+    }
+}
