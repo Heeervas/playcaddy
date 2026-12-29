@@ -35,12 +35,12 @@ priv fn dossier_body(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, 
             // Nothing has loaded yet: an empty page for a few frames, never a false "no data".
             if d.game_id == 0 { return }
             let inner = width - 2.0 * GUTTER
-            v.col("page", ui.Box { pad: ui.Insets { left: GUTTER, top: 26.0, right: GUTTER, bottom: 40.0 } }) { v =>
+            v.col("page", ui.Box { pad: ui.Insets { left: GUTTER, top: 26.0, right: GUTTER, bottom: 40.0 + if s.chrome.bulk.active { BULK_ROOM } else { 0.0 } } }) { v =>
                 match s.chrome.tab {
                     0 => facts_page(s, t, look, g, d, inner, mut v),
                     1 => prose_page(t, look, d, inner, mut v),
                     2 => awards_page(t, look, d, inner, mut v),
-                    _ => activity_page(t, look, g, d, inner, mut v),
+                    _ => activity_page(s, t, look, g, d, inner, mut v),
                 }
             }
         }
@@ -215,6 +215,13 @@ priv fn facts_page(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, lo
                     else if d.platform.is_empty() { source.clone() } else { "$source · ${d.platform}" }
                 fact(mut v, look, mut first, "platform", Fact { label: "Tienda y plataforma", value: place,
                     note: if d.also_on.is_empty() { "" } else { "También en ${d.also_on}" } })
+            }
+            // The grid shows one of them; here is where the others are.
+            if d.copies > 0 {
+                let others = if s.chrome.copies.game == g.id { s.chrome.copies.rows } else { [] }
+                section(mut v, look, mut first, "copies", s.chrome.words.fill("details.other_copies", "count", "${d.copies}")) { v =>
+                    for i in 0..others.len() { v.text_box("copy-$i", others[i].line(s.chrome.words), .Fill, .Hug, look.body) }
+                }
             }
             if cols == 1 { measures(t, look, g, d, f, mid, mut first, mut v) }
             if cols < 3 {
@@ -576,11 +583,14 @@ priv fn activity_chart(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.Re
     }
 }
 
-priv fn activity_page(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
+priv fn activity_page(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
     if d.days.is_empty() {
         let text = if g.effective_playtime_s > 0 { "Llevas ${duration(g.effective_playtime_s)}, pero no hay sesiones con fecha." }
             else if played_untimed(g, d.awards_unlocked) { "Lo has jugado, pero la tienda no guarda cuánto." } else { "Aún no has jugado. Tus sesiones aparecerán aquí." }
-        return v.text("empty", text, look.muted)
+        v.text("empty", text, look.muted)
+        v.spacer("air", .Fill, .Fixed(26.0))
+        let first = false
+        return sessions_part(s, t, look, g, d, std.f32.min(width, 760.0), mut first, mut v)
     }
     let top: u64 = 0
     let total: i64 = 0
@@ -606,6 +616,7 @@ priv fn activity_page(t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: pl
             v.spacer("air", .Fill, .Fixed(26.0))
             let first = false
             if d.activity.len() > 2 { section(mut v, look, mut first, "chart", "Cuándo has jugado") { v => activity_chart(mut v, t, look, d, main, 220.0) } }
+            sessions_part(s, t, look, g, d, std.f32.min(main, 760.0), mut first, mut v)
             if !split { day_log(t, look, d, main, best.seconds, mut first, mut v) }
         }
         if split {
@@ -630,6 +641,227 @@ priv fn day_log(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details,
             }
         }
     }
+}
+
+/// Another copy of the game on show: where it comes from, and whether it is on this PC.
+@derive(Eq)
+pub struct CopyRow { pub store: str, pub installed: bool }
+
+/// `game` is 0 until they have been read.
+pub struct CopiesView { pub game: i64 = 0, pub rows: Vec<CopyRow> = [] }
+
+pub fn CopyRow.line(c: CopyRow, w: Words) -> str {
+    w.fill(if c.installed { "details.copy_installed" } else { "details.copy_away" }, "store", if c.store.is_empty() { w.say("desktop.group_no_store") } else { c.store.clone() })
+}
+
+/// What is being written about the sessions of a game: nothing, a new one, a change, a deletion or its total.
+@derive(Copy, Eq)
+pub enum SessionForm { None, Add, Edit(i64), Drop(i64), Adjust }
+
+@derive(Copy, Eq)
+pub enum SessionMsg {
+    Open(SessionForm),
+    /// The box that takes the keys: 0 the date, 1 the hours, 2 the minutes.
+    Box(u64),
+    Send,
+    All,
+    /// Reads them again after they could not be read.
+    Retry,
+}
+
+/// The sessions of the game on show, and the small form over them.
+pub struct SessionsView {
+    /// Whose they are; 0 until they have been read.
+    pub game: i64 = 0,
+    pub today: str = "",
+    pub rows: Vec<SessionRow> = [],
+    /// The game whose sessions could not be read; 0 when none.
+    pub lost: i64 = 0,
+    pub imported_s: i64 = 0,
+    pub recorded_s: i64 = 0,
+    pub adjusted_s: i64 = 0,
+    pub all: bool = false,
+    pub form: SessionForm = .None,
+    pub boxes: Vec<str> = ["", "", ""],
+    /// Typing in the box replaces what it came with.
+    pub fresh: bool = true,
+    pub at: u64 = 0,
+    pub note: str = "",
+    pub busy: bool = false,
+}
+
+/// An ISO date for "29/12/2026" or "2026-12-29", or nothing for what is no day.
+pub fn typed_date(text: str) -> str {
+    let parts = text.trim().replace("-", "/").split("/")
+    if parts.len() != 3 { return "" }
+    let (year, month, day) = if parts[0].len() == 4 { (parts[0].clone(), parts[1].clone(), parts[2].clone()) } else { (parts[2].clone(), parts[1].clone(), parts[0].clone()) }
+    if year.len() != 4 || month.is_empty() || month.len() > 2 || day.is_empty() || day.len() > 2 { return "" }
+    let iso = "$year-${if month.len() == 1 { "0" } else { "" }}$month-${if day.len() == 1 { "0" } else { "" }}$day"
+    if day_number(iso).is_some() { iso } else { "" }
+}
+
+pub fn day_text(iso: str) -> str {
+    if iso.len() < 10 || !iso.is_char_boundary(10) { return "" }
+    "${iso[8..10]}/${iso[5..7]}/${iso[..4]}"
+}
+
+/// What the game would add up to without the floor at zero, which is what a change counts from.
+pub fn SessionsView.sum(b: SessionsView) -> i64 { b.imported_s + b.recorded_s + b.adjusted_s }
+
+/// What the boxes for hours and minutes hold for a time. They have none for the seconds.
+pub fn time_boxes(seconds: i64) -> (str, str) { ("${seconds / 3600}", "${seconds % 3600 / 60}") }
+
+/// The time he asks for. Boxes he has left as they came stand for the exact time behind them, seconds included, so that
+/// changing only the date takes nothing away.
+pub fn SessionsView.typed_s(b: SessionsView) -> i64 {
+    let was: Option<i64> = match b.form { .Edit(id) => .Some(b.lasted(id)), .Adjust => .Some(b.sum()), _ => .None }
+    if was is .Some(exact) && time_boxes(std.num.max(0, exact)) == (b.boxes[1].trim().clone(), b.boxes[2].trim().clone()) { return exact }
+    (std.text.parse_i64(b.boxes[1].trim()) ?? 0) * 3600 + (std.text.parse_i64(b.boxes[2].trim()) ?? 0) * 60
+}
+
+pub fn SessionsView.row(b: SessionsView, id: i64) -> Option<view SessionRow> {
+    if b.rows.find_index({ r => r.id == id }) is .Some(at) { .Some(b.rows[at]) } else { .None }
+}
+
+priv fn SessionsView.lasted(b: SessionsView, id: i64) -> i64 { if b.row(id) is .Some(r) { r.duration_s } else { 0 } }
+
+/// The total he would see after sending the form.
+pub fn SessionsView.after(b: SessionsView) -> i64 {
+    let next = match b.form {
+        .None => b.sum(),
+        .Add => b.sum() + b.typed_s(),
+        .Edit(id) => b.sum() - b.lasted(id) + b.typed_s(),
+        .Drop(id) => b.sum() - b.lasted(id),
+        .Adjust => b.typed_s(),
+    }
+    std.num.max(0, next)
+}
+
+/// What is wrong with the form, by the key of its words, or nothing.
+pub fn SessionsView.problem(b: SessionsView, today: str) -> str {
+    if b.form is .Add | .Edit(_) {
+        let day = typed_date(b.boxes[0])
+        if day.is_empty() { return "details.session_bad_date" }
+        if day_number(today) is .Some(now) && day_number(day) is .Some(then) && then > now { return "details.session_future" }
+        if b.typed_s() <= 0 { return "details.session_no_time" }
+    }
+    if b.form == .Adjust && b.typed_s() == b.sum() { return "details.playtime_same" }
+    ""
+}
+
+priv const SESSIONS_SHOWN: u64 = 6
+
+priv fn hours_text(seconds: i64) -> str { if seconds <= 0 { "0 min" } else { duration(seconds) } }
+
+priv fn sessions_part(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut first: bool, mut v: ui.View<RendererMsg>) {
+    let b = s.chrome.sessions
+    let w = s.chrome.words
+    section(mut v, look, mut first, "sessions", w.say("details.sessions_time")) { v =>
+        if b.lost == g.id {
+            v.row("lost", ui.Box { gap: 8.0, align: .Center }) { v =>
+                v.text("text", w.say("details.sessions_lost"), look.note)
+                word_button(mut v, t, look, "retry", w.say("desktop.retry"), .Session(.Retry), true)
+            }
+        }
+        if b.game != g.id {
+            if b.lost != g.id { v.text("wait", w.say("details.sessions_wait"), look.note) }
+            return
+        }
+        v.text("total", if b.sum() <= 0 { w.say("details.time_none") } else { w.fill("details.time_total", "time", duration(b.sum())) }, look.strong)
+        // Where that comes from matters only when it comes from more than one place.
+        let parts: Vec<str> = []
+        if b.imported_s > 0 { parts.push(w.fill("details.time_imported", "time", duration(b.imported_s))) }
+        if b.recorded_s > 0 { parts.push(w.fill("details.time_recorded", "time", duration(b.recorded_s))) }
+        if b.adjusted_s != 0 { parts.push(w.fill("details.time_adjusted", "time", "${if b.adjusted_s > 0 { "+" } else { "−" }}${duration(if b.adjusted_s < 0 { -b.adjusted_s } else { b.adjusted_s })}")) }
+        if parts.len() > 1 || (parts.len() == 1 && b.imported_s <= 0) {
+            v.spacer("a", .Fill, .Fixed(3.0))
+            v.text_box("parts", std.text.join(parts, " · "), .Fill, .Hug, look.note)
+        }
+        v.spacer("b", .Fill, .Fixed(12.0))
+        // Only these are read again after each change.
+        let rows = b.rows
+        let count = if b.all { rows.len() } else { std.num.min(SESSIONS_SHOWN, rows.len()) }
+        for i in 0..count {
+            let row = rows[i]
+            if b.form == .Edit(row.id) || b.form == .Drop(row.id) { session_form(t, look, w, b, width, mut v) }
+            else { session_row(t, look, w, row, b.form == .None && !b.busy, width, mut v) }
+        }
+        if b.form is .Add | .Adjust { session_form(t, look, w, b, width, mut v) }
+        else {
+            v.row("tools", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 6.0) }) { v =>
+                if b.form == .None && !b.busy {
+                    word_button(mut v, t, look, "add", w.say("details.session_add"), .Session(.Open(.Add)), true)
+                    word_button(mut v, t, look, "adjust", w.say("details.playtime_adjust"), .Session(.Open(.Adjust)))
+                }
+                if rows.len() > SESSIONS_SHOWN { word_button(mut v, t, look, "all", if b.all { w.say("details.sessions_less") } else { w.fill("details.sessions_all", "count", "${rows.len()}") }, .Session(.All)) }
+            }
+        }
+        if b.form == .None && !b.note.is_empty() { v.text_box("note", b.note, .Fill, .Hug, look.note) }
+    }
+}
+
+priv fn session_row(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, row: SessionRow, open: bool, width: f32, mut v: ui.View<RendererMsg>) {
+    v.row("session-${row.id}", ui.Box { w: .Fixed(width), h: .Fixed(36.0), align: .Center, gap: 14.0 }) { v =>
+        v.text_box("date", short_date(row.started_at), .Fixed(110.0), .Hug, look.body)
+        v.text_box("time", hours_text(row.duration_s), .Fixed(110.0), .Hug, look.body)
+        if !row.editable { v.text("from", w.say("details.session_imported"), look.note) }
+        else if open {
+            icon_button(mut v, t, look, "edit", "\u{E70F}", w.say("details.session_edit"), 32.0, Spot { flip: true }, .Session(.Open(.Edit(row.id))))
+            icon_button(mut v, t, look, "drop", "\u{E74D}", w.say("details.session_delete"), 32.0, Spot { flip: true }, .Session(.Open(.Drop(row.id))))
+        }
+    }
+}
+
+priv fn session_form(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, b: SessionsView, width: f32, mut v: ui.View<RendererMsg>) {
+    let card = v.style(ui.Style { bg: .Some(look.fill), radius: t.radii.control })
+    let dropping = b.form is .Drop(_)
+    v.col("form", ui.Box { w: .Fixed(width), gap: 10.0, pad: ui.Insets.all(14.0), style: card }) { v =>
+        let title = match b.form { .Add => "details.session_add", .Edit(_) => "details.session_change", .Adjust => "details.playtime_total", _ => "details.session_drop" }
+        v.text("title", w.say(title), look.strong)
+        if !dropping {
+            v.row("boxes", ui.Box { gap: 8.0, align: .Center }) { v =>
+                let names = [w.say("details.session_date"), w.say("details.session_hours"), w.say("details.session_minutes")]
+                for i in (if b.form == .Adjust { 1u64 } else { 0 })..3 {
+                    let lit = b.at == i
+                    let box = v.style(ui.Style { radius: t.radii.control, bg: .Some(ink_to_ui_color(t.palette.background.opaque())), border_w: if lit { 2.0 } else { 1.0 }, border: .Some(ink_to_ui_color(if lit { t.palette.focus } else { t.palette.border })), hover_border: .Some(ink_to_ui_color(t.palette.text_muted)) })
+                    v.col("part-$i", ui.Box { w: .Hug, gap: 4.0 }) { v =>
+                        v.text("label", names[i], look.note)
+                        v.row("box", ui.Box { w: .Fixed(if i == 0 { 124.0 } else { 74.0 }), h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: box }) { v =>
+                            v.on_click(.Session(.Box(i)))
+                            v.describe_label("${names[i]}: ${b.boxes[i]}")
+                            v.text("value", if lit { "${b.boxes[i]}|" } else { b.boxes[i].clone() }, look.body)
+                        }
+                    }
+                }
+            }
+        }
+        v.text_box("preview", w.fill_both("details.session_moves", ("from", hours_text(b.sum())), ("to", hours_text(b.after()))), .Fill, .Hug, look.note)
+        if !b.note.is_empty() { v.text_box("note", b.note, .Fill, .Hug, look.body) }
+        v.row("answers", ui.Box { gap: 8.0, align: .Center }) { v =>
+            if b.busy { return v.text("busy", w.say("details.session_busy"), look.note) }
+            if dropping {
+                ghost_button(mut v, t, look, "keep", "", w.say("details.session_keep"), Spot { focus: b.at == 0 }, .Session(.Open(.None)))
+                danger_button(mut v, t, look, "send", w.say("details.session_delete"), b.at == 1, .Session(.Send))
+            } else {
+                primary_button(mut v, t, "send", "", w.say("details.session_save"), 34.0, t.radii.control, .Session(.Send))
+                ghost_button(mut v, t, look, "keep", "", w.say("desktop.cancel"), Spot {}, .Session(.Open(.None)))
+            }
+        }
+    }
+}
+
+test "drawer of sessions: a typed day, and the total before anything is stored" {
+    assert typed_date("29/12/2026") == "2026-12-29" && typed_date("1/2/2025") == "2025-02-01" && typed_date("2025-02-01") == "2025-02-01"
+    assert typed_date("31/2/2025").is_empty() && typed_date("29/12").is_empty() && day_text("2026-12-29T10:00:00Z") == "29/12/2026"
+    let b = SessionsView { game: 1, imported_s: 3600, recorded_s: 1800, adjusted_s: -600, rows: [SessionRow { id: 5, started_at: "2026-01-02T10:00:00Z", duration_s: 1800, origin: "playcaddy", editable: true }], boxes: ["2/1/2026", "1", "30"] }
+    b.form = .Add
+    assert b.after() == 4800 + 5400 && b.problem("2026-12-29T00:00:00Z").is_empty() && b.problem("2026-01-01T00:00:00Z") == "details.session_future"
+    b.form = .Edit(5)
+    assert b.after() == 4800 - 1800 + 5400
+    b.form = .Drop(5)
+    assert b.after() == 3000
+    b.form = .Adjust
+    assert b.after() == 5400
 }
 
 test "time left names the next length, never zero hours" {

@@ -6,7 +6,7 @@ priv enum MenuLevel { Root, Artwork, Actions, Status, Score, Categories, Links, 
 /// What one line of the menu does.
 @derive(Eq)
 priv enum MenuAct {
-    Primary, Card, Favorite, Listed, Hide, Folder, Pictures, Shortcut, Measure, Backdrop, Edit, Uninstall, Remove, Back, NewCategory,
+    Primary, Stop, Several, Exclude, Card, Favorite, Listed, Hide, Folder, Pictures, Shortcut, Measure, Backdrop, Edit, Uninstall, Remove, Back, NewCategory,
     Into(MenuLevel),
     ChooseArt(u64),
     Status(str),
@@ -95,6 +95,8 @@ priv struct MenuState {
     /// The plugins that had answered when he opened their list, by name; a late one goes after them.
     order: Vec<str> = [],
     ready: bool = false,
+    /// What he removes also stays out of later imports.
+    exclude: bool = false,
     form: playcaddy.model.GameForm = playcaddy.model.GameForm {},
     can: MenuCan = MenuCan {},
     /// The ways to start this game, the usual one first.
@@ -132,6 +134,18 @@ priv fn menu_open(mut live: Live, id: i64) {
         return
     }
     let (x, y) = if mouse { (live.drawer.x, live.drawer.y) } else { playcaddy.renderer.menu_beside(live.state) }
+    let g = live.state.chrome.groups
+    if !mouse && g.on && live.state.chrome.page == .Library {
+        // Its place is counted in equal rows; among headings the game stands on a line of its own.
+        let sol = live.state.nav.layout
+        let cols = std.num.max(1, sol.cols)
+        let at = live.state.nav.selected_index
+        let line = g.line_of(at)
+        if line < g.lines.len() && g.lines[line].first <= at {
+            y += g.lines[line].top - (at / cols).to_f32() * sol.row_pitch
+            if live.state.chrome.view == .Grid { x += ((at - g.lines[line].first).to_f32() - (at % cols).to_f32()) * (sol.grid_width - 2.0 * sol.grid_padding) / cols.to_f32() }
+        }
+    }
     live.drawer.menu = MenuState { game: id, x, y, steps: [MenuStep { first: !mouse }] }
     if !mouse && live.state.chrome.page == .Hub { live.drawer.menu.beside = .Some(live.state.chrome.hub.focus) }
     drawer_ask(mut live, .Facts(id))
@@ -155,7 +169,7 @@ priv fn lines_at(live: Live, pane: u64) -> Vec<(MenuAct, playcaddy.renderer.Menu
 /// Names a line by what it does. No two lines of a menu share it.
 priv fn act_id(act: MenuAct) -> str {
     match act {
-        .Primary => "primary", .Card => "card", .Favorite => "favorite", .Listed => "listed", .Hide => "hide", .Folder => "folder", .Pictures => "pictures",
+        .Primary => "primary", .Stop => "stop", .Several => "several", .Exclude => "exclude", .Card => "card", .Favorite => "favorite", .Listed => "listed", .Hide => "hide", .Folder => "folder", .Pictures => "pictures",
         .Shortcut => "shortcut", .Measure => "measure", .Backdrop => "backdrop", .Edit => "edit", .Uninstall => "uninstall", .Remove => "remove", .Back => "back",
         .NewCategory => "new-category", .Nothing => "nothing",
         .ChooseArt(slot) => "choose-art-$slot",
@@ -169,6 +183,7 @@ priv fn act_id(act: MenuAct) -> str {
 
 priv fn raw_lines(live: Live, step: MenuStep) -> Vec<(MenuAct, playcaddy.renderer.MenuItem)> {
     let m = live.drawer.menu
+    let words = live.state.chrome.words
     let out: Vec<(MenuAct, playcaddy.renderer.MenuItem)> = []
     let .Some(row) = live.rows.get_view(m.game) else { return out }
     // Nothing to choose until it is on screen.
@@ -180,6 +195,7 @@ priv fn raw_lines(live: Live, step: MenuStep) -> Vec<(MenuAct, playcaddy.rendere
             // The same answer as the big button, and none while another game is on: nothing would start.
             if playing.is_none() || playing == .Some(m.game) {
                 if live.state.main_action(row) is .Some((label, _)) { out.push((.Primary, playcaddy.renderer.MenuItem { label })) }
+                if playing == .Some(m.game) { out.push(stop_line(live)) }
                 if m.choices.len() >= 2 && live.state.startable(row) { out.push((.Into(.Actions), playcaddy.renderer.MenuItem { label: "Iniciar con", sub: true })) }
             }
             if live.state.chrome.page != .Library || live.state.chrome.view != .Details { out.push((.Card, playcaddy.renderer.MenuItem { label: "Ver ficha" })) }
@@ -208,9 +224,10 @@ priv fn raw_lines(live: Live, step: MenuStep) -> Vec<(MenuAct, playcaddy.rendere
             if m.can.shortcut { out.push((.Shortcut, playcaddy.renderer.MenuItem { label: "Crear acceso directo", gap: !m.can.folder && !m.can.pictures })) }
             if offers_any(live) { out.push((.Into(.Plugins), playcaddy.renderer.MenuItem { label: "Plugins", sub: true, gap: true })) }
             out.push((.Edit, playcaddy.renderer.MenuItem { label: "Editar", note: "F3", gap: true }))
+            if live.state.chrome.page == .Library { out.push((.Several, playcaddy.renderer.MenuItem { label: words.say("desktop.select_several") })) }
             if playing != .Some(m.game) {
                 if row.is_installed { out.push((.Uninstall, playcaddy.renderer.MenuItem { label: "Desinstalar", gap: true })) }
-                out.push((.Into(.Remove), playcaddy.renderer.MenuItem { label: "Eliminar de la biblioteca", danger: true, gap: !row.is_installed }))
+                out.push((.Into(.Remove), playcaddy.renderer.MenuItem { label: words.say("desktop.remove"), danger: true, gap: !row.is_installed }))
             }
         },
         .Artwork => {
@@ -219,6 +236,11 @@ priv fn raw_lines(live: Live, step: MenuStep) -> Vec<(MenuAct, playcaddy.rendere
             }
         },
         .Actions => {
+            // While it runs its button offers one thing more, and it is not another way to start.
+            if live.state.playing_game_id == .Some(m.game) {
+                out.push(stop_line(live))
+                return out
+            }
             if !m.old && !live.drawer.saving.contains(m.game) { return choice_lines(m.choices) }
             out.push((.Nothing, playcaddy.renderer.MenuItem { label: "Un momento" }))
         },
@@ -257,11 +279,30 @@ priv fn raw_lines(live: Live, step: MenuStep) -> Vec<(MenuAct, playcaddy.rendere
         },
         .Offers => { for a in live.looks.actions { if a.plugin == step.plugin { out.push(offer_line(live, a, "")) } } },
         .Remove => {
-            out.push((.Back, playcaddy.renderer.MenuItem { label: "Conservar el juego" }))
-            out.push((.Remove, playcaddy.renderer.MenuItem { label: "Eliminar", danger: true }))
+            out.push((.Back, playcaddy.renderer.MenuItem { label: words.say("desktop.remove_keep") }))
+            out.push((.Remove, playcaddy.renderer.MenuItem { label: words.say("desktop.remove_go"), danger: true }))
+            out.push((.Exclude, playcaddy.renderer.MenuItem { label: words.say("desktop.remove_exclude"), on: m.exclude, gap: true }))
         },
     }
     out
+}
+
+/// What removing it means, and what the switch would leave out.
+priv fn remove_text(live: Live, name: str) -> str {
+    let words = live.state.chrome.words
+    let store = if live.rows.get_view(live.drawer.menu.game) is .Some(row) { row.primary_source.clone() } else { "" }
+    "${words.fill("desktop.remove_what_one", "name", name)} ${words.say("desktop.remove_note")} ${if store.is_empty() { words.fill("desktop.exclude_manual", "games", words.games(1)) } else { words.fill("desktop.exclude_stores", "stores", store) }}"
+}
+
+priv fn stop_line(live: Live) -> (MenuAct, playcaddy.renderer.MenuItem) {
+    if live.state.chrome.stopping == .Some(live.drawer.menu.game) { (.Nothing, playcaddy.renderer.MenuItem { label: live.state.chrome.words.say("desktop.stopping") }) }
+    else { (.Stop, playcaddy.renderer.MenuItem { label: live.state.chrome.words.say("desktop.stop_game") }) }
+}
+
+/// What a menu that can stop the running game says over its lines.
+priv fn stop_text(live: Live) -> str {
+    if live.host.stop_note is .Some((id, why)) && id == live.drawer.menu.game { return live.state.chrome.words.fill("desktop.stop_failed_here", "why", playcaddy.settings.small_first(why)) }
+    live.state.chrome.words.say("desktop.stop_warning")
 }
 
 /// The ways to start the game, then what only helps, then where he changes them.
@@ -317,8 +358,9 @@ priv fn menu_view(mut live: Live) {
         menu_bind(mut live, i, lines)
         let step = live.drawer.menu.steps[i].clone()
         let cursor = lit_line(step, lines)
-        let title = match step.level { .Artwork => "Imágenes", .Root => name.clone(), .Actions => "Iniciar con", .Status => "Estado", .Score => "Tu nota", .Categories => "Categorías", .Links => "Enlaces", .Plugins => "Plugins", .Offers => offers_name(live, step.plugin), .Remove => "Eliminar de la biblioteca" }
-        let text = if step.level == .Remove { "$name dejará de estar en PlayCaddy, con su tiempo de juego y tus notas. Lo que tengas instalado no se toca." } else { "" }
+        let title = match step.level { .Artwork => "Imágenes", .Root => name.clone(), .Actions => if live.state.playing_game_id == .Some(game) { live.state.chrome.words.say("desktop.running") } else { "Iniciar con" }, .Status => "Estado", .Score => "Tu nota", .Categories => "Categorías", .Links => "Enlaces", .Plugins => "Plugins", .Offers => offers_name(live, step.plugin), .Remove => live.state.chrome.words.say("desktop.remove") }
+        let text = if step.level == .Remove { remove_text(live, name) }
+            else if step.level is .Actions | .Root && live.state.playing_game_id == .Some(game) { stop_text(live) } else { "" }
         let rows = if step.level == .Plugins { live.drawer.manifests.count({ x => slots_of(live, x, Looked { game }).contains("game.context_actions") }) } else { 0 }
         panes.push(playcaddy.renderer.MenuPane { title, text, items: [l.1.clone() for l in lines], cursor, rows, anchor: step.anchor, hold: step.hold })
         acts.push([l.0.clone() for l in lines])
@@ -362,6 +404,8 @@ priv fn menu_into(mut live: Live, pane: u64, act: MenuAct, keys: bool) {
         return
     }
     live.drawer.menu.steps.truncate(pane + 1)
+    // Each time it is asked, nothing is ticked yet.
+    if act == .Into(.Remove) { live.drawer.menu.exclude = false }
     let step = MenuStep { first: keys }
     if act is .Into(level) { step.level = level }
     if act is .Offers(plugin) {
@@ -429,6 +473,11 @@ priv fn menu_do(mut live: Live, pane: u64, act: MenuAct, keys: bool, now: u64) {
     }
     if act == .Back { return menu_back(mut live) }
     if act == .Nothing { return }
+    if act == .Exclude {
+        // Only part of the question: the menu stays.
+        live.drawer.menu.exclude = !live.drawer.menu.exclude
+        return
+    }
     if act is .Category(name) {
         // Several at a time: the menu stays.
         let names = live.drawer.menu.form.names("category")
@@ -438,6 +487,8 @@ priv fn menu_do(mut live: Live, pane: u64, act: MenuAct, keys: bool, now: u64) {
     live.desktop.overlay = .None
     match act {
         .Primary => primary(mut live, id),
+        .Stop => stop_game(mut live, id),
+        .Several => bulk_start(mut live, .Some(id)),
         .Card => {
             go(mut live, .Library)
             choose_view(mut live, .Details)
@@ -477,7 +528,7 @@ priv fn menu_do(mut live: Live, pane: u64, act: MenuAct, keys: bool, now: u64) {
             after.user_score = score.clone()
             menu_save(mut live, before, after)
         },
-        .Remove => drawer_ask(mut live, .Remove(id)),
+        .Remove => drawer_ask(mut live, .RemoveWithExclude(id, live.drawer.menu.exclude)),
         _ => {},
     }
 }

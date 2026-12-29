@@ -186,3 +186,776 @@ test "sorting by a heading shows the first rows, wherever the chosen game goes" 
     assert live.desktop.nav.scroll_offset_px == 0.0 && live.state.nav.scroll_offset_px == 0.0
     assert live.desktop.nav.selected_id == chosen
 }
+
+/// Four games on the desktop, the third one chosen.
+priv fn sample_live() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let games = [playcaddy.model.GameSummary { id: i, name: if i == 2 { "Alpha" } else { "Game $i" }, sorting_name: "", legacy_guid: "",
+        primary_source: "", is_installed: true, is_favorite: false, is_hidden: false, effective_playtime_s: 0, last_activity: "", cover_path: "$i.png",
+        hltb_main_s: .None, hltb_extra_s: .None, hltb_completionist_s: .None } for i in 1i64..5]
+    let state = playcaddy.renderer.RendererState.new(playcaddy.theme_engine.builtin_theme(.Desktop)?, playcaddy.theme_engine.TokenSet.new(),
+        playcaddy.theme_engine.DisplayConstraints {}, playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 }, move games)
+    let live = bootstrap(move state, .EnUs, playcaddy.locales.LocaleCatalog.parse("", "")?)?
+    navigate(mut live, .Desktop, .Some(3), false, 0)
+    live
+}
+
+/// Presses a control in the middle of where it is drawn.
+priv fn sample_press(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>, id: ui.Id) fails { NotFound } {
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(live, mut shell, ui.OutlineText { advance: 8.5 }, draw_live)
+    let .Some(rect) = scene.rect_of(id) else { fail NotFound {} }
+    let (x, y) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+    assert rect.w > 0.0 && rect.h > 0.0 && x < scene.vp().w && y < scene.vp().h
+    scene.input_with(mut live, .Down { x, y }, draw_live, live_message)
+    scene.input_with(mut live, .Up { x, y }, draw_live, live_message)
+}
+
+test "posters grouped in the app keep one order everywhere and ask for the last group's covers at the bottom" {
+    let live = sample_live()?
+    let facts: Map<i64, playcaddy.desktop.GroupFacts> = []
+    for (id, name) in [(1i64, "A"), (2, "B"), (3, "C"), (4, "D")] { facts.insert(id, playcaddy.desktop.GroupFacts { platform: name.clone() }) }
+    posters_update(mut live, PostersData { today: "2026-12-29", cells: [], facts: move facts })
+    let flat = live.state.nav.item_ids.clone()
+    assert !live.state.chrome.groups.on
+    dispatch_click(mut live, .Group(.Menu), 1)
+    assert live.state.chrome.groups.menu
+    dispatch_click(mut live, .Group(.Choose(.By(3))), 2)
+    let g = live.state.chrome.groups.clone()
+    assert !g.menu && g.on && g.choice == 3 && g.heads.len() == 4 && g.lines.len() == 8
+    assert live.state.nav.item_ids == [1, 2, 3, 4] && [x.id for x in live.state.games] == live.state.nav.item_ids
+    // The list ends exactly where its last line does.
+    let sol = live.state.nav.layout
+    sol.grid_height = 300.0
+    live.desktop.adopt_layout(sol, true)
+    live.desktop.scroll_groups(1.0e9)
+    live.state.nav.layout = sol
+    live.state.list_offset = live.desktop.nav.scroll_offset_px
+    assert live.state.list_offset > 0.0
+    // As far as `visible` goes is what stays when the list is still.
+    let wants: Vec<ArtWant> = []
+    let visible = desktop_art(mut live, mut wants, 0)
+    wants.truncate(visible)
+    assert wants.any({ w => w.key == 4 || w.key == playcaddy.renderer.art_key(.Sheet, 4) })
+    project(mut live)
+    dispatch_click(mut live, .Group(.Fold(live.state.chrome.groups.heads[0].key.clone())), 3)
+    assert live.state.chrome.groups.heads[0].collapsed && live.state.chrome.groups.heads[0].count == 1 && live.state.nav.item_ids == [2, 3, 4]
+    // What changes while the groups are on show moves its game at once.
+    let moved: Map<i64, playcaddy.desktop.GroupFacts> = []
+    for id in [1i64, 2, 3, 4] { moved.insert(id, playcaddy.desktop.GroupFacts { platform: if id == 2 { "Z" } else { "C" } }) }
+    posters_update(mut live, PostersData { today: "2026-12-29", cells: [], facts: move moved })
+    assert [(h.label.clone(), h.count) for h in live.state.chrome.groups.heads] == [("C", 3u64), ("Z", 1)] && live.state.nav.item_ids == [1, 3, 4, 2]
+    dispatch_click(mut live, .Group(.Menu), 4)
+    dispatch_click(mut live, .Group(.Choose(.By(0))), 5)
+    assert !live.state.chrome.groups.on && live.state.nav.item_ids == flat
+}
+
+test "posters grouping menu works from the keyboard and Escape only closes it" {
+    let live = sample_live()?
+    dispatch_click(mut live, .Group(.Menu), 1)
+    key_press(mut live, .Down, ui.Mods {}, 2)
+    key_press(mut live, .Escape, ui.Mods {}, 3)
+    assert live.desktop.overlay.is_none() && live.desktop.grouping.by == .None
+    dispatch_click(mut live, .Group(.Menu), 4)
+    key_press(mut live, .Down, ui.Mods {}, 5)
+    key_press(mut live, .Enter, ui.Mods {}, 6)
+    assert live.desktop.overlay.is_none() && live.desktop.grouping.by == playcaddy.desktop.GROUPINGS[1]
+}
+
+@tag("gui_native")
+test "posters bulk mode answers where it is drawn: covers, rows, the pill and its lines" {
+    let live = sample_live()?
+    dispatch_click(mut live, .View(.List), 0)
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(2048, 2560.0, 1440.0)
+    let body = ui.key("live").child("root").child("shell").child("workspace").child("posters").child("body")
+    let row = body.child("table").child("window").child("rows").child("game-1").child("row")
+    sample_press(mut live, mut scene, row)?
+    // Any of its columns takes the press, the last one too.
+    for column in ["Nombre", "Tienda o consola", "Tiempo", "Última vez", "Crítica", "Comunidad", "Mi puntuación", "HLTB", "Logros", "Género", "Estado"] {
+        if scene.rect_of(row.child(column)).is_none() { continue }
+        let _ = live.desktop.select_game(3)
+        project(mut live)
+        sample_press(mut live, mut scene, row.child(column))?
+        assert live.state.nav.selected_id == .Some(1)
+    }
+    assert live.state.nav.selected_id == .Some(1) && !live.state.chrome.bulk.active
+    dispatch_click(mut live, .Bulk(.Press(1, false)), 1)
+    dispatch_click(mut live, .View(.Grid), 2)
+    let wall = body.child("grid").child("rows").child("line-0")
+    sample_press(mut live, mut scene, wall.child("game-2"))?
+    assert live.state.chrome.bulk.count == 2
+    let pill = ui.key("live").child("root").child("bulk")
+    sample_press(mut live, mut scene, pill.child("pill").child("line").child("more"))?
+    assert live.state.chrome.bulk.pane is .More && live.state.chrome.bulk.count == 2
+    sample_press(mut live, mut scene, pill.child("pane").child("line-0"))?
+    assert live.state.chrome.bulk.pane is .Categories
+    sample_press(mut live, mut scene, wall.child("game-2"))?
+    assert live.state.chrome.bulk.pane == .None && live.state.chrome.bulk.count == 2
+    sample_press(mut live, mut scene, pill.child("pill").child("line").child("leave"))?
+    assert !live.state.chrome.bulk.active
+}
+
+@tag("gui_native")
+test "posters bulk pill stays inside a narrow window and hands its actions to Más" {
+    let live = sample_live()?
+    dispatch_click(mut live, .Bulk(.Press(1, false)), 1)
+    let pill = ui.key("live").child("root").child("bulk").child("pill")
+    for (w, h, wide) in [(640.0f32, 560.0f32, false), (820.0, 620.0, true), (2560.0, 1440.0, true)] {
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(2048, w, h)
+        live.state.last_viewport = playcaddy.theme_engine.Viewport { width: w, height: h }
+        sync_workspace(mut live)
+        project(mut live)
+        sample_press(mut live, mut scene, pill.child("line").child("count"))?
+        assert live.state.chrome.bulk.count == 1
+        let .Some(at) = scene.rect_of(pill) else { assert false; return }
+        assert at.x >= 0.0 && at.x + at.w <= w && at.y > h * 0.5 && at.y + at.h <= h
+        assert scene.rect_of(pill.child("line").child("tags")).is_some() == wide && scene.rect_of(pill.child("line").child("more")).is_some()
+    }
+}
+
+test "bulk choosing is invisible until asked for, and Escape puts everything back" {
+    let live = sample_live()?
+    let ids = live.state.nav.item_ids.clone()
+    dispatch_click(mut live, .SelectGame(ids[1]), 1)
+    assert !live.state.chrome.bulk.active && live.state.nav.selected_id == .Some(ids[1])
+    let tall = live.state.nav.layout.grid_height
+    dispatch_click(mut live, .Bulk(.Press(ids[0], false)), 2)
+    assert live.state.chrome.bulk.active && live.state.chrome.bulk.count == 1 && live.state.nav.layout.grid_height == tall - playcaddy.renderer.BULK_ROOM
+    dispatch_click(mut live, .Bulk(.Press(ids[2], true)), 3)
+    assert live.desktop.bulk_ids() == [ids[0], ids[1], ids[2]]
+    // In the mode a plain click chooses, and never starts a game.
+    dispatch_click(mut live, .SelectGame(ids[1]), 4)
+    dispatch_click(mut live, .SelectGame(ids[1]), 5)
+    collect_intents(mut live, 5_000_000)
+    assert live.state.chrome.bulk.count == 3 && live.pending.is_empty()
+    key_press(mut live, .Char('a'), ui.Mods { cmd: true }, 6)
+    assert live.state.chrome.bulk.count == 4
+    live.desktop.set_query("Alpha")
+    project(mut live)
+    assert live.state.chrome.bulk.count == 1
+    live.desktop.set_query("")
+    key_press(mut live, .Escape, ui.Mods {}, 7)
+    assert !live.state.chrome.bulk.active && live.state.nav.layout.grid_height == tall && !fullscreen(live)
+}
+
+test "bulk names are written only when every game has been read, and what failed is counted apart" {
+    let live = sample_live()?
+    dispatch_click(mut live, .Bulk(.Press(1, false)), 1)
+    dispatch_click(mut live, .Bulk(.Press(2, false)), 2)
+    dispatch_click(mut live, .Bulk(.Pane(.Tags)), 3)
+    collect_intents(mut live, 3)
+    assert live.state.chrome.bulk.busy && live.pending.len() == 1 && live.pending[0] is .Posters(.Forms(_))
+    dispatch_click(mut live, .Bulk(.Name("RPG")), 4)
+    assert !bulk_busy(live)
+    live.pending.clear()
+    let plain = playcaddy.model.GameForm { game_id: 1 }
+    let tagged = playcaddy.model.GameForm { game_id: 1 }
+    tagged.set_names("tag", ["RPG"])
+    let other = playcaddy.model.GameForm { game_id: 2, ..tagged.clone() }
+    let read = PostersData { today: "", cells: [], answer: .Forms([plain, other], [playcaddy.model.TermList { role: "tag", names: ["RPG"] }]) }
+    posters_update(mut live, read)
+    let again = PostersData { today: "", cells: [], answer: .Forms([tagged], [playcaddy.model.TermList { role: "tag", names: ["RPG"] }]) }
+    assert !live.state.chrome.bulk.busy && live.state.chrome.bulk.names == [("RPG", false)]
+    dispatch_click(mut live, .Bulk(.Name("RPG")), 5)
+    collect_intents(mut live, 5)
+    // The one that already had it is left alone.
+    assert live.pending.len() == 1 && live.pending[0] is .Drawer(.Save { .. }) && live.state.chrome.bulk.busy
+    live.pending.clear()
+    live.drawer.saving = []
+    collect_intents(mut live, 6)
+    assert live.pending.len() == 1 && live.pending[0] is .Posters(.Forms(_))
+    posters_update(mut live, again)
+    collect_intents(mut live, 7)
+    assert live.state.chrome.bulk.note == "1 juego con «RPG»" && live.state.chrome.bulk.undo && !live.state.chrome.bulk.busy
+    live.pending.clear()
+    dispatch_click(mut live, .Bulk(.Undo), 8)
+    collect_intents(mut live, 8)
+    live.drawer.saving = []
+    live.pending.clear()
+    // Its answer never comes back changed: it is not counted as undone.
+    collect_intents(mut live, 9)
+    posters_update(mut live, again)
+    collect_intents(mut live, 10)
+    collect_intents(mut live, 10 + BULK_WAIT * 2)
+    assert !live.state.chrome.bulk.busy && live.state.chrome.bulk.note.contains("1 sigue como antes")
+}
+
+test "bulk removal asks first, names what it is about and sends exactly that" {
+    let live = sample_live()?
+    for id in [1i64, 3] {
+        let row = live.rows.get(id)?
+        row.primary_source = if id == 1 { "Steam" } else { "" }
+        update_row(mut live, row)
+    }
+    playing_changed(mut live, .Some(2), 0)
+    for id in [1i64, 2, 3] { dispatch_click(mut live, .Bulk(.Press(id, false)), 1) }
+    dispatch_click(mut live, .Bulk(.Pane(.Remove)), 2)
+    let asked = live.state.chrome.bulk.clone()
+    assert live.pending.is_empty() && asked.pane is .Remove && !asked.exclude
+    assert asked.count == 3 && asked.targets == 2 && asked.running == "Alpha" && asked.stores == [("Steam", 1u64)] && asked.storeless == 1
+    dispatch_click(mut live, .Bulk(.Exclude), 3)
+    assert live.state.chrome.bulk.exclude
+    // Another question starts with nothing ticked.
+    dispatch_click(mut live, .Bulk(.Pane(.More)), 4)
+    dispatch_click(mut live, .Bulk(.Pane(.Remove)), 5)
+    assert !live.state.chrome.bulk.exclude
+    dispatch_click(mut live, .Bulk(.Exclude), 6)
+    dispatch_click(mut live, .Bulk(.Remove), 7)
+    collect_intents(mut live, 7)
+    assert live.pending.len() == 2 && live.pending[0] is .Drawer(.RemoveWithExclude(1, true)) && live.pending[1] is .Drawer(.RemoveWithExclude(3, true))
+    // One goes, the other never answers: it is still there and he is told so.
+    let left = [row.clone() for row in live.rows.values_view() if row.id != 1]
+    replace_library(mut live, left)
+    collect_intents(mut live, 8)
+    collect_intents(mut live, 8 + BULK_WAIT * 2)
+    assert live.state.chrome.bulk.note == "1 juego fuera de la biblioteca. 1 sigue como antes" && live.rows.contains(3)
+}
+
+test "bulk removal without the box ticked never excludes, and a question that changed is asked again" {
+    let live = sample_live()?
+    for id in [1i64, 2, 3] { dispatch_click(mut live, .Bulk(.Press(id, false)), 1) }
+    dispatch_click(mut live, .Bulk(.Pane(.Remove)), 2)
+    dispatch_click(mut live, .Bulk(.Exclude), 3)
+    // It starts running while the question is open.
+    playing_changed(mut live, .Some(2), 0)
+    dispatch_click(mut live, .Bulk(.Remove), 4)
+    assert !bulk_busy(live) && live.state.chrome.bulk.pane is .Remove && live.state.chrome.bulk.targets == 2 && !live.state.chrome.bulk.exclude
+    dispatch_click(mut live, .Bulk(.Remove), 5)
+    collect_intents(mut live, 5)
+    assert live.pending.len() == 2 && live.pending[0] is .Drawer(.RemoveWithExclude(1, false)) && live.pending[1] is .Drawer(.RemoveWithExclude(3, false))
+    // Only the running game: there is nothing to ask about.
+    let alone = sample_live()?
+    playing_changed(mut alone, .Some(2), 0)
+    dispatch_click(mut alone, .Bulk(.Press(2, false)), 1)
+    dispatch_click(mut alone, .Bulk(.Pane(.Remove)), 2)
+    assert alone.state.chrome.bulk.pane == .None && alone.state.chrome.bulk.note.contains("Ciérralo primero") && alone.pending.is_empty()
+}
+
+test "drawer of sessions sends what was typed, once, and keeps the form when it is refused" {
+    let live = sample_live()?
+    live.host.wired = true
+    dispatch_click(mut live, .View(.Details), 1)
+    live.state.chrome.tab = 3
+    live.pending.clear()
+    project(mut live)
+    project(mut live)
+    assert live.pending.len() == 1 && live.pending[0] is .Posters(.Sessions(3))
+    let row = playcaddy.renderer.SessionRow { id: 7, started_at: "2026-12-01T20:30:00Z", duration_s: 3600, origin: "playcaddy", editable: true }
+    posters_update(mut live, PostersData { today: "2026-12-29", cells: [], answer: .Sessions(3, .Some(playcaddy.renderer.SessionsView { game: 3, today: "2026-12-29", imported_s: 7200, recorded_s: 3600, rows: [row] })) })
+    dispatch_click(mut live, .Session(.Open(.Edit(7))), 2)
+    assert live.state.chrome.sessions.boxes == ["01/12/2026", "1", "0"]
+    key_press(mut live, .Tab, ui.Mods {}, 3)
+    key_press(mut live, .Char('2'), ui.Mods {}, 4)
+    key_press(mut live, .Enter, ui.Mods {}, 5)
+    key_press(mut live, .Enter, ui.Mods {}, 6)
+    assert live.host.asks == [.EditSession { game_id: 3, session_id: 7, started_at: "2026-12-01T20:30:00Z", duration_s: 7200 }]
+    host_answer(mut live, .Sessions { game_id: 3, problem: "Está ocupado." })
+    assert live.state.chrome.sessions.form == .Edit(7) && live.state.chrome.sessions.note == "Está ocupado." && !live.state.chrome.sessions.busy
+    key_press(mut live, .Escape, ui.Mods {}, 7)
+    assert live.state.chrome.sessions.form == .None && live.state.chrome.view == .Details
+    dispatch_click(mut live, .Session(.Open(.Drop(7))), 8)
+    key_press(mut live, .Enter, ui.Mods {}, 9)
+    assert live.host.asks.len() == 1 && live.state.chrome.sessions.form == .None
+}
+
+test "drawer menu stops a running game once, waits for it and says when it stays open" {
+    let live = sample_live()?
+    live.host.wired = true
+    playing_changed(mut live, .Some(3), 0)
+    project(mut live)
+    live.drawer.split = true
+    menu_open(mut live, 3)
+    live.drawer.menu.steps = [MenuStep { level: .Actions, first: true }]
+    let lines = menu_items(live)
+    assert lines.len() == 1 && lines[0].0 == .Stop && lines[0].1.label == "Detener juego" && stop_text(live).contains("se pierde")
+    stop_game(mut live, 3)
+    stop_game(mut live, 3)
+    assert live.host.asks == [.StopGame(3)] && live.state.chrome.stopping == .Some(3) && menu_items(live)[0].0 == .Nothing
+    host_answer(mut live, .Stop { game_id: 3, result: .Closing })
+    assert live.state.chrome.stopping == .Some(3)
+    stop_wait(mut live, 1)
+    stop_wait(mut live, 1 + STOP_WAIT)
+    assert live.state.chrome.stopping.is_none() && stop_text(live).contains("sigue abierto") && menu_items(live)[0].0 == .Stop
+    stop_game(mut live, 3)
+    playing_changed(mut live, .None, 0)
+    assert live.state.chrome.stopping.is_none() && live.host.stop_note.is_none()
+}
+
+test "drawer menu answers at once while nobody serves its new questions" {
+    let live = sample_live()?
+    playing_changed(mut live, .Some(3), 0)
+    stop_game(mut live, 3)
+    assert live.state.chrome.stopping.is_none() && live.message.contains("No se pudo cerrar") && live.pending.is_empty()
+}
+
+test "drawer menu removes with one calm question and an exclusion nobody ticked for him" {
+    let live = sample_live()?
+    live.drawer.menu = MenuState { game: 3, ready: true, exclude: true, steps: [MenuStep {}] }
+    live.desktop.overlay = .Some(.ContextActions(3))
+    // What he ticked for another question is not an answer to this one.
+    menu_into(mut live, 0, .Into(.Remove), true)
+    let lines = menu_items(live)
+    assert [l.1.label.clone() for l in lines] == ["Conservar el juego", "Quitar", "Excluir de futuras importaciones"] && !lines[2].1.on
+    menu_do(mut live, 1, .Exclude, true, 1)
+    assert menu_items(live)[2].1.on && live.pending.is_empty()
+    menu_do(mut live, 1, .Remove, true, 2)
+    assert live.pending.len() == 1 && live.pending[0] is .Drawer(.RemoveWithExclude(3, true))
+    live.pending.clear()
+    live.drawer.menu.steps = [MenuStep {}]
+    live.desktop.overlay = .Some(.ContextActions(3))
+    menu_into(mut live, 0, .Into(.Remove), true)
+    menu_do(mut live, 1, .Remove, true, 3)
+    assert live.pending.len() == 1 && live.pending[0] is .Drawer(.RemoveWithExclude(3, false))
+}
+
+test "drawer settings stay quiet, and a search opens the advanced line it finds" {
+    let live = sample_live()?
+    settings_load(mut live, [])
+    dispatch_click(mut live, .Settings, 1)
+    let quiet = [g.clone() for g in live.state.chrome.drawer.settings.groups if g.key is "window" | "closing" | "backup" | "exclusions"]
+    assert [g.title.clone() for g in quiet] == ["Bandeja y comportamiento", "Cierre de tiendas", "Copias de seguridad", "Exclusiones de importación"]
+    assert !quiet.any({ g => g.open || g.lines.any({ l => l.changed }) }) && [g.lines.count({ l => !l.deep }) for g in quiet] == [1, 1, 2, 1]
+    dispatch_click(mut live, .Drawer(.Query("tiempo de gracia")), 2)
+    let found = live.state.chrome.drawer.settings.groups.clone()
+    assert found.len() == 1 && found[0].key == "closing" && found[0].open && found[0].lines[0].deep
+    dispatch_click(mut live, .Drawer(.Query("")), 3)
+    dispatch_click(mut live, .Drawer(.Put("more:window", 1.0)), 4)
+    assert live.state.chrome.drawer.settings.groups.any({ g => g.key == "window" && g.open })
+}
+
+test "drawer settings: the plain choice says what the X does and keeps his own choices" {
+    let live = sample_live()?
+    settings_load(mut live, [])
+    dispatch_click(mut live, .Settings, 1)
+    dispatch_click(mut live, .Drawer(.Put("general.minimize_to_tray", 0.0)), 2)
+    dispatch_click(mut live, .Drawer(.Put("general.window_preset", 1.0)), 3)
+    dispatch_click(mut live, .Drawer(.Put("launch.auto_close_stores:gog", 0.0)), 4)
+    dispatch_click(mut live, .Drawer(.Put("launch.after_launch", 2.0)), 5)
+    let s = live.settings.saved()
+    assert s.close_to_tray && !s.minimize_to_tray && s.after_launch == .Tray && !s.auto_close_stores.contains("gog") && s.auto_close_stores.contains("steam")
+    let window = [g.clone() for g in live.state.chrome.drawer.settings.groups if g.key == "window"]
+    assert window[0].lines[0].note.contains("La X deja PlayCaddy en la bandeja")
+    dispatch_click(mut live, .Drawer(.PutBackGroup("window")), 6)
+    let back = live.settings.saved()
+    assert !back.close_to_tray && back.minimize_to_tray && back.after_launch == .None && !back.auto_close_stores.contains("gog")
+}
+
+test "drawer settings restore a copy only after showing what it changes, and a pending copy is not a good one" {
+    let live = sample_live()?
+    live.host.wired = true
+    settings_load(mut live, [])
+    dispatch_click(mut live, .Settings, 1)
+    dispatch_click(mut live, .Drawer(.Put("backup.now", 1.0)), 2)
+    assert live.host.asks.is_empty() && live.quiet.copy_note == "Elige antes en qué carpeta se guardan." && live.quiet.open.contains("backup")
+    settings_load(mut live, [("backup.dir", "\"D:\\\\Copias\"")])
+    dispatch_click(mut live, .Drawer(.Put("backup.now", 1.0)), 3)
+    dispatch_click(mut live, .Drawer(.Put("backup.now", 1.0)), 4)
+    assert live.host.asks == [.Backup(.Create)] && live.quiet.verified.is_empty()
+    host_answer(mut live, .Backup(.Failed("No queda sitio.")))
+    assert live.quiet.verified.is_empty() && live.quiet.copy_note == "No queda sitio."
+    live.host.asks.clear()
+    dispatch_click(mut live, .Drawer(.Put("backup.open", 1.0)), 5)
+    host_answer(mut live, .Backup(.Copies([BackupCopy { path: "a.zip", timestamp: "2026-12-01T10:00:00Z", games: 9, sessions: 4 }])))
+    dispatch_click(mut live, .Drawer(.Put("backup.restore", 1.0)), 6)
+    assert live.host.asks == [.Backup(.List)]
+    dispatch_click(mut live, .Drawer(.Put("backup.pick", 0.0)), 7)
+    host_answer(mut live, .Backup(.Preview { path: "a.zip", timestamp: "2026-12-01T10:00:00Z", backup_games: 9, current_games: 12, backup_sessions: 4, current_sessions: 6, errors: [] }))
+    assert live.quiet.ready && live.quiet.preview[1].contains("12")
+    dispatch_click(mut live, .Drawer(.Put("backup.restore", 1.0)), 8)
+    assert live.host.asks[live.host.asks.len() - 1] == .Backup(.Restore("a.zip"))
+}
+
+test "drawer settings: exclusions are unknown until read, and allowing one does not say it is back" {
+    let live = sample_live()?
+    live.host.wired = true
+    assert exclusions_shown(live).count.is_none()
+    exclusions_read(mut live, .Some([]))
+    assert exclusions_shown(live).count == .Some(0)
+    exclusions_read(mut live, .Some([playcaddy.db.ImportExclusion { plugin_id: "steam-library", store_game_id: "10", game_name: "Alpha" }, playcaddy.db.ImportExclusion { plugin_id: "gog-library", store_game_id: "11", game_name: "Beta" }]))
+    exclusions_read(mut live, .None)
+    assert exclusions_shown(live).count == .Some(2) && exclusions_shown(live).lost
+    let _ = quiet_put(mut live, "exclusions.open", 1.0)
+    live.quiet.seek = "gog"
+    let card = exclusions_shown(live)
+    assert card.found == 1 && card.lines[0].at == 1 && card.lines[0].store == "GOG"
+    let _ = quiet_put(mut live, "exclusions.allow", 1.0)
+    let _ = quiet_put(mut live, "exclusions.allow", 0.0)
+    assert live.host.asks == [.AllowReimport { plugin_id: "gog-library", store_game_id: "11" }] && exclusions_shown(live).count == .Some(2)
+    host_answer(mut live, .Allowed { plugin_id: "gog-library", store_game_id: "11", problem: "" })
+    assert exclusions_shown(live).count == .Some(1) && live.quiet.list_note.contains("la próxima vez que sincronices")
+}
+
+@tag("gui_native")
+test "drawer settings: the quiet groups answer where they are drawn" {
+    let live = sample_live()?
+    settings_load(mut live, [])
+    exclusions_read(mut live, .Some([playcaddy.db.ImportExclusion { plugin_id: "steam-library", store_game_id: "10", game_name: "Alpha" }]))
+    dispatch_click(mut live, .Settings, 1)
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 1440.0, 900.0)
+    let page = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer).child("page")
+    dispatch_click(mut live, .Drawer(.Query("cierre de tiendas")), 2)
+    let closing = page.child("group-closing")
+    sample_press(mut live, mut scene, closing.child("line-launch.auto_close_clients").child("choice").child("option-1"))?
+    assert live.drawer.launch.close
+    sample_press(mut live, mut scene, closing.child("more").child("line-launch.auto_close_stores:epic").child("switch"))?
+    assert !live.settings.saved().auto_close_stores.contains("epic")
+    dispatch_click(mut live, .Drawer(.Query("copias de seguridad")), 3)
+    sample_press(mut live, mut scene, page.child("group-backup").child("line-backup.card").child("do").child("now"))?
+    assert live.quiet.copy_note == "Elige antes en qué carpeta se guardan."
+    dispatch_click(mut live, .Drawer(.Query("bandeja y comportamiento")), 4)
+    let window = page.child("group-window")
+    sample_press(mut live, mut scene, window.child("line-general.window_preset").child("choice").child("option-1"))?
+    assert live.settings.saved().close_to_tray
+    dispatch_click(mut live, .Drawer(.Query("exclusiones de importación")), 5)
+    let out = page.child("group-exclusions").child("line-exclusions.card")
+    sample_press(mut live, mut scene, out.child("sum").child("see"))?
+    sample_press(mut live, mut scene, out.child("out-0").child("allow"))?
+    // Nobody serves it here: it says so, and the game stays on the list.
+    assert live.quiet.list_note.contains("sigue excluido") && live.quiet.excluded is .Some(list) && list.len() == 1
+}
+
+/// Four hundred games on the desktop, with a group of `per` for each platform when he groups by it.
+priv fn many_live(per: i64) -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = bootstrap(art_fixture()?, .EnUs, playcaddy.locales.LocaleCatalog.parse("", "")?)?
+    navigate(mut live, .Desktop, .None, false, 0)
+    let facts: Map<i64, playcaddy.desktop.GroupFacts> = []
+    for id in live.rows.keys() { facts.insert(id, playcaddy.desktop.GroupFacts { platform: "P${1000 + (id - 1) / per}" }) }
+    posters_update(mut live, PostersData { today: "2026-12-29", cells: [], facts: move facts })
+    live
+}
+
+priv fn by_platform(mut live: Live) {
+    dispatch_click(mut live, .Group(.Menu), 1)
+    dispatch_click(mut live, .Group(.Choose(.By(3))), 1)
+}
+
+/// The list at rest where it has been scrolled to.
+priv fn scrolled_to(mut live: Live, px: f32) {
+    live.desktop.scroll_list(px)
+    project(mut live)
+    live.state.list_offset = live.desktop.nav.scroll_offset_px
+}
+
+test "commands: Ctrl+A in bulk choosing takes the games on screen and no other, in every view" {
+    for view in [playcaddy.renderer.LibraryView.Grid, .List, .Details] {
+        let live = many_live(30)?
+        dispatch_click(mut live, .View(view), 1)
+        dispatch_click(mut live, .Bulk(.Press(1, false)), 2)
+        scrolled_to(mut live, live.desktop.list_pitch() * 5.5)
+        key_press(mut live, .Char('a'), ui.Mods { cmd: true }, 3)
+        let sol = live.state.drawn_layout()
+        let cols = std.num.max(1, sol.cols)
+        let chosen = live.desktop.bulk_ids()
+        assert live.state.chrome.view == view && !chosen.is_empty() && chosen.len() < 400 && live.state.chrome.bulk.count == chosen.len()
+        // Worked out here from the drawn lines alone.
+        for i in 0..live.state.games.len() {
+            let top = sol.grid_padding + (i / cols).to_f32() * sol.row_pitch - live.state.list_offset
+            assert live.desktop.bulk.has(live.state.games[i].id) == (top + sol.row_pitch > 0.6 && top < sol.grid_height - 0.6)
+        }
+        assert !live.desktop.bulk.has(1) && !live.desktop.bulk.has(400)
+    }
+}
+
+test "commands: Ctrl+A in bulk choosing leaves out what a closed group hides" {
+    let live = many_live(3)?
+    dispatch_click(mut live, .View(.List), 1)
+    by_platform(mut live)
+    dispatch_click(mut live, .Group(.Fold(live.state.chrome.groups.heads[0].key.clone())), 2)
+    dispatch_click(mut live, .Bulk(.Press(4, false)), 3)
+    key_press(mut live, .Char('a'), ui.Mods { cmd: true }, 4)
+    let chosen = live.desktop.bulk_ids()
+    assert chosen.len() > 3 && chosen.len() < 100 && chosen[0] == 4 && !live.desktop.bulk.has(1)
+    // Every group closed: nothing is on screen, so nothing is chosen.
+    live.desktop.fold_all(true)
+    project(mut live)
+    key_press(mut live, .Char('a'), ui.Mods { cmd: true }, 5)
+    assert live.state.chrome.bulk.count == 0
+}
+
+test "bulk queue sends a few at a time, each once, however many there are" {
+    let live = many_live(30)?
+    dispatch_click(mut live, .View(.List), 1)
+    live.pending.clear()
+    for id in 1i64..31 { dispatch_click(mut live, .Bulk(.Press(id, false)), 1) }
+    assert live.state.chrome.bulk.count == 30
+    dispatch_click(mut live, .Bulk(.Hide), 2)
+    let seen: Vec<i64> = []
+    for turn in 1u64..5 {
+        collect_intents(mut live, turn)
+        assert live.pending.len() <= BULK_FLIGHT
+        for work in move std.mem.take(mut live.pending) {
+            let .Drawer(.Hide(id, true)) = work else { continue }
+            seen.push(id)
+            let row = live.rows.get(id)?
+            row.is_hidden = true
+            live.rows.insert(id, row)
+        }
+    }
+    assert seen == [i for i in 1i64..31] && !bulk_busy(live) && live.bulk.queue.is_empty() && live.state.chrome.bulk.note == "30 juegos ocultos"
+}
+
+test "bulk choosing and grouping work beside the page of a game without leaving it" {
+    let live = many_live(30)?
+    dispatch_click(mut live, .View(.Details), 1)
+    by_platform(mut live)
+    let g = live.state.chrome.groups.clone()
+    assert live.state.chrome.view == .Details && g.on && g.cols == 1 && g.pitch == playcaddy.renderer.CINEMA_ROW && g.heads.len() == 14 && g.lines.len() == 414
+    // The heading of each line is known, not looked for.
+    for i in 0..g.lines.len() { assert g.lines[g.lines[i].owner].head.is_some() && g.lines[i].owner <= i && (g.lines[i].head.is_none() || g.lines[i].owner == i) }
+    dispatch_click(mut live, .Group(.Fold(g.heads[0].key.clone())), 2)
+    assert live.state.chrome.groups.heads[0].collapsed && live.state.nav.item_ids.len() == 370
+    let tall = live.desktop.nav.viewport_extent()
+    dispatch_click(mut live, .Group(.Menu), 3)
+    dispatch_click(mut live, .Group(.Choose(.Several)), 3)
+    assert live.state.chrome.view == .Details && live.state.chrome.bulk.active && live.desktop.nav.viewport_extent() < tall
+    let here = live.state.nav.item_ids.clone()
+    dispatch_click(mut live, .SelectGame(here[1]), 4)
+    dispatch_click(mut live, .Bulk(.Press(here[3], true)), 5)
+    assert live.desktop.bulk_ids() == [here[1], here[2], here[3]]
+    key_press(mut live, .Escape, ui.Mods {}, 6)
+    assert !live.state.chrome.bulk.active && live.state.chrome.view == .Details && live.desktop.nav.viewport_extent() == tall
+    // The pictures asked for are those of the lines on screen.
+    scrolled_to(mut live, 1.0e9)
+    let wants: Vec<ArtWant> = []
+    live.pending.clear()
+    live.state.chrome.posters.asked = false
+    let _ = desktop_art(mut live, mut wants, 0)
+    assert wants.any({ w => w.key == live.state.texture_key(400) }) && !wants.any({ w => w.key == live.state.texture_key(31) }) && live.pending[0] is .Posters(.Load)
+    // Where the page is alone there is no list to choose from.
+    live.state.last_viewport = playcaddy.theme_engine.Viewport { width: 700.0, height: 900.0 }
+    choose_view(mut live, .Details)
+    project(mut live)
+    assert !live.state.chrome.groups.on && live.state.nav.item_ids.len() == 400
+    bulk_start(mut live, .Some(5))
+    project(mut live)
+    assert live.state.chrome.view == .Grid && live.state.chrome.bulk.active
+}
+
+test "posters with every group closed still scroll by bar, by wheel and by drag, in every view" {
+    for view in [playcaddy.renderer.LibraryView.Grid, .List, .Details] {
+        let live = many_live(1)?
+        dispatch_click(mut live, .View(view), 1)
+        by_platform(mut live)
+        live.desktop.fold_all(true)
+        project(mut live)
+        scrolled_to(mut live, 0.0)
+        assert live.state.nav.item_ids.is_empty() && live.state.chrome.groups.lines.len() == 400
+        let bar = live.state.scroll_metrics(.Games)
+        assert bar.most > 10_000.0 && bar.offset == 0.0
+        live.pointer_x = live.state.nav.layout.sidebar_width + 20.0
+        assert library_wheel(mut live, true)
+        let fast = live.state.nav.scroll_offset_px
+        assert fast > 0.0
+        assert wheel(mut live, true, 2) && live.state.nav.scroll_offset_px > fast
+        scroll_to(mut live, .Games, bar.most)
+        assert std.f32.abs(live.state.list_offset - bar.most) < 0.5 && std.f32.abs(live.state.scroll_metrics(.Games).offset - bar.most) < 0.5
+        project(mut live)
+        assert std.f32.abs(live.state.nav.scroll_offset_px - bar.most) < 0.5
+        assert library_wheel(mut live, false) && live.state.nav.scroll_offset_px < bar.most
+    }
+}
+
+@tag("gui_native")
+test "posters menus of groups and of bulk choosing are paint-only under the pointer" {
+    let live = sample_live()?
+    dispatch_click(mut live, .View(.Details), 1)
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 2560.0, 1440.0)
+    dispatch_click(mut live, .Group(.Menu), 1)
+    let lines = ui.key("live").child("root").child("group-menu").child("place").child("lines")
+    let was = live.state.chrome.groups.cursor
+    sweep(mut live, mut scene, [lines.child("line-$i") for i in 0u64..8])?
+    assert live.state.chrome.groups.cursor == was
+    // The keyboard goes on from its own place.
+    key_press(mut live, .Down, ui.Mods {}, 2)
+    assert live.state.chrome.groups.cursor == was + 1
+    sample_press(mut live, mut scene, lines.child("line-1"))?
+    assert live.state.chrome.groups.on && live.state.chrome.view == .Details
+    dispatch_click(mut live, .Bulk(.Press(1, false)), 3)
+    dispatch_click(mut live, .Bulk(.Pane(.More)), 4)
+    let pane = ui.key("live").child("root").child("bulk").child("pane")
+    let before = live.bulk.cursor
+    sweep(mut live, mut scene, [pane.child("line-$i") for i in 0u64..5])?
+    assert live.bulk.cursor == before
+}
+
+test "drawer of sessions changes only the date and keeps the seconds of its time" {
+    let live = sample_live()?
+    live.host.wired = true
+    dispatch_click(mut live, .View(.Details), 1)
+    live.state.chrome.tab = 3
+    project(mut live)
+    let row = playcaddy.renderer.SessionRow { id: 7, started_at: "2026-12-01T20:30:00Z", duration_s: 3659, origin: "playcaddy", editable: true }
+    let found = playcaddy.renderer.SessionsView { game: 3, today: "2026-12-29", recorded_s: 3659, rows: [row.clone()] }
+    posters_update(mut live, PostersData { today: "2026-12-29", cells: [], answer: .Sessions(3, .Some(found)) })
+    dispatch_click(mut live, .Session(.Open(.Edit(7))), 2)
+    assert live.state.chrome.sessions.boxes == ["01/12/2026", "1", "0"]
+    let typed = "02/12/2026"
+    for i in 0..typed.len() { key_press(mut live, .Char(typed.byte(i).to_u32()), ui.Mods {}, 3) }
+    assert live.state.chrome.sessions.after() == 3659
+    key_press(mut live, .Enter, ui.Mods {}, 4)
+    assert live.host.asks == [.EditSession { game_id: 3, session_id: 7, started_at: "2026-12-02T20:30:00Z", duration_s: 3659 }]
+    host_answer(mut live, .Sessions { game_id: 3, problem: "" })
+    // The total as it stands is not a change, seconds or not.
+    posters_update(mut live, PostersData { today: "2026-12-29", cells: [], answer: .Sessions(3, .Some(playcaddy.renderer.SessionsView { game: 3, today: "2026-12-29", recorded_s: 3659, rows: [row] })) })
+    dispatch_click(mut live, .Session(.Open(.Adjust)), 5)
+    dispatch_click(mut live, .Session(.Send), 6)
+    assert live.host.asks.len() == 1 && live.state.chrome.sessions.note == "Ese ya es su tiempo."
+}
+
+test "drawer of sessions that could not be read says so once and reads them again when he asks" {
+    let live = sample_live()?
+    dispatch_click(mut live, .View(.Details), 1)
+    live.state.chrome.tab = 3
+    live.pending.clear()
+    project(mut live)
+    assert live.pending.len() == 1
+    live.pending.clear()
+    posters_update(mut live, PostersData { today: "", cells: [], answer: .Sessions(3, .None) })
+    project(mut live)
+    assert live.sessions_asked.is_none() && live.state.chrome.sessions.lost == 3 && live.pending.is_empty()
+    dispatch_click(mut live, .Session(.Retry), 2)
+    assert live.pending.len() == 1 && live.pending[0] is .Posters(.Sessions(3)) && live.state.chrome.sessions.lost == 0
+    posters_update(mut live, PostersData { today: "", cells: [], answer: .Sessions(3, .None) })
+    live.pending.clear()
+    // Leaving and coming back asks too, and an answer that arrives while he is elsewhere is not waited for.
+    dispatch_click(mut live, .View(.Grid), 3)
+    dispatch_click(mut live, .View(.Details), 4)
+    live.state.chrome.tab = 3
+    project(mut live)
+    assert live.pending.len() == 1
+    let _ = live.desktop.select_game(4)
+    live.state.chrome.tab = 0
+    project(mut live)
+    posters_update(mut live, PostersData { today: "", cells: [], answer: .Sessions(3, .None) })
+    live.pending.clear()
+    let _ = live.desktop.select_game(3)
+    live.state.chrome.tab = 3
+    project(mut live)
+    assert live.pending.len() == 1 && live.pending[0] is .Posters(.Sessions(3))
+}
+
+test "bulk names that could not be read leave a way to ask again" {
+    let live = sample_live()?
+    dispatch_click(mut live, .Bulk(.Press(1, false)), 1)
+    dispatch_click(mut live, .Bulk(.Pane(.Tags)), 2)
+    collect_intents(mut live, 2)
+    live.pending.clear()
+    posters_update(mut live, PostersData { today: "", cells: [], answer: .Forms([], []) })
+    collect_intents(mut live, 3)
+    let lines = live.state.chrome.bulk_lines()
+    assert live.bulk.asked.is_empty() && live.pending.is_empty() && live.state.chrome.bulk.lost && lines.len() == 1 && lines[0].msg == .Retry
+    dispatch_click(mut live, .Bulk(.Retry), 4)
+    collect_intents(mut live, 4)
+    assert !live.state.chrome.bulk.lost && live.pending.len() == 1 && live.pending[0] is .Posters(.Forms(_))
+}
+
+test "drawer settings ask for the exclusions when they open, whatever the library shows, and again after a failure" {
+    let live = sample_live()?
+    dispatch_click(mut live, .View(.Details), 1)
+    live.pending.clear()
+    dispatch_click(mut live, .Settings, 2)
+    project(mut live)
+    assert live.pending.count({ w => w is .Posters(.Exclusions) }) == 1
+    live.pending.clear()
+    posters_update(mut live, PostersData { today: "", cells: [], answer: .Exclusions(.None) })
+    project(mut live)
+    assert exclusions_shown(live).lost && !live.pending.any({ w => w is .Posters(_) })
+    dispatch_click(mut live, .Drawer(.Put("exclusions.retry", 1.0)), 3)
+    assert !exclusions_shown(live).lost && live.pending.count({ w => w is .Posters(.Exclusions) }) == 1
+    posters_update(mut live, PostersData { today: "", cells: [], answer: .Exclusions(.None) })
+    live.pending.clear()
+    key_press(mut live, .Escape, ui.Mods {}, 4)
+    dispatch_click(mut live, .Settings, 5)
+    assert live.pending.count({ w => w is .Posters(.Exclusions) }) == 1
+    posters_update(mut live, PostersData { today: "", cells: [], answer: .Exclusions(.Some([])) })
+    live.pending.clear()
+    // Known now: opening it again reads nothing until games have gone.
+    key_press(mut live, .Escape, ui.Mods {}, 6)
+    dispatch_click(mut live, .Settings, 7)
+    assert exclusions_shown(live).count == .Some(0) && !live.pending.any({ w => w is .Posters(_) })
+}
+
+test "drawer menu warns of unsaved progress wherever it offers to stop the game" {
+    let live = sample_live()?
+    playing_changed(mut live, .Some(3), 0)
+    live.desktop.overlay = .Some(.ContextActions(3))
+    project(mut live)
+    live.drawer.menu = MenuState { game: 3, ready: true, steps: [MenuStep {}] }
+    project(mut live)
+    let root = live.state.chrome.drawer.menu.panes[0].clone()
+    assert root.items.any({ i => i.label == "Detener juego" }) && root.text.contains("se pierde lo que no hayas guardado")
+    playing_changed(mut live, .None, 0)
+    project(mut live)
+    assert live.state.chrome.drawer.menu.panes[0].text.is_empty()
+}
+
+@tag("db_native")
+test "drawer of sessions never shows a deleted one again, and names the other copies" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, NoGames, NoLinks, NoKeys, playcaddy.app.NoPrograms } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "sessions")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup {}, "ui/locales")?
+        let gone: i64 = 0
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            for (id, store, here) in [(3i64, "Steam", true), (4, "GOG", false)] {
+                let _ = playcaddy.db.upsert_game(mut db, playcaddy.model.GameRecord { id, legacy_guid: "", name: "Nova $store", sorting_name: "", description: "", notes: "", install_directory: "",
+                    is_installed: here, is_hidden: false, is_favorite: false, imported_playtime_s: 0, imported_play_count: 0, native_playtime_s: 0, adjustment_playtime_s: 0, last_activity: "", added: "",
+                    modified: "", release_date: "", user_score: .None, critic_score: .None, community_score: .None, install_size: .None, primary_source: store.clone(), cover_path: "", background_path: "", logo_path: "", microtrailer_path: "" })?
+            }
+            // The database knows a shop by its plugin; the page says its name.
+            playcaddy.db.upsert_game_source(mut db, playcaddy.db.GameSource { game_id: 4, plugin_id: "gog-library", store_game_id: "11", origin: "playcaddy" })?
+            let _ = playcaddy.db.insert_tracked_session(mut db, 3, "2026-12-01T10:00:00Z", 3659, "playcaddy")?
+            gone = playcaddy.db.insert_tracked_session(mut db, 3, "2026-12-02T10:00:00Z", 600, "playcaddy")?.id
+            let group = playcaddy.db.insert_duplicate_group(mut db, "nova")?
+            for id in [3i64, 4] { playcaddy.db.upsert_duplicate_member(mut db, playcaddy.db.DuplicateMemberRecord { group_id: group.id, game_id: id, is_primary: id == 3 })? }
+        }
+        let live = sample_live()?
+        dispatch_click(mut live, .View(.Details), 1)
+        live.state.chrome.tab = 3
+        project(mut live)
+        posters_update(mut live, posters_work(app, .Sessions(3))?)
+        assert [r.duration_s for r in live.state.chrome.sessions.rows] == [600, 3659]
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let _ = playcaddy.db.soft_delete_session_entry(mut db, gone)?
+        }
+        posters_update(mut live, posters_work(app, .Sessions(3))?)
+        assert [r.duration_s for r in live.state.chrome.sessions.rows] == [3659]
+        posters_update(mut live, posters_work(app, .Copies(3))?)
+        assert [c.line(live.state.chrome.words) for c in live.state.chrome.copies.rows] == ["GOG · sin instalar"]
+        // Without a library to open, whoever asked is answered all the same.
+        app.root = std.path.join(temp.path(), "nowhere")
+        app.read_only = true
+        assert posters_work(app, .Sessions(3))?.answer is .Sessions(3, .None) && posters_work(app, .Exclusions)?.answer is .Exclusions(.None)
+        assert posters_work(app, .Forms([3]))?.answer is .Forms(_, _) && (try posters_work(app, .Load)).is_err()
+    }
+}
+
+test "drawer, bulk and posters words come from the catalogs, in the language he has chosen" {
+    provide { std.sys.SystemFs } {
+        let catalog = playcaddy.locales.LocaleCatalog.load("ui/locales")?
+        // Both have every word, and the renderer's own text is the Spanish one.
+        assert catalog.has_key_parity()
+        for (key, text) in playcaddy.renderer.WORDS { assert catalog.lookup(key, .EsEs) == text && catalog.lookup(key, .EnUs) != key }
+        let live = bootstrap(sample_live()?.state.clone(), .EnUs, catalog)?
+        navigate(mut live, .Desktop, .Some(3), false, 0)
+        settings_load(mut live, [("general.locale", "\"en_US\"")])
+        dispatch_click(mut live, .Group(.Menu), 1)
+        dispatch_click(mut live, .Group(.Choose(.By(1))), 2)
+        assert live.state.chrome.groups.heads[0].label == "No store"
+        dispatch_click(mut live, .Bulk(.Press(1, false)), 3)
+        dispatch_click(mut live, .Bulk(.Pane(.Remove)), 4)
+        assert live.state.chrome.bulk_lines().any({ l => l.label == "Remove" })
+        dispatch_click(mut live, .Bulk(.Leave), 5)
+        dispatch_click(mut live, .Settings, 6)
+        assert live.state.chrome.drawer.settings.groups.any({ g => g.title == "Import exclusions" || g.title == catalog.lookup("settings.excluded", .EnUs) })
+        assert !live.state.chrome.drawer.settings.groups.any({ g => g.title == "Copias de seguridad" })
+        // Changed while it is open: headings and labels follow at once.
+        settings_load(mut live, [("general.locale", "\"es_ES\"")])
+        project(mut live)
+        assert live.state.chrome.groups.heads[0].label == "Sin tienda" && live.state.chrome.drawer.settings.groups.any({ g => g.title == "Copias de seguridad" })
+    }
+}

@@ -33,11 +33,19 @@ priv fn key_press(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64, repeat
         }
     } else if live.desktop.overlay == .Some(.RefreshMenu) {
         refresh_menu_key(mut live, key, mods.shift)
+    } else if live.desktop.overlay == .Some(.GroupMenu) {
+        group_menu_key(mut live, key, mods.shift)
+    } else if live.desktop.overlay == .Some(.BulkMenu) {
+        bulk_menu_key(mut live, key, mods.shift)
+    } else if session_key(mut live, key, ctrl, mods.shift) {
+        live.state.frame.mark_dirty()
     } else if key == .F(3) {
         if live.desktop.overlay == .Some(.GameEditor) { live.desktop.overlay = .None } else { open_panel(mut live, 1) }
     } else if key == .Escape && drawer_escape(mut live) {
         live.state.frame.mark_dirty()
     } else if facets_key(mut live, key, mods, now) {
+        live.state.frame.mark_dirty()
+    } else if bulk_key(mut live, key, ctrl) {
         live.state.frame.mark_dirty()
     } else if ctrl && key is .Char('t') | .Char('T') {
         live.desktop.toggle_theme_editor()
@@ -99,7 +107,158 @@ priv fn desktop_action(mut live: Live, action: playcaddy.navigation.NavigationAc
         let safe = action is .NextZone | .PrevZone | .Back | .ToggleActivityDrawer | .ToggleFullscreen || (chrome && action is .Move { .. })
         if !safe { return }
     }
+    // While he chooses several, the menu is about all of them.
+    if action == .ContextMenu && live.desktop.bulk.active && live.desktop.overlay.is_none() && bulk_here(live) {
+        if live.desktop.bulk.count() > 0 && !bulk_busy(live) { bulk_open(mut live, .More, true) }
+        return
+    }
     live.desktop.handle_action(action)
+}
+
+// ---------------------------------------------------------------------------
+// The sessions of a game
+// ---------------------------------------------------------------------------
+
+priv fn sessions_shown(live: Live) -> bool { !fullscreen(live) && live.state.chrome.page == .Library && live.state.chrome.view == .Details && live.state.chrome.tab == 3 }
+
+/// Reads the sessions of the game whose activity is on show, once, and again when they have changed.
+priv fn sessions_follow(mut live: Live) {
+    let id = live.state.nav.selected_id ?? 0
+    let shown = sessions_shown(live)
+    if live.state.chrome.sessions.game != id && live.state.chrome.sessions.game != 0 {
+        live.state.chrome.sessions = playcaddy.renderer.SessionsView {}
+        live.sessions_asked = .None
+    }
+    // What could not be read waits for him: his button, or coming back to it.
+    if live.state.chrome.sessions.lost != id || !shown { live.state.chrome.sessions.lost = 0 }
+    if !shown || id == 0 || live.sessions_asked == .Some(id) || live.state.chrome.sessions.lost == id { return }
+    live.sessions_asked = .Some(id)
+    live.pending.push(.Posters(.Sessions(id)))
+}
+
+priv fn sessions_read(mut live: Live, id: i64, read: Option<playcaddy.renderer.SessionsView>) {
+    let here = live.state.nav.selected_id == .Some(id)
+    // Answered: without an answer that can be shown they may be asked for again.
+    if live.sessions_asked == .Some(id) && (!here || read.is_none()) { live.sessions_asked = .None }
+    if !here { return }
+    let .Some(found) = read else {
+        live.state.chrome.sessions.lost = id
+        return
+    }
+    let was = live.state.chrome.sessions
+    // A form that he is writing stays, unless its session has gone.
+    let form: playcaddy.renderer.SessionForm = match was.form { .Edit(row) | .Drop(row) if found.row(row).is_none() => .None, f => f }
+    live.state.chrome.sessions = playcaddy.renderer.SessionsView { form, boxes: was.boxes.clone(), fresh: was.fresh, at: was.at, note: was.note.clone(), busy: was.busy, all: was.all, ..found.clone() }
+}
+
+/// Where else he has the game, once its page has said that he does.
+priv fn copies_follow(mut live: Live) {
+    let id = live.state.nav.selected_id ?? 0
+    if live.state.chrome.copies.game != id && live.state.chrome.copies.game != 0 { live.state.chrome.copies = playcaddy.renderer.CopiesView {} }
+    if live.copies_asked is .Some(asked) && asked != id { live.copies_asked = .None }
+    let page = live.state.metadata
+    if fullscreen(live) || live.state.chrome.page != .Library || live.state.chrome.view != .Details || page.game_id != id || page.copies <= 0 || live.copies_asked.is_some() { return }
+    live.copies_asked = .Some(id)
+    live.pending.push(.Posters(.Copies(id)))
+}
+
+priv fn session_message(mut live: Live, msg: playcaddy.renderer.SessionMsg) {
+    if msg == .Retry {
+        live.state.chrome.sessions.lost = 0
+        live.sessions_asked = .None
+        return
+    }
+    let b = live.state.chrome.sessions.clone()
+    if b.busy || b.game == 0 || live.state.nav.selected_id != .Some(b.game) { return }
+    match msg {
+        .All => b.all = !b.all,
+        .Box(i) => {
+            b.at = std.num.min(i, 2)
+            b.fresh = true
+        },
+        .Open(form) => {
+            b.form = form
+            b.note = ""
+            b.fresh = true
+            b.at = match form { .Adjust | .Add => 1, _ => 0 }
+            let (day, seconds) = match form {
+                .Edit(id) => if b.row(id) is .Some(r) { (playcaddy.renderer.day_text(r.started_at), r.duration_s) } else { return },
+                .Adjust => ("", std.num.max(0, b.sum())),
+                _ => (playcaddy.renderer.day_text(b.today), 0i64),
+            }
+            let (hours, minutes) = playcaddy.renderer.time_boxes(seconds)
+            b.boxes = [day, hours, minutes]
+        },
+        .Send => {
+            let problem = b.problem(b.today)
+            b.note = if problem.is_empty() { "" } else { live.state.chrome.words.say(problem) }
+            if problem.is_empty() {
+                b.busy = true
+                live.state.chrome.sessions = b.clone()
+                return session_send(mut live, b)
+            }
+        },
+        .Retry => {},
+    }
+    live.state.chrome.sessions = move b
+}
+
+priv fn session_send(mut live: Live, b: playcaddy.renderer.SessionsView) {
+    let game_id = b.game
+    let day = playcaddy.renderer.typed_date(b.boxes[0])
+    let duration_s = b.typed_s()
+    match b.form {
+        .Add => host_ask(mut live, .AddSession { game_id, started_at: "${day}T12:00:00Z", duration_s }),
+        .Edit(session_id) => {
+            // Another day keeps the hour it began at.
+            let hour = if b.row(session_id) is .Some(r) && r.started_at.len() > 10 && r.started_at.is_char_boundary(10) { r.started_at[10..].clone() } else { "T12:00:00Z" }
+            host_ask(mut live, .EditSession { game_id, session_id, started_at: "$day$hour", duration_s })
+        },
+        .Drop(session_id) => host_ask(mut live, .DeleteSession { game_id, session_id }),
+        .Adjust => host_ask(mut live, .AdjustPlaytime { game_id, delta_s: duration_s - b.sum() }),
+        .None => {},
+    }
+}
+
+priv fn sessions_answer(mut live: Live, id: i64, problem: str) {
+    if live.state.chrome.sessions.game != id { return }
+    live.state.chrome.sessions.busy = false
+    live.state.chrome.sessions.note = problem.clone()
+    if !problem.is_empty() { return }
+    live.state.chrome.sessions.form = .None
+    live.state.chrome.sessions.note = live.state.chrome.words.say("details.session_saved")
+    live.sessions_asked = .None
+    live.requested = .None
+}
+
+/// The open form has the keyboard: figures, Tab between its boxes, Enter and Escape.
+priv fn session_key(mut live: Live, key: ui.KeyIn, ctrl: bool, back: bool) -> bool {
+    let b = live.state.chrome.sessions
+    if b.form == .None || !sessions_shown(live) || live.desktop.overlay.is_some() || live.desktop.nav.activity_open || ctrl || b.busy { return false }
+    let dropping = b.form is .Drop(_)
+    let first: u64 = if b.form == .Adjust { 1 } else { 0 }
+    let boxes: u64 = if dropping { 2 } else { 3 - first }
+    match key {
+        .Escape => session_message(mut live, .Open(.None)),
+        // The safe answer is the lit one.
+        .Enter => session_message(mut live, if dropping && b.at == 0 { .Open(.None) } else { .Send }),
+        .Tab | .Left | .Right | .Up | .Down => {
+            let step = if key is .Left | .Up || (key == .Tab && back) { boxes - 1 } else { 1 }
+            session_message(mut live, .Box(first + (std.num.max(b.at, first) - first + step) % boxes))
+        },
+        .Backspace | .Char(_) if !dropping => {
+            let at = b.at
+            let text = if b.fresh { "" } else { b.boxes[at].clone() }
+            let allowed = if key is .Char(ch) { (ch >= 48 && ch <= 57) || (at == 0 && ch is 45 | 47) } else { true }
+            if allowed && text.len() < (if at == 0 { 10u64 } else { 5 }) || key == .Backspace {
+                live.state.chrome.sessions.boxes[at] = search_text(text, key)
+                live.state.chrome.sessions.fresh = false
+                live.state.chrome.sessions.note = ""
+            }
+        },
+        _ => return key is .Space | .Backspace | .Char(_),
+    }
+    true
 }
 
 priv fn search_text(text: str, key: ui.KeyIn) -> str {
