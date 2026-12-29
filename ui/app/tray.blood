@@ -1,0 +1,200 @@
+namespace playcaddy.gui
+
+priv extern service Tray {
+    fn start(style: u32) = "pc_gui_tray_start";
+    fn stop() = "pc_gui_tray_stop";
+    fn style(style: u32) = "pc_gui_tray_style";
+    fn game(slot: u32, id: i64, title: [u8]) = "pc_gui_tray_game";
+    fn ready() -> i32 = "pc_gui_tray_ready";
+    fn poll() -> i64 = "pc_gui_tray_poll";
+    fn minimized(host: u64) -> i32 = "pc_gui_minimized";
+    fn restore_safe() -> i32 = "pc_gui_restore_safe";
+    fn restore(host: u64, passive: i32) = "pc_gui_restore";
+    fn trim_memory(trim: i32) -> i32 = "pc_gui_trim_memory";
+}
+
+priv shareable extern service RunKey {
+    fn set_start_on_boot(enable: i32) -> i32 = "pc_gui_set_start_on_boot";
+}
+
+@derive(Copy, Eq)
+priv enum WindowAction { Stay, Hide, Minimize, Open, Restore }
+
+@derive(Copy)
+priv struct Lifecycle {
+    ready: bool = false,
+    action: WindowAction = .Stay,
+    style: u32 = 0,
+    refresh: bool = true,
+    // AfterLaunch.Minimize is distinct from a manual minimize-to-tray.
+    yielded: bool = false,
+    boot: BootWrite = BootWrite {},
+}
+
+priv fn game_action(before: Option<i64>, after: Option<i64>, settings: playcaddy.settings.AppSettings) -> WindowAction {
+    if before.is_none() && after.is_some() {
+        return match settings.after_launch {
+            .None => .Stay,
+            .Minimize => .Minimize,
+            .Tray => .Hide,
+        }
+    }
+    if before.is_some() && after.is_none() && settings.after_game_close == .Restore { return .Restore }
+    .Stay
+}
+
+priv fn tray_candidate(row: playcaddy.model.GameSummary) -> bool {
+    row.id > 0 && row.is_installed && !row.is_hidden && !row.name.is_empty() && (row.is_favorite || !row.last_activity.is_empty())
+}
+
+// Rank only eight row indices. No sort or clone of the library, and never on hover.
+priv fn quick_games(rows: [playcaddy.model.GameSummary]) -> Vec<i64> {
+    let best: Vec<u64> = []
+    for i in 0..rows.len() {
+        if !tray_candidate(rows[i]) { continue }
+        let at = best.len()
+        while at > 0 {
+            let prev: view playcaddy.model.GameSummary = rows[best[at - 1]]
+            if prev.last_activity > rows[i].last_activity || (prev.last_activity == rows[i].last_activity && prev.id < rows[i].id) { break }
+            at -= 1
+        }
+        if at >= 8 { continue }
+        if best.len() < 8 { best.push(i) }
+        let j = best.len() - 1
+        while j > at {
+            best[j] = best[j - 1]
+            j -= 1
+        }
+        best[at] = i
+    }
+    [rows[i].id for i in best]
+}
+
+priv fn menu_title(name: str) -> str {
+    let short = name[0..name.floor_char_boundary(std.num.min(96, name.len()))].clone()
+    short.replace("&", "&&").replace("\t", " ").replace("\n", " ").replace("\r", " ")
+}
+
+priv fn tray_commands(mut live: Live, mut life: Lifecycle) needs { Tray } {
+    let style = live.state.chrome.brand.index().to_u32() + 1u32
+    if style != life.style {
+        Tray.style(style)
+        life.style = style
+    }
+    life.ready = Tray.ready() != 0
+    if life.refresh {
+        let games = quick_games(live.rows.values_view())
+        for i in 0..games.len() {
+            if live.rows.get_view(games[i]) is .Some(row) { Tray.game(i.to_u32(), row.id, menu_title(row.name)) }
+        }
+        if games.len() < 8 { Tray.game(games.len().to_u32(), 0, b"") }
+        life.refresh = false
+    }
+    let command = Tray.poll()
+    if command == -3 {
+        keep_now(mut live)
+        live.quit = true
+    } else if command == -1 || command == -2 {
+        if command == -2 && !fullscreen(live) {
+            keep_now(mut live)
+            if live.state.nav.selected_id is .Some(id) { live.pending.push(.Link(.OpenFullscreen("$id"))) }
+            else { live.pending.push(.Mode(.Fullscreen)) }
+        }
+        life.action = .Open
+    } else if command > 0 && live.state.playing_game_id.is_none() && !live.drawer.saving.contains(command) {
+        // Revalidate the snapshot: a store refresh may have finished while the menu was open.
+        if live.rows.get_view(command) is .Some(row) && tray_candidate(row) { live.pending.push(.Link(.LaunchGame("$command"))) }
+    }
+}
+
+// The Run key is written on an existing I/O worker. Serialize settings answers
+// so a refusal rolls back exactly the optimistic write at the front of the FIFO.
+@derive(Copy, Eq)
+priv enum BootPhase { Idle, Applying, Applied, Failed, Undo, Undoing }
+
+@derive(Copy)
+priv struct BootWrite {
+    phase: BootPhase = .Idle,
+    saved: bool = false,
+    saving: bool = false,
+}
+
+priv fn boot_result(mut live: Live, mut boot: BootWrite, ok: bool) {
+    if boot.phase == .Undoing {
+        boot.phase = .Idle
+        if !ok { drawer_note(mut live, "No se pudo restaurar el inicio con Windows. Revisa las aplicaciones de inicio.", true) }
+    } else if boot.phase == .Applying { boot.phase = if ok { .Applied } else { .Failed } }
+}
+
+priv fn settings_written(mut live: Live, mut boot: BootWrite, ok: bool) {
+    boot.saving = false
+    if boot.phase == .Applied {
+        boot.phase = if ok { .Idle } else { .Undo }
+        if ok { boot.saved = !boot.saved }
+    }
+    drawer_update(mut live, .SettingsDone(ok))
+}
+
+priv fn startup_delta(entries: Vec<(str, str)>, saved: bool) -> bool {
+    entries.any({ e => e.0 == "general.start_on_boot" && e.1 == (if saved { "false" } else { "true" }) })
+}
+
+priv fn window_action(mut live: Live, sh: ui.Window, mut life: Lifecycle) -> bool needs { Tray, Feedback } {
+    let host = sh.core.host_handle()
+    let minimized = Tray.minimized(host) != 0
+    let action = std.mem.replace(mut life.action, .Stay)
+    if !minimized { life.yielded = false }
+    if action == .Open || action == .Restore {
+        if action == .Open || (minimized && Tray.restore_safe() != 0) {
+            Tray.restore(host, if action == .Open { 0 } else { 1 })
+        }
+        return false
+    }
+    if action == .Minimize || (action == .Hide && !life.ready) {
+        life.yielded = Feedback.yield_window() != 0
+        return false
+    }
+    life.ready && (action == .Hide || (minimized && !life.yielded && live.settings.saved().minimize_to_tray))
+}
+
+priv fn reopen(mut live: Live, mut sh: ui.Window, passive: bool) -> bool needs { Tray, ui.WindowHost, Feedback } {
+    if passive && Tray.restore_safe() == 0 { return false }
+    let vp = live.state.last_viewport
+    sh = ui.Window.open(vp.width, vp.height, "PlayCaddy", .Dark, .Standard { unified_toolbar: true, start_hidden: true })
+    if !sh.is_open() { return false }
+    let _ = sh.set_min_size(760.0, 560.0)
+    if Feedback.route_f11(sh.core.host_handle()) == 0 || (passive && Tray.restore_safe() == 0) {
+        sh.close()
+        return false
+    }
+    brand_icon(live, sh.core.host_handle())
+    live.state.window_theme_dirty = true
+    live.state.frame.mark_dirty()
+    live.wait_neutral = true
+    // Window.set_visible schedules a second activation at first present. A
+    // passive restore must not steal focus if the user switches in that gap.
+    if passive { Tray.restore(sh.core.host_handle(), 1) }
+    else { sh.set_visible(true) }
+    if fullscreen(live) { set_window_mode(mut live, mut sh, true) }
+    if !passive { Tray.restore(sh.core.host_handle(), 0) }
+    true
+}
+
+// A closed shell never receives a GPU call. Retire jobs individually, including
+// picker replies which are not part of flight_count, without waiting on a worker.
+priv fn discard_pixels(mut live: Live, mut boot: BootWrite, done: std.sync.Channel<ArtResult>) {
+    while move done.try_recv() is .Ok(result) {
+        match result {
+            .Startup(ok) => boot_result(mut live, mut boot, ok),
+            .Picker(token, _) => if live.drawer.picker.pending == .Some(token) { live.drawer.picker.pending = .None },
+            .Cover { id, .. } => { let _ = cover_arrived(mut live.art, id) },
+            .Hero { .. } | .Logo { .. } => { let _ = large_arrived(mut live.art) },
+        }
+    }
+}
+
+priv fn io_worker(jobs: std.sync.Channel<ArtJob>, done: std.sync.Channel<ArtResult>) needs { std.sys.Fs, RunKey } {
+    if std.os.target() is .Windows {
+        serve_io(jobs, done) { enable => RunKey.set_start_on_boot(if enable { 1 } else { 0 }) != 0 }
+    } else { serve_art(jobs, done) }
+}

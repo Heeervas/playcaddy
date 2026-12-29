@@ -1,0 +1,159 @@
+namespace playcaddy.gui
+
+test "tray: lifecycle policies apply only on real game transitions" {
+    let prefs = playcaddy.settings.AppSettings.default()
+    assert game_action(.None, .Some(1), prefs) == .Stay
+    assert game_action(.Some(1), .None, prefs) == .Stay
+    prefs.after_launch = .Minimize
+    assert game_action(.None, .Some(1), prefs) == .Minimize
+    prefs.after_launch = .Tray
+    prefs.after_game_close = .Restore
+    assert game_action(.None, .Some(1), prefs) == .Hide
+    assert game_action(.Some(1), .Some(2), prefs) == .Stay
+    assert game_action(.Some(2), .None, prefs) == .Restore
+    assert game_action(.None, .None, prefs) == .Stay
+}
+
+test "tray: quick menu ranks installed recent games and fills with favorites, never hidden games" {
+    let state = art_fixture_with(12)?
+    assert quick_games(state.games).is_empty()
+    for row in mut state.games { row.is_favorite = true }
+    state.games[0].is_installed = false
+    state.games[1].is_hidden = true
+    state.games[11].last_activity = "2026-03-02"
+    state.games[11].is_favorite = false
+    state.games[10].last_activity = "2026-03-01"
+    assert quick_games(state.games) == [12, 11, 3, 4, 5, 6, 7, 8]
+    assert menu_title("A&B\tC") == "A&&B C"
+}
+
+test "tray memory script: Grid demand shrinks after scrolling and never pins posters on another page" {
+    let live = bootstrap(art_fixture()?, .EnUs, playcaddy.locales.LocaleCatalog.parse("", "")?)?
+    navigate(mut live, .Desktop, .Some(1), false, 0)
+    let jobs: Vec<ArtJob> = []
+    assert play_scene(mut live, "view", "grid", 1)
+    let wants: Vec<ArtWant> = []
+    let visible = desktop_art(mut live, mut wants, 1)
+    assert visible > 40 && wants.len() <= visible + live.state.nav.layout.cols
+    for want in wants { resident(mut live, want) }
+    collect_art(mut live, mut jobs, 1)
+    assert live.art.wanted.len() == wants.len()
+    collect_art(mut live, mut jobs, 1 + REST_NS)
+    assert live.art.wanted.len() == visible
+    assert !memory_settled(live)
+    // The inspector is shared by Grid and List, unlike the actual posters.
+    let posters = live.art.last_grid_keys.clone()
+    assert posters.len() > 40
+    for view in ["details", "list"] {
+        assert play_scene(mut live, "view", view, 2)
+        collect_art(mut live, mut jobs, REST_NS + 2)
+        assert live.art.last_grid_keys.is_empty()
+        for poster in posters { assert !live.art.wanted.contains(poster.key) }
+    }
+    for job in jobs {
+        if job is .Cover { id, .. } { let _ = cover_arrived(mut live.art, id) }
+        if job is .Logo { .. } | .Hero { .. } { let _ = large_arrived(mut live.art) }
+    }
+    assert rest_due(mut live.art, false, 3 * REST_NS)
+    while oldest_cover(live.art, live.art.turn) is .Some(key) {
+        let _ = live.art.last_used.remove(key)
+        let _ = live.state.cover_textures.remove(key)
+    }
+    live.art.rested = true
+    assert memory_settled(live)
+    assert REST_NS == 3_000_000_000 && INTERACTION_NS == 1_500_000_000
+}
+
+test "tray art: maximum grid admits every visible cover and the inspector" {
+    let state = art_fixture()?
+    for (size, count) in [(playcaddy.renderer.ArtSize.Cover, 208u64), (.Sheet, 150)] {
+        let art = ArtState {}
+        let wants: Vec<ArtWant> = []
+        push_covers(state, size, 0, count, mut wants)
+        wants.push(ArtWant { key: playcaddy.renderer.art_key(.Wide, 1), path: "wide" })
+        assert next_want(state, mut art, wants, 1, wants.len()) == .Some(0)
+        assert art.wanted.len() == count + 1 && art.slots == count + 1
+    }
+}
+
+@tag("gui_native")
+test "tray art: release clears all window handles, preserves drafts and rejects a late worker reply" {
+    provide { ui.WindowHost } {
+        let live = editor_fixture()?
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        dispatch_click(mut live, .Drawer(.Text(.Name, "Nuevo nombre")), 1)
+        let selection = live.state.nav.selected_id
+        let want = ArtWant { key: 1, path: "a" }
+        resident(mut live, want)
+        live.art.last_grid_keys.push(want.clone())
+        let _ = live.art.wanted.insert(1)
+        let _ = live.art.in_flight.insert(2)
+        live.art.large_game = .Some(1)
+        live.art.demand = .Some(art_demand(live, REST_NS))
+        live.state.art = playcaddy.renderer.SceneArt { hero: ui.ImageId { raw: 3 }, logo: ui.ImageId { raw: 4 }, hero_bytes: 4096 }
+        live.state.chrome.drawer.picker_images.insert(1, ui.ImageId { raw: 2 })
+        keep_now(mut live)
+        release_art(mut sh, mut live.state, mut live.art)
+        assert live.state.cover_textures.is_empty() && live.state.chrome.drawer.picker_images.is_empty()
+        assert live.state.art.hero.is_none() && live.state.art.logo.is_none() && art_bytes(live.state) == 0
+        assert live.art.last_grid_keys.is_empty() && live.art.wanted.is_empty() && live.art.last_used.is_empty() && live.art.demand.is_none()
+        let _ = live.art.wanted.insert(2)
+        assert !cover_arrived(mut live.art, 2) && !large_arrived(mut live.art) && !art_busy(live.art)
+        assert live.state.nav.selected_id == selection && live.drawer.aside.contains("Nuevo nombre")
+        assert live.state.chrome.drawer.draft.form.name == "Nuevo nombre"
+    }
+}
+
+@tag("gui_native")
+test "tray: startup refusal rolls back the optimistic toggle without a DB write; DB refusal undoes the registry" {
+    let jobs = std.sync.Channel.new<ArtJob>(2)
+    let work = std.sync.Channel.new<Work>(2)
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Channel.release(move work)
+    let boot = BootWrite {}
+    let live = shell_fixture()?
+    live.pending.clear()
+    assert !startup_delta([("general.close_to_tray", "true")], false)
+    for ok in [false, true] {
+        let before = live.settings.saved().to_settings_entries()
+        let next = live.settings.saved().to_owned()
+        next.start_on_boot = true
+        live.settings.update_draft(move next)?
+        settings_save(mut live, before)
+        flush_commands(mut live, work, mut boot, jobs)
+        assert jobs.try_recv() is .Ok(.Startup(true)) && work.try_recv().is_err()
+        boot_result(mut live, mut boot, ok)
+        flush_commands(mut live, work, mut boot, jobs)
+        if ok {
+            assert work.try_recv() is .Ok(.Drawer(.Settings(_)))
+            settings_written(mut live, mut boot, false)
+            flush_commands(mut live, work, mut boot, jobs)
+            assert jobs.try_recv() is .Ok(.Startup(false))
+            boot_result(mut live, mut boot, true)
+        } else { assert work.try_recv().is_err() }
+        assert !live.settings.saved().start_on_boot && boot.phase == .Idle && !boot.saved
+    }
+}
+
+@tag("gui_native")
+test "tray: closed renderer still handles game transitions and deep link handoff in order" {
+    provide { ui.WindowHost, Feedback } {
+        let live = shell_fixture()?
+        settings_load(mut live, [("launch.after_launch", "\"tray\""), ("launch.after_game_close", "\"restore\"")])
+        let life = Lifecycle {}
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let updates = std.sync.Channel.new<Update>(4)
+        defer std.sync.Channel.release(move updates)
+        assert updates.try_send(.Playing(.Some(1))).is_ok()
+        take_updates(mut live, updates, mut sh, 1, mut life)
+        assert live.state.playing_game_id == .Some(1) && life.action == .Hide
+        assert updates.try_send(.Playing(.None)).is_ok()
+        take_updates(mut live, updates, mut sh, 2, mut life)
+        assert live.state.playing_game_id.is_none() && life.action == .Restore
+        assert updates.try_send(.Navigate { mode: .Fullscreen, id: .Some(2), details: false }).is_ok()
+        take_updates(mut live, updates, mut sh, 3, mut life)
+        assert fullscreen(live) && live.state.nav.selected_id == .Some(2) && life.action == .Open
+    }
+}
