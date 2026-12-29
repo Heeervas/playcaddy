@@ -501,7 +501,8 @@ static bool verify_process_identity(HANDLE process, uint64_t expected_started_10
  * Samples cumulative I/O transfer counters (`GetProcessIoCounters`) for a verified process
  * `(pid, started_100ns, expected_path)` and optionally its direct child processes.
  * Fails closed (`PC_ERR_NOT_FOUND` on identity mismatch, `PC_ERR_DENIED`/`PC_ERR_OS` when I/O
- * cannot be verified). out: read_bytes, write_bytes, other_bytes, children_sampled, os_error.
+ * on the root process or ANY matching child process or Toolhelp snapshot cannot be verified).
+ * out: read_bytes, write_bytes, other_bytes, children_sampled, os_error.
  */
 int32_t pc_host_process_io(uint32_t pid, uint64_t started_100ns, const uint8_t *expected_path,
                            uint32_t include_children, uint64_t *out)
@@ -516,10 +517,11 @@ int32_t pc_host_process_io(uint32_t pid, uint64_t started_100ns, const uint8_t *
     }
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
     if (process == NULL) {
+        DWORD err = GetLastError();
         uint32_t os_error = 0;
-        pc_status status = fail_with(&os_error, GetLastError());
-        out[4] = os_error;
-        return status;
+        pc_status status = err == ERROR_ACCESS_DENIED ? PC_ERR_DENIED : fail_with(&os_error, err);
+        out[4] = err;
+        return status < 0 ? status : PC_ERR_OS;
     }
     if (!verify_process_identity(process, started_100ns, (const char *)expected_path)) {
         CloseHandle(process);
@@ -527,11 +529,12 @@ int32_t pc_host_process_io(uint32_t pid, uint64_t started_100ns, const uint8_t *
     }
     IO_COUNTERS io;
     if (!GetProcessIoCounters(process, &io)) {
+        DWORD err = GetLastError();
         uint32_t os_error = 0;
-        pc_status status = fail_with(&os_error, GetLastError());
+        pc_status status = err == ERROR_ACCESS_DENIED ? PC_ERR_DENIED : fail_with(&os_error, err);
         CloseHandle(process);
-        out[4] = os_error;
-        return status;
+        out[4] = err;
+        return status < 0 ? status : PC_ERR_OS;
     }
     CloseHandle(process);
 
@@ -543,40 +546,62 @@ int32_t pc_host_process_io(uint32_t pid, uint64_t started_100ns, const uint8_t *
     if (include_children != 0) {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
             uint32_t os_error = 0;
-            pc_status status = fail_with(&os_error, GetLastError());
-            out[4] = os_error;
-            return status;
+            pc_status status = err == ERROR_ACCESS_DENIED ? PC_ERR_DENIED : fail_with(&os_error, err);
+            out[4] = err;
+            return status < 0 ? status : PC_ERR_OS;
         }
         PROCESSENTRY32W entry;
         entry.dwSize = sizeof(entry);
-        if (Process32FirstW(snap, &entry)) {
-            do {
-                if (entry.th32ParentProcessID != (DWORD)pid || entry.th32ProcessID == (DWORD)pid) {
-                    continue;
-                }
-                HANDLE child = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                                           entry.th32ProcessID);
-                if (child == NULL) {
-                    DWORD err = GetLastError();
-                    if (err == ERROR_ACCESS_DENIED) {
-                        CloseHandle(snap);
-                        out[4] = err;
-                        return PC_ERR_DENIED;
-                    }
-                    continue;
-                }
-                IO_COUNTERS child_io;
-                if (GetProcessIoCounters(child, &child_io)) {
-                    read_bytes += child_io.ReadTransferCount;
-                    write_bytes += child_io.WriteTransferCount;
-                    other_bytes += child_io.OtherTransferCount;
-                    children++;
-                }
-                CloseHandle(child);
-            } while (Process32NextW(snap, &entry));
+        if (!Process32FirstW(snap, &entry)) {
+            DWORD err = GetLastError();
+            uint32_t os_error = 0;
+            pc_status status = err == ERROR_ACCESS_DENIED ? PC_ERR_DENIED : fail_with(&os_error, err);
+            CloseHandle(snap);
+            out[4] = err;
+            return status < 0 ? status : PC_ERR_OS;
         }
+        do {
+            if (entry.th32ParentProcessID != (DWORD)pid || entry.th32ProcessID == (DWORD)pid) {
+                continue;
+            }
+            HANDLE child = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                       entry.th32ProcessID);
+            if (child == NULL) {
+                DWORD err = GetLastError();
+                uint32_t os_error = 0;
+                pc_status status =
+                    err == ERROR_ACCESS_DENIED ? PC_ERR_DENIED : fail_with(&os_error, err);
+                CloseHandle(snap);
+                out[4] = err;
+                return status < 0 ? status : PC_ERR_OS;
+            }
+            IO_COUNTERS child_io;
+            if (!GetProcessIoCounters(child, &child_io)) {
+                DWORD err = GetLastError();
+                uint32_t os_error = 0;
+                pc_status status =
+                    err == ERROR_ACCESS_DENIED ? PC_ERR_DENIED : fail_with(&os_error, err);
+                CloseHandle(child);
+                CloseHandle(snap);
+                out[4] = err;
+                return status < 0 ? status : PC_ERR_OS;
+            }
+            CloseHandle(child);
+            read_bytes += child_io.ReadTransferCount;
+            write_bytes += child_io.WriteTransferCount;
+            other_bytes += child_io.OtherTransferCount;
+            children++;
+        } while (Process32NextW(snap, &entry));
+        DWORD end_err = GetLastError();
         CloseHandle(snap);
+        if (end_err != ERROR_NO_MORE_FILES) {
+            uint32_t os_error = 0;
+            pc_status status = fail_with(&os_error, end_err);
+            out[4] = end_err;
+            return status < 0 ? status : PC_ERR_OS;
+        }
     }
 
     out[0] = read_bytes;

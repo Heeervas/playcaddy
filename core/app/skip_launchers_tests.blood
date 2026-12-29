@@ -149,17 +149,19 @@ test "pr15: stub exit hands off to folder tracking and keeps full playtime" {
 priv layer SteamSnapshot(start: i64): Programs {
     fn running() -> Vec<RunningProgram> {
         if start == 0 { return [] }
-        [RunningProgram { path: "/client/steam.exe", started_ns: start }]
+        [RunningProgram { path: "/client/steam.exe", started_ns: start, pid: 100 }]
     }
 }
 
-test "pr15: graceful shutdown requires opt-in and the same Steam instance newly started with the game" {
+test "pr15: graceful shutdown requires opt-in, pid > 0, and the same Steam instance newly started with the game" {
     let plan = link_plan(1, "Steam", "steam-silent:268910")
     provide { SteamInstalled, OpenProbe } {
         provide { SteamSnapshot(0), GameHost.WithSteam } {
             assert idle_client(plan, true) == .Some("/client/steam.exe") && idle_client(plan, false).is_none()
         }
-        let steam = RunningProgram { path: "/client/steam.exe", started_ns: 2_000_000_000 }
+        let steam_no_pid = RunningProgram { path: "/client/steam.exe", started_ns: 2_000_000_000, pid: 0 }
+        assert woken_client(.Some(steam_no_pid), 1_000_000_000, 3_000_000_000).is_none()
+        let steam = RunningProgram { path: "/client/steam.exe", started_ns: 2_000_000_000, pid: 100 }
         assert woken_client(.Some(steam.clone()), 3_000_000_000, 4_000_000_000).is_none()
         assert woken_client(.Some(steam.clone()), 0, 1_000_000_000).is_none()
         let .Some(woke) = woken_client(.Some(steam), 1_000_000_000, 3_000_000_000) else { fail NotFound {} }
@@ -242,6 +244,7 @@ priv layer AutoCloseDesk: Programs needs { std.sys.Fs } {
             read_bytes: std.num.parse_u64(parts[0]) ?? 0,
             write_bytes: std.num.parse_u64(parts[1]) ?? 0,
             other_bytes: std.num.parse_u64(parts[2]) ?? 0,
+            sampled_count: if parts.len() >= 4 { std.num.parse_u64(parts[3]) ?? 0 } else { pids.len() },
         })
     }
     fn close_window(pid: u32, started_ns: i64, path: str) -> bool {
@@ -433,4 +436,109 @@ test "p0.2: all 6 desktop store clients map cleanly to executables and display l
     assert store_client_exe("battlenet") == "battle.net.exe" && store_display_name("battlenet") == "Battle.net"
     assert is_store_client_path("c:\\program files\\battle.net\\battle.net.exe")
     assert !is_store_client_path("c:\\games\\doom\\doom.exe")
+}
+
+@tag("db_native")
+test "p0.2: non-Steam ownership rejects late independent launches, pid=0, ambiguous instances, and bounds grace_s against overflow" {
+    // 1) Pure ownership checks: reject pid == 0 and reject late independently-launched non-Steam clients beyond dispatch window.
+    let epic_idle = IdleStoreClient { store_id: "epic", expected_exe: .None, direct_dispatch: false }
+    let asked: i64 = 10_000_000_000
+    let dispatched: i64 = 11_000_000_000
+    let game_started: i64 = 90_000_000_000
+    // pid == 0 rejected
+    let zero_pid = RunningProgram { path: "C:\\Epic\\EpicGamesLauncher.exe", started_ns: 12_000_000_000, pid: 0 }
+    assert woken_store_client(.Some(zero_pid), epic_idle, asked, dispatched, game_started).is_none()
+    // Launched 40s after dispatch (outside 15s dispatch correlation window) -> rejected!
+    let late_independent = RunningProgram { path: "C:\\Epic\\EpicGamesLauncher.exe", started_ns: 51_000_000_000, pid: 400 }
+    assert woken_store_client(.Some(late_independent), epic_idle, asked, dispatched, game_started).is_none()
+    // Launched within dispatch correlation window with pid > 0 -> accepted!
+    let correlated = RunningProgram { path: "C:\\Epic\\EpicGamesLauncher.exe", started_ns: 13_000_000_000, pid: 400 }
+    assert woken_store_client(.Some(correlated), epic_idle, asked, dispatched, game_started).is_some()
+
+    // 2) Ambiguous multiple matching non-Steam instances rejected by store_client_status.
+    provide { std.sys.MemFs, NoPackages, AutoCloseDesk, MultiStoreDispatch, GameHost.WithSteam } {
+        std.sys.write_text("/running", "12|300|1|C:\\Epic\\EpicGamesLauncher.exe\n13|302|1|C:\\Epic\\EpicGamesLauncher.exe\n")?
+        assert GameHost.store_client_status("epic").is_none()
+        // Single instance with pid == 0 also rejected.
+        std.sys.write_text("/running", "12|0|1|C:\\Epic\\EpicGamesLauncher.exe\n")?
+        assert GameHost.store_client_status("epic").is_none()
+    }
+
+    // 3) Huge grace_s setting is clamped to MAX_AUTO_CLOSE_GRACE_S (3600s) so grace_s * SECOND never overflows.
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = store_profile()?
+        app.save_settings([
+            ("launch.auto_close_clients", "true"),
+            ("launch.auto_close_grace_s", "18446744073709551615"),
+        ])?
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let cfg = load_auto_close_config(mut db)
+        assert cfg.grace_s == MAX_AUTO_CLOSE_GRACE_S
+    }
+}
+
+@tag("db_native")
+test "p0.2: fail-closed I/O veto blocks shutdown on incomplete sample or child membership change mid-window" {
+    // Case A: Incomplete I/O sample (sampled_count < requested pids) -> veto!
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoPackages, AutoCloseDesk, MultiStoreDispatch, GameHost.WithSteam } {
+        let app = store_profile()?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("DELETE FROM game_sources WHERE game_id=1; INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES (1,'epic-library','DoomEpic','x')")?
+        }
+        app.save_settings([
+            ("launch.auto_close_clients", "true"),
+            ("launch.auto_close_grace_s", "2"),
+            ("launch.auto_close_min_session_s", "5"),
+        ])?
+        // 2 PIDs (300, 301) requested, but only 1 reported sampled -> incomplete -> fail-closed veto!
+        std.sys.write_text("/io", "1000|1000|0|1\n1000|1000|0|2\n")?
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000_000 })
+        handle_deep_link(mut app, .LaunchGame("1"))?
+        pass(mut app, 15)?
+        std.sys.write_text("/running", "12|300|1|C:\\Epic\\EpicGamesLauncher.exe\n12|301|300|C:\\Epic\\EpicWebHelper.exe\n")?
+        pass(mut app, 45)?
+        assert !std.sys.Fs.exists("/wm_close")?
+        let notes = {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            raw.query("SELECT last_error FROM jobs WHERE kind='client.auto_close'")?
+        }
+        assert notes.rows.len() == 1
+    }
+
+    // Case B: Child helper drops between sample 1 and sample 2 -> fail-closed veto!
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoPackages, AutoCloseDesk, MultiStoreDispatch, GameHost.WithSteam } {
+        let app = store_profile()?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("DELETE FROM game_sources WHERE game_id=1; INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES (1,'epic-library','DoomEpic','x')")?
+        }
+        app.save_settings([
+            ("launch.auto_close_clients", "true"),
+            ("launch.auto_close_grace_s", "2"),
+            ("launch.auto_close_min_session_s", "5"),
+        ])?
+        std.sys.write_text("/io", "1000|1000|0\n1000|1000|0\n")?
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000_000 })
+        handle_deep_link(mut app, .LaunchGame("1"))?
+        pass(mut app, 15)?
+        // Game exits; Epic + helper 301 remain running through grace + sample 1.
+        std.sys.write_text("/running", "12|300|1|C:\\Epic\\EpicGamesLauncher.exe\n12|301|300|C:\\Epic\\EpicWebHelper.exe\n")?
+        pass(mut app, 37)?
+        // First I/O sample taken (now in SamplingIo waiting 2s); child 301 exits mid-window!
+        assert waits_for_store(app)
+        std.sys.write_text("/running", "12|300|1|C:\\Epic\\EpicGamesLauncher.exe\n")?
+        pass(mut app, 5)?
+        assert !std.sys.Fs.exists("/wm_close")? && !waits_for_store(app)
+        let notes = {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            raw.query("SELECT last_error FROM jobs WHERE kind='client.auto_close'")?
+        }
+        assert notes.rows.len() == 1
+    }
 }

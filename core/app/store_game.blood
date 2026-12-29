@@ -7,6 +7,8 @@ pub struct ProcessIoCounters {
     pub read_bytes: u64 = 0,
     pub write_bytes: u64 = 0,
     pub other_bytes: u64 = 0,
+    /// Number of processes successfully sampled; must match the requested PID list length (fail-closed).
+    pub sampled_count: u64 = 0,
 }
 
 /// A program that runs now. `started_ns` counts from 1970.
@@ -162,31 +164,70 @@ pub fn AppRuntime.follow_store(mut app: AppRuntime) needs { std.sys.Fs, std.sys.
     }
 }
 
+/// Common non-game helper, crash-reporter, updater, redistributable, and anti-cheat basenames
+/// that should be ignored when choosing which verified game executable in a game folder gets `WM_CLOSE`.
+priv const HELPER_GAME_TOKENS: [str; 11] = [
+    "crashhandler",
+    "crashreporter",
+    "crashpad",
+    "updater",
+    "redist",
+    "vcredist",
+    "vc_redist",
+    "dxsetup",
+    "easyanticheat",
+    "beservice",
+    "bedaisy",
+]
+
+priv fn path_basename(plain: str) -> str {
+    let parts = plain.split("\\")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn is_helper_game_exe(plain: str) -> bool {
+    let base = path_basename(plain)
+    for token in HELPER_GAME_TOKENS {
+        if base.contains(token) { return true }
+    }
+    false
+}
+
 priv fn observe_store(mut app: AppRuntime, looked: Option<Vec<RunningProgram>>, now: u64) -> StoreChange {
     let .Some(game) = app.store_game.clone() else { return .None }
-    let first: Option<RunningProgram> = .None
+    let earliest_any: Option<RunningProgram> = .None
+    let best_game: Option<RunningProgram> = .None
     let client: Option<RunningProgram> = .None
+    let ambiguous_client = false
     for p in looked ?? [] {
-        if p.started_ns < game.since_ns { continue }
         let path = plain_path(p.path)
         if game.idle_client is .Some(idle) && matches_idle_client(idle, path) {
-            if client.is_none() || (client is .Some(prev) && p.started_ns < prev.started_ns) {
+            if p.started_ns < game.since_ns || p.pid == 0 || client.is_some() {
+                ambiguous_client = true
+                client = .None
+            } else if !ambiguous_client {
                 client = .Some(p.clone())
             }
             continue
         }
+        if p.started_ns < game.since_ns { continue }
         if is_store_client_path(path) { continue }
         if game.folders.any({ f => within(path, f) }) {
-            let best_ns = if first is .Some(f) { f.started_ns } else { std.i64.MAX }
-            if p.started_ns <= best_ns { first = .Some(p.clone()) }
+            let any_ns = if earliest_any is .Some(f) { f.started_ns } else { std.i64.MAX }
+            if p.started_ns <= any_ns { earliest_any = .Some(p.clone()) }
+            if !is_helper_game_exe(path) {
+                let best_ns = if best_game is .Some(f) { f.started_ns } else { std.i64.MAX }
+                if p.started_ns <= best_ns { best_game = .Some(p.clone()) }
+            }
         }
     }
     let playing = app.active.is_some()
     game.next_look = now + (if !playing && now - game.asked < 60 * SECOND { 2 * SECOND } else { 5 * SECOND })
-    if first is .Some(proc) {
+    if earliest_any is .Some(proc) {
+        let preferred = best_game ?? proc.clone()
         game.seen = now
         game.missed = .None
-        game.matched = .Some(proc.clone())
+        game.matched = .Some(preferred)
         if !playing {
             app.store_game = .Some(game)
             return .Started { started_ns: proc.started_ns, client }
@@ -207,11 +248,36 @@ priv fn observe_store(mut app: AppRuntime, looked: Option<Vec<RunningProgram>>, 
     .None
 }
 
+priv fn select_stop_target(game: StoreGame, matched: RunningProgram, running: [RunningProgram]) -> Option<RunningProgram> {
+    let candidates: Vec<RunningProgram> = []
+    for p in running {
+        if p.pid == 0 || p.started_ns <= 0 || p.started_ns < game.since_ns { continue }
+        let path = plain_path(p.path)
+        if is_store_client_path(path) { continue }
+        if game.folders.any({ f => within(path, f) }) {
+            candidates.push(p.clone())
+        }
+    }
+    if candidates.is_empty() { return .None }
+    let non_helpers = [p.clone() for p in candidates if !is_helper_game_exe(plain_path(p.path))]
+    let pool = if !non_helpers.is_empty() { non_helpers } else { candidates }
+    let matched_plain = plain_path(matched.path)
+    if pool.find_index({ p => p.pid == matched.pid && p.started_ns == matched.started_ns && plain_path(p.path) == matched_plain }) is .Some(idx) {
+        return .Some(pool[idx].clone())
+    }
+    let best = pool[0].clone()
+    for i in 1..pool.len() {
+        if pool[i].started_ns < best.started_ns { best = pool[i].clone() }
+    }
+    .Some(best)
+}
+
 /// Safely stops the currently active game according to the process-ownership contract:
 /// - Owned `IoChild`: graceful `WM_CLOSE` first (`force = false`), then clean termination on retry/`force = true`.
-/// - Observed store game: graceful `WM_CLOSE` ONLY to the verified `(pid, started_ns, path)` if still matching;
-///   NEVER terminates unrelated processes or store clients.
-/// Records session end cleanly via `finish_game` once process exit is confirmed.
+/// - Observed store game: graceful `WM_CLOSE` ONLY to a verified `(pid, started_ns, path)` inside the game folder
+///   (preferring non-helper game executables over crash-handlers/updaters/redists/anti-cheat helpers);
+///   NEVER terminates unrelated processes or store clients and NEVER immediately finishes the session —
+///   always returns `.Closing` so normal successor/exit polling confirms ALL processes exited before session end.
 pub fn AppRuntime.stop_active_game(mut app: AppRuntime, force: bool) -> StopOutcome
     needs { std.sys.Fs, std.sys.Clock, GameHost, Programs } fails { AppError } {
     if app.read_only { return .Failed("La biblioteca está en modo de solo lectura") }
@@ -234,26 +300,26 @@ pub fn AppRuntime.stop_active_game(mut app: AppRuntime, force: bool) -> StopOutc
 
     // Case 2: Observed store game — strict `(pid, started_ns, path)` verification, graceful `WM_CLOSE` only.
     let .Some(game) = app.store_game.clone() else { return .NotRunning }
-    let .Some(target) = game.matched else { return .NotOwned }
-    let target_plain = plain_path(target.path)
-    if target.pid == 0 || target.started_ns <= 0 || is_store_client_path(target_plain)
-        || !game.folders.any({ f => within(target_plain, f) }) {
+    let .Some(matched) = game.matched.clone() else { return .NotOwned }
+    let matched_plain = plain_path(matched.path)
+    if matched.pid == 0 || matched.started_ns <= 0 || is_store_client_path(matched_plain)
+        || !game.folders.any({ f => within(matched_plain, f) }) {
         return .NotOwned
     }
     let .Ok(running) = (try Programs.running()) else {
         return .Failed("No se pudo verificar el proceso del juego")
     }
-    let still_matching = running.any { p =>
-        p.pid == target.pid && p.started_ns == target.started_ns && plain_path(p.path) == target_plain
+    let .Some(target) = select_stop_target(game, matched, running) else {
+        // Target and all other observed processes in the folder are gone from this snapshot;
+        // do NOT immediately end the session — accelerate normal successor/exit polling so
+        // GAME_GONE confirms every game process has exited before recording session end.
+        game.matched = .None
+        game.next_look = std.sys.Clock.now()
+        app.store_game = .Some(game)
+        return .Closing
     }
-    if !still_matching {
-        if app.active.is_some() {
-            app.finish_game()?
-        } else {
-            app.store_game = .None
-        }
-        return .Stopped
-    }
+    game.matched = .Some(target.clone())
+    app.store_game = .Some(game)
     if Programs.close_window(target.pid, target.started_ns, target.path) {
         .Closing
     } else {
