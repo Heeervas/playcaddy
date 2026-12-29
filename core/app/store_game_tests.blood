@@ -44,6 +44,60 @@ priv fn played(app: AppRuntime) -> Vec<(i64, str, i64)> needs { std.sys.Fs, std.
     [(r.vals[0].as_i64() ?? 0, (r.vals[1].as_str() ?? "").clone(), r.vals[2].as_i64() ?? 0) for r in rows.rows]
 }
 
+// MemFs permits nested SQLite opens that Windows refuses. Count live handles during launch.
+priv struct LaunchFiles {
+    open: Set<i32> = [],
+    opens: u64 = 0,
+    before: Vec<u64> = [],
+}
+
+priv layer LaunchHandles(move files: Shared<Mutex<LaunchFiles>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        if path.ends_with("playcaddy.sqlite") {
+            let raw = fd.borrow().raw_fd()
+            files.with_mutex { state =>
+                let _ = state.open.insert(raw)
+                state.opens += 1
+            }
+        }
+        fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        std.sys.Fs.close(move fd)?
+        files.with_mutex { state => let _ = state.open.remove(raw) }
+    }
+    ..
+}
+
+priv layer LaunchProbe(move files: Shared<Mutex<LaunchFiles>>): GameHost needs { GameHost } {
+    fn lifecycle(event: LaunchEvent) {
+        if event is .BeforeLaunch(_, _) {
+            files.with_mutex { state => state.before.push(state.open.len()) }
+        }
+    }
+    ..
+}
+
+@tag("db_native")
+test "store_game releases the profile before BeforeLaunch" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, HandedOver } {
+        let app = action_profile()?
+        let files = Shared.new_mutex(LaunchFiles {})
+        defer Shared.release_mutex(move files)
+        provide { LaunchHandles(files.share()), LaunchProbe(files.share()) } {
+            handle_deep_link(mut app, .LaunchGame("2"))?
+            app.launch_game_action(1, "playcaddy", 6)?
+            begin_link(mut app, 1, "steam://run/621")?
+        }
+        assert files.with_mutex({ state => state.opens }) >= 6
+        let before = files.with_mutex { state => state.before.clone() }
+        assert before == [0, 0, 0]
+        assert !restore_idle(app)
+    }
+}
+
 test "a folder is compared whole, however it is written" {
     for path in ["C:\\Games\\Doom", "c:/games/DOOM/", "\\\\?\\C:\\Games\\Doom\\"] { assert plain_path(path) == "c:\\games\\doom" }
     assert plain_path("\\\\?\\UNC\\pc\\Juegos\\Ñu") == "\\\\pc\\juegos\\ñu"

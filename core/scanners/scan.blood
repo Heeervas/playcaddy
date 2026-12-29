@@ -1,18 +1,5 @@
 namespace playcaddy.scanners
 
-/// Keep a ROM path separate from its emulator: the launch track builds argv,
-/// never a shell command. The source key is stable across rescan and renames
-/// of the display title, including case-only path changes on Windows.
-@derive(Eq)
-pub struct ScannedGameProposal {
-    pub source_key: str,
-    pub name: str,
-    pub platform: str,
-    pub emulator: str,
-    pub path: str,
-    pub install_directory: str,
-}
-
 // Case-folded basename or relative-path glob. '*' spans separators and '?'
 // consumes one Unicode scalar. Backtrack to the latest star, not recursively.
 priv fn glob(pattern: str, text: str) -> bool {
@@ -55,7 +42,7 @@ priv fn excluded(config: ScannerConfig, relative: str, name: str) -> bool {
     false
 }
 
-priv fn proposal(config: ScannerConfig, dir: str, name: str, folded: str) -> Option<ScannedGameProposal> {
+priv fn proposal(config: ScannerConfig, dir: str, name: str, folded: str) -> Option<playcaddy.model.ScannerProposal> {
     let extension = std.path.extension(name) catch { NotFound => return .None }
     if !config.extensions.contains(".${extension.ascii_lower_str()}") { return .None }
     let title = name[..name.len() - extension.len() - 1].trim()
@@ -67,7 +54,7 @@ priv fn proposal(config: ScannerConfig, dir: str, name: str, folded: str) -> Opt
     }
     if title.is_empty() { return .None }
     let path = std.path.join(dir, name)
-    .Some(ScannedGameProposal {
+    .Some(playcaddy.model.ScannerProposal {
         source_key: "${config.profile}:${path.lower()}", name: title,
         platform: config.platform.clone(), emulator: config.emulator.clone(),
         path, install_directory: dir.clone(),
@@ -75,25 +62,16 @@ priv fn proposal(config: ScannerConfig, dir: str, name: str, folded: str) -> Opt
 }
 
 // One read-only listing capability keeps traversal identical for host and VM.
-priv fn walk(config: ScannerConfig, list: str -> Vec<std.sys.DirEntry> fails E) -> Vec<ScannedGameProposal> fails E {
-    let pending: Vec<(str, u64)> = [("", 0)]
-    let found: Vec<ScannedGameProposal> = []
-    while (try pending.pop()).ok() is .Some(item) {
-        let dir = std.path.join(config.root, item.0)
-        for entry in list(dir)? {
-            let name = entry.name.lower()
-            if name is "." | ".." || name.contains("/") || name.contains("\\") || name.contains(":") { continue }
-            let relative = std.path.join(item.0, entry.name)
-            if excluded(config, relative, name) { continue }
-            if entry.kind == .Dir && item.1 < config.max_depth {
-                pending.push((relative, item.1 + 1))
-            } else if entry.kind == .File {
-                if proposal(config, dir, entry.name, name) is .Some(game) {
-                    found.push(game)
-                }
-            }
-        }
+priv fn walk(config: ScannerConfig, list: str -> Vec<std.sys.DirEntry> fails E) -> Vec<playcaddy.model.ScannerProposal> fails E {
+    let cursor = ScanCursor.new(config)
+    while !cursor.pending.is_empty() {
+        let dir = cursor.next_folder()
+        cursor.visit(list(dir)?)
     }
+    finish_scan(std.mem.take(mut cursor.found))
+}
+
+priv fn finish_scan(move found: Vec<playcaddy.model.ScannerProposal>) -> Vec<playcaddy.model.ScannerProposal> {
     found.sort_by { a, b =>
         if a.source_key == b.source_key { a.path.cmp(b.path) } else { a.source_key.cmp(b.source_key) }
     }
@@ -101,9 +79,69 @@ priv fn walk(config: ScannerConfig, list: str -> Vec<std.sys.DirEntry> fails E) 
     found
 }
 
+/// A preview is published only on completion. Cancellation drops the cursor.
+pub struct ScanCursor {
+    pub config: ScannerConfig,
+    priv pending: Vec<(str, u64)>,
+    priv found: Vec<playcaddy.model.ScannerProposal> = [],
+    priv checked: u64 = 0,
+}
+
+pub fn ScanCursor.new(config: ScannerConfig) -> ScanCursor { ScanCursor { config: config.clone(), pending: [("", 0)] } }
+
+priv fn ScanCursor.next_folder(cursor: ScanCursor) -> str {
+    std.path.join(cursor.config.root, cursor.pending[cursor.pending.len() - 1].0)
+}
+
+priv fn ScanCursor.visit(mut cursor: ScanCursor, entries: Vec<std.sys.DirEntry>) {
+    let .Ok(item) = (try cursor.pending.pop()) else { return }
+    let dir = std.path.join(cursor.config.root, item.0)
+    for entry in entries {
+        let name = entry.name.lower()
+        if name is "." | ".." || name.contains("/") || name.contains("\\") || name.contains(":") { continue }
+        let relative = std.path.join(item.0, entry.name)
+        if excluded(cursor.config, relative, name) { continue }
+        if entry.kind == .Dir && item.1 < cursor.config.max_depth {
+            cursor.pending.push((relative, item.1 + 1))
+        } else if entry.kind == .File {
+            if proposal(cursor.config, dir, entry.name, name) is .Some(game) {
+                cursor.found.push(game)
+            }
+        }
+    }
+}
+
+/// First ZIP local header only. Never allocate from archive lengths, inflate,
+/// follow member paths or infer that an archive is safe to extract.
+priv fn zip_header(bytes: [u8]) -> bool {
+    if bytes.len() < 30 || bytes.len() > 4096 || bytes[0] != 80 || bytes[1] != 75 || bytes[2] != 3 || bytes[3] != 4 { return false }
+    let name = bytes[26].to_u64() + 256 * bytes[27].to_u64()
+    let extra = bytes[28].to_u64() + 256 * bytes[29].to_u64()
+    bytes[6] & 1 == 0 && name > 0 && 30 + name + extra <= bytes.len()
+}
+
+pub fn ScanCursor.advance(mut cursor: ScanCursor) -> Option<Vec<playcaddy.model.ScannerProposal>>
+    needs { ScannerProvider } fails { std.sys.IoError } {
+    if !cursor.pending.is_empty() {
+        let entries = ScannerProvider.entries(cursor.next_folder())?
+        if entries.len() + cursor.pending.len() + cursor.found.len() > 100_000 { fail std.sys.io(.Invalid, "scan limit") }
+        cursor.visit(entries)
+    }
+    let until = std.num.min(cursor.checked + 32, cursor.found.len())
+    while cursor.checked < until {
+        let path = cursor.found[cursor.checked].path.clone()
+        if path.ascii_lower_str().ends_with(".zip") && !zip_header(ScannerProvider.header(path)?) {
+            fail std.sys.io(.Invalid, "unsupported ZIP header")
+        }
+        cursor.checked += 1
+    }
+    if !cursor.pending.is_empty() || cursor.checked < cursor.found.len() { return .None }
+    .Some(finish_scan(std.mem.take(mut cursor.found)))
+}
+
 /// Depth zero includes files at root only. Do not follow symlink entries or
 /// return a partial snapshot on listing failure (it could trigger removals).
-pub fn scan(config: ScannerConfig) -> Vec<ScannedGameProposal> needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn scan(config: ScannerConfig) -> Vec<playcaddy.model.ScannerProposal> needs { std.sys.Fs } fails { std.sys.IoError } {
     walk(config) { dir =>
         if std.sys.Fs.lstat(dir)?.kind != .Dir { fail std.sys.io(.NotDir, dir) }
         std.sys.Fs.list(dir)?

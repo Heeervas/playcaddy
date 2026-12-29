@@ -124,3 +124,44 @@ test "refresh storage size scan is incremental, throttled and never overwrites a
         assert scan.current.is_none() && app.metadata(8)?.game.install_size == .Some(450)
     }
 }
+
+@tag("db_native")
+test "storage editor changes invalidate volume identity and tombstoned sessions never reach aggregates" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        disk_fixture()?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        fixture_sql(app, """
+            UPDATE games SET volume_guid='one' WHERE id=7;
+            INSERT INTO sessions(game_id,started_at,duration_s,origin,deleted_at) VALUES (7,'2026-03-01T10:00:00Z',300,'playcaddy','gone');
+            """)?
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let before = playcaddy.db.load_game_form(mut db, 7)?
+        let after = before.clone()
+        after.name = "Nova II"
+        playcaddy.db.save_game_form(mut db, before, after, [])?
+        assert playcaddy.db.installed_games(mut db)?.any({ g => g.game_id == 7 && g.volume_guid == "one" })
+        after.install_directory = "/new/a"
+        playcaddy.db.save_game_form(mut db, before, after, [])?
+        assert playcaddy.db.installed_games(mut db)?.any({ g => g.game_id == 7 && g.volume_guid.is_empty() })
+        assert playcaddy.db.list_game_candidates(mut db, playcaddy.db.CandidateQuery.all())?.any({ g => g.summary.id == 7 && g.summary.effective_playtime_s == 0 })
+        assert playcaddy.db.count_game_sessions(mut db, 7, true)? == 0 && playcaddy.db.load_play_sessions(mut db)?.is_empty()
+        assert playcaddy.db.list_recent_sessions(mut db, 20)?.is_empty()
+        assert playcaddy.db.query_sessions(mut db, "{}")?.contains("\"sessions\":[]")
+        assert playcaddy.db.query_sessions(mut db, "{\"year\":2026}")?.contains("\"sessions\":[]")
+    }
+}
+
+test "storage scanner drops cancelled previews and rejects truncated zip headers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/roms/one")?
+        std.sys.write_text("/roms/one/title.zip", "PK")?
+        let scan = ScannerService.new()
+        let config = "[[scanner]]\nprofile = 'retroarch'\nroot = '/roms'\n"
+        assert scan.request(.Start(config.clone())) is .Started
+        assert scan.tick().is_none() && scan.busy()
+        assert scan.request(.Cancel) is .Cancelled && scan.tick().is_none()
+        assert scan.request(.Start(config)) is .Started
+        assert scan.tick().is_none() && scan.tick() is .Some(.Failed) && !scan.busy()
+    }
+}

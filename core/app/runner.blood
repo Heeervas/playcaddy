@@ -73,6 +73,7 @@ pub struct PluginRunner {
     pub preview: Option<PickerPreview> = .None,
     pub refresh: Option<RefreshCommand> = .None,
     pub refresh_reply: Option<Result<RefreshReply, AppError>> = .None,
+    pub restore_preview: Option<playcaddy.model.RestorePreview> = .None,
     /// One request per mailbox, posted by the profile owner (never a plugin).
     /// Apply is consumed only at shutdown, after releasing every claim.
     pub backup: Option<BackupCommand> = .None,
@@ -161,6 +162,7 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
             end_child(next)
         }
     }
+    app.restoring = runner.runs.any { run => run.purpose is .Job(job) && restore_job(run.manifest.id, job) }
     tick_picker(mut app, mut runner, now)
     if problem is .Some(e) { fail e }
     // An explicit choice must reach the editor even while a mixed batch is still running.
@@ -218,6 +220,8 @@ priv fn end_child(run: PluginRun) needs { PluginChildren, PluginWeb } {
 
 /// Ends every child now and gives its job back to the queue.
 pub fn AppRuntime.stop_plugins(mut app: AppRuntime, mut runner: PluginRunner) needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginWeb } {
+    app.restore = RestoreGate {}
+    app.restoring = false
     cancel_picker(mut runner)
     runner.sizes = SizeScan {}
     if !runner.runs.is_empty() { release_plugins(mut app, mut runner) }
@@ -277,7 +281,7 @@ priv fn claim_job(mut app: AppRuntime, mut runner: PluginRunner, working: bool, 
     if refresh is .Some(step) && step.game_id > 0 && step.fields.is_empty() && step.roles.is_empty() {
         return finish_claim(mut app, now, .Some((claim.plugin_id, claim.job, .Success)))?
     }
-    match move start_job(app, claim, refresh, now) {
+    match move start_job(mut app, claim, refresh, now) {
         .Started(run) => {
             run.started = now
             run.refresh = move refresh
@@ -298,8 +302,35 @@ priv fn claim_job(mut app: AppRuntime, mut runner: PluginRunner, working: bool, 
 
 priv enum StartResult { Started(PluginRun), Impossible(str) }
 
-priv fn start_job(app: AppRuntime, claim: playcaddy.jobs.Claim, refresh: Option<RefreshStep>, now: u64) -> StartResult needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } {
+priv fn restore_job(plugin: str, job: playcaddy.model.JobRecord) -> bool {
+    plugin == "ludusavi" && job.kind == "action.invoke" && (std.json.Cursor.new(job.payload_json).str_or("action_id", "") ?? "") == "ludusavi.restore.confirm"
+}
+
+priv fn start_job(mut app: AppRuntime, claim: playcaddy.jobs.Claim, refresh: Option<RefreshStep>, now: u64) -> StartResult needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } {
     let manifest = match installed(app, claim.plugin_id) { .Ready(m) => m.clone(), .Not(reason) => return .Impossible(reason) }
+    if manifest.id == "ludusavi" {
+        let body = std.json.Cursor.new(claim.job.payload_json)
+        let action = body.str_or("action_id", "") ?? ""
+        if action.starts_with("ludusavi.restore") {
+            let granted = if restore_job(manifest.id, claim.job) {
+                app.restore.confirmed_job == claim.job.id && now < app.restore.expires
+            } else { action == "ludusavi.restore.preview" && claim.job.id == app.restore.preview_job }
+            if !granted || !restore_idle(app) || manifest.runtime != .TrustedWorker || app.restore.payload != claim.job.payload_json
+                || !manifest.activation_actions.contains(action) || claim.job.attempts != 1 {
+                return .Impossible("Vuelve a revisar la copia antes de restaurar.")
+            }
+            if restore_job(manifest.id, claim.job) { app.restore = RestoreGate {} }
+        }
+        if claim.job.kind == "game.session_ended" || (body.str_or("event", "") ?? "") == "game.session_ended" {
+            let session_id = body.str_or("session_id", "") ?? ""
+            if manifest.runtime != .TrustedWorker || !manifest.activation_events.contains("game.session_ended") || claim.job.attempts != 1
+                || !(claim.job.kind is "action.invoke" | "game.session_ended")
+                || (claim.job.kind == "action.invoke" && (action != "ludusavi.backup" || !manifest.activation_actions.contains(action)))
+                || !claim_session(app, "ludusavi", session_id) {
+                return .Impossible("No se repetirá la copia de la sesión.")
+            }
+        }
+    }
     // Send only the post-filter selection. The original claim must remain
     // intact for continuation, retries and final ownership checks.
     let scoped = claim.job.clone()
@@ -308,7 +339,9 @@ priv fn start_job(app: AppRuntime, claim: playcaddy.jobs.Claim, refresh: Option<
         diag(app.root, "job", "work_for ${job_context(claim.plugin_id, claim.job)} error=$e", true)
         return .Impossible("El juego ya no está en la biblioteca")
     } }
-    start_child(app, manifest, .Job(claim.job.clone()), [work], now + JOB_TIME)
+    let result = start_child(app, manifest, .Job(claim.job.clone()), [work], now + JOB_TIME)
+    if result is .Started(_) && restore_job(manifest.id, claim.job) { app.restoring = true }
+    result
 }
 
 priv fn start_view(app: AppRuntime, mut runner: PluginRunner, ask: ViewAsk, now: u64) -> StartResult needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } {
@@ -664,6 +697,10 @@ priv fn take_answer(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginR
             if skipped { line = if line.is_empty() { "Omitido" } else { "Omitido: $line" } }
             if outcome is .Success && job.kind == "action.invoke" && !line.is_empty() { app.said = .Some(said_by(run.manifest.name, line)) }
             close_job(mut app, run, job, outcome, if skipped { line } else { "" })?
+            if run.manifest.id == "ludusavi" && job.id == app.restore.preview_job && outcome is .Success && !skipped {
+                accept_restore_preview(mut app, job, reply)
+                runner.restore_preview = app.restore.preview.clone()
+            }
             if outcome is .Success && job.kind == playcaddy.jobs.LIBRARY_SYNC { runner.sizes.requested = true }
         },
         .Search(step) => accept_search(app, mut runner, step, run.manifest, result),

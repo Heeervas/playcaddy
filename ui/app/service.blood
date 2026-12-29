@@ -326,6 +326,7 @@ priv const PLUGIN_TURN: u64 = 2_000_000
 
 priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, art_work: std.sync.Channel<ArtJob>, clients: std.sys.EnvMap)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.StorePlaces } {
+    let scanner = playcaddy.app.ScannerService.new()
     let runner = playcaddy.app.PluginRunner.new()
     let updater = new_updater(playcaddy.app.LinkHost.own_exe())
     let mode = app.theme.meta.mode
@@ -347,6 +348,10 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
             let _ = updates.send(.Problem(e))
         } }
         let now = std.sys.Clock.now()
+        if move std.mem.take(mut runner.backup_reply) is .Some(reply) { let _ = updates.send(.Drawer(.Backup(move reply))) }
+        if move std.mem.take(mut runner.storage_reply) is .Some(reply) { let _ = updates.send(.Drawer(.Storage(move reply))) }
+        if move std.mem.take(mut runner.restore_preview) is .Some(preview) { let _ = updates.send(.Drawer(.LudusaviPreview(move preview))) }
+        if scanner.tick() is .Some(reply) { let _ = updates.send(.Drawer(.Scanners(move reply))) }
         for event in move std.mem.take(mut runner.picker_events) { let _ = updates.send(.Picker(move event)) }
         // Bypass the window entirely: the compressed response goes straight
         // from the broker to an existing art worker. Never block on a full queue.
@@ -373,10 +378,26 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
             } }
             next_poll = std.sys.Clock.now() + 100_000_000
         } else {
-            match move work.recv_timeout(if runner.busy() { std.num.min(next_poll - now, PLUGIN_TURN) } else { next_poll - now }) {
+            match move work.recv_timeout(if runner.busy() || scanner.busy() { std.num.min(next_poll - now, PLUGIN_TURN) } else { next_poll - now }) {
                 .Err(.Closed) | .Ok(.Finish) => break,
                 .Err(.Timeout) if !runner.busy() => continue,
                 .Err(.Timeout) => (),
+                .Ok(.Drawer(.Scanners(command))) => {
+                    let reply = if app.read_only { playcaddy.app.ScannerReply.Failed } else { scanner.request(command) }
+                    let _ = updates.send(.Drawer(.Scanners(move reply)))
+                },
+                .Ok(.Drawer(.Backup(cmd))) => {
+                    // Applying a profile is never a live drawer operation.
+                    if app.read_only || cmd is .Apply(_) { let _ = updates.send(.Drawer(.Backup(.Err(.InvalidAction)))) }
+                    else if runner.backup.is_some() { let _ = updates.send(.Drawer(.Backup(.Err(.Busy)))) }
+                    else { runner.backup = .Some(cmd.clone()) }
+                },
+                .Ok(.Drawer(.Storage(cmd))) => {
+                    if app.read_only { let _ = updates.send(.Drawer(.Storage(.Err(.InvalidAction)))) }
+                    else if runner.storage.is_some() { let _ = updates.send(.Drawer(.Storage(.Err(.Busy)))) }
+                    else if (try playcaddy.app.StorageRequest.sample(cmd)) is .Ok(request) { runner.storage = .Some(move request) }
+                    else { let _ = updates.send(.Drawer(.Storage(.Err(.Database)))) }
+                },
                 .Ok(.Picker(command)) => runner.picker_command(mut app, command),
                 .Ok(.Look(wanted)) => runner.look(wanted, std.sys.Clock.now()),
                 .Ok(.Library(ask)) => { library_result = .Some(library_work(mut app, ask)) },

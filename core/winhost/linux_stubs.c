@@ -116,3 +116,11 @@ int32_t pc_host_webview_run(const uint8_t *start, const uint8_t *callback, const
 int32_t pc_host_pkce(uint8_t *output, size_t capacity) {
     (void)output; (void)capacity; return PC_ERR_UNSUPPORTED;
 }
+
+int32_t pc_host_cancel_contained(int64_t id) { (void)id; return 0; }
+int32_t pc_host_run_contained(const uint8_t *exe, const uint8_t *args, size_t length,
+                              const uint8_t *cwd, uint32_t timeout_ms, int64_t id, uint32_t *code)
+{
+    (void)exe; (void)args; (void)length; (void)cwd; (void)timeout_ms; (void)id; (void)code;
+    return -1;
+}

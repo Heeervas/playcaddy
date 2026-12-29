@@ -209,6 +209,98 @@ class Sync(unittest.TestCase):
                                            'last_activity': '2026-01-03T10:00:00+00:00'}])
         self.assertTrue(app.kv['last']['account'])
 
+    def test_stats_and_achievements_use_title_ids_not_batch_positions(self):
+        titles = [dict(WEB['titles'][0], titleId=i, pfn=f'Studio.Game{i}_123456789abcd',
+                       serviceConfigId='demo', gamePass={'isGamePass': i == 1}) for i in range(1, 106)]
+        for status in (200, 401, 503):
+            app = App(web={'status_code': 200, 'body': json.dumps({'titles': titles})})
+            batches, lookups, saved = [], [], []
+
+            def broker(method, params):
+                if method == 'games.propose':
+                    app(method, params)
+                    ids = [1000 + int(g['store_game_id'].split('_')[0].removeprefix('Studio.Game'))
+                           for g in params['games']]
+                    return {'ok': True, 'game_ids': ids}
+                if method == 'achievements.upsert':
+                    saved.append(params)
+                if method == 'http.request':
+                    self.assertEqual(params['auth_handle'], 'word')
+                    url = params['url']
+                    if url == 'https://userstats.xboxlive.com/batch':
+                        self.assertEqual(params['method'], 'POST')
+                        self.assertLessEqual(len(params['body']), 8192)
+                        body = json.loads(params['body'])
+                        self.assertEqual(body['xuids'], ['me'])
+                        batches.append(body['stats'])
+                        stats = [{'titleid': '2', 'value': '0'}, {'titleid': '1', 'value': '17'}]
+                        return {'status_code': status, 'body': json.dumps({'statlistscollection': [{'stats': stats}]})}
+                    if url.startswith('https://achievements.xboxlive.com/'):
+                        lookups.append(url)
+                        row = {'id': '5', 'name': 'Win', 'progressState': 'Achieved',
+                               'progression': {'timeUnlocked': '2025-01-02T03:04:05Z'}}
+                        return {'status_code': status, 'body': json.dumps({'achievements': [row]})}
+                    self.assertTrue(url.endswith('/decoration/detail,achievement,gamepass,scid'))
+                return app(method, params)
+
+            self.assertTrue(XboxLibrary(lambda: ([], 0)).handle('library.sync', work(), broker)['ok'])
+            first, second = app.proposed()[:2]
+            self.assertEqual(first['more_features'], ['Game Pass'])
+            self.assertNotIn('more_features', second)
+            self.assertNotIn('playtime_baseline_s', second)
+            self.assertNotIn('owned', first)
+            if status == 200:
+                self.assertEqual(sum(map(len, batches)), 105)
+                self.assertGreater(len(batches), 1)
+                self.assertEqual(batches[0][0], {'titleid': '1', 'name': 'MinutesPlayed', 'scid': 'demo'})
+                self.assertEqual(first['playtime_baseline_s'], 1020)
+                self.assertEqual(len(lookups), 15)
+                self.assertEqual(lookups[0], 'https://achievements.xboxlive.com/users/me/achievements?titleId=1&maxItems=1000')
+                self.assertEqual(saved[0]['game_id'], 1001)
+                self.assertTrue(saved[0]['achievements'][0]['unlocked'])
+                self.assertEqual(saved[0]['achievements'][0]['unlocked_at'], '2025-01-02T03:04:05Z')
+            else:
+                self.assertNotIn('playtime_baseline_s', first)
+                self.assertEqual(saved, [])
+
+    def test_optional_refusals_and_short_proposal_receipts_never_shift_progress(self):
+        titles = [WEB['titles'][0], dict(WEB['titles'][0], titleId=256, pfn='Studio.Other_123456789abcd')]
+        for excluded in (True, False):
+            app = App(web={'status_code': 200, 'body': json.dumps({'titles': titles})}, refused=['achievements.upsert'])
+            looked_up = []
+
+            def broker(method, params):
+                if method == 'http.request':
+                    if 'userstats.' in params['url']:
+                        raise Rejected()
+                    if 'achievements.' in params['url']:
+                        looked_up.append(params['url'])
+                        return {'status_code': 200, 'body': '{"achievements":[{"id":"1","progressState":"Achieved"}]}'}
+                reply = app(method, params)
+                if method == 'games.propose':
+                    return {'ok': True, 'game_id': 9} if excluded else {'ok': True, 'game_ids': [8, 9]}
+                return reply
+
+            self.assertTrue(XboxLibrary(lambda: ([], 0)).handle('action.invoke', PRESS, broker)['ok'])
+            self.assertEqual(len(app.proposed()), 2)
+            self.assertEqual(len(looked_up), 0 if excluded else 2)
+            self.assertTrue(all('playtime_baseline_s' not in game for game in app.proposed()))
+
+    def test_oversized_decorations_fall_back_to_plain_history(self):
+        app = App(web={'status_code': 200, 'body': json.dumps(WEB)})
+
+        def broker(method, params):
+            if method == 'http.request' and not params['url'].endswith('/decoration/detail'):
+                raise Rejected()
+            return app(method, params)
+
+        plugin = XboxLibrary(lambda: ([], 0))
+        self.assertTrue(plugin.handle('library.sync', work(), broker)['ok'])
+        self.assertEqual(app.proposed()[0]['store_game_id'], FAMILY)
+        local = App(web=app.web)
+        self.assertTrue(plugin.handle('library.sync', work(sync_web_api=False), local)['ok'])
+        self.assertNotIn('auth.request', [method for method, _ in local.calls])
+
     def test_failures_are_said_and_keep_what_was_found(self):
         local = [local_game('Sky', FAMILY, 'Game')]
         for scanned, app, code in [

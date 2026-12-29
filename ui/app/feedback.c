@@ -199,7 +199,7 @@ uint64_t pc_gui_pad(void)
     for (DWORD i = 0; i < XUSER_MAX_COUNT; ++i) {
         XINPUT_STATE state;
         if (XInputGetState(slot, &state) == ERROR_SUCCESS) {
-            return state.Gamepad.wButtons | ((uint64_t)(uint16_t)state.Gamepad.sThumbLX << 16)
+            return (1ULL << 48) | state.Gamepad.wButtons | ((uint64_t)(uint16_t)state.Gamepad.sThumbLX << 16)
                  | ((uint64_t)(uint16_t)state.Gamepad.sThumbLY << 32);
         }
         slot = (slot + 1) % XUSER_MAX_COUNT;
@@ -550,4 +550,61 @@ void pc_gui_restore(uint64_t host, int32_t passive)
     if (passive) { ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
     else if (IsIconic(hwnd)) { ShowWindow(hwnd, SW_RESTORE); }
     if (!passive) { SetForegroundWindow(hwnd); }
+}
+
+#include <powrprof.h>
+
+/* 1 sleep, 2 hibernate, 3 restart, 4 shutdown, 5 minimize. Probe and
+ * execution both check availability. Never force-close applications. */
+int32_t pc_gui_power(uint32_t action, uint32_t confirmed)
+{
+    if (!gui_window || !IsWindow(gui_window) || action < 1 || action > 5 || confirmed > 1) { return 0; }
+    if (confirmed && GetForegroundWindow() != gui_window) { return 0; }
+    if (action == 5) {
+        if (confirmed) { ShowWindow(gui_window, SW_MINIMIZE); }
+        return 1;
+    }
+    if ((action == 1 && !IsPwrSuspendAllowed()) || (action == 2 && !IsPwrHibernateAllowed())) { return 0; }
+    /* Keep SE_SHUTDOWN_NAME off the process token shared by worker threads. */
+    HANDLE token = NULL;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
+        CloseHandle(token);
+        return 0;
+    }
+    if (GetLastError() != ERROR_NO_TOKEN || !ImpersonateSelf(SecurityImpersonation)) { return 0; }
+    BOOL ok = FALSE;
+    TOKEN_PRIVILEGES privilege = {0};
+    privilege.PrivilegeCount = 1;
+    privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, TRUE, &token) &&
+        LookupPrivilegeValueW(NULL, L"SeShutdownPrivilege", &privilege.Privileges[0].Luid) &&
+        AdjustTokenPrivileges(token, FALSE, &privilege, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS) {
+        if (!confirmed) { ok = TRUE; }
+        else if (action <= 2) { ok = SetSuspendState(action == 2, FALSE, FALSE); }
+        else { ok = ExitWindowsEx(action == 3 ? EWX_REBOOT : EWX_POWEROFF, SHTDN_REASON_FLAG_PLANNED); }
+    }
+    if (token) { CloseHandle(token); }
+    if (!RevertToSelf()) { RaiseFailFastException(NULL, NULL, 0); }
+    return ok != FALSE;
+}
+
+/* XInput does not expose a USB vendor. Use a single unambiguous Raw Input
+ * gamepad, otherwise keep the XInput layout. Called only on connection. */
+uint32_t pc_gui_pad_vendor(void)
+{
+    RAWINPUTDEVICELIST devices[64];
+    UINT count = ARRAYSIZE(devices);
+    UINT n = GetRawInputDeviceList(devices, &count, sizeof(devices[0]));
+    if (n == (UINT)-1) { return 0; }
+    DWORD vendor = 0;
+    for (UINT i = 0; i < n; ++i) {
+        if (devices[i].dwType != RIM_TYPEHID) { continue; }
+        RID_DEVICE_INFO info = {0};
+        UINT size = info.cbSize = sizeof(info);
+        if (GetRawInputDeviceInfoW(devices[i].hDevice, RIDI_DEVICEINFO, &info, &size) == (UINT)-1) { continue; }
+        if (info.hid.usUsagePage != 1 || info.hid.usUsage != 5) { continue; }
+        if (vendor && vendor != info.hid.dwVendorId) { return 0; }
+        vendor = info.hid.dwVendorId;
+    }
+    return vendor;
 }
