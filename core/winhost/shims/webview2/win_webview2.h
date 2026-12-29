@@ -45,7 +45,7 @@ typedef struct pc_webview_auth_options {
     pc_webview_capture capture;
 } pc_webview_auth_options;
 
-/* The last two fields are also valid after a failure. */
+/* Teardown and diagnostic fields are also valid after a failure. */
 typedef struct pc_webview_auth_result {
     char *callback_url; /* Callback URL, or what was captured. NULL unless PC_OK. */
     /*
@@ -55,6 +55,8 @@ typedef struct pc_webview_auth_result {
     uint32_t residual_processes;
     /* False only when a temporary profile is left on disk. The next run deletes it. */
     bool profile_deleted;
+    /* ASCII phase/reason and optional DNS host only. Never a URL, script or cookie. */
+    char detail[256];
 } pc_webview_auth_result;
 
 /* True when both WebView2Loader.dll and a WebView2 Runtime are present. Starts no process. */

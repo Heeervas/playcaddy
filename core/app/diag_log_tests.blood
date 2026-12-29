@@ -1,0 +1,113 @@
+namespace playcaddy.app
+
+test "diag safe_url never copies credentials, fragments or unparsed text" {
+    assert safe_url("https://user:pass@login.live.com/cb?lc=1033&code=secret#access_token=secret&state=s") ==
+        "https://login.live.com/cb?lc=<redacted>&code=<redacted>#access_token=<redacted>&state=<redacted>"
+    assert safe_url("playcaddy://auth/ea#secret") == "playcaddy://auth/ea#<redacted>"
+    assert !safe_url("https://api.example.org/key/secret?q=secret&secret#code=secret").contains("secret")
+    assert !safe_url("Cookie: SESSION=secret").contains("secret")
+    assert !safe_url("https://api.example.org/client_secret/opaque?cookie=opaque#npsso=opaque").contains("opaque")
+}
+
+@tag("db_native")
+test "diag rotates at two MiB, replaces backup and ignores blocked folder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("playcaddy-diag")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let path = std.path.join(std.path.join(root, "logs"), "playcaddy.log")
+        diag(root, "test", "á\nline")
+        diag(root, "test", "second", true)
+        let lines = std.sys.Fs.read_text(path)?
+        assert lines.contains("Z [INFO] [test] á line\n") && lines.ends_with("Z [ERROR] [test] second\n")
+        std.sys.Fs.write(path, Vec.filled<u8>(LOG_LIMIT, 65))?
+        std.sys.write_text("$path.1", "old")?
+        diag(root, "test", "third")
+        assert std.sys.Fs.stat("$path.1")?.len == LOG_LIMIT
+        assert std.sys.Fs.read_text(path)?.ends_with("[test] third\n")
+        diag(path, "test", "unwritable")
+        assert std.sys.Fs.read_text(path)?.ends_with("[test] third\n")
+    }
+}
+
+@tag("db_native")
+test "diag store sign-in persists the phase and status but not credentials" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, TestKeys, DesktopWindow(.Success), LoginWeb } {
+        let app = auth_app()?
+        std.sys.Fs.make_dir_all(app.root)?
+        assert app.run_store_signin("xbox") == .Connected
+        assert app.run_store_signin("playstation") == .Connected
+        provide { LoginWindow(.WrongState) } { assert app.run_store_signin("epic") == .Failed }
+        provide { BuiltIn("xbox", "https://login.live.com/oauth20_desktop.srf?lc=secret#access_token=secret") } {
+            assert app.run_store_signin("xbox") == .Failed
+        }
+        provide { PsnAnswers(401, "secret") } { assert app.run_store_signin("battlenet") == .Failed }
+        let text = std.sys.Fs.read_text(std.path.join(app.root, "logs/playcaddy.log"))?
+        assert text.starts_with("1970-01-01T00:00:00Z [INFO] [auth] provider=xbox start mode=desktop")
+        for step in ["XBOX_USER status=200", "XBOX_XSTS status=200", "PSN_AUTHORIZE status=302", "PSN_TOKEN status=200",
+            "mode=registered", "StateMismatch", "bad_lc_query", "BATTLENET_VERIFY status=401", "save_success", "callback_received"] { assert text.contains(step) }
+        for secret in [LOGIN_STATE, NPSSO, "xsts-ticket", "user-ticket", "access%2Bticket", "v3.code", "fixture-session-value", "secret"] {
+            assert !text.contains(secret)
+        }
+    }
+}
+
+test "diag rejects unstructured worker and provider secrets" {
+    assert sql_reason("secret: database is locked").contains("Busy")
+    assert !sql_reason("secret: database is locked").contains("secret")
+    assert sql_reason("SELECT secret") == "Sql"
+    assert job_error("No se pudo hacer: esta tarea está cancelada") == "esta tarea está cancelada"
+    assert !job_error("No se pudo hacer: Cookie: SESSION=secret").contains("secret")
+    assert exchange_error(std.bytes.of_str(r#"{"error":"invalid_grant","access_token":"secret"}"#)) == " error=invalid_grant"
+    assert exchange_error(std.bytes.of_str(r#"{"error":"secret"}"#)) == " error=provider_error"
+}
+
+@tag("db_native")
+test "diag job sees broker rejections and media failures without request secrets" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = web_profile()?
+        let _ = keyed_job(mut app, [ask_page("https://blocked.example/path?key=secret"), ask_page("https://one.example/p?key=secret"),
+            bring("cover", "secret"), WORKED], WebScript { replies: [page(429, [], "secret"), page(200, [], "secret")] })?
+        let text = std.sys.Fs.read_text(std.path.join(app.root, "logs/playcaddy.log"))?
+        for expected in ["start plugin_id=lootlog", "kind=lootlog.look", "HostNotAllowed", "blocked.example", "status=429", "BadMedia", "role=cover game_id=7", "finish", "duration_ms="] {
+            assert text.contains(expected)
+        }
+        assert !text.contains("secret") && !text.contains("s3cret")
+    }
+}
+
+priv layer LogFolderProbe(move expected: str): GameHost {
+    fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError } {
+        let .UriScheme { scheme, uri } = plan.target else { fail AppError.Launch }
+        if scheme != "folder" || uri != expected || !plan.suppress_focus_steal { fail AppError.Launch }
+    }
+    fn exited() -> bool { false }
+}
+
+priv layer LogArgs(move root: str): std.sys.Env needs { std.sys.Env } {
+    fn arg(index: u64) -> Option<str> {
+        match index { 0 => .Some("--data-dir"), 1 => .Some(root.clone()), _ => .None }
+    }
+    ..
+}
+
+priv layer DiagnosticWindow: Frontend needs { std.sys.Fs, GameHost } {
+    fn run(mut app: AppRuntime, _request: Startup) -> u8 {
+        if (try app.open_log_folder()).is_ok() { 0 } else { 1 }
+    }
+}
+
+@tag("db_native")
+test "diag primary dispatch records startup and clean shutdown around passive folder action" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("playcaddy-start")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.join("logs")?
+        provide { LogFolderProbe(folder.clone()), NoPrograms, NoSeal, DiagnosticWindow, LogArgs(dir.path().clone()) } {
+            assert run_with_keys() == 0
+        }
+        let log = std.sys.Fs.read_text(std.path.join(folder, "playcaddy.log"))?
+        assert log.contains("startup version=$APP_VERSION os=") && log.contains("data_dir=${dir.path()}")
+        assert log.ends_with("[app] clean shutdown\n")
+    }
+}

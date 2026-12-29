@@ -1,0 +1,150 @@
+/// Single writer: the primary holds the profile lock. It hands ownership to the
+/// library service between Begin and Finished. Never call from a frame or fetch thread.
+namespace playcaddy.app
+
+priv const LOG_LIMIT: u64 = 2_097_152
+
+pub fn diag(root: str, component: str, message: str, failed: bool = false) needs { std.sys.Fs, std.sys.Clock } {
+    if root.is_empty() || root.contains("\0") { return }
+    let seconds = std.sys.Clock.wall().ns / 1_000_000_000
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+    let level = if failed { "ERROR" } else { "INFO" }
+    let text = "$stamp [$level] [$component] $message"
+    let line = text[..text.floor_char_boundary(std.num.min(text.len(), 4095))].clone().replace("\r", " ").replace("\n", " ").replace("\0", " ")
+    append_diag(root, "$line\n") catch { std.sys.IoError { .. } => return }
+}
+
+priv fn append_diag(root: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(root, "logs")
+    std.sys.Fs.make_dir_all(folder)?
+    if !real_folder(folder) { return }
+    let path = std.path.join(folder, "playcaddy.log")
+    if std.sys.Fs.exists(path)? {
+        let info = std.sys.Fs.lstat(path)?
+        if info.kind != .File || info.nlink > 1 { return }
+        // Rename replaces the previous backup. Never keep appending if rotation fails.
+        if info.len > LOG_LIMIT - line.len() { std.sys.Fs.rename(path, "$path.1")? }
+    }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || info.nlink > 1 || info.len > LOG_LIMIT - line.len() { return }
+    let bytes: [u8] = line
+    let at: u64 = 0
+    while at < bytes.len() {
+        let count = std.sys.Fs.write_at(fd, info.len + at, bytes[at..])?
+        if count == 0 || count > bytes.len() - at { return }
+        at += count
+    }
+}
+
+/// No userinfo, opaque fragments, bare values, encoded keys or parameter values.
+/// Only use on the original URL, never WebRequest.address() or a captured page.
+pub fn safe_url(url: str) -> str {
+    if url.len() > 16384 { return "<oversize>" }
+    if url.contains("\r") || url.contains("\n") || url.contains("\\") { return "<invalid>" }
+    let .Ok(u) = (try std.url.parse(url)) else { return "<invalid>" }
+    if !(u.scheme is "https" | "http" | "playcaddy") || u.host.is_empty() { return "<invalid>" }
+    let out = "${u.scheme}://${u.host}"
+    if u.port is .Some(port) { out.push(":$port") }
+    let sensitive = false
+    for part in u.path.split("/") {
+        if part.is_empty() { continue }
+        let lower = part.ascii_lower_str()
+        let hidden = sensitive || part.len() > 32 || part.contains("=") || part.contains(";") || part.contains("%") || part.starts_with("eyJ")
+        out.push(if hidden { "/<redacted>" } else { "/$part" })
+        sensitive = lower is "token" | "key" | "api_key" | "api-key" | "apikey" | "access_token" | "refresh_token" |
+            "id_token" | "ticket" | "rpsticket" | "npsso" | "code" | "session" | "secret" | "client_secret" |
+            "authorization" | "bearer" | "cookie" | "password" | "signature"
+    }
+    if u.path.ends_with("/") { out.push("/") }
+    if u.query is .Some(query) { out.push(masked_params(query, "?")) }
+    if u.fragment is .Some(fragment) { out.push(masked_params(fragment, "#")) }
+    out
+}
+
+priv fn masked_params(raw: str, prefix: str) -> str {
+    let out = prefix.clone()
+    for field in raw.split("&") {
+        if out.len() > 512 { break }
+        if out.len() > 1 { out.push("&") }
+        let at = field.find("=") ?? 0
+        let key: view str = field[..at]
+        if diag_name(key) { out.push("$key=") }
+        out.push("<redacted>")
+    }
+    out
+}
+
+priv fn diag_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '_' | '-' | '.') { return false }
+    }
+    true
+}
+
+/// Only the engine's fixed reason, never SQL, arguments or caller-supplied context.
+priv fn sql_reason(message: str) -> str {
+    for code in [bsqlite.Error.Io, .Truncated, .Corrupt, .InvalidHeader, .Unsupported, .Usage, .Ambiguous, .IntegerOverflow,
+        .ResourceLimit, .Full, .BrokenPipe, .Busy, .Mismatch] {
+        if message.ends_with(": ${bsqlite.error_text(code)}") { return "Sql.$code" }
+    }
+    "Sql"
+}
+
+priv fn db_problem(root: str, operation: str, error: playcaddy.db.DbError) -> AppError needs { std.sys.Fs, std.sys.Clock } {
+    let kind = match error {
+        .Sql { message } => sql_reason(message), .Constraint { .. } => "Constraint", .NotFound { .. } => "NotFound",
+        .InvalidArgument { .. } => "InvalidArgument", .TransactionFailed { .. } => "TransactionFailed",
+        .UnsupportedSchemaVersion { found, supported } => "UnsupportedSchemaVersion found=$found supported=$supported",
+    }
+    diag(root, "db", "operation=$operation error=$kind", true)
+    .Database
+}
+
+priv fn job_context(plugin: str, job: playcaddy.model.JobRecord) -> str {
+    let game = std.json.Cursor.new(job.payload_json).i64_or("game_id", 0) ?? 0
+    let kind = if diag_name(job.kind) { job.kind.clone() } else { "<custom>" }
+    let id = if valid_id(plugin, true) { plugin.clone() } else { "<invalid>" }
+    "plugin_id=$id kind=$kind game_id=$game job_id=${job.id} attempt=${job.attempts}"
+}
+
+priv fn duration_ms(started: u64) -> u64 needs { std.sys.Clock } {
+    (std.num.max(std.sys.Clock.now(), started) - started) / 1_000_000
+}
+
+priv fn job_done(root: str, plugin: str, job: playcaddy.model.JobRecord, started: u64, outcome: playcaddy.jobs.Outcome)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let event = match outcome {
+        .Success => "finish",
+        .Later(seconds, _) => "deferred retry_after_s=$seconds",
+        .Retry(reason) => "retry error=${job_error(reason)}",
+        .Failure(reason) => "fail error=${job_error(reason)}",
+    }
+    diag(root, "job", "$event ${job_context(plugin, job)} duration_ms=${duration_ms(started)}", outcome is .Failure(_) | .Retry(_))
+}
+
+/// Only reproduce known text. A worker can put arbitrary credentials in its
+/// error, even without a recognisable prefix. Never persist raw JSON or stderr.
+priv fn job_error(reason: str) -> str {
+    if reason.len() > 512 { return "<redacted> bytes=${reason.len()}" }
+    let prefix = "No se pudo hacer: "
+    let text = if reason.starts_with(prefix) { reason[prefix.len()..].clone() } else { reason.clone() }
+    if playcaddy.plugins.kit_message(text) { return text }
+    match text {
+        "No se pudo comprobar la actualización" | "El juego ya no está en la biblioteca" | "El plugin ya no está" |
+        "Necesita un programa que no está instalado" | "No se pudo hacer" | "Tardó demasiado" | "Cancelled" |
+        "no se entiende el encargo" | "no conoce esa acción" | "no conoce ese trabajo" | "este juego no tiene número de Steam" => text,
+        _ => {
+            for suffix in ["está apagado", "se cerró a medias", "falló mientras trabajaba", "no pudo empezar", "mandó algo que no se entiende",
+                "mandó un mensaje demasiado grande", "no paraba de pedir cosas", "pedía cosas sin leer las respuestas", "ha fallado por dentro"] {
+                if text.ends_with(suffix) { return suffix.clone() }
+            }
+            if text.starts_with("Windows no dejó arrancar ") { return "Windows no dejó arrancar" }
+            if text.starts_with("No se pudieron leer los ajustes de ") { return "No se pudieron leer los ajustes" }
+            "<redacted> bytes=${reason.len()}"
+        },
+    }
+}

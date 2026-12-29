@@ -1,5 +1,7 @@
 namespace playcaddy.app
 
+priv const APP_VERSION: str = "0.1.0"
+
 /// PlayCaddy local game launcher
 @derive(cli.Command)
 priv struct Flags {
@@ -56,7 +58,7 @@ pub fn parse_cli(args: Vec<str>) -> Command {
         argv.push(args[i].clone())
         if args[i] == "--import-playnite-creds" && (i + 1 == args.len() || args[i + 1].starts_with("--")) { argv.push("") }
     }
-    let flags = cli.parse_versioned<Flags>("playcaddy", "0.1.0", argv) catch {
+    let flags = cli.parse_versioned<Flags>("playcaddy", APP_VERSION, argv) catch {
         cli.Usage { code: 0, message, .. } => return .Show(message),
         cli.Usage { .. } => return .Invalid,
     }
@@ -209,9 +211,15 @@ priv fn primary(root: str, request: Startup) -> u8
     needs { Frontend, GameHost, Programs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { AppError } {
     let app = open_primary(root, request)?
     if request.bench != 0 { return Frontend.run(mut app, request) }
-    app.pump() catch { e => std.sys.Stdio.eprintln("PlayCaddy startup service: $e") }
+    app.pump() catch { e => {
+        if !app.read_only { diag(root, "app", "startup service error=$e", true) }
+        std.sys.Stdio.eprintln("PlayCaddy startup service: $e")
+    } }
     if request.action is .Some(action) {
-        handle_deep_link(mut app, action) catch { e => std.sys.Stdio.eprintln("PlayCaddy startup action: $e") }
+        handle_deep_link(mut app, action) catch { e => {
+            if !app.read_only { diag(root, "app", "startup action error=$e", true) }
+            std.sys.Stdio.eprintln("PlayCaddy startup action: $e")
+        } }
     }
     let result = Frontend.run(mut app, request)
     // Keep serving handoffs if the window closes before the game, or before a store
@@ -221,8 +229,14 @@ priv fn primary(root: str, request: Startup) -> u8
         app.selection = .None
         app.reopen_requested = false
         std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
-        app.follow_store() catch { e => std.sys.Stdio.eprintln("PlayCaddy background service: $e") }
-        app.pump() catch { e => std.sys.Stdio.eprintln("PlayCaddy background service: $e") }
+        app.follow_store() catch { e => {
+            if !app.read_only { diag(root, "app", "background service error=$e", true) }
+            std.sys.Stdio.eprintln("PlayCaddy background service: $e")
+        } }
+        app.pump() catch { e => {
+            if !app.read_only { diag(root, "app", "background service error=$e", true) }
+            std.sys.Stdio.eprintln("PlayCaddy background service: $e")
+        } }
         if result == 0 && (app.reopen_requested || app.selection.is_some()) {
             result = Frontend.run(mut app, request)
         }
@@ -235,10 +249,20 @@ priv layer InstanceHost.Live: InstanceHost needs {
 } {
     fn serve(root: str, request: Startup) -> u8 {
         if request.import_playnite_creds is .Some(dir) { return import_credentials_cli(root, request, dir) }
-        primary(root, request) catch { e => {
+        // The lock is ours, before opening SQLite. Offscreen capture is read-only.
+        if request.capture.is_none() {
+            let path = std.path.resolve(root) ?? root.clone()
+            diag(root, "app", "startup version=$APP_VERSION os=${std.os.target()} data_dir=$path")
+        }
+        let result = primary(root, request) catch { e => {
+            if request.capture.is_none() { diag(root, "app", "startup error=$e", true) }
             std.sys.Stdio.eprintln("PlayCaddy startup failed: $e")
             return 1
         } }
+        if request.capture.is_none() {
+            diag(root, "app", if result == 0 { "clean shutdown" } else { "exit status=$result" }, result != 0)
+        }
+        result
     }
     fn handoff(root: str, request: Startup) -> bool {
         if request.bench != 0 { return false }

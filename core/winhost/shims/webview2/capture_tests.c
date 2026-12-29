@@ -36,6 +36,7 @@ static struct {
     const wchar_t *cookie_url;
     const wchar_t *user_agent;
     int navigations;
+    int web_error;
     int references; /* Of the interfaces that were asked for. */
     bool cookies_supported;
 } fake;
@@ -168,7 +169,7 @@ typedef struct fake_navigated {
 } fake_navigated;
 
 static HRESULT STDMETHODCALLTYPE done_success(wv_navigated_args *self, BOOL *out) { *out = ((fake_navigated *)self)->success; return S_OK; }
-static HRESULT STDMETHODCALLTYPE done_error(wv_navigated_args *self, int *out) { (void)self; *out = 0; return S_OK; }
+static HRESULT STDMETHODCALLTYPE done_error(wv_navigated_args *self, int *out) { (void)self; *out = fake.web_error; return S_OK; }
 static HRESULT STDMETHODCALLTYPE done_id(wv_navigated_args *self, UINT64 *out) { *out = ((fake_navigated *)self)->id; return S_OK; }
 static const wv_navigated_args_vtbl NAVIGATED = {.get_IsSuccess = done_success, .get_WebErrorStatus = done_error, .get_NavigationId = done_id};
 
@@ -257,6 +258,13 @@ static void test_callback_url(void)
     CHECK(!go(L"https://login.live.com/oauth20_desktop.srf?lc=1033#access_token=x", 5, false));
     CHECK(captured("https://login.live.com/oauth20_desktop.srf?lc=1033#access_token=x"));
     CHECK(!go(L"https://login.live.com/", 6, false)); /* Nothing loads after the end. */
+    CHECK(strcmp(result.detail, "callback_received") == 0);
+
+    begin(PC_WEBVIEW_CAPTURE_URL, start, callback);
+    fake.web_error = 3;
+    done(1, FALSE);
+    CHECK(session.finished && session.status == PC_ERR_TLS);
+    CHECK(strcmp(result.detail, "cert_error=3") == 0);
 }
 
 static void test_epic(void)
@@ -338,6 +346,7 @@ static void test_ubisoft(void)
     CHECK(go(L"https://connect.ubisoft.com/ready", 1, false));
     done(1, TRUE);
     on_script(&handler, S_OK, L"\"\"");
+    CHECK(strcmp(result.detail, "script_empty_or_invalid") == 0);
     CHECK(denied());
 
     begin_rule(PC_WEBVIEW_CAPTURE_UBISOFT); /* The page changed before the answer. */
@@ -379,10 +388,12 @@ static void test_battlenet(void)
 
     read_cookies_at(L"https://account.battle.net/");
     on_cookies(&handler, S_OK, &fake.list); /* None. */
+    CHECK(strcmp(result.detail, "cookies_empty") == 0);
     CHECK(denied());
 
     read_cookies_at(L"https://account.battle.net/");
     on_cookies(&handler, E_FAIL, NULL);
+    CHECK(strstr(result.detail, "hr=0x80004005") != NULL);
     CHECK(denied());
 
     /* Exactly the longest header, and one character more. */
@@ -456,7 +467,10 @@ static void test_nav_host_allowlist(void)
     begin_rule(PC_WEBVIEW_CAPTURE_BATTLENET);
     CHECK(go(L"https://eu.account.battle.net/login/es/", 1, false));
     CHECK(go(L"https://www.blizzard.com/login", 2, false));
-    CHECK(!go(L"https://battle.net.evil.example/login", 3, false));
+    CHECK(!go(L"https://battle.net.evil.example/login?code=secret#token=secret", 3, false));
+    CHECK(strcmp(result.detail, "nav_blocked host=battle.net.evil.example") == 0);
+    CHECK(!go(L"https://user:secret@evil.example/login", 4, false));
+    CHECK(strstr(result.detail, "secret") == NULL);
 }
 
 static void test_options(void)

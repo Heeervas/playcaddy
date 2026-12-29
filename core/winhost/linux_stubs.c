@@ -91,9 +91,13 @@ uint32_t pc_host_desktop_auth(uint32_t provider, uint8_t *buffer, size_t capacit
 }
 int32_t pc_host_webview_run(const uint8_t *start, const uint8_t *callback, const uint8_t *title,
                             uint32_t width, uint32_t height, uint32_t timeout_ms,
-                            uint32_t capture, uint8_t *output, size_t capacity, uint64_t *out) {
+                            uint32_t capture, uint8_t *output, size_t capacity,
+                            uint8_t *detail, size_t detail_capacity, uint64_t *out) {
     (void)start; (void)callback; (void)title; (void)width; (void)height; (void)timeout_ms;
-    (void)capture; (void)output; (void)capacity; (void)out;
+    (void)capture; (void)output; (void)capacity;
+    if (detail_capacity > 0) { detail[0] = 0; }
+    out[0] = out[1] = out[3] = 0;
+    out[2] = 1;
     return PC_ERR_UNSUPPORTED;
 }
 int32_t pc_host_pkce(uint8_t *output, size_t capacity) {

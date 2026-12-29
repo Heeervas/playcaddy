@@ -11,6 +11,12 @@ PlayCaddy is a local-first game library and launcher for Windows x64. Browse a c
 - **Optional Playnite migration.** The [.NET importer](importer/) reads a closed-library snapshot. It copies mutable extension data and can reuse immutable media via NTFS hardlinks. See the [migration contract](docs/contracts/import-v1.md) before importing.
 - **Flow Launcher.** The [C# integration](flow-launcher-plugin/README.md) searches a local index using `pc`, `!fav` and `!installed`, and opens games via deep links. It doesn't write to the database. Live IPC is not required for index search.
 
+## Local diagnostics
+
+Choose **Ajustes → Diagnóstico → Abrir carpeta de logs** to open the current profile’s `logs` folder. `playcaddy.log` has UTC timestamps and rotates to `playcaddy.log.1` at 2 MiB. Only one backup is kept. Logging is local and best-effort; a full or unwritable disk does not prevent sign-in or launch.
+
+The log records operations, status codes and failure reasons, not request headers, response bodies or callback contents. Unknown plugin error text is withheld rather than copied verbatim. Check the profile path, game IDs and network locations before sharing excerpts.
+
 ## Build from source
 
 On Windows 10/11 (x86-64-v3), install [Blood v0.0.25](https://github.com/anomalyco/blood/releases), Git, Clang 16+ with `lld-link`, the MSVC x64 build tools and the Windows SDK. Use a developer PowerShell with these tools on `PATH`. From the checkout root, with access to the dependencies pinned in `package.lock`:
