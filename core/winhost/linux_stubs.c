@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "shims/pc_status.h"
+#include "shims/webview2/win_webview2.h"
 
 int32_t pc_host_spawn(const uint8_t *exe, const uint8_t *arguments, size_t arguments_size,
                       const uint8_t *directory, uint64_t memory, uint32_t ui_limits, uint64_t *out) {
@@ -94,11 +95,11 @@ int32_t pc_host_webview_run(const uint8_t *start, const uint8_t *callback, const
                             uint32_t capture, uint8_t *output, size_t capacity,
                             uint8_t *detail, size_t detail_capacity, uint64_t *out) {
     (void)start; (void)callback; (void)title; (void)width; (void)height; (void)timeout_ms;
-    (void)capture; (void)output; (void)capacity;
+    (void)output; (void)capacity;
     if (detail_capacity > 0) { detail[0] = 0; }
     out[0] = out[1] = out[3] = 0;
     out[2] = 1;
-    return PC_ERR_UNSUPPORTED;
+    return capture > PC_WEBVIEW_CAPTURE_EA ? PC_ERR_INVALID_ARG : PC_ERR_UNSUPPORTED;
 }
 int32_t pc_host_pkce(uint8_t *output, size_t capacity) {
     (void)output; (void)capacity; return PC_ERR_UNSUPPORTED;

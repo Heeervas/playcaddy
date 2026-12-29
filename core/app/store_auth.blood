@@ -96,8 +96,17 @@ priv fn desktop_signin(spec: playcaddy.auth.StoreAuthSpec, grant: playcaddy.auth
     }
     let reply = desktop_callback(spec, login)?
     if grant is .Capture { return captured_session(spec.provider, reply)? }
-    let token = parse_fragment(spec.provider, reply, login.callback, "")?
-    if spec.provider == "xbox" { xbox_session(token.token)? } else { token }
+    if spec.provider == "ea" {
+        if !valid_exchange(reply) { fail rejected_login("bad_ea_json") }
+        return bearer_session("ea", reply)?
+    }
+    if spec.provider != "xbox" { fail rejected_login("missing_desktop_login") }
+    let code = desktop_code("xbox", reply)?
+    let response = store_exchange(xbox_exchange(code))?
+    let json = std.json.Cursor.new(response.expose().trim_view())
+    let access = std.Redacted.new(json.str_or("access_token", "") ?? "")
+    if !valid_access_token(access) { fail rejected_login("invalid_access_token") }
+    xbox_session(access)?
 }
 
 priv fn desktop_callback(spec: playcaddy.auth.StoreAuthSpec, login: playcaddy.auth.DesktopLogin) -> std.Redacted<str>
@@ -121,26 +130,53 @@ priv fn captured(window: SignInWindow) -> std.Redacted<str> fails { StoreSignInO
     }
 }
 
-priv fn gog_code(reply: std.Redacted<str>) -> std.Redacted<str> needs { AuthTrace } fails { StoreSignInOutcome } {
+/// Desktop redirects have no state or fragment. Accept only the provider's own fields.
+priv fn desktop_code(provider: str, reply: std.Redacted<str>) -> std.Redacted<str> needs { AuthTrace } fails { StoreSignInOutcome } {
     let text: view str = reply.expose()
-    let prefix = "${playcaddy.auth.GOG_REDIRECT}?"
-    if !text.starts_with(prefix) || text.contains("#") { fail rejected_login("bad_gog_redirect") }
+    let redirect = match provider {
+        "gog" => playcaddy.auth.GOG_REDIRECT,
+        "epic" => playcaddy.auth.EPIC_REDIRECT,
+        "xbox" => playcaddy.auth.XBOX_REDIRECT,
+        _ => fail rejected_login("bad_redirect"),
+    }
+    if !text.starts_with("$redirect?") || text.contains("#") || text.ends_with("&") {
+        fail rejected_login(if provider == "gog" { "bad_gog_redirect" } else { "bad_redirect" })
+    }
     let code = std.Redacted.new("")
-    let origin = false
-    let start = prefix.len()
+    let extra = false
+    let start = redirect.len() + 1
     while start < text.len() {
         let end = text.find_from("&", start) ?? text.len()
         let part: view str = text[start..end]
-        if part == "origin=client" && !origin { origin = true }
-        else if part.starts_with("code=") && code.expose().is_empty() && part.len() > 5 {
+        if provider == "gog" && part == "origin=client" && !extra { extra = true }
+        else if provider == "xbox" && part.starts_with("lc=") && !extra {
+            if !only(part[3..], { c => std.text.is_ascii_digit(c) }) { fail rejected_login("bad_lc_query") }
+            extra = true
+        } else if part.starts_with("code=") && code.expose().is_empty() && part.len() > 5 {
             let decoded = ""
             std.enc.push_percent_decode_form(mut decoded, part[5..]) catch { _ => fail rejected_login("bad_code_encoding") }
             code = std.Redacted.new(move decoded)
-        } else { fail rejected_login("bad_gog_query") }
+        } else { fail rejected_login(if provider == "gog" { "bad_gog_query" } else { "bad_code_query" }) }
         start = end + 1
     }
-    if !valid_access_token(code) { fail rejected_login("missing_code") }
+    if !printable_grant(code) || (provider == "gog" && code.expose().len() < MIN_SECRET) { fail rejected_login("missing_code") }
     code
+}
+
+/// One-use codes can be shorter than the minimum for a persistent token.
+priv fn printable_grant(code: std.Redacted<str>) -> bool {
+    code.expose().len() <= 8192 && only(code.expose(), { c => c > 32 && c < 127 })
+}
+
+priv const XBOX_GRANT: str = "grant_type=authorization_code&code="
+
+priv fn xbox_fields() -> str {
+    "&scope=${playcaddy.auth.XBOX_SCOPE}&client_id=${playcaddy.auth.XBOX_CLIENT}&redirect_uri=${percent(playcaddy.auth.XBOX_REDIRECT)}"
+}
+
+priv fn xbox_exchange(code: std.Redacted<str>) -> WebRequest {
+    WebRequest { url: playcaddy.auth.XBOX_TOKEN_URL.clone(), method: "POST", accept: "application/json", max_bytes: 65_536,
+        kind: "application/x-www-form-urlencoded", body: std.Redacted.new("$XBOX_GRANT${percent(code.expose())}${xbox_fields()}") }
 }
 
 /// What the window read is already the session: Ubisoft's login record or Battle.net's cookies.
@@ -150,13 +186,21 @@ priv fn captured_session(provider: str, reply: std.Redacted<str>) -> StoreCreden
         if !has_auth_cookie(reply) { fail rejected_login("no_auth_cookie") }
         let check = WebRequest { url: playcaddy.auth.BATTLENET_VERIFY.clone(), accept: "application/json", max_bytes: 65_536,
             headers: [("Cookie", reply.clone())] }
-        let .Answer { status: 200, .. } = store_reply(check)? else { fail rejected_login("bnet_verify_failed") }
+        let response = store_exchange(check)?
+        let status = std.json.Cursor.new(response.expose().trim_view())
+        if !(status.bool_or("authenticated", false) ?? false) { fail rejected_login("bnet_verify_failed") }
         return StoreCredential { token: reply.clone(), expires_at: relative_expiry(30 * 86_400)? }
     }
     if provider != "ubisoft" || !valid_exchange(reply) { fail rejected_login("bad_ubisoft_json") }
     let json = std.json.Cursor.new(reply.expose().trim_view())
     let token = std.Redacted.new(json.str_or("ticket", "") ?? "")
     if token.expose().is_empty() { fail rejected_login("missing_ticket") }
+    if !valid_access_token(token) || token.expose().contains(";") { fail rejected_login("invalid_ticket") }
+    if (try json.field("sessionId")) is .Ok(field) {
+        let session_id = field.as_str() ?? ""
+        if !valid_ubi_id(session_id) { fail rejected_login("invalid_session_id") }
+        token = std.Redacted.new("${token.expose()};$session_id")
+    }
     let written = json.str_or("expiration", "") ?? ""
     if written.is_empty() { return StoreCredential { token, expires_at: relative_expiry(86_400)? } }
     // Always UTC, but not always said.
@@ -186,7 +230,8 @@ priv fn psn_code(reply: std.Redacted<str>) -> std.Redacted<str> needs { PluginWe
 
 priv fn psn_redirect_code(location: std.Redacted<str>) -> std.Redacted<str> needs { AuthTrace } fails { StoreSignInOutcome } {
     let text: view str = location.expose()
-    let prefix = "${playcaddy.auth.PSN_REDIRECT}?"
+    let prefix = if text.starts_with("${playcaddy.auth.PSN_REDIRECT}/?") { "${playcaddy.auth.PSN_REDIRECT}/?" }
+        else { "${playcaddy.auth.PSN_REDIRECT}?" }
     if text.len() > 8192 || !text.starts_with(prefix) || text.contains("#") { fail rejected_login("bad_psn_redirect") }
     let code = std.Redacted.new("")
     let saw_code = false
@@ -210,7 +255,7 @@ priv fn psn_redirect_code(location: std.Redacted<str>) -> std.Redacted<str> need
 priv fn desktop_exchange(provider: str, endpoint: str, reply: std.Redacted<str>, client_auth: std.Redacted<str>) -> WebRequest
     needs { AuthTrace } fails { StoreSignInOutcome } {
     if provider == "gog" {
-        let code = gog_code(reply)?
+        let code = desktop_code(provider, reply)?
         return WebRequest { url: endpoint.clone(), accept: "application/json", max_bytes: 65_536,
             query: [("client_id", std.Redacted.new(playcaddy.auth.GOG_CLIENT.clone())), ("client_secret", client_auth.clone()),
                 ("grant_type", std.Redacted.new("authorization_code")), ("code", code),
@@ -221,10 +266,8 @@ priv fn desktop_exchange(provider: str, endpoint: str, reply: std.Redacted<str>,
             headers: [("Authorization", std.Redacted.new("Basic ${client_auth.expose()}"))], kind: "application/x-www-form-urlencoded",
             body: std.Redacted.new("code=${percent(reply.expose())}&redirect_uri=${percent(playcaddy.auth.PSN_REDIRECT)}&grant_type=authorization_code&token_format=jwt") }
     }
-    if provider != "epic" || !valid_exchange(reply) { fail rejected_login("bad_epic_json") }
-    let c = std.json.Cursor.new(reply.expose().trim_view())
-    let code = std.Redacted.new(c.str_or("authorizationCode", "") ?? "")
-    if !valid_access_token(code) { fail rejected_login("missing_authorization_code") }
+    if provider != "epic" { fail rejected_login("bad_redirect") }
+    let code = desktop_code(provider, reply)?
     WebRequest { url: endpoint.clone(), method: "POST", accept: "application/json", max_bytes: 65_536,
         headers: [("Authorization", std.Redacted.new("Basic ${client_auth.expose()}"))], kind: "application/x-www-form-urlencoded",
         body: std.Redacted.new("grant_type=authorization_code&code=${percent(code.expose())}&token_type=eg1") }
@@ -255,7 +298,7 @@ priv fn parse_fragment(provider: str, callback: std.Redacted<str>, redirect: str
     needs { std.sys.Clock, AuthTrace } fails { StoreSignInOutcome } {
     let text: view str = callback.expose()
     let start = redirect.len()
-    if text.len() > 8192 || !text.starts_with(redirect) { fail rejected_login("bad_redirect") }
+    if nonce.is_empty() || text.len() > 8192 || !text.starts_with(redirect) { fail rejected_login("bad_redirect") }
     // Microsoft can put the number of the page's language before the fragment.
     if provider == "xbox" && text[start..].starts_with("?lc=") {
         start += 4
@@ -266,7 +309,7 @@ priv fn parse_fragment(provider: str, callback: std.Redacted<str>, redirect: str
     if !text[start..].starts_with("#") || text[start + 1..].contains("#") { fail rejected_login("bad_fragment") }
     start += 1
     let token = std.Redacted.new("")
-    let state = nonce.is_empty()
+    let state = false
     let seconds: u64 = 0
     while start < text.len() {
         let end = text.find_from("&", start) ?? text.len()
@@ -303,12 +346,7 @@ priv fn parse_fragment(provider: str, callback: std.Redacted<str>, redirect: str
 }
 
 priv fn valid_access_token(token: std.Redacted<str>) -> bool {
-    let text: view str = token.expose()
-    if text.len() < MIN_SECRET || text.len() > 8192 { return false }
-    for i in 0..text.len() {
-        if text.byte(i) <= 32 || text.byte(i) >= 127 { return false }
-    }
-    true
+    token.expose().len() >= MIN_SECRET && printable_grant(token)
 }
 
 priv fn redeem_code(spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, client: str, endpoint: str) -> StoreCredential
@@ -337,7 +375,13 @@ priv fn bearer_session(provider: str, response: std.Redacted<str>) -> StoreCrede
     let token = std.Redacted.new(json.str_or("access_token", "") ?? "")
     if token.expose().is_empty() { fail rejected_login("missing_access_token") }
     if !valid_access_token(token) { fail rejected_login("invalid_access_token") }
-    let expires_at = if provider == "epic" { json.str_or("expires_at", "") ?? "" }
+    if provider == "gog" {
+        if token.expose().contains(";") { fail rejected_login("invalid_access_token") }
+        let user = account_id(json, "user_id")?
+        if !user.is_empty() { token = std.Redacted.new("${token.expose()};$user") }
+    }
+    let expires_at = if provider == "epic" && (try json.field("expires_at")).is_ok() { json.str_or("expires_at", "") ?? "" }
+        else if provider == "ea" && (try json.field("expires_in")).is_err() { relative_expiry(3600)? }
         else { relative_expiry((try { json.field("expires_in")?.as_u64()? }).ok() ?? 0)? }
     StoreCredential { token, expires_at }
 }
@@ -373,6 +417,16 @@ pub fn allowed_store_request(request: WebRequest) -> bool {
             request.headers[0].0 == "x-xbl-contract-version" && request.headers[0].1.expose() == "1"
     }
     if request.kind != "application/x-www-form-urlencoded" { return false }
+    if request.url == playcaddy.auth.XBOX_TOKEN_URL {
+        let body: view str = request.body.expose()
+        let suffix = xbox_fields()
+        if !request.headers.is_empty() || request.accept != "application/json" || !body.starts_with(XBOX_GRANT) ||
+            !body.ends_with(suffix) || body.len() <= XBOX_GRANT.len() + suffix.len() { return false }
+        let encoded: view str = body[XBOX_GRANT.len()..body.len() - suffix.len()]
+        let code = ""
+        std.enc.push_percent_decode_form(mut code, encoded) catch { std.Malformed { .. } => return false }
+        return percent(code) == encoded && printable_grant(std.Redacted.new(code))
+    }
     for id in ["gog", "epic", "playstation"] {
         if playcaddy.auth.store_grant(id) is .Code(endpoint) && request.url == endpoint {
             return request.headers.is_empty() || (id != "gog" && request.headers.len() == 1 &&
@@ -392,6 +446,7 @@ priv fn store_exchange(request: WebRequest) -> std.Redacted<str>
 }
 
 priv fn exchange_step(url: str) -> str {
+    if url == playcaddy.auth.XBOX_TOKEN_URL { return "XBOX_TOKEN" }
     if url == playcaddy.auth.XBOX_USER { return "XBOX_USER" }
     if url == playcaddy.auth.XBOX_XSTS { return "XBOX_XSTS" }
     if url == playcaddy.auth.PSN_AUTHORIZE { return "PSN_AUTHORIZE" }
@@ -450,17 +505,22 @@ priv fn valid_exchange(response: std.Redacted<str>) -> bool needs { AuthTrace } 
     let fields = std.json.Cursor.new(text)
     let .Ok(raw) = (try fields.raw()) else { return false }
     if raw.len() != text.len() || !text.starts_with("{") { return false }
+    valid_grant_fields(fields)
+}
+
+priv fn valid_grant_fields(object: std.json.Cursor) -> bool needs { AuthTrace } {
+    let fields = object
     let seen: Vec<str> = []
     loop {
         let .Ok(next) = (try fields.next_field()) else { return false }
         let .Some(field) = next else { return true }
         let .Ok(key) = (try field.key_str()) else { return false }
-        if key == "error" {
+        if key is "error" | "errorCode" | "error_code" | "login_required" | "XErr" {
             AuthTrace.event("error=provider_error", true)
             return false
         }
-        if key is "authorizationCode" | "access_token" | "expires_in" | "expires_at" | "Token" | "NotAfter" | "DisplayClaims" |
-            "npsso" | "ticket" | "expiration" {
+        if key is "authenticated" | "access_token" | "expires_in" | "expires_at" | "Token" | "NotAfter" | "DisplayClaims" |
+            "npsso" | "ticket" | "expiration" | "sessionId" | "user_id" | "xui" | "uhs" | "xid" {
             if seen.contains(key) {
                 AuthTrace.event("error=duplicate_field field=$key", true)
                 return false
@@ -470,7 +530,15 @@ priv fn valid_exchange(response: std.Redacted<str>) -> bool needs { AuthTrace } 
     }
 }
 
-priv struct XboxTicket { token: std.Redacted<str>, hash: std.Redacted<str>, expiry: str }
+/// IDs may be JSON strings or integers. Never round-trip them through floating point.
+priv fn account_id(json: std.json.Cursor, key: str) -> str needs { AuthTrace } fails { StoreSignInOutcome } {
+    let .Ok(field) = (try json.field(key)) else { return "" }
+    let id = field.as_str() ?? json_field(json, key)
+    if !account_number(id) { fail rejected_login("invalid_account_id") }
+    id
+}
+
+priv struct XboxTicket { token: std.Redacted<str>, hash: std.Redacted<str>, expiry: str, xid: str }
 
 priv fn xbox_ticket(endpoint: str, body: std.Redacted<str>) -> XboxTicket
     needs { PluginWeb, std.sys.Clock, AuthTrace } fails { StoreSignInOutcome } {
@@ -480,11 +548,15 @@ priv fn xbox_ticket(endpoint: str, body: std.Redacted<str>) -> XboxTicket
     let data: view str = response.expose()
     let json = std.json.Cursor.new(data)
     let token = std.Redacted.new(json.str_or("Token", "") ?? "")
-    let hash = std.Redacted.new((try { json.field("DisplayClaims")?.field("xui")?.index(0)?.field("uhs")?.as_str()? }).ok() ?? "")
-    if !valid_access_token(token) { fail rejected_login("missing_xbox_token") }
+    let .Ok(display) = (try json.field("DisplayClaims")) else { fail rejected_login("missing_uhs") }
+    let .Ok(claims) = (try { display.field("xui")?.index(0)? }) else { fail rejected_login("missing_uhs") }
+    if !valid_grant_fields(display) || !valid_grant_fields(claims) { fail rejected_login("invalid_xbox_claims") }
+    let hash = std.Redacted.new(claims.str_or("uhs", "") ?? "")
+    let xid = if endpoint == playcaddy.auth.XBOX_XSTS { account_id(claims, "xid")? } else { "" }
+    if !valid_access_token(token) || token.expose().contains(";") { fail rejected_login("missing_xbox_token") }
     if hash.expose().is_empty() { fail rejected_login("missing_uhs") }
     if hash.expose().contains(";") { fail rejected_login("invalid_uhs") }
-    XboxTicket { token, hash, expiry: json.str_or("NotAfter", "") ?? "" }
+    XboxTicket { token, hash, xid, expiry: json.str_or("NotAfter", "") ?? "" }
 }
 
 priv fn xbox_session(access: std.Redacted<str>) -> StoreCredential needs { PluginWeb, std.sys.Clock, AuthTrace } fails { StoreSignInOutcome } {
@@ -494,5 +566,6 @@ priv fn xbox_session(access: std.Redacted<str>) -> StoreCredential needs { Plugi
     let xsts = xbox_ticket(playcaddy.auth.XBOX_XSTS, request)?
     if xsts.expiry.is_empty() { fail rejected_login("missing_not_after") }
     if xsts.hash.expose() != xbl.hash.expose() { fail rejected_login("uhs_mismatch") }
-    StoreCredential { token: std.Redacted.new("${xsts.hash.expose()};${xsts.token.expose()}"), expires_at: xsts.expiry }
+    let suffix = if xsts.xid.is_empty() { "" } else { ";${xsts.xid}" }
+    StoreCredential { token: std.Redacted.new("${xsts.hash.expose()};${xsts.token.expose()}$suffix"), expires_at: xsts.expiry }
 }

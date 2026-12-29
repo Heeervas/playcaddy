@@ -321,17 +321,17 @@ static const IID IID_WEBVIEW_18 = {
 
 /* ---- Captures ------------------------------------------------------------------------- */
 
-/* A sign-in that ends on a loaded page of the store instead of on a cancelled callback. */
+/* Store-specific pins for a cancelled callback or a page read. */
 typedef struct capture_rule {
-    const char *start;         /* The only start URL. For Epic, up to its query. */
-    const char *callback;      /* The page to read. */
+    const char *start;         /* The only start URL. */
+    const char *callback;      /* The page to read or URL to cancel. */
     const wchar_t *other_page; /* Another page that can be read instead, or NULL. */
     /* Pages that show that the sign-in is over. The page to read is then opened in their place. */
     const wchar_t *landing;
-    const wchar_t *script; /* NULL reads the cookies of cookie_url. */
+    const wchar_t *script; /* For a page read, NULL selects cookie_url. */
     const wchar_t *cookie_url;
     const wchar_t *user_agent; /* NULL keeps the one of Edge. */
-    bool any_query;
+    bool cancel_callback;
     bool strict; /* Once the page starts to load, any other navigation ends the sign-in. */
 } capture_rule;
 
@@ -341,12 +341,20 @@ typedef struct capture_rule {
 static const capture_rule CAPTURE_RULES[] = {
     [PC_WEBVIEW_CAPTURE_EPIC] =
         {
-            .start = "https://www.epicgames.com/id/login?",
-            .callback = "https://www.epicgames.com/id/api/redirect",
-            .script = PAGE_TEXT,
+            .start = "https://www.epicgames.com/id/login?responseType=code",
+            .callback = "https://localhost/launcher/authorized",
+            .cancel_callback = true,
             /* Epic's captcha refuses the browser of an application that it does not know. */
             .user_agent = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) EpicGamesLauncher",
-            .any_query = true,
+        },
+    [PC_WEBVIEW_CAPTURE_EA] =
+        {
+            .start = "https://accounts.ea.com/connect/auth?client_id=DX_DROP_JS_WEB_APP"
+                     "&response_type=token&redirect_uri=https%3A%2F%2Fwww.ea.com%2Fstatic-pages%2Fauth.html",
+            .landing = L"https://www.ea.com/static-pages/auth.html",
+            .callback = "https://accounts.ea.com/connect/auth?client_id=ORIGIN_JS_SDK"
+                        "&response_type=token&redirect_uri=nucleus:rest&prompt=none",
+            .script = PAGE_TEXT,
             .strict = true,
         },
     [PC_WEBVIEW_CAPTURE_PLAYSTATION] =
@@ -377,7 +385,7 @@ static const capture_rule CAPTURE_RULES[] = {
         },
 };
 
-/* NULL when the callback URL itself is the result. */
+/* NULL for generic callbacks without a store-specific rule. */
 static const capture_rule *capture_rule_of(const pc_webview_auth_options *options)
 {
     return options->capture == PC_WEBVIEW_CAPTURE_URL ? NULL : &CAPTURE_RULES[options->capture];
@@ -448,7 +456,7 @@ typedef enum landing_state {
 
 typedef struct auth_session {
     const pc_webview_auth_options *options;
-    const capture_rule *rule; /* NULL for a callback URL. */
+    const capture_rule *rule; /* NULL for a generic callback. */
     pc_webview_auth_result *result;
     uint32_t *os_error;
     wchar_t *start_url;
@@ -474,7 +482,7 @@ typedef struct auth_session {
     tracked_process tracked[MAX_TRACKED];
     size_t tracked_count;
 
-    bool visited_account; /* Sony's sign-in was shown, so a landing page means that it ended. */
+    bool visited_account; /* The account page was shown, so a landing page means that it ended. */
     landing_state landing;
     bool pending_page; /* The page to read is loading, as navigation `page_navigation`. */
     UINT64 page_navigation;
@@ -686,22 +694,21 @@ static bool window_size_is_valid(uint32_t size)
 static bool capture_is_valid(const pc_webview_auth_options *options)
 {
     if (options->capture == PC_WEBVIEW_CAPTURE_URL) {
-        return true;
+        return callback_prefix_is_valid(options->callback_prefix) &&
+               strcmp(options->callback_prefix, CAPTURE_RULES[PC_WEBVIEW_CAPTURE_EPIC].callback) != 0;
     }
     if ((unsigned)options->capture >= ARRAYSIZE(CAPTURE_RULES)) {
         return false;
     }
     const capture_rule *rule = capture_rule_of(options);
     return strcmp(options->callback_prefix, rule->callback) == 0 &&
-           (rule->any_query ? strncmp(options->start_url, rule->start, strlen(rule->start)) == 0
-                            : strcmp(options->start_url, rule->start) == 0);
+           strcmp(options->start_url, rule->start) == 0;
 }
 
 static bool options_are_valid(const pc_webview_auth_options *options)
 {
     return options != NULL && options->start_url != NULL && options->callback_prefix != NULL &&
            https_url_is_valid(options->start_url) &&
-           callback_prefix_is_valid(options->callback_prefix) &&
            capture_is_valid(options) &&
            window_size_is_valid(options->width) && window_size_is_valid(options->height) &&
            options->timeout_ms <= MAX_TIMEOUT_MS;
@@ -1066,6 +1073,9 @@ static bool script_text(const wchar_t *json, wchar_t *text)
 
 static bool is_capture_page(const auth_session *session, const wchar_t *uri)
 {
+    if (session->options->capture == PC_WEBVIEW_CAPTURE_EA) {
+        return wcscmp(session->callback_prefix, uri) == 0; /* Including the entire query. */
+    }
     const wchar_t *other = session->rule->other_page;
     return url_is_callback(session->callback_prefix, uri) ||
            (other != NULL && url_is_callback(other, uri));
@@ -1372,6 +1382,8 @@ static bool is_allowed_nav_host(const auth_session *session, const wchar_t *uri)
     }
     if (session->options != NULL) {
         switch (session->options->capture) {
+        case PC_WEBVIEW_CAPTURE_EA:
+            return host_in_list(host, NAV_EA);
         case PC_WEBVIEW_CAPTURE_EPIC:
             return host_in_list(host, NAV_EPIC);
         case PC_WEBVIEW_CAPTURE_PLAYSTATION:
@@ -1427,6 +1439,10 @@ static bool is_allowed_page(const auth_session *session, const wchar_t *uri, boo
         return true;
     }
     if (is_frame) {
+        if (session->rule != NULL && session->rule->cancel_callback &&
+            starts_with(uri, L"https://localhost")) {
+            return false;
+        }
         return starts_with(uri, L"https://") || starts_with(uri, L"about:") ||
                starts_with(uri, L"data:") || starts_with(uri, L"blob:");
     }
@@ -1450,9 +1466,17 @@ static bool follow_capture(auth_session *session, wv_navigation_args *args, cons
 {
     const capture_rule *rule = session->rule;
     if (rule->landing != NULL && session->landing != LANDING_PASSED) {
-        if (is_sony_account_page(uri)) {
+        bool ea = session->options->capture == PC_WEBVIEW_CAPTURE_EA;
+        bool account = ea ? (starts_with(uri, L"https://accounts.ea.com/") ||
+                             starts_with(uri, L"https://signin.ea.com/"))
+                          : is_sony_account_page(uri);
+        if (ea && is_capture_page(session, uri)) {
+            return false; /* Only the message loop may open the silent grant after landing. */
+        }
+        if (account) {
             session->visited_account = true;
-        } else if (session->visited_account && starts_with(uri, rule->landing)) {
+        } else if (session->visited_account && (ea ? url_is_callback(rule->landing, uri)
+                                                   : starts_with(uri, rule->landing))) {
             session->landing = LANDING_REACHED;
         }
         return session->landing == LANDING_AHEAD;
@@ -1489,7 +1513,8 @@ static void on_navigation_starting(auth_session *session, wv_navigation_args *ar
     HRESULT hr = args->vtbl->get_Uri(args, &uri);
     bool known = SUCCEEDED(hr) && uri != NULL;
     bool is_callback = known && url_is_callback(session->callback_prefix, uri);
-    bool is_result = is_callback && !is_frame && session->rule == NULL;
+    bool cancel_callback = session->rule == NULL || session->rule->cancel_callback;
+    bool is_result = is_callback && !is_frame && cancel_callback;
     bool allowed = !sign_in_ended(session) && /* Nothing loads any more after the end. */
                    known && is_allowed_page(session, uri, is_frame) && !is_result &&
                    !(is_callback && is_frame);
@@ -1504,7 +1529,7 @@ static void on_navigation_starting(auth_session *session, wv_navigation_args *ar
             auth_hresult(session, hr);
         }
     }
-    if (allowed && !is_frame && session->rule != NULL) {
+    if (allowed && !is_frame && !cancel_callback) {
         allowed = follow_capture(session, args, uri);
     }
     if (!allowed) {
@@ -1802,14 +1827,17 @@ static pc_status check_profile(auth_session *session, uint32_t *os_error)
     return same ? PC_OK : PC_ERR_DENIED;
 }
 
-/* An older runtime keeps the user agent of Edge, which can still work. */
-static void set_user_agent(wv_settings *settings, const wchar_t *user_agent)
+/* The launcher flow must not start with the default Edge user agent. */
+static HRESULT set_user_agent(wv_settings *settings, const wchar_t *user_agent)
 {
     wv_settings *newer = NULL;
-    if (SUCCEEDED(settings->vtbl->QueryInterface(settings, &IID_SETTINGS_2, (void **)&newer))) {
-        newer->vtbl->put_UserAgent(newer, user_agent);
-        newer->vtbl->Release(newer);
+    HRESULT hr = settings->vtbl->QueryInterface(settings, &IID_SETTINGS_2, (void **)&newer);
+    if (FAILED(hr) || newer == NULL) {
+        return FAILED(hr) ? hr : E_POINTER;
     }
+    hr = newer->vtbl->put_UserAgent(newer, user_agent);
+    newer->vtbl->Release(newer);
+    return hr;
 }
 
 static HRESULT restrict_settings(wv_webview *webview, const capture_rule *rule)
@@ -1830,7 +1858,7 @@ static HRESULT restrict_settings(wv_webview *webview, const capture_rule *rule)
         hr = disabled[i](settings, FALSE);
     }
     if (SUCCEEDED(hr) && rule != NULL && rule->user_agent != NULL) {
-        set_user_agent(settings, rule->user_agent);
+        hr = set_user_agent(settings, rule->user_agent);
     }
     settings->vtbl->Release(settings);
     return hr;
