@@ -153,10 +153,15 @@ priv fn wait_words(ns: i64) -> str {
     if s < 60 { "$s s" } else if s < 3600 { "${(s + 59) / 60} min" } else { "1 h" }
 }
 
-/// The latest 500 records for the passive Activity Drawer. A plugin that asked to be left for later has one line,
-/// whatever it has waiting, besides what he asks himself.
+/// Keep live work in the newest 500 drawer rows even as errors pile up.
+/// Rank ids only; never sort the payloads or scan the whole job history.
 pub fn Queue.snapshot(q: Queue, mut db: bsqlite.Database, now_ns: i64) -> Vec<playcaddy.model.JobRecord> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query("${SELECT_JOBS} ORDER BY id DESC LIMIT 500")?
+    let rows = db.query("""
+        ${SELECT_JOBS} WHERE id IN (
+            SELECT id FROM jobs WHERE status IN ('Queued','Running','Paused') OR id IN (SELECT id FROM jobs ORDER BY id DESC LIMIT 500)
+            ORDER BY status IN ('Queued','Running','Paused') DESC, id DESC LIMIT 500
+        ) ORDER BY id DESC
+        """)?
     drawer_rows(q, rows.rows, now_ns)?
 }
 
@@ -191,14 +196,21 @@ priv fn drawer_rows(q: Queue, rows: [bsqlite.OutRow], now_ns: i64) -> Vec<playca
 priv fn select_due(mut q: Queue, rows: [bsqlite.OutRow], only_actions: bool, now_ns: i64, tick_ns: u64) -> Option<Claim> fails { Error, ratelimit.Error } {
     let best: Option<playcaddy.model.JobRecord> = .None
     let owner = ""
-    let rank: u64 = if only_actions { 1 } else { 3 }
+    let rank: u64 = if only_actions { 1 } else { 5 }
+    let running_bg: Set<str> = []
+    // Two different requests (e.g. images and metadata) can overlap on one game.
+    let resolving: Set<i64> = []
     let held: Set<str> = []
     // Plugins with an action of his under way: the next one may read what this one is about to write.
     let acting: Set<str> = []
     for row in rows {
         let p = unpack(row.vals[3])?
         if string(row.vals[4])? == "Running" {
-            if p.priority == 0 { acting.insert(p.plugin) }
+            if string(row.vals[1])? == "metadata.resolve" {
+                let game = std.json.Cursor.new(p.body).i64_or("game_id", 0) ?? 0
+                if game > 0 { resolving.insert(game) }
+            }
+            if p.priority == 0 { acting.insert(p.plugin) } else { running_bg.insert(p.plugin) }
             continue
         }
         if held_until(p, string(row.vals[9])?, now_ns)? > 0 { held.insert(p.plugin) }
@@ -211,9 +223,14 @@ priv fn select_due(mut q: Queue, rows: [bsqlite.OutRow], only_actions: bool, now
             if at.ns > now_ns { continue }
         }
         let p = unpack(row.vals[3])?
-        if q.playing && stops_for_game(string(row.vals[1])?, p.priority == 2) { continue }
-        if p.priority >= rank || (if p.priority == 0 { acting } else { held }).contains(p.plugin) || q.limits.available_tokens(p.plugin, tick_ns) == 0 { continue }
-        rank = p.priority
+        let kind = string(row.vals[1])?
+        if q.playing && stops_for_game(kind, p.priority == 2) { continue }
+        if kind == "metadata.resolve" && resolving.contains(std.json.Cursor.new(p.body).i64_or("game_id", 0) ?? 0) { continue }
+        // Interactive first, then distinct providers. Same-provider work can
+        // fill spare slots only within the existing hold and token budgets.
+        let score = if p.priority != 0 && running_bg.contains(p.plugin) { p.priority + 2 } else { p.priority }
+        if score >= rank || (if p.priority == 0 { acting } else { held }).contains(p.plugin) || q.limits.available_tokens(p.plugin, tick_ns) == 0 { continue }
+        rank = score
         owner = p.plugin.clone()
         best = .Some(record(row.vals, move p)?)
         if rank == 0 { break }
