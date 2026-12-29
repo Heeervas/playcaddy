@@ -139,4 +139,29 @@ test_link(ACTION, function()
     linked_game('Moonlit Harbor 2 Remastered')
 end, 'GOG')
 
+test('search joins by product ID and keeps both distinct background sources', function()
+    bought()
+    local catalog = json_decode(CATALOG)
+    local item = catalog.products[1]
+    local host = 'https://images.gog-statics.com/'
+    item.coverVertical, item.galaxyBackgroundImage, item.logo = host .. 'c.jpg', host .. 'b.jpg', host .. 'l.png'
+    catalog.products[2].coverVertical = host .. 'other.jpg'
+    catalog.products[1], catalog.products[2] = catalog.products[2], item
+    web[2].body = json_encode(catalog)
+    local found = search_art({ 'cover', 'background', 'logo' }).candidates
+    same(#found, 4)
+    same(found[1].url, host .. 'c.jpg')
+    same(found[2].url, host .. 'b.jpg')
+    same(found[3].url, 'https://images-4.gog-statics.com/aa.jpg')
+    same(found[4].url, host .. 'l.png')
+    same(found[4].source, 'gog-metadata')
+    same(#search_art({ 'background' }, 1).candidates, 1)
+    item.galaxyBackgroundImage = found[3].url
+    item.coverVertical = 'https://images.gog-statics.com.evil.test/c.jpg'
+    web[2].body = json_encode(catalog)
+    same(#search_art({ 'cover', 'background' }).candidates, 1)
+    web[1].body = PRODUCT:gsub('1200000001', '1200000002')
+    same(search_art({ 'logo' }).ok, false)
+end)
+
 finish_tests()

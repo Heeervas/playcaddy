@@ -85,4 +85,32 @@ end)
 
 test_link(ACTION, linked_game, 'IGDB', true)
 test_key(ACTION, linked_game, 'IGDB')
+
+test('search separates renditions, bounds each role and skips non-HD or unsafe art', function()
+    linked_game()
+    local data = json_decode(web[1].body)
+    local arts = data[1].artworks
+    for _, art in ipairs({ { image_id = 'small', width = 1200, height = 720 },
+        { image_id = 'tall', width = 1920, height = 2400 }, { image_id = '../bad', width = 1920, height = 1080 } }) do
+        arts[#arts + 1] = art
+    end
+    for i = 1, 21 do
+        arts[#arts + 1] = { image_id = 'hd' .. i, width = 3840, height = 2160 }
+    end
+    web[1].body = json_encode(data)
+    local found = search_art({ 'cover', 'background' }, 99).candidates
+    same(#found, 19)
+    local base = 'https://images.igdb.com/igdb/image/upload/'
+    same(found[1].url, base .. 't_cover_big_2x/co1abc.jpg')
+    same(found[1].thumb_url, base .. 't_cover_big/co1abc.jpg')
+    same(found[2].url, base .. 't_1080p/hd1.jpg')
+    same(found[2].thumb_url, base .. 't_screenshot_med/hd1.jpg')
+    same(found[2].width, nil, 'source size is not rendition size')
+    same(found[19].asset_id, 'hd18')
+    same(asked[1].auth_handle, 'handle-twitch')
+    same(#search_art({ 'background' }, 2).candidates, 2)
+    row.name = 'Moonlit Harbor 3'
+    same(search_art({ 'cover' }).ok, false)
+end)
+
 finish_tests()

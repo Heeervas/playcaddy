@@ -61,8 +61,7 @@ local function linked_product(game)
     return caddy.linked(game, '^https?://www%.gogdb%.org/product/(%d+)')
 end
 
-local function refresh(p)
-    local game = caddy.game(p)
+local function lookup(game, p, searching)
     local id = caddy.store_id(game, 'gog-library')
     local link = not id and linked_product(game)
     local item
@@ -84,7 +83,7 @@ local function refresh(p)
         caddy.metadata.check_title(game, { name = product.title, dates = { product.release_date or item and item.releaseDate } }, searched)
     end
     -- The catalogue also has the vertical cover, Galaxy background and full logo.
-    if not item and (empty(game, 'developers') or empty(game, 'publishers') or empty(game, 'genres') or needs_art(game, p)) then
+    if not item and (searching or empty(game, 'developers') or empty(game, 'publishers') or empty(game, 'genres') or needs_art(game, p)) then
         for _, row in ipairs(catalog(product.title)) do
             if row.id == (id or link) then
                 item = row.item
@@ -93,6 +92,26 @@ local function refresh(p)
         end
     end
     item = item or {}
+    return product, item
+end
+
+function media_search(raw)
+    return caddy.media_search(raw, function(p, wanted, emit)
+        if not (wanted.cover or wanted.background or wanted.logo) then return end
+        local product, item = lookup(caddy.game(p), p, true)
+        local function offer(role, url)
+            emit({ role = role, url = picture(url), source = 'gog-metadata', style = 'official' })
+        end
+        offer('cover', item.coverVertical)
+        offer('background', item.galaxyBackgroundImage)
+        offer('background', type(product.images) == 'table' and product.images.background)
+        offer('logo', item.logo)
+    end)
+end
+
+local function refresh(p)
+    local game = caddy.game(p)
+    local product, item = lookup(game, p)
     local texts = type(product.description) == 'table' and product.description or {}
     local page = type(product.links) == 'table' and product.links.product_card
     local background = type(product.images) == 'table' and product.images.background

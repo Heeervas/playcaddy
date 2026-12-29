@@ -103,4 +103,24 @@ end)
 
 test_link(ACTION, linked_game, 'RAWG', true)
 test_key(ACTION, linked_game, 'RAWG')
+
+test('search checks the requested role, key, host and retry envelope', function()
+    linked_game()
+    same(#search_art({ 'cover' }).candidates, 0)
+    same(#asked, 0)
+    local found = search_art({ 'background' }).candidates
+    same(#found, 1)
+    same(found[1].role, 'background')
+    same(found[1].url, 'https://media.rawg.io/media/games/aa.jpg')
+    same(found[1].source, 'rawg-metadata')
+    same(asked[1].auth_handle, 'handle-rawg')
+    web[1].body = RECORD:gsub('media%.rawg%.io', 'media.rawg.io.evil.test')
+    same(#search_art({ 'background' }).candidates, 0)
+    web[1].status, web[1].extra = 429, { retry_after_ms = 25000 }
+    same(search_art({ 'background' }).retry_after_s, 25)
+    keys = {}
+    same(search_art({ 'background' }).ok, false)
+    same(#asked, 3)
+end)
+
 finish_tests()

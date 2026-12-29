@@ -133,4 +133,30 @@ test_link(ACTION, function()
     row.links = json_array({ { name = 'LaunchBox', url = 'https://gamesdb.launchbox-app.com/games/details/12-moonlit-harbor-2' } })
 end, 'LaunchBox', true)
 
+test('search collects Nuxt originals only, with independent preview paths and per-role caps', function()
+    owned()
+    same(#search_art({ 'cover' }).candidates, 0, 'gallery previews are never originals')
+    local data = json_decode(NUXT:match('>(%[.*%])<'))
+    for i = 1, 21 do
+        local n = #data
+        data[n + 1] = { imageTypeName = 4, fullGameImageFileName = n + 1, imageFileName = n + 2,
+            fullGameImageWidth = 8, fullGameImageHeight = 9 }
+        data[n + 2], data[n + 3] = 'front' .. i .. '.jpg', '../bad.png'
+    end
+    web[2].body = DETAILS .. '<script id="__NUXT_DATA__">' .. json_encode(data) .. '</script>'
+    local found = search_art({ 'cover', 'logo' }, 30).candidates
+    same(#found, 19)
+    same(found[1].url, 'https://images.launchbox-app.com/f6fc9d0d-fae0-4831-8344-c907e4e3d064.jpg')
+    same(found[1].thumb_url, 'https://images.launchbox-app.com/67a14ed5-764a-4d23-bb4a-07f1e1b944a0.jpg')
+    same(found[1].width, 1420)
+    same(found[1].height, 2005)
+    same(found[2].role, 'logo')
+    same(found[2].url, 'https://gamesdb-images.launchbox-app.com/r2_1671fe20-31c5-4011-a07e-f89b5f0d9560.png')
+    same(found[3].thumb_url, nil)
+    same(found[19].asset_id, 'front17.jpg')
+    same(#search_art({ 'cover', 'background' }, 1).candidates, 2)
+    row.platforms = nil
+    same(search_art({ 'cover' }).reason, 'ambiguous')
+end)
+
 finish_tests()

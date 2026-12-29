@@ -32,8 +32,7 @@ local function details(handle, slug)
     return data or caddy.skip('no_match', 'RAWG ya no tiene ficha de este juego')
 end
 
-local function refresh(p)
-    local game = caddy.game(p)
+local function lookup(game)
     local slug = caddy.linked(game, '^https?://rawg%.io/games/([%w-]+)/?$')
     local handle = caddy.key('rawg')
     local data
@@ -59,6 +58,23 @@ local function refresh(p)
         end
         caddy.metadata.check_title(game, row_of(data), true)
     end
+    return data, slug
+end
+
+function media_search(raw)
+    return caddy.media_search(raw, function(p, wanted, emit)
+        if not wanted.background then return end
+        local data = lookup(caddy.game(p))
+        local url = data.background_image
+        if type(url) == 'string' and url:match('^https://media%.rawg%.io/') then
+            emit({ role = 'background', url = url, source = 'rawg-metadata' })
+        end
+    end)
+end
+
+local function refresh(p)
+    local game = caddy.game(p)
+    local data, slug = lookup(game)
     local rating = tonumber(data.rating) or 0
     return caddy.metadata.complete(game, {
         description = data.description, release_date = caddy.metadata.date(data.released), critic_score = tonumber(data.metacritic),

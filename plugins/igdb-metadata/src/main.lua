@@ -66,8 +66,7 @@ local function row_of(item)
     return { name = item.name, platforms = names(item.platforms), dates = dates, item = item }
 end
 
-local function refresh(p)
-    local game = caddy.game(p)
+local function lookup(game)
     local slug = caddy.linked(game, '^https?://www%.igdb%.com/games/([%w-]+)/?$')
     local handle = caddy.key('twitch')
     local found
@@ -88,6 +87,39 @@ local function refresh(p)
             return rows
         end).item
     end
+    return found
+end
+
+function media_search(raw)
+    return caddy.media_search(raw, function(p, wanted, emit)
+        if not (wanted.cover or wanted.background) then return end
+        local found = lookup(caddy.game(p))
+        local function offer(role, item, size, thumb)
+            if not caddy.is_object(item) or type(item.image_id) ~= 'string' or #item.image_id > 128 then return end
+            local url = image(item, size)
+            if url then
+                emit({ role = role, asset_id = item.image_id, source = 'igdb-metadata',
+                    url = url, thumb_url = image(item, thumb), mime = 'image/jpeg' })
+            end
+        end
+        if wanted.cover then offer('cover', found.cover, 't_cover_big_2x', 't_cover_big') end
+        -- These dimensions describe the source, not the scaled rendition we ask for.
+        if wanted.background and caddy.is_list(found.artworks) then
+            for _, art in ipairs(found.artworks) do
+                if caddy.is_object(art) then
+                    local w, h = tonumber(art.width), tonumber(art.height)
+                    if w and h and w > h and w >= 1280 and h >= 720 then
+                        offer('background', art, 't_1080p', 't_screenshot_med')
+                    end
+                end
+            end
+        end
+    end)
+end
+
+local function refresh(p)
+    local game = caddy.game(p)
+    local found = lookup(game)
     local released = tonumber(found.first_release_date)
     local day, month, year = string.match(released and caddy.day(released) or '', '^(%d+)/(%d+)/(%d+)$')
     return caddy.metadata.complete(game, {

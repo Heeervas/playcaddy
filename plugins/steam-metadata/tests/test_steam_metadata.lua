@@ -221,4 +221,37 @@ test_link(ACTION, function()
     row.sources, row.links = nil, json_array({ { name = 'Steam', url = 'https://store.steampowered.com/app/990001/x' } })
 end, 'Steam')
 
+test('search offers official originals and a validated raw alternative without importing', function()
+    bought()
+    local base = 'https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/990001/'
+    local found = search_art({ 'cover', 'background', 'logo' }).candidates
+    same(#found, 4)
+    same(found[1].url, base .. 'library_600x900_2x.jpg')
+    same(found[2].url, 'https://store.akamai.steamstatic.com/images/bg.jpg?t=1')
+    same(found[3].url, base .. 'library_hero.jpg')
+    same(found[4].url, base .. 'logo.png')
+    same(found[4].source, 'steam-metadata')
+    same(#search_art({ 'background', 'background' }, 1).candidates, 1)
+    web[1].body = RECORD:gsub('steamstatic%.com', 'steamstatic.com.evil.test')
+    local fallback = search_art({ 'background' }).candidates
+    same(#fallback, 1)
+    same(fallback[1].url, base .. 'library_hero.jpg')
+end)
+
+test('search rejects invalid subjects, roles, limits and mismatched Steam records', function()
+    bought()
+    for _, request in ipairs({ '{}', '{"game_id":7,"roles":"cover"}', '{"game_id":7,"roles":["cover"],"game":{"id":8}}' }) do
+        same(json_decode(media_search(request)).ok, false)
+    end
+    for _, limit in ipairs({ 0, -1, 1.5, '2' }) do
+        same(search_art({ 'cover' }, limit).ok, false)
+    end
+    row.sources[2].store_game_id = '0'
+    same(search_art({ 'cover' }).ok, false)
+    same(#asked, 0)
+    bought()
+    web[1].body = RECORD:gsub('"steam_appid":990001', '"steam_appid":990009')
+    fails(search_art({ 'cover' }), 'Steam ha contestado con otro juego')
+end)
+
 finish_tests()
