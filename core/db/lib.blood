@@ -21,6 +21,14 @@ pub enum DbError {
 /// Always close with `defer playcaddy.db.Database.close(move db)`.
 pub linear struct Database {
     priv inner: bsqlite.Database,
+    priv entropy_seed: u64 = 0,
+    priv entropy_counter: u64 = 0,
+}
+
+priv fn initial_entropy_seed() -> u64 {
+    let t0 = std.perf.now_ns()
+    let t1 = std.perf.now_ns()
+    std.rand.splitmix_mix(t0) ^ std.rand.splitmix_mix(t1 ^ (t1 - t0) ^ 0x9e3779b97f4a7c15u64)
 }
 
 priv fn map_bsqlite_error(e: bsqlite.Error, context: str) -> DbError {
@@ -49,7 +57,7 @@ pub fn Database.open_memory() -> Database needs { std.sys.Clock, std.sys.Fs } fa
     let raw = bsqlite.Database.open_memory_rw() catch {
         e => fail map_bsqlite_error(e, "open_memory")
     }
-    let db = Database { inner: move raw }
+    let db = Database { inner: move raw, entropy_seed: initial_entropy_seed() }
     errdefer Database.close(move db)
     db.sync_clock()
     init_schema_internal(mut db, false)?
@@ -96,17 +104,22 @@ priv fn open_checked(path: str) -> Database needs { std.sys.Clock, std.sys.Fs } 
         fail .InvalidArgument { detail: "database path must not be empty" }
     }
     let raw = retry_open("open_file", { => try bsqlite.Database.open_rw(path) })?
-    Database { inner: move raw }
+    Database { inner: move raw, entropy_seed: initial_entropy_seed() }
 }
 
-priv fn migration_backup(mut db: Database, path: str) -> Option<str> needs { std.sys.Fs } fails { DbError } {
-    if check_schema_version(db.schema_version()?)? != .UpgradeV1 { return .None }
-    let backup = std.path.join(std.path.parent(path) ?? "", "playcaddy.v1.bak.sqlite")
+priv fn migration_backup(mut db: Database, path: str) -> Option<(str, i64)> needs { std.sys.Fs } fails { DbError } {
+    let action = check_schema_version(db.schema_version()?)?
+    let (filename, expected_version) = match action {
+        .UpgradeV1 => ("playcaddy.v1.bak.sqlite", 1i64),
+        .UpgradeV2 => ("playcaddy.v2.bak.sqlite", 2i64),
+        _ => return .None,
+    }
+    let backup = std.path.join(std.path.parent(path) ?? "", filename)
     if std.path.normalize(path).ascii_lower_str() == std.path.normalize(backup).ascii_lower_str() {
         fail .InvalidArgument("open the migration backup read-only")
     }
     let existing = std.sys.Fs.lstat(backup) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return .Some(backup),
+        std.sys.IoError { kind: .NotFound, .. } => return .Some((backup, expected_version)),
         _ => fail .Sql("check migration backup"),
     }
     if existing.kind != .File || existing.len == 0 { fail .InvalidArgument("invalid migration backup") }
@@ -120,10 +133,10 @@ pub fn Database.open_file(path: str) -> Database needs { std.sys.Clock, std.sys.
         Database.close(move db)
         fail e
     } }
-    if backup is .Some(target) {
+    if backup is .Some((target, expected_version)) {
         Database.close(move db)
         let receipt = snapshot_database(path, target)?
-        if receipt.schema_version != 1 { fail .TransactionFailed("migration source changed") }
+        if receipt.schema_version != expected_version { fail .TransactionFailed("migration source changed") }
         db = open_checked(path)?
     }
     errdefer Database.close(move db)
@@ -136,7 +149,7 @@ pub fn Database.open_file(path: str) -> Database needs { std.sys.Clock, std.sys.
 /// and its schema. That look costs 45 ms for a library of 3,400 games, so it is not repeated for each read.
 pub fn Database.open_ready(path: str) -> Database needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     let raw = open_raw_ready(path)?
-    let db = Database { inner: move raw }
+    let db = Database { inner: move raw, entropy_seed: initial_entropy_seed() }
     errdefer Database.close(move db)
     db.sync_clock()
     db_exec(mut db, "PRAGMA foreign_keys = ON;", "enable foreign_keys")?
@@ -146,12 +159,12 @@ pub fn Database.open_ready(path: str) -> Database needs { std.sys.Clock, std.sys
 /// Opens an initialized database for reading only; every write fails.
 pub fn Database.open_readonly(path: str) -> Database needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
     let raw = open_raw_ready(path, true)?
-    Database { inner: move raw }
+    Database { inner: move raw, entropy_seed: initial_entropy_seed() }
 }
 
 /// Closes the underlying `bsqlite.Database` handle.
 pub fn Database.close(move db: Database) needs { std.sys.Fs } {
-    let Database { inner } = move db
+    let Database { inner, .. } = move db
     bsqlite.Database.close(move inner)
 }
 

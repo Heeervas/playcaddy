@@ -1,0 +1,194 @@
+/// Shared Markdown Journal repository seam (`journal_entries` table, Schema v3).
+/// Frozen contract used by both Track 3A (Journal UI) and Track 3B (Multi-Device Sync).
+/// Entries are keyed cross-device by `game_sync_key` and use `ON DELETE SET NULL` on `game_id`
+/// so journal entries and tombstones survive local game deletion.
+namespace playcaddy.db
+
+priv fn decode_journal_entry(row: bsqlite.OutRow) -> playcaddy.model.JournalEntry {
+    playcaddy.model.JournalEntry {
+        entry_id: col_str(row, 0u64),
+        game_id: col_opt_i64(row, 1u64),
+        game_sync_key: col_str(row, 2u64),
+        body_md: col_str(row, 3u64),
+        revision: col_i64(row, 4u64),
+        updated_at: col_str(row, 5u64),
+        deleted_at: col_opt_str(row, 6u64),
+    }
+}
+
+/// Lists journal entries for `game_id` (matching by `game_id` or its stable `game_sync_key`), newest first.
+/// By default omits soft-deleted tombstones unless `include_deleted` is true.
+pub fn list_journal_entries(
+    mut db: Database,
+    game_id: i64,
+    include_deleted: bool = false,
+) -> Vec<playcaddy.model.JournalEntry> needs { std.sys.Fs } fails { DbError } {
+    if game_id <= 0 { return [] }
+    let rows = match resolve_game_sync_key(mut db, game_id)? {
+        .Some(sync_key) => {
+            let sql = if include_deleted {
+                "SELECT entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at FROM journal_entries WHERE game_id = ? OR game_sync_key = ? ORDER BY updated_at DESC, entry_id DESC"
+            } else {
+                "SELECT entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at FROM journal_entries WHERE (game_id = ? OR game_sync_key = ?) AND deleted_at IS NULL ORDER BY updated_at DESC, entry_id DESC"
+            }
+            db_query_params(mut db, sql, [val_i64(game_id), val_text(sync_key)], "list_journal_entries")?
+        },
+        .None => {
+            let sql = if include_deleted {
+                "SELECT entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at FROM journal_entries WHERE game_id = ? ORDER BY updated_at DESC, entry_id DESC"
+            } else {
+                "SELECT entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at FROM journal_entries WHERE game_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC, entry_id DESC"
+            }
+            db_query_params(mut db, sql, [val_i64(game_id)], "list_journal_entries local")?
+        },
+    }
+    [decode_journal_entry(r) for r in rows.rows]
+}
+
+/// Creates or updates a journal entry with optimistic revision locking (`expected_revision`).
+/// - `expected_revision == 0`: creates a new entry (fails `.Constraint` if `entry_id` already exists and is active).
+/// - `expected_revision > 0`: requires the stored entry's `revision == expected_revision` (fails `.Constraint` on conflict).
+/// Transactionally records an outbox entry when Sync is enabled.
+pub fn save_journal_entry(
+    mut db: Database,
+    entry_id: str,
+    game_id: Option<i64>,
+    game_sync_key: str,
+    body_md: str,
+    expected_revision: i64,
+) -> playcaddy.model.JournalEntry needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    let eid = entry_id.trim()
+    if eid.is_empty() || eid.len() > 128 {
+        fail .InvalidArgument { detail: "journal entry_id must be 1..=128 characters" }
+    }
+    if expected_revision < 0 {
+        fail .InvalidArgument { detail: "journal expected_revision must be non-negative" }
+    }
+    db.sync_clock()
+    let now = now_rfc3339()
+    db.in_or_new_transaction({ mut tx: Database =>
+        let existing_rows = db_query_params(
+            mut tx,
+            "SELECT entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at FROM journal_entries WHERE entry_id = ?",
+            [val_text(eid)],
+            "lookup journal_entry",
+        )?
+        let resolved_key = if !game_sync_key.trim().is_empty() {
+            game_sync_key.trim().clone()
+        } else if game_id is .Some(gid) && gid > 0 {
+            resolve_game_sync_key(mut tx, gid)? ?? ""
+        } else {
+            ""
+        }
+        let next_rev: i64 = 1
+        match existing_rows.get(0u64) {
+            .Some(row) => {
+                let cur = decode_journal_entry(row)
+                if cur.revision != expected_revision {
+                    fail DbError.Constraint { detail: "journal revision conflict for entry_id=$eid" }
+                }
+                if resolved_key.is_empty() { resolved_key = cur.game_sync_key.clone() }
+                if resolved_key.is_empty() && game_id.is_none() {
+                    fail DbError.InvalidArgument { detail: "journal entry requires game_id or canonical game_sync_key" }
+                }
+                next_rev = cur.revision + 1
+                let _ = db_exec_params(
+                    mut tx,
+                    "UPDATE journal_entries SET game_id = ?, game_sync_key = ?, body_md = ?, revision = ?, updated_at = ?, deleted_at = NULL WHERE entry_id = ?",
+                    [val_opt_i64(game_id), val_text(resolved_key), val_text(body_md), val_i64(next_rev), val_text(now), val_text(eid)],
+                    "update journal_entry",
+                )?
+            },
+            .None => {
+                if expected_revision != 0 {
+                    fail DbError.NotFound { entity: "journal_entry id=$eid" }
+                }
+                if resolved_key.is_empty() && game_id.is_none() {
+                    fail DbError.InvalidArgument { detail: "journal entry requires game_id or canonical game_sync_key" }
+                }
+                let _ = db_exec_params(
+                    mut tx,
+                    "INSERT INTO journal_entries(entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                    [val_text(eid), val_opt_i64(game_id), val_text(resolved_key), val_text(body_md), val_i64(next_rev), val_text(now)],
+                    "insert journal_entry",
+                )?
+            },
+        }
+        // Only export journal entries tied to a canonical cross-device game identity; local-only games stay quarantined.
+        if !resolved_key.is_empty() && !resolved_key.starts_with("local:") {
+            let dto = playcaddy.model.SyncJournalDto {
+                entry_id: eid.clone(),
+                game_sync_key: resolved_key.clone(),
+                body_md: body_md.clone(),
+                revision: next_rev,
+                updated_at: now.clone(),
+                deleted_at: .None,
+            }
+            record_sync_outbox_if_enabled(mut tx, "journal_entry", eid, .Some(expected_revision), std.json.encode(dto), now)?
+        }
+        playcaddy.model.JournalEntry {
+            entry_id: eid.clone(),
+            game_id,
+            game_sync_key: resolved_key,
+            body_md: body_md.clone(),
+            revision: next_rev,
+            updated_at: now.clone(),
+            deleted_at: .None,
+        }
+    })?
+}
+
+/// Soft-deletes a journal entry (sets `deleted_at`, bumps `revision`) and records an independent tombstone
+/// in `sync_tombstones` + `sync_outbox` when Sync is enabled.
+pub fn delete_journal_entry(
+    mut db: Database,
+    entry_id: str,
+    expected_revision: i64,
+) -> playcaddy.model.JournalEntry needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    let eid = entry_id.trim()
+    if eid.is_empty() {
+        fail .InvalidArgument { detail: "journal entry_id must not be empty" }
+    }
+    if expected_revision <= 0 {
+        fail .Constraint { detail: "journal delete requires expected_revision > 0 for entry_id=$eid" }
+    }
+    db.sync_clock()
+    let now = now_rfc3339()
+    db.in_or_new_transaction({ mut tx: Database =>
+        let rows = db_query_params(
+            mut tx,
+            "SELECT entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at FROM journal_entries WHERE entry_id = ?",
+            [val_text(eid)],
+            "lookup journal_entry for delete",
+        )?
+        let .Some(row) = rows.get(0u64) else {
+            fail DbError.NotFound { entity: "journal_entry id=$eid" }
+        }
+        let cur = decode_journal_entry(row)
+        if cur.deleted_at.is_some() {
+            fail DbError.NotFound { entity: "journal_entry id=$eid" }
+        }
+        if cur.revision != expected_revision {
+            fail DbError.Constraint { detail: "journal revision conflict for entry_id=$eid" }
+        }
+        let next_rev = cur.revision + 1
+        let _ = db_exec_params(
+            mut tx,
+            "UPDATE journal_entries SET revision = ?, updated_at = ?, deleted_at = ? WHERE entry_id = ? AND deleted_at IS NULL",
+            [val_i64(next_rev), val_text(now), val_text(now), val_text(eid)],
+            "soft_delete journal_entry",
+        )?
+        if !cur.game_sync_key.is_empty() && !cur.game_sync_key.starts_with("local:") {
+            record_sync_tombstone_if_enabled(mut tx, SyncTombstoneInput { entity_kind: "journal_entry", entity_key: eid.clone(), sync_id: eid.clone(), base_rev: .Some(cur.revision), now_iso: now.clone() })?
+        }
+        playcaddy.model.JournalEntry {
+            entry_id: cur.entry_id,
+            game_id: cur.game_id,
+            game_sync_key: cur.game_sync_key,
+            body_md: cur.body_md,
+            revision: next_rev,
+            updated_at: now.clone(),
+            deleted_at: .Some(now.clone()),
+        }
+    })?
+}

@@ -1,0 +1,94 @@
+/// Replaceable Track 3A backend seam for Markdown Journal & local recovery drafts.
+/// Track 3A extends/replaces this file without touching `ui/app/drawer_work.blood` or `ui/app/service.blood`.
+namespace playcaddy.app
+
+priv fn journal_draft_setting_key(game_id: i64) -> str { "journal/draft/$game_id" }
+
+/// Loads active journal entries for `game_id` (matching local `game_id` or canonical `game_sync_key`).
+pub fn load_game_journal(
+    app: AppRuntime,
+    game_id: i64,
+) -> Result<Vec<playcaddy.model.JournalEntry>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let loaded = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.list_journal_entries(mut db, game_id) catch { _ => fail AppError.Database }
+    }
+    match loaded {
+        .Ok(entries) => .Ok(entries),
+        .Err(_) => .Err("No se pudo cargar el diario."),
+    }
+}
+
+/// Creates or updates a journal entry with optimistic revision locking (`expected_revision`).
+pub fn save_game_journal_entry(
+    app: AppRuntime,
+    entry_id: str,
+    game_id: i64,
+    game_sync_key: str,
+    body_md: str,
+    expected_revision: i64,
+) -> Result<playcaddy.model.JournalEntry, str> needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only { return .Err("Perfil en solo lectura.") }
+    let saved = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let gid: Option<i64> = if game_id > 0 { .Some(game_id) } else { .None }
+        playcaddy.db.save_journal_entry(mut db, entry_id, gid, game_sync_key, body_md, expected_revision) catch { _ => fail AppError.Database }
+    }
+    match saved {
+        .Ok(entry) => .Ok(entry),
+        .Err(_) => .Err("No se pudo guardar la nota del diario."),
+    }
+}
+
+/// Soft-deletes a journal entry (requires `expected_revision > 0`) and records a sync tombstone.
+pub fn delete_game_journal_entry(
+    app: AppRuntime,
+    entry_id: str,
+    expected_revision: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only { return .Some("Perfil en solo lectura.") }
+    let deleted = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let _ = playcaddy.db.delete_journal_entry(mut db, entry_id, expected_revision) catch { _ => fail AppError.Database }
+    }
+    if deleted.is_ok() { .None } else { .Some("No se pudo eliminar la nota del diario.") }
+}
+
+/// Persists or clears a local-only journal recovery draft (NEVER enters `sync_outbox`).
+pub fn save_journal_recovery_draft(
+    app: AppRuntime,
+    draft: playcaddy.model.JournalDraft,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only || draft.game_id <= 0 { return .Some("Perfil en solo lectura.") }
+    let saved = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        if draft.body_md.is_empty() {
+            playcaddy.db.delete_setting(mut db, journal_draft_setting_key(draft.game_id)) catch { _ => fail AppError.Database }
+        } else {
+            playcaddy.db.set_setting(mut db, journal_draft_setting_key(draft.game_id), std.json.encode(draft)) catch { _ => fail AppError.Database }
+        }
+    }
+    if saved.is_ok() { .None } else { .Some("No se pudo guardar el borrador del diario.") }
+}
+
+/// Recovers an unsaved local journal draft for `game_id`.
+pub fn recover_journal_draft(
+    app: AppRuntime,
+    game_id: i64,
+) -> Result<Option<playcaddy.model.JournalDraft>, str> needs { std.sys.Fs, std.sys.Clock } {
+    if game_id <= 0 { return .Ok(.None) }
+    let loaded: Result<Option<playcaddy.model.JournalDraft>, AppError> = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let raw = playcaddy.db.get_setting(mut db, journal_draft_setting_key(game_id)) catch { _ => fail AppError.Database }
+        if raw is .Some(text) { (try std.json.decode<playcaddy.model.JournalDraft>(text)).ok() } else { .None }
+    }
+    match loaded {
+        .Ok(draft) => .Ok(draft),
+        .Err(_) => .Err("No se pudo recuperar el borrador del diario."),
+    }
+}

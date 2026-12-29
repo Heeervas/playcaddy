@@ -159,6 +159,101 @@ pub enum AfterGameCloseAction { None, Restore }
 @derive(Copy, Eq)
 pub enum BackupSchedule { Off, Daily, Weekly, OnClose }
 
+/// Initial Desktop library view (`0 = Details, 1 = Grid, 2 = List, 3 = Last`).
+/// Migrates existing `general.start_view` integer encoding without creating a competing key.
+@derive(Copy, Eq, Show)
+pub enum StartView { Details, Grid, List, Last }
+
+pub fn StartView.to_u64(view: StartView) -> u64 {
+    match view {
+        .Details => 0,
+        .Grid => 1,
+        .List => 2,
+        .Last => 3,
+    }
+}
+
+pub fn StartView.from_u64(raw: u64) -> Option<StartView> {
+    match raw {
+        0 => .Some(.Details),
+        1 => .Some(.Grid),
+        2 => .Some(.List),
+        3 => .Some(.Last),
+        _ => .None,
+    }
+}
+
+/// Coalesced last Desktop view state restored when `general.start_view == 3` (`Last`).
+@derive(Eq, std.Json)
+pub struct LastViewState {
+    pub view: u64 = 1,
+    pub selected_game_id: Option<i64> = .None,
+    pub sort_field: str = "",
+    pub sort_dir: str = "",
+}
+
+/// One configurable column in the Desktop List view (`appearance.list_columns`).
+@derive(Eq, std.Json)
+pub struct ListColumnSpec {
+    pub id: str,
+    pub visible: bool = true,
+    pub width: u64 = 120,
+}
+
+pub fn default_list_columns() -> Vec<ListColumnSpec> {
+    [
+        ListColumnSpec { id: "name", visible: true, width: 280 },
+        ListColumnSpec { id: "playtime", visible: true, width: 110 },
+        ListColumnSpec { id: "last_activity", visible: true, width: 130 },
+        ListColumnSpec { id: "store", visible: true, width: 110 },
+        ListColumnSpec { id: "status", visible: true, width: 120 },
+        ListColumnSpec { id: "critic_score", visible: true, width: 90 },
+        ListColumnSpec { id: "community_score", visible: false, width: 90 },
+        ListColumnSpec { id: "user_score", visible: true, width: 90 },
+    ]
+}
+
+/// One configurable section in the Desktop Dossier view (`appearance.dossier_sections`, keyed by stable ID).
+@derive(Eq, std.Json)
+pub struct DossierSectionSpec {
+    pub id: str,
+    pub visible: bool = true,
+}
+
+pub fn default_dossier_sections() -> Vec<DossierSectionSpec> {
+    [
+        DossierSectionSpec { id: "overview", visible: true },
+        DossierSectionSpec { id: "activity", visible: true },
+        DossierSectionSpec { id: "captures", visible: true },
+        DossierSectionSpec { id: "journal", visible: true },
+        DossierSectionSpec { id: "achievements", visible: true },
+        DossierSectionSpec { id: "hltb", visible: true },
+        DossierSectionSpec { id: "details", visible: true },
+        DossierSectionSpec { id: "links", visible: true },
+    ]
+}
+
+/// Checks whether a theme-override commit matches the current generation token,
+/// preventing Theme Editor, Catalog Theme Preview, and Sync from clobbering each other.
+pub fn can_commit_theme_generation(current: u64, expected: u64) -> bool {
+    current == expected
+}
+
+/// Advances the monotonic theme-override commit generation token.
+pub fn next_theme_commit_generation(
+    current: u64,
+    theme_id: str,
+    source: playcaddy.model.ThemeCommitSource,
+    is_preview: bool,
+) -> playcaddy.model.ThemeCommitGeneration {
+    playcaddy.model.ThemeCommitGeneration {
+        generation: current + 1,
+        theme_id: theme_id.clone(),
+        source,
+        is_preview,
+    }
+}
+
 /// Typed application settings persisted to SQLite `settings(key, value_json)` and TOML.
 /// Note: `ExtensionsData` is ALWAYS deep-copied during migration (non-negotiable invariant, never toggleable).
 @derive(Eq)
@@ -166,6 +261,8 @@ pub struct AppSettings {
     // General
     pub locale: playcaddy.model.LocaleCode,
     pub startup_mode: playcaddy.model.ThemeMode,
+    pub start_view: StartView = .Grid,
+    pub last_view_state: LastViewState = LastViewState {},
     pub minimize_to_tray: bool,
     pub close_to_tray: bool = false,
     pub start_on_boot: bool = false,
@@ -200,6 +297,9 @@ pub struct AppSettings {
     pub font_scale: f64,
     pub use_acrylic_backdrop: bool,
     pub visible_fields: VisibleFields = VisibleFields {},
+    pub list_columns: Vec<ListColumnSpec> = default_list_columns(),
+    pub dossier_sections: Vec<DossierSectionSpec> = default_dossier_sections(),
+    pub theme_commit_generation: u64 = 0,
 
     // Library & Duplicates
     pub hide_secondary_duplicates: bool,
@@ -209,6 +309,12 @@ pub struct AppSettings {
     pub default_sort_dir: playcaddy.model.SortDir,
     pub confirm_uninstall: bool,
     pub optimize_downloaded_media: bool = true,
+    pub explorer_open: bool = false,
+    pub explorer_expanded_keys: Vec<str> = [],
+
+    // Sync & Discord (Wave 3)
+    pub sync: playcaddy.model.SyncConfig = playcaddy.model.SyncConfig {},
+    pub discord: playcaddy.model.DiscordConfig = playcaddy.model.DiscordConfig {},
 
     // Scanners & Emulators
     pub auto_scan_on_startup: bool,
@@ -482,6 +588,8 @@ pub fn SettingsState.reset_section_defaults(mut st: SettingsState, section: Sett
         .General => {
             st.draft.locale = def.locale
             st.draft.startup_mode = def.startup_mode
+            st.draft.start_view = def.start_view
+            st.draft.last_view_state = def.last_view_state
             st.draft.minimize_to_tray = def.minimize_to_tray
             st.draft.close_to_tray = def.close_to_tray
             st.draft.start_on_boot = def.start_on_boot
@@ -501,6 +609,8 @@ pub fn SettingsState.reset_section_defaults(mut st: SettingsState, section: Sett
             st.draft.backup_include_media_list = def.backup_include_media_list
             st.draft.check_updates_on_start = def.check_updates_on_start
             st.draft.data_directory = def.data_directory
+            st.draft.sync = def.sync
+            st.draft.discord = def.discord
         }
         .Appearance => {
             st.draft.desktop_theme_id = def.desktop_theme_id
@@ -515,6 +625,9 @@ pub fn SettingsState.reset_section_defaults(mut st: SettingsState, section: Sett
             st.draft.font_scale = def.font_scale
             st.draft.use_acrylic_backdrop = def.use_acrylic_backdrop
             st.draft.visible_fields = def.visible_fields
+            st.draft.list_columns = def.list_columns
+            st.draft.dossier_sections = def.dossier_sections
+            // Monotonic theme_commit_generation is NEVER reset by resetting Appearance defaults.
         }
         .LibraryDuplicates => {
             st.draft.hide_secondary_duplicates = def.hide_secondary_duplicates
@@ -524,6 +637,8 @@ pub fn SettingsState.reset_section_defaults(mut st: SettingsState, section: Sett
             st.draft.default_sort_dir = def.default_sort_dir
             st.draft.confirm_uninstall = def.confirm_uninstall
             st.draft.optimize_downloaded_media = def.optimize_downloaded_media
+            st.draft.explorer_open = def.explorer_open
+            st.draft.explorer_expanded_keys = def.explorer_expanded_keys
         }
         .ScannersEmulators => {
             st.draft.auto_scan_on_startup = def.auto_scan_on_startup

@@ -43,7 +43,9 @@ public sealed class ImportTests : IDisposable
             ["GameId"] = "Excluded", ["GameName"] = "Skipped",
         });
         playnite.Import();
-        Assert.Equal(2L, playnite.Query("PRAGMA user_version"));
+        Assert.Equal(3L, playnite.Query("PRAGMA user_version"));
+        Assert.Equal(0L, playnite.Query("SELECT count(*) FROM journal_entries"));
+        Assert.Equal(0L, playnite.Query("SELECT count(*) FROM sync_outbox"));
         const string imported = "SELECT game_name FROM import_exclusions "
             + "WHERE plugin_id = 'steam-library' AND store_game_id = 'excluded'";
         Assert.Equal("Skipped", playnite.Query(imported));
@@ -52,6 +54,17 @@ public sealed class ImportTests : IDisposable
         using (SqliteCommand downgrade = connection.CreateCommand())
         {
             downgrade.CommandText = """
+                DROP TABLE journal_entries;
+                DROP TABLE sync_state;
+                DROP TABLE sync_outbox;
+                DROP TABLE sync_applied_ops;
+                DROP TABLE sync_tombstones;
+                DROP TABLE sync_conflicts;
+                DROP INDEX idx_sessions_sync_id;
+                DROP INDEX idx_playtime_adjustments_sync_id;
+                ALTER TABLE playtime_adjustments DROP COLUMN sync_id;
+                ALTER TABLE playtime_adjustments DROP COLUMN updated_at;
+                ALTER TABLE playtime_adjustments DROP COLUMN deleted_at;
                 DROP TABLE import_exclusions;
                 DROP TABLE volume_mounts;
                 ALTER TABLE games DROP COLUMN volume_guid;
@@ -64,7 +77,7 @@ public sealed class ImportTests : IDisposable
             downgrade.ExecuteNonQuery();
         }
         playnite.Import();
-        Assert.Equal(2L, playnite.Query("PRAGMA user_version"));
+        Assert.Equal(3L, playnite.Query("PRAGMA user_version"));
         Assert.Equal("Skipped", playnite.Query(imported));
         Assert.Equal(1L, playnite.Query("SELECT count(*) FROM import_exclusions "
             + "WHERE plugin_id = 'epic-library' AND store_game_id = 'pack/a'"));
@@ -72,6 +85,7 @@ public sealed class ImportTests : IDisposable
             + "WHERE sync_id IS NULL AND updated_at IS NULL AND deleted_at IS NULL"));
         Assert.Equal(2L, playnite.Query("SELECT count(*) FROM games WHERE volume_guid IS NULL"));
         Assert.Equal(0L, playnite.Query("SELECT count(*) FROM volume_mounts"));
+        Assert.Equal(0L, playnite.Query("SELECT count(*) FROM sync_tombstones"));
 
         using var backup = new SqliteConnection(new SqliteConnectionStringBuilder
         {
@@ -84,6 +98,39 @@ public sealed class ImportTests : IDisposable
         Assert.Equal(1L, check.ExecuteScalar());
         check.CommandText = "SELECT count(*) FROM game_fts WHERE game_fts MATCH 'Portal'";
         Assert.Equal(1L, check.ExecuteScalar());
+
+        // Also verify v2 -> v3 upgrade creates playcaddy.v2.bak.sqlite outside staging.
+        using (SqliteConnection connection = PlayCaddyWriter.Open(playnite.DatabasePath))
+        using (SqliteCommand downgradeV2 = connection.CreateCommand())
+        {
+            downgradeV2.CommandText = """
+                DROP TABLE journal_entries;
+                DROP TABLE sync_state;
+                DROP TABLE sync_outbox;
+                DROP TABLE sync_applied_ops;
+                DROP TABLE sync_tombstones;
+                DROP TABLE sync_conflicts;
+                DROP INDEX idx_sessions_sync_id;
+                DROP INDEX idx_playtime_adjustments_sync_id;
+                ALTER TABLE playtime_adjustments DROP COLUMN sync_id;
+                ALTER TABLE playtime_adjustments DROP COLUMN updated_at;
+                ALTER TABLE playtime_adjustments DROP COLUMN deleted_at;
+                PRAGMA user_version = 2;
+                """;
+            downgradeV2.ExecuteNonQuery();
+        }
+        playnite.Import();
+        Assert.Equal(3L, playnite.Query("PRAGMA user_version"));
+        Assert.Equal(0L, playnite.Query("SELECT count(*) FROM journal_entries"));
+        using var backupV2 = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(playnite.Destination, "playcaddy.v2.bak.sqlite"),
+            Mode = SqliteOpenMode.ReadOnly, Pooling = false,
+        }.ToString());
+        backupV2.Open();
+        using SqliteCommand checkV2 = backupV2.CreateCommand();
+        checkV2.CommandText = "PRAGMA user_version";
+        Assert.Equal(2L, checkV2.ExecuteScalar());
     }
 
     [Fact]
