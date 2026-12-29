@@ -52,7 +52,7 @@ local function fetch(job, url, keep)
         return nil
     end
     job.room = job.room - #reply.body
-    if reply.status_code == 404 then return nil end
+    if reply.status_code == 404 then return nil, 'not_found' end
     if reply.status_code ~= 200 then
         job.calls = 0
         return nil
@@ -95,7 +95,8 @@ local function product_title(job, id)
         cached = cached.title
     end
     if library.text(cached) then return cached end
-    local product = fetch(job, PRODUCTS .. id .. '?locale=en-US', { title = true, id = true, client_id = true, clientId = true })
+    local product, reason = fetch(job, PRODUCTS .. id .. '?locale=en-US', { title = true, id = true, client_id = true, clientId = true })
+    if not product then return nil, reason end
     if not is_object(product) or (product.id ~= nil and gog.id(product.id) ~= id) then return nil end
     remember_client(id, product)
     local title = library.text(product.title)
@@ -114,16 +115,18 @@ function gog.games(handle)
     if not complete and #ids == 0 then return nil end
     for _, id in ipairs(ids) do
         local game = found[id]
-        game.name = game.name or product_title(job, id)
         if not game.name then
-            -- No metadata to add, and a new game cannot be created without a name.
-            found[id] = nil
-            complete = false
+            local reason
+            game.name, reason = product_title(job, id)
+            if not game.name then
+                found[id] = nil
+                if reason ~= 'not_found' then complete = false end
+            end
         end
     end
     if not complete then return found, 'Puede faltar algún juego: no se pudo completar la sincronización de GOG' end
     for _, id in ipairs(ids) do
-        if clients[id] then pending[#pending + 1] = { id = id, client = clients[id] } end
+        if found[id] and clients[id] then pending[#pending + 1] = { id = id, client = clients[id] } end
         if #pending == 15 then break end
     end
     return found

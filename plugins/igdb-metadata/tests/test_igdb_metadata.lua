@@ -75,7 +75,7 @@ end)
 test('a link to the game before it, or a record of another page, changes nothing', function()
     linked_game()
     row.name = 'Moonlit Harbor'
-    same(press(ACTION).ok, false)
+    skips(press(ACTION), 'no_match', 'el enlace a IGDB de este juego lleva a otro que se llama «Moonlit Harbor 2»')
     same(row.description, nil)
     linked_game()
     row.links[1].url = 'https://www.igdb.com/games/moonlit-harbor-2--1'
@@ -110,7 +110,7 @@ test('search separates renditions, bounds each role and skips non-HD or unsafe a
     same(asked[1].auth_handle, 'handle-twitch')
     same(#search_art({ 'background' }, 2).candidates, 2)
     row.name = 'Moonlit Harbor 3'
-    same(search_art({ 'cover' }).ok, false)
+    same(search_art({ 'cover' }), { ok = true, candidates = json_array() })
 end)
 
 test('exposes the first IGDB video as a canonical YouTube link exactly once', function()

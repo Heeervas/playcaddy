@@ -86,7 +86,7 @@ test('finds by name only the same title of the same year', function()
     library({ id = 7, name = 'Moonlit Harbor 2', release_date = '1994-01-01' })
     on('https://store.steampowered.com/api/storesearch/', '{"items":[{"type":"app","name":"Moonlit Harbor 2","id":990001}]}')
     on(DETAILS, RECORD)
-    fails(press(ACTION), 'Steam tiene un juego con ese nombre, pero de otro año o de otra plataforma')
+    skips(press(ACTION), 'no_match', 'Steam tiene un juego con ese nombre, pero de otro año o de otra plataforma')
     same(row.critic_score, nil)
 end)
 
@@ -115,7 +115,7 @@ end)
 test('a link to another game changes nothing', function()
     library({ id = 7, name = 'Desierto', links = json_array({ { name = 'Steam', url = 'https://store.steampowered.com/app/990001/x' } }) })
     on(DETAILS, RECORD)
-    fails(press(ACTION), 'el enlace a Steam de este juego lleva a otro que se llama «Moonlit Harbor 2»')
+    skips(press(ACTION), 'no_match', 'el enlace a Steam de este juego lleva a otro que se llama «Moonlit Harbor 2»')
     same(row.description, nil)
 end)
 
@@ -164,7 +164,7 @@ test('a link to the game before it, or to the one after, changes nothing', funct
     bought()
     row.sources, row.name = nil, 'Moonlit Harbor'
     row.links = json_array({ { name = 'Steam', url = 'https://store.steampowered.com/app/990001/x' } })
-    same(press(ACTION).ok, false)
+    skips(press(ACTION), 'no_match', 'el enlace a Steam de este juego lleva a otro que se llama «Moonlit Harbor 2»')
     same(row.description, nil)
     row.name = 'Moonlit Harbor 2: Game of the Year Edition'
     same(press(ACTION).ok, true, 'an edition is the same game')

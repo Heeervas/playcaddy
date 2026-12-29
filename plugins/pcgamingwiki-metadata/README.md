@@ -6,10 +6,10 @@ publisher, genres and series, and adds the link. It needs no key.
 
 ## Which game it is
 The page in its only PCGamingWiki link. If the page names another Steam number than the game, nothing changes.
-Otherwise it searches the title: only the same title counts, of the same platform and at most a year apart when both sides say them.
+A saved link must match the title, even if the year or platform differs. A title search also checks that the
+platforms overlap and the release dates are at most five years apart when both sides supply them.
 Case, accents, spaces, signs and the name of an edition (such as "Gold Edition" or "GOTY") do not matter; a number, a remaster or a
-remake is another game. If more than one is left, it says so and changes nothing. The record that it reads in the end has to be of
-the same game too, also when a link led to it.
+remake is another game. If more than one is left, it says so and changes nothing.
 
 ## Limits
 One request, two when it has to search. Between two jobs it leaves two seconds for each request. After an answer 429 it asks nothing until

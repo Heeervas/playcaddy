@@ -89,7 +89,9 @@ test('the same game has the same title, but for the name of an edition', functio
             caddy.metadata.check_title(request.game, theirs)
             return { ok = true }
         end
-        return press('x').ok
+        local reply = press('x')
+        same(reply.ok, true)
+        return reply.status ~= 'skipped'
     end
     for _, theirs in ipairs({ 'FARO™: Mar', 'Faro - Mar', 'Faro Mar: Game of the Year Edition', 'Faro Mar GOTY', 'Faro Mar - Digital Deluxe Edition',
         'Faro Mar (Standard Edition)', 'Faro Mar Gold Edition', 'Faro Mar Premium Edition', 'Faro Mar Ultimate Edition', 'Faro Mar Complete Edition' }) do
@@ -117,10 +119,10 @@ test('search and detail pages must agree on initials and every sequel number', f
                 return { ok = true }
             end
             local reply = press('x')
-            if search and not matches then
+            if not matches then
                 same({ reply.ok, reply.status, reply.reason }, { true, 'skipped', 'no_match' }, ours .. ' / ' .. theirs)
             else
-                same(reply.ok, matches, ours .. ' / ' .. theirs)
+                same(reply, { ok = true }, ours .. ' / ' .. theirs)
             end
         end
     end
@@ -185,7 +187,7 @@ test('a sign that tells two games apart counts, and no other', function()
                 work = function(request)
                     return { ok = caddy.metadata.check_title(request.game, names[b]) == nil }
                 end
-                same(press('x').ok, false, names[a] .. ' and ' .. names[b])
+                same(press('x').reason, 'no_match', names[a] .. ' and ' .. names[b])
             end
         end
     end
@@ -199,14 +201,18 @@ test('a sign that tells two games apart counts, and no other', function()
     end
 end)
 
-test('what is found by a link is measured like what is found by its name', function()
+test('searched details and search results use the same release checks', function()
     local function check(game, theirs)
         library({ id = 7, name = 'Prey', release_date = game.year, platforms = game.platforms })
         work = function(request)
-            caddy.metadata.check_title(request.game, theirs)
-            return { ok = caddy.metadata.choose(request.game, { theirs }) == theirs }
+            caddy.metadata.check_title(request.game, theirs, true)
+            return { ok = true }
         end
-        return press('x').ok
+        local reply = press('x')
+        same(reply.ok, true)
+        local chosen = caddy.metadata.choose(row, { theirs }, true)
+        same(reply.status ~= 'skipped', chosen == theirs)
+        return chosen == theirs
     end
     local old, new = { name = 'Prey', dates = { '2006-07-11' } }, { name = 'Prey', dates = { '2017-05-05' }, platforms = { 'PC' } }
     same(check({ year = '2006' }, old), true)

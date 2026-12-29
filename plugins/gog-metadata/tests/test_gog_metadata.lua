@@ -63,6 +63,14 @@ test('uses the year between two games of one name', function()
     skips(press(ACTION), 'no_match', 'GOG tiene un juego con ese nombre, pero de otro año o de otra plataforma')
 end)
 
+test('a matching catalogue date counts even when the product has a much earlier access date', function()
+    library({ id = 7, name = 'Moonlit Harbor 2 Remastered', release_date = '2021' })
+    on('https://catalog.gog.com/v1/catalog?', CATALOG)
+    on('https://api.gog.com/products/1200000001?', (PRODUCT:gsub('2021', '2014')))
+    same(press(ACTION).ok, true)
+    same(row.description, '<p>Sail far</p>')
+end)
+
 test('tries the expanded name after an empty catalogue', function()
     library({ id = 7, name = 'BG3' })
     local search = 'https://catalog.gog.com/v1/catalog?limit=10&page=1&productType=in:game,pack&query=like:'
@@ -103,7 +111,7 @@ end
 
 test('a link needs the same title, an own copy does not', function()
     linked_game('Moonlit Harbor 2')
-    same(press(ACTION).ok, false, 'a remaster is another game')
+    skips(press(ACTION), 'no_match', 'el enlace a GOG de este juego lleva a otro que se llama «Moonlit Harbor 2 — Remastered»')
     same(row.description, nil)
     linked_game('Moonlit Harbor 2 Remastered')
     same(press(ACTION).ok, true)

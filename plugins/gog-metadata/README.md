@@ -5,10 +5,10 @@ publisher and genres from the catalogue, when it lists the game. It needs no key
 
 ## Which game it is
 The product number that `gog-library` gave, or the one in its only GOGDB link.
-Otherwise it searches the title: only the same title counts, of the same platform and at most a year apart when both sides say them.
+A saved link must match the title, even if the year or platform differs. A title search also checks that the
+platforms overlap and the release dates are at most five years apart when both sides supply them.
 Case, accents, spaces, signs and the name of an edition (such as "Gold Edition" or "GOTY") do not matter; a number, a remaster or a
-remake is another game. If more than one is left, it says so and changes nothing. The record that it reads in the end has to be of
-the same game too, also when a link led to it; for a copy that he owns there, its number is enough.
+remake is another game. If more than one is left, it says so and changes nothing. For an owned copy, the store ID is enough.
 
 ## What it changes
 Texts, the date and the critics' score follow the provider when he presses the button. Lists (genres, studio, publisher,
