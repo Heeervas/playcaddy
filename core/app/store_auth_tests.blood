@@ -76,14 +76,14 @@ priv layer LoginWeb: PluginWeb {
                 assert body == "code=v3.code%2B1&redirect_uri=com.scee.psxandroid.scecompcall%3A%2F%2Fredirect&grant_type=authorization_code&token_format=jwt"
                 return 5
             }
-            assert request.url == "https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token"
+            assert request.url == "https://account-public-service-prod.ol.epicgames.com/account/api/oauth/token"
             assert body == "grant_type=authorization_code&code=code%2B%26&token_type=eg1"
             return 4
         }
         assert body.contains("&code=code%2B%26&code_verifier=verifier-") && !body.contains("client_secret")
         match request.url {
             "https://auth.gog.com/token" => 3,
-            "https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token" if body.contains("token_type=eg1") => 4,
+            "https://account-public-service-prod.ol.epicgames.com/account/api/oauth/token" if body.contains("token_type=eg1") => 4,
             "https://ca.account.sony.com/api/authz/v3/oauth/token" if body.contains("token_format=jwt") => 5,
             _ => 0,
         }
@@ -94,11 +94,11 @@ priv layer LoginWeb: PluginWeb {
             1 => r#"{"Token":"user-ticket","DisplayClaims":{"xui":[{"uhs":"1234"}]}}"#,
             2 => r#"{"Token":"xsts-ticket","DisplayClaims":{"xui":[{"uhs":"1234","xid":"2533274800000001"}]},"NotAfter":"1970-01-01T01:00:00Z"}"#,
             3 => r#"{"access_token":"gog-ticket","expires_in":3600}"#,
-            9 => r#"{"access_token":"gog-ticket","expires_in":3600,"user_id":9007199254740993}"#,
-            4 => r#"{"access_token":"epic-ticket","expires_at":"1970-01-01T01:00:00Z"}"#,
-            5 => r#"{"access_token":"ps-ticket","expires_in":3600}"#,
+            9 => r#"{"access_token":"gog-ticket","expires_in":3600,"user_id":9007199254740993,"refresh_token":"renew-gog"}"#,
+            4 => r#"{"access_token":"epic-ticket","account_id":"epic-id","refresh_token":"renew-epic","expires_at":"1970-01-01T01:00:00Z"}"#,
+            5 => r#"{"access_token":"ps-ticket","refresh_token":"renew-ps","expires_in":3600}"#,
             7 => r#"{"authenticated":true}"#,
-            8 => r#"{"access_token":"access+ticket"}"#,
+            8 => r#"{"access_token":"access+ticket","refresh_token":"renew-xbox"}"#,
             _ => "{}",
         }))
     }
@@ -119,15 +119,26 @@ priv fn check_envelope(id: str, expected: str, until: str = TEST_EXPIRY) needs {
     let .Some(spec) = playcaddy.auth.store_auth_spec(id) else { fail AppError.Auth }
     provide { LoginWeb, std.sys.Clock.Fixed, IgnoreAuth } {
         let result = authorize_store(spec)?
-        let bytes = seal_session(spec, result.token, result.expires_at, EPOCH)?
+        let bytes = seal_session(spec, result.token, result.expires_at, EPOCH, result.refresh, result.account)?
         assert !std.text.from_utf8_lossy(bytes).contains(expected)
-        let .Active { token, .. } = open_session(spec, bytes, EPOCH) else { fail AppError.Auth }
+        let .Active { token, refresh, account, .. } = open_session(spec, bytes, EPOCH) else { fail AppError.Auth }
         assert token.expose() == expected && result.expires_at == until
-        assert open_session(spec, bytes, std.time.parse_rfc3339(until) ?? EPOCH) is .Expired
+        let desktop = PluginKeys.store_client(id).is_empty()
+        let wanted = match id {
+            "xbox" => (if desktop { "renew-xbox" } else { "" }, "2533274800000001"),
+            "gog" if desktop => ("renew-gog", "9007199254740993"),
+            "epic" => ("renew-epic", "epic-id"),
+            "playstation" => ("renew-ps", ""),
+            "ubisoft" => ("renew-ubi", "ubi-id"),
+            _ => ("", ""),
+        }
+        assert refresh.expose() == wanted.0 && account == wanted.1
+        let later = open_session(spec, bytes, std.time.parse_rfc3339(until) ?? EPOCH)
+        if wanted.0.is_empty() { assert later is .Expired } else { assert later is .Active { due: true, .. } }
     }
 }
 
-test "pr7c: Xbox fragment to XBL to XSTS, hash and NotAfter" { check_login("xbox", "1234;xsts-ticket;2533274800000001")? }
+test "pr7c: Xbox fragment to XBL to XSTS, hash and NotAfter" { check_login("xbox", "1234;xsts-ticket")? }
 test "pr7c: GOG registered code and relative expiry" { check_login("gog", "gog-ticket")? }
 test "pr7c: Epic registered code and absolute expiry" { check_login("epic", "epic-ticket")? }
 test "pr7c: EA fragment and relative expiry" { check_login("ea", "access+ticket")? }
@@ -251,7 +262,7 @@ priv layer DesktopWindow(move result: BrowserPlan): PluginKeys needs { PluginKey
             "ubisoft" => {
                 assert url.starts_with("https://connect.ubisoft.com/login?appId=82b650c0-6cb3-40c0-9f41-25a53b62b206&genomeId=")
                 assert callback == "https://connect.ubisoft.com/ready"
-                r#"{"ticket":"ubi-ticket","sessionId":"session-fixture","rememberMeTicket":"other","expiration":"1970-01-01T01:00:00.0000000Z"}"#
+                r#"{"ticket":"ubi-ticket","sessionId":"session-fixture","rememberMeTicket":"renew-ubi","userId":"ubi-id","expiration":"1970-01-01T01:00:00.0000000Z"}"#
             },
             "battlenet" => {
                 assert url == "https://account.battle.net/oauth2/authorization/account-settings" && callback == "https://account.battle.net/overview"
@@ -267,9 +278,9 @@ priv fn desktop_check(id: str, expected: str) fails { AppError, StoreSignInOutco
     provide { TestKeys, DesktopWindow(.Success) } { check_envelope(id, expected)? }
 }
 
-test "pr7d: Xbox desktop code, Microsoft token, XBL and XSTS with XUID and NotAfter" { desktop_check("xbox", "1234;xsts-ticket;2533274800000001")? }
+test "pr7d: Xbox desktop code, Microsoft token, XBL and XSTS with XUID and NotAfter" { desktop_check("xbox", "1234;xsts-ticket")? }
 test "pr7d: EA silent token without lifetime expires in one hour" { desktop_check("ea", "access+ticket")? }
-test "pr7d: packaged GOG client and redacted GET query" { desktop_check("gog", "gog-ticket;9007199254740993")? }
+test "pr7d: packaged GOG client and redacted GET query" { desktop_check("gog", "gog-ticket")? }
 test "pr7d: packaged Epic client exchanges a cancelled callback code for eg1" { desktop_check("epic", "epic-ticket")? }
 
 test "pr7d: cancellation, timeout, cleanup failure or unexpected state prevents exchange" {
@@ -316,7 +327,7 @@ test "pr7d: pin request methods, credentials and paths before serializing redact
         let changed = req.clone()
         changed.query[3].0 = "redirect_uri"
         assert !allowed_store_request(changed)
-        let epic = desktop_exchange("epic", "https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token",
+        let epic = desktop_exchange("epic", "https://account-public-service-prod.ol.epicgames.com/account/api/oauth/token",
             std.Redacted.new("https://localhost/launcher/authorized?code=example"), std.Redacted.new("fixture"))?
         assert allowed_store_request(epic) && !std.text.show(epic.headers[0].1).contains("fixture") && !std.text.show(epic.body).contains("example")
         assert !allowed_store_request(WebRequest { method: "GET", ..epic.clone() })
@@ -575,7 +586,8 @@ test "pr21: bound store routes isolate credentials and redact returned component
         let .Whole { request, .. } = store_request(id, url, token)? else { fail AppError.Auth }
         assert request.url == url && request.headers[0].1.expose().ends_with(token)
         let .Whole { request: other, .. } = store_request(id, "$url/other", "$token;12345")? else { fail AppError.Auth }
-        assert other.url == "$url/other" && other.headers[0].1.expose() == request.headers[0].1.expose()
+        let segment = if id == "xbox" { "xuid(12345)" } else { "12345" }
+        assert other.url == "${url.replace("/me/", "/$segment/")}/other" && other.headers[0].1.expose() == request.headers[0].1.expose()
         for suffix in [";", ";12/34", ";123;456", ";-123", ";123?next=1"] {
             assert store_request(id, url, "$token$suffix")? is .Not(.PermissionDenied)
         }
@@ -603,5 +615,62 @@ test "pr7d: XSTS permits missing XUID but never conflicting claims" {
         provide { StatusBody(reply.clone()) } { assert xbox_session(access)?.token.expose() == "hash;ticket" }
         let conflict = reply.replace(r#""uhs":"hash""#, r#""uhs":"hash","xid":12345,"xid":54321"#)
         provide { StatusBody(conflict) } { assert (try xbox_session(access)).is_err() }
+    }
+}
+
+test "store web: refresh requests use only pinned endpoints and private grant fields" {
+    provide { TestKeys, DesktopWindow(.Success), IgnoreAuth, std.sys.Clock.Fixed } {
+        let secret = std.Redacted.new("rotate+me&more")
+        for id in ["xbox", "gog", "epic", "ubisoft", "playstation"] {
+            let req = refresh_request(id, secret)?
+            assert allowed_store_request(req) && !allowed_store_request(WebRequest { url: "https://other.example/", ..req.clone() })
+            assert req.max_bytes == 65_536 && !req.url.contains("rotate")
+            if id == "gog" {
+                assert req.address().expose() == "https://auth.gog.com/token?client_id=46899977096215655&client_secret=fixture-client-auth&grant_type=refresh_token&refresh_token=rotate%2Bme%26more"
+                continue
+            }
+            assert req.method == "POST"
+            if id == "ubisoft" {
+                assert req.url == "https://public-ubiservices.ubi.com/v3/profiles/sessions" && req.body.expose() == r#"{"rememberMe":true}"#
+                assert req.headers[0].1.expose() == "rm_v1 t=rotate+me&more" && req.headers[1].1.expose() == playcaddy.auth.UBISOFT_APP
+                continue
+            }
+            assert req.body.expose().starts_with("grant_type=refresh_token&refresh_token=rotate%2Bme%26more&")
+            if id == "xbox" {
+                assert req.url == playcaddy.auth.XBOX_TOKEN_URL && req.body.expose().ends_with(xbox_fields())
+            } else {
+                assert req.headers[0].1.expose() == "Basic fixture-client-auth"
+                if id == "playstation" { assert req.body.expose().contains("&token_format=jwt") }
+                else { assert req.url == "https://account-public-service-prod.ol.epicgames.com/account/api/oauth/token" }
+            }
+        }
+        let .More(user, second) = advance_grant("xbox", .Refresh, std.bytes.of_str(r#"{"access_token":"live","refresh_token":"rotated"}"#))? else { fail AppError.Auth }
+        assert user.url == playcaddy.auth.XBOX_USER && user.body.expose().contains("d=live")
+        let .More(xsts, last) = advance_grant("xbox", second, std.bytes.of_str(r#"{"Token":"user-token","DisplayClaims":{"xui":[{"uhs":"hash"}]}}"#))? else { fail AppError.Auth }
+        assert xsts.url == playcaddy.auth.XBOX_XSTS && xsts.body.expose().contains("user-token")
+        let .Complete(session) = advance_grant("xbox", last, std.bytes.of_str(r#"{"Token":"ticket","NotAfter":"1970-01-01T01:00:00Z","DisplayClaims":{"xui":[{"uhs":"hash","xid":12345}]}}"#))? else { fail AppError.Auth }
+        assert session.token.expose() == "hash;ticket" && session.account == "12345" && session.refresh.expose() == "rotated"
+        let .Complete(ubi) = advance_grant("ubisoft", .Refresh, std.bytes.of_str(r#"{"ticket":"ticket","sessionId":"session","rememberMeTicket":"rotated","userId":"user-id"}"#))? else { fail AppError.Auth }
+        assert ubi.token.expose() == "ticket;session" && ubi.account == "user-id" && ubi.refresh.expose() == "rotated"
+    }
+}
+
+test "store web: account binding changes only authorized paths and the Xbox JSON batch" {
+    for (provider, host, path, bound) in [
+        ("xbox", "achievements.xboxlive.com", "/users/me/achievements", "/users/xuid(12345)/achievements"),
+        ("epic", "egs-platform-service.store.epicgames.com", "/api/accounts/me/items", "/api/accounts/12345/items"),
+        ("gog", "gameplay.gog.com", "/users/me/games", "/users/12345/games"),
+        ("ubisoft", "public-ubiservices.ubi.com", "/v1/profiles/me/statscard", "/v1/profiles/12345/statscard"),
+        ("xbox", "userstats.xboxlive.com", "/batch", "/batch"),
+    ] {
+        let .Some(spec) = playcaddy.auth.store_auth_spec(provider) else { fail AppError.Auth }
+        let m = playcaddy.model.PluginManifest { id: "$provider-library", network_hosts: [host.clone()], ..auth_run().manifest }
+        let batch = path == "/batch"
+        let bare = WebRequest { url: "https://$host$path?cursor=/users/me/", method: if batch { "POST" } else { "GET" },
+            body: std.Redacted.new(if batch { r#"{"xuids":["me"]}"# } else { "" }) }
+        let token = std.Redacted.new(if provider == "xbox" { "hash;ticket" } else { "ticket" })
+        let .Whole { request, secrets } = add_session(m, bare, spec, .Active { token, account: "12345", updated_at: "" }) else { fail AppError.Auth }
+        assert request.url == "https://$host$bound?cursor=/users/me/" && names_secret("12345", secret_forms(secrets))
+        if batch { assert request.kind == "application/json" && request.body.expose() == r#"{"xuids":["12345"]}"# }
     }
 }

@@ -46,7 +46,7 @@ local function fetch(job, url, keep)
     job.calls = job.calls - 1
     -- Unlike library.fetch, keep the status: a delisted product must not block later titles.
     local reply = caddy.call('http.request', { url = url, auth_handle = job.handle,
-        timeout_ms = job.timeout or 10000, max_response_bytes = job.room })
+        timeout_ms = job.timeout or 10000, max_response_bytes = math.min(job.room, 900000) })
     if not reply or type(reply.body) ~= 'string' then
         job.room = 0
         return nil
@@ -108,7 +108,7 @@ end
 
 local pending
 function gog.games(handle)
-    local job = { handle = handle, room = 550000, calls = 100 }
+    local job = { handle = handle, room = 4000000, calls = 100 }
     local found, ids = {}, {}
     local complete = releases(job, found, ids)
     if not complete and #ids == 0 then return nil end

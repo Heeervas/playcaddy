@@ -1,0 +1,97 @@
+namespace playcaddy.app
+
+@tag("db_native")
+test "store web: text replies above 900 KB reach the child but not above four MiB" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, TestKeys } {
+        let app = auth_app()?
+        let runner = PluginRunner {}
+        let run = auth_run()
+        let params = "{\"url\":\"$LIBRARY_URL\"}"
+        let web = Mutex.new(WebScript { replies: [page(200, [], std.text.repeat("x", 920_000)),
+            page(200, [], std.text.repeat("y", 4_194_305))] })
+        defer { let _ = Mutex.into_inner(move web) }
+        provide { Served(web) } {
+            assert begin_web(app, mut run, runner, .Str("a"), params, .Text)?.is_none()
+            let .Some(wait) = run.web else { fail AppError.Plugin }
+            assert wait.request.max_bytes == 4_194_304
+            take_web(app, mut run, mut runner)?
+            assert run.talk.unsent().len() > 920_000
+            run.talk.taken(run.talk.unsent().len())
+            assert begin_web(app, mut run, runner, .Str("b"), params, .Text)?.is_none()
+            take_web(app, mut run, mut runner)?
+            assert std.text.from_utf8_lossy(run.talk.unsent()).contains("too_large")
+        }
+    }
+}
+
+@tag("db_native")
+test "store web: proactive refresh, one 401 replay, rotation and late sign-out" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, TestKeys } {
+        let app = auth_app()?
+        std.sys.Fs.make_dir_all(app.root)?
+        let .Some(spec) = playcaddy.auth.store_auth_spec("epic") else { fail AppError.Auth }
+        let runner = PluginRunner {}
+        let run = auth_run()
+        let secret = std.Redacted.new("first+grant")
+        let bytes = seal_session(spec, std.Redacted.new("expired"), "1970-01-01T00:00:00Z", EPOCH, secret, "epic-id")?
+        commit_session(mut app, spec, .Some(bytes))?
+        assert app.store_auth_status("epic") is .Connected(_)
+        assert give_handle(app, mut run, ACCOUNT)? is .Reply(_)
+        let params = r#"{"url":"https://library-service.live.use1a.on.epicgames.com/playtime/account/me/all","auth_handle":"key-0"}"#
+        let rotated = page(200, [], r#"{"access_token":"second-access","refresh_token":"new-grant","expires_in":3600}"#)
+        let web = Mutex.new(WebScript { replies: [rotated.clone(), page(200, [], "second-access epic-id new-grant"),
+            page(401, [], ""), page(200, [], r#"{"access_token":"third-access","expires_in":3600}"#), page(401, [], ""),
+            page(401, [], ""), rotated] })
+        defer { let _ = Mutex.into_inner(move web) }
+        provide { Served(web) } {
+            assert begin_web(app, mut run, runner, .Str("a"), params, .Text)?.is_none()
+            take_web(app, mut run, mut runner)?
+            take_web(app, mut run, mut runner)?
+            assert std.text.from_utf8_lossy(run.talk.unsent()).contains("*** *** ***")
+            assert begin_web(app, mut run, runner, .Str("b"), params, .Text)?.is_none()
+            for _ in 0..3 { take_web(app, mut run, mut runner)? }
+            assert run.web.is_none() && std.text.from_utf8_lossy(run.talk.unsent()).contains("\"status_code\":401")
+            let .Active { token, refresh, account, .. } = read_session(app, spec) else { fail AppError.Auth }
+            assert token.expose() == "third-access" && refresh.expose() == "new-grant" && account == "epic-id"
+            let sent = web.with { w => w.sent.clone() }
+            assert sent.len() == 5 && sent[0].contains("refresh_token=first%2Bgrant") && sent[3].contains("refresh_token=new-grant")
+            assert sent[1].ends_with("/account/epic-id/all Authorization: Bearer second-access") && sent[4].ends_with("Bearer third-access")
+            assert begin_web(app, mut run, runner, .Str("c"), params, .Text)?.is_none()
+            take_web(app, mut run, mut runner)?
+            app.clear_store_session("epic")?
+            take_web(app, mut run, mut runner)?
+            assert run.web.is_none() && app.store_auth_status("epic") == .NotConnected
+            assert web.with({ w => w.sent.len() }) == 7
+        }
+    }
+}
+
+@tag("db_native")
+test "store web: transient failure and wrong identity preserve the sealed session, revocation requires login" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, TestKeys } {
+        let app = auth_app()?
+        std.sys.Fs.make_dir_all(app.root)?
+        let .Some(spec) = playcaddy.auth.store_auth_spec("epic") else { fail AppError.Auth }
+        let bytes = seal_session(spec, std.Redacted.new("old-ticket"), "1970-01-01T00:01:00Z", EPOCH, std.Redacted.new("secret"), "same-id")?
+        commit_session(mut app, spec, .Some(bytes.clone()))?
+        let runner = PluginRunner {}
+        let run = auth_run()
+        assert give_handle(app, mut run, ACCOUNT)? is .Reply(_)
+        let params = r#"{"url":"https://library-service.live.use1a.on.epicgames.com/library","auth_handle":"key-0"}"#
+        let web = Mutex.new(WebScript { replies: [page(503, [], ""),
+            page(200, [], r#"{"access_token":"wrong","expires_in":3600,"account_id":"another"}"#),
+            page(400, [], r#"{"error":"invalid_grant"}"#)] })
+        defer { let _ = Mutex.into_inner(move web) }
+        provide { Served(web) } {
+            for i in 0..3 {
+                assert begin_web(app, mut run, runner, .Str("b"), params, .Text)?.is_none()
+                take_web(app, mut run, mut runner)?
+                assert run.web.is_none()
+                if i < 2 { assert std.sys.Fs.read(session_path(app, spec))? == bytes }
+            }
+            assert app.store_auth_status("epic") == .Expired
+            assert begin_web(app, mut run, runner, .Str("c"), params, .Text)? == .Some(.PermissionDenied)
+            assert web.with({ w => w.sent.len() }) == 3
+        }
+    }
+}

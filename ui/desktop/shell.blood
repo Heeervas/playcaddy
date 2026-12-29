@@ -12,6 +12,10 @@ pub enum DesktopViewMode {
     DedicatedDetails,
 }
 
+/// Copies of the library, not of the games' own saves. Folder and number of copies come from the settings.
+@derive(Eq)
+pub enum BackupRequest { Create, List, Preview(str), Restore(str) }
+
 /// Side effects for the host. Intents carry ids, and the database stays the only source of truth:
 /// after acting, the host sends the changed game back with `update_game`.
 @derive(Eq)
@@ -22,6 +26,14 @@ pub enum DesktopIntent {
     ToggleFavorite { game_id: i64 },
     /// Seconds to add to the game's playtime, as one `playtime_adjustments` row.
     AdjustPlaytime { game_id: i64, delta_s: i64 },
+    /// `started_at` is RFC 3339. Only sessions PlayCaddy recorded can be changed or taken out.
+    AddSession { game_id: i64, started_at: str, duration_s: i64 },
+    EditSession { game_id: i64, session_id: i64, started_at: str, duration_s: i64 },
+    DeleteSession { game_id: i64, session_id: i64 },
+    /// Out of the library, never off the disk.
+    RemoveGames { game_ids: Vec<i64>, exclude_future: bool },
+    AllowReimport { plugin_id: str, store_game_id: str },
+    Backup(BackupRequest),
     FilterChanged { filter: DesktopFilter },
     OpenFullscreen { game_id: Option<i64> },
     OpenThemeEditor,
@@ -39,6 +51,10 @@ pub enum DesktopOverlay {
     /// Edits the focused game.
     GameEditor,
     RefreshMenu,
+    /// `Agrupar` in the library's bar.
+    GroupMenu,
+    /// What the bulk pill offers above itself.
+    BulkMenu,
     Refresh,
     ContextActions { game_id: i64 },
     /// FriendlySetTime, starting from the current playtime.
@@ -63,6 +79,8 @@ pub struct DesktopShell {
     priv panes: playcaddy.theme_engine.PaneState,
     /// The filter panel's choice and counts; `set_facets` changes them.
     pub facets: FacetModel = FacetModel {},
+    pub grouping: GroupingState = GroupingState {},
+    pub bulk: BulkSelection = BulkSelection {},
     /// On the StartPage whenever the theme has one and nothing is being searched.
     priv at_home: bool,
     /// The game the user last chose. A search may filter it out; clearing the search brings it back.
@@ -357,14 +375,14 @@ pub fn DesktopShell.set_theme(mut s: DesktopShell, theme: playcaddy.theme_engine
     s.theme = theme.clone()
     if focused is .Some(id) && s.focused_game() != focused {
         // The new theme dropped the StartPage: the grid opens on the same game.
-        let _ = s.nav.select_id(id)
+        let _ = choose_id(mut s, id)
     }
     s.relayout()
     s.close_details_unless_on(focused)
 }
 
 priv fn DesktopShell.relayout(mut s: DesktopShell) {
-    s.nav.relayout(s.theme, s.viewport, s.panes)
+    relayout_nav(mut s)
     s.after_focus_change()
 }
 
@@ -387,16 +405,29 @@ priv fn DesktopShell.after_focus_change(mut s: DesktopShell) {
 /// Re-runs the query and reports the filter when it changed. The zone never moves.
 priv fn DesktopShell.refresh_results(mut s: DesktopShell) {
     let filter = s.effective_filter()
-    s.nav.set_items(s.library.narrow(mut s.facets, filter))
+    let ids = s.library.narrow(mut s.facets, filter)
+    show_results(mut s, move ids)
     if s.chosen_id is .Some(id) && s.nav.selected_id != .Some(id) {
-        let _ = s.nav.select_id(id)
+        let _ = choose_id(mut s, id)
     }
+    s.bulk.prune(s.nav.item_ids)
     s.after_focus_change()
     if filter != s.last_filter {
         s.last_filter = filter.clone()
         s.intents.push(.FilterChanged(move filter))
     }
 }
+
+/// The same steps for the grouping, whose own file cannot reach the methods of this one.
+priv fn renew_results(mut s: DesktopShell) {
+    let focused = s.focused_game()
+    s.refresh_results()
+    s.close_details_unless_on(focused)
+}
+
+priv fn settle_focus(mut s: DesktopShell) { s.after_focus_change() }
+
+priv fn at_start_page(s: DesktopShell) -> bool { s.on_start_page() }
 
 /// The panel's choice changed: the same steps as a new search text.
 priv fn refresh_facets(mut s: DesktopShell) {
@@ -405,7 +436,7 @@ priv fn refresh_facets(mut s: DesktopShell) {
     // The game left with the choice: its old place means nothing here, so the list starts at the top.
     let now = s.nav.selected_id
     if now != focused && now != s.chosen_id && !s.nav.item_ids.is_empty() {
-        let _ = s.nav.select_index(0)
+        let _ = choose_index(mut s, 0)
         s.after_focus_change()
     }
     s.close_details_unless_on(focused)
@@ -504,7 +535,7 @@ pub fn DesktopShell.set_query(mut s: DesktopShell, query: str) {
     }
     s.refresh_results()
     // The best match shows while typing: the one Enter goes to. Clearing the text brings the chosen game back.
-    if !parse_search(query).text.is_empty() && s.nav.select_index(0) { s.after_focus_change() }
+    if !parse_search(query).text.is_empty() && choose_index(mut s, 0) { s.after_focus_change() }
     if !was_home && s.on_start_page() {
         s.reveal_on_start_page()
     }
@@ -522,7 +553,7 @@ priv fn DesktopShell.submit_search(mut s: DesktopShell) {
     s.toolbar.search_focused = false
     s.overlay = .None
     s.close_dedicated()
-    if !parse_search(s.toolbar.query).text.is_empty() && s.nav.select_index(0) {
+    if !parse_search(s.toolbar.query).text.is_empty() && choose_index(mut s, 0) {
         s.chosen_id = s.nav.selected_id
     }
     let _ = s.nav.dispatch(.Focus(.Grid))
@@ -547,7 +578,7 @@ pub fn DesktopShell.set_view(mut s: DesktopShell, mode: DesktopViewMode) {
         .LibraryGrid | .LibraryList => {
             s.close_dedicated()
             s.leave_home()
-            s.nav.set_collection_layout(if mode == .LibraryList { .List } else { .Grid })
+            set_collection(mut s, if mode == .LibraryList { .List } else { .Grid })
         }
         .DedicatedDetails => {
             if s.focused_game() is .Some(id) {
@@ -574,7 +605,7 @@ priv fn DesktopShell.go_home(mut s: DesktopShell) {
 /// The library opens on the game that was focused on the StartPage.
 priv fn DesktopShell.leave_home(mut s: DesktopShell) {
     if s.on_start_page() && s.focused_game() is .Some(id) {
-        let _ = s.nav.select_id(id)
+        let _ = choose_id(mut s, id)
         s.chosen_id = .Some(id)
     }
     s.at_home = false
@@ -597,7 +628,7 @@ pub fn DesktopShell.select_game(mut s: DesktopShell, game_id: i64) -> bool {
     if s.on_start_page() {
         let .Some(at) = s.start_page.locate(game_id, s.start_cursor) else { return false }
         s.start_cursor = at
-    } else if !s.nav.select_id(game_id) {
+    } else if !choose_id(mut s, game_id) {
         return false
     }
     s.toolbar.search_focused = false
@@ -623,7 +654,7 @@ priv fn DesktopShell.close_dedicated(mut s: DesktopShell) -> bool {
         return false
     }
     s.panes.details_open = false
-    s.nav.relayout(s.theme, s.viewport, s.panes)
+    relayout_nav(mut s)
     true
 }
 
@@ -903,6 +934,10 @@ pub fn DesktopShell.handle_action(mut s: DesktopShell, action: playcaddy.navigat
         return
     }
     if s.view_mode() == .StartPage && s.nav.zone == .Grid && s.move_on_start_page(action) {
+        return
+    }
+    if s.nav.zone == .Grid && is_headed(s) && move_in_groups(mut s, action) {
+        s.toolbar.search_focused = false
         return
     }
     let out = s.nav.dispatch(action)
