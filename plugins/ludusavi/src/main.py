@@ -19,6 +19,9 @@ DOS_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {
 MAX_REPORT = 4 * 1024 * 1024
 MAX_PREVIEW_CHANGES = 4096
 PREVIEW_TTL_SECONDS = 120
+MAX_HASH_FILE_BYTES = 16 * 1024 * 1024
+MAX_HASH_TOTAL_BYTES = 64 * 1024 * 1024
+HASH_CHUNK_BYTES = 65536
 
 BACKUP = "ludusavi.backup"
 RESTORE_PREVIEW = "ludusavi.restore.preview"
@@ -203,19 +206,125 @@ def format_save_pill(kept, status_row, now_s):
     return "Sin copia"
 
 
-def probe_local_file(path_str):
-    """Returns `(exists, size, mtime_ns)` for a local file without following symlinks."""
+def resolve_concrete_backup(cli, title, requested_id):
+    """Queries Ludusavi's `backups --api` schema and resolves a concrete backup ID, timestamp, and metadata digest.
+    Never keeps `"latest"` unresolved and never fabricates backup IDs from `now_s`."""
+    failed = Said("Ludusavi no ha podido listar las copias disponibles para este juego")
+    report, well = run_cli([*cli, "backups", "--api", "--", title], FIND_SECONDS)
+    if not well or report is None or any((report.get("errors") or {}).values()):
+        raise failed
+    game_entry = report["games"].get(title)
+    if not isinstance(game_entry, dict):
+        raise Said("no se ha encontrado ninguna copia restaurable para este juego")
+    raw_backups = game_entry.get("backups")
+    if not isinstance(raw_backups, list) or not raw_backups:
+        raise Said("no se ha encontrado ninguna copia restaurable para este juego")
+
+    parsed = []
+    for idx, entry in enumerate(raw_backups):
+        if not isinstance(entry, dict):
+            continue
+        raw_name = entry.get("name")
+        if not isinstance(raw_name, str):
+            continue
+        try:
+            name = safe_snapshot_id(raw_name)
+        except Said:
+            continue
+        if name == "latest":
+            continue
+        when_raw = entry.get("when")
+        when_s = parse_timestamp_s(when_raw)
+        if not isinstance(when_s, int) or when_s <= 0:
+            continue
+        when_iso = datetime.fromtimestamp(when_s, timezone.utc).isoformat().replace("+00:00", "Z")
+        parsed.append({
+            "index": idx,
+            "name": name,
+            "when_raw": str(when_raw),
+            "when_s": when_s,
+            "when_iso": when_iso,
+            "os": entry.get("os") if isinstance(entry.get("os"), str) else None,
+            "comment": entry.get("comment") if isinstance(entry.get("comment"), str) else None,
+            "locked": entry.get("locked") if isinstance(entry.get("locked"), bool) else False,
+        })
+
+    if not parsed:
+        raise Said("no se ha encontrado ninguna copia restaurable válida para este juego")
+
+    if requested_id == "latest":
+        chosen = max(parsed, key=lambda b: (b["when_s"], b["index"]))
+    else:
+        matches = [b for b in parsed if b["name"] == requested_id]
+        if not matches:
+            raise Said("no se ha encontrado esa copia en Ludusavi")
+        chosen = matches[-1]
+
+    canonical_meta = {
+        "name": chosen["name"],
+        "when": chosen["when_raw"],
+        "os": chosen["os"],
+        "comment": chosen["comment"],
+        "locked": chosen["locked"],
+    }
+    backup_digest = hashlib.sha256(
+        json.dumps(canonical_meta, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return {
+        "id": chosen["name"],
+        "when_s": chosen["when_s"],
+        "when_iso": chosen["when_iso"],
+        "digest": backup_digest,
+    }
+
+
+def fingerprint_local_file(path_str, remaining_budget):
+    """Returns `(state, size, mtime_ns, content_sha256, bytes_read)` for a live local save file.
+    Hashes exact file contents with strict per-file and total byte caps, without following symlinks."""
     try:
         info = os.lstat(path_str)
+    except FileNotFoundError:
+        return ("missing", 0, 0, "", 0)
     except OSError:
-        return (False, 0, 0)
+        raise Said("no se pudo inspeccionar una partida local antes de restaurar") from None
+
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        return (False, 0, 0)
-    return (True, int(info.st_size), int(info.st_mtime_ns))
+        raise Said("una ruta de partida local no es un archivo regular verificable")
+    if info.st_size > MAX_HASH_FILE_BYTES or info.st_size > remaining_budget:
+        raise Said("una partida local supera el tamaño máximo verificable para restaurar con seguridad")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path_str, flags)
+    except FileNotFoundError:
+        return ("missing", 0, 0, "", 0)
+    except OSError:
+        raise Said("no se pudo abrir una partida local para verificar su contenido") from None
+
+    try:
+        finfo = os.fstat(fd)
+        if not stat.S_ISREG(finfo.st_mode):
+            raise Said("una ruta de partida local cambió a un archivo no verificable")
+        if finfo.st_size > MAX_HASH_FILE_BYTES or finfo.st_size > remaining_budget:
+            raise Said("una partida local supera el tamaño máximo verificable para restaurar con seguridad")
+        hasher = hashlib.sha256()
+        read_total = 0
+        limit = min(MAX_HASH_FILE_BYTES, remaining_budget)
+        while True:
+            chunk = os.read(fd, HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            read_total += len(chunk)
+            if read_total > limit:
+                raise Said("una partida local creció por encima del límite verificable durante la inspección")
+            hasher.update(chunk)
+        return ("file", int(finfo.st_size), int(finfo.st_mtime_ns), hasher.hexdigest(), read_total)
+    finally:
+        os.close(fd)
 
 
-def extract_restore_plan(report, well, title, fallback_ts_s=None):
-    """Extracts affected files, snapshot timestamp, overwrite risk, and live local fingerprint."""
+def extract_restore_plan(report, well, title, snapshot_ts_s):
+    """Extracts affected files, snapshot timestamp, overwrite risk, and live SHA-256 content fingerprint."""
     failed = Said("Ludusavi no ha podido inspeccionar esa copia; ábrelo para ver qué ha pasado")
     if not well or report is None or any((report.get("errors") or {}).values()):
         raise failed
@@ -225,7 +334,7 @@ def extract_restore_plan(report, well, title, fallback_ts_s=None):
     if game.get("decision") not in ("Processed", None):
         raise Said("Ludusavi no puede restaurar esa copia en este momento")
 
-    snap_ts_s = parse_timestamp_s(game.get("when")) or fallback_ts_s
+    snap_ts_s = snapshot_ts_s if isinstance(snapshot_ts_s, int) and snapshot_ts_s > 0 else parse_timestamp_s(game.get("when"))
     snap_ts_iso = (
         datetime.fromtimestamp(snap_ts_s, timezone.utc).isoformat().replace("+00:00", "Z")
         if isinstance(snap_ts_s, int) and snap_ts_s > 0 else ""
@@ -234,7 +343,8 @@ def extract_restore_plan(report, well, title, fallback_ts_s=None):
     affected_files = []
     changes = []
     overwrites_newer = False
-    fp_entries = []
+    file_fingerprints = []
+    remaining_budget = MAX_HASH_TOTAL_BYTES
 
     files_map = game.get("files") or {}
     if not isinstance(files_map, dict):
@@ -249,7 +359,9 @@ def extract_restore_plan(report, well, title, fallback_ts_s=None):
         if type(size) is not int or size < 0:
             raise failed
         change = item.get("change") if isinstance(item.get("change"), str) else "Different"
-        exists, local_size, local_mtime_ns = probe_local_file(path_str)
+        state, local_size, local_mtime_ns, content_sha256, bytes_read = fingerprint_local_file(path_str, remaining_budget)
+        remaining_budget -= bytes_read
+        exists = state == "file"
         local_mtime_s = local_mtime_ns // 1_000_000_000 if exists else 0
         local_newer = bool(exists and isinstance(snap_ts_s, int) and snap_ts_s > 0 and local_mtime_s > snap_ts_s)
         if local_newer:
@@ -263,11 +375,12 @@ def extract_restore_plan(report, well, title, fallback_ts_s=None):
         if len(changes) < MAX_PREVIEW_CHANGES:
             tag = " (sobrescribe partida más reciente)" if local_newer else ""
             changes.append(f"{path_str}{tag}")
-        fp_entries.append([path_str, change, size, exists, local_size, local_mtime_ns])
+        file_fingerprints.append([path_str, change, size, state, local_size, local_mtime_ns, content_sha256])
 
     reg_map = game.get("registry") or {}
     if not isinstance(reg_map, dict):
         raise failed
+    registry_fingerprints = []
     for reg_key in sorted(reg_map.keys()):
         item = reg_map[reg_key]
         if not isinstance(item, dict) or item.get("failed") is True:
@@ -275,14 +388,26 @@ def extract_restore_plan(report, well, title, fallback_ts_s=None):
         if item.get("ignored"):
             continue
         change = item.get("change") if isinstance(item.get("change"), str) else "Different"
+        sub_values = []
+        raw_values = item.get("values")
+        if isinstance(raw_values, dict):
+            for val_name in sorted(raw_values.keys()):
+                val_entry = raw_values[val_name]
+                val_change = val_entry.get("change") if isinstance(val_entry, dict) and isinstance(val_entry.get("change"), str) else ""
+                sub_values.append([val_name, val_change])
         if len(changes) < MAX_PREVIEW_CHANGES:
             changes.append(f"registry:{reg_key}")
-        fp_entries.append([f"registry:{reg_key}", change, 0, False, 0, 0])
+        registry_fingerprints.append([reg_key, change, sub_values])
 
     if not changes:
         raise Said("esa copia no contiene archivos restaurables")
 
-    fp_raw = json.dumps(fp_entries, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    fp_payload = {
+        "files": file_fingerprints,
+        "registry_change_count": len(registry_fingerprints),
+        "registry": registry_fingerprints,
+    }
+    fp_raw = json.dumps(fp_payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     local_fingerprint = hashlib.sha256(fp_raw).hexdigest()
     return {
         "changes": changes,
@@ -314,7 +439,7 @@ def verify_restore_commit(report, well, title):
 
 
 def merge_job_params(p):
-    """Unifies `action.invoke` and `job.run` parameter shapes without dropping top-level context."""
+    """Unifies `job.run` parameter shapes without dropping top-level context."""
     merged = dict(p)
     nested = p.get("payload")
     if isinstance(nested, dict):
@@ -377,9 +502,35 @@ class Ludusavi:
         if is_post_session:
             if not session_id or len(session_id) > 256:
                 raise Said("falta el identificador de sesión para respaldar automáticamente")
-            existing_session = safe_kv_get(session_key_of(session_id))
+            # Fail-closed deduplication: check, persist, and verify durable KV receipt BEFORE invoking CLI.
+            try:
+                existing_session = host_call("kv.get", key=session_key_of(session_id)).get("value")
+            except RpcError:
+                raise Said("no se pudo comprobar el registro de esta sesión antes de respaldar") from None
             if isinstance(existing_session, dict):
                 return {"ok": True, "status": "skipped", "message": "Copia de esta sesión ya registrada"}
+
+            claim_record = {"game_id": game["id"], "at": now_s, "status": "claimed"}
+            try:
+                host_call(
+                    "kv.set",
+                    key=session_key_of(session_id),
+                    value=claim_record,
+                    idempotency_key=f"session:{session_id}:claim",
+                )
+                verified = host_call("kv.get", key=session_key_of(session_id)).get("value")
+            except RpcError:
+                raise Said("no se pudo guardar el registro de sesión antes de ejecutar Ludusavi") from None
+            if (not isinstance(verified, dict)
+                    or verified.get("game_id") != game["id"]
+                    or verified.get("status") != "claimed"):
+                raise Said("no se pudo verificar el registro de sesión antes de ejecutar Ludusavi")
+
+            safe_kv_set(
+                status_key_of(game["id"]),
+                {"status": "pending", "at": now_s, "session_id": session_id},
+                f"status:{game['id']}:{session_id}:pending",
+            )
 
         try:
             cli = self.require_cli()
@@ -403,8 +554,7 @@ class Ludusavi:
             raise
 
         line = f"Copia de {game['name']} guardada, {megabytes(size)}"
-        snapshot_id = f"backup-{now_s}"
-        kept = {"bytes": size, "at": now_s, "files": count, "snapshot_id": snapshot_id}
+        kept = {"bytes": size, "at": now_s, "files": count}
         if session_id:
             kept["session_id"] = session_id
         try:
@@ -425,10 +575,10 @@ class Ludusavi:
             host_call("jobs.progress", percent=100, status=line)
         except RpcError:
             pass  # The copy is made; that it cannot be written down must not make it a failure.
-        return {"ok": True, "message": line, "snapshot_id": snapshot_id}
+        return {"ok": True, "message": line}
 
     def restore_preview(self, p):
-        if p.get("game_running"):
+        if p.get("game_running") is True:
             raise Said("cierra el juego antes de revisar o restaurar una copia")
         game = p.get("game")
         if not isinstance(game, dict) or not isinstance(game.get("name"), str) or not isinstance(game.get("id"), int):
@@ -436,41 +586,45 @@ class Ludusavi:
         game_id = game["id"]
         if isinstance(p.get("game_id"), int) and p["game_id"] != game_id:
             raise Said("el juego indicado no coincide con la copia seleccionada")
-        snapshot_id = safe_snapshot_id(p.get("snapshot_id"))
+        requested_snapshot_id = safe_snapshot_id(p.get("snapshot_id"))
         now_s = p.get("now_s", 0)
+        if type(now_s) is not int:
+            raise Said("marca de tiempo no válida para la vista previa")
+
         cli = self.require_cli()
         title = self.title(cli, game)
+        resolved = resolve_concrete_backup(cli, title, requested_snapshot_id)
+        resolved_id = resolved["id"]
 
-        argv = [*cli, "restore", "--preview", "--api"]
-        if snapshot_id != "latest":
-            argv += ["--backup", snapshot_id]
-        argv += ["--", title]
+        argv = [*cli, "restore", "--preview", "--api", "--backup", resolved_id, "--", title]
         report, well = run_cli(argv, RESTORE_SECONDS)
-        kept = safe_kv_get(key_of(game))
-        fallback_ts = kept.get("at") if isinstance(kept, dict) else None
-        plan = extract_restore_plan(report, well, title, fallback_ts_s=fallback_ts)
+        plan = extract_restore_plan(report, well, title, snapshot_ts_s=resolved["when_s"])
 
         nonce = secrets.token_hex(16)
-        token_input = f"{nonce}:{game_id}:{snapshot_id}:{title}:{plan['local_fingerprint']}:{now_s}"
+        token_input = f"{nonce}:{game_id}:{resolved_id}:{resolved['digest']}:{title}:{plan['local_fingerprint']}:{now_s}"
         token = hashlib.sha256(token_input.encode("utf-8")).hexdigest()
         preview = {
             "game_id": game_id,
-            "snapshot_id": snapshot_id,
+            "snapshot_id": resolved_id,
             "token": token,
             "changes": plan["changes"],
         }
         stored = {
             "game_id": game_id,
-            "snapshot_id": snapshot_id,
+            "snapshot_id": resolved_id,
+            "backup_digest": resolved["digest"],
             "title": title,
             "token": token,
             "local_fingerprint": plan["local_fingerprint"],
             "issued_at": now_s,
-            "snapshot_timestamp": plan["snapshot_timestamp"],
+            "snapshot_timestamp": resolved["when_iso"],
             "overwrites_newer": plan["overwrites_newer"],
         }
-        if not safe_kv_set(preview_key_of(game_id), stored, f"preview:{game_id}:{token[:16]}"):
-            raise Said("no se pudo registrar la vista previa de restauración")
+        try:
+            host_call("kv.set", key=preview_key_of(game_id), value=stored,
+                      idempotency_key=f"preview:{game_id}:{token[:16]}")
+        except RpcError:
+            raise Said("no se pudo registrar la vista previa de restauración") from None
 
         if plan["overwrites_newer"]:
             msg = f"Vista previa lista ({len(plan['changes'])} cambios); sobrescribirá partidas más recientes"
@@ -480,14 +634,19 @@ class Ludusavi:
             "ok": True,
             "message": msg,
             "preview": preview,
-            "snapshot_timestamp": plan["snapshot_timestamp"],
+            "snapshot_timestamp": resolved["when_iso"],
             "overwrites_newer": plan["overwrites_newer"],
             "affected_files": plan["affected_files"],
         }
 
     def restore_commit(self, p):
-        if p.get("game_running"):
+        # Fail closed unless host explicitly asserts `game_running: false`.
+        game_running = p.get("game_running")
+        if game_running is True:
             raise Said("no se puede restaurar mientras el juego está en ejecución")
+        if game_running is not False:
+            raise Said("falta confirmación del host de que el juego no está en ejecución")
+
         game = p.get("game")
         if not isinstance(game, dict) or not isinstance(game.get("name"), str) or not isinstance(game.get("id"), int):
             raise Said("hace falta un juego para restaurar la copia")
@@ -495,22 +654,32 @@ class Ludusavi:
         if isinstance(p.get("game_id"), int) and p["game_id"] != game_id:
             raise Said("el juego indicado no coincide con la vista previa")
         snapshot_id = safe_snapshot_id(p.get("snapshot_id"))
+        if snapshot_id == "latest":
+            raise Said("no se puede restaurar 'latest' sin resolver primero el identificador concreto de la copia")
         token = p.get("token")
         if not isinstance(token, str) or not token.strip() or len(token) > 512:
             raise Said("falta confirmar la vista previa antes de restaurar")
-        now_s = p.get("now_s", 0)
+        now_s = p.get("now_s")
+        if type(now_s) is not int:
+            raise Said("marca de tiempo no válida para confirmar la restauración")
 
-        stored = safe_kv_get(preview_key_of(game_id))
+        try:
+            stored = host_call("kv.get", key=preview_key_of(game_id)).get("value")
+        except RpcError:
+            raise Said("no se pudo verificar la vista previa de restauración") from None
         if not isinstance(stored, dict):
             raise Said("la vista previa de restauración ya no es válida; vuelve a revisarla")
         stored_token = stored.get("token")
+        stored_digest = stored.get("backup_digest")
         issued_at = stored.get("issued_at")
         if (stored.get("game_id") != game_id
                 or stored.get("snapshot_id") != snapshot_id
+                or not isinstance(stored_digest, str)
+                or not stored_digest
                 or not isinstance(stored_token, str)
                 or not hmac.compare_digest(stored_token, token)):
             raise Said("la vista previa no coincide con esta copia; vuelve a revisarla")
-        if (not isinstance(issued_at, int) or not isinstance(now_s, int)
+        if (type(issued_at) is not int
                 or now_s < issued_at or (now_s - issued_at) > PREVIEW_TTL_SECONDS):
             safe_kv_set(preview_key_of(game_id), None, f"preview-expire:{game_id}:{now_s}")
             raise Said("la vista previa caducó; vuelve a revisar la copia antes de restaurar")
@@ -518,25 +687,34 @@ class Ludusavi:
         cli = self.require_cli()
         title = stored.get("title") or self.title(cli, game)
 
-        # Re-verify live local saves against the previewed fingerprint before writing anything.
-        preview_argv = [*cli, "restore", "--preview", "--api"]
-        if snapshot_id != "latest":
-            preview_argv += ["--backup", snapshot_id]
-        preview_argv += ["--", title]
-        kept = safe_kv_get(key_of(game))
-        fallback_ts = kept.get("at") if isinstance(kept, dict) else None
-        live_plan = extract_restore_plan(*run_cli(preview_argv, RESTORE_SECONDS), title, fallback_ts_s=fallback_ts)
+        # Re-verify concrete backup existence and metadata digest immediately before restoring.
+        live_backup = resolve_concrete_backup(cli, title, snapshot_id)
+        if live_backup["id"] != snapshot_id or not hmac.compare_digest(live_backup["digest"], stored_digest):
+            safe_kv_set(preview_key_of(game_id), None, f"preview-backup-drift:{game_id}:{now_s}")
+            raise Said("la copia en Ludusavi cambió desde la vista previa; vuelve a revisar antes de restaurar")
+
+        # Re-verify live local save content SHA-256 fingerprint immediately before restoring.
+        preview_argv = [*cli, "restore", "--preview", "--api", "--backup", snapshot_id, "--", title]
+        live_plan = extract_restore_plan(*run_cli(preview_argv, RESTORE_SECONDS), title, snapshot_ts_s=live_backup["when_s"])
         if live_plan["local_fingerprint"] != stored.get("local_fingerprint"):
             safe_kv_set(preview_key_of(game_id), None, f"preview-stale:{game_id}:{now_s}")
             raise Said("las partidas locales cambiaron desde la vista previa; vuelve a revisar antes de restaurar")
 
-        # Consume the single-use preview token before committing the restore.
-        safe_kv_set(preview_key_of(game_id), None, f"preview-use:{game_id}:{token[:16]}")
+        # Fail-closed single-use consumption BEFORE running the destructive restore CLI.
+        try:
+            host_call(
+                "kv.set",
+                key=preview_key_of(game_id),
+                value=None,
+                idempotency_key=f"preview-use:{game_id}:{token[:16]}",
+            )
+            remaining = host_call("kv.get", key=preview_key_of(game_id)).get("value")
+        except RpcError:
+            raise Said("no se pudo consumir el token de vista previa; restauración cancelada") from None
+        if remaining is not None:
+            raise Said("el token de vista previa no se pudo invalidar; restauración cancelada")
 
-        commit_argv = [*cli, "restore", "--api", "--force"]
-        if snapshot_id != "latest":
-            commit_argv += ["--backup", snapshot_id]
-        commit_argv += ["--", title]
+        commit_argv = [*cli, "restore", "--api", "--force", "--backup", snapshot_id, "--", title]
         restored_count = verify_restore_commit(*run_cli(commit_argv, RESTORE_SECONDS), title)
         line = f"Copia de {game['name']} restaurada ({restored_count} elementos)"
         try:
@@ -545,25 +723,26 @@ class Ludusavi:
             pass
         return {"ok": True, "message": line, "snapshot_id": snapshot_id, "restored_items": restored_count}
 
-    def dispatch(self, p):
-        action_id = p.get("action_id")
-        if action_id in (RESTORE_PREVIEW, "restore_preview"):
-            return self.restore_preview(p)
-        if action_id in (RESTORE_CONFIRM, "restore_commit"):
-            return self.restore_commit(p)
-        if action_id == BACKUP or p.get("event") == SESSION_ENDED_EVENT or p.get("kind") == SESSION_ENDED_EVENT:
-            return self.backup(p)
-        raise Said("acción de Ludusavi no reconocida")
-
     def action_invoke(self, p):
         try:
-            return self.dispatch(p)
+            action_id = p.get("action_id")
+            if action_id == RESTORE_PREVIEW:
+                return self.restore_preview(p)
+            if action_id == RESTORE_CONFIRM:
+                return self.restore_commit(p)
+            if action_id == BACKUP:
+                return self.backup(p)
+            raise Said("acción de Ludusavi no reconocida")
         except Said as said:
             return {"ok": False, "error": str(said)}
 
     def job_run(self, p):
         try:
-            return self.dispatch(merge_job_params(p))
+            merged = merge_job_params(p)
+            # Destructive restore confirmation and restore preview are strictly forbidden over job.run.
+            if merged.get("event") == SESSION_ENDED_EVENT or merged.get("kind") == SESSION_ENDED_EVENT:
+                return self.backup(merged)
+            raise Said("acción de Ludusavi no permitida por job.run")
         except Said as said:
             return {"ok": False, "error": str(said)}
 

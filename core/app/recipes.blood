@@ -102,6 +102,48 @@ pub struct RecipeExecutionPlan {
     pub normal_launch_available: bool = true,
     pub consent_required: bool = false,
     pub consent_granted: bool = false,
+    pub config_digest: str = "",
+}
+
+/// Canonical digest input for one compiled executable step (template card or advanced script).
+@derive(Eq, std.Json)
+priv struct ExecutableStepDigestInput {
+    phase: playcaddy.model.LaunchPhase,
+    executable: str,
+    arguments: Vec<str>,
+    directory: str,
+    timeout_ms: u32,
+    failure_policy: StepFailurePolicy,
+}
+
+@derive(Eq, std.Json)
+priv struct ExecutableConfigDigestPayload {
+    game_id: i64,
+    steps: Vec<ExecutableStepDigestInput>,
+}
+
+/// Deterministic SHA-256 hex digest of EVERY executable step (enabled template cards + advanced scripts).
+/// Returns `""` when no executable steps exist (pure `Inicio normal` or declarative-only recipes).
+priv fn recipe_executable_digest(game_id: i64, steps: [PlannedRecipeStep]) -> str {
+    let exec_steps: Vec<ExecutableStepDigestInput> = []
+    for planned in steps {
+        if planned.declarative { continue }
+        exec_steps.push(ExecutableStepDigestInput {
+            phase: planned.step.phase,
+            executable: planned.step.executable.trim().clone(),
+            arguments: planned.step.arguments.clone(),
+            directory: planned.step.directory.trim().clone(),
+            timeout_ms: planned.step.timeout_ms,
+            failure_policy: planned.failure_policy,
+        })
+    }
+    if exec_steps.is_empty() { return "" }
+    let canonical = std.json.encode(ExecutableConfigDigestPayload { game_id, steps: exec_steps })
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(canonical)))
+}
+
+priv fn consent_matches_digest(consent: playcaddy.model.ScriptConsent, expected_digest: str) -> bool {
+    consent.opted_in && !expected_digest.is_empty() && consent.config_hash == expected_digest
 }
 
 /// Stored recipe step payload — explicitly excludes `ScriptConsent` so imported JSON cannot forge opt-in.
@@ -114,13 +156,33 @@ priv fn recipe_steps_key(game_id: i64) -> str { "game/$game_id/launch_recipe" }
 priv fn recipe_profile_key(game_id: i64) -> str { "game/$game_id/recipe_profile" }
 priv fn script_consent_key(game_id: i64) -> str { "game/$game_id/script_consent" }
 
-priv const FORBIDDEN_EXTENSIONS: [str; 12] = [
-    ".bat", ".cmd", ".com", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1", ".hta", ".pif",
+priv const FORBIDDEN_EXTENSIONS: [str; 13] = [
+    ".bat", ".cmd", ".com", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1", ".hta", ".pif", ".scr",
 ]
 
-priv const FORBIDDEN_SHELLS: [str; 7] = [
-    "cmd.exe", "cmd", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe", "mshta.exe",
+priv const FORBIDDEN_INTERPRETERS: [str; 16] = [
+    "cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "rundll32", "regsvr32",
+    "bash", "sh", "python", "pythonw", "perl", "ruby", "node", "wsl",
 ]
+
+priv fn is_version_suffix(suffix: str) -> bool {
+    if suffix.is_empty() || !std.text.is_ascii_digit(suffix.byte(0)) { return false }
+    for i in 0..suffix.len() {
+        let b = suffix.byte(i)
+        if !std.text.is_ascii_digit(b) && b != '.' { return false }
+    }
+    true
+}
+
+priv fn forbidden_interpreter(base: str) -> Option<str> {
+    let stem = if base.ends_with(".exe") { base[..base.len() - 4].clone() } else { base.clone() }
+    for shell in FORBIDDEN_INTERPRETERS {
+        if stem == shell { return .Some(shell.clone()) }
+    }
+    if stem.starts_with("pythonw") && is_version_suffix(stem["pythonw".len()..]) { return .Some("pythonw") }
+    if stem.starts_with("python") && is_version_suffix(stem["python".len()..]) { return .Some("python") }
+    .None
+}
 
 priv const DOS_DEVICES: [str; 12] = [
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "lpt1", "lpt2", "lpt3", "lpt4",
@@ -189,10 +251,8 @@ pub fn validate_executable_path(raw: str) -> Result<str, str> {
             return .Err("por seguridad se rechazan scripts de consola o lote ($ext)")
         }
     }
-    for shell in FORBIDDEN_SHELLS {
-        if base == shell {
-            return .Err("por seguridad no se permite invocar intérpretes de comandos ($shell)")
-        }
+    if forbidden_interpreter(base) is .Some(shell) {
+        return .Err("por seguridad no se permite invocar intérpretes de comandos ($shell)")
     }
     .Ok(trimmed.clone())
 }
@@ -445,7 +505,7 @@ priv fn compile_card_steps(card: RecipeCard, dep: DependencyStatus) -> Vec<Plann
         label,
         template: .Some(card.kind),
         failure_policy: card.failure_policy,
-        requires_consent: false,
+        requires_consent: true,
         declarative: false,
         dependency: dep.clone(),
     }]
@@ -461,7 +521,7 @@ priv fn compile_card_steps(card: RecipeCard, dep: DependencyStatus) -> Vec<Plann
             label: "Restaurar pantalla de Sunshine al salir",
             template: .Some(.SunshineMoonlight),
             failure_policy: .ContinueOnError,
-            requires_consent: false,
+            requires_consent: true,
             declarative: false,
             dependency: dep.clone(),
         })
@@ -525,23 +585,57 @@ priv fn load_recipe_profile(app: AppRuntime, game_id: i64) -> RecipeProfile
     load_recipe_profile_db(mut db, game_id)?
 }
 
-/// Persists declarative template cards for a game. Imported profiles ALWAYS revoke script consent.
+/// Persists declarative template cards for a game.
+/// Imported profiles OR any change to executable card paths/args/policies ALWAYS revoke script consent.
 priv fn save_recipe_profile(mut app: AppRuntime, profile: RecipeProfile) -> RecipeProfile
     needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    if app.read_only || profile.game_id <= 0 { fail AppError.InvalidAction }
+    if app.read_only || profile.game_id <= 0 || profile.cards.len() > MAX_RECIPE_STEPS { fail AppError.InvalidAction }
     let game_id = profile.game_id
     for card in profile.cards {
-        if card.enabled && card.kind != .AutoHdrRefresh && !card.tool_path.trim().is_empty() {
-            if validate_executable_path(card.tool_path).is_err() { fail AppError.InvalidAction }
-        }
         if card.timeout_ms < MIN_STEP_TIMEOUT_MS || card.timeout_ms > MAX_STEP_TIMEOUT_MS {
             fail AppError.InvalidAction
         }
+        if card.arguments.len() > MAX_STEP_ARGS { fail AppError.InvalidAction }
+        let total_bytes: u64 = card.tool_path.len()
+        for arg in card.arguments {
+            if has_control_chars(arg) { fail AppError.InvalidAction }
+            total_bytes += arg.len() + 1
+            if total_bytes > MAX_COMMAND_BYTES { fail AppError.InvalidAction }
+        }
+        let dir = card.directory.trim()
+        if !dir.is_empty() {
+            if dir.len() > 4096 || has_control_chars(dir) || dir.contains("\"")
+                || dir.starts_with("\\\\") || dir.starts_with("//") {
+                fail AppError.InvalidAction
+            }
+            for part in dir.replace("\\", "/").split("/") {
+                if part == ".." { fail AppError.InvalidAction }
+            }
+            let win_dir = dir.len() >= 3
+                && std.text.is_ascii_alpha(dir.byte(0))
+                && dir.byte(1) == ':'
+                && (dir.byte(2) == '\\' || dir.byte(2) == '/')
+            if !win_dir && !std.path.OsPath.from_str(dir).is_absolute() {
+                fail AppError.InvalidAction
+            }
+        }
+        if card.enabled && card.kind != .AutoHdrRefresh && !card.tool_path.trim().is_empty() {
+            if validate_executable_path(card.tool_path).is_err() { fail AppError.InvalidAction }
+        }
     }
+    let (prior_recipe, prior_profile) = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        (load_launch_recipe_db(mut db, game_id)?, load_recipe_profile_db(mut db, game_id)?)
+    }
+    let prior_digest = build_recipe_plan(prior_profile, prior_recipe).config_digest
+    let new_digest = build_recipe_plan(profile, prior_recipe).config_digest
+    let revoke_consent = profile.imported || prior_digest != new_digest || new_digest.is_empty()
+
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
     playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
-        if profile.imported {
+        if revoke_consent {
             playcaddy.db.delete_setting(mut tx, script_consent_key(game_id))?
         }
         playcaddy.db.set_setting(mut tx, recipe_profile_key(game_id), std.json.encode(profile))?
@@ -549,7 +643,7 @@ priv fn save_recipe_profile(mut app: AppRuntime, profile: RecipeProfile) -> Reci
     load_recipe_profile_db(mut db, game_id)?
 }
 
-/// Imports an untrusted/migrated recipe. ALWAYS strips `ScriptConsent` (`opted_in = false`)
+/// Imports an untrusted/migrated recipe. ALWAYS strips `ScriptConsent` (`opted_in = false, config_hash = ""`)
 /// so imported recipes/scripts NEVER auto-run until the user explicitly opts in.
 priv fn import_untrusted_recipe(mut app: AppRuntime, recipe: playcaddy.model.LaunchRecipe) -> playcaddy.model.LaunchRecipe
     needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
@@ -566,15 +660,30 @@ priv fn import_untrusted_recipe(mut app: AppRuntime, recipe: playcaddy.model.Lau
     load_launch_recipe_db(mut db, id)?
 }
 
-/// Explicitly sets or revokes `ScriptConsent` for a game, strictly separate from recipe/script text.
+/// Explicitly sets or revokes digest-bound `ScriptConsent` for a game, bound to the exact SHA-256
+/// digest of all currently configured executable cards and advanced script steps.
 priv fn set_script_consent(mut app: AppRuntime, game_id: i64, opted_in: bool) -> playcaddy.model.ScriptConsent
     needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if app.read_only || game_id <= 0 { fail AppError.InvalidAction }
-    let consent = playcaddy.model.ScriptConsent { opted_in }
+    let digest = if opted_in {
+        let (recipe, profile) = {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            (load_launch_recipe_db(mut db, game_id)?, load_recipe_profile_db(mut db, game_id)?)
+        }
+        build_recipe_plan(profile, recipe).config_digest
+    } else {
+        ""
+    }
+    let consent = if opted_in && !digest.is_empty() {
+        playcaddy.model.ScriptConsent { opted_in: true, config_hash: digest }
+    } else {
+        playcaddy.model.ScriptConsent {}
+    }
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
     playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
-        if opted_in {
+        if consent.opted_in {
             playcaddy.db.set_setting(mut tx, script_consent_key(game_id), std.json.encode(consent))?
         } else {
             playcaddy.db.delete_setting(mut tx, script_consent_key(game_id))?
@@ -584,9 +693,10 @@ priv fn set_script_consent(mut app: AppRuntime, game_id: i64, opted_in: bool) ->
 }
 
 /// Validates and persists a user-edited `LaunchRecipe` for a game.
-/// - Empty `steps` resets to `Inicio normal` and revokes script consent.
-/// - Changing `steps` without explicit opt-in revokes any previous consent.
-/// - All steps must pass fail-closed safety validation (rejects `.bat`/`.cmd`, shells, relative paths).
+/// - Empty executable config resets to `Inicio normal` and revokes script consent.
+/// - Editing an already-consented recipe's executable steps/args revokes consent unless the caller
+///   explicitly passes the matching new SHA-256 `config_hash`.
+/// - All steps must pass fail-closed safety validation (rejects `.bat`/`.cmd`, interpreters, relative paths).
 pub fn save_launch_recipe(mut app: AppRuntime, recipe: playcaddy.model.LaunchRecipe) -> playcaddy.model.LaunchRecipe
     needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if app.read_only || recipe.game_id <= 0 || recipe.steps.len() > MAX_RECIPE_STEPS { fail AppError.InvalidAction }
@@ -594,17 +704,31 @@ pub fn save_launch_recipe(mut app: AppRuntime, recipe: playcaddy.model.LaunchRec
         if validate_recipe_step(step).is_err() { fail AppError.InvalidAction }
     }
     let id = recipe.game_id
+    let (prior, profile) = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        (load_launch_recipe_db(mut db, id)?, load_recipe_profile_db(mut db, id)?)
+    }
+    let prior_digest = build_recipe_plan(profile, prior).config_digest
+    let new_digest = build_recipe_plan(profile, recipe).config_digest
+    let digest_changed = prior_digest != new_digest
+    let effective_consent = if new_digest.is_empty() || !recipe.consent.opted_in {
+        playcaddy.model.ScriptConsent {}
+    } else if digest_changed {
+        if recipe.consent.config_hash == new_digest {
+            playcaddy.model.ScriptConsent { opted_in: true, config_hash: new_digest.clone() }
+        } else if !prior.consent.opted_in && recipe.consent.config_hash.is_empty() {
+            playcaddy.model.ScriptConsent { opted_in: true, config_hash: new_digest.clone() }
+        } else {
+            playcaddy.model.ScriptConsent {}
+        }
+    } else if !recipe.consent.config_hash.is_empty() && recipe.consent.config_hash != new_digest {
+        playcaddy.model.ScriptConsent {}
+    } else {
+        playcaddy.model.ScriptConsent { opted_in: true, config_hash: new_digest.clone() }
+    }
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
-    let prior = load_launch_recipe_db(mut db, id)?
-    let steps_changed = prior.steps != recipe.steps
-    let effective_consent = if recipe.steps.is_empty() {
-        playcaddy.model.ScriptConsent { opted_in: false }
-    } else if steps_changed && !recipe.consent.opted_in {
-        playcaddy.model.ScriptConsent { opted_in: false }
-    } else {
-        recipe.consent
-    }
     playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
         if recipe.steps.is_empty() {
             playcaddy.db.delete_setting(mut tx, recipe_steps_key(id))?
@@ -647,7 +771,6 @@ priv fn build_recipe_plan(profile: RecipeProfile, recipe: playcaddy.model.Launch
         }
     }
 
-    let consent_required = !recipe.steps.is_empty()
     for i in 0..recipe.steps.len() {
         let step = recipe.steps[i]
         let dep = match validate_recipe_step(step) {
@@ -680,6 +803,9 @@ priv fn build_recipe_plan(profile: RecipeProfile, recipe: playcaddy.model.Launch
     }
 
     let is_normal = ordered.is_empty()
+    let config_digest = recipe_executable_digest(profile.game_id, ordered)
+    let consent_required = !config_digest.is_empty()
+    let consent_granted = consent_required && consent_matches_digest(recipe.consent, config_digest)
     let summary_label = if is_normal {
         NORMAL_LAUNCH_LABEL.clone()
     } else {
@@ -698,7 +824,8 @@ priv fn build_recipe_plan(profile: RecipeProfile, recipe: playcaddy.model.Launch
         missing_tools,
         normal_launch_available: normal_available,
         consent_required,
-        consent_granted: recipe.consent.opted_in,
+        consent_granted,
+        config_digest,
     }
 }
 

@@ -123,10 +123,12 @@ priv fn imported_script_for_phase(scripts: playcaddy.model.ScriptForm, phase: pl
 }
 
 /// Evaluates whether a single step is permitted to execute before invoking `Programs.run_contained`.
-priv fn gate_step(planned: PlannedRecipeStep, consent: playcaddy.model.ScriptConsent) -> Option<StepOutcome> {
+/// Safety validation (`.bat`/`.cmd`/interpreters/paths) runs FIRST, then digest-bound consent for EVERY
+/// non-declarative executable step (both template cards and advanced scripts), then dependency existence.
+priv fn gate_step(planned: PlannedRecipeStep, consent: playcaddy.model.ScriptConsent, expected_digest: str) -> Option<StepOutcome> {
     if planned.declarative { return .Some(.SkippedDeclarative) }
-    if planned.requires_consent && !consent.opted_in { return .Some(.BlockedNoConsent) }
     if validate_recipe_step(planned.step) is .Err(reason) { return .Some(.RejectedUnsafe(reason)) }
+    if planned.requires_consent && !consent_matches_digest(consent, expected_digest) { return .Some(.BlockedNoConsent) }
     if planned.dependency is .Missing(reason) { return .Some(.MissingTool(reason.clone())) }
     .None
 }
@@ -139,6 +141,7 @@ priv fn execute_planned_steps(
     phase: playcaddy.model.LaunchPhase,
     steps: Vec<PlannedRecipeStep>,
     consent: playcaddy.model.ScriptConsent,
+    expected_digest: str,
     session_id: str = "",
 ) -> HookPhaseReport needs { std.sys.Fs, std.sys.Clock, Programs } {
     let report = HookPhaseReport { phase, game_id, session_id: session_id.clone() }
@@ -147,7 +150,7 @@ priv fn execute_planned_steps(
     for i in 0..steps.len() {
         let planned = steps[i]
         if planned.step.phase != phase { continue }
-        let outcome = if gate_step(planned, consent) is .Some(gated) {
+        let outcome = if gate_step(planned, consent, expected_digest) is .Some(gated) {
             gated
         } else {
             let run_id = contained_run_id(game_id, phase, i, std.sys.Clock.now())
@@ -173,19 +176,19 @@ priv fn execute_planned_steps(
                 .AbortLaunch => {
                     if phase == .BeforeLaunch { report.allow_launch = false }
                     report.error_summary = first_error.clone()
-                    record_hook_activity(mut app, game_id, phase, first_error, true)
+                    record_hook_activity(mut app, game_id, phase, first_error, phase == .BeforeLaunch)
                     return report
                 },
                 .FallbackNormalLaunch => {
                     report.fallback_to_normal = true
                     report.allow_launch = true
                     report.error_summary = first_error.clone()
-                    record_hook_activity(mut app, game_id, phase, first_error, true)
+                    record_hook_activity(mut app, game_id, phase, first_error, phase == .BeforeLaunch)
                     return report
                 },
                 .ContinueOnError => {
                     report.error_summary = first_error.clone()
-                    record_hook_activity(mut app, game_id, phase, detail, true)
+                    record_hook_activity(mut app, game_id, phase, detail, phase == .BeforeLaunch)
                 },
             }
         }
@@ -193,18 +196,15 @@ priv fn execute_planned_steps(
     report
 }
 
-/// Loads recipe + consent (closing SQLite immediately), enforces `session_id` deduplication for
-/// `SessionEnded` via Wave 1.5 `claim_session`, and runs the phase via `Programs.run_contained`.
+/// Production-wired hook executor called on `BeforeLaunch`, `Started`, and `SessionEnded`.
+/// - Loads recipe, profile, and separate digest-bound `ScriptConsent` in a strictly closed DB lifetime (SP-13).
+/// - Zero-cost no-op for default `Inicio normal` games (no recipe steps, no cards, no scripts).
+/// - Enforces durable `session_id` deduplication for `SessionEnded` via `claim_session` BEFORE any external side effect.
+/// - Executes every permitted non-declarative step via `Programs.run_contained` with ZERO open SQLite handles.
 priv fn execute_hook_phase(mut app: AppRuntime, game_id: i64, phase: playcaddy.model.LaunchPhase, session_id: str = "")
     -> HookPhaseReport needs { std.sys.Fs, std.sys.Clock, Programs } {
     if game_id <= 0 {
         return HookPhaseReport { phase, game_id, session_id: session_id.clone() }
-    }
-    // Deduplicate on_session_ended via durable claim_session BEFORE any external side effect.
-    if phase == .SessionEnded {
-        if session_id.is_empty() || !claim_session(app, "hooks", session_id) {
-            return HookPhaseReport { phase, game_id, session_id: session_id.clone(), skipped_duplicate: true }
-        }
     }
 
     // Read recipe, profile, and separate ScriptConsent in a strictly closed DB lifetime (SP-13).
@@ -219,12 +219,12 @@ priv fn execute_hook_phase(mut app: AppRuntime, game_id: i64, phase: playcaddy.m
         return HookPhaseReport { phase, game_id, session_id: session_id.clone() }
     }
 
-    // Imported script text from Playnite (GameExtra) NEVER auto-runs without explicit ScriptConsent.
-    let imported = load_imported_scripts(app, game_id)
-    let imported_text = imported_script_for_phase(imported, phase)
     let plan = build_recipe_plan(profile, recipe)
     let phase_steps = [s.clone() for s in plan.steps if s.step.phase == phase]
     if phase_steps.is_empty() {
+        // Imported script text from Playnite (GameExtra) NEVER auto-runs without explicit ScriptConsent.
+        let imported = load_imported_scripts(app, game_id)
+        let imported_text = imported_script_for_phase(imported, phase)
         if !imported_text.is_empty() && !recipe.consent.opted_in {
             return HookPhaseReport {
                 phase,
@@ -241,108 +241,21 @@ priv fn execute_hook_phase(mut app: AppRuntime, game_id: i64, phase: playcaddy.m
         }
         return HookPhaseReport { phase, game_id, session_id: session_id.clone() }
     }
-    execute_planned_steps(mut app, game_id, phase, phase_steps, recipe.consent, session_id)
+
+    // Deduplicate on_session_ended via durable claim_session BEFORE any external side effect.
+    if phase == .SessionEnded {
+        if session_id.is_empty() || !claim_session(app, "hooks", session_id) {
+            return HookPhaseReport { phase, game_id, session_id: session_id.clone(), skipped_duplicate: true }
+        }
+    }
+
+    execute_planned_steps(mut app, game_id, phase, phase_steps, recipe.consent, plan.config_digest, session_id)
 }
 
 /// Requests cancellation of an in-flight contained recipe/hook execution by run ID.
 priv fn cancel_contained_hook(run_id: i64) -> bool needs { Programs } {
     if run_id <= 0 { return false }
     Programs.cancel_contained(run_id)
-}
-
-/// Production-wired pre-launch validation and consent gate called in `runtime.blood`
-/// with the SQLite DB closed BEFORE `GameHost.lifecycle(.BeforeLaunch(...))`.
-/// - Zero-cost no-op for default `Inicio normal` games (no recipe steps, no cards, no scripts).
-/// - Fail-closed on `.bat`/`.cmd` or unconsented scripts when policy is `AbortLaunch`.
-/// - Passive Activity reporting with `"Iniciar sin receta"` fallback; zero modal dialogs.
-pub fn preflight_launch_hooks(mut app: AppRuntime, game_id: i64, consent: playcaddy.model.ScriptConsent)
-    -> HookPhaseReport needs { std.sys.Fs, std.sys.Clock } {
-    let report = HookPhaseReport { phase: .BeforeLaunch, game_id }
-    if game_id <= 0 { return report }
-    let loaded: Option<(playcaddy.model.LaunchRecipe, RecipeProfile)> = try {
-        let db = app.database()?
-        defer playcaddy.db.Database.close(move db)
-        let recipe = load_launch_recipe_db(mut db, game_id)?
-        let profile = load_recipe_profile_db(mut db, game_id)?
-        (recipe, profile)
-    }
-    let .Some((recipe, profile)) = loaded else { return report }
-    let plan = build_recipe_plan(profile, recipe)
-    if plan.is_normal_launch { return report }
-
-    for planned in plan.steps {
-        if planned.step.phase != .BeforeLaunch { continue }
-        if gate_step(planned, consent) is .Some(gated) {
-            report.records.push(StepExecutionRecord {
-                phase: .BeforeLaunch,
-                label: planned.label.clone(),
-                executable: planned.step.executable.clone(),
-                outcome: gated.clone(),
-                policy: planned.failure_policy,
-            })
-            if step_outcome_is_error(gated) {
-                let detail = "${planned.label}: ${outcome_reason_es(gated)}"
-                report.error_summary = detail.clone()
-                match planned.failure_policy {
-                    .AbortLaunch => {
-                        report.allow_launch = false
-                        record_hook_activity(mut app, game_id, .BeforeLaunch, detail, true)
-                        return report
-                    },
-                    .FallbackNormalLaunch => {
-                        report.fallback_to_normal = true
-                        record_hook_activity(mut app, game_id, .BeforeLaunch, detail, true)
-                        return report
-                    },
-                    .ContinueOnError => {
-                        record_hook_activity(mut app, game_id, .BeforeLaunch, detail, true)
-                    },
-                }
-            }
-        }
-    }
-    report
-}
-
-/// Production-wired post-session hook deduplication & validation called from `runtime.blood:finish_game`
-/// with the SQLite DB closed. Replayed `session_id` events are strictly deduplicated via `claim_session`.
-pub fn notify_session_ended_hooks(mut app: AppRuntime, game_id: i64, session_id: str)
-    -> HookPhaseReport needs { std.sys.Fs, std.sys.Clock } {
-    let report = HookPhaseReport { phase: .SessionEnded, game_id, session_id: session_id.clone() }
-    if game_id <= 0 { return report }
-    let loaded: Option<(playcaddy.model.LaunchRecipe, RecipeProfile)> = try {
-        let db = app.database()?
-        defer playcaddy.db.Database.close(move db)
-        let recipe = load_launch_recipe_db(mut db, game_id)?
-        let profile = load_recipe_profile_db(mut db, game_id)?
-        (recipe, profile)
-    }
-    let .Some((recipe, profile)) = loaded else { return report }
-    let plan = build_recipe_plan(profile, recipe)
-    let after_steps = [s.clone() for s in plan.steps if s.step.phase == .SessionEnded]
-    if after_steps.is_empty() { return report }
-
-    if session_id.is_empty() || !claim_session(app, "hooks", session_id) {
-        report.skipped_duplicate = true
-        return report
-    }
-    for planned in after_steps {
-        if gate_step(planned, recipe.consent) is .Some(gated) {
-            report.records.push(StepExecutionRecord {
-                phase: .SessionEnded,
-                label: planned.label.clone(),
-                executable: planned.step.executable.clone(),
-                outcome: gated.clone(),
-                policy: planned.failure_policy,
-            })
-            if step_outcome_is_error(gated) {
-                let detail = "${planned.label}: ${outcome_reason_es(gated)}"
-                report.error_summary = detail.clone()
-                record_hook_activity(mut app, game_id, .SessionEnded, detail, false)
-            }
-        }
-    }
-    report
 }
 
 /// Validates a `LudusaviCommand` before queueing work: enforces game-not-running (`restore_idle`),

@@ -19,7 +19,7 @@ priv fn recipe_test_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, s
     AppRuntime.open("/profile", Startup {}, "/locales")?
 }
 
-test "recipe validation rejects .bat, .cmd, shells, UNC, relative paths, and out-of-range timeouts fail-closed" {
+test "recipe validation rejects .bat, .cmd, interpreters, shells, UNC, relative paths, and out-of-range timeouts fail-closed" {
     for bad in [
         "",
         "   ",
@@ -36,8 +36,35 @@ test "recipe validation rejects .bat, .cmd, shells, UNC, relative paths, and out
         "/opt/tools/helper.cmd",
         "C:\\Tools\\script.ps1",
         "C:\\Tools\\script.vbs",
+        "C:\\Tools\\script.js",
+        "C:\\Tools\\script.hta",
+        "C:\\Tools\\legacy.com",
+        "C:\\Tools\\legacy.pif",
+        "C:\\Tools\\saver.scr",
         "C:\\Windows\\System32\\cmd.exe",
+        "C:\\Windows\\System32\\cmd",
         "C:\\Windows\\System32\\powershell.exe",
+        "C:\\Windows\\System32\\powershell",
+        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+        "/usr/bin/pwsh",
+        "C:\\Windows\\System32\\wscript.exe",
+        "C:\\Windows\\System32\\cscript.exe",
+        "C:\\Windows\\System32\\mshta.exe",
+        "C:\\Windows\\System32\\rundll32.exe",
+        "C:\\Windows\\System32\\regsvr32.exe",
+        "/bin/bash",
+        "/bin/sh",
+        "C:\\Windows\\System32\\bash.exe",
+        "C:\\Windows\\System32\\wsl.exe",
+        "/usr/bin/python",
+        "/usr/bin/python3",
+        "/usr/bin/python3.12",
+        "C:\\Python312\\python.exe",
+        "C:\\Python312\\pythonw.exe",
+        "/usr/bin/perl",
+        "/usr/bin/ruby",
+        "/usr/bin/node",
+        "C:\\Program Files\\nodejs\\node.exe",
         "C:\\CON\\tool.exe",
         "C:\\Tools\\NUL.exe",
         "C:\\Tools\\bad\"quote.exe",
@@ -218,10 +245,64 @@ test "recipe import strips ScriptConsent even if payload claims opted_in=true" {
         let imported = import_untrusted_recipe(mut app, playcaddy.model.LaunchRecipe {
             game_id: 7,
             steps: [playcaddy.model.RecipeStep { phase: .BeforeLaunch, executable: "/tools/imported.exe" }],
+            consent: playcaddy.model.ScriptConsent { opted_in: true, config_hash: "forged-digest" },
+        })?
+        assert imported.steps.len() == 1 && !imported.consent.opted_in && imported.consent.config_hash.is_empty()
+        let reloaded = load_launch_recipe(app, 7)?
+        assert !reloaded.consent.opted_in && reloaded.consent.config_hash.is_empty()
+    }
+}
+
+@tag("db_native")
+test "recipe digest-bound consent covers executable template cards and revokes on any edit or import" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = recipe_test_profile()?
+        std.sys.Fs.make_dir_all("/tools")?
+        std.sys.write_text("/tools/vortex.exe", "bin")?
+        std.sys.write_text("/tools/other.exe", "bin")?
+
+        let card = RecipeCard {
+            kind: .VortexMo2,
+            enabled: true,
+            tool_path: "/tools/vortex.exe",
+            arguments: ["--profile", "safe"],
+            phase: .BeforeLaunch,
+            failure_policy: .AbortLaunch,
+        }
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, cards: [card.clone()] })?
+        let plan0 = plan_launch_recipe(app, 7, load_launch_recipe(app, 7)?)?
+        assert plan0.consent_required && !plan0.consent_granted && plan0.config_digest.len() == 64
+
+        // Explicit user approval binds ScriptConsent to the exact SHA-256 config digest.
+        let granted = set_script_consent(mut app, 7, true)?
+        assert granted.opted_in && granted.config_hash == plan0.config_digest
+        let plan1 = plan_launch_recipe(app, 7, load_launch_recipe(app, 7)?)?
+        assert plan1.consent_granted
+
+        // Editing the template card's arguments revokes consent automatically.
+        let edited_args = RecipeCard { arguments: ["--profile", "changed"], ..card.clone() }
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, cards: [edited_args.clone()] })?
+        let after_arg_edit = load_launch_recipe(app, 7)?
+        assert !after_arg_edit.consent.opted_in && after_arg_edit.consent.config_hash.is_empty()
+
+        // Re-approve, then edit the executable path -> consent revoked automatically.
+        let granted2 = set_script_consent(mut app, 7, true)?
+        assert granted2.opted_in && granted2.config_hash != granted.config_hash
+        let edited_exe = RecipeCard { tool_path: "/tools/other.exe", ..edited_args }
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, cards: [edited_exe] })?
+        assert !load_launch_recipe(app, 7)?.consent.opted_in
+
+        // Re-approve with an advanced script; mutating script args while passing old consent revokes consent.
+        let _ = save_launch_recipe(mut app, playcaddy.model.LaunchRecipe {
+            game_id: 7,
+            steps: [playcaddy.model.RecipeStep { phase: .Started, executable: "/tools/vortex.exe", arguments: ["--a"] }],
             consent: playcaddy.model.ScriptConsent { opted_in: true },
         })?
-        assert imported.steps.len() == 1 && !imported.consent.opted_in
-        let reloaded = load_launch_recipe(app, 7)?
-        assert !reloaded.consent.opted_in
+        let current = load_launch_recipe(app, 7)?
+        assert current.consent.opted_in && current.consent.config_hash.len() == 64
+        let mutated = current.clone()
+        mutated.steps[0].arguments = ["--b"]
+        let saved_mutated = save_launch_recipe(mut app, mutated)?
+        assert !saved_mutated.consent.opted_in && saved_mutated.consent.config_hash.is_empty()
     }
 }

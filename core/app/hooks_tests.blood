@@ -211,6 +211,7 @@ test "hook failure policies handle AbortLaunch, FallbackNormalLaunch, and Contin
 
         // 1. AbortLaunch on timeout stops step 2, blocks launch, records passive note.recipes in Activity.
         let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, default_policy: .AbortLaunch })?
+        let _ = set_script_consent(mut app, 7, true)?
         let probe = Shared.new_mutex(HookProbeState { next_results: [.Timeout, .Exited(0)] })
         defer Shared.release_mutex(move probe)
         provide { HookPrograms(probe.share()) } {
@@ -223,6 +224,7 @@ test "hook failure policies handle AbortLaunch, FallbackNormalLaunch, and Contin
 
         // 2. FallbackNormalLaunch on non-zero exit stops step 2 and allows normal launch.
         let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, default_policy: .FallbackNormalLaunch })?
+        let _ = set_script_consent(mut app, 7, true)?
         probe.with_mutex { s => s.calls.clear(); s.next_results = [.Exited(42), .Exited(0)] }
         provide { HookPrograms(probe.share()) } {
             let r = execute_hook_phase(mut app, 7, .BeforeLaunch)
@@ -231,6 +233,7 @@ test "hook failure policies handle AbortLaunch, FallbackNormalLaunch, and Contin
 
         // 3. ContinueOnError on HostUnavailable still runs step 2 and allows launch.
         let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, default_policy: .ContinueOnError })?
+        let _ = set_script_consent(mut app, 7, true)?
         probe.with_mutex { s => s.calls.clear(); s.next_results = [.Unavailable, .Exited(0)] }
         provide { HookPrograms(probe.share()) } {
             let r = execute_hook_phase(mut app, 7, .BeforeLaunch)
@@ -242,7 +245,7 @@ test "hook failure policies handle AbortLaunch, FallbackNormalLaunch, and Contin
 
 @tag("db_native")
 test "hook runtime preflight blocks unconsented AbortLaunch script and allows FallbackNormalLaunch without leaking DB handles" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, HookNoopGameHost } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, HookNoopGameHost, NoPrograms } {
         let app = hook_test_profile()?
         let _ = import_untrusted_recipe(mut app, playcaddy.model.LaunchRecipe {
             game_id: 7,
@@ -266,8 +269,135 @@ test "hook runtime preflight blocks unconsented AbortLaunch script and allows Fa
 }
 
 @tag("db_native")
-test "hook ludusavi command guard rejects running games, flag injection, and invalid tokens while formatting save pills" {
+test "hook production launch and finish execute BeforeLaunch, Started, and SessionEnded via run_contained with 0 open DB handles" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, HookNoopGameHost } {
+        let app = hook_test_profile()?
+        let probe = Shared.new_mutex(HookProbeState {})
+        defer Shared.release_mutex(move probe)
+
+        // Configure an executable template card (BeforeLaunch) + advanced scripts (Started, SessionEnded).
+        let _ = save_recipe_profile(mut app, RecipeProfile {
+            game_id: 7,
+            default_policy: .AbortLaunch,
+            cards: [RecipeCard {
+                kind: .VortexMo2,
+                enabled: true,
+                tool_path: "/tools/before.exe",
+                arguments: ["--profile", "modded"],
+                phase: .BeforeLaunch,
+                failure_policy: .AbortLaunch,
+            }],
+        })?
+        let _ = save_launch_recipe(mut app, playcaddy.model.LaunchRecipe {
+            game_id: 7,
+            steps: [
+                playcaddy.model.RecipeStep { phase: .Started, executable: "/tools/started.exe", arguments: ["--attach"], timeout_ms: 8_000 },
+                playcaddy.model.RecipeStep { phase: .SessionEnded, executable: "/tools/after.exe", arguments: ["--cleanup"], timeout_ms: 10_000 },
+            ],
+            consent: playcaddy.model.ScriptConsent {},
+        })?
+
+        provide { HookFsTracker(probe.share()), HookPrograms(probe.share()) } {
+            // Without consent, production launch MUST abort with 0 run_contained calls.
+            assert (try handle_deep_link(mut app, .LaunchGame("7"))).err() == .Some(.Launch)
+            assert app.active.is_none()
+            assert probe.with_mutex({ s => s.calls.is_empty() })
+
+            // Grant explicit digest-bound consent -> production launch executes BeforeLaunch + Started live!
+            let granted = set_script_consent(mut app, 7, true)?
+            assert granted.opted_in && granted.config_hash.len() == 64
+
+            handle_deep_link(mut app, .LaunchGame("7"))?
+            assert app.active.is_some()
+            let mid_calls = probe.with_mutex { s => s.calls.clone() }
+            assert mid_calls.len() == 2
+            assert mid_calls[0].phase == .BeforeLaunch && mid_calls[0].executable == "/tools/before.exe" && mid_calls[0].open_sqlite_fds == 0
+            assert mid_calls[1].phase == .Started && mid_calls[1].executable == "/tools/started.exe" && mid_calls[1].open_sqlite_fds == 0
+
+            // Finishing the game executes SessionEnded live via Programs.run_contained with 0 open DB handles!
+            app.finish_game()?
+            assert app.active.is_none()
+            let all_calls = probe.with_mutex { s => s.calls.clone() }
+            assert all_calls.len() == 3
+            assert all_calls[2].phase == .SessionEnded && all_calls[2].executable == "/tools/after.exe" && all_calls[2].open_sqlite_fds == 0
+        }
+    }
+}
+
+@tag("db_native")
+test "hook digest-bound consent blocks tampered, edited, and imported executable template cards fail-closed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, HookNoopGameHost } {
+        let app = hook_test_profile()?
+        let probe = Shared.new_mutex(HookProbeState {})
+        defer Shared.release_mutex(move probe)
+
+        let card = RecipeCard {
+            kind: .VortexMo2,
+            enabled: true,
+            tool_path: "/tools/before.exe",
+            arguments: ["--profile", "safe"],
+            phase: .BeforeLaunch,
+            failure_policy: .AbortLaunch,
+        }
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, default_policy: .AbortLaunch, cards: [card.clone()] })?
+
+        provide { HookPrograms(probe.share()) } {
+            // 1. Unconsented executable template card is blocked fail-closed.
+            let unconsented = execute_hook_phase(mut app, 7, .BeforeLaunch)
+            assert !unconsented.allow_launch && unconsented.records.len() == 1 && unconsented.records[0].outcome == .BlockedNoConsent
+            assert probe.with_mutex({ s => s.calls.is_empty() })
+
+            // 2. Grant digest-bound consent -> executes cleanly.
+            let granted = set_script_consent(mut app, 7, true)?
+            assert granted.opted_in && granted.config_hash.len() == 64
+            let ok_run = execute_hook_phase(mut app, 7, .BeforeLaunch)
+            assert ok_run.allow_launch && ok_run.records.len() == 1 && ok_run.records[0].outcome == .Succeeded
+            assert probe.with_mutex({ s => s.calls.len() == 1 })
+
+            // 3. Tamper recipe_profile directly in SQLite (changing args while keeping old script_consent) -> blocked fail-closed!
+            {
+                let db = app.database()?
+                defer playcaddy.db.Database.close(move db)
+                let tampered = RecipeProfile {
+                    game_id: 7,
+                    default_policy: .AbortLaunch,
+                    cards: [RecipeCard { arguments: ["--profile", "tampered"], ..card.clone() }],
+                }
+                playcaddy.db.set_setting(mut db, "game/7/recipe_profile", std.json.encode(tampered))?
+            }
+            let tampered_run = execute_hook_phase(mut app, 7, .BeforeLaunch)
+            assert !tampered_run.allow_launch && tampered_run.records.len() == 1 && tampered_run.records[0].outcome == .BlockedNoConsent
+            assert probe.with_mutex({ s => s.calls.len() == 1 })
+
+            // 4. Editing card path via save_recipe_profile revokes consent -> blocked until re-approved.
+            let _ = set_script_consent(mut app, 7, true)?
+            let _ = save_recipe_profile(mut app, RecipeProfile {
+                game_id: 7,
+                default_policy: .AbortLaunch,
+                cards: [RecipeCard { tool_path: "/tools/second.exe", ..card.clone() }],
+            })?
+            let edited_run = execute_hook_phase(mut app, 7, .BeforeLaunch)
+            assert !edited_run.allow_launch && edited_run.records[0].outcome == .BlockedNoConsent
+            assert probe.with_mutex({ s => s.calls.len() == 1 })
+
+            // 5. Importing a profile revokes consent -> blocked fail-closed.
+            let _ = set_script_consent(mut app, 7, true)?
+            let _ = save_recipe_profile(mut app, RecipeProfile {
+                game_id: 7,
+                default_policy: .AbortLaunch,
+                imported: true,
+                cards: [RecipeCard { tool_path: "/tools/second.exe", ..card.clone() }],
+            })?
+            let imported_run = execute_hook_phase(mut app, 7, .BeforeLaunch)
+            assert !imported_run.allow_launch && imported_run.records[0].outcome == .BlockedNoConsent
+            assert probe.with_mutex({ s => s.calls.len() == 1 })
+        }
+    }
+}
+
+@tag("db_native")
+test "hook ludusavi command guard rejects running games, flag injection, and invalid tokens while formatting save pills" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, HookNoopGameHost, NoPrograms } {
         let app = hook_test_profile()?
         assert verify_ludusavi_command(app, .Preview(7, "backup-2026-01-01")).is_ok()
         assert verify_ludusavi_command(app, .Preview(7, "--force")) == .Err(.InvalidAction)
