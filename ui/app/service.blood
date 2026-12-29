@@ -168,7 +168,7 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
             let _ = updates.send(.Drawer(move answer))
         },
         .DrainJournalDraft { generation, draft } => {
-            let ok = (try save_journal_draft_db(mut app, draft)).is_ok()
+            let ok = playcaddy.app.save_journal_recovery_draft(app, draft).is_none()
             let _ = updates.send(.JournalDraftDrained { generation, game_id: draft.game_id, ok })
         },
         .DiscordClear => {
@@ -340,12 +340,12 @@ priv fn decode_logo(path: str) -> playcaddy.renderer.Picture needs { std.sys.Fs 
 
 /// Only startup can read the process environment. Pass the public PLAYCADDY_*_CLIENT_ID
 /// entries here; an unregistered distribution uses the browser and manual token entry.
-priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, art_work: std.sync.Channel<ArtJob>, clients: std.sys.EnvMap = std.sys.EnvMap.empty())
+priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, art_work: std.sync.Channel<ArtJob>, discord_slot: Shared<Mutex<playcaddy.app.DiscordSlot>>, clients: std.sys.EnvMap = std.sys.EnvMap.empty())
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.DiscordIpc, playcaddy.app.StorePlaces } {
     loop {
         let .Some(.Begin(session)) = (try work.recv()).ok() else { break }
         let owned = session.take()
-        service_loop(mut owned, work, updates, art_work, clients)
+        service_loop(mut owned, work, updates, art_work, discord_slot, clients)
         owned.stop_measuring()
         let _ = updates.send(.Finished(Box.new(move owned)))
     }
@@ -354,7 +354,7 @@ priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Up
 /// How soon a working plugin gets its next answer.
 priv const PLUGIN_TURN: u64 = 2_000_000
 
-priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, art_work: std.sync.Channel<ArtJob>, clients: std.sys.EnvMap)
+priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, art_work: std.sync.Channel<ArtJob>, discord_slot: Shared<Mutex<playcaddy.app.DiscordSlot>>, clients: std.sys.EnvMap)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.DiscordIpc, playcaddy.app.StorePlaces } {
     let scanner = playcaddy.app.ScannerService.new()
     let runner = playcaddy.app.PluginRunner.new()
@@ -382,6 +382,9 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
         if move std.mem.take(mut runner.storage_reply) is .Some(reply) { let _ = updates.send(.Drawer(.Storage(move reply))) }
         if move std.mem.take(mut runner.restore_preview) is .Some(preview) { let _ = updates.send(.Drawer(.LudusaviPreview(move preview))) }
         if scanner.tick() is .Some(reply) { let _ = updates.send(.Drawer(.Scanners(move reply))) }
+        if playcaddy.app.take_discord_reply(discord_slot) is .Some((gen, state, err)) {
+            let _ = updates.send(.Drawer(.DiscordUpdated { generation: gen, state, error: err }))
+        }
         for event in move std.mem.take(mut runner.picker_events) { let _ = updates.send(.Picker(move event)) }
         // Bypass the window entirely: the compressed response goes straight
         // from the broker to an existing art worker. Never block on a full queue.
@@ -431,6 +434,25 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                 .Ok(.Picker(command)) => runner.picker_command(mut app, command),
                 .Ok(.Look(wanted)) => runner.look(wanted, std.sys.Clock.now()),
                 .Ok(.Library(ask)) => { library_result = .Some(library_work(mut app, ask)) },
+                .Ok(.Drawer(.DiscordUpdate { generation, config, presence })) => {
+                    // Non-blocking enqueue into the dedicated coalescing Discord worker slot.
+                    playcaddy.app.enqueue_discord_update(discord_slot, playcaddy.app.DiscordWorkItem {
+                        generation,
+                        root: app.root.clone(),
+                        config,
+                        presence,
+                    })
+                },
+                .Ok(.Drawer(.DiscordSetGameSuppress { generation, game_id, suppress })) => {
+                    let err = playcaddy.app.set_game_discord_suppress_app(app, game_id, suppress)
+                    if err.is_none() && suppress {
+                        playcaddy.app.enqueue_discord_clear(discord_slot, app.root)
+                    }
+                    let _ = updates.send(.Drawer(.DiscordGameSuppressUpdated { generation, game_id, suppressed: suppress, error: err }))
+                },
+                .Ok(.DiscordClear) => {
+                    playcaddy.app.enqueue_discord_clear(discord_slot, app.root)
+                },
                 .Ok(.Updater(ticket, action)) => {
                     start_update(mut updater, mut app, ticket, action)
                     if updater.transfer.is_none() { report_update(updater, updates) }
@@ -497,8 +519,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
     }
     cancel_update(mut updater)
     app.stop_plugins(mut runner)
-    let _ = playcaddy.app.DiscordIpc.clear_activity(250)
-    playcaddy.app.DiscordIpc.disconnect()
+    playcaddy.app.enqueue_discord_clear(discord_slot, app.root)
 }
 
 // Only the ordered IDs and a change detector are needed between revisions.

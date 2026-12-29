@@ -43,12 +43,29 @@ pub struct GameRichDetail {
 // Group each child independently before joining. Historical sessions belong only
 // to dated charts, never the imported baseline (compute_effective_playtime_s).
 priv const PLAYTIME: str = "MAX(0, g.imported_playtime_s + COALESCE(n.seconds,0) + COALESCE(a.delta,0))"
-priv const PLAYTIME_JOINS: str = """
+priv const PLAYTIME_JOINS_V3: str = """
 LEFT JOIN (SELECT game_id, SUM(duration_s) AS seconds FROM sessions
            WHERE deleted_at IS NULL AND origin = 'playcaddy' GROUP BY game_id) n ON n.game_id = g.id
 LEFT JOIN (SELECT game_id, SUM(delta_s) AS delta FROM playtime_adjustments
            WHERE deleted_at IS NULL GROUP BY game_id) a ON a.game_id = g.id
 """
+priv const PLAYTIME_JOINS_V2: str = """
+LEFT JOIN (SELECT game_id, SUM(duration_s) AS seconds FROM sessions
+           WHERE deleted_at IS NULL AND origin = 'playcaddy' GROUP BY game_id) n ON n.game_id = g.id
+LEFT JOIN (SELECT game_id, SUM(delta_s) AS delta FROM playtime_adjustments
+           GROUP BY game_id) a ON a.game_id = g.id
+"""
+priv const PLAYTIME_JOINS_V1: str = """
+LEFT JOIN (SELECT game_id, SUM(duration_s) AS seconds FROM sessions
+           WHERE origin = 'playcaddy' GROUP BY game_id) n ON n.game_id = g.id
+LEFT JOIN (SELECT game_id, SUM(delta_s) AS delta FROM playtime_adjustments
+           GROUP BY game_id) a ON a.game_id = g.id
+"""
+
+priv fn playtime_joins(mut db: Database) -> str needs { std.sys.Fs } fails { DbError } {
+    let ver = db.schema_version()?
+    if ver >= 3 { PLAYTIME_JOINS_V3.clone() } else if ver >= 2 { PLAYTIME_JOINS_V2.clone() } else { PLAYTIME_JOINS_V1.clone() }
+}
 priv const ART_ORDER: str = "AND storage IN ('file','external') AND location != '' ORDER BY CASE WHEN storage = 'file' THEN 0 ELSE 1 END, id"
 
 // Bulk views read one ordered stream per relationship, rather than evaluating
@@ -225,20 +242,21 @@ pub fn update_game_editor_fields(mut db: Database, patch: GameEditorPatch) needs
         if patch.is_hidden { repair_groups_of(mut tx, patch.game_id)? }
         if patch.completion_status is .Some(status) { replace_completion(mut tx, patch.game_id, status)? }
         // Positive allowlist ONLY: never export install_directory, raw links_json, or scripts.
-        let sync_key = resolve_game_sync_key(mut tx, patch.game_id)?
-        let dto = playcaddy.model.SyncGameOverrideDto {
-            game_sync_key: sync_key.clone(),
-            name: .Some(patch.name.clone()),
-            sorting_name: .Some(patch.sorting_name.clone()),
-            description: .Some(patch.description.clone()),
-            notes: .Some(patch.notes.clone()),
-            release_date: .Some(patch.release_date.clone()),
-            user_score: patch.user_score,
-            is_favorite: .Some(patch.is_favorite),
-            is_hidden: .Some(patch.is_hidden),
-            completion_status: patch.completion_status.clone(),
+        if resolve_game_sync_key(mut tx, patch.game_id)? is .Some(sync_key) {
+            let dto = playcaddy.model.SyncGameOverrideDto {
+                game_sync_key: sync_key.clone(),
+                name: .Some(patch.name.clone()),
+                sorting_name: .Some(patch.sorting_name.clone()),
+                description: .Some(patch.description.clone()),
+                notes: .Some(patch.notes.clone()),
+                release_date: .Some(patch.release_date.clone()),
+                user_score: patch.user_score,
+                is_favorite: .Some(patch.is_favorite),
+                is_hidden: .Some(patch.is_hidden),
+                completion_status: patch.completion_status.clone(),
+            }
+            record_sync_outbox_if_enabled(mut tx, "game_override", sync_key, .None, std.json.encode(dto))?
         }
-        record_sync_outbox_if_enabled(mut tx, "game_override", sync_key, 0, std.json.encode(dto))?
     })?
 }
 
@@ -330,10 +348,11 @@ priv struct DashboardGame {
 priv fn dashboard_games(mut db: Database) -> Vec<DashboardGame> needs { std.sys.Fs } fails { DbError } {
     let covers = art_paths(mut db, "cover")?
     let stores = primary_stores(mut db)?
+    let joins = playtime_joins(mut db)?
     let rows = db_query_params(mut db, """
         SELECT g.id, g.name, $PLAYTIME, g.last_activity, COALESCE(g.user_score,g.critic_score,g.community_score,0),
                g.is_favorite, g.is_installed, g.imported_playtime_s, COALESCE(g.critic_score,g.community_score,0)
-        FROM games g $PLAYTIME_JOINS WHERE g.is_hidden = ? ORDER BY g.id
+        FROM games g $joins WHERE g.is_hidden = ? ORDER BY g.id
         """, [val_bool(false)], "dashboard games")?
     let games: Vec<DashboardGame> = []
     for r in rows.rows {
@@ -574,10 +593,11 @@ priv fn completion_links(mut db: Database) -> Map<i64, str> needs { std.sys.Fs }
 priv fn library_totals(mut db: Database, include_hidden: bool) -> LibraryStatsSnapshot needs { std.sys.Fs } fails { DbError } {
     let sources = primary_stores(mut db)?
     let completion = completion_links(mut db)?
+    let joins = playtime_joins(mut db)?
     let rows = db_query_params(mut db, """
         SELECT g.id, g.name, $PLAYTIME AS played,
                g.is_installed, g.is_hidden, g.is_favorite, g.install_size
-        FROM games g $PLAYTIME_JOINS WHERE (? OR g.is_hidden = 0) ORDER BY played DESC, g.id
+        FROM games g $joins WHERE (? OR g.is_hidden = 0) ORDER BY played DESC, g.id
         """, [val_bool(include_hidden)], "library totals")?
     let stats = LibraryStatsSnapshot {}
     let stores: Map<str, StatBucket> = Map.new()
@@ -747,15 +767,16 @@ pub struct PlaylistRow {
 /// Without a list of his own he sees the games he plans to play, with collection_id 0 and zero-based ordinals.
 /// A list he has emptied, or whose games this library does not have, stays empty.
 pub fn load_playlist_rows(mut db: Database) -> Vec<PlaylistRow> needs { std.sys.Fs } fails { DbError } {
+    let joins = playtime_joins(mut db)?
     let rows = db_query_params(mut db, """
         SELECT g.id, g.name, $PLAYTIME, ci.ordinal, c.id
         FROM collections c JOIN collection_items ci ON ci.collection_id = c.id JOIN games g ON g.id = ci.game_id
-        $PLAYTIME_JOINS WHERE c.kind = ? ORDER BY ci.ordinal, c.id
+        $joins WHERE c.kind = ? ORDER BY ci.ordinal, c.id
         """, [val_text("playlist")], "playlist items")?
     let fallback = rows.is_empty() && list_collections(mut db, "playlist")?.is_empty()
     if fallback {
         rows = db_query_params(mut db, """
-            SELECT g.id, g.name, $PLAYTIME, 0, 0 FROM games g $PLAYTIME_JOINS
+            SELECT g.id, g.name, $PLAYTIME, 0, 0 FROM games g $joins
             WHERE g.id IN ($PLANNED_IDS) ORDER BY g.name COLLATE NOCASE, g.id
             """, [], "virtual backlog")?
     }
@@ -800,8 +821,9 @@ pub fn set_in_playlist(mut db: Database, game_id: i64, listed: bool) needs { std
             // He sees them all as one list, so it leaves each one that has it, and the others are not written.
             for list in own { if rows.find_index({ r => r.game_id == game_id && r.collection_id == list.id }).is_some() { remove_collection_game(mut tx, list.id, game_id)? } }
         }
-        let sync_key = resolve_game_sync_key(mut tx, game_id)?
-        record_sync_outbox_if_enabled(mut tx, "collection", "playlist:$sync_key", 0, "{\"listed\":$listed}")?
+        if resolve_game_sync_key(mut tx, game_id)? is .Some(sync_key) {
+            record_sync_outbox_if_enabled(mut tx, "collection", "playlist:$sync_key", .None, "{\"listed\":$listed}")?
+        }
     })?
 }
 
@@ -888,10 +910,11 @@ pub fn load_game_table_rows(
     mut db: Database, include_hidden: bool, limit: i64, offset: i64,
 ) -> Vec<GameTableRow> needs { std.sys.Fs } fails { DbError } {
     if limit <= 0 { return [] }
+    let joins = playtime_joins(mut db)?
     let params: Vec<bsqlite.OwnedVal> = [val_bool(include_hidden), val_bool(true), val_i64(limit), val_i64(std.num.max(0i64, offset))]
     let rows = db_query_params(mut db, """
         SELECT g.id, g.name, g.user_score, g.critic_score, g.community_score, g.last_activity,
-               $PLAYTIME, g.is_installed, g.is_favorite FROM games g $PLAYTIME_JOINS $PAGE_FILTER
+               $PLAYTIME, g.is_installed, g.is_favorite FROM games g $joins $PAGE_FILTER
         """, params, "table page")?
     if rows.is_empty() { return [] }
     let terms = page_terms(mut db, params)?
@@ -934,9 +957,10 @@ pub fn load_mindgame_candidates<T: InstallationFilter>(
     mut db: Database, include_hidden: bool, installed_only: T, limit: i64,
 ) -> Vec<MindGameCandidate> needs { std.sys.Fs } fails { DbError } {
     if limit <= 0 { return [] }
+    let joins = playtime_joins(mut db)?
     let allow_uninstalled = !InstallationFilter.installed_only(installed_only)
     let params: Vec<bsqlite.OwnedVal> = [val_bool(include_hidden), val_bool(allow_uninstalled), val_i64(limit), val_i64(0)]
-    let rows = db_query_params(mut db, "SELECT g.id, g.name, $PLAYTIME FROM games g $PLAYTIME_JOINS $PAGE_FILTER",
+    let rows = db_query_params(mut db, "SELECT g.id, g.name, $PLAYTIME FROM games g $joins $PAGE_FILTER",
         params, "mindgame candidates")?
     if rows.is_empty() { return [] }
     let terms = page_terms(mut db, params)?

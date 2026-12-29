@@ -927,3 +927,122 @@ test "journal repo CRUD, optimistic revision lock, tombstone survival on game de
         assert count_of(mut db, "SELECT count(*) FROM sync_tombstones WHERE entity_kind = 'game' AND entity_key = 'guid:guid-journal-1'")? == 1
     }
 }
+
+@tag("db_native")
+test "v2 read-only library supports candidates, views, stats, playlist, and adjustments without deleted_at" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let path = "/readonly_v2.sqlite"
+        seed_v2(path)?
+        let db = Database.open_readonly(path)?
+        defer Database.close(move db)
+        assert db.schema_version()? == 2
+        assert list_playtime_adjustments(mut db, 1)?.len() == 1
+        assert sum_playtime_adjustments_s(mut db, 1)? == 300
+        let cands = list_game_candidates(mut db, CandidateQuery.all())?
+        assert cands.len() == 1 && cands[0].summary.effective_playtime_s == 3600 + 180 + 300
+        let stats = load_library_stats(mut db, true, "2026-02")?
+        assert stats.total_games == 1 && stats.total_playtime_s == 3600 + 180 + 300
+        let rows = load_game_table_rows(mut db, true, 10, 0)?
+        assert rows.len() == 1 && rows[0].playtime_s == 3600 + 180 + 300
+        let exp = library_export_rows(mut db, false)?
+        assert exp.len() == 1 && exp[0].playtime_s == 3600 + 180 + 300
+        let rec = load_recommend_snapshot(mut db)?
+        assert rec.games.len() == 1
+        let _ = load_playlist_rows(mut db)?
+    }
+}
+
+@tag("db_native")
+test "transactional settings outbox rolls back on failure, emits delete tombstone, validates DTOs, and tracks causal base_rev" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        set_setting(mut db, "sync.enabled", "true")?
+
+        // Inject an outbox write failure trigger and verify set_setting rolls back atomically.
+        db_exec(mut db, "CREATE TRIGGER fail_outbox_ins BEFORE INSERT ON sync_outbox BEGIN SELECT RAISE(ABORT, 'injected outbox failure'); END;", "add trigger")?
+        assert (try set_setting(mut db, "general.start_view", "2")).is_err()
+        assert get_setting(mut db, "general.start_view")?.is_none()
+        assert count_of(mut db, "SELECT count(*) FROM sync_outbox")? == 0
+        db_exec(mut db, "DROP TRIGGER fail_outbox_ins;", "drop trigger")?
+
+        // Unvalidated portable DTO values are refused and never enter sync_outbox.
+        assert (try set_setting(mut db, "general.start_view", "99")).is_err()
+        assert (try set_setting(mut db, "appearance.desktop_theme_id", "\"../escape\"")).is_err()
+        assert (try set_setting(mut db, "appearance.list_columns", "[{\"id\":\"name\",\"visible\":true,\"width\":120},{\"id\":\"name\",\"visible\":true,\"width\":140}]")).is_err()
+        assert count_of(mut db, "SELECT count(*) FROM sync_outbox")? == 0
+
+        // Raw discord.suppress/<local_id> is NEVER exported as a portable raw setting.
+        set_setting(mut db, "discord.suppress/1", "true")?
+        assert count_of(mut db, "SELECT count(*) FROM sync_outbox WHERE entity_kind = 'setting_portable'")? == 0
+
+        // Valid portable setting mutations advance causal base_rev (0 -> 1) and delete_setting emits tombstone (base_rev = 2).
+        set_setting(mut db, "general.start_view", "2")?
+        set_setting(mut db, "general.start_view", "3")?
+        // Rollback failure injection on delete_setting preserves the setting row and leaves sync_tombstones unchanged.
+        db_exec(mut db, "CREATE TRIGGER fail_outbox_del BEFORE INSERT ON sync_outbox BEGIN SELECT RAISE(ABORT, 'injected tombstone failure'); END;", "add del trigger")?
+        assert (try delete_setting(mut db, "general.start_view")).is_err()
+        assert get_setting(mut db, "general.start_view")? == .Some("3")
+        assert count_of(mut db, "SELECT count(*) FROM sync_tombstones WHERE entity_kind = 'setting_portable'")? == 0
+        db_exec(mut db, "DROP TRIGGER fail_outbox_del;", "drop del trigger")?
+
+        delete_setting(mut db, "general.start_view")?
+        assert get_setting(mut db, "general.start_view")?.is_none()
+        assert count_of(mut db, "SELECT count(*) FROM sync_tombstones WHERE entity_kind = 'setting_portable' AND entity_key = 'general.start_view'")? == 1
+        let revs = db_query(mut db, "SELECT base_rev FROM sync_outbox WHERE entity_kind = 'setting_portable' AND entity_key = 'general.start_view' ORDER BY rowid", "setting base_revs")?
+        assert revs.rows.len() == 3 && col_i64(revs.rows[0], 0) == 0 && col_i64(revs.rows[1], 0) == 1 && col_i64(revs.rows[2], 0) == 2
+    }
+}
+
+@tag("db_native")
+test "saved-filter presets, canonical game sync keys, local-only quarantine, random device_id, and journal delete concurrency" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db1 = Database.open_memory()?
+        defer Database.close(move db1)
+        let db2 = Database.open_memory()?
+        defer Database.close(move db2)
+        set_setting(mut db1, "sync.enabled", "true")?
+        set_setting(mut db2, "sync.enabled", "true")?
+        set_setting(mut db1, "general.start_view", "1")?
+        set_setting(mut db2, "general.start_view", "1")?
+
+        // Two fresh DBs generate distinct opaque random device_ids.
+        let d1 = db_query(mut db1, "SELECT value_json FROM sync_state WHERE key = 'device_id'", "dev1")?
+        let d2 = db_query(mut db2, "SELECT value_json FROM sync_state WHERE key = 'device_id'", "dev2")?
+        assert d1.rows.len() == 1 && d2.rows.len() == 1 && col_str(d1.rows[0], 0) != col_str(d2.rows[0], 0)
+
+        // Saved-filter preset CRUD records outbox + tombstone with monotonic base_rev.
+        let pid = upsert_collection(mut db1, CollectionRecord { id: 0, kind: "saved_filter", external_key: .None, name: "RPGs", rules_json: "{}", origin: "playcaddy" })?
+        update_collection(mut db1, pid, "Top RPGs", "{\"min\":80}")?
+        delete_collection(mut db1, pid)?
+        let p_revs = db_query(mut db1, "SELECT base_rev FROM sync_outbox WHERE entity_kind = 'filter_preset' ORDER BY rowid", "preset revs")?
+        assert p_revs.rows.len() == 3 && col_i64(p_revs.rows[0], 0) == 0 && col_i64(p_revs.rows[1], 0) == 1 && col_i64(p_revs.rows[2], 0) == 2
+        assert count_of(mut db1, "SELECT count(*) FROM sync_tombstones WHERE entity_kind = 'filter_preset'")? == 1
+
+        // Unresolved local-only game (no legacy_guid, no game_sources) is quarantined from sync_outbox and sync_tombstones.
+        let local_gid = insert_game(mut db1, sample_game("Local Only", ""))?
+        set_game_favorite(mut db1, local_gid, true)?
+        set_game_discord_suppress(mut db1, local_gid, true)?
+        assert get_game_discord_suppress(mut db1, local_gid)?
+        let lj = save_journal_entry(mut db1, "local-j1", .Some(local_gid), "", "Local note", 0)?
+        assert lj.game_sync_key.is_empty() && list_journal_entries(mut db1, local_gid)?.len() == 1
+        // delete_journal_entry MUST reject expected_revision == 0.
+        assert (try delete_journal_entry(mut db1, "local-j1", 0)) is .Err(.Constraint { .. })
+        let _ = delete_journal_entry(mut db1, "local-j1", 1)?
+        delete_game(mut db1, local_gid)?
+        assert count_of(mut db1, "SELECT count(*) FROM sync_outbox WHERE entity_key LIKE 'local:%'")? == 0
+        assert count_of(mut db1, "SELECT count(*) FROM sync_tombstones WHERE entity_key LIKE 'local:%'")? == 0
+
+        // Canonical game with store ID emits SyncGameOverrideDto for discord_suppress and advances base_rev.
+        let store_gid = insert_game(mut db1, sample_game("Store Game", ""))?
+        // Malformed store ID containing path/traversal chars is rejected from canonical identity.
+        upsert_game_source(mut db1, GameSource { game_id: store_gid, plugin_id: "steam-library", store_game_id: "../bad:id", origin: "test" })?
+        assert resolve_game_sync_key(mut db1, store_gid)?.is_none()
+        upsert_game_source(mut db1, GameSource { game_id: store_gid, plugin_id: "steam-library", store_game_id: "620", origin: "test" })?
+        assert resolve_game_sync_key(mut db1, store_gid)? == .Some("store:steam-library:620")
+        set_game_discord_suppress(mut db1, store_gid, true)?
+        set_game_favorite(mut db1, store_gid, true)?
+        let g_revs = db_query(mut db1, "SELECT base_rev FROM sync_outbox WHERE entity_kind = 'game_override' AND entity_key = 'store:steam-library:620' ORDER BY rowid", "game revs")?
+        assert g_revs.rows.len() == 2 && col_i64(g_revs.rows[0], 0) == 0 && col_i64(g_revs.rows[1], 0) == 1
+    }
+}

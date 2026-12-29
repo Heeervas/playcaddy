@@ -87,7 +87,7 @@ priv layer DrawerPrograms: playcaddy.app.Programs {
 
 @tag("gui_native")
 test "drawer clientless command uses the service Programs provider" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoGames, NoLinks, DrawerHome, NoKeys, DrawerPrograms } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoGames, NoLinks, DrawerHome, NoKeys, DrawerPrograms, playcaddy.app.NoDiscordIpc } {
         std.sys.Fs.make_dir_all("/profile")?
         std.sys.Fs.make_dir_all("/tools/workers")?
         std.sys.Fs.make_dir_all("/games/Nova")?
@@ -821,15 +821,67 @@ test "wave 3 drawer dispatch seam: journal CRUD + draft recovery, discord suppre
         assert drawer_work(mut app, .DiscordSetGameSuppress { generation: 6, game_id: 2, suppress: true })? is .DiscordGameSuppressUpdated { suppressed: true, error: .None, .. }
         assert drawer_work(mut app, .DiscordUpdate { generation: 7, config: playcaddy.model.DiscordConfig { enabled: true }, presence: .None })? is .DiscordUpdated { error: .Some(_), .. }
 
-        // Theme generation guard rejects stale commits and advances on valid accept.
-        assert drawer_work(mut app, .CatalogPreviewTheme { generation: 8, theme_id: "neon", tokens: playcaddy.theme_engine.TokenSet.new() })? is .CatalogThemePreviewed { commit, error: .None, .. } && commit.is_preview
+        // Theme generation guard: preview is purely in-memory, accept advances persisted generation + outbox, stale fails closed.
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            playcaddy.db.set_setting(mut db, "sync.enabled", "true")?
+        }
+        assert drawer_work(mut app, .CatalogPreviewTheme { generation: 8, theme_id: "neon", tokens: playcaddy.theme_engine.TokenSet.new() })? is .CatalogThemePreviewed { commit, error: .None, .. } && commit.is_preview && commit.generation == 0
+        assert playcaddy.app.read_theme_commit_generation(app) == 0
         assert drawer_work(mut app, .CatalogAcceptTheme { generation: 9, expected_generation: 0, theme_id: "neon" })? is .CatalogThemeAccepted { commit, error: .None, .. } && commit.generation == 1
         assert drawer_work(mut app, .CatalogAcceptTheme { generation: 10, expected_generation: 0, theme_id: "stale" })? is .CatalogThemeAccepted { error: .Some(_), .. }
         assert drawer_work(mut app, .CatalogRevertTheme { generation: 11, expected_generation: 1 })? is .CatalogThemeReverted { error: .None, .. }
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let rows = playcaddy.db.list_settings(mut db)?
+            assert rows.any({ r => r.key == "appearance.theme_commit_generation" && r.value_json == "1" })
+        }
 
         // Fail-closed stubs honor cancel and reject unverified catalog install.
         assert drawer_work(mut app, .CapturesScan { generation: 12, game_id: 2, cancel: true })? is .CapturesScanned { cancelled: true, error: .None, .. }
         assert drawer_work(mut app, .SyncNow { generation: 13, cancel: false })? is .SyncProgressed { error: .Some(_), .. }
         assert drawer_work(mut app, .CatalogAuthorizeInstall { generation: 14, entry_id: "x", version: "1.0.0", entry_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", cancel: false })? is .CatalogInstallProgressed { error: .Some(_), .. }
     }
+}
+
+test "journal shutdown drain tracks keeping count, checks ok flag, and discards stale game responses" {
+    let live = shell_fixture()?
+    live.state.nav.selected_id = .Some(3)
+    let draft = playcaddy.model.JournalDraft { game_id: 3, entry_id: "e1", body_md: "Unsaved", base_revision: 1, updated_at: "2026-12-29T00:00:00Z" }
+
+    // Starting a draft write increments journal_drafts_keeping and records pending draft.
+    drawer_ask(mut live, .JournalDraftSave { generation: 2, draft: draft.clone() })
+    assert live.drawer.journal_drafts_keeping == 1 && live.drawer.journal_pending_draft == .Some(draft.clone())
+
+    // Failed ack decrements count but retains pending draft and surfaces note.
+    drawer_update(mut live, .JournalDraftSaved { generation: 2, game_id: 3, ok: false, error: .Some("Disk busy") })
+    assert live.drawer.journal_drafts_keeping == 0 && live.drawer.journal_pending_draft == .Some(draft.clone())
+
+    // Shutdown drain emits Work.DrainJournalDraft and increments journal_drafts_keeping.
+    live.pending.clear()
+    drain_journal_draft_on_shutdown(mut live)
+    assert live.drawer.journal_drafts_keeping == 1 && live.pending.len() == 1
+    assert live.pending[0] is .DrainJournalDraft { generation: 3, .. }
+    journal_draft_acked(mut live, 3, 3, true)
+    assert live.drawer.journal_drafts_keeping == 0 && live.drawer.journal_pending_draft.is_none()
+
+    // Stale JournalLoaded / CapturesScanned responses (older generation or wrong game_id) are discarded.
+    drawer_ask(mut live, .JournalLoad { generation: 5, game_id: 3 })
+    drawer_ask(mut live, .CapturesScan { generation: 5, game_id: 3 })
+    let stale_entry = playcaddy.model.JournalEntry { entry_id: "old", game_id: .Some(2), body_md: "Wrong game", revision: 1 }
+    drawer_update(mut live, .JournalLoaded { generation: 4, game_id: 3, entries: [stale_entry.clone()], error: .None })
+    assert live.drawer.journal_entries.is_empty()
+    drawer_update(mut live, .JournalLoaded { generation: 6, game_id: 2, entries: [stale_entry], error: .None })
+    assert live.drawer.journal_entries.is_empty()
+    let fresh_entry = playcaddy.model.JournalEntry { entry_id: "cur", game_id: .Some(3), body_md: "Right game", revision: 1 }
+    drawer_update(mut live, .JournalLoaded { generation: 5, game_id: 3, entries: [fresh_entry], error: .None })
+    assert live.drawer.journal_entries.len() == 1 && live.drawer.journal_entries[0].entry_id == "cur"
+
+    let stale_cap = playcaddy.model.CaptureItem { id: "c1", game_id: 2, path: "/shot.png", kind: .Screenshot }
+    drawer_update(mut live, .CapturesScanned { generation: 4, game_id: 3, progress: 1, total: 1, cancelled: false, items: [stale_cap.clone()], error: .None })
+    assert live.drawer.captures.is_empty()
+    drawer_update(mut live, .CapturesScanned { generation: 5, game_id: 2, progress: 1, total: 1, cancelled: false, items: [stale_cap], error: .None })
+    assert live.drawer.captures.is_empty()
 }

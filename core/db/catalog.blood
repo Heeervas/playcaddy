@@ -218,68 +218,124 @@ pub fn delete_game_term(mut db: Database, game_id: i64, term_id: i64, role: str)
 // collections & collection_items
 // ---------------------------------------------------------------------------
 
+priv fn is_syncable_preset_kind(kind: str) -> bool {
+    kind is "saved_filter" | "filter_preset"
+}
+
+priv struct PresetOutboxFields {
+    preset_key: str,
+    kind: str,
+    name: str,
+    rules_json: str,
+}
+
+priv fn filter_preset_payload(p: PresetOutboxFields) -> str {
+    "{\"schema_version\":${playcaddy.model.SYNC_SCHEMA_VERSION},\"preset_key\":${std.json.encode(p.preset_key)},\"kind\":${std.json.encode(p.kind)},\"name\":${std.json.encode(p.name)},\"rules_json\":${std.json.encode(p.rules_json)}}"
+}
+
 pub fn upsert_collection(mut db: Database, col: CollectionRecord) -> i64 needs { std.sys.Fs } fails { DbError } {
     if col.kind.trim().is_empty() || col.name.trim().is_empty() {
         fail .InvalidArgument { detail: "collection kind and name must not be empty" }
     }
     let origin = if col.origin.is_empty() { "playcaddy" } else { col.origin.clone() }
-    match col.external_key {
-        .Some(ek) if !ek.is_empty() => {
-            let params: Vec<bsqlite.OwnedVal> = [
-                val_text(col.kind),
-                val_text(ek),
-                val_text(col.name),
-                val_opt_text_nonempty(col.rules_json),
-                val_text(origin),
-            ]
-            let _ = db_exec_params(
-                mut db,
-                "INSERT INTO collections(kind, external_key, name, rules_json, origin) VALUES (?, ?, ?, ?, ?) ON CONFLICT(kind, external_key) DO UPDATE SET name = excluded.name, rules_json = excluded.rules_json, origin = excluded.origin",
-                params.view_of(),
-                "upsert_collection by key",
-            )?
-            let lp: Vec<bsqlite.OwnedVal> = [val_text(col.kind), val_text(ek)]
-            let r = db_query_params(mut db, "SELECT id FROM collections WHERE kind = ? AND external_key = ?", lp.view_of(), "lookup collection")?
-            match r.get(0u64) {
-                .Some(row) => col_i64(row, 0u64),
-                .None => db_last_insert_rowid(db),
-            }
+    db.in_or_new_transaction({ mut tx: Database =>
+        let effective_key: Option<str> = match col.external_key {
+            .Some(ek) if !ek.trim().is_empty() => .Some(ek.trim().clone()),
+            _ if is_syncable_preset_kind(col.kind) => {
+                if col.id > 0i64 {
+                    let existing = db_query_params(mut tx, "SELECT external_key FROM collections WHERE id = ?", [val_i64(col.id)], "read collection external_key")?
+                    let cur = if existing.get(0u64) is .Some(r) { col_str(r, 0u64).trim() } else { "" }
+                    if !cur.is_empty() { .Some(cur) } else { .Some("preset-${random_hex_16(mut tx)}") }
+                } else {
+                    .Some("preset-${random_hex_16(mut tx)}")
+                }
+            },
+            _ => .None,
         }
-        _ => {
-            if col.id > 0i64 {
+        let cid = match effective_key {
+            .Some(ek) if !ek.is_empty() => {
                 let params: Vec<bsqlite.OwnedVal> = [
                     val_text(col.kind),
+                    val_text(ek),
                     val_text(col.name),
                     val_opt_text_nonempty(col.rules_json),
                     val_text(origin),
-                    val_i64(col.id),
                 ]
-                let affected = db_exec_params(
-                    mut db,
-                    "UPDATE collections SET kind = ?, name = ?, rules_json = ?, origin = ? WHERE id = ?",
+                let _ = db_exec_params(
+                    mut tx,
+                    "INSERT INTO collections(kind, external_key, name, rules_json, origin) VALUES (?, ?, ?, ?, ?) ON CONFLICT(kind, external_key) DO UPDATE SET name = excluded.name, rules_json = excluded.rules_json, origin = excluded.origin",
                     params.view_of(),
-                    "update collection",
+                    "upsert_collection by key",
                 )?
-                if affected > 0i64 {
-                    return col.id
+                let lp: Vec<bsqlite.OwnedVal> = [val_text(col.kind), val_text(ek)]
+                let r = db_query_params(mut tx, "SELECT id FROM collections WHERE kind = ? AND external_key = ?", lp.view_of(), "lookup collection")?
+                match r.get(0u64) {
+                    .Some(row) => col_i64(row, 0u64),
+                    .None => db_last_insert_rowid(tx),
                 }
             }
-            let params: Vec<bsqlite.OwnedVal> = [
-                val_text(col.kind),
-                bsqlite.OwnedVal.Null,
-                val_text(col.name),
-                val_opt_text_nonempty(col.rules_json),
-                val_text(origin),
-            ]
-            let _ = db_exec_params(
-                mut db,
-                "INSERT INTO collections(kind, external_key, name, rules_json, origin) VALUES (?, ?, ?, ?, ?)",
-                params.view_of(),
-                "insert collection",
-            )?
-            db_last_insert_rowid(db)
+            _ => {
+                if col.id > 0i64 {
+                    let params: Vec<bsqlite.OwnedVal> = [
+                        val_text(col.kind),
+                        val_text(col.name),
+                        val_opt_text_nonempty(col.rules_json),
+                        val_text(origin),
+                        val_i64(col.id),
+                    ]
+                    let affected = db_exec_params(
+                        mut tx,
+                        "UPDATE collections SET kind = ?, name = ?, rules_json = ?, origin = ? WHERE id = ?",
+                        params.view_of(),
+                        "update collection",
+                    )?
+                    if affected > 0i64 {
+                        col.id
+                    } else {
+                        let ip: Vec<bsqlite.OwnedVal> = [
+                            val_text(col.kind),
+                            bsqlite.OwnedVal.Null,
+                            val_text(col.name),
+                            val_opt_text_nonempty(col.rules_json),
+                            val_text(origin),
+                        ]
+                        let _ = db_exec_params(
+                            mut tx,
+                            "INSERT INTO collections(kind, external_key, name, rules_json, origin) VALUES (?, ?, ?, ?, ?)",
+                            ip.view_of(),
+                            "insert collection",
+                        )?
+                        db_last_insert_rowid(tx)
+                    }
+                } else {
+                    let params: Vec<bsqlite.OwnedVal> = [
+                        val_text(col.kind),
+                        bsqlite.OwnedVal.Null,
+                        val_text(col.name),
+                        val_opt_text_nonempty(col.rules_json),
+                        val_text(origin),
+                    ]
+                    let _ = db_exec_params(
+                        mut tx,
+                        "INSERT INTO collections(kind, external_key, name, rules_json, origin) VALUES (?, ?, ?, ?, ?)",
+                        params.view_of(),
+                        "insert collection",
+                    )?
+                    db_last_insert_rowid(tx)
+                }
+            }
         }
-    }
+        if is_syncable_preset_kind(col.kind) && effective_key is .Some(pk) && is_valid_sync_id_segment(pk) {
+            record_sync_outbox_if_enabled(
+                mut tx,
+                "filter_preset",
+                pk.clone(),
+                .None,
+                filter_preset_payload(PresetOutboxFields { preset_key: pk.clone(), kind: col.kind.clone(), name: col.name.clone(), rules_json: col.rules_json.clone() }),
+            )?
+        }
+        cid
+    })?
 }
 
 pub fn update_collection(
@@ -291,16 +347,51 @@ pub fn update_collection(
     if name.trim().is_empty() {
         fail .InvalidArgument { detail: "collection name must not be empty" }
     }
-    let params: Vec<bsqlite.OwnedVal> = [val_text(name), val_opt_text_nonempty(rules_json), val_i64(collection_id)]
-    let affected = db_exec_params(
-        mut db,
-        "UPDATE collections SET name = ?, rules_json = ? WHERE id = ?",
-        params.view_of(),
-        "update_collection",
-    )?
-    if affected == 0i64 {
-        fail .NotFound { entity: "collection id=$collection_id" }
-    }
+    db.in_or_new_transaction({ mut tx: Database =>
+        let cur_rows = db_query_params(
+            mut tx,
+            "SELECT kind, external_key FROM collections WHERE id = ?",
+            [val_i64(collection_id)],
+            "lookup collection for update",
+        )?
+        let .Some(cur) = cur_rows.get(0u64) else {
+            fail DbError.NotFound { entity: "collection id=$collection_id" }
+        }
+        let kind = col_str(cur, 0u64)
+        let existing_key = col_str(cur, 1u64).trim()
+        let preset_key = if is_syncable_preset_kind(kind) {
+            if !existing_key.is_empty() { existing_key } else { "preset-${random_hex_16(mut tx)}" }
+        } else {
+            existing_key
+        }
+        let affected = if is_syncable_preset_kind(kind) && existing_key.is_empty() {
+            db_exec_params(
+                mut tx,
+                "UPDATE collections SET name = ?, rules_json = ?, external_key = ? WHERE id = ?",
+                [val_text(name), val_opt_text_nonempty(rules_json), val_text(preset_key), val_i64(collection_id)],
+                "update_collection with preset key",
+            )?
+        } else {
+            db_exec_params(
+                mut tx,
+                "UPDATE collections SET name = ?, rules_json = ? WHERE id = ?",
+                [val_text(name), val_opt_text_nonempty(rules_json), val_i64(collection_id)],
+                "update_collection",
+            )?
+        }
+        if affected == 0i64 {
+            fail DbError.NotFound { entity: "collection id=$collection_id" }
+        }
+        if is_syncable_preset_kind(kind) && is_valid_sync_id_segment(preset_key) {
+            record_sync_outbox_if_enabled(
+                mut tx,
+                "filter_preset",
+                preset_key,
+                .None,
+                filter_preset_payload(PresetOutboxFields { preset_key: preset_key.clone(), kind: kind.clone(), name: name.clone(), rules_json: rules_json.clone() }),
+            )?
+        }
+    })?
 }
 
 pub fn get_collection(mut db: Database, collection_id: i64) -> CollectionRecord needs { std.sys.Fs } fails { DbError } {
@@ -351,11 +442,29 @@ pub fn list_collections(mut db: Database, kind_filter: str) -> Vec<CollectionRec
 }
 
 pub fn delete_collection(mut db: Database, collection_id: i64) needs { std.sys.Fs } fails { DbError } {
-    let params: Vec<bsqlite.OwnedVal> = [val_i64(collection_id)]
-    let affected = db_exec_params(mut db, "DELETE FROM collections WHERE id = ?", params.view_of(), "delete_collection")?
-    if affected == 0i64 {
-        fail .NotFound { entity: "collection id=$collection_id" }
-    }
+    db.in_or_new_transaction({ mut tx: Database =>
+        let cur_rows = db_query_params(
+            mut tx,
+            "SELECT kind, external_key FROM collections WHERE id = ?",
+            [val_i64(collection_id)],
+            "lookup collection for delete",
+        )?
+        let .Some(cur) = cur_rows.get(0u64) else {
+            fail DbError.NotFound { entity: "collection id=$collection_id" }
+        }
+        let kind = col_str(cur, 0u64)
+        let preset_key = col_str(cur, 1u64).trim()
+        let affected = db_exec_params(mut tx, "DELETE FROM collections WHERE id = ?", [val_i64(collection_id)], "delete_collection")?
+        if affected == 0i64 {
+            fail DbError.NotFound { entity: "collection id=$collection_id" }
+        }
+        if is_syncable_preset_kind(kind) && is_valid_sync_id_segment(preset_key) {
+            record_sync_tombstone_if_enabled(
+                mut tx,
+                SyncTombstoneInput { entity_kind: "filter_preset", entity_key: preset_key.clone(), sync_id: preset_key },
+            )?
+        }
+    })?
 }
 
 pub fn upsert_collection_item(mut db: Database, item: CollectionItemRecord) needs { std.sys.Fs } fails { DbError } {

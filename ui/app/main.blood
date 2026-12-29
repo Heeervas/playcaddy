@@ -14,17 +14,27 @@ priv fn take_mem_trace(mut args: Vec<str>) -> bool {
 
 priv layer Native(trace: bool, work: view std.sync.Channel<Work>, updates: view std.sync.Channel<Update>,
     art_work: view std.sync.Channel<ArtJob>, art_done: view std.sync.Channel<ArtResult>,
-    bridge: view Shared<Mutex<Bridge>>, videos: view std.sync.Channel<VideoJob>, screen: view Shared<Mutex<VideoDesk>>): playcaddy.app.Frontend needs {
+    bridge: view Shared<Mutex<Bridge>>, videos: view std.sync.Channel<VideoJob>, screen: view Shared<Mutex<VideoDesk>>,
+    device_entropy: view Vec<u8>): playcaddy.app.Frontend needs {
     ui.WindowHost, Feedback, Tray, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost,
 } {
     fn run(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup) -> u8 {
+        if !app.read_only && !device_entropy.is_empty() {
+            let seeded = try {
+                let db = app.database()?
+                defer playcaddy.db.Database.close(move db)
+                let _ = playcaddy.db.ensure_sync_device_id(mut db, device_entropy.view_of()) catch { _ => fail playcaddy.app.AppError.Database }
+            }
+            if seeded is .Err(e) { playcaddy.app.diag(app.root, "sync", "device_id_seed error=$e", true) }
+        }
         desktop(mut app, request, trace, work, updates, art_work, art_done, bridge, videos, screen)
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.os.Libc } {
     let args = std.os.args()
     let trace = take_mem_trace(mut args)
+    let device_entropy = std.sys.Random.bytes(32u64) ?? []
     let work = std.sync.Channel.new<Work>(64)
     let updates = std.sync.Channel.new<Update>(32)
     let art_work = std.sync.Channel.new<ArtJob>(COVER_FLIGHTS + 2)
@@ -36,6 +46,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
     let desk = Shared.new_mutex(WebDesk {})
     let videos = std.sync.Channel.new<VideoJob>(8)
     let screen = Shared.new_mutex(VideoDesk {})
+    let discord_slot = Shared.new_mutex(playcaddy.app.DiscordSlot {})
     let exe = std.sys.Process.self_path() ?? ""
     let program_data = std.sys.Env.var("ProgramData") ?? ""
     let store_clients = read_store_clients()
@@ -46,6 +57,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
     defer Shared.release_mutex(move desk)
     defer std.sync.Channel.release(move videos)
     defer Shared.release_mutex(move screen)
+    defer Shared.release_mutex(move discord_slot)
     provide { std.tasks.PoolTasks } {
         scope {
             let task = fork {
@@ -54,12 +66,23 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
                     if std.os.target() is .Windows {
                         provide { playcaddy.winhost.Bridge } {
                             provide { playcaddy.winhost.Windows } {
-                                provide { WindowsChildren(exe), WindowsLinks(exe), WindowsKeys(store_clients), WindowsPrograms, WindowsDiscordIpc, WindowsPackages, playcaddy.app.GameHost.WithSteam, WindowsPlaces(program_data) } { serve_with_web(work, updates, web, desk, art_work) }
+                                provide { WindowsChildren(exe), WindowsLinks(exe), WindowsKeys(store_clients), WindowsPrograms, WindowsDiscordIpc, WindowsPackages, playcaddy.app.GameHost.WithSteam, WindowsPlaces(program_data) } { serve_with_web(work, updates, web, desk, art_work, discord_slot) }
                             }
                         }
                     } else {
-                        provide { NoChildren, NoWeb, NoLinks, NoKeys, playcaddy.app.NoPrograms, playcaddy.app.NoDiscordIpc, playcaddy.app.NoPlaces } { serve_windows(work, updates, art_work) }
+                        provide { NoChildren, NoWeb, NoLinks, NoKeys, playcaddy.app.NoPrograms, playcaddy.app.NoDiscordIpc, playcaddy.app.NoPlaces } { serve_windows(work, updates, art_work, discord_slot) }
                     }
+                }
+            }
+            let discord_worker = fork {
+                if std.os.target() is .Windows {
+                    provide { playcaddy.winhost.Bridge } {
+                        provide { playcaddy.winhost.Windows } {
+                            provide { WindowsDiscordIpc } { playcaddy.app.run_discord_worker(discord_slot) }
+                        }
+                    }
+                } else {
+                    provide { playcaddy.app.NoDiscordIpc } { playcaddy.app.run_discord_worker(discord_slot) }
                 }
             }
             let first = fork { provide { playcaddy.winhost.Bridge } { serve_web_here(web, desk) } }
@@ -71,7 +94,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
             let result = provide { playcaddy.winhost.Bridge } {
                 provide { playcaddy.winhost.Windows } {
                     provide { WindowsPackages } {
-                        provide { ui.WindowHost, Feedback, Tray, MemoryProbe, playcaddy.app.GameHost.Live, WindowsPrograms, playcaddy.app.GameHost.WithSteam, Native(trace, work, updates, art_work, art_done, bridge, videos, screen) } {
+                        provide { ui.WindowHost, Feedback, Tray, MemoryProbe, playcaddy.app.GameHost.Live, WindowsPrograms, playcaddy.app.GameHost.WithSteam, Native(trace, work, updates, art_work, art_done, bridge, videos, screen, device_entropy) } {
                             if std.os.target() is .Windows {
                                 provide { WindowsKeys(store_clients), WindowsDiscordIpc } {
                                     if trace { provide { GuiArgs(args) } { playcaddy.app.run_with_keys() } }
@@ -92,6 +115,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
             work.close()
             close_video_desk(videos, screen)
             std.tasks.Task.join_ok(move task)
+            playcaddy.app.close_discord_slot(discord_slot, "")
+            std.tasks.Task.join_ok(move discord_worker)
             std.tasks.Task.join_ok(move art_one)
             std.tasks.Task.join_ok(move art_two)
             // The library is closed and every plugin has ended: a server or a video file that does not answer holds nothing up.
@@ -277,11 +302,15 @@ priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut li
     }
     for update in std.mem.take(mut live.deferred) {
         if update is .Drawer(.Kept(ok)) { draft_kept(mut live, ok) }
-        if update is .Drawer(.JournalDraftSaved { .. }) | .JournalDraftDrained { .. } {
-            if live.drawer.journal_drafts_keeping > 0 { live.drawer.journal_drafts_keeping -= 1 }
+        if update is .Drawer(.JournalDraftSaved { generation, game_id, ok, error }) {
+            journal_draft_acked(mut live, generation, game_id, ok, error)
+        }
+        if update is .JournalDraftDrained { generation, game_id, ok } {
+            journal_draft_acked(mut live, generation, game_id, ok)
         }
         if update is .Drawer(.SettingsDone(ok)) { settings_written(mut live, mut life.boot, ok) }
     }
+    drain_journal_draft_on_shutdown(mut live)
     if !live.offscreen { live.pending.push(.DiscordClear) }
     // Finish accepted actions (including pending journal recovery drafts and Discord teardown) without stranding a blocked producer.
     let sent = false
@@ -294,8 +323,11 @@ priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut li
         answer_process(bridge)
         match updates.recv_timeout(1_000_000) {
             .Ok(.Drawer(.Kept(ok))) => draft_kept(mut live, ok),
-            .Ok(.Drawer(.JournalDraftSaved { .. })) | .Ok(.JournalDraftDrained { .. }) => {
-                if live.drawer.journal_drafts_keeping > 0 { live.drawer.journal_drafts_keeping -= 1 }
+            .Ok(.Drawer(.JournalDraftSaved { generation, game_id, ok, error })) => {
+                journal_draft_acked(mut live, generation, game_id, ok, error)
+            },
+            .Ok(.JournalDraftDrained { generation, game_id, ok }) => {
+                journal_draft_acked(mut live, generation, game_id, ok)
             },
             .Ok(.Drawer(.SettingsDone(ok))) => settings_written(mut live, mut life.boot, ok),
             .Ok(.Finished(session)) => {
@@ -314,6 +346,7 @@ priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut li
 /// The settings are read before the first frame, so that nothing jumps into place afterwards.
 priv fn first_screen(mut live: Live, settings: Vec<(str, str)>, mode: playcaddy.model.ThemeMode, asked: Option<i64>, details: bool, now: u64) {
     settings_load(mut live, settings)
+    live.drawer.theme_commit.generation = live.settings.saved().theme_commit_generation
     live.state.chrome.view = first_view(live)
     live.pending.push(.Drawer(.Start))
     if mode == .Fullscreen { load_strip(mut live) }

@@ -120,8 +120,13 @@ priv struct DrawerState {
     y: f32 = 0.0,
     /// Wave 3 seam state (Captures, Journal + recovery drafts, Sync, Discord, Catalog, Theme generation).
     journal_drafts_keeping: u64 = 0,
+    journal_generation: u64 = 0,
+    journal_game_id: Option<i64> = .None,
+    journal_pending_draft: Option<playcaddy.model.JournalDraft> = .None,
     journal_entries: Vec<playcaddy.model.JournalEntry> = [],
     journal_recovered_draft: Option<playcaddy.model.JournalDraft> = .None,
+    captures_generation: u64 = 0,
+    captures_game_id: Option<i64> = .None,
     captures: Vec<playcaddy.model.CaptureItem> = [],
     sync_status: playcaddy.model.SyncStatus = playcaddy.model.SyncStatus {},
     sync_conflicts: Vec<playcaddy.model.SyncConflict> = [],
@@ -211,7 +216,7 @@ priv enum DrawerData {
     Stores(Map<str, playcaddy.app.StoreAuthStatus>),
     Store { provider: str, status: playcaddy.app.StoreAuthStatus, manual: bool, note: str, bad: bool },
     Library(LibraryAnswer),
-    Started { destination: str, manifests: Option<Vec<playcaddy.model.PluginManifest>>, empty: Vec<str>, themes: Vec<playcaddy.theme_engine.ThemeDocument>, taken: Vec<str>, own: playcaddy.theme_engine.TokenSet, fields: Vec<playcaddy.app.PluginField> },
+    Started { destination: str, manifests: Option<Vec<playcaddy.model.PluginManifest>>, empty: Vec<str>, themes: Vec<playcaddy.theme_engine.ThemeDocument>, taken: Vec<str>, own: playcaddy.theme_engine.TokenSet, fields: Vec<playcaddy.app.PluginField>, theme_commit: playcaddy.model.ThemeCommitGeneration },
     Loaded { id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList> },
     Facts { id: i64, form: Option<playcaddy.model.GameForm>, terms: Vec<playcaddy.model.TermList>, can: MenuCan },
     Listed(i64, bool),
@@ -252,9 +257,72 @@ priv enum DrawerData {
     CatalogThemePreviewed { generation: u64, commit: playcaddy.model.ThemeCommitGeneration, error: Option<str> },
     CatalogThemeAccepted { generation: u64, commit: playcaddy.model.ThemeCommitGeneration, error: Option<str> },
     CatalogThemeReverted { generation: u64, commit: playcaddy.model.ThemeCommitGeneration, error: Option<str> },
+    ThemeCommitted { commit: playcaddy.model.ThemeCommitGeneration, told: str },
 }
 
-priv fn drawer_ask(mut live: Live, move ask: DrawerAsk) { live.pending.push(.Drawer(move ask)) }
+priv fn drawer_ask(mut live: Live, move ask: DrawerAsk) {
+    match ask {
+        .JournalDraftSave { generation, draft } => {
+            live.drawer.journal_drafts_keeping += 1
+            if generation > live.drawer.journal_generation { live.drawer.journal_generation = generation }
+            live.drawer.journal_game_id = .Some(draft.game_id)
+            live.drawer.journal_pending_draft = if draft.body_md.is_empty() { .None } else { .Some(draft.clone()) }
+        },
+        .JournalLoad { generation, game_id }
+            | .JournalSave { generation, game_id, .. }
+            | .JournalDelete { generation, game_id, .. }
+            | .JournalDraftRecover { generation, game_id } => {
+            if generation > live.drawer.journal_generation { live.drawer.journal_generation = generation }
+            live.drawer.journal_game_id = .Some(game_id)
+        },
+        .CapturesScan { generation, game_id, .. } | .CaptureOpen { generation, game_id, .. } => {
+            if generation > live.drawer.captures_generation { live.drawer.captures_generation = generation }
+            live.drawer.captures_game_id = .Some(game_id)
+        },
+        _ => {},
+    }
+    live.pending.push(.Drawer(move ask))
+}
+
+/// Flushes any pending unsaved journal recovery draft onto the shutdown drain queue (`Work.DrainJournalDraft`).
+priv fn drain_journal_draft_on_shutdown(mut live: Live) {
+    if live.offscreen { return }
+    let .Some(draft) = std.mem.take(mut live.drawer.journal_pending_draft) else { return }
+    live.drawer.journal_generation += 1
+    live.drawer.journal_drafts_keeping += 1
+    live.drawer.journal_pending_draft = .Some(draft.clone())
+    live.pending.push(.DrainJournalDraft { generation: live.drawer.journal_generation, draft })
+}
+
+/// Processes a journal draft persistence acknowledgement (`JournalDraftSaved` or `JournalDraftDrained`),
+/// decrementing the in-flight shutdown counter and verifying `ok` before clearing the local recovery buffer.
+priv fn journal_draft_acked(mut live: Live, generation: u64, game_id: i64, ok: bool, error: Option<str> = .None) {
+    if live.drawer.journal_drafts_keeping > 0 { live.drawer.journal_drafts_keeping -= 1 }
+    if ok {
+        if live.drawer.journal_pending_draft is .Some(pending)
+            && pending.game_id == game_id
+            && generation >= live.drawer.journal_generation {
+            live.drawer.journal_pending_draft = .None
+        }
+    } else {
+        let msg = error ?? "No se pudo guardar el borrador del diario."
+        drawer_note(mut live, msg, true)
+    }
+}
+
+priv fn journal_response_current(live: Live, generation: u64, game_id: i64) -> bool {
+    if generation < live.drawer.journal_generation { return false }
+    if live.drawer.journal_game_id is .Some(active) && active != game_id { return false }
+    if live.state.nav.selected_id is .Some(selected) && selected != game_id { return false }
+    true
+}
+
+priv fn captures_response_current(live: Live, generation: u64, game_id: i64) -> bool {
+    if generation < live.drawer.captures_generation { return false }
+    if live.drawer.captures_game_id is .Some(active) && active != game_id { return false }
+    if live.state.nav.selected_id is .Some(selected) && selected != game_id { return false }
+    true
+}
 
 priv fn drawer_note(mut live: Live, text: str, bad: bool) {
     // With the drawer shut the same line goes to the passive notice.
@@ -463,7 +531,7 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
             if live.drawer.updater is .Some(current) && current.ticket != view.ticket { return }
             live.drawer.updater = .Some(view.clone())
         },
-        .Started { destination, manifests, empty, themes, taken, own, fields } => {
+        .Started { destination, manifests, empty, themes, taken, own, fields, theme_commit } => {
             library_destination(mut live, destination)
             live.drawer.fields = fields.clone()
             // An unreadable folder is said in the settings; it is not the same as having no plugins.
@@ -473,6 +541,7 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
             live.drawer.themes = themes.clone()
             live.drawer.taken = taken.clone()
             live.drawer.own_tokens = own.clone()
+            live.drawer.theme_commit = theme_commit.clone()
             live.drawer.ready = true
             if drawer_tab(live) == .Some(3) { refresh_rows(mut live) }
             settings_plugins(mut live)
@@ -555,31 +624,51 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
         },
         .Told(text, bad) => drawer_note(mut live, text, bad),
         .Done => {},
-        .CapturesScanned { items, error, .. } => {
+        .CapturesScanned { generation, game_id, items, error, .. } => {
+            if !captures_response_current(live, generation, game_id) { return }
+            live.drawer.captures_generation = generation
+            live.drawer.captures_game_id = .Some(game_id)
             live.drawer.captures = items.clone()
             if error is .Some(msg) { drawer_note(mut live, msg, true) }
         },
-        .CaptureOpened { error, .. } => if error is .Some(msg) { drawer_note(mut live, msg, true) },
-        .JournalLoaded { entries, error, .. } => {
+        .CaptureOpened { generation, game_id, error } => {
+            if !captures_response_current(live, generation, game_id) { return }
+            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .JournalLoaded { generation, game_id, entries, error } => {
+            if !journal_response_current(live, generation, game_id) { return }
+            live.drawer.journal_generation = generation
+            live.drawer.journal_game_id = .Some(game_id)
             live.drawer.journal_entries = entries.clone()
             if error is .Some(msg) { drawer_note(mut live, msg, true) }
         },
-        .JournalSaved { entry, error, .. } => {
+        .JournalSaved { generation, game_id, entry, error } => {
+            if !journal_response_current(live, generation, game_id) { return }
+            live.drawer.journal_generation = generation
+            live.drawer.journal_game_id = .Some(game_id)
             if entry is .Some(saved) {
                 live.drawer.journal_entries.retain { e => e.entry_id != saved.entry_id }
                 live.drawer.journal_entries.push(saved.clone())
+                if live.drawer.journal_pending_draft is .Some(p) && p.game_id == game_id {
+                    live.drawer.journal_pending_draft = .None
+                }
             }
             if error is .Some(msg) { drawer_note(mut live, msg, true) }
         },
-        .JournalDeleted { entry_id, error, .. } => {
+        .JournalDeleted { generation, game_id, entry_id, error } => {
+            if !journal_response_current(live, generation, game_id) { return }
+            live.drawer.journal_generation = generation
+            live.drawer.journal_game_id = .Some(game_id)
             if error.is_none() { live.drawer.journal_entries.retain { e => e.entry_id != entry_id } }
             else if error is .Some(msg) { drawer_note(mut live, msg, true) }
         },
-        .JournalDraftSaved { error, .. } => {
-            if live.drawer.journal_drafts_keeping > 0 { live.drawer.journal_drafts_keeping -= 1 }
-            if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        .JournalDraftSaved { generation, game_id, ok, error } => {
+            journal_draft_acked(mut live, generation, game_id, ok, error)
         },
-        .JournalDraftRecovered { draft, error, .. } => {
+        .JournalDraftRecovered { generation, game_id, draft, error } => {
+            if !journal_response_current(live, generation, game_id) { return }
+            live.drawer.journal_generation = generation
+            live.drawer.journal_game_id = .Some(game_id)
             live.drawer.journal_recovered_draft = draft.clone()
             if error is .Some(msg) { drawer_note(mut live, msg, true) }
         },
@@ -614,11 +703,19 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
             if error is .Some(msg) { drawer_note(mut live, msg, true) }
         },
         .CatalogInstallProgressed { error, .. } => if error is .Some(msg) { drawer_note(mut live, msg, true) },
-        .CatalogThemePreviewed { commit, error, .. }
-            | .CatalogThemeAccepted { commit, error, .. }
+        .CatalogThemePreviewed { commit, error, .. } => {
+            if error.is_none() && playcaddy.settings.can_commit_theme_generation(live.drawer.theme_commit.generation, commit.generation) {
+                live.drawer.theme_commit = commit.clone()
+            } else if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .CatalogThemeAccepted { commit, error, .. }
             | .CatalogThemeReverted { commit, error, .. } => {
             if error.is_none() { live.drawer.theme_commit = commit.clone() }
             else if error is .Some(msg) { drawer_note(mut live, msg, true) }
+        },
+        .ThemeCommitted { commit, told } => {
+            live.drawer.theme_commit = commit.clone()
+            if !told.is_empty() { drawer_note(mut live, told, false) }
         },
     }
     project(mut live)

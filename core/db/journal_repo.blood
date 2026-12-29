@@ -24,13 +24,24 @@ pub fn list_journal_entries(
     include_deleted: bool = false,
 ) -> Vec<playcaddy.model.JournalEntry> needs { std.sys.Fs } fails { DbError } {
     if game_id <= 0 { return [] }
-    let sync_key = resolve_game_sync_key(mut db, game_id)?
-    let sql = if include_deleted {
-        "SELECT entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at FROM journal_entries WHERE game_id = ? OR game_sync_key = ? ORDER BY updated_at DESC, entry_id DESC"
-    } else {
-        "SELECT entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at FROM journal_entries WHERE (game_id = ? OR game_sync_key = ?) AND deleted_at IS NULL ORDER BY updated_at DESC, entry_id DESC"
+    let rows = match resolve_game_sync_key(mut db, game_id)? {
+        .Some(sync_key) => {
+            let sql = if include_deleted {
+                "SELECT entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at FROM journal_entries WHERE game_id = ? OR game_sync_key = ? ORDER BY updated_at DESC, entry_id DESC"
+            } else {
+                "SELECT entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at FROM journal_entries WHERE (game_id = ? OR game_sync_key = ?) AND deleted_at IS NULL ORDER BY updated_at DESC, entry_id DESC"
+            }
+            db_query_params(mut db, sql, [val_i64(game_id), val_text(sync_key)], "list_journal_entries")?
+        },
+        .None => {
+            let sql = if include_deleted {
+                "SELECT entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at FROM journal_entries WHERE game_id = ? ORDER BY updated_at DESC, entry_id DESC"
+            } else {
+                "SELECT entry_id, game_id, game_sync_key, body_md, revision, updated_at, deleted_at FROM journal_entries WHERE game_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC, entry_id DESC"
+            }
+            db_query_params(mut db, sql, [val_i64(game_id)], "list_journal_entries local")?
+        },
     }
-    let rows = db_query_params(mut db, sql, [val_i64(game_id), val_text(sync_key)], "list_journal_entries")?
     [decode_journal_entry(r) for r in rows.rows]
 }
 
@@ -65,7 +76,7 @@ pub fn save_journal_entry(
         let resolved_key = if !game_sync_key.trim().is_empty() {
             game_sync_key.trim().clone()
         } else if game_id is .Some(gid) && gid > 0 {
-            resolve_game_sync_key(mut tx, gid)?
+            resolve_game_sync_key(mut tx, gid)? ?? ""
         } else {
             ""
         }
@@ -77,8 +88,8 @@ pub fn save_journal_entry(
                     fail DbError.Constraint { detail: "journal revision conflict for entry_id=$eid" }
                 }
                 if resolved_key.is_empty() { resolved_key = cur.game_sync_key.clone() }
-                if resolved_key.is_empty() {
-                    fail DbError.InvalidArgument { detail: "journal game_sync_key must not be empty" }
+                if resolved_key.is_empty() && game_id.is_none() {
+                    fail DbError.InvalidArgument { detail: "journal entry requires game_id or canonical game_sync_key" }
                 }
                 next_rev = cur.revision + 1
                 let _ = db_exec_params(
@@ -92,8 +103,8 @@ pub fn save_journal_entry(
                 if expected_revision != 0 {
                     fail DbError.NotFound { entity: "journal_entry id=$eid" }
                 }
-                if resolved_key.is_empty() {
-                    fail DbError.InvalidArgument { detail: "journal game_sync_key must not be empty" }
+                if resolved_key.is_empty() && game_id.is_none() {
+                    fail DbError.InvalidArgument { detail: "journal entry requires game_id or canonical game_sync_key" }
                 }
                 let _ = db_exec_params(
                     mut tx,
@@ -103,15 +114,18 @@ pub fn save_journal_entry(
                 )?
             },
         }
-        let dto = playcaddy.model.SyncJournalDto {
-            entry_id: eid.clone(),
-            game_sync_key: resolved_key.clone(),
-            body_md: body_md.clone(),
-            revision: next_rev,
-            updated_at: now.clone(),
-            deleted_at: .None,
+        // Only export journal entries tied to a canonical cross-device game identity; local-only games stay quarantined.
+        if !resolved_key.is_empty() && !resolved_key.starts_with("local:") {
+            let dto = playcaddy.model.SyncJournalDto {
+                entry_id: eid.clone(),
+                game_sync_key: resolved_key.clone(),
+                body_md: body_md.clone(),
+                revision: next_rev,
+                updated_at: now.clone(),
+                deleted_at: .None,
+            }
+            record_sync_outbox_if_enabled(mut tx, "journal_entry", eid, .Some(expected_revision), std.json.encode(dto), now)?
         }
-        record_sync_outbox_if_enabled(mut tx, "journal_entry", eid, expected_revision, std.json.encode(dto), now)?
         playcaddy.model.JournalEntry {
             entry_id: eid.clone(),
             game_id,
@@ -135,8 +149,8 @@ pub fn delete_journal_entry(
     if eid.is_empty() {
         fail .InvalidArgument { detail: "journal entry_id must not be empty" }
     }
-    if expected_revision < 0 {
-        fail .InvalidArgument { detail: "journal expected_revision must be non-negative" }
+    if expected_revision <= 0 {
+        fail .Constraint { detail: "journal delete requires expected_revision > 0 for entry_id=$eid" }
     }
     db.sync_clock()
     let now = now_rfc3339()
@@ -154,7 +168,7 @@ pub fn delete_journal_entry(
         if cur.deleted_at.is_some() {
             fail DbError.NotFound { entity: "journal_entry id=$eid" }
         }
-        if expected_revision > 0 && cur.revision != expected_revision {
+        if cur.revision != expected_revision {
             fail DbError.Constraint { detail: "journal revision conflict for entry_id=$eid" }
         }
         let next_rev = cur.revision + 1
@@ -164,7 +178,9 @@ pub fn delete_journal_entry(
             [val_i64(next_rev), val_text(now), val_text(now), val_text(eid)],
             "soft_delete journal_entry",
         )?
-        record_sync_tombstone_if_enabled(mut tx, SyncTombstoneInput { entity_kind: "journal_entry", entity_key: eid.clone(), sync_id: eid.clone(), now_iso: now.clone() })?
+        if !cur.game_sync_key.is_empty() && !cur.game_sync_key.starts_with("local:") {
+            record_sync_tombstone_if_enabled(mut tx, SyncTombstoneInput { entity_kind: "journal_entry", entity_key: eid.clone(), sync_id: eid.clone(), base_rev: .Some(cur.revision), now_iso: now.clone() })?
+        }
         playcaddy.model.JournalEntry {
             entry_id: cur.entry_id,
             game_id: cur.game_id,

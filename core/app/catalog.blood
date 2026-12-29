@@ -1,0 +1,234 @@
+/// Replaceable Track 3B backend seam for Signed Plugin & Theme Catalog (P2.7)
+/// and the single authoritative generation-checked theme-override commit path shared by
+/// Theme Editor, Catalog theme accept, and Sync.
+namespace playcaddy.app
+
+priv const THEME_COMMIT_GEN_KEY: str = "appearance.theme_commit_generation"
+
+pub struct CatalogFetchReply {
+    pub progress: u64 = 0,
+    pub total: u64 = 0,
+    pub cancelled: bool = false,
+    pub entries: Vec<playcaddy.model.CatalogEntry> = [],
+    pub error: Option<str> = .None,
+}
+
+pub struct CatalogInstallReply {
+    pub progress: u64 = 0,
+    pub total: u64 = 0,
+    pub cancelled: bool = false,
+    pub error: Option<str> = .None,
+}
+
+/// Single authoritative commit payload shared by Theme Editor, Catalog Accept, and Sync.
+pub struct ThemeCommitRequest {
+    pub expected_generation: u64,
+    pub theme_id: str,
+    pub source: playcaddy.model.ThemeCommitSource,
+    pub active_overrides_toml: Option<str> = .None,
+    pub own_overrides_toml: Option<str> = .None,
+    pub theme_document: Option<(str, str)> = .None,
+    pub fresh_document: bool = false,
+    pub update_desktop_theme_id: bool = false,
+}
+
+/// Reads the current persisted monotonic theme commit generation from SQLite.
+pub fn read_theme_commit_generation(app: AppRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let loaded: Option<u64> = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        read_theme_commit_generation_db(mut db)?
+    }
+    loaded ?? 0u64
+}
+
+priv fn read_theme_commit_generation_db(mut db: playcaddy.db.Database) -> u64 needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let raw = playcaddy.db.get_setting(mut db, THEME_COMMIT_GEN_KEY)?
+    if raw is .Some(text) { std.json.decode<u64>(text) ?? 0u64 } else { 0u64 }
+}
+
+priv fn real_theme_folder(path: str) -> bool needs { std.sys.Fs } {
+    let info = try std.sys.Fs.lstat(path)
+    if info is .Ok(found) { found.kind == .Dir } else { false }
+}
+
+priv fn existing_desktop_theme(folder: str, id: str) -> bool needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(std.path.join(folder, id), "theme.toml"), 65_536)
+    let .Ok(bytes) = read else { return false }
+    let .Ok(doc) = (try playcaddy.theme_engine.parse_theme(bytes.to_str() ?? "")) else { return false }
+    doc.meta.id == id && doc.meta.mode == .Desktop
+}
+
+/// Purely in-memory/isolated theme preview: NEVER mutates persisted files or generation counter.
+pub fn preview_theme_overrides(
+    app: AppRuntime,
+    theme_id: str,
+    _tokens: playcaddy.theme_engine.TokenSet,
+) -> playcaddy.model.ThemeCommitGeneration needs { std.sys.Fs, std.sys.Clock } {
+    let current = read_theme_commit_generation(app)
+    playcaddy.model.ThemeCommitGeneration {
+        generation: current,
+        theme_id: theme_id.clone(),
+        source: .CatalogPreview,
+        is_preview: true,
+    }
+}
+
+/// Cancels an active theme preview if the persisted generation has not moved underneath it.
+/// Purely validates generation; does NOT mutate persisted generation or files.
+pub fn revert_theme_preview(
+    app: AppRuntime,
+    expected_generation: u64,
+) -> Result<playcaddy.model.ThemeCommitGeneration, str> needs { std.sys.Fs, std.sys.Clock } {
+    let current = read_theme_commit_generation(app)
+    if current != expected_generation {
+        return .Err("El tema ya fue modificado por otra acción.")
+    }
+    .Ok(playcaddy.model.ThemeCommitGeneration {
+        generation: current,
+        theme_id: "",
+        source: .CatalogRevert,
+        is_preview: false,
+    })
+}
+
+/// Single authoritative generation-checked compare-and-commit helper shared by Theme Editor,
+/// Catalog theme accept, and Sync. Atomically validates overrides, persists theme files +
+/// monotonic generation + optional `appearance.desktop_theme_id`, and records a transactional
+/// portable `theme_override` outbox entry when Sync is enabled.
+pub fn commit_theme_overrides(
+    app: AppRuntime,
+    req: ThemeCommitRequest,
+) -> Result<playcaddy.model.ThemeCommitGeneration, str> needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only { return .Err("Perfil en solo lectura.") }
+    let tid = req.theme_id.trim()
+    if tid.is_empty() { return .Err("Identificador de tema no válido.") }
+    if req.active_overrides_toml is .Some(active_toml) {
+        if (try playcaddy.theme_engine.parse_overrides(active_toml)).is_err() {
+            return .Err("Los ajustes del tema no son válidos.")
+        }
+    }
+    let committed: Result<playcaddy.model.ThemeCommitGeneration, AppError> = try {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
+            let current = read_theme_commit_generation_db(mut tx)?
+            if current != req.expected_generation {
+                fail playcaddy.db.DbError.Constraint { detail: "theme generation conflict" }
+            }
+            let next_gen = current + 1u64
+            let made_dir: Option<str> = .None
+            errdefer {
+                if made_dir is .Some(p) { let _ = try std.sys.Fs.remove(p) }
+            }
+            if req.active_overrides_toml.is_some() || req.own_overrides_toml.is_some() || req.theme_document.is_some() {
+                let folder = std.path.join(app.root, "themes")
+                std.sys.Fs.make_dir_all(folder) catch { _ => fail playcaddy.db.DbError.Sql("theme folder io") }
+                if !real_theme_folder(folder) { fail playcaddy.db.DbError.InvalidArgument { detail: "invalid themes folder" } }
+                if req.own_overrides_toml is .Some(own_text) {
+                    std.sys.Fs.write_atomic(std.path.join(folder, "customnovax.toml"), std.bytes.of_str(own_text)) catch {
+                        _ => fail playcaddy.db.DbError.Sql("write own theme io")
+                    }
+                }
+                if req.theme_document is .Some((doc_id, doc_text)) {
+                    let place = std.path.join(folder, doc_id)
+                    let his = !req.fresh_document && real_theme_folder(place) && existing_desktop_theme(folder, doc_id)
+                    if !his {
+                        std.sys.Fs.create_dir(place) catch { _ => fail playcaddy.db.DbError.Sql("create theme dir io") }
+                        made_dir = .Some(place.clone())
+                    }
+                    std.sys.Fs.write_atomic(std.path.join(place, "theme.toml"), std.bytes.of_str(doc_text)) catch {
+                        _ => fail playcaddy.db.DbError.Sql("write theme doc io")
+                    }
+                }
+                if req.active_overrides_toml is .Some(active_text) {
+                    std.sys.Fs.write_atomic(std.path.join(app.root, "customnovax.overrides.toml"), std.bytes.of_str(active_text)) catch {
+                        _ => fail playcaddy.db.DbError.Sql("write active overrides io")
+                    }
+                }
+            }
+            playcaddy.db.set_setting(mut tx, THEME_COMMIT_GEN_KEY, std.json.encode(next_gen))?
+            if req.update_desktop_theme_id {
+                playcaddy.db.set_setting(mut tx, "appearance.desktop_theme_id", std.json.encode(tid))?
+            }
+            if req.source != .Sync {
+                playcaddy.db.record_theme_override_outbox(mut tx, tid, current, next_gen, req.active_overrides_toml ?? "")?
+            }
+            made_dir = .None
+            playcaddy.model.ThemeCommitGeneration {
+                generation: next_gen,
+                theme_id: tid.clone(),
+                source: req.source,
+                is_preview: false,
+            }
+        }) catch {
+            playcaddy.db.DbError.Constraint { .. } => fail AppError.Busy,
+            _ => fail AppError.Database,
+        }
+    }
+    match committed {
+        .Ok(commit) => .Ok(commit.clone()),
+        .Err(.Busy) => .Err("El tema cambió mientras se previsualizaba. Vuelve a intentarlo."),
+        .Err(_) => .Err("No se pudo guardar el tema. Se pierde al cerrar PlayCaddy."),
+    }
+}
+
+/// Fail-closed Wave 2.5 signature gate: Track 3B replaces this with pinned Ed25519/trust-root verification.
+priv fn catalog_signature_verified(_entry_id: str, _version: str, _entry_sha256: str) -> bool {
+    false
+}
+
+/// Fetches the signed plugin & theme catalog (fail-closed stub until Track 3B).
+pub fn fetch_signed_catalog(
+    _app: AppRuntime,
+    cancel: bool,
+) -> CatalogFetchReply {
+    CatalogFetchReply {
+        cancelled: cancel,
+        error: if cancel { .None } else { .Some("El catálogo firmado aún no está disponible.") },
+    }
+}
+
+/// Inspects the full capability diff of a catalog entry (fail-closed stub until Track 3B).
+pub fn inspect_catalog_diff(
+    _app: AppRuntime,
+    _entry_id: str,
+) -> (Option<playcaddy.model.CapabilityDiff>, Option<str>) {
+    (.None, .Some("La inspección del catálogo aún no está disponible."))
+}
+
+/// Verifies signature + SHA-256 and records digest-bound worker consent (fail-closed until Track 3B).
+pub fn authorize_catalog_install(
+    app: AppRuntime,
+    entry_id: str,
+    version: str,
+    entry_sha256: str,
+    cancel: bool,
+) -> CatalogInstallReply needs { std.sys.Fs, std.sys.Clock } {
+    if cancel {
+        return CatalogInstallReply { cancelled: true }
+    }
+    if app.read_only || entry_id.trim().is_empty() || version.trim().is_empty() || entry_sha256.trim().len() != 64 {
+        return CatalogInstallReply {
+            error: .Some("Se requiere versión y huella SHA-256 verificada para instalar."),
+        }
+    }
+    if catalog_signature_verified(entry_id, version, entry_sha256) {
+        let granted = try {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            record_worker_consent_digest(mut db, playcaddy.model.WorkerConsentRecord {
+                plugin_id: entry_id.clone(),
+                version: version.clone(),
+                entry_sha256: entry_sha256.clone(),
+                granted_at: playcaddy.db.now_rfc3339(),
+            }) catch { _ => fail AppError.Database }
+        }
+        if granted.is_err() {
+            return CatalogInstallReply { error: .Some("No se pudo registrar el consentimiento del complemento.") }
+        }
+    }
+    CatalogInstallReply {
+        error: .Some("La instalación desde el catálogo firmado aún no está disponible."),
+    }
+}

@@ -77,16 +77,48 @@ pub fn needs_new_consent(m: playcaddy.model.PluginManifest, bundled: Vec<str>) -
     true
 }
 
-/// Computes lowercase hex SHA-256 of a plugin's regular entry file (refuses symlinks/oversized files).
+priv fn is_shipped_bundled_worker(m: playcaddy.model.PluginManifest) -> bool {
+    if m.runtime != .TrustedWorker { return false }
+    for (id, entry) in WORKERS {
+        if id == m.id && entry == m.entry { return true }
+    }
+    false
+}
+
+priv fn is_valid_sha256_hex(raw: str) -> bool {
+    let s = raw.trim().ascii_lower_str()
+    if s.len() != 64u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Resolves and verifies that a plugin entry path stays strictly inside `plugin_dir` (no traversal or absolute escape).
+priv fn resolved_entry_path(plugin_dir: str, entry: str) -> Option<str> {
+    let clean = entry.trim().replace("\\", "/")
+    if clean.is_empty() || clean.starts_with("/") || clean.contains("..") { return .None }
+    if clean.len() >= 2 && clean.byte(1) == ':' { return .None }
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b < 32u8 || b == 127u8 { return .None }
+    }
+    .Some(std.path.join(plugin_dir, clean))
+}
+
+/// Computes lowercase hex SHA-256 of a plugin's regular entry file (refuses symlinks, traversal, or oversized files).
 pub fn entry_file_sha256(plugin_dir: str, manifest: playcaddy.model.PluginManifest) -> Option<str> needs { std.sys.Fs } {
-    let path = std.path.join(plugin_dir, manifest.entry)
+    let .Some(path) = resolved_entry_path(plugin_dir, manifest.entry) else { return .None }
     let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_WORKER_DIGEST_BYTES)).ok()?
     .Some(std.enc.hex_32(std.crypto.sha256(bytes)))
 }
 
 /// Digest-bound worker admission predicate shared across `editor.blood`, `runner.blood`, and Catalog.
-/// When `verify_digest` is true and a digest-bound `WorkerConsentRecord` exists for `manifest.id`,
-/// `actual_sha256` must match the consented `entry_sha256` and `manifest.version` must match `record.version`.
+/// - Any worker with a `WorkerConsentRecord` MUST have a complete non-empty matching `version` and
+///   valid 64-char hex `entry_sha256` (empty/malformed fields ALWAYS fail closed).
+/// - Any non-bundled / catalog-managed `TrustedWorker` MUST have a matching digest-bound `WorkerConsentRecord`.
+/// - When `verify_digest` is true (launch-time), `actual_sha256` MUST match `record.entry_sha256`.
 pub fn check_worker_consent_admission(
     mut db: playcaddy.db.Database,
     manifest: playcaddy.model.PluginManifest,
@@ -94,29 +126,42 @@ pub fn check_worker_consent_admission(
     verify_digest: bool = false,
 ) -> bool needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     if manifest.runtime != .TrustedWorker { return true }
+    let bundled_contains = false
     if playcaddy.db.get_setting(mut db, BUNDLED_WORKERS)? is .Some(raw) {
         let bundled = std.json.decode<Vec<str>>(raw) ?? return false
         if needs_new_consent(manifest, bundled) { return false }
+        bundled_contains = bundled.contains(manifest.id)
     }
-    let trusted = std.json.decode<Vec<str>>(playcaddy.db.get_setting(mut db, CONSENTS)? ?? "[]") ?? []
-    if !playcaddy.plugins.can_start(manifest, trusted.contains(manifest.id)) { return false }
+    let trusted_raw = playcaddy.db.get_setting(mut db, CONSENTS)? ?? "[]"
+    let trusted = std.json.decode<Vec<str>>(trusted_raw) ?? return false
+    if !trusted.contains(manifest.id) { return false }
+    let found_record = false
     if playcaddy.db.get_setting(mut db, WORKER_CONSENT_RECORDS)? is .Some(raw) {
         let records = std.json.decode<Vec<playcaddy.model.WorkerConsentRecord>>(raw) ?? return false
         for rec in records {
             if rec.plugin_id != manifest.id { continue }
-            if !rec.version.is_empty() && rec.version != manifest.version { return false }
-            if !rec.entry_sha256.is_empty() && verify_digest {
+            found_record = true
+            let ver = rec.version.trim()
+            if ver.is_empty() || ver != manifest.version.trim() { return false }
+            if !is_valid_sha256_hex(rec.entry_sha256) { return false }
+            if verify_digest {
                 let .Some(actual) = actual_sha256 else { return false }
-                if actual.ascii_lower_str() != rec.entry_sha256.ascii_lower_str() { return false }
+                if actual.ascii_lower_str() != rec.entry_sha256.trim().ascii_lower_str() { return false }
             }
             break
         }
+    }
+    if !found_record {
+        // Catalog-managed / non-bundled workers MUST have an explicit complete digest-bound consent record.
+        // Only the 4 shipped bundled workers with their exact shipped entry path are admitted via bundled grants.
+        if !playcaddy.plugins.can_start(manifest, true) || !is_shipped_bundled_worker(manifest) { return false }
+        if !bundled_contains && playcaddy.db.get_setting(mut db, BUNDLED_WORKERS)?.is_some() { return false }
     }
     true
 }
 
 /// Records an explicit digest-bound TrustedWorker consent for `(plugin_id, version, entry_sha256)`.
-/// Refuses missing/malformed SHA-256 digests or empty version/plugin_id (fail closed).
+/// Refuses missing/malformed SHA-256 digests, empty version/plugin_id, or corrupted existing consent stores (never wipes to `[]`).
 pub fn record_worker_consent_digest(
     mut db: playcaddy.db.Database,
     record: playcaddy.model.WorkerConsentRecord,
@@ -124,14 +169,8 @@ pub fn record_worker_consent_digest(
     let pid = record.plugin_id.trim()
     let ver = record.version.trim()
     let digest = record.entry_sha256.trim().ascii_lower_str()
-    if pid.is_empty() || ver.is_empty() || digest.len() != 64 {
+    if pid.is_empty() || ver.is_empty() || !is_valid_sha256_hex(digest) {
         fail .InvalidArgument { detail: "digest-bound worker consent requires plugin_id, version, and 64-char sha256" }
-    }
-    for i in 0..digest.len() {
-        let b = digest.byte(i)
-        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
-            fail .InvalidArgument { detail: "worker consent entry_sha256 must be lowercase hex" }
-        }
     }
     let clean = playcaddy.model.WorkerConsentRecord {
         plugin_id: pid.clone(),
@@ -141,20 +180,27 @@ pub fn record_worker_consent_digest(
     }
     playcaddy.db.Database.in_or_new_transaction(mut db, { mut tx: playcaddy.db.Database =>
         let raw = playcaddy.db.get_setting(mut tx, WORKER_CONSENT_RECORDS)? ?? "[]"
-        let records = std.json.decode<Vec<playcaddy.model.WorkerConsentRecord>>(raw) ?? []
+        let records = std.json.decode<Vec<playcaddy.model.WorkerConsentRecord>>(raw) catch {
+            _ => fail playcaddy.db.DbError.InvalidArgument { detail: "corrupted worker_consent_records setting" }
+        }
         records.retain { r => r.plugin_id != pid }
         records.push(clean.clone())
         playcaddy.db.set_setting(mut tx, WORKER_CONSENT_RECORDS, std.json.encode(records))?
 
         let raw_consents = playcaddy.db.get_setting(mut tx, CONSENTS)? ?? "[]"
-        let consents = std.json.decode<Vec<str>>(raw_consents) ?? []
+        let consents = std.json.decode<Vec<str>>(raw_consents) catch {
+            _ => fail playcaddy.db.DbError.InvalidArgument { detail: "corrupted trusted_worker_consents setting" }
+        }
         if !consents.contains(pid) {
             consents.push(pid.clone())
             playcaddy.db.set_setting(mut tx, CONSENTS, std.json.encode(consents))?
         }
 
         if playcaddy.db.get_setting(mut tx, BUNDLED_WORKERS)? is .Some(raw_bundled) {
-            if (try std.json.decode<Vec<str>>(raw_bundled)).ok() is .Some(bundled) && bundled.contains(pid) {
+            let bundled = std.json.decode<Vec<str>>(raw_bundled) catch {
+                _ => fail playcaddy.db.DbError.InvalidArgument { detail: "corrupted bundled_workers setting" }
+            }
+            if bundled.contains(pid) {
                 bundled.retain { id => id != pid }
                 playcaddy.db.set_setting(mut tx, BUNDLED_WORKERS, std.json.encode(bundled))?
             }
@@ -166,12 +212,13 @@ pub fn record_worker_consent_digest(
 priv fn update_grants(mut db: playcaddy.db.Database, folder: str, value: str) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     let grants = std.json.decode<Vec<str>>(value) catch { _ => fail playcaddy.db.DbError.InvalidArgument { detail: "invalid worker consents" } }
     if playcaddy.db.get_setting(mut db, WORKER_CONSENT_RECORDS)? is .Some(raw_recs) {
-        if (try std.json.decode<Vec<playcaddy.model.WorkerConsentRecord>>(raw_recs)).ok() is .Some(records) {
-            let before_len = records.len()
-            records.retain { r => grants.contains(r.plugin_id) }
-            if records.len() != before_len {
-                playcaddy.db.set_setting(mut db, WORKER_CONSENT_RECORDS, std.json.encode(records))?
-            }
+        let records = std.json.decode<Vec<playcaddy.model.WorkerConsentRecord>>(raw_recs) catch {
+            _ => fail playcaddy.db.DbError.InvalidArgument { detail: "corrupted worker_consent_records setting" }
+        }
+        let before_len = records.len()
+        records.retain { r => grants.contains(r.plugin_id) }
+        if records.len() != before_len {
+            playcaddy.db.set_setting(mut db, WORKER_CONSENT_RECORDS, std.json.encode(records))?
         }
     }
     let .Some(raw) = playcaddy.db.get_setting(mut db, BUNDLED_WORKERS)? else { return }
