@@ -21,10 +21,13 @@ local function bring_clip(game_id, app)
         [app] = true, success = true, data = true, movies = true, id = true, highlight = true,
     })
     local record = body and body[app]
-    if type(record) ~= 'table' or record.success ~= true then
-        return nil, 'not_found', 'Steam no tiene ficha de este juego; puede que ya no esté a la venta'
+    if not body or type(record) == 'table' and record.success == false then
+        return nil, 'not_found', 'Steam no tiene ficha de este juego; puede que ya no esté a la venta', 'no_match'
+    elseif type(record) ~= 'table' or record.success ~= true or type(record.data) ~= 'table'
+        or record.data.movies ~= nil and not caddy.is_list(record.data.movies) then
+        caddy.stop('Steam ha contestado algo que no se entiende')
     end
-    local movies = type(record.data) == 'table' and type(record.data.movies) == 'table' and record.data.movies or {}
+    local movies = record.data.movies or {}
     local seen, count, reason = {}, 0, nil
     for _, highlighted in ipairs({ true, false }) do
         for _, movie in ipairs(movies) do
@@ -45,11 +48,12 @@ end
 
 local function one(request)
     local game = caddy.game(request)
-    local app = app_of(game) or caddy.stop('no se sabe qué juego de Steam es: no viene de Steam ni tiene un enlace a su página')
-    local reply, reason, message = bring_clip(game.id, app)
-    if not reply then
-        caddy.stop(message or reason == 'not_found' and 'Steam no tiene ningún vídeo corto de este juego'
-            or caddy.explain(reason, 'no se ha podido descargar el vídeo de Steam'), reason)
+    local app = app_of(game) or caddy.skip('not_applicable', 'no se sabe qué juego de Steam es: no viene de Steam ni tiene un enlace a su página')
+    local reply, reason, message, miss = bring_clip(game.id, app)
+    if reason == 'not_found' then
+        caddy.skip(miss or 'no_asset', message or 'Steam no tiene ningún vídeo corto de este juego')
+    elseif not reply then
+        caddy.stop(caddy.explain(reason, 'no se ha podido descargar el vídeo de Steam'), reason)
     end
     return caddy.finish(game, reply.kept and 'Se queda el vídeo corto que ya tenía el juego' or 'Steam ha puesto el vídeo corto')
 end

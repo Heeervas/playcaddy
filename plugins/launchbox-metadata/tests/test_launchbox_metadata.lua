@@ -93,9 +93,9 @@ end)
 test('does not choose without a platform', function()
     owned()
     row.platforms = nil
-    fails(press(ACTION), 'LaunchBox tiene 2 juegos con ese nombre y no está claro cuál es el tuyo')
+    skips(press(ACTION), 'ambiguous', 'LaunchBox tiene 2 juegos con ese nombre y no está claro cuál es el tuyo')
     row.platforms = json_array({ 'Sony PlayStation 2' })
-    fails(press(ACTION), 'LaunchBox tiene un juego con ese nombre, pero de otro año o de otra plataforma')
+    skips(press(ACTION), 'no_match', 'LaunchBox tiene un juego con ese nombre, pero de otro año o de otra plataforma')
     same(row.description, nil)
 end)
 
@@ -103,7 +103,7 @@ test('no game with that name', function()
     owned()
     row.name = 'Moonlit'
     on('https://gamesdb.launchbox-app.com/games/results/Moonlit', '<!DOCTYPE html><p>Nothing</p>')
-    fails(press(ACTION), 'LaunchBox no tiene ningún juego que se llame exactamente así')
+    skips(press(ACTION), 'no_match', 'LaunchBox no tiene ningún juego que se llame exactamente así')
 end)
 
 test('what he sees', function()

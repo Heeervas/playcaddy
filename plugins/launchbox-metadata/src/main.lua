@@ -163,7 +163,7 @@ local function refresh(p)
     local id = link or caddy.metadata.choose(game, function(name)
         return cards(caddy.fetch({ url = SITE .. 'results/' .. caddy.url_encode(name) }) or '')
     end).id
-    local page = caddy.fetch({ url = SITE .. 'details/' .. id }) or caddy.stop('LaunchBox ya no tiene ficha de este juego')
+    local page = caddy.fetch({ url = SITE .. 'details/' .. id }) or caddy.skip('no_match', 'LaunchBox ya no tiene ficha de este juego')
     local title = title_of(page)
     local description, rest = overview(page)
     local released = caddy.metadata.date(string.match(page, '<time datetime="([^"]*)"'))

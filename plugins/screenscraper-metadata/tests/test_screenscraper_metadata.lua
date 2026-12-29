@@ -29,7 +29,7 @@ end)
 test('a game of another platform changes nothing', function()
     found_game()
     row.platforms = json_array({ 'Sony PlayStation 2' })
-    fails(press(ACTION), 'ScreenScraper tiene un juego con ese nombre, pero de otro año o de otra plataforma')
+    skips(press(ACTION), 'no_match', 'ScreenScraper tiene un juego con ese nombre, pero de otro año o de otra plataforma')
     same(row.description, nil)
 end)
 
@@ -37,7 +37,7 @@ test('no game with that name', function()
     found_game()
     web = {}
     on('https://api.screenscraper.fr/', '{"response":{"jeux":[{}]}}')
-    fails(press(ACTION), 'ScreenScraper no tiene ningún juego que se llame exactamente así')
+    skips(press(ACTION), 'no_match', 'ScreenScraper no tiene ningún juego que se llame exactamente así')
 end)
 
 test('looks up an expanded franchise after a miss', function()

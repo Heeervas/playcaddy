@@ -63,7 +63,7 @@ test('nothing found', function()
     linked_game()
     row.links, web = nil, {}
     on('https://api.igdb.com/', '[]')
-    fails(press(ACTION), 'IGDB no tiene ningún juego que se llame exactamente así')
+    skips(press(ACTION), 'no_match', 'IGDB no tiene ningún juego que se llame exactamente así')
 end)
 
 test('what he sees', function()

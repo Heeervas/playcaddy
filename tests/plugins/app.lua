@@ -153,6 +153,10 @@ local function same(got, wanted, what)
     end
 end
 
+local function skips(result, reason, sentence)
+    same(result, { ok = true, status = 'skipped', reason = reason, message = sentence })
+end
+
 local function fails(result, sentence)
     same(result.ok, false, 'it had to fail')
     same(result.error, sentence)

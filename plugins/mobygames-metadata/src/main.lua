@@ -27,7 +27,10 @@ end
 local function query(handle, params)
     local body = caddy.fetch({ url = API .. params, auth_handle = handle }, KEEP)
     local rows = {}
-    for _, item in ipairs(body and type(body.games) == 'table' and body.games or {}) do
+    if body and not caddy.is_list(body.games) then
+        caddy.stop('MobyGames ha contestado algo que no se entiende')
+    end
+    for _, item in ipairs(body and body.games or {}) do
         local names, dates = platforms(item)
         rows[#rows + 1] = { name = item.title, platforms = names, dates = dates, item = item }
     end
@@ -41,7 +44,7 @@ local function refresh(p)
     local found
     if id then
         local rows = query(handle, 'id=' .. id)
-        found = rows[1] and rows[1].item or caddy.stop('MobyGames ya no tiene ficha de este juego')
+        found = rows[1] and rows[1].item or caddy.skip('no_match', 'MobyGames ya no tiene ficha de este juego')
         if found.game_id ~= tonumber(id) then
             caddy.stop('MobyGames ha contestado con otro juego')
         end
