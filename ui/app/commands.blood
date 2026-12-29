@@ -57,6 +57,10 @@ priv struct Live {
     quiet: QuietSettings = QuietSettings {},
     /// Whose sessions have been asked for.
     sessions_asked: Option<i64> = .None,
+    /// And whose other copies.
+    copies_asked: Option<i64> = .None,
+    /// The language that the words on screen are in.
+    worded: playcaddy.model.LocaleCode,
 }
 
 /// What the window asks of the background service with the shell's own typed intents. The service sends them on as they
@@ -88,24 +92,22 @@ priv enum BackupResult {
 priv enum HostAnswer {
     Stop { game_id: i64, result: StopResult },
     Sessions { game_id: i64, problem: str },
-    Removed { game_ids: Vec<i64>, problem: str },
     Allowed { plugin_id: str, store_game_id: str, problem: str },
     Backup(BackupResult),
 }
 
-priv const NOT_YET: str = "PlayCaddy todavía no puede hacerlo desde aquí."
 /// Longer than a game takes to close by itself after being asked nicely.
 priv const STOP_WAIT: u64 = 25_000_000_000
 
 priv fn host_ask(mut live: Live, move intent: playcaddy.desktop.DesktopIntent) {
     if live.offscreen { return }
     if live.host.wired { return live.host.asks.push(move intent) }
+    let not_yet = live.state.chrome.words.say("desktop.not_yet")
     let answer: HostAnswer = match intent {
-        .StopGame(game_id) => .Stop { game_id, result: .Failed(NOT_YET.clone()) },
-        .AdjustPlaytime { game_id, .. } | .AddSession { game_id, .. } | .EditSession { game_id, .. } | .DeleteSession { game_id, .. } => .Sessions { game_id, problem: NOT_YET.clone() },
-        .RemoveGames { game_ids, .. } => .Removed { game_ids: game_ids.clone(), problem: NOT_YET.clone() },
-        .AllowReimport { plugin_id, store_game_id } => .Allowed { plugin_id: plugin_id.clone(), store_game_id: store_game_id.clone(), problem: NOT_YET.clone() },
-        .Backup(_) => .Backup(.Failed(NOT_YET.clone())),
+        .StopGame(game_id) => .Stop { game_id, result: .Failed(not_yet) },
+        .AdjustPlaytime { game_id, .. } | .AddSession { game_id, .. } | .EditSession { game_id, .. } | .DeleteSession { game_id, .. } => .Sessions { game_id, problem: not_yet },
+        .AllowReimport { plugin_id, store_game_id } => .Allowed { plugin_id: plugin_id.clone(), store_game_id: store_game_id.clone(), problem: not_yet },
+        .Backup(_) => .Backup(.Failed(not_yet)),
         _ => return,
     }
     host_answer(mut live, answer)
@@ -116,36 +118,20 @@ priv fn host_answer(mut live: Live, answer: HostAnswer) {
         .Stop { game_id, result } => {
             if live.state.chrome.stopping != .Some(game_id) { return }
             // Asked nicely is not closed: the button changes when the game has gone.
+            let words = live.state.chrome.words
             let why = match result {
                 .Stopped | .Closing => return,
-                .NotRunning => "ya no estaba abierto",
-                .NotOwned => "no lo abrió PlayCaddy, así que ciérralo desde el propio juego",
+                .NotRunning => words.say("desktop.stop_gone"),
+                .NotOwned => words.say("desktop.stop_not_ours"),
                 .Failed(text) => text.clone(),
             }
             stop_failed(mut live, game_id, why)
         },
         .Sessions { game_id, problem } => sessions_answer(mut live, game_id, problem),
-        .Removed { game_ids, problem } => {
-            if problem.is_empty() { games_gone(mut live, game_ids) }
-            else { live.message = "No se ha quitado nada. $problem" }
-            live.bulk.refused = live.bulk.refused || !problem.is_empty()
-        },
         .Allowed { plugin_id, store_game_id, problem } => exclusion_answer(mut live, plugin_id, store_game_id, problem),
         .Backup(result) => backup_answer(mut live, result),
     }
     project(mut live)
-}
-
-/// What `.Removed` does for one game, once for all of them: a hundred must not lay the window out a hundred times.
-priv fn games_gone(mut live: Live, ids: Vec<i64>) {
-    for id in ids {
-        draft_forget(mut live, id)
-        if live.hub.backdrop != .Some(id) { continue }
-        live.hub.backdrop = .None
-        settings_send(mut live, [(BACKDROP.clone(), "0")], [(BACKDROP.clone(), "$id")])
-    }
-    drawer_note(mut live, if ids.len() == 1 { "Quitado de la biblioteca." } else { "${playcaddy.renderer.games_text(ids.len())} fuera de la biblioteca." }, false)
-    read_again(mut live)
 }
 
 /// Only from its own line in the menu: a plain press of the button never closes a game.
@@ -160,8 +146,9 @@ priv fn stop_game(mut live: Live, id: i64) {
 priv fn stop_failed(mut live: Live, id: i64, why: str) {
     live.state.chrome.stopping = .None
     live.host.stop_note = .Some((id, why.clone()))
-    let name = if live.rows.get_view(id) is .Some(row) { row.name.clone() } else { "el juego" }
-    live.message = "No se pudo cerrar $name: ${playcaddy.settings.small_first(why)}"
+    let words = live.state.chrome.words
+    let reason = playcaddy.settings.small_first(why)
+    live.message = if live.rows.get_view(id) is .Some(row) { words.fill_both("desktop.stop_failed", ("name", row.name.clone()), ("why", reason)) } else { words.fill("desktop.stop_failed_here", "why", reason) }
     live.state.frame.mark_dirty()
 }
 
@@ -169,7 +156,8 @@ priv fn stop_wait(mut live: Live, now: u64) {
     let .Some(id) = live.state.chrome.stopping else { return }
     if live.host.stop_from == 0 { live.host.stop_from = now }
     if now - std.num.min(now, live.host.stop_from) >= STOP_WAIT {
-        stop_failed(mut live, id, "sigue abierto. Ciérralo desde el propio juego.")
+        let why = live.state.chrome.words.say("desktop.stop_still_open")
+        stop_failed(mut live, id, why)
         project(mut live)
     }
 }
@@ -206,12 +194,7 @@ priv fn bootstrap(move state: playcaddy.renderer.RendererState, locale: playcadd
         rows.insert(row.id, row.clone())
     }
     let desktop = playcaddy.desktop.DesktopShell.new(editor.current(), state.last_viewport,
-        playcaddy.desktop.DesktopLibrary.new(move games, [], [recent_preset()]), playcaddy.desktop.StartPageConfig {}, playcaddy.desktop.DesktopLabels {
-            all_games: catalog.lookup("fullscreen.library", locale), installed: catalog.lookup("desktop.installed", locale),
-            favorites: catalog.lookup("desktop.favorites", locale), recently_played: catalog.lookup("desktop.recent", locale),
-            hidden: catalog.lookup("desktop.hidden", locale), genres: catalog.lookup("desktop.genre", locale),
-            tags: catalog.lookup("desktop.tags", locale), playlists: catalog.lookup("desktop.playlists", locale),
-        })
+        playcaddy.desktop.DesktopLibrary.new(move games, [], [recent_preset()]), playcaddy.desktop.StartPageConfig {}, desktop_labels(catalog, locale))
     desktop.set_view(.LibraryGrid)
     let full = playcaddy.fullscreen.FullscreenShell.new(theme, state.last_viewport,
         playcaddy.fullscreen.FullscreenLibrary.new(move strip), playcaddy.fullscreen.FullscreenLabels {
@@ -223,10 +206,43 @@ priv fn bootstrap(move state: playcaddy.renderer.RendererState, locale: playcadd
             mute_audio: "Silenciar", unmute_audio: "Activar sonido", activity_drawer: "Actividad",
             settings: "Ajustes", achievements: "Logros", resume_running: "En ejecución",
         })
-    let live = Live { state, desktop, full, editor, base, console, rows, catalog: catalog.clone(),
+    state.chrome.words = words_in(catalog, locale)
+    let live = Live { worded: locale, state, desktop, full, editor, base, console, rows, catalog: catalog.clone(),
         console_tokens: playcaddy.theme_engine.TokenSet.new(), settings: playcaddy.settings.SettingsState.new(defaults, [], .None) }
     count_presets(mut live)
     live
+}
+
+/// The words of the renderer in one language. What the catalog does not have keeps the renderer's own text.
+priv fn words_in(catalog: playcaddy.locales.LocaleCatalog, locale: playcaddy.model.LocaleCode) -> playcaddy.renderer.Words {
+    let said: Map<str, str> = []
+    for (key, _) in playcaddy.renderer.WORDS {
+        let text = catalog.lookup(key, locale)
+        if text != key { said.insert(key.clone(), move text) }
+    }
+    playcaddy.renderer.Words.new(move said)
+}
+
+priv fn desktop_labels(catalog: playcaddy.locales.LocaleCatalog, locale: playcaddy.model.LocaleCode) -> playcaddy.desktop.DesktopLabels {
+    let words = words_in(catalog, locale)
+    playcaddy.desktop.DesktopLabels {
+        all_games: catalog.lookup("fullscreen.library", locale), installed: catalog.lookup("desktop.installed", locale),
+        favorites: catalog.lookup("desktop.favorites", locale), recently_played: catalog.lookup("desktop.recent", locale),
+        hidden: catalog.lookup("desktop.hidden", locale), genres: catalog.lookup("desktop.genre", locale),
+        tags: catalog.lookup("desktop.tags", locale), playlists: catalog.lookup("desktop.playlists", locale),
+        no_store: words.say("desktop.group_no_store"), no_status: words.say("desktop.group_no_status"), no_platform: words.say("desktop.group_no_platform"),
+        no_category: words.say("desktop.group_no_category"), no_score: words.say("desktop.group_no_score"), no_year: words.say("desktop.group_no_year"),
+        no_drive: words.say("desktop.group_no_drive"), best_scores: words.say("desktop.group_best"),
+    }
+}
+
+/// Says everything in the language he has saved, when it is another one than on screen.
+priv fn words_follow(mut live: Live) {
+    let locale = live.settings.saved().locale
+    if live.worded == locale { return }
+    live.worded = locale
+    live.state.chrome.words = words_in(live.catalog, locale)
+    live.desktop.set_labels(desktop_labels(live.catalog, locale))
 }
 
 priv fn label(live: Live, key: str) -> str { live.catalog.lookup(key, live.settings.saved().locale) }
@@ -333,6 +349,8 @@ priv fn project(mut live: Live) {
     if live.state.nav.activity_open { live.state.contributions.append_cloned(live.activity) }
     groups_follow(mut live)
     sessions_follow(mut live)
+    copies_follow(mut live)
+    exclusions_follow(mut live)
     bulk_view(mut live)
     drawer_sync(mut live)
     aura_sync(mut live)
@@ -411,6 +429,8 @@ priv fn replace_library(mut live: Live, rows: Vec<playcaddy.model.GameSummary>) 
     looks_old(mut live, changed, [])
     // One that went may be left out of later imports now.
     if before.keys().any({ id => !live.rows.contains(id) }) { live.quiet.stale = true }
+    live.state.chrome.copies = playcaddy.renderer.CopiesView {}
+    live.copies_asked = .None
     count_presets(mut live)
     project(mut live)
     picks_library_changed(mut live)
@@ -445,7 +465,10 @@ priv fn desktop_intent(mut live: Live, intent: playcaddy.desktop.DesktopIntent) 
         .CancelJob(id) => drawer_ask(mut live, .Job(id, false)),
         .RetryJob(id) => drawer_ask(mut live, .Job(id, true)),
         .StopGame(id) => stop_game(mut live, id),
-        .AdjustPlaytime { .. } | .AddSession { .. } | .EditSession { .. } | .DeleteSession { .. } | .RemoveGames { .. } | .AllowReimport { .. } | .Backup(_) => host_ask(mut live, intent.clone()),
+        .RemoveGames { game_ids, exclude_future } => {
+            for id in game_ids { if live.state.playing_game_id != .Some(id) { drawer_ask(mut live, .RemoveWithExclude(id, exclude_future)) } }
+        },
+        .AdjustPlaytime { .. } | .AddSession { .. } | .EditSession { .. } | .DeleteSession { .. } | .AllowReimport { .. } | .Backup(_) => host_ask(mut live, intent.clone()),
     }
 }
 

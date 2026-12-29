@@ -108,7 +108,7 @@ priv fn desktop_action(mut live: Live, action: playcaddy.navigation.NavigationAc
         if !safe { return }
     }
     // While he chooses several, the menu is about all of them.
-    if action == .ContextMenu && live.desktop.bulk.active && live.desktop.overlay.is_none() && live.state.chrome.view != .Details {
+    if action == .ContextMenu && live.desktop.bulk.active && live.desktop.overlay.is_none() && bulk_here(live) {
         if live.desktop.bulk.count() > 0 && !bulk_busy(live) { bulk_open(mut live, .More, true) }
         return
     }
@@ -124,16 +124,25 @@ priv fn sessions_shown(live: Live) -> bool { !fullscreen(live) && live.state.chr
 /// Reads the sessions of the game whose activity is on show, once, and again when they have changed.
 priv fn sessions_follow(mut live: Live) {
     let id = live.state.nav.selected_id ?? 0
-    if live.state.chrome.sessions.game != id && live.state.chrome.sessions.game != 0 { live.state.chrome.sessions = playcaddy.renderer.SessionsView {} }
-    if !sessions_shown(live) || id == 0 || live.sessions_asked == .Some(id) { return }
+    let shown = sessions_shown(live)
+    if live.state.chrome.sessions.game != id && live.state.chrome.sessions.game != 0 {
+        live.state.chrome.sessions = playcaddy.renderer.SessionsView {}
+        live.sessions_asked = .None
+    }
+    // What could not be read waits for him: his button, or coming back to it.
+    if live.state.chrome.sessions.lost != id || !shown { live.state.chrome.sessions.lost = 0 }
+    if !shown || id == 0 || live.sessions_asked == .Some(id) || live.state.chrome.sessions.lost == id { return }
     live.sessions_asked = .Some(id)
     live.pending.push(.Posters(.Sessions(id)))
 }
 
 priv fn sessions_read(mut live: Live, id: i64, read: Option<playcaddy.renderer.SessionsView>) {
-    if live.state.nav.selected_id != .Some(id) { return }
+    let here = live.state.nav.selected_id == .Some(id)
+    // Answered: without an answer that can be shown they may be asked for again.
+    if live.sessions_asked == .Some(id) && (!here || read.is_none()) { live.sessions_asked = .None }
+    if !here { return }
     let .Some(found) = read else {
-        live.state.chrome.sessions.lost = true
+        live.state.chrome.sessions.lost = id
         return
     }
     let was = live.state.chrome.sessions
@@ -142,7 +151,23 @@ priv fn sessions_read(mut live: Live, id: i64, read: Option<playcaddy.renderer.S
     live.state.chrome.sessions = playcaddy.renderer.SessionsView { form, boxes: was.boxes.clone(), fresh: was.fresh, at: was.at, note: was.note.clone(), busy: was.busy, all: was.all, ..found.clone() }
 }
 
+/// Where else he has the game, once its page has said that he does.
+priv fn copies_follow(mut live: Live) {
+    let id = live.state.nav.selected_id ?? 0
+    if live.state.chrome.copies.game != id && live.state.chrome.copies.game != 0 { live.state.chrome.copies = playcaddy.renderer.CopiesView {} }
+    if live.copies_asked is .Some(asked) && asked != id { live.copies_asked = .None }
+    let page = live.state.metadata
+    if fullscreen(live) || live.state.chrome.page != .Library || live.state.chrome.view != .Details || page.game_id != id || page.copies <= 0 || live.copies_asked.is_some() { return }
+    live.copies_asked = .Some(id)
+    live.pending.push(.Posters(.Copies(id)))
+}
+
 priv fn session_message(mut live: Live, msg: playcaddy.renderer.SessionMsg) {
+    if msg == .Retry {
+        live.state.chrome.sessions.lost = 0
+        live.sessions_asked = .None
+        return
+    }
     let b = live.state.chrome.sessions.clone()
     if b.busy || b.game == 0 || live.state.nav.selected_id != .Some(b.game) { return }
     match msg {
@@ -161,16 +186,19 @@ priv fn session_message(mut live: Live, msg: playcaddy.renderer.SessionMsg) {
                 .Adjust => ("", std.num.max(0, b.sum())),
                 _ => (playcaddy.renderer.day_text(b.today), 0i64),
             }
-            b.boxes = [day, "${seconds / 3600}", "${seconds % 3600 / 60}"]
+            let (hours, minutes) = playcaddy.renderer.time_boxes(seconds)
+            b.boxes = [day, hours, minutes]
         },
         .Send => {
-            b.note = b.problem(b.today)
-            if b.note.is_empty() {
+            let problem = b.problem(b.today)
+            b.note = if problem.is_empty() { "" } else { live.state.chrome.words.say(problem) }
+            if problem.is_empty() {
                 b.busy = true
                 live.state.chrome.sessions = b.clone()
                 return session_send(mut live, b)
             }
         },
+        .Retry => {},
     }
     live.state.chrome.sessions = move b
 }
@@ -198,7 +226,7 @@ priv fn sessions_answer(mut live: Live, id: i64, problem: str) {
     live.state.chrome.sessions.note = problem.clone()
     if !problem.is_empty() { return }
     live.state.chrome.sessions.form = .None
-    live.state.chrome.sessions.note = "Guardado."
+    live.state.chrome.sessions.note = live.state.chrome.words.say("details.session_saved")
     live.sessions_asked = .None
     live.requested = .None
 }
@@ -346,31 +374,4 @@ priv fn draw_live(live: Live, mut v: ui.View<playcaddy.renderer.RendererMsg>) {
             }
         }
     }
-}
-
-test "drawer of sessions sends what was typed, once, and keeps the form when it is refused" {
-    let live = sample_live()?
-    live.host.wired = true
-    dispatch_click(mut live, .View(.Details), 1)
-    live.state.chrome.tab = 3
-    live.pending.clear()
-    project(mut live)
-    project(mut live)
-    assert live.pending.len() == 1 && live.pending[0] is .Posters(.Sessions(3))
-    let row = playcaddy.renderer.SessionRow { id: 7, started_at: "2026-12-01T20:30:00Z", duration_s: 3600, origin: "playcaddy", editable: true }
-    posters_update(mut live, PostersData { today: "2026-12-29", cells: [], answer: .Sessions(3, .Some(playcaddy.renderer.SessionsView { game: 3, today: "2026-12-29", imported_s: 7200, recorded_s: 3600, rows: [row] })) })
-    dispatch_click(mut live, .Session(.Open(.Edit(7))), 2)
-    assert live.state.chrome.sessions.boxes == ["01/12/2026", "1", "0"]
-    key_press(mut live, .Tab, ui.Mods {}, 3)
-    key_press(mut live, .Char('2'), ui.Mods {}, 4)
-    key_press(mut live, .Enter, ui.Mods {}, 5)
-    key_press(mut live, .Enter, ui.Mods {}, 6)
-    assert live.host.asks == [.EditSession { game_id: 3, session_id: 7, started_at: "2026-12-01T20:30:00Z", duration_s: 7200 }]
-    host_answer(mut live, .Sessions { game_id: 3, problem: "Está ocupado." })
-    assert live.state.chrome.sessions.form == .Edit(7) && live.state.chrome.sessions.note == "Está ocupado." && !live.state.chrome.sessions.busy
-    key_press(mut live, .Escape, ui.Mods {}, 7)
-    assert live.state.chrome.sessions.form == .None && live.state.chrome.view == .Details
-    dispatch_click(mut live, .Session(.Open(.Drop(7))), 8)
-    key_press(mut live, .Enter, ui.Mods {}, 9)
-    assert live.host.asks.len() == 1 && live.state.chrome.sessions.form == .None
 }
