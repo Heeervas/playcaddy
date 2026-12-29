@@ -112,6 +112,15 @@ priv fn replace_file(fresh: str, path: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.remove(fresh)).is_ok() && done
 }
 
+// Never label a timed-out capture as resting. Check the same projection the
+// worker uses, not an arbitrary number of covers that depends on the viewport.
+priv fn memory_settled(live: Live) -> bool {
+    if !live.art.rested || art_busy(live.art) { return false }
+    let grid = !fullscreen(live) && live.state.chrome.page == .Library && live.state.chrome.view == .Grid
+    if !grid && !live.art.last_grid_keys.is_empty() { return false }
+    oldest_cover(live.art, live.art.turn).is_none()
+}
+
 priv fn memory_line(live: Live, at: str) needs { Feedback, std.sys.Stdio } { memory_at(at, live.state.cover_textures.len()) }
 
 priv fn memory_at(at: str, pictures: u64) needs { Feedback, std.sys.Stdio } {
@@ -139,38 +148,30 @@ priv fn memory_checkpoint(at: str, textures: u64, art: u64, hero: u64, video: bo
 
 priv fn trace_live(live: Live, at: str) needs { MemoryProbe, std.sys.Stdio } {
     let a = live.state.art
-    let count = live.state.cover_textures.len()
+    let count = live.state.cover_textures.len() + live.state.chrome.drawer.picker_images.len()
     for id in [a.hero, a.past, a.mist, a.logo] { if !id.is_none() { count += 1 } }
     memory_checkpoint(at, count, art_bytes(live.state), a.hero_bytes + a.past_bytes, live.state.microtrailer.active_game_id.is_some())
 }
 
-// Only the diagnostic path observes frame counts and idle time. Use the same
-// event pump and preview as the interactive window, never a capture surface.
-priv fn traced_window(mut live: Live, mut sh: ui.Window, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>,
-    art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>,
-    bridge: Shared<Mutex<Bridge>>, videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) needs { ui.WindowHost, Feedback, MemoryProbe, std.sys.Stdio, playcaddy.app.GameHost } {
-    defer silence()
-    let window = open_loop(mut live)
-    let preview = Preview {}
-    let idle: Option<u64> = .None
-    let done = false
-    while !live.quit {
-        let wait: u64 = if live.state.frame.should_present() { 0 }
-            else if art_busy(live.art) || live.state.frame.wants_timer_wake() || live.full.microtrailer.phase is .Armed { .. } { 7 }
-            else if live.focused { 16 } else { 40 }
-        let before = (live.state.nav.selected_id, live.state.list_offset, live.pointer)
-        turn_with_preview(mut live, mut sh, mut window, wait, mut preview, work, updates, art_work, art_done, bridge, videos, screen)
-        if done || live.state.frame.frames_presented == 0 { continue }
-        if idle.is_none() { trace_live(live, "after_first_frame") }
-        let now = std.perf.now_ns()
-        let moved = before != (live.state.nav.selected_id, live.state.list_offset, live.pointer)
-        if idle.is_none() || moved || art_busy(live.art) || live.fetching || live.state.frame.should_present() { idle = .Some(now) }
-        if now - (idle ?? now) >= 10_000 * MILLISECOND {
-            trace_live(live, "idle_10s")
-            done = true
-        }
+// A trace follows the real lifecycle. A recreated GPU host starts a new
+// first-frame measurement even though the application's counters survive.
+@derive(Copy)
+priv struct FrameTrace {
+    baseline: u64,
+    restored: bool,
+    idle: Option<u64> = .None,
+    done: bool = false,
+}
+
+priv fn trace_frame(mut trace: FrameTrace, live: Live, moved: bool) needs { MemoryProbe, std.sys.Stdio } {
+    if trace.done || live.state.frame.frames_presented == trace.baseline { return }
+    if trace.idle.is_none() { trace_live(live, if trace.restored { "restore_first_frame" } else { "after_first_frame" }) }
+    let now = std.perf.now_ns()
+    if trace.idle.is_none() || moved || art_busy(live.art) || live.fetching || live.state.frame.should_present() { trace.idle = .Some(now) }
+    if now - (trace.idle ?? now) >= 10_000 * MILLISECOND {
+        trace_live(live, "idle_10s")
+        trace.done = true
     }
-    leave_preview(screen)
 }
 
 // Blood's own layout and WCAG contrast linters, once per distinct finding.
@@ -259,7 +260,13 @@ priv fn capture(mut live: Live, mut sh: ui.Window, dir: str, work: std.sync.Chan
             live.scroll_details = (std.num.parse_i64(arg) ?? 0).to_f32()
         } else if pair.before == "memory" {
             memory_line(live, "$arg after use")
-            while !live.art.rested && std.perf.now_ns() - now < SETTLE_LIMIT { step_loop(mut live, mut sh, mut window, 8, work, updates, art_work, art_done, bridge) }
+            while !memory_settled(live) && std.perf.now_ns() - now < SETTLE_LIMIT {
+                step_loop(mut live, mut sh, mut window, 8, work, updates, art_work, art_done, bridge)
+            }
+            if !memory_settled(live) {
+                std.sys.Stdio.eprintln("CAPTURE memory $arg did not settle")
+                return false
+            }
             memory_line(live, "$arg at rest")
         } else if pair.before == "video" {
             measure_preview(mut live, mut sh, mut window, arg, work, updates, art_work, art_done, bridge, videos, screen)

@@ -16,3 +16,16 @@ uint64_t pc_gui_memory_kb(uint32_t what) { (void)what; return 0; }
 int32_t pc_gui_plain_letters(void) { return 0; }
 int32_t pc_gui_window_icon(uint64_t host, uint32_t icon) { (void)host; (void)icon; return 0; }
 int32_t pc_gui_give_back(void) { return 0; }
+int32_t pc_gui_trim_memory(int32_t trim) { (void)trim; return 0; }
+int32_t pc_gui_set_start_on_boot(int32_t enable) { (void)enable; return 0; }
+void pc_gui_tray_start(uint32_t style) { (void)style; }
+void pc_gui_tray_stop(void) {}
+void pc_gui_tray_style(uint32_t style) { (void)style; }
+void pc_gui_tray_game(uint32_t slot, int64_t id, const uint8_t *title, size_t len) {
+    (void)slot; (void)id; (void)title; (void)len;
+}
+int64_t pc_gui_tray_poll(void) { return 0; }
+int32_t pc_gui_tray_ready(void) { return 0; }
+int32_t pc_gui_minimized(uint64_t host) { (void)host; return 0; }
+int32_t pc_gui_restore_safe(void) { return 0; }
+void pc_gui_restore(uint64_t host, int32_t passive) { (void)host; (void)passive; }
