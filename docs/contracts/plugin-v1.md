@@ -3,7 +3,7 @@
 **Frozen v1** following Wave 1–6 implementation verification. Provider-scoped `auth:<provider>` grants authorize `auth.request` only for that provider; `details.<section>` targets a known theme section.
 
 ## 1. Manifest (`plugins/<slug>/plugin.toml`)
-The catalog targets **51 packages** (46 existing plus five optional local store packages). Missing packages are not registered or granted permissions. Every plugin lives in its own self-contained package under `/plugins/<slug>/` with zero imports of Core internals or sibling plugins. Auto-discovered via `plugin.toml`.
+The [current bundle](../../README.md#how-it-works) contains **37 packages**, including five optional local stores. Missing packages are not registered or granted permissions. Every plugin lives in its own self-contained package under `/plugins/<slug>/` with zero imports of Core internals or sibling plugins. Auto-discovered via `plugin.toml`.
 
 ```toml
 [plugin]
@@ -48,8 +48,8 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer" | "twitch"
 - Several fields with the same `provider` are all added by its one handle.
 
 ## 2. Execution & Trust Classes
-- **`lua` (42 default shareable plugins):** Runs out-of-process via `playcaddy.exe --plugin-host`, spawned on demand and terminated after idle timeout (`0` idle processes). Restricted Lua environment (no raw `io`, `os`, FFI, sockets, or shell) + host-enforced capability broker + Windows Job Object + headless/hidden desktop containment.
-- **`trusted-worker` (4 explicit external workers: `play-state`, `xbox-library`, `ludusavi`, `sunshine`):** Same JSON-RPC 2.0/stdio contract, explicitly labeled **"full access / trusted"** (Job Object provides cleanup/resource bounds, never mislabeled as a security sandbox).
+- **`lua` (34 bundled plugins):** Runs out-of-process via `playcaddy.exe --plugin-host`, spawned on demand and terminated after idle timeout (`0` idle processes). Restricted Lua environment (no raw `io`, `os`, FFI, sockets, or shell) + host-enforced capability broker + Windows Job Object + headless/hidden desktop containment.
+- **`trusted-worker` (3 explicit external workers: `xbox-library`, `ludusavi`, `sunshine`):** Same JSON-RPC 2.0/stdio contract, explicitly labeled **"full access / trusted"** (Job Object provides cleanup/resource bounds, never mislabeled as a security sandbox).
 
 ## 3. Wire Protocol (JSON-RPC 2.0 over stdio)
 - UTF-8 NDJSON (one message per line). `stdout` reserved for RPC; `stderr` for structured logs.

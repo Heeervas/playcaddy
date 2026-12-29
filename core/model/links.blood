@@ -1,0 +1,109 @@
+namespace playcaddy.model
+
+/// raw_json carries imported fields that the editor does not expose.
+@derive(Eq)
+pub struct GameLink { pub name: str, pub url: str, pub raw_json: str = "" }
+
+priv const SECURE_LINKS: [str; 11] = [
+    "steampowered.com", "steamcommunity.com", "gog.com", "pcgamingwiki.com", "igdb.com", "wikipedia.org",
+    "twitch.tv", "youtube.com", "protondb.com", "steamdb.info", "epicgames.com",
+]
+
+priv fn under_domain(host: str, domain: str) -> bool { host == domain || host.ends_with(".$domain") }
+
+priv fn without_tracking(rest: str) -> str {
+    let hash = rest.find("#") ?? rest.len()
+    let q = rest.find("?") ?? hash
+    if q >= hash { return rest.clone() }
+    let keep: Vec<str> = []
+    let dropped = false
+    for pair in rest[q + 1..hash].clone().split("&") {
+        let name = pair[..pair.find("=") ?? pair.len()].clone().ascii_lower_str()
+        if name.starts_with("utm_") || name is "fbclid" | "gclid" { dropped = true }
+        else if !pair.is_empty() { keep.push(pair.clone()) }
+    }
+    if !dropped { return rest.clone() }
+    let query = if keep.is_empty() { "" } else { "?${std.text.join(keep, "&")}" }
+    "${rest[..q]}$query${rest[hash..]}"
+}
+
+/// Encode only controls and spaces. Existing escapes and UTF-8 bytes pass through unchanged.
+priv fn escape_link(rest: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c <= 32 || c == 127 {
+            out.push_byte('%')
+            out.push_byte(hex.byte(c.to_u64() / 16))
+            out.push_byte(hex.byte(c.to_u64() % 16))
+        } else { out.push_byte(c) }
+    }
+    out.to_str() ?? rest.clone()
+}
+
+priv struct WebLink { host: str, url: str, page: str, steam: bool }
+
+priv fn repair_link(raw: str, steam: str) -> Option<WebLink> {
+    let trimmed = raw.trim()
+    let url = trimmed.strip_prefix("steam://openurl/") ?? trimmed
+    if url.len() > 2048 { return .None }
+    let parts = std.text.split_once(url, "://") ?? return .None
+    let scheme = parts.before.ascii_lower_str()
+    if !(scheme is "http" | "https") { return .None }
+    let tail = parts.after
+    let end: u64 = 0
+    while end < tail.len() {
+        let c = tail.byte(end)
+        if c is '/' | '?' | '#' { break }
+        if !(c is '.' | '-' | ':' || std.text.is_ascii_digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { return .None }
+        end += 1
+    }
+    if end == 0 { return .None }
+    let host = tail[..end].clone().ascii_lower_str()
+    if scheme == "http" && SECURE_LINKS.any({ domain => under_domain(host, domain) }) { scheme = "https" }
+    let rest = without_tracking(escape_link(tail[end..].clone()))
+    let fixed = "$scheme://$host$rest"
+    if fixed.len() > 2048 { return .None }
+    let page = "${host.strip_prefix("www.") ?? host.clone()}$rest"
+    if !rest.contains("?") && !rest.contains("#") && page.ends_with("/") { page = page[..page.len() - 1].clone() }
+    let app = "/app/$steam"
+    let matches = !steam.is_empty() && under_domain(host, "steampowered.com") &&
+        (rest == app || rest.starts_with("$app/") || rest.starts_with("$app?") || rest.starts_with("$app#"))
+    .Some(WebLink { host, url: fixed, page, steam: matches })
+}
+
+/// All or nothing: never offer a partial replacement for an unreadable list.
+pub fn tidy_links(links: [GameLink], steam_app_id: Option<str>) -> Option<Vec<GameLink>> {
+    let steam = steam_app_id ?? ""
+    let add_steam = digits(steam)
+    let seen: Map<str, u64> = []
+    let cleaned: Vec<GameLink> = []
+    let changed = false
+    for link in links {
+        let .Some(web) = repair_link(link.url, steam) else { return .None }
+        if web.steam { add_steam = false }
+        if seen.lookup(web.page) is .Some(i) {
+            if !cleaned[i].url.starts_with("https:") { cleaned[i].url = web.url.clone() }
+            changed = true
+            continue
+        }
+        if cleaned.len() == 64 { return .None }
+        seen.insert(web.page.clone(), cleaned.len())
+        if link.url != web.url || link.name.is_empty() { changed = true }
+        cleaned.push(GameLink { name: if link.name.is_empty() { web.host.clone() } else { link.name.clone() }, url: web.url.clone(), raw_json: link.raw_json.clone() })
+    }
+    if add_steam {
+        let url = "https://store.steampowered.com/app/$steam"
+        if cleaned.len() == 64 || url.len() > 2048 { return .None }
+        cleaned.push(GameLink { name: "Steam", url })
+        changed = true
+    }
+    if changed { .Some(cleaned) } else { .None }
+}
+
+pub fn GameForm.tidied_links(form: GameForm) -> Option<Vec<NamedTarget>> {
+    let links = [GameLink { name: t.name.clone(), url: t.target.clone(), raw_json: t.raw_json.clone() } for t in form.links]
+    let .Some(cleaned) = tidy_links(links, form.steam_app_id) else { return .None }
+    .Some([NamedTarget { name: l.name.clone(), target: l.url.clone(), raw_json: l.raw_json.clone() } for l in cleaned])
+}
