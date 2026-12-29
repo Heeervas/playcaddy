@@ -82,6 +82,11 @@ priv fn process_request(bridge: Shared<Mutex<Bridge>>, request: ProcessRequest) 
     }
 }
 
+priv fn service_error(app: playcaddy.app.AppRuntime, operation: str, error: playcaddy.app.AppError)
+    needs { std.sys.Fs, std.sys.Clock } {
+    if !app.read_only { playcaddy.app.diag(app.root, "service", "operation=$operation error=$error", true) }
+}
+
 priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: std.sync.Channel<Update>, clients: std.sys.EnvMap)
     needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.LinkHost, playcaddy.app.PluginKeys } fails { playcaddy.app.AppError } {
     match work {
@@ -89,7 +94,9 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
         .Install(_) | .Invoke { .. } if app.read_only => fail playcaddy.app.AppError.InvalidAction,
         .Link(action) => playcaddy.app.handle_deep_link(mut app, action)?,
         .Metadata(id) => {
-            let data = (try load_details(app, id)).ok()
+            let loaded = try load_details(app, id)
+            if loaded is .Err(e) { service_error(app, "metadata game_id=$id", e) }
+            let data = loaded.ok()
             let _ = updates.send(.Metadata { id, data })
         },
         .Install(id) => install_game(app, id)?,
@@ -158,14 +165,19 @@ priv fn store_work(mut app: playcaddy.app.AppRuntime, ask: StoreAsk) -> DrawerDa
     let result = if app.read_only || STORES.find_index({ p => p == id }).is_none() || id == "steam" {
         StoreResult { note: "No se puede cambiar esta cuenta.", bad: true }
     } else if ask is .StoreTokenSave(_, token) {
-        match try app.save_store_session(id, token, "") {
+        let saved = try app.save_store_session(id, token, "")
+        if saved is .Err(e) { service_error(app, "manual_save provider=$id", e) }
+        else { playcaddy.app.diag(app.root, "auth", "provider=$id manual_save_success") }
+        match saved {
             .Ok(_) => StoreResult { note: "Sesión guardada." },
             .Err(.InvalidAction) => StoreResult { note: "Token no válido. Comprueba el formato.", manual: true, bad: true },
             .Err(_) => StoreResult { note: "No se pudo guardar la sesión protegida.", manual: true, bad: true },
         }
     } else if ask is .StoreSignOut(_) {
-        if (try app.clear_store_session(id)).is_ok() { StoreResult { note: "Cuenta desconectada." } }
-        else { StoreResult { note: "No se pudo desconectar la cuenta.", bad: true } }
+        if (try app.clear_store_session(id)) is .Err(e) {
+            service_error(app, "sign_out provider=$id", e)
+            StoreResult { note: "No se pudo desconectar la cuenta.", bad: true }
+        } else { StoreResult { note: "Cuenta desconectada." } }
     } else { return begin_signin(mut app, id) }
     let status = app.store_auth_status(id)
     .Store { provider: id, status, manual: result.manual, note: result.note, bad: result.bad }
@@ -180,7 +192,10 @@ priv fn begin_signin(mut app: playcaddy.app.AppRuntime, id: str) -> DrawerData
     let status = app.store_auth_status(id)
     let result = match outcome {
         .Connected if status is .Connected(_) => StoreResult { note: "Cuenta de $name conectada." },
-        .Connected => StoreResult { note: "No se pudo verificar la sesión guardada.", bad: true },
+        .Connected => {
+            service_error(app, "verify_saved_session provider=$id", .Auth)
+            StoreResult { note: "No se pudo verificar la sesión guardada.", bad: true }
+        },
         .NotConfigured => StoreResult { note: "Esta versión de PlayCaddy no incluye la configuración necesaria para iniciar sesión en $name." },
         .Manual => StoreResult { note: "$name requiere un token de sesión manual. Usa «Token manual»." },
         .Unsupported => StoreResult { note: "WebView2 no está disponible. Puedes usar «Token manual»." },
@@ -278,17 +293,32 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
     let desktop_stamp: Option<i64> = .None
     let full_stamp: Option<i64> = .None
     if (try installable(app)).ok() is .Some(able) { let _ = updates.send(.Installable(able.0, able.1)) }
-    app.keep_links() catch { e => std.sys.Stdio.eprintln("PlayCaddy links: $e") }
+    app.keep_links() catch { e => {
+        service_error(app, "keep_links", e)
+        std.sys.Stdio.eprintln("PlayCaddy links: $e")
+    } }
     loop {
-        app.run_plugins(mut runner) catch { e => { let _ = updates.send(.Problem(e)) } }
+        app.run_plugins(mut runner) catch { e => {
+            service_error(app, "run_plugins", e)
+            let _ = updates.send(.Problem(e))
+        } }
         let now = std.sys.Clock.now()
         let reconcile_favorite: Option<i64> = .None
         let library_result: Option<LibraryAnswer> = .None
         if now >= next_poll {
             if poll_update(mut updater, mut app) { report_update(updater, updates) }
-            app.daily_sync() catch { e => { let _ = updates.send(.Problem(e)) } }
-            app.follow_store() catch { e => { let _ = updates.send(.Problem(e)) } }
-            app.pump() catch { e => { let _ = updates.send(.Problem(e)) } }
+            app.daily_sync() catch { e => {
+                service_error(app, "daily_sync", e)
+                let _ = updates.send(.Problem(e))
+            } }
+            app.follow_store() catch { e => {
+                service_error(app, "follow_store", e)
+                let _ = updates.send(.Problem(e))
+            } }
+            app.pump() catch { e => {
+                service_error(app, "pump", e)
+                let _ = updates.send(.Problem(e))
+            } }
             next_poll = std.sys.Clock.now() + 100_000_000
         } else {
             match move work.recv_timeout(if runner.busy() { std.num.min(next_poll - now, PLUGIN_TURN) } else { next_poll - now }) {
@@ -307,6 +337,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                         report_update(updater, updates)
                     }
                     service_command(mut app, command, updates, clients) catch { e => {
+                        service_error(app, "command", e)
                         if command is .Link(.ToggleFavorite(target)) { reconcile_favorite = (try std.num.parse_i64(target)).ok() }
                         if !app.has_said() { let _ = updates.send(.Problem(e)) }
                     } }
@@ -353,7 +384,10 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
             let _ = updates.send(.Activity { drawer: app.drawer.clone(), items: app.activity() })
             let result = if mode == .Desktop { try read_overrides(app, mut desktop_stamp, updates) }
                 else { try read_overrides(app, mut full_stamp, updates) }
-            if result is .Err(e) { let _ = updates.send(.Problem(e)) }
+            if result is .Err(e) {
+                service_error(app, "read_overrides", e)
+                let _ = updates.send(.Problem(e))
+            }
             next_check = now + 500_000_000
         }
     }
@@ -542,7 +576,10 @@ priv fn uninstall_uri(app: playcaddy.app.AppRuntime, id: i64) -> Option<str> nee
 priv fn installable(app: playcaddy.app.AppRuntime) -> (Set<i64>, Set<i64>) needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
-    let rows = playcaddy.db.load_store_products(mut db) catch { _ => fail playcaddy.app.AppError.Database }
+    let rows = playcaddy.db.load_store_products(mut db) catch { _ => {
+        service_error(app, "load_store_products", .Database)
+        fail playcaddy.app.AppError.Database
+    } }
     let first: Set<i64> = []
     let able: Set<i64> = []
     let playable: Set<i64> = []

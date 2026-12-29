@@ -493,6 +493,25 @@ typedef enum flow_state {
 static volatile LONG flow = FLOW_IDLE;
 static volatile LONG profile_sequence;
 
+/* Only protocol constants, numbers and a validated DNS host cross this boundary.
+ * Do not pass a URL, callback, script result, cookie or COM message here. */
+static void auth_detail(auth_session *session, const char *reason)
+{
+    if (!session->finished) {
+        StringCchCopyA(session->result->detail, sizeof(session->result->detail), reason);
+    }
+}
+
+static void auth_hresult(auth_session *session, HRESULT hr)
+{
+    if (!session->finished) {
+        char phase[sizeof(session->result->detail)];
+        StringCchCopyA(phase, sizeof(phase), session->result->detail);
+        StringCchPrintfA(session->result->detail, sizeof(session->result->detail),
+                         "hr=0x%08lX %s", (unsigned long)hr, phase);
+    }
+}
+
 /* The first result wins: a late event must not replace a captured callback. */
 static void finish(auth_session *session, pc_status status, uint32_t os_error)
 {
@@ -528,6 +547,7 @@ static pc_status status_from_hresult(HRESULT hr)
 
 static void finish_hresult(auth_session *session, HRESULT hr)
 {
+    auth_hresult(session, hr);
     finish(session, status_from_hresult(hr), (uint32_t)hr);
 }
 
@@ -987,6 +1007,7 @@ static void capture_callback(auth_session *session, const wchar_t *text)
         return;
     }
     WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, utf8, size, NULL, NULL);
+    auth_detail(session, "callback_received");
     session->result->callback_url = utf8;
     finish(session, PC_OK, 0);
 }
@@ -1067,9 +1088,12 @@ static HRESULT STDMETHODCALLTYPE on_script(auth_handler *handler, HRESULT hr, LP
         return S_OK;
     }
     wchar_t text[MAX_URL + 1];
-    if (SUCCEEDED(hr) && session->reading && on_capture_page(session) && script_text(json, text)) {
+    bool on_page = SUCCEEDED(hr) && session->reading && on_capture_page(session);
+    if (on_page && script_text(json, text)) {
         capture_callback(session, text);
     } else {
+        auth_detail(session, on_page ? "script_empty_or_invalid" : "script_failed_or_page_changed");
+        if (FAILED(hr)) { auth_hresult(session, hr); }
         finish(session, PC_ERR_DENIED, 0);
     }
     SecureZeroMemory(text, sizeof(text));
@@ -1143,7 +1167,9 @@ static HRESULT STDMETHODCALLTYPE on_cookies(auth_handler *handler, HRESULT hr, v
     wv_cookie_list *cookies = found;
     UINT count = 0;
     if (FAILED(hr) || cookies == NULL || !session->reading || !on_capture_page(session) ||
-        FAILED(cookies->vtbl->get_Count(cookies, &count))) {
+        FAILED(hr = cookies->vtbl->get_Count(cookies, &count))) {
+        auth_detail(session, "cookies_failed_or_page_changed");
+        if (FAILED(hr)) { auth_hresult(session, hr); }
         finish(session, PC_ERR_DENIED, 0);
         return S_OK;
     }
@@ -1162,6 +1188,7 @@ static HRESULT STDMETHODCALLTYPE on_cookies(auth_handler *handler, HRESULT hr, v
     if (status == PC_OK && length > 0) {
         capture_callback(session, header);
     } else {
+        auth_detail(session, status == PC_OK ? "cookies_empty" : "cookies_invalid");
         finish(session, status == PC_OK ? PC_ERR_DENIED : status, 0);
     }
     SecureZeroMemory(header, sizeof(header));
@@ -1436,6 +1463,7 @@ static bool follow_capture(auth_session *session, wv_navigation_args *args, cons
     if (FAILED(args->vtbl->get_NavigationId(args, &id)) ||
         (rule->strict && (session->reading || (session->pending_page &&
                                                (!is_page || id != session->page_navigation))))) {
+        auth_detail(session, "capture_navigation_changed");
         finish(session, PC_ERR_DENIED, 0);
         return false;
     }
@@ -1465,6 +1493,17 @@ static void on_navigation_starting(auth_session *session, wv_navigation_args *ar
     bool allowed = !sign_in_ended(session) && /* Nothing loads any more after the end. */
                    known && is_allowed_page(session, uri, is_frame) && !is_result &&
                    !(is_callback && is_frame);
+    if (!allowed && !is_frame && !is_result && !session->finished) {
+        wchar_t host[224];
+        auth_detail(session, "nav_blocked");
+        if (known && extract_https_host(uri, host, ARRAYSIZE(host)) &&
+            host[wcsspn(host, L"abcdefghijklmnopqrstuvwxyz0123456789.-")] == L'\0') {
+            StringCchPrintfA(session->result->detail, sizeof(session->result->detail),
+                             "nav_blocked host=%ls", host);
+        } else if (FAILED(hr)) {
+            auth_hresult(session, hr);
+        }
+    }
     if (allowed && !is_frame && session->rule != NULL) {
         allowed = follow_capture(session, args, uri);
     }
@@ -1516,7 +1555,16 @@ static void on_navigation_completed(auth_session *session, wv_navigated_args *ar
     int error = 0;
     if (SUCCEEDED(args->vtbl->get_WebErrorStatus(args, &error)) &&
         error >= WV_ERROR_CERTIFICATE_FIRST && error <= WV_ERROR_CERTIFICATE_LAST) {
+        if (!session->finished) {
+            StringCchPrintfA(session->result->detail, sizeof(session->result->detail),
+                             "cert_error=%d", error);
+        }
         finish(session, PC_ERR_TLS, 0);
+    } else if (error != 0 && !session->finished && !session->pending_page &&
+               strcmp(session->result->detail, "navigate") == 0) {
+        /* A cancelled redirect must not replace the blocked host or a terminal reason. */
+        StringCchPrintfA(session->result->detail, sizeof(session->result->detail),
+                         "navigate web_error=%d", error);
     }
     if (session->closing || sign_in_ended(session) || !session->pending_page || session->reading) {
         return;
@@ -1532,9 +1580,12 @@ static void on_navigation_completed(auth_session *session, wv_navigated_args *ar
     }
     BOOL success = FALSE;
     if (FAILED(args->vtbl->get_IsSuccess(args, &success)) || !success || !on_capture_page(session)) {
+        StringCchPrintfA(session->result->detail, sizeof(session->result->detail),
+                         "capture_navigation_failed web_error=%d", error);
         finish(session, PC_ERR_DENIED, 0);
         return;
     }
+    auth_detail(session, session->rule->script != NULL ? "script" : "cookies");
     session->reading = true;
     hr = session->rule->script != NULL
              ? session->webview->vtbl->ExecuteScript(session->webview, session->rule->script,
@@ -1574,6 +1625,7 @@ static void on_process_failed(auth_session *session, wv_process_failed_args *arg
     int kind = WV_FAILED_BROWSER_EXITED;
     args->vtbl->get_ProcessFailedKind(args, &kind);
     if (kind == WV_FAILED_BROWSER_EXITED) {
+        auth_detail(session, "browser_process_failed");
         finish(session, PC_ERR_OS, ERROR_PROCESS_ABORTED);
     }
 }
@@ -1847,6 +1899,7 @@ static bool contain_browser(auth_session *session)
     bool contained = is_contained(session, process);
     CloseHandle(process);
     if (!contained) {
+        auth_detail(session, "containment_failed");
         finish(session, PC_ERR_DENIED, 0);
     }
     return contained;
@@ -1871,12 +1924,15 @@ static void start_sign_in(auth_session *session)
     if (!contain_browser(session)) {
         return;
     }
+    auth_detail(session, "restrict_settings");
     hr = restrict_settings(session->webview, session->rule);
     if (SUCCEEDED(hr)) {
+        auth_detail(session, "add_handlers");
         hr = add_handlers(session);
     }
     if (SUCCEEDED(hr)) {
         resize_browser(session);
+        auth_detail(session, "navigate");
         hr = session->webview->vtbl->Navigate(session->webview, session->start_url);
     }
     if (FAILED(hr)) {
@@ -1895,12 +1951,14 @@ static void on_environment_created(auth_session *session, wv_environment *enviro
     environment->vtbl->AddRef(environment);
     session->environment = environment;
     uint32_t error = 0;
+    auth_detail(session, "check_profile");
     pc_status status = check_profile(session, &error);
     if (status != PC_OK) {
         finish(session, status, error);
         return;
     }
     session->creating = true;
+    auth_detail(session, "create_controller");
     HRESULT hr = environment->vtbl->CreateCoreWebView2Controller(
         environment, session->window, session->handlers[ON_CONTROLLER_CREATED]);
     if (FAILED(hr)) {
@@ -2003,7 +2061,9 @@ static void create_environment(auth_session *session)
     wv_create_environment_fn create = (wv_create_environment_fn)find_export(
         session->loader, "CreateCoreWebView2EnvironmentWithOptions");
     if (create == NULL) {
-        finish(session, PC_ERR_NOT_FOUND, GetLastError());
+        DWORD error = GetLastError();
+        auth_detail(session, "loader_export_missing");
+        finish(session, PC_ERR_NOT_FOUND, error);
         return;
     }
     session->creating = true;
@@ -2495,9 +2555,11 @@ static bool prepare_session(auth_session *session)
 {
     session->loader = load_loader();
     if (session->loader == NULL || !runtime_is_installed(session->loader)) {
+        auth_detail(session, session->loader == NULL ? "loader_missing" : "runtime_missing");
         finish(session, PC_ERR_NOT_FOUND, 0);
         return false;
     }
+    auth_detail(session, "create_profile");
     pc_status status = create_profile(session);
     if (status != PC_OK) {
         /* create_profile() already set the OS error. */
@@ -2505,10 +2567,12 @@ static bool prepare_session(auth_session *session)
         session->status = status;
         return false;
     }
+    auth_detail(session, "create_handlers");
     if (!create_handlers(session)) {
         finish(session, PC_ERR_OUT_OF_MEMORY, 0);
         return false;
     }
+    auth_detail(session, "setup_job_or_window");
     if (!add_job(session) || !create_window(session)) {
         finish_last_error(session);
         return false;
@@ -2519,6 +2583,7 @@ static bool prepare_session(auth_session *session)
 static DWORD WINAPI session_thread(void *parameter)
 {
     auth_session *session = parameter;
+    auth_detail(session, "com_init");
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(hr)) {
         finish_hresult(session, hr);
@@ -2530,6 +2595,7 @@ static DWORD WINAPI session_thread(void *parameter)
     session->started = filetime_value(now);
 
     if (prepare_session(session)) {
+        auth_detail(session, "create_environment");
         create_environment(session);
         wait_for_sign_in(session);
     }
@@ -2578,6 +2644,7 @@ pc_status pc_webview_auth_run(const pc_webview_auth_options *options,
     *result = (pc_webview_auth_result){0};
     result->profile_deleted = true; /* Until one is created. */
     if (!options_are_valid(options)) {
+        StringCchCopyA(result->detail, sizeof(result->detail), "invalid_options");
         return PC_ERR_INVALID_ARG;
     }
     if (InterlockedCompareExchange(&flow, FLOW_RUNNING, FLOW_IDLE) != FLOW_IDLE) {
@@ -2591,6 +2658,7 @@ pc_status pc_webview_auth_run(const pc_webview_auth_options *options,
         session->rule = capture_rule_of(options);
         session->result = result;
         session->os_error = os_error;
+        auth_detail(session, "start_thread");
         run_session(session);
         status = session->status;
         pc_free(session);

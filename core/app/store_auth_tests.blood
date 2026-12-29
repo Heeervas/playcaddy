@@ -1,5 +1,9 @@
 namespace playcaddy.app
 
+priv layer IgnoreAuth: AuthTrace {
+    fn event(_message: str, _failed: bool) {}
+}
+
 priv const LOGIN_STATE: str = "0123456789abcdefghijklm"
 priv const TEST_EXPIRY: str = "1970-01-01T01:00:00Z"
 priv const NPSSO: str = "Fixture0Fixture1Fixture2Fixture3Fixture4Fixture5Fixture6Fixture7"
@@ -14,7 +18,7 @@ priv layer LoginWindow(move result: BrowserPlan): PluginKeys needs { PluginKeys 
             verifier: std.Redacted.new("verifier-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ") })
     }
     fn store_client(_id: str) -> str { "public-id" }
-    fn webview(id: str, url: str, callback: str, _title: str) -> SignInWindow {
+    fn webview(id: str, url: str, callback: str, _title: str, mut _detail: str) -> SignInWindow {
         assert callback == "playcaddy://auth/$id" && url.starts_with("https://")
         assert url.contains("&state=$LOGIN_STATE") && url.contains("client_id=public-id&") && !url.contains("verifier")
         if id is "xbox" | "ea" { assert url.contains("response_type=token&") }
@@ -106,7 +110,7 @@ priv fn check_login(id: str, expected: str) fails { AppError, StoreSignInOutcome
 
 priv fn check_envelope(id: str, expected: str, until: str = TEST_EXPIRY) needs { PluginKeys } fails { AppError, StoreSignInOutcome } {
     let .Some(spec) = playcaddy.auth.store_auth_spec(id) else { fail AppError.Auth }
-    provide { LoginWeb, std.sys.Clock.Fixed } {
+    provide { LoginWeb, std.sys.Clock.Fixed, IgnoreAuth } {
         let result = authorize_store(spec)?
         let bytes = seal_session(spec, result.token, result.expires_at, EPOCH)?
         assert !std.text.from_utf8_lossy(bytes).contains(expected)
@@ -150,7 +154,7 @@ test "pr7c: cancellation, timeout, cleanup failure and wrong state never reach H
         let cases: Vec<(BrowserPlan, StoreSignInOutcome)> = [(.Cancelled, .Cancelled), (.TimedOut, .TimedOut), (.Unsupported, .Unsupported),
             (.CleanupFailed, .CleanupFailed), (.WrongState, .Failed)]
         for (window, reason) in cases {
-            provide { NoSeal, LoginWindow(window), RefusedExchange(0), std.sys.Clock.Fixed } {
+            provide { NoSeal, LoginWindow(window), RefusedExchange(0), std.sys.Clock.Fixed, IgnoreAuth } {
                 assert (try authorize_store(spec)).err() == .Some(reason)
             }
         }
@@ -160,14 +164,14 @@ test "pr7c: cancellation, timeout, cleanup failure and wrong state never reach H
 test "pr7c: redirects, bad JSON, invalid credentials and impossible expiry return only a category" {
     let .Some(spec) = playcaddy.auth.store_auth_spec("gog") else { fail AppError.Auth }
     for scenario in 1u32..=8 {
-        provide { NoSeal, LoginWindow(.Success), RefusedExchange(scenario), std.sys.Clock.Fixed } {
+        provide { NoSeal, LoginWindow(.Success), RefusedExchange(scenario), std.sys.Clock.Fixed, IgnoreAuth } {
             assert (try authorize_store(spec)).err() == .Some(.Failed)
         }
     }
 }
 
 test "pr21: without a browser no store sign-in is manual or unconfigured, and none reaches HTTP" {
-    provide { NoSeal, RefusedExchange(0), std.sys.Clock.Fixed } {
+    provide { NoSeal, RefusedExchange(0), std.sys.Clock.Fixed, IgnoreAuth } {
         for id in ALL_STORES {
             let .Some(spec) = playcaddy.auth.store_auth_spec(id) else { fail AppError.Auth }
             assert (try authorize_store(spec)).err() == .Some(.Unsupported)
@@ -181,7 +185,7 @@ test "pr21: without a browser no store sign-in is manual or unconfigured, and no
 @tag("db_native")
 test "pr7c: runtime writes a sealed profile only on success" {
     let app = auth_app()?
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, TestKeys, LoginWeb } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, IgnoreAuth, TestKeys, LoginWeb } {
         std.sys.Fs.make_dir_all(app.root)?
         for id in ["ea", "gog", "epic", "playstation", "xbox"] {
             provide { LoginWindow(.Success) } { assert app.run_store_signin(id) == .Connected }
@@ -201,7 +205,7 @@ priv layer DesktopWindow(move result: BrowserPlan): PluginKeys needs { PluginKey
         assert id is "gog" | "epic" | "playstation"
         .Some(std.Redacted.new("fixture-client-auth"))
     }
-    fn webview(id: str, url: str, callback: str, _title: str) -> SignInWindow {
+    fn webview(id: str, url: str, callback: str, _title: str, mut _detail: str) -> SignInWindow {
         assert !url.contains("fixture-client-auth") && !url.contains("playcaddy:")
         match result {
             .Cancelled => return .Cancelled,
@@ -267,7 +271,7 @@ test "pr7d: cancellation, timeout, cleanup failure or unexpected state prevents 
         let cases: Vec<(BrowserPlan, StoreSignInOutcome)> = [(.Cancelled, .Cancelled), (.TimedOut, .TimedOut), (.Unsupported, .Unsupported),
             (.CleanupFailed, .CleanupFailed), (.WrongState, .Failed)]
         for (window, reason) in cases {
-            provide { NoSeal, DesktopWindow(window), RefusedExchange(0), std.sys.Clock.Fixed } {
+            provide { NoSeal, DesktopWindow(window), RefusedExchange(0), std.sys.Clock.Fixed, IgnoreAuth } {
                 assert (try authorize_store(spec)).err() == .Some(reason)
             }
         }
@@ -275,40 +279,44 @@ test "pr7d: cancellation, timeout, cleanup failure or unexpected state prevents 
 }
 
 test "pr7d: reject lookalike or ambiguous callbacks" {
-    let callback = "https://embed.gog.com/on_login_success"
-    for text in ["$callback.bad?code=example", "$callback?code=fixture&code=other", "$callback?error=x&code=fixture", "$callback?code=fixture#extra"] {
-        assert (try gog_code(std.Redacted.new(text.clone()))).is_err()
-    }
-    for text in [r#"{"authorizationCode":"fixture","authorizationCode":"other"}"#, "null", "{}", r#"{"authorizationCode":"fixture"} trailing"#] {
-        assert (try desktop_exchange("epic", "", std.Redacted.new(text.clone()), std.Redacted.new("fixture"))).is_err()
-    }
-    provide { std.sys.Clock.Fixed } {
-        let prefix = "https://www.ea.com/"
-        for text in ["$prefix?access_token=fixture", "$prefix#access_token=fixture", "$prefix#access_token=fixture&access_token=other&expires_in=1",
-            "${prefix}x#access_token=fixture&expires_in=1", "$prefix#access_token=fixture&expires_in=1&error=x"] {
-            assert (try parse_fragment("ea", std.Redacted.new(text.clone()), prefix, "")).is_err()
+    provide { IgnoreAuth } {
+        let callback = "https://embed.gog.com/on_login_success"
+        for text in ["$callback.bad?code=example", "$callback?code=fixture&code=other", "$callback?error=x&code=fixture", "$callback?code=fixture#extra"] {
+            assert (try gog_code(std.Redacted.new(text.clone()))).is_err()
+        }
+        for text in [r#"{"authorizationCode":"fixture","authorizationCode":"other"}"#, "null", "{}", r#"{"authorizationCode":"fixture"} trailing"#] {
+            assert (try desktop_exchange("epic", "", std.Redacted.new(text.clone()), std.Redacted.new("fixture"))).is_err()
+        }
+        provide { std.sys.Clock.Fixed } {
+            let prefix = "https://www.ea.com/"
+            for text in ["$prefix?access_token=fixture", "$prefix#access_token=fixture", "$prefix#access_token=fixture&access_token=other&expires_in=1",
+                "${prefix}x#access_token=fixture&expires_in=1", "$prefix#access_token=fixture&expires_in=1&error=x"] {
+                assert (try parse_fragment("ea", std.Redacted.new(text.clone()), prefix, "")).is_err()
+            }
         }
     }
 }
 
 test "pr7d: pin request methods, credentials and paths before serializing redacted fields" {
-    let callback = "https://embed.gog.com/on_login_success"
-    let req = desktop_exchange("gog", "https://auth.gog.com/token", std.Redacted.new("$callback?code=example"), std.Redacted.new("fixture"))?
-    assert allowed_store_request(req)
-    for url in ["https://auth.gog.com.evil.example/token", "http://auth.gog.com/token", "https://auth.gog.com/token?next=x", playcaddy.auth.XBOX_USER] {
-        assert !allowed_store_request(WebRequest { url: url.clone(), ..req.clone() })
+    provide { IgnoreAuth } {
+        let callback = "https://embed.gog.com/on_login_success"
+        let req = desktop_exchange("gog", "https://auth.gog.com/token", std.Redacted.new("$callback?code=example"), std.Redacted.new("fixture"))?
+        assert allowed_store_request(req)
+        for url in ["https://auth.gog.com.evil.example/token", "http://auth.gog.com/token", "https://auth.gog.com/token?next=x", playcaddy.auth.XBOX_USER] {
+            assert !allowed_store_request(WebRequest { url: url.clone(), ..req.clone() })
+        }
+        for method in ["PUT", "POST", "DELETE"] { assert !allowed_store_request(WebRequest { method: method.clone(), ..req.clone() }) }
+        let changed = req.clone()
+        changed.query[3].0 = "redirect_uri"
+        assert !allowed_store_request(changed)
+        let epic = desktop_exchange("epic", "https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token",
+            std.Redacted.new(r#"{"authorizationCode":"example"}"#), std.Redacted.new("fixture"))?
+        assert allowed_store_request(epic) && !std.text.show(epic.headers[0].1).contains("fixture") && !std.text.show(epic.body).contains("example")
+        assert !allowed_store_request(WebRequest { method: "GET", ..epic.clone() })
+        assert !allowed_store_request(WebRequest { url: req.url.clone(), ..epic.clone() })
+        assert !allowed_store_request(WebRequest { url: "${epic.url}/extra", ..epic.clone() })
+        assert !std.text.show(req.query[3].1).contains("example") && !std.text.show(req.address()).contains("fixture")
     }
-    for method in ["PUT", "POST", "DELETE"] { assert !allowed_store_request(WebRequest { method: method.clone(), ..req.clone() }) }
-    let changed = req.clone()
-    changed.query[3].0 = "redirect_uri"
-    assert !allowed_store_request(changed)
-    let epic = desktop_exchange("epic", "https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token",
-        std.Redacted.new(r#"{"authorizationCode":"example"}"#), std.Redacted.new("fixture"))?
-    assert allowed_store_request(epic) && !std.text.show(epic.headers[0].1).contains("fixture") && !std.text.show(epic.body).contains("example")
-    assert !allowed_store_request(WebRequest { method: "GET", ..epic.clone() })
-    assert !allowed_store_request(WebRequest { url: req.url.clone(), ..epic.clone() })
-    assert !allowed_store_request(WebRequest { url: "${epic.url}/extra", ..epic.clone() })
-    assert !std.text.show(req.query[3].1).contains("example") && !std.text.show(req.address()).contains("fixture")
 }
 
 test "pr21: PlayStation store sign-in goes from npsso to the code in Location to a JWT" { desktop_check("playstation", "ps-ticket")? }
@@ -321,7 +329,7 @@ test "pr21: Battle.net store sign-in keeps the cookies for thirty days" {
 priv layer BuiltIn(move id: str, move text: str): PluginKeys needs { PluginKeys } {
     fn store_client(_id: str) -> str { "" }
     fn desktop_auth(_id: str) -> Option<std.Redacted<str>> { .None }
-    fn webview(provider: str, _url: str, _callback: str, _title: str) -> SignInWindow {
+    fn webview(provider: str, _url: str, _callback: str, _title: str, mut _detail: str) -> SignInWindow {
         assert provider == id
         .Callback(std.Redacted.new(text.clone()))
     }
@@ -348,7 +356,7 @@ test "pr21: store sign-in uses the built-in public client when none is packaged"
         ("playstation", "{\"npsso\":\"$NPSSO\"}", "Basic MDk1MTUxNTktNzIzNy00MzcwLTliNDAtMzgwNmU2N2MwODkxOnVjUGprYTV0bnRCMktxc1A=")]
     for (id, text, sent) in cases {
         let .Some(spec) = playcaddy.auth.store_auth_spec(id) else { fail AppError.Auth }
-        provide { NoSeal, BuiltIn(id.clone(), text.clone()), BuiltInWeb(sent.clone()), std.sys.Clock.Fixed } {
+        provide { NoSeal, BuiltIn(id.clone(), text.clone()), BuiltInWeb(sent.clone()), std.sys.Clock.Fixed, IgnoreAuth } {
             let session = authorize_store(spec)?
             assert session.token.expose() == "built-in" && session.expires_at == TEST_EXPIRY
         }
@@ -359,7 +367,7 @@ test "pr21: store sign-in uses the built-in public client when none is packaged"
 /// What the window gives for `id`, with a web that must not be used.
 priv fn refused_capture(id: str, text: str) -> bool fails { AppError } {
     let .Some(spec) = playcaddy.auth.store_auth_spec(id) else { fail AppError.Auth }
-    provide { NoSeal, BuiltIn(id.clone(), text.clone()), RefusedExchange(0), std.sys.Clock.Fixed } {
+    provide { NoSeal, BuiltIn(id.clone(), text.clone()), RefusedExchange(0), std.sys.Clock.Fixed, IgnoreAuth } {
         (try authorize_store(spec)).err() == .Some(.Failed)
     }
 }
@@ -381,14 +389,14 @@ test "pr21: store sign-in refuses a page without a complete session" {
     // Valid-looking Battle.net cookies must still be rejected if the pinned account endpoint rejects them.
     let .Some(bnet) = playcaddy.auth.store_auth_spec("battlenet") else { fail AppError.Auth }
     for status in [302u32, 401u32, 403u32] {
-        provide { NoSeal, BuiltIn("battlenet", COOKIES.clone()), PsnAnswers(status, ""), std.sys.Clock.Fixed } {
+        provide { NoSeal, BuiltIn("battlenet", COOKIES.clone()), PsnAnswers(status, ""), std.sys.Clock.Fixed, IgnoreAuth } {
             assert (try authorize_store(bnet)).err() == .Some(.Failed)
         }
     }
 }
 
 test "pr21: Ubisoft store sign-in reads its dates as UTC and lasts a day without one" {
-    provide { std.sys.Clock.Fixed, RefusedExchange(0) } {
+    provide { std.sys.Clock.Fixed, IgnoreAuth, RefusedExchange(0) } {
         for (written, until) in [("", "1970-01-02T00:00:00Z"), (r#","expiration":null"#, "1970-01-02T00:00:00Z"),
             (r#","expiration":"1970-01-01T01:00:00""#, TEST_EXPIRY), (r#","expiration":"1970-01-01T03:00:00+02:00""#, TEST_EXPIRY)] {
             let session = captured_session("ubisoft", std.Redacted.new("{\"ticket\":\"ubi-ticket\"$written}"))?
@@ -410,7 +418,7 @@ test "pr21: PlayStation store sign-in takes a code only from the redirect of Son
         (302, "${playcaddy.auth.PSN_REDIRECT}.evil?code=example"), (302, "${playcaddy.auth.PSN_REDIRECT}?cid=1"), (302, "$good&code=other"),
         (302, "${playcaddy.auth.PSN_REDIRECT}?code=&code=example"), (302, "${playcaddy.auth.PSN_REDIRECT}?code="),
         (302, "$good&error=login_required"), (302, "$good#x"), (302, "${playcaddy.auth.PSN_REDIRECT}?code=a%0Ab%0Ac")]
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, IgnoreAuth } {
         provide { PsnAnswers(302, good.clone()) } { assert psn_code(reply)?.expose() == "example" }
         for (status, location) in cases {
             provide { PsnAnswers(status, location.clone()) } { assert (try psn_code(reply)).err() == .Some(.Failed) }
@@ -440,7 +448,7 @@ test "pr21: store sign-in pins Sony's code request and both Basic clients" {
 
 test "pr21: Xbox store sign-in accepts Microsoft's language number and nothing else before the fragment" {
     let callback = "https://login.live.com/oauth20_desktop.srf"
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, IgnoreAuth } {
         for text in ["$callback#access_token=fixture", "$callback?lc=1033#access_token=fixture"] {
             assert parse_fragment("xbox", std.Redacted.new(text.clone()), callback, "")?.token.expose() == "fixture"
         }
@@ -479,7 +487,7 @@ test "pr21: an Ubisoft store request carries the ticket and the application it b
 
 test "pr21: a registered client id does not replace a store sign-in that the window reads" {
     let .Some(spec) = playcaddy.auth.store_auth_spec("ubisoft") else { fail AppError.Auth }
-    provide { NoSeal, LoginWindow(.Success), BuiltIn("ubisoft", r#"{"ticket":"ubi-ticket"}"#), Registered, RefusedExchange(0), std.sys.Clock.Fixed } {
+    provide { NoSeal, LoginWindow(.Success), BuiltIn("ubisoft", r#"{"ticket":"ubi-ticket"}"#), Registered, RefusedExchange(0), std.sys.Clock.Fixed, IgnoreAuth } {
         assert authorize_store(spec)?.token.expose() == "ubi-ticket"
     }
 }

@@ -16,7 +16,7 @@ pub service PluginKeys {
     fn desktop_auth(provider: str) -> Option<std.Redacted<str>> { .None }
     /// Historical operation name. The host checks both GET and POST against store policy.
     fn store_post(request: WebRequest) -> WebReply { .NoAnswer }
-    fn webview(provider: str, url: str, callback: str, title: str) -> SignInWindow { .Unsupported }
+    fn webview(provider: str, url: str, callback: str, title: str, mut detail: str) -> SignInWindow { .Unsupported }
 }
 
 /// One field as his card shows it. `value` is empty for a secret, of which only `stored` is known.
@@ -452,8 +452,14 @@ pub fn AppRuntime.save_store_session(mut app: AppRuntime, provider: str, token: 
     needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     if app.read_only { fail AppError.InvalidAction }
     let .Some(spec) = playcaddy.auth.store_auth_spec(provider) else { fail AppError.InvalidAction }
-    let sealed = seal_session(spec, token, expires_at, std.sys.Clock.wall())?
-    commit_session(mut app, spec, .Some(sealed))?
+    let sealed = seal_session(spec, token, expires_at, std.sys.Clock.wall()) catch { e => {
+        diag(app.root, "auth", "provider=$provider seal_session error=$e", true)
+        fail e
+    } }
+    commit_session(mut app, spec, .Some(sealed)) catch { e => {
+        diag(app.root, "auth", "provider=$provider write_session error=$e", true)
+        fail e
+    } }
 }
 
 pub fn AppRuntime.clear_store_session(mut app: AppRuntime, provider: str) needs { std.sys.Fs } fails { AppError } {
@@ -529,11 +535,14 @@ pub enum SignInWindow { Callback(std.Redacted<str>), Cancelled, TimedOut, Unsupp
 /// A code is for the provider's token exchange only. Never persist one as an API session.
 pub enum SignInResult { Exchange(playcaddy.auth.Exchange), Cancelled, TimedOut, Unsupported, NotConfigured, CleanupFailed, Failed }
 
-priv fn code_signin(spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, client: str) -> SignInResult needs { PluginKeys, std.sys.Clock } {
+priv fn code_signin(spec: playcaddy.auth.StoreAuthSpec, proof: SignInProof, client: str) -> SignInResult needs { PluginKeys, std.sys.Clock, AuthTrace } {
     let broker = playcaddy.auth.Broker.new()
     let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let .Some(url) = start_store_login(mut broker, spec, proof, client, now) else { return .Failed }
-    let result = PluginKeys.webview(spec.provider, url, spec.callback_prefix, "PlayCaddy — ${spec.display_name}")
+    let .Some(url) = start_store_login(mut broker, spec, proof, client, now) else {
+        AuthTrace.event("mode=registered error=start_login_failed", true)
+        return .Failed
+    }
+    let result = login_window(spec, url, spec.callback_prefix, "registered")
     finish_store_login(mut broker, result, std.sys.Clock.wall().ns / 1_000_000_000)
 }
 
@@ -552,12 +561,15 @@ priv fn start_store_login(mut broker: playcaddy.auth.Broker, spec: playcaddy.aut
     .Some(url)
 }
 
-priv fn finish_store_login(mut broker: playcaddy.auth.Broker, result: SignInWindow, now: i64) -> SignInResult {
+priv fn finish_store_login(mut broker: playcaddy.auth.Broker, result: SignInWindow, now: i64) -> SignInResult needs { AuthTrace } {
     defer broker.cancel()
     match result {
         .Callback(callback) => {
-            let .Ok(exchange) = (try broker.consume(callback.expose(), now)) else { return .Failed }
-            .Exchange(exchange.clone())
+            let exchange = broker.consume(callback.expose(), now) catch { e => {
+                AuthTrace.event("registered_callback error=$e", true)
+                return .Failed
+            } }
+            .Exchange(exchange)
         },
         .Cancelled => .Cancelled,
         .TimedOut => .TimedOut,
