@@ -1,6 +1,7 @@
 namespace playcaddy.app
 
 priv const DEFAULTS_VERSION: str = "plugins.defaults_version"
+priv const CURRENT_DEFAULTS: str = "3"
 priv const ENABLED: str = "plugins.enabled_plugins"
 priv const DISABLED: str = "plugins.disabled_plugins"
 priv const CONSENTS: str = "plugins.trusted_worker_consents"
@@ -28,9 +29,9 @@ priv fn initial_plugins() -> (Vec<str>, Vec<str>) {
         "duplicate-hider", "duplicate-finder", "extra-metadata",
         "media-tools", "metadata-utilities", "link-utilities", "listicles", "lootlog",
         "mindgame", "now-playing", "year-in-review", "game-relations",
-        "gamepass-catalog", "check-dlc", "company-companion",
+        "gamepass-catalog", "company-companion",
         "simple-game-import", "gog-metadata", "pcgamingwiki-metadata",
-        "steam-metadata", "steam-reviews", "steam-trailers",
+        "steam-metadata", "steam-trailers",
     ]
     let workers: Vec<str> = []
     for (id, _) in WORKERS {
@@ -56,23 +57,28 @@ priv fn is_archived_v2(id: str) -> bool {
     false
 }
 
-/// One-shot v1 -> v2 upgrade: removes archived ghost IDs not installed on disk and retires the bundled
-/// Play State grant without reseeding or overwriting explicit user choices (including `[]`).
-priv fn migrate_v1_to_v2(mut tx: playcaddy.db.Database, folder: str) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
-    playcaddy.db.set_setting(mut tx, DEFAULTS_VERSION, "2")?
-    if playcaddy.db.get_setting(mut tx, ENABLED)? is .Some(raw) {
-        if (try std.json.decode<Vec<str>>(raw)) is .Ok(enabled) {
-            let kept: Vec<str> = []
-            for id in enabled {
-                if !is_archived_v2(id) || (try manifest_at(std.path.join(folder, id))).is_ok() {
-                    kept.push(id.clone())
-                }
+/// Only prune enabled IDs retired since this profile was seeded. A separately
+/// installed copy still belongs to the user, as do all explicit opt-outs.
+priv fn migrate_defaults(mut tx: playcaddy.db.Database, folder: str, version: str) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    if playcaddy.db.get_setting(mut tx, ENABLED)? is .Some(raw) && (try std.json.decode<Vec<str>>(raw)) is .Ok(enabled) {
+        let kept: Vec<str> = []
+        for id in enabled {
+            let retired = id is "check-dlc" | "steam-reviews" || (version == "1" && is_archived_v2(id))
+            if retired {
+                let .Ok(m) = (try manifest_at(std.path.join(folder, id))) else { continue }
+                if m.id != id { continue }
             }
-            if kept.len() != enabled.len() {
-                playcaddy.db.set_setting(mut tx, ENABLED, std.json.encode(kept))?
-            }
+            kept.push(id.clone())
+        }
+        if kept.len() != enabled.len() {
+            playcaddy.db.set_setting(mut tx, ENABLED, std.json.encode(kept))?
         }
     }
+    if version == "1" { retire_play_state_grant(mut tx)? }
+    playcaddy.db.set_setting(mut tx, DEFAULTS_VERSION, CURRENT_DEFAULTS)?
+}
+
+priv fn retire_play_state_grant(mut tx: playcaddy.db.Database) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     if playcaddy.db.get_setting(mut tx, BUNDLED_WORKERS)? is .Some(raw) {
         if (try std.json.decode<Vec<str>>(raw)) is .Ok(bundled) {
             let kept = bundled.filter { id => id != "play-state" }
@@ -97,15 +103,14 @@ priv fn migrate_v1_to_v2(mut tx: playcaddy.db.Database, folder: str) needs { std
 priv fn seed_plugins(mut db: playcaddy.db.Database, folder: str) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     // The marker records which defaults were seeded. Never reseed an earlier version.
     let current = playcaddy.db.get_setting(mut db, DEFAULTS_VERSION)?
-    if current.is_some() && current != .Some("1") { return }
+    if current == .Some(CURRENT_DEFAULTS) { return }
     playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
         let version = playcaddy.db.get_setting(mut tx, DEFAULTS_VERSION)?
-        if version == .Some("1") {
-            migrate_v1_to_v2(mut tx, folder)?
+        if version is .Some(previous) {
+            if previous is "1" | "2" { migrate_defaults(mut tx, folder, previous)? }
             return
         }
-        if version.is_some() { return }
-        playcaddy.db.set_setting(mut tx, DEFAULTS_VERSION, "2")?
+        playcaddy.db.set_setting(mut tx, DEFAULTS_VERSION, CURRENT_DEFAULTS)?
         // Never mistake unreadable choices or existing grants for an untouched profile.
         for key in [ENABLED, CONSENTS, DISABLED] {
             let raw = playcaddy.db.get_setting(mut tx, key)? ?? "[]"

@@ -267,4 +267,91 @@ test('search rejects invalid subjects, roles, limits and mismatched Steam record
     fails(search_art({ 'cover' }), 'Steam ha contestado con otro juego')
 end)
 
+local REVIEWS = 'steam-metadata.reviews'
+local DLC = 'steam-metadata.dlc'
+local REVIEW_URL = 'https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/?input_json=%7B%22appid%22%3A990001%2C'
+local SUMMARY = '{"review_score_desc":"Muy positivas","total_positive":1940,"total_negative":60}'
+
+test('Steam reviews and DLC coexist without applying metadata or refreshing from the page', function()
+    bought()
+    local actions = view('game.context_actions').payload.actions
+    same({ actions[1].id, actions[2].id, actions[3].id }, { ACTION, REVIEWS, DLC })
+    same(view('details.review-viewer'), nil)
+    same(view('details.check-dlc'), nil)
+    same(#asked, 0)
+    on(REVIEW_URL, '{"response":{"query_summary":' .. SUMMARY .. ',"reviews":['
+        .. '{"review":"[b]Great[/b]\\n<i>sea</i> [spoiler]yes[/spoiler]","voted_up":true,"votes_up":12},'
+        .. '{"review":"  "},{"review":"No.","voted_up":false}]}}')
+    same(press(REVIEWS).message, 'Steam: 2.000 reseñas, el 97 % positivas')
+    same(kv['reviews:990001'].good, 1940)
+    same(asked[1].auth_handle, nil)
+    same(view('details.review-viewer').payload.items, json_array({
+        { title = 'Muy positivas · 97 %', subtitle = '1.940 positivas y 60 negativas', meta = '1/1/2026' },
+        { title = 'Great sea yes', subtitle = 'Lo recomienda', meta = 'Útil para 12' },
+        { title = 'No.', subtitle = 'No lo recomienda' },
+    }))
+    same(press(DLC).message, 'Steam vende 1 extra')
+    same(#view('game.badges').payload.badges, 1)
+    web[1].body = RECORD:gsub('990002', '990003,990002')
+    same(press(DLC).message, 'Steam vende 2 extras, 1 nuevo')
+    same(view('game.badges').payload.badges, json_array({
+        { label = 'Muy positivas · 97 %' }, { label = '1 extra nuevo', tone = 'accent' },
+    }))
+    same(view('details.check-dlc').payload.rows[2].value, '1')
+    same(press(DLC).message, 'Steam vende 2 extras')
+    same(#view('game.badges').payload.badges, 1)
+    same(#asked, 4)
+    same(row.description, nil)
+    same(next(imported), nil)
+end)
+
+test('only three nonempty excerpts, cut between UTF-8 letters even in long reviews', function()
+    bought()
+    local long = '{"review":"a' .. string.rep('ñ', 400) .. '","voted_up":true}'
+    on(REVIEW_URL, '{"query_summary":' .. SUMMARY .. ',"reviews":[' .. string.rep(long .. ',', 9) .. long .. ']}')
+    same(press(REVIEWS).ok, true)
+    local items = view('details.review-viewer').payload.items
+    same(#items, 4)
+    same(items[2].title, 'a' .. string.rep('ñ', 139) .. '…')
+end)
+
+test('no reviews, malformed totals and a missing record never overwrite a good answer', function()
+    bought()
+    on(REVIEW_URL, '{"query_summary":' .. SUMMARY .. '}')
+    same(press(REVIEWS).ok, true)
+    for _, body in ipairs({ '{}', '{"query_summary":{"total_positive":7,"total_negative":-1}}',
+        '{"query_summary":{"total_positive":0,"total_negative":0},"reviews":[]}' }) do
+        web[2].body = body
+        same(press(REVIEWS).ok, false)
+        same(view('game.badges').payload.badges[1].label, 'Muy positivas · 97 %')
+    end
+end)
+
+test('only a Steam library ID enables store-specific actions, not a link or another store', function()
+    bought()
+    row.sources[2] = nil
+    row.links = json_array({ { name = 'Steam', url = 'https://store.steampowered.com/app/990001' } })
+    same(#view('game.context_actions').payload.actions, 1)
+    same(press(REVIEWS).ok, false)
+    same(press(DLC).ok, false)
+    same(#asked, 0)
+end)
+
+test('a missing Steam DLC field means none, but a bad list or failed read keeps the last check', function()
+    bought()
+    same(press(DLC).ok, true)
+    for _, value in ipairs({ '{}', 'false', '[{}]', '[0]', '[1.5]' }) do
+        web[1].body = RECORD:gsub('%[990002%]', value)
+        same(press(DLC).ok, false, value)
+        same(view('details.check-dlc').payload.rows[1].value, '1')
+    end
+    web[1].body = RECORD:gsub('"dlc":%[990002%],', '')
+    refused['kv.get'] = function(p) return p.key == 'extras:7' and 'failed' end
+    same(press(DLC).ok, false)
+    same(kv['extras:7'].ids, json_array({ '990002' }))
+    refused = {}
+    same(press(DLC).message, 'Steam no vende extras de este juego')
+    same(view('details.check-dlc').payload.rows[1].value, 'Ninguno')
+end)
+
 finish_tests()

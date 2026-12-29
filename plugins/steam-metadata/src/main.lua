@@ -11,13 +11,17 @@ local KEEP = {
     categories = true, description = true, metacritic = true, score = true, background_raw = true,
 }
 
-local function details(app)
-    if not app:match('^[1-9]%d*$') or #app > 10 or tonumber(app) > 4294967295 then
+local function valid_app(app)
+    return #app <= 10 and app:match('^[1-9]%d*$') and tonumber(app) <= 4294967295
+end
+
+local function details(app, fields)
+    if not valid_app(app) then
         caddy.stop('El número del juego en Steam no es válido')
     end
     -- The record comes under the app's own number.
     local keep = { [app] = true }
-    for name in pairs(KEEP) do
+    for name in pairs(fields or KEEP) do
         keep[name] = true
     end
     local body = caddy.fetch({ url = STORE .. 'appdetails?l=english&cc=US&appids=' .. app }, keep)
@@ -132,15 +136,188 @@ end
 function metadata_resolve(raw)
     return caddy.answer(raw, refresh)
 end
-job_run, action_invoke = metadata_resolve, metadata_resolve
+
+local function owned_id(game)
+    local id = caddy.store_id(game, 'steam-library')
+    if id and valid_app(id) then return id end
+end
+
+local REVIEW_FIELDS = {
+    response = true, query_summary = true, review_score_desc = true, total_positive = true, total_negative = true,
+    reviews = true, review = true, votes_up = true, voted_up = true,
+}
+-- Every language, reviews of any copy, the most helpful first.
+local ASK = '{"appid":%s,"languages":["all"],"purchase_type":1,"num_per_page":10,"display_language":"spanish"}'
+
+local function prefix(text, limit)
+    while text:byte(limit + 1) >= 128 and text:byte(limit + 1) < 192 do
+        limit = limit - 1
+    end
+    return text:sub(1, limit)
+end
+
+-- Plain text on one line, without the marks of Steam's own format, cut between letters.
+local function excerpt(text)
+    if type(text) ~= 'string' then return '' end
+    -- Bound pattern work before stripping markup, even for very long reviews.
+    if #text > 512 then text = prefix(text, 512) end
+    text = text:gsub('%[/?%a[^%]%s]*%]', ' '):gsub('%[%*%]', ' '):gsub('</?%a[^<>]*>', ' ')
+        :gsub('[<>%c]', ' '):gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '')
+    text = caddy.plain(text)
+    if #text <= 280 then
+        return text
+    end
+    return prefix(text, 280) .. '…'
+end
+
+local function top_reviews(reviews)
+    local out = caddy.list()
+    for _, review in ipairs(caddy.is_list(reviews) and reviews or {}) do
+        if #out == 3 then break end
+        local text = caddy.is_object(review) and excerpt(review.review)
+        if text and text ~= '' then
+            out[#out + 1] = { text = text, good = review.voted_up == true, votes = tonumber(review.votes_up) or 0 }
+        end
+    end
+    return out
+end
+
+local function refresh_reviews(game, app)
+    local body = caddy.fetch({ url = 'https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/?input_json='
+        .. caddy.url_encode(string.format(ASK, app)) }, REVIEW_FIELDS)
+    body = body and type(body.response) == 'table' and body.response or body
+    local totals = body and body.query_summary
+    if type(totals) ~= 'table' then
+        caddy.stop('Steam no tiene reseñas de este juego')
+    end
+    local good, bad = tonumber(totals.total_positive or 0), tonumber(totals.total_negative or 0)
+    if not good or not bad or good < 0 or bad < 0 or good % 1 ~= 0 or bad % 1 ~= 0 then
+        caddy.stop('Steam ha contestado algo que no se entiende')
+    end
+    if good + bad == 0 then
+        caddy.stop('nadie ha escrito todavía una reseña de este juego en Steam')
+    end
+    caddy.store('reviews:' .. app, {
+        summary = excerpt(totals.review_score_desc), good = good, bad = bad, at = caddy.now(), top = top_reviews(body.reviews),
+    })
+    return caddy.finish(game, 'Steam: ' .. caddy.thousands(good + bad) .. ' reseñas, el ' .. math.floor(100 * good / (good + bad) + 0.5) .. ' % positivas')
+end
+
+local function known_reviews(app)
+    local data = app and caddy.load('reviews:' .. app)
+    if type(data) ~= 'table' or not data.good or data.good + data.bad == 0 then
+        return nil
+    end
+    local percent = math.floor(100 * data.good / (data.good + data.bad) + 0.5) .. ' %'
+    return data, data.summary ~= '' and data.summary .. ' · ' .. percent or percent .. ' positivas'
+end
+
+local function review_list(game)
+    local data, label = known_reviews(owned_id(game))
+    if not data then
+        return nil
+    end
+    local items = { { title = label, subtitle = caddy.thousands(data.good) .. ' positivas y ' .. caddy.thousands(data.bad) .. ' negativas',
+        meta = caddy.day(data.at) } }
+    for _, review in ipairs(type(data.top) == 'table' and data.top or {}) do
+        items[#items + 1] = { title = review.text, subtitle = review.good and 'Lo recomienda' or 'No lo recomienda',
+            meta = review.votes > 0 and 'Útil para ' .. caddy.thousands(review.votes) or nil }
+    end
+    return 'list', { items = items }
+end
+
+-- Store-specific history: a changed store ID starts a new baseline, not a sale.
+local function known_extras(game, id)
+    local data, reason = caddy.recall(game, 'extras')
+    if reason then return nil, reason end
+    if caddy.is_object(data) and data.product == id and caddy.is_list(data.ids) then return data end
+end
+
+local function count(n, one, many)
+    return caddy.thousands(n) .. ' ' .. (n == 1 and one or many)
+end
+
+local function check_dlc(game, id)
+    local before, reason = known_extras(game, id)
+    if reason then caddy.stop(caddy.explain(reason, 'No se ha podido leer la lista anterior de extras'), reason) end
+    local list = details(id, { success = true, data = true, steam_appid = true, dlc = true }).dlc
+    if list == nil then list = caddy.list() end
+    local invalid = 'La lista de extras ha llegado mal; se queda la que había'
+    if not caddy.is_list(list) then caddy.stop(invalid) end
+    local ids, seen, fresh = caddy.list(), {}, 0
+    if before then
+        for _, old in ipairs(before.ids) do seen[old] = true end
+    end
+    for _, number in ipairs(list) do
+        if type(number) ~= 'number' or number <= 0 or number > 4294967295 or number % 1 ~= 0 then
+            caddy.stop(invalid)
+        end
+        local extra = string.format('%d', number)
+        ids[#ids + 1] = extra
+        if before and not seen[extra] then fresh = fresh + 1 end
+    end
+    caddy.remember(game, 'extras', { shop = 'Steam', product = id, ids = ids, fresh = fresh, at = caddy.now() })
+    if #ids == 0 then return caddy.finish(game, 'Steam no vende extras de este juego') end
+    local line = 'Steam vende ' .. count(#ids, 'extra', 'extras')
+    if fresh > 0 then line = line .. ', ' .. count(fresh, 'nuevo', 'nuevos') end
+    return caddy.finish(game, line)
+end
+
+local function dlc_rows(game)
+    local id = owned_id(game)
+    local data = id and known_extras(game, id)
+    if not data then return end
+    local rows = { { label = 'Extras en Steam', value = #data.ids > 0 and caddy.thousands(#data.ids) or 'Ninguno' } }
+    if data.fresh > 0 then
+        rows[#rows + 1] = { label = 'Nuevos desde la vez anterior', value = caddy.thousands(data.fresh) }
+    end
+    rows[#rows + 1] = { label = 'Última consulta', value = caddy.day(data.at) }
+    return 'metadata-rows', { rows = rows }
+end
+
+local function invoke(p)
+    if p.action_id == 'steam-metadata.refresh' then return refresh(p) end
+    local game = caddy.game(p)
+    local id = owned_id(game) or caddy.stop('Este juego no es de tu biblioteca de Steam')
+    if p.action_id == 'steam-metadata.reviews' then return refresh_reviews(game, id) end
+    if p.action_id == 'steam-metadata.dlc' then return check_dlc(game, id) end
+    caddy.stop('Acción desconocida')
+end
+
+function action_invoke(raw) return caddy.answer(raw, invoke) end
+job_run = metadata_resolve
+
+local function actions(game)
+    local owned = owned_id(game)
+    if not owned and not (game.name and (caddy.metadata.on_pc(game) or linked_app(game))) then return end
+    local buttons = { { id = 'steam-metadata.refresh', label = 'Traer los datos de Steam' } }
+    if owned then
+        buttons[#buttons + 1] = { id = 'steam-metadata.reviews', label = 'Traer las reseñas de Steam' }
+        buttons[#buttons + 1] = { id = 'steam-metadata.dlc', label = 'Comprobar qué extras vende Steam' }
+    end
+    return 'actions', { actions = buttons }
+end
+
+local function badges(game)
+    local id = owned_id(game)
+    if not id then return end
+    local out = {}
+    local _, label = known_reviews(id)
+    if label then out[1] = { label = label } end
+    local data = known_extras(game, id)
+    if data and data.fresh > 0 then
+        local badge = { label = count(data.fresh, 'extra nuevo', 'extras nuevos'), tone = 'accent' }
+        out[#out + 1] = badge
+    end
+    if #out > 0 then return 'badges', { badges = out } end
+end
 
 function ui_resolve(raw)
     return caddy.show(raw, {
-        ['game.context_actions'] = function(game)
-            if game.name and (caddy.metadata.on_pc(game) or caddy.store_id(game, 'steam-library') or linked_app(game)) then
-                return caddy.button('steam-metadata.refresh', 'Traer los datos de Steam')
-            end
-        end,
+        ['game.context_actions'] = actions,
+        ['game.badges'] = badges,
+        ['details.check-dlc'] = dlc_rows,
+        ['details.review-viewer'] = review_list,
         ['settings.steam-metadata'] = caddy.totals,
     })
 end
