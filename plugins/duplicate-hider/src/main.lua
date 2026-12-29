@@ -48,8 +48,9 @@ end
 
 local FIELDS = {'name', 'store', 'release_date', 'is_installed', 'is_hidden', 'is_favorite', 'effective_playtime_s'}
 local function copy(game)
+    local secs = math.max(0, math.floor(tonumber(game.effective_playtime_s) or 0))
     return {id = game.id, rank = ranks[game.store] or ranks.other, installed = game.is_installed == true,
-        hidden = game.is_hidden == true, favorite = game.is_favorite == true, seconds = game.effective_playtime_s or 0, year = year_of(game)}
+        hidden = game.is_hidden == true, favorite = game.is_favorite == true, seconds = secs, year = year_of(game)}
 end
 
 -- A copy he hid himself never goes first: the game would disappear from the library.

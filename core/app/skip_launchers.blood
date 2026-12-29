@@ -2,6 +2,27 @@ namespace playcaddy.app
 
 pub const SKIP_LAUNCHERS: str = "launch.skip_store_launchers"
 pub const AUTO_CLOSE: str = "launch.auto_close_clients"
+pub const AUTO_CLOSE_STORES: str = "launch.auto_close_stores"
+pub const AUTO_CLOSE_GRACE_S: str = "launch.auto_close_grace_s"
+pub const AUTO_CLOSE_MIN_SESSION_S: str = "launch.auto_close_min_session_s"
+
+pub const DEFAULT_AUTO_CLOSE_GRACE_S: u64 = 60
+pub const DEFAULT_AUTO_CLOSE_MIN_SESSION_S: u64 = 120
+
+/// Two-tick I/O activity window and active-download veto threshold (256 KiB / 2 s = 128 KiB/s).
+priv const IO_SAMPLE_WINDOW_NS: u64 = 2 * SECOND
+priv const ACTIVE_IO_THRESHOLD_BYTES: u64 = 256 * 1024
+
+pub struct AutoCloseConfig {
+    pub enabled: bool = false,
+    pub stores: Vec<str> = ["steam", "epic", "gog", "ea", "ubisoft", "battlenet"],
+    pub grace_s: u64 = DEFAULT_AUTO_CLOSE_GRACE_S,
+    pub min_session_s: u64 = DEFAULT_AUTO_CLOSE_MIN_SESSION_S,
+}
+
+priv fn AutoCloseConfig.allows_store(c: AutoCloseConfig, store_id: str) -> bool {
+    c.enabled && c.stores.any({ s => s.ascii_lower_str() == store_id })
+}
 
 priv fn skip_launchers(mut db: playcaddy.db.Database) -> bool needs { std.sys.Fs } {
     let value = playcaddy.db.get_setting(mut db, SKIP_LAUNCHERS) ?? return false
@@ -13,7 +34,26 @@ priv fn skip_setting(value: Option<str>) -> bool {
 }
 
 priv fn auto_close(mut db: playcaddy.db.Database) -> bool needs { std.sys.Fs } {
-    (playcaddy.db.get_setting(mut db, AUTO_CLOSE) ?? .None) == .Some("true")
+    load_auto_close_config(mut db).enabled
+}
+
+pub fn load_auto_close_config(mut db: playcaddy.db.Database) -> AutoCloseConfig needs { std.sys.Fs } {
+    let config = AutoCloseConfig {}
+    if (playcaddy.db.get_setting(mut db, AUTO_CLOSE) ?? .None) is .Some(raw) {
+        config.enabled = std.json.decode<bool>(raw) ?? false
+    }
+    if (playcaddy.db.get_setting(mut db, AUTO_CLOSE_STORES) ?? .None) is .Some(raw) {
+        if (try std.json.decode<Vec<str>>(raw)).ok() is .Some(list) {
+            config.stores = [s.trim().ascii_lower_str() for s in list if !s.trim().is_empty()]
+        }
+    }
+    if (playcaddy.db.get_setting(mut db, AUTO_CLOSE_GRACE_S) ?? .None) is .Some(raw) {
+        if (try std.json.decode<u64>(raw)).ok() is .Some(v) { config.grace_s = v }
+    }
+    if (playcaddy.db.get_setting(mut db, AUTO_CLOSE_MIN_SESSION_S) ?? .None) is .Some(raw) {
+        if (try std.json.decode<u64>(raw)).ok() is .Some(v) { config.min_session_s = v }
+    }
+    config
 }
 
 /// Imported and plugin actions precede store_plan. Upgrade only a plain play link for the same installed game.
@@ -156,6 +196,90 @@ priv fn steam_path(path: str) -> bool {
         && (std.path.file_name(path) ?? "").ascii_lower_str() == "steam.exe"
 }
 
+priv const ALL_STORE_CLIENTS: [(str, str, str); 6] = [
+    ("steam", "Steam", "steam.exe"),
+    ("epic", "Epic Games", "epicgameslauncher.exe"),
+    ("gog", "GOG Galaxy", "galaxyclient.exe"),
+    ("ea", "EA App", "eadesktop.exe"),
+    ("ubisoft", "Ubisoft Connect", "upc.exe"),
+    ("battlenet", "Battle.net", "battle.net.exe"),
+]
+
+priv fn store_client_exe(store_id: str) -> str {
+    for (id, _, exe) in ALL_STORE_CLIENTS { if id == store_id { return exe.clone() } }
+    ""
+}
+
+priv fn store_display_name(store_id: str) -> str {
+    for (id, label, _) in ALL_STORE_CLIENTS { if id == store_id { return label.clone() } }
+    store_id.clone()
+}
+
+priv fn store_id_for_plan(plan: playcaddy.launch.LaunchPlan) -> Option<str> {
+    let .UriScheme { scheme, uri } = plan.target else { return .None }
+    match scheme {
+        "steam" => {
+            let parts = uri.split("/")
+            let id = parts.get_cloned(3)?
+            if starts_game("Steam", id, uri) { .Some("steam") } else { .None }
+        },
+        "steam-silent" => if silent_appid(uri).is_some() { .Some("steam") } else { .None },
+        "com.epicgames.launcher" => .Some("epic"),
+        "goggalaxy" => .Some("gog"),
+        "origin" | "origin2" | "ea" => .Some("ea"),
+        "uplay" => .Some("ubisoft"),
+        "battlenet" => .Some("battlenet"),
+        _ => .None,
+    }
+}
+
+priv fn is_store_client_path(plain: str) -> bool {
+    for (_, _, exe) in ALL_STORE_CLIENTS {
+        if plain.ends_with("\\$exe") { return true }
+    }
+    false
+}
+
+priv fn store_helper_exes(store_id: str) -> Vec<str> {
+    match store_id {
+        "steam" => ["steamwebhelper.exe", "steamservice.exe"],
+        "epic" => ["epicwebhelper.exe", "epicgameslauncher.exe"],
+        "gog" => ["galaxyclient helper.exe", "galaxycommunication.exe", "gogdl.exe"],
+        "ea" => ["eabackgroundservice.exe", "ealocalhostsvc.exe", "eaconnect_microsoft.exe"],
+        "ubisoft" => ["ubisoftgamelauncher.exe", "ubisoftgamelauncher64.exe", "uplaywebcore.exe"],
+        "battlenet" => ["agent.exe", "battle.net helper.exe"],
+        _ => [],
+    }
+}
+
+/// Identifies a desktop store client that was NOT running before PlayCaddy dispatched the game.
+priv struct IdleStoreClient {
+    store_id: str,
+    expected_exe: Option<str> = .None,
+    direct_dispatch: bool = false,
+}
+
+priv fn matches_idle_client(idle: IdleStoreClient, plain: str) -> bool {
+    let exe = store_client_exe(idle.store_id)
+    if exe.is_empty() || !plain.ends_with("\\$exe") { return false }
+    if idle.expected_exe is .Some(expected) { plain == plain_path(expected) } else { true }
+}
+
+@derive(Copy, Eq)
+pub enum CloseStage {
+    WaitingGrace { until_ns: u64 },
+    SamplingIo { first: ProcessIoCounters, sample_at_ns: u64 },
+}
+
+pub struct PendingClientClose {
+    pub store_id: str,
+    pub stage: CloseStage,
+}
+
+priv fn has_pending_client_close(app: AppRuntime) -> bool {
+    app.woke_store is .Some(w) && w.pending_close.is_some()
+}
+
 /// The process snapshot belongs to the service thread (or the headless loop), not the window's spawn bridge.
 pub layer GameHost.WithSteam: GameHost needs { GameHost, Programs, Packages } {
     fn steam_status() -> Option<(str, Option<i64>)> {
@@ -169,6 +293,38 @@ pub layer GameHost.WithSteam: GameHost needs { GameHost, Programs, Packages } {
             started = .Some(p.started_ns)
         }
         .Some((exe, started))
+    }
+    fn store_client_status(store_id: str) -> Option<Option<RunningProgram>> {
+        let exe_name = store_client_exe(store_id)
+        if exe_name.is_empty() { return .None }
+        let running = Programs.running() ?? return .None
+        if store_id == "steam" {
+            let expected = Packages.steam_exe()?
+            let found: Option<RunningProgram> = .None
+            for p in running {
+                let path = plain_path(p.path)
+                if !path.ends_with("\\steam.exe") { continue }
+                if found.is_some() || path != plain_path(expected) { return .None }
+                found = .Some(p.clone())
+            }
+            return .Some(found)
+        }
+        let found: Option<RunningProgram> = .None
+        for p in running {
+            if plain_path(p.path).ends_with("\\$exe_name") {
+                found = .Some(p.clone())
+                break
+            }
+        }
+        .Some(found)
+    }
+    fn stop_active(force: bool) -> StopOutcome {
+        if !force {
+            if GameHost.active_child_info() is .Some((pid, path)) && pid > 0 {
+                let _ = Programs.close_window(pid, 0, path)
+            }
+        }
+        GameHost.stop_active(force)
     }
     ..
 }
@@ -185,10 +341,33 @@ priv fn idle_client(plan: playcaddy.launch.LaunchPlan, enabled: bool) -> Option<
     if started.is_none() { .Some(path) } else { .None }
 }
 
+priv fn idle_store_client(plan: playcaddy.launch.LaunchPlan, config: AutoCloseConfig) -> Option<IdleStoreClient> needs { GameHost } {
+    let store_id = store_id_for_plan(plan)?
+    if !config.allows_store(store_id) { return .None }
+    if store_id == "steam" {
+        let (path, started) = GameHost.steam_status()?
+        if started.is_some() { return .None }
+        let direct = plan.target is .UriScheme { scheme: "steam-silent", .. }
+        return .Some(IdleStoreClient { store_id: "steam", expected_exe: .Some(path), direct_dispatch: direct })
+    }
+    let running = GameHost.store_client_status(store_id)?
+    if running.is_some() { return .None }
+    .Some(IdleStoreClient { store_id, expected_exe: .None, direct_dispatch: false })
+}
+
 /// Only claim the process created during dispatch. A late start (including an asynchronous URI) is not proof of ownership.
 priv fn woken_client(steam: Option<RunningProgram>, asked: i64, dispatched: i64) -> Option<RunningProgram> {
     let p = steam.clone()?
     if p.started_ns <= 0 || p.started_ns < asked || p.started_ns > dispatched { return .None }
+    .Some(p)
+}
+
+priv fn woken_store_client(client: Option<RunningProgram>, idle: IdleStoreClient, asked: i64, dispatched: i64, game_started: i64) -> Option<RunningProgram> {
+    let p = client.clone()?
+    let upper = if idle.direct_dispatch { std.num.min(game_started, dispatched) } else { game_started }
+    if p.started_ns <= 0 || p.started_ns < asked || p.started_ns > upper { return .None }
+    if !matches_idle_client(idle, plain_path(p.path)) { return .None }
+    p.store_id = idle.store_id.clone()
     .Some(p)
 }
 
@@ -207,9 +386,134 @@ priv fn shutdown_if_owned(woke: RunningProgram, enabled: bool) -> Option<playcad
     shutdown_store_client_plan("Steam", .Some(exe))
 }
 
-priv fn close_woken_store(mut app: AppRuntime, mut db: playcaddy.db.Database) needs { std.sys.Fs, GameHost } {
-    let .Some(woke) = std.mem.take(mut app.woke_store) else { return }
-    if shutdown_if_owned(woke, auto_close(mut db)) is .Some(plan) {
-        if (try GameHost.start(plan)).is_err() { app.said = .Some("No se pudo cerrar Steam.") }
+priv fn same_running_instance(woke: RunningProgram, candidate: RunningProgram) -> bool {
+    if candidate.started_ns != woke.started_ns || plain_path(candidate.path) != plain_path(woke.path) {
+        return false
     }
+    if woke.pid > 0 && candidate.pid != woke.pid { return false }
+    true
+}
+
+priv fn collect_client_io_pids(client: RunningProgram, store_id: str, running: [RunningProgram]) -> Vec<u32> {
+    let pids: Vec<u32> = []
+    if client.pid > 0 { pids.push(client.pid) }
+    let helpers = store_helper_exes(store_id)
+    for p in running {
+        if p.pid == 0 || pids.contains(p.pid) { continue }
+        let is_direct_child = client.pid > 0 && p.parent_pid == client.pid
+        let plain = plain_path(p.path)
+        let is_helper = helpers.any { h => plain.ends_with("\\$h") }
+        if is_direct_child || is_helper { pids.push(p.pid) }
+    }
+    pids
+}
+
+priv fn io_delta_bytes(before: ProcessIoCounters, after: ProcessIoCounters) -> u64 {
+    let dr = if after.read_bytes >= before.read_bytes { after.read_bytes - before.read_bytes } else { 0 }
+    let dw = if after.write_bytes >= before.write_bytes { after.write_bytes - before.write_bytes } else { 0 }
+    let do_ = if after.other_bytes >= before.other_bytes { after.other_bytes - before.other_bytes } else { 0 }
+    dr + dw + do_
+}
+
+/// Arms asynchronous post-session client auto-shutdown while `db` is already open in `finish_game`.
+/// NEVER sleeps or performs process shutdown while holding the database handle (SP-13).
+priv fn close_woken_store(mut app: AppRuntime, mut db: playcaddy.db.Database) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(woke) = std.mem.take(mut app.woke_store) else { return }
+    let config = load_auto_close_config(mut db)
+    let store_id = if !woke.store_id.is_empty() { woke.store_id.clone() } else if plain_path(woke.path).ends_with("\\steam.exe") { "steam" } else { "" }
+    if store_id.is_empty() || !config.allows_store(store_id) { return }
+    let played_s = std.num.max(app.stopped_s ?? 0, 0).to_u64()
+    if played_s < config.min_session_s { return }
+    let until_ns = std.sys.Clock.now() + config.grace_s * SECOND
+    woke.store_id = store_id.clone()
+    woke.pending_close = .Some(PendingClientClose { store_id, stage: .WaitingGrace { until_ns } })
+    app.woke_store = .Some(woke)
+}
+
+/// Records a passive Activity Drawer note without holding any other DB connection (SP-13).
+priv fn record_auto_close_veto(mut app: AppRuntime, store_id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let display = store_display_name(store_id)
+    let message = "Cierre de $display omitido: actividad/descarga en curso"
+    if app.read_only { return }
+    write_auto_close_veto(mut app, message) catch { e => diag(app.root, "auto_close", "veto_note error=$e", true) }
+}
+
+priv fn write_auto_close_veto(mut app: AppRuntime, message: str) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    playcaddy.jobs.note(mut db, "client.auto_close", message, std.time.wall_ns()) catch { _ => fail AppError.Jobs }
+    read_jobs(mut app, mut db)?
+}
+
+/// Drives the asynchronous multi-store auto-close state machine from `follow_store` (no DB handle held).
+priv fn tick_pending_client_close(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock, Programs, GameHost } {
+    let .Some(woke) = app.woke_store.clone() else { return }
+    let .Some(pending) = woke.pending_close.clone() else { return }
+    // User started another game during grace period: cancel auto-close immediately.
+    if app.active.is_some() || app.store_game.is_some() {
+        app.woke_store = .None
+        return
+    }
+    let now = std.sys.Clock.now()
+    match pending.stage {
+        .WaitingGrace { until_ns } => {
+            if now < until_ns { return }
+            let .Ok(running) = (try Programs.running()) else {
+                app.woke_store = .None
+                record_auto_close_veto(mut app, pending.store_id)
+                return
+            }
+            let .Some(idx) = running.find_index({ p => same_running_instance(woke, p) }) else {
+                // Client already exited or was replaced by a different instance.
+                app.woke_store = .None
+                return
+            }
+            let live_client = running[idx].clone()
+            let pids = collect_client_io_pids(live_client, pending.store_id, running)
+            let .Some(first) = Programs.io_counters(pids) else {
+                app.woke_store = .None
+                record_auto_close_veto(mut app, pending.store_id)
+                return
+            }
+            woke.pid = live_client.pid
+            woke.pending_close = .Some(PendingClientClose {
+                store_id: pending.store_id,
+                stage: .SamplingIo { first, sample_at_ns: now + IO_SAMPLE_WINDOW_NS },
+            })
+            app.woke_store = .Some(woke)
+        },
+        .SamplingIo { first, sample_at_ns } => {
+            if now < sample_at_ns { return }
+            app.woke_store = .None
+            let .Ok(running) = (try Programs.running()) else {
+                record_auto_close_veto(mut app, pending.store_id)
+                return
+            }
+            let .Some(idx) = running.find_index({ p => same_running_instance(woke, p) }) else {
+                return
+            }
+            let live_client = running[idx].clone()
+            let pids = collect_client_io_pids(live_client, pending.store_id, running)
+            let .Some(second) = Programs.io_counters(pids) else {
+                record_auto_close_veto(mut app, pending.store_id)
+                return
+            }
+            if io_delta_bytes(first, second) >= ACTIVE_IO_THRESHOLD_BYTES {
+                record_auto_close_veto(mut app, pending.store_id)
+                return
+            }
+            execute_graceful_client_shutdown(mut app, pending.store_id, live_client)
+        },
+    }
+}
+
+priv fn execute_graceful_client_shutdown(mut app: AppRuntime, store_id: str, client: RunningProgram) needs { GameHost, Programs } {
+    if store_id == "steam" {
+        if shutdown_if_owned(client, true) is .Some(plan) {
+            if (try GameHost.start(plan)).is_err() { app.said = .Some("No se pudo cerrar Steam.") }
+        }
+        return
+    }
+    if client.pid == 0 { return }
+    let _ = Programs.close_window(client.pid, client.started_ns, client.path)
 }

@@ -322,11 +322,238 @@ priv fn changed_fields(before: playcaddy.model.GameForm, after: playcaddy.model.
 }
 
 /// Takes a game out of the library with everything stored about it. No file is deleted.
-pub fn remove_game(mut db: Database, game_id: i64) needs { std.sys.Fs } fails { DbError } {
+/// When `exclude_future` is true (default for legacy 2-arg callers), all store sources are
+/// recorded in `import_exclusions`. When false, the game is removed without banning its store IDs.
+pub fn remove_game(mut db: Database, game_id: i64, exclude_future: bool = true) needs { std.sys.Fs } fails { DbError } {
     db.in_or_new_transaction({ mut tx: Database =>
-        remember_removed(mut tx, game_id)?
+        if exclude_future { remember_removed(mut tx, game_id)? }
         delete_game(mut tx, game_id)?
         delete_setting(mut tx, extra_key(game_id))?
         delete_setting(mut tx, owners_key(game_id))?
     })?
+}
+
+/// Explicit Remove vs Remove + Exclude entry point.
+pub fn remove_game_with_exclusion(mut db: Database, game_id: i64, exclude_future: bool) needs { std.sys.Fs } fails { DbError } {
+    remove_game(mut db, game_id, exclude_future)?
+}
+
+// ---------------------------------------------------------------------------
+// Schema v2 Session CRUD & Sync Tombstone Helpers
+// ---------------------------------------------------------------------------
+
+/// Full Schema v2 session row including sync metadata (`sync_id`, `updated_at`, `deleted_at`).
+@derive(Eq)
+pub struct SessionEntry {
+    pub id: i64,
+    pub game_id: i64,
+    pub started_at: str,
+    pub duration_s: i64,
+    pub origin: str,
+    pub sync_id: str,
+    pub updated_at: str,
+    pub deleted_at: Option<str> = .None,
+}
+
+/// Deterministic UUID-shaped sync identifier for a session row.
+pub fn make_session_sync_id(
+    id: i64,
+    game_id: i64,
+    started_at: str,
+    duration_s: i64,
+    origin: str,
+    wall_ns: i64,
+    mono_ns: u64,
+) -> str {
+    let seed = "playcaddy:session:v2:$id:$game_id:$started_at:$duration_s:$origin:$wall_ns:$mono_ns"
+    let hex = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(seed)))
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+}
+
+priv fn decode_session_entry(row: bsqlite.OutRow) -> SessionEntry {
+    SessionEntry {
+        id: col_i64(row, 0),
+        game_id: col_i64(row, 1),
+        started_at: col_str(row, 2),
+        duration_s: col_i64(row, 3),
+        origin: col_str(row, 4),
+        sync_id: col_str(row, 5),
+        updated_at: col_str(row, 6),
+        deleted_at: col_opt_str(row, 7),
+    }
+}
+
+/// Inserts a new session with populated `sync_id` and `updated_at` timestamps.
+pub fn insert_tracked_session(
+    mut db: Database,
+    game_id: i64,
+    started_at: str,
+    duration_s: i64,
+    origin: str,
+) -> SessionEntry needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    if started_at.trim().is_empty() {
+        fail .InvalidArgument { detail: "session started_at must not be empty" }
+    }
+    if duration_s < 0i64 {
+        fail .InvalidArgument { detail: "session duration_s must be non-negative" }
+    }
+    let clean_origin = validate_session_origin_transition(.None, origin)?
+    db.sync_clock()
+    let updated_at = now_rfc3339()
+    let wall_ns = std.time.wall_ns()
+    let mono_ns = std.sys.Clock.now()
+    db.in_or_new_transaction({ mut tx: Database =>
+        let _ = db_exec_params(
+            mut tx,
+            "INSERT INTO sessions(game_id, external_key, started_at, duration_s, origin, updated_at) VALUES (?, NULL, ?, ?, ?, ?)",
+            [val_i64(game_id), val_text(started_at.trim()), val_i64(duration_s), val_text(clean_origin), val_text(updated_at)],
+            "insert_tracked_session",
+        )?
+        let id = db_last_insert_rowid(tx)
+        let sync_id = make_session_sync_id(id, game_id, started_at.trim(), duration_s, clean_origin, wall_ns, mono_ns)
+        let _ = db_exec_params(
+            mut tx,
+            "UPDATE sessions SET sync_id = ? WHERE id = ?",
+            [val_text(sync_id), val_i64(id)],
+            "stamp session sync_id",
+        )?
+        SessionEntry {
+            id,
+            game_id,
+            started_at: started_at.trim(),
+            duration_s,
+            origin: clean_origin.clone(),
+            sync_id,
+            updated_at: updated_at.clone(),
+            deleted_at: .None,
+        }
+    })?
+}
+
+/// Lists all non-deleted sessions for `game_id`, newest first.
+pub fn list_active_game_sessions(mut db: Database, game_id: i64) -> Vec<SessionEntry> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(
+        mut db,
+        "SELECT id, game_id, started_at, duration_s, origin, sync_id, updated_at, deleted_at FROM sessions WHERE game_id = ? AND deleted_at IS NULL ORDER BY started_at DESC, id DESC",
+        [val_i64(game_id)],
+        "list_active_game_sessions",
+    )?
+    [decode_session_entry(row) for row in rows.rows]
+}
+
+/// Reads a single session entry by ID (including soft-deleted tombstones for inspection/sync).
+pub fn get_session_entry(mut db: Database, session_id: i64) -> SessionEntry needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(
+        mut db,
+        "SELECT id, game_id, started_at, duration_s, origin, sync_id, updated_at, deleted_at FROM sessions WHERE id = ?",
+        [val_i64(session_id)],
+        "get_session_entry",
+    )?
+    let .Some(row) = rows.get(0) else { fail .NotFound { entity: "session id=$session_id" } }
+    decode_session_entry(row)
+}
+
+/// Updates `started_at`, `duration_s`, and `updated_at` on an existing non-deleted session,
+/// backfilling `sync_id` if absent and preserving `origin`.
+pub fn update_session_entry(
+    mut db: Database,
+    session_id: i64,
+    started_at: str,
+    duration_s: i64,
+) -> SessionEntry needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    if started_at.trim().is_empty() {
+        fail .InvalidArgument { detail: "session started_at must not be empty" }
+    }
+    if duration_s < 0i64 {
+        fail .InvalidArgument { detail: "session duration_s must be non-negative" }
+    }
+    db.sync_clock()
+    let updated_at = now_rfc3339()
+    let wall_ns = std.time.wall_ns()
+    let mono_ns = std.sys.Clock.now()
+    db.in_or_new_transaction({ mut tx: Database =>
+        let cur = get_session_entry(mut tx, session_id)?
+        if cur.deleted_at.is_some() { fail .NotFound { entity: "session id=$session_id" } }
+        let sync_id = if cur.sync_id.is_empty() {
+            make_session_sync_id(cur.id, cur.game_id, started_at.trim(), duration_s, cur.origin, wall_ns, mono_ns)
+        } else { cur.sync_id.clone() }
+        let _ = db_exec_params(
+            mut tx,
+            "UPDATE sessions SET started_at = ?, duration_s = ?, sync_id = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+            [val_text(started_at.trim()), val_i64(duration_s), val_text(sync_id), val_text(updated_at), val_i64(session_id)],
+            "update_session_entry",
+        )?
+        SessionEntry {
+            id: cur.id,
+            game_id: cur.game_id,
+            started_at: started_at.trim(),
+            duration_s,
+            origin: cur.origin,
+            sync_id,
+            updated_at: updated_at.clone(),
+            deleted_at: .None,
+        }
+    })?
+}
+
+/// Soft-deletes a session by setting `deleted_at` and `updated_at` (for P2.4 sync tombstones) and
+/// zeroing `duration_s` so legacy aggregate queries immediately stop counting it.
+pub fn soft_delete_session_entry(mut db: Database, session_id: i64) -> SessionEntry needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    db.sync_clock()
+    let now = now_rfc3339()
+    let wall_ns = std.time.wall_ns()
+    let mono_ns = std.sys.Clock.now()
+    db.in_or_new_transaction({ mut tx: Database =>
+        let cur = get_session_entry(mut tx, session_id)?
+        if cur.deleted_at.is_some() { fail .NotFound { entity: "session id=$session_id" } }
+        let sync_id = if cur.sync_id.is_empty() {
+            make_session_sync_id(cur.id, cur.game_id, cur.started_at, cur.duration_s, cur.origin, wall_ns, mono_ns)
+        } else { cur.sync_id.clone() }
+        let _ = db_exec_params(
+            mut tx,
+            "UPDATE sessions SET duration_s = 0, sync_id = ?, updated_at = ?, deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+            [val_text(sync_id), val_text(now), val_text(now), val_i64(session_id)],
+            "soft_delete_session_entry",
+        )?
+        SessionEntry {
+            id: cur.id,
+            game_id: cur.game_id,
+            started_at: cur.started_at,
+            duration_s: 0,
+            origin: cur.origin,
+            sync_id,
+            updated_at: now.clone(),
+            deleted_at: .Some(now.clone()),
+        }
+    })?
+}
+
+pub fn sum_active_native_playtime_s(mut db: Database, game_id: i64) -> i64 needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(
+        mut db,
+        "SELECT COALESCE(SUM(duration_s), 0) FROM sessions WHERE game_id = ? AND origin = 'playcaddy' AND deleted_at IS NULL",
+        [val_i64(game_id)],
+        "sum_active_native_playtime_s",
+    )?
+    if rows.get(0) is .Some(r) { col_i64(r, 0) } else { 0 }
+}
+
+pub fn sum_active_imported_sessions_playtime_s(mut db: Database, game_id: i64) -> i64 needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(
+        mut db,
+        "SELECT COALESCE(SUM(duration_s), 0) FROM sessions WHERE game_id = ? AND origin != 'playcaddy' AND deleted_at IS NULL",
+        [val_i64(game_id)],
+        "sum_active_imported_sessions_playtime_s",
+    )?
+    if rows.get(0) is .Some(r) { col_i64(r, 0) } else { 0 }
+}
+
+pub fn count_active_game_sessions(mut db: Database, game_id: i64, native_only: bool) -> i64 needs { std.sys.Fs } fails { DbError } {
+    let sql = if native_only {
+        "SELECT COUNT(*) FROM sessions WHERE game_id = ? AND origin = 'playcaddy' AND deleted_at IS NULL"
+    } else {
+        "SELECT COUNT(*) FROM sessions WHERE game_id = ? AND origin != 'playcaddy' AND deleted_at IS NULL"
+    }
+    let rows = db_query_params(mut db, sql, [val_i64(game_id)], "count_active_game_sessions")?
+    if rows.get(0) is .Some(r) { col_i64(r, 0) } else { 0 }
 }

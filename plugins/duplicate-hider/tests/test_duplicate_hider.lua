@@ -313,4 +313,18 @@ test('a group the app would not undo is remembered and tried again', function()
     assert(regroup_all().ok and together() == '' and kv.made == '')
 end)
 
+test('singletons are never grouped or hidden, and negative/float playtime stays safe', function()
+    shelve({
+        {id = 1, name = 'Solo Alpha', store = 'steam', is_installed = true, effective_playtime_s = -50},
+        {id = 2, name = 'Solo Beta', store = 'gog', is_hidden = false, effective_playtime_s = 12.7},
+        {id = 3, name = 'Shared Title', store = 'epic', is_hidden = true, is_installed = true, effective_playtime_s = 9999},
+        {id = 4, name = 'Shared Title', store = 'gog', is_hidden = false, is_installed = false, effective_playtime_s = 0},
+    }, 2)
+    assert(regroup_all().ok)
+    assert(together() == '3,4>4')
+    -- Removing copy 3 leaves copy 4 as a singleton: group dissolves cleanly.
+    table.remove(shelf, 3)
+    assert(regroup_all().ok and together() == '' and kv.made == '')
+end)
+
 finish_tests()

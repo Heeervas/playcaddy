@@ -48,6 +48,91 @@ priv fn sync_due(last: Option<i64>, today: i64, early: bool) -> bool {
     !early && (at > today || at <= today - DAY_S)
 }
 
+priv const AUTO_GROUP_DUPLICATES: str = "library.auto_group_duplicates"
+priv const DUPLICATE_HIDER_ID: str = "duplicate-hider"
+priv const DUPLICATES_RECOMPUTE: str = "duplicates.recompute"
+priv const DUPLICATE_FP_KEY: str = "auto_fingerprint"
+
+priv fn auto_group_enabled(mut db: playcaddy.db.Database) -> bool needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let raw = playcaddy.db.get_setting(mut db, AUTO_GROUP_DUPLICATES)? ?? "true"
+    std.json.decode<bool>(raw) ?? true
+}
+
+/// Coalesces and queues one background `duplicates.recompute` job for `duplicate-hider` when:
+/// - `library.auto_group_duplicates` is enabled (default `true`),
+/// - `duplicate-hider` is enabled, installed, and not explicitly disabled,
+/// - no `duplicate-hider` job is already queued/running, and
+/// - `duplicate_groups` has never been computed yet or the library's games/sources changed.
+/// Returns `true` when a new background job was queued.
+pub fn AppRuntime.maybe_recompute_duplicates(mut app: AppRuntime) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { return false }
+    let dir = std.path.join(app.plugins_dir, DUPLICATE_HIDER_ID)
+    let .Ok(manifest) = (try manifest_at(dir)) else { return false }
+    if manifest.id != DUPLICATE_HIDER_ID || !installed_entry(dir, manifest)
+        || !manifest.activation_actions.contains(DUPLICATES_RECOMPUTE) {
+        return false
+    }
+    let (allowed, saved_fp, has_live) = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let ok = (auto_group_enabled(mut db) catch { _ => fail AppError.Database })
+            && !(explicitly_disabled(mut db, DUPLICATE_HIDER_ID) catch { _ => fail AppError.Database })
+            && (switched_on(mut db, manifest) catch { _ => fail AppError.Database })
+        if !ok {
+            (false, Option<str>.None, false)
+        } else {
+            let fp: Option<str> = if (playcaddy.db.get_plugin_kv(mut db, "$DUPLICATE_HIDER_ID/app", DUPLICATE_FP_KEY) catch { _ => fail AppError.Database }) is .Some(row) {
+                .Some(row.value_json.clone())
+            } else { .None }
+            let live = (playcaddy.db.get_plugin_kv(mut db, DUPLICATE_HIDER_ID, "live") catch { _ => fail AppError.Database }).is_some()
+            (true, fp, live)
+        }
+    }
+    if !allowed { return false }
+
+    // Keep raw_connection strictly disjoint from app.database() (SP-13).
+    let wanted_fp: Option<str> = {
+        let db = raw_connection(app.root)?
+        defer bsqlite.Database.close(move db)
+        let busy = (playcaddy.jobs.count_waiting(mut db, DUPLICATE_HIDER_ID) catch { _ => fail AppError.Jobs }) > 0
+            || (playcaddy.jobs.under_way(mut db, DUPLICATE_HIDER_ID, "action.invoke") catch { _ => fail AppError.Jobs })
+        if busy {
+            .None
+        } else {
+            let g = db.query("SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(SUM(is_hidden), 0), COALESCE(SUM(is_installed), 0) FROM games") catch { _ => fail AppError.Database }
+            let games_n = if g.rows.len() > 0 { g.rows[0].vals[0].as_i64() ?? 0 } else { 0 }
+            if games_n < 2 {
+                .None
+            } else {
+                let max_id = g.rows[0].vals[1].as_i64() ?? 0
+                let hidden_n = g.rows[0].vals[2].as_i64() ?? 0
+                let inst_n = g.rows[0].vals[3].as_i64() ?? 0
+                let s = db.query("SELECT COUNT(*) FROM game_sources") catch { _ => fail AppError.Database }
+                let sources_n = if s.rows.len() > 0 { s.rows[0].vals[0].as_i64() ?? 0 } else { 0 }
+                let d = db.query("SELECT COUNT(*) FROM duplicate_groups") catch { _ => fail AppError.Database }
+                let groups_n = if d.rows.len() > 0 { d.rows[0].vals[0].as_i64() ?? 0 } else { 0 }
+                let fp = "\"$games_n:$max_id:$hidden_n:$inst_n:$sources_n\""
+                let never_computed = groups_n == 0 && !has_live && saved_fp != .Some(fp.clone())
+                let library_changed = saved_fp != .Some(fp.clone())
+                if never_computed || library_changed { .Some(fp) } else { .None }
+            }
+        }
+    }
+    let .Some(fp) = wanted_fp else { return false }
+    app.queue_work(playcaddy.jobs.Request {
+        plugin_id: DUPLICATE_HIDER_ID.clone(),
+        kind: "action.invoke",
+        payload_json: "{\"action_id\":\"duplicates.recompute\"}",
+        priority: .Background,
+    })?
+    {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let _ = playcaddy.db.set_plugin_kv(mut db, "$DUPLICATE_HIDER_ID/app", DUPLICATE_FP_KEY, fp) catch { _ => fail AppError.Database }
+    }
+    true
+}
+
 /// Asks each library once a day to look at its store. It goes behind everything else and waits while he plays.
 pub fn AppRuntime.daily_sync(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if app.read_only { return }
@@ -75,6 +160,7 @@ pub fn AppRuntime.daily_sync(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Cl
         defer playcaddy.db.Database.close(move db)
         let _ = playcaddy.db.set_plugin_kv(mut db, "$plugin/app", "synced", "$today") catch { _ => fail AppError.Database }
     }
+    let _ = app.maybe_recompute_duplicates()?
 }
 
 /// Whether looking at this store already waits or goes on.
@@ -91,7 +177,17 @@ pub enum SyncPress { Started, Already, AfterGame }
 pub fn AppRuntime.sync_now(mut app: AppRuntime, plugin: str) -> SyncPress needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if app.read_only || !valid_id(plugin, true) || !listeners(app, "library.sync_requested")?.contains(plugin) { fail AppError.Plugin }
     let already = on_its_way(app, plugin)?
-    if !already { app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: playcaddy.jobs.LIBRARY_SYNC.clone(), priority: .Interactive })? }
+    if !already {
+        app.queue_work(playcaddy.jobs.Request { plugin_id: plugin.clone(), kind: playcaddy.jobs.LIBRARY_SYNC.clone(), priority: .Interactive })?
+        if plugin != DUPLICATE_HIDER_ID {
+            {
+                let db = app.database()?
+                defer playcaddy.db.Database.close(move db)
+                let _ = playcaddy.db.set_plugin_kv(mut db, "$DUPLICATE_HIDER_ID/app", DUPLICATE_FP_KEY, "\"dirty\"") catch { _ => fail AppError.Database }
+            }
+            let _ = app.maybe_recompute_duplicates()?
+        }
+    }
     if app.active.is_some() { .AfterGame } else if already { .Already } else { .Started }
 }
 
@@ -101,4 +197,96 @@ test "library event warm-up is only for first local scans and daily sync include
     assert sync_due(.None, 100_000, true) && !sync_due(.Some(1), 100_000, true)
     assert !sync_due(.Some(10), 86_409, false) && sync_due(.Some(10), 86_410, false)
     assert sync_due(.Some(100), 99, false)
+}
+
+@tag("db_native")
+test "duplicate auto-grouping queues once on first startup, coalesces repeats, and respects disable toggles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        std.sys.Fs.make_dir_all("/plugins/duplicate-hider/src")?
+        std.sys.write_text("/plugins/duplicate-hider/plugin.toml", """
+[plugin]
+id = "duplicate-hider"
+name = "Duplicate Hider"
+version = "1.0.0"
+protocol = 1
+runtime = "lua"
+entry = "src/main.lua"
+
+[permissions]
+capabilities = ["games.read", "duplicates.propose", "kv.own", "ui.contribute", "launch.request", "jobs.schedule"]
+network = []
+
+[activation]
+events = ["game.imported", "game.metadata_changed", "library.sync_completed"]
+actions = ["duplicates.recompute", "duplicates.show", "duplicates.play", "duplicates.split", "duplicates.same"]
+""")?
+        std.sys.write_text("/plugins/duplicate-hider/src/main.lua", "-- stub entry")?
+
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        app.plugins_dir = "/plugins"
+
+        // Empty library (<2 games): never queues recompute.
+        assert !app.maybe_recompute_duplicates()?
+
+        // Populate 2 copies of the same game with duplicate_groups = 0 (migrated Playnite DB shape).
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("INSERT INTO games(id,name,is_installed) VALUES (1,'Hades',1),(2,'Hades',0)")?
+            let _ = raw.exec("INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES (1,'steam-library','1145360','x'),(2,'epic-library','hades','x')")?
+        }
+
+        // First startup / daily_sync arms FIRST_SCAN, then after 15s queues exactly one background duplicates.recompute job.
+        app.daily_sync()?
+        assert app.waiting == 0
+        std.sys.Clock.sleep(std.time.Duration { ns: 15_000_000_000 })
+        app.daily_sync()?
+        assert app.waiting == 1
+        let queued = {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            raw.query("SELECT kind, payload_json FROM jobs WHERE status='Queued'")?
+        }
+        assert queued.rows.len() == 1
+        assert queued.rows[0].vals[0].as_str() == .Some("action.invoke")
+        assert (queued.rows[0].vals[1].as_str() ?? "").contains("duplicates.recompute")
+
+        // Second call while already queued coalesces (zero duplicate jobs).
+        assert !app.maybe_recompute_duplicates()?
+        assert app.waiting == 1
+
+        // Mark job done; unchanged library does not re-queue.
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE jobs SET status='Succeeded'")?
+        }
+        assert !app.maybe_recompute_duplicates()?
+
+        // Adding a new game/source changes the fingerprint and queues one recompute.
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("INSERT INTO games(id,name,is_installed) VALUES (3,'Celeste',1)")?
+            let _ = raw.exec("INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES (3,'gog-library','99','x')")?
+        }
+        assert app.maybe_recompute_duplicates()?
+
+        // Clear queue, then verify explicit disable via plugins.disabled_plugins OR library.auto_group_duplicates = false blocks auto-grouping.
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE jobs SET status='Succeeded'")?
+            let _ = raw.exec("INSERT INTO games(id,name,is_installed) VALUES (4,'Celeste',0)")?
+        }
+        app.save_settings([("plugins.disabled_plugins", "[\"duplicate-hider\"]")])?
+        assert !app.maybe_recompute_duplicates()?
+
+        app.save_settings([("plugins.disabled_plugins", "[]"), ("library.auto_group_duplicates", "false")])?
+        assert !app.maybe_recompute_duplicates()?
+
+        app.save_settings([("library.auto_group_duplicates", "true")])?
+        assert app.maybe_recompute_duplicates()?
+    }
 }

@@ -201,29 +201,236 @@ test "pr15: absent settings default to silent Steam and no shutdown; opting out 
     }
 }
 
-priv layer SteamDispatch: GameHost needs { std.sys.Fs } {
+/// Controllable process + I/O + WM_CLOSE probe for multi-store auto-close tests.
+/// `/running` lines: `started_s|path` OR `started_s|pid|ppid|path`.
+/// `/io` lines: each call to `io_counters` consumes one line `read|write|other` (or `err` for unknown).
+priv layer AutoCloseDesk: Programs needs { std.sys.Fs } {
+    fn running() -> Vec<RunningProgram> fails { AppError } {
+        let text = std.sys.Fs.read_text("/running") catch { _ => fail AppError.Session }
+        let out: Vec<RunningProgram> = []
+        for line in text.lines() {
+            if line.trim().is_empty() { continue }
+            let parts = line.split("|")
+            if parts.len() >= 4 {
+                out.push(RunningProgram {
+                    started_ns: (std.num.parse_i64(parts[0]) ?? 0) * 1_000_000_000,
+                    pid: (std.num.parse_u64(parts[1]) ?? 0).to_u32(),
+                    parent_pid: (std.num.parse_u64(parts[2]) ?? 0).to_u32(),
+                    path: parts[3].clone(),
+                })
+            } else if parts.len() >= 2 {
+                out.push(RunningProgram {
+                    started_ns: (std.num.parse_i64(parts[0]) ?? 0) * 1_000_000_000,
+                    path: parts[1].clone(),
+                })
+            }
+        }
+        out
+    }
+    fn io_counters(pids: [u32]) -> Option<ProcessIoCounters> {
+        let text = std.sys.Fs.read_text("/io") ?? return .None
+        let lines = text.lines()
+        if lines.is_empty() { return .None }
+        let head = lines[0].trim()
+        let rest = if lines.len() > 1 { std.text.join(lines[1..].to_vec(), "\n") } else { "" }
+        let _ = try std.sys.write_text("/io", rest)
+        let _ = try std.sys.write_text("/io_pids", std.text.join(["$p" for p in pids], ","))
+        if head.is_empty() || head == "err" { return .None }
+        let parts = head.split("|")
+        if parts.len() < 3 { return .None }
+        .Some(ProcessIoCounters {
+            read_bytes: std.num.parse_u64(parts[0]) ?? 0,
+            write_bytes: std.num.parse_u64(parts[1]) ?? 0,
+            other_bytes: std.num.parse_u64(parts[2]) ?? 0,
+        })
+    }
+    fn close_window(pid: u32, started_ns: i64, path: str) -> bool {
+        (try std.sys.write_text("/wm_close", "$pid|$started_ns|$path")).is_ok()
+    }
+}
+
+priv layer MultiStoreDispatch: GameHost needs { std.sys.Fs } {
     fn start(plan: playcaddy.launch.LaunchPlan) fails { AppError } {
-        if plan.target is .UriScheme { scheme: "steam-silent", .. } {
-            std.sys.write_text("/running", "10|/client/steam.exe\n11|C:\\Games\\Doom\\doom.exe\n") catch { _ => fail AppError.Launch }
-        } else if plan.target is .Executable { program: "/client/steam.exe", args, .. } && args == ["-shutdown"] {
-            std.sys.write_text("/shutdown", "") catch { _ => fail AppError.Launch }
-        } else { fail AppError.Launch }
+        match plan.target {
+            .UriScheme { scheme: "steam-silent", .. } => {
+                std.sys.write_text("/running", "10|100|1|/client/steam.exe\n11|200|100|C:\\Games\\Doom\\doom.exe\n") catch { _ => fail AppError.Launch }
+            },
+            .UriScheme { scheme: "com.epicgames.launcher", .. } => {
+                std.sys.write_text("/running", "12|300|1|C:\\Epic\\EpicGamesLauncher.exe\n12|301|300|C:\\Epic\\EpicWebHelper.exe\n15|400|300|C:\\Games\\Doom\\doom.exe\n") catch { _ => fail AppError.Launch }
+            },
+            .UriScheme { scheme: "uplay", .. } => {
+                std.sys.write_text("/running", "12|500|1|C:\\Ubisoft\\upc.exe\n15|600|500|C:\\Games\\Doom\\doom.exe\n") catch { _ => fail AppError.Launch }
+            },
+            .Executable { program: "/client/steam.exe", args, .. } if args == ["-shutdown"] => {
+                std.sys.write_text("/shutdown", "") catch { _ => fail AppError.Launch }
+            },
+            _ => fail AppError.Launch,
+        }
     }
     fn exited() -> bool { true }
 }
 
 @tag("db_native")
-test "pr15: finish_game closes only the client woken during dispatch after tracking the actual game" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, SteamInstalled, Desk, SteamDispatch, GameHost.WithSteam } {
+test "pr15: finish_game closes only the client woken during dispatch after min session, grace period and idle I/O" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, SteamInstalled, AutoCloseDesk, MultiStoreDispatch, GameHost.WithSteam } {
         let app = store_profile()?
-        app.save_settings([("launch.auto_close_clients", "true")])?
+        app.save_settings([
+            ("launch.auto_close_clients", "true"),
+            ("launch.auto_close_grace_s", "5"),
+            ("launch.auto_close_min_session_s", "10"),
+        ])?
+        std.sys.write_text("/io", "1000|2000|500\n1100|2050|510\n")?
         std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000_000 })
         handle_deep_link(mut app, .LaunchGame("1"))?
         assert app.active.is_none()
-        pass(mut app, 8)?
+        pass(mut app, 15)?
         assert app.tracker.active_game_id == .Some(1) && !std.sys.Fs.exists("/shutdown")?
-        std.sys.write_text("/running", "10|/client/steam.exe\n")?
-        pass(mut app, 40)?
-        assert app.active.is_none() && played(app)?.len() == 1 && std.sys.Fs.exists("/shutdown")?
+        std.sys.write_text("/running", "10|100|1|/client/steam.exe\n")?
+        // Game exits after 30s GAME_GONE; grace period is 5s, so still NOT shut down right after exit.
+        pass(mut app, 36)?
+        assert app.active.is_none() && played(app)?.len() == 1 && !std.sys.Fs.exists("/shutdown")?
+        assert waits_for_store(app)
+        // After 5s grace + 2s I/O window with idle counters -> Steam receives -shutdown!
+        pass(mut app, 10)?
+        assert std.sys.Fs.exists("/shutdown")? && !waits_for_store(app)
     }
+}
+
+@tag("db_native")
+test "p0.2: auto-close vetoes short sessions, active download I/O, and unknown I/O with Activity Drawer note" {
+    // Case 1: Session shorter than auto_close_min_session_s -> no shutdown, no veto note.
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, SteamInstalled, AutoCloseDesk, MultiStoreDispatch, GameHost.WithSteam } {
+        let app = store_profile()?
+        app.save_settings([
+            ("launch.auto_close_clients", "true"),
+            ("launch.auto_close_grace_s", "2"),
+            ("launch.auto_close_min_session_s", "120"),
+        ])?
+        std.sys.write_text("/io", "100|100|100\n100|100|100\n")?
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000_000 })
+        handle_deep_link(mut app, .LaunchGame("1"))?
+        pass(mut app, 10)?
+        std.sys.write_text("/running", "10|100|1|/client/steam.exe\n")?
+        pass(mut app, 50)?
+        assert !std.sys.Fs.exists("/shutdown")? && !waits_for_store(app)
+    }
+
+    // Case 2: Active download I/O (>256 KiB delta) on Epic client + helper child -> VETO + Activity Drawer note!
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoPackages, AutoCloseDesk, MultiStoreDispatch, GameHost.WithSteam } {
+        let app = store_profile()?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("DELETE FROM game_sources WHERE game_id=1; INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES (1,'epic-library','DoomEpic','x')")?
+        }
+        app.save_settings([
+            ("launch.auto_close_clients", "true"),
+            ("launch.auto_close_grace_s", "2"),
+            ("launch.auto_close_min_session_s", "5"),
+        ])?
+        std.sys.write_text("/io", "1000|1000|0\n1000|400000|0\n")?
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000_000 })
+        handle_deep_link(mut app, .LaunchGame("1"))?
+        pass(mut app, 15)?
+        std.sys.write_text("/running", "12|300|1|C:\\Epic\\EpicGamesLauncher.exe\n12|301|300|C:\\Epic\\EpicWebHelper.exe\n")?
+        pass(mut app, 45)?
+        assert !std.sys.Fs.exists("/wm_close")?
+        // Both parent PID 300 and helper child PID 301 were included in I/O check!
+        assert std.sys.Fs.read_text("/io_pids")? == "300,301"
+        let notes = {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            raw.query("SELECT last_error FROM jobs WHERE kind='client.auto_close'")?
+        }
+        assert notes.rows.len() == 1
+        assert notes.rows[0].vals[0].as_str() == .Some("Cierre de Epic Games omitido: actividad/descarga en curso")
+    }
+
+    // Case 3: Unknown I/O (io_counters returns None) -> fail-closed VETO + Activity Drawer note!
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoPackages, AutoCloseDesk, MultiStoreDispatch, GameHost.WithSteam } {
+        let app = store_profile()?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("DELETE FROM game_sources WHERE game_id=1; INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES (1,'ubisoft-library','12345','x')")?
+        }
+        app.save_settings([
+            ("launch.auto_close_clients", "true"),
+            ("launch.auto_close_grace_s", "2"),
+            ("launch.auto_close_min_session_s", "5"),
+        ])?
+        std.sys.write_text("/io", "err\n")?
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000_000 })
+        handle_deep_link(mut app, .LaunchGame("1"))?
+        pass(mut app, 15)?
+        std.sys.write_text("/running", "12|500|1|C:\\Ubisoft\\upc.exe\n")?
+        pass(mut app, 45)?
+        assert !std.sys.Fs.exists("/wm_close")?
+        let notes = {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            raw.query("SELECT last_error FROM jobs WHERE kind='client.auto_close'")?
+        }
+        assert notes.rows.len() == 1
+        assert notes.rows[0].vals[0].as_str() == .Some("Cierre de Ubisoft Connect omitido: actividad/descarga en curso")
+    }
+}
+
+@tag("db_native")
+test "p0.2: non-Steam woken client closes via graceful WM_CLOSE when idle, and pre-existing clients are never touched" {
+    // Idle Epic client woken by PlayCaddy -> graceful WM_CLOSE with verified (pid, started_ns, path).
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoPackages, AutoCloseDesk, MultiStoreDispatch, GameHost.WithSteam } {
+        let app = store_profile()?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("DELETE FROM game_sources WHERE game_id=1; INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES (1,'epic-library','DoomEpic','x')")?
+        }
+        app.save_settings([
+            ("launch.auto_close_clients", "true"),
+            ("launch.auto_close_grace_s", "2"),
+            ("launch.auto_close_min_session_s", "5"),
+        ])?
+        std.sys.write_text("/io", "1000|1000|0\n2000|2000|0\n")?
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000_000 })
+        handle_deep_link(mut app, .LaunchGame("1"))?
+        pass(mut app, 15)?
+        std.sys.write_text("/running", "12|300|1|C:\\Epic\\EpicGamesLauncher.exe\n")?
+        pass(mut app, 45)?
+        assert std.sys.Fs.read_text("/wm_close")? == "300|12000000000|C:\\Epic\\EpicGamesLauncher.exe"
+    }
+
+    // Pre-existing Epic client already running BEFORE launch -> NEVER touched!
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoPackages, AutoCloseDesk, MultiStoreDispatch, GameHost.WithSteam } {
+        let app = store_profile()?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("DELETE FROM game_sources WHERE game_id=1; INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES (1,'epic-library','DoomEpic','x')")?
+        }
+        app.save_settings([
+            ("launch.auto_close_clients", "true"),
+            ("launch.auto_close_grace_s", "2"),
+            ("launch.auto_close_min_session_s", "5"),
+        ])?
+        std.sys.write_text("/running", "1|999|1|C:\\Epic\\EpicGamesLauncher.exe\n")?
+        std.sys.write_text("/io", "0|0|0\n0|0|0\n")?
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000_000 })
+        handle_deep_link(mut app, .LaunchGame("1"))?
+        pass(mut app, 15)?
+        std.sys.write_text("/running", "1|999|1|C:\\Epic\\EpicGamesLauncher.exe\n")?
+        pass(mut app, 45)?
+        assert !std.sys.Fs.exists("/wm_close")?
+    }
+}
+
+test "p0.2: all 6 desktop store clients map cleanly to executables and display labels" {
+    assert store_client_exe("steam") == "steam.exe" && store_display_name("steam") == "Steam"
+    assert store_client_exe("epic") == "epicgameslauncher.exe" && store_display_name("epic") == "Epic Games"
+    assert store_client_exe("gog") == "galaxyclient.exe" && store_display_name("gog") == "GOG Galaxy"
+    assert store_client_exe("ea") == "eadesktop.exe" && store_display_name("ea") == "EA App"
+    assert store_client_exe("ubisoft") == "upc.exe" && store_display_name("ubisoft") == "Ubisoft Connect"
+    assert store_client_exe("battlenet") == "battle.net.exe" && store_display_name("battlenet") == "Battle.net"
+    assert is_store_client_path("c:\\program files\\battle.net\\battle.net.exe")
+    assert !is_store_client_path("c:\\games\\doom\\doom.exe")
 }

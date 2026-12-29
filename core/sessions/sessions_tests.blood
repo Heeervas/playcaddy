@@ -217,3 +217,91 @@ test "sessions pure playtime non-double-counting and FriendlySetTime delta math"
     assert clamped.effective_playtime_s == 0i64
     assert clamped.imported_playtime_s == 36000i64
 }
+
+@tag("db_native")
+test "sessions CRUD: add manual, list with sync metadata, update editable only, soft-delete tombstones and adjust_playtime" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        std.sys.Clock.Test.advance(std.time.seconds(1767225600i64)) // 2026-01-01T00:00:00Z
+        let db = playcaddy.db.Database.open_memory()?
+        defer playcaddy.db.Database.close(move db)
+
+        let gid = playcaddy.db.insert_game(mut db, make_game("Balatro", 1000i64, "2025-01-01T00:00:00Z"))?
+
+        // Historical Playnite session (non-editable, never added to effective_playtime_s)
+        let hist = playcaddy.db.insert_session(mut db, playcaddy.model.SessionRecord {
+            id: 0i64,
+            game_id: gid,
+            external_key: "ga-balatro-1",
+            started_at: "2025-06-01T10:00:00Z",
+            duration_s: 500i64,
+            origin: "playnite_gameactivity",
+        })?
+
+        // Live finished session populates sync_id and updated_at
+        let live = start_session(mut db, gid)?
+        std.sys.Clock.Test.advance(std.time.seconds(600i64))
+        let finished = finish_session(mut db, live)?
+        let live_entry = playcaddy.db.get_session_entry(mut db, finished.id)?
+        assert live_entry.sync_id.len() == 36u64 && !live_entry.updated_at.is_empty() && live_entry.deleted_at.is_none()
+
+        // Manual session CRUD: add_manual_session (also accepts YYYY-MM-DD)
+        std.sys.Clock.Test.advance(std.time.seconds(60i64))
+        let manual = add_manual_session(mut db, gid, "2026-01-02T15:00:00Z", 1200i64)?
+        assert manual.game_id == gid && manual.origin == "playcaddy" && manual.editable
+        assert manual.duration_s == 1200i64 && manual.sync_id.len() == 36u64 && manual.sync_id != live_entry.sync_id
+        assert manual.updated_at == "2026-01-01T00:11:00Z"
+
+        let date_only = add_manual_session(mut db, gid, "2026-01-03", 300i64)?
+        assert date_only.started_at == "2026-01-03T00:00:00Z"
+
+        // Validation rejections
+        assert (try add_manual_session(mut db, gid, "", 100i64)) is .Err(.InvalidTimestamp { .. })
+        assert (try add_manual_session(mut db, gid, "not-a-date", 100i64)) is .Err(.InvalidTimestamp { .. })
+        assert (try add_manual_session(mut db, gid, "2026-01-02T15:00:00Z", -1i64)) is .Err(.InvalidDuration { .. })
+        assert (try add_manual_session(mut db, 99999i64, "2026-01-02T15:00:00Z", 100i64)) is .Err(.GameNotFound { .. })
+
+        // list_game_sessions returns all 4 non-deleted rows newest first
+        let rows = list_game_sessions(mut db, gid)?
+        assert rows.len() == 4u64
+        assert rows[0].id == date_only.id && rows[1].id == manual.id && rows[2].id == finished.id && rows[3].id == hist.id
+        assert rows[3].editable == false && rows[1].editable == true
+
+        // update_session edits editable native session, keeps sync_id & origin, bumps updated_at
+        std.sys.Clock.Test.advance(std.time.seconds(120i64))
+        let edited = update_session(mut db, manual.id, "2026-01-02T16:00:00Z", 1800i64)?
+        assert edited.id == manual.id && edited.sync_id == manual.sync_id && edited.origin == "playcaddy"
+        assert edited.started_at == "2026-01-02T16:00:00Z" && edited.duration_s == 1800i64
+        assert edited.updated_at == "2026-01-01T00:13:00Z"
+
+        // update_session refuses historical imported session
+        assert (try update_session(mut db, hist.id, "2025-06-01T11:00:00Z", 600i64)) is .Err(.NotEditable { .. })
+
+        // Effective playtime before delete: 1000 (imported) + 600 (live) + 1800 (edited manual) + 300 (date_only) = 3700
+        assert game_playtime_breakdown(mut db, gid)?.effective_playtime_s == 3700i64
+
+        // delete_session soft-deletes with tombstone (deleted_at + updated_at + sync_id preserved)
+        std.sys.Clock.Test.advance(std.time.seconds(60i64))
+        delete_session(mut db, edited.id)?
+        let tomb = playcaddy.db.get_session_entry(mut db, edited.id)?
+        assert tomb.deleted_at == .Some("2026-01-01T00:14:00Z") && tomb.updated_at == "2026-01-01T00:14:00Z"
+        assert tomb.sync_id == manual.sync_id
+
+        // Soft-deleted row excluded from list_game_sessions and effective playtime drops immediately
+        let after_del = list_game_sessions(mut db, gid)?
+        assert after_del.len() == 3u64 && !after_del.any({ s => s.id == edited.id })
+        let bd = game_playtime_breakdown(mut db, gid)?
+        assert bd.effective_playtime_s == 1900i64 && bd.native_session_count == 2i64
+        assert playcaddy.db.get_game(mut db, gid)?.effective_playtime_s() == 1900i64
+
+        // Double delete and editing a deleted session both fail with SessionNotFound
+        assert (try delete_session(mut db, edited.id)) is .Err(.SessionNotFound { .. })
+        assert (try update_session(mut db, edited.id, "2026-01-02T17:00:00Z", 100i64)) is .Err(.SessionNotFound { .. })
+
+        // adjust_playtime creates playtime_adjustments row and returns updated effective total
+        let total1 = adjust_playtime(mut db, gid, 500i64, "Offline Steam Deck")?
+        assert total1 == 2400i64
+        let total2 = adjust_playtime(mut db, gid, -5000i64, "Clamp check")?
+        assert total2 == 0i64
+        assert playcaddy.db.get_game(mut db, gid)?.imported_playtime_s == 1000i64
+    }
+}

@@ -1,12 +1,33 @@
 /// Follow programs in a game's own folder after a store takes a link or a direct launcher exits.
 namespace playcaddy.app
 
+/// Cumulative process I/O transfer bytes sampled via Win32 `GetProcessIoCounters`.
+@derive(Copy, Eq)
+pub struct ProcessIoCounters {
+    pub read_bytes: u64 = 0,
+    pub write_bytes: u64 = 0,
+    pub other_bytes: u64 = 0,
+}
+
 /// A program that runs now. `started_ns` counts from 1970.
-pub struct RunningProgram { pub path: str, pub started_ns: i64 }
+pub struct RunningProgram {
+    pub path: str,
+    pub started_ns: i64,
+    pub pid: u32 = 0,
+    pub parent_pid: u32 = 0,
+    /// Store identifier when held as a woken store client in `app.woke_store`.
+    pub store_id: str = "",
+    /// Asynchronous post-session auto-close state machine (never sleeps while holding a DB handle).
+    pub pending_close: Option<PendingClientClose> = .None,
+}
 
 pub service Programs {
     /// Asks Windows, so only from a thread that the window does not wait for.
     fn running() -> Vec<RunningProgram> fails { AppError };
+    /// Samples cumulative I/O counters for the given process IDs. `.None` means unknown/unavailable (fail-closed veto).
+    fn io_counters(_pids: [u32]) -> Option<ProcessIoCounters> { .None }
+    /// Sends graceful `WM_CLOSE` to top-level windows owned by the verified `(pid, started_ns, path)`.
+    fn close_window(_pid: u32, _started_ns: i64, _path: str) -> bool { false }
 }
 
 /// Where no store opens anything.
@@ -25,8 +46,10 @@ priv struct StoreGame {
     folders: Vec<str>,
     /// A direct store executable owns the session until it exits, even if a process snapshot misses it.
     child_running: bool = false,
-    idle_steam: Option<str> = .None,
-    /// End of URI dispatch, used only to identify a newly started Steam client.
+    idle_client: Option<IdleStoreClient> = .None,
+    /// Matched observed game process `(pid, started_ns, path)` for safe graceful `StopGame`.
+    matched: Option<RunningProgram> = .None,
+    /// End of URI dispatch, used to identify a newly started store client.
     dispatched_ns: i64 = 0,
     /// Programs that ran before he asked are not this game starting.
     since_ns: i64,
@@ -74,25 +97,29 @@ priv fn own_folders(mut db: playcaddy.db.Database, id: i64) -> Vec<str> needs { 
 /// may have started already for the first time he asked.
 priv fn begin_store_game(mut app: AppRuntime, mut db: playcaddy.db.Database, plan: playcaddy.launch.LaunchPlan)
     needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
+    // Launching another game cancels any pending post-session store auto-close.
+    app.woke_store = .None
     let folders = own_folders(mut db, plan.game_id)?
-    let idle_steam: Option<str> = if folders.is_empty() { .None } else { idle_client(plan, auto_close(mut db)) }
+    let idle: Option<IdleStoreClient> = if folders.is_empty() { .None } else { idle_store_client(plan, load_auto_close_config(mut db)) }
     let since_ns = std.time.wall_ns()
     GameHost.start(plan)?
     let dispatched_ns = std.time.wall_ns()
     if app.store_game is .Some(before) && before.plan.game_id == plan.game_id {
         since_ns = before.since_ns
         dispatched_ns = before.dispatched_ns
-        idle_steam = if before.plan.target == plan.target { before.idle_steam.clone() } else { .None }
+        idle = if before.plan.target == plan.target { before.idle_client.clone() } else { .None }
     }
     let asked = std.sys.Clock.now()
     app.store_game = .None
     if !folders.is_empty() {
-        app.store_game = .Some(StoreGame { plan: plan.clone(), folders, idle_steam, since_ns, dispatched_ns, asked, next_look: asked + 2 * SECOND, seen: asked })
+        app.store_game = .Some(StoreGame { plan: plan.clone(), folders, idle_client: idle, since_ns, dispatched_ns, asked, next_look: asked + 2 * SECOND, seen: asked })
     }
 }
 
-/// A game that he asked a store for may still start, also after he closes the window.
-priv fn waits_for_store(app: AppRuntime) -> bool { app.store_game.is_some() }
+/// A game that he asked a store for may still start, or a woken store client may be in its auto-close grace period.
+priv fn waits_for_store(app: AppRuntime) -> bool {
+    app.store_game.is_some() || has_pending_client_close(app)
+}
 
 /// A store stub can exit before its successor appears. Start the normal grace period, not a new session.
 priv fn child_ended_session(mut app: AppRuntime, now: u64) -> bool needs { GameHost } fails { AppError } {
@@ -109,23 +136,27 @@ priv fn child_ended_session(mut app: AppRuntime, now: u64) -> bool needs { GameH
 
 priv enum StoreChange {
     None,
-    Started { started_ns: i64, steam: Option<RunningProgram> },
+    Started { started_ns: i64, client: Option<RunningProgram> },
     Ended,
 }
 
-/// Looks, when it is time, whether the store's game has started or ended.
+/// Looks, when it is time, whether the store's game has started or ended, and ticks any pending
+/// asynchronous store client auto-shutdown (grace period + I/O activity verification).
 pub fn AppRuntime.follow_store(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock, Programs, GameHost } fails { AppError } {
+    tick_pending_client_close(mut app)
     let .Some(watch) = app.store_game else { return }
     if app.stopped_s.is_some() || watch.child_running || std.sys.Clock.now() < watch.next_look { return }
     let looked = (try Programs.running()).ok()
     match observe_store(mut app, looked, std.sys.Clock.now()) {
         .None => (),
         .Ended => app.finish_game()?,
-        .Started { started_ns, steam } => {
+        .Started { started_ns, client } => {
             let .Some(game) = std.mem.take(mut app.store_game) else { return }
             let running = std.num.max(std.time.wall_ns() - started_ns, 0).to_u64()
             begin_session(mut app, game.plan, started_ns, game.seen - std.num.min(running, game.seen))?
-            app.woke_store = woken_client(steam, game.since_ns, std.num.min(started_ns, game.dispatched_ns))
+            app.woke_store = if game.idle_client is .Some(idle) {
+                woken_store_client(client, idle, game.since_ns, game.dispatched_ns, started_ns)
+            } else { .None }
             app.store_game = .Some(game)
         },
     }
@@ -133,29 +164,37 @@ pub fn AppRuntime.follow_store(mut app: AppRuntime) needs { std.sys.Fs, std.sys.
 
 priv fn observe_store(mut app: AppRuntime, looked: Option<Vec<RunningProgram>>, now: u64) -> StoreChange {
     let .Some(game) = app.store_game.clone() else { return .None }
-    let first: Option<i64> = .None
-    let steam: Option<RunningProgram> = .None
+    let first: Option<RunningProgram> = .None
+    let client: Option<RunningProgram> = .None
     for p in looked ?? [] {
-        if p.started_ns < game.since_ns || p.started_ns > (first ?? std.i64.MAX) { continue }
+        if p.started_ns < game.since_ns { continue }
         let path = plain_path(p.path)
-        if path.ends_with("\\steam.exe") {
-            if game.idle_steam is .Some(exe) && path == plain_path(exe) { steam = .Some(p.clone()) }
+        if game.idle_client is .Some(idle) && matches_idle_client(idle, path) {
+            if client.is_none() || (client is .Some(prev) && p.started_ns < prev.started_ns) {
+                client = .Some(p.clone())
+            }
             continue
         }
-        if game.folders.any({ f => within(path, f) }) { first = .Some(p.started_ns) }
+        if is_store_client_path(path) { continue }
+        if game.folders.any({ f => within(path, f) }) {
+            let best_ns = if first is .Some(f) { f.started_ns } else { std.i64.MAX }
+            if p.started_ns <= best_ns { first = .Some(p.clone()) }
+        }
     }
     let playing = app.active.is_some()
     game.next_look = now + (if !playing && now - game.asked < 60 * SECOND { 2 * SECOND } else { 5 * SECOND })
-    if first is .Some(started_ns) {
+    if first is .Some(proc) {
         game.seen = now
         game.missed = .None
+        game.matched = .Some(proc.clone())
         if !playing {
             app.store_game = .Some(game)
-            return .Started { started_ns, steam }
+            return .Started { started_ns: proc.started_ns, client }
         }
     } else if playing {
         // A look that Windows does not answer says nothing about the game.
         if looked.is_some() {
+            game.matched = .None
             let missed = game.missed ?? now
             if now - missed >= GAME_GONE { return .Ended }
             game.missed = .Some(missed)
@@ -166,6 +205,60 @@ priv fn observe_store(mut app: AppRuntime, looked: Option<Vec<RunningProgram>>, 
     }
     app.store_game = .Some(game)
     .None
+}
+
+/// Safely stops the currently active game according to the process-ownership contract:
+/// - Owned `IoChild`: graceful `WM_CLOSE` first (`force = false`), then clean termination on retry/`force = true`.
+/// - Observed store game: graceful `WM_CLOSE` ONLY to the verified `(pid, started_ns, path)` if still matching;
+///   NEVER terminates unrelated processes or store clients.
+/// Records session end cleanly via `finish_game` once process exit is confirmed.
+pub fn AppRuntime.stop_active_game(mut app: AppRuntime, force: bool) -> StopOutcome
+    needs { std.sys.Fs, std.sys.Clock, GameHost, Programs } fails { AppError } {
+    if app.read_only { return .Failed("La biblioteca está en modo de solo lectura") }
+    if app.active.is_none() && app.store_game.is_none() { return .NotRunning }
+
+    // Case 1: Direct owned IoChild (direct executable / emulator / direct-store stub still alive).
+    let is_owned_child = if app.store_game is .Some(watch) { watch.child_running } else { true }
+    if is_owned_child {
+        if !force {
+            if GameHost.active_child_info() is .Some((pid, path)) && pid > 0 {
+                let _ = Programs.close_window(pid, 0, path)
+            }
+        }
+        let outcome = GameHost.stop_active(force)
+        if outcome == .Stopped && app.active.is_some() {
+            app.finish_game()?
+        }
+        return outcome
+    }
+
+    // Case 2: Observed store game — strict `(pid, started_ns, path)` verification, graceful `WM_CLOSE` only.
+    let .Some(game) = app.store_game.clone() else { return .NotRunning }
+    let .Some(target) = game.matched else { return .NotOwned }
+    let target_plain = plain_path(target.path)
+    if target.pid == 0 || target.started_ns <= 0 || is_store_client_path(target_plain)
+        || !game.folders.any({ f => within(target_plain, f) }) {
+        return .NotOwned
+    }
+    let .Ok(running) = (try Programs.running()) else {
+        return .Failed("No se pudo verificar el proceso del juego")
+    }
+    let still_matching = running.any { p =>
+        p.pid == target.pid && p.started_ns == target.started_ns && plain_path(p.path) == target_plain
+    }
+    if !still_matching {
+        if app.active.is_some() {
+            app.finish_game()?
+        } else {
+            app.store_game = .None
+        }
+        return .Stopped
+    }
+    if Programs.close_window(target.pid, target.started_ns, target.path) {
+        .Closing
+    } else {
+        .Failed("No se pudo solicitar el cierre del juego")
+    }
 }
 
 /// The store's game runs: from here on it is a session like any other.
