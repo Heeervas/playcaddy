@@ -1,0 +1,120 @@
+namespace playcaddy.app
+
+priv layer DownloadProbe(result: ContainedResult, calls: view Mutex<Vec<playcaddy.model.RecipeStep>>): Programs {
+    fn running() -> Vec<RunningProgram> { [] }
+    fn run_contained(step: playcaddy.model.RecipeStep, _id: i64) -> ContainedResult {
+        calls.with { seen => seen.push(step.clone()) }
+        result
+    }
+}
+
+priv layer DownloadHome: LinkHost {
+    fn own_exe() -> str { "/tools/PlayCaddy.exe" }
+    fn opener() -> Option<str> { .None }
+    fn register(_exe: str) fails { AppError } { fail AppError.Links }
+    fn unregister() fails { AppError } { fail AppError.Links }
+    fn desktop() -> str fails { AppError } { fail AppError.Links }
+}
+
+priv fn download_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in ["/games/Demo", "/new/New Games", "/tools/workers", "/profile"] { std.sys.Fs.make_dir_all(path)? }
+    for exe in ["legendary", "gogdl", "nile"] { std.sys.Fs.write("/tools/workers/$exe.exe", [1])? }
+    std.sys.Fs.write("/profile/gogdl.json", [1])?
+}
+
+priv fn installed_copy(worker: StoreWorker) -> StoreCopy {
+    StoreCopy { worker, id: "42", name: "Demo", installed: "/games/Demo" }
+}
+
+test "clientless supports only worker-specific noninteractive argv for all six actions" {
+    provide { std.sys.MemFs } {
+        download_fixture()?
+        let plain = DownloadOptions {}
+        let target = download_options(r#"{"target":"/new/New Games"}"#)?
+        let epic = installed_copy(.Legendary)
+        let gog = installed_copy(.Gogdl)
+        let nile = installed_copy(.Nile)
+        let fresh = StoreCopy { installed: "", ..epic.clone() }
+        let .Some(step) = download_step(fresh, .Install, target, "/tools", "/profile")? else { fail NotFound {} }
+        assert step.arguments == ["-y", "install", "42", "--base-path", "/new/New Games", "--skip-dlcs", "--skip-sdl"]
+        assert step.executable == "/tools/workers/legendary.exe" && step.timeout_ms == 300000
+        assert download_step(epic, .Move, target, "/tools", "/profile")? is .Some(m) && m.arguments == ["-y", "move", "42", "/new/New Games"]
+        assert download_step(epic, .SyncCloudSaves, plain, "/tools", "/profile")? is .Some(s) && s.arguments == ["-y", "sync-saves", "42"]
+        assert download_step(nile, .Repair, plain, "/tools", "/profile")? is .Some(n) && n.arguments == ["verify", "42", "--path", "/games/Demo"]
+        assert download_step(gog, .Update, plain, "/tools", "/profile")? is .Some(g) && g.arguments == ["--auth-config-path", "/profile/gogdl.json", "update", "42", "--platform", "windows", "--path", "/games/Demo"]
+        for enabled in [true, false] {
+            let opts = DownloadOptions { dlc: .Some(enabled) }
+            let .Some(d) = download_step(gog, .ToggleDlc, opts, "/tools", "/profile")? else { fail NotFound {} }
+            assert d.arguments.contains(if enabled { "--with-dlcs" } else { "--skip-dlcs" })
+        }
+        assert download_step(nile, .Move, target, "/tools", "/profile")?.is_none()
+        assert download_step(gog, .SyncCloudSaves, plain, "/tools", "/profile")?.is_none()
+        assert download_step(epic, .ToggleDlc, plain, "/tools", "/profile")?.is_none()
+    }
+}
+
+test "clientless rejects flags traversal shell syntax aliases and nonempty destinations" {
+    provide { std.sys.MemFs } {
+        download_fixture()?
+        assert (try download_options(r#"{"argv":["--help"]}"#)).is_err()
+        let copy = installed_copy(.Legendary)
+        for id in ["--help", "a/b", "a&b", "a..b", "a%p", "x\ny", "x|y", "\"quoted\""] {
+            let bad = StoreCopy { id: id.clone(), ..copy.clone() }
+            assert (try download_step(bad, .Update, DownloadOptions {}, "/tools", "/profile")).is_err()
+        }
+        std.sys.Fs.symlink("/new/New Games", "/new/link")?
+        std.sys.Fs.write("/new/New Games/key", [1])?
+        for path in ["/", "relative", "/new/link", "/new/../games", "C:games", "//host/share", "/new/New Games", "/games/Demo", "/tools/workers", "/new/a;b", "/new/a&b"] {
+            assert (try download_step(copy, .Move, DownloadOptions { target: path.clone() }, "/tools", "/profile")).is_err()
+        }
+    }
+}
+
+test "clientless queues before running, pause never spawns, timeout and nonzero are not success" {
+    let calls = Mutex.new<Vec<playcaddy.model.RecipeStep>>([])
+    defer { let _ = Mutex.into_inner(move calls) }
+    let step = playcaddy.model.RecipeStep { phase: .BeforeLaunch, executable: "/tools/workers/nile.exe" }
+    let states: Vec<ClientlessState> = []
+    for result in [ContainedResult.Timeout, .Cancelled, .Exited(5), .Exited(0)] {
+        provide { DownloadProbe(result, calls) } {
+            states = []
+            assert download_run(.Nile, step, 7, true, { s => states.push(s.clone()) }) == .Paused
+            assert states == [.Queued]
+            let last = download_run(.Nile, step, 7, false) { s => states.push(s.clone()) }
+            assert states[1] == .Queued && states[2] is .Running { pct: .None, .. }
+            if result == .Exited(0) { assert last == .Completed } else { assert last is .Failed(_) }
+        }
+    }
+    assert calls.with({ xs => xs.len() }) == 4
+}
+
+@tag("db_native")
+test "clientless store aliases fallback before handoff and never claim an unowned download" {
+    let calls = Mutex.new<Vec<playcaddy.model.RecipeStep>>([])
+    defer { let _ = Mutex.into_inner(move calls) }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, DownloadHome, DownloadProbe(.Exited(0), calls) } {
+        editor_profile()?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO game_sources(game_id,plugin_id,store_game_id,origin) VALUES(7,'00000002-dbd1-46c6-b5d0-b1ba559d10e4','Demo','import'),(7,'gog-library','42','gog'),(7,'amazon-library','A','amazon')")?
+        }
+        let before = app.drawer.header().badge()
+        assert app.clientless(7, .Install, "epic")? == .FallbackStore("Abrir en Epic")
+        assert app.clientless(7, .Update, "gog")? == .FallbackStore("Abrir en GOG")
+        assert app.clientless(7, .Install, "amazon")? == .FallbackStore("Abrir en Amazon")
+        assert (try app.clientless(7, .Install, "")).is_err()
+        assert app.drawer.header().badge() == before && calls.with({ xs => xs.is_empty() })
+        download_fixture()?
+        let options = r#"{"store":"epic","target":"/new/New Games"}"#
+        provide { NoPrograms } {
+            assert app.clientless(7, .Install, options)? == .FallbackStore("Abrir en Epic")
+            assert app.drawer.header().badge() == before && app.drawer.header().completed == 0
+        }
+        assert app.clientless(7, .Install, options)? == .Completed
+        assert calls.with({ xs => xs.len() }) == 1 && app.drawer.header().completed == 1
+        app.read_only = true
+        assert (try app.clientless(7, .Install, options)).is_err()
+    }
+}

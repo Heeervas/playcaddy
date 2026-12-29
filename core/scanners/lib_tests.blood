@@ -26,7 +26,7 @@ test "TOML scanner rejects malformed, mistyped or dangerous defaults" {
     assert defaults("pc", "C:/../games")?.root == "C:/games"
 }
 
-test "read-only traversal prunes globs, symlinks and depth and sorts proposals" {
+test "scanner read-only traversal prunes globs, symlinks and depth and sorts proposals" {
     let configs = parse_config("""
         [[scanner]]
         root = 'games/./'
@@ -40,25 +40,134 @@ test "read-only traversal prunes globs, symlinks and depth and sorts proposals" 
         max_depth = 0
         extensions = ['.EXE']
         """)?
-    let fs = std.r#test.MemFs.new()
-    fs.make_dir_all("games/Folder/deep")?
-    fs.make_dir_all("games/Updates")?
-    for path in ["zeta.NSP", "Folder/Ángel.XCI", "Updates/bad.nsp", "Folder/deep/no.nsp", "Folder/Skip Me.xci", "demo-ñ.nsp", "Folder/other.exe", "Setup.EXE", "Title.exe", "title.exe"] {
-        fs.write("games/$path", [1])?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("games/Folder/deep")?
+        std.sys.Fs.make_dir_all("games/Updates")?
+        for path in ["zeta.NSP", "Folder/Ángel.XCI", "Updates/bad.nsp", "Folder/deep/no.nsp", "Folder/Skip Me.xci", "demo-ñ.nsp", "Folder/other.exe", "Setup.EXE", "Title.exe", "title.exe"] {
+            std.sys.Fs.write("games/$path", [1])?
+        }
+        std.sys.Fs.symlink("Folder", "games/link")?
+        let roms = scan(configs[0])?
+        assert roms.len() == 2 && roms[0].name == "Ángel" && roms[1].name == "zeta"
+        assert roms[0].source_key == "yuzu:games/folder/ángel.xci"
+        assert roms[0].emulator == r"D:\Emulators\Yuzu.exe"
+        let pc = scan(configs[1])?
+        assert pc.len() == 1 && pc[0].path == "games/Title.exe" && pc[0].emulator.is_empty()
+        assert std.sys.Fs.read("games/Title.exe")? == [1]
     }
-    fs.symlink("games/link", "Folder")?
-    let roms = walk(configs[0]) { dir => fs.list(dir)? }?
-    assert roms.len() == 2 && roms[0].name == "Ángel" && roms[1].name == "zeta"
-    assert roms[0].source_key == "yuzu:games/folder/ángel.xci"
-    assert roms[0].emulator == r"D:\Emulators\Yuzu.exe"
-    let pc = walk(configs[1]) { dir => fs.list(dir)? }?
-    assert pc.len() == 1 && pc[0].path == "games/Title.exe" && pc[0].emulator.is_empty()
-    assert fs.read("games/Title.exe")? == [1]
 }
 
-test "a listing error cannot be mistaken for a complete empty scan" {
-    let fs = std.r#test.MemFs.new()
-    let config = defaults("pc", "missing")?
-    let result = try walk(config) { dir => fs.list(dir)? }
-    assert result is .Err(err) && err.kind == .NotFound
+test "scanner listing error cannot be mistaken for a complete empty scan" {
+    provide { std.sys.MemFs } {
+        let config = defaults("eden", "missing")?
+        let result = try scan(config)
+        assert result is .Err(err) && err.kind == .NotFound
+        assert (try scan(defaults("pc", "missing")?)).is_err()
+    }
+}
+
+priv fn catalog_list(row: toml.Value, key: str) -> Vec<str> fails { NotFound } {
+    let .Some(items) = row.get_array(key) else { fail NotFound {} }
+    let out: Vec<str> = []
+    for item in items {
+        let .Str(value) = item else { fail NotFound {} }
+        out.push(value.clone())
+    }
+    out
+}
+
+test "emulator catalog agrees with every compiled scanner profile" {
+    provide { std.sys.SystemFs } {
+        let catalog = toml.parse(std.sys.Fs.read_text(EMULATOR_CATALOG)?)?
+        let .Some(rows) = catalog.get_array("emulator") else { fail NotFound {} }
+        assert rows.len() == PROFILES.len() && rows.len() >= 26
+        let seen: Set<str> = []
+        for row in rows {
+            let id = row.get_str("id") ?? ""
+            assert seen.insert(id.clone())
+            let c = defaults(id, "games")?
+            assert row.get_str("platform_id") == .Some(c.platform_id.clone())
+            assert row.get_str("platform") == .Some(c.platform.clone())
+            assert row.get_str("executable") == .Some(c.executable.clone())
+            assert row.get_str("state_dir") == .Some(c.state_dir.clone())
+            assert catalog_list(row, "extensions")? == c.extensions
+            assert catalog_list(row, "arguments")? == c.arguments
+            assert catalog_list(row, "state_patterns")? == c.state_patterns
+            assert catalog_list(row, "resume")? == c.resume
+        }
+    }
+}
+
+// One-byte fixtures produced by 7z (unencoded header) and zipfile respectively.
+priv fn seven_fixture() -> Vec<u8> { [
+    55, 122, 188, 175, 39, 28, 0, 4, 224, 169, 246, 97, 1, 0, 0, 0, 0, 0, 0, 0, 62, 0, 0, 0,
+    0, 0, 0, 0, 8, 225, 43, 128, 120, 1, 4, 6, 0, 1, 9, 1, 0, 7, 11, 1, 0, 1, 1, 0,
+    12, 1, 0, 8, 10, 1, 131, 22, 220, 140, 0, 0, 5, 1, 17, 19, 0, 78, 0, 111, 0, 118, 0, 97,
+    0, 46, 0, 110, 0, 101, 0, 115, 0, 0, 0, 25, 0, 21, 6, 1, 0, 32, 128, 128, 17, 0, 0
+] }
+
+priv fn zip_fixture() -> Vec<u8> { [
+    80, 75, 3, 4, 20, 0, 0, 0, 0, 0, 0, 0, 33, 0, 131, 22, 220, 140, 1, 0, 0, 0, 1, 0,
+    0, 0, 8, 0, 0, 0, 78, 111, 118, 97, 46, 110, 101, 115, 120, 80, 75, 1, 2, 20, 3, 20, 0, 0,
+    0, 0, 0, 0, 0, 33, 0, 131, 22, 220, 140, 1, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 78, 111, 118, 97, 46, 110, 101, 115, 80, 75, 5,
+    6, 0, 0, 0, 0, 1, 0, 1, 0, 54, 0, 0, 0, 39, 0, 0, 0, 0, 0
+] }
+
+test "scanner emulator directories identify ROMs without reading packed content as names" {
+    provide { std.sys.MemFs, LocalScanner } {
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.Fs.write("/r/title.7z", seven_fixture())?
+        std.sys.Fs.write("/r/title.zip", zip_fixture())?
+        for path in ["/r/title.zip", "/r/title.7z"] {
+            assert ScannerProvider.members(path)? == .Some(["Nova.nes"])
+        }
+        let games = scan(defaults("retroarch", "/r")?)?
+        assert games.len() == 2 && games[0].name == "Nova" && games[1].name == "Nova"
+        let damaged = seven_fixture()
+        damaged[68] ^= 1
+        std.sys.Fs.write("/r/title.7z", damaged)?
+        assert ScannerProvider.members("/r/title.7z")?.is_none()
+    }
+}
+
+test "scanner archives reject traversal encryption invalid offsets and unbounded names and counts" {
+    for name in ["..", "../a", "a/../b", "a//b", "a/./b", "C:/a", "a\\b", "/a", "a\0b"] { assert !member_name(name) }
+    let bytes = zip_fixture()
+    let .Some((start, len, count)) = zip_eocd(bytes, bytes.len()) else { fail NotFound {} }
+    let dir = bytes.slice(start, start + len)
+    assert zip_members(dir, start, count).is_some()
+    for pos in [8u64, 29, 34, 45] {
+        let bad = dir.clone()
+        bad[pos] = 255
+        assert zip_members(bad, start, count).is_none()
+    }
+    for n in 0..dir.len() { assert zip_members(dir[..n], start, count).is_none() }
+    for pos in [5u64, 11, 17] {
+        let bad = bytes.clone()
+        bad[bytes.len() - 22 + pos] = 255
+        assert zip_eocd(bad, bytes.len()).is_none()
+    }
+}
+
+test "scanner emulator with multiple archive members requires review" {
+    provide { std.sys.MemFs, LocalScanner } {
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.Fs.write("/r/pair.zip", [
+    80, 75, 3, 4, 20, 0, 0, 0, 0, 0, 0, 0, 33, 0, 131, 22, 220, 140, 1, 0, 0, 0, 1, 0,
+    0, 0, 5, 0, 0, 0, 97, 46, 110, 101, 115, 120, 80, 75, 3, 4, 20, 0, 0, 0, 0, 0, 0, 0,
+    33, 0, 131, 22, 220, 140, 1, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 98, 46, 110, 101, 115, 120,
+    80, 75, 1, 2, 20, 3, 20, 0, 0, 0, 0, 0, 0, 0, 33, 0, 131, 22, 220, 140, 1, 0, 0, 0,
+    1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 97, 46,
+    110, 101, 115, 80, 75, 1, 2, 20, 3, 20, 0, 0, 0, 0, 0, 0, 0, 33, 0, 131, 22, 220, 140, 1,
+    0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 36, 0, 0,
+    0, 98, 46, 110, 101, 115, 80, 75, 5, 6, 0, 0, 0, 0, 2, 0, 2, 0, 102, 0, 0, 0, 72, 0,
+    0, 0, 0, 0
+        ])?
+        let config = defaults("mesen", "/r")?
+        let cursor = ScanCursor.new(config)
+        let .Some(preview) = cursor.advance()? else { fail NotFound {} }
+        assert preview.entries[0] is .Ambiguous { candidates, .. } && candidates == ["a.nes", "b.nes"]
+        assert scan(config)?.is_empty()
+    }
 }

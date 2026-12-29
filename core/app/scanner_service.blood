@@ -1,39 +1,106 @@
 namespace playcaddy.app
 
-pub enum ScannerCommand { Start(str), Cancel }
-pub enum ScannerReply { Started, Cancelled, Preview(Vec<playcaddy.model.ScannerProposal>), Failed }
+pub enum ScannerCommand { Start(str), Watched(str), Cancel }
+pub enum ScannerReply { Started, Cancelled, Preview(playcaddy.scanners.ScanPreview), Failed }
 
-/// Owned by the library worker. One folder or bounded archive batch per turn,
-/// with a chance to process cancellation between turns. Never writes games.
-pub struct ScannerService { priv cursor: Option<playcaddy.scanners.ScanCursor> = .None }
+/// The library worker owns both cursors. No game writes, including on cancel.
+priv enum ScanWork { Roms(playcaddy.scanners.ScanCursor), Local(WatchedScan) }
+pub struct ScannerService { priv work: Option<ScanWork> = .None }
 
 pub fn ScannerService.new() -> ScannerService { ScannerService {} }
 
-pub fn ScannerService.busy(service: ScannerService) -> bool { service.cursor.is_some() }
+pub fn ScannerService.busy(service: ScannerService) -> bool { service.work.is_some() }
 
 pub fn ScannerService.request(mut service: ScannerService, command: ScannerCommand) -> ScannerReply {
     if command is .Cancel {
-        service.cursor = .None
+        service.work = .None
         return .Cancelled
     }
-    let .Start(text) = command else { return .Failed }
-    if service.cursor.is_some() || text.len() > 65536 { return .Failed }
-    let .Ok(configs) = (try playcaddy.scanners.parse_config(text)) else { return .Failed }
-    if configs.len() != 1 { return .Failed }
-    service.cursor = .Some(playcaddy.scanners.ScanCursor.new(configs[0]))
+    if service.busy() { return .Failed }
+    let config = match command {
+        .Watched(root) if root.len() <= 1024 => playcaddy.scanners.defaults("pc", root) ?? return .Failed,
+        .Start(text) if text.len() <= 65536 => {
+            let configs = playcaddy.scanners.parse_config(text) ?? return .Failed
+            if configs.len() != 1 { return .Failed }
+            configs[0].clone()
+        },
+        _ => return .Failed,
+    }
+    if config.profile == "pc" {
+        let local = playcaddy.scanners.WatchedFolderConfig {
+            root: config.root, platform: config.platform, exclude: config.exclude, max_depth: config.max_depth,
+        }
+        service.work = .Some(.Local(WatchedScan { config: local }))
+    } else {
+        service.work = .Some(.Roms(playcaddy.scanners.ScanCursor.new(config)))
+    }
     .Started
 }
 
 pub fn ScannerService.tick(mut service: ScannerService) -> Option<ScannerReply> needs { std.sys.Fs } {
-    let .Some(cursor) = move std.mem.take(mut service.cursor) else { return .None }
-    provide { playcaddy.scanners.LocalScanner } {
-        match try cursor.advance() {
-            .Err(_) => .Some(.Failed),
-            .Ok(.Some(rows)) => .Some(.Preview(rows)),
-            .Ok(.None) => {
-                service.cursor = .Some(move cursor)
-                .None
+    let .Some(work) = move std.mem.take(mut service.work) else { return .None }
+    match move work {
+        .Local(scan) => {
+            let done = scan.advance() ?? return .Some(.Failed)
+            if done { return .Some(.Preview(scan.preview)) }
+            service.work = .Some(.Local(move scan))
+        },
+        .Roms(cursor) => provide { playcaddy.scanners.LocalScanner } {
+            let ready = cursor.advance() ?? return .Some(.Failed)
+            if move ready is .Some(preview) { return .Some(.Preview(move preview)) }
+            service.work = .Some(.Roms(move cursor))
+        },
+    }
+    .None
+}
+
+priv struct WatchedScan {
+    config: playcaddy.scanners.WatchedFolderConfig,
+    pending: Vec<std.sys.DirEntry> = [],
+    preview: playcaddy.scanners.ScanPreview = playcaddy.scanners.ScanPreview {},
+}
+
+// Give the existing folder scanner exactly one root entry per turn. All
+// subdirectory, stat, exclusion and scoring behavior remains its own.
+priv layer OneInstallation(root: str, move entry: std.sys.DirEntry, move visited: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let entries: Vec<std.sys.DirEntry> = if dir == root { [entry.clone()] } else { std.sys.Fs.list(dir)? }
+        visited.with_mutex { n => n += entries.len() }
+        entries
+    }
+    ..
+}
+
+priv fn WatchedScan.advance(mut scan: WatchedScan) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = scan.config.root.clone()
+    if std.sys.Fs.lstat(root)?.kind != .Dir { fail std.sys.io(.NotDir, root) }
+    if scan.pending.is_empty() {
+        scan.pending = std.sys.Fs.list(root)?
+        if scan.pending.len() > scan.config.max_entries { fail std.sys.io(.Invalid, "scan limit") }
+        scan.pending.sort_by { a, b => b.name.lower().cmp(a.name.lower()) }
+        return scan.pending.is_empty()
+    }
+    if scan.config.max_entries == 0 || scan.preview.entries.len() >= scan.config.max_results {
+        scan.preview.entries.push(.Skipped { path: root, reason: "Se alcanzó el límite de la vista previa" })
+        return true
+    }
+    let .Ok(entry) = (try scan.pending.pop()) else { return true }
+    let visited = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex(move visited)
+    let rows = provide { OneInstallation(root, move entry, visited.share()) } {
+        playcaddy.scanners.scan_local_folder(scan.config) catch { _ => fail std.sys.io(.Invalid, "scanner") }
+    }
+    scan.config.max_entries = scan.config.max_entries.saturating_sub(visited.with_mutex { n => n })
+    for row in move rows {
+        let result: playcaddy.scanners.ScanEntry = match move row {
+            .Matched(game) => .Matched { game, member: "", choices: [playcaddy.scanners.LaunchChoice {}], saves: [] },
+            .Skipped { folder, reason } => .Skipped { path: folder, reason },
+            .Ambiguous { folder, candidates } => .Ambiguous {
+                folder, candidates: [candidate.path.clone() for candidate in candidates],
+                reason: "Revisa los ejecutables: no se pudo identificar uno principal",
             },
         }
+        scan.preview.entries.push(move result)
     }
+    scan.pending.is_empty()
 }

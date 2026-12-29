@@ -1,0 +1,246 @@
+namespace playcaddy.app
+
+/// The host reports only exit status, never invent a percentage from elapsed time.
+@derive(Eq)
+pub enum ClientlessState {
+    Queued,
+    Running { pct: Option<u64>, detail: str },
+    Paused,
+    Completed,
+    Failed(str),
+    FallbackStore { label: str },
+}
+
+@derive(Copy, Eq)
+priv enum StoreWorker { Legendary, Gogdl, Nile }
+
+priv fn store_label(worker: StoreWorker) -> str {
+    match worker { .Legendary => "Epic", .Gogdl => "GOG", .Nile => "Amazon" }
+}
+
+priv fn worker_file(worker: StoreWorker) -> str {
+    match worker { .Legendary => "legendary.exe", .Gogdl => "gogdl.exe", .Nile => "nile.exe" }
+}
+
+priv fn fallback_store(worker: StoreWorker) -> ClientlessState {
+    .FallbackStore("Abrir en ${store_label(worker)}")
+}
+
+priv fn download_label(action: playcaddy.model.ClientlessAction) -> str {
+    match action {
+        .Install => "Instalar", .Update => "Actualizar", .Repair => "Verificar y reparar",
+        .Move => "Mover", .ToggleDlc => "Gestionar DLC", .SyncCloudSaves => "Sincronizar partidas",
+    }
+}
+
+/// The drawer may select a store, an empty destination or an explicit DLC
+/// policy. Never take a program, account, command, game ID or argv from it.
+@derive(std.Json)
+priv struct DownloadOptions {
+    store: str = "",
+    target: str = "",
+    dlc: Option<bool> = .None,
+}
+
+priv struct StoreCopy {
+    worker: StoreWorker,
+    id: str,
+    name: str,
+    installed: str,
+}
+
+priv fn download_options(raw: str) -> DownloadOptions fails { AppError } {
+    if raw.len() > 2048 || has_control(raw) { fail AppError.InvalidAction }
+    if raw.is_empty() || raw is "epic" | "gog" | "amazon" { return DownloadOptions { store: raw.clone() } }
+    let doc = std.json.decode<std.json.Value>(raw) ?? fail AppError.InvalidAction
+    let .Object { keys, .. } = doc else { fail AppError.InvalidAction }
+    for i in 0..keys.len() {
+        if !(keys[i] is "store" | "target" | "dlc") { fail AppError.InvalidAction }
+    }
+    let opts = std.json.decode<DownloadOptions>(raw) ?? fail AppError.InvalidAction
+    if !(opts.store is "" | "epic" | "gog" | "amazon") { fail AppError.InvalidAction }
+    opts
+}
+
+/// Resolve the same aliases as import and exclusions. A multi-store game
+/// requires a choice; do not mutate the first source returned by SQLite.
+priv fn download_copy(app: AppRuntime, game_id: i64, options: DownloadOptions) -> StoreCopy
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let game = playcaddy.db.get_game(mut db, game_id) catch { _ => fail AppError.Database }
+    let sources = playcaddy.db.list_game_sources(mut db, game_id) catch { _ => fail AppError.Database }
+    let found: Option<StoreCopy> = .None
+    for source in sources {
+        let worker: StoreWorker = match playcaddy.db.library_plugin(source.plugin_id) {
+            "epic-library" => .Legendary, "gog-library" => .Gogdl, "amazon" => .Nile,
+            _ => continue,
+        }
+        if !options.store.is_empty() && store_label(worker).ascii_lower_str() != options.store { continue }
+        if found is .Some(previous) {
+            if previous.worker == worker && previous.id == source.store_game_id { continue }
+            fail AppError.InvalidAction
+        }
+        found = .Some(StoreCopy {
+            worker, id: source.store_game_id.clone(), name: game.name.clone(),
+            installed: if game.is_installed { game.install_directory.clone() } else { "" },
+        })
+    }
+    found ?? fail AppError.InvalidAction
+}
+
+priv fn cli_path(path: str) -> bool {
+    only(path.replace("\\", "/"), { c => letter_or_digit(c) || c is ':' | '/' | '-' | '_' | '.' | ' ' })
+}
+
+priv fn safe_download_path(path: str) -> bool needs { std.sys.Fs } {
+    let normalized = path.replace("\\", "/")
+    if !cli_path(path) { return false }
+    let parts = normalized.lower().split("/")
+    if parts.len() < 3 || parts[1] is "windows" | "program files" | "program files (x86)" | "programdata" | "boot" { return false }
+    for i in 1..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part.ends_with(".") || part.starts_with(" ") || part.ends_with(" ") || part.contains(":") { return false }
+        if part is "playnite" | "playcaddy" | "system32" | "appdata" | "startup" { return false }
+    }
+    safe_game_directory(path)
+}
+
+priv fn overlaps_download(path: str, other: str) -> bool {
+    if other.is_empty() { return false }
+    let a = disk_path(path)
+    let b = disk_path(other)
+    a.starts_with(b) || b.starts_with(a)
+}
+
+priv fn download_supported(worker: StoreWorker, action: playcaddy.model.ClientlessAction) -> bool {
+    match action {
+        .Install | .Update | .Repair => true,
+        .Move | .SyncCloudSaves => worker == .Legendary,
+        .ToggleDlc => worker == .Gogdl,
+    }
+}
+
+/// gogdl's DLC switch applies to the whole set, not an arbitrary extra id.
+/// No store executable, launch verb, URI, shell or interactive login here.
+priv fn download_args(copy: StoreCopy, action: playcaddy.model.ClientlessAction, options: DownloadOptions, auth: str)
+    -> Vec<str> fails { AppError } {
+    let id = copy.id.clone()
+    let path = if action == .Install { options.target.clone() } else { copy.installed.clone() }
+    match copy.worker {
+        .Legendary => match action {
+            .Install => ["-y", "install", id, "--base-path", path, "--skip-dlcs", "--skip-sdl"],
+            .Update => ["-y", "install", id, "--update-only", "--skip-dlcs", "--skip-sdl"],
+            .Repair => ["-y", "install", id, "--repair", "--skip-dlcs", "--skip-sdl"],
+            .Move => ["-y", "move", id, options.target.clone()],
+            .SyncCloudSaves => ["-y", "sync-saves", id],
+            .ToggleDlc => fail AppError.InvalidAction,
+        },
+        .Gogdl => {
+            let verb = match action {
+                .Install => "download", .Repair => "repair", .Update | .ToggleDlc => "update",
+                _ => fail AppError.InvalidAction,
+            }
+            let args: Vec<str> = ["--auth-config-path", auth.clone(), verb, id, "--platform", "windows", "--path", path]
+            if action == .ToggleDlc {
+                let enabled = options.dlc ?? fail AppError.InvalidAction
+                args.push(if enabled { "--with-dlcs" } else { "--skip-dlcs" })
+            }
+            args
+        },
+        .Nile => {
+            let verb = match action {
+                .Install => "install", .Update => "update", .Repair => "verify", _ => fail AppError.InvalidAction,
+            }
+            [verb, id, "--path", path]
+        },
+    }
+}
+
+/// Only operator-installed workers beside our executable. Never search PATH,
+/// the current folder, the plugin tree or a ROM directory for programs.
+priv fn download_step(copy: StoreCopy, action: playcaddy.model.ClientlessAction, options: DownloadOptions, home: str, profile: str)
+    -> Option<playcaddy.model.RecipeStep> needs { std.sys.Fs } fails { AppError } {
+    if !amazon_id(copy.id) || copy.id.contains("..") || copy.id.ends_with(".")
+        || (copy.worker == .Gogdl && !digits(copy.id, 20)) { fail AppError.InvalidAction }
+    if !download_supported(copy.worker, action) { return .None }
+    if !options.target.is_empty() {
+        if !(action is .Install | .Move) || !safe_download_path(options.target)
+            || overlaps_download(options.target, profile) || overlaps_download(options.target, home)
+            || overlaps_download(options.target, copy.installed) { fail AppError.InvalidAction }
+        let entries = std.sys.Fs.list(options.target) ?? fail AppError.InvalidAction
+        if !entries.is_empty() { fail AppError.InvalidAction }
+    }
+    if options.dlc.is_some() && action != .ToggleDlc { fail AppError.InvalidAction }
+    if home.is_empty() { return .None }
+    let directory = std.path.join(home, "workers")
+    let exe = std.path.join(directory, worker_file(copy.worker))
+    if !cli_path(directory) || !safe_game_directory(directory) || !((try std.sys.Fs.lstat(exe)) is .Ok(info) && info.kind == .File) { return .None }
+    let auth = std.path.join(profile, "gogdl.json")
+    if copy.worker == .Gogdl && (!cli_path(auth) || !safe_game_directory(profile) || !((try std.sys.Fs.lstat(auth)) is .Ok(file) && file.kind == .File)) { return .None }
+    if action is .Install | .Move && options.target.is_empty() { fail AppError.InvalidAction }
+    if action == .Install {
+        if !copy.installed.is_empty() { fail AppError.InvalidAction }
+    } else if !safe_download_path(copy.installed) || overlaps_download(copy.installed, profile) || overlaps_download(copy.installed, home) {
+        fail AppError.InvalidAction
+    }
+    .Some(playcaddy.model.RecipeStep {
+        phase: .BeforeLaunch, executable: exe, directory, timeout_ms: 300_000,
+        arguments: download_args(copy, action, options, auth)?,
+    })
+}
+
+priv fn download_run(worker: StoreWorker, step: playcaddy.model.RecipeStep, id: i64, paused: bool, publish: ClientlessState -> ())
+    -> ClientlessState needs { Programs } {
+    publish(.Queued)
+    // Pause before dispatch only. The contained host cannot suspend a live CLI.
+    if paused { return .Paused }
+    publish(.Running { pct: .None, detail: "En curso" })
+    match Programs.run_contained(step, id) {
+        .Exited(0) => .Completed,
+        .Exited(code) => .Failed("El proceso terminó con el código $code"),
+        .Cancelled => .Failed("Operación cancelada"),
+        .Timeout => .Failed("Se agotó el tiempo de espera"),
+        .Unavailable => fallback_store(worker),
+    }
+}
+
+priv fn download_row(mut drawer: playcaddy.activity_drawer.ActivityDrawerState, game_id: i64, title: str, state: ClientlessState) {
+    let status: playcaddy.model.JobStatus = match state {
+        .Queued => .Queued, .Running { .. } => .Running, .Paused => .Paused,
+        .Completed => .Succeeded, .Failed(_) => .Failed, .FallbackStore(_) => return,
+    }
+    let pct: Option<u64> = if state is .Running { pct, .. } { pct } else { .None }
+    let text = match state {
+        .Running { detail, .. } => "$title · $detail", .Failed(reason) => "$title · $reason", _ => title.clone(),
+    }
+    // The local worker owns this row, never a positive plugin scheduler ID.
+    drawer.update(playcaddy.model.JobRecord {
+        id: -game_id, plugin: "playcaddy", kind: "note.download", priority: .Interactive,
+        payload_json: "{}", idempotency_key: "", attempts: 1, status, message: text,
+        progress_current: (pct ?? 0).to_i64(), progress_total: if pct.is_some() { 100 } else { 0 },
+        last_error: "", created_at: "", updated_at: "",
+    })
+}
+
+/// Service thread only. download_copy closes its database before any child
+/// can start. Neither the passive report nor the fallback opens the store.
+pub fn AppRuntime.clientless(mut app: AppRuntime, id: i64, action: playcaddy.model.ClientlessAction, raw: str)
+    -> ClientlessState needs { Programs, LinkHost, std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only || id <= 0 { fail AppError.InvalidAction }
+    let options = download_options(raw)?
+    let copy = download_copy(app, id, options)?
+    let home = std.path.parent(LinkHost.own_exe().replace("\\", "/")) ?? ""
+    let .Some(step) = download_step(copy, action, options, home, app.root)? else { return fallback_store(copy.worker) }
+    let title = "${copy.name} · ${store_label(copy.worker)} · ${download_label(action)}"
+    let paused = !restore_idle(app)
+    // The host can still refuse containment at spawn. Commit no activity
+    // (not even a stale running row) if there is no owned worker.
+    let drawer = app.drawer.clone()
+    let result = download_run(copy.worker, step, id, paused) { state => download_row(mut drawer, id, title, state) }
+    if !(result is .FallbackStore(_)) {
+        download_row(mut drawer, id, title, result)
+        app.drawer = move drawer
+    }
+    result
+}
