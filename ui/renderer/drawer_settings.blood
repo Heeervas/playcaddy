@@ -3,7 +3,22 @@ namespace playcaddy.renderer
 
 pub const FIELDS_TITLE: str = "Campos visibles"
 
+pub const CATEGORIES: [str; 6] = ["General", "Apariencia y sonido", "Integraciones y salud", "Biblioteca y fuentes", "Datos y privacidad", "Aplicación y ayuda"]
+
+pub fn SettingGroup.category(group: SettingGroup) -> u64 {
+    match group.key {
+        "look" => 1,
+        "closing" | "flux" => 2,
+        "library" | "metadata" | "exclusions" => 3,
+        "backup" | "sync" | "integrations" => 4,
+        "updates" | "diagnostics" => 5,
+        _ => 0,
+    }
+}
+
 pub enum SettingControl {
+    Studio,
+    Requires(str),
     LogFolder,
     Switch(bool),
     Fields,
@@ -75,7 +90,6 @@ pub struct BackupCard {
     pub picked: Option<u64> = .None,
     /// What the chosen copy would put in place of what there is.
     pub preview: Vec<str> = [],
-    pub ready: bool = false,
 }
 
 pub struct ExcludedLine { pub at: u64, pub name: str, pub store: str }
@@ -162,6 +176,9 @@ pub fn StoreLine.action(store: StoreLine, words: Words = Words {}) -> str {
 }
 
 pub struct PluginLine {
+    pub account_only: bool = false,
+    pub trust: bool = false,
+    pub missing: bool = false,
     pub store: Option<StoreLine> = .None,
     pub id: str,
     pub name: str,
@@ -184,16 +201,16 @@ pub struct PluginLine {
 }
 
 /// Plugins of one kind. Closed, it only says how many there are.
-pub struct PluginGroup { pub kind: u64, pub title: str, pub open: bool, pub enabled: u64 = 0, pub lines: Vec<PluginLine> }
+pub struct PluginGroup { pub kind: u64, pub title: str, pub open: bool, pub lines: Vec<PluginLine> }
 
 pub struct SettingsPage {
     pub stores: Vec<StoreLine> = [],
-    pub steam_fields: Vec<PluginFieldLine> = [],
+    pub category: u64 = 0,
+    pub filter: u64 = 0,
+    pub attention: u64 = 0,
     pub query: str = "",
     pub groups: Vec<SettingGroup> = [],
     pub plugins: Vec<PluginGroup> = [],
-    pub pending: Vec<(str, str)> = [],
-    pub enabled: u64 = 0,
     pub loaded: bool = false,
     pub plugins_lost: bool = false,
     /// How many of those that are off need nothing from him, and whether he has just turned them on together.
@@ -209,8 +226,8 @@ priv const PLUGIN_IN: f32 = 28.0
 /// The search box, so that opening the settings puts the cursor in it.
 pub fn settings_search_id() -> ui.Id { drawer_column().child("find").child("box").child("search") }
 
-pub fn plugin_field_id(kind: u64, plugin: str, key: str) -> ui.Id {
-    drawer_column().child("settings").child("page").child("group-plugins").child("in-$kind").child("plugin-$plugin")
+pub fn plugin_field_id(plugin: str, key: str) -> ui.Id {
+    drawer_column().child("settings").child("page").child("group-plugins").child("plugin-$plugin")
         .child("field-$key").child("line").child("box").child("text")
 }
 
@@ -231,8 +248,8 @@ pub fn drawer_first_id(d: DrawerView, game: i64) -> ui.Id {
     }
 }
 
-/// One of the three tabs at the top, which are always there.
-pub fn drawer_tab_id(tab: u64) -> ui.Id { drawer_column().child("head").child("tabs").child("sections").child("tabs").child("tab-$tab") }
+/// Always available, even before the editor has read the game.
+pub fn drawer_tab_id(_tab: u64) -> ui.Id { drawer_column().child("head").child("close") }
 
 /// Surfaces that only listen for clicks: around a panel, and behind its controls. The toolkit stops Tab on them.
 pub fn is_sheet(id: ui.Id) -> bool {
@@ -244,6 +261,8 @@ pub fn is_sheet(id: ui.Id) -> bool {
 /// What scrolls in the open tab, so that Tab can bring the next control into view.
 pub fn drawer_scroll_id(d: DrawerView) -> ui.Id {
     if d.compare.open { return drawer_column().child(compare_scroll(d.compare)) }
+    if d.tab == 0 && d.settings.catalog.is_some() { return drawer_column().child("catalog") }
+    if d.tab == 0 { return drawer_column().child("settings").child("page") }
     if d.tab == 3 && d.picker.generation != 0 { return drawer_column().child("options").child("picker-${d.picker.key}") }
     drawer_column().child(match d.tab { 1 => "page-${d.draft.form.game_id}-${d.draft.page}", 2 => "studio", 3 => if d.refresh.tool != .None { "refresh-tool" } else if d.refresh.second { "refresh-fields" } else { "refresh-scope" }, _ => "settings" })
 }
@@ -261,35 +280,53 @@ priv fn draw_settings(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme,
             v.row("mark", ui.Box { w: .Fixed(40.0), h: .Fill, align: .Center, justify: .Center }) { v => v.text("icon", ICON_SEARCH, look.icon_muted) }
         }
     }
-    let fade = v.style(ui.Style { scroll_fade_top: 18u8 })
-    v.scroll("settings", ui.Box { h: .Fill, style: fade }) { v =>
-        v.col("page", ui.Box { gap: 30.0, pad: ui.Insets { left: DRAWER_PAD, top: 10.0, right: DRAWER_PAD, bottom: 40.0 } }) { v =>
-            if !page.stores.is_empty() { store_accounts(t, look, s.chrome.words, page, inner, mut v) }
-            for group in page.groups { setting_group(t, look, s.chrome, group, inner, mut v) }
-            if !page.plugins.is_empty() { plugin_group(s, t, look, page, inner, mut v) }
-            if page.plugins_lost && page.query.is_empty() { v.text_box("lost", "No se pudo leer la carpeta de plugins. Comprueba que existe y vuelve a abrir PlayCaddy.", .Fill, .Hug, look.muted) }
-            if page.stores.is_empty() && page.groups.is_empty() && page.plugins.is_empty() {
+    // The column excludes the one-point panel edge.
+    let rail: f32 = if v.width() >= DRAWER_NARROW && w + 1.0 >= 640.0 { 176.0 } else { 0.0 }
+    if rail == 0.0 {
+        v.col("pills", ui.Box { gap: 4.0, pad: ui.Insets.xy(DRAWER_PAD, 4.0) }) { v =>
+            for i in 0..2u64 {
+                v.row("row-$i", ui.Box { gap: 4.0 }) { v =>
+                    for j in 0..3u64 { category_button(t, look, page, i * 3 + j, true, mut v) }
+                }
+            }
+        }
+    }
+    let searching = !page.query.trim().is_empty()
+    let room = inner - rail
+    v.row("settings", ui.Box { h: .Fill }) { v =>
+        if rail > 0.0 {
+            v.col("rail", ui.Box { w: .Fixed(rail), gap: 4.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 0.0, bottom: 0.0 } }) { v =>
+                for i in 0..CATEGORIES.len() { category_button(t, look, page, i, false, mut v) }
+            }
+        }
+        let fade = v.style(ui.Style { scroll_fade_top: 12u8 })
+        v.scroll("page", ui.Box { w: .Fixed(w - rail), h: .Fill, style: fade, gap: 22.0, pad: ui.Insets { left: DRAWER_PAD, top: 10.0, right: DRAWER_PAD, bottom: 40.0 } }) { v =>
+            if !searching && page.category == 2 { plugin_group(s, t, look, page, room, mut v) }
+            for group in page.groups {
+                if searching || group.category() == page.category { setting_group(t, look, s.chrome, group, room, mut v) }
+            }
+            if searching && !page.plugins.is_empty() { plugin_group(s, t, look, page, room, mut v) }
+            if page.plugins_lost && page.category == 2 { v.text_box("lost", "No se pudo leer la carpeta de plugins. Comprueba que existe y vuelve a abrir PlayCaddy.", .Fill, .Hug, look.muted) }
+            if page.groups.is_empty() && page.plugins.is_empty() {
                 v.col("none", ui.Box { gap: 14.0 }) { v =>
                     v.text_box("empty", if page.loaded { "Nada coincide con «${page.query}»." } else { "Leyendo los ajustes…" }, .Fill, .Hug, look.muted)
-                    if !page.query.is_empty() { ghost_button(mut v, t, look, "clear", "", "Borrar la búsqueda", Spot {}, .Drawer(.Query(""))) }
+                    if searching { ghost_button(mut v, t, look, "clear", "", "Borrar la búsqueda", Spot {}, .Drawer(.Query(""))) }
                 }
             }
         }
     }
 }
 
-priv fn store_accounts(t: playcaddy.theme_engine.ResolvedTheme, look: Look, words: Words, page: SettingsPage, inner: f32, mut v: ui.View<RendererMsg>) {
-    v.col("stores", ui.Box { gap: 4.0 }) { v =>
-        v.text("title", "Tiendas y cuentas", look.strong)
-        for store in page.stores {
-            v.col(store.provider, ui.Box { gap: 6.0 }) { v =>
-                store_actions(t, look, words, store, inner, mut v, true)
-                if store.provider == "steam" && store.open {
-                    steam_link(t, look, mut v)
-                    for field in page.steam_fields { plugin_field(t, look, "steam-library", field, inner, mut v) }
-                }
-            }
-        }
+priv fn category_button(t: playcaddy.theme_engine.ResolvedTheme, look: Look, page: SettingsPage, i: u64, compact: bool, mut v: ui.View<RendererMsg>) {
+    let on = i == page.category && page.query.trim().is_empty()
+    let style = v.style(ui.Style { radius: t.radii.control, bg: if on { .Some(look.pick) } else { .None }, hover_bg: .Some(look.pick_hover) })
+    let names = ["General", "Apariencia", "Integraciones", "Biblioteca", "Datos", "Aplicación"]
+    v.row("category-$i", ui.Box { min_h: 38.0, align: .Center, pad: ui.Insets.xy(9.0, 7.0), style }) { v =>
+        v.on_click(.Drawer(.Category(i)))
+        v.describe_radio(on)
+        v.describe_label(CATEGORIES[i])
+        v.text_box("name", if compact { names[i] } else { CATEGORIES[i] }, .Fill, .Hug, if on { look.strong } else { look.body })
+        if i == 2 && page.attention > 0 { v.rect("warning", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(ink_to_ui_color(t.palette.warning)) }) }) }
     }
 }
 
@@ -297,27 +334,14 @@ priv fn steam_link(t: playcaddy.theme_engine.ResolvedTheme, look: Look, mut v: u
     word_button(mut v, t, look, "steam-key", "Obtener clave en Steam", .Drawer(.SteamKey), true)
 }
 
-/// Shared by the first section and the expanded plugin. Keep the name and status together at high zoom.
-priv fn store_actions(t: playcaddy.theme_engine.ResolvedTheme, look: Look, words: Words, store: StoreLine, inner: f32, mut v: ui.View<RendererMsg>, heading: bool = false) {
+priv fn store_actions(t: playcaddy.theme_engine.ResolvedTheme, look: Look, words: Words, store: StoreLine, more: bool, mut v: ui.View<RendererMsg>) {
     let id = store.provider
-    let accent = if store.connected { look.accent } else { look.note }
-    let stack = inner < t.fonts.size * (if id == "steam" && !store.connected { 26.0 } else { 36.0 })
-    if heading && stack {
-        v.row("identity", ui.Box { gap: 10.0, align: .Center }) { v =>
-            v.text_box("name", store.name, .Fill, .Hug, look.strong)
-            v.text("status", store.status, accent)
-        }
-    }
-    v.row("actions", ui.Box { min_h: 40.0, gap: 10.0, align: .Center, justify: .End }) { v =>
-        if heading && !stack {
-            v.text("name", store.name, look.strong)
-            v.text_box("status", store.status, .Fill, .Hug, accent)
-        }
+    v.row("actions", ui.Box { w: .Hug, min_h: 40.0, gap: 10.0, align: .Center, justify: .End }) { v =>
         if store.busy { v.text("busy", if store.connected { "Un momento…" } else { "Iniciando sesión…" }, look.note) }
         else if store.open { word_button(mut v, t, look, "cancel", "Cancelar", .Drawer(.StoreCancel)) }
         else {
-            if store.connected { word_button(mut v, t, look, "disconnect", "Desconectar", .Drawer(.StoreSignOut(id.clone()))) }
-            else if id != "steam" { word_button(mut v, t, look, "manual", "Token manual", .Drawer(.StoreSignIn("manual:$id"))) }
+            if store.connected && more { word_button(mut v, t, look, "disconnect", "Desconectar", .Drawer(.StoreSignOut(id.clone()))) }
+            else if !store.connected && more && id != "steam" { word_button(mut v, t, look, "manual", "Token manual", .Drawer(.StoreSignIn("manual:$id"))) }
             let action = if store.connected { DrawerMsg.StoreSync(id.clone()) } else { DrawerMsg.StoreSignIn(id.clone()) }
             let pill = v.style(ui.Style { radius: t.radii.control, bg: .Some(if store.connected { look.fill } else { look.pick }),
                 hover_bg: .Some(if store.connected { look.hover } else { look.pick_hover }), pressed_bg: .Some(look.track) })
@@ -341,9 +365,9 @@ priv fn store_actions(t: playcaddy.theme_engine.ResolvedTheme, look: Look, words
 
 priv fn setting_group(t: playcaddy.theme_engine.ResolvedTheme, look: Look, c: Chrome, group: SettingGroup, inner: f32, mut v: ui.View<RendererMsg>) {
     v.col("group-${group.key}", ui.Box { gap: 4.0 }) { v =>
-        v.row("head", ui.Box { h: .Fixed(34.0), align: .Center }) { v =>
+        v.row("head", ui.Box { min_h: 34.0, align: .Center }) { v =>
             v.text_box("title", group.title, .Fill, .Hug, look.strong)
-            if group.lines.any({ l => l.changed && !(l.control is .Fields) }) { word_button(mut v, t, look, "reset", "Restablecer todo", .Drawer(.PutBackGroup(group.key.clone()))) }
+            if group.lines.any({ l => l.changed && !(l.control is .Fields) }) { word_button(mut v, t, look, "reset", if c.drawer.settings.query.trim().is_empty() { "Restablecer grupo" } else { "Restablecer resultados" }, .Drawer(.PutBackGroup(group.key.clone()))) }
         }
         hair_line(mut v, "rule", look)
         for line in group.lines {
@@ -352,7 +376,7 @@ priv fn setting_group(t: playcaddy.theme_engine.ResolvedTheme, look: Look, c: Ch
             else { setting_line(t, look, c.words, line, inner, mut v) }
         }
         if !group.lines.any({ l => l.deep }) { return }
-        more_row(t, look, c.words, group, mut v)
+        if c.drawer.settings.query.trim().is_empty() { more_row(t, look, c.words, group, mut v) }
         if !group.open { return }
         v.col("more", ui.Box { gap: 4.0, pad: ui.Insets { left: PLUGIN_IN, top: 0.0, right: 0.0, bottom: 4.0 } }) { v =>
             for line in group.lines { if line.deep { setting_line(t, look, c.words, line, inner - PLUGIN_IN, mut v) } }
@@ -385,7 +409,7 @@ priv fn backup_card(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Word
         v.row("do", ui.Box { min_h: 38.0, gap: 10.0, align: .Center }) { v =>
             if !b.busy.is_empty() { return v.text("busy", b.busy, look.note) }
             ghost_button(mut v, t, look, "now", "", w.say("settings.backup_now"), Spot {}, .Drawer(.Put("backup.now", 1.0)))
-            ghost_button(mut v, t, look, "restore", "", w.say(if b.open { "settings.backup_restore_no" } else { "settings.backup_restore" }), Spot {}, .Drawer(.Put("backup.open", 1.0)))
+            ghost_button(mut v, t, look, "restore", "", if b.open { "Cerrar" } else { "Verificar copia" }, Spot {}, .Drawer(.Put("backup.open", 1.0)))
         }
         if !b.note.is_empty() { v.text_box("note", b.note, .Fill, .Hug, look.body) }
         if !b.open { return }
@@ -404,12 +428,6 @@ priv fn backup_card(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Word
         if b.preview.is_empty() { return }
         v.col("preview", ui.Box { gap: 4.0, pad: ui.Insets.xy(10.0, 6.0) }) { v =>
             for i in 0..b.preview.len() { v.text_box("line-$i", b.preview[i], .Fixed(inner - 20.0), .Hug, if i == 0 { look.strong } else { look.note }) }
-            if b.ready {
-                v.row("answers", ui.Box { gap: 8.0, h: .Fixed(42.0), align: .Center }) { v =>
-                    ghost_button(mut v, t, look, "keep", "", w.say("settings.backup_leave"), Spot {}, .Drawer(.Put("backup.open", 0.0)))
-                    danger_button(mut v, t, look, "go", w.say("settings.backup_restore_go"), false, .Drawer(.Put("backup.restore", 1.0)))
-                }
-            }
         }
     }
 }
@@ -428,19 +446,26 @@ priv fn sync_card(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words,
         }
         if !c.open { return }
         let .Some(lines) = c.lines else { return v.text("wait", w.say("sync.conflicts_wait"), look.muted) }
+        let ground = t.palette.surface_raised.opaque()
+        let link = if t.palette.accent.contrast(ground) >= 4.5 { t.palette.accent }
+            else if t.palette.focus.contrast(ground) >= 4.5 { t.palette.focus } else { t.palette.text }
+        let action = v.style(ui.Style { font: type_font(t, 0.9, FACE_STRONG), color: .Some(ink_to_ui_color(link)), hover_color: .Some(ink_to_ui_color(t.palette.text)), inherit_hover: true })
         for item in lines {
-            let box = v.style(ui.Style { bg: .Some(look.fill), radius: t.radii.control })
+            let box = v.style(ui.Style { bg: .Some(ink_to_ui_color(ground)), radius: t.radii.control })
             v.col("differ-${item.key}", ui.Box { gap: 6.0, pad: ui.Insets.all(12.0), style: box }) { v =>
                 v.text_box("what", item.what, .Fixed(inner - 24.0), .Hug, look.strong)
                 for (key, title, text) in [("here", "sync.here", item.here.clone()), ("there", "sync.there", item.there.clone())] {
-                    v.text("$key-title", w.say(title), look.note)
+                    v.text("$key-title", w.say(title), look.body)
                     v.text_box(key, text, .Fixed(inner - 24.0), .Hug, look.body)
                 }
-                if item.busy { return v.text("busy", w.say("sync.busy"), look.note) }
+                if item.busy { return v.text("busy", w.say("sync.busy"), look.body) }
                 v.col("answers", ui.Box { gap: 2.0 }) { v =>
-                    put_word(mut v, t, look, "keep", w.say("sync.keep_here"), "sync.keep_here", item.at.to_f32(), true)
-                    put_word(mut v, t, look, "take", w.say("sync.keep_there"), "sync.keep_there", item.at.to_f32(), true)
-                    put_word(mut v, t, look, "later", w.say("sync.later"), "sync.later", item.at.to_f32(), true)
+                    for (key, command) in [("keep", "sync.keep_here"), ("take", "sync.keep_there"), ("later", "sync.later")] {
+                        v.row(key, ui.Box { min_h: 32.0, align: .Center }) { v =>
+                            v.on_click(.Drawer(.Put(command.clone(), item.at.to_f32())))
+                            v.text_box("label", w.say(command), .Fill, .Hug, action)
+                        }
+                    }
                 }
             }
         }
@@ -542,7 +567,7 @@ pub fn field_view_id(view: LibraryView) -> ui.Id {
 priv fn field_controls(t: playcaddy.theme_engine.ResolvedTheme, look: Look, c: Chrome, line: SettingLine, inner: f32, mut v: ui.View<RendererMsg>) {
     let current = field_view_index(c.view)
     v.col("fields", ui.Box { gap: 4.0, pad: ui.Insets.xy(0.0, 6.0) }) { v =>
-        v.row("head", ui.Box { h: .Fixed(34.0), align: .Center }) { v =>
+        v.row("head", ui.Box { min_h: 34.0, align: .Center }) { v =>
             v.text_box("title", line.name, .Fill, .Hug, look.strong)
             word_button(mut v, t, look, "reset", "Restablecer campos", .Drawer(.PutBack(line.key.clone())))
         }
@@ -621,6 +646,13 @@ priv fn update_card(t: playcaddy.theme_engine.ResolvedTheme, look: Look, line: S
 
 priv fn setting_line(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Words, line: SettingLine, inner: f32, mut v: ui.View<RendererMsg>) {
     let key = line.key
+    if line.control is .Studio { return word_button(mut v, t, look, key, line.name, .Drawer(.Customize), true) }
+    if line.control is .Requires(parent) {
+        return v.col("line-$key", ui.Box { gap: 4.0, pad: ui.Insets.xy(0.0, 8.0) }) { v =>
+            v.text_box("name", line.name, .Fill, .Hug, look.body)
+            v.text_box("requires", "Requiere activar $parent", .Fill, .Hug, look.note)
+        }
+    }
     if line.control is .LogFolder {
         return ghost_button(mut v, t, look, key, "", line.name, Spot {}, .Drawer(.LogFolder))
     }
@@ -650,8 +682,17 @@ priv fn setting_line(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Wor
                 v.text_box("name", line.name, .Fill, .Hug, look.body)
                 if line.changed { word_button(mut v, t, look, "back", w.say("settings.reset"), .Drawer(.PutBack(key.clone()))) }
             }
-            segments(mut v, t, look, "choice", names, current, inner, { i => RendererMsg.Drawer(.Put(key.clone(), i.to_f32())) },
-                if key == "general.start_view" { .Some((2, w.say("desktop.list_compact"))) } else { .None })
+            if names.len() > 4 && segments_width(mut v, t, names, inner * 2.0) > inner {
+                for row in 0..(names.len() + 3) / 4 {
+                    let start = row * 4
+                    let end = std.num.min(start + 4, names.len())
+                    let selected = if current < start { names.len() } else { current - start }
+                    segments(mut v, t, look, "choice-$start", names[start..end], selected, inner, { i => RendererMsg.Drawer(.Put(key.clone(), (start + i).to_f32())) })
+                }
+            } else {
+                segments(mut v, t, look, "choice", names, current, inner, { i => RendererMsg.Drawer(.Put(key.clone(), i.to_f32())) },
+                    if key == "general.start_view" { .Some((2, w.say("desktop.list_compact"))) } else { .None })
+            }
             if !line.note.is_empty() { v.text_box("note", line.note, .Fill, .Hug, look.note) }
         }
         return
@@ -669,7 +710,7 @@ priv fn setting_line(t: playcaddy.theme_engine.ResolvedTheme, look: Look, w: Wor
         }
         if line.changed && !reset_below { word_button(mut v, t, look, "back", w.say("settings.reset"), .Drawer(.PutBack(key.clone()))) }
         match line.control {
-            .LogFolder | .Fields | .Styles(_) | .UpdateCard { .. } | .Text { .. } | .Backups(_) | .Exclusions(_) | .Rules(_) | .Sync(_) | .Discord(_) | .Flux(_) | .Health(_) => {},
+            .Requires(_) | .Studio | .LogFolder | .Fields | .Styles(_) | .UpdateCard { .. } | .Text { .. } | .Backups(_) | .Exclusions(_) | .Rules(_) | .Sync(_) | .Discord(_) | .Flux(_) | .Health(_) => {},
             .Press(label) => ghost_button(mut v, t, look, "press", "", label, Spot {}, .Drawer(.Put(key.clone(), 1.0))),
             .Browse(what) => ghost_button(mut v, t, look, "browse", "", w.say("catalog.browse"), Spot {}, .Drawer(.Put("catalog.open", what.to_f32()))),
             .Switch(on) => switch_button(mut v, t, "switch", line.name, on, .Drawer(.Put(key.clone(), if on { 0.0 } else { 1.0 }))),
@@ -692,76 +733,30 @@ priv fn amount(mut v: ui.View<RendererMsg>, look: Look, text: str) {
 }
 
 priv fn plugin_group(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, page: SettingsPage, inner: f32, mut v: ui.View<RendererMsg>) {
-    v.col("group-plugins", ui.Box {}) { v =>
-        v.row("head", ui.Box { h: .Fixed(34.0), align: .Center, gap: 10.0 }) { v =>
-            v.text_box("title", "Plugins", .Fill, .Hug, look.strong)
-            put_word(mut v, t, look, "browse", s.chrome.words.say("catalog.browse"), "catalog.open", 0.0)
-            // One by one is quicker for two or three.
-            if page.query.is_empty() && (page.together || page.plain > 3) {
-                word_button(mut v, t, look, "plain", if page.together { "Deshacer" } else { "Activar los ${page.plain} que no piden nada" }, .Drawer(.PluginsPlain))
-            }
-            v.text("count", if page.enabled == 0 { "Ninguno activado" } else if page.enabled == 1 { "1 activado" } else { "${page.enabled} activados" }, look.note)
-        }
-        if !page.pending.is_empty() { connections(mut v, t, look, page.pending, inner) }
-        for group in page.plugins {
-            hair_line(mut v, "rule-${group.kind}", look)
-            plugin_kind(s, t, look, group, !page.query.is_empty(), inner, mut v)
-        }
-        hair_line(mut v, "rule-end", look)
-    }
-}
-
-/// Measure the actual labels so that text zoom moves a shortcut to the next row instead of clipping it.
-priv fn connections(mut v: ui.View<RendererMsg>, t: playcaddy.theme_engine.ResolvedTheme, look: Look, pending: Vec<(str, str)>, inner: f32) {
-    let button = v.style(ui.Style { radius: t.radii.control, bg: .Some(look.pick), hover_bg: .Some(look.pick_hover), pressed_bg: .Some(look.track) })
-    let font = type_font(t, 0.88, ui.FACE_USER)
-    let ink = ink_text(mut v, ink_to_ui_color(t.palette.text), font)
-    v.col("pending", ui.Box { pad: ui.Insets.xy(0.0, 10.0), gap: 6.0 }) { v =>
-        v.text("title", "Pendiente de conectar", look.strong)
-        let start: u64 = 0
-        while start < pending.len() {
-            let end = start
-            let used: f32 = 0.0
-            while end < pending.len() {
-                let width = std.f32.ceil(v.measure_text(pending[end].1, font)) + 22.0
-                if end > start && used + width > inner { break }
-                used += width + 6.0
-                end += 1
-            }
-            v.row("row-$start", ui.Box { gap: 6.0 }) { v =>
-                for i in start..end {
-                    let (id, name) = pending[i]
-                    v.row(id, ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: button }) { v =>
-                        v.on_click(.Drawer(.PluginConnect(id.clone())))
-                        v.describe_label("Configurar $name")
-                        v.text("name", name, ink)
-                    }
-                }
-            }
-            start = end
-        }
-    }
-}
-
-priv fn plugin_kind(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, group: PluginGroup, searching: bool, inner: f32, mut v: ui.View<RendererMsg>) {
-    let kind = group.kind
-    let row = v.style(ui.Style { radius: t.radii.control, hover_bg: if searching { .None } else { .Some(look.hover) }, pressed_bg: if searching { .None } else { .Some(look.pick_hover) } })
-    let mark = v.style(ui.Style { color: .Some(ink_to_ui_color(t.palette.text_muted)), font: type_font(t, 0.76, FACE_ICONS) })
-    let count = if group.enabled == 0 { "${group.lines.len()}" } else { "${group.enabled} de ${group.lines.len()} activados" }
-    v.row("kind-$kind", ui.Box { h: .Fixed(48.0), align: .Center, gap: 12.0, style: row, pad: ui.Insets.xy(10.0, 0.0) }) { v =>
-        // While he searches the groups are open by themselves.
+    let searching = !page.query.trim().is_empty()
+    v.col("group-plugins", ui.Box { gap: 8.0 }) { v =>
+        v.text("title", "Salud operativa", look.strong)
         if !searching {
-            v.on_click(.Drawer(.PluginKind(kind)))
-            v.describe_label(if group.open { "Cerrar ${group.title}" } else { "Abrir ${group.title}" })
-            v.text("mark", if group.open { "\u{E70D}" } else { "\u{E76C}" }, mark)
+            let attention = if page.attention == 0 { "Atención" } else { "Atención (${page.attention})" }
+            segments(mut v, t, look, "filter", ["Todo", attention, "Activas", "Local"], page.filter, inner, { i => RendererMsg.Drawer(.HealthFilter(i)) })
         }
-        v.text_box("title", group.title, .Fill, .Hug, look.body)
-        v.text("count", count, look.note)
-    }
-    if !group.open { return }
-    v.col("in-$kind", ui.Box { gap: 2.0, pad: ui.Insets { left: PLUGIN_IN, top: 0.0, right: 0.0, bottom: 8.0 } }) { v =>
-        for line in group.lines {
-            plugin_line(t, look, s.chrome.words, line, s.chrome.plugins.settings, inner - PLUGIN_IN, mut v)
+        let any = false
+        for group in page.plugins {
+            let kind = group.kind
+            if !searching && page.filter != 0 && page.filter != kind { continue }
+            any = true
+            hair_line(mut v, "rule-$kind", look)
+            let title = "${group.title} (${group.lines.len()})"
+            if kind == 4 && !searching {
+                word_button(mut v, t, look, "optional", if group.open { "− $title" } else { "+ $title" }, .Drawer(.PluginKind(kind)), true)
+            } else { v.text_box("kind-$kind", title, .Fill, .Hug, look.strong) }
+            if group.open {
+                for line in group.lines { plugin_line(t, look, s.chrome.words, line, s.chrome.plugins.settings, inner, mut v) }
+            }
+        }
+        if !any { v.text_box("none", "No hay integraciones en este estado.", .Fill, .Hug, look.body) }
+        if !searching && page.filter == 0 && (page.together || page.plain > 0) {
+            word_button(mut v, t, look, "plain", if page.together { "Deshacer" } else { "Activar los ${page.plain} que no piden nada" }, .Drawer(.PluginsPlain), true)
         }
     }
 }
@@ -769,22 +764,25 @@ priv fn plugin_kind(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, l
 priv fn plugin_line(t: playcaddy.theme_engine.ResolvedTheme, look: Look, words: Words, line: PluginLine, shown: [PluginPart], inner: f32, mut v: ui.View<RendererMsg>) {
     let id = line.id
     let soft = v.style(ui.Style { radius: t.radii.control, hover_bg: .Some(look.hover), pressed_bg: .Some(look.pick_hover) })
-    let badge = v.style(ui.Style { radius: t.radii.control, bg: .Some(if line.on { look.pick } else { look.fill }) })
-    v.col("plugin-$id", ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0, 3.0) }) { v =>
-        v.row("main", ui.Box { align: .Center, gap: 10.0 }) { v =>
-            v.row("copy", ui.Box { min_h: 48.0, align: .Center, gap: 12.0, pad: ui.Insets.xy(10.0, 9.0), style: soft }) { v =>
+    let inline = !line.open && !line.trust && line.store is .Some(a) && !a.open && inner > t.fonts.size * 22.0
+    v.col("plugin-$id", ui.Box { gap: 6.0, pad: ui.Insets.xy(0.0, 4.0) }) { v =>
+        v.row("main", ui.Box { align: .Center, gap: 8.0 }) { v =>
+            v.row("copy", ui.Box { min_h: 48.0, gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 6.0), style: soft }) { v =>
                 v.on_click(.Drawer(.PluginMore(id.clone())))
-                v.describe_label("${if line.open { "Cerrar" } else { "Abrir" }} ${line.name}: ${line.status}")
+                v.describe_label("${line.name}: ${line.status} · Más opciones")
                 v.col("words", ui.Box { gap: 2.0 }) { v =>
-                    v.row("identity", ui.Box { gap: 8.0, align: .Center }) { v =>
-                        v.text_box("name", line.name, .Fill, .Hug, look.strong)
-                        v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 3.0), style: badge }) { v => v.text("status", line.status, look.note) }
-                    }
-                    v.text_box("about", line.about, .Fill, .Hug, look.note)
+                    v.text_box("name", line.name, .Fill, .Hug, look.strong)
+                    v.text_box("status", line.status, .Fill, .Hug, look.note)
                 }
                 v.text("more", if line.open { "\u{E70D}" } else { "\u{E76C}" }, look.icon_muted)
             }
-            switch_button(mut v, t, "switch", line.name, line.on, .Drawer(.Plugin(id.clone())))
+            if inline && line.store is .Some(account) { store_actions(t, look, words, account, false, mut v) }
+            else if line.trust && !line.asking { word_button(mut v, t, look, "trust", "Revisar permiso", .Drawer(.Plugin(id.clone()))) }
+            else if line.missing && !line.open && id != "steam-library" { word_button(mut v, t, look, "configure", "Configurar", .Drawer(.PluginConnect(id.clone()))) }
+            if !line.account_only { switch_button(mut v, t, "switch", line.name, line.on, .Drawer(.Plugin(id.clone()))) }
+        }
+        if !inline && line.store is .Some(store) {
+            store_actions(t, look, words, store, line.open, mut v)
         }
         if line.asking {
             let box = v.style(ui.Style { bg: .Some(tone(t.palette.surface, ink_to_ui_color(t.palette.warning), 0.1)), radius: t.radii.control })
@@ -796,11 +794,9 @@ priv fn plugin_line(t: playcaddy.theme_engine.ResolvedTheme, look: Look, words: 
                 }
             }
         }
-        if line.open {
-            if line.store is .Some(store) {
-                store_actions(t, look, words, store, inner, mut v)
-                if id == "steam-library" { steam_link(t, look, mut v) }
-            }
+        if line.open || (line.store is .Some(a) && a.open && id == "steam-library") {
+            if !line.about.is_empty() { v.text_box("about", line.about, .Fill, .Hug, look.note) }
+            if id == "steam-library" { steam_link(t, look, mut v) }
             for field in line.fields { plugin_field(t, look, id, field, inner, mut v) }
             for i in 0..shown.len() {
                 if shown[i].plugin == id { v.col("own-$i", ui.Box {}) { v => plugin_part(t, look, shown[i], inner, true, mut v) } }
