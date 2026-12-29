@@ -219,6 +219,10 @@ priv fn load_home(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData nee
         if tools.contains(g.game_id) { continue }
         if shelf.tile(g.game_id, hub_date(local_date(g.last_activity), shelf.today)) is .Some(tile) && home.recent.len() < 11 { home.recent.push(tile) }
     }
+    if home.recent.get_view(0) is .Some(hero) {
+        let entries = playcaddy.db.list_journal_entries(mut db, hero.game.id)?
+        if entries.get_view(0) is .Some(entry) { home.note = hub_note(entry, shelf.today) }
+    }
     for g in raw.plan_to_play {
         if tools.contains(g.game_id) { continue }
         if shelf.tile(g.game_id, "") is .Some(tile) && home.planned.len() < 10 {
@@ -234,6 +238,14 @@ priv fn load_home(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData nee
         if shelf.games.contains(a.game_id) { home.unlocks.push(unlock_line(a, shelf.today)) }
     }
     .Home(home)
+}
+
+/// Parse on the service thread. Only two short lines travel back with the hero.
+priv fn hub_note(entry: playcaddy.model.JournalEntry, today: str) -> Option<playcaddy.renderer.HubNote> needs { std.sys.Clock } {
+    let blocks = playcaddy.renderer.markdown_blocks(entry.body_md)
+    let .Some(first) = blocks.get_view(0) else { return .None }
+    let second = if blocks.get_view(1) is .Some(next) { clipped(next.text, 192) } else { "" }
+    .Some(playcaddy.renderer.HubNote { title: clipped(first.text, 192), line: second, date: hub_date(local_date(entry.updated_at), today) })
 }
 
 priv fn unlock_line(a: playcaddy.db.RecentAchievementItem, today: str) -> playcaddy.renderer.HubUnlock needs { std.sys.Clock } {
@@ -503,6 +515,7 @@ priv fn hub_records(days: Vec<playcaddy.db.DailyActivityPoint>) -> (i64, Option<
 priv fn load_list(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     let list = playcaddy.renderer.HubList {}
     let ahead: i64 = 0
+    let missing: u64 = 0
     let facts: Map<i64, str> = []
     let picks = playcaddy.db.load_pick_rows(mut db)?
     let tools = hub_tools(picks)
@@ -516,16 +529,27 @@ priv fn load_list(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData nee
         // In two playlists it is still one game, and a program's hours are not play.
         if !seen.insert(row.game_id) { continue }
         let tool = tools.contains(row.game_id)
-        let left = if tool { 0 } else { std.num.max(0, (tile.game.hltb_main_s ?? 0) - row.playtime_s) }
-        ahead += left
+        let left = ""
+        if !tool && tile.game.hltb_main_s is .Some(main) && main > 0 {
+            let remaining = std.num.max(0, main - row.playtime_s)
+            ahead += remaining
+            left = if remaining == 0 { "0 h" } else { playcaddy.renderer.short_duration(remaining) }
+        } else { missing += 1 }
         hub_tally(mut statuses, row.completion_status)
         list.entries.push(playcaddy.renderer.HubEntry { tile, about: facts.lookup(row.game_id) ?? "",
-            played: if !tool && row.playtime_s > 0 { playcaddy.renderer.short_duration(row.playtime_s) } else { "" }, left: if left > 0 { playcaddy.renderer.short_duration(left) } else { "" } })
+            played: if !tool && row.playtime_s > 0 { playcaddy.renderer.short_duration(row.playtime_s) } else { "" }, left })
     }
     let count = list.entries.len()
     // A status they all share is said once, here.
     let shared = if statuses.len() == 1 && !statuses[0].0.is_empty() { " en ${statuses[0].0}" } else { "" }
-    if count > 0 { list.summary = "${if count == 1 { "1 juego" } else { "$count juegos" }}$shared, ${hub_count((ahead + 1800) / 3600)} h por delante" }
+    if count > 0 {
+        list.summary = "${if count == 1 { "1 juego" } else { "$count juegos" }}$shared"
+        if missing == count { list.summary.push(", sin datos de duración") }
+        else {
+            list.summary.push(", ${hub_count((ahead + 1800) / 3600)} h por delante")
+            if missing > 0 { list.summary.push(" + $missing sin dato") }
+        }
+    }
     .List(list)
 }
 
