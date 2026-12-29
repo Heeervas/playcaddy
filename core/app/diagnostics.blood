@@ -82,5 +82,126 @@ pub fn diagnostics_probe(app: AppRuntime, last: Option<playcaddy.model.DiscordPr
         result.tools.push(playcaddy.model.ToolHealthRow { tool, installed })
     }
     result.tools.push(move sync)
+    result.tools.push(flux_health(app))
     result
+}
+
+/// The three words the Flux Launcher plugin reads from `settings.json` beside its program.
+@derive(std.Json)
+priv struct FluxSettings { projection_path: str = "", playcaddy_exe: str = "", data_dir: str = "" }
+
+priv const FLUX_TOOL: str = "Flux Launcher"
+/// As much as the plugin itself reads.
+priv const FLUX_SETTINGS_BYTES: u64 = 65_536
+
+/// How writing PlayCaddy's place for the Flux Launcher plugin ended.
+@derive(Copy, Eq, Show)
+pub enum FluxSyncResult {
+    /// Everything is written and the plugin is there to read it.
+    Ready,
+    /// Everything is written, but the plugin itself is not there yet.
+    NoPlugin,
+    /// There is no Flux Launcher on this PC.
+    NoLauncher,
+    /// One of its folders or files is a link or cannot be looked at.
+    Unsafe,
+    /// PlayCaddy does not know its own place.
+    NoPlace,
+    /// The list of games could not be written, so nothing else was.
+    NoIndex,
+    NotWritten,
+    ReadOnly,
+}
+
+priv struct FluxPlaces { launcher: str, plugins: str, own: str }
+
+priv fn flux_places(app_data: str) -> FluxPlaces {
+    let launcher = std.path.join(app_data, "FluxLauncher")
+    let plugins = std.path.join(launcher, "Plugins")
+    FluxPlaces { launcher, own: std.path.join(plugins, "PlayCaddy"), plugins }
+}
+
+/// What `settings.json` has to say, none when PlayCaddy does not know its own place.
+priv fn flux_wanted(app: AppRuntime) -> Option<FluxSettings> needs { std.sys.Fs, LinkHost } {
+    let exe = LinkHost.own_exe()
+    if exe.is_empty() || !on_a_drive(exe) || !std.path.OsPath.from_str(exe).is_absolute() { return .None }
+    let root = (try std.sys.Fs.resolve(app.root)).ok()?
+    // Windows may answer with the long form of a path, which other programs do not all open.
+    if root.starts_with("\\\\?\\") && !std.text.lower(root).starts_with("\\\\?\\unc\\") { root = root[4..].clone() }
+    if !std.path.OsPath.from_str(root).is_absolute() { return .None }
+    .Some(FluxSettings { projection_path: std.path.join(root, "flow.json"), playcaddy_exe: move exe, data_dir: root.clone() })
+}
+
+/// A plain file, nothing, or something that must not be followed.
+priv fn plain_file(path: str) -> playcaddy.model.ToolStatus needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .No,
+        std.sys.IoError { .. } => return .Error,
+    }
+    match info.kind { .File => .Yes, .Symlink => .Error, _ => .No }
+}
+
+/// The plugin's program and its description, both of them.
+priv fn flux_plugin(own: str) -> playcaddy.model.ToolStatus needs { std.sys.Fs } {
+    let program = plain_file(std.path.join(own, "PlayCaddyFluxPlugin.exe"))
+    let about = plain_file(std.path.join(own, "plugin.json"))
+    if program == .Error || about == .Error { .Error } else { known(program == .Yes && about == .Yes) }
+}
+
+/// Looks and never writes. Every folder on the way is checked before a file in it is read.
+priv fn flux_health(app: AppRuntime) -> playcaddy.model.ToolHealthRow needs { std.sys.Fs, LinkHost } {
+    let row = playcaddy.model.ToolHealthRow { tool: FLUX_TOOL.clone() }
+    let app_data = LinkHost.roaming_app_data()
+    if app_data.is_empty() { return row }
+    let places = flux_places(app_data)
+    for dir in [places.launcher.clone(), places.plugins.clone(), places.own.clone()] {
+        let state = match game_directory(dir) { .Present => continue, .Missing => playcaddy.model.ToolStatus.No, .Unsafe => playcaddy.model.ToolStatus.Error }
+        row.installed = state
+        row.configured = state
+        return row
+    }
+    row.installed = flux_plugin(places.own)
+    row.configured = flux_configured(app, std.path.join(places.own, "settings.json"))
+    row
+}
+
+priv fn flux_configured(app: AppRuntime, path: str) -> playcaddy.model.ToolStatus needs { std.sys.Fs, LinkHost } {
+    let there = plain_file(path)
+    if there != .Yes { return if there == .No && (std.sys.Fs.exists(path) ?? true) { .Error } else { there } }
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, FLUX_SETTINGS_BYTES)) else { return .Error }
+    let .Ok(saved) = (try std.json.decode_bytes<FluxSettings>(bytes)) else { return .Error }
+    let .Some(wanted) = flux_wanted(app) else { return .No }
+    known(plain_path(saved.projection_path) == plain_path(wanted.projection_path)
+        && plain_path(saved.playcaddy_exe) == plain_path(wanted.playcaddy_exe)
+        && plain_path(saved.data_dir) == plain_path(wanted.data_dir))
+}
+
+/// Tells the Flux Launcher plugin where this library and this program are. Only when he asks for it. The list of games
+/// is written first: a plugin pointed at a list that is not there would find nothing.
+pub fn sync_flux_plugin(mut app: AppRuntime) -> FluxSyncResult needs { std.sys.Fs, LinkHost } {
+    if app.read_only { return .ReadOnly }
+    let .Some(wanted) = flux_wanted(app) else { return .NoPlace }
+    let app_data = LinkHost.roaming_app_data()
+    if app_data.is_empty() { return .NoLauncher }
+    let places = flux_places(app_data)
+    match game_directory(places.launcher) { .Present => {}, .Missing => return .NoLauncher, .Unsafe => return .Unsafe }
+    for dir in [places.plugins.clone(), places.own.clone()] {
+        // The folder above has just been looked at, so only this one can be missing.
+        if game_directory(dir) is .Missing && (try std.sys.Fs.make_dir_all(dir)).is_err() { return .NotWritten }
+        if !(game_directory(dir) is .Present) { return .Unsafe }
+    }
+    let path = std.path.join(places.own, "settings.json")
+    let there = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return flux_write(mut app, places.own, path, wanted),
+        std.sys.IoError { .. } => return .Unsafe,
+    }
+    if there.kind != .File { return .Unsafe }
+    flux_write(mut app, places.own, path, wanted)
+}
+
+priv fn flux_write(mut app: AppRuntime, own: str, path: str, wanted: FluxSettings) -> FluxSyncResult needs { std.sys.Fs } {
+    app.projection_dirty = true
+    if (try app.publish()).is_err() { return .NoIndex }
+    if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(wanted)))).is_err() { return .NotWritten }
+    if flux_plugin(own) == .Yes { .Ready } else { .NoPlugin }
 }
