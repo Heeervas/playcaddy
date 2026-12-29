@@ -509,6 +509,18 @@ local function shape_rank(kind, w, h)
     end
 end
 
+local LANGUAGE_TIERS = {
+    [""] = 3, en = 3, ["en-us"] = 3, ["en-gb"] = 3, es = 3, ["es-es"] = 3, ["es-mx"] = 3,
+    english = 3, spanish = 3,
+    ru = 1, ja = 1, jp = 1, zh = 1, ["zh-cn"] = 1, ["zh-tw"] = 1, ko = 1, kr = 1,
+    uk = 1, el = 1, th = 1, ar = 1, he = 1, vi = 1, russian = 1, japanese = 1, chinese = 1, korean = 1,
+}
+
+local function language_tier(item, kind)
+    if kind ~= "logo" and kind ~= "grid" then return 0 end
+    return LANGUAGE_TIERS[trim(item.language):lower()] or 2
+end
+
 local function votes_of(item)
     local up = tonumber(item.upvotes)
     if up then return up - (tonumber(item.downvotes) or 0) end
@@ -539,7 +551,8 @@ local function score_asset(item, kind)
     if mime ~= "" and mime ~= "image/png" and mime ~= "image/jpeg" and mime ~= "image/jpg" and mime ~= "image/webp" then return nil end
     if kind == "logo" and (mime == "image/jpeg" or mime == "image/jpg" or ext == "jpg" or ext == "jpeg") then return nil end
     local preferred = mime == "image/png" or mime == "image/jpeg"
-    return { preferred and 1 or 0, shape, STYLE[style] or 1, votes_of(item), w * h, -(tonumber(item.id) or 0) }
+    return { preferred and 1 or 0, shape, language_tier(item, kind), STYLE[style] or 1,
+        votes_of(item), w * h, -(tonumber(item.id) or 0) }
 end
 
 -- Discovery targets the actual picker slots, not the legacy download defaults.
@@ -597,7 +610,7 @@ local function search_score(item, kind)
         shape = png and 2 or 1
         pixels = math.min(w, 512)
     end
-    return { shape, STYLE[style] or 1, pixels, votes_of(item), -id }
+    return { shape, language_tier(item, kind), STYLE[style] or 1, pixels, votes_of(item), -id }
 end
 
 local function better(score, best)
@@ -658,7 +671,7 @@ end
 local GAME_KEEP = { success = true, data = true, id = true, name = true }
 local ASSET_KEEP = {
     success = true, data = true, id = true, url = true, mime = true, width = true, height = true,
-    thumb = true, style = true, animated = true, type = true, tags = true,
+    thumb = true, style = true, language = true, animated = true, type = true, tags = true,
     score = true, upvotes = true, downvotes = true, nsfw = true, epilepsy = true, humor = true,
 }
 

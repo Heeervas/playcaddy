@@ -855,6 +855,35 @@ local function prepare_art()
     on(SGDB .. 'games/steam/620', '{"success":true,"data":{"id":12}}')
 end
 
+run_test('refresh and search prefer readable logos and covers without excluding localized art', function()
+    local function winner(role, list, items, expected)
+        local body = json_encode({ success = true, data = items })
+        make_mock_broker({ ['http.request'] = function(p)
+            if p.url == SGDB .. 'games/steam/620' then
+                return { status = 200, body = '{"success":true,"data":{"id":12}}' }
+            end
+            return { status = 200, body = body }
+        end })
+        local result = M.json_decode(metadata_resolve(json_encode({ game_id = 42, steam_appid = '620',
+            roles = json_array({ role }), apply = false })))
+        same(result.selected[role].id, expected, 'refresh ' .. role)
+        prepare_art()
+        on(SGDB .. list .. '/game/12' .. SAFE, body)
+        same(search_art({ role }, 1).candidates[1].asset_id, tostring(expected), 'search ' .. role)
+    end
+    local large, small = art(99, 2000, 800), art(1, 480, 160, 'custom')
+    large.language, small.language = 'ru', 'en'
+    winner('logo', 'logos', { large, small }, 1)
+    large.language, small.language = 'ja', nil
+    winner('logo', 'logos', { large, small }, 1)
+    winner('logo', 'logos', { large }, 99)
+    local front, other = art(2, 600, 900), art(90, 600, 900)
+    front.language, other.language = 'es', 'fr'
+    winner('cover', 'grids', { front, other }, 2)
+    front.language, other.language = 'fr', 'zh'
+    winner('cover', 'grids', { front, other }, 2)
+end)
+
 run_test('search_queries_only_the_requested_endpoint_and_bounds_after_ranking', function()
     prepare_art()
     local grids = { art(1, 600, 800), art(1, 600, 800) }
