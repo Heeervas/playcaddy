@@ -1111,6 +1111,19 @@ int32_t pc_host_cancel_contained(int64_t id)
     return id > 0 && InterlockedCompareExchange64(&contained_id, -id, id) == id;
 }
 
+/* Drain up to one pipe (256 KiB) per stream before checking cancellation and time again. */
+static void drain_contained(pc_worker *worker, pc_worker_stream stream)
+{
+    uint8_t discard[16384];
+    for (size_t drained = 0; drained < WORKER_PIPE_BYTES; drained += sizeof(discard)) {
+        uint32_t received, error;
+        if (pc_worker_read(worker, stream, discard, sizeof(discard), &received, &error) != PC_OK ||
+            received != sizeof(discard)) {
+            break;
+        }
+    }
+}
+
 /* 0: exit code returned, 1: timeout, 2: cancelled, -1: failed. */
 int32_t pc_host_run_contained(const uint8_t *exe, const uint8_t *args, size_t length,
                               const uint8_t *cwd, uint32_t timeout_ms, int64_t id, uint32_t *code)
@@ -1146,11 +1159,8 @@ int32_t pc_host_run_contained(const uint8_t *exe, const uint8_t *args, size_t le
                 result = 0;
                 break;
             }
-            /* Drain both streams fairly. A noisy child cannot starve the deadline. */
-            uint8_t discard[16384];
-            uint32_t received;
-            pc_worker_read(worker, PC_WORKER_STDOUT, discard, sizeof(discard), &received, &error);
-            pc_worker_read(worker, PC_WORKER_STDERR, discard, sizeof(discard), &received, &error);
+            drain_contained(worker, PC_WORKER_STDOUT);
+            drain_contained(worker, PC_WORKER_STDERR);
         }
         if (result != 0) { pc_worker_kill(worker, ERROR_CANCELLED, &error); }
         pc_worker_close(worker);

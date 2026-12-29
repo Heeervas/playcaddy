@@ -212,7 +212,11 @@ pub fn AppRuntime.launch_game_action(mut app: AppRuntime, game_id: i64, origin: 
     needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
     if app.read_only { fail AppError.InvalidAction }
     app.said = .None
-    let started = {
+    let name = app.game_name(game_id)
+    errdefer {
+        if app.said.is_none() { app.said = .Some("No se ha podido abrir la acción de $name.") }
+    }
+    let (plan, consent) = {
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
         let rec = playcaddy.launch.resolve_stored_play_action(mut db, game_id, .Some(origin.clone()), .Some(ordinal)) catch {
@@ -222,17 +226,13 @@ pub fn AppRuntime.launch_game_action(mut app: AppRuntime, game_id: i64, origin: 
             },
             _ => fail AppError.Database,
         }
-        let name = app.game_name(game_id)
-        errdefer {
-            if app.said.is_none() { app.said = .Some("No se ha podido abrir la acción de $name.") }
-        }
         let game = playcaddy.db.get_game(mut db, game_id) catch { _ => fail AppError.Database }
         let plan = plan_choice(mut app, rec, name, game.install_directory)?
         if app.restoring { fail AppError.Busy }
         if !rec.is_play_action { return GameHost.start_helper(plan)? }
-        start_planned_game(mut app, mut db, plan, name)?
+        (plan, launch_consent(mut app, mut db, game_id)?)
     }
-    if started { on_started(mut app, game_id) }
+    if start_planned_game(mut app, plan, consent, name)? { on_started(mut app, game_id) }
 }
 
 priv fn plan_choice(mut app: AppRuntime, rec: playcaddy.db.GameActionRecord, name: str, directory: str)
@@ -267,20 +267,22 @@ priv fn check_game_available(mut app: AppRuntime, id: i64, name: str) fails { Ap
 
 priv fn start_game(mut app: AppRuntime, id: i64, name: str) needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
     check_game_available(mut app, id, name)?
-    let started = {
+    let (plan, consent) = {
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
         let plan = plan_for(mut app, mut db, id, name)?
-        start_planned_game(mut app, mut db, plan, name)?
+        (plan, launch_consent(mut app, mut db, id)?)
     }
-    if started { on_started(mut app, id) }
+    if start_planned_game(mut app, plan, consent, name)? { on_started(mut app, id) }
 }
 
-/// Only a child starts a session immediately. Notify plugins after the caller closes db.
-priv fn start_planned_game(mut app: AppRuntime, mut db: playcaddy.db.Database, plan: playcaddy.launch.LaunchPlan, name: str)
+/// Only a child starts a session immediately. Return after closing the session DB.
+priv fn start_planned_game(mut app: AppRuntime, plan: playcaddy.launch.LaunchPlan, consent: playcaddy.model.ScriptConsent, name: str)
     -> bool needs { std.sys.Fs, std.sys.Clock, GameHost } fails { AppError } {
     let id = plan.game_id
-    before_launch(mut app, mut db, plan)?
+    GameHost.lifecycle(.BeforeLaunch(plan.clone(), consent))
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
     // A store only says that it took the link; timing that would invent a session.
     if plan.target is .UriScheme { uri, scheme } {
         begin_store_game(mut app, mut db, plan) catch { e => {
