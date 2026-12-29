@@ -36,10 +36,44 @@ test "storage tracks GUIDs, not reassigned letters, and preserves pending remaps
         assert playcaddy.db.get_game(mut db, 9)?.is_installed
         assert analyze_storage(mut db)?.volumes[1].status == .Remapped
         assert (try relink_volume(mut db, "two", "/games/")).is_err()
-        assert relink_volume(mut db, "two", "/new/")? == 1
+        assert relink_volume(mut db, "two", "/new/")?.changed == 1
         assert playcaddy.db.get_game(mut db, 10)?.install_directory == "/new/a"
+        assert !playcaddy.db.is_field_locked(mut db, 10, "install_directory")?
         assert analyze_storage(mut db)?.volumes[1].status == .Online
-        assert relink_volume(mut db, "two", "/new/")? == 0
+        assert relink_volume(mut db, "two", "/new/")?.changed == 0
+    }
+}
+
+@tag("db_native")
+test "storage follows a store move and skips deleted folders without allowing traversal" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestDisks } {
+        disk_fixture()?
+        {
+            let raw = raw_connection("/profile")?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("""
+                UPDATE games SET volume_guid='one', install_directory='/new/moved' WHERE id=7;
+                UPDATE games SET volume_guid='two', install_directory='E:/deleted' WHERE id=8;
+                """)?
+        }
+        {
+            let db = playcaddy.db.Database.open_ready("/profile/playcaddy.sqlite")?
+            defer playcaddy.db.Database.close(move db)
+            assert analyze_storage(mut db)?.volumes[1].games.any({ g => g.game_id == 7 })
+            assert playcaddy.db.installed_games(mut db)?.any({ g => g.game_id == 7 && g.volume_guid == "two" })
+            let result = relink_volume(mut db, "two", "/new/")?
+            assert result.changed == 1 && result.missing == [8]
+            assert playcaddy.db.get_game(mut db, 8)?.install_directory == "E:/deleted"
+            assert playcaddy.db.get_game(mut db, 10)?.install_directory == "/new/a"
+        }
+        {
+            let raw = raw_connection("/profile")?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE games SET install_directory='E:/missing/../a' WHERE id=8")?
+        }
+        let db = playcaddy.db.Database.open_ready("/profile/playcaddy.sqlite")?
+        defer playcaddy.db.Database.close(move db)
+        assert (try relink_volume(mut db, "two", "/new/")).is_err()
     }
 }
 
@@ -57,6 +91,7 @@ test "storage move checks free space, overlap and linked parents before relinkin
         }
         assert playcaddy.db.get_game(mut db, 7)?.install_directory == "/games/a"
         relink_game_folder(mut db, 7, "/new/moved")?
+        assert playcaddy.db.is_field_locked(mut db, 7, "install_directory")?
         assert analyze_storage(mut db)?.volumes[1].games[0].game_id == 7
     }
 }

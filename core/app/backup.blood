@@ -38,6 +38,8 @@ priv const MANIFEST_FILE: str = "backup-manifest.json"
 priv const BACKUP_PREFIX: str = "PlayCaddyBackup-"
 priv const MAX_MANIFEST: u64 = 16_777_216
 priv const MAX_OVERRIDE: u64 = 1_048_576
+priv const PRIVATE_SETTINGS: str = "key LIKE '%/secret' OR key IN ('$CONSENTS','$BUNDLED_WORKERS')"
+priv const SIDECARS: [str; 3] = ["-wal", "-shm", "-journal"]
 
 /// OnClose is evaluated at the close event, not by the periodic timer.
 pub fn is_backup_due(schedule: BackupSchedule, last_at: str, now: str) -> bool {
@@ -55,6 +57,27 @@ priv fn backup_name(timestamp: str) -> str fails { playcaddy.db.DbError } {
     let stamp = std.time.format_rfc3339(instant)
     let date = stamp[..19].clone().replace("T", "-").replace(":", "-")
     "$BACKUP_PREFIX$date"
+}
+
+// Only NotFound means absent. Never descend into (or open) a stale link.
+priv fn backup_entry(path: str, directory: bool = false) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        _ => ?,
+    }
+    if (directory && info.kind != .Dir) || (!directory && info.kind != .File) {
+        fail std.sys.io(.Invalid, "unexpected backup path type")
+    }
+    true
+}
+
+priv fn remove_scratch(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if backup_entry(path, true)? {
+        for entry in std.sys.Fs.list(path)? {
+            if entry.kind != .File { fail std.sys.io(.Invalid, "unexpected scratch entry") }
+        }
+        std.sys.Fs.remove_tree(path)?
+    }
 }
 
 priv fn require_absent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -129,7 +152,8 @@ priv fn inspect_library(path: str, include_media: bool, portable: bool) -> Backu
         if check.rows.len() != 1 || (check.rows[0].vals[0].as_str() ?? "") != "ok" {
             fail playcaddy.db.DbError.Sql("backup integrity check failed")
         }
-        if backup_scalar(mut db, "SELECT count(*) FROM plugin_kv WHERE plugin_id LIKE '%/secret'")? != 0 {
+        if backup_scalar(mut db, "SELECT count(*) FROM plugin_kv WHERE plugin_id LIKE '%/secret'")? != 0 ||
+            backup_scalar(mut db, "SELECT count(*) FROM settings WHERE key LIKE '%/secret'")? != 0 {
             fail playcaddy.db.DbError.InvalidArgument("backup contains credentials")
         }
     }
@@ -209,6 +233,7 @@ pub fn list_backups(dir: str) -> Vec<BackupSummary> needs { std.sys.Fs, std.sys.
 priv fn portable_snapshot(root: str, target: str)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, playcaddy.db.DbError, bsqlite.Error } {
     let scratch = std.path.join(root, ".backup-private.tmp")
+    remove_scratch(scratch)?
     std.sys.Fs.create_dir(scratch)?
     errdefer { let _ = try std.sys.Fs.remove_tree(scratch) }
     let local = std.path.join(scratch, LIBRARY_FILE)
@@ -216,7 +241,7 @@ priv fn portable_snapshot(root: str, target: str)
     {
         let db = playcaddy.db.open_raw_ready(local)?
         defer bsqlite.Database.close(move db)
-        let _ = db.exec("DELETE FROM plugin_kv WHERE plugin_id LIKE '%/secret'")?
+        let _ = db.exec("DELETE FROM plugin_kv WHERE plugin_id LIKE '%/secret'; DELETE FROM settings WHERE $PRIVATE_SETTINGS")?
         let _ = db.exec("VACUUM MAIN")?
     }
     if playcaddy.db.snapshot_database(local, target)? != info { fail std.sys.io(.Invalid, "backup count changed") }
@@ -262,12 +287,18 @@ pub fn create_backup(root: str, config: BackupConfig, now_rfc3339: str) -> Backu
     let result = BackupReceipt { path: path.clone(), timestamp: manifest.timestamp.clone(), game_count: manifest.game_count,
         session_count: manifest.session_count, schema_version: manifest.schema_version }
     let kept = 1u64
-    for old in list_backups(config.dir)? {
+    let copies = list_backups(config.dir) catch {
+        std.sys.IoError { .. } => {
+            diag(root, "backup", "published backup; cannot list older copies", true)
+            return result
+        },
+    }
+    for old in copies {
         if old.path >= path { continue }
         if kept < config.keep_count { kept += 1 }
         else {
-            std.sys.Fs.remove_tree(old.path)?
-            result.rotated += 1
+            if (try std.sys.Fs.remove_tree(old.path)).is_ok() { result.rotated += 1 }
+            else { diag(root, "backup", "published backup; cannot remove older copy", true) }
         }
     }
     result
@@ -291,11 +322,9 @@ pub fn preview_restore(backup_dir: str, live_root: str) -> RestorePreview needs 
     preview
 }
 
-priv fn stage_restore(source: str, stage: str, manifest: BackupManifest)
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, playcaddy.db.DbError, bsqlite.Error } {
-    let path = std.path.join(stage, LIBRARY_FILE)
+priv fn copy_database_file(source: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
-    let copied = try stream_backup(std.path.join(source, LIBRARY_FILE), .Some(fd))
+    let copied = try stream_backup(source, .Some(fd))
     if copied is .Err(e) {
         std.sys.Fs.close_quiet(move fd)
         fail e
@@ -303,17 +332,138 @@ priv fn stage_restore(source: str, stage: str, manifest: BackupManifest)
     let synced = try std.sys.Fs.sync(fd, .Stable)
     std.sys.Fs.close(move fd)?
     if synced is .Err(e) { fail e }
+}
+
+priv fn stage_restore(source: str, stage: str, manifest: BackupManifest)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, playcaddy.db.DbError, bsqlite.Error } {
+    copy_database_file(std.path.join(source, LIBRARY_FILE), std.path.join(stage, LIBRARY_FILE))?
     copy_overrides(source, stage)?
     if inventory(stage, manifest.timestamp, manifest.media.is_some())? != manifest {
         fail std.sys.io(.Invalid, "restore staging mismatch")
     }
 }
 
-// The database rename is the commit point. Before it, keep every previous
-// override on the same filesystem for rollback. Never discard rollback
-// material if the OS refuses recovery (e.g. a locked theme file).
+// The snapshot API deliberately rejects uninitialized and damaged databases.
+// Neither contention, a newer schema nor a failed destination write is damage.
+priv fn damaged_library(error: playcaddy.db.DbError) -> bool {
+    match error {
+        .InvalidArgument { detail } => detail == "uninitialized snapshot source",
+        .Sql { message } => {
+            for code in [bsqlite.Error.Corrupt, .InvalidHeader, .Truncated] {
+                if message.ends_with(": ${bsqlite.error_text(code)}") { return true }
+            }
+            message == "snapshot integrity failed"
+        },
+        _ => false,
+    }
+}
+
+priv fn safety_snapshot(root: str, live: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, playcaddy.db.DbError } {
+    let dest = std.path.join(root, "pre-restore.bak.sqlite")
+    let temp = "$dest.tmp"
+    let _ = backup_entry(dest)?
+    for suffix in SIDECARS {
+        let _ = backup_entry("$live$suffix")?
+        require_absent("$dest$suffix")?
+        if backup_entry("$temp$suffix")? { std.sys.Fs.remove("$temp$suffix")? }
+    }
+    if backup_entry(temp)? { std.sys.Fs.remove(temp)? }
+    if !backup_entry(live)? { return false }
+    if (try playcaddy.db.snapshot_database(live, dest)) is .Err(error) {
+        if !damaged_library(error) { fail error }
+        errdefer { let _ = try std.sys.Fs.remove(temp) }
+        copy_database_file(live, temp)?
+        std.sys.Fs.rename(temp, dest)?
+        diag(root, "backup", "damaged library; saved raw files for recovery", true)
+        return false
+    }
+    true
+}
+
+// Keep the encrypted bytes and the local consent restrictions together. No
+// writable stage handle until the read handle has been closed (SP-13).
+priv fn private_rows(live: str) -> (bsqlite.RowSet, bsqlite.RowSet) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(live)?
+    defer bsqlite.Database.close(move db)
+    let secrets = db.query("SELECT plugin_id,key,value_json,updated_at FROM plugin_kv WHERE plugin_id LIKE '%/secret'")?
+    let settings = db.query("SELECT key,value_json FROM settings WHERE $PRIVATE_SETTINGS")?
+    (secrets, settings)
+}
+
+priv fn restore_private(root: str, live: str, staged: str, healthy: bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+    let rows: Option<(bsqlite.RowSet, bsqlite.RowSet)> = .None
+    if backup_entry(live)? {
+        if healthy { rows = .Some(private_rows(live)?) }
+        else {
+            rows = try private_rows(live)
+            if rows.is_none() { diag(root, "backup", "could not recover local credentials from damaged library", true) }
+        }
+    }
+    let db = bsqlite.Database.open_rw(staged)?
+    defer bsqlite.Database.close(move db)
+    // Older backups may contain revoked grants. Never inherit authority from a backup.
+    let _ = db.exec("BEGIN; DELETE FROM settings WHERE $PRIVATE_SETTINGS")?
+    if rows is .Some((secrets, settings)) {
+        for row in secrets.rows {
+            let _ = db.exec_params("INSERT INTO plugin_kv(plugin_id,key,value_json,updated_at) VALUES(?,?,?,?)", row.vals)?
+        }
+        for row in settings.rows {
+            let _ = db.exec_params("INSERT INTO settings(key,value_json) VALUES(?,?)", row.vals)?
+        }
+    }
+    let _ = db.exec("COMMIT")?
+    if backup_scalar(mut db, "PRAGMA wal_checkpoint(TRUNCATE)")? != 0 { fail bsqlite.Error.Busy }
+}
+
+// The last rename consumes the staged DB. Its presence distinguishes a
+// pre-commit crash (undo) from an interrupted post-commit cleanup (archive).
+priv fn finish_restore(root: str, stage: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !backup_entry(stage, true)? { return }
+    let previous = std.path.join(stage, "previous")
+    let added = std.path.join(stage, "added")
+    let has_added = backup_entry(added, true)?
+    if backup_entry(previous, true)? {
+        if backup_entry(std.path.join(stage, LIBRARY_FILE))? || !backup_entry(std.path.join(root, LIBRARY_FILE))? {
+            if has_added {
+                for name in override_files(added)? {
+                    let target = std.path.join(root, name)
+                    if !backup_entry(std.path.join(stage, name))? && backup_entry(target)? { std.sys.Fs.remove(target)? }
+                }
+            }
+            for name in override_files(previous)? {
+                let target = std.path.join(root, name)
+                let _ = backup_entry(target)?
+                std.sys.Fs.rename(std.path.join(previous, name), target)?
+            }
+            for suffix in SIDECARS {
+                let saved = std.path.join(previous, "$LIBRARY_FILE$suffix")
+                if backup_entry(saved)? {
+                    let target = std.path.join(root, "$LIBRARY_FILE$suffix")
+                    require_absent(target)?
+                    std.sys.Fs.rename(saved, target)?
+                }
+            }
+        } else {
+            let archive = std.path.join(root, "pre-restore.bak.files")
+            remove_scratch(archive)?
+            std.sys.Fs.rename(previous, archive)?
+        }
+    }
+    std.sys.Fs.remove_tree(stage)?
+}
+
 priv fn publish_restore(stage: str, root: str, old: Vec<str>, incoming: Vec<str>)
     needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Quarantine raw sidecars until the commit point so they can be put
+    // back on failure, but never replayed against the incoming database.
+    for suffix in SIDECARS {
+        let source = std.path.join(root, "$LIBRARY_FILE$suffix")
+        if backup_entry(source)? {
+            std.sys.Fs.rename(source, std.path.join(stage, "previous/$LIBRARY_FILE$suffix"))?
+        }
+    }
     for name in old {
         if !incoming.contains(name) { std.sys.Fs.remove(std.path.join(root, name))? }
     }
@@ -329,33 +479,33 @@ pub fn apply_restore(backup_dir: str, live_root: str)
     if !real_folder(live_root) { fail std.sys.io(.Invalid, "live profile") }
     let live = std.path.join(live_root, LIBRARY_FILE)
     let stage = std.path.join(live_root, ".restore.tmp")
+    let staged = std.path.join(stage, LIBRARY_FILE)
     let previous = std.path.join(stage, "previous")
+    let added = std.path.join(stage, "added")
+    finish_restore(live_root, stage)?
+    let _ = backup_entry(std.path.join(live_root, "pre-restore.bak.files"), true)?
     let old = override_files(live_root)?
     std.sys.Fs.create_dir(stage)?
-    let retain = false
-    defer { if !retain { let _ = try std.sys.Fs.remove_tree(stage) } }
+    let publishing = false
+    errdefer { if !publishing { let _ = try std.sys.Fs.remove_tree(stage) } }
     stage_restore(backup_dir, stage, manifest)?
     let incoming = override_files(stage)?
     std.sys.Fs.create_dir(previous)?
     copy_overrides(live_root, previous)?
-    let _ = playcaddy.db.snapshot_database(live, std.path.join(live_root, "pre-restore.bak.sqlite"))?
-    // Never let a stale journal overlay the incoming main file.
-    for suffix in ["-wal", "-shm", "-journal"] { require_absent("$live$suffix")? }
+    std.sys.Fs.create_dir(added)?
+    for name in incoming {
+        if !old.contains(name) { std.sys.write_text(std.path.join(added, name), "")? }
+    }
+    let healthy = safety_snapshot(live_root, live)?
+    restore_private(live_root, live, staged, healthy)?
+    for suffix in SIDECARS { require_absent("$staged$suffix")? }
+    publishing = true
     if (try publish_restore(stage, live_root, old, incoming)) is .Err(error) {
-        retain = true
-        for name in incoming {
-            if !old.contains(name) && !std.sys.Fs.exists(std.path.join(stage, name))? {
-                std.sys.Fs.remove(std.path.join(live_root, name))?
-            }
-        }
-        for name in old {
-            let saved = std.path.join(previous, name)
-            if !incoming.contains(name) || !std.sys.Fs.exists(std.path.join(stage, name))? {
-                std.sys.Fs.rename(saved, std.path.join(live_root, name))?
-            }
-        }
-        retain = false
+        finish_restore(live_root, stage)?
         fail error
+    }
+    if (try finish_restore(live_root, stage)).is_err() {
+        diag(live_root, "backup", "restored; previous profile files retained in restore staging", true)
     }
 }
 

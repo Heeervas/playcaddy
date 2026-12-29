@@ -50,23 +50,34 @@ priv fn volume_for(volumes: Vec<MountedVolume>, dir: str) -> Option<u64> {
     best
 }
 
+@derive(Copy)
+priv enum DirectoryState { Present, Missing, Unsafe }
+
 /// Inspect every component, not only the leaf. Refuse UNC, device paths,
 /// aliases and ambiguous Win32 names before calling any path-normalizing API.
-priv fn safe_game_directory(dir: str) -> bool needs { std.sys.Fs } {
-    if !on_a_drive(dir) || !std.path.OsPath.from_str(dir).is_absolute() { return false }
+priv fn game_directory(dir: str) -> DirectoryState needs { std.sys.Fs } {
+    if !on_a_drive(dir) || !std.path.OsPath.from_str(dir).is_absolute() { return .Unsafe }
     let path = dir.replace("\\", "/")
     let base: u64 = if std.os.windows() { 3 } else { 1 }
-    if path.len() <= base || !path.is_char_boundary(base) { return false }
+    if path.len() <= base || !path.is_char_boundary(base) { return .Unsafe }
     let relative = path[base..].clone()
     if relative.ends_with("/") { relative = relative[..relative.len() - 1].clone() }
-    if (try playcaddy.media.resolve_media(".", "library/$relative")).is_err() { return false }
+    if (try playcaddy.media.resolve_media(".", "library/$relative")).is_err() { return .Unsafe }
+    if relative.contains("~") { return .Unsafe }
     let current = path[..base].clone()
     for part in relative.split("/") {
-        if part.contains("~") { return false }
         current = std.path.join(current, part)
-        if !real_folder(current) { return false }
+        let info = std.sys.Fs.lstat(current) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return .Missing,
+            std.sys.IoError { .. } => return .Unsafe,
+        }
+        if info.kind != .Dir { return .Unsafe }
     }
-    true
+    .Present
+}
+
+priv fn safe_game_directory(dir: str) -> bool needs { std.sys.Fs } {
+    game_directory(dir) is .Present
 }
 
 priv fn volume_inventory() -> Vec<MountedVolume> needs { StorageHost } fails { playcaddy.db.DbError } {
@@ -108,13 +119,16 @@ pub fn analyze_storage(mut db: playcaddy.db.Database) -> StorageReport
     let assignments: Vec<(u64, u64)> = []
     for i in 0..games.len() {
         let game = games[i].clone()
-        if game.volume_guid.is_empty() {
-            let .Some(at) = volume_for(mounted, game.install_directory) else {
-                report.unassigned.push(move game)
-                continue
+        if volume_for(mounted, game.install_directory) is .Some(at) {
+            // A store may have moved the installation. A reused letter alone
+            // is not evidence that the game moved to the replacement disk.
+            if game.volume_guid != mounted[at].volume_guid && (game.volume_guid.is_empty() || safe_game_directory(game.install_directory)) {
+                assignments.push((i, at))
+                game.volume_guid = mounted[at].volume_guid.clone()
             }
-            assignments.push((i, at))
-            game.volume_guid = mounted[at].volume_guid.clone()
+        } else if game.volume_guid.is_empty() {
+            report.unassigned.push(move game)
+            continue
         }
         if !report.volumes.any({ v => v.volume_guid == game.volume_guid }) {
             report.volumes.push(StorageVolume { volume_guid: game.volume_guid.clone(), mount_point: "", label: "" })
@@ -141,7 +155,7 @@ pub fn analyze_storage(mut db: playcaddy.db.Database) -> StorageReport
     db.with_transaction({ mut tx: playcaddy.db.Database =>
         for disk in mounted { remember_disk(mut tx, disk, now)? }
         for (i, at) in assignments {
-            playcaddy.db.relink_installation(mut tx, games[i], mounted[at].volume_guid, games[i].install_directory)?
+            playcaddy.db.relink_installation(mut tx, games[i], mounted[at].volume_guid, games[i].install_directory, false)?
         }
     })?
     report
@@ -154,30 +168,44 @@ priv fn drive_root(dir: str) -> str {
     ""
 }
 
+pub struct VolumeRelink { pub changed: u64, pub missing: Vec<i64> }
+
 /// Detect remaps from the paths themselves, so repeated reports do not lose
 /// the pending change when last_seen_at and the current mount are updated.
-pub fn relink_volume(mut db: playcaddy.db.Database, volume_guid: str, new_mount_point: str) -> u64
+pub fn relink_volume(mut db: playcaddy.db.Database, volume_guid: str, new_mount_point: str) -> VolumeRelink
     needs { std.sys.Fs, std.sys.Clock, StorageHost } fails { playcaddy.db.DbError } {
     let mounted = volume_inventory()?
     let .Some(at) = mounted.find_index({ v => v.volume_guid == volume_guid && disk_path(v.mount_point) == disk_path(new_mount_point) })
         else { fail .InvalidArgument("volume not mounted there") }
     let disk = mounted[at]
+    let missing: Vec<i64> = []
     let changes: Vec<(playcaddy.db.StoredInstallation, str)> = []
     for game in playcaddy.db.installed_games(mut db)? {
         if game.volume_guid != volume_guid || disk_path(game.install_directory).starts_with(disk_path(disk.mount_point)) { continue }
         let old = drive_root(game.install_directory)
         if old.is_empty() { fail .InvalidArgument("unknown previous mount") }
         let suffix = game.install_directory[old.len()..].clone()
+        if !on_a_drive(game.install_directory) || suffix.starts_with("/") || suffix.starts_with("\\") {
+            fail .InvalidArgument("unsafe remap")
+        }
         let target = std.path.join(disk.mount_point, suffix)
-        if !safe_game_directory(target) || volume_for(mounted, target) != .Some(at) { fail .InvalidArgument("unsafe remap") }
+        if volume_for(mounted, target) != .Some(at) { fail .InvalidArgument("unsafe remap") }
+        match game_directory(target) {
+            .Unsafe => fail .InvalidArgument("unsafe remap"),
+            .Missing => {
+                missing.push(game.game_id)
+                continue
+            },
+            .Present => {},
+        }
         changes.push((game.clone(), target))
     }
     let now = playcaddy.db.now_rfc3339()
     db.with_transaction({ mut tx: playcaddy.db.Database =>
-        for (game, path) in changes { playcaddy.db.relink_installation(mut tx, game, volume_guid, path)? }
+        for (game, path) in changes { playcaddy.db.relink_installation(mut tx, game, volume_guid, path, false)? }
         remember_disk(mut tx, disk, now)?
     })?
-    changes.len()
+    VolumeRelink { changed: changes.len(), missing }
 }
 
 pub struct MovePreview {
@@ -223,7 +251,7 @@ pub fn relink_game_folder(mut db: playcaddy.db.Database, game_id: i64, new_dir: 
     let (game, disk) = move_target(mut db, game_id, new_dir, .Relink)?
     let now = playcaddy.db.now_rfc3339()
     db.with_transaction({ mut tx: playcaddy.db.Database =>
-        playcaddy.db.relink_installation(mut tx, game, disk.volume_guid, new_dir)?
+        playcaddy.db.relink_installation(mut tx, game, disk.volume_guid, new_dir, true)?
         remember_disk(mut tx, disk, now)?
     })?
 }
@@ -231,11 +259,12 @@ pub fn relink_game_folder(mut db: playcaddy.db.Database, game_id: i64, new_dir: 
 /// The service opens one handle per request and never holds it through
 /// reload_library. Relinking an active game's executable is not safe.
 pub enum StorageCommand { Analyze, PreviewMove(i64, str), RelinkGame(i64, str), RelinkVolume(str, str) }
-pub enum StorageReply { Report(StorageReport), Move(MovePreview), Relinked(u64) }
+pub enum StorageReply { Report(StorageReport), Move(MovePreview), Relinked(u64), Partial { changed: u64, missing: Vec<i64> } }
 
 pub fn AppRuntime.storage_command(mut app: AppRuntime, cmd: StorageCommand) -> StorageReply
     needs { std.sys.Fs, std.sys.Clock, StorageHost } fails { AppError, playcaddy.db.DbError } {
     if app.read_only { fail AppError.InvalidAction }
+    let missing: Vec<i64> = []
     let changed = {
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
@@ -245,10 +274,15 @@ pub fn AppRuntime.storage_command(mut app: AppRuntime, cmd: StorageCommand) -> S
         if cmd is .RelinkGame(id, dir) {
             relink_game_folder(mut db, id, dir)?
             1u64
-        } else if cmd is .RelinkVolume(guid, mount) { relink_volume(mut db, guid, mount)? }
+        } else if cmd is .RelinkVolume(guid, mount) {
+            let result = relink_volume(mut db, guid, mount)?
+            missing = result.missing
+            result.changed
+        }
         else { fail AppError.InvalidAction }
     }
     if changed != 0 { reload_library(mut app) }
+    if !missing.is_empty() { return .Partial { changed, missing } }
     .Relinked(changed)
 }
 
