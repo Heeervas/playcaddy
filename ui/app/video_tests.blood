@@ -33,7 +33,9 @@ test "putting frames up leaves six parts of seven for drawing, and the last fram
         desk.with_mutex { d => d.frame = .Some(VideoPicture { w: 1, h: 1, rgba: [1, 2, 3, 255] }) }
         assert next_picture(live, mut preview, jobs, desk, ms * MILLISECOND).is_some() == up
     }
-    // The window changes its shape, and the next frame is cut to the new one.
+    // Only the fullscreen preview follows the window's shape.
+    navigate(mut live, .Fullscreen, .Some(3), false, 10)
+    live.state.microtrailer.active_game_id = .Some(3)
     live.state.last_viewport.width = live.state.last_viewport.height * 3.0
     let _ = next_picture(live, mut preview, jobs, desk, 200 * MILLISECOND)
     assert desk.with_mutex({ d => d.shape == 3.0 })
@@ -299,4 +301,95 @@ test "a preview that plays draws nothing until its next frame, and one that stop
     live.state.frame.dirty = false
     let _ = live.state.tick_animations(playing + 1507 * MILLISECOND, 0.007)
     assert !live.state.frame.wants_timer_wake()
+}
+
+@tag("gui_native")
+test "pr35: live Details and Grid arm either trailer and stop when covered without disturbing the fullscreen timer" {
+    let live = shell_fixture()?
+    live.state.game_full_trailers.insert(3, "long.mp4")
+    let jobs = std.sync.Channel.new<VideoJob>(8)
+    defer std.sync.Channel.release(move jobs)
+    let desk = Shared.new_mutex(VideoDesk {})
+    defer Shared.release_mutex(move desk)
+    for view in [playcaddy.renderer.LibraryView.Grid, .Details] {
+        dispatch_click(mut live, .View(view), 1)
+        live.focused = true
+        desktop_preview(mut live, 1)
+        assert live.state.microtrailer.armed_game_id == .Some(3)
+        let _ = live.state.tick_animations(2_000 * MILLISECOND, 0.01)
+        let preview = Preview {}
+        assert next_picture(live, mut preview, jobs, desk, 2_000 * MILLISECOND).is_none()
+        let .Ok(job) = jobs.try_recv() else { fail NotFound {} }
+        assert job.long == (view == .Details) && job.path == if job.long { "long.mp4" } else { "preview.mp4" }
+        assert desk.with_mutex({ d => d.shape == 16.0 / 9.0 })
+        live.focused = false
+        desktop_preview(mut live, 2_001 * MILLISECOND)
+        assert !live.state.microtrailer.wants_timer_wake()
+        let _ = live.state.game_microtrailers.remove(3)
+    }
+    live.focused = true
+    navigate(mut live, .Fullscreen, .Some(3), false, 10)
+    desktop_preview(mut live, 10 * MILLISECOND)
+    assert !live.state.microtrailer.is_armed() && preview_at(mut live, 10_000) == .Some(3)
+}
+
+@tag("gui_native")
+test "pr35: corner still to live, expand and collapse, independent sound click, selection and page reset" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .View(.Details), 1)
+    live.state.game_backdrops.insert(3, "wide.jpg")
+    live.state.art = playcaddy.renderer.SceneArt { hero_game: 3, hero: ui.ImageId { raw: 1 }, mist: ui.ImageId { raw: 2 } }
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+    let hero = shell_id().child("cinema").child("page").child("hero")
+    let card = hero.child("corner").child("trailer")
+    let sound = card.child("foot").child("controls").child("sound")
+    let art = hero.child("right").child("picture").child("art-3")
+    settle_scene(live, mut scene)
+    let .Some(still) = scene.rect_of(card.child("still")) else { fail NotFound {} }
+    let .Some(panel) = scene.rect_of(hero) else { fail NotFound {} }
+    assert still.w == 224.0 && still.h == 126.0 && still.x + still.w == panel.x + panel.w - 16.0 && still.y + still.h == panel.y + panel.h - 16.0
+    click_node(mut live, mut scene, sound)?
+    assert live.pending.any({ w => w is .Drawer(.Trailer(3)) }) && !live.state.chrome.trailer_expanded
+    live.state.microtrailer = playcaddy.renderer.MicrotrailerSlot { active_game_id: .Some(3), has_frame: true,
+        frame_image: ui.ImageId { raw: 3 }, ..playcaddy.renderer.MicrotrailerSlot.new() }
+    settle_scene(live, mut scene)
+    assert scene.rect_of(card.child("video")) == .Some(still) && scene.rect_of(art).is_some()
+    click_node(mut live, mut scene, card)?
+    settle_scene(live, mut scene)
+    let .Some(video) = scene.rect_of(hero.child("expanded").child("video")) else { fail NotFound {} }
+    assert video.w > still.w && std.f32.abs(video.w / video.h - 16.0 / 9.0) < 0.01 && scene.rect_of(art).is_none()
+    assert scene.rect_of(hero.child("mist")).is_some() && scene.rect_of(hero.child("copy").child("actions")).is_some()
+    click_node(mut live, mut scene, card)?
+    assert !live.state.chrome.trailer_expanded
+    click_node(mut live, mut scene, card)?
+    assert live.state.chrome.trailer_expanded
+    dispatch_click(mut live, .SelectGame(2), 3)
+    settle_scene(live, mut scene)
+    assert !live.state.chrome.trailer_expanded && scene.rect_of(card).is_none() && scene.rect_of(hero.child("mist")).is_none()
+    dispatch_click(mut live, .SelectGame(3), 4)
+    dispatch_click(mut live, .ToggleTrailer(3), 5)
+    assert live.state.chrome.trailer_expanded
+    dispatch_click(mut live, .Go(.Hub), 6)
+    assert !live.state.chrome.trailer_expanded
+}
+
+@tag("gui_native")
+test "pr35: Grid shows one landscape preview, in the inspector or on the visible poster" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .View(.Grid), 1)
+    live.state.game_full_trailers.insert(3, "long.mp4")
+    let _ = live.state.game_microtrailers.remove(3)
+    live.state.microtrailer = playcaddy.renderer.MicrotrailerSlot { active_game_id: .Some(3), has_frame: true,
+        frame_image: ui.ImageId { raw: 3 }, ..playcaddy.renderer.MicrotrailerSlot.new() }
+    let body = shell_id().child("workspace").child("posters").child("body")
+    let inspector = body.child("inspector").child("card").child("art").child("preview").child("video")
+    let poster = wall_id().child("game-3").child("card").child("preview").child("video")
+    for width in [1920.0f32, 860.0] {
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width, height: 900.0 })
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, width, 900.0)
+        settle_scene(live, mut scene)
+        assert scene.rect_of(inspector).is_some() == (width > 900.0)
+        assert scene.rect_of(poster).is_some() == (width < 900.0)
+    }
 }

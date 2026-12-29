@@ -49,24 +49,30 @@ test "the open game's big picture is asked for only once the cursor rests on it"
 }
 
 @tag("gui_native")
-test "desktop hero decode matches right-aligned art while fullscreen keeps the viewport" {
-    for (width, height, details, home) in [(2560.0f32, 1440.0f32, 1388u32, 820u32), (1280.0, 720.0, 582, 554), (900.0, 1440.0, 844, 796)] {
+test "pr35: desktop hero decode matches right-aligned art while fullscreen keeps the viewport" {
+    for (width, height, details) in [(2560.0f32, 1440.0f32, 1388u32), (1280.0, 720.0, 582), (900.0, 1440.0, 576)] {
         let live = hub_fixture()?
         let vp = playcaddy.theme_engine.Viewport { width, height }
         resize_live(mut live, vp)
         for is_home in [true, false] {
             if !is_home { dispatch_click(mut live, .View(.Details), 1) }
             let node = if is_home { playcaddy.renderer.hub_id("page-0/middle/body/hero") } else { shell_id().child("cinema").child("page").child("hero") }
-            let expected = if is_home { home } else { details }
             let .Some((id, _)) = live.state.hero_subject() else { fail NotFound {} }
             live.state.game_backdrops.insert(id, "wide.jpg")
-            live.state.art = playcaddy.renderer.SceneArt { hero_game: id, hero: ui.ImageId { raw: 1 } }
+            live.state.art = playcaddy.renderer.SceneArt { kind: live.state.hero_kind(), hero_game: id, hero: ui.ImageId { raw: 1 }, mist: ui.ImageId { raw: 2 } }
             let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, width, height)
             settle_scene(live, mut scene)
             let .Some(panel) = scene.rect_of(node) else { fail NotFound {} }
-            assert live.state.hero_frame() == .Some((expected, panel.h.to_u32()))
-            let .Some(art) = scene.rect_of(node.child("right").child("picture").child("art-$id")) else { fail NotFound {} }
-            assert art.w == expected.to_f32() && art.h == panel.h && art.x + art.w == panel.x + panel.w
+            let expected = if is_home { (384u32, 216u32) } else { (details, panel.h.to_u32()) }
+            assert live.state.hero_frame() == .Some(expected)
+            assert scene.rect_of(node.child("mist")) == .Some(panel)
+            let sharp = scene.rect_of(node.child("right").child("picture").child("art-$id"))
+            if is_home { assert sharp.is_none() && live.state.hero_kind() == .Home }
+            else {
+                let .Some(art) = sharp else { fail NotFound {} }
+                assert art.w == details.to_f32() && art.h == panel.h && art.x + art.w == panel.x + panel.w
+                assert (live.state.hero_kind() == .Feather) == (art.w < panel.w)
+            }
         }
         navigate(mut live, .Fullscreen, .Some(3), false, 2)
         assert live.state.hero_frame() == .Some((width.to_u32(), height.to_u32()))
@@ -136,4 +142,79 @@ test "a rest waits for quiet, then takes only pictures that are not on screen" {
     assert oldest_cover(art, art.turn) == .Some(2)
     let _ = art.last_used.remove(2)
     assert oldest_cover(art, art.turn).is_none()
+}
+
+test "pr35: smooth alpha on sharp Details preserves colour, source alpha, mist and fullscreen" {
+    let pic = playcaddy.renderer.Picture { w: 100, h: 4, rgba: Vec.filled<u8>(1600, 200) }
+    let split = playcaddy.renderer.prepare_hero(pic.clone(), 100, .Feather, false)
+    let plain = playcaddy.renderer.prepare_hero(pic.clone(), 100, .Details, false)
+    assert split.mist.rgba == plain.mist.rgba && split.mist.rgba[0] >= 110 && split.mist.rgba[3] == 255
+    for y in 0..4u64 {
+        let at = y * 400
+        assert split.picture.rgba[at] == 200 && split.picture.rgba[at + 3] == 0
+        assert split.picture.rgba[at + 23] < 20 && split.picture.rgba[at + 63] == 100
+        assert split.picture.rgba[at + 123] == 200 && split.picture.rgba[at + 399] == 200
+    }
+    assert plain.picture.rgba == pic.rgba
+    let home = playcaddy.renderer.prepare_hero(pic.clone(), 100, .Home, false)
+    assert home.picture.rgba.is_empty() && home.mist.rgba.len() == 96 * 54 * 4
+    assert playcaddy.renderer.prepare_hero(pic.clone(), 100, .Fullscreen, false).picture.rgba == pic.rgba
+    assert playcaddy.renderer.prepare_hero(pic.clone(), 100, .Feather, true).picture.rgba == pic.rgba
+}
+
+@tag("gui_native")
+test "pr35: Home asks for the poster beside real backdrop, shows logo and progress only where they fit" {
+    let live = hub_fixture()?
+    let hero = playcaddy.renderer.hub_id("page-0/middle/body/hero")
+    let home = live.state.chrome.hub.home.clone()
+    home.recent[0].game.hltb_main_s = .Some(3600)
+    home.awards.insert(1, (4, 12))
+    live.state.chrome.hub.home = move home
+    live.state.game_backdrops.insert(1, "wide.jpg")
+    live.state.art = playcaddy.renderer.SceneArt { logo_game: 1, logo: ui.ImageId { raw: 1 } }
+    let wants: Vec<ArtWant> = []
+    hub_art(live, mut wants)
+    let jobs: Vec<ArtJob> = []
+    assert request_hero(mut live, 1, "1.png", wants, { move job =>
+        jobs.push(move job)
+        true
+    })
+    assert jobs[0] is .Hero { path: "wide.jpg", kind: .Home, soft: false, .. }
+    let tall = playcaddy.renderer.art_key(.Tall, 1)
+    assert wants.any({ w => w.key == tall && w.path == "1.png" })
+    live.state.cover_textures.insert(tall, ui.ImageId { raw: 2 })
+    for width in [1600.0f32, 860.0] {
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width, height: 900.0 })
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, width, 900.0)
+        settle_scene(live, mut scene)
+        let .Some(art) = scene.rect_of(hero.child("stand").child("poster").child("cover").child("art")) else { fail NotFound {} }
+        let copy = hero.child("copy")
+        let .Some(logo) = scene.rect_of(copy.child("title").child("logo-1")) else { fail NotFound {} }
+        assert art.h > art.w && art.x + art.w < logo.x && scene.rect_of(copy.child("act").child("time").child("played")).is_some()
+        let facts = hero.child("known").child("panel").child("facts")
+        assert scene.rect_of(facts.child("awards")).is_some() == (width > 900.0)
+        assert scene.rect_of(facts.child("length")).is_some() == (width > 900.0)
+        let _ = live.state.game_backdrops.remove(1)
+    }
+}
+
+@tag("gui_native")
+test "pr35: panel space, small hero, high contrast and reduced motion" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .View(.Details), 1)
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: 1280.0, height: 900.0 })
+    dispatch_click(mut live, .Filters, 2)
+    let page = shell_id().child("cinema").child("page")
+    let hero = page.child("hero")
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 1280.0, 900.0)
+    live.state.art = playcaddy.renderer.SceneArt { hero_game: 3, mist: ui.ImageId { raw: 1 } }
+    live.state.set_theme(playcaddy.theme_engine.builtin_theme(.Desktop)?, playcaddy.theme_engine.TokenSet.new(),
+        playcaddy.theme_engine.DisplayConstraints { high_contrast: true, reduced_motion: true })
+    settle_scene(live, mut scene)
+    let .Some(box) = scene.rect_of(hero) else { fail NotFound {} }
+    assert box.x + box.w == 1280.0 - playcaddy.renderer.FILTERS && box.w < 720.0
+    assert live.state.hero_frame() == .Some((box.w.to_u32(), box.h.to_u32()))
+    assert scene.rect_of(hero.child("corner")).is_none() && scene.rect_of(hero.child("mist")).is_none()
+    live.state.sync_preview(.Some(3), 100)
+    assert !live.state.microtrailer.wants_timer_wake()
 }

@@ -85,7 +85,47 @@ pub fn RendererState.texture_key(s: RendererState, id: i64) -> i64 { if s.shows_
 
 pub struct Picture { pub w: u32, pub h: u32, pub rgba: Vec<u8> }
 
+/// Treatment belongs in the cache key: different pages can request identical dimensions.
+@derive(Copy, Eq)
+pub enum HeroKind { Fullscreen, Home, Details, Feather }
+
+pub struct HeroPixels {
+    pub kind: HeroKind,
+    pub picture: Picture,
+    pub mist: Picture,
+    pub glare: [f32; 4],
+    pub night: f32,
+}
+
+/// Straight RGBA: multiply the existing alpha, preserving the colour of translucent pixels.
+priv fn feather_left_alpha(mut pic: Picture) {
+    let width = pic.w.to_u64()
+    let edge = (pic.w.to_f32() * 0.30).to_u64()
+    for x in 0..edge {
+        let t = x.to_f32() / edge.to_f32()
+        let alpha = t * t * (3.0 - 2.0 * t)
+        for y in 0..pic.h.to_u64() {
+            let at = (y * width + x) * 4 + 3
+            pic.rgba[at] = (pic.rgba[at].to_f32() * alpha).to_u8()
+        }
+    }
+}
+
+/// Art worker: take the light from the whole picture before changing any alpha.
+pub fn prepare_hero(move picture: Picture, screen_w: u32, kind: HeroKind, soft: bool) -> HeroPixels {
+    let full = kind == .Fullscreen
+    if full && only_a_trace(picture, screen_w) { picture = calm_art(picture) }
+    let mist = mist_of(picture, screen_w, if kind is .Details | .Feather { 0.56 } else { MIST_LIGHT })
+    let glare = if full { glare_of(mist) } else { [0.0f32, 0.0, 0.0, 0.0] }
+    let night = if full { trace_night(picture, screen_w) } else { 0.95f32 }
+    if kind == .Feather && !soft && !picture.rgba.is_empty() { feather_left_alpha(mut picture) }
+    // Home uses only the light. Don't send or upload a second, invisible backdrop.
+    if kind == .Home { picture = Picture { w: 0, h: 0, rgba: [] } }
+    HeroPixels { kind, picture, mist, glare, night }
+}
+
 pub struct SceneArt {
+    pub kind: HeroKind = .Details,
     // Actual uploaded RGBA, not the requested frame (soft and small art differ).
     pub hero_bytes: u64 = 0,
     pub past_bytes: u64 = 0,
@@ -129,7 +169,11 @@ pub fn SceneArt.logo_for(a: SceneArt, id: i64) -> Option<(ui.ImageId, ui.Size)> 
 }
 
 /// Replaces the texture in place; an empty picture records that this game has none.
-pub fn SceneArt.show_hero(mut a: SceneArt, id: i64, frame: (u32, u32), picture: Picture, mut sh: ui.Window, fade: bool = true) needs { ui.WindowHost } {
+pub fn SceneArt.show_hero(mut a: SceneArt, id: i64, frame: (u32, u32), pixels: HeroPixels, mut sh: ui.Window, fade: bool = true) needs { ui.WindowHost } {
+    let picture = pixels.picture
+    let mist = pixels.mist
+    let crossfade = fade && a.kind == .Fullscreen && pixels.kind == .Fullscreen
+    a.kind = pixels.kind
     let changed = a.hero_game != id
     a.hero_game = id
     a.frame_w = frame.0
@@ -137,12 +181,11 @@ pub fn SceneArt.show_hero(mut a: SceneArt, id: i64, frame: (u32, u32), picture: 
     a.drop_past(mut sh)
     a.past = a.hero
     a.past_bytes = a.hero_bytes
-    if !fade { a.drop_past(mut sh) }
+    if !crossfade { a.drop_past(mut sh) }
     sh.release_image(a.mist)
     a.mist = ui.ImageId.none()
-    let mist = mist_of(picture, frame.0)
-    a.glare = glare_of(mist)
-    a.night = trace_night(picture, frame.0)
+    a.glare = pixels.glare
+    a.night = pixels.night
     if !mist.rgba.is_empty() { a.mist = sh.upload_image(mist.rgba, mist.w.to_u64(), mist.h.to_u64()) }
     a.mist_bytes = if a.mist.is_none() { 0 } else { mist.rgba.len() }
     a.hero = if picture.rgba.is_empty() { ui.ImageId.none() } else { sh.upload_image(picture.rgba, picture.w.to_u64(), picture.h.to_u64()) }
@@ -173,6 +216,13 @@ pub fn SceneArt.release(mut a: SceneArt, mut sh: ui.Window) needs { ui.WindowHos
     sh.release_image(a.hero)
     sh.release_image(a.logo)
     a = SceneArt {}
+}
+
+pub fn RendererState.hero_kind(s: RendererState) -> HeroKind {
+    if s.editor.current().meta.mode == .Fullscreen { return .Fullscreen }
+    if s.chrome.page == .Hub { return .Home }
+    let total = cinema_width(s, s.last_viewport.width)
+    if hero_art_width(total, hero_height(s.last_viewport)) < total { .Feather } else { .Details }
 }
 
 /// Pixels the current screen wants for its hero, or none when it shows no sharp art.
