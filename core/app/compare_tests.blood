@@ -1,0 +1,121 @@
+namespace playcaddy.app
+
+priv fn compare_fixture(mut app: AppRuntime, mut runner: PluginRunner, source: str, role: str) -> CompareAnswer
+    needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys, PluginWeb } fails { NotFound } {
+    let worker = CompareWorker.new()
+    worker.pending = .Some(CompareRequest { token: 42, game_id: 7, source: source.clone(), role: role.clone() })
+    for _ in 0..24 {
+        let answer = worker.tick(mut app, mut runner)
+        assert !app.read_only
+        if move answer is .Some(done) { return done }
+    }
+    fail NotFound {}
+}
+
+@tag("db_native")
+test "compare: real parent conversation captures proposals but never imports, writes KV or changes the game" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = refresh_profile()?
+        let before = game_text(app, 7)?
+        let proposal = r#"{"game_id":7,"metadata":{"description":"Un mundo abierto","genres":["RPG","Action"],"features":["Online"],"critic_score":92,"developers":["Moon"],"release_date":"2020-03-03"},"idempotency_key":"sample"}"#
+        let script = Mutex.new(Script { says: [READY, call("games.propose", proposal), bring("cover", "sample"),
+            call("kv.set", r#"{"key":"next_request","value":{"at":33},"idempotency_key":"turn"}"#),
+            call("games.propose", proposal.replace(":7,", ":8,")), WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let web = Mutex.new(WebScript { replies: [] })
+        defer { let _ = Mutex.into_inner(move web) }
+        let runner = PluginRunner.new()
+        provide { Scripted(script), Served(web) } {
+            let answer = compare_fixture(mut app, mut runner, "steam-metadata", "")?
+            assert answer.status == .Found && answer.fields.get("description")? == "Un mundo abierto"
+            assert answer.fields.get("genres")? == "RPG · Action" && answer.fields.get("critic_score")? == "92"
+            assert answer.fields.get("developers")? == "Moon" && answer.fields.get("features")? == "Online"
+            assert answer.fields.get("release_date")? == "2020-03-03"
+            assert script.with({ s => s.open.is_empty() && s.told[1].contains("metadata.resolve") && s.told[5].contains("error") })
+            assert web.with({ w => w.asked.is_empty() }) && runner.take_change().is_none()
+            assert game_text(app, 7)? == before
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_plugin_kv(mut db, "steam-metadata", "next_request")?.is_none()
+        }
+    }
+}
+
+@tag("db_native")
+test "compare: media.search selects only the highest safe candidate, no write, no keyless or disabled calls" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = refresh_profile()?
+        let path = "/plugins/steam-metadata/plugin.toml"
+        let manifest = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, manifest.replace("events = []", "events = [\"media.search_requested.cover\"]"))?
+        let row = art_row("17").replace("cdn.example", "one.example").replace("\n", "")
+        let best = row.replace("17", "18").replace("s.png", "better.png").replace(":21", ":99")
+        let page = art_reply([row, best, best.replace("18", "19").replace("one.example", "outside.example")])
+        let script = Mutex.new(Script { says: [READY, bring("cover", "apply"), "{\"jsonrpc\":\"2.0\",\"id\":\"work-0\",\"result\":$page}\n"] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let web = Mutex.new(WebScript { replies: [.Answer { status: 200, headers: [], body: picker_icon()? }] })
+        defer { let _ = Mutex.into_inner(move web) }
+        let runner = PluginRunner.new()
+        let before = game_text(app, 7)?
+        provide { Scripted(script), Served(web) } {
+            assert compare_fixture(mut app, mut runner, "gog-metadata", "")?.status == .Disabled
+            assert compare_fixture(mut app, mut runner, "igdb-metadata", "cover")?.status == .Key
+            let result = compare_fixture(mut app, mut runner, "steam-metadata", "cover")?
+            assert result.status == .Found && result.caption == "600×900 · PNG"
+            assert runner.preview is .Some(p) && p.token == 42 && !p.bytes.is_empty()
+            assert web.with({ w => w.sent.clone() }) == ["https://one.example/better.png"]
+            assert script.with({ s => s.started == 1 && s.told[1].contains("media.search") && s.open.is_empty() })
+            script.with { s => s.says = [READY, "{\"jsonrpc\":\"2.0\",\"id\":\"work-0\",\"result\":{\"ok\":true,\"candidates\":[]}}\n"] }
+            assert compare_fixture(mut app, mut runner, "steam-metadata", "cover")?.status == .Missing
+            assert game_text(app, 7)? == before && runner.take_change().is_none()
+        }
+    }
+}
+
+@tag("db_native")
+test "compare: promoting one source persists only compatible priority chains, not locks or selections" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = refresh_profile()?
+        let prefs = default_refresh_prefs()
+        apply_preset_text_keep_art(mut prefs)
+        let before = prefs.clone()
+        promote_source(mut prefs, ["cover", "icon"], "steam-metadata")
+        assert prefs.fields[0].sources[0] == "steam-metadata" && prefs.fields[0].sources[1] == "steamgriddb"
+        assert prefs.fields[1..] == before.fields[1..] && prefs.locked_fields == before.locked_fields && !prefs.fields[0].enabled
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        save_refresh_prefs(mut db, prefs)?
+        assert load_refresh_prefs(mut db) == prefs
+    }
+}
+
+// Both ends of the real protocol, including the shipped Lua kit and Steam
+// manifest. Only the server and the process pipes are stand-ins.
+@tag("db_native")
+test "compare: Steam returns an unchanged description and unmeasured artwork through the real Lua host" {
+    let (toml, source) = provide { std.sys.SystemFs } {
+        (std.sys.Fs.read_text("plugins/steam-metadata/plugin.toml")?, std.sys.Fs.read_text("plugins/steam-metadata/src/main.lua")?)
+    }
+    let manifest = playcaddy.plugins.parse_manifest(toml)?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = refresh_profile()?
+        std.sys.write_text("/plugins/steam-metadata/plugin.toml", toml)?
+        fixture_sql(app, "INSERT INTO game_sources VALUES(7,'steam-library','123','playnite')")?
+        fixture_sql(app, "UPDATE games SET description='Same text' WHERE id=7")?
+        let before = game_text(app, 7)?
+        let child = Mutex.new(KitChild { source })
+        defer { let _ = Mutex.into_inner(move child) }
+        let body = r#"{"123":{"success":true,"data":{"steam_appid":123,"about_the_game":"Same text","developers":["Nova Ltd"],"genres":[{"description":"Puzzle"}]}}}"#
+        let web = Mutex.new(WebScript { replies: [page(200, [], body), page(200, [], body), .Answer { status: 200, headers: [], body: picker_icon()? }] })
+        defer { let _ = Mutex.into_inner(move web) }
+        let runner = PluginRunner.new()
+        provide { KitChildren(child, manifest), Served(web) } {
+            let answer = compare_fixture(mut app, mut runner, "steam-metadata", "")?
+            assert answer.fields.get("description")? == "Same text" && answer.fields.get("genres")? == "Puzzle"
+            assert answer.fields.get("developers")? == "Nova Ltd" && web.with({ w => w.asked.len() }) == 1
+            assert compare_fixture(mut app, mut runner, "steam-metadata", "cover")?.status == .Found
+            assert web.with({ w => w.asked.len() == 3 && w.asked[2].ends_with("library_600x900_2x.jpg") })
+            assert game_text(app, 7)? == before && runner.take_change().is_none()
+        }
+    }
+}

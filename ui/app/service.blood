@@ -352,6 +352,7 @@ priv const PLUGIN_TURN: u64 = 2_000_000
 
 priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, art_work: std.sync.Channel<ArtJob>, discord_slot: Shared<Mutex<playcaddy.app.DiscordSlot>>, clients: std.sys.EnvMap)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.DiscordIpc, playcaddy.app.StorePlaces } {
+    let compare = playcaddy.app.CompareWorker.new()
     let scanner = playcaddy.app.ScannerService.new()
     let runner = playcaddy.app.PluginRunner.new()
     let updater = new_updater(playcaddy.app.LinkHost.own_exe())
@@ -369,10 +370,21 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
         std.sys.Stdio.eprintln("PlayCaddy links: $e")
     } }
     loop {
-        app.run_plugins(mut runner) catch { e => {
-            service_error(app, "run_plugins", e)
-            let _ = updates.send(.Problem(e))
-        } }
+        // A preview starts only with no regular child in flight. Yield to
+        // the normal queue between providers; keep pumping the profile while
+        // the child is working, including during network waits.
+        if !compare.running() {
+            app.run_plugins(mut runner) catch { e => {
+                service_error(app, "run_plugins", e)
+                let _ = updates.send(.Problem(e))
+            } }
+        }
+        if move compare.tick(mut app, mut runner) is .Some(answer) {
+            if runner.preview is .Some(preview) && preview.token == answer.request.token {
+                compare_dimensions(mut answer, preview.bytes)
+            }
+            let _ = updates.send(.Drawer(.Compared(move answer)))
+        }
         let now = std.sys.Clock.now()
         if move std.mem.take(mut runner.backup_reply) is .Some(reply) { let _ = updates.send(.Drawer(.Backup(move reply))) }
         if move std.mem.take(mut runner.storage_reply) is .Some(reply) { let _ = updates.send(.Drawer(.Storage(move reply))) }
@@ -407,7 +419,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
             } }
             next_poll = std.sys.Clock.now() + 100_000_000
         } else {
-            match move work.recv_timeout(if runner.busy() || scanner.busy() { std.num.min(next_poll - now, PLUGIN_TURN) } else { next_poll - now }) {
+            match move work.recv_timeout(if compare.busy() || runner.busy() || scanner.busy() { std.num.min(next_poll - now, PLUGIN_TURN) } else { next_poll - now }) {
                 .Err(.Closed) | .Ok(.Finish) => break,
                 .Err(.Timeout) if !runner.busy() => continue,
                 .Err(.Timeout) => (),
@@ -426,6 +438,10 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                     else if runner.storage.is_some() { let _ = updates.send(.Drawer(.Storage(.Err(.Busy)))) }
                     else if (try playcaddy.app.StorageRequest.sample(cmd)) is .Ok(request) { runner.storage = .Some(move request) }
                     else { let _ = updates.send(.Drawer(.Storage(.Err(.Database)))) }
+                },
+                .Ok(.Drawer(.Compare(request))) => {
+                    compare.cancel()
+                    compare.pending = move request
                 },
                 .Ok(.Picker(command)) => runner.picker_command(mut app, command),
                 .Ok(.Look(wanted)) => runner.look(wanted, std.sys.Clock.now()),
@@ -514,6 +530,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
         }
     }
     cancel_update(mut updater)
+    compare.cancel()
     app.stop_plugins(mut runner)
     playcaddy.app.enqueue_discord_clear(discord_slot, app.root)
 }

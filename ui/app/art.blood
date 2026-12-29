@@ -251,7 +251,7 @@ priv fn art_budget(state: playcaddy.renderer.RendererState) -> u64 {
     let limit = if state.editor.current().meta.mode == .Fullscreen { ART_BYTES / 2 } else { ART_BYTES }
     // Include pending uploads and handles being retired. This reservation
     // comes out of the existing budget; it never increases that budget.
-    if state.chrome.drawer.picker.generation != 0 || !state.chrome.drawer.picker_images.is_empty() { limit - PICKER_BYTES } else { limit }
+    if state.chrome.drawer.compare.open || state.chrome.drawer.picker.generation != 0 || !state.chrome.drawer.picker_images.is_empty() { limit - PICKER_BYTES } else { limit }
 }
 
 priv fn texture_bytes(key: i64) -> u64 {
@@ -583,7 +583,7 @@ priv const PICKER_LIMIT: u64 = playcaddy.renderer.PICKER_LIMIT
 
 priv fn decode_picker(preview: playcaddy.app.PickerPreview, path: str) -> playcaddy.renderer.Picture
     needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
-    let (w, h) = playcaddy.renderer.picker_size(preview.role)
+    let (w, h) = if preview.token >> 32 == 0 { compare_size(preview.role) } else { playcaddy.renderer.picker_size(preview.role) }
     let src = if !path.is_empty() { art_source(path, w, h)? } else {
         let caps = image.Caps { max_pixels: 3840 * 2160 }
         if image.probe(preview.bytes, caps).is_none() { return playcaddy.renderer.Picture { w, h, rgba: [] } }
@@ -617,6 +617,7 @@ priv fn retire_picker(mut d: playcaddy.renderer.DrawerView, wanted: Vec<u64>, re
 }
 
 priv fn follow_picker(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.RendererMsg>, mut sh: ui.Window, jobs: std.sync.Channel<ArtJob>) needs { ui.WindowHost } {
+    if live.state.chrome.drawer.compare.open { return follow_compare(mut live, mut sh) }
     let key = live.state.chrome.drawer.picker.key
     if key == 0 && live.state.chrome.drawer.picker_images.is_empty() { return }
     if key != 0 {
@@ -654,6 +655,15 @@ priv fn follow_picker(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Ren
 }
 
 priv fn receive_picker(mut live: Live, token: u64, picture: playcaddy.renderer.Picture, mut sh: ui.Window) needs { ui.WindowHost } {
+    if token >> 32 == 0 {
+        if !live.drawer.compare.decoding.remove(token) { return }
+        live.drawer.compare.pixels.insert(token, picture.clone())
+        if picture.rgba.is_empty() {
+            compare_show(mut live)
+            live.state.frame.mark_dirty()
+        }
+        return
+    }
     if live.drawer.picker.pending != .Some(token) { return }
     live.drawer.picker.pending = .None
     let p = live.state.chrome.drawer.picker
@@ -665,4 +675,50 @@ priv fn receive_picker(mut live: Live, token: u64, picture: playcaddy.renderer.P
     if image.is_none() { let _ = live.state.chrome.drawer.picker.failed.insert(token) }
     else { live.state.chrome.drawer.picker_images.insert(token, image) }
     live.state.frame.mark_dirty()
+}
+
+priv fn compare_size(role: str) -> (u32, u32) {
+    match role { "cover" => (78, 104), "icon" => (96, 96), _ => (160, 90) }
+}
+
+// Keep only the current sample resident on the GPU. Small decoded CPU
+// thumbnails survive Back, tab changes and a graphics-device reset.
+priv fn follow_compare(mut live: Live, mut sh: ui.Window) needs { ui.WindowHost } {
+    let wanted = live.drawer.compare.wanted
+    if wanted.len() == live.state.chrome.drawer.picker_images.len() && wanted.all({ token => live.state.chrome.drawer.picker_images.contains(token) }) { return }
+    retire_picker(mut live.state.chrome.drawer, wanted) { image => sh.release_image(image) }
+    upload_compare(mut live) { pic => sh.upload_image(pic.rgba, pic.w.to_u64(), pic.h.to_u64()) }
+}
+
+priv fn upload_compare(mut live: Live, upload: (playcaddy.renderer.Picture) -> ui.ImageId) {
+    if art_bytes(live.state) > art_budget(live.state) {
+        live.art.over_budget = true
+        return
+    }
+    for token in live.drawer.compare.wanted {
+        if live.state.chrome.drawer.picker_images.contains(token) { continue }
+        let .Some(pic) = live.drawer.compare.pixels.get_view(token) else { continue }
+        if pic.rgba.is_empty() { continue }
+        // Rapid navigation can leave some of the last sample's handles
+        // awaiting retirement. Charge them against the same reservation.
+        if live.state.chrome.drawer.picker_images.len() >= PICKER_BYTES / (160 * 90 * 4) { break }
+        let image = upload(pic)
+        if !image.is_none() {
+            live.state.chrome.drawer.picker_images.insert(token, image)
+            live.state.frame.mark_dirty()
+        }
+    }
+}
+
+// Steam and other sources often give only an original CDN path. Inspect the
+// bounded reply on the service thread, never replacing declared original sizes
+// with a smaller thumbnail's dimensions.
+priv fn compare_dimensions(mut answer: playcaddy.app.CompareAnswer, bytes: [u8]) {
+    let .Some(header) = image.probe(bytes, image.Caps { max_pixels: 3840 * 2160 }) else { return }
+    let format = match header.format { .Png => "PNG", .Jpeg => "JPG", .Webp => "WebP", _ => "" }
+    if !answer.caption.contains("×") {
+        let mime = if answer.caption.is_empty() { format.clone() } else { answer.caption.clone() }
+        answer.caption = "${header.w}×${header.h}"
+        if !mime.is_empty() { answer.caption.push(" · $mime") }
+    } else if !answer.caption.contains(" · ") && !format.is_empty() { answer.caption.push(" · $format") }
 }

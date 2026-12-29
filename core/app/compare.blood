@@ -1,0 +1,256 @@
+namespace playcaddy.app
+
+// A comparison is not a job. One request per provider (and, for media.search,
+// role); no claim, writer, import, queue or picker command crosses this boundary.
+pub const COMPARE_ART: [str; 6] = ["steamgriddb", "steam-metadata", "launchbox-metadata", "gog-metadata", "igdb-metadata", "rawg-metadata"]
+pub const COMPARE_DATA: [str; 7] = ["steam-metadata", "igdb-metadata", "rawg-metadata", "pcgamingwiki-metadata", "gog-metadata", "launchbox-metadata", "mobygames-metadata"]
+
+pub struct CompareRequest {
+    pub token: u64, pub game_id: i64, pub source: str, pub role: str = "", pub header: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum CompareStatus { Missing, Disabled, Key, Found }
+
+pub struct CompareAnswer {
+    pub request: CompareRequest,
+    pub status: CompareStatus = .Missing,
+    pub fields: Map<str, str> = [],
+    pub caption: str = "", pub year: str = "",
+}
+
+pub fn promote_source(mut prefs: RefreshDefaults, keys: [str], source: str) {
+    for field in mut prefs.fields {
+        if !keys.any({ key => key == field.field_key }) || !field.sources.contains(source) || field.sources[0] == source { continue }
+        let rest = std.mem.take(mut field.sources)
+        rest.retain { id => id != source }
+        field.sources = [source.clone()]
+        field.sources.append_move(move rest)
+        prefs.preset = .Custom
+    }
+}
+
+// Keep identifiers, links, platforms and the matching year. The kit proposes
+// differences only; handing it the existing description, scores or lists would
+// hide a provider that agrees with what's already in the library.
+priv fn compare_subject(raw: str) -> str {
+    let game = std.json.Cursor.new(raw)
+    let parts: Vec<str> = []
+    for key in ["id", "name", "sorting_name", "sources", "platforms", "links", "plugin_id", "store_game_id"] {
+        let value = json_field(game, key)
+        if value != "null" { parts.push("\"$key\":$value") }
+    }
+    let date = game.str_or("release_date", "") ?? ""
+    if date.len() >= 4 && date.is_char_boundary(4) { parts.push("\"release_date\":${std.json.encode(date[..4].clone())}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn capture_facts(mut answer: CompareAnswer, call: std.json.Cursor) {
+    let .Some(fields) = field_of(call, "metadata") else { return }
+    for key in ["description", "genres", "critic_score", "community_score", "developers", "publishers", "release_date", "features"] {
+        if !refresh_supplies(answer.request.source, key) { continue }
+        let .Some(value) = field_of(fields, key) else { continue }
+        let text = match key {
+            "description" | "release_date" => value.as_str() ?? "",
+            "critic_score" | "community_score" => {
+                let .Ok(score) = (try value.as_f64()) else { continue }
+                if score < 0.0 || score > 100.0 { continue }
+                json_field(fields, key)
+            },
+            _ => std.text.join(value.decode<Vec<str>>() ?? [], " · "),
+        }
+        let end = text.floor_char_boundary(std.num.min(text.len(), 240))
+        let line = std.text.join(std.text.split_whitespace(text[..end]), " ")
+        if line.is_empty() { continue }
+        if end < text.len() { line.push("…") }
+        answer.fields.insert(key.clone(), move line)
+    }
+    if !answer.fields.is_empty() { answer.status = .Found }
+}
+
+pub struct CompareWorker {
+    pub pending: Option<CompareRequest> = .None,
+    priv child: Option<PluginRun> = .None,
+    priv art: Option<PickerWork> = .None,
+    priv answer: Option<CompareAnswer> = .None,
+    // The kit's next_request clock, shared by roles and samples, never persisted.
+    priv turns: Map<str, f64> = [],
+}
+
+pub fn CompareWorker.new() -> CompareWorker { CompareWorker {} }
+pub fn CompareWorker.running(c: CompareWorker) -> bool { c.child.is_some() }
+
+pub fn CompareWorker.busy(c: CompareWorker) -> bool { c.pending.is_some() || c.answer.is_some() }
+
+priv fn compare_year(app: AppRuntime, game: i64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(db) = (try app.database()) else { return "" }
+    defer playcaddy.db.Database.close(move db)
+    let .Ok(row) = (try playcaddy.db.get_game(mut db, game)) else { return "" }
+    let date = row.release_date
+    date[..date.floor_char_boundary(std.num.min(date.len(), 4))].clone()
+}
+
+pub fn CompareWorker.cancel(mut c: CompareWorker) needs { PluginChildren, PluginWeb } {
+    if c.child is .Some(run) { end_child(run) }
+    if c.art is .Some(p) && p.transfer is .Some(t) { PluginWeb.forget(t.ticket) }
+    c.child = .None
+    c.art = .None
+    c.pending = .None
+    c.answer = .None
+}
+
+priv fn compare_start(app: AppRuntime, req: CompareRequest, now: u64) -> Result<PluginRun, CompareStatus>
+    needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } {
+    let data = req.role.is_empty()
+    if data && !COMPARE_DATA.any({ id => id == req.source }) { return .Err(.Disabled) }
+    if !data && (!COMPARE_ART.any({ id => id == req.source }) || !picker_role(req.role)) { return .Err(.Disabled) }
+    let .Ready(m) = installed(app, req.source) else { return .Err(.Disabled) }
+    if m.runtime != .Lua || !m.capabilities.contains("games.read") { return .Err(.Disabled) }
+    if m.settings.any({ field => !field.provider.is_empty() }) {
+        let .Ok(db) = (try app.database()) else { return .Err(.Missing) }
+        defer playcaddy.db.Database.close(move db)
+        for field in m.settings {
+            if !field.provider.is_empty() && stored_field(mut db, m.id, field).is_none() { return .Err(.Key) }
+        }
+    }
+    let step = PickerStep { generation: 1, game_id: req.game_id, role: req.role.clone() }
+    let start = if data {
+        let .Ok(raw) = (try game_text(app, req.game_id)) else { return .Err(.Missing) }
+        let game = named_game(m, req.game_id, compare_subject(raw))
+        let wall = std.time.wall_ns() / 1_000_000_000
+        let params = "{\"job_id\":0,\"request_id\":\"compare-${req.token}\",\"kind\":\"metadata.resolve\",\"now_s\":$wall,\"refresh_eligible\":true$game}"
+        start_child(app, m, .Search(step), [playcaddy.plugins.PluginWork { method: "metadata.resolve", params }], now + 30 * SECOND)
+    } else { start_search(app, step, m.id, req.token, now) }
+    let .Started(run) = move start else { return .Err(.Missing) }
+    .Ok(move run)
+}
+
+// Only the existing passive, grant-checked read paths. In particular never
+// forward kv.set (even the picker's pacing exception) or a job's write calls.
+priv fn compare_call(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, mut answer: CompareAnswer, mut turns: Map<str, f64>,
+    id: jsonrpc.Id, method: str, raw: str) needs { std.sys.Fs, std.sys.Clock, PluginKeys, PluginWeb } fails { AppError } {
+    let call = std.json.Cursor.new(raw)
+    let pacing = (call.str_or("key", "") ?? "") == "next_request"
+    let sample = (call.i64_or("game_id", 0) ?? 0) == answer.request.game_id
+    match method {
+        "games.propose" if sample && answer.request.role.is_empty() => {
+            capture_facts(mut answer, call)
+            run.talk.reply(id, DONE)
+        },
+        "media.import" if sample => run.talk.reply(id, KEPT),
+        "kv.set" => {
+            if pacing && field_of(call, "value") is .Some(value) {
+                let now = (std.time.wall_ns() / 1_000_000_000).to_f64()
+                let at = value.opt_f64("at") ?? .None
+                if at is .Some(due) && due >= now && due <= now + 86400.0 { turns.insert(run.manifest.id.clone(), due) }
+            }
+            run.talk.reply(id, DONE)
+        },
+        "kv.get" if !pacing => run.talk.reply(id, "{\"value\":null}"),
+        "jobs.progress" => run.talk.reply(id, DONE),
+        "games.query" if !sample => run.talk.refuse(id, .PermissionDenied),
+        "games.query" | "kv.get" | "http.request" | "auth.request" => search_call(app, mut run, runner, id, method, raw)?,
+        _ => run.talk.refuse(id, .PermissionDenied),
+    }
+}
+
+priv fn compare_top(app: AppRuntime, mut answer: CompareAnswer, m: playcaddy.model.PluginManifest, result: str) -> Option<PickerWork>
+    needs { std.sys.Fs, std.sys.Clock, PluginWeb } {
+    let req = answer.request
+    let session = PickerSession.start(.Single { game_id: req.game_id, role: req.role.clone() }, 1)
+    let step = session.current()?
+    if !session.add_search_result(step, m.id, m.name, result, .Some(m.clone())) { return .None }
+    let item = session.page.get_view(0)?
+    let transfer = fetch_artwork(app, session, item.token, false)?
+    let format = match item.mime { "image/png" => "PNG", "image/jpeg" => "JPG", "image/webp" => "WebP", _ => "" }
+    let labels: Vec<str> = []
+    if item.width > 0 { labels.push("${item.width}×${item.height}") }
+    if !format.is_empty() { labels.push(format) }
+    answer.caption = std.text.join(labels, " · ")
+    .Some(PickerWork { session, transfer: .Some(transfer), prefs: RefreshDefaults { fields: [] }, providers: [] })
+}
+
+// Keep the conversation separate from PluginRunner.step: even an unsolicited
+// call from a provider can only reach compare_call, never take_call.
+priv fn compare_step(app: AppRuntime, mut runner: PluginRunner, mut run: PluginRun, mut answer: CompareAnswer, mut turns: Map<str, f64>, mut art: Option<PickerWork>, now: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys, PluginWeb } fails { AppError } {
+    if now >= run.deadline { return false }
+    if now >= run.next_check {
+        if !plugin_allowed_state(app, run.manifest)? { return false }
+        run.next_check = now + CHECK_EVERY
+    }
+    take_web(app, mut run, mut runner)?
+    read_errors(mut run)
+    send_ready(mut run)
+    let .Some(bytes) = PluginChildren.read(run.child, false) else { return false }
+    if bytes.is_empty() { return !PluginChildren.ended(run.child) }
+    for event in move run.talk.receive(bytes) {
+        match move event {
+            .Call { id, method, params } => compare_call(app, mut run, runner, mut answer, mut turns, id, method, params)?,
+            .Answer { result, .. } => {
+                if !answer.request.role.is_empty() { art = compare_top(app, mut answer, run.manifest, result) }
+                return false
+            },
+            .Refused { .. } => {},
+            _ => return false,
+        }
+    }
+    send_ready(mut run)
+    true
+}
+
+// Called only by the profile service. One non-blocking turn; restore the
+// normal profile mode before that service handles any unrelated command.
+pub fn CompareWorker.tick(mut c: CompareWorker, mut app: AppRuntime, mut runner: PluginRunner) -> Option<CompareAnswer>
+    needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys, PluginWeb } {
+    if !c.busy() { return .None }
+    if app.active.is_some() || app.read_only {
+        let answer = std.mem.take(mut c.answer)
+        if move std.mem.take(mut c.pending) is .Some(req) { answer = .Some(CompareAnswer { request: req }) }
+        c.cancel()
+        return answer
+    }
+    app.read_only = true
+    defer { app.read_only = false }
+    let now = std.sys.Clock.now()
+    if c.answer.is_none() {
+        if !runner.runs.is_empty() || picker_busy(runner) { return .None }
+        let .Some(req) = move std.mem.take(mut c.pending) else { return .None }
+        let due = c.turns.lookup(req.source) ?? 0.0
+        let wait = due - (std.time.wall_ns() / 1_000_000_000).to_f64()
+        if wait > 0.0 && wait <= 5.0 {
+            c.pending = .Some(move req)
+            return .None
+        }
+        let year = if req.header { compare_year(app, req.game_id) } else { "" }
+        if wait > 5.0 { return .Some(CompareAnswer { request: req, year }) }
+        match move compare_start(app, req, now) {
+            .Err(status) => return .Some(CompareAnswer { request: req, year, status }),
+            .Ok(run) => c.child = .Some(move run),
+        }
+        c.answer = .Some(CompareAnswer { request: req, year })
+    }
+    let answer = std.mem.take(mut c.answer)?
+    if move std.mem.take(mut c.child) is .Some(run) {
+        if compare_step(app, mut runner, mut run, mut answer, mut c.turns, mut c.art, now) ?? false {
+            c.child = .Some(move run)
+            c.answer = .Some(move answer)
+            return .None
+        }
+        end_child(run)
+    }
+    if move std.mem.take(mut c.art) is .Some(p) {
+        if runner.preview.is_none() { poll_artwork(mut app, mut runner, mut p) }
+        if p.transfer.is_some() {
+            c.art = .Some(move p)
+            c.answer = .Some(move answer)
+            return .None
+        }
+        if move std.mem.take(mut runner.preview) is .Some(preview) && !preview.bytes.is_empty() {
+            preview.token = answer.request.token
+            runner.preview = .Some(move preview)
+            answer.status = .Found
+        }
+    }
+    .Some(move answer)
+}
