@@ -216,16 +216,55 @@ test "a session belongs to his days, not to UTC's, and one that crosses midnight
     }
 }
 
-priv fn new_game(mut db: playcaddy.db.Database, name: str, hidden: bool) -> playcaddy.model.GameSummary needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError, playcaddy.theme_engine.ThemeError } {
+priv fn new_game(mut db: playcaddy.db.Database, name: str, hidden: bool, last: str = "") -> playcaddy.model.GameSummary needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError, playcaddy.theme_engine.ThemeError } {
     let id = playcaddy.db.insert_game(mut db, playcaddy.model.GameRecord { id: 0, legacy_guid: "", name: name.clone(), sorting_name: "", description: "", notes: "", install_directory: "",
-        is_installed: true, is_hidden: hidden, is_favorite: false, imported_playtime_s: 36000, imported_play_count: 1, native_playtime_s: 0, adjustment_playtime_s: 0, last_activity: "",
+        is_installed: true, is_hidden: hidden, is_favorite: false, imported_playtime_s: 36000, imported_play_count: 1, native_playtime_s: 0, adjustment_playtime_s: 0, last_activity: last.clone(),
         added: "", modified: "", release_date: "", user_score: .None, critic_score: .None, community_score: .None, install_size: .None, primary_source: "", cover_path: "",
         background_path: "", logo_path: "", microtrailer_path: "" })?
     playcaddy.model.GameSummary { id, name: name.clone(), is_hidden: hidden, is_installed: true, effective_playtime_s: 36000, hltb_main_s: .Some(72000), ..art_fixture()?.games[0].clone() }
 }
 
 @tag("gui_native")
-test "the year keeps hidden games and drops hidden programs, and the counts are the library's own" {
+test "hub: the service sends only the hero's latest live Markdown preview; the scene opens its journal" {
+    let live = hub_fixture()?
+    provide { std.sys.Clock.Test, std.sys.MemFs, Clock.Madrid } {
+        let db = playcaddy.db.Database.open_memory()?
+        defer playcaddy.db.Database.close(move db)
+        let hero = new_game(mut db, "Nova", false, "2026-12-27")?
+        let other = new_game(mut db, "Otro", false, "2026-12-26")?
+        let shelf = shelf_of([hero.clone(), other.clone()], "2026-12-27")
+        let _ = playcaddy.db.save_journal_entry(mut db, "other", .Some(other.id), "", "Otro juego", 0)?
+        let .Home(before) = load_home(mut db, shelf)? else { fail NotFound {} }
+        assert before.recent[0].game.id == hero.id && before.note.is_none()
+        let _ = playcaddy.db.save_journal_entry(mut db, "a", .Some(hero.id), "", "Antes", 0)?
+        let latest = playcaddy.db.save_journal_entry(mut db, "b", .Some(hero.id), "", "# El faro\n\n- Busca la **llave**\n- Luego vuelve", 0)?
+        let _ = playcaddy.db.save_journal_entry(mut db, "c", .Some(hero.id), "", "Borrada", 0)?
+        let _ = playcaddy.db.delete_journal_entry(mut db, "c", 1)?
+        hub_update(mut live, HubAnswer { ask: .Home, data: load_home(mut db, shelf)? })
+        let .Some(note) = live.state.chrome.hub.home.note else { fail NotFound {} }
+        assert note.title == "El faro" && note.line == "Busca la llave" && note.date == playcaddy.renderer.short_date(local_date(latest.updated_at))
+    }
+    // No open database or filesystem provider on the frame path.
+    live.state.chrome.tab = 3
+    for width in [860.0f32, 1440.0, 2560.0] {
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width, height: 900.0 })
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, width, 900.0)
+        let stops = playcaddy.renderer.hub_stops(live.state)
+        let note = if width < 900.0 { stops[3][0].node() } else { stops[2][1].node() }
+        sweep(mut live, mut scene, [stops[2][0].node(), note])?
+        if width > 900.0 {
+            let .Some(box) = scene.rect_of(note) else { fail NotFound {} }
+            let .Some(play) = scene.rect_of(stops[2][0].node()) else { fail NotFound {} }
+            let .Some(facts) = scene.rect_of(stops[1][0].node().child("known").child("panel")) else { fail NotFound {} }
+            assert play.x + play.w < box.x && box.x + box.w < facts.x
+        }
+        if width == 2560.0 { click_node(mut live, mut scene, note)? }
+    }
+    assert facts_shown(live) && live.state.nav.selected_id == .Some(1)
+}
+
+@tag("gui_native")
+test "hub: the year keeps hidden games and drops hidden programs, and the counts are the library's own" {
     provide { std.sys.Clock.Test, std.sys.MemFs, Clock.Madrid } {
         let db = playcaddy.db.Database.open_memory()?
         defer playcaddy.db.Database.close(move db)
@@ -254,7 +293,13 @@ test "the year keeps hidden games and drops hidden programs, and the counts are 
         }
         let .List(shown) = load_list(mut db, shelf)? else { fail NotFound {} }
         assert shown.entries.len() == 2 && shown.entries[0].played == "10 h" && shown.entries[0].left == "10 h" && shown.entries[1].played == "" && shown.entries[1].left == ""
-        assert shown.summary == "2 juegos, 10 h por delante"
+        assert shown.summary == "2 juegos, 10 h por delante + 1 sin dato"
+        rows[0].hltb_main_s = .None
+        let .List(unknown) = load_list(mut db, shelf_of(rows, shelf.today))? else { fail NotFound {} }
+        assert unknown.summary == "2 juegos, sin datos de duración"
+        rows[0].hltb_main_s = .Some(36000)
+        let .List(done) = load_list(mut db, shelf_of(rows, shelf.today))? else { fail NotFound {} }
+        assert done.entries[0].left == "0 h" && done.summary == "2 juegos, 0 h por delante + 1 sin dato"
     }
 }
 

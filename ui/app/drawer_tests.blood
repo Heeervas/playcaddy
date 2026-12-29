@@ -278,14 +278,112 @@ test "from the mouse no line of the menu is lit, and from the keyboard it opens 
     assert menu_top(live).cursor == 0 && (live.state.chrome.drawer.menu.x, live.state.chrome.drawer.menu.y) == playcaddy.renderer.menu_beside(live.state)
 }
 
-test "plugins wait in closed groups, and a search opens those that match" {
+test "drawer shoulders stay in their owner from Hub and wrap all six settings categories" {
+    let live = shell_fixture()?
+    go(mut live, .Hub)
+    key_press(mut live, .Char(','), ui.Mods { ctrl: true }, 1)
+    dispatch_click(mut live, .Drawer(.Query("Discord")), 2)
+    for i in 1..=6u64 {
+        assert drawer_pad(mut live, .ShoulderNext, 3)
+        assert live.state.chrome.page == .Hub && live.desktop.overlay == .Some(.Settings)
+        let page = live.state.chrome.drawer.settings
+        assert page.category == i % 6 && page.query.is_empty()
+    }
+    assert drawer_pad(mut live, .ShoulderPrev, 4) && live.state.chrome.drawer.settings.category == 5
+    dispatch_click(mut live, .Drawer(.Category(1)), 5)
+    dispatch_click(mut live, .Drawer(.Customize), 6)
+    assert live.state.chrome.drawer.from_settings && drawer_pad(mut live, .ShoulderNext, 7)
+    assert live.desktop.overlay == .Some(.ThemeEditor)
+    key_press(mut live, .Escape, ui.Mods {}, 8)
+    assert live.desktop.overlay == .Some(.Settings) && live.state.chrome.drawer.settings.category == 1
+    let editing = editor_fixture()?
+    dispatch_click(mut editing, .Drawer(.Text(.Name, "Borrador")), 9)
+    assert drawer_pad(mut editing, .ShoulderPrev, 10) && editing.state.chrome.drawer.draft.page == 6
+    assert drawer_pad(mut editing, .ShoulderNext, 11) && editing.state.chrome.drawer.draft.page == 0
+    assert editing.desktop.overlay == .Some(.GameEditor) && editing.state.chrome.drawer.draft.form.name == "Borrador"
+}
+
+test "drawer settings reset only matching values and expose locked results without enabling a service" {
+    let live = shell_fixture()?
+    settings_load(mut live, [])
+    dispatch_click(mut live, .Settings, 1)
+    dispatch_click(mut live, .Drawer(.Put("appearance.reduced_motion", 1.0)), 2)
+    dispatch_click(mut live, .Drawer(.Put("appearance.font_scale", 120.0)), 3)
+    dispatch_click(mut live, .Drawer(.Query("movimiento")), 4)
+    dispatch_click(mut live, .Drawer(.PutBackGroup("look")), 5)
+    assert !live.settings.saved().reduced_motion && live.settings.saved().font_scale == 1.2
+    for (query, key) in [("sync", "sync.folder_path"), ("discord", "discord.app_id")] {
+        dispatch_click(mut live, .Drawer(.Query(query.clone())), 6)
+        assert live.state.chrome.drawer.settings.groups.any({ g => g.lines.any({ l => l.key == key && l.control is .Requires(_) }) })
+    }
+    assert !live.settings.saved().sync.enabled && !live.settings.saved().discord.enabled
+}
+
+test "drawer settings reset only the visible fields of the selected view" {
+    let live = shell_fixture()?
+    settings_load(mut live, [])
+    dispatch_click(mut live, .Settings, 1)
+    for view in [0.0f32, 1.0, 2.0] {
+        dispatch_click(mut live, .Drawer(.Put("field.view", view)), 2)
+        dispatch_click(mut live, .Drawer(.Put("field.critic", if live.state.chrome.fields.critic { 0.0 } else { 1.0 })), 3)
+    }
+    let base = playcaddy.settings.VisibleFields {}
+    for view in [1.0f32, 2.0, 0.0] {
+        dispatch_click(mut live, .Drawer(.Put("field.view", view)), 4)
+        let before = live.settings.saved().visible_fields
+        dispatch_click(mut live, .Drawer(.PutBack("appearance.visible_fields")), 5)
+        let after = live.settings.saved().visible_fields
+        assert (after.grid != before.grid) == (view == 1.0)
+        assert (after.details != before.details) == (view == 0.0)
+        assert (after.list != before.list) == (view == 2.0)
+    }
+    assert live.settings.saved().visible_fields == base
+}
+
+@tag("gui_native")
+test "drawer settings show only the selected category and health filter, including consent and local accounts" {
+    let live = shell_fixture()?
+    live.drawer.manifests = [plugin_fixture("epic-library"), plugin_fixture("gog-library"), plugin_fixture("now-playing"),
+        playcaddy.model.PluginManifest { runtime: .TrustedWorker, ..plugin_fixture("sunshine") }]
+    settings_load(mut live, [("appearance.reduced_motion", "true"), ("plugins.enabled_plugins", r#"["epic-library","gog-library","now-playing"]"#)])
+    live.drawer.store_statuses.insert("gog", .Expired)
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 1600.0, 900.0)
+    dispatch_click(mut live, .Settings, 1)
+    let page = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)
+    let split = ui.key("live").child("root").child("drawer").child("slide").child("panel").child("body").child("column").child("settings")
+    let rail = split.child("rail")
+    click_node(mut live, mut scene, rail.child("category-2"))?
+    assert live.state.chrome.drawer.settings.category == 2
+    let health = page.child("group-plugins")
+    let filters = health.child("filter")
+    click_node(mut live, mut scene, filters.child("option-1"))?
+    let fake = ui.FakeShell {}
+    for i in 1..=3u64 {
+        if i > 1 { click_node(mut live, mut scene, filters.child("option-$i"))? }
+        scene.invalidate()
+        let _ = scene.step_with(live, mut fake, ui.OutlineText { advance: 8.5 }, draw_live)
+        assert scene.rect_of(page.child("group-start")).is_none()
+        for (id, kind) in [("gog-library", 1u64), ("sunshine", 1), ("now-playing", 2), ("epic-library", 3)] {
+            assert scene.rect_of(health.child("plugin-$id")).is_some() == (kind == i)
+        }
+        assert scene.rect_of(health.child("plugin-epic-library").child("actions").child("manual")).is_none()
+    }
+    click_node(mut live, mut scene, rail.child("category-0"))?
+    scene.invalidate()
+    let _ = scene.step_with(live, mut fake, ui.OutlineText { advance: 8.5 }, draw_live)
+    assert scene.rect_of(page.child("group-start")).is_some() && scene.rect_of(health).is_none()
+}
+
+test "drawer settings collapse optional plugins and search opens matching groups" {
     let live = shell_fixture()?
     live.drawer.manifests = [plugin_fixture("now-playing"), plugin_fixture("ludusavi"), plugin_fixture("epic-library"), plugin_fixture("steam-metadata")]
     live.settings = playcaddy.settings.SettingsState.new(live.settings.saved(), live.drawer.manifests, .None)
     dispatch_click(mut live, .Settings, 1)
-    assert live.state.chrome.drawer.settings.plugins.len() == 4 && live.state.chrome.drawer.settings.plugins.find_index({ g => g.open }).is_none()
-    dispatch_click(mut live, .Drawer(.PluginKind(2)), 2)
-    assert live.state.chrome.drawer.settings.plugins[2].open && live.state.chrome.drawer.settings.plugins[2].lines[0].id == "now-playing"
+    dispatch_click(mut live, .Drawer(.Category(2)), 1)
+    let optional = live.state.chrome.drawer.settings.plugins.find({ g => g.kind == 4 }) ?? fail NotFound {}
+    assert !optional.open && optional.lines.any({ l => l.id == "now-playing" })
+    dispatch_click(mut live, .Drawer(.PluginKind(4)), 2)
+    assert live.state.chrome.drawer.settings.plugins.any({ g => g.kind == 4 && g.open })
     dispatch_click(mut live, .Drawer(.Query("tienda epic")), 3)
     let found = live.state.chrome.drawer.settings.plugins
     assert found.len() == 1 && found[0].open && found[0].lines.len() == 1
@@ -451,22 +549,26 @@ test "opening the settings puts the cursor in the search, letters go there, and 
         live.drawer.manifests = [plugin_fixture("now-playing"), plugin_fixture("ludusavi"), plugin_fixture("lootlog"), plugin_fixture("steam-metadata")]
         live.settings = playcaddy.settings.SettingsState.new(live.settings.saved(), live.drawer.manifests, .None)
         project(mut live)
-        live.drawer.kinds = [0, 1, 2, 3, 4]
-        project(mut live)
+        dispatch_click(mut live, .Drawer(.Category(5)), 1)
         let page = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer)
-        let logs = page.child("page").child("group-diagnostics").child("logs")
-        let last = page.child("page").child("group-plugins").child("in-4").child("plugin-lootlog").child("main").child("switch")
-        // Account actions and style cards precede the settings. Walk to actual
-        // targets and let the drawer finish revealing offscreen controls.
-        let saw_logs = false
+        let logs = page.child("group-diagnostics").child("logs")
+        settle(mut live, mut scene, mut sh, 4)
+        for _ in 0..40 {
+            window_event(mut live, mut scene, mut sh, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)
+            settle(mut live, mut scene, mut sh, 4)
+            if scene.focused() == logs { break }
+        }
+        assert scene.focused() == logs
+        dispatch_click(mut live, .Drawer(.Category(2)), 1)
+        dispatch_click(mut live, .Drawer(.PluginKind(4)), 1)
+        want_focus(mut live, playcaddy.renderer.settings_search_id())
+        let last = page.child("group-plugins").child("plugin-lootlog").child("main").child("switch")
         settle(mut live, mut scene, mut sh, 4)
         for _ in 0..200 {
             window_event(mut live, mut scene, mut sh, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)
             settle(mut live, mut scene, mut sh, 4)
-            if scene.focused() == logs { saw_logs = true }
             if scene.focused() == last { break }
         }
-        assert saw_logs
         assert scene.focused() == last && scene.scroll_of(page) > 40.0
         live.state.chrome.drawer.settings.query = "texto"
         window_event(mut live, mut scene, mut sh, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE, 0)
