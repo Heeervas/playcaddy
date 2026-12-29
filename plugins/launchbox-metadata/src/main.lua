@@ -119,6 +119,30 @@ local function file_url(file)
     end
 end
 
+local REGION_TIERS = {
+    [''] = 3, world = 3, ['north america'] = 3, ['united states'] = 3, europe = 3,
+    ['united kingdom'] = 3, spain = 3, australia = 3, canada = 3,
+    russia = 1, japan = 1, korea = 1, ['south korea'] = 1, china = 1, taiwan = 1,
+    ['hong kong'] = 1, asia = 1, greece = 1, ukraine = 1, thailand = 1, israel = 1,
+    ['saudi arabia'] = 1, ['united arab emirates'] = 1,
+}
+
+local function region_tier(region, role)
+    local name = (region or ''):match('^%s*(.-)%s*$'):lower()
+    local world = name == '' or name == 'world'
+    -- For backgrounds, only use World to break an exact size tie.
+    if role == 'background' then return 0, world end
+    return REGION_TIERS[name] or 2, world
+end
+
+local function outranks(prev, rank, tier, area, world)
+    if not prev then return true end
+    if rank ~= prev.rank then return rank > prev.rank end
+    if tier ~= prev.tier then return tier > prev.tier end
+    if area ~= prev.area then return area > prev.area end
+    return world and not prev.world
+end
+
 local function consider(data, item, wanted, best, pictures, emit)
     local kind = scalar(data, item.imageTypeName, 'string')
     local role = ROLES[kind]
@@ -140,15 +164,12 @@ local function consider(data, item, wanted, best, pictures, emit)
     end
     -- Automatic refresh prefers any eligible official front over alternate ranks 1–3.
     if official then rank = rank + 3 end
-    local region = scalar(data, item.regionName, 'string')
-    local world = not region or region == '' or region == 'World'
-    local prev, area = best[role], w * h
-    if prev then
-        if rank < prev.rank or rank == prev.rank and area < prev.area then return end
-        if rank == prev.rank and area == prev.area and (prev.world or not world) then return end
+    local tier, world = region_tier(scalar(data, item.regionName, 'string'), role)
+    local area = w * h
+    if outranks(best[role], rank, tier, area, world) then
+        best[role] = { rank = rank, tier = tier, area = area, world = world }
+        pictures[role] = url
     end
-    best[role] = { rank = rank, area = area, world = world }
-    pictures[role] = url
 end
 
 local function pictures(page, wanted, emit)

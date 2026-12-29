@@ -114,7 +114,7 @@ priv fn check_wal_refresh(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock
     let script = Mutex.new(Script { says: [READY, WORKED] })
     defer { let _ = Mutex.into_inner(move script) }
     provide { Scripted(script), OpenProbe, NoPlaces, NoWeb } {
-        claim_job(mut app, mut runner, false, std.sys.Clock.now())?
+        turns(mut app, mut runner, 1)?
         assert runner.busy() && newest(app)?.0 == "Running" && app.waiting == 0
         turns(mut app, mut runner, 8)?
     }
@@ -210,6 +210,7 @@ test "refresh transaction checks same-provider fields, zero score, lists, links 
 test "refresh queues one background step, pauses, deduplicates and cancels without losing a saved game" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
         let app = refresh_profile()?
+        app.save_settings([("metadata.concurrency", "1")])?
         let runner = PluginRunner.new()
         let request = facts_request(.AllLibrary, .MissingOnly)
         let handle = app.enqueue_refresh_batch(request)?
@@ -397,6 +398,7 @@ test "refresh store scans share a claim with each other and never stack with dai
 test "refresh skips a later store when a manual sync overtakes the batch" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
         let app = refresh_profile()?
+        app.save_settings([("metadata.concurrency", "1")])?
         app.save_settings([("plugins.enabled_plugins", r#"["gog-library","steam-library"]"#)])?
         let batch = app.enqueue_refresh_batch(.LibrarySync)?
         assert app.refresh_batch_status(batch.batch_id)?.current_provider == "gog-library"
@@ -520,6 +522,7 @@ test "refresh continues after a failed provider, with the original field selecti
 test "refresh target pages survive a worker restart and keep only one live claim" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
         let app = refresh_profile()?
+        app.save_settings([("metadata.concurrency", "1")])?
         {
             let db = raw_connection(app.root)?
             defer bsqlite.Database.close(move db)
@@ -550,5 +553,167 @@ test "refresh target pages survive a worker restart and keep only one live claim
             reopened.cancel_refresh_batch(handle.batch_id)?
             assert reopened.waiting == 0
         }
+    }
+}
+
+@tag("db_native")
+test "pr39b runner fills three refresh slots immediately, reserves an action and cancels all lanes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = refresh_profile()?
+        assert app.refresh_concurrency() == 3
+        fixture_sql(app, "INSERT INTO games(id,name) VALUES(9,'Tres'),(10,'Cuatro')")?
+        let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+        let runner = PluginRunner.new()
+        let crowd = Mutex.new(Crowd {})
+        defer { let _ = Mutex.into_inner(move crowd) }
+        provide { Answering(crowd) } {
+            turns(mut app, mut runner, 1)?
+            assert runner.runs.len() == 3 && app.drawer.header().active == 3
+            let games: Vec<i64> = []
+            for run in runner.runs {
+                let .Some(step) = run.refresh else { fail NotFound {} }
+                games.push(step.game_id)
+            }
+            assert games == [7, 8, 9]
+            app.queue_work(playcaddy.jobs.Request { plugin_id: "steam-metadata", kind: "extra", priority: .Background })?
+            app.queue_work(playcaddy.jobs.Request { plugin_id: "igdb-metadata", kind: "click", priority: .Interactive })?
+            turns(mut app, mut runner, 1)?
+            assert runner.runs.len() == 4 && runner.runs[3].purpose is .Job(j) && j.priority == .Interactive
+            app.cancel_refresh_batch(batch.batch_id)?
+            turns(mut app, mut runner, 1)?
+            assert app.refresh_batch_status(batch.batch_id)?.cancelled
+            assert !runner.runs.any({ r => r.refresh.is_some() })
+            app.stop_plugins(mut runner)
+        }
+        assert crowd.with({ c => c.heard.is_empty() })
+    }
+}
+
+@tag("db_native")
+test "pr39b refresh follows provider order per game even with out of order finishes and an idle first slot" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = refresh_profile()?
+        fixture_sql(app, "INSERT INTO games(id,name) VALUES(9,'Tres'),(10,'Cuatro')")?
+        let _ = app.clear_finished_jobs()?
+        app.save_settings([("plugins.enabled_plugins", r#"["steam-metadata","gog-metadata"]"#)])?
+        let req = RefreshKind.Metadata { scope: .AllLibrary, mode: .RefreshEligible, fields: ["description"], providers: ["steam-metadata", "gog-metadata"] }
+        let batch = app.enqueue_refresh_batch(req)?
+        assert app.waiting == 3
+        {
+            let db = raw_connection(app.root)?
+            defer db.close()
+            let q = playcaddy.jobs.Queue.new(10, 10)?
+            let .Some(a) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+            let .Some(b) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+            let .Some(c) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+            assert a.plugin_id == "steam-metadata" && b.plugin_id == a.plugin_id && c.plugin_id == a.plugin_id
+            assert refresh_step(a.job) is .Some(step) && step.game_id == 7
+            end_job(mut db, a.plugin_id, a.job, true, .Success, 3)?
+            // Slot zero finishes two games while the other two still wait for Steam.
+            for (game, provider) in [(7i64, "gog-metadata"), (10, "steam-metadata"), (10, "gog-metadata")] {
+                let .Some(next) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+                assert next.plugin_id == provider && refresh_step(next.job) is .Some(step) && step.game_id == game
+                end_job(mut db, next.plugin_id, next.job, provider == "steam-metadata", .Success, 3)?
+            }
+            read_jobs(mut app, mut db)?
+            assert app.drawer.header().progress == .Some(0.5)
+            end_job(mut db, c.plugin_id, c.job, false, .Failure("offline"), 3)?
+            end_job(mut db, b.plugin_id, b.job, false, .Success, 3)?
+        }
+        assert app.enqueue_refresh_batch(req)?.duplicate
+        assert app.drawer.header().queued == 2 && app.drawer.header().failed == 1 && app.drawer.header().progress == .Some(0.5)
+        {
+            let db = raw_connection(app.root)?
+            defer db.close()
+            let q = playcaddy.jobs.Queue.new(10, 10)?
+            for id in [9i64, 8] {
+                let .Some(last) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+                assert last.plugin_id == "gog-metadata" && refresh_step(last.job) is .Some(s) && s.game_id == id
+                end_job(mut db, last.plugin_id, last.job, false, .Success, 3)?
+            }
+        }
+        let status = app.refresh_batch_status(batch.batch_id)?
+        assert status.completed == 4 && status.updated == 2 && status.failed == 1 && status.skipped == 1
+        assert status.errors[0].game_id == 9 && status.errors[0].game_name == "Tres"
+    }
+}
+
+@tag("db_native")
+test "pr39b refresh rejection fences queued and running siblings, skips later visits and leaves one error" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = refresh_profile()?
+        fixture_sql(app, "INSERT INTO games(id,name) VALUES(9,'Tres'),(10,'Cuatro')")?
+        let _ = app.clear_finished_jobs()?
+        app.save_settings([("plugins.enabled_plugins", r#"["steam-metadata","gog-metadata"]"#)])?
+        let req = RefreshKind.Metadata { scope: .AllLibrary, mode: .RefreshEligible, fields: ["description"], providers: ["steam-metadata", "gog-metadata"] }
+        let batch = app.enqueue_refresh_batch(req)?
+        {
+            let db = raw_connection(app.root)?
+            defer db.close()
+            let q = playcaddy.jobs.Queue.new(3, 3)?
+            let .Some(a) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+            let .Some(b) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+            end_job(mut db, a.plugin_id, a.job, false, .Failure("Steam no ha aceptado la clave"), 3)?
+            end_job(mut db, b.plugin_id, b.job, false, .Failure("HTTP 401 Unauthorized"), 3)?
+            read_jobs(mut app, mut db)?
+            assert app.drawer.header().failed == 1 && app.waiting == 3
+        }
+        let runner = PluginRunner.new()
+        let crowd = Mutex.new(Crowd { slow: false })
+        defer { let _ = Mutex.into_inner(move crowd) }
+        provide { Answering(crowd) } { turns(mut app, mut runner, 18)? }
+        let status = app.refresh_batch_status(batch.batch_id)?
+        assert status.completed == 4 && status.errors.len() == 1 && status.failed == 1
+        assert crowd.with({ c => c.names.clone() }) == ["gog-metadata", "gog-metadata", "gog-metadata", "gog-metadata"]
+        assert !app.enqueue_refresh_batch(req)?.duplicate && app.drawer.under_way("steam-metadata").is_some()
+    }
+}
+
+@tag("db_native")
+test "pr39b refresh reloads concurrency, launches distinct stores and cancels both from a row" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = refresh_profile()?
+        app.save_settings([("metadata.concurrency", "2"), ("plugins.enabled_plugins", r#"["steam-library","gog-library"]"#)])?
+        for bad in ["0", "9"] {
+            assert (try app.save_settings([("metadata.concurrency", bad.clone())])).err() == .Some(.InvalidAction)
+        }
+        assert app.refresh_concurrency() == 2
+        let reopened = AppRuntime.open("/profile", Startup {}, "locales")?
+        reopened.plugins_dir = "/plugins"
+        assert reopened.refresh_concurrency() == 2
+        let batch = reopened.enqueue_refresh_batch(.InstalledScan)?
+        let runner = PluginRunner.new()
+        let crowd = Mutex.new(Crowd {})
+        defer { let _ = Mutex.into_inner(move crowd) }
+        provide { Answering(crowd) } {
+            turns(mut reopened, mut runner, 1)?
+            assert crowd.with({ c => c.names.clone() }) == ["gog-library", "steam-library"]
+            let .Job(job) = runner.runs[1].purpose else { fail NotFound {} }
+            reopened.change_job(job.id, false)?
+            assert reopened.refresh_batch_status(batch.batch_id)?.cancelled && reopened.drawer.header().active == 0
+            turns(mut reopened, mut runner, 2)?
+            assert !runner.busy()
+        }
+    }
+}
+
+@tag("db_native")
+test "pr39b refresh resumes a legacy lane and skips the unassigned tail on invalid credentials" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = refresh_profile()?
+        app.save_settings([("metadata.concurrency", "1")])?
+        let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .MissingOnly))?
+        let db = raw_connection(app.root)?
+        defer db.close()
+        let q = playcaddy.jobs.Queue.new(2, 2)?
+        let .Some(a) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+        let status = cursor_for(mut db, batch.batch_id)?.status
+        let old = r#"{"status":STATUS,"providers":["steam-metadata"],"at":0,"job":ID,"changed":true,"trouble":false}"#
+        put_refresh(mut db, batch.batch_id, "cursor", old.replace("STATUS", std.json.encode(status)).replace("ID", std.json.encode(a.job.id)))?
+        end_job(mut db, a.plugin_id, a.job, false, .Failure("HTTP 403: Invalid API Key"), 3)?
+        let end = cursor_for(mut db, batch.batch_id)?
+        assert end.lanes.is_empty() && end.auth_failed == ["steam-metadata"] && end.status.completed == 2
+        assert end.status.updated == 1 && end.status.skipped == 1 && end.status.errors[0].game_id == 7
+        assert playcaddy.jobs.count_queued(mut db)? == 0
     }
 }

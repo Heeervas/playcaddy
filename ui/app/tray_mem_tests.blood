@@ -229,6 +229,72 @@ test "drawer diagnostics: coalesce refresh and never sample a stale answer or co
     assert live.pending.len() == 1 && live.pending[0] is .Drawer(.DiagnosticsProbe { last: .Some(.Connected), .. })
     drawer_update(mut live, .Diagnostics { generation: old, snapshot: playcaddy.model.DiagnosticsSnapshot {} })
     assert live.drawer.diagnostics_pending && !live.drawer.diagnostics_sample
-    drawer_update(mut live, .Diagnostics { generation: old + 1, snapshot: playcaddy.model.DiagnosticsSnapshot {} })
+    live.drawer.diagnostics.monitor_hz = 144
+    live.drawer.diagnostics.last_tray_ws_kb = 8192
+    drawer_update(mut live, .Diagnostics { generation: old + 1, snapshot: playcaddy.model.DiagnosticsSnapshot {
+        tools: [playcaddy.model.ToolHealthRow { tool: "discord", installed: .Yes }] } })
     assert !live.drawer.diagnostics_pending && live.drawer.diagnostics_sample
+    assert live.drawer.diagnostics.monitor_hz == 144 && live.drawer.diagnostics.last_tray_ws_kb == 8192 && live.drawer.diagnostics.tools.len() == 1
+}
+
+@tag("gui_native")
+test "tray inbox: same-mode handoff opens in place, then a targeted link navigates" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, ui.WindowHost, Feedback,
+        NoChildren, NoWeb, NoLinks, NoKeys, playcaddy.app.NoPrograms, playcaddy.app.NoDiscordIpc, playcaddy.app.NoPlaces } {
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        for (mode, wire) in [(playcaddy.model.ThemeMode.Desktop, "desktop"), (.Fullscreen, "fullscreen")] {
+            let live = shell_fixture()?
+            std.sys.Fs.make_dir_all("$wire/inbox")?
+            let app = playcaddy.app.AppRuntime.open(wire, playcaddy.app.Startup { mode }, "locales")?
+            app.games = live.state.games.clone()
+            std.sys.write_text("$wire/inbox/1.uri", wire)?
+            let work = std.sync.Channel.new<Work>(2)
+            let updates = std.sync.Channel.new<Update>(10)
+            let art = std.sync.Channel.new<ArtJob>(1)
+            let discord = Shared.new_mutex(playcaddy.app.DiscordSlot {})
+            defer std.sync.Channel.release(move work)
+            defer std.sync.Channel.release(move updates)
+            defer std.sync.Channel.release(move art)
+            defer Shared.release_mutex(move discord)
+            if mode == .Desktop {
+                dispatch_click(mut live, .Go(.Hub), 1)
+                dispatch_click(mut live, .ToggleActivityDrawer, 2)
+                assert work.try_send(.Link(.OpenDetails("2"))).is_ok()
+            } else {
+                navigate(mut live, mode, .Some(3), false, 1)
+                live.full.open_home_hub(2)
+                live.full.toggle_activity_drawer_at(2)
+                project(mut live)
+                assert work.try_send(.Link(.OpenFullscreen("2"))).is_ok()
+            }
+            assert work.try_send(.Finish).is_ok()
+            provide { ProcessBridge(Shared.new_mutex(Bridge {})) } {
+                service_loop(mut app, work, updates, art, discord, std.sys.EnvMap.empty())
+            }
+            let selected = live.state.nav.selected_id
+            assert selected.is_some() && live.state.nav.activity_open
+            live.state.nav.scroll_offset_px = 120.0
+            let life = Lifecycle {}
+            let navigation: Vec<Update> = []
+            while move updates.try_recv() is .Ok(update) {
+                if update is .Navigate { .. } { navigation.push(move update) }
+            }
+            assert navigation.len() == 2
+            assert navigation[0] is .Navigate { mode: same, id: .None, details: false } && same == mode
+            assert updates.try_send(navigation[0].clone()).is_ok()
+            take_updates(mut live, updates, mut sh, 3, mut life)
+            assert life.action == .Open && live.state.nav.selected_id == selected
+            assert live.state.nav.activity_open && live.state.nav.scroll_offset_px == 120.0
+            if mode == .Desktop { assert live.state.chrome.page == .Hub }
+            else { assert live.full.screen == .HomeHub }
+
+            life.action = .Stay
+            assert updates.try_send(navigation[1].clone()).is_ok()
+            take_updates(mut live, updates, mut sh, 4, mut life)
+            assert life.action == .Open && live.state.nav.selected_id == .Some(2)
+            if mode == .Desktop { assert live.state.nav.zone == .Details }
+            else { assert live.full.screen == .LibraryStrip }
+        }
+    }
 }

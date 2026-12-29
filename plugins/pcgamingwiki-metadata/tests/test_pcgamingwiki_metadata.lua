@@ -85,7 +85,7 @@ test('finds the page by its exact title and year', function()
     same(press(ACTION).ok, true)
     same(row.links[1].url, 'https://www.pcgamingwiki.com/wiki/Moonlit_Harbor_2')
     by_name('1999')
-    fails(press(ACTION), 'PCGamingWiki tiene un juego con ese nombre, pero de otro año o de otra plataforma')
+    skips(press(ACTION), 'no_match', 'PCGamingWiki tiene un juego con ese nombre, pero de otro año o de otra plataforma')
 end)
 
 test('search by initials, follow the expanded redirect, and reject a different sequel', function()
@@ -102,7 +102,7 @@ test('search by initials, follow the expanded redirect, and reject a different s
     same(#asked, 3)
     same(row.links[1].url, 'https://www.pcgamingwiki.com/wiki/Grand_Theft_Auto_VI')
     for _, wrong in ipairs({ 'Grand Theft Auto IV', 'Grand Theft Auto', 'GTA V Mod' }) do
-        fails(refresh(wrong), 'PCGamingWiki ha contestado con otro juego que se llama «' .. wrong .. '»')
+        skips(refresh(wrong), 'no_match', 'PCGamingWiki ha contestado con otro juego que se llama «' .. wrong .. '»')
         same(row.links, nil)
     end
 end)
@@ -133,12 +133,12 @@ end)
 test('a link to the game before it, or a page moved to another, changes nothing', function()
     linked_game()
     row.sources, row.name = nil, 'Moonlit Harbor'
-    same(press(ACTION).ok, false)
+    skips(press(ACTION), 'no_match', 'el enlace a PCGamingWiki de este juego lleva a otro que se llama «Moonlit Harbor 2»')
     same(row.critic_score, nil)
     library({ id = 7, name = 'Moonlit Harbor' })
     on('https://www.pcgamingwiki.com/w/api.php?format=json&action=query', '{"query":{"search":[{"title":"Moonlit Harbor"}]}}')
     on('https://www.pcgamingwiki.com/w/api.php?format=json&action=parse', parsed('Moonlit Harbor 2', PAGE))
-    same(press(ACTION).ok, false)
+    skips(press(ACTION), 'no_match', 'PCGamingWiki ha contestado con otro juego que se llama «Moonlit Harbor 2»')
     same(row.critic_score, nil)
 end)
 

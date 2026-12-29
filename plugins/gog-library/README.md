@@ -14,8 +14,10 @@ A game is its **product id**. The file must be about the id of its name, and one
 The plugin follows Galaxy’s `next_page_token` and keeps only decimal `external_id`s on the `gog` platform, not games
 from linked stores. It reads release pages first, then looks up missing titles in the GOG product catalog. It caches
 public titles by product ID so later syncs can pick up where the title budget ran out. Pages and products share a
-limit of 100 HTTP calls and 550,000 response bytes per sync. A repeated cursor, failed request or unresolved title
-leaves the sync incomplete without discarding the games it could name or the local scan.
+limit of 100 HTTP calls and 4,000,000 response bytes per sync, with at most 900,000 bytes per request.
+A product lookup returning HTTP 404 skips that product and leaves achievement sync available for other games.
+A failed release page, repeated cursor, other request error or unresolved title leaves the sync incomplete
+without discarding the games it could name or the local scan.
 
 Games go to `games.propose` 50 at a time. Without an account and without files a sync does nothing, which is no
 failure. Everything only adds: nothing missing, unreadable

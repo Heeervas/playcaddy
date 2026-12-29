@@ -1,0 +1,80 @@
+namespace playcaddy.gui
+
+test "pr38: Limpiar appears only for finished jobs or a refresh report and keeps fast_hover" {
+    let live = shell_fixture()?
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    key_press(mut live, .Char('j'), ui.Mods { ctrl: true }, 1)
+    let head = ui.key("live").child("root").child("activity").child("place").child("card").child("head")
+    let clear = head.child("clear")
+    settle_scene(live, mut scene)
+    assert scene.rect_of(head.child("close")).is_some() && scene.rect_of(clear).is_none()
+    live.desktop.activity = worked_on("p", [("one", .Running), ("two", .Queued), ("three", .Paused)])
+    project(mut live)
+    settle_scene(live, mut scene)
+    assert scene.rect_of(clear).is_none()
+    drawer_update(mut live, .Refreshed("Sin cambios", .None))
+    sweep(mut live, mut scene, [clear, head.child("close")])?
+    click_node(mut live, mut scene, clear)?
+    assert live.state.chrome.drawer.refresh_report.is_empty() && live.state.nav.activity_open
+    let finished: Vec<playcaddy.model.JobStatus> = [.Succeeded, .Failed, .Cancelled]
+    for status in finished {
+        live.desktop.activity = worked_on("p", [("one", status)])
+        project(mut live)
+        settle_scene(live, mut scene)
+        assert scene.rect_of(clear).is_some()
+    }
+}
+
+test "pr38: Limpiar dismisses only the current sync and updater results, not work in progress" {
+    let live = shell_fixture()?
+    shared_folder(mut live)
+    live.quiet.sync.failed = true
+    drawer_update(mut live, .Updater(UpdateView { installed: "0.1.0", phase: .Checking }))
+    dispatch_click(mut live, .ToggleActivityDrawer, 1)
+    assert live.state.chrome.drawer.jobs.len() == 2
+    dispatch_click(mut live, .Drawer(.ClearJobs), 2)
+    assert live.state.chrome.drawer.jobs.len() == 1 && live.state.chrome.drawer.jobs[0].state == 0
+    drawer_update(mut live, .Updater(UpdateView { installed: "0.1.0", phase: .Ready("0.2.0") }))
+    dispatch_click(mut live, .Drawer(.ClearJobs), 3)
+    assert live.state.chrome.drawer.jobs.is_empty() && live.quiet.sync.failed
+    assert live.drawer.updater is .Some(view) && view.phase is .Ready(_)
+    sync_now(mut live)
+    let generation = live.quiet.sync.generation
+    sync_answered(mut live, generation, playcaddy.model.SyncStatus {}, true, .Some("Sin conexión"))
+    project(mut live)
+    assert live.state.chrome.drawer.jobs.len() == 1 && live.state.chrome.drawer.jobs[0].retry
+}
+
+@tag("gui_native")
+test "pr38: clicking Limpiar clears the report immediately and the worker keeps running and queued jobs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoGames, NoLinks, NoKeys, playcaddy.app.NoDiscordIpc, ui.WindowHost, Feedback } {
+        let app = playcaddy.app.AppRuntime.open("/profile", playcaddy.app.Startup {}, "locales")?
+        {
+            let db = playcaddy.db.open_raw_ready("/profile/playcaddy.sqlite")?
+            defer db.close()
+            for status in ["Running", "Queued", "Queued"] {
+                let _ = db.exec("INSERT INTO jobs(kind,payload_json,status,created_at,updated_at) VALUES('sync','{\"plugin\":\"p\",\"priority\":1,\"body\":\"{}\"}','$status','','')")?
+            }
+        }
+        app.change_job(3, false)?
+        let live = shell_fixture()?
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        receive(mut live, .Activity { drawer: app.drawer.clone(), items: app.activity() }, mut sh, 1)
+        drawer_update(mut live, .Refreshed("Sin cambios", .None))
+        key_press(mut live, .Char('j'), ui.Mods { ctrl: true }, 2)
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+        let clear = ui.key("live").child("root").child("activity").child("place").child("card").child("head").child("clear")
+        click_node(mut live, mut scene, clear)?
+        assert live.state.chrome.drawer.refresh_report.is_empty() && app.drawer.header().completed == 1
+        assert live.pending[0] is .Drawer(.ClearJobs)
+        serve(mut live, mut app)?
+        receive(mut live, .Activity { drawer: app.drawer.clone(), items: app.activity() }, mut sh, 3)
+        assert app.drawer.job(1) is .Some(running) && running.status == .Running
+        assert app.drawer.job(2) is .Some(queued) && queued.status == .Queued
+        assert app.drawer.job(3).is_none() && (try app.change_job(3, true)).err() == .Some(.InvalidAction)
+        settle_scene(live, mut scene)
+        assert live.state.chrome.drawer.jobs.len() == 2 && scene.rect_of(clear).is_none()
+    }
+}

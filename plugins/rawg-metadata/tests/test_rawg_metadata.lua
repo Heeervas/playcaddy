@@ -80,7 +80,7 @@ end)
 test('a link to the game before it changes nothing', function()
     linked_game()
     row.name = 'Moonlit Harbor'
-    same(press(ACTION).ok, false)
+    skips(press(ACTION), 'no_match', 'el enlace a RAWG de este juego lleva a otro que se llama «Moonlit Harbor 2»')
     same(row.description, nil)
 end)
 
@@ -93,12 +93,18 @@ test('a new address that leads to another game changes nothing', function()
         on('https://api.rawg.io/api/games/moonlit-harbor-2', record)
     end
     by_name((RECORD:gsub('"name":"Moonlit Harbor 2"', '"name":"Moonlit Harbor 3"')))
-    same(press(ACTION).ok, false)
+    skips(press(ACTION), 'no_match', 'RAWG ha contestado con otro juego que se llama «Moonlit Harbor 3»')
     same(row.description, nil)
     by_name((RECORD:gsub('"id":1,', '"id":77,')))
     same(press(ACTION).ok, false, 'another number is another game')
     by_name(RECORD)
+    row.release_date = '1999'
+    skips(press(ACTION), 'no_match', 'RAWG tiene un juego con ese nombre, pero de otro año o de otra plataforma')
+    same(row.description, nil)
+    by_name(RECORD)
+    row.release_date = '2024'
     same(press(ACTION).ok, true)
+    same(row.critic_score, 88)
 end)
 
 test_link(ACTION, linked_game, 'RAWG', true)

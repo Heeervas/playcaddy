@@ -209,16 +209,17 @@ local function test_key(action, prepare, service)
     end)
 end
 
--- The link and the title are right, but the record is of another release: a remake, or the game of 1998.
 -- `machines` when the provider says for which ones the game is. `prepare` gives a game found by its link alone.
 local function test_link(action, prepare, service, machines)
-    test('a link to a game with the same title of another release changes nothing', function()
+    test('a saved link with a matching title can identify a different release', function()
         for name, value in pairs({ release_date = '1998-01-01', platforms = machines and json_array({ 'Nintendo 64' }) }) do
             prepare()
             row[name] = value
             local before = json_encode(row)
-            fails(press(action), 'el enlace a ' .. service .. ' de este juego lleva a uno con el mismo nombre, pero de otro año o de otra plataforma')
-            same(json_encode(row), before)
+            local result = press(action)
+            same(result.ok, true, service)
+            same(result.status, nil, service)
+            assert(json_encode(row) ~= before, service .. ' did not fill any fields')
         end
     end)
 end

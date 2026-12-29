@@ -66,10 +66,19 @@ priv fn read_jobs(mut app: AppRuntime, mut db: bsqlite.Database) needs { std.sys
     // The list he sees ends at the newest ones; the work that waits does not.
     app.waiting = playcaddy.jobs.count_queued(mut db) catch { _ => fail AppError.Jobs }
     let drawer = playcaddy.activity_drawer.ActivityDrawerState.new()
+    // An older lane can outlive every sibling. Project the committed cursor once
+    // per batch, not the count captured when this particular step was queued.
+    let counts: Map<str, u64> = []
     for job in move jobs {
-        if job.status is .Running | .Paused | .Queued && !job.held && refresh_step(job) is .Some(step) {
-            job.message = step.label.clone()
-            job.progress_current = step.completed.to_i64()
+        if job.status is .Running | .Paused | .Queued && !job.idempotency_key.is_empty() && refresh_step(job) is .Some(step) {
+            let done = if counts.lookup(step.refresh_batch) is .Some(n) { n } else {
+                let raw = get_refresh(mut db, step.refresh_batch, "cursor") catch { _ => fail AppError.Jobs }
+                let n = (try { std.json.Cursor.new(raw).field("status")?.field("completed")?.as_u64()? }).ok() ?? { fail AppError.Jobs }
+                counts.insert(step.refresh_batch.clone(), n)
+                n
+            }
+            if !job.held { job.message = step.label.replace("(${step.completed}/${step.total})", "($done/${step.total})") }
+            job.progress_current = done.to_i64()
             job.progress_total = step.total.to_i64()
         }
         drawer.update(move job)
@@ -96,7 +105,7 @@ priv struct ActivityText { text: str }
 pub fn AppRuntime.activity(app: AppRuntime) -> Vec<playcaddy.model.UiContribution> {
     let out: Vec<playcaddy.model.UiContribution> = []
     let drawer = app.drawer.clone()
-    let tabs: Vec<playcaddy.activity_drawer.Tab> = [.Active, .Failed, .Queued]
+    let tabs: Vec<playcaddy.activity_drawer.Tab> = [.Active, .Queued, .Failed]
     for tab in tabs {
         drawer.user_select(tab)
         for line in drawer.lines() {

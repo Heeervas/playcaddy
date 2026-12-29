@@ -323,7 +323,7 @@ pub struct JobRow {
     pub id: i64,
     pub title: str,
     pub detail: str = "",
-    /// 0 running, 1 waiting, 2 finished, 3 failed.
+    /// 0 running or paused, 1 queued, 2 succeeded or cancelled, 3 failed.
     pub state: u64 = 0,
     /// Unknown when the task has not said how much there is.
     pub progress: Option<f32> = .None,
@@ -331,11 +331,33 @@ pub struct JobRow {
     pub cancel: bool = false,
 }
 
+pub fn JobRow.finished(job: JobRow) -> bool { job.state == 2 || job.state == 3 }
+
+@derive(Copy)
+pub struct BatchProgress { pub share: f32, pub active_count: u64, pub queued: u64 }
+
+priv const STRIP_HEIGHT: f32 = 62.0
+
+priv fn activity_strip(t: playcaddy.theme_engine.ResolvedTheme, look: Look, words: Words, bp: BatchProgress, width: f32, mut v: ui.View<RendererMsg>) {
+    v.col("batch", ui.Box { h: .Fixed(STRIP_HEIGHT), pad: ui.Insets.xy(20.0, 10.0), gap: 8.0 }) { v =>
+        v.row("counts", ui.Box { align: .Center, gap: 8.0 }) { v =>
+            let label = "${words.say("activity.active")} ${bp.active_count} · ${words.say("activity.queued")} ${bp.queued}"
+            v.text_box("label", label, .Fill, .Hug, look.body)
+            v.text("percent", "${(bp.share * 100.0).to_u64()} %", look.strong)
+        }
+        meter(mut v, look, "progress", bp.share, width, 6.0, ink_to_ui_color(t.palette.accent))
+    }
+}
+
+priv fn job_height(job: JobRow) -> f32 { if job.state == 3 { 100.0 } else { 77.0 } }
+
 /// Background work, on request only: nothing here ever opens by itself.
 priv fn draw_activity(s: RendererState, theme: playcaddy.theme_engine.ResolvedTheme, mut v: ui.View<RendererMsg>) {
     let p = theme.palette
     let look = make_look(theme, mut v)
     let jobs = s.chrome.drawer.jobs
+    let report = s.chrome.drawer.refresh_report
+    let has_clearable = !report.is_empty() || jobs.any({ j => j.finished() })
     let w = std.f32.min(v.width() - 24.0, 440.0)
     let cover = v.style(ui.Style { overlay: true })
     let card = v.style(ui.Style { bg: .Some(ink_to_ui_color(p.surface.opaque())), radius: theme.radii.panel, border_w: 1.0, border: .Some(ink_to_ui_color(p.border)), clip_children: true,
@@ -345,12 +367,16 @@ priv fn draw_activity(s: RendererState, theme: playcaddy.theme_engine.ResolvedTh
         v.on_input_masked(ui.InputMask.of(.Down), { move _e => ui.Reply.Send(RendererMsg.ToggleActivityDrawer) })
         v.row("place", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: v.width() - w - 12.0, top: DRAWER_TOP + 12.0, right: 12.0, bottom: 12.0 } }) { v =>
             v.col("card", ui.Box { w: .Fixed(w), max_h: v.height() - DRAWER_TOP - 24.0, style: card }) { v =>
-                v.row("head", ui.Box { h: .Fixed(56.0), align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { v =>
+                v.row("head", ui.Box { h: .Fixed(56.0), align: .Center, gap: 6.0, pad: ui.Insets { left: 20.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { v =>
                     v.text_box("title", "Actividad", .Fill, .Hug, look.title)
+                    if has_clearable { word_button(mut v, theme, look, "clear", "Limpiar", .Drawer(.ClearJobs)) }
                     icon_button(mut v, theme, look, "close", ICON_CLOSE, "Cerrar", 36.0, Spot {}, .ToggleActivityDrawer)
                 }
                 hair_line(mut v, "rule", look)
-                let report = s.chrome.drawer.refresh_report
+                let strip = if s.chrome.drawer.batch_progress is .Some(bp) {
+                    activity_strip(theme, look, s.chrome.words, bp, w - 42.0, mut v)
+                    STRIP_HEIGHT
+                } else { 0.0 }
                 let lines = if report.is_empty() { [] } else { wrap_lines(mut v, report, type_font(theme, 0.88, ui.FACE_USER), w - 42.0) }
                 let height = if lines.is_empty() { 0.0f32 } else { 20.0 + lines.len().to_f32() * 22.0 }
                 if !lines.is_empty() {
@@ -366,7 +392,9 @@ priv fn draw_activity(s: RendererState, theme: playcaddy.theme_engine.ResolvedTh
                     }
                     return
                 }
-                let high = std.f32.min(std.f32.max(0.0, v.height() - DRAWER_TOP - 82.0 - height), jobs.len().to_f32() * 78.0 + 8.0)
+                let content = 7.0f32
+                for job in jobs { content += job_height(job) + 1.0 }
+                let high = std.f32.min(std.f32.max(0.0, v.height() - DRAWER_TOP - 82.0 - height - strip), content)
                 v.scroll("list", ui.Box { h: .Fixed(high) }) { v =>
                     v.col("rows", ui.Box { pad: ui.Insets.xy(20.0, 4.0) }) { v =>
                         for i in 0..jobs.len() {
@@ -381,12 +409,21 @@ priv fn draw_activity(s: RendererState, theme: playcaddy.theme_engine.ResolvedTh
 }
 
 priv fn job_row(t: playcaddy.theme_engine.ResolvedTheme, look: Look, job: JobRow, w: f32, mut v: ui.View<RendererMsg>) {
-    let wrong = ink_text(mut v, ink_to_ui_color(t.palette.danger), type_font(t, 0.88, ui.FACE_USER))
+    let font = type_font(t, 0.88, ui.FACE_USER)
+    let wrong = ink_text(mut v, ink_to_ui_color(t.palette.danger), font)
     let room = w - if job.retry || job.cancel { 100.0 } else { 0.0 }
-    v.row("job-${job.id}", ui.Box { h: .Fixed(77.0), align: .Center, gap: 10.0 }) { v =>
+    v.row("job-${job.id}", ui.Box { h: .Fixed(job_height(job)), align: .Center, gap: 10.0 }) { v =>
         v.col("copy", ui.Box { gap: 5.0 }) { v =>
             v.text_box("title", one_line(mut v, job.title, type_font(t, 1.0, ui.FACE_USER), room), .Fill, .Hug, look.body)
-            v.text_box("detail", one_line(mut v, job.detail, type_font(t, 0.88, ui.FACE_USER), room), .Fill, .Hug, if job.state == 3 { wrong } else { look.note })
+            if job.state == 3 {
+                let lines = wrap_lines(mut v, job.detail, font, room)
+                for i in 0..std.num.min(2, lines.len()) {
+                    let line = if i == 1 && lines.len() > 2 { "${lines[i]}…" } else { lines[i].clone() }
+                    v.text_box("detail-$i", one_line(mut v, line, font, room), .Fill, .Hug, wrong)
+                }
+            } else {
+                v.text_box("detail", one_line(mut v, job.detail, font, room), .Fill, .Hug, look.note)
+            }
             if job.state == 0 && job.progress is .Some(share) { meter(mut v, look, "progress", share, room, 4.0, ink_to_ui_color(t.palette.accent)) }
         }
         if job.retry { word_button(mut v, t, look, "retry", "Reintentar", .Drawer(.Job(job.id, true))) }

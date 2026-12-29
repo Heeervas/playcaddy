@@ -62,6 +62,42 @@ test('originals beat gallery thumbnails and wider but poorly shaped images', fun
     same(imported.logo, 'https://gamesdb-images.launchbox-app.com/r2_1671fe20-31c5-4011-a07e-f89b5f0d9560.png')
 end)
 
+local function regional_art(preferred, localized)
+    owned()
+    local data = json_array()
+    local function add(kind, region, file, w, h)
+        local n = #data
+        data[n + 1] = { imageTypeName = n + 1, regionName = n + 2, fullGameImageFileName = n + 3,
+            fullGameImageWidth = n + 4, fullGameImageHeight = n + 5 }
+        data[n + 2], data[n + 3], data[n + 4], data[n + 5], data[n + 6] = kind, region, file, w, h
+    end
+    add('Clear Logo', localized, 'large.png', 2000, 800)
+    if preferred then
+        add('Clear Logo', preferred, 'small.png', 1200, 400)
+        add('Box - Front', preferred, 'small.jpg', 600, 900)
+        add('Fanart - Background', preferred, 'hd.jpg', 1280, 720)
+        add('Box - Front', localized, 'large.jpg', 1200, 1800)
+        add('Fanart - Background', localized, '4k.jpg', 3840, 2160)
+    end
+    web[2].body = DETAILS .. '<script id="__NUXT_DATA__">' .. json_encode(data) .. '</script>'
+    same(press(ACTION).ok, true)
+end
+
+test('region beats size for logos and fronts, but not backgrounds', function()
+    for _, pair in ipairs({ { 'North America', 'Russia' }, { 'Europe', 'Japan' }, { 'World', 'Japan' },
+        { ' Spain ', 'RUSSIA' }, { 'Spain', 'France' }, { 'France', 'Japan' } }) do
+        regional_art(pair[1], pair[2])
+        same(imported.logo, 'https://images.launchbox-app.com/small.png', pair[1])
+        same(imported.cover, 'https://images.launchbox-app.com/small.jpg', pair[1])
+        same(imported.background, 'https://images.launchbox-app.com/4k.jpg')
+    end
+end)
+
+test('keeps the only localized logo', function()
+    regional_art(nil, 'Japan')
+    same(imported.logo, 'https://images.launchbox-app.com/large.png')
+end)
+
 test('invalid indices, paths and small originals never promote the gallery preview', function()
     owned()
     web[2].body = DETAILS .. NUXT:gsub('1420,2005', '187,280'):gsub('"imageTypeName":11', '"imageTypeName":-1')
@@ -116,7 +152,7 @@ test('a link to another game changes nothing', function()
     owned()
     row.name = 'Moonlit Harbor'
     row.links = json_array({ { name = 'LaunchBox', url = 'https://gamesdb.launchbox-app.com/games/details/12-moonlit-harbor-2' } })
-    same(press(ACTION).ok, false)
+    skips(press(ACTION), 'no_match', 'el enlace a LaunchBox de este juego lleva a otro que se llama «Moonlit Harbor 2»')
     same(row.description, nil)
 end)
 

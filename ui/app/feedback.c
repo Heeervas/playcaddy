@@ -586,15 +586,23 @@ int32_t pc_gui_restore_safe(void)
     return pid == GetCurrentProcessId();
 }
 
+// The inbox lock doesn't identify the primary PID. Windows may deny this
+// grant or revoke it on new input; delivery must still proceed.
+void pc_gui_allow_foreground(void)
+{
+    AllowSetForegroundWindow(ASFW_ANY);
+}
+
 // Window visibility: hide (-1), restore (0), or show without activation (1).
 void pc_gui_restore(uint64_t host, int32_t passive)
 {
     if (passive == -1) { pc_gui_hide(host); return; }
     HWND hwnd = blood_win_hwnd_for_host(host);
     if (!hwnd) { return; }
-    if (passive) { ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
-    else if (IsIconic(hwnd)) { ShowWindow(hwnd, SW_RESTORE); }
-    if (!passive) { SetForegroundWindow(hwnd); }
+    if (passive) { ShowWindow(hwnd, SW_SHOWNOACTIVATE); return; }
+    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
 }
 
 #include <powrprof.h>

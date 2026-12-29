@@ -115,6 +115,12 @@ pub fn AppRuntime.settings(app: AppRuntime) -> Vec<(str, str)> needs { std.sys.F
 /// All of them or none. Changing which copies are shown reloads the library.
 pub fn AppRuntime.save_settings(mut app: AppRuntime, entries: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if app.read_only { fail AppError.InvalidAction }
+    let limit = app.refresh_limit
+    for (key, raw) in entries {
+        if key != REFRESH_CONCURRENCY { continue }
+        limit = std.json.decode<u64>(raw) catch { _ => fail AppError.InvalidAction }
+        if limit < 1 || limit > 8 { fail AppError.InvalidAction }
+    }
     {
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
@@ -125,6 +131,7 @@ pub fn AppRuntime.save_settings(mut app: AppRuntime, entries: Vec<(str, str)>) n
             }
         }) catch { _ => fail AppError.Database }
     }
+    app.refresh_limit = limit
     if entries.find_index({ e => e.0 == "library.hide_secondary_duplicates" }).is_some() { reload_library(mut app) }
 }
 
@@ -324,12 +331,29 @@ priv fn AppRuntime.hand_over(app: AppRuntime, id: i64, scheme: str, target: str)
     })?
 }
 
+pub fn AppRuntime.clear_finished_jobs(mut app: AppRuntime) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let removed = playcaddy.jobs.clear_finished_jobs(mut db) catch { _ => fail AppError.Jobs }
+    read_jobs(mut app, mut db)?
+    removed
+}
+
 /// Puts a failed or cancelled task back in the queue, or takes a waiting one out of it.
 pub fn AppRuntime.change_job(mut app: AppRuntime, id: i64, retry: bool) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if app.read_only { fail AppError.InvalidAction }
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
     let now = std.time.wall_ns()
+    // A drawer row is a moving batch step, not an independently cancellable target.
+    if !retry {
+        let rows = db.query_params("SELECT payload_json FROM jobs WHERE id=? AND idempotency_key LIKE ':refresh/%'", [.Int(id)]) catch { _ => fail AppError.Jobs }
+        if rows.get(0) is .Some(row) {
+            cancel_batch(mut db, stored_step(row.vals[0])?.refresh_batch)?
+            return read_jobs(mut app, mut db)?
+        }
+    }
     let done = if retry { playcaddy.jobs.retry_job(mut db, id, now) catch { _ => fail AppError.Jobs } }
         else { playcaddy.jobs.cancel_job(mut db, id, now) catch { _ => fail AppError.Jobs } }
     if !done { fail AppError.InvalidAction }

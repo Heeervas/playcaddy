@@ -80,7 +80,7 @@ local function lookup(game, p, searching)
         caddy.stop('GOG ha contestado con otro juego')
     elseif link or searched then
         -- GOG says nothing of consoles, so a link in the copy for one is no mistake.
-        caddy.metadata.check_title(game, { name = product.title, dates = { product.release_date or item and item.releaseDate } }, searched)
+        caddy.metadata.check_title(game, { name = product.title, dates = { product.release_date, item and item.releaseDate } }, searched)
     end
     -- The catalogue also has the vertical cover, Galaxy background and full logo.
     if not item and (searching or empty(game, 'developers') or empty(game, 'publishers') or empty(game, 'genres') or needs_art(game, p)) then
