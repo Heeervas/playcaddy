@@ -81,7 +81,7 @@ local function gallery(page, kind)
 end
 
 local IMAGE_FIELDS = {
-    imageTypeName = true, regionName = true, fullGameImageFileName = true,
+    imageTypeName = true, regionName = true, imageFileName = true, fullGameImageFileName = true,
     fullGameImageWidth = true, fullGameImageHeight = true,
 }
 
@@ -110,15 +110,25 @@ local function quality(role, w, h, file)
     return (w > h and 2 or 0) + (file:lower():match('%.png$') and 1 or 0)
 end
 
-local function consider(data, item, role, best, pictures)
+local function file_url(file)
+    if file and #file <= 128 then
+        return image_url(file:sub(1, 3) == 'r2_' and R2 or IMAGES, file)
+    end
+end
+
+local function consider(data, item, role, best, pictures, emit)
     local file = scalar(data, item.fullGameImageFileName, 'string')
-    if not file or #file > 128 then return end
-    local url = image_url(file:sub(1, 3) == 'r2_' and R2 or IMAGES, file)
+    local url = file_url(file)
     if not url then return end
     local w = scalar(data, item.fullGameImageWidth, 'number')
     local h = scalar(data, item.fullGameImageHeight, 'number')
     local rank = quality(role, w, h, file)
     if not rank then return end
+    if emit then
+        emit({ role = role, asset_id = file, source = 'launchbox-metadata', url = url,
+            thumb_url = file_url(scalar(data, item.imageFileName, 'string')), width = w, height = h })
+        return
+    end
     local region = scalar(data, item.regionName, 'string')
     local world = not region or region == '' or region == 'World'
     local prev, area = best[role], w * h
@@ -130,9 +140,10 @@ local function consider(data, item, role, best, pictures)
     pictures[role] = url
 end
 
-local function pictures(page)
+local function pictures(page, wanted, emit)
     local _, start = page:find([[<script[^>]*%sid%s*=%s*["']__NUXT_DATA__["'][^>]*>]])
     if not start then
+        if emit then return end
         return { cover = gallery(page, 'Box - Front'), background = gallery(page, 'Fanart - Background'), logo = gallery(page, 'Clear Logo') }
     end
     -- A broken or oversized payload is not permission to promote gallery thumbnails.
@@ -144,7 +155,9 @@ local function pictures(page)
         for _, item in ipairs(data) do
             if type(item) == 'table' and item.imageTypeName then
                 local role = ROLES[scalar(data, item.imageTypeName, 'string')]
-                if role then consider(data, item, role, best, out) end
+                if role and (not wanted or wanted[role]) then
+                    consider(data, item, role, best, out, emit)
+                end
             end
         end
     end
@@ -157,17 +170,30 @@ local function title_of(page)
     return whole and plain(string.match(page, '<h1[^>]*>([^<]+)</h1>')) or caddy.stop('LaunchBox no ha enseñado la ficha de este juego; prueba más tarde')
 end
 
-local function refresh(p)
-    local game = caddy.game(p)
+local function lookup(game)
     local link = caddy.linked(game, '^https?://gamesdb%.launchbox%-app%.com/games/details/(%d[%w%-]*)$')
     local id = link or caddy.metadata.choose(game, function(name)
         return cards(caddy.fetch({ url = SITE .. 'results/' .. caddy.url_encode(name) }) or '')
     end).id
     local page = caddy.fetch({ url = SITE .. 'details/' .. id }) or caddy.skip('no_match', 'LaunchBox ya no tiene ficha de este juego')
     local title = title_of(page)
-    local description, rest = overview(page)
     local released = caddy.metadata.date(string.match(page, '<time datetime="([^"]*)"'))
     caddy.metadata.check_title(game, { name = title, platforms = field(page, 'Platform'), dates = { released } }, not link)
+    return page, id, released
+end
+
+function media_search(raw)
+    return caddy.media_search(raw, function(p, wanted, emit)
+        if not (wanted.cover or wanted.background or wanted.logo) then return end
+        local page = lookup(caddy.game(p))
+        pictures(page, wanted, emit)
+    end)
+end
+
+local function refresh(p)
+    local game = caddy.game(p)
+    local page, id, released = lookup(game)
+    local description, rest = overview(page)
     return caddy.metadata.complete(game, {
         description = description, release_date = released,
         developers = field(rest, 'Developers'), publishers = field(rest, 'Publishers'), genres = field(rest, 'Genre'),

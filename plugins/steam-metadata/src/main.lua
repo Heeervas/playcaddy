@@ -65,15 +65,15 @@ local IMAGE_HOSTS = {
 
 local function pictures(app, raw)
     local base = 'https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/' .. app .. '/'
+    local hero = base .. 'library_hero.jpg'
     local host = type(raw) == 'string' and raw:match('^https://([%w%.%-]+)/[^/].*$')
     if not IMAGE_HOSTS[host] or raw:find('[%s%c#\\]') then
-        raw = base .. 'library_hero.jpg'
+        raw = hero
     end
-    return { cover = base .. 'library_600x900_2x.jpg', background = raw, logo = base .. 'logo.png' }
+    return { cover = base .. 'library_600x900_2x.jpg', background = raw, logo = base .. 'logo.png' }, hero
 end
 
-local function refresh(p)
-    local game = caddy.game(p)
+local function lookup(game)
     local app = caddy.store_id(game, 'steam-library')
     local link = not app and linked_app(game)
     if not app and not link and not caddy.metadata.on_pc(game) then
@@ -90,6 +90,27 @@ local function refresh(p)
             caddy.skip('not_applicable', 'lo que Steam tiene con ese nombre no es un juego')
         end
     end
+    return id, data, released
+end
+
+function media_search(raw)
+    return caddy.media_search(raw, function(p, wanted, emit)
+        if not (wanted.cover or wanted.background or wanted.logo) then return end
+        local id, data = lookup(caddy.game(p))
+        local art, hero = pictures(id, data.background_raw)
+        local function offer(role, url)
+            emit({ role = role, url = url, source = 'steam-metadata', style = 'official' })
+        end
+        offer('cover', art.cover)
+        offer('background', art.background)
+        offer('background', hero)
+        offer('logo', art.logo)
+    end)
+end
+
+local function refresh(p)
+    local game = caddy.game(p)
+    local id, data, released = lookup(game)
     return caddy.metadata.complete(game, {
         description = caddy.list({ data.about_the_game or '', data.short_description }),
         release_date = not released.coming_soon and caddy.metadata.date(released.date) or nil,

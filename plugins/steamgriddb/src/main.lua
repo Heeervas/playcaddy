@@ -1,6 +1,7 @@
 -- PlayCaddy First-Party Pilot Plugin: SteamGridDB (Protocol v1, Lua 5.1 sandbox)
 -- Self-contained package: zero external libs, zero Core imports, zero modal dialogs.
 
+caddy.service("SteamGridDB")
 local PLUGIN_ID = "steamgriddb"
 local API_BASE = "https://www.steamgriddb.com/api/v2"
 
@@ -463,7 +464,10 @@ end
 -- ============================================================================
 
 local STYLE = { alternate = 2, white_logo = 2, white = 2, official = 2 }
-local VETO = { material = true, blurred = true, no_logo = true, humor = true, nsfw = true, epilepsy = true, animated = true }
+local VETO = {
+    placeholder = true, adult = true, meme = true, material = true, blurred = true, no_logo = true,
+    humor = true, nsfw = true, epilepsy = true, animated = true,
+}
 local FLAGS_TO_AVOID = { "nsfw", "epilepsy", "humor", "animated" }
 
 local function excluded(item, kind, style)
@@ -503,6 +507,12 @@ local function shape_rank(kind, w, h)
     end
 end
 
+local function votes_of(item)
+    local up = tonumber(item.upvotes)
+    if up then return up - (tonumber(item.downvotes) or 0) end
+    return tonumber(item.score) or 0
+end
+
 -- Compare tiers, not weighted sums: even thousands of votes cannot buy a better format or shape.
 local function score_asset(item, kind)
     local w, h = tonumber(item.width) or 0, tonumber(item.height) or 0
@@ -520,13 +530,65 @@ local function score_asset(item, kind)
     if mime ~= "" and mime ~= "image/png" and mime ~= "image/jpeg" and mime ~= "image/jpg" and mime ~= "image/webp" then return nil end
     if kind == "logo" and (mime == "image/jpeg" or mime == "image/jpg" or ext == "jpg" or ext == "jpeg") then return nil end
     local preferred = mime == "image/png" or mime == "image/jpeg"
-    local votes = tonumber(item.upvotes)
-    if votes then
-        votes = votes - (tonumber(item.downvotes) or 0)
-    else
-        votes = tonumber(item.score) or 0
+    return { preferred and 1 or 0, shape, STYLE[style] or 1, votes_of(item), w * h, -(tonumber(item.id) or 0) }
+end
+
+-- Discovery targets the actual picker slots, not the legacy download defaults.
+-- The static, moderated endpoint filters are also checked against every row.
+local function fits(w, h, x, y)
+    local a, b = w * y, h * x
+    return math.min(a, b) >= math.max(a, b) * 0.98
+end
+
+local STILL = { png = "image/png", jpg = "image/jpeg", jpeg = "image/jpeg", webp = "image/webp" }
+
+-- A preview gets the same URL and still-format checks as the original.
+local function still_image(url, mime)
+    if not is_allowed_https_url(url) or not match(url, "^https://cdn2%.steamgriddb%.com/[^/]") then return end
+    local path = match(url, "^[^?]+")
+    local ext = match(path:lower(), "%.(%w+)$")
+    if ext and not STILL[ext] then return end
+    if mime == nil or mime == "" then return STILL[ext] end
+    if type(mime) ~= "string" then return end
+    mime = mime:lower()
+    if mime == "image/jpg" then mime = "image/jpeg" end
+    if mime ~= "image/png" and mime ~= "image/jpeg" and mime ~= "image/webp" then return end
+    if not ext or STILL[ext] == mime then return mime end
+end
+
+local function search_score(item, kind)
+    local id = tonumber(item.id)
+    local w, h = tonumber(item.width), tonumber(item.height)
+    if not id or id < 1 or id > 9007199254740991 or id % 1 ~= 0 then return end
+    if math.abs(votes_of(item)) > 9007199254740991 then return end
+    if not w or not h or w <= 0 or h <= 0 or w > 65535 or h > 65535 or w % 1 ~= 0 or h % 1 ~= 0 then return end
+    local style = string.lower(tostring(item.style or ""))
+    if excluded(item, kind, style) or item.type and item.type ~= "static" then return end
+    if item.style ~= nil and (type(item.style) ~= "string" or #item.style > 64 or find(item.style, "%c")) then return end
+    local mime = still_image(item.url, item.mime)
+    if not mime then return end
+    local png = mime == "image/png"
+    local shape, pixels = 1, w * h
+    if kind == "grid" then
+        if w < 600 then return end
+        if h >= 800 and fits(w, h, 3, 4) then
+            shape = 2
+        elseif h < 900 or not fits(w, h, 2, 3) then
+            return
+        end
+        pixels = math.min(pixels, 1200 * 1800)
+    elseif kind == "hero" then
+        if w < 1280 or h < 720 or not fits(w, h, 16, 9) then return end
+        pixels = math.min(pixels, 1920 * 1080)
+    elseif kind == "logo" then
+        if not png or w < 400 or h < 100 or w / h < 1.4 or w / h > 4.5 then return end
+        pixels = math.min(w, 640)
+    elseif kind == "icon" then
+        if w ~= h or w < 128 then return end
+        shape = png and 2 or 1
+        pixels = math.min(w, 512)
     end
-    return { preferred and 1 or 0, shape, STYLE[style] or 1, votes, w * h, -(tonumber(item.id) or 0) }
+    return { shape, STYLE[style] or 1, pixels, votes_of(item), -id }
 end
 
 local function better(score, best)
@@ -541,13 +603,14 @@ local function better(score, best)
     return false
 end
 
--- Keep only the best three distinct downloads, in order, without sorting the whole response.
-local function pick_top_assets(items, kind)
+-- Keep distinct originals in order without sorting the whole response. Legacy imports try three.
+local function pick_top_assets(items, kind, limit, rank)
+    limit, rank = limit or 3, rank or score_asset
     local top, scores = {}, {}
     for _, item in ipairs(type(items) == "table" and items or {}) do
         if type(item) == "table" and is_allowed_https_url(item.url) then
-            local score = score_asset(item, kind)
-            if score and better(score, scores[3]) then
+            local score = rank(item, kind)
+            if score and better(score, scores[limit]) then
                 local pos = 1
                 for i, other in ipairs(top) do
                     if item.url == other.url or item.id and item.id == other.id then
@@ -559,7 +622,7 @@ local function pick_top_assets(items, kind)
                 if pos then
                     table.insert(top, pos, item)
                     table.insert(scores, pos, score)
-                    top[4], scores[4] = nil, nil
+                    top[limit + 1], scores[limit + 1] = nil, nil
                 end
             end
         end
@@ -586,7 +649,7 @@ end
 local GAME_KEEP = { success = true, data = true, id = true, name = true }
 local ASSET_KEEP = {
     success = true, data = true, id = true, url = true, mime = true, width = true, height = true,
-    style = true, animated = true, type = true, tags = true,
+    thumb = true, style = true, animated = true, type = true, tags = true,
     score = true, upvotes = true, downvotes = true, nsfw = true, epilepsy = true, humor = true,
 }
 
@@ -684,12 +747,13 @@ local function resolve_steam_appid(game)
     return ""
 end
 
-local function resolve_sgdb_game(game, handle)
+local function resolve_sgdb_game(game, handle, get)
+    get = get or sgdb_get
     local steam_appid = resolve_steam_appid(game)
 
     -- 1. Direct lookup via Steam AppID
-    if is_digits(steam_appid) then
-        local doc, err, reason = sgdb_get("/games/steam/" .. steam_appid, handle, GAME_KEEP)
+    if is_digits(steam_appid) and #steam_appid <= 10 and tonumber(steam_appid) > 0 and tonumber(steam_appid) <= 4294967295 then
+        local doc, err, reason = get("/games/steam/" .. steam_appid, handle, GAME_KEEP)
         if err then
             return nil, "failed", err, reason
         end
@@ -712,11 +776,11 @@ local function resolve_sgdb_game(game, handle)
         return nil, "not_found", "el juego no tiene nombre"
     end
     for _, query in ipairs(caddy.metadata.search_names({ name = title })) do
-        local doc, err, reason = sgdb_get("/search/autocomplete/" .. url_encode(query), handle, GAME_KEEP)
+        local doc, err, reason = get("/search/autocomplete/" .. url_encode(query), handle, GAME_KEEP)
         if err then
             return nil, "failed", err, reason
         end
-        if doc.success and not is_json_array(doc.data) then
+        if doc.success and not (is_json_array(doc.data) or caddy.is_list(doc.data)) then
             return nil, "failed", "la respuesta de SteamGridDB no se entiende"
         end
         local matched = doc.success == true and pick_autocomplete_match(doc.data, title)
@@ -758,6 +822,45 @@ local ARTWORK = {
     { role = "background", kind = "hero", list = "heroes", label = "fondos", dimensions = "" },
     { role = "logo", kind = "logo", list = "logos", label = "logotipos", dimensions = "" },
 }
+
+-- Use the kit's paced HTTP path for searches, including Retry-After and key errors.
+local function search_get(path, handle, keep)
+    local body = caddy.fetch({ url = API_BASE .. path, auth_handle = handle }, keep)
+    if not body then return { success = false } end
+    if body.success ~= true or type(body.data) ~= "table" then
+        caddy.stop("la respuesta de SteamGridDB no se entiende")
+    end
+    return body
+end
+
+local SEARCH_ART = { unpack(ARTWORK) }
+SEARCH_ART[#SEARCH_ART + 1] = { role = "icon", kind = "icon", list = "icons" }
+local SAFE_FILTER = "types=static&nsfw=false&humor=false&epilepsy=false"
+
+function media_search(raw)
+    return caddy.media_search(raw, function(p, wanted, emit)
+        local handle = caddy.key(PLUGIN_ID)
+        local game, status, message = resolve_sgdb_game(caddy.game(p), handle, search_get)
+        if status == "not_found" then caddy.skip("no_match", message) end
+        if not game then caddy.stop(message) end
+        for _, art in ipairs(SEARCH_ART) do
+            if wanted[art.role] then
+                local path = "/" .. art.list .. "/game/" .. game.id .. "?" .. SAFE_FILTER
+                local doc = search_get(path, handle, ASSET_KEEP)
+                if doc.success and not caddy.is_list(doc.data) then
+                    caddy.stop("la respuesta de SteamGridDB no se entiende")
+                end
+                for _, item in ipairs(pick_top_assets(doc.data, art.kind, p.limit_per_role, search_score)) do
+                    emit({ role = art.role, asset_id = tostring(item.id), source = PLUGIN_ID, url = item.url,
+                        thumb_url = still_image(item.thumb) and item.thumb or nil,
+                        width = tonumber(item.width), height = tonumber(item.height), mime = item.mime,
+                        style = item.style, score = votes_of(item), nsfw = false, humor = false,
+                        epilepsy = false, animated = false })
+                end
+            end
+        end
+    end)
+end
 
 local function describe(asset)
     return asset and { id = asset.id, url = asset.url, width = asset.width, height = asset.height }
@@ -850,7 +953,7 @@ local function fetch_artwork_for_game(params)
         end
         report_progress(job_id, i + 1, 5, "running", "Buscando " .. art.label .. " de " .. sgdb_game.name)
         local doc, err, reason = sgdb_get("/" .. art.list .. "/game/" .. sgdb_game.id .. "?" .. art.dimensions
-            .. "types=static&nsfw=false&humor=false&epilepsy=false", handle, ASSET_KEEP)
+            .. SAFE_FILTER, handle, ASSET_KEEP)
         if err then
             errors[#errors + 1] = "no se pudieron pedir " .. art.label .. ": " .. err
             if STOP[reason] then

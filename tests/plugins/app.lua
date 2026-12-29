@@ -153,6 +153,30 @@ local function same(got, wanted, what)
     end
 end
 
+-- Search may account for the provider's pace, but must never even attempt a library write.
+local function search_art(roles, limit)
+    local attempted
+    local broker = app_host_call
+    function app_host_call(method, params)
+        if method ~= 'http.request' and method ~= 'auth.request' and method ~= 'games.query'
+            and not ((method == 'kv.get' or method == 'kv.set') and json_decode(params).key == 'next_request') then
+            attempted = method
+        end
+        return broker(method, params)
+    end
+    clock = clock + 60
+    local ok, raw = pcall(media_search, json_encode({ game_id = row.id, game = row, now_s = clock,
+        roles = json_array(roles), limit_per_role = limit }))
+    app_host_call = broker
+    assert(ok, raw)
+    same(attempted, nil, 'unexpected broker call')
+    local result = assert(json_decode(raw))
+    if result.ok and not result.status then
+        assert(caddy.is_list(result.candidates), 'candidates must be a list')
+    end
+    return result
+end
+
 local function skips(result, reason, sentence)
     same(result, { ok = true, status = 'skipped', reason = reason, message = sentence })
 end

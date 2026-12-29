@@ -800,4 +800,78 @@ for name, gap in pairs({ space = " ", newline = "\n", tab = "\t", mixed = "\r\n\
     end)
 end
 
+local SGDB = 'https://www.steamgriddb.com/api/v2/'
+local CDN = 'https://cdn2.steamgriddb.com/'
+local SAFE = '?types=static&nsfw=false&humor=false&epilepsy=false'
+
+local function art(id, w, h, style)
+    return { id = id, width = w, height = h, style = style or 'official', mime = 'image/png',
+        url = CDN .. id .. '.png', thumb = CDN .. id .. '-small.jpg', score = id }
+end
+
+local function prepare_art()
+    library({ id = 42, name = 'Moonlit Harbor 2', sources = { { plugin_id = 'steam-library', store_game_id = '620' } } })
+    keys.steamgriddb = true
+    on(SGDB .. 'games/steam/620', '{"success":true,"data":{"id":12}}')
+end
+
+run_test('search_queries_only_the_requested_endpoint_and_bounds_after_ranking', function()
+    prepare_art()
+    local grids = { art(1, 600, 800), art(1, 600, 800) }
+    for i = 2, 24 do grids[#grids + 1] = art(i, 600, 900) end
+    local url = SGDB .. 'grids/game/12' .. SAFE
+    on(url, json_encode({ success = true, data = grids }))
+    local found = search_art({ 'cover' }, 100).candidates
+    same(#asked, 2)
+    same(asked[2].url, url)
+    same(asked[2].auth_handle, 'handle-steamgriddb')
+    same(#found, 18)
+    same(found[1], { role = 'cover', asset_id = '1', source = 'steamgriddb', url = CDN .. '1.png',
+        thumb_url = CDN .. '1-small.jpg', width = 600, height = 800, mime = 'image/png', style = 'official',
+        score = 1, nsfw = false, humor = false, animated = false, epilepsy = false })
+    same(found[2].asset_id, '24')
+    same(#search_art({ 'cover' }, 2).candidates, 2)
+end)
+
+run_test('search_filters_before_truncating_and_keeps_each_role_separate', function()
+    prepare_art()
+    local icons = { art(1, 256, 256), art(2, 512, 128), art(3, 64, 64), art(4, 512, 512, 'blurred') }
+    icons[1].thumb = 'https://cdn2.steamgriddb.com.evil.test/thumb.png'
+    for _, key in ipairs({ 'nsfw', 'humor', 'epilepsy', 'animated' }) do
+        local bad = art(100 + #icons, 512, 512)
+        bad[key] = true
+        icons[#icons + 1] = bad
+    end
+    local tagged = art(89, 512, 512)
+    tagged.tags = { 'Meme' }
+    icons[#icons + 1] = tagged
+    local gif, moving = art(90, 512, 512), art(91, 512, 512)
+    gif.url, moving.type = CDN .. '90.gif', 'animated'
+    icons[#icons + 1] = gif
+    icons[#icons + 1] = moving
+    on(SGDB .. 'icons/game/12' .. SAFE, json_encode({ success = true, data = icons }))
+    on(SGDB .. 'heroes/game/12' .. SAFE, json_encode({ success = true, data = { art(7, 1920, 1080), art(99, 3840, 1240) } }))
+    on(SGDB .. 'logos/game/12' .. SAFE, json_encode({ success = true, data = { art(8, 900, 300, 'white'), art(100, 900, 300, 'black') } }))
+    local found = search_art({ 'background', 'logo', 'icon' }).candidates
+    same(#asked, 4)
+    same(#found, 3)
+    same(found[1].asset_id, '7')
+    same(found[2].asset_id, '8')
+    same(found[3].role, 'icon')
+    same(found[3].asset_id, '1')
+    same(found[3].thumb_url, nil)
+end)
+
+run_test('search_uses_strict_title_and_stops_on_a_rate_limit', function()
+    prepare_art()
+    row.sources = nil
+    on(SGDB .. 'search/autocomplete/Moonlit%20Harbor%202', '{"success":true,"data":[{"id":11,"name":"Moonlit Harbor"}]}')
+    same(search_art({ 'icon' }).reason, 'no_match')
+    same(#asked, 1)
+    web[2].body = '{"success":true,"data":[{"id":12,"name":"Moonlit Harbor II"}]}'
+    on(SGDB .. 'icons/game/12' .. SAFE, '{}', 429, { retry_after_ms = 17000 })
+    same(search_art({ 'icon' }).retry_after_s, 17)
+    same(#asked, 3)
+end)
+
 print("steamgriddb tests passed: " .. tostring(passed) .. "/" .. tostring(passed))

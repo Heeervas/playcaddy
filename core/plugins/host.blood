@@ -1,4 +1,4 @@
-/// Child-only Lua runtime. Entry defines library_sync, metadata_resolve,
+/// Child-only Lua runtime. Entry defines library_sync, metadata_resolve, media_search,
 /// action_invoke, job_run and ui_resolve, plus optional initialize, cancel
 /// and shutdown. Arguments and results are JSON strings, never Lua source.
 namespace playcaddy.plugins
@@ -18,6 +18,42 @@ priv layer Broker: lua.Host needs { Peer } {
         return [lua.Value.from_str(reply)]
     }
     fn print(_line: str) {}
+}
+
+/// The sole bookkeeping exception is the kit's pacing record. The parent
+/// still owns quota accounting across workers and checks every grant.
+priv fn search_call(request: std.json.Value, method: str, params: str) -> bool {
+    if method == "http.request" { return true }
+    let obj = std.json.decode<std.json.Value>(params) catch { std.json.Bad { .. } => return false }
+    if !valid_params(obj) { return false }
+    if method == "auth.request" {
+        return obj.get_view("interactive") is .Some(flag) && flag is .Bool(false) && obj.get_view("flow").is_none()
+    }
+    if method == "games.query" {
+        let .Some(id) = request.get_view("game_id") else { return false }
+        return request.get_view("game").is_none() && obj.get_view("game_id") is .Some(game) && game == id
+    }
+    if param(obj, "key") != "next_request" { return false }
+    if method == "kv.get" { return true }
+    if method != "kv.set" { return false }
+    let .Some(value) = obj.get_view("value") else { return false }
+    let .Object { keys, .. } = value else { return false }
+    if !valid_params(value) { return false }
+    for key in keys.view_of() {
+        if !(key is "at" | "asked") { return false }
+    }
+    if value.get_view("asked") is .Some(flag) && !(flag is .Bool(true)) { return false }
+    let .Some(at) = value.get_view("at") else { return false }
+    let now = if request.get_view("now_s") is .Some(t) { t.as_f64() ?? 0.0 } else { 0.0 }
+    at.as_f64() is .Some(due) && due >= now && due <= now + 86400.0
+}
+
+/// Restrict even direct host_call uses, only for the lifetime of this dispatch.
+priv layer Peer.Search(request: view std.json.Value): Peer needs { Peer } {
+    fn exchange(method: str, params: str) -> str fails { lua.Error } {
+        if !search_call(request, method, params) { fail lua.Error.host("not_now") }
+        Peer.exchange(method, params)?
+    }
 }
 
 priv struct Host {
@@ -50,7 +86,8 @@ priv fn invoke(mut h: Host, name: str, params: str) -> str needs { Peer } fails 
     } catch { _ => fail jsonrpc.RpcError.new(-32001, "Lua execution failed") }
     if value is .Nil { return "null" }
     let .Some(raw) = value.to_str() else { fail jsonrpc.RpcError.internal_error("expected JSON result") }
-    if raw.len() > MAX_LINE { fail jsonrpc.RpcError.internal_error("result too large") }
+    let limit: u64 = if name == "media_search" { 131_072 } else { MAX_LINE }
+    if raw.len() > limit { fail jsonrpc.RpcError.internal_error("result too large") }
     let result = std.json.decode<std.json.Value>(raw) catch { _ => fail jsonrpc.RpcError.internal_error("invalid JSON result") }
     std.json.encode(result)
 }
@@ -90,6 +127,7 @@ priv fn dispatch(mut h: Host, method: str, params: str, now_ms: i64) -> str need
     let name = match method {
         "library.sync" => "library_sync",
         "metadata.resolve" => "metadata_resolve",
+        "media.search" => provide { Peer.Search(obj) } { return invoke(mut h, "media_search", params)? },
         "action.invoke" => "action_invoke",
         "job.run" => "job_run",
         "ui.resolve" => "ui_resolve",
@@ -130,5 +168,56 @@ priv fn handle(mut h: Host, line: str, now_ms: i64) -> str needs { Peer } {
             if result.len() > MAX_LINE { return error_line(req.id, jsonrpc.RpcError.internal_error("response too large")) }
             result.to_str() ?? error_line(req.id, jsonrpc.RpcError.internal_error("invalid encoding"))
         },
+    }
+}
+
+@tag("lua_native")
+test "media.search dispatch blocks raw Lua writes outside provider pacing" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let manifest = parse_manifest(std.sys.Fs.read_text("plugins/steam-metadata/plugin.toml")?)?
+        std.sys.Stdio.Capture.feed_text("""
+            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1}}
+            {"jsonrpc":"2.0","id":2,"method":"media.search","params":{"game_id":7,"roles":["cover"]}}
+            {"jsonrpc":"2.0","id":3,"method":"shutdown"}
+
+            """)
+        run_plugin_host(manifest, """
+            function media_search(raw)
+                return caddy.media_search(raw, function(request)
+                    assert(request.game_id == 7)
+                    for _, method in ipairs({'media.import', 'games.propose', 'jobs.enqueue', 'kv.set'}) do
+                        local ok, why = pcall(host_call, method, '{"idempotency_key":"test","key":"other"}')
+                        assert(not ok and why == 'not_now')
+                    end
+                    for _, value in ipairs({'null', '{"at":90000}', '{"at":1,"other":true}'}) do
+                        local ok, why = pcall(host_call, 'kv.set', '{"idempotency_key":"test","key":"next_request","value":' .. value .. '}')
+                        assert(not ok and why == 'not_now')
+                    end
+                end)
+            end
+            """)?
+        let said = std.sys.Stdio.Capture.stdout_text()?
+        assert said.contains(r#""result":{"candidates":[],"ok":true}"#)
+        assert !said.contains("plugin:")
+    }
+}
+
+@tag("lua_native")
+test "media.search runs an opted-in provider with its quota and HTTP broker" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let manifest = parse_manifest(std.sys.Fs.read_text("plugins/steam-metadata/plugin.toml")?)?
+        assert manifest.activation_events.contains("media.search_requested.cover")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1}}
+{"jsonrpc":"2.0","id":2,"method":"media.search","params":{"now_s":100,"game_id":7,"roles":["cover"],"game":{"id":7,"sources":[{"plugin_id":"steam-library","store_game_id":"123"}]}}}
+{"jsonrpc":"2.0","id":"plugin:1","result":{}}
+{"jsonrpc":"2.0","id":"plugin:2","result":{"ok":true}}
+{"jsonrpc":"2.0","id":"plugin:3","result":{"status_code":200,"body":"{\"123\":{\"success\":true,\"data\":{\"steam_appid\":123}}}"}}
+{"jsonrpc":"2.0","id":3,"method":"shutdown"}
+"#)
+        run_plugin_host(manifest, std.sys.Fs.read_text("plugins/steam-metadata/src/main.lua")?)?
+        let said = std.sys.Stdio.Capture.stdout_text()?
+        assert said.contains("next_request") && said.contains("101.5")
+        assert said.contains("appids=123") && said.contains("/123/library_600x900_2x.jpg")
+        assert !said.contains("media.import") && !said.contains("games.propose") && !said.contains("logo.png")
     }
 }
