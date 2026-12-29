@@ -581,9 +581,12 @@ priv fn take_answer(mut app: AppRuntime, mut run: PluginRun, at: u64, result: st
                 let error = std.json.Cursor.new(result).str_or("error", "") ?? ""
                 if !error.is_empty() { diag(app.root, "job", "${job_context(run.manifest.id, job)} error=${job_error(error)}", true) }
             }
-            let line = plain_line(std.json.Cursor.new(result).str_or("message", "") ?? "")
+            let reply = std.json.Cursor.new(result)
+            let line = plain_line(reply.str_or("message", "") ?? "")
+            let skipped = outcome is .Success && (reply.str_or("status", "") ?? "") == "skipped"
+            if skipped { line = if line.is_empty() { "Omitido" } else { "Omitido: $line" } }
             if outcome is .Success && job.kind == "action.invoke" && !line.is_empty() { app.said = .Some(said_by(run.manifest.name, line)) }
-            close_job(mut app, run, job, outcome)?
+            close_job(mut app, run, job, outcome, if skipped { line } else { "" })?
         },
         .View(ask) => { for part in shown_parts(run.manifest, ask.slots[at], result) { run.parts.push(part.clone()) } },
     }
@@ -644,12 +647,12 @@ priv fn crash_run(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRun
     fail_run(mut app, mut run, mut runner, reason)?
 }
 
-priv fn close_job(mut app: AppRuntime, run: PluginRun, job: playcaddy.model.JobRecord, outcome: playcaddy.jobs.Outcome) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+priv fn close_job(mut app: AppRuntime, run: PluginRun, job: playcaddy.model.JobRecord, outcome: playcaddy.jobs.Outcome, note: str = "") needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     // What he pressed says how it ended where he is, not only in the list of activity.
     if job.kind == "action.invoke" && outcome is .Failure(why) { app.said = .Some(said_by(run.manifest.name, why)) }
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
-    end_job(mut db, run.manifest.id, job, run.refreshed, outcome)?
+    end_job(mut db, run.manifest.id, job, run.refreshed, outcome, note)?
     job_done(app.root, run.manifest.id, job, run.started, outcome)
     read_jobs(mut app, mut db)?
 }
@@ -658,9 +661,10 @@ priv fn close_job(mut app: AppRuntime, run: PluginRun, job: playcaddy.model.JobR
 priv fn said_by(name: str, text: str) -> str { if text.contains(name) { text.clone() } else { "$name: $text" } }
 
 /// A job that he cancelled in the meantime stays cancelled.
-priv fn end_job(mut db: bsqlite.Database, plugin: str, job: playcaddy.model.JobRecord, refreshed: bool, outcome: playcaddy.jobs.Outcome) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+priv fn end_job(mut db: bsqlite.Database, plugin: str, job: playcaddy.model.JobRecord, refreshed: bool, outcome: playcaddy.jobs.Outcome, note: str = "") needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     // A stale attempt is a job that he cancelled: there is nothing left to end.
     let _ = {
+        if !note.is_empty() { playcaddy.jobs.report_progress(mut db, job, 1, 1, note, std.time.wall_ns())? }
         if refresh_step(job) is .Some(step) { finish_refresh(mut db, job, outcome, step.clone(), refreshed)? }
         else { playcaddy.jobs.finish(mut db, job, outcome, std.time.wall_ns())? }
         true

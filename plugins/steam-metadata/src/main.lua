@@ -22,8 +22,10 @@ local function details(app)
     end
     local body = caddy.fetch({ url = STORE .. 'appdetails?l=english&cc=US&appids=' .. app }, keep)
     local record = body and body[app]
-    if type(record) ~= 'table' or record.success ~= true or type(record.data) ~= 'table' then
-        caddy.stop('Steam no tiene ficha de este juego; puede que ya no esté a la venta')
+    if not body or type(record) == 'table' and record.success == false then
+        caddy.skip('no_match', 'Steam no tiene ficha de este juego; puede que ya no esté a la venta')
+    elseif type(record) ~= 'table' or record.success ~= true or type(record.data) ~= 'table' then
+        caddy.stop('Steam ha contestado algo que no se entiende')
     elseif record.data.steam_appid ~= tonumber(app) then
         caddy.stop('Steam ha contestado con otro juego')
     end
@@ -34,7 +36,10 @@ local function search(name)
     local body = caddy.fetch({ url = STORE .. 'storesearch/?l=english&cc=US&term=' .. caddy.url_encode(name) },
         { items = true, type = true, name = true, id = true })
     local rows = {}
-    for _, item in ipairs(body and type(body.items) == 'table' and body.items or {}) do
+    if body and not caddy.is_list(body.items) then
+        caddy.stop('Steam ha contestado algo que no se entiende')
+    end
+    for _, item in ipairs(body and body.items or {}) do
         if item.type == 'app' and type(item.id) == 'number' and item.id > 0 and item.id <= 4294967295 and item.id % 1 == 0 then
             rows[#rows + 1] = { name = item.name, id = string.format('%d', item.id) }
         end
@@ -72,7 +77,7 @@ local function refresh(p)
     local app = caddy.store_id(game, 'steam-library')
     local link = not app and linked_app(game)
     if not app and not link and not caddy.metadata.on_pc(game) then
-        caddy.stop('Steam solo tiene juegos de PC, y este es de otra plataforma')
+        caddy.skip('not_applicable', 'Steam solo tiene juegos de PC, y este es de otra plataforma')
     end
     local found = not app and not link and caddy.metadata.choose(game, search).id
     local id = app or link or found
@@ -82,7 +87,7 @@ local function refresh(p)
         -- Steam says nothing of consoles, so a link in the copy for one is no mistake.
         caddy.metadata.check_title(game, { name = data.name, dates = { caddy.metadata.date(released.date) } }, found)
         if found and data.type ~= 'game' then
-            caddy.stop('lo que Steam tiene con ese nombre no es un juego')
+            caddy.skip('not_applicable', 'lo que Steam tiene con ese nombre no es un juego')
         end
     end
     return caddy.metadata.complete(game, {

@@ -62,6 +62,15 @@ test('only retry a miss and verify the full title on the returned record', funct
     end
 end)
 
+test('an empty search is a miss, a broken reply is not', function()
+    library({ id = 7, name = 'Moonlit Harbor' })
+    keys.rawg = true
+    on('https://api.rawg.io/api/games?', '{"results":[]}')
+    skips(press(ACTION), 'no_match', 'RAWG no tiene ningún juego que se llame exactamente así')
+    web[1].body = '{}'
+    fails(press(ACTION), 'RAWG ha contestado algo que no se entiende')
+end)
+
 test('what he sees', function()
     linked_game()
     same(view('game.context_actions').payload.actions[1].label, 'Traer los datos de RAWG')

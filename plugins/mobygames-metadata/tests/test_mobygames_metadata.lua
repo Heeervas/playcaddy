@@ -37,7 +37,7 @@ test('uses the year between two games of one name, or says that it is not clear'
     same(press(ACTION).ok, true)
     same(imported.cover, 'https://cdn.mobygames.com/covers/2.jpg')
     by_name(nil)
-    fails(press(ACTION), 'MobyGames tiene 2 juegos con ese nombre y no está claro cuál es el tuyo')
+    skips(press(ACTION), 'ambiguous', 'MobyGames tiene 2 juegos con ese nombre y no está claro cuál es el tuyo')
     same(row.description, nil)
 end)
 

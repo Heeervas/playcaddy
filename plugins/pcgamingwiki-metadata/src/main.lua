@@ -18,11 +18,14 @@ local FACTS = {
 
 local function page_text(title)
     local body = caddy.fetch({ url = API .. 'parse&prop=wikitext&redirects=1&page=' .. title },
-        { parse = true, title = true, wikitext = true, ['*'] = true })
+        { parse = true, title = true, wikitext = true, ['*'] = true, error = true, code = true })
+    if not body or type(body.error) == 'table' and body.error.code == 'missingtitle' then
+        caddy.skip('no_match', 'PCGamingWiki no tiene página de este juego')
+    end
     local page = body and body.parse
     local text = type(page) == 'table' and type(page.wikitext) == 'table' and page.wikitext['*']
     if type(text) ~= 'string' then
-        caddy.stop('PCGamingWiki no tiene página de este juego')
+        caddy.stop('PCGamingWiki ha contestado algo que no se entiende')
     end
     return page.title, text
 end
@@ -31,7 +34,10 @@ local function search(name)
     local body = caddy.fetch({ url = API .. 'query&list=search&srnamespace=0&srlimit=10&srprop=&srsearch=' .. caddy.url_encode(name) },
         { query = true, search = true, title = true })
     local rows = {}
-    for _, item in ipairs(body and type(body.query) == 'table' and body.query.search or {}) do
+    if body and (type(body.query) ~= 'table' or not caddy.is_list(body.query.search)) then
+        caddy.stop('PCGamingWiki ha contestado algo que no se entiende')
+    end
+    for _, item in ipairs(body and body.query.search or {}) do
         rows[#rows + 1] = { name = item.title }
     end
     return rows
@@ -78,7 +84,7 @@ end
 -- The page names the app it is about, so another Steam game is never taken for this one.
 local function check(game, title, box, by_link)
     if not string.find(box, '{{Infobox game', 1, true) then
-        caddy.stop('PCGamingWiki no tiene página de este juego')
+        caddy.skip('no_match', 'PCGamingWiki no tiene página de este juego')
     end
     local app, theirs = caddy.store_id(game, 'steam-library'), string.match(box, '|steam appid *= *(%d+)')
     if app and theirs then
@@ -94,7 +100,7 @@ end
 local function refresh(p)
     local game = caddy.game(p)
     if not caddy.metadata.on_pc(game) then
-        caddy.stop('PCGamingWiki solo tiene juegos de PC, y este es de otra plataforma')
+        caddy.skip('not_applicable', 'PCGamingWiki solo tiene juegos de PC, y este es de otra plataforma')
     end
     local link = caddy.linked(game, '^https?://www%.pcgamingwiki%.com/wiki/([^?#]+)$')
     local title, text = page_text(link and caddy.url_encode((link:gsub('%%(%x%x)', function(hex)

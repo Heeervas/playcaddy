@@ -116,7 +116,12 @@ test('search and detail pages must agree on initials and every sequel number', f
                 caddy.metadata.check_title(request.game, theirs)
                 return { ok = true }
             end
-            same(press('x').ok, matches, ours .. ' / ' .. theirs)
+            local reply = press('x')
+            if search and not matches then
+                same({ reply.ok, reply.status, reply.reason }, { true, 'skipped', 'no_match' }, ours .. ' / ' .. theirs)
+            else
+                same(reply.ok, matches, ours .. ' / ' .. theirs)
+            end
         end
     end
     for _, title in ipairs({ 'Grand Theft Auto VI', 'Grand Theft Auto 6', 'GTA6' }) do
@@ -211,6 +216,20 @@ test('what is found by a link is measured like what is found by its name', funct
     same(check({ year = '2006' }, { name = 'Prey' }), true, 'they do not say it')
     same(check({ platforms = json_array({ 'Microsoft Xbox 360' }) }, new), false, 'another machine')
     same(check({ year = '2017', platforms = json_array({ 'Microsoft Xbox 360', 'PC (Windows)' }) }, new), true)
+end)
+
+test('platform aliases select the right release without guessing when the platform is missing', function()
+    local rows = { { name = 'Faro', platforms = { 'PlayStation 5' } }, { name = 'Faro', platforms = { 'PC (Windows)' } } }
+    library({ id = 7, name = 'Faro' })
+    work = function(request)
+        local chosen = caddy.metadata.choose(request.game, rows)
+        return { ok = true, platform = chosen.platforms[1] }
+    end
+    skips(press('x'), 'ambiguous', 'Faro tiene 2 juegos con ese nombre y no está claro cuál es el tuyo')
+    row.platforms = json_array({ 'PS5' })
+    same(press('x').platform, 'PlayStation 5')
+    row.platforms = json_array({ 'Windows' })
+    same(press('x').platform, 'PC (Windows)')
 end)
 
 test('of two pauses the longer one stays', function()

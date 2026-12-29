@@ -25,7 +25,9 @@ local function names(list, wanted)
 end
 
 local function query(handle, text)
-    return caddy.fetch({ url = 'https://api.igdb.com/v4/games', method = 'POST', auth_handle = handle, body = FIELDS .. text }, KEEP) or {}
+    local rows = caddy.fetch({ url = 'https://api.igdb.com/v4/games', method = 'POST', auth_handle = handle, body = FIELDS .. text }, KEEP)
+    if rows and not caddy.is_list(rows) then caddy.stop('IGDB ha contestado algo que no se entiende') end
+    return rows or {}
 end
 
 local function image(item, size)
@@ -71,7 +73,7 @@ local function refresh(p)
     local found
     if slug then
         found = query(handle, ' where slug = "' .. slug .. '"; limit 1;')[1]
-            or caddy.stop('IGDB ya no tiene el juego al que lleva el enlace')
+            or caddy.skip('no_match', 'IGDB ya no tiene el juego al que lleva el enlace')
         if found.slug ~= slug then
             caddy.stop('IGDB ha contestado con otro juego')
         end

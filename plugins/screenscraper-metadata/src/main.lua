@@ -54,7 +54,9 @@ local function refresh(p)
     local handle = caddy.key('screenscraper')
     local found = caddy.metadata.choose(game, function(name)
         local body = caddy.fetch({ url = API .. caddy.url_encode(name), auth_handle = handle }, KEEP)
-        return rows_of(list(body and list(body.response).jeux))
+        local games = body and list(body.response).jeux
+        if body and not caddy.is_list(games) then caddy.stop('ScreenScraper ha contestado algo que no se entiende') end
+        return rows_of(games or {})
     end).item
     local genres, released = {}, nil
     for _, genre in ipairs(list(found.genres)) do

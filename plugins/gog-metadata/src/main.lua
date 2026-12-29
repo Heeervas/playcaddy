@@ -19,11 +19,13 @@ local function catalog(title)
     local body = caddy.fetch({ url = 'https://catalog.gog.com/v1/catalog?limit=10&page=1&productType=in:game,pack&query=like:'
         .. caddy.url_encode(title) }, CATALOG_KEEP)
     local rows = {}
-    for _, item in ipairs(body and type(body.products) == 'table' and body.products or {}) do
+    if body and not caddy.is_list(body.products) then
+        caddy.stop('GOG ha contestado algo que no se entiende')
+    end
+    for _, item in ipairs(body and body.products or {}) do
         local id = string.match(tostring(item.id), '^%d+$')
-        if id then
-            rows[#rows + 1] = { id = id, name = item.title, dates = { item.releaseDate }, item = item }
-        end
+        if not id then caddy.stop('GOG ha contestado algo que no se entiende') end
+        rows[#rows + 1] = { id = id, name = item.title, dates = { item.releaseDate }, item = item }
     end
     return rows
 end
@@ -67,14 +69,14 @@ local function refresh(p)
     local searched = not id and not link
     if searched then
         if not caddy.metadata.on_pc(game) then
-            caddy.stop('GOG solo tiene juegos de PC, y este es de otra plataforma')
+            caddy.skip('not_applicable', 'GOG solo tiene juegos de PC, y este es de otra plataforma')
         end
         local row = caddy.metadata.choose(game, catalog)
         id, item = row.id, row.item
     end
     local product = caddy.fetch({ url = 'https://api.gog.com/products/' .. (id or link) .. '?expand=description&locale=en-US' }, PRODUCT_KEEP)
     if not product then
-        caddy.stop('GOG ya no tiene ficha de este juego')
+        caddy.skip('no_match', 'GOG ya no tiene ficha de este juego')
     elseif product.id ~= tonumber(id or link) then
         caddy.stop('GOG ha contestado con otro juego')
     elseif link or searched then

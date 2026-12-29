@@ -118,7 +118,7 @@ test('no page', function()
     linked_game()
     web = {}
     on('https://www.pcgamingwiki.com/', '{"error":{"code":"missingtitle","info":"x"}}')
-    fails(press(ACTION), 'PCGamingWiki no tiene página de este juego')
+    skips(press(ACTION), 'no_match', 'PCGamingWiki no tiene página de este juego')
 end)
 
 test('only a PC game has the button', function()
@@ -126,7 +126,7 @@ test('only a PC game has the button', function()
     same(view('game.context_actions').payload.actions[1].label, 'Ver qué admite en PC según PCGamingWiki')
     row.platforms = json_array({ 'Nintendo Switch' })
     same(view('game.context_actions'), nil)
-    fails(press(ACTION), 'PCGamingWiki solo tiene juegos de PC, y este es de otra plataforma')
+    skips(press(ACTION), 'not_applicable', 'PCGamingWiki solo tiene juegos de PC, y este es de otra plataforma')
     same(view('settings.pcgamingwiki-metadata').payload.rows[1].value, 'Todavía ninguna')
 end)
 
@@ -147,7 +147,7 @@ test('a page that is not of a game gives nothing, and never a link', function()
     row.links, web = nil, {}
     on('https://www.pcgamingwiki.com/w/api.php?format=json&action=query', '{"query":{"search":[{"title":"Moonlit Harbor 2"}]}}')
     on('https://www.pcgamingwiki.com/w/api.php?format=json&action=parse', parsed('Moonlit Harbor 2', "'''Moonlit Harbor 2''' may refer to:\n* [[A]]\n"))
-    same(press(ACTION).ok, false)
+    skips(press(ACTION), 'no_match', 'PCGamingWiki no tiene página de este juego')
     same(row.links, nil)
 end)
 
