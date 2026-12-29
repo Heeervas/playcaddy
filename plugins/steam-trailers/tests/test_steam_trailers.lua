@@ -29,6 +29,32 @@ test('brings the short clip of the video that Steam puts first', function()
     same(imported.microtrailer, CLIP:format(4))
 end)
 
+test('Cyberpunk: two highlighted clips are missing, the third works', function()
+    library(owned(7, '1091500'))
+    on(DETAILS .. '1091500', movies('1091500', -1, 257474177, 257474177, 257472812, 257081132))
+    local tried = {}
+    refused['media.import'] = function(p)
+        tried[#tried + 1] = p.url
+        if #tried < 3 then return 'not_found' end
+    end
+    same(press(ONE).ok, true)
+    same(tried, { CLIP:format(257474177), CLIP:format(257472812), CLIP:format(257081132) })
+    same(imported.microtrailer, CLIP:format(257081132))
+end)
+
+test('only clip-specific refusals try another movie and at most three', function()
+    for reason, count in pairs({ bad_media = 3, too_large = 3, offline = 1, cancelled = 1, rate_limited = 1, permission_denied = 1 }) do
+        shown(movies('990001', 1, 2, -3, -4))
+        local tried = 0
+        refused['media.import'] = function()
+            tried = tried + 1
+            return reason
+        end
+        same(press(ONE).ok, false)
+        same(tried, count, reason)
+    end
+end)
+
 test('a game of another store is found by the link to its page in Steam', function()
     library({ id = 7, name = 'Moonlit Harbor 2', links = json_array({ { name = 'Steam', url = 'https://store.steampowered.com/app/990001/Moonlit/' } }) })
     on(DETAILS .. '990001', movies('990001', 5))
@@ -147,6 +173,21 @@ test('without the web it stops and says so, and another press goes on with those
     press(ALL)
     same(work().ok, true)
     same(rows_shown(), { '3', '0' })
+end)
+
+test('the library uses runner-ups too and kept files are not new downloads', function()
+    shelve(2)
+    web[1].body = movies('1001', 1, 3)
+    local put = METHODS['media.import']
+    METHODS['media.import'] = function(p)
+        if p.game_id == 2 then return { ok = true, kept = true } end
+        if p.url == CLIP:format(1) then error('bad_media', 0) end
+        return put(p)
+    end
+    press(ALL)
+    same(work().ok, true)
+    same(brought[1], CLIP:format(3))
+    same(rows_shown(), { '1', '0' })
 end)
 
 test('nothing is missing', function()

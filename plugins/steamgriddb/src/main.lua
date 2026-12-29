@@ -417,7 +417,7 @@ local function refused(method, reply, err)
         return tostring(reply.error)
     end
     for _, flag in ipairs(FLAGS) do
-        if reply[flag] == false then
+        if reply[flag] == false and not (flag == 'imported' and reply.kept == true) then
             return 'PlayCaddy no lo ha aceptado'
         end
     end
@@ -462,7 +462,21 @@ end
 -- Artwork filtering and ranking
 -- ============================================================================
 
-local STYLE = { alternate = 2, white_logo = 2, white = 2, official = 2, black = 0, material = 0, blurred = 0, no_logo = 0 }
+local STYLE = { alternate = 2, white_logo = 2, white = 2, official = 2 }
+local VETO = { material = true, blurred = true, no_logo = true, humor = true, nsfw = true, epilepsy = true, animated = true }
+local FLAGS_TO_AVOID = { "nsfw", "epilepsy", "humor", "animated" }
+
+local function excluded(item, kind, style)
+    if VETO[style] or kind == "logo" and style == "black" or tostring(item.type):lower() == "animated" then return true end
+    for _, key in ipairs(FLAGS_TO_AVOID) do
+        local flag = item[key]
+        if flag and flag ~= 0 and flag ~= "0" and flag ~= "false" then return true end
+    end
+    for _, tag in ipairs(type(item.tags) == "table" and item.tags or {}) do
+        if type(tag) == "string" and VETO[tag:lower()] then return true end
+    end
+    return false
+end
 
 -- A banner is never a cover, even if it's the only result. Prefer exact PlayCaddy slot ratios:
 -- 600x900 vertical covers, 16:9..2.5:1 widescreen heroes, and landscape transparent PNG logos.
@@ -476,14 +490,12 @@ local function shape_rank(kind, w, h)
             return w > h and 2 or 1
         end
         return 1
-    elseif w <= 0 or h <= 0 then
-        return nil
     elseif kind == "hero" then
-        if w > h then
+        if w >= 1000 and h >= 500 and w > h then
             local r = w / h
             return (r >= 1.55 and r <= 2.5) and 2 or 1
         end
-    elseif w < h then
+    elseif w >= 400 and h >= 600 and w < h then
         if w == 600 and h == 900 then
             return 3
         end
@@ -494,23 +506,27 @@ end
 -- Compare tiers, not weighted sums: even thousands of votes cannot buy a better format or shape.
 local function score_asset(item, kind)
     local w, h = tonumber(item.width) or 0, tonumber(item.height) or 0
+    local style = string.lower(tostring(item.style or ""))
+    if excluded(item, kind, style) then return nil end
+    if kind == "logo" and (item.width ~= nil and w < 300 or item.height ~= nil and h < 80) then return nil end
     local shape = shape_rank(kind, w, h)
     if not shape then
         return nil
     end
     local mime = string.lower(tostring(item.mime or ""))
-    if kind == "logo" and (mime == "image/jpeg" or mime == "image/jpg") then
-        return nil
-    end
-    local format_ok = kind == "logo" and mime == "image/png" or (mime == "image/png" or mime == "image/jpeg")
-    local still = item.animated ~= true and item.type ~= "animated" and format_ok
+    local url = item.url:lower()
+    local ext = match(url, "%.(%w+)%?") or match(url, "%.(%w+)$")
+    if ext == "gif" or ext == "webm" or ext == "apng" or ext == "mp4" then return nil end
+    if mime ~= "" and mime ~= "image/png" and mime ~= "image/jpeg" and mime ~= "image/jpg" and mime ~= "image/webp" then return nil end
+    if kind == "logo" and (mime == "image/jpeg" or mime == "image/jpg" or ext == "jpg" or ext == "jpeg") then return nil end
+    local preferred = mime == "image/png" or mime == "image/jpeg"
     local votes = tonumber(item.upvotes)
     if votes then
         votes = votes - (tonumber(item.downvotes) or 0)
     else
         votes = tonumber(item.score) or 0
     end
-    return { still and 1 or 0, shape, STYLE[item.style] or 1, votes, w * h, -(tonumber(item.id) or 0) }
+    return { preferred and 1 or 0, shape, STYLE[style] or 1, votes, w * h, -(tonumber(item.id) or 0) }
 end
 
 local function better(score, best)
@@ -525,18 +541,30 @@ local function better(score, best)
     return false
 end
 
--- Only the winner is needed, so keep the maximum in one pass rather than sorting the whole response.
-local function pick_best_asset(items, kind)
-    local best, best_score
+-- Keep only the best three distinct downloads, in order, without sorting the whole response.
+local function pick_top_assets(items, kind)
+    local top, scores = {}, {}
     for _, item in ipairs(type(items) == "table" and items or {}) do
-        if type(item) == "table" and item.nsfw ~= true and item.epilepsy ~= true and item.humor ~= true then
+        if type(item) == "table" and is_allowed_https_url(item.url) then
             local score = score_asset(item, kind)
-            if score and better(score, best_score) and is_allowed_https_url(item.url) then
-                best, best_score = item, score
+            if score and better(score, scores[3]) then
+                local pos = 1
+                for i, other in ipairs(top) do
+                    if item.url == other.url or item.id and item.id == other.id then
+                        pos = nil
+                        break
+                    end
+                    if not better(score, scores[i]) then pos = i + 1 end
+                end
+                if pos then
+                    table.insert(top, pos, item)
+                    table.insert(scores, pos, score)
+                    top[4], scores[4] = nil, nil
+                end
             end
         end
     end
-    return best
+    return top
 end
 
 local function pick_autocomplete_match(candidates, query_title)
@@ -558,9 +586,11 @@ end
 local GAME_KEEP = { success = true, data = true, id = true, name = true }
 local ASSET_KEEP = {
     success = true, data = true, id = true, url = true, mime = true, width = true, height = true,
-    style = true, animated = true, type = true,
+    style = true, animated = true, type = true, tags = true,
     score = true, upvotes = true, downvotes = true, nsfw = true, epilepsy = true, humor = true,
 }
+
+local STOP = { cancelled = true, rate_limited = true, permission_denied = true, offline = true }
 
 -- What an HTTP answer of SteamGridDB means for him.
 local function http_reason(status)
@@ -586,15 +616,17 @@ local function sgdb_get(path, handle, keep)
         auth_handle = handle,
     }))
     if not ok then
-        return nil, "no se pudo hablar con SteamGridDB"
+        return nil, "no se pudo hablar con SteamGridDB", STOP[raw] and raw or nil
     end
     local reply, err = decode_http(raw, keep)
     if not reply then
         return nil, err
     end
     local code = tonumber(reply.status_code or reply.status) or 200
-    if code == 401 or code == 403 then
-        return nil, http_reason(code)
+    if code == 429 then
+        return nil, http_reason(code), "rate_limited"
+    elseif code == 401 or code == 403 then
+        return nil, http_reason(code), "permission_denied"
     elseif code == 404 then
         return { success = false }
     elseif code < 200 or code >= 300 then
@@ -657,9 +689,9 @@ local function resolve_sgdb_game(game, handle)
 
     -- 1. Direct lookup via Steam AppID
     if is_digits(steam_appid) then
-        local doc, err = sgdb_get("/games/steam/" .. steam_appid, handle, GAME_KEEP)
+        local doc, err, reason = sgdb_get("/games/steam/" .. steam_appid, handle, GAME_KEEP)
         if err then
-            return nil, "failed", err
+            return nil, "failed", err, reason
         end
         if doc and doc.success == true and type(doc.data) == "table" and tonumber(doc.data.id) ~= nil then
             return {
@@ -676,9 +708,9 @@ local function resolve_sgdb_game(game, handle)
         return nil, "not_found", "el juego no tiene nombre"
     end
     for _, query in ipairs(caddy.metadata.search_names({ name = title })) do
-        local doc, err = sgdb_get("/search/autocomplete/" .. url_encode(query), handle, GAME_KEEP)
+        local doc, err, reason = sgdb_get("/search/autocomplete/" .. url_encode(query), handle, GAME_KEEP)
         if err then
-            return nil, "failed", err
+            return nil, "failed", err, reason
         end
         local matched = doc.success == true and pick_autocomplete_match(doc.data, title)
         if matched then
@@ -726,7 +758,7 @@ end
 
 local function import_asset(asset, role, game_id, game_key)
     local asset_id = tostring(asset.id or "0")
-    local err = refused("media.import", call("media.import", {
+    local reply, why = call("media.import", {
         idempotency_key = "steamgriddb:media:" .. game_key .. ":" .. role .. ":" .. asset_id,
         game_id = game_id,
         role = role,
@@ -738,13 +770,32 @@ local function import_asset(asset, role, game_id, game_key)
         width = tonumber(asset.width),
         height = tonumber(asset.height),
         replace_policy = "atomic_new_file",
-    }))
-    if err then
-        return nil, "no se pudo guardar una imagen: " .. err
+    })
+    if type(reply) == "table" and tonumber(reply.status_code or reply.status) == 429 then return nil, "rate_limited" end
+    local kept = type(reply) == "table" and reply.kept == true
+    local err = refused("media.import", reply, why)
+    if err then return nil, err end
+    return kept and "kept" or "imported"
+end
+
+local UNUSABLE = { not_found = true, bad_media = true, too_large = true }
+
+local function save_role(assets, role, game_id, game_key)
+    local last
+    for _, asset in ipairs(assets) do
+        if STATE.cancelled then return nil, "cancelled" end
+        local outcome, reason = import_asset(asset, role, game_id, game_key)
+        if outcome then return asset, outcome end
+        if not UNUSABLE[reason] then return nil, reason end
+        last = reason
     end
+    return nil, last
+end
+
+local function receipt(asset, role)
     return {
         role = role,
-        asset_id = asset_id,
+        asset_id = tostring(asset.id or "0"),
         url = asset.url,
         width = tonumber(asset.width),
         height = tonumber(asset.height),
@@ -769,39 +820,54 @@ local function fetch_artwork_for_game(params)
     end
 
     report_progress(job_id, 1, 5, "running", "Buscando el juego en SteamGridDB")
-    local sgdb_game, lookup_status, lookup_err = resolve_sgdb_game(game, handle)
+    local sgdb_game, lookup_status, lookup_err, lookup_reason = resolve_sgdb_game(game, handle)
     if not sgdb_game then
         report_progress(job_id, 5, 5, "failed", "No se encontraron imágenes: " .. lookup_err,
             lookup_status == "not_found" and "NOT_FOUND" or "LOOKUP_FAILED")
-        return { ok = false, status = lookup_status, error = lookup_err, imported = json_array() }
+        return { ok = false, status = lookup_status, error = lookup_err, reason = lookup_reason, imported = json_array() }
     end
 
-    local errors, selected, fetch_failures = json_array(), {}, 0
+    local errors, candidates, selected = json_array(), {}, {}
+    local fetch_failures, stopped = 0, nil
     for i, art in ipairs(ARTWORK) do
         if STATE.cancelled then
             report_progress(job_id, i, 5, "cancelled", "Cancelado")
             return { ok = false, status = "cancelled", cancelled = true, imported = json_array() }
         end
         report_progress(job_id, i + 1, 5, "running", "Buscando " .. art.label .. " de " .. sgdb_game.name)
-        local doc, err = sgdb_get("/" .. art.list .. "/game/" .. sgdb_game.id .. "?" .. art.dimensions
-            .. "nsfw=false&humor=false&epilepsy=false", handle, ASSET_KEEP)
+        local doc, err, reason = sgdb_get("/" .. art.list .. "/game/" .. sgdb_game.id .. "?" .. art.dimensions
+            .. "types=static&nsfw=false&humor=false&epilepsy=false", handle, ASSET_KEEP)
         if err then
             fetch_failures = fetch_failures + 1
             errors[#errors + 1] = "no se pudieron pedir " .. art.label .. ": " .. err
+            if STOP[reason] then
+                stopped = reason
+                break
+            end
         elseif doc.success == true then
-            selected[art.role] = pick_best_asset(doc.data, art.kind)
+            candidates[art.role] = pick_top_assets(doc.data, art.kind)
         end
     end
 
-    local imported, attempts = json_array(), 0
+    local imported, kept = json_array(), json_array()
     local game_id = params.game_id or game.id
     for _, art in ipairs(ARTWORK) do
-        local asset = selected[art.role]
-        if asset and params.apply ~= false and not STATE.cancelled then
-            attempts = attempts + 1
-            local done, err = import_asset(asset, art.role, game_id, tostring(game_id or sgdb_game.id))
-            imported[#imported + 1] = done
-            errors[#errors + 1] = err
+        if stopped then break end
+        local role = art.role
+        local assets = candidates[role]
+        if assets and assets[1] then
+            selected[role] = assets[1]
+            if params.apply ~= false then
+                local asset, outcome = save_role(assets, role, game_id, tostring(game_id or sgdb_game.id))
+                if asset then
+                    selected[role] = asset
+                    local list = outcome == "kept" and kept or imported
+                    list[#list + 1] = receipt(asset, role)
+                else
+                    errors[#errors + 1] = "no se pudo guardar una imagen: " .. outcome
+                    if STOP[outcome] then stopped = outcome end
+                end
+            end
         end
     end
 
@@ -815,13 +881,22 @@ local function fetch_artwork_for_game(params)
             logo = describe(selected.logo),
         },
         imported = imported,
+        kept = kept,
+        reason = stopped,
         warnings = errors,
         errors = errors,
     }
     local failure, code
-    if fetch_failures == #ARTWORK then
+    if stopped == "cancelled" then
+        result.ok, result.status, result.cancelled, result.error = false, "cancelled", true, "Cancelado"
+        return result
+    elseif stopped then
+        result.ok, result.status, result.error = false, "failed", errors[#errors]
+        report_progress(job_id, 5, 5, "failed", result.error)
+        return result
+    elseif fetch_failures == #ARTWORK then
         failure, code = "SteamGridDB no dio imágenes de ", "ARTWORK_FETCH_FAILED"
-    elseif attempts > 0 and #imported == 0 then
+    elseif params.apply ~= false and next(selected) and #errors > 0 and #imported == 0 then
         failure, code = "No se pudo guardar ninguna imagen de ", "MEDIA_IMPORT_FAILED"
     end
     if failure then
@@ -928,6 +1003,7 @@ function job_run(params_json)
                 else
                     succeeded_count = succeeded_count + 1
                 end
+                if STOP[res.reason] or res.cancelled then break end
             end
         end
         local all_failed = (#results > 0) and (succeeded_count == 0) and (partial_count == 0)
@@ -980,7 +1056,7 @@ _STEAMGRIDDB = {
     json_decode = json_decode,
     url_encode = url_encode,
     is_allowed_https_url = is_allowed_https_url,
-    pick_best_asset = pick_best_asset,
+    pick_top_assets = pick_top_assets,
     pick_autocomplete_match = pick_autocomplete_match,
     resolve_steam_appid = resolve_steam_appid,
 }

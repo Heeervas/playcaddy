@@ -42,6 +42,23 @@ test('uses the platform and the year between games of one name', function()
     same(row.release_date, '2021-04-08')
 end)
 
+test('tries the expanded name and chooses a wide HD artwork near 16:9', function()
+    library({ id = 7, name = 'GTA VI' })
+    keys.twitch = true
+    on('https://api.igdb.com/v4/games', '[]')
+    refused['http.request'] = function(p)
+        if p.body:find('search "Grand Theft Auto VI";', 1, true) then
+            web[1].body = '[{"name":"Grand Theft Auto VI","artworks":['
+                .. '{"image_id":"portrait","width":1600,"height":2400},{"image_id":"low","width":640,"height":360},'
+                .. '{"image_id":"wide","width":3000,"height":1000},{"image_id":"hd","width":1920,"height":1080}]}]'
+        end
+    end
+    same(press(ACTION).ok, true)
+    same(#asked, 2)
+    assert(asked[1].body:find('artworks.width,artworks.height', 1, true))
+    same(imported.background, 'https://images.igdb.com/igdb/image/upload/t_1080p/hd.jpg')
+end)
+
 test('nothing found', function()
     linked_game()
     row.links, web = nil, {}

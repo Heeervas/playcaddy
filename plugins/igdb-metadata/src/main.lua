@@ -3,12 +3,12 @@
 caddy.service('IGDB', 0.25)
 
 local FIELDS = 'fields name,slug,url,summary,first_release_date,aggregated_rating,rating,cover.image_id,artworks.image_id,'
-    .. 'genres.name,franchises.name,platforms.name,release_dates.y,'
+    .. 'artworks.width,artworks.height,genres.name,franchises.name,platforms.name,release_dates.y,'
     .. 'involved_companies.developer,involved_companies.publisher,involved_companies.company.name;'
 
 local KEEP = {
     name = true, slug = true, url = true, summary = true, first_release_date = true, aggregated_rating = true, rating = true,
-    cover = true, artworks = true, image_id = true, genres = true, franchises = true, platforms = true,
+    width = true, height = true, cover = true, artworks = true, image_id = true, genres = true, franchises = true, platforms = true,
     release_dates = true, y = true, involved_companies = true, developer = true, publisher = true, company = true,
 }
 
@@ -33,6 +33,28 @@ local function image(item, size)
     return id and 'https://images.igdb.com/igdb/image/upload/' .. size .. '/' .. id .. '.jpg' or nil
 end
 
+-- Prefer HD, then the least cropping to 16:9. Older records may have no dimensions.
+local function background(artworks)
+    local best, distance, width, unknown
+    local hd = false
+    for _, art in ipairs(type(artworks) == 'table' and artworks or {}) do
+        local url = image(art, 't_1080p')
+        if url then
+            local w, h = tonumber(art.width), tonumber(art.height)
+            if w and h and w > h and h > 0 then
+                local is_hd, delta = w >= 1280, math.abs(w / h - 16 / 9)
+                local closer = not best or delta < distance or delta == distance and w > width
+                if is_hd and not hd or is_hd == hd and closer then
+                    best, distance, width, hd = url, delta, w, is_hd
+                end
+            elseif not w or not h then
+                unknown = unknown or url
+            end
+        end
+    end
+    return best or unknown
+end
+
 -- A game of IGDB as `caddy.metadata` compares it.
 local function row_of(item)
     local dates = {}
@@ -55,12 +77,14 @@ local function refresh(p)
         end
         caddy.metadata.check_title(game, row_of(found))
     else
-        local rows = {}
-        local title = game.name:gsub('["\\%c]', ' ')
-        for _, item in ipairs(query(handle, ' search "' .. title .. '"; limit 20;')) do
-            rows[#rows + 1] = row_of(item)
-        end
-        found = caddy.metadata.choose(game, rows).item
+        found = caddy.metadata.choose(game, function(name)
+            local rows = {}
+            local title = name:gsub('["\\%c]', ' ')
+            for _, item in ipairs(query(handle, ' search "' .. title .. '"; limit 20;')) do
+                rows[#rows + 1] = row_of(item)
+            end
+            return rows
+        end).item
     end
     local released = tonumber(found.first_release_date)
     local day, month, year = string.match(released and caddy.day(released) or '', '^(%d+)/(%d+)/(%d+)$')
@@ -74,7 +98,7 @@ local function refresh(p)
         links = found.url and { { name = 'IGDB', url = found.url } } or nil,
         pictures = {
             cover = image(found.cover, 't_cover_big_2x'),
-            background = image(type(found.artworks) == 'table' and found.artworks[1], 't_1080p'),
+            background = background(found.artworks),
         },
     })
 end

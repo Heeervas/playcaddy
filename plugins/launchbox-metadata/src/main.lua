@@ -39,7 +39,7 @@ end
 -- The names after a heading such as "Developers".
 local function field(page, heading)
     local out = {}
-    local start = string.find(page, '> ' .. heading .. ' </dt>', 1, true)
+    local start = string.find(page, '>%s*' .. heading .. '%s*</dt>')
     local stop_at = start and string.find(page, '</dd>', start, true)
     for name in (stop_at and string.sub(page, start, stop_at) or ''):gmatch('>([^<>]+)</a>') do
         out[#out + 1] = plain(name)
@@ -47,7 +47,7 @@ local function field(page, heading)
     return out
 end
 
--- The description, and the rest of the page: the names and the pictures come after it, and it can be long.
+-- The description can be long. Company names and genres come after it.
 local function overview(page)
     local start = string.find(page, 'id="overview"', 1, true)
     local stop_at = start and string.find(page, '<dl', start, true)
@@ -60,14 +60,95 @@ local function overview(page)
     return #out > 0 and table.concat(out) or nil, string.sub(page, stop_at or 1)
 end
 
--- The first picture of a kind; the page names it in the picture's own description.
-local function picture(page, kind)
+local IMAGES, R2 = 'images.launchbox-app.com', 'gamesdb-images.launchbox-app.com'
+local FORMATS = { jpg = true, jpeg = true, png = true, webp = true }
+local ROLES = { ['Box - Front'] = 'cover', ['Fanart - Background'] = 'background', ['Clear Logo'] = 'logo' }
+
+local function image_url(host, file)
+    if host ~= IMAGES and host ~= R2 then return nil end
+    local extension = file:match('^[%w_%-]+%.(%w+)$')
+    if extension and FORMATS[extension:lower()] then return 'https://' .. host .. '/' .. file end
+end
+
+-- Only older pages without a Nuxt payload use the gallery directly.
+local function gallery(page, kind)
     local mark = string.find(page, ' - ' .. kind .. ' (', 1, true)
     local host, path = nil, nil
     if mark then
         host, path = string.match(string.sub(page, math.max(1, mark - 600), mark), '.*<img src="https://([%w%-%.]+)/+([%w%-_%.]+)"')
     end
-    return host and 'https://' .. host .. '/' .. path or nil
+    return image_url(host, path)
+end
+
+local IMAGE_FIELDS = {
+    imageTypeName = true, regionName = true, fullGameImageFileName = true,
+    fullGameImageWidth = true, fullGameImageHeight = true,
+}
+
+-- Nuxt's object members are zero-based references, not dimensions or filenames themselves.
+-- Resolve only scalar slots, never traverse the graph (it may contain cycles).
+local function scalar(data, index, kind)
+    if type(index) == 'number' and index >= 0 and index < #data and index % 1 == 0 then
+        local value = data[index + 1]
+        if type(value) == kind then return value end
+    end
+end
+
+local function quality(role, w, h, file)
+    if not w or not h or w <= 0 or h <= 0 or w > 65535 or h > 65535 or w % 1 ~= 0 or h % 1 ~= 0 then return nil end
+    local ratio = w / h
+    if role == 'cover' then
+        if w < 400 then return nil end
+        if ratio >= 0.65 and ratio <= 0.80 then return 3 end
+        return w < h and 2 or 1
+    elseif role == 'background' then
+        if w < 800 or w <= h then return nil end
+        local hd = w >= 1280 and h >= 720
+        if math.abs(ratio - 16 / 9) < 0.1 then return hd and 4 or 2 end
+        return hd and 3 or 1
+    end
+    return (w > h and 2 or 0) + (file:lower():match('%.png$') and 1 or 0)
+end
+
+local function consider(data, item, role, best, pictures)
+    local file = scalar(data, item.fullGameImageFileName, 'string')
+    if not file or #file > 128 then return end
+    local url = image_url(file:sub(1, 3) == 'r2_' and R2 or IMAGES, file)
+    if not url then return end
+    local w = scalar(data, item.fullGameImageWidth, 'number')
+    local h = scalar(data, item.fullGameImageHeight, 'number')
+    local rank = quality(role, w, h, file)
+    if not rank then return end
+    local region = scalar(data, item.regionName, 'string')
+    local world = not region or region == '' or region == 'World'
+    local prev, area = best[role], w * h
+    if prev then
+        if rank < prev.rank or rank == prev.rank and area < prev.area then return end
+        if rank == prev.rank and area == prev.area and (prev.world or not world) then return end
+    end
+    best[role] = { rank = rank, area = area, world = world }
+    pictures[role] = url
+end
+
+local function pictures(page)
+    local _, start = page:find([[<script[^>]*%sid%s*=%s*["']__NUXT_DATA__["'][^>]*>]])
+    if not start then
+        return { cover = gallery(page, 'Box - Front'), background = gallery(page, 'Fanart - Background'), logo = gallery(page, 'Clear Logo') }
+    end
+    -- A broken or oversized payload is not permission to promote gallery thumbnails.
+    local stop = page:find('</script>', start, true)
+    if not stop or stop - start - 1 > 256 * 1024 then return {} end
+    local data = caddy.decode(page:sub(start + 1, stop - 1), IMAGE_FIELDS)
+    local best, out = {}, {}
+    if caddy.is_list(data) then
+        for _, item in ipairs(data) do
+            if type(item) == 'table' and item.imageTypeName then
+                local role = ROLES[scalar(data, item.imageTypeName, 'string')]
+                if role then consider(data, item, role, best, out) end
+            end
+        end
+    end
+    return out
 end
 
 -- The game that a page is about, or nothing when it is not the page of a game.
@@ -86,14 +167,12 @@ local function refresh(p)
     local title = title_of(page)
     local description, rest = overview(page)
     local released = caddy.metadata.date(string.match(page, '<time datetime="([^"]*)"'))
-    caddy.metadata.check_title(game, { name = title, platforms = field(rest, 'Platform'), dates = { released } }, not link)
+    caddy.metadata.check_title(game, { name = title, platforms = field(page, 'Platform'), dates = { released } }, not link)
     return caddy.metadata.complete(game, {
         description = description, release_date = released,
         developers = field(rest, 'Developers'), publishers = field(rest, 'Publishers'), genres = field(rest, 'Genre'),
         links = { { name = 'LaunchBox', url = SITE .. 'details/' .. id } },
-        pictures = {
-            cover = picture(rest, 'Box - Front'), background = picture(rest, 'Fanart - Background'), logo = picture(rest, 'Clear Logo'),
-        },
+        pictures = pictures(page),
     })
 end
 

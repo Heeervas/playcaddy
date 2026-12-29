@@ -9,8 +9,9 @@ local function picture_of(kind, address)
     return '<div class="group"><img src="' .. address .. '" class="m-auto" alt="Moonlit Harbor 2 - ' .. kind .. ' (World) - 600x900" loading="lazy"></div>'
 end
 local DETAILS = '<h1>Moonlit Harbor 2</h1><dl><dt> Release Date </dt><dd><time datetime="April 8, 2021">April 8, 2021</time></dd></dl>'
+    .. '<dl><dt>Platform</dt><dd><a href="/platforms/games/84-Windows">Windows</a></dd></dl>'
     .. '<h2 id="overview" class="x"> Overview </h2><button>Edit</button><span><p data-v>Two harbors &amp; one moon.</p><p></p><p>Sail&#39;s up.</p></span>'
-    .. '<dl class="mt-8"><div><dt class="u"> Platform </dt><dd class="m"><span><a href="https://gamesdb.launchbox-app.com/platforms/games/84-Windows">Windows</a></span></dd></div>'
+    .. '<dl class="mt-8">'
     .. '<div><dt class="u"> Developers </dt><dd class="m"><span><a href="x">Studio Faro</a></span></dd></div>'
     .. '<div><dt class="u"> Publishers </dt><dd><a href="x">Casa Faro</a></dd></div><div><dt class="u"> Genre </dt><dd><a href="y">Puzzle</a><a href="y">Action &amp; Aim</a></dd></div></dl>'
     .. picture_of('Box - 3D', 'https://images.launchbox-app.com//no.png') .. picture_of('Box - Front', 'https://images.launchbox-app.com//cover-1.jpg')
@@ -36,6 +37,46 @@ test('takes the game of his first platform', function()
     asked = {}
     same(press(ACTION).message, 'LaunchBox: no había nada nuevo para este juego')
     same(#asked, 1, 'the link saves the search')
+end)
+
+-- Reduced, reindexed LaunchBox fixture using the observed Cyberpunk 2077 front/background and Hollow Knight R2 logo.
+local NUXT = [[<script type="application/json" id="__NUXT_DATA__" data-ssr="true">[
+    ["ShallowReactive",1],{"data":2},[3,10,15],
+    {"imageTypeName":4,"regionName":5,"imageFileName":6,"fullGameImageFileName":7,"fullGameImageWidth":8,"fullGameImageHeight":9},
+    "Box - Front","North America","67a14ed5-764a-4d23-bb4a-07f1e1b944a0.jpg","f6fc9d0d-fae0-4831-8344-c907e4e3d064.jpg",1420,2005,
+    {"imageTypeName":11,"fullGameImageFileName":12,"fullGameImageWidth":13,"fullGameImageHeight":14},
+    "Fanart - Background","0603118b-b3d1-4bac-b059-b20e486bc25d.jpg",1920,1080,
+    {"imageTypeName":16,"fullGameImageFileName":17,"fullGameImageWidth":18,"fullGameImageHeight":19},
+    "Clear Logo","r2_1671fe20-31c5-4011-a07e-f89b5f0d9560.png",3841,1404,
+    {"imageTypeName":4,"fullGameImageFileName":21,"fullGameImageWidth":22,"fullGameImageHeight":23},"preview.jpg",199,281,
+    {"imageTypeName":11,"fullGameImageFileName":25,"fullGameImageWidth":18,"fullGameImageHeight":19},"strip.jpg",
+    {"imageTypeName":16,"fullGameImageFileName":27,"fullGameImageWidth":18,"fullGameImageHeight":19},"../escape.png"
+]</script>]]
+
+test('originals beat gallery thumbnails and wider but poorly shaped images', function()
+    owned()
+    web[2].body = DETAILS:gsub('cover%-1.jpg', '67a14ed5-764a-4d23-bb4a-07f1e1b944a0.jpg') .. NUXT
+    same(press(ACTION).ok, true)
+    same(imported.cover, 'https://images.launchbox-app.com/f6fc9d0d-fae0-4831-8344-c907e4e3d064.jpg')
+    same(imported.background, 'https://images.launchbox-app.com/0603118b-b3d1-4bac-b059-b20e486bc25d.jpg')
+    same(imported.logo, 'https://gamesdb-images.launchbox-app.com/r2_1671fe20-31c5-4011-a07e-f89b5f0d9560.png')
+end)
+
+test('invalid indices, paths and small originals never promote the gallery preview', function()
+    owned()
+    web[2].body = DETAILS .. NUXT:gsub('1420,2005', '187,280'):gsub('"imageTypeName":11', '"imageTypeName":-1')
+        :gsub('"fullGameImageFileName":17', '"fullGameImageFileName":1000')
+    same(press(ACTION).ok, true)
+    same(next(imported), nil)
+    same(row.developers[1], 'Studio Faro')
+end)
+
+test('malformed Nuxt data preserves facts but is never evaluated or replaced with previews', function()
+    owned()
+    web[2].body = DETAILS .. '<script id="__NUXT_DATA__">not JSON</script>'
+    same(press(ACTION).ok, true)
+    same(next(imported), nil)
+    same(row.developers[1], 'Studio Faro')
 end)
 
 test('expands a search that returned the wrong sequel', function()

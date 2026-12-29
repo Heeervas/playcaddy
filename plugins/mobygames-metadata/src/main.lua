@@ -24,25 +24,32 @@ local function platforms(item)
     return names, dates, first
 end
 
-local function refresh(p)
-    local game = caddy.game(p)
-    local id = caddy.linked(game, '^https?://www%.mobygames%.com/game/(%d+)')
-    local body = caddy.fetch({ url = API .. (id and 'id=' .. id or 'limit=10&title=' .. caddy.url_encode(game.name)),
-        auth_handle = caddy.key('mobygames') }, KEEP)
+local function query(handle, params)
+    local body = caddy.fetch({ url = API .. params, auth_handle = handle }, KEEP)
     local rows = {}
     for _, item in ipairs(body and type(body.games) == 'table' and body.games or {}) do
         local names, dates = platforms(item)
         rows[#rows + 1] = { name = item.title, platforms = names, dates = dates, item = item }
     end
+    return rows
+end
+
+local function refresh(p)
+    local game = caddy.game(p)
+    local id = caddy.linked(game, '^https?://www%.mobygames%.com/game/(%d+)')
+    local handle = caddy.key('mobygames')
     local found
     if id then
+        local rows = query(handle, 'id=' .. id)
         found = rows[1] and rows[1].item or caddy.stop('MobyGames ya no tiene ficha de este juego')
         if found.game_id ~= tonumber(id) then
             caddy.stop('MobyGames ha contestado con otro juego')
         end
         caddy.metadata.check_title(game, rows[1])
     else
-        found = caddy.metadata.choose(game, rows).item
+        found = caddy.metadata.choose(game, function(name)
+            return query(handle, 'limit=10&title=' .. caddy.url_encode(name))
+        end).item
     end
     local genres = {}
     for _, genre in ipairs(type(found.genres) == 'table' and found.genres or {}) do
