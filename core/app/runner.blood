@@ -3,7 +3,6 @@
 /// quickly while something runs.
 namespace playcaddy.app
 
-priv const MAX_CHILDREN: u64 = 2
 priv const SECOND: u64 = 1_000_000_000
 /// The longest one job may take. What a plugin cannot do in one go it queues as more jobs.
 priv const JOB_TIME: u64 = 180 * SECOND
@@ -159,7 +158,10 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
             true
         } }
         if alive { runner.runs.push(move next) } else {
-            if next.purpose is .Job(job) { runner.has_worked(next.manifest.id, job) }
+            if next.purpose is .Job(job) {
+                runner.has_worked(next.manifest.id, job)
+                runner.next_claim = now
+            }
             end_child(next)
         }
     }
@@ -175,19 +177,34 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
         reload_library(mut app)
     }
     runner.due = now >= runner.look_at
-    if runner.urgent { start_views(app, mut runner, MAX_CHILDREN, now) }
-    let working = runner.runs.any { r => r.purpose is .Job(_) }
-    if !app.read_only && runner.runs.len() < MAX_CHILDREN && (now >= runner.next_claim || app.waiting > runner.waiting) {
-        let before = runner.runs.len()
-        claim_job(mut app, mut runner, working, now)?
-        runner.idle = runner.runs.len() == before
-        // What waits may wait for hours; something new in the queue is looked at soon anyway.
-        runner.next_claim = now + if runner.idle && app.waiting == runner.waiting { SECOND } else { CLAIM_EVERY }
+    let limit = app.refresh_concurrency()
+    let max_children = limit + 1
+    if runner.urgent { start_views(app, mut runner, max_children, now) }
+    if app.waiting == 0 { runner.waiting = 0 }
+    if !app.read_only && app.waiting > 0 && runner.runs.len() < max_children && (now >= runner.next_claim || app.waiting > runner.waiting) {
+        let bg_jobs: u64 = 0
+        for run in runner.runs {
+            if run.purpose is .Job(j) && j.priority != .Interactive { bg_jobs += 1 }
+        }
+        // Bound synchronous skips too: even an all-missing batch yields to service_loop.
+        runner.idle = false
+        for _ in 0..max_children {
+            if app.waiting == 0 || runner.runs.len() >= max_children { break }
+            let .Some(claim) = next_claim(mut app, bg_jobs >= limit, now)? else {
+                runner.idle = true
+                break
+            }
+            let before = runner.runs.len()
+            let background = claim.job.priority != .Interactive
+            start_claim(mut app, mut runner, move claim, now)?
+            if runner.runs.len() > before && background { bg_jobs += 1 }
+        }
+        // Back off only when no claim is due; new work and freed slots wake us immediately.
+        runner.next_claim = if runner.idle { now + CLAIM_EVERY } else { now }
         runner.waiting = app.waiting
     }
-    // What is only looked at leaves a place for the job that waits.
     let kept: u64 = if app.waiting > 0 && !runner.idle && !runner.runs.any({ r => r.purpose is .Job(_) }) { 1 } else { 0 }
-    start_views(app, mut runner, MAX_CHILDREN - kept, now)
+    start_views(app, mut runner, max_children - kept, now)
     if !app.read_only && !runner.busy() && app.active.is_none() {
         scan_missing_install_sizes(app, mut runner.sizes, now) catch { e => diag(app.root, "storage", "size scan error=$e", true) }
         if runner.next_backup == 0 { runner.next_backup = now + 60 * SECOND }
@@ -252,11 +269,11 @@ priv fn release_plugins(mut app: AppRuntime, mut runner: PluginRunner) needs { s
     if runner.stale { reload_library(mut app) }
 }
 
-priv fn next_claim(mut app: AppRuntime, working: bool, now: u64) -> Option<playcaddy.jobs.Claim> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+priv fn next_claim(mut app: AppRuntime, actions_only: bool, now: u64) -> Option<playcaddy.jobs.Claim> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
     let wall = std.time.wall_ns()
-    if !working { app.queue.claim(mut db, wall, now) catch { _ => fail AppError.Jobs } }
+    if !actions_only { app.queue.claim(mut db, wall, now) catch { _ => fail AppError.Jobs } }
     else { app.queue.claim_action(mut db, wall, now) catch { _ => fail AppError.Jobs } }
 }
 
@@ -264,17 +281,14 @@ priv fn finish_claim(mut app: AppRuntime, started: u64, end: Option<(str, playca
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
     if end is .Some((plugin, job, result)) {
-        end_job(mut db, plugin, job, false, result)?
+        end_job(mut db, plugin, job, false, result, app.refresh_concurrency())?
         job_done(app.root, plugin, job, started, result)
     }
     read_jobs(mut app, mut db)?
 }
 
-/// While a job runs, the other child is only for what he asks himself.
 /// Keep job-queue and repository `bsqlite` handles strictly disjoint: Windows locks open rw handles.
-priv fn claim_job(mut app: AppRuntime, mut runner: PluginRunner, working: bool, now: u64) needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } fails { AppError } {
-    if app.waiting == 0 { return }
-    let .Some(claim) = next_claim(mut app, working, now)? else { return }
+priv fn start_claim(mut app: AppRuntime, mut runner: PluginRunner, move claim: playcaddy.jobs.Claim, now: u64) needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } fails { AppError } {
     diag(app.root, "job", "start ${job_context(claim.plugin_id, claim.job)}")
     let refresh = prepare_refresh(app, claim.job) catch { e => {
         diag(app.root, "metadata", "prepare_refresh ${job_context(claim.plugin_id, claim.job)} error=$e", true)
@@ -785,7 +799,7 @@ priv fn close_job(mut app: AppRuntime, run: PluginRun, job: playcaddy.model.JobR
     if job.kind == "action.invoke" && outcome is .Failure(why) { app.said = .Some(said_by(run.manifest.name, why)) }
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
-    end_job(mut db, run.manifest.id, job, run.refreshed, outcome, note)?
+    end_job(mut db, run.manifest.id, job, run.refreshed, outcome, app.refresh_concurrency(), note)?
     job_done(app.root, run.manifest.id, job, run.started, outcome)
     read_jobs(mut app, mut db)?
 }
@@ -794,11 +808,11 @@ priv fn close_job(mut app: AppRuntime, run: PluginRun, job: playcaddy.model.JobR
 priv fn said_by(name: str, text: str) -> str { if text.contains(name) { text.clone() } else { "$name: $text" } }
 
 /// A job that he cancelled in the meantime stays cancelled.
-priv fn end_job(mut db: bsqlite.Database, plugin: str, job: playcaddy.model.JobRecord, refreshed: bool, outcome: playcaddy.jobs.Outcome, note: str = "") needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+priv fn end_job(mut db: bsqlite.Database, plugin: str, job: playcaddy.model.JobRecord, refreshed: bool, outcome: playcaddy.jobs.Outcome, limit: u64, note: str = "") needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     // A stale attempt is a job that he cancelled: there is nothing left to end.
     let _ = {
         if !note.is_empty() { playcaddy.jobs.report_progress(mut db, job, 1, 1, note, std.time.wall_ns())? }
-        if refresh_step(job) is .Some(step) { finish_refresh(mut db, job, outcome, step.clone(), refreshed)? }
+        if refresh_step(job) is .Some(step) { finish_refresh(mut db, job, outcome, step, refreshed, limit)? }
         else { playcaddy.jobs.finish(mut db, job, outcome, std.time.wall_ns())? }
         true
     } catch {

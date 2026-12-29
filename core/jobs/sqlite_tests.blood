@@ -178,3 +178,41 @@ test "the queue in a real database: no doubles, turns, closing and opening the a
     verify_presses()?
     verify_backoff()?
 }
+
+@tag("db_native")
+test "pr39b jobs prefer another provider then use spare tokens without bypassing a hold" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db)?
+        let q = Queue.new(2, 2)?
+        for id in ["a", "a", "b", "a"] {
+            let _ = enqueue(mut db, Request { plugin_id: id.clone(), kind: "sync", priority: .Background }, 1)?
+        }
+        assert q.claim(mut db, 1, 0)? is .Some(a) && a.job.id == 1
+        assert q.claim(mut db, 1, 0)? is .Some(b) && b.job.id == 3
+        let .Some(next) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+        assert next.job.id == 2 && q.claim(mut db, 1, 0)?.is_none()
+        finish(mut db, next.job, .Later(60, "A"), 1)?
+        assert q.claim(mut db, 2, 2_000_000_000)?.is_none()
+    }
+}
+
+@tag("db_native")
+test "pr39b jobs never resolve the same game in two overlapping batches at once" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db)?
+        let q = Queue.new(4, 4)?
+        for (plugin, game) in [("a", 7i64), ("b", 7), ("a", 8)] {
+            let _ = enqueue(mut db, Request { plugin_id: plugin.clone(), kind: "metadata.resolve", priority: .Background,
+                payload_json: "{\"game_id\":$game}" }, 0)?
+        }
+        let .Some(first) = q.claim(mut db, 0, 0)? else { fail NotFound {} }
+        assert q.claim(mut db, 0, 0)? is .Some(other) && other.job.id == 3
+        assert q.claim(mut db, 0, 0)?.is_none()
+        finish(mut db, first.job, .Success, 1)?
+        assert q.claim(mut db, 1, 0)? is .Some(next) && next.job.id == 2
+    }
+}
