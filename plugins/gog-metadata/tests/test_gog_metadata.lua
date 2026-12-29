@@ -27,9 +27,26 @@ test('fills a GOG game from its own number', function()
     same(json_encode(row), before)
 end)
 
+test('catalogue artwork by matching ID even with all the lists filled', function()
+    bought()
+    row.developers, row.publishers, row.genres = json_array({ 'a' }), json_array({ 'b' }), json_array({ 'c' })
+    local catalog = json_decode(CATALOG)
+    local item = catalog.products[1]
+    item.coverVertical, item.galaxyBackgroundImage = '//images.gog-statics.com/front.jpg', 'https://images.gog-statics.com/galaxy.jpg'
+    item.logo = '//images.gog-statics.com/logo.png'
+    catalog.products[2].logo = '//images.gog-statics.com/other.png'
+    catalog.products[1], catalog.products[2] = catalog.products[2], item
+    web[2].body = json_encode(catalog)
+    same(press(ACTION).ok, true)
+    same(imported.cover, 'https://images.gog-statics.com/front.jpg')
+    same(imported.background, 'https://images.gog-statics.com/galaxy.jpg')
+    same(imported.logo, 'https://images.gog-statics.com/logo.png')
+end)
+
 test('one request is enough when only the text is missing', function()
     bought()
     row.developers, row.publishers, row.genres = json_array({ 'a' }), json_array({ 'b' }), json_array({ 'c' })
+    media = { { role = 'cover' }, { role = 'background' }, { role = 'logo' } }
     press(ACTION)
     same(#asked, 1)
 end)

@@ -88,17 +88,12 @@ run_test("artwork_ranking_and_nsfw_filter", function()
         { id = 13, url = "https://cdn2.steamgriddb.com/grid/best.png", width = 600, height = 900, score = 12, nsfw = false, mime = "image/png" },
         { id = 14, url = "https://evil.org/grid/spoof.png", width = 600, height = 800, score = 999, nsfw = false, mime = "image/png" },
     }
-    -- Take the winner away each time to see the whole order.
     local function order(items, kind)
         local ids = {}
-        while true do
-            local best = M.pick_best_asset(items, kind)
-            if not best then
-                return table.concat(ids, ",")
-            end
-            ids[#ids + 1] = tostring(best.id)
-            best.url = nil
+        for i, item in ipairs(M.pick_top_assets(items, kind)) do
+            ids[i] = tostring(item.id)
         end
+        return table.concat(ids, ",")
     end
     check(order(grids, "grid") == "13,12", "vertical covers by score; no banners, NSFW or foreign hosts")
 
@@ -109,7 +104,7 @@ run_test("artwork_ranking_and_nsfw_filter", function()
     }
     check(order(ratio_test, "grid") == "20,21", "exact 2:3 vertical cover wins tie over 3:4")
 
-    check(not M.pick_best_asset({ { url = "https://cdn2.steamgriddb.com/a.png", width = 600, height = 900 } }, "hero"),
+    check(not M.pick_top_assets({ { url = "https://cdn2.steamgriddb.com/a.png", width = 600, height = 900 } }, "hero")[1],
         "a portrait is not a hero even if it is the only result")
     local heroes = {
         { id = 30, url = "https://cdn2.steamgriddb.com/hero/h1.png", width = 1920, height = 620, score = 4, nsfw = false, mime = "image/png" },
@@ -125,7 +120,7 @@ run_test("artwork_ranking_and_nsfw_filter", function()
         { id = 43, url = "https://cdn2.steamgriddb.com/logo/l4.png", width = 800, height = 300, score = 20, nsfw = false, mime = "image/png", style = "black" },
         { id = 44, url = "https://cdn2.steamgriddb.com/logo/l5.png", width = 400, height = 400, score = 20, nsfw = false, mime = "image/png", style = "white" },
     }
-    check(order(logos, "logo") == "41,43,44,40", "landscape white PNG logo beats black, square, webp, and rejects opaque jpeg")
+    check(order(logos, "logo") == "41,44,40", "prefer landscape PNG and reject black or JPEG logos")
 end)
 
 -- ============================================================================
@@ -344,12 +339,76 @@ run_test("expanded_search_and_clean_art", function()
     check(result.ok and result.sgdb_game.id == 6 and #result.imported == 3, "expanded match, all three clean roles")
     check(#urls == 5 and urls[1]:find("/GTA%20VI", 1, true) and urls[3]:find("dimensions=600x900&", 1, true), "original first, vertical grids")
     for i, id in ipairs({ 8, 11, 15 }) do
+        check(urls[i + 2]:find("types=static", 1, true), "only static artwork")
         check(urls[i + 2]:find("nsfw=false&humor=false&epilepsy=false", 1, true), "always request safe artwork")
         check(result.imported[i].asset_id == tostring(id), "expected clean asset " .. id)
     end
 end)
 
 -- ============================================================================
+run_test("only_qualified_assets_even_without_competition", function()
+    local function rejected(kind, w, h, extra)
+        local item = extra or {}
+        item.url, item.width, item.height = "https://cdn2.steamgriddb.com/a.png", w, h
+        check(not M.pick_top_assets({ item }, kind)[1], "unexpected " .. kind .. ": " .. M.json_encode(item))
+    end
+    for _, style in ipairs({ "blurred", "material", "no_logo" }) do
+        rejected("hero", 1920, 1080, { style = style })
+    end
+    rejected("logo", 900, 300, { style = "black" })
+    rejected("grid", 600, 900, { type = "animated" })
+    rejected("grid", 600, 900, { tags = { "humor" } })
+    rejected("grid", 399, 900)
+    rejected("grid", 400, 599)
+    rejected("hero", 999, 500)
+    rejected("hero", 1000, 499)
+    rejected("logo", 299, 100)
+    rejected("logo", 300, 79)
+end)
+
+run_test("bounded_runner_ups_and_kept_are_not_imports", function()
+    local function fetch(reason, with_logo)
+        local attempts = {}
+        make_mock_broker({
+            ["http.request"] = function(p)
+                local data = {}
+                if p.url:find("/games/steam/", 1, true) then
+                    data = { id = 6, name = "Six" }
+                elseif p.url:find("/grids/", 1, true) then
+                    for _, id in ipairs({ 1, 3, 4, 2 }) do
+                        data[#data + 1] = { id = id, score = id, width = 400, height = 600, url = "https://cdn2.steamgriddb.com/" .. id .. ".png" }
+                    end
+                elseif with_logo and p.url:find("/logos/", 1, true) then
+                    data = { { id = 9, url = "https://cdn2.steamgriddb.com/logo.png" } }
+                end
+                return { status = 200, body = M.json_encode({ success = true, data = data }) }
+            end,
+            ["media.import"] = function(p)
+                attempts[#attempts + 1] = p.source_asset_id
+                if p.role == "logo" then error("too_large", 0) end
+                if reason == "kept" then return { ok = true, accepted = true, kept = true, imported = false } end
+                if reason then error(reason, 0) end
+                if #attempts == 1 then error("not_found", 0) end
+                return { ok = true, imported = true }
+            end,
+        })
+        local result = M.json_decode(metadata_resolve('{"game_id":1,"steam_appid":"6"}'))
+        return result, table.concat(attempts, ",")
+    end
+    local result, ids = fetch()
+    check(result.ok and ids == "4,3" and result.selected.cover.id == 3 and result.imported[1].asset_id == "3", "runner-up wins")
+    result, ids = fetch("bad_media")
+    check(not result.ok and ids == "4,3,2", "three qualified attempts at most")
+    result, ids = fetch("kept")
+    check(result.ok and ids == "4" and #result.kept == 1 and #result.imported == 0, "kept stops the role")
+    result, ids = fetch("kept", true)
+    check(not result.ok and ids == "4,9" and #result.kept == 1 and #result.imported == 0, "kept cover cannot mask logo failure")
+    for _, reason in ipairs({ "cancelled", "rate_limited" }) do
+        result, ids = fetch(reason, true)
+        check(not result.ok and ids == "4", reason .. " stops all imports")
+    end
+end)
+
 -- Test 9: Mandatory library_sync Entrypoint (Protocol v1 Host Parity)
 -- ============================================================================
 
@@ -366,13 +425,14 @@ end)
 -- ============================================================================
 
 run_test("honest_failure_reporting_429_import_and_batch", function()
-    -- Case A: HTTP 429 rate-limit on all artwork endpoints
-    local progress_a = {}
+    -- Case A: stop at the first 429 instead of asking for more lists.
+    local progress_a, limited = {}, 0
     make_mock_broker({
         ["http.request"] = function(p)
             if string.find(p.url, "/games/steam/620", 1, true) then
                 return { status_code = 200, body = '{"success":true,"data":{"id":5242,"name":"Portal 2"}}' }
             end
+            limited = limited + 1
             return { status_code = 429, body = '{"success":false}' }
         end,
         ["jobs.progress"] = function(p)
@@ -385,7 +445,7 @@ run_test("honest_failure_reporting_429_import_and_batch", function()
         steam_appid = "620",
     })))
     check(r429.ok == false and r429.status == "failed", "HTTP 429 across all artwork calls must return ok=false status=failed")
-    check(#r429.errors == 3, "all 3 artwork errors reported")
+    check(limited == 1 and #r429.errors == 1, "stop at the first rate limit")
     check(progress_a[#progress_a].status == "failed", "final jobs.progress must report failed on HTTP 429")
 
     -- Case B: Every media.import call fails

@@ -40,6 +40,17 @@ test('no game with that name', function()
     fails(press(ACTION), 'ScreenScraper no tiene ningún juego que se llame exactamente así')
 end)
 
+test('looks up an expanded franchise after a miss', function()
+    library({ id = 7, name = 'GTA VI' })
+    keys.screenscraper = true
+    local search = 'https://api.screenscraper.fr/api2/jeuRecherche.php?output=json&softname=PlayCaddy&recherche='
+    on(search .. 'GTA%20VI', '{"response":{"jeux":[]}}')
+    on(search .. 'Grand%20Theft%20Auto%20VI', '{"response":{"jeux":[' .. record('Windows', 2026):gsub('Moonlit Harbor 2', 'Grand Theft Auto VI') .. ']}}')
+    same(press(ACTION).ok, true)
+    same(row.description, 'Dos puertos.')
+    same(#asked, 2)
+end)
+
 test('what he sees', function()
     found_game()
     same(view('game.context_actions').payload.actions[1].label, 'Traer los datos de ScreenScraper')

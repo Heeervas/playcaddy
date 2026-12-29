@@ -41,6 +41,17 @@ test('uses the year between two games of one name, or says that it is not clear'
     same(row.description, nil)
 end)
 
+test('looks up an expanded franchise after a miss', function()
+    library({ id = 7, name = 'GTA VI' })
+    keys.mobygames = true
+    local search = 'https://api.mobygames.com/v1/games?format=normal&limit=10&title='
+    on(search .. 'GTA%20VI', '{"games":[]}')
+    on(search .. 'Grand%20Theft%20Auto%20VI', '{"games":[{"title":"Grand Theft Auto VI","description":"Six"}]}')
+    same(press(ACTION).ok, true)
+    same(row.description, 'Six')
+    same(#asked, 2)
+end)
+
 test('what he sees', function()
     linked_game()
     same(view('game.context_actions').payload.actions[1].label, 'Traer los datos de MobyGames')

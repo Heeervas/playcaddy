@@ -51,8 +51,11 @@ end
 
 local function refresh(p)
     local game = caddy.game(p)
-    local body = caddy.fetch({ url = API .. caddy.url_encode(game.name), auth_handle = caddy.key('screenscraper') }, KEEP)
-    local found = caddy.metadata.choose(game, rows_of(list(body and list(body.response).jeux))).item
+    local handle = caddy.key('screenscraper')
+    local found = caddy.metadata.choose(game, function(name)
+        local body = caddy.fetch({ url = API .. caddy.url_encode(name), auth_handle = handle }, KEEP)
+        return rows_of(list(body and list(body.response).jeux))
+    end).item
     local genres, released = {}, nil
     for _, genre in ipairs(list(found.genres)) do
         genres[#genres + 1] = localized(genre.noms)

@@ -4,8 +4,8 @@
 caddy.service('Steam', 1.5)
 
 local KIND = 'Traer vídeos cortos de Steam'
--- Each game is one small question and one file; a job has 180 seconds.
-local PAGE, TOGETHER = 500, 8
+-- One lookup and up to three downloads per game; leave room in the 180-second job.
+local PAGE, TOGETHER = 500, 4
 local MOVING = { microtrailer = true, trailer = true, video = true }
 
 -- The number of the game in Steam: his own copy, or the page that its links name when it comes from another store.
@@ -13,38 +13,42 @@ local function app_of(game)
     return caddy.store_id(game, 'steam-library') or caddy.linked(game, '^https?://store%.steampowered%.com/app/(%d+)')
 end
 
--- The address of the clip, or nothing and why.
-local function clip_of(app)
+local UNUSABLE = { not_found = true, bad_media = true, too_large = true }
+
+-- Highlighted movies first, in store order within each group. A missing clip says nothing about the next movie.
+local function bring_clip(game_id, app)
     local body = caddy.fetch({ url = 'https://store.steampowered.com/api/appdetails?filters=movies&appids=' .. app }, {
         [app] = true, success = true, data = true, movies = true, id = true, highlight = true,
     })
     local record = body and body[app]
     if type(record) ~= 'table' or record.success ~= true then
-        return nil, 'Steam no tiene ficha de este juego; puede que ya no esté a la venta'
+        return nil, 'not_found', 'Steam no tiene ficha de este juego; puede que ya no esté a la venta'
     end
     local movies = type(record.data) == 'table' and type(record.data.movies) == 'table' and record.data.movies or {}
-    local chosen
-    for _, movie in ipairs(movies) do
-        local id = type(movie) == 'table' and movie.id
-        if type(id) == 'number' and id > 0 and id % 1 == 0 and (not chosen or movie.highlight == true and not chosen.highlight) then
-            chosen = movie
+    local seen, count, reason = {}, 0, nil
+    for _, highlighted in ipairs({ true, false }) do
+        for _, movie in ipairs(movies) do
+            local id = type(movie) == 'table' and movie.id
+            if type(id) == 'number' and id > 0 and id <= 4294967295 and id % 1 == 0 and not seen[id]
+                and (movie.highlight == true) == highlighted then
+                seen[id], count = true, count + 1
+                local url = ('https://video.akamai.steamstatic.com/store_trailers/%d/microtrailer.mp4'):format(id)
+                local reply
+                reply, reason = caddy.write('media.import', { game_id = game_id, role = 'microtrailer', url = url })
+                if reply or not UNUSABLE[reason] or count == 3 then return reply, reason end
+            end
         end
     end
-    if not chosen then return nil, 'Steam no tiene ningún vídeo de este juego' end
-    return ('https://video.akamai.steamstatic.com/store_trailers/%d/microtrailer.mp4'):format(chosen.id)
-end
-
-local function keep(id, url)
-    return caddy.write('media.import', { game_id = id, role = 'microtrailer', url = url })
+    if count == 0 then return nil, 'not_found', 'Steam no tiene ningún vídeo de este juego' end
+    return nil, reason
 end
 
 local function one(request)
     local game = caddy.game(request)
-    local url, why = clip_of(app_of(game) or caddy.stop('no se sabe qué juego de Steam es: no viene de Steam ni tiene un enlace a su página'))
-    if not url then caddy.stop(why) end
-    local reply, reason = keep(game.id, url)
+    local app = app_of(game) or caddy.stop('no se sabe qué juego de Steam es: no viene de Steam ni tiene un enlace a su página')
+    local reply, reason, message = bring_clip(game.id, app)
     if not reply then
-        caddy.stop(reason == 'not_found' and 'Steam no tiene ningún vídeo corto de este juego'
+        caddy.stop(message or reason == 'not_found' and 'Steam no tiene ningún vídeo corto de este juego'
             or caddy.explain(reason, 'no se ha podido descargar el vídeo de Steam'), reason)
     end
     return caddy.finish(game, reply.kept and 'Se queda el vídeo corto que ya tenía el juego' or 'Steam ha puesto el vídeo corto')
@@ -81,20 +85,20 @@ end
 local function bring(state, job)
     local wanted = caddy.chain.get('list:' .. state.list)
     local last = math.min(state.place + TOGETHER, #wanted)
+    state.processed = state.processed or state.brought + state.without
     for i = state.place + 1, last do
-        local url = clip_of(wanted[i][2])
-        local reply, reason
-        if url then reply, reason = keep(wanted[i][1], url) end
+        local reply, reason = bring_clip(wanted[i][1], wanted[i][2])
         if reply then
-            state.brought = state.brought + 1
-        elseif not url or reason == 'not_found' or reason == 'bad_media' or reason == 'too_large' then
+            if not reply.kept then state.brought = state.brought + 1 end
+        elseif UNUSABLE[reason] then
             state.without = state.without + 1
         else
             -- Without the web or a place to keep them the rest would go the same way. This piece is done again.
             caddy.stop(caddy.explain(reason, 'no se han podido descargar los vídeos de Steam'), reason)
         end
     end
-    caddy.call('jobs.progress', { job_id = job, current = state.brought + state.without, total = state.total, status = KIND })
+    state.processed = state.processed + last - state.place
+    caddy.call('jobs.progress', { job_id = job, current = state.processed, total = state.total, status = KIND })
     state.place = last
     if last == #wanted then state.list, state.place = state.list + 1, 0 end
     if state.list > state.lists then
@@ -104,7 +108,7 @@ local function bring(state, job)
 end
 
 local function start(request)
-    return caddy.chain.start(KIND, { at = request.generated_at, after = 0, lists = 0, total = 0, list = 1, place = 0, brought = 0, without = 0 })
+    return caddy.chain.start(KIND, { at = request.generated_at, after = 0, lists = 0, total = 0, list = 1, place = 0, processed = 0, brought = 0, without = 0 })
 end
 
 function action_invoke(raw)

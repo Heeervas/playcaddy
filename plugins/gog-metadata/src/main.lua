@@ -12,7 +12,7 @@ end
 
 local CATALOG_KEEP = {
     products = true, id = true, title = true, productType = true, releaseDate = true, developers = true,
-    publishers = true, genres = true, name = true,
+    publishers = true, genres = true, name = true, coverVertical = true, galaxyBackgroundImage = true, logo = true,
 }
 
 local function catalog(title)
@@ -35,6 +35,24 @@ local PRODUCT_KEEP = {
 
 local function empty(game, name)
     return type(game[name]) ~= 'table' or #game[name] == 0
+end
+
+local function needs_art(game, request)
+    if request.refresh_eligible then return true end
+    local row = caddy.find_game(game.id, { 'id', 'media' })
+    local missing = { cover = true, background = true, logo = true }
+    for _, file in ipairs(row and row.media or {}) do
+        missing[file.role] = nil
+    end
+    return next(missing) ~= nil
+end
+
+local function picture(url)
+    if type(url) ~= 'string' or url:find('[%s%c#\\]') then return nil end
+    url = url:gsub('^//', 'https://')
+    if url:match('^https://images%.gog%-statics%.com/[^/]') or url:match('^https://images%-[1-4]%.gog%-statics%.com/[^/]') then
+        return url
+    end
 end
 
 local function linked_product(game)
@@ -63,11 +81,12 @@ local function refresh(p)
         -- GOG says nothing of consoles, so a link in the copy for one is no mistake.
         caddy.metadata.check_title(game, { name = product.title, dates = { product.release_date or item and item.releaseDate } }, searched)
     end
-    -- Only the catalogue knows the studio and the genres.
-    if not item and (empty(game, 'developers') or empty(game, 'publishers') or empty(game, 'genres')) then
+    -- The catalogue also has the vertical cover, Galaxy background and full logo.
+    if not item and (empty(game, 'developers') or empty(game, 'publishers') or empty(game, 'genres') or needs_art(game, p)) then
         for _, row in ipairs(catalog(product.title)) do
             if row.id == (id or link) then
                 item = row.item
+                break
             end
         end
     end
@@ -79,7 +98,10 @@ local function refresh(p)
         description = caddy.list({ texts.full or '', texts.lead }), release_date = caddy.metadata.date(product.release_date or item.releaseDate),
         developers = text_of(item.developers), publishers = text_of(item.publishers), genres = text_of(item.genres),
         links = page and { { name = 'GOG', url = page } } or nil,
-        pictures = { background = background and background:gsub('^//', 'https://') or nil },
+        pictures = {
+            cover = picture(item.coverVertical), background = picture(item.galaxyBackgroundImage) or picture(background),
+            logo = picture(item.logo),
+        },
     })
 end
 

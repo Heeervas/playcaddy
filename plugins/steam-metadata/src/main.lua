@@ -12,6 +12,9 @@ local KEEP = {
 }
 
 local function details(app)
+    if not app:match('^[1-9]%d*$') or #app > 10 or tonumber(app) > 4294967295 then
+        caddy.stop('El número del juego en Steam no es válido')
+    end
     -- The record comes under the app's own number.
     local keep = { [app] = true }
     for name in pairs(KEEP) do
@@ -32,7 +35,7 @@ local function search(name)
         { items = true, type = true, name = true, id = true })
     local rows = {}
     for _, item in ipairs(body and type(body.items) == 'table' and body.items or {}) do
-        if item.type == 'app' and type(item.id) == 'number' and item.id > 0 then
+        if item.type == 'app' and type(item.id) == 'number' and item.id > 0 and item.id <= 4294967295 and item.id % 1 == 0 then
             rows[#rows + 1] = { name = item.name, id = string.format('%d', item.id) }
         end
     end
@@ -51,6 +54,19 @@ local function linked_app(game)
     return caddy.linked(game, '^https?://store%.steampowered%.com/app/(%d+)')
 end
 
+local IMAGE_HOSTS = {
+    ['store.akamai.steamstatic.com'] = true, ['shared.akamai.steamstatic.com'] = true, ['shared.fastly.steamstatic.com'] = true,
+}
+
+local function pictures(app, raw)
+    local base = 'https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/' .. app .. '/'
+    local host = type(raw) == 'string' and raw:match('^https://([%w%.%-]+)/[^/].*$')
+    if not IMAGE_HOSTS[host] or raw:find('[%s%c#\\]') then
+        raw = base .. 'library_hero.jpg'
+    end
+    return { cover = base .. 'library_600x900_2x.jpg', background = raw, logo = base .. 'logo.png' }
+end
+
 local function refresh(p)
     local game = caddy.game(p)
     local app = caddy.store_id(game, 'steam-library')
@@ -59,7 +75,8 @@ local function refresh(p)
         caddy.stop('Steam solo tiene juegos de PC, y este es de otra plataforma')
     end
     local found = not app and not link and caddy.metadata.choose(game, search).id
-    local data = details(app or link or found)
+    local id = app or link or found
+    local data = details(id)
     local released = data.release_date or {}
     if not app then
         -- Steam says nothing of consoles, so a link in the copy for one is no mistake.
@@ -74,8 +91,8 @@ local function refresh(p)
         critic_score = type(data.metacritic) == 'table' and data.metacritic.score or nil,
         developers = data.developers, publishers = data.publishers,
         genres = names(data.genres), features = names(data.categories),
-        links = { { name = 'Steam', url = 'https://store.steampowered.com/app/' .. (app or link or found) } },
-        pictures = { background = data.background_raw },
+        links = { { name = 'Steam', url = 'https://store.steampowered.com/app/' .. id } },
+        pictures = pictures(id, data.background_raw),
     })
 end
 
