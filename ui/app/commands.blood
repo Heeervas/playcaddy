@@ -206,6 +206,7 @@ priv fn bootstrap(move state: playcaddy.renderer.RendererState, locale: playcadd
     let desktop = playcaddy.desktop.DesktopShell.new(editor.current(), state.last_viewport,
         playcaddy.desktop.DesktopLibrary.new(move games, [], [recent_preset()]), playcaddy.desktop.StartPageConfig {}, desktop_labels(catalog, locale))
     desktop.set_view(.LibraryGrid)
+    state.chrome.words = words_in(catalog, locale)
     let full = playcaddy.fullscreen.FullscreenShell.new(theme, state.last_viewport,
         playcaddy.fullscreen.FullscreenLibrary.new(move strip), playcaddy.fullscreen.FullscreenLabels {
             home_hub: catalog.lookup("fullscreen.home", locale), play: catalog.lookup("desktop.play", locale),
@@ -213,10 +214,9 @@ priv fn bootstrap(move state: playcaddy.renderer.RendererState, locale: playcadd
             back: catalog.lookup("fullscreen.back", locale), switch_to_desktop: catalog.lookup("fullscreen.desktop", locale),
             favorite_add: catalog.lookup("desktop.favorite", locale), favorite_remove: catalog.lookup("desktop.unfavorite", locale),
             quit: catalog.lookup("fullscreen.exit", locale), library: catalog.lookup("fullscreen.library", locale),
-            mute_audio: "Silenciar", unmute_audio: "Activar sonido", activity_drawer: "Actividad",
+            mute_audio: "Silenciar", unmute_audio: "Activar sonido", activity_drawer: state.chrome.words.say("activity.title"),
             settings: "Ajustes", achievements: "Logros", resume_running: "En ejecución",
         })
-    state.chrome.words = words_in(catalog, locale)
     let live = Live { worded: locale, state, desktop, full, editor, base, console, rows, catalog: catalog.clone(),
         console_tokens: playcaddy.theme_engine.TokenSet.new(), settings: playcaddy.settings.SettingsState.new(defaults, [], .None) }
     count_presets(mut live)
@@ -252,6 +252,8 @@ priv fn words_follow(mut live: Live) {
     if live.worded == locale { return }
     live.worded = locale
     live.state.chrome.words = words_in(live.catalog, locale)
+    live.facets.stale = true
+    live.explorer.stale = true
     live.desktop.set_labels(desktop_labels(live.catalog, locale))
 }
 
@@ -696,8 +698,34 @@ priv fn palette_items(live: Live) -> Vec<playcaddy.desktop.PaletteItem> {
     for i in 0..playcaddy.theme_engine.BRAND_STYLES.len() {
         out.push(playcaddy.desktop.palette_item(.Style, "$i", w.fill("palette.use_style", "name", playcaddy.theme_engine.BRAND_STYLES[i].name()), "apariencia color"))
     }
-    out.push(playcaddy.desktop.palette_item(.Backup, "backups", w.say("palette.open_backups"), "backup restaurar"))
-    out.push(playcaddy.desktop.palette_item(.Sync, "sync", w.say("palette.open_sync"), "sync conflictos"))
+    // Built-in views use catalog keys; saved presets always use numeric IDs. Old names
+    // find all relevant destinations, never a command that immediately changes data.
+    for (key, aliases) in [("desktop.progress", "estado status completion"), ("desktop.installation", "estado status installed"),
+        ("desktop.visibility", "estado status hidden"), ("desktop.list", "lista list"), ("desktop.queue", "lista de juegos list playlist"),
+        ("metadata.menu_import", "lista list import"), ("activity.title", "actividad activity jobs"),
+        ("palette.scan", "actualizar update refresh sincronizar bibliotecas sync libraries"), ("metadata.menu_metadata", "actualizar update refresh metadatos metadata")] {
+        out.push(playcaddy.desktop.palette_item(.Preset, key, w.say(key), aliases))
+    }
+    if live.desktop.facets.index.values.any({ v => v.facet == .List }) {
+        out.push(playcaddy.desktop.palette_item(.Preset, "desktop.collections", w.say("desktop.collections"), "lista listas list lists playlists"))
+    }
+    if live.desktop.focused_game() is .Some(id) {
+        if live.state.chrome.dossier_tabs().contains(3) {
+            out.push(playcaddy.desktop.palette_item(.Preset, "details.sessions", w.say("details.sessions"), "actividad activity"))
+        }
+        if live.state.metadata.game_id == id && live.state.metadata.copies > 0 {
+            out.push(playcaddy.desktop.palette_item(.Preset, "details.copies", w.say("details.copies"), "copia copias copy copies"))
+        }
+        let dossier = live.state.chrome.aura.dossier
+        if dossier.game == id && dossier.saves.is_some() {
+            out.push(playcaddy.desktop.palette_item(.Preset, "saves.title", w.say("saves.title"), "copia copy saved game"))
+        }
+    }
+    if live.drawer.updater.is_some() {
+        out.push(playcaddy.desktop.palette_item(.Preset, "settings.check_updates", w.say("settings.check_updates"), "actualizar update refresh"))
+    }
+    out.push(playcaddy.desktop.palette_item(.Backup, "backups", w.say("palette.open_backups"), "backup backups restaurar copia copias de seguridad copy"))
+    out.push(playcaddy.desktop.palette_item(.Sync, "sync", w.say("palette.open_sync"), "sync sincronizar sincronización conflictos"))
     if live.settings.saved().sync.enabled { out.push(playcaddy.desktop.palette_item(.Sync, "sync.now", w.say("palette.sync_now"), "sync")) }
     out.push(playcaddy.desktop.palette_item(.Storage, "storage", w.say("palette.open_storage"), "disco espacio disk"))
     for (key, word) in [("catalog.0", "palette.browse_plugins"), ("catalog.1", "palette.browse_themes"), ("discord", "palette.open_discord")] { out.push(playcaddy.desktop.palette_item(.Plugin, key, w.say(word))) }
@@ -812,6 +840,41 @@ priv fn palette_pick(mut live: Live, line: u64) {
             // Shows the game; starting it is for its own button.
             go(mut live, .Library)
             let _ = reveal(mut live, number.to_i64())
+        },
+        .Preset if key == "desktop.list" => choose_view(mut live, .List),
+        .Preset if key == "desktop.queue" => {
+            if live.state.chrome.page == .Hub { hub_message(mut live, .Tab(4), 0) }
+            else {
+                live.state.chrome.hub.tab = 4
+                go(mut live, .Hub)
+            }
+        },
+        .Preset if key == "activity.title" => show_activity(mut live),
+        .Preset if key is "details.sessions" | "details.copies" | "saves.title" => {
+            choose_view(mut live, .Details)
+            dispatch_click(mut live, .Tab(if key == "details.sessions" { 3 } else { 0 }), 0)
+        },
+        .Preset if key == "metadata.menu_import" => open_library_tool(mut live, .Import),
+        .Preset if key == "settings.check_updates" => palette_settings(mut live, live.state.chrome.words.say(key)),
+        .Preset if key == "metadata.menu_metadata" => start_refresh(mut live, false, false),
+        .Preset if key == "palette.scan" => {
+            refresh_message(mut live, .Menu)
+            live.state.chrome.drawer.refresh.cursor = playcaddy.renderer.UPDATE_ORDER.find_index({ i => i == 1 }) ?? 0
+        },
+        .Preset if key.starts_with("desktop.") => {
+            let facet: playcaddy.desktop.Facet = match key {
+                "desktop.progress" => .Completion, "desktop.installation" => .Installed,
+                "desktop.visibility" => .Hidden, "desktop.collections" => .List, _ => return,
+            }
+            go(mut live, .Library)
+            if !live.state.chrome.filters_open { dispatch_click(mut live, .Filters, 0) }
+            let section = FacetSection.Of(facet)
+            if !live.facets.open.contains(section) { facet_act(mut live, .Open(section)) }
+            build_facets(mut live)
+            live.facets.cursor = live.facets.acts.find_index({ a => a == .Open(section) }) ?? 0
+            live.facets.focused = true
+            live.facets.keys = true
+            live.facets.reveal = true
         },
         .Preset => {
             go(mut live, .Library)
