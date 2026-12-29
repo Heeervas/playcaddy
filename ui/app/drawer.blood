@@ -22,8 +22,7 @@ priv struct DrawerState {
     together: Vec<str> = [],
     /// Those that need a program that is not here.
     empty: Vec<str> = [],
-    /// Plugin groups he has opened.
-    kinds: Vec<u64> = [],
+    optional_open: bool = false,
     /// The last thing he used was the mouse, so a menu belongs at the pointer.
     pointed: bool = false,
     start_view: u64 = 1,
@@ -461,6 +460,7 @@ priv fn drawer_sync(mut live: Live) {
     live.state.chrome.drawer.open = tab.is_some() && live.drawer.scroll_test.is_none()
     if tab is .Some(i) { live.state.chrome.drawer.tab = i }
     if now != was {
+        if now != .Some(.ThemeEditor) { live.state.chrome.drawer.from_settings = false }
         if was == .Some(.Refresh) || was == .Some(.RefreshMenu) {
             live.drawer.focus = .None
             live.drawer.tabbed = false
@@ -538,6 +538,27 @@ priv fn drawer_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u
         .Area(.ImportList, edit) => import_area(mut live, edit),
         .Area(.Journal, edit) => journal_area(mut live, edit),
         .Tab(i) => open_panel(mut live, i),
+        .Category(i) => {
+            if i >= playcaddy.renderer.CATEGORIES.len() { return }
+            if i != 5 { diagnostics_show(mut live, false) }
+            forget_secrets(mut live)
+            live.drawer.settings_top = true
+            live.state.chrome.drawer.settings.category = i
+            live.state.chrome.drawer.settings.query = ""
+            live.state.chrome.drawer.settings.filter = 0
+            live.drawer.leap = .None
+        },
+        .HealthFilter(i) => {
+            if i > 3 { return }
+            forget_secrets(mut live)
+            live.state.chrome.drawer.settings.filter = i
+            live.drawer.settings_top = true
+        },
+        .Customize => {
+            open_panel(mut live, 2)
+            live.state.chrome.drawer.from_settings = true
+        },
+        .BackToSettings => open_panel(mut live, 0),
         .Close if live.desktop.overlay == .Some(.Refresh) => refresh_cancel(mut live),
         .Close => { live.desktop.overlay = .None },
         .Query(text) => {
@@ -545,8 +566,10 @@ priv fn drawer_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u
             if live.desktop.overlay == .Some(.ThemeEditor) && text == playcaddy.renderer.FIELDS_TITLE {
                 open_panel(mut live, 0)
                 live.settings.select_section(.Appearance)
+                live.state.chrome.drawer.settings.category = 1
             }
             forget_secrets(mut live)
+            if text.trim().is_empty() && live.state.chrome.drawer.settings.category != 5 { diagnostics_show(mut live, false) }
             live.drawer.settings_top = true
             live.state.chrome.drawer.settings.query = text.clone()
         },
@@ -593,6 +616,10 @@ priv fn drawer_escape(mut live: Live) -> bool {
         if live.drawer.menu.steps.len() == 1 { live.desktop.overlay = .None } else { menu_back(mut live) }
         return true
     }
+    if live.desktop.overlay == .Some(.ThemeEditor) && live.state.chrome.drawer.from_settings {
+        open_panel(mut live, 0)
+        return true
+    }
     if live.desktop.overlay == .Some(.GameEditor) && live.state.chrome.drawer.draft.seek.role.is_some() {
         live.state.chrome.drawer.draft.seek = playcaddy.renderer.SeekView {}
         return true
@@ -608,6 +635,7 @@ priv fn drawer_escape(mut live: Live) -> bool {
         }
         if settings_stop_asking(mut live) { return true }
         if !live.state.chrome.drawer.settings.query.is_empty() {
+            if live.state.chrome.drawer.settings.category != 5 { diagnostics_show(mut live, false) }
             live.drawer.settings_top = true
             live.state.chrome.drawer.settings.query = ""
             return true
@@ -938,8 +966,24 @@ priv fn drawer_pad(mut live: Live, action: playcaddy.navigation.NavigationAction
         _ => .None,
     }
     if menu { if key is .Some(k) { key_press(mut live, k, ui.Mods {}, now) } }
-    else if action is .ShoulderPrev | .ShoulderNext && drawer_tab(live) is .Some(tab) && tab < 3 {
-        drawer_message(mut live, .Tab((tab + if action == .ShoulderNext { 1u64 } else { 2 }) % 3), now)
+    else if action is .ShoulderPrev | .ShoulderNext {
+        if live.state.chrome.drawer.compare.open || live.state.nav.activity_open { return true }
+        let next = action == .ShoulderNext
+        match drawer_tab(live) {
+            .Some(0) if !live.store_desk.open => {
+                let n = playcaddy.renderer.CATEGORIES.len()
+                let at = (live.state.chrome.drawer.settings.category + if next { 1 } else { n - 1 }) % n
+                drawer_message(mut live, .Category(at), now)
+                want_focus(mut live, playcaddy.renderer.settings_search_id())
+            },
+            .Some(1) if live.state.chrome.drawer.draft.form.game_id != 0 => {
+                let page = (live.state.chrome.drawer.draft.page + if next { 1u64 } else { 6 }) % 7
+                drawer_message(mut live, .Page(page), now)
+                let target = playcaddy.renderer.drawer_first_id(live.state.chrome.drawer, live.desktop.focused_game() ?? 0)
+                want_focus(mut live, target)
+            },
+            _ => return true,
+        }
         project(mut live)
     } else if key is .Some(k) { live.drawer.presses.push(k) }
     true
@@ -1084,7 +1128,7 @@ priv fn ring_follow(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererM
         let foot = page.y + page.h
         if live.drawer.ringed != id {
             live.drawer.ringed = id
-            live.drawer.scrolls = at.y < foot && at.y + at.h > page.y
+            live.drawer.scrolls = at.x + at.w > page.x && at.y < foot && at.y + at.h > page.y
         }
         // While it moves, the panel sliding or the page scrolling, the line would trail behind it.
         if was != .Some(at) { live.state.frame.mark_dirty() }
@@ -1105,7 +1149,7 @@ priv fn focus_follow(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rend
     if !live.state.chrome.drawer.open || !scene.focus_visible() { return }
     let .Some(page) = scene.rect_of(panel_scroll(live)) else { return }
     let .Some(at) = scene.rect_of(id) else { return }
-    if at.y + at.h < page.y { return }
+    if at.x + at.w <= page.x || at.y + at.h < page.y { return }
     let below = at.y + at.h + 120.0 - page.y - page.h
     let above = page.y + 80.0 - at.y
     let dy = if below > 0.0 { std.f32.min(below, at.y - page.y) } else if above > 0.0 { -above } else { 0.0 }
