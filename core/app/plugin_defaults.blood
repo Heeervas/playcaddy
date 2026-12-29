@@ -9,23 +9,27 @@ pub const WORKER_CONSENT_RECORDS: str = "plugins.worker_consent_records"
 priv const MAX_WORKER_DIGEST_BYTES: u64 = 128 * 1024 * 1024
 // The initial grants cover these programs, not a different executable using the same id.
 pub const BUNDLED_WORKERS: str = "plugins.bundled_workers"
-priv const WORKERS: [(str, str); 4] = [
+priv const WORKERS: [(str, str); 3] = [
     ("xbox-library", "dist/xbox-library/xbox-library.exe"),
-    ("play-state", "dist/play-state/play-state.exe"),
     ("ludusavi", "dist/ludusavi-worker.exe"),
     ("sunshine", "dist/sunshine-worker.exe"),
 ]
 
 priv const EXTRA_STORES: [str; 5] = ["amazon", "riot", "rockstar", "itch", "oculus"]
 
+priv const ARCHIVED_V2: [str; 8] = [
+    "flow-exporter", "hltb", "library-exporter", "play-next",
+    "play-state", "twitch-links", "rawg-metadata", "launchbox-metadata",
+]
+
 priv fn initial_plugins() -> (Vec<str>, Vec<str>) {
     let enabled: Vec<str> = [
         "steam-library", "epic-library", "gog-library", "ea-library",
-        "duplicate-hider", "duplicate-finder", "extra-metadata", "flow-exporter", "hltb",
+        "duplicate-hider", "duplicate-finder", "extra-metadata",
         "media-tools", "metadata-utilities", "link-utilities", "listicles", "lootlog",
-        "mindgame", "now-playing", "play-next", "year-in-review", "game-relations",
-        "gamepass-catalog", "check-dlc", "company-companion", "library-exporter",
-        "simple-game-import", "gog-metadata", "launchbox-metadata", "pcgamingwiki-metadata",
+        "mindgame", "now-playing", "year-in-review", "game-relations",
+        "gamepass-catalog", "check-dlc", "company-companion",
+        "simple-game-import", "gog-metadata", "pcgamingwiki-metadata",
         "steam-metadata", "steam-reviews", "steam-trailers",
     ]
     let workers: Vec<str> = []
@@ -36,12 +40,72 @@ priv fn initial_plugins() -> (Vec<str>, Vec<str>) {
     (enabled, workers)
 }
 
+priv fn has_consent_record(mut tx: playcaddy.db.Database, plugin_id: str) -> Option<bool> needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let .Some(raw) = playcaddy.db.get_setting(mut tx, WORKER_CONSENT_RECORDS)? else { return .Some(false) }
+    let .Ok(records) = (try std.json.decode<Vec<playcaddy.model.WorkerConsentRecord>>(raw)) else { return .None }
+    for rec in records {
+        if rec.plugin_id == plugin_id { return .Some(true) }
+    }
+    .Some(false)
+}
+
+priv fn is_archived_v2(id: str) -> bool {
+    for a in ARCHIVED_V2 {
+        if a == id { return true }
+    }
+    false
+}
+
+/// One-shot v1 -> v2 upgrade: removes archived ghost IDs not installed on disk and retires the bundled
+/// Play State grant without reseeding or overwriting explicit user choices (including `[]`).
+priv fn migrate_v1_to_v2(mut tx: playcaddy.db.Database, folder: str) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    playcaddy.db.set_setting(mut tx, DEFAULTS_VERSION, "2")?
+    if playcaddy.db.get_setting(mut tx, ENABLED)? is .Some(raw) {
+        if (try std.json.decode<Vec<str>>(raw)) is .Ok(enabled) {
+            let kept: Vec<str> = []
+            for id in enabled {
+                if !is_archived_v2(id) || (try manifest_at(std.path.join(folder, id))).is_ok() {
+                    kept.push(id.clone())
+                }
+            }
+            if kept.len() != enabled.len() {
+                playcaddy.db.set_setting(mut tx, ENABLED, std.json.encode(kept))?
+            }
+        }
+    }
+    if playcaddy.db.get_setting(mut tx, BUNDLED_WORKERS)? is .Some(raw) {
+        if (try std.json.decode<Vec<str>>(raw)) is .Ok(bundled) {
+            let kept = bundled.filter { id => id != "play-state" }
+            if kept.len() != bundled.len() {
+                playcaddy.db.set_setting(mut tx, BUNDLED_WORKERS, std.json.encode(kept))?
+            }
+        }
+    }
+    if has_consent_record(mut tx, "play-state")? == .Some(false) {
+        if playcaddy.db.get_setting(mut tx, CONSENTS)? is .Some(raw) {
+            if (try std.json.decode<Vec<str>>(raw)) is .Ok(consents) {
+                let kept = consents.filter { id => id != "play-state" }
+                if kept.len() != consents.len() {
+                    playcaddy.db.set_setting(mut tx, CONSENTS, std.json.encode(kept))?
+                }
+            }
+        }
+    }
+}
+
 /// The marker also belongs on a customized profile: its next edit could turn off the last plugin.
 priv fn seed_plugins(mut db: playcaddy.db.Database, folder: str) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
-    if playcaddy.db.get_setting(mut db, DEFAULTS_VERSION)?.is_some() { return }
+    // The marker records which defaults were seeded. Never reseed an earlier version.
+    let current = playcaddy.db.get_setting(mut db, DEFAULTS_VERSION)?
+    if current.is_some() && current != .Some("1") { return }
     playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
-        if playcaddy.db.get_setting(mut tx, DEFAULTS_VERSION)?.is_some() { return }
-        playcaddy.db.set_setting(mut tx, DEFAULTS_VERSION, "1")?
+        let version = playcaddy.db.get_setting(mut tx, DEFAULTS_VERSION)?
+        if version == .Some("1") {
+            migrate_v1_to_v2(mut tx, folder)?
+            return
+        }
+        if version.is_some() { return }
+        playcaddy.db.set_setting(mut tx, DEFAULTS_VERSION, "2")?
         // Never mistake unreadable choices or existing grants for an untouched profile.
         for key in [ENABLED, CONSENTS, DISABLED] {
             let raw = playcaddy.db.get_setting(mut tx, key)? ?? "[]"
@@ -153,7 +217,7 @@ pub fn check_worker_consent_admission(
     }
     if !found_record {
         // Catalog-managed / non-bundled workers MUST have an explicit complete digest-bound consent record.
-        // Only the 4 shipped bundled workers with their exact shipped entry path are admitted via bundled grants.
+        // Only bundled workers with their exact shipped entry path are admitted via bundled grants.
         if !playcaddy.plugins.can_start(manifest, true) || !is_shipped_bundled_worker(manifest) { return false }
         if !bundled_contains && playcaddy.db.get_setting(mut db, BUNDLED_WORKERS)?.is_some() { return false }
     }
