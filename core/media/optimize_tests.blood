@@ -1,0 +1,57 @@
+namespace playcaddy.media
+
+priv fn solid_picture(w: u32, h: u32, value: u8 = 255) -> image.Image {
+    image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, value) }
+}
+
+test "optimize fits all still roles, preserves alpha and encodes the reported format" {
+    let cases: Vec<(str, u32, u32, u8, u32, u32, str)> = [
+        ("cover", 1600, 2400, 255, 800, 1200, "jpg"),
+        ("background", 3840, 2160, 255, 1920, 1080, "jpg"),
+        ("logo", 1600, 600, 128, 800, 300, "png"),
+        ("icon", 192, 384, 255, 128, 256, "png"),
+        ("screenshot", 700, 1400, 128, 540, 1080, "png"),
+    ]
+    for (role, w, h, alpha, width, height, extension) in cases {
+        let source = image.png_encode(solid_picture(w, h, alpha))?
+        let .Some(pic) = optimize_for_role(role, source, true) else { fail NotFound {} }
+        assert pic.resized && pic.width == width && pic.height == height
+        assert pic.extension == extension && picture_extension(pic.bytes) == .Some(extension.clone())
+        let decoded = image.decode(pic.bytes, image.Caps.default())?
+        assert decoded.w == width && decoded.h == height && decoded.pixels[3] == alpha
+    }
+}
+
+test "optimize does not transcode at the exact limit or round a thin axis to zero" {
+    let icon = image.png_encode(solid_picture(256, 256))?
+    let .Some(exact) = optimize_for_role("icon", icon, true) else { fail NotFound {} }
+    assert !exact.resized && exact.bytes == icon
+    let strip = image.png_encode(solid_picture(1, 1000))?
+    let .Some(thin) = optimize_for_role("icon", strip, true) else { fail NotFound {} }
+    assert thin.resized && thin.width == 1 && thin.height == 256
+}
+
+test "optimize leaves small, disabled and non-still downloads byte identical" {
+    let source = image.jpeg_encode(solid_picture(600, 900), 80)?
+    for (role, enabled) in [("cover", true), ("icon", false), ("trailer", true)] {
+        let .Some(pic) = optimize_for_role(role, source, enabled) else { fail NotFound {} }
+        assert !pic.resized && pic.width == 600 && pic.height == 900
+        assert pic.extension == "jpg" && pic.bytes == source
+    }
+    let webp: Vec<u8> = b"RIFF\x1e\x00\x00\x00WEBPVP8L\x11\x00\x00\x00/\x00\x00\x00\x10\x07\xd0\xff\xfe\xf7\xbf\x80\x81\x88\xe8\x7f\x00\x00"
+    let .Some(tiny) = optimize_for_role("icon", webp, true) else { fail NotFound {} }
+    assert !tiny.resized && tiny.width == 1 && tiny.height == 1 && tiny.extension == "webp" && tiny.bytes == webp
+}
+
+test "optimize rejects invalid or unsupported headers and failed oversized decodes" {
+    assert optimize_for_role("cover", "not an image", false).is_none()
+    let bmp = image.bmp_encode(solid_picture(1, 1))?
+    assert optimize_for_role("cover", bmp, true).is_none()
+    // Valid JPEG frame header (1024x1024), no scan data.
+    let truncated = b"\xff\xd8\xff\xc0\x00\x0b\x08\x04\x00\x04\x00\x01\x01\x11\x00"
+    assert picture_extension(truncated) == .Some("jpg")
+    assert optimize_for_role("icon", truncated, true).is_none()
+    // Even the passthrough path must reject an 8192x8192 frame before allocation.
+    let huge = b"\xff\xd8\xff\xc0\x00\x0b\x08\x20\x00\x20\x00\x01\x01\x11\x00"
+    assert optimize_for_role("icon", huge, false).is_none()
+}
