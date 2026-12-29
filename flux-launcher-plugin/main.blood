@@ -7,8 +7,18 @@ priv struct Settings {
     data_dir: str = "",
 }
 
-priv fn settings() -> Option<Settings> needs { std.sys.Fs, std.sys.Env } {
-    let path = "settings.json"
+priv fn exe_settings_path(exe: str) -> Option<str> {
+    let dir = std.path.parent(exe.replace("\\", "/")) ?? { return .None }
+    if dir.is_empty() { return .None }
+    .Some("${dir}/settings.json")
+}
+
+priv fn settings() -> Option<Settings> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? { return .None }
+    settings_at(exe_settings_path(exe)?)
+}
+
+priv fn settings_at(path: str) -> Option<Settings> needs { std.sys.Fs, std.sys.Env } {
     let config = Settings {}
     if std.sys.Fs.exists(path) ?? true {
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? { return .None }
@@ -397,7 +407,7 @@ test "ranking prefers title then prefix then initials then subsequence, bounded 
 test "Executable_V2 query over stdio reads the projection and returns an actionable row" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
         std.sys.write_text("settings.json", r#"{"projection_path":"index.json"}"#)?
-        let .Some(config) = settings() else { fail NotFound {} }
+        let .Some(config) = settings_at("settings.json") else { fail NotFound {} }
         std.sys.write_text("index.json", """
             {"version":1,"games":[
               {"id":9,"name":"Café &amp; Té","sorting_name":"","legacy_guid":"ref","cover_path":"","last_activity":"",
@@ -454,10 +464,43 @@ test "close and reload_data exit serve cleanly without replying" {
     }
 }
 
-test "default path and missing index" {
+test "settings path uses the executable directory on Windows and POSIX" {
+    let exe = "D:\\Flux\\Plugins\\PlayCaddy\\PlayCaddyFluxPlugin.exe"
+    assert exe_settings_path(exe) == .Some("D:/Flux/Plugins/PlayCaddy/settings.json")
+    assert exe_settings_path("/opt/flux/plugin") == .Some("/opt/flux/settings.json")
+    assert exe_settings_path("PlayCaddyFluxPlugin.exe").is_none()
+    assert exe_settings_path("").is_none()
+}
+
+test "only the plugin directory supplies settings, even when its file is malformed" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("LOCALAPPDATA", "Local")
+        std.sys.write_text("settings.json", r#"{"projection_path":"unrelated.json"}"#)?
+        std.sys.Fs.make_dir_all("D:/Flux/Plugins/PlayCaddy")?
+        let path = "D:/Flux/Plugins/PlayCaddy/settings.json"
+        std.sys.write_text(path, r#"{"projection_path":"D:/Library/flow.json"}"#)?
+        let .Some(config) = settings_at(path) else { fail NotFound {} }
+        assert config.projection_path == "D:/Library/flow.json"
+        std.sys.write_text(path, "{")?
+        assert settings_at(path).is_none()
+    }
+}
+
+test "startup rejects an unknown executable path even with valid working directory settings" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
         std.sys.Env.Test.set("LOCALAPPDATA", "Local")
-        let .Some(config) = settings() else { fail NotFound {} }
+        std.sys.write_text("settings.json", r#"{"projection_path":"unrelated.json"}"#)?
+        assert (try std.sys.Process.self_path()).is_err()
+        assert settings().is_none()
+    }
+}
+
+test "missing plugin settings ignore the working directory and use the default index" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("LOCALAPPDATA", "Local")
+        std.sys.write_text("settings.json", r#"{"projection_path":"unrelated.json"}"#)?
+        std.sys.Fs.make_dir_all("D:/Flux/Plugins/PlayCaddy")?
+        let .Some(config) = settings_at("D:/Flux/Plugins/PlayCaddy/settings.json") else { fail NotFound {} }
         assert config.projection_path == std.path.join(std.path.join("Local", "PlayCaddy"), "flow.json")
         let empty = handle(r#"{"jsonrpc":"2.0","id":1,"method":"query","params":[""]}"#, config)
         assert !empty.stop && std.json.Value.parse(empty.reply)?.get("result")?.get("result")?.len() == 0

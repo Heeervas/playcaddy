@@ -13,9 +13,11 @@ blood test
 blood build --release -o PlayCaddyFluxPlugin.exe
 ```
 
-Copy `plugin.json` and `PlayCaddyFluxPlugin.exe` into their own Flux plugin directory. Use that directory as the working directory. Restart Flux after installation or settings changes. Avoid assigning `pc` to another plugin. This package has no external dependencies and is outside the root Blood workspace.
+Copy `plugin.json` and `PlayCaddyFluxPlugin.exe` into their own Flux plugin directory. Restart Flux after installation. Avoid assigning `pc` to another plugin. This package has no external dependencies and is outside the root Blood workspace.
 
-By default the index is `%LOCALAPPDATA%\PlayCaddy\flow.json` and `PlayCaddy.exe` must be on the executable search path. To override, create a private UTF-8 `settings.json` beside the plugin executable. Prefer an absolute path to the trusted launcher. For example:
+The plugin looks for `settings.json` beside its executable once at startup, regardless of Flux’s working directory. If it cannot determine its executable directory, it exits with code 2. Restart Flux after changing settings to load the new profile.
+
+By default the index is `%LOCALAPPDATA%\PlayCaddy\flow.json` and `PlayCaddy.exe` must be on the executable search path. To override, create a private UTF-8 `settings.json` beside the plugin executable. Use absolute paths so the index, launcher and profile also work from any working directory. For example:
 
 ```json
 {
