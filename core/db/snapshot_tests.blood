@@ -1,0 +1,44 @@
+namespace playcaddy.db
+
+test "snapshot requires a clean checkpoint and no residual WAL" {
+    assert checkpoint_complete(.Some(0), 0)
+    assert !checkpoint_complete(.None, 0)
+    assert !checkpoint_complete(.Some(1), 0)
+    assert !checkpoint_complete(.Some(0), 32)
+}
+
+@tag("db_native")
+test "snapshot publishes a standalone verified WAL database and preserves the previous file on failure" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let source = "/library.sqlite"
+        let dest = "/copy.sqlite"
+        // Restore the committed pre-close image, with the newest game still only in the WAL.
+        let (main, wal) = {
+            let db = Database.open_file(source)?
+            defer Database.close(move db)
+            let _ = insert_game(mut db, sample_game("Faro", "guid-faro"))?
+            let quick = try db.inner.query("PRAGMA quick_check")
+            assert quick is .Err(.Unsupported)
+            (std.sys.Fs.read(source)?, std.sys.Fs.read("$source-wal")?)
+        }
+        assert !wal.is_empty()
+        std.sys.Fs.write(source, main)?
+        std.sys.Fs.write("$source-wal", wal)?
+        let receipt = snapshot_database(source, dest)?
+        assert receipt.schema_version == 2 && receipt.game_count == 1
+        assert !std.sys.Fs.exists("$dest.tmp")? && !std.sys.Fs.exists("$dest-wal")?
+        {
+            let copy = Database.open_readonly(dest)?
+            defer Database.close(move copy)
+            assert get_game_by_guid(mut copy, "guid-faro")?.name == "Faro"
+        }
+        let before = std.sys.Fs.read(dest)?
+        assert (try snapshot_database(source, source)).is_err()
+        assert (try snapshot_database("/missing", dest)).is_err()
+        assert !std.sys.Fs.exists("/missing")?
+        std.sys.Fs.make_dir_all("/folder")?
+        assert (try snapshot_database(source, "/folder")).is_err()
+        assert !std.sys.Fs.exists("/folder.tmp")?
+        assert std.sys.Fs.read(dest)? == before
+    }
+}

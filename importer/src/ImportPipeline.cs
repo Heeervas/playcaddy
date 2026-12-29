@@ -24,7 +24,7 @@ public static class ImportPipeline
     private static readonly string[] OwnedPaths =
     [
         DatabaseFile, DatabaseFile + "-wal", DatabaseFile + "-shm", MediaFolder, RawExtensionsFolder,
-        ReportFile, FailedReportFile, StagingFolder, SnapshotFolder,
+        ReportFile, FailedReportFile, StagingFolder, SnapshotFolder, PlayCaddyWriter.MigrationBackup,
     ];
 
     /// <summary>Returns null for a snapshot-only run, which has nothing to reconcile.</summary>
@@ -138,7 +138,7 @@ public static class ImportPipeline
 
         string? copiedVersion = DescribeVersion(database);
         ReconciliationReport report;
-        using (SqliteConnection connection = PlayCaddyWriter.Open(stagedDatabase))
+        using (SqliteConnection connection = PlayCaddyWriter.Open(stagedDatabase, options.DestinationDirectory))
         {
             long runId = PlayCaddyWriter.Write(connection, data, options);
             log("Reconciling");

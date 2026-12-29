@@ -450,17 +450,18 @@ test "db schema_v1 DDL matches contract invariants" {
 
 test "db pure regression checks: schema versions, session origin guard, playlist preservation, duplicate repair" {
     // 1. Schema version gate refuses newer/negative versions instead of downgrading
-    assert check_schema_version(0i64)? == .InitializeV1
-    assert check_schema_version(1i64)? == .EnsureFtsOnly
-    match (try check_schema_version(2i64)) {
+    assert check_schema_version(0i64)? == .InitializeV2
+    assert check_schema_version(1i64)? == .UpgradeV1
+    assert check_schema_version(2)? == .EnsureFtsOnly
+    match (try check_schema_version(3i64)) {
         .Err(.UnsupportedSchemaVersion { found, supported }) => {
-            assert found == 2i64 && supported == 1i64
+            assert found == 3 && supported == 2
         }
         _ => assert false,
     }
     match (try check_schema_version(-1i64)) {
         .Err(.UnsupportedSchemaVersion { found, supported }) => {
-            assert found == -1i64 && supported == 1i64
+            assert found == -1 && supported == 2
         }
         _ => assert false,
     }
@@ -648,5 +649,131 @@ test "candidate term filters match padded imported names with and without a kind
         }
         query.term_kind = "tag"
         assert list_game_candidates(mut db, query)?.is_empty()
+    }
+}
+
+priv fn seed_v1(path: str) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let db = open_checked(path)?
+    defer Database.close(move db)
+    db.sync_clock()
+    db_exec(mut db, "PRAGMA journal_mode = WAL", "fixture WAL")?
+    db_exec(mut db, schema_v1_ddl(), "v1 fixture")?
+    db_exec(mut db, "PRAGMA user_version = 1", "fixture version")?
+    let _ = insert_game(mut db, sample_game("Faro", "guid-faro"))?
+    db_exec(mut db, "INSERT INTO sessions(game_id,started_at,duration_s,origin) VALUES(1,'2026-01-01',42,'native')", "fixture session")?
+    set_setting(mut db, "library/removed/epic-library/pack/a", "true")?
+    set_setting(mut db, "library/removed/steam-library/400", "true")?
+    set_setting(mut db, "playnite/importexclusions/items/1", r#"{"LibraryId":"cb91dfc9-b977-43bf-8e70-55f46e410fab","GameId":"400","GameName":"Portal"}"#)?
+    set_setting(mut db, "playnite/importexclusions/items/2", r#"{"LibraryId":"gog-library","GameId":"123"}"#)?
+}
+
+priv fn assert_v1_intact(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    assert db.schema_version()? == 1
+    assert !db_query(mut db, "PRAGMA table_info(games)", "games")?.rows.any({ row => col_str(row, 1) == "volume_guid" })
+    assert db_query(mut db, "PRAGMA table_info(sessions)", "sessions")?.rows.len() == 6
+    assert db_query(mut db, "PRAGMA table_info(volume_mounts)", "mounts")?.rows.is_empty()
+    assert get_game_by_guid(mut db, "guid-faro")?.name == "Faro"
+    assert count_of(mut db, "SELECT duration_s FROM sessions WHERE game_id = 1")? == 42
+    assert list_settings(mut db)?.len() == 4
+    assert search_fts_game_ids(mut db, "Faro")? == [1]
+}
+
+@tag("db_native")
+test "schema migration backs up v1, seeds both exclusion formats and keeps FTS across reopen" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let path = "/library.sqlite"
+        seed_v1(path)?
+        {
+            let db = Database.open_file(path)?
+            defer Database.close(move db)
+            assert db.schema_version()? == 2
+            assert search_fts_game_ids(mut db, "Faro")? == [1]
+            assert count_of(mut db, "SELECT count(*) FROM sessions WHERE sync_id IS NULL AND updated_at IS NULL AND deleted_at IS NULL")? == 1
+            assert count_of(mut db, "SELECT count(*) FROM games WHERE volume_guid IS NULL")? == 1
+            assert count_of(mut db, "SELECT count(*) FROM volume_mounts")? == 0
+            let items = list_exclusions(mut db)?
+            assert items.len() == 3 && items[2].game_name == "Portal" && !items[2].excluded_at.is_empty()
+            assert is_excluded(mut db, "epic-library", "Pack/A")? && is_excluded(mut db, "gog-library", "123")?
+            let writer = PluginWriter { plugin: "steam-library" }
+            assert propose_games(mut db, writer, r#"{"store_game_id":"400","name":"Portal"}"#)?.is_empty()
+            remove_exclusion(mut db, "steam-library", "400")?
+            assert get_setting(mut db, "library/removed/steam-library/400")?.is_none()
+            assert get_setting(mut db, "playnite/importexclusions/items/1")?.is_none()
+            assert get_setting(mut db, "playnite/importexclusions/items/2")?.is_some()
+            mark_by_hand(mut db, 1, ["name"])?
+            assert is_field_locked(mut db, 1, "name")? && !is_field_locked(mut db, 1, "notes")?
+        }
+        {
+            let backup = Database.open_readonly("/playcaddy.v1.bak.sqlite")?
+            defer Database.close(move backup)
+            assert_v1_intact(mut backup)?
+        }
+        let db = Database.open_file(path)?
+        defer Database.close(move db)
+        assert !is_excluded(mut db, "steam-library", "400")? && list_exclusions(mut db)?.len() == 2
+        assert search_fts_game_ids(mut db, "Faro")? == [1]
+        let writer = PluginWriter { plugin: "steam-library" }
+        let proposal = r#"{"store_game_id":"400","name":"Portal"}"#
+        let ids = propose_games(mut db, writer, proposal)?
+        assert ids.len() == 1
+        remove_game(mut db, ids[0])?
+        assert propose_games(mut db, writer, proposal)?.is_empty()
+        assert list_exclusions(mut db)?[2].game_name == "Portal"
+    }
+}
+
+@tag("db_native")
+test "schema migration rolls back all additive DDL on a late seed failure and retains the original backup" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let path = "/library.sqlite"
+        seed_v1(path)?
+        {
+            let db = open_checked(path)?
+            defer Database.close(move db)
+            // An incompatible table forces the INSERT to fail after the column additions.
+            db_exec(mut db, "CREATE TABLE import_exclusions(sentinel TEXT); INSERT INTO import_exclusions VALUES('keep')", "inject failure")?
+        }
+        match try Database.open_file(path) {
+            .Err(.NotFound(entity)) => assert entity.contains("add exclusion"),
+            .Err(e) => fail e,
+            .Ok(db) => {
+                Database.close(move db)
+                assert false
+            },
+        }
+        let backup = std.sys.Fs.read("/playcaddy.v1.bak.sqlite")?
+        {
+            let db = open_checked(path)?
+            defer Database.close(move db)
+            assert_v1_intact(mut db)?
+            assert count_of(mut db, "SELECT count(*) FROM import_exclusions WHERE sentinel = 'keep'")? == 1
+            db_exec(mut db, "DROP TABLE import_exclusions; ALTER TABLE sessions ADD COLUMN sync_id TEXT", "repair and retry")?
+        }
+        let db = Database.open_file(path)?
+        defer Database.close(move db)
+        assert db.schema_version()? == 2 && list_exclusions(mut db)?.len() == 3
+        assert std.sys.Fs.read("/playcaddy.v1.bak.sqlite")? == backup
+    }
+}
+
+@tag("db_native")
+test "schema migration refuses a blocked backup without modifying the v1 database" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let path = "/library.sqlite"
+        seed_v1(path)?
+        std.sys.Fs.make_dir_all("/playcaddy.v1.bak.sqlite.tmp")?
+        match try Database.open_file(path) {
+            .Err(.Sql(message)) => assert message.contains("snapshot I/O"),
+            .Err(e) => fail e,
+            .Ok(db) => {
+                Database.close(move db)
+                assert false
+            },
+        }
+        assert !std.sys.Fs.exists("/playcaddy.v1.bak.sqlite")?
+        let db = Database.open_readonly(path)?
+        defer Database.close(move db)
+        assert_v1_intact(mut db)?
+        assert db_query(mut db, "PRAGMA table_info(import_exclusions)", "exclusions")?.rows.is_empty()
     }
 }

@@ -1,12 +1,13 @@
-/// Schema v1 initialization matching `importer/src/Sqlite/schema_v1.sql`.
+/// Schema v2: the original importer DDL plus one additive migration.
 /// Sets WAL mode (for file DBs), foreign keys ON, and creates all tables, indexes, and FTS5.
 namespace playcaddy.db
 
-pub const SCHEMA_VERSION: i64 = 1i64
+pub const SCHEMA_VERSION: i64 = 2
 
 @derive(Copy, Eq)
 pub enum SchemaInitAction {
-    InitializeV1,
+    InitializeV2,
+    UpgradeV1,
     EnsureFtsOnly,
 }
 
@@ -14,7 +15,9 @@ pub enum SchemaInitAction {
 /// Refuses incompatible newer (or negative) versions instead of downgrading.
 pub fn check_schema_version(found: i64) -> SchemaInitAction fails { DbError } {
     if found == 0i64 {
-        .InitializeV1
+        .InitializeV2
+    } else if found == 1 {
+        .UpgradeV1
     } else if found == SCHEMA_VERSION {
         .EnsureFtsOnly
     } else {
@@ -22,7 +25,7 @@ pub fn check_schema_version(found: i64) -> SchemaInitAction fails { DbError } {
     }
 }
 
-/// Ensures schema v1 is initialized on an already-open database.
+/// Ensures the current schema is initialized on an already-open database.
 pub fn Database.init_schema(mut db: Database) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     db.sync_clock()
     init_schema_internal(mut db, false)?
@@ -31,10 +34,8 @@ pub fn Database.init_schema(mut db: Database) needs { std.sys.Clock, std.sys.Fs 
 /// Returns the current SQLite `PRAGMA user_version`.
 pub fn Database.schema_version(mut db: Database) -> i64 needs { std.sys.Fs } fails { DbError } {
     let rows = db_query(mut db, "PRAGMA user_version", "read user_version")?
-    match rows.get(0u64) {
-        .Some(row) => col_i64(row, 0u64),
-        .None => 0i64,
-    }
+    if rows.rows.len() == 1 && col_opt_i64(rows.rows[0], 0) is .Some(ver) { return ver }
+    fail .Sql("missing user_version")
 }
 
 /// Returns the full PlayCaddy schema v1 DDL matching `importer/src/Sqlite/schema_v1.sql`.
@@ -243,24 +244,53 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 }
 
+priv fn add_text_columns(mut db: Database, table: str, names: [str]) needs { std.sys.Fs } fails { DbError } {
+    let columns = db_query(mut db, "PRAGMA table_info($table)", "read $table columns")?
+    for name in names {
+        if !columns.rows.any({ row => col_str(row, 1).ascii_lower_str() == name }) {
+            db_exec(mut db, "ALTER TABLE $table ADD COLUMN $name TEXT", "add $table.$name")?
+        }
+    }
+}
+
+priv fn install_v2(mut db: Database, fresh: bool) needs { std.sys.Fs } fails { DbError } {
+    if fresh { db_exec(mut db, schema_v1_ddl(), "create base schema")? }
+    db_exec(mut db, """
+CREATE TABLE IF NOT EXISTS import_exclusions (
+    plugin_id TEXT NOT NULL,
+    store_game_id TEXT NOT NULL,
+    game_name TEXT NOT NULL,
+    excluded_at TEXT NOT NULL,
+    PRIMARY KEY (plugin_id, store_game_id)
+);
+CREATE TABLE IF NOT EXISTS volume_mounts (
+    volume_guid TEXT PRIMARY KEY,
+    mount_point TEXT NOT NULL,
+    label TEXT,
+    last_seen_at TEXT NOT NULL
+);
+""", "create v2 tables")?
+    add_text_columns(mut db, "games", ["volume_guid"])?
+    add_text_columns(mut db, "sessions", ["sync_id", "updated_at", "deleted_at"])?
+    if !fresh { seed_exclusions(mut db)? }
+    db_exec(mut db, "PRAGMA user_version = $SCHEMA_VERSION", "set schema version")?
+}
+
 priv fn init_schema_internal(mut db: Database, enable_wal: bool) needs { std.sys.Fs } fails { DbError } {
     db_exec(mut db, "PRAGMA foreign_keys = ON;", "enable foreign_keys")?
-    let ver = db.schema_version()?
-    let action = check_schema_version(ver)?
+    let action = check_schema_version(db.schema_version()?)?
     if enable_wal {
         db_exec(mut db, "PRAGMA journal_mode = WAL;", "enable WAL")?
-    }
-    match action {
-        .InitializeV1 => {
-            db_exec(mut db, schema_v1_ddl(), "init schema v1")?
-            db_exec(mut db, "PRAGMA user_version = 1;", "set user_version 1")?
-        }
-        .EnsureFtsOnly => {
-            db_exec(
-                mut db,
-                "CREATE VIRTUAL TABLE IF NOT EXISTS game_fts USING fts5(title, sort_title);",
-                "ensure game_fts",
-            )?
+    } else if action == .UpgradeV1 {
+        // init_schema cannot release a borrowed handle to take a file snapshot.
+        let files = db_query(mut db, "PRAGMA database_list", "check migration target")?
+        if files.rows.len() != 1 || col_opt_str(files.rows[0], 2) != .Some("") {
+            fail .InvalidArgument("use open_file to back up and migrate a file database")
         }
     }
+    if action == .EnsureFtsOnly {
+        db_exec(mut db, "CREATE VIRTUAL TABLE IF NOT EXISTS game_fts USING fts5(title, sort_title);", "ensure game_fts")?
+        return
+    }
+    db.with_transaction({ mut tx: Database => install_v2(mut tx, action == .InitializeV2)? })?
 }
