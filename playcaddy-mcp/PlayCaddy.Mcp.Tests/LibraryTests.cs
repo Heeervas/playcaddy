@@ -259,4 +259,28 @@ public sealed class LibraryTests : IDisposable
         Assert.All(replies[3..6], r => Assert.True(r.GetProperty("result").GetProperty("isError").GetBoolean()));
         Assert.Empty(replies[6].GetProperty("result").GetProperty("structuredContent").GetProperty("games").EnumerateArray());
     }
+
+    [Fact]
+    public void Accepts_schema_v2_libraries_and_rejects_future_versions()
+    {
+        using (var rw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Database, Pooling = false }.ToString()))
+        {
+            rw.Open();
+            using var cmd = rw.CreateCommand();
+            cmd.CommandText = "PRAGMA user_version = 2;";
+            cmd.ExecuteNonQuery();
+        }
+        var stats = Call("library_stats", new { });
+        Assert.True(stats.GetProperty("total_games").GetInt32() >= 4);
+
+        using (var rw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Database, Pooling = false }.ToString()))
+        {
+            rw.Open();
+            using var cmd = rw.CreateCommand();
+            cmd.CommandText = "PRAGMA user_version = 3;";
+            cmd.ExecuteNonQuery();
+        }
+        var rejected = Exchange(Request("library_stats", new { })).Single().GetProperty("result");
+        Assert.True(rejected.GetProperty("isError").GetBoolean());
+    }
 }

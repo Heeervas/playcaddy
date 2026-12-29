@@ -219,8 +219,9 @@ public sealed class PlayCaddyWriter
                 SELECT CASE WHEN json_valid(value_json) THEN value_json ELSE '{}' END AS item
                 FROM settings WHERE key GLOB 'playnite/importexclusions/items/*'
             ), raw(plugin, game, name) AS (
-                SELECT lower(trim(coalesce(item ->> 'LibraryId', item ->> 'PluginId'))),
-                       lower(trim(item ->> 'GameId')), trim(coalesce(item ->> 'GameName', item ->> 'Name', ''))
+                SELECT lower(coalesce(nullif(trim(item ->> 'LibraryId'), ''), nullif(trim(item ->> 'PluginId'), ''))),
+                       lower(nullif(trim(item ->> 'GameId'), '')),
+                       coalesce(nullif(trim(item ->> 'GameName'), ''), nullif(trim(item ->> 'Name'), ''), '')
                 FROM imported
                 UNION ALL
                 SELECT lower(substr(tail, 1, instr(tail, '/') - 1)), lower(substr(tail, instr(tail, '/') + 1)), ''
