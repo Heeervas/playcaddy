@@ -40,11 +40,11 @@ priv fn flux_ask(mut live: Live) {
     drawer_ask(mut live, .FluxSync)
 }
 
-/// With Ajustes shut there is nobody to tell and nothing to look at again.
+/// Always retain the last sync outcome, but suppress reprobes and redraws when Ajustes is closed.
 priv fn flux_answered(mut live: Live, result: playcaddy.app.FluxSyncResult) {
     live.drawer.flux_busy = false
-    if drawer_tab(live) != .Some(0) { return }
     live.drawer.flux_told = .Some(result)
+    if drawer_tab(live) != .Some(0) { return }
     // An answer that is on its way was true before this.
     drawer_ask(mut live, .DiagnosticsProbe { generation: live.drawer.diagnostics_generation + 1, last: live.drawer.discord_tested })
     settings_view(mut live)
@@ -144,8 +144,11 @@ priv fn health_view(live: Live) -> playcaddy.renderer.HealthCard {
         fact(w, "captures", size_text(w, m.capture_bytes / 1024)), fact(w, "video", size_text(w, m.video_bytes / 1024))]
     if perf.trimmed is .Some((before, after)) {
         let (a, b) = (before.private_ws_kb, after.private_ws_kb)
-        let change = if b <= a { "−${size_text(w, a - b)}" } else { "+${size_text(w, b - a)}" }
-        card.trimmed = "${w.fill_both("diagnostics.trimmed", ("before", memory_text(w, a)), ("after", memory_text(w, b)))} ($change)"
+        let base = w.fill_both("diagnostics.trimmed", ("before", memory_text(w, a)), ("after", memory_text(w, b)))
+        card.trimmed = if a > 0 && b > 0 {
+            let change = if b <= a { "−${size_text(w, a - b)}" } else { "+${size_text(w, b - a)}" }
+            "$base ($change)"
+        } else { base }
     }
     let family = match live.pad.glyphs { .Xbox => "Xbox", .PlayStation => "PlayStation", .Nintendo => "Nintendo", .Generic => w.say("diagnostics.pad_generic") }
     let presses = if !perf.guide_available { w.say("diagnostics.guide_missing") }
@@ -196,6 +199,8 @@ priv struct ScrollTest {
     started: u64 = 0,
     from: f32,
     drawn: f32,
+    anchor_id: Option<i64> = .None,
+    anchor_fraction: f32 = 0.0,
     by: f32,
     /// How far the list could go when it began. Another number is another list.
     most: f32,
@@ -204,6 +209,8 @@ priv struct ScrollTest {
     hub: bool = false,
     /// What was held on the controller, which only counts once it is let go.
     pad: u64 = 0xFFFF,
+    /// Whether an analog stick was already deflected when the test began.
+    stick_held: bool = true,
 }
 
 /// Puts Ajustes aside and lets the library move. It needs a list that can.
@@ -223,7 +230,12 @@ priv fn scroll_test_start(mut live: Live) {
         return
     }
     let hub = live.state.chrome.page == .Hub
-    live.drawer.scroll_test = .Some(ScrollTest { from, drawn: live.state.list_offset, by: if most - from >= from { far } else { -far }, most, game: live.desktop.nav.selected_id, hub })
+    live.drawer.scroll_test = .Some(ScrollTest {
+        from, drawn: live.state.list_offset,
+        anchor_id: live.desktop.nav.scroll_anchor_id,
+        anchor_fraction: live.desktop.nav.scroll_anchor_fraction,
+        by: if most - from >= from { far } else { -far }, most, game: live.desktop.nav.selected_id, hub,
+    })
     live.drawer.performance.test_requested = true
     // Straight there and back: the lounge is not opened again, so it stays as he left it.
     if hub { live.state.chrome.page = .Library }
@@ -252,7 +264,11 @@ priv fn scroll_test_restore(mut live: Live, told: str) -> bool {
     live.drawer.scroll_told = told.clone()
     if run.game is .Some(id) && live.desktop.nav.selected_id != run.game { let _ = live.desktop.select_game(id) }
     live.desktop.scroll_list(run.from)
+    live.desktop.nav.scroll_anchor_id = run.anchor_id
+    live.desktop.nav.scroll_anchor_fraction = run.anchor_fraction
     live.state.nav.scroll_offset_px = live.desktop.nav.scroll_offset_px
+    live.state.nav.scroll_anchor_id = run.anchor_id
+    live.state.nav.scroll_anchor_fraction = run.anchor_fraction
     live.state.list_offset = if run.drawn == run.from { live.desktop.nav.scroll_offset_px } else { run.drawn }
     live.state.note_window()
     if run.hub { live.state.chrome.page = .Hub }
@@ -270,20 +286,27 @@ priv fn scroll_test_stop(mut live: Live, told: str) {
 /// Anything he does stops it, and does nothing else. True when it was for this. A key that is still held is the one
 /// that started it.
 priv fn scroll_test_heard(mut live: Live, event: ui.engine.HostEvent) -> bool {
-    if live.drawer.scroll_test.is_none() { return false }
-    if event.kind == ui.engine.EV_TEXT { return true }
-    let key = event.kind == ui.engine.EV_KEY
+    let .Some(run) = live.drawer.scroll_test else { return false }
+    let key = event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT
     if key && event.mods & ui.engine.MOD_REPEAT != 0 { return true }
+    // Ignore the immediate space/enter character emitted on the same activation turn before the test steps.
+    if event.kind == ui.engine.EV_TEXT && run.started == 0 && (event.b == 32 || event.b == 13 || event.b == 10) { return true }
     if !key && event.kind != ui.engine.EV_DOWN && event.kind != ui.engine.EV_SCROLL && event.kind != ui.engine.EV_BLUR { return false }
     scroll_test_stop(mut live, "diagnostics.test_cancelled")
     event.kind != ui.engine.EV_BLUR
 }
 
-/// The controller stops it as well, with a button pressed after it began.
+/// The controller stops it as well, with a button pressed or analog stick moved beyond the deadzone after it began.
 priv fn scroll_test_pad(mut live: Live, bits: u64) -> bool {
     let .Some(run) = live.drawer.scroll_test else { return false }
     let held = bits & 0xFFFF
-    if held & ~run.pad != 0 { scroll_test_stop(mut live, "diagnostics.test_cancelled") }
-    else { live.drawer.scroll_test = .Some(ScrollTest { pad: held, ..run }) }
+    let lx = (bits >> 16).to_i16().to_f32() / 32768.0
+    let ly = (bits >> 32).to_i16().to_f32() / 32768.0
+    let stick_active = std.f32.abs(lx) >= 0.3 || std.f32.abs(ly) >= 0.3
+    if (held & ~run.pad != 0) || (!run.stick_held && stick_active) {
+        scroll_test_stop(mut live, "diagnostics.test_cancelled")
+    } else {
+        live.drawer.scroll_test = .Some(ScrollTest { pad: held, stick_held: run.stick_held && stick_active, ..run })
+    }
     true
 }

@@ -110,6 +110,18 @@ test "diagnostics: it says what was measured in his language, and what was not i
     // Over by a thousandth is over.
     assert card.screen[2].mood == .Some(.Warn) && card.screen[3].value.contains("7") && card.screen[3].value.contains(playcaddy.renderer.grouped(1200))
     assert card.trimmed.contains("200${dot}0 MB → 100${dot}0 MB") && card.trimmed.contains("−100${dot}0 MB")
+    // An unavailable measurement (0) must never fabricate a delta.
+    live.drawer.performance.trimmed = .Some((playcaddy.model.MemorySnapshot { private_ws_kb: 0 }, playcaddy.model.MemorySnapshot { private_ws_kb: 102_400 }))
+    project(mut live)
+    let missing_before = health_shown(live)?
+    assert !missing_before.trimmed.contains("+") && !missing_before.trimmed.contains("−")
+    live.drawer.performance.trimmed = .Some((playcaddy.model.MemorySnapshot { private_ws_kb: 204_800 }, playcaddy.model.MemorySnapshot { private_ws_kb: 0 }))
+    project(mut live)
+    let missing_after = health_shown(live)?
+    assert !missing_after.trimmed.contains("+") && !missing_after.trimmed.contains("−")
+    live.drawer.performance.trimmed = .Some((playcaddy.model.MemorySnapshot { private_ws_kb: 204_800 }, playcaddy.model.MemorySnapshot { private_ws_kb: 102_400 }))
+    project(mut live)
+    let card = health_shown(live)?
     assert card.memory[3].value.starts_with("8${dot}0 MB · ") && card.pad[1].value.contains("2") && card.pad_notes.len() == 2
     live.drawer.diagnostics.gamebar = .Disabled
     project(mut live)
@@ -133,28 +145,38 @@ test "diagnostics: the scrolling test moves the library and gives everything bac
     for (cancel, hub) in [(false, false), (true, false), (false, true), (true, true)] {
         let live = measured_live(900)?
         live.desktop.scroll_list(700.0)
+        // Preserve a custom logical anchor distinct from the pixel recalculation.
+        live.desktop.nav.scroll_anchor_id = .Some(77)
+        live.desktop.nav.scroll_anchor_fraction = 0.375
         live.state.nav.scroll_offset_px = live.desktop.nav.scroll_offset_px
+        live.state.nav.scroll_anchor_id = .Some(77)
+        live.state.nav.scroll_anchor_fraction = 0.375
         live.state.list_offset = live.desktop.nav.scroll_offset_px
         if hub { live.state.chrome.page = .Hub }
         project(mut live)
         let (from, drawn, page) = (live.desktop.nav.scroll_offset_px, live.state.list_offset, live.state.chrome.page)
         let (game, saved) = (live.state.nav.selected_id, live.settings.saved().to_owned())
+        let samples = frame_samples()
         dispatch_click(mut live, .Drawer(.Put("diagnostics.test", 1.0)), 4)
         assert live.drawer.scroll_test.is_some() && live.drawer.performance.test_requested && !live.state.chrome.drawer.open && live.state.chrome.page == .Library
         // A second press is the same test.
         dispatch_click(mut live, .Drawer(.Put("diagnostics.test", 1.0)), 4)
         scroll_test_step(mut live, 1_000_000_000)
+        observe_frame(mut samples, mut live.drawer.performance, 1_000_000_000, .Some(3_000))
         assert live.desktop.nav.scroll_offset_px == from
         scroll_test_step(mut live, 3_500_000_000)
+        observe_frame(mut samples, mut live.drawer.performance, 3_500_000_000, .Some(6_000))
         assert std.f32.abs(live.desktop.nav.scroll_offset_px - from) > live.desktop.list_pitch()
         if cancel { dispatch_click(mut live, .Drawer(.Put("diagnostics.test", 0.0)), 5) }
         else {
-            live.drawer.performance.test_requested = false
-            live.drawer.performance.test_stats = .Some(playcaddy.diagnostics.FrameStats { count: 700, p50_us: 3_000, p95_us: 0, p99_us: 6_000, max_us: 0, over_budget_6900us: 0 })
+            observe_frame(mut samples, mut live.drawer.performance, 6_000_000_001, .None)
+            assert !live.drawer.performance.test_requested
             scroll_test_stop(mut live, "")
         }
         assert live.drawer.scroll_test.is_none() && !live.drawer.performance.test_requested
         assert live.desktop.nav.scroll_offset_px == from && live.state.nav.scroll_offset_px == from && live.state.list_offset == drawn
+        assert live.desktop.nav.scroll_anchor_id == .Some(77) && live.desktop.nav.scroll_anchor_fraction == 0.375
+        assert live.state.nav.scroll_anchor_id == .Some(77) && live.state.nav.scroll_anchor_fraction == 0.375
         assert live.state.nav.selected_id == game && live.state.chrome.page == page && live.settings.saved() == saved
         assert live.state.chrome.drawer.open && drawer_tab(live) == .Some(0) && live.drawer.performance.diagnostics_open
         assert live.drawer.focus == .Some(playcaddy.renderer.scroll_test_id())
@@ -201,9 +223,19 @@ test "diagnostics: anything he does stops the scrolling test and does nothing el
     }
     let live = measured_live(900)?
     scroll_test_start(mut live)
+    // Immediate Space EV_TEXT from button activation before stepping does not self-cancel, while a printable letter cancels.
+    assert window_input(mut live, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: 32, t_ns: 0 }, 5) && live.drawer.scroll_test.is_some()
+    assert window_input(mut live, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: 97, t_ns: 0 }, 6) && live.drawer.scroll_test.is_none()
+    scroll_test_start(mut live)
     // What he held on the controller to start it does not count until he lets it go.
     assert scroll_test_pad(mut live, 0x1000) && scroll_test_pad(mut live, 0x1000) && live.drawer.scroll_test.is_some()
     assert scroll_test_pad(mut live, 0) && scroll_test_pad(mut live, 0x1000) && live.drawer.scroll_test.is_none() && !scroll_test_pad(mut live, 0)
+    // Analog stick deflection beyond the deadzone cancels once centered first.
+    scroll_test_start(mut live)
+    let stick_right = (20000u64) << 16
+    assert scroll_test_pad(mut live, stick_right) && live.drawer.scroll_test.is_some()
+    assert scroll_test_pad(mut live, 0) && live.drawer.scroll_test.is_some()
+    assert scroll_test_pad(mut live, stick_right) && live.drawer.scroll_test.is_none()
     scroll_test_start(mut live)
     resize_live(mut live, playcaddy.theme_engine.Viewport { width: 1280.0, height: 720.0 })
     assert live.drawer.scroll_test.is_none() && live.state.chrome.drawer.open
@@ -243,12 +275,32 @@ test "flux drawer: one press asks once, and the answer looks at the tools again 
     assert !flux_shown(live)?.busy && flux_shown(live)?.told == w.say("flux.told_ready")
     tools_said(mut live, [playcaddy.model.ToolHealthRow { tool: "Flux Launcher", installed: .Yes, configured: .Yes }])
     assert flux_shown(live)?.status == w.say("flux.aligned") && !live.drawer.diagnostics_sample
-    // The answer comes when he has gone.
+    // The answer comes when he has gone: retain flux_told without reprobing or activating diagnostics sampling.
     dispatch_click(mut live, .Drawer(.Put("flux.sync", 1.0)), 3)
     dispatch_click(mut live, .Drawer(.Close), 4)
     live.pending.clear()
     drawer_update(mut live, .FluxSynced(.Ready))
-    assert live.pending.is_empty() && !live.drawer.flux_busy && live.drawer.flux_told.is_none() && !live.drawer.diagnostics_sample
+    assert live.pending.is_empty() && !live.drawer.flux_busy && live.drawer.flux_told == .Some(.Ready) && !live.drawer.diagnostics_sample
+}
+
+test "discord card: shows published label only when authoritative presence is connected for the active game" {
+    let live = shell_fixture()?
+    live.drawer.ready = true
+    settings_fixture(mut live, { mut s: playcaddy.settings.AppSettings => s.discord.enabled = true })
+    live.state.playing_game_id = .Some(1)
+    live.drawer.discord_tested = .Some(.Connected)
+    live.quiet.discord.by_test = true
+    live.drawer.discord_state = playcaddy.model.DiscordPresenceState { state: .NotRunning }
+    dispatch_click(mut live, .Settings, 1)
+    let w = live.state.chrome.words.clone()
+    let .Some(line1) = setting_line(live, "integrations", "discord.card") else { fail NotFound {} }
+    let .Discord(preview) = line1.control else { fail NotFound {} }
+    assert preview.title == w.say("discord.would")
+    live.drawer.discord_state = playcaddy.model.DiscordPresenceState { state: .Connected, game_id: .Some(1) }
+    project(mut live)
+    let .Some(line2) = setting_line(live, "integrations", "discord.card") else { fail NotFound {} }
+    let .Discord(active) = line2.control else { fail NotFound {} }
+    assert active.title == w.say("discord.now")
 }
 
 test "flux drawer: a photograph asks for nothing, and giving a group back presses none of its buttons" {
