@@ -2,10 +2,10 @@
 namespace playcaddy.desktop
 
 @derive(Copy, Eq)
-pub enum PaletteKind { Game, Preset, Style, Backup, Sync, Storage, Plugin, System }
+pub enum PaletteKind { Game, Action, Tool, Preset, Style, Backup, Sync, Storage, Plugin, System }
 
 /// The order of the sections while nothing has been typed.
-pub const PALETTE_KINDS: [PaletteKind; 8] = [.Game, .Preset, .Style, .Backup, .Sync, .Storage, .Plugin, .System]
+pub const PALETTE_KINDS: [PaletteKind; 10] = [.Game, .Action, .Tool, .Preset, .Style, .Backup, .Sync, .Storage, .Plugin, .System]
 
 pub struct PaletteItem {
     pub kind: PaletteKind,
@@ -29,13 +29,68 @@ pub fn palette_item(kind: PaletteKind, key: str, label: str, also: str = "") -> 
     PaletteItem { kind, key: key.clone(), label: label.clone(), name: fold_text(label), also: fold_text(also) }
 }
 
+priv fn utility_title(name: str) -> bool {
+    for word in ["lossless scaling", "steamvr", "wallpaper engine", "3dmark", "soundpad", "controller companion", "video player", "media player", "benchmark", "pre-game editor"] {
+        if name.contains(word) { return true }
+    }
+    false
+}
+
+priv fn utility_genre(name: str) -> bool {
+    fold_text(name) is "utilidades" | "utilities" | "utility" | "software" | "benchmark"
+        | "video production" | "audio production" | "photo editing" | "animation & modeling" | "design & illustration" | "web publishing"
+}
+
+priv fn utility_category(name: str) -> bool {
+    fold_text(name) is "utilidades" | "utilities" | "utility" | "herramientas" | "tools" | "tool"
+}
+
+/// Aligns with `only_a_tool`: classify software by title, all-software genres, or explicit
+/// utility category, never by `.Tag` (real games like Atari 50 carry a "Software" tag).
+/// 0 = ignored, 1 = software genre, 2 = non-software genre, 3 = utility category.
+priv fn utility_flags(ix: FacetIndex) -> Vec<u8> {
+    [match v.facet {
+        .Category if utility_category(v.label) => 3u8,
+        .Genre => if utility_genre(v.label) { 1u8 } else { 2u8 },
+        _ => 0u8,
+    } for v in ix.values]
+}
+
+priv fn is_utility(game: DesktopGame, name: str, ix: FacetIndex, flags: Vec<u8>) -> bool {
+    if utility_title(name) { return true }
+    let any_genre = false
+    let all_soft_genre = true
+    if ix.rows.lookup(game.summary.id) is .Some(row) {
+        for i in ix.from[row].to_u64()..ix.from[row + 1].to_u64() {
+            match flags[ix.links[i].to_u64()] {
+                3u8 => return true,
+                1u8 => { any_genre = true },
+                2u8 => { any_genre = true; all_soft_genre = false },
+                _ => {},
+            }
+        }
+    }
+    for t in game.terms {
+        if t.kind == "category" && utility_category(t.name) { return true }
+        if t.kind == "genre" {
+            any_genre = true
+            if !utility_genre(t.name) { all_soft_genre = false }
+        }
+    }
+    any_genre && all_soft_genre
+}
+
 /// His games by name, the ones he played last first. Hidden ones and repeated copies stay out.
 pub fn DesktopShell.palette_games(s: DesktopShell) -> Vec<PaletteItem> {
     let lib = s.library
     let recent: Vec<u64> = []
+    let flags = utility_flags(s.facets.index)
+    let tools: Vec<bool> = Vec.filled(lib.games.len(), false)
     for i in 0..lib.games.len() {
         let g = lib.games[i].summary
-        if g.is_hidden || lib.games[i].is_secondary_duplicate || g.last_activity.is_empty() { continue }
+        if g.is_hidden || lib.games[i].is_secondary_duplicate { continue }
+        tools[i] = is_utility(lib.games[i], lib.keys[i].name, s.facets.index, flags)
+        if tools[i] || g.last_activity.is_empty() { continue }
         let at = recent.len()
         while at > 0 && lib.games[recent[at - 1]].summary.last_activity.cmp(g.last_activity) is .Less { at -= 1 }
         if at >= PALETTE_IDLE_MOST { continue }
@@ -45,14 +100,14 @@ pub fn DesktopShell.palette_games(s: DesktopShell) -> Vec<PaletteItem> {
     let out: Vec<PaletteItem> = [game_item(lib, i) for i in recent]
     for i in 0..lib.games.len() {
         if lib.games[i].summary.is_hidden || lib.games[i].is_secondary_duplicate || recent.contains(i) { continue }
-        out.push(game_item(lib, i))
+        out.push(game_item(lib, i, tools[i]))
     }
     out
 }
 
-priv fn game_item(lib: DesktopLibrary, i: u64) -> PaletteItem {
+priv fn game_item(lib: DesktopLibrary, i: u64, tool: bool = false) -> PaletteItem {
     let g = lib.games[i].summary
-    PaletteItem { kind: .Game, key: "${g.id}", label: g.name.clone(), name: lib.keys[i].name.clone(), also: "" }
+    PaletteItem { kind: if tool { .Tool } else { .Game }, key: "${g.id}", label: g.name.clone(), name: lib.keys[i].name.clone(), also: "" }
 }
 
 /// How well `word` names something inside `text`, both folded: 0 is not at all.
@@ -87,7 +142,9 @@ priv fn word_score(word: str, text: str) -> u64 {
 priv fn palette_score(words: Vec<str>, item: PaletteItem) -> u64 {
     let total: u64 = 0
     for word in words {
-        let score = std.num.max(word_score(word, item.name) * 2, word_score(word, item.also))
+        // A whole intent (disco) beats a partial word (Discord), but not an exact title.
+        let alias = if !item.also.is_empty() && " ${item.also} ".contains(" $word ") { 160 } else { word_score(word, item.also) }
+        let score = std.num.max(word_score(word, item.name) * 2, alias)
         if score == 0 { return 0 }
         total += score
     }
