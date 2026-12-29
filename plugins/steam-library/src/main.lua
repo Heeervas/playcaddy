@@ -827,7 +827,7 @@ end
 -- The only members a sync reads from GetOwnedGames.
 local OWNED_KEEP = {
     response = true, games = true,
-    appid = true, name = true, playtime_forever = true, rtime_last_played = true,
+    appid = true, name = true, playtime_forever = true, playtime_2weeks = true, rtime_last_played = true,
 }
 
 local function valid_appid(item)
@@ -1159,12 +1159,13 @@ local function prepare_game(appid, game, loc, scan_clean, known, force)
     end
     -- Playtime is a baseline: Core keeps the sessions PlayCaddy measured itself.
     local playtime, played = '', tonumber(game.rtime_last_played) or 0
-    if not game.local_only then
-        playtime = string.format('%.0f', floor(math.max(tonumber(game.playtime_forever) or 0, 0) * 60))
+    local minutes = tonumber(game.playtime_forever)
+    if minutes and minutes * 60 >= 1 and minutes * 60 <= 3153600000 then
+        playtime = string.format('%.0f', floor(minutes * 60))
     end
     played = played > 0 and string.format('%.0f', floor(played)) or ''
     local fingerprint = stable_hash_hex(concat(
-        { appid, name, installed, directory, size, playtime, updated, played }, '|'))
+        { appid, name, installed, directory, size, playtime, updated, played, game.playtime_2weeks or '' }, '|'))
     if known == fingerprint and not force then
         return fingerprint
     end
@@ -1245,7 +1246,7 @@ local function run_sync(params)
     }
     -- Prepare every request before sending the first: preparing is nearly all of the
     -- cost, so a call the host stops for its steps has not proposed half a library.
-    local pending = {}
+    local pending, recent = {}, {}
     for i = 1, #games do
         local game = games[i]
         local appid = string.format('%.0f', game.appid)
@@ -1255,6 +1256,11 @@ local function run_sync(params)
         end
         if not game.local_only then
             summary.web_owned = summary.web_owned + 1
+            local minutes = tonumber(game.playtime_2weeks)
+            if minutes and minutes >= 0 and minutes <= 20160 then
+                recent[appid] = minutes
+            end
+            game.playtime_2weeks = recent[appid]
         end
         local fingerprint, request = prepare_game(appid, game, loc, scan_clean, fingerprints[appid], cfg.force)
         if request then
@@ -1278,6 +1284,11 @@ local function run_sync(params)
         end
         changed = changed or fingerprints[title.appid] ~= title.fingerprint
         fingerprints[title.appid] = title.fingerprint
+    end
+    -- Protocol v1 has no recent-time column. Keep Steam's rolling snapshot in minutes, not in the baseline.
+    if not STATE.cancelled and summary.web_owned > 0 and next(recent) then
+        local err = save_kv('playtime_2weeks', recent, stable_hash_hex(json_encode(recent)))
+        if err then warnings[#warnings + 1] = 'No se pudo guardar el tiempo reciente de Steam' end
     end
     if changed then
         local all = {}
