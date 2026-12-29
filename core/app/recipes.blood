@@ -1,0 +1,720 @@
+/// P1.1 Declarative Launch Recipes: per-game persistence, built-in templates,
+/// dependency detection, step validation, and ordered execution summaries.
+/// Default unconfigured behavior is normal launch (`Inicio normal`).
+namespace playcaddy.app
+
+pub const NORMAL_LAUNCH_LABEL: str = "Inicio normal"
+pub const CONFIGURE_TOOL_LABEL: str = "Configurar"
+priv const MIN_STEP_TIMEOUT_MS: u32 = 1_000
+priv const MAX_STEP_TIMEOUT_MS: u32 = 300_000
+priv const DEFAULT_STEP_TIMEOUT_MS: u32 = 30_000
+priv const MAX_RECIPE_STEPS: u64 = 16
+priv const MAX_STEP_ARGS: u64 = 64
+priv const MAX_COMMAND_BYTES: u64 = 65_536
+
+/// Failure behavior for a recipe step or opt-in hook.
+@derive(Copy, Eq, std.Json)
+pub enum StepFailurePolicy {
+    AbortLaunch,
+    ContinueOnError,
+    FallbackNormalLaunch,
+}
+
+/// Built-in declarative recipe templates exposed in F3 -> Acciones / Inicio -> Recetas de inicio.
+@derive(Copy, Eq, std.Json)
+pub enum RecipeTemplateKind {
+    VortexMo2,
+    LosslessScaling,
+    RtssProfile,
+    AutoHdrRefresh,
+    SunshineMoonlight,
+    CompanionApp,
+}
+
+/// Dependency state for a declarative recipe card.
+@derive(Eq, std.Json)
+pub enum DependencyStatus {
+    Ready(str),
+    Missing(str),
+    Declarative(str),
+}
+
+/// One declarative recipe card configured for a game.
+@derive(Eq, std.Json)
+pub struct RecipeCard {
+    pub kind: RecipeTemplateKind,
+    pub enabled: bool = false,
+    pub tool_path: str = "",
+    pub profile_name: str = "",
+    pub arguments: Vec<str> = [],
+    pub directory: str = "",
+    pub phase: playcaddy.model.LaunchPhase = .BeforeLaunch,
+    pub timeout_ms: u32 = DEFAULT_STEP_TIMEOUT_MS,
+    pub failure_policy: StepFailurePolicy = .FallbackNormalLaunch,
+    pub refresh_hz: u32 = 0,
+    pub auto_hdr: bool = false,
+    pub restore_on_exit: bool = false,
+}
+
+/// Persisted declarative recipe profile for a game (strictly separate from `ScriptConsent`).
+@derive(Eq, std.Json)
+pub struct RecipeProfile {
+    pub game_id: i64,
+    pub cards: Vec<RecipeCard> = [],
+    pub default_policy: StepFailurePolicy = .FallbackNormalLaunch,
+    /// Imported recipes never auto-enable scripts; explicit user opt-in is always required.
+    pub imported: bool = false,
+}
+
+/// UI-ready status card for one built-in template.
+@derive(Eq, std.Json)
+pub struct RecipeCardSummary {
+    pub kind: RecipeTemplateKind,
+    pub title: str,
+    pub effect: str,
+    pub enabled: bool,
+    pub dependency: DependencyStatus,
+    pub action_label: str,
+    pub normal_launch_available: bool,
+}
+
+/// One compiled, ordered step in a game's launch recipe.
+@derive(Eq, std.Json)
+pub struct PlannedRecipeStep {
+    pub step: playcaddy.model.RecipeStep,
+    pub label: str,
+    pub template: Option<RecipeTemplateKind> = .None,
+    pub failure_policy: StepFailurePolicy = .FallbackNormalLaunch,
+    pub requires_consent: bool = false,
+    pub declarative: bool = false,
+    pub dependency: DependencyStatus = .Declarative(""),
+}
+
+/// Complete ordered execution summary and dependency evaluation for a game.
+@derive(Eq, std.Json)
+pub struct RecipeExecutionPlan {
+    pub game_id: i64,
+    pub is_normal_launch: bool = true,
+    pub summary_label: str = "Inicio normal",
+    pub cards: Vec<RecipeCardSummary> = [],
+    pub steps: Vec<PlannedRecipeStep> = [],
+    pub missing_tools: Vec<str> = [],
+    pub normal_launch_available: bool = true,
+    pub consent_required: bool = false,
+    pub consent_granted: bool = false,
+}
+
+/// Stored recipe step payload — explicitly excludes `ScriptConsent` so imported JSON cannot forge opt-in.
+@derive(Eq, std.Json)
+priv struct StoredRecipeSteps {
+    steps: Vec<playcaddy.model.RecipeStep> = [],
+}
+
+priv fn recipe_steps_key(game_id: i64) -> str { "game/$game_id/launch_recipe" }
+priv fn recipe_profile_key(game_id: i64) -> str { "game/$game_id/recipe_profile" }
+priv fn script_consent_key(game_id: i64) -> str { "game/$game_id/script_consent" }
+
+priv const FORBIDDEN_EXTENSIONS: [str; 12] = [
+    ".bat", ".cmd", ".com", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1", ".hta", ".pif",
+]
+
+priv const FORBIDDEN_SHELLS: [str; 7] = [
+    "cmd.exe", "cmd", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe", "mshta.exe",
+]
+
+priv const DOS_DEVICES: [str; 12] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "lpt1", "lpt2", "lpt3", "lpt4",
+]
+
+priv fn has_control_chars(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}
+
+priv fn normalized_basename(path: str) -> str {
+    let clean = path.trim().replace("\\", "/")
+    let parts = clean.split("/")
+    let last = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+    let lower = last.ascii_lower_str()
+    while lower.ends_with(".") || lower.ends_with(" ") {
+        lower = lower[..lower.len() - 1].clone()
+    }
+    lower
+}
+
+priv fn is_dos_device_path(path: str) -> bool {
+    let clean = path.replace("\\", "/")
+    for part in clean.split("/") {
+        if part.is_empty() { continue }
+        let stem = part.split(".")[0].trim().ascii_lower_str()
+        for dev in DOS_DEVICES {
+            if stem == dev { return true }
+        }
+    }
+    false
+}
+
+/// Validates a recipe/hook executable path fail-closed.
+/// Rejects relative paths, UNC paths, traversal, control chars, DOS devices, `.bat`/`.cmd`, and raw shells.
+pub fn validate_executable_path(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Err("falta la ruta del ejecutable") }
+    if trimmed.len() > 4096 || has_control_chars(trimmed) || trimmed.contains("\"") {
+        return .Err("la ruta del ejecutable contiene caracteres no válidos")
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return .Err("no se permiten ejecutables en rutas de red (UNC)")
+    }
+    let normalized = trimmed.replace("\\", "/")
+    for part in normalized.split("/") {
+        if part == ".." { return .Err("la ruta del ejecutable no puede contener '..'") }
+    }
+    let win_drive = trimmed.len() >= 3
+        && std.text.is_ascii_alpha(trimmed.byte(0))
+        && trimmed.byte(1) == ':'
+        && (trimmed.byte(2) == '\\' || trimmed.byte(2) == '/')
+    if !win_drive && !std.path.OsPath.from_str(trimmed).is_absolute() {
+        return .Err("el ejecutable debe usar una ruta absoluta")
+    }
+    if is_dos_device_path(trimmed) {
+        return .Err("la ruta contiene un nombre de dispositivo no permitido")
+    }
+    let base = normalized_basename(trimmed)
+    if base.is_empty() { return .Err("falta el nombre del ejecutable") }
+    for ext in FORBIDDEN_EXTENSIONS {
+        if base.ends_with(ext) {
+            return .Err("por seguridad se rechazan scripts de consola o lote ($ext)")
+        }
+    }
+    for shell in FORBIDDEN_SHELLS {
+        if base == shell {
+            return .Err("por seguridad no se permite invocar intérpretes de comandos ($shell)")
+        }
+    }
+    .Ok(trimmed.clone())
+}
+
+/// Validates a single `RecipeStep` (executable, arguments, working directory, and bounded timeout).
+pub fn validate_recipe_step(step: playcaddy.model.RecipeStep) -> Result<(), str> {
+    if validate_executable_path(step.executable) is .Err(reason) { return .Err(reason) }
+    if step.timeout_ms < MIN_STEP_TIMEOUT_MS || step.timeout_ms > MAX_STEP_TIMEOUT_MS {
+        return .Err("el tiempo límite debe estar entre 1 s y 300 s")
+    }
+    if step.arguments.len() > MAX_STEP_ARGS {
+        return .Err("demasiados argumentos en el paso")
+    }
+    let total_bytes: u64 = step.executable.len()
+    for arg in step.arguments {
+        if has_control_chars(arg) { return .Err("un argumento contiene caracteres de control") }
+        total_bytes += arg.len() + 1
+        if total_bytes > MAX_COMMAND_BYTES { return .Err("los argumentos superan el tamaño máximo permitido") }
+    }
+    let dir = step.directory.trim()
+    if !dir.is_empty() {
+        if dir.len() > 4096 || has_control_chars(dir) || dir.contains("\"") {
+            return .Err("el directorio de trabajo contiene caracteres no válidos")
+        }
+        if dir.starts_with("\\\\") || dir.starts_with("//") {
+            return .Err("no se permiten directorios de trabajo en red")
+        }
+        for part in dir.replace("\\", "/").split("/") {
+            if part == ".." { return .Err("el directorio de trabajo no puede contener '..'") }
+        }
+        let win_dir = dir.len() >= 3
+            && std.text.is_ascii_alpha(dir.byte(0))
+            && dir.byte(1) == ':'
+            && (dir.byte(2) == '\\' || dir.byte(2) == '/')
+        if !win_dir && !std.path.OsPath.from_str(dir).is_absolute() {
+            return .Err("el directorio de trabajo debe ser una ruta absoluta")
+        }
+    }
+    .Ok(())
+}
+
+priv fn template_title(kind: RecipeTemplateKind) -> str {
+    match kind {
+        .VortexMo2 => "Perfil de Vortex / MO2",
+        .LosslessScaling => "Lossless Scaling",
+        .RtssProfile => "Perfil de RTSS / RivaTuner",
+        .AutoHdrRefresh => "Auto HDR y frecuencia de pantalla",
+        .SunshineMoonlight => "Hook de pantalla Sunshine / Moonlight",
+        .CompanionApp => "Aplicación acompañante (antes / después)",
+    }
+}
+
+priv fn template_effect(kind: RecipeTemplateKind) -> str {
+    match kind {
+        .VortexMo2 => "Aplica el perfil de mods de Vortex o Mod Organizer 2 antes de abrir el juego.",
+        .LosslessScaling => "Inicia o adjunta Lossless Scaling automáticamente con el perfil elegido.",
+        .RtssProfile => "Aplica un perfil de límite de FPS en RivaTuner Statistics Server antes de jugar.",
+        .AutoHdrRefresh => "Declara la frecuencia de pantalla o Auto HDR deseados para esta sesión.",
+        .SunshineMoonlight => "Ajusta la pantalla virtual de Sunshine / Moonlight antes de jugar y la restaura al salir.",
+        .CompanionApp => "Abre una herramienta local (gestor de mods o mapeador de mando) antes o después del juego.",
+    }
+}
+
+priv fn all_template_kinds() -> Vec<RecipeTemplateKind> {
+    [.VortexMo2, .LosslessScaling, .RtssProfile, .AutoHdrRefresh, .SunshineMoonlight, .CompanionApp]
+}
+
+priv fn default_tool_candidates(kind: RecipeTemplateKind) -> Vec<str> {
+    match kind {
+        .VortexMo2 => [
+            "C:\\Program Files\\Black Tree Gaming Ltd\\Vortex\\Vortex.exe",
+            "C:\\Modding\\MO2\\ModOrganizer.exe",
+            "/opt/vortex/vortex",
+            "/opt/mo2/ModOrganizer",
+        ],
+        .LosslessScaling => [
+            "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\LosslessScaling.exe",
+            "C:\\Program Files\\Lossless Scaling\\LosslessScaling.exe",
+            "/opt/lossless-scaling/LosslessScaling",
+        ],
+        .RtssProfile => [
+            "C:\\Program Files (x86)\\RivaTuner Statistics Server\\RTSS.exe",
+            "C:\\Program Files\\RivaTuner Statistics Server\\RTSS.exe",
+            "/opt/rtss/RTSS",
+        ],
+        .SunshineMoonlight => [
+            "C:\\Program Files\\Sunshine\\sunshine.exe",
+            "C:\\Program Files\\Apollo\\apollo.exe",
+            "/usr/bin/sunshine",
+        ],
+        .AutoHdrRefresh | .CompanionApp => [],
+    }
+}
+
+priv fn regular_executable_exists(path: str) -> bool needs { std.sys.Fs } {
+    if validate_executable_path(path).is_err() { return false }
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    info.kind == .File
+}
+
+priv fn detect_card_dependency(card: RecipeCard) -> DependencyStatus needs { std.sys.Fs } {
+    if card.kind == .AutoHdrRefresh {
+        let hz = if card.refresh_hz > 0 { "${card.refresh_hz} Hz" } else { "frecuencia actual" }
+        let hdr = if card.auto_hdr { "Auto HDR activado" } else { "sin cambios de HDR" }
+        return .Declarative("$hz · $hdr")
+    }
+    let configured = card.tool_path.trim()
+    if !configured.is_empty() {
+        if validate_executable_path(configured) is .Err(reason) {
+            return .Missing("Ruta no válida: $reason")
+        }
+        if regular_executable_exists(configured) {
+            return .Ready(configured.clone())
+        }
+        return .Missing("No se encontró el ejecutable configurado")
+    }
+    for candidate in default_tool_candidates(card.kind) {
+        if regular_executable_exists(candidate) {
+            return .Ready(candidate.clone())
+        }
+    }
+    let what = match card.kind {
+        .VortexMo2 => "No se detectó Vortex ni Mod Organizer 2 en las rutas habituales",
+        .LosslessScaling => "No se detectó Lossless Scaling en este PC",
+        .RtssProfile => "No se detectó RivaTuner Statistics Server (RTSS)",
+        .SunshineMoonlight => "No se detectó Sunshine en este PC",
+        .CompanionApp => "Elige el ejecutable de la aplicación acompañante",
+        .AutoHdrRefresh => "",
+    }
+    .Missing(what)
+}
+
+priv fn default_card(kind: RecipeTemplateKind) -> RecipeCard {
+    match kind {
+        .VortexMo2 => RecipeCard { kind, phase: .BeforeLaunch, failure_policy: .FallbackNormalLaunch },
+        .LosslessScaling => RecipeCard { kind, phase: .Started, failure_policy: .ContinueOnError },
+        .RtssProfile => RecipeCard { kind, phase: .BeforeLaunch, failure_policy: .ContinueOnError },
+        .AutoHdrRefresh => RecipeCard { kind, phase: .BeforeLaunch, failure_policy: .ContinueOnError, restore_on_exit: true },
+        .SunshineMoonlight => RecipeCard { kind, phase: .BeforeLaunch, failure_policy: .FallbackNormalLaunch, restore_on_exit: true },
+        .CompanionApp => RecipeCard { kind, phase: .BeforeLaunch, failure_policy: .FallbackNormalLaunch },
+    }
+}
+
+priv fn find_card(profile: RecipeProfile, kind: RecipeTemplateKind) -> RecipeCard {
+    for card in profile.cards {
+        if card.kind == kind { return card.clone() }
+    }
+    default_card(kind)
+}
+
+/// Evaluates all 6 built-in recipe templates and reports dependency status (`Configurar` when missing)
+/// and whether normal launch remains available.
+pub fn detect_recipe_templates(profile: RecipeProfile) -> Vec<RecipeCardSummary> needs { std.sys.Fs } {
+    let out: Vec<RecipeCardSummary> = []
+    for kind in all_template_kinds() {
+        let card = find_card(profile, kind)
+        let dep = detect_card_dependency(card)
+        let action_label = match dep {
+            .Missing(_) => CONFIGURE_TOOL_LABEL.clone(),
+            .Ready(_) => if card.enabled { "Activo" } else { "Listo" },
+            .Declarative(_) => if card.enabled { "Declarado" } else { "Opcional" },
+        }
+        let normal_available = !card.enabled || card.failure_policy != .AbortLaunch
+        out.push(RecipeCardSummary {
+            kind,
+            title: template_title(kind),
+            effect: template_effect(kind),
+            enabled: card.enabled,
+            dependency: dep,
+            action_label,
+            normal_launch_available: normal_available,
+        })
+    }
+    out
+}
+
+priv fn compile_card_steps(card: RecipeCard, dep: DependencyStatus) -> Vec<PlannedRecipeStep> {
+    if !card.enabled { return [] }
+    let timeout = std.num.clamp(card.timeout_ms, MIN_STEP_TIMEOUT_MS, MAX_STEP_TIMEOUT_MS)
+    if card.kind == .AutoHdrRefresh {
+        let desc = match dep { .Declarative(text) => text.clone(), _ => "Perfil de pantalla" }
+        let out: Vec<PlannedRecipeStep> = [PlannedRecipeStep {
+            step: playcaddy.model.RecipeStep {
+                phase: .BeforeLaunch,
+                executable: "",
+                arguments: [desc.clone()],
+                directory: "",
+                timeout_ms: timeout,
+            },
+            label: "Auto HDR / Pantalla ($desc)",
+            template: .Some(.AutoHdrRefresh),
+            failure_policy: card.failure_policy,
+            requires_consent: false,
+            declarative: true,
+            dependency: dep.clone(),
+        }]
+        if card.restore_on_exit {
+            out.push(PlannedRecipeStep {
+                step: playcaddy.model.RecipeStep {
+                    phase: .SessionEnded,
+                    executable: "",
+                    arguments: ["restore-display"],
+                    directory: "",
+                    timeout_ms: timeout,
+                },
+                label: "Restaurar pantalla al salir",
+                template: .Some(.AutoHdrRefresh),
+                failure_policy: .ContinueOnError,
+                requires_consent: false,
+                declarative: true,
+                dependency: dep.clone(),
+            })
+        }
+        return out
+    }
+
+    let exe = match dep {
+        .Ready(path) => path.clone(),
+        _ => card.tool_path.trim().clone(),
+    }
+    let args = card.arguments.clone()
+    let profile = card.profile_name.trim()
+    if args.is_empty() {
+        match card.kind {
+            .VortexMo2 => if !profile.is_empty() { args = ["--profile", profile.clone()] },
+            .LosslessScaling => {
+                args = ["--auto-attach"]
+                if !profile.is_empty() {
+                    args.push("--profile")
+                    args.push(profile.clone())
+                }
+            },
+            .RtssProfile => if !profile.is_empty() { args = ["-p", profile.clone()] },
+            .SunshineMoonlight => {
+                args = ["--display-profile"]
+                args.push(if profile.is_empty() { "game" } else { profile.clone() })
+            },
+            .CompanionApp | .AutoHdrRefresh => (),
+        }
+    }
+    let label = if profile.is_empty() { template_title(card.kind) } else { "${template_title(card.kind)} ($profile)" }
+    let out: Vec<PlannedRecipeStep> = [PlannedRecipeStep {
+        step: playcaddy.model.RecipeStep {
+            phase: card.phase,
+            executable: exe.clone(),
+            arguments: args,
+            directory: card.directory.trim().clone(),
+            timeout_ms: timeout,
+        },
+        label,
+        template: .Some(card.kind),
+        failure_policy: card.failure_policy,
+        requires_consent: false,
+        declarative: false,
+        dependency: dep.clone(),
+    }]
+    if card.kind == .SunshineMoonlight && card.restore_on_exit {
+        out.push(PlannedRecipeStep {
+            step: playcaddy.model.RecipeStep {
+                phase: .SessionEnded,
+                executable: exe,
+                arguments: ["--display-restore"],
+                directory: card.directory.trim().clone(),
+                timeout_ms: timeout,
+            },
+            label: "Restaurar pantalla de Sunshine al salir",
+            template: .Some(.SunshineMoonlight),
+            failure_policy: .ContinueOnError,
+            requires_consent: false,
+            declarative: false,
+            dependency: dep.clone(),
+        })
+    }
+    out
+}
+
+priv fn phase_rank(phase: playcaddy.model.LaunchPhase) -> u64 {
+    match phase {
+        .BeforeLaunch => 0,
+        .Started => 1,
+        .SessionEnded => 2,
+    }
+}
+
+priv fn phase_name_es(phase: playcaddy.model.LaunchPhase) -> str {
+    match phase {
+        .BeforeLaunch => "Antes",
+        .Started => "Al iniciar",
+        .SessionEnded => "Al salir",
+    }
+}
+
+/// Loads a game's persisted `LaunchRecipe` from SQLite, always reading `ScriptConsent` from its
+/// separate host-owned setting (`game/<id>/script_consent`). Defaults to `Inicio normal` (empty).
+pub fn load_launch_recipe(app: AppRuntime, game_id: i64) -> playcaddy.model.LaunchRecipe
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if game_id <= 0 { fail AppError.InvalidAction }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    load_launch_recipe_db(mut db, game_id)?
+}
+
+priv fn load_launch_recipe_db(mut db: playcaddy.db.Database, game_id: i64) -> playcaddy.model.LaunchRecipe
+    needs { std.sys.Fs } fails { AppError } {
+    let raw = playcaddy.db.get_setting(mut db, recipe_steps_key(game_id)) catch { _ => fail AppError.Database }
+    let stored = if raw is .Some(text) { std.json.decode<StoredRecipeSteps>(text) ?? StoredRecipeSteps {} } else { StoredRecipeSteps {} }
+    let consent = playcaddy.db.script_consent(mut db, game_id) catch { _ => fail AppError.Database }
+    playcaddy.model.LaunchRecipe { game_id, steps: stored.steps, consent }
+}
+
+/// Loads a game's declarative `RecipeProfile` (template cards & policies), defaulting to empty.
+priv fn load_recipe_profile_db(mut db: playcaddy.db.Database, game_id: i64) -> RecipeProfile
+    needs { std.sys.Fs } fails { AppError } {
+    let raw = playcaddy.db.get_setting(mut db, recipe_profile_key(game_id)) catch { _ => fail AppError.Database }
+    if raw is .Some(text) {
+        if (try std.json.decode<RecipeProfile>(text)).ok() is .Some(profile) {
+            let copy = profile.clone()
+            copy.game_id = game_id
+            return copy
+        }
+    }
+    RecipeProfile { game_id }
+}
+
+priv fn load_recipe_profile(app: AppRuntime, game_id: i64) -> RecipeProfile
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if game_id <= 0 { fail AppError.InvalidAction }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    load_recipe_profile_db(mut db, game_id)?
+}
+
+/// Persists declarative template cards for a game. Imported profiles ALWAYS revoke script consent.
+priv fn save_recipe_profile(mut app: AppRuntime, profile: RecipeProfile) -> RecipeProfile
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only || profile.game_id <= 0 { fail AppError.InvalidAction }
+    let game_id = profile.game_id
+    for card in profile.cards {
+        if card.enabled && card.kind != .AutoHdrRefresh && !card.tool_path.trim().is_empty() {
+            if validate_executable_path(card.tool_path).is_err() { fail AppError.InvalidAction }
+        }
+        if card.timeout_ms < MIN_STEP_TIMEOUT_MS || card.timeout_ms > MAX_STEP_TIMEOUT_MS {
+            fail AppError.InvalidAction
+        }
+    }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
+        if profile.imported {
+            playcaddy.db.delete_setting(mut tx, script_consent_key(game_id))?
+        }
+        playcaddy.db.set_setting(mut tx, recipe_profile_key(game_id), std.json.encode(profile))?
+    }) catch { _ => fail AppError.Database }
+    load_recipe_profile_db(mut db, game_id)?
+}
+
+/// Imports an untrusted/migrated recipe. ALWAYS strips `ScriptConsent` (`opted_in = false`)
+/// so imported recipes/scripts NEVER auto-run until the user explicitly opts in.
+priv fn import_untrusted_recipe(mut app: AppRuntime, recipe: playcaddy.model.LaunchRecipe) -> playcaddy.model.LaunchRecipe
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only || recipe.game_id <= 0 || recipe.steps.len() > MAX_RECIPE_STEPS { fail AppError.InvalidAction }
+    let id = recipe.game_id
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
+        // Imported text can never carry consent. Revoke any prior consent immediately.
+        playcaddy.db.delete_setting(mut tx, script_consent_key(id))?
+        let stored = StoredRecipeSteps { steps: recipe.steps.clone() }
+        playcaddy.db.set_setting(mut tx, recipe_steps_key(id), std.json.encode(stored))?
+    }) catch { _ => fail AppError.Database }
+    load_launch_recipe_db(mut db, id)?
+}
+
+/// Explicitly sets or revokes `ScriptConsent` for a game, strictly separate from recipe/script text.
+priv fn set_script_consent(mut app: AppRuntime, game_id: i64, opted_in: bool) -> playcaddy.model.ScriptConsent
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only || game_id <= 0 { fail AppError.InvalidAction }
+    let consent = playcaddy.model.ScriptConsent { opted_in }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
+        if opted_in {
+            playcaddy.db.set_setting(mut tx, script_consent_key(game_id), std.json.encode(consent))?
+        } else {
+            playcaddy.db.delete_setting(mut tx, script_consent_key(game_id))?
+        }
+    }) catch { _ => fail AppError.Database }
+    playcaddy.db.script_consent(mut db, game_id) catch { _ => fail AppError.Database }
+}
+
+/// Validates and persists a user-edited `LaunchRecipe` for a game.
+/// - Empty `steps` resets to `Inicio normal` and revokes script consent.
+/// - Changing `steps` without explicit opt-in revokes any previous consent.
+/// - All steps must pass fail-closed safety validation (rejects `.bat`/`.cmd`, shells, relative paths).
+pub fn save_launch_recipe(mut app: AppRuntime, recipe: playcaddy.model.LaunchRecipe) -> playcaddy.model.LaunchRecipe
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only || recipe.game_id <= 0 || recipe.steps.len() > MAX_RECIPE_STEPS { fail AppError.InvalidAction }
+    for step in recipe.steps {
+        if validate_recipe_step(step).is_err() { fail AppError.InvalidAction }
+    }
+    let id = recipe.game_id
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let prior = load_launch_recipe_db(mut db, id)?
+    let steps_changed = prior.steps != recipe.steps
+    let effective_consent = if recipe.steps.is_empty() {
+        playcaddy.model.ScriptConsent { opted_in: false }
+    } else if steps_changed && !recipe.consent.opted_in {
+        playcaddy.model.ScriptConsent { opted_in: false }
+    } else {
+        recipe.consent
+    }
+    playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
+        if recipe.steps.is_empty() {
+            playcaddy.db.delete_setting(mut tx, recipe_steps_key(id))?
+        } else {
+            playcaddy.db.set_setting(mut tx, recipe_steps_key(id), std.json.encode(StoredRecipeSteps { steps: recipe.steps.clone() }))?
+        }
+        if effective_consent.opted_in {
+            playcaddy.db.set_setting(mut tx, script_consent_key(id), std.json.encode(effective_consent))?
+        } else {
+            playcaddy.db.delete_setting(mut tx, script_consent_key(id))?
+        }
+    }) catch { _ => fail AppError.Database }
+    load_launch_recipe_db(mut db, id)?
+}
+
+/// Builds the ordered execution summary and dependency status for a game's declarative cards + custom hook steps.
+/// Opens and closes SQLite BEFORE inspecting filesystem tool dependencies (SP-13).
+pub fn plan_launch_recipe(app: AppRuntime, game_id: i64, recipe: playcaddy.model.LaunchRecipe) -> RecipeExecutionPlan
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let profile = load_recipe_profile(app, game_id)?
+    build_recipe_plan(profile, recipe)
+}
+
+priv fn build_recipe_plan(profile: RecipeProfile, recipe: playcaddy.model.LaunchRecipe) -> RecipeExecutionPlan
+    needs { std.sys.Fs } {
+    let cards = detect_recipe_templates(profile)
+    let unordered: Vec<PlannedRecipeStep> = []
+    let missing_tools: Vec<str> = []
+    let normal_available = true
+
+    for summary in cards {
+        if !summary.enabled { continue }
+        let card = find_card(profile, summary.kind)
+        if summary.dependency is .Missing(_) {
+            missing_tools.push(summary.title.clone())
+            if card.failure_policy == .AbortLaunch { normal_available = false }
+        }
+        for compiled in compile_card_steps(card, summary.dependency) {
+            unordered.push(compiled.clone())
+        }
+    }
+
+    let consent_required = !recipe.steps.is_empty()
+    for i in 0..recipe.steps.len() {
+        let step = recipe.steps[i]
+        let dep = match validate_recipe_step(step) {
+            .Ok(()) => if regular_executable_exists(step.executable) {
+                DependencyStatus.Ready(step.executable.trim().clone())
+            } else {
+                DependencyStatus.Missing("Ejecutable no encontrado: ${step.executable}")
+            },
+            .Err(reason) => DependencyStatus.Missing(reason),
+        }
+        let phase_tag = phase_name_es(step.phase)
+        let label = "Script $phase_tag #${i + 1}"
+        unordered.push(PlannedRecipeStep {
+            step: step.clone(),
+            label,
+            template: .None,
+            failure_policy: profile.default_policy,
+            requires_consent: true,
+            declarative: false,
+            dependency: dep,
+        })
+    }
+
+    // Order strictly by phase: BeforeLaunch -> Started -> SessionEnded, preserving declaration order within each phase.
+    let ordered: Vec<PlannedRecipeStep> = []
+    for target_rank in 0..3u64 {
+        for item in unordered {
+            if phase_rank(item.step.phase) == target_rank { ordered.push(item.clone()) }
+        }
+    }
+
+    let is_normal = ordered.is_empty()
+    let summary_label = if is_normal {
+        NORMAL_LAUNCH_LABEL.clone()
+    } else {
+        let parts: Vec<str> = []
+        for i in 0..ordered.len() {
+            parts.push("${i + 1}. ${ordered[i].label}")
+        }
+        std.text.join(parts, " -> ")
+    }
+    RecipeExecutionPlan {
+        game_id: profile.game_id,
+        is_normal_launch: is_normal,
+        summary_label,
+        cards,
+        steps: ordered,
+        missing_tools,
+        normal_launch_available: normal_available,
+        consent_required,
+        consent_granted: recipe.consent.opted_in,
+    }
+}
+
+/// Drawer entry point for `.Recipes(recipe)`:
+/// - `game_id < 0`: loads the stored recipe for `-game_id` (defaulting to `Inicio normal`).
+/// - `game_id > 0`: validates, persists, and evaluates the updated recipe, returning the persisted value.
+pub fn AppRuntime.handle_recipe_request(mut app: AppRuntime, recipe: playcaddy.model.LaunchRecipe)
+    -> playcaddy.model.LaunchRecipe needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if recipe.game_id == 0 { fail AppError.InvalidAction }
+    if recipe.game_id < 0 {
+        let id = -recipe.game_id
+        let loaded = load_launch_recipe(app, id)?
+        let _ = plan_launch_recipe(app, id, loaded)?
+        return loaded
+    }
+    let saved = save_launch_recipe(mut app, recipe)?
+    let _ = plan_launch_recipe(app, saved.game_id, saved)?
+    saved
+}

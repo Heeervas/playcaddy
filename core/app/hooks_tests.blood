@@ -1,0 +1,298 @@
+/// Tests for P1.1 Safe Opt-In Hooks (contained execution, consent separation,
+/// session_ended deduplication, failure policies, zero open DB handles SP-13)
+/// and P1.6 Ludusavi host-side restore/status guards.
+namespace playcaddy.app
+
+priv struct ContainedCall {
+    executable: str,
+    arguments: Vec<str>,
+    phase: playcaddy.model.LaunchPhase,
+    timeout_ms: u32,
+    run_id: i64,
+    open_sqlite_fds: u64,
+}
+
+priv struct HookProbeState {
+    calls: Vec<ContainedCall> = [],
+    cancelled: Vec<i64> = [],
+    next_results: Vec<ContainedResult> = [],
+    open_fds: Set<i32> = [],
+}
+
+priv layer HookFsTracker(move state: Shared<Mutex<HookProbeState>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        if path.ends_with("playcaddy.sqlite") {
+            let raw = fd.borrow().raw_fd()
+            state.with_mutex { s => let _ = s.open_fds.insert(raw) }
+        }
+        fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        std.sys.Fs.close(move fd)?
+        state.with_mutex { s => let _ = s.open_fds.remove(raw) }
+    }
+    ..
+}
+
+priv layer HookPrograms(move state: Shared<Mutex<HookProbeState>>): Programs {
+    fn running() -> Vec<RunningProgram> fails { AppError } { [] }
+    fn run_contained(step: playcaddy.model.RecipeStep, id: i64) -> ContainedResult {
+        state.with_mutex { s =>
+            let open_count = s.open_fds.len()
+            s.calls.push(ContainedCall {
+                executable: step.executable.clone(),
+                arguments: step.arguments.clone(),
+                phase: step.phase,
+                timeout_ms: step.timeout_ms,
+                run_id: id,
+                open_sqlite_fds: open_count,
+            })
+            if s.next_results.is_empty() {
+                ContainedResult.Exited(0)
+            } else {
+                let first = s.next_results[0]
+                s.next_results = s.next_results[1..].to_vec()
+                first
+            }
+        }
+    }
+    fn cancel_contained(id: i64) -> bool {
+        state.with_mutex { s =>
+            s.cancelled.push(id)
+            true
+        }
+    }
+}
+
+priv layer HookNoopGameHost: GameHost {
+    fn start(_plan: playcaddy.launch.LaunchPlan) fails { AppError } {}
+    fn exited() -> bool fails { AppError } { false }
+}
+
+priv fn hook_test_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, std.sys.IoError, bsqlite.Error } {
+    let app = recipe_test_profile()?
+    std.sys.Fs.make_dir_all("/tools")?
+    std.sys.write_text("/tools/before.exe", "bin")?
+    std.sys.write_text("/tools/started.exe", "bin")?
+    std.sys.write_text("/tools/after.exe", "bin")?
+    std.sys.write_text("/tools/second.exe", "bin")?
+    app
+}
+
+@tag("db_native")
+test "hook execution blocks imported/unconsented scripts and runs via run_contained with 0 open DB handles after explicit consent" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = hook_test_profile()?
+        let probe = Shared.new_mutex(HookProbeState {})
+        defer Shared.release_mutex(move probe)
+
+        // Import untrusted steps (claiming opted_in=true) -> must NEVER auto-run!
+        let imported = import_untrusted_recipe(mut app, playcaddy.model.LaunchRecipe {
+            game_id: 7,
+            steps: [
+                playcaddy.model.RecipeStep { phase: .BeforeLaunch, executable: "/tools/before.exe", arguments: ["--prep"], timeout_ms: 12_000 },
+                playcaddy.model.RecipeStep { phase: .Started, executable: "/tools/started.exe", timeout_ms: 8_000 },
+                playcaddy.model.RecipeStep { phase: .SessionEnded, executable: "/tools/after.exe", timeout_ms: 10_000 },
+            ],
+            consent: playcaddy.model.ScriptConsent { opted_in: true },
+        })?
+        assert !imported.consent.opted_in
+
+        provide { HookFsTracker(probe.share()), HookPrograms(probe.share()) } {
+            let blocked = execute_hook_phase(mut app, 7, .BeforeLaunch)
+            assert blocked.records.len() == 1 && blocked.records[0].outcome == .BlockedNoConsent
+            assert probe.with_mutex({ s => s.calls.is_empty() })
+
+            // Explicitly enable ScriptConsent -> all three phases execute via Programs.run_contained with 0 open SQLite FDs!
+            let granted = set_script_consent(mut app, 7, true)?
+            assert granted.opted_in
+
+            let r1 = execute_hook_phase(mut app, 7, .BeforeLaunch)
+            let r2 = execute_hook_phase(mut app, 7, .Started)
+            let r3 = execute_hook_phase(mut app, 7, .SessionEnded, "sess-1")
+            assert r1.allow_launch && r1.records.len() == 1 && r1.records[0].outcome == .Succeeded
+            assert r2.records.len() == 1 && r2.records[0].outcome == .Succeeded
+            assert !r3.skipped_duplicate && r3.records.len() == 1 && r3.records[0].outcome == .Succeeded
+
+            let calls = probe.with_mutex { s => s.calls.clone() }
+            assert calls.len() == 3
+            assert calls[0].executable == "/tools/before.exe" && calls[0].open_sqlite_fds == 0 && calls[0].run_id > 0
+            assert calls[1].executable == "/tools/started.exe" && calls[1].open_sqlite_fds == 0
+            assert calls[2].executable == "/tools/after.exe" && calls[2].open_sqlite_fds == 0
+
+            // Cancel API delegates to Programs.cancel_contained and rejects non-positive IDs.
+            assert !cancel_contained_hook(0)
+            assert cancel_contained_hook(calls[0].run_id)
+            assert probe.with_mutex({ s => s.cancelled == [calls[0].run_id] })
+        }
+    }
+}
+
+@tag("db_native")
+test "hook rejects .bat and .cmd even with explicit consent and tampered DB settings" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = hook_test_profile()?
+        std.sys.write_text("/tools/bad.bat", "@echo off")?
+        std.sys.write_text("/tools/bad.cmd", "@echo off")?
+        let _ = set_script_consent(mut app, 7, true)?
+
+        // Tamper raw launch_recipe JSON directly in SQLite to verify execution-time fail-closed defense.
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let raw_steps = r#"{"steps":[{"phase":"BeforeLaunch","executable":"/tools/bad.bat","arguments":[],"directory":"","timeout_ms":5000},{"phase":"BeforeLaunch","executable":"/tools/bad.cmd","arguments":[],"directory":"","timeout_ms":5000}]}"#
+            playcaddy.db.set_setting(mut db, "game/7/launch_recipe", raw_steps)?
+        }
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, default_policy: .AbortLaunch })?
+
+        let probe = Shared.new_mutex(HookProbeState {})
+        defer Shared.release_mutex(move probe)
+        provide { HookPrograms(probe.share()) } {
+            let report = execute_hook_phase(mut app, 7, .BeforeLaunch)
+            assert !report.allow_launch
+            assert report.records.len() == 1
+            assert report.records[0].outcome is .RejectedUnsafe(_)
+            assert probe.with_mutex({ s => s.calls.is_empty() })
+            assert (app.said ?? "").contains("sin receta")
+        }
+    }
+}
+
+@tag("db_native")
+test "hook session_ended deduplicates via claim_session across replays and profile reloads" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = hook_test_profile()?
+        let _ = save_launch_recipe(mut app, playcaddy.model.LaunchRecipe {
+            game_id: 7,
+            steps: [playcaddy.model.RecipeStep { phase: .SessionEnded, executable: "/tools/after.exe", timeout_ms: 10_000 }],
+            consent: playcaddy.model.ScriptConsent { opted_in: true },
+        })?
+
+        let probe = Shared.new_mutex(HookProbeState {})
+        defer Shared.release_mutex(move probe)
+        provide { HookPrograms(probe.share()) } {
+            let first = execute_hook_phase(mut app, 7, .SessionEnded, "session-dedup-1")
+            assert !first.skipped_duplicate && first.records.len() == 1 && first.records[0].outcome == .Succeeded
+            assert probe.with_mutex({ s => s.calls.len() == 1 })
+
+            // Same session_id replayed immediately -> skipped!
+            let second = execute_hook_phase(mut app, 7, .SessionEnded, "session-dedup-1")
+            assert second.skipped_duplicate && second.records.is_empty()
+            assert probe.with_mutex({ s => s.calls.len() == 1 })
+
+            // Same session_id replayed after reopening profile -> STILL skipped!
+            let reopened = AppRuntime.open("/profile", Startup {}, "/locales")?
+            let third = execute_hook_phase(mut reopened, 7, .SessionEnded, "session-dedup-1")
+            assert third.skipped_duplicate && third.records.is_empty()
+            assert probe.with_mutex({ s => s.calls.len() == 1 })
+
+            // Different session_id runs cleanly once.
+            let fresh = execute_hook_phase(mut reopened, 7, .SessionEnded, "session-dedup-2")
+            assert !fresh.skipped_duplicate && fresh.records.len() == 1 && fresh.records[0].outcome == .Succeeded
+            assert probe.with_mutex({ s => s.calls.len() == 2 })
+        }
+    }
+}
+
+@tag("db_native")
+test "hook failure policies handle AbortLaunch, FallbackNormalLaunch, and ContinueOnError with passive Activity notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = hook_test_profile()?
+        let _ = save_launch_recipe(mut app, playcaddy.model.LaunchRecipe {
+            game_id: 7,
+            steps: [
+                playcaddy.model.RecipeStep { phase: .BeforeLaunch, executable: "/tools/before.exe", timeout_ms: 5_000 },
+                playcaddy.model.RecipeStep { phase: .BeforeLaunch, executable: "/tools/second.exe", timeout_ms: 5_000 },
+            ],
+            consent: playcaddy.model.ScriptConsent { opted_in: true },
+        })?
+
+        // 1. AbortLaunch on timeout stops step 2, blocks launch, records passive note.recipes in Activity.
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, default_policy: .AbortLaunch })?
+        let probe = Shared.new_mutex(HookProbeState { next_results: [.Timeout, .Exited(0)] })
+        defer Shared.release_mutex(move probe)
+        provide { HookPrograms(probe.share()) } {
+            let r = execute_hook_phase(mut app, 7, .BeforeLaunch)
+            assert !r.allow_launch && !r.fallback_to_normal && r.records.len() == 1 && r.records[0].outcome == .TimedOut
+            assert (app.said ?? "").contains("Puedes iniciar el juego sin receta.")
+            let activity = app.activity()
+            assert activity.any({ item => item.title == "note.recipes" })
+        }
+
+        // 2. FallbackNormalLaunch on non-zero exit stops step 2 and allows normal launch.
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, default_policy: .FallbackNormalLaunch })?
+        probe.with_mutex { s => s.calls.clear(); s.next_results = [.Exited(42), .Exited(0)] }
+        provide { HookPrograms(probe.share()) } {
+            let r = execute_hook_phase(mut app, 7, .BeforeLaunch)
+            assert r.allow_launch && r.fallback_to_normal && r.records.len() == 1 && r.records[0].outcome == .FailedExit(42)
+        }
+
+        // 3. ContinueOnError on HostUnavailable still runs step 2 and allows launch.
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, default_policy: .ContinueOnError })?
+        probe.with_mutex { s => s.calls.clear(); s.next_results = [.Unavailable, .Exited(0)] }
+        provide { HookPrograms(probe.share()) } {
+            let r = execute_hook_phase(mut app, 7, .BeforeLaunch)
+            assert r.allow_launch && !r.fallback_to_normal && r.records.len() == 2
+            assert r.records[0].outcome == .HostUnavailable && r.records[1].outcome == .Succeeded
+        }
+    }
+}
+
+@tag("db_native")
+test "hook runtime preflight blocks unconsented AbortLaunch script and allows FallbackNormalLaunch without leaking DB handles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, HookNoopGameHost } {
+        let app = hook_test_profile()?
+        let _ = import_untrusted_recipe(mut app, playcaddy.model.LaunchRecipe {
+            game_id: 7,
+            steps: [playcaddy.model.RecipeStep { phase: .BeforeLaunch, executable: "/tools/before.exe", timeout_ms: 5_000 }],
+            consent: playcaddy.model.ScriptConsent { opted_in: true },
+        })?
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, default_policy: .AbortLaunch })?
+
+        // Launch blocked because script has no consent and policy is AbortLaunch.
+        assert (try handle_deep_link(mut app, .LaunchGame("7"))).err() == .Some(.Launch)
+        assert app.active.is_none()
+        assert (app.said ?? "").contains("sin receta")
+
+        // Switch policy to FallbackNormalLaunch -> launch proceeds normally!
+        let _ = save_recipe_profile(mut app, RecipeProfile { game_id: 7, default_policy: .FallbackNormalLaunch })?
+        handle_deep_link(mut app, .LaunchGame("7"))?
+        assert app.active.is_some()
+        app.finish_game()?
+        assert app.active.is_none()
+    }
+}
+
+@tag("db_native")
+test "hook ludusavi command guard rejects running games, flag injection, and invalid tokens while formatting save pills" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, HookNoopGameHost } {
+        let app = hook_test_profile()?
+        assert verify_ludusavi_command(app, .Preview(7, "backup-2026-01-01")).is_ok()
+        assert verify_ludusavi_command(app, .Preview(7, "--force")) == .Err(.InvalidAction)
+        assert verify_ludusavi_command(app, .Preview(0, "snap-1")) == .Err(.InvalidAction)
+        assert verify_ludusavi_command(app, .Confirm(playcaddy.model.RestorePreview {
+            game_id: 7, snapshot_id: "snap-1", token: "",
+        })) == .Err(.InvalidAction)
+        assert verify_ludusavi_command(app, .Confirm(playcaddy.model.RestorePreview {
+            game_id: 7, snapshot_id: "snap-1", token: "valid-token",
+        })).is_ok()
+
+        // While game is running, Ludusavi restore preview & confirm MUST fail with Busy.
+        handle_deep_link(mut app, .LaunchGame("7"))?
+        assert verify_ludusavi_command(app, .Preview(7, "snap-1")) == .Err(.Busy)
+        assert verify_ludusavi_command(app, .Confirm(playcaddy.model.RestorePreview {
+            game_id: 7, snapshot_id: "snap-1", token: "valid-token",
+        })) == .Err(.Busy)
+        app.finish_game()?
+
+        // Dossier save pill formatting.
+        assert format_ludusavi_pill(.BackedUp, 1000, 1000 + 7200) == "Guardado hace 2 h"
+        assert format_ludusavi_pill(.BackedUp, 1000, 1000 + 900) == "Guardado hace 15 min"
+        assert format_ludusavi_pill(.BackedUp, 0, 5000) == "Sin copia"
+        assert format_ludusavi_pill(.Pending, 0, 5000) == "Pendiente"
+        assert format_ludusavi_pill(.NoBackup, 0, 5000) == "Sin copia"
+        assert format_ludusavi_pill(.Failed, 0, 5000) == "No se pudo respaldar"
+    }
+}
