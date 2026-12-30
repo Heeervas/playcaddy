@@ -173,3 +173,90 @@ test "antifreeze: a large shared posting yields and changing games discards its 
     let rows = live.state.chrome.relations
     assert rows.game == 2 && rows.related.any({ r => r.game_id == 3 }) && !rows.related.any({ r => r.game_id == 2 })
 }
+
+@tag("gui_native")
+test "antifreeze: open context menu blocks background wheel, keeps long menu scroll, and closes on outside right click" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let live = shell_fixture()?
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+        dispatch_click(mut live, .View(.Details), 1)
+        let lines: Vec<str> = ["Párrafo de historia larga número $i para desbordar el dossier." for i in 0..80]
+        accept_details(mut live, 3, .Some(playcaddy.renderer.Details { game_id: 3, prose: playcaddy.renderer.markdown_blocks(std.text.join(lines, "\n\n")) }))
+        let cats: Vec<str> = ["Colección $i" for i in 0..40]
+        live.drawer.terms = [playcaddy.model.TermList { role: "category", names: cats }]
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(8192, WIDE.w, WIDE.h)
+        settle_scene(live, mut scene)
+        let dossier = playcaddy.renderer.dossier_id(3, 0)
+        assert scene.scroll_range_for(dossier.bits) is .Some(r) && r.most > 50.0
+        let (dx, dy) = middle(scene, dossier)?
+        secondary_press(mut live, mut scene, sh, dossier)?
+        assert live.desktop.overlay == .Some(.ContextActions(3)) && live.state.chrome.drawer.menu.open
+        drawer_update(mut live, .Facts { id: 3, form: .Some(sample_form(3)), terms: live.drawer.terms.clone(), can: MenuCan {} })
+        settle_scene(live, mut scene)
+        // Wheel over the background dossier while menu is open must NOT scroll the dossier.
+        let move_bg = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: (dx * 16.0).to_i64().to_i32(), b: (dy * 16.0).to_i64().to_i32(), t_ns: MS }
+        let wheel_down = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: -480, t_ns: MS }
+        assert deliver_event(mut live, mut sh, mut scene, move_bg, MS)
+        assert deliver_event(mut live, mut sh, mut scene, wheel_down, MS)
+        assert scene.scroll_of(dossier) == 0.0
+        // Wheel over a short root menu pane must also NOT leak to the dossier behind it.
+        let (mx, my) = middle(scene, playcaddy.renderer.menu_card_id(0))?
+        let move_root = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: (mx * 16.0).to_i64().to_i32(), b: (my * 16.0).to_i64().to_i32(), t_ns: MS }
+        assert deliver_event(mut live, mut sh, mut scene, move_root, MS)
+        assert deliver_event(mut live, mut sh, mut scene, wheel_down, MS)
+        assert scene.scroll_of(dossier) == 0.0
+        // Open long scrollable submenu Organizar -> Colecciones: wheel over it scrolls the menu, not the dossier.
+        dispatch_click(mut live, .Drawer(.MenuPress(0, "into-organize")), 2)
+        dispatch_click(mut live, .Drawer(.MenuPress(1, "into-categories")), 3)
+        settle_scene(live, mut scene)
+        let list_id = playcaddy.renderer.menu_list_id(2)
+        assert scene.scroll_range_for(list_id.bits) is .Some(mr) && mr.most > 0.0
+        let (lx, ly) = middle(scene, list_id)?
+        let move_sub = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: (lx * 16.0).to_i64().to_i32(), b: (ly * 16.0).to_i64().to_i32(), t_ns: MS }
+        assert deliver_event(mut live, mut sh, mut scene, move_sub, MS)
+        assert deliver_event(mut live, mut sh, mut scene, wheel_down, MS)
+        assert scene.scroll_of(list_id) > 0.0 && scene.scroll_of(dossier) == 0.0
+        // Right-click outside the menu where no game sits closes the context menu.
+        let outside_rmb = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 1 << ui.engine.BUTTON_SHIFT, a: 12 * 16, b: 12 * 16, t_ns: MS }
+        assert deliver_event(mut live, mut sh, mut scene, outside_rmb, MS)
+        assert live.desktop.overlay.is_none() && !live.state.chrome.drawer.menu.open
+    }
+}
+
+@tag("gui_native")
+test "antifreeze: relations stay visible and finish their scan across background row updates" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .View(.Details), 1)
+    let source = playcaddy.desktop.FacetSource { now: "", games: [playcaddy.desktop.FacetGame { id: i } for i in 1i64..3501],
+        terms: [playcaddy.desktop.FacetTerm { id: 1, guid: "studio", name: "Taller" }], links: [(.Developer, [(i, 1i64) for i in 1i64..3501])] }
+    facets_update(mut live, FacetsData { index: .Some(playcaddy.desktop.FacetIndex.build(move source)) })
+    let scan = playcaddy.desktop.RelationScan.new()
+    for _ in 0..16 {
+        if !relations_needed(live) { break }
+        relation_slice(mut live, mut scan, 1024)
+    }
+    assert !relations_needed(live) && live.state.chrome.relations.game == 3 && !live.state.chrome.relations.related.is_empty()
+    let rev0 = live.desktop.relations_revision
+    // Background refresh updates rows for the same game: existing relations stay visible (zero flicker).
+    let row = live.rows.get_cloned(3) ?? { fail NotFound {} }
+    let updated: Vec<playcaddy.desktop.DesktopGame> = [playcaddy.desktop.DesktopGame { summary: row.clone() }]
+    assert live.desktop.update_games(move updated)
+    project(mut live)
+    assert live.desktop.relations_revision == rev0 + 1
+    assert live.state.chrome.relations.game == 3 && !live.state.chrome.relations.related.is_empty()
+    // Advance one slice, bump revision again mid-scan, and verify the in-progress scan completes without starving.
+    relation_slice(mut live, mut scan, 1024)
+    assert live.state.chrome.relations.game == 3 && !live.state.chrome.relations.related.is_empty()
+    let again: Vec<playcaddy.desktop.DesktopGame> = [playcaddy.desktop.DesktopGame { summary: row.clone() }]
+    assert live.desktop.update_games(move again)
+    project(mut live)
+    assert live.desktop.relations_revision == rev0 + 2
+    for _ in 0..32 {
+        if !relations_needed(live) { break }
+        relation_slice(mut live, mut scan, 1024)
+        assert live.state.chrome.relations.game == 3 && !live.state.chrome.relations.related.is_empty()
+    }
+    assert !relations_needed(live) && live.state.chrome.relations.revision == live.desktop.relations_revision
+}
