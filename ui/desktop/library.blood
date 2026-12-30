@@ -160,6 +160,22 @@ pub fn DesktopLibrary.update(mut lib: DesktopLibrary, move game: DesktopGame) ->
     true
 }
 
+/// Updates critic, community and user scores in place without cloning game summaries.
+pub fn DesktopLibrary.apply_scores(mut lib: DesktopLibrary, scores: [(i64, Option<i64>, Option<i64>, Option<i64>)]) -> bool {
+    let changed = false
+    for (id, critic, community, user) in scores {
+        let .Some(at) = lib.index.lookup(id) else { continue }
+        let g = lib.games[at]
+        if g.critic_score != critic || g.community_score != community || g.user_score != user {
+            lib.games[at].critic_score = critic
+            lib.games[at].community_score = community
+            lib.games[at].user_score = user
+            changed = true
+        }
+    }
+    changed
+}
+
 /// Every store plugin id of the game, primary first, each once.
 pub fn DesktopGame.store_ids(game: DesktopGame) -> Vec<str> {
     let ids: Vec<str> = []
@@ -248,13 +264,14 @@ pub fn DesktopLibrary.query(lib: DesktopLibrary, filter: DesktopFilter) -> Vec<i
 }
 
 /// The same, narrowed by the filter panel, whose counts it renews.
-pub fn DesktopLibrary.narrow(lib: DesktopLibrary, mut panel: FacetModel, filter: DesktopFilter) -> Vec<i64> {
+pub fn DesktopLibrary.narrow(lib: DesktopLibrary, mut panel: FacetModel, filter: DesktopFilter, tally_facets: bool = true) -> Vec<i64> {
     // Count siblings before applying the transient badge, including while the index loads.
     let scope = DesktopFilter { store_badge: .None, ..filter.clone() }
     let loaded = panel.is_loaded()
+    let needs_tally = loaded && (tally_facets || !panel.picks.is_empty())
     let shows_hidden = filter.hidden_only || filter.game.include_hidden
     let base = matching(lib, scope)
-    if loaded && !shows_hidden {
+    if needs_tally && !shows_hidden {
         // The panel can ask for the hidden ones, so they are counted too.
         let veiled = scope.clone()
         veiled.hidden_only = true
@@ -267,7 +284,7 @@ pub fn DesktopLibrary.narrow(lib: DesktopLibrary, mut panel: FacetModel, filter:
         }
     }
     let kept = [hit.at for hit in base]
-    if loaded {
+    if needs_tally {
         kept = panel.tally(lib.games.view_of(), kept, shows_hidden, filter.store_badge)
     } else {
         panel.store_counts.clear()
@@ -278,16 +295,21 @@ pub fn DesktopLibrary.narrow(lib: DesktopLibrary, mut panel: FacetModel, filter:
     let order = panel.order
     let index = panel.index
     let indexed = order.is_none() && by is .Added | .ReleaseDate | .CriticScore
-    kept.sort_by { a, b =>
-        let first = scores.lookup(a) ?? 0
-        let second = scores.lookup(b) ?? 0
-        if first != second {
-            return second.cmp(first)
+    if scores.is_empty() {
+        kept.sort_by { a, b =>
+            let special = if order is .Some(o) { compare_order(lib, index, a, b, o, dir) } else if indexed { compare_indexed(lib, index, a, b, by, dir) } else { Ordering.Equal }
+            if special != .Equal { special } else if order.is_some() || indexed { compare_games(lib, a, b, .Name, .Asc) } else { compare_games(lib, a, b, by, dir) }
         }
-        let special = if order is .Some(o) { compare_order(lib, index, a, b, o, dir) } else if indexed { compare_indexed(lib, index, a, b, by, dir) } else { Ordering.Equal }
-        if special != .Equal { special } else if order.is_some() || indexed { compare_games(lib, a, b, .Name, .Asc) } else { compare_games(lib, a, b, by, dir) }
+        return [lib.games[at].summary.id for at in kept]
     }
-    [lib.games[at].summary.id for at in kept]
+    // Pair scores once up front to avoid O(N log N) HashMap lookups inside the comparator.
+    let scored = [(at, scores.lookup(at) ?? 0) for at in kept]
+    scored.sort_by { a, b =>
+        if a.1 != b.1 { return b.1.cmp(a.1) }
+        let special = if order is .Some(o) { compare_order(lib, index, a.0, b.0, o, dir) } else if indexed { compare_indexed(lib, index, a.0, b.0, by, dir) } else { Ordering.Equal }
+        if special != .Equal { special } else if order.is_some() || indexed { compare_games(lib, a.0, b.0, .Name, .Asc) } else { compare_games(lib, a.0, b.0, by, dir) }
+    }
+    [lib.games[pair.0].summary.id for pair in scored]
 }
 
 /// Dates and scores the library's own rows often lack, from the panel's index. Unknown ones come last.

@@ -36,6 +36,12 @@ priv struct Live {
     /// How the Guide button was when last looked at behind another window; none while it is not looked at.
     guide_down: Option<bool> = .None,
     focused: bool = true,
+    /// True once real user input has arrived on the visible window (defaults true for unit tests).
+    user_interacted: bool = true,
+    /// Pending first-frame window reveal (.Some(passive)) so cold start and tray restore never flash blank.
+    pending_reveal: Option<bool> = .None,
+    /// True while the native host display link was left armed by an active present; disarmed on first idle turn.
+    host_active: bool = false,
     /// Capture runs never play sound, read a controller, launch or write.
     offscreen: bool = false,
     quit: bool = false,
@@ -65,6 +71,8 @@ priv struct Live {
     actions_old: bool = false,
     /// Fullscreen: the game he started before it was known in how many ways it can start.
     launching: Option<i64> = .None,
+    /// Monotonic timestamp (ns) when immediate "Abriendo <Tienda>…" confirmation was shown.
+    launching_at: u64 = 0,
     host: HostDesk = HostDesk {},
     bulk: BulkWork = BulkWork {},
     quiet: QuietSettings = QuietSettings {},
@@ -326,6 +334,9 @@ priv fn navigate(mut live: Live, mode: playcaddy.model.ThemeMode, target: Option
             }
         }
     }
+    // Sync the target shell's viewport on mode switch since resize_live only resizes the active shell.
+    if mode == .Fullscreen { live.full.resize(live.state.last_viewport) }
+    else { live.desktop.resize(live.state.last_viewport) }
     project(mut live)
 }
 
@@ -468,6 +479,8 @@ priv fn playing_changed(mut live: Live, id: Option<i64>, now: u64) {
     live.desktop.playing_game_id = id
     live.full.set_playing_game(id, now)
     live.state.playing_game_id = id
+    live.state.chrome.launching = .None
+    live.launching_at = 0
     live.state.chrome.stopping = .None
     live.host.stop_note = .None
     live.sessions_asked = .None
@@ -479,14 +492,41 @@ priv fn playing_changed(mut live: Live, id: Option<i64>, now: u64) {
     live.state.frame.mark_dirty()
 }
 
-priv fn desktop_intent(mut live: Live, intent: playcaddy.desktop.DesktopIntent) {
+priv fn launch_label_for(live: Live, id: i64) -> str {
+    let .Some(row) = live.rows.get_view(id) else { return "Iniciando…" }
+    let src = row.primary_source.trim()
+    if src.is_empty() || src == "playcaddy" || src == "manual" { return "Iniciando…" }
+    let store = playcaddy.components.store_banner_label(src)
+    if store.is_empty() { "Iniciando…" } else { "Abriendo $store…" }
+}
+
+priv fn begin_launching(mut live: Live, id: i64, now_ns: u64) {
+    live.state.chrome.launching = .Some((id, launch_label_for(live, id)))
+    live.launching_at = now_ns
+    live.state.frame.mark_dirty()
+}
+
+priv fn optimistic_favorite(mut live: Live, id: i64) {
+    let .Some(existing) = live.rows.get_view(id) else { return }
+    let next = existing.to_owned()
+    next.is_favorite = !next.is_favorite
+    update_rows(mut live, [move next])
+}
+
+priv fn desktop_intent(mut live: Live, intent: playcaddy.desktop.DesktopIntent, now_ns: u64 = 0) {
     match intent {
         .OpenFullscreen(game) => {
             if game is .Some(id) { live.pending.push(.Link(.OpenFullscreen("$id"))) }
             else { live.pending.push(.Mode(.Fullscreen)) }
         },
-        .LaunchGame(id) => if !another_runs(mut live, id) { live.pending.push(.Link(.LaunchGame("$id"))) },
-        .ToggleFavorite(id) => live.pending.push(.Link(.ToggleFavorite("$id"))),
+        .LaunchGame(id) => if !another_runs(mut live, id) {
+            begin_launching(mut live, id, now_ns)
+            live.pending.push(.Link(.LaunchGame("$id")))
+        },
+        .ToggleFavorite(id) => {
+            optimistic_favorite(mut live, id)
+            live.pending.push(.Link(.ToggleFavorite("$id")))
+        },
         .OpenThemeEditor | .OpenSettings => {}, // The drawer follows the shell's overlay.
         .FilterChanged(_) => {}, // The shell already queried its in-memory snapshot.
         .InvokePluginAction { plugin_id, action_id, game_id } => {
@@ -629,8 +669,13 @@ priv fn install(mut live: Live, id: i64) {
 }
 
 priv fn collect_intents(mut live: Live, now_ns: u64) {
-    for intent in move live.desktop.drain_intents() { desktop_intent(mut live, intent) }
+    for intent in move live.desktop.drain_intents() { desktop_intent(mut live, intent, now_ns) }
     for intent in move live.full.drain_intents() { fullscreen_intent(mut live, intent, now_ns) }
+    if live.state.chrome.launching.is_some() && live.launching_at > 0 && now_ns.saturating_sub(live.launching_at) >= 15_000_000_000 {
+        live.state.chrome.launching = .None
+        live.launching_at = 0
+        live.state.frame.mark_dirty()
+    }
     stop_wait(mut live, now_ns)
     bulk_follow(mut live, now_ns)
 }

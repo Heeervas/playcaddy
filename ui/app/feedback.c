@@ -6,16 +6,111 @@
 #include <stdint.h>
 #include <string.h>
 
-// PlaySound retains the pointer during async playback. Keep exactly one local
-// copy (largest cue: 720 ms, 48 kHz stereo PCM16), stop before replacing it.
+// PlaySound retains the pointer during async playback and can take WinMM locks.
+// Keep one tiny background audio thread + 144 KB buffer so Fullscreen D-pad
+// cues never stall the 144 Hz UI thread.
+static struct {
+    SRWLOCK lock;
+    HANDLE event;
+    HANDLE thread;
+    char pending[144000];
+    size_t pending_len;
+    int pending_has;
+    char playing[144000];
+} cue_worker = { SRWLOCK_INIT };
+
+static DWORD WINAPI cue_thread_proc(void *unused)
+{
+    (void)unused;
+    while (WaitForSingleObject(cue_worker.event, INFINITE) == WAIT_OBJECT_0) {
+        int has = 0;
+        AcquireSRWLockShared(&cue_worker.lock);
+        has = cue_worker.pending_has;
+        ReleaseSRWLockShared(&cue_worker.lock);
+        if (!has) { continue; }
+        // Stop WinMM async playback BEFORE copying into cue_worker.playing so WinMM never reads torn bytes.
+        PlaySoundA(NULL, NULL, 0);
+        size_t len = 0;
+        AcquireSRWLockExclusive(&cue_worker.lock);
+        if (cue_worker.pending_has) {
+            len = cue_worker.pending_len;
+            if (len > 0) { memcpy(cue_worker.playing, cue_worker.pending, len); }
+            cue_worker.pending_has = 0;
+        }
+        ReleaseSRWLockExclusive(&cue_worker.lock);
+        if (len > 0) {
+            PlaySoundA(cue_worker.playing, NULL, SND_ASYNC | SND_MEMORY | SND_NODEFAULT);
+        }
+    }
+    return 0;
+}
+
 int32_t pc_gui_cue(const uint8_t *wav, size_t length)
 {
-    static char buffer[144000];
-    PlaySoundA(NULL, NULL, 0);
-    if (!length) return 1;
-    if (length > sizeof(buffer)) return 0;
-    memcpy(buffer, wav, length);
-    return PlaySoundA(buffer, NULL, SND_ASYNC | SND_MEMORY | SND_NODEFAULT);
+    if (length > sizeof(cue_worker.pending) || (length > 0 && !wav)) return 0;
+    if (!cue_worker.event) {
+        cue_worker.event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!cue_worker.event) return 0;
+        cue_worker.thread = CreateThread(NULL, 0, cue_thread_proc, NULL, 0, NULL);
+        if (!cue_worker.thread) {
+            CloseHandle(cue_worker.event);
+            cue_worker.event = NULL;
+            return 0;
+        }
+    }
+    AcquireSRWLockExclusive(&cue_worker.lock);
+    cue_worker.pending_len = length;
+    if (length > 0) { memcpy(cue_worker.pending, wav, length); }
+    cue_worker.pending_has = 1;
+    ReleaseSRWLockExclusive(&cue_worker.lock);
+    SetEvent(cue_worker.event);
+    return 1;
+}
+
+// Dynamic dwmapi lookup avoids extra linker flags while giving zero-flash cloaking
+// on cold start, tray restore, and Desktop <-> Fullscreen borderless transitions.
+extern void *blood_win_hwnd_for_host(uint64_t host);
+typedef HRESULT (WINAPI *dwm_set_attr_fn)(HWND, DWORD, LPCVOID, DWORD);
+typedef HRESULT (WINAPI *dwm_flush_fn)(void);
+static const wchar_t *const k_user_cloaked_prop = L"PlayCaddy.UserCloaked";
+
+static void load_dwm_procs(dwm_set_attr_fn *out_set, dwm_flush_fn *out_flush)
+{
+    static int tried;
+    static dwm_set_attr_fn fn_set;
+    static dwm_flush_fn fn_flush;
+    if (!tried) {
+        tried = 1;
+        HMODULE mod = GetModuleHandleW(L"dwmapi.dll");
+        if (!mod) { mod = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32); }
+        if (mod) {
+            fn_set = (dwm_set_attr_fn)(void *)GetProcAddress(mod, "DwmSetWindowAttribute");
+            fn_flush = (dwm_flush_fn)(void *)GetProcAddress(mod, "DwmFlush");
+        }
+    }
+    if (out_set) { *out_set = fn_set; }
+    if (out_flush) { *out_flush = fn_flush; }
+}
+
+static void apply_dwm_cloak(HWND hwnd, int cloak)
+{
+    dwm_set_attr_fn fn_set = NULL;
+    dwm_flush_fn fn_flush = NULL;
+    load_dwm_procs(&fn_set, &fn_flush);
+    if (!fn_set || !hwnd || !IsWindow(hwnd)) return;
+    if (!cloak && fn_flush) { (void)fn_flush(); }
+    BOOL val = cloak ? TRUE : FALSE;
+    (void)fn_set(hwnd, 13u, &val, sizeof(val)); // DWMWA_CLOAK
+}
+
+int32_t pc_gui_set_cloak(uint64_t host, int32_t cloak)
+{
+    HWND hwnd = host ? blood_win_hwnd_for_host(host) : NULL;
+    if (!hwnd || !IsWindow(hwnd)) return 0;
+    if (cloak) { SetPropW(hwnd, k_user_cloaked_prop, (HANDLE)(uintptr_t)1); }
+    else { RemovePropW(hwnd, k_user_cloaked_prop); }
+    apply_dwm_cloak(hwnd, cloak ? 1 : 0);
+    return 1;
 }
 
 // The GUI thread owns this HWND. Never minimize an unrelated active window
@@ -40,7 +135,6 @@ int32_t pc_gui_pointer(int32_t show)
 
 // Pinned pkg/ui/win/ui_win.h public ABI. Otherwise the Win32 shell consumes
 // bare F11 itself, changing only the window and never delivering UI_KEY_F11.
-extern void *blood_win_hwnd_for_host(uint64_t host);
 extern uint32_t blood_win_set_titlebar(void *hwnd, float height, uint32_t flags,
                                        const float *rects, uint32_t count);
 
@@ -188,27 +282,45 @@ int pc_gui_set_borderless(void *host_handle, int enable)
     const wchar_t *property = L"PlayCaddy.Borderless";
     const int active = GetPropW(hwnd, property) != NULL;
     if (active == !!enable) return 1;
+    const int user_cloaked = GetPropW(hwnd, k_user_cloaked_prop) != NULL;
+    const int temp_cloak = !user_cloaked;
+    if (temp_cloak) { apply_dwm_cloak(hwnd, 1); }
     if (!enable) {
-        if (!blood_ui_toggle_fullscreen(host)) return 0;
-        RemovePropW(hwnd, property);
-        return 1;
+        int ok = blood_ui_toggle_fullscreen(host) != 0;
+        if (ok) { RemovePropW(hwnd, property); }
+        if (temp_cloak) { apply_dwm_cloak(hwnd, 0); }
+        return ok;
     }
     MONITORINFO info = {0};
     info.cbSize = sizeof(info);
-    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info)) return 0;
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info)) {
+        if (temp_cloak) { apply_dwm_cloak(hwnd, 0); }
+        return 0;
+    }
+    // If start_hidden created the window without WS_VISIBLE, establish visible style & normal
+    // placement while cloaked and non-activating so blood_ui_toggle_fullscreen snapshots a visible
+    // Desktop restore state without flashing or stealing focus.
+    if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE)) {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
     // The pinned host saves GWL_STYLE + WINDOWPLACEMENT before the first
     // frame change. Use that single restore owner, including on rollback.
-    if (!blood_ui_toggle_fullscreen(host)) return 0;
+    if (!blood_ui_toggle_fullscreen(host)) {
+        if (temp_cloak) { apply_dwm_cloak(hwnd, 0); }
+        return 0;
+    }
     RECT r = info.rcMonitor;
     SetLastError(0);
     LONG_PTR previous = SetWindowLongPtrW(hwnd, GWL_STYLE, (LONG_PTR)(WS_POPUP | WS_VISIBLE));
+    const UINT swp_flags = SWP_FRAMECHANGED | (user_cloaked ? SWP_NOACTIVATE : SWP_SHOWWINDOW);
     if ((!previous && GetLastError()) ||
-        !SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                      SWP_FRAMECHANGED | SWP_SHOWWINDOW) ||
+        !SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, swp_flags) ||
         !SetPropW(hwnd, property, (HANDLE)(uintptr_t)1)) {
         (void)blood_ui_toggle_fullscreen(host);
+        if (temp_cloak) { apply_dwm_cloak(hwnd, 0); }
         return 0;
     }
+    if (temp_cloak) { apply_dwm_cloak(hwnd, 0); }
     return 1;
 }
 

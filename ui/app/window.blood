@@ -238,11 +238,19 @@ priv fn step_loop(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, wai
     take_turn(mut live, mut sh, mut window, n, work, updates, art_work, art_done, bridge)
 }
 
+/// Stop auto-playing decorative microtrailers after 15 s without user input so
+/// Media Foundation releases its H.264 decoder RAM and idle CPU drops to 0%.
+priv const AUTO_PREVIEW_IDLE_NS: u64 = 15_000_000_000
+
+priv fn auto_preview_idle(live: Live, now: u64) -> bool {
+    !live.user_interacted || (live.art.last_interaction_ns > 0 && now.saturating_sub(live.art.last_interaction_ns) >= AUTO_PREVIEW_IDLE_NS)
+}
+
 /// Whether a menu of his lies over the big screen, so that a video behind it would only cost.
 priv fn preview_covered(live: Live) -> bool { live.state.chrome.aura.layer != .None || live.desktop.overlay.is_some() }
 
-priv fn tick_shell(mut live: Live, ms: u64) {
-    live.full.set_covered(preview_covered(live), ms)
+priv fn tick_shell(mut live: Live, ms: u64, now: u64 = 0) {
+    live.full.set_covered(preview_covered(live) || auto_preview_idle(live, now), ms)
     live.full.tick(ms)
 }
 
@@ -275,7 +283,7 @@ priv fn desktop_preview(mut live: Live, now: u64) {
         live.state.microtrailer.held = held
         return
     }
-    let visible = !player.hidden && live.focused && !live.offscreen && !preview_covered(live) && !s.nav.activity_open && s.playing_game_id.is_none()
+    let visible = !player.hidden && !auto_preview_idle(live, now) && live.focused && !live.offscreen && !preview_covered(live) && !s.nav.activity_open && s.playing_game_id.is_none()
         && s.chrome.page == .Library && !s.chrome.bulk.active && ((s.chrome.view == .Grid && grid_preview_visible(s))
             || (s.chrome.view == .Details && s.nav.layout.details_width >= playcaddy.renderer.TRAILER_FROM))
     let target: Option<i64> = if visible { s.nav.selected_id } else { .None }
@@ -309,28 +317,44 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
             window.life.action = .Hide
             continue
         }
+        if event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT || event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_SCROLL {
+            live.user_interacted = true
+            live.art.last_interaction_ns = now
+        }
         field_follow(mut live, window.scene)
         if window_input(mut live, event, now) { continue }
         // The native scroll containers consume dy; adapt horizontal wheels too.
         if event.kind == ui.engine.EV_SCROLL && event.b == 0 { event.b = event.a }
         if !sh.route_event_with(event, mut window.scene, mut live, draw_live, live_message) { live.quit = true }
     }
+    let pad_polled = false
+    let pad_bits: u64 = 0
     if std.os.target() is .Windows && live.focused && !live.offscreen && live.pending.len() < 64 {
-        let bits = Feedback.pad()
+        pad_bits = Feedback.pad()
+        pad_polled = true
+        let lx = ((pad_bits >> 16) & 0xFFFF).to_u16().to_i16()
+        let ly = ((pad_bits >> 32) & 0xFFFF).to_u16().to_i16()
+        if (pad_bits & 0xFFFF) != 0 || lx > 9830 || lx < -9830 || ly > 9830 || ly < -9830 {
+            live.user_interacted = true
+            live.art.last_interaction_ns = now
+        }
         if live.drawer.performance.diagnostics_open {
             let (presses, had_guide) = (live.drawer.performance.guide_presses, live.drawer.performance.guide_available)
-            observe_guide(mut live.drawer.performance, bits)
+            observe_guide(mut live.drawer.performance, pad_bits)
             if presses != live.drawer.performance.guide_presses || had_guide != live.drawer.performance.guide_available { refresh_settings_surface(mut live) }
         }
-        let connected = bits >> 48 != 0
+        let connected = pad_bits >> 48 != 0
         let was_connected = live.pad.glyphs != .Generic
         if connected != was_connected {
             live.pad.glyphs = playcaddy.navigation.glyph_family(if connected { Feedback.pad_vendor() } else { 0 }, connected)
             live.state.frame.mark_dirty()
         }
-        if !scroll_test_pad(mut live, bits) { gamepad_input(mut live, bits & 0xFFFF_FFFF_FFFF, ms) }
+        if !scroll_test_pad(mut live, pad_bits) { gamepad_input(mut live, pad_bits & 0xFFFF_FFFF_FFFF, ms) }
     } else if live.drawer.performance.diagnostics_open { observe_guide(mut live.drawer.performance, 0) }
-    if std.os.target() is .Windows && guide_returns(mut live, if guide_watched(live) { Feedback.pad() } else { 0 }) { window.life.action = .Open }
+    if std.os.target() is .Windows && guide_watched(live) {
+        let gbits = if pad_polled { pad_bits } else { Feedback.pad() }
+        if guide_returns(mut live, gbits) { window.life.action = .Open }
+    }
     scroll_test_step(mut live, now)
     hub_follow(mut live, window.scene)
     if live.dossier_to.is_some() || live.scroll_details != 0.0 { follow_dossier(mut live, mut window.scene) }
@@ -345,7 +369,7 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
         let (x, y) = if fullscreen(live) { (size.w * 0.85, size.h * 0.5) } else if live.state.chrome.page == .Hub { (size.w - 4.0, size.h - 50.0) } else { (edge - 60.0, size.h - 50.0) }
         window.scene.input_with(mut live, .Wheel { x, y, dy }, draw_live, live_message)
     }
-    if fullscreen(live) { tick_shell(mut live, ms) }
+    if fullscreen(live) { tick_shell(mut live, ms, now) }
     captures_follow(mut live, window.scene, now)
     drawer_host(mut live, mut window.scene, mut sh, now)
     palette_follow(mut live, mut window.scene)
@@ -456,8 +480,8 @@ priv fn receive_art(mut live: Live, result: ArtResult, mut sh: ui.Window, now: u
             }
         },
         .Hero { id, frame, pixels } => {
-            // Reject late results even across equally sized pages with different alpha treatments.
-            if large_arrived(mut live.art) && hero_wanted(live, id) && live.state.hero_frame() == .Some(frame) && live.state.hero_kind() == pixels.kind {
+            // Accept any in-flight hero whose game and treatment still match, even across live resize.
+            if large_arrived(mut live.art) && hero_wanted(live, id) && live.state.hero_frame().is_some() && live.state.hero_kind() == pixels.kind {
                 let fade = fullscreen(live) && live.state.editor.current().effects.motion
                 live.state.art.show_hero(id, frame, pixels, mut sh, fade)
                 live.state.frame.mark_dirty()
@@ -625,10 +649,14 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
         },
         .Said(text) => {
             live.message = text.clone()
+            live.state.chrome.launching = .None
+            live.launching_at = 0
             live.state.frame.mark_dirty()
         },
         .Problem(e) => {
             live.message = "PlayCaddy: $e"
+            live.state.chrome.launching = .None
+            live.launching_at = 0
             // It may have been what he pressed.
             live.looks.pressed = []
             live.state.frame.mark_dirty()
@@ -721,6 +749,10 @@ priv fn present_live(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rend
         let _ = live.state.tick_animations(now, dt)
     }
     if !live.state.frame.should_present() && !scene.wants_frame() {
+        if live.host_active {
+            let _ = sh.present(mut scene, .Idle, false)
+            live.host_active = false
+        }
         live.state.frame.record_idle_skip()
         return
     }
@@ -728,10 +760,16 @@ priv fn present_live(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rend
     let kind = scene.step_host_with(live, mut sh, draw_live)
     live.state.frame.last_build_us = (std.perf.now_ns() - start) / 1000
     if kind is .Idle {
+        if live.host_active {
+            let _ = sh.present(mut scene, .Idle, false)
+            live.host_active = false
+        }
         live.state.frame.dirty = false
         live.state.frame.record_idle_skip()
     } else {
-        let _ = sh.present(mut scene, kind, live.state.frame.animating || scene.wants_frame())
+        let active = live.state.frame.animating || scene.wants_frame()
+        let _ = sh.present(mut scene, kind, active)
+        live.host_active = active
         live.state.frame.record_presented((std.perf.now_ns() - start) / 1000)
         if kind is .Rebuild { .. } { live.state.frame.frames_rebuilt += 1u64 }
         if kind is .Rebuild { .. } || scene.eph.scroll_clock != live.scroll_clock {
@@ -758,6 +796,7 @@ priv extern service Feedback {
     fn memory_kb(what: u32) -> u64 = "pc_gui_memory_kb";
     fn give_back() -> i32 = "pc_gui_give_back";
     fn plain_letters() -> i32 = "pc_gui_plain_letters";
+    fn set_cloak(host: u64, cloak: i32) -> i32 = "pc_gui_set_cloak";
     fn window_icon(host: u64, icon: u32) -> i32 = "pc_gui_window_icon";
 }
 
@@ -805,8 +844,7 @@ priv fn resize_live(mut live: Live, viewport: playcaddy.theme_engine.Viewport) {
     // First back to where he was, so that this is what the new size keeps in sight.
     scroll_test_stop(mut live, "diagnostics.test_cancelled")
     live.state.sync_viewport(viewport)
-    live.desktop.resize(viewport)
-    live.full.resize(viewport)
+    if fullscreen(live) { live.full.resize(viewport) } else { live.desktop.resize(viewport) }
     project(mut live)
 }
 
@@ -823,6 +861,9 @@ priv fn visible_window(mut live: Live, mut sh: ui.Window, mut life: Lifecycle, t
     let samples = frame_samples()
     let next_display: u64 = 0
     let counted = live.state.frame.frames_rebuilt
+    let had_video = false
+    live.host_active = false
+    if !live.offscreen { live.user_interacted = false }
     live.drawer.performance.rolling = playcaddy.diagnostics.FrameStats {}
     live.drawer.diagnostics.monitor_hz = 0
     if live.drawer.performance.diagnostics_open { live.drawer.diagnostics_sample = true }
@@ -833,6 +874,32 @@ priv fn visible_window(mut live: Live, mut sh: ui.Window, mut life: Lifecycle, t
         let before = (live.state.nav.selected_id, live.state.list_offset, live.pointer)
         let presented = live.state.frame.frames_presented
         turn_with_preview(mut live, mut sh, mut window, wait, mut preview, work, updates, art_work, art_done, bridge, videos, screen)
+        // Reveal & uncloak right after Frame 1 presents so cold start and tray restore never flash blank.
+        if live.pending_reveal is .Some(passive) && live.state.frame.frames_presented > frames.baseline && window.life.action != .Hide {
+            live.pending_reveal = .None
+            if std.os.target() is .Windows {
+                let host = sh.core.host_handle()
+                if passive { Tray.restore(host, 1) }
+                else {
+                    sh.set_visible(true)
+                    Tray.restore(host, 0)
+                }
+                let _ = Feedback.set_cloak(host, 0)
+            } else { sh.set_visible(true) }
+        }
+        // Track scroll direction for directional cover prefetching.
+        let delta_scroll = live.state.nav.scroll_offset_px - live.art.last_offset
+        if std.f32.abs(delta_scroll) > 1.0 {
+            live.art.scroll_dir = if delta_scroll < 0.0 { -1 } else { 1 }
+            live.art.last_offset = live.state.nav.scroll_offset_px
+        }
+        // Re-arm heap give_back after a microtrailer decoder turns off (deferring REST_NS so worker finishes release).
+        let now_video = live.state.microtrailer.active_game_id.is_some()
+        if had_video && !now_video {
+            live.art.loaded_at = window.previous
+            live.art.rested = false
+        }
+        had_video = now_video
         let duration: Option<u64> = if live.state.frame.frames_presented == presented { .None } else { .Some(live.state.frame.last_frame_us) }
         let was_testing = live.drawer.performance.test_requested
         observe_frame(mut samples, mut live.drawer.performance, window.previous, duration)
