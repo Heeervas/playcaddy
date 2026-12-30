@@ -24,16 +24,35 @@ priv fn game_links(json: str) -> Vec<(str, str)> fails { std.json.Bad } {
 
 /// One short-lived connection; no schema initialization on every arrow key.
 pub fn AppRuntime.metadata(app: AppRuntime, id: i64) -> GameMetadata needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    let db = app.database()?
+    app.page_metadata(id, false, { => false })?
+}
+
+/// The same trusted profile as database(), but never spend a retry budget on
+/// speculation. Read-only and active sessions must not open a writer.
+pub fn AppRuntime.page_database(app: AppRuntime, speculative: bool) -> playcaddy.db.Database
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if !speculative { return app.database()? }
+    if !restore_idle(app) { fail AppError.Busy }
+    let path = std.path.join(app.root, "playcaddy.sqlite")
+    playcaddy.db.Database.open_ready(path, false) catch { _ => fail AppError.Database }
+}
+
+pub fn AppRuntime.page_metadata(app: AppRuntime, id: i64, speculative: bool, stale: () -> bool) -> GameMetadata
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = app.page_database(speculative)?
     defer playcaddy.db.Database.close(move db)
+    if speculative && stale() { fail AppError.Busy }
     let game = playcaddy.db.get_game(mut db, id) catch {
         playcaddy.db.DbError.NotFound { .. } => fail AppError.InvalidAction,
         e => fail db_problem(app.root, "get_game game_id=$id", e),
     }
+    if speculative && stale() { fail AppError.Busy }
     let rich = playcaddy.db.load_game_rich_detail(mut db, id) catch { e => fail db_problem(app.root, "load_game_rich_detail game_id=$id", e) }
+    if speculative && stale() { fail AppError.Busy }
     let sources = playcaddy.db.list_game_sources(mut db, id) catch { e => fail db_problem(app.root, "list_game_sources game_id=$id", e) }
     let actions = playcaddy.db.list_game_action_choices(mut db, id) catch { e => fail db_problem(app.root, "list_game_action_choices game_id=$id", e) }
     let data = GameMetadata { game: move game, rich: move rich, actions: move actions }
+    if speculative && stale() { fail AppError.Busy }
     data.personal = personal_page(mut db, id, data.rich.sources) ?? playcaddy.model.Personal {}
     if sources.get_view(0) is .Some(source) { data.store_id = source.store_game_id.clone() }
     if !data.rich.links_json.is_empty() { data.links = game_links(data.rich.links_json) ?? [] }

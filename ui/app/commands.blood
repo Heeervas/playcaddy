@@ -16,6 +16,9 @@ priv struct Live {
     missing_covers: u64 = 0,
     activity: Vec<playcaddy.model.UiContribution> = [],
     art: ArtState = ArtState {},
+    details_cache: cache.Cache<(i64, u64), Box<CachedPage>>,
+    library_revision: u64 = 0,
+    prediction: Prediction = Prediction {},
     requested: Option<i64> = .None,
     fetching: bool = false,
     personal_revision: u64 = 0,
@@ -228,7 +231,8 @@ priv fn bootstrap(move state: playcaddy.renderer.RendererState, locale: playcadd
             mute_audio: "Silenciar", unmute_audio: "Activar sonido", activity_drawer: state.chrome.words.say("activity.title"),
             settings: "Ajustes", achievements: "Logros", resume_running: "En ejecución",
         })
-    let live = Live { worded: locale, state, desktop, full, editor, base, console, rows, catalog: catalog.clone(),
+    let assert .Ok(details_cache) = try cache.Cache.new<(i64, u64), Box<CachedPage>>(cache.Config { max_entries: 64, max_weight: PAGE_BYTES, policy: .Lru })
+    let live = Live { details_cache, worded: locale, state, desktop, full, editor, base, console, rows, catalog: catalog.clone(),
         console_tokens: playcaddy.theme_engine.TokenSet.new(), settings: playcaddy.settings.SettingsState.new(defaults, [], .None) }
     count_presets(mut live)
     live
@@ -365,16 +369,21 @@ priv fn project(mut live: Live) {
     if fullscreen(live) || live.state.chrome.page != .Library || live.state.chrome.view != .Details || live.state.nav.selected_id != current.selected_id {
         reset_trailer(mut live)
     }
-    if live.state.nav.selected_id != current.selected_id {
+    let changed = live.state.nav.selected_id != current.selected_id
+    if changed {
         reset_dossier(mut live)
         live.state.microtrailer.reset_target()
-        live.state.metadata = playcaddy.renderer.Details {}
+        live.prediction.trimmed = false
         live.requested = .None
+        live.fetching = false
         live.last_click = .None
         // The choices under the main button were the other game's.
         if live.drawer.menu.steps[0].level == .Actions && live.desktop.overlay is .Some(.ContextActions(id)) && current.selected_id != .Some(id) { live.desktop.overlay = .None }
     }
     live.state.nav = move current
+    if changed && !(live.state.nav.selected_id is .Some(id) && show_cached(mut live, id, true)) {
+        live.state.metadata = playcaddy.renderer.Details {}
+    }
     // One focus mark on screen: while the filter panel has it, the bar shows none.
     if (live.facets.focused || live.explorer.focused) && !fullscreen(live) { live.state.nav.zone = .Grid }
     if fullscreen(live) { live.state.nav.activity_open = live.full.activity.is_open() }
@@ -411,7 +420,7 @@ priv fn update_rows(mut live: Live, move rows: Vec<playcaddy.model.GameSummary>)
         let _ = changed.insert(id)
         // Its time may be another one now.
         if live.sessions_asked == .Some(id) { live.sessions_asked = .None }
-        if live.state.nav.selected_id == .Some(id) { live.requested = .None }
+        forget_page(mut live, id)
         if live.rows.get_view(id) is .Some(old) && old.cover_path != row.cover_path {
             invalidate_picture(mut live, id, false)
             for want in mut live.art.last_grid_keys {
@@ -464,7 +473,7 @@ priv fn replace_library(mut live: Live, rows: Vec<playcaddy.model.GameSummary>) 
     // Both together: an empty result is otherwise taken for what is on screen already.
     live.state.nav.item_ids.clear()
     live.state.games.clear()
-    live.requested = .None
+    reset_pages(mut live)
     looks_old(mut live, changed, [])
     // One that went may be left out of later imports now.
     if before.keys().any({ id => !live.rows.contains(id) }) { live.quiet.stale = true }
@@ -562,7 +571,10 @@ priv fn fullscreen_intent(mut live: Live, intent: playcaddy.fullscreen.Fullscree
         .ResumeRunningGame(id) => {
             live.resume = live.focused && live.state.playing_game_id == .Some(id)
         },
-        .ToggleFavorite(id) => live.pending.push(.Link(.ToggleFavorite("$id"))),
+        .ToggleFavorite(id) => {
+            forget_page(mut live, id)
+            live.pending.push(.Link(.ToggleFavorite("$id")))
+        },
         .SwitchToDesktop => live.pending.push(.Mode(.Desktop)),
         .Quit => want_quit(mut live, now),
         .StartMicrotrailer { game_id, path } => {
@@ -604,6 +616,7 @@ priv fn actions_current(live: Live, id: i64) -> bool {
 /// The actions of this game are being replaced, and their numbers with them. What offers them closes: a choice made there
 /// could start another one. The big screen closes its own in `aura_sync`.
 priv fn actions_replaced(mut live: Live, id: i64) {
+    forget_page(mut live, id)
     if live.state.metadata.game_id == id { live.actions_old = true }
     if live.drawer.menu.game != id { return }
     live.drawer.menu.old = true
@@ -617,7 +630,6 @@ priv fn actions_replaced(mut live: Live, id: i64) {
 /// They have been replaced, or may have been: nothing offers them until they are read again.
 priv fn actions_read_again(mut live: Live, id: i64) {
     actions_replaced(mut live, id)
-    if live.state.nav.selected_id == .Some(id) { live.requested = .None }
     if live.desktop.overlay == .Some(.ContextActions(id)) { drawer_ask(mut live, .Facts(id)) }
 }
 

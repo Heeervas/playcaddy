@@ -9,6 +9,7 @@ priv enum Work {
     Updater(u64, UpdateAction),
     Metadata(i64),
     Page(i64, u64),
+    PrefetchMetadata { ids: Vec<i64>, generation: u64 },
     Personal(i64, u64, playcaddy.model.PersonalChange),
     Names(u64, Vec<playcaddy.model.TermGroup>),
     Duplicates(u64, playcaddy.renderer.DuplicateAction),
@@ -46,6 +47,7 @@ priv enum Update {
     Row(playcaddy.model.GameSummary),
     /// The whole library, when games were removed or changed places.
     Library(Vec<playcaddy.model.GameSummary>),
+    Prefetched { game_id: i64, generation: u64, details: playcaddy.renderer.Details, copies: playcaddy.renderer.CopiesView },
     Metadata { id: i64, data: Option<playcaddy.renderer.Details>, generation: u64, copies: playcaddy.renderer.CopiesView },
     Personal(i64, u64, bool),
     Names(u64, bool, Option<Vec<playcaddy.model.TermGroup>>),
@@ -142,7 +144,7 @@ priv fn sync_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> SyncOutc
 priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: std.sync.Channel<Update>, clients: std.sys.EnvMap)
     needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.DiscordIpc } fails { playcaddy.app.AppError } {
     match work {
-        .Begin(_) | .Finish | .Page(_, _) | .Picker(_) | .Look(_) | .Library(_) | .Updater(_, _) => fail playcaddy.app.AppError.InvalidAction,
+        .Begin(_) | .Finish | .Page(_, _) | .PrefetchMetadata { .. } | .Picker(_) | .Look(_) | .Library(_) | .Updater(_, _) => fail playcaddy.app.AppError.InvalidAction,
         .Install(_) | .Invoke { .. } if app.read_only => fail playcaddy.app.AppError.InvalidAction,
         .Link(action) => playcaddy.app.handle_deep_link(mut app, action, !(action is .ToggleFavorite(_)))?,
         .Personal(id, revision, change) => {
@@ -407,10 +409,12 @@ priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Up
 /// How soon a working plugin gets its next answer.
 priv const PLUGIN_TURN: u64 = 2_000_000
 
+priv struct ReadAhead { generation: u64 = 0, ids: Vec<i64> = [] }
+
 /// Keep the FIFO order of effects. Only a selection read is supersedable;
 /// Finish belongs to this window and the next Begin must stay in the channel.
-priv fn drain_work(work: std.sync.Channel<Work>, mut stack: Vec<Work>, reading: bool = false) {
-    if !reading && !stack.is_empty() && !(stack[stack.len() - 1] is .Page(_, _) | .Metadata(_)) { return }
+priv fn drain_work(work: std.sync.Channel<Work>, mut stack: Vec<Work>, mut ahead: ReadAhead, reading: bool = false) {
+    if !reading && !stack.is_empty() && !(stack[stack.len() - 1] is .Page(_, _) | .Metadata(_) | .PrefetchMetadata { .. }) { return }
     stack.reverse()
     while (stack.is_empty() || !(stack[stack.len() - 1] is .Finish)) && move work.try_recv() is .Ok(cmd) {
         stack.push(move cmd)
@@ -418,6 +422,14 @@ priv fn drain_work(work: std.sync.Channel<Work>, mut stack: Vec<Work>, reading: 
     stack.reverse()
     let seen = false
     stack.retain { cmd =>
+        if cmd is .PrefetchMetadata { ids, generation } {
+            if generation > ahead.generation {
+                ahead.generation = generation
+                ahead.ids = ids.slice(0, std.num.min(3, ids.len()))
+                ahead.ids.reverse()
+            }
+            return false
+        }
         if !(cmd is .Page(_, _) | .Metadata(_)) { return true }
         if seen { return false }
         seen = true
@@ -439,6 +451,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
     let revision = app.revision
     let rows = [row_stamp(g) for g in app.games]
     let pending: Vec<Work> = []
+    let ahead = ReadAhead {}
     let startup_until = std.sys.Clock.now() + 1_500_000_000
     let next_plugins = startup_until
     let poll = PollStep.Updater
@@ -454,7 +467,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
         std.sys.Stdio.eprintln("PlayCaddy links: $e")
     } }
     loop {
-        drain_work(work, mut pending)
+        drain_work(work, mut pending, mut ahead)
         let now = std.sys.Clock.now()
         let reconcile_favorite: Option<i64> = .None
         let library_result: Option<LibraryAnswer> = .None
@@ -477,7 +490,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                 .None | .Some(.Finish) => break,
                 .Some(.Page(id, generation)) => {
                     send_page(mut app, id, generation, updates, { =>
-                        drain_work(work, mut pending, true)
+                        drain_work(work, mut pending, mut ahead, true)
                         pending.any({ w => w is .Page(_, _) | .Metadata(_) })
                     })
                 },
@@ -549,6 +562,18 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                     } }
                 },
             }
+        } else if !handoff && !ahead.ids.is_empty() {
+            // drain_work polls the channel again before each speculative game.
+            // Never run maintenance on the same turn as a speculative read.
+            if !playcaddy.app.restore_idle(app) { ahead.ids.clear() }
+            else if (try ahead.ids.pop()).ok() is .Some(id) {
+                let generation = ahead.generation
+                send_page(mut app, id, generation, updates, { =>
+                    drain_work(work, mut pending, mut ahead, true)
+                    !pending.is_empty() || ahead.generation != generation
+                }, true)
+            }
+            continue
         } else if now >= next_poll {
             // Return to the nonblocking inbox between each maintenance job.
             match poll {
@@ -667,7 +692,8 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
             app.details = false
             next_check = 0
         }
-        drain_work(work, mut pending)
+        drain_work(work, mut pending, mut ahead)
+        if pending.is_empty() && !ahead.ids.is_empty() { continue }
         if !pending.is_empty() && !(pending[pending.len() - 1] is .Finish) { continue }
         app.flush_game_activity() catch { e => service_error(app, "game_activity", e) }
         if activity_revision != app.activity_revision {
@@ -747,23 +773,25 @@ priv fn read_overrides(app: playcaddy.app.AppRuntime, mut stamp: Option<i64>, up
 
 /// One service turn and one reply. Core owns the metadata handle (including
 /// personal lists); it must close before a sibling lookup opens another one.
-priv fn send_page(mut app: playcaddy.app.AppRuntime, id: i64, generation: u64, updates: std.sync.Channel<Update>, stale: () -> bool)
+priv fn send_page(mut app: playcaddy.app.AppRuntime, id: i64, generation: u64, updates: std.sync.Channel<Update>, stale: () -> bool, speculative: bool = false)
     needs { std.sys.Fs, std.sys.Clock } {
     let copies = playcaddy.renderer.CopiesView { game: id }
-    let loaded = try app.metadata(id)
+    let loaded = try app.page_metadata(id, speculative, stale)
     if stale() { return }
     let data: Option<playcaddy.renderer.Details> = match move loaded {
         .Ok(raw) => {
             let details = project_details(move raw, id)
-            let siblings = app.duplicate_siblings(id)
+            if speculative && stale() { return }
+            let .Some(siblings) = app.page_siblings(id, stale) else { return }
             if details.copies > 0 || !siblings.is_empty() {
                 if stale() { return }
-                match move (try load_copy_rows(app, id, siblings)) {
+                match move (try load_copy_rows(app, id, siblings, speculative)) {
                     .Ok(rows) => {
                         details.copies = rows.len().to_i64()
                         copies.rows = move rows
                     },
                     .Err(e) => {
+                        if speculative { return }
                         copies.game = 0
                         service_error(app, "copies game_id=$id", e)
                     },
@@ -772,16 +800,21 @@ priv fn send_page(mut app: playcaddy.app.AppRuntime, id: i64, generation: u64, u
             .Some(move details)
         },
         .Err(e) => {
+            if speculative { return }
             service_error(app, "metadata game_id=$id", e)
             .None
         },
     }
-    let _ = updates.send(.Metadata { id, generation, data, copies })
+    if speculative {
+        if copies.game == id && !stale() && move data is .Some(details) {
+            let _ = updates.try_send(.Prefetched { game_id: id, generation, details, copies })
+        }
+    } else { let _ = updates.send(.Metadata { id, generation, data, copies }) }
 }
 
-priv fn load_copy_rows(app: playcaddy.app.AppRuntime, id: i64, siblings: Vec<i64>) -> Vec<playcaddy.renderer.CopyRow>
+priv fn load_copy_rows(app: playcaddy.app.AppRuntime, id: i64, siblings: Vec<i64>, speculative: bool) -> Vec<playcaddy.renderer.CopyRow>
     needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
-    let db = app.database()?
+    let db = app.page_database(speculative)?
     defer playcaddy.db.Database.close(move db)
     read_copies(mut db, id, siblings) catch { _ => fail playcaddy.app.AppError.Database }
 }
@@ -854,13 +887,7 @@ priv fn accept_details(mut live: Live, id: i64, data: Option<playcaddy.renderer.
     live.fetching = false
     if live.state.nav.selected_id != .Some(id) { return }
     if data is .Some(info) {
-        let idx = live.state.nav.selected_index
-        live.state.games[idx].hltb_main_s = info.main_s
-        live.state.games[idx].hltb_extra_s = info.extra_s
-        let draft = if live.state.metadata.game_id == id { live.state.metadata.new_list.clone() } else { "" }
-        live.personal_revision += 1
-        live.state.metadata = playcaddy.renderer.Details { personal_revision: live.personal_revision, new_list: draft, ..info.clone() }
-        live.actions_old = false
+        install_details(mut live, id, info.clone())
         aura_sync(mut live)
     } else {
         live.message = "No se pudieron cargar los detalles"

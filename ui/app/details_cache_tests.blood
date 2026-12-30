@@ -1,0 +1,214 @@
+namespace playcaddy.gui
+
+test "details_cache: selection shows page, copies and hydrated menu before any service turn" {
+    let live = shell_fixture()?
+    let work = std.sync.Channel.new<Work>(2)
+    defer std.sync.Channel.release(move work)
+    request_page(mut live, work)
+    let .Page(3, generation) = work.try_recv()? else { fail NotFound {} }
+    let data = playcaddy.renderer.Details { game_id: 3, description: "Warm", copies: 1, actions: three_ways() }
+    let row = playcaddy.renderer.CopyRow { id: 2, store: "Shop", installed: true, hidden: false, year: 2000, grouped: true, primary: false }
+    page_arrived(mut live, 3, generation, .Some(data), playcaddy.renderer.CopiesView { game: 3, rows: [row] })
+    dispatch_click(mut live, .Context(3), 1)
+    assert live.pending.any({ cmd => cmd is .Drawer(.Facts(3)) })
+    live.pending.clear()
+    drawer_update(mut live, .Facts { id: 3, form: .Some(sample_form(3)), terms: sample_terms(), can: MenuCan { folder: true } })
+    key_press(mut live, .Escape, ui.Mods {}, 2)
+    dispatch_click(mut live, .SelectGame(2), 3)
+    dispatch_click(mut live, .Context(3), 4)
+    assert !live.pending.any({ cmd => cmd is .Drawer(.Facts(3)) })
+    assert live.state.metadata.description == "Warm" && live.state.metadata.actions == three_ways()
+    assert live.state.chrome.copies.game == 3 && live.state.chrome.copies.rows[0].id == 2
+    assert live.drawer.menu.can.folder && live.drawer.menu.form.game_id == 3
+    request_page(mut live, work)
+    assert !live.fetching && work.try_recv().is_err()
+}
+
+priv fn seed_page(mut live: Live, id: i64, description: str = "Cached") {
+    remember_page(mut live, playcaddy.renderer.Details { game_id: id, description: description.clone() }, playcaddy.renderer.CopiesView { game: id })
+}
+
+test "details_cache: hit promotes above the oldest of 64, nested text and menu facts count against six MiB" {
+    let live = shell_fixture()?
+    for id in 1i64..=64 { seed_page(mut live, id) }
+    dispatch_click(mut live, .SelectGame(1), 1)
+    seed_page(mut live, 65)
+    assert live.details_cache.len() == 64 && page_resident(live, 1) && !page_resident(live, 2)
+    reset_pages(mut live)
+    let text = std.text.repeat("é", 1024 * 1024)
+    seed_page(mut live, 1, text)
+    seed_page(mut live, 2)
+    let form = sample_form(2)
+    form.notes = text.clone()
+    remember_facts(mut live, form, MenuCan {})
+    assert live.details_cache.len() == 2 && live.details_cache.weight() > 4 * 1024 * 1024
+    let award = playcaddy.renderer.Award { name: "Win", note: text }
+    remember_page(mut live, playcaddy.renderer.Details { game_id: 3, awards: [award] }, playcaddy.renderer.CopiesView { game: 3 })
+    assert live.details_cache.weight() <= 6 * 1024 * 1024 && live.details_cache.len() == 2
+    assert page_resident(live, 3) && page_resident(live, 2) && !page_resident(live, 1)
+}
+
+test "details_cache: save, row and revision retire stale pages and never authorize old actions" {
+    let live = shell_fixture()?
+    for id in 1i64..=3 { seed_page(mut live, id) }
+    save_starts(mut live, 2)
+    dispatch_click(mut live, .SelectGame(2), 1)
+    assert !actions_current(live, 2) && !page_resident(live, 2)
+    let row = live.rows.get(1)?
+    update_row(mut live, row)
+    assert !page_resident(live, 1) && page_resident(live, 3)
+    let revision = live.library_revision
+    let generation = live.prediction.generation
+    let rows = live.state.games.clone()
+    replace_library(mut live, rows)
+    prefetched(mut live, 3, generation, playcaddy.renderer.Details { game_id: 3 }, playcaddy.renderer.CopiesView { game: 3 })
+    assert live.library_revision > revision && live.details_cache.is_empty()
+    seed_page(mut live, 1)
+    prepare_trim(mut live)
+    assert live.details_cache.is_empty()
+}
+
+test "details_cache: a personal write fences cached pages and a fresh page keeps the typed list name" {
+    let live = shell_fixture()?
+    let work = std.sync.Channel.new<Work>(2)
+    defer std.sync.Channel.release(move work)
+    dispatch_click(mut live, .View(.Details), 1)
+    dispatch_click(mut live, .Tab(1), 2)
+    request_page(mut live, work)
+    let .Page(id, generation) = work.try_recv()? else { fail NotFound {} }
+    let page = playcaddy.renderer.Details { game_id: id, personal: playcaddy.model.Personal { ready: true } }
+    let copies = playcaddy.renderer.CopiesView { game: id }
+    page_arrived(mut live, id, generation, .Some(page.clone()), copies)
+    dispatch_click(mut live, .ListName(id, "Later"), 3)
+    let ticket = live.personal_revision
+    personal_click(mut live, id, ticket, .Mood("Tenso"))
+    request_page(mut live, work)
+    assert !page_resident(live, id) && live.personal_pending.is_some() && work.try_recv().is_err()
+    personal_answer(mut live, id, ticket, true)
+    request_page(mut live, work)
+    let .Page(_, fresh) = work.try_recv()? else { fail NotFound {} }
+    page_arrived(mut live, id, fresh, .Some(page), copies)
+    assert live.state.metadata.new_list == "Later" && live.state.metadata.personal_revision > ticket
+}
+
+test "details_cache: details prioritizes two ahead then one behind, jumps cancel late answers and warm pages stay silent" {
+    let live = shell_fixture()?
+    let work = std.sync.Channel.new<Work>(3)
+    defer std.sync.Channel.release(move work)
+    dispatch_click(mut live, .View(.Details), 1)
+    let games = live.state.nav.item_ids.clone()
+    dispatch_click(mut live, .SelectGame(games[1]), 2)
+    predict_pages(mut live, work, 1)
+    let .PrefetchMetadata { ids, generation } = work.try_recv()? else { fail NotFound {} }
+    assert ids == [games[2], games[3], games[0]]
+    dispatch_click(mut live, .SelectGame(games[3]), 3)
+    predict_pages(mut live, work, 2)
+    let .PrefetchMetadata { generation: next, .. } = work.try_recv()? else { fail NotFound {} }
+    assert next > generation
+    live.state.frame.dirty = false
+    let id = games[2]
+    let copies = playcaddy.renderer.CopiesView { game: id }
+    let data = playcaddy.renderer.Details { game_id: id }
+    prefetched(mut live, id, generation, data, copies)
+    assert !page_resident(live, id)
+    prefetched(mut live, id, next, data, copies)
+    assert page_resident(live, id) && !live.state.frame.dirty
+    dispatch_click(mut live, .SelectGame(games[1]), 4)
+    predict_pages(mut live, work, 3)
+    assert work.try_recv()? is .PrefetchMetadata { ids: reverse, .. } && reverse == [games[0]]
+}
+
+test "details_cache: grid and list skip residents, cancel while scrolling and resume after settling" {
+    for view in [playcaddy.renderer.LibraryView.Grid, .List] {
+        let live = shell_fixture()?
+        let work = std.sync.Channel.new<Work>(4)
+        defer std.sync.Channel.release(move work)
+        dispatch_click(mut live, .View(view), 1)
+        let ids = live.state.nav.item_ids.clone()
+        key_press(mut live, .Home, ui.Mods {}, 2)
+        predict_pages(mut live, work, 1)
+        assert work.try_recv()? is .PrefetchMetadata { ids: forward, .. } && forward == [ids[1], ids[2], ids[3]]
+        live.state.list_offset = 100.0
+        predict_pages(mut live, work, 2)
+        assert work.try_recv()? is .PrefetchMetadata { ids: empty, .. } && empty.is_empty()
+        seed_page(mut live, ids[1])
+        predict_pages(mut live, work, SETTLE_NS + 1)
+        assert work.try_recv().is_err()
+        predict_pages(mut live, work, SETTLE_NS + 2)
+        assert work.try_recv()? is .PrefetchMetadata { ids: remaining, .. } && remaining == [ids[2], ids[3]]
+    }
+}
+
+test "details_cache: hub uses the focused shelf and fullscreen reverses with the strip" {
+    let live = hub_fixture()?
+    let work = std.sync.Channel.new<Work>(4)
+    defer std.sync.Channel.release(move work)
+    live.state.chrome.hub.focus = playcaddy.renderer.hub_id("page-0/middle/body/recent/shelf/game-3")
+    predict_pages(mut live, work, 1)
+    assert work.try_recv()? is .PrefetchMetadata { ids, .. } && ids == [3, 4, 2]
+    navigate(mut live, .Fullscreen, .Some(1), false, 1)
+    let games = live.state.nav.item_ids.clone()
+    dispatch_click(mut live, .SelectGame(games[1]), 2)
+    predict_pages(mut live, work, 2)
+    assert work.try_recv()? is .PrefetchMetadata { ids, .. } && ids == [games[2], games[3]]
+    dispatch_click(mut live, .SelectGame(games[3]), 3)
+    predict_pages(mut live, work, 3)
+    let _ = work.try_recv()?
+    dispatch_click(mut live, .SelectGame(games[2]), 4)
+    predict_pages(mut live, work, 4)
+    assert work.try_recv()? is .PrefetchMetadata { ids, .. } && ids == [games[1], games[0]]
+}
+
+test "details_cache: current prefetch can satisfy a missing page, never while away or playing" {
+    let live = shell_fixture()?
+    let work = std.sync.Channel.new<Work>(2)
+    defer std.sync.Channel.release(move work)
+    live.offscreen = true
+    predict_pages(mut live, work, 1)
+    live.offscreen = false
+    live.state.playing_game_id = .Some(3)
+    predict_pages(mut live, work, 2)
+    assert work.try_recv().is_err()
+    live.state.playing_game_id = .None
+    request_page(mut live, work)
+    let .Page(id, generation) = work.try_recv()? else { fail NotFound {} }
+    live.state.frame.dirty = false
+    let copies = playcaddy.renderer.CopiesView { game: id }
+    let ticket = live.prediction.generation
+    prefetched(mut live, id, ticket, playcaddy.renderer.Details { game_id: id, description: "First" }, copies)
+    page_arrived(mut live, id, generation, page_of(id, []), copies)
+    assert live.state.frame.dirty && live.state.metadata.description == "First" && live.state.chrome.copies.game == id && !live.fetching
+}
+
+@tag("gui_native")
+test "details_cache service: active metadata beats queued prefetch and only the latest batch runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoGames, NoChildren, NoWeb, playcaddy.app.InlineMediaOptimize,
+        NoLinks, NoKeys, playcaddy.app.NoPrograms, playcaddy.app.NoDiscordIpc, playcaddy.app.NoPlaces } {
+        std.sys.Fs.make_dir_all("/profile")?
+        let app = playcaddy.app.AppRuntime.open("/profile", playcaddy.app.Startup {}, "locales")?
+        {
+            let db = playcaddy.db.open_raw_ready("/profile/playcaddy.sqlite")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO games(id,name) VALUES(1,'One'),(2,'Quest II'),(3,'Quest 2'),(4,'Four')")?
+        }
+        app.reload_games()
+        let work = std.sync.Channel.new<Work>(4)
+        let updates = std.sync.Channel.new<Update>(16)
+        let art = std.sync.Channel.new<ArtJob>(1)
+        let discord = Shared.new_mutex(playcaddy.app.DiscordSlot {})
+        defer std.sync.Channel.release(move work)
+        defer std.sync.Channel.release(move art)
+        defer Shared.release_mutex(move discord)
+        assert work.try_send(.PrefetchMetadata { ids: [1, 2, 3], generation: 1 }).is_ok()
+        assert work.try_send(.Metadata(4)).is_ok()
+        assert work.try_send(.PrefetchMetadata { ids: [3, 2], generation: 2 }).is_ok()
+        work.close()
+        service_loop(mut app, work, updates, art, discord, std.sys.EnvMap.empty())
+        let answers = std.sync.Channel.into_vec(move updates)
+        answers.retain { a => a is .Metadata { .. } | .Prefetched { .. } }
+        assert answers.len() == 3 && answers[0] is .Metadata { id: 4, data: .Some(_), .. }
+        assert answers[1] is .Prefetched { game_id: 3, generation: 2, details, copies } && details.game_id == 3 && copies.game == 3
+            && copies.rows.len() == 1 && copies.rows[0].id == 2
+        assert answers[2] is .Prefetched { game_id: 2, generation: 2, .. }
+    }
+}

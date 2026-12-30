@@ -1,0 +1,256 @@
+namespace playcaddy.gui
+
+priv const PAGE_BYTES: u64 = 6 * 1024 * 1024
+
+/// The term catalogue is global (drawer.terms), not a copy per game.
+priv struct MenuFacts { form: playcaddy.model.GameForm, can: MenuCan }
+priv struct CachedPage {
+    details: playcaddy.renderer.Details,
+    copies: playcaddy.renderer.CopiesView,
+    menu: Option<MenuFacts> = .None,
+}
+
+priv fn text_bytes(values: [str]) -> u64 {
+    let bytes = values.len() * std.mem.size_of<str>()
+    for value in values { bytes += value.len() }
+    bytes
+}
+
+priv fn target_bytes(targets: [playcaddy.model.NamedTarget]) -> u64 {
+    let bytes = targets.len() * std.mem.size_of<playcaddy.model.NamedTarget>()
+    for t in targets { bytes += t.name.len() + t.target.len() + t.raw_json.len() }
+    bytes
+}
+
+priv fn form_bytes(f: playcaddy.model.GameForm) -> u64 {
+    let bytes = f.name.len() + f.sorting_name.len() + f.description.len() + f.notes.len() + f.release_date.len()
+        + f.added.len() + f.version.len() + f.user_score.len() + f.critic_score.len() + f.community_score.len()
+        + f.hours.len() + f.minutes.len() + f.install_directory.len() + f.install_size.len()
+        + f.scripts.before.len() + f.scripts.started.len() + f.scripts.after.len() + target_bytes(f.links) + target_bytes(f.roms)
+    if f.steam_app_id is .Some(product) { bytes += product.len() }
+    for term in f.terms { bytes += std.mem.size_of<playcaddy.model.TermList>() + term.role.len() + text_bytes(term.names) }
+    for a in f.actions {
+        bytes += std.mem.size_of<playcaddy.model.ActionForm>() + a.origin.len() + a.name.len() + a.kind.len()
+            + a.path.len() + a.arguments.len() + a.working_dir.len() + a.raw_json.len()
+    }
+    bytes
+}
+
+/// Count fixed storage once, plus every vector's elements and UTF-8 payload.
+/// Inline strings are deliberately overcounted. No encoding or disk probes.
+priv fn page_bytes(d: playcaddy.renderer.Details, copies: playcaddy.renderer.CopiesView) -> u64 {
+    let bytes = std.mem.size_of<CachedPage>() + 64 + d.new_list.len() + d.year.len() + d.released.len() + d.added.len()
+        + d.last_played.len() + d.description.len() + d.notes.len() + d.platform.len() + d.platforms.len() + d.also_on.len()
+        + d.genres.len() + d.developers.len() + d.publishers.len() + d.series.len() + d.completion.len() + d.directory.len() + d.size.len()
+        + text_bytes(d.tags) + text_bytes(d.features) + text_bytes(d.categories) + text_bytes(d.personal.moods)
+        + d.personal.way.len() + d.personal.at.len() + d.personal.hint.len()
+    for p in d.personal.lists { bytes += std.mem.size_of<playcaddy.model.ListPlace>() + p.name.len() }
+    for s in d.session_rows { bytes += std.mem.size_of<playcaddy.renderer.SessionRow>() + s.started_at.len() + s.origin.len() }
+    for a in d.actions { bytes += std.mem.size_of<playcaddy.model.GameActionChoice>() + a.origin.len() + a.name.len() }
+    for p in d.prose { bytes += std.mem.size_of<playcaddy.renderer.Prose>() + p.text.len() }
+    for l in d.links { bytes += std.mem.size_of<playcaddy.renderer.WebLink>() + l.name.len() + l.url.len() }
+    for a in d.awards { bytes += std.mem.size_of<playcaddy.renderer.Award>() + a.name.len() + a.note.len() + a.date.len() }
+    for day in d.days { bytes += std.mem.size_of<playcaddy.renderer.DayTime>() + day.date.len() }
+    for span in d.activity { bytes += std.mem.size_of<playcaddy.renderer.Span>() + span.label.len() + span.tick.len() }
+    for row in copies.rows { bytes += std.mem.size_of<playcaddy.renderer.CopyRow>() + row.store.len() }
+    bytes
+}
+
+priv fn page_resident(live: Live, id: i64) -> bool {
+    live.details_cache.contains((id, live.library_revision))
+}
+
+priv fn remember_page(mut live: Live, d: playcaddy.renderer.Details, copies: playcaddy.renderer.CopiesView) {
+    let id = d.game_id
+    if id == 0 || copies.game != id || live.drawer.saving.contains(id) || live.personal_pending.is_some() || live.prediction.trimmed { return }
+    let weight = page_bytes(d, copies)
+    if weight > PAGE_BYTES { return }
+    let page = CachedPage { details: d.clone(), copies: copies.clone() }
+    let _ = live.details_cache.put_weighted((id, live.library_revision), Box.new(move page), weight)
+}
+
+priv fn remember_facts(mut live: Live, form: playcaddy.model.GameForm, can: MenuCan) {
+    let id = form.game_id
+    let .Some(boxed) = live.details_cache.remove((id, live.library_revision)) else { return }
+    let page = boxed.take()
+    let weight = page_bytes(page.details, page.copies)
+    let extra = form_bytes(form)
+    if weight + extra <= PAGE_BYTES {
+        page.menu = .Some(MenuFacts { form: form.clone(), can })
+        weight += extra
+    } else { page.menu = .None }
+    let _ = live.details_cache.put_weighted((id, live.library_revision), Box.new(move page), weight)
+}
+
+/// There is only one resident revision. Clearing it also retires outstanding
+/// page tickets; an old reply cannot seed a replacement library with reused ids.
+priv fn reset_pages(mut live: Live) {
+    live.library_revision += 1
+    live.details_cache.clear()
+    live.requested = .None
+    live.fetching = false
+    cancel_prediction(mut live)
+}
+
+/// Bulk edits also invalidate the table, filters and active lounge.
+priv fn library_changed(mut live: Live) {
+    reset_pages(mut live)
+    read_again(mut live)
+}
+
+priv fn forget_page(mut live: Live, id: i64) {
+    let _ = live.details_cache.remove((id, live.library_revision))
+    if live.requested == .Some(id) {
+        live.requested = .None
+        live.fetching = false
+    }
+    cancel_prediction(mut live)
+}
+
+/// Active replies and cache hits rebind personal controls to the same fresh
+/// ticket. Only the displayed copy owns draft text, never the LRU.
+priv fn install_details(mut live: Live, id: i64, move info: playcaddy.renderer.Details) {
+    let idx = live.state.nav.selected_index
+    live.state.games[idx].hltb_main_s = info.main_s
+    live.state.games[idx].hltb_extra_s = info.extra_s
+    let draft = if live.state.metadata.game_id == id { std.mem.take(mut live.state.metadata.new_list) } else { "" }
+    live.personal_revision += 1
+    info.personal_revision = live.personal_revision
+    info.new_list = move draft
+    live.state.metadata = move info
+    live.actions_old = false
+}
+
+priv fn show_cached(mut live: Live, id: i64, projecting: bool = false) -> bool {
+    if live.personal_pending.is_some() || live.drawer.saving.contains(id) { return false }
+    let hit = live.details_cache.with_get_mut_at((id, live.library_revision), 0) { entry =>
+        (entry.view().details.clone(), entry.view().copies.clone())
+    }
+    let .Some((details, copies)) = move hit else { return false }
+    live.requested = .Some(id)
+    copies.revision = live.quiet.duplicates.revision
+    live.state.chrome.copies = move copies
+    live.copies_asked = .Some(id)
+    live.fetching = false
+    install_details(mut live, id, move details)
+    if !projecting {
+        aura_sync(mut live)
+        live.state.frame.mark_dirty()
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv struct PageFocus {
+    selected: Option<i64>, index: u64, full: bool, home: bool,
+    view: playcaddy.renderer.LibraryView, hub: bool, card: ui.Id, tab: u64,
+    order: u64, revision: u64,
+}
+
+priv struct Prediction {
+    generation: u64 = 0,
+    last: Option<PageFocus> = .None,
+    direction: i64 = 1,
+    offset: f32 = 0.0,
+    settle: u64 = 0,
+    sent: bool = false,
+    trimmed: bool = false,
+}
+
+priv fn cancel_prediction(mut live: Live) {
+    live.prediction.last = .None
+    live.prediction.generation += 1
+}
+
+priv fn add_candidate(live: Live, mut ids: Vec<i64>, id: i64) {
+    if id <= 0 || ids.contains(id) || page_resident(live, id) || live.drawer.saving.contains(id) { return }
+    if live.state.nav.selected_id == .Some(id) && (live.fetching || live.state.metadata.game_id == id) { return }
+    ids.push(id)
+}
+
+priv fn hub_candidates(live: Live) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    if live.state.chrome.hub.focus == ui.Id.none() { return ids }
+    let rows = playcaddy.renderer.hub_stops(live.state)
+    let .Some((r, c)) = hub_place(rows, live.state.chrome.hub.focus) else { return ids }
+    // The hero and its Play button lead the recent shelf in their own rows.
+    let hub = live.state.chrome.hub
+    if hub.tab == 0 && rows[r][c].path.starts_with("page-0/middle/body/hero") {
+        for i in 0..std.num.min(3, hub.home.recent.len()) { add_candidate(live, mut ids, hub.home.recent[i].game.id) }
+        return ids
+    }
+    for delta in [0i64, 1, -1, 2, -2] {
+        let at = c.to_i64() + delta
+        if at < 0 || at.to_u64() >= rows[r].len() { continue }
+        match rows[r][at.to_u64()].msg {
+            .Open(id) | .Play(id) | .Journal(id) => add_candidate(live, mut ids, id),
+            _ => if delta == 0 { return ids },
+        }
+        if ids.len() == 3 { break }
+    }
+    ids
+}
+
+/// The renderer already has the ordered and filtered games; never search the
+/// whole library or infer a target from the pointer. Home has its own strip.
+priv fn page_candidates(live: Live, focus: PageFocus) -> Vec<i64> {
+    if focus.hub { return hub_candidates(live) }
+    let ids: Vec<i64> = []
+    if focus.selected.is_none() { return ids }
+    let shelf = live.state.chrome.aura.shelf
+    let games = if focus.home { shelf.cards.view_of() } else { live.state.games.view_of() }
+    let base = if focus.home { shelf.base } else { 0u64 }
+    let both = !focus.full && focus.view == .Details
+    let count: u64 = if focus.full || (!both && live.last_click.is_some()) { 2 } else { 3 }
+    for step in 1u64..=count {
+        let delta = if both && step == 3 { -1i64 } else { step.to_i64() }
+        let at = focus.index.to_i64() + delta * live.prediction.direction - base.to_i64()
+        if at >= 0 && at.to_u64() < games.len() { add_candidate(live, mut ids, games[at.to_u64()].id) }
+    }
+    ids
+}
+
+priv fn pause_prediction(mut live: Live, work: std.sync.Channel<Work>) {
+    if live.prediction.last.is_some() { cancel_prediction(mut live) }
+    if live.prediction.sent && work.try_send(.PrefetchMetadata { ids: [], generation: live.prediction.generation }).is_ok() {
+        live.prediction.sent = false
+    }
+}
+
+priv fn predict_pages(mut live: Live, work: std.sync.Channel<Work>, now: u64) {
+    if live.offscreen { return }
+    let s = live.state
+    let full = fullscreen(live)
+    let home = full && s.chrome.aura.base == .Home
+    let hub = !full && s.chrome.page == .Hub
+    let focus = PageFocus { selected: s.nav.selected_id, index: if home { s.chrome.aura.shelf.index } else { s.nav.selected_index },
+        full, home, view: s.chrome.view, hub, card: s.chrome.hub.focus, tab: s.chrome.hub.tab,
+        order: live.art.revision, revision: live.library_revision }
+    let wall = !full && !hub && focus.view != .Details
+    if wall && live.prediction.offset != s.list_offset { live.prediction.settle = now + SETTLE_NS }
+    live.prediction.offset = s.list_offset
+    if live.prediction.last is .Some(old) && old.selected != focus.selected && !hub && !old.hub && old.full == full && old.home == home {
+        live.prediction.direction = if focus.index < old.index { -1 } else { 1 }
+        live.prediction.settle = 0
+    }
+    if live.prediction.trimmed || s.playing_game_id.is_some() || live.personal_pending.is_some() || live.drawer.performance.trim_requested
+        || live.quiet.duplicates.busy || (wall && now < live.prediction.settle) {
+        return pause_prediction(mut live, work)
+    }
+    if live.prediction.last == .Some(focus) { return }
+    cancel_prediction(mut live)
+    let ids = page_candidates(live, focus)
+    let any = !ids.is_empty()
+    if any || live.prediction.sent {
+        if work.try_send(.PrefetchMetadata { ids, generation: live.prediction.generation }).is_err() { return }
+    }
+    live.prediction.last = .Some(focus)
+    live.prediction.sent = any
+}
+
+priv fn prefetched(mut live: Live, id: i64, generation: u64, details: playcaddy.renderer.Details, copies: playcaddy.renderer.CopiesView) {
+    if generation != live.prediction.generation || live.offscreen || live.state.playing_game_id.is_some()
+        || details.game_id != id || copies.game != id || page_resident(live, id) { return }
+    remember_page(mut live, details, copies)
+    if live.state.nav.selected_id == .Some(id) && live.state.metadata.game_id != id { let _ = show_cached(mut live, id) }
+}
