@@ -1,0 +1,113 @@
+namespace playcaddy.gui
+
+test "hub stats: rolling heatmap keeps both boundaries, sums days before grading and breaks streaks on gaps" {
+    let last = day_of("2026-01-03")
+    let days = [hour_on("2025-01-03"), hour_on("2025-01-04"), hour_on("2026-01-01"), hour_on("2026-01-01"),
+        hour_on("2026-01-01"), hour_on("2026-01-02"), hour_on("2026-01-04")]
+    let calendar = activity_calendar(days, last - 364, last + 1)
+    assert calendar.cells.len() == 365 && calendar.cells[0].date == "2025-01-04" && calendar.cells[364].date == "2026-01-03"
+    assert calendar.cells[362].seconds == 10800 && calendar.cells[362].label == "1 ene 2026 · 3 h 0 min"
+    assert calendar.active == 3 && calendar.current == 0 && calendar.longest == 2
+    assert calendar.weekdays[3].seconds == 10800 && calendar.weekdays[5].seconds == 3600
+    assert [heat_level(t) for t in [0i64, 1, 1799, 1800, 3599, 3600, 10799, 10800]] == [0u8, 1, 1, 2, 2, 3, 3, 4]
+}
+
+test "hub stats: HLTB and hours vs score use separate clocks, exact thresholds and nullable score precedence" {
+    let live = hub_fixture()?
+    assert finished_status("Completado") && !finished_status("Jugando")
+    let rows: Vec<playcaddy.model.GameSummary> = []
+    let scores: Vec<playcaddy.db.FacetGameRow> = []
+    for i in 0..7i64 {
+        let main = [28800i64, 28801, 90000, 216000, 216001, 0, 3600]
+        let played = [53999i64, 54000, 53999, 54000, 81000, 0, 90000]
+        rows.push(playcaddy.model.GameSummary { id: i + 1, name: "Juego $i", last_activity: "", hltb_main_s: .Some(main[i.to_u64()]),
+            effective_playtime_s: played[i.to_u64()], ..live.state.games[0].clone() })
+        scores.push(playcaddy.db.FacetGameRow { id: i + 1, added: "", release_date: "", install_size: .None, awards: 0,
+            user_score: if i == 2 { .Some(0) } else { .None }, critic_score: if i == 3 { .Some(79) } else if i == 0 { .None } else { .Some(80) }, community_score: .Some(95) })
+    }
+    let stats = playcaddy.renderer.HubStats {}
+    let tools: Set<i64> = []
+    let _ = tools.insert(7)
+    let done: Set<i64> = []
+    let _ = done.insert(2)
+    let _ = done.insert(5)
+    library_insights(mut stats, shelf_of(rows, "2026-01-03"), tools, done, scores)
+    assert [(b.games, b.played, b.finished) for b in stats.durations] == [(1u64, 1u64, 0u64), (2, 2, 1), (1, 1, 0), (1, 1, 1)]
+    assert [(c.game, c.count) for c in stats.ratings] == [(1i64, 1u64), (5, 2), (3, 1), (4, 1)]
+    let strip = ribbon_shares([("Uno", 3), ("Dos", 1)], false)
+    assert strip[0].share == 0.75 && strip[1].share == 0.25
+}
+
+test "hub year: comparisons have signed rounded deltas and no zero denominator; identity has stable precedence" {
+    assert play_delta(1, 0) == "" && play_delta(15, 15) == "0 %" && play_delta(0, 1) == "-100 %"
+    assert play_delta(124, 100) == "+24 %" && play_delta(7, 8) == "-13 %"
+    let play = hub_play([HubPiece { session: 1, game: 1, day: 1, seconds: 10000 }], [], 1, 2)
+    assert year_identity(play, 5500, 0, 0).0 == "Fiel a los Clásicos"
+    assert year_identity(play, 6400, 0, 0) == ("Jugador de Fin de Semana", "El 64 % de tu tiempo fue en fin de semana.")
+    assert year_identity(play, 6400, 12, 0).0 == "Explorador Incansable"
+    assert year_identity(play, 6400, 12, 5).0 == "Cazador de Platino"
+}
+
+@tag("gui_native")
+test "hub stats year: service snapshots drive fast_hover calendars, game quadrants and trophy cards at desktop sizes" {
+    let live = hub_fixture()?
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = playcaddy.db.Database.open_memory()?
+        defer playcaddy.db.Database.close(move db)
+        let seed = new_game(mut db, "Seed", false)?
+        let record = playcaddy.db.get_game(mut db, seed.id)?
+        record.id = 2
+        record.name = "Nova"
+        record.user_score = .Some(81)
+        let id = playcaddy.db.insert_game(mut db, record)?
+        let shelf = shelf_of([playcaddy.model.GameSummary { id, name: "Nova", ..seed }], "2024-12-31")
+        for (date, seconds) in [("2023-01-01", 3600i64), ("2024-02-29", 3000), ("2024-12-31", 4200)] {
+            let _ = playcaddy.db.insert_session(mut db, playcaddy.model.SessionRecord { id: 0, game_id: id, external_key: "", started_at: date.clone(), duration_s: seconds, origin: "history" })?
+        }
+        for rarity in [1.5f64, 5.0, 15.0, 35.0, 100.0] {
+            playcaddy.db.upsert_achievement(mut db, playcaddy.db.AchievementRecord { game_id: id, provider: "steam", achievement_key: "win-$rarity",
+                name: "Victoria", description: "", unlocked_icon: "", locked_icon: "", is_unlocked: true, unlocked_at: .Some("2024-02-29"), is_hidden: false, rarity_percent: .Some(rarity) })?
+        }
+        hub_update(mut live, HubAnswer { ask: .Stats, data: load_stats(mut db, shelf)? })
+        hub_update(mut live, HubAnswer { ask: .Year(0), data: load_year(mut db, shelf, 0)? })
+    }
+    let stats = live.state.chrome.hub.stats
+    assert stats.heatmap.len() == 365 && stats.months.len() == 12 && stats.months[11].seconds == 4200 && stats.average == 250
+    let year = live.state.chrome.hub.year
+    assert year.heatmap.len() == 366 && year.heatmap[59].seconds == 3000 && year.weekdays[1].seconds == 4200
+    assert year.deltas == ["+100 %", "+100 %", "0 %"] && year.rare.len() == 4 && year.rarity == [1.5f32, 5.0, 15.0, 35.0]
+    for (width, height) in [(860.0f32, 900.0f32), (1280.0, 720.0), (1440.0, 900.0), (2560.0, 1440.0)] {
+        for tab in [1u64, 2] {
+            live.state.chrome.page = .Hub
+            live.state.chrome.hub.tab = tab
+            resize_live(mut live, playcaddy.theme_engine.Viewport { width, height })
+            let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, width, height)
+            settle_scene(live, mut scene)
+            let body = "page-$tab/middle/body"
+            let heat = playcaddy.renderer.hub_id("$body/calendar/weekday-3/day-2024-02-29")
+            let next = playcaddy.renderer.hub_id("$body/calendar/weekday-4/day-2024-03-01")
+            let target = playcaddy.renderer.hub_id(if tab == 1 { "$body/insights/ratings/row-0/cell-0" } else { "$body/rare/line-0/unlock-0" })
+            let reachable = false
+            for row in playcaddy.renderer.hub_stops(live.state) {
+                for stop in row {
+                    let .Some(box) = scene.rect_of(stop.node()) else { fail NotFound {} }
+                    assert box.x >= 0.0 && box.x + box.w <= width + 1.0 && box.h > 0.0
+                    if stop.node() == target && stop.msg is .Open(2) { reachable = true }
+                }
+            }
+            assert reachable
+            let (x, y) = middle(scene, heat)?
+            if y > height - 90.0 {
+                scene.input_with(mut live, .Wheel { x, y: height - 50.0, dy: y - height * 0.5 }, draw_live, live_message)
+            }
+            sweep(mut live, mut scene, [heat, next])?
+            assert scene.hovered() == next
+            scene.input_with(mut live, .Wheel { x, y: height - 50.0, dy: 9000.0 }, draw_live, live_message)
+            let tab_button = playcaddy.renderer.hub_id("head/tabs/tabs/tab-$tab")
+            sweep(mut live, mut scene, [tab_button, target])?
+            assert scene.hovered() == target
+            click_node(mut live, mut scene, target)?
+            assert live.state.chrome.page == .Library && live.state.nav.selected_id == .Some(2)
+        }
+    }
+}
