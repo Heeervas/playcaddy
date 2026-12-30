@@ -128,3 +128,10 @@ int32_t pc_host_run_contained(const uint8_t *exe, const uint8_t *args, size_t le
     (void)exe; (void)args; (void)length; (void)cwd; (void)timeout_ms; (void)id; (void)code;
     return -1;
 }
+
+int32_t pc_host_resolve_shortcut(const uint8_t *path, uint8_t *output, size_t capacity, uint64_t *out)
+{
+    (void)path; (void)output; (void)capacity;
+    if (out != NULL) { out[0] = 0; out[1] = 0; }
+    return PC_ERR_UNSUPPORTED;
+}

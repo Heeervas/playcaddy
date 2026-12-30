@@ -1186,3 +1186,85 @@ int32_t pc_host_run_contained(const uint8_t *exe, const uint8_t *args, size_t le
     InterlockedExchange64(&contained_id, 0);
     return result;
 }
+
+/* Read-only Windows .lnk resolution via IShellLinkW + IPersistFile.
+ * Writes `target\0args\0cwd\0` as UTF-8 into `output`. out: bytes written, OS error. */
+int32_t pc_host_resolve_shortcut(const uint8_t *path, uint8_t *output, size_t capacity, uint64_t *out)
+{
+    out[0] = 0;
+    out[1] = 0;
+    if (path == NULL || path[0] == '\0' || output == NULL || capacity < 4) {
+        return PC_ERR_INVALID_ARG;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, -1, NULL, 0);
+    if (wlen <= 0 || wlen > 32768) {
+        return PC_ERR_INVALID_ARG;
+    }
+    wchar_t *wpath = (wchar_t *)calloc((size_t)wlen, sizeof(wchar_t));
+    if (wpath == NULL) {
+        return PC_ERR_OUT_OF_MEMORY;
+    }
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, -1, wpath, wlen);
+
+    HRESULT init_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool did_init = SUCCEEDED(init_hr);
+    IShellLinkW *link = NULL;
+    IPersistFile *file = NULL;
+    wchar_t *target = (wchar_t *)calloc(32768, sizeof(wchar_t));
+    wchar_t *args = (wchar_t *)calloc(32768, sizeof(wchar_t));
+    wchar_t *cwd = (wchar_t *)calloc(32768, sizeof(wchar_t));
+    pc_status status = PC_ERR_OS;
+    if (target == NULL || args == NULL || cwd == NULL) {
+        status = PC_ERR_OUT_OF_MEMORY;
+    } else {
+        HRESULT hr = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                      &IID_IShellLinkW, (void **)&link);
+        if (SUCCEEDED(hr) && link != NULL) {
+            hr = IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&file);
+            if (SUCCEEDED(hr) && file != NULL) {
+                hr = IPersistFile_Load(file, wpath, STGM_READ);
+                if (SUCCEEDED(hr)) {
+                    HRESULT phr = IShellLinkW_GetPath(link, target, 32768, NULL, SLGP_RAWPATH);
+                    if (FAILED(phr) || target[0] == L'\0') {
+                        IShellLinkW_GetPath(link, target, 32768, NULL, 0);
+                    }
+                    IShellLinkW_GetArguments(link, args, 32768);
+                    IShellLinkW_GetWorkingDirectory(link, cwd, 32768);
+                    const wchar_t *parts[3] = {target, args, cwd};
+                    size_t pos = 0;
+                    status = PC_OK;
+                    for (int i = 0; i < 3; i++) {
+                        int need = WideCharToMultiByte(CP_UTF8, 0, parts[i], -1, NULL, 0, NULL, NULL);
+                        if (need <= 0) {
+                            status = PC_ERR_OS;
+                            break;
+                        }
+                        if (pos + (size_t)need > capacity) {
+                            status = PC_ERR_TOO_LARGE;
+                            break;
+                        }
+                        WideCharToMultiByte(CP_UTF8, 0, parts[i], -1, (char *)(output + pos), need, NULL, NULL);
+                        pos += (size_t)need;
+                    }
+                    if (status == PC_OK) {
+                        out[0] = pos;
+                    }
+                } else {
+                    out[1] = (uint32_t)hr;
+                    status = (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+                              hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
+                                 ? PC_ERR_NOT_FOUND
+                                 : PC_ERR_OS;
+                }
+            }
+        }
+    }
+    if (file != NULL) { IPersistFile_Release(file); }
+    if (link != NULL) { IShellLinkW_Release(link); }
+    free(cwd);
+    free(args);
+    free(target);
+    free(wpath);
+    if (did_init) { CoUninitialize(); }
+    return status;
+}

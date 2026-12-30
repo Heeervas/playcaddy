@@ -965,3 +965,68 @@ priv fn job_title(live: Live, line: playcaddy.activity_drawer.JobLine) -> str {
     let whose = if live.drawer.manifests.find_index({ m => m.id == line.plugin }) is .Some(i) { live.drawer.manifests[i].name.clone() } else { "" }
     if whose.is_empty() { if what.is_empty() { "Acción de un plugin" } else { what } } else if what.is_empty() { whose } else { "$whose: ${playcaddy.settings.small_first(what)}" }
 }
+
+/// Splits a live refresh worker label like `"Descargando metadatos (240/2569) · Bleed 2"` into
+/// `("Descargando metadatos · 240/2569", "Bleed 2")`.
+priv fn split_batch_label(title: str) -> Option<(str, str)> {
+    let .Ok(split) = try std.text.split_once(title, ") · ") else { return .None }
+    let .Ok(head) = try std.text.split_once(split.before, " (") else { return .None }
+    if !head.after.contains("/") { return .None }
+    .Some(("${head.before} · ${head.after}", split.after.trim()))
+}
+
+priv fn is_batch_subrow(row: playcaddy.renderer.JobRow, has_batch: bool) -> bool {
+    if !(row.state == 0 || row.state == 1) { return false }
+    if split_batch_label(row.title).is_some() { return true }
+    has_batch && row.state == 1 && !row.plugin.is_empty()
+}
+
+/// Collapses noisy per-worker rows of an active bulk refresh behind the master progress bar so the
+/// Activity popover never bounces vertically; hovering reveals the full untruncated game list.
+priv fn activity_view(live: Live, extra: Vec<playcaddy.renderer.JobRow>, share: f32, active: u64, queued: u64, pending: u64)
+    -> (Option<playcaddy.renderer.BatchProgress>, Vec<playcaddy.renderer.JobRow>) {
+    let all = job_rows(live, extra)
+    if pending == 0 { return (.None, all) }
+    let batch_title = ""
+    let games: Vec<str> = []
+    let waits: Vec<str> = []
+    let cancel_id: i64 = 0
+    let batch_rows: u64 = 0
+    for row in all {
+        if !(row.state == 0 || row.state == 1) { continue }
+        if split_batch_label(row.title) is .Some((head, game)) {
+            if batch_title.is_empty() { batch_title = head }
+            if !game.is_empty() && !games.contains(game) { games.push(game) }
+            if cancel_id == 0 && row.cancel { cancel_id = row.id }
+            batch_rows += 1
+        }
+    }
+    let has_batch = !batch_title.is_empty()
+    if has_batch {
+        for row in all {
+            if row.state == 1 && split_batch_label(row.title).is_none() && !row.plugin.is_empty() {
+                batch_rows += 1
+                if !row.detail.is_empty() && !waits.contains(row.detail) { waits.push(row.detail.clone()) }
+                if cancel_id == 0 && row.cancel { cancel_id = row.id }
+            }
+        }
+    }
+    let current_line = if !games.is_empty() { std.text.join(games, " · ") }
+        else if !waits.is_empty() { waits[0].clone() }
+        else { "" }
+    let full_hover = if !games.is_empty() && !waits.is_empty() {
+        "${std.text.join(games, " · ")} — ${std.text.join(waits, " · ")}"
+    } else if !games.is_empty() {
+        std.text.join(games, " · ")
+    } else {
+        std.text.join(waits, " · ")
+    }
+    let collapsed = if has_batch { batch_rows } else { 0 }
+    let bp = playcaddy.renderer.BatchProgress { share, active_count: active, queued,
+        batch_title, current_line, full_hover, collapsed_count: collapsed, cancel_id }
+    if collapsed > 0 && !live.state.chrome.drawer.activity_expanded {
+        let visible = [row.clone() for row in all if !is_batch_subrow(row, true)]
+        return (.Some(bp), visible)
+    }
+    (.Some(bp), all)
+}

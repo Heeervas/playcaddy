@@ -251,15 +251,83 @@ pub fn AppRuntime.launch_game_action(mut app: AppRuntime, game_id: i64, origin: 
     if start_planned_game(mut app, plan, consent, name)? { on_started(mut app, game_id) }
 }
 
+priv fn resolve_shortcut_action(mut app: AppRuntime, action: playcaddy.model.LaunchAction, directory: str, name: str)
+    -> playcaddy.model.LaunchAction needs { std.sys.Fs, GameHost } fails { AppError } {
+    let kind = action.action_type.trim().ascii_lower_str()
+    if kind is "url" | "uri" | "emulator" | "emulator_rom" { return action.clone() }
+    let trimmed = action.path.trim()
+    if trimmed.len() >= 2 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+        trimmed = trimmed[1..trimmed.len() - 1].trim()
+    }
+    let expanded = if trimmed.contains("{InstallDir}") && !directory.trim().is_empty() {
+        let bare = directory.trim()
+        while bare.ends_with("\\") || bare.ends_with("/") { bare = bare[..bare.len() - 1].clone() }
+        trimmed.replace("{InstallDir}\\", "$bare\\").replace("{InstallDir}/", "$bare/").replace("{InstallDir}", directory.trim())
+    } else {
+        trimmed.clone()
+    }
+    let lower = expanded.ascii_lower_str()
+    if lower.ends_with(".lnk") {
+        let .Some((target, lnk_args, lnk_cwd)) = GameHost.resolve_shortcut(expanded) else {
+            app.said = .Some("No se ha podido leer el acceso directo (.lnk) de $name. Comprueba que existe o elige el .exe en el editor (F3).")
+            fail AppError.Launch
+        }
+        if target.trim().is_empty() {
+            app.said = .Some("El acceso directo (.lnk) de $name no apunta a ningún programa válido. Elige el destino en el editor (F3).")
+            fail AppError.Launch
+        }
+        let next = action.clone()
+        next.path = target.trim()
+        if next.arguments.trim().is_empty() && !lnk_args.trim().is_empty() { next.arguments = lnk_args.trim() }
+        if next.working_dir.trim().is_empty() && !lnk_cwd.trim().is_empty() { next.working_dir = lnk_cwd.trim() }
+        return next
+    }
+    if lower.ends_with(".url") {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(expanded, 8192) catch { _ => {
+            app.said = .Some("No se ha podido leer el archivo .url de $name. Comprueba la ruta en el editor (F3).")
+            fail AppError.Launch
+        } }
+        let text = raw.to_str() ?? ""
+        let .Some(url) = playcaddy.launch.parse_url_shortcut(text) else {
+            app.said = .Some("El archivo .url de $name no contiene una dirección URL válida.")
+            fail AppError.Launch
+        }
+        let next = action.clone()
+        next.action_type = "url"
+        next.path = url
+        return next
+    }
+    if trimmed != action.path {
+        let next = action.clone()
+        next.path = trimmed
+        return next
+    }
+    action.clone()
+}
+
+priv fn launch_error_message(err: playcaddy.launch.LaunchError, name: str) -> str {
+    match err {
+        .EmptyTarget => "Falta decir con qué programa se abre $name. $TELL_HOW",
+        .DisallowedInterpreter { program } => "Por seguridad, PlayCaddy no ejecuta $program directamente para $name. Usa un .exe, .lnk, .url o .bat.",
+        .DisallowedUriScheme { scheme } => "El protocolo «$scheme:» de $name no está permitido.",
+        .MissingInstallDir => "Falta la carpeta de instalación de $name para resolver {InstallDir}. Puedes indicarla en el editor (F3).",
+        _ => "$name no se puede abrir como está indicado. Puedes cambiarlo en el editor (F3).",
+    }
+}
+
 priv fn plan_choice(mut app: AppRuntime, rec: playcaddy.db.GameActionRecord, name: str, directory: str)
-    -> playcaddy.launch.LaunchPlan fails { AppError } {
+    -> playcaddy.launch.LaunchPlan needs { std.sys.Fs, GameHost } fails { AppError } {
     if rec.is_play_action {
         check_game_available(mut app, rec.game_id, name)?
     } else if app.active.is_some() || waits_for_store(app) {
         app.said = .Some("Cierra el juego abierto antes de lanzar una acción auxiliar.")
         fail AppError.Busy
     }
-    let plan = playcaddy.launch.plan_action_with_origin(rec.game_id, rec.origin, rec.to_launch_action(), directory) catch { _ => fail AppError.Launch }
+    let resolved = resolve_shortcut_action(mut app, rec.to_launch_action(), directory, name)?
+    let plan = playcaddy.launch.plan_action_with_origin(rec.game_id, rec.origin, resolved, directory) catch { e => {
+        app.said = .Some(launch_error_message(e, name))
+        fail AppError.Launch
+    } }
     if plan.target is .UriScheme { scheme, .. } && scheme == "playcaddy" { fail AppError.Launch }
     if !rec.is_play_action {
         if plan.target is .EmulatorRom { .. } { fail AppError.Launch }
@@ -338,16 +406,24 @@ priv fn launch_child(mut app: AppRuntime, plan: playcaddy.launch.LaunchPlan, mov
 }
 
 /// His action, or the one of Playnite or a plugin, always goes before what the app makes of the store and the id.
-priv fn plan_for(mut app: AppRuntime, mut db: playcaddy.db.Database, id: i64, name: str) -> playcaddy.launch.LaunchPlan needs { std.sys.Fs } fails { AppError } {
-    let why = match try playcaddy.launch.plan_launch(mut db, id, .None) {
-        .Ok(own) => return preferred_action(mut db, own),
+priv fn plan_for(mut app: AppRuntime, mut db: playcaddy.db.Database, id: i64, name: str) -> playcaddy.launch.LaunchPlan needs { std.sys.Fs, GameHost } fails { AppError } {
+    let game = playcaddy.db.get_game(mut db, id) catch { _ => {
+        app.said = .Some("$name no se puede abrir como está indicado. Puedes cambiarlo en el editor (F3).")
+        fail AppError.Launch
+    } }
+    let why = match try playcaddy.launch.resolve_stored_play_action(mut db, id, .None, .None) {
+        .Ok(rec) => {
+            let resolved = resolve_shortcut_action(mut app, rec.to_launch_action(), game.install_directory, name)?
+            match try playcaddy.launch.plan_action_with_origin(rec.game_id, rec.origin, resolved, game.install_directory) {
+                .Ok(own) => return preferred_action(mut db, own),
+                .Err(e) => launch_error_message(e, name),
+            }
+        },
         .Err(.NoPlayAction { .. }) => match store_plan(mut db, id)? {
             .Ok(link) => return link,
             .Err(reason) => reason,
         },
-        // Playnite's emulators have no program written in the game.
-        .Err(.EmptyTarget) => "Falta decir con qué programa se abre $name. $TELL_HOW",
-        .Err(_) => "$name no se puede abrir como está indicado. Puedes cambiarlo en el editor (F3).",
+        .Err(e) => launch_error_message(e, name),
     }
     app.said = .Some(why)
     fail AppError.Launch
