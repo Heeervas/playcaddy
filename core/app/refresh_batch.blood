@@ -271,18 +271,17 @@ priv fn commit_chunk(app: AppRuntime, run: PluginRun, job: playcaddy.model.JobRe
     })?
 }
 
-priv fn start_chunk(app: AppRuntime, mut cache: FetchCache, manifest: playcaddy.model.PluginManifest, job: playcaddy.model.JobRecord, step: RefreshStep, now: u64)
+priv fn start_chunk(app: AppRuntime, mut runner: PluginRunner, manifest: playcaddy.model.PluginManifest, job: playcaddy.model.JobRecord, step: RefreshStep, now: u64)
     -> StartResult needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } {
-    let ready: Option<BatchDispatch> = try prepare_chunk(app, mut cache, manifest, job, step)
+    let ready: Option<BatchDispatch> = try prepare_chunk(app, mut runner.fetch, manifest, job, step)
     let .Some(chunk) = move ready else { return .Impossible("No se pudo leer el lote") }
-    let purpose = Purpose.Job(job.clone())
     if chunk.resume.is_some() {
-        return .Started(PluginRun { purpose, manifest: manifest.clone(), child: 0, talk: playcaddy.plugins.Conversation.open(manifest, []),
+        return .Started(PluginRun { purpose: .Job(job.clone()), manifest: manifest.clone(), child: 0, talk: playcaddy.plugins.Conversation.open(manifest, []),
             deadline: now + JOB_TIME, seen: now, batch: chunk.resume })
     }
     let work = batch_work(job, step, chunk)
     chunk.games = []
-    match move start_child(app, manifest, purpose, [work], now + JOB_TIME) {
+    match move launch_job(app, mut runner, manifest, job, step.refresh_batch, move work, now) {
         .Started(run) => {
             run.chunk = move chunk
             .Started(run)
@@ -293,19 +292,19 @@ priv fn start_chunk(app: AppRuntime, mut cache: FetchCache, manifest: playcaddy.
 
 priv fn accept_chunk(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, job: playcaddy.model.JobRecord,
     step: RefreshStep, result: str) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    if result.len() > playcaddy.plugins.MAX_BATCH_REPLY { return close_job(mut app, run, job, .Failure("Respuesta demasiado grande"))? }
+    if result.len() > playcaddy.plugins.MAX_BATCH_REPLY { return close_job(mut app, mut run, job, .Failure("Respuesta demasiado grande"))? }
     let reply = std.json.Cursor.new(result)
     if !(reply.bool_or("ok", false) ?? false) && ((reply.str_or("error", "") ?? "") == "unsupported" || (reply.str_or("detail", "") ?? "") == "unsupported") {
         run.batch = .Some(BatchReceipt { fallback: step.batch_ids.clone() })
         return
     }
     let outcome = outcome_of(result, run)
-    if !(outcome is .Success) { return close_job(mut app, run, job, outcome)? }
+    if !(outcome is .Success) { return close_job(mut app, mut run, job, outcome)? }
     let .Some(writes) = move collect_batch(step, run.manifest, run.chunk, result) else {
-        return close_job(mut app, run, job, .Failure("Respuesta de lote no válida"))?
+        return close_job(mut app, mut run, job, .Failure("Respuesta de lote no válida"))?
     }
     let receipt = commit_chunk(app, run, job, step, move writes) catch {
-        _ => return close_job(mut app, run, job, .Retry("No se pudo guardar el lote"))?,
+        _ => return close_job(mut app, mut run, job, .Retry("No se pudo guardar el lote"))?,
     }
     for id in receipt.updated {
         runner.stale = true
@@ -316,7 +315,7 @@ priv fn accept_chunk(mut app: AppRuntime, mut run: PluginRun, mut runner: Plugin
     run.batch = .Some(receipt)
 }
 
-/// Once the Lua process is gone, drive one selected transfer at a time through
+/// Once the Lua call is over, drive one selected transfer at a time through
 /// the same cache, limiter, decoder and guarded atomic placement as v1.
 priv fn next_batch_image(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, pictures: u64)
     -> bool needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
@@ -327,7 +326,7 @@ priv fn next_batch_image(mut app: AppRuntime, mut run: PluginRun, mut runner: Pl
     run.batch = .Some(receipt)
     if run.web.is_some() || run.optimizing.is_some() { return true }
     let .Some(ask) = image else {
-        close_job(mut app, run, job, .Success)?
+        close_job(mut app, mut run, job, .Success)?
         return false
     }
     if !offers_batch(run.manifest) || playcaddy.plugins.authorize_https(run.manifest, ask.url).is_none() || media_locked(app, ask.game_id, ask.role)? { return true }

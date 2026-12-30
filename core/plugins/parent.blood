@@ -5,7 +5,8 @@ namespace playcaddy.plugins
 /// Calls one child may make before it is taken for a loop.
 priv const MAX_CALLS: u64 = 20_000
 
-priv enum Stage { Starting, Working, Over }
+@derive(Copy)
+priv enum Stage { Starting, Working, Idle, Over }
 
 /// One thing a child is asked to do, with its one JSON object.
 pub struct PluginWork { pub method: str, pub params: str }
@@ -16,6 +17,7 @@ pub struct Conversation {
     /// The work it is doing now.
     priv at: u64 = 0,
     priv stage: Stage = .Starting,
+    priv warm: bool = false,
     /// The start of a line whose end has not arrived.
     priv partial: std.bytes.Bytes,
     priv outgoing: std.bytes.Bytes,
@@ -39,12 +41,47 @@ pub enum PluginEvent {
 
 /// The child does the works one after another and is then told to stop.
 pub fn Conversation.open(manifest: playcaddy.model.PluginManifest, works: Vec<PluginWork>, settings: str = "{}") -> Conversation {
+    begin_conversation(manifest, works, settings, false)
+}
+
+pub fn Conversation.open_warm(manifest: playcaddy.model.PluginManifest, works: Vec<PluginWork>, settings: str = "{}") -> Conversation {
+    begin_conversation(manifest, works, settings, manifest.runtime == .Lua)
+}
+
+priv fn begin_conversation(manifest: playcaddy.model.PluginManifest, works: Vec<PluginWork>, settings: str, warm: bool) -> Conversation {
     let c = Conversation {
-        manifest: manifest.clone(), works: works.clone(),
+        manifest: manifest.clone(), works: works.clone(), warm,
         partial: std.bytes.Bytes.new(), outgoing: std.bytes.Bytes.new(),
     }
-    c.ask("start", "initialize", "{\"protocol\":1,\"settings\":$settings}")
+    c.initialize(settings)
     c
+}
+
+priv fn Conversation.initialize(mut c: Conversation, settings: str) {
+    let pacing = if c.warm { ",\"host_paced\":true" } else { "" }
+    c.ask("start", "initialize", "{\"protocol\":1,\"settings\":$settings$pacing}")
+}
+
+/// The manifest is the complete authorization snapshot, not just the slug.
+pub fn Conversation.idle_for(c: Conversation, manifest: playcaddy.model.PluginManifest) -> bool {
+    c.stage is .Idle && c.manifest == manifest
+}
+
+pub fn Conversation.assign(mut c: Conversation, works: Vec<PluginWork>, settings: str = "{}") -> bool {
+    if !(c.stage is .Idle) || !c.outgoing.is_empty() || !c.partial.is_empty() || c.asking { return false }
+    c.calls = 0
+    c.at = 0
+    c.works = works.clone()
+    c.stage = .Starting
+    c.initialize(settings)
+    true
+}
+
+pub fn Conversation.finish_warm(mut c: Conversation) {
+    if c.stage is .Idle {
+        c.stage = .Over
+        c.ask("stop", "shutdown", "{}")
+    }
 }
 
 priv fn Conversation.ask(mut c: Conversation, id: str, method: str, params: str) {
@@ -82,6 +119,7 @@ pub fn Conversation.receive(mut c: Conversation, bytes: [u8]) -> Vec<PluginEvent
     let start: u64 = 0
     for i in 0..bytes.len() {
         if c.stage is .Over { return events }
+        if c.stage is .Idle { return c.broken(move events, "mandó datos después de terminar") }
         if bytes[i] != '\n' { continue }
         c.partial.push_bytes(bytes[start..i])
         start = i + 1
@@ -119,13 +157,28 @@ priv fn Conversation.take_line(mut c: Conversation, line: str, mut events: Vec<P
                 events.push(.Broken { reason: "no pudo empezar" })
                 return
             }
+            // Older peers may only confirm protocol 1. Complete their one job
+            // normally but never lease an unconfirmed sandbox to another job.
+            if c.warm && response.outcome is .Result(raw) {
+                let hello = std.json.Cursor.new(raw)
+                c.warm = (hello.i64_or("protocol", 0) ?? 0) == 1 && (hello.str_or("runtime", "") ?? "") == "lua"
+                    && (hello.bool_or("sandboxed", false) ?? false)
+            }
             c.stage = .Working
             c.ask_next()
         },
         .Response(response) if response.id == awaited && c.stage is .Working => {
+            if c.warm && (c.asking || !c.outgoing.is_empty()) {
+                c.stage = .Over
+                events.push(garbled)
+                return
+            }
             match response.outcome {
                 .Result(raw) => events.push(.Answer { at: c.at, result: raw.clone() }),
-                .Error(e) => events.push(.Failed { at: c.at, code: e.code, message: std.Redacted.new(e.message.clone()) }),
+                .Error(e) => {
+                    c.warm = false
+                    events.push(.Failed { at: c.at, code: e.code, message: std.Redacted.new(e.message.clone()) })
+                },
             }
             c.at += 1
             c.ask_next()
@@ -142,6 +195,12 @@ priv fn Conversation.ask_next(mut c: Conversation) {
     if c.at < c.works.len() {
         let work = c.works[c.at].clone()
         return c.ask("work-${c.at}", work.method, work.params)
+    }
+    if c.warm {
+        c.stage = .Idle
+        c.works = []
+        c.at = 0
+        return
     }
     c.stage = .Over
     c.ask("stop", "shutdown", "{}")
