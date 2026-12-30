@@ -786,3 +786,83 @@ test "runner refresh: waiting follows claims immediately while activity coalesce
         assert app.waiting == 0 && app.activity_revision == started + 4 && app.drawer.header().queued == 0
     }
 }
+
+@tag("db_native")
+test "cp1g activity projects visit work while completed games remain zero" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = batch_profile()?
+        app.save_settings([("plugins.enabled_plugins", r#"["steam-metadata","gog-metadata"]"#)])?
+        let batch = app.enqueue_refresh_batch(.Metadata { scope: .AllLibrary, fields: ["description"], mode: .RefreshEligible,
+            providers: ["steam-metadata", "gog-metadata"] })?
+        let db = raw_connection(app.root)?
+        defer db.close()
+        let q = playcaddy.jobs.Queue.new(10, 10)?
+        let .Some(first) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+        end_job(mut db, first.plugin_id, first.job, false, .Success, 2)?
+        read_jobs(mut app, mut db)?
+        assert cursor_for(mut db, batch.batch_id)?.status.completed == 0
+        assert app.drawer.header().refresh_progress == .Some(0.5)
+        assert app.drawer.lines_for(.Queued)[0].text.contains("(0/2)")
+    }
+}
+
+@tag("db_native")
+test "cp1g activity counts drained singles without crediting in-flight work" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = batch_profile()?
+        let _ = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+        let db = raw_connection(app.root)?
+        defer db.close()
+        let q = playcaddy.jobs.Queue.new(10, 10)?
+        let .Some(first) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+        end_job(mut db, first.plugin_id, first.job, false, .Success, 2, "", .Some(BatchReceipt { fallback: [7,8] }))?
+        for fraction in [0.0f64, 0.5] {
+            let .Some(single) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+            read_jobs(mut app, mut db)?
+            assert app.drawer.header().refresh_progress == .Some(fraction)
+            assert app.drawer.lines_for(.Active)[0].text.contains("(0/2)")
+            end_job(mut db, single.plugin_id, single.job, false, .Success, 2)?
+        }
+    }
+}
+
+@tag("db_native")
+test "cp1g activity stays monotonic across mixed fallback, deferred visits and resumed batch fallbacks" {
+    for resumed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+            let app = batch_profile()?
+            let db = raw_connection(app.root)?
+            defer db.close()
+            let q = playcaddy.jobs.Queue.new(20, 20)?
+            let providers: Vec<str> = ["steam-metadata"]
+            if resumed { providers.push("gog-metadata") }
+            let plan = RefreshBatchPlan { total: 20, game_ids: [id.to_i64() for id in 7..27], providers: providers.clone(), batching: providers.clone(), skipped: [] }
+            let _ = begin_refresh(mut db, facts_request(.AllLibrary, .RefreshEligible), plan, 1)?
+            if resumed {
+                let .Some(held) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+                end_job(mut db, held.plugin_id, held.job, false, .Later(1, "Steam"), 1)?
+                read_jobs(mut app, mut db)?
+                assert app.drawer.header().refresh_progress == .Some(0.0)
+                let .Some(other) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+                end_job(mut db, other.plugin_id, other.job, false, .Success, 1)?
+                read_jobs(mut app, mut db)?
+                assert app.drawer.header().refresh_progress == .Some(0.5)
+                std.sys.Clock.sleep(std.time.Duration { ns: SECOND.to_i64() })
+            }
+            let .Some(batch) = q.claim(mut db, std.time.wall_ns(), SECOND)? else { fail NotFound {} }
+            // Ten successes, three immediate fallbacks, seven new single-row debts.
+            let receipt = BatchReceipt { updated: [id.to_i64() for id in 7..17], fallback: [17,18,19],
+                delayed: [DelayedGame { game_id: id.to_i64(), until: 0 } for id in 20..27] }
+            end_job(mut db, batch.plugin_id, batch.job, false, .Success, 1, "", .Some(receipt))?
+            let offset = if resumed { 20u64 } else { 0u64 }
+            for earned in 10..20 {
+                let .Some(row) = q.claim(mut db, std.time.wall_ns(), SECOND)? else { fail NotFound {} }
+                read_jobs(mut app, mut db)?
+                assert app.drawer.header().refresh_progress == .Some((offset + earned).to_f64() / (offset + 20).to_f64())
+                end_job(mut db, row.plugin_id, row.job, false, .Success, 1)?
+            }
+            let .Some(step) = refresh_step(batch.job) else { fail NotFound {} }
+            assert live_refresh_progress(mut db, step)? == (20u64, offset + 20, offset + 20)
+        }
+    }
+}

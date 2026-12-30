@@ -36,6 +36,7 @@ priv struct PluginRun {
     warm: Option<WarmContext> = .None,
     // Set only by a successful durable completion with a live successor.
     park: bool = false,
+    unsupported: bool = false,
     /// Monotonic time. It moves with every moment the job is paused for a game.
     deadline: u64,
     seen: u64,
@@ -407,7 +408,7 @@ priv fn start_job(mut app: AppRuntime, mut runner: PluginRunner, claim: playcadd
         diag(app.root, "job", "work_for ${job_context(claim.plugin_id, claim.job)} error=$e", true)
         return .Impossible("El juego ya no está en la biblioteca")
     } }
-    let batch = if refresh is .Some(step) { step.refresh_batch.clone() } else { "" }
+    let batch = if refresh is .Some(step) { warm_batch(app, claim.job.id, step) } else { "" }
     let result = launch_job(app, mut runner, manifest, claim.job, batch, move work, now)
     if result is .Started(_) && restore_job(manifest.id, claim.job) { app.restoring = true }
     result
@@ -453,6 +454,25 @@ priv fn start_child(app: AppRuntime, manifest: playcaddy.model.PluginManifest, m
     needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } {
     let empty: Vec<WarmChild> = []
     launch_child_process(app, manifest, move purpose, works, deadline, mut empty, "", 0)
+}
+
+// The cursor, not a possibly pre-upgrade payload, owns each single's recovery state.
+priv fn lane_has_deferred(mut db: bsqlite.Database, step: RefreshStep, job: i64) -> bool needs { std.sys.Fs } {
+    let loaded: Option<RefreshCursor> = try cursor_for(mut db, step.refresh_batch)
+    let .Some(cursor) = move loaded else { return true }
+    if cursor.generation != step.generation { return true }
+    let .Some(i) = cursor.lanes.find_index({ lane => lane.job == job }) else { return true }
+    cursor.lanes[i].resumed > 0 || !cursor.lanes[i].deferred.is_empty()
+}
+
+priv fn warm_batch(app: AppRuntime, job: i64, step: RefreshStep) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if step.recovery || step.wait_until > 0 { return "" }
+    if step.generation != 0 && step.batch_ids.is_empty() {
+        let .Ok(db) = (try raw_connection(app.root)) else { return "" }
+        defer bsqlite.Database.close(move db)
+        if lane_has_deferred(mut db, step, job) { return "" }
+    }
+    step.refresh_batch.clone()
 }
 
 priv fn launch_job(app: AppRuntime, mut runner: PluginRunner, manifest: playcaddy.model.PluginManifest, job: playcaddy.model.JobRecord,
@@ -547,7 +567,7 @@ priv fn work_for(app: AppRuntime, mut cache: FetchCache, manifest: playcaddy.mod
     let taken: Vec<str> = ["job_id", "request_id", "host_paced", "now_s", "kind", "payload"]
     if own && field_of(body, "refresh_batch").is_some() {
         // Coordinator and Activity data are private to the host.
-        for name in ["refresh_batch", "label", "completed", "total", "batch_ids", "generation", "supplement", "wait_until"] { taken.push(name.clone()) }
+        for name in ["refresh_batch", "label", "completed", "total", "batch_ids", "generation", "supplement", "recovery", "wait_until"] { taken.push(name.clone()) }
     }
     if own {
         let game_id = body.i64_or("game_id", 0) ?? 0
@@ -642,6 +662,7 @@ priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: Plu
                 .Failed { at, code, message } => {
                     diag(app.root, "rpc", "plugin_id=${run.manifest.id} work=$at code=$code error=${job_error(message.expose().to_owned())}", true)
                     if (code == -32601 || message.expose() == "unsupported") && run.refresh is .Some(step) && !step.batch_ids.is_empty() {
+                        run.unsupported = true
                         run.batch = .Some(BatchReceipt { fallback: step.batch_ids.clone() })
                         continue
                     }
@@ -656,7 +677,7 @@ priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: Plu
             if run.batch.is_none() { return false }
         }
         if run.batch is .Some(done) {
-            if run.warm.is_none() || !run.talk.idle_for(run.manifest) || !done.errors.is_empty() || !done.delayed.is_empty() || !done.fallback.is_empty() {
+            if run.warm.is_none() || !run.talk.idle_for(run.manifest) || !done.errors.is_empty() || !done.delayed.is_empty() || run.unsupported {
                 retire_worker(mut run)
             }
             return true
@@ -920,22 +941,16 @@ priv fn close_job(mut app: AppRuntime, mut run: PluginRun, job: playcaddy.model.
     if job.kind == "action.invoke" && outcome is .Failure(why) { app.said = .Some(said_by(run.manifest.name, why)) }
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
+    // Completion may replace the lane or remove it entirely.
+    let had_deferred = run.refresh is .Some(step) && step.generation != 0 && step.batch_ids.is_empty()
+        && lane_has_deferred(mut db, step, job.id)
     let force = end_job(mut db, run.manifest.id, job, run.refreshed, outcome, app.refresh_concurrency(), note, run.batch)?
     job_done(app.root, run.manifest.id, job, run.started, outcome)
     maybe_refresh_activity(mut app, mut db, force)?
     run.park = !force && outcome is .Success && run.warm is .Some(ctx) && ctx.jobs < MAX_WARM_JOBS
+        && !had_deferred && !(run.refresh is .Some(step) && step.recovery)
         && run.talk.idle_for(run.manifest) && run.web.is_none() && run.optimizing.is_none() && run.trailer.is_none()
         && !(run.batch is .Some(receipt) && !receipt.errors.is_empty())
-    // Keep individual recovery work cold while a chunk has unresolved
-    // fallback or deferred visits. Normal mixed-provider visits can pool.
-    if run.park && run.refresh is .Some(step) && step.generation != 0 && step.batch_ids.is_empty() {
-        if step.supplement {
-            run.park = false
-            return
-        }
-        let cursor: Option<RefreshCursor> = try cursor_for(mut db, step.refresh_batch)
-        run.park = cursor is .Some(c) && !c.lanes.any({ lane => lane.chunk.contains(step.game_id) && !lane.deferred.is_empty() })
-    }
 }
 
 /// The words of a plugin always say whose they are.

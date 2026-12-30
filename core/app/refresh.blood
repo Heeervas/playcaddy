@@ -161,6 +161,7 @@ pub fn eligible_refresh_providers(app: AppRuntime, kind: RefreshKind) -> Refresh
 priv fn sql_text(text: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(text)) }
 
 priv const PAGE_SIZE: u64 = 128
+priv const MIN_FAIR_CHUNK: u64 = 4
 
 priv fn unique_game_ids(ids: Vec<i64>) -> Vec<i64> {
     let seen: Set<i64> = []
@@ -242,7 +243,7 @@ pub fn AppRuntime.plan_refresh_batch(app: AppRuntime, req: RefreshKind) -> Refre
 // plugin's own job payload cannot opt into the batch lifecycle or its authority.
 @derive(std.Json)
 priv struct RefreshStep {
-    generation: u64 = 0, batch_ids: Vec<i64> = [], supplement: bool = false, wait_until: i64 = 0,
+    generation: u64 = 0, batch_ids: Vec<i64> = [], supplement: bool = false, recovery: bool = false, wait_until: i64 = 0,
     refresh_batch: str, game_id: i64 = 0, images_only: bool, missing_only: bool,
     fields: Vec<str>, roles: Vec<str>, sync_web_api: bool, scan_local: bool = true,
     refresh_eligible: bool, label: str, completed: u64, total: u64,
@@ -258,7 +259,7 @@ priv struct DeferredVisit { at: u64, until: i64, game_id: i64 = 0 }
 
 @derive(std.Json)
 priv struct RefreshLane {
-    deferred: Vec<DeferredVisit> = [], resumed: u64 = 0,
+    deferred: Vec<DeferredVisit> = [], resumed: u64 = 0, in_singles: bool = false,
     chunk: Vec<i64> = [], singles: Vec<i64> = [], updated: Vec<i64> = [], failed: Vec<i64> = [],
     slot: u64 = 0, index: u64 = 0, game_id: i64 = 0, game_name: str = "",
     at: u64 = 0, job: i64 = 0, changed: bool = false, trouble: bool = false,
@@ -374,6 +375,7 @@ priv fn queue_refresh_step(mut db: bsqlite.Database, mut cursor: RefreshCursor, 
     let step = template.clone()
     step.generation = cursor.generation
     step.batch_ids = []
+    lane.in_singles = false
     step.supplement = false
     step.wait_until = 0
     let not_before: i64 = 0
@@ -391,6 +393,7 @@ priv fn queue_refresh_step(mut db: bsqlite.Database, mut cursor: RefreshCursor, 
             if lane.game_id != lane.chunk[0] { lane.game_name = refresh_name(mut db, lane.chunk[0]) catch { _ => fail AppError.Database } }
             lane.game_id = lane.chunk[0]
         } else {
+            lane.in_singles = true
             step.supplement = cursor.batching.contains(provider)
             if lane.singles.is_empty() {
                 lane.singles = lane.chunk.clone()
@@ -401,6 +404,7 @@ priv fn queue_refresh_step(mut db: bsqlite.Database, mut cursor: RefreshCursor, 
             lane.game_id = id
         }
     }
+    step.recovery = lane.resumed > 0 || (!lane.deferred.is_empty() && step.batch_ids.is_empty())
     step.game_id = lane.game_id
     if !cursor.visits.is_empty() {
         let .Some(visit) = cursor.visits.get_view(lane.at) else { fail AppError.Jobs }
@@ -455,7 +459,13 @@ priv fn fill_refresh(mut db: bsqlite.Database, mut cursor: RefreshCursor, step: 
             lane.game_id = ids.get(index % PAGE_SIZE) catch { _ => fail AppError.Jobs }
             if cursor.generation != 0 {
                 let offset = index % PAGE_SIZE
-                let count = if index == 0 && !cursor.first_roles.is_empty() { 1 } else { std.num.min(25, ids.len() - offset) }
+                let lanes_left = limit - cursor.lanes.len()
+                let remaining = cursor.status.total - index
+                let fair = (remaining + lanes_left - 1) / lanes_left
+                let target = std.num.max(MIN_FAIR_CHUNK, fair)
+                let count = if index == 0 && !cursor.first_roles.is_empty() { 1 } else {
+                    std.num.min(25, std.num.min(ids.len() - offset, target))
+                }
                 lane.chunk = ids.slice(offset, offset + count)
                 cursor.next_index = index + count
             }

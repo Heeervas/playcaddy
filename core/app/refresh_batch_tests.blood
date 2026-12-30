@@ -74,7 +74,7 @@ end
             assert app.refresh_batch_status(batch.batch_id)?.updated == 2
             assert app.metadata(7)?.game.description == "single"
             assert app.metadata(8)?.game.description == (if unsupported { "single" } else { "batch" })
-            assert child.with({ c => c.started }) == (if unsupported { 3u64 } else { 2u64 })
+            assert child.with({ c => c.started }) == (if unsupported { 2u64 } else { 1u64 })
         }
     }
 }
@@ -144,7 +144,9 @@ test "refresh_batch real IGDB, Wiki and StoreBrowse candidates and retry reach C
                     assert app.metadata(7)?.rich.genres == ["Puzzle"] && web.with({ w => w.asked[2].contains("appdetails") })
                 }
                 if id == "igdb-metadata" {
-                    assert app.metadata(7)?.game.description == "First" && child.with({ c => c.started }) == 2
+                    assert app.metadata(7)?.game.description == "First" && child.with({ c => c.started }) == 1
+                    let transcript = child.with { c => c.told.clone() }
+                    assert transcript.contains(r#""method":"metadata.resolve_batch""#) && transcript.contains(r#""method":"metadata.resolve""#)
                 }
             }
         }
@@ -359,9 +361,9 @@ test "refresh_batch negotiates without a slug or write grants and fences every i
         let batch = app.enqueue_refresh_batch(req)?
         let .Some(first) = next_claim(mut app, false, 0)? else { fail NotFound {} }
         let .Some(step) = refresh_step(first.job) else { fail NotFound {} }
-        assert step.batch_ids.len() == 25 && step.batch_ids[24] == 31
+        assert step.batch_ids.len() == 14 && step.batch_ids[13] == 20
         let .Some(second) = next_claim(mut app, false, 0)? else { fail NotFound {} }
-        assert refresh_step(second.job) is .Some(tail) && tail.batch_ids == [32,33]
+        assert refresh_step(second.job) is .Some(tail) && tail.batch_ids == [id.to_i64() for id in 21..34]
         let other = app.enqueue_refresh_batch(.Metadata { scope: .Game(31), fields: ["genres"], providers: ["lootlog"], mode: .MissingOnly })?
         assert next_claim(mut app, false, 0)?.is_none()
         let manifest = manifest_at("/plugins/lootlog")?
@@ -531,5 +533,51 @@ test "refresh_batch links keep the original spelling and add only distinct addre
         defer playcaddy.db.Database.close(move db)
         let links = playcaddy.db.load_game_form(mut db, 7)?.links
         assert [link.target.clone() for link in links] == ["https://example.org", "https://example.org/More"] && links[0].name == "Web"
+    }
+}
+
+@tag("db_native")
+test "cp1g fair chunks distribute 24 games across six lanes without duplicate targets" {
+    let cases: Vec<(u64, u64, Vec<u64>)> = [
+        (1, 6, [1]), (2, 2, [2]), (3, 6, [3]), (24, 6, [4,4,4,4,4,4]), (25, 6, [5,4,4,4,4,4]),
+        (27, 2, [14,13]), (128, 6, [22,22,21,21,21,21]), (2500, 6, [25,25,25,25,25,3]),
+    ]
+    for (total, limit, sizes) in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+            let app = batch_profile()?
+            let db = raw_connection(app.root)?
+            defer db.close()
+            let ids = [i.to_i64() + 7 for i in 0..total]
+            let providers: Vec<str> = ["steam-metadata"]
+            let plan = RefreshBatchPlan { total, game_ids: ids.clone(), providers: providers.clone(), batching: providers.clone(), skipped: [] }
+            let req = RefreshKind.ImagesOnly { scope: .AllLibrary, roles: ["cover", "background"], mode: .MissingOnly, providers }
+            let batch = begin_refresh(mut db, req, plan, limit)?
+            let first = cursor_for(mut db, batch.batch_id)?
+            assert [lane.chunk.len() for lane in first.lanes] == sizes
+            let assigned: Vec<i64> = []
+            for lane in first.lanes { assigned.append_copy(lane.chunk) }
+            assert assigned == ids.slice(0, std.num.min(total, 128))
+            let q = playcaddy.jobs.Queue.new(10, 10)?
+            if total == 2500 {
+                for cap in [1u64, 8] {
+                    let .Some(c) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+                    end_job(mut db, c.plugin_id, c.job, false, .Success, cap)?
+                    let current = cursor_for(mut db, batch.batch_id)?
+                    assert current.lanes.len() == (if cap == 1 { 5u64 } else { 8u64 })
+                    for lane in current.lanes {
+                        if lane.index >= 128 { assigned.append_copy(lane.chunk) }
+                    }
+                    assert assigned == ids.slice(0, current.next_index)
+                }
+            }
+            if total == 24 {
+                cancel_batch(mut db, batch.batch_id)?
+                let _ = begin_refresh(mut db, req, plan, limit, ["cover"])?
+                let .Some(c) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+                assert refresh_step(c.job) is .Some(s) && s.batch_ids == [7] && s.roles == ["cover"]
+                let .Some(next) = q.claim(mut db, 1, 0)? else { fail NotFound {} }
+                assert refresh_step(next.job) is .Some(s) && s.batch_ids[0] == 8 && s.roles.contains("background")
+            }
+        }
     }
 }

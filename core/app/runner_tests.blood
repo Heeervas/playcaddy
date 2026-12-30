@@ -1156,3 +1156,94 @@ test "runner refresh: cancelling a manual retry keeps the live batch intact and 
         assert session_for_slot(store_manifest, handle, app.keys_changed).is_some()
     }
 }
+
+@tag("db_native")
+test "cp1g clean batch fallback and supplements reuse one child with fresh VMs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = batch_profile()?
+        let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+        let child = Mutex.new(KitChild { source: r#"
+function metadata_resolve_batch(raw)
+    _G.previous = true
+    return caddy.metadata_batch(raw, function(p, h)
+        h.game(p.games[1], function() caddy.skip('needs_individual') end)
+        h.game(p.games[2], function() return {release_date='2020-01-02'}, nil, nil, true end)
+    end)
+end
+function metadata_resolve(raw)
+    local p = caddy.decode(raw)
+    assert(_G.previous == nil and p.recovery == nil)
+    _G.previous = true
+    assert(caddy.write('games.propose', {game_id=p.game_id, metadata={description='single'}}))
+    return '{"ok":true}'
+end
+"# })
+        defer { let _ = Mutex.into_inner(move child) }
+        let plugin = manifest_at("/plugins/steam-metadata")?
+        let runner = PluginRunner.new()
+        provide { KitChildren(child, plugin) } { turns(mut app, mut runner, 18)? }
+        assert app.refresh_batch_status(batch.batch_id)?.updated == 2 && !runner.busy()
+        assert app.metadata(7)?.game.description == "single" && app.metadata(8)?.game.description == "single"
+        assert child.with({ c => c.started == 1 && c.told.split("initialize").len() == 4 && c.told.contains("shutdown") })
+    }
+}
+
+@tag("db_native")
+test "cp1g unsupported and deferred recovery never borrow or park a warm child across concurrent lanes" {
+    // An application refusal is a successful RPC, but must retire the original process too.
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = batch_profile()?
+        let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+        let child = Mutex.new(KitChild { source: r#"
+function metadata_resolve_batch(raw) return '{"ok":false,"error":"unsupported"}' end
+function metadata_resolve(raw) return '{"ok":true}' end
+"# })
+        defer { let _ = Mutex.into_inner(move child) }
+        let plugin = manifest_at("/plugins/steam-metadata")?
+        let runner = PluginRunner.new()
+        provide { KitChildren(child, plugin) } { turns(mut app, mut runner, 18)? }
+        let status = app.refresh_batch_status(batch.batch_id)?
+        assert status.completed == 2 && status.errors.is_empty()
+        assert child.with({ c => c.started == 2 && c.told.split("initialize").len() == 3 })
+    }
+    for legacy in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+            let app = batch_profile()?
+            let values = ["($id,'Game $id')" for id in 9..15]
+            fixture_sql(app, "INSERT INTO games(id,name) VALUES ${std.text.join(values, ",")}")?
+            let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+            let .Some(clean) = next_claim(mut app, false, 0)? else { fail NotFound {} }
+            let .Some(other) = next_claim(mut app, false, 0)? else { fail NotFound {} }
+            // Keep a second retry outstanding so batch teardown cannot hide an erroneous park.
+            {
+                let db = raw_connection(app.root)?
+                defer db.close()
+                let delayed: Vec<DelayedGame> = [DelayedGame { game_id: 11, until: std.time.wall_ns() + 2_000_000_000 },
+                    DelayedGame { game_id: 12, until: std.time.wall_ns() + 60_000_000_000 }]
+                end_job(mut db, other.plugin_id, other.job, false, .Success, 2, "", .Some(BatchReceipt { delayed }))?
+            }
+            let items = ["{\"game_id\":$id,\"status\":\"skip\"}" for id in 7..11]
+            let script = Mutex.new(Script { says: [LUA_READY, reply_for_batch(batch, std.text.join(items, ","))] })
+            defer { let _ = Mutex.into_inner(move script) }
+            let runner = PluginRunner.new()
+            provide { Scripted(script) } {
+                start_claim(mut app, mut runner, move clean, 0)?
+                turns(mut app, mut runner, 4)?
+                assert runner.warm_children.len() == 1 && runner.warm_children[0].child == 1
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+                let .Some(retry) = next_claim(mut app, false, std.sys.Clock.now())? else { fail NotFound {} }
+                if legacy { retry.job.payload_json = retry.job.payload_json.replace(r#""recovery":true,"#, "") }
+                assert refresh_step(retry.job) is .Some(s) && s.game_id == 11 && s.wait_until == 0 && s.recovery == !legacy
+                script.with { s => s.says = [LUA_READY, WORKED] }
+                start_claim(mut app, mut runner, move retry, std.sys.Clock.now())?
+                assert runner.runs[0].child == 2 && runner.runs[0].warm.is_none()
+                turns(mut app, mut runner, 7)?
+                assert script.with({ s => s.open == [1u64] && !s.told[1].contains("recovery") })
+                assert runner.warm_children.len() == 1 && runner.warm_children[0].child == 1
+                app.cancel_refresh_batch(batch.batch_id)?
+                app.stop_plugins(mut runner)
+                assert script.with({ s => s.open.is_empty() })
+            }
+        }
+    }
+}

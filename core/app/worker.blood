@@ -84,17 +84,17 @@ priv fn maybe_refresh_activity(mut app: AppRuntime, mut db: bsqlite.Database, fo
     let drawer = playcaddy.activity_drawer.ActivityDrawerState.new()
     // An older lane can outlive every sibling. Project the committed cursor once
     // per batch, not the count captured when this particular step was queued.
-    let live_counts: Map<str, u64> = []
+    let live_counts: Map<str, (u64, u64, u64)> = []
     for job in mut jobs {
         if job.status is .Running | .Paused | .Queued && refresh_step(job) is .Some(step) {
-            let done = if live_counts.lookup(step.refresh_batch) is .Some(n) { n } else {
-                let n = live_refresh_count(mut db, step)?
+            let (completed, done_units, total_units) = if live_counts.lookup(step.refresh_batch) is .Some(n) { n } else {
+                let n = live_refresh_progress(mut db, step)?
                 live_counts.insert(step.refresh_batch.clone(), n)
                 n
             }
-            if !job.held { job.message = step.label.replace("(${step.completed}/${step.total})", "($done/${step.total})") }
-            job.progress_current = done.to_i64()
-            job.progress_total = step.total.to_i64()
+            if !job.held { job.message = step.label.replace("(${step.completed}/${step.total})", "($completed/${step.total})") }
+            job.progress_current = done_units.to_i64()
+            job.progress_total = total_units.to_i64()
         }
     }
     // Snapshot order is descending id. Only the newest finished step can
@@ -114,13 +114,37 @@ priv fn maybe_refresh_activity(mut app: AppRuntime, mut db: bsqlite.Database, fo
     app.next_progress = std.sys.Clock.now() + 250_000_000
 }
 
-priv fn live_refresh_count(mut db: bsqlite.Database, step: RefreshStep) -> u64 needs { std.sys.Fs } fails { AppError } {
+// Each visit is worth one unit per game. A resumed visit is still outstanding:
+// resumed points just past it, not at it. Single-row retries owe only one unit.
+priv fn lane_progress(lane: RefreshLane, visits: u64) -> u64 {
+    let size = lane.chunk.len()
+    let primary = size * (if lane.resumed == 0 { lane.at } else { visits })
+    let outstanding: u64 = 0
+    for i in lane.resumed.saturating_sub(1)..lane.deferred.len() {
+        outstanding += if lane.deferred[i].game_id == 0 { size } else { 1 }
+    }
+    // The active single has already been popped. Credit drained siblings before
+    // subtracting debt, including rows delayed by a resumed batch itself.
+    let whole_visit = lane.resumed == 0 || (lane.resumed <= lane.deferred.len() && lane.deferred[lane.resumed - 1].game_id == 0)
+    let partial = if lane.in_singles && whole_visit { size.saturating_sub(lane.singles.len() + 1) } else { 0 }
+    (primary + partial).saturating_sub(outstanding)
+}
+
+priv fn live_refresh_progress(mut db: bsqlite.Database, step: RefreshStep) -> (u64, u64, u64) needs { std.sys.Fs } fails { AppError } {
     let raw = get_refresh(mut db, step.refresh_batch, "cursor") catch {
         // A manual retry can outlive its cursor. Keep the step's original count in that case.
-        AppError.InvalidAction => return step.completed,
+        AppError.InvalidAction => return (step.completed, step.completed, step.total),
         _ => fail AppError.Jobs,
     }
-    (try { std.json.Cursor.new(raw).field("status")?.field("completed")?.as_u64()? }).ok() ?? { fail AppError.Jobs }
+    let cursor = std.json.decode<RefreshCursor>(raw) catch { _ => fail AppError.Jobs }
+    let completed = cursor.status.completed
+    if step.game_id == 0 || cursor.generation == 0 { return (completed, completed, step.total) }
+    let visits = std.num.max(1, cursor.providers.len())
+    let total_units = cursor.status.total * visits
+    let done_units = completed * visits
+    for lane in cursor.lanes { done_units += lane_progress(lane, visits) }
+    if !cursor.lanes.is_empty() && total_units > 0 { done_units = std.num.min(done_units, total_units - 1) }
+    (completed, done_units, total_units)
 }
 
 /// The summary borrows a terminal job's id, so clearing history removes it too.
