@@ -4,6 +4,12 @@ namespace playcaddy.gui
 
 priv struct PicksData { library: playcaddy.db.RecommendSnapshot, weights: playcaddy.app.PlayNextWeights, loaded_utc_s: i64 = 0 }
 
+/// Only the decisions are reversible. A later mood or preset stays selected.
+priv enum PicksUndo {
+    Rotation(Vec<i64>),
+    Decisions(Vec<playcaddy.app.RecommendFeedback>, Vec<str>, Vec<str>),
+}
+
 priv struct PicksStore {
     library: playcaddy.db.RecommendSnapshot = playcaddy.db.RecommendSnapshot {},
     /// A newer copy, waiting for the questions or the duel he is in: their traits are numbered by the old one.
@@ -22,8 +28,11 @@ priv struct PicksStore {
     passed: Vec<i64> = [],
     /// How many times in a row he has asked for others.
     rerolls: u64 = 0,
-    /// The game he put aside last.
-    undo: Option<i64> = .None,
+    rotated: Vec<i64> = [],
+    undo: Option<PicksUndo> = .None,
+    tinder: Option<playcaddy.app.TinderSession> = .None,
+    /// Checkpoints older than this were scored under different preferences.
+    retuned_at: u64 = 0,
     session: Option<playcaddy.app.ChooseSession> = .None,
     /// He asked for the finalists before the last question.
     early: bool = false,
@@ -119,7 +128,12 @@ priv fn picks_arrived(mut live: Live, move data: PicksData, now: u64 = 0) {
         live.hub.picks.loaded_at_ms = live.hub.picks.now_ms
     }
     live.hub.picks.next = .Some(data.library)
+    // A refresh cannot change this round. Keep its menu, term indices and
+    // scroll position together until a restart or a change of mode.
+    if live.hub.picks.tinder.is_some() { return }
+    let offset = live.state.chrome.hub.picks.rail_offset
     picks_deal(mut live)
+    live.state.chrome.hub.picks.rail_offset = offset
 }
 
 /// The library has changed under the open page. One question at a time is enough.
@@ -129,6 +143,10 @@ priv fn picks_library_changed(mut live: Live) {
 
 /// After playing he starts afresh.
 priv fn picks_over(mut live: Live) {
+    live.hub.picks.tinder = .None
+    live.hub.picks.retuned_at = 0
+    if live.hub.picks.undo is .Some(.Rotation(_)) { live.hub.picks.undo = .None }
+    live.hub.picks.rotated.clear()
     live.hub.picks.duel = .None
     live.hub.picks.session = .None
     live.hub.picks.early = false
@@ -136,9 +154,9 @@ priv fn picks_over(mut live: Live) {
     live.hub.picks.rerolls = 0
 }
 
-/// A duel, or questions he has begun to answer.
+/// Questions, duels and quick rounds belong to their original snapshot.
 priv fn picks_under_way(p: PicksStore) -> bool {
-    p.duel.is_some() || (p.session is .Some(session) && !session.history.is_empty())
+    p.tinder.is_some() || p.duel.is_some() || (p.session is .Some(session) && !session.history.is_empty())
 }
 
 /// His preferences, without the games he has gone past.
@@ -154,30 +172,57 @@ priv fn picks_weights(p: PicksStore) -> playcaddy.app.PlayNextWeights {
 }
 
 /// Works out what to show from the library in memory.
-priv fn picks_deal(mut live: Live) {
+priv fn picks_deal(mut live: Live, start_round: bool = false) {
     if live.hub.picks.weights.is_none() { return }
     if live.hub.picks.next.is_some() && !picks_under_way(live.hub.picks) {
         if std.mem.take(mut live.hub.picks.next) is .Some(library) { live.hub.picks.library = library }
         live.hub.picks.session = .None
     }
     let today_iso = day_to_iso(picks_today(live.hub.picks))
-    if live.hub.picks.choosing {
+    let rail: Vec<playcaddy.app.RecommendPick> = []
+    if start_round {
+        let w = picks_weights(live.hub.picks)
+        live.hub.picks.tinder = .Some(playcaddy.app.start_tinder_session(live.hub.picks.library, w, w.mood, today_iso))
+    }
+    if live.hub.picks.tinder is .Some(round) && live.hub.picks.weights is .Some(w) {
+        rail = round.ranked_rail(live.hub.picks.library, w, 100)
+    } else if live.hub.picks.choosing {
         if live.hub.picks.session.is_none() {
             live.hub.picks.session = .Some(playcaddy.app.start_choose_session(live.hub.picks.library, live.hub.picks.weights ?? playcaddy.app.PlayNextWeights {}, today_iso))
         }
     } else if live.hub.picks.duel.is_none() {
-        live.hub.picks.shelf = playcaddy.app.recommend_shelf(live.hub.picks.library, picks_weights(live.hub.picks), .Any, today_iso, 0)
-        // He has seen them all: they come round again.
-        if live.hub.picks.shelf.hero.is_none() && !live.hub.picks.passed.is_empty() {
+        let w = picks_weights(live.hub.picks)
+        rail = playcaddy.app.recommend_rail(live.hub.picks.library, w, w.mood, today_iso, 100, live.hub.picks.rotated)
+        if rail.is_empty() && !live.hub.picks.passed.is_empty() {
             live.hub.picks.passed.clear()
-            live.hub.picks.shelf = playcaddy.app.recommend_shelf(live.hub.picks.library, picks_weights(live.hub.picks), .Any, today_iso, 0)
+            return picks_deal(mut live)
+        }
+        // Rotation changes order only. Follow the rail until the queue is reset;
+        // otherwise retain the installed-first hero and diverse contrast slots.
+        if live.hub.picks.rotated.is_empty() {
+            live.hub.picks.shelf = playcaddy.app.recommend_shelf(live.hub.picks.library, w, w.mood, today_iso, 0)
+        } else {
+            live.hub.picks.shelf = playcaddy.app.RecommendShelf { hero: rail.get_cloned(0),
+                contrasts: [rail[i].clone() for i in 1u64..std.num.min(5, rail.len())] }
         }
     }
-    live.state.chrome.hub.picks = picks_view(live)
+    let d = picks_view(live)
+    for pick in rail {
+        if live.rows.get_view(pick.game_id) is .Some(row) && !row.is_hidden {
+            let reason = picks_reason(pick)
+            d.rail.push(playcaddy.renderer.HubTile { game: row.to_owned(), note: if reason.is_empty() { pick.entry_frame.clone() } else { reason } })
+        }
+    }
+    live.state.chrome.hub.picks = move d
 }
 
 /// His preferences have changed: rank again now and have them stored. An unsent copy gives way to this one.
 priv fn picks_changed(mut live: Live, weights: playcaddy.app.PlayNextWeights) {
+    if std.mem.take(mut live.hub.picks.tinder) is .Some(round) {
+        round.retune(live.hub.picks.library, weights, .Some(weights.mood))
+        live.hub.picks.retuned_at = round.steps
+        live.hub.picks.tinder = .Some(move round)
+    }
     live.hub.picks.weights = .Some(weights.clone())
     live.hub.picks.session = .None
     live.hub.picks.early = false
@@ -240,50 +285,166 @@ priv fn picks_new_duel(mut live: Live, old: playcaddy.app.DuelSession) {
     picks_deal(mut live)
 }
 
+/// Keep the session's dictionary and undo stack in the store, not in the view.
+priv fn round_step(mut p: PicksStore, w: playcaddy.app.PlayNextWeights, action: Option<playcaddy.app.TinderAction>) -> bool {
+    let .Some(round) = std.mem.take(mut p.tinder) else { return false }
+    let changed = if action is .Some(a) { round.act(p.library, w, a) } else { round.undo() }
+    if changed && round.steps < p.retuned_at {
+        round.retune(p.library, w, .Some(w.mood))
+        p.retuned_at = round.steps
+    }
+    p.tinder = .Some(move round)
+    changed
+}
+
+priv fn picks_checkpoint(w: playcaddy.app.PlayNextWeights) -> PicksUndo {
+    .Decisions(w.feedback.clone(), w.disliked_series.clone(), w.disliked_terms.clone())
+}
+
+priv fn undo_pick(mut live: Live, move w: playcaddy.app.PlayNextWeights) {
+    if live.hub.picks.tinder.is_some() {
+        if round_step(mut live.hub.picks, w, .None) { picks_deal(mut live) }
+        return
+    }
+    let .Some(previous) = std.mem.take(mut live.hub.picks.undo) else { return }
+    match move previous {
+        .Rotation(ids) => {
+            live.hub.picks.rotated = move ids
+            picks_deal(mut live)
+        },
+        .Decisions(feedback, series, terms) => {
+            w.feedback = move feedback
+            w.disliked_series = move series
+            w.disliked_terms = move terms
+            picks_changed(mut live, w)
+        },
+    }
+}
+
+/// Bind every action to the game that was actually shown. The menu carries the
+/// snapshot indices of the three suggestions, not their positions in the menu.
+priv fn spotlight_action(mut live: Live, id: i64, action: playcaddy.app.TinderAction, move w: playcaddy.app.PlayNextWeights) {
+    let d = live.state.chrome.hub.picks
+    if d.offers.is_empty() || d.offers[0].tile.game.id != id { return }
+    if action == .LessSeries && d.series.is_none() { return }
+    if action is .LessTerm(i) && !d.terms.any({ term => term.0 == i }) { return }
+    if action == .LessGame && !d.less { return }
+    if d.rapid {
+        if round_step(mut live.hub.picks, w, .Some(action)) { picks_deal(mut live) }
+        return
+    }
+    if action == .Rotate {
+        live.hub.picks.undo = .Some(.Rotation(live.hub.picks.rotated.clone()))
+        live.hub.picks.rotated.retain { other => other != id }
+        live.hub.picks.rotated.push(id)
+        live.hub.picks.rerolls = 0
+        return picks_deal(mut live)
+    }
+    let previous = picks_checkpoint(w)
+    let count = w.disliked_terms.len() + w.disliked_series.len()
+    match action {
+        .LessSeries => if d.series is .Some(label) { w.exclude_series(label) },
+        .LessTerm(i) => w.dislike_term(live.hub.picks.library.terms[i].name),
+        .LessGame => w.dismiss(id, .NotForMe, picks_today(live.hub.picks)),
+        _ => return,
+    }
+    if action != .LessGame && count == w.disliked_terms.len() + w.disliked_series.len() {
+        live.message = "No se añadió otro descarte. Revisa los guardados en Ajustar."
+        return
+    }
+    live.hub.picks.undo = .Some(previous)
+    picks_changed(mut live, w)
+}
+
+priv fn toggle_less(mut live: Live, id: i64) {
+    let d = live.state.chrome.hub.picks
+    if d.offers.is_empty() || d.offers[0].tile.game.id != id { return }
+    let options = if d.less { playcaddy.app.LessLikeOptions {} } else { playcaddy.app.less_like_options(live.hub.picks.library, id) }
+    live.state.chrome.hub.picks.less = !d.less
+    live.state.chrome.hub.picks.terms = [(options.term_indices[i], options.terms[i].1.clone()) for i in 0..options.terms.len()]
+    live.state.chrome.hub.picks.series = options.series
+}
+
+priv fn picks_shortcut(d: playcaddy.renderer.HubPicks, key: ui.KeyIn) -> Option<playcaddy.renderer.PicksMsg> {
+    if !d.rapid { return .None }
+    if d.undo && key is .Char('z') | .Char('Z') { return .Some(.Undo) }
+    let .Some(hero) = d.offers.get_view(0) else { return .None }
+    match key {
+        .Char('s') | .Char('S') => .Some(.Like(hero.tile.game.id)),
+        .Char('r') | .Char('R') => .Some(.Rotate(hero.tile.game.id)),
+        .Char('n') | .Char('N') => .Some(.Dislike(hero.tile.game.id)),
+        _ => .None,
+    }
+}
+
+priv fn shift_picks(mut live: Live, delta: i32) -> bool {
+    if !hub_shows(live, 3) { return false }
+    let width = playcaddy.renderer.hub_width(live.state.last_viewport)
+    let first = live.state.chrome.hub.picks.window(width, delta).first
+    if first == live.state.chrome.hub.picks.window(width).first { return false }
+    live.state.chrome.hub.picks.rail_offset = first
+    true
+}
+
 priv fn picks_message(mut live: Live, msg: playcaddy.renderer.PicksMsg, now: u64 = 0) {
     if now > live.hub.picks.now_ms { live.hub.picks.now_ms = now }
+    if live.hub.picks.weights.is_none() { return }
+    // Paging and disclosure never re-score the library.
+    match msg {
+        .Liked(first) => {
+            if first < live.state.chrome.hub.picks.liked.len() { live.state.chrome.hub.picks.liked_offset = first }
+            return
+        },
+        .Adjust => {
+            live.hub.picks.adjust = !live.hub.picks.adjust
+            live.state.chrome.hub.picks.adjust = live.hub.picks.adjust
+            return
+        },
+        .Less(id) => return toggle_less(mut live, id),
+        _ => {},
+    }
     let .Some(w) = live.hub.picks.weights.clone() else { return }
-    let today = picks_today(live.hub.picks)
     match msg {
         .Mode(i) => {
+            if i == 2 && live.hub.picks.tinder.is_some() { return }
+            picks_over(mut live)
             live.hub.picks.choosing = i == 1
-            live.hub.picks.duel = .None
-            live.hub.picks.session = .None
-            live.hub.picks.early = false
-            live.hub.picks.passed.clear()
-            live.hub.picks.rerolls = 0
-            picks_deal(mut live)
+            picks_deal(mut live, i == 2)
+        },
+        .Restart if live.hub.picks.tinder.is_some() => {
+            picks_over(mut live)
+            picks_deal(mut live, true)
         },
         .Mood(i) => {
             w.mood = MOODS[std.num.min(i, MOODS.len() - 1)]
             picks_tuned(mut live, w)
         },
         .Reroll => {
+            if live.hub.picks.tinder.is_some() { return }
             live.hub.picks.passed.append_move(picks_on_shelf(live.hub.picks))
             live.hub.picks.rerolls += 1
             picks_deal(mut live)
         },
-        .Adjust => {
-            live.hub.picks.adjust = !live.hub.picks.adjust
-            picks_deal(mut live)
-        },
-        .Clear => {
+        .Clear | .RestoreSeries(_) | .RestoreTerm(_) => {
             live.hub.picks.undo = .None
             picks_tuned(mut live, tuned(w, msg))
         },
         .Preset(_) | .Level(_, _) | .Length(_) | .Installed | .Started | .Reset => picks_tuned(mut live, tuned(w, msg)),
         .Dismiss(id, kind) => {
-            if !picks_on_shelf(live.hub.picks).contains(id) { return }
-            w.dismiss(id, SETBACKS[std.num.min(kind, SETBACKS.len() - 1)], today)
-            live.hub.picks.undo = .Some(id)
+            if live.hub.picks.tinder.is_some() || !picks_on_shelf(live.hub.picks).contains(id) { return }
+            live.hub.picks.undo = .Some(picks_checkpoint(w))
+            w.dismiss(id, SETBACKS[std.num.min(kind, SETBACKS.len() - 1)], picks_today(live.hub.picks))
             picks_changed(mut live, w)
         },
-        .Undo => {
-            let .Some(id) = std.mem.take(mut live.hub.picks.undo) else { return }
-            w.forget(id)
-            picks_changed(mut live, w)
-        },
+        .Rotate(id) => spotlight_action(mut live, id, .Rotate, move w),
+        .Like(id) => spotlight_action(mut live, id, .Like, move w),
+        .Dislike(id) => spotlight_action(mut live, id, .Dislike, move w),
+        .LessSeries(id) => spotlight_action(mut live, id, .LessSeries, move w),
+        .LessTerm(id, i) => spotlight_action(mut live, id, .LessTerm(i), move w),
+        .LessGame(id) => spotlight_action(mut live, id, .LessGame, move w),
+        .Undo => undo_pick(mut live, move w),
         _ => {
+            if live.hub.picks.tinder.is_some() { return }
             choose_message(mut live, msg)
             picks_deal(mut live)
         },
@@ -373,15 +534,21 @@ priv fn tuned(move w: playcaddy.app.PlayNextWeights, msg: playcaddy.renderer.Pic
     match msg {
         .Preset(i) => {
             let mood = w.mood
-            w = playcaddy.app.playnext_preset(PRESETS[std.num.min(i, PRESETS.len() - 1)], w.feedback)
+            w = w.with_preset(PRESETS[std.num.min(i, PRESETS.len() - 1)])
             w.mood = mood
         },
         .Level(row, level) => at_level(mut w, row, level),
         .Length(i) => { w.length_pref = LENGTHS[std.num.min(i, LENGTHS.len() - 1)] },
         .Installed => { w.only_installed = !w.only_installed },
         .Started => { w.max_played_minutes = if starts_too(w) { playcaddy.app.PlayNextWeights {}.max_played_minutes } else { ANY_PLAYTIME } },
-        .Clear => w.feedback.clear(),
-        .Reset => { w = playcaddy.app.playnext_preset(.Equilibrado, w.feedback) },
+        .RestoreSeries(i) => if w.disliked_series.get_cloned(i) is .Some(label) { w.unexclude_series(label) },
+        .RestoreTerm(i) => if w.disliked_terms.get_cloned(i) is .Some(label) { w.clear_disliked_term(label) },
+        .Clear => {
+            w.feedback.clear()
+            w.disliked_series.clear()
+            w.disliked_terms.clear()
+        },
+        .Reset => { w = w.with_preset(.Equilibrado) },
         _ => {},
     }
     w
@@ -420,11 +587,13 @@ priv fn picks_offer(live: Live, pick: playcaddy.app.RecommendPick, chip: str) ->
     if row.is_hidden { return .None }
     let facts: Vec<str> = []
     if live.hub.picks.library.games.get_view(pick.game_id) is .Some(g) {
+        if g.critic_score is .Some(score) { facts.push("Crítica $score") }
         if g.effective_playtime_s >= 60 { facts.push("Llevas ${playcaddy.renderer.short_duration(g.effective_playtime_s)}") }
         if g.hltb_main_s > 0 { facts.push("Dura ${playcaddy.renderer.short_duration(g.hltb_main_s)}") }
     }
     facts.push(if row.is_installed { "Instalado" } else { "Sin instalar" })
     let reason = picks_reason(pick)
+    facts.retain { fact => fact != reason }
     let line = std.text.join(facts, " · ")
     let offer = playcaddy.renderer.HubOffer { tile: playcaddy.renderer.HubTile { game: row.to_owned() }, chip: chip.clone(), reason }
     if offer.reason.is_empty() { offer.reason = line } else { offer.facts = line }
@@ -433,13 +602,31 @@ priv fn picks_offer(live: Live, pick: playcaddy.app.RecommendPick, chip: str) ->
 
 priv fn picks_view(live: Live) -> playcaddy.renderer.HubPicks {
     let p = live.hub.picks
-    let d = playcaddy.renderer.HubPicks { choosing: p.choosing, adjust: p.adjust, undo: p.undo.is_some() }
+    let d = playcaddy.renderer.HubPicks { choosing: p.choosing, rotating: !p.rotated.is_empty(), adjust: p.adjust, undo: p.undo.is_some() }
     if p.weights is .Some(w) {
         let today = picks_today(p)
         d.mood = MOODS.find_index({ m => m == w.mood }) ?? 0
         d.tune = playcaddy.renderer.HubTune { preset: preset_of(w), levels: [level_of(w, 0), level_of(w, 1), level_of(w, 2)],
             length: LENGTHS.find_index({ x => x == w.length_pref }) ?? 0, installed: w.only_installed, started: starts_too(w),
-            dismissed: w.feedback.count({ f => still_out(f, today) }) }
+            dismissed: w.feedback.count({ f => still_out(f, today) }) + w.disliked_series.len() + w.disliked_terms.len() }
+        d.excluded = w.disliked_series.clone()
+        d.disliked = w.disliked_terms.clone()
+    }
+    if p.tinder is .Some(round) {
+        d.rapid = true
+        d.undo = round.can_undo()
+        let (positive, negative) = round.active_signals(p.library)
+        d.signals = [positive, negative]
+        for id in round.liked {
+            if live.rows.get_view(id) is .Some(row) && !row.is_hidden { d.liked.push((id, row.name.clone())) }
+        }
+        d.liked.reverse()
+        if round.current is .Some(pick) && picks_offer(live, pick, pick.entry_frame) is .Some(offer) {
+            d.offers.push(offer)
+            if round.next_1 is .Some(next) && picks_offer(live, next, "Siguiente listo") is .Some(first) { d.offers.push(first) }
+            if round.next_2 is .Some(next) && picks_offer(live, next, "Adaptado a tus gustos") is .Some(second) { d.offers.push(second) }
+        }
+        return d
     }
     if p.duel is .Some(duel) {
         duel_view(live, duel, mut d)

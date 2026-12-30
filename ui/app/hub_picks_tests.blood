@@ -1,0 +1,211 @@
+namespace playcaddy.gui
+
+priv fn rail_ids(live: Live) -> Vec<i64> { [tile.game.id for tile in live.state.chrome.hub.picks.rail] }
+
+/// The two installed games in the same franchise lead. The rarer genre is
+/// dictionary index 2, not its position in the menu.
+priv fn round_fixture() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = picks_waiting(6)?
+    let lib = playcaddy.db.RecommendSnapshot { today: 20_089, terms: [
+        playcaddy.db.RecommendTerm { role: .Tag, name: "FPS" }, playcaddy.db.RecommendTerm { role: .Tag, name: "Cozy" },
+        playcaddy.db.RecommendTerm { role: .Genre, name: "RPG" }] }
+    for id in 1i64..=6 {
+        let terms: Vec<u64> = match id { 1 => [0, 2], 2 | 3 | 4 => [0], 5 => [2], _ => [1] }
+        lib.games.insert(id, playcaddy.db.RecommendGame { game_id: id, is_installed: id <= 2, terms,
+            name: if id <= 2 { "Call of Duty: Mission $id" } else { "Title $id" } })
+    }
+    hub_update(mut live, picks_answer(lib, playcaddy.app.PlayNextWeights {}))
+    live.pending.clear()
+    live
+}
+
+test "hub picks: 100 recommendations page by click, wheel and keyboard; art stays windowed in both modes" {
+    let live = picks_live(132)?
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: 860.0, height: 1900.0 })
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 860.0, 1900.0)
+    let body = playcaddy.renderer.hub_page(3).1.child("explore")
+    for mode in [0u64, 2] {
+        picks_press(mut live, .Mode(mode))
+        let ids = rail_ids(live)
+        assert ids.len() == 100
+        click_node(mut live, mut scene, body.child("title").child("pager").child("next"))?
+        assert live.state.chrome.hub.picks.rail_offset == 2
+        settle_scene(live, mut scene)
+        let (x, y) = middle(scene, body.child("shelf").child("game-${ids[3]}"))?
+        scene.input_with(mut live, .Wheel { x, y, dx: 50.0, dy: 0.0 }, draw_live, live_message)
+        assert live.state.chrome.hub.picks.rail_offset == 3
+        live.state.chrome.hub.focus = body.child("shelf").child("game-${ids[5]}")
+        key_press(mut live, .Right, ui.Mods {}, 1)
+        assert hub_focused(live) == .Some(ids[6]) && live.state.chrome.hub.picks.rail_offset == 4
+        picks_press(mut live, .Rail(100))
+        assert live.state.chrome.hub.picks.rail_offset == 97 && rail_ids(live) == ids
+        picks_press(mut live, .Rail(-52))
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 })
+        let wants: Vec<ArtWant> = []
+        hub_art(live, mut wants)
+        let keys = [w.key for w in wants]
+        assert keys.len() <= 20 && keys.len() >= 12
+        for i in 45u64..57 { assert keys.contains(playcaddy.renderer.art_key(.Poster, ids[i])) }
+        assert !keys.contains(playcaddy.renderer.art_key(.Poster, ids[57]))
+        if mode == 2 {
+            for id in picks_offered(live) {
+                assert keys.contains(playcaddy.renderer.art_key(.Tall, id)) && keys.contains(playcaddy.renderer.art_key(.Tint, id))
+            }
+        }
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width: 860.0, height: 1900.0 })
+    }
+    assert live.pending.is_empty()
+}
+
+test "hub picks: rotating to the tail costs no taste or writes and undo restores the shelf" {
+    let live = round_fixture()?
+    let before = picks_offered(live)
+    let ids = rail_ids(live)
+    picks_press(mut live, .Rotate(1))
+    assert picks_offered(live)[0] == 2 && rail_ids(live) == [2, 3, 4, 5, 6, 1]
+    picks_press(mut live, .Rotate(1))
+    assert live.hub.picks.rotated == [1] && live.pending.is_empty()
+    picks_press(mut live, .Undo)
+    assert picks_offered(live) == before && rail_ids(live) == ids && live.pending.is_empty()
+    for id in ids { picks_press(mut live, .Rotate(id)) }
+    assert rail_ids(live) == ids && picks_offered(live)[0] == 1 && live.pending.is_empty()
+}
+
+test "hub picks: undo and presets preserve independent game, saga and tag decisions; Ajustar removes each" {
+    let live = round_fixture()?
+    picks_press(mut live, .Less(1))
+    assert live.state.chrome.hub.picks.series == .Some("Call of Duty") && live.state.chrome.hub.picks.terms[0].0 == 2
+    picks_press(mut live, .LessSeries(1))
+    assert picks_stored(live)?.disliked_series == ["call of duty"] && rail_ids(live) == [3, 4, 5, 6]
+    picks_press(mut live, .Undo)
+    assert picks_stored(live)?.disliked_series.is_empty() && picks_offered(live)[0] == 1
+    picks_press(mut live, .Less(1))
+    picks_press(mut live, .LessTerm(1, 2))
+    assert picks_stored(live)?.disliked_terms == ["rpg"] && picks_offered(live)[0] == 2
+    picks_press(mut live, .Undo)
+    assert picks_stored(live)?.disliked_terms.is_empty()
+    picks_press(mut live, .Less(1))
+    picks_press(mut live, .LessGame(1))
+    assert picks_stored(live)?.feedback[0].kind == .NotForMe && picks_offered(live)[0] == 2
+    picks_press(mut live, .Less(2))
+    picks_press(mut live, .LessSeries(2))
+    // The negative FPS and RPG history leaves the Cozy game on top.
+    assert picks_offered(live)[0] == 6
+    picks_press(mut live, .Less(6))
+    picks_press(mut live, .LessTerm(6, 1))
+    for msg in [playcaddy.renderer.PicksMsg.Preset(3), .Reset] {
+        picks_press(mut live, msg)
+        let w = picks_stored(live)?
+        assert w.disliked_series == ["call of duty"] && w.disliked_terms == ["cozy"] && w.feedback[0].game_id == 1
+    }
+    picks_press(mut live, .Adjust)
+    let rows = playcaddy.renderer.hub_stops(live.state)
+    assert rows.any({ row => row[0].msg is .Picks(.RestoreSeries(0)) }) && rows.any({ row => row[0].msg is .Picks(.RestoreTerm(0)) })
+    picks_press(mut live, .RestoreSeries(0))
+    assert picks_stored(live)?.disliked_series.is_empty() && live.state.chrome.hub.picks.tune.dismissed == 2
+    picks_press(mut live, .RestoreTerm(0))
+    assert picks_stored(live)?.disliked_terms.is_empty() && live.state.chrome.hub.picks.tune.dismissed == 1
+    picks_press(mut live, .Less(2))
+    picks_press(mut live, .LessSeries(2))
+    picks_press(mut live, .Less(6))
+    picks_press(mut live, .LessTerm(6, 1))
+    assert live.state.chrome.hub.picks.tune.dismissed == 3
+    picks_press(mut live, .Clear)
+    let cleared = picks_stored(live)?
+    assert cleared.feedback.is_empty() && cleared.disliked_series.is_empty() && cleared.disliked_terms.is_empty()
+    assert picks_offered(live)[0] == 1 && !live.state.chrome.hub.picks.undo
+}
+
+test "hub picks: shortcuts promote the prepared game, adapt previews and rail, and undo the whole round" {
+    let live = round_fixture()?
+    picks_press(mut live, .Mode(2))
+    assert picks_offered(live) == [1, 2, 3]
+    key_press(mut live, .Char('s'), ui.Mods {}, 1)
+    assert picks_offered(live) == [2, 5, 3] && rail_ids(live) == [2, 5, 3, 4, 6]
+    assert live.state.chrome.hub.picks.signals[0] == ["RPG", "FPS"] && live.state.chrome.hub.picks.liked[0].0 == 1
+    key_press(mut live, .Char('r'), ui.Mods {}, 2)
+    assert picks_offered(live)[0] == 5 && rail_ids(live)[4] == 2 && live.state.chrome.hub.picks.signals[1].is_empty()
+    key_press(mut live, .Char('n'), ui.Mods {}, 3)
+    assert picks_offered(live)[0] == 3 && !rail_ids(live).contains(5)
+    for _ in 0..3 { key_press(mut live, .Char('z'), ui.Mods {}, 4) }
+    assert picks_offered(live) == [1, 2, 3] && rail_ids(live) == [1, 2, 3, 4, 5, 6]
+    assert live.state.chrome.hub.picks.liked.is_empty() && !live.state.chrome.hub.picks.undo && live.pending.is_empty()
+}
+
+test "hub picks: round bans evict queued games, use pinned term indices and never persist" {
+    let live = round_fixture()?
+    picks_press(mut live, .Mode(2))
+    picks_press(mut live, .Less(1))
+    hub_update(mut live, picks_answer(picks_library(20), playcaddy.app.PlayNextWeights {}))
+    assert live.hub.picks.next.is_some() && live.hub.picks.library.games.len() == 6
+    assert live.state.chrome.hub.picks.less && live.state.chrome.hub.picks.series == .Some("Call of Duty")
+    picks_press(mut live, .LessSeries(1))
+    assert !rail_ids(live).contains(2) && live.state.chrome.hub.picks.signals[1].contains("Call of Duty")
+    picks_press(mut live, .Undo)
+    picks_press(mut live, .Less(1))
+    picks_press(mut live, .LessTerm(1, 0))
+    assert picks_offered(live) == [5, 6] && rail_ids(live) == [5, 6]
+    picks_press(mut live, .Less(5))
+    picks_press(mut live, .LessGame(5))
+    assert picks_offered(live) == [6]
+    for _ in 0..2 { picks_press(mut live, .Undo) }
+    assert picks_offered(live) == [1, 2, 3] && live.pending.is_empty()
+    picks_press(mut live, .Restart)
+    assert live.hub.picks.next.is_none() && live.hub.picks.library.games.len() == 20 && live.state.chrome.hub.picks.rapid
+}
+
+test "hub picks: retune keeps learned traits and history, but undo cannot restore a filtered game" {
+    let live = round_fixture()?
+    picks_press(mut live, .Mode(2))
+    picks_press(mut live, .Like(1))
+    picks_press(mut live, .Mood(1))
+    assert picks_offered(live)[0] == 6 && live.state.chrome.hub.picks.liked[0].0 == 1
+    picks_press(mut live, .Dislike(6))
+    picks_press(mut live, .Installed)
+    assert picks_offered(live) == [2] && live.state.chrome.hub.picks.signals[0].contains("RPG")
+    picks_press(mut live, .Undo)
+    assert picks_offered(live) == [2] && live.state.chrome.hub.picks.undo
+    picks_press(mut live, .Undo)
+    assert picks_offered(live) == [1, 2] && live.state.chrome.hub.picks.liked.is_empty() && picks_stored(live)?.only_installed
+}
+
+test "hub picks: the open quick round menu, previews, shortlist and rail are keyboard reachable and paint only" {
+    let live = picks_live(120)?
+    picks_press(mut live, .Mode(2))
+    let first = picks_offered(live)[0]
+    picks_press(mut live, .Like(first))
+    let id = picks_offered(live)[0]
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: 760.0, height: 2000.0 })
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 760.0, 2000.0)
+    let body = playcaddy.renderer.hub_page(3).1
+    click_node(mut live, mut scene, body.child("hero-$id").child("copy").child("act").child("feet").child("less"))?
+    assert live.state.chrome.hub.picks.less
+    settle_scene(live, mut scene)
+    let .Some(box) = scene.rect_of(body) else { fail NotFound {} }
+    let targets: Vec<ui.Id> = []
+    for row in playcaddy.renderer.hub_stops(live.state) { for stop in row {
+        if stop.path.starts_with("choice-") { continue }
+        let .Some(r) = scene.rect_of(stop.node()) else { fail NotFound {} }
+        assert r.w >= 24.0 && r.h >= 24.0 && r.x + r.w <= box.x + box.w + 1.0
+        targets.push(stop.node())
+    } }
+    assert targets.len() > 15
+    sweep(mut live, mut scene, targets)?
+    let (index, label) = live.state.chrome.hub.picks.terms[0].clone()
+    click_node(mut live, mut scene, body.child("less-$id").child("options-1").child("term-$index"))?
+    assert !live.state.chrome.hub.picks.less && live.state.chrome.hub.picks.signals[1].contains(label)
+    let liked = live.state.chrome.hub.picks.liked[0].0
+    click_node(mut live, mut scene, body.child("liked").child("game-$liked"))?
+    assert live.state.chrome.page == .Library && live.state.nav.selected_id == .Some(liked)
+}
+
+test "hub picks: Deshacer disappears at the oldest retained checkpoint of a long round" {
+    let live = round_fixture()?
+    picks_press(mut live, .Mode(2))
+    for _ in 0..65 { key_press(mut live, .Char('r'), ui.Mods {}, 1) }
+    for _ in 0..64 {
+        assert live.state.chrome.hub.picks.undo
+        picks_press(mut live, .Undo)
+    }
+    assert !live.state.chrome.hub.picks.undo && picks_offered(live)[0] == 2
+}
