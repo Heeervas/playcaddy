@@ -3,7 +3,7 @@
 **Frozen v1** following Wave 1–6 implementation verification. Provider-scoped `auth:<provider>` grants authorize `auth.request` only for that provider; `details.<section>` targets a known theme section.
 
 ## 1. Manifest (`plugins/<slug>/plugin.toml`)
-The [current bundle](../../README.md#how-it-works) contains **34 packages** (31 Lua, 3 TrustedWorkers), including five optional local stores. Missing packages are not registered or granted permissions. Every plugin lives in its own self-contained package under `/plugins/<slug>/` with zero imports of Core internals or sibling plugins. Auto-discovered via `plugin.toml`.
+The [current bundle](../../README.md#how-it-works) contains **30 packages** (27 Lua, 3 TrustedWorkers), including five optional local stores. Missing packages are not registered or granted permissions. Every plugin lives in its own self-contained package under `/plugins/<slug>/` with zero imports of Core internals or sibling plugins. Auto-discovered via `plugin.toml`.
 
 ```toml
 [plugin]

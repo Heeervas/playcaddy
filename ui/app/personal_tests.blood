@@ -1,0 +1,98 @@
+namespace playcaddy.gui
+
+@tag("gui_native")
+test "poda3c Mi partida fast_hover and real acquisition, mood and ordered list clicks" {
+    let live = page_live()?
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 2560.0, 1440.0)
+    let root = playcaddy.renderer.dossier_id(3, 1).child("page").child("personal")
+    let way = root.child("way").child("row-0").child("chip-1")
+    let mood = root.child("moods").child("row-0").child("chip-0")
+    let list = root.child("lists").child("list-0")
+    let data = playcaddy.model.Personal { ready: true, way: "gift", moods: ["Tenso"], lists: [playcaddy.model.ListPlace { name: "Pendientes", place: 2, total: 3 }] }
+    let cases: Vec<(ui.Id, playcaddy.model.PersonalChange)> = [(way, .Way("gift")), (mood, .Mood("Divertido")), (list.child("up"), .Up("Pendientes")), (list.child("toggle"), .Membership("Pendientes"))]
+    for (node, expected) in cases {
+        accept_details(mut live, 3, .Some(playcaddy.renderer.Details { game_id: 3, personal: data.clone() }))
+        let rev = live.personal_revision
+        live.pending.clear()
+        sweep(mut live, mut scene, [way, mood, list.child("up"), list.child("toggle")])?
+        click_node(mut live, mut scene, node)?
+        assert live.pending.any({ w => w is .Personal(3, ticket, sent) && ticket == rev && sent == expected })
+        dispatch_click(mut live, .Personal(3, rev, expected.clone()), 1)
+        assert live.pending.count({ w => w is .Personal(_, _, _) }) == 1
+        personal_answer(mut live, 3, rev - 1, true)
+        assert live.personal_pending.is_some()
+        personal_answer(mut live, 3, rev, true)
+        assert live.personal_pending.is_none() && live.requested.is_none()
+    }
+    accept_details(mut live, 3, .Some(playcaddy.renderer.Details { game_id: 3, personal: data }))
+    dispatch_click(mut live, .ListName(3, "Verano"), 3)
+    click_node(mut live, mut scene, root.child("lists").child("new").child("create"))?
+    assert live.pending.any({ w => w is .Personal(3, _, .Create("Verano")) })
+    let rev = live.state.metadata.personal_revision
+    dispatch_click(mut live, .SelectGame(4), 4)
+    personal_answer(mut live, 3, rev, true)
+    assert live.state.nav.selected_id == .Some(4) && live.state.metadata.game_id != 3
+    live.pending.clear()
+    dispatch_click(mut live, .Personal(3, live.personal_revision, .Way("free")), 5)
+    assert !live.pending.any({ w => w is .Personal(_, _, _) })
+}
+
+@tag("gui_native")
+test "poda3c Settings fast_hover and unification refer to the displayed preview only" {
+    let live = shell_fixture()?
+    settings_load(mut live, [("appearance.reduced_motion", "true")])
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+    dispatch_click(mut live, .Settings, 1)
+    dispatch_click(mut live, .Drawer(.Category(3)), 2)
+    dispatch_click(mut live, .Drawer(.Query("nombres repetidos")), 3)
+    let root = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer).child("group-metadata").child("line-metadata.names")
+    click_node(mut live, mut scene, root.child("scan"))?
+    assert live.pending.any({ w => w is .Names(1, names) && names.is_empty() })
+    let one = playcaddy.model.TermGroup { kind: "company", to: "Dos", variants: ["DOS"], games: 1 }
+    let two = playcaddy.model.TermGroup { kind: "genre", to: "Rol", variants: ["ROL"], games: 4 }
+    names_answer(mut live, 1, false, .Some([one.clone(), two.clone()]))
+    let join = root.child("pair-1").child("join")
+    sweep(mut live, mut scene, [root.child("scan"), join, root.child("all")])?
+    click_node(mut live, mut scene, join)?
+    assert live.pending.any({ w => w is .Names(2, names) && names == [two.clone()] })
+    names_answer(mut live, 1, false, .Some([]))
+    assert live.quiet.names.busy
+    names_answer(mut live, 2, true, .Some([one.clone()]))
+    dispatch_click(mut live, .Drawer(.Names(1, .All)), 4)
+    assert !live.quiet.names.busy
+    names_request(mut live, 2, .All)
+    assert live.pending.any({ w => w is .Names(3, names) && names == [one.clone()] })
+    names_answer(mut live, 3, true, .Some([]))
+    assert live.quiet.names.status == "Ningún nombre repetido"
+}
+
+@tag("db_native")
+test "poda3c service reloads saved tags, unifies a preview and refuses read-only changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoGames, NoLinks, NoKeys, playcaddy.app.NoPrograms, playcaddy.app.NoDiscordIpc } {
+        std.sys.Fs.make_dir_all("/profile")?
+        let app = playcaddy.app.AppRuntime.open("/profile", playcaddy.app.Startup {}, "locales")?
+        {
+            let db = playcaddy.db.open_raw_ready("/profile/playcaddy.sqlite")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO games(id,name) VALUES(3,'Game'); INSERT INTO terms(id,kind,name) VALUES(1,'genre','Rol'),(2,'genre','ROL'); INSERT INTO game_terms VALUES(3,1,'genre',0,'import'),(3,2,'genre',1,'import');")?
+        }
+        let updates = std.sync.Channel.new<Update>(4)
+        defer std.sync.Channel.release(move updates)
+        let env = std.sys.EnvMap.empty()
+        service_command(mut app, .Personal(3, 1, .Mood("Tenso")), updates, env)?
+        assert updates.try_recv()? is .Personal(3, 1, true)
+        service_command(mut app, .Metadata(3), updates, env)?
+        assert updates.try_recv()? is .Metadata { id: 3, data: .Some(d) } && d.personal.moods == ["Tenso"]
+        service_command(mut app, .Names(2, []), updates, env)?
+        let .Names(2, false, .Some(found)) = updates.try_recv()? else { fail NotFound {} }
+        assert found.len() == 1
+        service_command(mut app, .Names(3, found.clone()), updates, env)?
+        assert updates.try_recv()? is .Names(3, true, .Some(rest)) && rest.is_empty()
+        app.read_only = true
+        service_command(mut app, .Names(4, found), updates, env)?
+        assert updates.try_recv()? is .Names(4, true, .None)
+        service_command(mut app, .Personal(3, 5, .Mood("Tenso")), updates, env)?
+        assert updates.try_recv()? is .Personal(3, 5, false)
+    }
+}

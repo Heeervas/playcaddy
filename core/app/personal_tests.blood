@@ -1,0 +1,84 @@
+namespace playcaddy.app
+
+priv fn personal_fixture() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all("/profile")?
+    let app = AppRuntime.open("/profile", Startup {}, "locales")?
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("""
+        INSERT INTO games(id,name,is_hidden) VALUES(1,'A',0),(2,'B',1),(3,'C',0);
+        INSERT INTO terms(id,kind,name) VALUES(1,'source','Xbox Game Pass');
+        INSERT INTO game_terms VALUES(1,1,'source',0,'playnite');
+        INSERT INTO collections(id,kind,name,origin) VALUES(1,'playlist','Ágil','playnite'),(2,'listicle','Otra','playnite');
+        INSERT INTO collection_items VALUES(1,0,1,NULL),(2,9,1,NULL),(2,2,2,NULL);
+        """)?
+    app
+}
+
+priv fn personal_kv(app: AppRuntime, owner: str, key: str, seed: str = "") -> str needs { std.sys.Fs, std.sys.Clock } fails { AppError, playcaddy.db.DbError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    if !seed.is_empty() { let _ = playcaddy.db.set_plugin_kv(mut db, owner, key, seed)? }
+    if playcaddy.db.get_plugin_kv(mut db, owner, key)? is .Some(row) { row.value_json.clone() } else { "" }
+}
+
+@tag("db_native")
+test "poda3c lootlog preserves other ledger entries and restores Playnite on clear" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = personal_fixture()?
+        let _ = personal_kv(app, "lootlog", "ledger", r#"{"1":{"way":"gift","at":"2020-03-01T10:00:00Z"},"2":{"way":"free","at":86400}}"#)?
+        let page = app.metadata(1)?.personal
+        assert page.way == "gift" && page.at.starts_with("2020-03-01") && page.hint.is_empty()
+        app.change_personal(1, .Way("bundle"))?
+        assert app.metadata(1)?.personal.way == "bundle"
+        app.change_personal(1, .Way("bundle"))?
+        assert app.metadata(1)?.personal.hint == "Con una suscripción (Xbox Game Pass), según Playnite"
+        assert app.metadata(2)?.personal.at.starts_with("1970-01-02")
+        assert personal_kv(app, "lootlog", "ledger")? == r#"{"2":{"way":"free","at":86400}}"#
+        let _ = personal_kv(app, "lootlog", "ledger", "broken")?
+        assert (try app.change_personal(1, .Way("free"))).is_err()
+        assert personal_kv(app, "lootlog", "ledger")? == "broken"
+    }
+}
+
+@tag("db_native")
+test "poda3c mindgame reads both key generations and deletes the final mood" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = personal_fixture()?
+        for key in ["game:1:moods", "moods:1"] {
+            let _ = personal_kv(app, "mindgame", key, r#"{"moods":["Tenso"],"at":123}"#)?
+            assert app.metadata(1)?.personal.moods == ["Tenso"]
+            app.change_personal(1, .Mood("Nostálgico"))?
+            assert personal_kv(app, "mindgame", "game:1:moods")?.contains(r#"["Tenso","Nostálgico"]"#)
+            assert personal_kv(app, "mindgame", key)?.contains("Nostálgico")
+            app.change_personal(1, .Mood("Tenso"))?
+            app.change_personal(1, .Mood("Nostálgico"))?
+            assert personal_kv(app, "mindgame", key)?.is_empty() && personal_kv(app, "mindgame", "game:1:moods")?.is_empty()
+        }
+        assert (try app.change_personal(1, .Mood("otro"))).is_err()
+    }
+}
+
+@tag("db_native")
+test "poda3c listicles overrides playlists by folded name, moves hidden neighbors and limits only new names" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = personal_fixture()?
+        let _ = personal_kv(app, "listicles", "lists", r#"[{"name":"AGIL","ids":[3]}]"#)?
+        let _ = personal_kv(app, "listicles/settings", "names", r#""Después; Otra""#)?
+        let rows = app.metadata(1)?.personal.lists
+        assert rows.len() == 3 && rows[1].name == "AGIL" && rows[1].place == 0 && rows[0].place == 2
+        app.change_personal(1, .Membership("Ágil"))?
+        app.change_personal(1, .Up("Otra"))?
+        assert app.metadata(1)?.personal.lists[1].place == 2 && app.metadata(2)?.personal.lists[0].place == 2
+        app.change_personal(1, .Membership("agil"))?
+        assert app.metadata(1)?.personal.lists[1].place == 0
+        assert (try app.change_personal(1, .Create("ágil"))).is_err()
+        for n in 1..20u64 { app.change_personal(1, .Create("Lista $n"))? }
+        assert (try app.change_personal(1, .Create("Otra más"))).is_err()
+        app.change_personal(1, .Membership("Después"))?
+        assert app.metadata(1)?.personal.lists.len() == 22
+        let _ = personal_kv(app, "listicles", "lists", "bad")?
+        assert (try app.change_personal(1, .Membership("Otra"))).is_err()
+        assert personal_kv(app, "listicles", "lists")? == "bad"
+    }
+}

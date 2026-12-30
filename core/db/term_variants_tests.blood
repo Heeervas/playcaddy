@@ -1,0 +1,51 @@
+namespace playcaddy.db
+
+priv fn variant_fixture(mut db: Database) needs { std.sys.Fs } fails { DbError } {
+    db_exec(mut db, """
+        INSERT INTO games(id,name,is_hidden) VALUES(1,'One',0),(2,'Two',1),(3,'Three',0);
+        INSERT INTO terms(id,kind,name) VALUES (1,'company','Estudio Ánfora'),(2,'company','Estudio-Ánfora'),
+          (3,'company','🎮 ESTUDIO  ANFORA'),(4,'genre','Rol'),(5,'genre','ROL'),(6,'tag','rol'),
+          (7,'series','Saga'),(8,'series','Saga!'),(9,'genre','Puzzle');
+        INSERT INTO game_terms VALUES (1,1,'developer',0,'import'),(2,1,'publisher',0,'import'),
+          (3,2,'developer',3,'import'),(3,3,'developer',4,'import'),(3,2,'publisher',0,'import'),
+          (1,4,'genre',0,'import'),(1,5,'genre',1,'user'),(1,6,'tag',3,'user'),
+          (1,9,'genre',2,'user'),(1,7,'series',0,'import'),(2,8,'series',0,'import');
+        """, "variant fixture")?
+}
+
+@tag("db_native")
+test "poda3c scan counts unique affected games, joins company roles, preserves other terms and is idempotent" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        variant_fixture(mut db)?
+        let found = term_variants(mut db)?
+        assert found.len() == 3
+        let companies = found.filter { g => g.kind == "company" }
+        assert companies.len() == 1 && companies[0].to == "Estudio Ánfora" && companies[0].games == 1 && companies[0].variants.len() == 2
+        let rest = unify_terms(mut db, companies)?
+        let changed = load_game_rich_detail(mut db, 3)?
+        assert changed.publishers == ["Estudio Ánfora"] && changed.developers == changed.publishers
+        assert rest.len() == 2 && rest.any({ g => g.to == "ROL" })
+        // Replaying the obsolete three-group preview must not apply the other two.
+        assert unify_terms(mut db, found)? == rest
+        assert unify_terms(mut db, rest)?.is_empty() && unify_terms(mut db, rest)?.is_empty()
+        let kept = load_game_rich_detail(mut db, 1)?
+        assert kept.genres == ["ROL", "Puzzle"] && kept.tags == ["rol"]
+        assert load_game_rich_detail(mut db, 2)?.series == ["Saga"]
+    }
+}
+
+@tag("db_native")
+test "poda3c unification rolls back earlier links if another write fails" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        variant_fixture(mut db)?
+        let found = term_variants(mut db)?
+        db_exec(mut db, "CREATE TRIGGER refuse BEFORE DELETE ON game_terms WHEN OLD.game_id=3 BEGIN SELECT RAISE(ABORT,'no'); END", "reject last game")?
+        assert (try unify_terms(mut db, found)).is_err()
+        assert term_variants(mut db)? == found
+        assert load_game_rich_detail(mut db, 2)?.series == ["Saga!"]
+    }
+}

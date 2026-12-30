@@ -85,7 +85,7 @@ Build **PlayCaddy**, a standalone, local-first Windows game launcher and library
 
 ## 4. Extension capability mapping
 
-The original wave plan below is historical. The current bundle has **34 packages** (31 Lua, 3 trusted workers). See [archived packages](../archived-plugins/) for retirements. Core now writes optional OBS text, F3 tidies links, and the Hub breaks down the selected year. The Dossier finds related games and company credits from local facets; image refresh can target games missing artwork.
+The original wave plan below is historical. The current bundle has **30 packages** (27 Lua, 3 trusted workers). See [archived packages](../archived-plugins/) for retirements. Core now writes optional OBS text, F3 tidies links, and the Hub breaks down the selected year. The Dossier finds related games and company credits from local facets; image refresh can target games missing artwork. Mi partida reads acquisition, moods and ordered lists directly; library settings unify duplicate terms on request.
 
 The design assigns features to Core, the theme engine or independent packages. This is a scope map, not a guarantee of working store authentication or complete feature parity.
 
@@ -113,7 +113,7 @@ playcaddy/
 ├── themes/                # customnovax/, aniki-remake/ (theme.toml + clean assets)
 ├── core/winhost/shims/    # Thin C ABI shims: media-foundation, controller (XInput), webview2, platform (WinHTTP/DPAPI/JobObjects)
 ├── importer/              # Disposable C#/.NET CLI using Playnite's LiteDB version + reconciliation report
-├── plugins/<slug>/        # 34 independent mini-packages (each: plugin.toml, src/, tests/, README.md, LICENSE)
+├── plugins/<slug>/        # 30 independent mini-packages (each: plugin.toml, src/, tests/, README.md, LICENSE)
 ├── flow-launcher-plugin/  # Upgraded Flow Launcher C# plugin (live IPC + atomic fallback, HLTB, !fav, !installed)
 ├── tests/                 # contracts, integration, migration, performance, fixtures
 ├── docs/                  # Design brief, patterns and contracts/{plugin,theme,import,flow}-v1.md

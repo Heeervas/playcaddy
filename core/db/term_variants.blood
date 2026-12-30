@@ -1,0 +1,110 @@
+namespace playcaddy.db
+
+/// Count a company only once per game even if it is also the publisher.
+priv struct Spelling { name: str, games: Set<i64> = [] }
+priv struct Family { kind: str, spellings: Vec<Spelling> = [] }
+
+priv fn term_links(mut db: Database) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
+    db_query(mut db, """
+        SELECT gt.game_id, gt.role, t.name, gt.term_id, gt.ordinal, gt.origin
+        FROM game_terms gt JOIN terms t ON t.id = gt.term_id
+        WHERE gt.role IN ('genre','developer','publisher','series')
+        ORDER BY gt.game_id, gt.role, gt.ordinal, gt.term_id
+        """, "metadata spellings")?
+}
+
+priv fn variant_groups(rows: bsqlite.RowSet) -> Vec<playcaddy.model.TermGroup> {
+    let families: Vec<Family> = []
+    let index: Map<str, u64> = []
+    let known: Map<i64, str> = []
+    for row in rows.rows {
+        let kind = playcaddy.model.term_kind(col_str(row, 1))
+        let name = col_str(row, 2)
+        let term_id = col_i64(row, 3)
+        let key = known.lookup(term_id) ?? {
+            let normalized = title_key(playcaddy.model.unaccented(name))
+            known.insert(term_id, normalized.clone())
+            normalized
+        }
+        if key.is_empty() { continue }
+        let slot = "$kind:$key"
+        let i = index.lookup(slot) ?? families.len()
+        if i == families.len() {
+            index.insert(slot, i)
+            families.push(Family { kind })
+        }
+        let j = families[i].spellings.find_index({ s => s.name == name }) ?? families[i].spellings.len()
+        if j == families[i].spellings.len() { families[i].spellings.push(Spelling { name }) }
+        let _ = families[i].spellings[j].games.insert(col_i64(row, 0))
+    }
+    let groups: Vec<playcaddy.model.TermGroup> = []
+    for family in move families {
+        if family.spellings.len() < 2 { continue }
+        family.spellings.sort_by { a, b =>
+            if a.games.len() != b.games.len() { b.games.len().cmp(a.games.len()) }
+            else { std.text.cmp(a.name, b.name) }
+        }
+        let ids: Set<i64> = []
+        let variants: Vec<str> = []
+        for i in 1..family.spellings.len() {
+            let spelling = family.spellings[i]
+            variants.push(spelling.name.clone())
+            for id in spelling.games.items_view() { let _ = ids.insert(id) }
+        }
+        groups.push(playcaddy.model.TermGroup { kind: family.kind, to: family.spellings[0].name.clone(), variants, games: ids.len() })
+    }
+    groups.sort_by { a, b =>
+        if a.games != b.games { b.games.cmp(a.games) } else { std.text.cmp(a.to, b.to) }
+    }
+    groups
+}
+
+pub fn term_variants(mut db: Database) -> Vec<playcaddy.model.TermGroup> needs { std.sys.Fs } fails { DbError } {
+    variant_groups(term_links(mut db)?)
+}
+
+/// Use only groups still matching the preview. Never rename a term globally:
+/// another role, the importer or a plugin can still refer to its original ID.
+pub fn unify_terms(mut db: Database, chosen: Vec<playcaddy.model.TermGroup>) -> Vec<playcaddy.model.TermGroup> needs { std.sys.Fs } fails { DbError } {
+    Database.with_transaction(mut db, { mut tx: Database =>
+        let rows = term_links(mut tx)?
+        let current = variant_groups(rows)
+        let available: Map<str, u64> = []
+        for i in 0..current.len() { available.insert("${current[i].kind}:${current[i].to}", i) }
+        let replacements: Map<str, str> = []
+        let wanted: Set<str> = []
+        for group in chosen {
+            let to = "${group.kind}:${group.to}"
+            // A stale preview must never apply a subset of “Unificar todos”.
+            let .Some(i) = available.lookup(to) else { return current }
+            if current[i] != group { return current }
+            let _ = wanted.insert(to.clone())
+            for name in group.variants { replacements.insert("${group.kind}:$name", to.clone()) }
+        }
+        if replacements.is_empty() { return current }
+        relink_variants(mut tx, rows, replacements, wanted)?
+        term_variants(mut tx)?
+    })?
+}
+
+priv fn relink_variants(mut db: Database, rows: bsqlite.RowSet, replacements: Map<str, str>, wanted: Set<str>) needs { std.sys.Fs } fails { DbError } {
+    let targets: Map<str, i64> = []
+    let present: Set<str> = []
+    for row in rows.rows {
+        let role = col_str(row, 1)
+        let key = "${playcaddy.model.term_kind(role)}:${col_str(row, 2)}"
+        if !wanted.contains(key) { continue }
+        targets.insert(key.clone(), col_i64(row, 3))
+        let _ = present.insert("${col_i64(row, 0)}:$role:$key")
+    }
+    for row in rows.rows {
+        let role = col_str(row, 1)
+        let .Some(to) = replacements.lookup("${playcaddy.model.term_kind(role)}:${col_str(row, 2)}") else { continue }
+        let game_id = col_i64(row, 0)
+        let .Some(term_id) = targets.lookup(to) else { fail .NotFound { entity: "target term" } }
+        delete_game_term(mut db, game_id, col_i64(row, 3), role)?
+        if present.insert("$game_id:$role:$to") {
+            upsert_game_term(mut db, GameTermRecord { game_id, term_id, role, ordinal: col_i64(row, 4), origin: col_str(row, 5) })?
+        }
+    }
+}

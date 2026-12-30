@@ -1,0 +1,95 @@
+namespace playcaddy.app
+
+/// Absence is an empty value. A damaged record must never become one on save.
+priv fn personal_value<T: std.Json>(mut db: playcaddy.db.Database, owner: str, key: str, move empty: T) -> T needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let .Some(row) = playcaddy.db.get_plugin_kv(mut db, owner, key)? else { return move empty }
+    std.json.decode<T>(row.value_json) catch { _ => fail .InvalidArgument { detail: "invalid $owner data" } }
+}
+
+priv fn recorded_at(at: std.json.Value) -> str {
+    if at.as_str() is .Some(iso) { return iso.clone() }
+    // The Lua kit used Unix seconds before the native ISO representation.
+    let seconds = std.num.parse_i64(std.json.encode(at)) ?? return ""
+    if seconds < 0 || seconds > 9223372036 { return "" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+}
+
+@derive(std.Json)
+priv struct Feelings { moods: Vec<str>, at: std.json.Value }
+
+/// The shipped kit's remember(game, 'moods') actually wrote moods:<id>.
+/// Keep an existing legacy slot readable for manually retained copies.
+priv fn feelings(mut db: playcaddy.db.Database, id: i64) -> (Vec<str>, bool) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let primary = playcaddy.db.get_plugin_kv(mut db, "mindgame", "game:$id:moods")?
+    let legacy = playcaddy.db.get_plugin_kv(mut db, "mindgame", "moods:$id")?
+    let raw = match legacy {
+        .Some(old) => if primary is .Some(row) && std.text.cmp(row.updated_at, old.updated_at) != .Less { row.value_json.clone() } else { old.value_json.clone() },
+        .None => if primary is .Some(row) { row.value_json.clone() } else { return ([], false) },
+    }
+    let saved = std.json.decode<Feelings>(raw) catch { _ => fail .InvalidArgument { detail: "invalid moods" } }
+    (saved.moods, legacy.is_some())
+}
+
+priv fn personal_page(mut db: playcaddy.db.Database, id: i64, sources: Vec<str>) -> playcaddy.model.Personal needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let data = playcaddy.model.Personal { ready: true, moods: feelings(mut db, id)?.0, lists: list_places(mut db, id)? }
+    if playcaddy.db.get_plugin_kv(mut db, "lootlog", "ledger")? is .Some(row) {
+        let entry = std.json.Cursor.new(row.value_json).opt_field("$id") catch { _ => fail .InvalidArgument { detail: "invalid ledger" } }
+        if entry is .Some(item) {
+            data.way = item.str_or("way", "") ?? ""
+            if (try std.json.decode<std.json.Value>(json_field(item, "at"))) is .Ok(at) { data.at = recorded_at(at) }
+        }
+    }
+    if data.way.is_empty() {
+        for source in sources {
+            if source is "Xbox Game Pass" | "XCloud" {
+                data.hint = "Con una suscripción ($source), según Playnite"
+                break
+            }
+        }
+    }
+    data
+}
+
+priv fn toggle_way(mut db: playcaddy.db.Database, id: i64, way: str) needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    if !playcaddy.model.WAYS.any({ w => w.0 == way }) { fail .InvalidArgument { detail: "unknown acquisition" } }
+    // Preserve unrecognized fields on every other game, including legacy timestamps.
+    let ledger = personal_value<Map<str, Map<str, std.json.Value>>>(mut db, "lootlog", "ledger", [])?
+    let key = "$id"
+    let before = ledger.remove(key)
+    if !(before is .Some(old) && old.get_view("way") is .Some(value) && value.as_str() == .Some(way.clone())) {
+        let fields: Map<str, std.json.Value> = []
+        fields.insert("way", .Str(way.clone()))
+        fields.insert("at", .Str(playcaddy.db.now_rfc3339()))
+        ledger.insert(key, fields)
+    }
+    let _ = playcaddy.db.set_plugin_kv(mut db, "lootlog", "ledger", std.json.encode(ledger))?
+}
+
+priv fn toggle_mood(mut db: playcaddy.db.Database, id: i64, mood: str) needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    if !playcaddy.model.MOODS.any({ m => m == mood }) { fail .InvalidArgument { detail: "unknown mood" } }
+    let (moods, legacy) = feelings(mut db, id)?
+    if moods.contains(mood) { moods.retain { m => m != mood } }
+    else { moods.push(mood.clone()) }
+    let keys: Vec<str> = ["game:$id:moods"]
+    if legacy { keys.push("moods:$id") }
+    let empty = moods.is_empty()
+    let saved = Feelings { moods, at: .Str(playcaddy.db.now_rfc3339()) }
+    for key in keys {
+        if empty { playcaddy.db.delete_plugin_kv(mut db, "mindgame", key)? }
+        else { let _ = playcaddy.db.set_plugin_kv(mut db, "mindgame", key, std.json.encode(saved))? }
+    }
+}
+
+pub fn AppRuntime.change_personal(app: AppRuntime, id: i64, change: playcaddy.model.PersonalChange) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
+        if !playcaddy.db.game_exists(mut tx, id)? { fail playcaddy.db.DbError.NotFound { entity: "game" } }
+        match change {
+            .Way(way) => toggle_way(mut tx, id, way)?,
+            .Mood(mood) => toggle_mood(mut tx, id, mood)?,
+            _ => edit_list(mut tx, id, change)?,
+        }
+    }) catch { _ => fail AppError.Database }
+}
