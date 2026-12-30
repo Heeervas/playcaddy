@@ -68,4 +68,8 @@ scripts/win-ui.sh shot scenes.txt scratch/shots
 2. Declare `protocol = 1`, `runtime = "lua"`, the entry point, minimal permissions, actions and UI slots. Manifests are discovered automatically; there is no central registration file.
 3. Implement only the handlers you need with the host-provided `caddy` kit. The [plugin contract](docs/contracts/plugin-v1.md) includes complete Lua examples and the broker's error responses. Add tests and run `scripts/test.sh --plugins` on Linux.
 
+## Credits
+
+**CustomNovaX** inspired PlayCaddy’s desktop layout, and **Aniki ReMake** inspired its fullscreen console layout.
+
 [Contributing](CONTRIBUTING.md) · [Security and private reporting](SECURITY.md) · [MIT license](LICENSE)
