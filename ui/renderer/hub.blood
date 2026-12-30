@@ -4,7 +4,11 @@ namespace playcaddy.renderer
 
 @derive(Copy, Eq)
 /// `Rest` does nothing: only a control feels the pointer, and a chart's bars have to.
-pub enum HubMsg { Rest, Tab(u64), Open(i64), Journal(i64), Menu(i64), Play(i64), Year(i64), Picks(PicksMsg) }
+pub enum HubMsg { Rest, Tab(u64), Open(i64), Journal(i64), Menu(i64), Play(i64), Year(i64), Picks(PicksMsg),
+    ShelfPage(HomeRail, i32), ListMove(i64, ListAction) }
+
+@derive(Copy, Eq)
+pub enum ListAction { Top, Up, Down, Remove }
 
 pub const HUB_TABS: [str; 5] = ["Inicio", "Estadísticas", "Resumen del año", "Qué jugar", "Por jugar"]
 
@@ -107,7 +111,7 @@ pub fn hub_width(vp: playcaddy.theme_engine.Viewport) -> f32 {
 
 /// How many covers fit a shelf `width` wide, and how wide each one is.
 pub fn shelf_columns(width: f32) -> (u64, f32) {
-    let cols = std.num.max(2, std.num.min(10, ((width + HUB_GAP) / (190.0 + HUB_GAP)).to_u64()))
+    let cols = std.num.max(2, std.num.min(10, (std.f32.max(0.0, width + HUB_GAP) / (190.0 + HUB_GAP)).to_u64()))
     (cols, std.f32.floor((width - HUB_GAP * (cols - 1).to_f32()) / cols.to_f32()))
 }
 
@@ -272,13 +276,52 @@ priv fn hub_target(g: playcaddy.model.GameSummary, mut v: ui.View<RendererMsg>) 
     v.describe_label(g.name)
 }
 
-priv fn hub_shelf(s: RendererState, l: Lounge, key: str, title: str, note: str, tiles: Vec<HubTile>, mut v: ui.View<RendererMsg>) {
+/// Disabled icons still absorb a click: the game underneath must not open.
+priv fn hub_icon(l: Lounge, key: str, glyph: str, label: str, msg: HubMsg, focused: bool, mut v: ui.View<RendererMsg>) {
+    let side = 32.0f32
+    let look = l.look.clone()
+    if msg == .Rest {
+        look.hover = ui.Color.clear()
+        look.icon_muted = ink_text(mut v, ink_with_alpha(l.t.palette.text_muted, 0.32), type_font(l.t, 1.0, FACE_ICONS))
+    } else if msg is .ListMove(_, .Remove) {
+        look.hover = ink_with_alpha(l.t.palette.danger, 0.22)
+        look.icon_muted = v.style(ui.Style { hover_color: .Some(ink_to_ui_color(l.t.palette.danger)), ..v.lookup_style(look.icon_muted) })
+    }
+    icon_button(mut v, l.t, look, key, glyph, label, side, Spot { focus: focused, flip: true }, .Hub(msg))
+}
+
+priv fn hub_shelf(s: RendererState, l: Lounge, rail: HomeRail, mut v: ui.View<RendererMsg>) {
+    let home = s.chrome.hub.home
+    let tiles = home.tiles(rail)
     if tiles.is_empty() { return }
-    let (cols, w) = shelf_columns(l.w - 2.0 * HUB_PAD)
-    hub_panel(l, key, title, note, l.w, mut v) { v =>
-        v.row("shelf", ui.Box { gap: HUB_GAP }) { v =>
-            for i in 0..std.num.min(cols, tiles.len()) { hub_tile(s, l, tiles[i], w, mut v) }
+    let window = home.window(rail, l.w)
+    let pages = rail != .Recent && tiles.len() > window.cols
+    let title = match rail { .Recent => "Seguir jugando", .Planned => "Para más adelante", .Rated => "Bien valorados" }
+    hub_panel(l, rail_key(rail), "", "", l.w, mut v) { v =>
+        v.row("title", ui.Box { h: .Fixed(if pages { 32.0 } else { 26.0 }), align: .Center, justify: .SpaceBetween }) { v =>
+            v.text("name", title, ink_text(mut v, ink_to_ui_color(l.t.palette.text), type_font(l.t, 1.14, FACE_STRONG)))
+            if pages {
+                let step = (window.cols - 1).to_i32()
+                v.row("pager", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { v =>
+                    v.text("range", "${window.first + 1}–${window.end} de ${tiles.len()}", l.look.muted)
+                    hub_icon(l, "prev", "\u{E76B}", "Anteriores", if window.first > 0 { .ShelfPage(rail, -step) } else { .Rest }, false, mut v)
+                    hub_icon(l, "next", "\u{E76C}", "Siguientes", if window.end < tiles.len() { .ShelfPage(rail, step) } else { .Rest }, false, mut v)
+                }
+            }
         }
+        v.spacer("under-title", .Fill, .Fixed(16.0))
+        v.row("shelf", ui.Box { gap: HUB_GAP }) { v =>
+            for i in window.first..window.end { hub_tile(s, l, tiles[i], window.card, mut v) }
+        }
+    }
+    if pages {
+        v.on_input_masked(ui.InputMask.of(.Wheel), { move e =>
+            if e.kind is .Wheel { dx, dy, .. } {
+                let delta = if e.mods.shift && dx == 0.0 { dy } else if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { 0.0 }
+                if delta != 0.0 { return ui.Reply.Send(RendererMsg.Hub(.ShelfPage(rail, if delta > 0.0 { 1 } else { -1 }))) }
+            }
+            ui.Reply.Pass
+        })
     }
 }
 
@@ -353,7 +396,7 @@ priv fn draw_hub_shape(l: Lounge, hub: HubView, title: str, mut v: ui.View<Rende
 
 /// Something the keyboard can stop at: its name, what Enter does, and where it is drawn below the
 /// lounge when that is not its name, because it moves with the width of the window.
-pub struct HubStop { pub path: str, pub msg: HubMsg, pub place: str = "" }
+pub struct HubStop { pub path: str, pub msg: HubMsg, pub place: str = "", pub rail: Option<HomeRail> = .None }
 
 pub fn HubStop.node(stop: HubStop) -> ui.Id { hub_id(if stop.place.is_empty() { stop.path } else { stop.place }) }
 

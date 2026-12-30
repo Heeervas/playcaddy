@@ -118,7 +118,7 @@ test "startpage separates dated play from lifetime and ranks by shared terms bef
         assert page.top_all is .Some(d) && d.game_id == 1 && d.playtime_s == 4300 && d.cover_path == "best.jpg" && d.store_plugin_id == "Steam"
         assert page.daily_playtime_7d.len() == 7 && page.daily_playtime_7d[0].duration_s == 50
         assert page.daily_playtime_7d[4].duration_s == 0 && page.daily_playtime_7d[6].duration_s == 350
-        assert page.plan_to_play.len() == 2 && page.plan_to_play[0].game_id == 2 && page.plan_to_play[1].game_id == 4
+        assert page.plan_to_play.len() == 2 && page.plan_to_play[0].game_id == 4 && page.plan_to_play[1].game_id == 2
         assert page.recently_played.len() == 2 && page.recently_played[0].is_favorite && page.recently_played[0].is_installed
         assert page.acclaimed.len() == 3 && page.acclaimed[0].game_id == 4 && page.acclaimed[2].score == 70
         assert page.play_next.len() == 2 && page.play_next[0].game_id == 2 && page.play_next[0].playtime_s == 0
@@ -303,8 +303,16 @@ test "row caps apply after aggregation and do not truncate statistics or active 
         let stats = load_library_stats(mut db, true, "2026-03")?
         assert stats.top_played.len() == 15 && stats.total_playtime_s == 100 && stats.monthly_playtime_s == 232
         let page = load_startpage_snapshot(mut db, "2026-04-01")?
-        assert page.recently_played.len() == 18 && page.play_next.len() == 16 && page.plan_to_play.len() == 16
-        assert page.recent_achievements.len() == 15 && page.acclaimed.len() == 10
+        assert page.recently_played.len() == 18 && page.play_next.len() == 16 && page.plan_to_play.len() == 100
+        assert page.recent_achievements.len() == 15 && page.acclaimed.len() == 100
+        db_exec(mut db, """
+            INSERT INTO games(id,name,imported_playtime_s,critic_score) VALUES (101,'Long',2,90),(102,'Best',0,91),(103,'Short',1,90);
+            INSERT INTO collection_items VALUES(1,0,103,NULL),(1,101,101,NULL);
+            """, "overflow both shelves")?
+        let more = load_startpage_snapshot(mut db, "2026-04-01")?
+        assert more.plan_to_play.len() == 100 && more.plan_to_play[0].game_id == 103 && more.plan_to_play[99].game_id == 99
+        assert more.acclaimed.len() == 100 && more.acclaimed[99].game_id == 97
+        assert [more.acclaimed[i].game_id for i in 0..3u64] == [102, 101, 103]
     }
 }
 
@@ -371,5 +379,63 @@ test "adding to his list keeps its order and its lost games, and starting one ke
         let items = list_collection_items(mut db, list)?
         assert items[items.len() - 1].game_id == .Some(backlog[0]) && items[items.len() - 1].ordinal == 41
         assert items.find_index({ i => i.legacy_guid == "lost" }).is_some() && [i.ordinal for i in items if i.game_id == .Some(backlog[0])].len() == 1
+    }
+}
+
+@tag("db_native")
+test "playlist edits materialize only on change and keep the remaining backlog on Inicio" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        db_exec(mut db, "INSERT INTO game_terms VALUES(1,5,'completion_status',1,'import'),(4,5,'completion_status',0,'import')", "more planned")?
+        assert !update_playlist_order(mut db, 9, .Remove)?
+        assert !update_playlist_order(mut db, 1, .Up)? && !update_playlist_order(mut db, 1, .Top)?
+        assert !update_playlist_order(mut db, 4, .Down)? && !update_playlist_order(mut db, 4, .Bottom)?
+        assert list_collections(mut db, "playlist")?.is_empty()
+        assert update_playlist_order(mut db, 2, .Down)?
+        assert [r.game_id for r in load_playlist_rows(mut db)?] == [1, 4, 2]
+        assert list_collections(mut db, "playlist")?.len() == 1
+        assert update_playlist_order(mut db, 2, .Up, [1, 2])?
+        assert [r.game_id for r in load_playlist_rows(mut db)?] == [2, 4, 1]
+        assert update_playlist_order(mut db, 2, .Down, [1, 2])?
+        assert update_playlist_order(mut db, 4, .Up)?
+        assert [r.game_id for r in load_playlist_rows(mut db)?] == [4, 1, 2]
+        assert update_playlist_order(mut db, 2, .Top)?
+        assert [r.game_id for r in load_playlist_rows(mut db)?] == [2, 4, 1]
+        assert update_playlist_order(mut db, 2, .Bottom)?
+        assert [r.game_id for r in load_playlist_rows(mut db)?] == [4, 1, 2]
+        set_setting(mut db, "sync.enabled", "true")?
+        assert update_playlist_order(mut db, 1, .Remove)? && !update_playlist_order(mut db, 1, .Remove)?
+        assert count_of(mut db, "SELECT count(*) FROM sync_outbox WHERE entity_kind = 'collection'")? == 1
+        assert [r.game_id for r in load_startpage_snapshot(mut db, "2026-12-27")?.plan_to_play] == [4, 2]
+        delete_collection(mut db, list_collections(mut db, "playlist")?[0].id)?
+        assert update_playlist_order(mut db, 2, .Remove)?
+        assert [r.game_id for r in load_playlist_rows(mut db)?] == [1, 4]
+    }
+}
+
+@tag("db_native")
+test "playlist edits preserve imported memberships and lost slots and roll back rejected moves" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        db_exec(mut db, """
+            INSERT INTO collections(id,kind,name,origin) VALUES(5,'playlist','First','import'),(6,'playlist','Second','import'),(7,'listicle','Other','import');
+            INSERT INTO collection_items VALUES(5,0,1,'atlas'),(5,1,NULL,'lost'),(5,3,4,NULL),(6,0,2,NULL),(6,4,1,NULL),(7,0,1,NULL);
+            CREATE TRIGGER reject_move BEFORE INSERT ON collection_items BEGIN SELECT RAISE(ABORT,'denied'); END;
+            """, "interleaved queues")?
+        assert (try update_playlist_order(mut db, 4, .Top)) is .Err(.Constraint { .. })
+        assert !db.is_in_transaction() && [r.game_id for r in load_playlist_rows(mut db)?] == [1, 2, 4]
+        db_exec(mut db, "DROP TRIGGER reject_move", "allow edit")?
+        assert update_playlist_order(mut db, 4, .Top)?
+        assert [r.game_id for r in load_startpage_snapshot(mut db, "2026-12-27")?.plan_to_play] == [4, 1, 2]
+        let first = list_collection_items(mut db, 5)?
+        assert first.len() == 3 && first[1].legacy_guid == "lost" && first[2].legacy_guid == "atlas"
+        assert [item.game_id ?? 0 for item in list_collection_items(mut db, 6)?] == [1, 2]
+        assert update_playlist_order(mut db, 1, .Remove)?
+        assert [r.game_id for r in load_playlist_rows(mut db)?] == [4, 2]
+        assert list_collection_items(mut db, 7)?[0].game_id == .Some(1)
     }
 }

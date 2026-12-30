@@ -11,6 +11,8 @@ pub struct HubHome {
     pub recent: Vec<HubTile> = [],
     pub planned: Vec<HubTile> = [],
     pub rated: Vec<HubTile> = [],
+    pub planned_offset: u64 = 0,
+    pub rated_offset: u64 = 0,
     /// What the activity sheet says: its title, the headline, a second fact, and its bars.
     pub story: HubStory = HubStory {},
     pub unlocks: Vec<HubUnlock> = [],
@@ -22,25 +24,69 @@ pub struct HubStory { pub title: str = "", pub headline: str = "", pub note: str
 
 priv fn hub_hero_height(viewport_h: f32) -> f32 { std.f32.round(std.f32.max(270.0, std.f32.min(400.0, viewport_h * 0.29))) }
 
+@derive(Copy, Eq)
+pub enum HomeRail { Recent, Planned, Rated }
+
+priv fn rail_key(rail: HomeRail) -> str {
+    match rail { .Recent => "recent", .Planned => "planned", .Rated => "rated" }
+}
+
+/// The hero already shows the first recent game.
+pub fn HubHome.tiles(home: HubHome, rail: HomeRail) -> [HubTile] {
+    match rail {
+        .Recent => home.recent.view_of()[std.num.min(1, home.recent.len())..],
+        .Planned => home.planned.view_of(),
+        .Rated => home.rated.view_of(),
+    }
+}
+
+@derive(Copy)
+pub struct ShelfWindow { pub first: u64, pub end: u64, pub cols: u64, pub card: f32 }
+
+/// Drawing, focus and poster requests all use the same padded width and clamped range.
+pub fn HubHome.window(home: HubHome, rail: HomeRail, width: f32, delta: i32 = 0) -> ShelfWindow {
+    let (cols, card) = shelf_columns(width - 2.0 * HUB_PAD)
+    let count = home.tiles(rail).len()
+    let offset = match rail { .Recent => 0u64, .Planned => home.planned_offset, .Rated => home.rated_offset }
+    let last = count.saturating_sub(cols)
+    let start = std.num.min(offset, last).to_i64() + delta.to_i64()
+    let first = std.num.clamp(start, 0, last.to_i64()).to_u64()
+    ShelfWindow { first, end: std.num.min(first + cols, count), cols, card }
+}
+
+/// Keep the focused game on screen when the shelf loses columns or is refreshed.
+pub fn HubHome.clamp_shelves(mut home: HubHome, width: f32, focus: ui.Id) {
+    for rail in [HomeRail.Planned, .Rated] {
+        let window = home.window(rail, width)
+        let first = window.first
+        if focus != ui.Id.none() {
+            let shelf = hub_id("page-0/middle/body/${rail_key(rail)}/shelf")
+            let tiles = home.tiles(rail)
+            if tiles.find_index({ t => shelf.child("game-${t.game.id}") == focus }) is .Some(i) {
+                first = std.num.clamp(first, (i + 1).saturating_sub(window.cols), i)
+            }
+        }
+        if rail == .Planned { home.planned_offset = first } else { home.rated_offset = first }
+    }
+}
+
 priv fn draw_home(s: RendererState, l: Lounge, mut v: ui.View<RendererMsg>) {
     let home = s.chrome.hub.home
     hub_heading(l, "Vuelve a jugar", home.today, mut v)
     if home.recent.is_empty() {
-        return hub_panel(l, "none", "Todavía no has jugado a nada", "", l.w, mut v) { v =>
+        hub_panel(l, "none", "Todavía no has jugado a nada", "", l.w, mut v) { v =>
             v.text("why", "Cuando inicies un juego aparecerá aquí para seguir donde lo dejaste.", l.look.muted)
             v.spacer("air", .Fill, .Fixed(18.0))
             ghost_button(mut v, l.t, l.look, "pick", "", "Elegir a qué jugar", Spot { focus: l.focus == v.scope_id().child("pick") }, .Hub(.Tab(3)))
         }
+    } else {
+        draw_hub_hero(s, l, home.recent[0], mut v)
+        hub_shelf(s, l, .Recent, mut v)
+        hub_pair(l, "facts", mut v, { w, mut v => lounge_story(l, home.story, w, mut v) }, { w, mut v => draw_unlocks(l, home.unlocks, w, mut v) })
     }
-    draw_hub_hero(s, l, home.recent[0], mut v)
-    hub_shelf(s, l, "recent", "Seguir jugando", "", rest_of(home.recent), mut v)
-    hub_pair(l, "facts", mut v, { w, mut v => lounge_story(l, home.story, w, mut v) }, { w, mut v => draw_unlocks(l, home.unlocks, w, mut v) })
-    hub_shelf(s, l, "planned", "Para más adelante", "", home.planned, mut v)
-    hub_shelf(s, l, "rated", "Bien valorados", "", home.rated, mut v)
+    hub_shelf(s, l, .Planned, mut v)
+    hub_shelf(s, l, .Rated, mut v)
 }
-
-/// The hero already shows the first one.
-priv fn rest_of(tiles: Vec<HubTile>) -> Vec<HubTile> { [tiles[i].clone() for i in 1..tiles.len()] }
 
 priv fn draw_hub_hero(s: RendererState, l: Lounge, tile: HubTile, mut v: ui.View<RendererMsg>) {
     let p = l.t.palette
@@ -232,13 +278,20 @@ priv fn hub_unlock(l: Lounge, u: HubUnlock, key: str, on: bool, w: f32, mut v: u
     }
 }
 
-priv fn shelf_stops(tiles: Vec<HubTile>, path: str, w: f32) -> Vec<HubStop> {
-    let (cols, _) = shelf_columns(w - 2.0 * HUB_PAD)
-    [HubStop { path: "$path/shelf/game-${tiles[i].game.id}", msg: .Open(tiles[i].game.id) } for i in 0..std.num.min(cols, tiles.len())]
+priv fn shelf_stops(home: HubHome, rail: HomeRail, body: str, w: f32) -> Vec<HubStop> {
+    let tiles = home.tiles(rail)
+    let window = home.window(rail, w)
+    [HubStop { path: "$body/${rail_key(rail)}/shelf/game-${tiles[i].game.id}", msg: .Open(tiles[i].game.id), rail: .Some(rail) } for i in window.first..window.end]
 }
 
 priv fn home_stops(home: HubHome, body: str, w: f32, mut rows: Vec<Vec<HubStop>>) {
-    if home.recent.is_empty() { return rows.push([HubStop { path: "$body/none/pick", msg: .Tab(3) }]) }
+    if home.recent.is_empty() { rows.push([HubStop { path: "$body/none/pick", msg: .Tab(3) }]) }
+    else { recent_stops(home, body, w, mut rows) }
+    rows.push(shelf_stops(home, .Planned, body, w))
+    rows.push(shelf_stops(home, .Rated, body, w))
+}
+
+priv fn recent_stops(home: HubHome, body: str, w: f32, mut rows: Vec<Vec<HubStop>>) {
     let first = home.recent[0].game.id
     rows.push([HubStop { path: "$body/hero", msg: .Open(first) }])
     rows.push([HubStop { path: "$body/hero/copy/act/play-ring/play", msg: .Play(first) }])
@@ -246,11 +299,9 @@ priv fn home_stops(home: HubHome, body: str, w: f32, mut rows: Vec<Vec<HubStop>>
         let note = HubStop { path: "$body/note-$first", msg: .Journal(first), place: if w >= NOTE_BESIDE { "$body/hero/known/note-$first" } else { "" } }
         if w >= NOTE_BESIDE { rows[rows.len() - 1].push(note) } else { rows.push([note]) }
     }
-    rows.push(shelf_stops(rest_of(home.recent), "$body/recent", w))
+    rows.push(shelf_stops(home, .Recent, body, w))
     let story = bar_stops("$body/facts/story", home.story.spans)
     if story.is_empty() { story.push(rest_stop("$body/facts/story")) }
     rows.push(move story)
     for i in 0..home.unlocks.len() { rows.push([HubStop { path: "$body/facts/unlocks/unlock-$i", msg: .Open(home.unlocks[i].game) }]) }
-    rows.push(shelf_stops(home.planned, "$body/planned", w))
-    rows.push(shelf_stops(home.rated, "$body/rated", w))
 }

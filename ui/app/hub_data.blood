@@ -3,7 +3,7 @@ namespace playcaddy.gui
 
 /// One request per tab. A year of 0 means the latest one with play.
 @derive(Copy, Eq)
-priv enum HubAsk { Home, Stats, Year(i64), Picks, List }
+priv enum HubAsk { Home, Stats, Year(i64), Picks, List, ListEdit { game_id: i64, action: playcaddy.db.PlaylistMove } }
 
 priv enum HubData {
     Home(playcaddy.renderer.HubHome),
@@ -15,25 +15,33 @@ priv enum HubData {
 }
 
 /// What was asked goes back with the answer, so that a late or failed one touches only its own request.
-priv struct HubAnswer { ask: HubAsk, data: HubData }
+priv struct HubAnswer { ask: HubAsk, data: HubData, rejected: bool = false }
 
 /// A failed read is an answer too: the page explains it and offers another try.
 priv fn hub_work(app: playcaddy.app.AppRuntime, ask: HubAsk) -> HubAnswer needs { std.sys.Fs, std.sys.Clock } {
     let .Ok(db) = try app.database() else { return HubAnswer { ask, data: .Failed } }
     defer playcaddy.db.Database.close(move db)
     let shelf = shelf_of(app.games, local_date(playcaddy.db.now_rfc3339()))
+    let rejected = false
     let answer: Result<HubData, playcaddy.db.DbError> = match ask {
         .Home => try load_home(mut db, shelf),
         .Stats => try load_stats(mut db, shelf),
         .Year(year) => try load_year(mut db, shelf, year),
         .Picks => try load_picks(mut db, shelf),
-        .List => try load_list(mut db, shelf),
+        .List => try load_list(mut db, shelf, app.read_only),
+        .ListEdit { game_id, action } => {
+            rejected = app.read_only || !shelf.games.contains(game_id)
+            if !rejected {
+                rejected = (try playcaddy.db.update_playlist_order(mut db, game_id, action, shelf.games.keys_view())).is_err()
+            }
+            try load_list(mut db, shelf, app.read_only)
+        },
     }
-    HubAnswer { ask, data: (move answer).ok() ?? .Failed }
+    HubAnswer { ask, rejected, data: (move answer).ok() ?? .Failed }
 }
 
 priv fn ask_tab(ask: HubAsk) -> u64 {
-    match ask { .Home => 0, .Stats => 1, .Year(_) => 2, .Picks => 3, .List => 4 }
+    match ask { .Home => 0, .Stats => 1, .Year(_) => 2, .Picks => 3, .List | .ListEdit { .. } => 4 }
 }
 
 priv fn hub_update(mut live: Live, move answer: HubAnswer, now: u64 = 0) {
@@ -42,16 +50,39 @@ priv fn hub_update(mut live: Live, move answer: HubAnswer, now: u64 = 0) {
         live.hub.asked = .None
         live.state.chrome.hub.waiting = false
     }
+    if answer.ask is .ListEdit { game_id, action } {
+        live.hub.edits = live.hub.edits.saturating_sub(1)
+        let _ = live.state.chrome.hub.ready.remove(0)
+        live.facets.asked_at = .None
+        live.state.chrome.posters.asked = false
+        if answer.rejected || answer.data is .Failed {
+            drawer_note(mut live, "No se pudo confirmar el cambio en Por jugar.", true)
+        } else if action == .Remove {
+            forget_page(mut live, game_id)
+            if live.drawer.menu.game == game_id { live.drawer.menu.can.listed = false }
+        }
+        if answer.data is .Failed && live.hub.edits == 0 {
+            // Never keep an optimistic snapshot as if it were the last successful read.
+            let _ = live.state.chrome.hub.ready.remove(4)
+            let _ = live.state.chrome.hub.warm.remove(4)
+        }
+    }
+    if tab == 4 && live.hub.edits > 0 { return }
     // He has asked for another year since.
     if tab == 2 && answer.ask != .Year(live.hub.year) { return }
-    let at = if live.state.chrome.hub.tab == tab { hub_place(playcaddy.renderer.hub_stops(live.state), live.state.chrome.hub.focus) } else { Option<(u64, u64)>.None }
+    let at = if live.state.chrome.hub.tab == tab { focus_place(live) } else { Option<(u64, u64)>.None }
     let light = playcaddy.renderer.hub_light(live.state)
     match move answer.data {
-        .Home(home) => { live.state.chrome.hub.home = home.clone() },
+        .Home(home) => {
+            home.planned_offset = live.state.chrome.hub.home.planned_offset
+            home.rated_offset = live.state.chrome.hub.home.rated_offset
+            home.clamp_shelves(playcaddy.renderer.hub_width(live.state.last_viewport), live.state.chrome.hub.focus)
+            live.state.chrome.hub.home = move home
+        },
         .Stats(stats) => { live.state.chrome.hub.stats = stats.clone() },
         .Year(year) => { live.state.chrome.hub.year = year.clone() },
         .Picks(data) => picks_arrived(mut live, move data, now),
-        .List(list) => { live.state.chrome.hub.list = list.clone() },
+        .List(list) => { live.state.chrome.hub.list = move list },
         .Failed => {
             hub_failed(mut live, tab)
             return
@@ -226,13 +257,15 @@ priv fn load_home(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData nee
         }
     }
     for g in raw.plan_to_play {
+        if home.planned.len() == playcaddy.db.HOME_SHELF_LIMIT { break }
         if tools.contains(g.game_id) { continue }
-        if shelf.tile(g.game_id, "") is .Some(tile) && home.planned.len() < 10 {
+        if shelf.tile(g.game_id, "") is .Some(tile) {
             tile.note = if tile.game.hltb_main_s is .Some(main) && main > 0 { "Dura ${playcaddy.renderer.short_duration(main)}" } else if g.playtime_s > 0 { "${playcaddy.renderer.short_duration(g.playtime_s)} jugadas" } else if g.last_activity.is_empty() { "Sin empezar" } else { "Sin tiempo registrado" }
             home.planned.push(tile)
         }
     }
     for g in raw.acclaimed {
+        if home.rated.len() == playcaddy.db.HOME_SHELF_LIMIT { break }
         if g.score > 0 && shelf.tile(g.game_id, "Nota ${g.score}") is .Some(tile) { home.rated.push(tile) }
     }
     for a in raw.recent_achievements {
@@ -558,8 +591,8 @@ priv fn hub_records(days: Vec<playcaddy.db.DailyActivityPoint>) -> (i64, Option<
 
 // The playlist --------------------------------------------------------------
 
-priv fn load_list(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData needs { std.sys.Fs } fails { playcaddy.db.DbError } {
-    let list = playcaddy.renderer.HubList {}
+priv fn load_list(mut db: playcaddy.db.Database, shelf: HubShelf, read_only: bool = false) -> HubData needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let list = playcaddy.renderer.HubList { read_only }
     let ahead: i64 = 0
     let missing: u64 = 0
     let facts: Map<i64, str> = []
@@ -569,11 +602,8 @@ priv fn load_list(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData nee
         if shelf.games.get_view(row.game_id) is .Some(g) { facts.insert(row.game_id, hub_about(g.primary_source, row.platforms, row.genres)) }
     }
     let statuses: Vec<(str, i64)> = []
-    let seen: Set<i64> = []
     for row in playcaddy.db.load_playlist_rows(mut db)? {
         let .Some(tile) = shelf.tile(row.game_id, "") else { continue }
-        // In two playlists it is still one game, and a program's hours are not play.
-        if !seen.insert(row.game_id) { continue }
         let tool = tools.contains(row.game_id)
         let left = ""
         if !tool && tile.game.hltb_main_s is .Some(main) && main > 0 {

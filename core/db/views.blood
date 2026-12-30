@@ -298,6 +298,8 @@ pub struct RecentAchievementItem {
     pub icon_path: str,
 }
 
+pub const HOME_SHELF_LIMIT: u64 = 100
+
 pub struct StartPageSnapshot {
     pub top_2w: Option<GameHighlight> = .None,
     pub top_3m: Option<GameHighlight> = .None,
@@ -457,15 +459,17 @@ pub fn load_startpage_snapshot(mut db: Database, now_date_iso: str) -> StartPage
     dated_leaders(mut db, today, games, mut page)?
     page.daily_playtime_7d = dashboard_activity(mut db, today)?
     page.recent_achievements = recent_unlocks(mut db)?
-    let rows = db_query_params(mut db, """
-        $PLANNED_IDS UNION SELECT ci.game_id FROM collection_items ci JOIN collections c ON c.id = ci.collection_id
-        WHERE c.kind = ? AND ci.game_id IS NOT NULL
-        """, [val_text("playlist")], "planned games")?
-    let planned: Set<i64> = Set.new()
-    for r in rows.rows { let _ = planned.insert(col_i64(r, 0)) }
-    for g in games {
-        if page.plan_to_play.len() == 16 { break }
-        if planned.contains(g.card.game_id) { page.plan_to_play.push(g.card.clone()) }
+    // Once a queue exists its order and removals win over imported completion labels.
+    let planned = if list_collections(mut db, "playlist")?.is_empty() {
+        db_query(mut db, "SELECT g.id FROM games g WHERE g.id IN ($PLANNED_IDS) ORDER BY g.name COLLATE NOCASE, g.id", "planned games")?
+    } else {
+        db_query(mut db, "SELECT ci.game_id FROM collections c JOIN collection_items ci ON ci.collection_id = c.id WHERE c.kind = 'playlist' AND ci.game_id IS NOT NULL ORDER BY ci.ordinal, c.id", "queued games")?
+    }
+    let positions: Map<i64, u64> = []
+    for i in 0..games.len() { positions.insert(games[i].card.game_id, i) }
+    for row in planned.rows {
+        if page.plan_to_play.len() == HOME_SHELF_LIMIT { break }
+        if positions.remove(col_i64(row, 0)) is .Some(i) { page.plan_to_play.push(games[i].card.clone()) }
     }
     games.sort_by { a, b =>
         if a.card.last_activity != b.card.last_activity { std.text.cmp(b.card.last_activity, a.card.last_activity) }
@@ -481,7 +485,7 @@ pub fn load_startpage_snapshot(mut db: Database, now_date_iso: str) -> StartPage
         else { a.card.game_id.cmp(b.card.game_id) }
     }
     for g in games {
-        if page.acclaimed.len() == 10 { break }
+        if page.acclaimed.len() == HOME_SHELF_LIMIT { break }
         page.acclaimed.push(g.card.clone())
     }
     games.sort_by { a, b =>
@@ -798,8 +802,11 @@ pub fn load_playlist_rows(mut db: Database) -> Vec<PlaylistRow> needs { std.sys.
     let icons = art_paths(mut db, "icon")?
     let completion = completion_links(mut db)?
     let items: Vec<PlaylistRow> = []
+    // One stop per game, at its first position across all named lists.
+    let seen: Set<i64> = []
     for r in rows.rows {
         let game_id = col_i64(r, 0)
+        if !seen.insert(game_id) { continue }
         let ordinal = if fallback { items.len().to_i64() } else { col_i64(r, 3) }
         items.push(PlaylistRow {
             game_id, name: col_str(r, 1), icon_path: icons.lookup(game_id) ?? "", playtime_s: col_i64(r, 2),
@@ -817,27 +824,125 @@ pub fn in_playlist(mut db: Database, game_id: i64) -> bool needs { std.sys.Fs } 
 /// Puts a game at the end of his list, or takes it out. Without a list of his own he was looking at the games he
 /// plans to play: they start the new one, so that adding one never makes the others disappear.
 pub fn set_in_playlist(mut db: Database, game_id: i64, listed: bool) needs { std.sys.Fs } fails { DbError } {
+    if !listed {
+        let _ = update_playlist_order(mut db, game_id, .Remove)?
+        return
+    }
     db.in_or_new_transaction({ mut tx: Database =>
         let rows = load_playlist_rows(mut tx)?
-        if rows.find_index({ r => r.game_id == game_id }).is_some() == listed { return }
+        if rows.any({ r => r.game_id == game_id }) { return }
         let own = list_collections(mut tx, "playlist")?
         if own.is_empty() {
-            let id = upsert_collection(mut tx, CollectionRecord { id: 0, kind: "playlist", external_key: .None, name: "Lista", rules_json: "", origin: "playcaddy" })?
-            let games = [r.game_id for r in rows if r.game_id != game_id]
-            if listed { games.push(game_id) }
-            replace_collection_items(mut tx, id, games)?
-        } else if listed {
-            let list = own[0].id
-            let last = db_query_params(mut tx, "SELECT COALESCE(MAX(ordinal), -1) FROM collection_items WHERE collection_id = ?", [val_i64(list)], "end of the list")?
-            let end = if last.get(0) is .Some(r) { col_i64(r, 0) } else { -1 }
-            upsert_collection_item(mut tx, CollectionItemRecord { collection_id: list, ordinal: end + 1, game_id: .Some(game_id), legacy_guid: "" })?
+            let games = [r.game_id for r in rows]
+            games.push(game_id)
+            materialize_queue(mut tx, games)?
         } else {
-            // He sees them all as one list, so it leaves each one that has it, and the others are not written.
-            for list in own { if rows.find_index({ r => r.game_id == game_id && r.collection_id == list.id }).is_some() { remove_collection_game(mut tx, list.id, game_id)? } }
+            let last = db_query(mut tx, """
+                SELECT COALESCE(MAX(ci.ordinal), -1) FROM collection_items ci
+                JOIN collections c ON ci.collection_id = c.id WHERE c.kind = 'playlist'
+                """, "end of the list")?
+            let end = if last.get(0) is .Some(r) { col_i64(r, 0) } else { -1 }
+            upsert_collection_item(mut tx, CollectionItemRecord { collection_id: own[0].id, ordinal: end + 1, game_id: .Some(game_id), legacy_guid: "" })?
         }
-        if resolve_game_sync_key(mut tx, game_id)? is .Some(sync_key) {
-            record_sync_outbox_if_enabled(mut tx, "collection", "playlist:$sync_key", .None, "{\"listed\":$listed}")?
+        sync_playlist_member(mut tx, game_id, true)?
+    })?
+}
+
+priv fn materialize_queue(mut db: Database, games: [i64]) needs { std.sys.Fs } fails { DbError } {
+    let id = upsert_collection(mut db, CollectionRecord { id: 0, kind: "playlist", external_key: .None, name: "Lista", rules_json: "", origin: "playcaddy" })?
+    replace_collection_items(mut db, id, games)?
+}
+
+// The sync wire carries membership only, never local ordinals.
+priv fn sync_playlist_member(mut db: Database, game_id: i64, listed: bool) needs { std.sys.Fs } fails { DbError } {
+    if resolve_game_sync_key(mut db, game_id)? is .Some(sync_key) {
+        record_sync_outbox_if_enabled(mut db, "collection", "playlist:$sync_key", .None, "{\"listed\":$listed}")?
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PlaylistMove { Up, Down, Top, Bottom, Remove }
+
+/// The optimistic projection and the durable queue use exactly the same boundary rules.
+pub fn PlaylistMove.apply<T>(action: PlaylistMove, mut entries: Vec<T>, index: u64) -> bool {
+    if index >= entries.len() { return false }
+    let last = entries.len() - 1
+    let target = match action {
+        .Up => index.saturating_sub(1),
+        .Down => std.num.min(index + 1, last),
+        .Top => 0,
+        .Bottom => last,
+        .Remove => return (try entries.remove(index)).is_ok(),
+    }
+    let at = index
+    while at != target {
+        let next = if at < target { at + 1 } else { at - 1 }
+        entries.swap(at, next)
+        at = next
+    }
+    target != index
+}
+
+/// Reassign global ordinals, not membership: the same title can belong to two named
+/// lists. Keep imported GUIDs with their games and leave unresolved slots intact.
+priv fn order_playlist_items(mut db: Database, lists: [CollectionRecord], ordered: [i64]) needs { std.sys.Fs } fails { DbError } {
+    let rank: Map<i64, u64> = []
+    for i in 0..ordered.len() { rank.insert(ordered[i], i) }
+    let reserved: Set<i64> = []
+    let items: Vec<CollectionItemRecord> = []
+    for list in lists {
+        let entries = list_collection_items(mut db, list.id)?
+        for item in move entries {
+            if item.game_id.is_none() { let _ = reserved.insert(item.ordinal) }
+            else { items.push(move item) }
         }
+    }
+    items.sort_by_key({ item => rank.lookup(item.game_id ?? 0) ?? ordered.len() })
+    let ordinal: i64 = 0
+    let changed: Vec<CollectionItemRecord> = []
+    for item in move items {
+        while reserved.contains(ordinal) { ordinal += 1 }
+        if item.ordinal != ordinal {
+            delete_collection_item(mut db, item.collection_id, item.ordinal)?
+            item.ordinal = ordinal
+            changed.push(move item)
+        }
+        ordinal += 1
+    }
+    for item in changed { upsert_collection_item(mut db, item)? }
+}
+
+/// A filtered library may omit hidden games and secondary copies. Only permute
+/// the visible slots in that case, keeping the others in the underlying queue.
+priv fn move_in_queue(mut ids: Vec<i64>, at: u64, action: PlaylistMove, visible: [i64]) -> bool {
+    if visible.is_empty() || action == .Remove { return action.apply(mut ids, at) }
+    let shown: Set<i64> = []
+    for id in visible { let _ = shown.insert(id) }
+    let slots = [i for i in 0..ids.len() if shown.contains(ids[i])]
+    let .Some(index) = slots.find_index({ i => i == at }) else { return false }
+    let games = [ids[i] for i in slots]
+    if !action.apply(mut games, index) { return false }
+    for i in 0..slots.len() { ids[slots[i]] = games[i] }
+    true
+}
+
+pub fn update_playlist_order(mut db: Database, game_id: i64, action: PlaylistMove, visible: [i64] = []) -> bool needs { std.sys.Fs } fails { DbError } {
+    db.in_or_new_transaction({ mut tx: Database =>
+        let rows = load_playlist_rows(mut tx)?
+        let .Some(at) = rows.find_index({ r => r.game_id == game_id }) else { return false }
+        let ordered = [r.game_id for r in rows]
+        if !move_in_queue(mut ordered, at, action, visible) { return false }
+        let own = list_collections(mut tx, "playlist")?
+        if own.is_empty() { materialize_queue(mut tx, ordered)? }
+        else if action == .Remove {
+            // Compacting one list independently would shuffle its neighbours in the merged queue.
+            let _ = db_exec_params(mut tx, """
+                DELETE FROM collection_items WHERE game_id = ? AND collection_id IN
+                (SELECT id FROM collections WHERE kind = 'playlist')
+                """, [val_i64(game_id)], "remove from queue")?
+        } else { order_playlist_items(mut tx, own, ordered)? }
+        sync_playlist_member(mut tx, game_id, action != .Remove)?
+        true
     })?
 }
 

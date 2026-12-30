@@ -8,6 +8,8 @@ priv struct HubStore {
     year: i64 = 0,
     /// The request the open tab is waiting for.
     asked: Option<HubAsk> = .None,
+    /// Service requests and replies are FIFO. Only the last edit can replace the optimistic list.
+    edits: u64 = 0,
     /// The game he chose to light the lounge, also while it cannot.
     backdrop: Option<i64> = .None,
     /// The window's width on the last frame.
@@ -66,9 +68,56 @@ priv fn hub_choose(mut live: Live, id: i64) -> bool {
     true
 }
 
+priv fn shift_shelf(mut live: Live, rail: playcaddy.renderer.HomeRail, delta: i32) -> bool {
+    if rail == .Recent || !hub_shows(live, 0) { return false }
+    let width = playcaddy.renderer.hub_width(live.state.last_viewport)
+    let home = live.state.chrome.hub.home
+    let first = home.window(rail, width, delta).first
+    if first == home.window(rail, width).first { return false }
+    if rail == .Planned { live.state.chrome.hub.home.planned_offset = first }
+    else { live.state.chrome.hub.home.rated_offset = first }
+    true
+}
+
+priv fn edit_list(mut live: Live, id: i64, move_by: playcaddy.renderer.ListAction) -> bool {
+    if live.offscreen || !hub_shows(live, 4) || live.state.chrome.hub.list.read_only { return false }
+    if live.state.chrome.hub.failed.contains(4) { return false }
+    let action: playcaddy.db.PlaylistMove = match move_by { .Up => .Up, .Down => .Down, .Top => .Top, .Remove => .Remove }
+    let .Some(at) = live.state.chrome.hub.list.entries.find_index({ e => e.tile.game.id == id }) else { return false }
+    if !action.apply(mut live.state.chrome.hub.list.entries, at) { return false }
+    let n = live.state.chrome.hub.list.entries.len()
+    if live.state.chrome.hub.focus != ui.Id.none() {
+        // If a move disables its own button, stay on the game; after removal
+        // choose its neighbour rather than another destructive button.
+        let rows = playcaddy.renderer.hub_stops(live.state)
+        if hub_place(rows, live.state.chrome.hub.focus).is_none() {
+            if n == 0 { live.state.chrome.hub.focus = playcaddy.renderer.hub_id(rows[rows.len() - 1][0].path) }
+            else {
+                let next = if action == .Remove { live.state.chrome.hub.list.entries[std.num.min(at, n - 1)].tile.game.id } else { id }
+                live.state.chrome.hub.focus = playcaddy.renderer.hub_id(playcaddy.renderer.entry_path(next))
+            }
+        }
+    }
+    if action == .Remove {
+        live.state.chrome.hub.list.summary = if n == 0 { "" } else if n == 1 { "1 juego" } else { "$n juegos" }
+    }
+    let _ = live.state.chrome.hub.ready.remove(0)
+    live.hub.edits += 1
+    live.pending.push(.Hub(.ListEdit { game_id: id, action }))
+    true
+}
+
 priv fn hub_message(mut live: Live, msg: playcaddy.renderer.HubMsg, now: u64) {
     match msg {
-        .Rest => {},
+        .Rest => return,
+        .ShelfPage(rail, delta) => {
+            let at = focus_place(live)
+            if !shift_shelf(mut live, rail, delta) { return }
+            if at is .Some(place) { hub_mend(mut live, place) }
+        },
+        .ListMove(id, action) => {
+            if !edit_list(mut live, id, action) { return }
+        },
         .Tab(i) => {
             live.state.chrome.hub.tab = std.num.min(i, playcaddy.renderer.HUB_TABS.len() - 1)
             live.state.chrome.hub.focus = ui.Id.none()
@@ -125,6 +174,11 @@ priv fn hub_listens(live: Live) -> bool {
     live.state.chrome.page == .Hub && live.desktop.overlay.is_none() && !(live.desktop.nav.zone is .Sidebar | .Toolbar | .ActivityDrawer)
 }
 
+priv fn focus_place(live: Live) -> Option<(u64, u64)> {
+    if live.state.chrome.hub.focus == ui.Id.none() { return .None }
+    hub_place(playcaddy.renderer.hub_stops(live.state), live.state.chrome.hub.focus)
+}
+
 priv fn hub_place(rows: Vec<Vec<playcaddy.renderer.HubStop>>, focus: ui.Id) -> Option<(u64, u64)> {
     for r in 0..rows.len() {
         for c in 0..rows[r].len() { if playcaddy.renderer.hub_id(rows[r][c].path) == focus { return .Some((r, c)) } }
@@ -138,7 +192,7 @@ priv fn hub_focused(live: Live) -> Option<i64> {
     let .Some((r, c)) = hub_place(rows, live.state.chrome.hub.focus) else { return .None }
     match rows[r][c].msg {
         .Open(id) | .Journal(id) => .Some(id),
-        .Play(id) => .Some(id),
+        .Play(id) | .ListMove(id, _) => .Some(id),
         _ => .None,
     }
 }
@@ -171,6 +225,12 @@ priv fn hub_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bool 
             if at is .Some((r, c)) {
                 let focus = live.state.chrome.hub.focus
                 hub_message(mut live, rows[r][c].msg, now)
+                if rows[r][c].msg is .ListMove(_, action) {
+                    // Jump straight to the top without requesting every intervening thumbnail.
+                    live.state.chrome.hub.follow = action != .Top
+                    if action == .Top { live.scroll_details = -live.state.chrome.hub.scrolled }
+                    return true
+                }
                 // Here the page changes around him: he stays where he was on it.
                 if rows[r][c].msg is .Picks(_) {
                     hub_mend(mut live, (r, c))
@@ -189,6 +249,16 @@ priv fn hub_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bool 
             live.state.chrome.hub.focus = playcaddy.renderer.hub_id(playcaddy.renderer.hub_stops(live.state)[0][0].path)
         },
         .Tab | .Left | .Right | .Up | .Down => {
+            if at is .Some((row, col)) && rows[row][col].rail is .Some(rail) {
+                let left = key == .Left && col == 0
+                let right = key == .Right && col + 1 == rows[row].len()
+                if (left || right) && shift_shelf(mut live, rail, if left { -1 } else { 1 }) {
+                    let next = playcaddy.renderer.hub_stops(live.state)
+                    live.state.chrome.hub.focus = playcaddy.renderer.hub_id(next[row][col].path)
+                    live.state.chrome.hub.follow = true
+                    return true
+                }
+            }
             let .Some((r, c)) = hub_step(rows, at, key, mods.shift) else {
                 live.state.chrome.hub.focus = ui.Id.none()
                 let _ = live.desktop.nav.dispatch(.Focus(.Sidebar))
@@ -241,6 +311,8 @@ priv fn hub_settle(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererMs
     }
     if live.hub.width != live.state.last_viewport.width {
         live.hub.width = live.state.last_viewport.width
+        let focus = live.state.chrome.hub.focus
+        live.state.chrome.hub.home.clamp_shelves(playcaddy.renderer.hub_width(live.state.last_viewport), focus)
         live.state.chrome.hub.follow = true
     }
 }
@@ -260,16 +332,19 @@ priv fn hub_art(live: Live, mut wants: Vec<ArtWant>) {
     if playcaddy.renderer.hub_light(live.state) is .Some(id) {
         wants.push(ArtWant { key: playcaddy.renderer.art_key(.Glow, id), path: live.state.game_backdrops.lookup(id) ?? "" })
     }
-    let (cols, _) = playcaddy.renderer.shelf_columns(playcaddy.renderer.hub_width(live.state.last_viewport))
+    let width = playcaddy.renderer.hub_width(live.state.last_viewport)
     match hub.tab {
         0 => {
             if hub.home.recent.get_view(0) is .Some(tile) {
                 want_game(live, .Tall, tile, mut wants)
                 if !live.state.game_backdrops.contains(tile.game.id) { want_game(live, .Glow, tile, mut wants) }
             }
-            for i in 1..std.num.min(cols + 1, hub.home.recent.len()) { want_game(live, .Poster, hub.home.recent[i], mut wants) }
-            for i in 0..std.num.min(cols, hub.home.planned.len()) { want_game(live, .Poster, hub.home.planned[i], mut wants) }
-            for i in 0..std.num.min(cols, hub.home.rated.len()) { want_game(live, .Poster, hub.home.rated[i], mut wants) }
+            for rail in [playcaddy.renderer.HomeRail.Recent, .Planned, .Rated] {
+                let tiles = hub.home.tiles(rail)
+                let window = hub.home.window(rail, width)
+                let ahead = if rail == .Recent { 0u64 } else { 2u64 }
+                for i in window.first..std.num.min(window.end + ahead, tiles.len()) { want_game(live, .Poster, tiles[i], mut wants) }
+            }
         },
         1 => for tile in hub.stats.top { want_game(live, .Thumb, tile, mut wants) },
         2 => {
